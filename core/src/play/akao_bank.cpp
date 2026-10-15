@@ -13,10 +13,11 @@
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
-// THE FF6 BANK'S TWO INPUTS: the ROM-sourced library (content-keyed facts only) and the PER-SONG
-// program -> row join, which is what makes a correct FF6 bank possible at all. See `buildFf6BankForImport`.
+// THE FF6 BANK'S THREE INPUTS: the ROM-sourced library (content-keyed facts only), the PER-SONG
+// program -> row join, and the cartridge's own per-SAMPLE tuning word. See `buildFf6BankForImport`.
 #include "akseq/codec/snes/ff6_sample_library_generated.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
+#include "akseq/codec/snes/ff6_tuning_generated.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 
 namespace akseq::play {
 
@@ -1260,11 +1262,29 @@ void ff4Tuning(std::uint8_t tuningByte, int& unityKey, int& fineCents) noexcept 
 // semitones sharp; the resident slots imply -2.26; slot 32 implies +0.03. That is the user's "tuning for
 // samples are wrong".
 //
-// THE BASE KEY IS VGMTRANS' 69, AND THAT IS THE ONE NUMBER THIS CHANGE NEEDS THE CARTRIDGE TO CONFIRM: the
-// evidence for 69 is a second implementation's convention rather than a pitch measured off the SFC, and the
-// bank used 72. `scratch/ff5/tempo/probe_tuning_apply.cpp` prints both, and the Mesen-vs-PSF pitch comparison
-// is what decides it.
-void ff5Tuning(std::uint16_t tuningWord, int& unityKey, int& fineCents) noexcept {
+// THE BASE KEY IS 69, IT IS NOW MEASURED RATHER THAN INHERITED, AND THE FUNCTION IS DRIVER-NEUTRAL.
+//
+// VGMTrans' 69 was the only evidence when FF5's bank adopted it. It has since been measured three ways, and
+// the third is what lets FF6 use the same function:
+//
+//   1. FF5, against a live Mesen capture (docs/44 section 9.1): on "The Battle" the cartridge's own DSP pitch
+//      register and our player's pitch for the same sample and the same key agree to 1.3 and 2.3 cents over
+//      the five multi-key tracks. Moving the base to 72 would move every one of them by +300 cents.
+//   2. FF6's 166 snapshots carry 1149 live DSP pitch registers. Under THIS law the median residual against
+//      the driver's own pitch table is 3.06 cents; the plain signed-16-bit reading of the same words leaves
+//      22.08 (scratch/ff6/gau_law.py, `gau_law2.py`). The residual tail is vibrato, not the law: grouping the
+//      voices by (snapshot, program) shows the fractional offset is CONSTANT per program and spreads only
+//      where a voice is being modulated.
+//   3. FF6's samples themselves. 27 rows have a measurable fundamental; under this law with base key 69 every
+//      one lands on a semitone of A440 -- 24 of the 27 in ONE class modulo 12 semitones, against 5 of 27 for
+//      the signed-16-bit reading (scratch/ff6/gau_physics2.py). Game samples are recorded at musical pitches,
+//      so that is the physics agreeing with the arithmetic.
+//
+// It is named for the FORMAT rather than for one game on purpose: both V3 (FF5) and V4 (FF6) read the same
+// `$1A00 + slot*2` table, index the same 12-entry pitch table in the same way, and apply the same
+// `1 + word/65536` multiplier -- V4 at ARAM `$0554`/`$1502`, V3 at `$090B`. A function named after one of
+// them is how the other one ended up not calling it.
+void akaoSnesTuningFromWord(std::uint16_t tuningWord, int& unityKey, int& fineCents) noexcept {
   const double t1 = static_cast<double>(tuningWord & 0xFFu);
   const double t2 = static_cast<double>((tuningWord >> 8) & 0xFFu);
   double scale = t1 <= 0x7F ? 1.0 + t1 / 256.0 : t1 / 256.0;
@@ -2058,7 +2078,7 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     if (slots[slot].tuningIsSentinel) continue;
     int unity = 72;
     int fine = 0;
-    ff5Tuning(slots[slot].tuning, unity, fine);
+    akaoSnesTuningFromWord(slots[slot].tuning, unity, fine);
     tuningUnityKey[static_cast<std::size_t>(libIndex)] = unity;
     tuningFineCents[static_cast<std::size_t>(libIndex)] = fine;
     tuningApplied[static_cast<std::size_t>(libIndex)] = true;
@@ -2373,9 +2393,9 @@ std::vector<int> seamRejectedRows;
     art.adsr = adsrFromFields(neutralEnvelope.data());
     art.unityKey = tuningUnityKey[static_cast<std::size_t>(i)];
     // TWO INDEPENDENT CORRECTIONS, SUMMED BECAUSE THEY ARE INDEPENDENT. `tuningFineCents` is the driver's own
-    // fine tune for this slot (`ff5Tuning`); `loopErrorCents` is how far the resampled loop body landed from
-    // its ideal length, which is a property of OUR encoding rather than of the cartridge. Before this the
-    // first was absent entirely and `unityKey` was a hardcoded 72.
+    // fine tune for this slot (`akaoSnesTuningFromWord`); `loopErrorCents` is how far the resampled loop body
+    // landed from its ideal length, which is a property of OUR encoding rather than of the cartridge. Before
+    // this the first was absent entirely and `unityKey` was a hardcoded 72.
     // THE LOOP'S LENGTH ERROR IS A PITCH ERROR, AND ITS SIGN IS THE OPPOSITE OF THE ERROR'S (MEASURED).
     //
     // A looped tone's pitch is `register / loop duration`, so a body that came out LONGER than the
@@ -2459,7 +2479,7 @@ std::vector<int> seamRejectedRows;
             static_cast<std::size_t>(row) < tuningFineCents.size()) {
           int unity = 72;
           int fine = 0;
-          ff5Tuning(slotTuning[slot].tuning, unity, fine);
+          akaoSnesTuningFromWord(slotTuning[slot].tuning, unity, fine);
           // THE LOOP-LENGTH CORRECTION IS PART OF THE ARTICULATION, so a copy carries it too: the difference
           // between what this articulation holds and the tuning table's own fine tune for its row.
           const int loopCorrected = fine + (bank.articulations[a].fineTuneCents -
@@ -2836,10 +2856,32 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     const std::array<std::uint8_t, 8> neutralEnvelope = akaoSnesEnvelopeFor(ff6Adsr1, ff6Adsr2);
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
-    // UNITY KEY 72 AND THE LOOP ERROR ONLY. FF6's per-note tuning is a SEQUENCE command (`$DB`) rather
-    // than a per-slot table the way FF5's is, so there is no slot tuning to add here -- and inventing one
-    // would be a different kind of wrong from leaving it out. The resampling error is ours and is applied.
-    art.unityKey = 72;
+    // UNITY KEY 72 IS GONE: IT WAS THE DEFECT THE USER HEARD AS "Gau's theme's samples are completely out of
+    // tune", AND EVERY FF6 INSTRUMENT CARRIED IT.
+    //
+    // THE CARTRIDGE PITCHES EVERY INSTRUMENT PER SAMPLE, and the number is the game's own. `$DC ProgramChange`
+    // loads `$1A00 + program*2` into the voice's tuning cell (`$F740+x`) at ARAM `$1502`, and the driver's pitch
+    // routine at ARAM `$0554` multiplies the note's pitch-table entry by `1 + word/65536`. So the word IS the
+    // sample's base pitch, and `akaoSnesTuningFromWord` is the driver's own law for turning it into a key.
+    //
+    // WHERE THE WORD COMES FROM. Not the ROM: measured, the whole 64-entry `$1A00` table and the non-null
+    // prefix of it occur ZERO times in the 3 MiB image, because the APU builds it at run time. It is in the
+    // song's `.spc` snapshots -- ARAM at the moment the song plays -- and `ff6_tuning_generated.h` is the
+    // generated, per-SAMPLE extraction of it. ONE WORD PER SAMPLE IS EXACT rather than a compromise: over 166
+    // snapshots and 818 (song, slot) occurrences every one of the 71 rows carries exactly one word, so this is
+    // a property of the sample and not of the song (tools/make_ff6_tuning.py refuses to generate otherwise).
+    // That is also why the bank can stay one-articulation-per-library-row here while FF5 needs a per-song slot
+    // join: FF5's own table is per-slot, FF6's is per-sample.
+    //
+    // WHAT IT WAS COSTING, MEASURED on "118 Gau": its seven instruments need unity keys 75, 71, 63, 76, 69, 76
+    // and 69 -- a range of THIRTEEN semitones -- against the single 72 every one of them got. `nguit2` played 9
+    // semitones sharp, `cello` 3 semitones flat. Across the whole 71-row library the game's own words imply 35
+    // distinct unity keys spanning 62..81, so a flat bank was wrong for every song in the game, not just this
+    // one. `scratch/ff6/gau_audit.exe 5` prints the per-program comparison.
+    int sampleUnityKey = 69;
+    int sampleFineCents = 0;
+    akaoSnesTuningFromWord(snes::ff6SampleTuningWord(i), sampleUnityKey, sampleFineCents);
+    art.unityKey = sampleUnityKey;
     // THE CORRECTION'S SIGN, WHICH WAS INVERTED, AND IT IS THE USER'S "ALL THE SAMPLES ARE MISALIGNED".
     //
     // A looped tone's sounding pitch is `register / loop duration`, so a loop body that came out LONGER than
@@ -2855,7 +2897,11 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     // FF4's builder has had the right sign all along on the identical quantity and from the identical
     // pipeline -- `row.loopPitchCorrectionCents = -round(row.loopLengthErrorCents)` -- and FF5's does the
     // same, so FF6 was the only one of the three getting it backwards.
-    art.fineTuneCents = isLooped ? -static_cast<int>(std::lround(loopErrorCents)) : 0;
+    // THE GAME'S OWN FINE TUNE PLUS OUR OWN LOOP CORRECTION, summed because the two are independent: the
+    // first is the cartridge's tuning for this sample, the second is the residue of OUR 32000->44100 resample
+    // and block-grid snap. A flat zero here was the same defect as the flat unity key.
+    art.fineTuneCents =
+        sampleFineCents + (isLooped ? -static_cast<int>(std::lround(loopErrorCents)) : 0);
     if (isLooped) ++looped;
     articulationForRow[i] = static_cast<std::int32_t>(bank.articulations.size());
     bank.articulations.push_back(art);
@@ -2935,6 +2981,16 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     }
   }
 
+  // HOW MANY DISTINCT UNITY KEYS THIS BANK CARRIES -- computed before the summary so the report can state it.
+  // A bank whose instruments all share one unity key is the defect the user reported, and a count is the
+  // cheapest way for the report to make that visible without anyone reading the articulation list.
+  std::size_t tuningDistinctUnityKeys = 0;
+  {
+    std::set<int> unityKeys;
+    for (const AkaoArticulation& a : bank.articulations) unityKeys.insert(a.unityKey);
+    tuningDistinctUnityKeys = unityKeys.size();
+  }
+
   // THE SUMMARY IS BUILT AS A `std::string`, AND THAT IS A FIX RATHER THAN A STYLE CHOICE. It used to be a
   // fixed `char counts[352]` with the unresolved-program note appended by `std::strcat`, which overflowed
   // the buffer and took the process down with a stack-buffer-overrun once the note was non-empty. Measured:
@@ -2967,6 +3023,11 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
                                    std::to_string(static_cast<int>(kLoopStartMaxCentsShift)) +
                                    " cent(s), or the admissible start was the old one)"
                              : std::string()) +
+      // THE TUNING, IN THE REPORT RATHER THAN ONLY IN A DOC. A flat bank is exactly the defect this line
+      // makes visible: `unityKeys=1` is what every FF6 song printed before this change, and the cartridge's
+      // own words give this song's instruments the spread printed beside it.
+      "; " + std::to_string(tuningDistinctUnityKeys) + " distinct unity key(s) across " +
+      std::to_string(bank.articulations.size()) + " articulation(s) (from the cartridge's own $1A00 table)" +
       unresolvedNote;
   if (detail != nullptr) *detail = summary;
   return std::make_shared<const AkaoBank>(std::move(bank));

@@ -506,9 +506,16 @@ int main() {
   // in 38 songs** -- eight songs ramp the tempo and every song sets a master volume.
   //
   // THE ANCHORS ARE THE COUNTS: 12 and 38. Both were 0 before the fix.
+  //
+  // `$C4` MOVED TO `0xA8 Expression` WHEN THE FADES WERE FIXED, so 0xA3 is now emitted by `$F4` ALONE.
+  // That is why there are two exact identities below instead of one floor: the count of 0xA3 must be
+  // exactly the `$F4` sites, and every `$C4` must appear as an 0xA8 (see tests/ff6_tuning.cpp for why
+  // `$C4` and `$C5` have to share one FF7 cell -- `$C5` ramps the cell `$C4` writes, and 0xA9 ramps
+  // EXPRESSION).
   {
     std::size_t f1Sites = 0;
     std::size_t f4Sites = 0;
+    std::size_t c4Sites = 0;
     std::size_t songsWithF1 = 0;
     std::size_t f1WithZeroLength = 0;
     for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
@@ -523,6 +530,7 @@ int main() {
               if (e.raw[0] == 0) ++f1WithZeroLength;
             }
             if (e.opcode == 0xF4) ++f4Sites;
+            if (e.opcode == 0xC4) ++c4Sites;
           }
         }
       }
@@ -540,6 +548,7 @@ int main() {
 
     std::size_t e9 = 0;
     std::size_t volume = 0;
+    std::size_t expression = 0;
     std::size_t e9InSongWithout = 0;
     for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
       bool has = false;
@@ -561,6 +570,7 @@ int main() {
             if (!has) ++e9InSongWithout;
           }
           if (e.opcode == 0xA3) ++volume;
+          if (e.opcode == 0xA8) ++expression;
         }
       }
     }
@@ -571,10 +581,17 @@ int main() {
     Check(e9InSongWithout == 0,
           "no song without a `$F1` emits a 0xE9 (" + std::to_string(e9InSongWithout) +
               " found), so the fade is not emitted blindly");
-    // 0xA3 also carries the `$C4` volumes, so the floor is that pre-existing count plus the 38 `$F4` sites.
-    Check(volume >= 4808 + f4Sites,
-          "every `$F4` contributes a 0xA3 Volume on top of the `$C4` ones (" + std::to_string(volume) +
-              " event(s) against a floor of " + std::to_string(4808 + f4Sites) + ")");
+    // 0xA3 is emitted by `$F4` ALONE now that `$C4` writes the expression cell the fades ramp, so this is
+    // an IDENTITY rather than a floor -- and it is strictly stronger than the floor it replaces: a lost
+    // `$F4` and an invented one both fail it.
+    Check(volume == f4Sites,
+          "0xA3 Volume is emitted exactly by the `$F4` sites and nothing else (" + std::to_string(volume) +
+              " against " + std::to_string(f4Sites) + " source site(s))");
+    // Every `$C4` must reach the file, as the 0xA8 its own `$C5` fades (plus the anchors an un-preceded
+    // `$C5` needs), so the emitted count is a floor that a dropped `$C4` cannot satisfy.
+    Check(expression >= c4Sites,
+          "every `$C4` volume reaches the sequence as an 0xA8 Expression (" + std::to_string(expression) +
+              " event(s) against " + std::to_string(c4Sites) + " source site(s))");
   }
 
   // ---- 11. THE READER ON THE WRITER'S BYTES: EVERY SONG MUST ROUND-TRIP ---------------------------

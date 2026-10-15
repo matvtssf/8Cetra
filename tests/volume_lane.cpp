@@ -175,6 +175,73 @@ int main() {
   }
 
   {
+    // AN INTERRUPTED FADE IS CUT, NOT LANDED -- the user's "the expression fadeout is not displaying
+    // correctly in the volume envelope in the sequence viewer".
+    //
+    // THE SHAPE OF THE DEFECT: FF6's `$C4` is a true immediate that cancels a running fade, and FF6's
+    // `$C5` fades overlap ("118 Gau" starts its next one 186 ticks after a 192-tick one). The old lane
+    // pushed the interrupted fade's landing at `start + length` anyway, which put a point AFTER the
+    // event that cancelled it: the polyline ran ... 50 -> 0 -> 20 ... where the audio runs
+    // ... 50 -> 20 ..., so every ramp after an overlapped fade pointed the wrong way.
+    //
+    // This is the arrangement "118 Gau" uses, in miniature: fade 50 -> 20 over 192 ticks, interrupted
+    // 96 ticks in by a `$C4` back to 50.
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xA8, 0, 0x20, 1, 50, 0));
+    seq.tracks[0].events.push_back(control(0xA9, 0, 0x21, 2, 192, 20));  // 50 -> 20 over 192 ticks
+    seq.tracks[0].events.push_back(control(0xA8, 96, 0x22, 1, 50, 0));   // cancelled 96 ticks in
+    const auto points = volumeLane(seq, 0);
+    // The driver's start, the 50, the fade's start, the CUT point, and the 50 that cut it: five, not the
+    // six an independent landing would produce.
+    check(points.size() == 5, "an interrupted fade yields a cut point, not a landing (" +
+                                  std::to_string(points.size()) + " point(s))");
+    if (points.size() == 5) {
+      check(points[2].tick == 0 && points[2].expression == 50 && points[2].fadeStart,
+            "the fade starts from the level in force");
+      check(points[3].tick == 96, "and is cut at the tick of the event that interrupts it, not at 192");
+      // 50 -> 20 over 192 ticks is 30 units over 96: the value in force at the cut is 35, not the 20 it
+      // was aiming at. Reading the target here would draw a cliff the audio never plays.
+      check(points[3].expression == 35,
+            "the cut point carries the INTERPOLATED level (35), not the target (got " +
+                std::to_string(points[3].expression) + ")");
+      check(!points[3].fadeEnd && points[3].expressionOffset == 0xFFFFFFFFu,
+            "and carries no edit handle, because no operand is behind it");
+      check(points[4].tick == 96 && points[4].expression == 50 && !points[4].fadeStart,
+            "the interrupting event's own value lands at the same tick");
+      // THE PROPERTY THE USER SEES: no point may ramp the wrong way across an interruption. Every step
+      // in expression is now monotonically the fade's own direction.
+      bool reversed = false;
+      for (std::size_t i = 1; i < points.size(); ++i) {
+        if (points[i].tick > points[i - 1].tick && points[i].expression > points[i - 1].expression &&
+            points[i - 1].fadeStart) {
+          reversed = true;
+        }
+      }
+      check(!reversed, "no segment after a fade's start ramps back up");
+    }
+  }
+
+  {
+    // A FADE THAT IS NOT INTERRUPTED STILL LANDS, and its landing keeps the edit handle: this is the
+    // other half of the same rule, so the cut above cannot be bought by never landing at all.
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xA8, 0, 0x20, 1, 50, 0));
+    seq.tracks[0].events.push_back(control(0xA9, 0, 0x21, 2, 192, 20));
+    seq.tracks[0].events.push_back(control(0xA8, 300, 0x22, 1, 127, 0));  // well past the fade's end
+    const auto points = volumeLane(seq, 0);
+    check(points.size() == 5, "an uninterrupted fade lands and then the next event follows (" +
+                                  std::to_string(points.size()) + " point(s))");
+    if (points.size() == 5) {
+      check(points[3].tick == 192 && points[3].expression == 20 && points[3].fadeEnd,
+            "the landing is at the target 192 ticks later, and is still marked as the fade's end");
+      check(points[3].expressionOffset == 0x21,
+            "the landing keeps the fade's own operand, so its target is still editable");
+      check(points[4].tick == 300 && points[4].expression == 127,
+            "and the later event is a value change, not part of the fade");
+    }
+  }
+
+  {
     // Bit 7 is masked off both controllers, exactly as the player masks it.
     Sequence seq = emptyTrack();
     seq.tracks[0].events.push_back(control(0xA3, 0, 0x20, 1, 0x80 | 64, 0));

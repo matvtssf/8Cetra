@@ -2289,7 +2289,40 @@ plays and which therefore exists as cartridge data. That search is the next acti
 the authority for this, and no snapshot-derived table should be baked until the ROM's per-song set has been
 looked for and either found or ruled out.
 
-### 14.5am THE TUNING HYPOTHESIS IS DEAD: FF6's `$1A00` IS A **CONSTANT**, NOT PER-PROGRAM — AND WHERE THE CONSTANTS LIVE
+### 14.5am THE TUNING HYPOTHESIS WAS CLOSED AS DEAD — **AND THAT WAS WRONG.** `$1A00` IS PER-PROGRAM, AND IT IS THE FIX FOR "Gau's theme's samples are completely out of tune"
+
+> **CORRECTED 2026-10-14, LATER THE SAME DAY, BY THE USER'S REPORT.** The section below concluded "`$1A00` is a
+> single constant in this driver" from a table that printed **the first 16 bytes only** — `$1A00[0..7]`, the
+> eight *resident* programs, which ARE identical in every song. The per-song slots start at **32 (0x20)**, and
+> they are neither constant nor absent. Re-measured over **all 166 snapshots** (`scratch/ff6/gau_probe.py`):
+>
+> * **75 distinct 64-entry `$1A00` tables** across the corpus, not one.
+> * Every program from **0x20 to 0x2F** carries per-song data: `0x20` alone holds `A0AF` in 45 snapshots,
+>   `A8A7` in 14, `58E1` in 14, `00A9` in 12, `60B0` in 10, and `0000` in 12.
+> * `118 Gau`'s own table is `20B0 58E1 FC68 A0AF A0FD 40A9 A0FD 12D7 x9` for programs 32..47 — and it differs
+>   from `107 Edgar and Sabin`'s at the same slots.
+> * The reading below that *did* hold is line 918's: the table is non-zero **only for the programs the song
+>   loads**. The snapshot's `$1B00` directory names exactly programs 0..7 and 32..38 for Gau, and exactly those
+>   entries are non-`FFFF`.
+>
+> **THE DEFECT THIS CAUSED, measured.** The bank gave all 71 articulations `unityKey = 72`. Gau's seven
+> instruments need **75, 71, 63, 76, 69, 76, 69** — a **thirteen-semitone** range — so `nguit2` (one of the two
+> nylon guitars in the song the user named) played **9 semitones sharp** and `cello` 3 flat. That is the
+> reported "completely out of tune", and it is now fixed from the cartridge's own words
+> (`ff6_tuning_generated.h`, `tools/make_ff6_tuning.py`; gate `tests/ff6_tuning.cpp`).
+>
+> **WHAT THE SECTION BELOW GOT RIGHT AND STILL STANDS:** the "CONSTANTS ARE IN THE ROM at a named address" half.
+> `$1A00[0..7]` is indeed the ROM constant at `0x05204C` — but it is the **default for the resident slots**, not
+> the whole table. The per-song words are not in the ROM in any encoding searched
+> (`scratch/ff6/gau_romsearch.py`: the whole 64-entry table and its non-null prefix occur **0** times in the
+> 3 MiB image), which is why the generated table is extracted from the snapshots' ARAM.
+>
+> **AND ONE SAMPLE HAS ONE WORD, so a 71-row table is exact rather than a compromise:** over 166 snapshots and
+> 818 `(song, slot)` occurrences, **every one of the 71 library rows carries exactly one tuning word** — 0 rows
+> disagree, 0 songs where one sample carries two words (`scratch/ff6/gau_pertuning.py`). The word is a property
+> of the sample; the game copies the ones a song needs into `$1A00` when it starts that song.
+
+**The original (partly wrong) record follows, kept rather than deleted.**
 
 **The Lead's hypothesis was that FF6's `$1A00` carries a per-program tuning that our flat bank ignores.** MEASURED
 across four different songs' snapshots:

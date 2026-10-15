@@ -755,13 +755,33 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
       const std::uint8_t b = ev.raw[1];
       switch (ev.opcode) {
         case 0xC4:  // Volume
-          build.pushRaw(0xA3, Category::Control, "Volume", {volumeToFf7(a)});
+          // THE TRACK'S VOLUME CELL, AND THE CELL THE FADE BELOW RAMPS. FF6's `$C4` and `$C5` share ONE cell
+          // (the driver's per-track volume), exactly as FF5's `$D2`/`$D3` do -- so they must share one FF7
+          // cell too, and that is why this is `0xA8 Expression` rather than `0xA3 Volume`: the fade opcode
+          // ramps EXPRESSION, so a `$C4` written into the volume cell would leave the fade with nothing to
+          // start from. This is what FF5's converter does with the identical pair, and it is what makes
+          // `anchorExpression` below anchor at the source's own level instead of at full scale.
+          build.expression = static_cast<int>(volumeToFf7(a));
+          build.anchoredExpression = true;
+          build.pushRaw(0xA8, Category::Control, "Expression",
+                        {static_cast<std::uint8_t>(volumeToFf7(a))});
           break;
         case 0xC5:  // VolumeFade: (fadeLength, targetVolume)
+          // THE OPERANDS WERE THE WRONG WAY ROUND, AND THAT IS THE USER'S "the volume fade outs ... are
+          // being missed". FF7's `0xA9` is `(length, target)` -- that is the order the decoder's table gives
+          // it, the order `player.cpp` reads it and the order FF4's and FF5's converters emit it -- and this
+          // case emitted `(target, length)`.
+          //
+          // WHAT IT COST, MEASURED on "118 Gau" (its nylon guitars are the parts that fade, and the user
+          // named them): the source's `$C5 (C0, 00)` -- fade to silence over 192 ticks -- became
+          // `0xA9 {00, C0}`, which the player reads as length 0 (its own "0 means 256" rule) and target
+          // `C0 & 7F` = 64. A fade from the current expression to the value it already held: a NO-OP. Every
+          // fade-OUT in every song was inaudible by construction, and the fades that survived were the wrong
+          // shape -- `$C5 (C0, 14)` (192 ticks to volume 20) became a 20-tick drop to 64.
           if (options.convertSwellsToExpressionFade) {
             anchorExpression(build, tally);
             build.pushRaw(0xA9, Category::Control, "ExpressionFade",
-                          {volumeToFf7(b), static_cast<std::uint8_t>(a)});
+                          {static_cast<std::uint8_t>(a), volumeToFf7(b)});
           } else {
             tally.bump("$C5 volume fade dropped (convertSwellsToExpressionFade is off)");
           }
@@ -770,7 +790,8 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(a)});
           break;
         case 0xC7:  // PanFade: (fadeLength, targetPan)
-          build.pushRaw(0xAB, Category::Control, "PanFade", {panToFf7(b), static_cast<std::uint8_t>(a)});
+          // The same swap as `$C5`, corrected the same way. FF7's `0xAB` is `(length, target)`.
+          build.pushRaw(0xAB, Category::Control, "PanFade", {static_cast<std::uint8_t>(a), panToFf7(b)});
           break;
         case 0xC8: {  // PitchSlide / Portamento: (length, semitones)
           // 0xC0 IS FF7'S TRANSPOSE: ONE SIGNED SEMITONE OPERAND, and this emitted TWO bytes for a 16-bit
@@ -1166,7 +1187,9 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           break;
         }
         case 0xF3:  // PanFade (the second one)
-          build.pushRaw(0xAB, Category::Control, "PanFade", {panToFf7(b), static_cast<std::uint8_t>(a)});
+          // `(length, target)`, the same order as `$C7` and the same order FF7's `0xAB` reads. This site had
+          // the operands swapped too.
+          build.pushRaw(0xAB, Category::Control, "PanFade", {static_cast<std::uint8_t>(a), panToFf7(b)});
           break;
         case 0xF4:  // MasterVolume: ONE operand to a CHIP-GLOBAL cell, so FF7's 0xA3 Volume is its neighbour
           // THE OLD REASON WAS WRONG. It said "FF7's master volume is not a sequence command" -- but

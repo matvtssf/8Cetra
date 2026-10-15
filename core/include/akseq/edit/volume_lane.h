@@ -9,6 +9,27 @@
 // here would be a second implementation of the same arithmetic with nothing keeping the two together -
 // and this project has already paid for that once, with the slur rule. Two points and a straight line
 // between them is the same curve, stated once.
+//
+// A FADE IN FLIGHT IS CUT BY THE NEXT EVENT, AND THAT IS WHAT THE PLAYER DOES. The user's report:
+// "the expression fadeout is not displaying correctly in the volume envelope in the sequence viewer".
+// It was two defects in one shape, and both came from writing each fade's endpoints down as if no other
+// event existed:
+//
+//   1. AN INTERRUPTED FADE WAS DRAWN AS IF IT HAD LANDED. FF6's `$C4` is a TRUE IMMEDIATE that cancels a
+//      running fade (FF5's converter comment says the same of its `$D2`), and FF6's `$C5` fades OVERLAP:
+//      "118 Gau" starts its next one 186 ticks after a 192-tick one. The old code still pushed the
+//      interrupted fade's landing point at `start + length`, i.e. AFTER the event that cancelled it, so
+//      the polyline went ... -> 50 -> 0 -> 20 ... where the audio goes ... -> 50 -> (down) -> 20 ...
+//      Every ramp after an overlapped fade therefore pointed the WRONG WAY, which is precisely what a
+//      reader sees as "the fadeout is not displaying correctly".
+//
+//   2. A FADE'S START VALUE WAS THE PREVIOUS TARGET, not the level in force when it starts. Those agree
+//      only when the previous fade had already landed, which is exactly the case the old code assumed.
+//
+// So the lane now tracks the fade in flight, computes the level in force at any tick from it, and closes
+// it at its own landing OR at the tick of the event that interrupts it - whichever comes first. The cut
+// point carries no edit handle, because there is no operand behind it: it is arithmetic on the fade that
+// was cancelled, not a setting.
 
 #ifndef AKSEQ_EDIT_VOLUME_LANE_H
 #define AKSEQ_EDIT_VOLUME_LANE_H

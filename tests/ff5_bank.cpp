@@ -713,7 +713,8 @@ int main(int argc, char** argv) {
 
   // --- THE TUNING APPLICATION, ASSERTED AGAINST THE PITCH IT PRODUCES --------------------------------
   //
-  // `ff5Tuning` turns the driver's 16-bit tuning word into `unityKey` and `fineTuneCents` with VGMTrans'
+  // `akaoSnesTuningFromWord` (renamed from `ff5Tuning` when FF6 began using the same law and the same
+  // table) turns the driver's 16-bit tuning word into `unityKey` and `fineTuneCents` with VGMTrans'
   // AKAOSNES_V3 law. Two things about that law were genuinely in doubt, and BOTH were settled against the
   // cartridge rather than against our own output.
   //

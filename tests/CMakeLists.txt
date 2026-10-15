@@ -598,6 +598,27 @@ target_compile_definitions(ff6_opcode_widths PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SO
 add_test(NAME ff6_opcode_widths COMMAND ff6_opcode_widths)
 set_tests_properties(ff6_opcode_widths PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE TWO FF6 REPORTS OF 2026-10-14, PINNED AT THE LEVEL THE USER HEARD THEM.
+#   1. "why Gau's theme in FF6's samples are completely out of tune" -- the bank gave all 71 articulations
+#      unity key 72 while the cartridge pitches each instrument from its own ARAM `$1A00` word; "118 Gau"'s
+#      seven instruments span THIRTEEN semitones (75, 71, 63, 76, 69, 76, 69), so `nguit2` played 9 semitones
+#      sharp and `cello` 3 flat. The gate asserts the bank's tuning equals the cartridge's own word through the
+#      driver's own law, for the song AND for all 71 rows, and compares our pitch register against the
+#      cartridge's pitch-table formula rather than against our own table -- so the flat-72 bank AND a bank
+#      built on the wrong base key both fail.
+#   2. "the volume fade outs with the nylon guitar ... are being missed" -- `$C5 (fadeLength, target)` was
+#      emitted to FF7's `0xA9` as `(target, length)`, so `$C5 (C0, 00)` (fade to silence over 192 ticks)
+#      became `0xA9 {00, C0}`: length 0, target 64 -- a no-op. Every fade-OUT in the game was inaudible. The
+#      gate compares the source's fade multisets against the emitted ones on all 77 songs, and fails on any
+#      emitted fade with a zero length, which is that defect's signature.
+# Needs the ROM, so it exits 3 and CTest reports SKIP without it.
+add_executable(ff6_tuning ff6_tuning.cpp)
+target_link_libraries(ff6_tuning PRIVATE akseq_core)
+target_compile_options(ff6_tuning PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff6_tuning PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME ff6_tuning COMMAND ff6_tuning)
+set_tests_properties(ff6_tuning PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE SCOPE OF WHAT A ROM IMPORT BUILDS, AND THE QUALITY OF THE LOOPS IN IT. The user's report was that
 # "imported roms are only importing sample libraries from the songs that are opened, and NOT for the entire
 # game" -- measured before the fix, FF5's bank held 9-15 articulations against a 40-row library while FF6's
