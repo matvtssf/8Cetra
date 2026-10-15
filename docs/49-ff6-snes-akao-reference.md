@@ -1506,6 +1506,35 @@ this fork does not surface, not another capture of the kind this round ran.
 cartridge, is not the neutral default, and is not a plain ROM copy, so the 71 FF6 articulations keep FF4's
 neutral envelope in the bank. The `$2140`-`$2143` write watchpoint is the only remaining route.
 
+#### (a) AND IT IS ALSO PER-**SONG**, so a LIVE CAPTURE cannot bake it either (measured 2026-10-15)
+
+The paragraph above left one route open by implication: *take a capture while the right song plays*. That route
+is now measured and **closed**, which matters because it was the obvious next thing to try.
+
+Two separate live captures of the running cartridge, reading ARAM `$1A80` (`scratch/lead/live_ff6_tables.py`,
+Mesen headless, FF6's own boot music — the same route that first populated the table):
+
+```
+capture A:  programs 0-7 = FF E0 x8   programs 8-15 = 7E4B 8397 CC13 06B9 F1D7 F933 1D25 682A
+capture B:  programs 0-7 = FF E0 x8   programs 8-15 = 4BC3 3EC3 F80F 8275 EDB7 91C5 7C7C 958B
+```
+
+**Programs 0-7 are the ROM constant in both** — `FF E0`, exactly the bytes at `0x05203A`, which is what the
+bank builder already reads (`kFf6DefaultAdsrRomAddress`). **Programs 8 and up are DIFFERENT between the two
+runs.** Within a single run the table is stable (in capture B, 122 of 128 slots never changed and only slots
+34-39 moved at all, each alternating between a patched value and `FF E0`), while the per-track instrument cells
+changed continuously — songs were changing under a stable-looking table.
+
+So the patch region is **per-song runtime state**, not a constant the cartridge loads once. Baking capture A
+would apply one song's envelopes to every other song, which is worse than the single honest default: the ROM's
+own `FF E0` is at least true for every song.
+
+**R-6 is therefore closed as UNBAKEABLE FROM ANY CAPTURE**, not merely unbakeable from the ROM and the
+snapshots. The `$2140`-`$2143` write watchpoint (to learn *what patches the table and from where*) remains the
+only route, and the MCP fork does not expose one. Recorded so the next round does not spend a capture
+rediscovering it.
+
+
 ### 14.5u R-2, THE LFO DEPTH LAW: THE SHAPE IS CONFIRMED AND PINNED BY LIVE DATA; THE CENTS SCALE IS NOT ESTABLISHED
 
 **THE DEPTH PATH HAS THE SAME STRUCTURE AS THE RATE PATH — a correct shape — so the rate work's lesson applied
