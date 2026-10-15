@@ -2139,6 +2139,27 @@ unmapped program sounds like, so it needs the Lead's call rather than my guess.
 track's starting program. I did not find it, and I am reporting that plus what the search established rather
 than guessing an address on the user's highest-priority item.**
 
+> **RECONCILIATION (2026-10-15), because this section and §14.5au read as a contradiction.** The conclusion
+> above is *"no cell in that family holds a sample number"*, and the disassembly table earlier in this document
+> annotates `mov a !$f601+x` as *"the current program"* — while §14.5au records a LIVE read of `$F601+2v`
+> returning `[32, 33, 33, 37, 34, 34, 35, 36]`, which are valid FF6 song sample numbers. Both statements are in
+> this file and they cannot both be plain.
+>
+> **They are not the same cell, and the notation is the tell.** `$F600+x` is the per-voice **octave** (§14.5d's
+> caution: the driver multiplies that cell by 12 and adds the note index), so `$F600+x`/`$F601+x` are *voice*-
+> indexed, `x` in 0..7. §14.5au's read used `$F601+2v`, which is the *track*-indexed stride used for FF5's
+> `dp $5C + 2t + 1` — a different address for v >= 2. A fresh live read is needed to say which stride the driver
+> actually writes; until then neither the "no cell" conclusion nor the `$F601+2v` reading should be quoted as
+> settled.
+>
+> **THE PRACTICAL BOUND DOES NOT DEPEND ON WHICH IS RIGHT.** Either way the cell is *runtime* state: it is
+> written while the song plays, and the FF6 ROM import builds its image from the cartridge rather than from a
+> per-song snapshot (unlike FF5's table). So it cannot be supplied for an arbitrary song at import time, and the
+> six tracks that never issue `$DC` (`116 The Phantom Train` x4, `207a Overture (part 1)`,
+> `209b The Wedding Waltz-Duel (part 1)`) cannot be given their instrument by reading it. Closing that gap needs
+> a different source — a per-song snapshot for FF6, or the song header — not another guess at an address.
+
+
 **What was read, and what it gives.**
 * **The per-voice shadow map**, from every `mov !abs±index,a` store in the driver image: `$F600`, `$F620`,
   `$F640`, `$F660`, `$F6A0`, `$F6C0`, `$F720`, `$F740`, `$F760`, `$F780`, `$F8A0`, `$F8C0`, `$F8E0`, `$F900`
