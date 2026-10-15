@@ -490,6 +490,21 @@ and one tally line, and every slurred note came out as an ordinary note with a f
   358 SlurOn and 358 SlurOff, 53 songs with a slur, **0 mismatched songs**, 0 double-SlurOn, 0 stray
   SlurOff, 0 runs left open. Before the change the inside-count was **0** — no `0xCC` existed at all.
 
+  **AND THE EXPORTED FILE SLURS, measured against the real driver (PSF SPU oracle, this round).** The PSF
+  container carries the HOST image's own FF7 driver, so playing an exported file through the PSF-SPU-Player
+  runs the actual driver code — its KEYON writes are what the cartridge would do. Same song, same exporter,
+  same host, one variable:
+
+  | export of "119 The Serpent Trench" | `0xCC`/`0xCD` | note opcodes | KEYON (20 s) | KEYOFF (20 s) |
+  |---|---|---|---|---|
+  | with the slur (current sources) | **2 / 2** | 1090 | **182** | 728 |
+  | without it (a temporary one-line A/B build) | 0 / 0 | 1090 | **216** | 728 |
+
+  **34 fewer key-ons (−15.7 %) with the same 728 key-offs, from 2 SlurOn events and nothing else** — which is
+  precisely what a slur is: the voice is retuned instead of re-attacked. The notes are byte-identical between
+  the two builds (1090 note opcodes each), so the difference is the state and not the length, which is Rule
+  S-1 again. (The A/B build was reverted with `git checkout` in the same round and never committed.)
+
 * **Defect 2 — an emitted slur that did NOTHING, and no event count could see it** (commit `7b288b1`).
   `akao_seq.cpp` applies the driver's two-tick note-off cut only `if (!slur && !legato)`, so the FF7 model's
   contract is `duration = delta` inside a slur (`akao_seq.h` says so in as many words). The first version
