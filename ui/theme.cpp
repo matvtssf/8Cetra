@@ -155,6 +155,13 @@ Theme Theme::dark() {
   t.keyBlack = QColor(24, 27, 34);
   t.keyBlackEdge = QColor(70, 76, 90);
   t.keyBlackAccent = QColor(210, 180, 100);
+
+  // The slur figure (see the header). The arc is the Win32 shell's own slur-arc colour, so the
+  // convention the user already read on screen is preserved; the two note fills are that hue taken
+  // darker, because a note is an area and the arc is a line.
+  t.slurCurve = QColor(236, 196, 120);
+  t.slurNote = QColor(178, 140, 74);
+  t.slurHeld = QColor(120, 92, 44);
   return t;
 }
 

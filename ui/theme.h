@@ -179,6 +179,23 @@ struct Theme {
   // and unified in saturation here — the core's values were chosen for an SVG on white paper.
   QColor trackColour(int track) const;
 
+  // -------------------------------------------------------------------------------------------
+  // THE SLUR FIGURE. The user's request (2026-10-15): "slurring should display as notation overlapping
+  // the previous note very quickly and all the notes should change colour."
+  //
+  // A slur is a statement about the VOICE, not about the timing — the voice is not re-attacked, it is
+  // bent or carried into the next note — and three drivers in this tree say it three ways: FF7 with
+  // `0xCC`/`0xCD` over pitched notes, FF6 with the `$E4`/`$E6` run that converts to exactly that pair,
+  // and FF5 (which has no slur opcode at all) with the TIE. `NoteRect` carries all three as one figure
+  // (see `akseq/view/piano_roll.h`), so one colour says it.
+  //
+  // DERIVED, not invented: the Win32 shell drew slur arcs in `RGB(236,196,120)`, recorded in docs/15 §7.
+  // `slurCurve` is that value exactly, so the figure the user already knew is the figure they get; the
+  // note fills are the same hue taken darker, because a note is an area and the arc is a 1px line.
+  QColor slurNote;   // every note in the figure: the note bent FROM and the note bent INTO
+  QColor slurHeld;   // the TIE continuation, drawn over the note's own span (FF5's slur form)
+  QColor slurCurve;  // the arc from the note bent from to the note bent into
+
   QFont uiFont(int pointSizeDelta = 0, bool bold = false) const;
   QString uiFontFamily;
 

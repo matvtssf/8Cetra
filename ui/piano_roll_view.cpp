@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QLinearGradient>
 #include <QPainter>
+#include <QPainterPath>
 #include <QRect>
 #include <QResizeEvent>
 #include <QScrollBar>
@@ -19,6 +20,16 @@ namespace akseq::ui {
 // the arrangement pane's single header ruler at the top serves both aligned panes.
 namespace {
 constexpr int kRulerHeight = 0;
+
+// ---- THE SLUR FIGURE'S TWO DRAWING CONSTANTS, in device-independent pixels ----------------------
+//
+// The user's request (2026-10-15): "slurring should display as notation OVERLAPPING THE PREVIOUS NOTE
+// very quickly and all the notes should change colour." The colour is the Theme's (`theme_.slurNote`);
+// these two are the geometry, and they are PIXELS on purpose rather than ticks: the overlap is a drawing
+// convention that must look the same at every zoom, and turning it into a duration would move the note in
+// time to say something about how it is drawn.
+constexpr int kSlurOverlapPx = 4;  // how far a slurred note runs back into the note it bends from
+constexpr int kSlurArcLift = 7;    // how far the arc rises above the higher of the two note heads
 }  // namespace
 
 PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
@@ -883,8 +894,17 @@ void PianoRollView::ensureStaticCache() {
     if (!box.visible) continue;
     ++lastNotesPainted_;
 
-    const QColor base = theme_.trackColour(static_cast<int>(note.track));
-    const QRect r = box.rect;
+    const QColor trackBase = theme_.trackColour(static_cast<int>(note.track));
+    // A NOTE IN A SLUR FIGURE CHANGES COLOUR. That is the user's own sentence — "all the notes should
+    // change colour" — and `NoteRect::inSlur` is exactly that set: the note bent FROM and the note bent
+    // INTO, plus (FF5's slur form) every note a TIE extends. The track's own colour is kept as a 1px rim
+    // below, because a slur must not cost the reader which track a note belongs to.
+    const QColor base = note.inSlur ? theme_.slurNote : trackBase;
+    // AND IT OVERLAPS THE NOTE BEFORE IT. A slur is "no gap and no new attack", so the slurred note is
+    // drawn a few pixels wider on the left, running into the note it bends from instead of touching it
+    // edge to edge. See the constants: this is a drawing convention, not a timing claim.
+    QRect r = box.rect;
+    if (note.slurredInto) r.setLeft(r.left() - kSlurOverlapPx);
     const bool isSelected =
         selectedEventTrack_ >= 0 && static_cast<int>(note.track) == selectedEventTrack_ &&
         note.eventIndex == selectedEventIndex_;
@@ -908,12 +928,75 @@ void PianoRollView::ensureStaticCache() {
       p.setBrush(base);
     }
     p.drawRect(r);
+
+    // ---- THE TIE CONTINUATION, drawn over the note's own span ------------------------------------
+    //
+    // FF5 has NO slur opcode: its slur form is the tie, which holds the voice with no new onset, and the
+    // converter emits an FF7 TIE for it. `writtenTicksOfNote` already folds those ties into the block, so
+    // the note is one long bar and the hold itself was invisible — this marks the part of it that came
+    // from ties. Drawn INSIDE the block, so it reads as "this voice is held here" rather than as a second
+    // note, which a separate bar would claim.
+    if (note.heldInto && note.heldToTick > note.heldFromTick) {
+      const int hx = xForTick(note.heldFromTick);
+      const int hxEnd = xForTick(note.heldToTick);
+      const int hw = hxEnd - hx;
+      if (hw > 0) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(theme_.slurHeld);
+        p.drawRect(QRect(hx, r.top() + 1, hw, std::max(1, r.height() - 2)));
+      }
+    }
+
+    // The 1px track rim, so the colour change does not hide which track the note is on.
+    if (note.inSlur && r.width() >= 3 && r.height() >= 3) {
+      p.setPen(QPen(trackBase, 1.0));
+      p.setBrush(Qt::NoBrush);
+      p.drawRect(r.adjusted(0, 0, -1, -1));
+    }
     // The selection outline is drawn in the cache because it only changes with the selection, which
     // is part of the cache key.
     if (isSelected) {
       p.setPen(QPen(theme_.textPrimary, 1.0));
       p.setBrush(Qt::NoBrush);
       p.drawRect(r.adjusted(0, 0, -1, -1));
+    }
+  }
+
+  // ---- THE SLUR ARCS, drawn after every note so a curve is never buried under the blocks --------
+  //
+  // One arc per note a slur bends INTO, from the note still sounding to that note's own head. Its tail
+  // lands `kSlurOverlapPx` INSIDE the previous note's block, which is the "notation overlapping the
+  // previous note" the user asked for — it is the curve's own tail doing the overlapping, so the notes
+  // keep their real positions and only the figure reads as connected.
+  //
+  // The y comes from the LAYOUT's rows, the same source `noteBoxFor` draws a note from, so the arc cannot
+  // disagree with the note heads it joins by a pixel. A key with no row (outside the drawn range) is
+  // skipped rather than guessed at.
+  {
+    const auto rowTopFor = [this](int key) -> int {
+      for (const auto& row : layout_.rows) {
+        if (row.key == key) return kRulerHeight - cacheScrollY_ + row.y;
+      }
+      return -1;  // no row for this key: the caller skips rather than guessing where it would be
+    };
+    for (const auto& note : layout_.notes) {
+      if (!note.slurredInto) continue;
+      if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
+      const NoteBox to = noteBoxFor(note);
+      if (!to.visible) continue;
+      const int fromY = rowTopFor(note.slurFromKey);
+      const int toY = rowTopFor(note.key);
+      if (fromY < 0 || toY < 0) continue;
+      const int fromX = xForTick(note.slurFromTick) + kSlurOverlapPx;
+      const int toX = to.rect.left();
+      if (toX < fromX) continue;  // a span that runs backwards is not a figure to draw
+      const int lift = std::min(fromY, toY) - kSlurArcLift;
+      QPainterPath arc;
+      arc.moveTo(fromX, fromY);
+      arc.quadTo((fromX + toX) / 2, 2 * lift - (fromY + toY) / 2, toX, toY);
+      p.setBrush(Qt::NoBrush);
+      p.setPen(QPen(theme_.slurCurve, 1.2));
+      p.drawPath(arc);
     }
   }
 
