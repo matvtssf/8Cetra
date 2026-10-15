@@ -5428,6 +5428,138 @@ those three rows; on the current evidence it is the song's own note attacks and 
 S-DSP audio capture would settle it, and this rig cannot take one through the MCP endpoint** (it exposes memory
 reads, not audio) — that is the bound, stated rather than worked around.
 
+---
+
+## 13. Round record — 2026-10-14/15 (FF5's reverb was DRY, and the reason was a split path)
+
+### 13.1 THE COMPLAINT, AND WHY THE CARD WAS RIGHT WHILE THE EAR WAS RIGHT TOO
+
+The user, after the FF6 reverb started working: *"Reverb is working for FF6 but not quite for FF5 yet"*, and then,
+before that, plainly: *"FF5's reverb doesn't play."*
+
+Both statements were true at once, which is what made this hard to see. The **card** read `Reverb Preset: Hall
+(504.5 ms)` — the preset was derived correctly from the song's own EDL. The **audio** had no reverb at all,
+because the preset is only half of what the engine needs: `player.cpp` keeps a per-track `reverbOnOfTrack_` mask,
+`reverb_.setEnabled(...)` follows its any-of, and **the reverb is only processed while it is enabled**. That mask
+is fed exclusively by `0xC2 ReverbOn` / `0xC3 ReverbOff` cues. The FF5 import was emitting neither, so the engine
+never turned the effect on.
+
+**THE IMPORT'S OWN DIAGNOSTIC SAID SO, and it was on screen in my own screenshot run before I read it:**
+
+```
+snes import: reverb cues (per track - the driver's 0xC2 sets that track's voice): none - every channel stays dry
+```
+
+### 13.2 THE MEASUREMENTS THAT MADE IT A DEFECT RATHER THAN A FAITHFUL SILENCE
+
+`scratch/lead/ff5_echo_routing.py`, over all 68 snapshots:
+
+```
+EON != 0 (a voice routed into the echo) : 56 of 68
+EVOL != 0 (the wet path non-silent)     : 64 of 68
+BOTH                                    : 56 of 68
+FLG bit 5 clear (echo enabled)          : 68 of 68
+EDL = 5 (80 ms) in EVERY snapshot ; EFB = 100 of 127 in every snapshot
+EVOL values seen : 20 25 35 37 40 42 45 50 60     EON values seen : 0,1,6,7,9,...,255 (a voice bitmask)
+```
+
+So the cartridge has echo in 56 of its 68 songs. Our import was dry in all of them. The user's own song,
+**"107 The Battle", carries EON = 0x43 (voices 0, 1 and 6 into the echo unit), EVOL = 25, EDL = 5 → depth 2015 of
+10240 = 19.7 % wet at 80 ms.**
+
+### 13.3 THE ROOT CAUSE: A SPLIT PATH, NOT A MISSING DERIVATION
+
+`decodeFf5SpcToFf7` reads the snapshot's DSP block (EON/EVOL/EDL) and sets `echoDelayMs` + `reverbDepth`. That
+code was correct and had been for a round. **The shipped import never called it.**
+
+`decodeFf5SpcToFf7` decodes *and* converts in one call, and the shell cannot use it: the mapping modal has to sit
+between those two steps. So `openSpcBytes` — the function that BOTH the FF5 ROM import (through
+`buildFf5SpcFromRom`) and the `.spc` open route run — calls `decodeFf5SpcSong` then `convertFf5SongToFf7` directly.
+`Ff5ConvertOptions::reverbDepth` therefore kept its **struct default of -1**, and the converter, correctly, emits
+no cue at all for -1.
+
+**The lesson is about where a derivation lives.** A derivation that only one entry point calls is a derivation
+that only one entry point gets; the second entry point does not fail loudly, it silently takes a default. See
+§13.6 for the same shape in the depth scaling.
+
+### 13.4 THE FIX
+
+`ff5EchoStateFromSpc` (`akao_snes_v3_convert.h/.cpp`) is the derivation, exposed once and called by **both** the
+shell's option builder and `decodeFf5SpcToFf7`, so they cannot drift again. It returns the routing (EON), the
+amount (EVOL), the delay (EDL x 16 ms) and the scaled depth.
+
+Two supporting defects were fixed in the same thread:
+
+* **The per-track cues were being dropped.** `$E2 EchoOn` / `$E3 EchoOff` were counted and discarded ("FF7's
+  `0xC2`/`0xC3` are GLOBAL"), which is why a song with echo of its own still routed nothing. They now emit
+  `0xC2` / `0xC3` into the track being walked, exactly as FF4's `$EA`/`$EB` do (§3.4), because the FF7 driver's
+  `0xC2` sets the ECHO SEND of *that track's voice*, not a song-wide flag.
+* **The depth was 0.6 % wet.** Both FF5's `$F5 EchoVolume` and FF6's `$F2 EchoVolume` emitted `{a >> 1, 0}` — the
+  raw byte shifted right, high byte zero — which peaks at 63 of the player's 10240 full-wet scale. FF4's `$D4`
+  already scaled correctly (`EVOL 25/127 → 2016`), which is why this was invisible until an FF5 or FF6 song was
+  listened to. Both now scale `EVOL * 10240 / 127` onto the player's range.
+
+### 13.5 VERIFICATION
+
+* **The import's own line changed**: `none - every channel stays dry` became
+  `t0:ReverbOn@0 t4:ReverbOff@768 t6:ReverbOff@774 t7:ReverbOff@732 (4 track(s))` — the song-level cue at tick 0
+  plus the three tracks whose own `$E3` turns echo off.
+* **The exported PSF carries it** (`psfinfo --disasm`):
+  ```
+  +0x34    op C2  ReverbOn      tick 0
+  +0x35    op EA  ReverbDepth   tick 0    depth 2580
+  +0x350   op C3  ReverbOff     tick 768
+  ```
+* **`tests/ff5_convert.cpp` — 56 checks, 0 failed**, with a gated block on "107 The Battle" that asserts EON 0x43,
+  EDL 5 → 80 ms, EVOL 25 → depth 2015, the song-level `0xC2` at tick 0, and the 0xEA depth of 2015 — **and that
+  the OLD options (defaults) produce no tick-0 cue and no depth at all**, which is the half that lets the check
+  fail. That second conversion is what makes the derived value the *cause* rather than a coincidence.
+* `ctest --test-dir build-ui` — **70/70**.
+* The user confirmed both FF5 and FF6 reverb by ear.
+
+### 13.6 THE DEPTH IS A SONG-LEVEL CONSTANT ON THE ROM PATH, AND THAT IS STILL A SIMPLIFICATION
+
+`buildFf5SpcFromRom` synthesises the `.spc` and has no per-song echo state to write, because `Ff5RomSong` carries
+none — the generated table has no EON/EVOL/EDL fields. It therefore writes a **corpus default** (`EVOL = 0x20`,
+`EON = 0xFF`, `EFB = 100`), so every ROM song derives depth 2580 (25.2 % wet) regardless of its own EVOL. The
+song's own value differs: "The Battle" is EVOL 25 → 2015, "106 Fate in Haze" is EVOL 60 → 4837.
+
+**That is a real accuracy gap and it is the next thing to fix here**: the generator (`tools/make_ff5_table.py`)
+already reads every snapshot, so the per-song EON/EVOL/EDL belong in the generated table beside the track
+pointers. Until then the reverb is present and audible but uniformly 25 % rather than per song.
+
+### 13.7 A LIVE CAPTURE THAT REFUTED ITS OWN HYPOTHESIS, AND FOUND THE PITCH TRACE INSTEAD
+
+The Battle theme's pitch comparison was blocked on "per-sample base rates at `$FB20`". Taken live
+(`scratch/lead/live_ff5_pitch.py`, Mesen headless, ARAM `memory_type=21`, FF5 ROM booting and playing — the same
+route that unlocked FF6's tables):
+
+```
+$FB20 : 111 of 128 words NON-ZERO, 106 DISTINCT, and the values CHANGE between polls
+        first16 = 90E0 7C00 7C00 7C00 A0FC 0000 00C0 0051 EE92 1450 9DB4 7ED0 C006 4F56 D53E 032C
+$1A00 : first 16 bytes are the documented constant (A0E0 x7 then 0000) -> the tuning is uniform, as recorded
+        BUT $1A10..$1A1F is NON-ZERO and varies: fa99e81a 7217683c 10871aa4 eabdd67d
+$1AC0 : the per-slot envelope table, live and matching the decoder's fields:
+        ffe1 ffe1 ffe0 ffec ffe0 ffe0 ffe0 ffe0 fff2 fff0
+$F600 : EIGHT u16 VALUES THAT TRACK THE MUSIC, e.g. 078C 0A8E 0458 0842 03AC 05EE 032A 0322, and they
+        change every poll (F8FF x8 appears as an all-voices-idle sentinel)
+```
+
+**`$FB20` IS REFUTED as a static per-sample base-rate table.** A table of ~40 sample rates is small, stable and
+mostly distinct against a handful of values; this is 128 words of which 111 are non-zero, 106 of them distinct,
+changing between polls — that is live scratch, not a table. Recording the refutation is the point: the address
+should not be proposed as the base-rate source again without a different argument.
+
+**`$F600 + 2v` is the find.** Eight u16 values, one per voice, that change with the music, in a region our decoder
+does not reference at all. If those are the driver's live per-voice pitch registers — and the shape says they are,
+with `F8FF` as the idle sentinel — then the pitch trace the user asked for (*"Do pitch traces in the sequencer,
+compare it to the Battle theme playing back from Mesen 2 MCP"*) is available **as a memory read**, with no audio
+capture needed. **The next measurement is to correlate it against known notes**: play a song with a known melodic
+line, sample `$F600+2v` at the note onsets, and check whether the values are in the S-DSP's 14-bit pitch domain
+(0x1000 = 1.0x playback rate) and proportional to the notated frequencies. That is stated as the next step rather
+than claimed as done, because the values have not yet been tied to notes.
+
+
 
 
 
