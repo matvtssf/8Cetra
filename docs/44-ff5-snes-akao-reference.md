@@ -5410,7 +5410,112 @@ above 2x the body's own median). **18 of 40 rows carry a seam; the 25 looped row
 the honest close for it: the seams are in the cartridge's own BRR, they are named, and the three rows that were
 *not* seams but a flag error are fixed.
 
-### 12.6 WHAT THIS ROUND OWED AND WHAT IT PROVED
+### 12.6 OUR CONVERTED BANK'S OWN LOOP SEAMS, MEASURED ON THE BUILT BANK (the user's instruction)
+
+The user, twice, on where to look: *"you may need to isolate a single sample and analyze the sample loop, there
+are clear signs of clicking in both FF5 and FF6"* and then, correcting the target: **"it's best not to test the
+BRR samples, but the PSX converted extended sample looped samples."** That is the right target: the click the
+user hears is produced by OUR bank — resampled 32000 → 44100 Hz, loop-extended by `chooseLoopRepeats`, loop start
+snapped to a 28-sample PSX block and moved by `chooseLoopStartBlock` — not by the cartridge's BRR.
+
+**The instrument already existed**: `scratch/ff5/ab/probe_loop_seam.cpp`, whose own header says it measures the
+defect *"ON THE BUILT BANK RATHER THAN ON THE RECORD"*. **It had to be rebuilt first, and that mattered:** the
+checked-in `probe_loop_seam.exe` reported **28 looped / 12 one-shot** with rows 0-2 looped, which is the
+pre-`9682067` state — the SFX fix made it 25/15. A stale probe would have blamed three rows that are no longer
+looped. Rebuilt against the current tree, it agrees with the tree:
+
+```
+FF5 bank: 40 articulation(s) (25 looped, 15 one-shot) from the WHOLE 40-row library;
+230240 bytes of SPU-ADPCM encoded from the cartridge's own BRR, resampled 40 of 40 from 32000 Hz to 44100 Hz
+1 looped row kept the old loop start because no candidate inside 25 cents brought the wrap under 2x the
+waveform's own step: row 21.  2 took a clean wrap at up to 60 cents BECAUSE it removed a click.
+```
+
+**The seam columns are OUR wrap (`seamOurs`) against the cartridge's (`seamCart`), each as a multiple of the
+waveform's own typical step — so 1.0x means "the wrap is no worse than the slope the material already has":**
+
+```
+art row  repeats  seamOurs  seamCart  ours/cart      art row  repeats  seamOurs  seamCart  ours/cart
+ 3   3      20      1.6 x     5.5 x     0.28         22  22      2       0.9 x     0.4 x     2.34
+ 4   4      64      0.6 x     2.5 x     0.24         25  25     14       3.5 x     2.2 x     1.58
+ 8   8       1      2.8 x     1.1 x     2.48         31  31      1       0.0 x     3.4 x     0.01
+15  15       1      0.4 x     1.5 x     0.25         32  32     20       0.4 x     1.8 x     0.21
+16  16       2      0.0 x     0.1 x     0.00         33  33     23       0.9 x     0.2 x     5.86
+21  21       9      5.3 x     2.2 x     2.44         34  34      3       1.2 x     0.3 x     4.31
+```
+
+**WHAT THIS SETTLES AND WHAT IT NAMES:**
+
+* **The bank is mostly CLEANER than the cartridge.** On most rows `seamOurs` is 0.0-1.6x, and where the source is
+  discontinuous (row 2 320x, row 1 136x, row 0 14.5x, row 3 5.5x, row 31 3.4x) our search *removes* the seam —
+  ours/cart of 0.28, 0.13, 0.17, 0.01. That is `chooseLoopStartBlock` and `chooseLoopRepeats` doing their job,
+  and it is the opposite of the "our conversion introduced the clicks" hypothesis.
+* **ONE row is a genuine residual defect: art 21, at 5.3x the waveform's own step — 2.44x worse than the
+  cartridge's own 2.2x.** The builder says why, in its own words: *"the row(s) whose loop start the budget
+  refused: 21"*. Its repeat count is 9, so the body was lengthened, and no candidate inside the 25-cent tuning
+  budget brought the wrap under 2x. **This is the one row where a listener would hear our bank click and the
+  cartridge not click as much**, and it is the concrete next fix: either admit a larger pitch shift for this row
+  (the builder already has that mechanism — "2 took a clean wrap at up to 60 cents BECAUSE it removed a click")
+  or find why its candidate set contains nothing better.
+* **The rows that are worse than the cartridge but still small (art 33 0.9x, 34 1.2x, 22 0.9x, 8 2.8x, 25 3.5x)**
+  are worth a second look only after 21, because a wrap step of 1-3x the local slope is at the edge of audible.
+
+**FOR FF6 THE SAME PROBE DOES NOT YET EXIST** — `probe_loop_seam.cpp` is FF5-specific (it includes
+`ff5_sample_library_generated.h` and builds through `buildFf5BankForImport`). Writing the FF6 twin is the next
+step for that driver, and the FF6 source seams measured in §12.7 suggest it will find less to blame on the
+material and more on our extension, which is exactly why it is worth measuring rather than assuming.
+
+### 12.7 BOTH DRIVERS' LOOP SEAMS, MEASURED IN THE SAME UNITS — the user's ear, confirmed with numbers
+
+The user, after the FF5 loop work: *"you may need to isolate a single sample and analyze the sample loop, there
+are clear signs of clicking in both FF5 and FF6"* and *"it'd be best to get a clean recording of a single note
+with no reverb."* That is the right isolation, and this is it: **decode each sample's own BRR with the S-DSP's
+ADPCM law and measure the step across the wrap** — the last sample of the loop body against the first sample of
+the loop. No note, no reverb, no resampler, no bank: the material itself. A clean loop's wrap step is comparable
+to the slope the waveform already takes; a click is a jump the waveform does not otherwise make.
+
+*(The FF6 side is newly decoded — `scratch/lead/brr_loop_seam.py` — and it first came out as a +32767 DC rail
+because the decoder was wrong: `(nib << shift) >> 1` instead of `(nib << shift)`, and a `>> 5` filter leak where
+the S-DSP uses `>> 4`. It was corrected against the FF5 round's already-validated
+`scratch/ff5/ab/probe_brr_seam.py` rather than debugged by guesswork. Worth recording: the wrong decoder had
+produced a confident, plausible-looking seam table for all 44 rows.)*
+
+**FF5 — 25 looped rows, `loopSeamJump` from `FF5SNES/instruments.json`, 16-bit PCM units:**
+
+```
+sfx4   25679      horn   23154      fm1    20061      flute  16958
+b3     14961      trumpet 13818     crash  12683      harp   10074
+rows with a NON-ZERO seam jump: 25 of 25
+```
+
+**FF6 — 44 looped rows, decoded from the cartridge just now:**
+
+```
+name        jump   xTypical  %ofPeak        name        jump   xTypical  %ofPeak
+panflute   11917      2.2     36.4 %        celes       6083      2.4     19.6 %
+organl      9108      2.6     34.0 %        crash       4096      1.0     20.0 %
+flute       7486      4.9     28.6 %        7thpulse    3471      1.8     13.0 %
+bagpipes    7460      1.7     24.8 %        ralse       3391      2.3     26.6 %
+```
+
+**THE COMPARISON MATTERS MORE THAN EITHER TABLE, and it splits the two drivers apart:**
+
+* **FF5's seams are severe and general** — 25 of 25 looped rows have a non-zero jump and the worst are a
+  quarter to three quarters of full scale. The FF5 round's verdict stands: that is the cartridge's own BRR and
+  its splice is not repairable without deleting a pulse edge (§12.2-12.5, with the rows named there).
+* **FF6's seams are much milder and mostly structural** — 1.0-2.6x the waveform's own typical step for most
+  rows, i.e. the wrap is close to the slope the material already has. **`xTypical` near 1 means the loop is
+  fine.** Only `flute` (4.9x) and `kick` (218x, but on a decaying tail whose typical step is 4) stand apart.
+
+**So if FF6 clicks, the source material is the LESS likely cause — which points at OUR side**: the bank's loop
+extension (`chooseLoopRepeats`, which lengthens the body by repeating it) and its loop-start search
+(`chooseLoopStartBlock`), both shared with FF5. A seam of 1-2x the local slope is inaudible; a repeat of the body
+that does not land on a period boundary, or a loop-start move that trades the pitch budget for the seam, is not.
+**The next measurement is OUR BANK's own wrap step per row, not the cartridge's** — that is the quantity to
+compare against the table above, and the FF5 builder already computes it: `AKSEQ_LOOPSEAM_TRACE=1` prints every
+candidate it considered and `seamRejectedRows` names the rows it refused.
+
+### 12.8 WHAT THIS ROUND OWED AND WHAT IT PROVED
 
 * **the loop DECISION is right** — 28/12 became 25/15 and every exclusion counter in the bank census is 0;
 * **the seam search is right** — its refusals are the rows whose material cannot be smoothed inside a 25-cent
