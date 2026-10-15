@@ -456,3 +456,131 @@ own cell and are not part of any measurement above.
    the writer's bytes and asserts all 77 — non-vacuous, since it reports exactly `60 of 77, 17 DECODE-refused`
    with the terminator disabled. The file-level proof R-8 had blocked is taken: song 75 (which carries `$DD`,
    `$F1` and `$F4`) disassembles cleanly carrying `5 x AD`, `4 x E9`, `359 x A3`.
+
+---
+
+## 8. SLURRING — FF5 and FF6, and what "enable it" turned out to mean for each
+
+The request: *"FF4 does not support slurring · FF5 does support a form of slurring · FF6 does support
+slurring the same way as FF7 supports Slurring · We need to enable slurring in FF5 and 6 please. FF5's
+slurring when converted to FF7's music system should work the same way as FF7's music system. The Silent
+Beyond is where it's used most prevalently. In the sequencer, slurring should display as notation overlapping
+the previous note very quickly and all the notes should change colour."*
+
+**Three different answers, because the three drivers express it three different ways, and only one of them
+was actually broken.**
+
+### 8.1 FF6 — the flag was decoded and then DROPPED (fixed, two defects)
+
+`Ff6Note::slur` / `::legato` have been decoded since the FF6 round, and docs/50 §9 counts **9,415 `$E4`
+sites across 45 of the 77 songs**. The emitter used the flag for **nothing**: it reached one census counter
+and one tally line, and every slurred note came out as an ordinary note with a fresh attack.
+
+* **Defect 1 — no state was emitted** (commit `ea7dc61`). The run is now written as FF7's `0xCC SlurOn` /
+  `0xCD SlurOff`. The justification is the two drivers, not the names (docs/49 §8.4, docs/50 §6): FF6's flag
+  re-sets the held latch `$0059` on every note byte so the key-off at `$034C` is skipped, and after the first
+  slurred note consumes the one-shot gate `$005D` the key-on is suppressed too; FF7's `0xCC` retunes the
+  sounding voice instead of re-attacking it, `player.cpp` retargets the previous note's note-off to the end
+  of the slurred note, and its own first note after SlurOn has nothing to bend from — FF6's one-shot gate by
+  a different mechanism. The run is driven by the NOTES, not by the `$E4`/`$E6` bytes, because `$E5`/`$E7`
+  are four-byte `ret` stubs that clear nothing and only a REST clears the flag. The decoder was also
+  corrected: `$E4` clears legato and `$E6` clears slur, as both handler bodies do.
+  **MEASURED (`scratch/lead/ff6_slur_dump.exe`, all 77 ROM songs):** source Note-class notes stamped with
+  `$E4`/`$E6` = **6,028 + 5,352 = 11,380**; FF7 Note events inside a `0xCC..0xCD` window = **11,380**;
+  358 SlurOn and 358 SlurOff, 53 songs with a slur, **0 mismatched songs**, 0 double-SlurOn, 0 stray
+  SlurOff, 0 runs left open. Before the change the inside-count was **0** — no `0xCC` existed at all.
+
+* **Defect 2 — an emitted slur that did NOTHING, and no event count could see it** (commit `7b288b1`).
+  `akao_seq.cpp` applies the driver's two-tick note-off cut only `if (!slur && !legato)`, so the FF7 model's
+  contract is `duration = delta` inside a slur (`akao_seq.h` says so in as many words). The first version
+  emitted the opcodes and *still* wrote `delta - 2`, which leaves a slurred note ending two ticks before the
+  next one begins — at which point `player.cpp`'s `prevNoteEndOfTrack >= e.tick` is false and
+  `edit::slur_spans` returns no span: **the opcode present and the slur absent**, the same shape as the
+  `noteStartMoved` defect this project already records. Fixed by passing the slur state into `pushNote`. The
+  census probe now also checks the *width* of every window: **events cut by the two-tick rule while inside a
+  slur = 0, events left uncut while outside = 0**, where the first counter was non-zero on every one of the
+  53 songs before the fix. *How it was found:* the new layout test's own FF7 fixture was written with
+  `delta - 2` slurred notes and the layout correctly reported **no slur** — the fixture was wrong in the same
+  way the converter was.
+
+### 8.2 FF5 — there is nothing to enable, and that IS the answer
+
+**FF5 AKAO V3 has no slur and no legato opcode.** All 46 commands `$D2`–`$FF` are accounted for with their
+own handlers, and the V2 opcodes that *were* slur (`$F2`/`$F5`) are `End` and `EchoVolume` here
+(`tools/ff5/driver/ff5_driver_reference.md` §4.3, docs/44 §4.3/§4.5 — verified from the driver's own
+46-entry handler and length tables, not from a similarity of names). **FF5's slur form is the TIE**
+(noteIndex 12, `$B4`–`$C2`), which suppresses **both** the key-on and the key-off and re-uses the sounding
+voice — "a slur, arrived at from the note stream rather than from a command", in the reference's own words.
+**The converter already maps a tie to FF7's TIE**, so FF5's slurring already held the voice the way FF7's
+slur holds it, and no `0xCC` was added for FF5: a tie run contains no NoteOn for a slur to bend, so the
+opcode would change nothing audible and would put decorative state in the sequence.
+
+**What WAS missing is the half the user asked for second: the notation did not show it.** That is now fixed
+for all three drivers at once — see §8.3. The Silent Beyond is the song it is visible on: 79 ties, 0
+dangling, and its track 4 is literally `note, $D6 pitch slide, tie, $D6, tie, …`.
+
+**A REAL FINDING, RECORDED AND NOT BUILT ON.** The FF5 note-on path has a SECOND gate that the tie
+explanation does not cover, and it is the analogue of FF6's one-shot gate:
+
+```
+04A7  CMP A,#$10          ; A = 0 here, so this branch is always taken
+04A9  BCS $04B3
+04AB  MOV A,$BA
+04AD  OR  A,$BB
+04AF  AND A,$BF           ; this voice's bit
+04B1  BNE $04BF           ; <<< SKIP the KON and the SRCN reload, keep the pitch write
+```
+
+i.e. a PITCHED note can re-use the sounding voice without a key-on, which is a true slur rather than a tie.
+What sets `$BA|$BB` is **not established**: the driver writes those bytes only at boot (`$0DD8`, `$0DDA`)
+and in the `$17xx` region, and no read of this gate has been traced live. It is therefore NOT used by the
+converter — a conversion built on it would be a guess — and it is recorded here as the one place FF5 could
+still turn out to slur pitched notes after all. **What would decide it:** a live watch of `dp $BA`/`$BB`
+against the note stream in The Silent Beyond's strings, a Mesen trace this round did not take.
+
+### 8.3 The notation: all the notes change colour, and the figure overlaps the previous note
+
+`NoteRect` now carries the figure: `inSlur` (both ends of a `0xCC` span — which is what "all the notes"
+names), `slurredInto` with `slurFromTick`/`slurFromKey` (the curve's geometry), and `heldInto` with the tie
+continuation's own range (FF5's case). The layout fills them from **`edit::slurSpans`** — the same rule the
+Player uses, read from that one function rather than re-derived, because notation that disagrees with the
+sound is a defect this project has recorded once already (docs/11 §11.48–11.49). Pinned by a new
+fixture-free test, `tests/slur_layout.cpp` (20 checks), including the negative control that a plain pair of
+notes carries **no** flag.
+
+The pane draws: every note in the figure in `theme_.slurNote`, with a 1px track rim only where the block is
+big enough for it (below that the rim becomes the block and the colour change vanishes); the note's notation
+extended `kSlurOverlapPx` back into the note it bends from; an arc from the previous note's block to this
+note's head; and the tie continuation in `theme_.slurHeld` inside the note's own span.
+
+**THE ARC WAS DEAD CODE, and only a pixel measurement found it** (commit `fefb0ed`). The first version took
+the curve's tail from `xForTick(slurFromTick)` and its head from the note's `NoteBox` — two derivations of
+the same x, and they disagree: `NoteRect::x` is fixed when the layout is built while `xForTick` resolves
+`pixelsPerTick()` live, which with the default fit zoom resolves against the pane's current width. So
+`toX < fromX` rejected every note. MEASURED three ways: an arcs-ON vs arcs-OFF build **differs by 0
+pixels**; a counter inside the loop read "slurredInto 766, visible 766, drawn 0" on every paint after the
+first (the first drew 766 — a single-shot check would have passed); and after anchoring both ends to
+`noteBoxFor()` — the function that draws the notes — a temporary probe colour in `theme_.slurCurve` counted
+**53,919 pixels on a track with 383 spans against 16 on a control track with 0 spans.**
+
+**LOOKED AT, on the current sources**, with the pane's vertical scroll fitted (`zoomPianoRollV=0.30` in a
+private settings file — the app resolves `akseq-settings.txt` CWD-relatively and reads the newest candidate,
+so the user's own file was never touched):
+`FF7 120 Still More Fighting` track 4 (amber slur notes, a chain of arcs over the slurred passage, tie
+continuations marked; the same shot from the pre-change binary is all pink), `FF6 119 The Serpent Trench`
+track 2 (the whole track is ONE SlurOn run — only a rest clears the flag — so every note is in the figure
+and the arcs chain across the phrase; 766 spans measured by `scratch/lead/slur_layout_census.exe`), and
+`FF5 The Silent Beyond` track 5 (no arcs, correctly — V3 has no slur opcode — and the held notes amber with
+the tie continuation drawn darker inside them).
+
+### 8.4 Standing defect found while testing this, NOT fixed here
+
+**With `--mcp-port` and the SEQUENCER page (`--rail 3`), the GUI thread wedges permanently.** The first
+`akseq_ui_state` answers; every later tool returns *"the GUI thread did not answer within 60000 ms (busy or
+wedged)"*, for ever. It **reproduces on the unmodified `build-ui/ui/akseq-qt.exe` from 00:11**, and it does
+**not** happen without `--mcp-port` (a `--rail 3 --track 4 --report` run paints every two seconds and exits
+cleanly), so it is neither this round's changes nor a user-visible freeze. It is the same class as docs/47's
+U-7. It matters because it removes the debug seam from exactly the pane this round had to verify; the
+screenshots above went through the CLI instead. Next step for whoever picks it up: sample the GUI thread's
+stack while wedged — the step U-7 also left untaken.
+
