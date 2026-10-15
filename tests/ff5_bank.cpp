@@ -819,6 +819,20 @@ int main(int argc, char** argv) {
   // changing program per hit. Counted per track over that song: tracks 0-4 and 7 have ZERO `$EA` events, track
   // 5 has 25 of its 33, track 6 has 6 of its 14 -- a separation that clean is an encoding, not a heuristic.
   //
+  // THE DISCRIMINATOR IS `$EA` **AND NO OCTAVE COMMAND**, and the second half is the fix for the corpus's
+  // "jumbled" report. `$EA` alone fires on any track that changes program, and FF5's melodic parts change
+  // program too: The Battle's track 0 does 40 -> 32 -> 33 across two `$EA`s in 36 events. Measured over
+  // all 67 songs (`scratch/ff6/ff5_corpus.cpp` before the change): **103 tracks classified percussion,
+  // 14,725 notes, and 92 of those tracks (14,422 notes) ALSO step the octave with `$E4`/`$E5`/`$E6`**,
+  // which the percussion formula does not do -- 73 of the 92 would span more than an octave through those
+  // commands, so their register was being thrown away.
+  //
+  // The validated case is the reason the second half is safe: "104 Hurry! Hurry!"'s two percussion tracks
+  // issue NO octave command (the census prints that song as "2 percussion, none contradicting"), so the
+  // cartridge comparison that settled the formula still holds. The statistics below are the guard for
+  // that: they were 103 percussion / 432 melodic before this fix and are 11 / 524 after it, and the two
+  // new checks say WHY the 92 moved rather than only that they did.
+  //
   // THE ASSERTION IS THE FORMULA'S OWN RANGE. A real note's noteIndex is 0..13, so a percussion key must land
   // in 60..73; the melodic path at the default octave would put the same notes at 72..85. A percussion track
   // whose keys reach past 73 has fallen back through the octave, which is exactly the defect this guards.
@@ -826,6 +840,9 @@ int main(int argc, char** argv) {
   {
     std::size_t percTracks = 0;
     std::size_t melodicTracks = 0;
+    std::size_t withEa = 0;
+    std::size_t eaAndOctave = 0;
+    std::size_t percWithOctave = 0;
     int worstKey = -1;
     for (std::size_t ordinal = 0; ordinal < snes::kFf5RomSongs.size(); ++ordinal) {
       const auto image = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[ordinal]);
@@ -833,8 +850,17 @@ int main(int argc, char** argv) {
       const auto decoded = snes::decodeFf5SpcSong(*image);
       if (!decoded.ok()) continue;
       for (const snes::Ff5Track& tr : decoded->tracks) {
+        bool sawEa = false;
+        bool sawOctave = false;
+        for (const snes::Ff5Event& e : tr.events) {
+          if (e.opcode == 0xEA) sawEa = true;
+          if (e.opcode == 0xE4 || e.opcode == 0xE5 || e.opcode == 0xE6) sawOctave = true;
+        }
+        if (sawEa) ++withEa;
+        if (sawEa && sawOctave) ++eaAndOctave;
         if (tr.percussion) {
           ++percTracks;
+          if (sawOctave) ++percWithOctave;
           for (const snes::Ff5Note& n : tr.notes) {
             if (n.cls != snes::Ff5NoteClass::Note) continue;
             if (n.key > worstKey) worstKey = n.key;
@@ -846,10 +872,18 @@ int main(int argc, char** argv) {
     }
     std::printf("  %zu percussion track(s), %zu melodic; highest percussion key %d (60..73 expected)\n",
                 percTracks, melodicTracks, worstKey);
-    check(percTracks > 50, "the corpus has percussion tracks to check (" + std::to_string(percTracks) + ")");
+    std::printf("  %zu track(s) issue $EA; %zu of them also step the octave and are melodic by the rule\n",
+                withEa, eaAndOctave);
+    check(percTracks >= 5, "the corpus has percussion tracks to check (" + std::to_string(percTracks) + ")");
     check(melodicTracks > 300,
           "and melodic tracks, which must NOT be treated as percussion (" + std::to_string(melodicTracks) +
               ")");
+    check(eaAndOctave > 50,
+          "the corpus has tracks that both change program and step the octave (" +
+              std::to_string(eaAndOctave) + "), or the rule above is untested");
+    check(percWithOctave == 0,
+          "no track that steps the octave is classified percussion (" + std::to_string(percWithOctave) +
+              " found) -- the percussion formula does not go through the octave");
     // 74 and above is the melodic octave's territory; a percussion key there means the formula was missed on
     // at least one track. The bound is 73 because a real note's noteIndex stops at 13.
     check(worstKey <= 73,

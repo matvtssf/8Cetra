@@ -851,6 +851,10 @@ struct WalkState {
   int transpose = 0;
   // Set when the track issues  (ProgramChange); see the percussion note in the command path.
   bool percussion = false;
+  // Set when the track issues any of `$E4` Octave / `$E5` OctaveUp / `$E6` OctaveDown. A track that
+  // steps the octave is MELODIC, whatever its program changes say, because the percussion path
+  // (`60 + noteIndex`) does not go through the octave at all -- see the decision after the walk.
+  bool sawOctaveCommand = false;
   // The program the track is currently on, from the $EA operand. -1 until the first one.
   int program = -1;
   std::uint16_t pc = 0;
@@ -1243,8 +1247,12 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
           // melodic one through the octave. KEY_BIAS is 60 (AkaoSnesInstr.h). The transpose is
           // SUBTRACTED on the percussion path and ADDED on the melodic one, which is VGMTrans' own
           // asymmetry rather than a transcription slip.
-          n.key = st.percussion ? (60 + noteIndex - st.transpose)
-                                : (st.octave * 12 + noteIndex + st.transpose);
+          //
+          // THE WALK ALWAYS TAKES THE MELODIC PATH and the percussion formula is applied ONCE after the
+          // track has been walked, where the mode is finally known. It used to switch here on `$EA`, so
+          // a track's notes before its first ProgramChange were melodic and the rest were percussion --
+          // two formulas inside one part, decided by byte order rather than by what the track is.
+          n.key = st.octave * 12 + noteIndex + st.transpose;
         }
         track.notes.push_back(n);
         ++song.noteCount;
@@ -1640,10 +1648,13 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       // `width` already describes these opcodes and the advance at the bottom of the loop is unchanged.
       if (opcode == 0xE4) {
         st.octave = static_cast<int>(spc.aram[(pc + 1u) & 0xFFFF]);
+        st.sawOctaveCommand = true;
       } else if (opcode == 0xE5) {
         ++st.octave;
+        st.sawOctaveCommand = true;
       } else if (opcode == 0xE6) {
         --st.octave;
+        st.sawOctaveCommand = true;
       } else if (opcode == 0xE7) {
         st.transpose = static_cast<std::int8_t>(spc.aram[(pc + 1u) & 0xFFFF]);
       } else if (opcode == 0xE8) {
@@ -1889,13 +1900,42 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // stale test binary reporting 62/62 over a tree that could not link, and a comparison script truncating its
     // own key lists at twenty entries.
     //
-    if (st.percussion) {
+    // ---- THE MODE IS DECIDED HERE, ONCE, AND THE KEYS ARE MADE TO AGREE WITH IT ------------------------
+    //
+    // `$EA` alone is NOT the discriminator, and it was the whole of the FF5 "jumbled" report. It fires on
+    // any track that changes program, and FF5's melodic parts change program too: The Battle's track 0
+    // changes 40 -> 32 -> 33 across two `$EA`s in 36 events. MEASURED over all 67 songs
+    // (scratch/ff6/ff5_corpus.cpp): **103 tracks are classified percussion and carry 14,725 notes, and 92
+    // of those tracks (14,422 notes) ALSO step the octave with `$E4`/`$E5`/`$E6`** -- which the percussion
+    // path does not do. 73 of the 92 would span more than an octave through those commands, so their
+    // register was thrown away: the notes collapse into one octave, which is exactly "the sequences are
+    // jumbled and all over the place".
+    //
+    // The Battle's intro is the case that proves it against a source of truth. Its stream repeats a
+    // four-note figure and steps the octave up before each repeat (`$E5` at ticks 16, 48, 80), and the
+    // user's own MIDI of the same song has the figure CLIMBING an octave each time:
+    // 41,44,47,50 | 53,56,59,62 | 65,68,71,74. We emitted 65,68,71,62 | 65,68,71,62 -- the same pitch
+    // classes at one register, repeating. With the octave commands honoured, the run climbs.
+    //
+    // AND THE VALIDATED CASE IS UNTOUCHED. The rule was measured on "104 Hurry! Hurry!", whose two
+    // percussion tracks issue no octave command at all (the corpus census reports that song as
+    // "2 percussion, none contradicting"), so both stay percussion and the cartridge comparison that
+    // settled the formula still holds.
+    const bool isPercussion = st.percussion && !st.sawOctaveCommand;
+    if (isPercussion) {
       for (Ff5Note& n : track.notes) {
         if (n.cls == Ff5NoteClass::Note) {
           n.key = 60 + n.noteIndex - st.transpose;
         }
       }
       track.percussion = true;
+    } else if (st.percussion) {
+      // A track that changes program AND steps the octave keeps the melodic keys the walk gave it. Named
+      // in the diagnostics rather than left implicit: this is a rule change, and a later reader deserves
+      // to see which tracks it moved.
+      song.diagnostics.emplace_back("track " + dec(static_cast<int>(t)) +
+                                    ": issues $EA (so was classified percussion) but also steps the octave, "
+                                    "so it is melodic; its keys use the octave");
     }
 
     track.octaveAtEnd = st.octave;
