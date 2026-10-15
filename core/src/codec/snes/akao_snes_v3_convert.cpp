@@ -90,21 +90,35 @@ constexpr std::array<std::uint8_t, 15> kFf5NoteLengthsDocumented{
 // two failure modes are not symmetric: calling an OPENING a tail deletes music the user hears as missing notes,
 // while calling a TAIL an opening replays a few notes before the loop. So the default for a short or ambiguous
 // pre-loop is KEEP (the harmless direction), and only a substantial contiguous match drops.
+//
+// ---- AND THE RUN HAD TO BE THE SUFFIX, WHICH IS THE FIX FOR THE MISSING INTROS (docs/53 section 0.13) -----
+//
+// "Appears as ANY contiguous run of the body" is far weaker than the hypothesis it was standing in for. A
+// snapshot that catches a pass mid-way holds the material from the CURSOR TO THE END of that pass, so what
+// sits before the loop point is the body's TAIL -- its LAST `preLoop.size()` notes, which continue into the
+// body's start when the loop wraps. A run that starts anywhere else is a phrase the intro happens to share
+// with the loop, and sharing a phrase is the NORMAL way an intro is built.
+//
+// MEASURED, against the user's own MIDI (`i:\music work\spc\ff5\the battle.mid`; scratch/ff6/ff5_intro.cpp
+// and ff5_bass.py). "The Battle" track 4 (program 34, the bass) lost its first 384 ticks -- 16 of its 142
+// notes -- with the rest rebased to start at tick 0, so the exported track began at its own loop point with
+// its `0xC8` at tick 0. The MIDI's `U220 Bass` carries exactly 142 notes and they match OUR DECODE 142/142 at
+// a constant offset, so the material that was deleted is the song's opening rather than a pass tail: the
+// pre-loop matched because the riff is the body's OPENING phrase. Across the corpus the run rule dropped 175
+// notes over 10 tracks in 7 songs, including 28 of Harvest track 2's 77 -- a third of the part.
 inline constexpr std::size_t kFf5TailMatchMinNotes = 8;
 
 bool ff5PreLoopIsPassTail(std::span<const Ff5Note> preLoop, std::span<const Ff5Note> body) noexcept {
   if (preLoop.size() < kFf5TailMatchMinNotes || preLoop.size() > body.size()) return false;
-  for (std::size_t i = 0; i + preLoop.size() <= body.size(); ++i) {
-    bool same = true;
-    for (std::size_t j = 0; j < preLoop.size(); ++j) {
-      if (body[i + j].key != preLoop[j].key || body[i + j].duration != preLoop[j].duration) {
-        same = false;
-        break;
-      }
+  // THE END OF THE BODY, not a run anywhere in it. See the note above: a cursor caught mid-pass leaves the
+  // body's last notes before the loop point, and only they continue into the body's start.
+  const std::size_t at = body.size() - preLoop.size();
+  for (std::size_t j = 0; j < preLoop.size(); ++j) {
+    if (body[at + j].key != preLoop[j].key || body[at + j].duration != preLoop[j].duration) {
+      return false;
     }
-    if (same) return true;
   }
-  return false;
+  return true;
 }
 
 }  // namespace
