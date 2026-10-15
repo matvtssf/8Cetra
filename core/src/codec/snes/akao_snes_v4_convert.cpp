@@ -89,14 +89,23 @@ struct Build {
   }
 
   // A note, tie or rest. FF7's tie carries no pitch of its own: it extends the note before it.
-  void pushNote(std::uint8_t opcode, Category cat, const char* mnemonic, int ticks, int key) {
+  //
+  // `slurred` IS THE TARGET'S OWN LAW, not a preference: `akao_seq.cpp` applies the driver's two-tick
+  // note-off cut only `if (!slur && !legato)`, so an event written while `0xCC`/`0xD0` is in force keeps its
+  // FULL written span in the model. Emitting `ticks - 2` inside a slur run would leave the previous note
+  // ending two ticks before the slurred note begins, and then neither `player.cpp` ("is a note still
+  // sounding to bend from") nor `edit::slur_spans` would find the slur at all — the opcode would be there
+  // and the slur would not. The state is the one in force WHEN THE EVENT IS REACHED, which is why the caller
+  // passes the post-transition value.
+  void pushNote(std::uint8_t opcode, Category cat, const char* mnemonic, int ticks, int key,
+                bool slurred = false) {
     Event e;
     e.opcode = opcode;
     e.category = cat;
     e.mnemonic = mnemonic;
     e.tick = tick;
     e.deltaTime = ticks;
-    e.duration = std::max(ticks - 2, 0);
+    e.duration = slurred ? std::max(ticks, 0) : std::max(ticks - 2, 0);
     e.key = key;
     e.operandBytes = 0;
     ff7->events.push_back(e);
@@ -204,8 +213,9 @@ constexpr int kFf7DepthMaxWithoutWideRange = 127;
 }
 
 // Emit one FF6 note/rest/tie as one or two FF7 events. `kind` decides what the PARTS mean: a split note
-// is note + TIE, a split rest is rest + rest, a split tie is tie + tie.
-void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, Tally& tally) {
+// is note + TIE, a split rest is rest + rest, a split tie is tie + tie. `slurred` is the target's slur state
+// as of this event — see `Build::pushNote`, where it decides whether the two-tick cut applies.
+void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, bool slurred, Tally& tally) {
   const Ff6LengthSplit split = ff6SplitNoteLength(ff6Ticks);
   const int parts = split.parts > 0 ? split.parts : 1;
   if (split.parts <= 0) tally.bump("a duration the FF7 length table cannot express");
@@ -217,19 +227,19 @@ void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, Tally& tally) 
       const int clamped = std::clamp(key, 0, kFf6Ff7KeyMax);
       if (clamped != key) tally.bump("note key clamped to FF7's 191 ceiling");
       ensureOctave(build, clamped / 12);
-      build.pushNote(ff6Ff7NoteOpcode(clamped, index), Category::Note, "Note", ticks, clamped);
+      build.pushNote(ff6Ff7NoteOpcode(clamped, index), Category::Note, "Note", ticks, clamped, slurred);
       build.haveSounding = true;
     } else if (kind == Kind::Rest) {
-      build.pushNote(ff6Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1);
+      build.pushNote(ff6Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1, slurred);
       build.haveSounding = false;
     } else {
       // A tie extends the note before it. With nothing sounding it cannot, so it becomes a rest and is
       // counted - the same decision FF5's converter makes and for the same reason.
       if (!build.haveSounding) {
         tally.bump("a tie with no preceding sounding note became a rest");
-        build.pushNote(ff6Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1);
+        build.pushNote(ff6Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1, slurred);
       } else {
-        build.pushNote(ff6Ff7TieOpcode(index), Category::Tie, "Tie", ticks, -1);
+        build.pushNote(ff6Ff7TieOpcode(index), Category::Tie, "Tie", ticks, -1, slurred);
       }
     }
   }
@@ -807,7 +817,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
             key += it->second;
           }
         }
-        emitNoteLike(build, note.duration, kind, key, tally);
+        emitNoteLike(build, note.duration, kind, key, build.slurEmitted, tally);
         continue;
       }
 
