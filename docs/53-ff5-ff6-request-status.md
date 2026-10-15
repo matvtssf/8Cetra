@@ -584,3 +584,49 @@ U-7. It matters because it removes the debug seam from exactly the pane this rou
 screenshots above went through the CLI instead. Next step for whoever picks it up: sample the GUI thread's
 stack while wedged — the step U-7 also left untaken.
 
+### 8.5 ADSR into the PSF export — MEASURED, and NO divergence reproduced
+
+The second half of the request: *"One thing I'm noticing also is ADSR is not working correctly when
+converted to PSF. It's not a priority but would be nice if fixed."*
+
+**The export path is faithful, on the song measured.** The same sequence bytes are interpreted by two
+consumers — this application's Player, and the reference PSX driver inside the exported PSF — and the words
+they give a voice are **identical**:
+
+| | ADSR low | ADSR high |
+|---|---|---|
+| our Player, at the **NoteOn** cue (The Silent Beyond, tracks 1–3) | `0x008F` | `0x4CC5` |
+| the PSF driver, in the exported file (FF5-SPU-Player trace, 12 s) | `0x008F` | `0x4CC5` |
+
+Decoded: attack rate 0 (instant), decay 8, sustain level 15 (100 %), sustain rate 51 **decreasing**, release
+5, linear release. Those are the converter's own per-instrument values — the exported sequence carries
+`0xAD`/`0xB0`/`0xB1` per program change (`psfinfo --disasm` shows the groups, with sustain rate 127 for the
+program-32 track and 51 for the program-34 tracks, i.e. the `$1AC0` table's differing field and nothing
+else), and the driver applies them.
+
+HOW IT WAS MEASURED, because "ADSR is wrong" is not a check:
+  * the app's own register log for the song — the seam can be used on the SONGS page, which is why this was
+    possible despite §8.4 — which shows the Program cue at `0x00FF`/`0x5FC5` (the bank's default), the
+    `ADSR` cue unchanged, and the **NoteOn** cue at `0x008F`/`0x4CC5`: the sequence's envelope is composed
+    onto the voice exactly at key-on, which is what the converter intends;
+  * the PSF-SPU-Player's trace of the EXPORTED file (`scratch/lead/psf_adsr_words.py` over
+    `scratch/verify/psf-cache/ff5-silentbeyond.12s.jsonl`), which reports the same two words for every
+    active voice.
+
+**TWO THINGS STILL WORTH KNOWING, recorded rather than changed:**
+  1. **FF5 and FF6 never emit `0xB2 AdsrReleaseRate`; FF4 (V1) does** — `akao_snes_v1.cpp:1082` pushes
+     `0x04` with the reason "Release in ADSR must NEVER ring out: note-offs must quick-cut (field 4 =
+     4.7 ms)". In the export measured here the effective release is **5**, taken from the FF7 bank's
+     articulation, so it is already a quick cut and this is not the cause of a ringing complaint on this
+     song. Changing it for FF5/FF6 would also need a *measured* source release for those two drivers (their
+     S-DSP GAIN writes are not in the driver reference at all, and the S-DSP's post-boot GAIN is what
+     decides it), and this project does not invent that number.
+  2. **The attack/sustain MODE opcodes (`0xB7`/`0xBB`/`0xBF`) are never emitted**, so the LINEAR columns of
+     the docs/46 tables are paired with linear mode. That is self-consistent rather than wrong — the tables
+     are `kFf5AttackRateToFf7` (linear) and `kFf5AttackRateToFf7Exp` with mode `0x04`, and mixing a column
+     with the other mode is what docs/46 warns against — but it is *not* the column docs/46 recommends.
+
+**What would move this forward:** the song and instrument where the envelope sounds wrong. Everything
+software-side is verified end to end for The Silent Beyond; a report naming a song is the same ask this
+document already carries for the wrong-samples item (§ item 5).
+
