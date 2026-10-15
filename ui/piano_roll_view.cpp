@@ -38,6 +38,13 @@ PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
   setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
   viewport()->setAutoFillBackground(false);
   viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
+  // NAMED SO A CHECK CAN ADDRESS IT. The notation is the one pane a screenshot cannot verify by itself:
+  // its vertical scroll decides whether any note is on screen at all, and a selected track whose notes sit
+  // below the visible rows paints an empty grid that looks exactly like a pane that draws nothing. The
+  // debug seam's `akseq_ui_geometry` / `akseq_ui_wheel` address widgets BY NAME, and this pane had none —
+  // so the scroll could not be moved from a script and the first attempt at this very check captured the
+  // empty grid. The name is the one the seam reports.
+  setObjectName(QStringLiteral("notationPane"));
 }
 
 void PianoRollView::setTheme(const Theme& theme) {
