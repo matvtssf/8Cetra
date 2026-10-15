@@ -5460,12 +5460,40 @@ art row  repeats  seamOurs  seamCart  ours/cart      art row  repeats  seamOurs 
 * **The rows that are worse than the cartridge but still small (art 33 0.9x, 34 1.2x, 22 0.9x, 8 2.8x, 25 3.5x)**
   are worth a second look only after 21, because a wrap step of 1-3x the local slope is at the edge of audible.
 
-**FOR FF6 THE SAME PROBE DOES NOT YET EXIST** — `probe_loop_seam.cpp` is FF5-specific (it includes
-`ff5_sample_library_generated.h` and builds through `buildFf5BankForImport`). Writing the FF6 twin is the next
-step for that driver, and the FF6 source seams measured in §12.7 suggest it will find less to blame on the
-material and more on our extension, which is exactly why it is worth measuring rather than assuming.
+**FOR FF6 THE PROBE DID NOT EXIST, SO IT WAS WRITTEN** — `scratch/ff6/probe_ff6_loop_seam.cpp`, the same
+measurement on FF6's built bank (it needs a song title, because FF6's program map is per song, so it walks all
+77 song banks and reports the library's own rows). 44 looped articulations measured, and the result has the same
+SHAPE as FF5's:
 
-### 12.7 BOTH DRIVERS' LOOP SEAMS, MEASURED IN THE SAME UNITS — the user's ear, confirmed with numbers
+```
+art  sample        body  seamOurs  %ofPeak     art  sample        body  seamOurs  %ofPeak
+41   kick          5292    27.5x      8.3 %     12   cello        13160     3.0x     12.3 %
+43   tbell         4984    12.4x    104.2 %     56   Relm          6720     2.2x     15.9 %
+ 7   epianotone    5824     5.9x     18.5 %      3   (row 3)       1764     2.1x      6.4 %
+37   dguit         6048     3.3x     18.6 %     58   10276         367      2.0x     17.8 %
+clean (<= 2x the body's own step): 2695 of 3388 rows ; >4x: 231 rows (3 unique articulations)
+```
+
+**`tbell` IS THE ONE TO LOOK AT: its wrap is a FULL-SCALE jump — 104.2 % of the body's own peak**, i.e. the loop
+sends the waveform from one rail toward the other. That is a loud click, and it is in OUR bank, not the
+cartridge's: the FF6 builder's own comment (akao_bank.cpp, above the call) records that rounding to the nearest
+block put a discontinuity on **21 of these 44 rows where the cartridge's own BRR has one on 3**, and that the
+search takes that to **2 UNCAPPED** — while an uncapped search moved the pitch correction by up to -107 cents,
+which is the user's separate tuning complaint. So the two rows left are exactly the ones the quarter-tone budget
+refuses.
+
+**BOTH DRIVERS THEREFORE HAVE THE SAME ONE RESIDUAL DEFECT, NAMED:**
+
+| driver | the row(s) | our seam | cartridge's | why |
+| --- | --- | --- | --- | --- |
+| FF5 | art 21 (`b3`) | 5.3x | 2.2x | builder: *"the row(s) whose loop start the budget refused: 21"* |
+| FF6 | `tbell` (art 43) | 12.4x, **104 % of peak** | not in the cartridge's discontinuous set | the 2 rows the search leaves uncapped |
+
+The FF5 builder already contains the escape hatch — *"2 took a clean wrap at up to 60 cents BECAUSE it removed a
+click (>= 4x to < 2x the waveform's own step)"* — so the mechanism exists and is simply **not firing for these
+rows**. That is the next fix, and it is now a named, measured target in both drivers rather than a symptom.
+
+### 12.7 BOTH DRIVERS' SOURCE MATERIAL, MEASURED IN THE SAME UNITS — the user's ear, confirmed
 
 The user, after the FF5 loop work: *"you may need to isolate a single sample and analyze the sample loop, there
 are clear signs of clicking in both FF5 and FF6"* and *"it'd be best to get a clean recording of a single note
