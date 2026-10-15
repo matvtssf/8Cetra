@@ -31,31 +31,43 @@ Ff5RomProbe probeFf5Rom(std::span<const std::uint8_t> rom) {
     p.reason = "not a 1 MB+ Super Famicom image";
     return p;
   }
-  // THE TITLE IS NECESSARY BUT NOT SUFFICIENT. It is the same bytes the sample-extraction profile
-  // trusts and it survives a renamed dump, but on its own it would accept a hacked image whose driver
-  // had moved, and every ARAM address in the table would then be wrong.
-  if (std::memcmp(rom.data() + 0xFFC0, "FINAL FANTASY 5", 15) != 0) {
-    p.reason = "the internal title is not FINAL FANTASY 5";
-    return p;
-  }
-  // AND THE DRIVER MUST BE WHERE THE ADDRESSING ASSUMES. A stretch of zeroes at the base means this
-  // is not the image the table was built against, so refuse rather than decode nonsense.
+  // THE DRIVER IMAGE IS THE IDENTITY, NOT THE CARTRIDGE'S NAME.
+  //
+  // WHAT WAS HERE, AND WHY IT IS GONE. This probe required the internal title at file 0xFFC0 to read
+  // `FINAL FANTASY 5`. That is a GAME NAME rather than a fact about the music system: it refused a
+  // translated, renamed or differently-dumped image of the same game, and it refused any other cartridge
+  // that carries the same AKAO SNES V3 driver in the same place -- a music system this build can already
+  // read. The identity a driver probe should test is the DRIVER.
+  //
+  // WHAT REPLACES IT. The driver's own bytes, compared against the image this tree's generated table was
+  // built from. `tools/ff5/driver/ff5_driver_reference.md:26` gives the mapping -- file offset =
+  // 0x4044F + ARAM address, valid for ARAM $0000-$18FF -- and MEASURED against the tree's own ROM copy,
+  // ARAM $0200-$18FF is byte-identical: 0 of 5888 bytes differ. The low 512 bytes are the driver's
+  // RUNTIME STATE and are deliberately outside the comparison, exactly because a snapshot's copy of them
+  // differs per song (measured: 505 of 512 differ).
+  //
+  // THE SECOND FACT THE TITLE NEVER COULD PROVE: the driver must be where the generated per-song table's
+  // ARAM addresses assume. These bytes say that directly.
   const std::uint32_t base = kFf5RomDriverBase;
-  if (base + 64 > rom.size()) {
-    p.reason = "the image is too small to hold the driver at 0x4044F";
+  constexpr std::size_t kFingerprintFirst = 0x0200;
+  constexpr std::size_t kFingerprintLast = 0x1900;  // the documented valid window ends at ARAM $18FF
+  if (base + kFingerprintLast > rom.size()) {
+    p.reason = "the image is too small to hold the driver image at 0x4044F";
     return p;
   }
-  int nonzero = 0;
-  for (int i = 0; i < 64; ++i) {
-    if (rom[base + i] != 0) ++nonzero;
+  std::size_t differing = 0;
+  for (std::size_t i = kFingerprintFirst; i < kFingerprintLast; ++i) {
+    if (rom[base + i] != kFf5DriverImage[i]) ++differing;
   }
-  if (nonzero < 32) {
-    p.reason = "the driver region at 0x4044F is mostly empty";
+  if (differing != 0) {
+    p.reason = "the driver image at 0x4044F is not the AKAO SNES V3 image this song table was built "
+               "against (" + std::to_string(differing) + " of " +
+               std::to_string(kFingerprintLast - kFingerprintFirst) + " bytes differ)";
     return p;
   }
   p.isFf5Rom = true;
   p.songCount = kFf5RomSongs.size();
-  p.reason = "Final Fantasy V, driver image present at 0x4044F";
+  p.reason = "the AKAO SNES V3 driver image is present at 0x4044F, byte for byte";
   return p;
 }
 

@@ -62,8 +62,11 @@
 
 namespace akseq::codec::snes {
 
-// The ROM this table is valid for. `probeFf5Rom` checks the internal title and that the driver is
-// present, so a different revision is REFUSED rather than decoded into the wrong songs.
+// The ROM this table is valid for, named for the record. It is NOT the probe's test: `probeFf5Rom`
+// identifies the image by the DRIVER IMAGE's own bytes at `kFf5RomDriverBase` (ARAM $0200-$18FF, compared
+// against the generated `kFf5DriverImage`), so a renamed, translated or differently-dumped image of the
+// same music system is accepted, and a different game is refused by that driver comparison rather than by
+// its cartridge name.
 inline constexpr const char* kFf5RomSha1 = "e937b54fff99838e2e853697e4f559359aa91fd6";
 
 // ROM offset of the driver copy for ARAM $0000, from docs/44 section 2.5, confirmed here by content:
@@ -84,8 +87,9 @@ struct Ff5RomProbe {
   std::string reason;
 };
 
-// Is this the FF5 ROM the table is valid for? Checks the internal title and that the driver image is
-// present where the addressing assumes it is.
+// Is this an image the generated song table describes? Checks the DRIVER IMAGE, byte for byte, at the
+// offset the addressing assumes -- never the cartridge's internal title, which is a game name rather than
+// a fact about the music system (see the probe's own comment).
 [[nodiscard]] Ff5RomProbe probeFf5Rom(std::span<const std::uint8_t> rom);
 
 // Synthesise the `.spc` image for one table entry, or an error naming the check that failed.

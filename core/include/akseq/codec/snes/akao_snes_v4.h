@@ -92,17 +92,40 @@ inline constexpr std::uint32_t kFf6DriverRomBase = 0x050710;
 inline constexpr std::uint16_t kFf6DriverAramBase = 0x0200;
 inline constexpr std::uint32_t kFf6RomAramDelta = 0x050510;
 
-// 5,888 bytes: the window that is byte-for-byte equal in ARAM and in the ROM, ending at ARAM $19B6.
+// 6,070 bytes (0x17B6): the window that is byte-for-byte equal in ARAM and in the ROM, ARAM $0200
+// through $19B5. (The comment here used to say 5,888, which is 0x1700 -- the FF5 driver's window -- and
+// not this expression's value; the expression was right and the sentence was wrong.)
 inline constexpr std::uint32_t kFf6DriverImageBytes = 0x19B6 - 0x0200;
 
 // The driver's own static tables, each read from the ROM at an address the round proved rather than
 // inferred. Named here because every one of them is a place where an off-by-one changes the music
 // silently: a wrong ladder address still yields plausible lengths, and a wrong length-table address
 // desynchronises the whole walk at the first command it crosses.
-inline constexpr std::uint32_t kFf6RomNoteLadder = 0x051CE1;        // ARAM $17D1, 14 bytes
-inline constexpr std::uint32_t kFf6RomPitchTable = 0x051C9F;       // ARAM $178F, 12 x u16
-inline constexpr std::uint32_t kFf6RomHandlerTable = 0x051D91;     // ARAM $1881, 60 x u16
-inline constexpr std::uint32_t kFf6RomCommandLengths = 0x051E09;   // ARAM $18F9, 60 bytes
+//
+// THE ABSOLUTE ADDRESSES ARE THE FF6 IMAGE'S, AND THEY ARE DERIVED RATHER THAN TRANSCRIBED. The driver
+// image is uploaded to ARAM `$0200`, so every table's place in the cartridge is `driverRomBase + (aram -
+// $0200)`. The `...InDriver` constants below are that difference, and the absolute constants the rest of
+// the tree already uses are built from them -- which is what lets the SAME decode work for an image whose
+// driver sits somewhere else, once the driver's own base has been found in it.
+inline constexpr std::uint32_t kFf6NoteLadderInDriver = 0x17D1 - kFf6DriverAramBase;      // ARAM $17D1
+inline constexpr std::uint32_t kFf6PitchTableInDriver = 0x178F - kFf6DriverAramBase;      // ARAM $178F
+inline constexpr std::uint32_t kFf6CommandLengthsInDriver = 0x18F9 - kFf6DriverAramBase;  // ARAM $18F9
+
+inline constexpr std::uint32_t kFf6RomNoteLadder = kFf6DriverRomBase + kFf6NoteLadderInDriver;
+inline constexpr std::uint32_t kFf6RomPitchTable = kFf6DriverRomBase + kFf6PitchTableInDriver;
+inline constexpr std::uint32_t kFf6RomCommandLengths = kFf6DriverRomBase + kFf6CommandLengthsInDriver;
+
+// WHERE NO DRIVER IMAGE WAS LOCATED. `buildFf6AramImage` and `decodeFf6RomSong` read the driver's own
+// tables when they can and fall back to the documented ones when they cannot; this is the value that says
+// "not located", so the reads are skipped rather than pointed at an unrelated stretch of the cartridge.
+inline constexpr std::uint32_t kFf6DriverBaseUnknown = 0;
+
+// THE FF6 IMAGE'S OWN ADDRESSES ARE THE DERIVED ONES, and this is where a transcription error would be
+// caught: these are the numbers docs/49 section 2.1 records, written once, so moving a base without moving
+// a table cannot pass unnoticed.
+static_assert(kFf6RomNoteLadder == 0x051CE1, "the note ladder's derived address moved");
+static_assert(kFf6RomPitchTable == 0x051C9F, "the pitch table's derived address moved");
+static_assert(kFf6RomCommandLengths == 0x051E09, "the command-length table's derived address moved");
 
 // ARAM base the song's own bytes relocate TO. The sequence-init routine at ARAM $0AC3 hard-codes
 // `#$24`/`#$1c` as the ARAM base, so this is the driver's own number and not a choice of ours.
@@ -388,8 +411,14 @@ struct Ff6AramImage {
 // Build the image for one song from the ROM. Fails rather than assembling something partial: a song
 // whose track region runs past the end of the ROM, or whose header does not sit where the table says,
 // is an error the caller must see.
-[[nodiscard]] base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
-                                                          const Ff6RomSong& song);
+//
+// `driverRomBase` IS WHERE THIS IMAGE'S COPY OF THE DRIVER SITS, and it is a parameter for the reason the
+// whole round exists: the FF6 cartridge's own address (0x050710) is a fact about ONE cartridge. A caller
+// that has FOUND the driver in its image passes the address it found; `kFf6DriverBaseUnknown` says the
+// driver's ROM copy was not located, and then the copy is skipped and the documented tables are used.
+[[nodiscard]] base::Result<Ff6AramImage> buildFf6AramImage(
+    std::span<const std::uint8_t> rom, const Ff6RomSong& song,
+    std::uint32_t driverRomBase = kFf6DriverRomBase);
 
 // --- decoding --------------------------------------------------------------------------------
 
@@ -399,11 +428,12 @@ struct Ff6DecodeOptions {
   std::size_t maxEventsPerTrack = 0;
 };
 
-// Decode one song from the ROM. The driver image is read from the ROM's own copy, so the tables the
-// decoder uses are the cartridge's rather than a transcription of them.
+// Decode one song from the ROM. The driver's own tables are read from the cartridge's copy when one has
+// been located, and the documented values are used when it has not -- see `driverRomBase` above.
 [[nodiscard]] base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom,
                                                     const Ff6RomSong& song,
-                                                    const Ff6DecodeOptions& options = {});
+                                                    const Ff6DecodeOptions& options = {},
+                                                    std::uint32_t driverRomBase = kFf6DriverRomBase);
 
 // --- helpers exposed for tests ---------------------------------------------------------------
 

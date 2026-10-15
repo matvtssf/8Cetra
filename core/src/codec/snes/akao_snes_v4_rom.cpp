@@ -1,7 +1,38 @@
-// Akao Sequencer - FF6 song loading FROM THE ROM. See the header for why this is shorter than FF5's.
+// Akao Sequencer - AKAO SNES V4 songs loaded FROM THE ROM. See the header for why this is shorter than
+// FF5's.
+//
+// =============================================================================================
+// WHAT THIS FILE USED TO BE, AND WHY THE PROBE CHANGED
+// =============================================================================================
+//
+// `probeFf6Rom` used to require the cartridge's internal title to read `FINAL FANTASY 6`, and then to find
+// the driver window at file 0x050710 and the note ladder at 0x051CE1. The title is a GAME NAME, not a fact
+// about the music system: it refused a translated, renamed or differently-dumped image of the same game,
+// and it refused every other cartridge carrying the same AKAO SNES V4 driver. The two addresses are facts
+// about ONE cartridge, so a game whose driver is assembled somewhere else failed on them too.
+//
+// WHAT REPLACES IT. Two content tests, neither of which mentions a game:
+//
+//   * THE DRIVER'S OWN NOTE LADDER, searched for ANYWHERE in the image. It is fourteen bytes of a
+//     distinctive non-monotone shape (docs/49 section 2.1), and MEASURED over the three SNES images in
+//     this tree it occurs exactly ONCE in the FF6 image (0x051CE1) and not at all in FF4's or FF5's. The
+//     place it is found IS the driver's base: every one of the driver's static tables sits at
+//     `base + (aram - $0200)`, which is how the decode reads tables from a driver that is not at FF6's
+//     address.
+//   * THE V4 SONG HEADERS the format puts in the cartridge, found by the same predicate
+//     `tools/make_ff6_rom_songs.py` used to build the generated table. A cartridge carrying this driver
+//     carries songs in this shape; one that does not is refused rather than decoded into noise.
+//
+// The generated table stays, and is still the answer for the FF6 image itself: it holds the 77 TITLES and
+// the verified flags that research established, and a discovered header has no title at all. Which of the
+// two answers is decided by `ff6ImageIsTheGeneratedTable` -- by checking the image's bytes against the
+// table, never by the image's name.
 
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -16,59 +47,195 @@ base::Result<T> failed(base::Code code, std::string detail) {
   return r;
 }
 
+// THE DRIVER'S NOTE LADDER, transcribed from docs/49 section 2.1 and used here as the driver's own
+// fingerprint. It is a length table, so it is deliberately non-monotone: an image that merely happens to
+// hold fourteen plausible byte values cannot match it by accident, and MEASURED it occurs once in the FF6
+// image and nowhere in the FF4 or FF5 images.
+constexpr std::array<std::uint8_t, 14> kNoteLadder{0xC0, 0x60, 0x40, 0x48, 0x30, 0x20,
+                                                   0x24, 0x18, 0x10, 0x0C, 0x08, 0x06,
+                                                   0x04, 0x03};
+
+// THE V4 HEADER PREDICATE'S BOUNDS. `span >= 0x10` is the generated table's own rule; the window must be a
+// 64 KiB ROM bank base because the header's first field is an address RELATIVE to the window the song was
+// copied into.
+constexpr std::uint32_t kV4MinSpan = 0x10;
+constexpr std::uint32_t kV4HeaderBytes = 0x24;
+
+std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
+  return static_cast<std::uint16_t>(bytes[at] | (static_cast<std::uint16_t>(bytes[at + 1]) << 8));
+}
+
+// ONE CANDIDATE HEADER, tested exactly as the generated table's own provenance note records: the header
+// sits 0x24 bytes BEFORE the track region it describes, the window it is relative to is a bank base, every
+// one of the eight track pointers is either the end address (this format's NULL) or inside the span, and
+// the whole region fits in the image.
+bool v4HeaderAt(std::span<const std::uint8_t> rom, std::size_t at, Ff6RomSong* out) {
+  if (at + kV4HeaderBytes > rom.size()) return false;
+  const std::uint32_t regionAddr = readU16(rom, at);
+  const std::uint32_t endAddr = readU16(rom, at + 2);
+  const std::uint32_t span = (endAddr - regionAddr) & 0xFFFFu;
+  if (span < kV4MinSpan) return false;
+  // `window = header + 0x24 - regionAddr`, computed signed because a region address larger than the header
+  // offset would otherwise wrap: the song was copied INTO the window at that address, so the header is
+  // `regionAddr` bytes into it.
+  const std::int64_t window = static_cast<std::int64_t>(at) + kV4HeaderBytes -
+                              static_cast<std::int64_t>(regionAddr);
+  if (window <= 0 || (window & 0xFFFF) != 0) return false;
+  if (static_cast<std::uint64_t>(window) + regionAddr + span > rom.size()) return false;
+
+  int trackCount = 0;
+  for (int t = 0; t < 8; ++t) {
+    const std::uint32_t pointer = readU16(rom, at + 4 + 2 * static_cast<std::size_t>(t));
+    if (pointer == endAddr) continue;  // a pointer equal to the end address is NULL, not invalid
+    if (((pointer - regionAddr) & 0xFFFFu) >= span) return false;
+    ++trackCount;
+  }
+  if (trackCount == 0) return false;
+
+  if (out != nullptr) {
+    Ff6RomSong song;
+    // NO TITLE. The cartridge names none of its songs; the FF6 table's titles came from research and are
+    // only attached when the image really is the FF6 one.
+    song.title = "";
+    song.romHeader = static_cast<std::uint32_t>(at);
+    song.romTrackRegion = static_cast<std::uint32_t>(at) + kV4HeaderBytes;
+    song.window = static_cast<std::uint32_t>(window);
+    song.trackRegionAddr = static_cast<std::uint16_t>(regionAddr);
+    song.endAddr = static_cast<std::uint16_t>(endAddr);
+    song.span = static_cast<std::uint16_t>(span);
+    song.trackCount = static_cast<std::uint8_t>(trackCount);
+    // The V4 note-class assignment is the driver's, not the song's; `kFf6Index12IsTie` is where the
+    // assumption is documented.
+    song.index12IsTie = 1;
+    *out = song;
+  }
+  return true;
+}
+
+// THE WHOLE-IMAGE SCAN. One byte at a time, because a V4 header can sit at an ODD offset (the generated
+// table's provenance note records it as one of the four traps).
+std::vector<Ff6RomSong> scanV4Songs(std::span<const std::uint8_t> rom) {
+  std::vector<Ff6RomSong> out;
+  if (rom.size() < kV4HeaderBytes) return out;
+  for (std::size_t at = 0; at + kV4HeaderBytes <= rom.size(); ++at) {
+    Ff6RomSong song;
+    if (v4HeaderAt(rom, at, &song)) out.push_back(song);
+  }
+  return out;
+}
+
+}  // namespace
+
+std::uint32_t findFf6DriverRomBase(std::span<const std::uint8_t> rom) {
+  if (rom.size() < kNoteLadder.size()) return kFf6DriverBaseUnknown;
+  const auto found = std::search(rom.begin(), rom.end(), kNoteLadder.begin(), kNoteLadder.end());
+  if (found == rom.end()) return kFf6DriverBaseUnknown;
+  const std::size_t at = static_cast<std::size_t>(found - rom.begin());
+  if (at < kFf6NoteLadderInDriver) return kFf6DriverBaseUnknown;
+  return static_cast<std::uint32_t>(at - kFf6NoteLadderInDriver);
+}
+
+std::vector<Ff6RomSong> discoverFf6Songs(std::span<const std::uint8_t> rom) { return scanV4Songs(rom); }
+
+namespace {
+
+// IS THIS THE IMAGE THE GENERATED TABLE DESCRIBES? Asked as a question about BYTES, never about the
+// cartridge's name: every one of the 77 entries must have its header, window, region address, end address
+// and track region where the table says. A single entry out of place means the table's titles and offsets
+// are not this image's, and the caller must fall back to what the image itself says.
+bool ff6ImageIsTheGeneratedTable(std::span<const std::uint8_t> rom) {
+  for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+    const Ff6RomSong& s = kFf6RomSongs[i];
+    if (s.romTrackRegion != s.romHeader + kV4HeaderBytes) return false;
+    if (static_cast<std::uint64_t>(s.romTrackRegion) + s.span > rom.size()) return false;
+    if (readU16(rom, s.romHeader) != s.trackRegionAddr) return false;
+    if (readU16(rom, s.romHeader + 2) != s.endAddr) return false;
+    if (static_cast<std::uint32_t>(s.window) + s.trackRegionAddr != s.romTrackRegion) return false;
+  }
+  return true;
+}
+
+// The internal title, trimmed the way a cartridge pads it, purely so a caller can say what it found.
+std::string reportTitle(std::span<const std::uint8_t> rom) {
+  if (rom.size() < 0xFFC0 + 21) return {};
+  std::string title(reinterpret_cast<const char*>(rom.data() + 0xFFC0), 21);
+  const std::size_t nul = title.find('\0');
+  if (nul != std::string::npos) title.resize(nul);
+  while (!title.empty() && title.back() == ' ') title.pop_back();
+  return title;
+}
+
+std::string hexAddress(std::uint32_t value) {
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%X", value);
+  return std::string(buf);
+}
+
 }  // namespace
 
 Ff6RomProbe probeFf6Rom(std::span<const std::uint8_t> rom) {
   Ff6RomProbe p;
-  // FF6 is a 3 MiB HiROM image, and the smallest thing that could hold the driver window plus the song
-  // windows is 1 MiB. The size is a cheap gate before the title is even read.
+  // The smallest thing that could hold this driver's window plus song windows is 1 MiB. A cheap gate
+  // before any search runs.
   if (rom.size() < 0x100000) {
     p.reason = "not a 1 MB+ Super Famicom image";
     return p;
   }
-  // THE INTERNAL TITLE. `FINAL FANTASY 6` at 0xFFC0 -- thirteen bytes plus the terminator, and the
-  // compare stops at the name's length so the trailing copyright byte is not part of the test. The title
-  // is NECESSARY BUT NOT SUFFICIENT: it survives a renamed dump, and on its own it would accept a hacked
-  // image whose driver had moved, which would make every ARAM address in the table wrong.
-  constexpr char kTitle[] = "FINAL FANTASY 6";
-  p.title.assign(reinterpret_cast<const char*>(rom.data() + 0xFFC0), sizeof(kTitle) - 1);
-  if (std::memcmp(rom.data() + 0xFFC0, kTitle, sizeof(kTitle) - 1) != 0) {
-    p.reason = "the internal title is not FINAL FANTASY 6";
+  // REPORTED, NEVER TESTED. This used to be the gate.
+  p.title = reportTitle(rom);
+
+  // THE DRIVER'S OWN FINGERPRINT, searched for wherever it is. Finding it is what makes this a V4 image
+  // this build can read: the decode needs the driver's static tables, and the ladder's position is how
+  // they are located in an image that is not FF6.
+  p.driverRomBase = findFf6DriverRomBase(rom);
+  if (p.driverRomBase == kFf6DriverBaseUnknown) {
+    p.reason = "the AKAO SNES V4 driver's note ladder is not in this image";
     return p;
   }
-  // AND THE DRIVER MUST BE WHERE THE ADDRESSING ASSUMES. The window at 0x050710 is 5,888 bytes of the
-  // driver's code and static tables, and all four of the round's anchors are inside it. A stretch of
-  // zeroes here means this is not the image the table was built against.
-  if (kFf6DriverRomBase + kFf6DriverImageBytes > rom.size()) {
-    p.reason = "the image is too small to hold the driver window at 0x050710";
+
+  // AND THE FORMAT'S OWN SONGS. A driver image with no song headers in the V4 shape is not something this
+  // path can serve, and saying so is better than decoding whichever bytes follow.
+  const std::vector<Ff6RomSong> songs = scanV4Songs(rom);
+  p.songCount = songs.size();
+  if (songs.empty()) {
+    p.reason = "the AKAO SNES V4 driver is present at 0x" + hexAddress(p.driverRomBase) +
+               ", but no V4 song header was found";
     return p;
   }
-  int nonzero = 0;
-  for (std::uint32_t i = 0; i < 128; ++i) {
-    if (rom[kFf6DriverRomBase + i] != 0) ++nonzero;
-  }
-  if (nonzero < 64) {
-    p.reason = "the driver window at 0x050710 is mostly empty";
-    return p;
-  }
-  // THE NOTE LADDER IS THE FOURTH CHECK, AND IT IS THE ONE THAT MAKES THIS A PROBE RATHER THAN A GUESS.
-  // docs/49 section 2.1 pins the whole ROM/ARAM mapping with tables whose content is independently known;
-  // the ladder at 0x051CE1 is one of them, and it is fourteen bytes with a distinctive non-monotone
-  // shape. An image that has the title but not the ladder is a different revision or a romhack, and
-  // decoding it would produce plausible music from the wrong addresses.
-  static constexpr std::uint8_t kLadder[14] = {0xC0, 0x60, 0x40, 0x48, 0x30, 0x20,
-                                               0x24, 0x18, 0x10, 0x0C, 0x08, 0x06,
-                                               0x04, 0x03};
-  if (std::memcmp(rom.data() + kFf6RomNoteLadder, kLadder, sizeof(kLadder)) != 0) {
-    p.reason =
-        "the note ladder at 0x051CE1 is not FF6's: this image has the title but not the driver the "
-        "song table was built against";
-    return p;
-  }
+
   p.isFf6Rom = true;
-  p.songCount = kFf6RomSongCount;
-  p.reason = "Final Fantasy VI, driver window and note ladder both present at the proven offsets";
+  p.tableMatches = ff6ImageIsTheGeneratedTable(rom);
+  p.reason = p.tableMatches
+                 ? "the generated FF6 song table describes this image: " +
+                       std::to_string(kFf6RomSongCount) + " songs at their proven offsets"
+                 : "the AKAO SNES V4 driver is present and " + std::to_string(songs.size()) +
+                       " song header(s) were found by the format's own predicate";
   return p;
+}
+
+std::vector<Ff6RomSong> ff6SongsForImage(std::span<const std::uint8_t> rom, bool* isGeneratedTable) {
+  std::vector<Ff6RomSong> out;
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom) {
+    if (isGeneratedTable != nullptr) *isGeneratedTable = false;
+    return out;
+  }
+  if (isGeneratedTable != nullptr) *isGeneratedTable = probe.tableMatches;
+  if (probe.tableMatches) {
+    // THE TABLE'S OWN 77, with the research titles and the verified flags, because the bytes proved this
+    // is the image it was built from.
+    out.assign(kFf6RomSongs, kFf6RomSongs + kFf6RomSongCount);
+    return out;
+  }
+  return scanV4Songs(rom);
+}
+
+bool ff6RomSongAt(std::span<const std::uint8_t> rom, int index, Ff6RomSong* out) {
+  if (index < 0 || out == nullptr) return false;
+  const std::vector<Ff6RomSong> songs = ff6SongsForImage(rom);
+  if (static_cast<std::size_t>(index) >= songs.size()) return false;
+  *out = songs[static_cast<std::size_t>(index)];
+  return true;
 }
 
 bool ff6RomSongIsComplete(std::size_t songIndex) noexcept {
@@ -78,27 +245,28 @@ bool ff6RomSongIsComplete(std::size_t songIndex) noexcept {
 
 base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
     std::span<const std::uint8_t> rom, std::size_t songIndex, const Ff6ConvertOptions& options) {
-  if (songIndex >= kFf6RomSongCount) {
-    return failed<akseq::codec::akao::Sequence>(
-        base::Code::TrackOutOfRange,
-        "song index " + std::to_string(songIndex) + " is outside 0.." +
-            std::to_string(kFf6RomSongCount - 1));
-  }
-  // REFUSE A DIFFERENT IMAGE RATHER THAN DECODING IT. The table is ours, so a table/ROM mismatch is
-  // exactly the failure this check exists for, and the probe names which of its four checks failed.
+  // THE DRIVER, AND WHERE ITS TABLES ARE. The probe is the authority for both, and it is asked once here
+  // rather than the caller being trusted to have asked it.
   const Ff6RomProbe probe = probeFf6Rom(rom);
   if (!probe.isFf6Rom) {
     return failed<akseq::codec::akao::Sequence>(base::Code::BadSignature,
-                                               "not the FF6 ROM this song table is valid for: " +
+                                               "not an AKAO SNES V4 image this build can read: " +
                                                    probe.reason);
   }
-  auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[songIndex]);
+  Ff6RomSong song;
+  if (!ff6RomSongAt(rom, static_cast<int>(songIndex), &song)) {
+    return failed<akseq::codec::akao::Sequence>(
+        base::Code::TrackOutOfRange,
+        "song index " + std::to_string(songIndex) + " is outside the " +
+            std::to_string(probe.songCount) + " this image offers");
+  }
+  auto decoded = decodeFf6RomSong(rom, song, Ff6DecodeOptions{}, probe.driverRomBase);
   if (!decoded.ok()) {
     return failed<akseq::codec::akao::Sequence>(decoded.error.code, decoded.error.detail);
   }
-  // THE TITLE AND ID TRAVEL INTO THE SEQUENCE, so a caller that holds only the Sequence can still say
-  // where it came from. The id is the song's ordinal in the table, which is a real song index and not a
-  // zero: an exported PSF whose header id is 0 does not play.
+  // THE SONG ID TRAVELS INTO THE SEQUENCE, so an exported PSF does not carry id 0 -- which does not play.
+  // It is the song's ORDINAL in the list this image offers, which for the FF6 image is the same number the
+  // table uses.
   Ff6ConvertOptions effective = options;
   if (effective.songId == 1 && songIndex != 0) {
     effective.songId = static_cast<int>(songIndex) + 1;

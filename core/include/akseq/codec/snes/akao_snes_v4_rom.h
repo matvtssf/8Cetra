@@ -48,26 +48,56 @@
 
 namespace akseq::codec::snes {
 
-// The ROM this table is valid for. `probeFf6Rom` checks the internal title AND the driver image, so a
-// different revision is REFUSED rather than decoded into the wrong songs.
+// THE FF6 IMAGE'S INTERNAL TITLE, kept as a fact about that cartridge and NOT as the probe's test.
+// `probeFf6Rom` identifies the image by the DRIVER (its note ladder, and the V4 song headers the format
+// puts in the cartridge), so a renamed, translated or differently-dumped image of the same music system is
+// accepted -- and so is another V4 cartridge whose driver sits at a different address.
 inline constexpr const char* kFf6RomTitle = "FINAL FANTASY 6";
 
-// WHAT THE PROBE FOUND, reported as facts rather than as a bool, because "not an FF6 ROM" and "an FF6 ROM
-// whose driver has moved" are different problems with different answers.
+// WHAT THE PROBE FOUND, reported as facts rather than as a bool, because "not a V4 image at all" and "a V4
+// image whose driver moved" are different problems with different answers.
 struct Ff6RomProbe {
   bool isFf6Rom = false;
+  // TRUE WHEN THIS IS THE VERY IMAGE THE GENERATED TABLE DESCRIBES: all 77 of its headers are where the
+  // table says, with the table's own window and addresses. Only then are the table's TITLES meaningful.
+  bool tableMatches = false;
+  // WHERE THIS IMAGE'S COPY OF THE DRIVER WINDOW SITS, or `kFf6DriverBaseUnknown` when the driver's own
+  // note ladder was not found. The decode reads the driver's three static tables from here, which is the
+  // one number that makes the same decode work for a cartridge that is not FF6.
+  std::uint32_t driverRomBase = kFf6DriverBaseUnknown;
   std::size_t songCount = 0;
   // The internal title is read out so a caller can say WHAT it found rather than only that it failed.
   std::string title;
   std::string reason;
 };
 
-// Is this the FF6 ROM the table is valid for? Checks the internal title at 0xFFC0 and that the driver
-// image is present where the addressing assumes -- a stretch of zeroes at 0x050710 means this is not the
-// image the table was built against, and every ARAM address in it would then be wrong.
+// Can this build read the music in this image? IDENTITY IS THE DRIVER, NOT THE GAME'S NAME: the image must
+// contain the driver's own note ladder (the fingerprint `findFf6DriverRomBase` searches for) AND at least
+// one song header in the V4 format. Neither test mentions the cartridge's title.
 [[nodiscard]] Ff6RomProbe probeFf6Rom(std::span<const std::uint8_t> rom);
 
-// The whole way: ROM + table index -> a Sequence `akao::encode()` accepts, through the same converter and
+// WHERE THIS IMAGE'S DRIVER WINDOW IS, found by searching for the driver's own note ladder rather than by
+// assuming FF6's address. `kFf6DriverBaseUnknown` means the ladder is not in the image at all.
+[[nodiscard]] std::uint32_t findFf6DriverRomBase(std::span<const std::uint8_t> rom);
+
+// THE V4 SONG HEADERS THIS IMAGE HOLDS, found by the format's own predicate (the one
+// `tools/make_ff6_rom_songs.py` used to build the FF6 table, restated in
+// `ff6_rom_songs_generated.h`) rather than by a table. Ascending by ROM offset, so an index is stable
+// across calls. Each entry's `title` is EMPTY: the cartridge names none of them, and inventing a name here
+// would be putting words in the game's mouth.
+[[nodiscard]] std::vector<Ff6RomSong> discoverFf6Songs(std::span<const std::uint8_t> rom);
+
+// THE SONGS THIS IMAGE OFFERS, in the order the song list shows them: the generated table when the image
+// IS FF6, whose titles and verified flags are real, and the discovered headers otherwise. `isGeneratedTable`
+// receives which of the two answered.
+[[nodiscard]] std::vector<Ff6RomSong> ff6SongsForImage(std::span<const std::uint8_t> rom,
+                                                       bool* isGeneratedTable = nullptr);
+
+// The song at `index` in that order. False when the index is outside the list, so a caller cannot walk off
+// the end of a foreign image's song set.
+[[nodiscard]] bool ff6RomSongAt(std::span<const std::uint8_t> rom, int index, Ff6RomSong* out);
+
+// The whole way: ROM + list index -> a Sequence `akao::encode()` accepts, through the same converter and
 // options as the direct path.
 [[nodiscard]] base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
     std::span<const std::uint8_t> rom, std::size_t songIndex, const Ff6ConvertOptions& options = {});

@@ -26,6 +26,7 @@
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -210,29 +211,47 @@ bool ff6ProbeRom(std::span<const std::uint8_t> rom) { return probeFf6Rom(rom).is
 // later". So rather than a probe that answers "no", this driver's `probeSpc` is NULL -- a driver that
 // cannot read an image says so by not offering the method, which the contract above calls out as "a fact
 // about the driver rather than an error for the caller to interpret".
+// THE NAME OF A SONG THE CARTRIDGE DOES NOT NAME.
+//
+// The generated table's titles are research: they were read out of the game's own naming and confirmed
+// against snapshots. A header DISCOVERED in an image the table does not describe has no such name, and a
+// driver that invented one would be putting words in the game's mouth. So what is printed is a POSITION,
+// which is exactly what is known: which song of this image, and where its header sits.
+std::string ff6DiscoveredTitle(const Ff6RomSong& song, std::size_t ordinal) {
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "Song %02zu (ROM 0x%06X)", ordinal + 1, song.romHeader);
+  return std::string(buf);
+}
+
 std::vector<SnesImportSong> ff6ListSongs(std::span<const std::uint8_t> rom) {
   std::vector<SnesImportSong> out;
-  const Ff6RomProbe probe = probeFf6Rom(rom);
-  if (!probe.isFf6Rom) return out;
-  out.reserve(kFf6RomSongCount);
-  for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+  // WHICH LIST: the generated table when this image's bytes are the ones it describes, and otherwise the
+  // headers the format's own predicate finds in the image. `ff6SongsForImage` decides by CONTENT, so a
+  // renamed image of the same game still gets its 77 real titles.
+  bool generatedTable = false;
+  const std::vector<Ff6RomSong> songs = ff6SongsForImage(rom, &generatedTable);
+  if (songs.empty()) return out;
+  out.reserve(songs.size());
+  for (std::size_t i = 0; i < songs.size(); ++i) {
+    const Ff6RomSong& entry = songs[i];
     SnesImportSong song;
     song.index = static_cast<int>(i);
-    song.title = kFf6RomSongs[i].title;
+    song.title = generatedTable ? std::string(entry.title) : ff6DiscoveredTitle(entry, i);
     song.driverId = "ff6";
     // THE VERIFIED FLAG TRAVELS WITH THE SONG, so a caller can offer a song with a stated caveat rather
     // than hiding it. Four of the 77 end at an `$FC CpuControlledJump` whose destination the game CPU
     // writes (docs/49 section 11), and their decode is a LOWER BOUND -- which the song's own import
     // reports. Unlike FF5, the flag here is not "can this be reproduced at all": every FF6 song decodes,
-    // and what differs is whether the decode is the WHOLE song.
-    song.verified = ff6RomSongIsComplete(i);
-    // FF6'S ADDRESS IS A REAL ROM FILE OFFSET: `romHeader` is the 36-byte V4 header's own position in
-    // the verified image, and the song's bytes are that header (`0x24`) followed by its track region
-    // (`span`, whose end is the table's `endAddr`). So the extent is header + span and not span alone —
-    // the header carries the track pointers and the instrument set, and a byte count that omitted it
-    // would under-report every song in the game.
-    song.address = kFf6RomSongs[i].romHeader;
-    song.length = static_cast<std::size_t>(0x24) + kFf6RomSongs[i].span;
+    // and what differs is whether the decode is the WHOLE song. For a discovered header the flag is its
+    // own `trackCount`: a header with no track pointer at all is not a song.
+    song.verified = entry.trackCount > 0;
+    // THE ADDRESS IS A REAL ROM FILE OFFSET: `romHeader` is the 36-byte V4 header's own position in the
+    // image, and the song's bytes are that header (`0x24`) followed by its track region (`span`, whose end
+    // is the header's `endAddr`). So the extent is header + span and not span alone — the header carries
+    // the track pointers and the instrument set, and a byte count that omitted it would under-report every
+    // song in the game.
+    song.address = entry.romHeader;
+    song.length = static_cast<std::size_t>(0x24) + entry.span;
     song.addressIsAram = false;
     out.push_back(std::move(song));
   }
@@ -240,7 +259,13 @@ std::vector<SnesImportSong> ff6ListSongs(std::span<const std::uint8_t> rom) {
 }
 
 std::vector<int> ff6MappingRows(std::span<const std::uint8_t> rom, int songIndex) {
-  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf6RomSongCount) return {};
+  // THE SONG IS RESOLVED THE SAME WAY THE LIST BUILT IT, so a row set and a song can never disagree: the
+  // index is a position in `ff6SongsForImage`, not in the generated table. That distinction is what lets a
+  // V4 image whose songs the table does not describe still ask for a mapping.
+  Ff6RomSong song;
+  if (!ff6RomSongAt(rom, songIndex, &song)) return {};
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom) return {};
   // THE ROWS ARE THE SAMPLES THE SONG ACTUALLY NAMES. FF6's `$DC ProgramChange` writes its operand
   // straight into SRCN, so the operand IS the sample number -- there is no drum table and no KEY_BIAS to
   // translate it through (docs/49 section 10A) -- and the mapping modal's rows are therefore read out of
@@ -249,7 +274,7 @@ std::vector<int> ff6MappingRows(std::span<const std::uint8_t> rom, int songIndex
   // A SONG THAT DOES NOT DECODE STILL ANSWERS. Returning empty for a song whose walk stopped early would
   // hide exactly the songs whose mapping is most interesting, which is the defect the contract's
   // `mappingRows` comment records for FF5.
-  auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[static_cast<std::size_t>(songIndex)]);
+  auto decoded = decodeFf6RomSong(rom, song, Ff6DecodeOptions{}, probe.driverRomBase);
   if (!decoded.ok()) return {};
   return decoded.value.sampleIds;
 }
@@ -257,11 +282,12 @@ std::vector<int> ff6MappingRows(std::span<const std::uint8_t> rom, int songIndex
 base::Result<akseq::codec::akao::Sequence> ff6DecodeRomSong(std::span<const std::uint8_t> rom,
                                                            int songIndex,
                                                            const SnesImportOptions& options) {
-  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf6RomSongCount) {
+  if (songIndex < 0) {
     return {akseq::codec::akao::Sequence{},
             base::Error{base::Code::NoSequence,
-                        "FF6: song index " + std::to_string(songIndex) + " is outside the table"}};
+                        "FF6: song index " + std::to_string(songIndex) + " is outside the song list"}};
   }
+  // ONE CALL, and it resolves the song, the driver's base and the id the same way the list did.
   return decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(songIndex), ff6Options(options));
 }
 
@@ -283,8 +309,17 @@ base::Result<akseq::codec::akao::Sequence> ff6DecodeRomSong(std::span<const std:
 // The conversion happens once, here, at the crossing -- and it is the same `row - 1` the bank builder
 // needed. Getting it wrong is not a crash but a one-place shift where every instrument takes its
 // neighbour's name, which is why it is written out rather than folded into the lookup.
-std::string ff6NameForRow(std::span<const std::uint8_t>, int songIndex, int program) {
+//
+// THE NAMES ARE FF6'S DATA, SO THEY ARE ONLY THIS IMAGE'S WHEN THE IMAGE IS FF6's. Both hops below address
+// FF6's own sample library through FF6's own per-song slot map, keyed by the song's ordinal in the
+// generated table; for any other V4 image every step would be about a different game's samples. The honest
+// answer there is NO NAME at all -- empty is a legitimate answer the caller already handles -- rather than
+// a wrong name that the scorer would then match against the FF7 catalogue.
+std::string ff6NameForRow(std::span<const std::uint8_t> rom, int songIndex, int program) {
   if (program < 0) return {};
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom || !probe.tableMatches) return {};
+  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf6RomSongCount) return {};
   const std::int16_t row = ff6LibraryRowFor(songIndex, program);
   if (row == kFf6NoLibraryRow) return {};
   return ff6LibraryNameAt(static_cast<std::size_t>(row - 1));
@@ -427,10 +462,14 @@ std::string ff5NameForRow(std::span<const std::uint8_t> image, int songIndex, in
 
 // --- the registry ------------------------------------------------------------------------------------
 
-// PROBE ORDER, and it is not arbitrary: FF5's probe requires the internal title to be `FINAL FANTASY 5`,
-// while FF4's requires FF4's own song header at ARAM $2000, so the two cannot both claim one image. The
-// order is therefore a statement of intent rather than a tie-break, and a future driver must be able to say
-// the same -- `probeRom`/`probeSpc` decide by CONTENT, never by "nothing else matched".
+// PROBE ORDER, and it is not arbitrary: each probe claims an image by THE DRIVER'S OWN CONTENT, so no two
+// can claim the same one. FF4's wants the V1 driver's VCmdExec fingerprint and a resolvable song catalog
+// (`probeSnesRom`); FF5's wants the V3 driver image byte for byte at the offset its generated table's ARAM
+// addresses assume; FF6's wants the V4 driver's note ladder, wherever it is, plus at least one V4 song
+// header -- and NONE of the three looks at the cartridge's internal title, which is a game's name rather
+// than a fact about the music system. The order is therefore a statement of intent rather than a tie-break,
+// and a future driver must be able to say the same: `probeRom`/`probeSpc` decide by CONTENT, never by
+// "nothing else matched".
 constexpr SnesImportDriver kDrivers[] = {
     {"ff4", "Final Fantasy IV", ff4ProbeRom, ff4ProbeSpc, ff4ListSongs, ff4DecodeRomSong, ff4DecodeSpc,
      ff4MappingRows, ff4NameForRow},

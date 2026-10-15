@@ -19,8 +19,12 @@
 // For `listSnesSongs`, whose `sampleIds` is what the FF4 adapter's rows must equal. The shared schema
 // deliberately does not carry that field, so the comparison needs FF4's own list on one side.
 #include "akseq/codec/snes/akao_snes_v1.h"
+// For `probeFf5Rom`/`probeFf6Rom` themselves, which the identity checks below ask directly.
+#include "akseq/codec/snes/akao_snes_v3_rom.h"
+#include "akseq/codec/snes/akao_snes_v4_rom.h"
 
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -268,6 +272,113 @@ int main(int argc, char** argv) {
 
     const auto ff6Songs = forFf6->listSongs(ff6Rom);
     check(ff6Songs.size() == 77, "FF6 lists all 77 songs");
+
+    // ---- THE PROBE IS CONTENT, NOT THE GAME'S NAME ------------------------------------------------
+    //
+    // These four checks are the point of this round's probe change, and each says a different thing:
+    //   * a RENAMED image of the same music system IMPORTS, because the cartridge's internal name is not a
+    //     fact about the driver it carries. Before this change the title compare refused it, which is the
+    //     defect a translated or differently-dumped copy of a supported game hits;
+    //   * it is still recognised as the image the generated table describes, so it keeps its real titles;
+    //   * it still resolves to the FF6 driver through the registry;
+    //   * and the OTHER games' images are still REFUSED, because the driver's own note ladder and the V4
+    //     song-header format are what claim an image -- the gate was removed, not the discrimination.
+    {
+      auto renamed = ff6Rom;
+      const char* replacement = "NOT FINAL FANTASY";
+      for (std::size_t i = 0; i < 21; ++i) renamed[0xFFC0 + i] = ' ';
+      std::memcpy(renamed.data() + 0xFFC0, replacement, std::strlen(replacement));
+      const codec::snes::Ff6RomProbe p = codec::snes::probeFf6Rom(renamed);
+      check(p.isFf6Rom, "a renamed FF6 image is accepted, because the DRIVER is the identity: " + p.reason);
+      check(p.tableMatches, "and it is still the image the generated table describes");
+      const auto* renamedDriver = codec::snes::akaoSnesDriverForRom(renamed);
+      check(renamedDriver != nullptr && std::string(renamedDriver->id) == "ff6",
+            "so the renamed image still resolves to the FF6 driver");
+    }
+    check(codec::snes::akaoSnesDriverById("ff6")->probeRom(ff4Rom) == false,
+          "the FF6 probe refuses an FF4 ROM");
+    check(codec::snes::akaoSnesDriverById("ff6")->probeRom(ff5Rom) == false,
+          "the FF6 probe refuses an FF5 ROM");
+    // AND THE OTHER TWO PROBES REFUSE THIS ONE, which is a ROUTING fact rather than a probe fact:
+    // `MainWindow::openRom` asks FF5's probe FIRST, directly, before the registry gets a turn -- so an FF5
+    // probe that claimed this image would swallow the FF6 import before its branch could run.
+    check(codec::snes::probeFf5Rom(ff6Rom).isFf5Rom == false,
+          "the FF5 probe refuses the FF6 ROM, so the shell's FF5-first branch cannot swallow it");
+    check(codec::snes::probeSnesRom(ff6Rom).valid == false,
+          "the FF4 probe refuses the FF6 ROM, so the fall-through cannot claim it either");
+    // THE DRIVER'S ADDRESS IS FOUND BY CONTENT. The search must land on the address research recorded,
+    // which is the same fact from the other side: the probe did not assume it.
+    check(codec::snes::findFf6DriverRomBase(ff6Rom) == codec::snes::kFf6DriverRomBase,
+          "the driver window is found at 0x050710 by searching for its note ladder");
+
+    // ---- AN IMAGE THE GENERATED TABLE DOES NOT DESCRIBE: THE DISCOVERY PATH ------------------------
+    //
+    // This is the case the round exists for. A cartridge that is NOT the FF6 image cannot use the table --
+    // its offsets and titles belong to that one image -- so the driver must LIST what the format's own
+    // predicate finds in it, give the rows POSITIONAL titles rather than another game's names, and DECODE
+    // a song from those discovered headers. Damaging one byte of one header is a controlled way to produce
+    // such an image: the driver is untouched, so the probe must still accept it.
+    {
+      auto foreign = ff6Rom;
+      // One byte of the first table entry's track-region address. That is enough to make
+      // `ff6ImageIsTheGeneratedTable` false while leaving the driver and every other header intact.
+      foreign[codec::snes::kFf6RomSongs[0].romHeader] ^= 0x01;
+      const codec::snes::Ff6RomProbe p = codec::snes::probeFf6Rom(foreign);
+      check(p.isFf6Rom, "an image the generated table does NOT describe is still accepted: " + p.reason);
+      check(!p.tableMatches, "and it is reported as not being the table's image");
+      const auto* foreignDriver = codec::snes::akaoSnesDriverForRom(foreign);
+      check(foreignDriver != nullptr && std::string(foreignDriver->id) == "ff6",
+            "so it resolves to the V4 driver through the registry");
+      const auto listed =
+          foreignDriver != nullptr ? foreignDriver->listSongs(foreign)
+                                   : std::vector<codec::snes::SnesImportSong>{};
+      check(!listed.empty(), "and the driver lists the headers it found in it");
+      bool positional = !listed.empty();
+      for (const auto& s : listed) {
+        if (s.title.rfind("Song ", 0) != 0) positional = false;
+      }
+      check(positional, "with positional titles rather than FF6's names at FF6's offsets");
+      if (!listed.empty() && foreignDriver->nameForRow != nullptr) {
+        check(foreignDriver->nameForRow(foreign, 0, 32).empty(),
+              "and no FF6 sample name is attached to a foreign image's rows");
+      }
+      // AND A REAL SONG DECODES THROUGH THE DISCOVERED LIST. The index is found by ADDRESS, because the
+      // discovered order is the image's own; the song is one the table also knows, so the result can be
+      // compared with the table route rather than merely "something came out".
+      if (foreignDriver != nullptr) {
+        std::size_t index = listed.size();
+        for (std::size_t i = 0; i < listed.size(); ++i) {
+          if (listed[i].address == codec::snes::kFf6RomSongs[1].romHeader) index = i;
+        }
+        check(index < listed.size(), "the discovered list contains 103 Awakening at its own address");
+        if (index < listed.size()) {
+          codec::snes::SnesImportOptions discoveryOpts;
+          auto discovered = foreignDriver->decodeRomSong(foreign, static_cast<int>(index), discoveryOpts);
+          check(discovered.ok(), std::string("and it decodes through the discovered header: ") +
+                                     (discovered.ok() ? "ok" : discovered.error.detail));
+          if (discovered.ok()) {
+            check(!discovered.value.tracks.empty(),
+                  "the discovered header's song has tracks");
+            // THE SAME SONG, THE SAME MUSIC AS THE TABLE ROUTE. If the discovery had mis-laid a header the
+            // note count would move, so this is the check that the generic path is not merely running.
+            auto viaTable = forFf6->decodeRomSong(ff6Rom, 1, discoveryOpts);
+            check(viaTable.ok(), "the same song decodes through the table route");
+            if (viaTable.ok()) {
+              std::size_t discoveredNotes = 0, tableNotes = 0;
+              for (const auto& t : discovered.value.tracks) {
+                discoveredNotes += t.events.size();
+              }
+              for (const auto& t : viaTable.value.tracks) {
+                tableNotes += t.events.size();
+              }
+              check(discoveredNotes == tableNotes,
+                    "and the discovered route finds the same event count (" +
+                        std::to_string(discoveredNotes) + " vs " + std::to_string(tableNotes) + ")");
+            }
+          }
+        }
+      }
+    }
 
     // Test Edgar & Sabin (index 6)
     const int edgarIndex = 6;

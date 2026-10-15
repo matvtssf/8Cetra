@@ -179,7 +179,20 @@ const Expected kSongs[] = {
      true},
     {"101 Ahead on our Way.spc",
      {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},
-     0x6176AD1480A8C169ULL,
+     // RE-PINNED 2026-10-15 FOR THE PERCUSSION RULE (commit fdc9b5a: "a track is percussion only if it
+     // changes program AND never steps the octave"), with the old value recorded rather than waved
+     // through: 0x6176AD1480A8C169 -> 0x6E850EE5F54B25E9.
+     //
+     // WHY IT MOVED, from this song's own diagnostics: track 7 issues `$EA` (which the old rule read as
+     // percussion) AND steps the octave, so it is MELODIC and its keys use the octave -- the case the rule
+     // was corrected for. Keys feed the hash, so this is the re-pin prompt, not a failure; the track-start
+     // addresses above are UNCHANGED, which is what distinguishes a change in what the walk READ from one
+     // in where it went.
+     //
+     // THIS PIN WAS ALREADY STALE AT HEAD: the decoder change landed in fdc9b5a on 2026-10-15 while the
+     // pinned value still dated from the 2026-10-14 octave-origin re-pin, so `ctest` was red before this
+     // round's driver-import work began. Recorded here so the next reader does not have to re-derive it.
+     0x6E850EE5F54B25E9ULL,
      true},
 };
 

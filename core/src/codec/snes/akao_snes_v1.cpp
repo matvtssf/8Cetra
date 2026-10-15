@@ -122,6 +122,11 @@ constexpr std::uint32_t kSongCatalogPointer = kSoundDataBase;          // +0x00
 constexpr std::uint32_t kBrrPointerTablePointer = kSoundDataBase + 3;  // +0x03
 constexpr std::uint32_t kSampleManifestPointer = kSoundDataBase + 6;   // +0x06
 constexpr int kRomSongCount = 70;
+// HOW MANY CATALOG ENTRIES MUST RESOLVE BEFORE AN IMAGE IS TREATED AS ONE THIS PATH CAN SERVE.
+// The FF4 image resolves all 70. The number is a floor rather than a target: it exists so that an image
+// carrying the driver's code by accident, with no song catalog behind it, is refused instead of decoding
+// noise -- and it is deliberately far below 70 so a hacked or trimmed image is still importable.
+constexpr std::size_t kMinPlausibleRomSongs = 8;
 constexpr std::size_t kManifestEntries = 16;
 constexpr std::size_t kManifestStride = 32;
 // tools/snes_sample_extract.py enumerates exactly this many BRR instruments (indices 1..22).
@@ -2393,25 +2398,32 @@ SnesRomInfo probeSnesRom(std::span<const std::uint8_t> romBytes) {
     info.title.assign(reinterpret_cast<const char*>(clean.data() + 0x7FC0), 21);
   }
 
-  // TWO INDEPENDENT ACCEPTANCE PATHS, DELIBERATELY, because either one alone has a hole.
+  // THE DRIVER IS THE IDENTITY, NOT THE GAME'S NAME.
   //
-  // The TITLE is what the cartridge says, and both spellings occur in this set: FF4 Japan writes
-  // "FINAL FANTASY 4" and FF2 USA writes "FINAL FANTASY II" - Roman numerals. Accepting only the
-  // Arabic forms rejected the very ROM that the FF4 snapshot set corresponds to (67 of the 70 songs
-  // were decoded from it), a failure a single-ROM test suite cannot see.
+  // WHAT WAS HERE, AND WHY IT IS GONE. Acceptance used to be `title contains "FINAL FANTASY 4"/"IV"/"2"/"II"
+  // OR crc32 is one of four numbers`. Both halves are GAME IDENTITY rather than facts about the music
+  // system: the title test refused a translated, renamed or differently-dumped image of the same game, and
+  // both tests refused any other cartridge carrying the same AKAO SNES V1 driver -- a music system this
+  // build can already read. The CRC list also has to be extended by hand for every dump anyone owns, which
+  // is the same gate wearing a different hat.
   //
-  // The CRC LIST is the second path and is not redundant: it accepts an image whose title bytes are
-  // damaged or customised by a hack, which no title test can do. Restored after the rewrite had
-  // replaced it with the title test alone.
-  const bool titleMatches =
-      info.title.find("FINAL FANTASY 4") != std::string::npos ||
-      info.title.find("FINAL FANTASY IV") != std::string::npos ||
-      info.title.find("FINAL FANTASY 2") != std::string::npos ||
-      info.title.find("FINAL FANTASY II") != std::string::npos;
-  const bool crcMatches = info.crc32 == 0x21027C5D ||  // Final Fantasy IV  (Japan)
-                          info.crc32 == 0x65D0A825 ||  // Final Fantasy II  (USA)
-                          info.crc32 == 0xCAA15E97 || info.crc32 == 0x23084FCD;
-  if (!titleMatches && !crcMatches) return info;
+  // WHAT REPLACES IT, and why each half is the right question:
+  //
+  //   * THE DRIVER'S OWN CODE must be in the image. `kDriverPattern` is the 20-byte VCmdExec fingerprint
+  //     this file already uses to place the driver in ARAM (`buildAramImageFromRom`), and its ARAM address
+  //     is documented (docs/24 section 1.2). MEASURED over the three SNES images in this tree: the pattern
+  //     occurs exactly once in the FF4 image (0x20AF8) and NOT AT ALL in FF5's or FF6's. So this is a
+  //     driver test that also happens to be the strongest discriminator available.
+  //   * THE SONG CATALOG must resolve. The catalog pointer and the 70 three-byte entries are the structure
+  //     the import reads, so a song count is the honest statement that this is an image it can serve.
+  //     MEASURED: 70 of 70 resolve for the FF4 image, 0 for FF5's and 0 for FF6's.
+  //
+  // THE TITLE AND CRC REMAIN AS REPORTED FACTS -- `info.title` still labels the Song List and the status
+  // bar -- they are simply no longer the gate.
+  std::size_t driverAt = 0;
+  if (!findPattern(clean, kDriverPattern, &driverAt)) {
+    return info;
+  }
   info.valid = true;
 
   // MEASURED, not asserted: walk the catalog and count the entries that resolve to a non-empty
@@ -2429,6 +2441,13 @@ SnesRomInfo probeSnesRom(std::span<const std::uint8_t> romBytes) {
       if (readU16(clean, script) == 0) continue;
       ++songs;
     }
+  }
+  if (songs < kMinPlausibleRomSongs) {
+    // Not a song catalog this build can serve. The driver pattern alone is not enough: an image can carry
+    // the driver's code and no readable catalog, and that is a refusal rather than a decode of noise.
+    info.valid = false;
+    info.songCount = songs;
+    return info;
   }
   info.songCount = songs;
   // The documented instrument count: tools/snes_sample_extract.py enumerates indices 1..22 of the

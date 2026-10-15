@@ -477,6 +477,12 @@ struct SnesSongEntry {
 
 // Probe and validate an SNES ROM image. `songCount` is measured by walking the song catalog, not
 // assumed; `sampleCount` is the 22-entry BRR pointer table that tools/snes_sample_extract.py reads.
+//
+// IDENTITY IS THE DRIVER, NOT THE GAME. Acceptance requires the driver's own code (`kDriverPattern`, the
+// VCmdExec fingerprint this file already uses to place the driver in ARAM) to be present AND the song
+// catalog to resolve at least `kMinPlausibleRomSongs` entries. The cartridge's internal title and its CRC
+// are still REPORTED in `SnesRomInfo` -- they label the Song List -- but neither is a gate any more, so an
+// image that carries the same AKAO SNES V1 driver under a different name is importable.
 [[nodiscard]] SnesRomInfo probeSnesRom(std::span<const std::uint8_t> romBytes);
 
 // List all song routines available in the ROM, with the verified title and the sample manifest.

@@ -304,13 +304,26 @@ int main() {
   check(good.isFf5Rom, "the FF5 ROM is accepted: " + good.reason);
   check(good.songCount == kFf5RomSongs.size(), "the probe reports the table's song count");
 
-  // A ROM of the right size with the WRONG title must be refused, or a hacked image would decode into
-  // songs that are not there.
+  // A RENAMED IMAGE IS STILL THIS MUSIC SYSTEM, SO THE TITLE IS NOT A GATE. This check used to assert the
+  // opposite -- "a wrong internal title is refused" -- which was the gate itself, written down. The
+  // cartridge's internal name says which GAME it is; it says nothing about which driver the image carries,
+  // and this round removed the name from every probe for exactly that reason (a translated, renamed or
+  // differently-dumped copy of a supported game was refused by it).
   {
     auto wrongTitle = rom;
     wrongTitle[0xFFC0] = 'X';
     const Ff5RomProbe p = probeFf5Rom(wrongTitle);
-    check(!p.isFf5Rom, "a wrong internal title is refused: " + p.reason);
+    check(p.isFf5Rom, "a renamed image is accepted, because the DRIVER is the identity: " + p.reason);
+  }
+  // AND THE DRIVER'S OWN BYTES ARE THE GATE, which is the half that has teeth: change one byte inside the
+  // driver image and the image is refused, because every ARAM address in the generated table would
+  // otherwise be read against a driver that is not there. This is the check that would fail if the probe
+  // had simply been loosened instead of re-founded.
+  {
+    auto damagedDriver = rom;
+    damagedDriver[kFf5RomDriverBase + 0x0200] ^= 0xFF;
+    const Ff5RomProbe p = probeFf5Rom(damagedDriver);
+    check(!p.isFf5Rom, "a driver image that is not this one is refused: " + p.reason);
   }
   // A right-titled image with an empties driver base must be refused too: every ARAM address in the table
   // assumes the driver is there.

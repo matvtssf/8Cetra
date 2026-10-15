@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -723,6 +724,33 @@ int main() {
   if (romsSeen < 2) {
     std::printf("  NOTE: only %d ROM image(s) present; the both-ROM regression check needs two.\n",
                 romsSeen);
+  }
+
+  // ---- THE DRIVER IS THE IDENTITY, NOT THE GAME'S NAME OR ITS CRC --------------------------------
+  //
+  // The probe used to accept an image only when its title read FINAL FANTASY 4/IV/2/II or its CRC-32 was
+  // one of four numbers. Both halves are GAME IDENTITY, and this check is the refutation of both at once:
+  // it renames the image AND (because a CRC covers the whole image) changes its CRC, then requires the
+  // probe to accept it anyway, on the strength of the V1 driver's own VCmdExec fingerprint plus a song
+  // catalog that resolves. If the old gate were still in place, this image would be REJECTED.
+  if (!romBytes.empty()) {
+    auto renamed = romBytes;
+    // The title sits at 0x7FC0 of the image AFTER `cleanRom` strips a 512-byte copier header, so the raw
+    // offset depends on whether this candidate carried one.
+    const std::size_t titleAt = (renamed.size() % 1024 == 512) ? 0x7FC0 + 512 : 0x7FC0;
+    const char* replacement = "NOT FINAL FANTASY 4";
+    if (titleAt + 21 <= renamed.size()) {
+      for (std::size_t i = 0; i < 21; ++i) renamed[titleAt + i] = ' ';
+      std::memcpy(renamed.data() + titleAt, replacement, std::strlen(replacement));
+      const auto renamedInfo = akseq::codec::snes::probeSnesRom(renamed);
+      std::printf("  renamed image: title '%s' crc %08X -> %s\n", renamedInfo.title.c_str(),
+                  renamedInfo.crc32, renamedInfo.valid ? "accepted" : "REJECTED");
+      check(renamedInfo.valid,
+            "a renamed FF4 image is accepted, because the DRIVER is the identity, not the title or CRC");
+      check(renamedInfo.songCount == 70, "and its song catalog still measures 70");
+      check(akseq::codec::snes::listSnesSongs(renamed).size() == 70,
+            "and the renamed image still lists all 70 songs");
+    }
   }
 
   if (romBytes.empty()) {

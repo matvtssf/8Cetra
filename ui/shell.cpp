@@ -6429,8 +6429,12 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       }
       akseq::ui::ImportPreviewBanks preview;
       std::string previewTitle;
-      if (idx >= 0 && static_cast<std::size_t>(idx) < akseq::codec::snes::kFf6RomSongCount) {
-        previewTitle = akseq::codec::snes::kFf6RomSongs[static_cast<std::size_t>(idx)].title;
+      // THE TITLE COMES FROM THE LIST THE DRIVER BUILT, not from the generated table: the driver may be
+      // listing headers it DISCOVERED in an image the table does not describe, and indexing
+      // `kFf6RomSongs[idx]` there would title the preview with a different song's name. `snesSongs_` is
+      // that list, and `idx` is a position in it -- the same one the rows and the names above used.
+      if (idx >= 0 && static_cast<std::size_t>(idx) < snesSongs_.size()) {
+        previewTitle = snesSongs_[static_cast<std::size_t>(idx)].title;
       }
       preview.sourceBank = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {},
                                                              previewTitle.c_str(), nullptr);
@@ -6871,19 +6875,19 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   // named, and the snapshot route opens every one -- but a song that cannot be decoded must FAIL with
   // an explanation, never open as something wrong.
   {
-    const bool looksLikeFf5Rom =
-        romBytes_.size() >= 0xFFD5 + 1 &&
-        std::string(reinterpret_cast<const char*>(romBytes_.data() + 0xFFC0), 15) == "FINAL FANTASY 5";
-    if (looksLikeFf5Rom) {
-      const auto probe = akseq::codec::snes::probeFf5Rom(romBytes_);
-      if (!probe.isFf5Rom) {
-        romRefusal_ = uiText("status.rom.ff5BadImage", {{"reason", probe.reason}}).toStdString();
-        statusBar()->showMessage(QString::fromStdString(romRefusal_), 12000);
-        romBytes_.clear();
-        romPath_.clear();
-        romInfo_ = {};
-        return;
-      }
+    // ASKED OF THE DRIVER, NEVER OF THE TITLE. This block used to compare the bytes at 0xFFC0 against
+    // "FINAL FANTASY 5" BEFORE probing, which was a second copy of a gate the probe no longer has: a
+    // translated, renamed or differently-dumped image of the same game never reached the probe at all, and
+    // neither did any other cartridge carrying the same AKAO SNES V3 driver. `probeFf5Rom` answers the
+    // question by CONTENT -- the driver image's own bytes at the offset this table's ARAM addresses assume
+    // -- so the title compare is gone and the probe is the entry point.
+    //
+    // AN IMAGE THAT FAILS FALLS THROUGH rather than being refused here: the probes below are asked in turn
+    // (FF6's driver, then FF4's), and if none claims the image the ROM path refuses it with its own
+    // sentence. That is what the removed `status.rom.ff5BadImage` branch used to pre-empt, and it is
+    // exactly the pre-emption that made a renamed image unimportable.
+    const auto probe = akseq::codec::snes::probeFf5Rom(romBytes_);
+    if (probe.isFf5Rom) {
       ff5RomMode_ = true;
       snesSongs_.clear();
       // THE LIST ORDER IS THE TABLE ORDER, and that is not cosmetic: `decodeFf5RomSongToFf7` indexes
@@ -6924,12 +6928,10 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   //
   // FF6 needs the same treatment FF5's block above gives it, and for a related reason: its songs are NOT in
   // the FF4 shape `listSnesSongs` looks for, so the FF4 path below would refuse a perfectly good cartridge.
-  // But the MECHANISM is different and that difference is worth keeping in one place. FF5's block does a
-  // literal `"FINAL FANTASY 5"` title compare and a direct `probeFf5Rom` call, which is exactly the
-  // hand-written two-way test the FF5 comment at the bottom of this function records as having been wrong
-  // once already. FF6 therefore goes through the DRIVER REGISTRY: `akaoSnesDriverForRom` probes every
-  // registered driver and takes the first that claims the image, so a fourth game becomes a registry entry
-  // rather than a fourth title compare here.
+  // The MECHANISM is the driver registry: `akaoSnesDriverForRom` probes every registered driver and takes
+  // the first that claims the image by CONTENT, so neither this branch nor FF5's needs to know a game's
+  // name -- and a fourth cartridge carrying one of these drivers becomes a registry entry rather than a
+  // fourth title compare here.
   //
   // WHAT THE FF6 PATH DOES NOT DO, stated so nobody has to infer it: it does not read a `.spc`. FF6's V4
   // song headers are in the cartridge, so the list is the ROM's own and the decode never leaves it.

@@ -198,10 +198,18 @@ int ff6LengthForIndex(std::span<const std::uint8_t> ladder, int index) noexcept 
 // --- the image --------------------------------------------------------------------------------
 
 base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
-                                            const Ff6RomSong& song) {
-  if (rom.size() < kFf6DriverRomBase + kFf6DriverImageBytes) {
+                                            const Ff6RomSong& song,
+                                            std::uint32_t driverRomBase) {
+  // THE DRIVER'S ROM COPY IS OPTIONAL AND THE SONG'S IS NOT. When the caller has located this image's own
+  // driver window, it must fit; when it has not (`kFf6DriverBaseUnknown`) the copy is skipped -- the walk
+  // reads the ROM through the song's own delta and the static tables fall back to the documented values,
+  // so nothing here is made wrong by a driver window that was never found. What must fit is the SONG, and
+  // the checks below enforce that either way.
+  const bool haveDriver = driverRomBase != kFf6DriverBaseUnknown;
+  if (haveDriver && rom.size() < static_cast<std::size_t>(driverRomBase) + kFf6DriverImageBytes) {
     return failed<Ff6AramImage>(base::Code::CorruptHeader,
-                                "the image is too small to hold FF6's driver window at 0x050710");
+                                "the image is too small to hold the driver window at the address the "
+                                "probe located");
   }
   // THE HEADER MUST BE WHERE THE TABLE SAYS, checked against the ROM rather than trusted: the table is
   // OURS (FF6 ships none), so a table/ROM mismatch is exactly the failure this check exists for.
@@ -219,8 +227,8 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
     return failed<Ff6AramImage>(base::Code::TrackOutOfRange,
                                 "the song's track region runs past the end of the image");
   }
-  // The window base is 0x080000 or 0x090000 and the header's first field is the TRACK REGION address
-  // RELATIVE TO IT, so this equality is the table's own consistency condition.
+  // The window base is the ROM window the header's addresses are expressed against, so this equality is
+  // the table's own consistency condition.
   if (static_cast<std::uint32_t>(song.window) + song.trackRegionAddr != song.romTrackRegion) {
     return failed<Ff6AramImage>(
         base::Code::CorruptHeader,
@@ -230,9 +238,11 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
   Ff6AramImage image;
   image.bytes.assign(0x10000, 0);
   // The driver's code and static tables, read from the cartridge's own copy — the SAME bytes the SPC700
-  // executes, at the address it executes them from.
-  std::memcpy(image.bytes.data() + kFf6DriverAramBase, rom.data() + kFf6DriverRomBase,
-              kFf6DriverImageBytes);
+  // executes, at the address it executes them from. Skipped when this image's driver was not located.
+  if (haveDriver) {
+    std::memcpy(image.bytes.data() + kFf6DriverAramBase, rom.data() + driverRomBase,
+                kFf6DriverImageBytes);
+  }
 
   // The song, relocated. `delta` is the one number that relates the two views: every ROM-side pointer in
   // this song becomes an ARAM address by subtracting it, which is the same `subw ya,$00` the driver runs
@@ -306,8 +316,8 @@ void addDiagnostic(Ff6Song& song, std::string text) {
 }  // namespace
 
 base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const Ff6RomSong& song,
-                                      const Ff6DecodeOptions& options) {
-  auto imageResult = buildFf6AramImage(rom, song);
+                                      const Ff6DecodeOptions& options, std::uint32_t driverRomBase) {
+  auto imageResult = buildFf6AramImage(rom, song, driverRomBase);
   if (!imageResult.ok()) {
     return failed<Ff6Song>(imageResult.error.code, imageResult.error.detail);
   }
@@ -323,22 +333,34 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
   out.endAddr = song.endAddr;
   out.span = song.span;
 
-  // --- the tables, READ FROM THE ROM -----------------------------------------------------------------
-  out.tables.noteLadderRomAddress = kFf6RomNoteLadder;
-  out.tables.commandLengthRomAddress = kFf6RomCommandLengths;
+  // --- the tables, READ FROM THE ROM, AT THE DRIVER'S OWN ADDRESSES ----------------------------------
+  //
+  // THE ADDRESSES ARE RELATIVE TO THE DRIVER'S BASE, not to the FF6 cartridge. The driver executes from
+  // ARAM $0200, so each of its static tables sits at `driverRomBase + (aram - $0200)` in whatever image
+  // is being read -- which for the FF6 cartridge is the absolute address docs/49 records, and for another
+  // V4 cartridge is wherever its own copy of the driver was located. When no driver was located at all
+  // the reads are SKIPPED, because reading an unrelated stretch of the cartridge and calling it the
+  // driver's ladder is exactly the silent-wrong-table failure the checks below exist to catch.
+  const bool haveDriver = driverRomBase != kFf6DriverBaseUnknown;
+  const std::uint32_t ladderAt = driverRomBase + kFf6NoteLadderInDriver;
+  const std::uint32_t commandAt = driverRomBase + kFf6CommandLengthsInDriver;
+  const std::uint32_t pitchAt = driverRomBase + kFf6PitchTableInDriver;
+  out.tables.noteLadderRomAddress = haveDriver ? ladderAt : 0;
+  out.tables.commandLengthRomAddress = haveDriver ? commandAt : 0;
   {
-    const bool ladderInRange = kFf6RomNoteLadder + kNoteLadder.size() <= rom.size();
+    const bool ladderInRange = haveDriver && ladderAt + kNoteLadder.size() <= rom.size();
     if (ladderInRange) {
-      out.tables.noteLengths.assign(rom.begin() + kFf6RomNoteLadder,
-                                    rom.begin() + kFf6RomNoteLadder + kNoteLadder.size());
+      out.tables.noteLengths.assign(rom.begin() + ladderAt,
+                                    rom.begin() + ladderAt + kNoteLadder.size());
       // A ladder that is not the ladder would silently change every duration, so it is CHECKED against
       // the documented values rather than merely read. This is the cheap form of the "a table whose
       // content is independently known" rule docs/49 section 2.1 uses to pin the whole mapping.
       out.tables.noteLadderFromRom =
           std::equal(out.tables.noteLengths.begin(), out.tables.noteLengths.end(), kNoteLadder.begin());
       if (!out.tables.noteLadderFromRom) {
-        addDiagnostic(out, "the note ladder read from ROM 0x051CE1 is not the documented ladder; the "
-                           "documented values are used and the ROM read is recorded as failed");
+        addDiagnostic(out, "the note ladder read from the located driver image is not the documented "
+                           "ladder; the documented values are used and the ROM read is recorded as "
+                           "failed");
       }
     }
     if (!out.tables.noteLadderFromRom) {
@@ -346,25 +368,37 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
     }
   }
   {
-    const bool inRange = kFf6RomCommandLengths + kCommandLengths.size() <= rom.size();
+    // THE COMMAND LENGTHS ARE CHECKED TOO, and that is a fix rather than symmetry. This table used to be
+    // taken from the ROM whenever the read was in range, with no comparison: a wrong command-length table
+    // does not fail loudly, it desynchronises the walk at the first command it crosses and produces
+    // plausible music from the wrong bytes. The ladder and the pitch table were both compared; this one
+    // was the gap, and it is the one that matters most for an image whose driver sits somewhere else.
+    const bool inRange = haveDriver && commandAt + kCommandLengths.size() <= rom.size();
     if (inRange) {
-      out.tables.commandLengths.assign(rom.begin() + kFf6RomCommandLengths,
-                                       rom.begin() + kFf6RomCommandLengths + kCommandLengths.size());
-      out.tables.commandLengthsFromRom = true;
+      out.tables.commandLengths.assign(rom.begin() + commandAt,
+                                       rom.begin() + commandAt + kCommandLengths.size());
+      out.tables.commandLengthsFromRom =
+          std::equal(out.tables.commandLengths.begin(), out.tables.commandLengths.end(),
+                     kCommandLengths.begin());
+      if (!out.tables.commandLengthsFromRom) {
+        addDiagnostic(out, "the command-length table read from the located driver image is not the "
+                           "documented table; the documented values are used");
+        out.tables.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+      }
     } else {
       out.tables.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
     }
   }
   {
-    const bool inRange = kFf6RomPitchTable + 2 * kPitchTable.size() <= rom.size();
+    const bool inRange = haveDriver && pitchAt + 2 * kPitchTable.size() <= rom.size();
     out.tables.pitchTable.resize(kPitchTable.size());
     if (inRange) {
       for (std::size_t i = 0; i < kPitchTable.size(); ++i) {
-        out.tables.pitchTable[i] = readU16(rom, kFf6RomPitchTable + 2 * i);
+        out.tables.pitchTable[i] = readU16(rom, pitchAt + 2 * i);
       }
       if (!std::equal(out.tables.pitchTable.begin(), out.tables.pitchTable.end(), kPitchTable.begin())) {
-        addDiagnostic(out, "the pitch table read from ROM 0x051C9F is not the documented table; the "
-                           "documented values are used");
+        addDiagnostic(out, "the pitch table read from the located driver image is not the documented "
+                           "table; the documented values are used");
         out.tables.pitchTable.assign(kPitchTable.begin(), kPitchTable.end());
       }
     } else {
