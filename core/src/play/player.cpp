@@ -485,7 +485,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       if (haveProbe) {
         for (const auto& e : expandedEvents(t)) {
           if (e.offset == probe) {
-            start = start ? std::min(*start, e.tick) : e.tick;
+            // THE LARGEST, NOT THE SMALLEST. The loop is the first instant at which EVERY looping
+            // track stands on its own loop point, and a track whose loop starts earlier is already
+            // inside its body by then, so taking the minimum resets the whole song to a moment the
+            // later tracks are not at a loop point in.
+            //
+            // MEASURED (Gau's theme, `scratch/ff6/looprange.py`): the six melodic tracks loop from
+            // tick 3072 while the two nylon guitars loop from 48, and the old minimum made the song
+            // loop 48..6096 -- replaying the cello statement, which the cartridge plays ONCE as an
+            // intro. The maximum gives 3072..6096, which is the period the cartridge loops.
+            start = start ? std::max(*start, e.tick) : e.tick;
             break;
           }
         }
@@ -513,7 +522,12 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       // rest of the music". A file does not carry 39% unreachable content on purpose. The loop is
       // therefore taken from the repeat point to the END of the sequence, which is also the standard
       // PSF model.
-      loopEndTick_ = std::max(end, maxTick);
+      //
+      // THE MUSIC'S END, NOT THE PADDED TIMELINE'S. A track whose `0xC8`..`0xCA` loops for ever is now
+      // padded up to `musicLastTick` (timeline_expand.cpp) so those two agree today; the field is read
+      // anyway because the loop end is what defines the cut, and deriving it from the padded maximum
+      // would let padding stretch the loop it was bounded by.
+      loopEndTick_ = std::max(end, timeline_.musicLastTick);
     }
     loopEnabled_ = options.loop && loopEndTick_ > loopStartTick_;
     loopStartFrame_ = frameAtTick(loopStartTick_);

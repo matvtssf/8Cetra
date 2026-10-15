@@ -934,12 +934,27 @@ int main() {
                   player.hasLoop() ? 1 : 0, player.loopStartTick(), player.loopEndTick(),
                   player.totalSeconds());
       AKSEQ_CHECK(player.hasLoop());
-      // THE SONG'S LOOP STARTS WHERE THE EARLIEST TRACK'S DOES, because that is the rule the Player
-      // already applies to every FF7 song (it takes the minimum across looping tracks). For The
-      // Prelude the three arpeggio layers open their loop at tick 0 - their whole part is the loop
-      // body - while the five melody tracks loop from 3072. Before the fix this was not 0 or 3072 but
-      // NO LOOP AT ALL, which is the defect this line exists for.
-      AKSEQ_CHECK_EQ(player.loopStartTick(), 0);
+      // ---- THE LOOP STARTS WHERE *EVERY* LOOPING TRACK IS AT ITS OWN LOOP POINT --------------------
+      //
+      // This used to assert 0, because the Player took the MINIMUM across looping tracks. The minimum
+      // is wrong whenever the tracks do not share a loop point, and The Prelude is the case that shows
+      // it: its three arpeggio layers open their loop at tick 0 - their whole part IS the loop body,
+      // four bars = 3072 ticks - while the five melody tracks only reach their loop point at 3072,
+      // where the melody enters. At tick 0 the melody is standing on its INTRO, not on its loop, so a
+      // song loop closing at 0..6144 replays that intro every time, which the cartridge does not do.
+      //
+      // The music is period 3072 (one pass = 6144 ticks, `timeline.lastTick` above), and 3072 is the
+      // first instant at which both groups are simultaneously at their own loop point: the arpeggio
+      // reaches it again there (0 + 3072) and the melody reaches it for the first time. The length
+      // assertion is the real one - min would make the loop 6144 ticks long, i.e. replay the intro.
+      //
+      // Before the in-stream loop work this was not 0, 3072 or anything else but NO LOOP AT ALL, which
+      // is the defect this block exists for.
+      AKSEQ_CHECK_EQ(player.loopStartTick(), 3072);
+      // ONE period, not two. The player's loop end is `tick + max(duration, 1)` off the closing event,
+      // so a body that ends exactly at 6144 reports 6145; the range is asserted rather than the number.
+      AKSEQ_CHECK(player.loopEndTick() - player.loopStartTick() >= 3072);
+      AKSEQ_CHECK(player.loopEndTick() - player.loopStartTick() <= 3073);
       AKSEQ_CHECK(player.loopEndTick() > player.loopStartTick());
       AKSEQ_CHECK(player.totalSeconds() > 60.0 && player.totalSeconds() < 300.0);  // one pass
     }

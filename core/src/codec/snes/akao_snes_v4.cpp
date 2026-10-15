@@ -277,9 +277,21 @@ struct TrackState {
   // `$F5 LoopBreak count, dest`: jump to `dest` when the loop has already run `count` times. The driver
   // keeps that count in its own cell, so it is modelled here rather than recomputed.
   std::map<std::uint32_t, int> breakCounts;
-  // Where the track has been, so a loop is DETECTED rather than run forever. The census's `goto loop`
-  // is exactly "a `$F6` returned to a destination this track already executed", so the same rule is used.
-  std::set<std::uint32_t> visited;
+  // Where the track has been, so a loop is DETECTED rather than run forever, AND THE TICK IT WAS THERE
+  // AT. The census's `goto loop` is exactly "a `$F6` returned to a destination this track already
+  // executed", so the same rule is used.
+  //
+  // THE TICK IS THE WHOLE POINT OF THE MAP. This was a `std::set` and the `$F6` handler stamped the loop
+  // with `tick` -- the tick OF THE JUMP -- because the set could not say when the destination was
+  // reached. MEASURED DEFECT THAT CAUSED (scratch/ff6/loopdest.py, Gau's theme): source track 2 ends
+  // `$F6 Goto 0x75F9` at ROM 0x0087658, and `0x75F9` resolves to 0x00875F9 -- INSIDE the song and 0x5F
+  // bytes BEFORE the `$F6`, i.e. a loop back into the tremolo figure at tick ~1530. The stamped tick
+  // was 3012, the track's end. The FF7 layout places its `0xC8 LoopStart` at that tick
+  // (akao_snes_v4_convert.cpp), so the exported track closed a loop on its own last byte: the figure
+  // played pass 1 and then spun silently. Measured against the user's VGMTrans MIDI of the same song,
+  // the two nylon-guitar tracks carried 246 notes each against the MIDI's 1024 over the same span --
+  // the whole second pass never sounded.
+  std::map<std::uint32_t, std::int32_t> visitedAt;
 };
 
 void addDiagnostic(Ff6Song& song, std::string text) {
@@ -439,7 +451,9 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         break;
       }
       ++events;
-      state.visited.insert(pc);
+      // `emplace` KEEPS THE FIRST VISIT, which is what "the loop point is the place the track first
+      // stood" means: a counted loop or a second `$F6` re-reaching the same byte must not move it.
+      state.visitedAt.emplace(pc, tick);
       const std::uint8_t opcode = img.at(pc);
 
       // --- a NOTE, a TIE or a REST ---------------------------------------------------------------
@@ -696,9 +710,16 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           //
           // The loop POINT is the first place the track was ever at, which includes a `$F6` that returns
           // to the track's own start. The first destination the track has already visited is the loop.
-          if (state.visited.count(destination) != 0) {
+          //
+          // AND ITS TICK IS THE DESTINATION'S, NOT THIS JUMP'S. `loopTick` is what the FF7 layout turns
+          // into `0xC8 LoopStart`, so stamping it with the tick of the `$F6` put the loop at the END of
+          // the track: the music before it played once and the track then spun on its last byte. Every
+          // FF6 song was affected; the two that lost music outright were Gau's nylon guitars, whose
+          // `$F6` sits 0x5F bytes AFTER its own destination.
+          const auto visited = state.visitedAt.find(destination);
+          if (visited != state.visitedAt.end()) {
             track.loopRomAddress = destination;
-            track.loopTick = tick;
+            track.loopTick = visited->second;
             track.end = Ff6TrackEnd::GotoLoop;
             done = true;
             break;

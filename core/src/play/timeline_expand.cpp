@@ -1,6 +1,7 @@
 #include "akseq/play/timeline_expand.h"
 
 #include <functional>
+#include <utility>
 
 namespace akseq::play {
 namespace {
@@ -14,11 +15,40 @@ ExpandedTimeline buildExpandedTimeline(const Sequence& sequence) {
   const std::size_t trackCount = sequence.tracks.size();
   timeline.tracks.resize(trackCount);
 
-  for (std::size_t t = 0; t < trackCount; ++t) {
+  // ---- AN INFINITE TRACK LOOP, `0xC8` .. `0xCA`, REPEATS AND WAS NOT REPEATED ------------------
+  //
+  // `0xC9 LoopUntil` carries a count and is unrolled below; `0xCA LoopAgain` means "return to the
+  // enclosing LoopStart FOR EVER", and until now this walk consumed the bracket, emitted the body once
+  // and left the track silent for the rest of the song. MEASURED DEFECT (scratch/ff6/tremolo.py,
+  // gau_loopfix.psf against the user's VGMTrans MIDI of Gau's theme): the two nylon-guitar tracks carry
+  // a `0xC8` at tick 48 and a `0xCA` at 3012, i.e. a 2964-tick tremolo figure that the CARTRIDGE
+  // repeats for the whole song -- VGMTrans' program-34 track sounds from tick 1536 to 6092 continuously
+  // (1024 notes) while our render fell silent at 47 s, the moment the single pass ended. The
+  // FF5/FF6 converters emit exactly this pair for every looping track (docs/44: 294 tracks in FF5 alone),
+  // so it is the COMMON case for both games rather than a corner.
+  //
+  // HOW MANY PASSES IS MEASURED, NOT GUESSED. A track repeats until the music's own length, which is the
+  // length of the walk WITHOUT any infinite repeat -- so the walk runs twice when the sequence carries a
+  // `0xCA`: once to learn the music's length, once to fill it. `musicLastTick` reports that length, and
+  // it is what a caller must loop at: the padded passes below run PAST it (the last pass is cut) and
+  // reading the loop end off the padded timeline would stretch the loop instead of closing it.
+  bool anyInfiniteLoop = false;
+  for (const auto& track : sequence.tracks) {
+    for (const Event& e : track.events) {
+      if (e.opcode == 0xCA) {
+        anyInfiniteLoop = true;
+        break;
+      }
+    }
+    if (anyInfiniteLoop) break;
+  }
+
+  // One track's walk. `repeatInfinite` is false for the measuring pass and true for the final one;
+  // `musicEnd` is the length the final pass fills to.
+  const auto walkTrack = [&](std::size_t t, bool repeatInfinite,
+                             std::int32_t musicEnd) -> std::vector<Event> {
     const auto& events = sequence.tracks[t].events;
-    ExpandedTrack& track = timeline.tracks[t];
-    track.sourceTrack = t;
-    std::vector<Event>& out = track.events;
+    std::vector<Event> out;
 
     // The LoopUntil closing the LoopStart at `i`, searching only as far as `limit`, so a nested search
     // cannot escape the body it is looking inside.
@@ -36,6 +66,24 @@ ExpandedTimeline buildExpandedTimeline(const Sequence& sequence) {
     };
     const auto countOf = [&](std::size_t c9) {
       return events[c9].operand == 0 ? 256 : events[c9].operand;
+    };
+    // The closer of the LoopStart at `i`: a `0xC9 LoopUntil` (counted) or a `0xCA LoopAgain` (for
+    // ever). Same nesting rule as `matchingC9`, which `realSpan` keeps using: a nested body's length is
+    // its decoded span, because the passes a nested infinite loop adds are not known while measuring.
+    const auto matchingCloser = [&](std::size_t i, std::size_t limit)
+        -> std::pair<std::size_t, bool> {
+      int nest = 0;
+      for (std::size_t j = i + 1; j < limit; ++j) {
+        if (events[j].opcode == 0xC8) {
+          ++nest;
+        } else if (events[j].opcode == 0xC9) {
+          if (nest == 0) return {j, false};
+          --nest;
+        } else if (events[j].opcode == 0xCA && nest == 0) {
+          return {j, true};
+        }
+      }
+      return {limit, false};
     };
 
     // The real tick length of events[begin,end), whose decoded ends sit at `originTick` and `endTick`.
@@ -146,18 +194,44 @@ ExpandedTimeline buildExpandedTimeline(const Sequence& sequence) {
           }
         }
         if (e.opcode == 0xC8 && depth < kLoopStackDepth) {
-          // The LoopUntil closing THIS LoopStart: nesting counts, so the first 0xC9 at nest depth
-          // zero is the match.
-          const std::size_t j = matchingC9(i, end);
+          // The LoopUntil closing THIS LoopStart: nesting counts, so the first `0xC9` -- or the first
+          // `0xCA` -- at nest depth zero is the match.
+          const auto closer = matchingCloser(i, end);
+          const std::size_t j = closer.first;
           if (j < end) {
             // The body's length in the EXPANDED timeline: its decoded span, with any counted loop
             // nested inside it replaced by its own repeats.
             const std::int64_t bodyLength =
                 realSpan(e.tick, events[j].tick, i + 1, j, depth + 1);
-            const int count = countOf(j);
+            // A `0xC9` says how many passes. A `0xCA` says FOR EVER, so its count comes from the
+            // music's length, rounded UP so the last, partial pass is emitted and then cut.
+            int count = 0;
+            if (closer.second) {
+              if (!repeatInfinite || bodyLength <= 0) {
+                count = 1;  // the measuring pass: one pass, so what it reports IS the music's length
+              } else {
+                const std::int64_t wanted = static_cast<std::int64_t>(musicEnd) - e.tick;
+                count = static_cast<int>(wanted <= 0 ? 1 : (wanted + bodyLength - 1) / bodyLength);
+              }
+            } else {
+              count = countOf(j);
+            }
             const std::int64_t reach =
                 static_cast<std::int64_t>(shift) + static_cast<std::int64_t>(count) * bodyLength;
             if (bodyLength > 0 && reach <= kMaxUnrolledTicks) {
+              // AN INFINITE LOOP'S BRACKET IS PART OF THE EXPANDED TIMELINE, unlike a counted one's.
+              //
+              // The Player derives the song's loop from `Track::loopPoint`, which for FF6 and FF5 is the
+              // `0xC8`'s own BYTE OFFSET, and resolves it here by looking that offset up in this list
+              // (player.cpp). A counted loop is consumed -- that is right, its bracket carries no music --
+              // but consuming an infinite one left the track with no loop at all: the lookup found
+              // nothing, `start` stayed unset, and `hasLoop()` was false for every FF6 song. So the
+              // bracket is emitted once around the passes, which is also what it means.
+              if (closer.second) {
+                Event start = events[i];
+                start.tick = e.tick + shift;
+                out.push_back(start);
+              }
               bool jumped = false;
               WalkEnd last;
               for (int k = 0; k < count && !jumped; ++k) {
@@ -175,6 +249,11 @@ ExpandedTimeline buildExpandedTimeline(const Sequence& sequence) {
                   continue;
                 }
                 return last;
+              }
+              if (closer.second) {
+                Event back = events[j];
+                back.tick = events[j].tick + last.shift;
+                out.push_back(back);
               }
               // THE CODE AFTER THE LoopUntil CONTINUES WHERE THE LAST PASS STOPPED. This is the
               // line the whole fix is: without it the tail is emitted at the enclosing pass's
@@ -198,10 +277,37 @@ ExpandedTimeline buildExpandedTimeline(const Sequence& sequence) {
       return result;
     };
     expand(0, events.size(), 0, 0, false);
+    return out;
+  };
 
-    // A cap stopped the walk before the track's own end. Recorded rather than swallowed, because a
-    // caller that draws this track has to be able to say the picture is short.
-    track.truncated = out.size() >= kMaxUnrolledEvents;
+  // PASS 1 -- and the ONLY pass when nothing loops for ever. What it reports is the music's own length:
+  // counted repeats are already part of it, an infinite one contributes a single pass.
+  std::int32_t musicLastTick = 0;
+  for (std::size_t t = 0; t < trackCount; ++t) {
+    timeline.tracks[t].sourceTrack = t;
+    timeline.tracks[t].events = walkTrack(t, false, 0);
+    timeline.tracks[t].truncated = timeline.tracks[t].events.size() >= kMaxUnrolledEvents;
+    for (const Event& e : timeline.tracks[t].events) {
+      musicLastTick = std::max(musicLastTick, e.tick + std::max(e.duration, 0));
+    }
+  }
+  // Recorded on the timeline, because the loop end is defined by it (player.cpp) and a caller that
+  // reads `lastTick` alone cannot tell the music's length from the padded one.
+  timeline.musicLastTick = musicLastTick;
+
+  // PASS 2, only for a sequence that loops for ever: fill each infinite loop to that length and CUT
+  // the padding there, so a timeline is never longer than the music it describes.
+  if (anyInfiniteLoop) {
+    for (std::size_t t = 0; t < trackCount; ++t) {
+      std::vector<Event> events = walkTrack(t, true, musicLastTick);
+      events.erase(std::remove_if(events.begin(), events.end(),
+                                  [musicLastTick](const Event& e) {
+                                    return e.tick > musicLastTick;
+                                  }),
+                   events.end());
+      timeline.tracks[t].events = std::move(events);
+      timeline.tracks[t].truncated = timeline.tracks[t].events.size() >= kMaxUnrolledEvents;
+    }
   }
 
   // The song's length, from the EXPANDED timeline - the extra passes are part of the music.

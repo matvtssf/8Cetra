@@ -72,6 +72,14 @@ struct ExpandedTimeline {
   // The last tick ANY event on ANY track reaches, `tick + duration`. Zero for an empty sequence.
   // This is the length of the music, and the number every view scales against.
   std::int32_t lastTick = 0;
+  // THE MUSIC'S OWN LENGTH, with infinite track loops (`0xC8` .. `0xCA`) repeated ONCE.
+  //
+  // `lastTick` and this differ exactly when a track loops for ever: such a track is padded up to this
+  // length, so `lastTick` is still the music's length, and a caller that has to name the loop end --
+  // `Player::load` does -- must use THIS rather than the padded maximum. Deriving the loop end from the
+  // padded timeline instead would stretch the loop past the music instead of closing it at the end of
+  // one pass. Equal to `lastTick` for a sequence with no `0xCA`.
+  std::int32_t musicLastTick = 0;
 
   [[nodiscard]] std::size_t trackCount() const noexcept { return tracks.size(); }
   [[nodiscard]] bool truncated() const noexcept {

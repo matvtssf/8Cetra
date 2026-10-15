@@ -694,7 +694,16 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
 
     // ---- the track's own stream, in tick order -------------------------------------------------
     const std::vector<MergeItem> timeline = mergedTimeline(source);
-    std::uint32_t loopTick = source.end == Ff6TrackEnd::GotoLoop ? source.loopTick : 0;
+    // THE LOOP'S EXISTENCE AND ITS TICK ARE TWO THINGS, and `loopTick > 0` conflated them until now: a
+    // track whose `$F6` returns to its OWN FIRST BYTE has a loop point at tick 0, and the sentinel read
+    // that as "this track does not loop", so the track was exported with loop metadata and no in-stream
+    // `0xC8`/`0xCA` at all -- it played once and stopped. MEASURED (`tests/ff6_opcode_widths.cpp`, the
+    // FF6 gate, after `akao_snes_v4.cpp` stopped stamping `loopTick` with the `$F6`'s own tick): 338 of
+    // 458 looped tracks carried the pair, and the 120 missing were exactly the ones whose loop point is
+    // tick 0. The tick was never the right flag; `Ff6TrackEnd::GotoLoop` is.
+    const bool hasLoop = source.end == Ff6TrackEnd::GotoLoop;
+    const std::uint32_t loopTick =
+        hasLoop ? static_cast<std::uint32_t>(std::max(0, source.loopTick)) : 0;
     bool loopMarked = false;
 
     for (const MergeItem& item : timeline) {
@@ -723,7 +732,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
       // ever. `0xC9 LoopUntil` is the COUNTED close and is not what a `$F6` means; FF6's counted loops are
       // `$E2`/`$E3`, which this converter already represents as the track's loop point rather than as FF7
       // nesting.
-      if (loopTick > 0 && !loopMarked && static_cast<std::uint32_t>(std::max(0, item.tick)) >= loopTick) {
+      if (hasLoop && !loopMarked && static_cast<std::uint32_t>(std::max(0, item.tick)) >= loopTick) {
         build.pushRaw(0xC8, Category::Loop, "LoopStart", {});
         build.ff7->loops = true;
         loopMarked = true;
@@ -1348,17 +1357,31 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
     Track& target = seq.tracks[t];
     if (source.end != Ff6TrackEnd::GotoLoop) continue;
     target.loops = true;
-    // The first event at or after the loop tick. When the tick is 0 the loop covers the whole track, and
-    // the first event is the loop point - which is what an infinite `$E2 count=0` means.
-    std::uint32_t point = target.events.empty() ? 0 : target.events.front().offset;
+    // ---- THE LOOP POINT IS THE `0xC8` THE TRACK HOLDS, BY CONSTRUCTION --------------------------
+    //
+    // It used to be recomputed as "the first event at or after the loop tick", which is the same rule
+    // and a different answer whenever another event shares that tick: `tests/ff6_opcode_widths.cpp`
+    // measures the two against each other over all 77 songs, and it found **379 of 458 looped tracks**
+    // agreeing and 79 not -- the file looping at one byte while the model names the next. The event is
+    // already in the list, so the offset is read rather than derived, and the two cannot disagree.
+    //
+    // The tick scan stays as the fallback for a track whose loop metadata was set without an in-stream
+    // bracket; the tick-0 case is the whole track's loop, which is what an infinite `$E2 count=0` means.
+    std::uint32_t point = target.events.empty() ? 0u : target.events.front().offset;
     for (const Event& e : target.events) {
-      if (e.tick >= source.loopTick) {
+      if (e.category == Category::Loop && e.opcode == 0xC8) {
         point = e.offset;
         break;
       }
     }
     target.loopPoint = point;
-    target.loopEnd = target.events.empty() ? 0 : target.events.back().offset;
+    target.loopEnd = target.events.empty() ? 0u : target.events.back().offset;
+    for (const Event& e : target.events) {
+      if (e.category == Category::Loop && e.opcode == 0xCA) {
+        target.loopEnd = e.offset;
+        break;
+      }
+    }
   }
 
   seq.noteCount = 0;
