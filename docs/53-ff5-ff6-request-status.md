@@ -320,7 +320,81 @@ stale `96` unresolved-jump stops (**corrected to 54**), §5.3.1's `$06CA`/`$06CF
 in the driver image** — corrected), and the `mml-spans` check (it asserted a tiling rule the span model never
 promised; fixed, and falsified by construction).
 
+## 7. The FF5/FF6 sequence defects — found with the user's MIDI exports, fixed and verified
+
+The user supplied two VGMTrans exports as sources of truth: `i:\music work\spc\ff6\gau.mid` and
+`i:\music work\spc\ff5\the battle.mid`. Everything below is measured against them and against the
+cartridge's own bytes; each item is a separate commit, each verified before it was pushed.
+
+**1. FF6 — the loop point was stamped with the tick of the JUMP (`0d0223d`).** `akao_snes_v4.cpp`'s `$F6`
+handler set `loopTick = tick` because `visited` was a `std::set` and could not say when the destination was
+reached. Gau's source track 2 ends `$F6 Goto 0x75F9` at ROM `0x0087658`, and `0x75F9` resolves to
+`0x00875F9` — INSIDE the song, 0x5F bytes BEFORE the `$F6`. The recorded tick was 3012, the track's end, so
+the FF7 layout put its `0xC8 LoopStart` on the track's last byte and the figure played once and span
+silently. `visitedAt` is now an address->tick map (`emplace` keeps the FIRST visit) and the loop is stamped
+with the destination's tick: 48. Measured against the MIDI, our two nylon tracks exported **246 notes each
+over 1536..3006 against the MIDI's 1024 over 1536..6092**.
+
+**2. FF6 — `0xC8`..`0xCA` was never repeated (`0d0223d`, `timeline_expand.cpp`).** An infinite track loop's
+bracket was consumed, the body emitted once, and the track then had no events. The walk now runs twice for
+such a sequence: once to measure the music's length (`musicLastTick`), once to fill each infinite loop to
+it and cut there; the bracket is emitted around the passes because `Player` resolves `loopPoint` by OFFSET
+in that list. Audio A/B, `psfinfo --render` with the loop on and the two guitar tracks soloed
+(`FFFFFFF3`): **before — tremolo 40-47 s rms 279.9 then 0.0 for the rest of a 90 s render; after — 40-47 s
+304.8, 0.2 through the body's own rest, then 274.7 at 69-75 s and 326.8 at 76-88 s.** The rest is real:
+the MIDI's largest inter-onset gap is 1492 ticks (3068 -> 4560).
+
+**3. FF6 — the song loop took the MINIMUM loop point (`0d0223d`, `player.cpp`).** The loop is the first
+instant at which EVERY looping track is at its own loop point; the minimum resets the song to a moment the
+later tracks are inside their intro. Gau: **48..6097 -> 3072..6097**, i.e. one 3024-tick period instead of
+a loop that replays the cello statement. FF4's The Prelude, through the same rule: **0..6145 -> 3072..6145**
+(one period; `tests/ff4_import.cpp` now asserts the length, which min would fail).
+
+**4. FF5 — `$EA` alone implied percussion, which dropped the octave (`fdc9b5a`).** A percussion track's key
+is `60 + noteIndex`, so `$E4`/`$E5`/`$E6` are ignored; but FF5's melodic parts change program too (The
+Battle's track 0: 40 -> 32 -> 33 over two `$EA`s in 36 events). Census over all 67 songs: **103 tracks
+classified percussion (14,725 notes), 92 of them (14,422 notes, 9.7% of the corpus) also stepping the
+octave, 73 of those spanning more than an octave through it** — their register was being thrown away. The
+rule is now `$EA` AND no octave command, decided once after the walk: **11 percussion tracks (303 notes), 0
+of them carrying an octave command.** The validated case is untouched — "104 Hurry! Hurry!"'s two drum
+tracks issue no octave command at all. Proof against the MIDI: The Battle's intro carries `$E5` at ticks 16,
+48, 80 and the MIDI climbs `41,44,47,50 | 53,56,59,62 | 65,68,71,74`; we emitted `65,68,71,62 | 65,68,71,62`
+and now emit `56,59 | 62,65,68,71 | 74,77,80,83 | 86`.
+
+**5. FF5 — the intro trim dropped openings (`c153e82`).** The tail test accepted a pre-loop match at ANY
+offset in the body; the hypothesis it stands for is narrower — a cursor caught mid-pass leaves the body's
+LAST notes. The test is now the suffix. Against the MIDI: The Battle's bass decode matches the MIDI's
+`U220 Bass` **142/142** at a constant offset, while the export carried **126 with every note matching the
+source at `tick + 384`** — the first 384 ticks (16 notes) were deleted and the rest rebased, which also put
+the track's `0xC8` at tick 0. Corpus: **10 tracks in 7 songs / 175 notes -> 3 tracks in 1 song / 66 notes**
+(the three Harvest tracks, whose pre-loops genuinely match their bodies' suffixes).
+
+**6. FF5 — every loop point recorded the tick of the jump (`4820eb0`).** The same defect as FF6 at all three
+FF5 stamps (`visits` held a count, not a tick). The Battle's own loop points are `0x1C4A … 0x20CB` at ticks
+472/472/472/472/384/384/384; the field used to say 4312/4224, the tracks' ends. FF5's converter searches
+`loopAddress` for the tick rather than trusting the field, which is why FF5 did not lose music to it — this
+makes the field mean what it says.
+
+**VERIFIED THE WAY THE PROJECT ASKS.** `build-ui`: ctest **73/73**, every `gate_` green; every
+`--selftest-*` exits 0 with its input (the four that need a ROM or `--replace-bank` included); `--ui-strings`
+resolves 64/64 in en and ja; zero warnings. Through the app: **Gau 879 -> 899 notes**, its two guitar tracks
+now `endTick 3072` (the six melodic tracks' loop point, i.e. the same 3024-tick period), the loop range
+3072..6097, and the tremolo returning at 70 s; **The Battle 659 -> 675 notes** with its intro climbing in the
+exported stream. Packaged with `tools/package_dist.ps1 -BuildDir build-ui`:
+`dist/8Cetra-4820eb0-win64.zip` (SHA256 `015860A60DFBB9AA0DE23F17CE42CBB5E2A40BF758E653D431FDC5B870FF9AF3`),
+and **the packaged `8Cetra.exe`'s exports are byte-identical to the build-ui ones**
+(`E668D2D7456F9301…` Gau, `C3935A00545C3715…` The Battle), which is the binary the user runs.
+
+**STILL OPEN.** (a) The FF5 decode's ENTRY POINT is the fixture's mid-pass cursor, which is why a trim
+exists at all and why the three Harvest tracks still lose 66 notes; the real song entry is the next step, and
+the MIDI shows the shape of a correct one. (b) The MIDI's own ABSOLUTE octaves are not consistent between
+tracks (its cello line matches our sounding pitch, its flute line is an octave below it, and the flute
+sample's fundamental measures 995 Hz = MIDI 83.1), so it is a source of truth for note identity, timing and
+shape rather than for absolute pitch. (c) FF6's `$F5 LoopBreak` counts are still modelled from the driver's
+own cell and are not part of any measurement above.
+
 ## Open, with the exact next step
+
 
 1. **FF5 missing intros — FIXED, and it was us deleting them.** The trim dropped every note before a looping
    track's loop point. Its premise was right (the fixture's `dp $0C` is a mid-pass position — the live driver
@@ -334,6 +408,11 @@ promised; fixed, and falsified by construction).
    Through the shipped binary: `111 Tenderness in the Air` **340 -> 456 notes** (`events 887 notes 456`, loop
    intact), `108 Victory's Fanfare` **211 -> 291**. Pinned in **both** directions: removing the condition fails
    the per-song checks at 340/211, never dropping fails the tail check.
+   **REFINED — see §7 item 4.** The content test above asked whether the pre-loop appears as *any contiguous
+   run* of the loop body, which is much weaker than the tail hypothesis it stands for: a cursor caught mid-pass
+   leaves the body's LAST notes before the loop point. The test is now the body's **suffix**, and the user's own
+   MIDI of The Battle proves why — the run rule was deleting 16 of that song's 142 bass notes (the song's
+   opening) while our decode matched the MIDI 142/142.
 2. **FF5 missing notes / late legato bend** (`101 Ahead on our Way`). The missing-notes half is largely the same
    defect as item 1 — its tracks 0/2/4/6 were in the 100 restored openings — and the decode loses nothing else
    measurable: 0 dangling holds, 0 unresolved-jump stops, every one of its 8 programs selects a sample. The
