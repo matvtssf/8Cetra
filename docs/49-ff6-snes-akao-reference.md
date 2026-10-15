@@ -3308,3 +3308,158 @@ material's own seams — not an import artifact.** No fix is warranted on this e
 boot rows are inaudible by construction (a 1-2 ms all-zero-header loop).
 
 | R-4 | The five boot rows' degenerate loops (a silent-header stream looping at ~500-1000 Hz) | decide whether the DSP directory's `loop == start` should override the BRR LOOP bit for the eight RESIDENT rows specifically; today the hardware's bit wins, which is the conservative reading |
+
+---
+
+## 15. Round record — 2026-10-15/16: the loop conversion is rebuilt to be EXACT BY CONSTRUCTION
+
+### 15.1 WHY THE OLD METHOD COULD NOT BE MADE TO WORK
+
+The user, after using the new loop-start control to probe it by ear: *"our current method is not going to
+work."* They were right, and the reason is structural rather than a tuning failure.
+
+Three grids have to agree, and two of them are incommensurate:
+
+* the **material's period** (FF6's flute loops every 32 source samples);
+* the **SNES block**, 9 bytes = 16 samples (BRR loop points live here);
+* the **PSX block**, 16 bytes = **28 samples** (the repeat address lives here, and nowhere else).
+
+On the cartridge only the first two matter and 32 is a multiple of 16, so it works. We then resample
+32000 -> 44100 (ratio 441/320), which rescales the material grid by 1.378125: the flute's period becomes
+**44.1 output samples** — not an integer, not a multiple of 28, commensurate with nothing. From that point every
+loop needs a per-sample Diophantine solution, and it comes out exact only when the numbers happen to cooperate.
+The builder then *searched* for a tolerable result, which is why four statistics in this document read "clean"
+while the user could hear clicks: **the amplitude step at a phase-slip splice is small (0.22x the body's median
+step for the flute), which is exactly what an amplitude threshold cannot see.**
+
+### 15.2 THE APPROVED PLAN, AND ITS CLOSED FORM
+
+The user's proposal: extend the loop by a modest number of copies, put the loop START on a copy boundary (so
+the wrap is a copy join and the phase is exact by construction), then choose the OUTPUT RATE so the loop point
+and the sample end land exactly.
+
+Stated as arithmetic, for a source sample with total `T0`, loop start `L` and body `S = T0 - L`:
+
+* extend by `m` copies: `T = T0 + m*S`;
+* loop start on a copy boundary: `start = L + S*j`, with `start < T`, `T - start >= 28`, and
+  `(T - start) % S == 0`;
+* **route A** — if `T % 28 == 0` and `start % 28 == 0`, keep **R = 32000**: NO resampling, no pitch error;
+* **route B** — otherwise let `g = gcd(start, T)`; then **`R = 896000 / g`** and the output length is
+  `28*T/g`. Derivation: output length `= 28k` and `R = 32000*28k/T`; the start must land on the grid too, i.e.
+  `start*28k/T` a multiple of 28, so `T | start*k`, whose minimal solution is `k = T/g`.
+
+Pick the `(m, j)` that minimises output bytes within an accepted rate band.
+
+**TWO CONDITIONS, AND THE SECOND IS THE ONE THAT GETS MISSED**: `loopStart % 28 == 0` *and*
+`sampleEnd % 28 == 0`. `encodeSpuAdpcm` zero-pads the final block, and the loop runs to the sample end, so an
+unaligned end puts up to 27 **zeros at the tail of the loop** and the wrap jumps from silence back into the
+material. The user's phrase for it is exactly right: the loop must not "fall off the value".
+
+### 15.3 FEASIBILITY, MEASURED OVER ALL 44 LOOPED FF6 SAMPLES
+
+```
+band 24000-60000 Hz : 44 of 44 solve, 300320 bytes for the looped rows (source-as-is 132944)
+                      rates that actually occur: 28000 x15, 32000 x12, 56000 x17
+band 28000-48000 Hz : 41 of 44 solve, 388032 bytes — excluding 56000 forces BIGGER extensions
+```
+
+So the usable rates quantise to a small set (`896000/g`), and **full coverage needs 56000 Hz in the band**.
+
+### 15.4 MEMORY, AGAINST WHAT WE SHIP TODAY
+
+```
+FF7's native bank, for scale   : flute 2432 samples ; section 483216 bytes / 99 articulations
+FF6 source as-is               : 204128 bytes (71 samples)
+FF6 current implementation     : 414464 bytes  <- measured from the built bank
+FF6 new rule (hybrid)          : ~371504 bytes = 0.90x of today
+  flute: 1968 source -> 2352 out = 1344 bytes (route A, m=12, start=2128, R=32000)
+         against 4480 samples = 2560 bytes today, and 2432 native
+```
+
+The bank gets **10% smaller**, the flute gets **47% smaller**, and both alignment conditions are met exactly.
+One-shots stop paying the 1.378x resample as well, which is where part of the saving comes from.
+
+### 15.5 WHAT REPLACES WHAT
+
+`chooseLoopRepeats`'s cents search, `chooseLoopStartBlock`'s +/-window seam search, and the phase-alignment
+rule added earlier the same day are all **replaced by the exact solve above**. The test that it is the right
+design is that it deletes heuristics rather than adding one.
+
+`encodeSpuAdpcm` still writes the Loop-Start flag 0x04 at the loop point, and the voice still latches that
+block's address — so the articulation's `spuLoop` and the data's flag must always move together (proved:
+`scratch/ff6/probe_loop_edit.cpp`, where a moved seed with an unmoved flag left the voice looping at the OLD
+address). The new solve satisfies that by construction, because the start it chooses IS a block boundary.
+
+---
+
+## 16. HANDOFF, 2026-10-16: the exact loop build is DESIGNED AND GATED but NOT YET WIRED
+
+### 16.1 WHERE THE TREE IS (verified)
+
+`ctest --test-dir build-ui` -> **72 of 72 pass**, zero warnings, FF6 bank **409152 bytes** (the OLD, searching
+conversion, complete material). The exact-loop solver and its gate are committed but **INERT**: nothing calls
+`planExactLoop` yet, so the shipped behaviour is unchanged.
+
+* `core/include/akseq/play/loop_alignment.h` + `core/src/play/loop_alignment.cpp` -- the solver. **Passes 19/19**
+  (`build-ui/tests/loop_alignment.exe`), including the flute at `sourceRate=1 copies=12 startSrc=2128
+  rate=32000 out=2352`, i.e. 84 blocks = 1344 bytes with NO resampling.
+* `tests/loop_alignment.cpp` -- the gate. Also asserts a sub-block body FAILS LOUDLY rather than being guessed.
+* `scratch/lead/probe_bank_dump.cpp` -- dumps a built bank per articulation (`art spuStart spuLoop len block
+  unity fine`). Build line is in its header.
+* `scratch/lead/check_bank_loops.py <after.txt> <baseline.txt>` -- the independent checker. Baseline dumps are
+  `scratch/lead/bank_before.txt` (HEAD's bank) and `bank_restored.txt`. Against the baseline it reports
+  **pitch parity** (each articulation's semitones must move by exactly `12*log2(R_new/R_old)`) and **alignment**
+  (the loop must be a whole number of source copies/periods: **32 failures on the current bank**, flute 21.141).
+
+### 16.2 WHAT WENT WRONG ONCE ALREADY, SO IT IS NOT REPEATED
+
+A subagent implemented this and produced a bank that was **54% smaller and wrong**. Its full diff is kept at
+`scratch/lead/subagent_exact_loop_attempt.patch`. Two bugs, both now understood:
+
+1. **IT TRUNCATED.** It resampled from the plan's `sourceStart` onward, dropping everything before it: the flute's
+   1968 source samples became **252** stored samples, losing the whole attack. A bank smaller than the
+   un-resampled source (204128 B) while claiming "no rate conversion" can only be smaller by discarding
+   material. **The stored sample must cover the whole source duration.**
+2. **IT DERIVED PITCH FROM LENGTH INSTEAD OF RATE.** For rows whose length really was a rate change it shifted
+   by exactly `-5.55` semitones and was correct to **0.5 cents** (18 rows). For rows whose length changed by
+   extension or truncation it shifted by `12*log2(outNew/outOld)` anyway -- errors up to **45 cents**. The law is
+   `s_new - s_old = 12*log2(rate_new/rate_old)`, NOT the length ratio.
+
+### 16.3 THE WIRING THAT REMAINS (one edit, in `akao_bank.cpp`'s FF6 builder)
+
+The looped branch is lines ~2740-2822 and the pitch fields are ~2881-2904. Replace the search with the plan:
+
+* `plan = planExactLoop(source.size(), sourceLoop, /*period*/0, kSnesRate, 24000, 60000, 40)`; if
+  `!plan.solved`, set `*detail` and `return nullptr` (fail loudly -- the builder already has that shape).
+* Build `extended` = the whole source plus `plan.copies` copies of the body **appended at the end**.
+* `resampled = resamplePcm(extended, kSnesRate, plan.rate, plan.startSource, true)` -- **exact by construction**:
+  `ceil(total * rate/32000) = 28*T/g = plan.outputSamples`, already a whole number of blocks, so no new helper is
+  needed. Resample the WHOLE extended array: `plan.startSource` is the wrap point, not a crop.
+* `loopBlock = plan.startOutput / 28`; `art.spuLoop = cursor + loopBlock*16`.
+* **Pitch**: for looped rows the loop is now exact BY CONSTRUCTION, so `loopErrorCents` is 0 -- drop that
+  correction. Add the rate offset instead: `semitoneShift = 12*log2(plan.rate/44100)`, folded as
+  `art.unityKey = sampleUnityKey - lround(semitoneShift)` and
+  `art.fineTuneCents = sampleFineCents + lround((semitoneShift - lround(semitoneShift))*100)`.
+* **Hybrid rule (also still to do)**: a ONE-SHOT is not rate-converted. Encode it at its own sample count and
+  apply the same `12*log2(32000/44100)` offset. Worth ~28 KB (one-shots 98576 -> 70263 bytes).
+* `ratio` (line 2601) is used ONLY inside the block being replaced, so remove its declaration or keep a use;
+  `loopStartUnchanged` (2614, used at 3019) must stay referenced or the summary line changes with it.
+* The period argument is 0 for the first increment: the **copy menu alone solves all 44 FF6 rows** (measured).
+  The PERIOD GRID is a second increment that only reduces memory -- it is what fixes FF5's `strings` (a
+  10240-sample body with ~140 periods: 8 copies = 9x with copy boundaries only, `m=0` at 1.75x with the period
+  grid). Do not omit it when FF4/FF5 are switched on.
+
+### 16.4 ACCEPTANCE, AND IT MUST BE ABLE TO FAIL
+
+1. `check_bank_loops.py` against `bank_before.txt`: **0 pitch-parity failures and 0 alignment failures**.
+   (Careful: its rate inference comes from the ENCODED length, which is padded to whole blocks, so it is
+   meaningless for samples under ~2000 output samples. The committed check should compare against the PLAN's
+   rate, not the coded length.)
+2. **No material dropped**: `outputSamples / rate == totalSource / 32000`.
+3. The flute lands at **2352 samples = 1344 bytes, rate 32000, loop at 2128** (76 blocks), against 2560 bytes
+   today and 2432 samples for FF7's native flute.
+4. Bank total **below 409152**; ~371504 is the copy-menu projection, and the period grid should beat it.
+5. `ctest` 72-of-72 green, zero warnings, then `tools/package_dist.ps1 -BuildDir build-ui`.
+6. **A rendered check, not just arithmetic**: render the flute through the real voice and confirm the wrap step
+   is `<=` the loop body's own typical step -- NOT "under 4x", the threshold that produced four wrong verdicts in
+   this thread.

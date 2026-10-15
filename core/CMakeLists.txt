@@ -58,7 +58,7 @@ set(AKSEQ_CORE_SOURCES
 )
 
 if(NOT AKSEQ_NO_CHIP)
-  list(APPEND AKSEQ_CORE_SOURCES src/play/player.cpp src/play/akao_bank.cpp)
+  list(APPEND AKSEQ_CORE_SOURCES src/play/player.cpp src/play/akao_bank.cpp src/play/loop_alignment.cpp)
 endif()
 
 add_library(akseq_core STATIC ${AKSEQ_CORE_SOURCES})

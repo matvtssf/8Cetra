@@ -171,6 +171,15 @@ target_include_directories(akao_bank_collections PRIVATE ${CMAKE_SOURCE_DIR}/cor
 target_compile_options(akao_bank_collections PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME akao_bank_collections COMMAND akao_bank_collections)
 
+# THE EXACT LOOP ALIGNMENT: the arithmetic that replaced the loop-point search. Pure, no audio, no fixtures --
+# it asserts the two PSX grid conditions and that the loop is a whole number of source periods, which is the
+# property the old conversion could not satisfy and the reason the user could hear clicks through four
+# statistics that all read clean.
+add_executable(loop_alignment loop_alignment.cpp)
+target_link_libraries(loop_alignment PRIVATE akseq_core)
+target_compile_options(loop_alignment PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME loop_alignment COMMAND loop_alignment)
+
 # THE FF4 IMPORT IN REPLACE-SOUNDBANK MODE: the three defects the user reported against it. Section [1]
 # is fixture-free (the Player's loop-point contract, with the old broken convention as a falsifier);
 # sections [2] and [3] need an FF4 ROM and exit 3 without one, because a skipped test is not a passing
