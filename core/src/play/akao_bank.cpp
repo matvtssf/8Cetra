@@ -798,7 +798,23 @@ constexpr std::size_t kFf4MaxLoopBlocks = 512;  // 162 ms of loop: the grid floo
 // closest to the ideal start. If NO candidate is admissible the old start is kept and the seam is what it
 // was -- and the caller is told, by `rejected`, so the number of rows left clicking to protect the tuning is
 // reportable rather than invisible.
-constexpr int kLoopSeamSearchBlocks = 6;
+// HOW FAR THE SEARCH MAY LOOK, and why it is not 6 any more.
+//
+// MEASURED, 2026-10-15, on the BUILT banks rather than on the cartridge: the worst residual wrap in FF5's bank
+// is articulation 21 (`b3`) at 5.3x the waveform's own median step, and in FF6's it is `tbell` at 12.4x --
+// which is a full-scale jump, 104 % of the body's own peak. Both are rows the builder reports as "kept the old
+// loop start because no candidate brought the wrap under 2x". With a window of 6 blocks the search can only
+// look +-168 output samples around the ideal start; on a loop body hundreds of blocks long that is a search of
+// the wrong size, and "no candidate" then means "none within 6 blocks", not "none".
+//
+// WIDENING IS SAFE BY CONSTRUCTION, which is why it is the first thing tried rather than a budget change:
+//   * tier 1 still admits a candidate only within `kLoopStartMaxCentsShift` (25 cents);
+//   * tier 2 still admits one only within `kLoopStartOverBudgetCents` (60) AND only when the old splice was a
+//     click (>= 4x the median step) that the candidate removes (< 2x);
+//   * the smallest wrap step still wins, ties going to the block nearest the ideal start.
+// A wider window therefore cannot cost tuning that the budgets did not already allow; it only stops the
+// search from concluding "nothing better exists" on the evidence of 12 candidates.
+constexpr int kLoopSeamSearchBlocks = 64;
 constexpr double kLoopStartMaxCentsShift = 25.0;  // a quarter tone
 // TIER 2, and the only thing it is allowed to buy: a candidate that costs more tuning than the quarter tone
 // above may still be taken -- up to a semitone's worth -- but ONLY when it actually removes a click, measured

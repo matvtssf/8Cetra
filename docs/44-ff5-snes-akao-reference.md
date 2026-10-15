@@ -5493,6 +5493,41 @@ The FF5 builder already contains the escape hatch — *"2 took a clean wrap at u
 click (>= 4x to < 2x the waveform's own step)"* — so the mechanism exists and is simply **not firing for these
 rows**. That is the next fix, and it is now a named, measured target in both drivers rather than a symptom.
 
+**THE FIX THAT CAME OUT OF THIS: THE SEAM SEARCH WAS ONLY LOOKING +-6 BLOCKS.** `kLoopSeamSearchBlocks` was 6,
+so BOTH tiers (the 25-cent primary and the 60-cent click-removal allowance) could only consider blocks within
+168 output samples of the ideal start. On a loop body hundreds of blocks long that is a search of the wrong
+size: "no candidate removes the click" meant "none within 6 blocks", not "none". Widened to 64 and measured on
+the built banks:
+
+```
+row                    before      after     cartridge's own
+FF5  art 21 (b3)        5.3x   ->   1.0x         2.2x      <- now BETTER than the source
+FF6  epianotone         5.9x   ->   1.9x         0.2x
+FF6  kick              27.5x   ->   5.8x       218.2x      <- and only 1.8 % of peak now
+FF5  every looped row  worst 5.3x -> worst 2.8x (25 rows):
+     0.5 0.1 2.8 0.1 0.3 0.2 0.0 0.1 1.9 0.0 0.1 1.0 0.9 0.1 0.1 1.3 0.1 0.1 0.1 0.6 0.0 0.1 0.3 1.2 0.1
+FF6  rows over 4x        3      ->   2
+ctest 70/70, zero warnings
+```
+
+**Widening was safe by construction**: tier 1 still admits only within 25 cents and tier 2 only within 60 AND
+only when it removes a click, so a wider window cannot buy tuning the budgets had not already allowed — it only
+stops the search concluding "nothing better exists" from 12 candidates.
+
+**TWO ROWS REMAIN, NAMED, AND `tbell` IS ONE WE BROKE:**
+
+```
+sample        cartridge's own wrap        our bank after widening
+tbell         0.4x typ,  5.9 % of peak    12.4x, 104.2 % of peak   <- 31x worse; a full-scale jump
+dguit         0.6x typ,  6.3 % of peak     3.3x,  18.6 % of peak   <- 5x worse
+```
+
+`tbell` is the loudest click left in either driver and it is not the cartridge's: the source wraps cleanly at
+5.9 % of peak and our bank wraps at 104 %. `kick` shows the search works when the source is bad (218x -> 5.8x),
+so `tbell` and `dguit` are cases where OUR resample-and-snap introduced a discontinuity the source does not have.
+**That is the next target in this thread** — and it is the mirror image of §12.6's earlier conclusion, which is
+why it is stated as a measurement rather than a verdict.
+
 ### 12.7 BOTH DRIVERS' SOURCE MATERIAL, MEASURED IN THE SAME UNITS — the user's ear, confirmed
 
 The user, after the FF5 loop work: *"you may need to isolate a single sample and analyze the sample loop, there
