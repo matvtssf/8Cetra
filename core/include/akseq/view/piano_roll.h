@@ -82,6 +82,35 @@ struct NoteRect {
   // Index of the source event within `Track::events`. Carried so a front end can turn a click back
   // into a model change — an editor needs the identity of the note, not just where it is drawn.
   std::size_t eventIndex = 0;
+
+  // --- THE SLUR FIGURE, which is what the ear hears rather than when a note starts -------------------
+  //
+  // A slur is a statement about the VOICE, not about the timing: the voice is not re-attacked, it is bent
+  // or carried into the next note. Three drivers in this tree express it three ways and all three mean the
+  // same thing to the drawing:
+  //
+  //   * FF7 writes `0xCC SlurOn` .. `0xCD SlurOff` over pitched notes, and the Player retunes the sounding
+  //     voice instead of re-attacking it (see `akseq/edit/slur_spans.h`, whose rule this mirrors);
+  //   * FF6's `$E4`/`$E6` run converts to exactly that pair (`akao_snes_v4_convert.cpp`, Rule S-1), so it
+  //     arrives here as the same spans;
+  //   * FF5 has NO slur opcode at all — its slur form is the TIE (noteIndex 12, `$B4`-`$C2`), which
+  //     suppresses BOTH the key-on and the key-off and re-uses the sounding voice. The converter emits an
+  //     FF7 TIE for it, so a held note arrives here as a note followed by TIE continuations.
+  //
+  // The user's request (2026-10-15): "slurring should display as notation overlapping the previous note
+  // very quickly and all the notes should change colour." So a note carries both facts: whether it belongs
+  // to a slur figure (`inSlur`, which a front end draws in the slur colour) and where the figure runs.
+  bool inSlur = false;  // this note is one END of a slur span: the note bent FROM or the note bent INTO
+  // Set on the note bent INTO, and it is the curve's own geometry: from the note still sounding to this one.
+  bool slurredInto = false;
+  int slurFromKey = 0;
+  std::uint32_t slurFromTick = 0;
+  // Set when a TIE extends this note (FF5's slur form, FF7's own ties, and FF6's tied runs). `w` already
+  // covers the continuation — `writtenTicksOfNote` folds ties in — so these two are where the continuation
+  // itself lies, which is the part a front end draws as the overlap over the note's own span.
+  bool heldInto = false;
+  std::uint32_t heldFromTick = 0;
+  std::uint32_t heldToTick = 0;
 };
 
 struct PitchRow {

@@ -138,6 +138,16 @@ target_link_libraries(loop_regions PRIVATE akseq_core)
 target_compile_options(loop_regions PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME loop_regions COMMAND loop_regions)
 
+# THE NOTATION'S SLUR FIGURE (2026-10-15). Fixture-free: `buildPianoRollLayout` over synthetic sequences.
+# It is the layout half of the user's "slurring should display as notation overlapping the previous note
+# and all the notes should change colour": which notes are in the figure, where the curve runs, and the
+# FF5 case, whose slur form is the TIE and which therefore has no `0xCC` to find. A negative control (a
+# plain pair of notes carries NO flag) is what keeps a build that flags everything from passing.
+add_executable(slur_layout slur_layout.cpp)
+target_link_libraries(slur_layout PRIVATE akseq_core)
+target_compile_options(slur_layout PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME slur_layout COMMAND slur_layout)
+
 # The EXPANDED timeline, and moving a note in time. Fixture-free. These two are the pair the sequencer
 # tab rests on: the editor draws `buildExpandedTimeline`'s axis (so a counted loop occupies the time it
 # actually plays and the playhead agrees with the audio), and a note drag commits through

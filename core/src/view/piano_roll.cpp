@@ -1,9 +1,13 @@
 #include "akseq/view/piano_roll.h"
 
+#include "akseq/edit/slur_spans.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <map>
 #include <string>
+#include <tuple>
 
 namespace akseq::view {
 namespace {
@@ -65,12 +69,43 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     int key;
     std::size_t track;
     std::size_t eventIndex;
+    // --- the slur figure, filled in below (see the note on NoteRect's own fields) ---------------
+    bool inSlur = false;
+    bool slurredInto = false;
+    int slurFromKey = 0;
+    std::uint32_t slurFromTick = 0;
+    bool heldInto = false;
+    std::uint32_t heldFromTick = 0;
+    std::uint32_t heldToTick = 0;
   };
   std::vector<Raw> raw;
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
     const auto& events = seq.tracks[t].events;
+    // WHICH NOTE A TIE EXTENDS. A tie has no pitch of its own, so it can only lengthen the note before
+    // it; a rest ends that, and a new note starts a new one. The commands in between do NOT end it — an
+    // FF5 hold is literally written as `note, $D6 pitch slide, tie, $D6, tie, ...` (The Silent Beyond's
+    // strings, track 4), so a tie that arrives after a control event still belongs to the last note.
+    std::size_t lastNote = static_cast<std::size_t>(-1);
     for (std::size_t i = 0; i < events.size(); ++i) {
       const Event& e = events[i];
+      if (e.category == Category::Tie) {
+        if (lastNote != static_cast<std::size_t>(-1)) {
+          Raw& held = raw[lastNote];
+          const std::uint32_t tieStart = static_cast<std::uint32_t>(std::max(e.tick, 0));
+          const std::uint32_t tieEnd =
+              tieStart + static_cast<std::uint32_t>(std::max(e.deltaTime, 0));
+          if (!held.heldInto) {
+            held.heldInto = true;
+            held.heldFromTick = tieStart;
+          }
+          held.heldToTick = std::max(held.heldToTick, tieEnd);
+        }
+        continue;
+      }
+      if (e.category == Category::Rest) {
+        lastNote = static_cast<std::size_t>(-1);
+        continue;
+      }
       if (e.category != Category::Note || e.key < 0) continue;
       // THE SPAN THE FILE WRITES, not the driver's cut. `Event::duration` has the driver's two-tick note-off
       // cut already applied, so drawing it put a notch between every pair of notes — the user's "notes stopping
@@ -79,6 +114,43 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       // included, so a tied note is drawn through its whole written span.
       raw.push_back(Raw{static_cast<std::uint32_t>(std::max(e.tick, 0)),
                         static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i});
+      lastNote = raw.size() - 1;
+    }
+  }
+
+  // --- the slur figure, from the SAME rule the Player and the editor's span list use ----------------
+  //
+  // `akseq::edit::slurSpans` walks the `0xCC`/`0xCD` state and the sounding note, and returns one entry
+  // per note a slur bends INTO. Both ends of every span are marked here, because a slur belongs to the
+  // pair: the user's request is that ALL the notes in it change colour, and the curve is drawn between
+  // them. Reading it from the editor's function rather than re-deriving the rule is deliberate — that is
+  // the one place the three-part rule lives, and notation that disagreed with the Player is exactly the
+  // defect this project has already recorded once (docs/11 §11.48-11.49).
+  {
+    std::map<std::tuple<std::size_t, std::uint32_t, int>, std::size_t> byNote;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      byNote.emplace(std::make_tuple(raw[i].track, raw[i].tick, raw[i].key), i);
+    }
+    const auto find = [&byNote](std::size_t track, std::int32_t tick, int key) -> std::size_t {
+      const auto it = byNote.find(std::make_tuple(
+          track, static_cast<std::uint32_t>(std::max(tick, 0)), key));
+      return it == byNote.end() ? static_cast<std::size_t>(-1) : it->second;
+    };
+    for (const akseq::edit::SlurSpan& span : akseq::edit::slurSpans(seq)) {
+      const std::size_t from = find(span.track, span.fromTick, span.fromKey);
+      const std::size_t to = find(span.track, span.toTick, span.toKey);
+      if (from != static_cast<std::size_t>(-1)) raw[from].inSlur = true;
+      if (to != static_cast<std::size_t>(-1)) {
+        raw[to].inSlur = true;
+        raw[to].slurredInto = true;
+        raw[to].slurFromKey = span.fromKey;
+        raw[to].slurFromTick = static_cast<std::uint32_t>(std::max(span.fromTick, 0));
+      }
+    }
+    // A note a TIE extends is drawn in the same figure: FF5's tie IS its slur (there is no slur opcode in
+    // V3 at all), so a held note here and a `0xCC` span there are the same statement about the voice.
+    for (Raw& n : raw) {
+      if (n.heldInto) n.inSlur = true;
     }
   }
 
@@ -170,9 +242,17 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     // comparing each note against the row the keyboard draws: `rows: 0/68 notes inside their row`.
     //
     // The height is deliberately `rowHeight - 1`, so the note fills its row without touching the seam.
-    layout.notes.push_back(NoteRect{xForTick(n.tick), yForKey(n.key), w,
-                                    std::max(layout.rowHeight - 1, 1), n.key, n.tick, n.track,
-                                    n.eventIndex});
+    NoteRect rect{xForTick(n.tick), yForKey(n.key), w,
+                  std::max(layout.rowHeight - 1, 1), n.key, n.tick, n.track,
+                  n.eventIndex};
+    rect.inSlur = n.inSlur;
+    rect.slurredInto = n.slurredInto;
+    rect.slurFromKey = n.slurFromKey;
+    rect.slurFromTick = n.slurFromTick;
+    rect.heldInto = n.heldInto;
+    rect.heldFromTick = n.heldFromTick;
+    rect.heldToTick = n.heldToTick;
+    layout.notes.push_back(rect);
   }
 
   // --- legend ---------------------------------------------------------------
