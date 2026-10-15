@@ -845,6 +845,15 @@ namespace {
 constexpr std::int32_t kEventBudget = 20000;
 constexpr int kMaxRevisits = 6;  // the reconciled loop model; see the file header
 
+// The tick at which the track FIRST stood on `address`, or `fallback` when it never did. Used by the three
+// places that record a loop point: the field that holds it is `Ff5Track::loopTick`, and what a loop point's
+// tick MEANS is where the loop returns to, not where the jump that took it was executed.
+std::int32_t firstVisitTickOf(const std::map<std::uint16_t, std::int32_t>& firstVisitTick,
+                              std::uint16_t address, std::int32_t fallback) {
+  const auto it = firstVisitTick.find(address);
+  return it == firstVisitTick.end() ? fallback : it->second;
+}
+
 struct WalkState {
   std::int32_t tick = 0;
   int octave = kFf5OctaveStartDefault;
@@ -859,6 +868,14 @@ struct WalkState {
   int program = -1;
   std::uint16_t pc = 0;
   std::map<std::uint16_t, int> visits;
+  // THE TICK THE TRACK FIRST STOOD ON EACH ADDRESS, which is what `loopTick` means and what it could not
+  // say before: all three loop stamps below recorded `st.tick` -- the tick OF THE JUMP -- because only a
+  // visit COUNT was kept. MEASURED on "The Battle": the C8 lands at the loop point's own tick and the
+  // sleeve is the same shape FF6 had (akao_snes_v4.cpp, `visitedAt`), where the recorded tick was the
+  // track's end and the FF7 layout closed the loop on the track's last byte. FF5's converter searches
+  // `loopAddress` for the tick instead of trusting this field, which is why FF5 did not lose music to it,
+  // but the field is part of the track's contract and the census and the diagnostics read it.
+  std::map<std::uint16_t, std::int32_t> firstVisitTick;
   std::vector<std::pair<std::uint16_t, int>> loopStack;  // (body address, remaining or -1)
   // $F9's COUNT, which is a per-loop-LEVEL counter rather than a jump count. The handler at
   // ARAM $09A8 increments `!$FCA0+Y` (Y = the level) and jumps only when the incremented value
@@ -1213,10 +1230,14 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         break;
       }
       ++st.visits[pc];
+      // `emplace` KEEPS THE FIRST VISIT, which is what a loop point's tick means: a later pass over the
+      // same byte must not move it. This is the map the three loop stamps below read.
+      st.firstVisitTick.emplace(pc, st.tick);
       if (st.visits[pc] > kMaxRevisits) {
         track.loopsForever = true;
         track.loopAddress = pc;
-        track.loopTick = st.tick;
+        // The walk is standing on it, so its first-visit tick is this byte's own first tick.
+        track.loopTick = firstVisitTickOf(st.firstVisitTick, pc, st.tick);
         break;
       }
       const std::uint8_t opcode = spc.aram[pc];
@@ -1377,7 +1398,11 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
           // number dressed up as a decode.
           track.loopsForever = true;
           track.loopAddress = dest;
-          track.loopTick = st.tick;
+          // THE DESTINATION'S TICK, NOT THIS JUMP'S. A `$FA`/`$F9` back-edge of 3000 ticks recorded the
+          // tick it was taken at, so the loop read as if it pointed at its own end; the destination's
+          // first-visit tick is what the loop point IS. `st.tick` stays the fallback for a destination the
+          // walk jumped over and never stood on.
+          track.loopTick = firstVisitTickOf(st.firstVisitTick, dest, st.tick);
           break;
         }
         st.pc = dest;
@@ -1515,7 +1540,8 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
           if (top.second < 0) {
             track.loopsForever = true;
             track.loopAddress = top.first;
-            track.loopTick = st.tick;
+            // The `$F9` body's own first tick, not the tick its forever-count ran out at.
+            track.loopTick = firstVisitTickOf(st.firstVisitTick, top.first, st.tick);
             break;
           }
           if (top.second - 1 == 0) {
