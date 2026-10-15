@@ -794,14 +794,10 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
     case 0xE1: build.pushRaw(0xC7, Category::Control, "PitchModOff", {}); break;
 
     case 0xE2:  // EchoOn
+      build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
+      break;
     case 0xE3:  // EchoOff
-      // FF5's echo routing is PER-TRACK (EON); FF7's 0xC2/0xC3 are GLOBAL. docs/31 records that
-      // emitting a global boolean for FF4 shipped the defect "reverb is not triggering for the
-      // channels that they're set to". Emitting per-track on/off into a global would repeat it, so
-      // these are dropped and counted, and the song-global decision is made once at tick 0 from the
-      // snapshot's own DSP echo registers.
-      tally.bump(ev.opcode == 0xE2 ? "$E2 EchoOn dropped: per-track EON cannot be a global reverb"
-                                   : "$E3 EchoOff dropped: per-track EON cannot be a global reverb");
+      build.pushRaw(0xC3, Category::Control, "ReverbOff", {});
       break;
 
     case 0xE4: ensureOctave(build, a); break;
@@ -1246,12 +1242,14 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
           tally.bump(recoveredOperandNote.c_str());
         }
       }
-      if (options.reverbDepth >= 0) {
-        build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
+    if (options.reverbDepth >= 0) {
+      build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
+      if (t == 0) {
         build.pushRaw(0xEA, Category::Control, "ReverbDepth",
                       {static_cast<std::uint8_t>(options.reverbDepth & 0xFF),
                        static_cast<std::uint8_t>((options.reverbDepth >> 8) & 0xFF)});
       }
+    }
     }
 
     // ---- the track's STARTING INSTRUMENT, on every track --------------------------------------

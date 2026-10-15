@@ -272,6 +272,11 @@ struct Ff6ConvertOptions {
   // PSX SPU reverb preset written into the sequence header.
   int reverbType = 7;
 
+  // Whether the preset is derived from the song's echo delay via psxReverbFromEchoDelay
+  bool deriveReverbFromEcho = true;
+  double echoDelayMs = 80.0;
+  int reverbDepth = 2016;  // default ~20% wet like FF5/FF4 if not specified
+
   // What the FF7 side does about echo, given Rule E-1: FF6's routing is per voice and FF7's is global.
   enum class EchoPolicy {
     // One global decision derived from the song's own per-track routing, with the disagreement counted.

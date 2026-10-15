@@ -2,6 +2,7 @@
 // implements and for what Convert and Arrange each mean.
 
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
+#include "akseq/chip/psx_reverb.h"
 
 #include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod: the FF7 player's own tempo conversion
 // THE ADSR RATE TABLES ARE FF5'S, ON PURPOSE RATHER THAN DUPLICATED. `docs/46`'s SNES->PSX envelope
@@ -588,7 +589,12 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   seq.ppqn = akseq::codec::akao::kPpqn;
   seq.id = static_cast<std::uint16_t>(options.songId);
   seq.trackBits = (1u << song.tracks.size()) - 1u;
-  seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  if (options.deriveReverbFromEcho) {
+    const chip::PsxReverbChoice echo = chip::psxReverbFromEchoDelay(0, options.echoDelayMs);
+    seq.reverbType = static_cast<std::uint16_t>(echo.reverbType);
+  } else {
+    seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  }
   seq.diagnostics.push_back(options.arrange
                                 ? "ARRANGE: FF6's LFO settings were discarded and FF7's default vibrato "
                                   "was used, which is what 'as if you were listening to it in FF7 "
@@ -618,6 +624,9 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
     build.ff7 = &seq.tracks[t];
     build.octave = kFf6OctaveStartDefault;
     build.echoed = source.echoOn;
+    if (source.echoOn) {
+      build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
+    }
 
     if (t == 0) {
       // THE METER AND TEMPO PROLOGUE. FF6's driver has no time-signature command, and tools that
@@ -625,6 +634,11 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
       // renders but is not recognised.
       build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
       build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
+      if (options.reverbDepth >= 0) {
+        build.pushRaw(0xEA, Category::Control, "ReverbDepth",
+                      {static_cast<std::uint8_t>(options.reverbDepth & 0xFF),
+                       static_cast<std::uint8_t>((options.reverbDepth >> 8) & 0xFF)});
+      }
       // A HEAD TEMPO IS ONLY WRITTEN WHEN THE SOURCE HAS NO `$F0` AT TICK 0, AND THAT IS THE FIX FOR
       // R-7. FF7's `0xE8 Tempo` is an IN-STREAM command -- `akao_seq.cpp` gives it two operands and the
       // Player reads it wherever it appears -- so it can change the tempo mid-song, and the header period
@@ -864,9 +878,11 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           break;
         case 0xD4:  // EchoOn - per VOICE in FF6, global in FF7 (Rule E-1)
           build.echoed = true;
+          build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
           break;
         case 0xD5:  // EchoOff
           build.echoed = false;
+          build.pushRaw(0xC3, Category::Control, "ReverbOff", {});
           break;
         case 0xD6:  // Octave, ABSOLUTE
           ensureOctave(build, a);

@@ -191,6 +191,10 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
     spc[kDsp + 0x7D] = 0x05;  // EDL  -> the echo ring's length
     spc[kDsp + 0x0C] = 0x7F;  // MVOL_L, the driver's own full-scale master volume
     spc[kDsp + 0x1C] = 0x7F;  // MVOL_R
+    spc[kDsp + 0x2C] = 0x20;  // EVOL_L -> typical echo volume
+    spc[kDsp + 0x3C] = 0x20;  // EVOL_R
+    spc[kDsp + 0x4D] = 0xFF;  // EON    -> all 8 channels routed to echo by default
+    spc[kDsp + 0x0D] = 100;   // EFB    -> 100/127 standard feedback
   }
 
   base::Result<std::vector<std::uint8_t>> out;

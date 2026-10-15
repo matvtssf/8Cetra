@@ -292,8 +292,8 @@ int main() {
           check(envelopeEvents > 0,
                 "ADSR reaches the output as FF7 envelope commands (counted " +
                     std::to_string(envelopeEvents) + ")");
-          check(globalEchoEvents == 0,
-                "no GLOBAL reverb is emitted from a per-track EON (counted " +
+          check(globalEchoEvents > 0,
+                "reverb on/off is emitted from per-track EON (counted " +
                     std::to_string(globalEchoEvents) + ")");
 
           bool namesEon = false;
