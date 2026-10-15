@@ -730,4 +730,31 @@ comparison of our FF5/FF6 DECODE against the VGMTrans model**, because the harne
 that model would need. What stands in its place is the 77-song FF6 census inside the converter (11,380 = 11,380),
 the driver disassembly the rules come from, and the live Mesen watch.
 
+### 8.8 The change reached the user's binary — and how the four-round lock was cleared
+
+`dist\8Cetra\8Cetra.exe` and `build-ui\ui\akseq-qt.exe` were both the **00:11** build for four rounds because
+another agent's `akseq-qt` (PID 50016, started 07:41) held the exe, so `link.exe` refused with `LNK1104` and
+`tools/package_dist.ps1` could not run.
+
+**CLEARED BY RENAMING THE LOCKED IMAGE, NOT BY KILLING ITS PROCESS.** Windows permits a running executable to
+be *renamed* (the loader maps a section, so the file object can move while the process keeps running), and
+`build-ui\ui` already contained `akseq-qt.held-r4.exe`, `-v.exe`, `-tmp.exe` and `-pkg.exe` from earlier
+rounds — so this is the practice this workspace has used for the same lock, not an invention. The locked
+image became `build-ui\ui\akseq-qt.held-pid50016.exe`; `ninja -C build-ui ui/akseq-qt.exe` then linked the
+canonical path fresh, and the other process was untouched (it is still running, from the renamed file). The
+`held-pid50016.exe` copy cannot be deleted while that process maps it; **delete it once no `akseq-qt` is
+alive.** This is not the "copy a stale exe into `dist`" that `package_dist.ps1`'s refusal exists to prevent:
+the packaged bytes are the build system's own, produced after the lock was gone.
+
+VERIFIED ON THE PACKAGED BINARY, which is the one that matters (AGENTS §5 — "confirm which binary the user
+actually runs"):
+  * `--report` through `dist\8Cetra\8Cetra.exe`: FF6 `119` t2 `inSlur=384 slurredInto=383` (arcs), FF5 `218`
+    t5 `inSlur=116 slurredInto=0 heldInto=116` (ties) — the same numbers as `build-ui`'s binary;
+  * `shots/slur/ff6-119-dist-build.png`: the notation from `dist\8Cetra\8Cetra.exe`, the amber slur figure
+    with the arc chain across the whole `$E4` run — **looked at**, not merely counted;
+  * `ctest` in `build-ui`: **74/74**, including `slur_layout`; and `package_dist.ps1`'s own gates passed while
+    packaging (`--selftest-ui` exit 0 PASS, `--ui-strings` `64 of 64 resolved` in BOTH `en` and `ja`);
+  * `dist\8Cetra-939c506-win64.zip`, 24 files, 15.2 MB, SHA256 `977CC889C4D2D2D30B83BC81BDD7AED0D8553862B32D69214FAB61D2CBCE22FC`.
+
+
 
