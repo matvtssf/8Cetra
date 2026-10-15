@@ -5517,16 +5517,37 @@ Two supporting defects were fixed in the same thread:
 * `ctest --test-dir build-ui` — **70/70**.
 * The user confirmed both FF5 and FF6 reverb by ear.
 
-### 13.6 THE DEPTH IS A SONG-LEVEL CONSTANT ON THE ROM PATH, AND THAT IS STILL A SIMPLIFICATION
+### 13.6 THE PER-SONG ECHO STATE, WHICH THE ROM PATH NOW CARRIES (fixed in the same round)
 
-`buildFf5SpcFromRom` synthesises the `.spc` and has no per-song echo state to write, because `Ff5RomSong` carries
-none — the generated table has no EON/EVOL/EDL fields. It therefore writes a **corpus default** (`EVOL = 0x20`,
-`EON = 0xFF`, `EFB = 100`), so every ROM song derives depth 2580 (25.2 % wet) regardless of its own EVOL. The
-song's own value differs: "The Battle" is EVOL 25 → 2015, "106 Fate in Haze" is EVOL 60 → 4837.
+`buildFf5SpcFromRom` synthesises the `.spc` a ROM song would have had. It originally wrote **one hard-coded
+corpus default** for the echo registers (`EDL 5`, `EVOL 0x20`, `EON 0xFF`, `EFB 100`), because `Ff5RomSong`
+carried no echo state to write — so every ROM-imported FF5 song derived depth 2580 of 10240 (25.2 % wet)
+whatever the cartridge did. The block's own comment justified the zeros by saying the echo registers are
+per-song runtime state that must not be copied from another song. That is true, and the conclusion should have
+been to **capture them per song** rather than to ship a constant.
 
-**That is a real accuracy gap and it is the next thing to fix here**: the generator (`tools/make_ff5_table.py`)
-already reads every snapshot, so the per-song EON/EVOL/EDL belong in the generated table beside the track
-pointers. Until then the reverb is present and audible but uniformly 25 % rather than per song.
+**The spread that made it wrong**, over the 68 snapshots: EON is non-zero in 56 and zero in 12; EVOL takes the
+values 20, 25, 35, 37, 40, 42, 45, 50, 60. One default cannot be right for that.
+
+**The fix, in three parts:**
+
+* `tools/make_ff5_table.py` already reads every snapshot for its song data; it now also reads that snapshot's
+  **DSP register file** — a `.spc` is header, then ARAM, then the DSP's 128 registers, so EON `$4D`, EVOL
+  `$2C`/`$3C` and EDL `$7D` sit at `0x10100 + offset` — and stores the three values per song;
+* `Ff5RomSong` gains `echoOn` / `echoVolume` / `echoDelay`, and the generated table carries them;
+* `buildFf5SpcFromRom` writes the song's own EON/EVOL/EDL into the synthesised image, so
+  `ff5EchoStateFromSpc` derives that song's depth and preset.
+
+**VERIFIED per song, in the exported PSF's own event stream (`psfinfo --disasm`):**
+
+```
+song 5  "106 Fate in Haze"   EVOL 60 ->  op EA  ReverbDepth  tick 0   depth 4837
+song 6  "107 The Battle"     EVOL 25 ->  op EA  ReverbDepth  tick 0   depth 2015
+(both were 2580 before this change -- the uniform default)
+```
+
+and the generated table agrees with the **live cartridge**: "The Battle" measures EON 0x43, EVOL 25, EDL 5 on
+the running ROM, and its table row reads `67, 25, 5`. `ctest` 70/70, zero warnings.
 
 ### 13.7 A LIVE CAPTURE THAT REFUTED ITS OWN HYPOTHESIS, AND FOUND THE PITCH TRACE INSTEAD
 
