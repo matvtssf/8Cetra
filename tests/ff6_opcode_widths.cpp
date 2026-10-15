@@ -457,10 +457,16 @@ int main() {
         }
       }
     }
-    Check(dd == 304 && df == 4 && e0 == 431 && de == 0,
+    Check(dd == 321 && df == 4 && e0 == 444 && de == 0,
           "the corpus carries FF6's explicit ADSR commands in the measured counts ($DD " +
               std::to_string(dd) + ", $DE " + std::to_string(de) + ", $DF " + std::to_string(df) +
               ", $E0 " + std::to_string(e0) + "); a change here means the corpus moved");
+    // WHY THESE FOUR NUMBERS MOVED (304/$DD and 431/$E0 -> 321 and 444) AND WHY THAT IS EXPECTED. They
+    // count EXECUTIONS: the decoder walks a counted loop `$E2 n` through n+1 passes now instead of n
+    // (akao_snes_v4.cpp, measured against the user's VGMTrans MIDI of Gau's theme), and a command inside
+    // such a body is walked once per pass. 17 more `$DD` and 13 more `$E0` are the commands in those
+    // bodies, one pass each. The tripwire keeps its value: a change here still means the corpus moved,
+    // and the way to re-derive it is to run the census in this test's own first half.
     // THE ANCHORED ASSERTIONS. `0xAD`/`0xAF`/`0xB1` are emitted ONLY by these commands, so each must equal
     // its source count exactly. All four were 0 before the fix.
     Check(ad == dd,

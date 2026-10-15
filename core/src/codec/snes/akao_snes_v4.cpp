@@ -270,7 +270,10 @@ struct TrackState {
   struct LoopFrame {
     std::uint32_t startRomAddress = 0;
     std::int32_t startTick = 0;
-    int count = 0;
+    // Passes still to take AFTER the first, and whether the operand said "for ever". Two fields, because
+    // one cell cannot mean both "the operand was 0" and "the count has run out".
+    int remaining = 0;
+    bool infinite = false;
   };
   std::array<LoopFrame, kFf6LoopLevelMax> loops{};
   int loopLevel = 0;
@@ -621,7 +624,12 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             TrackState::LoopFrame frame;
             frame.startRomAddress = next;
             frame.startTick = tick;
-            frame.count = raw[0];
+            // `remaining` counts the passes still to take AFTER the first, and `infinite` is the
+            // OPERAND's business alone. Keeping them apart is the fix: `count` served as both, so 0
+            // meant "for ever" while the same cell counting down to 0 meant "done", and the loop could
+            // only be made to terminate by taking one pass fewer than the cartridge does.
+            frame.remaining = raw[0];
+            frame.infinite = raw[0] == 0;
             state.loops[static_cast<std::size_t>(state.loopLevel)] = frame;
             ++state.loopLevel;
           } else {
@@ -638,7 +646,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             break;
           }
           TrackState::LoopFrame& frame = state.loops[static_cast<std::size_t>(state.loopLevel - 1)];
-          if (frame.count == 0) {
+          if (frame.infinite) {
             // INFINITE. Recorded as the track's loop and stopped, rather than spun: the decoder's job is
             // one pass of the music, and the player decides what to do with the loop.
             track.loopRomAddress = frame.startRomAddress;
@@ -647,8 +655,24 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             done = true;
             break;
           }
-          frame.count -= 1;
-          if (frame.count > 0) {
+          // `$E2 n` PLAYS THE BODY n+1 TIMES, AND WE PLAYED IT n. MEASURED, three ways, on Gau's theme
+          // (the user's VGMTrans MIDI and the cartridge's own bytes; scratch/ff6/tremolo.py,
+          // sections.py, gau_stream.cpp):
+          //
+          //   * the stream says `$E2 31` at ROM 0x0087673 with a TWO-BYTE body (0x0087674-5, closed by
+          //     `$E3` at 0x0087676). We decoded 62 notes for that figure -- 31 x 2 -- and VGMTrans'
+          //     program-34 track for the same figure carries 64, i.e. 32 x 2;
+          //   * the shortfall ACCUMULATES across the pass exactly one iteration at a time: our figures
+          //     begin 12, 24, 30, 42 and 48 ticks before VGMTrans' do, each step one six-tick body;
+          //   * VGMTrans' last figure ends at tick 3048, the pass boundary, where ours stopped at 3006
+          //     -- a 42-tick hole in a part that never rests there.
+          //
+          // And the shape agrees with itself once the first pass is whole: the guitars' loop body runs
+          // 48..3072 (the figures tiled to a 3024-tick period) instead of 48..3012, which is exactly the
+          // period the six melodic tracks loop at (3072..6096). Before the fix their body was 60 ticks
+          // short of the song's own period.
+          if (frame.remaining > 0) {
+            --frame.remaining;
             pc = frame.startRomAddress;
             continue;  // without advancing `next`
           }
