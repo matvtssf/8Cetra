@@ -324,6 +324,16 @@ Read from VGMTrans `master` at commit `33673176917c122627d4c317b69130c4ffbdffcc`
 `src/main/formats/Akao/AkaoFormatVersion.h`. This converts "version dispatch is probably needed"
 from speculation into a table. **[V]**
 
+> **Provenance of the names (2026-10-14).** The version numbers and enum names here — and the SNES
+> `V1`–`V4` classification in docs/44 §1, which is VGMTrans's separate `AkaoSnesVersion` range — are
+> **VGMTrans's own taxonomy, not Square's**. Square has never published a name or version for these
+> drivers. What *is* official: the four-byte signature `AKAO` at the start of every PlayStation
+> sequence (§2.16, verified in all 90 FF7 songs) — the format is literally named by its own magic —
+> and the staff credits in the ROMs, which name people (Uematsu, Hoshino, Nakamura as program assist
+> on FF2, `Music Program: Hiroshi Nakamura` on FF3, Minoru Akao as sound programmer from FFV onward)
+> but never a driver version. Our app displays these enum names (e.g. `SNES AKAO V3`,
+> `AKAO VERSION_1_0`) because something has to identify a generation, not because Square does.
+
 | Enum | Games named in the source | Structural note |
 |---|---|---|
 | `VERSION_1_0` | **Final Fantasy 7** | The family baseline |
