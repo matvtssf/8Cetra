@@ -683,6 +683,10 @@ constexpr double kPi = 3.14159265358979323846;
 struct LoopRepeatChoice {
   std::size_t repeats = 1;
   double errorCents = 0.0;
+  // True when the repeat count was chosen because it puts a COPY BOUNDARY on the PSX block grid, so the loop
+  // point falls at the same phase the loop's end produces. Distinguishes "this loop is phase-aligned" from
+  // "this loop is merely the right length", which are different questions and were conflated until now.
+  bool phaseAligned = false;
 };
 
 [[nodiscard]] LoopRepeatChoice chooseLoopRepeats(std::size_t loopSource, std::size_t sourceLoop,
@@ -723,8 +727,69 @@ struct LoopRepeatChoice {
 
   choice.errorCents = centsFor(1);
   // BELOW FIVE CENTS THERE IS NOTHING TO HEAR, so nothing is spent: the long loops (FF4's strings,
-  // organ, bass-piano and timpani are 0.5-2.5 cents) keep the ROM's own loop exactly as it was.
+  // organ, bass-piano and timpani are 0.5-2.5 cents) keep the ROM's own loop exactly as it was. **THIS IS THE
+  // "LONG SAMPLES DO NOT NEED EXTENDING" CASE and it is correct as it stands** -- the user's point that a
+  // sample with a long loop should be left alone is already the behaviour here.
   if (std::fabs(choice.errorCents) <= 5.0) return choice;
+
+  // ---- PHASE ALIGNMENT: THE DEFECT THE USER NAMED, AND WHAT `centsFor` CANNOT SEE --------------------
+  //
+  // The user, on how a shortened loop was extended: *"your extension of the sample would play the looped
+  // 898989898989898989 perfectly, and then you would loop somewhere in that 89 where the pattern would
+  // continue flawlessly, except you're looping at somewhere that makes the '99' loop together causing the
+  // click."*
+  //
+  // THAT IS EXACTLY RIGHT, and it is why this chooser was not enough. A repeated body is seamless AT A COPY
+  // BOUNDARY -- the join from one copy to the next is the same join the loop itself makes -- so the loop has to
+  // START on one. But the loop start is SNAPPED to the PSX's 28-sample block grid
+  // (`chooseLoopStartBlock`, and the encoder's own blocking), and a copy boundary only coincides with that grid
+  // when `repeats * loopSource * ratio` is a whole number of blocks.
+  //
+  // `centsFor` optimises the loop's LENGTH, which is its PITCH, and says nothing whatever about this. So the
+  // chooser could -- and did -- pick a count whose length is pitch-perfect and whose loop point sits mid-copy,
+  // splicing the wrong phase together. MEASURED on FF6's flute: the source loop is 32 samples -> 44.1 output
+  // samples, the bank built 1540 = 35 x 44, and 1540 / 44.1 = **34.92 periods**, i.e. the wrap is 3.5 samples
+  // out of phase, once per 35 ms. The amplitude step at that splice is only 0.22x the body's own median step
+  // -- which is why every amplitude-based test in this project called it clean while the ear heard a click
+  // train. THE STATISTIC WAS WRONG, NOT THE EAR.
+  //
+  // So: an ALIGNED repeat count is preferred whenever one is also within the five-cent pitch budget. 40 copies
+  // of that 32-sample loop is 1764 samples = 63 blocks exactly, so the loop point lands on a copy boundary and
+  // the wrap is a true copy join.
+  const auto copyBoundaryIsBlockAligned = [&](std::size_t repeats) {
+    const double exact = static_cast<double>(loopSource) * ratio * static_cast<double>(repeats);
+    const double nearest = std::round(exact);
+    if (std::fabs(exact - nearest) > 0.05) return false;  // not a whole number of output samples at all
+    return static_cast<std::size_t>(nearest) % static_cast<std::size_t>(kBlock) == 0;
+  };
+  {
+    std::size_t aligned = 0;
+    double alignedCents = 1.0e9;
+    for (std::size_t repeats = 2; repeats <= 64; ++repeats) {
+      const double idealBlocks =
+          static_cast<double>(loopSource) * ratio * static_cast<double>(repeats) / kBlock;
+      if (idealBlocks > static_cast<double>(maxLoopBlocks)) break;
+      if (!copyBoundaryIsBlockAligned(repeats)) continue;
+      const double cents = std::fabs(centsFor(repeats));
+      if (cents < alignedCents) {
+        alignedCents = cents;
+        aligned = repeats;
+      }
+    }
+    // THE GATE IS THE PROJECT'S OWN AUDIBILITY LINE, not five cents. Five cents was the wrong bar here: it is
+    // the threshold below which PITCH work is not worth doing, whereas this is a CLICK being removed, and the
+    // user's stated priority is the click ("if we loop the sample like on the SNES then the samples will
+    // detune" is why they did not want the SNES loop point, not an argument for accepting a splice). A quarter
+    // tone is the ceiling the rest of this file already uses for a tuning change made in exchange for a seam.
+    if (aligned != 0 && alignedCents <= 25.0) {  // 25 cents: the quarter-tone ceiling `kLoopStartMaxCentsShift`
+                                                 // declares below, repeated here because that constant is
+                                                 // declared after this function.
+      choice.repeats = aligned;
+      choice.errorCents = centsFor(aligned);
+      choice.phaseAligned = true;
+      return choice;
+    }
+  }
 
   double best = std::fabs(choice.errorCents);
   for (std::size_t repeats = 2; repeats <= 64; ++repeats) {

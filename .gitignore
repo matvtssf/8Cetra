@@ -118,3 +118,7 @@ __pycache__/
 # same kind of leftover. Neither is source, and both otherwise reappear as untracked dirt every round.
 /open.png
 /testout.txt
+# One-second renders of every looped articulation, written by scratch/ff6/probe_loop_render_sweep.cpp
+# for audition. Never committed: they are generated fixtures, not sources.
+LOOPAUDITION/
+
