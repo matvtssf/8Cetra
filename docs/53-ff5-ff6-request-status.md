@@ -654,7 +654,6 @@ way, while `limit: 32` answered instantly, so the log must be PAGED with the `ne
 the seam only for what it is dependable for — `akseq_track`, no playback — which is also how §8.6 was taken.
 
 ### 8.6 The seam's own view of the slur, which needs no playback
-
 The in-app MCP server is one of the oracles the request names, and `akseq_track` returns a track's DECODED
 events through the same loader the application uses. Two-sided, with no playback involved:
 
@@ -714,4 +713,21 @@ HOW IT WAS MEASURED, because "ADSR is wrong" is not a check:
 **What would move this forward:** the song and instrument where the envelope sounds wrong. Everything
 software-side is verified end to end for The Silent Beyond; a report naming a song is the same ask this
 document already carries for the wrong-samples item (§ item 5).
+
+### 8.7 What each named oracle actually covered, stated so no later round over-claims
+
+The request names three oracles. What each one could and could not speak to for THIS work:
+
+| oracle | what it verified here | what it could not |
+|---|---|---|
+| **VGMTrans model** (`tools/vgmref/vgmcompare.py`) | the FF7 fixture `120 Still More Fighting` with `--align-single-pass`: **no divergence (0 tracks)**. Its `dur = len` rule when a slur or legato is in force is the rule the converter's Defect 2 broke, and that rule is cited in `akao_snes_v4_convert.cpp`. | **It cannot read a `.spc`** — measured: `psf.flatten()` refuses `218 The Silent Beyond.spc` with *"not a PSF file (sig b'SNE')"*. FF5 and FF6 fixtures ARE `.spc`/ROM, so for the two drivers this round changed, the VGMTrans model contributes its recorded constants and rules (docs/44 §4.3, docs/50 §6) and **no direct decode comparison**. Its unroll-mode divergences on the same FF7 fixture (8 tracks, all loop-model) are pre-existing and documented by the tool's own `--align-single-pass` switch. |
+| **Mesen 2 MCP** (headless fork, `tools/mesen_launch.ps1`'s rules) | the live watch in §8.2: `dp $BA/$BB` zero in 14,000 samples while `$BF`/`$CF` move, so FF5's pitched-note key-on gate never fires in The Silent Beyond. | the rest of the song (the window is ~2 minutes, stated in §8.2), and anything about FF6 — its `.spc`-only boot path is the same one used here, but FF6's source fixtures are ROM songs. |
+| **The in-app seam** (`akseq_mcp`, docs/47) | §8.6: `akseq_track` shows FF6's emitted `SlurOn`/`SlurOff` and FF5's ties with no slur opcode, on the shipped path. The ADSR comparison in §8.5 used its register log. | the sequencer page (wedges, §8.4) and reliable playback (§8.4's second symptom) — so the *notation* was verified through `--report` and screenshots instead. |
+| **PSF SPU player** (the third-party server behind `tools/psf_mcp_client.py`) | §8.1's A/B: the exported file carries 2 × `0xCC`/`0xCD` and the real driver keys **182 vs 216** times (`−15.7 %`) with identical notes and key-offs; §8.5: the ADSR words the reference driver applies are identical to our Player's. | nothing about the source SNES recordings: the container plays with the HOST image's driver and bank, so it speaks to the EXPORT, not to what the cartridge sounded like. |
+
+The one claim NOT covered by any of the four, and stated rather than implied: **there is no automated
+comparison of our FF5/FF6 DECODE against the VGMTrans model**, because the harness cannot open the fixtures
+that model would need. What stands in its place is the 77-song FF6 census inside the converter (11,380 = 11,380),
+the driver disassembly the rules come from, and the live Mesen watch.
+
 
