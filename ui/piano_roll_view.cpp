@@ -13,6 +13,8 @@
 #include <QScrollBar>
 
 #include <algorithm>
+#include <map>
+#include <tuple>
 
 namespace akseq::ui {
 
@@ -954,8 +956,12 @@ void PianoRollView::ensureStaticCache() {
       }
     }
 
-    // The 1px track rim, so the colour change does not hide which track the note is on.
-    if (note.inSlur && r.width() >= 3 && r.height() >= 3) {
+    // The 1px track rim, so the colour change does not hide which track the note is on — BUT ONLY WHERE
+    // THERE IS ROOM FOR IT. A rim needs two pixels of the block's width to itself, so on a slurred 1-3px
+    // note the rim would BE the block and the colour change would vanish: measured on "Still More Fighting"
+    // at the working zoom, where the slur runs are sixteenth notes 1-3px wide, the notes came out looking
+    // pink with an amber edge — the reverse of what the user asked for. Below the threshold the fill wins.
+    if (note.inSlur && r.width() >= 7 && r.height() >= 7) {
       p.setPen(QPen(trackBase, 1.0));
       p.setBrush(Qt::NoBrush);
       p.drawRect(r.adjusted(0, 0, -1, -1));
@@ -971,32 +977,39 @@ void PianoRollView::ensureStaticCache() {
 
   // ---- THE SLUR ARCS, drawn after every note so a curve is never buried under the blocks --------
   //
-  // One arc per note a slur bends INTO, from the note still sounding to that note's own head. Its tail
+  // One arc per note a slur bends INTO, from the note it bends FROM to that note's own head. Its tail
   // lands `kSlurOverlapPx` INSIDE the previous note's block, which is the "notation overlapping the
-  // previous note" the user asked for — it is the curve's own tail doing the overlapping, so the notes
-  // keep their real positions and only the figure reads as connected.
+  // previous note" the user asked for: the curve's own tail does the overlapping, so the notes keep their
+  // real positions and only the figure reads as connected.
   //
-  // The y comes from the LAYOUT's rows, the same source `noteBoxFor` draws a note from, so the arc cannot
-  // disagree with the note heads it joins by a pixel. A key with no row (outside the drawn range) is
-  // skipped rather than guessed at.
+  // BOTH ENDS COME FROM THE DRAWN RECTANGLES, AND THAT IS THE FIX FOR A DEAD ARC. The first version took
+  // the tail from `xForTick(note.slurFromTick)` — a SECOND derivation of where the previous note is — and
+  // the head from the note's own box. Those two are computed at different times: `NoteRect::x` is fixed
+  // when the layout is built, while `xForTick` resolves `pixelsPerTick()` live, and on a pane whose zoom
+  // is "fit" (the default: `notationZoom=0`, so the scale resolves against the pane's CURRENT width) the
+  // two disagree. MEASURED on "119 The Serpent Trench", with a counter inside this loop and a temporary
+  // probe colour in `theme_.slurCurve`: the first paint drew 766 arcs and EVERY later paint drew 0,
+  // because `toX < fromX` held for every note — and a pixel diff of the arcs-on and arcs-off builds was
+  // 0 pixels, i.e. the arcs were never on screen. Anchoring the tail to `noteBoxFor(from)` — the same
+  // function that draws the note — removes the disagreement by construction rather than by tolerance.
   {
-    const auto rowTopFor = [this](int key) -> int {
-      for (const auto& row : layout_.rows) {
-        if (row.key == key) return kRulerHeight - cacheScrollY_ + row.y;
-      }
-      return -1;  // no row for this key: the caller skips rather than guessing where it would be
-    };
+    std::map<std::tuple<std::size_t, std::uint32_t, int>, const akseq::view::NoteRect*> byNote;
+    for (const auto& n : layout_.notes) {
+      byNote.emplace(std::make_tuple(n.track, n.tick, n.key), &n);
+    }
     for (const auto& note : layout_.notes) {
       if (!note.slurredInto) continue;
       if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
+      const auto from = byNote.find(std::make_tuple(note.track, note.slurFromTick, note.slurFromKey));
+      if (from == byNote.end()) continue;
       const NoteBox to = noteBoxFor(note);
-      if (!to.visible) continue;
-      const int fromY = rowTopFor(note.slurFromKey);
-      const int toY = rowTopFor(note.key);
-      if (fromY < 0 || toY < 0) continue;
-      const int fromX = xForTick(note.slurFromTick) + kSlurOverlapPx;
+      const NoteBox tail = noteBoxFor(*from->second);
+      if (!to.visible || !tail.visible) continue;
+      // The tail starts inside the previous note's block, and never to the right of this note's head.
+      const int fromX = std::min(tail.rect.right() - kSlurOverlapPx, to.rect.left());
       const int toX = to.rect.left();
-      if (toX < fromX) continue;  // a span that runs backwards is not a figure to draw
+      const int fromY = tail.rect.top();
+      const int toY = to.rect.top();
       const int lift = std::min(fromY, toY) - kSlurArcLift;
       QPainterPath arc;
       arc.moveTo(fromX, fromY);
