@@ -363,17 +363,38 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    in §3 removes one cause of that report; this is the other. Whether an FF5 import should default to the FF5
    bank, or keep the mapping modal's workflow, is the user's call, so it is recorded rather than taken.
 1. **The Silent Beyond's other two items** -- the harp channel's missing delay and the over-long string
-   notes. Not fixed. The layer map is now known (section 6: harp = tracks 1-3, strings = tracks 4-7, both
-   on the driver's per-track cells because the song issues no `$EA`), and so is the loop structure: track 0
-   `$F0` at 3840, tracks 4/5 `$F0` at 12480/12096, tracks 6/7 a `$FA` back-edge to 11712, track 2 ends with
-   `$F2`. **The oracle has a floor that has to be solved first**: a headless Mesen run of
-   `218 The Silent Beyond.spc` produces the flute (SRCN 32) and the oboe (SRCN 33) but NEVER the harp (34)
-   or the strings (36) within 90 s of wall clock, and SRCN 33 sounds although NO track's `$5D + 2t` cell
-   names it -- `[32, 34, 34, 34, 36, 36, 36, 36]`. Either the snapshot's per-track cells are not the SRCNs
-   the DSP receives, or the tracks do not hold their instrument, and that question has to be settled before
-   any of the three layer reports can be measured rather than guessed. The reference MIDI CANNOT stand in:
-   `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight tracks against the MIDI's eight and the best
-   pairing is 72 hits out of 643 notes, so that file is a hand arrangement, not a transcription.
+   notes. Not fixed, but the instrument that can measure them now works, and two things had to be learned to
+   get there:
+   * **The headless fork runs at ~675 fps -- 11.24x real time** (measured: `frame_count` 4757 -> 8134 in
+     5.00 s of wall clock). Every wall-clock timestamp is therefore compressed by that factor, and it is why
+     an earlier 90-second capture "never reached the harp": it had actually played ~17 minutes of music and
+     the song was long past it. `tools/ff5/diagnostics/ff5_oracle_onsets.py` now clocks itself on
+     `get_state`'s `frame_count` (emulated seconds) instead of `time.monotonic()`, and its `--seconds` is
+     emulated. **Any wall-clock timing taken from this emulator before this change should be re-measured**;
+     the frame-based numbers in docs/44 §4.1 (`10-14 frames` per sweep) are unaffected.
+   * **The harp and strings DO play from the first moment** -- captured immediately after load, all four
+     instruments sound (SRCN 32 flute, 33 oboe, 34 harp, 36 strings). The "SRCN 33 sounds although no track's
+     `$5D + 2t` cell names it" puzzle is the snapshot's own frozen voices, which docs/48 already warns about
+     ("the DSP registers start out holding voices the snapshot froze mid-note").
+   The layer map is known (section 6: harp = tracks 1-3, strings = tracks 4-7, on the driver's per-track
+   cells because the song issues no `$EA`), and so is the loop structure. First emulated-clock measurements,
+   at this song's 57.29 ticks/s (71.61 BPM at PPQN 48), with the caveat that a "span" here ends at the next
+   PITCH CHANGE, which for a slurred line can be mid-note:
+
+   | layer | cartridge notes | span min / median / max | in ticks (median) | ours |
+   |---|---|---|---|---|
+   | harp, SRCN 34 | 635 in 150 s | 0.116 / **0.366** / 0.865 s | **21** | 24-tick notes |
+   | strings, SRCN 36 | 114 in 150 s | 0.033 / **0.899** / 6.99 s | **51** | 96-tick notes plus ties |
+
+   The harp's median is close to ours; the strings' is about **half** ours, which is the direction the user
+   reported ("string notes play longer than they should") and is the first quantitative handle on it. What is
+   NOT yet done is the alignment that makes it a finding rather than a coincidence: a specific voice has to be
+   tied to a specific track with the tick timeline anchored, and the ties (which the drill folds into one
+   span) separated from the note lengths.
+
+   The reference MIDI CANNOT stand in: `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight tracks
+   against the MIDI's eight and the best pairing is 72 hits out of 643 notes, so that file is a hand
+   arrangement, not a transcription.
 2. ~~The exported PSF's tags.~~ **Fixed in section 5.1** -- an import's export now carries the song's own
    title, its own playback window and no inherited comment; an FF7 export is deliberately untouched.
 3. **FF5's `$DB` pan LFO** -- three songs, eight events; the pan-low/pan-high operand split and the `$FB00`

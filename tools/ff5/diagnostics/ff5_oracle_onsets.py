@@ -51,6 +51,16 @@ class Mcp:
         d = list((r.get("result") or {}).get("data") or [])
         return d if len(d) == 128 else None
 
+    def frame(self) -> int:
+        """The EMULATED frame count, which is the only honest clock here.
+
+        MEASURED: the headless fork runs at ~675 fps -- 11.24x real time -- so a wall-clock timestamp
+        compresses every interval by that factor and reported the strings' notes as 0.083 s when they are
+        0.93 s of music. Frame counts are the emulator's own progress and need no calibration.
+        """
+        r = self.call("get_state")
+        return int((r.get("result") or {}).get("frame_count") or 0)
+
     def close(self):
         try:
             self.sock.close()
@@ -80,17 +90,23 @@ def main() -> int:
     reads = 0
     kNoteSemitones = 0.6
     kMinNoteSeconds = 0.03
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < a.skip:
-        time.sleep(0.02)
-    start = time.monotonic()
+    frames0 = mcp.frame()
+    if a.skip > 0:
+        # `skip` is in EMULATED seconds, converted from frames, because the fork runs ~11x fast.
+        while (mcp.frame() - frames0) / 60.0988 < a.skip:
+            time.sleep(0.02)
+        frames0 = mcp.frame()
+    start_frames = frames0
     try:
-        while time.monotonic() - start < a.seconds:
+        while True:
+            frame = mcp.frame()
+            now = (frame - start_frames) / 60.0988
+            if now >= a.seconds:
+                break
             d = mcp.regs()
             if d is None:
                 continue
             reads += 1
-            now = time.monotonic() - start
             for v in range(8):
                 base = v << 4
                 srcn = d[base | 0x04]
@@ -116,11 +132,11 @@ def main() -> int:
                     last_srcn[v] = srcn
                     onsets[srcn].append((now, v, pitch))
     except Exception as exc:  # noqa: BLE001
-        print(f"  (fork died after {time.monotonic() - start:.1f} s: {type(exc).__name__}: {exc})")
+        print(f"  (fork died after {now:.1f} emulated s: {type(exc).__name__}: {exc})")
     finally:
         mcp.close()
 
-    print(f"  {reads} register reads over {time.monotonic() - start:.1f} s\n")
+    print(f"  {reads} register reads over {now:.1f} EMULATED s (the fork runs ~11x real time)\n")
     wanted = sorted(onsets) if a.srcn < 0 else [a.srcn]
     for srcn in wanted:
         rows = onsets.get(srcn, [])
