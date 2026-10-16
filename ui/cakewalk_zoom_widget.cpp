@@ -1,6 +1,8 @@
 #include "cakewalk_zoom_widget.h"
 
 #include <QApplication>
+#include <QCursor>
+#include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -288,13 +290,46 @@ void CakewalkZoomWidget::mousePressEvent(QMouseEvent* event) {
   pressedPart_ = part;
 
   if (part == Part::Meter) {
-    dragStartGlobalPos_ = event->globalPosition().toPoint();
     dragStartZoom_ = currentZoom();
-    grabMouse();
+
+    // Determine the screen containing this meter so we never clip off-screen when maximized
+    const QPoint meterTopLeftGlobal = mapToGlobal(meterRect().topLeft());
+    const QRect meterG(meterTopLeftGlobal, meterRect().size());
+    QScreen* screen = QGuiApplication::screenAt(meterG.center());
+    if (!screen) screen = QGuiApplication::primaryScreen();
+    const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 1920, 1080);
+
+    const QSize mSize = modal_->sizeHint();
+    int mx = 0;
+    int my = 0;
+
+    if (orientation_ == Qt::Vertical) {
+      // Cakewalk jumps the modal to the left of the scrollbar, and up/down to stay within the screen
+      mx = meterG.left() - mSize.width() - 6;
+      if (mx < avail.left() + 6) mx = meterG.right() + 6;
+      my = meterG.center().y() - mSize.height() / 2;
+      my = std::clamp(my, avail.top() + 6, avail.bottom() - mSize.height() - 6);
+    } else {
+      // For bottom horizontal zoom control, jumps the modal above the scrollbar, and left/right to stay within the screen
+      my = meterG.top() - mSize.height() - 6;
+      if (my < avail.top() + 6) my = meterG.bottom() + 6;
+      mx = meterG.center().x() - mSize.width() / 2;
+      mx = std::clamp(mx, avail.left() + 6, avail.right() - mSize.width() - 6);
+    }
+
+    const QRect modalRect(mx, my, mSize.width(), mSize.height());
     if (modal_ != nullptr) {
-      modal_->setCenterGlobalPos(dragStartGlobalPos_);
+      modal_->setGeometry(modalRect);
+      modal_->setDragOffset(0);
       modal_->show();
     }
+
+    // The mouse cursor jumps to where the modal does too (its center)
+    const QPoint modalCenter = modalRect.center();
+    QCursor::setPos(modalCenter);
+    dragStartGlobalPos_ = modalCenter;
+
+    grabMouse();
   }
 
   update();
@@ -302,7 +337,7 @@ void CakewalkZoomWidget::mousePressEvent(QMouseEvent* event) {
 
 void CakewalkZoomWidget::mouseMoveEvent(QMouseEvent* event) {
   if (pressedPart_ == Part::Meter) {
-    const QPoint curGlobal = event->globalPosition().toPoint();
+    const QPoint curGlobal = QCursor::pos();
     const int delta = orientation_ == Qt::Vertical
                           ? (curGlobal.y() - dragStartGlobalPos_.y())
                           : (curGlobal.x() - dragStartGlobalPos_.x());

@@ -184,63 +184,74 @@ void PianoRollView::refitToPane() {
 
 void PianoRollView::zoomBy(double factor) {
   if (factor <= 0.0) return;
-  // THE RESOLVED SCALE, not the stored one. `pixelsPerTick_ == 0` means "fit", and multiplying zero by
-  // anything leaves the view stuck at fit forever — which is why a zoom control has to start from
-  // `pixelsPerTick()`, the value the painter actually used, and only then step away from it.
+  // If the shared timeline scale exists, zoom it and notify all panes.
+  if (scale_ != nullptr) {
+    auto* mutableScale = const_cast<TimelineScale*>(scale_);
+    if (mutableScale != nullptr) {
+      mutableScale->zoomBy(factor);
+      applyScale();
+      emit scaleChanged();
+      return;
+    }
+  }
+
+  // Fallback for standalone pane before scale is attached:
   const double current = pixelsPerTick();
   const double target = current * factor;
-
-  // Snapping back to fit is worth keeping reachable: once the user has zoomed out past the whole song,
-  // "fit" is both tighter and cheaper than any computed scale, and it re-resolves on every resize.
   if (target <= current && std::abs(target - current) < 1e-9) return;
   setZoom(target);
 }
 
 void PianoRollView::wheelEvent(QWheelEvent* event) {
-  // Ctrl (or Cmd) + wheel zooms about the pointer; anything else is a scroll and goes to the base class,
-  // which is what makes the bare wheel keep scrolling the way it always did. Handled here rather than in
-  // the shell because this widget owns the scale — and because a wheel event that bubbles to the shell
-  // would zoom whichever view happened to be focused.
-  if (!(event->modifiers() & Qt::ControlModifier)) {
-    QAbstractScrollArea::wheelEvent(event);
-    return;
-  }
-  const int steps = event->angleDelta().y();
-  if (steps == 0) {
-    QAbstractScrollArea::wheelEvent(event);
-    return;
-  }
-
-  // Zoom about the POINTER, so the tick under the cursor stays under the cursor. Zooming about the left
-  // edge instead makes the user chase the music across the pane, which is the usual reason a zoom feels
-  // wrong even when the arithmetic is right.
-  //
-  // The scroll offset is the scrollbar's own value, and the anchor tick's offset from the body's left edge
-  // is `tick * pixelsPerTick` — the same relation xForTick uses, so this cannot drift from the painter.
-  if (scale_ != nullptr) {
-    // ON THE SHARED AXIS, about the pointer. Zooming this pane alone is what "both panes should match
-    // zoom" forbids, so the zoom is applied to the one scale and the shell re-reads it into every pane.
-    auto* mutableScale = const_cast<TimelineScale*>(scale_);
-    mutableScale->zoomAbout(steps > 0 ? 1.15 : 1.0 / 1.15,
-                            static_cast<int>(event->position().x()));
-    emit scaleChanged();
+  // Ctrl (or Cmd) + wheel zooms about the pointer
+  if (event->modifiers() & Qt::ControlModifier) {
+    const int steps = event->angleDelta().y();
+    if (steps == 0) return;
+    if (scale_ != nullptr) {
+      auto* mutableScale = const_cast<TimelineScale*>(scale_);
+      mutableScale->zoomAbout(steps > 0 ? 1.15 : 1.0 / 1.15,
+                              static_cast<int>(event->position().x()));
+      emit scaleChanged();
+      event->accept();
+      return;
+    }
+    const double before = pixelsPerTick();
+    const int anchorX = static_cast<int>(event->position().x());
+    const std::int32_t anchorTick = tickForX(anchorX);
+    zoomBy(steps > 0 ? 1.15 : 1.0 / 1.15);
+    const double after = pixelsPerTick();
+    if (before > 0.0 && after > 0.0) {
+      const double tickOffsetAfter = static_cast<double>(anchorTick) * after;
+      horizontalScrollBar()->setValue(
+          static_cast<int>(std::lround(tickOffsetAfter - (anchorX - originX()))));
+    }
     event->accept();
     return;
   }
 
-  const double before = pixelsPerTick();
-  const int anchorX = static_cast<int>(event->position().x());
-  const std::int32_t anchorTick = tickForX(anchorX);
-
-  zoomBy(steps > 0 ? 1.15 : 1.0 / 1.15);
-
-  const double after = pixelsPerTick();
-  if (before > 0.0 && after > 0.0) {
-    const double tickOffsetAfter = static_cast<double>(anchorTick) * after;
-    horizontalScrollBar()->setValue(
-        static_cast<int>(std::lround(tickOffsetAfter - (anchorX - originX()))));
+  // Shift + wheel scrolls horizontally
+  if (event->modifiers() & Qt::ShiftModifier) {
+    const int deltaY = event->angleDelta().y();
+    if (deltaY != 0) {
+      const int numSteps = deltaY / 120;
+      const int step = std::max(20, horizontalScrollBar()->pageStep() / 8);
+      horizontalScrollBar()->setValue(horizontalScrollBar()->value() - numSteps * step);
+      event->accept();
+      return;
+    }
   }
-  event->accept();
+
+  // Vertical scroll: natural sensitivity (1-2 semitone rows per wheel notch)
+  const int deltaY = event->angleDelta().y();
+  if (deltaY != 0) {
+    const int numSteps = deltaY / 120;
+    const int step = std::max(1, rowHeight_ * 2);
+    verticalScrollBar()->setValue(verticalScrollBar()->value() - numSteps * step);
+    event->accept();
+    return;
+  }
+
+  QAbstractScrollArea::wheelEvent(event);
 }
 
 void PianoRollView::resizeEvent(QResizeEvent* event) {
@@ -733,7 +744,7 @@ void PianoRollView::updateScrollBars() {
   const int availH = std::max(1, viewport()->height());
   verticalScrollBar()->setRange(0, std::max(0, contentH - availH));
   verticalScrollBar()->setPageStep(availH);
-  verticalScrollBar()->setSingleStep(std::max(1, rowHeight_ * 3));
+  verticalScrollBar()->setSingleStep(std::max(1, rowHeight_));
 }
 
 void PianoRollView::invalidateStaticCache() {
