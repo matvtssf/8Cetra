@@ -491,13 +491,18 @@ int main() {
           "every `$DD` attack rate and every loaded slot's envelope becomes one FF7 0xAD AdsrAttackRate (" +
               std::to_string(ad) + " for " + std::to_string(dd) + " command(s) + " +
               std::to_string(slotEnvelopes) + " slot(s)); 0 was the dropped state");
-    Check(af == e0 + slotEnvelopes,
-          "every `$E0` sustain level and every loaded slot's envelope becomes one FF7 0xAF AdsrSustainLevel (" +
-              std::to_string(af) + " for " + std::to_string(e0) + " command(s) + " +
-              std::to_string(slotEnvelopes) + " slot(s)); 0 was the dropped state");
-    Check(b1 == df + slotEnvelopes,
-          "every `$DF` sustain rate and every loaded slot's envelope becomes one FF7 0xB1 AdsrSustainRate (" +
-              std::to_string(b1) + " for " + std::to_string(df) + " command(s) + " +
+    // `$E0` IS THE SUSTAIN **RATE** AND `$DF` THE SUSTAIN **LEVEL**, swapped from what this file asserted
+    // before. The user's cartridge reading settled it: `118 Gau`'s cello track writes `$E0 8`, and the SNES
+    // holds SL 7 (full) with SR 8 -- so `$E0` carries the RATE. The hardware field widths agree (SNES SR is 5
+    // bits 0..31, SNES SL is 3 bits 0..7), and the old reading turned that `$E0 8` into `0xAF 17`, which the
+    // PS1's 4-bit level field truncates to SL 1: a note decaying to a sixteenth, heard as a quiet cello.
+    Check(b1 == e0 + slotEnvelopes,
+          "every `$E0` sustain RATE and every loaded slot's envelope becomes one FF7 0xB1 AdsrSustainRate (" +
+              std::to_string(b1) + " for " + std::to_string(e0) + " command(s) + " +
+              std::to_string(slotEnvelopes) + " slot(s))");
+    Check(af == df + slotEnvelopes,
+          "every `$DF` sustain LEVEL and every loaded slot's envelope becomes one FF7 0xAF AdsrSustainLevel (" +
+              std::to_string(af) + " for " + std::to_string(df) + " command(s) + " +
               std::to_string(slotEnvelopes) + " slot(s))");
     Check(ae == de + slotEnvelopes,
           "every `$DE` decay rate and every loaded slot's envelope becomes one FF7 0xAE AdsrDecayRate (" +

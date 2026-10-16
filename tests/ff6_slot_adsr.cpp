@@ -262,6 +262,43 @@ int main() {
   check(akseq::codec::snes::kFf6SlotMapRows == kFf6RomSongCount,
         "the per-song envelope table covers every song in the ROM list");
 
+  // ---- GAU'S CELLO, the user's own case, and the one that found the `$E0`/`$DF` swap ---------------
+  //
+  // "On the playstation hardware, I see AR 00 DR 09 SL 01 SR 75 RR 06. On SNES I see: A F D 7 S 7 SR 08 ...
+  // we have a decay and sustain when there shouldn't be one." `118 Gau` track 0 is the cello (program 32) and
+  // it writes `$E0 8` at tick 0: the SNES keeps SL 7 (full) and takes SR 8 from that operand, so `$E0` is the
+  // sustain RATE. Treating it as the LEVEL produced `0xAF 17`, which the PS1's 4-bit field truncates to
+  // SL 1 -- a note that decays to a sixteenth of its level. This asserts the fixed values.
+  {
+    const auto seq = decodeFf6RomSongToFf7(rom, 5);
+    check(seq.ok(), "118 Gau decodes");
+    if (seq.ok() && !seq.value.tracks.empty()) {
+      std::uint8_t sl = 0, sr = 0;
+      bool sawSl = false, sawSr = false;
+      for (const auto& e : seq.value.tracks[0].events) {
+        if (e.opcode == 0xA1 && e.raw[0] == 32) {
+          sl = 0;
+          sr = 0;
+          sawSl = false;
+          sawSr = false;
+          continue;
+        }
+        if (e.opcode == 0xAF) {
+          sl = e.raw[0];
+          sawSl = true;
+        }
+        if (e.opcode == 0xB1) {
+          sr = e.raw[0];
+          sawSr = true;
+        }
+      }
+      std::printf("    Gau cello: last SL %d, last SR %d\n", sl, sr);
+      check(sawSl && sl == 15, "Gau's cello keeps FULL sustain: SL 15, not the SL 1 a $E0-as-level reading gave");
+      check(sawSr && sr == kFf5SustainRateToFf7[8],
+            "and the $E0 8 operand becomes the SUSTAIN RATE, docs/46's value for SNES SR 8");
+    }
+  }
+
   if (g_failures == 0) std::printf("ff6_slot_adsr: PASS\n");
   else std::printf("ff6_slot_adsr: %d FAILURE(S)\n", g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -1284,11 +1284,12 @@ std::size_t adsrSlotEvents = 0;
         //     $DF @ $157b:  28 07 / 9f / 1c / c4 a2 / f5 01 f9 / 28 1f / 04 a2 / d5 01 f9
         //                   -> `and a,#$07`, `xcn`, `asl` -> ADSR2 bits 4-0         = SUSTAIN RATE
         //
-        // So **docs/49's table has `$DF` and `$E0` SWAPPED**: it labels `$DF` "AdsrSR (bits 4-0)" and `$E0`
-        // "AdsrSL (bits 7-5)", while the bytes show `$E0` masking FIVE bits into the 7-5 field and `$DF`
-        // masking THREE bits into the 4-0 field. The measured site counts agree with the bytes and not the
-        // table (`$E0` 431 sites is the widely-used one, matching FF5's own `$ED` sustain-level pattern).
-        // **The driver is the authority, so this follows the BYTES.**
+        // So **docs/49's table has `$DF` and `$E0` SWAPPED AGAINST ITS OWN LABELS**, and so did this converter
+        // until the cartridge settled which way round they go: **`$E0` is the sustain RATE (5 bits, 0..31) and
+        // `$DF` the sustain LEVEL (3 bits, 0..7)**, which is what the hardware field widths say and what the
+        // user measured on the SNES. See the block on the two cases below for the evidence; the earlier
+        // reading here -- "`$E0` masks FIVE bits into the 7-5 field" -- is the one that was wrong, and it put
+        // SL 1 on a cello that should hold at 15.
         //
         // THE CONVERSION IS FF5'S, through `docs/46`'s tables, because the SNES field domains are identical:
         // AR/DECAY/SUSTAIN-RATE/SUSTAIN-LEVEL are 4/3/5/3-bit in both games and sit at the same register
@@ -1313,17 +1314,31 @@ std::size_t adsrSlotEvents = 0;
           ++adsrEventsEmitted;
           tally.bump("$DE decay rate emitted as FF7 0xAE through the docs/46 table");
           break;
-        case 0xE0:  // AdsrSL -> 0xAF AdsrSustainLevel (5-bit source field, ADSR2 bits 7-5)
-          build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
-                        {static_cast<std::uint8_t>((a & 0x1F) * 2 + 1)});
-          ++adsrEventsEmitted;
-          tally.bump("$E0 sustain level emitted as FF7 0xAF through the docs/46 table");
-          break;
-        case 0xDF:  // AdsrSR -> 0xB1 AdsrSustainRate (3-bit source field, ADSR2 bits 4-0)
+        // ---- `$E0` IS THE SUSTAIN **RATE** AND `$DF` IS THE SUSTAIN **LEVEL** ------------------------
+        //
+        // THE USER FOUND THIS BY READING THE REGISTERS, and it is the difference between a cello that sings
+        // and one that fades to nothing: "On the playstation hardware, I see AR 00 DR 09 SL 01 SR 75 RR 06.
+        // On SNES I see: A F D 7 S 7 SR 08 ... I believe that's the issue, we have a decay and sustain when
+        // there shouldn't be one."
+        //
+        // `118 Gau`'s cello track (program 32) writes `$E0 8` at tick 0. THE CARTRIDGE KEEPS SL 7 (full) AND
+        // TAKES SR 8 FROM THAT OPERAND -- the user's own SNES reading -- so `$E0` carries the sustain RATE.
+        // That also matches the hardware fields, which are what docs/46 measures: SNES SL is THREE bits
+        // (0..7) and SNES SR is FIVE (0..31). The previous round had them the other way round, having read
+        // the driver's byte code as `$E0` masking five bits into the level; the widths decided it, and the
+        // consequence was severe: `(8 & 0x1F) * 2 + 1` = 17 for a 4-bit PS1 field, which truncates to
+        // SL = 1 -- a note that decays to a sixteenth of its level, which is exactly the quiet cello.
+        case 0xE0:  // AdsrSR -> 0xB1 AdsrSustainRate (FIVE-bit source field, the SNES SR domain 0..31)
           build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
                         {kFf5SustainRateToFf7[a & 0x1F]});
           ++adsrEventsEmitted;
-          tally.bump("$DF sustain rate emitted as FF7 0xB1 through the docs/46 table");
+          tally.bump("$E0 sustain RATE emitted as FF7 0xB1 through the docs/46 table");
+          break;
+        case 0xDF:  // AdsrSL -> 0xAF AdsrSustainLevel (THREE-bit source field, the SNES SL domain 0..7)
+          build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
+                        {static_cast<std::uint8_t>((a & 0x07) * 2 + 1)});
+          ++adsrEventsEmitted;
+          tally.bump("$DF sustain LEVEL emitted as FF7 0xAF through the docs/46 table");
           break;
         case 0xE1:
           // THE ONLY ONE THAT REALLY IS UNCONVERTIBLE, and the corpus never issues it (0 sites in 77
