@@ -903,7 +903,9 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       const int lowKey = row.block.lowestKey;
       const int highKey = row.block.highestKey;
       const int span = std::max(highKey - lowKey, 1);
-      const int h = std::max(2, row.height / 5);
+      // Fixed note blip height: notes do not stretch vertically when zooming in vertically.
+      constexpr int kFixedBlipHeight = 3;
+      const int h = (row.height < 16) ? 2 : kFixedBlipHeight;
       const int avail = std::max(row.height - h - 4, 1);
 
       for (std::size_t ei = 0; ei < eventsSource->size(); ++ei) {
