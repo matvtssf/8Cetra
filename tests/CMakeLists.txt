@@ -671,6 +671,14 @@ add_executable(nes_env_diag nes_env_diag.cpp)
 target_link_libraries(nes_env_diag PRIVATE akseq_core)
 target_compile_options(nes_env_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 
+# DIAGNOSTIC, not a test: every song of the three real NES ROMs, counted for pitch slides - the FF3 `$F8`
+# sweep commands, the hub's landed `PitchSlide` events and the codec's emitted `0xA4`s. The ROMs are
+# copyrighted fixtures and are never committed, so the paths are arguments and a missing file SKIPS that
+# game (docs/56). Built on demand (ninja -C build-nes nes_slide_diag).
+add_executable(nes_slide_diag nes_slide_diag.cpp)
+target_link_libraries(nes_slide_diag PRIVATE akseq_core)
+target_compile_options(nes_slide_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+
 # The iNES reader: which Final Fantasy a ROM is, and one song decoded out of it.
 add_executable(nes_rom nes_rom.cpp)
 target_link_libraries(nes_rom PRIVATE akseq_core)

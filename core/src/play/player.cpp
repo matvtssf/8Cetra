@@ -1041,7 +1041,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // transposed across its notes, so this must not clear a 0xC0 that is still in force. The
         // distinction that matters for a note is whether the offset came from a SLIDE (which belongs
         // to one note) or from a TRANSPOSE (which belongs to the track).
+        const int slideBeforeNote = pitchSlideOfTrack[t];
         pitchSlideOfTrack[t] = transposeOfTrack[t];
+        // ---- AND THE RESET HAS TO REACH THE RENDER, which is the user's second report on this path: ----
+        //        // "the bends work but you have to reset the pitch when the next note plays or the next notes will
+        // be too low pitched or high pitched depending on the direction of the slide."
+        //
+        // The assignment above used to BE the whole reset, and it was invisible to the audio. The
+        // modulation state that actually bends a voice (`Modulation::pitchSlide`, applied as
+        // `2^(pitchSlide/12)` in `applyModulation`) is only ever written by a `CueKind::PitchSlide` cue,
+        // and a note-on pushed a NoteOn cue alone. So once a `0xA4` ramp had run to its target the render
+        // kept that offset: every following note on the track played six semitones flat after The Fierce
+        // Battle's down slide and six sharp after its up slide, until the NEXT slide cue happened to
+        // arrive. The variable above only ever decided where the next ramp STARTS.
+        //
+        // The cue goes out at the note's own frame and only when the value changes, so a track with no
+        // slides gains no cues. The sort is stable and keeps this after the ramp's final step when they
+        // share a frame, so the note attacks at its written pitch.
+        if (pitchSlideOfTrack[t] != slideBeforeNote) {
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, pitchSlideOfTrack[t], 0});
+        }
         Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0};
         noteOn.slur = slurred;
         cues_.push_back(noteOn);

@@ -3,6 +3,9 @@
 
 #include "akseq/base/debug_env.h"
 #include "akseq/codec/nes/nes_to_akao.h"
+// `kPitchSlideMnemonic`: the landed `PitchSlide` event's name, declared once beside the landing contract
+// it belongs to (nes_hub.h), so the producer and this consumer cannot drift apart.
+#include "akseq/codec/nes/nes_hub.h"
 
 // kNesCpuHz: the 2A03's CPU clock, the APU's own time base (docs/35 1.1), declared with the bank's voice
 // laws because this table is the same fact applied to the noise channel.
@@ -51,6 +54,12 @@ constexpr std::uint8_t kOpExpressionFade = 0xA9;
 constexpr std::uint8_t kOpNoiseOff = 0xC5;
 constexpr std::uint8_t kOpLoopStart = 0xC8;
 constexpr std::uint8_t kOpLoopUntil = 0xC9;
+// `0xA4 PitchSlide`: `raw[0]` is the length in ticks (0 means 256) and `raw[1]` the SIGNED semitones the
+// glide lands on. The NES sources' slides land here — a pitch envelope whose offsets do not average out
+// over its cycle, and FF3's `$F8` hardware sweep (nes_hub.cpp's `pitchSlidesForNote` and
+// `landSweepSlide` carry the laws). It is the same opcode FF6's `$C8` converts to and the one the
+// player's `PitchSlide` cue, the piano roll's note bends and the Pitch Wheel effect lane all read.
+constexpr std::uint8_t kOpPitchSlide = 0xA4;
 constexpr std::uint8_t kOpVibrato = 0xB4;
 constexpr std::uint8_t kOpVibratoDepth = 0xB5;
 constexpr std::uint8_t kOpVibratoOff = 0xB6;
@@ -531,6 +540,28 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         continue;
       }
 
+      if (mnemonic == kPitchSlideMnemonic) {
+        // A NES SLIDE IS ONE `0xA4`. The hub has already done the musical work: the source's period-unit
+        // step became signed semitones at the note's own period, and a COARSE staircase became a RUN of
+        // these events, one per source step (`nes_hub.cpp`'s `pitchSlidesForNote` carries the reasoning
+        // and the numbers). So this is a straight copy of the two operands the player glides on, the
+        // piano roll bends with and the Pitch Wheel lane draws.
+        //
+        // The length is `raw[0]` with 0 meaning 256 (the format's own convention, which the player
+        // reads); the hub clamps to 1..255, so the 256 branch is only reachable from a hand-written
+        // event. `std::max` keeps the cursor monotonic for a caller that landed the slide INSIDE a
+        // sounding note rather than at its head.
+        const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
+        const int semitones = static_cast<int>(static_cast<std::int8_t>(event.raw[1]));
+        const std::int32_t at = std::max(tick, event.tick);
+        Event slide = controlEvent(kOpPitchSlide, kPitchSlideMnemonic, at, semitones, 2,
+                                   static_cast<std::uint8_t>(length & 0xFF),
+                                   static_cast<std::uint8_t>(semitones & 0xFF));
+        slide.signedOperand = semitones;
+        track.events.push_back(slide);
+        ++tally.pitchSlides;
+        continue;
+      }
       if (mnemonic == "Volume") {
         // THE OPERAND'S RANGE SAYS WHICH DOMAIN THE LANDING LEFT IT IN, because the landings disagree:
         // FF3's already scales the driver's 4-bit level by the channel volume into the target's domain
@@ -799,6 +830,40 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // satisfies the contract completely (order and equality are all it is used for) because this
     // sequence has no byte image, and it makes the indices already in `loopPoint`/`loopEnd` exactly the
     // offsets the player reads.
+    // =============================================================================================
+    // THE TRACK IS EMITTED IN TICK ORDER — and until this pass existed, FF1/FF2/FF3 exports did not.
+    // =============================================================================================
+    //
+    // AKAO IS A DELTA STREAM, so the encoder walks an event list with a cursor: an event whose tick is
+    // BEHIND the cursor cannot be written at all (a delta stream has no negative wait). The encoder's
+    // repair — `regridTrackToWritableTicks` pass 1 — pushes such an event forward to the cursor, and
+    // `insertTimingFiller` refuses the track outright if it still cannot be reached.
+    //
+    // THE NES LANDING EMITS A NOTE'S OWN CURVE BEFORE THE NOTE. That order is right for the model's
+    // readers (`nes_hub.cpp`: "the level that belongs at the note's own tick now PRECEDES the note",
+    // because the player's cue order inside a frame is NoteOff, NoteOn, Volume) — but it is wrong for a
+    // delta stream, where the note's bytes leave the cursor at the note's END and every curve step before
+    // it is behind. MEASURED on FF3 song 42 before this pass: track 0 had 138 events out of tick order
+    // with a worst backward jump of 103 ticks and track 1 had 256 with 46, and the exported file's own
+    // two tracks ended 103 and 42 ticks after the model's 6156 while their three siblings stayed at
+    // 6156 — the user's "the sequences fall out of sync", and the reason every note of the exported song
+    // landed 22 ticks late and drifting.
+    //
+    // A STABLE sort by tick is the whole repair: same-tick order is the model's own (the level before
+    // the note it keys on, the noise flag before the note it applies to), and every consumer that reads
+    // same-frame order keeps reading it. `loopPoint`/`loopEnd` are EVENT INDICES, so they are re-found by
+    // name after the sort — the two `0xC8`/`0xC9` events are the only ones the player pairs through them.
+    std::stable_sort(track.events.begin(), track.events.end(),
+                     [](const Event& a, const Event& b) { return a.tick < b.tick; });
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& event = track.events[i];
+      if (event.mnemonic == nullptr) continue;
+      const std::string_view name(event.mnemonic);
+      // THE BODY'S FIRST EVENT, NOT THE `LoopStart` ITSELF — the same contract the walk sets, and the
+      // player's own pairing depends on it (player.cpp looks up the first event at or after `loopPoint`).
+      if (name == "LoopStart") track.loopPoint = static_cast<std::uint32_t>(i + 1);
+      if (name == "LoopUntil") track.loopEnd = static_cast<std::uint32_t>(i);
+    }
     for (std::size_t i = 0; i < track.events.size(); ++i) {
       track.events[i].offset = static_cast<std::uint32_t>(i);
     }
@@ -944,6 +1009,15 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       volumeHead.operand = 127;
       track.events.insert(track.events.begin(), volumeHead);
       ++tally.volumeEvents;
+      // THE KICK STAYS DRY. FF3's kick is the only PERCUSSION track these imports produce (the hub sets
+      // `Track::voiceKind` for it and for nothing else), and it is a single full-scale DAC slam: no pitch,
+      // no envelope, and nothing a reverb tail can belong to. `0xC2 ReverbOn` is the per-track register
+      // that decides whether the voice is sent to the reverb at all, so leaving it off IS "the kick is
+      // not reverberated" - no `0xC3 ReverbOff` is needed, and the voice keeps the `A3 Volume` head above.
+      if (track.voiceKind == VoiceKind::Percussion) {
+        ++tally.reverbPercussionExcluded;
+        continue;
+      }
       track.events.insert(track.events.begin() + 1, controlEvent(kOpReverbOn, "ReverbOn", 0, 0, 0));
       // ...AND THE DEPTH BESIDE IT, because ReverbOn alone is a track that is allowed into a reverb that receives
       // nothing from it. Emitted as a WORD, which is the shape the driver's own file uses.
@@ -963,6 +1037,13 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     target.diagnostics.push_back(
         "reverb is switched on for every track (" + std::to_string(tally.reverbTracks) +
         " track(s)), which is what the user asked for on a FF123 import");
+    if (tally.reverbPercussionExcluded > 0) {
+      target.diagnostics.push_back(
+          "the percussion (kick) track is left DRY (" +
+          std::to_string(tally.reverbPercussionExcluded) +
+          " track(s) with no ReverbOn): a DAC slam has no pitch and nothing for a reverb tail to sit "
+          "on, and the user asked for the kick to be out of the reverb");
+    }
   }
 
   // THE SAME-TICK PAIR IS REORDERED, NOT DELETED. 44.16 measured the defect: on the tick a note starts, the stream

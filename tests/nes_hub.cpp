@@ -517,6 +517,252 @@ void triangleOctaveTests() {
   checkEq(triangleKey, squareKey - 12, "which is the documented octave between the channels");
 }
 
+// Every `PitchSlide` event of a track, in the order they landed. Scanning rather than indexing: the
+// slides of the FIRST note come after the track's own instrument/octave events, and an index-based
+// assertion would be a test of the fixture's preamble rather than of the slides.
+std::vector<const Event*> slidesOf(const NesHubSong& landed, std::size_t track) {
+  std::vector<const Event*> out;
+  if (track >= landed.sequence.tracks.size()) return out;
+  for (const Event& event : landed.sequence.tracks[track].events) {
+    if (event.category == Category::Control && event.mnemonic != nullptr &&
+        std::string(event.mnemonic) == "PitchSlide") {
+      out.push_back(&event);
+    }
+  }
+  return out;
+}
+
+// =====================================================================================================
+// THE PITCH SLIDES (docs/56)
+// =====================================================================================================
+//
+// A NES pitch envelope is a run of cumulative period-unit steps, and what it produces is either an LFO
+// (the offsets average out over the cycle: AKAO's `0xB4`) or a SLIDE (they do not: AKAO's `0xA4`). This
+// pins both halves of the split, per game, plus FF1's measured absence:
+//
+//   * FF2 one-shot `-4:4` x8            -> three `PitchSlide` steps, and NO `0xB4`;
+//   * FF2 looping `-1:4 +1:4`           -> a `0xB4` and NO slide (its mean is half a unit);
+//   * FF3 `$F8 $85` (sweep ENABLED)     -> a slide per note, falling (a growing period);
+//   * FF3 `$F8 $08` (enable CLEAR)      -> NO slide: the state write the ROM is full of;
+//   * FF3 one-shot pitch envelope       -> a slide, and NO `0xB4`;
+//   * FF1                               -> nothing to slide: zero `PitchSlide` events, ever.
+void pitchSlideTests() {
+  std::printf(" pitch slides\n");
+
+  // --- FF2: a ONE-SHOT envelope is a slide -----------------------------------------------------------
+  {
+    auto bank = makeBank();
+    // The envelope sits at $BF00: eight steps of "hold offset -4 for 4 frames", then `00` ends it.
+    // `4C` = wait 4 (high nibble), sign bit set (8) + magnitude 4 (4).
+    place(bank, 0x3F00, {0x4C, 0x4C, 0x4C, 0x4C, 0x4C, 0x4C, 0x4C, 0x4C, 0x00});
+    place(bank, 0x100, {0xF6, 0x30, 0xFF, 0xFF, 0x00, 0xBF,  // ctrl, no volume env, pitch env $BF00
+                        0xF5,                                // octave 5: 4 period units are audible there
+                        0x58, 0x58,                          // two notes: pitch 5, 24-tick length
+                        0xFF});
+    place(bank, 0x200, {0xFF});
+    place(bank, 0x210, {0xFF});
+    const auto sq1 = decodeFf2Track(bank, 0x8100, Ff2Channel::Square1);
+    const auto sq2 = decodeFf2Track(bank, 0x8200, Ff2Channel::Square2);
+    const auto tri = decodeFf2Track(bank, 0x8210, Ff2Channel::Triangle);
+    check(sq1.ok() && sq2.ok() && tri.ok(), "the FF2 slide fixture decodes");
+    if (sq1.ok() && sq2.ok() && tri.ok()) {
+      Ff2Song song;
+      song.trackNumber = 0;
+      song.tracks.push_back(*sq1);
+      song.tracks.push_back(*sq2);
+      song.tracks.push_back(*tri);
+      song.tracks[2].present = false;
+      const NesHubSong landed = ff2ToHub(song);
+
+      // The instrument event still carries the vibrato shape (the codec's `0xB4` payload), but
+      // `hasVibrato` is FALSE: arming `0xB4` for a one-way envelope is the defect this fixes.
+      const Event* instrument = at(landed, 0, 0);
+      check(instrument != nullptr && !instrument->hasVibrato,
+            "an FF2 one-shot pitch envelope does NOT arm a vibrato");
+      checkEq(landed.tally.pitchSlides, 6,
+              "tally: three slide steps for each of the two notes");
+
+      // Frames 0, 4 and 8 of a 12-frame note; a frame is 2 master ticks at the frame law.
+      const std::vector<const Event*> slides = slidesOf(landed, 0);
+      checkEq(static_cast<long long>(slides.size()), 6,
+              "three slide steps for each of the two notes");
+      const long long wantTicks[] = {0, 8, 16};
+      const long long wantSemis[] = {2, 4, 6};  // period -4, -8, -12 at key 101: pitch RISES
+      bool stepsOk = slides.size() >= 3;
+      for (std::size_t i = 0; stepsOk && i < 3; ++i) {
+        const Event* event = slides[i];
+        if (event->tick != wantTicks[i] || event->operand != wantSemis[i] || event->raw[0] != 2 ||
+            event->raw[1] != static_cast<std::uint8_t>(wantSemis[i]) || event->operandBytes != 2 ||
+            event->signedOperand != wantSemis[i]) {
+          stepsOk = false;
+          std::printf("    step %zu: tick %d operand %d raw0 %d raw1 %d\n", i, event->tick,
+                      event->operand, event->raw[0], event->raw[1]);
+        }
+      }
+      check(stepsOk,
+            "the three steps land at frames 0/4/8 with the CUMULATIVE -4/-8/-12 as semitones, and the "
+            "second note repeats them (a slide is per note: the envelope restarts at every note-on)");
+      // The note the slides belong to is at the SAME tick as the first slide: that is what makes the
+      // piano roll attach the bend to this note rather than to the one before it.
+      bool noteAtFirstSlide = false;
+      for (const Event& event : landed.sequence.tracks[0].events) {
+        if (event.category == Category::Note && !slides.empty() && event.tick == slides.front()->tick) {
+          noteAtFirstSlide = true;
+        }
+      }
+      check(noteAtFirstSlide, "the note starts on the slide's own tick, so the bend belongs to it");
+    }
+  }
+
+  // --- FF2: a LOOPING ZERO-MEAN envelope stays a vibrato, with no slide ------------------------------
+  {
+    auto bank = makeBank();
+    // `-1:4 +1:4` then `02` = loop back two bytes (to the first entry). In the real ROM this is
+    // `$BEDD`; its per-cycle mean is half a period unit, which is the source's own centre, and turning
+    // that into a slide would bend every note of a song that has no slide in it.
+    place(bank, 0x3F00, {0x49, 0x41, 0x02});
+    place(bank, 0x100, {0xF6, 0x30, 0xFF, 0xFF, 0x00, 0xBF, 0xF0, 0x58, 0xFF});
+    const auto sq1 = decodeFf2Track(bank, 0x8100, Ff2Channel::Square1);
+    check(sq1.ok(), "the FF2 vibrato fixture decodes");
+    if (sq1.ok()) {
+      Ff2Song song;
+      song.trackNumber = 0;
+      song.tracks.push_back(*sq1);
+      const NesHubSong landed = ff2ToHub(song);
+      const Event* instrument = at(landed, 0, 0);
+      check(instrument != nullptr && instrument->hasVibrato,
+            "an FF2 looping two-level envelope still arms the vibrato");
+      check(instrument != nullptr && instrument->vibrato.amplitude == 1,
+            "with the source's own amplitude (one period unit)");
+      checkEq(landed.tally.pitchSlides, 0, "and lands NO slide: half a unit of centre is not a gesture");
+    }
+  }
+
+  // --- FF3: the `$F8` hardware sweep -----------------------------------------------------------------
+  {
+    auto bank = makeBank();
+    // `$F6` = enabled, one update every 8 half-frames (period code 7), the period GROWS (negate 0),
+    // shift 6: +1/64 of the period per update, six updates in a 24-frame note, so the glide spans the
+    // whole note and does not reach the rail.
+    place(bank, 0x100, {0xEF,            // octave 0
+                        0xF8, 0xF6,      // sweep
+                        0x05, 0x05,      // two notes: pitch 0, 24 source ticks each
+                        0xFF});
+    const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+    const auto song = decodeFf3Song(bank, offsets, 0x08);
+    check(song.ok(), "the FF3 sweep fixture decodes");
+    if (song.ok()) {
+      const NesHubSong landed = ff3ToHub(*song);
+      checkEq(landed.tally.sweptNotes, 1, "tally: the `$F8` is landed as a source fact");
+      checkEq(landed.tally.sweepSlides, 2, "and it makes each of the two notes glide");
+      checkEq(landed.tally.sweepRailsHit, 0, "this sweep stays inside the APU's period rails");
+      const Event* sweep = nullptr;
+      for (const Event& event : landed.sequence.tracks[0].events) {
+        if (std::string(event.mnemonic) == "Sweep") sweep = &event;
+      }
+      check(sweep != nullptr && sweep->operand == 0xF6, "the raw $4001 byte is preserved on the event");
+      const std::vector<const Event*> slides = slidesOf(landed, 0);
+      checkEq(static_cast<long long>(slides.size()), 2, "one glide per note while the sweep is on");
+      if (!slides.empty()) {
+        const Event* slide = slides.front();
+        check(slide->tick == 0, "pushed at the note's own tick, ahead of the note bytes");
+        check(slide->operand < 0, "with a NEGATIVE semitone count: a growing period is a falling pitch");
+        checkEq(slide->raw[0], 48, "and a TICK length of the note's whole span (48 master ticks)");
+      }
+    }
+  }
+
+  // --- FF3: a sweep that runs past the APU's rail stops there ----------------------------------------
+  {
+    auto bank = makeBank();
+    // `$85` = an update every half-frame at +1/32 of the period: from C2 the 11-bit period reaches its
+    // $7FF ceiling in about three frames, and past it the hardware MUTES the channel. A `0xA4` cannot
+    // switch a voice off, so the glide is shortened to the rail frame and the note holds the rail.
+    place(bank, 0x100, {0xEF, 0xF8, 0x85, 0x05, 0xFF});
+    const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+    const auto song = decodeFf3Song(bank, offsets, 0x0C);
+    check(song.ok(), "the railing sweep fixture decodes");
+    if (song.ok()) {
+      const NesHubSong landed = ff3ToHub(*song);
+      checkEq(landed.tally.sweepRailsHit, 1, "tally: the sweep hits the APU's own rail");
+      const std::vector<const Event*> slides = slidesOf(landed, 0);
+      check(!slides.empty() && slides.front()->raw[0] < 48,
+            "and the glide is shortened to the frame the rail is reached, not stretched over the note");
+    }
+  }
+
+  // --- FF3: the same byte with the enable bit CLEAR is a state write, not a slide ---------------------
+  {
+    auto bank = makeBank();
+    place(bank, 0x100, {0xEF, 0xF8, 0x08, 0x05, 0xFF});
+    const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+    const auto song = decodeFf3Song(bank, offsets, 0x09);
+    check(song.ok(), "the sweep-state fixture decodes");
+    if (song.ok()) {
+      const NesHubSong landed = ff3ToHub(*song);
+      checkEq(landed.tally.sweptNotes, 1, "the `$F8 $08` is still landed");
+      checkEq(landed.tally.sweepSlides, 0,
+              "but it slides nothing: `$08` is the disable-and-set-negate write the unit needs when its "
+              "target computation is running (docs/38 2.5), and the ROM is full of it");
+      checkEq(landed.tally.pitchSlides, 0, "so the note owes no slide at all");
+    }
+  }
+
+  // --- FF3: a ONE-SHOT pitch envelope is a slide, and does not arm the vibrato ------------------------
+  {
+    std::vector<akseq::codec::nes::Ff3PitchEnvelope> envelopes(16);
+    akseq::codec::nes::Ff3PitchEnvelope oneShot;
+    oneShot.present = true;
+    akseq::codec::nes::Ff3PitchEnvelope::Step step;
+    step.frames = 1;
+    step.offset = -10;
+    oneShot.steps.push_back(step);
+    oneShot.loopStep = -1;
+    envelopes[3] = oneShot;
+
+    auto bank = makeBank();
+    place(bank, 0x100, {0xF7, 0x00, 0x03,  // duty 50%, volume env 0, PITCH ENV 3 (the one-shot)
+                        0xF4,              // octave 5
+                        0x05,              // one note
+                        0xFF});
+    const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+    const auto song = decodeFf3Song(bank, offsets, 0x0A);
+    check(song.ok(), "the FF3 pitch-envelope fixture decodes");
+    if (song.ok()) {
+      const NesHubSong landed = ff3ToHub(*song, nullptr, &envelopes);
+      const Event* instrument = at(landed, 0, 0);
+      check(instrument != nullptr && !instrument->hasVibrato,
+            "a one-shot FF3 envelope does NOT arm a vibrato");
+      checkEq(landed.tally.pitchSlides, 1, "it lands one slide for the note");
+      const std::vector<const Event*> slides = slidesOf(landed, 0);
+      check(!slides.empty() && slides.front()->operand > 0,
+            "with a positive semitone count: the period fell, so the pitch rose");
+      check(!slides.empty() && slides.front()->tick == 0, "at the note's own tick");
+    }
+  }
+
+  // --- FF1: nothing to slide -------------------------------------------------------------------------
+  {
+    auto bank = makeBank();
+    place(bank, 0x100, {0xD8, 0x58, 0xE5, 0xF8, 0x0C, 0x40, 0xFF});  // octave, note, envelope, speed, rest
+    place(bank, 0x200, {0xFF});
+    place(bank, 0x210, {0xFF});
+    const auto song = decodeFf1Song(bank, {0x8100, 0x8200, 0x8210}, 0x04);
+    check(song.ok(), "the FF1 slide fixture decodes");
+    if (song.ok()) {
+      const NesHubSong landed = ff1ToHub(*song);
+      int slides = 0;
+      for (const auto& track : landed.sequence.tracks) {
+        for (const Event& event : track.events) {
+          if (std::string(event.mnemonic) == "PitchSlide") ++slides;
+        }
+      }
+      checkEq(slides, 0, "FF1 lands no slide at all: its engine disables the sweep and has no pitch command");
+      checkEq(landed.tally.pitchSlides, 0, "tally: zero, which is the measured answer for FF1");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -527,6 +773,7 @@ int main() {
   ff2Tests();
   triangleOctaveTests();
   ff3Tests();
+  pitchSlideTests();
   std::printf("nes_hub: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

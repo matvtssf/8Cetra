@@ -135,18 +135,27 @@ struct NesTargetTally {
   // carries none), and `reverbTracks` counts the tracks that got `0xC2 ReverbOn` — so "is the reverb on, and
   // what preset" is two facts a report can print rather than two things a reader has to assume.
   int reverbTracks = 0;
+  // TRACKS LEFT DRY ON PURPOSE: the percussion (kick) track, which gets no `ReverbOn` because a DAC slam has
+  // no pitch and no tail to sit in a reverb (the user's "shut reverb off of the kick track"). Zero when the
+  // song has no percussion track, so a melodic-only import reads exactly as it did.
+  int reverbPercussionExcluded = 0;
   std::string reverbPresetName;
   int noiseOn = 0;
   int noiseOff = 0;
   int noiseClockNarrowed = 0;   // period codes that had to share one of the SPU's five rates
   // THE PITCH MODULATION (FF2's `$F6` envelope, FF3's `$F5-$F7` third operand). `vibratoArms` is how
   // many `0xB4` events were emitted at all — the number that is ZERO when the vibrato is dropped, and
-  // the one to read first. A one-shot NES pitch envelope (a period-linear slide) is NOT armed: AKAO's
-  // `0xB4` free-runs a square where the hardware slid once, so the slide is counted instead.
+  // the one to read first. Only a shape that TURNS AROUND is armed: a one-shot or one-way NES pitch
+  // envelope is a period-linear SLIDE, and AKAO's `0xB4` free-runs a square where the hardware moved
+  // once — those land as `pitchSlides` below instead (docs/43 §5, docs/39 §4.2).
   int vibratoArms = 0;
-  int vibratoSlidesTallied = 0;
   int vibratoOffs = 0;          // 0xB6 events: an instrument change with no pitch envelope after one
                                 // that had it, because the player's vibrato is cleared only there
+  // THE PITCH SLIDES EMITTED, as `0xA4` events. A NES pitch envelope whose offsets do not average out
+  // over its cycle, and FF3's `$F8` hardware sweep, both land here — one event per source step when the
+  // staircase is coarse, one per note when it is a slope (nes_hub.cpp's `pitchSlidesForNote`). This is
+  // the number to read first: zero on a song that has a slide in the source is the defect.
+  int pitchSlides = 0;
   // The LARGEST rate error of any armed vibrato, in percent: AKAO's rate operand is an integer
   // divisor on 6.53 Hz (docs/32 3.3) so a 5.008 Hz NES vibrato lands on 6.53 (+30.4%) and a 7.5 Hz
   // one on the same code (-12.9%). There is no operand that removes it; this is the size of it.

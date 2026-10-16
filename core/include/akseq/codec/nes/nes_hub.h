@@ -94,6 +94,31 @@ struct NesImportTally {
   int noiseFlags = 0;          // FF3: the noise on/off + period-code flag events (user design)
   int percussionEvents = 0;    // FF3: kick notes, which carry no pitch
   int sweptNotes = 0;          // FF3: `$F8` hardware-sweep commands
+  // --- PITCH SLIDES (docs/43 §5, docs/39 §4.2) ---------------------------------------------------
+  // A pitch envelope that does not average out over its cycle is a SLIDE, not an LFO: the note's pitch
+  // ends somewhere else, and the hardware's one-way movement is AKAO's one-shot `0xA4`. Each landed
+  // `PitchSlide` is one such glide, attached to the note it belongs to.
+  int pitchSlides = 0;
+  // How many of those came from FF3's `$F8` hardware sweep rather than from a pitch envelope. A subset
+  // of `pitchSlides`; separate because the two have different laws and either being zero is a fact.
+  int sweepSlides = 0;
+  // Offsets that hit the 2A03's period-low-byte rail (`$00`/`$FF`) on the way: the source's own "a
+  // slide abruptly stops at the nearest boundary", and the reason a long glide lands flat.
+  int pitchSlidePeriodClamps = 0;
+  // Glides whose semitone target left the signed byte `0xA4` carries (+-127).
+  int pitchSlideRangeClamps = 0;
+  // Glides whose length left the tick byte `0xA4` carries (>255 ticks): the glide lands early and holds
+  // the rest of the note, which is the closest a one-byte length can come to a longer movement.
+  int pitchSlideLengthClamps = 0;
+  // SWEEPS THAT RAN PAST THE APU'S OWN RAILS (period $7FF = 54.6 Hz, or 8 = 12.4 kHz). The hardware
+  // MUTES the channel there; a `0xA4` cannot switch a voice off, so the glide stops at the rail frame and
+  // the note keeps sounding at the rail period. Counted because that is an audible difference, not a
+  // rounding.
+  int sweepRailsHit = 0;
+  // NOTES WHOSE MOVEMENT NEEDED MORE NODES THAN `kMaxGlidesPerNote` carries: the curve's own nodes were
+  // decimated (always keeping the last), so the interior is still anchored on the source's values but the
+  // spacing between them is coarser than one semitone.
+  int pitchSlideDecimated = 0;
   // One line per fact that did not survive as such. Empty on a faithful landing.
   std::vector<std::string> losses;
 };
@@ -138,12 +163,31 @@ struct NesHubSong {
 // this additive: no caller has to change, and nothing regresses if the table cannot be read.
 //
 // `pitchEnvelopes` are the driver's sixteen PITCH envelopes, `word[0x10]` at 36:9EAB (nes_ff3.h's
-// `decodeFf3PitchEnvelopes`). `$F5-$F7`'s third operand selects one of them — that selection is FF3's
-// vibrato — and when the table is supplied the arm event carries the decoded shape in
-// `Event::vibrato`/`Event::hasVibrato` so the model → AKAO codec can emit `0xB4`. Null leaves every
-// event as it was, which is the same additive contract the volume envelopes have.
+// `decodeFf3PitchEnvelopes`). `$F5-$F7`'s third operand selects one of them, and the selection is BOTH
+// of FF3's pitch gestures: an envelope whose offsets average out over its cycle is the LFO, whose
+// decoded shape rides on the arm event in `Event::vibrato`/`Event::hasVibrato` for the model → AKAO
+// codec to arm as `0xB4`; an envelope whose pitch ENDS somewhere else (env 4/8/9/11, env 3's rise) is a
+// SLIDE, landed per note as a `Control` `PitchSlide` event carrying `raw[0]` = length in ticks and
+// `raw[1]` = signed semitones — one event per source step when the staircase is coarse, one per note
+// when it is a slope. Null leaves every event as it was, which is the same additive contract the volume
+// envelopes have.
 [[nodiscard]] NesHubSong ff3ToHub(const Ff3Song& song,
                                   const std::vector<Ff3AsrEnvelope>* envelopes = nullptr,
                                   const std::vector<Ff3PitchEnvelope>* pitchEnvelopes = nullptr);
+
+// THE LANDED SLIDE'S CONTRACT, named once so every consumer reads the same thing. A NES source's slide
+// becomes a `Category::Control` event with mnemonic `"PitchSlide"`:
+//
+//   * `tick`  — where the glide starts (the note's own tick, or a later step of a coarse staircase);
+//   * `raw[0]` — its length in MASTER TICKS (1..255; the AKAO format's 0-means-256 is never produced);
+//   * `raw[1]`/`operand`/`signedOperand` — the SIGNED semitones the glide lands on, measured from the
+//     note's own key (a positive offset raises the 2A03 period, so it is a NEGATIVE semitone count);
+//   * `operandBytes` = 2.
+//
+// The model → AKAO codec copies those two bytes into `0xA4` verbatim (see `nes_to_akao.h`), so the
+// landed event and the emitted opcode cannot drift apart. FF1 has no slide to land: its engine writes
+// `#$7F` to `$4001`/`$4005` on every period write (disabling the sweep) and its command set has no
+// pitch-modifying code at all — `docs/56` records that measurement with its witness.
+inline constexpr const char* kPitchSlideMnemonic = "PitchSlide";
 
 }  // namespace akseq::codec::nes

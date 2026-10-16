@@ -1005,6 +1005,125 @@ void noiseCalibrationTests() {
         "the period table spans the 2A03's real ~220 Hz to ~179 kHz");
 }
 
+// =====================================================================================================
+// THE PITCH SLIDES AND THE DRY KICK (docs/56)
+// =====================================================================================================
+//
+// Two claims the user asked for by name, both checked on the codec rather than on the landing:
+//
+//   1. a landed `PitchSlide` becomes an `0xA4` whose two operands are the model's own (so the player
+//      glides, the piano roll bends and the exported PSF carries the same gesture);
+//   2. the FF3 kick track gets NO `0xC2 ReverbOn` — "shut reverb off of the kick track" — while every
+//      other track still does.
+void pitchSlideAndReverbTests() {
+  std::printf(" pitch slides and the dry kick\n");
+  using akseq::codec::nes::NesTargetOptions;
+
+  // --- 1. PitchSlide -> 0xA4 ------------------------------------------------------------------------
+  {
+    akseq::codec::akao::Sequence nes;
+    nes.driver = SourceDriver::Nes;
+    akseq::codec::akao::Track track;
+    const auto slide = [](std::int32_t tick, std::uint8_t length, std::int8_t semitones) {
+      Event event;
+      event.category = Category::Control;
+      event.mnemonic = "PitchSlide";
+      event.tick = tick;
+      event.raw[0] = length;
+      event.raw[1] = static_cast<std::uint8_t>(semitones);
+      event.operandBytes = 2;
+      event.operand = semitones;
+      event.signedOperand = semitones;
+      return event;
+    };
+    const auto note = [](std::int32_t tick, std::int32_t span) {
+      Event event;
+      event.category = Category::Note;
+      event.mnemonic = "Note";
+      event.opcode = 0x21;
+      event.key = 60;
+      event.tick = tick;
+      event.deltaTime = span;
+      event.duration = span;
+      return event;
+    };
+    track.events.push_back(slide(0, 24, -5));
+    track.events.push_back(note(0, 48));
+    track.events.push_back(slide(48, 12, 3));
+    track.events.push_back(note(48, 24));
+    Event end;
+    end.category = Category::End;
+    end.mnemonic = "End";
+    end.opcode = 0xA0;
+    end.tick = 72;
+    end.operandBytes = 0;
+    track.events.push_back(end);
+    nes.tracks.push_back(track);
+
+    const NesTargetSong converted = nesToAkao(nes);
+    std::vector<const Event*> emitted;
+    for (const Event& event : converted.sequence.tracks[0].events) {
+      if (event.opcode == 0xA4) emitted.push_back(&event);
+    }
+    checkEq(static_cast<long long>(emitted.size()), 2, "both landed slides become 0xA4 events");
+    checkEq(converted.tally.pitchSlides, 2, "and the tally counts them");
+    if (emitted.size() == 2) {
+      checkEq(emitted[0]->raw[0], 24, "the length operand is the model's own byte");
+      checkEq(emitted[0]->raw[1], 0xFB, "and the SIGNED semitones are copied through untouched");
+      checkEq(emitted[0]->operand, -5, "with the model's signed convenience field");
+      checkEq(emitted[0]->operandBytes, 2, "a two-operand command says so");
+      checkEq(emitted[0]->tick, 0, "stamped at the note's own tick");
+      checkEq(emitted[1]->tick, 48, "and the second at its note's tick, not the first note's end");
+      checkEq(emitted[1]->raw[1], 3, "a rising glide keeps its sign");
+      check(std::string(emitted[0]->mnemonic) == "PitchSlide", "and it is named for the lane and roll");
+    }
+  }
+
+  // --- 2. the kick track is left dry -----------------------------------------------------------------
+  {
+    auto bank = makeBank();
+    place(bank, 0x100, {0xEF, 0x05, 0xFF});                     // square: octave 0, one note
+    place(bank, 0x200, {0xEF, 0xF9, 0x50, 0xFA, 0x50, 0xFF});   // noise: hi-hat then snare
+    place(bank, 0x210, {0xEF, 0x05, 0x05, 0xFF});               // KICK: two events
+    const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0x8200, 0x8210};
+    const auto song = decodeFf3Song(bank, offsets, 0x0B);
+    check(song.ok(), "the FF3 reverb fixture decodes");
+    if (!song.ok()) return;
+
+    NesTargetOptions options;
+    options.reverbType = 2;          // Studio Medium, the FF123 default the user asked for
+    options.reverbOnAllTracks = true;
+    const NesTargetSong converted = nesToAkao(ff3ToHub(*song).sequence, {}, options);
+
+    const auto countOpcode = [](const akseq::codec::akao::Track& track, std::uint8_t opcode) {
+      int count = 0;
+      for (const Event& event : track.events) {
+        if (event.opcode == opcode) ++count;
+      }
+      return count;
+    };
+    checkEq(converted.sequence.reverbType, 2, "the preset reaches the sequence header");
+    checkEq(converted.tally.reverbPercussionExcluded, 1, "tally: one percussion track left dry");
+    // EVERY OTHER TRACK still gets the switch, empty channels included — that is the behaviour the
+    // "turn on the reverb for all 5 tracks" request produced, and the kick is the one exception.
+    checkEq(converted.tally.reverbTracks + converted.tally.reverbPercussionExcluded,
+            static_cast<long long>(converted.sequence.tracks.size()),
+            "every track but the kick is switched on");
+    checkEq(countOpcode(converted.sequence.tracks[4], 0xC2), 0,
+            "the KICK track (track 5) has no ReverbOn");
+    checkEq(countOpcode(converted.sequence.tracks[4], 0xEA), 0, "and no reverb depth either");
+    checkEq(converted.sequence.tracks[4].events.front().opcode, 0xA3,
+            "but it keeps its own volume head, so its level is still set");
+    checkEq(countOpcode(converted.sequence.tracks[0], 0xC2), 1, "the square keeps its ReverbOn");
+    checkEq(countOpcode(converted.sequence.tracks[3], 0xC2), 1, "so does the noise channel");
+    bool saidSo = false;
+    for (const std::string& line : converted.sequence.diagnostics) {
+      if (line.find("percussion (kick) track is left DRY") != std::string::npos) saidSo = true;
+    }
+    check(saidSo, "and the diagnostics say the kick is dry on purpose");
+  }
+}
+
 int main() {
   noiseCalibrationTests();
   std::printf("nes_to_akao: the model -> target codec\n");
@@ -1014,6 +1133,7 @@ int main() {
   sharedWindowTests();
   mapperTests();
   loopBreakTests();
+  pitchSlideAndReverbTests();
   guardTests();
   std::printf("nes_to_akao: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

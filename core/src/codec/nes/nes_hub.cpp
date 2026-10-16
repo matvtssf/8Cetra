@@ -94,24 +94,6 @@ VibratoShape vibratoFromSteps(std::int32_t delayFrames, const std::vector<int>& 
   return shape;
 }
 
-// The same, from an FF2 address-addressed envelope: its pairs are already `(frames, delta)`.
-VibratoShape vibratoFromFf2(const Ff2PitchEnvelope& envelope, double bpm) {
-  std::int32_t delayFrames = 0;
-  std::vector<int> deltas;
-  std::vector<int> holds;
-  bool moving = false;
-  for (const Ff2PitchEnvelope::Step& step : envelope.steps) {
-    if (!moving && step.delta == 0) {
-      delayFrames += static_cast<std::int32_t>(step.waitFrames);
-      continue;
-    }
-    moving = true;
-    deltas.push_back(static_cast<int>(step.delta));
-    holds.push_back(static_cast<int>(step.waitFrames));
-  }
-  return vibratoFromSteps(delayFrames, deltas, holds, envelope.loopOffset >= 0, bpm);
-}
-
 // The common shape of every landed event: the source's own byte in `opcode`/`raw`, the canonical
 // category, and the master tick. `operandBytes` says how many of `raw` are meaningful.
 Event landedEvent(Category category, const char* mnemonic, std::uint8_t sourceOpcode,
@@ -126,6 +108,499 @@ Event landedEvent(Category category, const char* mnemonic, std::uint8_t sourceOp
   event.raw[0] = sourceOpcode;
   event.operandBytes = 1;
   return event;
+}
+
+// =============================================================================================
+// THE PITCH ENVELOPE: THE LFO OR THE SLIDE, WHICHEVER IT ACTUALLY IS
+// =============================================================================================
+//
+// A decoded NES pitch envelope is a run of (frames, signed period-unit offset) steps with an optional
+// loop, and the driver applies each step's offset CUMULATIVELY to the period LOW byte, holding it for
+// that step's frames and restarting the run at every note-on (docs/37 §3.2, docs/38 §4.1). One
+// mechanism, two audibly different things:
+//
+//   * an **LFO** — the offsets average out over the cycle, so the note wobbles in place. Env 0
+//     (`-1:4 +1:4` looping) and env 7 (`+0:24 -1:6 +1:6` looping, the one the hardware trace in
+//     docs/43 §2.5 verifies) are the two the corpus leans on. That is AKAO's `0xB4`/`0xB5` vibrato, and
+//     the decoded shape travels on the arm event exactly as before (`VibratoShape`).
+//   * a **SLIDE** — they do not, so the pitch ENDS somewhere else: env 4's one-frame `-1` blip, env 8's
+//     one-way `-1` every 4 frames, the 50/24-frame lead-in offset of env 2 and env 9, and env 12's
+//     one-shot stepping figure. FF2's one-shot `$BEC4`/`$BEF9`/`$BEFB`/`$BEFD` are the same thing, and
+//     docs/39 §4.2 names the target for them: one-shot `D6`/`A4` slides, length = the envelope's own
+//     frames.
+//
+// THE TABLE THE CLASSIFIER READS IS THE DECODER'S OWN, and `nes_slide_diag --envelopes` prints it (all
+// sixteen, as `wait:offset`). docs/56 §5 records that docs/38 §4.1 and docs/43 §2.3 each disagree with
+// it on several rows — the decoder is what the app plays and what this conversion is a function of, and
+// the disagreement is an open item rather than something a comment can settle.
+//
+// ARMING A SLIDE AS A VIBRATO IS NOT A NEAR MISS, IT IS THE OPPOSITE GESTURE. AKAO's `0xB4`
+// free-runs a square where the hardware moved once. Measured before this existed: FF3 env 9 (a one-off
+// pitch drop and then a long hold) was armed as a 6.25 Hz square LFO carrying the drop's depth, and
+// FF2's `$BEFB` (a continuous rise, +1 period unit per frame) as the same 6.25 Hz square — a wobble
+// where the source had a glide. So the vibrato arm now requires the shape to actually TURN AROUND, and
+// every net movement lands per note as its own `PitchSlide`, which the model → AKAO codec emits as
+// `0xA4` — the opcode the player glides on, the piano roll bends with, and the Pitch Wheel lane draws.
+
+// A pitch envelope in the two arrays the simulation needs, whichever game it came from. Both decoders
+// already store exactly this (FF2's `Step::waitFrames`/`delta` with `loopOffset`, FF3's
+// `Step::frames`/`offset` with `loopStep`), so the adapters are the only game-specific part.
+struct PitchEnvelopeSteps {
+  std::vector<int> frames;   // how long each offset is held
+  std::vector<int> offsets;  // signed 2A03 period units, applied cumulatively
+  int loopStep = -1;         // the step the driver returns to (-1 = the envelope terminates)
+  [[nodiscard]] bool empty() const noexcept { return offsets.empty(); }
+};
+
+PitchEnvelopeSteps pitchStepsFromFf2(const Ff2PitchEnvelope& envelope) {
+  PitchEnvelopeSteps out;
+  for (const Ff2PitchEnvelope::Step& step : envelope.steps) {
+    out.frames.push_back(static_cast<int>(step.waitFrames));
+    out.offsets.push_back(static_cast<int>(step.delta));
+  }
+  out.loopStep = envelope.loopOffset;
+  return out;
+}
+
+PitchEnvelopeSteps pitchStepsFromFf3(const Ff3PitchEnvelope& envelope) {
+  PitchEnvelopeSteps out;
+  for (const Ff3PitchEnvelope::Step& step : envelope.steps) {
+    out.frames.push_back(static_cast<int>(step.frames));
+    out.offsets.push_back(static_cast<int>(step.offset));
+  }
+  out.loopStep = envelope.loopStep;
+  return out;
+}
+
+// The vibrato shape of a decoded envelope: the leading zero-offset run is the arming delay and the
+// rest are the swings (exactly what `vibratoFromSteps` has always taken). One function for both games,
+// because the only difference between them was the field names.
+VibratoShape vibratoFromPitchSteps(const PitchEnvelopeSteps& envelope, double bpm) {
+  std::int32_t delayFrames = 0;
+  std::vector<int> deltas;
+  std::vector<int> holds;
+  bool moving = false;
+  for (std::size_t i = 0; i < envelope.offsets.size(); ++i) {
+    if (!moving && envelope.offsets[i] == 0) {
+      delayFrames += static_cast<std::int32_t>(envelope.frames[i]);
+      continue;
+    }
+    moving = true;
+    deltas.push_back(envelope.offsets[i]);
+    holds.push_back(envelope.frames[i]);
+  }
+  return vibratoFromSteps(delayFrames, deltas, holds, envelope.loopStep >= 0, bpm);
+}
+
+// ONE PASS THROUGH THE ENVELOPE, as one note hears it. The run is bounded by the note's own frame
+// count; once a non-looping envelope ends, its last offset simply STAYS (the driver has nothing left
+// to apply), which is why the average below counts those frames too.
+struct PitchEnvelopeRun {
+  int unitsAtEnd = 0;      // the cumulative offset when the note stops sounding
+  double meanUnits = 0.0;  // its average over the pass: where the note's CENTRE went
+  int movedAtFrame = 0;    // the frame the last offset change landed on (0 = it changed at note-on)
+  int turns = 0;           // direction changes: >= 2 means the shape wobbles as well as drifting
+  int spanFrames = 0;      // frames actually simulated
+};
+
+PitchEnvelopeRun runPitchEnvelope(const PitchEnvelopeSteps& envelope, int frames) {
+  PitchEnvelopeRun run;
+  const int count = static_cast<int>(envelope.offsets.size());
+  if (count == 0 || frames <= 0) return run;
+  long long state = envelope.offsets[0];
+  int remaining = std::max(envelope.frames[0], 1);
+  int index = 0;
+  int direction = state > 0 ? 1 : (state < 0 ? -1 : 0);
+  long long previous = state;
+  long long sum = 0;
+  bool ended = false;
+  for (int f = 0; f < frames; ++f) {
+    if (!ended && remaining <= 0) {
+      int next = index + 1;
+      if (next >= count) {
+        if (envelope.loopStep < 0) {
+          ended = true;  // the envelope ran out: the last offset stays in force
+        } else {
+          next = std::clamp(envelope.loopStep, 0, count - 1);
+        }
+      }
+      if (!ended) {
+        index = next;
+        state += envelope.offsets[static_cast<std::size_t>(index)];
+        remaining = std::max(envelope.frames[static_cast<std::size_t>(index)], 1);
+        if (envelope.offsets[static_cast<std::size_t>(index)] != 0) run.movedAtFrame = f;
+        const int step = state > previous ? 1 : (state < previous ? -1 : 0);
+        if (step != 0) {
+          if (direction != 0 && step != direction) ++run.turns;
+          direction = step;
+          previous = state;
+        }
+      }
+    }
+    sum += state;
+    ++run.spanFrames;
+    if (!ended) --remaining;
+  }
+  run.unitsAtEnd = static_cast<int>(state);
+  run.meanUnits =
+      run.spanFrames > 0 ? static_cast<double>(sum) / static_cast<double>(run.spanFrames) : 0.0;
+  return run;
+}
+
+// WHETHER THE SHAPE IS AN LFO AT ALL, which is a property of the SHAPE and not of a note — so it can
+// ride on the arm event with the vibrato. A probe long enough for a looping shape to come round many
+// times: a wobble turns around at least twice, a one-way movement never does (which is precisely the
+// distinction `0xB4` cannot make).
+bool pitchEnvelopeIsVibrato(const PitchEnvelopeSteps& envelope) {
+  constexpr int kProbeFrames = 4096;  // 68 s of frames: longer than any note these engines play
+  return runPitchEnvelope(envelope, kProbeFrames).turns >= 2;
+}
+
+// THE GLIDES ONE NOTE OWES, in period units and frames.
+//
+// WHY A NOTE CAN OWE SEVERAL, and why they are not all one ramp. The drivers' own law is a
+// STAIRCASE: `period_low += offset`, held for that step's frames (docs/37 §3.2, docs/38 §4.1), and
+// what it produces is a pitch that moves in steps. `0xA4` is a linear ramp IN SEMITONES, which is the
+// same domain pitch lives in, so the two agree exactly where the source's steps are fine — a
+// single-step loop like FF2's `$BEFB` (`+1` every frame) or FF3 env 8 (`-1` every 4 frames) is a
+// constant slope and one glide reproduces it exactly. They do NOT agree when the staircase is coarse:
+// FF2's `$BEC4` (`+0:4 +1:15` end) changes the pitch once, four frames in, and holds it for fifteen —
+// one ramp across the whole note would turn a step into a slow bend. A coarse staircase therefore lands
+// as ONE GLIDE PER STEP — the run of `0xA4`s the piano roll's per-note slide list and the Pitch Wheel
+// lane were built to draw (docs/21 §17.4's siren is the same shape: a run of slides on one held voice).
+//
+// The split is the number of movements, not their size: up to `kMaxGlidesPerNote` steps within the note
+// is a staircase and each step is reproduced exactly; beyond that the note is sampled into that many
+// PIECES instead, because the source's own period-linear slope is slightly COMPRESSIVE in semitones (a
+// fixed period-unit step is 13.8 cents at `$7D` and 6.8 at `$FF`), and one ramp across a long glide would
+// leave the interior short of the source. The chord error of a piecewise-linear fit falls with the square
+// of the segment length, so 32 pieces put the residual well under one source step — while 60+ events per
+// note would be a file rather than a gesture.
+constexpr int kMaxGlidesPerNote = 32;
+struct PitchGlide {
+  int atFrame = 0;  // when the glide starts, counted in frames from the note-on
+  int frames = 1;   // how long it takes
+  int units = 0;    // the CUMULATIVE period-unit offset it lands on
+};
+
+// ONE MOVEMENT: at `frame` the cumulative offset became `units`.
+struct PitchEnvelopeMove {
+  int frame = 0;
+  int units = 0;
+};
+
+// The movements a note's pass actually makes (a step whose offset is 0 changes nothing and is not one).
+std::vector<PitchEnvelopeMove> pitchMoves(const PitchEnvelopeSteps& envelope, int frames) {
+  std::vector<PitchEnvelopeMove> moves;
+  const int count = static_cast<int>(envelope.offsets.size());
+  if (count == 0 || frames <= 0) return moves;
+  int state = 0;
+  int index = 0;
+  int remaining = std::max(envelope.frames[0], 1);
+  for (int f = 0; f < frames; ++f) {
+    if (remaining <= 0) {
+      int next = index + 1;
+      if (next >= count) {
+        if (envelope.loopStep < 0) break;  // the envelope ran out: the last offset stays
+        next = std::clamp(envelope.loopStep, 0, count - 1);
+      }
+      index = next;
+      const int offset = envelope.offsets[static_cast<std::size_t>(index)];
+      remaining = std::max(envelope.frames[static_cast<std::size_t>(index)], 1);
+      if (offset != 0) {
+        state += offset;
+        moves.push_back(PitchEnvelopeMove{f, state});
+      }
+    } else if (f == 0) {
+      // The first step applies at the note-on, whether or not its offset is zero.
+      const int offset = envelope.offsets[0];
+      if (offset != 0) {
+        state += offset;
+        moves.push_back(PitchEnvelopeMove{0, state});
+      }
+    }
+    --remaining;
+  }
+  return moves;
+}
+
+// The cumulative offset the driver is holding DURING frame `frame` of a pass (frames are 0-based: a
+// one-frame run is the state after the first step).
+int pitchUnitsAtFrame(const PitchEnvelopeSteps& envelope, int frame) {
+  return runPitchEnvelope(envelope, frame + 1).unitsAtEnd;
+}
+
+// WHAT A NOTE'S ENVELOPE ASKS FOR, before the note's key — and therefore the semitones — is known. The
+// caller turns it into glides; this half stays in the source's own period units.
+struct PitchStory {
+  bool plausible = false;    // there is a movement to carry at all
+  bool driftingLfo = false;  // the wobble is the vibrato's `0xB4`; this is the CENTRE it moves to
+  int driftUnits = 0;
+  int firstFrame = 0;        // the frame the first offset change lands on
+  int lastFrame = 0;         // and the frame of the last one
+  bool exact = false;        // few enough changes to reproduce ONE GLIDE PER SOURCE STEP
+  std::vector<PitchEnvelopeMove> moves;  // exact mode: the steps themselves
+  std::vector<int> unitsByFrame;         // curve mode: the offset during `firstFrame + i`
+};
+
+PitchStory pitchStoryForNote(const PitchEnvelopeSteps& envelope, int noteFrames) {
+  PitchStory story;
+  if (envelope.empty() || noteFrames <= 0) return story;
+  const PitchEnvelopeRun run = runPitchEnvelope(envelope, noteFrames);
+  if (run.turns >= 2) {
+    // A SHAPE THAT WOBBLES AND DRIFTS IS TWO FACTS, and neither is dropped: the wobble is the
+    // vibrato's `0xB4`, and the slide carries the CENTRE it moves to over the note's whole span. The
+    // threshold is one WHOLE period unit (not a rounding): every two-level NES vibrato sits half a
+    // unit below its written pitch (docs/43 §2.5's trace holds `$7D`/`$7E` for a note written at
+    // `$7E`), and turning that half unit into a slide would put a permanent detune and a visible bend
+    // on every note of a song that has no slide in it at all.
+    if (std::fabs(run.meanUnits) < 1.0) return story;
+    story.plausible = true;
+    story.driftingLfo = true;
+    story.driftUnits = static_cast<int>(std::lround(run.meanUnits));
+    return story;
+  }
+  story.moves = pitchMoves(envelope, noteFrames);
+  if (story.moves.empty()) return story;
+  story.plausible = true;
+  story.firstFrame = story.moves.front().frame;
+  story.lastFrame = std::max(story.firstFrame, run.movedAtFrame);
+  story.exact = story.moves.size() <= static_cast<std::size_t>(kMaxGlidesPerNote);
+  if (story.exact || story.lastFrame <= story.firstFrame) return story;
+  // CURVE MODE: the source moves on more frames than the format should carry events for, so the caller
+  // follows its CURVE rather than its steps. The whole trajectory is materialised here (one entry per
+  // frame, a few hundred at most) because the caller has to evaluate it in SEMITONES — the fit's domain,
+  // and a domain this function cannot know without the note's key.
+  const int span = story.lastFrame - story.firstFrame;
+  story.unitsByFrame.resize(static_cast<std::size_t>(span + 1));
+  for (int i = 0; i <= span; ++i) {
+    story.unitsByFrame[static_cast<std::size_t>(i)] =
+        pitchUnitsAtFrame(envelope, story.firstFrame + i);
+  }
+  return story;
+}
+
+// THE PERIOD-UNIT OFFSET, AS THE SEMITONES `0xA4` CARRIES. The driver adds the offset to the period
+// LOW byte and never writes the high byte (docs/37 §3.2, docs/38 §4.1), so the offset moves the low
+// byte and saturates at `$00`/`$FF` — the source's own "a slide abruptly stops at the nearest
+// boundary". A POSITIVE offset RAISES the period, which LOWERS the pitch, so the semitones come out
+// negative for a positive offset; that sign is the one thing this conversion must not get wrong.
+int pitchSlideSemitones(int key, int units, NesImportTally& tally) {
+  if (units == 0) return 0;
+  const double period = nesPitchPeriodForNote(key);
+  if (period <= 0.0) return 0;
+  const int whole = static_cast<int>(std::lround(period));
+  const int low = whole & 0xFF;
+  const int high = whole - low;
+  const int moved = std::clamp(low + units, 0, 255);
+  if (moved != low + units) ++tally.pitchSlidePeriodClamps;
+  const double target = static_cast<double>(high + moved);
+  if (target <= 0.0) return 0;
+  const int rounded = static_cast<int>(std::lround(12.0 * std::log2(static_cast<double>(whole) / target)));
+  if (rounded < -127 || rounded > 127) ++tally.pitchSlideRangeClamps;
+  return std::clamp(rounded, -127, 127);
+}
+
+// LAND THE GLIDES A NOTE OWES, if the envelope says it owes any. The events are pushed by the caller
+// BEFORE the note they belong to, so the codec's cursor is still on the note's own tick and the piano
+// roll attaches the bends to this note (a slide at a note's own tick belongs to it, not to the note
+// before, whose span ends exactly there). Returns how many landed.
+int landPitchSlides(const PitchEnvelopeSteps& envelope, int noteKey, int spanTicks, double bpm,
+                    std::int32_t noteTick, std::vector<Event>& out, NesImportTally& tally) {
+  if (envelope.empty() || noteKey < 0 || spanTicks <= 0) return 0;
+  const double frameTicks = nesFrameTicks(bpm);
+  if (!(frameTicks > 0.0)) return 0;
+  const int frames =
+      std::max(1, static_cast<int>(std::lround(static_cast<double>(spanTicks) / frameTicks)));
+  const PitchStory story = pitchStoryForNote(envelope, frames);
+  const bool trace = debugEnvSet("AKSEQ_NES_SLIDE_DEBUG");
+  if (trace) {
+    // THE ENVELOPE ITSELF, printed once per note: the offsets and holds the conversion is a function of,
+    // so a doubtful landing can be checked against the ROM's own bytes (nes_ff2.h / nes_ff3.h).
+    std::printf("slide-envelope loop=%d key=%d noteFrames=%d mode=%s:", envelope.loopStep, noteKey,
+                frames, story.driftingLfo ? "lfo-drift" : (story.exact ? "steps" : "curve"));
+    for (std::size_t i = 0; i < envelope.offsets.size(); ++i) {
+      std::printf(" %+d:%d", envelope.offsets[i], envelope.frames[i]);
+    }
+    std::printf("\n");
+  }
+  if (!story.plausible) return 0;
+
+  // THE GLIDES, IN SEMITONES — the domain `0xA4` and pitch both live in. The source's slope is linear in
+  // PERIOD, so a fixed period-unit step is a SHRINKING number of cents as the period grows (13.8 c at
+  // `$7D`, 6.8 at `$FF`); every value below is therefore computed from the source's own cumulative offset
+  // at that frame through the low-byte law, and the curve mode anchors its nodes on the frames where the
+  // source's own semitone value changes. Nothing here is a straight-line fit across a curve.
+  struct Landed {
+    int atFrame = 0;
+    int frames = 1;
+    int semitones = 0;
+  };
+  std::vector<Landed> planned;
+  const auto semisOf = [&](int units) { return pitchSlideSemitones(noteKey, units, tally); };
+  if (story.driftingLfo) {
+    planned.push_back(Landed{0, frames, semisOf(story.driftUnits)});
+  } else if (story.exact) {
+    // A COARSE STAIRCASE IS THE GESTURE, reproduced step for step: each glide is as short as the format
+    // can say (a 1-tick `0xA4`), which is the jump the source itself makes at that frame. A step whose
+    // semitone value repeats the one before it carries no new information and is dropped.
+    for (const PitchEnvelopeMove& move : story.moves) {
+      const int semitones = semisOf(move.units);
+      if (!planned.empty() && planned.back().semitones == semitones) continue;
+      planned.push_back(Landed{move.frame, 1, semitones});
+    }
+  } else {
+    // CURVE MODE: one node where the source's own semitone value changes, each glide spanning the frames
+    // to the next node, so the trajectory between nodes is the format's own interpolation and the nodes
+    // themselves sit exactly on the source's curve.
+    std::vector<Landed> nodes;
+    int previousSemis = semisOf(story.unitsByFrame.front());
+    int previousFrame = story.firstFrame;
+    for (std::size_t i = 1; i < story.unitsByFrame.size(); ++i) {
+      const int semitones = semisOf(story.unitsByFrame[i]);
+      if (semitones == previousSemis) continue;
+      const int at = story.firstFrame + static_cast<int>(i);
+      nodes.push_back(Landed{previousFrame, at - previousFrame, semitones});
+      previousSemis = semitones;
+      previousFrame = at;
+    }
+    if (nodes.size() <= static_cast<std::size_t>(kMaxGlidesPerNote)) {
+      planned = nodes;
+    } else {
+      // A MOVEMENT BIGGER THAN THE CAP keeps every n-th node, ALWAYS INCLUDING THE LAST, so the glide still
+      // lands on the source's endpoint. The intermediate nodes are the source's own values, so this is
+      // decimation of a correct curve rather than a fit to an invented one — and it is counted.
+      const std::size_t stride =
+          (nodes.size() + static_cast<std::size_t>(kMaxGlidesPerNote) - 1) /
+          static_cast<std::size_t>(kMaxGlidesPerNote);
+      int from = story.firstFrame;
+      for (std::size_t i = stride - 1; i < nodes.size(); i += stride) {
+        const int at = nodes[i].atFrame + nodes[i].frames;
+        planned.push_back(Landed{from, std::max(1, at - from), nodes[i].semitones});
+        from = at;
+      }
+      const Landed& last = nodes.back();
+      const int lastAt = last.atFrame + last.frames;
+      if (planned.empty() || planned.back().semitones != last.semitones) {
+        planned.push_back(Landed{from, std::max(1, lastAt - from), last.semitones});
+      }
+      ++tally.pitchSlideDecimated;
+    }
+  }
+
+  int landed = 0;
+  for (const Landed& glide : planned) {
+    if (glide.semitones == 0) continue;
+    const std::int32_t at =
+        noteTick + static_cast<std::int32_t>(std::lround(static_cast<double>(glide.atFrame) * frameTicks));
+    const int rawLength =
+        static_cast<int>(std::lround(static_cast<double>(glide.frames) * frameTicks));
+    if (rawLength > 255) ++tally.pitchSlideLengthClamps;
+    const int length = std::clamp(rawLength, 1, 255);
+    if (trace) {
+      std::printf("slide-trace key=%d span=%d frames=%d atFrame=%d glideFrames=%d semitones=%+d "
+                  "length=%d tick=%d\n",
+                  noteKey, spanTicks, frames, glide.atFrame, glide.frames, glide.semitones, length,
+                  noteTick);
+    }
+    Event event = landedEvent(Category::Control, kPitchSlideMnemonic, 0,
+                              static_cast<std::uint8_t>(glide.semitones & 0xFF), at, 0);
+    event.raw[0] = static_cast<std::uint8_t>(length);
+    event.raw[1] = static_cast<std::uint8_t>(glide.semitones & 0xFF);
+    event.operandBytes = 2;
+    event.operand = glide.semitones;
+    event.signedOperand = glide.semitones;
+    out.push_back(event);
+    ++tally.pitchSlides;
+    ++landed;
+  }
+  return landed;
+}
+
+// =============================================================================================
+// THE FF3 HARDWARE SWEEP, AS THE SLIDE IT IS (`$F8`, docs/38 §2.5)
+// =============================================================================================
+//
+// FF3 is the only one of these three engines that reaches the 2A03's sweep unit: `$F8 eppp nsss` writes
+// `$4001`/`$4005`, and while the sweep is enabled the APU moves the channel's period every `p+1`
+// HALF-frames (the unit is clocked at 120 Hz), by `period >> shift`, in the direction `n` selects. FF1
+// force-disables the sweep on every period write (`LDA #%01111111 / STA $4001`,
+// `scratch/ff1dis/bank_0D.asm:1454-1455`) and uses it only for the world-map error sound effect, and
+// FF2 has no sweep command at all (`$F8-$FB` are its loop begins, docs/37 §2.3) — so this is FF3's.
+//
+// It is a SLIDE and not an LFO for exactly the reason a one-way envelope is: the period never comes
+// back. The sweep's own law is geometric (each update moves a fixed FRACTION of the current period)
+// while `0xA4` is linear in semitones, so the two agree at the endpoints and not in between — the
+// approximation the tally names rather than hides.
+bool landSweepSlide(int sweepByte, int noteKey, int spanTicks, double bpm, std::int32_t noteTick,
+                    std::vector<Event>& out, NesImportTally& tally) {
+  const bool enabled = (sweepByte & 0x80) != 0;
+  // A WRITTEN `$F8` WITH THE ENABLE BIT CLEAR IS A STATE WRITE, NOT A SLIDE, and that is the common
+  // case in the ROM: the unit computes its target even while disabled, so the driver has to keep the
+  // negate bit set to avoid the target-period mute (docs/38 §2.5). Measuring it is the whole point of
+  // this branch being able to say no.
+  if (debugEnvSet("AKSEQ_NES_SLIDE_DEBUG") && sweepByte != 0) {
+    std::printf("sweep-trace byte=$%02X enabled=%d period=%d negate=%d shift=%d key=%d span=%d\n",
+                sweepByte & 0xFF, enabled ? 1 : 0, (sweepByte >> 4) & 0x07, (sweepByte & 0x08) ? 1 : 0,
+                sweepByte & 0x07, noteKey, spanTicks);
+  }
+  if (!enabled || noteKey < 0 || spanTicks <= 0) return false;
+  const int periodCode = (sweepByte >> 4) & 0x07;  // one update every `periodCode + 1` half-frames
+  const bool negate = (sweepByte & 0x08) != 0;     // 0 = the period grows (pitch falls), 1 = it shrinks
+  const int shift = sweepByte & 0x07;
+  const double frameTicks = nesFrameTicks(bpm);
+  if (!(frameTicks > 0.0)) return false;
+  const double frames = static_cast<double>(spanTicks) / frameTicks;
+  const double updates = frames * 2.0 / static_cast<double>(periodCode + 1);
+  const double start = nesPitchPeriodForNote(noteKey);
+  if (start <= 0.0) return false;
+  const double ratio = 1.0 + (negate ? -1.0 : 1.0) * std::pow(2.0, -static_cast<double>(shift));
+  // THE APU'S OWN RAILS, because a sweep that runs past them stops there: the 11-bit period bottoms out
+  // at 8 and tops out at $7FF, and past 54.6 Hz / 12.4 kHz the unit MUTES the channel rather than sliding
+  // on (docs/38 §2.5). A sequence cannot switch a voice off from a slide, so the glide is shortened to
+  // the frame the rail is reached; after it the target holds the rail period. That is the closest a `0xA4`
+  // can come, and it is counted rather than hidden.
+  const double rail = negate ? 8.0 : 2047.0;
+  const double unclamped = start * std::pow(ratio, std::min(updates, 20000.0));
+  double end = unclamped;
+  double glideFrames = frames;
+  if (!(end >= 8.0 && end <= 2047.0)) {  // also catches an infinite growth from a large shift/update count
+    ++tally.sweepRailsHit;
+    end = rail;
+    const double logRatio = std::log(ratio);
+    if (std::fabs(logRatio) > 1e-9) {
+      const double updatesToRail = std::log(rail / start) / logRatio;
+      if (updatesToRail > 0.0) {
+        glideFrames = updatesToRail * static_cast<double>(periodCode + 1) / 2.0;
+      }
+    }
+    if (!(glideFrames < frames)) glideFrames = frames;
+  }
+  const int semitones =
+      std::clamp(static_cast<int>(std::lround(12.0 * std::log2(start / end))), -127, 127);
+  if (debugEnvSet("AKSEQ_NES_SLIDE_DEBUG")) {
+    std::printf("sweep-law byte=$%02X frames=%.1f updates=%.1f ratio=%.4f start=%.1f end=%.1f "
+                "glideFrames=%.1f -> %+d st\n",
+                sweepByte & 0xFF, frames, updates, ratio, start, end, glideFrames, semitones);
+  }
+  if (semitones == 0) return false;
+  // THE LENGTH IS IN TICKS. The sweep runs for as long as the channel sounds AND the rail allows, so the
+  // glide spans that many frames of the note; `0xA4`'s length is one byte, so a note longer than 255 ticks
+  // gets a glide that lands early and holds — counted.
+  const int glideTicks = static_cast<int>(std::lround(glideFrames * frameTicks));
+  if (glideTicks > 255) ++tally.pitchSlideLengthClamps;
+  const int length = std::clamp(glideTicks, 1, 255);
+  Event event = landedEvent(Category::Control, kPitchSlideMnemonic, 0,
+                            static_cast<std::uint8_t>(semitones & 0xFF), noteTick, 0);
+  event.raw[0] = static_cast<std::uint8_t>(length);
+  event.raw[1] = static_cast<std::uint8_t>(semitones & 0xFF);
+  event.operandBytes = 2;
+  event.operand = semitones;
+  event.signedOperand = semitones;
+  out.push_back(event);
+  ++tally.pitchSlides;
+  ++tally.sweepSlides;
+  return true;
 }
 
 // The FF1 length table in force, in frames: `lut_NoteLengths` indexed [tempoTable * 16 + code]
@@ -471,6 +946,10 @@ void landFf2Track(const Ff2Track& source, Track& track, NesHubSong& out) {
   // The most recent `$F6`'s volume envelope: the curve a note-on restarts (`docs/37 §3.1`: the
   // envelope's position resets at every note).
   Ff2VolumeEnvelope volumeEnvelopeNow = source.instrument.volume;
+  // THE MOST RECENT `$F6`'s PITCH ENVELOPE, kept the same way and for the same reason: the driver
+  // restarts its position at every note-on, so the slide a note owes depends on how long THAT note is.
+  // The vibrato shape rides on the arm event (see the `$F6` branch); the slide is landed per note.
+  PitchEnvelopeSteps pitchEnvelopeNow;
   // Where the song's outer cycle returns to, so its `LoopStart` can precede that body.
   const bool hasCycle = source.loopsForever;
   const std::uint16_t cycleBodyOffset = source.loopDest;
@@ -551,6 +1030,11 @@ void landFf2Track(const Ff2Track& source, Track& track, NesHubSong& out) {
         ++tally.volumeChanges;
         nextChange = 1;
       }
+      // THE PITCH SLIDE THIS NOTE OWES, pushed BEFORE the note bytes: the codec's cursor is then still
+      // on the note's own tick, and a slide at a note's own tick belongs to that note (the previous
+      // note's span ends exactly there, so the piano roll gives it to the note that starts).
+      const double ff2Bpm = ff2TempoToBpm(source.tempoOperand > 0 ? source.tempoOperand : 75);
+      landPitchSlides(pitchEnvelopeNow, event.key, span, ff2Bpm, noteTick, track.events, tally);
       track.events.push_back(event);
       ++tally.notes;
       for (; !ff2GatedTriangle && nextChange < curve.size(); ++nextChange) {
@@ -645,8 +1129,16 @@ void landFf2Track(const Ff2Track& source, Track& track, NesHubSong& out) {
       // `0xB4` emission is a plain read.
       if (entry.instrument.pitch.present && !entry.instrument.pitch.steps.empty()) {
         const int tempo = source.tempoOperand > 0 ? source.tempoOperand : 75;
-        event.vibrato = vibratoFromFf2(entry.instrument.pitch, ff2TempoToBpm(tempo));
-        event.hasVibrato = event.vibrato.amplitude > 0 || event.vibrato.loops;
+        pitchEnvelopeNow = pitchStepsFromFf2(entry.instrument.pitch);
+        event.vibrato = vibratoFromPitchSteps(pitchEnvelopeNow, ff2TempoToBpm(tempo));
+        // ONLY A SHAPE THAT TURNS AROUND IS AN LFO. A one-way envelope (`$BEC4`, `$BEF9`, `$BEFB`,
+        // `$BEFD`) armed as `0xB4` free-runs a square where the hardware moved once — the slide it
+        // really is lands per note instead, via `landPitchSlide`.
+        event.hasVibrato = pitchEnvelopeIsVibrato(pitchEnvelopeNow);
+      } else {
+        // `$F6` with `$FFFF`: the channel's pitch envelope is OFF from here on, so no note after it
+        // owes a slide.
+        pitchEnvelopeNow = PitchEnvelopeSteps{};
       }
       track.events.push_back(event);
       // The envelope the notes that follow will restart (docs/37 §3.1). The ADDRESS still travels in
@@ -761,6 +1253,14 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
   // `$81E6` "update channel script"), and our tick conversion already knows what a tick is, so a step is
   // `masterTick(1)` apart. The release run is placed at the note's three-quarter point (docs/38).
   int volumeEnvelope = -1;
+  // THE PITCH ENVELOPE THIS TRACK SELECTED, decoded, with the same per-note restart the volume envelope
+  // has: the driver starts both at every note-on, so the slide a note owes depends on that note's length.
+  PitchEnvelopeSteps pitchEnvelopeNow;
+  // THE HARDWARE SWEEP IN FORCE (`$F8`), as the channel state it is: it stays on until another `$F8`
+  // writes the register again, and every note that follows glides while it is on. FF3 alone reaches the
+  // sweep unit; FF1 force-disables it and FF2 has no command for it (`landSweepSlide` carries the
+  // evidence).
+  int sweepByteNow = 0;
   // THE TEMPO THIS CHANNEL'S STREAM SETS, because the envelope's step interval is a FRAME, and a frame
   // is a tempo-dependent number of ticks: `ff3EnvelopeStepTicks` (nes_ff3.h) derives it. FF3's `$E0` IS
   // the BPM, and the decoder's default is the frame law's own reference tempo.
@@ -901,6 +1401,14 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
         ++tally.volumeChanges;
       }
       event.signedOperand = static_cast<std::int32_t>(opcode >> 4);
+      // THE SLIDE THIS NOTE OWES, from the pitch envelope it selected and/or the sweep in force. Pushed
+      // BEFORE the note bytes, so the codec's cursor is on the note's own tick and the piano roll bends
+      // this note rather than the one before it (whose span ends exactly here). The kick has no pitch and
+      // the noise channel's key is a period code, so neither takes one.
+      if (!kickChannel && !noiseChannel) {
+        landPitchSlides(pitchEnvelopeNow, event.key, span, streamTempo, tick, track.events, tally);
+        landSweepSlide(sweepByteNow, event.key, span, streamTempo, tick, track.events, tally);
+      }
       track.events.push_back(event);
       landedIndexByOffset[entry.offset] = static_cast<std::uint32_t>(track.events.size() - 1);
       if (kickChannel) ++tally.percussionEvents;
@@ -993,32 +1501,27 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
       event.raw[1] = entry.operands[0];
       event.raw[2] = entry.operands[1];
       event.operandBytes = entry.operandBytes;
-      // FF3'S VIBRATO IS THE THIRD OPERAND: `$F5-$F7 vv pp` selects pitch-envelope index `pp` (see
-      // nes_ff3.h's `decodeFf3PitchEnvelopes` for the 36:9EAB table and its two-byte entries). The
-      // selection is the arm event, so the decoded shape rides here — and it is THE hardware vibrato
-      // the trace shows on song 42's first square: index 7 is `18 00 06 FF 06 01 FC`, a 24-frame
-      // delay then a 6/6 square, 5.01 Hz at +/-1 period unit.
+      // FF3'S PITCH ENVELOPE IS THE THIRD OPERAND: `$F5-$F7 vv pp` selects index `pp` (see nes_ff3.h's
+      // `decodeFf3PitchEnvelopes` for the 36:9EAB table and its two-byte entries). The selection is the
+      // arm event, so the decoded shape rides here — and it is THE hardware vibrato the trace shows on
+      // song 42's first square: index 7 is `18 00 06 FF 06 01 FC`, a 24-frame delay then a 6/6 square,
+      // 5.01 Hz at +/-1 period unit.
+      //
+      // THE SAME TABLE IS FF3'S SLIDE TABLE, and the two are told apart by the SHAPE rather than by the
+      // index: an envelope whose offsets average out over its cycle is the LFO armed here (env 7, the
+      // one the hardware trace verifies), and one whose pitch ENDS somewhere else is a `0xA4` glide
+      // landed per note by `landPitchSlides` — env 4's one-frame blip, env 8's one-way fall, the 50/24-
+      // frame lead-in of env 2 and env 9, env 12's stepping figure. Arming those as `0xB4` is what made
+      // a one-way movement wobble where the hardware moved once.
       const int pitchIndex = entry.operands[1];
+      pitchEnvelopeNow = PitchEnvelopeSteps{};
       if (pitchEnvelopes != nullptr && pitchIndex >= 0 &&
           pitchIndex < static_cast<int>(pitchEnvelopes->size())) {
         const Ff3PitchEnvelope& pitch = (*pitchEnvelopes)[static_cast<std::size_t>(pitchIndex)];
         if (pitch.present && !pitch.steps.empty()) {
-          std::vector<int> deltas;
-          std::vector<int> holds;
-          bool moving = false;
-          std::int32_t delayFrames = 0;
-          for (const Ff3PitchEnvelope::Step& step : pitch.steps) {
-            if (!moving && step.offset == 0) {
-              delayFrames += static_cast<std::int32_t>(step.frames);
-              continue;
-            }
-            moving = true;
-            deltas.push_back(static_cast<int>(step.offset));
-            holds.push_back(static_cast<int>(step.frames));
-          }
-          event.vibrato = vibratoFromSteps(delayFrames, deltas, holds, pitch.loopStep >= 0,
-                                           streamTempo);
-          event.hasVibrato = event.vibrato.amplitude > 0 || event.vibrato.loops;
+          pitchEnvelopeNow = pitchStepsFromFf3(pitch);
+          event.vibrato = vibratoFromPitchSteps(pitchEnvelopeNow, streamTempo);
+          event.hasVibrato = pitchEnvelopeIsVibrato(pitchEnvelopeNow);
         }
       }
       track.events.push_back(event);
@@ -1039,9 +1542,13 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
     }
 
     if (opcode == 0xF8) {
+      // HARDWARE SWEEP (`$F8 eppp nsss`, docs/38 §2.5): the raw `$4001` byte, landed as the source fact
+      // it is, and kept as the CHANNEL STATE that decides whether the notes after it glide. FF1 and FF2
+      // never reach the sweep unit for music (see `landSweepSlide`), so this is FF3's alone.
       Event event = landedEvent(Category::Control, "Sweep", opcode, entry.operands[0], tick, 0);
       event.raw[1] = entry.operands[0];
       event.operandBytes = entry.operandBytes;
+      sweepByteNow = entry.operands[0];
       track.events.push_back(event);
       landedIndexByOffset[entry.offset] = landedIndex;
       ++tally.sweptNotes;

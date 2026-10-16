@@ -221,24 +221,43 @@ int main() {
     options.sampleRate = 44100;
     play::Player player(fierce.value, options);
     player.startCueTrace();
+    player.startModTrace();
     std::vector<std::int16_t> pcm(4096 * 2, 0);
     std::vector<play::Player::CueRecord> recs(play::Player::kCueTraceMaxRead);
+    std::vector<play::Player::ModRecord> mods(play::Player::kModTraceCapacity);
     std::uint64_t cursor = 0;
+    std::uint64_t modCursor = 0;
     int mostNegative = 0;
     int mostPositive = 0;
     std::size_t glideCues = 0;
-    for (int block = 0; block < 600; ++block) {  // 600 x 4096 frames = 55 s, past both sites
+    // Every note-on, and every modulation step, in render order: the two together say whether a note SOUNDS
+    // under a pitch offset, which is the user's actual report.
+    struct NoteAt { std::uint64_t frame; int track; };
+    struct ModAt { std::uint64_t frame; int track; bool slide; };
+    std::vector<NoteAt> noteOns;
+    std::vector<ModAt> modSteps;
+    for (int block = 0; block < 1100; ++block) {  // 1100 x 4096 frames = 102 s, past the song's first pass
       player.render(pcm.data(), 4096);
       std::size_t n = 0;
       std::uint64_t skipped = 0;
       while ((n = player.peekCues(cursor, recs.data(), recs.size(), &cursor, &skipped)) > 0) {
         for (std::size_t i = 0; i < n; ++i) {
-          if (!(std::string(play::cueKindName(recs[i].kind)) == "PitchSlide")) continue;
+          const std::string kind = play::cueKindName(recs[i].kind);
+          if (kind == "NoteOn") noteOns.push_back({recs[i].frame, recs[i].track});
+          if (kind != "PitchSlide") continue;
           if (recs[i].track > 1) continue;
           ++glideCues;
           mostNegative = std::min(mostNegative, static_cast<int>(recs[i].a));
           mostPositive = std::max(mostPositive, static_cast<int>(recs[i].a));
         }
+      }
+      std::uint64_t nextMod = modCursor;
+      std::uint64_t modSkipped = 0;
+      while ((n = player.peekModulation(nextMod, mods.data(), mods.size(), &nextMod, &modSkipped)) > 0) {
+        for (std::size_t i = 0; i < n; ++i) {
+          modSteps.push_back({mods[i].frame, mods[i].track, mods[i].pitchSlide});
+        }
+        modCursor = nextMod;
       }
     }
     check(glideCues >= 8, "the player builds a RAMP for the slide, not one jump (" +
@@ -248,6 +267,38 @@ int main() {
                                    std::to_string(mostNegative) + "/16)");
     check(mostPositive == 96, "and the up slide reaches six semitones (got " +
                                   std::to_string(mostPositive) + "/16)");
+
+    // ---- AND THE BEND IS CLEARED BEFORE THE NEXT NOTE SOUNDS --------------------------------------
+    //
+    // The user, on the first version of this fix: "the bends work but you have to reset the pitch when the
+    // next note plays or the next notes will be too low pitched or high pitched depending on the direction
+    // of the slide."
+    //
+    // `applyModulation` bends a voice by `2^(Modulation::pitchSlide/12)`, and that field is written ONLY by
+    // a `CueKind::PitchSlide` cue. Resetting the builder's own variable at a note-on (which the code did)
+    // therefore reset nothing audible: the render kept the ramp's final offset, so after The Fierce Battle's
+    // down slide 56 note-ons of track 0 and 111 of track 1 sounded flat, and after the up slide they sounded
+    // sharp -- measured with `scratch/lead/ff6_slide_cues.cpp` against the pre-fix player. The reset is now
+    // an emitted cue, so the offset in force at the first modulation step of every note after a slide is 0.
+    //
+    // THE MEASUREMENT IS THE RENDER'S OWN STATE, not the cue order: for every note-on, the first modulation
+    // step at or after its frame must not report the slide in force. (The step is 64 frames, so this is the
+    // state the voice is actually bent to.)
+    std::size_t bentNotes = 0;
+    std::size_t auditedNotes = 0;
+    for (const NoteAt& note : noteOns) {
+      if (note.track > 1) continue;
+      ++auditedNotes;
+      for (const ModAt& step : modSteps) {
+        if (step.track != note.track || step.frame < note.frame) continue;
+        if (step.slide) ++bentNotes;
+        break;
+      }
+    }
+    check(auditedNotes > 100, "the audit saw the melody channels' notes (" +
+                                  std::to_string(auditedNotes) + ")");
+    check(bentNotes == 0, "no note sounds under a slide offset left over from the previous slide (" +
+                              std::to_string(bentNotes) + " bent note-on(s))");
   }
 
   if (g_failures == 0) std::printf("ff6_loop_break: PASS\n");

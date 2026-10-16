@@ -573,12 +573,17 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
     std::size_t index = 0;
     while (index < track.events.size()) {
       if (eventOwnsTime(track.events[index])) {
-        if (index > 0 && !gapIsWritable(track.events[index].tick - track.events[index - 1].tick)) {
-          // A note/tie/rest cannot share a tick with what precedes it, so this gap is widened - the one
-          // case where the track does get longer, and it is counted.
-          track.events[index].tick = nextWritableTick(track.events[index].tick,
-                                                      track.events[index - 1].tick);
-        }
+        // AN UNWRITABLE GAP BEFORE A NOTE IS THE FILLER'S JOB, NOT A REASON TO MOVE THE NOTE.
+        //
+        // This used to move the time-owner's tick forward to the next writable one ("the one case where
+        // the track does get longer, and it is counted"), and that move is one of the ways the exported
+        // song ended up in a different time than the model: measured on FF3 song 42, the model's first
+        // note sits at tick 12 and the export read it back at 13 after the widening.
+        //
+        // `insertTimingFiller` covers a 1-, 2- or 5-tick gap EXACTLY with `0xA2 NextNoteLength` followed
+        // by a note-like byte, and `scratch/nes/a2_probe.cpp` decodes the bytes back to prove the clock
+        // advances the full 2 ticks with the note staying on its own tick. The re-grid's remaining job is
+        // the CONTROL runs, which pass 2 still resamples inside their own window.
         ++index;
         continue;
       }
