@@ -305,6 +305,10 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // beside the octave register rather than read once. -1 means no program has been sent yet, and a note
     // before any program is left where the source put it.
     int currentProgram = -1;
+    // THE SLIDE OFFSET THE `0xA4` DELTAS HAVE ACCUMULATED TO, cleared at every note-on. The hub lands
+    // ABSOLUTE offsets; the file and the driver are cumulative (docs/21 §17.1), so each emission is the
+    // difference — and a note-on restarts it, because a note-on clears the driver's offset.
+    int slideSemitonesInForce = 0;
     // THE LAST LEVEL THIS TRACK WAS TOLD, so a repeat can be skipped. The driver's own files set a track's volume
     // ONCE and bend expression a handful of times; this import emitted up to 150 control events on the busiest
     // track (docs/11 44.8), which the user's question names exactly: *"is it the excessive volume commands that is
@@ -514,6 +518,10 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           }
         }
         emitSpan(track.events, tick, span, pitchClass, key, false, tally);
+        // A NOTE RESTARTS THE SLIDE ACCUMULATOR. `0xA4`'s operand is a DELTA (see the PitchSlide case),
+        // and the driver's pitch offset is cleared at a note-on, so the first slide on a new note is
+        // measured from the note's own pitch.
+        slideSemitonesInForce = 0;
         tick += span;
         continue;
       }
@@ -541,23 +549,33 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       }
 
       if (mnemonic == kPitchSlideMnemonic) {
-        // A NES SLIDE IS ONE `0xA4`. The hub has already done the musical work: the source's period-unit
-        // step became signed semitones at the note's own period, and a COARSE staircase became a RUN of
-        // these events, one per source step (`nes_hub.cpp`'s `pitchSlidesForNote` carries the reasoning
-        // and the numbers). So this is a straight copy of the two operands the player glides on, the
-        // piano roll bends with and the Pitch Wheel lane draws.
+        // A NES SLIDE, AS THE DELTA `0xA4` ACTUALLY CARRIES.
         //
-        // The length is `raw[0]` with 0 meaning 256 (the format's own convention, which the player
-        // reads); the hub clamps to 1..255, so the 256 branch is only reachable from a hand-written
-        // event. `std::max` keeps the cursor monotonic for a caller that landed the slide INSIDE a
-        // sounding note rather than at its head.
+        // The hub does the musical work: the source's period-unit step becomes signed semitones at the
+        // note's own period, and a COARSE staircase becomes a RUN of these events, one per source step
+        // (`nes_hub.cpp`'s `pitchSlidesForNote`). What it lands is an ABSOLUTE offset from the note's own
+        // key — the model's vocabulary, and what the piano roll draws.
+        //
+        // THE FILE'S OPERAND IS A DELTA, AND THAT IS MEASURED RATHER THAN ASSUMED. docs/21 §17.1 traces
+        // the FF7 driver's own siren (`318`, operands `+7 +5 -4 ...`) and the pitch register lands at
+        // +7.00, then +12.00, then +8.00 semitones: each slide ADDS to the offset already in force, and a
+        // note-on clears it. So an absolute sequence written straight out walks the pitch away from the
+        // note — which is the user's *"the notes after the bends in battle 2 in FF3 are an octave
+        // lower"*: FF3's `$F8` sweeps reach -24 semitones, and the driver kept every one of them.
+        //
+        // Converting here keeps the two consumers in step: the app plays this same sequence through the
+        // player, which accumulates as the driver does, so its audio is unchanged (delta + accumulate is
+        // the absolute target the hub asked for), and the exported PSF now matches it.
         const int length = event.raw[0] == 0 ? 256 : static_cast<int>(event.raw[0]);
-        const int semitones = static_cast<int>(static_cast<std::int8_t>(event.raw[1]));
+        const int absolute = static_cast<int>(static_cast<std::int8_t>(event.raw[1]));
+        const int delta = absolute - slideSemitonesInForce;
         const std::int32_t at = std::max(tick, event.tick);
-        Event slide = controlEvent(kOpPitchSlide, kPitchSlideMnemonic, at, semitones, 2,
+        if (delta == 0) continue;  // the glide is already where it should be
+        slideSemitonesInForce = absolute;
+        Event slide = controlEvent(kOpPitchSlide, kPitchSlideMnemonic, at, delta, 2,
                                    static_cast<std::uint8_t>(length & 0xFF),
-                                   static_cast<std::uint8_t>(semitones & 0xFF));
-        slide.signedOperand = semitones;
+                                   static_cast<std::uint8_t>(delta & 0xFF));
+        slide.signedOperand = delta;
         track.events.push_back(slide);
         ++tally.pitchSlides;
         continue;

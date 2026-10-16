@@ -679,6 +679,14 @@ add_executable(nes_slide_diag nes_slide_diag.cpp)
 target_link_libraries(nes_slide_diag PRIVATE akseq_core)
 target_compile_options(nes_slide_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 
+# `0xA4` IS A DELTA. docs/21 17.1 measures the driver accumulating its operand (the `318` siren's
+# `+7 +5 -4` lands on +7.00, +12.00, +8.00 semitones) and a note-on clearing it, so the player must
+# accumulate and the NES codec must emit differences. Fixture-free: both streams are built in the test.
+add_executable(pitch_slide_semantics pitch_slide_semantics.cpp)
+target_link_libraries(pitch_slide_semantics PRIVATE akseq_core)
+target_compile_options(pitch_slide_semantics PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME pitch_slide_semantics COMMAND pitch_slide_semantics)
+
 # The iNES reader: which Final Fantasy a ROM is, and one song decoded out of it.
 add_executable(nes_rom nes_rom.cpp)
 target_link_libraries(nes_rom PRIVATE akseq_core)

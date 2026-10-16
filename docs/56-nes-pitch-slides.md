@@ -288,15 +288,50 @@ unnecessary — and it is a second way the export's time differed from the model
 with `scratch/nes/a2_probe.cpp`: a 2-tick gap before a note is written as `A2 02` + `91` and the note is
 read back **at its own tick** (12, not 13).
 
-**A third fix was attempted and REVERTED, and the reason is worth keeping.** The per-frame volume macro
-steps that land *inside* a note are still clamped forward to the note's end by pass 1 (they are "behind
-the cursor" because a note event owns its whole written span). The repair is to let the note be carried
-by TIE bytes while the controls land on their own ticks — the division of labour the codec's own comment
-names. That was implemented (`insertTimingFiller` tracking the sounding voice, shrinking a note's written
-span and filling in-note gaps with ties) and it did drive pass 1 to **0 moved** — but it made the tracks
-**longer**: FF3 song 42 went from 6156 ticks to **10764**, because each inserted tie added its time on top
-of the note's span instead of replacing it. A worse defect than the one it fixed, so it was reverted
-whole; the widening removal above is the part of that work that measured clean and stayed.
+**Fix 3 (encoder, `akao_encode.cpp`): the note is carried by TIES under its own curve — and the first
+attempt at this double-counted, which is why the probe exists.**
+
+A per-frame volume macro step that lands *inside* a note was still clamped forward to the note's end by
+pass 1, because a note event owns its whole written span and the step is "behind the cursor". The repair
+has three parts, and the **first** of them is the one the first attempt missed:
+
+* **a note's span lives in its OPCODE'S LENGTH CODE**, not in `deltaTime`. The writer emits the byte; the
+  decoder reads the delta from the byte's table entry. So ending a note early means *rewriting its
+  length code* — my first attempt set `deltaTime`/`duration`, which the writer ignores, and the note's
+  byte still carried its full span while the added ties carried the span a second time: FF3 song 42 went
+  from 6156 ticks to **10764**. This is why `scratch/nes/a2_probe.cpp` exists.
+* **the ticks the note gives up are TIES**, never rests (a rest is note-like and would silence the
+  voice). `pushFiller` covers them, in either family, using `0xA2 NextNoteLength` for the 1-, 2- and
+  5-tick spans the delta table cannot sum.
+* **a control closer than three ticks to its note's start is moved to the first placeable tick** and
+  counted: the note's byte must hold a table entry and 3 is the smallest, so a step 1 or 2 ticks in has
+  nowhere to land. Reaching this in the filler is what made two FF3 tracks fall back to "no timing bytes"
+  (a `WARNING` in the export) before the re-grid learned to coarsen it.
+
+Two more re-grid corrections came out of the same measurements, both about *not* moving what the model
+placed:
+
+* the resample's window now ends at the note a run lives in — but **only for the part of the run that
+  lives in it**. Bounding the whole run pulled FF3 song 42 track 1's closing `LoopUntil`, `VibratoOff`
+  and `LegatoOff` from tick 6156 back to 6096-6104 and shortened the track by 44 ticks.
+* the resample's **last event keeps its own tick**, which the pass's own comment always claimed and the
+  code did not do (it laid every event at `runStart + i*chosen`, so a window that was not exactly filled
+  left its tail short).
+
+Measured after all of it (`scratch/nes/export_check.cpp`, which runs the exporter's own three calls —
+`decodeNesRomSong` → `layoutImageLessSequence` → `encode` → `decode` — without the GUI):
+
+| song | note-ons moved | tracks whose end differs | re-grid pass 1 | A9 worst move |
+|---|---|---|---|---|
+| FF3 song 42 "Battle 2" (1024 notes) | **0** (worst 0 ticks) | **0 of 5** | **0 moved** | 68 ticks (inside its note) |
+| FF3 song 9 "Good Ol' Fellows" (205 notes) | **0** | 0 of 5 | 0 | 32 |
+| FF3 song 51 "This is the Last Battle -2-" (24) | **0** | 0 of 5 | 0 | 3 |
+| FF1 song 0 "Prelude" (384 notes) | **0** | 0 of 3 | 0 | **1** |
+| FF2 song 20 "Sound Effect 4" (2 notes) | **0** | 0 of 3 | 0 | 141 |
+
+Before this round, the same measurement was **138 and 256 events out of tick order**, tracks ending at
+6259/6198 against the model's 6156, notes 22 ticks late and drifting to 103, and 848 in-note events
+pushed to their note's end.
 
 ### 7.2 The probe, and why it exists
 
@@ -339,16 +374,73 @@ note *keys* match the model event for event (75 76 72 69 68 69 72 76 … against
 | the kick is dry | 4 `C2 ReverbOn` for 5 tracks, and the diagnostic says the percussion track is left dry |
 
 **Still open, and named rather than implied:**
-1. **The per-frame volume macro is still clamped to its note's end.** Pass 1 moves 1907 events on FF3
-   song 42 (188 by more than 0.5 s, worst 188 ticks) because a macro step inside a note is behind the
-   cursor; the fix is the tie-carried note described in §7.1, which needs the double-counting bug found
-   and fixed first (the probe and the 0-moved measurement are already in place to check it). The song's
-   *structure* is now exact, so this is a degradation of the volume curve inside each note, not a sync
-   fault.
-2. **Pass 2 still coarsens in-note control runs** where the gaps are unwritable: the AKAO delta table's
+1. **Pass 2 still coarsens in-note control runs** where the gaps are unwritable: the AKAO delta table's
    smallest wait is 3 ticks and a NES frame is 2 master ticks, so a per-frame macro cannot be written at
-   its own rate. The alternative — the model landing on a 3-tick grid from the start — would change every
-   NES import's tick base, the frame law and the PPQN, and is a product decision rather than a bug fix.
-3. **`nextWritableTick` is now unused** in `akao_encode.cpp` (its only caller was the widening removed
+   its own rate. Every step keeps its own event and stays inside its note; where the gaps cannot be
+   written it is respaced within that note (FF3 song 42: 1372 of 2307 `A9` events moved, worst 68 ticks —
+   all inside their notes). The alternative — the model landing on a 3-tick grid from the start — would
+   change every NES import's tick base, the frame law and the PPQN, and is a product decision rather than
+   a bug fix.
+2. **`nextWritableTick` is now unused** in `akao_encode.cpp` (its only caller was the widening removed
    above). It compiles `/W4`-clean; it is left in place as the documented repair for a case the filler
    now owns.
+
+---
+
+## 8. `0xA4`'s operand is a DELTA — the user's "bends don't reset the pitch"
+
+The user's report, after the export work landed: *"remember to reset the pitch when the bends are done
+please, the notes after the bends in battle 2 in FF3 are an octave lower because the bends don't reset the
+pitch when the new notes play."*
+
+**The measurement that settles it was already in the dossier, and three consumers were ignoring it.**
+docs/21 §17.1 traces the FF7 driver's own siren in `318 You Can Hear the Cry of the Planet` — one note
+carrying `0xA4` operands `+7 +5 −4 −3 +2 −7` — and the pitch register's endpoints are:
+
+| step | register | ratio | semitones | the sequence's operand |
+|---|---|---|---|---|
+| start | 992 | 1.000 | 0.00 | — |
+| slide 1 end | 1486 | 1.498 | **+7.00** | `+7` |
+| slide 2 end | 1983 | 1.999 | **+12.00** | `+5` cumulative |
+| slide 3 end | 1575 | 1.588 | **+8.00** | `−4` cumulative |
+
+So the driver **ADDS** each operand to the offset already in force, and a note-on clears it. This round's
+NES slides are absolute offsets from the note's key (the model's vocabulary, and what the piano roll
+draws), and FF3's `$F8` sweeps reach **−24 semitones** — with an absolute sequence written straight out,
+the driver accumulated every one of them and never gave any back, which is heard as "the notes after the
+bends are an octave lower".
+
+The fix is in the three places that read the operand, so that all of them agree with the measurement:
+
+| consumer | was | now |
+|---|---|---|
+| `nes_to_akao.cpp` (codec) | copied the hub's absolute offset into `raw[1]` | emits the **difference** from the offset in force, and restarts the accumulator at every note |
+| `player.cpp` (`0xA4`) | `target = operand` (absolute) | `target = current + operand`; the note-on reset (which this round's sibling work added) clears it |
+| `view/piano_roll.cpp` (note bends) | drew the operand as the note's target row | accumulates per track, cleared at a note and at a rest |
+| `edit/effect_lanes.cpp` (Pitch Wheel) | same absolute reading | accumulates, and a note adds a point back to 0 |
+
+`0xC0 Transpose` is the **absolute** member of the pair and is unchanged (it "jumps TO" an offset rather
+than gliding by one), and `$D6` — FF5's own opcode in the model — is left as its importer wrote it, since
+its driver's convention is not the one measured here.
+
+**The app's audio for the NES slides is unchanged by construction**: the codec now emits a delta and the
+player accumulates it, which is the same absolute target the hub asked for. Measured with
+`scratch/nes/pitch_after_bend.cpp`, which plays FF3 song 42 through the Player twice — once as imported,
+once with every `0xA4` removed — and compares the SPU pitch register at each note-on
+(`CueRecord::pitch`): **869 note-ons, 0 differing by more than 40 cents, worst 0 cents.** What changed is
+the *exported file*, which now means what the driver does.
+
+`tests/pitch_slide_semantics.cpp` pins both halves: the player's ramps must end on **+112, +192, +128**
+sixteenths of a semitone for docs/21's three operands (a wobble around the note and not the measured
+staircase would fail), the note after them must cue back to **0**, and the codec must emit `−3, −2, −4`
+for hub offsets of `−3, −5, −4`.
+
+### 8.1 Legato for FF1/2/3 — already in force, now pinned
+
+The user: *"we also have to remember to treat FF1, FF2, and FF3 with Legato mode enabled because the notes
+are cutting just a little short, which is fine for SNES and PSX music... but NES music doesn't do that."*
+The codec has done this since the legato round: `NesTargetOptions::legatoMode` defaults to the running
+driver's own answer (FF7 has `0xD0`), and every non-empty track opens with `LegatoOn` — one missed track
+would be that track's notes two ticks short. Verified per track on the real exports
+(`nes_export_check` prints `LegatoOn model 1 file 1` for every non-empty track of all three games) and
+pinned in `tests/nes_to_akao.cpp` for FF1 (and already for FF3), so the switch cannot be lost silently.

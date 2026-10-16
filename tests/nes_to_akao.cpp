@@ -129,6 +129,25 @@ void ff1Tests() {
     checkEq(tempo->raw[0], 32250 & 0xFF, "and the operand bytes are little-endian");
     checkEq(tempo->raw[1], (32250 >> 8) & 0xFF, "with the high byte second");
   }
+  // LEGATO ON EVERY NON-EMPTY TRACK, NOT JUST THE FIRST. The user's instruction: *"we also have to
+  // remember to treat FF1, FF2, and FF3 with Legato mode enabled because the notes are cutting just a
+  // little short, which is fine for SNES and PSX music... but NES music doesn't do that."* AKAO's note
+  // byte sounds for `delta - 2` unless the mode says otherwise, and a NES note sounds its whole written
+  // span (the driver re-writes the channel's registers), so every track needs the switch — one missed
+  // track is that track's notes two ticks short. Measured on the real ROMs' exports: all five FF3 tracks
+  // of song 42, both FF1 Prelude tracks and FF2's each carry `D0` in the model AND in the file.
+  {
+    int nonEmpty = 0;
+    int legatoTracks = 0;
+    for (const auto& track : converted.sequence.tracks) {
+      if (track.events.empty()) continue;
+      ++nonEmpty;
+      if (track.events.front().opcode == 0xD0) ++legatoTracks;
+    }
+    checkEq(legatoTracks, nonEmpty, "every non-empty FF1 track opens with LegatoOn (0xD0)");
+    checkEq(converted.tally.legatoTracks, nonEmpty, "and the tally counts one per non-empty track");
+  }
+
   // The loop opens before its body, so it comes next; then the octave-and-note pair. FF1's base key
   // is C3 (48), so pitch class 5 in octave 0 is key 53.
   checkOpcode(converted, 0, 2, 0xC8, "sq1 loop start");

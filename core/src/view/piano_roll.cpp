@@ -104,16 +104,32 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     // FF5 hold is literally written as `note, $D6 pitch slide, tie, $D6, tie, ...` (The Silent Beyond's
     // strings, track 4), so a tie that arrives after a control event still belongs to the last note.
     std::size_t lastNote = static_cast<std::size_t>(-1);
+    // THE SLIDE OFFSET `0xA4`'s DELTAS HAVE ACCUMULATED TO, cleared at every note — the driver clears it
+    // at a note-on, so the first slide on a note is measured from the note's own pitch.
+    int slideOffset = 0;
     for (std::size_t i = 0; i < events.size(); ++i) {
       const Event& e = events[i];
       if (e.opcode == 0xA4 || e.opcode == 0xD6) {
         // 0xA4 PitchSlide (FF7) and $D6 (its FF5 source) both carry (length, signed semitones). Recorded
         // and attached after the walk — see `PendingSlide`.
+        //
+        // `0xA4`'s SEMITONES ARE A DELTA, measured rather than assumed: docs/21 §17.1 traces the driver's
+        // own siren (`318`: operands `+7 +5 -4`) and the pitch register lands at +7.00, +12.00 and +8.00
+        // semitones, so each slide adds to the offset in force and a note-on clears it. Drawing the
+        // operand as the note's target bent every slide after the first one to the wrong row — the siren
+        // was drawn as a wobble around the note instead of the staircase the hardware plays. `$D6` is a
+        // different driver's opcode and is left as its importer wrote it.
         PendingSlide slide;
         slide.track = t;
         slide.tick = static_cast<std::uint32_t>(std::max(e.tick, 0));
         slide.length = e.raw[0] == 0 ? 256u : static_cast<std::uint32_t>(e.raw[0]);
-        slide.semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        const int operand = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        if (e.opcode == 0xA4) {
+          slideOffset += operand;
+          slide.semitones = slideOffset;
+        } else {
+          slide.semitones = operand;
+        }
         slides.push_back(slide);
         continue;
       }
@@ -133,9 +149,11 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       }
       if (e.category == Category::Rest) {
         lastNote = static_cast<std::size_t>(-1);
+        slideOffset = 0;  // a rest ends the voice, and the driver clears its offset at the next note
         continue;
       }
       if (e.category != Category::Note || e.key < 0) continue;
+      slideOffset = 0;
       // THE SPAN THE FILE WRITES, not the driver's cut. `Event::duration` has the driver's two-tick note-off
       // cut already applied, so drawing it put a notch between every pair of notes — the user's "notes stopping
       // short before the next note starts", and 889 of Barret's Theme's 1193 notes were affected. docs/10 §10.5:

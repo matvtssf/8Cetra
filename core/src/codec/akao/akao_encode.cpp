@@ -535,19 +535,56 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
 
   {
     std::int32_t cursor = 0;
+    // THE VOICE A NOTE LEAVES SOUNDING, so an event INSIDE that note's span is not "behind the cursor":
+    // it is inside a note, and `insertTimingFiller` carries it there by rewriting the note's length code
+    // and filling the ticks with ties. Clamping it here is what collapsed every per-frame volume macro
+    // onto its note's end (1907 events on FF3 song 42, 188 of them by more than half a second).
+    std::int32_t soundingUntil = 0;
     for (Event& event : track.events) {
       if (event.tick < cursor) {
-        // COUNTED SEPARATELY FROM PASS 2. `movedMaterially` is reported per track and both passes can
-        // set it, so without this split there is no way to tell which one owns a large shift - and
-        // assuming (wrongly) that the resample owned it cost a round.
-        report->pass1Moved += 1;
-        const std::int32_t push = cursor - event.tick;
-        report->pass1Worst = std::max(report->pass1Worst, push);
-        if (push > 63) report->pass1Materially += 1;
-        event.tick = cursor;
+        if (soundingUntil > event.tick) {
+          // INSIDE THE SOUNDING NOTE: leave it where the model put it.
+        } else {
+          // COUNTED SEPARATELY FROM PASS 2. `movedMaterially` is reported per track and both passes can
+          // set it, so without this split there is no way to tell which one owns a large shift - and
+          // assuming (wrongly) that the resample owned it cost a round.
+          report->pass1Moved += 1;
+          const std::int32_t push = cursor - event.tick;
+          report->pass1Worst = std::max(report->pass1Worst, push);
+          if (push > 63) report->pass1Materially += 1;
+          event.tick = cursor;
+        }
       }
       const std::int32_t span = eventOwnsTime(event) ? std::max(spanOfOwnTime(event), 1) : 0;
       cursor = event.tick + span;
+      if (event.category == Category::Rest) {
+        soundingUntil = 0;
+      } else if (span > 0) {
+        soundingUntil = std::max(soundingUntil, event.tick + span);
+      }
+    }
+  }
+
+  // THE SOUNDING SPAN AT EACH EVENT, for pass 2. An in-note control run belongs to the note it lives in:
+  // the resample must keep it inside that note, and a control closer than three ticks to the note's start
+  // cannot be written at all (a note byte must hold a delta-table entry and 3 is the smallest).
+  std::vector<std::int32_t> soundingUntilByIndex(track.events.size(), 0);
+  std::vector<std::int32_t> soundingStartByIndex(track.events.size(), 0);
+  {
+    std::int32_t sounding = 0;
+    std::int32_t voiceStart = 0;
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      soundingUntilByIndex[i] = sounding;
+      soundingStartByIndex[i] = voiceStart;
+      if (!eventOwnsTime(track.events[i])) continue;
+      const std::int32_t span = std::max(spanOfOwnTime(track.events[i]), 1);
+      if (track.events[i].category == Category::Rest) {
+        sounding = 0;
+        voiceStart = 0;
+      } else {
+        if (sounding <= track.events[i].tick) voiceStart = track.events[i].tick;
+        sounding = std::max(sounding, track.events[i].tick + span);
+      }
     }
   }
 
@@ -608,25 +645,69 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
         needsResample = true;
       }
 
+      // A CONTROL LESS THAN THREE TICKS AFTER ITS NOTE'S START CANNOT BE PLACED AT ALL. The note's own
+      // byte must end at the control (its span IS its length code), and the smallest entry the table can
+      // write is 3 — so a step 1 or 2 ticks into the note has nowhere to go. It is moved to the earliest
+      // tick the format can reach and counted, exactly as the resample below counts its own coarsening.
+      const std::int32_t voiceStart =
+          index < soundingStartByIndex.size() ? soundingStartByIndex[index] : 0;
+      if (index < soundingUntilByIndex.size() && soundingUntilByIndex[index] > track.events[index].tick) {
+        for (std::size_t i = index; i < runEnd; ++i) {
+          if (track.events[i].tick - voiceStart >= 3) continue;
+          const std::int32_t at = voiceStart + 3;
+          ++report->moved;
+          ++report->pass2Moved;
+          const std::int32_t shift = std::abs(track.events[i].tick - at);
+          report->pass2Worst = std::max(report->pass2Worst, shift);
+          report->worstShift = std::max(report->worstShift, shift);
+          if (shift > 63) report->pass2Materially += 1;
+          track.events[i].tick = at;
+        }
+      }
+
       const std::int32_t runStart = track.events[index].tick;
-      const std::int32_t bound =
+      // THE WINDOW ENDS AT THE NOTE THE RUN LIVES IN — BUT ONLY FOR THE PART THAT LIVES IN IT.
+      //
+      // A control run inside a sounding note belongs to that note: letting it spread to the next
+      // time-owner would drag a decay past the note's own end (measured on FF3 song 42 as `A9` volume
+      // events displaced by up to 188 ticks). But a run that STARTS inside a note and CONTINUES past it
+      // — the fade tail followed by a track's `LoopUntil` and its mode controls — must not be compressed
+      // into the note either: bounding the whole run by the note pulled those closing controls 44+ ticks
+      // early and shortened track 1's export. So only the in-note prefix is resampled within the note,
+      // and the rest is walked again as a run of its own, with its own ticks.
+      const std::int32_t soundingEnd =
+          index < soundingUntilByIndex.size() ? soundingUntilByIndex[index] : 0;
+      const std::int32_t windowEnd =
           runEnd < track.events.size() ? track.events[runEnd].tick : track.events.back().tick;
+      const bool insideNote = soundingEnd > runStart;
+      std::size_t resampleEnd = runEnd;
+      if (insideNote) {
+        while (resampleEnd > index && track.events[resampleEnd - 1].tick > soundingEnd) --resampleEnd;
+      }
+      const bool noteBounded = insideNote && resampleEnd > index;
+      const std::int32_t bound = noteBounded ? std::min(soundingEnd, windowEnd) : windowEnd;
       const std::int32_t available = std::max(bound - runStart, 0);
-      const std::int32_t count = static_cast<std::int32_t>(runEnd - index);
+      const std::int32_t count = static_cast<std::int32_t>(resampleEnd - index);
 
       if (needsResample && count > 1 && available > 0) {
-        // The largest writable delta every step can take and still fit inside the window. 3 is the
-        // smallest the table can write, so a window too short for 3-tick steps is left to the final pass.
+        // THE LAST EVENT OF THE WINDOW KEEPS ITS OWN TICK, which is what this pass always claimed and did
+        // not do. Laying every event at `runStart + i*chosen` left the tail short whenever the window was
+        // not exactly filled: on FF3 song 42 the closing `LoopUntil`, `VibratoOff` and `LegatoOff` at
+        // tick 6156 landed at 6096-6104 and the track ended 44 ticks early. The spacing is therefore
+        // computed over the events BEFORE the last one, and the last one stays where the model put it.
+        const std::int32_t lastTick = track.events[resampleEnd - 1].tick;
+        const std::int32_t span = std::max(lastTick - runStart, 0);
+        const std::int32_t steps = count - 1;
         std::int32_t chosen = 0;
         for (const std::int32_t delta : {192, 96, 48, 32, 24, 16, 12, 8, 6, 4, 3}) {
-          if (static_cast<std::int64_t>(delta) * (count - 1) <= available) {
+          if (static_cast<std::int64_t>(delta) * steps <= span) {
             chosen = delta;
             break;
           }
         }
         if (chosen >= 3) {
           std::int32_t at = runStart;
-          for (std::size_t i = index; i < runEnd; ++i) {
+          for (std::size_t i = index; i + 1 < resampleEnd; ++i) {
             if (track.events[i].tick != at) {
               ++report->moved;
               report->worstShift = std::max(report->worstShift, track.events[i].tick - at);
@@ -642,7 +723,7 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
           ++report->coarsenedRuns;
         }
       }
-      index = runEnd;
+      index = resampleEnd > index ? resampleEnd : runEnd;
     }
   }
 
@@ -674,6 +755,54 @@ Event timingRest(std::uint8_t opcode, std::int32_t tick, std::int32_t delta) {
   return rest;
 }
 
+// FILLER BYTES OF ONE FAMILY, COVERING EXACTLY `ticks`, appended to `laid` from `at`.
+//
+// `family` is 0x8F for a REST and 0x84 for a TIE — the two families that advance the clock without
+// keying a note. The delta table's smallest entry is 3, so a span of 1, 2 or 5 ticks has no sum; those
+// are covered by `0xA2 NextNoteLength`, whose operand becomes the delta of the NEXT note-like byte — and
+// both a rest and a tie are note-like, so the same trick covers either family.
+//
+// Returns the ticks covered, which equals `ticks` on success.
+std::int32_t pushFiller(std::vector<Event>& laid, std::int32_t at, std::int32_t ticks, int family,
+                        bool isRest) {
+  std::int32_t covered = 0;
+  for (const DurationByte& byte : durationBytesFor(ticks, family)) {
+    Event filler;
+    filler.opcode = byte.opcode;
+    filler.category = isRest ? Category::Rest : Category::Tie;
+    filler.mnemonic = isRest ? "Rest" : "Tie";
+    filler.tick = at + covered;
+    filler.deltaTime = byte.ticks;
+    filler.duration = byte.ticks;
+    laid.push_back(filler);
+    covered += byte.ticks;
+  }
+  const std::int32_t remaining = ticks - covered;
+  if (remaining >= 1 && remaining <= 255) {
+    Event length;
+    length.opcode = 0xA2;  // NextNoteLength
+    length.category = Category::Control;
+    length.mnemonic = "NextNoteLength";
+    length.tick = at + covered;
+    length.operand = remaining;
+    length.operandBytes = 1;
+    length.raw[0] = static_cast<std::uint8_t>(remaining);
+    laid.push_back(length);
+    // The one-time delta is consumed by the next note-like byte, so this byte's own table entry is
+    // irrelevant; delta 3 is the smallest the table can write and the operand overrides it.
+    Event filler;
+    filler.opcode = static_cast<std::uint8_t>(family + 2);
+    filler.category = isRest ? Category::Rest : Category::Tie;
+    filler.mnemonic = isRest ? "Rest" : "Tie";
+    filler.tick = at + covered;
+    filler.deltaTime = remaining;
+    filler.duration = remaining;
+    laid.push_back(filler);
+    covered = ticks;
+  }
+  return covered;
+}
+
 // Give the track the timing bytes its model ticks require, and report the old -> new EVENT INDEX
 // map so the loop bookkeeping (which is index-valued in an image-less model) can follow the inserts.
 //
@@ -688,22 +817,88 @@ bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
   newIndex.assign(track.events.size(), 0);
 
   std::int32_t cursor = 0;
+  // THE VOICE A NOTE LEAVES SOUNDING, AND THE EVENT THAT OWNS TIME.
+  //
+  // An event can land INSIDE a note's span, and for an imported NES song that is the ordinary case: the
+  // hub lands a note's own volume macro (and this round's pitch-slide steps) at their ticks, and those
+  // ticks are inside the note the macro belongs to. A note byte carries its span IN ITS OPCODE'S LENGTH
+  // CODE, so a note that owns all of its span leaves the cursor at the note's end and every curve step
+  // before it is "behind" the cursor — the re-grid's pass 1 then pushes them all to the note's end and a
+  // per-frame decay collapses onto the note boundary. That is the user's "FF1/2/3 do not export their
+  // volumes", and it was measured: 1907 events clamped on FF3 song 42, 188 of them by more than 0.5 s.
+  //
+  // THE REPAIR IS A TIE, AND IT REQUIRES REWRITING THE NOTE'S OWN BYTE. Two things happen when an event
+  // lands inside a sounding note:
+  //
+  //   * the note's length code is rewritten so its delta ends where the event is (a note holds ONE table
+  //     entry, so the ticks it gives up are carried by ties — the same voice, no re-attack);
+  //   * the ticks from there to the event are covered with TIE bytes, never rests: a rest is note-like
+  //     and would silence the voice, while a tie extends it. This is the division of labour
+  //     `nes_to_akao.cpp` names ("the model inserts the TIE bytes that carry time inside a note").
+  //
+  // MEASURED with `scratch/nes/a2_probe.cpp`, which lays a model out, encodes it and decodes it back:
+  // case B is a note spanning 10..22 with `A3` steps at 14 and 18, and before this they came back at 22
+  // and 22 (the collapse); after, at 14 and 18 with the voice still sounding to 22.
+  std::int32_t soundingUntil = 0;
+  std::size_t lastOwnTime = static_cast<std::size_t>(-1);
   for (std::size_t i = 0; i < track.events.size(); ++i) {
     const Event& event = track.events[i];
     const std::int32_t target = event.tick;
 
     if (target < cursor) {
-      *why = "an event's model tick is behind the tick its track has already reached";
-      return false;
+      const bool insideSoundingNote =
+          lastOwnTime != static_cast<std::size_t>(-1) && soundingUntil > target &&
+          laid[lastOwnTime].tick < target &&
+          laid[lastOwnTime].category != Category::Rest;
+      if (!insideSoundingNote) {
+        *why = "an event's model tick is behind the tick its track has already reached";
+        return false;
+      }
+      // 1. THE NOTE'S OWN BYTE ENDS WHERE THIS EVENT IS. Its opcode is `family + lengthIndex`, so the
+      //    index is what changes; `deltaTime`/`duration` follow it so the cursor and the decoder agree.
+      Event& owner = laid[lastOwnTime];
+      const std::int32_t want = target - owner.tick;
+      const auto table = deltaTimeTable();
+      int index = -1;
+      std::int32_t chosen = 0;
+      for (std::size_t k = 0; k < table.size(); ++k) {
+        if (static_cast<std::int32_t>(table[k]) <= want &&
+            static_cast<std::int32_t>(table[k]) > chosen) {
+          chosen = static_cast<std::int32_t>(table[k]);
+          index = static_cast<int>(k);
+        }
+      }
+      if (index < 0) {
+        // An event closer than 3 ticks to the note's start cannot be placed: a note byte must hold a
+        // table entry, and 3 is the smallest. The re-grid's resample moves such a step onto a writable
+        // tick, so reaching here means the model asked for the impossible.
+        *why = "a control lands less than three ticks after the note it belongs to, closer than any "
+               "note byte can end";
+        return false;
+      }
+      owner.opcode = static_cast<std::uint8_t>(owner.opcode - (owner.opcode % 11) + index);
+      owner.deltaTime = chosen;
+      owner.duration = chosen;
+      cursor = owner.tick + chosen;
+      // 2. THE TICKS THE NOTE GAVE UP ARE TIES, up to the event's own tick.
+      if (cursor < target) {
+        const std::int32_t covered = pushFiller(laid, cursor, target - cursor, 0x84, /*isRest=*/false);
+        if (covered != target - cursor) {
+          *why = "the ticks inside a note are not expressible with the duration table";
+          return false;
+        }
+        cursor = target;
+      }
     }
     const std::int32_t gap = target - cursor;
     if (gap > 0) {
-      const std::vector<DurationByte> fillers = restBytesToCover(gap);
+      // THE PART OF THE GAP A VOICE IS SOUNDING THROUGH IS CARRIED BY TIES; the rest by rests.
+      const std::int32_t tieTicks =
+          std::max<std::int32_t>(0, std::min(gap, soundingUntil - cursor));
       std::int32_t covered = 0;
-      for (const DurationByte& filler : fillers) {
-        laid.push_back(timingRest(filler.opcode, cursor + covered, filler.ticks));
-        covered += filler.ticks;
-      }
+      if (tieTicks > 0) covered += pushFiller(laid, cursor, tieTicks, 0x84, /*isRest=*/false);
+      const std::int32_t restTicks = gap - covered;
+      if (restTicks > 0) covered += pushFiller(laid, cursor + covered, restTicks, 0x8F, true);
       // THE GAPS THE DURATION TABLE CANNOT SUM, AND WHY THIS IS THE FIX FOR THE DECAY.
       //
       // The table's smallest entry is 3, so a gap of 1 or 2 ticks has NO sum: `restBytesToCover` covers
@@ -716,28 +911,8 @@ bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
       //
       // `0xA2 NextNoteLength` takes one operand which becomes the delta of the NEXT note-like byte
       // (akao_seq.cpp: `useOneTime` -> `delta = oneTimeDeltaTime`), and a REST is note-like - so
-      // `A2 n` followed by a rest byte waits exactly n ticks. The earlier round's note explains why `A2`
-      // looked useless here: it is consumed by the next note or control, and a control does not advance
-      // the clock at all. Put a rest immediately after it and it advances the clock by any 1..255 ticks,
-      // which is exactly the 1- and 2-tick cover the table lacks.
-      if (covered != gap) {
-        const std::int32_t remaining = gap - covered;
-        if (remaining >= 1 && remaining <= 255) {
-          Event length;
-          length.opcode = 0xA2;  // NextNoteLength
-          length.category = Category::Control;
-          length.mnemonic = "NextNoteLength";
-          length.tick = cursor + covered;
-          length.operand = remaining;
-          length.operandBytes = 1;
-          length.raw[0] = static_cast<std::uint8_t>(remaining);
-          laid.push_back(length);
-          // The rest consumes the one-time delta, so its own opcode's table entry is irrelevant; delta 3
-          // is the smallest the table can write and the operand overrides it.
-          laid.push_back(timingRest(0x8F + 2, cursor + covered, remaining));
-          covered = gap;
-        }
-      }
+      // `A2 n` followed by a rest byte waits exactly n ticks. `pushFiller` does the same for a tie, so a
+      // 1- or 2-tick span inside a note is covered as exactly as one between notes.
       if (covered != gap) {
         *why = "a gap between two events is not expressible with the duration table";
         return false;
@@ -752,6 +927,12 @@ bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
       if (span <= 0) {
         *why = "a note/tie/rest writes no span, so it would not advance the stream's clock";
         return false;
+      }
+      lastOwnTime = laid.size() - 1;
+      if (event.category == Category::Rest) {
+        soundingUntil = 0;  // a rest ends the voice, so nothing after it is inside a note
+      } else {
+        soundingUntil = std::max(soundingUntil, event.tick + span);
       }
       cursor += span;
     }
