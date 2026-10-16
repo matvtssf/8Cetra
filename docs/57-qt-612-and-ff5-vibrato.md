@@ -50,7 +50,7 @@ While driving the MCP from Python, `spawn()` in `tools/akseq_mcp_client.py` time
 and worked immediately without it. The cause is in the client, not the server: it opens the application's
 stdout as a **pipe** and reads only one line of it, while loading an FF5 song prints a per-articulation bank
 report. The pipe fills, the application blocks in `printf` **before the MCP socket is opened**, and the
-client waits for a readiness line that can never arrive. `scratch/lead/ff5_mcp.py` therefore sends stdout to
+client waits for a readiness line that can never arrive. `tools/ff5/diagnostics/ff5_mcp.py` therefore sends stdout to
 a file. This is recorded rather than fixed in place because the client's contract is "read the readiness
 line", and the right fix (drain the pipe on a thread, or let the caller choose) is a change to a shipped
 tool that nothing in this round's objective needs.
@@ -125,14 +125,14 @@ case 0xD7: build.pushRaw(0xB5, "VibratoDepth", {c});   // c is FF5's byte
 ```
 
 and FF5's depth byte is **195 in 97 of the corpus's 134 `$D7` events** (all 67 snapshots,
-`scratch/lead/ff5_lfo_census.cpp`; the remainder are 196/197/199/201/203 and one 255). **195 has bit 7 set**,
+`tools/ff5/diagnostics/ff5_lfo_census.cpp`; the remainder are 196/197/199/201/203 and one 255). **195 has bit 7 set**,
 so 840 × 67/128 = **439.7 cents peak to peak** — a pitch bend by a quarter tone, up and down, on every
 vibrato in the game. The mapped path was wrong too, more mildly: `c / 2` = 97 → 49.3 cents.
 
 ### What the cartridge does — measured, not assumed
 
 A headless Mesen watch of `107 The Battle.spc`, sampling the S-DSP register file per voice
-(`$x2/$x3`; `scratch/lead/ff5_oracle_pitch.py`), shows the vibrato swinging **13–18 register units** on
+(`$x2/$x3`; `tools/ff5/diagnostics/ff5_oracle_pitch.py`), shows the vibrato swinging **13–18 register units** on
 centres of 4,560–6,086 — **3.7 to 6.8 cents peak to peak**. That song's own command is `$D7 0C 14 C3`, so
 the measurement belongs to depth 195, rate 20.
 
@@ -169,7 +169,7 @@ records), the largest **in-note** pitch swing:
 |---|---|
 | before (`battle_mod0.json`) | **98.7**, 50.1, 20.2 |
 | after (`battle_mod0_after.json`) | **7.2** |
-| the cartridge (`scratch/lead/ff5_oracle_pitch.py`) | 3.7 – 6.8 |
+| the cartridge (`tools/ff5/diagnostics/ff5_oracle_pitch.py`) | 3.7 – 6.8 |
 
 `tests/ff5_convert.cpp` adds 12 checks: no emitted `0xB5`/`0xB9` depth may have bit 7 set, the corpus's
 standard depth must land in FF7's narrow branch at 4–12 units, FF5's standard rate must map to FF7 code 1,
@@ -181,7 +181,7 @@ those assertions, so the check cannot pass vacuously. `ff5_convert`: **68 checks
 ## 5. Is the PSF export 1:1 with the sequencer? The SEQUENCE is; the container's tags are not
 
 The user's last item: *"use 8cetra's MCP and export to PSF to ensure export is 1:1 with the sequencer."*
-`scratch/lead/ff5_export_1to1.py` answers it with the application's own tools rather than by reading bytes:
+`tools/ff5/diagnostics/ff5_export_1to1.py` answers it with the application's own tools rather than by reading bytes:
 export through `--export-psf` (the body the Export dialog's PSF entry drives), then start the app twice and
 read the MCP's view of **A** the import and **B** the exported file loaded back through `akseq_load_song`,
 comparing every track's event stream as `(tick, opcode, key)`.
@@ -238,7 +238,7 @@ Stated plainly so the next round starts where this one stopped, not from scratch
 4. **The FF5 note-key arithmetic** — a per-track octave origin is still derived from the snapshot's
    `dp $3D + 2t` minus the track's net `$E5`/`$E6` count (`akao_snes_v3.cpp`). The driver's own law is
    `pitch = pitchTable[key%12] * tuning * 2^(key/12 − 4)` folded with its `SBC #$0A`, i.e. unity at **key
-   69**, and the FF5 bank's unity keys are 69–74 (measured, `scratch/lead/ff5_tuning_dump.exe`) — so the bank
+   69**, and the FF5 bank's unity keys are 69–74 (measured, `tools/ff5/diagnostics/ff5_tuning_dump.exe`) — so the bank
    and the driver agree, while an independent MIDI (`I:\Music Work\SPC\ff5\The Battle.mid`) has the intro's
    four voices 3 semitones below this decoder's. That is one note's worth of suspicion, not a finding, and it
    needs the oracle to close.
@@ -248,6 +248,6 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    (measured in §5), but the nesting is not what the source says and the loop counters are then reported
    oddly.
 
-Reproduction commands for every number above are in the sections that state them; the new scratch tools are
-`scratch/lead/ff5_oracle_pitch.py`, `scratch/lead/ff5_lfo_census.cpp`, `scratch/lead/ff5_tuning_dump.cpp`,
-`scratch/lead/ff5_mcp.py`, `scratch/lead/ff5_loops.py` and `scratch/lead/ff5_export_1to1.py`.
+Reproduction commands for every number above are in the sections that state them; the probes live in `tools/ff5/diagnostics/` (with their own README):
+`tools/ff5/diagnostics/ff5_oracle_pitch.py`, `tools/ff5/diagnostics/ff5_lfo_census.cpp`, `tools/ff5/diagnostics/ff5_tuning_dump.cpp`,
+`tools/ff5/diagnostics/ff5_mcp.py`, `tools/ff5/diagnostics/ff5_loops.py` and `tools/ff5/diagnostics/ff5_export_1to1.py`.

@@ -122,3 +122,8 @@ __pycache__/
 # for audition. Never committed: they are generated fixtures, not sources.
 LOOPAUDITION/
 
+
+# Logs and renders written by tools/ff5/diagnostics (see its README)
+/tools/ff5/diagnostics/_logs/
+/tools/ff5/diagnostics/*.exe
+/tools/ff5/diagnostics/*.obj
