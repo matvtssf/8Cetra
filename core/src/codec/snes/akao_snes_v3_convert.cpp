@@ -156,6 +156,12 @@ constexpr double kFf7NarrowBranchCentsPerUnit = 1.017;  // 2 * 65.1 / 128, FF7's
 constexpr double kFf5VibratoCentsPerDepthUnit = 7.0 / 195.0;  // the cartridge's 6.8 cents at depth 195
 constexpr int kFf5StandardLfoRate = 20;                 // the corpus's mode, 128 of 134 events
 constexpr int kFf7StandardLfoRate = 1;                  // FF7's own standard, 6.25 Hz
+// The corpus's standard PAN-LFO divider: `$DB`'s delay is 24 in five of its eight events, and the handler
+// stores `(operand1 + 1) >> 1` as `$FB00`, so that is 12. FF7's pan rate operand is HERTZ, and FF5's LFO
+// speed in Hz is not established for either LFO -- so the pan LFO is anchored to the same speed the vibrato
+// anchor implies rather than given a number of its own.
+constexpr double kFf5VibratoAnchorHz = 6.25;
+constexpr int kFf5StandardPanRateCounter = 12;
 
 bool ff5PreLoopIsPassTail(std::span<const Ff5Note> preLoop, std::span<const Ff5Note> body) noexcept {
   if (preLoop.size() < kFf5TailMatchMinNotes || preLoop.size() > body.size()) return false;
@@ -887,16 +893,47 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
       break;
     case 0xDA: build.pushRaw(0xBA, Category::Control, "TremoloOff", {}); break;
 
-    case 0xDB:  // PanLfoOn — FF5 has NO rate operand, only (delay, depth).
-      // TWO OPERANDS, NOT THREE. docs/02 gives `BC PanLfo (rate, shape)` and akoa_seq.cpp's table says 2, so the
-      // trailing placeholder here was a third byte the decoder read as the NEXT OPCODE -- the same one-byte
-      // desync as the pitch slide above, from the first pan LFO in a track onward. The bytes that remain are the
-      // pair that was already in force: FF5's delay in the rate slot, shape 0, with the depth on 0xBD below.
-      build.pushRaw(0xBC, Category::Control, "PanLfo", {a, 0});
-      build.pushRaw(0xBD, Category::Control, "PanLfoDepth", {b});
-      tally.bump("$DB pan LFO: FF5's delay byte is carried in FF7's rate slot with shape 0 (FF5 has no rate of "
-                 "its own), and the depth goes to PanLfoDepth");
+    case 0xDB: {  // PanLfoOn — TWO operands, and FF5's FIRST operand is a rate as well as a delay.
+      //
+      // THE HANDLER, `$07E3`, IN FULL:
+      //
+      //   $07E3  CLRC
+      //   $07E4  BC        INC A            ; A = operand 1 on entry
+      //   $07E5  D5 C0 FA  MOV $FAC0+X,A    ; the LFO's tick counter = operand1 + 1
+      //   $07EB  7C        ROR A            ; A = (operand1 + 1) >> 1, the carry from the INC folded in
+      //   $07EF  D5 00 FB  MOV $FB00+X,A    ; ...and that IS the rate: $FB00 = (operand1 + 1) / 2
+      //   $07F3  3F 9C 05  CALL $059C       ; operand 2 = the depth
+      //   $07FF  C4 34     MOV $34,A        ; ...scaled and stored, then divided by the rate for the increment
+      //
+      // So FF5 has no separate rate byte, but it does have a rate: the delay operand sets both the counter
+      // and `$FB00`. THE OLD CODE PUT OPERAND 1 IN FF7'S RATE SLOT RAW, and FF7's pan rate operand is read
+      // as **HERTZ** -- `player.cpp`: `if (cue.a > 0) m.panRateHz = cue.a;` then
+      // `panWave = std::sin(2*pi*panRateHz*panSince)`. The corpus's `$DB` delays are 24, 36, 42, 44, 46, 48,
+      // 80 and 82 (eight events over three songs, `tools/ff5/diagnostics/ff5_lfo_census.cpp`), so every FF5
+      // pan LFO in the game ran at **24 to 82 Hz** -- a buzz, not a pan, and perceptually a static image.
+      //
+      // THE RATE IS AN ANCHOR, LABELLED AS ONE, USING THE SAME ANCHOR AS THE VIBRATO. The driver's `$FB00`
+      // is a step divider, exactly like the vibrato's `$FAA0`, and FF5's LFO rate in Hz is NOT established
+      // for either. So the mapping is the one the vibrato already uses -- the corpus's standard setting lands
+      // on the speed the vibrato's anchor implies, 6.25 Hz -- and it scales inversely, which is the direction
+      // both counters run (a larger divider is a slower LFO). The corpus's standard pan divider is 12
+      // (`(24 + 1) >> 1`, five of those eight events).
+      //
+      // THE DEPTH IS CLAMPED TO FF7'S FULL SWING AND THAT IS NOT COSMETIC: `panSwing = (panDepth / 128) *
+      // panWave * scale`, so a depth above 127 over-swings, and TWO of the corpus's eight depths are 208 and
+      // 240.
+      const int counter = (static_cast<int>(a) + 1) >> 1;
+      const double rateHz = kFf5VibratoAnchorHz * static_cast<double>(kFf5StandardPanRateCounter) /
+                            static_cast<double>(std::max(1, counter));
+      const std::uint8_t ff7Rate =
+          static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(rateHz)), 1, 127));
+      const std::uint8_t ff7Depth = static_cast<std::uint8_t>(std::min<int>(b, 127));
+      build.pushRaw(0xBC, Category::Control, "PanLfo", {ff7Rate, 0});
+      build.pushRaw(0xBD, Category::Control, "PanLfoDepth", {ff7Depth});
+      tally.bump("$DB pan LFO: FF5's operand1 turned into FF7's rate in Hz (the corpus anchor), depth clamped "
+                 "to full swing");
       break;
+    }
     case 0xDC: build.pushRaw(0xBE, Category::Control, "PanLfoOff", {}); break;
 
     case 0xDD: build.pushRaw(0xAC, Category::Control, "NoiseClock",

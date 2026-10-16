@@ -95,6 +95,8 @@ int main() {
           ++panLfo.delay[event.raw[0]];
           ++panLfo.depth[event.raw[1]];
           usedP = true;
+          std::printf("  $DB in %s: delay=%u depth=%u\n", entry.path().filename().string().c_str(),
+                      static_cast<unsigned>(event.raw[0]), static_cast<unsigned>(event.raw[1]));
         }
       }
     }

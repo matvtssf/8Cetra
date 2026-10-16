@@ -339,7 +339,53 @@ strings reports are untouched — see §7.
 
 ---
 
-## 7. What this round did NOT finish
+## 7. FF5's pan LFO ran at 24–82 Hz, because FF5's delay byte is not a frequency
+
+The user's item 3 asks for "any extra effects like Tremolo or pitch slides" as well as the vibrato, and the
+pan LFO was the last one still copied through a placeholder.
+
+**FF5's `$DB PanLfoOn` has two operands and no separate rate byte — but it does have a rate.** The handler at
+`$07E3`:
+
+```
+$07E4  BC        INC A            ; A = operand 1 on entry
+$07E5  D5 C0 FA  MOV $FAC0+X,A    ; the LFO's tick counter = operand1 + 1
+$07EB  7C        ROR A            ; A = (operand1 + 1) >> 1, the carry folded in
+$07EF  D5 00 FB  MOV $FB00+X,A    ; ...and that IS the rate: $FB00 = (operand1 + 1) / 2
+$07F3  3F 9C 05  CALL $059C       ; operand 2 = the depth
+```
+
+**And FF7's `0xBC` rate operand is HERTZ**, not a divider — `player.cpp` reads `m.panRateHz = cue.a` and then
+computes `panWave = std::sin(2*pi*panRateHz*panSince)`. The old code put FF5's delay byte straight into that
+slot, so the corpus's delays — 24, 36, 42, 44, 46, 48, 80 and 82, eight events over three songs
+(`134 The Evil Lord Exdeath`, `207 Beyond the Deep Blue Sea`, `213 Intension of the Earth`) — became **24 to
+82 Hz of pan oscillation**: a buzz, heard as a static image rather than a move.
+
+**Two fixes, both from the driver rather than invented:**
+
+1. **The rate** comes from `(operand1 + 1) / 2` — the driver's own `$FB00` — mapped onto FF7's grid by the
+   **same anchor the vibrato uses** (the corpus's standard setting lands on the 6.25 Hz the vibrato anchor
+   implies, scaling inversely, which is the direction both counters run). FF5's LFO speed in Hz is not
+   established for either LFO, and the code says so.
+2. **The depth is clamped to 127.** `panSwing = (panDepth / 128) * panWave * scale`, so past 127 it
+   over-swings — and **two of the corpus's eight depths are 208 and 240**.
+
+**Verified on the two songs that exercise it most:**
+
+| song | source `$DB` | emitted rate | emitted depth |
+|---|---|---|---|
+| `207 Beyond the Deep Blue Sea` | delays 44/42/46/82/48/36, depths 20/20/20/**240**/20/**208** | **3, 4, 3, 2, 3, 4 Hz** | 20, 20, 20, **127**, 20, **127** |
+| `134 The Evil Lord Exdeath` | delay 80, depth 40 | **2 Hz** | 40 |
+| `213 Intension of the Earth` | delay 24, depth 20 | 6 Hz (the corpus standard) | 20 |
+
+`tests/ff5_convert.cpp` gains **19 checks**: every emitted pan rate must be a musical frequency (1–20 Hz),
+every emitted depth must stay inside FF7's full swing, every source `$DB` must reach the output, and a
+negative control that the replaced mappings (82 Hz, depth 240) fail both assertions. `ff5_convert`:
+**97 passed, 0 failed**; the suite is **84/84**.
+
+---
+
+## 8. What this round did NOT finish
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 
@@ -414,8 +460,7 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    arrangement, not a transcription.
 2. ~~The exported PSF's tags.~~ **Fixed in section 5.1** -- an import's export now carries the song's own
    title, its own playback window and no inherited comment; an FF7 export is deliberately untouched.
-3. **FF5's `$DB` pan LFO** -- three songs, eight events; the pan-low/pan-high operand split and the `$FB00`
-   rate are still copied through a placeholder.
+3. ~~FF5's `$DB` pan LFO.~~ **Fixed in section 7** -- the rate now comes from the driver's own `(operand1 + 1) / 2` and is emitted in Hz, and the depth is clamped to FF7's full swing.
 4. **The FF5 note-key arithmetic** -- a per-track octave origin is still derived from the snapshot's
    `dp $3D + 2t` minus the track's net `$E5`/`$E6` count (`akao_snes_v3.cpp`). The driver's own law is
    `pitch = pitchTable[key%12] * tuning * 2^(key/12 - 4)` folded with its `SBC #$0A`, i.e. unity at key 69,

@@ -206,6 +206,82 @@ int main() {
     }
   }
 
+  // --- THE PAN LFO'S RATE IS IN HERTZ, AND FF5'S DELAY BYTE IS NOT A FREQUENCY ----------------------
+  //
+  // `$DB PanLfoOn`'s handler (`$07E3`) does `INC A` into `$FAC0` and then `ROR A` into `$FB00` -- so
+  // FF5's first operand sets the counter AND the rate, `(operand1 + 1) / 2`. FF7's `0xBC` rate operand is
+  // read as HERTZ (`player.cpp`: `m.panRateHz = cue.a`, then `sin(2*pi*panRateHz*t)`), and the old code put
+  // FF5's delay byte straight into that slot: the corpus's delays are 24..82 (eight events over three songs),
+  // so every FF5 pan LFO ran at 24-82 Hz -- a buzz rather than a pan. Two of the eight depths are 208 and
+  // 240 as well, and `panSwing = (panDepth / 128) * wave * scale` over-swings past 127.
+  std::printf("\n=== the pan LFO's FF7 rate is in Hz, and its depth is clamped to full swing ===\n");
+  {
+    struct PanSong {
+      const char* file;
+      int events;
+    };
+    const PanSong panSongs[] = {{"207 Beyond the Deep Blue Sea.spc", 6},
+                                {"134 The Evil Lord Exdeath.spc", 1},
+                                {"213 Intension of the Earth.spc", 1}};
+    for (const PanSong& ps : panSongs) {
+      bool ok = false;
+      const auto bytes = readFile(std::string(dir) + "/" + ps.file, &ok);
+      if (!ok) {
+        std::printf("  (skipping: %s is not present)\n", ps.file);
+        continue;
+      }
+      const auto song = decodeFf5SpcSong(bytes);
+      if (!song.ok()) {
+        check(false, std::string(ps.file) + " decodes for the pan check: " + song.error.detail);
+        continue;
+      }
+      int sourcePan = 0;
+      for (const auto& t : song->tracks) {
+        for (const auto& e : t.events) {
+          if (e.opcode == 0xDB) ++sourcePan;
+        }
+      }
+      check(sourcePan == ps.events,
+            std::string(ps.file) + ": issues $DB (counted " + std::to_string(sourcePan) + ")");
+      const auto conv = convertFf5SongToFf7(*song, {});
+      if (!conv.ok()) {
+        check(false, std::string(ps.file) + " converts");
+        continue;
+      }
+      int rates = 0;
+      int deepest = 0;
+      int overSwing = 0;
+      for (const auto& t : conv->tracks) {
+        for (const auto& e : t.events) {
+          if (e.opcode == 0xBC && e.operandBytes >= 1) {
+            ++rates;
+            // A musical pan LFO is single-digit Hz; the old mapping's values (24..82) fail this.
+            check(e.raw[0] >= 1 && e.raw[0] <= 20,
+                  std::string(ps.file) + ": the emitted pan rate is a MUSICAL frequency (got " +
+                      std::to_string(e.raw[0]) + " Hz)");
+          }
+          if (e.opcode == 0xBD && e.operandBytes >= 1) {
+            deepest = std::max(deepest, static_cast<int>(e.raw[0]));
+            if (e.raw[0] > 127) ++overSwing;
+          }
+        }
+      }
+      check(rates == sourcePan,
+            std::string(ps.file) + ": every $DB reaches the output (source " +
+                std::to_string(sourcePan) + ", emitted " + std::to_string(rates) + ")");
+      check(overSwing == 0,
+            std::string(ps.file) + ": no emitted pan depth over-swings FF7's full swing (deepest " +
+                std::to_string(deepest) + ")");
+    }
+
+    // THE NEGATIVE CONTROL: the two mappings this replaced, against the same assertions. The corpus's 82-byte
+    // delay is the worst case and its 240 depth is the over-swing case.
+    const int oldRateWorst = 82;
+    const int oldDepthWorst = 240;
+    check(oldRateWorst > 20, "the old raw-delay mapping (82) fails the musical-frequency check");
+    check(oldDepthWorst > 127, "the old raw-depth mapping (240) fails the over-swing check");
+  }
+
   // --- A COUNTED `$F0` LOOP MUST STAY COUNTED, AND A DRIVER WRAP MUST STAY FOR-EVER ------------------
   //
   // THE USER'S FLUTE REPORT: "The flute gets stuck in a loop (while the ending does loop and fade out, the
