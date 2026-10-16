@@ -825,6 +825,32 @@ carries the events immediately after each program change:
 ```
 
 
+### 8.13 THE MODE FIELDS: why the FF6 envelope was inaudible with correct rates
+
+The user, after the slot envelope had landed: *"there's still no working ADSR that I can hear ... the crash
+doesn't ring out, the pizz's are also playing flat"* — and their own suggestion found it: *"maybe we need to
+trace our FF6 implementation of the ADSRs from start to finish ... or maybe make sure we're not confusing our
+opcodes or registers"*.
+
+The opcodes were right. **The registers were incomplete.** A rate says how fast a phase moves; the PS1
+register also says **which way** it moves and whether it is exponential, and FF7 writes those three bits with
+`0xB7 AdsrAttackMode` / `0xBB AdsrSustainMode` / `0xBF AdsrReleaseMode` (fields 5, 6 and 7 in `player.cpp`'s
+ADSR cue handler). FF6 emitted **none** of them, so our AR/DR/SL/SR landed on whatever direction the loaded
+envelope already had — with the sustain direction set to *increase*, a pizz holds **flat forever**, which is
+literally what the user heard, and a crash never falls.
+
+The S-DSP has no such bits: docs/46 §2.6 measures the SNES sustain phase as an **exponential decay** (SR 0 is
+the only hold) and §2.7 the release as exponential, with a linear attack. So the shape is a property of the
+hardware being emulated, not an operand to convert, and it is emitted as `0xB7 = 0`, `0xBB = 6`
+(exponential | decreasing), `0xBF = 4` with the slot envelope at each program change.
+
+**MEASURED with no bank on Kefka** (`scratch/lead/ff6_adsr_audible.cpp`): the track's fields become
+`AR 0 DR 8 SL 15 SR 47 RR 6 | modes 0 6 4`, and the rendered amplitude over the pizz's first note falls
+**2439 → 1585 → 674** — an instant attack and a decay — where the control render sits at 368 and barely
+moves. That is a **6.6×** difference in the first 100 ms, against the ±50 that the rate-only build produced,
+which is the measurement that says the modes were the missing half. `tests/ff6_slot_adsr.cpp` asserts all
+three mode fields and their values.
+
 ### 8.12 THE SNARE WAS LEGATO, NOT A SLUR -- AND THE CRASH WAS MISSING ITS RELEASE
 
 Two follow-ups from the user, both in Kefka's theme:
