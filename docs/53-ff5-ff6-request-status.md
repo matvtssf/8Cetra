@@ -801,6 +801,30 @@ Suite **76/76** (the new test included), `ui/` zero warnings. FF5's decode, conv
 untouched by this round: the diff is `akao_snes_v4_*.cpp/.h`, the FF6 generated header, the FF6 generator and
 the new test.
 
+**AND THE REGISTER-LEVEL WITNESS, which is the objective's last item.** Exported as a PSF and read through the
+reference driver oracle (`tools/psf_mcp_client.py`, trace `scratch/verify/psf-cache/kefka_adsr.12s.jsonl`),
+Kefka writes:
+
+| register | values written | count |
+|---|---|---|
+| `ADSR1` | `0x008F` | 4 (the four voices on the pizz), plus `0x0080` x4 and `0x0000` x28 for other voices |
+| `ADSR2` | `0x4BC0`, `0x4BC5`, `0x5FC0`, `0x5FC5` | the sustain-rate field of every one is `0x0BC0` |
+
+and our player's own encoder (`play::adsrFromFields`) computes `adsr1 = 0x008F` and sustain-rate field
+`0x0BC0` from the fields the converter emits for the cartridge's `$FF`/`$F5` pair. So the two implementations
+agree word for word, `scratch/lead/ff6_adsr_words.py` is the check, and it would fail if the emission were
+absent (the driver would write the loaded bank's own words, not `0x008F`). The exported PSF's disassembly
+carries the events immediately after each program change:
+
+```
++0x39  op A1 ProgramChange     tick 0     value 32
++0x3B  op AD AdsrAttackRate    tick 0     value 0
++0x3D  op AE AdsrDecayRate     tick 0     value 8
++0x3F  op AF AdsrSustainLevel  tick 0     value 15
++0x41  op B1 AdsrSustainRate   tick 0     value 47
+```
+
+
 ### 8.10 THE ONE-SHOT GATE: the flag is per-voice, and it is SPENT
 
 
