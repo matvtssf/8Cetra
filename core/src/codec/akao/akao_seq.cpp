@@ -656,14 +656,29 @@ std::int32_t writtenTicksOfNote(std::span<const Event> events, std::size_t noteE
     //
     // The rule matches the one `piano_roll.cpp` already uses to decide which note a tie extends: a REST or a
     // new NOTE ends the run, a CONTROL event does not. Song-level Tempo/Meter markers are stepped over for
-    // the same reason — they are not part of this voice. LOOP/JUMP/END are structural and DO end it: past a
-    // branch the bytes are not this note's continuation.
+    // the same reason — they are not part of this voice.
+    //
+    // LOOP AND JUMP MARKERS ARE STEPPED OVER TOO, and that is a correction. They were treated as end-of-note
+    // on the reasoning that "past a branch the bytes are not this note's continuation" — which is wrong for
+    // the shape AKAO actually writes. MEASURED on `415 The Birth of God` track 2:
+    //
+    //   [44] op=3B Note  tick=4128 dur=10 delta=12 key=77
+    //   [45] op=C9 Loop  tick=4140              <-- the marker sits BETWEEN the note and its first tie
+    //   [46] op=87 Tie   tick=4140
+    //
+    // The fold stopped at the marker, so the note measured its own 12 ticks instead of the ~384 its ties
+    // span — while track 1 of the SAME song, whose tied run carries no marker, measured 384 and drew
+    // correctly. A `0xC8`/`0xC9` repeat is a control-flow annotation with no duration and no voice: it does
+    // not re-attack and does not release, so the tie after it still continues the sounding note. With the
+    // fold fixed, tracks 2-5 of that song get their real span and their pitch slides become visible, which
+    // is the user's own report ("the outline isn't bent") traced to its cause.
     if (e.category == Category::Tie) {
       end = std::max(end, std::max(e.tick, 0) + std::max(std::max(e.deltaTime, e.duration), 0));
       continue;
     }
     if (e.category == Category::Control || e.category == Category::Tempo ||
-        e.category == Category::Meter) {
+        e.category == Category::Meter || e.category == Category::Loop ||
+        e.category == Category::Jump) {
       continue;
     }
     break;
