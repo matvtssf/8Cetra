@@ -175,7 +175,19 @@ const Expected kSongs[] = {
      // removed every `$3FFF` pitch pin in Victory's Fanfare (key 103 -> 86, against the cartridge's 41..83 for
      // that articulation) and took the corpus's above-ceiling notes from 1,447 to 70. The track-start addresses
      // above are UNCHANGED, which is what distinguishes a change in what the walk READ from one in where it went.
-     0x6578F9D3E9E3EEC4ULL,
+     // RE-PINNED AGAIN FOR THE REVISIT CAP CLOSING A COUNTED LOOP (`akao_snes_v3.cpp`), with the old value
+     // recorded: 0x6578F9D3E9E3EEC4 -> 0x21C57FFCE539C5DE -> 0x7AAB049878684B8D.
+     //
+     // WHY IT MOVED, and this one is a RECOVERY rather than a rule change. `kMaxRevisits` is 6 and this song's
+     // track 0 opens a `$F0 07` at `$1C65` that needs EIGHT visits, so the walk used to END THE TRACK at the
+     // loop and discard `$1C6A`..`$1D78` -- which contains the `$F3 78` at `$1C85`, the tempo 120 the
+     // cartridge plays those sections at (1.77x the opening; measured live off the hardware, docs/57
+     // section 11). A TOP-LEVEL counted loop is now CLOSED at its `$F1` and the walk resumes past it -- only
+     // top-level, because resuming from inside a nest is what broke the export's round trip (see the
+     // `ff5_export_1to1` note in the converter) -- so this decode is strictly longer: track 0 goes from 17
+     // commands to 85, and the tempo map gains the 120. NOTHING WAS REMOVED, which is the check to make on a
+     // digest that grows.
+     0x7AAB049878684B8DULL,
      true},
     {"101 Ahead on our Way.spc",
      {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},
@@ -192,7 +204,12 @@ const Expected kSongs[] = {
      // THIS PIN WAS ALREADY STALE AT HEAD: the decoder change landed in fdc9b5a on 2026-10-15 while the
      // pinned value still dated from the 2026-10-14 octave-origin re-pin, so `ctest` was red before this
      // round's driver-import work began. Recorded here so the next reader does not have to re-derive it.
-     0x6E850EE5F54B25E9ULL,
+     // RE-PINNED AGAIN FOR THE REVISIT CAP CLOSING A COUNTED LOOP, old values recorded:
+     // 0x6E850EE5F54B25E9 -> 0xFBCF52BC146753D1 -> 0x369D3ABD1CB71AB3. Same recovery as
+     // `218 The Silent Beyond` above: a top-level counted `$F0` loop longer than the revisit cap is closed and
+     // the walk continues past it, so this song's tracks carry music the walk used to cut away. Recorded
+     // rather than waved through, and the growth is the expected direction.
+     0x369D3ABD1CB71AB3ULL,
      true},
 };
 

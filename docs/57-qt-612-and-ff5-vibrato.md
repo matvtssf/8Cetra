@@ -538,7 +538,65 @@ identical: True"** with the spans in place, so the new opcodes survive the conta
 
 ---
 
-## 11. What this round did NOT finish
+## 12. The walk ended Tracks at a long counted loop, so Silent Beyond never reached its own tempo
+
+This is the fix the whole Silent Beyond string item was waiting for, and it is §11's cause made real.
+
+**The defect.** `kMaxRevisits` is 6 and it existed to stop a walk that circles for ever — for which ending
+the track is right. But it applied to a **counted** loop as well, and a counted loop is merely *long*.
+Measured on `218 The Silent Beyond`, track 0 opens `$F0 07` at `$1C65` and that loop needs eight visits, so
+the walk hit the cap in the loop's sixth pass and **ended the track there** — discarding `$1C6A`..`$1D78`,
+which is most of the track and which contains, three bytes past the loop, `F3 78`: the tempo operand **120**
+the cartridge runs those sections at.
+
+**The fix, and its two measured limits.** The cap now CLOSES a counted loop it cannot finish and resumes past
+its `$F1`, losing only the loop's unspent passes:
+
+* **Top-level loops only.** Resuming from *inside* a nest leaves the enclosing loops open and the converter
+  then closes them at whatever tick the resume landed on, which produced a `$0xC8`/`0xCA` pair on one tick
+  and, on track 3 of this same song, a stream the export could not round-trip — the import's track 3 ended at
+  tick 480 and the re-decoded export at 288, turning a 1:1 check that had been green DIVERGENT. Track 0's
+  `$F0 07` IS top-level, so the case that matters is covered and the case that broke the round trip is not.
+* **An infinity still stops the track**, exactly as before.
+
+**Recovered, measured through the application's own tools:**
+
+| | before | after |
+|---|---|---|
+| track 0 commands | 17 | **85** (reaches `$1D78`'s `$FA Goto`) |
+| tempo events | 8, none of them 120 | 8, **including period 27995** at ticks 4464 and 10800 |
+| the song's running tempo | 68 (59.03 ticks/s) throughout | **120 (104.2 ticks/s)** in the string passages |
+| the song's playback window | 304.741 s | **251.481 s** |
+
+**And the arithmetic closes the user's report exactly.** A 96-tick string note lasts:
+
+```
+operand  68 ->  59.03 ticks/s -> 1.6264 s
+operand 120 -> 104.17 ticks/s -> 0.9216 s
+cartridge measured string onsets         0.9152 s
+```
+
+**0.9216 against 0.9152 is 0.7 % apart.** "The string notes play longer than they should" was never a note
+length: the notes were right and the tempo was 1.77× too slow.
+
+**Two more fixes that the recovery forced, both found by the export check rather than by inspection:**
+
+1. **An `End` emitted after a `0xCA` is unreachable and the export drops it**, so a track whose unclosed loops
+   were just closed with `0xCA` ends there. The test is the *stream's* last opcode, not a flag: the first
+   version keyed on "did this code just close a loop", and the cleanup below can then delete that `0xCA` and
+   leave the track with no terminator at all.
+2. **A loop that opens and closes on one tick expresses nothing**, so it is not emitted. That pair was the
+   one thing the export did not round-trip.
+
+`tests/ff5_decode.cpp` re-pins two digests (with the old values recorded and the growth explained),
+`tests/ff5_convert.cpp` replaces four checks that pinned the *truncated* decode with five that assert the
+recovery, and `tests/ff5_walkable_export.cpp` re-pins `Victory's Fanfare` 291 → 304. **84/84 ctest green,
+`ff5_convert` 120 checks 0 failed, and `ff5_export_1to1.py` reports "every track's musical identity
+(tick, opcode, key) identical: True" — RESULT: the SEQUENCE is 1:1 with the sequencer.**
+
+---
+
+## 13. What this round did NOT finish
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 
@@ -561,8 +619,12 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    never exceed `$1C51` (1.77x unity) anywhere (`tools/ff5/diagnostics/ff5_oracle_pitch.py`). The vibrato fix
    in §3 removes one cause of that report; this is the other. Whether an FF5 import should default to the FF5
    bank, or keep the mapping modal's workflow, is the user's call, so it is recorded rather than taken.
-1. **The Silent Beyond's other two items** -- the harp channel's missing delay and the over-long string
-   notes. **The harp item is closed; the string item now has an instrument that can settle it and one
+1. ~~The Silent Beyond's harp and string items.~~ **BOTH CLOSED.** The harp's timing matches the cartridge
+   exactly (two instruments, section 11). The string notes were never too long -- the TEMPO was 1.77x too slow
+   because the walk ended the track at a long counted loop before reaching F3 78; section 12 fixes that, and
+   the recovered tempo puts a 96-tick string note at 0.9216 s against the cartridge's measured 0.9152 s.
+
+   Original text follows. **The harp item is closed; the string item now has an instrument that can settle it and one
    unreproduced reading.** Everything below is measured.
 
    **THE INSTRUMENT, and why the old one could not do this.** `tools/ff5/diagnostics/ff5_oracle_counters.py`

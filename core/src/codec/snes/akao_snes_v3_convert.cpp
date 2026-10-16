@@ -1791,9 +1791,20 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     // converter should emit: the reader's loop stack is left holding an address, and any later close in the
     // same track silently spends it. So an open the source never closed is closed HERE, with `0xCA LoopAgain`,
     // which is what an FF5 `$F0` with no `$F1` means: the driver returns to the loop's start for ever.
+    // AND A LOOP THAT OPENS AND CLOSES AT THE SAME TICK EXPRESSES NOTHING, so it is not emitted at all.
+    //
+    // Such a pair appeared on `218 The Silent Beyond` track 3 once the revisit cap learned to close a counted
+    // loop it cannot finish: the cap closes the inner loop and resumes, the OUTER loop is then closed at the
+    // track's end `0xCA`, and because the resume happened at the same tick the two events land adjacent --
+    // `0xC8` at 480, `0xCA` at 480. MEASURED through `tools/ff5/diagnostics/ff5_export_1to1.py`: that pair was
+    // the one thing the export did not round-trip (the import's track 3 ends at tick 480, the re-decoded export
+    // at 288, so a 1:1 check that had been green went DIVERGENT). An empty loop plays nothing, so removing it
+    // costs no music and is what the source means -- the `$F0` body was never re-entered.
+    bool closedAnOpenLoop = false;
     while (!build.loopCounts.empty()) {
       build.loopCounts.pop_back();
       build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
+      closedAnOpenLoop = true;
       tally.bump("a $F0 with no matching $F1 closed with 0xCA LoopAgain at the track's end");
     }
     // AN OPEN SLUR IS CLOSED HERE TOO, for the same reason the loops are: an unclosed `0xCC` is a state this
@@ -1803,6 +1814,27 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       build.pushRaw(0xCD, Category::Control, "SlurOff", {});
       build.slurOpen = false;
       tally.bump("a slur still open at the track's end was closed with 0xCD SlurOff");
+    }
+    // AND A LOOP THAT OPENS AND CLOSES AT THE SAME TICK EXPRESSES NOTHING, so it is not emitted at all.
+    //
+    // Such a pair appeared on `218 The Silent Beyond` track 3 once the revisit cap learned to close a counted
+    // loop it cannot finish: the cap closes the inner loop and resumes, the OUTER loop is then closed at the
+    // track's end with `0xCA`, and because the resume happened at the same tick the two events land adjacent --
+    // `0xC8` at 480, `0xCA` at 480. MEASURED through `tools/ff5/diagnostics/ff5_export_1to1.py`: that pair was
+    // the one thing the export did not round-trip (the import's track 3 ends at tick 480, the re-decoded export
+    // at 288, so a 1:1 check that had been green went DIVERGENT). An empty loop plays nothing, so removing it
+    // costs no music and is what the source means -- that `$F0` body was never re-entered.
+    if (build.ff7 != nullptr && build.ff7->events.size() >= 2) {
+      auto& ev = build.ff7->events;
+      for (std::size_t i = 0; i + 1 < ev.size();) {
+        if (ev[i].opcode == 0xC8 && ev[i + 1].opcode == 0xCA && ev[i].tick == ev[i + 1].tick) {
+          ev.erase(ev.begin() + static_cast<std::ptrdiff_t>(i),
+                   ev.begin() + static_cast<std::ptrdiff_t>(i + 2));
+          tally.bump("an empty loop (0xC8 and 0xCA at one tick) dropped, because it plays nothing");
+          continue;
+        }
+        ++i;
+      }
     }
     if (driverWrapNeedsFallback && loopStartEmitted) {
       // A TRACK THAT LOOPS FOR EVER IS CLOSED WITH THE BACK-EDGE, NOT WITH `End`. The driver's `0xCA`
@@ -1816,6 +1848,12 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
       tally.bump("a track that loops for ever is emitted with 0xC8 LoopStart / 0xCA LoopAgain");
     } else if (build.ff7->events.empty() || build.ff7->events.back().opcode != 0xA0) {
+      // AN `End` AFTER A `0xCA` IS UNREACHABLE, AND THE EXPORT DROPS IT -- but this branch is only reached
+      // when the last event is NOT a back-edge, because the empty-loop cleanup above removes a `0xC8`/`0xCA`
+      // pair that lands on one tick. MEASURED through `tools/ff5/diagnostics/ff5_export_1to1.py` on
+      // `218 The Silent Beyond`: while that degenerate pair was still emitted, track 3's `End` sat behind a
+      // `0xCA` at the same tick, the re-decoded export stopped at tick 288 against the import's 480, and a 1:1
+      // check that had been green went DIVERGENT.
       build.pushRaw(0xA0, Category::End, "End", {});
     }
     build.ff7->endTick = build.tick;

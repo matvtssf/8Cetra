@@ -879,7 +879,20 @@ struct WalkState {
   // `loopAddress` for the tick instead of trusting this field, which is why FF5 did not lose music to it,
   // but the field is part of the track's contract and the census and the diagnostics read it.
   std::map<std::uint16_t, std::int32_t> firstVisitTick;
-  std::vector<std::pair<std::uint16_t, int>> loopStack;  // (body address, remaining or -1)
+  // (body address, remaining count or -1 for for-ever, the `$F1` that last closed it)
+  //
+  // THE THIRD FIELD IS WHAT RECOVERS A LONG COUNTED LOOP. `kMaxRevisits` stops a walk that circles, and a
+  // COUNTED loop that needs more visits than the cap was being treated as if it circled for ever: the track
+  // simply ENDED there, discarding everything after it. MEASURED on `218 The Silent Beyond` track 0, whose
+  // `$F0 07` needs eight visits -- the walk stopped at the sixth pass and lost the `F3 78` three bytes later
+  // (the tempo 120 the cartridge runs, docs/57 section 11) plus the whole remainder of the track. Recording
+  // WHERE the loop ends is what lets the cap CLOSE such a loop and resume after it instead.
+  struct LoopFrame {
+    std::uint16_t body = 0;
+    int remaining = -1;
+    std::uint16_t lastEnd = 0;
+  };
+  std::vector<LoopFrame> loopStack;
   // $F9's COUNT, which is a per-loop-LEVEL counter rather than a jump count. The handler at
   // ARAM $09A8 increments `!$FCA0+Y` (Y = the level) and jumps only when the incremented value
   // EQUALS the operand, so the branch is taken once per `count` executions of that site.
@@ -1237,6 +1250,42 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       // same byte must not move it. This is the map the three loop stamps below read.
       st.firstVisitTick.emplace(pc, st.tick);
       if (st.visits[pc] > kMaxRevisits) {
+        // A COUNTED LOOP THAT OUTLIVES THE REVISIT CAP IS ABANDONED, NOT FATAL.
+        //
+        // `kMaxRevisits` exists for a walk that circles for ever, and for that case stopping the track is the
+        // right answer. But a COUNTED loop is merely long, and treating it as if it circled ENDED the track at
+        // the loop and discarded everything after it. MEASURED on `218 The Silent Beyond` track 0: its
+        // `$F0 07` needs eight visits, the walk stopped at the sixth pass on the loop body's own note byte,
+        // and three bytes past the loop end sits `F3 78` -- the tempo 120 the cartridge plays those sections
+        // at, 1.77x the opening (section 11). The whole remainder of the track went with it.
+        //
+        // SO A FINITE LOOP IS CLOSED HERE AND THE WALK RESUMES AFTER IT. Only the loop's REMAINING passes are
+        // lost, which is the difference between an approximation and a truncation, and the diagnostic says
+        // which loop and how many passes. An infinity (`remaining < 0`) keeps the old behaviour exactly.
+        //
+        // AND ONLY WHEN THE STUCK LOOP IS THE OUTERMOST ONE, which is measured rather than cautious. Resuming
+        // from INSIDE a nest leaves the enclosing loops open, and the converter then closes them at whatever
+        // tick the resume landed on -- which produced a `0xC8`/`0xCA` pair on one tick and, on
+        // `218 The Silent Beyond` track 3, a stream the export could not round-trip (`ff5_export_1to1.py`:
+        // the import's track 3 ends at tick 480, the re-decoded export at 288, from an export that had been
+        // 1:1). `Silent Beyond` track 0 -- the song this recovery exists for, whose `$F0 07` at `$1C65` hides
+        // the tempo 120 -- is a TOP-LEVEL loop, so the case that matters is covered and the case that broke
+        // the round trip is excluded. A nested overflow still ends the track, as it did before.
+        if (st.loopStack.size() == 1) {
+          const WalkState::LoopFrame& top = st.loopStack.back();
+          if (top.remaining >= 0 && top.lastEnd != 0) {
+            const std::uint16_t resume = static_cast<std::uint16_t>(top.lastEnd + 1);
+            song.diagnostics.emplace_back(
+                "track " + dec(t) + ": a counted `$F0` loop at " + hex4(top.body) +
+                " needs more passes than the revisit cap of " + dec(kMaxRevisits) + " allows, so it was " +
+                "CLOSED at " + hex4(top.lastEnd) + " with " + dec(top.remaining) +
+                " pass(es) unspent and the walk resumed at " + hex4(resume) +
+                "; ending the track here instead is what discarded the rest of it");
+            st.loopStack.pop_back();
+            st.pc = resume;
+            continue;
+          }
+        }
         track.loopsForever = true;
         track.loopAddress = pc;
         // The walk is standing on it, so its first-visit tick is this byte's own first tick.
@@ -1524,8 +1573,8 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
               "loop nesting exceeded " + dec(kFf5LoopLevelMax) + " at " + hex4(pc) +
               "; the depth bound is FF4's used as a bound, not a measured V3 value");
         }
-        st.loopStack.emplace_back(static_cast<std::uint16_t>(pc + 2),
-                                  count == 0 ? -1 : static_cast<int>(count) + 1);
+        st.loopStack.push_back(WalkState::LoopFrame{static_cast<std::uint16_t>(pc + 2),
+                                                    count == 0 ? -1 : static_cast<int>(count) + 1, 0});
         st.pc = static_cast<std::uint16_t>(pc + 2);
         continue;
       }
@@ -1540,20 +1589,23 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // 0 means forever (stop, record the loop point), anything else is unrolled exactly.
         if (!st.loopStack.empty()) {
           auto& top = st.loopStack.back();
-          if (top.second < 0) {
+          if (top.remaining < 0) {
             track.loopsForever = true;
-            track.loopAddress = top.first;
+            track.loopAddress = top.body;
             // The `$F9` body's own first tick, not the tick its forever-count ran out at.
-            track.loopTick = firstVisitTickOf(st.firstVisitTick, top.first, st.tick);
+            track.loopTick = firstVisitTickOf(st.firstVisitTick, top.body, st.tick);
             break;
           }
-          if (top.second - 1 == 0) {
+          if (top.remaining - 1 == 0) {
             st.loopStack.pop_back();
             st.pc = static_cast<std::uint16_t>(pc + 1);
             continue;
           }
-          top.second -= 1;
-          st.pc = top.first;
+          top.remaining -= 1;
+          // WHERE THIS LOOP ENDS, so the revisit cap can close it and resume past it rather than ending the
+          // track. See `LoopFrame` and the cap above: this is the address a long counted loop is escaped at.
+          top.lastEnd = static_cast<std::uint16_t>(pc);
+          st.pc = top.body;
           continue;
         }
         st.pc = static_cast<std::uint16_t>(pc + 1);

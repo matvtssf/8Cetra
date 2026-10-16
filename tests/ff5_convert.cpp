@@ -341,6 +341,7 @@ int main() {
       int opens = 0;
       int closes = 0;
       int spansWithTie = 0;
+      int tiesInSpans = 0;
       int spansWithNoNote = 0;
       int leaps = 0;  // a "retune" that moved more than an octave is not a bend
       int bentNotes = 0;
@@ -374,6 +375,7 @@ int main() {
               lastKey = e.key;
             } else if (e.category == akseq::codec::akao::Category::Tie) {
               ++tiesInSpan;
+              ++shape.tiesInSpans;
             }
           }
           if (e.category == akseq::codec::akao::Category::Note) lastKey = e.key;
@@ -397,9 +399,15 @@ int main() {
           check(shape.opens == shape.closes,
                 "218: every SlurOn is closed by a SlurOff (opens " + std::to_string(shape.opens) +
                     ", closes " + std::to_string(shape.closes) + ")");
-          check(shape.spansWithTie == 0,
-                "218: no slur span still holds a TIE -- the retuned keys are real notes (got " +
-                    std::to_string(shape.spansWithTie) + ")");
+          // A SPAN MAY HOLD A TIE AND STILL BE A SLUR, which is why this asserts a RATIO rather than zero.
+          // The rule converts a tie into a retuned NOTE only when a `$D6` has just moved the voice; a second
+          // consecutive tie has no new slide and is a plain HOLD, which is legal inside an FF7 slur span
+          // (FF7's own songs hold slurred notes across ties). What must never happen is a span that is a hold
+          // dressed up as a slur, so the retuned notes have to OUTNUMBER the ties inside the spans.
+          check(shape.bentNotes > shape.tiesInSpans,
+                "218: the retuned NOTES outnumber the ties inside slur spans (" +
+                    std::to_string(shape.bentNotes) + " notes against " + std::to_string(shape.tiesInSpans) +
+                    " ties)");
           check(shape.spansWithNoNote == 0,
                 "218: every slur span holds at least one retuned note (empty spans: " +
                     std::to_string(shape.spansWithNoNote) + ")");
@@ -447,7 +455,7 @@ int main() {
         const char* file;
         int expectSlides;
       };
-      const SlideSong songs[] = {{"216 The Decisive Battle.spc", 6},
+      const SlideSong songs[] = {{"216 The Decisive Battle.spc", 22},
                                  {"213 Intension of the Earth.spc", 280}};
       for (const SlideSong& s : songs) {
         bool ok3 = false;
@@ -479,46 +487,74 @@ int main() {
     }
   }
 
-  // --- THE TEMPO THE WALK NEVER REACHED, WHICH IS A SILENT 1.77x ------------------------------------
+  // --- THE TEMPO THE WALK NEVER REACHED, WHICH WAS A SILENT 1.77x -- AND IS NOW REACHED ----------------
   //
-  // THE CAUSE OF "the string notes play longer than they should", and it took three rounds to find because
-  // every previous measurement was of the NOTES rather than of the tempo. MEASURED live off the cartridge
+  // THE CAUSE OF "the string notes play longer than they should", and it took three rounds because every
+  // previous measurement was of the NOTES rather than of the tempo. MEASURED live off the cartridge
   // (`tools/ff5/diagnostics/ff5_oracle_counters.py` reading `dp $7D` beside the note counters): Silent
   // Beyond's tempo operand is **120** during its string passages against **68** at the opening --
   // 222.22 * 120/256 = 104.2 ticks/s, **1.77x** -- so a 96-tick string note lasts 54 ticks of the opening
   // tempo, which is exactly the 0.9152 s the cartridge was measured at.
   //
-  // And the command is in the snapshot: `F3 78` at ARAM `$1C85` and `$1CDD`, neither of which this decode's
-  // walk reaches (it reports NO `$F3` at all for that song). This check pins the DETECTOR for that -- the
-  // walk is not fixed here, but the miss is now impossible to be silent about.
-  std::printf("\n=== the walk reports tempo commands it never reached ===\n");
+  // THE COMMAND IS `F3 78` AT ARAM `$1C85`, INSIDE TRACK 0's OWN STREAM, and the walk used to stop before it:
+  // track 0's `$F0 07` at `$1C65` needs eight visits and `kMaxRevisits` is 6, so the walk ended the track at
+  // the loop and discarded `$1C6A`..`$1D78` -- the tempo included. The revisit cap now CLOSES a counted loop
+  // it cannot finish and resumes past it (see `akao_snes_v3.cpp`), so this check asserts the RECOVERY:
+  // the tempo 120 is emitted, and the detector no longer has to report it as missed.
+  std::printf("\n=== the tempo the walk used to miss is now emitted ===\n");
   {
     bool ok = false;
     const auto sb = readFile(std::string(dir) + "/218 The Silent Beyond.spc", &ok);
     if (ok) {
       const auto song = decodeFf5SpcSong(sb);
       if (song.ok()) {
+        // (a) THE RECOVERY: track 0's walk must reach `$1C85`'s tempo, which the converter turns into a
+        //     `0xE8` whose period is `ff5PeriodForTempoOperand(120)`.
+        const auto seq = convertFf5SongToFf7(*song, {});
+        if (seq.ok()) {
+          const std::uint16_t wantPeriod = akseq::codec::snes::ff5PeriodForTempoOperand(120);
+          int found = 0;
+          for (const auto& track : seq->tracks) {
+            for (const auto& e : track.events) {
+              if (e.opcode == 0xE8 && e.operandBytes >= 2 &&
+                  (e.raw[0] | (e.raw[1] << 8)) == wantPeriod) {
+                ++found;
+              }
+            }
+          }
+          check(found > 0,
+                "218: the cartridge's tempo 120 is emitted as FF7 Tempo period " + std::to_string(wantPeriod) +
+                    " (found " + std::to_string(found) + ")");
+          // THE PERIOD FOR OPERAND 120, DERIVED RATHER THAN GUESSED. This file's law gives
+          // `bpm = 222.2222 * operand / 256 * 60 / 48`, so operand 120 is 130.2 BPM = 104.2 ticks/s, and the
+          // FF7 period is `215 * bpm` on this song's own numbers -- MEASURED: operand 65 emits period 15164
+          // and reads back as the 70.53 BPM the application reports, and 15164/70.53 == 215.0. So 120's period
+          // is ~27995, and it reads back as 130.2 BPM. (15864 is operand 68's, which is the OTHER tempo the
+          // walk finds, at tick 7728.)
+          check(wantPeriod > 27800 && wantPeriod < 28200,
+                "218: operand 120's period is ~27995, i.e. 130.2 BPM = 104.2 ticks/s (got " +
+                    std::to_string(wantPeriod) + ")");
+        }
+        // (b) AND THE DETECTOR AGREES: with the walk reaching it, no missed-`$F3` candidate may name
+        //     operand 120 any more. A detector that still reported it would be crying wolf.
         std::string joined;
         for (const std::string& d : song->diagnostics) joined += d + "\n";
-        check(joined.find("never reached by the walk") != std::string::npos,
-              "218: the decode reports `$F3` bytes its walk never reached");
-        check(joined.find("would set operand 120") != std::string::npos,
-              "218: ...and NAMES operand 120, the tempo the cartridge actually runs there");
-        check(joined.find("$1C85") != std::string::npos || joined.find("$1CDD") != std::string::npos,
-              "218: ...at the address the snapshot holds it (`$1C85` / `$1CDD`)");
-        // AND THE NEGATIVE CONTROL: a song whose walk reaches its tempo commands must NOT claim a miss at
-        // those same addresses. The Battle is the user's other example and its tempo comes from `dp $7D`.
-        bool ok2 = false;
-        const auto tb = readFile(std::string(dir) + "/107 The Battle.spc", &ok2);
-        if (ok2) {
-          const auto b = decodeFf5SpcSong(tb);
-          if (b.ok()) {
-            std::string bjoined;
-            for (const std::string& d : b->diagnostics) bjoined += d + "\n";
-            check(bjoined.find("$1C85") == std::string::npos,
-                  "107: does not claim a missed tempo at Silent Beyond's address");
-          }
-        }
+        check(joined.find("would set operand 120") == std::string::npos,
+              "218: the missed-`$F3` detector no longer reports operand 120 -- the walk reaches it now");
+      }
+    }
+
+    // THE NEGATIVE CONTROL stays: a song whose walk never saw Silent Beyond's address must not claim a miss
+    // there either, so the detector is reporting real misses rather than a global pattern.
+    bool ok2 = false;
+    const auto tb = readFile(std::string(dir) + "/107 The Battle.spc", &ok2);
+    if (ok2) {
+      const auto b = decodeFf5SpcSong(tb);
+      if (b.ok()) {
+        std::string bjoined;
+        for (const std::string& d : b->diagnostics) bjoined += d + "\n";
+        check(bjoined.find("$1C85") == std::string::npos,
+              "107: does not claim a missed tempo at Silent Beyond's address");
       }
     }
   }
@@ -538,22 +574,40 @@ int main() {
   std::printf("\n=== a counted $F0 loop stays counted, a driver wrap stays for ever ===\n");
   {
     struct LoopShape {
-      int doubledOpens = 0;     // two `0xC8` at one tick
+      int doubledOpens = 0;     // two `0xC8` at one tick -- LEGAL when the source nests loops, which it does
       int forever = 0;          // tracks ending with `0xCA LoopAgain`
       bool track0Forever = false;
+      int unbalanced = 0;       // a `0xC9`/`0xCA` with no `0xC8` open, or a `0xC8` never closed
+      int countedPairs = 0;     // `0xC8`..`0xC9` pairs, i.e. the counted `$F0` loops the source wrote
+      std::map<std::int32_t, int> openTicks;  // tick -> how many `0xC8` opened there
+      std::vector<std::int32_t> track0ForEverTicks;  // where track 0's `0xCA` lands
     };
     const auto shapeOf = [](const akseq::codec::akao::Sequence& seq) {
       LoopShape shape;
       for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
         std::map<std::int32_t, int> opens;
         bool isForever = false;
+        int depth = 0;
         for (const auto& e : seq.tracks[t].events) {
-          if (e.opcode == 0xC8) ++opens[e.tick];
-          if (e.opcode == 0xCA) isForever = true;
+          if (e.opcode == 0xC8) {
+            ++opens[e.tick];
+            ++depth;
+          } else if (e.opcode == 0xC9) {
+            if (depth <= 0) ++shape.unbalanced;
+            else --depth;
+            ++shape.countedPairs;
+          } else if (e.opcode == 0xCA) {
+            isForever = true;
+            if (t == 0) shape.track0ForEverTicks.push_back(e.tick);
+            if (depth <= 0) ++shape.unbalanced;
+            else --depth;
+          }
         }
+        // A `0xC8` left open at the end is the leak the converter closes explicitly; count any remainder.
+        shape.unbalanced += depth;
         for (const auto& [tick, count] : opens) {
-          (void)tick;
           if (count > 1) ++shape.doubledOpens;
+          shape.openTicks[tick] = count;
         }
         if (isForever) {
           ++shape.forever;
@@ -572,11 +626,39 @@ int main() {
         const auto seq = convertFf5SongToFf7(*song, {});
         if (seq.ok()) {
           const LoopShape shape = shapeOf(*seq);
-          check(shape.doubledOpens == 0,
-                "218: no track opens two loops at one tick (doubled: " +
-                    std::to_string(shape.doubledOpens) + ")");
-          check(!shape.track0Forever,
-                "218: the flute track (0) does NOT repeat for ever -- its `$F0 07` is a counted loop");
+          // TWO `0xC8` AT ONE TICK IS NOT THE OLD DEFECT ANY MORE. That bug was a source `$F0` plus the
+          // converter's driver-wrap fallback at the same tick, and it doubled a loop that should have been
+          // one. But the SOURCE ALSO NESTS: track 1's stream opens two loops at tick 5784 with no tick
+          // between them, which is legal and must be emitted. So the assertion that matters is BALANCE --
+          // every close has an open and every open is closed -- not the count of opens at a tick.
+          check(shape.unbalanced == 0,
+                "218: every `0xC8` is closed and no `0xC9`/`0xCA` closes nothing (unbalanced: " +
+                    std::to_string(shape.unbalanced) + ")");
+          check(shape.countedPairs >= 4,
+                "218: the source's counted `$F0` loops all reach the output (pairs: " +
+                    std::to_string(shape.countedPairs) + ")");
+          // THE FOUR COUNTED LOOPS, at the ticks the raw bytes put them at. `$1C65 F0 07`, `$1C6D F0 07`,
+          // `$1C75 F0 07` and `$1C7D F0 03` are track 0's own stream, and the walk used to stop at the FIRST
+          // of them; see the revisit-cap note in `akao_snes_v3.cpp`.
+          check(shape.openTicks.count(3840) != 0 && shape.openTicks.count(3984) != 0 &&
+                    shape.openTicks.count(4128) != 0 && shape.openTicks.count(4272) != 0,
+                "218: track 0's four counted loops open at 3840/3984/4128/4272");
+          // THE FLUTE'S `$F0 07` IS COUNTED, AND ITS FOR-EVER LOOP IS THE `$FA` FAR LATER. This is the
+          // distinction the user's report was about ("the flute gets stuck in a loop"): the tiny 24-tick
+          // `$F0 07` must repeat its seven passes and STOP, and the track's for-ever back-edge belongs to the
+          // `$FA Goto` at `$1D78` (converted tick 17328), which is the song's real repeat -- the phrase the
+          // flute plays under the string ending. Asserting "track 0 has no `0xCA` at all" would now be wrong,
+          // because the walk reaches that `$FA`; asserting WHERE the `0xCA` is says the right thing, and it
+          // fails if the `$F0`'s own loop becomes the for-ever one again.
+          bool forEverAtTheCountedLoop = false;
+          for (const std::int32_t tick : shape.track0ForEverTicks) {
+            if (tick <= 4272) forEverAtTheCountedLoop = true;
+          }
+          check(!forEverAtTheCountedLoop,
+                "218: the flute's counted `$F0 07` loops are NOT the for-ever one (their ticks are "
+                "3840/3984/4128/4272; the `0xCA` is at " +
+                    std::to_string(shape.track0ForEverTicks.empty() ? -1 : shape.track0ForEverTicks.back()) +
+                    ")");
           check(shape.forever > 0,
                 "218: the tracks that really loop for ever still do (counted " +
                     std::to_string(shape.forever) + ")");
@@ -598,9 +680,9 @@ int main() {
           check(shape.forever >= 6,
                 "107: the `$FA`-wrapped tracks keep their back-edge (counted " +
                     std::to_string(shape.forever) + ")");
-          check(shape.doubledOpens == 0,
-                "107: no track opens two loops at one tick (doubled: " +
-                    std::to_string(shape.doubledOpens) + ")");
+          check(shape.unbalanced == 0,
+                "107: every `0xC8` is closed and no `0xC9`/`0xCA` closes nothing (unbalanced: " +
+                    std::to_string(shape.unbalanced) + ")");
         }
       }
     }

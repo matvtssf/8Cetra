@@ -110,7 +110,12 @@ int main() {
   // `Tenderness in the Air` 340 -> 456, so both pins fail if the condition is removed (they fall back to 211 and
   // 340). `tailTracks` below pins the other direction: the condition must still DROP for the tracks whose
   // pre-loop material is a contiguous run of the body, so a version that keeps everything fails there.
-  const std::vector<std::pair<std::size_t, int>> pinnedSongs = {{7, 291}, {10, 456}};
+  //
+  // AND `Victory's Fanfare` MOVED AGAIN, 291 -> 304, when the revisit cap learned to CLOSE a counted loop it
+  // cannot finish and resume past it instead of ending the track (`akao_snes_v3.cpp`). That is the recovery
+  // direction: the walk now reads music it used to cut away. `Tenderness in the Air` did not move, so the pin
+  // still separates the two songs rather than tracking a global drift.
+  const std::vector<std::pair<std::size_t, int>> pinnedSongs = {{7, 304}, {10, 456}};
   int tailTracks = 0;
   for (std::size_t index = 0; index < snes::kFf5RomSongs.size(); ++index) {
     const auto spc = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[index]);
