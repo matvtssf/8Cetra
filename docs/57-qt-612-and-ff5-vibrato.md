@@ -489,7 +489,56 @@ round.
 
 ---
 
-## 10. What this round did NOT finish
+## 10. The Silent Beyond's bend-slur is now an FF7 slur, because a tie has no pitch and a slur does
+
+The user's second half of item 1: *"The Silent Beyond uses pitch bends near the end that simulate the
+slurring. It'd be nice to have a special case here where we treat it like FF6 and FF7 slurring."*
+
+**The figure.** The driver's `$D6` retunes the SOUNDING voice (`$FB41 += operand2`, then the pitch register is
+recomputed — §4) and the sequence then holds that voice with a TIE, so the stream reads
+`note, $D6, tie, $D6, tie, ...`: **one voice, one attack, repeatedly retuned**. The Silent Beyond's strings do
+exactly this, 44 slides across the song.
+
+**What FF6 and FF7 call that.** docs/55 measured both: the voice is held, the key-off is skipped, and the
+next note RETUNES the sounding voice instead of re-attacking it. FF7 writes it as `0xCC SlurOn` ... `0xCD
+SlurOff` **with the retuned keys as real notes inside the span** — and FF6's converter already turns FF6's
+slur-flag run into exactly that span (`akao_snes_v4_convert.cpp`, Rule S-1). **A tie has no pitch of its own
+and a slur does**, which is why a tie was the wrong event for this figure: the pitch the driver actually plays
+was only in the `0xA4` operand, not in the note stream.
+
+**The conversion.** The FF5 walk now accumulates a `$D6`'s interval in the already-decoded signed semitones
+and, when the next hold arrives, emits
+
+* `0xCC SlurOn` once per run,
+* **a NOTE at `soundingKey + accumulatedBend`** instead of the tie,
+* and `0xCD SlurOff` at the next new attack or rest — with a track-end close as well, so an open span cannot
+  leak past the track's own `End` (the same rule the loop stack already follows).
+
+A new attack or a rest ends the span because the voice is released there; the accumulated bend carries
+forward across a run, because a phrase bends repeatedly without re-attacking.
+
+**Measured, and the negative control matters more than the positive one:**
+
+| song | `$D6` in the source | `SlurOn` emitted |
+|---|---|---|
+| `218 The Silent Beyond` | **44** | **14** |
+| `213 Intension of the Earth` | 280 | 60 |
+| `216 The Decisive Battle` | 6 | 6 |
+| **`107 The Battle`** | **0** | **0** |
+
+`107 The Battle` — the user's own example of the *other* complaint — carries no `$D6` at all, so it comes
+through this change untouched; that is the negative control, and `SlurOn` can never outnumber `$D6` for any
+song, because a span is only ever opened by a slide that retuned a held voice.
+
+`tests/ff5_convert.cpp` gains **7 checks**: Silent Beyond's spans exist, every `SlurOn` is closed, **no span
+still holds a tie**, no span is empty, every slurred note is a bend within an octave of the key it retunes,
+and the two controls above. `ff5_convert`: **114 passed, 0 failed**; the suite is **84/84**. The PSF export
+still round-trips — `ff5_export_1to1.py` reports **"every track's musical identity (tick, opcode, key)
+identical: True"** with the spans in place, so the new opcodes survive the container.
+
+---
+
+## 11. What this round did NOT finish
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 

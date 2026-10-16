@@ -695,6 +695,27 @@ struct Build {
   int decay = 8;     // S-DSP DR 7 through kFf5DecayRateToFf7 (docs/46 section 5.3)
   int sustain = 15;  // S-DSP SL 7 through (SL*2)+1, full volume (docs/46 section 5.2)
   bool haveSounding = false;
+  // ---- THE "BEND A HELD VOICE" SLUR, WHICH IS FF5's OWN FIGURE FOR WHAT FF6 AND FF7 CALL A SLUR ------
+  //
+  // THE USER: *"The Silent Beyond uses pitch bends near the end that simulate the slurring. It'd be nice to
+  // have a special case here where we treat it like FF6 and FF7 slurring."*
+  //
+  // WHAT THE FIGURE IS. The driver's `$D6` retunes the sounding voice (`$FB41 += operand2`, then the pitch
+  // register is recomputed) and the sequence holds that voice with a TIE across it. So the notes are:
+  // note, `$D6`, tie, `$D6`, tie, ... -- ONE voice, one attack, repeatedly retuned. The Silent Beyond's
+  // strings do exactly this: 44 `$D6` events, all `$D6 00 xx`, each followed by a tie.
+  //
+  // WHAT FF6 AND FF7 DO, and docs/55 measured both: the voice is held, the key-off is skipped, and the next
+  // note RETUNES the sounding voice instead of re-attacking it. FF7 writes that as `0xCC SlurOn` .. `0xCD
+  // SlurOff` with the retuned keys as real NOTES inside the span, and the FF6 converter already turns FF6's
+  // flag-run into exactly that span (`akao_snes_v4_convert.cpp`).
+  //
+  // SO A TIE THAT FOLLOWS A SLIDE IS A SLURRED NOTE, NOT A TIE: a tie has no pitch of its own and a slur
+  // does. Emitting the bent key as a NOTE inside a `0xCC`..`0xCD` span gives the player the retune it needs
+  // and the piano roll the figure the user asked for, while a tie would keep both silent about the pitch.
+  int slurBentSemitones = 0;   // `$D6` intervals accumulated since the last note byte
+  int slurSoundingKey = -1;    // the key the voice is sounding at, before those intervals
+  bool slurOpen = false;
   double currentBpm = 120.0;
   std::vector<std::uint8_t> loopCounts;
 
@@ -785,6 +806,12 @@ void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tall
     const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, ff5Ticks);
 
     if (kind == Kind::Note && part == 0) {
+      // A NEW ATTACK ENDS ANY SLUR. FF7's `0xCC` is a span and a re-attacked voice is no longer slurred, so
+      // the span is closed BEFORE this note rather than left open across it.
+      if (build.slurOpen) {
+        build.pushRaw(0xCD, Category::Control, "SlurOff", {});
+        build.slurOpen = false;
+      }
       const int clamped = std::clamp(key, 0, kFf5Ff7KeyMax);
       if (clamped != key) {
         // COUNTED, NOT SILENT. The ceiling is 191 and it is derived in the header from the format's own
@@ -794,9 +821,33 @@ void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tall
       ensureOctave(build, clamped / 12);
       build.pushNote(ff5Ff7NoteOpcode(clamped, index), Category::Note, "Note", ticks, clamped);
       build.haveSounding = true;
+      build.slurSoundingKey = clamped;
+      build.slurBentSemitones = 0;
     } else if (kind == Kind::Rest) {
+      // A REST ENDS THE SLUR, for the same reason a new attack does: the voice is released.
+      if (build.slurOpen) {
+        build.pushRaw(0xCD, Category::Control, "SlurOff", {});
+        build.slurOpen = false;
+      }
       build.pushNote(ff5Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1);
       build.haveSounding = false;
+      build.slurSoundingKey = -1;
+      build.slurBentSemitones = 0;
+    } else if (part == 0 && build.slurBentSemitones != 0 && build.haveSounding &&
+               build.slurSoundingKey >= 0) {
+      // THE SLURRED NOTE. The voice is already sounding, so this key is a RETUNE: open the span once, then
+      // write the bent key as a real note. `slurSoundingKey` carries the accumulated bend forward, because a
+      // phrase bends repeatedly without a new attack.
+      if (!build.slurOpen) {
+        build.pushRaw(0xCC, Category::Control, "SlurOn", {});
+        build.slurOpen = true;
+        tally.bump("$D6 + tie turned into an FF7 slur (a note that retunes the sounding voice)");
+      }
+      const int bent = std::clamp(build.slurSoundingKey + build.slurBentSemitones, 0, kFf5Ff7KeyMax);
+      ensureOctave(build, bent / 12);
+      build.pushNote(ff5Ff7NoteOpcode(bent, index), Category::Note, "Note", ticks, bent);
+      build.slurSoundingKey = bent;
+      build.slurBentSemitones = 0;
     } else {
       // A tie (and the tail of a split note) extends the note before it and keeps it sounding.
       build.pushNote(ff5Ff7TieOpcode(index), Category::Tie, "Tie", ticks, -1);
@@ -887,6 +938,11 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
       build.pushRaw(0xA4, Category::Control, "PitchSlide",
                     {static_cast<std::uint8_t>(length),
                      static_cast<std::uint8_t>(b)});
+      // AND THE BEND IS ACCUMULATED, because the same `$D6` is what retunes a HELD voice: the next tie, if
+      // there is one, is a slurred note at this offset from the sounding key. See `Build::slurBentSemitones`.
+      // The signed operand is exactly the note number's offset (`$FB41 += operand2`), so adding it to the
+      // sounding key is the key the driver will be playing when that tie arrives.
+      build.slurBentSemitones += static_cast<std::int8_t>(b);
       tally.bump("$D6 emitted with the driver's own counter (operand1 + 1 ticks) as FF7's length");
       tally.bump("$D6 semitone operand emitted RAW; hardware measured -5.02 semitones for a register ramp");
       break;
@@ -1739,6 +1795,14 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       build.loopCounts.pop_back();
       build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
       tally.bump("a $F0 with no matching $F1 closed with 0xCA LoopAgain at the track's end");
+    }
+    // AN OPEN SLUR IS CLOSED HERE TOO, for the same reason the loops are: an unclosed `0xCC` is a state this
+    // converter invented and the reader would carry past the track's own End, so the span is finished before
+    // whatever terminates the track.
+    if (build.slurOpen) {
+      build.pushRaw(0xCD, Category::Control, "SlurOff", {});
+      build.slurOpen = false;
+      tally.bump("a slur still open at the track's end was closed with 0xCD SlurOff");
     }
     if (driverWrapNeedsFallback && loopStartEmitted) {
       // A TRACK THAT LOOPS FOR EVER IS CLOSED WITH THE BACK-EDGE, NOT WITH `End`. The driver's `0xCA`

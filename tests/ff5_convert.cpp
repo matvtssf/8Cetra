@@ -327,6 +327,158 @@ int main() {
               std::to_string(predicted).substr(0, 6) + " s)");
   }
 
+  // --- THE `$D6` + TIE FIGURE IS A SLUR, AND IT IS EMITTED AS AN FF7 SLUR -------------
+  //
+  // THE USER: "The Silent Beyond uses pitch bends near the end that simulate the slurring. It'd be nice to
+  // have a special case here where we treat it like FF6 and FF7 slurring." The driver's `$D6` retunes the
+  // SOUNDING voice (`$FB41 += operand2`) and the sequence holds it with a TIE, so `note, $D6, tie, $D6, tie,
+  // ...` is ONE voice, one attack, repeatedly retuned. docs/55 measured that FF6 and FF7 spell that figure as
+  // a `0xCC SlurOn` .. `0xCD SlurOff` span whose retuned keys are real NOTES, and FF6's converter already
+  // emits exactly that. A tie has no pitch of its own; a slur does.
+  std::printf("\n=== $D6 + tie is a slur, not a tie ===\n");
+  {
+    struct SlurShape {
+      int opens = 0;
+      int closes = 0;
+      int spansWithTie = 0;
+      int spansWithNoNote = 0;
+      int leaps = 0;  // a "retune" that moved more than an octave is not a bend
+      int bentNotes = 0;
+    };
+    const auto slurShape = [](const akseq::codec::akao::Sequence& seq) {
+      SlurShape shape;
+      for (const auto& track : seq.tracks) {
+        bool inSpan = false;
+        int notesInSpan = 0;
+        int tiesInSpan = 0;
+        int lastKey = -1;
+        for (const auto& e : track.events) {
+          if (e.opcode == 0xCC) {
+            if (inSpan) ++shape.spansWithNoNote;  // an unclosed span before this one
+            ++shape.opens;
+            inSpan = true;
+            notesInSpan = 0;
+            tiesInSpan = 0;
+          } else if (e.opcode == 0xCD) {
+            ++shape.closes;
+            if (inSpan && notesInSpan == 0) ++shape.spansWithNoNote;
+            if (inSpan && tiesInSpan > 0) ++shape.spansWithTie;
+            inSpan = false;
+          } else if (inSpan && e.opcode == 0xCD) {
+            // unreachable; kept for clarity of the ordering above
+          } else if (inSpan) {
+            if (e.category == akseq::codec::akao::Category::Note) {
+              ++notesInSpan;
+              ++shape.bentNotes;
+              if (lastKey >= 0 && std::abs(e.key - lastKey) > 12) ++shape.leaps;
+              lastKey = e.key;
+            } else if (e.category == akseq::codec::akao::Category::Tie) {
+              ++tiesInSpan;
+            }
+          }
+          if (e.category == akseq::codec::akao::Category::Note) lastKey = e.key;
+        }
+        if (inSpan) ++shape.opens;  // an open span at the track's end is a leak
+      }
+      return shape;
+    };
+
+    bool ok = false;
+    const auto sb = readFile(std::string(dir) + "/218 The Silent Beyond.spc", &ok);
+    if (ok) {
+      const auto song = decodeFf5SpcSong(sb);
+      if (song.ok()) {
+        const auto seq = convertFf5SongToFf7(*song, {});
+        if (seq.ok()) {
+          const SlurShape shape = slurShape(*seq);
+          check(shape.opens > 0,
+                "218: the $D6 + tie figure reaches the output as a slur (opens " +
+                    std::to_string(shape.opens) + ")");
+          check(shape.opens == shape.closes,
+                "218: every SlurOn is closed by a SlurOff (opens " + std::to_string(shape.opens) +
+                    ", closes " + std::to_string(shape.closes) + ")");
+          check(shape.spansWithTie == 0,
+                "218: no slur span still holds a TIE -- the retuned keys are real notes (got " +
+                    std::to_string(shape.spansWithTie) + ")");
+          check(shape.spansWithNoNote == 0,
+                "218: every slur span holds at least one retuned note (empty spans: " +
+                    std::to_string(shape.spansWithNoNote) + ")");
+          check(shape.leaps == 0,
+                "218: every slurred note is a BEND -- within an octave of the key it retunes (leaps: " +
+                    std::to_string(shape.leaps) + ")");
+          check(shape.bentNotes > 0,
+                "218: the retunes are counted as notes (got " + std::to_string(shape.bentNotes) + ")");
+        }
+      }
+    }
+
+    // THE NEGATIVE CONTROL: a song with NO `$D6` at all must emit no slur, because the rule requires a slide
+    // to have retuned the voice in the first place. `107 The Battle` is that song -- MEASURED, its FF5 source
+    // carries no `$D6` whatsoever (census: no `0xD6` row), so it is the user's own example of the OTHER
+    // complaint and must come through this change untouched.
+    bool ok2 = false;
+    const auto tb = readFile(std::string(dir) + "/107 The Battle.spc", &ok2);
+    if (ok2) {
+      const auto song = decodeFf5SpcSong(tb);
+      if (song.ok()) {
+        int slides = 0;
+        for (const auto& t : song->tracks) {
+          for (const auto& e : t.events) {
+            if (e.opcode == 0xD6) ++slides;
+          }
+        }
+        check(slides == 0, "107: carries no $D6 at all (counted " + std::to_string(slides) + ")");
+        const auto seq = convertFf5SongToFf7(*song, {});
+        if (seq.ok()) {
+          const SlurShape shape = slurShape(*seq);
+          check(shape.opens == 0,
+                "107: no $D6, so no slur is invented (opens " + std::to_string(shape.opens) + ")");
+        }
+      }
+    }
+
+    // AND A STRUCTURAL BOUND FOR EVERY SONG THAT DOES CARRY THEM: `SlurOn` can never outnumber `$D6`, because
+    // each span is opened by a slide that retuned the held voice. This is the assertion that catches a rule
+    // that started inventing slurs from ties alone -- which is the failure mode that would rewrite songs the
+    // user never reported.
+    std::printf("\n-- every song: SlurOn cannot outnumber $D6 --\n");
+    {
+      struct SlideSong {
+        const char* file;
+        int expectSlides;
+      };
+      const SlideSong songs[] = {{"216 The Decisive Battle.spc", 6},
+                                 {"213 Intension of the Earth.spc", 280}};
+      for (const SlideSong& s : songs) {
+        bool ok3 = false;
+        const auto bytes = readFile(std::string(dir) + "/" + s.file, &ok3);
+        if (!ok3) {
+          std::printf("  (skipping: %s is not present)\n", s.file);
+          continue;
+        }
+        const auto song = decodeFf5SpcSong(bytes);
+        if (!song.ok()) continue;
+        int slides = 0;
+        for (const auto& t : song->tracks) {
+          for (const auto& e : t.events) {
+            if (e.opcode == 0xD6) ++slides;
+          }
+        }
+        const auto seq = convertFf5SongToFf7(*song, {});
+        if (!seq.ok()) continue;
+        const SlurShape shape = slurShape(*seq);
+        check(slides == s.expectSlides,
+              std::string(s.file) + ": $D6 count (got " + std::to_string(slides) + ")");
+        check(shape.opens <= slides,
+              std::string(s.file) + ": SlurOn (" + std::to_string(shape.opens) +
+                  ") does not outnumber $D6 (" + std::to_string(slides) + ")");
+        check(shape.opens == shape.closes,
+              std::string(s.file) + ": every SlurOn is closed (" + std::to_string(shape.opens) + " / " +
+                  std::to_string(shape.closes) + ")");
+      }
+    }
+  }
+
   // --- A COUNTED `$F0` LOOP MUST STAY COUNTED, AND A DRIVER WRAP MUST STAY FOR-EVER ------------------
   //
   // THE USER'S FLUTE REPORT: "The flute gets stuck in a loop (while the ending does loop and fade out, the
