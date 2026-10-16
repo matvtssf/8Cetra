@@ -189,23 +189,30 @@ constexpr int kFf6DepthFullScale = 128;   // depths at or above this get the nar
 constexpr int kFf7DepthMaxWithoutWideRange = 127;
 
 [[nodiscard]] std::uint8_t ff6DepthToFf7(std::uint8_t ff6Depth, Tally& tally) {
-  // THE DEPTH IS MEASURED NOW, ON BOTH SIDES, WHICH IS WHAT docs/50 SECTION 2.2 LEFT OPEN ("the
-  // cents-per-depth-unit relation is not established").
+  // THE DEPTH IS MEASURED NOW, ON BOTH SIDES -- AND MY FIRST CALIBRATION OF IT WAS TOO DEEP, WHICH THE USER
+  // CAUGHT BY EAR: "something seemed very slightly off for me ... ours seems slightly fast, and slightly deep".
   //
-  // OUR SIDE: `player.cpp` gives the narrow (bit-7-clear) branch an excursion of `65.1 cents * (raw & 0x7F) /
-  // 128` PEAK, i.e. 1.017 cents peak to peak per unit -- and a render confirms it: FF7 depth 20 measures
-  // 21 cents peak to peak on Gau's cello.
+  // THE USER'S OWN COMPARISON FILE (`cello_comparison_vibrato.wav`: take 1 ours, take 2 ChipSynth SFC) settles
+  // it. On the windows whose vibrato sidebands are SYMMETRIC -- i.e. a clean vibrato with no note change
+  // inside -- two independent methods agree on the rate and on the depth:
   //
-  // THE CARTRIDGE'S SIDE, from the pitch register under the driver's own LFO (scratch/lead/ff6_lfo_phase.py):
-  // `118 Gau` track 0, FF6 depth 18 -> 71 cents; `111 Shadow` track 0, FF6 depth 18 -> 57 cents. So FF6 depth
-  // 18 wants an FF7 depth of about 70 and 56 respectively, i.e. ~63 in the middle.
+  //     method            ours                     ChipSynth SFC
+  //     sidebands         6.25 Hz / 60-71 cents    5.62-5.67 Hz / 25-29 cents
+  //     autocorrelation   6.18-6.30 Hz             5.93 Hz
   //
-  // FF6's depth is the DIVISOR in the driver's law, so the mapping runs the OTHER WAY: the FF7 depth falls as
-  // the FF6 depth rises. The old code stated that direction and then contradicted it, mapping every common
-  // depth to a flat 20 (three times too shallow, which is the user's "not very deep") and scaling depths
-  // ABOVE the band *upward*, the wrong way. `k / depth` with k = 18 * 63 keeps the one measured point exact
-  // and gives the shape its own law implies; a second measured FF6 depth is what would confirm the curve.
-  constexpr int kFf6DepthToFf7Numerator = 18 * 63;
+  // So the rate is right within the target's grid (FF7's `6.25 / code` cannot express 5.6 Hz; code 1 = 6.25 is
+  // the nearest, +10 %, and that is the FF7 player's limit, not ours). THE DEPTH WAS 2.3x TOO DEEP: 63 -> 27.
+  //
+  // WHY THE FIRST NUMBER WAS WRONG. It came from the Mesen pitch trace, which reported 57-71 cents on `118
+  // Gau` -- but that window was chosen as "pitch within 6 % (+/-100 cents) of its start", which a PORTAMENTO
+  // fits as well as a vibrato does. The audio measurement cannot be fooled that way, and the SFC take is
+  // hardware: ~27 cents is the number to hit.
+  //
+  // THE RELATION ON OUR SIDE, unchanged and confirmed by a render: `player.cpp`'s narrow branch is
+  // `65.1 * (raw & 0x7F) / 128` cents PEAK, i.e. 1.017 cents peak to peak per unit. 27 units -> ~27 cents.
+  // FF6's depth is the DIVISOR in the driver's law, so the mapping runs the other way, and `k / depth` with
+  // k = 18 * 27 keeps the one audio-measured point and gives the shape its own law implies.
+  constexpr int kFf6DepthToFf7Numerator = 18 * 27;
   int depth = 0;
   if (ff6Depth <= 0) {
     // Depth 0 would divide by zero in the driver's rate law; the driver guards it. Treat it as the deepest

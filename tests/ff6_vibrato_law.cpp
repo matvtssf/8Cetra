@@ -105,11 +105,17 @@ int main() {
     check(rateCode == 1,
           "the emitted rate code is 1 (6.25 Hz), the nearest FF7 has to the cartridge's " +
               std::to_string(want.second) + " Hz");
-    // The cartridge measured 57..71 cents peak to peak for FF6 depth 18, and the player's narrow branch is
-    // 1.017 cents per unit, so the emitted depth must sit in the 54..70 window that reproduces it.
-    check(depth >= 54 && depth <= 70,
-          "the emitted depth is in the 54..70 window the cartridge's 57..71 cents asks for (the old flat 20 "
-          "became 21 cents)");
+    // THE DEPTH TARGET COMES FROM THE USER'S OWN A/B FILE (`cello_comparison_vibrato.wav`, take 1 ours, take 2
+    // ChipSynth SFC). On the windows whose vibrato sidebands are symmetric -- a clean vibrato, no note change
+    // inside -- the SFC measures 25-29 cents peak to peak, and our player turns a FF7 depth into 1.017 cents
+    // per unit. So the emitted depth must sit near 27, and the window below is the measurement +/- a margin.
+    //
+    // MY FIRST CALIBRATION SAID 63 AND WAS 2.3x TOO DEEP. It came from the Mesen pitch trace, whose "held note"
+    // window allowed +/-100 cents of drift -- which a portamento fits as well as a vibrato.
+    check(depth >= 22 && depth <= 34,
+          "the emitted depth is in the 22..34 window the SFC's 25-29 cents asks for (" +
+              std::to_string(depth) + "); the flat 20 it started at gave 21 cents and the 63 I first "
+              "calibrated gave 64");
   }
 
   if (g_failures == 0) std::printf("ff6_vibrato_law: PASS\n");
