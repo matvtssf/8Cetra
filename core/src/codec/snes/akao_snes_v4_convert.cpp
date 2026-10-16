@@ -720,6 +720,23 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         hasLoop ? static_cast<std::uint32_t>(std::max(0, source.loopTick)) : 0;
     bool loopMarked = false;
 
+    // ---- WHICH NOTE-CLASS BYTES GO INSIDE A `0xCC`..`0xCD` WINDOW -------------------------------------
+    //
+    // THE STICKY FLAG DECIDES, AND THAT IS A MEASUREMENT RATHER THAN A PREFERENCE. The alternative -- "the
+    // one-shot gate decides, so only the note right after each `$E4` is suppressed" -- was implemented,
+    // measured, and REVERTED: on "119 The Serpent Trench" (an `$E4` every two notes) a live Mesen watch found
+    // voices 1 and 2 taking ~23 KON writes against ~650 large pitch jumps over ~42 s, i.e. about 7% of their
+    // ~250 notes re-attacked, where the gate rule predicts one in two. The driver's own reason is in the
+    // key-off gate: while the slur/legato flag is set, every note byte re-sets the held latch `$0059`
+    // (`$04BF`), so the voice is never released and each following note is RETUNED rather than re-attacked.
+    // `Ff6Note::keyOnSuppressed` records the gate's own answer and is reported in the tally, because the
+    // difference between the two rules is exactly what the user heard.
+    //
+    // WHAT DOES END A RUN is the REST, and the decoder clears BOTH flags (and the gate) before it stamps
+    // the rest byte, so a run closes BEFORE the rest that ended it rather than at the next note. That is the
+    // fix for "where they stop in the original sequence, they continue in ours": it left the window open
+    // across the rest, which also merged two separate figures into one whenever a `$E4`/`$E6` followed it.
+
     for (const MergeItem& item : timeline) {
       // Advance the build's clock to the item's tick. In a well-formed track this is exact: the notes
       // already carry their own cumulative ticks and the commands sit between them. A command that
@@ -790,11 +807,21 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         // stubs (`$0FD3`) that clear nothing, and only a REST clears the flag (docs/49 section 8.4). So a
         // run ends where the decoder says it ends, and a `$E4` with no note after it emits nothing.
         //
-        // ONLY NOTES START OR END A RUN. A tie or a rest is not a key-on, so neither can be slurred INTO
-        // and neither should close the state by itself; the next NOTE decides, and if the flag was cleared
-        // in between then that is where the `0xCD` lands. Nothing re-attacks in between, so the emitted
-        // state is in force exactly over the notes the driver held.
-        if (kind == Kind::Note) {
+        // EVERY NOTE-CLASS BYTE DECIDES, INCLUDING THE REST THAT ENDS THE RUN. The first version ran this
+        // check on `Kind::Note` only, on the reasoning that "a tie or a rest is not a key-on, so the next
+        // NOTE decides where the `0xCD` lands". That is what put a rest INSIDE the window: the decoder clears
+        // both flags while it processes the rest byte (docs/49 section 8.1, `$04B0`/`$04B3`), so the rest is
+        // where the run ends and it is not a slurred event itself -- and the user's words for it were "if a
+        // stop happens on a note, it technically needs to stop before that note". Holding the run open across
+        // the rest also MERGED two separate figures into one window whenever a `$E4`/`$E6` followed the rest,
+        // which is the "strings are over slurring" report: the amber region and its arcs ran over silence and
+        // into the next section.
+        //
+        // A TIE still cannot open or close anything by itself: the tie class does not touch the flags, so a
+        // tie carries whatever state is in force and this comparison is a no-op for it.
+        {
+          // The sticky flag, cleared by a rest in the decoder -- see the block before the timeline walk for
+          // why the one-shot gate is NOT what decides the extent.
           const bool wantSlur = note.slur || note.legato;
           if (wantSlur != build.slurEmitted) {
             if (wantSlur) {

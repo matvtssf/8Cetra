@@ -272,6 +272,10 @@ struct TrackState {
   int lastProgram = -1;
   bool slur = false;
   bool legato = false;
+  // THE ONE-SHOT SLUR GATE (`$005D`/`$005E`). `$E4` clears it; the first note whose attack it suppresses
+  // consumes it; and a note arriving with the gate already consumed re-keys (`$0473 bne $0490`). `$E6` has
+  // no gate at all (docs/49 sections 8.2/8.3).
+  bool slurGate = false;
   bool echoOn = false;
   bool noiseOn = false;
   bool pitchModOn = false;
@@ -500,6 +504,31 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         const Ff6NoteClass cls = ff6ClassifyNoteOpcode(opcode);
         const int duration = ff6LengthForIndex(out.tables.noteLengths, durIndex);
 
+        // A REST CLEARS **BOTH** FLAGS, AND IT CLEARS THEM BEFORE THE BYTE IS STAMPED. That second half is
+        // the fix for "the strings are over slurring when they're not supposed to": the driver's gate
+        // (`$04A7`-`$04C2`, docs/49 section 8.1) sends the NOTE class to `$04B6` and the TIE class to
+        // `$04E3`, and only the REST class reaches the two clears --
+        //     $04B0  tclr1 !$005b    ; clear SLUR
+        //     $04B3  tclr1 !$005f    ; clear LEGATO
+        // -- so the rest is where a run ends, and it is NOT a slurred event itself. Clearing after the stamp
+        // (the first version) left the rest carrying the old flags, which made the emitter keep the run open
+        // ACROSS it: two slur figures separated by a rest came out as one window, extending the slur over the
+        // rest and into the following notes' region. `$E5`/`$E7` are four-byte `ret` stubs at `$0FD3` and
+        // clear nothing, so the rest is the only terminator for both flags.
+        //
+        // AND THE RUN ITSELF IS CONTINUOUS -- length was never the defect. A live Mesen watch of
+        // `FF6SNES/119 The Serpent Trench.spc` (2500 sampled frames, `scratch/lead/ff6_live_slur_rekey.py`)
+        // found voices 1 and 2 retuned 445 times each against 21 KON writes while the `$E4` flag was set, so
+        // `$E4` really does slur a whole run. The bug was only ever the END of the run: with the legato flag
+        // left set past every rest, songs that use `$E6` converted to one `0xCC` per track (11380 flagged
+        // notes before this change, 9929 after; 1677 rests inside a window before, 913 after the clear and 0
+        // once the emitter ends the run before the rest).
+        if (cls == Ff6NoteClass::Index13 && kFf6Index12IsTie) {
+          state.slur = false;
+          state.legato = false;
+          state.slurGate = false;
+        }
+
         Ff6Note note;
         note.tick = tick;
         note.address = pc;
@@ -511,6 +540,14 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         note.program = state.lastProgram;
         note.slur = state.slur;
         note.legato = state.legato;
+        // WHETHER THIS NOTE'S ATTACK IS SUPPRESSED, which is the one-shot gate's business and not the
+        // flag's: legato suppresses every note while it is set; slur suppresses only the first note after
+        // the `$E4` that armed the gate, and the note that consumes it is the LAST one suppressed until the
+        // next `$E4` re-arms it. Counting the whole flagged run instead is what slurred Awakening's strings.
+        if (cls == Ff6NoteClass::Note) {
+          note.keyOnSuppressed = state.legato || (state.slur && state.slurGate);
+          if (state.slur && state.slurGate) state.slurGate = false;
+        }
         note.key = (cls == Ff6NoteClass::Note) ? state.octave * 12 + noteIndex + state.transpose : 0;
         track.notes.push_back(note);
 
@@ -523,10 +560,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             if (kFf6Index12IsTie) ++out.restCount; else ++out.tieCount;
             break;
         }
-        // ONLY A REST CLEARS THE SLUR FLAG (docs/49 section 8). `$E5`/`$E7` are `ret` stubs and do
-        // nothing at all, so a decoder that clears on them keeps a slur running across a rest that the
-        // hardware ends — which is a wrong articulation on every note after it.
-        if (cls == Ff6NoteClass::Index13 && kFf6Index12IsTie) state.slur = false;
+        // The rest's own flag clearing happens ABOVE, before the note is stamped -- see the comment there.
 
         track.endTick = tick + duration;
         tick += duration;
@@ -723,11 +757,19 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           // `0xCC`) the two readings would agree on the emission and disagree on the census.
           state.slur = true;
           state.legato = false;
+          // THE GATE IS ARMED HERE AND CONSUMED BY ONE NOTE (`$15BD tclr1 !$005d`, then `$0475`). This is
+          // the whole of "slurs were too aggressive": without the gate, every note of the flagged run was
+          // treated as slurred, so Awakening's six `$E4`s over a 55-note string line produced ONE 3840-tick
+          // window instead of six short figures.
+          state.slurGate = true;
           break;
         case 0xE5: break;                                              // SlurOff: a `ret` stub, does nothing
         case 0xE6:  // LegatoOn
+          // Legato is tested FIRST in the key-on decision and has NO one-shot gate, so every note while it
+          // is set is suppressed until a rest clears it (docs/49 section 8.4).
           state.legato = true;
           state.slur = false;
+          state.slurGate = false;
           break;
         case 0xE7: break;                                              // LegatoOff: the same stub
         case 0xE8: break;                                              // OnetimeDuration

@@ -209,6 +209,15 @@ struct Ff6Note {
   // so the state at the note is the only faithful record of it (docs/49 section 8, docs/50 Rule S-1).
   bool slur = false;
   bool legato = false;
+  // WHETHER THIS NOTE'S ATTACK WAS SUPPRESSED -- which is NOT the same question as "was the flag set".
+  // `$E4 SlurOn` clears a ONE-SHOT gate (`$005D`/`$005E`) and the key-on decision consumes it
+  // (`$0475 or $8f,$5d`), so only the FIRST note after an `$E4` is retuned instead of re-attacked; a later
+  // note while the flag is still set takes the full re-key at `$0473 bne $0490`. `$E6 LegatoOn` is tested
+  // first and has NO gate, so every note while it is set is suppressed. This field is what the converter
+  // must window, because the user's report was exactly that difference: The Serpent Trench writes `$E4`
+  // before EVERY note (one continuous slur), while Awakening writes it six times across a 55-note string
+  // line (six slurred notes, the rest re-attacked).
+  bool keyOnSuppressed = false;
 };
 
 struct Ff6Event {

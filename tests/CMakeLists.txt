@@ -1,3 +1,14 @@
+# THE FF6 SLUR WINDOWS, pinned by the check the pre-fix tree fails: no REST may lie inside a
+# `0xCC`..`0xCD` window (the driver clears BOTH flags at the rest), the span rule holds inside and outside,
+# and 119 The Serpent Trench keeps the continuous run the Mesen watch measured. Needs the ROM, so it exits
+# 3 and CTest SKIPs without it.
+add_executable(ff6_slur_windows ff6_slur_windows.cpp)
+target_link_libraries(ff6_slur_windows PRIVATE akseq_core)
+target_compile_options(ff6_slur_windows PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff6_slur_windows PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME ff6_slur_windows COMMAND ff6_slur_windows)
+set_tests_properties(ff6_slur_windows PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 SLOT TABLE'S INDEX SPACE. The slot map stores a 0-based POSITION into `kFf5LibrarySamples[]`,
 # but the library JSON's `index` field is 1-based, and the generator used to store that field instead. Every
 # slot then resolved to the NEXT sample in the library -- which the user heard as "samples are still
