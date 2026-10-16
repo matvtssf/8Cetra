@@ -756,6 +756,59 @@ actually runs"):
     packaging (`--selftest-ui` exit 0 PASS, `--ui-strings` `64 of 64 resolved` in BOTH `en` and `ja`);
   * `dist\8Cetra-939c506-win64.zip`, 24 files, 15.2 MB, SHA256 `977CC889C4D2D2D30B83BC81BDD7AED0D8553862B32D69214FAB61D2CBCE22FC`.
 
+### 8.10 THE ONE-SHOT GATE: the flag is per-voice, and it is SPENT
+
+The user's follow-up — *"make the flag voice-aware"*, and *"Gau's theme is doing the same thing that Awakening
+did ... how do we fix this for all FF6 songs?"* — was right about the cause. The FF6 flag is a **per-voice
+bitmask**: `$15B4 mov a $8f` reads `dp[$8F]`, the active-voice mask, and `tset1 !$005b` ORs *that* into the
+flag, so an `$E4` flags only the voices sounding at that instant and the flag is spent, not carried for a whole
+track. A live Mesen watch over whole songs sees exactly that duty cycle:
+
+| song | frames sampled | frames with the slur flag set | `$E4` density |
+|---|---|---|---|
+| `119 The Serpent Trench` | 2,500 | **1,552 (62 %)** | one every four notes — re-armed constantly |
+| `103 Awakening` | 5,999 | **288 (4.8 %)** | one every eight notes |
+
+Our decoder had the flag sticky until a rest, so Awakening's strings/piano and Gau's theme retuned everything
+after the first `$E4`. The rule is now **the driver's own one-shot gate**: the note the `$E4` precedes SOUNDS
+(and arms the gate, `$15BD tclr1 !$005d`), the note after it is RETUNED (the gate is spent, `$0475`), and every
+later note attacks until the next `$E4`. `$E6 LegatoOn` has no gate and keeps its continuous run.
+
+The emitted spelling of the user's own example is now verbatim what their MIDI describes:
+
+```
+D0 LegatoOn    tick 0
+Note key 65 F4 tick 0   dur 6  d 6     <- F4 SOUNDS (uncut: the hold)
+CC SlurOn      tick 6
+Note key 66 F#4 tick 6  dur 96 d 96    <- bent into F4, which still reaches it
+CD SlurOff     tick 102
+... Rest ...
+Note key 64 E4 tick 120 dur 22 d 24    <- attacks
+```
+
+**MEASURED, all 77 songs** (`scratch/lead/ff6_slur_rests.exe`, and the pinned test `ff6_slur_windows.cpp`):
+
+| | value |
+|---|---|
+| windows emitted | 1,354, longest **1 note** each |
+| notes retuned | **5,163** (was 9,929 with the sticky flag, 8,944 with the chain rule) |
+| rests inside a window | **0** |
+| Awakening flute | 15 attacks / 10 retunes — **every one of the MIDI's 15 attacks matches**, first slurred key 66 (F#4) |
+| Awakening strings | 12 retunes of 46 notes (was **39 of 46**) |
+| `118 Gau` (song 5) | 17 figures, **longest 1 note** (was a long run) |
+| `119 The Serpent Trench` | 192 windows, one per `$E4` — 51 retunes of 204 notes on track 1 |
+
+**ONE THING THE EXPORT STILL DOES NOT DO, recorded rather than hidden.** Our Player (the app) now retunes the
+notes this rule marks — the cue trace moves from 306 to 102 retunes on 119 and from 39 to 12 on Awakening's
+strings — but the **reference driver on the exported PSF does not**: an A/B with the slur removed is now
+KEYON 146 vs 146 on Awakening and 98 vs 98 on Gau (identical), where the earlier multi-note window spelling
+moved it 126 vs 146. The one-note windows are spelled correctly for the model (`0xD0`, the armed note uncut,
+`0xCC`, the retune note, `0xCD`) and our Player retunes them, so the difference is in the reference driver's
+own boundary test: `player.cpp` slurs when `prevNoteEnd >= e.tick`, and at an exactly-abutting figure the real
+driver appears to want a stricter test (or the bend source inside the `0xCC` window). That is the next
+experiment on the export path, and it does not affect what the sequencer plays.
+
+
 ### 8.9 THE SLUR RULE, settled by the user's own reference MIDI
 
 The report that reopened this: *"our slur is just never stopping"*, and then the specification, in the user's

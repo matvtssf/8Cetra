@@ -748,12 +748,19 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
       return (n.cls == Ff6NoteClass::Index13) == kFf6Index12IsTie;
     };
     // `retune[i]`: this note retunes a voice that is still sounding instead of attacking it.
+    //
+    // THE `$E4` GATE IS ONE-SHOT, so `slurRetune` marks exactly the one note the gate is spent on -- the note
+    // after the one the `$E4` preceded. Under `$E6 LegatoOn` there is no gate: every note of the run retunes
+    // while the previous one still sounds, which is the continuous legato that flag describes.
     std::vector<char> retune(notes.size(), 0);
     for (std::size_t i = 0; i < notes.size(); ++i) {
       const Ff6Note& n = notes[i];
       if (n.cls != Ff6NoteClass::Note) continue;
-      if (!(n.slur || n.legato)) continue;   // the flag is what makes a hold legal at all
-      if (n.slurArmed) continue;             // an `$E4` starts a figure: its own note ATTACKS
+      if (n.slurRetune) {
+        retune[i] = 1;
+        continue;
+      }
+      if (!n.legato) continue;  // no `$E4` gate and no legato: this note attacks
       if (i == 0) continue;
       const Ff6Note& prev = notes[i - 1];
       if (isRestByte(prev)) continue;

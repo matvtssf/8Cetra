@@ -275,7 +275,9 @@ struct TrackState {
   // THE ONE-SHOT SLUR GATE (`$005D`/`$005E`). `$E4` clears it; the first note whose attack it suppresses
   // consumes it; and a note arriving with the gate already consumed re-keys (`$0473 bne $0490`). `$E6` has
   // no gate at all (docs/49 sections 8.2/8.3).
-  bool slurGate = false;
+  // The one-shot gate's progress: 0 = no $E4 has armed it, 1 = armed and waiting for the note it makes
+  // ATTACK, 2 = that note took it and the gate is waiting for the one note it RETUNES. $E6 never arms it.
+  int slurGateArmed = 0;
   bool echoOn = false;
   bool noiseOn = false;
   bool pitchModOn = false;
@@ -526,7 +528,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         if (cls == Ff6NoteClass::Index13 && kFf6Index12IsTie) {
           state.slur = false;
           state.legato = false;
-          state.slurGate = false;
+          state.slurGateArmed = 0;
         }
 
         Ff6Note note;
@@ -540,15 +542,18 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         note.program = state.lastProgram;
         note.slur = state.slur;
         note.legato = state.legato;
-        // THE `$E4` FIGURE'S FIRST NOTE. `$E4` clears the one-shot gate (`$15BD tclr1 !$005d`) and the note
-        // written after it is what the figure starts on: it SOUNDS, and the note after it is bent into it
-        // without a new attack. So one `$E4` slurs TWO notes and no more. The sticky flag stays set until a
-        // rest and therefore cannot say where a figure ends -- which is exactly the user's report, "our slur
-        // is just never stopping". `$E6 LegatoOn` has no gate and keeps its whole run until a rest, so it is
-        // NOT stamped here; callers read `legato` for that.
+        // THE `$E4` FIGURE, note by note: the note written after the `$E4` SOUNDS and arms the gate; the note
+        // after THAT is retuned into it (the gate's one-shot is spent there); a later note attacks until the
+        // next `$E4` re-arms. `$E6 LegatoOn` has no gate: every note of its run is retuned while the previous
+        // one sounds, which is the continuous legato its flag describes.
         if (cls == Ff6NoteClass::Note) {
-          note.slurArmed = state.slur && state.slurGate;
-          if (state.slur && state.slurGate) state.slurGate = false;
+          if (state.slur && state.slurGateArmed == 0) {
+            note.slurArmed = true;      // the `$E4`'s own note: it ATTACKS
+            state.slurGateArmed = 1;    // and the gate is now waiting for the note to spend it on
+          } else if (state.slur && state.slurGateArmed == 1) {
+            note.slurRetune = true;     // bent into the note before it -- the gate is spent here
+            state.slurGateArmed = 2;
+          }
         }
         note.key = (cls == Ff6NoteClass::Note) ? state.octave * 12 + noteIndex + state.transpose : 0;
         track.notes.push_back(note);
@@ -763,7 +768,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           // the whole of "slurs were too aggressive": without the gate, every note of the flagged run was
           // treated as slurred, so Awakening's six `$E4`s over a 55-note string line produced ONE 3840-tick
           // window instead of six short figures.
-          state.slurGate = true;
+          state.slurGateArmed = 0;  // re-armed below by the note this $E4 precedes
           break;
         case 0xE5: break;                                              // SlurOff: a `ret` stub, does nothing
         case 0xE6:  // LegatoOn
@@ -771,7 +776,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           // is set is suppressed until a rest clears it (docs/49 section 8.4).
           state.legato = true;
           state.slur = false;
-          state.slurGate = false;
+          state.slurGateArmed = 0;
           break;
         case 0xE7: break;                                              // LegatoOff: the same stub
         case 0xE8: break;                                              // OnetimeDuration

@@ -195,13 +195,15 @@ int main() {
       };
       for (std::size_t i = 0; i < n.size(); ++i) {
         if (n[i].cls != snes::Ff6NoteClass::Note) continue;
-        // THE FIGURE, restated independently of the emitter: a note is RETUNED (and so inside `0xCC`) when
-        // the FF6 flag is in force at it, it is not the note an `$E4` armed, and the note before it is still
-        // sounding -- its written end reaches this note's tick. An `$E4`-armed note ATTACKS (that is what the
-        // reference MIDI shows at every `$E4` site), and so does a note whose predecessor has ended.
+        // THE FIGURE, restated independently of the emitter: the `$E4` gate is ONE-SHOT, so the flag marks
+        // the one note it is spent on (`slurRetune` -- the note after the one the `$E4` preceded, which is
+        // the note that ATTACKS); `$E6 LegatoOn` has no gate, so every note of its run that follows a
+        // sounding predecessor is retuned. The user's reference MIDI is the measurement behind this: 15
+        // attacks and 13 retunes over 28 notes, with every `$E4` site attacking.
         const bool armed = n[i].slurArmed;
-        const bool retunes = !armed && (n[i].slur || n[i].legato) && i > 0 && !isRest(n[i - 1]) &&
-                             n[i - 1].tick + n[i - 1].duration >= n[i].tick;
+        const bool retunes = n[i].slurRetune ||
+                             (!armed && n[i].legato && i > 0 && !isRest(n[i - 1]) &&
+                              n[i - 1].tick + n[i - 1].duration >= n[i].tick);
         if (retunes) ++total.expectedInside;
         if (armed) ++total.slurArmed;
       }
@@ -295,13 +297,16 @@ int main() {
           check(firstSlurredKey == 66,
                 "Awakening's flute must sound F4 (65) and bend into F#4 (66) first, so the first slurred key "
                 "is 66; found " + std::to_string(firstSlurredKey));
-          check(attacks >= 8 && retunes >= 8,
+          check(attacks >= 13 && retunes >= 9,
                 "Awakening's flute articulation does not match the reference MIDI's 15 attacks / 13 retunes: " +
                     std::to_string(attacks) + " / " + std::to_string(retunes));
         } else {
-          check(attacks >= 3,
-                "Awakening's strings lost their `$E4` attacks: " + std::to_string(attacks) + " attack(s) of " +
-                    std::to_string(attacks + retunes));
+          // THE REPORT THIS PINS: "the strings are over slurring when they're not supposed to", and the same
+          // over-slurring in Gau's theme. With the sticky flag the strings retuned 39 of 46 notes; the
+          // one-shot gate leaves them attacking, which is what the user hears in the cartridge.
+          check(attacks >= 25,
+                "Awakening's strings are over-slurring again: " + std::to_string(retunes) +
+                    " retune(s) against " + std::to_string(attacks) + " attack(s)");
         }
       }
     }

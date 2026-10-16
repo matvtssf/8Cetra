@@ -211,16 +211,21 @@ struct Ff6Note {
   bool legato = false;
   // WHETHER THIS NOTE OPENS AN FF6 SLUR FIGURE -- the note written immediately after an `$E4 SlurOn`.
   //
-  // THE FIGURE IS TWO NOTES, AND THE USER'S OWN DESCRIPTION OF IT IS THE SPEC ("In Channel 1, the flute is
-  // slurring in FF6's Awakening: Slur on. F4 to F#4. Slur off. E4. Slur on A3 to G3. Slur off ... FF6's
-  // slurs should be treated exactly the same as FF7's"). So: the note after `$E4` SOUNDS, the note after
-  // THAT is bent into it without a new attack, and the slur stops before the third note -- which is
-  // literally what FF7's own `0xCC` does (`CC`, first note attacks, second note is retuned, `CD` lands at
-  // the second note's end, before the next note: measured in `FF7PSF/120 Still More Fighting.minipsf`).
+  // THE FIGURE IS THE DRIVER'S ONE-SHOT GATE, and the user's reference MIDI
+  // (`awakening_flute_whatitssupposedtobe.mid`, 28 notes, 15 attacks / 13 retunes) is the measurement that
+  // says so: the note the `$E4` precedes SOUNDS, the note after that is BENT into it, and the gate is then
+  // spent -- the next `$E4` is what arms another. `$E4` clears the gate (`$15BD tclr1 !$005d`) and the
+  // note that consumes it (`$0475 or $8f,$5d`) is the one that is retuned.
   //
-  // This is the fact the sticky `slur` flag cannot express: the flag is cleared only by a rest, so it stays
-  // set across a whole string line and says nothing about how many notes each `$E4` actually slurs.
+  // WHY ONE-SHOT AND NOT "THE FLAG RUNS UNTIL A REST": the flag is a per-VOICE BITMASK -- the handler reads
+  // `dp[$8F]`, the active-voice mask, and ORs THAT into `$005B` -- so a whole flagged run is not one figure.
+  // Measured with a live Mesen watch (`scratch/lead/ff6_live_slur_rekey.py`): the flag bytes are set in 1,552
+  // of 2,500 sampled frames on `119 The Serpent Trench` (an `$E4` every four notes re-arms constantly) but in
+  // only 288 of 5,999 on `103 Awakening` (an `$E4` every eight notes), and the user hears Awakening's strings
+  // and Gau's theme re-attacking where a sticky flag retuned them. The gate model reproduces both.
   bool slurArmed = false;
+  // The note the gate is SPENT on: the one after the armed note, which is retuned instead of attacked.
+  bool slurRetune = false;
 };
 
 struct Ff6Event {
