@@ -930,11 +930,10 @@ void PianoRollView::ensureStaticCache() {
     ++lastNotesPainted_;
 
     const QColor trackBase = theme_.trackColour(static_cast<int>(note.track));
-    // A NOTE IN A SLUR FIGURE CHANGES COLOUR. That is the user's own sentence — "all the notes should
-    // change colour" — and `NoteRect::inSlur` is exactly that set: the note bent FROM and the note bent
-    // INTO, plus (FF5's slur form) every note a TIE extends. The track's own colour is kept as a 1px rim
-    // below, because a slur must not cost the reader which track a note belongs to.
-    const QColor base = note.inSlur ? theme_.slurNote : trackBase;
+    // The slur is also an indicator on the notes, matching the notes' colours.
+    // Rather than forcing all slurred notes to a single brown tint across all tracks, derive the slurred
+    // note's highlight from the note's own track color so it matches the note's identity.
+    const QColor base = note.inSlur ? theme_.slurNoteColour(static_cast<int>(note.track)) : trackBase;
     // AND IT OVERLAPS THE NOTE BEFORE IT. A slur is "no gap and no new attack", so the slurred note is
     // drawn a few pixels wider on the left, running into the note it bends from instead of touching it
     // edge to edge. See the constants: this is a drawing convention, not a timing claim.
@@ -977,7 +976,7 @@ void PianoRollView::ensureStaticCache() {
       const int hw = hxEnd - hx;
       if (hw > 0) {
         p.setPen(Qt::NoPen);
-        p.setBrush(theme_.slurHeld);
+        p.setBrush(theme_.slurHeldColour(static_cast<int>(note.track)));
         p.drawRect(QRect(hx, r.top() + 1, hw, std::max(1, r.height() - 2)));
       }
     }
@@ -1041,7 +1040,8 @@ void PianoRollView::ensureStaticCache() {
       arc.moveTo(fromX, fromY);
       arc.quadTo((fromX + toX) / 2, 2 * lift - (fromY + toY) / 2, toX, toY);
       p.setBrush(Qt::NoBrush);
-      p.setPen(QPen(theme_.slurCurve, 1.2));
+      // The slur indicator arc matches the note's color:
+      p.setPen(QPen(theme_.slurCurveColour(static_cast<int>(note.track)), 1.3));
       p.drawPath(arc);
     }
   }

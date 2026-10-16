@@ -205,7 +205,11 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     const int plotTop = band.top() + pad;
     const int plotBottom = band.bottom() - pad;
     const int plotH = std::max(1, plotBottom - plotTop);
+    const bool isSwitch = akseq::edit::isSwitchEffect(lane.kind);
+    const int yOn = plotTop + 4;
+    const int yOff = plotBottom - 2;
     const auto yForValue = [&](int value) {
+      if (isSwitch) return value > 0 ? yOn : yOff;
       const double f = std::clamp(static_cast<double>(value) / kValueMax, 0.0, 1.0);
       return plotBottom - static_cast<int>(std::lround(f * plotH));
     };
@@ -213,10 +217,25 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     p.save();
     p.setClipRect(band.adjusted(1, 1, -1, -1));
 
-    // A centre guide, so a pan lane's zero and a level lane's midpoint are readable without a grid.
-    p.setPen(theme_.rowLine);
-    const int midY = (plotTop + plotBottom) / 2;
-    p.drawLine(band.left() + 1, midY, band.right() - 1, midY);
+    if (isSwitch) {
+      // Reference line at the off position:
+      p.setPen(theme_.rowLine);
+      p.drawLine(band.left() + 1, yOff, band.right() - 1, yOff);
+
+      // On and Off guide labels:
+      p.setFont(theme_.uiFont(-3, true));
+      p.setPen(theme_.textFaint);
+      p.drawText(QRect(band.left() + metrics::kPad, yOn - 7, 36, 14), Qt::AlignLeft | Qt::AlignVCenter,
+                 QStringLiteral("ON"));
+      p.drawText(QRect(band.left() + metrics::kPad, yOff - 8, 36, 14), Qt::AlignLeft | Qt::AlignVCenter,
+                 QStringLiteral("OFF"));
+      p.setFont(theme_.uiFont(-1));
+    } else {
+      // A centre guide, so a pan lane's zero and a level lane's midpoint are readable without a grid.
+      p.setPen(theme_.rowLine);
+      const int midY = (plotTop + plotBottom) / 2;
+      p.drawLine(band.left() + 1, midY, band.right() - 1, midY);
+    }
 
     std::int32_t lastTick = 0;
     if (seq_ != nullptr) {
@@ -269,6 +288,38 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       p.drawPath(closed);
     }
 
+    // Switch envelope fill at bottom: for On segments, fill underneath the envelope down to the lane bottom.
+    if (isSwitch && !lane.points.empty()) {
+      QColor fill = ink;
+      fill.setAlpha(46);
+      if (lane.points.size() == 1) {
+        if (lane.points.front().value > 0) {
+          const int xA = xForTick(lane.points.front().tick);
+          const int xEnd = std::max(xA, xForTick(lastTick));
+          if (xEnd > xA) {
+            p.fillRect(QRect(xA, yOn, xEnd - xA, plotBottom - yOn), fill);
+          }
+        }
+      } else {
+        for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+          if (lane.points[i].value > 0) {
+            const int xA = xForTick(lane.points[i].tick);
+            const int xB = xForTick(lane.points[i + 1].tick);
+            if (xB > xA) {
+              p.fillRect(QRect(xA, yOn, xB - xA, plotBottom - yOn), fill);
+            }
+          }
+        }
+        if (lane.points.back().value > 0) {
+          const int xLast = xForTick(lane.points.back().tick);
+          const int xEnd = xForTick(lastTick);
+          if (xEnd > xLast) {
+            p.fillRect(QRect(xLast, yOn, xEnd - xLast, plotBottom - yOn), fill);
+          }
+        }
+      }
+    }
+
     // The envelope segments:
     // - A fade continuously ramps diagonally between its start and target.
     // - A static set value holds straight horizontally (jump interpolation) until the next breakpoint.
@@ -284,6 +335,28 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       }
       return theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
     };
+
+    // By default, have a faint OFF line before any switch command (slur/legato) is used.
+    if (isSwitch) {
+      const int x0 = std::max(originX(), xForTick(0));
+      QColor faintOff = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+      faintOff.setAlpha(110);
+      p.setPen(QPen(faintOff, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+      if (lane.points.empty()) {
+        const int xEnd = xForTick(lastTick);
+        if (xEnd > x0) p.drawLine(x0, yOff, xEnd, yOff);
+      } else if (lane.points.front().tick > 0) {
+        const int xFirst = xForTick(lane.points.front().tick);
+        if (xFirst > x0) {
+          p.drawLine(x0, yOff, xFirst, yOff);
+          if (lane.points.front().value > 0) {
+            const QColor stepCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn);
+            p.setPen(QPen(stepCol, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(xFirst, yOff, xFirst, yOn);
+          }
+        }
+      }
+    }
 
     if (lane.points.size() == 1) {
       const auto& pt = lane.points.front();
@@ -348,9 +421,13 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       const auto& pt = lane.points[i];
       const int x = xForTick(pt.tick);
       if (x < 0) continue;
-      if (lane.points.size() <= 64) {
-        QColor dotCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
-        if (pt.fadeStart && i + 1 < lane.points.size()) {
+      if (lane.points.size() <= 64 || isSwitch) {
+        QColor dotCol;
+        if (isSwitch) {
+          dotCol = (pt.value > 0)
+              ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+              : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+        } else if (pt.fadeStart && i + 1 < lane.points.size()) {
           dotCol = (lane.points[i + 1].value > pt.value)
               ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
               : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
@@ -362,6 +439,8 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
           dotCol = (pt.value > lane.points[i - 1].value)
               ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
               : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+        } else {
+          dotCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
         }
         p.setPen(QPen(theme_.windowBg, 1.0));
         p.setBrush(dotCol);

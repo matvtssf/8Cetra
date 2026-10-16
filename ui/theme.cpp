@@ -133,6 +133,16 @@ Theme Theme::dark() {
   t.effectSampleOffsetFadeIn = QColor(255, 185, 230); // bright light pink
   t.effectSampleOffsetFadeOut = QColor(120, 30, 85);  // deep dark wine/plum
 
+  // Slur: warm golden amber family.
+  t.effectSlur = QColor(236, 180, 80);            // warm golden amber
+  t.effectSlurFadeIn = QColor(255, 215, 130);      // light bright amber
+  t.effectSlurFadeOut = QColor(160, 105, 30);      // deep dark amber
+
+  // Legato: vibrant coral/crimson family.
+  t.effectLegato = QColor(235, 75, 90);           // vibrant coral red
+  t.effectLegatoFadeIn = QColor(255, 150, 160);    // bright coral pink
+  t.effectLegatoFadeOut = QColor(140, 25, 40);     // deep dark burgundy
+
   // Velocity: gold/yellow family.
   t.effectVelocity = QColor(245, 195, 40);         // rich gold
   t.effectVelocityFadeIn = QColor(255, 245, 125);   // bright electric lemon
@@ -191,6 +201,14 @@ QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type)
       return type == EffectSegmentType::FadeIn ? effectSampleOffsetFadeIn
            : type == EffectSegmentType::FadeOut ? effectSampleOffsetFadeOut
            : effectSampleOffset;
+    case akseq::edit::EffectKind::Slur:
+      return type == EffectSegmentType::FadeIn ? effectSlurFadeIn
+           : type == EffectSegmentType::FadeOut ? effectSlurFadeOut
+           : effectSlur;
+    case akseq::edit::EffectKind::Legato:
+      return type == EffectSegmentType::FadeIn ? effectLegatoFadeIn
+           : type == EffectSegmentType::FadeOut ? effectLegatoFadeOut
+           : effectLegato;
     case akseq::edit::EffectKind::Velocity:
       return type == EffectSegmentType::FadeIn ? effectVelocityFadeIn
            : type == EffectSegmentType::FadeOut ? effectVelocityFadeOut
@@ -204,6 +222,18 @@ QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type)
            : type == EffectSegmentType::FadeOut ? effectUnknownFadeOut
            : effectUnknown;
   }
+}
+
+QColor Theme::slurCurveColour(int track) const {
+  return trackColour(track).lighter(140);
+}
+
+QColor Theme::slurNoteColour(int track) const {
+  return trackColour(track).lighter(118);
+}
+
+QColor Theme::slurHeldColour(int track) const {
+  return trackColour(track).darker(130);
 }
 
 QString Theme::dialogStyleSheet() const {

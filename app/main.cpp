@@ -914,6 +914,10 @@ COLORREF effectColour(akseq::edit::EffectKind kind) {
       return RGB(120, 200, 232);
     case akseq::edit::EffectKind::SampleOffset:
       return RGB(230, 160, 200);
+    case akseq::edit::EffectKind::Slur:
+      return RGB(236, 180, 80);
+    case akseq::edit::EffectKind::Legato:
+      return RGB(235, 75, 90);
     case akseq::edit::EffectKind::Count:
       break;
   }

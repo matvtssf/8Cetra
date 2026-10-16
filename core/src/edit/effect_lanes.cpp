@@ -83,6 +83,10 @@ const char* effectKindName(EffectKind kind) {
       return "Velocity (Materia)";
     case EffectKind::SampleOffset:
       return "Sample Offset";
+    case EffectKind::Slur:
+      return "Slur";
+    case EffectKind::Legato:
+      return "Legato";
     case EffectKind::Count:
       break;
   }
@@ -156,12 +160,18 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   reverb.kind = EffectKind::ReverbDepth;
   EffectLane sampleOffset;
   sampleOffset.kind = EffectKind::SampleOffset;
+  EffectLane slur;
+  slur.kind = EffectKind::Slur;
+  EffectLane legato;
+  legato.kind = EffectKind::Legato;
 
   bool havePan = false;
   bool haveVibrato = false;
   bool haveTremolo = false;
   bool haveReverb = false;
   bool haveSampleOffset = false;
+  bool haveSlur = false;
+  bool haveLegato = false;
 
   // The values in force, so a fade knows where it starts.
   int panValue = 64;        // centred, the driver's own default
@@ -254,6 +264,26 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
           addPoint(sampleOffset.points, e, e.tick, 0, 0);
         }
         break;
+      case 0xCC:  // SlurOn
+      case 0xE4:
+        addPoint(slur.points, e, e.tick, 1, 1);
+        haveSlur = true;
+        break;
+      case 0xCD:  // SlurOff
+      case 0xE5:
+        addPoint(slur.points, e, e.tick, 0, 0);
+        haveSlur = true;
+        break;
+      case 0xD0:  // LegatoOn
+      case 0xE6:
+        addPoint(legato.points, e, e.tick, 1, 1);
+        haveLegato = true;
+        break;
+      case 0xD1:  // LegatoOff
+      case 0xE7:
+        addPoint(legato.points, e, e.tick, 0, 0);
+        haveLegato = true;
+        break;
       default:
         break;
     }
@@ -307,6 +337,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   if (haveTremolo) lanes.push_back(std::move(tremolo));
   if (haveReverb) lanes.push_back(std::move(reverb));
   if (haveSampleOffset) lanes.push_back(std::move(sampleOffset));
+  if (haveSlur) lanes.push_back(std::move(slur));
+  if (haveLegato) lanes.push_back(std::move(legato));
 
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
@@ -403,7 +435,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   const EffectKind kinds[] = {EffectKind::Volume,       EffectKind::Pan,
                               EffectKind::VibratoDepth, EffectKind::TremoloDepth,
                               EffectKind::ReverbDepth,  EffectKind::PanLfo,
-                              EffectKind::Velocity,     EffectKind::SampleOffset};
+                              EffectKind::Velocity,     EffectKind::SampleOffset,
+                              EffectKind::Slur,         EffectKind::Legato};
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -417,6 +450,10 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool volumeUsed = false;
   bool sampleOffsetSeen = false;
   bool sampleOffsetOn = false;
+  bool slurSeen = false;
+  bool slurOn = false;
+  bool legatoSeen = false;
+  bool legatoOn = false;
   if (track < sequence.tracks.size()) {
     for (const Event& e : sequence.tracks[track].events) {
       switch (e.opcode) {
@@ -480,6 +517,26 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         case 0xA1:
           sampleOffsetOn = false;
           break;
+        case 0xCC:
+        case 0xE4:
+          slurOn = true;
+          slurSeen = true;
+          break;
+        case 0xCD:
+        case 0xE5:
+          slurOn = false;
+          slurSeen = true;
+          break;
+        case 0xD0:
+        case 0xE6:
+          legatoOn = true;
+          legatoSeen = true;
+          break;
+        case 0xD1:
+        case 0xE7:
+          legatoOn = false;
+          legatoSeen = true;
+          break;
         default:
           break;
       }
@@ -528,6 +585,14 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
       case EffectKind::SampleOffset:
         row.inUse = sampleOffsetSeen;
         row.on = sampleOffsetOn;
+        break;
+      case EffectKind::Slur:
+        row.inUse = slurSeen;
+        row.on = slurOn;
+        break;
+      case EffectKind::Legato:
+        row.inUse = legatoSeen;
+        row.on = legatoOn;
         break;
       case EffectKind::Count:
         break;
@@ -601,6 +666,12 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
             EffectEvent{0xF2, {static_cast<std::uint8_t>(program), 0, 0}, 1, "ProgramChangeNoAttack"});
       }
       break;
+    case EffectKind::Slur:
+      events.push_back(EffectEvent{0xCC, {0, 0, 0}, 0, "SlurOn"});
+      break;
+    case EffectKind::Legato:
+      events.push_back(EffectEvent{0xD0, {0, 0, 0}, 0, "LegatoOn"});
+      break;
     case EffectKind::Count:
       break;
   }
@@ -628,6 +699,12 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       if (program >= 0) {
         events.push_back(EffectEvent{0xA1, {static_cast<std::uint8_t>(program), 0, 0}, 1, "ProgramChange"});
       }
+      break;
+    case EffectKind::Slur:
+      events.push_back(EffectEvent{0xCD, {0, 0, 0}, 0, "SlurOff"});
+      break;
+    case EffectKind::Legato:
+      events.push_back(EffectEvent{0xD1, {0, 0, 0}, 0, "LegatoOff"});
       break;
     case EffectKind::Volume:
     case EffectKind::Pan:

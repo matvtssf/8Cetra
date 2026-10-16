@@ -57,8 +57,17 @@ enum class EffectKind : std::uint8_t {
   Velocity,
   // 0xF2 ProgramChangeNoAttack / sample offset: start sample from loop point instead of attack.
   SampleOffset,
+  // 0xCC SlurOn / 0xCD SlurOff: suppress key-on re-attack and retune sounding voice
+  Slur,
+  // 0xD0 LegatoOn / 0xD1 LegatoOff: suppress note truncation without removing re-attack
+  Legato,
   Count
 };
+
+// Whether an effect is a two-state switch (On/Off) rather than a continuous curve.
+[[nodiscard]] constexpr bool isSwitchEffect(EffectKind kind) noexcept {
+  return kind == EffectKind::Slur || kind == EffectKind::Legato || kind == EffectKind::SampleOffset;
+}
 
 // The effect's name, for a lane label. Never null.
 [[nodiscard]] const char* effectKindName(EffectKind kind);

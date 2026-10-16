@@ -468,10 +468,13 @@ int main() {
     seq.tracks[0].events.push_back(control(0xC3, 48, 0x33, 0, 0, 0));  // and off again
     seq.tracks[0].events.push_back(control(0xBC, 96, 0x34, 2, 5, 1));  // PanLfo: arms it
     seq.tracks[0].events.push_back(control(0xBD, 96, 0x35, 1, 8, 0));  // pan LFO depth, now in force
+    seq.tracks[0].events.push_back(control(0xCC, 120, 0x36, 0, 0, 0)); // SlurOn
+    seq.tracks[0].events.push_back(control(0xCD, 160, 0x37, 0, 0, 0)); // SlurOff
+    seq.tracks[0].events.push_back(control(0xD0, 200, 0x38, 0, 0, 0)); // LegatoOn
     const auto rows = akseq::edit::effectRack(seq, 0);
     check(rows.size() == static_cast<std::size_t>(akseq::edit::EffectKind::Count),
           "the rack has one row per effect, so an unused effect can still be added");
-    bool vibrato = false, reverb = false, panLfo = false, velocity = false;
+    bool vibrato = false, reverb = false, panLfo = false, velocity = false, slur = false, legato = false;
     for (const auto& row : rows) {
       using akseq::edit::EffectKind;
       if (row.kind == EffectKind::VibratoDepth) {
@@ -486,9 +489,15 @@ int main() {
       } else if (row.kind == EffectKind::Velocity) {
         velocity = true;
         check(!row.inUse, "and velocity is not in use when no velocity was set");
+      } else if (row.kind == EffectKind::Slur) {
+        slur = true;
+        check(row.inUse && !row.on, "slur was switched on and then off");
+      } else if (row.kind == EffectKind::Legato) {
+        legato = true;
+        check(row.inUse && row.on, "legato was switched on and remains on");
       }
     }
-    check(vibrato && reverb && panLfo && velocity, "every row is present");
+    check(vibrato && reverb && panLfo && velocity && slur && legato, "every row is present");
 
     // The events the rack writes, so the rack does not carry a second copy of the opcode table.
     auto off = akseq::edit::effectOffEvents(akseq::edit::EffectKind::PanLfo);
@@ -527,6 +536,18 @@ int main() {
             "and switching it off is the same program WITH its attack");
       check(akseq::edit::effectOnEvents(EffectKind::SampleOffset).empty(),
             "with NO program looked up it emits nothing: 0xF2 0 is a different edit, not a default");
+
+      // Slur On/Off events
+      const auto slurOn = akseq::edit::effectOnEvents(EffectKind::Slur);
+      check(slurOn.size() == 1 && slurOn[0].opcode == 0xCC, "slur on emits 0xCC SlurOn");
+      const auto slurOff = akseq::edit::effectOffEvents(EffectKind::Slur);
+      check(slurOff.size() == 1 && slurOff[0].opcode == 0xCD, "slur off emits 0xCD SlurOff");
+
+      // Legato On/Off events
+      const auto legatoOn = akseq::edit::effectOnEvents(EffectKind::Legato);
+      check(legatoOn.size() == 1 && legatoOn[0].opcode == 0xD0, "legato on emits 0xD0 LegatoOn");
+      const auto legatoOff = akseq::edit::effectOffEvents(EffectKind::Legato);
+      check(legatoOff.size() == 1 && legatoOff[0].opcode == 0xD1, "legato off emits 0xD1 LegatoOff");
     }
   }
 

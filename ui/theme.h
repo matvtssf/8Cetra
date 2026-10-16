@@ -151,6 +151,12 @@ struct Theme {
   QColor effectSampleOffset;
   QColor effectSampleOffsetFadeIn;
   QColor effectSampleOffsetFadeOut;
+  QColor effectSlur;
+  QColor effectSlurFadeIn;
+  QColor effectSlurFadeOut;
+  QColor effectLegato;
+  QColor effectLegatoFadeIn;
+  QColor effectLegatoFadeOut;
   QColor effectVelocity;
   QColor effectVelocityFadeIn;
   QColor effectVelocityFadeOut;
@@ -195,6 +201,11 @@ struct Theme {
   QColor slurNote;   // every note in the figure: the note bent FROM and the note bent INTO
   QColor slurHeld;   // the TIE continuation, drawn over the note's own span (FF5's slur form)
   QColor slurCurve;  // the arc from the note bent from to the note bent into
+
+  // Slur indicator colors matched to the note's own track color:
+  [[nodiscard]] QColor slurCurveColour(int track) const;
+  [[nodiscard]] QColor slurNoteColour(int track) const;
+  [[nodiscard]] QColor slurHeldColour(int track) const;
 
   QFont uiFont(int pointSizeDelta = 0, bool bold = false) const;
   QString uiFontFamily;
