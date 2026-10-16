@@ -387,10 +387,27 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    | strings, SRCN 36 | 114 in 150 s | 0.033 / **0.899** / 6.99 s | **51** | 96-tick notes plus ties |
 
    The harp's median is close to ours; the strings' is about **half** ours, which is the direction the user
-   reported ("string notes play longer than they should") and is the first quantitative handle on it. What is
-   NOT yet done is the alignment that makes it a finding rather than a coincidence: a specific voice has to be
-   tied to a specific track with the tick timeline anchored, and the ties (which the drill folds into one
-   span) separated from the note lengths.
+   reported ("string notes play longer than they should") and is the first quantitative handle on it.
+
+   **And the same capture measures the TICK RATE, which is a second, independent finding.** The strings enter
+   at **64.86 emulated seconds** and their three voices (4, 5, 6) then move together with an onset gap of
+   **0.9152 s**, uniformly, over dozens of notes. Our own decode of track 4 has onset gaps of **48** and
+   **96** ticks in that same passage (real `.spc` through `akseq_track`). Dividing:
+
+   ```
+   cartridge  0.9152 s per gap  /  48 ticks  =  0.01907 s per tick  =  52.44 ticks/s
+   our model  0.0174546 s per tick (status: 71.6146 BPM at PPQN 48) =  57.29 ticks/s
+   ```
+
+   so **our tempo for this song is 9.3 % FAST** (71.61 BPM where the cartridge plays 65.55). The frame clock is
+   exact to one frame -- 16.6 ms, 1.8 % of the gap -- so 9.3 % is outside its error, and the converter's own
+   tempo comment already says the law's shape "REMAINS OPEN". **It does not explain the strings on its own**:
+   our 96-tick gaps against the cartridge's 48-tick ones are a factor of two IN TICKS, so the passage is
+   spaced twice as far apart as the cartridge's on top of a 9 % tempo error. Both need the next round.
+
+   What is NOT yet done is the alignment that makes these findings rather than coincidences: a specific voice
+   tied to a specific track with the tick timeline anchored at the load, and the ties (which the drill folds
+   into one span) separated from the note lengths.
 
    The reference MIDI CANNOT stand in: `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight tracks
    against the MIDI's eight and the best pairing is 72 hits out of 643 notes, so that file is a hand
