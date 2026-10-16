@@ -2405,9 +2405,9 @@ void Player::apply(const Cue& cue) noexcept {
         // command such as `0xAD AdsrAttackRate` changes that field and leaves the rest of the loaded
         // envelope alone -- which is the driver's own behaviour and what the bank path gets by seeding
         // the fields from the articulation at the program change.
-        const std::size_t voiceIndex = voiceOfTrack_[cue.track];
-        if (voiceIndex < chip_.voices.size()) {
-          fields = fieldsFromRegister(chip_.voices[voiceIndex].adsrRegister);
+        const std::size_t currentVoice = voiceOfTrack_[cue.track];
+        if (currentVoice < chip_.voices.size()) {
+          fields = fieldsFromRegister(chip_.voices[currentVoice].adsrRegister);
         }
         adsrOverrideOfTrack_[cue.track] = true;
       }
@@ -2416,9 +2416,9 @@ void Player::apply(const Cue& cue) noexcept {
           if (bank_ && !bank_->empty()) {
             fields = bank_->articulations[programOfTrack_[cue.track]].adsrFields;
           } else {
-            const std::size_t voiceIndex = voiceOfTrack_[cue.track];
-            if (voiceIndex < chip_.voices.size()) {
-              fields = fieldsFromRegister(chip_.voices[voiceIndex].adsrRegister);
+            const std::size_t resetVoice = voiceOfTrack_[cue.track];
+            if (resetVoice < chip_.voices.size()) {
+              fields = fieldsFromRegister(chip_.voices[resetVoice].adsrRegister);
             }
           }
           adsrOverrideOfTrack_[cue.track] = false;
