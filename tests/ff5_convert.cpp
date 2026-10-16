@@ -206,6 +206,89 @@ int main() {
     }
   }
 
+  // --- A COUNTED `$F0` LOOP MUST STAY COUNTED, AND A DRIVER WRAP MUST STAY FOR-EVER ------------------
+  //
+  // THE USER'S FLUTE REPORT: "The flute gets stuck in a loop (while the ending does loop and fade out, the
+  // flute plays different notes than it currently is)." On `218 The Silent Beyond` the flute is track 0 and
+  // its stream ends `$F0 07` at tick 3840 followed by seven `$F1`s -- a COUNTED loop that terminates. The
+  // converter emitted the counted loop AND, because the decoder also reports `loopsForever` (its walk wrapped
+  // on that `$F1`), a SECOND `0xC8` at the same tick closed by `0xCA LoopAgain`, so the flute repeated a
+  // 24-tick fragment for ever over the string ending the song loops at.
+  //
+  // THE OTHER HALF OF THE CHECK IS THE ONE THAT MAKES IT SAFE: `107 The Battle`'s tracks wrap with an `$FA
+  // Goto` and MUST keep their for-ever back-edge. A fix that simply dropped the fallback would silence that
+  // song's loop, so both songs are asserted here.
+  std::printf("\n=== a counted $F0 loop stays counted, a driver wrap stays for ever ===\n");
+  {
+    struct LoopShape {
+      int doubledOpens = 0;     // two `0xC8` at one tick
+      int forever = 0;          // tracks ending with `0xCA LoopAgain`
+      bool track0Forever = false;
+    };
+    const auto shapeOf = [](const akseq::codec::akao::Sequence& seq) {
+      LoopShape shape;
+      for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+        std::map<std::int32_t, int> opens;
+        bool isForever = false;
+        for (const auto& e : seq.tracks[t].events) {
+          if (e.opcode == 0xC8) ++opens[e.tick];
+          if (e.opcode == 0xCA) isForever = true;
+        }
+        for (const auto& [tick, count] : opens) {
+          (void)tick;
+          if (count > 1) ++shape.doubledOpens;
+        }
+        if (isForever) {
+          ++shape.forever;
+          if (t == 0) shape.track0Forever = true;
+        }
+      }
+      return shape;
+    };
+
+    // (a) 218: the flute's loop is counted, and the song's for-ever tracks survive.
+    bool ok = false;
+    const auto sb = readFile(dir + "/218 The Silent Beyond.spc", &ok);
+    if (ok) {
+      const auto song = decodeFf5SpcSong(sb);
+      if (song.ok()) {
+        const auto seq = convertFf5SongToFf7(*song, {});
+        if (seq.ok()) {
+          const LoopShape shape = shapeOf(*seq);
+          check(shape.doubledOpens == 0,
+                "218: no track opens two loops at one tick (doubled: " +
+                    std::to_string(shape.doubledOpens) + ")");
+          check(!shape.track0Forever,
+                "218: the flute track (0) does NOT repeat for ever -- its `$F0 07` is a counted loop");
+          check(shape.forever > 0,
+                "218: the tracks that really loop for ever still do (counted " +
+                    std::to_string(shape.forever) + ")");
+        }
+      }
+    }
+
+    // (b) 107: the driver's own `$FA` wrap must NOT be suppressed by the same rule.
+    bool ok2 = false;
+    const auto tb = readFile(dir + "/107 The Battle.spc", &ok2);
+    if (ok2) {
+      const auto song = decodeFf5SpcSong(tb);
+      if (song.ok()) {
+        const auto seq = convertFf5SongToFf7(*song, {});
+        if (seq.ok()) {
+          const LoopShape shape = shapeOf(*seq);
+          check(shape.track0Forever,
+                "107: track 0 still loops for ever -- its wrap is an `$FA Goto`, not an `$F0`");
+          check(shape.forever >= 6,
+                "107: the `$FA`-wrapped tracks keep their back-edge (counted " +
+                    std::to_string(shape.forever) + ")");
+          check(shape.doubledOpens == 0,
+                "107: no track opens two loops at one tick (doubled: " +
+                    std::to_string(shape.doubledOpens) + ")");
+        }
+      }
+    }
+  }
+
   // --- FF5's LFO DEPTH AND RATE, WHICH ARE CONVERTED RATHER THAN COPIED -----------------------------
   //
   // THE DEFECT THIS PINS, in the user's words: "when notes play they automatically go to another pitch, as

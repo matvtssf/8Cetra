@@ -178,6 +178,45 @@ those assertions, so the check cannot pass vacuously. `ff5_convert`: **68 checks
 
 ---
 
+## 4. FF5's `$D6` pitch slide lasts `operand1 + 1` ticks — the length was invented
+
+The user: *"I believe pitch slides might be working just not accurately."* They were not accurate because the
+**length** was a guess. The converter said so itself, tagged `[C]`:
+
+> "FF5 has no length operand: the handler stores only the incremented delay and the target … so the length is
+> the note's sounding duration."
+
+The driver has a length, and the stepper spends it:
+
+```
+$0778  BC        INC A            ; A = operand 1 on entry (the dispatcher fetches it at $059C)
+$0779  D5 C1 FA  MOV $FAC1+X,A    ; the glide's tick counter = operand1 + 1
+$077C  3F 9C 05  CALL $059C       ; operand 2
+$077F  D5 20 01  MOV $0120+X,A    ; the interval, as a signed SEMITONE offset
+```
+
+and at `$0AB8` the per-tick stepper loads the step from `$FB80/$FB81`, **decrements `$FAC1+X`** at `$0AC6`
+and clears the step when it reaches zero. The setup at `$04BF` does `$FB41+X += operand2` — `$FB41` is the
+note number the pitch routine at `$0527` consumes — recomputes the register and stores
+`(new − old) / (operand1 + 1)` as the step. So the glide is **`operand1 + 1` ticks**, and operand 2 is a
+signed semitone count, which is what FF7's `0xA4` second operand already is.
+
+**Measured on the songs that use it:** `218 The Silent Beyond` is `$D6 00 xx` on all 44 of its events, so the
+driver's glide is **one tick** while the notes it precedes sound for tens; `216 The Decisive Battle` is
+`$D6 60 xx`, so 97 ticks. The old mapping used the note's duration — 10 to 100× too long.
+
+The `nextSounding` parameter is **deleted rather than left unused**, so the next reader cannot reach for it
+again. `tests/ff5_convert.cpp` gains 4 checks: every source slide reaches the output, FF7's length equals
+`operand1 + 1` for every event, Silent Beyond's 44 glides are one tick each, and a negative control that the
+old mapping cannot satisfy them.
+
+**Still not modelled, and stated rather than papered over:** the driver's ramp is **linear in the pitch
+register** (a period) while FF7's `0xA4` interpolates in semitones. The two share their endpoints and their
+duration and differ in the middle, and no FF7 opcode can express a register-linear glide — so one `0xA4`
+with the driver's own length and interval is the faithful conversion the target can carry.
+
+---
+
 ## 5. Is the PSF export 1:1 with the sequencer? The SEQUENCE is; the container's tags are not
 
 The user's last item: *"use 8cetra's MCP and export to PSF to ensure export is 1:1 with the sequencer."*
@@ -222,7 +261,60 @@ path.
 
 ---
 
-## 6. What this round did NOT finish
+## 6. The flute's stuck loop: a counted `$F0` was also given the driver's for-ever back-edge
+
+The user: *"The flute gets stuck in a loop (while the ending does loop and fade out, the flute plays different
+notes than it currently is)."*
+
+**The layer map came first, because the reports name instruments and the decoder numbers tracks.**
+`FF5SNES/names.json` through the generated slot map, for `218 The Silent Beyond` (ordinal 51): slot **32 =
+flute**, 33 = oboe, **34 = harp**, 35 = ebass, **36 = strings**, 37 = timpani. The song issues **no `$EA` at
+all**, so the instruments come from the driver's per-track cells `dp $5D + 2t`, which for this snapshot read
+`[32, 34, 34, 34, 36, 36, 36, 36]` — flute on track 0, harp on 1–3, strings on 4–7. That is what makes the
+three reports checkable at all.
+
+**The flute is track 0, and its stream ends with a COUNTED loop**: `$F0 07` at tick 3840 followed by seven
+`$F1`s. The decoder also reports `loopsForever`, because its walk wrapped on that `$F1` — and the converter
+emitted **both**: the counted loop as `0xC8`/`0xC9`, *and* the driver-wrap fallback `0xC8` at the same tick
+closed by `0xCA LoopAgain`. Measured through `akseq_track`, track 0 came out
+
+```
+LoopStart(3840), LoopStart(3840), LoopUntil(3864), LoopAgain(3984)
+```
+
+so the flute repeated a **24-tick fragment for ever**, on top of the string ending that the transport
+actually loops at (measured: `loop_start_tick 12480`, `loop_end_tick 17840`).
+
+**The fix is one condition, and the condition is the tick.** The fallback exists for tracks that loop by the
+driver's own means — a backward `$FA`/`$F9`, which the decoder reports as `loopsForever` + `loopAddress`. It
+must not fire when the source's own `$F0` already sits **exactly at the tick the cartridge returns to**.
+"Has an `$F0` somewhere" is not enough, and `107 The Battle` is why: its track 0 carries an `$F0` at 3840 but
+its wrap is an `$FA Goto` back to tick **472**, so 3840 ≠ 472 and that song's for-ever loop is the driver's.
+Silent Beyond's flute has `$F0` at 3840 against a wrap to **3840** — equal, so the source carries it.
+
+**Verified on both songs**, through the application's own tools:
+
+| | before | after |
+|---|---|---|
+| `218` track 0 (flute) | `LoopStart(3840) ×2, LoopUntil(3864), LoopAgain(3984)` | `LoopStart(3840), LoopUntil(3864)` + `End` |
+| `218` tracks 1/4/5 | two `LoopStart`s at one tick | one, counted |
+| `218` tracks 6/7 (the `$FA` strings) | `LoopStart(11712), LoopAgain(12480)` | **unchanged** |
+| `218` song loop | 12480…17840 | **unchanged** (12480…17840) |
+| `107` tracks 0–6 (the `$FA` wrap) | for ever | **unchanged** (for ever) |
+| `107` track 0's wrap tick | 472 via `$FA` | **unchanged** |
+
+`tests/ff5_convert.cpp` gains **6 checks** spanning both songs — no track may open two loops at one tick, the
+flute in `218` must not repeat for ever, `218` must keep its two real for-ever tracks, and `107` must keep
+its seven — so a future change cannot fix one song by breaking the other. `ff5_convert`: **78 checks passed,
+0 failed**; the whole suite is **83/83**.
+
+**What this does NOT fix in the same report**: the flute's *notes* in the ending are still whatever the decode
+produces; the loop structure is now right, which is the part that was demonstrably wrong. The harp and
+strings reports are untouched — see §7.
+
+---
+
+## 7. What this round did NOT finish
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 
@@ -245,31 +337,35 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    never exceed `$1C51` (1.77x unity) anywhere (`tools/ff5/diagnostics/ff5_oracle_pitch.py`). The vibrato fix
    in §3 removes one cause of that report; this is the other. Whether an FF5 import should default to the FF5
    bank, or keep the mapping modal's workflow, is the user's call, so it is recorded rather than taken.
-1. **The Silent Beyond's three items** — the harp channel's missing delay, the over-long string notes, and
-   the flute's wrong notes at the loop-and-fade ending. Not fixed. What IS now known about that song: its 44
-   `$D6` events are all `$D6 00 xx` (one-tick glides, fixed above), its loop structure is track 0 `$F0` at
-   3840, tracks 4/5 `$F0` at 12480/12096, tracks 6/7 a `$FA` back-edge to 11712, and track 2 ends with `$F2`.
-   Reading those three reports against that structure is the next step, and the oracle is the instrument.
-   The reference MIDI **cannot** settle them: `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight
-   tracks against the MIDI's eight and the best pairing is 72 hits out of 643 notes, so that file is a hand
-   arrangement rather than a transcription of this sequence.
-2. **The exported PSF's tags** (§5.1) — the export should carry the imported song's title and its own
-   length/fade instead of the host container's.
-3. **FF5's `$DB` pan LFO** — three songs, eight events; the pan-low/pan-high operand split and the `$FB00`
+1. **The Silent Beyond's other two items** -- the harp channel's missing delay and the over-long string
+   notes. Not fixed. The layer map is now known (section 6: harp = tracks 1-3, strings = tracks 4-7, both
+   on the driver's per-track cells because the song issues no `$EA`), and so is the loop structure: track 0
+   `$F0` at 3840, tracks 4/5 `$F0` at 12480/12096, tracks 6/7 a `$FA` back-edge to 11712, track 2 ends with
+   `$F2`. **The oracle has a floor that has to be solved first**: a headless Mesen run of
+   `218 The Silent Beyond.spc` produces the flute (SRCN 32) and the oboe (SRCN 33) but NEVER the harp (34)
+   or the strings (36) within 90 s of wall clock, and SRCN 33 sounds although NO track's `$5D + 2t` cell
+   names it -- `[32, 34, 34, 34, 36, 36, 36, 36]`. Either the snapshot's per-track cells are not the SRCNs
+   the DSP receives, or the tracks do not hold their instrument, and that question has to be settled before
+   any of the three layer reports can be measured rather than guessed. The reference MIDI CANNOT stand in:
+   `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight tracks against the MIDI's eight and the best
+   pairing is 72 hits out of 643 notes, so that file is a hand arrangement, not a transcription.
+2. **The exported PSF's tags** (section 5.1) -- the export should carry the imported song's title and its
+   own length/fade instead of the host container's.
+3. **FF5's `$DB` pan LFO** -- three songs, eight events; the pan-low/pan-high operand split and the `$FB00`
    rate are still copied through a placeholder.
-4. **The FF5 note-key arithmetic** — a per-track octave origin is still derived from the snapshot's
+4. **The FF5 note-key arithmetic** -- a per-track octave origin is still derived from the snapshot's
    `dp $3D + 2t` minus the track's net `$E5`/`$E6` count (`akao_snes_v3.cpp`). The driver's own law is
-   `pitch = pitchTable[key%12] * tuning * 2^(key/12 − 4)` folded with its `SBC #$0A`, i.e. unity at **key
-   69**, and the FF5 bank's unity keys are 69–74 (measured, `tools/ff5/diagnostics/ff5_tuning_dump.exe`) — so the bank
-   and the driver agree, while an independent MIDI (`I:\Music Work\SPC\ff5\The Battle.mid`) has the intro's
-   four voices 3 semitones below this decoder's. That is one note's worth of suspicion, not a finding, and it
-   needs the oracle to close.
-5. **`tools/akseq_mcp_client.py`'s stdout pipe** (§1) — worked around in a scratch script, not fixed.
-6. **The doubled `0xC8`.** Tracks 0, 1, 4 and 5 each emit **two `LoopStart`s at the same tick** — one from
-   the source's own `$F0` and one from the decoder's `loopsForever` fallback. The music is unaffected
-   (measured in §5), but the nesting is not what the source says and the loop counters are then reported
-   oddly.
-
+   `pitch = pitchTable[key%12] * tuning * 2^(key/12 - 4)` folded with its `SBC #$0A`, i.e. unity at key 69,
+   and the FF5 bank's unity keys are 69-74 -- so the bank and the driver agree, while an independent MIDI
+   (`I:\Music Work\SPC\ff5\The Battle.mid`) has the intro's four voices 3 semitones below this decoder's.
+   **A new datum sharpens this**: the octave cells the heuristic reads are `[4, 4, 3, 3, 5, 3, 4, 5]` on
+   `107 The Battle` (plausible live octaves) but `[0, 5, 0, 1, 0, 1, 5, 5]` on `218 The Silent Beyond` --
+   five of eight outside the 3..7 band the decoder requires, so on that song the origin is the CONSTANT 6
+   wherever the heuristic refuses. The values are still consistent with the address the driver's `$E4`
+   handler writes, so the suspicion is about WHEN the snapshot was taken, not about the address.
+5. **`tools/akseq_mcp_client.py`'s stdout pipe** (section 1) -- worked around in a scratch script, not fixed.
+6. ~~The doubled `0xC8`.~~ **Fixed in section 6** -- it was the flute's stuck loop, not a cosmetic nesting
+   artefact.
 Reproduction commands for every number above are in the sections that state them; the probes live in `tools/ff5/diagnostics/` (with their own README):
 `tools/ff5/diagnostics/ff5_oracle_pitch.py`, `tools/ff5/diagnostics/ff5_lfo_census.cpp`, `tools/ff5/diagnostics/ff5_tuning_dump.cpp`,
 `tools/ff5/diagnostics/ff5_mcp.py`, `tools/ff5/diagnostics/ff5_loops.py` and `tools/ff5/diagnostics/ff5_export_1to1.py`.

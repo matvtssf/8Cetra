@@ -1567,7 +1567,33 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     // to, and `0xCA LoopAgain` (the driver's for-ever back-edge; `akao_seq.cpp` case 0xCA) instead of `End`.
     // The pre-loop COMMANDS stay where they are -- they carry the state the loop runs under -- and the
     // pre-loop NOTES were already dropped by the trim above.
-    bool loopStartEmitted = !(source.loopsForever && source.loopAddress != 0);
+    // ---- WHEN THE SOURCE ALREADY CARRIES THE LOOP, THE FALLBACK MUST NOT ADD A SECOND ONE ----------------
+    //
+    // THE USER'S FLUTE REPORT: "The flute gets stuck in a loop (while the ending does loop and fade out, the
+    // flute plays different notes than it currently is)." On `218 The Silent Beyond` the flute is track 0,
+    // and its stream ends `$F0 07` at tick 3840 followed by seven `$F1`s -- a COUNTED loop that terminates,
+    // after which the track's code runs out and the track stops. The converter emitted the counted loop as
+    // `0xC8`/`0xC9` AND, because the decoder also reports `loopsForever` (its walk wrapped on that `$F1`),
+    // a second `0xC8` at the same tick closed by `0xCA LoopAgain`. MEASURED through `akseq_track`: track 0
+    // came out `LoopStart(3840), LoopStart(3840), LoopUntil(3864), LoopAgain(3984)` -- so the flute repeated a
+    // 24-tick fragment FOR EVER, over the string ending the song actually loops at (the transport's loop is
+    // 12480..17840).
+    //
+    // THE TEST IS THE TICK, AND IT HAS TO BE, because "the source has an `$F0` somewhere" is not enough:
+    // `107 The Battle` track 0 carries an `$F0` at 3840 but its wrap is an `$FA Goto` back to tick 472, so
+    // that track's for-ever loop IS the driver's and must keep the fallback. What distinguishes them is
+    // whether an `$F0` sits exactly at the tick the cartridge returns to: 3840 == 3840 on Silent Beyond,
+    // 3840 != 472 on The Battle.
+    bool sourceCarriesTheWrap = false;
+    for (const auto& ev : source.events) {
+      if (ev.opcode == 0xF0 && ev.tick == loopStartTick) {
+        sourceCarriesTheWrap = true;
+        break;
+      }
+    }
+    const bool driverWrapNeedsFallback =
+        source.loopsForever && source.loopAddress != 0 && !sourceCarriesTheWrap;
+    bool loopStartEmitted = !driverWrapNeedsFallback;
 
     while (ei < source.events.size() || ni < source.notes.size()) {
       if (!loopStartEmitted && build.tick >= loopStartTick) {
@@ -1638,11 +1664,15 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
       tally.bump("a $F0 with no matching $F1 closed with 0xCA LoopAgain at the track's end");
     }
-    if (source.loopsForever && loopStartEmitted) {
+    if (driverWrapNeedsFallback && loopStartEmitted) {
       // A TRACK THAT LOOPS FOR EVER IS CLOSED WITH THE BACK-EDGE, NOT WITH `End`. The driver's `0xCA`
       // LoopAgain returns to the enclosing `0xC8` for ever, which is the FF5 behaviour being reproduced; an
       // `End` after it would be unreachable bytes, and the FF7 reference corpus terminates its looping tracks
       // at a loop point rather than at `End` (`psfinfo --disasm`: "termination: 13 at a loop point").
+      //
+      // AND ONLY WHEN THE FALLBACK CARRIED IT. This used to fire on `loopStartEmitted` alone, which is also
+      // true when the source's own `$F0` supplied the loop -- so a track with a COUNTED loop got a for-ever
+      // back-edge appended to it. That is the flute's report; see the note above `sourceCarriesTheWrap`.
       build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
       tally.bump("a track that loops for ever is emitted with 0xC8 LoopStart / 0xCA LoopAgain");
     } else if (build.ff7->events.empty() || build.ff7->events.back().opcode != 0xA0) {
