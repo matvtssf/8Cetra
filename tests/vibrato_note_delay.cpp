@@ -29,9 +29,11 @@
 //   * It catches the delay semantics through the RENDERED AUDIO: two notes on one track, the delay
 //     long enough that the second note's first half must be flat. Reverting the fix makes the second
 //     note's flat window measure ~20% of frequency spread instead of ~0.5%, and this file fails.
-//   * It catches the OTHER half as well: a SLURRED note does not retrigger the voice, so it must NOT
-//     restart the LFO. A build that reset the LFO on every NoteOn cue would fail that check, which is
-//     why it is here rather than left to the comment in player.h.
+//   * It catches the OTHER half as well, and the direction is the USER'S: "the vibrato does restart itself
+//     when slur notes play (so the vibrato doesn't play all over the slur)". A SLURRED note retunes the
+//     voice instead of re-keying it, but it still rests the LFO's delay and waveform -- so the check is that
+//     the window right after a slur is FLAT and the one after the restarted delay is modulated. A build that
+//     left the LFO alone on a slur (the behaviour this file asserted before) fails it.
 //   * It does NOT catch the RATE or the DEPTH. It measures the spread of the pitch inside a window,
 //     so reverting vibratoRateHzForCode to the operand-as-Hz reading would still pass this file — the
 //     rate is covered by tests/vibrato_rate.cpp and the render measurement, not here.
@@ -243,13 +245,17 @@ int main() {
   }
 
   // ---------------------------------------------------------------------------------------------
-  std::printf("[2] a SLURRED note is not a new note: it keeps the LFO it already had\n");
+  std::printf("[2] a SLURRED note RESTARTS the LFO: the vibrato does not play across the slur\n");
   {
-    // 0xCC SlurOn, note A at tick 0 (key 60), note B at tick 192 (key 64) while A is still sounding,
-    // so B is slurred: the voice is retuned and NOT re-keyed. The LFO started at A's onset + delay =
-    // tick 96 = 1.0 s, so at B's onset (2.0 s) it has been running for a second and must still be
-    // running. A build that restarted it at B would place the start at 2.0 + 1.0 = 3.0 s and the
-    // window below would be flat.
+    // 0xCC SlurOn, note A at tick 0 (key 60), note B at tick 192 (key 64) while A is still sounding, so B
+    // is slurred: the voice is retuned and NOT re-keyed.
+    //
+    // THE USER'S OBSERVATION IS THE SPEC HERE, verbatim: "the vibrato does restart itself when slur notes
+    // play (so the vibrato doesn't play all over the slur)". `applyModulation` takes the LFO's phase zero
+    // from `noteOnSeconds + delay`, and the slur path now moves that stamp to the slurred note -- so B's
+    // delay starts again at B's onset (2.0 s): the window between 2.0 and 3.0 is FLAT, and the waveform
+    // resumes after it. A build that left the LFO alone (the previous behaviour) modulates straight through
+    // that window, which is what this used to assert and what the user heard as wrong.
     Sequence seq;
     seq.ppqn = 48;
     seq.length = 8192;
@@ -268,11 +274,15 @@ int main() {
 
     const std::vector<std::int16_t> pcm = render(seq, 8.0);
     const double aFlat = pitchSpread(pcm, kOnsetSkip, 0.9);
-    const double afterSlur = pitchSpread(pcm, 2.0 + kOnsetSkip, 2.9);
+    const double insideRestartedDelay = pitchSpread(pcm, 2.0 + kOnsetSkip, 2.9);
+    const double afterRestartedDelay = pitchSpread(pcm, 3.0 + kOnsetSkip, 3.9);
     report("note A, before its delay", aFlat, false);
-    report("slurred note B, after the slur", afterSlur, true);
+    report("slurred note B, inside its restarted delay", insideRestartedDelay, false);
+    report("slurred note B, after that delay", afterRestartedDelay, true);
     check(aFlat < 0.02, "the first note is flat until its own delay has elapsed");
-    check(afterSlur > 0.10, "a slur does NOT restart the LFO: the vibrato keeps playing");
+    check(insideRestartedDelay < 0.02,
+          "a slur RESTS the LFO's delay too: the vibrato must not play across the slur");
+    check(afterRestartedDelay > 0.10, "the vibrato must resume after the slurred note's own delay");
   }
 
   // ---------------------------------------------------------------------------------------------

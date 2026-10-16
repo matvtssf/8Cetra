@@ -2036,6 +2036,19 @@ void Player::apply(const Cue& cue) noexcept {
         } else {
           voiceBasePitch_[cue.track] = voice.pitch;
         }
+        // AND THE VIBRATO RESTARTS ON THE SLURRED NOTE. The user's observation: "the vibrato does restart
+        // itself when slur notes play (so the vibrato doesn't play all over the slur)". `applyModulation`
+        // takes the LFO's phase zero from `noteOnSeconds + delay`, so moving that stamp to this frame makes
+        // every retune restart both the delay and the waveform -- the same thing a key-on does, which is why
+        // the assignment below is character-for-character the one the key-on path makes. It is deliberately
+        // NOT reached by the pitch-only part above: the base pitch and the LFO's phase are different facts.
+        //
+        // THIS COVERS BOTH DRIVERS. A slur cue is driver-agnostic -- it comes from FF7's own `0xCC` and from
+        // the FF6 converter's `0xCC` -- so a fix here is a fix for FF6 and FF7 at once.
+        if (cue.track < modulation_.size()) {
+          modulation_[cue.track].noteOnSeconds =
+              static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+        }
         break;
       }
       // A drum note is not a pitch: 0xEC switches the track onto a kit, the octave is ignored, and
@@ -2226,8 +2239,10 @@ void Player::apply(const Cue& cue) noexcept {
       // AND THE KEY-ON TIME, which is where a modulation delay is counted from. Set for every real
       // key-on whether or not a modulator is armed, because the 0xB4 may arrive later in the frame
       // (or later in the song) and still has to know when this note began. Reached by the drum path
-      // too - a drum note is still a key-on - but NOT by the slur above, which is the same voice
-      // continuing and must therefore leave the LFO alone.
+      // too - a drum note is still a key-on. THE SLUR PATH SETS IT TOO, higher up: the user's reference
+      // recording has the vibrato restarting on slurred notes ("the vibrato does restart itself when slur
+      // notes play, so the vibrato doesn't play all over the slur"), so a retune moves the LFO's phase zero
+      // exactly as a key-on does.
       if (cue.track < modulation_.size()) {
         modulation_[cue.track].noteOnSeconds = static_cast<double>(cue.frame) /
                                                static_cast<double>(sampleRate_);
