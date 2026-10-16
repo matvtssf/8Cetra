@@ -286,6 +286,14 @@ add_executable(ff5_adsr_conversion ff5_adsr_conversion.cpp)
 target_link_libraries(ff5_adsr_conversion PRIVATE akseq_core)
 target_compile_options(ff5_adsr_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ff5_adsr_conversion PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+# BUG #1 (b): the corpus's loop structure -- every LoopStart closed, and a track whose own cycle is shorter
+# than the song's repeating with 0xC9 LoopUntil.
+add_executable(ff6_loop_structure ff6_loop_structure.cpp)
+target_link_libraries(ff6_loop_structure PRIVATE akseq_core)
+target_compile_options(ff6_loop_structure PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff6_loop_structure COMMAND ff6_loop_structure WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff6_loop_structure PROPERTIES SKIP_RETURN_CODE 3)
+
 # BUG #1: a looping song must keep making music, in phase, after the wrap -- the old end-of-song guard read the
 # monotonic played clock, which a wrap does not rewind, so the second pass was pure silence.
 add_executable(ff6_loop_player ff6_loop_player.cpp)

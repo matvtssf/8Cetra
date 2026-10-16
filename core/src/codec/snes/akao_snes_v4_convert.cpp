@@ -741,6 +741,38 @@ std::size_t adsrSlotEvents = 0;
 
     // ---- the track's own stream, in tick order -------------------------------------------------
     const std::vector<MergeItem> timeline = mergedTimeline(source);
+
+    // THE SONG'S LOOP CYCLE, AND THIS TRACK'S, BECAUSE THEY ARE NOT ALWAYS THE SAME LENGTH.
+    //
+    // The user, on this bug: "some of the sequence loops are off in other songs too, relm's theme, the 2nd part
+    // of the ending theme etc. they go out of sync because parts that should repeat don't."
+    //
+    // FF6's `$F6` is a PER-CHANNEL back-edge, so each channel repeats its own figure on its own cycle, and a
+    // channel whose data ends earlier has a SHORTER cycle than the song's longest. MEASURED on `3.15 Ending
+    // theme #2`: one track's cycle is 5184 ticks while three others run 6720 -- the short one's `$F6` sits
+    // where its notes stop, and everything after it must be its figure AGAIN, not silence. Emitted as
+    // `0xCA LoopAgain` (an infinite back-edge at the track's end) the figure plays once and the track then
+    // stops for the rest of the song, which is exactly "parts that should repeat don't".
+    //
+    // The cycle is the longest one among the tracks that loop; a shorter track is closed with
+    // `0xC9 LoopUntil count` instead, which repeats its body until the two cycles meet. That is the encoding
+    // the player already honours PER TRACK (`player.cpp`: "0xC8..0xC9 repeats its body count times, PER
+    // TRACK") and the one `edit::loopRegions` turns into the outlined region with a `#x` badge, so the same
+    // fix puts the repeats on the timeline the user asked to see.
+    std::int32_t songLoopCycle = 0;
+    for (const Ff6Track& other : song.tracks) {
+      if (other.end != Ff6TrackEnd::GotoLoop) continue;
+      std::int32_t last = 0;
+      for (const Ff6Event& ev : other.events) {
+        if (ev.tick > last) last = ev.tick;
+      }
+      const std::int32_t cycle = last - static_cast<std::int32_t>(std::max(0, other.loopTick));
+      if (cycle > songLoopCycle) songLoopCycle = cycle;
+    }
+    std::int32_t thisTrackLast = 0;
+    for (const Ff6Event& ev : source.events) {
+      if (ev.tick > thisTrackLast) thisTrackLast = ev.tick;
+    }
     // THE LOOP'S EXISTENCE AND ITS TICK ARE TWO THINGS, and `loopTick > 0` conflated them until now: a
     // track whose `$F6` returns to its OWN FIRST BYTE has a loop point at tick 0, and the sentinel read
     // that as "this track does not loop", so the track was exported with loop metadata and no in-stream
@@ -1562,9 +1594,28 @@ std::size_t adsrSlotEvents = 0;
     // enclosing `0xC8` for ever) instead of simply stopping. A track whose walk stopped at an `$FC` is NOT
     // looping and gets no back-edge -- its music after the gate is genuinely not in the sequence.
     if (loopMarked) {
-      build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
-      tally.bump("a looped FF6 track is emitted with 0xC8 LoopStart / 0xCA LoopAgain, so an EXPORTED file "
-                 "loops and not only the editor");
+      // A SHORTER CYCLE THAN THE SONG'S REPEATS ITS FIGURE; an equal one is the song's own back-edge. See the
+      // block at `songLoopCycle` above for the measurement and the user's report.
+      const std::int32_t trackCycle =
+          thisTrackLast - static_cast<std::int32_t>(std::max(0, source.loopTick));
+      int repeats = 0;
+      if (trackCycle > 0 && songLoopCycle > trackCycle) {
+        repeats = static_cast<int>((songLoopCycle + trackCycle - 1) / trackCycle);
+        if (repeats > 256) repeats = 256;  // the format writes 0 for 256, so 256 is the ceiling
+      }
+      if (repeats > 1) {
+        build.pushRaw(0xC9, Category::Loop, "LoopUntil",
+                      {static_cast<std::uint8_t>(repeats == 256 ? 0 : repeats)});
+        tally.bump("a track whose OWN loop cycle is shorter than the song's is closed with 0xC9 LoopUntil, so "
+                   "a figure that repeats in the cartridge repeats here and is drawn as an outlined region");
+        seq.diagnostics.push_back("loop: track cycle " + std::to_string(trackCycle) +
+                                  " of the song's " + std::to_string(songLoopCycle) + " ticks -> 0xC9 with " +
+                                  std::to_string(repeats) + " repeat(s)");
+      } else {
+        build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
+        tally.bump("a looped FF6 track is emitted with 0xC8 LoopStart / 0xCA LoopAgain, so an EXPORTED file "
+                   "loops and not only the editor");
+      }
     } else if (!build.ff7->events.empty() && build.ff7->events.back().opcode != 0xA0) {
       // ---- A NON-LOOPING TRACK NEEDS ITS OWN TERMINATOR, OR THE READER WALKS OUT OF IT ----------------
       //
