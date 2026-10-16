@@ -2203,6 +2203,17 @@ int main() {
           std::printf("  Fabul track %d: pitch-wheel lane present, %zu point(s), reaches %+d semitone(s), "
                       "back to 0 by the first freed note: %s\n",
                       track + 1, wheel->points.size(), reach, returnedAtDisarm ? "yes" : "NO");
+          // ---- AND THE RACK SAYS THE EFFECT IS IN USE, WHICH IS WHAT PUTS THE TAB THERE --------------
+          //
+          // `MainWindow::refreshEffectRack` pushes a tab only for a row with `inUse` set, so a lane that
+          // exists but an `effectRack` row that says nothing is a tab the user cannot open - which is the
+          // half of "you can't see the pitch bending in the pitch wheel tab view" that survives the lane.
+          bool rackInUse = false;
+          for (const auto& row : akseq::edit::effectRack(converted.value,
+                                                         static_cast<std::uint8_t>(track), nullptr)) {
+            if (row.kind == akseq::edit::EffectKind::PitchWheel) rackInUse = row.inUse;
+          }
+          AKSEQ_CHECK(rackInUse);
           AKSEQ_CHECK_EQ(reach, 2);  // the `$D6` operand, in semitones
           AKSEQ_CHECK(returnedAtDisarm);
         }
