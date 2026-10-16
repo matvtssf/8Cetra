@@ -54,6 +54,7 @@ class CakewalkZoomWidget : public QWidget {
   void mouseReleaseEvent(QMouseEvent* event) override;
   void enterEvent(QEnterEvent* event) override;
   void leaveEvent(QEvent* event) override;
+  void hideEvent(QHideEvent* event) override;
 
  private:
   enum class Part : std::uint8_t { None, Minus, Meter, Plus };

@@ -16,8 +16,8 @@ namespace akseq::ui {
 // -------------------------------------------------------------------------------------------------
 class ZoomTrackModal : public QWidget {
  public:
-  ZoomTrackModal(Qt::Orientation orientation, const Theme& theme, QWidget* parent = nullptr)
-      : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint),
+  ZoomTrackModal(Qt::Orientation orientation, const Theme& theme, QWidget* /*parent*/ = nullptr)
+      : QWidget(nullptr, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint),
         orientation_(orientation),
         theme_(theme) {
     setAttribute(Qt::WA_DeleteOnClose, false);
@@ -43,7 +43,7 @@ class ZoomTrackModal : public QWidget {
   }
 
   [[nodiscard]] QSize sizeHint() const override {
-    return orientation_ == Qt::Vertical ? QSize(32, 130) : QSize(130, 32);
+    return orientation_ == Qt::Vertical ? QSize(36, 140) : QSize(140, 36);
   }
 
  protected:
@@ -124,6 +124,8 @@ class ZoomTrackModal : public QWidget {
 CakewalkZoomWidget::CakewalkZoomWidget(Qt::Orientation orientation, QWidget* parent)
     : QWidget(parent), orientation_(orientation) {
   setMouseTracking(true);
+  setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  setFixedSize(sizeHint());
   modal_ = new ZoomTrackModal(orientation_, theme_, this);
 }
 
@@ -260,29 +262,19 @@ void CakewalkZoomWidget::paintEvent(QPaintEvent* /*event*/) {
   // 1. "-" button (perfectly square)
   drawButton(mRect, Part::Minus, false);
 
-  // 2. Meter (half vertical size of button, fills in horizontally for vertical)
+  // 2. Meter (half size of button, fills in horizontally for vertical)
   {
+    const bool isHovered = (hoverPart_ == Part::Meter || pressedPart_ == Part::Meter);
     p.fillRect(lvlRect, theme_.windowBg);
-    p.setPen(QPen(theme_.border, 1.0));
+    p.setPen(QPen(isHovered ? theme_.accentHover : theme_.borderStrong, 1.0));
     p.drawRect(lvlRect.adjusted(0, 0, -1, -1));
 
     const double ratio = zoomFillRatio();
-    if (orientation_ == Qt::Vertical) {
-      // "a little meter that shows how zoomed in you are, which fills in horizontally"
-      const int innerW = std::max(0, lvlRect.width() - 2);
-      const int fw = static_cast<int>(std::lround(ratio * innerW));
-      if (fw > 0) {
-        p.fillRect(QRect(lvlRect.left() + 1, lvlRect.top() + 1, fw, lvlRect.height() - 2),
-                   theme_.accent);
-      }
-    } else {
-      // Rotated -90 degrees: fills along length
-      const int innerW = std::max(0, lvlRect.width() - 2);
-      const int fw = static_cast<int>(std::lround(ratio * innerW));
-      if (fw > 0) {
-        p.fillRect(QRect(lvlRect.left() + 1, lvlRect.top() + 1, fw, lvlRect.height() - 2),
-                   theme_.accent);
-      }
+    const QColor meterFill = isHovered ? theme_.accentHover : theme_.accent;
+    const int innerW = std::max(0, lvlRect.width() - 2);
+    const int fw = static_cast<int>(std::lround(ratio * innerW));
+    if (fw > 0) {
+      p.fillRect(QRect(lvlRect.left() + 1, lvlRect.top() + 1, fw, lvlRect.height() - 2), meterFill);
     }
   }
 
@@ -298,6 +290,7 @@ void CakewalkZoomWidget::mousePressEvent(QMouseEvent* event) {
   if (part == Part::Meter) {
     dragStartGlobalPos_ = event->globalPosition().toPoint();
     dragStartZoom_ = currentZoom();
+    grabMouse();
     if (modal_ != nullptr) {
       modal_->setCenterGlobalPos(dragStartGlobalPos_);
       modal_->show();
@@ -319,7 +312,7 @@ void CakewalkZoomWidget::mouseMoveEvent(QMouseEvent* event) {
     // Track scaling: moving towards "-" zooms out; moving towards "+" zooms in.
     // In vertical: top is "-", bottom is "+", so delta < 0 is towards "-" (zoom out), delta > 0 is zoom in.
     // In horizontal: left is "-", right is "+", so delta < 0 is towards "-" (zoom out), delta > 0 is zoom in.
-    const double ratio = std::clamp(static_cast<double>(delta) / 45.0, -1.0, 1.0);
+    const double ratio = std::clamp(static_cast<double>(delta) / 50.0, -1.0, 1.0);
     const double factor = std::pow(3.0, ratio);
     const double targetZoom = std::clamp(dragStartZoom_ * factor, minZoom_, maxZoom_);
 
@@ -340,6 +333,7 @@ void CakewalkZoomWidget::mouseReleaseEvent(QMouseEvent* event) {
   if (event->button() != Qt::LeftButton) return;
 
   if (pressedPart_ == Part::Meter) {
+    releaseMouse();
     if (modal_ != nullptr) modal_->hide();
   } else if (pressedPart_ == Part::Minus && minusRect().contains(event->pos())) {
     triggerZoomOut();
@@ -360,6 +354,15 @@ void CakewalkZoomWidget::enterEvent(QEnterEvent* event) {
 void CakewalkZoomWidget::leaveEvent(QEvent* /*event*/) {
   hoverPart_ = Part::None;
   update();
+}
+
+void CakewalkZoomWidget::hideEvent(QHideEvent* event) {
+  if (pressedPart_ == Part::Meter) {
+    releaseMouse();
+    if (modal_ != nullptr) modal_->hide();
+    pressedPart_ = Part::None;
+  }
+  QWidget::hideEvent(event);
 }
 
 }  // namespace akseq::ui

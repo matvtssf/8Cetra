@@ -70,6 +70,15 @@ ArrangementView::ArrangementView(QWidget* parent) : QAbstractScrollArea(parent) 
   viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
   setMouseTracking(true);
 
+  // Ruler cap widget at the top of the vertical scrollbar track:
+  rulerCornerCap_ = new QWidget(this);
+  rulerCornerCap_->setFixedHeight(kRulerHeight);
+  rulerCornerCap_->setFixedWidth(metrics::kScrollBarThickness);
+  rulerCornerCap_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  rulerCornerCap_->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
+                                     .arg(theme_.headerBg.name(), theme_.border.name()));
+  addScrollBarWidget(rulerCornerCap_, Qt::AlignTop);
+
   // Cakewalk vertical zoom interface at the bottom of the vertical scrollbar:
   vZoomWidget_ = new CakewalkZoomWidget(Qt::Vertical, this);
   vZoomWidget_->setTheme(theme_);
@@ -88,6 +97,10 @@ ArrangementView::ArrangementView(QWidget* parent) : QAbstractScrollArea(parent) 
 void ArrangementView::setTheme(const Theme& theme) {
   theme_ = theme;
   if (vZoomWidget_ != nullptr) vZoomWidget_->setTheme(theme_);
+  if (rulerCornerCap_ != nullptr) {
+    rulerCornerCap_->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
+                                       .arg(theme_.headerBg.name(), theme_.border.name()));
+  }
   viewport()->update();
 }
 

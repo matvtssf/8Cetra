@@ -65,7 +65,7 @@ inline constexpr int kPitchKeyWidth = 56;
 
 // How much horizontal room a pane's own scrollbars take, so `fitSpan` can be computed without asking
 // the widget. Kept here because all three panes reserve the same amount.
-inline constexpr int kTimelineScrollBarReserve = 12;
+inline constexpr int kTimelineScrollBarReserve = 15;
 
 class TimelineScale {
  public:

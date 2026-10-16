@@ -49,6 +49,15 @@ PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
   // empty grid. The name is the one the seam reports.
   setObjectName(QStringLiteral("notationPane"));
 
+  // Ruler cap widget at the top of the vertical scrollbar track:
+  rulerCornerCap_ = new QWidget(this);
+  rulerCornerCap_->setFixedHeight(kRulerHeight);
+  rulerCornerCap_->setFixedWidth(metrics::kScrollBarThickness);
+  rulerCornerCap_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  rulerCornerCap_->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
+                                     .arg(theme_.headerBg.name(), theme_.border.name()));
+  addScrollBarWidget(rulerCornerCap_, Qt::AlignTop);
+
   // Cakewalk vertical zoom interface at the bottom of the vertical scrollbar:
   vZoomWidget_ = new CakewalkZoomWidget(Qt::Vertical, this);
   vZoomWidget_->setTheme(theme_);
@@ -91,6 +100,10 @@ void PianoRollView::setTheme(const Theme& theme) {
   theme_ = theme;
   if (vZoomWidget_ != nullptr) vZoomWidget_->setTheme(theme_);
   if (hZoomWidget_ != nullptr) hZoomWidget_->setTheme(theme_);
+  if (rulerCornerCap_ != nullptr) {
+    rulerCornerCap_->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
+                                       .arg(theme_.headerBg.name(), theme_.border.name()));
+  }
   invalidateStaticCache();
   viewport()->update();
 }
@@ -230,7 +243,8 @@ void PianoRollView::wheelEvent(QWheelEvent* event) {
   event->accept();
 }
 
-void PianoRollView::resizeEvent(QResizeEvent* event) {  QAbstractScrollArea::resizeEvent(event);
+void PianoRollView::resizeEvent(QResizeEvent* event) {
+  QAbstractScrollArea::resizeEvent(event);
   invalidateStaticCache();
   // THE LAYOUT ONLY NEEDS REBUILDING WHILE THE SCALE IS STILL UNCHOSEN.
   //

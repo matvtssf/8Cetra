@@ -124,6 +124,7 @@ class ArrangementView : public QAbstractScrollArea {
   // notation's are semitones and the rack's are effect lanes, so one number cannot describe all three.
   void setVerticalZoom(double factor);
   [[nodiscard]] double verticalZoom() const { return verticalZoom_; }
+  [[nodiscard]] CakewalkZoomWidget* vZoomWidget() const { return vZoomWidget_; }
   [[nodiscard]] int rowHeightPx() const { return static_cast<int>(std::lround(kBaseRowHeight * verticalZoom_)); }
   [[nodiscard]] int zoomButtonClicks() const { return zoomClicks_; }
   // The tick under an x on the shared axis, and the seek a click on the ruler asks for.
@@ -290,6 +291,7 @@ class ArrangementView : public QAbstractScrollArea {
   // How many zoom requests the buttons have produced, for the headless check.
   int zoomClicks_ = 0;
   CakewalkZoomWidget* vZoomWidget_ = nullptr;
+  QWidget* rulerCornerCap_ = nullptr;
   // 1.0 is the row height the pane has always used, so a fresh window looks exactly as it did before.
   double verticalZoom_ = 1.0;
   std::vector<std::string> instrumentNames_;
