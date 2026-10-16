@@ -291,14 +291,26 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         haveLegato = true;
         break;
       case 0xA4: {  // PitchSlide / PitchWheel
-        const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
-        const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
-        fadePoints(pitchWheel.points, e, e.tick, pitchWheelValue, semitones);
-        pitchWheelValue = semitones;
+        // THE OPERAND IS A DELTA, NOT A TARGET. docs/21 §17.1 traces the driver's own siren (`318`:
+        // `+7 +5 -4`) and the register lands at +7.00, +12.00, +8.00 semitones, so each slide adds to the
+        // offset already in force; a note-on clears it. Reading it as an absolute target drew every slide
+        // after the first one wrong, and it is what left an NES import's following notes flat.
+        const int target =
+            pitchWheelValue + static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        fadePoints(pitchWheel.points, e, e.tick, pitchWheelValue, target);
+        pitchWheelValue = target;
         havePitchWheel = true;
         break;
       }
       default:
+        // A NOTE CLEARS THE SLIDE OFFSET — the driver does, and the player matches — so the wheel's
+        // accumulated value restarts at the note it belongs to. Only a non-zero value needs a point: a
+        // reset from 0 to 0 says nothing.
+        if (e.category == Category::Note && pitchWheelValue != 0) {
+          addPoint(pitchWheel.points, e, e.tick, 0, 0);
+          pitchWheelValue = 0;
+          havePitchWheel = true;
+        }
         break;
     }
   }

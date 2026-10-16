@@ -575,6 +575,15 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   std::vector<int> vibratoDepthOfTrack(trackCount, 0);
   std::vector<int> tremoloDepthOfTrack(trackCount, 0);
   std::vector<int> pitchSlideOfTrack(trackCount, 0);
+  // WHETHER ANY `0xA4`/`0xC0` CUE HAS EVER DRIVEN THIS TRACK'S RENDER PITCH, and it is a separate fact
+  // from `pitchSlideOfTrack` on purpose. The render's bend lives in `Modulation::pitchSlide`, which only
+  // a `CueKind::PitchSlide` cue writes; `pitchSlideOfTrack` is the BUILDER's "where the next ramp
+  // starts" and a note-on resets it immediately. So a track whose slide has run keeps a bent RENDER while
+  // the builder's value is back at 0 - and the reset cue has to be emitted on that state, not on the
+  // builder's value. 20 Fabul is the report: notes 1..5 are covered by `$D6`, `$E6` frees notes 6..37,
+  // and every note after the disarm sounded two semitones sharp because `pitchSlideOfTrack` was already
+  // 0 when they keyed on while the render was still bent.
+  std::vector<bool> slideCuedOnTrack(trackCount, false);
   // The 0xC0 TRANSPOSE in force, kept separately from the slide state above. Every note-on resets the
   // slide back to this value, so a slide cannot leak into the next note while a transposed passage
   // stays transposed. See the note at the note-on path.
@@ -895,14 +904,22 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           }
           break;
         }
-        // 0xA4 PITCHSLIDE: glide the note's pitch by `semitones` over `length` ticks. 164 events across
+        // 0xA4 PITCHSLIDE: glide the note's pitch BY `semitones` over `length` ticks. 164 events across
         // 12 songs, and the common shape is `length 42, semitones 12` - a full octave. The operand is
         // SIGNED (the set contains -24 and -5), so it is read through int8_t.
+        //
+        // THE OPERAND IS A DELTA, and that is measured rather than assumed: docs/21 §17.1 traces the
+        // driver's own siren in `318` (operands `+7 +5 -4 -3 +2 -7`) and the pitch register lands at
+        // +7.00, +12.00, +8.00 semitones — so each slide ADDS to the offset already in force. Reading it
+        // as an absolute target made the driver's files draw a wobble around the note where the hardware
+        // walks the siren, and it is what made an NES import's slides leave the following notes flat:
+        // FF3's `$F8` sweeps reach -24 semitones and none of them were ever given back.
         case 0xA4:
         {
           const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
-          const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[1])) * 16;
           const int start = pitchSlideOfTrack[t];
+          const int target =
+              start + static_cast<int>(static_cast<std::int8_t>(e.raw[1])) * 16;
           const int steps = std::clamp(length, 1, 64);
           for (int s = 1; s <= steps; ++s) {
             const int value = start + (target - start) * s / steps;
@@ -910,6 +927,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
             cues_.push_back(Cue{frameOf(tick), CueKind::PitchSlide, track, value, 0});
           }
           pitchSlideOfTrack[t] = target;
+          slideCuedOnTrack[t] = true;
           break;
         }
         // 0xC0 TRANSPOSE (absolute): a signed semitone offset applied at once rather than glided. The
@@ -917,8 +935,8 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // as a signed byte - and 5 events of it are in 103 Mako Reactor. Until now the Player applied
         // NO transpose at all, so the passage after the reset played a semitone high.
         //
-        // It shares the PitchSlide state deliberately: 0xA4 glides TO a transpose and 0xC0 jumps to
-        // one, and both are the same absolute quantity, so they must not be tracked separately.
+        // It shares the PitchSlide state deliberately, and it is the ABSOLUTE member of the pair: `0xA4`
+        // glides BY its operand, `0xC0` jumps TO its own, and both write the same accumulated offset.
         case 0xC0:
         {
           const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[0])) * 16;
@@ -928,6 +946,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           // by the next; a transpose belongs to the track and survives it.
           transposeOfTrack[t] = target;
           pitchSlideOfTrack[t] = target;
+          slideCuedOnTrack[t] = true;
           cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, target, 0});
           break;
         }
@@ -1041,9 +1060,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // transposed across its notes, so this must not clear a 0xC0 that is still in force. The
         // distinction that matters for a note is whether the offset came from a SLIDE (which belongs
         // to one note) or from a TRANSPOSE (which belongs to the track).
-        const int slideBeforeNote = pitchSlideOfTrack[t];
         pitchSlideOfTrack[t] = transposeOfTrack[t];
-        // ---- AND THE RESET HAS TO REACH THE RENDER, which is the user's second report on this path: ----
+        // ---- AND THE RESET HAS TO REACH THE RENDER, AND IT HAS TO BE DECIDED ON THE RENDER'S STATE ----
+        //
         //        // "the bends work but you have to reset the pitch when the next note plays or the next notes will
         // be too low pitched or high pitched depending on the direction of the slide."
         //
@@ -1055,11 +1074,19 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // Battle's down slide and six sharp after its up slide, until the NEXT slide cue happened to
         // arrive. The variable above only ever decided where the next ramp STARTS.
         //
-        // The cue goes out at the note's own frame and only when the value changes, so a track with no
-        // slides gains no cues. The sort is stable and keeps this after the ramp's final step when they
-        // share a frame, so the note attacks at its written pitch.
-        if (pitchSlideOfTrack[t] != slideBeforeNote) {
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, pitchSlideOfTrack[t], 0});
+        // AND THE CONDITION CANNOT BE "the builder's value changed", which is what the first version of
+        // this cue used and what the user's Fabul report found still broken: "you're not resetting the
+        // pitch back to 0 when the notes that don't bend are played." The builder's `pitchSlideOfTrack`
+        // is reset by the note that follows a ramp, so by the next note it already reads 0 while the
+        // RENDER is still bent - Fabul's note at tick 768 keyed on with `pitchSlideOfTrack == 0` and a
+        // render still two semitones sharp, so no cue was emitted and every note after `$E6` stayed
+        // bent. The fact that decides it is "a slide cue has ever driven this track", which is sticky.
+        //
+        // The cue goes out at the note's own frame; a track that has never seen a slide gains none. The
+        // sort is stable and keeps this after the ramp's final step when they share a frame, so the note
+        // attacks at its written pitch.
+        if (slideCuedOnTrack[t]) {
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, transposeOfTrack[t], 0});
         }
         Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0};
         noteOn.slur = slurred;

@@ -56,6 +56,7 @@
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "akseq/play/timeline_expand.h"
@@ -1811,7 +1812,12 @@ int main() {
           return found;
         };
 
-        // The slides the conversion landed on this track, and the note ticks they could belong to.
+        // The slides the conversion landed on this track, and the note spans they must sit inside.
+        //
+        // INSIDE, NOT ON: the slide is written AFTER the key-on it belongs to (see the converter's
+        // `TrackWalk::slideArmed`), so its tick is the note's start plus the split head, and `0` is a
+        // legitimate tick only for a note that starts at 0. A slide that sits on NO note's span is the old
+        // "bent at the command" behaviour at a new tick.
         std::map<std::int32_t, std::vector<const akao::Event*>> slidesByTick;
         for (const akao::Event& e : dst.events) {
           if (e.opcode != 0xA4) continue;
@@ -1827,31 +1833,46 @@ int main() {
             facts.perTrackFirstSlide[static_cast<int>(t)] = {e.tick, {e.raw[0], static_cast<std::int8_t>(e.raw[1])}};
           }
         }
-        std::set<std::int32_t> noteTicks;
-        for (const akao::Event& e : dst.events) {
-          if (e.category == akao::Category::Note) noteTicks.insert(e.tick);
+        // Every note's written span, from the repo's own tie-folding helper, so a slide is attributed the
+        // way the piano roll and the player attribute it.
+        struct Span {
+          std::int32_t from = 0;
+          std::int32_t to = 0;
+          std::size_t noteEventIndex = 0;
+        };
+        std::vector<Span> spans;
+        for (std::size_t i = 0; i < dst.events.size(); ++i) {
+          if (dst.events[i].category != akao::Category::Note) continue;
+          const std::int32_t written = akao::writtenTicksOfNote(dst, i);
+          spans.push_back({dst.events[i].tick, dst.events[i].tick + std::max(written, 1), i});
         }
-        // A slide that belongs to no note is the old "bent at the command" behaviour at a new tick.
         for (const auto& entry : slidesByTick) {
-          if (noteTicks.count(entry.first) == 0) ++facts.slidesOffNoteTicks;
+          bool inside = false;
+          for (const Span& span : spans) {
+            if (entry.first >= span.from && entry.first < span.to) inside = true;
+          }
+          if (!inside) ++facts.slidesOffNoteTicks;
         }
 
         // ---- AND ONE SLIDE PER COVERED NOTE, EXACTLY - not one per command, not one per note --------
-        for (const akao::Event& e : dst.events) {
-          if (e.category != akao::Category::Note) continue;
-          const Window* w = windowFor(e.tick);
-          const auto at = slidesByTick.find(e.tick);
+        // Attributed by the note's SPAN: the slide of a covered note starts inside that note.
+        for (const Span& span : spans) {
+          const Window* w = windowFor(span.from);
+          std::size_t inSpan = 0;
+          for (const auto& entry : slidesByTick) {
+            if (entry.first >= span.from && entry.first < span.to) inSpan += entry.second.size();
+          }
           if (w == nullptr) {
             ++facts.notesOutsideWindows;
-            AKSEQ_CHECK(at == slidesByTick.end());  // a note outside every window carries no slide
+            AKSEQ_CHECK_EQ(inSpan, std::size_t{0});  // a note outside every window carries no slide
             continue;
           }
           ++facts.coveredNotes;
-          AKSEQ_CHECK(at != slidesByTick.end());
-          AKSEQ_CHECK_EQ(at == slidesByTick.end() ? std::size_t{0} : at->second.size(), std::size_t{1});
-          if (at != slidesByTick.end()) {
-            // THE OPERANDS ARE THE ARMED ONES, not a stale set from an earlier command.
-            for (const akao::Event* s : at->second) {
+          AKSEQ_CHECK_EQ(inSpan, std::size_t{1});
+          // THE OPERANDS ARE THE ARMED ONES, not a stale set from an earlier command.
+          for (const auto& entry : slidesByTick) {
+            if (entry.first < span.from || entry.first >= span.to) continue;
+            for (const akao::Event* s : entry.second) {
               AKSEQ_CHECK_EQ(static_cast<int>(s->raw[0]), static_cast<int>(w->length));
               AKSEQ_CHECK_EQ(static_cast<int>(static_cast<std::int8_t>(s->raw[1])),
                              static_cast<int>(w->semitones));
@@ -1868,7 +1889,7 @@ int main() {
       }
 
       std::printf("  %-16s %zu slide(s), %zu covered note(s), %zu note(s) after the disarm, "
-                  "%zu slide(s) off a note tick; first slide on track %d at tick %d = (%d, %+d)\n",
+                  "%zu slide(s) off a note span; first slide on track %d at tick %d = (%d, %+d)\n",
                   label, facts.totalSlides, facts.coveredNotes, facts.notesAfterDisarm,
                   facts.slidesOffNoteTicks, facts.firstTrack, facts.firstTick, facts.firstLength,
                   facts.firstSemitones);
@@ -1930,7 +1951,11 @@ int main() {
       AKSEQ_CHECK_EQ(fabul.totalSlides, std::size_t{10});  // 5 covered notes x 2 tracks
       AKSEQ_CHECK_EQ(fabul.coveredNotes, std::size_t{10});
       AKSEQ_CHECK_EQ(fabul.firstTrack, 0);
-      AKSEQ_CHECK_EQ(static_cast<int>(fabul.firstTick), 0);
+      // THE SLIDE SITS INSIDE ITS NOTE, at the split head: FF4's `D6` delay is 6, the driver's countdown
+      // is `delay + 1` = 7 ticks, and the nearest FF7 length that leaves an exactly-writable remainder is
+      // 8 (`144 - 8 = 136 = 96 + 32 + 8`). So the first slide is at tick 8, not 0 - and that is the FF4
+      // hardware's own timing, which the previous version dropped as "no FF7 equivalent".
+      AKSEQ_CHECK_EQ(static_cast<int>(fabul.firstTick), 8);
       AKSEQ_CHECK_EQ(fabul.firstLength, 16);
       AKSEQ_CHECK_EQ(fabul.firstSemitones, 2);
       // "AND THEN RETURNING TO 0": the E6 at tick 768 leaves 32 notes on EACH armed track (37 notes
@@ -1962,7 +1987,10 @@ int main() {
         std::printf("  Another Moon track 8: its one note is at tick %d and its slide is at tick %d, "
                     "length %d, %+d semitones\n",
                     noteTick, it->second.first, it->second.second.first, it->second.second.second);
-        AKSEQ_CHECK_EQ(static_cast<int>(it->second.first), static_cast<int>(noteTick));
+        // INSIDE THE NOTE, three ticks in: FF4's `D6 (0, 240, 232)` delay is 0, so the driver's countdown
+        // is 1 tick and the shortest FF7 length is 3. The old output put this slide at tick 0 - across the
+        // two rests - where the note's own key-on cancelled it.
+        AKSEQ_CHECK_EQ(static_cast<int>(it->second.first), static_cast<int>(noteTick) + 3);
         AKSEQ_CHECK_EQ(it->second.second.first, 240);
         AKSEQ_CHECK_EQ(it->second.second.second, -24);
       }
@@ -2067,6 +2095,120 @@ int main() {
       AKSEQ_CHECK(cuesOnTheNote >= 8);
     }
 
+    // ---- AND NO NOTE SOUNDS UNDER A LEFTOVER SLIDE, WHICH IS THE USER'S FOLLOW-UP ------------------
+    //
+    //        // "So for fabul you're not resetting the pitch back to 0 when the notes that don't bend are played."
+    //
+    // The render's bend is `Modulation::pitchSlide`, written only by a `CueKind::PitchSlide` cue, so the
+    // state a note ATTACKS under is the value of the last such cue at or before its own frame. For Fabul
+    // the covered notes are 1..5 on tracks 0/1 and `$E6` frees the other 64 note-ons, so every one of them
+    // must attack at its written pitch. This is the measurement the first version of the player's reset
+    // cue could not see: it compared the BUILDER's value (already 0 by then) instead of the render's
+    // state, so the notes after the disarm stayed two semitones sharp.
+    //
+    // THE CUES ARE REPLAYED IN APPLICATION ORDER, which is the order `peekCues` returns: frame, then
+    // track, then cue kind. All cues sharing the note's frame are applied before it is judged, because
+    // that is the state the voice is keyed with.
+    if (fabul.ok && !fabulPath.empty()) {
+      const std::vector<std::uint8_t> spc = readAll(fabulPath);
+      const auto converted = snes::decodeSpcToFf7(spc, snes::SnesConvertOptions{});
+      if (converted.ok()) {
+        namespace play = akseq::play;
+        play::PlayerOptions options;
+        options.loop = false;
+        options.sampleRate = 44100;
+        play::Player player(converted.value, options);
+        player.startCueTrace();
+        std::vector<std::int16_t> pcm(4096 * 2, 0);
+        std::vector<play::Player::CueRecord> recs(play::Player::kCueTraceMaxRead);
+        struct CueAt {
+          std::uint64_t frame;
+          std::uint8_t track;
+          std::uint8_t kind;
+          std::int32_t a;
+        };
+        std::vector<CueAt> cues;
+        std::uint64_t cursor = 0;
+        for (int block = 0; block < 800; ++block) {
+          player.render(pcm.data(), 4096);
+          std::size_t n = 0;
+          std::uint64_t skipped = 0;
+          while ((n = player.peekCues(cursor, recs.data(), recs.size(), &cursor, &skipped)) > 0) {
+            for (std::size_t i = 0; i < n; ++i) {
+              if (recs[i].track <= 1) {
+                cues.push_back({recs[i].frame, recs[i].track, recs[i].kind, recs[i].a});
+              }
+            }
+            if (n < recs.size()) break;
+          }
+        }
+        std::size_t noteOns = 0;
+        std::size_t bentNotes = 0;
+        int renderSlide[2] = {0, 0};
+        for (std::size_t i = 0; i < cues.size(); ++i) {
+          const std::string kind(play::cueKindName(cues[i].kind));
+          if (kind == "PitchSlide") {
+            renderSlide[cues[i].track] = cues[i].a;
+            continue;
+          }
+          if (kind != "NoteOn") continue;
+          ++noteOns;
+          // Everything else that lands on this frame is applied first: the cue order is (frame, track,
+          // kind), so the reset that shares the note's frame is part of the state it attacks under.
+          for (std::size_t j = i + 1; j < cues.size() && cues[j].frame == cues[i].frame; ++j) {
+            if (std::string(play::cueKindName(cues[j].kind)) == "PitchSlide") {
+              renderSlide[cues[j].track] = cues[j].a;
+            }
+          }
+          if (renderSlide[cues[i].track] != 0) ++bentNotes;
+        }
+        std::printf("  Fabul through the Player's cue stream: %zu note-on(s) on the armed tracks, %zu "
+                    "attacking under a leftover slide offset\n",
+                    noteOns, bentNotes);
+        AKSEQ_CHECK(noteOns > 60);  // both tracks, one pass
+        AKSEQ_CHECK_EQ(bentNotes, std::size_t{0});
+
+        // ---- AND THE LANE THE APP'S PITCH WHEEL TAB DRAWS -----------------------------------------
+        //
+        //        // "You also can't see the pitch bending in the pitch wheel tab view (though the notes
+        //        //  themselves are bending in the sequencer like they should)."
+        //
+        // The tab draws `edit::effectLanes(track)`'s PitchWheel lane, so three things are checked: the
+        // lane EXISTS where a slide was landed, it reaches the slide's amount (which is what makes a
+        // 2-semitone bend visible at all on the lane's +/-12 scale), and it RETURNS TO 0 by the first note
+        // the `$E6` freed - the note-on clear the FF7 driver performs and the reference songs state with
+        // an explicit `0xA4` back (`FF7PSF\415 The Birth of God.minipsf` writes `A4 36 -1` then
+        // `A4 36 +1`; FF6's The Fierce Battle writes `$C8 30 FA` then `$C8 30 06`).
+        for (int track : {0, 1, 2}) {
+          const auto lanes = akseq::edit::effectLanes(converted.value, static_cast<std::uint8_t>(track), nullptr);
+          const akseq::edit::EffectLane* wheel = nullptr;
+          for (const auto& lane : lanes) {
+            if (lane.kind == akseq::edit::EffectKind::PitchWheel) wheel = &lane;
+          }
+          if (track == 2) {
+            // NON-VACUITY: a track with no `$D6` must not report a pitch-wheel lane, or the two checks
+            // below would pass for a track that has nothing to do with the slide.
+            AKSEQ_CHECK(wheel == nullptr);
+            std::printf("  Fabul track %d: no pitch-wheel lane (no slide on this track)\n", track + 1);
+            continue;
+          }
+          AKSEQ_CHECK(wheel != nullptr);
+          if (wheel == nullptr) continue;
+          int reach = 0;
+          bool returnedAtDisarm = false;
+          for (const auto& point : wheel->points) {
+            if (std::abs(point.value) > std::abs(reach)) reach = point.value;
+            if (point.tick >= 768 && point.tick < 816 && point.value == 0) returnedAtDisarm = true;
+          }
+          std::printf("  Fabul track %d: pitch-wheel lane present, %zu point(s), reaches %+d semitone(s), "
+                      "back to 0 by the first freed note: %s\n",
+                      track + 1, wheel->points.size(), reach, returnedAtDisarm ? "yes" : "NO");
+          AKSEQ_CHECK_EQ(reach, 2);  // the `$D6` operand, in semitones
+          AKSEQ_CHECK(returnedAtDisarm);
+        }
+      }
+    }
+
     // ---- AND THE WHOLE ROM, so the two songs above cannot be passing by luck ----------------------
     //
     // Every ROM song is converted and every `0xA4` in the result is checked twice: it must sit at a note
@@ -2086,15 +2228,24 @@ int main() {
         std::vector<std::pair<int, int>> modelSlides;  // (tick, operands) in track/stream order
         bool any = false;
         for (const auto& track : seq.value.tracks) {
-          std::set<std::int32_t> noteTicks;
-          for (const auto& e : track.events) {
-            if (e.category == akao::Category::Note) noteTicks.insert(e.tick);
+          // The note SPANS, from the repo's own tie-folding helper: a slide is written after its note's
+          // key-on, so it sits inside that note's span rather than on its tick.
+          std::vector<std::pair<std::int32_t, std::int32_t>> spans;
+          for (std::size_t i = 0; i < track.events.size(); ++i) {
+            if (track.events[i].category != akao::Category::Note) continue;
+            const std::int32_t written = akao::writtenTicksOfNote(track, i);
+            spans.emplace_back(track.events[i].tick,
+                               track.events[i].tick + std::max(written, 1));
           }
           for (const auto& e : track.events) {
             if (e.opcode != 0xA4) continue;
             any = true;
             ++slidesChecked;
-            if (noteTicks.count(e.tick) == 0) ++slidesOffNotes;
+            bool inside = false;
+            for (const auto& span : spans) {
+              if (e.tick >= span.first && e.tick < span.second) inside = true;
+            }
+            if (!inside) ++slidesOffNotes;
             modelSlides.emplace_back(e.tick, (e.raw[0] << 8) | e.raw[1]);
           }
         }

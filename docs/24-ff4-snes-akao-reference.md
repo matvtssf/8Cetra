@@ -1629,16 +1629,44 @@ glides from its own pitch**, and `0xE6` (`$0E8A`: `MOV !$0461+X,A` with A=0) sto
 PitchSlide` at the command's own tick and dropped `0xE6`. Fabul's first note bent and the rest did not (the
 Player zeroes a slide at every note-on), and Another Moon's -24 dive was written at tick 0 — i.e. across the two
 rests — so the note's own key-on reset the offset and the dive was inaudible. **It is now latched as state and
-one `0xA4` is emitted per covered note**, after that note's own bytes so the key-on's reset is applied first; the
-`E6` clears the latch. The delay is still dropped, because FF7's `0xA4` has no delay field — the glide starts at
-the note instead of `delay + 1` ticks into it, and that remains a counted loss (`lost an operand`, `0xD6`).
+one `0xA4` is emitted per covered note**; the `E6` clears the latch.
 
-**The measurements** (`tests/ff4_import.cpp` section [10], which fails against the previous output: 344 checks):
+**AND THE SLIDE IS WRITTEN AFTER THE KEY-ON IT BELONGS TO, which is why a covered note is SPLIT.** AKAO's clock
+is advanced only by the note/tie/rest bytes, so a control event written *before* a note is read *before* the
+key-on that clears the slide — and every reader of the stream applies that clear: the target driver, this repo's
+Pitch Wheel lane, and the Player (whose note-on path emits the clear as a cue). The first version of the fix put
+the `0xA4` before the note, and the user found both symptoms of that: *"you're not resetting the pitch back to 0
+when the notes that don't bend are played. You also can't see the pitch bending in the pitch wheel tab view
+(though the notes themselves are bending in the sequencer like they should)."* So the note is now written as
+`note(head)`, then the `0xA4`, then ties for the rest. **FF7's own bends are written the same way** —
+`FF7PSF\415 The Birth of God.minipsf` writes `A4 36 -1` then `A4 36 +1` *inside* the note being bent, and FF6's
+The Fierce Battle writes `$C8 30 FA` then `$C8 30 06` — so the FF4 conversion now follows the house idiom rather
+than fighting it.
+
+**The delay operand stops being a loss.** The head is the FF7 length nearest the driver's own countdown
+(`operand 1 + 1`, `$0E5F: INC A`) that leaves a remainder FF7 can write exactly (`ff4SlideHeadTicks` +
+`ff7LengthParts`, a smallest-piece decomposition — greedy is wrong: 90 needs 48+24+12+6, not 48+32+8+2). Fabul's
+delay 6 becomes a head of 8 ticks, so its five bends start at ticks 8, 152, 200, 296 and 392 instead of at 0;
+Another Moon's delay 0 becomes the shortest length, 3.
+
+**THE MEASUREMENTS** (`tests/ff4_import.cpp` section [10], 1206 checks; the same section fails 345 of 1032
+checks against the previous converter and 64 bent note-ons against the previous player):
 
 | song | `D6` sites (delay, length, semitones) | slides landed, before -> after | notes after the `E6` | Player: notes with a ramp in their own span |
 |---|---|---|---|---|
 | 20 Fabul | t0 and t1, `(6, 16, +2)`; `E6` at 768 | 2 -> **10** (5 notes x 2 tracks) | 64, none with a slide | 1 -> **5**, 80 ramp cues |
 | 40 Another Moon | t4 `(0, 3, +2)`, t7 `(0, 240, -24)` | 2 -> **161** (every note of both tracks) | no `E6` in the song | t7's dive: 0 cues at/after the note -> **256**, reaching -384/16 semitones |
+
+and the two audits that were missing:
+
+* **the render state**, replayed from the cue stream: every note-on on Fabul's two armed tracks attacks at its
+  written pitch (0 of 74 under a leftover offset; the previous player left 64 — every note the `E6` freed);
+* **the Pitch Wheel lane**, `edit::effectLanes(track)`: for both armed tracks it is present, reaches +2
+  semitones, and is back at 0 by the first note the `E6` freed (`... 296=0s 312=2e 384=0 392=0s 408=2e 768=0`),
+  which is the curve the tab draws; the third track, with no `$D6`, reports no such lane at all.
+
+**The whole ROM is checked, not just the two songs**: 8 songs carry a slide, 228 slides land, none sits outside
+its note's span, and an `akao::encode` round trip re-decodes every slide at the same tick with the same operands.
 
 **The two `E6` duties are now both discharged**: "repeating the slides on every note" is the per-note emission,
 and "returning to 0" is the disarm — plus, for the notes inside a window, the Player's own note-on reset, which

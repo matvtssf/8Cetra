@@ -117,8 +117,10 @@
 //                                                                     semitones) at every key-on while
 //                                                                     the command stands ($0B9C-$0BAD),
 //                                                                     so every note it covers glides
-//                                                                     from its own pitch. The delay
-//                                                                     itself is dropped (no FF7 field)
+//                                                                     from its own pitch. The note is
+//                                                                     SPLIT at the delay so the `0xA4`
+//                                                                     can follow the key-on that clears
+//                                                                     it (docs/24 section 13.11)
 //   D7 TremoloOn               0xB8 Tremolo (3) + 0xB9 depth (1)     depth goes to 0xB9, not 0xB8
 //   D8 VibratoOn               0xB4 Vibrato (3) + 0xB5 depth (1)     same reason
 //   D9 PanLfoOnWithDelay       0xBC PanLfo (2) + 0xBD depth (1)      delay dropped

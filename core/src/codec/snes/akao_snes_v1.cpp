@@ -520,6 +520,12 @@ struct Ff7TrackBuild {
   std::size_t notesBeforeOctave = 0;
 };
 
+// Defined at the bottom of this namespace, beside `splitFf4NoteLength`: a covered note is SPLIT around its
+// slide, and these two choose where (`ff4SlideHeadTicks`) and write the remainder exactly
+// (`ff7LengthParts`).
+[[nodiscard]] std::vector<int> ff7LengthParts(int ticks);
+[[nodiscard]] int ff4SlideHeadTicks(int length, int delayTicks);
+
 // Everything about one walk that changes as it goes, in one struct, so no state can leak from one
 // track into the next.
 struct TrackWalk {
@@ -544,10 +550,21 @@ struct TrackWalk {
   // while the command is armed glides from its OWN pitch by `semitones` over `length` ticks and holds
   // there; `0xE6 PitchSlideOff` (`$0E8A`, clearing `$0461`) ends it, and the notes after it are plain.
   //
-  // That is FF7's `0xA4` exactly: the Player resets its pitch offset at every note-on
-  // (player.cpp:1044) and `0xA4` ramps to an absolute offset over `length` ticks. So the operands are
-  // LATCHED here and one `0xA4` is emitted per note (see `emitArmedPitchSlide`).
+  // That is FF7's `0xA4` exactly - a ramp to an absolute offset over `length` ticks, cleared at every
+  // note-on (player.cpp's note-on path emits that clear) - so the operands are LATCHED here and one
+  // `0xA4` is emitted per note (see `emitArmedPitchSlide`).
+  //
+  // AND IT IS EMITTED AFTER THE NOTE'S OWN KEY-ON, which is why a covered note is SPLIT. AKAO's clock is
+  // advanced by the note/tie/rest bytes, so a control event written before a note is READ before the
+  // key-on that clears the slide - and every reader of the stream (the target driver, the lane model, the
+  // player's cue order) applies that clear. FF7's own pitch bends are written the same way: in
+  // `FF7PSF\415 The Birth of God.minipsf` the `A4 36 -1` sits INSIDE the note it bends, after the
+  // key-on. So the note is written as `note(head)`, then the `0xA4`, then ties for the rest - with the
+  // head taken from the driver's own delay, which is how this conversion stops dropping that operand.
   bool slideArmed = false;
+  // The driver's delay countdown: operand 1 + 1 (`$0E5F: INC A`). The ramp starts that many ticks after
+  // the key-on, and the note's head is chosen to land on it.
+  int slideDelay = 0;
   std::uint8_t slideLength = 0;
   std::int8_t slideSemitones = 0;
   int level = 0;
@@ -683,7 +700,9 @@ class SongDecoder {
   }
 
   std::int32_t emitNote(TrackWalk& walk, int key, int length, Category category);
-  // THE SLIDE A NOTE OWES while `0xD6 PitchSlideOn` is armed, written BEFORE the note's own bytes.
+  // `ticks` written as FF7 tie events, EXACTLY (the tail of a note split to make room for its slide).
+  std::int32_t emitLengthSpan(TrackWalk& walk, int ticks, Category category);
+  // THE SLIDE A NOTE OWES while `0xD6 PitchSlideOn` is armed, written AFTER the note's own key-on.
   void emitArmedPitchSlide(TrackWalk& walk, std::int32_t noteTick);
   void convertCommand(TrackWalk& walk, std::uint8_t opcode,
                       const std::array<std::uint8_t, 3>& args);
@@ -830,22 +849,49 @@ std::int32_t SongDecoder::emitNote(TrackWalk& walk, int key, int length, Categor
 
 void SongDecoder::emitArmedPitchSlide(TrackWalk& walk, std::int32_t noteTick) {
   if (!walk.slideArmed || walk.ff7 == nullptr) return;
-  // BEFORE THE NOTE'S BYTES, AND THAT IS NOT A DETAIL. AKAO's clock is advanced by the note/tie/rest
-  // bytes alone (akao_seq.cpp), so a control event written after a note is READ at that note's end - and
-  // a note longer than one FF7 length is written as a note PLUS A TIE, which would push the slide a whole
-  // note late. Measured before this ordering: Fabul's first slide re-decoded at tick 144 instead of 0 and
-  // Another Moon's at 6 instead of 0, i.e. the MODEL was right and the EXPORTED BYTES bent the wrong note
-  // (the check is the encode round trip in tests/ff4_import.cpp section [10]).
-  //
-  // The Player still starts the ramp from the note's own pitch, which is the property the ordering was
-  // originally chosen for: a note-on RESETS the pitch offset (player.cpp:1044) and cues its own reset at
-  // the note's frame (:1062), while every `0xA4` ramp cue is emitted at a LATER tick (:907-911) - and
-  // `cues_` is stably sorted by frame (:1108). So the reset lands first whatever the stream order, and no
-  // frame carries both.
+  // AFTER THE NOTE'S KEY-ON, because every reader of the stream applies the key-on's slide clear: the
+  // target driver clears the accumulated offset, this repo's lane model clears it, and the Player emits
+  // the clear as a cue at the note's frame. A slide written BEFORE the note would therefore be cancelled
+  // by the very key-on it belongs to - while the MODEL still showed it, which is how the Pitch Wheel tab
+  // came to draw Fabul's bends but leave them out. The covered note is split so the slide has a tick of
+  // its own to sit on: see `TrackWalk::slideArmed`.
   const std::array<std::uint8_t, 2> raw{walk.slideLength,
                                         static_cast<std::uint8_t>(walk.slideSemitones)};
   pushFf7(walk, 0xA4, Category::Control, "PitchSlide", noteTick, raw);
   ++slidesLanded_;
+}
+
+std::int32_t SongDecoder::emitLengthSpan(TrackWalk& walk, int ticks, Category category) {
+  if (walk.ff7 == nullptr || ticks <= 0) return 0;
+  const std::vector<int> parts = ff7LengthParts(ticks);
+  const auto table = deltaTimeTable();
+  // LOCAL CURSOR, RETURNED TO THE CALLER: the same contract `emitNote` has, so the caller advances the
+  // walk once. Advancing here as well was measured as a 2x over-run of every split note - the notes after
+  // the first landed at twice their real ticks (Fabul's second note at 280 instead of 144).
+  std::int32_t tick = static_cast<std::int32_t>(walk.tick7);
+  std::int32_t emitted = 0;
+  for (const int value : parts) {
+    // The table's own index, which is how the opcode is built (`akao::deltaTimeTable()` order).
+    int index = 0;
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      if (static_cast<int>(table[i]) == value) {
+        index = static_cast<int>(i);
+        break;
+      }
+    }
+    const bool isTie = category != Category::Rest;
+    Event note;
+    note.opcode = static_cast<std::uint8_t>((isTie ? 12 : 13) * 11 + index);
+    note.category = isTie ? Category::Tie : Category::Rest;
+    note.mnemonic = isTie ? "Tie" : "Rest";
+    note.tick = tick;
+    note.deltaTime = value;
+    if (isTie) note.duration = std::max(value - 2, 0);
+    walk.ff7->events.push_back(note);
+    tick += value;
+    emitted += value;
+  }
+  return emitted;
 }
 
 void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
@@ -952,10 +998,21 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // written at tick 0, i.e. across the two rests, so the note's own key-on reset it and the dive never
       // reached the note at all.
       //
+      //       // "So for fabul you're not resetting the pitch back to 0 when the notes that don't bend are
+      //       //  played. You also can't see the pitch bending in the pitch wheel tab view (though the notes
+      //       //  themselves are bending in the sequencer like they should)."
+      //
+      //       // "So for fabul you're not resetting the pitch back to 0 when the notes that don't bend are
+      //       //  played. You also can't see the pitch bending in the pitch wheel tab view (though the notes
+      //       //  themselves are bending in the sequencer like they should)."
+      //
       // WHAT THE DRIVER ACTUALLY DOES is `TrackWalk::slideArmed`'s comment: the operands are STORED, and
       // every key-on re-loads them and zeroes the bend, so each note covered by the command glides from
       // its own pitch. One `0xA4` per note is that behaviour (see `emitArmedPitchSlide`), and `0xE6`
-      // below ends it - which is the "returning to 0" half of the report.
+      // below ends it - which is the "returning to 0" half of the report. THE NOTE IS SPLIT so the
+      // `0xA4` can be written after the key-on that clears it, which is also what puts that bend on the
+      // Pitch Wheel tab's own curve instead of cancelling it there.
+      walk.slideDelay = static_cast<int>(args[0]) + 1;  // the driver's own countdown: `$0E5F: INC A`
       walk.slideLength = static_cast<std::uint8_t>(std::clamp<int>(args[1], 0, 255));
       walk.slideSemitones = static_cast<std::int8_t>(args[2]);
       // A ZERO SEMITONE AMOUNT IS NOT A SLIDE: `$0E6E` stores it at `$0461`, which is the arm test, and
@@ -968,8 +1025,8 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       }
       tally(folded_, 0xD6,
             "FF4's PitchSlideOn is a STATE the driver re-loads at every key-on ($0B9C-$0BAD), so it "
-            "becomes one 0xA4 PitchSlide per note it covers rather than one bend at the command");
-      tally(operandDropped_, 0xD6, "the pitch-slide delay has no FF7 equivalent");
+            "becomes one 0xA4 PitchSlide per note it covers rather than one bend at the command; the note "
+            "is split at the driver's own delay so the ramp starts where FF4 starts it");
       break;
     }
     case 0xD7: {
@@ -1348,13 +1405,24 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
         if (build != nullptr) {
           // THE TRANSPOSE IS APPLIED ONLY ON THE WAY OUT. The note the target is told to play is the one the
           // user asked for, while the source's own note - and therefore the source's pitch - is untouched.
-          const std::int32_t noteTick = static_cast<std::int32_t>(walk.tick7);
-          // THE ARMED SLIDE LANDS ON THIS NOTE, and it is written BEFORE the note's own bytes: AKAO's
-          // clock is advanced by the note/tie/rest bytes, so a control event placed after a note (or after
-          // the tie a long note splits into) is READ at that note's END. `emitArmedPitchSlide` carries the
-          // rest of the reasoning, including why the Player still starts the ramp from the note's pitch.
-          emitArmedPitchSlide(walk, noteTick);
-          walk.tick7 += emitNote(walk, key + transposedSemitones(walk), length, Category::Note);
+          const int keyOut = key + transposedSemitones(walk);
+          if (walk.slideArmed) {
+            // ---- A COVERED NOTE IS SPLIT SO ITS SLIDE CAN FOLLOW THE KEY-ON ---------------------------
+            //
+            // The slide is read by every consumer as a delta on the offset the KEY-ON left (zero), so it
+            // has to be written AFTER the note's own bytes - a control event before them is cancelled by
+            // the very key-on it belongs to. AKAO's clock only advances on note/tie/rest bytes, so the
+            // note is written as `note(head)`, the `0xA4`, then ties for the rest. The head is the FF7
+            // length nearest the driver's own `delay + 1` (see `ff4SlideHeadTicks`), which is how the
+            // delay operand - dropped by every previous version as inexpressible - lands where FF4 puts
+            // it: the ramp starts that many ticks into the note rather than at tick 0.
+            const int head = ff4SlideHeadTicks(length, walk.slideDelay);
+            walk.tick7 += emitNote(walk, keyOut, head, Category::Note);
+            emitArmedPitchSlide(walk, static_cast<std::int32_t>(walk.tick7));
+            walk.tick7 += emitLengthSpan(walk, length - head, Category::Tie);
+          } else {
+            walk.tick7 += emitNote(walk, keyOut, length, Category::Note);
+          }
         }
       } else if (noteIndex == kFf4TieIndex) {
         if (!track.notes.empty()) track.notes.back().duration += sounding;
@@ -2154,6 +2222,72 @@ Result<bool> buildAramImageFromRom(std::span<const std::uint8_t> rom, const Snes
                           "read and the documented tables of docs/24 section 1.2 are used");
   }
   return ok(true);
+}
+
+// DECOMPOSE ANY TICK COUNT INTO FF7 NOTE LENGTHS, EXACTLY, in as few pieces as possible.
+//
+// `splitFf4NoteLength` answers the same question for the fifteen FF4 lengths with at most TWO pieces; this
+// one is what a SPLIT note needs (see `TrackWalk::slideArmed`), where the remainder is an arbitrary value
+// like 136. Greedy is not enough for that: 90 takes 48+32+8+2, and 2 is not a length - the shortest path
+// is 48+24+12+6. So this is a smallest-piece dynamic program over the table, and a value it cannot reach
+// returns empty, which the caller must treat as "no exact split" rather than rounding.
+[[nodiscard]] std::vector<int> ff7LengthParts(int ticks) {
+  const auto table = deltaTimeTable();
+  if (ticks <= 0 || table.empty()) return {};
+  constexpr int kMax = 256;
+  if (ticks >= kMax) return {};
+  // `counts[t]` = fewest pieces summing to t, `pick[t]` = the last piece used.
+  std::vector<int> counts(static_cast<std::size_t>(ticks) + 1, -1);
+  std::vector<int> pick(static_cast<std::size_t>(ticks) + 1, -1);
+  counts[0] = 0;
+  for (int t = 1; t <= ticks; ++t) {
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      const int value = static_cast<int>(table[i]);
+      if (value > t || counts[static_cast<std::size_t>(t - value)] < 0) continue;
+      const int candidate = counts[static_cast<std::size_t>(t - value)] + 1;
+      // Fewest pieces wins; the first table entry to reach that count decides the shape, which is
+      // deterministic because the table's own order is fixed.
+      if (counts[static_cast<std::size_t>(t)] < 0 || candidate < counts[static_cast<std::size_t>(t)]) {
+        counts[static_cast<std::size_t>(t)] = candidate;
+        pick[static_cast<std::size_t>(t)] = static_cast<int>(i);
+      }
+    }
+  }
+  if (counts[static_cast<std::size_t>(ticks)] < 0) return {};
+  std::vector<int> parts;
+  for (int t = ticks; t > 0;) {
+    const int index = pick[static_cast<std::size_t>(t)];
+    parts.push_back(static_cast<int>(table[static_cast<std::size_t>(index)]));
+    t -= static_cast<int>(table[static_cast<std::size_t>(index)]);
+  }
+  std::reverse(parts.begin(), parts.end());
+  return parts;
+}
+
+// THE HEAD OF A NOTE THAT CARRIES AN ARMED SLIDE: one FF7 length, as close as the table allows to the FF4
+// driver's own `delay + 1`, and short enough to leave a remainder FF7 can write exactly. The remainder is
+// never 1, 2 or 5 (not writable at all) and 0 means the whole note is the head - a note shorter than the
+// delay gets its bend after it, which is the closest the target format can express.
+[[nodiscard]] int ff4SlideHeadTicks(int length, int delayTicks) {
+  const auto table = deltaTimeTable();
+  const auto splittable = [&](int remainder) {
+    return remainder == 0 ||
+           (remainder >= 3 && remainder != 5 && !ff7LengthParts(remainder).empty());
+  };
+  const int want = std::max(delayTicks, 1);
+  int best = length;
+  int bestError = -1;
+  for (const std::uint16_t entry : table) {
+    const int value = static_cast<int>(entry);
+    if (value > length) continue;
+    if (!splittable(length - value)) continue;
+    const int error = std::abs(value - want);
+    if (bestError < 0 || error < bestError || (error == bestError && value > best)) {
+      best = value;
+      bestError = error;
+    }
+  }
+  return best;
 }
 
 }  // namespace
