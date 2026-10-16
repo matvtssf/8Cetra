@@ -24,6 +24,7 @@
 #include <string>
 
 #include <QApplication>
+#include <QMouseEvent>
 #include <QPixmap>
 #include <QScrollBar>
 
@@ -48,6 +49,11 @@ int main(int argc, char** argv) {
   const char* out = argc > 6 ? argv[6] : "scratch/pane.png";
   const long selectEvent = argc > 7 ? std::atol(argv[7]) : -1;  // -1 = nothing selected
   const int scrollX = argc > 8 ? std::atoi(argv[8]) : 0;
+  // An optional PRESS, in viewport coordinates. A press on a note arms a note drag, and an armed drag is
+  // what draws the dashed preview rim — so this is how "click a note and its outline is a rectangle" is
+  // checked without a mouse.
+  const int pressX = argc > 9 ? std::atoi(argv[9]) : -1;
+  const int pressY = argc > 10 ? std::atoi(argv[10]) : -1;
 
   constexpr int kPaneW = 1200;
   constexpr int kPaneH = 320;
@@ -84,6 +90,36 @@ int main(int argc, char** argv) {
   app.processEvents();
   view.verticalScrollBar()->setValue(scrollY);
   app.processEvents();
+
+  if (pressX >= 0 && pressY >= 0) {
+    const QPointF at(pressX, pressY);
+    QMouseEvent press(QEvent::MouseButtonPress, at, view.viewport()->mapToGlobal(at),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view.viewport(), &press);
+    app.processEvents();
+    std::printf("pressed at (%d,%d): selected track=%d event=%zd (a hit means the drag is armed)\n",
+                pressX, pressY, view.selectedEventTrack(),
+                static_cast<ptrdiff_t>(view.selectedEventIndex()));
+  }
+
+  // A SWEEP FOR THE NOTE. `-PressY -2` walks a vertical line of presses and reports the first one that
+  // lands on a note, so the caller does not have to guess where the hit test thinks the note is. It is how
+  // the press coordinate was found when an estimate derived from the row arithmetic missed.
+  if (pressX >= 0 && pressY == -2) {
+    for (int y = 20; y < view.viewport()->height(); y += 2) {
+      const QPointF at(pressX, y);
+      QMouseEvent press(QEvent::MouseButtonPress, at, view.viewport()->mapToGlobal(at),
+                        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+      QApplication::sendEvent(view.viewport(), &press);
+      app.processEvents();
+      if (view.selectedEventTrack() >= 0) {
+        std::printf("sweep: the first hit at x=%d is y=%d (track %d, event %zd)\n", pressX, y,
+                    view.selectedEventTrack(),
+                    static_cast<ptrdiff_t>(view.selectedEventIndex()));
+        break;
+      }
+    }
+  }
 
   const QPixmap shot = view.grab();
   std::printf("rowHeight=%d ppt=%.4f span=%u vscroll=%d hscroll=%d notesPainted=%d\n",

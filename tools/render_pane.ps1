@@ -24,7 +24,11 @@ param(
   [int]$ScrollX = 0,
   [int]$ScrollY = 0,
   [Parameter(Mandatory = $true)][string]$Out,
-  [int]$SelectEvent = -1
+  [int]$SelectEvent = -1,
+  # An optional press in viewport coordinates. A press on a note arms a note drag, which is what draws the
+  # dashed preview rim; this is how that rim is checked without a mouse.
+  [int]$PressX = -1,
+  [int]$PressY = -1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,5 +87,5 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outPath) | Out-Nu
 
 # Offscreen: this must never open a window on the user's desktop (AGENTS.md section 7).
 $env:QT_QPA_PLATFORM = 'offscreen'
-& $exe $Song $Track $Ppt $VZoom $ScrollY $outPath $SelectEvent $ScrollX
+& $exe $Song $Track $Ppt $VZoom $ScrollY $outPath $SelectEvent $ScrollX $PressX $PressY
 exit $LASTEXITCODE

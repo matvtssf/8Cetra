@@ -21,6 +21,7 @@
 #include "timeline_scale.h"
 
 #include <QAbstractScrollArea>
+#include <QPainterPath>
 #include <QPixmap>
 
 #include <vector>
@@ -263,6 +264,13 @@ class PianoRollView : public QAbstractScrollArea {
     bool visible = false;
   };
   [[nodiscard]] NoteBox noteBoxFor(const akseq::view::NoteRect& note) const;
+  // THE SHAPE A NOTE IS DRAWN AS, in one place: its rectangle, or the bent band its pitch slides
+  // describe. Everything that outlines or fills a note goes through this — the cached body, its rim, its
+  // selection outline, and the live drag preview. It exists because those last two were written from the
+  // note's RECTANGLE and therefore drew straight through a bend; a single definition is what makes a
+  // second one impossible rather than merely unlikely.
+  [[nodiscard]] QPainterPath noteShapePath(const QRect& r,
+                                           const akseq::view::NoteRect& note) const;
   // Commit the drag in progress. Named so the gesture can be checked without Qt mouse events.
   void commitNoteDrag();
 
