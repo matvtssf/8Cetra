@@ -269,6 +269,9 @@ class ArrangementView : public QAbstractScrollArea {
     std::int32_t modelStartTick = 0;
     std::int32_t modelEndTick = 0;
     int count = 0;   // how many times the body plays
+    // AN UNCOUNTED REGION -- FF6's `0xCA LoopAgain`, drawn as ONE pass and badged `#loop` rather than with a
+    // number, because the cartridge takes that back-edge for ever. See `LoopRegion::uncounted`.
+    bool uncounted = false;
     int depth = 0;   // nesting, drawn inset so an inner region stays visible inside its parent
     // Each pass's tick span on the music timeline. `count` of them, in order.
     std::vector<std::pair<std::int32_t, std::int32_t>> passes;

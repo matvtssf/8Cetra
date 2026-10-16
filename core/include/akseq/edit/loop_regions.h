@@ -33,6 +33,12 @@ struct LoopRegion {
   // The repeat count, with the format's rule applied: a raw 0 means 256. The Player uses the same
   // rule, so the number in the corner of the block is the number of times it will actually play.
   int count = 0;
+  // FF6's `$F6` is closed with `0xCA LoopAgain`, which returns to the enclosing LoopStart FOR EVER rather than
+  // a counted number of times -- and until this flag existed the reader skipped that close entirely, so every
+  // FF6 song drew NO loop region at all (measured on screen: `regions: none` for `303 The Fierce Battle`, whose
+  // eight tracks all carry a back-edge). `count` is 0 when this is set: there is no number for "for ever", and
+  // the view badges it `#loop` rather than inventing one.
+  bool uncounted = false;
   // How deep in a nest this region sits, 0 for the outermost. Drawn inset so an inner region stays
   // visible against its parent rather than covering it.
   int depth = 0;

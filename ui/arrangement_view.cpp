@@ -318,7 +318,12 @@ void ArrangementView::rebuildRegions() {
     box.modelStartTick = region.startTick;
     box.modelEndTick = region.endTick;
     box.startTick = bodyStart;
-    box.count = std::max(region.count, 1);
+    // AN UNCOUNTED REGION DRAWS ONE PASS. `count` multiplies the drawn span and lays out one outline per pass,
+    // and "for ever" has no number to multiply by -- drawing it 256 times would be a lie about the format's
+    // ceiling, and drawing zero passes would draw nothing at all. One pass, badged `#loop`, is what the
+    // cartridge's back-edge actually looks like on a finite timeline.
+    box.uncounted = region.uncounted;
+    box.count = region.uncounted ? 1 : std::max(region.count, 1);
     box.depth = region.depth;
     box.endTick = bodyStart + bodyLength * box.count;
     box.passes.reserve(static_cast<std::size_t>(box.count));
@@ -514,6 +519,11 @@ QString ArrangementView::firstRegionBadge() const {
   // The `#x` the user asked for: "Repeated notation sequences should show a #x in the top left corner
   // showing how many times the region repeats". `#` rather than `x` because that is the character they
   // named, and it reads as a count rather than as a dimension.
+  //
+  // AN UNCOUNTED REGION GETS A WORD, NOT A NUMBER. FF6's `0xCA LoopAgain` repeats for ever, so `#loop` says
+  // what is true and `#256` -- the format's ceiling for a counted `0xC9` -- would claim something the bytes do
+  // not say. The `.count` path below is FF4/FF7's and is unchanged.
+  if (regions_.front().uncounted) return QStringLiteral("#loop");
   return QStringLiteral("#%1").arg(regions_.front().count);
 }
 

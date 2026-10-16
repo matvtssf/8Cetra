@@ -28,16 +28,25 @@ std::vector<LoopRegion> loopRegions(const Sequence& sequence) {
         }
         continue;
       }
-      if (e.opcode != 0xC9) continue;
-      if (open.empty()) continue;  // a LoopUntil with no LoopStart: nothing to close
+      if (e.opcode != 0xC9 && e.opcode != 0xCA) continue;
+      if (open.empty()) continue;  // a close with no LoopStart: nothing to close
       const Open frame = open.back();
       open.pop_back();
       LoopRegion region;
       region.track = static_cast<std::uint8_t>(t);
       region.startTick = frame.tick;
       region.endTick = e.tick;
-      region.count = e.operand == 0 ? 256 : static_cast<int>(e.operand);
       region.depth = frame.depth;
+      if (e.opcode == 0xCA) {
+        // FF6'S BACK-EDGE IS UNCOUNTED. `$F6 Goto` is taken for ever, which our converter emits as
+        // `0xCA LoopAgain`; until this branch existed the reader ignored it, so every FF6 song drew NO loop
+        // region at all -- measured on screen as "regions: none" for `303 The Fierce Battle`, whose eight
+        // tracks all end this way. There is no count to print, so `count` stays 0 and the view badges the
+        // block `#loop`.
+        region.uncounted = true;
+      } else {
+        region.count = e.operand == 0 ? 256 : static_cast<int>(e.operand);
+      }
       regions.push_back(region);
     }
   }
