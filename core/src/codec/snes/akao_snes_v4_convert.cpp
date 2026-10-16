@@ -985,22 +985,34 @@ std::size_t adsrSlotEvents = 0;
           build.pushRaw(0xAB, Category::Control, "PanFade", {static_cast<std::uint8_t>(a), panToFf7(b)});
           break;
         case 0xC8: {  // PitchSlide / Portamento: (length, semitones)
-          // 0xC0 IS FF7'S TRANSPOSE: ONE SIGNED SEMITONE OPERAND, and this emitted TWO bytes for a 16-bit
-          // "cents" value that FF7 has no such command for. The target decoder reads operands by the
-          // table's own widths -- 0xC0 takes one -- so my second byte was decoded as the NEXT OPCODE,
-          // desyncing the track from every portamento onward. The table is `akao_seq.cpp`'s, which is the
-          // same one the decoder and the player read, so a converter cannot invent widths against it.
+          // ---- THE USER'S REPORT: "The Fierce Battle's pitch slides are broken." ----
           //
-          // WHAT IS LOST, stated because it is Rule P-1's own loss: FF6 accumulates `length x semitones`
-          // over `length` notes, while 0xC0 applies an absolute offset AT ONCE. The interval is preserved
-          // exactly; the RAMP is not, and the tally says so. FF7's nearest ramp command is the
-          // `0xDA PortamentoOn(1)`/`0xDB PortamentoOff(0)` pair, whose glide semantics this round has not
-          // established -- so it is not used rather than guessed at.
+          // FF7 HAS THE RAMP COMMAND AND THIS EMITTED A TRANSPOSE INSTEAD. `0xA4 PitchSlide (length, signed
+          // semitones)` is in the model's own table (akao_seq.cpp), the player glides to the target over
+          // `length` ticks and clears the offset at the next note-on (player.cpp's 0xA4 case), and both the
+          // piano roll's note bends and the effect lanes already read it. FF6's `$C8` carries exactly that
+          // pair, and the sibling driver's converter has emitted `0xA4` for its own `$D6 PitchSlide` all along
+          // (akao_snes_v3_convert.cpp) -- so this is the same command converted the same way, not a new idea.
+          //
+          // WHAT THE OLD EMISSION DID, measured on `303 The Fierce Battle` (song 44) AFTER the walk fix that
+          // made both sites reachable: tracks 0 and 1 each carry `$C8 30 FA` at tick 2496 (six semitones
+          // down) and `$C8 30 06` at tick 3264 (six up). Emitted as an immediate `0xC0 Transpose`, the first
+          // left both tracks six semitones FLAT for the next 768 ticks and the second then left them six
+          // semitones SHARP to the end of the song -- a persistent tritone, which is what the user heard. The
+          // user's own reference (`fierce_example_repeat.mid`, and their words "a pitch bend down on the first
+          // part, and up on the second") has each gesture RAMP over about half a beat and RESET at the next
+          // note: that is what `0xA4` does and what `0xC0` cannot do at all.
+          //
+          // THE OPERANDS GO OUT RAW, like FF5's. `length` is the written operand; the handler stores
+          // `length + 1` as a countdown, so a written 0 is ONE step, not FF7's "0 means 256". `semitones` is
+          // the signed byte. WHETHER THE HARDWARE MOVES EXACTLY THAT MANY SEMITONES IS UNRESOLVED (docs/49
+          // Q-9: the accumulator's scaling is unread) and NO SCALING FACTOR IS INVENTED HERE -- the same
+          // position FF5's `$D6` takes, whose phrase-versus-hardware disagreement is recorded in its converter.
           const int semitones = static_cast<std::int8_t>(b);
-          build.pushRaw(0xC0, Category::Control, "Transpose",
-                        {static_cast<std::uint8_t>(semitones & 0xFF)});
-          tally.bump("$C8 portamento emitted as an immediate transpose: the interval is preserved and the "
-                     "RAMP is lost, because FF7's 0xC0 applies an offset at once (Rule P-1)");
+          const std::uint8_t length = a == 0 ? 1 : a;
+          build.pushRaw(0xA4, Category::Control, "PitchSlide",
+                        {length, static_cast<std::uint8_t>(semitones & 0xFF)});
+          tally.bump("$C8 portamento emitted as FF7's own 0xA4 PitchSlide ramp (length, signed semitones)");
           break;
         }
         case 0xC9: {  // VibratoOn: (delay, rate, depth)

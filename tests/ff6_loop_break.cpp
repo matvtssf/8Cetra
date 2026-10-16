@@ -32,6 +32,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/play/player.h"
 #include "akseq/play/timeline_expand.h"
 
 namespace {
@@ -177,6 +178,76 @@ int main() {
   check(fierce.ok(), "303 The Fierce Battle converts");
   if (fierce.ok()) {
     checkSong("303 The Fierce Battle", {250, 297, 290, 151, 220, 403, 240, 27}, 4464, fierce.value);
+
+    // ---- AND ITS PITCH SLIDES ARE RAMPS, NOT A TRANSPOSE -------------------------------------------
+    //
+    // The user: "The Fierce Battle's pitch slides are broken." The song writes `$C8 30 FA` at tick 2496
+    // (six semitones down) and `$C8 30 06` at 3264 (six up) on both melody channels; the walk fix above is
+    // what makes the second pair reachable at all. Emitted as an immediate `0xC0 Transpose` -- which is what
+    // the converter did -- the first left both channels six semitones FLAT for the next 768 ticks and the
+    // second then left them six SHARP to the end of the song: a persistent tritone. FF7's own command for
+    // this is `0xA4 PitchSlide (length, signed semitones)`, whose glide the player clears at the next
+    // note-on, and the user's reference (`fierce_example_repeat.mid`: "a pitch bend down on the first part,
+    // and up on the second") has exactly that shape. Both halves are asserted here: the EMISSION, and the
+    // TRAJECTORY the player builds from it.
+    struct SlideSite { std::int32_t tick; std::uint8_t amt; };
+    const std::vector<SlideSite> want = {{2496, 0xFA}, {3264, 0x06}};
+    for (std::size_t t = 0; t < 2; ++t) {
+      std::vector<SlideSite> got;
+      std::size_t transposes = 0;
+      for (const auto& e : fierce.value.tracks[t].events) {
+        if (e.opcode == 0xA4 && std::string(e.mnemonic) == "PitchSlide") {
+          got.push_back({e.tick, e.raw[1]});
+        }
+        if (e.opcode == 0xC0) ++transposes;
+      }
+      bool same = got.size() == want.size();
+      for (std::size_t i = 0; same && i < got.size(); ++i) {
+        same = got[i].tick == want[i].tick && got[i].amt == want[i].amt;
+      }
+      check(same, "303 The Fierce Battle track " + std::to_string(t) +
+                      " carries both `$C8` sites as 0xA4 PitchSlide (48, -6) at 2496 and (48, +6) at 3264"
+                      " (got " + std::to_string(got.size()) + " slide event(s))");
+      check(transposes == 0, "and neither is emitted as an immediate 0xC0 Transpose (got " +
+                                 std::to_string(transposes) + ")");
+    }
+
+    // THE PLAYER'S OWN TRAJECTORY. A `0xC0` transpose produces ONE cue per site; a `0xA4` glide produces a
+    // ramp of them. Both signs must appear, with the extreme at six semitones (the operand) in 1/16ths --
+    // which is the difference between a slide and a detune.
+    namespace play = akseq::play;
+    play::PlayerOptions options;
+    options.loop = false;
+    options.sampleRate = 44100;
+    play::Player player(fierce.value, options);
+    player.startCueTrace();
+    std::vector<std::int16_t> pcm(4096 * 2, 0);
+    std::vector<play::Player::CueRecord> recs(play::Player::kCueTraceMaxRead);
+    std::uint64_t cursor = 0;
+    int mostNegative = 0;
+    int mostPositive = 0;
+    std::size_t glideCues = 0;
+    for (int block = 0; block < 600; ++block) {  // 600 x 4096 frames = 55 s, past both sites
+      player.render(pcm.data(), 4096);
+      std::size_t n = 0;
+      std::uint64_t skipped = 0;
+      while ((n = player.peekCues(cursor, recs.data(), recs.size(), &cursor, &skipped)) > 0) {
+        for (std::size_t i = 0; i < n; ++i) {
+          if (!(std::string(play::cueKindName(recs[i].kind)) == "PitchSlide")) continue;
+          if (recs[i].track > 1) continue;
+          ++glideCues;
+          mostNegative = std::min(mostNegative, static_cast<int>(recs[i].a));
+          mostPositive = std::max(mostPositive, static_cast<int>(recs[i].a));
+        }
+      }
+    }
+    check(glideCues >= 8, "the player builds a RAMP for the slide, not one jump (" +
+                              std::to_string(glideCues) + " glide cue(s); a 0xC0 transpose gives one per "
+                              "site)");
+    check(mostNegative == -96, "the down slide reaches six semitones (got " +
+                                   std::to_string(mostNegative) + "/16)");
+    check(mostPositive == 96, "and the up slide reaches six semitones (got " +
+                                  std::to_string(mostPositive) + "/16)");
   }
 
   if (g_failures == 0) std::printf("ff6_loop_break: PASS\n");
