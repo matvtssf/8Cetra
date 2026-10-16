@@ -825,6 +825,31 @@ carries the events immediately after each program change:
 ```
 
 
+### 8.12 THE SNARE WAS LEGATO, NOT A SLUR -- AND THE CRASH WAS MISSING ITS RELEASE
+
+Two follow-ups from the user, both in Kefka's theme:
+
+**"the snare is slurring when I think it actually uses legato, not slurring".** Kefka's drum track is
+**track 6 = program 40 = library row 28 (`rsnare`)**, and its stream is **38 `$E6 LegatoOn` sites and ZERO
+`$E4`** — no `$E7` either, so the flag is on for the whole track. The converter was treating legato as a bend
+and emitting `0xCC SlurOn` in front of every abutting snare hit, i.e. retuning a drum. `$E6` is now a HOLD
+only: `0xD0`/`0xD1` (no two-tick cut) and no `0xCC`, which is the same split FF7 itself makes between `0xCC`
+(retune) and `0xD0` (do not cut). Measured on the full song: track 6 goes from **247 hits with the slur
+window in front of them to 247 NoteOn cues and 0 slurred**; the corpus's retuned notes fall from 6,349 to
+3,224, and the songs the slurs actually belong to are untouched (Awakening's flute still starts on F#4,
+Gau's `A3 -> G#3 -> A3` figure is still three notes, 119 still has one window per `$E4`).
+
+**"the crash ADSR ... is not playing still".** The crash is **track 7 = program 41 = library row 26
+(`crash`)**, and it does play: 43 NoteOn cues over the whole song (an earlier "0 cues" reading was this
+round's own probe window ending at 30 s, and the crash's first note is at tick 1968). What was missing is the
+**release**. In S-DSP ADSR mode the release is NOT programmable — key-off runs the hardware's own 8.00 ms
+exponential fall — so FF6 has ONE release for every voice in every song, and docs/46 §5.5 measures its PS1
+equivalent as **release rate 6** (`kFf5ReleaseRateFf7`). FF6 never emitted `0xB2 AdsrReleaseRate` at all (a
+gap recorded earlier in this document), so an imported crash kept the loaded bank's release: nobody's release,
+and for a cymbal the difference between a chopped tail and a ring past the sample. The slot envelope now
+carries `0xB2 = 6` for every program the song loads, so the crash's tail follows the cartridge. FF7 is
+untouched by this: its own songs carry a per-instrument `0xB2` and the player honours it.
+
 ### 8.10 THE ONE-SHOT GATE: the flag is per-voice, and it is SPENT
 
 

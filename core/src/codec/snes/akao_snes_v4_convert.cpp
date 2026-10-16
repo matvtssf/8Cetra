@@ -761,6 +761,13 @@ std::size_t adsrSlotEvents = 0;
     // note ends before next note plays, next note starts fresh with slur still on". The note a fresh `$E4`
     // introduces is the exception: it attacks, which is what the `$E4` is for.
     //
+    // `$E6 LEGATOON IS A HOLD, NOT A BEND, AND THE USER'S EAR SETTLED IT: "In Kefka's theme the snare is
+    // slurring when I think it actually uses legato, not slurring." Kefka's drum track is 38 `$E6` sites and
+    // ZERO `$E4`, and it was emitting `0xCC SlurOn` in front of every abutting snare hit -- retuning a drum,
+    // which is exactly what the user heard. So the retune set is `$E4`'s alone; `$E6` still emits the hold
+    // (`0xD0`/`0xD1`, no two-tick cut) because that is what "legato" means in FF7's own vocabulary -- the
+    // same split FF7 makes between `0xCC` (retune) and `0xD0` (do not cut).
+    //
     // `slurRetune` (the one-shot gate's single note) is NOT what bounds this: the gate said which note the
     // driver's key-on decision touched, but the user hears the whole figure slide, and bounding it to one note
     // left the G#3 -> A3 bend out of Gau's theme.
@@ -768,8 +775,8 @@ std::size_t adsrSlotEvents = 0;
     for (std::size_t i = 0; i < notes.size(); ++i) {
       const Ff6Note& n = notes[i];
       if (n.cls != Ff6NoteClass::Note) continue;
-      if (!(n.slur || n.legato)) continue;  // no figure in force at this note: it attacks
-      if (n.slurArmed) continue;            // the note a fresh `$E4` introduced: it ATTACKS
+      if (!n.slur) continue;    // only `$E4` bends; `$E6` holds and re-attacks
+      if (n.slurArmed) continue;  // the note a fresh `$E4` introduced: it ATTACKS
       if (i == 0) continue;
       const Ff6Note& prev = notes[i - 1];
       if (isRestByte(prev)) continue;
@@ -1197,6 +1204,18 @@ std::size_t adsrSlotEvents = 0;
               build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel", {sustainLevel});
               build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
                             {kFf5SustainRateToFf7[adsr2 & 0x1F]});
+              // AND THE RELEASE, which FF6 has no way to specify and we were therefore never emitting.
+              //
+              // THE GAP THIS CLOSES, recorded in docs/53 and named by the user: "the crash ADSR ... is not
+              // playing still". On the S-DSP the release in ADSR mode is NOT programmable -- key-off runs the
+              // hardware's own exponential fall, 8.00 ms -- so the cartridge has ONE release for every voice of
+              // every song, and docs/46 section 5.5 measures its PS1 equivalent as release rate 6
+              // (`kFf5ReleaseRateFf7`, exponential, 7.94 ms). Without this event an imported crash kept the
+              // loaded bank's release instead, which is nobody's release: too long and the cymbal rings past
+              // its sample, too short and its tail is chopped. FF7 is different and this must not be applied
+              // to it -- FF7's own songs carry a per-instrument `0xB2` and the player honours it.
+              build.pushRaw(0xB2, Category::Control, "AdsrReleaseRate",
+                            {kFf5ReleaseRateFf7});
               ++adsrSlotEvents;
               tally.bump("$DC: the cartridge's own slot envelope was emitted as 0xAD/0xAE/0xAF/0xB1 "
                          "through the docs/46 tables");

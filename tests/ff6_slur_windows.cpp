@@ -197,11 +197,11 @@ int main() {
         if (n[i].cls != snes::Ff6NoteClass::Note) continue;
         // THE FIGURE, restated independently of the emitter: while an `$E4`..`$E5` figure is in force, a note
         // RETUNES when the note before it is still sounding (`>=`), and RETRIGGERS when that note has ended.
-        // The note a fresh `$E4` introduces ATTACKS. This is the user's description of Gau's theme: "C#4 to
-        // B3 to A3 to G#3 to A3 slur off before A3 is done ... E4's a longer note and stops before the next
-        // note so the note retriggers".
+        // The note a fresh `$E4` introduces ATTACKS. `$E6 LegatoOn` is NOT a bend -- the user's ear: "In
+        // Kefka's theme the snare is slurring when I think it actually uses legato, not slurring" -- it holds
+        // the note and re-attacks, which the converter expresses as `0xD0`/`0xD1` with no `0xCC` at all.
         const bool armed = n[i].slurArmed;
-        const bool retunes = !armed && (n[i].slur || n[i].legato) && i > 0 && !isRest(n[i - 1]) &&
+        const bool retunes = !armed && n[i].slur && i > 0 && !isRest(n[i - 1]) &&
                              n[i - 1].tick + n[i - 1].duration >= n[i].tick;
         if (retunes) ++total.expectedInside;
         if (armed) ++total.slurArmed;

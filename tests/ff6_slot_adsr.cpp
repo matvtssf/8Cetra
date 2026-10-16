@@ -106,18 +106,28 @@ int main() {
         const auto& e = track.events[i];
         if (e.opcode != 0xA1 || e.raw[0] != 32) continue;
         foundProgram = true;
-        std::uint8_t ar = 0, dr = 0, sl = 0, sr = 0;
-        bool sawAr = false, sawDr = false, sawSl = false, sawSr = false;
+        std::uint8_t ar = 0, dr = 0, sl = 0, sr = 0, rr = 0;
+        bool sawAr = false, sawDr = false, sawSl = false, sawSr = false, sawRr = false;
         for (std::size_t j = i + 1; j < track.events.size() && track.events[j].tick == e.tick; ++j) {
           const auto& f = track.events[j];
           if (f.opcode == 0xAD) { ar = f.raw[0]; sawAr = true; }
           if (f.opcode == 0xAE) { dr = f.raw[0]; sawDr = true; }
           if (f.opcode == 0xAF) { sl = f.raw[0]; sawSl = true; }
           if (f.opcode == 0xB1) { sr = f.raw[0]; sawSr = true; }
+          if (f.opcode == 0xB2) { rr = f.raw[0]; sawRr = true; }
         }
         if (!(sawAr && sawDr && sawSl && sawSr)) continue;
         foundAll = true;
-        std::printf("    emitted: 0xAD AR %d, 0xAE DR %d, 0xAF SL %d, 0xB1 SR %d\n", ar, dr, sl, sr);
+        std::printf("    emitted: 0xAD AR %d, 0xAE DR %d, 0xAF SL %d, 0xB1 SR %d, 0xB2 RR %d\n", ar, dr,
+                    sl, sr, rr);
+        // THE RELEASE, which is the crash cymbal's report: "the crash ADSR ... is not playing still". The
+        // S-DSP's release in ADSR mode is not programmable -- key-off runs the hardware's own 8.00 ms fall --
+        // so FF6 has ONE release for every voice, and docs/46 section 5.5 measures its PS1 equivalent as rate
+        // 6. FF6 never emitted it, so an imported crash kept the loaded bank's release instead.
+        check(sawRr, "the slot envelope carries a release rate at all (FF6 never did before)");
+        check(rr == akseq::codec::snes::kFf5ReleaseRateFf7,
+              "and it is docs/46 section 5.5's value for the S-DSP's fixed key-off release (" +
+                  std::to_string(akseq::codec::snes::kFf5ReleaseRateFf7) + ")");
         if (havePizz) {
           check(ar == kFf5AttackRateToFf7[adsr1 & 0x0F], "the attack rate is docs/46's conversion of AR 15");
           check(dr == kFf5DecayRateToFf7[(adsr1 >> 4) & 0x07], "the decay rate is the table's value for DR 7");
