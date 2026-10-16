@@ -180,7 +180,8 @@ void setSavePathOverrideForCheck(QString path);
                                    const std::vector<akseq::edit::Shift>& shifts,
                                    const QString& outPath,
                                    QString* error,
-                                   const akseq::edit::ImageRewrite& rewriteImage = {});
+                                   const akseq::edit::ImageRewrite& rewriteImage = {},
+                                   const akseq::edit::ExportTagOverrides& tagOverrides = {});
 
 // Export the instrument / sample model as a manifest, via `config::writeManifest`.
 //

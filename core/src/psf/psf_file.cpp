@@ -580,23 +580,36 @@ Result<Psf> makeSelfContained(const Psf& song, const Psf& library, const Program
   out.tags.set("_selfcontained", "1");
 
   // The tag SECTION is carried verbatim by `serialize`, so it has to be rebuilt here rather than left
-  // pointing at the old tag text. Same shape the parser accepts.
-  //
-  // `utf8` IS WRITTEN ONCE, FROM `declaresUtf8`, NOT FROM THE ITEM LIST. The tag parser merges repeated
-  // names into one value joined by newlines (that is how a multi-line comment survives), and every FF7
-  // fixture carries `utf8=1` twice - so re-emitting the item list verbatim produced a `utf8` tag whose
-  // value was "1\n1" beside a second `utf8=1` line. Measured in the exported file's own tag dump.
-  std::string tagText = "[TAG]\n";
-  if (out.tags.declaresUtf8) tagText += "utf8=1\n";
-  for (const auto& item : out.tags.items) {
-    if (nameEquals(item.first, "utf8")) continue;
-    tagText += item.first + "=" + item.second + "\n";
-  }
-  out.tagSection.assign(tagText.begin(), tagText.end());
-  out.hasTagSection = true;
+  // pointing at the old tag text.
+  out.tags.set("_selfcontained", "1");
+  rebuildTagSection(out);
   // The stored compressed program is stale now; `serialize` re-deflates from `exe`.
   out.program.clear();
   return Result<Psf>{std::move(out), Error{}};
+}
+
+// ---------------------------------------------------------------------------
+// The tag section, derived from the tags
+// ---------------------------------------------------------------------------
+
+void rebuildTagSection(Psf& psf) {
+  // THE INVARIANT THIS EXISTS FOR: `serialize` writes `tagSection` VERBATIM and never looks at `tags`, so a
+  // caller that edits `psf.tags` and does not call this writes the file with the OLD tags. That is not a
+  // theoretical trap -- it cost a measured round trip on the FF5 export, where the overrides were applied to
+  // `tags` and the exported file kept the host container's `title`, `length` and `fade` exactly as before.
+  //
+  // `utf8` IS WRITTEN ONCE, FROM `declaresUtf8`, NOT FROM THE ITEM LIST. The tag parser merges repeated names
+  // into one value joined by newlines (that is how a multi-line comment survives), and every FF7 fixture
+  // carries `utf8=1` twice -- so re-emitting the item list verbatim produced a `utf8` tag whose value was
+  // "1\n1" beside a second `utf8=1` line. Measured in the exported file's own tag dump.
+  std::string tagText = "[TAG]\n";
+  if (psf.tags.declaresUtf8) tagText += "utf8=1\n";
+  for (const auto& item : psf.tags.items) {
+    if (nameEquals(item.first, "utf8")) continue;
+    tagText += item.first + "=" + item.second + "\n";
+  }
+  psf.tagSection.assign(tagText.begin(), tagText.end());
+  psf.hasTagSection = true;
 }
 
 }  // namespace akseq::psf

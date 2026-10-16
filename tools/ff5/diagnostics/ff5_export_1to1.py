@@ -147,9 +147,9 @@ def main() -> int:
             if x != y:
                 print(f"    track {i} structure: import {x}  vs  export {y}")
     print(f"  bpm + total length                                           : {same_meta}")
-    print("\n  NOTE: the export's own TAGS are the host image's (title/length/fade come from the FF7")
-    print("  '101 The Prelude' container), so the exported file's playback window is the host's,")
-    print("  which is NOT the window this app computes for the imported song.")
+    print("\n  WINDOW: the export's own TAGS decide its playback window. An FF7 host container's tags")
+    print("  are the wrong ones for an import, so the export writes the song's own title and the")
+    print("  Player's own total; the two windows below must agree within the m:ss tag resolution.")
     print(f"    import window {before['status'].get('total_seconds')} s, export window "
           f"{after['status'].get('total_seconds')} s")
     ok = all(same_identity)

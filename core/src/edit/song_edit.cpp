@@ -562,7 +562,8 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
                                 std::span<const std::uint8_t> flattened,
                                 const std::filesystem::path& outPath,
                                 std::span<const Shift> shifts,
-                                const ImageRewrite& rewriteImage) {
+                                const ImageRewrite& rewriteImage,
+                                const ExportTagOverrides& tagOverrides) {
   auto chain = psf::loadChain(sourcePath);
   if (!chain.ok()) return Result<ExportReport>{ExportReport{}, chain.error};
 
@@ -738,6 +739,26 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
         return Result<ExportReport>{ExportReport{}, made.error};
       }
     }
+  }
+
+  // THE CALLER'S TAGS, APPLIED TO WHATEVER CONTAINER IS ABOUT TO BE WRITTEN.
+  //
+  // IT HAS TO BE HERE, NOT WHERE `toWrite` IS FIRST SET, and that cost one measured round trip: the
+  // self-contained branch below REBUILDS the container from the source (`psf::makeSelfContained(song, ...)`),
+  // so an override applied to the earlier `toWrite` was simply thrown away and the export kept the host's
+  // tags -- "The Prelude", 4:19, fade 9 -- exactly as if nothing had been passed. Applying it at the
+  // serialisation point is the only place every path shares.
+  //
+  // `set` replaces an existing key and appends a missing one, so this both corrects an inherited tag and adds
+  // one the source lacks. Empty leaves the source's own tags alone, which is what an ordinary FF7 edit wants;
+  // see the header for why an IMPORT must not.
+  for (const auto& [name, value] : tagOverrides) {
+    toWrite.tags.set(name, value);
+  }
+  if (!tagOverrides.empty()) {
+    // `serialize` copies `tagSection` verbatim and never looks at `tags`, so the section has to be rebuilt or
+    // the file keeps the source's text however many tags were set above. See `psf::rebuildTagSection`.
+    psf::rebuildTagSection(toWrite);
   }
 
   auto bytes = psf::serialize(toWrite, options);

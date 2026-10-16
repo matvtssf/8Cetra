@@ -217,7 +217,7 @@ with the driver's own length and interval is the faithful conversion the target 
 
 ---
 
-## 5. Is the PSF export 1:1 with the sequencer? The SEQUENCE is; the container's tags are not
+## 5. Is the PSF export 1:1 with the sequencer? Now yes — sequence, tags and window
 
 The user's last item: *"use 8cetra's MCP and export to PSF to ensure export is 1:1 with the sequencer."*
 `tools/ff5/diagnostics/ff5_export_1to1.py` answers it with the application's own tools rather than by reading bytes:
@@ -230,25 +230,50 @@ comparing every track's event stream as `(tick, opcode, key)`.
 | comparison | result |
 |---|---|
 | musical identity `(tick, opcode, key)`, all 8 tracks | **identical** |
-| event count and `end_tick`, all 8 tracks | **identical** (79/68/379/34/158/182/101/139; 3984/2040/17840/288/12768/12384/12480/12480) |
+| event count and `end_tick`, all 8 tracks | **identical** (78/67/379/33/157/181/101/139; 3984/2040/17840/288/12768/12384/12480/12480) |
 | advisory `duration` | differs on 158 events, **every one an opcode in 143–146 or 151 — the rest/tie family**, where the FF5 emitter writes the event's length and the FF7 decoder leaves 0 |
-| `reached_end`, the loop flag and `loop_point` | differ (below) |
-| declared playback window | **304.741 s** for the import against **268 s** for the export |
+| `reached_end`, the loop flag and `loop_point` | differ (informational, below) |
+| declared playback window | **304.741 s** import against **305 s** export — the same window, to the `m:ss` the tag format allows |
 
 So **the sequence survives the round trip 1:1** — the export is a faithful re-encoding of what the sequencer
 plays, and the byte-level differences are the encoder's, not the music's.
 
-**Three divergences remain, all outside the note stream, and none of them are hidden:**
+### 5.1 The tags WERE the host's, and are now the song's
 
-1. **The exported file's tags are the HOST's.** `psfinfo` on the export reports `title = The Prelude`,
-   `length = 4:19`, `fade = 9`, `comment = Opening Credits` — the FF7 `101 The Prelude.minipsf` container's
-   own metadata — so the exported Silent Beyond PSF declares the Prelude's playback window (**268 s**) rather
-   than the window this application computes for the imported song (**304.741 s**). Anyone playing the export
-   in a real PSF player gets the wrong title and the wrong length/fade. This is the one item in this section a
-   user would notice without an instrument.
-2. `reached_end` reads `true` on the import and `false` on the re-decoded export, on every track. That is a
+MEASURED before the fix: `psfinfo` on the export reported `title = The Prelude`, `length = 4:19`, `fade = 9`,
+`comment = Opening Credits` — the FF7 `101 The Prelude.minipsf` HOST container's own metadata — so the
+exported Silent Beyond PSF declared the Prelude's **268-second** window against the **304.741 s** this
+application computes for the imported song. Anyone playing the export in a real PSF player got the wrong
+title and the wrong length.
+
+**The Export dialog already collected the right values** — its PSF tab is prefilled from the song ("song
+length, and fadeout time (automatically filled in based on song data again)") and its `title`/`artist`/
+`comment` fields exist — and **nothing passed them to the writer**. `akseq::edit::exportSong` now takes an
+`ExportTagOverrides`, `exportPsfTo` fills it from the dialog (or, for a menu-driven export, from the song's
+own facts), and it is applied **only for an import**: for an FF7 song the source container IS the song, so
+forcing our tags on would overwrite a comment the file owns.
+
+**The trap that cost a round trip, recorded because it will be met again**: `psf::serialize` writes
+`psf.tagSection` **verbatim** and never reads `psf.tags`, so the first version — which edited `tags` — wrote
+the file with the host's tags and looked exactly like "the parameter was never passed". The section is built
+in one place now (`psf::rebuildTagSection`, which `makeSelfContained` also calls), `exportSong` calls it after
+applying the overrides, and `tests/psf_robustness.cpp` asserts **both halves**: that editing `tags` alone
+does NOT reach the file, and that after the rebuild every override — and an untouched tag — survives a round
+trip.
+
+**Verified**: the export now reports `title = The Silent Beyond`, `length = 5:05`, `fade = 0:00`, and the
+1:1 check's two windows agree.
+
+**AND `psf_robustness` WAS NOT A CTEST TEST AT ALL.** `docs/04` §4.8 and the docs index both call it a gate
+("Robustness gate (malformed input, §4.8) — 23 checks green"), the binary was built, and nothing in the suite
+ran it. It is registered now as `gate_psf_robustness`; it is fixture-free by design, which is what makes that
+safe. The suite is **84/84**.
+
+**The two divergences that remain are informational, and none of them are hidden:**
+
+1. `reached_end` reads `true` on the import and `false` on the re-decoded export, on every track. That is a
    model-state flag, not music.
-3. Track 2's `loops` flag (`true` → `false`) and track 3's `loop_point` (785 → 781) differ between the
+2. Track 2's `loops` flag (`true` → `false`) and track 3's `loop_point` (785 → 781) differ between the
    FF5-converted model and the FF7 decode. Track 2 is the track that **ends** with `$F2 End` and carries only
    counted `$F0`/`$F1` loops, so `false` is the correct reading and the converted model's `true` is the flag
    that is wrong — again informational, since both play the counted loops and then stop.
@@ -349,8 +374,8 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    any of the three layer reports can be measured rather than guessed. The reference MIDI CANNOT stand in:
    `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight tracks against the MIDI's eight and the best
    pairing is 72 hits out of 643 notes, so that file is a hand arrangement, not a transcription.
-2. **The exported PSF's tags** (section 5.1) -- the export should carry the imported song's title and its
-   own length/fade instead of the host container's.
+2. ~~The exported PSF's tags.~~ **Fixed in section 5.1** -- an import's export now carries the song's own
+   title, its own playback window and no inherited comment; an FF7 export is deliberately untouched.
 3. **FF5's `$DB` pan LFO** -- three songs, eight events; the pan-low/pan-high operand split and the `$FB00`
    rate are still copied through a placeholder.
 4. **The FF5 note-key arithmetic** -- a per-track octave origin is still derived from the snapshot's

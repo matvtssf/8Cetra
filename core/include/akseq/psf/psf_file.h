@@ -118,6 +118,15 @@ struct WriteOptions {
 [[nodiscard]] Result<std::vector<std::uint8_t>> serialize(const Psf& psf,
                                                           const WriteOptions& options = {});
 
+// Regenerate `psf.tagSection` FROM `psf.tags`. Call this after editing the tags and before `serialize`.
+//
+// WHY IT IS NEEDED AT ALL: `serialize` writes `tagSection` VERBATIM and never reads `tags`, so the two can
+// disagree and the file then carries the OLD text. That is not hypothetical -- the first version of the FF5
+// export's tag override edited `tags` and the exported file kept the host container's `title`/`length`/`fade`
+// unchanged, because nothing rebuilt the section. `makeSelfContained` had the same block inline; it now calls
+// this, so there is one place that knows the section's shape.
+void rebuildTagSection(Psf& psf);
+
 // ---------------------------------------------------------------------------
 // `_lib` chain and overlay flattening
 // ---------------------------------------------------------------------------

@@ -1676,7 +1676,8 @@ bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequen
                      const std::vector<std::uint8_t>& flattened,
                      const std::vector<akseq::edit::Shift>& shifts, const QString& outPath,
                      QString* error,
-                     const std::function<bool(std::vector<std::uint8_t>&, std::string*)>& rewriteImage) {
+                     const std::function<bool(std::vector<std::uint8_t>&, std::string*)>& rewriteImage,
+                     const akseq::edit::ExportTagOverrides& tagOverrides) {
   const auto setError = [error](const std::string& why) {
     if (error != nullptr) *error = QString::fromStdString(why);
   };
@@ -1701,7 +1702,7 @@ bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequen
   const akseq::base::Result<akseq::edit::ExportReport> report = akseq::edit::exportSong(
       std::filesystem::path(absSourcePath.toStdString()), *toExport,
       std::span<const std::uint8_t>(flattened), std::filesystem::path(outPath.toStdString()),
-      std::span<const akseq::edit::Shift>(shifts), rewriteImage);
+      std::span<const akseq::edit::Shift>(shifts), rewriteImage, tagOverrides);
   if (!report.ok()) {
     setError(report.error.detail.empty() ? std::string("PSF export failed") : report.error.detail);
     return false;

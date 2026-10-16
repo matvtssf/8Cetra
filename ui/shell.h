@@ -1086,6 +1086,18 @@ class MainWindow : public QMainWindow {
   // printed by `psfExportForCheck`. "Which bytes did the file end up with" is the question, so the
   // answer is a number rather than a claim that it worked.
   std::vector<std::string> psfExportDetail_;
+  // TAGS THE EXPORT DIALOG COLLECTED, WAITING FOR THE NEXT PSF WRITE, AND CLEARED BY IT.
+  //
+  // SET-AND-CONSUME RATHER THAN A STICKY SETTING, because a latch is this project's recorded failure mode:
+  // `snesMappingLatch_`/`replaceSnesBank_` both leaked a choice from one import into the next, and one of them
+  // was documented as "pressing Replace Soundbank once left it true for every song afterwards". These are
+  // written in `onExportDialog` immediately before the PSF branch runs and cleared inside `exportPsfTo`, so a
+  // menu-driven export (which never visits the dialog) sees them empty and falls back to the song's own facts.
+  QString psfTagTitle_;
+  QString psfTagArtist_;
+  QString psfTagComment_;
+  double psfTagLengthSeconds_ = -1.0;
+  double psfTagFadeSeconds_ = -1.0;
   // THE MAPPING-LATCH PROBE. `snesMappingProbe_` makes the mapping step record that it WOULD have asked
   // instead of exec()ing the modal (a script cannot click one), and the two counters are what
   // `snesMappingLatchReport` asserts: how many times it asked, and how many remembered mappings were

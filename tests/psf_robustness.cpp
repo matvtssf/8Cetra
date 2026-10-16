@@ -159,6 +159,49 @@ int main(int argc, char** argv) {
     }
   }
 
+  // --- the tag SECTION is derived from the tags, and editing one without the other writes the OLD text ---
+  //
+  // WHY THIS IS HERE RATHER THAN IN THE FF5 SUITE. `serialize` writes `tagSection` VERBATIM and never reads
+  // `tags`, so the two can silently disagree. The FF5 export's tag override edited `tags` and the exported
+  // file kept the host container's `title`/`length`/`fade` UNCHANGED -- which cost a measured round trip and
+  // looked exactly like "the parameter was never passed". This is the fixture-free invariant behind it.
+  {
+    auto r = parse(goodPsf);
+    if (r.ok()) {
+      r.value.tags.set("title", "The Silent Beyond");
+      r.value.tags.set("length", "5:05");
+      r.value.tags.set("game", "Final Fantasy 5");
+      auto stale = serialize(r.value, WriteOptions{false, 6});
+      const std::string needle = "The Silent Beyond";
+      const bool staleHides =
+          stale.ok() && std::search(stale.value.begin(), stale.value.end(), needle.begin(), needle.end()) ==
+                            stale.value.end();
+      if (staleHides) {
+        pass("editing `tags` alone does NOT reach the file: the section is stale (the trap this guards)");
+      } else {
+        fail("editing `tags` alone does NOT reach the file", "the section was rebuilt implicitly");
+      }
+
+      rebuildTagSection(r.value);
+      auto fixed = serialize(r.value, WriteOptions{false, 6});
+      auto reparsed = fixed.ok() ? parse(fixed.value) : Result<Psf>{};
+      if (reparsed.ok()) {
+        const auto title = reparsed.value.tags.find("title");
+        const auto length = reparsed.value.tags.find("length");
+        const auto game = reparsed.value.tags.find("game");
+        if (title && *title == "The Silent Beyond" && length && *length == "5:05" && game &&
+            *game == "Final Fantasy 5") {
+          pass("after `rebuildTagSection` every override survives the round trip, and the untouched tag too");
+        } else {
+          fail("after `rebuildTagSection` every override survives the round trip",
+               "title/length/game did not all come back");
+        }
+      } else {
+        fail("after `rebuildTagSection` the file still parses", "parse failed");
+      }
+    }
+  }
+
   // --- header-level rejections -------------------------------------------
   expectCode("empty input", Code::TooSmall, parse(std::vector<std::uint8_t>{}));
   expectCode("15 bytes (sub-header)", Code::TooSmall, parse(std::vector<std::uint8_t>(15, 0)));

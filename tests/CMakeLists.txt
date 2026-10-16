@@ -24,6 +24,11 @@ set_tests_properties(ff5_slot_map PROPERTIES SKIP_RETURN_CODE 3)
 
 add_executable(psf_robustness psf_robustness.cpp)
 target_link_libraries(psf_robustness PRIVATE akseq_core)
+# REGISTERED, WHICH IT WAS NOT. docs/04 §4.8 and docs/README both call this a GATE ("Robustness gate
+# (malformed input, §4.8) — 23 checks green"), and the binary was built and then never added to CTest, so
+# nothing in the suite ran it. It is fixture-free by design ("unlike G1 it runs on any machine"), which is
+# exactly what makes it safe to register. Its own scratch directory is relative and gitignored.
+add_test(NAME gate_psf_robustness COMMAND psf_robustness)
 
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)

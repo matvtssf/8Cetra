@@ -4422,6 +4422,16 @@ void MainWindow::onExportDialog() {
   // export functions runs — nothing new is written here, and each keeps the guards it already had.
   switch (dialog.format()) {
     case ExportFormat::Psf:
+      // THE DIALOG'S OWN VALUES GO INTO THE FILE. They are prefilled from the song ("song length, and
+      // fadeout time (automatically filled in based on song data again)"), the user may have edited them,
+      // and until now the PSF writer ignored all five and inherited the HOST container's tags instead - so
+      // an imported song exported as "The Prelude" with the Prelude's 4:19/9 s window. See
+      // `ExportTagOverrides` in song_edit.h.
+      psfTagTitle_ = dialog.title();
+      psfTagArtist_ = dialog.artist();
+      psfTagComment_ = dialog.comment();
+      psfTagLengthSeconds_ = dialog.lengthSeconds();
+      psfTagFadeSeconds_ = dialog.fadeSeconds();
       onExportPsf();
       break;
     case ExportFormat::MidiSf2:
@@ -4586,8 +4596,55 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
     }
   }
 
+  // ---- THE CONTAINER'S TAGS, WHICH IS WHAT MAKES THE EXPORT 1:1 WITH THE SEQUENCER --------------------
+  //
+  // MEASURED before this existed: exporting `218 The Silent Beyond` produced a file whose `title` was "The
+  // Prelude", `length` 4:19 and `fade` 9 -- the FF7 HOST container's own tags, because the export patches the
+  // song's program into a host image and inherited everything else. The application's own window for the
+  // imported song is 304.7 s, so the file declared a different song AND a different length.
+  //
+  // THE DIALOG'S VALUES WIN WHEN IT RAN (`psfTag*`, cleared below); otherwise the song's own facts do, which
+  // is also what the dialog is prefilled with. `length` is the Player's own total, so it is the number the
+  // transport shows rather than a second count that could disagree with it.
+  akseq::edit::ExportTagOverrides tags;
+  // AND ONLY FOR AN IMPORT. For an FF7 song the source container IS the song, so its tags are already right
+  // and forcing ours on would overwrite a comment the file owns -- a regression dressed as a fix. The signal
+  // is the DRIVER: anything that is not this project's own FF7 target came from another game's file and is
+  // being written into an FF7 host container it has no tags for.
+  const bool importedSong = !driverId_.empty() && driverId_ != "ff7";
+  if (importedSong) {
+    const double windowSeconds =
+        psfTagLengthSeconds_ > 0.0 ? psfTagLengthSeconds_ : playback_.totalSeconds();
+    const double fadeOutSeconds = psfTagFadeSeconds_ >= 0.0 ? psfTagFadeSeconds_ : 0.0;
+    // THE LABEL CARRIES THE SONG-LIST PREFIX (`[The Silent Beyond] The Silent Beyond`) because it is the
+    // string the Songs panel shows, and that is not what a `title` tag is. Stripped to the name itself.
+    QString tagTitle = psfTagTitle_.isEmpty() ? QString::fromStdString(currentSongLabel()) : psfTagTitle_;
+    if (tagTitle.startsWith(QLatin1Char('['))) {
+      const int close = tagTitle.indexOf(QStringLiteral("] "));
+      if (close > 0) tagTitle = tagTitle.mid(close + 2);
+    }
+    // AND THE HOST'S OWN `comment` IS NEVER INHERITED: leaving it put "Opening Credits" -- the FF7
+    // `101 The Prelude` container's note -- on an FF5 export. A comment edited in the dialog wins; with none,
+    // the tag is written EMPTY, because "no comment" is honest where another song's is not.
+    const QString tagComment = psfTagComment_;
+    const auto secondsTag = [](double seconds) {
+      const int whole = static_cast<int>(seconds + 0.5);
+      return QStringLiteral("%1:%2").arg(whole / 60).arg(whole % 60, 2, 10, QLatin1Char('0')).toStdString();
+    };
+    tags.emplace_back("title", tagTitle.toStdString());
+    if (windowSeconds > 0.0) tags.emplace_back("length", secondsTag(windowSeconds));
+    tags.emplace_back("fade", secondsTag(fadeOutSeconds));
+    if (!psfTagArtist_.isEmpty()) tags.emplace_back("artist", psfTagArtist_.toStdString());
+    tags.emplace_back("comment", tagComment.toStdString());
+  }
+  psfTagTitle_.clear();
+  psfTagArtist_.clear();
+  psfTagComment_.clear();
+  psfTagLengthSeconds_ = -1.0;
+  psfTagFadeSeconds_ = -1.0;
+
   return akseq::ui::exportPsfToPath(hostPsf, seq_, flattened_, undo_.shifts(), outPath, error,
-                                    psfBankRewrite());
+                                    psfBankRewrite(), tags);
 }
 
 std::vector<std::string> MainWindow::psfExportForCheck(const QString& outPath) {

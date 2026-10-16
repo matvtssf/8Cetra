@@ -383,11 +383,25 @@ using ImageRewrite = std::function<bool(std::vector<std::uint8_t>& image, std::s
 // move by the same amount at the same relative position - otherwise an unmodelled byte preserved from
 // the source would be read from wherever happened to slide into its place. Pass an empty list for a
 // length-preserving edit.
+// TAGS THE CALLER WANTS THE WRITTEN CONTAINER TO CARRY, in order, applied after the source's own tags are
+// copied in. EMPTY IS THE DEFAULT AND MEANS "the source's tags are the song's", which is right for a pure FF7
+// edit: the file being rewritten IS the song.
+//
+// IT IS NOT RIGHT FOR AN IMPORT, and that is the defect this parameter exists for. An FF4/FF5/FF6/NES import
+// is written into an FF7 HOST container (`FF7PSF/101 The Prelude.minipsf`), so the export inherits the host's
+// `title`, `length`, `fade` and `comment`: MEASURED on `218 The Silent Beyond`, the exported file came out
+// titled "The Prelude" with `length = 4:19`, `fade = 9` and `comment = Opening Credits`, i.e. a 268-second
+// playback window against the 304.7 seconds the application computes for the imported song. The Export
+// dialog already collects the right values (its PSF tab is prefilled with the song's own title and the
+// Player's own total), and nothing passed them here.
+using ExportTagOverrides = std::vector<std::pair<std::string, std::string>>;
+
 [[nodiscard]] Result<ExportReport> exportSong(const std::filesystem::path& sourcePath,
                                               const Sequence& edited,
                                               std::span<const std::uint8_t> flattened,
                                               const std::filesystem::path& outPath,
                                               std::span<const Shift> shifts = {},
-                                              const ImageRewrite& rewriteImage = {});
+                                              const ImageRewrite& rewriteImage = {},
+                                              const ExportTagOverrides& tagOverrides = {});
 
 }  // namespace akseq::edit
