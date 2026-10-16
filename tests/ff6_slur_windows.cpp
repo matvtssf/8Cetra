@@ -137,6 +137,10 @@ int main() {
   }
 
   Totals total;
+  // THE HOLD AND THE SLUR WINDOW MUST NEVER BE IN FORCE AT ONCE, and never across the trumpet's entry on
+  // the song the user reported.
+  std::size_t notesUnderBoth = 0;
+  bool holdAtTrumpetEntry = false;
   // THE USER'S OWN CASE, PINNED BY NAME: "In Channel 1, the flute is slurring in FF6's Awakening song. ...
   // Slur on. F4 to F#4. Slur off. E4." -- so Awakening's flute figures are PAIRS (F4/F#4 = keys 65/66), and
   // its string line is a series of pairs rather than the single 3840-tick window the old rule produced.
@@ -207,6 +211,38 @@ int main() {
         if (armed) ++total.slurArmed;
       }
     }
+
+    // ---- AND A HOLD MUST NOT OVERLAP A SLUR WINDOW ----------------------------------------------------
+    //
+    // The user: "it seems legato is being turned on somewhere but never getting shut off before the trumpet
+    // plays so the trumpet sounds bad." The converter used to open FF7's `0xD0` HOLD for `note.slur ||
+    // note.legato` and leave it open while either flag was set, so on `303 The Fierce Battle` track 1 -- the
+    // track that plays the 7thpulse and then, from tick 3312, the trumpet -- the hold ran from the `$E4` at
+    // tick 48 to the end of the track with no `0xD1` before the trumpet. FF6's `$E4` is a SLUR, which the
+    // `0xCC` window already states; the hold is the OTHER half of Rule S-1 ("do not cut the note, the
+    // envelope still restarts") and belongs to the flagged notes that ATTACK -- an `$E4` figure's armed note.
+    // So the two must never be in force at once. THIS IS MEASURED PER NOTE, not per event: a transition
+    // tick emits the closing state and the opening one together, and what matters is the state a note is
+    // reached with -- the converter emits a note's state events before the note itself.
+    for (std::size_t t = 0; t < seq.value.tracks.size(); ++t) {
+      bool slurOpen = false;
+      bool holdOpen = false;
+      for (const auto& e : seq.value.tracks[t].events) {
+        if (e.opcode == 0xCC) {
+          slurOpen = true;
+        } else if (e.opcode == 0xCD) {
+          slurOpen = false;
+        } else if (e.opcode == 0xD0) {
+          holdOpen = true;
+        } else if (e.opcode == 0xD1) {
+          holdOpen = false;
+        } else if (e.category == akao::Category::Note) {
+          if (slurOpen && holdOpen) ++notesUnderBoth;
+          // The trumpet's first note on the reported song: the hold the user saw must be gone here.
+          if (index == 44 && t == 1 && e.tick == 3312 && holdOpen) holdAtTrumpetEntry = true;
+        }
+      }
+    }
   }
 
   std::printf("slur_windows: %zu window(s), %zu note(s) inside, %zu expected by the figure rule, "
@@ -234,6 +270,12 @@ int main() {
   check(total.doubleHold == 0, "a 0xD0 LegatoOn was emitted while a hold was already open");
   check(total.strayHoldOff == 0, "a 0xD1 LegatoOff was emitted with no hold open");
   check(total.unclosedHold == 0, "a hold was left open at the end of a track");
+  check(notesUnderBoth == 0,
+        "a note was reached with a 0xD0 LegatoOn AND a 0xCC slur window in force (" +
+            std::to_string(notesUnderBoth) + " note(s)): the slur already says `no cut`, so a hold here is the "
+            "legato block the user saw lying across the trumpet");
+  check(!holdAtTrumpetEntry,
+        "303 The Fierce Battle track 1 still carries a 0xD0 hold at tick 3312, the trumpet's first note");
   // The census equality is REPORTED rather than asserted: the converted stream can hold more Note events than
   // the source has Note-class bytes, because a long note is split into parts (`ff6SplitNoteLength`), and the
   // two sides are then not the same population. The articulation checks below are the ones that measure the

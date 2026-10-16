@@ -906,19 +906,36 @@ std::size_t adsrSlotEvents = 0;
           // inside `0xCC`) while its span still has to reach the next note (so it cannot be cut either).
           const auto it = retuneByAddress.find(note.address);
           const bool wantRetune = it != retuneByAddress.end() && it->second != 0;
-          const bool flagOn = note.slur || note.legato;
-          if (flagOn != build.legatoEmitted) {
-            build.pushRaw(flagOn ? 0xD0 : 0xD1, Category::Control, flagOn ? "LegatoOn" : "LegatoOff", {});
-            build.legatoEmitted = flagOn;
-            if (flagOn) {
-              tally.bump("an FF6 slur/legato stretch is emitted as FF7 0xD0 LegatoOn (uncut, attacks kept)");
-            }
-          }
+          const bool uncutFlag = note.slur || note.legato;
+          // ---- `0xD0 LegatoOn` IS "UNCUT, ATTACKS KEPT" -- AND IT MUST NOT OVERLAP A SLUR WINDOW -------
+          //
+          // The user: "it seems legato is being turned on somewhere but never getting shut off before the
+          // trumpet plays so the trumpet sounds bad." The hold used to be opened for `note.slur ||
+          // note.legato` and left open while either flag was set, so on `303 The Fierce Battle` track 1 --
+          // the track that plays the 7thpulse and then, from tick 3312, the trumpet -- FF7's LEGATO state
+          // ran from the `$E4` at tick 48 to the end of the track with no `0xD1` before the trumpet.
+          //
+          // FF6's `$E4` is a SLUR, and the slur is already stated by `0xCC`/`0xCD` around this loop (the
+          // retune figures). The hold is the OTHER half of Rule S-1 -- "do not cut the note; the envelope
+          // still restarts" -- which an `$E4` figure's ARMED note needs, because it attacks and is still
+          // uncut. So the hold is opened only for a flagged note that is NOT inside a slur window, and the
+          // two states can no longer overlap (checked by `tests/ff6_slur_windows.cpp`, which is what caught
+          // the first version of this fix dropping the hold altogether: the uncut span has to be stated by
+          // SOMETHING, or the FF7 encoder's own `if (!slur && !legato) duration -= 2` cuts it on the way
+          // back out, and ~1,000 of the corpus's armed notes became "full span with no state").
           if (wantRetune != build.slurEmitted) {
             build.pushRaw(wantRetune ? 0xCC : 0xCD, Category::Control, wantRetune ? "SlurOn" : "SlurOff", {});
             build.slurEmitted = wantRetune;
             if (wantRetune) {
               tally.bump("an FF6 retune run is emitted as FF7 0xCC SlurOn (Rule S-1)");
+            }
+          }
+          const bool holdOn = uncutFlag && !build.slurEmitted;
+          if (holdOn != build.legatoEmitted) {
+            build.pushRaw(holdOn ? 0xD0 : 0xD1, Category::Control, holdOn ? "LegatoOn" : "LegatoOff", {});
+            build.legatoEmitted = holdOn;
+            if (holdOn) {
+              tally.bump("an FF6 flagged note that ATTACKS is held with 0xD0 (uncut, outside a slur window)");
             }
           }
         }
@@ -933,11 +950,13 @@ std::size_t adsrSlotEvents = 0;
             key += it->second;
           }
         }
-        // THE SPAN IS UNCUT UNDER EITHER STATE, and `0xD0` is the half that carries the hold for a note that
-        // still ATTACKS. Passing only `slurEmitted` here cut the armed note by two ticks, which then stopped
-        // the note it was supposed to hold from bending into the next one -- the reference MIDI's F4 is held
-        // (dur 6 of d 6), not cut to 4.
-        emitNoteLike(build, note.duration, kind, key, build.slurEmitted || build.legatoEmitted, tally);
+        // THE SPAN IS UNCUT UNDER EITHER STATE -- Rule S-1, and it is the FF6 FLAG's business, not the
+        // emitted opcode's: an `$E4` slur and an `$E6` legato both mean the driver's `duration - 2` release
+        // cut does not apply, in FF6 and in FF7 alike. So the note's own flags are passed as well as the
+        // two emitted states, and splitting the `0xD0` emission above (which is legato-only now) does NOT
+        // change one note's duration -- `tests/ff6_slur_windows.cpp` and the note counts per song hold.
+        emitNoteLike(build, note.duration, kind, key,
+                     note.slur || note.legato || build.slurEmitted, tally);
         continue;
       }
 
