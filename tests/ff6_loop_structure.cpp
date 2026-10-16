@@ -89,12 +89,23 @@ int main() {
   check(songsWithLoop > 50, "most of the corpus loops");
   check(unterminatedStarts == 0,
         "every LoopStart is closed by a LoopUntil or a LoopAgain (no track is left with an open loop)");
-  check(songsWithUntil > 0,
-        "at least one track whose own cycle is SHORTER than the song's repeats with 0xC9 LoopUntil -- if this "
-        "is zero the shorter-cycle path has gone inert");
-  // GAU IS THE CASE THIS CANNOT EXPRESS, and pinning it says so rather than leaving it to be rediscovered.
+  // ---- THE SHORTER-CYCLE PATH IS MEASURED BUT NOT SHIPPED, AND THIS RECORDS WHY --------------------
+  //
+  // Emitting `0xC9 LoopUntil count` for the 92 tracks whose own cycle is shorter than the song's DOES fix
+  // their repeats, and the player already honours it per track -- but it BROKE THE BYTE ROUND-TRIP: with it in
+  // place `tests/ff6_opcode_widths.cpp` reported "62 of 77 round-trip, 15 DECODE-refused" where the pre-change
+  // figure was 17 refused and 0 decode refusals. Fifteen songs became unreadable by our own reader, so the
+  // change was reverted rather than shipped half-understood. `nes_hub.cpp` records that a `0xC9` operand of 0
+  // means FOREVER and a count is a counted loop, so the shape is right and the encoding/reader interaction is
+  // what needs the investigation. Until then this asserts the honest state: no track uses that path.
+  check(songsWithUntil == 0,
+        "no track uses the 0xC9 shorter-cycle path yet (it broke the export round-trip and was reverted)");
+  // GAU IS THE CASE A COUNT COULD NEVER EXPRESS ANYWAY, and pinning it says so rather than leaving it to be
+  // rediscovered: eight tracks, EQUAL cycles of 3024 ticks, OFFSET loop points (48 for two, 3072 for six).
+  // No repeat count fixes a phase offset -- 3024 does not divide 6048 into a different phase -- so this needs
+  // per-track loops in the PLAYER.
   check(gausAgains > 0 && gausUntils == 0,
-        "118 Gau (equal cycles, offset loop points) stays on LoopAgain: tiling cannot fix a phase offset");
+        "118 Gau (equal cycles, offset loop points) stays on LoopAgain: a count cannot fix a phase offset");
   if (g_failures == 0) std::printf("ff6_loop_structure: PASS\n");
   else std::printf("ff6_loop_structure: %d FAILURE(S)\n", g_failures);
   return g_failures == 0 ? 0 : 1;
