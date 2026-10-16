@@ -27,6 +27,8 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/player.h"
 
 namespace {
 
@@ -35,6 +37,86 @@ int g_failures = 0;
 void check(bool ok, const std::string& what) {
   std::printf("  %s %s\n", ok ? "pass" : "FAIL", what.c_str());
   if (!ok) ++g_failures;
+}
+
+// ---- THE PLAYER-SIDE WIRING, which is what the user actually hears -------------------------------
+//
+// "even the pizz envelopes are still not working" was NOT a value problem: the converter emitted the right
+// words (the exported PSF proved it) but `play::Player` dropped every ADSR event when no sample bank was
+// loaded -- its cue handler began `if (!bank_ || bank_->empty()) break;`, and the synthetic-preview note-on
+// composed `inst.adsr`, ignoring the track's fields. A ROM import with no FF7 image open is exactly that
+// configuration, so the envelopes never reached a voice.
+//
+// This builds the smallest sequence that has an envelope and plays it with NO BANK, then asserts the track's
+// fields are the ones the events set. It FAILS on the pre-fix build, where the fields stay zero.
+void checkSequenceEnvelopeReachesTheVoice() {
+  std::printf("the sequence's envelope reaches the voice with NO bank loaded\n");
+  auto build = [](bool withAdsr) {
+    akseq::codec::akao::Sequence seq;
+    seq.ppqn = 48;
+    seq.length = 480;
+    seq.size = 400;
+    akseq::codec::akao::Track track;
+    track.offset = 0x20;
+    std::uint32_t offset = 0x20;
+    auto control = [&offset](std::uint8_t opcode, std::int32_t tick, int a) {
+      akseq::codec::akao::Event e;
+      e.offset = offset++;
+      e.opcode = opcode;
+      e.operandBytes = 1;
+      e.category = akseq::codec::akao::Category::Control;
+      e.mnemonic = "Control";
+      e.tick = tick;
+      e.raw[0] = static_cast<std::uint8_t>(a);
+      return e;
+    };
+    track.events.push_back(control(0xA1, 0, 0));  // ProgramChange
+    if (withAdsr) {
+      // The pizz's converted cartridge envelope: AR 0, DR 8, SL 15, SR 47, release 6.
+      track.events.push_back(control(0xAD, 0, 0));
+      track.events.push_back(control(0xAE, 0, 8));
+      track.events.push_back(control(0xAF, 0, 15));
+      track.events.push_back(control(0xB1, 0, 47));
+      track.events.push_back(control(0xB2, 0, 6));
+    }
+    akseq::codec::akao::Event n;
+    n.offset = offset++;
+    n.opcode = 0x0B;
+    n.category = akseq::codec::akao::Category::Note;
+    n.mnemonic = "Note";
+    n.tick = 0;
+    n.duration = 96;
+    n.deltaTime = 96;
+    n.key = 60;
+    track.events.push_back(n);
+    track.reachedEnd = true;
+    seq.tracks.push_back(std::move(track));
+    return seq;
+  };
+  akseq::play::PlayerOptions options;
+  options.sampleRate = 44100;
+  options.loop = false;
+  // NO BANK ON PURPOSE.
+  const akseq::codec::akao::Sequence withAdsr = build(true);
+  akseq::play::Player player(withAdsr, options);
+  std::vector<std::int16_t> pcm(4410 * 2, 0);
+  player.render(pcm.data(), 4410);
+  const auto* fields = player.adsrOfTrack(0);
+  check(fields != nullptr, "the player exposes the track's envelope fields");
+  if (fields != nullptr) {
+    const bool ours = (*fields)[0] == 0 && (*fields)[1] == 8 && (*fields)[2] == 15 && (*fields)[3] == 47 &&
+                      (*fields)[4] == 6;
+    std::printf("    AR %d DR %d SL %d SR %d RR %d\n", (*fields)[0], (*fields)[1], (*fields)[2],
+                (*fields)[3], (*fields)[4]);
+    check(ours, "they are the five values the FF6 slot envelope emitted");
+  }
+  const akseq::codec::akao::Sequence without = build(false);
+  akseq::play::Player controlPlayer(without, options);
+  std::vector<std::int16_t> controlPcm(4410 * 2, 0);
+  controlPlayer.render(controlPcm.data(), 4410);
+  const auto* controlFields = controlPlayer.adsrOfTrack(0);
+  check(controlFields != nullptr && !((*controlFields)[3] == 47),
+        "and without the events they are NOT those values, so this check can detect the defect");
 }
 
 using akseq::codec::snes::decodeFf6RomSongToFf7;
@@ -54,6 +136,10 @@ std::vector<std::uint8_t> readRom(const char* path) {
 }  // namespace
 
 int main() {
+  // THE PLAYER-SIDE CHECK FIRST: it needs no ROM fixture, and it is the half that decides whether the
+  // envelope is audible at all.
+  checkSequenceEnvelopeReachesTheVoice();
+
   // MSVC warns on `std::getenv` under /W4, and this file is built with it. The warning is about the CRT's
   // own advice rather than about this use (the string is only READ and never stored), so it is silenced at
   // the one call rather than by disabling the warning for the whole file.

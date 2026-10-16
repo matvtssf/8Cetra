@@ -71,6 +71,24 @@ chip::spu::EnvelopeRegister adsrFromFields(const std::uint8_t* b) noexcept {
   return chip::spu::EnvelopeRegister::fromRegister(word);
 }
 
+// THE INVERSE, field for field, written straight after the forward map so the two cannot drift. A sequence
+// ADSR event edits ONE field of the envelope in force; with no bank the other seven can only come from the
+// voice's own register, which is why this exists (see the declaration's comment).
+std::array<std::uint8_t, 8> fieldsFromRegister(const chip::spu::EnvelopeRegister& r) noexcept {
+  std::array<std::uint8_t, 8> b{};
+  // Attack: bits 14-10 are the shift and 9-8 the step, which is how the 7-bit AKAO rate was packed above.
+  b[0] = static_cast<std::uint8_t>((r.attackShift << 2) | (r.attackStep & 0x03));
+  b[1] = static_cast<std::uint8_t>(r.decayShift & 0x0F);
+  b[2] = static_cast<std::uint8_t>(r.sustainLevel & 0x0F);
+  // Sustain rate: bits 28-24 shift, 23-22 step, packed from the 7-bit AKAO rate the same way as attack.
+  b[3] = static_cast<std::uint8_t>((r.sustainShift << 2) | (r.sustainStep & 0x03));
+  b[4] = static_cast<std::uint8_t>(r.releaseShift & 0x1F);
+  b[5] = static_cast<std::uint8_t>(r.attackExponential ? 4 : 0);
+  b[6] = static_cast<std::uint8_t>((r.sustainExponential ? 4 : 0) | (r.sustainDecreasing ? 2 : 0));
+  b[7] = static_cast<std::uint8_t>(r.releaseExponential ? 4 : 0);
+  return b;
+}
+
 namespace {
 
 constexpr std::size_t kArtSize = 0x40;

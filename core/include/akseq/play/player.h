@@ -876,6 +876,11 @@ class Player {
   // field at a time by the sequence's own ADSR events. The register is recomposed from these at
   // note-on, which is what applies them.
   std::vector<std::array<std::uint8_t, 8>> adsrOfTrack_;
+  // WHETHER A SEQUENCE ADSR EVENT HAS EDITED THIS TRACK'S FIELDS SINCE THE LAST PROGRAM CHANGE. When it has,
+  // note-on composes the register from `adsrOfTrack_` even with NO bank loaded -- the sequence is the
+  // authority on its own envelope, and the bank (or the synthetic preview instrument) only supplies the
+  // default. Cleared by a program change, which is where a fresh default comes from.
+  std::vector<bool> adsrOverrideOfTrack_;
   std::vector<DrumKit> drumKits_;
   std::vector<int> drumKitOfTrack_;  // -1 when the track is not on a drum kit
   std::vector<std::uint8_t> voiceOfTrack_;

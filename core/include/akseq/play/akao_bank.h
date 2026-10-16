@@ -74,6 +74,15 @@ struct AkaoArticulation {
 // changed one field.
 [[nodiscard]] chip::spu::EnvelopeRegister adsrFromFields(const std::uint8_t* fields) noexcept;
 
+// THE EXACT INVERSE of the above: recover the eight AKAO fields from a composed register.
+//
+// WHY IT IS NEEDED. A sequence ADSR event edits ONE field of whatever envelope is in force. With a bank the
+// other seven come from the articulation's stored fields, but with NO bank -- the synthetic preview path,
+// which is what a ROM import plays through when no FF7 image is open -- the only record of the envelope in
+// force is the voice's own register, so the fields have to be read back out of it.
+[[nodiscard]] std::array<std::uint8_t, 8> fieldsFromRegister(
+    const chip::spu::EnvelopeRegister& reg) noexcept;
+
 // =============================================================================
 // ONE SAMPLE SECTION, AND WHY THERE IS MORE THAN ONE
 // =============================================================================

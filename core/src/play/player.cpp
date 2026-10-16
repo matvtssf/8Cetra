@@ -182,6 +182,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   programOfTrack_.assign(trackCount, 0);
   noAttackOfTrack_.assign(trackCount, false);
   adsrOfTrack_.assign(trackCount, std::array<std::uint8_t, 8>{});
+  // WHETHER A SEQUENCE ADSR EVENT HAS OVERRIDDEN THIS TRACK'S ENVELOPE SINCE THE LAST PROGRAM CHANGE.
+  //
+  // This exists because the PREVIEW path used to ignore the track's fields entirely: its note-on composed
+  // `inst.adsr` (the synthetic instrument's own register) and the ADSR cue handler bailed out entirely when
+  // no bank was loaded (`if (!bank_ || bank_->empty()) break;`). So an FF6 import played WITHOUT a sample
+  // bank -- which is exactly what a ROM import is when no FF7 image is open -- had every slot envelope
+  // silently dropped, while the same sequence exported to a PSF DID carry it. The user's report, verbatim:
+  // "even the pizz envelopes are still not working". A bank is not required for the sequence to shape its
+  // own envelope; it is required only for the articulation's DEFAULT fields.
+  adsrOverrideOfTrack_.assign(trackCount, false);
   if (options.bank && !options.bank->empty()) {
     // Seed every track from articulation 0, which is the program the tracks start on.
     for (std::size_t i = 0; i < trackCount; ++i) adsrOfTrack_[i] = options.bank->articulations[0].adsrFields;
@@ -1885,12 +1895,17 @@ void Player::apply(const Cue& cue) noexcept {
         voice.loop.repeatAddress = art.spuLoop / 16u;
         // A program change resets the track's envelope to the new articulation's own fields.
         adsrOfTrack_[cue.track] = art.adsrFields;
+        adsrOverrideOfTrack_[cue.track] = false;
       } else {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
         const PreviewInstrument& inst =
             instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
         voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
         voice.configure(inst.adsr);
+        // AND THE SAME RESET ON THE PREVIEW PATH, which has no articulation to copy fields from: clearing the
+        // override means the synthetic instrument's own register is the default again until the sequence's
+        // next ADSR event edits it. Without this a `$DC` would keep the previous program's shaped envelope.
+        adsrOverrideOfTrack_[cue.track] = false;
       }
       const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
       if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
@@ -2121,12 +2136,22 @@ void Player::apply(const Cue& cue) noexcept {
           const PreviewInstrument& inst =
               instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
           voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
-          auto env = inst.adsr;
-          if (alternateOnOfTrack_[cue.track]) {
-            env.releaseShift = alternateReleaseOfTrack_[cue.track];
-            env.releaseExponential = false;
+          // THE SEQUENCE'S OWN ENVELOPE WINS ON THIS PATH TOO. It used to compose `inst.adsr` here, so a
+          // song's ADSR events reached the voice only when a sample bank was loaded -- which is why an
+          // imported FF6 song (played without one, when no FF7 image is open) kept the synthetic
+          // instrument's envelope and the user heard "even the pizz envelopes are still not working".
+          // `adsrOverrideOfTrack_` is set by the ADSR cue handler and cleared by a program change, so the
+          // synthetic default still applies until the sequence says otherwise.
+          if (adsrOverrideOfTrack_[cue.track]) {
+            voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
+          } else {
+            auto env = inst.adsr;
+            if (alternateOnOfTrack_[cue.track]) {
+              env.releaseShift = alternateReleaseOfTrack_[cue.track];
+              env.releaseExponential = false;
+            }
+            voice.configure(env);
           }
-          voice.configure(env);
           voice.pitch = pitchFor(cue.a, inst, sampleRate_);
         }
       }
@@ -2371,11 +2396,32 @@ void Player::apply(const Cue& cue) noexcept {
       chip_.setNoiseClock(static_cast<std::uint32_t>(cue.a));
       break;
     case CueKind::Adsr: {
-      if (!bank_ || bank_->empty()) break;
+      // NO BANK IS REQUIRED. This used to `break` when no bank was loaded, which silently dropped every
+      // sequence ADSR event in a bank-less render -- the preview path the app uses when no FF7 image is
+      // open. The sequence shapes its own envelope; the bank only supplies the default fields.
       auto& fields = adsrOfTrack_[cue.track];
+      if (!adsrOverrideOfTrack_[cue.track]) {
+        // The first edit of this stretch starts from whatever the voice is holding NOW, so a one-field
+        // command such as `0xAD AdsrAttackRate` changes that field and leaves the rest of the loaded
+        // envelope alone -- which is the driver's own behaviour and what the bank path gets by seeding
+        // the fields from the articulation at the program change.
+        const std::size_t voiceIndex = voiceOfTrack_[cue.track];
+        if (voiceIndex < chip_.voices.size()) {
+          fields = fieldsFromRegister(chip_.voices[voiceIndex].adsrRegister);
+        }
+        adsrOverrideOfTrack_[cue.track] = true;
+      }
       switch (cue.a) {
         case 0xB3:  // Reset ADSR
-          fields = bank_->articulations[programOfTrack_[cue.track]].adsrFields;
+          if (bank_ && !bank_->empty()) {
+            fields = bank_->articulations[programOfTrack_[cue.track]].adsrFields;
+          } else {
+            const std::size_t voiceIndex = voiceOfTrack_[cue.track];
+            if (voiceIndex < chip_.voices.size()) {
+              fields = fieldsFromRegister(chip_.voices[voiceIndex].adsrRegister);
+            }
+          }
+          adsrOverrideOfTrack_[cue.track] = false;
           break;
         case 0xB0:  // Decay Rate (low byte) and Sustain Level (high byte)
           fields[1] = static_cast<std::uint8_t>(cue.b & 0x0F);
