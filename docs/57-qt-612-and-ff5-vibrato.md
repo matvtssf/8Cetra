@@ -226,11 +226,33 @@ path.
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 
+0. **THE PITCH CEILING, WHICH IS PROBABLY THE REST OF "the notes go to another pitch".** An FF5 song opened
+   from a `.spc` plays on the **FF7 sample bank** by default: `akseq_status` reports
+   `"bank": "FF7 sample bank"`, and `--replace-bank` does not change that on the `.spc` path (it is documented
+   as a `--snes-song` flag; the `.spc` open reaches the same switch only through the mapping modal). FF7's
+   articulations 32–41 — which is what FF5's own slot numbers 32–41 resolve to when no mapping is applied —
+   carry **unity keys around 37–40**, while the FF5 bank's are **69–74** (measured,
+   `tools/ff5/diagnostics/ff5_tuning_dump.cpp`) and the driver's own law puts unity at key 69. A low unity
+   key means a high note asks for a register the 14-bit field cannot hold, and the measurement is
+   unambiguous: in The Battle's opening run the cue log reports
+
+   | key | 56 | 59 | 62 | **65** | **68** | **71** | **74** | **77** | **80** | **83** | **86** |
+   |---|---|---|---|---|---|---|---|---|---|---|---|
+   | pitch register | 10425 | 12397 | 14743 | **16383** | **16383** | **16383** | **16383** | **16383** | **16383** | **16383** | **16383** |
+
+   **Eight consecutive notes at one pitch** — the ascending figure flattens into a repeated note, which is
+   what a listener would call "the notes go to another pitch". The cartridge's own fills for the same song
+   never exceed `$1C51` (1.77x unity) anywhere (`tools/ff5/diagnostics/ff5_oracle_pitch.py`). The vibrato fix
+   in §3 removes one cause of that report; this is the other. Whether an FF5 import should default to the FF5
+   bank, or keep the mapping modal's workflow, is the user's call, so it is recorded rather than taken.
 1. **The Silent Beyond's three items** — the harp channel's missing delay, the over-long string notes, and
    the flute's wrong notes at the loop-and-fade ending. Not fixed. What IS now known about that song: its 44
    `$D6` events are all `$D6 00 xx` (one-tick glides, fixed above), its loop structure is track 0 `$F0` at
    3840, tracks 4/5 `$F0` at 12480/12096, tracks 6/7 a `$FA` back-edge to 11712, and track 2 ends with `$F2`.
    Reading those three reports against that structure is the next step, and the oracle is the instrument.
+   The reference MIDI **cannot** settle them: `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight
+   tracks against the MIDI's eight and the best pairing is 72 hits out of 643 notes, so that file is a hand
+   arrangement rather than a transcription of this sequence.
 2. **The exported PSF's tags** (§5.1) — the export should carry the imported song's title and its own
    length/fade instead of the host container's.
 3. **FF5's `$DB` pan LFO** — three songs, eight events; the pan-low/pan-high operand split and the `$FB00`
