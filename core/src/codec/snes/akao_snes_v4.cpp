@@ -540,12 +540,14 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         note.program = state.lastProgram;
         note.slur = state.slur;
         note.legato = state.legato;
-        // WHETHER THIS NOTE'S ATTACK IS SUPPRESSED, which is the one-shot gate's business and not the
-        // flag's: legato suppresses every note while it is set; slur suppresses only the first note after
-        // the `$E4` that armed the gate, and the note that consumes it is the LAST one suppressed until the
-        // next `$E4` re-arms it. Counting the whole flagged run instead is what slurred Awakening's strings.
+        // THE `$E4` FIGURE'S FIRST NOTE. `$E4` clears the one-shot gate (`$15BD tclr1 !$005d`) and the note
+        // written after it is what the figure starts on: it SOUNDS, and the note after it is bent into it
+        // without a new attack. So one `$E4` slurs TWO notes and no more. The sticky flag stays set until a
+        // rest and therefore cannot say where a figure ends -- which is exactly the user's report, "our slur
+        // is just never stopping". `$E6 LegatoOn` has no gate and keeps its whole run until a rest, so it is
+        // NOT stamped here; callers read `legato` for that.
         if (cls == Ff6NoteClass::Note) {
-          note.keyOnSuppressed = state.legato || (state.slur && state.slurGate);
+          note.slurArmed = state.slur && state.slurGate;
           if (state.slur && state.slurGate) state.slurGate = false;
         }
         note.key = (cls == Ff6NoteClass::Note) ? state.octave * 12 + noteIndex + state.transpose : 0;

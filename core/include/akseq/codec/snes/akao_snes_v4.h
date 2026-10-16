@@ -209,15 +209,18 @@ struct Ff6Note {
   // so the state at the note is the only faithful record of it (docs/49 section 8, docs/50 Rule S-1).
   bool slur = false;
   bool legato = false;
-  // WHETHER THIS NOTE'S ATTACK WAS SUPPRESSED -- which is NOT the same question as "was the flag set".
-  // `$E4 SlurOn` clears a ONE-SHOT gate (`$005D`/`$005E`) and the key-on decision consumes it
-  // (`$0475 or $8f,$5d`), so only the FIRST note after an `$E4` is retuned instead of re-attacked; a later
-  // note while the flag is still set takes the full re-key at `$0473 bne $0490`. `$E6 LegatoOn` is tested
-  // first and has NO gate, so every note while it is set is suppressed. This field is what the converter
-  // must window, because the user's report was exactly that difference: The Serpent Trench writes `$E4`
-  // before EVERY note (one continuous slur), while Awakening writes it six times across a 55-note string
-  // line (six slurred notes, the rest re-attacked).
-  bool keyOnSuppressed = false;
+  // WHETHER THIS NOTE OPENS AN FF6 SLUR FIGURE -- the note written immediately after an `$E4 SlurOn`.
+  //
+  // THE FIGURE IS TWO NOTES, AND THE USER'S OWN DESCRIPTION OF IT IS THE SPEC ("In Channel 1, the flute is
+  // slurring in FF6's Awakening: Slur on. F4 to F#4. Slur off. E4. Slur on A3 to G3. Slur off ... FF6's
+  // slurs should be treated exactly the same as FF7's"). So: the note after `$E4` SOUNDS, the note after
+  // THAT is bent into it without a new attack, and the slur stops before the third note -- which is
+  // literally what FF7's own `0xCC` does (`CC`, first note attacks, second note is retuned, `CD` lands at
+  // the second note's end, before the next note: measured in `FF7PSF/120 Still More Fighting.minipsf`).
+  //
+  // This is the fact the sticky `slur` flag cannot express: the flag is cleared only by a rest, so it stays
+  // set across a whole string line and says nothing about how many notes each `$E4` actually slurs.
+  bool slurArmed = false;
 };
 
 struct Ff6Event {

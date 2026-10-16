@@ -35,6 +35,7 @@
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -70,8 +71,8 @@ struct Totals {
   std::size_t unclosed = 0;
   std::size_t cutInside = 0;
   std::size_t uncutOutside = 0;
-  std::size_t notesFlagged = 0;
-  std::size_t suppressible = 0;
+  std::size_t expectedInside = 0;
+  std::size_t slurArmed = 0;
 };
 
 // Walk one converted track exactly as the model reads it: `0xCC` opens a window, `0xCD` closes it, and the
@@ -120,69 +121,118 @@ int main() {
   }
 
   Totals total;
-  std::size_t longestSerpent = 0;
-  std::size_t serpentWindows = 0;
+  // THE USER'S OWN CASE, PINNED BY NAME: "In Channel 1, the flute is slurring in FF6's Awakening song. ...
+  // Slur on. F4 to F#4. Slur off. E4." -- so Awakening's flute figures are PAIRS (F4/F#4 = keys 65/66), and
+  // its string line is a series of pairs rather than the single 3840-tick window the old rule produced.
+  std::size_t fluteWindows = 0, fluteLongest = 0, stringsWindows = 0, stringsLongest = 0;
+  int fluteFirstKey0 = -1, fluteFirstKey1 = -1;
+  std::size_t serpentWindows = 0, serpentLongest = 0;
   for (std::size_t index = 0; index < snes::kFf6RomSongCount; ++index) {
     const auto seq = snes::decodeFf6RomSongToFf7(rom, index);
     if (!seq.ok()) continue;
-    for (const auto& track : seq.value.tracks) {
+    for (std::size_t t = 0; t < seq.value.tracks.size(); ++t) {
+      const auto& track = seq.value.tracks[t];
       walkTrack(track, total);
-      if (index == 65) {  // "119 The Serpent Trench": the continuous slur the Mesen watch measured
-        std::size_t run = 0;
-        bool open = false;
-        for (const auto& e : track.events) {
-          if (e.opcode == 0xCC) {
-            ++serpentWindows;
-            run = 0;
-            open = true;
-            continue;
-          }
-          if (e.opcode == 0xCD) {
-            longestSerpent = std::max(longestSerpent, run);
-            open = false;
-            continue;
-          }
-          if (open && e.category == akao::Category::Note) ++run;
+      std::size_t run = 0;
+      bool open = false;
+      std::vector<int> firstWindowKeys;
+      for (const auto& e : track.events) {
+        if (e.opcode == 0xCC) {
+          open = true;
+          run = 0;
+          continue;
         }
-        if (open) longestSerpent = std::max(longestSerpent, run);
+        if (e.opcode == 0xCD) {
+          open = false;
+          continue;
+        }
+        if (!open || e.category != akao::Category::Note) continue;
+        ++run;
+        if (index == 1 && t == 0) {
+          ++fluteWindows;
+          fluteLongest = std::max(fluteLongest, run);
+          if (firstWindowKeys.size() < 2) firstWindowKeys.push_back(e.key);
+        }
+        if (index == 1 && t == 2) {
+          ++stringsWindows;
+          stringsLongest = std::max(stringsLongest, run);
+        }
+        if (index == 65) {
+          ++serpentWindows;
+          serpentLongest = std::max(serpentLongest, run);
+        }
+      }
+      if (index == 1 && t == 0 && firstWindowKeys.size() >= 2) {
+        fluteFirstKey0 = firstWindowKeys[0];
+        fluteFirstKey1 = firstWindowKeys[1];
       }
     }
+    // The source's own facts, read to derive what the windows SHOULD hold: an `$E4` figure links the note it
+    // introduced to the next one, legato links every note of its run, and a note is inside a window when it
+    // is an end of a link. This is the rule the converter implements, restated independently.
     const auto source = snes::decodeFf6RomSong(rom, snes::kFf6RomSongs[index]);
     if (!source.ok()) continue;
     for (const auto& track : source.value.tracks) {
-      for (const auto& note : track.notes) {
-        if (note.cls != snes::Ff6NoteClass::Note) continue;
-        if (note.slur || note.legato) ++total.notesFlagged;
-        if (note.keyOnSuppressed) ++total.suppressible;
+      const auto& n = track.notes;
+      const auto isRest = [](const snes::Ff6Note& x) {
+        return (x.cls == snes::Ff6NoteClass::Index13) == snes::kFf6Index12IsTie;
+      };
+      for (std::size_t i = 0; i < n.size(); ++i) {
+        if (n[i].cls != snes::Ff6NoteClass::Note) continue;
+        const bool linkedForward = i + 1 < n.size() && !isRest(n[i]) && !isRest(n[i + 1]) &&
+                                   (n[i].slurArmed || (n[i].legato && n[i + 1].legato));
+        const bool linkedBack = i > 0 && !isRest(n[i - 1]) && !isRest(n[i]) &&
+                                (n[i - 1].slurArmed || (n[i - 1].legato && n[i].legato));
+        if (linkedForward || linkedBack) ++total.expectedInside;
+        if (n[i].slurArmed) ++total.slurArmed;
       }
     }
   }
 
-  std::printf("slur_windows: %zu window(s), %zu note(s) inside, %zu flagged by the source\n", total.windows,
-              total.notesInside, total.notesFlagged);
-  std::printf("  rests inside a window %zu (must be 0), ties inside %zu, notes whose attack the one-shot "
-              "gate suppressed %zu\n",
-              total.restsInside, total.tiesInside, total.suppressible);
+  std::printf("slur_windows: %zu window(s), %zu note(s) inside, %zu expected by the figure rule, "
+              "%zu note(s) open an `$E4` figure\n",
+              total.windows, total.notesInside, total.expectedInside, total.slurArmed);
+  std::printf("  rests inside a window %zu (must be 0), ties inside %zu\n", total.restsInside,
+              total.tiesInside);
+  std::printf("  Awakening: flute windows %zu (longest %zu notes, first figure keys %d->%d), strings windows "
+              "%zu (longest %zu)\n",
+              fluteWindows, fluteLongest, fluteFirstKey0, fluteFirstKey1, stringsWindows, stringsLongest);
+  std::printf("  119 The Serpent Trench: %zu window(s), longest %zu note(s)\n", serpentWindows,
+              serpentLongest);
 
   check(total.restsInside == 0,
         "a REST falls inside a 0xCC..0xCD window: the driver clears both flags at the rest, so the run must "
-        "end BEFORE it (this is the check the pre-fix tree fails 1677 times)");
+        "end BEFORE it");
   check(total.doubleOn == 0, "a 0xCC was emitted while a window was already open");
   check(total.strayOff == 0, "a 0xCD was emitted with no open window");
   check(total.unclosed == 0, "a window was left open at the end of a track");
-  check(total.notesInside == total.notesFlagged,
-        "the notes inside windows do not equal the notes the decoder flagged (" +
-            std::to_string(total.notesInside) + " vs " + std::to_string(total.notesFlagged) + ")");
+  check(total.notesInside == total.expectedInside,
+        "the notes inside windows do not match the figure the source asks for (" +
+            std::to_string(total.notesInside) + " vs " + std::to_string(total.expectedInside) + ")");
   check(total.cutInside == 0,
         "an event inside a window was cut by two ticks: `akao_seq.cpp` applies the cut only when neither "
         "slur nor legato is in force");
   check(total.uncutOutside == 0, "an event outside every window kept its full span and should have been cut");
-  check(longestSerpent >= 300,
-        "119 The Serpent Trench lost its continuous slur: longest window is " +
-            std::to_string(longestSerpent) + " notes, and the Mesen watch of the cartridge measured that run "
-            "as continuous (~23 KON writes against ~650 pitch jumps)");
-  check(serpentWindows == 2, "119 The Serpent Trench should carry one window per slurred track, found " +
-                                 std::to_string(serpentWindows));
+
+  // ---- THE USER'S CASE, WHICH IS THE POINT OF THE WHOLE TEST -----------------------------------------
+  check(fluteFirstKey0 == 65 && fluteFirstKey1 == 66,
+        "Awakening's first flute figure should be F4 -> F#4 (keys 65 -> 66), found " +
+            std::to_string(fluteFirstKey0) + " -> " + std::to_string(fluteFirstKey1));
+  check(fluteLongest <= 2,
+        "an Awakening flute figure holds more than two notes (" + std::to_string(fluteLongest) +
+            "): the slur must stop after the note it bends into");
+  check(fluteWindows >= 15,
+        "Awakening's flute carries fewer figures than its `$E4`s ask for (" + std::to_string(fluteWindows) +
+            ")");
+  check(stringsLongest <= 2,
+        "Awakening's strings are slurred in a run of " + std::to_string(stringsLongest) +
+            " notes: they are pairs, not one window ('the strings are over slurring when they're not "
+            "supposed to')");
+  check(stringsWindows >= 5, "Awakening's strings lost their figures (" + std::to_string(stringsWindows) +
+                                 ")");
+  check(serpentLongest <= 2,
+        "119 The Serpent Trench is not being slurred as consecutive pairs (longest window " +
+            std::to_string(serpentLongest) + ")");
 
   if (failures == 0) {
     std::printf("slur_windows: PASS\n");

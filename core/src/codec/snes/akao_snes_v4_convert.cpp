@@ -722,20 +722,53 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
 
     // ---- WHICH NOTE-CLASS BYTES GO INSIDE A `0xCC`..`0xCD` WINDOW -------------------------------------
     //
-    // THE STICKY FLAG DECIDES, AND THAT IS A MEASUREMENT RATHER THAN A PREFERENCE. The alternative -- "the
-    // one-shot gate decides, so only the note right after each `$E4` is suppressed" -- was implemented,
-    // measured, and REVERTED: on "119 The Serpent Trench" (an `$E4` every two notes) a live Mesen watch found
-    // voices 1 and 2 taking ~23 KON writes against ~650 large pitch jumps over ~42 s, i.e. about 7% of their
-    // ~250 notes re-attacked, where the gate rule predicts one in two. The driver's own reason is in the
-    // key-off gate: while the slur/legato flag is set, every note byte re-sets the held latch `$0059`
-    // (`$04BF`), so the voice is never released and each following note is RETUNED rather than re-attacked.
-    // `Ff6Note::keyOnSuppressed` records the gate's own answer and is reported in the tally, because the
-    // difference between the two rules is exactly what the user heard.
+    // THE FIGURE IS TWO NOTES, WHICH IS WHAT FF7'S OWN `0xCC` DOES. Measured in
+    // `FF7PSF/120 Still More Fighting.minipsf`: `CC` at tick 240, a note at 240, a note at 256, `CD` at 272
+    // and an ordinary note at 272 -- so FF7's window holds the note that ATTACKS and the note bent into it,
+    // and SlurOff lands at the second note's end, before the next note. The user's description of FF6's
+    // Awakening flute is the same figure: "Slur on. F4 to F#4. Slur off. E4. Slur on A3 to G3. Slur off
+    // (before G3 ends and the end of G3 ends and doesn't slur to next note)".
     //
-    // WHAT DOES END A RUN is the REST, and the decoder clears BOTH flags (and the gate) before it stamps
-    // the rest byte, so a run closes BEFORE the rest that ended it rather than at the next note. That is the
-    // fix for "where they stop in the original sequence, they continue in ours": it left the window open
-    // across the rest, which also merged two separate figures into one whenever a `$E4`/`$E6` followed it.
+    // SO `$E4` WINDOWS EXACTLY [the note written after it, the note after that]. The first SOUNDS; the second
+    // is retuned into it (inside a window every event keeps its full written span, so the first note reaches
+    // the second, which is the `prevNoteEndOfTrack >= e.tick` the Player and `edit::slur_spans` both require).
+    // The old rule used the STICKY `slur` flag, which a rest alone clears -- so one `$E4` ran to the end of
+    // the track or the next rest. That is the "our slur is just never stopping" report, and why Awakening's
+    // strings (six `$E4`s across 55 notes) came out as a single 3840-tick window.
+    //
+    // `$E6 LegatoOn` is NOT a gate and NOT a figure: it suppresses every note while it is set, so its window
+    // keeps its whole run until the rest that clears the flag. A TIE never opens or closes anything (the tie
+    // class does not touch the flags): it belongs to the window of the byte before it, and it can itself be
+    // the note a following armed note bends out of.
+    const std::vector<Ff6Note>& notes = source.notes;
+    const auto isRestByte = [](const Ff6Note& n) {
+      return (n.cls == Ff6NoteClass::Index13) == kFf6Index12IsTie;
+    };
+    // A WINDOW IS A CHAIN OF BENDS, so the figure ends where the chain does. `link[i]` says note i bends
+    // into note i+1: an `$E4` figure links the note it introduced to the next one, and legato links every
+    // note of its run to the following one until the rest that clears the flag. A window is then a maximal
+    // run of links, it opens on the first linked note and closes where a link is missing -- which is what
+    // keeps `$E4 A B $E4 C D` as TWO figures, [A,B] and [C,D], instead of the one merged window that made
+    // the slur "just never stop".
+    std::vector<char> link(notes.size(), 0);
+    for (std::size_t i = 0; i + 1 < notes.size(); ++i) {
+      const Ff6Note& n = notes[i];
+      if (isRestByte(n) || isRestByte(notes[i + 1])) continue;
+      const bool slurBend = n.slurArmed;
+      const bool legatoHold = n.legato && notes[i + 1].legato;
+      if (slurBend || legatoHold) link[i] = 1;
+    }
+    std::vector<char> inside(notes.size(), 0);
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+      if (isRestByte(notes[i])) continue;  // a rest is where the flags are cleared, so it is never inside
+      if (link[i] || (i > 0 && link[i - 1])) inside[i] = 1;
+    }
+    const auto noteIndex = [&notes](const Ff6Note& n) -> std::size_t {
+      return static_cast<std::size_t>(&n - notes.data());
+    };
+    // Set while the window that was just emitted must close before the NEXT note-class byte, because the
+    // chain of bends stops at it. Without it, two adjacent figures merge into one window.
+    bool closePending = false;
 
     for (const MergeItem& item : timeline) {
       // Advance the build's clock to the item's tick. In a well-formed track this is exact: the notes
@@ -820,18 +853,21 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         // A TIE still cannot open or close anything by itself: the tie class does not touch the flags, so a
         // tie carries whatever state is in force and this comparison is a no-op for it.
         {
-          // The sticky flag, cleared by a rest in the decoder -- see the block before the timeline walk for
-          // why the one-shot gate is NOT what decides the extent.
-          const bool wantSlur = note.slur || note.legato;
-          if (wantSlur != build.slurEmitted) {
-            if (wantSlur) {
-              build.pushRaw(0xCC, Category::Control, "SlurOn", {});
-              tally.bump("an FF6 $E4 slur / $E6 legato run is emitted as FF7 0xCC SlurOn (Rule S-1)");
-            } else {
-              build.pushRaw(0xCD, Category::Control, "SlurOff", {});
-            }
-            build.slurEmitted = wantSlur;
+          // `inside`/`link` are the FF6 figure, computed above: `$E4` bends the note it introduced into the
+          // next one, `$E6` holds its whole run, a rest ends both, and `closePending` ends a figure exactly
+          // where the chain of bends stops -- so `$E4 A B $E4 C D` emits two windows and not one.
+          const std::size_t idx = noteIndex(note);
+          const bool wantSlur = idx < inside.size() && inside[idx] != 0;
+          if (build.slurEmitted && (closePending || !wantSlur)) {
+            build.pushRaw(0xCD, Category::Control, "SlurOff", {});
+            build.slurEmitted = false;
           }
+          if (wantSlur && !build.slurEmitted) {
+            build.pushRaw(0xCC, Category::Control, "SlurOn", {});
+            tally.bump("an FF6 $E4 slur / $E6 legato run is emitted as FF7 0xCC SlurOn (Rule S-1)");
+            build.slurEmitted = true;
+          }
+          closePending = wantSlur && idx < link.size() && link[idx] == 0;
         }
 
         int key = note.key;
