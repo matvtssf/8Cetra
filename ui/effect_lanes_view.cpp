@@ -214,6 +214,25 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       return plotBottom - static_cast<int>(std::lround(f * plotH));
     };
 
+    // Guide labels drawn in the left column so they are NEVER obscured by the envelope pane or fill:
+    p.setFont(theme_.uiFont(-3, true));
+    p.setPen(theme_.textFaint);
+    const int leftGutterW = origin - metrics::kPad * 2;
+    if (isSwitch) {
+      p.drawText(QRect(metrics::kPad, yOn - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+                 QStringLiteral("ON"));
+      p.drawText(QRect(metrics::kPad, yOff - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+                 QStringLiteral("OFF"));
+    } else {
+      p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+                 QStringLiteral("127"));
+      p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
+                 Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("64"));
+      p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+                 QStringLiteral("0"));
+    }
+    p.setFont(theme_.uiFont(-1));
+
     p.save();
     p.setClipRect(band.adjusted(1, 1, -1, -1));
 
@@ -221,15 +240,6 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       // Reference line at the off position:
       p.setPen(theme_.rowLine);
       p.drawLine(band.left() + 1, yOff, band.right() - 1, yOff);
-
-      // On and Off guide labels:
-      p.setFont(theme_.uiFont(-3, true));
-      p.setPen(theme_.textFaint);
-      p.drawText(QRect(band.left() + metrics::kPad, yOn - 7, 36, 14), Qt::AlignLeft | Qt::AlignVCenter,
-                 QStringLiteral("ON"));
-      p.drawText(QRect(band.left() + metrics::kPad, yOff - 8, 36, 14), Qt::AlignLeft | Qt::AlignVCenter,
-                 QStringLiteral("OFF"));
-      p.setFont(theme_.uiFont(-1));
     } else {
       // A centre guide, so a pan lane's zero and a level lane's midpoint are readable without a grid.
       p.setPen(theme_.rowLine);

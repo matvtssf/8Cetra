@@ -11358,14 +11358,14 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track))) {
     if (entry.inUse) ++inserted;
   }
-  const int expected = 1 + static_cast<int>(inserted);
+  const int expected = 2 + static_cast<int>(inserted);
   char line[256];
   std::snprintf(line, sizeof(line), "effect rack: track=%d tabs=%d expected=%d mainTab='%s' mainLanes=%d",
                 track + 1, rack_->tabCount(), expected, rack_->tabText(0).toStdString().c_str(),
                 rack_->laneCount());
   out.push_back(line);
   out.push_back(std::string("effect rack: ") + (rack_->tabCount() == expected ? "PASS" : "FAIL") +
-                ": one tab per inserted effect beside Main");
+                ": one tab per inserted effect beside Main and Tempo");
   for (int i = 0; i < rack_->tabCount(); ++i) {
     const QString tab = rack_->tabText(i);
     const QString values = rack_->pageValues(i);

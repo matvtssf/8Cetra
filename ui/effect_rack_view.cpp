@@ -90,8 +90,23 @@ class LaneCanvas : public QWidget {
     update();
   }
 
-  [[nodiscard]] int laneCount() const { return static_cast<int>(lanes_.size()); }
+  [[nodiscard]] int laneCount() const {
+    if (page_ == 1) return tempo_.empty() ? 0 : 1;
+    return static_cast<int>(lanes_.size());
+  }
   [[nodiscard]] QString pageValues() const {
+    if (page_ == 1) {
+      if (tempo_.empty()) return QStringLiteral("no tempo events");
+      QStringList parts;
+      for (const auto& pt : tempo_) {
+        parts << QStringLiteral("%1:%2 BPM").arg(pt.first).arg(QString::number(pt.second, 'f', 1));
+        if (parts.size() >= 12) {
+          parts << QStringLiteral("...");
+          break;
+        }
+      }
+      return parts.join(QStringLiteral("   "));
+    }
     if (lanes_.empty()) {
       return QStringLiteral("no %1 lane on this track")
           .arg(QString::fromLatin1(akseq::edit::effectKindName(kind_)));
@@ -99,7 +114,7 @@ class LaneCanvas : public QWidget {
     return valuesText(lanes_.front());
   }
   [[nodiscard]] double lastPaintMs() const { return lastPaintMs_; }
-  [[nodiscard]] bool isEmptyPage() const { return lanes_.empty(); }
+  [[nodiscard]] bool isEmptyPage() const { return page_ == 1 ? tempo_.empty() : lanes_.empty(); }
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -112,6 +127,8 @@ class LaneCanvas : public QWidget {
   void paintLane(QPainter& p, const EffectLane& lane, const QRect& band);
   // The tempo map band at the bottom of the Main page, shared by every paint path that has a song.
   void paintTempoBand(QPainter& p);
+  // Dedicated full-height tempo page for the Tempo tab.
+  void paintFullTempoPage(QPainter& p, const QRect& band);
 
   int page_ = 0;
   const akseq::codec::akao::Sequence* seq_ = nullptr;
@@ -185,12 +202,16 @@ void LaneCanvas::rebuild() {
   if (track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) return;
 
   const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), nullptr);
+  if (page_ == 1) {
+    // TEMPO TAB: uses tempo_ and measureTicks_, which are already populated above.
+    return;
+  }
   if (page_ == 0) {
     // MAIN: every lane the track touches, in the model's own stable order.
     lanes_ = all;
     return;
   }
-  // A per-effect page. THE LANE IS LOOKED UP RATHER THAN ASSUMED: an effect the rack says is inserted may
+  // A per-effect page (page_ >= 2). THE LANE IS LOOKED UP RATHER THAN ASSUMED: an effect the rack says is inserted may
   // have no breakpoints at all (0xB4 arms vibrato and no 0xB5 depth ever follows), and inventing a flat
   // lane for it would be the dishonesty the model's header warns about. So the page is empty and says so.
   for (const auto& lane : all) {
@@ -286,7 +307,7 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
                Qt::AlignLeft | Qt::AlignBottom, pointCountLabel);
   }
 
-  const int plotTop = band.top() + kPlotPad + (page_ == 0 ? 0 : kHeaderHeight);
+  const int plotTop = band.top() + kPlotPad;
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
   const bool isSwitch = akseq::edit::isSwitchEffect(lane.kind);
@@ -298,6 +319,25 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     return plotBottom - static_cast<int>(std::lround(f * plotH));
   };
 
+  // Draw guide labels in the left column so they are NEVER obscured by the envelope pane or fill:
+  p.setFont(theme_.uiFont(-3, true));
+  p.setPen(theme_.textFaint);
+  const int leftGutterW = originX_ - metrics::kPad * 2;
+  if (isSwitch) {
+    p.drawText(QRect(metrics::kPad, yOn - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("ON"));
+    p.drawText(QRect(metrics::kPad, yOff - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("OFF"));
+  } else {
+    p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("127"));
+    p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
+               Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("64"));
+    p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("0"));
+  }
+  p.setFont(theme_.uiFont(-1));
+
   p.save();
   p.setClipRect(band.adjusted(1, 1, -1, -1));
 
@@ -305,15 +345,6 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     // Reference line at the off position:
     p.setPen(theme_.rowLine);
     p.drawLine(band.left() + 1, yOff, band.right() - 1, yOff);
-
-    // On and Off guide labels:
-    p.setFont(theme_.uiFont(-3, true));
-    p.setPen(theme_.textFaint);
-    p.drawText(QRect(band.left() + metrics::kPad, yOn - 7, 36, 14), Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("ON"));
-    p.drawText(QRect(band.left() + metrics::kPad, yOff - 8, 36, 14), Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("OFF"));
-    p.setFont(theme_.uiFont(-1));
   } else {
     // A centre guide, so a pan lane's zero and a level lane's midpoint are readable without a grid.
     p.setPen(theme_.rowLine);
@@ -554,6 +585,35 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
+
+  // PAGE 1: DEDICATED FULL-HEIGHT TEMPO TAB
+  if (page_ == 1) {
+    const int viewW = width();
+    const int bandW = std::max(1, viewW - originX_);
+
+    // Value header strip at the top:
+    p.setPen(theme_.textDim);
+    p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QString::fromStdString(akseq::loc::tr("rack.tempo")));
+    p.setPen(theme_.textPrimary);
+    p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
+               Qt::AlignLeft | Qt::AlignVCenter, pageValues());
+
+    // Full-height band spanning the vertical pane:
+    const int bandTop = kHeaderHeight;
+    const int bandH = std::max(60, height() - bandTop - kPlotPad);
+    const QRect band(originX_, bandTop, bandW, bandH);
+
+    paintFullTempoPage(p, band);
+
+    p.setPen(theme_.border);
+    p.drawLine(originX_ - 1, 0, originX_ - 1, height());
+
+    lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+    return;
+  }
+
   if (track_ < 0) {
     p.setPen(theme_.textFaint);
     p.drawText(rect(), Qt::AlignCenter,
@@ -593,15 +653,13 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
   // visible however many effects the track has. "Devote some vertical room for the tempo map" — the user's
   // own ask — is exactly this: the lanes' space ends where the band begins.
   const int tempoTop = page_ == 0 && !tempo_.empty() ? height() - kTempoHeight : height();
-  int y = 0;
+  int y = (page_ == 0) ? 0 : kHeaderHeight;
   for (const auto& lane : lanes_) {
-    // THE USER'S VERTICAL ZOOM scales the band. Clamped so a lane cannot be zoomed below the height at which
-    // its breakpoint dots and its value strip stop being readable — the same reason the other two panes clamp.
+    // On per-effect tabs (page_ != 0), the envelope band spans the entire vertical pane height:
     const int baseH = page_ == 0 ? kLaneHeight : kBigLaneHeight;
     const int bandH = page_ == 0
                           ? std::clamp(static_cast<int>(std::lround(baseH * verticalZoom_)), 18, 220)
-                          : std::min(static_cast<int>(std::lround(baseH * verticalZoom_)),
-                                     std::max(40, height() - kPlotPad * 2));
+                          : std::max(60, height() - kHeaderHeight - kPlotPad);
     const int bandW = std::max(1, viewW - originX_);
     const QRect band(originX_, y, bandW, bandH);
     if (page_ == 0 && y + bandH > tempoTop) break;  // the tempo band owns the bottom of the page
@@ -611,11 +669,11 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
     // on top of the seam.
     if (page_ != 0) {
       p.setPen(theme_.textDim);
-      p.drawText(QRect(metrics::kPad, y, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
+      p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
                  Qt::AlignLeft | Qt::AlignVCenter,
                  QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
       p.setPen(theme_.textPrimary);
-      p.drawText(QRect(originX_, y, bandW - metrics::kPad, kHeaderHeight),
+      p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
                  Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
     }
     paintLane(p, lane, band);
@@ -722,6 +780,113 @@ void LaneCanvas::paintTempoBand(QPainter& p) {
   }
 }
 
+void LaneCanvas::paintFullTempoPage(QPainter& p, const QRect& band) {
+  p.fillRect(band, theme_.windowBg);
+  p.setPen(theme_.border);
+  p.drawLine(band.left(), band.top(), band.right(), band.top());
+
+  // Vertical measure grid lines:
+  for (std::int32_t measureTick : measureTicks_) {
+    const int x = xForTick(measureTick);
+    if (x < band.left() + 1 || x > band.right()) continue;
+    p.setPen(theme_.gridLine);
+    p.drawLine(x, band.top() + 1, x, band.bottom());
+  }
+
+  const bool flat = tempoMax_ - tempoMin_ < 0.05;
+  const double span = flat ? 1.0 : (tempoMax_ - tempoMin_);
+  const int plotTop = band.top() + kPlotPad;
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
+
+  // BPM guide labels in the left column (outside the envelope pane):
+  p.setFont(theme_.uiFont(-3, true));
+  p.setPen(theme_.textFaint);
+  const int leftGutterW = originX_ - metrics::kPad * 2;
+  p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+             QStringLiteral("%1 BPM").arg(static_cast<int>(tempoMax_ + 0.5)));
+  if (!flat) {
+    p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
+               Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("%1 BPM").arg(static_cast<int>((tempoMin_ + tempoMax_) / 2.0 + 0.5)));
+  }
+  p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+             QStringLiteral("%1 BPM").arg(static_cast<int>(tempoMin_ + 0.5)));
+  p.setFont(theme_.uiFont(-1));
+
+  const auto yForBpm = [&](double bpm) {
+    if (flat) return (plotTop + plotBottom) / 2;
+    const double f = std::clamp((bpm - tempoMin_) / span, 0.0, 1.0);
+    return plotBottom - static_cast<int>(std::lround(f * plotH));
+  };
+
+  p.save();
+  p.setClipRect(band.adjusted(1, 1, -1, -1));
+
+  // Centre reference guide:
+  p.setPen(theme_.rowLine);
+  p.drawLine(band.left() + 1, (plotTop + plotBottom) / 2, band.right() - 1, (plotTop + plotBottom) / 2);
+
+  std::int32_t lastTick = 0;
+  if (seq_ != nullptr) {
+    for (const auto& trk : seq_->tracks) lastTick = std::max(lastTick, trk.endTick);
+  }
+
+  // Draw tempo step plot with bottom fill:
+  QPainterPath steps;
+  QPainterPath fillPath;
+  int prevX = -1;
+  int prevPy = -1;
+
+  for (const TempoPoint& point : tempo_) {
+    const int x = xForTick(point.first);
+    const int py = yForBpm(point.second);
+    if (prevX < 0) {
+      steps.moveTo(x, py);
+      fillPath.moveTo(x, plotBottom);
+      fillPath.lineTo(x, py);
+    } else {
+      steps.lineTo(x, prevPy);
+      fillPath.lineTo(x, prevPy);
+      if (py != prevPy) {
+        steps.lineTo(x, py);
+        fillPath.lineTo(x, py);
+      }
+    }
+    prevX = x;
+    prevPy = py;
+  }
+
+  const int endX = xForTick(lastTick);
+  if (prevX >= 0 && endX > prevX) {
+    steps.lineTo(endX, prevPy);
+    fillPath.lineTo(endX, prevPy);
+    fillPath.lineTo(endX, plotBottom);
+    fillPath.closeSubpath();
+  } else if (prevX >= 0) {
+    fillPath.lineTo(prevX, plotBottom);
+    fillPath.closeSubpath();
+  }
+
+  QColor fill = theme_.accent;
+  fill.setAlpha(46);
+  p.setPen(Qt::NoPen);
+  p.setBrush(fill);
+  p.drawPath(fillPath);
+
+  p.setPen(QPen(theme_.accentHover, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  p.setBrush(Qt::NoBrush);
+  p.drawPath(steps);
+
+  p.setPen(QPen(theme_.windowBg, 1.0));
+  p.setBrush(theme_.accent);
+  for (const TempoPoint& point : tempo_) {
+    p.drawEllipse(QPointF(xForTick(point.first), yForBpm(point.second)), 3.0, 3.0);
+  }
+
+  p.restore();
+}
+
 // -------------------------------------------------------------------------------------------------
 // RackTabBar — tabs with each effect's distinctive colour (Main + per-effect tabs).
 // -------------------------------------------------------------------------------------------------
@@ -778,8 +943,10 @@ class RackTabBar : public QTabBar {
       QColor col;
       if (i == 0) {
         col = theme_.accent;
-      } else if (i - 1 < static_cast<int>(kinds_.size())) {
-        col = theme_.effectColour(kinds_[i - 1], Theme::EffectSegmentType::Set);
+      } else if (i == 1) {
+        col = theme_.accentHover;
+      } else if (i - 2 < static_cast<int>(kinds_.size())) {
+        col = theme_.effectColour(kinds_[i - 2], Theme::EffectSegmentType::Set);
       } else {
         col = theme_.effectUnknown;
       }
@@ -963,11 +1130,20 @@ void EffectRackView::rebuildTabs() {
   stack_->addWidget(main);
   pages_.push_back(main);
 
-  // AND ONE TAB PER INSERTED EFFECT, beside Main, in the order the shell gave. The list comes from
-  // `effectRack().inUse` on the shell's side, so this view never guesses which effects are inserted.
+  // PAGE 1 IS "Tempo": dedicated full-height tempo envelope tab.
+  tabs_->addTab(QString::fromStdString(akseq::loc::tr("rack.tempo")));
+  auto* tempoPage = new LaneCanvas(1, stack_);
+  tempoPage->setTheme(theme_);
+  tempoPage->setModel(seq_, track_);
+  tempoPage->setVerticalZoom(verticalZoom_);
+  tempoPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
+  stack_->addWidget(tempoPage);
+  pages_.push_back(tempoPage);
+
+  // AND ONE TAB PER INSERTED EFFECT, beside Main and Tempo, in the order the shell gave.
   for (const EffectKind kind : kinds_) {
     tabs_->addTab(QString::fromLatin1(akseq::edit::effectKindName(kind)));
-    auto* page = new LaneCanvas(1, stack_);
+    auto* page = new LaneCanvas(2, stack_);
     page->setTheme(theme_);
     page->setKind(kind);
     page->setModel(seq_, track_);
