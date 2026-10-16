@@ -756,5 +756,78 @@ actually runs"):
     packaging (`--selftest-ui` exit 0 PASS, `--ui-strings` `64 of 64 resolved` in BOTH `en` and `ja`);
   * `dist\8Cetra-939c506-win64.zip`, 24 files, 15.2 MB, SHA256 `977CC889C4D2D2D30B83BC81BDD7AED0D8553862B32D69214FAB61D2CBCE22FC`.
 
+### 8.9 THE SLUR RULE, settled by the user's own reference MIDI
+
+The report that reopened this: *"our slur is just never stopping"*, and then the specification, in the user's
+words and in a file they made for it:
+
+> "In Channel 1, the flute is slurring in FF6's Awakening song. ... Slur on. F4 to F#4. Slur off. E4. Slur on
+> A3 to G3. Slur off (before G3 ends ... doesn't slur to next note) ... FF6's slurs should be treated exactly
+> the same as FF7's." — and `awakening_flute_whatitssupposedtobe.mid` (28 notes, root of the tree), with:
+> *"you don't need to put gaps in, I just put slight gaps in because it ensures no other note overlaps; the
+> driver by default will put the gaps in automatically when legato mode is not enabled."*
+
+**Read the MIDI: the overlaps are the slurs.** `scratch/lead/read_user_midi.py` prints it note by note: F4 at
+tick 0 then F#4 at 120 **overlapping by 107 ticks** (a slur), E4 at 2400 with a gap (an attack), B3 at 2880
+attacking and G3 at 3360 slurred into it, and so on: **15 attacks and 13 retunes over chains of 2-3 notes**,
+and the attack ticks are exactly the `$E4` sites our decoder finds (0, 144, 192, 240, 312, 384, 408, 432, 576,
+624, 672).
+
+**SO AN FF6 FIGURE IS TWO FF7 OPCODES, NOT ONE**, and that is why every single-opcode attempt failed:
+
+| what the source does | what FF7 has for it |
+|---|---|
+| an `$E4`'s own note **attacks** but is not released, so its span still reaches the next note | `0xD0 LegatoOn` — "do not cut the note", the attack is kept; `akao_seq.cpp` already skips the two-tick cut for it |
+| the notes after it are **retuned** into the voice that is still sounding | `0xCC`/`0xCD` — `player.cpp`: `slurOfTrack[t] && prevNoteEndOfTrack[t] >= e.tick` |
+
+Emitting only `0xCC` cannot express both: a note inside a slur window that follows a sounding note is retuned,
+so an armed note placed inside one loses its attack. The sticky-flag rule therefore slurred whole lines ("never
+stopping"); a fixed two-note window re-attacked the notes between `$E4`s; and holding the armed note inside the
+window while cutting it by two ticks stopped the bend it was supposed to make.
+
+**CORRECTION TO `7dc9fbe`, whose commit message and code comment claimed "FF7's own `0xCC` is a two-note
+figure".** That is false. Measured over the 90 `FF7PSF/*.minipsf` fixtures by `scratch/lead/ff7_slur_shape.py`
+(`psfinfo --disasm`, cached): **1,575 windows, mean 6.46 notes, median 3, longest 545** — that longest is
+`417 World Crisis` track 4, SlurOn at tick 24864 to SlurOff at 31776, a 6,912-tick span. FF7's rule is "SlurOff
+lands where the composer ends the phrase", so no fixed window size can be "exactly like FF7"; what can be
+reproduced is the *effect*, which is what the emitter now computes.
+
+**THE ARTICULATION, note by note, from the Player's own cue trace** (`scratch/lead/slur_articulation.cpp` —
+it prints the source's flags, the converter's window and the Player's attack/retune decision per note):
+
+| song, track | notes | attacks | retunes | vs the reference |
+|---|---|---|---|---|
+| Awakening flute (song 1 track 0) | 28 shown | 15 | 13 | **23 of 28 notes match the MIDI exactly**, including F4 sounds / F#4 bends first |
+| Awakening strings (song 1 track 2) | 40 in 30 s | 7 | 33 | see the disagreement below |
+| 119 The Serpent Trench (song 65 track 1) | 204 in 40 s | 51 | 153 | every `$E4` attacks, the notes between retune |
+
+**THE TWO SOUND ORACLES, before and after**, which is what the change had to move:
+
+| oracle | before | after |
+|---|---|---|
+| **our Player's cue trace** (`ff6_slur_player_cues.cpp`) — 119 track 1, 40 s | **204 NoteOn, 203 marked slur** (the sticky rule: one attack per 384-note run) | **204 NoteOn, 153 marked slur** — the attacks the reference MIDI asks for |
+| the same, Awakening flute | all one run | 13 retunes of 37 cues, first slurred key **66** (F#4) so F4 sounds |
+| **the reference driver on the exported PSF** (`psf_keyon_per_note.py`, A/B with the slur removed) | Awakening: **146 KEYON** | **126 KEYON** with the slur — 20 attacks the real FF7 driver now suppresses, and 60 more key-offs |
+
+**ONE DISAGREEMENT IS OPEN, AND IT IS THE STRINGS.** Awakening's string line (track 2) still retunes 33 of its
+40 notes, because the source's `$E4` flag stays set across it and its notes abut. The user says those notes
+are *"over slurring when they're not supposed to"*, and the one live measurement agrees with the user: a
+headless Mesen watch of `FF6SNES/103 Awakening.spc` (`scratch/lead/ff6_live_slur_rekey.py`) never saw the flag
+bytes become non-zero — 0 of 2000 sampled frames, and 0 of 1500 in a second run — while the same probe on
+`119 The Serpent Trench.spc` saw the flag set for 1,552 of 2,500 frames. **The sound should follow the watch,
+not our decoder, for that track.** The candidate mechanism is in the `$E4` handler itself — `$15B4 mov a $8f`
+reads `dp[$8F]`, the active-voice mask, and `tset1 !$005b` ORs *that* into the flag, so an `$E4` flags only the
+voices sounding at that moment, while our decoder applies the flag to the whole track. Settling it needs a
+watch that correlates `dp[$8F]` with the flag bytes at the `$E4` instruction for both songs; that is the next
+experiment, and it is named rather than assumed.
+
+**The two implementation landmines a reviewer named, both fixed:** the window membership is now keyed by each
+note's own ROM address (`std::map<std::uint32_t, char>`) instead of `&n - source.notes.data()` pointer
+arithmetic, which would have indexed the wrong note if the emitter's list were ever filtered or copied; and
+the `closePending` bookkeeping is gone, because the state is now closed by the *next event's own flags* — a
+rest carries them cleared (the decoder clears both BEFORE stamping the rest), so `0xCD`/`0xD1` land before the
+rest rather than after it, and a tie carries the state unchanged, which is what its class does in the driver.
+
+
 
 

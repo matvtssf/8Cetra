@@ -64,6 +64,9 @@ struct Build {
   // every note. Rule S-1: FF6's slur (`$E4`) and legato (`$E6`) are a KEY-ON SUPPRESSION, which is exactly
   // what `0xCC` means in the target, so the run becomes state and not a note length.
   bool slurEmitted = false;
+  // `0xD0 LegatoOn` in force for this track: the FF6 flag's HOLD, which keeps a note uncut without removing
+  // its attack. Distinct from `slurEmitted` because FF7 separates the two and the reference MIDI needs both.
+  bool legatoEmitted = false;
 
   void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
                std::initializer_list<std::uint8_t> raw) {
@@ -720,55 +723,52 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         hasLoop ? static_cast<std::uint32_t>(std::max(0, source.loopTick)) : 0;
     bool loopMarked = false;
 
-    // ---- WHICH NOTE-CLASS BYTES GO INSIDE A `0xCC`..`0xCD` WINDOW -------------------------------------
+    // ---- HOW AN FF6 FIGURE IS SPELLED IN FF7 ----------------------------------------------------------
     //
-    // THE FIGURE IS TWO NOTES, WHICH IS WHAT FF7'S OWN `0xCC` DOES. Measured in
-    // `FF7PSF/120 Still More Fighting.minipsf`: `CC` at tick 240, a note at 240, a note at 256, `CD` at 272
-    // and an ordinary note at 272 -- so FF7's window holds the note that ATTACKS and the note bent into it,
-    // and SlurOff lands at the second note's end, before the next note. The user's description of FF6's
-    // Awakening flute is the same figure: "Slur on. F4 to F#4. Slur off. E4. Slur on A3 to G3. Slur off
-    // (before G3 ends and the end of G3 ends and doesn't slur to next note)".
+    // FF7 HAS TWO DIFFERENT OPCODES FOR THE TWO HALVES OF WHAT FF6'S FLAG DOES, and the user's reference
+    // MIDI (`awakening_flute_whatitssupposedtobe.mid`, 28 notes) is the measurement that says so:
     //
-    // SO `$E4` WINDOWS EXACTLY [the note written after it, the note after that]. The first SOUNDS; the second
-    // is retuned into it (inside a window every event keeps its full written span, so the first note reaches
-    // the second, which is the `prevNoteEndOfTrack >= e.tick` the Player and `edit::slur_spans` both require).
-    // The old rule used the STICKY `slur` flag, which a rest alone clears -- so one `$E4` ran to the end of
-    // the track or the next rest. That is the "our slur is just never stopping" report, and why Awakening's
-    // strings (six `$E4`s across 55 notes) came out as a single 3840-tick window.
+    //   * the note an `$E4` arms ATTACKS but is not released, so its span still reaches the next note. That is
+    //     `0xD0 LegatoOn` -- "do not cut the note", the envelope still restarts. (`akao_seq.cpp` already
+    //     honours it for the span: the two-tick cut applies only `if (!slur && !legato)`.)
+    //   * the notes after it are RETUNED into the voice that is still sounding. That is `0xCC`/`0xCD`, and
+    //     `player.cpp` decides it with `slurOfTrack[t] && prevNoteEndOfTrack[t] >= e.tick`.
     //
-    // `$E6 LegatoOn` is NOT a gate and NOT a figure: it suppresses every note while it is set, so its window
-    // keeps its whole run until the rest that clears the flag. A TIE never opens or closes anything (the tie
-    // class does not touch the flags): it belongs to the window of the byte before it, and it can itself be
-    // the note a following armed note bends out of.
+    // Emitting only `0xCC` cannot say both: a note inside a slur window that follows a sounding note is
+    // RETUNED, so an armed note placed inside one loses its attack -- which is why every earlier attempt
+    // either attacked too much (fixed two-note windows) or slurred the whole line (sticky flag).
+    //
+    // The reference MIDI's articulation: attacks at ticks 0, 120, 144, 192, 240, 312, 384, 408, 432, 456,
+    // 552, 576, 624, 672, 768 and retunes at 6, 168, 216, 264, 288, 360, 396, 420, 444, 582, 600, 648, 744 --
+    // 15 attacks and 13 retunes over chains of 2-3 notes. The retunes are exactly the notes whose
+    // predecessor's written end reaches their tick while the flag is set, and the attacks are the armed notes
+    // plus every note whose predecessor has ended.
     const std::vector<Ff6Note>& notes = source.notes;
     const auto isRestByte = [](const Ff6Note& n) {
       return (n.cls == Ff6NoteClass::Index13) == kFf6Index12IsTie;
     };
-    // A WINDOW IS A CHAIN OF BENDS, so the figure ends where the chain does. `link[i]` says note i bends
-    // into note i+1: an `$E4` figure links the note it introduced to the next one, and legato links every
-    // note of its run to the following one until the rest that clears the flag. A window is then a maximal
-    // run of links, it opens on the first linked note and closes where a link is missing -- which is what
-    // keeps `$E4 A B $E4 C D` as TWO figures, [A,B] and [C,D], instead of the one merged window that made
-    // the slur "just never stop".
-    std::vector<char> link(notes.size(), 0);
-    for (std::size_t i = 0; i + 1 < notes.size(); ++i) {
-      const Ff6Note& n = notes[i];
-      if (isRestByte(n) || isRestByte(notes[i + 1])) continue;
-      const bool slurBend = n.slurArmed;
-      const bool legatoHold = n.legato && notes[i + 1].legato;
-      if (slurBend || legatoHold) link[i] = 1;
-    }
-    std::vector<char> inside(notes.size(), 0);
+    // `retune[i]`: this note retunes a voice that is still sounding instead of attacking it.
+    std::vector<char> retune(notes.size(), 0);
     for (std::size_t i = 0; i < notes.size(); ++i) {
-      if (isRestByte(notes[i])) continue;  // a rest is where the flags are cleared, so it is never inside
-      if (link[i] || (i > 0 && link[i - 1])) inside[i] = 1;
+      const Ff6Note& n = notes[i];
+      if (n.cls != Ff6NoteClass::Note) continue;
+      if (!(n.slur || n.legato)) continue;   // the flag is what makes a hold legal at all
+      if (n.slurArmed) continue;             // an `$E4` starts a figure: its own note ATTACKS
+      if (i == 0) continue;
+      const Ff6Note& prev = notes[i - 1];
+      if (isRestByte(prev)) continue;
+      if (prev.tick + prev.duration < n.tick) continue;  // the previous note has ended: fresh attack
+      retune[i] = 1;
     }
-    const auto noteIndex = [&notes](const Ff6Note& n) -> std::size_t {
-      return static_cast<std::size_t>(&n - notes.data());
-    };
-    // Set while the window that was just emitted must close before the NEXT note-class byte, because the
-    // chain of bends stops at it. Without it, two adjacent figures merge into one window.
-    bool closePending = false;
+    // KEYED BY THE NOTE'S OWN ROM ADDRESS, not by pointer arithmetic into `source.notes`. The reviewer named
+    // the hazard and it is real: `&n - notes.data()` is only right if the timeline holds pointers into exactly
+    // this vector in this order, and a filtered or copied note list would silently index the wrong note -- a
+    // slur figure drawn and sounded at the wrong place, with no error anywhere. Every note-class byte has its
+    // own address, so the map cannot collide.
+    std::map<std::uint32_t, char> retuneByAddress;
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+      if (retune[i]) retuneByAddress[notes[i].address] = 1;
+    }
 
     for (const MergeItem& item : timeline) {
       // Advance the build's clock to the item's tick. In a well-formed track this is exact: the notes
@@ -853,21 +853,26 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         // A TIE still cannot open or close anything by itself: the tie class does not touch the flags, so a
         // tie carries whatever state is in force and this comparison is a no-op for it.
         {
-          // `inside`/`link` are the FF6 figure, computed above: `$E4` bends the note it introduced into the
-          // next one, `$E6` holds its whole run, a rest ends both, and `closePending` ends a figure exactly
-          // where the chain of bends stops -- so `$E4 A B $E4 C D` emits two windows and not one.
-          const std::size_t idx = noteIndex(note);
-          const bool wantSlur = idx < inside.size() && inside[idx] != 0;
-          if (build.slurEmitted && (closePending || !wantSlur)) {
-            build.pushRaw(0xCD, Category::Control, "SlurOff", {});
-            build.slurEmitted = false;
+          // THE STRETCH IS FF7's LEGATO; THE RETUNE RUNS INSIDE IT ARE FF7's SLUR. See the block above the
+          // timeline walk for why one opcode cannot say both: an armed note must ATTACK (so it cannot be
+          // inside `0xCC`) while its span still has to reach the next note (so it cannot be cut either).
+          const auto it = retuneByAddress.find(note.address);
+          const bool wantRetune = it != retuneByAddress.end() && it->second != 0;
+          const bool flagOn = note.slur || note.legato;
+          if (flagOn != build.legatoEmitted) {
+            build.pushRaw(flagOn ? 0xD0 : 0xD1, Category::Control, flagOn ? "LegatoOn" : "LegatoOff", {});
+            build.legatoEmitted = flagOn;
+            if (flagOn) {
+              tally.bump("an FF6 slur/legato stretch is emitted as FF7 0xD0 LegatoOn (uncut, attacks kept)");
+            }
           }
-          if (wantSlur && !build.slurEmitted) {
-            build.pushRaw(0xCC, Category::Control, "SlurOn", {});
-            tally.bump("an FF6 $E4 slur / $E6 legato run is emitted as FF7 0xCC SlurOn (Rule S-1)");
-            build.slurEmitted = true;
+          if (wantRetune != build.slurEmitted) {
+            build.pushRaw(wantRetune ? 0xCC : 0xCD, Category::Control, wantRetune ? "SlurOn" : "SlurOff", {});
+            build.slurEmitted = wantRetune;
+            if (wantRetune) {
+              tally.bump("an FF6 retune run is emitted as FF7 0xCC SlurOn (Rule S-1)");
+            }
           }
-          closePending = wantSlur && idx < link.size() && link[idx] == 0;
         }
 
         int key = note.key;
@@ -880,7 +885,11 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
             key += it->second;
           }
         }
-        emitNoteLike(build, note.duration, kind, key, build.slurEmitted, tally);
+        // THE SPAN IS UNCUT UNDER EITHER STATE, and `0xD0` is the half that carries the hold for a note that
+        // still ATTACKS. Passing only `slurEmitted` here cut the armed note by two ticks, which then stopped
+        // the note it was supposed to hold from bending into the next one -- the reference MIDI's F4 is held
+        // (dur 6 of d 6), not cut to 4.
+        emitNoteLike(build, note.duration, kind, key, build.slurEmitted || build.legatoEmitted, tally);
         continue;
       }
 
@@ -1393,6 +1402,11 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
       build.pushRaw(0xCD, Category::Control, "SlurOff", {});
       build.slurEmitted = false;
       tally.bump("a slur still in force at the end of a track is closed with 0xCD SlurOff");
+    }
+    if (build.legatoEmitted) {
+      build.pushRaw(0xD1, Category::Control, "LegatoOff", {});
+      build.legatoEmitted = false;
+      tally.bump("a hold still in force at the end of a track is closed with 0xD1 LegatoOff");
     }
 
     // A track that never issued an octave still needs one before its first note, and a track with no

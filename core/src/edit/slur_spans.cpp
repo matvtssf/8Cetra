@@ -27,6 +27,12 @@ std::vector<SlurSpan> slurSpans(const Sequence& sequence) {
       }
       if (e.opcode == 0xCD) {
         slur = false;
+        // THE FIRST NOTE OF A WINDOW NEVER BENDS FROM BEFORE IT, so nothing may still be "sounding" when the
+        // next window opens. Without this the walk could pair a note from a PREVIOUS figure with a note in
+        // the next one whenever a tie had extended the earlier note's end: MEASURED on Awakening's flute,
+        // whose eleven `$E4` figures are eleven `0xCC` pairs, this reported SEVENTEEN spans -- six arcs
+        // joining one figure to the next, which is a slur the sequence does not have.
+        haveSounding = false;
         continue;
       }
       // A tie extends the note before it rather than starting one, so it moves the end of what is
