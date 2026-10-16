@@ -485,16 +485,20 @@ int main() {
         }
       }
     }
-    Check(dd == 321 && df == 4 && e0 == 444 && de == 0,
+    Check(dd == 320 && df == 4 && e0 == 442 && de == 0,
           "the corpus carries FF6's explicit ADSR commands in the measured counts ($DD " +
               std::to_string(dd) + ", $DE " + std::to_string(de) + ", $DF " + std::to_string(df) +
               ", $E0 " + std::to_string(e0) + "); a change here means the corpus moved");
-    // WHY THESE FOUR NUMBERS MOVED (304/$DD and 431/$E0 -> 321 and 444) AND WHY THAT IS EXPECTED. They
-    // count EXECUTIONS: the decoder walks a counted loop `$E2 n` through n+1 passes now instead of n
-    // (akao_snes_v4.cpp, measured against the user's VGMTrans MIDI of Gau's theme), and a command inside
-    // such a body is walked once per pass. 17 more `$DD` and 13 more `$E0` are the commands in those
-    // bodies, one pass each. The tripwire keeps its value: a change here still means the corpus moved,
-    // and the way to re-derive it is to run the census in this test's own first half.
+    // WHY THESE FOUR NUMBERS MOVED A SECOND TIME (321/$DD and 444/$E0 -> 320 and 442) AND WHY THAT IS
+    // EXPECTED. They count EXECUTIONS, so any change to the WALK moves them, and this round fixed the walk:
+    // `$F5 LoopBreak` used to jump on its `count`-th VISIT TO THE SITE, so it abandoned the enclosing loop
+    // on the first pass of every traversal and the decoder then explored a path the cartridge never takes.
+    // On `3.15 - Ending theme #2 fixed for TSSF` (index 76) that path ran to tick 37056 and ended on an END
+    // opcode, where the user's own VGMTrans MIDI of the same song ends at 20154; corrected, song 76 no
+    // longer counts its 4 stray `$DD` and 4 stray `$E0`, while the songs whose loops are now walked to
+    // their real end gain (song 57's `$DD` 18 -> 21, song 15's `$E0` 2 -> 4) for a net -1 and -2. The
+    // tripwire keeps its value: run the census in this test's own first half to re-derive the numbers.
+    // `tests/ff6_loop_break.cpp` pins the same fix note for note against the user's reference extraction.
     // THE ANCHORED ASSERTIONS. The commands and the program changes are the ONLY sources of these four
     // events, so the count must equal (source sites) + (program changes whose slot carries an envelope).
     // All four were 0 before the commands were converted at all.

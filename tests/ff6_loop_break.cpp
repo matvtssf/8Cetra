@@ -1,0 +1,162 @@
+// FF6'S `$F5 LoopBreak` IS TAKEN ON ITS LOOP'S `count`-TH PASS, SO THE WHOLE SONG DECODES.
+//
+// The user: "there are sequences completely missing compared to what is being imported ... It's because
+// you're repeating the entire imported song twice which is not what we should be doing."
+//
+// MEASURED. `105 Battle Theme` (`kFf6RomSongs[33]`) track 0 is `$E2 01` at ROM 0x08FE96 -- a loop of TWO
+// passes -- and the `$F5 02` at 0x08FEFD is the jump to the volta that asks to leave it on the SECOND
+// pass. The handler used to count visits to the SITE and jump while `visits <= count`, so it left the
+// loop on the first pass of every traversal and reached the track's `$F6` at tick 4512 instead of 7584:
+// the 1536 ticks of music between that break and the `$E3` were never decoded, each looping channel came
+// out at 59% of the notes in the user's own VGMTrans extraction of the song, and the player then filled
+// the timeline by repeating that short pass -- which is the duplication the user heard.
+//
+// VGMTrans' rule is in its own source (AkaoSnesSeq.cpp): `EVENT_LOOP_BREAK` branches when
+// `count == loopIncCount[innermost open loop]`, V4 sets that counter to 1 at `EVENT_LOOP_START` and
+// increments it at `EVENT_LOOP_END`. `akao_snes_v4.cpp` now does the same.
+//
+// THE NUMBERS BELOW ARE THE USER'S REFERENCE FILES, counted with the Event model (Category::Note and
+// key >= 0): `i:\music work\spc\ff6\Battle Theme.mid` (VGMTrans' extraction of song 33) and
+// `i:\music work\spc\ff6\Ending Theme (part 2).mid` (song 76). Both match our converted stream NOTE FOR
+// NOTE at the same tick and pitch -- zero missing, zero extra -- and this file fails on the old walk,
+// which gave 138/102/130/139/138/150/137/20 for song 33 and 1270 notes on song 76's track 0, ending at
+// tick 37056 where the reference ends at 20154.
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/akao_snes_v4_convert.h"
+#include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/play/timeline_expand.h"
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& what) {
+  std::printf("  %s %s\n", ok ? "pass" : "FAIL", what.c_str());
+  if (!ok) ++g_failures;
+}
+
+bool isNote(const akseq::codec::akao::Event& e) {
+  return e.category == akseq::codec::akao::Category::Note && e.key >= 0;
+}
+
+// The per-track note counts of ONE converted song, in channel order, plus the last tick any event of the
+// song carries -- which is where the track's own `$F6`/`$E3` structure puts the end of the traversal.
+struct Census {
+  std::vector<std::size_t> notes;
+  std::int32_t lastEventTick = 0;
+  std::size_t total = 0;
+};
+
+Census censusOf(const akseq::codec::akao::Sequence& seq) {
+  Census c;
+  c.notes.assign(seq.tracks.size(), 0);
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    for (const auto& e : seq.tracks[t].events) {
+      if (isNote(e)) ++c.notes[t];
+      if (e.tick > c.lastEventTick) c.lastEventTick = e.tick;
+    }
+    c.total += c.notes[t];
+  }
+  return c;
+}
+
+std::string join(const std::vector<std::size_t>& v) {
+  std::string out;
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    out += (i == 0 ? "" : "/") + std::to_string(v[i]);
+  }
+  return out;
+}
+
+void checkSong(const std::string& what, const std::vector<std::size_t>& expected,
+               std::int32_t expectedLast, const akseq::codec::akao::Sequence& seq) {
+  const Census c = censusOf(seq);
+  const std::vector<std::size_t> want(expected.begin(), expected.end());
+  check(c.notes == want, what + " carries the reference's notes per channel (got " + join(c.notes) +
+                             ", expected " + join(want) + ")");
+  const std::size_t wantTotal = [&] {
+    std::size_t n = 0;
+    for (const std::size_t v : expected) n += v;
+    return n;
+  }();
+  check(c.total == wantTotal, what + " carries the reference's note total (" + std::to_string(c.total) +
+                                  " vs " + std::to_string(wantTotal) + ")");
+  check(c.lastEventTick == expectedLast,
+        what + " ends at the tick the reference ends at (" + std::to_string(c.lastEventTick) + " vs " +
+            std::to_string(expectedLast) + "); the pre-fix walk stopped at 4512 on song 33 and 37056 on "
+            "song 76");
+}
+
+}  // namespace
+
+int main() {
+  std::printf("ff6_loop_break: `$F5 LoopBreak` leaves its loop on the loop's `count`-th pass\n");
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+  const char* env = std::getenv("AKSEQ_FF6_ROM");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+  const std::string path = env != nullptr ? env : "FF6SNES/Final Fantasy VI (Japan).sfc";
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    std::printf("SKIP: no ROM at %s\n", path.c_str());
+    return 3;
+  }
+  const std::vector<std::uint8_t> rom((std::istreambuf_iterator<char>(in)), {});
+
+  // ---- THE SONG THE USER REPORTED ------------------------------------------------------------------
+  const auto battle = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 33);
+  check(battle.ok(), "105 Battle Theme converts");
+  if (battle.ok()) {
+    checkSong("105 Battle Theme", {239, 191, 226, 239, 239, 266, 249, 20}, 7584, battle.value);
+
+    // AND NOTHING IS PADDED AFTERWARDS. The converted pass is already the music's length, so the
+    // timeline builder must not repeat it: an expanded count larger than the raw one IS the user's
+    // "repeating the entire imported song twice".
+    const auto timeline = akseq::play::buildExpandedTimeline(battle.value);
+    const Census raw = censusOf(battle.value);
+    check(timeline.musicLastTick == 7584,
+          "the music's own length is 7584 ticks (got " + std::to_string(timeline.musicLastTick) + ")");
+    std::vector<std::size_t> expanded;
+    for (const auto& t : timeline.tracks) {
+      std::size_t n = 0;
+      for (const auto& e : t.events) {
+        if (isNote(e)) ++n;
+      }
+      expanded.push_back(n);
+    }
+    check(expanded == raw.notes,
+          "the expanded timeline does not repeat any channel (got " + join(expanded) + ", raw " +
+              join(raw.notes) + ")");
+    check(timeline.lastTick == 7584,
+          "and it is the same length as the conversion (got " + std::to_string(timeline.lastTick) + ")");
+  }
+
+  // ---- AND THE SONG THE OLD RULE GOT BADLY WRONG ---------------------------------------------------
+  //
+  // `3.15 - Ending theme #2 fixed for TSSF` has TWO `$F5` sites inside an `$E2 02` loop on most tracks
+  // (`$F5 03` and `$F5 02`). The old site-visit rule took the first one on the first pass, so the walk
+  // went somewhere the cartridge never goes: track 0 ran to tick 37056 and ended on an END opcode with
+  // 1270 notes, against the reference's 377 notes ending at 19776.
+  const auto ending = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 76);
+  check(ending.ok(), "3.15 - Ending theme #2 fixed for TSSF converts");
+  if (ending.ok()) {
+    checkSong("3.15 - Ending theme #2 fixed for TSSF", {377, 294, 311, 409, 360, 1007, 90, 236}, 20160,
+              ending.value);
+  }
+
+  if (g_failures == 0) std::printf("ff6_loop_break: PASS\n");
+  else std::printf("ff6_loop_break: %d FAILURE(S)\n", g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

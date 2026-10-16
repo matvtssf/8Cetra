@@ -290,12 +290,15 @@ struct TrackState {
     // one cell cannot mean both "the operand was 0" and "the count has run out".
     int remaining = 0;
     bool infinite = false;
+    // WHICH PASS OF THE LOOP IS CURRENTLY RUNNING, 1-based, and the number `$F5 LoopBreak` compares its
+    // operand against. V4's driver and VGMTrans both keep it: `AkaoSnesSeq::ReadEvent` initialises
+    // `loopIncCount` to 1 when the `$E2` is read (its V4 branch) and increments it at every `$E3`, and
+    // `EVENT_LOOP_BREAK` branches when `count == loopIncCount[innermost]`. See the `$F5` handler for the
+    // measured defect the per-SITE counter it replaces produced.
+    int pass = 1;
   };
   std::array<LoopFrame, kFf6LoopLevelMax> loops{};
   int loopLevel = 0;
-  // `$F5 LoopBreak count, dest`: jump to `dest` when the loop has already run `count` times. The driver
-  // keeps that count in its own cell, so it is modelled here rather than recomputed.
-  std::map<std::uint32_t, int> breakCounts;
   // Where the track has been, so a loop is DETECTED rather than run forever, AND THE TICK IT WAS THERE
   // AT. The census's `goto loop` is exactly "a `$F6` returned to a destination this track already
   // executed", so the same rule is used.
@@ -736,6 +739,9 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             // only be made to terminate by taking one pass fewer than the cartridge does.
             frame.remaining = raw[0];
             frame.infinite = raw[0] == 0;
+            // V4 starts the incrementing counter at 1 when the loop is entered, so the LoopBreak inside
+            // the FIRST pass sees 1 (VGMTrans treats V1/V2/V3 differently; this decoder is FF6 only).
+            frame.pass = 1;
             state.loops[static_cast<std::size_t>(state.loopLevel)] = frame;
             ++state.loopLevel;
           } else {
@@ -761,6 +767,10 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             done = true;
             break;
           }
+          // THE `$E3` IS WHERE THE PASS COUNTER MOVES, and it has to move BEFORE the jump back: a
+          // `$F5 LoopBreak` sitting between the `$E2` and this `$E3` is evaluated during the pass that is
+          // ending here, and the next pass runs with the incremented number.
+          ++frame.pass;
           // `$E2 n` PLAYS THE BODY n+1 TIMES, AND WE PLAYED IT n. MEASURED, three ways, on Gau's theme
           // (the user's VGMTrans MIDI and the cartridge's own bytes; scratch/ff6/tremolo.py,
           // sections.py, gau_stream.cpp):
@@ -843,9 +853,38 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         case 0xF4: break;                                              // MasterVolume
         case 0xF5: {                                                   // LoopBreak count, u16 dest
           const std::uint32_t destination = relo(1, 2);
-          int& seen = state.breakCounts[pc];
-          ++seen;
-          if (seen <= raw[0]) {
+          // ---- THE BREAK IS TAKEN ON THE LOOP'S `count`-TH PASS, NOT ON THE SITE'S `count`-TH VISIT ----
+          //
+          // MEASURED DEFECT, and the user's report: "there are sequences completely missing compared to
+          // what is being imported ... It's because you're repeating the entire imported song twice."
+          //
+          // `105 Battle Theme` track 0 (ROM 0x08FE96) is `$E2 01` -- two passes of the loop -- and the
+          // `$F5 02` at 0x08FEFD asks to leave that loop on its SECOND pass, landing on the volta at
+          // 0x08FF21. This handler used to count VISITS TO THE SITE and jump while `visits <= count`, so
+          // it jumped on the FIRST pass, every traversal. The walk then played the volta immediately,
+          // reached the track's `$F6` at tick 4512 instead of 7584, and stopped there -- so the 1536 ticks
+          // of music between the break and the `$E3` (the phrase VGMTrans' MIDI plays at ticks
+          // 2016..3552) were never decoded at all, and the `$E3` that would have run the loop's second
+          // pass was never reached. Every one of the seven looping channels came out at 59% of the
+          // reference's notes, and the player then filled the timeline by repeating that short pass --
+          // which is the "repeating the entire imported song twice" the user saw.
+          //
+          // VGMTrans' rule, from its own source (AkaoSnesSeq.cpp: `EVENT_LOOP_BREAK` branches when
+          // `count == loopIncCount[prevLoopLevel]`; V4 sets `loopIncCount` to 1 at `EVENT_LOOP_START` and
+          // increments it at `EVENT_LOOP_END`): the operand is compared against the PASS NUMBER of the
+          // INNERMOST OPEN LOOP. So with `$E2 01` (two passes) the break fires on pass 2 only.
+          //
+          // AND THE LAST PASS ENDS THE LOOP: VGMTrans pops the level when `loopDecCount - 1 == 0`, i.e.
+          // when no passes remain after this one, and otherwise leaves the level open while control goes
+          // to the volta (the sequence's own `$E3` is then never reached on that traversal).
+          bool taken = false;
+          if (state.loopLevel > 0) {
+            const TrackState::LoopFrame& frame =
+                state.loops[static_cast<std::size_t>(state.loopLevel - 1)];
+            taken = raw[0] == frame.pass;
+            if (taken && frame.remaining == 0) --state.loopLevel;
+          }
+          if (taken) {
             if (destination >= regionStart && destination < regionEnd) {
               pc = destination;
               continue;

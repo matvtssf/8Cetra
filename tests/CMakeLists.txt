@@ -295,6 +295,17 @@ target_compile_options(ff6_channel_pointers PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /pe
 add_test(NAME ff6_channel_pointers COMMAND ff6_channel_pointers WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(ff6_channel_pointers PROPERTIES SKIP_RETURN_CODE 3)
 
+# `$F5 LoopBreak` LEAVES ITS LOOP ON THE LOOP'S `count`-TH PASS. The old rule counted visits to the SITE,
+# so it took the break on the first pass, skipped the music between the break and the `$E3`, and reached the
+# track's `$F6` early -- which is the user's "sequences completely missing" and the shortening that the
+# player then papered over by repeating the pass. The assertions are VGMTrans' own extraction of two songs,
+# note for note, so this fails on the old walk.
+add_executable(ff6_loop_break ff6_loop_break.cpp)
+target_link_libraries(ff6_loop_break PRIVATE akseq_core)
+target_compile_options(ff6_loop_break PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff6_loop_break COMMAND ff6_loop_break WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff6_loop_break PROPERTIES SKIP_RETURN_CODE 3)
+
 # BUG #1 (b): the corpus's loop structure -- every LoopStart closed, and a track whose own cycle is shorter
 # than the song's repeating with 0xC9 LoopUntil.
 add_executable(ff6_loop_structure ff6_loop_structure.cpp)
