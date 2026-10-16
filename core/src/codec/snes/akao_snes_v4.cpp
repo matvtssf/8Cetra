@@ -770,7 +770,17 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           // window instead of six short figures.
           state.slurGateArmed = 0;  // re-armed below by the note this $E4 precedes
           break;
-        case 0xE5: break;                                              // SlurOff: a `ret` stub, does nothing
+        case 0xE5:  // SlurOff
+          // THE CONVERTER HONOURS IT EVEN THOUGH THE DRIVER DOES NOT, and that is a deliberate reading of the
+          // SCORE rather than of the handler. `$0FD3` is a four-byte `ret`, so the cartridge's own flag byte is
+          // untouched here -- but the composer writes `$E5` exactly where a figure ENDS, and the user's
+          // description of Gau's theme turns on it: "C#4 to B3 to A3 to G#3 to A3 slur off before A3 is done so
+          // it doesn't tie to next note". Ending the state here is what stops the last note of one figure from
+          // bending the first note of the next. Carrying the flag until a rest instead is what over-slurred
+          // every song with a sparse `$E4`; and leaving the gate one-shot is what left the G#3 -> A3 bend out.
+          state.slur = false;
+          state.slurGateArmed = 0;
+          break;
         case 0xE6:  // LegatoOn
           // Legato is tested FIRST in the key-on decision and has NO one-shot gate, so every note while it
           // is set is suppressed until a rest clears it (docs/49 section 8.4).
@@ -778,7 +788,11 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           state.slur = false;
           state.slurGateArmed = 0;
           break;
-        case 0xE7: break;                                              // LegatoOff: the same stub
+        case 0xE7:  // LegatoOff
+          // Honoured for the same reason as `$E5`: it is where the score ends the figure.
+          state.legato = false;
+          state.slurGateArmed = 0;
+          break;
         case 0xE8: break;                                              // OnetimeDuration
         case 0xE9: case 0xEA:                                          // JumpToSfxLo/Hi
           addDiagnostic(out, "track " + std::to_string(t) +

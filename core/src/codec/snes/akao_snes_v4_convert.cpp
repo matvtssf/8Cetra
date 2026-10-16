@@ -749,18 +749,22 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
     };
     // `retune[i]`: this note retunes a voice that is still sounding instead of attacking it.
     //
-    // THE `$E4` GATE IS ONE-SHOT, so `slurRetune` marks exactly the one note the gate is spent on -- the note
-    // after the one the `$E4` preceded. Under `$E6 LegatoOn` there is no gate: every note of the run retunes
-    // while the previous one still sounds, which is the continuous legato that flag describes.
+    // A FIGURE BENDS EVERY NOTE IN IT, and the figure is what `$E4` .. `$E5` marks. Inside it a note retunes
+    // when the note before it is still sounding (`>=`, the same comparison `player.cpp` uses); when the note
+    // before it has ENDED the note RETRIGGERS even though the slur is still on -- the user's own description
+    // of Gau's theme: "E4's a longer note and stops before the next note so the note retriggers ... because
+    // note ends before next note plays, next note starts fresh with slur still on". The note a fresh `$E4`
+    // introduces is the exception: it attacks, which is what the `$E4` is for.
+    //
+    // `slurRetune` (the one-shot gate's single note) is NOT what bounds this: the gate said which note the
+    // driver's key-on decision touched, but the user hears the whole figure slide, and bounding it to one note
+    // left the G#3 -> A3 bend out of Gau's theme.
     std::vector<char> retune(notes.size(), 0);
     for (std::size_t i = 0; i < notes.size(); ++i) {
       const Ff6Note& n = notes[i];
       if (n.cls != Ff6NoteClass::Note) continue;
-      if (n.slurRetune) {
-        retune[i] = 1;
-        continue;
-      }
-      if (!n.legato) continue;  // no `$E4` gate and no legato: this note attacks
+      if (!(n.slur || n.legato)) continue;  // no figure in force at this note: it attacks
+      if (n.slurArmed) continue;            // the note a fresh `$E4` introduced: it ATTACKS
       if (i == 0) continue;
       const Ff6Note& prev = notes[i - 1];
       if (isRestByte(prev)) continue;
