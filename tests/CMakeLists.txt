@@ -286,6 +286,15 @@ add_executable(ff5_adsr_conversion ff5_adsr_conversion.cpp)
 target_link_libraries(ff5_adsr_conversion PRIVATE akseq_core)
 target_compile_options(ff5_adsr_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ff5_adsr_conversion PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+# BUG #6: a pan/volume effect must be stamped at the tick the cartridge writes it, BEFORE a note at that tick.
+# The converter used to order same-tick items by ROM address, which put a `$C7 PanFade` after the note it
+# precedes and stamped it at the note's end (`The Fierce Battle` track 5, tick 240 -> 246).
+add_executable(ff6_effect_order ff6_effect_order.cpp)
+target_link_libraries(ff6_effect_order PRIVATE akseq_core)
+target_compile_options(ff6_effect_order PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff6_effect_order COMMAND ff6_effect_order WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff6_effect_order PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF6 COUNTERPART OF THE ADSR WORK, for the user's own case: the cartridge's per-SLOT envelope (ARAM
 # `$1A80 + 2*program`, read from the snapshots by tools/make_ff6_slot_map.py) must reach the sequence at each
 # program change, converted through the same docs/46 tables. Kefka's pizz is program 32 and its SNES SR is $15.

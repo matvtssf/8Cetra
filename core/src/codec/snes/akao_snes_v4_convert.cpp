@@ -523,6 +523,7 @@ namespace {
 struct MergeItem {
   std::int32_t tick = 0;
   std::uint32_t address = 0;
+  std::uint32_t order = 0;  // execution order from the decoder; the sort key within a tick
   bool isNote = false;
   const Ff6Note* note = nullptr;
   const Ff6Event* event = nullptr;
@@ -535,6 +536,7 @@ std::vector<MergeItem> mergedTimeline(const Ff6Track& track) {
     MergeItem item;
     item.tick = n.tick;
     item.address = n.address;
+    item.order = n.order;
     item.isNote = true;
     item.note = &n;
     out.push_back(item);
@@ -543,13 +545,21 @@ std::vector<MergeItem> mergedTimeline(const Ff6Track& track) {
     MergeItem item;
     item.tick = e.tick;
     item.address = e.address;
+    item.order = e.order;
     item.isNote = false;
     item.event = &e;
     out.push_back(item);
   }
+  // ORDERED BY EXECUTION, NOT BY ADDRESS. FF6 does not keep a track's notes and its commands in one
+  // contiguous run -- `303 The Fierce Battle` track 5 has the notes of a phrase at 0x093DD8..0x093DDF and
+  // the commands beside them at 0x093E08..0x093E0D -- so sorting same-tick items by address put a `$C7
+  // PanFade` AFTER the note it precedes in the driver's own order. That, plus `pushNote`'s `tick += ticks`,
+  // stamped the pan fade at the note's END: the note played in the old pan and the change landed on the next
+  // one. The user's report, verbatim: "when a note plays, the pan plays for a few ticks in the original
+  // panning position it was in before the note plays and changes the pan".
   std::stable_sort(out.begin(), out.end(), [](const MergeItem& a, const MergeItem& b) {
     if (a.tick != b.tick) return a.tick < b.tick;
-    return a.address < b.address;
+    return a.order < b.order;
   });
   return out;
 }

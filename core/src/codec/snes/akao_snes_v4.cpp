@@ -556,6 +556,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           }
         }
         note.key = (cls == Ff6NoteClass::Note) ? state.octave * 12 + noteIndex + state.transpose : 0;
+        note.order = out.executionOrder++;
         track.notes.push_back(note);
 
         switch (cls) {
@@ -596,6 +597,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
 
       Ff6Event event;
       event.address = pc;
+      event.order = out.executionOrder++;
       event.tick = tick;
       event.opcode = opcode;
       event.operandBytes = operands;

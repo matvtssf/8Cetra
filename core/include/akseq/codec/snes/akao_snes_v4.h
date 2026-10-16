@@ -194,6 +194,16 @@ enum class Ff6NoteClass : std::uint8_t {
 struct Ff6Note {
   std::int32_t tick = 0;       // FF6 ticks, PPQN 48
   std::uint32_t address = 0;   // ROM address of this note's own byte (the walk's pointer)
+  // WHERE THIS EVENT SITS IN THE TRACK'S EXECUTION ORDER, counted from 0 as the decoder walks the stream.
+  //
+  // WHY THE ADDRESS IS NOT ENOUGH, measured: the converter merges a track's notes and commands into one
+  // timeline, and it used to order items sharing a tick by ROM ADDRESS. That is only the execution order when
+  // a track's bytes are contiguous -- and FF6's are NOT: in `303 The Fierce Battle` track 5, the notes of one
+  // phrase sit at 0x093DD8..0x093DDF while the commands beside them sit at 0x093E08..0x093E0D, so a `$C7
+  // PanFade` that the driver executes BEFORE the note at its tick was emitted AFTER it and stamped at the
+  // note's end instead of its own tick. The user heard exactly that: "when a note plays, the pan plays for a
+  // few ticks in the original panning position it was in before the note plays and changes the pan".
+  std::uint32_t order = 0;
   std::int32_t key = 0;        // octave * 12 + noteIndex + transpose, for Ff6NoteClass::Note
   std::int32_t duration = 0;   // ticks from the ladder; NOT the sounding length
   std::uint8_t opcode = 0;
@@ -230,6 +240,8 @@ struct Ff6Note {
 
 struct Ff6Event {
   std::uint32_t address = 0;   // ROM address of the opcode byte
+  // Execution order, shared with the notes: see `Ff6Note::order` for why the address is not a substitute.
+  std::uint32_t order = 0;
   std::int32_t tick = 0;
   std::uint8_t opcode = 0;
   std::uint8_t operandBytes = 0;
@@ -361,6 +373,9 @@ struct Ff6Tables {
 struct Ff6Song {
   // The ROM-side view, so a caller can say which song it holds without also holding the table.
   const Ff6RomSong* entry = nullptr;
+  // THE DECODER'S EXECUTION COUNTER, one per song and shared by notes and commands, so a track's items can
+  // be ordered as the driver reaches them rather than by their ROM address (see `Ff6Note::order`).
+  std::uint32_t executionOrder = 0;
   std::string title;
   std::uint32_t romHeader = 0;
   std::uint32_t romTrackRegion = 0;
