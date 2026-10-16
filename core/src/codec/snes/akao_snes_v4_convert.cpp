@@ -1216,6 +1216,28 @@ std::size_t adsrSlotEvents = 0;
               // to it -- FF7's own songs carry a per-instrument `0xB2` and the player honours it.
               build.pushRaw(0xB2, Category::Control, "AdsrReleaseRate",
                             {kFf5ReleaseRateFf7});
+              // ---- AND THE THREE MODE FIELDS, WITHOUT WHICH THE RATES ABOVE MEAN NOTHING ---------------
+              //
+              // THE USER'S SECOND REPORT IS WHAT FOUND THIS: "there's still no working ADSR that I can hear
+              // ... the crash doesn't ring out, the pizz's are also playing flat". A RATE alone does not say
+              // which way a phase moves or whether it is exponential: the PS1 register carries those in its
+              // mode bits, and FF7 writes them with `0xB7` (attack), `0xBB` (sustain) and `0xBF` (release) --
+              // `player.cpp`'s ADSR cue handler puts them in fields 5, 6 and 7. So our AR/DR/SL/SR values were
+              // landing on WHATEVER DIRECTION the loaded envelope already had, which is why a pizz sustained
+              // flat forever and a crash did not decay: the rates were right and the shape was not.
+              //
+              // THE SNES SHAPE, from docs/46 sections 2.6 and 2.7: the sustain phase is an EXPONENTIAL DECAY
+              // (SR 0 is the only hold, and every other SR value decays), and the release is exponential as
+              // well. Its attack is a linear rise. In the player's field encoding that is
+              //   attack  = 0  (linear, increasing)
+              //   sustain = 4 | 2  (exponential | decreasing)
+              //   release = 4      (exponential)
+              // -- `adsrFromFields` reads bit 2 of each mode as "exponential" and bit 1 of the sustain mode as
+              // "decreasing", which is exactly this encoding. The S-DSP has no such bits of its own, so there
+              // is no operand to convert: the shape is a property of the hardware being emulated.
+              build.pushRaw(0xB7, Category::Control, "AdsrAttackMode", {0});
+              build.pushRaw(0xBB, Category::Control, "AdsrSustainMode", {6});
+              build.pushRaw(0xBF, Category::Control, "AdsrReleaseMode", {4});
               ++adsrSlotEvents;
               tally.bump("$DC: the cartridge's own slot envelope was emitted as 0xAD/0xAE/0xAF/0xB1 "
                          "through the docs/46 tables");

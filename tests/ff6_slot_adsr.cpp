@@ -194,6 +194,8 @@ int main() {
         foundProgram = true;
         std::uint8_t ar = 0, dr = 0, sl = 0, sr = 0, rr = 0;
         bool sawAr = false, sawDr = false, sawSl = false, sawSr = false, sawRr = false;
+        std::uint8_t attackMode = 0, sustainMode = 0, releaseMode = 0;
+        bool sawAttackMode = false, sawSustainMode = false, sawReleaseMode = false;
         for (std::size_t j = i + 1; j < track.events.size() && track.events[j].tick == e.tick; ++j) {
           const auto& f = track.events[j];
           if (f.opcode == 0xAD) { ar = f.raw[0]; sawAr = true; }
@@ -201,11 +203,27 @@ int main() {
           if (f.opcode == 0xAF) { sl = f.raw[0]; sawSl = true; }
           if (f.opcode == 0xB1) { sr = f.raw[0]; sawSr = true; }
           if (f.opcode == 0xB2) { rr = f.raw[0]; sawRr = true; }
+          if (f.opcode == 0xB7) { attackMode = f.raw[0]; sawAttackMode = true; }
+          if (f.opcode == 0xBB) { sustainMode = f.raw[0]; sawSustainMode = true; }
+          if (f.opcode == 0xBF) { releaseMode = f.raw[0]; sawReleaseMode = true; }
         }
         if (!(sawAr && sawDr && sawSl && sawSr)) continue;
         foundAll = true;
-        std::printf("    emitted: 0xAD AR %d, 0xAE DR %d, 0xAF SL %d, 0xB1 SR %d, 0xB2 RR %d\n", ar, dr,
-                    sl, sr, rr);
+        std::printf("    emitted: 0xAD AR %d, 0xAE DR %d, 0xAF SL %d, 0xB1 SR %d, 0xB2 RR %d, "
+                    "modes A %d S %d R %d\n",
+                    ar, dr, sl, sr, rr, attackMode, sustainMode, releaseMode);
+        // THE MODES, without which the five rates above say nothing about the SHAPE: a rate is a speed, and
+        // the register also carries whether a phase moves up or down and whether it is exponential. The
+        // user's second report is what found them: "there's still no working ADSR that I can hear ... the
+        // crash doesn't ring out, the pizz's are also playing flat" -- with the modes left at whatever the
+        // loaded envelope had, the sustain phase held flat instead of decaying, which is precisely "flat".
+        check(sawAttackMode && sawSustainMode && sawReleaseMode,
+              "the slot envelope carries all three ADSR mode fields (0xB7/0xBB/0xBF)");
+        check(attackMode == 0, "attack mode 0: the S-DSP's attack is a linear rise");
+        check(sustainMode == 6,
+              "sustain mode 6 = exponential | decreasing, which docs/46 section 2.6 measures the SNES "
+              "sustain phase to be (SR 0 is the only hold)");
+        check(releaseMode == 4, "release mode 4: exponential, as docs/46 section 2.7 measures the S-DSP's");
         // THE RELEASE, which is the crash cymbal's report: "the crash ADSR ... is not playing still". The
         // S-DSP's release in ADSR mode is not programmable -- key-off runs the hardware's own 8.00 ms fall --
         // so FF6 has ONE release for every voice, and docs/46 section 5.5 measures its PS1 equivalent as rate
