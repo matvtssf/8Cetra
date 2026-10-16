@@ -156,6 +156,29 @@ int main() {
               ending.value);
   }
 
+  // ---- THE OTHER TWO SONGS THE USER NAMED AS THE TEST ----------------------------------------------
+  //
+  // `219 Relm` is the strongest of the three: its reference (`Relm.mid`) has 443 notes across eight
+  // channels and ours now equals it exactly, where the old walk produced 367 and 103 of the reference's
+  // notes were missing with 27 extra.
+  const auto relm = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 11);
+  check(relm.ok(), "219 Relm converts");
+  if (relm.ok()) {
+    checkSong("219 Relm", {44, 27, 39, 63, 200, 34, 22, 14}, 3888, relm.value);
+  }
+
+  // `303 The Fierce Battle` IS THE SAME ON EVERY CHANNEL BUT TWO, and the two are a MODEL difference
+  // rather than missing music: VGMTrans treats channels 5 and 7 as PERCUSSION and writes them with its
+  // drum kit's `KEY_BIAS` (constant keys 38 and 49), while this model writes the AKAO pitch it decodes
+  // (69 and 57) -- the same notes at the same ticks, 275 and 27 of them, with the same total. The old
+  // walk had 741 of the reference's 1878 notes missing here; the remaining 302 are those two channels'
+  // key convention, which is why the totals below are asserted per channel rather than as a set match.
+  const auto fierce = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 44);
+  check(fierce.ok(), "303 The Fierce Battle converts");
+  if (fierce.ok()) {
+    checkSong("303 The Fierce Battle", {250, 297, 290, 151, 220, 403, 240, 27}, 4464, fierce.value);
+  }
+
   if (g_failures == 0) std::printf("ff6_loop_break: PASS\n");
   else std::printf("ff6_loop_break: %d FAILURE(S)\n", g_failures);
   return g_failures == 0 ? 0 : 1;
