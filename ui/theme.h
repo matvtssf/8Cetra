@@ -157,6 +157,9 @@ struct Theme {
   QColor effectLegato;
   QColor effectLegatoFadeIn;
   QColor effectLegatoFadeOut;
+  QColor effectPitchWheel;
+  QColor effectPitchWheelFadeIn;
+  QColor effectPitchWheelFadeOut;
   QColor effectVelocity;
   QColor effectVelocityFadeIn;
   QColor effectVelocityFadeOut;

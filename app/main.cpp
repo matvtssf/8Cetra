@@ -918,6 +918,8 @@ COLORREF effectColour(akseq::edit::EffectKind kind) {
       return RGB(236, 180, 80);
     case akseq::edit::EffectKind::Legato:
       return RGB(235, 75, 90);
+    case akseq::edit::EffectKind::PitchWheel:
+      return RGB(40, 175, 245);
     case akseq::edit::EffectKind::Count:
       break;
   }

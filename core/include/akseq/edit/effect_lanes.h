@@ -61,6 +61,8 @@ enum class EffectKind : std::uint8_t {
   Slur,
   // 0xD0 LegatoOn / 0xD1 LegatoOff: suppress note truncation without removing re-attack
   Legato,
+  // 0xA4 PitchSlide / pitch bend / portamento: relative semitone pitch glide
+  PitchWheel,
   Count
 };
 

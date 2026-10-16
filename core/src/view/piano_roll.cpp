@@ -77,6 +77,11 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     bool heldInto = false;
     std::uint32_t heldFromTick = 0;
     std::uint32_t heldToTick = 0;
+    // --- the pitch slide figure (0xA4 / FF6 $C8) ---
+    bool hasPitchSlide = false;
+    std::uint32_t slideTick = 0;
+    std::uint32_t slideLength = 0;
+    int slideSemitones = 0;
   };
   std::vector<Raw> raw;
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
@@ -86,8 +91,26 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     // FF5 hold is literally written as `note, $D6 pitch slide, tie, $D6, tie, ...` (The Silent Beyond's
     // strings, track 4), so a tie that arrives after a control event still belongs to the last note.
     std::size_t lastNote = static_cast<std::size_t>(-1);
+    bool pendingSlide = false;
+    std::uint32_t pendingSlideTick = 0;
+    std::uint32_t pendingSlideLength = 0;
+    int pendingSlideSemitones = 0;
     for (std::size_t i = 0; i < events.size(); ++i) {
       const Event& e = events[i];
+      if (e.opcode == 0xA4) {
+        pendingSlide = true;
+        pendingSlideTick = static_cast<std::uint32_t>(std::max(e.tick, 0));
+        pendingSlideLength = e.raw[0] == 0 ? 256 : static_cast<std::uint32_t>(e.raw[0]);
+        pendingSlideSemitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        if (lastNote != static_cast<std::size_t>(-1) &&
+            raw[lastNote].tick + raw[lastNote].duration > pendingSlideTick) {
+          raw[lastNote].hasPitchSlide = true;
+          raw[lastNote].slideTick = pendingSlideTick;
+          raw[lastNote].slideLength = pendingSlideLength;
+          raw[lastNote].slideSemitones = pendingSlideSemitones;
+        }
+        continue;
+      }
       if (e.category == Category::Tie) {
         if (lastNote != static_cast<std::size_t>(-1)) {
           Raw& held = raw[lastNote];
@@ -104,6 +127,7 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       }
       if (e.category == Category::Rest) {
         lastNote = static_cast<std::size_t>(-1);
+        pendingSlide = false;
         continue;
       }
       if (e.category != Category::Note || e.key < 0) continue;
@@ -112,8 +136,16 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       // short before the next note starts", and 889 of Barret's Theme's 1193 notes were affected. docs/10 §10.5:
       // "the duration encodes the full span, and the two-tick cut is the driver's, not the file's". Ties are
       // included, so a tied note is drawn through its whole written span.
-      raw.push_back(Raw{static_cast<std::uint32_t>(std::max(e.tick, 0)),
-                        static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i});
+      Raw n{static_cast<std::uint32_t>(std::max(e.tick, 0)),
+            static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i};
+      if (pendingSlide && pendingSlideTick <= n.tick) {
+        n.hasPitchSlide = true;
+        n.slideTick = pendingSlideTick;
+        n.slideLength = pendingSlideLength;
+        n.slideSemitones = pendingSlideSemitones;
+        pendingSlide = false;
+      }
+      raw.push_back(n);
       lastNote = raw.size() - 1;
     }
   }
@@ -252,6 +284,10 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     rect.heldInto = n.heldInto;
     rect.heldFromTick = n.heldFromTick;
     rect.heldToTick = n.heldToTick;
+    rect.hasPitchSlide = n.hasPitchSlide;
+    rect.slideTick = n.slideTick;
+    rect.slideLength = n.slideLength;
+    rect.slideSemitones = n.slideSemitones;
     layout.notes.push_back(rect);
   }
 

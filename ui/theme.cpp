@@ -143,6 +143,11 @@ Theme Theme::dark() {
   t.effectLegatoFadeIn = QColor(255, 150, 160);    // bright coral pink
   t.effectLegatoFadeOut = QColor(140, 25, 40);     // deep dark burgundy
 
+  // Pitch Wheel: vibrant azure / sky blue family.
+  t.effectPitchWheel = QColor(40, 175, 245);       // vivid azure blue
+  t.effectPitchWheelFadeIn = QColor(130, 220, 255); // bright electric sky blue
+  t.effectPitchWheelFadeOut = QColor(20, 90, 165);  // deep dark navy blue
+
   // Velocity: gold/yellow family.
   t.effectVelocity = QColor(245, 195, 40);         // rich gold
   t.effectVelocityFadeIn = QColor(255, 245, 125);   // bright electric lemon
@@ -209,6 +214,10 @@ QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type)
       return type == EffectSegmentType::FadeIn ? effectLegatoFadeIn
            : type == EffectSegmentType::FadeOut ? effectLegatoFadeOut
            : effectLegato;
+    case akseq::edit::EffectKind::PitchWheel:
+      return type == EffectSegmentType::FadeIn ? effectPitchWheelFadeIn
+           : type == EffectSegmentType::FadeOut ? effectPitchWheelFadeOut
+           : effectPitchWheel;
     case akseq::edit::EffectKind::Velocity:
       return type == EffectSegmentType::FadeIn ? effectVelocityFadeIn
            : type == EffectSegmentType::FadeOut ? effectVelocityFadeOut

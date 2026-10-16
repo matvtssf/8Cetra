@@ -1012,7 +1012,40 @@ void PianoRollView::ensureStaticCache() {
     } else {
       p.setBrush(base);
     }
-    p.drawRect(r);
+
+    // ---- THE PITCH SLIDE BEND: the note's body bends toward its destination pitch -----------------
+    //
+    // A 0xA4 PitchSlide (FF6's $C8 converts to it) glides the sounding pitch from the note's own key to
+    // `key + slideSemitones` over `slideLength` ticks starting at `slideTick`. Drawing the note as a
+    // straight bar would say "this pitch held" when it did not — so when a slide is attached, the note
+    // is drawn as a shaped path whose back half bends toward the destination row. The user: "it would
+    // actually be very cool if we have the notes bend down to where the pitch goes."
+    if (note.hasPitchSlide && note.slideSemitones != 0) {
+      const int slideStartX = std::clamp(xForTick(note.slideTick), r.left(), r.right());
+      const int slideEndX = std::clamp(xForTick(note.slideTick + note.slideLength),
+                                       slideStartX, r.right());
+      // Positive semitones go UP (smaller y); the slide is relative to the note's own row.
+      const int bendTop = r.top() - note.slideSemitones * rowHeight_;
+      const int bendBottom = bendTop + r.height();
+
+      QPainterPath notePath;
+      notePath.moveTo(r.left(), r.top());
+      notePath.lineTo(slideStartX, r.top());
+      notePath.cubicTo((slideStartX + slideEndX) / 2.0, r.top(),
+                       (slideStartX + slideEndX) / 2.0, bendTop,
+                       slideEndX, bendTop);
+      notePath.lineTo(r.right(), bendTop);
+      notePath.lineTo(r.right(), bendBottom);
+      notePath.lineTo(slideEndX, bendBottom);
+      notePath.cubicTo((slideStartX + slideEndX) / 2.0, bendBottom,
+                       (slideStartX + slideEndX) / 2.0, r.top() + r.height(),
+                       slideStartX, r.top() + r.height());
+      notePath.lineTo(r.left(), r.top() + r.height());
+      notePath.closeSubpath();
+      p.drawPath(notePath);
+    } else {
+      p.drawRect(r);
+    }
 
     // ---- THE TIE CONTINUATION, drawn over the note's own span ------------------------------------
     //

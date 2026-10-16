@@ -87,6 +87,8 @@ const char* effectKindName(EffectKind kind) {
       return "Slur";
     case EffectKind::Legato:
       return "Legato";
+    case EffectKind::PitchWheel:
+      return "Pitch Wheel";
     case EffectKind::Count:
       break;
   }
@@ -164,6 +166,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   slur.kind = EffectKind::Slur;
   EffectLane legato;
   legato.kind = EffectKind::Legato;
+  EffectLane pitchWheel;
+  pitchWheel.kind = EffectKind::PitchWheel;
 
   bool havePan = false;
   bool haveVibrato = false;
@@ -172,12 +176,14 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   bool haveSampleOffset = false;
   bool haveSlur = false;
   bool haveLegato = false;
+  bool havePitchWheel = false;
 
   // The values in force, so a fade knows where it starts.
   int panValue = 64;        // centred, the driver's own default
   int vibratoValue = 0;     // no vibrato until a depth arrives
   int tremoloValue = 0;
   int reverbValue = 0;
+  int pitchWheelValue = 0;
 
   // PANBRELLO. `panLfoRate`/`panLfoShape` are not drawn - the band shows the excursion, which is what
   // the ear hears - but the RATE is part of "what the player actually does" and a lane that claimed to
@@ -284,6 +290,14 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         addPoint(legato.points, e, e.tick, 0, 0);
         haveLegato = true;
         break;
+      case 0xA4: {  // PitchSlide / PitchWheel
+        const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
+        const int semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        fadePoints(pitchWheel.points, e, e.tick, pitchWheelValue, semitones);
+        pitchWheelValue = semitones;
+        havePitchWheel = true;
+        break;
+      }
       default:
         break;
     }
@@ -339,6 +353,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   if (haveSampleOffset) lanes.push_back(std::move(sampleOffset));
   if (haveSlur) lanes.push_back(std::move(slur));
   if (haveLegato) lanes.push_back(std::move(legato));
+  if (havePitchWheel) lanes.push_back(std::move(pitchWheel));
 
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
@@ -436,7 +451,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
                               EffectKind::VibratoDepth, EffectKind::TremoloDepth,
                               EffectKind::ReverbDepth,  EffectKind::PanLfo,
                               EffectKind::Velocity,     EffectKind::SampleOffset,
-                              EffectKind::Slur,         EffectKind::Legato};
+                              EffectKind::Slur,         EffectKind::Legato,
+                              EffectKind::PitchWheel};
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -454,6 +470,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool slurOn = false;
   bool legatoSeen = false;
   bool legatoOn = false;
+  bool pitchWheelSeen = false;
+  bool pitchWheelOn = false;
   if (track < sequence.tracks.size()) {
     for (const Event& e : sequence.tracks[track].events) {
       switch (e.opcode) {
@@ -537,6 +555,17 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
           legatoOn = false;
           legatoSeen = true;
           break;
+        case 0xA4:
+          pitchWheelSeen = true;
+          pitchWheelOn = true;
+          break;
+        case 0xDA:
+          pitchWheelSeen = true;
+          pitchWheelOn = true;
+          break;
+        case 0xDB:
+          pitchWheelOn = false;
+          break;
         default:
           break;
       }
@@ -593,6 +622,10 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
       case EffectKind::Legato:
         row.inUse = legatoSeen;
         row.on = legatoOn;
+        break;
+      case EffectKind::PitchWheel:
+        row.inUse = pitchWheelSeen;
+        row.on = pitchWheelOn;
         break;
       case EffectKind::Count:
         break;
@@ -672,6 +705,9 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
     case EffectKind::Legato:
       events.push_back(EffectEvent{0xD0, {0, 0, 0}, 0, "LegatoOn"});
       break;
+    case EffectKind::PitchWheel:
+      events.push_back(EffectEvent{0xDA, {1, 0, 0}, 1, "PortamentoOn"});
+      break;
     case EffectKind::Count:
       break;
   }
@@ -705,6 +741,9 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       break;
     case EffectKind::Legato:
       events.push_back(EffectEvent{0xD1, {0, 0, 0}, 0, "LegatoOff"});
+      break;
+    case EffectKind::PitchWheel:
+      events.push_back(EffectEvent{0xDB, {0, 0, 0}, 0, "PortamentoOff"});
       break;
     case EffectKind::Volume:
     case EffectKind::Pan:

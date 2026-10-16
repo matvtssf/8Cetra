@@ -471,10 +471,11 @@ int main() {
     seq.tracks[0].events.push_back(control(0xCC, 120, 0x36, 0, 0, 0)); // SlurOn
     seq.tracks[0].events.push_back(control(0xCD, 160, 0x37, 0, 0, 0)); // SlurOff
     seq.tracks[0].events.push_back(control(0xD0, 200, 0x38, 0, 0, 0)); // LegatoOn
+    seq.tracks[0].events.push_back(control(0xA4, 240, 0x39, 2, 48, 7)); // PitchSlide (pitch wheel)
     const auto rows = akseq::edit::effectRack(seq, 0);
     check(rows.size() == static_cast<std::size_t>(akseq::edit::EffectKind::Count),
           "the rack has one row per effect, so an unused effect can still be added");
-    bool vibrato = false, reverb = false, panLfo = false, velocity = false, slur = false, legato = false;
+    bool vibrato = false, reverb = false, panLfo = false, velocity = false, slur = false, legato = false, pitchWheel = false;
     for (const auto& row : rows) {
       using akseq::edit::EffectKind;
       if (row.kind == EffectKind::VibratoDepth) {
@@ -495,9 +496,12 @@ int main() {
       } else if (row.kind == EffectKind::Legato) {
         legato = true;
         check(row.inUse && row.on, "legato was switched on and remains on");
+      } else if (row.kind == EffectKind::PitchWheel) {
+        pitchWheel = true;
+        check(row.inUse && row.on, "pitch wheel is in use from pitch slide");
       }
     }
-    check(vibrato && reverb && panLfo && velocity && slur && legato, "every row is present");
+    check(vibrato && reverb && panLfo && velocity && slur && legato && pitchWheel, "every row is present");
 
     // The events the rack writes, so the rack does not carry a second copy of the opcode table.
     auto off = akseq::edit::effectOffEvents(akseq::edit::EffectKind::PanLfo);
@@ -548,6 +552,12 @@ int main() {
       check(legatoOn.size() == 1 && legatoOn[0].opcode == 0xD0, "legato on emits 0xD0 LegatoOn");
       const auto legatoOff = akseq::edit::effectOffEvents(EffectKind::Legato);
       check(legatoOff.size() == 1 && legatoOff[0].opcode == 0xD1, "legato off emits 0xD1 LegatoOff");
+
+      // Pitch Wheel On/Off events
+      const auto pwOn = akseq::edit::effectOnEvents(EffectKind::PitchWheel);
+      check(pwOn.size() == 1 && pwOn[0].opcode == 0xDA, "pitch wheel on emits 0xDA PortamentoOn");
+      const auto pwOff = akseq::edit::effectOffEvents(EffectKind::PitchWheel);
+      check(pwOff.size() == 1 && pwOff[0].opcode == 0xDB, "pitch wheel off emits 0xDB PortamentoOff");
     }
   }
 

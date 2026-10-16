@@ -246,6 +246,20 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
         .arg(QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
   }
 
+  if (lane.kind == EffectKind::PitchWheel) {
+    QStringList parts;
+    for (const auto& pt : lane.points) {
+      if (pt.fadeStart) continue;
+      parts << QStringLiteral("%1:%2%3st").arg(pt.tick).arg(pt.value > 0 ? "+" : "").arg(pt.value);
+      if (parts.size() >= 12) {
+        parts << QStringLiteral("...");
+        break;
+      }
+    }
+    if (parts.isEmpty()) return QStringLiteral("no values");
+    return parts.join(QStringLiteral("   "));
+  }
+
   if (lane.kind == EffectKind::Slur || lane.kind == EffectKind::Legato || lane.kind == EffectKind::SampleOffset) {
     QStringList parts;
     for (const auto& pt : lane.points) {
@@ -310,11 +324,18 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   const int plotTop = band.top() + kPlotPad;
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
+  const int midY = (plotTop + plotBottom) / 2;
   const bool isSwitch = akseq::edit::isSwitchEffect(lane.kind);
+  const bool isPitchWheel = (lane.kind == akseq::edit::EffectKind::PitchWheel);
+  constexpr double kPitchWheelMax = 12.0;
   const int yOn = plotTop + 4;
   const int yOff = plotBottom - 2;
   const auto yForValue = [&](int value) {
     if (isSwitch) return value > 0 ? yOn : yOff;
+    if (isPitchWheel) {
+      const double norm = std::clamp(static_cast<double>(value) / kPitchWheelMax, -1.0, 1.0);
+      return midY - static_cast<int>(std::lround(norm * (plotH / 2.0)));
+    }
     const double f = std::clamp(static_cast<double>(value) / kValueMax, 0.0, 1.0);
     return plotBottom - static_cast<int>(std::lround(f * plotH));
   };
@@ -328,11 +349,18 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
                QStringLiteral("ON"));
     p.drawText(QRect(metrics::kPad, yOff - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
                QStringLiteral("OFF"));
+  } else if (isPitchWheel) {
+    p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("+12st"));
+    p.drawText(QRect(metrics::kPad, midY - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("0"));
+    p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("-12st"));
   } else {
     p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
                QStringLiteral("127"));
-    p.drawText(QRect(metrics::kPad, (plotTop + plotBottom) / 2 - 7, leftGutterW, 14),
-               Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("64"));
+    p.drawText(QRect(metrics::kPad, midY - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("64"));
     p.drawText(QRect(metrics::kPad, plotBottom - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
                QStringLiteral("0"));
   }
@@ -346,9 +374,8 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     p.setPen(theme_.rowLine);
     p.drawLine(band.left() + 1, yOff, band.right() - 1, yOff);
   } else {
-    // A centre guide, so a pan lane's zero and a level lane's midpoint are readable without a grid.
+    // A centre guide, so a pan/pitch-wheel lane's zero and a level lane's midpoint are readable without a grid.
     p.setPen(theme_.rowLine);
-    const int midY = (plotTop + plotBottom) / 2;
     p.drawLine(band.left() + 1, midY, band.right() - 1, midY);
   }
 
@@ -432,6 +459,40 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
         if (xEnd > xLast) {
           p.fillRect(QRect(xLast, yOn, xEnd - xLast, plotBottom - yOn), fill);
         }
+      }
+    }
+  }
+
+  // Pitch Wheel bipolar fill: fill between the envelope and the ZERO line (midY), so positive
+  // semitone glides fill upward and negative glides fill downward. That is what makes the ramp
+  // read as "the pitch went from here to there" rather than as a level.
+  if (isPitchWheel && lane.points.size() > 1) {
+    QColor fill = ink;
+    fill.setAlpha(46);
+    p.setPen(Qt::NoPen);
+    p.setBrush(fill);
+    for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+      const auto& ptA = lane.points[i];
+      const auto& ptB = lane.points[i + 1];
+      const int xA = xForTick(ptA.tick);
+      const int xB = xForTick(ptB.tick);
+      if (xB <= xA) continue;
+      const int yA = yForValue(ptA.value);
+      const int yB = yForValue(ptB.value);
+      QPolygonF poly;
+      poly << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yB) << QPointF(xB, midY);
+      p.drawPolygon(poly);
+    }
+    // Hold the last value to the end of the track:
+    if (!lane.points.empty()) {
+      const int xLast = xForTick(lane.points.back().tick);
+      const int xEnd = xForTick(lastTick);
+      if (xEnd > xLast) {
+        const int yLast = yForValue(lane.points.back().value);
+        QPolygonF poly;
+        poly << QPointF(xLast, midY) << QPointF(xLast, yLast) << QPointF(xEnd, yLast)
+             << QPointF(xEnd, midY);
+        p.drawPolygon(poly);
       }
     }
   }

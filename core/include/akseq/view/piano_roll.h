@@ -111,6 +111,14 @@ struct NoteRect {
   bool heldInto = false;
   std::uint32_t heldFromTick = 0;
   std::uint32_t heldToTick = 0;
+
+  // --- THE PITCH SLIDE / BEND FIGURE (FF6 $C8, FF7 0xA4) -------------------------------------------
+  // When a pitch slide is active on this note, the note bends toward target pitch (key + slideSemitones)
+  // over `slideLength` ticks starting at `slideTick`.
+  bool hasPitchSlide = false;
+  std::uint32_t slideTick = 0;
+  std::uint32_t slideLength = 0;
+  int slideSemitones = 0;  // signed semitones offset (e.g. -7 down, +5 up)
 };
 
 struct PitchRow {
