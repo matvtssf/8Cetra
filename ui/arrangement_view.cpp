@@ -963,8 +963,13 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
 
         // THE `#x` BADGE, in the TOP-LEFT corner of the FIRST pass — the one place the count belongs,
         // because every pass after it is the same phrase and would repeat the same number.
+        //
+        // AN UNCOUNTED REGION SAYS `#loop`: FF6's `0xCA LoopAgain` repeats for ever, so a number here would be
+        // invented. This is the badge the user actually sees (the `firstRegionBadge` seam is read by the
+        // headless checks), so the wording has to live in BOTH places or the screen and the check disagree.
         if (pass == 0 && box.width() >= 18 && box.height() >= 10) {
-          const QString badge = QStringLiteral("#%1").arg(region.count);
+          const QString badge =
+              region.uncounted ? QStringLiteral("#loop") : QStringLiteral("#%1").arg(region.count);
           const QRect badgeRect(box.left() + 2, box.top() + 1, 30, std::min(box.height() - 2, 12));
           p.fillRect(badgeRect, theme_.windowBg);
           p.setPen(regionInk.lighter(170));
