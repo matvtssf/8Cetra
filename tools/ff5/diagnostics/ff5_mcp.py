@@ -42,6 +42,13 @@ def main() -> int:
     ap.add_argument("--spu", nargs=2, metavar=("SINCE", "LIMIT"), default=None)
     ap.add_argument("--play-seconds", type=float, default=0.0)
     ap.add_argument("--json-out", default="")
+    # ANY OTHER APPLICATION FLAG, passed through verbatim. Added because the bank decision is not reachable
+    # from this helper otherwise: `--replace-bank` is what puts the FF5 sample bank in play, and without it
+    # every FF5 song is measured on the FF7 bank -- which has different unity keys, so notes above the FF7
+    # bank's range flatten at the 14-bit register ceiling and the measurement is of the WRONG BANK's limits
+    # rather than of the song. `--app-arg --replace-bank` (repeatable) is the general form.
+    ap.add_argument("--replace-bank", action="store_true")
+    ap.add_argument("--app-arg", action="append", default=[])
     a = ap.parse_args()
 
     extra: list[str] = []
@@ -53,6 +60,10 @@ def main() -> int:
         extra += ["--snes-song", str(a.snes_song)]
     if a.rail:
         extra += ["--rail", str(a.rail)]
+    if a.replace_bank:
+        extra += ["--replace-bank"]
+    for raw in a.app_arg:
+        extra += [raw]
     extra += ["--exit-after", "900000"]
 
     port = mcp.free_port()

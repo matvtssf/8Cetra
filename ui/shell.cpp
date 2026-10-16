@@ -7117,7 +7117,7 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
 }
 
 bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
-                         const QString& label) {
+                         const QString& label, bool replaceBank) {
   // ---- READ THE SNAPSHOT -------------------------------------------------------------------------
   //
   // A `.spc` is not a ROM and does not go through any ROM path. It is the SPC700's own 64 KiB of ARAM
@@ -7140,7 +7140,7 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
   }
   if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
 
-  return openSpcBytes(bytes, error, label);
+  return openSpcBytes(bytes, error, label, replaceBank);
 }
 
 // THE BYTE-LEVEL ENTRY, so a song that has no `.spc` file of its own can still go through the ONE FF5
@@ -7149,8 +7149,26 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
 // write the temporary snapshot" -- an unnecessary dependency on a writable directory, and a second code
 // path that could drift. There is no file involved now.
 bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
-                              const QString& label) {
+                              const QString& label, bool replaceBank) {
   if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
+  // THE BANK DECISION REACHES THIS PATH ONLY FROM HERE. The FF5 import below consumes
+  // `snesForceReplaceBank_` (it is what sets the converter's `useSampleIdsAsPrograms`, so the sequence names
+  // the FF5 SAMPLE ID the FF5 bank's program map is keyed by), and until this parameter existed NOTHING on
+  // the `.spc` route ever set it: `--replace-bank` was parsed in main.cpp and passed only to
+  // `openSnesSongForCheck`, the FF4 ROM path. MEASURED before this change, `akseq_status` reported
+  // `"bank": "FF7 sample bank"` for `--spc ... --replace-bank`, i.e. the flag was accepted and ignored.
+  //
+  // That mattered beyond convenience: the FF7 bank's articulations have unity keys around 37-40 against the
+  // FF5 bank's 69-74, so on the FF7 bank a high FF5 note asks for a pitch register past the 14-bit ceiling
+  // and flatlines at 16383. Every CLI measurement of an FF5 song was therefore measuring the WRONG BANK's
+  // range. The interactive mapping modal could reach the FF5 bank; no script could.
+  // OR-ED, NOT ASSIGNED, AND THAT IS THE WHOLE POINT OF THE LINE. The FF5 ROM route reaches here THROUGH
+  // `openSnesSong`, which has already set `snesForceReplaceBank_` from its own `replaceBank` argument; an
+  // assignment here would CLEAR a request that caller had just made, and it did: MEASURED, `--rom <ff5.sfc>
+  // --snes-song 6 --replace-bank` reported "snes import: soundbank left as the FF7 bank" after the first
+  // version of this line. The `.spc` route sets it from the parameter, the ROM route keeps what it set, and
+  // neither can cancel the other.
+  snesForceReplaceBank_ = snesForceReplaceBank_ || replaceBank;
   auto loaded = akseq::codec::snes::loadSpc(bytes);
   if (!loaded.ok()) {
     if (error) {
@@ -7475,6 +7493,50 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // because the converter uses them to resolve a ProgramChange to the right sample; the mapping and
   // transpose maps are the ones the user remembered for SNES imports (empty on a first open, which the
   // converter documents as "the program number is the sample id"). Nothing here invents a value.
+  // ---- THE BANK, BUILT BEFORE THE CONVERSION, BECAUSE THE CONVERSION'S PROGRAM MODE FOLLOWS IT ---------
+  //
+  // `replaceSnesBank_` is the mapping modal's Replace Soundbank choice, and it is honoured here for the same
+  // reason `openSnesSong` honours it: without it the sequence carries FF7 programs while an FF5 bank plays
+  // them, which is the mismatch the FF4 path's long comment describes.
+  //
+  // THIS USED TO SAY "not implemented yet" AND PLAY THE FF7 BANK. It now builds the real FF5 bank from the
+  // cartridge, which is what deliverable 4 asks for. The bank copies the ROM's own BRR bytes with NO
+  // resampling and NO re-encoding, because FF5's samples are already at the rate the S-DSP plays them --
+  // which is also why no loop-extension rule is needed here: every loop offset in the library is a whole
+  // number of 9-byte blocks, so a loop cannot be detuned by landing off the block grid.
+  //
+  // THE SNAPSHOT RESTRICTS THE BANK to the samples this song loaded. That is the same per-song subset rule
+  // `buildFf4BankForImport` follows, and it is why the replacement reaches the right instrument rather than
+  // the whole cartridge.
+  //
+  // WHY IT MOVED ABOVE `opts`: the bank build can FAIL, and it does for a bare `.spc` -- the samples are not
+  // in a snapshot, they are in the cartridge, so `romBytes_` is empty and the builder refuses. The converter's
+  // `useSampleIdsAsPrograms` has to follow the bank that will ACTUALLY play, or the sequence names FF5 sample
+  // ids while the FF7 bank sounds them: every instrument wrong, and looking exactly like success. Gating the
+  // switch on the built bank makes that impossible instead of improbable.
+  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+  std::string bankLabel;
+  if (replaceSnesBank_) {
+    const std::string bankSongTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
+    // ONE CALL, NOT A BRANCH ON THE GAME. `driverId_` is what this import already resolved from the image,
+    // so the bank follows the same identity the rest of the pane reports -- and a driver with no builder is
+    // refused by name rather than falling back to some other game's bank, which would play wrong samples and
+    // look exactly like success.
+    bankOverride = akseq::play::akaoSnesBankForImport(driverId_, romBytes_, bytes,
+                                                      bankSongTitle.c_str(), &snesBankDetail_);
+    // FF5'S OWN NAMES GO ON THE BANK BEFORE ANYTHING ELSE SEES IT, so the track rows, the instrument pane
+    // and the transport's label all describe the same instrument with the same word. Without this the bank's
+    // articulations are unnamed and every FF5 row falls through to the FF7 catalogue, whose program 0 is
+    // "Sine Wave Mid" -- the user's "all instruments are sine waves".
+    bankOverride = ff5BankWithNames(bankOverride);
+    if (bankOverride == nullptr) {
+      // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, no library row matching this
+      // song's loaded slots, or no builder for this driver), and playback falls back to the FF7 bank rather
+      // than playing silence as though the replacement had worked.
+      if (snesBankDetail_.empty()) snesBankDetail_ = "no bank built; playing through the FF7 bank";
+    }
+  }
+
   akseq::codec::snes::Ff5ConvertOptions opts{};
   opts.songSampleIds = song.sampleIds;
   opts.instrumentMapping = rememberedSnesMapping_;
@@ -7496,7 +7558,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // (`bank.programMap[slot] = articulation`, and the slot IS the operand). Choosing mapping instead
   // leaves it false, so the mapped FF7 program goes out and the FF7 bank plays it -- which is what
   // "map to an FF7 instrument" means.
-  opts.useSampleIdsAsPrograms = replaceSnesBank_;
+  // AND IT IS GATED ON THE BANK THAT EXISTS, not on the request alone: see the bank block above.
+  opts.useSampleIdsAsPrograms = replaceSnesBank_ && bankOverride != nullptr;
   // THE HEADER'S SONG ID, from the ordinal this import already resolved. An AKAO sequence carries a
   // 16-bit id at 0x04 and the converter wrote 0; the exported PSF then initialised and IDLED -- measured
   // with psf_spu_trace, 245 register writes and 2 KEYON against a working FF7 export's 2486 writes and
@@ -7544,40 +7607,6 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   seq_ = std::move(converted.value);
 
   std::string playError;
-  // THE BANK. `replaceSnesBank_` is the mapping modal's Replace Soundbank choice, and it is honoured here
-  // for the same reason `openSnesSong` honours it: without it the sequence carries FF7 programs while an
-  // FF5 bank plays them, which is the mismatch the FF4 path's long comment describes.
-  //
-  // THIS USED TO SAY "not implemented yet" AND PLAY THE FF7 BANK. It now builds the real FF5 bank from the
-  // cartridge, which is what deliverable 4 asks for. The bank copies the ROM's own BRR bytes with NO
-  // resampling and NO re-encoding, because FF5's samples are already at the rate the S-DSP plays them --
-  // which is also why no loop-extension rule is needed here: every loop offset in the library is a whole
-  // number of 9-byte blocks, so a loop cannot be detuned by landing off the block grid.
-  //
-  // THE SNAPSHOT RESTRICTS THE BANK to the samples this song loaded. That is the same per-song subset rule
-  // `buildFf4BankForImport` follows, and it is why the replacement reaches the right instrument rather than
-  // the whole cartridge.
-  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
-  if (replaceSnesBank_) {
-    const std::string bankSongTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
-    // ONE CALL, NOT A BRANCH ON THE GAME. `driverId_` is what this import already resolved from the image,
-    // so the bank follows the same identity the rest of the pane reports -- and a driver with no builder is
-    // refused by name rather than falling back to some other game's bank, which would play wrong samples and
-    // look exactly like success.
-    bankOverride = akseq::play::akaoSnesBankForImport(driverId_, romBytes_, bytes,
-                                                      bankSongTitle.c_str(), &snesBankDetail_);
-    // FF5'S OWN NAMES GO ON THE BANK BEFORE ANYTHING ELSE SEES IT, so the track rows, the instrument pane
-    // and the transport's label all describe the same instrument with the same word. Without this the bank's
-    // articulations are unnamed and every FF5 row falls through to the FF7 catalogue, whose program 0 is
-    // "Sine Wave Mid" -- the user's "all instruments are sine waves".
-    bankOverride = ff5BankWithNames(bankOverride);
-    if (bankOverride == nullptr) {
-      // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, no library row matching this
-      // song's loaded slots, or no builder for this driver), and playback falls back to the FF7 bank rather
-      // than playing silence as though the replacement had worked.
-      if (snesBankDetail_.empty()) snesBankDetail_ = "no bank built; playing through the FF7 bank";
-    }
-  }
   // THE BANK NAMES ITSELF BY THE DRIVER THAT BUILT IT, not by the one that happened to be first.
   //
   // `Playback::load` labelled every override "FF4 sample bank", so an FF5 song reported
@@ -7586,12 +7615,10 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // identity this import already resolved, so the label is built here from that. The NES path passes its own
   // label for the same reason, and its comment already gives it: a row named by one bank while another
   // sounds is the disagreement these labels exist to catch.
-  char bankLabel[96];
-  bankLabel[0] = '\0';
   if (bankOverride != nullptr && !bankOverride->empty()) {
-    std::snprintf(bankLabel, sizeof(bankLabel), "%s sample bank (%zu articulation%s)",
-                  driverId_ == "ff5" ? "FF5" : "FF4", bankOverride->articulationCount(),
-                  bankOverride->articulationCount() == 1 ? "" : "s");
+    bankLabel = std::string(driverId_ == "ff5" ? "FF5" : "FF4") + " sample bank (" +
+                std::to_string(bankOverride->articulationCount()) + " articulation" +
+                (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));

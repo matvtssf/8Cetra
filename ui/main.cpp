@@ -450,7 +450,8 @@ int main(int argc, char** argv) {
 
   if (parser.isSet(spcOption)) {
     QString spcError;
-    if (!window.openSpc(parser.value(spcOption).toStdString(), &spcError)) {
+    if (!window.openSpc(parser.value(spcOption).toStdString(), &spcError, /*label=*/QString(),
+                        /*replaceBank=*/parser.isSet(replaceBankOption))) {
       // THE SHELL'S OWN SENTENCE, so a refusal a script reads is the refusal a user sees.
       std::fprintf(stderr, "--spc: %s\n", spcError.toUtf8().constData());
       return 1;

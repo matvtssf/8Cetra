@@ -507,11 +507,18 @@ class MainWindow : public QMainWindow {
   // has no `.spc` of its own, so the caller synthesises the image and passes the song's title here;
   // without it the title bar and Song Info would show the ROM's filename for all 67 songs.
   bool openSpc(const std::filesystem::path& spcPath, QString* error = nullptr,
-               const QString& label = {});
+               const QString& label = {}, bool replaceBank = false);
   // THE BYTE-LEVEL ENTRY the two callers share: `openSpc` reads the file and delegates here, and the FF5
   // ROM route synthesises the image in memory and calls this directly. One implementation, so a fix in the
   // FF5 import cannot reach one route and miss the other.
-  bool openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error, const QString& label = {});
+  //
+  // `replaceBank` IS THE MAPPING MODAL'S "Replace Soundbank" ANSWER, for a caller with no modal. The FF5
+  // import reads `snesForceReplaceBank_` to decide the converter's `useSampleIdsAsPrograms`, and nothing on
+  // the `.spc` route used to set it, so `--replace-bank` was accepted and ignored there: every scripted FF5
+  // measurement ran on the FF7 bank, whose unity keys are ~37-40 against the FF5 bank's 69-74, so high notes
+  // hit the 14-bit register ceiling and flatlined at 16383.
+  bool openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error, const QString& label = {},
+                    bool replaceBank = false);
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //

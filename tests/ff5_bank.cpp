@@ -47,11 +47,13 @@
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -925,6 +927,61 @@ int main(int argc, char** argv) {
     check(looped == 25,
           "the FF5 library holds 25 looped rows (was 28 before the sfx fix; got " + std::to_string(looped) +
               ")");
+  }
+
+  // --- THE PITCH CEILING: THE REASON AN FF5 SONG MUST PLAY ON THE FF5 BANK ---------------------------
+  //
+  // THE USER'S LARGEST COMPLAINT IS "when notes play they automatically go to another pitch". MEASURED
+  // through the application (`akseq_cue_log`, The Battle's opening, 14 s, every `NoteOn` cue's pitch
+  // register): on the FF7 bank **89 of 158 notes sit AT 16383** -- the register's ceiling -- and on the FF5
+  // bank **0 do**. The FF7 bank's articulations have unity keys around 37-40 against the FF5 bank's 69-74,
+  // so an FF5 note at key 65+ asks for more than 14 bits and saturates.
+  //
+  // WHY THIS CHECK COMPUTES THE VALUE INSTEAD OF ASKING `pitchFor`. `AkaoBank::pitchFor` CLAMPS to
+  // `kPitchMax - 1`, so `check(pitchFor(...) <= 16383)` passes for EVERY bank including a broken one --
+  // a check that cannot fail, which this project has already been burned by. The pre-clamp register is
+  // therefore computed here exactly as `pitchFor` does it, and the control below proves the assertion is
+  // capable of failing.
+  std::printf("\n[pitch ceiling] the FF5 bank keeps an FF5 song's range inside the 14-bit register\n");
+  {
+    const auto registerFor = [](int key, int unityKey, double cents) {
+      const double semitones = static_cast<double>(key - unityKey) + cents / 100.0;
+      return 4096.0 * std::pow(2.0, semitones / 12.0);
+    };
+    // The Battle is the song the user named, and key 86 is the top of its opening run (section 8 of docs/57
+    // measured keys 56..86 there).
+    const auto& row = snes::kFf5RomSongs[6u];
+    const auto image = snes::buildFf5SpcFromRom(rom, row);
+    check(image.ok(), "the ROM synthesises a snapshot for the pitch-ceiling check");
+    if (image.ok()) {
+      std::string detail;
+      const std::string title(row.title);
+      const std::shared_ptr<const akseq::play::AkaoBank> bank =
+          akseq::play::buildFf5BankForImport(rom, *image, &detail, title.c_str());
+      check(bank != nullptr, "the FF5 bank builds for The Battle (" + detail + ")");
+      if (bank != nullptr && !bank->articulations.empty()) {
+        int inBand = 0;
+        int overCeiling = 0;
+        for (const akseq::play::AkaoArticulation& a : bank->articulations) {
+          if (a.unityKey >= 63 && a.unityKey <= 75) ++inBand;
+          if (registerFor(86, a.unityKey, a.fineTuneCents) >= 16384.0) ++overCeiling;
+        }
+        check(inBand == static_cast<int>(bank->articulations.size()),
+              "every FF5 articulation's unity key is in the FF5 band 63..75 (got " +
+                  std::to_string(inBand) + " of " + std::to_string(bank->articulations.size()) + ")");
+        check(overCeiling == 0,
+              "no FF5 articulation reaches the register ceiling at The Battle's top key 86 (got " +
+                  std::to_string(overCeiling) + ")");
+        // THE CONTROL, AND IT IS THE WHOLE POINT: the SAME key against the FF7 bank's unity-key band. If
+        // this does not exceed the ceiling the assertion above is vacuous and would pass on a broken bank.
+        const double ff7Band = registerFor(86, 38, 0.0);
+        check(ff7Band >= 16384.0,
+              "the control: unity key 38 (the FF7 bank's band) DOES exceed the ceiling at key 86, so the "
+              "check above can fail (it gives " + std::to_string(static_cast<long long>(ff7Band)) + ")");
+        std::printf("  [pitch ceiling] in-band %d/%zu, over-ceiling %d, control register %.0f\n", inBand,
+                    bank->articulations.size(), overCeiling, ff7Band);
+      }
+    }
   }
 
   std::printf("\nff5_bank: %d checks, %d failure(s)\n", g_checks, g_failures);

@@ -385,11 +385,61 @@ negative control that the replaced mappings (82 Hz, depth 240) fail both asserti
 
 ---
 
-## 8. What this round did NOT finish
+## 8. "When notes play they automatically go to another pitch" — measured, and it is the BANK
+
+This is the user's first and largest complaint, and it now has a number rather than a hypothesis.
+
+**The measurement.** `107 The Battle`, its opening, 14 seconds of playback, every `NoteOn` cue's pitch
+register read through `akseq_cue_log`:
+
+| bank in play | NoteOn cues | at the **16383** ceiling | highest pitch |
+|---|---|---|---|
+| **FF7 sample bank** (what every FF5 import ran on) | 158 | **89** | 16383 |
+| **FF5 sample bank** | 158 | **0** | 9908 |
+
+**Eighty-nine of a hundred and fifty-eight notes were pinned at one pitch.** The FF7 bank's articulations
+have unity keys around 37–40 against the FF5 bank's 69–74, so an FF5 note at key 65+ asks the pitch register
+for more than its 14 bits hold and it saturates — the ascending figure flattens into a repeated note, which is
+exactly what "the notes go to another pitch" describes. On the FF5 bank the same passage spans 655…9908 and
+nothing clamps.
+
+**Why the FF5 bank was not reachable, which is the actual defect.** `--replace-bank` was parsed in
+`main.cpp` and passed **only** to `openSnesSongForCheck`, the FF4 ROM path. The FF5 `.spc` route had no
+parameter for it at all, and the FF5 import's own `snesForceReplaceBank_` consumer was therefore reading a
+flag nothing on that route ever set. MEASURED before the fix: `--spc … --replace-bank` reported
+`"bank": "FF7 sample bank"`, i.e. the flag was accepted and ignored. Adding the parameter is the fix, and it
+also made `--rom <ff5.sfc> --snes-song N --replace-bank` work, which it did not either:
+
+```
+before:  snes import: soundbank left as the FF7 bank
+after:   snes import: soundbank REPLACED with the source game's own bank
+         snes import: bank in use: FF5 sample bank (40 articulations)
+```
+
+**And one trap of my own, fixed in the same change and worth recording because the first version caused it.**
+`openSpcBytes` now takes the flag, but the FF5 ROM route reaches it *through* `openSnesSong`, which has
+already set `snesForceReplaceBank_` from its own argument — so an assignment in `openSpcBytes` CLEARED it and
+the ROM route went back to "soundbank left as the FF7 bank". It is OR-ed for that reason.
+
+**The program mode now follows the bank that actually exists, not the request.** A bare `.spc` carries no
+samples — they live in the cartridge — so for a `.spc` opened without a ROM the FF5 bank cannot be built and
+playback correctly falls back to the FF7 bank. The converter's `useSampleIdsAsPrograms` is therefore gated on
+`bankOverride != nullptr`: without that gate, `--replace-bank` on a bare `.spc` made the sequence name FF5
+**sample ids** while the FF7 bank sounded them, i.e. every instrument wrong and looking exactly like success.
+The bank is now built *before* the conversion so the switch can follow it.
+
+**Nothing about the interactive flow changed.** The mapping modal already offers both choices, with
+"Convert Original" — the FF5 bank — as the default, bold, Enter-key button; "Arrange to Driver" maps to FF7
+and discards the source's own modulators. What was broken was the scripted and auto-mapped route, which had
+no way to reach the FF5 bank at all.
+
+---
+
+## 9. What this round did NOT finish
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 
-0. **THE PITCH CEILING, WHICH IS PROBABLY THE REST OF "the notes go to another pitch".** An FF5 song opened
+0. ~~THE PITCH CEILING.~~ **FIXED AND MEASURED in section 8** -- 89 of 158 NoteOn cues saturated at 16383 on the FF7 bank and 0 do on the FF5 bank, which is now reachable from both routes. The text below is the original reading, kept because the numbers it quotes are the ones section 8 confirms. An FF5 song opened
    from a `.spc` plays on the **FF7 sample bank** by default: `akseq_status` reports
    `"bank": "FF7 sample bank"`, and `--replace-bank` does not change that on the `.spc` path (it is documented
    as a `--snes-song` flag; the `.spc` open reaches the same switch only through the mapping modal). FF7's
