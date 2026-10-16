@@ -112,7 +112,13 @@
 //                                                                     register (the preset fixes the
 //                                                                     decay) and the PSX reverb has no
 //                                                                     user FIR. See psxReverbFromEchoDelay.
-//   D6 PitchSlideOn            0xA4 PitchSlide (2)                   delay dropped
+//   D6 PitchSlideOn            0xA4 PitchSlide (2), ONE PER NOTE      an ARM, not an event: the driver
+//                                                                     re-loads (delay, length,
+//                                                                     semitones) at every key-on while
+//                                                                     the command stands ($0B9C-$0BAD),
+//                                                                     so every note it covers glides
+//                                                                     from its own pitch. The delay
+//                                                                     itself is dropped (no FF7 field)
 //   D7 TremoloOn               0xB8 Tremolo (3) + 0xB9 depth (1)     depth goes to 0xB9, not 0xB8
 //   D8 VibratoOn               0xB4 Vibrato (3) + 0xB5 depth (1)     same reason
 //   D9 PanLfoOnWithDelay       0xBC PanLfo (2) + 0xBD depth (1)      delay dropped
@@ -126,7 +132,8 @@
 //   E0 LoopStart               folded into the unrolled walk
 //   E1/E2 OctaveUp/Down        folded into the note bytes
 //   E3/E4/E5 NOP               dropped
-//   E6 PitchSlideOff           dropped                               FF7's 0xA4 is one-shot
+//   E6 PitchSlideOff           ends the arm                         the notes after it get no 0xA4 and
+//                                                                     return to their own pitch ($0E8A)
 //   E7/E8/E9 off               0xBA / 0xB6 / 0xBE
 //   EA/EB EchoOn/Off           0xC2 / 0xC3 ReverbOn/Off
 //   EC/ED NoiseOn/Off          0xC4 / 0xC5 NoiseOn/Off

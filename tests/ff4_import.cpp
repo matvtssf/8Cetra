@@ -46,12 +46,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/play/akao_bank.h"
@@ -1689,6 +1691,447 @@ int main() {
     std::printf("  songs reporting a clamped key with no transpose: %zu\n", plainClamps);
     AKSEQ_CHECK_EQ(plainClamps, std::size_t{0});
     (void)reportedNotes;
+  }
+
+  // =============================================================================================
+  // [10] THE FF4 PITCH SLIDE IS A STATE: ONE 0xA4 PER NOTE, AND 0xE6 ENDS IT.
+  //
+  // THE USER'S REPORT, verbatim: "When importing Fabul from FF4, the first pitch slide in works, but then
+  // the pitch stays at a high note when it should be repeating the slides on every note and then
+  // returning to 0", then "Another Moon also has pitch bend issues ... not sure if Another Moon's pitch
+  // bends are a driver feature or if they're manually bent?".
+  //
+  // THE ANSWER TO THE SECOND QUESTION IS IN THE SNAPSHOT, and this section pins it: Another Moon's bends
+  // ARE the driver. Its track 7 is `D6 PitchSlideOn (0, 240, 232)` at tick 0, then two rests, then ONE
+  // note (key 83, held by a tie) at tick 288 - the written note never moves, and the -24 semitones that
+  // `232` reads as a signed byte are the whole gesture. Track 4 is `D6 (0, 3, 2)`: a 6-tick arpeggio
+  // figure in which every note bends +2 semitones over its first 3 ticks.
+  //
+  // WHAT THE DRIVER DOES WITH `D6` (docs/24 section 11.1, read off the ROM): the handler at `$0E5F`
+  // stores operand 1 + 1 at `$0421` (delay), operand 2 at `$0441` (length) and operand 3 at `$0461`,
+  // which is BOTH the arm test (`$0AB3`, `$1156`) and the signed semitone amount. The KEY-ON path
+  // re-loads the delay and the length from those cells and ZEROES the accumulated bend (`$0B9C`-`$0BAD`,
+  // `$0BF5`), so every note played while the command stands glides from its OWN pitch; `0xE6` (`$0E8A`)
+  // clears `$0461` and the notes after it are plain. Fabul is exactly that pair: `D6 (6, 16, 2)` at tick
+  // 0 and `E6` at tick 768, on tracks 0 and 1.
+  //
+  // WHY THE OLD OUTPUT WAS WRONG IN BOTH DIRECTIONS: it emitted ONE `0xA4` at the command's own tick and
+  // dropped `0xE6`. Fabul's first note bent and the rest did not (the Player re-zeroes the offset at
+  // every note-on); Another Moon's -24 dive was written at tick 0, i.e. across the RESTS, and the note's
+  // own key-on then reset the offset - so the dive was inaudible and the note played plain. Every check
+  // below is false against that output.
+  // =============================================================================================
+  std::printf("\n[10] the FF4 pitch slide: one 0xA4 per note, and 0xE6 ends it\n");
+  {
+    const auto findSpc = [](const std::string& relative) -> std::string {
+      const char* roots[3] = {"", "../", "../../"};
+      for (const char* root : roots) {
+        const std::string candidate = std::string(root) + relative;
+        if (fileExists(candidate)) return candidate;
+      }
+      return std::string();
+    };
+
+    struct SlideFacts {
+      bool ok = false;
+      std::size_t totalSlides = 0;
+      std::size_t coveredNotes = 0;
+      std::size_t notesOutsideWindows = 0;
+      std::size_t slidesOffNoteTicks = 0;
+      std::size_t notesAfterDisarm = 0;
+      int firstTrack = -1;
+      std::int32_t firstTick = -1;
+      int firstLength = 0;
+      int firstSemitones = 0;
+      // Tracks that carry a slide at all, and the first slide on each.
+      std::map<int, std::pair<std::int32_t, std::pair<int, int>>> perTrackFirstSlide;
+    };
+
+    // One covered note = a Note event whose tick falls inside an armed window, and the STREAM ORDER is
+    // what decides it: a `D6` at a note's own tick precedes the note, which is how Another Moon's track 4
+    // arms its first arpeggio note. Returns the converted sequence so the caller can drive the Player.
+    const auto inspectSlides = [&](const std::string& spcPath, const char* label) {
+      SlideFacts facts;
+      const std::vector<std::uint8_t> spc = readAll(spcPath);
+      if (spc.empty()) {
+        std::printf("  %s: FIXTURE NOT VISIBLE (%s) - the check did not run\n", label, spcPath.c_str());
+        return facts;
+      }
+      const auto decoded = snes::decodeSpcSong(spc);
+      const auto converted = snes::decodeSpcToFf7(spc, snes::SnesConvertOptions{});
+      AKSEQ_CHECK(decoded.ok());
+      AKSEQ_CHECK(converted.ok());
+      if (!decoded.ok() || !converted.ok()) return facts;
+      facts.ok = true;
+
+      const snes::Ff4Song& song = decoded.value;
+      const akao::Sequence& seq = converted.value;
+
+      for (std::size_t t = 0; t < song.tracks.size() && t < seq.tracks.size(); ++t) {
+        const snes::Ff4Track& src = song.tracks[t];
+        const akao::Track& dst = seq.tracks[t];
+
+        // The armed windows, in stream order. A `D6` with a zero amount or a zero length opens none: the
+        // handler returns early on a zero amount (`$0E71 BEQ $0E89`) and a zero length leaves `$0460`
+        // already expired, so neither bends anything.
+        struct Window {
+          std::int32_t from = 0;
+          std::int32_t to = 0;
+          std::uint8_t length = 0;
+          std::int8_t semitones = 0;
+        };
+        std::vector<Window> windows;
+        std::int32_t disarmTick = -1;
+        bool armed = false;
+        for (const snes::Ff4Event& e : src.events) {
+          if (e.opcode == 0xD6) {
+            const std::int8_t semis = static_cast<std::int8_t>(e.raw[2]);
+            armed = semis != 0 && e.raw[1] != 0;
+            if (armed) {
+              Window w;
+              w.from = e.tick;
+              w.to = std::numeric_limits<std::int32_t>::max();
+              w.length = e.raw[1];
+              w.semitones = semis;
+              windows.push_back(w);
+            }
+          } else if (e.opcode == 0xE6) {
+            if (armed && !windows.empty()) {
+              windows.back().to = e.tick;
+              disarmTick = e.tick;
+            }
+            armed = false;
+          }
+        }
+        const auto windowFor = [&windows](std::int32_t tick) -> const Window* {
+          const Window* found = nullptr;
+          for (const Window& w : windows) {
+            if (tick >= w.from && tick < w.to) found = &w;
+          }
+          return found;
+        };
+
+        // The slides the conversion landed on this track, and the note ticks they could belong to.
+        std::map<std::int32_t, std::vector<const akao::Event*>> slidesByTick;
+        for (const akao::Event& e : dst.events) {
+          if (e.opcode != 0xA4) continue;
+          slidesByTick[e.tick].push_back(&e);
+          ++facts.totalSlides;
+          if (facts.firstTick < 0) {
+            facts.firstTrack = static_cast<int>(t);
+            facts.firstTick = e.tick;
+            facts.firstLength = e.raw[0];
+            facts.firstSemitones = static_cast<std::int8_t>(e.raw[1]);
+          }
+          if (facts.perTrackFirstSlide.count(static_cast<int>(t)) == 0) {
+            facts.perTrackFirstSlide[static_cast<int>(t)] = {e.tick, {e.raw[0], static_cast<std::int8_t>(e.raw[1])}};
+          }
+        }
+        std::set<std::int32_t> noteTicks;
+        for (const akao::Event& e : dst.events) {
+          if (e.category == akao::Category::Note) noteTicks.insert(e.tick);
+        }
+        // A slide that belongs to no note is the old "bent at the command" behaviour at a new tick.
+        for (const auto& entry : slidesByTick) {
+          if (noteTicks.count(entry.first) == 0) ++facts.slidesOffNoteTicks;
+        }
+
+        // ---- AND ONE SLIDE PER COVERED NOTE, EXACTLY - not one per command, not one per note --------
+        for (const akao::Event& e : dst.events) {
+          if (e.category != akao::Category::Note) continue;
+          const Window* w = windowFor(e.tick);
+          const auto at = slidesByTick.find(e.tick);
+          if (w == nullptr) {
+            ++facts.notesOutsideWindows;
+            AKSEQ_CHECK(at == slidesByTick.end());  // a note outside every window carries no slide
+            continue;
+          }
+          ++facts.coveredNotes;
+          AKSEQ_CHECK(at != slidesByTick.end());
+          AKSEQ_CHECK_EQ(at == slidesByTick.end() ? std::size_t{0} : at->second.size(), std::size_t{1});
+          if (at != slidesByTick.end()) {
+            // THE OPERANDS ARE THE ARMED ONES, not a stale set from an earlier command.
+            for (const akao::Event* s : at->second) {
+              AKSEQ_CHECK_EQ(static_cast<int>(s->raw[0]), static_cast<int>(w->length));
+              AKSEQ_CHECK_EQ(static_cast<int>(static_cast<std::int8_t>(s->raw[1])),
+                             static_cast<int>(w->semitones));
+            }
+          }
+        }
+        // THE DISARM, counted on the track that has one: these are the notes the report says must return
+        // to their own pitch.
+        if (disarmTick >= 0) {
+          for (const snes::Ff4Note& n : src.notes) {
+            if (n.tick >= disarmTick) ++facts.notesAfterDisarm;
+          }
+        }
+      }
+
+      std::printf("  %-16s %zu slide(s), %zu covered note(s), %zu note(s) after the disarm, "
+                  "%zu slide(s) off a note tick; first slide on track %d at tick %d = (%d, %+d)\n",
+                  label, facts.totalSlides, facts.coveredNotes, facts.notesAfterDisarm,
+                  facts.slidesOffNoteTicks, facts.firstTrack, facts.firstTick, facts.firstLength,
+                  facts.firstSemitones);
+      // THE FALSIFIER, in one line: the old conversion landed exactly one slide per `D6`, so
+      // `totalSlides == coveredNotes` is false for both songs and impossible to reach by accident.
+      AKSEQ_CHECK_EQ(facts.totalSlides, facts.coveredNotes);
+      AKSEQ_CHECK(facts.coveredNotes > 1);
+      AKSEQ_CHECK_EQ(facts.slidesOffNoteTicks, std::size_t{0});
+
+      // ---- AND THE MODEL AND THE BYTES MUST AGREE ON THE TICK ---------------------------------------
+      //
+      // AKAO's clock is advanced only by note/tie/rest bytes, so a control event written after a note's
+      // TIE is read at the tie's end, not at the note's start. `akao::encode` re-grids a track whose
+      // event ticks are behind the clock its own note bytes have reached - which is how a slide emitted
+      // after its note would export up to a whole note late while the MODEL still said tick 0: the model
+      // would look right, the app would sound right, and the exported PSF would bend on the wrong note.
+      // So this compares the re-decoded ticks, not the model's, and it is why the slide is emitted
+      // BEFORE its note's bytes.
+      {
+        const auto encoded = akao::encode(seq);
+        AKSEQ_CHECK(encoded.ok());
+        if (encoded.ok()) {
+          const auto back = akao::decode(encoded.value, 0);
+          AKSEQ_CHECK(back.ok());
+          if (back.ok()) {
+            std::vector<std::pair<int, int>> modelSlides;
+            std::vector<std::pair<int, int>> byteSlides;
+            for (const auto& track : seq.tracks) {
+              for (const auto& e : track.events) {
+                if (e.opcode == 0xA4) {
+                  modelSlides.emplace_back(e.tick, (e.raw[0] << 8) | e.raw[1]);
+                }
+              }
+            }
+            for (const auto& track : back.value.tracks) {
+              for (const auto& e : track.events) {
+                if (e.opcode == 0xA4) {
+                  byteSlides.emplace_back(e.tick, (e.raw[0] << 8) | e.raw[1]);
+                }
+              }
+            }
+            std::printf("  %-16s encode round trip: %zu slide(s) in the model, %zu in the bytes; first "
+                        "at tick %d / %d\n",
+                        label, modelSlides.size(), byteSlides.size(),
+                        modelSlides.empty() ? -1 : modelSlides.front().first,
+                        byteSlides.empty() ? -1 : byteSlides.front().first);
+            AKSEQ_CHECK_EQ(modelSlides.size(), byteSlides.size());
+            AKSEQ_CHECK(modelSlides == byteSlides);
+          }
+        }
+      }
+      return facts;
+    };
+
+    // ---- FABUL: the song the user named. Two armed tracks, five notes each, 16 notes after the E6 ----
+    const std::string fabulPath = findSpc("FF4SNES/20 Fabul.spc");
+    const SlideFacts fabul = inspectSlides(fabulPath, "20 Fabul");
+    if (fabul.ok) {
+      AKSEQ_CHECK_EQ(fabul.totalSlides, std::size_t{10});  // 5 covered notes x 2 tracks
+      AKSEQ_CHECK_EQ(fabul.coveredNotes, std::size_t{10});
+      AKSEQ_CHECK_EQ(fabul.firstTrack, 0);
+      AKSEQ_CHECK_EQ(static_cast<int>(fabul.firstTick), 0);
+      AKSEQ_CHECK_EQ(fabul.firstLength, 16);
+      AKSEQ_CHECK_EQ(fabul.firstSemitones, 2);
+      // "AND THEN RETURNING TO 0": the E6 at tick 768 leaves 32 notes on EACH armed track (37 notes
+      // minus the 5 covered ones), and not one of them carries a slide - 64 in all.
+      AKSEQ_CHECK_EQ(fabul.notesAfterDisarm, std::size_t{64});
+    }
+
+    // ---- ANOTHER MOON: the bends are the DRIVER, and the -24 dive lands on the note ---------------
+    //
+    // Track 7 is ONE note at tick 288 held by a tie, so the whole track lands exactly one slide - and
+    // its tick is the note's own, which is the difference between a dive and silence.
+    const std::string moonPath = findSpc("FF4SNES/40 Another Moon.spc");
+    const SlideFacts moon = inspectSlides(moonPath, "40 Another Moon");
+    const akao::Sequence moonSeq = [&]() {
+      const std::vector<std::uint8_t> spc = readAll(moonPath);
+      if (spc.empty()) return akao::Sequence{};
+      const auto converted = snes::decodeSpcToFf7(spc, snes::SnesConvertOptions{});
+      return converted.ok() ? converted.value : akao::Sequence{};
+    }();
+    if (moon.ok && moonSeq.tracks.size() > 7) {
+      std::int32_t noteTick = -1;
+      for (const akao::Event& e : moonSeq.tracks[7].events) {
+        if (e.category == akao::Category::Note) noteTick = e.tick;
+      }
+      AKSEQ_CHECK(noteTick > 0);  // the single note, after the two rests
+      const auto it = moon.perTrackFirstSlide.find(7);
+      AKSEQ_CHECK(it != moon.perTrackFirstSlide.end());
+      if (it != moon.perTrackFirstSlide.end()) {
+        std::printf("  Another Moon track 8: its one note is at tick %d and its slide is at tick %d, "
+                    "length %d, %+d semitones\n",
+                    noteTick, it->second.first, it->second.second.first, it->second.second.second);
+        AKSEQ_CHECK_EQ(static_cast<int>(it->second.first), static_cast<int>(noteTick));
+        AKSEQ_CHECK_EQ(it->second.second.first, 240);
+        AKSEQ_CHECK_EQ(it->second.second.second, -24);
+      }
+    }
+
+    // ---- WHAT THE PLAYER DOES WITH IT: a ramp inside every covered note, and the dive ON its note ---
+    //
+    // The event contract above is the model; this is the audible half. The Player builds one
+    // `CueKind::PitchSlide` ramp per `0xA4` (player.cpp:901-914) and the trace records the FRAME each
+    // cue was applied at, so "the bend is on the note" is a comparison of cue frames - which is what the
+    // user hears. The old output failed here in both songs: Fabul's notes 2..5 had no ramp at all, and
+    // Another Moon's dive ramped across the rests.
+    const auto traceSlides = [](const akao::Sequence& seq, int track,
+                                std::vector<std::uint64_t>& noteOnFrames,
+                                std::vector<std::pair<std::uint64_t, int>>& slideCues) {
+      if (seq.tracks.empty()) return;
+      akseq::play::PlayerOptions options;
+      options.loop = false;
+      options.sampleRate = 44100;
+      akseq::play::Player player(seq, options);
+      player.startCueTrace();
+      std::vector<std::int16_t> pcm(4096 * 2, 0);
+      std::vector<akseq::play::Player::CueRecord> recs(akseq::play::Player::kCueTraceMaxRead);
+      std::uint64_t cursor = 0;
+      for (int block = 0; block < 800; ++block) {
+        player.render(pcm.data(), 4096);
+        std::size_t n = 0;
+        std::uint64_t skipped = 0;
+        while ((n = player.peekCues(cursor, recs.data(), recs.size(), &cursor, &skipped)) > 0) {
+          for (std::size_t i = 0; i < n; ++i) {
+            if (recs[i].track != track) continue;
+            const std::string kind(akseq::play::cueKindName(recs[i].kind));
+            if (kind == "NoteOn") noteOnFrames.push_back(recs[i].frame);
+            if (kind == "PitchSlide") slideCues.emplace_back(recs[i].frame, recs[i].a);
+          }
+          if (n < recs.size()) break;
+        }
+      }
+    };
+
+    if (fabul.ok && !fabulPath.empty()) {
+      const std::vector<std::uint8_t> spc = readAll(fabulPath);
+      const auto converted = snes::decodeSpcToFf7(spc, snes::SnesConvertOptions{});
+      if (converted.ok()) {
+        std::vector<std::uint64_t> noteOnFrames;
+        std::vector<std::pair<std::uint64_t, int>> slideCues;
+        traceSlides(converted.value, 0, noteOnFrames, slideCues);
+        std::size_t notesWithRamp = 0;
+        std::size_t rampCues = 0;
+        std::size_t notesWithDeepBend = 0;
+        for (std::size_t i = 0; i + 1 < noteOnFrames.size(); ++i) {
+          bool ramp = false;
+          bool deep = false;
+          for (const auto& cue : slideCues) {
+            if (cue.first < noteOnFrames[i] || cue.first >= noteOnFrames[i + 1]) continue;
+            if (cue.second != 0) {
+              ++rampCues;
+              ramp = true;
+              if (cue.second == 32) deep = true;  // +2 semitones in 1/16ths
+            }
+          }
+          if (ramp) ++notesWithRamp;
+          if (deep) ++notesWithDeepBend;
+        }
+        std::printf("  Fabul track 1 through the Player: %zu note-on cue(s), %zu with a non-zero "
+                    "PitchSlide ramp in its own span (%zu reaching +2), %zu ramp cue(s)\n",
+                    noteOnFrames.size(), notesWithRamp, notesWithDeepBend, rampCues);
+        // FIVE of the track's notes are covered (the E6 is at tick 768, before the sixth) and EVERY one
+        // of them ramps all the way to the operand - the old output ramped ONCE.
+        AKSEQ_CHECK(notesWithRamp >= 5);
+        AKSEQ_CHECK(rampCues >= 5 * 8);
+        AKSEQ_CHECK(notesWithRamp <= 5);
+        // AND THE LAST BEND IS ON A COVERED NOTE, not left standing on a later one.
+        std::uint64_t lastBend = 0;
+        for (const auto& cue : slideCues) {
+          if (cue.second != 0) lastBend = std::max(lastBend, cue.first);
+        }
+        if (noteOnFrames.size() > 5) {
+          AKSEQ_CHECK(lastBend < noteOnFrames[5]);
+        }
+      }
+    }
+
+    if (moon.ok && !moonSeq.tracks.empty()) {
+      std::vector<std::uint64_t> noteOnFrames;
+      std::vector<std::pair<std::uint64_t, int>> slideCues;
+      traceSlides(moonSeq, 7, noteOnFrames, slideCues);
+      AKSEQ_CHECK(!noteOnFrames.empty());
+      int deepest = 0;
+      std::size_t cuesOnTheNote = 0;
+      for (const auto& cue : slideCues) {
+        if (cue.second == 0) continue;
+        deepest = std::min(deepest, cue.second);
+        if (!noteOnFrames.empty() && cue.first >= noteOnFrames.front()) ++cuesOnTheNote;
+      }
+      std::printf("  Another Moon track 8 through the Player: %zu note-on cue(s), the dive reaches %d/16 "
+                  "semitones, %zu ramp cue(s) at or after the note's own key-on\n",
+                  noteOnFrames.size(), deepest, cuesOnTheNote);
+      // -24 semitones in 1/16ths, and the dive has to be ON the note: the old 0xA4 at tick 0 ramped
+      // entirely across the two rests, so `cuesOnTheNote` was zero.
+      AKSEQ_CHECK_EQ(deepest, -384);
+      AKSEQ_CHECK(cuesOnTheNote >= 8);
+    }
+
+    // ---- AND THE WHOLE ROM, so the two songs above cannot be passing by luck ----------------------
+    //
+    // Every ROM song is converted and every `0xA4` in the result is checked twice: it must sit at a note
+    // tick of its own track (a slide that belongs to no note is the old "bent at the command" shape), and
+    // it must survive the encode round trip at the SAME tick and with the same operands. Eight songs in
+    // the corpus write `D6` (docs/24 section 13.1), and this is the sweep that says all eight are right
+    // rather than the two the user named.
+    {
+      std::size_t songsWithSlides = 0;
+      std::size_t slidesChecked = 0;
+      std::size_t slidesOffNotes = 0;
+      std::size_t tickOrOperandMismatches = 0;
+      std::size_t encodeFailures = 0;
+      for (const auto& entry : snes::listSnesSongs(rom)) {
+        const auto seq = snes::decodeSnesSongToFf7(rom, entry.index, snes::SnesConvertOptions{});
+        if (!seq.ok()) continue;
+        std::vector<std::pair<int, int>> modelSlides;  // (tick, operands) in track/stream order
+        bool any = false;
+        for (const auto& track : seq.value.tracks) {
+          std::set<std::int32_t> noteTicks;
+          for (const auto& e : track.events) {
+            if (e.category == akao::Category::Note) noteTicks.insert(e.tick);
+          }
+          for (const auto& e : track.events) {
+            if (e.opcode != 0xA4) continue;
+            any = true;
+            ++slidesChecked;
+            if (noteTicks.count(e.tick) == 0) ++slidesOffNotes;
+            modelSlides.emplace_back(e.tick, (e.raw[0] << 8) | e.raw[1]);
+          }
+        }
+        if (!any) continue;
+        ++songsWithSlides;
+        const auto encoded = akao::encode(seq.value);
+        if (!encoded.ok()) {
+          ++encodeFailures;
+          continue;
+        }
+        const auto back = akao::decode(encoded.value, 0);
+        if (!back.ok()) {
+          ++encodeFailures;
+          continue;
+        }
+        std::vector<std::pair<int, int>> byteSlides;
+        for (const auto& track : back.value.tracks) {
+          for (const auto& e : track.events) {
+            if (e.opcode == 0xA4) byteSlides.emplace_back(e.tick, (e.raw[0] << 8) | e.raw[1]);
+          }
+        }
+        if (byteSlides != modelSlides) ++tickOrOperandMismatches;
+      }
+      std::printf("  the whole ROM: %zu song(s) carry a slide, %zu slide(s) checked, %zu off a note "
+                  "tick, %zu encode/round-trip failure(s), %zu model/byte mismatch(es)\n",
+                  songsWithSlides, slidesChecked, slidesOffNotes, encodeFailures,
+                  tickOrOperandMismatches);
+      // EIGHT SONGS is the documented corpus (docs/24 section 13.1: 15 `D6` sites over 8 songs); if a
+      // ninth appears the sweep has to be re-read rather than silently widened.
+      AKSEQ_CHECK_EQ(songsWithSlides, std::size_t{8});
+      // MORE THAN ONE SLIDE PER SITE, which is the whole change: the corpus writes 15 `D6` commands and
+      // the conversion now lands 228 slides (measured), one per covered note.
+      AKSEQ_CHECK(slidesChecked > 15);
+      AKSEQ_CHECK_EQ(slidesOffNotes, std::size_t{0});
+      AKSEQ_CHECK_EQ(encodeFailures, std::size_t{0});
+      AKSEQ_CHECK_EQ(tickOrOperandMismatches, std::size_t{0});
+    }
   }
 
   return finish("ff4_import");

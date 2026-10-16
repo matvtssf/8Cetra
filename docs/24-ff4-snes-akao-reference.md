@@ -1004,11 +1004,11 @@ E9 PanLfoOff               0        0
 
 | FF4 | operands | which is which | events | songs | FF7 emitted today |
 |---|---|---|---|---|---|
-| `D6` PitchSlideOn | 3 | delay, length, semitones | 15 | 8 | `0xA4` PitchSlide (`:801-809`) |
+| `D6` PitchSlideOn | 3 | delay, length, semitones | 15 | 8 | `0xA4` PitchSlide **per note while armed** (`:801-809`, section 13.11) |
 | `D7` TremoloOn | 3 | **delay, RATE, DEPTH** | 1 | 1 | `0xB8` + `0xB9` (`:811-817`) |
 | `D8` VibratoOn | 3 | **delay, RATE, DEPTH** | **217** | **50** | `0xB4` + `0xB5` (`:819-823`) |
 | `D9` PanLfoOnWithDelay | 3 | **delay, RATE, DEPTH** | 2 | 1 | `0xBC` + `0xBD` (`:825-829`) |
-| `E6` PitchSlideOff | 0 | - | 11 | 6 | n/a |
+| `E6` PitchSlideOff | 0 | - | 11 | 6 | ends the arm: the notes after it get no `0xA4` (`$0E8A`, section 13.11) |
 | `E7` / `E8` / `E9` | 0 | the three Offs | **0 / 0 / 0 in a first pass** | 0 | `0xBA` / `0xB6` / `0xBE` |
 
 For scale, the FF7 twin (docs/10 section 10.4) is `0xB4` 1077, `0xB5` 1075, `0xB6` 7, `0xB8` 9, `0xB9` 7,
@@ -1589,6 +1589,60 @@ stopped a mislabelled capture, and it is now a mandatory gate before sampling. T
 own; the second ignored its `--timeout` for some minutes and then also exited on its own. No process was
 killed, and the Item B data used here is from a later, single-instance session that fingerprinted 8/8 as
 Cry in Sorrow.
+
+### 13.11 `PitchSlideOn` is an ARM, not an event: one bend per note, and `PitchSlideOff` ends it (2026-10-16)
+
+**The user's report:** *"When importing Fabul from FF4, the first pitch slide in works, but then the pitch stays
+at a high note when it should be repeating the slides on every note and then returning to 0"*, and then
+*"Another Moon also has pitch bends. not sure if Another Moon's pitch bends are a driver feature or if they're
+manually bent?"*
+
+**The second question first, because the snapshot answers it: the bends are the DRIVER.** Another Moon's track 7
+is `D6 PitchSlideOn (0, 240, 232)` at tick 0, then two rests, then **one** note (key 83, held by a 48-tick tie)
+at tick 288 — the written note never moves, and `232` read as a signed byte is **-24 semitones**. Track 4 is
+`D6 (0, 3, 2)`: a six-tick arpeggio figure (58, 70, 69, 81, 57, 69, 45, 57 …) in which every note bends +2
+semitones over its first three ticks. Nothing in either track bends by writing notes.
+
+**What the handler does with its three operands** (`$0E5F`, disassembled for this round):
+
+```
+$0E5F: BC        INC A                ; operand 1 + 1  -> the DELAY
+$0E60: D5 21 04  MOV !$0421+X,A
+$0E63: 3F 85 0C  CALL $0C85           ; operand 2      -> the LENGTH
+$0E66: D5 41 04  MOV !$0441+X,A
+$0E69: C4 30     MOV $30,A            ;   and the divide's dividend
+$0E6B: 3F 85 0C  CALL $0C85           ; operand 3      -> $0461 = the ARM BYTE
+$0E6E: D5 61 04  MOV !$0461+X,A       ;   the signed SEMITONE amount, and the arm test
+$0E71: F0 16     BEQ $0E89            ; a zero amount arms NOTHING
+...
+$0E81: D5 00 06  MOV !$0600+X,A       ; the 16-bit step increment, from $10C7
+```
+
+and, crucially, **the key-on path re-loads it**: `$0B9C`-`$0BAD` copies `$0421` into the live delay `$0440`,
+copies `$0441` into the live length `$0460`, and zeroes the accumulator `$0620/$0621`; `$0BF5`/`$0BF8` zero the
+bend `$0660/$0661`. The per-tick consumer at `$1156` then holds off for the delay, steps the accumulator once per
+tick for `length` ticks, and writes the sign-applied bend. So **every note keyed on while `$0461` is non-zero
+glides from its own pitch**, and `0xE6` (`$0E8A`: `MOV !$0461+X,A` with A=0) stops that. It is the same shape as
+`D8 VibratoOn`: an arm carrying (delay, length/rate, amount), re-started at every key-on.
+
+**What the converter did instead**, and why it produced exactly the reported symptom: it emitted ONE `0xA4
+PitchSlide` at the command's own tick and dropped `0xE6`. Fabul's first note bent and the rest did not (the
+Player zeroes a slide at every note-on), and Another Moon's -24 dive was written at tick 0 — i.e. across the two
+rests — so the note's own key-on reset the offset and the dive was inaudible. **It is now latched as state and
+one `0xA4` is emitted per covered note**, after that note's own bytes so the key-on's reset is applied first; the
+`E6` clears the latch. The delay is still dropped, because FF7's `0xA4` has no delay field — the glide starts at
+the note instead of `delay + 1` ticks into it, and that remains a counted loss (`lost an operand`, `0xD6`).
+
+**The measurements** (`tests/ff4_import.cpp` section [10], which fails against the previous output: 344 checks):
+
+| song | `D6` sites (delay, length, semitones) | slides landed, before -> after | notes after the `E6` | Player: notes with a ramp in their own span |
+|---|---|---|---|---|
+| 20 Fabul | t0 and t1, `(6, 16, +2)`; `E6` at 768 | 2 -> **10** (5 notes x 2 tracks) | 64, none with a slide | 1 -> **5**, 80 ramp cues |
+| 40 Another Moon | t4 `(0, 3, +2)`, t7 `(0, 240, -24)` | 2 -> **161** (every note of both tracks) | no `E6` in the song | t7's dive: 0 cues at/after the note -> **256**, reaching -384/16 semitones |
+
+**The two `E6` duties are now both discharged**: "repeating the slides on every note" is the per-note emission,
+and "returning to 0" is the disarm — plus, for the notes inside a window, the Player's own note-on reset, which
+is the same thing the driver does.
 
 ## The endless loop's pass count, per track (2026-10-11)
 

@@ -534,6 +534,22 @@ struct TrackWalk {
   // the per-instrument transpose is keyed by (see `transposedSemitones`).
   int sampleId = -1;
   double carry = 0.0;
+  // ---- THE FF4 PITCH SLIDE IS A STATE, NOT AN EVENT -----------------------------------------------
+  //
+  // `0xD6 PitchSlideOn` does not bend anything where it stands: docs/24 section 11.1 reads its handler
+  // (`$0E5F`) storing operand 1 + 1 at `$0421` (the delay), operand 2 at `$0441` (the length) and
+  // operand 3 at `$0461` - which is BOTH the arm test (`$0AB3`, `$1156`: zero means no slide) and the
+  // SIGNED semitone amount (the sign is applied at `$119B`). The key-on path then re-loads those two
+  // countdowns and ZEROES the accumulated bend (`$0B9C`-`$0BAD` and `$0BF5`), so EVERY note played
+  // while the command is armed glides from its OWN pitch by `semitones` over `length` ticks and holds
+  // there; `0xE6 PitchSlideOff` (`$0E8A`, clearing `$0461`) ends it, and the notes after it are plain.
+  //
+  // That is FF7's `0xA4` exactly: the Player resets its pitch offset at every note-on
+  // (player.cpp:1044) and `0xA4` ramps to an absolute offset over `length` ticks. So the operands are
+  // LATCHED here and one `0xA4` is emitted per note (see `emitArmedPitchSlide`).
+  bool slideArmed = false;
+  std::uint8_t slideLength = 0;
+  std::int8_t slideSemitones = 0;
   int level = 0;
   std::array<std::uint16_t, kFf4LoopLevelMax> loopStart{};
   std::array<std::uint8_t, kFf4LoopLevelMax> loopIncrement{};
@@ -611,6 +627,14 @@ class SongDecoder {
           "the notation is PLACED, so a part at the edge of the range loses part of its transpose at the "
           "limit; the notes are at the limit, not where the transpose asked for");
     }
+    if (slidesLanded_ > 0) {
+      diagnostics_->push_back(
+          "FF4 pitch slides: " + std::to_string(slidesLanded_) +
+          " note(s) carry an 0xA4 PitchSlide, one per key-on while 0xD6 PitchSlideOn was armed, so every "
+          "note covered by the command bends from its own pitch and the notes after 0xE6 PitchSlideOff do "
+          "not - which is what the FF4 driver does (`$0B9C-$0BAD` re-loads the arm at every key-on, "
+          "`$0E8A` clears it)");
+    }
   }
 
   // ONE FF4 `0xEA` OR `0xEB`, AS THE PER-CHANNEL FACT IT IS. docs/31 section 3.4: those handlers set and
@@ -659,6 +683,8 @@ class SongDecoder {
   }
 
   std::int32_t emitNote(TrackWalk& walk, int key, int length, Category category);
+  // THE SLIDE A NOTE OWES while `0xD6 PitchSlideOn` is armed, written BEFORE the note's own bytes.
+  void emitArmedPitchSlide(TrackWalk& walk, std::int32_t noteTick);
   void convertCommand(TrackWalk& walk, std::uint8_t opcode,
                       const std::array<std::uint8_t, 3>& args);
   void pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category, const char* mnemonic,
@@ -696,6 +722,9 @@ class SongDecoder {
   // Note keys the FF7 key space could not hold, counted in `emitNote` and reported once. See the line
   // there: a clamped key is a partially applied transpose, and it used to be silent.
   std::size_t clampedNoteKeys_ = 0;
+  // The `0xA4` ramps landed by `emitArmedPitchSlide`, counted so the per-song report can say how many
+  // notes carried the armed slide rather than only that the command was seen.
+  std::size_t slidesLanded_ = 0;
 };
 
 void SongDecoder::pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category,
@@ -799,6 +828,26 @@ std::int32_t SongDecoder::emitNote(TrackWalk& walk, int key, int length, Categor
   return emitted;
 }
 
+void SongDecoder::emitArmedPitchSlide(TrackWalk& walk, std::int32_t noteTick) {
+  if (!walk.slideArmed || walk.ff7 == nullptr) return;
+  // BEFORE THE NOTE'S BYTES, AND THAT IS NOT A DETAIL. AKAO's clock is advanced by the note/tie/rest
+  // bytes alone (akao_seq.cpp), so a control event written after a note is READ at that note's end - and
+  // a note longer than one FF7 length is written as a note PLUS A TIE, which would push the slide a whole
+  // note late. Measured before this ordering: Fabul's first slide re-decoded at tick 144 instead of 0 and
+  // Another Moon's at 6 instead of 0, i.e. the MODEL was right and the EXPORTED BYTES bent the wrong note
+  // (the check is the encode round trip in tests/ff4_import.cpp section [10]).
+  //
+  // The Player still starts the ramp from the note's own pitch, which is the property the ordering was
+  // originally chosen for: a note-on RESETS the pitch offset (player.cpp:1044) and cues its own reset at
+  // the note's frame (:1062), while every `0xA4` ramp cue is emitted at a LATER tick (:907-911) - and
+  // `cues_` is stably sorted by frame (:1108). So the reset lands first whatever the stream order, and no
+  // frame carries both.
+  const std::array<std::uint8_t, 2> raw{walk.slideLength,
+                                        static_cast<std::uint8_t>(walk.slideSemitones)};
+  pushFf7(walk, 0xA4, Category::Control, "PitchSlide", noteTick, raw);
+  ++slidesLanded_;
+}
+
 void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
                                  const std::array<std::uint8_t, 3>& args) {
   const std::int64_t tick = walk.tick7;
@@ -892,12 +941,34 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       break;
     }
     case 0xD6: {
-      const int limit = std::clamp<int>(args[1], 0, 255);
-      if (limit != static_cast<int>(args[1])) {
+      // ---- THE ARM, LATCHED RATHER THAN EMITTED WHERE IT STANDS -------------------------------------
+      //
+      // The user's report: "the first pitch slide in works, but then the pitch stays at a high note when
+      // it should be repeating the slides on every note and then returning to 0" (20 Fabul), and Another
+      // Moon's dive is the same shape. The old code emitted ONE `0xA4` at the command's own tick and
+      // dropped `0xE6`: MEASURED against it, Fabul landed 2 slides where 10 notes are covered - so only
+      // the first note bent, because the Player re-zeroes a slide at every note-on (and the target driver
+      // HOLDS the offset, which is what "stays at a high note" is) - and Another Moon's -24 dive was
+      // written at tick 0, i.e. across the two rests, so the note's own key-on reset it and the dive never
+      // reached the note at all.
+      //
+      // WHAT THE DRIVER ACTUALLY DOES is `TrackWalk::slideArmed`'s comment: the operands are STORED, and
+      // every key-on re-loads them and zeroes the bend, so each note covered by the command glides from
+      // its own pitch. One `0xA4` per note is that behaviour (see `emitArmedPitchSlide`), and `0xE6`
+      // below ends it - which is the "returning to 0" half of the report.
+      walk.slideLength = static_cast<std::uint8_t>(std::clamp<int>(args[1], 0, 255));
+      walk.slideSemitones = static_cast<std::int8_t>(args[2]);
+      // A ZERO SEMITONE AMOUNT IS NOT A SLIDE: `$0E6E` stores it at `$0461`, which is the arm test, and
+      // the handler itself returns early on it (`$0E71 BEQ $0E89`). A LENGTH OF ZERO is the same outcome
+      // from the other end - `$0460` is then already expired and the consumer never steps (`$1166`) -
+      // and it must not be emitted either, because FF7's `0xA4` reads a length of 0 as 256 ticks.
+      walk.slideArmed = walk.slideSemitones != 0 && walk.slideLength != 0;
+      if (walk.slideLength != args[1]) {
         tally(clamped_, 0xD6, "the FF4 pitch-slide length is clamped to 0..255");
       }
-      const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(limit), args[2]};
-      pushFf7(walk, 0xA4, Category::Control, "PitchSlide", tick, raw);
+      tally(folded_, 0xD6,
+            "FF4's PitchSlideOn is a STATE the driver re-loads at every key-on ($0B9C-$0BAD), so it "
+            "becomes one 0xA4 PitchSlide per note it covers rather than one bend at the command");
       tally(operandDropped_, 0xD6, "the pitch-slide delay has no FF7 equivalent");
       break;
     }
@@ -1058,7 +1129,14 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       tally(dropped_, opcode, "a no-op with no FF7 equivalent");
       break;
     case 0xE6:
-      tally(dropped_, 0xE6, "FF7's 0xA4 PitchSlide is one-shot and has no matching off");
+      // THE OTHER HALF OF THE REPORTED BUG. `$0E8A` clears `$0461`, which is the slide's arm byte, so
+      // the notes after this point glide no more - the pitch they start on is their own. FF7 has no
+      // "stop the slide" command because `0xA4` is one-shot per note, so the state is simply dropped
+      // here and the per-note emission stops with it.
+      walk.slideArmed = false;
+      tally(folded_, 0xE6,
+            "PitchSlideOff ends the armed slide (the driver's $0E8A clears $0461), so the notes after it "
+            "carry no 0xA4 and return to their own pitch");
       break;
     case 0xDD: {
       const std::uint8_t gainRate = args[0] & 0x1Fu;
@@ -1270,6 +1348,12 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
         if (build != nullptr) {
           // THE TRANSPOSE IS APPLIED ONLY ON THE WAY OUT. The note the target is told to play is the one the
           // user asked for, while the source's own note - and therefore the source's pitch - is untouched.
+          const std::int32_t noteTick = static_cast<std::int32_t>(walk.tick7);
+          // THE ARMED SLIDE LANDS ON THIS NOTE, and it is written BEFORE the note's own bytes: AKAO's
+          // clock is advanced by the note/tie/rest bytes, so a control event placed after a note (or after
+          // the tie a long note splits into) is READ at that note's END. `emitArmedPitchSlide` carries the
+          // rest of the reasoning, including why the Player still starts the ramp from the note's pitch.
+          emitArmedPitchSlide(walk, noteTick);
           walk.tick7 += emitNote(walk, key + transposedSemitones(walk), length, Category::Note);
         }
       } else if (noteIndex == kFf4TieIndex) {
