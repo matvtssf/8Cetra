@@ -348,9 +348,32 @@ void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
   if (sampleView_ != nullptr) sampleView_->setBank(bank);
   const std::size_t count = bank == nullptr ? 0 : bank->articulationCount();
 
+  // THE BANK'S OWN NAMES WIN WHEN IT HAS THEM -- and this is the defect the user reported as "the instrument
+  // bank itself only shows what song is loaded which is not how FF4 or FF7 does it".
+  //
+  // `names` is the FF7 NAME CATALOGUE: 128 PlayStation instruments ("Sine Wave Mid", "Bsine", "prophet",
+  // "moog"), keyed by index. A SOURCE GAME'S OWN BANK carries the names of its own samples in
+  // `articulationNames` -- `buildFf6BankForImport` fills all 71 from `FF6SNES/sample_library.json`, the same
+  // file the namer writes -- and nothing here was reading them. MEASURED with `--snes-song 5 --replace-bank`:
+  // the bank reported "71 articulation(s)" while the Samples tab was headed "SAMPLES (71)" and listed FF7's
+  // names, sample 0 (an 84-byte BRR at 0x2000, unity key 77) being called "Sine Wave Mid".
+  //
+  // A PSF bank's `articulationNames` is EMPTY by construction (see that field's comment in `akao_bank.h`): the
+  // FF7 bank's names live in the user's `instruments.json`, keyed by PROGRAM, which is exactly `names` here.
+  // So the fallback is not a special case -- it is the FF7 path, unchanged.
+  akseq::config::InstrumentNames effective = names;
+  if (bank != nullptr && !bank->articulationNames.empty()) {
+    effective = akseq::config::InstrumentNames{};
+    for (std::size_t i = 0; i < bank->articulationNames.size(); ++i) {
+      if (!bank->articulationNames[i].empty()) {
+        effective.set(static_cast<int>(i), bank->articulationNames[i]);
+      }
+    }
+  }
+
   // ONE call builds the model, so the names.json migration cannot be half-applied: every name attaches
   // to the SAMPLE at its index, and each instrument then defaults to its single assigned sample's name.
-  model_ = akseq::config::modelFromBank(count, names);
+  model_ = akseq::config::modelFromBank(count, effective);
 
   // The bank's own hardware numbers are copied into the sample records so a view can report them
   // without holding the bank — the same thing the Win32 shell did, for the same reason.
@@ -607,9 +630,13 @@ void InstrumentPanel::rebuildList() {
       // not.
       QString name;
       if (bankOwnsTheList) {
-        name = QString::fromStdString(
-                   bank_->nameForArticulation(bank_->articulationForProgram(program)))
-                   .trimmed();
+        // A PER-SONG MAP HAS NO SAY IN THE LIBRARY LIST: the row IS an articulation index there, so asking
+        // `articulationForProgram` would answer with a different song's slot for that number and put the wrong
+        // name on the row. See `listedPrograms`.
+        const std::size_t articulation =
+            bank_->programMapIsPerSong ? static_cast<std::size_t>(program)
+                                       : bank_->articulationForProgram(program);
+        name = QString::fromStdString(bank_->nameForArticulation(articulation)).trimmed();
       }
       if (name.isEmpty()) {
         name = QString::fromStdString(model_.labelForProgram(program)).trimmed();
@@ -654,6 +681,16 @@ bool InstrumentPanel::bankCarriesNames() const {
 std::vector<int> InstrumentPanel::listedPrograms() const {
   std::vector<int> programs;
   if (bankCarriesNames()) {
+    // A PER-SONG MAP CANNOT DESCRIBE THE BANK, so the LIBRARY is the list. FF6 fills `programMap` from ONE
+    // song's slot table (`$DC`'s operand is an SRCN and its meaning is per song), so walking the map showed the
+    // 15 programs that song names and hid the other 56 of the bank's 71 samples -- the user's "the instrument
+    // bank itself only shows what song is loaded which is not how FF4 or FF7 does it". FF4's map is the bank's
+    // own, so it keeps the walk below and lists everything it can play.
+    if (bank_->programMapIsPerSong) {
+      programs.reserve(bank_->articulationCount());
+      for (std::size_t i = 0; i < bank_->articulationCount(); ++i) programs.push_back(static_cast<int>(i));
+      return programs;
+    }
     // THE BANK'S OWN INSTRUMENTS, in program order. `programMap` is keyed by the number a ProgramChange
     // carries (the FF4 sample id) and valued by the articulation it selects, so the entries that are not -1
     // are exactly the instruments this bank can play.

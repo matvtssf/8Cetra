@@ -3060,6 +3060,12 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
                                      "built rather than a silent one";
     return nullptr;
   }
+  // THIS MAP DESCRIBES ONE SONG, NOT THE BANK. The loop above walked `ff6LibraryRowFor(songIndex, program)`,
+  // so the entries are the 15 or so programs THIS song names and every other program is -1 -- while the bank
+  // itself holds all 71 library samples. The interface needs that distinction to list the LIBRARY rather than
+  // the song, which is the user's report: "the instrument bank itself only shows what song is loaded which is
+  // not how FF4 or FF7 does it". See the field's comment in `akao_bank.h`.
+  bank.programMapIsPerSong = true;
   // FILLED BEFORE THE SUMMARY SO THE SUMMARY CAN CARRY IT: a program that resolved to no
   // articulation is a fact about this song's bank, not a footnote.
   std::string unresolvedNote;

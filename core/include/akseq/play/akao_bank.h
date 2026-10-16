@@ -181,6 +181,20 @@ struct AkaoBank {
   // names like they do in FF7". Parallel to `articulations`; a name may be empty.
   std::vector<std::string> articulationNames;
 
+  // WHETHER `programMap` DESCRIBES ONE SONG OR THE WHOLE BANK -- and the interface needs to know, because it
+  // decides what the instrument list is.
+  //
+  // FF4's map is PROPERTY OF THE BANK: a `ProgramChange` carries an FF4 sample id and always means the same
+  // sample, so the entries that are not -1 ARE the bank's instruments and the list can show them all.
+  //
+  // FF6's map is PROPERTY OF THE SONG. `$DC ProgramChange`'s operand is written straight into SRCN, and which
+  // library row that sample number is depends on the song's slot table (`ff6LibraryRowFor(song, program)`), so
+  // `buildFf6BankForImport` fills the map from ONE song's table and every other entry stays -1. Listed from the
+  // map, that is the user's report: "the instrument bank itself only shows what song is loaded which is not how
+  // FF4 or FF7 does it" -- 15 rows of the 71 the bank actually holds. With this flag the interface lists the
+  // LIBRARY instead, which is what the bank is.
+  bool programMapIsPerSong = false;
+
   [[nodiscard]] std::size_t articulationCount() const noexcept { return articulations.size(); }
 
   // WHICH ARTICULATION A `ProgramChange` SELECTS. One derivation, used by the Player to sound a note and
