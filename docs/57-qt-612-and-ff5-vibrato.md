@@ -591,13 +591,29 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    * **THE COUNTER RUNS TO EXPIRY.** Reloads happen from value **1** (181 of 189), not from a reset part-way:
      the driver processes the next note byte when the counter reaches zero.
 
-   **THE ONE READING THAT DOES NOT FIT**, and it is the whole of the remaining string question: in one 150-
-   second capture voice 4's **96-value reloads were spaced 54.0 ticks** (min 54.0, median 54.0) while its
-   192-value reloads were spaced 191.5 -- and the pitch detector's independent 0.9152 s is 54.0 ticks too. A
-   second capture of the same length did not reproduce a 96-value stretch at all (it showed `{24: 150, 192:
-   30, 144: 4, 48: 2, 96: 1}`), so the 54 is currently **one run against one run** and is not yet a finding.
-   What would settle it is a targeted run: watch for the 96-value stretch, and log the counter's value at
-   every reload with its emulated timestamp so the gap and the expiry are read from the same events.
+   **THE ONE READING THAT DOES NOT FIT**, and it is the whole of the remaining string question: in one capture
+   voice 4's **96-value reloads were spaced 54.0 ticks** (min 54.0, median 54.0) while its 192-value reloads
+   were spaced 191.5 -- and the pitch detector's independent 0.9152 s is 54.0 ticks too. **THAT 54.0 IS
+   SUSPECT AND IS NOT A FINDING YET**, for three reasons, all of them mine:
+   * that run printed its gaps using a tick rate it had *estimated from the decrement counts* (`67.09/s`,
+     which is wrong); recomputed at the law's 59.03 the same gaps are **47.5 ticks**, not 54;
+   * a 220-second re-run of the same voice produced **227 reloads with the spacing EQUAL to the value** --
+     157 gaps into a 24-reload with a median of **23.6 ticks**, and 192-value reloads at **191.5** -- and
+     only **ONE** 96-value reload in the whole run (histogram `{24: 158, 192: 58, 144: 5, 32: 2, 48: 2,
+     96: 1, 16: 1}`);
+   * so the 96-value stretch is sampled once against once, and the two runs disagree.
+   **The possible mechanisms are named so the next round does not start over**: the reload always happens
+   from value **1** (181 of 189 in one run), so the counter DOES run to expiry; the driver's per-voice advance
+   is a **multi-pass bitmask loop**, `$03B2 LSR $02 / BCC $03E0 ... $03E0 ASL $BF / BNE $03B2`, gated by
+   `$B9` (plus `$BA`/`$BB`) and reloaded into `$02` once per tick at `$032C` -- a structure that *can* advance
+   one voice more than once per tick, which is the only shape found that would make a 96-value counter expire
+   in 48. What is needed is the counter's value traced continuously through one 96-value note, not more
+   reload-gap statistics.
+
+   **WHAT IS CONFIRMED FOR CERTAIN, and it is most of the song**: the 24-value notes are spaced **23.6 ticks**
+   and the 192-value notes **191.5**, in two separate captures, both equal to their value. So the harp, the
+   flute's loop and the strings' long rests all match the cartridge exactly; only the 96-tick string notes are
+   unconfirmed.
 
    **SO THE NEXT MEASUREMENT IS THAT TARGETED RUN, not another onsets pass.** Every pitch-based number in this
    section is suspect in both directions -- a bend or a tie holds one pitch across several notes (so several
