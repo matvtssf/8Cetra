@@ -45,7 +45,8 @@ pwsh -File tools\mesen_launch.ps1 -Rom "FF5SNES\107 The Battle.spc" -TimeoutSeco
 
 | probe | what it measures |
 |---|---|
-| `ff5_oracle_pitch.py --seconds 20 [--voice N] [--skip S]` | the CARTRIDGE's own per-voice pitch (`$x2/$x3`), SRCN and envelope over time. This is the reference for every pitch claim. |
+| `ff5_oracle_pitch.py --seconds 20 [--voice N] [--skip S]` | the CARTRIDGE's own per-voice pitch (`$x2/$x3`), SRCN and envelope over time. This is the reference for every pitch claim. **A PITCH CHANGE IS NOT A NOTE**: a bend or a tie holds one pitch across several notes and a repeated pitch reads as two notes that never started, so use it for pitch and never for spacing. |
+| `ff5_oracle_counters.py --seconds 150 [--voice N] [--ticks-per-second R]` | **THE NOTE SPACING, from the driver's own duration counters at `$3C + 2*voice`** — reload value = the written length, gap between reloads = what the cartridge plays, both in ticks with no tempo or onset model involved. Refuses to run unless the duration table at ARAM `$192F` matches FF5's, which also proves the emulator is on the snapshot's song. Use THIS for any "notes are too long/short" claim. |
 | `ff5_mcp.py --spc <spc> --call <tool> --args <json>` | any `akseq-mcp` tool against an FF5 snapshot, with the application's stdout sent to a FILE (a pipe deadlocks the launch — see docs/57 §1) |
 | `ff5_loops.py --spc <spc>` | the converted sequence's per-track loop structure: event count, end tick, loop flag, loop point, and every `0xC8`/`0xC9`/`0xCA` opcode with its tick |
 | `ff5_export_1to1.py --spc <spc> [--psf out.psf]` | the export check: export, reload, and compare every track's `(tick, opcode, key)` against the import, with the advisory fields reported separately |
