@@ -467,8 +467,12 @@ sides, and the user's "I'm not hearing vibrato" is the evidence that at least on
   are per-sample.
 * **DELAY.** FF4's delay operand is dropped for `D9` and carried for `D7`/`D8`. **CLOSED 2026-10-16
   (section 13.12): the unit is `operand1 + 1` SEQUENCE TICKS**, not frames - the emitted `0xB4`/`0xB8`
-  operand is now the source operand plus one and needs no timebase conversion at all. FF5's row in
-  docs/44 section 11.17 reaches the same conclusion for its own driver.
+  operand is now the source operand plus one and needs no timebase conversion at all.
+  **THE FF5 SIDE IS NOT SETTLED BY THIS AND MUST NOT BE "ALIGNED" TO IT.** docs/44 section 11.17 leaves the
+  FF5 fade length and vibrato delay RAISED ("the UNIT IS NOT ESTABLISHED", with an earlier revision's
+  tick-rate reading withdrawn), while `akao_snes_v3_convert.cpp` `case 0xD7` still carries the same
+  frames->ticks form this section removes from FF4. Two different drivers, two different measurements, no
+  transfer: settling FF5 needs its own poll of `$0160`, the way section 13.12 polled `$0400` here.
 
 **Method for the audit** (resumable): for each of the three commands, decode a song that uses it, print the
 FF4 operands beside the emitted FF7 operands and the player's derived frequency/amplitude, then measure the
