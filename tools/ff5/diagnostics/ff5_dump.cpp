@@ -62,9 +62,15 @@ bool parse(int argc, char** argv, Args* out) {
   if (argc < 3) return false;
   out->mode = argv[1];
   out->song = static_cast<std::size_t>(std::atoi(argv[2]));
-  if (argc > 3 && std::strcmp(argv[3], "-") != 0) out->track = std::atoi(argv[3]);
-  if (argc > 4) out->tick = std::atoi(argv[4]);
-  if (argc > 5) out->window = std::atoi(argv[5]);
+  // THE POSITIONAL FIELDS STOP AT `--spc`. MEASURED, and it cost a wrong reading: `src 51 --spc file` gave
+  // `atoi("--spc") == 0`, so the dump silently reported TRACK 0 ONLY -- and the conclusion drawn from it
+  // ("this song has no `$F3`") was an artefact of the filter, not a fact about the song.
+  const auto positional = [&](int index) {
+    return index < argc && std::strcmp(argv[index], "--spc") != 0;
+  };
+  if (positional(3) && std::strcmp(argv[3], "-") != 0) out->track = std::atoi(argv[3]);
+  if (positional(4)) out->tick = std::atoi(argv[4]);
+  if (positional(5)) out->window = std::atoi(argv[5]);
   return true;
 }
 
@@ -77,31 +83,46 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::vector<std::uint8_t> rom = readFile("FF5SNES/Final Fantasy V (Japan).sfc");
-  if (rom.empty() || !snes::probeFf5Rom(rom).isFf5Rom) {
-    std::printf("SKIP: no FF5 ROM fixture\n");
-    return 3;
+  // `--spc <file>` READS THE REAL SNAPSHOT instead of synthesising one from the ROM. The two paths differ on
+  // some tracks (docs/48), so a claim about a song's own bytes has to say which one it was measured on.
+  std::vector<std::uint8_t> spcBytes;
+  std::string spcPath;
+  for (int i = 1; i + 1 < argc; ++i) {
+    if (std::strcmp(argv[i], "--spc") == 0) spcPath = argv[i + 1];
   }
-  if (args.song >= snes::kFf5RomSongs.size()) return 2;
-
-  const auto spc = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[args.song]);
-  if (!spc.ok()) {
-    std::printf("SKIP: no SPC for song %zu\n", args.song);
-    return 3;
+  if (!spcPath.empty()) {
+    spcBytes = readFile(spcPath.c_str());
+    if (spcBytes.empty()) {
+      std::printf("SKIP: cannot read %s\n", spcPath.c_str());
+      return 3;
+    }
+  } else {
+    if (rom.empty() || !snes::probeFf5Rom(rom).isFf5Rom) {
+      std::printf("SKIP: no FF5 ROM fixture\n");
+      return 3;
+    }
+    if (args.song >= snes::kFf5RomSongs.size()) return 2;
+    const auto built = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[args.song]);
+    if (!built.ok()) {
+      std::printf("SKIP: no SPC for song %zu\n", args.song);
+      return 3;
+    }
+    spcBytes = built.value;
   }
   snes::Ff5DecodeOptions dopt;
   dopt.jumpBaseFromZeroPage = true;
-  const auto song = snes::decodeFf5SpcSong(spc.value, dopt);
+  const auto song = snes::decodeFf5SpcSong(spcBytes, dopt);
   if (!song.ok()) {
     std::printf("FAIL: the FF5 decode refused the song\n");
     return 1;
   }
-  snes::Ff5ConvertOptions copt;
-  const auto seq = snes::decodeFf5SpcToFf7(spc.value, copt);
+  const auto seq = snes::decodeFf5SpcToFf7(spcBytes, snes::Ff5ConvertOptions{});
   if (!seq.ok()) {
     std::printf("FAIL: the conversion refused the song\n");
     return 1;
   }
-  const std::string title(snes::kFf5RomSongs[args.song].title);
+  const std::string title =
+      spcPath.empty() ? std::string(snes::kFf5RomSongs[args.song].title) : spcPath;
   std::printf("song %zu \"%s\": %zu decoded track(s), %zu converted track(s), source notes=%zu\n",
               args.song, title.c_str(), song.value.tracks.size(), seq.value.tracks.size(),
               song.value.noteCount);

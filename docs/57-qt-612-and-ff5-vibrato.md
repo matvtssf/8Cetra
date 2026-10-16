@@ -445,15 +445,41 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    our model  0.0174546 s per tick (status: 71.6146 BPM at PPQN 48) =  57.29 ticks/s
    ```
 
-   so **our tempo for this song is 9.3 % FAST** (71.61 BPM where the cartridge plays 65.55). The frame clock is
-   exact to one frame -- 16.6 ms, 1.8 % of the gap -- so 9.3 % is outside its error, and the converter's own
-   tempo comment already says the law's shape "REMAINS OPEN". **It does not explain the strings on its own**:
+   ~~so **our tempo for this song is 9.3 % FAST**~~ -- **SUPERSEDED, see the bullet list below: this reading
+   assumed the strings' 0.9152 s gap was 48 ticks, and the HARPS own gaps put our tempo within 3 %.** The
+   arithmetic is left here rather than deleted because the correction is the point. The frame clock is
+   exact to one frame -- 16.6 ms, 1.8 % of the gap -- so the 9.3 % was outside ITS error, but the tick
+   correspondence it rested on was wrong. **It does not explain the strings on its own**:
    our 96-tick gaps against the cartridge's 48-tick ones are a factor of two IN TICKS, so the passage is
    spaced twice as far apart as the cartridge's on top of a 9 % tempo error. Both need the next round.
 
    What is NOT yet done is the alignment that makes these findings rather than coincidences: a specific voice
    tied to a specific track with the tick timeline anchored at the load, and the ties (which the drill folds
    into one span) separated from the note lengths.
+
+   **AND TWO PIECES OF THAT ALIGNMENT LANDED, plus one tool bug that had produced a wrong reading.**
+   * **Voice ↔ track is 1:1.** Sampled in the first emulated second, the only voices sounding are 1, 2 and 3,
+     all on SRCN 34 — the harp — and our tracks 1–3 are exactly the harp tracks, all three of which begin
+     with notes at tick 0. So a cartridge voice can be compared with its track directly.
+   * **The harp's timing MATCHES ours**, which kills the simplest reading of "the harp should be delaying a
+     bit": voices 1 and 2 both start together, and their onsets are **0.399–0.416 s** apart while our harp
+     tracks' notes are **24 ticks** apart — 24 × 0.0174546 = **0.4189 s**, within 3 %. So the opening tempo
+     is right and the three harp channels are not staggered on the cartridge either.
+   * **The strings still do not reconcile, and now with a number.** Their onsets are **0.9152 s** apart while
+     our track 4's notes are **96 ticks** — implying 0.00953 s per tick, roughly HALF the 0.0166–0.0173 the
+     harp implies **in the same capture on the same clock**. Our durations are faithful to the bytes: the real
+     `.spc`'s track 4 is `$21BF` `0x6B`, `$21C0` `0x5C`, `$21C1` `0x20` …, every one with duration index 2 →
+     `0x60` = 96 ticks, and those opcodes decode to keys 79/78/74 exactly as printed.
+   * **It is NOT a dropped tempo change**, which was the first suspicion and is now ruled out: all seven `$F3`
+     commands are emitted (`0xE8` at ticks 3632, 3656, 3680, 3728, 3752, 3776, 3824; periods 15397, 14930,
+     14464, 13997, 13531, 13064, 15864) — a real local move of about ±18 %, right where the strings enter.
+   * **The tool bug, recorded because it produced a confident wrong answer**: `ff5_dump.cpp` read its
+     optional positional fields without skipping `--spc`, so `src 51 --spc file` became
+     `track = atoi("--spc") = 0` and reported **track 0 only**. The conclusion drawn from it — "this song has
+     no `$F3` at all" — was an artefact of that filter. The positional parse now stops at `--spc`.
+   * **The "our tempo is 9.3 % fast" reading in §8 item 1 is SUPERSEDED by the harp's**, and is left visible
+     rather than deleted so the correction can be read: it came from assigning the strings' 0.9152 s gap to 48
+     ticks, and the harp's own gaps put our tempo within 3 %.
 
    The reference MIDI CANNOT stand in: `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight tracks
    against the MIDI's eight and the best pairing is 72 hits out of 643 notes, so that file is a hand
