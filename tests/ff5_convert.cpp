@@ -282,6 +282,51 @@ int main() {
     check(oldDepthWorst > 127, "the old raw-depth mapping (240) fails the over-swing check");
   }
 
+  // --- THE TEMPO LAW ASSUMES `dp $9C == $80`, AND THAT IS NOW CHECKED RATHER THAN ASSUMED ------------
+  //
+  // The driver's tempo is `sub_0304`: `delta` is computed from `dp $9C` and `dp $7D`, added to the 8-bit
+  // accumulator `dp $7E` once per driver sub-tick, and a CARRY is one musical tick. When `$9C == $80` the
+  // `EOR #$80` makes the product zero, the `$9C.7` branch adds the operand, and `delta` IS `dp $7D` -- which
+  // is the law this converter implements. With any other `$9C` the delta is scaled by `($9C ^ $80) * $7D / 256`
+  // and **the converter would be wrong**, silently, for that song.
+  //
+  // MEASURED: `$9C = 0x80` in 68 of 68 `FF5SNES/*.spc`. This is the guard for that: it walks the fixtures
+  // present and FAILS the day one arrives with a different scale, which is the day the general law has to be
+  // written. A check that only ever confirms the existing corpus is still worth having when the alternative
+  // is a silent wrong tempo.
+  std::printf("\n=== the tempo law's `dp $9C == $80` assumption holds for every fixture ===\n");
+  {
+    int scanned = 0;
+    int otherScales = 0;
+    int scaleValue = -1;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+      if (entry.path().extension() != ".spc") continue;
+      bool ok = false;
+      const auto bytes = readFile(entry.path().string(), &ok);
+      if (!ok || bytes.size() < 0x100 + 0xA0) continue;
+      // The `.spc` body starts at 0x100; `dp $9C` is ARAM offset 0x9C.
+      const int scale = bytes[0x100 + 0x9C];
+      ++scanned;
+      if (scale != 0x80) {
+        ++otherScales;
+        scaleValue = scale;
+      }
+    }
+    check(scanned > 0, "at least one FF5 snapshot is present (scanned " + std::to_string(scanned) + ")");
+    check(otherScales == 0,
+          "every snapshot's `dp $9C` is $80, so `delta` is the tempo operand (found " +
+              std::to_string(otherScales) + " with another scale" +
+              (otherScales > 0 ? ", e.g. $" + std::to_string(scaleValue) : "") + ")");
+    const auto bpm = akseq::codec::snes::ff5BpmForTempoOperand(68);
+    const double ticksPerSecond = bpm / 60.0 * 48.0;
+    // The cartridge's own measurement, from the harp's onsets on `218 The Silent Beyond`: 0.3993-0.4160 s
+    // apart for notes the sequence spaces 24 ticks. The law predicts 0.4066 s.
+    const double predicted = 24.0 / ticksPerSecond;
+    check(predicted > 0.3993 * 0.97 && predicted < 0.4160 * 1.03,
+          "operand 68 predicts a 24-tick note within 3% of the cartridge's measured 0.3993-0.4160 s (got " +
+              std::to_string(predicted).substr(0, 6) + " s)");
+  }
+
   // --- A COUNTED `$F0` LOOP MUST STAY COUNTED, AND A DRIVER WRAP MUST STAY FOR-EVER ------------------
   //
   // THE USER'S FLUTE REPORT: "The flute gets stuck in a loop (while the ending does loop and fade out, the

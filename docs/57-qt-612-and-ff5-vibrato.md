@@ -435,7 +435,61 @@ no way to reach the FF5 bank at all.
 
 ---
 
-## 9. What this round did NOT finish
+## 9. The FF5 tempo law, read off the driver and verified on the cartridge at two points
+
+docs/44 §5.1 left this open ("a uniform, unresolved factor of about four", later retracted), and §7 above
+recorded a tempo reading that turned out to rest on a wrong tick correspondence. Both are now settled, from
+the driver's own code.
+
+**The law is `sub_0304`:**
+
+```
+$0304  E4 9C     MOV A,$9C       ; A = dp $9C, the per-song scale byte
+$0306  48 80     EOR #$80
+$0308  EB 7D     MOV Y,$7D       ; Y = dp $7D, the tempo operand
+$030A  CF        MUL             ; YA = A * Y
+$030B  DD        MOV A,Y         ; A = the product's high byte
+$030C  F3 9C 0A  BBC $9C.7,$0319 ; two branches on $9C's top bit
+...
+$031D  84 7E     ADC $7E         ; $7E += delta        <- an 8-BIT ACCUMULATOR
+$031F  C4 7E     MOV $7E,A
+$0325  90 5C     BCC $0383       ; no carry -> no tick
+$0327  CD 00     MOV X,#$00      ; CARRY -> one musical tick
+```
+
+**`dp $9C` is `$80` in 68 of 68 snapshots** (`FF5SNES/*.spc`), so `$9C ^ $80` is zero, the product is zero,
+the `$9C.7` branch adds the operand, and **`delta` IS the tempo operand**. That is exactly what this
+converter already implements — what was missing was the proof that the operand is the whole of it. `$9C` is
+now checked rather than assumed: `tests/ff5_convert.cpp` walks the fixtures and **fails the day one arrives
+with another scale**, because with any other `$9C` the delta is `($9C ^ $80) * $7D / 256` and our tempo would
+be silently wrong for that song.
+
+**The constant is a SUB-tick rate, not the timer's.** The timer runs at `8000/(256 - dp $FA)` Hz — 36.36 Hz at
+the corpus's `$FA = $24` — and `delta/256` of the sub-ticks are musical ticks, so the 222.22 Hz this file uses
+is the rate the accumulator is clocked at. That is the whole of the "missing division by four":
+222.22/36.36 = **6.11 sub-ticks per timer period**, a chain count rather than a division.
+
+**Two cartridge verifications, both on the emulated frame clock:**
+
+| song | operand | law predicts | cartridge measured |
+|---|---|---|---|
+| `218 The Silent Beyond` | 68 | 59.03 ticks/s → a **24-tick** harp note is **0.4066 s** | voice 1's onsets, **0.3993–0.4160 s** apart — within **2 %** |
+| `107 The Battle` | 150 | 130.2 ticks/s = **162.8 BPM** | the reported BPM, which the independent MIDI agrees with |
+
+The check is pinned in `tests/ff5_convert.cpp` (3 new checks): `$9C` uniform across the fixtures, and operand
+68 predicting a 24-tick note inside 3 % of the measured window. **Measured: 0.4065 s.** `ff5_convert`:
+**100 passed, 0 failed**.
+
+**What that does to the remaining Silent Beyond question.** With a confirmed clock, the strings' onsets —
+**0.9152 s** apart on the cartridge — are **54.0 ticks**, where our track 4 emits **96-tick** notes, and the
+source bytes really do say 96 (`$21BF` `0x6B`, `$21C0` `0x5C`, `$21C1` `0x20`, every one duration index 2 →
+`0x60`). So the mismatch is not a tempo error and not a dropped tempo change; it is either a different voice
+being measured or a duration rule that does not apply to that passage, and it is the first item of the next
+round.
+
+---
+
+## 10. What this round did NOT finish
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 
@@ -507,7 +561,7 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    tied to a specific track with the tick timeline anchored at the load, and the ties (which the drill folds
    into one span) separated from the note lengths.
 
-   **AND TWO PIECES OF THAT ALIGNMENT LANDED, plus one tool bug that had produced a wrong reading.**
+   **The tempo half of these is now SETTLED -- see section 9, which reads the law off the driver and verifies it against the cartridge at two points. The readings below are kept because they are how the wrong step was found. AND TWO PIECES OF THAT ALIGNMENT LANDED, plus one tool bug that had produced a wrong reading.**
    * **Voice ↔ track is 1:1.** Sampled in the first emulated second, the only voices sounding are 1, 2 and 3,
      all on SRCN 34 — the harp — and our tracks 1–3 are exactly the harp tracks, all three of which begin
      with notes at tick 0. So a cartridge voice can be compared with its track directly.

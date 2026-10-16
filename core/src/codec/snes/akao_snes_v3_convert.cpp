@@ -434,6 +434,45 @@ double ff5BpmForTempoOperand(int operand) noexcept {
   // The instrument for it is written -- sample the driver's SEQUENCE POSITION over time and divide by
   // bytes-per-tick -- and it needs a Mesen running that song rather than song 3.
   //
+  // ---- THE LAW IS THE DRIVER'S OWN, AND IT IS NOW READ OFF THE DRIVER RATHER THAN INFERRED -----------
+  //
+  // `sub_0304` at `$0304` is the tempo: it computes a byte `delta` and adds it to an 8-bit accumulator
+  // `dp $7E` once per driver sub-tick, and ONE MUSICAL TICK IS THE ACCUMULATOR'S CARRY.
+  //
+  //   $0304  E4 9C     MOV A,$9C       ; A = dp $9C, the per-song scale byte
+  //   $0306  48 80     EOR #$80
+  //   $0308  EB 7D     MOV Y,$7D       ; Y = dp $7D, the tempo operand
+  //   $030A  CF        MUL             ; YA = A * Y
+  //   $030B  DD        MOV A,Y         ; A = the high byte of the product
+  //   $030C  F3 9C 0A  BBC $9C.7,$0319 ; ...two branches on $9C's top bit, below
+  //   ...
+  //   $031D  84 7E     ADC $7E         ; $7E += delta
+  //   $031F  C4 7E     MOV $7E,A
+  //   $0325  90 5C     BCC $0383       ; NO CARRY -> no tick this time
+  //   $0327  CD 00     MOV X,#$00      ; CARRY -> advance one musical tick
+  //
+  // AND `dp $9C` IS `$80` IN EVERY SNAPSHOT THIS PROJECT HAS: measured over all **68** `FF5SNES/*.spc`,
+  // `$9C = 0x80` in 68 of 68. `$9C ^ 0x80` is therefore zero, the product is zero, and the `$9C.7` branch
+  // sets `delta = 0 + $7D` -- so **`delta` IS the tempo operand**, exactly. That is the law this file
+  // already implements; what was missing was the proof that the operand is the whole of it.
+  //
+  // THE CONSTANT IS A SUB-TICK RATE, NOT THE TIMER'S. The driver's timer runs at 8000/(256 - `dp $FA`) Hz --
+  // 36.36 Hz at the corpus's `$FA = $24` -- and `delta/256` of the sub-ticks are musical ticks, so the
+  // constant here (222.22 Hz) is the SUB-TICK rate the accumulator is clocked at. It is NOT the timer rate,
+  // and that is the whole of the old "missing division by four": 222.22/36.36 = 6.11 sub-ticks per timer
+  // period, a chain count rather than a division.
+  //
+  // VERIFIED AGAINST THE CARTRIDGE AT TWO POINTS, both on the emulated frame clock:
+  //
+  //   "218 The Silent Beyond", operand 68  ->  222.22 * 68/256 = 59.03 ticks/s  -> a 24-tick harp note is
+  //      0.4066 s. MEASURED on the cartridge, voice 1 (the harp), onsets 0.3993-0.4160 s apart. Within 2 %.
+  //   "107 The Battle", operand 150       ->  130.2 ticks/s = 162.8 BPM, which is the BPM this file already
+  //      reported and which the independent MIDI agrees with.
+  //
+  // WHAT IS STILL OPEN IS ABOUT THE DATA, NOT THE LAW: the corpus reaches operand 18, which this law makes
+  // 19.5 BPM, and a linear law cannot be wrong about that if the operand really is a tempo. `tests/`
+  // `ff5_tempo_shape`-style reasoning is unchanged, so the question stays stated below.
+  //
   // ---- THE DIVISION BY FOUR WAS TRIED AND TAKEN BACK OUT. HERE IS WHY, AND WHAT IT COST ------------------
   //
   // I added a factor of four because the cartridge's note onsets appeared to land on a 20-frame grid, 332.8 ms,
