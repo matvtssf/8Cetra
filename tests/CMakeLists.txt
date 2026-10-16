@@ -286,6 +286,15 @@ add_executable(ff5_adsr_conversion ff5_adsr_conversion.cpp)
 target_link_libraries(ff5_adsr_conversion PRIVATE akseq_core)
 target_compile_options(ff5_adsr_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ff5_adsr_conversion PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+# BUG #3: a song's channels are 16-bit offsets from the TRACK REGION (docs/49 section 3), so every channel a
+# song declares must decode -- `105 Battle Theme` decoded two because six pointers sat below the region and
+# `window + pointer` underflowed out of the song.
+add_executable(ff6_channel_pointers ff6_channel_pointers.cpp)
+target_link_libraries(ff6_channel_pointers PRIVATE akseq_core)
+target_compile_options(ff6_channel_pointers PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff6_channel_pointers COMMAND ff6_channel_pointers WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff6_channel_pointers PROPERTIES SKIP_RETURN_CODE 3)
+
 # BUG #1 (b): the corpus's loop structure -- every LoopStart closed, and a track whose own cycle is shorter
 # than the song's repeating with 0xC9 LoopUntil.
 add_executable(ff6_loop_structure ff6_loop_structure.cpp)

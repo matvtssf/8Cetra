@@ -447,23 +447,48 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
     // SEQUENCE's `$F6` destination, so the two songs with genuine interior loop points played with the wrong
     // loop. Read it here; the converter decides what to emit with it (see `headerAltIsInterior`).
     track.headerAltPointer = readU16(rom, song.romHeader + 20 + 2 * t);
-    track.headerAltRomAddress = song.window + track.headerAltPointer;
-    track.headerAltIsInterior =
-        track.headerAltPointer != track.startPointer && track.headerAltPointer != song.endAddr &&
-        track.headerAltPointer > track.startPointer && track.headerAltPointer < song.endAddr;
     // A POINTER EQUAL TO THE END ADDRESS IS NULL (docs/49 section 11). Rejecting it instead is one of the
     // four traps the census had to handle, and it is how a track that does not exist is encoded.
     if (track.startPointer == song.endAddr) {
       track.end = Ff6TrackEnd::NotStarted;
       continue;
     }
-    track.startRomAddress = static_cast<std::uint32_t>(song.window) + track.startPointer;
 
     // THE REGION A TRACK MAY READ. Not the whole song: a track that runs past its own region is
     // desynchronised, and following it is how a walk manufactures tens of thousands of phantom notes out
     // of whatever follows the music.
     const std::uint32_t regionStart = song.romTrackRegion;
     const std::uint32_t regionEnd = song.romTrackRegion + song.span;
+
+    // A CHANNEL START IS A 16-BIT OFFSET FROM THE TRACK REGION, NOT A WINDOW-RELATIVE ADDRESS.
+    //
+    // docs/49 section 3 gives the V4 header from VGMTrans' own `parseHeader`, and with it the predicate that
+    // verifies a pointer list:
+    //
+    //     every track pointer t:  t == E (NULL)  or  (t - D) mod 0x10000 < span
+    //
+    // where D is the TRACK REGION address (the header's first word, `song.trackRegionAddr`). So the channel's
+    // ROM address is `D + ((t - D) mod 0x10000)` -- which for every pointer at or above D is byte-for-byte the
+    // `window + t` this code used to compute, because `window == region - D` in every song in the table. THAT
+    // IS WHY 75 SONGS WORKED. It differs only when a pointer is BELOW D, where `window + t` underflows out of
+    // the song: `105 Battle Theme` (D = 0xFE69) lists `FE69 0075 023F 0419 FF76 019F 0319 03CE`, and the six
+    // below D resolved to 0x080075..0x0803CE -- the driver's area -- so they were rejected as out of range and
+    // the song decoded as TWO tracks. That is the user's report: "The Battle Theme ONLY has two tracks
+    // displaying, the two string tracks."
+    //
+    // Under the documented rule those six become D + 0x020C, 0x03D6, 0x05B0, 0x010D, 0x0336, 0x04B0 -- inside
+    // the span, and five of them land exactly on a channel setup (`... F6 xx xx C4 vv DC pp C6 pp`, programs
+    // 32..37, the instruments the cartridge plays on this song).
+    track.startRomAddress =
+        regionStart +
+        ((static_cast<std::uint32_t>(track.startPointer) - song.trackRegionAddr) & 0xFFFFu);
+    // THE LOOP POINTER LIVES IN THE SAME 16-BIT SPACE, so it takes the same arithmetic. Reading it against
+    // the window while the start came from the region would put the loop in a different song's data.
+    track.headerAltRomAddress =
+        regionStart + ((static_cast<std::uint32_t>(track.headerAltPointer) - song.trackRegionAddr) & 0xFFFFu);
+    track.headerAltIsInterior =
+        track.headerAltPointer != track.startPointer && track.headerAltPointer != song.endAddr &&
+        track.headerAltPointer > track.startPointer && track.headerAltPointer < song.endAddr;
 
     if (!img.has(track.startRomAddress) || track.startRomAddress < regionStart ||
         track.startRomAddress >= regionEnd) {
@@ -607,12 +632,16 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
       ++out.commandCounts[opcode];
 
       const auto relo = [&](std::size_t lo, std::size_t hi) -> std::uint32_t {
-        // A `$F6`/`$F5` destination is stored the way the TRACK POINTERS are: a window-relative u16. The
-        // driver relocates it through the same delta, so it is turned into a ROM address the same way —
-        // which is the whole reason this is one lambda and not an inline expression at two sites.
+        // A `$F6`/`$F5` destination is stored the way the TRACK POINTERS are: a 16-bit offset from the track
+        // region, `D + ((operand - D) mod 0x10000)` (docs/49 section 3's predicate). That is byte-for-byte
+        // `window + operand` whenever the operand is at or above D, which is why the old form worked for 75
+        // songs; it differs only BELOW D, where `window + operand` underflowed out of the song and the walk
+        // left its region. MEASURED on `105 Battle Theme`, whose six unreadable channels each begin
+        // `... F6 xx xx C4 vv DC pp C6 pp` with a destination that only resolves under the documented rule.
         const std::uint16_t operand =
             static_cast<std::uint16_t>(raw[lo] | (static_cast<std::uint16_t>(raw[hi]) << 8));
-        return static_cast<std::uint32_t>(song.window) + operand;
+        return static_cast<std::uint32_t>(regionStart) +
+               ((static_cast<std::uint32_t>(operand) - song.trackRegionAddr) & 0xFFFFu);
       };
 
       switch (opcode) {
