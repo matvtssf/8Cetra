@@ -76,6 +76,8 @@ endif()
 set(AKSEQ_UI_SOURCES
   theme.h
   theme.cpp
+  cakewalk_zoom_widget.h
+  cakewalk_zoom_widget.cpp
   icons.h
   icons.cpp
   shell.h

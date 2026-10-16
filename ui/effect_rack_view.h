@@ -48,6 +48,8 @@ class QTabBar;
 
 namespace akseq::ui {
 
+class CakewalkZoomWidget;
+
 // The painting surface, defined in the .cpp beside its painting. This header only holds pointers to it, the
 // way ui/envelope_pane.h holds `Knob`, so the class stays out of the interface and can be changed with the
 // drawing it exists for. One class serves both kinds of page, which is what keeps their curves identical.
@@ -127,11 +129,8 @@ class EffectRackView : public QWidget {
   std::vector<LaneCanvas*> pages_;
   // 1.0 is the lane height this pane has always used, so a window nobody has zoomed looks the same as before.
   double verticalZoom_ = 1.0;
-  // The two buttons, kept so a headless check can assert they exist and are enabled rather than trusting that
-  // a control appeared somewhere in the strip. Note the forward declaration at GLOBAL scope above: writing
-  // `class QPushButton*` here would declare `akseq::ui::QPushButton`, a type Qt has never heard of.
-  QPushButton* vZoomIn_ = nullptr;
-  QPushButton* vZoomOut_ = nullptr;
+  // The Cakewalk zoom widget on the bottom row for vertical zoom.
+  CakewalkZoomWidget* vZoomWidget_ = nullptr;
   // The last paint any page did, in milliseconds. Written by the page, read by the self-test: a widget
   // that paints in 40 ms is a widget that will feel broken long before anyone can measure it by eye.
   double lastPaintMs_ = 0.0;

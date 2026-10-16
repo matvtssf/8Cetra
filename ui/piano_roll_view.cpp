@@ -1,4 +1,5 @@
 #include "piano_roll_view.h"
+#include "cakewalk_zoom_widget.h"
 
 #include "akseq/loc/loc.h"
 #include "akseq/edit/song_edit.h"
@@ -47,10 +48,49 @@ PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
   // so the scroll could not be moved from a script and the first attempt at this very check captured the
   // empty grid. The name is the one the seam reports.
   setObjectName(QStringLiteral("notationPane"));
+
+  // Cakewalk vertical zoom interface at the bottom of the vertical scrollbar:
+  vZoomWidget_ = new CakewalkZoomWidget(Qt::Vertical, this);
+  vZoomWidget_->setTheme(theme_);
+  vZoomWidget_->setZoomRange(0.25, 4.0);
+  vZoomWidget_->setZoomQuery([this]() { return verticalZoom_; });
+  vZoomWidget_->setZoomStep([this](bool zoomIn) {
+    setVerticalZoom(zoomIn ? verticalZoom_ * 1.25 : verticalZoom_ / 1.25);
+  });
+  vZoomWidget_->setZoomContinuous([this](double z) {
+    setVerticalZoom(z);
+  });
+  addScrollBarWidget(vZoomWidget_, Qt::AlignBottom);
+
+  // Cakewalk horizontal zoom interface to the right of the horizontal scrollbar:
+  hZoomWidget_ = new CakewalkZoomWidget(Qt::Horizontal, this);
+  hZoomWidget_->setTheme(theme_);
+  hZoomWidget_->setZoomRange(0.0001, 10.0);
+  hZoomWidget_->setZoomQuery([this]() {
+    return scale_ != nullptr ? scale_->pixelsPerTick() : effectivePixelsPerTick();
+  });
+  hZoomWidget_->setZoomStep([this](bool zoomIn) {
+    zoomBy(zoomIn ? 1.25 : 1.0 / 1.25);
+  });
+  hZoomWidget_->setZoomContinuous([this](double newPpt) {
+    if (scale_ != nullptr) {
+      auto* mutableScale = const_cast<TimelineScale*>(scale_);
+      if (mutableScale != nullptr) {
+        mutableScale->setPixelsPerTick(newPpt);
+        applyScale();
+        emit scaleChanged();
+      }
+    } else {
+      setZoom(newPpt);
+    }
+  });
+  addScrollBarWidget(hZoomWidget_, Qt::AlignRight);
 }
 
 void PianoRollView::setTheme(const Theme& theme) {
   theme_ = theme;
+  if (vZoomWidget_ != nullptr) vZoomWidget_->setTheme(theme_);
+  if (hZoomWidget_ != nullptr) hZoomWidget_->setTheme(theme_);
   invalidateStaticCache();
   viewport()->update();
 }
@@ -243,23 +283,8 @@ void PianoRollView::setVerticalZoom(double factor) {
   hasLayout_ = false;
   invalidateStaticCache();
   updateScrollBars();
+  if (vZoomWidget_ != nullptr) vZoomWidget_->update();
   viewport()->update();
-}
-
-QRect PianoRollView::vZoomInRect() const {
-  // Floating vertical zoom buttons in the top-right corner.
-  constexpr int kButton = 18;
-  constexpr int kGap = 3;
-  constexpr int kEdge = 4;
-  const int right = viewport()->width() - kEdge;
-  return QRect(right - kButton - kGap - kButton, 1, kButton, 16);
-}
-
-QRect PianoRollView::vZoomOutRect() const {
-  constexpr int kButton = 18;
-  constexpr int kEdge = 4;
-  const int right = viewport()->width() - kEdge;
-  return QRect(right - kButton, 1, kButton, 16);
 }
 
 double PianoRollView::layoutPixelsPerTick() const {
@@ -338,6 +363,7 @@ void PianoRollView::applyScale() {
   invalidateStaticCache();
   hasLayout_ = false;
   updateScrollBars();
+  if (hZoomWidget_ != nullptr) hZoomWidget_->update();
   viewport()->update();
 }
 
@@ -1074,24 +1100,6 @@ void PianoRollView::ensureStaticCache() {
     }
   }
 
-  // ---- THIS PANE'S OWN VERTICAL ZOOM BUTTONS ------------------------------------------------
-  //
-  // The user: "vertical zoom buttons for vertical zoom, each pane should have their own controls." These
-  // change the height of a SEMITONE ROW, which is this pane's vertical axis — a different quantity from the
-  // arrangement's channel-row height, which is why the two panes have separate pairs rather than one shared
-  // control. Drawn last in the ruler so the measure numbers cannot paint over them.
-  for (const auto& [rect, glyph] : {std::pair<QRect, const char*>{vZoomInRect(), "v+"},
-                                    std::pair<QRect, const char*>{vZoomOutRect(), "v-"}}) {
-    p.setPen(Qt::NoPen);
-    p.setBrush(theme_.panelBg);
-    p.drawRect(rect);
-    p.setPen(theme_.border);
-    p.setBrush(Qt::NoBrush);
-    p.drawRect(rect.adjusted(0, 0, -1, -1));
-    p.setPen(theme_.textPrimary);
-    p.drawText(rect, Qt::AlignCenter, QString::fromLatin1(glyph));
-  }
-
   // ---- THE PITCH AXIS: THE PIANO KEY COLUMN, DRAWN INLINE -----------------------------------
   //
   // It used to be a separate pixmap built with its own idea of where the rows are and then blitted at a
@@ -1388,16 +1396,6 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     return;
   }
   const QPoint pos = event->position().toPoint();
-
-  // Floating vertical zoom buttons in the top-right corner
-  if (vZoomOutRect().contains(pos)) {
-    setVerticalZoom(verticalZoom_ / 1.25);
-    return;
-  }
-  if (vZoomInRect().contains(pos)) {
-    setVerticalZoom(verticalZoom_ * 1.25);
-    return;
-  }
 
   // Clicking the piano keys auditions the key — THE KEYBOARD ONLY, which is `dividerX()` wide. A click in the
   // grid strip beside it falls through to the ruler and the note hit test, because that strip is grid.

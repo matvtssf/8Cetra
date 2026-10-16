@@ -27,6 +27,8 @@
 
 namespace akseq::ui {
 
+class CakewalkZoomWidget;
+
 class PianoRollView : public QAbstractScrollArea {
   Q_OBJECT
 
@@ -42,10 +44,8 @@ class PianoRollView : public QAbstractScrollArea {
   // the pane would otherwise choose, so a fresh window looks exactly as it did before this existed.
   void setVerticalZoom(double factor);
   [[nodiscard]] double verticalZoom() const { return verticalZoom_; }
-  // The vertical buttons, in this pane's ruler. Reported so the headless check can assert they are disjoint
-  // and inside the ruler — a drawn control the press handler cannot reach is invisible to every other check.
-  [[nodiscard]] QRect vZoomInRect() const;
-  [[nodiscard]] QRect vZoomOutRect() const;
+  [[nodiscard]] CakewalkZoomWidget* vZoomWidget() const { return vZoomWidget_; }
+  [[nodiscard]] CakewalkZoomWidget* hZoomWidget() const { return hZoomWidget_; }
   // Re-read the shared axis and repaint. Called by the shell whenever any pane moves it.
   void applyScale();
   void setZoom(double pixelsPerTick);
@@ -285,6 +285,8 @@ class PianoRollView : public QAbstractScrollArea {
   // should not vertically scale, I think at one point I noticed it was." 0 means "not chosen yet".
   int baseRowHeight_ = 0;
   double verticalZoom_ = 1.0;
+  CakewalkZoomWidget* vZoomWidget_ = nullptr;
+  CakewalkZoomWidget* hZoomWidget_ = nullptr;
   bool hasLayout_ = false;
   // The body width last announced to the shell, so a resize that changes nothing stays silent.
   int reportedBodyWidth_ = -1;

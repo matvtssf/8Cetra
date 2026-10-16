@@ -47,6 +47,8 @@
 
 namespace akseq::ui {
 
+class CakewalkZoomWidget;
+
 // The row height at vertical zoom 1.0, and the unit the zoom multiplies. In the header because the inline
 // accessor below needs it; the CLAMPS live in the .cpp beside the code that applies them, so the two halves
 // of one rule are not in the same place without reason — the bounds are policy, the unit is geometry.
@@ -118,28 +120,17 @@ class ArrangementView : public QAbstractScrollArea {
   // DECLARED HERE, NOT BELOW `signals:` — anything after that label is a signal to moc, which then emits a
   // body for it and the link fails with a duplicate symbol in a file the source does not mention.
   [[nodiscard]] std::int32_t regionDragCheck();
-  // The two zoom controls in the ruler, so the hit-test and the painter use ONE rectangle each. Exposed for
-  // the headless check: a button whose rect is computed twice is a button that can be drawn where it cannot
-  // be clicked.
-  [[nodiscard]] QRect zoomInRect() const;
-  [[nodiscard]] QRect zoomOutRect() const;
-  [[nodiscard]] int zoomButtonClicks() const { return zoomClicks_; }
-  // Press the in or out button the way the mouse handler does, and report the factor it emitted (-1 if the
-  // press landed nowhere). A hand-drawn control has no `click()` to call, so the branch is driven directly.
-  [[nodiscard]] double pressZoomButton(bool zoomIn);
   // VERTICAL zoom for THIS pane. Not shared and not shareable: the arrangement's rows are channels, the
   // notation's are semitones and the rack's are effect lanes, so one number cannot describe all three.
   void setVerticalZoom(double factor);
   [[nodiscard]] double verticalZoom() const { return verticalZoom_; }
   [[nodiscard]] int rowHeightPx() const { return static_cast<int>(std::lround(kBaseRowHeight * verticalZoom_)); }
-  // The vertical buttons, beside the horizontal ones in the same strip.
+  [[nodiscard]] int zoomButtonClicks() const { return zoomClicks_; }
   // The tick under an x on the shared axis, and the seek a click on the ruler asks for.
   // True while the ruler or a lane is being dragged to scrub the position.
   bool draggingSeek_ = false;
   [[nodiscard]] std::int32_t tickForX(int x) const;
   void seekFromX(int x);
-  [[nodiscard]] QRect vZoomInRect() const;
-  [[nodiscard]] QRect vZoomOutRect() const;
   // The row's control rectangles, and the value a press at `x` would set. Exposed so the shell's
   // self-test can assert the row's LAYOUT and the bar's RANGE from the same numbers the painter uses,
   // rather than from a second copy of the arithmetic that could agree while the pane was wrong.
@@ -298,6 +289,7 @@ class ArrangementView : public QAbstractScrollArea {
   int dragRegionGrabX_ = 0;
   // How many zoom requests the buttons have produced, for the headless check.
   int zoomClicks_ = 0;
+  CakewalkZoomWidget* vZoomWidget_ = nullptr;
   // 1.0 is the row height the pane has always used, so a fresh window looks exactly as it did before.
   double verticalZoom_ = 1.0;
   std::vector<std::string> instrumentNames_;

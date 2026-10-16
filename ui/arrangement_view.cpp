@@ -1,4 +1,5 @@
 #include "arrangement_view.h"
+#include "cakewalk_zoom_widget.h"
 
 #include "knob.h"  // paintKnobFace — the pan knob is the envelope pane's control
 
@@ -68,10 +69,25 @@ ArrangementView::ArrangementView(QWidget* parent) : QAbstractScrollArea(parent) 
   viewport()->setAutoFillBackground(false);
   viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
   setMouseTracking(true);
+
+  // Cakewalk vertical zoom interface at the bottom of the vertical scrollbar:
+  vZoomWidget_ = new CakewalkZoomWidget(Qt::Vertical, this);
+  vZoomWidget_->setTheme(theme_);
+  vZoomWidget_->setZoomRange(0.4, 3.0);
+  vZoomWidget_->setZoomQuery([this]() { return verticalZoom_; });
+  vZoomWidget_->setZoomStep([this](bool zoomIn) {
+    ++zoomClicks_;
+    setVerticalZoom(zoomIn ? verticalZoom_ * 1.25 : verticalZoom_ / 1.25);
+  });
+  vZoomWidget_->setZoomContinuous([this](double z) {
+    setVerticalZoom(z);
+  });
+  addScrollBarWidget(vZoomWidget_, Qt::AlignBottom);
 }
 
 void ArrangementView::setTheme(const Theme& theme) {
   theme_ = theme;
+  if (vZoomWidget_ != nullptr) vZoomWidget_->setTheme(theme_);
   viewport()->update();
 }
 
@@ -508,17 +524,6 @@ double ArrangementView::effectivePixelsPerTick() const {
   return scale_ != nullptr ? scale_->pixelsPerTick() : 0.0;
 }
 
-namespace {
-
-// The zoom strip's geometry, in ONE place. Both rectangles come from these three numbers, so a change to
-// the size cannot move a button away from its own hit-test — and the gap is between the two buttons rather
-// than floating unused beside them.
-constexpr int kZoomButton = 18;
-constexpr int kZoomGap = 3;
-constexpr int kZoomEdge = 4;
-
-}  // namespace
-
 void ArrangementView::setVerticalZoom(double factor) {
   // THE FLOOR IS THE M/S/W BUTTONS, and that is the user's own measure: "a good indicator would be the
   // track's M/S/W buttons being the boundary of how tall a track can scale." The badges are 16px tall in a
@@ -533,6 +538,7 @@ void ArrangementView::setVerticalZoom(double factor) {
   // paint path checks, and a row height that changed without that would draw the old rows at the new height.
   hasLayout_ = false;
   updateScrollBars();
+  if (vZoomWidget_ != nullptr) vZoomWidget_->update();
   viewport()->update();
   // ANNOUNCED, so the shell can persist it. The pane cannot save it itself — it has no access to the settings —
   // and without this signal a vertical zoom lived only until the window closed.
@@ -572,46 +578,6 @@ void ArrangementView::seekFromX(int x) {
   playheadTick_ = tick;
   viewport()->update();
   emit playheadSeeked(tick);
-}
-
-QRect ArrangementView::vZoomInRect() const {
-  // The vertical pair sits to the LEFT of the horizontal pair, with the same geometry, so the strip reads
-  // `[-][+]  |  [-][+]` — horizontal last because it is the one shared control and belongs nearest the edge.
-  const int right = viewport()->width() - kZoomEdge;
-  return QRect(right - kZoomButton * 4 - kZoomGap * 3, 1, kZoomButton, kRulerHeight - 2);
-}
-
-QRect ArrangementView::vZoomOutRect() const {
-  const int right = viewport()->width() - kZoomEdge;
-  return QRect(right - kZoomButton * 3 - kZoomGap * 2, 1, kZoomButton, kRulerHeight - 2);
-}
-
-QRect ArrangementView::zoomInRect() const {
-  // Anchored to the RIGHT edge of the ruler, measured from the same width the painter uses.
-  const int right = viewport()->width() - kZoomEdge;
-  return QRect(right - kZoomButton * 2 - kZoomGap, 1, kZoomButton, kRulerHeight - 2);
-}
-
-QRect ArrangementView::zoomOutRect() const {
-  const int right = viewport()->width() - kZoomEdge;
-  return QRect(right - kZoomButton, 1, kZoomButton, kRulerHeight - 2);
-}
-
-double ArrangementView::pressZoomButton(bool zoomIn) {
-  // THE SAME TEST THE PRESS HANDLER MAKES, in the same order, so a rectangle that does not contain its own
-  // centre fails here too. Returns the factor emitted, or -1 when the press landed on nothing.
-  const QRect rect = zoomIn ? zoomInRect() : zoomOutRect();
-  const QPoint at = rect.center();
-  if (!zoomInRect().contains(at) && !zoomOutRect().contains(at)) return -1.0;
-
-  double emitted = -1.0;
-  QMetaObject::Connection link = connect(
-      this, &ArrangementView::horizontalZoomRequested, this,
-      [&emitted](double factor) { emitted = factor; });
-  ++zoomClicks_;
-  emit horizontalZoomRequested(zoomIn ? 1.25 : 1.0 / 1.25);
-  disconnect(link);
-  return emitted;
 }
 
 std::int32_t ArrangementView::regionDragCheck() {
@@ -779,30 +745,6 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       p.setPen(strong ? theme_.textDim : theme_.textFaint);
       p.drawText(QRect(x + 3, 0, 46, kRulerHeight), Qt::AlignLeft | Qt::AlignVCenter,
                  QString::number(mark.number));
-    }
-  }
-
-  // ---- the HORIZONTAL ZOOM BUTTONS, in the ruler of the top pane --------------------------------
-  //
-  // The user: "horizontal zoom buttons in the top pane which zooms horizontally all panes." Drawn here
-  // because the ruler is the one strip this pane owns above the timeline, and because a QPushButton child
-  // would need positioning against a splitter whose geometry changes under it.
-  //
-  // `-` then `+`, at the far right of the ruler so they do not collide with the measure numbers, which run
-  // from the left edge.
-  {
-    for (const auto& [rect, glyph] : {std::pair<QRect, const char*>{vZoomOutRect(), "v-"},
-                                      std::pair<QRect, const char*>{vZoomInRect(), "v+"},
-                                      std::pair<QRect, const char*>{zoomInRect(), "h+"},
-                                      std::pair<QRect, const char*>{zoomOutRect(), "h-"}}) {
-      p.setPen(Qt::NoPen);
-      p.setBrush(theme_.panelBg);
-      p.drawRect(rect);
-      p.setPen(theme_.border);
-      p.setBrush(Qt::NoBrush);
-      p.drawRect(rect.adjusted(0, 0, -1, -1));
-      p.setPen(theme_.textPrimary);
-      p.drawText(rect, Qt::AlignCenter, QString::fromLatin1(glyph));
     }
   }
 
@@ -1085,31 +1027,8 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
 
   const QPoint pos = event->position().toPoint();
 
-  // THE ZOOM BUTTONS ARE TESTED BEFORE THE ROW LOOKUP, and that ordering is the whole point: they live in
-  // the ruler, where there is no row, so leaving this below the index < 0 return would draw two controls
-  // that could never be clicked.
-  if (vZoomOutRect().contains(pos)) {
-    setVerticalZoom(verticalZoom_ / 1.25);
-    return;
-  }
-  if (vZoomInRect().contains(pos)) {
-    setVerticalZoom(verticalZoom_ * 1.25);
-    return;
-  }
-  if (zoomOutRect().contains(pos)) {
-    ++zoomClicks_;
-    emit horizontalZoomRequested(1.0 / 1.25);
-    return;
-  }
-  if (zoomInRect().contains(pos)) {
-    ++zoomClicks_;
-    emit horizontalZoomRequested(1.25);
-    return;
-  }
-
   // THE RULER SEEKS, and this must come BEFORE the row lookup: the ruler has no row, so `rowAtPoint` returns -1
-  // and the old code returned there, leaving a press on the ruler strip with no effect. The zoom buttons above are
-  // tested first because they share this strip.
+  // and the old code returned there, leaving a press on the ruler strip with no effect.
   if (pos.y() < kRulerHeight && pos.x() >= labelWidth_) {
     draggingSeek_ = true;
     seekFromX(pos.x());

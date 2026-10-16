@@ -17,6 +17,7 @@
 #include "mcp/akseq_mcp.h"
 #include "mcp/akseq_debug_seams.h"
 #include "shell.h"
+#include "cakewalk_zoom_widget.h"
 
 #include <QApplication>
 #include <QThread>
@@ -397,6 +398,41 @@ int main(int argc, char** argv) {
     char tiny[4];
     check(akseq::mcp::statusJson(tiny, sizeof(tiny)) == -1,
           "statusJson refuses a buffer too small rather than truncating silently");
+  }
+
+  // ---- [8] CAKEWALK ZOOM WIDGET CONTRACT ----
+  {
+    akseq::ui::CakewalkZoomWidget vZoom(Qt::Vertical);
+    double testZoom = 1.0;
+    vZoom.setZoomRange(0.25, 4.0);
+    vZoom.setZoomQuery([&]() { return testZoom; });
+    vZoom.setZoomStep([&](bool zoomIn) { testZoom = zoomIn ? testZoom * 1.25 : testZoom / 1.25; });
+    vZoom.setZoomContinuous([&](double z) { testZoom = z; });
+
+    const QSize vSize = vZoom.sizeHint();
+    const int s = vSize.width();
+    check(s > 0, "vertical Cakewalk zoom widget width is positive");
+    check(vSize.height() == s + s / 2 + s, "vertical Cakewalk zoom widget: square -, half meter, square +");
+
+    vZoom.triggerZoomIn();
+    check(testZoom > 1.0, "vertical Cakewalk zoom widget: zoom in increases zoom");
+    vZoom.triggerZoomOut();
+    check(std::abs(testZoom - 1.0) < 1e-6, "vertical Cakewalk zoom widget: zoom out cancels zoom in");
+
+    akseq::ui::CakewalkZoomWidget hZoom(Qt::Horizontal);
+    double testHZoom = 1.0;
+    hZoom.setZoomRange(0.001, 10.0);
+    hZoom.setZoomQuery([&]() { return testHZoom; });
+    hZoom.setZoomStep([&](bool zoomIn) { testHZoom = zoomIn ? testHZoom * 1.25 : testHZoom / 1.25; });
+    const QSize hSize = hZoom.sizeHint();
+    const int hs = hSize.height();
+    check(hs > 0, "horizontal Cakewalk zoom widget height is positive");
+    check(hSize.width() == hs + hs / 2 + hs, "horizontal Cakewalk zoom widget: square -, half meter, square +");
+
+    hZoom.triggerZoomIn();
+    check(testHZoom > 1.0, "horizontal Cakewalk zoom widget: zoom in increases zoom");
+    hZoom.triggerZoomOut();
+    check(std::abs(testHZoom - 1.0) < 1e-6, "horizontal Cakewalk zoom widget: zoom out cancels zoom in");
   }
 
   seam->setTraceEnabled(false);

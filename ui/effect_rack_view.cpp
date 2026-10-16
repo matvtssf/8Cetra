@@ -1,4 +1,5 @@
 #include "effect_rack_view.h"
+#include "cakewalk_zoom_widget.h"
 
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/song_edit.h"  // bpmForPeriod — the tempo band reads the same conversion the player does
@@ -835,24 +836,24 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   tabs_->setDrawBase(false);
   tabs_->setUsesScrollButtons(true);
 
-  // Bottom row contains the tab strip and the vertical zoom buttons, removing any top header bar.
+  // Bottom row contains the tab strip and the Cakewalk zoom widget.
   auto* bottomRow = new QWidget(this);
   auto* bottomLayout = new QHBoxLayout(bottomRow);
   bottomLayout->setContentsMargins(4, 1, 4, 1);
-  bottomLayout->setSpacing(2);
+  bottomLayout->setSpacing(4);
   bottomLayout->addWidget(tabs_, 1);
 
-  auto* out = new QPushButton(QStringLiteral("v-"), bottomRow);
-  auto* in = new QPushButton(QStringLiteral("v+"), bottomRow);
-  for (QPushButton* b : {out, in}) {
-    b->setFixedWidth(26);
-    b->setFocusPolicy(Qt::NoFocus);
-    bottomLayout->addWidget(b);
-  }
-  connect(out, &QPushButton::clicked, this, [this]() { setVerticalZoom(verticalZoom_ / 1.25); });
-  connect(in, &QPushButton::clicked, this, [this]() { setVerticalZoom(verticalZoom_ * 1.25); });
-  vZoomOut_ = out;
-  vZoomIn_ = in;
+  vZoomWidget_ = new CakewalkZoomWidget(Qt::Horizontal, bottomRow);
+  vZoomWidget_->setTheme(theme_);
+  vZoomWidget_->setZoomRange(0.5, 3.0);
+  vZoomWidget_->setZoomQuery([this]() { return verticalZoom_; });
+  vZoomWidget_->setZoomStep([this](bool zoomIn) {
+    setVerticalZoom(zoomIn ? verticalZoom_ * 1.25 : verticalZoom_ / 1.25);
+  });
+  vZoomWidget_->setZoomContinuous([this](double z) {
+    setVerticalZoom(z);
+  });
+  bottomLayout->addWidget(vZoomWidget_);
 
   layout->addWidget(bottomRow, 0);
 
@@ -869,6 +870,9 @@ void EffectRackView::setTheme(const Theme& theme) {
   auto* rackTabs = static_cast<RackTabBar*>(tabs_);
   if (rackTabs != nullptr) {
     rackTabs->setTheme(theme_);
+  }
+  if (vZoomWidget_ != nullptr) {
+    vZoomWidget_->setTheme(theme_);
   }
   applyTheme();
 }
@@ -914,6 +918,7 @@ void EffectRackView::setVerticalZoom(double factor) {
   for (LaneCanvas* page : pages_) {
     if (page != nullptr) page->setVerticalZoom(verticalZoom_);
   }
+  if (vZoomWidget_ != nullptr) vZoomWidget_->update();
   update();
 }
 
@@ -984,30 +989,20 @@ void EffectRackView::rebuildTabs() {
 }
 
 bool EffectRackView::verticalButtonsReady() const {
-  // A real button has a parent and a non-zero size once the layout has run. `isVisible()` is NOT checked: a
-  // pane that has not been shown yet is legitimately not visible, and asserting on it here would make the
-  // check fail for a reason that has nothing to do with the buttons.
-  if (vZoomIn_ == nullptr || vZoomOut_ == nullptr) return false;
-  if (!vZoomIn_->isEnabled() || !vZoomOut_->isEnabled()) return false;
-  if (vZoomIn_->width() <= 0 || vZoomOut_->width() <= 0) return false;
-  // AND NOT INSIDE A TAB. A `QTabBar::setTabButton` would make the parent a tab, so this is the assertion
-  // that keeps a pane-wide control from silently becoming a per-tab one.
-  return vZoomIn_->parentWidget() != nullptr && vZoomIn_->parentWidget() != tabs_;
+  if (vZoomWidget_ == nullptr) return false;
+  if (!vZoomWidget_->isEnabled()) return false;
+  return vZoomWidget_->parentWidget() != nullptr && vZoomWidget_->parentWidget() != tabs_;
 }
 
 double EffectRackView::verticalZoomRoundTrip() {
-  if (vZoomIn_ == nullptr || vZoomOut_ == nullptr) return -1.0;
+  if (vZoomWidget_ == nullptr) return -1.0;
   const double before = verticalZoom_;
-  // REAL clicks, through Qt's own signal, so this exercises the connection rather than the setter.
-  vZoomIn_->click();
+  vZoomWidget_->triggerZoomIn();
   const double zoomedIn = verticalZoom_;
-  vZoomOut_->click();
+  vZoomWidget_->triggerZoomOut();
   const double back = verticalZoom_;
-  // One more press of each, to prove the buttons keep working rather than firing once.
-  vZoomIn_->click();
-  vZoomOut_->click();
-  // `back` after one in-and-out must equal the start; a min or max clamp would legitimately stop the pair
-  // from cancelling, so the caller is told the numbers rather than only a verdict.
+  vZoomWidget_->triggerZoomIn();
+  vZoomWidget_->triggerZoomOut();
   (void)zoomedIn;
   return back == before ? before : -back;
 }
