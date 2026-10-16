@@ -1417,7 +1417,7 @@ from the handler code and hold regardless.
 | 2 | rate anchor: `k = 214` for the existing `k / code` form, i.e. `f = 214/operand2` (or `107/(operand2>>1)`) | measured; `player.h:141` still has 6.25 |
 | 3 | **nothing to do for the depth** - do NOT also scale it | the ~0.5 factor is already supplied by change 4 below; see the correction box under this table |
 | 4 | polarity, mean and scale: emit shape **2** instead of 0 | from the measured polarity and the driver's own form table; **new to this round**, not applied |
-| 5 | the per-note delay: keep it (already emitted for `D7`/`D8`); the `D9` delay is still dropped | the delay's unit is now measured (13.10), so this is a design choice, not a gap |
+| 5 | the per-note delay: keep it — already emitted for `D7`/`D8`, and since 2026-10-16 for `D6` too, by splitting the covered note at it (§13.11); only the `D9` delay is still dropped | the delay's unit is now measured (13.10), so this is a design choice, not a gap |
 
 > **CORRECTED (task-7 verification, `scratch/verify_mod_echo.md`).** An earlier version of this table told the
 > implementer to apply BOTH the ~0.5 depth scale (item 3) and the shape change (item 4). **That is wrong and
