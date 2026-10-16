@@ -330,6 +330,51 @@ int main() {
             }
           }
           check(namesSlide, "the slide is discussed in diagnostics rather than silently converted");
+
+          // THE LENGTH IS THE DRIVER'S OWN COUNTER, NOT THE NOTE'S DURATION.
+          //
+          // The handler at ARAM `$0778` stores `operand1 + 1` in `$FAC1+X` and the per-tick stepper at
+          // `$0AB8`/`$0AC6` decrements it, clearing the step at zero -- so a glide lasts `operand1 + 1`
+          // ticks. The converter used to emit the note's sounding duration instead (an inference tagged [C]
+          // in a comment that claimed FF5 had no length operand), which is 10 to 100x too long.
+          //
+          // Silent Beyond is exactly the song that exposes it: every one of its 44 `$D6` events is
+          // `$D6 00 xx`, so the driver's glide is ONE tick, while the notes it precedes sound for tens of
+          // ticks. The negative control at the end asserts the old mapping would fail this check.
+          std::vector<int> sourceOperands;
+          for (const auto& t : song->tracks) {
+            for (const auto& sl : t.pitchSlides) sourceOperands.push_back(sl.lengthOperand);
+          }
+          std::vector<int> emittedLengths;
+          for (const auto& t : seq->tracks) {
+            for (const auto& ev : t.events) {
+              if (ev.opcode == 0xA4 && ev.operandBytes >= 2) emittedLengths.push_back(ev.raw[0]);
+            }
+          }
+          check(!sourceOperands.empty() && sourceOperands.size() == emittedLengths.size(),
+                "$D6: every source slide reaches the output (source " +
+                    std::to_string(sourceOperands.size()) + ", emitted " +
+                    std::to_string(emittedLengths.size()) + ")");
+          bool allMatch = emittedLengths.size() == sourceOperands.size();
+          for (std::size_t i = 0; allMatch && i < sourceOperands.size(); ++i) {
+            const int want = std::clamp(sourceOperands[i] + 1, 1, 255);
+            if (emittedLengths[i] != want) allMatch = false;
+          }
+          check(allMatch, "$D6: FF7's length is the driver's `operand1 + 1` for every event");
+          // The strongest form on this song: all 44 operands are 0, so every emitted length is 1, and a
+          // mapping that used the note's duration could not produce that.
+          check(!emittedLengths.empty() &&
+                    *std::max_element(emittedLengths.begin(), emittedLengths.end()) == 1,
+                "Silent Beyond's `$D6 00 xx` glides are one tick each, as the driver's counter says");
+          // The negative control: the sounding duration of the notes these slides precede is far longer, so
+          // the mapping this replaced cannot satisfy the assertion above.
+          int longestSounding = 0;
+          for (const auto& t : song->tracks) {
+            for (const auto& n : t.notes) longestSounding = std::max(longestSounding, n.sounding);
+          }
+          check(longestSounding > 1,
+                "the old `nextSounding` mapping would have emitted lengths up to " +
+                    std::to_string(longestSounding) + " and failed the check above");
         }
       }
     }

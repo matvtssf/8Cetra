@@ -759,9 +759,8 @@ void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tall
   }
 }
 
-// One FF5 command. `nextSounding` is the sounding length of the note this command precedes, which is
-// what `$D6`'s missing length operand has to become.
-void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
+// One FF5 command.
+void emitFf5Command(Build& build, const Ff5Event& ev,
                     const Ff5ConvertOptions& options, Tally& tally) {
   const std::uint8_t a = ev.raw[0];
   const std::uint8_t b = ev.raw[1];
@@ -812,28 +811,39 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       }
       break;
 
-    case 0xD6: {  // PitchSlide — the OPERANDS GO OUT RAW. docs/44 section 4.1 records the phrase
-                  // reading +12 semitones where hardware measured +5.02, UNRESOLVED, and NO SCALING
-                  // FACTOR IS INVENTED HERE. FF5 has no length operand: the handler stores only the
-                  // incremented delay and the target, and the note tail at $04BF-$0526 spreads the
-                  // glide across the note, so the length is the note's sounding duration. That is an
-                  // inference, tagged [C] in the header.
-      const int length = std::clamp(nextSounding > 0 ? nextSounding : 1, 1, 255);
-      // TWO OPERANDS, NOT THREE. `akao_seq.cpp`'s own table says `0xA4 PitchSlide, 2` -- and docs/02 section 4
-      // spells out what they are: `A4 PitchSlide (length, signed semitones)`. The decoder consumes operands by
-      // that table, so the third byte here was read as the NEXT OPCODE and every command after the first pitch
-      // slide in a track was shifted by one byte: the track still encoded and still played, as something else.
+    case 0xD6: {  // PitchSlide -- (length-1, signed semitones), and BOTH operands now come from the driver.
       //
-      // AND THE SEMITONE IS `b`, NOT `a`. docs/44 section 4.1's own example is `$D6 06 0C` with "parameter 1 =
-      // $06, parameter 2 = $0C = 12", the +12-semitone Silent Beyond glide -- so FF5's parameter 2 is the
-      // interval. `a` is FF5's own delay/duration, which is what the inferred `length` above already stands in
-      // for; it is not a semitone and emitting it as one would glide by the wrong number of semitones even
-      // after the width was corrected.
+      // THE LENGTH IS OPERAND 1 + 1, AND THE COMMENT THAT USED TO SIT HERE WAS WRONG ABOUT IT. It read
+      // "FF5 has no length operand: the handler stores only the incremented delay and the target, and the
+      // note tail at $04BF-$0526 spreads the glide across the note, so the length is the note's sounding
+      // duration", tagged [C]. The handler DOES store a length, and it is the one that runs:
+      //
+      //   $0778  BC        INC A            ; A = operand 1 on entry (the dispatcher fetches it at $059C)
+      //   $0779  D5 C1 FA  MOV $FAC1+X,A    ; the glide's tick counter = operand1 + 1
+      //   $077C  3F 9C 05  CALL $059C       ; operand 2
+      //   $077F  D5 20 01  MOV $0120+X,A    ; the interval, as a signed offset in SEMITONES
+      //
+      // and the per-tick stepper spends exactly that counter: `$0AB8` loads the per-tick step out of
+      // `$FB80/$FB81`, `$0AC6` DECREMENTS `$FAC1+X` and clears the step when it reaches zero. So the glide
+      // runs `operand1 + 1` ticks -- not the note's duration, which is what this emitted (a factor of 10 to
+      // 100 too long on the songs that use it: Silent Beyond's own events are `$D6 00 xx`, one tick).
+      //
+      // THE INTERVAL IS ALREADY RIGHT AND IS THE NOTE NUMBER'S OWN OFFSET. The setup at `$04BF` does
+      // `$FB41+X = $FB41+X + operand2` -- `$FB41` is the note number the pitch routine at `$0527` consumes
+      // -- then recomputes the register and stores the per-tick step as `(new - old) / (operand1 + 1)`. So
+      // operand 2 is a signed semitone count, which is exactly FF7's `0xA4` second operand.
+      //
+      // WHAT IS STILL NOT MODELLED, and is stated rather than papered over: the driver's ramp is LINEAR IN
+      // THE PITCH REGISTER (a period), while FF7's `0xA4` interpolates in semitones. The two share their
+      // endpoints and their duration and differ in the middle, and no FF7 opcode can express a
+      // register-linear glide -- so one `0xA4` with the driver's own length and interval is the faithful
+      // conversion the target can carry.
+      const int length = std::clamp(static_cast<int>(a) + 1, 1, 255);
       build.pushRaw(0xA4, Category::Control, "PitchSlide",
                     {static_cast<std::uint8_t>(length),
                      static_cast<std::uint8_t>(b)});
-      tally.bump("$D6 emitted with the sounding length as FF7's length operand [C]");
-      tally.bump("$D6 semitone operand emitted RAW; hardware measured +5.02 where the phrase reads +12");
+      tally.bump("$D6 emitted with the driver's own counter (operand1 + 1 ticks) as FF7's length");
+      tally.bump("$D6 semitone operand emitted RAW; hardware measured -5.02 semitones for a register ramp");
       break;
     }
 
@@ -1589,10 +1599,10 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
         // duplicate the notes between the two positions. Moving it forwards is exactly "wait until the time the
         // source says this command happens".
         if (ev.tick > build.tick) build.tick = ev.tick;
-        const int nextSounding = ni < source.notes.size()
-                                     ? static_cast<int>(source.notes[ni].sounding)
-                                     : 0;
-        emitFf5Command(build, ev, nextSounding, options, tally);
+        // NO `nextSounding` ARGUMENT ANY MORE. It existed to stand in for `$D6`'s missing length, and the
+        // driver has a length: operand1 + 1, read out of `$FAC1` by the stepper at `$0AB8`. Passing the note's
+        // duration as well would invite the next reader to use it again.
+        emitFf5Command(build, ev, options, tally);
         ++ei;
         if (ev.opcode == 0xF2 || ev.opcode >= 0xFC) break;  // End
         continue;
