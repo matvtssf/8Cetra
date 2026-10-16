@@ -562,77 +562,43 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    in §3 removes one cause of that report; this is the other. Whether an FF5 import should default to the FF5
    bank, or keep the mapping modal's workflow, is the user's call, so it is recorded rather than taken.
 1. **The Silent Beyond's other two items** -- the harp channel's missing delay and the over-long string
-   notes. Not fixed, but the instrument that can measure them now works, and two things had to be learned to
-   get there:
-   * **The headless fork runs at ~675 fps -- 11.24x real time** (measured: `frame_count` 4757 -> 8134 in
-     5.00 s of wall clock). Every wall-clock timestamp is therefore compressed by that factor, and it is why
-     an earlier 90-second capture "never reached the harp": it had actually played ~17 minutes of music and
-     the song was long past it. `tools/ff5/diagnostics/ff5_oracle_onsets.py` now clocks itself on
-     `get_state`'s `frame_count` (emulated seconds) instead of `time.monotonic()`, and its `--seconds` is
-     emulated. **Any wall-clock timing taken from this emulator before this change should be re-measured**;
-     the frame-based numbers in docs/44 §4.1 (`10-14 frames` per sweep) are unaffected.
-   * **The harp and strings DO play from the first moment** -- captured immediately after load, all four
-     instruments sound (SRCN 32 flute, 33 oboe, 34 harp, 36 strings). The "SRCN 33 sounds although no track's
-     `$5D + 2t` cell names it" puzzle is the snapshot's own frozen voices, which docs/48 already warns about
-     ("the DSP registers start out holding voices the snapshot froze mid-note").
-   The layer map is known (section 6: harp = tracks 1-3, strings = tracks 4-7, on the driver's per-track
-   cells because the song issues no `$EA`), and so is the loop structure. First emulated-clock measurements,
-   at this song's 57.29 ticks/s (71.61 BPM at PPQN 48), with the caveat that a "span" here ends at the next
-   PITCH CHANGE, which for a slurred line can be mid-note:
-
-   | layer | cartridge notes | span min / median / max | in ticks (median) | ours |
-   |---|---|---|---|---|
-   | harp, SRCN 34 | 635 in 150 s | 0.116 / **0.366** / 0.865 s | **21** | 24-tick notes |
-   | strings, SRCN 36 | 114 in 150 s | 0.033 / **0.899** / 6.99 s | **51** | 96-tick notes plus ties |
-
-   The harp's median is close to ours; the strings' is about **half** ours, which is the direction the user
-   reported ("string notes play longer than they should") and is the first quantitative handle on it.
-
-   **And the same capture measures the TICK RATE, which is a second, independent finding.** The strings enter
-   at **64.86 emulated seconds** and their three voices (4, 5, 6) then move together with an onset gap of
-   **0.9152 s**, uniformly, over dozens of notes. Our own decode of track 4 has onset gaps of **48** and
-   **96** ticks in that same passage (real `.spc` through `akseq_track`). Dividing:
-
-   ```
-   cartridge  0.9152 s per gap  /  48 ticks  =  0.01907 s per tick  =  52.44 ticks/s
-   our model  0.0174546 s per tick (status: 71.6146 BPM at PPQN 48) =  57.29 ticks/s
-   ```
-
-   ~~so **our tempo for this song is 9.3 % FAST**~~ -- **SUPERSEDED, see the bullet list below: this reading
-   assumed the strings' 0.9152 s gap was 48 ticks, and the HARPS own gaps put our tempo within 3 %.** The
-   arithmetic is left here rather than deleted because the correction is the point. The frame clock is
-   exact to one frame -- 16.6 ms, 1.8 % of the gap -- so the 9.3 % was outside ITS error, but the tick
-   correspondence it rested on was wrong. **It does not explain the strings on its own**:
-   our 96-tick gaps against the cartridge's 48-tick ones are a factor of two IN TICKS, so the passage is
-   spaced twice as far apart as the cartridge's on top of a 9 % tempo error. Both need the next round.
-
-   What is NOT yet done is the alignment that makes these findings rather than coincidences: a specific voice
-   tied to a specific track with the tick timeline anchored at the load, and the ties (which the drill folds
-   into one span) separated from the note lengths.
-
-   **The tempo half of these is now SETTLED -- see section 9, which reads the law off the driver and verifies it against the cartridge at two points. The readings below are kept because they are how the wrong step was found. AND TWO PIECES OF THAT ALIGNMENT LANDED, plus one tool bug that had produced a wrong reading.**
-   * **Voice ↔ track is 1:1.** Sampled in the first emulated second, the only voices sounding are 1, 2 and 3,
-     all on SRCN 34 — the harp — and our tracks 1–3 are exactly the harp tracks, all three of which begin
-     with notes at tick 0. So a cartridge voice can be compared with its track directly.
-   * **The harp's timing MATCHES ours**, which kills the simplest reading of "the harp should be delaying a
-     bit": voices 1 and 2 both start together, and their onsets are **0.399–0.416 s** apart while our harp
-     tracks' notes are **24 ticks** apart — 24 × 0.0174546 = **0.4189 s**, within 3 %. So the opening tempo
-     is right and the three harp channels are not staggered on the cartridge either.
-   * **The strings still do not reconcile, and now with a number.** Their onsets are **0.9152 s** apart while
-     our track 4's notes are **96 ticks** — implying 0.00953 s per tick, roughly HALF the 0.0166–0.0173 the
-     harp implies **in the same capture on the same clock**. Our durations are faithful to the bytes: the real
-     `.spc`'s track 4 is `$21BF` `0x6B`, `$21C0` `0x5C`, `$21C1` `0x20` …, every one with duration index 2 →
-     `0x60` = 96 ticks, and those opcodes decode to keys 79/78/74 exactly as printed.
-   * **It is NOT a dropped tempo change**, which was the first suspicion and is now ruled out: all seven `$F3`
-     commands are emitted (`0xE8` at ticks 3632, 3656, 3680, 3728, 3752, 3776, 3824; periods 15397, 14930,
-     14464, 13997, 13531, 13064, 15864) — a real local move of about ±18 %, right where the strings enter.
-   * **The tool bug, recorded because it produced a confident wrong answer**: `ff5_dump.cpp` read its
-     optional positional fields without skipping `--spc`, so `src 51 --spc file` became
-     `track = atoi("--spc") = 0` and reported **track 0 only**. The conclusion drawn from it — "this song has
-     no `$F3` at all" — was an artefact of that filter. The positional parse now stops at `--spc`.
-   * **The "our tempo is 9.3 % fast" reading in §8 item 1 is SUPERSEDED by the harp's**, and is left visible
-     rather than deleted so the correction can be read: it came from assigning the strings' 0.9152 s gap to 48
-     ticks, and the harp's own gaps put our tempo within 3 %.
+   notes. Not fixed. **What the string item now rests on, all of it measured, and what the next measurement
+   has to be:**
+   * The tempo is NOT the explanation. §9 confirms the law and pins it: at this song's `$7D = 68` the musical
+     tick is **59.03/s**, and the harp's own onsets land exactly on it (a 24-tick note predicted at 0.4066 s,
+     measured 0.3993–0.4160 s). The song has **no `$F4` tempo fade** (census: `$F3 x7`, no `0xF4`), so
+     everything after tick 3824 runs at that one tempo.
+   * The duration table is NOT the explanation either. Read straight out of the snapshot, FF5's table is at
+     ARAM **`$192F`** and its **index 2 is `0x60` = 96 ticks** — which is exactly what those notes use
+     (`$21BF` `0x6B`, `$21C0` `0x5C`, `$21C1` `0x20`, `107 % 15 == 2`). So our 96 is the cartridge's own
+     table value.
+   * And yet the cartridge's string voices re-attack **0.9152 s** apart, which at 59.03 ticks/s is **54.0
+     ticks** — a factor of **1.78** from 96. The melody is not in question: voice 4's interval pattern on the
+     cartridge (measured in DSP pitch units, `+3, -1, -4, +3, -3, +2, -4`) is track 4's own pattern shifted by
+     one note.
+   * **SO THE NEXT MEASUREMENT IS THE DRIVER'S SEQUENCE POINTER, NOT ONSET GAPS.** Every timing number above
+     comes from a pitch-register sampler, and this file's own tempo comment already names the instrument that
+     settles it: sample the driver's position over time and divide by bytes-per-tick. An onset gap can be
+     halved by a bend inside a note and doubled by a missed one, which is precisely the ambiguity left here.
+   * The other two things learned on the way, kept because they cost the most:
+     * **The headless fork runs at ~675 fps -- 11.24x real time** (measured: `frame_count` 4757 -> 8134 in
+       5.00 s of wall clock). Every wall-clock timestamp is compressed by that factor, and it is why an
+       earlier 90-second capture "never reached the harp": it had played ~17 minutes of music and the song was
+       long past it. `ff5_oracle_onsets.py` now clocks on `get_state`'s `frame_count`. **Any wall-clock timing
+       taken from this emulator before that change should be re-measured**; the frame-based numbers in docs/44
+       §4.1 are unaffected.
+     * **The harp's own timing MATCHES ours** -- voices 1 and 2 start together and their onsets are
+       0.399–0.416 s apart against our 24-tick notes at 0.4066 s -- so the simplest reading of "the harp
+       should be delaying a bit" is dead: the three harp channels are not staggered on the cartridge either,
+       and nothing about their timing is missing.
+     * **Voice ↔ track is 1:1.** Sampled in the first emulated second, the only voices sounding are 1, 2 and
+       3, all on SRCN 34 — the harp — and our tracks 1–3 are exactly the harp tracks, all three with notes at
+       tick 0. So a cartridge voice can be compared with its track directly, and the strings' voices 4/5/6 are
+       SRCN 36, which is their cell value.
+     * **A tool bug, recorded because it produced a confident wrong answer**: `ff5_dump.cpp` read its optional
+       positional fields without skipping `--spc`, so `src 51 --spc file` became `track = atoi("--spc") = 0`
+       and reported **track 0 only**. The conclusion drawn from it — "this song has no `$F3` at all" — was an
+       artefact of that filter. The positional parse stops at `--spc` now.
 
    The reference MIDI CANNOT stand in: `tools/ff5/diagnostics/ff5_layer_match.py` scores our eight tracks
    against the MIDI's eight and the best pairing is 72 hits out of 643 notes, so that file is a hand
