@@ -258,6 +258,11 @@ struct Ff6ConvertOptions {
   // bypassing instrumentMapping. This matches FF4's replaceSoundbank and FF5's useSampleIdsAsPrograms.
   bool replaceSoundbank = false;
 
+  // THE SONG'S ORDINAL IN `kFf6RomSongs`, which is what keys the per-song tables
+  // (`ff6_slot_map_generated.h`). -1 means "unknown", and then the per-song envelope is NOT emitted and the
+  // program change carries no ADSR -- which is what happened for every song before this field existed.
+  int songOrdinal = -1;
+
   // THE TWO PATHS. False = CONVERT (carry FF6's LFO across, converted). True = ARRANGE (discard the FF6
   // LFO and use FF7's default vibrato, and map onto FF7's own samples).
   bool arrange = false;

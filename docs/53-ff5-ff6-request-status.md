@@ -756,7 +756,53 @@ actually runs"):
     packaging (`--selftest-ui` exit 0 PASS, `--ui-strings` `64 of 64 resolved` in BOTH `en` and `ja`);
   * `dist\8Cetra-939c506-win64.zip`, 24 files, 15.2 MB, SHA256 `977CC889C4D2D2D30B83BC81BDD7AED0D8553862B32D69214FAB61D2CBCE22FC`.
 
+### 8.11 THE SECOND ENVELOPE PATH: the cartridge's per-SLOT ADSR
+
+The user: *"some of the FF6 sample ADSRs are converting, and some are not. Example is Kefka's theme, the pizz
+sample should be using an SNES SR of 15 which should be transferring over to the PSX ADSR's equivalent (we
+have a chart somewhere that helps us do the conversion)"*. The chart is **`docs/46-snes-psx-adsr-conversion.md`**
+— §5.4 is the sustain-rate table, §5.2 the sustain-level identity `PS1_SL = SNES_SL * 2 + 1`, §5.3 decay —
+and the same numbers as code are `kFf5AttackRateToFf7` / `kFf5AttackRateToFf7Exp` / `kFf5DecayRateToFf7` /
+`kFf5SustainRateToFf7` in `core/include/akseq/codec/snes/akao_snes_v3_convert.h`, read-only here.
+
+**FF6 HAS TWO ENVELOPE PATHS AND ONLY ONE WAS CONVERTED.**
+
+| path | where the value lives | converted before this round |
+|---|---|---|
+| the sequence's `$DD`/`$DE`/`$DF`/`$E0` commands | in the operand, one field each | yes (36 of 77 songs issue them) |
+| the sample SLOT's own envelope | ARAM `$1A80 + 2*program`, written to `$F900`/`$F901` at note start | **no** |
+
+The second one is why the complaint is partial: 41 of the 77 songs issue no ADSR command at all, and in the
+other 36 every program still started from the loaded bank's envelope instead of the cartridge's.
+
+**The measurement, in the user's own terms.** Kefka is ROM song 19; its pizz is library row 33 loaded at
+**program 32**, and the cartridge's envelope for that slot is **`$FF`/`$F5`** — AR 15, DR 7, SL 7, sustain rate
+**`$15`** (21). The user's "SR 15" is that hex nibble. The snapshot's own live DSP registers agree: voice 0
+and voice 2 hold `$FF`/`$F5` on SRCN 32. It now converts to FF7 `0xAD` AR **0**, `0xAE` DR **8**, `0xAF` SL
+**15**, `0xB1` SR **47** — a conversion, not the SNES field copied through (pinned by
+`tests/ff6_slot_adsr.cpp`).
+
+**Where the table comes from, and why not the ROM.** The twenty bytes are **runtime state**: they do not
+appear in the image verbatim, nor with a 2..8-byte stride, nor as an SR list (0 hits for each, across three
+songs), so the driver builds them at song load. That is exactly the position the sample directory is in, and
+the fix follows the same established route: `tools/make_ff6_slot_map.py` reads every `FF6SNES/*.spc` oracle
+and emits `kFf6SlotAdsr[77][48][2]` into `ff6_slot_map_generated.h` beside the slot map it already emitted,
+including a cross-check that **fails generation** if no snapshot voice agrees with the table (203 agree; 412
+differ because the song's own commands had already changed those voices, which the converter emits separately).
+
+**The emission, and the ordering that matters.** The four events are emitted at each `$DC ProgramChange`,
+AFTER the `0xA1`. That order is not cosmetic: `player.cpp`'s program change resets the track's envelope to the
+loaded articulation's fields (`adsrOfTrack_[track] = art.adsrFields`), so events emitted before it would be
+thrown away. The fields are then composed onto the voice at note-on — "stored only; the register is composed
+at note-on" — so the envelope reaches the sound with any bank loaded, which is why this works in the default
+import path where the FF7 bank is in use.
+
+Suite **76/76** (the new test included), `ui/` zero warnings. FF5's decode, conversion and tables are
+untouched by this round: the diff is `akao_snes_v4_*.cpp/.h`, the FF6 generated header, the FF6 generator and
+the new test.
+
 ### 8.10 THE ONE-SHOT GATE: the flag is per-voice, and it is SPENT
+
 
 The user's follow-up — *"make the flag voice-aware"*, and *"Gau's theme is doing the same thing that Awakening
 did ... how do we fix this for all FF6 songs?"* — was right about the cause. The FF6 flag is a **per-voice

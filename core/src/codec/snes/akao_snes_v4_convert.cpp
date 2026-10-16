@@ -11,6 +11,7 @@
 // would be a second thing to keep in step, so this reads the one that exists. Nothing in FF5's converter is
 // called -- the header is included for its `constexpr` tables.
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // kFf5AttackRateToFf7 / DecayRateToFf7 / SustainRateToFf7
+#include "akseq/codec/snes/ff6_slot_map_generated.h"  // ff6SlotAdsrFor: the cartridge's per-slot envelope
 
 #include <algorithm>
 #include <cmath>
@@ -634,6 +635,10 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   // HOW MANY FF7 ADSR EVENTS THE EXPLICIT `$DD`/`$DE`/`$DF`/`$E0` COMMANDS PRODUCED. Before this, the
   // answer was 0 for 739 source sites across 36 songs (they were dropped as one class).
   std::size_t adsrEventsEmitted = 0;
+// AND THE ENVELOPES THAT CAME FROM THE CARTRIDGE'S PER-SLOT TABLE rather than from a command's operand.
+// Counted apart because they answer a different question: `adsrEventsEmitted` is "did the sequence's ADSR
+// commands survive", this is "did the slots' own envelopes reach the PSX side at all".
+std::size_t adsrSlotEvents = 0;
 
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     const Ff6Track& source = song.tracks[t];
@@ -1154,6 +1159,52 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           }
           build.pushRaw(0xA1, Category::Control, "ProgramChange",
                         {static_cast<std::uint8_t>(program & 0x7F)});
+          // ---- AND THE CARTRIDGE'S OWN ENVELOPE FOR THIS SLOT ---------------------------------------
+          //
+          // THE DEFECT THIS FIXES, in the user's words: "some of the FF6 sample ADSRs are converting, and
+          // some are not. Example is Kefka's theme, the pizz sample should be using an SNES SR of 15".
+          // Exactly right, and the split is between the two envelope paths:
+          //
+          //   * the SEQUENCE's own `$DD`/`$DE`/`$DF`/`$E0` commands carry one field in the operand and were
+          //     already converted (below) -- but only 36 of the 77 songs issue any of them;
+          //   * the SAMPLE SLOT's envelope -- what the driver writes into $F900/$F901 from `$1A80 + 2*program`
+          //     when the note starts -- was never read, so every other program, and every note of a song
+          //     that issues no ADSR command, took the loaded bank's envelope instead of the cartridge's.
+          //
+          // Kefka's pizz is program 32 and its slot envelope is $FF/$F5: AR 15, DR 7, SL 7, sustain rate
+          // $15 -- the "SR 15" the user read off the cartridge, and the snapshot's own live voice 0 holds
+          // exactly that pair. 41 of the 77 songs never issue an ADSR command at all.
+          //
+          // THE TABLE IS ORACLE DATA, for the same reason the slot map above it is: those twenty bytes are
+          // runtime state (measured: not in the ROM verbatim, not with a 2..8-byte stride, and not as an SR
+          // list -- 0 hits each across three songs). See `ff6_slot_map_generated.h`, whose generator also
+          // cross-checks the table against the live registers of every snapshot.
+          //
+          // CONVERTED THROUGH docs/46's TABLES, the same ones the explicit commands use: AR and SR by table
+          // lookup, DR by table lookup, and SL by the exact identity `PS1_SL = SNES_SL * 2 + 1` (section
+          // 5.2), which is why a full-sustain slot ($E0/$E5 and up) lands on 15. The commands below then
+          // override individual fields at their own ticks, which is the cartridge's own order: the slot
+          // envelope is written at note start, and a `$DF`/`$E0` later in the stream changes it.
+          if (options.songOrdinal >= 0) {
+            std::uint8_t adsr1 = 0;
+            std::uint8_t adsr2 = 0;
+            if (ff6SlotAdsrFor(options.songOrdinal, a, &adsr1, &adsr2)) {
+              const std::uint8_t sustainLevel = static_cast<std::uint8_t>(((adsr2 >> 5) & 0x07) * 2 + 1);
+              build.pushRaw(0xAD, Category::Control, "AdsrAttackRate",
+                            {kFf5AttackRateToFf7[adsr1 & 0x0F]});
+              build.pushRaw(0xAE, Category::Control, "AdsrDecayRate",
+                            {kFf5DecayRateToFf7[(adsr1 >> 4) & 0x07]});
+              build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel", {sustainLevel});
+              build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
+                            {kFf5SustainRateToFf7[adsr2 & 0x1F]});
+              ++adsrSlotEvents;
+              tally.bump("$DC: the cartridge's own slot envelope was emitted as 0xAD/0xAE/0xAF/0xB1 "
+                         "through the docs/46 tables");
+            } else {
+              tally.bump("$DC: this slot holds no envelope in the snapshot's table (unused slot), so the "
+                         "bank's own envelope stands");
+            }
+          }
           break;
         }
         // ---- FF6'S EXPLICIT ADSR COMMANDS, CONVERTED THROUGH THE SAME TABLES FF5 USES ----------------

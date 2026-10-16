@@ -271,6 +271,10 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
   if (effective.songId == 1 && songIndex != 0) {
     effective.songId = static_cast<int>(songIndex) + 1;
   }
+  // AND THE SONG'S OWN ORDINAL, which keys the per-song tables (`ff6_slot_map_generated.h`): the slot map
+  // the bank builder uses AND the cartridge's per-program envelope, which the converter emits at each
+  // program change. Without it a program change carried no ADSR at all.
+  effective.songOrdinal = static_cast<int>(songIndex);
   return convertFf6SongToFf7(decoded.value, effective);
 }
 

@@ -47,6 +47,7 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/ff6_slot_map_generated.h"  // ff6SlotAdsrFor: the cartridge's per-slot envelope
 // The per-row loop flag this gate compares our bank against.
 #include "akseq/codec/snes/ff6_sample_library_generated.h"
 #include "akseq/play/akao_bank.h"
@@ -427,6 +428,9 @@ int main() {
   {
     std::size_t dd = 0, de = 0, df = 0, e0 = 0, e1 = 0;
     std::size_t ad = 0, ae = 0, af = 0, b1 = 0;
+    // AND THE PROGRAM CHANGES THAT CARRY THE CARTRIDGE'S OWN ENVELOPE, which is the second source of the
+    // four events above and the fix this round is about.
+    std::size_t slotEnvelopes = 0;
     for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
       const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
       if (decoded.ok()) {
@@ -452,6 +456,19 @@ int main() {
             case 0xAE: ++ae; break;
             case 0xAF: ++af; break;
             case 0xB1: ++b1; break;
+            case 0xA1: {
+              // THE OTHER SOURCE OF THESE EVENTS, and it is not a command: a program change emits the
+              // cartridge's own slot envelope (ARAM `$1A80 + 2*program`, read from the snapshots by
+              // tools/make_ff6_slot_map.py) as `0xAD`/`0xAE`/`0xAF`/`0xB1` too -- that is the fix for "some
+              // of the FF6 sample ADSRs are converting, and some are not". Counted here so the anchored
+              // assertions below still say something exact.
+              std::uint8_t slotAdsr1 = 0;
+              std::uint8_t slotAdsr2 = 0;
+              if (akseq::codec::snes::ff6SlotAdsrFor(static_cast<int>(i), e.raw[0], &slotAdsr1, &slotAdsr2)) {
+                ++slotEnvelopes;
+              }
+              break;
+            }
             default: break;
           }
         }
@@ -467,20 +484,25 @@ int main() {
     // such a body is walked once per pass. 17 more `$DD` and 13 more `$E0` are the commands in those
     // bodies, one pass each. The tripwire keeps its value: a change here still means the corpus moved,
     // and the way to re-derive it is to run the census in this test's own first half.
-    // THE ANCHORED ASSERTIONS. `0xAD`/`0xAF`/`0xB1` are emitted ONLY by these commands, so each must equal
-    // its source count exactly. All four were 0 before the fix.
-    Check(ad == dd,
-          "every `$DD` attack rate becomes one FF7 0xAD AdsrAttackRate (" + std::to_string(ad) +
-              " for " + std::to_string(dd) + "); 0 was the dropped state");
-    Check(af == e0,
-          "every `$E0` sustain level becomes one FF7 0xAF AdsrSustainLevel (" + std::to_string(af) +
-              " for " + std::to_string(e0) + "); 0 was the dropped state");
-    Check(b1 == df,
-          "every `$DF` sustain rate becomes one FF7 0xB1 AdsrSustainRate (" + std::to_string(b1) +
-              " for " + std::to_string(df) + ")");
-    Check(ae == de,
-          "every `$DE` decay rate becomes one FF7 0xAE AdsrDecayRate (" + std::to_string(ae) + " for " +
-              std::to_string(de) + "; the corpus issues none, so this is the shape check)");
+    // THE ANCHORED ASSERTIONS. The commands and the program changes are the ONLY sources of these four
+    // events, so the count must equal (source sites) + (program changes whose slot carries an envelope).
+    // All four were 0 before the commands were converted at all.
+    Check(ad == dd + slotEnvelopes,
+          "every `$DD` attack rate and every loaded slot's envelope becomes one FF7 0xAD AdsrAttackRate (" +
+              std::to_string(ad) + " for " + std::to_string(dd) + " command(s) + " +
+              std::to_string(slotEnvelopes) + " slot(s)); 0 was the dropped state");
+    Check(af == e0 + slotEnvelopes,
+          "every `$E0` sustain level and every loaded slot's envelope becomes one FF7 0xAF AdsrSustainLevel (" +
+              std::to_string(af) + " for " + std::to_string(e0) + " command(s) + " +
+              std::to_string(slotEnvelopes) + " slot(s)); 0 was the dropped state");
+    Check(b1 == df + slotEnvelopes,
+          "every `$DF` sustain rate and every loaded slot's envelope becomes one FF7 0xB1 AdsrSustainRate (" +
+              std::to_string(b1) + " for " + std::to_string(df) + " command(s) + " +
+              std::to_string(slotEnvelopes) + " slot(s))");
+    Check(ae == de + slotEnvelopes,
+          "every `$DE` decay rate and every loaded slot's envelope becomes one FF7 0xAE AdsrDecayRate (" +
+              std::to_string(ae) + " for " + std::to_string(de) + " command(s) + " +
+              std::to_string(slotEnvelopes) + " slot(s))");
     // `$E1` stays dropped, and the corpus proves that costs nothing.
     Check(e1 == 0,
           "the corpus issues `$E1 ADSR default` " + std::to_string(e1) +

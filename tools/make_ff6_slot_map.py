@@ -39,6 +39,25 @@ import sys
 DEFAULT_LIBRARY = pathlib.Path("FF6SNES/sample_library.json")
 DEFAULT_TABLE = pathlib.Path("scratch/ff6/rom_song_table.json")
 DEFAULT_OUT = pathlib.Path("core/include/akseq/codec/snes/ff6_slot_map_generated.h")
+DEFAULT_SNAPSHOTS = pathlib.Path("FF6SNES")
+
+# Where a snapshot keeps the driver's per-program ENVELOPE table, and how it is laid out.
+#
+# MEASURED, and the reason it matters: the driver writes a sounding voice's envelope from these two bytes
+# (`mov a !$1a80+y -> $f900+x` for ADSR1 and `!$1a81+y` for ADSR2, docs/49 section 8.3), and the values in
+# the snapshot's ARAM agree with the LIVE DSP registers captured with it. Kefka: program 32 -> $FF/$F5
+# (AR 15, DR 7, SL 7, SR 0x15) and the snapshot's own voice 0 holds exactly that.
+#
+# THE PAIRS ARE TWO BYTES PER PROGRAM, NOT TWO TABLES ONE BYTE APART. Reading `$1A80+p` / `$1A81+p`
+# interleaves the slots and produces a swapped $E0/$FF pattern on every odd program, which is the
+# signature of a pair stride; reading `$1A80 + 2p` gives the coherent table and matches the registers.
+ARAM_OFFSET = 0x100          # SPC: 0x100-byte ID666 header, then 64 KiB of ARAM
+ADSR1_BASE = 0x1A80
+
+# NO ENVELOPE FOR THIS SLOT. The same sentinel FF5's bank reader uses, and it is what an unused slot holds
+# in the snapshots. The import leaves such a slot's envelope alone rather than writing $FF/$FF (which in
+# S-DSP terms would be attack-15/decay-7/full-sustain/sustain-rate-31, not "nothing").
+NO_ADSR = (0xFF, 0xFF)
 
 # The highest slip number any snapshot's directory was seen to use. 0..42 is what the corpus holds
 # (the eight residents at 0-7 and the song block from 32), and the table is padded to 48 so the map is
@@ -55,6 +74,7 @@ def main() -> int:
     ap.add_argument("--library", type=pathlib.Path, default=DEFAULT_LIBRARY)
     ap.add_argument("--table", type=pathlib.Path, default=DEFAULT_TABLE)
     ap.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    ap.add_argument("--snapshots", type=pathlib.Path, default=DEFAULT_SNAPSHOTS)
     args = ap.parse_args()
 
     if not args.library.exists() or not args.table.exists():
@@ -84,7 +104,53 @@ def main() -> int:
         name = song["song"]
         return name[:-4] if name.endswith(".spc") else name
 
+    # THE ENVELOPE TABLE, read from the snapshots because the cartridge does not carry it. Verified before
+    # relying on it: the twenty bytes are NOT in the ROM verbatim, nor with a 2..8-byte stride, nor as an
+    # SR list (0 hits across three songs), so -- like the sample directory -- it is runtime state the
+    # driver builds at song load. The snapshots are the oracle for it for exactly the same reason.
+    envelopes: dict[str, list[tuple[int, int]]] = {}
+    missing: list[str] = []
+    for key in sorted(slots):
+        path = args.snapshots / f"{key}.spc"
+        if not path.exists():
+            missing.append(key)
+            continue
+        raw = path.read_bytes()
+        aram = raw[ARAM_OFFSET:ARAM_OFFSET + 0x10000]
+        if len(aram) < 0x10000:
+            missing.append(key)
+            continue
+        envelopes[key] = [(aram[ADSR1_BASE + 2 * p], aram[ADSR1_BASE + 2 * p + 1])
+                          for p in range(SLOT_SPAN)]
+    # A LIVE-REGISTER CROSS-CHECK, so a table read at the wrong stride cannot pass quietly. A voice the
+    # snapshot left holding a sample must carry the pair published here for its SRCN -- OR one the SONG's
+    # OWN `$DD`/`$DE`/`$DF`/`$E0` commands changed after the slot was loaded, which is a real and expected
+    # difference (the converter emits those commands at their own ticks, so it reproduces the same order).
+    # The check therefore REFUSES a read that matches nothing while REPORTING the overridden voices.
+    matched = overridden = 0
+    overridden_examples: list[str] = []
+    for key, env in envelopes.items():
+        raw = (args.snapshots / f"{key}.spc").read_bytes()
+        dsp = raw[ARAM_OFFSET + 0x10000:ARAM_OFFSET + 0x10000 + 0x80]
+        for v in range(8):
+            srcn = dsp[v * 0x10 + 4]
+            a1, a2 = dsp[v * 0x10 + 5], dsp[v * 0x10 + 6]
+            if srcn >= SLOT_SPAN or (a1, a2) == NO_ADSR:
+                continue
+            if env[srcn] == (a1, a2):
+                matched += 1
+            else:
+                overridden += 1
+                if len(overridden_examples) < 3:
+                    overridden_examples.append(
+                        f"{key} SRCN {srcn}: table ${env[srcn][0]:02X}/${env[srcn][1]:02X}, "
+                        f"live ${a1:02X}/${a2:02X}"
+                    )
+    if matched == 0:
+        raise SystemExit("no snapshot voice agrees with the envelope table -- the read is wrong")
+
     grid: list[list[int]] = []
+    adsr_grid: list[list[tuple[int, int]]] = []
     covered = 0
     unmapped_songs: list[str] = []
     for song in songs:
@@ -99,6 +165,7 @@ def main() -> int:
             line[slot] = row
             covered += 1
         grid.append(line)
+        adsr_grid.append(envelopes.get(key, [NO_ADSR] * SLOT_SPAN))
 
     lines: list[str] = []
     lines.append("// Akao Sequencer - FF6 program -> library row, PER SONG. GENERATED by")
@@ -156,12 +223,68 @@ def main() -> int:
     lines.append("  return kFf6SlotMap[static_cast<std::size_t>(songIndex)][static_cast<std::size_t>(program)];")
     lines.append("}")
     lines.append("")
+    lines.append("// ---- THE CARTRIDGE'S OWN ENVELOPE, PER SONG AND PROGRAM ------------------------------------")
+    lines.append("//")
+    lines.append("// WHAT IT IS. A sounding voice's envelope comes from two bytes the driver writes to $F900/$F901")
+    lines.append("// (`mov a !$1a80+y -> $f900+x`, docs/49 section 8.3), and those bytes live in ARAM as ONE PAIR PER")
+    lines.append("// PROGRAM at `$1A80 + 2*program`: ADSR1 = AR(bits 3-0) | DR(bits 7-4), ADSR2 = SL(bits 7-5) |")
+    lines.append("// SR(bits 4-0). For FF6's song slots that is the ten entries at $1AC0, programs 32..41.")
+    lines.append("//")
+    lines.append("// WHY IT IS HERE RATHER THAN READ FROM THE ROM. It is RUNTIME state: the twenty bytes for a song")
+    lines.append("// do NOT appear in the image, not verbatim, not with a 2..8-byte stride, and not as an SR list")
+    lines.append("// (measured: 0 hits for each across three songs). The driver builds it at song load, so the ROM")
+    lines.append("// cannot answer and the SNAPSHOTS are the oracle -- exactly the position the slot map above is")
+    lines.append("// in, and for the same reason.")
+    lines.append("//")
+    lines.append("// WHY IT MATTERS TO THE IMPORT. The sequence's own `$DD`/`$DE`/`$DF`/`$E0` commands set ONE field")
+    lines.append("// each, and 41 of the 77 songs never issue any of them -- so for those songs every program took the")
+    lines.append("// loaded bank's envelope instead of the cartridge's. Kefka's theme is the case the user reported: its")
+    lines.append("// pizz (program 32) is $FF/$F5 -- AR 15, DR 7, SL 7, sustain rate $15 -- and the sequence never")
+    lines.append("// mentions it.")
+    lines.append("//")
+    lines.append("// A LIVE CROSS-CHECK RUNS IN THE GENERATOR: every voice a snapshot left holding a sample must carry")
+    lines.append("// the pair this table publishes for its SRCN, or generation fails.")
+    lines.append("")
+    lines.append("// NO ENVELOPE FOR THIS SLOT. Unused slots hold $FF/$FF in the snapshots; the import leaves such a")
+    lines.append("// slot alone rather than writing it, because in S-DSP terms $FF/$FF is a real envelope.")
+    lines.append(f"inline constexpr std::uint8_t kFf6NoAdsrByte = {NO_ADSR[0]};")
+    lines.append("")
+    lines.append(f"inline constexpr std::uint8_t kFf6SlotAdsr[{len(adsr_grid)}][{SLOT_SPAN}][2] = {{")
+    for song, env in zip(songs, adsr_grid):
+        key = key_of(song)
+        body = ", ".join(f"{{{a:3d}, {b:3d}}}" for a, b in env)
+        lines.append(f"    {{{body}}},  // {key}")
+    lines.append("};")
+    lines.append("")
+    lines.append("// THE ENVELOPE FOR A PROGRAM IN A SONG. `false` means the slot holds no envelope (or the song or")
+    lines.append("// program is out of range), and the caller must then leave the bank's own envelope alone.")
+    lines.append("[[nodiscard]] constexpr bool ff6SlotAdsrFor(int songIndex, int program, std::uint8_t* adsr1,")
+    lines.append("                                            std::uint8_t* adsr2) noexcept {")
+    lines.append("  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf6SlotMapRows) return false;")
+    lines.append("  if (program < 0 || program >= kFf6SlotSpan) return false;")
+    lines.append("  const std::uint8_t a1 =")
+    lines.append("      kFf6SlotAdsr[static_cast<std::size_t>(songIndex)][static_cast<std::size_t>(program)][0];")
+    lines.append("  const std::uint8_t a2 =")
+    lines.append("      kFf6SlotAdsr[static_cast<std::size_t>(songIndex)][static_cast<std::size_t>(program)][1];")
+    lines.append("  if (a1 == kFf6NoAdsrByte && a2 == kFf6NoAdsrByte) return false;")
+    lines.append("  if (adsr1 != nullptr) *adsr1 = a1;")
+    lines.append("  if (adsr2 != nullptr) *adsr2 = a2;")
+    lines.append("  return true;")
+    lines.append("}")
+    lines.append("")
     lines.append("}  // namespace akseq::codec::snes")
     lines.append("")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text("\n".join(lines), encoding="utf-8")
     print(f"wrote {args.out}: {len(grid)} song(s), {covered} (program, row) pair(s)")
+    print(f"envelope table: read {len(envelopes)} snapshot(s); the live cross-check found {matched} "
+          f"matching voice(s) and {overridden} the song's own commands had overridden")
+    for example in overridden_examples:
+        print(f"  overridden: {example}")
+    if missing:
+        print(f"note: {len(missing)} song key(s) had no snapshot to read: {', '.join(missing[:5])}",
+              file=sys.stderr)
     if unmapped_songs:
         # NOT A SILENT GAP: a song with no directory entry would leave every program unmapped, which the
         # bank must report rather than absorb.

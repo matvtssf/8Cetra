@@ -286,6 +286,15 @@ add_executable(ff5_adsr_conversion ff5_adsr_conversion.cpp)
 target_link_libraries(ff5_adsr_conversion PRIVATE akseq_core)
 target_compile_options(ff5_adsr_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ff5_adsr_conversion PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+# THE FF6 COUNTERPART OF THE ADSR WORK, for the user's own case: the cartridge's per-SLOT envelope (ARAM
+# `$1A80 + 2*program`, read from the snapshots by tools/make_ff6_slot_map.py) must reach the sequence at each
+# program change, converted through the same docs/46 tables. Kefka's pizz is program 32 and its SNES SR is $15.
+add_executable(ff6_slot_adsr ff6_slot_adsr.cpp)
+target_link_libraries(ff6_slot_adsr PRIVATE akseq_core)
+target_compile_options(ff6_slot_adsr PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff6_slot_adsr COMMAND ff6_slot_adsr WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff6_slot_adsr PROPERTIES SKIP_RETURN_CODE 3)
+
 add_test(NAME ff5_adsr_conversion COMMAND ff5_adsr_conversion)
 set_tests_properties(ff5_adsr_conversion PROPERTIES SKIP_RETURN_CODE 3)
 
