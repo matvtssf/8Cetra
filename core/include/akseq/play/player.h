@@ -809,6 +809,11 @@ class Player {
   // Re-enter the loop: silence the voices, restore the per-track state as of the loop point, and
   // point the cue cursor at it. Used by render() when the position reaches the loop end.
   void resetToLoopStart() noexcept;
+  // WHETHER THE SONG IS OVER, asked in one place because it was asked in two and only one of them allowed for
+  // a loop. `elapsedFrames_` is the monotonic played clock and a loop wrap does not rewind it, so testing it
+  // alone stopped a looping song dead after its first pass -- the user's "certain sequences are not looping
+  // when they should". A looping song has ended only when its declared window is used up.
+  [[nodiscard]] bool songEnded() const noexcept;
   // The one implementation of "put the playhead here and restore the state as of that position". A
   // loop re-entry and a seek are the same operation, so they share it rather than each having a
   // version that can drift.

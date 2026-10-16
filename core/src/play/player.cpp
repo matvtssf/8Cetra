@@ -2444,7 +2444,14 @@ void Player::apply(const Cue& cue) noexcept {
   }
 }
 
-void Player::resetToLoopStart() noexcept { resetToFrame(loopStartFrame_); }
+void Player::resetToLoopStart() noexcept {
+  // AND THE SONG IS NOT FINISHED ANY MORE. `finished_` is an atomic the front end reads to stop its transport,
+  // and a wrap that left it set would stop playback on the one hand while the render continued on the other.
+  // The end-of-song guard no longer sets it for a looping song, but clearing it here keeps the wrap correct on
+  // its own terms rather than by the guard's grace.
+  finished_.store(false, std::memory_order_relaxed);
+  resetToFrame(loopStartFrame_);
+}
 
 void Player::applySeek(std::int32_t tick) noexcept {
   if (tick < 0) tick = 0;
@@ -2685,7 +2692,22 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   //
   // Measured against ELAPSED frames: the window is how long the file says to play, and a loop must not
   // be able to postpone the end of the song for ever.
-  if (elapsedFrames_ >= totalFrames_) {
+  //
+  // A LOOPING SONG HAS NOT ENDED WHEN ITS FIRST PASS HAS, AND THAT IS THE USER'S BUG: "certain sequences are
+  // not looping when they should". `elapsedFrames_` is the monotonic PLAYED clock and the loop deliberately
+  // does not rewind it -- only `framesRendered_`, the cue timeline, is rewound by `loopEndFrame_ -
+  // loopStartFrame_` in the wrap below -- so one pass in this guard fired and every later `render` call took
+  // the silence path. The song looped once and then played nothing at all, for ever.
+  //
+  // MEASURED on `303 The Fierce Battle` (song 44, the one that names the 7thpulse sample): at t=70 s
+  // `loops=1, finished=1, cues=4642` and `cues` never moved again; every one of the eight voices had note
+  // onsets in the first pass and ZERO after the wrap. The user hears a song that stops instead of looping.
+  //
+  // A LOOP STILL CANNOT RUN FOR EVER IN AN EXPORTED FILE: the wrap itself tests
+  // `elapsedFrames_ + done < loopLimit`, and `loopLimit` is the declared window when there is one, so a file
+  // with a length tag ends exactly when it said it would. Only the untagged case -- a ROM song played in the
+  // app -- loops without end, which is what looping means.
+  if (songEnded()) {
     std::memset(interleaved, 0, frames * 2 * sizeof(std::int16_t));
     framesRendered_ += frames;
     elapsedFrames_ += frames;
@@ -2956,7 +2978,25 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   }
   framesRendered_ += frames;
   elapsedFrames_ += frames;
-  if (elapsedFrames_ >= totalFrames_) finished_ = true;
+  if (songEnded()) finished_ = true;
+}
+
+// ONE ANSWER TO "HAS THE SONG ENDED?", BECAUSE TWO PLACES ASKED IT AND ONLY ONE OF THEM KNEW ABOUT LOOPS.
+//
+// The end-of-song guard in `render` and the flag update at the end of the traced render both tested
+// `elapsedFrames_ >= totalFrames_` alone. `elapsedFrames_` is the monotonic PLAYED clock and a loop wrap does
+// NOT rewind it -- only the cue timeline (`framesRendered_`) is rewound -- so one pass in, the flag went true
+// and stayed true even though the loop kept rendering music. MEASURED on `303 The Fierce Battle` before the
+// fix: `loops=1, finished=1` with the cue cursor frozen at 4642 and ZERO note onsets on all eight voices after
+// the wrap; the user's report is "certain sequences are not looping when they should".
+//
+// A looping song has ended only when its declared window is used up. The wrap itself already refuses to run
+// past `loopLimit`, so an exported file with a length tag still ends exactly when it said it would, and only
+// the untagged case -- a ROM song in the app -- loops without end.
+bool Player::songEnded() const noexcept {
+  if (elapsedFrames_ < totalFrames_) return false;
+  if (!loopEnabled_) return true;
+  return windowLengthFrames_ > 0 && elapsedFrames_ >= windowLengthFrames_;
 }
 
 std::vector<std::int16_t> renderPcm(const Sequence& sequence, const PlayerOptions& options,
