@@ -127,6 +127,21 @@ inline constexpr double kFf6TicksPerQuarter = 48.0;
 //
 //     f = increment x kFf6LfoStepHz / kFf6LfoPhaseWord
 //
+// THE SCALE WAS RE-MEASURED, BECAUSE THE OLD ANCHOR WAS WRONG BY 15.5x. It read "increment 512 gives
+// 0.4847 Hz", from sampling the phase accumulator in a scratch probe; the user then reported "the vibrato is
+// not playing correctly, it's either really slow or not very deep", and re-measuring the SAME cell -- ARAM
+// `$F8C0 + voice`, wraps per second, with the pitch beside it -- on two real songs gives:
+//
+//     `118 Gau`    track 0: increment 341 -> 4.94 Hz   (148 wraps in 14.98 s)
+//     `111 Shadow` track 0: increment 512 -> 7.51 Hz   (225 wraps in 14.98 s)
+//
+// The RATIO of those frequencies is 1.52 against the ratio of the increments, 512/341 = 1.50, so the model's
+// SHAPE is right and only its absolute scale was wrong: 7.51 Hz at 512 implies k = 1922.6, 4.94 Hz at 341
+// implies 1898.6, and 1910 is their mean (1.3 % apart). The old 124.0736 was 15.4x smaller, which put every
+// FF6 vibrato far below the cartridge's: Gau's cello came out at 0.33 Hz against the cartridge's 4.94 Hz.
+// `scratch/lead/ff6_lfo_phase.py` is the instrument; it also reports the depth, which is a SEPARATE open
+// problem (the FF6 depth -> cents relation is still unestablished -- see `ff6DepthToFf7`).
+//
 // `kFf6LfoPhaseWord` is `2 x 65536`: the phase word is 16 bits and the driver's triangle negates the output
 // at each half period, so one full cycle is two wraps. `kFf6LfoStepHz` is then fixed by the measurement at
 // **124.0736 Hz** for increment 512 (`0.4847 x 131072 / 512`).
@@ -140,7 +155,7 @@ inline constexpr double kFf6TicksPerQuarter = 48.0;
 // is the thing the user hears. Which of the two is authoritative is R-1's open half: every reading of the
 // step routine checked so far advances the phase by the full increment once per event (`movw ya,$98` /
 // `mov a,!$f7c0+x` / `movw ya,$98` / `addw ya,$c0`), so the event rate itself is what differs.
-inline constexpr double kFf6LfoStepHz = 124.0736;      // measured: 0.4847 Hz at increment 512
+inline constexpr double kFf6LfoStepHz = 1910.0;        // measured: 4.94 Hz at increment 341, 7.51 Hz at 512
 inline constexpr double kFf6LfoPhaseWord = 131072.0;   // 2 x 65536: one cycle is two half-period wraps
 
 // The simple form's slope AT THE DEPTH docs/50's single anchor used. Kept ONLY so the historical derivation

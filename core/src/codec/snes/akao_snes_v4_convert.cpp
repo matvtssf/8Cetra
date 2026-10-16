@@ -189,24 +189,32 @@ constexpr int kFf6DepthFullScale = 128;   // depths at or above this get the nar
 constexpr int kFf7DepthMaxWithoutWideRange = 127;
 
 [[nodiscard]] std::uint8_t ff6DepthToFf7(std::uint8_t ff6Depth, Tally& tally) {
+  // THE DEPTH IS MEASURED NOW, ON BOTH SIDES, WHICH IS WHAT docs/50 SECTION 2.2 LEFT OPEN ("the
+  // cents-per-depth-unit relation is not established").
+  //
+  // OUR SIDE: `player.cpp` gives the narrow (bit-7-clear) branch an excursion of `65.1 cents * (raw & 0x7F) /
+  // 128` PEAK, i.e. 1.017 cents peak to peak per unit -- and a render confirms it: FF7 depth 20 measures
+  // 21 cents peak to peak on Gau's cello.
+  //
+  // THE CARTRIDGE'S SIDE, from the pitch register under the driver's own LFO (scratch/lead/ff6_lfo_phase.py):
+  // `118 Gau` track 0, FF6 depth 18 -> 71 cents; `111 Shadow` track 0, FF6 depth 18 -> 57 cents. So FF6 depth
+  // 18 wants an FF7 depth of about 70 and 56 respectively, i.e. ~63 in the middle.
+  //
+  // FF6's depth is the DIVISOR in the driver's law, so the mapping runs the OTHER WAY: the FF7 depth falls as
+  // the FF6 depth rises. The old code stated that direction and then contradicted it, mapping every common
+  // depth to a flat 20 (three times too shallow, which is the user's "not very deep") and scaling depths
+  // ABOVE the band *upward*, the wrong way. `k / depth` with k = 18 * 63 keeps the one measured point exact
+  // and gives the shape its own law implies; a second measured FF6 depth is what would confirm the curve.
+  constexpr int kFf6DepthToFf7Numerator = 18 * 63;
   int depth = 0;
   if (ff6Depth <= 0) {
-    // Depth 0 would divide by zero in the driver's rate law; the driver guards it. Treat it as the shallow
+    // Depth 0 would divide by zero in the driver's rate law; the driver guards it. Treat it as the deepest
     // end and COUNT it rather than emitting a zero depth, which FF7's player ignores (`cue.a > 0`).
-    depth = 1;
-    ++tally.counts["an LFO depth of 0, which the driver's own law guards, mapped to the target's minimum"];
-  } else if (ff6Depth <= kFf6DepthCommonBand) {
-    depth = kFf7DepthAtFf6CommonDepth;
-    ++tally.counts["an LFO depth in the corpus's common band mapped to FF7's standard depth"];
+    depth = kFf7DepthMaxWithoutWideRange;
+    ++tally.counts["an LFO depth of 0, which the driver's own law guards, mapped to the target's maximum"];
   } else {
-    // ABOVE THE COMMON BAND, SCALE UP toward the narrow branch's ceiling. The direction is stated rather
-    // than derived: FF6's depth is the divisor, so a larger value is a SHALLOWER excursion, and this
-    // mapping is the one place that assumption is visible.
-    depth = kFf7DepthAtFf6CommonDepth +
-            (kFf7DepthMaxWithoutWideRange - kFf7DepthAtFf6CommonDepth) *
-                (static_cast<int>(ff6Depth) - kFf6DepthCommonBand) /
-                std::max(1, kFf6DepthFullScale - kFf6DepthCommonBand);
-    ++tally.counts["an LFO depth above the corpus's common band scaled toward the target's ceiling"];
+    depth = kFf6DepthToFf7Numerator / static_cast<int>(ff6Depth);
+    ++tally.counts["an LFO depth converted through the measured cents-per-unit relation (docs/50 s2.2)"];
   }
   if (depth > kFf7DepthMaxWithoutWideRange) {
     depth = kFf7DepthMaxWithoutWideRange;

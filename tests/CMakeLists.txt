@@ -286,6 +286,14 @@ add_executable(ff5_adsr_conversion ff5_adsr_conversion.cpp)
 target_link_libraries(ff5_adsr_conversion PRIVATE akseq_core)
 target_compile_options(ff5_adsr_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ff5_adsr_conversion PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+# BUG #4: the FF6 vibrato law, calibrated against the cartridge on two songs -- the rate scale (kFf6LfoStepHz
+# was 15.4x too low) and the depth mapping (every common depth went to a flat FF7 20, three times too shallow).
+add_executable(ff6_vibrato_law ff6_vibrato_law.cpp)
+target_link_libraries(ff6_vibrato_law PRIVATE akseq_core)
+target_compile_options(ff6_vibrato_law PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff6_vibrato_law COMMAND ff6_vibrato_law WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff6_vibrato_law PROPERTIES SKIP_RETURN_CODE 3)
+
 # BUG #6: a pan/volume effect must be stamped at the tick the cartridge writes it, BEFORE a note at that tick.
 # The converter used to order same-tick items by ROM address, which put a `$C7 PanFade` after the note it
 # precedes and stamped it at the note's end (`The Fierce Battle` track 5, tick 240 -> 246).

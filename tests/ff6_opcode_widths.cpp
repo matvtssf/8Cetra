@@ -376,18 +376,29 @@ int main() {
   //
   // THE LAW NOW: `f = increment x kFf6LfoStepHz / (2 x 65536)`, `kFf6LfoStepHz` fixed by the measurement.
   // The third check below is the one that fails if the constant ever drifts back to the 36.87 Hz timer.
+  // THE DEFECT THIS PINS, AND ITS OWN CORRECTION. docs/50 §2.1 pinned `f = increment x 36.8664 / 512` on ONE
+  // anchor (depth 255, rate 0 -> 0.144 Hz). A first live measurement (`scratch/ff6/lfo_cells.py`, `$F8C0+x`
+  // sampled once per frame for 40 s) replaced that with "increment 512 gives 0.4847 Hz" -- and THE USER'S EAR
+  // THEN CONTRADICTED IT: "the vibrato is not playing correctly, it's either really slow or not very deep".
+  // Re-measuring the SAME cell on two real songs, wraps per second with the pitch beside it
+  // (`scratch/lead/ff6_lfo_phase.py`), gives 4.94 Hz at increment 341 (`118 Gau`) and 7.51 Hz at 512
+  // (`111 Shadow`) -- a ratio of 1.52 against the increments' 1.50, so the increment law's SHAPE was right
+  // and only the scale was wrong, by 15.4x. `kFf6LfoStepHz` is 1910 now: the mean of what each fixture implies
+  // (1922.6 and 1898.6, 1.3 % apart).
   {
-    const double measuredHz = 0.4847;
-    const double lawHz =
-        512.0 * akseq::codec::snes::kFf6LfoStepHz / akseq::codec::snes::kFf6LfoPhaseWord;
-    Check(std::fabs(lawHz - measuredHz) / measuredHz < 0.01,
-          "the LFO law reproduces the CARTRIDGE measurement (increment 512 -> " + std::to_string(lawHz) +
-              " Hz against the measured 0.4847, within 1 %)");
+    const double gaugeHz = 341.0 * akseq::codec::snes::kFf6LfoStepHz / akseq::codec::snes::kFf6LfoPhaseWord;
+    const double shadowHz = 512.0 * akseq::codec::snes::kFf6LfoStepHz / akseq::codec::snes::kFf6LfoPhaseWord;
+    Check(std::fabs(gaugeHz - 4.94) / 4.94 < 0.01,
+          "the LFO law reproduces the CARTRIDGE's `118 Gau` (increment 341 -> " + std::to_string(gaugeHz) +
+              " Hz against the measured 4.94, within 1 %)");
+    Check(std::fabs(shadowHz - 7.51) / 7.51 < 0.01,
+          "and its `111 Shadow` (increment 512 -> " + std::to_string(shadowHz) +
+              " Hz against the measured 7.51, within 1 %)");
     Check(std::fabs(akseq::codec::snes::kFf6LfoPhaseWord - 131072.0) < 0.5,
           "the LFO phase word is 2 x 65536, because the driver's triangle negates at each half period");
-    Check(akseq::codec::snes::kFf6LfoStepHz > 100.0 && akseq::codec::snes::kFf6LfoStepHz < 200.0,
-          "the LFO step rate is the MEASURED one (~124 Hz), not the 36.87 Hz timer -- a reading of 36.87 "
-          "means the law has been reverted to the anchor the measurement contradicts");
+    Check(akseq::codec::snes::kFf6LfoStepHz > 1500.0 && akseq::codec::snes::kFf6LfoStepHz < 2500.0,
+          "the LFO step rate is the CARTRIDGE-MEASURED one (~1910 Hz), not the 36.87 Hz timer and not the "
+          "15.4x-too-small 124 Hz anchor the user's ear contradicted");
   }
 
   // ---- 7. THE CORPUS'S EMITTED LFO RATES SIT INSIDE THE TARGET'S GRID ------------------------------
