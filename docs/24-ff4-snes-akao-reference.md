@@ -465,8 +465,10 @@ sides, and the user's "I'm not hearing vibrato" is the evidence that at least on
   vibrato *character* must live in the driver's own tables rather than in the sequence. **This is the
   first thing to look for**: a per-instrument vibrato/tremolo record, the way the tuning and loop tables
   are per-sample.
-* **DELAY.** FF4's delay operand is dropped for `D9` and carried for `D7`/`D8`; the units need checking
-  against the player's `start` in frames.
+* **DELAY.** FF4's delay operand is dropped for `D9` and carried for `D7`/`D8`. **CLOSED 2026-10-16
+  (section 13.12): the unit is `operand1 + 1` SEQUENCE TICKS**, not frames - the emitted `0xB4`/`0xB8`
+  operand is now the source operand plus one and needs no timebase conversion at all. FF5's row in
+  docs/44 section 11.17 reaches the same conclusion for its own driver.
 
 **Method for the audit** (resumable): for each of the three commands, decode a song that uses it, print the
 FF4 operands beside the emitted FF7 operands and the player's derived frequency/amplitude, then measure the
@@ -1364,6 +1366,16 @@ the 2-tick gate at $11D0 and its reload:
    60.0988 counts/s**. The earlier "0.33 s vs 0.75 s" puzzle is therefore resolved - neither figure was
    right, because the counter is driven by the per-frame path and not by the modulator tick.
 
+   > **CORRECTED 2026-10-16 - the rate is per SEQUENCE TICK, and Theme of Love's tick rate happens to equal
+   > the frame rate.** The "1.000 count per emulated frame" reading above is real but was measured on ONE
+   > song, and Theme of Love runs at 76.0 BPM, i.e. `0.8 x 76.0 = 60.8` ticks/s against 60.1 frames/s - 1%
+   > apart, so that capture could not separate the two hypotheses. A second session on a song an octave of
+   > tempo away separates them: in `07 The Final Battle` (175.8 BPM = **140.6** ticks/s) `$0400` falls at
+   > **2.29-2.33 counts/frame = 138-140 counts/s**, the tick rate and not the frame rate. **The unit is the
+   > sequence tick: the delay is `operand1 + 1` TICKS**, which is what section 13.12 records in full and what
+   > docs/32's `delay_s` row already said. The converter's frames form (commit 1b64cb0) made the delay 2.3x
+   > too long at 175.8 BPM; it is fixed.
+
 ### 13.6 Enable and disable
 
 The three Offs are each a single store of **A = 0** into one scale byte:
@@ -1503,6 +1515,11 @@ appears in the free-running capture at 23.8 samples/frame, so it is not a sampli
 > **The delay counter decrements at exactly 1.000 count per emulated frame = 60.0988 counts/s.** So the delay
 > is `operand1 + 1` **emulated frames**, i.e. `(operand1 + 1) / 60.0988` seconds.
 > `operand1 = 70` -> **1.18 s**, `operand1 = 50` (Rydia) -> 0.85 s.
+>
+> **CORRECTED 2026-10-16 - the sentence is true of Theme of Love and false as a unit.** See section 13.12:
+> the counter steps once per SEQUENCE TICK, and this song's tick rate (60.8/s at 76.0 BPM) is within 1% of
+> the NTSC frame rate, so this capture could not tell the two apart. `operand1 + 1` is in **ticks**; at
+> 175.8 BPM the same measurement gives 138-140 counts/s against 60.1 frames/s.
 
 **Neither earlier figure was right, and the reason is worth recording.** `0.33 s` came from assuming the
 counter is decremented once per modulator tick at 214.6 Hz. `0.75 s` was not a counter measurement at all: it
@@ -1671,6 +1688,55 @@ its note's span, and an `akao::encode` round trip re-decodes every slide at the 
 **The two `E6` duties are now both discharged**: "repeating the slides on every note" is the per-note emission,
 and "returning to 0" is the disarm — plus, for the notes inside a window, the Player's own note-on reset, which
 is the same thing the driver does.
+
+### 13.12 The vibrato delay's unit, corrected: `operand1 + 1` SEQUENCE TICKS (2026-10-16)
+
+**The user's report:** *"Fix Final Fantasy IV's vibrato delay, it seems to be playing later than normal."*
+It was, and by the song's tempo: the converter had been converting the D8 delay from video frames at
+60.0988 Hz (commit `1b64cb0`, acting on 13.10.1), so a fast song got a delay more than twice the hardware's.
+
+**Why one song was not enough.** 13.10.1 measured `$0400` at exactly 1.000 count per emulated frame on
+`04 Theme of Love`, and that measurement is correct. The error was the inference: Theme of Love is 76.0 BPM,
+and the FF4 tick rate is `0.8 x BPM` (the converter's own FF7 tick, `60 / (bpm x 48)` seconds), i.e. **60.8
+ticks/s against 60.0988 frames/s - 1.2% apart.** A single song whose tempo lands next to the frame rate
+cannot separate "one per frame" from "one per tick", and every other evidence in the round was consistent
+with both.
+
+**The measurement that separates them.** The same headless MCP rig, polling `$0400` (the delay work counter),
+`$03E1` (its reload) and `$0420` (the LFO step countdown) at ~3,000 samples/s, on two songs an octave of
+tempo apart (`scratch/vibfix/poll.py`, `poll8.py`, `analyze.py`, `analyze8.py`; the counters come from the
+emulator's ARAM, so a socket read is the whole instrument):
+
+| song | BPM | sequence ticks/s | `$0400` measured | frames/s |
+|---|---|---|---|---|
+| 04 Theme of Love | 76.0 | 60.8 | **60.6 counts/s** (1.011/frame) | 60.1 |
+| 07 The Final Battle | 175.8 | 140.6 | **138-140 counts/s** (2.29-2.33/frame) | 60.1 |
+
+**counts/s = 0.8 x BPM in both, and the ratio between them (2.31) is the BPM ratio (2.31)** where a frame
+counter would hold 60.1 for both. `$0400` follows the ticks. The same capture also shows the reload cell
+holding `91` for `operand1 = 90` and `97/101` in the fast song, which is the driver's own `+ 1`
+(`$0EC0: BC INC A` / `$0EC1: MOV !$03E1+X,A`; the key-on path loads the live counter from it at
+`$0BCA`/`$0BCD`).
+
+**What the converter does now: nothing.** The delay needs no timebase conversion - the operand is already in
+the unit the conversion speaks. `case 0xD8` writes `operand1 + 1` through as the FF7 `0xB4` delay, which also
+agrees with the two things around it that were already right: the D6 pitch slide's own delay
+(`walk.slideDelay = args[0] + 1`, section 13.11) and the D7 tremolo's, whose counter `$03C0` is decremented in
+the same block as `$0400` (`$11B5`-`$11CD`) and which now takes the same `+ 1`. The frames form also carried a
+second defect for free: it read `currentBpm_`, a decoder-wide mutable that is only populated as tracks are
+walked, so a `0xB4` on a track ordered before the tempo command (song 49) used the 100.0 default. A tick count
+needs no BPM.
+
+**THE MEASUREMENTS** (`tests/ff4_import.cpp` section [5b]; 1234 checks, the whole ROM): the source D8 operands
+are paired with the emitted `0xB4` operands in walk order for `04 Theme of Love` (6 D8 -> 6 `0xB4`) and
+`07 The Final Battle` (4 -> 4), and each emitted delay is asserted to be `operand1 + 1`. The second half of
+the check is the one the frames build cannot pass: **the same source operand gives the same delay in both
+songs** - `90 -> 91` and `100 -> 101` at 76.0 BPM and at 175.8 BPM alike. Against the previous converter the
+section fails 9 checks and prints `operand 100 -> 101 in one song and 234 in another`, which is the reported
+symptom in one line: 234 ticks is 1.66 s where the hardware's 101 ticks is 0.72 s.
+
+**The rate is untouched by this.** FF4's `f = 214/r` against the player's `6.25/code` is the separate loss
+docs/32 carries; section 13.12 changes when the vibrato STARTS, not how fast it then moves.
 
 ## The endless loop's pass count, per track (2026-10-11)
 

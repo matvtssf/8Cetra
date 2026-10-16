@@ -1030,7 +1030,13 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       break;
     }
     case 0xD7: {
-      const std::array<std::uint8_t, 3> raw{args[0], args[1], 0};
+      // THE TREMOLO'S DELAY IS THE SAME UNIT AS THE VIBRATO'S, so it takes the same driver `+ 1`:
+      // `$0E8E: INC A` / `$0E8F: MOV !$03A1+X,A` is the handler, and the live counter `$03C0` is
+      // decremented in the same block of the driver as the vibrato's `$0400` ($11B5-$11CD), so it steps
+      // once per sequence tick. It was written through unadjusted, which is one tick short - see the D8
+      // case for the two-song measurement that fixes the unit.
+      const int delayTicks = std::clamp(static_cast<int>(args[0]) + 1, 0, 255);
+      const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), args[1], 0};
       pushFf7(walk, 0xB8, Category::Control, "Tremolo", tick, raw);
       // 0xB8's third operand is the SHAPE, not the depth (player.cpp:839-846); FF4's third is the
       // depth, so the depth goes to 0xB9 where the player reads it.
@@ -1057,10 +1063,42 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // codes bracket it at -27% (code 2) and +46% (code 1), and the nearest code BY RATIO is 2, so that
       // is what this picks; the residual is recorded as a loss rather than hidden, because FF7's 0xB4 rate
       // is one byte and no code lands on 4.28 Hz. docs/32 carries the loss in its schema.
-      constexpr double kSnesFps = 60.0988;
-      const double delaySeconds = static_cast<double>(args[0]) / kSnesFps;
-      const double bpm = currentBpm_ > 0.0 ? currentBpm_ : 100.0;
-      const int delayTicks = std::clamp(static_cast<int>(std::round(delaySeconds * 0.8 * bpm)), 0, 255);
+      //
+      // ---- THE DELAY IS `operand1 + 1` SEQUENCE TICKS, NOT FRAMES ----
+      //
+      // The delay needs NO timebase conversion at all: it is already in the unit the whole conversion
+      // speaks. The hardware's counter is a tick count and the emitted 0xB4 is read in FF7 ticks, and
+      // the converter maps FF4 ticks onto FF7 ticks 1:1 everywhere else (the note-length table, and the
+      // D6 pitch slide's own delay at `walk.slideDelay = args[0] + 1`), so the operand is written
+      // through with the driver's own `+ 1` (`$0EC0: BC INC A` / `$0EC1: MOV !$03E1+X,A`, and the
+      // key-on path at `$0BCA`/`$0BCD` loads the live counter `$0400` from it).
+      //
+      // IT USED TO BE CONVERTED FROM VIDEO FRAMES AT 60.0988 Hz (commit 1b64cb0, and docs/24 13.10.1),
+      // AND THAT WAS WRONG BY THE SONG'S TEMPO. A high-rate MCP poll (3000 samples/s) of the delay work
+      // counter itself, on two songs an octave of tempo apart, gives counts/s = 0.8 x BPM exactly - the
+      // sequence tick rate, NOT the frame rate:
+      //
+      //   song                   BPM    ticks/s   $0400 measured      frames/s
+      //   04 Theme of Love      76.0     60.8     60.6 counts/s        60.1
+      //   07 The Final Battle  175.8    140.6    138-140 counts/s      60.1
+      //
+      // The rates scale with the song (ratio 2.31 against a BPM ratio of 2.31) where a frame counter
+      // would hold 60.1 for both. Theme of Love is why the frames reading survived a round: its tick
+      // rate happens to be 60.8/s, 1% off the frame rate, so ONE song could not separate them. In the
+      // fast song the two are 2.3x apart, and `$0400` follows the ticks. The frames conversion made the
+      // delay 2.3x too LONG at 175.8 BPM - the user's "the vibrato delay is playing later than normal".
+      // This also removes a second defect the frames form carried: it read `currentBpm_`, a decoder-wide
+      // mutable that is only set as tracks are walked, so a 0xB4 on a track walked before the tempo
+      // command (song 49) used the 100.0 default. A tick count needs no BPM.
+      //
+      // The sibling handlers are the same shape - `$0E8E INC A` -> `$03A1` (tremolo), `$0EE9 INC A` ->
+      // `$0361` (pan), `$0E5F INC A` -> `$0421` (slide) - and all four work counters are decremented in
+      // one block, so the tremolo's delay takes the same `+ 1` below.
+      const int delayTicks = std::clamp(static_cast<int>(args[0]) + 1, 0, 255);
+      if (delayTicks != static_cast<int>(args[0]) + 1) {
+        tally(clamped_, 0xD8,
+              "the FF4 vibrato delay is one byte (operand1 + 1) and FF7's 0xB4 operand is one byte");
+      }
 
       if (options_.replaceSoundbank) {
         // REPLACE SOUNDBANKS: Faithful conversion to closest settings in the music system.

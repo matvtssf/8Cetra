@@ -1184,6 +1184,106 @@ int main() {
   }
 
   // =============================================================================================
+  // [5b] THE VIBRATO DELAY IS `operand1 + 1` SEQUENCE TICKS, NOT A TIME.
+  //
+  // THE USER'S REPORT: "Fix Final Fantasy IV's vibrato delay, it seems to be playing later than
+  // normal." It was: the D8 case converted the delay from VIDEO FRAMES at 60.0988 Hz (commit
+  // 1b64cb0, docs/24 13.10.1), so at 175.8 BPM the emitted delay was 2.3x the hardware's.
+  //
+  // THE MEASUREMENT (scratch/vibfix/: a ~3000 sample/s MCP poll of the driver's own delay-work
+  // counter `$0400` and reload cell `$03E1`, two songs an octave of tempo apart):
+  //
+  //   song                  BPM    ticks/s    $0400 measured      frames/s
+  //   04 Theme of Love     76.0      60.8     60.6 counts/s         60.1
+  //   07 The Final Battle 175.8     140.6    138-140 counts/s       60.1
+  //
+  // counts/s == 0.8 x BPM in both, and the RATIO between them (2.31) is the BPM ratio (2.31) where a
+  // frame counter would hold 60.1 for both. Theme of Love is why the frames reading survived a round:
+  // its tick rate is 60.8/s, 1% from the frame rate, so one song could not separate the hypotheses.
+  //
+  // The driver's own `+ 1` is in the handler (`$0EC0: BC INC A` / `$0EC1: MOV !$03E1+X,A`, with the
+  // key-on path loading the live counter from it at `$0BCA`/`$0BCD`), so the FF7 operand is the
+  // source operand plus one. The check below is ARITHMETIC-FREE: it pairs the source D8 operand with
+  // the emitted 0xB4 operand in walk order and asserts the `+ 1`, then asserts the pairing is the
+  // SAME IN BOTH SONGS - i.e. the delay does not move with the tempo. The old frames rule fails the
+  // second half loudly (91 against 212 for the shared operand 90).
+  std::printf("\n[5b] the FF4 vibrato delay: `operand1 + 1` ticks, the same in every tempo\n");
+  {
+    struct DelaySong {
+      int song;
+      const char* spc;
+      double bpm;
+    };
+    // Tempos from the converted files' own 0xE8 periods, printed below.
+    const std::vector<DelaySong> delaySongs = {
+        {19, "04 Theme of Love.spc", 76.0}, {7, "43 The Final Battle.spc", 175.8}};
+    const std::filesystem::path spcDir = std::filesystem::path(romPath).parent_path();
+    const snes::SnesConvertOptions dopts{};
+    std::map<int, int> delayForOperand;   // source operand -> emitted delay, across BOTH songs
+    int pairs = 0;
+    int songsDriven = 0;
+    for (const DelaySong& ds : delaySongs) {
+      const std::filesystem::path spcPath = spcDir / ds.spc;
+      if (!std::filesystem::exists(spcPath)) {
+        std::printf("  (%s not beside the ROM - skipped)\n", ds.spc);
+        continue;
+      }
+      const std::vector<std::uint8_t> spc = readAll(spcPath.string());
+      const auto ff4 = snes::decodeSpcSong(spc);
+      AKSEQ_CHECK(ff4.ok());
+      if (!ff4.ok()) continue;
+      const auto converted = snes::decodeSnesSongToFf7(rom, ds.song, dopts);
+      AKSEQ_CHECK(converted.ok());
+      if (!converted.ok()) continue;
+      ++songsDriven;
+
+      std::vector<int> sourceOperands;      // D8's operand 1, in walk order
+      for (const auto& track : ff4.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xD8) sourceOperands.push_back(event.raw[0]);
+        }
+      }
+      std::vector<int> emittedDelays;       // 0xB4's delay operand, in walk order
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xB4) emittedDelays.push_back(event.raw[0]);
+        }
+      }
+      std::printf("  song %2d (%s, %.1f BPM): %zu D8 -> %zu 0xB4\n", ds.song, ds.spc, ds.bpm,
+                  sourceOperands.size(), emittedDelays.size());
+      AKSEQ_CHECK(!sourceOperands.empty());
+      AKSEQ_CHECK(sourceOperands.size() == emittedDelays.size());
+      for (std::size_t k = 0; k < sourceOperands.size() && k < emittedDelays.size(); ++k) {
+        // THE FIX. The driver's countdown is `operand1 + 1` ticks, and the conversion writes ticks.
+        AKSEQ_CHECK(emittedDelays[k] == sourceOperands[k] + 1);
+        ++pairs;
+        const auto seen = delayForOperand.find(sourceOperands[k]);
+        if (seen == delayForOperand.end()) {
+          delayForOperand[sourceOperands[k]] = emittedDelays[k];
+        } else {
+          // THE TEMPO-INDEPENDENCE HALF, and the one the frames build cannot pass: the same source
+          // operand in a 76 BPM and a 176 BPM song must give the same FF7 delay.
+          AKSEQ_CHECK(seen->second == emittedDelays[k]);
+          if (seen->second != emittedDelays[k]) {
+            std::printf("    operand %d -> %d in one song and %d in another: the delay is still "
+                        "tempo-scaled\n",
+                        sourceOperands[k], seen->second, emittedDelays[k]);
+          }
+        }
+      }
+    }
+    std::printf("  %d source/emitted delay pairs over %d song(s); %zu distinct operands, all with a "
+                "single delay across songs\n",
+                pairs, songsDriven, delayForOperand.size());
+    AKSEQ_CHECK(pairs > 0);
+    AKSEQ_CHECK(songsDriven == static_cast<int>(delaySongs.size()));
+    // The two songs share operands 90 and 100 (see the $03E1 census: 91/101 in both), so the
+    // cross-song consistency above really was exercised rather than vacuously true.
+    AKSEQ_CHECK(delayForOperand.count(90) == 1 && delayForOperand[90] == 91);
+    AKSEQ_CHECK(delayForOperand.count(100) == 1 && delayForOperand[100] == 101);
+  }
+
+  // =============================================================================================
   // [6] SAMPLE IDENTITY, NOT NAMES: the replace-bank cross-wire, pinned by BRR DATA.
   //
   // THE USER'S REPORT, against Final Fantasy 4's "The Dreadful Fight": "I'm hearing a guitar that
