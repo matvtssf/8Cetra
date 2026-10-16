@@ -112,13 +112,23 @@ struct NoteRect {
   std::uint32_t heldFromTick = 0;
   std::uint32_t heldToTick = 0;
 
-  // --- THE PITCH SLIDE / BEND FIGURE (FF6 $C8, FF7 0xA4) -------------------------------------------
-  // When a pitch slide is active on this note, the note bends toward target pitch (key + slideSemitones)
-  // over `slideLength` ticks starting at `slideTick`.
-  bool hasPitchSlide = false;
-  std::uint32_t slideTick = 0;
-  std::uint32_t slideLength = 0;
-  int slideSemitones = 0;  // signed semitones offset (e.g. -7 down, +5 up)
+  // --- THE PITCH SLIDE / BEND FIGURE (FF7 0xA4, FF6 $C8, FF5 $D6) ---------------------------------
+  //
+  // A pitch slide glides the SOUNDING VOICE from where it is to a signed semitone offset, over a length in
+  // ticks. It is not a new note: the voice keeps sounding and its pitch moves, which is exactly the user's
+  // "it would actually be very cool if we have the notes bend down to where the pitch goes". So a note
+  // carries the slides that land on it, in tick order, and a front end draws the note's own body BENDING
+  // through them instead of as a straight bar that would claim the pitch held.
+  //
+  // A LIST, not one slide, because a held voice can carry a run of them: docs/21 §17.4 records `318 You Can
+  // Hear the Cry of the Planet` track 8 as ONE note followed by 22 ties with an `0xA4` before almost every
+  // tie, cycling `+7 +5 -4 -3 +2 -7` — the siren. One scalar per note could only ever draw the first bend.
+  struct PitchSlidePoint {
+    std::uint32_t tick = 0;      // where the glide starts, on the music timeline
+    std::uint32_t length = 0;    // its length in ticks
+    int semitones = 0;           // the SIGNED target offset from the note's own key (+7 up, -5 down)
+  };
+  std::vector<PitchSlidePoint> pitchSlides;  // empty for the great majority of notes
 };
 
 struct PitchRow {

@@ -1013,36 +1013,58 @@ void PianoRollView::ensureStaticCache() {
       p.setBrush(base);
     }
 
-    // ---- THE PITCH SLIDE BEND: the note's body bends toward its destination pitch -----------------
+    // ---- THE PITCH SLIDE BEND: the note's body follows the pitch it is bent to ---------------------
     //
-    // A 0xA4 PitchSlide (FF6's $C8 converts to it) glides the sounding pitch from the note's own key to
-    // `key + slideSemitones` over `slideLength` ticks starting at `slideTick`. Drawing the note as a
-    // straight bar would say "this pitch held" when it did not — so when a slide is attached, the note
-    // is drawn as a shaped path whose back half bends toward the destination row. The user: "it would
+    // A pitch slide moves the SOUNDING VOICE: the note is not re-attacked, its pitch glides to a signed
+    // semitone offset over a length in ticks, holds there, and glides again if another slide follows. A
+    // straight bar would say the pitch held, which is the one thing it did not do — the user: "it would
     // actually be very cool if we have the notes bend down to where the pitch goes."
-    if (note.hasPitchSlide && note.slideSemitones != 0) {
-      const int slideStartX = std::clamp(xForTick(note.slideTick), r.left(), r.right());
-      const int slideEndX = std::clamp(xForTick(note.slideTick + note.slideLength),
-                                       slideStartX, r.right());
-      // Positive semitones go UP (smaller y); the slide is relative to the note's own row.
-      const int bendTop = r.top() - note.slideSemitones * rowHeight_;
-      const int bendBottom = bendTop + r.height();
+    //
+    // So the note is drawn as a closed contour, not a rectangle: the top edge holds, glides to the target
+    // row, holds, glides again, and the bottom edge is that same shape one note-height lower. ONE ROW is
+    // one semitone (`rowHeight_`), which is why the target y is `r.top() - semitones * rowHeight_` and why
+    // this needs no second scale: the bend lands on exactly the row the destination key is drawn in.
+    //
+    // A note with no slides takes the plain `drawRect` path, so nothing about an ordinary note changes.
+    //
+    // THE BENT BODY IS NOT THE END OF IT, and this is the mistake that made the first version look wrong on
+    // screen: the tie-continuation fill and the slur rim were still drawn from the note's own RECTANGLE — a
+    // straight bar and a straight outline at the note's original row, laid right across the bend, so the
+    // note read as "a bent bit with the original note still running through it". Those two overlays are
+    // about the same voice the bend describes, so they follow the same shape: the fill is CLIPPED to the
+    // bent body, and the outlines are drawn AS the bent body.
+    QPainterPath bendPath;
+    const bool bent = !note.pitchSlides.empty();
+    if (bent) {
+      // The top edge, left to right: hold → glide → hold → glide ...
+      QPolygonF contour;
+      contour << QPointF(r.left(), r.top());
+      int pitchY = r.top();       // where the pitch currently sits
+      int prevX = r.left();
+      for (const akseq::view::NoteRect::PitchSlidePoint& s : note.pitchSlides) {
+        const int xs = xForTick(s.tick);
+        const int xe = xForTick(s.tick + std::max<std::uint32_t>(s.length, 1));
+        if (xe <= prevX) continue;   // already behind the cursor: this glide is not visible
+        const int glideY = r.top() - s.semitones * rowHeight_;
+        // Hold the current pitch until the glide begins, then ramp to the new one.
+        contour << QPointF(std::min(xs, r.right()), pitchY);
+        contour << QPointF(std::min(xe, r.right()), glideY);
+        pitchY = glideY;
+        prevX = xe;
+        if (prevX >= r.right()) break;
+      }
+      contour << QPointF(r.right(), pitchY);
 
-      QPainterPath notePath;
-      notePath.moveTo(r.left(), r.top());
-      notePath.lineTo(slideStartX, r.top());
-      notePath.cubicTo((slideStartX + slideEndX) / 2.0, r.top(),
-                       (slideStartX + slideEndX) / 2.0, bendTop,
-                       slideEndX, bendTop);
-      notePath.lineTo(r.right(), bendTop);
-      notePath.lineTo(r.right(), bendBottom);
-      notePath.lineTo(slideEndX, bendBottom);
-      notePath.cubicTo((slideStartX + slideEndX) / 2.0, bendBottom,
-                       (slideStartX + slideEndX) / 2.0, r.top() + r.height(),
-                       slideStartX, r.top() + r.height());
-      notePath.lineTo(r.left(), r.top() + r.height());
-      notePath.closeSubpath();
-      p.drawPath(notePath);
+      // The bottom edge is the same contour one note-height lower, walked back the other way, and the two
+      // together are one closed polygon — so the block keeps the note's own thickness along its whole bend
+      // instead of tapering to a line.
+      QPolygonF closed = contour;
+      for (int i = contour.size() - 1; i >= 0; --i) {
+        closed << QPointF(contour[i].x(), contour[i].y() + std::max(1, r.height()));
+      }
+
+      bendPath.addPolygon(closed);   // addPolygon closes it
+      p.drawPath(bendPath);
     } else {
       p.drawRect(r);
     }
@@ -1054,14 +1076,20 @@ void PianoRollView::ensureStaticCache() {
     // the note is one long bar and the hold itself was invisible — this marks the part of it that came
     // from ties. Drawn INSIDE the block, so it reads as "this voice is held here" rather than as a second
     // note, which a separate bar would claim.
+    //
+    // ON A BENT NOTE IT IS CLIPPED TO THE BENT BODY. The hold is a statement about the same voice whose
+    // pitch is moving, so a straight bar at the original row would contradict the bend it sits on.
     if (note.heldInto && note.heldToTick > note.heldFromTick) {
       const int hx = xForTick(note.heldFromTick);
       const int hxEnd = xForTick(note.heldToTick);
       const int hw = hxEnd - hx;
       if (hw > 0) {
+        p.save();
+        if (bent) p.setClipPath(bendPath, Qt::IntersectClip);
         p.setPen(Qt::NoPen);
         p.setBrush(theme_.slurHeldColour(static_cast<int>(note.track)));
         p.drawRect(QRect(hx, r.top() + 1, hw, std::max(1, r.height() - 2)));
+        p.restore();
       }
     }
 
@@ -1073,14 +1101,23 @@ void PianoRollView::ensureStaticCache() {
     if (note.inSlur && r.width() >= 7 && r.height() >= 7) {
       p.setPen(QPen(trackBase, 1.0));
       p.setBrush(Qt::NoBrush);
-      p.drawRect(r.adjusted(0, 0, -1, -1));
+      // The rim traces the shape that was FILLED: on a bent note that is the bend, not the old rectangle.
+      if (bent) {
+        p.drawPath(bendPath);
+      } else {
+        p.drawRect(r.adjusted(0, 0, -1, -1));
+      }
     }
     // The selection outline is drawn in the cache because it only changes with the selection, which
     // is part of the cache key.
     if (isSelected) {
       p.setPen(QPen(theme_.textPrimary, 1.0));
       p.setBrush(Qt::NoBrush);
-      p.drawRect(r.adjusted(0, 0, -1, -1));
+      if (bent) {
+        p.drawPath(bendPath);
+      } else {
+        p.drawRect(r.adjusted(0, 0, -1, -1));
+      }
     }
   }
 

@@ -644,8 +644,29 @@ std::int32_t writtenTicksOfNote(std::span<const Event> events, std::size_t noteE
   std::int32_t end = start + std::max(std::max(note.deltaTime, note.duration), 1);
   for (std::size_t i = noteEventIndex + 1; i < events.size(); ++i) {
     const Event& e = events[i];
-    if (e.category != Category::Tie) break;
-    end = std::max(end, std::max(e.tick, 0) + std::max(std::max(e.deltaTime, e.duration), 0));
+    // A TIE CONTINUES THE NOTE, AND A CONTROL EVENT BETWEEN THE TWO DOES NOT BREAK IT.
+    //
+    // This used to `break` on the first non-Tie event, which silently understated every held note whose
+    // run carried a parameter change. MEASURED on `318 You Can Hear the Cry of the Planet` track 8: a note
+    // at tick 0 (dur 22) is followed by `0xA4 PitchSlide` at tick 24 and THEN its first tie, so the fold
+    // stopped at the slide and the note measured 24 ticks instead of the ~550 its 22 ties span. The same
+    // shape is FF5's documented hold — `note, $D6 pitch slide, tie, $D6, tie, ...` (docs/21 §17.4) — and the
+    // pitch-slide feature depends on the span being right: a note drawn only as wide as its own deltaTime
+    // has no room for the bend to appear in.
+    //
+    // The rule matches the one `piano_roll.cpp` already uses to decide which note a tie extends: a REST or a
+    // new NOTE ends the run, a CONTROL event does not. Song-level Tempo/Meter markers are stepped over for
+    // the same reason — they are not part of this voice. LOOP/JUMP/END are structural and DO end it: past a
+    // branch the bytes are not this note's continuation.
+    if (e.category == Category::Tie) {
+      end = std::max(end, std::max(e.tick, 0) + std::max(std::max(e.deltaTime, e.duration), 0));
+      continue;
+    }
+    if (e.category == Category::Control || e.category == Category::Tempo ||
+        e.category == Category::Meter) {
+      continue;
+    }
+    break;
   }
   return std::max(end - start, 1);
 }

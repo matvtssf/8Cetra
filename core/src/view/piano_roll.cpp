@@ -77,13 +77,26 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     bool heldInto = false;
     std::uint32_t heldFromTick = 0;
     std::uint32_t heldToTick = 0;
-    // --- the pitch slide figure (0xA4 / FF6 $C8) ---
-    bool hasPitchSlide = false;
-    std::uint32_t slideTick = 0;
-    std::uint32_t slideLength = 0;
-    int slideSemitones = 0;
+    std::vector<NoteRect::PitchSlidePoint> slides;
+    // THE VOICE'S SOUNDING SPAN, which is not the same as `tick + duration`: a tie holds the note past its
+    // own written span, and the ties are collected as they are met (see `heldToTick`). The slides are
+    // attached against THIS, below, because a slide is a statement about the sounding voice.
+    [[nodiscard]] std::uint32_t soundEnd() const {
+      const std::uint32_t ownEnd = tick + duration;
+      return heldInto ? std::max(heldToTick, ownEnd) : ownEnd;
+    }
   };
   std::vector<Raw> raw;
+  // The slides, waiting for the walk to finish. A slide is met BEFORE the note it eventually lands on in
+  // at least one real shape (`318`: note, `0xA4`, then its first tie), so attaching it during the walk
+  // cannot work — the note's true end is not known until every tie has been seen.
+  struct PendingSlide {
+    std::size_t track;
+    std::uint32_t tick;
+    std::uint32_t length;
+    int semitones;
+  };
+  std::vector<PendingSlide> slides;
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
     const auto& events = seq.tracks[t].events;
     // WHICH NOTE A TIE EXTENDS. A tie has no pitch of its own, so it can only lengthen the note before
@@ -91,24 +104,17 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     // FF5 hold is literally written as `note, $D6 pitch slide, tie, $D6, tie, ...` (The Silent Beyond's
     // strings, track 4), so a tie that arrives after a control event still belongs to the last note.
     std::size_t lastNote = static_cast<std::size_t>(-1);
-    bool pendingSlide = false;
-    std::uint32_t pendingSlideTick = 0;
-    std::uint32_t pendingSlideLength = 0;
-    int pendingSlideSemitones = 0;
     for (std::size_t i = 0; i < events.size(); ++i) {
       const Event& e = events[i];
-      if (e.opcode == 0xA4) {
-        pendingSlide = true;
-        pendingSlideTick = static_cast<std::uint32_t>(std::max(e.tick, 0));
-        pendingSlideLength = e.raw[0] == 0 ? 256 : static_cast<std::uint32_t>(e.raw[0]);
-        pendingSlideSemitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
-        if (lastNote != static_cast<std::size_t>(-1) &&
-            raw[lastNote].tick + raw[lastNote].duration > pendingSlideTick) {
-          raw[lastNote].hasPitchSlide = true;
-          raw[lastNote].slideTick = pendingSlideTick;
-          raw[lastNote].slideLength = pendingSlideLength;
-          raw[lastNote].slideSemitones = pendingSlideSemitones;
-        }
+      if (e.opcode == 0xA4 || e.opcode == 0xD6) {
+        // 0xA4 PitchSlide (FF7) and $D6 (its FF5 source) both carry (length, signed semitones). Recorded
+        // and attached after the walk — see `PendingSlide`.
+        PendingSlide slide;
+        slide.track = t;
+        slide.tick = static_cast<std::uint32_t>(std::max(e.tick, 0));
+        slide.length = e.raw[0] == 0 ? 256u : static_cast<std::uint32_t>(e.raw[0]);
+        slide.semitones = static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        slides.push_back(slide);
         continue;
       }
       if (e.category == Category::Tie) {
@@ -127,7 +133,6 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       }
       if (e.category == Category::Rest) {
         lastNote = static_cast<std::size_t>(-1);
-        pendingSlide = false;
         continue;
       }
       if (e.category != Category::Note || e.key < 0) continue;
@@ -136,18 +141,36 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       // short before the next note starts", and 889 of Barret's Theme's 1193 notes were affected. docs/10 §10.5:
       // "the duration encodes the full span, and the two-tick cut is the driver's, not the file's". Ties are
       // included, so a tied note is drawn through its whole written span.
-      Raw n{static_cast<std::uint32_t>(std::max(e.tick, 0)),
-            static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i};
-      if (pendingSlide && pendingSlideTick <= n.tick) {
-        n.hasPitchSlide = true;
-        n.slideTick = pendingSlideTick;
-        n.slideLength = pendingSlideLength;
-        n.slideSemitones = pendingSlideSemitones;
-        pendingSlide = false;
-      }
-      raw.push_back(n);
+      raw.push_back(Raw{static_cast<std::uint32_t>(std::max(e.tick, 0)),
+                        static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i});
       lastNote = raw.size() - 1;
     }
+  }
+
+  // --- attach the pitch slides to the voices that are sounding when they arrive ----------------------
+  //
+  // A slide belongs to the note still SOUNDING at its tick, which is the note whose own span OR its ties
+  // reach it (`Raw::soundEnd`). The LAST such note wins, because a later note is the one in possession of
+  // the voice; ties are what make a single note own a long run of slides.
+  //
+  // MEASURED BEFORE THIS EXISTED: the first version attached a slide only if it fell strictly inside
+  // `tick + duration`, and `318`'s note spans tick 0..24 while its first slide sits at tick 24 — so all 69
+  // of that song's slides attached to NOTHING (`hasPitchSlide = 0` on every one of its 276 notes, the probe
+  // in `scratch/bend_probe.cpp`), which is exactly why the notes never bent.
+  for (const PendingSlide& slide : slides) {
+    Raw* owner = nullptr;
+    for (Raw& n : raw) {
+      if (n.track != slide.track) continue;
+      if (n.tick > slide.tick) continue;
+      if (slide.tick >= n.soundEnd()) continue;
+      owner = &n;  // keep scanning: a later note owns the voice if it also reaches the slide
+    }
+    if (owner == nullptr) continue;
+    NoteRect::PitchSlidePoint point;
+    point.tick = slide.tick;
+    point.length = slide.length;
+    point.semitones = slide.semitones;
+    owner->slides.push_back(point);
   }
 
   // --- the slur figure, from the SAME rule the Player and the editor's span list use ----------------
@@ -284,10 +307,7 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     rect.heldInto = n.heldInto;
     rect.heldFromTick = n.heldFromTick;
     rect.heldToTick = n.heldToTick;
-    rect.hasPitchSlide = n.hasPitchSlide;
-    rect.slideTick = n.slideTick;
-    rect.slideLength = n.slideLength;
-    rect.slideSemitones = n.slideSemitones;
+    rect.pitchSlides = n.slides;  // already in the order the slides were met, which is tick order
     layout.notes.push_back(rect);
   }
 
