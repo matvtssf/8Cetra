@@ -178,27 +178,76 @@ those assertions, so the check cannot pass vacuously. `ff5_convert`: **68 checks
 
 ---
 
-## 4. What this round did NOT finish
+## 5. Is the PSF export 1:1 with the sequencer? The SEQUENCE is; the container's tags are not
+
+The user's last item: *"use 8cetra's MCP and export to PSF to ensure export is 1:1 with the sequencer."*
+`scratch/lead/ff5_export_1to1.py` answers it with the application's own tools rather than by reading bytes:
+export through `--export-psf` (the body the Export dialog's PSF entry drives), then start the app twice and
+read the MCP's view of **A** the import and **B** the exported file loaded back through `akseq_load_song`,
+comparing every track's event stream as `(tick, opcode, key)`.
+
+**On `218 The Silent Beyond`:**
+
+| comparison | result |
+|---|---|
+| musical identity `(tick, opcode, key)`, all 8 tracks | **identical** |
+| event count and `end_tick`, all 8 tracks | **identical** (79/68/379/34/158/182/101/139; 3984/2040/17840/288/12768/12384/12480/12480) |
+| advisory `duration` | differs on 158 events, **every one an opcode in 143–146 or 151 — the rest/tie family**, where the FF5 emitter writes the event's length and the FF7 decoder leaves 0 |
+| `reached_end`, the loop flag and `loop_point` | differ (below) |
+| declared playback window | **304.741 s** for the import against **268 s** for the export |
+
+So **the sequence survives the round trip 1:1** — the export is a faithful re-encoding of what the sequencer
+plays, and the byte-level differences are the encoder's, not the music's.
+
+**Three divergences remain, all outside the note stream, and none of them are hidden:**
+
+1. **The exported file's tags are the HOST's.** `psfinfo` on the export reports `title = The Prelude`,
+   `length = 4:19`, `fade = 9`, `comment = Opening Credits` — the FF7 `101 The Prelude.minipsf` container's
+   own metadata — so the exported Silent Beyond PSF declares the Prelude's playback window (**268 s**) rather
+   than the window this application computes for the imported song (**304.741 s**). Anyone playing the export
+   in a real PSF player gets the wrong title and the wrong length/fade. This is the one item in this section a
+   user would notice without an instrument.
+2. `reached_end` reads `true` on the import and `false` on the re-decoded export, on every track. That is a
+   model-state flag, not music.
+3. Track 2's `loops` flag (`true` → `false`) and track 3's `loop_point` (785 → 781) differ between the
+   FF5-converted model and the FF7 decode. Track 2 is the track that **ends** with `$F2 End` and carries only
+   counted `$F0`/`$F1` loops, so `false` is the correct reading and the converted model's `true` is the flag
+   that is wrong — again informational, since both play the counted loops and then stop.
+
+Also measured while building this, and worth recording because it cost a call each: `akseq_song_fingerprint`
+**refuses a `.spc`** (`not a PSF … (BadSignature)`) and, called with no argument, fingerprints the loaded
+song's **display name as though it were a path** (`no such file: [The Silent Beyond] The Silent Beyond`).
+Both are tool-surface defects, not export defects, and the script works around them by passing an explicit
+path.
+
+---
+
+## 6. What this round did NOT finish
 
 Stated plainly so the next round starts where this one stopped, not from scratch:
 
 1. **The Silent Beyond's three items** — the harp channel's missing delay, the over-long string notes, and
-   the flute's wrong notes at the loop-and-fade ending. Not started.
-2. **FF5's `$D6` pitch-slide interval** — docs/44 §4.1 still has the unresolved 2.39 ratio (the phrase reads
-   +12 semitones, the hardware measures +5.02). The stepper is at `$0BE7`/`$0BF0` and the interval is merged
-   into the pitch shadow there; the audit is a reading of that arithmetic, which was not done.
+   the flute's wrong notes at the loop-and-fade ending. Not fixed. What IS now known about that song: its 44
+   `$D6` events are all `$D6 00 xx` (one-tick glides, fixed above), its loop structure is track 0 `$F0` at
+   3840, tracks 4/5 `$F0` at 12480/12096, tracks 6/7 a `$FA` back-edge to 11712, and track 2 ends with `$F2`.
+   Reading those three reports against that structure is the next step, and the oracle is the instrument.
+2. **The exported PSF's tags** (§5.1) — the export should carry the imported song's title and its own
+   length/fade instead of the host container's.
 3. **FF5's `$DB` pan LFO** — three songs, eight events; the pan-low/pan-high operand split and the `$FB00`
    rate are still copied through a placeholder.
 4. **The FF5 note-key arithmetic** — a per-track octave origin is still derived from the snapshot's
    `dp $3D + 2t` minus the track's net `$E5`/`$E6` count (`akao_snes_v3.cpp`). The driver's own law is
-   `pitch = pitchTable[key%12] * tuning * 2^(key/12 - 4)`, i.e. unity at **key 69** once the driver's
-   `SBC #$0A` is folded in, and the FF5 bank's unity keys are 69–74 (measured,
-   `scratch/lead/ff5_tuning_dump.exe`) — so the bank and the driver agree, while an independent MIDI
-   (`I:\Music Work\SPC\ff5\The Battle.mid`) has the intro's four voices 3 semitones below this decoder's.
-   That is one note's worth of suspicion, not a finding, and it needs the oracle to close.
-5. **The PSF export's 1:1 check against the sequencer** — not run this round.
-6. **`tools/akseq_mcp_client.py`'s stdout pipe** (§1) — worked around in a scratch script, not fixed.
+   `pitch = pitchTable[key%12] * tuning * 2^(key/12 − 4)` folded with its `SBC #$0A`, i.e. unity at **key
+   69**, and the FF5 bank's unity keys are 69–74 (measured, `scratch/lead/ff5_tuning_dump.exe`) — so the bank
+   and the driver agree, while an independent MIDI (`I:\Music Work\SPC\ff5\The Battle.mid`) has the intro's
+   four voices 3 semitones below this decoder's. That is one note's worth of suspicion, not a finding, and it
+   needs the oracle to close.
+5. **`tools/akseq_mcp_client.py`'s stdout pipe** (§1) — worked around in a scratch script, not fixed.
+6. **The doubled `0xC8`.** Tracks 0, 1, 4 and 5 each emit **two `LoopStart`s at the same tick** — one from
+   the source's own `$F0` and one from the decoder's `loopsForever` fallback. The music is unaffected
+   (measured in §5), but the nesting is not what the source says and the loop counters are then reported
+   oddly.
 
-Reproduction commands for every number above are in the sections that state them; the four new scratch tools
-are `scratch/lead/ff5_oracle_pitch.py`, `scratch/lead/ff5_lfo_census.cpp`, `scratch/lead/ff5_tuning_dump.cpp`
-and `scratch/lead/ff5_mcp.py`.
+Reproduction commands for every number above are in the sections that state them; the new scratch tools are
+`scratch/lead/ff5_oracle_pitch.py`, `scratch/lead/ff5_lfo_census.cpp`, `scratch/lead/ff5_tuning_dump.cpp`,
+`scratch/lead/ff5_mcp.py`, `scratch/lead/ff5_loops.py` and `scratch/lead/ff5_export_1to1.py`.
