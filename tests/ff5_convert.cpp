@@ -479,6 +479,50 @@ int main() {
     }
   }
 
+  // --- THE TEMPO THE WALK NEVER REACHED, WHICH IS A SILENT 1.77x ------------------------------------
+  //
+  // THE CAUSE OF "the string notes play longer than they should", and it took three rounds to find because
+  // every previous measurement was of the NOTES rather than of the tempo. MEASURED live off the cartridge
+  // (`tools/ff5/diagnostics/ff5_oracle_counters.py` reading `dp $7D` beside the note counters): Silent
+  // Beyond's tempo operand is **120** during its string passages against **68** at the opening --
+  // 222.22 * 120/256 = 104.2 ticks/s, **1.77x** -- so a 96-tick string note lasts 54 ticks of the opening
+  // tempo, which is exactly the 0.9152 s the cartridge was measured at.
+  //
+  // And the command is in the snapshot: `F3 78` at ARAM `$1C85` and `$1CDD`, neither of which this decode's
+  // walk reaches (it reports NO `$F3` at all for that song). This check pins the DETECTOR for that -- the
+  // walk is not fixed here, but the miss is now impossible to be silent about.
+  std::printf("\n=== the walk reports tempo commands it never reached ===\n");
+  {
+    bool ok = false;
+    const auto sb = readFile(std::string(dir) + "/218 The Silent Beyond.spc", &ok);
+    if (ok) {
+      const auto song = decodeFf5SpcSong(sb);
+      if (song.ok()) {
+        std::string joined;
+        for (const std::string& d : song->diagnostics) joined += d + "\n";
+        check(joined.find("never reached by the walk") != std::string::npos,
+              "218: the decode reports `$F3` bytes its walk never reached");
+        check(joined.find("would set operand 120") != std::string::npos,
+              "218: ...and NAMES operand 120, the tempo the cartridge actually runs there");
+        check(joined.find("$1C85") != std::string::npos || joined.find("$1CDD") != std::string::npos,
+              "218: ...at the address the snapshot holds it (`$1C85` / `$1CDD`)");
+        // AND THE NEGATIVE CONTROL: a song whose walk reaches its tempo commands must NOT claim a miss at
+        // those same addresses. The Battle is the user's other example and its tempo comes from `dp $7D`.
+        bool ok2 = false;
+        const auto tb = readFile(std::string(dir) + "/107 The Battle.spc", &ok2);
+        if (ok2) {
+          const auto b = decodeFf5SpcSong(tb);
+          if (b.ok()) {
+            std::string bjoined;
+            for (const std::string& d : b->diagnostics) bjoined += d + "\n";
+            check(bjoined.find("$1C85") == std::string::npos,
+                  "107: does not claim a missed tempo at Silent Beyond's address");
+          }
+        }
+      }
+    }
+  }
+
   // --- A COUNTED `$F0` LOOP MUST STAY COUNTED, AND A DRIVER WRAP MUST STAY FOR-EVER ------------------
   //
   // THE USER'S FLUTE REPORT: "The flute gets stuck in a loop (while the ending does loop and fade out, the

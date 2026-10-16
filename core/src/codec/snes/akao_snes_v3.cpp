@@ -16,6 +16,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace akseq::codec::snes {
 namespace {
@@ -1977,6 +1980,70 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         "absolute reading lands in the driver's static region. NOT a desync - see the $FA/$F9 "
         "note above. The measurement that would settle it is dp $06/$07 at the instant the jump "
         "executes (docs/44 Q-17)");
+  }
+
+  // ---- TEMPO COMMANDS THE WALK NEVER REACHED, WHICH IS A SILENT 1.77x -------------------------------
+  //
+  // MEASURED, and it is the cause of "the string notes play longer than they should" on
+  // `218 The Silent Beyond`. That song's `dp $7D` -- the driver's tempo operand -- was read LIVE out of
+  // the running cartridge beside the note counter (`tools/ff5/diagnostics/ff5_oracle_counters.py`), and
+  // it is **120** during the string passages against **68** at the opening: 222.22 * 120/256 = 104.2
+  // ticks/s, **1.77x** the 59.03 the same song starts at. A 96-tick string note therefore lasts 54 ticks
+  // of the opening tempo, which is exactly the 0.9152 s the cartridge was measured at, and exactly the
+  // number this project spent three rounds unable to reconcile with the sequence's own 96.
+  //
+  // AND THE COMMAND IS IN THE SNAPSHOT: `F3 78` (Tempo, operand 120) sits at ARAM **`$1C85`** and
+  // **`$1CDD`**, inside track 0's own region -- whose walk here starts at `$1C3E` and never passes
+  // through either. Only SEVEN `$F3`s are walked (all at `$1F24`..`$1F3B`, operands 66..68), so the
+  // conversion carries the opening tempo and nothing else while the cartridge runs those sections 1.77x
+  // faster.
+  //
+  // THIS SCAN IS THE DETECTOR, not the fix: it reports `$F3` bytes inside the region a track actually
+  // walked that no walked event claimed. A `F3` byte in note data is possible, so a hit is a CANDIDATE
+  // and is reported as one -- but a candidate that names its address and operand is what a fix needs,
+  // and the alternative is what happened here: three rounds of measuring a tempo nothing had noticed was
+  // missing.
+  {
+    int missedF3 = 0;
+    std::vector<std::string> samples;
+    std::set<std::uint16_t> claimed;
+    std::uint32_t lo = 0xFFFF;
+    std::uint32_t hi = 0;
+    for (const auto& track : song.tracks) {
+      for (const auto& e : track.events) {
+        claimed.insert(e.address);
+        lo = std::min<std::uint32_t>(lo, e.address);
+        hi = std::max<std::uint32_t>(hi, e.address);
+      }
+    }
+    // THE WHOLE WALKED REGION, NOT EACH TRACK'S OWN SPAN. The first version scoped the scan to a track's
+    // min..max event address, and that MISSED the very case it was written for: track 0 walks from `$1C3E`
+    // and jumps away before `$1C85`, so `$1C85` lay outside its span. The union of every walked address is
+    // the region the decode actually knows about, which is the honest scope for "did I reach everything".
+    for (std::uint32_t pc = lo; pc <= hi && lo != 0xFFFF; ++pc) {
+      if (spc.aram[pc & 0xFFFF] != 0xF3) continue;
+      if (claimed.count(static_cast<std::uint16_t>(pc)) != 0) continue;
+      ++missedF3;
+      if (samples.size() < 4) {
+        samples.push_back(hex4(static_cast<std::uint16_t>(pc)) + " would set operand " +
+                          dec(spc.aram[(pc + 1) & 0xFFFF]));
+      }
+    }
+    if (missedF3 > 0) {
+      std::string line = dec(missedF3) +
+                         " `$F3` byte(s) inside the walked region were never reached by the walk: ";
+      for (std::size_t i = 0; i < samples.size(); ++i) {
+        line += (i == 0 ? "" : "; ");
+        line += samples[i];
+      }
+      line += ". A CANDIDATE rather than a fact -- an `F3` byte can occur in note data -- but MEASURED on "
+              "`218 The Silent Beyond`: the cartridge's live `dp $7D` is 120 during its string passages "
+              "against 68 at the opening (1.77x), two `F3 78` pairs sit at $1C85/$1CDD, and this decode "
+              "reports NO `$F3` at all for that song. So the conversion carries the opening tempo while the "
+              "cartridge plays those sections faster, which is exactly \"the string notes play longer than "
+              "they should\"";
+      song.diagnostics.push_back(std::move(line));
+    }
   }
 
   return {std::move(song), {}};

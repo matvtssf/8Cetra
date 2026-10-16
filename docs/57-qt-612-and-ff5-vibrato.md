@@ -591,29 +591,40 @@ Stated plainly so the next round starts where this one stopped, not from scratch
    * **THE COUNTER RUNS TO EXPIRY.** Reloads happen from value **1** (181 of 189), not from a reset part-way:
      the driver processes the next note byte when the counter reaches zero.
 
-   **THE ONE READING THAT DOES NOT FIT**, and it is the whole of the remaining string question: in one capture
-   voice 4's **96-value reloads were spaced 54.0 ticks** (min 54.0, median 54.0) while its 192-value reloads
-   were spaced 191.5 -- and the pitch detector's independent 0.9152 s is 54.0 ticks too. **THAT 54.0 IS
-   SUSPECT AND IS NOT A FINDING YET**, for three reasons, all of them mine:
-   * that run printed its gaps using a tick rate it had *estimated from the decrement counts* (`67.09/s`,
-     which is wrong); recomputed at the law's 59.03 the same gaps are **47.5 ticks**, not 54;
-   * a 220-second re-run of the same voice produced **227 reloads with the spacing EQUAL to the value** --
-     157 gaps into a 24-reload with a median of **23.6 ticks**, and 192-value reloads at **191.5** -- and
-     only **ONE** 96-value reload in the whole run (histogram `{24: 158, 192: 58, 144: 5, 32: 2, 48: 2,
-     96: 1, 16: 1}`);
-   * so the 96-value stretch is sampled once against once, and the two runs disagree.
-   **The possible mechanisms are named so the next round does not start over**: the reload always happens
-   from value **1** (181 of 189 in one run), so the counter DOES run to expiry; the driver's per-voice advance
-   is a **multi-pass bitmask loop**, `$03B2 LSR $02 / BCC $03E0 ... $03E0 ASL $BF / BNE $03B2`, gated by
-   `$B9` (plus `$BA`/`$BB`) and reloaded into `$02` once per tick at `$032C` -- a structure that *can* advance
-   one voice more than once per tick, which is the only shape found that would make a 96-value counter expire
-   in 48. What is needed is the counter's value traced continuously through one 96-value note, not more
-   reload-gap statistics.
+   **THE CAUSE IS FOUND, AND IT IS A TEMPO THE WALK NEVER REACHED — not a note length at all.**
+   The one reading that would not reconcile was voice 4's 96-value notes: the counter **descends its full
+   value (median 95 steps over 114 complete traces)** and yet they are spaced **54 ticks** apart at the
+   opening tempo. Those two facts are only compatible if the *tempo there is not the opening tempo*, so the
+   next measurement was the tempo itself — `dp $7D`, read live beside the counters:
 
-   **WHAT IS CONFIRMED FOR CERTAIN, and it is most of the song**: the 24-value notes are spaced **23.6 ticks**
-   and the 192-value notes **191.5**, in two separate captures, both equal to their value. So the harp, the
-   flute's loop and the strings' long rests all match the cartridge exactly; only the 96-tick string notes are
-   unconfirmed.
+   | reload value (the note) | live `dp $7D` | implied rate | 
+   |---|---|---|
+   | 24 (the harp) | **68** | 222.22 x 68/256 = **59.03 ticks/s** |
+   | 192, 191 | **120** | 222.22 x 120/256 = **104.2 ticks/s** — **1.77x** |
+
+   So the strings play under a tempo operand of **120** while the song opens at 68, and a 96-tick note at
+   104.2 ticks/s lasts **54.3 ticks at the opening rate — exactly the 0.9152 s the cartridge was measured
+   at**, and exactly the number three rounds could not reconcile with the sequence's own 96. The notes were
+   right all along; the tempo was wrong.
+
+   **And the command IS in the snapshot**: `F3 78` (Tempo, operand 120) sits at ARAM **`$1C85`** and
+   **`$1CDD`** — and this decode's walk never reaches either. It reports **NO `$F3` at all** for that song
+   (`decoder: no '$F3' in this song's stream; took dp $7D = 68 from the SONG STATE`), so the conversion
+   carries the opening tempo for the whole song while the cartridge runs those sections 1.77x faster.
+
+   **A DETECTOR, because a miss like this was silent for three rounds.** `akao_snes_v3.cpp` now scans the
+   region a decode actually walked for `$F3` bytes that no walked event claimed, and reports them as
+   CANDIDATES with their addresses and operands. On `218 The Silent Beyond` it names `$1C82` (operand 65),
+   **`$1C85` (120)**, `$1CB7` (68) and **`$1CDD` (120)**. It is a candidate rather than a fact -- an `F3`
+   byte can occur in note data -- but it is the instrument the fix needs, and it is pinned by 4 checks in
+   `tests/ff5_convert.cpp` (three on Silent Beyond, including that operand 120 and its address are named,
+   and one control that `107 The Battle` does not claim a miss at that address).
+
+   **THE WALK FIX ITSELF IS NOT DONE**, and it is now the single named blocker for this item: the song's
+   tempo commands live in stream regions the walk jumps away from before reaching them, which is the same
+   class as the unresolved-jump truncation docs/48 already records. What the next round has is the cause,
+   the address of every missed command, the tempo the cartridge actually runs, and a detector that reports
+   the miss instead of hiding it.
 
    **SO THE NEXT MEASUREMENT IS THAT TARGETED RUN, not another onsets pass.** Every pitch-based number in this
    section is suspect in both directions -- a bend or a tie holds one pitch across several notes (so several

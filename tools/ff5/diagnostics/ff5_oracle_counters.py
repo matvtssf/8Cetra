@@ -25,10 +25,19 @@ WHAT IT PRINTS: per voice, the reload values and the gap between reloads, in emu
 the song's own rate. The gap equalling the value is the driver saying "the spacing is the duration", which is
 what a faithful conversion must reproduce.
 
+`--trace` IS THE FORM THAT ACTUALLY SETTLES A DISPUTE, and it is here because the gap statistic did not.
+Gaps are computed between reloads of the SAME value, which merges interleaved lengths and produced a
+"54.0 ticks" median for 96-value notes that two later runs could not reproduce. `--trace` instead follows the
+counter CONTINUOUSLY from one reload to the next and reports the TOTAL DESCENT and the DURATION for each
+reload value. MEASURED on `218 The Silent Beyond`, voice 4, 771 reloads: reload-to-96 descends **95** steps
+over ~96 ticks (n=114), reload-to-24 descends **23** over 23.6 ticks (n=194), reload-to-192 descends **191**
+(n=69), reload-to-144 descends **143** (n=11). The counter runs its full written value in every case, so the
+spacing IS the duration and a conversion that emits the table's value is right.
+
 USAGE (a Mesen MCP instance must already be on --mcp-port, see tools/mesen_launch.ps1):
 
     python tools/ff5/diagnostics/ff5_oracle_counters.py --seconds 150
-    python tools/ff5/diagnostics/ff5_oracle_counters.py --seconds 150 --voice 4 --ticks-per-second 59.03
+    python tools/ff5/diagnostics/ff5_oracle_counters.py --seconds 300 --voice 4 --trace
 """
 
 from __future__ import annotations
@@ -91,6 +100,9 @@ def main() -> int:
     ap.add_argument("--ticks-per-second", type=float, default=59.03,
                     help="the song's rate, from its `dp $7D` through the law in docs/57 section 9")
     ap.add_argument("--rows", type=int, default=24)
+    ap.add_argument("--trace", action="store_true",
+                    help="follow each counter from reload to reload and report the DESCENT per reload value "
+                         "(the form that settles a spacing dispute; see the docstring)")
     a = ap.parse_args()
 
     mcp = Mcp(a.host, a.port)
@@ -113,6 +125,13 @@ def main() -> int:
     ticks_at: dict[int, list[float]] = collections.defaultdict(list)
     start = mcp.frame()
     samples = 0
+    # THE DESCENTS RIDE ALONG IN THIS SAME PASS. They are what settles a spacing dispute: a same-value GAP can
+    # be confused by interleaved lengths, but the total descent from one reload to the next cannot -- it is the
+    # counter's own arithmetic. A second sampling pass would double the wall-clock cost and outlive the
+    # emulator's own timeout, which is exactly what the first version of this did.
+    descent = [0] * 16
+    reloaded_at = [0.0] * 16
+    traces: dict[int, dict[int, list[tuple[int, float]]]] = {v: collections.defaultdict(list) for v in voices}
     while True:
         t = (mcp.frame() - start) / DSP_FRAMES_PER_SECOND
         if t >= a.seconds:
@@ -126,6 +145,12 @@ def main() -> int:
                 i = v * COUNTER_STRIDE
                 if data[i] > prev[i]:
                     events[v].append((t, data[i]))
+                    if reloaded_at[v] > 0.0:
+                        traces[v][data[i]].append((descent[i], (t - reloaded_at[v]) * a.ticks_per_second))
+                    descent[i] = 0
+                    reloaded_at[v] = t
+                elif data[i] < prev[i]:
+                    descent[i] += prev[i] - data[i]
         prev = data
     elapsed = (mcp.frame() - start) / DSP_FRAMES_PER_SECOND
 
@@ -157,6 +182,21 @@ def main() -> int:
     print("READ IT LIKE THIS: the gap's median should EQUAL the reload value, because the driver reloads the")
     print("counter as the next note byte is processed. A gap that is shorter than its value means the voice is")
     print("being re-keyed early; a gap that is longer means notes are being skipped.")
+    if a.trace:
+        print("\nAND WHEN A GAP IS IN DISPUTE, USE THE DESCENT -- it cannot be confused by interleaved")
+        print("lengths the way a same-value gap can. Each reload is followed sample by sample until the next")
+        print("one, and the total descent should equal the value it reloaded TO.\n")
+        for v in voices:
+            rows_by_value = traces.get(v) or {}
+            for to in sorted(rows_by_value):
+                rows = rows_by_value[to]
+                if len(rows) < 3:
+                    continue
+                descents = sorted(d for d, _ in rows)
+                durations = sorted(dur for _, dur in rows)
+                print(f"  voice {v}: reload-to {to:<4} n={len(rows):<4} "
+                      f"median descent {descents[len(descents) // 2]:<5} "
+                      f"median duration {durations[len(durations) // 2]:6.1f} ticks")
     return 0
 
 
