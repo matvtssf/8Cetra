@@ -10,7 +10,7 @@
 #
 #     . C:\AI_Work\Akao_Sequencer\tools\devshell.ps1
 #     cmake -S . -B build-work -G Ninja -DCMAKE_BUILD_TYPE=Release `
-#           -DCMAKE_PREFIX_PATH=C:/Qt/6.9.3/msvc2022_64 -DAKSEQ_FIXTURE_DIR=FF7PSF
+#           -DCMAKE_PREFIX_PATH=C:/Qt/6.12.0/msvc2022_64 -DAKSEQ_FIXTURE_DIR=FF7PSF
 #     ninja -C build-work
 #
 # Configure once, then `ninja -C <dir>` for every incremental build. Ninja is on PATH after this.
@@ -28,7 +28,7 @@ Enter-VsDevShell -VsInstallPath $vsInstall -SkipAutomaticLocation -DevCmdArgumen
 
 # Qt: needed to link (CMake finds it through -DCMAKE_PREFIX_PATH) and to run the GUI, which loads
 # its DLLs from PATH. Kept out of the CMake cache so the cache stays portable.
-$qtBin = 'C:\Qt\6.9.3\msvc2022_64\bin'
+$qtBin = 'C:\Qt\6.12.0\msvc2022_64\bin'
 if (Test-Path -LiteralPath $qtBin) {
     $env:Path = "$qtBin;$env:Path"
 }

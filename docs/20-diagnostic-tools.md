@@ -177,7 +177,7 @@ ninja -C build-ui               # build-ui is the canonical tree
 fresh shell will start it and it will exit silently having printed nothing:
 
 ```powershell
-$env:Path = "C:\Qt\6.9.3\msvc2022_64\bin;$env:Path"
+$env:Path = "C:\Qt\6.12.0\msvc2022_64\bin;$env:Path"
 ```
 
 > **The `Start-Process` quoting trap.** `Start-Process -ArgumentList @($a,$b)` joins the array with spaces
@@ -553,7 +553,7 @@ section said "this is a real defect and it is not fixed here". That is stale: it
 matters.
 
 ```powershell
-$env:Path = "C:\Qt\6.9.3\msvc2022_64\bin;$env:Path"
+$env:Path = "C:\Qt\6.12.0\msvc2022_64\bin;$env:Path"
 & build-ui\ui\akseq-qt.exe 'FF7PSF\101 The Prelude.minipsf' --mml-spans --exit-after 4000
 ```
 

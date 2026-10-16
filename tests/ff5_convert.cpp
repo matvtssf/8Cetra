@@ -206,6 +206,107 @@ int main() {
     }
   }
 
+  // --- FF5's LFO DEPTH AND RATE, WHICH ARE CONVERTED RATHER THAN COPIED -----------------------------
+  //
+  // THE DEFECT THIS PINS, in the user's words: "when notes play they automatically go to another pitch, as
+  // if slurring is on of some sort. The battle theme is an example." FF7's `0xB5 VibratoDepth` operand is a
+  // BITFIELD -- bit 7 selects a 13x wider cents range (player.cpp) -- and the replace-soundbank path copied
+  // FF5's byte straight through. FF5's depth byte is 195 in 97 of the corpus's 134 `$D7` events, and 195 has
+  // bit 7 set, so every FF5 vibrato in the game came out at 840 x 67/128 = 439.7 cents peak to peak: a pitch
+  // bend by a quarter tone, twice per LFO cycle. FF6's converter records the identical bug ("comically
+  // deep", 833 cents), which is why this is the check that had to be copied as well as the fix.
+  //
+  // THE CHECK IS NOT VACUOUS: with the old `c` (replace) and `c / 2` (mapped) mappings, the band assertion
+  // below fails at 195 and 97, and the bit-7 assertion fails at 195. Both are exercised by the negative
+  // control at the end.
+  std::printf("\n=== the FF5 vibrato/tremolo depth is converted, not copied (bit 7 must stay clear) ===\n");
+  {
+    bool fixtureOk = false;
+    const auto bytes = readFile(dir + "/107 The Battle.spc", &fixtureOk);
+    if (!fixtureOk) {
+      std::printf("  (skipping: 107 The Battle.spc is not present)\n");
+    } else {
+      const auto song = decodeFf5SpcSong(bytes);
+      if (!song.ok()) {
+        check(false, std::string("107 The Battle decodes for the LFO check: ") + song.error.detail);
+      } else {
+        // What the song's own stream asks for, so the assertions below are about real operands rather than
+        // about a value written into the test.
+        std::vector<std::pair<int, int>> vibratoOperands;  // (rate, depth)
+        std::vector<int> depths;
+        for (const auto& t : song->tracks) {
+          for (const auto& ev : t.events) {
+            if (ev.opcode == 0xD7) {
+              vibratoOperands.emplace_back(ev.raw[1], ev.raw[2]);
+              depths.push_back(ev.raw[2]);
+            }
+          }
+        }
+        check(!vibratoOperands.empty(),
+              "the fixture issues $D7 (counted " + std::to_string(vibratoOperands.size()) + ")");
+        check(!depths.empty() && depths.front() == 195,
+              "The Battle's own depth operand is 195, the corpus's standard (got " +
+                  std::to_string(depths.empty() ? -1 : depths.front()) + ")");
+
+        for (const bool replaceMode : {false, true}) {
+          Ff5ConvertOptions opts{};
+          opts.useSampleIdsAsPrograms = replaceMode;
+          const auto conv = convertFf5SongToFf7(*song, opts);
+          if (!conv.ok()) {
+            check(false, std::string("the conversion succeeds in ") +
+                             (replaceMode ? "replace" : "mapped") + " mode: " + conv.error.detail);
+            continue;
+          }
+          std::vector<int> emittedDepths;
+          std::vector<int> emittedRates;
+          for (const auto& t : conv->tracks) {
+            for (const auto& ev : t.events) {
+              if ((ev.opcode == 0xB5 || ev.opcode == 0xB9) && ev.operandBytes >= 1) {
+                emittedDepths.push_back(ev.raw[0]);
+              }
+              if (ev.opcode == 0xB4 && ev.operandBytes >= 2) emittedRates.push_back(ev.raw[1]);
+            }
+          }
+          const std::string mode = replaceMode ? "replace-soundbank" : "mapped";
+          check(!emittedDepths.empty(),
+                mode + ": the song's vibrato reaches the output (counted " +
+                    std::to_string(emittedDepths.size()) + ")");
+          int wide = 0;
+          int deepest = 0;
+          for (const int d : emittedDepths) {
+            if ((d & 0x80) != 0) ++wide;
+            deepest = std::max(deepest, d);
+          }
+          check(wide == 0,
+                mode + ": no emitted LFO depth sets bit 7 -- the 13x wider range (wide: " +
+                    std::to_string(wide) + ")");
+          // FF5's standard depth 195 measured 3.7-6.8 cents peak to peak on the cartridge, and FF7's narrow
+          // branch is 1.017 cents peak-to-peak per unit, so the standard setting lands in 4..12 units. A
+          // mapping that returned 97 (the old `c / 2`) or 195 (the old copy) fails here.
+          check(deepest >= 4 && deepest <= 12,
+                mode + ": the corpus's standard depth maps into FF7's narrow branch at 4..12 units (deepest " +
+                    std::to_string(deepest) + ")");
+          int offByRate = 0;
+          for (const int r : emittedRates) {
+            if (r != 1) ++offByRate;
+          }
+          check(!emittedRates.empty() && offByRate == 0,
+                mode + ": FF5's standard rate 20 maps to FF7's own standard code 1 (stray: " +
+                    std::to_string(offByRate) + ")");
+        }
+
+        // THE NEGATIVE CONTROL, so this check cannot pass vacuously: the two mappings this change replaced,
+        // run against the same assertions. Both must fail, and neither is asserted to fail by accident.
+        const int oldMapped = std::clamp(195 / 2, 1, 127);
+        const int oldReplace = 195;
+        check((oldMapped & 0x80) == 0 && (oldMapped < 4 || oldMapped > 12),
+              "the old `c / 2` mapping (97) fails the band check this test asserts");
+        check((oldReplace & 0x80) != 0,
+              "the old raw copy (195) fails the bit-7 check this test asserts");
+      }
+    }
+  }
+
   // --- the $D6 slide must NOT be given an invented scale -------------------------------------------
   //
   // docs/44 records the operand's implied +12 semitones against a measured ~5.02, UNRESOLVED. The

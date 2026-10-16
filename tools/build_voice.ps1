@@ -59,7 +59,7 @@ foreach ($tool in $cmake, $ninja, $vcvars) {
 # THE SAME KIT `build-ui` WAS CONFIGURED WITH, read from its cache rather than hard-coded, so the two
 # trees cannot silently diverge on Qt version or on where the fixtures live.
 $uiCache = Join-Path $repo 'build-ui\CMakeCache.txt'
-$qtPrefix = 'C:/Qt/6.9.3/msvc2022_64'
+$qtPrefix = 'C:/Qt/6.12.0/msvc2022_64'
 if (Test-Path $uiCache) {
   $hit = Select-String -Path $uiCache -Pattern '^CMAKE_PREFIX_PATH:UNINITIALIZED=(.+)$' | Select-Object -First 1
   if ($hit) { $qtPrefix = $hit.Matches[0].Groups[1].Value.Trim() }

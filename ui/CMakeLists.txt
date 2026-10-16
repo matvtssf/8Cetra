@@ -54,7 +54,16 @@ else()
   target_compile_options(akseq-qt PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-# Qt's DLLs must be found at run time. The kit's bin directory is added to the test environment so a
-# plain `ctest` or a manual launch works without a system-wide PATH change or a deploy step.
+# Qt's DLLs must be found at run time. `VS_DEBUGGER_ENVIRONMENT` covers a launch from inside Visual Studio
+# ONLY; it does nothing for a `ctest` run, a PowerShell launch, or the Python `subprocess` that talks to the
+# in-app MCP server -- and MEASURED 2026-10-16 the build tree held ZERO Qt DLLs, so every one of those
+# launches died with "Qt6Widgets.dll was not found". The comment that used to sit here claimed a manual
+# launch worked "without a deploy step"; it did not, and the user hit exactly that. The real fix is the
+# deploy below.
 set_target_properties(akseq-qt PROPERTIES
   VS_DEBUGGER_ENVIRONMENT "PATH=${Qt6_DIR}/../../../bin;$ENV{PATH}")
+
+# THE QT RUNTIME BESIDE THE EXE. See the long note above `akseq_deploy_qt_runtime` in the root CMakeLists:
+# without this the build-tree exe -- which is the one docs/47's MCP command line names -- only starts from a
+# shell that already has the Qt bin directory on PATH.
+akseq_deploy_qt_runtime(akseq-qt)

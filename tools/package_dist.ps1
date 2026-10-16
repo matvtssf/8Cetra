@@ -42,8 +42,8 @@ $ErrorActionPreference = 'Stop'
 
 $repo     = $PSScriptRoot | Split-Path -Parent
 $build    = Join-Path $repo $BuildDir
-$qtPrefix = 'C:/Qt/6.9.3/msvc2022_64'
-$qtBin    = 'C:\Qt\6.9.3\msvc2022_64\bin'
+$qtPrefix = 'C:/Qt/6.12.0/msvc2022_64'
+$qtBin    = 'C:\Qt\6.12.0\msvc2022_64\bin'
 $srcExe   = Join-Path $build 'ui\akseq-qt.exe'
 $pkg      = Join-Path $repo (Join-Path $DistDir '8Cetra')
 
@@ -341,7 +341,7 @@ FINDING YOUR WAY AROUND
 
 WHAT IS IN THE BOX
   $ExeName        the application
-  Qt6*.dll            the Qt 6.9.3 runtime it links against
+  Qt6*.dll            the Qt 6.12.0 runtime it links against
   msvcp140.dll        the MSVC C++ runtime, shipped app-local so the package does not need a
   msvcp140_1.dll      system-wide Visual C++ redistributable install. FIVE files, not three: Qt's
   msvcp140_2.dll      own DLLs import msvcp140_1 and msvcp140_2 even though $ExeName does not.
@@ -351,7 +351,7 @@ WHAT IS IN THE BOX
   styles\  imageformats\  iconengines\  generic\  tls\  networkinformation\
                       Qt plugins (window style, PNG/JPEG/SVG images, SVG icons, touch input, TLS,
                       and the network-list interface qnetworklistmanager.dll)
-  third-party\        Qt 6.9.3 licensing notice (SPDX identifiers and links)
+  third-party\        Qt 6.12.0 licensing notice (SPDX identifiers and links)
 
 TROUBLESHOOTING
   "Qt platform plugin could not be initialized"
@@ -374,12 +374,12 @@ Set-Content -LiteralPath (Join-Path $pkg 'README-FIRST.txt') -Value $readme -Enc
 # actually requires is the licence IDENTIFIER and the licence TEXT.
 #
 # The first attempt got this wrong: it copied a `LICENSES` folder that does not exist in this Qt
-# installation (`C:\Qt\6.9.3\msvc2022_64\LICENSES` is absent) and wrote a NOTICE.txt telling the reader
+# installation (`C:\Qt\6.12.0\msvc2022_64\LICENSES` is absent) and wrote a NOTICE.txt telling the reader
 # that the texts were "in Qt-LICENSES\" - a folder it had not copied, so the notice pointed at nothing.
 # A `Copy-Item` inside an `if (Test-Path ...)` guard cannot fail; it just silently ships a broken claim.
 #
 # What this kit DOES ship is SPDX metadata under sbom\. The identifiers below are read from it rather
-# than assumed - `grep PackageLicenseDeclared sbom/qtbase-6.9.3.spdx` reports
+# than assumed - `grep PackageLicenseDeclared sbom/qtbase-6.12.0.spdx` reports
 # "LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only", and qtsvg matches.
 # The canonical licence TEXTS are not bundled in a Qt installation, so the notice names them and links
 # them rather than promising files that are not here. Shipping the SBOM files themselves would be
@@ -390,7 +390,7 @@ New-Item -ItemType Directory -Path $tpDir -Force | Out-Null
 
 # If a Qt installation ever does ship the texts, copy them; otherwise record that they are linked, not
 # bundled. Either way the NOTICE below tells the truth about which of the two happened.
-$qtLicDir = Join-Path 'C:\Qt\6.9.3\msvc2022_64' 'LICENSES'
+$qtLicDir = Join-Path 'C:\Qt\6.12.0\msvc2022_64' 'LICENSES'
 $haveQtTexts = Test-Path -LiteralPath $qtLicDir
 if ($haveQtTexts) {
     Copy-Item -LiteralPath $qtLicDir -Destination (Join-Path $tpDir 'Qt-LICENSES') -Recurse
@@ -406,7 +406,7 @@ $qtTextLine = if ($haveQtTexts) { 'The full texts are in Qt-LICENSES\.' }
 $notice = @"
 Third-party components in this folder
 =====================================
-Qt 6.9.3 - The Qt Company. The files shipped here are:
+Qt 6.12.0 - The Qt Company. The files shipped here are:
 
   Qt6Core.dll  Qt6Gui.dll  Qt6Widgets.dll  Qt6Network.dll
       qtbase, licensed  LGPL-3.0-only  (or GPL-2.0-only / GPL-3.0-only, or a Qt commercial licence)
@@ -416,7 +416,7 @@ Qt 6.9.3 - The Qt Company. The files shipped here are:
       Qt plugins, same licensing as the module they belong to (qtbase / qtsvg)
 
   This package relies on the LGPL-3.0-only option. SPDX identifiers as reported by the Qt
-  installation's own metadata (sbom\qtbase-6.9.3.spdx, PackageLicenseDeclared).
+  installation's own metadata (sbom\qtbase-6.12.0.spdx, PackageLicenseDeclared).
 
   $qtTextLine
 

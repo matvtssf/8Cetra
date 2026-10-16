@@ -73,7 +73,7 @@ pinned zlib is fetched at configure time.
 The desktop application is the **Qt 6 shell** in `ui/`. It needs a Qt 6 kit; point CMake at it:
 
 ```sh
-cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/Qt/6.9.3/gcc_64
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/Qt/6.12.0/gcc_64
 cmake --build build
 ```
 
@@ -102,7 +102,7 @@ without a developer shell:
 
 ```bat
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.9.3/msvc2022_64
+cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.12.0/msvc2022_64
 cmake --build build
 ```
 

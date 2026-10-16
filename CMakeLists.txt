@@ -140,6 +140,39 @@ foreach(_ui_source IN LISTS AKSEQ_UI_SOURCES)
   list(APPEND AKSEQ_UI_SOURCES_ABS "${CMAKE_SOURCE_DIR}/ui/${_ui_source}")
 endforeach()
 
+# ---------------------------------------------------------------------------
+# THE QT RUNTIME GOES BESIDE THE EXECUTABLE, NOT ON THE CALLER'S PATH.
+#
+# THE DEFECT THIS FIXES, reported by the user 2026-10-16: launching `build-ui\ui\akseq-qt.exe` -- which is
+# exactly the command docs/47 §2 gives for the in-app MCP server -- failed with
+#   "Qt6Widgets.dll was not found", "Qt6Gui.dll was not found", "Qt6Core.dll was not found"
+# because the build tree contained NO Qt DLLs at all (measured: 0 in `build-ui\ui`), so the exe started only
+# when the caller happened to have `C:\Qt\<ver>\msvc2022_64\bin` on PATH. `tools/devshell.ps1` adds it, and
+# `dist\8Cetra\` ships them, but a Python `subprocess`, a harness, or a double-click gets neither -- and a
+# server that only starts from a developer's shell is not a server. `tools/package_dist.ps1` already deploys
+# the runtime for the PACKAGE (its §"windeployqt" step, same flags, because the flags there were measured);
+# this deploys it for the BUILD TREE so both paths are the same runtime and neither depends on PATH.
+#
+# `platforms\qwindows.dll` is the plugin that cannot be omitted: without it the app aborts with
+# "This application failed to start because no Qt platform plugin could be initialized". windeployqt copies
+# the plugin folders as well as the DLLs, which is why this is a deploy step rather than five file copies.
+function(akseq_deploy_qt_runtime target)
+  if(NOT WIN32)
+    return()
+  endif()
+  if(NOT TARGET Qt6::windeployqt)
+    # MEASURED: `Qt6::windeployqt` is an imported target from Qt6CoreTools, so it exists whenever Qt6's Core
+    # component was found. A kit without it is reported rather than silently skipped, because the skip is the
+    # defect this function exists to fix.
+    message(STATUS "akseq: ${target}: Qt6::windeployqt is unavailable; the Qt runtime is NOT deployed beside it")
+    return()
+  endif()
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND Qt6::windeployqt --release --no-compiler-runtime --no-system-d3d-compiler --no-opengl-sw
+            --no-translations "$<TARGET_FILE:${target}>"
+    COMMENT "deploying the Qt runtime beside $<TARGET_FILE_NAME:${target}>")
+endfunction()
+
 add_subdirectory(core)
 add_subdirectory(tools)
 # `tests` IS ADDED LAST, AFTER THE AUDIO BACKEND AND THE UI, AND THAT ORDER IS LOAD-BEARING.

@@ -470,6 +470,10 @@ if(Qt6_FOUND AND DEFINED AKSEQ_UI_SOURCES_ABS)
   add_test(NAME gate_mcp_transport
            COMMAND gate_mcp_transport "${AKSEQ_FIXTURE_DIR}/101 The Prelude.minipsf")
   set_tests_properties(gate_mcp_transport PROPERTIES SKIP_RETURN_CODE 3)
+  # THE SAME QT RUNTIME DEPLOY THE PRODUCT GETS. This target links Qt6::Gui and Qt6::Widgets and is run by
+  # ctest, so without the DLLs beside it the gate depends on the caller's PATH exactly as the app did --
+  # and a gate that only passes from a developer's shell is the failure this project has recorded before.
+  akseq_deploy_qt_runtime(gate_mcp_transport)
 else()
   message(STATUS "gate_mcp_transport: skipped (Qt or the shell's source list is unavailable)")
 endif()

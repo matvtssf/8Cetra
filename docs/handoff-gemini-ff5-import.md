@@ -13,7 +13,7 @@ end.**
   `origin/main`. There is a `AGENTS.md` at the root — read it; its rules are enforced by the user.
 - Build: run `tools\devshell.ps1` first (it puts `cl`, `cmake`, `ninja`, `ctest` on PATH), then
   `ninja -C build-ui`. One build tree: `build-ui`.
-- Run the app: prepend `C:\Qt\6.9.3\msvc2022_64\bin` to `PATH`, then
+- Run the app: prepend `C:\Qt\6.12.0\msvc2022_64\bin` to `PATH`, then
   `.\build-ui\ui\akseq-qt.exe <args>`. **Always pass `--exit-after <ms>`** — `--report` hangs without it.
 - Tests: `ctest --test-dir build-ui` — currently **62/62 green**. Keep it that way. The bar is **zero
   warnings**, not zero errors.

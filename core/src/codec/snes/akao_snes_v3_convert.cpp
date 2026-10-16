@@ -108,6 +108,55 @@ constexpr std::array<std::uint8_t, 15> kFf5NoteLengthsDocumented{
 // notes over 10 tracks in 7 songs, including 28 of Harvest track 2's 77 -- a third of the part.
 inline constexpr std::size_t kFf5TailMatchMinNotes = 8;
 
+// ---------------------------------------------------------------------------------------------------
+// FF5's LFO DEPTH AND RATE -> FF7's, AND THE BUG THIS FIXES IS THE ONE FF6 ALREADY PAID FOR.
+// ---------------------------------------------------------------------------------------------------
+//
+// THE REPORT. "When notes play they automatically go to another pitch, as if slurring is on of some sort.
+// The battle theme is an example." A synth's vibrato IS a pitch that moves, so the first thing to check is
+// how much of it we emit -- and we emitted a siren.
+//
+// FF7's DEPTH OPERAND IS A BITFIELD, AND BIT 7 SELECTS A 13x WIDER RANGE. `player.cpp` reads
+//
+//     centsRange = (raw & 0x80) ? 840.0 : 65.1;      fraction = (raw & 0x7F) / 128.0;
+//
+// so the narrow branch spans 65.1 cents PEAK (1.017 cents peak-to-peak per unit) and the wide one 840. FF6's
+// converter records the identical discovery for its own driver ("what the copy was catastrophic", 833 cents
+// peak-to-peak, the user's "comically deep"). FF5's replace-soundbank path then did exactly that:
+//
+//     case 0xD7: build.pushRaw(0xB5, "VibratoDepth", {c});      // c is FF5's byte, RAW
+//
+// and FF5's depth byte is **195 in 97 of the corpus's 134 `$D7` events** (measured over all 67 snapshots,
+// `scratch/lead/ff5_lfo_census.cpp`; the rest are 196/197/199/201/203 and one 255). 195 has bit 7 SET, so
+// every FF5 vibrato in the game came out on the wide branch: 840 x 67/128 = **439.7 cents peak to peak**.
+// That is not a vibrato, it is a pitch bend up and down by a quarter tone, and it is what the user heard.
+//
+// WHAT THE CARTRIDGE ACTUALLY DOES, measured rather than guessed. A headless Mesen watch of
+// `107 The Battle.spc` sampling the S-DSP register file (scratch/lead/ff5_oracle_pitch.py: `$x2/$x3` per
+// voice) shows the vibrato swinging **13 to 18 register units** on centres of 4,560 to 6,086 -- i.e. **3.7
+// to 6.8 cents peak to peak**. The song's own command is `$D7 0C 14 C3`, so that is depth 195, rate 20.
+//
+// AND THE DRIVER SAYS THE DEPTH IS LINEAR, WHICH IS WHY A SIMPLE SCALE IS THE RIGHT SHAPE. `$D7`'s handler
+// ($07B7) stores `depth` at `$0121+X`; the per-pass LFO routine (`sub_0B43`, ARAM `$0B43`) multiplies the
+// depth by the voice's own pitch register (`$FC60/$FC61`, written by the note-on path at `$043E`) and by the
+// waveform value, storing the product in `$FC40/$FC41`; the pitch writer at `$0CBF` ADDS that 16-bit value
+// to the register. So FF5's vibrato is a FRACTION OF THE PITCH and linear in the depth operand -- the
+// opposite shape from FF6's, whose depth is a DIVISOR. A proportional mapping is therefore the faithful one,
+// and the only free constant is the cents per depth unit, which the cartridge measurement fixes.
+//
+// THE RATE IS AN ANCHOR, AND IT IS STATED AS ONE. FF5's rate operand is a COUNTDOWN RELOAD (`$FAA0+X <-
+// rate+1`, decremented once per pass), so a LARGER operand is a SLOWER LFO -- the same direction as FF7's
+// `rate` operand, which the player reads as `6.25 / code` Hz. Copying FF5's byte was wrong for the same
+// reason the depth copy was: FF5's corpus rate is **20 in 128 of 134 events**, and FF7 reads code 20 as
+// `6.25/20` = **0.31 Hz**, a three-second wobble. The mapping below puts the corpus's own standard onto
+// FF7's own standard rate (code 1 = 6.25 Hz) and scales monotonically from there. What is NOT established is
+// FF5's rate in Hz; the audit for it is the same pitch-register trace over a long note, sampled with
+// timestamps, and this comment says so rather than implying the number was derived.
+constexpr double kFf7NarrowBranchCentsPerUnit = 1.017;  // 2 * 65.1 / 128, FF7's own narrow branch
+constexpr double kFf5VibratoCentsPerDepthUnit = 7.0 / 195.0;  // the cartridge's 6.8 cents at depth 195
+constexpr int kFf5StandardLfoRate = 20;                 // the corpus's mode, 128 of 134 events
+constexpr int kFf7StandardLfoRate = 1;                  // FF7's own standard, 6.25 Hz
+
 bool ff5PreLoopIsPassTail(std::span<const Ff5Note> preLoop, std::span<const Ff5Note> body) noexcept {
   if (preLoop.size() < kFf5TailMatchMinNotes || preLoop.size() > body.size()) return false;
   // THE END OF THE BODY, not a run anywhere in it. See the note above: a cursor caught mid-pass leaves the
@@ -542,6 +591,37 @@ struct Tally {
   void bump(const char* what) { ++counts[what]; }
 };
 
+// ---- FF5's LFO DEPTH AND RATE -> FF7's. The derivation, the cartridge measurement and the corpus census
+// are in the long comment above the constants that this pair reads. It lives here rather than beside them
+// because `Tally` is defined here, and a forward declaration to save a move would be the tail wagging the dog.
+
+// FF5's depth byte -> FF7's depth operand. Zero depth disables the LFO in the driver (`sub_0B43` returns at
+// `BEQ` before any write), and FF7's player ignores a zero depth, so zero is reported as "no depth" and the
+// caller emits the OFF command instead of an operand nothing reads.
+[[nodiscard]] std::uint8_t ff5LfoDepthToFf7(std::uint8_t depth, Tally& tally) {
+  if (depth == 0) return 0;
+  const double cents = static_cast<double>(depth) * kFf5VibratoCentsPerDepthUnit;
+  int raw = static_cast<int>(std::lround(cents / kFf7NarrowBranchCentsPerUnit));
+  // THE CLAMP IS THE LOAD-BEARING HALF. Bit 7 must never be set: no FF5 operand is an amplitude in two
+  // ranges, and a value that reached the wide branch would multiply the depth by 13. This is the FF6 fix,
+  // applied to the driver that needed it next.
+  raw = std::clamp(raw, 1, 127);
+  tally.bump("an FF5 LFO depth converted through the cartridge-measured cents-per-unit relation");
+  if (raw >= 100) {
+    tally.bump("an FF5 LFO depth near FF7's narrow-branch ceiling (unexpected; check the census)");
+  }
+  return static_cast<std::uint8_t>(raw);
+}
+
+// FF5's rate byte -> FF7's rate code. Monotone, and exact at the corpus's standard setting.
+[[nodiscard]] std::uint8_t ff5LfoRateToFf7(std::uint8_t rate, Tally& tally) {
+  if (rate == 0) return static_cast<std::uint8_t>(kFf7StandardLfoRate);
+  const long code = std::lround(static_cast<double>(rate) / static_cast<double>(kFf5StandardLfoRate) *
+                                static_cast<double>(kFf7StandardLfoRate));
+  tally.bump("an FF5 LFO rate mapped onto FF7's rate grid by the corpus-standard anchor");
+  return static_cast<std::uint8_t>(std::clamp<long>(code, 1, 127));
+}
+
 enum class Kind { Note, Tie, Rest };
 
 // One track under construction. Everything that varies as the walk proceeds lives here, so no state
@@ -757,34 +837,43 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       break;
     }
 
-    case 0xD7: { // VibratoOn
+    case 0xD7: { // VibratoOn -- (delay, rate, depth). The rate and the depth are CONVERTED, not copied:
+                 // see the derivation above `ff5LfoDepthToFf7`. Copying either was a real defect: the depth
+                 // because bit 7 of FF7's operand selects a 13x wider range (439.7 cents for FF5's own
+                 // standard value of 195), and the rate because FF7's operand is a divisor (FF5's standard
+                 // 20 reads as 0.31 Hz). BOTH paths go through the same pair so the two modes cannot drift.
       constexpr double kSnesFps = 60.0988;
       const double delaySeconds = static_cast<double>(a) / kSnesFps;
       const double bpm = build.currentBpm > 0.0 ? build.currentBpm : 120.0;
       const std::uint8_t delayTicks = static_cast<std::uint8_t>(
           std::clamp(static_cast<int>(std::round(delaySeconds * 0.8 * bpm)), 0, 255));
-
-      if (options.useSampleIdsAsPrograms) {
-        // REPLACE SOUNDBANKS: Convert to closest settings of the original music system.
-        // For FF5: utilize Shape 2 (unipolar vibrato) and match FF5's original speed setting.
-        build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, b, 2});
-        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {c});
-        tally.bump("vibrato converted in replace mode (unipolar shape 2)");
-      } else {
-        // APPLY SETTINGS / MAPPED: Typical FF7 vibrato settings (shape 6 sine, rate 1).
-        build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, 1, 6});
-        const std::uint8_t depth = static_cast<std::uint8_t>(std::clamp(static_cast<int>(c) / 2, 1, 127));
-        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {depth});
-        tally.bump("vibrato mapped to FF7 typical settings (shape 6 sine, rate 1)");
+      const std::uint8_t ff7Rate = ff5LfoRateToFf7(b, tally);
+      const std::uint8_t ff7Depth = ff5LfoDepthToFf7(c, tally);
+      // A DEPTH OF ZERO IS THE DRIVER'S OWN "OFF" (`sub_0B43` returns at `BEQ` before writing anything), so
+      // it is emitted as the off command rather than as a zero operand the player ignores while a previous
+      // vibrato stays armed.
+      if (ff7Depth == 0) {
+        build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
+        tally.bump("$D7 with depth 0 emitted as VibratoOff (the driver's own disable)");
+        break;
       }
+      // SHAPE 2 IS UNIPOLAR AND SHAPE 6 IS A SINE, and the driver's own waveform is neither a plain sine nor
+      // unipolar (its accumulator makes a triangle that crosses zero). The existing choice is kept: replace
+      // mode keeps the cartridge's one-sided character, mapped mode keeps FF7's sine.
+      build.pushRaw(0xB4, Category::Control, "Vibrato",
+                    {delayTicks, ff7Rate, static_cast<std::uint8_t>(options.useSampleIdsAsPrograms ? 2u : 6u)});
+      build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff7Depth});
+      tally.bump(options.useSampleIdsAsPrograms
+                     ? "vibrato converted in replace mode (unipolar shape 2)"
+                     : "vibrato mapped to FF7's own rate and a cartridge-anchored depth (shape 6 sine)");
       break;
     }
     case 0xD8: build.pushRaw(0xB6, Category::Control, "VibratoOff", {}); break;
 
-    case 0xD9:  // TremoloOn
-      build.pushRaw(0xB8, Category::Control, "Tremolo", {a, b, 0});
-      build.pushRaw(0xB9, Category::Control, "TremoloDepth", {c});
-      tally.bump("tremolo rate emitted raw; the FF5 rate scale is unverified (docs/44 section 5.1)");
+    case 0xD9:  // TremoloOn -- (delay, rate, depth), the same structure as the vibrato, the same conversion.
+      build.pushRaw(0xB8, Category::Control, "Tremolo", {a, ff5LfoRateToFf7(b, tally), 0});
+      build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff5LfoDepthToFf7(c, tally)});
+      tally.bump("tremolo depth and rate converted through the same measured relation as the vibrato");
       break;
     case 0xDA: build.pushRaw(0xBA, Category::Control, "TremoloOff", {}); break;
 

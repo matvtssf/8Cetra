@@ -75,7 +75,7 @@ C++20 コンパイラと CMake 3.20 以上が必要です。zlib は存在すれ
 CMake にその場所を指定します。
 
 ```sh
-cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/Qt/6.9.3/gcc_64
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/Qt/6.12.0/gcc_64
 cmake --build build
 ```
 
@@ -104,7 +104,7 @@ Windows では `cl.exe` を `PATH` に通すため、Visual Studio の開発者�
 
 ```bat
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.9.3/msvc2022_64
+cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.12.0/msvc2022_64
 cmake --build build
 ```
 

@@ -31,7 +31,7 @@ $exe = Join-Path $root "$BuildDir\ui\akseq-qt.exe"
 if (-not (Test-Path $exe)) { Write-Output "FAIL: no app at $exe"; exit 1 }
 
 $env:QT_QPA_PLATFORM = "offscreen"
-$qtBin = "C:\Qt\6.9.3\msvc2022_64\bin"
+$qtBin = "C:\Qt\6.12.0\msvc2022_64\bin"
 if (Test-Path $qtBin) { $env:Path = "$qtBin;$env:Path" }
 
 $ff6 = Join-Path $root "FF6SNES\Final Fantasy VI (Japan).sfc"

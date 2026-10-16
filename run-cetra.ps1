@@ -39,7 +39,7 @@ $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
 $build = Join-Path $repo $BuildDir
 $exe = Join-Path $build 'ui\akseq-qt.exe'
-$qtPrefix = 'C:/Qt/6.9.3/msvc2022_64'
+$qtPrefix = 'C:/Qt/6.12.0/msvc2022_64'
 
 function Fail([string]$message) {
     Write-Host "run-cetra: $message" -ForegroundColor Red
