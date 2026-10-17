@@ -2080,11 +2080,14 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
                 built.rows.size(), loopedRows, built.rows.size() - loopedRows, built.bank.sampleSize,
                 built.snrDb);
   std::string summary = counts;
-  // The loop extension is reported because it changes the byte count a reader is looking at, and because
-  // "10 looped" alone cannot say whether the short ones were lengthened (see chooseLoopRepeats).
+  // THE LOOP EXTENSION IS REPORTED, and the wording follows the CURRENT mechanism: the exact solve lengthens a
+  // loop only where the 28-sample grid requires it, and the RATE is what makes the ends land on that grid --
+  // so a repeated loop is not "made small enough to live with", it is made EXACT. The old sentence here
+  // ("repeated so the block grid cannot detune them") described the chooser this replaced.
   if (extendedRows > 0) {
     summary += "; " + std::to_string(extendedRows) +
-               " short loop(s) repeated so the block grid cannot detune them";
+               " short loop(s) extended, each with its rate chosen so both ends land exactly on the PSX "
+               "28-sample grid -- no loop carries a pitch correction";
   }
   if (detail != nullptr) *detail = summary;
 
