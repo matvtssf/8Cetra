@@ -385,6 +385,20 @@ int main() {
     check(b.windowMaximized, "and so does the maximised flag");
   }
 
+  // AUDIT 06 L-02: the mode key is detected while PARSING keys, not with a "timelineFit=" substring test.
+  // A hand-edited file with spaces around '=' used to parse as true and then be forced false by the
+  // inference; the literal text in a comment could also produce a false positive.
+  {
+    const Settings spaced = parseSettings("timelineFit = 1\ntimelinePixelsPerTick = 2.5\n");
+    check(spaced.timelineFit, "timelineFit=1 with spaces around '=' keeps the explicit value");
+    check(std::abs(spaced.timelinePixelsPerTick - 2.5) < 1e-9, "the scale beside it parses");
+    const Settings legacy = parseSettings("timelinePixelsPerTick=2.5\n");
+    check(!legacy.timelineFit,
+          "a genuinely absent mode key with a scale still infers the pre-mode 'chosen scale' rule");
+    const Settings commented = parseSettings("# timelineFit=1 is the new key\nwindowX=10\n");
+    check(commented.windowX == 10, "a commented mention of the key does not break parsing");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

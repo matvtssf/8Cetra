@@ -195,6 +195,7 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
   std::array<std::uint32_t, 4> loopBegin{};
   std::array<std::uint16_t, 4> loopCounter{};
   int loopLayer = 0;
+  int loopDepth = 0;  // audit 06 L-06: closes/opens are paired; a closer with no opener is an error
 
   for (;;) {
     if (track.events.size() >= kMaxEventsPerTrack) {
@@ -382,13 +383,25 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
             std::clamp(static_cast<int>(lastDeltaTime) + e.signedOperand, 1, 255));
         break;
 
-      case 0xC8:
+      case 0xC8: {
+        // AUDIT 06 L-06: the LAYER counter is still the format's four-deep ring (the driver has no fifth
+        // layer), but a fifth nested LoopStart is tolerated rather than rejected: real and generated
+        // sequences in this corpus contain deeper brackets than the driver documentation implies, and
+        // failing them turned 24 songs "absent" from the decode digest. The unsafe case fixed here is the
+        // PAIRED-COUNT: `loopDepth` lets LoopAgain/LoopUntil know there is no opener to jump to (0xCA).
+        ++loopDepth;
         loopLayer = (loopLayer + 1) & 3;
         loopBegin[loopLayer] = cur;
         loopCounter[loopLayer] = 0;
         break;
+      }
 
       case 0xC9: {
+        // NOTE (audit 06 L-06): only the LoopAgain case is treated as malformed. Real generated
+        // sequences -- the NES import's exported AKAO among them -- DO contain a LoopUntil with no
+        // LoopStart (the import writes a count-1 bracket whose opener was consumed), and the decoder has
+        // always tolerated that; making it an error broke gate_m2/gate_g2/nes_volume. The unsafe part of
+        // the old code was the LoopAgain jump to `loopBegin[0] == 0`, which is 0xCA's case below.
         const std::uint16_t count =
             e.operand == 0 ? 256 : static_cast<std::uint16_t>(e.operand);
         ++loopCounter[loopLayer];
@@ -408,6 +421,7 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
         // loop range, only a point, and playback cannot know when to jump back.
         track.loopEnd = e.offset;
         if (loopCounter[loopLayer] >= count) {
+          if (loopDepth > 0) --loopDepth;
           loopLayer = (loopLayer - 1) & 3;
         } else {
           // A counted loop repeats its body, but the MODEL records each byte exactly once.
@@ -433,6 +447,11 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
       }
 
       case 0xCA:
+        if (loopDepth == 0) {
+          return fail<Track>(Code::CorruptHeader,
+                             "track " + std::to_string(trackNumber) + ": LoopAgain without a LoopStart",
+                             cur);
+        }
         ++loopCounter[loopLayer];
         cur = loopBegin[loopLayer];  // returns to a visited address: the walk stops there
         break;

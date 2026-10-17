@@ -283,7 +283,13 @@ Settings parseSettings(std::string_view text) {
   Settings settings;
   // WAS THE MODE KEY ACTUALLY IN THE FILE? A default cannot answer that, and the answer decides whether a
   // remembered scale belongs to a user who chose it or is a leftover from before the mode existed.
-  const bool hasModeKey = text.find("timelineFit=") != std::string_view::npos;
+  //
+  // AUDIT 06 L-02: this used to be `text.find("timelineFit=")`. That is a raw substring test: a
+  // hand-edited `timelineFit = 1` (spaces around `=`, which the parser below accepts after trimming) was
+  // parsed as true but missed here, so the inference could then force it back to false; and the literal
+  // text inside any comment or another value produced a false positive. The flag is set while parsing the
+  // keys, which is the only place that knows what a key actually is.
+  bool hasModeKey = false;
   std::size_t start = 0;
   while (start <= text.size()) {
     std::size_t end = text.find('\n', start);
@@ -356,8 +362,9 @@ Settings parseSettings(std::string_view text) {
         } else if (key == "notationZoom") {
           ok = parseInt(value, settings.notationZoom);
         } else if (key == "timelineFit") {
-      ok = parseBool(value, settings.timelineFit);
-    } else if (key == "timelinePixelsPerTick") {
+          ok = parseBool(value, settings.timelineFit);
+          hasModeKey = true;  // the key was present, whatever spacing it was written with
+        } else if (key == "timelinePixelsPerTick") {
       ok = parseDouble(value, settings.timelinePixelsPerTick);
     } else if (key == "zoomArrangementV") {
       ok = parseDouble(value, settings.zoomArrangementV);
@@ -443,7 +450,15 @@ std::string formatSettings(const Settings& settings) {
 
 Result<Settings> loadSettings(const std::filesystem::path& path) {
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
+  const bool exists = std::filesystem::exists(path, ec);
+  // AUDIT 06 L-01: `exists(path, ec)` reports an IO/permission error through `ec` and returns false, which
+  // the old code read as "first run" -- so a settings file the process could not stat was silently replaced
+  // by defaults for that run. A real error is reported; only an absent file is a first run.
+  if (ec) {
+    return Result<Settings>{
+        Settings{}, Error{Code::Io, "cannot stat settings: " + path.string() + " (" + ec.message() + ")"}};
+  }
+  if (!exists) {
     // The normal first run. Not a failure: defaults are a valid answer and reporting an error would
     // make every first launch look broken.
     return Result<Settings>{Settings{}, Error{}};
@@ -476,11 +491,17 @@ Result<bool> saveSettings(const std::filesystem::path& path, const Settings& set
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     if (!out) {
+      // AUDIT 06 L-03: the failure paths used to leave the half-created temp file behind. Remove it; the
+      // rename-failure path already did.
+      std::error_code removeEc;
+      std::filesystem::remove(temp, removeEc);
       return Result<bool>{false, Error{Code::Io, "cannot write settings: " + temp.string()}};
     }
     const std::string text = formatSettings(settings);
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     if (!out.good()) {
+      std::error_code removeEc;
+      std::filesystem::remove(temp, removeEc);
       return Result<bool>{false, Error{Code::Io, "write failed for " + temp.string()}};
     }
   }
