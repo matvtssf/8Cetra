@@ -1,0 +1,433 @@
+// Akao Sequencer -- THE SAMPLE BANK OF A GAME THIS BUILD HAS NO LIBRARY FOR.
+//
+// THE REPORT THIS ANSWERS, verbatim: *"we removed the gates that stopped non FF music from being loaded, and
+// non-FF music does load, but we have an issue where the samples don't import. We need to add a function where
+// if a game is imported but there's no instrument.json for it, that it should just replace the sample and the
+// instrument libraries with its own samples and make instruments from it automatically."* And then, on what to
+// do without per-game knowledge: *"just list the samples like they are in the samples/instruments and keep the
+// destination samples listed so users can manually assign if they wish"*.
+//
+// WHY THE EXISTING BUILDERS CANNOT SERVE THIS. `buildFf4BankForImport`, `buildFf5BankForImport` and
+// `buildFf6BankForImport` are per-cartridge: each reads a sample table that RESEARCH produced for one game
+// (FF4's pointer table, `ff5_sample_library_generated.h`, `ff6_sample_library_generated.h` plus the per-song
+// slot map). A foreign V4 image -- Chrono Trigger in this tree -- has the driver, its songs and its samples,
+// but none of those tables. So `akaoSnesBankForImport` refuses by name and the import falls back to the FF7
+// bank: the user hears PlayStation samples and every track row reads "Sine Wave Mid".
+//
+// WHAT THIS BUILDER DOES INSTEAD, in the order it differs from the per-game builders:
+//
+//   1. THE SAMPLES COME FROM THE IMAGE'S OWN PACKED RECORDS. `codec::snes::extractSnesBrrBankFromRom` /
+//      `FromSpc` locate them by structure (see `snes_brr_bank.h` for the format and the calibration:
+//      FF4 22/22, FF6 63/63, CT 62, all measured). No manifest, no game name, no address knowledge.
+//   2. ONE ARTICULATION PER SAMPLE, named `Sample NN` -- literally what the sample is, because inventing a
+//      name is a claim. The instrument list and the sample list then show the game's own samples (the
+//      InstrumentPanel rebuilds its model from the loaded bank's articulation count and names), which is the
+//      "replace the sample and the instrument libraries with its own samples" half of the request.
+//   3. NO PROGRAM -> SAMPLE MAP. `$DC ProgramChange`'s operand is an SRCN whose meaning is built at run time
+//      by the game's loader -- docs/49 section 14.5ao measured that this assignment is NOT in FF6's cartridge
+//      in five encodings, and a foreign game is worse off: this build has no snapshot of it. So the bank
+//      leaves `programMap` empty and the player's own rule (`program % articulationCount()`) applies. The
+//      mapping modal still lists the song's programs -- now labelled with the sample their audition actually
+//      plays -- and the FF7 catalogue on the right, so a user can map manually. Presenting a guessed map as
+//      though it were the game's would be the failure shape this file's siblings exist to avoid.
+//   4. THE ENVELOPE IS THE AKAO FAMILY'S NEUTRAL ONE (ADSR1 $FF / ADSR2 $E0). It is not a per-game leak: FF6's
+//      cartridge holds exactly `FF E0` as its per-program default at ROM 0x05203A (docs/49 section 14.5au), and
+//      FF4's driver writes the same pair at note-on. Per-program envelopes are runtime state this route cannot
+//      read, and saying so in the report is better than a table of guesses.
+//   5. THE TUNING IS THE DEFAULT UNITY KEY. Not one of the game's per-sample tuning words: those live in the
+//      same runtime tables (FF6's `$1A00`, FF5's per-slot words). Melodic intervals are therefore right and the
+//      absolute pitch of a given instrument may be off by a few semitones; the mapping modal's transpose column
+//      is the user's correction.
+//
+// THE LOOP START IS THE ONE PLACE THIS BUILDER GUESSES, AND IT SAYS SO. A packed record carries the BRR bytes
+// and nothing else; whether the sample loops is the END block's flag (read here), but WHERE it loops is the DSP
+// directory's loop address, built by the game's loader (FF4 keeps it in a separate ROM table this build knows;
+// a foreign game's is not identified). Measured on CT: its looped records set the loop flag on EVERY block, so
+// the flags cannot discriminate a loop point either. `chooseUnrecordedLoopStart` picks a start in the sustained
+// latter part of the sample, refined by the wrap step, and the report states the count of rows whose loop point
+// was chosen rather than read. On the `.spc` route the directory DOES record it and no choice is made.
+
+#include "akseq/play/akao_bank.h"
+
+#include "akseq/chip/spu_adpcm.h"
+#include "akseq/chip/spu_rate.h"
+#include "akseq/codec/snes/snes_brr_bank.h"
+#include "akseq/play/loop_alignment.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::play {
+namespace {
+
+constexpr double kAutoSourceRate = static_cast<double>(chip::spu::kSpuNativeRate);  // 44100
+constexpr double kAutoCartridgeRate = 32000.0;  // the S-DSP's own rate
+// $2000 is the section the FF5 and FF6 builders use, chosen so a replacement cannot silently overwrite the
+// FF7 image's own samples. The generic bank is a replacement too, so it uses the same address.
+constexpr std::uint32_t kAutoBankSpuDest = 0x2000;
+// The same rate band and extension bound the per-game builders use. The band is a quality/memory choice, not a
+// taste: a BRR loop start and length are multiples of 16, so the exact grid's reachable rates are 28000 and
+// 56000 in this band (derivation in loop_alignment.h).
+constexpr double kAutoLoopRateMin = 24000.0;
+constexpr double kAutoLoopRateMax = 60000.0;
+constexpr std::size_t kAutoLoopMaxCopies = 40;
+// A decoded sample shorter than this is not an instrument; the per-game builders use the same floor (32 PCM
+// frames = two BRR blocks).
+constexpr std::size_t kAutoMinPcmSamples = 32;
+// The loop start a record does not carry is chosen from this part of the sample onward. A third of the way in
+// is after any plausible attack and still leaves a long sustained region to loop.
+constexpr std::size_t kAutoLoopSearchNumerator = 3;
+// The shortest chosen loop body, in source samples (~64 ms at 32 kHz). A shorter body loops too fast to sound
+// like a held note -- the failure the FF4 flute's two-block loop produced (docs/24 section 1.2).
+constexpr std::size_t kAutoMinLoopBody = 2048;
+
+// =============================================================================
+// THE LOOP START NO CARTRIDGE RECORD STORES
+// =============================================================================
+//
+// Measured on the images this tree holds, and each fact rules out a shortcut:
+//   * THE BRR LOOP FLAG IS NOT A LOOP POINT. FF4's ten looped instruments set bit 1 on EVERY block (docs/24
+//     section 12's own measurement, and the ROM's loop table gives their real offsets: sample 1 -> +27 bytes,
+//     sample 7 -> +369). CT's looped records do the same. So "the first flagged block" would be block 0 for
+//     every looped sample, i.e. looping the attack -- the exact defect that turned FF4's flute into a 46 Hz
+//     pulse train (docs/24).
+//   * THE SAMPLE'S OWN LENGTH IS NO HELP EITHER: a 0.4 s string sample looped whole re-attacks five times a
+//     second.
+// So the start is CHOSEN, from the sustained latter part, and the choice is a seam search in the source domain:
+// the candidate whose wrap step is smallest RELATIVE TO THE MATERIAL'S OWN step wins. That normalisation is the
+// reusable part -- an absolute step threshold passes quiet material and fails loud material, and this project
+// has already been wrong once by reading a wrap step as an absolute number (docs/49 section 17).
+//
+// A candidate must also carry real material: `suffixPeak[start]` at least a quarter of the sample's own peak.
+// Without that the minimum wrap step is trivially found in a fade-out tail, and the loop would sustain silence.
+std::size_t chooseUnrecordedLoopStart(std::span<const std::int16_t> pcm) {
+  const std::size_t total = pcm.size();
+  if (total < kAutoMinLoopBody + 2 * kPsxSamplesPerBlock) return 0;
+  const std::size_t first = ((total / kAutoLoopSearchNumerator + 15u) / 16u) * 16u;
+  const std::size_t last = total > kAutoMinLoopBody ? total - kAutoMinLoopBody : 0;
+  if (first >= last) return 0;
+
+  // The material's own step, as the normaliser. One pass, over the whole sample: a local baseline would let a
+  // quiet passage make a large absolute step look small.
+  double sumStep = 0.0;
+  for (std::size_t i = 1; i < total; ++i) {
+    sumStep += std::fabs(static_cast<double>(pcm[i]) - static_cast<double>(pcm[i - 1]));
+  }
+  double meanStep = total > 1 ? sumStep / static_cast<double>(total - 1) : 0.0;
+  if (meanStep < 1.0) meanStep = 1.0;
+
+  // The peak a candidate's remaining material has to reach: a quarter of the sample's own.
+  std::vector<std::int16_t> suffixPeak(total, 0);
+  std::int16_t running = 0;
+  for (std::size_t i = total; i-- > 0;) {
+    const auto magnitude = static_cast<std::int16_t>(pcm[i] < 0 ? -pcm[i] : pcm[i]);
+    running = std::max(running, magnitude);
+    suffixPeak[i] = running;
+  }
+  const double requiredPeak = 0.25 * static_cast<double>(running);
+
+  std::size_t best = first;
+  double bestScore = 1e300;
+  for (std::size_t start = first; start <= last; start += 16u) {
+    if (static_cast<double>(suffixPeak[start]) < requiredPeak) continue;
+    const double seam =
+        std::fabs(static_cast<double>(pcm[start]) - static_cast<double>(pcm[total - 1u]));
+    const double score = seam / meanStep;
+    if (score < bestScore - 1e-9) {
+      bestScore = score;
+      best = start;
+    }
+  }
+  return best;
+}
+
+// The bank's own instrument name for a row: what the sample IS, with no claim about what it plays.
+std::string sampleName(std::size_t index) {
+  char buffer[16];
+  std::snprintf(buffer, sizeof buffer, "Sample %02zu", index + 1);
+  return std::string(buffer);
+}
+
+}  // namespace
+
+std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::uint8_t> rom,
+                                                           std::span<const std::uint8_t> spc,
+                                                           std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  snes::SnesBrrBank extracted;
+  std::span<const std::uint8_t> image;
+  std::string route;
+  if (rom.size() >= 0x100000u) {
+    extracted = snes::extractSnesBrrBankFromRom(rom);
+    image = rom;
+    route = "packed cartridge records";
+  } else if (!spc.empty()) {
+    extracted = snes::extractSnesBrrBankFromSpc(spc);
+    image = spc;
+    route = "the snapshot's DSP sample directory";
+  } else {
+    if (detail != nullptr) {
+      *detail = "auto bank: no cartridge and no snapshot, so there is no sample bank to read";
+    }
+    return nullptr;
+  }
+  if (extracted.samples.empty()) {
+    if (detail != nullptr) {
+      *detail = "auto bank: no packed BRR sample records were found in this image, so it has no sample bank "
+                "this build can read";
+    }
+    return nullptr;
+  }
+
+  AkaoBank bank;
+  bank.spuDest = kAutoBankSpuDest;
+  std::uint32_t cursor = bank.spuDest;
+  std::size_t loopedRows = 0;
+  std::size_t oneShotRows = 0;
+  std::size_t loopStartChosen = 0;
+  std::size_t loopStartRecorded = 0;
+  std::size_t exactSolved = 0;
+  std::size_t fallbackSolved = 0;
+  std::size_t excludedShort = 0;
+  std::size_t excludedUnusable = 0;
+
+  for (const snes::SnesBrrSample& record : extracted.samples) {
+    if (record.offset + record.lengthBytes > image.size()) {
+      ++excludedUnusable;
+      continue;
+    }
+    const std::span<const std::uint8_t> brr(image.data() + record.offset, record.lengthBytes);
+    const BrrStream decoded = decodeBrr(brr);
+    if (decoded.pcm.size() < kAutoMinPcmSamples) {
+      ++excludedShort;
+      continue;
+    }
+    const std::span<const std::int16_t> source(decoded.pcm);
+    const bool isLooped = record.hasLoop != 0 && decoded.looped;
+
+    // WHERE THE LOOP BEGINS. Recorded when the snapshot's directory said so; otherwise chosen, once, and
+    // counted so the report can state how many rows are a decision rather than a reading.
+    std::size_t sourceLoop = source.size();
+    if (isLooped) {
+      if (record.loopIsRecorded != 0 && record.loopOffset < record.lengthBytes) {
+        sourceLoop = (static_cast<std::size_t>(record.loopOffset) / 16u) * 16u;
+        ++loopStartRecorded;
+      } else {
+        sourceLoop = chooseUnrecordedLoopStart(source);
+        ++loopStartChosen;
+      }
+      if (sourceLoop >= source.size()) {
+        sourceLoop = chooseUnrecordedLoopStart(source);
+        if (sourceLoop >= source.size()) sourceLoop = 0;
+      }
+    }
+
+    // ---- THE ENCODE. THE SAME TWO ROUTES THE PER-GAME BUILDERS USE, in the same order ------------------
+    //
+    // Loop solved exactly (both ends on the 28-sample grid, the rate as the dependent variable) when the
+    // geometry allows it; otherwise the older snapped-and-corrected route, which is a fallback rather than a
+    // preference: it trades a phase snap for up to a few tens of cents of pitch correction. A one-shot is
+    // encoded at the cartridge's own rate and the rate offset goes into `unityKey`/`fineTuneCents`, which is
+    // FF6's and FF5's measured rule and needs no resampling at all.
+    std::size_t startSample = sourceLoop;
+    std::vector<std::int16_t> extended;
+    const std::int16_t* encodeData = source.data();
+    std::size_t encodeCount = source.size();
+    double storedRate = kAutoCartridgeRate;
+    std::size_t loopBlock = 0;
+    int loopPitchCorrectionCents = 0;
+    bool planned = false;
+    ExactLoopPlan usedPlan;
+    if (isLooped && sourceLoop < source.size()) {
+      const std::size_t body = source.size() - sourceLoop;
+      // THE PERIOD IS MEASURED, so the solver's splice menu is whole periods of the material rather than only
+      // copy boundaries (see `planExactLoop`: on a long body the copy-only menu needs an 8x extension).
+      const std::size_t period = measureLoopPeriodSource(source.subspan(sourceLoop));
+      const ExactLoopPlan plan = planExactLoop(source.size(), sourceLoop,
+                                               static_cast<double>(period), kAutoCartridgeRate,
+                                               kAutoLoopRateMin, kAutoLoopRateMax, kAutoLoopMaxCopies);
+      if (plan.solved) {
+        planned = true;
+        usedPlan = plan;
+        ++exactSolved;
+        storedRate = plan.rate;
+        // THE WHOLE SOURCE, then `copies` whole bodies appended. `startSource` indexes THIS array, so it must
+        // be built exactly as the plan assumed (docs/49 section 16.2 records the subagent that resampled from
+        // the start onward instead and lost the flute's attack).
+        extended.reserve(source.size() + plan.copies * body);
+        extended.assign(source.begin(), source.end());
+        for (std::size_t copy = 0; copy < plan.copies; ++copy) {
+          extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
+                          source.end());
+        }
+        startSample = plan.startSource;
+        encodeData = extended.data();
+        encodeCount = extended.size();
+        if (plan.startOutput % kPsxSamplesPerBlock != 0 || plan.outputSamples % kPsxSamplesPerBlock != 0) {
+          if (detail != nullptr) {
+            *detail = "auto bank: a solved loop does not land on the 28-sample grid (an internal contradiction), "
+                      "so no bank was built rather than one with a click";
+          }
+          return nullptr;
+        }
+      }
+    }
+
+    std::vector<std::int16_t> resampled;
+    if (isLooped && planned) {
+      const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
+      resampled = resamplePcm(encodeSource, kAutoCartridgeRate, storedRate,
+                              static_cast<std::int64_t>(startSample), true);
+      // THE PLAN'S GUARANTEE, CHECKED RATHER THAN ASSUMED (the same acceptance criteria as the per-game
+      // builders): the resampler's rounding and the encoder's blocking are the two places exactness is lost.
+      //
+      // THE ONE EXCEPTION IS THE RESAMPLER'S OWN `ceil`, and it is handled rather than refused: `resamplePcm`
+      // computes `ceil(length * toRate/fromRate)` in FLOATING POINT, so a length the plan establishes is an
+      // exact whole number can come out one sample over and be padded to a whole extra block. Left alone that
+      // block would LENGTHEN the loop by 28 samples past the grid the rate was solved for -- the exactness the
+      // plan exists for, lost to a rounding mode. So an overhang of at most one block is trimmed back to the
+      // plan's length (the trimmed samples are the loop's own continuation, computed, not silence), and any
+      // other mismatch still refuses the bank.
+      if (resampled.size() < usedPlan.outputSamples ||
+          resampled.size() - usedPlan.outputSamples > chip::spu::kSamplesPerBlock) {
+        if (detail != nullptr) {
+          *detail = "auto bank: a solved loop's encoded length does not match the plan (" +
+                    std::to_string(resampled.size()) + " vs " + std::to_string(usedPlan.outputSamples) +
+                    "), so no bank was built rather than one whose loop is not the one solved for";
+        }
+        return nullptr;
+      }
+      resampled.resize(usedPlan.outputSamples);
+      loopBlock = usedPlan.startOutput / chip::spu::kSamplesPerBlock;
+    } else if (isLooped) {
+      // ---- THE FALLBACK: RESAMPLE TO 44100 AND SNAP THE LOOP TO A BLOCK, PAYING IN CENTS --------------
+      //
+      // This is the pipeline the per-game builders used before the exact solve, kept because refusing the
+      // whole bank over one awkward loop would cost the user every sample in the game. The measured price is
+      // reported: `loopPitchCorrectionCents` is the length error the snap introduced, cancelled on the
+      // articulation the way the FF4 builder does it (`row.loopPitchCorrectionCents`'s comment).
+      const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
+      storedRate = kAutoSourceRate;
+      resampled = resamplePcm(encodeSource, kAutoCartridgeRate, storedRate,
+                              static_cast<std::int64_t>(sourceLoop), true);
+      if (resampled.empty()) {
+        ++excludedUnusable;
+        continue;
+      }
+      const double ratio = storedRate / kAutoCartridgeRate;
+      const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
+      const std::size_t outLoop = static_cast<std::size_t>(std::llround(
+          static_cast<double>(sourceLoop) * ratio));
+      loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
+      if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
+      const std::size_t ideal = static_cast<std::size_t>(std::llround(
+          static_cast<double>(encodeCount - sourceLoop) * ratio));
+      const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
+      if (ideal > 0 && actual > 0) {
+        loopPitchCorrectionCents =
+            -static_cast<int>(std::llround(1200.0 * std::log2(
+                static_cast<double>(ideal) / static_cast<double>(actual))));
+      }
+      ++fallbackSolved;
+    } else {
+      resampled.assign(source.begin(), source.end());
+      resampled.resize(
+          ((resampled.size() + chip::spu::kSamplesPerBlock - 1) / chip::spu::kSamplesPerBlock) *
+              chip::spu::kSamplesPerBlock,
+          0);
+      storedRate = kAutoCartridgeRate;
+    }
+    if (resampled.empty()) {
+      ++excludedUnusable;
+      continue;
+    }
+
+    const AdpcmStream encoded = encodeSpuAdpcm(
+        resampled, isLooped ? static_cast<std::int64_t>(loopBlock * chip::spu::kSamplesPerBlock) : -1);
+    if (encoded.blocks.empty()) {
+      ++excludedUnusable;
+      continue;
+    }
+    if (isLooped && encoded.loopBlock != loopBlock) {
+      if (detail != nullptr) {
+        *detail = "auto bank: the encoder moved a loop start off the block the plan put it on, so no bank was "
+                  "built rather than one whose loop address and data disagree";
+      }
+      return nullptr;
+    }
+
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
+    // THE AKAO FAMILY'S NEUTRAL ENVELOPE. FF4's note-on pair is ADSR1 $FF / ADSR2 $E0 and FF6's cartridge carries
+    // the same pair as its per-program default (ROM 0x05203A) -- so this is the family's default, not one game's
+    // leak. Per-program envelopes are runtime state (docs/49 section 14.5at), unreadable here by construction.
+    const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+    art.adsrFields = neutral;
+    art.adsr = adsrFromFields(neutral.data());
+    // THE DEFAULT UNITY KEY, WITH THE STORED RATE'S OFFSET FOLDED IN (the law is in loop_alignment.h: the pitch
+    // register's 0x1000 means "at the recorded rate" only for a sample stored at 44100). 72 = middle C, the
+    // assumption that a sample recorded at "natural pitch" is a C -- which the mapping modal's transpose column
+    // can correct, unlike a wrong sample.
+    const RateTuningShift shift = rateTuningShift(storedRate);
+    art.unityKey = 72 - shift.semitones;
+    art.fineTuneCents = shift.cents + loopPitchCorrectionCents;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
+    if (isLooped) {
+      ++loopedRows;
+    } else {
+      ++oneShotRows;
+    }
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back(sampleName(bank.articulations.size() - 1));
+    bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(encoded.blocks.size());
+  }
+
+  if (bank.articulations.empty() || bank.samples.empty()) {
+    if (detail != nullptr) {
+      *detail = "auto bank: every sample the image yielded was unusable (" +
+                std::to_string(excludedShort) + " shorter than two BRR blocks, " +
+                std::to_string(excludedUnusable) + " out of range)";
+    }
+    return nullptr;
+  }
+
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  // THE LIBRARY IS THE LIST. There is no program map (see the header): the program numbers a foreign game's
+  // sequence carries are SRCNs whose meaning is built at run time, so a map here would be a guess presented as
+  // the game's. `programMapIsPerSong` is what makes the instrument list show the bank's own rows instead of a
+  // map walk -- the user's "the instrument bank itself only shows what song is loaded".
+  bank.programMap.clear();
+  bank.programMapIsPerSong = true;
+  // ONE-SHOTS AND LOOPS AT THE SAME UNITY KEY is not a tuning choice: the key is a default and the rate offset
+  // is folded in, so the count of DISTINCT keys is 1 by construction and the report says so rather than leaving a
+  // reader to infer the instruments are untuned.
+
+  if (detail != nullptr) {
+    char line[768];
+    std::snprintf(line, sizeof line,
+                  "auto bank: %zu articulation(s) (%zu looped, %zu one-shot) from %zu packed BRR record(s) "
+                  "found in %s [0x%X..0x%X], %u bytes of SPU-ADPCM; NO instrument manifest for this image, so "
+                  "each sample became one instrument named 'Sample NN' and there is NO program->sample map "
+                  "(the game's loader builds it at run time) -- the mapping modal lists the song's programs "
+                  "with the sample each audition plays, and the FF7 catalogue beside them for manual "
+                  "assignment; loop starts: %zu read from the image, %zu CHOSEN by seam search because the "
+                  "record does not store them; loops: %zu solved exactly onto the 28-sample grid, %zu snapped "
+                  "with a cents correction; envelope is the AKAO family default $FF/$E0 and tune is unity key "
+                  "72 (per-sample words are runtime state); %zu record(s) too short, %zu unusable",
+                  bank.articulations.size(), loopedRows, oneShotRows, extracted.samples.size(), route.c_str(),
+                  extracted.firstOffset, extracted.lastEnd, bank.sampleSize, loopStartRecorded,
+                  loopStartChosen, exactSolved, fallbackSolved, excludedShort, excludedUnusable);
+    *detail = line;
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+}  // namespace akseq::play

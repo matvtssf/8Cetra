@@ -389,6 +389,25 @@ add_test(NAME snes_import_driver COMMAND snes_import_driver)
 set_tests_properties(snes_import_driver PROPERTIES SKIP_RETURN_CODE 3
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# THE SAMPLE BANK OF A GAME THIS BUILD HAS NO LIBRARY FOR. The user's report: "non-FF music does load ... but
+# the samples don't import". The fix is a STRUCTURAL extractor (packed u16-length BRR records) plus a bank built
+# one-instrument-per-sample, so the gate is mostly fixture-free: it writes a synthetic cartridge and a synthetic
+# .spc whose contents it knows, then calibrates the same scan against FF4 (22 instruments), FF6 (63 per-song
+# records, docs/49 section 2.1) and Chrono Trigger (62 records, the non-FF fixture). Needs the chip layer for
+# the bank builder, so it is registered only when that is built.
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(snes_auto_bank snes_auto_bank.cpp)
+  target_link_libraries(snes_auto_bank PRIVATE akseq_core)
+  target_compile_options(snes_auto_bank PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(snes_auto_bank PRIVATE
+      "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+      "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+      "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+  add_test(NAME snes_auto_bank COMMAND snes_auto_bank)
+  set_tests_properties(snes_auto_bank PROPERTIES SKIP_RETURN_CODE 3
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
 # is the measurement the choir's octave question needs and that audio cannot give: a chain of known
 # length ending in END+Mute, and the frame count until the voice stops. Fixture-free.

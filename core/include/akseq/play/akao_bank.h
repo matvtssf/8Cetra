@@ -504,6 +504,34 @@ struct Ff4Bank {
     std::string_view driverId, std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     const char* songTitle = nullptr, std::string* detail = nullptr);
 
+// ---- THE BANK FOR A GAME THIS BUILD HAS NO LIBRARY FOR --------------------------------------------
+//
+// THE USER'S REQUEST, verbatim: *"if a game is imported but there's no instrument.json for it, that it should
+// just replace the sample and the instrument libraries with its own samples and make instruments from it
+// automatically"*, and on the limits: *"we just won't be able to auto-detect instruments because unknown games
+// won't have instrument.jsons. In those instances, just list the samples like they are in the
+// samples/instruments and keep the destination samples listed so users can manually assign if they wish"*.
+//
+// The three per-game builders above all REFUSE an image they were not built for -- which is right, and is why
+// a foreign V4 image (Chrono Trigger is the fixture) imported its songs and played none of its samples. This
+// builder has no per-game knowledge at all: it finds the image's packed BRR sample records by structure
+// (`codec::snes::extractSnesBrrBankFromRom`, or the DSP directory for a `.spc`), transcodes each to SPU-ADPCM,
+// and makes ONE INSTRUMENT PER SAMPLE named `Sample NN`. Those are the rows the instrument list and the sample
+// list show, because `InstrumentPanel::setBank` rebuilds its model from the loaded bank.
+//
+// WHAT IT DELIBERATELY DOES NOT DO: no program -> sample map, because the operand of `$DC ProgramChange` is an
+// SRCN whose meaning the game's loader assigns at run time (docs/49 section 14.5ao measured that this is not
+// stored in FF6's cartridge; a foreign game offers this build no snapshot), and no per-sample tuning or
+// envelope, which are the same runtime state. It says all of that in `detail` rather than presenting a guess
+// as data. The mapping modal is unchanged and still lists the song's programs against the FF7 catalogue, so a
+// user can assign by hand -- which is exactly what was asked for.
+//
+// `rom` is the cartridge when one is open; `spc` the snapshot when the import is a `.spc`. Neither is required
+// to be the other: a ROM import passes only `rom`, and the Open modal's `.spc` path passes only `spc`.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(
+    std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
+    std::string* detail = nullptr);
+
 // =============================================================================
 // PUTTING A DIFFERENT BANK INTO A PSF IMAGE
 // =============================================================================

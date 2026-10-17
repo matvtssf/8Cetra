@@ -47,6 +47,10 @@ set(AKSEQ_CORE_SOURCES
   # generated table on purpose -- see the header: the table is facts, the names are the user's.
   src/codec/snes/ff6_sample_names.cpp
   src/codec/snes/akao_snes_v5_bank.cpp
+  # THE SAMPLE BANK OF A GAME THIS BUILD HAS NO LIBRARY FOR. Found by the packed-record structure every
+  # AKAO-era cartridge shares, so a V4 image that is not FF6 (Chrono Trigger here) can still import its
+  # own samples instead of playing the FF7 bank. See `snes_brr_bank.h`.
+  src/codec/snes/snes_brr_bank.cpp
   src/codec/nes/nes_ff1.cpp
   src/codec/nes/nes_ff2.cpp
   src/codec/nes/nes_ff3.cpp
@@ -58,7 +62,8 @@ set(AKSEQ_CORE_SOURCES
 )
 
 if(NOT AKSEQ_NO_CHIP)
-  list(APPEND AKSEQ_CORE_SOURCES src/play/player.cpp src/play/akao_bank.cpp src/play/loop_alignment.cpp)
+  list(APPEND AKSEQ_CORE_SOURCES src/play/player.cpp src/play/akao_bank.cpp src/play/loop_alignment.cpp
+       src/play/snes_auto_bank.cpp)
 endif()
 
 add_library(akseq_core STATIC ${AKSEQ_CORE_SOURCES})

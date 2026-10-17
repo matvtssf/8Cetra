@@ -1,0 +1,277 @@
+// Akao Sequencer -- the sample-bank extractor for games this build has no library for.
+// See `snes_brr_bank.h` for the record structure, the calibration numbers and what is deliberately not
+// claimed (the loop START is not in a cartridge record).
+
+#include "akseq/codec/snes/snes_brr_bank.h"
+
+#include "akseq/codec/snes/akao_snes_v1.h"  // the .spc layout: ARAM and DSP register offsets
+
+#include <algorithm>
+#include <array>
+#include <map>
+
+namespace akseq::codec::snes {
+namespace {
+
+std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
+  return static_cast<std::uint16_t>(bytes[at] | (static_cast<std::uint16_t>(bytes[at + 1]) << 8));
+}
+
+// ONE CANDIDATE RECORD AT `at`, by the shape a packed sample record has: a u16 length that is a whole
+// number of 9-byte BRR blocks, and exactly the final block carrying the END flag. The shift field is NOT
+// filtered: every 4-bit shift is a legal hardware value, and MEASURED, requiring <= 12 rejected real
+// samples that use shift 13 (FF6 lost two, CT lost four -- the S-DSP treats 13..15 as 12).
+bool recordLengthAt(std::span<const std::uint8_t> image, std::size_t at, std::uint32_t* lengthOut) {
+  if (at + 2 > image.size()) return false;
+  const std::uint32_t length = readU16(image, at);
+  if (length < 18u || length % 9u != 0u) return false;
+  if (at + 2u + length > image.size()) return false;
+  const std::size_t payload = at + 2u;
+  const std::size_t blocks = length / 9u;
+  for (std::size_t b = 0; b < blocks; ++b) {
+    const bool end = (image[payload + b * 9u] & 1u) != 0u;
+    if (b + 1 == blocks) {
+      if (!end) return false;  // the stream must terminate where the length says
+    } else if (end) {
+      return false;  // an END before the last block is not one record, it is a coincidence
+    }
+  }
+  *lengthOut = length;
+  return true;
+}
+
+struct Region {
+  std::uint32_t start = 0;
+  std::uint32_t end = 0;
+  std::size_t runCount = 0;
+  std::size_t payloadBytes = 0;
+};
+
+// The chosen region's records, in image order and non-overlapping.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> recordsInRegion(
+    const std::map<std::uint32_t, std::uint32_t>& records, const Region& region) {
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+  std::uint32_t lastEnd = 0;
+  for (const auto& [offset, length] : records) {
+    if (offset < region.start) continue;
+    if (offset >= region.end) break;
+    // AN INNER MATCH IS NOT A SECOND SAMPLE. A valid-looking record can begin inside a longer one; the
+    // outer record is the sample the encoder wrote, so anything starting before its end is dropped.
+    if (offset < lastEnd) continue;
+    out.emplace_back(offset, length);
+    lastEnd = offset + 2u + length;
+  }
+  return out;
+}
+
+}  // namespace
+
+SnesBrrBank extractSnesBrrBankFromRom(std::span<const std::uint8_t> rom) {
+  SnesBrrBank out;
+  out.source = "rom-records";
+  if (rom.size() < 0x100000u) return out;
+
+  // EVERY CANDIDATE RECORD, once. The map is ordered, which is what the chains and the region walk below
+  // both rely on.
+  std::map<std::uint32_t, std::uint32_t> records;
+  for (std::size_t at = 0; at + 2u < rom.size(); ++at) {
+    std::uint32_t length = 0;
+    if (recordLengthAt(rom, at, &length)) {
+      records[static_cast<std::uint32_t>(at)] = length;
+    }
+  }
+  if (records.empty()) return out;
+
+  // THE RECORDS A RECORD ENDS INTO. A chain start is an offset that no other record ends at, so the walk
+  // below visits each maximal run exactly once however many records it holds.
+  std::vector<std::uint32_t> endsInto;
+  endsInto.reserve(records.size());
+  for (const auto& [offset, length] : records) endsInto.push_back(offset + 2u + length);
+  std::sort(endsInto.begin(), endsInto.end());
+
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;  // (start, end)
+  for (const auto& [offset, length] : records) {
+    if (std::binary_search(endsInto.begin(), endsInto.end(), offset)) continue;
+    std::size_t count = 0;
+    std::uint32_t cursor = offset;
+    while (true) {
+      const auto it = records.find(cursor);
+      if (it == records.end()) break;
+      ++count;
+      cursor = it->first + 2u + it->second;
+      if (count > 4096u) break;  // a bound, so a pathological image cannot spin here
+    }
+    if (count >= kMinRunRecords) runs.emplace_back(offset, cursor);
+  }
+  if (runs.empty()) return out;
+
+  // RUNS NEAR EACH OTHER ARE ONE REGION. The gap allowance is needed because the packed bank is not one
+  // unbroken run -- FF6's has data between groups and CT's four shift-13 records interrupt it -- and
+  // without it a third of both banks was lost.
+  std::sort(runs.begin(), runs.end());
+  std::vector<Region> regions;
+  for (const auto& run : runs) {
+    if (!regions.empty() && run.first <= regions.back().end + kRegionGapBytes) {
+      regions.back().end = std::max(regions.back().end, run.second);
+      ++regions.back().runCount;
+      continue;
+    }
+    Region region;
+    region.start = run.first;
+    region.end = run.second;
+    region.runCount = 1;
+    regions.push_back(region);
+  }
+
+  // THE LARGEST REGION BY PAYLOAD BYTES IS THE INSTRUMENT BANK. An image can hold more than one packed
+  // audio block; the largest is the game's sample bank, and using only it keeps a small coincidental run
+  // elsewhere from adding noise instruments.
+  std::size_t chosen = regions.size();
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    const auto inside = recordsInRegion(records, regions[i]);
+    std::size_t bytes = 0;
+    for (const auto& [offset, length] : inside) bytes += length;
+    regions[i].payloadBytes = bytes;
+    if (chosen == regions.size() || bytes > regions[chosen].payloadBytes) chosen = i;
+  }
+  if (chosen == regions.size()) return out;
+  const Region& region = regions[chosen];
+  const auto inside = recordsInRegion(records, region);
+  if (inside.size() < kMinSamples) return out;
+
+  out.samples.reserve(inside.size());
+  for (const auto& [offset, length] : inside) {
+    SnesBrrSample sample;
+    sample.offset = offset + 2u;
+    sample.lengthBytes = length;
+    const std::uint8_t lastHeader = rom[sample.offset + length - 9u];
+    sample.hasLoop = static_cast<std::uint8_t>((lastHeader & 2u) != 0u ? 1u : 0u);
+    // NO LOOP OFFSET. A cartridge record stores the bytes and their end; the loop ADDRESS is the game's
+    // DSP directory, built at run time. The builder chooses a start and says so.
+    sample.loopOffset = 0;
+    sample.loopIsRecorded = 0;
+    out.samples.push_back(sample);
+  }
+  out.firstOffset = region.start;
+  out.lastEnd = region.end;
+  out.runCount = region.runCount;
+  return out;
+}
+
+SnesBrrBank extractSnesBrrBankFromSpc(std::span<const std::uint8_t> spc) {
+  SnesBrrBank out;
+  out.source = "spc-directory";
+  if (spc.size() < kSpcMinSize) return out;
+  const std::span<const std::uint8_t> aram = spc.subspan(kSpcAramOffset, kSpcAramSize);
+  const std::span<const std::uint8_t> dsp = spc.subspan(kSpcDspOffset, kSpcDspSize);
+
+  // THE HARDWARE'S OWN DIRECTORY. Register $5D is the S-DSP's DIR: the page the directory sits in, each
+  // entry a (start, loop) pair of ARAM addresses.
+  const std::uint32_t dirBase = static_cast<std::uint32_t>(dsp[0x5Du]) << 8;
+  if (dirBase + 0x400u > kSpcAramSize) return out;
+
+  // THE ECHO BUFFER IS NOT SAMPLE DATA. Register $6D (ESA) names the page the echo delay ring lives in; its
+  // bytes are the previous moment's echo, and a directory slot the game never wrote can point into it and
+  // walk to a plausible-looking END inside it. MEASURED on FF5's snapshots: 210 of 256 slots "walked"
+  // successfully with no filter, and the entries beyond the 42 the driver uses all landed in the echo ring,
+  // producing 37 instruments where the song loads 18. The register is the authority on what that region is.
+  const std::uint32_t echoBase = static_cast<std::uint32_t>(dsp[0x6Du]) << 8;
+
+  // A PACKED SAMPLE CHAIN is this route's anchor, for the same reason a run is the cartridge route's: the
+  // game's loader copies samples back to back, so one sample's END is the next sample's START. A lone
+  // length-looking entry proves nothing, and the directory page is not zeroed past the slots a game uses.
+  // MEASURED against the snapshots: the longest chain reproduces the loaded set (18 samples for "101 Ahead on
+  // our Way", 10 for "218 The Silent Beyond") where an unfiltered walk produced junk instruments.
+  constexpr std::uint32_t kChainGapBytes = 64u;
+
+  struct Walked {
+    std::uint32_t start = 0;
+    std::uint32_t length = 0;
+    std::uint32_t loop = 0;
+    std::uint8_t endHeader = 0;
+  };
+  std::vector<Walked> walked;
+  for (std::uint32_t entry = 0; entry < 256u; ++entry) {
+    const std::uint32_t start = readU16(aram, dirBase + entry * 4u);
+    const std::uint32_t loop = readU16(aram, dirBase + entry * 4u + 2u);
+    if (start == 0u || start == 0xFFFFu) continue;  // an unset entry, in either of the two spellings seen
+    std::uint32_t cursor = start;
+    std::uint32_t blocks = 0;
+    std::uint8_t lastHeader = 0;
+    bool ended = false;
+    while (cursor + 9u <= kSpcAramSize) {
+      const std::uint8_t header = aram[cursor];
+      cursor += 9u;
+      ++blocks;
+      lastHeader = header;
+      if ((header & 1u) != 0u) {
+        ended = true;
+        break;
+      }
+      if (blocks > 0x2000u) break;  // ~64 KiB of blocks: a run that long is not a sample
+    }
+    if (!ended || blocks == 0u) continue;
+    const std::uint32_t length = blocks * 9u;
+    if (echoBase >= 0x0200u && start + length > echoBase && echoBase < kSpcAramSize) continue;
+    Walked w;
+    w.start = start;
+    w.length = length;
+    w.loop = loop;
+    w.endHeader = lastHeader;
+    walked.push_back(w);
+  }
+  if (walked.empty()) return out;
+
+  // ONE ENTRY PER DISTINCT START, in address order. The directory can name the same start more than once.
+  std::sort(walked.begin(), walked.end(),
+            [](const Walked& a, const Walked& b) { return a.start < b.start; });
+  walked.erase(std::unique(walked.begin(), walked.end(),
+                           [](const Walked& a, const Walked& b) { return a.start == b.start; }),
+               walked.end());
+
+  // THE LONGEST PACKED CHAIN, with entries that fall INSIDE an accepted sample skipped rather than treated as
+  // a break. Both allowances are measured: FF5's directory lists some slots that begin inside another
+  // sample's bytes (a second loop view of the same loaded sample), and a walk that simply took "the next
+  // sorted entry" stopped at the first such alias and lost two thirds of the bank.
+  std::vector<std::size_t> bestChain;
+  for (std::size_t i = 0; i < walked.size(); ++i) {
+    std::vector<std::size_t> chain{i};
+    std::uint32_t end = walked[i].start + walked[i].length;
+    for (std::size_t j = i + 1; j < walked.size(); ++j) {
+      if (walked[j].start < end) continue;  // inside the current sample: not a next sample
+      if (walked[j].start - end > kChainGapBytes) break;
+      chain.push_back(j);
+      end = walked[j].start + walked[j].length;
+    }
+    if (chain.size() > bestChain.size()) bestChain = std::move(chain);
+  }
+  if (bestChain.size() < kMinRunRecords) return out;
+
+  for (const std::size_t index : bestChain) {
+    const Walked& w = walked[index];
+    SnesBrrSample sample;
+    sample.offset = kSpcAramOffset + w.start;
+    sample.lengthBytes = w.length;
+    // THE DIRECTORY'S CONVENTION, which is the same one docs/49 recorded for FF6: a loop INSIDE the stream
+    // is a loop, `loop == start` means no loop, and `loop >= end` means parked at the end (also no loop).
+    // The END block's loop flag has to agree: the hardware repeats only when bit 1 is set on it.
+    const bool brrLoops = (w.endHeader & 2u) != 0u;
+    const std::uint32_t end = w.start + w.length;
+    if (brrLoops && w.loop > w.start && w.loop < end) {
+      sample.hasLoop = 1;
+      sample.loopOffset = w.loop - w.start;
+      sample.loopIsRecorded = 1;
+    }
+    out.samples.push_back(sample);
+  }
+  if (out.samples.size() < kMinSamples) {
+    out.samples.clear();
+    return out;
+  }
+  out.firstOffset = out.samples.front().offset;
+  out.lastEnd = out.samples.back().offset + out.samples.back().lengthBytes;
+  out.runCount = 1;  // the packed chain is the one run this route is built on
+  return out;
+}
+
+}  // namespace akseq::codec::snes

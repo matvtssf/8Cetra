@@ -6274,6 +6274,64 @@ std::shared_ptr<const akseq::play::AkaoBank> lockedFf7ProjectBank(
 
 }  // namespace
 
+namespace {
+
+// =============================================================================
+// THE BANK FOR A GAME THIS BUILD HAS NO PER-GAME LIBRARY FOR
+// =============================================================================
+//
+// THE USER'S REQUEST, verbatim: *"if a game is imported but there's no instrument.json for it, that it should
+// just replace the sample and the instrument libraries with its own samples and make instruments from it
+// automatically"*, with the limit accepted in the same breath: *"we just won't be able to auto-detect
+// instruments because unknown games won't have instrument.jsons. In those instances, just list the samples
+// like they are in the samples/instruments and keep the destination samples listed so users can manually
+// assign if they wish"*.
+//
+// The per-game builders all REFUSE an image they were not built for, and that refusal is right -- it is why
+// the V4 gate removal (commit 053fd24) let Chrono Trigger list and decode its songs and then played every one
+// of them through the FF7 bank, labelled "Sine Wave Mid". This one function is the fallback for that case:
+//
+//   * ask the per-game builder first, so FF4/FF5/FF6 keep their own names, tuning, envelopes and per-song
+//     program maps -- the researched artefacts, unchanged;
+//   * when it refuses, build the bank from the image's OWN packed BRR records
+//     (`play::buildSnesAutoBankForImport`), one instrument per sample named `Sample NN`;
+//   * `autoBuilt` says which happened, because three decisions depend on it: the mapping modal's source
+//     column (the auto bank's rows), the default bank choice on a scripted import (a foreign image has no
+//     FF7 mapping that could be right, so its own samples are used), and the FF5 name join (FF5's names must
+//     never be laid over a foreign game's samples).
+struct SnesBankChoice {
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  bool autoBuilt = false;
+  std::string detail;
+};
+
+[[nodiscard]] SnesBankChoice snesBankForImport(std::string_view driverId,
+                                               std::span<const std::uint8_t> rom,
+                                               std::span<const std::uint8_t> spc,
+                                               const char* songTitle) {
+  SnesBankChoice choice;
+  choice.bank = akseq::play::akaoSnesBankForImport(driverId, rom, spc, songTitle, &choice.detail);
+  if (choice.bank != nullptr && !choice.bank->empty()) return choice;
+  std::string autoDetail;
+  auto autoBank = akseq::play::buildSnesAutoBankForImport(rom, spc, &autoDetail);
+  if (autoBank != nullptr && !autoBank->empty()) {
+    choice.bank = std::move(autoBank);
+    choice.autoBuilt = true;
+    // THE AUTO LINE REPLACES THE PER-GAME REFUSAL RATHER THAN JOINING IT: the refusal is the reason this
+    // fallback ran, and the sentence a user needs is what they GOT. It says both facts ("no instrument
+    // manifest", "no program map") itself.
+    choice.detail = std::move(autoDetail);
+    return choice;
+  }
+  if (!autoDetail.empty()) {
+    if (!choice.detail.empty()) choice.detail += "; ";
+    choice.detail += autoDetail;
+  }
+  return choice;
+}
+
+}  // namespace
+
 QWidget* MainWindow::dialogForCheck(const QString& which) {
   // Photographing a dialog needs it CONSTRUCTED and SHOWN, not exec()d - a modal loop blocks the timer
   // that takes the picture. So each branch builds the real dialog with representative values and hands
@@ -6476,6 +6534,19 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       if (ff6Driver->mappingRows != nullptr) {
         ids = ff6Driver->mappingRows(romBytes_, idx);
       }
+      // THE TITLE COMES FROM THE LIST THE DRIVER BUILT, not from the generated table: the driver may be
+      // listing headers it DISCOVERED in an image the table does not describe, and indexing
+      // `kFf6RomSongs[idx]` there would title the preview with a different song's name. `snesSongs_` is
+      // that list, and `idx` is a position in it -- the same one the rows and the names above used.
+      std::string previewTitle;
+      if (idx >= 0 && static_cast<std::size_t>(idx) < snesSongs_.size()) {
+        previewTitle = snesSongs_[static_cast<std::size_t>(idx)].title;
+      }
+      // THE BANK, THROUGH THE SAME CALL THE IMPORT MAKES. For FF6's own image that is the per-song FF6 bank;
+      // for a different V4 image the per-game builder refuses and `snesBankForImport` builds one from the
+      // image's OWN packed records. WITHOUT THIS the photograph of a foreign game's modal showed an input
+      // column borrowing the FF7 bank -- a picture of the defect, presented as evidence of the feature.
+      SnesBankChoice shotChoice = snesBankForImport("ff6", romBytes_, {}, previewTitle.c_str());
       // THE NAMES COME FROM THE DRIVER, which owns the program -> library-row -> name join. Resolving
       // them here is what the FF5 sibling's comment records having cost five separate faults.
       if (ff6Driver->nameForRow != nullptr) {
@@ -6484,17 +6555,15 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
           if (!n.empty()) names[id] = n;
         }
       }
-      akseq::ui::ImportPreviewBanks preview;
-      std::string previewTitle;
-      // THE TITLE COMES FROM THE LIST THE DRIVER BUILT, not from the generated table: the driver may be
-      // listing headers it DISCOVERED in an image the table does not describe, and indexing
-      // `kFf6RomSongs[idx]` there would title the preview with a different song's name. `snesSongs_` is
-      // that list, and `idx` is a position in it -- the same one the rows and the names above used.
-      if (idx >= 0 && static_cast<std::size_t>(idx) < snesSongs_.size()) {
-        previewTitle = snesSongs_[static_cast<std::size_t>(idx)].title;
+      if (names.empty() && shotChoice.bank != nullptr) {
+        for (const int id : ids) {
+          const std::string name =
+              shotChoice.bank->nameForArticulation(shotChoice.bank->articulationForProgram(id));
+          if (!name.empty()) names[id] = name;
+        }
       }
-      preview.sourceBank = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {},
-                                                             previewTitle.c_str(), nullptr);
+      akseq::ui::ImportPreviewBanks preview;
+      preview.sourceBank = shotChoice.bank;
       preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF6 ROM map shot");
       preview.image = flattened_;
       InstrumentMappingDialog* dlg =
@@ -7423,6 +7492,40 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     }
   }
 
+  // ---- THE BANK, BUILT ONCE, BEFORE THE MODAL AND USED FOR THE LOAD ----------------------------------
+  //
+  // THREE THINGS NEED THE SAME BANK and they used to be three separate calls: the modal's INPUT audition
+  // column, the row NAMES and the bank the import actually plays. Building it once is not tidiness -- two
+  // builders are two chances to disagree about which recording a row is, and this file already records that
+  // defect from the FF4 path.
+  //
+  // THE FALLBACK IS THE FEATURE THE USER ASKED FOR: when the per-game builder refuses (an `.spc` from a game
+  // this build has no library for), `snesBankForImport` builds one from the snapshot's OWN DSP sample
+  // directory -- loop points and lengths recorded, not guessed -- so the modal lists the game's samples and
+  // the import plays them. FF5's own snapshots never take that route: their per-game bank succeeds.
+  const std::string bankSongTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
+  SnesBankChoice bankChoice = snesBankForImport(driverId_, romBytes_, bytes, bankSongTitle.c_str());
+  if (!bankChoice.autoBuilt) {
+    // FF5'S NAMES ARE FF5'S. They are joined by `ff5BankWithNames` only for a per-game FF5 bank; laying them
+    // over a foreign game's `Sample NN` rows would put FF5's vocabulary on another game's samples.
+    bankChoice.bank = ff5BankWithNames(bankChoice.bank);
+  }
+  // A FOREIGN GAME PLAYS ITS OWN SAMPLES BY DEFAULT. There is no curated FF7 mapping for it, so "Arrange to
+  // Driver" would leave the FF7 bank playing with the converter's raw operand -- the state the user reported
+  // as "the samples don't import". The modal's own buttons still override this when it opens.
+  if (bankChoice.autoBuilt && bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+    replaceSnesBank_ = true;
+    // THE ROWS NAME THE SAMPLE THEIR AUDITION PLAYS, which is the user's "just list the samples like they are
+    // in the samples/instruments": `Sample 07` beside program 121 rather than an invented instrument name.
+    if (ff5Names.empty()) {
+      for (const int program : mappingSource.sourcePrograms) {
+        const std::string name =
+            bankChoice.bank->nameForArticulation(bankChoice.bank->articulationForProgram(program));
+        if (!name.empty()) ff5Names[program] = name;
+      }
+    }
+  }
+
   // A NON-INTERACTIVE OPEN MUST NOT RAISE THE MODAL. `snesAutoMap_` is set by `openSnesSongForCheck`,
   // which is what `--snes-song` calls with `autoMap = true` -- "stop asking, use your best guess". The FF4
   // path honours it; this one did not, so a scripted FF5 import opened a BLOCKING dialog and the run
@@ -7449,13 +7552,12 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF5 import step");
     preview.image = flattened_;
     {
-      std::string previewBankDetail;
-      const std::string previewTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
-      preview.sourceBank = akseq::play::akaoSnesBankForImport("ff5", romBytes_, bytes,
-                                                             previewTitle.c_str(), &previewBankDetail);
-      preview.sourceBank = ff5BankWithNames(preview.sourceBank);
+      // THE BANK BUILT ABOVE, not a second build: the source column must audition the same bank the import
+      // will play. Null here means the source column borrows the target, which the dialog states; the detail
+      // says why either way.
+      preview.sourceBank = bankChoice.bank;
       if (preview.sourceBank == nullptr && qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
-        std::fprintf(stderr, "names: FF5 preview source bank NOT built: %s\n", previewBankDetail.c_str());
+        std::fprintf(stderr, "names: FF5 preview source bank NOT built: %s\n", bankChoice.detail.c_str());
       }
     }
     InstrumentMappingDialog mapDlg(theme_, ids, ff5Names, {}, instrumentModel_, this, {}, preview);
@@ -7517,18 +7619,13 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   std::string bankLabel;
   if (replaceSnesBank_) {
-    const std::string bankSongTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
-    // ONE CALL, NOT A BRANCH ON THE GAME. `driverId_` is what this import already resolved from the image,
-    // so the bank follows the same identity the rest of the pane reports -- and a driver with no builder is
+    // ONE CALL, NOT A BRANCH ON THE GAME. `driverId_` is what this import already resolved from the image, so
+    // the bank follows the same identity the rest of the pane reports -- and a driver with no builder is
     // refused by name rather than falling back to some other game's bank, which would play wrong samples and
-    // look exactly like success.
-    bankOverride = akseq::play::akaoSnesBankForImport(driverId_, romBytes_, bytes,
-                                                      bankSongTitle.c_str(), &snesBankDetail_);
-    // FF5'S OWN NAMES GO ON THE BANK BEFORE ANYTHING ELSE SEES IT, so the track rows, the instrument pane
-    // and the transport's label all describe the same instrument with the same word. Without this the bank's
-    // articulations are unnamed and every FF5 row falls through to the FF7 catalogue, whose program 0 is
-    // "Sine Wave Mid" -- the user's "all instruments are sine waves".
-    bankOverride = ff5BankWithNames(bankOverride);
+    // look exactly like success. THE BANK IS THE ONE BUILT BEFORE THE MODAL (named, and for an unknown game
+    // built from the snapshot's own directory), so the audition and the playback cannot be different banks.
+    bankOverride = bankChoice.bank;
+    snesBankDetail_ = bankChoice.detail;
     if (bankOverride == nullptr) {
       // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, no library row matching this
       // song's loaded slots, or no builder for this driver), and playback falls back to the FF7 bank rather
@@ -7616,7 +7713,11 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // label for the same reason, and its comment already gives it: a row named by one bank while another
   // sounds is the disagreement these labels exist to catch.
   if (bankOverride != nullptr && !bankOverride->empty()) {
-    bankLabel = std::string(driverId_ == "ff5" ? "FF5" : "FF4") + " sample bank (" +
+    // THE AUTO BANK NAMES ITSELF BY WHAT IT IS, not by the driver that happens to be registered. A foreign
+    // game's samples are NOT "FF5's sample bank": labelling them that way would be the same wrong-name defect
+    // this comment's paragraphs record, one layer further out.
+    bankLabel = (bankChoice.autoBuilt ? std::string("game sample bank (auto, ")
+                                      : std::string(driverId_ == "ff5" ? "FF5" : "FF4") + " sample bank (") +
                 std::to_string(bankOverride->articulationCount()) + " articulation" +
                 (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
   }
@@ -8258,6 +8359,28 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     if (importDriver->mappingRows != nullptr) {
       ids = importDriver->mappingRows(romBytes_, snesEntry.index);
     }
+    // ---- THE BANK FOR THIS IMAGE, BUILT ONCE ---------------------------------------------------------
+    //
+    // FOR FF6'S OWN CARTRIDGE this is `buildFf6BankForImport`, unchanged: the generated 71-row library, the
+    // per-song slot table and the user's names. FOR A DIFFERENT V4 IMAGE -- Chrono Trigger is the fixture, and
+    // the whole reason the V4 gate removal exists -- that builder refuses by name ("the song is not one of the
+    // 77 in the ROM table"), because FF6's per-song map cannot describe another game. The fallback builds a
+    // bank from the image's OWN packed BRR records: one instrument per sample, named `Sample NN`, with no
+    // program map (see `buildSnesAutoBankForImport` for why that map is unknowable). That is the user's
+    // "replace the sample and the instrument libraries with its own samples and make instruments from it
+    // automatically".
+    //
+    // BUILT BEFORE THE MODAL AND USED FOR THE LOAD, so the row the user auditions and the row the import plays
+    // are the same recording. Two builds would be two chances to disagree, which this file has already been
+    // burned by on the FF4 path.
+    SnesBankChoice bankChoice = snesBankForImport("ff6", romBytes_, {}, snesEntry.title.c_str());
+    const bool autoBank = bankChoice.autoBuilt && bankChoice.bank != nullptr && !bankChoice.bank->empty();
+    if (autoBank) {
+      // A FOREIGN IMAGE PLAYS ITS OWN SAMPLES BY DEFAULT. There is no curated FF7 mapping for it, so leaving
+      // the FF7 bank in place is the reported "the samples don't import". The modal still overrides this.
+      replaceSnesBank_ = true;
+    }
+
     // NAMES, ASKED OF THE DRIVER. This used to be three empty maps, on the reasoning that *"`nameForRow`
     // returns nothing until the user has named the library"* -- which was true when it was written and
     // stopped being true when the user finished naming all 71. It then cost the reported defect: the modal
@@ -8269,6 +8392,11 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // The driver owns this join: program -> library row -> name, across two numbering schemes (the
     // manifest's 1-based `index` and the generated table's 0-based position). That is the same seam FF5
     // uses, and the comment on `ff6NameForRow` records why the crossing lives there rather than here.
+    //
+    // FOR AN UNKNOWN V4 IMAGE THE DRIVER HAS NO NAMES AND MUST NOT INVENT ANY -- which is the user's
+    // "just list the samples like they are in the samples/instruments". The AUTO BANK does have a name for
+    // every row: `Sample NN`, the sample the row's audition actually plays. Those are what go in the left
+    // column, and the FF7 catalogue on the right is unchanged for manual assignment.
     std::map<int, std::string> ff6Names;
     std::map<int, int> ff6Gm;
     std::map<int, akseq::config::InstrumentKind> ff6Kinds;
@@ -8276,6 +8404,13 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       for (const int id : ids) {
         const std::string n = importDriver->nameForRow(romBytes_, snesEntry.index, id);
         if (!n.empty()) ff6Names[id] = n;
+      }
+    }
+    if (autoBank && ff6Names.empty()) {
+      for (const int id : ids) {
+        const std::string name =
+            bankChoice.bank->nameForArticulation(bankChoice.bank->articulationForProgram(id));
+        if (!name.empty()) ff6Names[id] = name;
       }
     }
 
@@ -8291,12 +8426,12 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         // would have auditioned the synthetic preview while claiming to demonstrate FF6's samples, which
         // is precisely the FF4 defect this block's counterpart records.
         akseq::ui::ImportPreviewBanks preview;
-        preview.sourceBank = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {},
-                                                               snesEntry.title.c_str(), nullptr);
-        // A SOURCE BANK THAT COULD NOT BE BUILT IS SAID, NOT SILENTLY SUBSTITUTED. Nothing else here can
-        // report it -- the modal has no field for it -- and an input column that auditions a synthetic
-        // preview while claiming to demonstrate the cartridge's samples is the FF4 defect this block's
-        // counterpart records, so the fact goes into the bank detail the import already prints.
+        // THE BANK BUILT ABOVE. For FF6's own image that is the per-song FF6 bank; for a foreign V4 image it
+        // is the auto bank, so the input column auditions the cartridge's OWN samples -- which is the whole
+        // point of the request. A null here still means the source column borrows the target, and the fact is
+        // reported rather than dressed up.
+        preview.sourceBank = bankChoice.bank;
+        snesBankDetail_ = bankChoice.detail;
         if (preview.sourceBank == nullptr) {
           snesBankDetail_ = "FF6 bank: the source side of the mapping preview could not be built for '" +
                             snesEntry.title + "', so the input audition is NOT the cartridge's samples";
@@ -8366,12 +8501,21 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     std::string playError;
     std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
     if (replaceSnesBank_) {
-      std::string detail;
-      bankOverride = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {}, snesEntry.title.c_str(),
-                                                        &detail);
-      snesBankDetail_ = detail;
+      bankOverride = bankChoice.bank;
+      snesBankDetail_ = bankChoice.detail;
+      if (bankOverride == nullptr && snesBankDetail_.empty()) {
+        snesBankDetail_ = "no bank built; playing through the FF7 bank";
+      }
     }
-    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, "FF6 sample bank")) {
+    // THE LABEL NAMES WHAT IS ACTUALLY PLAYING. "FF6 sample bank" is right for FF6's cartridge; a foreign
+    // image's own records are a different thing and say so, because a wrong name on the transport is the
+    // defect the FF5 label was added to fix.
+    std::string ff6BankLabel = "FF6 sample bank";
+    if (autoBank && bankOverride != nullptr) {
+      ff6BankLabel = "game sample bank (auto, " + std::to_string(bankOverride->articulationCount()) +
+                     " articulation" + (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
+    }
+    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, ff6BankLabel)) {
       statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
     }
     undo_.reset(seq_);
@@ -8397,6 +8541,22 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // the dropdown picks FF7 samples by name, and it cannot do that against a bank that has been wiped.
   replaceSnesBank_ = replaceBankForThisImport;
   snesBankDetail_.clear();
+
+  // ---- THE BANK FOR THIS IMAGE, BUILT ONCE AND USED FOR THE MODAL AND THE LOAD ---------------------
+  //
+  // FF4's own cartridge takes `buildFf4BankForImport` exactly as before. The fallback exists for the class
+  // this round is about: an image whose driver is recognised but whose game this build has no library for, so
+  // the per-game builder refuses. `snesBankForImport` then builds a bank from the image's OWN packed BRR
+  // records -- one instrument per sample, named `Sample NN`, no program map -- and the import plays the
+  // game's samples instead of the FF7 bank. Built here rather than at the two call sites because two builders
+  // are two chances to disagree about which recording a row is.
+  SnesBankChoice bankChoice = snesBankForImport("ff4", romBytes_, {}, nullptr);
+  const bool autoBank = bankChoice.autoBuilt && bankChoice.bank != nullptr && !bankChoice.bank->empty();
+  if (autoBank) {
+    // A FOREIGN IMAGE PLAYS ITS OWN SAMPLES BY DEFAULT; there is no curated FF7 mapping for it. The modal's
+    // own buttons still override this when it opens.
+    replaceSnesBank_ = true;
+  }
 
   // ---- EVERY FF4 IMPORT ASKS ABOUT ITS OWN MAPPING ------------------------------------------------
   //
@@ -8569,7 +8729,9 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         // are in the app at the time". The image goes with them because the FF4 drum kits are
         // sequence-overlay samples rather than bank ones.
         akseq::ui::ImportPreviewBanks preview;
-        preview.sourceBank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
+        // THE BANK BUILT ABOVE, so the row the user auditions is the row the import will play -- for FF4
+        // its cartridge's bank, for an unknown image the auto bank of its own records.
+        preview.sourceBank = bankChoice.bank;
         preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "import step");
         preview.image = flattened_;
         InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_,
@@ -8640,9 +8802,11 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // whole ROM set" - `buildFf4BankForImport`'s documented behaviour.
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (replaceSnesBank_) {
-    std::string detail;
-    bankOverride = akseq::play::buildFf4BankForImport(romBytes_, {}, &detail);
-    if (!detail.empty()) snesBankDetail_ = detail;
+    bankOverride = bankChoice.bank;
+    snesBankDetail_ = bankChoice.detail;
+    if (bankOverride == nullptr && snesBankDetail_.empty()) {
+      snesBankDetail_ = "no bank built; playing through the FF7 bank";
+    }
   }
   // THE FF4 BANK NAMES ITSELF, the same way the FF5 path does. Without this the transport reports a generic
   // "replaced sample bank" for a Super Famicom import that has a perfectly specific name, which is the same
@@ -8651,9 +8815,15 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   char f4BankLabel[96];
   f4BankLabel[0] = '\0';
   if (bankOverride != nullptr && !bankOverride->empty()) {
-    std::snprintf(f4BankLabel, sizeof(f4BankLabel), "FF4 sample bank (%zu articulation%s)",
-                  bankOverride->articulationCount(),
-                  bankOverride->articulationCount() == 1 ? "" : "s");
+    if (autoBank) {
+      std::snprintf(f4BankLabel, sizeof(f4BankLabel), "game sample bank (auto, %zu articulation%s)",
+                    bankOverride->articulationCount(),
+                    bankOverride->articulationCount() == 1 ? "" : "s");
+    } else {
+      std::snprintf(f4BankLabel, sizeof(f4BankLabel), "FF4 sample bank (%zu articulation%s)",
+                    bankOverride->articulationCount(),
+                    bankOverride->articulationCount() == 1 ? "" : "s");
+    }
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, f4BankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
@@ -10834,13 +11004,17 @@ void MainWindow::pushTrackInstrumentNames() {
         continue;
       }
     }
-    if (playback_.bankWasOverridden() && bank != nullptr && program >= 0 &&
-        static_cast<std::size_t>(program) < bank->programMap.size()) {
-      const std::int32_t articulation = bank->programMap[static_cast<std::size_t>(program)];
-      if (articulation >= 0 &&
-          static_cast<std::size_t>(articulation) < bank->articulationNames.size() &&
-          !bank->articulationNames[static_cast<std::size_t>(articulation)].empty()) {
-        names.push_back(bank->articulationNames[static_cast<std::size_t>(articulation)]);
+    // THE BANK'S OWN NAME FOR THE PROGRAM THE PLAYER WILL SOUND. This used to require an explicit
+    // `programMap` entry, so a bank that carries names but no map -- the AUTO bank built for a game this build
+    // has no library for -- fell straight through to the FF7 catalogue and every track row read "Sine Wave
+    // Mid" while the game's own samples played. `articulationForProgram` is the SAME resolution the Player
+    // uses (map when present, the driver's modulo otherwise), so naming through it cannot disagree with the
+    // audio, which is the property this branch exists for.
+    if (playback_.bankWasOverridden() && bank != nullptr && program >= 0) {
+      const std::size_t articulation = bank->articulationForProgram(program);
+      const std::string bankName = bank->nameForArticulation(articulation);
+      if (!bankName.empty()) {
+        names.push_back(bankName);
         continue;
       }
     }
