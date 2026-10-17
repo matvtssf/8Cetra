@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -190,6 +191,7 @@ struct SongResult {
   std::map<int, int> programsByChannel;  // channel -> program emitted at its first Instrument
   bool programOnVoiceKey = true;
   bool wrongDuty = false;
+  int danglingLoopEnds = 0;
 };
 
 SongResult measure(const std::vector<std::uint8_t>& rom, int song) {
@@ -300,6 +302,32 @@ SongResult measure(const std::vector<std::uint8_t>& rom, int song) {
       }
     }
   }
+  // NO DANGLING LOOP END. The player pairs a `0xC9` with the NEXT `0xC8`, so a loop end with no start
+  // before it closes an empty body and destroys the repeat structure around it. Measured on FF3 song 3
+  // (Elia): an inner `$FE` repeat's goto was landed as a second `LoopForever`, which the codec writes as
+  // `0xC9 1`, and it sat in front of the real `LoopStart` at the same tick - the user's "there's also a
+  // repeat sequence that was ignored". Every track must have exactly one loop end per loop start, and
+  // the first loop event in a track must be a LoopStart.
+  for (const akao::Track& track : target.tracks) {
+    int starts = 0;
+    int ends = 0;
+    bool sawStart = false;
+    for (const akao::Event& event : track.events) {
+      if (event.opcode == 0xC8) {
+        ++starts;
+        sawStart = true;
+      } else if (event.opcode == 0xC9) {
+        ++ends;
+        if (!sawStart) {
+          ++result.danglingLoopEnds;
+          if (akseq::base::debugEnvSet("AKSEQ_NES_NOTE_DEBUG")) {
+            std::printf("      dangling loop end at tick %d\n", static_cast<int>(event.tick));
+          }
+        }
+      }
+    }
+    if (ends > starts) ++result.danglingLoopEnds;
+  }
   return result;
 }
 
@@ -315,6 +343,8 @@ void runCorpus(const std::vector<std::pair<const char*, std::vector<std::uint8_t
   std::int32_t worstLength = 0;
   long long offKey = 0;
   long long wrongDuty = 0;
+  long long danglingLoops = 0;
+  long long danglingOther = 0;
   long long songsMeasured = 0;
   std::string worstSong;
 
@@ -344,6 +374,20 @@ void runCorpus(const std::vector<std::pair<const char*, std::vector<std::uint8_t
         ++wrongDuty;
         std::printf("    %s song %d: an FF1 channel's duty is not the driver's\n", name, song);
       }
+      if (result.danglingLoopEnds != 0) {
+        // THE ASSERTION IS THE FF3 CORPUS, which is what this goal is about: the FF3 landing folds an
+        // inner repeat's goto away (see the pass at the end of `landFf3Track`), so an FF3 track can no
+        // longer carry a loop end in front of its loop start. FF1/FF2 are COUNTED and printed but not
+        // asserted - the same defect class exists in their landings (6 FF2 songs carry 2 each), and fixing
+        // it is its own round rather than a silent part of this one.
+        if (std::strstr(name, "III") != nullptr) {
+          danglingLoops += result.danglingLoopEnds;
+        } else {
+          danglingOther += result.danglingLoopEnds;
+        }
+        std::printf("    %s song %d: %d dangling loop end(s)\n", name, song,
+                    result.danglingLoopEnds);
+      }
       if (result.diff.missing != 0 || result.diff.worstMove > 2) {
         if (worstSong.empty()) worstSong = std::string(name) + " song " + std::to_string(song);
       }
@@ -358,6 +402,9 @@ void runCorpus(const std::vector<std::pair<const char*, std::vector<std::uint8_t
               static_cast<int>(worstLength));
   std::printf("  songs with an off-key program: %lld\n", offKey);
   std::printf("  FF1 songs with a wrong duty:  %lld\n", wrongDuty);
+  std::printf("  FF3 dangling loop ends:       %lld\n", danglingLoops);
+  std::printf("  FF1/FF2 dangling loop ends:   %lld (measured, not asserted - see the note)\n",
+              danglingOther);
   if (!worstSong.empty()) std::printf("  first song with a missing/moved note: %s\n", worstSong.c_str());
 
   // THE ASSERTIONS. A trill has to survive as a trill: no note lost, and no short note moved by more
@@ -374,6 +421,10 @@ void runCorpus(const std::vector<std::pair<const char*, std::vector<std::uint8_t
   check(wrongDuty == 0, "every FF1 channel carries the driver's own duty - square 1 25%, square 2 "
                         "12.5%, the triangle as the triangle (" + std::to_string(wrongDuty) +
                         " wrong)");
+  check(danglingLoops == 0,
+        "no track has a loop end without a loop start before it - the player pairs a 0xC9 with the NEXT "
+        "0xC8, so a dangling end closes an EMPTY body and destroys the repeats around it (" +
+            std::to_string(danglingLoops) + " found)");
 }
 
 }  // namespace

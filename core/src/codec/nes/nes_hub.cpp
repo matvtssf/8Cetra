@@ -1769,18 +1769,11 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
         }
       }
       track.events.push_back(event);
-      // FF3'S INDEXED ENVELOPES ARE THE ONE VOLUME MACRO THAT STILL DOES NOT SOUND, and the loss is
-      // recorded rather than hidden: the index survives in `signedOperand`/`target` above, but no
-      // decoder for the 41 `struct[0x29]` tables at 36:9A7C exists yet (`nes_ff3.h:26-29` says their
-      // decode "is Phase 3's job"), so the curve cannot be expanded into Volume events the way FF1's
-      // `$E0-$EF` and FF2's `$F6` envelopes now are. Only `$E1-$EE`'s static channel level reaches the
-      // target on this channel. Writing this down is what keeps the user's "volume macros are ignored"
-      // report honest for FF3 instead of looking finished.
-      ++tally.instrumentChanges;
-      tally.losses.push_back(
-          "an FF3 indexed volume envelope is carried but not sounded (no decoder for the 41 tables at "
-          "36:9A7C yet - nes_ff3.h:26-29); only the static `$E1-$EE` level reaches the target here");
-      landedIndexByOffset[entry.offset] = landedIndex;
+      // THE INDEXED VOLUME ENVELOPE IS SOUNDED NOW (this note used to say it was not, and pushed a loss
+      // entry saying so even after the note branch above began expanding the curve into Volume events -
+      // a stale claim in a report is worse than no claim). The index survives in `signedOperand`/`target`,
+      // the tables at 36:9A7C are decoded by `decodeFf3VolumeEnvelopes`, and every note expands them into
+      // expression writes with the forced release (docs/38 §4.2); the tally's `volumeChanges` is the count.
       ++tally.instrumentChanges;
       continue;
     }
@@ -1828,7 +1821,18 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
     if (opcode == 0xFE) {
       // GOTO. Every intermediate goto is already reflected in the walk order, so it emits nothing —
       // EXCEPT the one that closed the song's cycle, which becomes the model's unbounded loop.
+      //
+      // AND "THE ONE THAT CLOSED THE CYCLE" IS A TEST, NOT `loopsForever`. Every `$FE` in a looping
+      // channel used to emit a `LoopForever` - an inner repeat's goto as well as the closing one - and the
+      // codec writes each of those as a `0xC9` (the endless-loop placeholder, operand 1). MEASURED on FF3
+      // song 3 (Elia), the user's "there's also a repeat sequence that was ignored": track 2 carried
+      // `LoopUntil@8` with NO `LoopStart` before it, in front of the real `LoopStart@8` - so the player
+      // paired the dangling end with the outer start, closed an EMPTY loop body, and the phrase repeat the
+      // walk had already unrolled was gone as well. The test is the destination: only a goto whose target
+      // is the channel's own cycle start closes the song.
       if (!source.loopsForever) continue;
+      const auto gotoEdge = edgeByCommand.find(entry.offset);
+      if (gotoEdge == edgeByCommand.end() || gotoEdge->second->destOffset != source.loopDest) continue;
       Event event = landedEvent(Category::Jump, "LoopForever", opcode, 0, tick, 0);
       event.target = loopBodyIndex;
       track.events.push_back(event);
@@ -1857,6 +1861,52 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
   }
 
   track.endTick = tick;
+  // ONLY THE LAST GOTO IS THE SONG'S CYCLE; EVERY EARLIER ONE IS AN INNER REPEAT THE WALK ALREADY
+  // UNROLLED.
+  //
+  // The `$FE` branch above tests the goto's DESTINATION against the channel's cycle start, which is not
+  // enough when an inner repeat jumps back to the same place (FF3 song 3's second square does: its
+  // `LoopUntil@8` sits in front of the real `LoopStart@8`). A dangling loop end in front of a loop start
+  // is worse than no loop at all: the PLAYER pairs a `0xC9` with the NEXT `0xC8`, so it closed an EMPTY
+  // body and both the inner phrase's repeats and the song's own cycle were lost - the user's "there's also
+  // a repeat sequence that was ignored" on Elia. Whatever the goto graph looks like, exactly one event can
+  // close a track's cycle, and it is the one the walk hit LAST.
+  {
+    int lastForever = -1;
+    int foreverCount = 0;
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& event = track.events[i];
+      if (event.mnemonic == nullptr || std::string_view(event.mnemonic) != "LoopForever") continue;
+      ++foreverCount;
+      lastForever = static_cast<int>(i);
+    }
+    if (foreverCount > 1) {
+      std::vector<Event> kept;
+      kept.reserve(track.events.size() - static_cast<std::size_t>(foreverCount - 1));
+      for (std::size_t i = 0; i < track.events.size(); ++i) {
+        const Event& event = track.events[i];
+        const bool isForever =
+            event.mnemonic != nullptr && std::string_view(event.mnemonic) == "LoopForever";
+        if (isForever && static_cast<int>(i) != lastForever) continue;
+        kept.push_back(event);
+      }
+      track.events = std::move(kept);
+      // The loop's target and the track's own indices are EVENT INDICES, so they are re-found by name
+      // after the removal rather than left pointing at whatever now sits at the old numbers.
+      std::uint32_t bodyIndex = 0;
+      for (std::size_t i = 0; i < track.events.size(); ++i) {
+        const Event& event = track.events[i];
+        if (event.mnemonic == nullptr) continue;
+        const std::string_view name(event.mnemonic);
+        if (name == "LoopStart") bodyIndex = static_cast<std::uint32_t>(i + 1);
+        if (name == "LoopForever") {
+          track.events[i].target = bodyIndex;
+          track.loopEnd = static_cast<std::uint32_t>(i);
+        }
+      }
+      tally.innerGotosFolded += foreverCount - 1;
+    }
+  }
   // A melodic FF3 channel that sends no `$F5-$F7` still has a channel identity; the third melodic
   // channel is the triangle. (Noise and kick already carry the unconditional seed above, and this
   // call is a no-op for them.)

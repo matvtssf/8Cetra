@@ -206,6 +206,19 @@ int main(int argc, char** argv) {
                 firstProgram.empty() ? "(none)" : firstProgram.c_str(), programs, vibrato, slides, sets,
                 fades, loops);
     printMnemonicCensus(track);
+    // THE LOOP STRUCTURE, which is what the user's "a repeat sequence was ignored" is about: every
+    // LoopStart / LoopUntil (with its play count) / LoopForever the MODEL carries, in order.
+    for (const akao::Event& event : track.events) {
+      const char* name = event.mnemonic != nullptr ? event.mnemonic : "";
+      if (std::strcmp(name, "LoopStart") != 0 && std::strcmp(name, "LoopUntil") != 0 &&
+          std::strcmp(name, "LoopForever") != 0) {
+        continue;
+      }
+      std::printf("      %-12s tick %6d operand %3d (plays %d)%s\n", name,
+                  static_cast<int>(event.tick), event.operand,
+                  event.opcode == 0xC9 ? (event.operand == 0 ? 256 : event.operand + 1) : 0,
+                  event.opcode == 0xC9 && event.operand == 0 ? "  <- 256 passes" : "");
+    }
     if (wantTracks && t < 2) {
       int shown = 0;
       for (const akao::Event& event : track.events) {

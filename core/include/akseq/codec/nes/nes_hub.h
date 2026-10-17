@@ -91,6 +91,9 @@ struct NesImportTally {
   // FF3 notes with NO volume envelope: the driver's own default decay (docs/38 §4.2, the 3/4-of-the-note
   // fade from the table at 36:8815), landed as a pair of expression writes per note.
   int defaultDecays = 0;
+  // FF3 gotos an inner repeat sent that were NOT the song's closing cycle, and were therefore folded
+  // away instead of emitted as a second (dangling) loop end - see the pass at the end of `landFf3Track`.
+  int innerGotosFolded = 0;
   int tiesFolded = 0;          // a tie EXTENDS its note (docs/37 §2.2), so the span carries it
   int tempoChanges = 0;
   int octaveChanges = 0;
