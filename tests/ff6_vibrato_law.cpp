@@ -80,7 +80,12 @@ int main() {
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+  // AUDIT 04 T-14: use the fixture directory CMake defines, not the process CWD (see the other FF6 tests).
+#ifdef AKSEQ_FF6_DIR
+  const std::string path = env != nullptr ? env : AKSEQ_FF6_DIR "/Final Fantasy VI (Japan).sfc";
+#else
   const std::string path = env != nullptr ? env : "FF6SNES/Final Fantasy VI (Japan).sfc";
+#endif
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     std::printf("SKIP: no ROM at %s\n", path.c_str());

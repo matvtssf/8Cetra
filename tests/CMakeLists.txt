@@ -317,7 +317,7 @@ target_compile_definitions(ff5_adsr_conversion PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_
 add_executable(ff6_channel_pointers ff6_channel_pointers.cpp)
 target_link_libraries(ff6_channel_pointers PRIVATE akseq_core)
 target_compile_options(ff6_channel_pointers PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_channel_pointers COMMAND ff6_channel_pointers WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME ff6_channel_pointers COMMAND ff6_channel_pointers)
 set_tests_properties(ff6_channel_pointers PROPERTIES SKIP_RETURN_CODE 3)
 
 # `$F5 LoopBreak` LEAVES ITS LOOP ON THE LOOP'S `count`-TH PASS. The old rule counted visits to the SITE,
@@ -328,7 +328,7 @@ set_tests_properties(ff6_channel_pointers PROPERTIES SKIP_RETURN_CODE 3)
 add_executable(ff6_loop_break ff6_loop_break.cpp)
 target_link_libraries(ff6_loop_break PRIVATE akseq_core)
 target_compile_options(ff6_loop_break PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_loop_break COMMAND ff6_loop_break WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME ff6_loop_break COMMAND ff6_loop_break)
 set_tests_properties(ff6_loop_break PROPERTIES SKIP_RETURN_CODE 3)
 
 # BUG #1 (b): the corpus's loop structure -- every LoopStart closed, and a track whose own cycle is shorter
@@ -336,7 +336,7 @@ set_tests_properties(ff6_loop_break PROPERTIES SKIP_RETURN_CODE 3)
 add_executable(ff6_loop_structure ff6_loop_structure.cpp)
 target_link_libraries(ff6_loop_structure PRIVATE akseq_core)
 target_compile_options(ff6_loop_structure PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_loop_structure COMMAND ff6_loop_structure WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME ff6_loop_structure COMMAND ff6_loop_structure)
 set_tests_properties(ff6_loop_structure PROPERTIES SKIP_RETURN_CODE 3)
 
 # BUG #1: a looping song must keep making music, in phase, after the wrap -- the old end-of-song guard read the
@@ -344,7 +344,7 @@ set_tests_properties(ff6_loop_structure PROPERTIES SKIP_RETURN_CODE 3)
 add_executable(ff6_loop_player ff6_loop_player.cpp)
 target_link_libraries(ff6_loop_player PRIVATE akseq_core)
 target_compile_options(ff6_loop_player PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_loop_player COMMAND ff6_loop_player WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME ff6_loop_player COMMAND ff6_loop_player)
 set_tests_properties(ff6_loop_player PROPERTIES SKIP_RETURN_CODE 3)
 
 # BUG #4: the FF6 vibrato law, calibrated against the cartridge on two songs -- the rate scale (kFf6LfoStepHz
@@ -352,7 +352,7 @@ set_tests_properties(ff6_loop_player PROPERTIES SKIP_RETURN_CODE 3)
 add_executable(ff6_vibrato_law ff6_vibrato_law.cpp)
 target_link_libraries(ff6_vibrato_law PRIVATE akseq_core)
 target_compile_options(ff6_vibrato_law PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_vibrato_law COMMAND ff6_vibrato_law WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME ff6_vibrato_law COMMAND ff6_vibrato_law)
 set_tests_properties(ff6_vibrato_law PROPERTIES SKIP_RETURN_CODE 3)
 
 # BUG #6: a pan/volume effect must be stamped at the tick the cartridge writes it, BEFORE a note at that tick.
@@ -361,7 +361,7 @@ set_tests_properties(ff6_vibrato_law PROPERTIES SKIP_RETURN_CODE 3)
 add_executable(ff6_effect_order ff6_effect_order.cpp)
 target_link_libraries(ff6_effect_order PRIVATE akseq_core)
 target_compile_options(ff6_effect_order PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_effect_order COMMAND ff6_effect_order WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME ff6_effect_order COMMAND ff6_effect_order)
 set_tests_properties(ff6_effect_order PROPERTIES SKIP_RETURN_CODE 3)
 
 # THE FF6 COUNTERPART OF THE ADSR WORK, for the user's own case: the cartridge's per-SLOT envelope (ARAM
@@ -370,7 +370,7 @@ set_tests_properties(ff6_effect_order PROPERTIES SKIP_RETURN_CODE 3)
 add_executable(ff6_slot_adsr ff6_slot_adsr.cpp)
 target_link_libraries(ff6_slot_adsr PRIVATE akseq_core)
 target_compile_options(ff6_slot_adsr PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_slot_adsr COMMAND ff6_slot_adsr WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+add_test(NAME ff6_slot_adsr COMMAND ff6_slot_adsr)
 set_tests_properties(ff6_slot_adsr PROPERTIES SKIP_RETURN_CODE 3)
 
 add_test(NAME ff5_adsr_conversion COMMAND ff5_adsr_conversion)
@@ -424,8 +424,7 @@ if(NOT AKSEQ_NO_CHIP)
       "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
       "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
   add_test(NAME snes_auto_bank COMMAND snes_auto_bank)
-  set_tests_properties(snes_auto_bank PROPERTIES SKIP_RETURN_CODE 3
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+  set_tests_properties(snes_auto_bank PROPERTIES SKIP_RETURN_CODE 3)
 endif()
 
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
@@ -894,8 +893,7 @@ add_test(NAME ff5_walkable_export COMMAND ff5_walkable_export)
 # RELATIVE path (`FF5SNES/Final Fantasy V (Japan).sfc`), ctest starts it in the build directory, and the check
 # therefore reported SKIP on a machine that has the ROM. Measured: registering it without this line made it
 # `***Skipped` while `FF5SNES/` was present. Same reason `snes_import_driver` sets it.
-set_tests_properties(ff5_walkable_export PROPERTIES SKIP_RETURN_CODE 3
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff5_walkable_export PROPERTIES SKIP_RETURN_CODE 3)
 
 # THE FF8 (VERSION_3_1) INPUT DRIVER. Fixture-backed: opens 102 field by field, renders it through the
 # real Player and a synthesized bank, then opens every FF8PSF document. Exits 3 (SKIP) without the
@@ -905,5 +903,12 @@ target_link_libraries(ff8_import PRIVATE akseq_core)
 target_compile_options(ff8_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ff8_import PRIVATE "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DIR}/FF8PSF\"")
 add_test(NAME ff8_import COMMAND ff8_import)
-set_tests_properties(ff8_import PROPERTIES SKIP_RETURN_CODE 3
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ff8_import PROPERTIES SKIP_RETURN_CODE 3)
+
+# AUDIT 04 T-14: the FF6 tests below used to rely on WORKING_DIRECTORY "" to turn their
+# relative "FF6SNES/..." path into a fixture. Give them the directory CMake actually knows instead, so the
+# tests do not depend on the process CWD at all.
+foreach(ff6test ff6_channel_pointers ff6_loop_break ff6_loop_structure ff6_loop_player ff6_vibrato_law
+                  ff6_effect_order ff6_slot_adsr)
+  target_compile_definitions(${ff6test} PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+endforeach()

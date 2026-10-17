@@ -28,7 +28,12 @@
 
 namespace {
 
+// AUDIT 04 T-14: absolute fixture path from CMake, not the process CWD.
+#ifdef AKSEQ_FF5_DIR
+const char* kRomPath = AKSEQ_FF5_DIR "/Final Fantasy V (Japan).sfc";
+#else
 const char* kRomPath = "FF5SNES/Final Fantasy V (Japan).sfc";
+#endif
 
 int failures = 0;
 int checked = 0;

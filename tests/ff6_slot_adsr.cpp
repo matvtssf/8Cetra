@@ -151,7 +151,13 @@ int main() {
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+  // AUDIT 04 T-14: use the fixture directory CMake defines, not the process CWD. The relative fallback made
+  // this test depend on WORKING_DIRECTORY being the source tree; a read-only checkout or any other CWD skipped it.
+  #ifdef AKSEQ_FF6_DIR
+  const std::string romPath = env != nullptr ? env : AKSEQ_FF6_DIR "/Final Fantasy VI (Japan).sfc";
+  #else
   const std::string romPath = env != nullptr ? env : "FF6SNES/Final Fantasy VI (Japan).sfc";
+  #endif
   const std::vector<std::uint8_t> rom = readRom(romPath.c_str());
   if (rom.empty()) {
     std::printf("SKIP: no ROM at %s (set AKSEQ_FF6_ROM)\n", romPath.c_str());
