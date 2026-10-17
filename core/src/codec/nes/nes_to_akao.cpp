@@ -663,24 +663,42 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // Measured on FF3 song 42 with `AKSEQ_NES_ENV_DEBUG=1`: the landing emits 104, 104, 97, 97, 90
         // and the target emitted 127 for every one of them.
         //
-        // A value above 15 cannot be a raw NES level, so this is unambiguous, and it scales exactly once
-        // either way: FF1's level 15 -> 127, FF3's 104 -> 104.
+        // WHICH DOMAIN THE OPERAND IS IN IS SAID BY THE EVENT'S OPCODE, NOT BY ITS VALUE.
         //
-        // POSITIONED BY THE MODEL'S OWN TICK, FORWARD ONLY. Until now every control event was stamped
-        // with this function's cursor, which has already advanced past the note — so a curve the
-        // landing expanded INSIDE a note (FF1's `$E0-$EF` envelope, one event per change) was
-        // re-stamped onto the note's END tick: a same-frame burst instead of a decay, and with the
-        // player's cue order (NoteOff, NoteOn, Volume) the next note latched whatever gain the burst
-        // left. `std::max` keeps the cursor monotonic for sources whose ticks already agree with it
-        // (FF2/FF3), where this is a no-op.
+        // The landings disagree, and their OPCODES are the model's own statement of that:
+        //
+        //   * FF1's `$E0-$EF` envelope level and FF2's envelope level land as `0xA3` with the RAW 4-bit
+        //     level (0..15);
+        //   * FF2/FF3's `$E1-$EE` channel-volume write lands with its own source opcode, also raw 0..15;
+        //   * FF3's envelope level lands with opcode **0** and has ALREADY been scaled into 0..127 by
+        //     `(level * channelVolume * 127) / 225` (`landFf3Track`).
+        //
+        // THE OLD TEST WAS `operand <= 15`, which is ambiguous the moment FF3's scaled value lands in
+        // 1..15 — and it does for 60 of the 224 (level, channelVolume) pairs. Those were multiplied by
+        // 127/15 a SECOND time: up to +112 units = +18.5 dB, an 8.4x amplitude error, always too loud.
+        // Measured by `tests/nes_volume_audit.exe --corpus`: 13,839 of 369,330 FF3 pulse ticks (3.75%),
+        // 35 of 65 FF3 songs, **Lute of Noah's pulse2 on 71% of its ticks** and FF3 song 18's pulse2 on
+        // 94% — the user's "FF3's Lute of Noah is especially bad" and "the volumes still aren't 100%".
+        // A round-trip test cannot see it: the wrong scale is applied BEFORE the model it compares.
         const int operand = std::clamp(event.operand, 0, 127);
-        int volume = operand <= 15 ? operand * 127 / 15 : operand;
+        const bool rawNesLevel = event.opcode != 0;
+        // ROUNDED, not floored: `level*127/15` truncated loses up to 0.93 units, always downwards
+        // (levels 1 and 2 are 0.49 dB quiet). Rounding halves that to 0.055 of a NES step.
+        int volume = rawNesLevel ? (operand * 127 + 7) / 15 : operand;
         if (isNoiseTrack) {
           volume = (volume + 1) / 2;
         }
+        // The noise track's master volume used to be halved here as well (`0xA3 64`), on top of the
+        // expression halving above. Both multiply, so the noise channel rendered 6 dB quieter than a
+        // full-level pulse where the measured loudness parity is 0.72 dB (`nes_volume_audit --noise`:
+        // A3 64 + A8 64 renders -6.68 dB, A3 64 + A8 127 renders -0.72 dB). ONE compensation, applied
+        // ONCE, is kept - the expression halving - and the master volume stays 127 here; the preview
+        // path (`playAuditionFromBank`, `0xA3 64` and no expression write) applies the same single
+        // 0.5, so a previewed noise row and the same row inside the song now agree.
         const std::int32_t at = std::max(tick, event.tick);
         if (akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG") && volumeTrace < 14) {
-          std::printf("vol-trace srcTick=%d cursor=%d at=%d vol=%d\n", event.tick, tick, at, volume);
+          std::printf("vol-trace srcTick=%d cursor=%d at=%d vol=%d%s\n", event.tick, tick, at, volume,
+                      rawNesLevel ? "" : " (already scaled)");
           ++volumeTrace;
         }
         // `0xA8 Expression`, NOT `0xA3 Volume`. A NES volume macro is a LEVEL OVER TIME, and that is exactly what
@@ -1113,12 +1131,10 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       // our export set none, so the driver's default applied and the imported song's level was not what the
       // model asked for - the user's *"the volume is not playing"*. One event per track is also what the driver's
       // files do, against the 150 `A8` events this import used to stamp on its busiest track.
-      // The noise channel's master volume is cut in half (64 vs 127) because the SPU noise generator is hardware/baked-in
-      // rather than a synthesized sample whose amplitude was halved.
-      const bool isNoiseTrack = std::any_of(track.events.begin(), track.events.end(), [](const Event& e) {
-        return (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "NoiseOn") || e.opcode == kOpNoiseOn;
-      });
-      const int initialVol = isNoiseTrack ? 64 : 127;
+      // EVERY TRACK GETS FULL MASTER VOLUME. The noise track used to get 64 here as well as the
+      // expression halving in the Volume branch, and the two multiplied - see the note there. The
+      // single 0.5 now lives in the expression, where it also matches the preview path.
+      const int initialVol = 127;
       Event volumeHead;
       volumeHead.offset = 0;
       volumeHead.opcode = kOpVolume;

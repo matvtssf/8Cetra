@@ -834,14 +834,28 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
       // INSTRUMENT: the `$E0-$EF` envelope pattern (docs/36 §4). The operand is a PROGRAM NUMBER on
       // the bank's contract (nes_bank.h), because this engine has no duty command — square 1 is
       // fixed at 25% and square 2 at 12.5% (docs/36 §4), which the channel identity carries.
+      //
+      // THE INSTRUMENT INDEX IS ALWAYS 0, BECAUSE THE ENVELOPE IS NOT PART OF THE VOICE. This used to
+      // emit `nesProgramNumber(voice, opcode & 0x0F)` — the envelope pattern number OR'd into the
+      // instrument slot — and in replace mode that happened to work, because `buildNesBankForImport`
+      // maps all sixteen slots of a voice onto that voice's one articulation. But the two things that
+      // are keyed by the program number are keyed by `nesProgramNumber(voice, 0)`:
+      //
+      //   * the MAPPER's `programMap` (`ui/shell.cpp` builds it from `nesProgramNumber(rows[i]->voice, 0)`)
+      //     — so a mapped import missed the map for every pattern below 16 and handed the FF7 bank the
+      //     NES program number as an articulation index: the wrong FF7 instrument entirely.
+      //   * the FF123 default TRANSPOSE table (`nesImportDefaultsFor`), whose keys are the same
+      //     voice*16 numbers — so a mapped FF1 pulse got NO octave correction and played an octave high.
+      //
+      // Envelope pattern 0 was the one case that worked, which is why a few songs sounded right.
+      // MEASURED on FF1 Overworld (song 3): sq1 emitted program 28 (Pulse25*16 + 12), sq2 14
+      // (Pulse12*16 + 14) and the triangle 76 (Triangle*16 + 12). All three were off the map.
       const NesVoiceIndex voice = source.channel == Ff1Channel::Square1
                                       ? NesVoiceIndex::Pulse25
                                       : (source.channel == Ff1Channel::Square2 ? NesVoiceIndex::Pulse12
                                                                                : NesVoiceIndex::Triangle);
       Event event = landedEvent(Category::Control, "EnvPattern", opcode,
-                                static_cast<std::uint8_t>(
-                                    nesProgramNumber(voice, static_cast<int>(opcode & 0x0F))),
-                                tick, 0);
+                                static_cast<std::uint8_t>(nesProgramNumber(voice, 0)), tick, 0);
       track.events.push_back(event);
       ++tally.instrumentChanges;
       continue;
@@ -1513,11 +1527,20 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
                                : opcode == 0xF6 ? NesVoiceIndex::Pulse25
                                                 : NesVoiceIndex::Pulse50)));
       const int instrumentIndex = static_cast<int>(entry.operands[0]) & 0x0F;
+      (void)instrumentIndex;  // the envelope INDEX travels in signedOperand/raw, not in the program
+      // THE PROGRAM IS THE VOICE, ALWAYS SLOT 0. This used to be
+      // `nesProgramNumber(voice, operands[0] & 0x0F)` - the volume-envelope index OR'd into the
+      // instrument slot - which resolves correctly in REPLACE mode (the bank maps all sixteen slots of
+      // a voice onto that voice's one articulation) but is off the key everything else uses:
+      // `buildNesBankForImport`'s program map aside, the MAPPER (`ui/shell.cpp`, keys from
+      // `nesProgramNumber(rows[i]->voice, 0)`) and the FF123 default TRANSPOSE table (`nesImportDefaultsFor`)
+      // are addressed by `voice*16`. Measured across the corpus by `tests/nes_notes.cpp`: every FF3 song
+      // emitted programs like 36 (Pulse50*16 + 4), 34 and 19 - not one of them a voice's own number,
+      // so a MAPPED FF3 import selected the wrong FF7 instrument on every track and got no octave
+      // correction. The envelope indices already have their own homes (`signedOperand`, `raw[1]`).
       Event event = landedEvent(Category::Control, "Instrument", opcode,
-                                static_cast<std::uint8_t>(
-                                    nesProgramNumber(voice, instrumentIndex)),
-                                tick, 0);
-      event.operand = nesProgramNumber(voice, instrumentIndex);
+                                static_cast<std::uint8_t>(nesProgramNumber(voice, 0)), tick, 0);
+      event.operand = nesProgramNumber(voice, 0);
       event.target = entry.operands[1];
       // As in FF2's `$F6`: the volume envelope's index needs a home that the program number no
       // longer provides, and `signedOperand` is the model's spare int32.

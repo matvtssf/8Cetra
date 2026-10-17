@@ -704,6 +704,29 @@ target_compile_definitions(nes_volume PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME nes_volume COMMAND nes_volume)
 set_tests_properties(nes_volume PROPERTIES SKIP_RETURN_CODE 3)
 
+# TRILLS AND PULSE VOICES, model against export. Every note of every FF1/2/3 song is matched to the note
+# the encoder's own bytes decode back to, so a lost, merged or displaced fast note is a number rather
+# than an impression; and every program the import emits must be a voice's own number (16 * voice), the
+# key the mapper and the FF123 default transpose table are addressed by. Fixtures only (D9), so it
+# SKIPS without the ROMs. This is the measurement behind "things like trills (really fast notes) and
+# pulse settings are correct, I'm hearing a couple instances where they are not".
+add_executable(nes_notes nes_notes.cpp)
+target_link_libraries(nes_notes PRIVATE akseq_core)
+target_compile_options(nes_notes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(nes_notes PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
+add_test(NAME nes_notes COMMAND nes_notes)
+set_tests_properties(nes_notes PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE VOLUME AUDIT (docs/67): measure, compare, report. It asserts nothing - every number in it is a
+# measurement to be read, and a threshold invented for a CI machine would be a number nobody can defend -
+# but it is registered with CTest so the exact command in docs/67 runs the binary the next round builds.
+add_executable(nes_volume_audit nes_volume_audit.cpp)
+target_link_libraries(nes_volume_audit PRIVATE akseq_core)
+target_compile_options(nes_volume_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(nes_volume_audit PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
+add_test(NAME nes_volume_audit COMMAND nes_volume_audit --scale)
+set_tests_properties(nes_volume_audit PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
 # DIAGNOSTIC, not a test: the full 39-voice bank the exporter splices, with the key whose driver pitch is
 # unity per articulation - the measurement behind the noise rate and the kick pitch.
 add_executable(nes_noise_diag nes_noise_diag.cpp)

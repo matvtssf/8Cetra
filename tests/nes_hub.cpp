@@ -155,8 +155,15 @@ void shapeTests() {
     checkEq(speed->operand, 0x0C, "$F8's operand reaches the model");
   }
   if (const Event* pattern = at(landed, 0, 8)) {
-    checkEq(pattern->operand, 21,
-            "the pattern lands as the bank's program number 1*16+5 (Pulse25, instrument 5)");
+    // THE PROGRAM IS THE VOICE, NOT THE ENVELOPE. This used to assert 1*16+5 - the envelope pattern
+    // index OR'd into the instrument slot - which resolves correctly in replace mode (the bank maps all
+    // sixteen slots of a voice onto that voice's one articulation) but is off the key the MAPPER and the
+    // FF123 default TRANSPOSE table are addressed by (`nesProgramNumber(voice, 0)`). Measured across the
+    // corpus by `tests/nes_notes.cpp`: before the fix every FF3 song and every FF1 pattern with a
+    // non-zero index emitted an off-key program, so a mapped import chose the wrong FF7 instrument and
+    // got no octave correction. The envelope index still travels in the event's own fields.
+    checkEq(pattern->operand, 1 * 16,
+            "the pattern lands as the VOICE's program number (Pulse25 = 1*16), envelope index separate");
   }
   // THE LOOP EDGE: normalized count (the source wrote 1, meaning 2 plays) and the destination as
   // the LoopStart's index in this track's events.

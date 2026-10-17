@@ -161,44 +161,47 @@ void ff1Tests() {
   // NoteOff, NoteOn, Volume, so a level emitted before the note-on is the level it keys on), and the
   // codec sorts a finished track by TICK. So the emitted stream is:
   //
-  //   tick 0  : LegatoOn, Tempo, LoopStart, 0xA8 Expression 127, 0xA5 Octave, the note
-  //   tick 2  : 0xA9 ExpressionFade -> 59
+  //   tick 0  : LegatoOn, Tempo, LoopStart, 0xA8 Expression 127, 0xA9 fade 2 -> 59, 0xA5 Octave, the note
   //   tick 4  : 0xA9 ExpressionFade -> 0
   //   tick 192: the tie that carries the rest of the span
   //
-  // THE ATTACK MUST COME BEFORE THE NOTE AT THE SAME TICK and the ramps MUST come after it. Until
-  // this round the landing truncated each envelope step's time to whole frames
-  // (`masterTick(int(step * 8 / rate))`), so a fast pattern's 15,8,0 all landed on the note's own tick
-  // and — because same-tick order puts the curve before the note — the note keyed on with the curve's
-  // LAST level, which for every decaying pattern is ZERO. The user heard it as "the attacks of notes
-  // is missing" and "the volumes still aren't 100%". These four assertions are what stops it coming
-  // back: the attack is full, it precedes the note, and the two ramps sit at their own ticks after it.
+  // THE ATTACK MUST COME BEFORE THE NOTE AT THE SAME TICK, and a level change in the note's first two
+  // ticks must be a FADE ON THE NOTE'S OWN TICK - `0xA9 len target` at tick T ramps to `target` over
+  // `len` ticks, which is the same curve at a position the delta stream can write (a control 1 or 2
+  // ticks after a note's start cannot be encoded: the note byte itself must hold a table entry and the
+  // smallest is 3). Until an earlier round the landing truncated each envelope step's time to whole
+  // frames, so a fast pattern's 15,8,0 all landed on the note's own tick and - because same-tick order
+  // puts the curve before the note - the note keyed on with the curve's LAST level, which for every
+  // decaying pattern is ZERO. The user heard that as "the attacks of notes is missing".
   checkOpcode(converted, 0, 3, 0xA8, "sq1 envelope attack level (the first level is an instant set)");
   if (const Event* attack = at(converted, 0, 3)) {
     checkEq(attack->operand, 127, "raw level 15 is full AKAO volume, scaled exactly once");
     checkEq(attack->tick, 0, "and the attack sits on the note's own tick");
   }
-  checkOpcode(converted, 0, 4, 0xA5, "sq1 octave for the note");
-  if (const Event* octave = at(converted, 0, 4)) {
+  // THE +2 STEP, WRITTEN AS A 2-TICK FADE AT THE NOTE'S TICK: pattern $E0 at speed index 0 runs
+  // 16 steps per frame, so the model samples level 8 at tick 2 - and tick 2 is inside the window the
+  // format cannot place a control in, so the fade starts at 0 and takes 2 ticks to get there.
+  checkOpcode(converted, 0, 4, 0xA9, "sq1's first change is a fade starting on the note's tick");
+  if (const Event* first = at(converted, 0, 4)) {
+    checkEq(first->tick, 0, "on the note's own tick");
+    checkEq(static_cast<int>(first->raw[0]), 2, "two ticks long, so it lands on the tick it belongs to");
+    checkEq(first->operand, 59, "at the level the model holds there");
+  }
+  checkOpcode(converted, 0, 5, 0xA5, "sq1 octave for the note");
+  if (const Event* octave = at(converted, 0, 5)) {
     checkEq(octave->operand, 4, "octave 4 for key 53");
   }
   // The note is 192 FRAMES = 384 master ticks: pitchClass 5, delta index 0 (the table's 192), so
   // 5*11 + 0 = 55, with a tie byte to carry the second 192.
-  checkOpcode(converted, 0, 5, 55, "sq1 note byte");
-  if (const Event* note = at(converted, 0, 5)) {
+  checkOpcode(converted, 0, 6, 55, "sq1 note byte");
+  if (const Event* note = at(converted, 0, 6)) {
     checkEq(note->category == Category::Note, true, "and it is a note");
     checkEq(note->deltaTime, 192, "carrying the first half of the span");
     checkEq(note->key, 53, "with the absolute key");
     checkEq(note->tick, 0, "and it starts on the same tick as its own attack level");
   }
-  // THE RAMPS COME AFTER THE NOTE, each on the tick the driver changes the level at. Pattern $E0 at
-  // speed index 0 ($80 = 16 steps per frame) is entirely traversed inside two frames, so the model's
-  // per-master-tick sampling of the pattern gives three values: 15 at tick 0, 8 at tick 2, 0 at tick 4.
-  checkOpcode(converted, 0, 6, 0xA9, "sq1 envelope curve change 1 is a FADE");
+  // THE LATER RAMP IS ON ITS OWN TICK, past that three-tick window.
   checkOpcode(converted, 0, 7, 0xA9, "sq1 envelope curve change 2 is a FADE");
-  if (const Event* first = at(converted, 0, 6)) {
-    checkEq(first->tick, 2, "the first ramp sits two ticks in, not on the note's tick");
-  }
   if (const Event* tail = at(converted, 0, 7)) {
     checkEq(tail->operand, 0, "and the curve reaches the pattern's final level inside the note");
     checkEq(tail->tick, 4, "on its own tick, after the note has keyed on at full level");
