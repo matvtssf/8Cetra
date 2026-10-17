@@ -605,7 +605,12 @@ CoverageReport measureCoverage(std::span<const std::uint8_t> image, const Sequen
 
       // The four branch opcodes carry a 16-bit relative offset in their trailing two bytes:
       // 0xEE alone (operands == 2), the conditional ones after a leading count byte (== 3).
-      if (op == 0xEE || op == 0xEF || op == 0xF0 || op == 0xF1) {
+      //
+      // CORE-07: this read must not start unless the WHOLE event fits the window. This walk deliberately
+      // visits destinations the decoder never walked, so a candidate can sit at the last byte and the
+      // readLe16 below would run past the heap buffer; the claimed-byte loop beneath already guards with
+      // `cur + i < available`, which is the evidence the tail can be short.
+      if ((op == 0xEE || op == 0xEF || op == 0xF0 || op == 0xF1) && cur + width <= available) {
         if (info.operands == 2) {
           const std::int16_t rel = static_cast<std::int16_t>(readLe16(base + cur + 1));
           target = static_cast<std::uint32_t>(static_cast<std::int64_t>(cur) + width + rel);

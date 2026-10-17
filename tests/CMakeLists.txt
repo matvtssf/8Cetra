@@ -159,6 +159,13 @@ add_executable(volume_lane volume_lane.cpp)
 target_link_libraries(volume_lane PRIVATE akseq_core)
 target_compile_options(volume_lane PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME volume_lane COMMAND volume_lane)
+# One render() call across a counted loop's end (CORE-05). TIMEOUT turns the old code's non-returning
+# wrap into a failure instead of a hung suite.
+add_executable(loop_render loop_render.cpp)
+target_link_libraries(loop_render PRIVATE akseq_core)
+target_compile_options(loop_render PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME loop_render COMMAND loop_render)
+set_tests_properties(loop_render PROPERTIES TIMEOUT 60)
 add_executable(loop_regions loop_regions.cpp)
 target_link_libraries(loop_regions PRIVATE akseq_core)
 target_compile_options(loop_regions PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)

@@ -329,7 +329,8 @@ class Player {
   // than one voice (docs/22 3.4) a track-indexed accessor will be needed; today the track-to-voice
   // mapping is the identity, so `voice == track` holds.
   [[nodiscard]] std::uint16_t voicePitch(std::size_t voice) const noexcept {
-    return voice < voicePitches_.size() ? static_cast<std::uint16_t>(voicePitches_[voice]) : 0;
+    return voice < voicePitches_.size() ? voicePitches_[voice].load(std::memory_order_relaxed)
+                                        : static_cast<std::uint16_t>(0);
   }
   // ---------------------------------------------------------------------------
   // THE CUE TRACE (docs/47): what this player emitted, frame-stamped
@@ -704,8 +705,8 @@ class Player {
     seekRequested_.store(true, std::memory_order_relaxed);
   }
 
-  // The song's own loop point, if the decoder found one (tick), else 0.
-  [[nodiscard]] std::uint32_t loopTick() const noexcept { return loopTick_; }
+  // (The old `loopTick()` accessor returned a member nothing ever assigned; the loop machinery uses
+  // loopStartTick_/loopEndTick_. Removed rather than left as a getter that always answered 0 -- CORE-12.)
 
  private:
   // Order matters: cues that share a frame are applied in this order, so Adsr sits before NoteOn — an
@@ -1000,7 +1001,7 @@ class Player {
   double secondsPerTick_ = 0.0;
   std::vector<TempoPoint> tempoMap_;
   double totalSeconds_ = 0.0;
-  std::uint32_t loopTick_ = 0;
+  // (loopTick_ removed with loopTick(): nothing assigned it -- CORE-12.)
   // The declared window, in frames. `windowLengthFrames_` is 0 when no window was given, which is why
   // the loop guard tests against it explicitly rather than treating 0 as "loop for no time".
   std::uint64_t windowLengthFrames_ = 0;
@@ -1155,7 +1156,10 @@ class Player {
   // "tearing" on a value the hardware also writes whole; reading a stale-but-whole pitch is correct and
   // reading a torn one is not, so the cheaper non-atomic store is the better trade here. It is written
   // in the same publish block as the levels, on the render thread.
-  std::array<std::uint16_t, 24> voicePitches_{};
+  // CORE-18: the write happens on the render thread while `voicePitch()` is called from the UI/MCP
+  // thread. A torn 16-bit read was argued to be acceptable in practice, but it is still a data race
+  // under the C++ memory model; an atomic load/store costs nothing measurable at this rate.
+  std::array<std::atomic<std::uint16_t>, 24> voicePitches_{};
   std::uint64_t totalFrames_ = 0;
   std::uint64_t notesTriggered_ = 0;
   std::uint64_t notesEnded_ = 0;

@@ -1649,7 +1649,16 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
 }
 
 std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
-  if (directArticulation_.has_value()) return *directArticulation_;
+  // CORE-17: a direct articulation is a caller-supplied index into the bank (or the six-entry preview
+  // table when there is no bank). It is validated here rather than trusted: the only current caller
+  // bounds it first, but a second caller would otherwise index out of range, and a future bank with
+  // more than 256 articulations also silently wraps the uint8 field it is stored in.
+  if (directArticulation_.has_value()) {
+    const std::size_t direct = *directArticulation_;
+    const std::size_t limit =
+        (bank_ && !bank_->empty()) ? bank_->articulationCount() : static_cast<std::size_t>(6);
+    if (direct < limit) return direct;
+  }
   const std::size_t p = static_cast<std::size_t>(program < 0 ? 0 : program);
   if (!bank_ || bank_->empty()) return p % 6;
   if (isOwa_ && p >= 53 && p <= 58 && bank_->articulationCount() >= 99) {
@@ -1887,6 +1896,14 @@ std::size_t Player::peekCues(std::uint64_t cursor, CueRecord* out, std::size_t m
     const std::uint64_t s = from + i;
     out[i] = (*ring)[static_cast<std::size_t>(s % kCueTraceCapacity)];
   }
+  // CORE-09: a seqlock needs the reader's second check. Without it a reader lapped by the writer copied
+  // a slot mid-overwrite (half old record, half new), which is a data race, not merely a stale record.
+  // If the sequence moved while copying, discard the batch: the caller retries and nothing torn escapes.
+  if (cueTraceSeq_.load(std::memory_order_acquire) != seq) {
+    if (next != nullptr) *next = cursor;
+    if (skipped != nullptr) *skipped = 0;
+    return 0;
+  }
   if (next != nullptr) *next = from + want;
   return want;
 }
@@ -1941,6 +1958,12 @@ std::size_t Player::peekModulation(std::uint64_t cursor, ModRecord* out, std::si
       std::min<std::uint64_t>(seq - from, std::min<std::uint64_t>(max, kCueTraceMaxRead)));
   for (std::size_t i = 0; i < want; ++i) {
     out[i] = (*ring)[static_cast<std::size_t>((from + i) % kModTraceCapacity)];
+  }
+  // CORE-09, same second check as peekCues: discard a batch the writer lapped mid-copy.
+  if (modTraceSeq_.load(std::memory_order_acquire) != seq) {
+    if (next != nullptr) *next = cursor;
+    if (skipped != nullptr) *skipped = 0;
+    return 0;
   }
   if (next != nullptr) *next = from + want;
   return want;
@@ -2879,6 +2902,13 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   }
 
   std::size_t done = 0;
+  // THE CUE-TIMELINE CURSOR FOR THIS BUFFER (audit CORE-05). It is advanced by each rendered chunk and
+  // rewound on a loop wrap, unlike `framesRendered_`, which is only written at the end of the call.
+  // Using `framesRendered_ + done` in the wrap test subtracted the loop length from the START-OF-CALL
+  // value: a single call that crossed the loop end (renderPcm renders the whole song in one call)
+  // underflowed the uint64, and after the wrap the overshoot was added twice because `resetToLoopStart`
+  // set the cursor to the loop start while `done` still carried the whole buffer.
+  std::uint64_t cueCursor = framesRendered_;
   // The ELAPSED frame this buffer starts at. Monotonic, so it is the same whether the caller renders
   // the whole song in one call or a thousand frames at a time - which is the property the export
   // depends on.
@@ -2893,13 +2923,19 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     const std::uint64_t loopLimit =
         windowLengthFrames_ > 0 ? windowLengthFrames_ : ~static_cast<std::uint64_t>(0);
     if (loopEnabled_ && loopEndFrame_ > loopStartFrame_ &&
-        elapsedFrames_ + done < loopLimit && framesRendered_ + done >= loopEndFrame_) {
-      framesRendered_ -= static_cast<std::uint64_t>(loopEndFrame_ - loopStartFrame_);
+        elapsedFrames_ + done < loopLimit && cueCursor >= loopEndFrame_) {
+      // KEEP THE OVERSHOOT: the section re-enters at the loop start plus however far past the loop end
+      // this chunk already is. `resetToLoopStart` restores the voice/cue state and sets the cursor to
+      // the loop start; the cursor is then re-seated with the overshoot, and the rest of this buffer
+      // renders from there.
+      const std::uint64_t overshoot = cueCursor - loopEndFrame_;
       ++loopCount_;
       resetToLoopStart();
+      cueCursor = static_cast<std::uint64_t>(loopStartFrame_) + overshoot;
+      framesRendered_ = cueCursor;
       continue;
     }
-    const std::uint64_t current = framesRendered_ + done;
+    const std::uint64_t current = cueCursor;
     while (nextCue_ < cues_.size() && cues_[nextCue_].frame <= current) {
       apply(cues_[nextCue_]);
       // RECORD AFTER APPLYING, and with `current` rather than the cue's own frame: `apply` has just written
@@ -3063,6 +3099,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       }
     }
     done += chunk;
+    cueCursor += chunk;
     // Advance the modulation to the frame the next chunk starts at - but ONLY when that frame is a
     // step boundary. A caller's chunk can end mid-step, and applying the LFO there would sample it
     // at a point that depends on where the call happened to stop.
@@ -3148,11 +3185,12 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // And the pitch register, for the same reason and in the same pass. This is the value the chip is
     // actually playing at, so a pitch effect can be asserted on rather than estimated from audio.
     for (std::size_t v = 0; v < voicePitches_.size(); ++v) {
-      voicePitches_[v] =
-          v < chip_.voices.size() ? chip_.voices[v].pitch : static_cast<std::uint16_t>(0);
+      voicePitches_[v].store(
+          v < chip_.voices.size() ? chip_.voices[v].pitch : static_cast<std::uint16_t>(0),
+          std::memory_order_relaxed);
     }
   }
-  framesRendered_ += frames;
+  framesRendered_ = cueCursor;
   elapsedFrames_ += frames;
   if (songEnded()) finished_ = true;
 }
@@ -3192,7 +3230,12 @@ bool writeWav(const std::string& path, const std::vector<std::int16_t>& pcm,
   std::ofstream out(path, std::ios::binary);
   if (!out) return false;
 
-  const std::uint32_t dataBytes = static_cast<std::uint32_t>(pcm.size() * sizeof(std::int16_t));
+  // CORE-20: RIFF sizes are 32-bit. Reject an oversized render instead of truncating the header and
+  // writing a file whose payload disagrees with its own length fields (~3 h of 44.1 kHz stereo).
+  const std::uint64_t dataBytes64 =
+      static_cast<std::uint64_t>(pcm.size()) * sizeof(std::int16_t);
+  if (dataBytes64 > 0xFFFFFFFFull - 36u) return false;
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(dataBytes64);
   const std::uint32_t riffBytes = 36u + dataBytes;
   const std::uint16_t channels = 2;
   const std::uint16_t bitsPerSample = 16;
