@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **19 / 20** | CORE-11 (generated table in public header) — deliberate refactor deferred |
 | `03-ui-app-bugs.md` | **22 / 27** | UI-04 remainder (render still on the GUI thread), UI-22/25/26 |
-| `04-tests-tools-build-bugs.md` | **23 / 55** | T-14 (other CWD uses), S-02, H-01..H-05 and the remaining MEDIUM/LOW |
+| `04-tests-tools-build-bugs.md` | **24 / 55** | S-02, H-01..H-05 and the remaining MEDIUM/LOW |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -87,7 +87,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
 | T-08 | `ff5_convert` and `ff5_adsr_conversion` return 3 when any named FF5 fixture is absent, so a partial fixture set is SKIP, not PASS | `ad7a957` |
-| T-14 (partial) | `ff5_adsr_conversion` used the relative `"FF5SNES"` and ignored `AKSEQ_FF5_DIR`, which is why ctest skipped it; it now uses the compile-time path. Other source-tree `WORKING_DIRECTORY` usages remain | `ad7a957` |
+| T-14 | nine tests no longer rely on the source tree as CWD: seven FF6 tests use `AKSEQ_FF6_DIR`, `ff5_walkable_export` uses `AKSEQ_FF5_DIR`, and `snes_auto_bank`/`ff8_import` (already absolute) lost their `WORKING_DIRECTORY`. `snes_import_driver` keeps it deliberately — its driver reads relative fixture names, matching the shipped application | `e6ede36` |
 
 ## Verification at this snapshot
 
@@ -108,9 +108,8 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 - UI-04 remainder: the key-off render no longer holds the audio mutex, but it is still on the GUI thread —
   a pending-swap handshake with `mixAudition` would move it fully off. UI-22 (giant `main()`), UI-25
   (hardcoded fonts/sizes), UI-26 (retired Win32 shell under `app/`).
-- 04 T-14 (the remaining source-tree `WORKING_DIRECTORY` registrations), S-02 (patch scripts that rewrite
-  sources), H-01..H-05 (repo hazards: root `.obj`, scratch size, four build trees, root clutter, untracked
-  test sources).
+- 04 S-02 (patch scripts that rewrite sources; they live in untracked `scratch/`), H-01..H-05 (repo hazards:
+  root `.obj`, scratch size, four build trees, root clutter, untracked test sources).
 - CORE-11 (generated FF5 table in a public header).
 - The cleanup programme from report 01 (dist rotation, scratch archive, stale build trees, root `.obj`,
   LOOPAUDITION, `test.cwz`, docs de-bloat, untracking) — queued and waiting for the user's go-ahead;
