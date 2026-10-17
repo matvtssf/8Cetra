@@ -452,6 +452,149 @@ NesBankSample synthesizeNesVoice(NesVoiceKind kind, int period, double sampleRat
   return synthesizeNesPulse(NesPulseDuty::Duty50, period, sampleRate, unityKey, amplitude);
 }
 
+// A HIGHER-ROOTED COPY OF A GENERATED CYCLE — see nes_bank.h for why the copy is decimated instead of
+// synthesized from a rounded period: the content must be EXACTLY 2^octaves x the base's, or a note
+// crossing the articulation boundary jumps in pitch by the period's own rounding error (up to ~9 cents
+// at the +2 copy, where a cycle is only ~42 samples).
+NesBankSample nesOctaveCopyOf(const NesBankSample& base, int octaves) {
+  if (octaves <= 0 || base.pcm.empty()) return base;
+  const double scale = std::pow(2.0, static_cast<double>(octaves));
+  const std::size_t baseLength = base.pcm.size();
+  // The generator's own floors (8 samples for a pulse, 32 for the triangle) are per synthesis; a copy is
+  // only asked for by the shipped specs, where the decimated cycle is comfortably above both.
+  const std::size_t length =
+      std::max<std::size_t>(8u, static_cast<std::size_t>(std::lround(static_cast<double>(baseLength) / scale)));
+
+  NesBankSample copy = base;
+  copy.pcm.assign(length, 0);
+  const double sourcePerOutput = static_cast<double>(baseLength) / static_cast<double>(length);
+  for (std::size_t i = 0; i < length; ++i) {
+    const double position = static_cast<double>(i) * sourcePerOutput;
+    const std::size_t i0 = static_cast<std::size_t>(position) % baseLength;
+    const std::size_t i1 = (i0 + 1) % baseLength;  // the cycle is periodic, so the tail wraps to the head
+    const double frac = position - std::floor(position);
+    const double value = (1.0 - frac) * static_cast<double>(base.pcm[i0]) +
+                         frac * static_cast<double>(base.pcm[i1]);
+    copy.pcm[i] = clampToPcm(value);
+  }
+  copy.hz = base.hz * scale;
+  copy.unityKey = base.unityKey + 12 * octaves;
+  copy.fineTuneCents = 0;
+  if (copy.hz > 0.0) {
+    copy.fineTuneCents = measuredFineTune(
+        copy.hz, copy.sampleRate / static_cast<double>(copy.pcm.size()));
+  }
+  // The base is one looped cycle starting at sample 0; the copy keeps that geometry.
+  copy.looped = base.looped;
+  copy.loopStartSample = base.looped ? 0 : -1;
+  return copy;
+}
+
+int appendNesHighVoiceCopies(std::vector<NesBankVoiceSpec>& specs, int maxOctaves) {
+  int appended = 0;
+  const std::size_t baseCount = specs.size();
+  for (int octaves = 1; octaves <= maxOctaves; ++octaves) {
+    for (std::size_t i = 0; i < baseCount; ++i) {
+      const NesBankVoiceSpec& base = specs[i];
+      if (base.octaveCopy != 0) continue;
+      const NesVoiceIndex voice = nesVoiceIndexOf(base.kind);
+      if (static_cast<int>(voice) > static_cast<int>(NesVoiceIndex::Triangle)) continue;
+      NesBankVoiceSpec copy = base;
+      copy.octaveCopy = octaves;
+      copy.program = nesHighProgramNumber(voice, octaves);
+      copy.name = (base.name.empty() ? kindName(base.kind) : base.name) + " +" +
+                  std::to_string(octaves);
+      specs.push_back(std::move(copy));
+      ++appended;
+    }
+  }
+  return appended;
+}
+
+NesHighPrograms nesHighProgramsForSpecs(std::span<const NesBankVoiceSpec> specs) {
+  NesHighPrograms high;
+  for (const NesBankVoiceSpec& spec : specs) {
+    const int voice = static_cast<int>(nesVoiceIndexOf(spec.kind));
+    if (voice > static_cast<int>(NesVoiceIndex::Triangle)) continue;  // noise/kick need no copies
+    // The triangle's synthesis declares its own octave-down key (`synthesizeNesTriangle`); every other
+    // voice's declared key is the spec's. A copy's content sits 12 per octave above that.
+    const int declaredBase = spec.kind == NesVoiceKind::Triangle ? spec.unityKey - 12 : spec.unityKey;
+    const int unity = declaredBase + 12 * spec.octaveCopy;
+    if (spec.octaveCopy == 0) {
+      high.baseCeiling[voice] =
+          std::max(high.baseCeiling[voice], unity + kNesHighReachSemitones);
+    } else if (spec.program >= 0) {
+      high.copies[voice].push_back(NesHighCopy{spec.program, unity + kNesHighReachSemitones});
+    }
+  }
+  for (auto& copies : high.copies) {
+    std::sort(copies.begin(), copies.end(),
+              [](const NesHighCopy& a, const NesHighCopy& b) { return a.lastKey < b.lastKey; });
+  }
+  return high;
+}
+
+std::vector<NesBankVoiceSpec> nesImportVoiceSpecs() {
+  // FF3's C4: the cycles are generated at a useful pitch (docs/60 §2 measures the reach this gives).
+  constexpr int kReferencePeriod = 428;
+  std::vector<NesBankVoiceSpec> specs = {
+      {NesVoiceKind::Pulse12, "pulse12", kReferencePeriod, 60},
+      {NesVoiceKind::Pulse25, "pulse25", kReferencePeriod, 60},
+      {NesVoiceKind::Pulse50, "pulse50", kReferencePeriod, 60},
+      {NesVoiceKind::Pulse75, "pulse75", kReferencePeriod, 60},
+      {NesVoiceKind::Triangle, "triangle", kReferencePeriod, 60},
+      {NesVoiceKind::NoisePlaceholder, "noise", 253, 69},  // ~440 Hz sine
+      // THE SIXTEEN 2A03 NOISE PERIOD CODES, each its own PCM voice. The shared SPU noise generator has
+      // sixteen rates an OCTAVE apart while the 2A03's periods are not, so the calibrated clock (408 cents
+      // mean error over the codes Battle 2 uses) is as close as it can come; a voice that plays the
+      // hardware's own LFSR sequence has no such limit. THE UNITY KEY IS THE NOTE KEY the import emits for
+      // that code (`kDrumKey + code` = 24 + code), so the sample plays at step 1.0 and the step rate baked
+      // into its samples IS the 2A03's.
+      {NesVoiceKind::NoiseCode, "noise0", 0, 24},
+      {NesVoiceKind::NoiseCode, "noise1", 1, 25},
+      {NesVoiceKind::NoiseCode, "noise2", 2, 26},
+      {NesVoiceKind::NoiseCode, "noise3", 3, 27},
+      {NesVoiceKind::NoiseCode, "noise4", 4, 28},
+      {NesVoiceKind::NoiseCode, "noise5", 5, 29},
+      {NesVoiceKind::NoiseCode, "noise6", 6, 30},
+      {NesVoiceKind::NoiseCode, "noise7", 7, 31},
+      {NesVoiceKind::NoiseCode, "noise8", 8, 32},
+      {NesVoiceKind::NoiseCode, "noise9", 9, 33},
+      {NesVoiceKind::NoiseCode, "noise10", 10, 34},
+      {NesVoiceKind::NoiseCode, "noise11", 11, 35},
+      {NesVoiceKind::NoiseCode, "noise12", 12, 36},
+      {NesVoiceKind::NoiseCode, "noise13", 13, 37},
+      {NesVoiceKind::NoiseCode, "noise14", 14, 38},
+      {NesVoiceKind::NoiseCode, "noise15", 15, 39},
+      // THE SAME SIXTEEN CODES ON THE PERIODIC TAP (bit0 XOR bit6, 93 steps), selected by bit 7 of the
+      // note's code - the FF3 table's periodic rows. Same unity keys, same reasoning: step 1.0, rate in
+      // the samples.
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP0", 0, 24},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP1", 1, 25},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP2", 2, 26},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP3", 3, 27},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP4", 4, 28},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP5", 5, 29},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP6", 6, 30},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP7", 7, 31},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP8", 8, 32},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP9", 9, 33},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP10", 10, 34},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP11", 11, 35},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP12", 12, 36},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP13", 13, 37},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP14", 14, 38},
+      {NesVoiceKind::NoiseCodePeriodic, "noiseP15", 15, 39},
+      // THE KICK'S UNITY KEY IS THE KEY ITS NOTES ARRIVE ON. The kick lands on the drum record's relative
+      // note (kDrumKey = 24) and there is no drum-kit record for an imported NES sequence, so the note goes
+      // down the melodic path: with unity key 0 the 7.4 ms drum was played FOUR TIMES TOO FAST - a 1.8 ms
+      // tick, which is the user's "it plays, but it's very very soft". Unity key 24 plays the synthesized
+      // drum at its own rate.
+      {NesVoiceKind::Kick, "kick", 0, 24},
+  };
+  return specs;
+}
+
 NesBank buildNesBank(std::span<const NesBankVoiceSpec> specs, double sampleRate,
                      std::uint32_t spuBase) {
   NesBank bank;
@@ -460,6 +603,7 @@ NesBank buildNesBank(std::span<const NesBankVoiceSpec> specs, double sampleRate,
   bank.voices.reserve(specs.size());
   for (const NesBankVoiceSpec& spec : specs) {
     NesBankSample sample = synthesizeNesVoice(spec.kind, spec.period, sampleRate, spec.unityKey);
+    if (spec.octaveCopy > 0) sample = nesOctaveCopyOf(sample, spec.octaveCopy);
 
     // THE LOOP MUST BE A WHOLE NUMBER OF SPU BLOCKS, OR ITS PITCH IS WRONG.
     //
@@ -518,6 +662,8 @@ NesBank buildNesBank(std::span<const NesBankVoiceSpec> specs, double sampleRate,
     voice.pcmSamples = sample.pcm.size();
     voice.blocks = stream.blocks;
     voice.adsrFields = spec.adsrFields;
+    voice.program = spec.program;
+    voice.octaveCopy = spec.octaveCopy;
     cursor += static_cast<std::uint32_t>(voice.blocks.size());
     bank.voices.push_back(std::move(voice));
   }
@@ -584,11 +730,25 @@ std::shared_ptr<const akseq::play::AkaoBank> buildNesBankForImport(const NesBank
         bank.voices[i].kind == NesVoiceKind::NoiseCodePeriodic) {
       continue;
     }
+    // AN OCTAVE COPY HAS ITS OWN PROGRAM NUMBER AND MUST NOT CLAIM THE KIND'S SLOTS: it shares its base
+    // voice's `kind`, so letting it through the loop below would point every one of that voice's sixteen
+    // programs at the copy — the whole line would sound an octave up and out of register.
+    if (bank.voices[i].program >= 0) continue;
     const NesVoiceIndex voiceIndex = contractVoiceOf(bank.voices[i].kind);
     for (int instrument = 0; instrument < kNesInstrumentsPerVoice; ++instrument) {
       akao->programMap[static_cast<std::size_t>(nesProgramNumber(voiceIndex, instrument))] =
           static_cast<std::int32_t>(i);
     }
+  }
+  // AND THE OCTAVE COPIES ARE REACHABLE BY THE NUMBER THE IMPORTER BAKED INTO THE SEQUENCE. This is the
+  // other half of `nesHighProgramNumber`: a copy's spec names its program, so `0xA1` with that operand
+  // selects it — in this player and, because `replaceBankInImage` writes its records indexed by PROGRAM,
+  // in the exported PSF's driver too.
+  for (std::size_t i = 0; i < bank.voices.size(); ++i) {
+    if (bank.voices[i].program < 0) continue;
+    const std::size_t program = static_cast<std::size_t>(bank.voices[i].program);
+    if (program >= akao->programMap.size()) continue;
+    akao->programMap[program] = static_cast<std::int32_t>(i);
   }
   // AND HERE THEY ARE REACHED: the NOISE voice's own sixteen instrument slots name the sixteen 2A03 period
   // codes, so a sequence asks for a code's exact noise by program number. This is what makes the imported

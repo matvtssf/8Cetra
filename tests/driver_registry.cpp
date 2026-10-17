@@ -329,6 +329,44 @@ int main() {
     Check(!driverById("ff3")->legatoMode, "FF3 likewise");
   }
 
+  // --- MULTISAMPLE: FF8/FF9 ONLY, AND THE 2A03 IMPORT READS THE ANSWER -----------------------
+  //
+  // The user's framing (docs/60): "in FF7's engine we need to bake higher sample patch changes into the
+  // sequence. BUT ... FF8 and FF9 ... have multisample support". The 2A03 import asks the output driver
+  // this one question — can an instrument span several samples by key? — and bakes the high-note
+  // ProgramChanges only when the answer is no. The compile-time asserts check the format law; this pins
+  // the DATA, so a row edited later fails here by name.
+  {
+    int multisampleRows = 0;
+    for (const MusicSystemDriver& driver : drivers()) {
+      if (!driver.multisample) continue;
+      ++multisampleRows;
+      Check(akaoVersionFamily(driver.akaoVersion) == AkaoVersionFamily::Ps1 &&
+                driver.akaoVersion >= AkaoVersion::V3_0,
+            "a driver claiming multisample is PlayStation VERSION_3_0 or later, where instruments span "
+            "samples (below that boundary one articulation is one sample with one root)");
+    }
+    Check(multisampleRows == 2, "exactly two drivers claim multisample instruments");
+    Check(driverById("ff8")->multisample, "FF8's VERSION_3_1 instruments are multisample");
+    Check(driverById("ff9")->multisample, "FF9's VERSION_3_2 instruments are multisample");
+    // THE ONE-SAMPLE ROWS. FF4/FF5/FF6's AKAO SNES generations and FF7's VERSION_1_0 all address one
+    // sample per articulation, which is why the 2A03 import's octave copies exist at all.
+    Check(!driverById("ff7")->multisample,
+          "FF7 is one sample per articulation, so the ff123 import must bake the high ProgramChanges");
+    Check(!driverById("ff4")->multisample, "FF4 (SNES AKAO V1) is one sample per articulation");
+    Check(!driverById("ff5")->multisample, "FF5 likewise");
+    Check(!driverById("ff6")->multisample, "FF6 likewise");
+    Check(!driverById("ff1")->multisample, "FF1 is a 2A03 source, not an AKAO target");
+    Check(!driverById("ff2")->multisample, "FF2 likewise");
+    Check(!driverById("ff3")->multisample, "FF3 likewise");
+    // AND THE IMPORT READS IT. The running driver is FF7 today, so its answer must be "bake them", and
+    // the helper the shell calls must agree with the flag rather than duplicate it.
+    Check(theRunningDriverNeedsBakedHighSamples(),
+          "the driver this build plays needs the high samples baked into the sequence");
+    Check(theRunningDriverNeedsBakedHighSamples() == !defaultDriver().multisample,
+          "and that answer is the default driver's own multisample flag, not a second rule");
+  }
+
   // --- ids and labels ------------------------------------------------------------------------
   for (const MusicSystemDriver& driver : drivers()) {
     const bool titleIsKey = driver.title.substr(0, 7) == "driver.";

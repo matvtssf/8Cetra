@@ -673,6 +673,147 @@ void noiseVoiceTests() {
         "both code voices carry samples");
 }
 
+// =============================================================================
+// THE HIGHER-ROOTED COPIES — docs/60. A one-sample driver clips its pitch register above 4x unity, so a
+// note above the articulation's +24 semitones pins and sounds flat. The bank carries the same waveform an
+// octave and two octaves up, and the sequence selects it with an `0xA1 ProgramChange` (nes_to_akao.h).
+// This test pins the BANK half of that contract:
+//
+//   1. the copy's content is EXACTLY 2^k x the base's (the decimation is what makes a boundary crossing
+//      pitch-continuous, so a copy synthesized from a rounded period would be the wrong design);
+//   2. its unity key moves up 12 per octave and its tuning is corrected against the doubled frequency;
+//   3. it is LOOPED on the block grid, so the SPU plays the copy's pitch and not its padding;
+//   4. the program numbers resolve in the bank's map, and the base voice's own slots are NOT taken over;
+//   5. the registry's ceilings and choices cover the whole range the three ROMs measure (docs/60 §2:
+//      pulses to 106, triangle to 86) and say honestly when a key is above every copy.
+void highCopyTests() {
+  std::printf(" high-rooted copies (docs/60)\n");
+  namespace nes = akseq::codec::nes;
+
+  // ---- 1/2. THE GENERATION, MEASURED ON ONE PULSE CYCLE ----
+  const auto base = synthesizeNesPulse(NesPulseDuty::Duty50, 428, kSampleRate, 60);
+  const auto up1 = nes::nesOctaveCopyOf(base, 1);
+  const auto up2 = nes::nesOctaveCopyOf(base, 2);
+  checkEq(up1.unityKey, base.unityKey + 12, "the +1 copy's unity key is an octave above the base's");
+  checkEq(up2.unityKey, base.unityKey + 24, "and the +2 copy's is two octaves above");
+  checkNear(up1.hz, base.hz * 2.0, 1e-9, "the +1 copy's content frequency is EXACTLY double the base's");
+  checkNear(up2.hz, base.hz * 4.0, 1e-9, "and the +2 copy's exactly quadruple");
+  checkNear(static_cast<double>(up1.pcm.size()),
+            static_cast<double>(base.pcm.size()) / 2.0, 1.0,
+            "the +1 copy is the base cycle decimated to half its samples");
+  checkNear(static_cast<double>(up2.pcm.size()),
+            static_cast<double>(base.pcm.size()) / 4.0, 1.0,
+            "and the +2 copy to a quarter");
+  // THE PITCH-CONTINUITY IDENTITY, stated as a cent error on the SOUNDING pitch at a key both play: the
+  // copy doubles the content AND raises the root by twelve, so the two cancel exactly.
+  {
+    const double baseSound = base.hz * std::pow(2.0, (84.0 - base.unityKey) / 12.0);
+    const double copySound = up1.hz * std::pow(2.0, (84.0 - up1.unityKey) / 12.0);
+    const double cents = 1200.0 * std::log2(copySound / baseSound);
+    checkNear(cents, 0.0, 1e-6, "a copy sounds at the SAME pitch as the base at the same key");
+  }
+  // AND THE TUNING FIELD STILL CANCELS THE CYCLE'S OWN QUANTISATION, for the copy as for the base.
+  checkNear(nesSampleTuningCents(up1, up1.unityKey) - static_cast<double>(up1.fineTuneCents), 0.0, 0.5,
+            "the +1 copy's fine tune cancels its cycle-length quantisation (within half a cent)");
+  checkNear(nesSampleTuningCents(up2, up2.unityKey) - static_cast<double>(up2.fineTuneCents), 0.0, 0.5,
+            "the +2 copy's too");
+
+  // ---- 3. THE PLACED BANK ----
+  // The shipped import's 39 base voices plus the ten copies; the copies must appear AFTER the base ones
+  // so every articulation index the importer already wrote stays put.
+  std::vector<NesBankVoiceSpec> specs = nes::nesImportVoiceSpecs();
+  checkEq(static_cast<long long>(specs.size()), 39, "the faithful bank is 39 base voices");
+  const int appended = nes::appendNesHighVoiceCopies(specs);
+  checkEq(appended, 10, "the single-sample target appends ten copies (five voices x two octaves)");
+  checkEq(static_cast<long long>(specs.size()), 49, "49 voices in the copied bank");
+  checkEq(static_cast<long long>(specs[0].program), -1, "the base voices keep no explicit program slot");
+  checkEq(static_cast<long long>(specs[39].octaveCopy), 1, "the +1 copies start at index 39");
+  checkEq(static_cast<long long>(specs[39].program), nes::kNesHighProgramBase, "the first copy's program is the block's base");
+  checkEq(static_cast<long long>(specs[43].program), nes::kNesHighProgramBase + 4,
+          "and the fifth voice's +1 copy takes the last +1 program");
+  checkEq(static_cast<long long>(specs[44].octaveCopy), 2, "the +2 copies start at index 44");
+  checkEq(static_cast<long long>(specs[44].program), nes::kNesHighProgramBase + nes::kNesHighProgramOctaveStep,
+          "the +2 block starts one octave-step up");
+  checkEq(static_cast<long long>(specs[48].program), nes::kNesHighProgramBase + nes::kNesHighProgramCount - 1,
+          "and its last voice's program is the scheme's last");
+
+  const auto bank = nes::buildNesBank(specs, kSampleRate, 0x1000);
+  checkEq(static_cast<long long>(bank.voices.size()), 49,
+          "the built bank holds every base voice and every copy");
+  for (std::size_t i = 39; i < bank.voices.size(); ++i) {
+    const auto& voice = bank.voices[i];
+    checkEq(voice.program, specs[i].program, "each copy carries its explicit program into the bank");
+    check(voice.looped, "a copy is a looped cycle, like its base");
+    checkEq(static_cast<long long>((voice.spuLoop - voice.spuStart) % 16), 0,
+            "and its loop lands on a whole 16-byte SPU block, so the copy's pitch is the copy's own");
+  }
+  const auto akao = nes::buildNesBankForImport(bank);
+  checkEq(static_cast<long long>(akao->articulationForProgram(nes::kNesHighProgramBase)), 39,
+          "the +1 program of the first voice resolves to the +1 articulation");
+  checkEq(static_cast<long long>(akao->articulationForProgram(nes::kNesHighProgramBase + 4)), 43,
+          "and the fifth voice's +1 program to its own copy");
+  checkEq(static_cast<long long>(akao->articulationForProgram(
+                     nes::kNesHighProgramBase + nes::kNesHighProgramOctaveStep)), 44, "the +2 block resolves to the +2 articulations");
+  checkEq(static_cast<long long>(akao->articulationForProgram(nesProgramNumber(NesVoiceIndex::Pulse12, 0))), 0,
+          "the base voice's own sixteen programs still name the BASE, not the copy");
+  checkEq(static_cast<long long>(akao->articulationForProgram(nesProgramNumber(NesVoiceIndex::Kick, 0))), 38,
+          "the kick's used program still names the kick");
+  // THE REGISTER, END TO END: at key 84 the base is already clipped (0x3FFF instead of 0x4000) while the
+  // copy plays well inside its range; the SOUNDING pitches must agree within the register's own rounding.
+  // The sounding frequency is the REALIZED content (the cycle's own rate, `sampleRate / samples`) times
+  // the register, because that is what the SPU multiplies. `NesBankVoice::hz` is the intended law
+  // frequency the fine tune corrects TO, so multiplying that by the fine-corrected register would count
+  // the correction twice.
+  {
+    const std::uint16_t basePitch = akao->pitchFor(84, 0, static_cast<unsigned>(kSampleRate));
+    const std::uint16_t copyPitch = akao->pitchFor(84, 39, static_cast<unsigned>(kSampleRate));
+    const double baseRealized = kSampleRate / static_cast<double>(base.pcm.size());
+    const double copyRealized = kSampleRate / static_cast<double>(up1.pcm.size());
+    const double baseSound = baseRealized * static_cast<double>(basePitch) / 4096.0;
+    const double copySound = copyRealized * static_cast<double>(copyPitch) / 4096.0;
+    const double cents = 1200.0 * std::log2(copySound / baseSound);
+    std::printf("    key 84: base 0x%04X (%.2f Hz), +1 copy 0x%04X (%.2f Hz) -> %+.2f cents\n", basePitch,
+                baseSound, copyPitch, copySound, cents);
+    checkNear(cents, 0.0, 1.0,
+              "at the base's ceiling the copy sounds the same pitch (within the register's rounding)");
+  }
+
+  // ---- 4. THE REGISTRY THE CODEC CONSUMES ----
+  const NesBankVoiceSpec baseOnly[] = {
+      {NesVoiceKind::Pulse12, "pulse12", 428, 60},
+      {NesVoiceKind::Triangle, "triangle", 428, 60},
+  };
+  std::vector<NesBankVoiceSpec> twoVoiceSpecs(std::begin(baseOnly), std::end(baseOnly));
+  nes::appendNesHighVoiceCopies(twoVoiceSpecs);
+  const auto high = nes::nesHighProgramsForSpecs(twoVoiceSpecs);
+  checkEq(static_cast<long long>(high.baseCeiling[0]), 84, "a pulse rooted at key 60 reaches key 84");
+  checkEq(static_cast<long long>(high.baseCeiling[4]), 72, "a triangle rooted at 48 reaches key 72");
+  checkEq(static_cast<long long>(high.copies[0].size()), 2, "the pulse has two copies");
+  checkEq(static_cast<long long>(high.copies[0][0].program), nes::kNesHighProgramBase, "the +1 copy is first (ascending reach)");
+  checkEq(static_cast<long long>(high.copies[0][0].lastKey), 96, "and reaches key 96");
+  checkEq(static_cast<long long>(high.copies[0][1].lastKey), 108, "the +2 copy reaches key 108, past the ROMs' top note");
+  checkEq(static_cast<long long>(high.copies[4][0].lastKey), 84, "the triangle's +1 copy reaches key 84");
+  checkEq(static_cast<long long>(high.copies[4][1].lastKey), 96, "and its +2 copy key 96 (the ROMs top out at 86)");
+  // THE CHOICE, for every boundary the ROM census found.
+  const auto choice = [&high](int voice, int key) { return nes::nesHighChoiceForKey(high, voice, key); };
+  checkEq(static_cast<long long>(choice(0, 84).program), -1, "a note at the pulse ceiling needs no copy");
+  checkEq(static_cast<long long>(choice(0, 85).program), nes::kNesHighProgramBase, "one key above it takes the +1 copy");
+  checkEq(static_cast<long long>(choice(0, 96).program), nes::kNesHighProgramBase, "the +1 copy covers up to key 96");
+  checkEq(static_cast<long long>(choice(0, 97).program), nes::kNesHighProgramBase + nes::kNesHighProgramOctaveStep,
+          "and key 97 takes the +2");
+  checkEq(static_cast<long long>(choice(0, 106).program), nes::kNesHighProgramBase + nes::kNesHighProgramOctaveStep,
+          "FF3's highest pulse note (key 106) is covered");
+  check(choice(0, 109).program >= 0,
+          "a key above every copy still returns the highest copy");
+  check(choice(0, 109).aboveAllCopies, "and says it is above every copy, so the codec can tally it");
+  checkEq(static_cast<long long>(choice(4, 72).program), -1, "a triangle note at its ceiling needs no copy");
+  checkEq(static_cast<long long>(choice(4, 73).program), nes::kNesHighProgramBase + 4, "one above takes the triangle's +1");
+  checkEq(static_cast<long long>(choice(4, 85).program), nes::kNesHighProgramBase + 4 + nes::kNesHighProgramOctaveStep,
+          "a triangle note above 84 takes the +2 copy (FF3 reaches 86)");
+  checkEq(static_cast<long long>(choice(5, 106).program), -1, "the noise voice has no copies, so nothing is folded there");
+  checkEq(static_cast<long long>(choice(0, 40).program), -1, "and a low pulse note is left on its own program");
+}
+
 int main() {
   noiseVoiceTests();
   noiseCodeTests();
@@ -684,6 +825,7 @@ int main() {
   kickTests();
   loopLengthTests();
   bankTests();
+  highCopyTests();
   std::printf("nes_bank: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

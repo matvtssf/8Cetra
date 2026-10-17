@@ -214,6 +214,29 @@ std::uint16_t tempoOperandFor(int bpm) {
 
 }  // namespace
 
+// WHICH PROGRAM A NOTE MUST BE PLAYED ON, for a driver with one sample per instrument (docs/60).
+// No copy (-1) means the track's own program is right; otherwise the copy's program, chosen as the first
+// whose register reach covers the key. A key above every copy's reach still gets the highest copy — the
+// caller tallies that it will pin, because ship-and-forget would hide the residue.
+[[nodiscard]] NesHighChoice nesHighChoiceForKey(const NesHighPrograms& high, int voice,
+                                               int key) noexcept {
+  NesHighChoice choice;
+  if (voice < 0 || voice >= static_cast<int>(high.copies.size())) return choice;
+  const std::vector<NesHighCopy>& copies = high.copies[static_cast<std::size_t>(voice)];
+  if (copies.empty()) return choice;
+  const int base = high.baseCeiling[static_cast<std::size_t>(voice)];
+  if (base < 0 || key <= base) return choice;
+  for (const NesHighCopy& copy : copies) {
+    if (key <= copy.lastKey) {
+      choice.program = copy.program;
+      return choice;
+    }
+  }
+  choice.program = copies.back().program;
+  choice.aboveAllCopies = true;
+  return choice;
+}
+
 [[nodiscard]] double nesNoiseHz(int periodCode) {
   const int clamped = std::clamp(periodCode, 0, 15);
   return kNesCpuHz / (2.0 * (static_cast<double>(kNesNoisePeriods[clamped]) + 1.0));
@@ -305,6 +328,12 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // beside the octave register rather than read once. -1 means no program has been sent yet, and a note
     // before any program is left where the source put it.
     int currentProgram = -1;
+    // WHAT THE EMITTED STREAM IS CURRENTLY PLAYING. `currentProgram` is the LOGICAL NES voice (it decides
+    // the transpose and the scope of a high note); this is the number the last `0xA1` actually wrote, which
+    // is an octave copy while a high run lasts. The two differ only when the high-note fan-out is active
+    // (docs/60), and keeping them apart is what lets the codec restore the voice's own program when the
+    // line comes back down instead of writing a redundant change on every note.
+    int emittedProgram = -1;
     // THE SLIDE OFFSET THE `0xA4` DELTAS HAVE ACCUMULATED TO, cleared at every note-on. The hub lands
     // ABSOLUTE offsets; the file and the driver are cumulative (docs/21 §17.1), so each emission is the
     // difference — and a note-on restarts it, because a note-on clears the driver's offset.
@@ -488,6 +517,41 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
             ++tally.transposedNotes;
           }
         }
+        // ===================== THE HIGH-NOTE FAN-OUT (docs/60) =====================
+        //
+        // A note above the voice's articulation reach (unity key +24 semitones, where the pitch register
+        // clips) cannot be played by the base sample: it would pin at 4x and sound flat. For a ONE-SAMPLE
+        // driver the fix is a `0xA1 ProgramChange` onto the bank's higher-rooted copy of the same voice,
+        // written BEFORE the note and undone as soon as a note fits the base again. For a MULTISAMPLE
+        // driver (FF8/FF9, VERSION_3_x) nothing is written: the instrument spans several samples and the
+        // driver picks the region itself — the same census is still counted, so the two paths are
+        // comparable and docs/60 §5 has the number it starts from.
+        //
+        // THE KEY HERE IS THE FINAL ONE: the mapper's transpose has already been applied above, so a
+        // transposed line folds on its SOUNDING keys, exactly as it plays. A `0xA4` pitch slide can push
+        // the sounding pitch past even the chosen copy's reach after this point; that residue is not
+        // modelled (no source slide in the three games goes up — docs/56 measures them all), and
+        // `highNotesAboveCopies` reports the notes whose own key is already out of reach.
+        if (currentProgram >= 0 && !options.highPrograms.empty()) {
+          const int voice = static_cast<int>(nesVoiceOfProgram(currentProgram));
+          const NesHighChoice choice = nesHighChoiceForKey(options.highPrograms, voice, key);
+          if (choice.program >= 0) {
+            if (options.multisample) {
+              ++tally.highNotesLeftToMultisample;
+            } else {
+              ++tally.highNotesFolded;
+              if (choice.aboveAllCopies) ++tally.highNotesAboveCopies;
+            }
+          }
+          const int desired = (options.multisample || choice.program < 0) ? currentProgram
+                                                                          : choice.program;
+          if (!options.multisample && desired >= 0 && desired != emittedProgram) {
+            track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, desired, 1,
+                                                static_cast<std::uint8_t>(desired)));
+            emittedProgram = desired;
+            ++tally.highProgramChanges;
+          }
+        }
         const int octave = key / 12;
         const int pitchClass = key % 12;
         if (octave != currentOctave) {
@@ -668,6 +732,9 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         if (mapped != options.programMap.end() && targetProgram != program) ++tally.mappedPrograms;
         track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, targetProgram, 1,
                                             static_cast<std::uint8_t>(targetProgram)));
+        // The stream now carries this program, so the high-note restore must not think an octave copy
+        // is still in force (docs/60).
+        emittedProgram = targetProgram;
         ++tally.programChanges;
 
         if (event.hasVibrato) {
@@ -723,6 +790,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         if (mappedNoise != options.programMap.end() && targetNoise != noiseProgram) ++tally.mappedPrograms;
         track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, targetNoise, 1,
                                             static_cast<std::uint8_t>(targetNoise)));
+        emittedProgram = targetNoise;
         ++tally.programChanges;
         // THE MAPPER'S "NOISE" CHECKBOX, HONOURED HERE. Checked — the default — the two events that make the
         // SPU generate noise are emitted as they always were. Unchecked, they are dropped, so the instrument
@@ -1061,6 +1129,32 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           std::to_string(tally.reverbPercussionExcluded) +
           " track(s) with no ReverbOn): a DAC slam has no pitch and nothing for a reverb tail to sit "
           "on, and the user asked for the kick to be out of the reverb");
+    }
+  }
+
+  // ===================== THE HIGH NOTES, IN THE DIAGNOSTICS =====================
+  //
+  // What the import did about the register ceiling is a fact the UI and the tests can read rather than a
+  // thing the reader has to assume (docs/60). A song with no note above its voices' reach says nothing.
+  if (!options.highPrograms.empty()) {
+    if (options.multisample) {
+      target.diagnostics.push_back(
+          "the target driver is MULTISAMPLE (AKAO VERSION_3_x, FF8/FF9): " +
+          std::to_string(tally.highNotesLeftToMultisample) +
+          " note(s) above their voice's single-sample register reach were left as notes for the driver's "
+          "own sample regions; nothing was baked into the sequence (docs/60 5)");
+    } else if (tally.highNotesFolded > 0) {
+      target.diagnostics.push_back(
+          "single-sample target: " + std::to_string(tally.highNotesFolded) +
+          " note(s) above their voice's +24-semitone register reach were re-homed onto the bank's "
+          "higher-rooted copies with " + std::to_string(tally.highProgramChanges) +
+          " 0xA1 ProgramChange(s); the note keys themselves are unchanged (docs/60)");
+    }
+    if (tally.highNotesAboveCopies > 0) {
+      tally.losses.push_back(
+          std::to_string(tally.highNotesAboveCopies) +
+          " note(s) are above even the highest octave copy's register reach and will still pin at 4x; "
+          "a further copy needs a program number the 7-bit field does not have (docs/60 3)");
     }
   }
 

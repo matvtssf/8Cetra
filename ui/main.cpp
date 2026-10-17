@@ -844,7 +844,7 @@ int main(int argc, char** argv) {
       if (!out) {
         std::printf("nes-notes: FAIL cannot write %s\n", path.toUtf8().constData());
         std::fflush(stdout);
-        quitCleanly(false);
+        quitCleanly(1);
         return;
       }
       out << "track,index,tick,category,key,duration,opcode,operand,mnemonic\n";
@@ -864,7 +864,11 @@ int main(int argc, char** argv) {
       std::printf("nes-notes: wrote %zu event(s) over %zu track(s) to %s\n", rows,
                   sequence.tracks.size(), path.toUtf8().constData());
       std::fflush(stdout);
-      quitCleanly(out.good());
+      // BOOL -> EXIT CODE, IN THIS DIRECTION. `quitCleanly` takes an exit CODE, and `quitCleanly(out.good())`
+      // passed 1 on success: measured, a complete `--nes-notes` run wrote its 4,163 events and exited 1, so a
+      // script reading the exit status called a good export a failure. The `!out` branch above had the other
+      // half of the same inversion (`quitCleanly(false)` = exit 0 on a failed open).
+      quitCleanly(out.good() ? 0 : 1);
     });
   }
 

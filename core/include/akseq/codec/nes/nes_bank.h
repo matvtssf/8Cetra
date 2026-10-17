@@ -22,6 +22,10 @@
 #pragma once
 
 #include "akseq/play/akao_bank.h"
+// `NesHighPrograms`: the sequence-side contract for the octave copies this bank builds. The direction is
+// deliberately bank -> codec (the codec header does not know what a bank is), so the producer of the
+// copies owns the numbers and the consumer only reads them.
+#include "akseq/codec/nes/nes_to_akao.h"
 
 #include <array>
 #include <cstddef>
@@ -193,6 +197,8 @@ struct NesBankSample {
 [[nodiscard]] NesBankSample synthesizeNesVoice(NesVoiceKind kind, int period, double sampleRate,
                                                int unityKey = 69, int amplitude = 24000);
 
+
+
 // What the bank builder is asked for: the voices a song's instrument set needs.
 struct NesBankVoiceSpec {
   NesVoiceKind kind = NesVoiceKind::Pulse50;
@@ -206,6 +212,21 @@ struct NesBankVoiceSpec {
   // is what a channel with no envelope of its own must keep: the sequence's `Volume` events then do
   // the shaping, exactly as before.
   std::array<std::uint8_t, 8> adsrFields = {0, 15, 15, 127, 0, 1, 1, 4};
+  // =========================================================================
+  // A HIGHER-ROOTED COPY OF THIS VOICE, FOR A ONE-SAMPLE DRIVER (docs/60)
+  // =========================================================================
+  //
+  // 0 = the voice's own sample. 1/2 = the SAME waveform generated one/two octaves above it: the PCM is
+  // decimated to 1/2^k of its samples (so its content really is that much higher), `unityKey` moves up
+  // by 12 per octave, and the tuning is re-measured against the doubled frequency. That last part is
+  // what makes the copy EXACTLY 2^k x the base: a note crossing the boundary changes articulation but
+  // not pitch, which a test pins (§docs/60 §4).
+  int octaveCopy = 0;
+  // THE PROGRAM NUMBER THAT SELECTS THIS ENTRY, for an entry the kind contract does not give a number
+  // of its own. -1 = the ordinary `voiceKind * 16 + instrument` slots. The octave copies use it, because
+  // the 7-bit program field is full (`nesProgramNumber(NoisePeriodic, 15) == 127`); `nesHighProgramNumber`
+  // is the one place their numbers are defined.
+  int program = -1;
 };
 
 // One voice as it lands in the bank: the docs/12 shape (spuStart/spuLoop/unityKey/fineTuneCents),
@@ -223,6 +244,11 @@ struct NesBankVoice {
   std::size_t pcmSamples = 0;
   std::array<std::uint8_t, 8> adsrFields = {0, 15, 15, 127, 0, 1, 1, 4};
   std::vector<std::uint8_t> blocks;  // SPU ADPCM, 16 bytes per block
+  // The spec's explicit program slot (-1 = the kind's own sixteen slots), carried through so the bank's
+  // program map can select an octave copy that has no kind contract of its own (docs/60).
+  int program = -1;
+  // The octave copy this voice is, 0 for the voice's own sample (docs/60).
+  int octaveCopy = 0;
 };
 
 struct NesBank {
@@ -310,6 +336,96 @@ static_assert(nesProgramNumber(NesVoiceIndex::Kick, 15) == 111, "the contract's 
 static_assert(nesVoiceOfProgram(nesProgramNumber(NesVoiceIndex::Triangle, 7)) ==
                   NesVoiceIndex::Triangle,
               "a program number must name the voice it was built from");
+// THE HIGH-COPY NUMBERS LIVE IN THE KICK VOICE'S SPARE SLOTS. The kick's USED program is 96 (the hub
+// seeds that one and no NES command picks another), so 97..111 are dead in every import this build can
+// produce; the asserts below pin that arithmetic, and they sit AFTER the numbers they check.
+static_assert(nesProgramNumber(NesVoiceIndex::Kick, 0) == 96,
+              "the kick voice's used program is 96 (the high-copy block starts in its spare slots)");
+
+// =============================================================================
+// THE HIGHER-ROOTED COPIES — the samples a one-sample driver needs, and their numbers
+// =============================================================================
+//
+// WHY A COPY AND NOT A HIGHER BASE. The register ceiling is 4x unity (+24 semitones, docs/60 §1), so the
+// honest fix for a note above it is a SECOND SAMPLE of the same waveform whose content sits higher: played
+// at the same note key, a copy an octave up asks for HALF the register, and the pitch is identical. That is
+// exactly what a multisample instrument is — only here the driver cannot pick the region itself, so the
+// sequence names the copy with `0xA1 ProgramChange` (`nes_to_akao.h`'s `NesHighPrograms`).
+//
+// `nesOctaveCopyOf` is the generation: the PCM is decimated to `1/2^octaves` of its length (time-domain
+// interpolation over the looping cycle), `hz` doubles per octave, `unityKey` moves up 12 per octave, and
+// `fineTuneCents` is re-measured against the doubled frequency. Decimating the base cycle rather than
+// synthesizing from a rounded period is deliberate: the copy's content is EXACTLY 2^octaves x the base's,
+// so a note crossing the boundary does not jump pitch (`tests/nes_bank.cpp` measures it).
+[[nodiscard]] NesBankSample nesOctaveCopyOf(const NesBankSample& base, int octaves);
+
+// THE PROGRAM NUMBERS THE COPIES USE. The kind contract's 128 program slots are FULL
+// (`nesProgramNumber(NoisePeriodic, 15) == 127`), so the copies live in the one block that the sources
+// provably never name: the KICK voice's spare instrument slots. The hub seeds the kick with
+// `nesProgramNumber(Kick, 0)` — program 96 — and the NES engines have no command that selects any other
+// kick instrument, so 97..111 are dead in every import this build can produce.
+//
+//   +1 octave: 97 + voice   (voices 0..4 -> 97..101)
+//   +2 octaves: 102 + voice (voices 0..4 -> 102..106)
+//
+// One function rather than two arrays so the bank, the codec's registry and the tests cannot disagree;
+// `kNesHighProgramCount` is how many of 97..111 the scheme uses (107..111 stay free).
+inline constexpr int kNesHighProgramBase = 97;
+inline constexpr int kNesHighProgramOctaveStep = 5;
+inline constexpr int kNesHighProgramCount = 10;
+
+// THE REGISTER'S REACH ABOVE A SAMPLE'S UNITY KEY. 0x1000 is unity and the step clips above 0x4000
+// (`spu_pitch.h`), so one articulation plays at most +24 semitones from its root. The number is named
+// once because the base ceilings, the copies' reach and the codec's choice all follow it.
+inline constexpr int kNesHighReachSemitones = 24;
+
+[[nodiscard]] constexpr std::int32_t nesHighProgramNumber(NesVoiceIndex voice,
+                                                          int octaves) noexcept {
+  return kNesHighProgramBase + (octaves - 1) * kNesHighProgramOctaveStep +
+         static_cast<std::int32_t>(voice);
+}
+
+// Append the copies a single-sample target needs for the melodic voices PRESENT in `specs`: one entry per
+// base voice per octave (1..maxOctaves), carrying the base's kind/period/unity key so the synthesizer
+// builds the copy from the same reference, plus its program number above. Returns how many were appended.
+// The base voices' own entries are untouched, so a caller that appends them last in its list keeps every
+// existing articulation index stable (the shipped import does: 0..38 are the base voices, 39.. are copies).
+int appendNesHighVoiceCopies(std::vector<NesBankVoiceSpec>& specs, int maxOctaves = 2);
+
+// The sequence-side contract derived from the same spec list: each melodic voice's base ceiling and its
+// copies' program numbers and reach. Built from the specs rather than the placed bank so the import can
+// pass it to the decoder BEFORE the bank exists (the bank's ADSR is tuned from the decoder's own answer).
+// Only the five melodic voices are described; the noise and kick voices carry keys near their own roots.
+[[nodiscard]] NesHighPrograms nesHighProgramsForSpecs(std::span<const NesBankVoiceSpec> specs);
+
+static_assert(kNesHighProgramBase == 97, "the copies start in the kick voice's first spare slot");
+static_assert(nesHighProgramNumber(NesVoiceIndex::Pulse12, 1) == kNesHighProgramBase,
+              "the +1 octave copies begin at the base program");
+static_assert(nesHighProgramNumber(NesVoiceIndex::Triangle, 2) ==
+                  kNesHighProgramBase + kNesHighProgramCount - 1,
+              "the +2 copies end on the last program the scheme uses");
+static_assert(nesHighProgramNumber(NesVoiceIndex::Triangle, 2) <
+                  nesProgramNumber(NesVoiceIndex::NoisePeriodic, 0),
+              "a high-copy program must not collide with the noise-periodic voice's block (112..127)");
+static_assert(kNesHighProgramBase + kNesHighProgramCount - 1 <
+                  nesProgramNumber(NesVoiceIndex::Kick, 15) + 1,
+              "a high-copy program must stay inside the kick voice's block");
+
+// =============================================================================
+// THE FAITHFUL IMPORT BANK'S BASE VOICES
+// =============================================================================
+//
+// The 39-voice spec list every NES import is built from (docs/39 §3.1, docs/40 Phase 2): the four pulse
+// duties and the triangle at FF3's C4 reference period (428), the noise placeholder, the sixteen 2A03 noise
+// period codes on the WHITE tap and the same sixteen on the PERIODIC tap (each its own generated PCM voice,
+// because the SPU's shared generator is an octave-spaced approximation of a non-octave series), and the
+// recorded kick. It lives here rather than in the shell because it is the BANK's definition, and because
+// `appendNesHighVoiceCopies` has to derive its copies from the same roots the import will play.
+//
+// WHAT IS NOT IN IT: the octave copies. A caller decides whether the output driver needs them
+// (`config::defaultDriver().multisample` — false for FF4/5/6/7, true for the future FF8/9) and appends them
+// with `appendNesHighVoiceCopies`, which keeps the base articulation indices 0..38 stable.
+[[nodiscard]] std::vector<NesBankVoiceSpec> nesImportVoiceSpecs();
 
 // ONE VOICE AS THE BANK BUILDS IT: the synthesized cycle plus the tuning it needs.
 // (See `NesBankVoice` below for the placed, encoded form.)

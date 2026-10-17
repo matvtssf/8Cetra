@@ -194,6 +194,8 @@ struct MusicSystemDriver {
   // per-note alternation, and the user described both.
   bool adsrReleaseAlternation = false;
 
+
+
   // =========================================================================
   // DOES THIS DRIVER HAVE A LEGATO MODE? — the flag the 2A03 import now reads
   // =========================================================================
@@ -238,6 +240,37 @@ struct MusicSystemDriver {
   //   * The 2A03 rows (FF1/FF2/FF3) — no. They are SOURCES; their engines have no such switch, and the
   //     whole point of this field is what an OUTPUT format can do.
   bool legatoMode = false;
+
+  // =========================================================================
+  // CAN ONE INSTRUMENT SPAN SEVERAL SAMPLES, CHOSEN BY KEY? — the multisample flag
+  // =========================================================================
+  //
+  // THE PSX/S-DSP PITCH REGISTER IS 4x UNITY. A voice plays at `4096 * 2^((key - unityKey)/12)`, and both
+  // hardware families clip anything above 4x (0x4000): the SPU does it (`spu_pitch.h`, "values above
+  // 0x3FFF are clipped to 0x4000") and so does this project's player (`AkaoBank::pitchFor`). So a note
+  // more than 24 semitones above the articulation's unity key CANNOT be played by that sample: it pins at
+  // the ceiling and sounds flat.
+  //
+  // WHAT THE DRIVER CAN DO ABOUT IT IS THE FLAG:
+  //   * FF4, FF5, FF6 and FF7 are ONE SAMPLE PER ARTICULATION (a single base-pitch table, one root per
+  //     record). An import that needs notes above that root's +24 semitones has to carry the fix IN THE
+  //     SEQUENCE: higher-rooted copies of the sample exist as separate articulations, and the note is
+  //     preceded by a `0xA1 ProgramChange` that selects the copy whose register range contains it. That is
+  //     what the NES import does, and docs/60 records the mechanism and its measurements.
+  //   * FF8 and FF9 (AKAO VERSION_3_x) are MULTISAMPLE: one instrument names several samples and the
+  //     driver selects the region whose key range contains the note, so the pitch stays a note property
+  //     and nothing has to be baked into the stream. This build does not have either driver yet; when they
+  //     work, the import must stop baking (the flag below is what it will ask) and the bank must build
+  //     multisample instruments instead of octave copies — docs/60 §5 is the standing note for that.
+  //
+  // WHY IT IS A DRIVER FIELD AND NOT A CONSTANT IN THE IMPORTER: the same reason `legatoMode` is one. The
+  // answer is a property of the OUTPUT format, the mechanism is the importer's, and a future multisample
+  // driver must be able to say "do not bake" without editing the 2A03 codec.
+  //
+  // WHO ANSWERS TRUE: VERSION_3_0 and above of the PlayStation family (FF8's VERSION_3_1 and FF9's
+  // VERSION_3_2 are the only two in this registry). Everything else is `false`, and
+  // `multisampleClaimsAreHonest` below makes a row that claims it outside that range a BUILD ERROR.
+  bool multisample = false;
 };
 
 // The registry, in the order the UI shows it: the driver that WORKS first, then the ones that are
@@ -255,11 +288,15 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff7", "driver.title.ff7", AkaoVersion::V1_0, DriverStatus::Current,
      ChannelAllocation::OneToOneWithReleaseAlternation, {24, 512u * 1024u, 24}, true, true, true},
 
+    // FF8 AND FF9 ARE THE MULTISAMPLE GENERATION, and that is the one capability row that separates them
+    // from FF7 here: VERSION_3_x instruments carry several samples with key regions, so the high notes a
+    // one-sample driver must bake a ProgramChange for are just notes there. See the field's comment; the
+    // import cannot use this yet because neither driver is implemented, and docs/60 §5 keeps the note.
     {"ff8", "driver.title.ff8", AkaoVersion::V3_1, DriverStatus::Future,
-     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false},
+     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},
 
     {"ff9", "driver.title.ff9", AkaoVersion::V3_2, DriverStatus::Future,
-     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false},
+     ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},
 
     // THE NES/SNES LINE. FF1 and FF2 first appeared on the Famicom/NES, where the 2A03 gives three
     // tone channels plus noise and DPCM; FF3 (and FF2 on the Famicom too) is the NES. The user's
@@ -538,7 +575,32 @@ namespace detail {
   return defaultDriver().legatoMode;
 }
 
+// A DRIVER MAY ONLY CLAIM MULTISAMPLE WHERE THE FORMAT REALLY HAS IT, for the same reason as the legato
+// check above: the claim and its justification sit together, and a wrong row is a build error rather
+// than an import that silently stops baking the high samples it needs. The basis is the PlayStation
+// format's VERSION_3_0 boundary — that is where instruments become multisample (the same generation
+// whose note byte carries its own length, `tools/vgmref/vgmref_akao.py:341`). The SNES and 2A03 rows are
+// different families and are refused by family, so the enumerator ordering cannot accidentally pass them.
+[[nodiscard]] constexpr bool multisampleClaimsAreHonest() noexcept {
+  for (const MusicSystemDriver& driver : drivers()) {
+    if (!driver.multisample) continue;
+    if (akaoVersionFamily(driver.akaoVersion) != AkaoVersionFamily::Ps1) return false;
+    if (driver.akaoVersion < AkaoVersion::V3_0) return false;
+  }
+  return true;
+}
+
+// DOES THE DRIVER THIS BUILD PLAYS NEED THE HIGH SAMPLES BAKED INTO THE SEQUENCE? Today yes (FF7), and
+// that is what the 2A03 import reads to decide whether to emit the octave-copy ProgramChanges. When an
+// FF8/FF9 driver works, this flips and the importer must take the multisample path instead — the point
+// of the flag, and the note docs/60 §5 keeps.
+[[nodiscard]] constexpr bool theRunningDriverNeedsBakedHighSamples() noexcept {
+  return !defaultDriver().multisample;
+}
+
 }  // namespace detail
+
+using detail::theRunningDriverNeedsBakedHighSamples;
 
 static_assert(detail::idsAreUnique(), "two drivers share an id: driverById would silently hide one");
 static_assert(detail::allTitlesAreKeys(), "every driver title must be a catalogue key (driver.*)");
@@ -551,6 +613,13 @@ static_assert(detail::theRunningDriverCanExpressLegato(),
               "the driver this build plays has no legato mode, so a 2A03 import cannot ask for the "
               "full written span; either give that driver the command or state the fallback "
               "explicitly at the import site");
+static_assert(detail::multisampleClaimsAreHonest(),
+              "a driver claims multisample instruments outside AKAO VERSION_3_0+ (FF8/FF9): below that "
+              "boundary an instrument is ONE sample with one base-pitch root, and the 2A03 import would "
+              "stop baking the high-note ProgramChanges it still needs (docs/60)");
+static_assert(detail::theRunningDriverNeedsBakedHighSamples(),
+              "the driver this build plays claims multisample support, so the 2A03 import's high-note "
+              "path would stop baking; build the multisample side (docs/60 §5) in the same change");
 static_assert(driverById(kDefaultDriverId) != nullptr, "kDefaultDriverId names no driver in the table");
 static_assert(drivers().size() >= 6, "the user asked for FF1, FF2 and FF3 on the list as To-Dos");
 

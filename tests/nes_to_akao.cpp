@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,6 +44,7 @@ using akseq::codec::nes::decodeFf1Song;
 using akseq::codec::nes::decodeFf3Song;
 using akseq::codec::nes::ff1ToHub;
 using akseq::codec::nes::ff3ToHub;
+using akseq::codec::nes::NesTargetOptions;
 using akseq::codec::nes::NesTargetSong;
 using akseq::codec::nes::nesToAkao;
 
@@ -1143,6 +1145,92 @@ void pitchSlideAndReverbTests() {
   }
 }
 
+// =============================================================================
+// THE HIGH-NOTE FAN-OUT (docs/60): a note above the articulation's +24-semitone register reach is
+// re-homed onto the bank's higher-rooted copy with a baked `0xA1 ProgramChange`, and restored when the
+// line comes back down. The note's KEY IS NOT TOUCHED — that is the whole point of a higher sample: at
+// the same key a copy one octave up asks for half the register and sounds at the same pitch.
+//
+// Fixture: an FF3 square track whose first note is key 96 (octave 5, pitch class 0; base C2 = 36) and
+// whose second is key 41 (octave 0, pitch class 5). The pulse12 voice's base sample is rooted at key 60,
+// so 96 is twelve semitones above its +24 reach (84) and 41 is well inside it.
+void highNoteTests() {
+  std::printf(" high notes -> octave copies (docs/60)\n");
+  const auto convert = [](bool multisample) {
+    auto bank = makeBank();
+    place(bank, 0x100, {0xF4, 0x00, 0xEF, 0x50, 0xFF});  // octave 5 note (key 96), octave 0 note (key 41)
+    place(bank, 0x200, {0xFF});
+    place(bank, 0x210, {0xFF});
+    const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0x8200, 0x8210};
+    const auto song = decodeFf3Song(bank, offsets, 0x0C);
+    if (!song.ok()) return NesTargetSong{};
+    std::vector<akseq::codec::nes::NesBankVoiceSpec> specs =
+        akseq::codec::nes::nesImportVoiceSpecs();
+    akseq::codec::nes::appendNesHighVoiceCopies(specs);
+    akseq::codec::nes::NesTargetOptions options;
+    options.multisample = multisample;
+    options.highPrograms = akseq::codec::nes::nesHighProgramsForSpecs(specs);
+    return nesToAkao(ff3ToHub(*song).sequence, {}, options);
+  };
+
+  const NesTargetSong converted = convert(false);
+  check(converted.sequence.driver == SourceDriver::Akao,
+        "the high-note fixture still converts to AKAO");
+  if (converted.sequence.tracks.empty()) {
+    check(false, "the high-note fixture produced no tracks");
+    return;
+  }
+  const auto& events = converted.sequence.tracks[0].events;
+  // THE ORDER MATTERS: the program change must arrive BEFORE the note it serves (the player applies a
+  // Program cue before a NoteOn in the same frame — player.h's CueKind order).
+  std::vector<std::pair<std::string, int>> trace;  // mnemonic/key in stream order
+  for (const Event& event : events) {
+    if (event.opcode == 0xA1) trace.emplace_back("program", event.operand);
+    else if (event.category == Category::Note) trace.emplace_back("note", event.key);
+  }
+  // The seed names the channel's voice (pulse12 = program 0), then the copy for the high note (97), then
+  // the restore for the low note (0).
+  check(trace.size() >= 5, "the trace holds the seed, both notes, the copy and the restore");
+  if (trace.size() >= 5) {
+    const int copyProgram = akseq::codec::nes::kNesHighProgramBase;  // pulse12's +1 copy
+    check(trace[0].first == "program" && trace[0].second == 0,
+          "the track first names its own voice (pulse12's program 0)");
+    check(trace[1].first == "program" && trace[1].second == copyProgram,
+          "the high note is preceded by the +1 copy's program change");
+    check(trace[2].first == "note" && trace[2].second == 96,
+          "and the note's KEY IS UNCHANGED (96): a higher sample changes the register, not the note");
+    check(trace[3].first == "program" && trace[3].second == 0,
+          "coming back down restores the voice's own program");
+    check(trace[4].first == "note" && trace[4].second == 41,
+          "and the low note sits where it was written");
+  }
+  checkEq(converted.tally.highNotesFolded, 1, "tally: one note was above its voice's register reach");
+  checkEq(converted.tally.highProgramChanges, 2,
+          "tally: two 0xA1 events — one onto the copy, one back to the voice");
+  checkEq(converted.tally.highNotesAboveCopies, 0, "and nothing was above even the highest copy");
+  checkEq(converted.tally.highNotesLeftToMultisample, 0,
+          "a single-sample target leaves nothing to a multisample driver");
+  bool saidWhy = false;
+  for (const std::string& line : converted.sequence.diagnostics) {
+    if (line.find("single-sample target") != std::string::npos) saidWhy = true;
+  }
+  check(saidWhy, "the diagnostics name the fan-out rather than hiding it");
+
+  // THE MULTISAMPLE TARGET BAKES NOTHING. FF8/FF9's instruments span samples by key, so the same import
+  // must leave the note alone and only COUNT what it left to the driver — docs/60 §5's forward contract.
+  const NesTargetSong multi = convert(true);
+  checkEq(multi.tally.highProgramChanges, 0,
+          "a multisample target writes no high-note ProgramChange");
+  checkEq(multi.tally.highNotesFolded, 0, "and folds no notes");
+  checkEq(multi.tally.highNotesLeftToMultisample, 1,
+          "it counts the note it left to the instrument's sample regions instead");
+  bool notesUnchanged = true;
+  for (const Event& event : multi.sequence.tracks[0].events) {
+    if (event.category == Category::Note && event.key != 96 && event.key != 41) notesUnchanged = false;
+  }
+  check(notesUnchanged, "and every note key is exactly what the source wrote");
+}
+
 int main() {
   noiseCalibrationTests();
   std::printf("nes_to_akao: the model -> target codec\n");
@@ -1153,6 +1241,7 @@ int main() {
   mapperTests();
   loopBreakTests();
   pitchSlideAndReverbTests();
+  highNoteTests();
   guardTests();
   std::printf("nes_to_akao: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

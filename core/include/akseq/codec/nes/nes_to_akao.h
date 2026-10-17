@@ -66,6 +66,52 @@ struct NesNoiseKeys {
   NesNoiseKeys() { noiseKey.fill(-1); }
 };
 
+// =============================================================================
+// HIGHER-ROOTED SAMPLE COPIES — the sequence side of the one-sample-driver fix
+// =============================================================================
+//
+// WHY THIS EXISTS. The pitch register tops out at 4x unity (see `NesTargetOptions::multisample`), so a
+// sample rooted at unity key K cannot sound a note above K+24. The NES bank is built from ONE CYCLE PER
+// VOICE, and its melodic roots (60 for the pulses, 48 for the triangle after its own octave-down law) are
+// far below the sources' top notes — FF1/FF2/FF3 reach key 105/106/94 (docs/60 §2), and a note there pins
+// at 0x4000 and sounds up to two octaves flat. The bank therefore carries the same waveform AGAIN, one and
+// two octaves higher (a "higher sample"), and this is how the sequence asks for it.
+//
+//   * `baseCeiling[voice]` — the highest key the voice's ORDINARY articulation can play (its unity key
+//     +24). A note at or below it needs no copy.
+//   * `copies[voice]` — the higher-rooted copies, ascending by `lastKey`: program 97 selects the +1-octave
+//     copy for the first five voices, 98 the second voice's, and so on (the exact numbering is
+//     `nes_bank.h`'s `nesHighProgramNumber`, which is the ONE place it is defined).
+//
+// A MULTISAMPLE DRIVER DOES NOT NEED ANY OF THIS — one instrument would carry all three roots and pick by
+// key. That is FF8/FF9, and docs/60 §5 keeps the note for when their drivers land.
+struct NesHighCopy {
+  int program = -1;   // the 0xA1 operand that selects this articulation
+  int lastKey = -1;   // the highest key it can play: its own unity key + 24
+};
+
+struct NesHighPrograms {
+  std::array<int, 8> baseCeiling{};                  // per NesVoiceIndex; -1 = no copy fan-out
+  std::array<std::vector<NesHighCopy>, 8> copies{};  // ascending `lastKey`
+  NesHighPrograms() { baseCeiling.fill(-1); }
+  [[nodiscard]] bool empty() const noexcept {
+    for (const auto& voice : copies) {
+      if (!voice.empty()) return false;
+    }
+    return true;
+  }
+};
+
+// WHAT A NOTE NEEDS: no copy (the track's own program is right), or one of the copies. `aboveAllCopies`
+// means even the highest copy is below the key, so the note will still pin — counted rather than hidden.
+struct NesHighChoice {
+  int program = -1;
+  bool aboveAllCopies = false;
+};
+
+[[nodiscard]] NesHighChoice nesHighChoiceForKey(const NesHighPrograms& high, int voice,
+                                               int key) noexcept;
+
 // WHAT THE TARGET DRIVER CAN EXPRESS THAT THIS CODEC WOULD LIKE TO SAY. One value rather than a chain
 // of booleans, and the default is not a guess: it is the answer of the driver this build plays, so an
 // import is gated on the real output driver's capability with no second place to keep in step
@@ -77,6 +123,30 @@ struct NesNoiseKeys {
 // per-note cut (`0xCD SlurOff`) and a tally entry naming the notes it shortens.
 struct NesTargetOptions {
   bool legatoMode = akseq::config::defaultDriver().legatoMode;
+  // =========================================================================
+  // THE HIGH NOTES, FOR A DRIVER THAT CANNOT MULTISAMPLE
+  // =========================================================================
+  //
+  // THE CEILING THIS IS ABOUT. A PSX/S-DSP voice plays at `4096 * 2^((key - unityKey)/12)` and clips
+  // above 4x — 0x4000 — in the hardware AND in this project's player (`AkaoBank::pitchFor`). So a note
+  // more than +24 semitones above the articulation's unity key pins at the ceiling and sounds flat. The
+  // faithful NES bank roots its pulses at key 60 and its triangle at 48, so its reach ends at key 84
+  // (pulses) and 72 (triangle) while the sources go to 106 — measured over all three ROMs, docs/60 §2.
+  //
+  // THE TWO WAYS OUT, WHICH IS THE USER'S DISTINCTION:
+  //   * a ONE-SAMPLE driver (FF4/FF5/FF6/FF7) gets the fix BAKED INTO THE SEQUENCE: the bank carries
+  //     higher-rooted copies of the same voice, and this codec emits a `0xA1 ProgramChange` selecting the
+  //     copy whose register range covers the note, then restores the voice's own program when the line
+  //     comes back down. `highPrograms` is that contract, built by the bank that the same import hands
+  //     to the player (`nes_bank.h`'s `nesHighProgramsForSpecs`); empty means "no copies, do not fold".
+  //   * a MULTISAMPLE driver (FF8/FF9, VERSION_3_x) does not get anything baked: one instrument names
+  //     several samples and the driver picks by key, so the note's key stays the whole story. This build
+  //     has no such driver yet; `multisample` below is the switch the 2A03 import will read when one
+  //     lands, and docs/60 §5 is the standing note for the bank side of that change.
+  bool multisample = akseq::config::defaultDriver().multisample;
+  // The octave-up copies the bank carries, per voice, with the highest key each one can play. Empty is
+  // the pre-existing behaviour for every caller that does not build a bank (tests, the SNES paths).
+  NesHighPrograms highPrograms;
   // NES PROGRAM -> OUTPUT DRIVER PROGRAM, and EMPTY MEANS "NO MAPPING": every program keeps the number the
   // NES bank gave it, which is replace mode — the behaviour every import had before the mapper existed. A
   // non-empty map is what makes an import MODE possible: the same landed model, emitted against the running
@@ -118,6 +188,17 @@ struct NesTargetTally {
   // TICKS WHOSE EXPRESSION EVENTS HAD TO BE REORDERED so the attack precedes the decay tail (docs/11 44.16).
   int expressionTicksReordered = 0;
   int programChanges = 0;
+  // THE HIGH-NOTE FAN-OUT (docs/60). `highNotesFolded` is how many notes were above their voice's
+  // articulation reach and were re-homed onto a higher-rooted copy; `highProgramChanges` is the `0xA1`
+  // events written to select those copies (and to restore the voice's own program afterwards) — the
+  // number to read first, because it is ZERO when the fix is absent. `highNotesAboveCopies` counts notes
+  // above even the highest copy's reach: they still pin at 4x, and saying so is the honest part.
+  // `highNotesLeftToMultisample` is the same census on a multisample target: zero baked, and this many
+  // notes left to the instrument's sample regions (FF8/FF9; docs/60 §5).
+  int highNotesFolded = 0;
+  int highProgramChanges = 0;
+  int highNotesAboveCopies = 0;
+  int highNotesLeftToMultisample = 0;
   // HOW MANY PROGRAM CHANGES WERE MAPPED onto the output driver's bank rather than left as the NES bank's own
   // numbers. Zero is replace mode; a mapped import reports its volume here so "did the mapper do anything" is
   // a number rather than an impression.

@@ -544,7 +544,8 @@ struct RailEntry {
   const char* hintKey;
 };
 constexpr RailEntry kRail[] = {
-    {SidebarIcon::Songs, "app.songs", "app.tab.songs.hint"},
+    {SidebarIcon::SongList, "app.tab.songlist", "app.tab.songlist.hint"},
+    {SidebarIcon::Info, "app.tab.info", "app.tab.info.hint"},
     {SidebarIcon::Instruments, "app.tab.instruments", "app.tab.instruments.hint"},
     {SidebarIcon::Sequencer, "app.tab.sequencer", "app.tab.sequencer.hint"},
     {SidebarIcon::Mml, "app.tab.mml", "app.tab.mml.hint"},
@@ -7999,6 +8000,32 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
     }
   }
 
+  // ---- THE BANK'S VOICES, BUILT BEFORE THE DECODE SO THE DECODE KNOWS THE REGISTER REACH -----------
+  //
+  // THE HIGH NOTES ARE A BANK FACT AND A SEQUENCE FACT AT ONCE (docs/60). The PSX pitch register clips at
+  // 4x unity, so a pulse rooted at key 60 cannot sound above key 84 and the triangle (rooted at 48 by its
+  // own octave-down law) above key 72 — while the FF1/FF2/FF3 sources reach keys 94/96/106. The bank
+  // therefore gets higher-rooted copies of the five melodic voices, and the CONVERTER must know which
+  // program selects which copy BEFORE it walks the song, because the `0xA1 ProgramChange` events it bakes
+  // into the sequence are what the driver (and this player) use to reach them. That is why the specs are
+  // built here rather than beside the bank: `nesHighProgramsForSpecs` is derived from the same list the
+  // bank is then built from, so the two cannot disagree about a program number.
+  //
+  // AND ONLY FOR A SINGLE-SAMPLE DRIVER. FF4/5/6/7 need the copies; FF8/FF9 (VERSION_3_x) are multisample
+  // and would carry the regions in one instrument instead, so their import must not bake anything — the
+  // driver registry's `multisample` answers that, and docs/60 §5 keeps the note for the bank side of that
+  // change. Today the running driver is always FF7 for an NES import (the FF1/2/3 rows are sources, not
+  // output formats), so the reverse branch is a documented design, not a live path.
+  std::vector<akseq::codec::nes::NesBankVoiceSpec> nesVoiceSpecs =
+      akseq::codec::nes::nesImportVoiceSpecs();
+  if (replaceNesBank && !runningDriver().multisample) {
+    akseq::codec::nes::appendNesHighVoiceCopies(nesVoiceSpecs);
+  }
+  targetOptions.multisample = runningDriver().multisample;
+  targetOptions.highPrograms =
+      replaceNesBank ? akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs)
+                     : akseq::codec::nes::NesHighPrograms{};
+
   const auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, songIndex, targetOptions);
   if (!song.ok) {
     // The decode's own sentence, not a rewrite: it names the channel, the address or the table that
@@ -8012,77 +8039,23 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
 
   // ---- AND PLAY IT -------------------------------------------------------------------------------
   //
-  // THE NES BANK IS SYNTHESIZED PER VOICE, so there is no mapping modal here: the seven voices are
-  // generated (docs/39 §3.1, docs/40 Phase 2 — pulse/triangle from the chip's own waveform laws,
-  // the noise placeholder, and the kick from the `$4011` model of docs/39 §5), encoded to PSX ADPCM
-  // and assembled into the bank `Playback::load` takes. `programMap` then makes the sequence's
-  // program numbers select the right voice (nes_bank.h's contract).
-  constexpr int kReferencePeriod = 428;  // FF3's C4: the cycles are generated at a useful pitch
-  const std::array<akseq::codec::nes::NesBankVoiceSpec, 39> specs = {{
-      {akseq::codec::nes::NesVoiceKind::Pulse12, "pulse12", kReferencePeriod, 60},
-      {akseq::codec::nes::NesVoiceKind::Pulse25, "pulse25", kReferencePeriod, 60},
-      {akseq::codec::nes::NesVoiceKind::Pulse50, "pulse50", kReferencePeriod, 60},
-      {akseq::codec::nes::NesVoiceKind::Pulse75, "pulse75", kReferencePeriod, 60},
-      {akseq::codec::nes::NesVoiceKind::Triangle, "triangle", kReferencePeriod, 60},
-      {akseq::codec::nes::NesVoiceKind::NoisePlaceholder, "noise", 253, 69},  // ~440 Hz sine
-      // THE SIXTEEN 2A03 NOISE PERIOD CODES, each its own PCM voice. The shared SPU noise generator has
-      // sixteen rates an OCTAVE apart while the 2A03's periods are not, so the calibrated clock (408 cents
-      // mean error over the codes Battle 2 uses) is as close as it can come; a voice that plays the
-      // hardware's own LFSR sequence has no such limit. THE UNITY KEY IS THE NOTE KEY the import emits for
-      // that code (`kDrumKey + code` = 24 + code), so the sample plays at step 1.0 and the step rate baked
-      // into its samples IS the 2A03's.
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise0", 0, 24},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise1", 1, 25},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise2", 2, 26},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise3", 3, 27},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise4", 4, 28},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise5", 5, 29},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise6", 6, 30},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise7", 7, 31},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise8", 8, 32},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise9", 9, 33},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise10", 10, 34},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise11", 11, 35},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise12", 12, 36},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise13", 13, 37},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise14", 14, 38},
-      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise15", 15, 39},
-      // THE SAME SIXTEEN CODES ON THE PERIODIC TAP (bit0 XOR bit6, 93 steps), selected by bit 7 of the note's
-      // code - the FF3 table's periodic rows. Same unity keys, same reasoning: step 1.0, rate in the samples.
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP0", 0, 24},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP1", 1, 25},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP2", 2, 26},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP3", 3, 27},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP4", 4, 28},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP5", 5, 29},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP6", 6, 30},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP7", 7, 31},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP8", 8, 32},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP9", 9, 33},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP10", 10, 34},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP11", 11, 35},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP12", 12, 36},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP13", 13, 37},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP14", 14, 38},
-      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP15", 15, 39},
-      // THE KICK'S UNITY KEY IS THE KEY ITS NOTES ARRIVE ON. The kick lands on the drum record's
-      // relative note (kDrumKey = 24, nes_to_akao.cpp) and there is no drum-kit record for an imported
-      // NES sequence, so the note goes down the melodic path: with unityKey 0 the 7.4 ms drum was played
-      // FOUR TIMES TOO FAST — a 1.8 ms tick, which is the user's "it plays, but it's very very soft".
-      // Unity key 24 plays the synthesized drum at its own rate.
-      {akseq::codec::nes::NesVoiceKind::Kick, "kick", 0, 24},
-  }};
+  // The base voice specs were built ABOVE, before the decode, because the high-note fan-out is baked into
+  // the sequence from the same list the bank is built from: `nesImportVoiceSpecs` is the 39-voice bank
+  // (four pulse duties and the triangle at the C4 reference period, the noise placeholder, the sixteen
+  // 2A03 noise codes on both taps, the recorded kick — nes_bank.h documents each), and its articulation
+  // indices 0..38 are stable whether or not the octave copies follow it.
+  //
   // THE SOURCE'S OWN ENVELOPES BECOME ARTICULATION ADSRs. FF3's noise channel is shaped by the driver's
   // stepped ASR envelope, and the user's instruction is that the fadeout belongs in the ADSR rather than
   // in a run of sequence fade-outs. The import has already fitted it to the driver's curve
-  // (`decodeNesRomSong` -> `adsrForFf3Envelope`); this hands it to the voice it belongs to. Every other
+  // (`decodeNesRomSong` -> `adsrForFf3Envelope`); this hands it to the voice it belongs to — including the
+  // higher-rooted copies of that voice, because a copy IS the same instrument one octave up. Every other
   // voice keeps the neutral full-sustain default, because their volume is the sequence's business.
-  std::array<akseq::codec::nes::NesBankVoiceSpec, 39> tunedSpecs = specs;
-  for (const akseq::codec::nes::NesBankVoiceSpec& spec : specs) {
+  for (const akseq::codec::nes::NesBankVoiceSpec& spec : nesVoiceSpecs) {
     const std::size_t slot =
         static_cast<std::size_t>(akseq::codec::nes::nesVoiceIndexOf(spec.kind));
     if (slot >= song.voiceAdsrFields.size() || !song.voiceAdsrFields[slot].has_value()) continue;
-    for (akseq::codec::nes::NesBankVoiceSpec& target : tunedSpecs) {
+    for (akseq::codec::nes::NesBankVoiceSpec& target : nesVoiceSpecs) {
       if (akseq::codec::nes::nesVoiceIndexOf(target.kind) !=
           akseq::codec::nes::nesVoiceIndexOf(spec.kind)) {
         continue;
@@ -8090,7 +8063,7 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
       target.adsrFields = *song.voiceAdsrFields[slot];
     }
   }
-  const auto nesBank = akseq::codec::nes::buildNesBank(tunedSpecs, 44100.0, 0x1000);
+  const auto nesBank = akseq::codec::nes::buildNesBank(nesVoiceSpecs, 44100.0, 0x1000);
   std::shared_ptr<const akseq::play::AkaoBank> bank =
       akseq::codec::nes::buildNesBankForImport(nesBank);
 
