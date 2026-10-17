@@ -65,6 +65,7 @@ namespace akseq::ui {
 
 // The NES mapper's construction site returns this by pointer; `io_dialogs.h` carries its definition.
 class InstrumentMappingDialog;
+class SongListDialog;
 
 // WHERE THE SETTINGS FILE LIVES, in the order it should be looked for. Exposed because `main()` has to read the
 // persisted language BEFORE it constructs the window: every label in the window is resolved at construction, so
@@ -982,6 +983,7 @@ class MainWindow : public QMainWindow {
   // Fills `songPanel_` from the current song, bank and layout. Called wherever the model changes.
   void refreshSongPanel();
   SongListPane* songListPane_ = nullptr;
+  SongListDialog* activeSongListDialog_ = nullptr;
   void refreshSongListPane();
   void previewPlaySong(int row);
   void stopSongListPreview();

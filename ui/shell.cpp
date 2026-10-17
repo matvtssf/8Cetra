@@ -4276,6 +4276,15 @@ void MainWindow::onFileOpenRequested() {
   OpenChoiceDialog choiceDlg(theme_, this);
   if (choiceDlg.exec() != QDialog::Accepted) return;
 
+  if (choiceDlg.choice() == OpenChoice::Folder ||
+      choiceDlg.choice() == OpenChoice::NesRom ||
+      choiceDlg.choice() == OpenChoice::Rom) {
+    if (playback_.isPlaying()) {
+      playback_.pause();
+      transport_->setPlaying(false);
+    }
+  }
+
   if (choiceDlg.choice() == OpenChoice::Folder) {
     const QString start = songFolder_.empty() ? QString() : QString::fromStdString(songFolder_.string());
     const QString chosen = QFileDialog::getExistingDirectory(this, uiText("open.folder"), start);
@@ -6403,6 +6412,7 @@ void MainWindow::previewPlaySong(int row) {
     previewPlaying_ = true;
     if (transport_ != nullptr) transport_->setHasSong(false);
     songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
     return;
   }
 
@@ -6438,6 +6448,7 @@ void MainWindow::previewPlaySong(int row) {
     previewPlaying_ = true;
     if (transport_ != nullptr) transport_->setHasSong(false);
     songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
     return;
   }
 
@@ -6492,6 +6503,7 @@ void MainWindow::previewPlaySong(int row) {
   previewPlaying_ = true;
   if (transport_ != nullptr) transport_->setHasSong(false);
   songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+  if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
 }
 
 void MainWindow::stopSongListPreview() {
@@ -6499,6 +6511,9 @@ void MainWindow::stopSongListPreview() {
   playback_.stopSandbox();
   if (songListPane_ != nullptr) {
     songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.idle"));
+  }
+  if (activeSongListDialog_ != nullptr) {
+    activeSongListDialog_->setPreviewStatus(false);
   }
   if (transport_ != nullptr) {
     transport_->setHasSong(hasSong());
@@ -7202,12 +7217,20 @@ std::vector<std::string> MainWindow::editSelfTest() {
 }
 
 void MainWindow::setSongFolder(const std::filesystem::path& folder) {
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
   // The folder alone no longer feeds anything visible: the Songs tab has no list to repopulate, and the
   // modal collects the folder's own files at the moment it opens. So this is a pure setter now.
   songFolder_ = folder;
 }
 
 void MainWindow::openRom(const std::filesystem::path& romPath) {
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
   std::ifstream f(romPath, std::ios::binary);
   if (!f) {
     // These three sentences were English QStringLiterals in an otherwise translated shell; they are new keys
@@ -7371,6 +7394,10 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 // Like FF4/5/6/7, opening a ROM inspects the image and opens the song picker modal WITHOUT wiping
 // the currently loaded song until the user picks and opens a song.
 void MainWindow::openNesRom(const std::filesystem::path& romPath) {
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
   std::ifstream f(romPath, std::ios::binary);
   if (!f) {
     statusBar()->showMessage(
@@ -8366,6 +8393,20 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     transport_->setPlaying(false);
   }
   SongListDialog dialog(theme_, mode, this);
+  activeSongListDialog_ = &dialog;
+
+  const auto onPreviewPlay = [this, &dialog](int row) {
+    previewPlaySong(row);
+    dialog.setPreviewStatus(playback_.isSandboxPlaying());
+  };
+  const auto onPreviewStop = [this, &dialog]() {
+    stopSongListPreview();
+    dialog.setPreviewStatus(false);
+  };
+  connect(&dialog, &SongListDialog::songSelected, this, onPreviewPlay);
+  connect(&dialog, &SongListDialog::previewPlayRequested, this, onPreviewPlay);
+  connect(&dialog, &SongListDialog::previewStopRequested, this, onPreviewStop);
+
   std::vector<std::filesystem::path> folderPaths;
   if (mode == SongListDialog::Mode::Folder) {
     folderPaths = folderSongPaths();
@@ -8385,7 +8426,10 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     dialog.setRomSongs(snesSongs_, romInfo_, driverId_, activeSnesSongIndex_);
   }
 
-  if (dialog.exec() != QDialog::Accepted) return false;
+  const int dialogRes = dialog.exec();
+  activeSongListDialog_ = nullptr;
+  stopSongListPreview();
+  if (dialogRes != QDialog::Accepted) return false;
   const int row = dialog.selectedRow();
   if (row < 0) return false;
 

@@ -163,6 +163,29 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
 
   // ---- the buttons ----------------------------------------------------------------------
   auto* buttons = new QHBoxLayout();
+  buttons->setContentsMargins(0, 0, 0, 0);
+
+  playPreviewBtn_ = new TransportButton(TransportIcon::Play, theme_, this);
+  playPreviewBtn_->setFixedSize(30, 30);
+  playPreviewBtn_->setBaseColor(theme_.transportPlay, theme_.transportPlayHover);
+  playPreviewBtn_->setActiveColor(theme_.transportPlay, theme_.transportPlayHover);
+  playPreviewBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("transport.play.hint")));
+  playPreviewBtn_->setCursor(Qt::PointingHandCursor);
+  connect(playPreviewBtn_, &QToolButton::clicked, this, [this]() {
+    const int row = list_->currentRow();
+    if (row >= 0) emit previewPlayRequested(row);
+  });
+  buttons->addWidget(playPreviewBtn_);
+
+  stopPreviewBtn_ = new TransportButton(TransportIcon::Stop, theme_, this);
+  stopPreviewBtn_->setFixedSize(30, 30);
+  stopPreviewBtn_->setBaseColor(theme_.transportStop, theme_.transportStopHover);
+  stopPreviewBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("transport.stop.hint")));
+  stopPreviewBtn_->setCursor(Qt::PointingHandCursor);
+  stopPreviewBtn_->setEnabled(false);
+  connect(stopPreviewBtn_, &QToolButton::clicked, this, &SongListDialog::previewStopRequested);
+  buttons->addWidget(stopPreviewBtn_);
+
   buttons->addStretch(1);
   auto* cancel = new QPushButton(QString::fromStdString(akseq::loc::tr("dialog.cancel")), this);
   connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
@@ -175,6 +198,10 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   column->addLayout(buttons);
 
   connect(list_, &QListWidget::currentRowChanged, this, &SongListDialog::onRowChanged);
+  connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem*) {
+    const int row = list_->currentRow();
+    if (row >= 0) emit songSelected(row);
+  });
   connect(list_, &QListWidget::itemActivated, this, [this](QListWidgetItem*) { accept(); });
 
   parseTimer_ = new QTimer(this);
@@ -391,7 +418,20 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
   if (row >= 0) list_->setCurrentRow(row);
 }
 
+void SongListDialog::setPreviewStatus(bool playing) {
+  if (playPreviewBtn_ != nullptr) {
+    playPreviewBtn_->setVisualState(playing ? TransportButton::VisualState::Active
+                                           : TransportButton::VisualState::Normal);
+  }
+  if (stopPreviewBtn_ != nullptr) {
+    stopPreviewBtn_->setEnabled(playing);
+  }
+}
+
 void SongListDialog::onRowChanged(int row) {
+  if (playPreviewBtn_ != nullptr) {
+    playPreviewBtn_->setEnabled(row >= 0);
+  }
   if (row < 0) {
     clearInfo();
     return;

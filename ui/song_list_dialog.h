@@ -21,7 +21,7 @@
 #pragma once
 
 #include "theme.h"
-
+#include "transport_button.h"
 #include "akseq/codec/snes/akao_snes_v1.h"  // SnesSongEntry / SnesRomInfo: the ROM mode's data, by value
 
 #include <QDialog>
@@ -69,6 +69,13 @@ class SongListDialog : public QDialog {
   [[nodiscard]] int selectedRow() const;
   [[nodiscard]] std::string selectedOutputDriverId() const;
 
+  void setPreviewStatus(bool playing);
+
+ signals:
+  void songSelected(int row);
+  void previewPlayRequested(int row);
+  void previewStopRequested();
+
  protected:
   void mousePressEvent(QMouseEvent* event) override;
 
@@ -94,6 +101,8 @@ class SongListDialog : public QDialog {
   Mode mode_ = Mode::Folder;
 
   QListWidget* list_ = nullptr;
+  TransportButton* playPreviewBtn_ = nullptr;
+  TransportButton* stopPreviewBtn_ = nullptr;
   QComboBox* outputDriverCombo_ = nullptr;
   QLabel* driverNote_ = nullptr;
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
