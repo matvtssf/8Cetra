@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.20...3.31)
 project(AkaoSequencer VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -39,7 +39,11 @@ else()
   message(STATUS "akseq: zlib target = ${AKSEQ_ZLIB_TARGET}")
 endif()
 
-enable_testing()
+# AUDIT 04 B-09: CTEST provides the standard BUILD_TESTING switch. This was a bare `enable_testing()` with
+# an unconditional test subdirectory, so every packaging build also compiled 90+ test executables. With
+# `-DBUILD_TESTING=OFF` the product builds without them; the gate registrations at the bottom are inside the
+# same guard.
+include(CTest)
 
 # ---------------------------------------------------------------------------
 # THE FIXTURE DIRECTORY, RESOLVED BEFORE ANY SUBDIRECTORY IS ADDED.
@@ -243,8 +247,10 @@ if(WIN32 AND NOT AKSEQ_NO_CHIP)
 endif()
 
 # THE TEST SUITE, LAST: see the ordering note above `add_subdirectory(core)`. It needs the audio backend and
-# the shell to exist, because `gate_mcp_transport` drives the real application.
-add_subdirectory(tests)
+# the shell to exist, because `gate_mcp_transport` drives the real application. Guarded by BUILD_TESTING
+# (audit 04 B-09); the acceptance-gate registrations at the bottom are inside the same guard.
+if(BUILD_TESTING)
+  add_subdirectory(tests)
 
 # ---------------------------------------------------------------------------
 # Acceptance gates (docs/04-verification-and-testing.md).
@@ -291,3 +297,5 @@ foreach(long_test snes_library_scope playback_window gate_mcp_transport mml_roun
     set_tests_properties(${long_test} PROPERTIES TIMEOUT 300)
   endif()
 endforeach()
+
+endif()  # BUILD_TESTING (audit 04 B-09): gates belong to the test suite.

@@ -1,3 +1,8 @@
+# AUDIT 04 B-11: the chip layer's `test_harness.h` and private headers are test support, not a public
+# include path. One INTERFACE target carries it, instead of ~15 test targets each reaching into
+# core/src/chip directly.
+add_library(akseq_chip_test_support INTERFACE)
+target_include_directories(akseq_chip_test_support INTERFACE ${CMAKE_SOURCE_DIR}/core/src/chip)
 # THE FF6 SLUR WINDOWS, pinned by the check the pre-fix tree fails: no REST may lie inside a
 # `0xCC`..`0xCD` window (the driver clears BOTH flags at the rest), the span rule holds inside and outside,
 # and 119 The Serpent Trench keeps the continuous run the Mesen watch measured. Needs the ROM, so it exits
@@ -197,7 +202,7 @@ add_test(NAME timeline_expand COMMAND timeline_expand)
 # songs, model AND bytes, and exits 3 when FF7PSF is absent so CTest reports SKIP.
 add_executable(mml_roundtrip mml_roundtrip.cpp)
 target_link_libraries(mml_roundtrip PRIVATE akseq_core)
-target_include_directories(mml_roundtrip PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_link_libraries(mml_roundtrip PRIVATE akseq_chip_test_support)
 target_compile_definitions(mml_roundtrip PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXTURE_DIR}\"")
 target_compile_options(mml_roundtrip PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME mml_roundtrip COMMAND mml_roundtrip)
@@ -209,7 +214,7 @@ set_tests_properties(mml_roundtrip PROPERTIES SKIP_RETURN_CODE 3)
 # image's offsets are verified separately, against captured SPU RAM.
 add_executable(akao_bank_collections akao_bank_collections.cpp)
 target_link_libraries(akao_bank_collections PRIVATE akseq_core)
-target_include_directories(akao_bank_collections PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_link_libraries(akao_bank_collections PRIVATE akseq_chip_test_support)
 target_compile_options(akao_bank_collections PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME akao_bank_collections COMMAND akao_bank_collections)
 # AUDIT 04 T-03: this test prints "DID NOT RUN" for FF4-ROM sections and used to exit 0 anyway. It now
@@ -231,7 +236,7 @@ add_test(NAME loop_alignment COMMAND loop_alignment)
 # test (docs/04 4.5) and every claim in them is about real sample and sequence bytes.
 add_executable(ff4_import ff4_import.cpp)
 target_link_libraries(ff4_import PRIVATE akseq_core)
-target_include_directories(ff4_import PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_link_libraries(ff4_import PRIVATE akseq_chip_test_support)
 target_compile_options(ff4_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME ff4_import COMMAND ff4_import)
 set_tests_properties(ff4_import PROPERTIES SKIP_RETURN_CODE 3)
@@ -431,7 +436,7 @@ endif()
 # length ending in END+Mute, and the frame count until the voice stops. Fixture-free.
 add_executable(spu_pitch_rate spu_pitch_rate.cpp)
 target_link_libraries(spu_pitch_rate PRIVATE akseq_core)
-target_include_directories(spu_pitch_rate PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_link_libraries(spu_pitch_rate PRIVATE akseq_chip_test_support)
 target_compile_options(spu_pitch_rate PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME spu_pitch_rate COMMAND spu_pitch_rate)
 add_executable(instrument_names instrument_names.cpp)
@@ -489,7 +494,7 @@ include(signal_audit.cmake)
 # that opened a port would depend on a free port and could collide with a developer's running app, which is
 # the flakiness this project has been bitten by.
 find_package(Qt6 QUIET COMPONENTS Core Gui Widgets)
-if(Qt6_FOUND AND DEFINED AKSEQ_UI_SOURCES_ABS)
+if(Qt6_FOUND AND TARGET akseq-qt AND DEFINED AKSEQ_UI_SOURCES_ABS)
   add_executable(gate_mcp_transport gate_mcp_transport.cpp ${AKSEQ_UI_SOURCES_ABS})
   # AUTOMOC FOR THIS TARGET, and it is required rather than tidy: the shell's classes declare Q_OBJECT, and
   # the generated `metaObject`/`qt_metacall`/signal bodies exist only if something runs moc. `ui/CMakeLists.txt`
@@ -557,7 +562,7 @@ if(NOT AKSEQ_NO_CHIP)
     # test_harness.h is the chip layer's own test harness (core/src/chip/test_harness.h). It is a
     # PRIVATE include directory of akseq_chip, so it is added here explicitly rather than copied —
     # there is exactly one harness for the whole chip layer, and these tests are chip-layer tests.
-    target_include_directories(${spu_test} PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+    target_link_libraries(${spu_test} PRIVATE akseq_chip_test_support)
     target_compile_options(${spu_test} PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
     add_test(NAME ${spu_test} COMMAND ${spu_test})
   endforeach()
@@ -568,7 +573,7 @@ if(NOT AKSEQ_NO_CHIP)
   # autocorrelation and validates the estimator on known sines first.
   add_executable(spu_frontend spu_frontend.cpp)
   target_link_libraries(spu_frontend PRIVATE akseq_core)
-  target_include_directories(spu_frontend PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_link_libraries(spu_frontend PRIVATE akseq_chip_test_support)
   target_compile_options(spu_frontend PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME spu_frontend COMMAND spu_frontend)
 
@@ -577,7 +582,7 @@ if(NOT AKSEQ_NO_CHIP)
   # records that too, including the non-monotonic seam the fallback creates.
   add_executable(vibrato_rate vibrato_rate.cpp)
   target_link_libraries(vibrato_rate PRIVATE akseq_core)
-  target_include_directories(vibrato_rate PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_link_libraries(vibrato_rate PRIVATE akseq_chip_test_support)
   target_compile_options(vibrato_rate PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME vibrato_rate COMMAND vibrato_rate)
 
@@ -586,7 +591,7 @@ if(NOT AKSEQ_NO_CHIP)
   # of the file carries the table and says what it does NOT catch.
   add_executable(vibrato_note_delay vibrato_note_delay.cpp)
   target_link_libraries(vibrato_note_delay PRIVATE akseq_core)
-  target_include_directories(vibrato_note_delay PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_link_libraries(vibrato_note_delay PRIVATE akseq_chip_test_support)
   target_compile_options(vibrato_note_delay PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME vibrato_note_delay COMMAND vibrato_note_delay)
 
@@ -594,7 +599,7 @@ if(NOT AKSEQ_NO_CHIP)
   # pause tick. This drives that exact sequence on the real Player and pins the position and the rate.
   add_executable(pause_resume pause_resume.cpp)
   target_link_libraries(pause_resume PRIVATE akseq_core)
-  target_include_directories(pause_resume PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_link_libraries(pause_resume PRIVATE akseq_chip_test_support)
   target_compile_options(pause_resume PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME pause_resume COMMAND pause_resume)
 
@@ -603,7 +608,7 @@ if(NOT AKSEQ_NO_CHIP)
   # chunks - because the audit's first probe used a single call and drew the wrong conclusion from it.
   add_executable(reverb_bypass reverb_bypass.cpp)
   target_link_libraries(reverb_bypass PRIVATE akseq_core)
-  target_include_directories(reverb_bypass PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_link_libraries(reverb_bypass PRIVATE akseq_chip_test_support)
   target_compile_options(reverb_bypass PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME reverb_bypass COMMAND reverb_bypass)
 
@@ -611,7 +616,7 @@ if(NOT AKSEQ_NO_CHIP)
   # verified elsewhere; this measures the player half, where the mask is consulted per NoteOn cue.
   add_executable(mute_solo mute_solo.cpp)
   target_link_libraries(mute_solo PRIVATE akseq_core)
-  target_include_directories(mute_solo PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_link_libraries(mute_solo PRIVATE akseq_chip_test_support)
   target_compile_options(mute_solo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME mute_solo COMMAND mute_solo)
 
@@ -640,7 +645,7 @@ if(NOT AKSEQ_NO_CHIP)
   # muted at block 0". Needs the fixtures, so it exits 3 and CTest reports SKIP when they are absent.
   add_executable(spu_loop_flags spu_loop_flags.cpp)
   target_link_libraries(spu_loop_flags PRIVATE akseq_core)
-  target_include_directories(spu_loop_flags PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_link_libraries(spu_loop_flags PRIVATE akseq_chip_test_support)
   target_compile_definitions(spu_loop_flags PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXTURE_DIR}\"")
   target_compile_options(spu_loop_flags PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME spu_loop_flags COMMAND spu_loop_flags)
