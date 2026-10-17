@@ -428,6 +428,10 @@ void spliceRoundTripTests() {
 }
 int main() {
   std::printf("test_akao_bank_collections: two sample sections, by shape and by overlap\n");
+  // AUDIT 04 T-03: the FF4-ROM sections used to print "DID NOT RUN" and then the test still exited 0, so a
+  // machine without the fixture got a green tick that had verified nothing. Any fixture skip now makes the
+  // whole binary exit 3, which ctest records as SKIPPED (the target carries SKIP_RETURN_CODE 3).
+  bool fixtureSkipped = false;
   spliceRoundTripTests();
 
   // ---------------------------------------------------------------------------------------------
@@ -809,6 +813,7 @@ int main() {
   std::printf("\n[10] FF4 bank from the ROM\n");
   const RomChoice rom = findFf4Rom();
   if (!rom.found) {
+    fixtureSkipped = true;
     std::printf("  *** SKIP: NO FF4 ROM FOUND - the FF4 bank checks DID NOT RUN ***\n");
     std::printf("  looked at $AKSEQ_FF4_ROM, I:/music work/spc/ff4/Final Fantasy II (USA).sfc and\n");
     std::printf("  I:/Emulators/SNES/ROMs/Final Fantasy IV (Japan).sfc\n");
@@ -1057,6 +1062,7 @@ int main() {
     // loaded only four instruments, and that is what the bank must contain.
     const std::string spcPath = findFf4Spc();
     if (spcPath.empty()) {
+      fixtureSkipped = true;
       std::printf("  *** SKIP: NO FF4 SPC FOUND - the per-song subset check DID NOT RUN ***\n");
     } else if (!romBytes.empty()) {
       const std::vector<std::uint8_t> spcBytes = readAllBytes(spcPath);
@@ -1171,6 +1177,7 @@ int main() {
         if (!dbassSpc.empty()) break;
       }
       if (dbassSpc.empty()) {
+        fixtureSkipped = true;
         std::printf("  *** SKIP: no FF4 snapshot loading dbass was found - the dbass loop check DID NOT RUN ***\n");
       } else {
         const akseq::play::Ff4Bank subset = akseq::play::buildFf4Bank(romBytes, dbassBytes);
@@ -1237,6 +1244,7 @@ int main() {
   {
     const RomChoice replaceRom = findFf4Rom();
     if (!replaceRom.found) {
+      fixtureSkipped = true;
       std::printf("  *** SKIP: NO FF4 ROM FOUND - the replacement checks DID NOT RUN ***\n");
     } else {
       const std::vector<std::uint8_t> romBytes = readAllBytes(replaceRom.path);
@@ -1600,6 +1608,8 @@ int main() {
     }
   }
 
-  return akseq::chip::test::finish("test_akao_bank_collections");
+  const int result = akseq::chip::test::finish("test_akao_bank_collections");
+  if (result == 0 && fixtureSkipped) return 3;  // ctest reports SKIPPED, never green (audit 04 T-03)
+  return result;
 }
 

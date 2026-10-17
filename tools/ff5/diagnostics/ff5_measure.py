@@ -50,7 +50,7 @@ HOST_SONG = "FF5SNES/107 The Battle.spc"
 CAPTURE_DIR = os.path.join("scratch", "lead")
 
 # THE HOLD. Index 12 is the class whose prescan suppresses the key-off (`$B4 <= opcode < $C3`, verified in the
-# decoder at akako_snes_v3.cpp:537), so a tie is 12*15 + durationIndex = `$B4` for the longest, 192 ticks.
+# decoder at akao_snes_v3.cpp:537), so a tie is 12*15 + durationIndex = `$B4` for the longest, 192 ticks.
 TIE = "B4"
 NOTE = "00"                # index 0, duration index 0 = 192 ticks
 LFO_DEPTH_CORPUS = "C3"    # 195, the common depth in the corpus

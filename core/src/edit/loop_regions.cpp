@@ -208,7 +208,7 @@ Result<LoopMove> moveLoopRegion(Sequence& sequence, const LoopRegion& region,
 
   // Write the advance AND THE BYTE THAT ENCODES IT (audit CORE-02). For a Note/Tie/Rest the length is
   // not in `raw[]` -- it is the low part of the opcode (`opcode = pitchClass * 11 + deltaIndex`,
-  // akako_seq.cpp:309), and `akao::encode` writes `e.opcode`. Changing only `deltaTime` left the model
+  // akao_seq.cpp:309), and `akao::encode` writes `e.opcode`. Changing only `deltaTime` left the model
   // and the bytes disagreeing: export re-emitted the old length, and a re-decode produced different
   // ticks from the edited model. The pitch class is preserved and the new delta index is written into
   // its low digit, which is exactly `song_edit`'s `setDelta` rule.

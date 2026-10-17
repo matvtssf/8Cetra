@@ -601,7 +601,7 @@ int main() {
         if (row.sourceLoopSample >= row.sourceSamples) ++loopOutOfRange;
       } else if (row.sourceLoopSample != row.sourceSamples) {
         // A one-shot carries no loop region at all: `sourceLoopSample == sourceSamples` is how the
-        // build spells "nothing loops here" (see the field's comment in akako_bank.h).
+        // build spells "nothing loops here" (see the field's comment in akao_bank.h).
         ++oneShotWithLoopRegion;
       }
     }

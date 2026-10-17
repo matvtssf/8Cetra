@@ -213,6 +213,9 @@ target_link_libraries(akao_bank_collections PRIVATE akseq_core)
 target_include_directories(akao_bank_collections PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
 target_compile_options(akao_bank_collections PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME akao_bank_collections COMMAND akao_bank_collections)
+# AUDIT 04 T-03: this test prints "DID NOT RUN" for FF4-ROM sections and used to exit 0 anyway. It now
+# returns 3 when a fixture skip happened, and this property makes ctest record SKIPPED instead of PASS.
+set_tests_properties(akao_bank_collections PROPERTIES SKIP_RETURN_CODE 3)
 
 # THE EXACT LOOP ALIGNMENT: the arithmetic that replaced the loop-point search. Pure, no audio, no fixtures --
 # it asserts the two PSX grid conditions and that the loop is a whole number of source periods, which is the
@@ -447,7 +450,8 @@ foreach(tgt psf_robustness unit_checks akao_encode edit_undo edit_shift song_lay
 endforeach()
 
 # Neither gate needs fixtures, so they run everywhere.
-add_test(NAME robustness_psf_container COMMAND psf_robustness)
+# (The second registration of psf_robustness as `robustness_psf_container` is gone: gate_psf_robustness
+# already runs the same binary, and two names for one executable is the T-01 duplicate.)
 add_test(NAME unit_known_answers COMMAND unit_checks)
 add_test(NAME edit_undo COMMAND edit_undo)
 add_test(NAME edit_shift COMMAND edit_shift)

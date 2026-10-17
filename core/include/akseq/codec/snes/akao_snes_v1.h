@@ -240,7 +240,7 @@ inline constexpr double kBpmPerPeriod = 60.0 * 4233600.0 / (48.0 * 65536.0 * 173
 
 // One FF4 note length written as FF7 note lengths: one part when FF7 has the length, two when it
 // does not (the note takes the first and a tie - or, for a rest, a second rest - takes the second).
-// `index` indexes akako::deltaTimeTable(), so the caller can build the opcode from it.
+// `index` indexes akseq::codec::akao::deltaTimeTable(), so the caller can build the opcode from it.
 struct Ff7LengthSplit {
   int parts = 1;
   int ticks[2] = {0, 0};
