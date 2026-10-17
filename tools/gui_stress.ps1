@@ -131,7 +131,9 @@ if ($died) {
     else { Write-Output "stress: no Application-log fault entry, so it exited rather than faulted" }
   }
 } else {
-  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
+  # AUDIT S-03: kill only the instance this run started. The old line killed EVERY akseq-qt on the machine,
+  # which is indistinguishable from a crash in the next run's log and can destroy another session's work.
+  if (-not $proc.HasExited) { $proc | Stop-Process -Force }
 }
 Write-Output "stress: $ops operations, died=$died"
 Write-Output "stress: last operations: $($log -join ' | ')"

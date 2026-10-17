@@ -57,6 +57,7 @@
 #include <QGuiApplication>
 #include <QProcess>
 #include <QEventLoop>
+#include <QStandardPaths>
 #include <QTextStream>
 #include <QScreen>
 #include <QFileInfo>
@@ -2245,7 +2246,9 @@ void MainWindow::buildUi() {
       // tick to each pane as well as the overlay is deliberate: the overlay is the only bar the user sees,
       // but a pane that is scrolled or repainted on its own must not draw a stale one.
       if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
-      if (lanes_ != nullptr) lanes_->setPlayheadTick(tick);
+      // AUDIT UI-24: lanes_ is constructed but never shown (the effect rack replaced it). Feeding it every
+      // 16 ms did 480 lines of hidden-widget work per tick; skip it unless it is actually visible.
+      if (lanes_ != nullptr && lanes_->isVisible()) lanes_->setPlayheadTick(tick);
       if (playhead_ != nullptr) playhead_->setPlayheadTick(tick);
       // KEEP THE BAR ON SCREEN. This is the "follow" the user asked for: a song that is playing should not
       // run off the right edge of the pane while the transport counts up.
@@ -2893,12 +2896,10 @@ void MainWindow::buildUi() {
 
   auto* viewMenu = submenuText(menuBarForStrip_, "menu.view");
 
-  auto* showRail = menuText(viewMenu, "menu.view.rail");
-  showRail->setCheckable(true);
-  showRail->setChecked(true);
-  connect(showRail, &QAction::toggled, this, [this](bool on) {
-    if (rail_ != nullptr) rail_->setVisible(on);
-  });
+  // AUDIT UI-16: there is no "Ribbon rail" toggle any more. AGENTS.md §8 says the rail is always visible,
+  // and the old toggle was contradicted by updateLoadedState()'s forced setVisible(true) on every load: the
+  // user's choice silently reverted, with the checkbox still checked. Removing the action keeps the product
+  // convention and the menu truthful.
 
   auto* showTransport = menuText(viewMenu, "menu.view.transport");
   showTransport->setCheckable(true);
@@ -13789,12 +13790,38 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
                              "cannot run arbitrary commands";
       return false;
     }
-    const std::filesystem::path ctest =
-        "C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/"
-        "CMake/CMake/bin/ctest.exe";
-    if (!std::filesystem::exists(ctest)) {
-      *error = "ctest was not found at " + ctest.string() +
-               "; pass the gate by running the test binary directly";
+    // AUDIT UI-18: look for ctest instead of naming one machine's Visual Studio install. Search the
+    // Program Files Visual Studio editions (version-agnostic), then PATH via QStandardPaths.
+    std::filesystem::path ctest;
+    {
+      const QString programFiles = qEnvironmentVariable("ProgramFiles");
+      std::error_code scanEc;
+      if (!programFiles.isEmpty()) {
+        for (const auto& vs : std::filesystem::directory_iterator(programFiles.toStdString(), scanEc)) {
+          if (scanEc) break;
+          if (!vs.is_directory()) continue;
+          const std::string leaf = vs.path().filename().string();
+          if (leaf.rfind("Microsoft Visual Studio", 0) != 0) continue;
+          std::error_code innerEc;
+          for (const auto& version : std::filesystem::directory_iterator(vs.path(), innerEc)) {
+            const auto candidate = version.path() /
+                                   "Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/ctest.exe";
+            if (std::filesystem::exists(candidate, innerEc)) {
+              ctest = candidate;
+              break;
+            }
+          }
+          if (!ctest.empty()) break;
+        }
+      }
+      if (ctest.empty()) {
+        const QString onPath = QStandardPaths::findExecutable(QStringLiteral("ctest"));
+        if (!onPath.isEmpty()) ctest = onPath.toStdString();
+      }
+    }
+    if (ctest.empty() || !std::filesystem::exists(ctest)) {
+      *error = "ctest was not found in any Visual Studio install under Program Files, nor on PATH; "
+               "pass the gate by running the test binary directly";
       return false;
     }
     QProcess process;

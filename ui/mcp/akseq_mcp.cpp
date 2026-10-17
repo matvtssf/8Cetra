@@ -829,6 +829,9 @@ struct Job {
   std::mutex m;
   std::condition_variable cv;
   bool done = false;
+  // AUDIT UI-21: set when the waiter gives up. The JobEvent may still be in the GUI queue; customEvent
+  // checks this before running it, so a timeout cannot mutate the song after the client was told it failed.
+  std::atomic<bool> cancelled{false};
   JsonBody body;
   bool ok = true;
   std::string error;
@@ -881,6 +884,12 @@ class Dispatcher : public QObject {
     }
     auto* jobEvent = static_cast<JobEvent*>(event);
     const std::shared_ptr<Job>& job = jobEvent->job();
+    // A CANCELLED JOB IS RETIRED, NOT RUN (audit UI-21). The waiter timed out or the post failed; running it
+    // now would mutate the song after the client was told the call failed.
+    if (job->cancelled.load(std::memory_order_acquire)) {
+      retireQueuedJob(job);
+      return;
+    }
     // NO REENTRANT DISPATCH. The oracle/gate tools spin a nested Qt event loop while their QProcess runs
     // (they must not freeze the window), which means a job posted during that wait could re-enter here.
     // Re-post it instead and let the outer dispatch finish first.
@@ -910,6 +919,14 @@ class Dispatcher : public QObject {
 
 Dispatcher* g_dispatcher = nullptr;
 
+// AUDIT UI-20: delete the dispatcher on every failed start. It has no QObject parent, so the old code leaked
+// one object per failed start and left g_dispatcher non-null while g_seam was null -- a later request would
+// take the queue path through a dispatcher whose server never started.
+void releaseDispatcher() {
+  delete g_dispatcher;
+  g_dispatcher = nullptr;
+}
+
 // THE SEAM, SET ONCE BY `start` ON THE GUI THREAD AND READ BY `runJob` ON THE SAME THREAD. It lives here
 // rather than at the top of the file because only the dispatch needs it, and a pointer that is `nullptr`
 // until the server is enabled is the honest representation of "the seam is not attached".
@@ -938,14 +955,18 @@ bool submitAndWait(const std::shared_ptr<Job>& job) {
     retireQueuedJob(job);  // never queued for real: the queue is a pending list, not a leak
     return false;
   }
+  // Qt 6's postEvent returns void, so delivery failure cannot be observed here; the timeout branch below is
+  // what bounds the consequence (the job is cancelled and will not run even if the event is queued).
   QCoreApplication::postEvent(dispatcher, new JobEvent(job));
   std::unique_lock<std::mutex> lock(job->m);
   if (!job->cv.wait_for(lock, std::chrono::milliseconds(job->timeoutMs), [&] { return job->done; })) {
     job->ok = false;
+    // CANCELLED, not merely abandoned: if the event is still queued, customEvent will retire it instead of
+    // running a mutation the client was already told had failed (audit UI-21).
+    job->cancelled.store(true, std::memory_order_release);
     char buf[160];
     std::snprintf(buf, sizeof(buf),
-                  "the GUI thread did not answer within %d ms (busy or wedged); the job may still be "
-                  "queued",
+                  "the GUI thread did not answer within %d ms (busy or wedged); the job was cancelled",
                   job->timeoutMs);
     job->error = buf;
     return false;
@@ -1917,6 +1938,7 @@ bool start(int port, DebugSeam* seam) {
   if (g_listenSocket == INVALID_SOCKET) {
     std::printf("[akseq-mcp] socket() failed\n");
     g_setError("socket() failed");
+    releaseDispatcher();
     WSACleanup();
     return false;
   }
@@ -1938,6 +1960,7 @@ bool start(int port, DebugSeam* seam) {
     g_setError("bind failed - port in use");
     closesocket(g_listenSocket);
     g_listenSocket = INVALID_SOCKET;
+    releaseDispatcher();
     WSACleanup();
     return false;
   }
@@ -1946,6 +1969,7 @@ bool start(int port, DebugSeam* seam) {
     g_setError("listen failed");
     closesocket(g_listenSocket);
     g_listenSocket = INVALID_SOCKET;
+    releaseDispatcher();
     WSACleanup();
     return false;
   }

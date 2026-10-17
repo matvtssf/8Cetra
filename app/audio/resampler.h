@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -138,18 +139,24 @@ class Resampler {
     const std::size_t whole = static_cast<std::size_t>(pos_);
     if (whole == 0) return;
     if (whole >= count_) {
-      // Consumed everything usable: keep the final input frame so the next sample still has a left
-      // edge, and carry the excess fraction forward.
-      if (count_ > 0) {
-        const std::size_t last = (count_ - 1) * channels_;
-        for (unsigned c = 0; c < channels_; ++c) buffer_[c] = buffer_[last + c];
-        count_ = 1;
-        pos_ -= static_cast<double>(whole);
-        if (pos_ < 0.0) pos_ = 0.0;
-        if (pos_ > 1.0) pos_ = 1.0;  // cannot look further than one frame past the end
-      } else {
+      // AUDIT UI-27: keeping ONE frame and clamping pos_ to 1.0 left the interpolator reading frame 1 of a
+      // one-frame buffer -- an out-of-bounds read at exactly the moment the stream is starved. Keep the last
+      // TWO frames (or all there is), re-seat pos_ relative to them, and clamp to `keep - 1` so there is still
+      // a right neighbour to interpolate to.
+      if (count_ == 0) {
         pos_ = 0.0;
+        return;
       }
+      const std::size_t keep = std::min<std::size_t>(2, count_);
+      const std::size_t from = count_ - keep;
+      for (std::size_t i = 0; i < keep * channels_; ++i) {
+        buffer_[i] = buffer_[from * channels_ + i];
+      }
+      const std::size_t oldCount = count_;
+      count_ = keep;
+      pos_ -= static_cast<double>(oldCount - keep);
+      if (pos_ < 0.0) pos_ = 0.0;
+      if (pos_ > static_cast<double>(keep) - 1.0) pos_ = static_cast<double>(keep) - 1.0;
       return;
     }
     const std::size_t keep = count_ - whole;
