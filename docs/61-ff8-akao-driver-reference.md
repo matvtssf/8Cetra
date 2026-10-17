@@ -333,21 +333,32 @@ Allocation is `0x80015FE0(trackArray, allowedMask, trackMask, &outVoiceMask)`:
    not force-play it.
 
 Priority lifecycle (`0x80016344`, called from the tick when the "voices dirty" flag rises): voices owned by an
-active track are stamped `0x7FFF`; voices no longer owned are aged by the library call
-`0x8003E4C4(voice, &priority)` and become stealable as they decay; at `0` the voice is reset. **So "lowest
-priority" is release age, not a musical importance score** — exactly the user's description. **[?]** the exact
-decay law inside `0x8003E4C4` is the one remaining allocator detail (docs/64).
+active track are stamped `0x7FFF`. Voices no longer owned are not "aged" by arithmetic — **[D] `0x8003E4C4`
+loads the driver's SPU-register mirror table (`0x8006699C`-based, 16 bytes per voice), reads the voice's
+current envelope amplitude (`ENVX`, the mirror of `0x1F801C0C + voice*0x10`), and writes it into the priority
+field.** At `0` the voice is reclaimed; otherwise the sampled ENVX remains as the priority. **So the "priority"
+is the voice's live audible envelope level:** an active voice is `0x7FFF`, a releasing voice is as loud as its
+envelope currently is, and the steal rule (smallest signed value) takes the **quietest/most-decayed** voice.
+This is exactly the user's "lowest channel priority", and it is an audibility score, not musical importance —
+there is no volume/expression weighting beyond the envelope itself. It also means a faithful replayer can use
+its own rendered envelope level as the priority, with no extra driver state.
+
+`0x80016280(voice)` itself only walks the track arrays and sets `+0xF4 = 0x18` where a track references the
+victim; it does not touch SPU. The caller re-programs the voice after the steal. The table's `+0x00` u32 is an
+owner-player pointer (`0x800772F8[voice]`).
 
 **Two players share the 24 voices:** the BGM player's track array is `0x80070D60` (32 tracks of `0x110` bytes;
-player state `0x80074F08`), and a second player (SE / alternate) has its track array at `0x80072F70` and state
-at `0x80075028`. The tick entry `0x8001AD60` updates both, then processes their track arrays through
-`0x8001AA28`.
+player state `0x80074F08`), and a second (SE / alternate) player has its track array at `0x80072F70` and a
+pointer at `0x80073C34` (state `0x80075028`). The tick entry `0x8001AD60` updates both, then processes their
+track arrays through `0x8001AA28`. **[?]** The alternate player's voice-index base (whether its `+0xF4` values
+are 12..23 or a private numbering) is the one remaining allocator open item (docs/64).
 
 **What this means for the user's point 3.** A *track* keeps its assigned voice across its notes
-(`track+0xF4` is not cleared by the note path); voice changes happen only when a steal re-homes it, and the
-stolen track picks a new voice on its next note. With up to 32 tracks on 24 voices, busy songs force steals,
-which is exactly why the SPU trace shows notes of one line moving between hardware voices. Our replayer must
-reproduce the rule as: free-lowest-index, then steal-lowest-decay, then drop-and-report.
+(`track+0xF4` is not cleared by the note path; the only writers are init, stop-all, the allocator and the
+steal reset); voice changes happen only when a steal re-homes it, and the stolen track picks a new voice on its
+next note. With up to 32 tracks on 24 voices, busy songs force steals, which is exactly why the SPU trace shows
+notes of one line moving between hardware voices. Our replayer must reproduce the rule as: free-lowest-index,
+then steal the voice whose current envelope level is lowest, then drop-and-report.
 
 **[V]** Dynamic allocation is visible in the trace: notes of a continuing line appear on different SPU voices
 over time with no per-track fixed assignment.
