@@ -3,9 +3,10 @@
 // Translations live in `locales/en.txt` and `locales/ja.txt`, which are the SOURCE OF TRUTH and are
 // toolkit-neutral on purpose: the UI toolkit is still an open decision (OQ-1), so encoding the
 // translations in a toolkit-specific format would invalidate them the moment the toolkit changed.
-// `tools/locgen` reads those catalogs and emits `loc_catalog_generated.h`, which is checked in so the
-// build stays simple; `tests/loc_catalog.cpp` fails when the generated table and the catalogs
-// disagree, so the checked-in copy cannot drift.
+// `tools/locgen` reads those catalogs and emits `loc_catalog_generated.h` into the BUILD TREE at build
+// time (audit 04 B-05: it used to be written into core/include and checked in, so a build mutated a tracked
+// source file). `tests/loc_catalog.cpp` fails when the generated table and the catalogs disagree, so the
+// table cannot silently drift from the source of truth.
 //
 // Two rules that are easy to get wrong and are enforced rather than documented:
 //

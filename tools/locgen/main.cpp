@@ -1,6 +1,8 @@
 // Akao Sequencer — catalog generator.
 //
-// Reads `locales/en.txt` and `locales/ja.txt` and writes `core/include/akseq/loc/loc_catalog_generated.h`.
+// Reads `locales/en.txt` and `locales/ja.txt` and writes the generated catalog header whose path is given
+// on the command line. CMake passes a path inside the BUILD TREE (audit 04 B-05: it used to write into
+// core/include and be checked in, so a build mutated a tracked source file).
 // The catalogs are the source of truth (docs/07 §7.3); this only transcribes them, so no translation
 // is ever edited in two places.
 //

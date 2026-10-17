@@ -80,7 +80,11 @@ add_library(akseq_core STATIC ${AKSEQ_CORE_SOURCES})
 # string stops the build rather than falling back to English silently (docs/07 L-1). Depending on both
 # .txt files means editing either one rebuilds the header.
 set(AKSEQ_LOCALES_DIR "${CMAKE_SOURCE_DIR}/locales")
-set(AKSEQ_LOC_CATALOG "${CMAKE_CURRENT_SOURCE_DIR}/include/akseq/loc/loc_catalog_generated.h")
+# AUDIT 04 B-05: THE GENERATED CATALOG IS A BUILD PRODUCT, NOT A SOURCE FILE. It used to be written into
+# core/include and checked in, so every build dirtied git, two concurrent builds raced on one file, and a
+# `git checkout` could replace it under a compiling TU. It is emitted into this build tree now and the
+# source/include path is gone; the build always regenerates it from locales/*.txt before compiling loc.cpp.
+set(AKSEQ_LOC_CATALOG "${CMAKE_CURRENT_BINARY_DIR}/include/akseq/loc/loc_catalog_generated.h")
 add_executable(locgen "${CMAKE_SOURCE_DIR}/tools/locgen/main.cpp")
 if(MSVC)
   target_compile_options(locgen PRIVATE /W4 /permissive-)
@@ -89,14 +93,15 @@ else()
 endif()
 add_custom_command(
   OUTPUT "${AKSEQ_LOC_CATALOG}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/include/akseq/loc"
   COMMAND locgen "${AKSEQ_LOCALES_DIR}" "${AKSEQ_LOC_CATALOG}"
   DEPENDS locgen "${AKSEQ_LOCALES_DIR}/en.txt" "${AKSEQ_LOCALES_DIR}/ja.txt"
-  COMMENT "locgen: locales -> loc_catalog_generated.h"
+  COMMENT "locgen: locales -> ${AKSEQ_LOC_CATALOG}"
   VERBATIM)
 add_custom_target(akseq_loc_catalog DEPENDS "${AKSEQ_LOC_CATALOG}")
 add_dependencies(akseq_core akseq_loc_catalog)
 
-target_include_directories(akseq_core PUBLIC include)
+target_include_directories(akseq_core PUBLIC include "${CMAKE_CURRENT_BINARY_DIR}/include")
 # The generated catalog contains UTF-8 Japanese. Without /utf-8 MSVC would read it in the host code
 # page and mangle it, which is exactly the class of bug docs/07 exists to prevent.
 #
