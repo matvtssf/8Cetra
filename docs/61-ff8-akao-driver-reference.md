@@ -428,6 +428,66 @@ Track-structure anchors read so far (offsets in the track object):
 | `+0x108` | composed ADSR2 | `0x8001B5A4` |
 | `+0x10A` | region volume (0 => 1.0) | `0x8001B674` |
 
+### Corpus census (advance of docs/63)
+
+**[V]** The census teammate's independent decoder reaches a complete, zero-unknown parse of every image:
+
+| Measure | Value |
+|---|---|
+| Image files decoded | 86 (85 songs + the self-contained variants; the merged images repeat the same sequence data) |
+| Track streams | 1,468 |
+| Static events | 224,217 |
+| Notes | 76,595 (73,150 plain + 3,445 explicit-length) |
+| Ties | 16,359 (+3,410 explicit-length) |
+| Rests | 49,874 (+6,714 explicit-length) |
+| Events at `0x83` (B, duration index 10 — a real note) | 169 |
+| Tempo events | 243; seven dominant tempo values (15292, 16384, 17476, 21845, 26214, ...) |
+| Length-tag check | predicted intro + loop-pass length vs the PSF `length` tag: median absolute error **0.19 %** |
+| Unknown opcodes / overruns | **0 / 0** |
+
+That the 1,468 tracks exceed the 24 SPU voices is the hard proof that dynamic channel allocation is
+mandatory, not cosmetic.
+
+### Effects actually used by the retail set
+
+**[V]** (static census; details and per-song tables in docs/63)
+
+| Effect | Events | Songs | Note |
+|---|---|---|---|
+| Pitch slide (`A4`) | 12 | **1** (208 Unrest) | lengths 4–6 ticks, ±1 and −3/−4/−5 semitones |
+| Slur (`CC`/`CD`) | 271 | **16** | top: 212a/212b Fithos (76 each), 104a/b Don't Be Afraid, 105 The Winner, 201 My Mind, 319 Residents |
+| Legato | 79 | 5 | 901 The Landing, 212a/b Fithos, 105 The Winner, 114 Breezy |
+| Vibrato (`B4`/`B5`) | 402 | **42** | no VibratoOff anywhere; delay 48 is the common setting |
+| Tremolo (`B8`/`B9`) | 10 | **1** (213 Intruders) | present but exotic |
+| Pan LFO (`BC`/`BD`) | 6 | **1** (301 The Spy) | present but exotic |
+| Noise (`C4`/`C5`) | 0 | 0 | driver support exists |
+| Pitch-mod (`C6`/`C7`) | 0 | 0 | driver support exists |
+| Portamento (`DA`/`DB`) | 0 | 0 | driver support exists |
+| Expression (`A8`) | 34,471 | most songs | **dominant controller** — FF8 arrangements lean on it |
+| Program change (`A1` + `FE 14` key-split) | 468 + 949 | many | |
+| Reverb on/off (`C2`/`C3`) | 1,335 / 6 | many | reverb type is Hall (4) in every image |
+| Drum on (`FE 04`) | 185 | 61 | |
+| ADSR commands (`AD..BF`) | 225 | — | envelopes mostly come from the articulation data, not the stream |
+| LoopStart / LoopUntil (`C8`/`C9`) | 4,599 / 4,598 | many | one LoopStart in 901 The Landing closes only at track end |
+| LoopBreak (`FE 09`) | 2 | 401 Mods de Chocobo | |
+
+This is the precise form of the user's "not many synthetic effects" observation: the *arrangements* avoid most
+of them, but the *driver and the command set* support them all, and the two exotic ones (tremolo, pan LFO) do
+appear in one song each.
+
+### Alias tracks — FF8's static voice layering
+
+**[V]** Eleven songs contain tracks whose stream sets a program/pan and then does a backward `FE 06`
+(unconditional jump) into an *earlier track's stream*. The aliased track then re-executes that stream as a
+second, independently voiced part. Examples: 215 Wounded (tracks 9..16 alias tracks 0..7), 307 Fisherman's
+Horizon (7 aliases), 406 The Castle (5), 116 Waltz for the Moon (3), 208/212a/212b (1 each). The "No Intro" /
+"Descent" / "Variation" files (207b/212b/318b) instead jump forward at track start to skip the intro.
+
+This is the FF8 mechanism that replaces FF7's `0xF4 OverlayVoiceOn`: the same music is played by more than one
+logical track, each independently voiced and programmed. It is the behaviour the user described as "special
+effects that swap channels dynamically", and it is a required feature of any faithful FF8 replayer, encoder
+and FF8→FF7 downgrade (see docs/65).
+
 ### Independent walker result
 
 **[V]** A linear walker built from the driver's length tables (scratch/ff8/lead/walk.py) and run over all 86
