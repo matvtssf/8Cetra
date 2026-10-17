@@ -238,6 +238,11 @@ int main() {
         }
       }
       check(tempoOk, "the tempo operand is rescaled to the FF7 divisor (18569 -> 18275)");
+      // The conversion runs ONE INTRO + TWO LOOP PASSES, which is what the container's 3:18 tag
+      // describes (97.43 s per pass). The end-to-end length is therefore a check on the loop analysis,
+      // not just on the decode.
+      check(std::abs(song.import.stats.sequenceSeconds - 197.6) < 2.0,
+            "the converted length matches the file's loop structure (~197.6 s for 102)");
 
       std::printf("  stats: srcTracks=%d kept=%d dropped=%d programs=%d samples=%d notes=%d "
                   "regionNotes=%d direct=%d drums=%d regionMiss=%d malformed=%d droppedCmd=%d loops=%d "
@@ -340,6 +345,10 @@ int main() {
       if (song.ok) {
         check(song.import.stats.drumNotes > 0, "908 produces drum notes");
         check(song.import.sequence.noteCount > 0, "908 produces notes");
+        check(song.import.stats.samples == 16,
+              "908's sixteen drum articulations resolve to sixteen distinct samples");
+        check(song.import.bank.samples.size() > 100000,
+              "908's bank carries the drum samples (not one shared filler span)");
         const auto pcm = render(song.import.sequence, song.import.bank, 1.0);
         check(rms(pcm) > 500.0, "908 renders real audio (RMS well above the noise floor)");
         bool noDrumOpcode = true;

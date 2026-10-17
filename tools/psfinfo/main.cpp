@@ -4597,6 +4597,11 @@ int main(int argc, char** argv) {
                 song.bank.spuDest, song.bank.samples.size(), song.bank.articulations.size(),
                 song.bank.empty() ? " (EMPTY - would not play)" : "");
     for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    for (std::size_t i = 0; i < std::min<std::size_t>(song.programArtIds.size(), 6); ++i) {
+      const auto& art = song.bank.articulations[i];
+      std::printf("  program %zu: art %d, spuStart 0x%X, spuLoop 0x%X, unity %d, tune %d cents\n", i,
+                  song.programArtIds[i], art.spuStart, art.spuLoop, art.unityKey, art.fineTuneCents);
+    }
     if (arg1 == "--ff8-import") return song.sequence.tracks.empty() ? 1 : 0;
 #ifndef AKSEQ_NO_CHIP
     if (song.sequence.tracks.empty() || song.bank.empty()) {

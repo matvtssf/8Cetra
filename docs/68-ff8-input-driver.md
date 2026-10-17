@@ -148,4 +148,13 @@ the whole fixture set: 86/86 import, every one with notes, no `0xF4`/`0xF8`/`0xE
    key-adjust windows, `FE 19` per-note expression fade, `FE 12` volume fade, secondary volume/pan offsets,
    and the reserved/unknown commands.
 5. **Arrange to FF7 instruments** in the mapping modal is not implemented; only the FF8 bank path.
-6. **No sample catalogue or names** (deliberately: the user said cataloguing is later).
+6. **No sample catalogue or names** (deliberately: the user said cataloguing is later); the program
+   labels the bank carries are `FF8 program N (art A)`.
+7. **Converted length can exceed the container's `length` tag** on a few songs (measured: 215 Wounded,
+   203 Martial Law, 212b Fithos Variation) because the loop pass is measured from the shared loop point
+   and the tag is a shorter playback window. The app still stops at the tag (it is passed to `Playback`
+   as the playback window), so this shows in the piano-roll length, not in what is heard.
+8. **A 256-record shared collection (id 0) must be parsed before the song collection** or its filler
+   records overwrite the song's 64..127 arts and every region points at one sample; the importer does the
+   driver's load order (id 0, id 5, song) for exactly this reason. This was the one defect the first
+   fixture run exposed and it is now covered by `tests/ff8_import.cpp`'s per-program sample assertions.

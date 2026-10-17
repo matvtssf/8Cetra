@@ -422,13 +422,17 @@ bool parseSong(std::span<const std::uint8_t> bytes, std::uint32_t imageVma, Song
 
   if (!parseHeader(song)) return false;
 
-  // Song collection first (the parser depends on it for the drum-table bound).
-  if (!parseCollection(song, 2, song.overlay.coll)) return false;
-  // The two shared collections live in the base program. They are optional here so that a deliberately
-  // minimal test image can omit them; a song that references their arts then reports unresolved arts.
+  // THE LOAD ORDER, because later collections overwrite earlier ones in the driver's art table: shared
+  // id 0 first, then shared id 5, then the SONG collection last. Parsing them in this order makes the
+  // 0..127 art space match what the driver holds (0..31 from id 0, 32..63 from id 5, 64.. from the song).
+  // The first version parsed the song first and then let shared id 0's 256 (filler) records overwrite the
+  // song's 64..127 arts - every song's regions then pointed at one shared filler sample.
+  //
+  // The two shared collections live in the base program and are optional here, so a deliberately minimal
+  // test image still parses; a song that references their arts then reports unresolved arts.
   parseCollection(song, 0, kSharedColl0Vma - imageVma);
   parseCollection(song, 1, kSharedColl5Vma - imageVma);
-  return true;
+  return parseCollection(song, 2, song.overlay.coll);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -700,6 +704,7 @@ struct WalkResult {
   bool loopFound = false;
   std::int32_t firstLoopJumpTick = 0;
   std::int32_t firstLoopTargetTick = 0;
+  std::uint32_t firstLoopTargetAddr = 0;
 
   // The bank the walk fills as it goes: one program per distinct composed articulation.
   std::vector<ProgramSpec> programs;
@@ -857,6 +862,85 @@ bool mapFe(const SongData& song, const Decoded& d, std::int32_t tick, Event& edi
     default:
       return false;  // counted by the caller
   }
+}
+
+// HOW MANY TICKS ONE SONG-LOOP PASS TAKES, measured from the loop point itself.
+//
+// The track's own first backward jump gives the tick it happens at, but its target is usually an address
+// in ANOTHER track's stream (the song loop point is shared and earlier in the image), so that walk never
+// visited it and cannot read the target's tick from its own timeline. Measuring the pass from the target
+// directly - walk the same stream from the loop point until the first backward jump - gives the missing
+// number: tag length = jumpTick + passTicks, because the tag is one intro plus two passes.
+std::int32_t measurePassTicks(const SongData& song, std::uint32_t start) {
+  std::uint32_t pc = start;
+  std::int32_t tick = 0;
+  std::vector<LoopFrame> loops;
+  int guard = 0;
+  const std::uint32_t seqEnd = song.overlay.seq + song.overlay.seqSize;
+  while (pc >= song.overlay.seq && pc < seqEnd) {
+    if (++guard > kMaxEventsPerTrack || tick > kMaxTicks) return -1;
+    const Decoded d = decodeEvent(song, pc);
+    if (d.kind == Kind::Invalid || d.length == 0) return -1;
+    const std::uint32_t next = pc + d.length;
+    switch (d.kind) {
+      case Kind::Note:
+      case Kind::Tie:
+      case Kind::Rest:
+        tick += d.delta;
+        break;
+      case Kind::End:
+        return -1;
+      case Kind::Command:
+        if (d.opcode == 0xC8) {
+          loops.push_back(LoopFrame{pc, tick, 0, 0});
+          if (loops.size() > 8) loops.pop_back();
+        } else if (d.opcode == 0xC9 && !loops.empty()) {
+          LoopFrame& frame = loops.back();
+          if (frame.count == 0) frame.count = d.payload[0] == 0 ? 256u : d.payload[0];
+          ++frame.iteration;
+          if (frame.iteration < frame.count) {
+            pc = frame.start;
+            continue;
+          }
+          loops.pop_back();
+        } else if (d.opcode == 0xCA && !loops.empty()) {
+          pc = loops.back().start;
+          continue;
+        }
+        break;
+      case Kind::Fe: {
+        if (d.sub == 0x06 || d.sub == 0x07) {
+          const std::int16_t rel = les16(d.payload.data());
+          const std::uint32_t target =
+              static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 2) + rel);
+          if (target < pc) return tick;  // the loop's end
+          pc = target;
+          continue;
+        }
+        if (d.sub == 0x08) {
+          const std::int16_t rel = les16(d.payload.data() + 1);
+          const std::uint32_t target =
+              static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 3) + rel);
+          loops.push_back(LoopFrame{pc, tick, d.payload[0] == 0 ? 256u : d.payload[0], 0});
+          pc = target;
+          continue;
+        }
+        if (d.sub == 0x09) {
+          const std::int16_t rel = les16(d.payload.data() + 1);
+          const std::uint32_t target =
+              static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 3) + rel);
+          if (!loops.empty()) loops.pop_back();
+          pc = target;
+          continue;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    pc = next;
+  }
+  return -1;
 }
 
 // One execution-order walk of a track. `emit` false is the analysis pass: it stops at the first
@@ -1150,11 +1234,34 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
           const std::uint32_t target = static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 2) + rel);
           const bool backwards = target < pc;
           if (backwards && target < trackStart) {
-            // Alias track: a short setup followed by a jump into an earlier track's stream. That is
-            // FF8's static layering; inline the target so this track sounds its own voice.
-            addrTick.emplace(target, tick);
-            result.aliasJumps++;
+            // A BACKWARD JUMP BEFORE THIS TRACK'S START is either an ALIAS (a tiny setup track that
+            // doubles an earlier part - inline the target and keep sounding) or the SONG LOOP (the whole
+            // track restates from a shared loop point that happens to be earlier in the image). The
+            // distinguishing fact is the size: docs/63 §63.7.4 measures every alias track as a 5..20-byte
+            // setup whose last event is the jump, while a song-loop jump follows the music. Classifying by
+            // "target < track start" alone made every real track in Wounded/212b inline the loop forever.
+            const bool tinySetup = result.eventsWalked <= 10 &&
+                                   (pc - trackStart) <= 32 &&
+                                   result.notes == 0;
+            if (tinySetup) {
+              addrTick.emplace(target, tick);
+              result.aliasJumps++;
+              pc = target;
+              continue;
+            }
+            if (!emit) {
+              result.loopFound = true;
+              result.firstLoopJumpTick = tick;
+              result.firstLoopTargetAddr = target;
+              return result;
+            }
+            if (tick >= maxTick) return result;
+            if (++backwardVisits[pc] > 3) {
+              result.malformed++;
+              return result;
+            }
             pc = target;
+            result.loopPasses++;
             continue;
           }
           if (backwards) {
@@ -1164,6 +1271,7 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
               result.loopFound = true;
               result.firstLoopJumpTick = tick;
               result.firstLoopTargetTick = targetTick;
+              result.firstLoopTargetAddr = target;
               return result;
             }
             if (tick >= maxTick) return result;
@@ -1412,10 +1520,17 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   if (!song.hasInstrumentSet) stats.note("the song has no instrument set (drum-kit-only or direct-art only)");
   if (song.drums.empty()) stats.note("the song has no drum kit");
 
-  // ---- analysis: find the song loop from the part with the most notes -----------------------------
+  // ---- analysis: find the song loop and its pass length --------------------------------------------
+  //
+  // Any track's first song-loop jump names the loop's END tick, and the pass length is measured from the
+  // jump target (which is usually an address in an earlier track's stream). The converted song then runs
+  // intro + two passes, which is what the container's `length` tag means (docs/63 §63.7.3), so the tag
+  // and the sequence end together.
   int analysisTrack = 0;
   int analysisNotes = -1;
   WalkResult analysis;
+  WalkResult analysisLoop;
+  int analysisLoopNotes = -1;
   for (int t = 0; t < song.trackCount; ++t) {
     const WalkResult r = walkTrack(song, t, false, std::numeric_limits<std::int32_t>::max());
     if (r.notes > analysisNotes) {
@@ -1423,14 +1538,28 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
       analysisTrack = t;
       analysis = r;
     }
+    if (r.loopFound && r.notes > analysisLoopNotes) {
+      analysisLoopNotes = r.notes;
+      analysisLoop = r;
+    }
   }
   std::int32_t maxTick = analysis.endTick;
-  if (analysis.loopFound && analysis.firstLoopJumpTick > analysis.firstLoopTargetTick) {
-    const std::int32_t pass = analysis.firstLoopJumpTick - analysis.firstLoopTargetTick;
-    if (pass > 0) maxTick = analysis.firstLoopJumpTick + pass;
+  if (analysisLoop.loopFound) {
+    const std::int32_t pass = measurePassTicks(song, analysisLoop.firstLoopTargetAddr);
+    if (pass > 0) {
+      maxTick = analysisLoop.firstLoopJumpTick + pass;
+    } else {
+      // The target stream does not reach a backward jump on its own (a one-shot intro jump): keep the
+      // single pass rather than inventing a length.
+      maxTick = analysisLoop.firstLoopJumpTick;
+    }
   }
   if (maxTick < 0) maxTick = 0;
   if (maxTick > kMaxTicks) maxTick = kMaxTicks;
+  if (analysisLoop.loopFound) stats.note("loop: jump at tick " +
+                                         std::to_string(analysisLoop.firstLoopJumpTick) + ", pass " +
+                                         std::to_string(maxTick - analysisLoop.firstLoopJumpTick) +
+                                         " ticks; converted as intro + two passes");
 
   // ---- conversion ---------------------------------------------------------------------------------
   struct ConvertedTrack {
@@ -1509,7 +1638,10 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   out.bank = buildBank(song, merged);
   stats.programs = static_cast<int>(merged.programs.size());
   out.programArtIds.reserve(merged.programs.size());
-  for (const ProgramSpec& spec : merged.programs) out.programArtIds.push_back(spec.art);
+  for (const ProgramSpec& spec : merged.programs) {
+    out.programArtIds.push_back(spec.art);
+  }
+
   stats.articulations = stats.programs;
   stats.samples = 0;
   stats.sampleBytes = static_cast<int>(out.bank.samples.size());
