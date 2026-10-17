@@ -319,15 +319,24 @@ The loader's RAM table is indexed by art id and later loads overwrite earlier on
 `0x40..0x7F` to `+0x20` when a driver flag (`0x400`) is set. **[V]** That flag never occurs in the FF8 set, so
 the remap is a dormant format feature for FF8 (it exists for another `VERSION_3_1` game).
 
-**[V]** Measured usage (docs/62):
-* **No song references arts 0..31.** Shared collection 0 is loaded unconditionally by the PSF boot patch but no
-  music uses it; it is almost certainly the default/SFX bank. Open question: the SFX path.
-* **Collection id 5 is the real global instrument source:** its arts 32..43 are referenced by **52 songs**,
-  always as a complete 12-id set in instrument slot 0 — a 12-zone global patch (unity keys 60/72/96 groups).
-  This is the concrete form of the user's "strings are global" memory.
+**[V]** Measured usage (docs/62 §9.6, use-set census; updated 2026-10-17):
+* **Collection id 5 is the main global instrument source:** 52 documents carry its 12-art set (32..43)
+  structurally in instrument slot 0, and **43 of them actually select it** by program-change; the other nine
+  carry it but never reach it. When selected it is always the complete 12-id set — a 12-zone global patch
+  (unity keys 60/72/96 groups). This is the concrete form of the user's "strings are global" memory.
+* **Collection id 0 is not dead:** it is music-reachable through **direct A1 articulation operands** in three
+  documents. `308 Odeka ke Chocobo` plays **only** collection-0 art 13 (confirmed in the trace: 1,976 active
+  snapshots with no song-bank voice); 114 uses art 0x18 and 315 art 0x0B (A1 present; not reached in the 60 s
+  trace, so they stay in the conservative use-set). It may still also be the default/SFX bank.
 * The song's own collection supplies arts 64..127; arts 105..127 are never referenced.
 * 4,096 art records across the set collapse to 1,464 unique samples; 102's arts 86..127 alias art 85, coll 5's
   arts 44..63 alias 43, coll 0's arts 18..255 alias 17.
+* **Direct-art playback is not a corner case:** 63 of 86 documents name at least one direct art via A1
+  (`FE 0A` is unused); **62 documents (59 of the 83 payloads) have direct-only arts** that no instrument region
+  or drum record reaches — **266 direct-only references covering 2,187,408 bytes (2.09 MiB, 14.4 % of the
+  referenced song-bank bytes)**. A region/drum-only importer would under-import 62 of 86 documents.
+* Referenced own-bank sample bytes are **15,189,696 of 15,559,616 (97.6 %)**; 369,920 B are structurally present
+  but unreachable (filler arts, the zero-length placeholder, unreferenced samples). 308 has zero own-bank usage.
 
 **[V]** Instrument-bank census: 1,631 melodic regions, 4..47 per song, slots used 1..11 (no song uses all 16);
 3 malformed regions with `keyLow > keyHigh`; 78/86 songs have a drum kit (50..92 records, 423 used records);
@@ -633,6 +642,27 @@ alongside the identical `0xA0..0xCF` table.
 **[I]** The tick source is a PSX timer/Root Counter interrupt; PSF-SPU-Player's LATE detection expects the
 `FE 00/15/16` trio in the first track, which is how the retail sequences initialise transport at startup.
 
+### 61.7.1 Absolute tick calibration — the length tags beat the oracle clock
+
+**[V]** The tempo law above has a hidden absolute scale: it assumes 240 ticks per tempo unit. Two independent
+checks disagree about ~4 % and the discrepancy matters for every tick→seconds conversion (fade lengths, loop
+periods, `length` tags, playback speed):
+
+* The **PSF `length` tags** agree with the 240-family model. `908 Choir Chant` has **3,072 ticks** at tempo
+  18,569 → 45.18 s predicted; its tag is `0:45`. `102 Balamb Garden` predicts 197.6 s against a tag of 3:18;
+  `203 Martial Law` predicts 208 s against 3:28; the census's all-song median error with this model is **0.19 %**.
+  The 250 variant would predict 908 at 43.37 s (3.6 % low), 102 at ~189.7 s, 203 at ~199.7 s.
+* A fresh **PSF-SPU-Player trace** of 908/905 measures the 192-tick note spacing at **2.71135 s** (median),
+  while 240 gives 2.8235 s and 250 gives 2.7105 s — i.e. the oracle's absolute clock runs ~4.2 % fast.
+
+**[I]** The best reading is therefore: **the driver's intended timing is the 240-family formula (agreeing with
+the length tags), and PSF-SPU-Player's trace timebase is ~4 % fast relative to it.** Relative trace timing
+(key-on order, voice assignment, envelope shape, effect rates) is unaffected; absolute trace timestamps need a
+calibration factor. A full 45 s 908 trace (end time ≈43.4 s if the oracle is fast) plus the all-song tag
+comparison under both models is the confirming experiment, run by the census teammate (docs/63 §63.8.2 /
+docs/65 U-23). Until it lands, treat any absolute number derived from a trace as approximate and the tempo law
+as the intended timing.
+
 ---
 
 ## 61.8 FF7 vs FF8 at a glance
@@ -675,9 +705,10 @@ alongside the identical `0xA0..0xCF` table.
 8. ~~ADSR sustain field provenance~~ — **RESOLVED**: song 102 carries `0xB1` sustain-rate 63 (17 tracks) and
    `0xAD` attack-rate 32 (5 tracks); the ADSR opcodes set the gates and overwrite the track words, region bytes
    apply only when the gate is clear (docs/62 §9.3, three traces).
-9. **Direct-articulation inventory:** the *rule* is resolved (`region_arts ∪ drum_arts ∪ direct_arts`, measured
-   on 102/104a/106), and docs/62 §9.6 states it. The remaining work is mechanical: the per-song direct-operand
-   list for all 84 songs (docs/63 census) and using it in the bank builder and the FF8→FF7 export.
+9. ~~Direct-articulation inventory~~ — **RESOLVED** (docs/62 §9.6.1, use-set census): 63 of 86 documents name a
+   direct art via A1, 62 documents have direct-only arts, 266 direct-only references / 2.09 MiB. The importer
+   rule `region_arts ∪ drum_arts ∪ direct_arts` is computed per document in `scratch/ff8/bank/ff8_use_set.csv`.
+   Remaining work is implementation, not research: carry the union into the bank builder and the FF8→FF7 export.
 10. **Alternate-player voice indexing** (0x80072F70/0x80073C34, init writes `+0xF4` = 12..23): whether it uses a
     private numbering; one trace probe settles it.
 
@@ -750,8 +781,11 @@ envelope, and key-on is a rising edge, not a set bit.
    deterministic track→voice pinning, region flattening with baked sample changes, ADSR carried through the
    articulation/region model.
 6. *The sample bank must grow; only strings are global* — measured: shared collection id 5 (arts 32..43) is
-   referenced by 52 songs as a 12-zone global patch in instrument slot 0; collection id 0 is unused by music;
-   every song otherwise carries its own 32/64-articulation collection.
+   carried structurally by 52 documents and actually selected by 43 as a 12-zone global patch in instrument
+   slot 0; collection id 0 is reached as a direct-articulation source in three documents (308 plays only it);
+   every song otherwise carries its own 32/64-articulation collection. 62 of 86 documents also depend on
+   direct-art selection that bypasses the instrument bank, so the importer must take the union of region, drum
+   and direct arts (docs/62 §9.6).
 7. *FF1–7 → FF8: one sample per instrument by default, dynamic channeling on, all effects mapped* — the plan's
    D4/A1–A10 and §7.1/§7.3 rule sheets state it exactly, including that FF8 has no working legato command
    (D0/D1/CD are no-ops) so the 2A03 importer must not emit it.

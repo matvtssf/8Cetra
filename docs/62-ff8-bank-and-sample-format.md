@@ -15,9 +15,11 @@ of the evidence is reproducible from the scripts listed in §1.4.
 rule, both read directly from the FF8 base image's disassembly (§9.3, §9.4), plus the resolved drum
 table-length rule (Q5), the dormant art-id remap (Q6/§8.3) and two further fully worked examples
 (104a, 106). **Revision 3 resolves the last two open items with measurements**: the ADSR2
-sustain-rate discrepancy is a sequence ADSR command override (Q3), and direct-articulation playback
-is the `A1` operand-addressed art path, confirmed on 102/104a/106 (Q11, §9.6). It also adds the
-"which samples a song actually uses" rule for the importer (§9.6).
+sustain-rate override (Q3) and the direct-articulation path (Q11, §9.6). **Revision 4** adds the
+corpus-wide use-set census (§9.6: per-song `region ∪ drum ∪ direct` union, referenced sample bytes,
+direct-only dependence), reconciles the document-count wording with docs/63 (**83 distinct song
+payloads**, not 84 - §11.1), and corrects the shared-collection usage summary (collection id 0 *is*
+reachable through direct-art operands; collection id 5 is selected in 43 songs, present in 52).
 
 **Evidence grades.** Every layout claim is tagged:
 
@@ -125,6 +127,7 @@ Scripts (all read-only, all under `scratch/ff8/bank/`):
 | `ff8lib.py` | PSF/PS-X EXE loader, merged-image helper, u8/u16/u32/s16 helpers |
 | `census.py` | `census.csv`, `census.json` (per-file structural census) |
 | `bank_stats.py` | `bank.json`, `shared_banks.json`, `song_table.md`, `arts_102.json`, `arts_shared.json` |
+| `use_set.py`, `use_set_addendum.py` | `ff8_use_set.csv`, `use_set.json`, `use_set_addendum.json` - the per-document `region ∪ drum ∪ direct` union, referenced sample bytes, direct-only dependence (§9.6.1); also the Celebration overlay-hash reconciliation (§2.3) |
 | `adpcm_check.py`, `instr_probe2.py` | collection layout + block-flag verification |
 | `wav_decode.py` | `wav/*.wav` decoded articulations |
 | `trace_check2.py` | trace SSA/LSA cross-check |
@@ -182,12 +185,18 @@ The four "merged" documents are the base `ff8.psflib` payload with `text_size` e
 descriptor is `{2, 0x14, 0x30F8, 0x3110, 0x3F3E0}`, sequence at `0xF0814`, collection at `0xF3910`.
 `[MEASURED]`
 
-`[MEASURED]` 902 and `FF8 917a` are byte-identical; 903 and `FF8 917b` are byte-identical; the two
-groups differ in exactly **three bytes** at payload offsets `0xA0920`, `0xA0924`, `0xA0925`
-(`80, FE, 0F` versus `7F, 01, F0`). So the six "Celebration" documents are two payloads (an Irish Jig
-sequence and a Rinoa's Theme sequence that differ by a single note event), each present three times.
-The `info.txt` note ("917a and 917b were originally smooshed in the same file and playing
-simultaneously, separated by CaitSith2") is consistent: the split produced two of these two payloads.
+`[MEASURED]` 902 and `FF8 917a` are byte-identical full images; 903 and `FF8 917b` are
+byte-identical full images; the two image pairs differ in exactly **three bytes** at payload offsets
+`0xA0920`, `0xA0924`, `0xA0925` (`80, FE, 0F` versus `7F, 01, F0`). Those offsets are **below the
+overlay start at file `0xF0800`**, i.e. in the *shared base image*, not in the song data: hashing the
+overlay from `0xF0800` to the end gives the same digest for all four files, and so do the sequence and
+collection ranges (seq `0xF0814`, collection `0xF3910`). The four merged Celebration documents are
+therefore **one song payload** (one sequence + one collection, present four times), and docs/63's
+count of **83 distinct sequence payloads** across the corpus is the correct document-level figure;
+the "84 distinct" figure elsewhere counts distinct *full images*, of which there are 84 (`902`/`917a`
+and `903`/`917b` are two image digests). The `info.txt` note ("917a and 917b were originally smooshed
+in the same file and playing simultaneously, separated by CaitSith2") is consistent: the split
+produced two of these four duplicates.
 
 ---
 
@@ -708,24 +717,26 @@ The boot loads id 0, then id 5, then the song collection. Each collection writes
 driver's global table at `start_art_id + i` `[FROM-DRIVER-CODE]`, so **later loads overwrite earlier
 ones**. The effective map for a song is therefore:
 
-| art id | supplied by | used by music? |
+| art id | supplied by | how music reaches it `[MEASURED]` |
 |---|---|---|
-| 0 .. 31 | shared collection id 0 | **never** `[MEASURED]` 0/86 songs |
-| 32 .. 63 | shared collection id 5 (32..43 real; 44..63 filler) | **52 songs**, always exactly arts 32..43 |
-| 64 .. 127 | song collection (start_art 0x40) | **73 songs**, union 64..104 |
-| > 127 | nothing (global table only extends to the declared ranges) | never referenced `[MEASURED]` |
+| 0 .. 31 | shared collection id 0 | **never** through an instrument region or drum record (0/86 songs); **yes** through direct `A1`/`FE 0A` operands in 3 documents: 114 (art 0x18), 308 (art 0x0D) and 315 (art 0x0B). In 308 this is the *only* thing that sounds. |
+| 32 .. 63 | shared collection id 5 (32..43 real; 44..63 filler) | structurally present in **52 songs**, always as a complete 12-zone instrument in one slot; **actually selected via an `FE 14` slot program change in 43 songs** (the other 9 carry the slot but never program it - §9.6) |
+| 64 .. 127 | song collection (start_art 0x40) | instrument regions, drums, and direct `A1`/`FE 0A` operands; per-song union in §9.6 |
+| > 127 | nothing | never referenced `[MEASURED]` |
 
-`[MEASURED]` the 52 shared-bank users reference the art ids 32..43 as a *complete set*: every one of
-the 12 ids appears in each of those songs, and they are always in instrument **slot 0**, with
-12 key zones whose boundaries differ per song. Instrument-region art-id usage in all 86 files:
-`32..104`; song-collection art ids `64..104`; ids `105..127` are never referenced (filler arts).
+`[MEASURED]` the 52 shared-bank carriers reference the art ids 32..43 as a *complete set*: every one of
+the 12 ids appears in each of those songs, in 12 key zones whose boundaries differ per song.
+Instrument-region art-id usage in all 86 files: `32..104`; ids `105..127` are never referenced by
+instrument regions (filler arts), though direct operands can select filler arts by number.
 
 `[INFERRED]` collection id 5 is a single 12-zone **global instrument patch** (one multisample voice
 spanning the keyboard, with the three unity-key groups 60/72/96), supplied to every song that wants
-it through instrument slot 0. This is the "strings/choir are global" claim, and it is true for id 5.
-Collection id 0 is *not* used by any music: 18 short samples (total 28.5 KiB, lengths 80 B..~10 KiB,
-several with loop == sample) loaded by the same routine, most likely the game's default/SFX bank, or
-the bank used by non-music driver modes. `[UNVERIFIED]` what uses it.
+it through an instrument slot. This is the "strings/choir are global" claim, and it is true for id 5.
+Collection id 0 (18 short samples, 28.5 KiB, lengths 80 B..~10 KiB, several with loop == sample) is
+loaded by the same routine and **is** music-reachable, but only through direct-articulation operands:
+3 documents name an art id in 0..31, and 308 `Odeka ke Chocobo` plays nothing else (its whole 20 s
+trace is voices started on coll-0 art 13, 1,976 snapshots). It remains plausible that coll 0 is also
+the default/SFX bank. `[MEASURED]` for the three users; `[INFERRED]` for the SFX role.
 
 ### 8.3 The art-id remap function
 
@@ -935,10 +946,25 @@ sources. An importer that wants the true sample-use set (for extraction, convers
 instruments UI) must take the union:
 
 ```
-used_arts(song) = { region.artID       for every instrument region in the song's instrument set }
+used_arts(song) = { region.artID       for the regions of every instrument slot the song actually
+                                        selects with an FE 14 key-split program change }
                 | { drum_record.artID  for every used record of the song's drum kit }
                 | { A1 / FE-0A operand  when the operand selects a direct articulation }
 ```
+
+`[MEASURED]` "instrument slot the song actually selects" matters: 52 songs *carry* a shared-art
+instrument structurally, but only 43 select it; in the other 9 the slot is present but never
+programmed (so its regions do not contribute sound). The census below uses the selected-slot rule,
+with a fallback to all slots for the six documents that have no `FE 14` events at all (308 and the
+five chant songs; 308 has no slots anyway, and the chants have no instrument set).
+
+`[FROM-DRIVER-CODE]`/`[MEASURED]` The opcode separation (docs/63 §63.5.6, `ff8_program_operands.csv`)
+is exact in this corpus: **every direct art comes from `0xA1`** (`0xFE 0A` has zero events), its
+operands are `0x0B..0x5F` (11..95), all below `0x80`, so both the `0x8001B400` and `0x8001C280`
+remap branches are dormant and **the `A1` operand is the art id verbatim**. `0xFE 14` operands are
+`0x00..0x0A` and index the 16-slot instrument bank, not the art table. There is no value-based
+ambiguity: the opcode decides the meaning. "Direct-only" counts in this document therefore agree with
+the census's `direct_only_arts` **after** the two data corrections noted below.
 
 * **Instrument regions** (§4) - the melodic multi-sample path; the voice's envelope is the art base
   modified by the region bytes (§9.3). Example: 104a arts 82/83, 102 arts 64..85.
@@ -964,9 +990,150 @@ Consequences for the implementation plan (docs/65):
 3. When exporting, a song whose playback is mostly direct art can be re-expressed as one instrument
    per played art; nothing is lost because the art carries envelope, tuning and addresses.
 4. The art id space is still the global one (§8.2): direct operands are remapped by the same
-   `0x8001B400` function (dormant for FF8). Operands below the direct range select the 16-slot
-   instrument set; the exact threshold and the mapping for mid-range operands are the sequence
-   track's to pin down (docs/63).
+   `0x8001B400` function (dormant for FF8). `FE 14` operands select the 16-slot instrument set and
+   `A1`/`FE 0A` operands are art ids (docs/63 §63.6/§63.11).
+
+#### 9.6.1 Corpus use-set census (86 documents)
+
+`[MEASURED]` The rule above was applied to every document by
+`scratch/ff8/bank/use_set.py` (artifacts: `ff8_use_set.csv`, `use_set.json`,
+`use_set_addendum.json`), using the instrument/drum structures in this document plus the
+`A1`/`FE 0A`/`FE 14` operands decoded from the sequence streams:
+
+| quantity | value |
+|---|---|
+| documents / distinct song payloads | 86 / 83 (see §11.1) |
+| documents that name at least one direct art (`A1`; `FE 0A` has zero events) | **63 of 86** = **60 distinct payloads** |
+| documents with **direct-only** arts (named directly, in no region/drum record) | **62 of 86** = **59 of the 83 distinct song payloads** (the four Celebration documents are one payload; §11.1) |
+| direct-only art references (sum over documents) | **266** |
+| sample bytes reachable **only** through direct arts | **2,187,408 B (2.09 MiB)** = 14.4% of referenced song-bank bytes |
+| own-bank (song-collection) sample bytes actually referenced | **15,189,696 B** of 15,559,616 B structural = **97.6%** |
+| own-bank bytes that no documented path reaches | 369,920 B (filler arts, zero-length placeholders, unreferenced samples) |
+| documents with zero own-bank usage | 1 - 308 `Odeka ke Chocobo` (it plays coll-0 art 0x0D only) |
+| songs that reach shared collection id 5's 12 samples | **43** (all 12 samples each; 52 carry the slot structurally) |
+| songs that reach shared collection id 0 | **3** - 114 (art 0x18), 308 (art 0x0D), 315 (art 0x0B) |
+| art-id references in the union (sum over documents) | 2007 |
+| unique samples referenced (sum over documents, shared counted per song) | 1943 |
+| of which own-bank samples | 1,424 of 1,464 structural (the rest are 12 shared per song x 43 + 3 coll-0) |
+
+Two reconciliation notes for anyone comparing with `scratch/ff8/seq/ff8_articulation_usage.csv`:
+
+* That CSV counts **59 of 83** direct-only songs and **236** direct-only art instances; this document
+  counts **62 of 86 documents** (the same 59 distinct payloads plus their 3 duplicate documents) and
+  **266** instances. The difference is the drum table: the census's `bank_art_ids` adds all 128
+  *records* of a kit, but the on-disk table is only `highest_used_key + 1` records (§5.1), so its
+  junk tail can "explain" a direct art by accident. This document uses the real table length.
+* `A1` operands are identity art ids here (see above), so a direct art id may legitimately fall in the
+  shared ranges (arts 11, 13, 24 in 114/308/315) or in the song collection's filler tail (e.g. id 90
+  in 212a); the resolution is by art id through the global table (§8.2), not by bank slot.
+
+Trace check of the three coll-0 users (60 s PSF-SPU-Player runs): **308 is confirmed** - its entire
+voice population is coll-0 art 13 (1,976 active snapshots, no song-bank voice at all). For **315**
+(operand 11) and **114** (operand 24) the `A1` event is present in the stream but no coll-0 voice was
+observed in 60 s: every sounding voice is the song collection (315 arts 64..75, 114 arts 64..71), so
+those program changes are on a track/branch not reached in the captured window. They are still part
+of the conservative use-set (an importer must carry them; a player may never execute them).
+
+Trace check of the three coll-0 users (60 s PSF-SPU-Player runs): **308 is confirmed** - its entire
+voice population is coll-0 art 13 (1,976 active snapshots, no song-bank voice at all). For **315**
+(operand 11) and **114** (operand 24) the `A1` event is present in the stream but no coll-0 voice was
+observed in 60 s: every sounding voice is the song collection (315 arts 64..75, 114 arts 64..71), so
+those program changes are on a track/branch not reached in the captured window. They are still part
+of the conservative use-set (an importer must carry them; a player may never execute them).
+
+The per-song table (columns: arts in the union from regions / drums / direct; the direct-only subset;
+unique samples; own-bank bytes used against the structural size; bytes that only direct arts reach):
+
+| # | song | region arts | drum arts | direct arts | direct-only | union | unique samples | own-bank bytes used / structural | direct-only bytes |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 102 Balamb Garden | 31 | 0 | 2 | 2 | 33 | 33 | 253,408 / 259,840 | 28,096 |
+| 2 | 103 Blue Fields | 20 | 0 | 0 | 0 | 20 | 19 | 129,856 / 129,856 | 0 |
+| 3 | 104a Don't Be Afraid | 14 | 2 | 9 | 9 | 25 | 25 | 93,888 / 121,600 | 54,000 |
+| 4 | 104b Don't Be Afraid (Extended Intro) | 16 | 2 | 10 | 10 | 28 | 28 | 128,064 / 128,064 | 62,400 |
+| 5 | 105 The Winner | 12 | 5 | 10 | 10 | 27 | 27 | 125,568 / 125,568 | 79,952 |
+| 6 | 106 Find Your Way | 12 | 0 | 10 | 10 | 22 | 22 | 127,360 / 127,360 | 127,360 |
+| 7 | 107 SeeD | 6 | 2 | 3 | 3 | 11 | 11 | 217,376 / 238,848 | 47,744 |
+| 8 | 108 The Landing | 22 | 4 | 7 | 7 | 33 | 33 | 128,704 / 128,704 | 54,096 |
+| 9 | 109a Starting Up | 12 | 3 | 13 | 13 | 28 | 28 | 100,384 / 117,120 | 75,856 |
+| 10 | 109b Starting Up (Looped) | 12 | 3 | 13 | 13 | 28 | 28 | 100,384 / 117,120 | 75,856 |
+| 11 | 110 Force Your Way | 19 | 9 | 4 | 4 | 32 | 29 | 118,976 / 118,976 | 15,120 |
+| 12 | 111 The Loser | 4 | 10 | 2 | 1 | 11 | 11 | 239,408 / 247,104 | 76,736 |
+| 13 | 112 Never Look Back | 12 | 1 | 18 | 18 | 31 | 31 | 121,744 / 130,880 | 89,152 |
+| 14 | 113 Dead End | 12 | 1 | 14 | 14 | 27 | 27 | 87,712 / 116,224 | 79,296 |
+| 15 | 114 Breezy | 8 | 0 | 1 | 1 | 9 | 9 | 129,600 / 129,600 | 160 |
+| 16 | 115 Shuffle or Boogie | 27 | 5 | 3 | 2 | 32 | 31 | 127,808 / 127,808 | 17,824 |
+| 17 | 116 Waltz For the Moon | 35 | 1 | 3 | 3 | 39 | 38 | 217,120 / 248,256 | 25,600 |
+| 18 | 117 Tell Me | 10 | 1 | 3 | 3 | 14 | 14 | 223,744 / 223,744 | 21,056 |
+| 19 | 118 Fear | 13 | 4 | 1 | 1 | 18 | 17 | 260,864 / 260,864 | 6,048 |
+| 20 | 119 The Man With the Machine Gun | 2 | 9 | 8 | 8 | 19 | 19 | 128,768 / 128,768 | 56,144 |
+| 21 | 120 Julia | 9 | 0 | 0 | 0 | 9 | 9 | 254,976 / 254,976 | 0 |
+| 22 | 121 Roses and Wine | 3 | 6 | 2 | 1 | 8 | 6 | 107,264 / 107,264 | 21,632 |
+| 23 | 122 Junction | 7 | 6 | 0 | 0 | 9 | 7 | 109,312 / 109,312 | 0 |
+| 24 | 123 Timber Owls | 22 | 7 | 0 | 0 | 29 | 28 | 234,800 / 244,544 | 0 |
+| 25 | 201 My Mind | 20 | 2 | 0 | 0 | 20 | 20 | 260,928 / 260,928 | 0 |
+| 26 | 202 The Mission | 15 | 10 | 4 | 4 | 29 | 26 | 130,752 / 130,752 | 12,880 |
+| 27 | 203 Martial Law | 23 | 4 | 1 | 1 | 28 | 28 | 122,624 / 122,624 | 13,808 |
+| 28 | 204 Cactus Jack (Galbadian Anthem) | 4 | 3 | 4 | 4 | 11 | 11 | 126,208 / 126,208 | 40,624 |
+| 29 | 205 Only a Plank Between One and Perdition | 22 | 8 | 2 | 2 | 31 | 31 | 130,880 / 130,880 | 10,768 |
+| 30 | 206 Succession of Witches | 15 | 7 | 7 | 7 | 29 | 28 | 131,072 / 131,072 | 28,368 |
+| 31 | 207a Galbadia Garden | 30 | 4 | 1 | 1 | 34 | 34 | 256,896 / 261,568 | 11,776 |
+| 32 | 207b Galbadia Garden (No Intro) | 30 | 4 | 1 | 1 | 34 | 34 | 256,896 / 261,568 | 11,776 |
+| 33 | 208 Unrest | 21 | 0 | 0 | 0 | 21 | 21 | 98,560 / 98,560 | 0 |
+| 34 | 209 Under Her Control | 11 | 4 | 1 | 1 | 16 | 16 | 131,072 / 131,072 | 9,776 |
+| 35 | 210 The Stage is Set | 16 | 2 | 3 | 3 | 21 | 21 | 124,672 / 124,672 | 32,560 |
+| 36 | 211 A Sacrifice | 19 | 2 | 5 | 5 | 26 | 26 | 130,048 / 130,048 | 43,312 |
+| 37 | 212a Fithos Lusec Wecos Vinosec | 29 | 1 | 11 | 11 | 41 | 41 | 260,416 / 260,416 | 89,728 |
+| 38 | 212b Fithos Lusec Wecos Vinosec (Variation) | 29 | 1 | 11 | 11 | 41 | 41 | 260,416 / 260,416 | 89,728 |
+| 39 | 213 Intruders | 15 | 2 | 4 | 4 | 21 | 20 | 115,776 / 115,776 | 51,296 |
+| 40 | 214 Premonition | 32 | 3 | 3 | 3 | 38 | 38 | 130,880 / 130,880 | 17,072 |
+| 41 | 215 Wounded | 5 | 9 | 1 | 0 | 9 | 6 | 262,016 / 262,016 | 0 |
+| 42 | 216 Fragments of Memories | 9 | 7 | 0 | 0 | 14 | 9 | 224,256 / 224,256 | 0 |
+| 43 | 217 Jailed | 10 | 9 | 0 | 0 | 11 | 11 | 116,592 / 130,496 | 0 |
+| 44 | 218 Rivals | 25 | 5 | 0 | 0 | 26 | 25 | 129,600 / 129,600 | 0 |
+| 45 | 219 Ami | 22 | 5 | 1 | 1 | 28 | 22 | 223,552 / 223,552 | 26,480 |
+| 46 | 301 The Spy | 17 | 6 | 1 | 1 | 24 | 23 | 122,304 / 122,304 | 5,616 |
+| 47 | 302 Retaliation | 30 | 5 | 2 | 2 | 34 | 34 | 254,080 / 254,080 | 14,000 |
+| 48 | 303 Movin' | 47 | 5 | 2 | 2 | 53 | 53 | 260,416 / 260,416 | 19,088 |
+| 49 | 304 Blue Sky | 32 | 2 | 4 | 4 | 38 | 38 | 256,768 / 256,768 | 44,992 |
+| 50 | 305 Drifting | 4 | 9 | 0 | 0 | 9 | 4 | 125,824 / 125,824 | 0 |
+| 51 | 306 Heresy | 4 | 2 | 3 | 3 | 9 | 9 | 156,720 / 188,544 | 61,840 |
+| 52 | 307 Fisherman's Horizon | 21 | 7 | 0 | 0 | 21 | 21 | 254,016 / 254,016 | 0 |
+| 53 | 308 Odeka ke Chocobo | 0 | 0 | 1 | 1 | 1 | 1 | 0 / 41,344 | 48 |
+| 54 | 309 Where I Belong | 12 | 10 | 0 | 0 | 14 | 12 | 214,784 / 214,784 | 0 |
+| 55 | 310 The Oath | 18 | 5 | 0 | 0 | 22 | 19 | 118,272 / 118,272 | 0 |
+| 56 | 311 Slide Show Part 1 | 8 | 3 | 0 | 0 | 10 | 9 | 206,848 / 206,848 | 0 |
+| 57 | 312 Slide Show Part 2 | 9 | 4 | 0 | 0 | 12 | 11 | 161,728 / 161,728 | 0 |
+| 58 | 313 Love Grows | 28 | 1 | 1 | 1 | 30 | 30 | 256,832 / 256,832 | 7,232 |
+| 59 | 314 The Salt Flats | 8 | 3 | 3 | 3 | 14 | 13 | 120,064 / 128,256 | 25,584 |
+| 60 | 315 Trust Me | 12 | 10 | 1 | 1 | 15 | 13 | 236,416 / 236,416 | 2,784 |
+| 61 | 316 Silence and Motion | 28 | 6 | 4 | 4 | 38 | 38 | 128,064 / 128,064 | 53,344 |
+| 62 | 317 Dance with the Balamb-Fish | 35 | 4 | 1 | 1 | 40 | 39 | 248,096 / 253,888 | 13,872 |
+| 63 | 318a Tears of the Moon | 30 | 2 | 1 | 1 | 33 | 33 | 237,120 / 237,120 | 16,560 |
+| 64 | 318b Tears of the Moon (Descent) | 30 | 2 | 1 | 1 | 33 | 33 | 237,120 / 237,120 | 16,560 |
+| 65 | 319 Residents | 24 | 4 | 2 | 2 | 30 | 30 | 131,072 / 131,072 | 9,072 |
+| 66 | 401 Mods de Chocobo | 8 | 6 | 0 | 0 | 14 | 14 | 239,296 / 239,296 | 0 |
+| 67 | 402 Ride On | 25 | 5 | 4 | 4 | 34 | 34 | 173,696 / 185,152 | 35,040 |
+| 68 | 403 Truth | 15 | 10 | 0 | 0 | 17 | 15 | 257,600 / 257,600 | 0 |
+| 69 | 404 Lunatic Pandora | 10 | 4 | 3 | 3 | 17 | 14 | 125,824 / 125,824 | 30,368 |
+| 70 | 405 Compression of Time | 7 | 5 | 2 | 2 | 14 | 9 | 128,192 / 128,192 | 66,832 |
+| 71 | 406 The Castle | 19 | 5 | 1 | 1 | 24 | 24 | 112,256 / 112,256 | 5,152 |
+| 72 | 407 The Legendary Beast | 25 | 7 | 3 | 3 | 34 | 34 | 129,024 / 129,024 | 23,488 |
+| 73 | 408 Maybe I'm a Lion | 7 | 12 | 5 | 4 | 23 | 23 | 128,672 / 130,944 | 21,136 |
+| 74 | 409 The Extreme | 22 | 5 | 7 | 7 | 34 | 34 | 130,816 / 130,816 | 54,016 |
+| 75 | 410 The Successor | 11 | 5 | 0 | 0 | 16 | 11 | 256,384 / 256,384 | 0 |
+| 76 | 412 Overture | 43 | 4 | 1 | 1 | 47 | 47 | 246,768 / 260,864 | 10,272 |
+| 77 | 901 The Landing (Demo) | 12 | 0 | 18 | 18 | 30 | 30 | 107,776 / 107,776 | 107,776 |
+| 78 | 902 Celebration (Irish Jig) | 24 | 1 | 1 | 1 | 26 | 26 | 243,888 / 257,984 | 9,664 |
+| 79 | 903 Celebration (Rinoa's Theme) | 24 | 1 | 1 | 1 | 26 | 26 | 243,888 / 257,984 | 9,664 |
+| 80 | 904 Bass Chant | 0 | 8 | 0 | 0 | 8 | 8 | 229,504 / 229,504 | 0 |
+| 81 | 905 Male Chant | 0 | 8 | 0 | 0 | 8 | 8 | 229,504 / 229,504 | 0 |
+| 82 | 906 Alto Chant | 0 | 8 | 0 | 0 | 8 | 8 | 192,576 / 192,576 | 0 |
+| 83 | 907 Female Chant | 0 | 8 | 0 | 0 | 8 | 8 | 192,576 / 192,576 | 0 |
+| 84 | 908 Choir Chant | 0 | 16 | 0 | 0 | 16 | 16 | 215,936 / 215,936 | 0 |
+| 85 | FF8 917a Celebration Jig | 24 | 1 | 1 | 1 | 26 | 26 | 243,888 / 257,984 | 9,664 |
+| 86 | FF8 917b Celebration Jig | 24 | 1 | 1 | 1 | 26 | 26 | 243,888 / 257,984 | 9,664 |
+
+
 
 ---
 
@@ -1010,15 +1177,17 @@ Incorrect or unsafe for FF8:
 | quantity | count |
 |---|---|
 | `.psf` documents (excluding `ff8.psflib`) | **86** |
-| distinct `.psf` payloads | **84** |
-| duplicate payload groups | 902 ≡ `917a`; 903 ≡ `917b` (3-byte different groups) |
+| distinct full-image payloads | **84** (902 ≡ `917a`, 903 ≡ `917b` as whole images) |
+| **distinct song payloads (sequence + collection)** | **83** |
+| duplicate song payload | the four merged Celebration documents (902, 903, 917a, 917b): identical overlay (from file `0xF0800`), differing only 3 bytes in the shared base image (§2.3) |
 | `.minipsf` documents | 82 - all reproduce an existing `.psf` payload exactly |
-| **distinct song payloads (music documents)** | **84** |
 
-`[MEASURED]` via `minipsf_map.py` -> `minipsf_map.json`. The brief's "96 songs" over-counts: it is
-86 `.psf` documents = 84 distinct songs, plus 82 `.minipsf` re-encodings of the same songs. The full
-per-file tables are `scratch/ff8/bank/census.csv`, `census.json`, `bank.json`; the markdown census
-below is generated by `bank_stats.py` into `scratch/ff8/bank/song_table.md`.
+`[MEASURED]` via `minipsf_map.py` and the overlay-hash check in `use_set.py`. This is the wording used
+by docs/63 and docs/65: **86 files, 84 distinct images, 83 distinct song payloads**. The brief's
+"96 songs" over-counts; so does "84 distinct songs" if it is read as distinct songs - that figure is
+the number of distinct *images*. The full per-file tables are `scratch/ff8/bank/census.csv`,
+`census.json`, `bank.json`; the markdown census below is generated by `bank_stats.py` into
+`scratch/ff8/bank/song_table.md`.
 
 ### 11.2 Corpus totals
 
@@ -1029,6 +1198,8 @@ below is generated by `bank_stats.py` into `scratch/ff8/bank/song_table.md`.
 | unique samples | 1,464 |
 | sample bytes (per document sum) | 15,559,616 (14.84 MiB) |
 | unique sample bytes | 13,487,360 (12.86 MiB) |
+| song-bank sample bytes actually referenced by playback | 15,189,696 (97.6% of the 15,559,616 structural bytes; §9.6.1) |
+| bytes reachable only through direct-articulation operands | 2,187,408 (2.09 MiB; 14.4% of the referenced song-bank bytes) |
 | sample length | min 0 (zero-length placeholder in 213), max 111,824 B, mean 10,628 B (~0.24 s) |
 | instrument sets | 80 of 86 (6 songs have none) |
 | instrument slots used | 1..11 (none uses all 16) |
@@ -1144,7 +1315,7 @@ range, collection id, start art, nArts, unique samples, sample-section bytes, SP
 | A4 | **Six songs with no instrument set**: 308, 904, 905, 906, 907, 908. The five chant songs have one or two tracks and play their song-collection arts 64..79 through the **drum kit** (e.g. 908's kit references arts 64..79). So a drum-only song is possible, and the drum kit is its only instrument definition. | resolved `[MEASURED]` |
 | A5 | **Four sequence-header +0x24 flags words are nonzero** (104a 0x2000, 113 0x2000, 108 0x08000000, 205 0x80); no correlation with bank shape found. | open §12/Q1 |
 | A6 | **Three malformed melodic regions** with `keyLow > keyHigh` (203, 307, 312). | resolved (tolerate) |
-| A7 | **None of the 86 songs uses articulation ids 0..31** (shared collection id 0), although the bank is loaded for every song. Ids 105..127 are also never referenced. | resolved `[MEASURED]`, purpose of coll 0 open §12/Q2 |
+| A7 | **Articulation ids 0..31** (shared collection id 0) are never referenced by an instrument region or drum record in any of the 86 documents, but they **are** reachable through direct `A1`/`FE 0A` operands: 114 (art 0x18), 308 (art 0x0D - its entire playback), 315 (art 0x0B). Ids 105..127 are never referenced by instrument regions, but direct operands can select filler arts by number. | updated `[MEASURED]`, §8.2/§9.6, Q2 |
 | A8 | **No song exceeds 16 instruments** (max 11 used slots); **no song has more than 41 unique samples** (max 41, 303 Movin'); nothing needs a >128-entry art table. | resolved `[MEASURED]` |
 | A9 | **The four self-contained documents extend the base EXE's text_size by 0x40000** (`0x190800` -> `0x1D0800`). The song objects are at VMA 0x80100000 as usual, so this extra region is not needed to read the bank. | noted `[MEASURED]`, cause open §12/Q7 |
 | A10 | **`desc[4]` residual** is entirely trailing zero blocks (19/15/23/29 split). | resolved `[MEASURED]` |
@@ -1157,7 +1328,7 @@ range, collection id, start art, nArts, unique samples, sample-section bytes, SP
 | # | Question | What is known | What would settle it |
 |---|---|---|---|
 | Q1 | Meaning of the sequence-header +0x24 flags word (nonzero in 4 songs: 0x80, 0x2000, 0x08000000). | Values measured; not correlated with bank shape. It is read only by the art-id remap 0x8001B400 (bit 0x400), which never occurs in the set - so for FF8 it is a **dormant format feature**, not an active playback rule. | Which `VERSION_3_1` game/firmware sets 0x400, and what the other bits mean. |
-| Q2 | What uses shared collection id 0 (18 samples, 28.5 KiB, loaded for every song)? | No music references art ids 0..31; the boot code loads it unconditionally before coll5 and the song collection. Most likely the default/SFX bank; it is not a music bank. | The driver's SFX path, or disassembly of the code that reads the global art table for ids < 0x20. |
+| Q2 | What else uses shared collection id 0 (18 samples, 28.5 KiB, loaded for every song)? | Art ids 0..31 are never referenced by instrument regions/drums, but they **are** music-reachable through direct `A1`/`FE 0A` operands in 3 documents: 114 (art 0x18, 160 B), 308 (art 0x0D, 48 B - the whole song), 315 (art 0x0B, 2,784 B). The boot code loads it unconditionally before coll5 and the song collection; it is probably also the default/SFX bank. | The driver's SFX path, or disassembly of the code that reads the global art table for ids < 0x20 outside the sequence player. |
 | Q3 | ADSR2 sustain-rate provenance. | **Resolved** `[MEASURED]`: it is a sequence ADSR command override, not a load transform. Song 102's tracks execute `0xB1 AdsrSustainRate` operand 63 (17 tracks) and `0xAD AdsrAttackRate` operand 32 (5 tracks), which are exactly the observed `0x3F` sustain field and `0x20` attack bits; the composition itself (region bytes as stored) reproduces all other observed envelopes exactly in 104a and 106 (§9.3). | - |
 | Q4 | 308 Odeka ke Chocobo: where are its instrument definitions? | No instrument set, no drum set, 4 tracks, 0x248-byte sequence, own collection with 4 unique samples. | Decode the sequence's program-change/individual-arts events (sequence track) and check the driver's fallback instrument set. |
 | Q5 | Drum-table length rule. | **Resolved** `[FROM-DRIVER-CODE]`: the drum path indexes `player->drum_set_ptr + (note<<3)` and never reads 128 records, so the file only needs records up to the highest used note; the 4-byte pad before the collection is alignment. Matches the measured `n_records == highest_used_key + 1` and the 78/78 zero-pad observation. | - |
