@@ -185,6 +185,17 @@ So an FF8 instrument is a **key-split multisample**: several keyboard ranges, ea
 articulation/sample, with per-range envelope overrides. This is the structural difference from FF7 (one
 articulation per program).
 
+**[D] Program change can select an articulation directly, bypassing the instrument bank.** `0xA1` and
+`FE 0A` do not have to name one of the 16 instrument slots: they resolve their operand to an **articulation
+id** and seed the track's voice state from that art record directly (`0x8001B400` / `0x8001C280` →
+`0x8001C1A8`). `0x8001C280` maps operands in `0x80..0xAF` and `0xD0..0xFF` up by `0x10`/`0x20` depending on
+flag bits, and passes the rest through; `0x8001B400`'s `0x40..0x7F → +0x20` remap never fires in the FF8 set.
+`FE 14` is the different path: it indexes the 16-slot instrument set, sets the track's region-list pointer and
+sets the attack-override gate. Consequence (measured by the bank teammate): **song 102 sounds articulation 80,
+which no instrument region references** — the sequence's own program change is the reference. The importer's
+"which samples does this song use" set must therefore be the union of instrument-region arts, drum-kit arts, and
+A1/`FE 0A` direct-articulation operands.
+
 **[D]** The drum kit (`seq+0x34` nonzero) is a table of 8-byte records:
 
 ```
@@ -236,24 +247,35 @@ the time the voice code sees an articulation, its addresses are absolute SPU RAM
 are still the per-sample bases.
 
 **[D] ADSR composition at voice setup** (melody `0x8001B42C..0x8001B68C`, drum `0x8001B820..0x8001BAxx`;
-identical logic, drum record fields at `+2/+3/+4/+5` instead of `+3/+4/+5/+6`). `flags = track+0x30`:
+identical logic, drum record fields at `+2/+3/+4/+5` instead of `+3/+4/+5/+6`). `flags = track+0x30`.
+
+**The envelope words live on the track, not on the art.** Program change (`0x8001C1A8`, called from
+`0x8001C1DC`/`0x8001CAE4`/`0x8001CB6C`) *seeds* `track+0xFC` = sample address, `track+0x100` = loop address,
+`track+0x106` = `art.ADSR1`, `track+0x108` = `art.ADSR2`. Voice setup then edits those track words in place;
+the articulation contributes only two masked fields per note:
 
 ```
-ADSR1:  if (flags & 0x100) == 0 -> attack = region.attackRate << 8   else keep art.ADSR1 & 0x7F00
-        ADSR1 = attack | (art.ADSR1 & 0x80FF)
+seed (program change):  track+0x106 = art.ADSR1 ; track+0x108 = art.ADSR2
 
-ADSR2:  if (flags & 0x800) == 0 -> base = (art.ADSR2 & 0x201F) | (region.sustainRate << 6)
-        else                     -> base = art.ADSR2 & 0x3FDF        (clears bit 5 only)
-        sustainMode 3/5/7 -> base |= 0x4000 / 0x8000 / 0xC000       (bits 14..15)
-        if (flags & 0x1000) == 0 -> base = (base & 0xFFE0) | (region.releaseRate & 0x1F)
-        ADSR2 = base
+ADSR1 (track+0x106):
+  if (flags & 0x100) == 0 -> attack = region.attackRate << 8   else attack = track106 & 0x7F00
+  track106 = attack | (art.ADSR1 & 0x80FF)
+
+ADSR2 (track+0x108):
+  if (flags & 0x800) == 0 -> track108 = (track108 & 0x201F) | (region.sustainRate << 6)
+  else                    -> track108 = track108 & 0x3FDF        (clears bit 5 only)
+  sustainMode 3/5/7 -> track108 |= 0x4000 / 0x8000 / 0xC000      (bits 14..15)
+  if (flags & 0x1000) == 0 -> track108 = (track108 & 0xFFE0) | (region.releaseRate & 0x1F)
+  track108 |= (art.ADSR2 & 0x20)
 ```
 
-This resolves an old uncertainty: **the per-sample articulation carries the envelope, and the per-region bytes
-in the instrument are gated overrides.** VGMTrans guessed the same masks (`AkaoFormat.cpp`), but here it is read
-out of the driver, including the three override gates, the sustain-mode mapping and the release bits. The bank
-teammate's trace check validates it: an observed ADSR2 of `0x4FCC` = mode 3 (`0x4000`) + sustain rate 63
-(`0x0FC0`) + release 12 (`0x0C`).
+This resolves an old uncertainty and corrects an earlier reading of this document: **the envelope is a per-track
+state seeded from the articulation and then modified by the instrument region's gated override bytes and by the
+sequence's ADSR opcodes** (`0xAD..0xBF` write `track+0x106`/`+0x108` directly). The bank teammate's trace check
+validates the shape: an observed ADSR2 of `0x4FCC` = mode 3 (`0x4000`) + sustain rate 63 (`0x0FC0`) + release
+12 (`0x0C`); the 63 is most likely set earlier in the track by an ADSR opcode, which is exactly why the driver
+has the three gates. **[?]** the remaining question is only which ADSR opcode supplied the 63 in that
+track (docs/63/64).
 
 **[D] Pitch computation** `0x8001B690(art, note, volumeScale, outPitch)`:
 
@@ -609,7 +631,7 @@ alongside the identical `0xA0..0xCF` table.
 | Track count max seen | 24 | 32 | [V] (FF8), docs/10 (FF7) |
 | Instrument model | one articulation per program | 16 programs; each = key-split regions -> articulations | [D] |
 | Bank size | 128 articulations | 128 effective arts (0..127) after 2 shared + 1 song collection | [V] |
-| Drum kit | program 127 region list | 128-record kit pointed to by seq+0x34 | [D] |
+| Drum kit | program 127 region list | 8-byte per-note records pointed to by seq+0x34; the table holds records up to the highest used note (driver indexes `drum_ptr + note*8`) | [D] |
 | ADSR | per articulation | per articulation **base** + per-region overrides | [D] |
 | Tempo divisor | `214.998204…` | `218.453333…` | [V] |
 | Voice assignment | one voice per track (plus overlay/alternate mechanisms) | dynamic lowest-priority allocation over 24 voices | [I] (rule pending docs/64) |
@@ -619,23 +641,30 @@ alongside the identical `0xA0..0xCF` table.
 
 ## 61.9 Open questions this document is tracking
 
-1. ~~Opcode table and note encoding~~ — **RESOLVED in §61.6** from the driver's own dispatch and length
-   tables. Remaining: exact semantics of `D2/D3/DA/DB/DC/DD/DE/DF` and a handful of `FE` sub-ops
-   (`0B..0F/13/17/18/1A/1B`), and the `0xFE 06/08/09` jump-graph traversal for the full event census.
-2. **Voice priority algorithm and stealing rule** (docs/64): where the priority comes from, what happens on
-   release tails, whether frame-quantised round-robin or lowest-index-first. This is now the single most
-   important unknown for the input driver and the plan.
-3. **Articulation id remap at `0x8001B400`** and its interaction with the three collections.
-4. **desc[2] / desc[4] residual** on a handful of songs (0x10..0x30 discrepancy), and why art records 21..63 in
-   song 102 are duplicates of art 21 (placeholder samples).
-5. **Effect completeness:** the commands are present and exercised (vibrato, tremolo, pan LFO, slur,
-   pitch-slide, tuning, loops), but per-song usage and the audible rendering of each still need the census
-   (docs/63) and handler-level semantics (docs/64), including effects the retail arrangements do not use.
-6. **The 13 MB claim** and the real per-song ARAM demand (docs/62 census).
-7. **Exact sample-slot allocation** (SPU destination addresses) and whether any songs exceed 512 KiB of
-   simultaneous samples.
-8. **`0xFE 1C`** occurs in FF8 although VGMTrans says it was dropped after SaGa Frontier 2 — what it does, and
+1. ~~Opcode table and note encoding~~ — **RESOLVED in §61.6**. Remaining: exact semantics of
+   `D2/D3/DA/DB/DC/DD/DE/DF` and a handful of `FE` sub-ops (`0B..0F/13/17/18/1A/1B`), and the
+   `0xFE 06/08/09` jump-graph traversal for the full event census (docs/63/64).
+2. ~~Voice priority algorithm~~ — **RESOLVED in §61.5.1**: free-lowest-index, then steal the voice with the
+   lowest current envelope level (ENVX), drop-and-report on failure; tracks keep a voice until stolen. One
+   remaining sub-item: the alternate player's voice-index base.
+3. ~~Articulation id remap~~ — **RESOLVED**: `0x8001B400`'s `0x400` flag never occurs in the FF8 set (dormant);
+   the live path is the `0x8001C280` program→art mapping described in §61.3.
+4. ~~desc[2]/desc[4] residual~~ — **RESOLVED** (docs/62): `desc[4] = 0x40 + 0x10*nArts + sampleSize − trailing
+   zero 16-byte blocks`, exact in 86/86; the "duplicate arts" are fillers that repeat the last real sample.
+5. **Effect completeness:** the commands are present and exercised (vibrato 42 songs, tremolo 1, pan LFO 1,
+   slur 16, pitch-slide 1, tuning, loops); per-song usage (docs/63) and handler-level semantics (docs/64) still
+   to be folded in, including the effects the retail arrangements never use.
+6. ~~The 13 MB claim~~ — **CONFIRMED** (docs/62): 12.86 MiB of unique sample data (13.49 MB), 15.06 MiB nominal.
+   Per-song ARAM peak is 83.5 % of 512 KiB, so no song exceeds the hardware.
+7. **`0xFE 1C`** occurs in FF8 although VGMTrans says it was dropped after SaGa Frontier 2 — what it does, and
    whether FF8's use of it differs from the older games.
+8. **ADSR sustain field provenance:** which ADSR opcode (`0xAD..0xBF`) set the observed sustain rate 63 in
+   song 102's sounding tracks (docs/62's trace discrepancy) — expected to be a sequence ADSR command writing
+   `track+0x108`, which also changes the importer's ADSR-override detection.
+9. **Direct-articulation inventory:** the full per-song set of arts selected by A1/`FE 0A` (the bank teammate
+   found art 80 in song 102); needed for the importer's sample-usage set and the FF8→FF7 bank export.
+10. **Alternate-player voice indexing** (0x80072F70/0x80073C34, init writes `+0xF4` = 12..23): whether it uses a
+    private numbering; one trace probe settles it.
 
 ---
 
