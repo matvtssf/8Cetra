@@ -83,7 +83,15 @@ constexpr int kSampleRate = 44100;
 // ppqn 48 at PlayerOptions' 120 BPM default: 1 tick = 60 / (120 * 48) s, so 96 ticks = 1.0 s.
 constexpr double kTicksPerSecond = 96.0;
 constexpr std::int32_t kDelay = 96;             // 0xB4's first operand, = 1.0 s here
-constexpr int kDeepDepth = 0x80 | 64;           // bit 7 set: the +/-700 cent range, 64/128 of it
+constexpr int kDeepDepth = 0x80 | 64;           // bit 7 set: the wider range, 64/128 of it
+// THE SHAPE IS 6, NOT 1, AND THAT IS A MEASUREMENT RATHER THAN A TASTE. The rate law converts a rate
+// code through the driver's own waveform table (`lfoRateHzForCode`): shape 6's form has 39 steps in its
+// loop, so rate 1 is 6.25 Hz (160 ms) -- the vibrato this metric can resolve in 2560-frame windows.
+// Shape 1's form is a 2-step alternating flutter, which the same law puts at ~122 Hz; that is above
+// audio rate for this metric, every window averages it away, and the test measured a "modulated"
+// spread of 0.025 against the flat floor of 0.011 -- it looked like the vibrato was broken when it
+// was simply too fast to see. The FF7 corpus's dominant vibrato shape IS 6 (976 of 1077 events).
+constexpr int kVibratoShape = 6;
 constexpr double kOnsetSkip = 0.10;             // ignore the attack, whose pitch is still settling
 
 std::uint32_t g_offset = 0x20;
@@ -204,7 +212,7 @@ Sequence twoNoteSequence(std::int32_t secondNoteTick, std::int32_t secondNoteDur
   Track track;
   track.offset = 0x20;
   g_offset = 0x20;
-  track.events.push_back(control(0xB4, 3, 0, kDelay, 1, 1));   // delay, rate 1, shape 1
+  track.events.push_back(control(0xB4, 3, 0, kDelay, 1, 6));   // delay, rate 1, SHAPE 6
   track.events.push_back(control(0xB5, 1, 0, kDeepDepth, 0, 0));
   track.events.push_back(note(0, 200, 84));                    // 0.00 .. 2.08 s
   track.events.push_back(note(secondNoteTick, secondNoteDuration, 88));
@@ -264,7 +272,7 @@ int main() {
     track.offset = 0x20;
     g_offset = 0x20;
     track.events.push_back(control(0xCC, 0, 0, 0, 0, 0));        // SlurOn
-    track.events.push_back(control(0xB4, 3, 0, kDelay, 1, 1));
+    track.events.push_back(control(0xB4, 3, 0, kDelay, 1, 6));
     track.events.push_back(control(0xB5, 1, 0, kDeepDepth, 0, 0));
     track.events.push_back(note(0, 192, 84));
     track.events.push_back(note(192, 480, 88));                  // slurred onto the same voice
@@ -306,7 +314,7 @@ int main() {
     Track track;
     track.offset = 0x20;
     g_offset = 0x20;
-    track.events.push_back(control(0xB4, 3, 480, 0, 1, 1));   // armed at 5.0 s, delay 0
+    track.events.push_back(control(0xB4, 3, 480, 0, 1, 6));   // armed at 5.0 s, delay 0, shape 6
     track.events.push_back(control(0xB5, 1, 480, kDeepDepth, 0, 0));
     track.events.push_back(note(0, 1920, 84));                // one note, 0 .. 20 s
     track.reachedEnd = true;

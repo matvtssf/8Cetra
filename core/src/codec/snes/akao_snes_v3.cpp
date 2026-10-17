@@ -867,6 +867,22 @@ struct WalkState {
   // steps the octave is MELODIC, whatever its program changes say, because the percussion path
   // (`60 + noteIndex`) does not go through the octave at all -- see the decision after the walk.
   bool sawOctaveCommand = false;
+  // ---- AND WHERE IN THE TRACK IT DID SO, BECAUSE AN INIT-BLOCK OCTAVE IS NOT A MELODIC STEP --------
+  //
+  // An octave command BEFORE the track's first note is part of the track's 0x14-byte init block, which
+  // every track carries (volume, pan, program, echo, loop, octave). It is not evidence that the part is
+  // melodic: it sets the register the part would use IF it were. An octave command BETWEEN notes is the
+  // part actually moving register, and that is what the percussion rule was measured on ("92 tracks ...
+  // also step the octave ... 73 would span more than an octave through those commands").
+  //
+  // THIS DISTINCTION WAS INVISIBLE UNTIL THE SNAPSHOTS' MID-PASS START WAS FIXED. Every track's init
+  // block used to be skipped, so a track's init `E4` was never decoded and `sawOctaveCommand` only ever
+  // fired for between-note steps. With `Ff5DecodeOptions::recoverTrueTrackStarts` the init blocks ARE
+  // decoded, and the coarse test reclassified seven real percussion tracks (including both of "104
+  // Hurry! Hurry!" -- the song the whole percussion rule was VALIDATED against in Mesen) as melodic.
+  // `sawOctaveAfterNotes` keeps the measured rule and stops the init bytes from overriding it.
+  bool sawOctaveAfterNotes = false;
+  std::size_t notesSeen = 0;
   // The program the track is currently on, from the $EA operand. -1 until the first one.
   int program = -1;
   std::uint16_t pc = 0;
@@ -898,6 +914,243 @@ struct WalkState {
   // EQUALS the operand, so the branch is taken once per `count` executions of that site.
   std::map<int, int> loopBreakCounters;
 };
+
+// ===================================================================================================
+// THE SONG'S TRUE TRACK STARTS, FROM THE ARAM RELOCATION HEADER
+// ===================================================================================================
+//
+// WHY THIS IS NEEDED AT ALL. A `.spc` is dumped WHILE ITS SONG PLAYS, so `dp $0C+2t` holds live
+// cursors -- where each track had got to, not where it begins. Decoding from those cursors is what the
+// module used to do, and it has two audible consequences:
+//
+//   * every track's INIT BLOCK is skipped -- volume, pan, program, echo, ADSR, vibrato, master volume,
+//     and (on Silent Beyond) the song's opening TEMPO. The song then plays on whatever state the
+//     synthesiser happened to hold;
+//   * a track that opens with a long COUNTED REST starts late by the unspent count. Silent Beyond's
+//     tracks 4-7 carry `$F0 27` around one 192-tick rest, i.e. 40 passes = 7,680 ticks of intro, and
+//     the old decode began them at the snapshot's cursor with only the last few passes left.
+//
+// WHERE THE TRUE STARTS ARE. The game copies the song's data into ARAM with the song's relocation
+// header in front of it:
+//
+//     h+0x00  u16  the song's data base, as a 16-bit ROM address
+//     h+0x02  u16 x8  the eight track starts, as 16-bit ROM addresses
+//     h+0x12  u16  the song's end, as a 16-bit ROM address
+//     h+0x14       track 0's stream begins here
+//
+// Only DIFFERENCES between those words are needed:
+//
+//     start[i] = h + 0x14 + ((ptr[i] - ptr[0]) & 0xFFFF)
+//
+// so the ROM itself is not required, and the arithmetic is exact. MEASURED on `218 The Silent Beyond`:
+// the header is at ARAM `$1C00` and the formula gives `1C14 1D7B 1EB1 1FF3 2161 220D 22D1 2348` --
+// exactly the addresses VGMTrans' own FF5 importer names for this song's eight tracks, and the
+// addresses at which the real init blocks were confirmed byte by byte.
+//
+// A CANDIDATE IS ONLY ACCEPTED WHEN THE SONG ITSELF CONFIRMS IT. `dp $0C+2t` holds a cursor that is
+// *later in the same track*, so a correct recovery must satisfy `start[i] <= live[i]`, and a walk from
+// `start[i]` must actually VISIT `live[i]`. Candidates are scored by how many of the in-region live
+// cursors their starts reach; a candidate is used only when it reaches every one of them and at least
+// six tracks are in region. MEASURED over the 68 fixtures: 58 pass. The ten that do not (a snapshot
+// whose cursor is stale or out of region, or -- on `123 Run!` and `209 Waltz Suomi` -- a live cursor
+// EARLIER than its own derived start, which no pass can produce) keep the live-cursor decode and say
+// so in the diagnostics rather than silently guessing.
+
+struct TrackStartRecovery {
+  bool recovered = false;
+  std::array<std::uint16_t, kFf5TrackCount> starts{};
+  std::uint16_t headerAddress = 0;
+  std::uint16_t dataStart = 0;
+  std::uint16_t songEnd = 0;
+  int score = 0;
+  int inRegion = 0;
+  int candidates = 0;
+  std::string why;
+};
+
+[[nodiscard]] std::uint16_t readAramWord(std::span<const std::uint8_t> aram, std::uint16_t at) noexcept {
+  return static_cast<std::uint16_t>(aram[at] | (aram[(at + 1u) & 0xFFFFu] << 8));
+}
+
+// The driver's `$FA`/`$F9` destination: absolute for a snapshot, relative to `dp $06/$07` for a
+// synthetic image, and the reading that lands on real song data wins when only one does.
+[[nodiscard]] std::uint16_t candidateJumpDestination(std::span<const std::uint8_t> aram,
+                                                     std::uint16_t operand,
+                                                     bool jumpBaseFromZeroPage) noexcept {
+  const std::uint16_t base = readAramWord(aram, 0x06);
+  const std::uint16_t relative = static_cast<std::uint16_t>(base + operand);
+  const auto usable = [aram](std::uint16_t address) {
+    return inSongRegion(address) && aram[address] != 0x00;
+  };
+  if (jumpBaseFromZeroPage) return usable(relative) ? relative : operand;
+  return usable(operand) ? operand : relative;
+}
+
+// Whether a walk from `start` stands on `target`. THE LOOP MODEL MATCHES THE REAL WALK'S: a counted
+// `$F0` is followed to completion (it terminates by construction), an infinite one stops the walk, and
+// a backward `$FA` is the song's wrap. Notes advance by their own bytes; the tick is irrelevant here.
+[[nodiscard]] bool candidateReaches(std::span<const std::uint8_t> aram, const Ff5Tables& tables,
+                                    bool jumpBaseFromZeroPage, std::uint16_t start,
+                                    std::uint16_t target) {
+  struct Frame {
+    std::uint16_t body = 0;
+    int remaining = -1;
+  };
+  std::vector<Frame> loop;
+  std::map<std::uint16_t, int> visits;
+  std::uint16_t pc = start;
+  int events = 0;
+  // A safety bound only. Counted loops are NOT limited by it -- they always terminate -- so this
+  // catches a malformed stream that jumps around without a loop frame, not a long rest.
+  constexpr int kCandidateVisitCap = 64;
+  constexpr int kCandidateEventCap = 12000;
+  while (true) {
+    if (!inSongRegion(pc)) return false;
+    if (pc == target) return true;
+    if (++events > kCandidateEventCap) return false;
+    int& seen = visits[pc];
+    ++seen;
+    const bool insideCountedLoop = !loop.empty() && loop.back().remaining >= 0;
+    if (!insideCountedLoop && seen > kCandidateVisitCap) return false;
+    const std::uint8_t opcode = aram[pc];
+    if (opcode <= kFf5NoteMaxOpcode) {
+      pc = static_cast<std::uint16_t>(pc + 1u);
+      continue;
+    }
+    const std::size_t index = static_cast<std::size_t>(opcode - kFf5FirstCommand);
+    const std::uint8_t width =
+        index < tables.commandLengths.size() ? tables.commandLengths[index] : 0u;
+    const std::uint16_t operand = readAramWord(aram, static_cast<std::uint16_t>(pc + 1u));
+    const std::uint16_t after = static_cast<std::uint16_t>(pc + 1u + width);
+    switch (opcode) {
+      case 0xF0: {  // LoopStart
+        const int count = aram[static_cast<std::uint16_t>(pc + 1u)];
+        loop.push_back(Frame{after, count == 0 ? -1 : count + 1});
+        pc = after;
+        break;
+      }
+      case 0xF1: {  // LoopEnd
+        if (loop.empty()) {
+          pc = after;
+          break;
+        }
+        Frame& top = loop.back();
+        if (top.remaining < 0) return false;  // an infinite loop before the target: not reachable
+        --top.remaining;
+        if (top.remaining == 0) {
+          loop.pop_back();
+          pc = after;
+        } else {
+          pc = top.body;
+        }
+        break;
+      }
+      case 0xF2:
+      case 0xFC:
+      case 0xFD:
+      case 0xFE:
+      case 0xFF:  // End
+        return false;
+      case 0xFA: {  // Goto
+        const std::uint16_t dest = candidateJumpDestination(aram, operand, jumpBaseFromZeroPage);
+        if (!inSongRegion(dest) || dest <= pc) return false;
+        pc = dest;
+        break;
+      }
+      case 0xF9:  // LoopBreak: a conditional jump this probe does not model
+        return false;
+      default:
+        pc = after;
+        break;
+    }
+  }
+}
+
+[[nodiscard]] TrackStartRecovery recoverTrueTrackStarts(
+    std::span<const std::uint8_t> aram, const Ff5Tables& tables, bool jumpBaseFromZeroPage,
+    const std::array<std::uint16_t, kFf5TrackCount>& live) {
+  TrackStartRecovery best;
+  int validLive = 0;
+  std::uint16_t lowestLive = 0xFFFF;
+  for (const std::uint16_t p : live) {
+    if (!inSongRegion(p)) continue;
+    ++validLive;
+    lowestLive = std::min(lowestLive, p);
+  }
+  if (validLive < 5) {
+    best.why = "fewer than five live track cursors are inside the song region";
+    return best;
+  }
+  // Every word-aligned candidate in ARAM. The structural test is cheap; only survivors are walked.
+  for (std::uint32_t h = 0x0200; h + 0x14u < kSongRegionHigh; h += 2u) {
+    const auto at = static_cast<std::uint16_t>(h);
+    const std::uint16_t base = readAramWord(aram, at);
+    if (base == 0) continue;
+    if (readAramWord(aram, static_cast<std::uint16_t>(at + 2u)) != base) continue;
+    std::array<std::uint16_t, kFf5TrackCount> ptr{};
+    std::uint16_t maxDelta = 0;
+    for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
+      ptr[i] = readAramWord(aram, static_cast<std::uint16_t>(at + 2u + 2u * i));
+    }
+    std::array<std::uint16_t, kFf5TrackCount> delta{};
+    for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
+      delta[i] = static_cast<std::uint16_t>(ptr[i] - base);
+      maxDelta = std::max(maxDelta, delta[i]);
+    }
+    const std::uint16_t endDelta =
+        static_cast<std::uint16_t>(readAramWord(aram, static_cast<std::uint16_t>(at + 0x12u)) - base);
+    if (endDelta <= 0x20u || endDelta < maxDelta) continue;
+    const std::uint16_t dataStart = static_cast<std::uint16_t>(at + 0x14u);
+    // Every fixture that recovers has its song data at or above $1C00: the page below is the sample
+    // directory and a header-shaped word there is a stale copy, not this song's.
+    if (dataStart < 0x1C00u) continue;
+    const std::uint16_t songEnd = static_cast<std::uint16_t>(dataStart + endDelta);
+    if (songEnd > kSongRegionHigh || songEnd <= dataStart) continue;
+    std::array<std::uint16_t, kFf5TrackCount> starts{};
+    bool inRegionOk = true;
+    for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
+      starts[i] = static_cast<std::uint16_t>(dataStart + delta[i]);
+      if (!inSongRegion(starts[i]) || starts[i] > songEnd) inRegionOk = false;
+    }
+    if (!inRegionOk) continue;
+    // Only live cursors INSIDE this candidate's own song region are evidence about it. A stale slot
+    // pointing into another song's data -- or above ARAM -- is not this song's cursor.
+    int inRegion = 0;
+    bool orderOk = true;
+    for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
+      if (!inSongRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
+      ++inRegion;
+      if (starts[i] > live[i]) orderOk = false;
+    }
+    if (!orderOk || inRegion < 6) continue;
+    ++best.candidates;
+    int score = 0;
+    for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
+      if (!inSongRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
+      if (candidateReaches(aram, tables, jumpBaseFromZeroPage, starts[i], live[i])) ++score;
+    }
+    if (score < inRegion) continue;
+    if (score > best.score || (score == best.score && dataStart > best.dataStart)) {
+      best.recovered = true;
+      best.starts = starts;
+      best.headerAddress = at;
+      best.dataStart = dataStart;
+      best.songEnd = songEnd;
+      best.score = score;
+      best.inRegion = inRegion;
+    }
+  }
+  if (best.recovered) {
+    best.why = "the song's own relocation header at ARAM " + hex4(best.headerAddress) +
+               " gives all eight true starts; every one of the " + dec(best.inRegion) +
+               " in-region live cursors is reached from its recovered start";
+  } else if (best.candidates == 0) {
+    best.why = "no relocation header in ARAM passed the structural and ordering tests";
+  } else {
+    best.why = "a relocation header was found but no candidate reached every live cursor";
+  }
+  return best;
+}
 
 }  // namespace
 
@@ -1021,9 +1274,42 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   }
 
   // --- the track pointers ------------------------------------------------------
+  //
+  // THESE ARE THE LIVE CURSORS (`dp $0C+2t`), preserved as such: they are the image's own state, the
+  // export writes them back, and `tests/ff5_rom.cpp` pins their values. What the WALK uses is the
+  // recovered true starts below -- see `Ff5Song::trueTrackStarts` for why the two differ.
   for (int t = 0; t < kFf5TrackCount; ++t) {
     song.trackPointers.push_back(
         rd16(spc.aram, kFf5TrackPointerDp + 2u * static_cast<std::uint32_t>(t)));
+  }
+
+  // --- THE SONG'S TRUE TRACK STARTS, FROM ITS OWN RELOCATION HEADER ------------------------------
+  std::array<std::uint16_t, kFf5TrackCount> walkStarts{};
+  for (std::size_t t = 0; t < walkStarts.size(); ++t) walkStarts[t] = song.trackPointers[t];
+  if (effective.recoverTrueTrackStarts) {
+    const TrackStartRecovery recovery =
+        recoverTrueTrackStarts(spc.aram, song.tables, effective.jumpBaseFromZeroPage, walkStarts);
+    song.trueTrackStarts = recovery.starts;
+    song.trueTrackStartsRecovered = recovery.recovered;
+    song.songHeaderAddress = recovery.headerAddress;
+    song.songDataStartAddress = recovery.dataStart;
+    song.songEndAddress = recovery.songEnd;
+    if (recovery.recovered) {
+      walkStarts = recovery.starts;
+      song.diagnostics.emplace_back(
+          "track starts: RECOVERED from the song's relocation header at ARAM " + hex4(recovery.headerAddress) +
+          "; starts " + hex4(recovery.starts[0]) + " " + hex4(recovery.starts[1]) + " " +
+          hex4(recovery.starts[2]) + " " + hex4(recovery.starts[3]) + " " + hex4(recovery.starts[4]) +
+          " " + hex4(recovery.starts[5]) + " " + hex4(recovery.starts[6]) + " " +
+          hex4(recovery.starts[7]) + "; " + dec(recovery.score) + " of " + dec(recovery.inRegion) +
+          " in-region live cursors reached (the snapshot was taken mid-song, so the live cursors are "
+          "inside these tracks rather than at their starts)");
+    } else {
+      song.diagnostics.emplace_back(
+          "track starts: kept the LIVE CURSORS because the song's relocation header could not be "
+          "validated (" + recovery.why + "); a snapshot taken mid-song then starts every track "
+          "part-way through a pass and drops each track's init block");
+    }
   }
 
   // --- WHERE THE SONG'S OWN DATA ENDS, which is where the SAMPLES begin ---------------------------
@@ -1101,7 +1387,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
 
   // --- walk every used track ---------------------------------------------------
   for (int t = 0; t < kFf5TrackCount; ++t) {
-    const std::uint16_t start = song.trackPointers[static_cast<std::size_t>(t)];
+    const std::uint16_t start = walkStarts[static_cast<std::size_t>(t)];
     if (start == 0) continue;
 
     Ff5Track track;
@@ -1249,43 +1535,25 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       // `emplace` KEEPS THE FIRST VISIT, which is what a loop point's tick means: a later pass over the
       // same byte must not move it. This is the map the three loop stamps below read.
       st.firstVisitTick.emplace(pc, st.tick);
-      if (st.visits[pc] > kMaxRevisits) {
-        // A COUNTED LOOP THAT OUTLIVES THE REVISIT CAP IS ABANDONED, NOT FATAL.
-        //
-        // `kMaxRevisits` exists for a walk that circles for ever, and for that case stopping the track is the
-        // right answer. But a COUNTED loop is merely long, and treating it as if it circled ENDED the track at
-        // the loop and discarded everything after it. MEASURED on `218 The Silent Beyond` track 0: its
-        // `$F0 07` needs eight visits, the walk stopped at the sixth pass on the loop body's own note byte,
-        // and three bytes past the loop end sits `F3 78` -- the tempo 120 the cartridge plays those sections
-        // at, 1.77x the opening (section 11). The whole remainder of the track went with it.
-        //
-        // SO A FINITE LOOP IS CLOSED HERE AND THE WALK RESUMES AFTER IT. Only the loop's REMAINING passes are
-        // lost, which is the difference between an approximation and a truncation, and the diagnostic says
-        // which loop and how many passes. An infinity (`remaining < 0`) keeps the old behaviour exactly.
-        //
-        // AND ONLY WHEN THE STUCK LOOP IS THE OUTERMOST ONE, which is measured rather than cautious. Resuming
-        // from INSIDE a nest leaves the enclosing loops open, and the converter then closes them at whatever
-        // tick the resume landed on -- which produced a `0xC8`/`0xCA` pair on one tick and, on
-        // `218 The Silent Beyond` track 3, a stream the export could not round-trip (`ff5_export_1to1.py`:
-        // the import's track 3 ends at tick 480, the re-decoded export at 288, from an export that had been
-        // 1:1). `Silent Beyond` track 0 -- the song this recovery exists for, whose `$F0 07` at `$1C65` hides
-        // the tempo 120 -- is a TOP-LEVEL loop, so the case that matters is covered and the case that broke
-        // the round trip is excluded. A nested overflow still ends the track, as it did before.
-        if (st.loopStack.size() == 1) {
-          const WalkState::LoopFrame& top = st.loopStack.back();
-          if (top.remaining >= 0 && top.lastEnd != 0) {
-            const std::uint16_t resume = static_cast<std::uint16_t>(top.lastEnd + 1);
-            song.diagnostics.emplace_back(
-                "track " + dec(t) + ": a counted `$F0` loop at " + hex4(top.body) +
-                " needs more passes than the revisit cap of " + dec(kMaxRevisits) + " allows, so it was " +
-                "CLOSED at " + hex4(top.lastEnd) + " with " + dec(top.remaining) +
-                " pass(es) unspent and the walk resumed at " + hex4(resume) +
-                "; ending the track here instead is what discarded the rest of it");
-            st.loopStack.pop_back();
-            st.pc = resume;
-            continue;
-          }
-        }
+      // ---- A COUNTED LOOP IS NOT A WALK THAT CIRCLES, AND MUST NOT BE CAPPED --------------------
+      //
+      // `kMaxRevisits` exists for a walk that circles for ever -- an infinite `$F0 00`, or a byte
+      // reached again by a branch that opened no loop frame. A COUNTED `$F0` always terminates: the
+      // driver's own `$F1` decrements the count and falls through when it reaches zero, which is the
+      // `LoopEnd` case below. Capping it does not protect anything; it TRUNCATES music.
+      //
+      // MEASURED on `218 The Silent Beyond`, and this is the song's whole intro: tracks 4-7 open with
+      // `$F0 27` around a single 192-tick rest -- 40 passes, 7,680 ticks -- and the old cap stopped
+      // the loop at its sixth pass, so those tracks began ~6,500 ticks early and the song's opening
+      // was gone. The previous workaround CLOSED such a loop and resumed after its `$F1`, which is a
+      // truncation dressed as a recovery; with the counted case exempt from the cap the loop simply
+      // completes, which is what the cartridge does.
+      //
+      // THE NOTE AND EVENT BUDGETS STILL BOUND A PATHOLOGICAL NEST: a counted loop cannot circle,
+      // but a nest of counted loops can still ask for more events than any real track holds, and the
+      // checks above stop that with a diagnostic.
+      const bool insideCountedLoop = !st.loopStack.empty() && st.loopStack.back().remaining >= 0;
+      if (!insideCountedLoop && st.visits[pc] > kMaxRevisits) {
         track.loopsForever = true;
         track.loopAddress = pc;
         // The walk is standing on it, so its first-visit tick is this byte's own first tick.
@@ -1328,6 +1596,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
           n.key = st.octave * 12 + noteIndex + st.transpose;
         }
         track.notes.push_back(n);
+        ++st.notesSeen;
         ++song.noteCount;
         st.tick += length;  // a rest and a hold advance the clock too
         st.pc = static_cast<std::uint16_t>(pc + 1);
@@ -1417,7 +1686,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // correct jump, whichever reading was chosen, the alternative is not inside the song either.
         std::uint16_t clusterLo = 0xFFFF;
         std::uint16_t clusterHi = 0;
-        for (const std::uint16_t p : song.trackPointers) {
+        for (const std::uint16_t p : walkStarts) {
           if (p == 0) continue;
           if (p < clusterLo) clusterLo = p;
           if (p > clusterHi) clusterHi = p;
@@ -1538,7 +1807,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // correct jump, whichever reading was chosen, the alternative is not inside the song either.
         std::uint16_t clusterLo = 0xFFFF;
         std::uint16_t clusterHi = 0;
-        for (const std::uint16_t p : song.trackPointers) {
+        for (const std::uint16_t p : walkStarts) {
           if (p == 0) continue;
           if (p < clusterLo) clusterLo = p;
           if (p > clusterHi) clusterHi = p;
@@ -1730,12 +1999,15 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       if (opcode == 0xE4) {
         st.octave = static_cast<int>(spc.aram[(pc + 1u) & 0xFFFF]);
         st.sawOctaveCommand = true;
+        if (st.notesSeen > 0) st.sawOctaveAfterNotes = true;
       } else if (opcode == 0xE5) {
         ++st.octave;
         st.sawOctaveCommand = true;
+        if (st.notesSeen > 0) st.sawOctaveAfterNotes = true;
       } else if (opcode == 0xE6) {
         --st.octave;
         st.sawOctaveCommand = true;
+        if (st.notesSeen > 0) st.sawOctaveAfterNotes = true;
       } else if (opcode == 0xE7) {
         st.transpose = static_cast<std::int8_t>(spc.aram[(pc + 1u) & 0xFFFF]);
       } else if (opcode == 0xE8) {
@@ -2002,7 +2274,9 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // percussion tracks issue no octave command at all (the corpus census reports that song as
     // "2 percussion, none contradicting"), so both stay percussion and the cartridge comparison that
     // settled the formula still holds.
-    const bool isPercussion = st.percussion && !st.sawOctaveCommand;
+    // THE OCTAVE TEST IS `sawOctaveAfterNotes`, NOT `sawOctaveCommand`: an init-block `E4` is the
+    // track's own header, not the part moving register. See the field's comment.
+    const bool isPercussion = st.percussion && !st.sawOctaveAfterNotes;
     if (isPercussion) {
       for (Ff5Note& n : track.notes) {
         if (n.cls == Ff5NoteClass::Note) {
@@ -2015,10 +2289,11 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       // in the diagnostics rather than left implicit: this is a rule change, and a later reader deserves
       // to see which tracks it moved.
       song.diagnostics.emplace_back("track " + dec(static_cast<int>(t)) +
-                                    ": issues $EA (so was classified percussion) but also steps the octave, "
-                                    "so it is melodic; its keys use the octave");
+                                    ": issues $EA (so was classified percussion) but also steps the octave "
+                                    "BETWEEN notes, so it is melodic; its keys use the octave");
     }
 
+    track.movesOctaveBetweenNotes = st.sawOctaveAfterNotes;
     track.octaveAtEnd = st.octave;
     track.transpose = st.transpose;
     if (track.endTick == 0) track.endTick = st.tick;

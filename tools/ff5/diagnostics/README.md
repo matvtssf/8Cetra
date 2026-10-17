@@ -58,6 +58,8 @@ pwsh -File tools\mesen_launch.ps1 -Rom "FF5SNES\107 The Battle.spc" -TimeoutSeco
 | `ff5_layer_match.py --spc <spc> --midi <mid>` | which of our tracks is which reference-MIDI layer, scored over one global tick shift and octave |
 | `midi_dump.py <notes\|bends\|summary> <file.mid> [track]` | a minimal SMF reader, so a reference MIDI can be read on the command line |
 | `wav_pitch.py <track\|segments> <file.wav>` | short-window autocorrelation pitch over a render, for measuring a vibrato or a glide in cents |
+| `ff5_song_probe <spc> [--rp]` | the recovered TRUE track starts beside the snapshot's live cursors, then the converted model's per-track end tick against the PLAYER's expanded timeline -- the instrument that found the mid-pass start and the double-expanded counted loops (docs/67) |
+| `ff5_slur_spans_probe <spc>` | the EDITOR's `edit::slurSpans` for a converted song: how many slur arcs the piano roll will draw, and from which key to which |
 
 ## The one thing to remember about the MCP client
 

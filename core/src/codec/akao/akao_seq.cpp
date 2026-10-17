@@ -392,6 +392,21 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
         const std::uint16_t count =
             e.operand == 0 ? 256 : static_cast<std::uint16_t>(e.operand);
         ++loopCounter[loopLayer];
+        // A COUNTED LOOP IS A LOOP WHATEVER ITS COUNT, INCLUDING ONE PASS.
+        //
+        // The flag and the byte range used to be set only on the "repeat again" path (`counter < count`),
+        // so a `0xC9 1` -- a bracket that opens and closes a phrase the model already contains once --
+        // was invisible to everything that asks "does this track loop": the Player's loop-range search,
+        // `akao_track`'s `loops`/`loop_point`, the editor's loop regions. An FF5 counted loop is emitted
+        // with count 1 for exactly that form (its passes are already unrolled in the model), so the flag
+        // has to describe the bracket, not the repeat count.
+        track.loops = true;
+        if (track.loopPoint == 0) {
+          track.loopPoint = static_cast<std::int32_t>(loopBegin[loopLayer]);
+        }
+        // Record where the loop CLOSES as well as where it starts. Without the end there is no
+        // loop range, only a point, and playback cannot know when to jump back.
+        track.loopEnd = e.offset;
         if (loopCounter[loopLayer] >= count) {
           loopLayer = (loopLayer - 1) & 3;
         } else {
@@ -413,13 +428,6 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
           // gate G2 caught exactly that. An editor needs each byte to appear once too. The repeat
           // is a PLAYBACK fact, so it is recorded as such: the walk falls through to the code after
           // the LoopUntil and the back-edge is remembered in track.loops / track.loopPoint.
-          track.loops = true;
-          if (track.loopPoint == 0) {
-            track.loopPoint = static_cast<std::int32_t>(loopBegin[loopLayer]);
-          }
-          // Record where the loop CLOSES as well as where it starts. Without the end there is no
-          // loop range, only a point, and playback cannot know when to jump back.
-          track.loopEnd = e.offset;
         }
         break;
       }

@@ -716,8 +716,38 @@ struct Build {
   int slurBentSemitones = 0;   // `$D6` intervals accumulated since the last note byte
   int slurSoundingKey = -1;    // the key the voice is sounding at, before those intervals
   bool slurOpen = false;
+  // ---- A `$D6` IS HELD HERE UNTIL THE NEXT NOTE-LIKE EVENT SAYS WHAT IT MEANS --------------------
+  //
+  // A `$D6` has two possible conversions and they are mutually exclusive:
+  //   * on its own (followed by another attack, a rest, or the track's end) it is FF7's `0xA4` pitch
+  //     slide, exactly as it has always been emitted; and
+  //   * when a HOLD follows it, the hold becomes a slurred NOTE whose key is the retuned pitch, and the
+  //     interval is then expressed BY THAT KEY. Emitting the `0xA4` as well bends the sounding voice a
+  //     SECOND time -- the note's key already moved it.
+  //
+  // Emitting both was the "half pitch bend, half slur" the user heard on Silent Beyond: the retune set
+  // the pitch at the note's own tick, then the `0xA4`'s ramp step one tick later applied the interval
+  // AGAIN. On the held string notes -- 96 ticks long at the end of the phrase -- that left the whole
+  // sounding note two semitones sharp.
+  //
+  // So the slide is BUFFERED at its own tick. `flushPendingSlides` emits the buffered `0xA4`s in order
+  // when the next event is not a slurred note; `emitFf5NoteLike` drops them when it is.
+  struct PendingSlide {
+    std::int32_t tick = 0;
+    std::uint8_t length = 1;
+    std::uint8_t semitones = 0;
+  };
+  std::vector<PendingSlide> pendingSlides;
   double currentBpm = 120.0;
   std::vector<std::uint8_t> loopCounts;
+
+  void pushRawAt(std::int32_t at, std::uint8_t opcode, Category cat, const char* mnemonic,
+                 std::initializer_list<std::uint8_t> raw) {
+    const std::int32_t saved = tick;
+    tick = at;
+    pushRaw(opcode, cat, mnemonic, raw);
+    tick = saved;
+  }
 
   void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
                std::initializer_list<std::uint8_t> raw) {
@@ -748,14 +778,22 @@ struct Build {
   }
 
   // A note, tie or rest. FF7's tie carries no pitch of its own: it extends the note before it.
-  void pushNote(std::uint8_t opcode, Category cat, const char* mnemonic, int ticks, int key) {
+  //
+  // `durationOverride` exists for a SLURRED note, and it is not cosmetic. The FF7 length cut of two
+  // ticks is the normal release gap between separate notes; a note inside a `0xCC`..`0xCD` span must
+  // SOUND ACROSS the next note's onset or the Player's slur test (`prevNoteEnd >= e.tick`) fails and
+  // the note re-attacks instead of retuning. That was exactly the report "the slurs aren't triggering":
+  // the FF5 held notes are 6 ticks apart with a 4-tick sounding length, so the overlap was -2 ticks and
+  // every slur became an ordinary note. A slurred note therefore keeps its FULL written length.
+  void pushNote(std::uint8_t opcode, Category cat, const char* mnemonic, int ticks, int key,
+                int durationOverride = -1) {
     Event e;
     e.opcode = opcode;
     e.category = cat;
     e.mnemonic = mnemonic;
     e.tick = tick;
     e.deltaTime = ticks;
-    e.duration = std::max(ticks - 2, 0);
+    e.duration = durationOverride >= 0 ? durationOverride : std::max(ticks - 2, 0);
     e.key = key;
     e.operandBytes = 0;
     ff7->events.push_back(e);
@@ -793,6 +831,35 @@ std::uint8_t panToFf7(std::uint8_t ff5Pan) noexcept {
   return static_cast<std::uint8_t>((static_cast<unsigned>(ff5Pan) * 127u + 127u) / 255u);
 }
 
+// A `$D6` that did NOT end in a hold stays a pitch slide and is emitted at its own tick, in the order
+// the source issued it. See `Build::pendingSlides`.
+void flushPendingSlides(Build& build) {
+  for (const auto& slide : build.pendingSlides) {
+    build.pushRawAt(slide.tick, 0xA4, Category::Control, "PitchSlide",
+                    {slide.length, slide.semitones});
+  }
+  build.pendingSlides.clear();
+}
+
+// Make the track's most recent NOTE sound until `until`, so a slur that starts there can RETUNE it.
+//
+// The FF7 length cut leaves every ordinary note two ticks short of the next onset, which is right for
+// separate notes and wrong for a slur: the Player only retunes a voice it still considers sounding
+// (`prevNoteEnd >= e.tick`), so with the cut in place the FIRST note of a slur run was still ending two
+// ticks before the slur's own note and the run re-attacked. The cartridge is unambiguous here -- the
+// preceding note byte is followed by a TIE, and the tie suppresses the release -- so this note is held
+// to the retune's tick. It does not shift any later event: only `duration` changes, not `deltaTime`.
+void holdPreviousNoteUntil(Build& build, std::int32_t until) {
+  auto& events = build.ff7->events;
+  for (auto it = events.rbegin(); it != events.rend(); ++it) {
+    if (it->category != Category::Note) continue;
+    if (it->tick + std::max(it->duration, 0) < until) {
+      it->duration = static_cast<std::int32_t>(until) - it->tick;
+    }
+    return;
+  }
+}
+
 // Emit one FF5 note/rest/hold as one or two FF7 events. `kind` decides what the PARTS mean:
 // a split note is note + TIE, a split rest is rest + rest, a split hold is tie + tie.
 void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tally) {
@@ -804,6 +871,51 @@ void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tall
   for (int part = 0; part < parts; ++part) {
     const int index = split.parts > 0 ? split.index[part] : 0;
     const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, ff5Ticks);
+
+    // ---- WHAT THE BUFFERED `$D6`s MEAN, DECIDED HERE WHERE THE NEXT EVENT IS KNOWN ----------------
+    //
+    // A hold that follows a slide becomes a SLURRED NOTE (below), whose key carries the interval; the
+    // `0xA4`s must then be dropped or the interval is applied twice. Every other kind keeps the slides as
+    // FF7 pitch slides and they are emitted now, at their own ticks.
+    //
+    // ---- BUT ONLY WHEN THE SLIDE IS TOO SHORT TO HEAR, WHICH IS THE DRIVER'S OWN LENGTH ------------
+    //
+    // The slur conversion is the right reading of `$D6 00 xx` + tie: a one-tick glide is an instant
+    // retune, which is exactly what FF6/FF7 call a slur. It is the WRONG reading of a LONG slide: track 3
+    // of Silent Beyond carries `$D6 18 05` -- a 25-tick glide of +5 semitones -- and on the ending loop
+    // the user hears that as a portamento. Converting it to an instant retune deletes the glide.
+    //
+    // The cartridge has no portamento opcode; the long `$D6` IS the portamento (docs/44 section 4.3:
+    // every command is accounted for and none is a legato/portamento flag). FF7's `0xA4` expresses a
+    // glide, so a slide longer than one tick stays an `0xA4` and the hold stays a TIE -- the voice glides
+    // under the tie, which is precisely what the driver does. A one-tick slide becomes a slur retune.
+    bool longSlidePending = false;
+    for (const auto& slide : build.pendingSlides) {
+      if (slide.length > 1) longSlidePending = true;
+    }
+    const bool becomesSlurredNote = part == 0 && kind != Kind::Note && kind != Kind::Rest &&
+                                    build.slurBentSemitones != 0 && build.haveSounding &&
+                                    build.slurSoundingKey >= 0 && !longSlidePending;
+    if (part == 0 && !build.pendingSlides.empty()) {
+      if (becomesSlurredNote) {
+        tally.bump("a ONE-TICK $D6 before a slurred note is expressed by the note's key only; its 0xA4 is "
+                   "DROPPED so the interval is not applied twice");
+        build.pendingSlides.clear();
+      } else {
+        flushPendingSlides(build);
+        if (longSlidePending && kind != Kind::Note && kind != Kind::Rest) {
+          // THE BEND NOW LIVES IN THE PLAYER'S SLIDE STATE, so the sounding key moves with it: a later
+          // short slide + tie must retune from the pitch this glide landed on, not from the old key.
+          if (build.slurSoundingKey >= 0) {
+            build.slurSoundingKey =
+                std::clamp(build.slurSoundingKey + build.slurBentSemitones, 0, kFf5Ff7KeyMax);
+          }
+          build.slurBentSemitones = 0;
+          tally.bump("a LONG $D6 (more than one tick) is kept as an FF7 0xA4 glide under the tie -- the "
+                     "cartridge's portamento");
+        }
+      }
+    }
 
     if (kind == Kind::Note && part == 0) {
       // A NEW ATTACK ENDS ANY SLUR. FF7's `0xCC` is a span and a re-attacked voice is no longer slurred, so
@@ -839,13 +951,53 @@ void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tall
       // write the bent key as a real note. `slurSoundingKey` carries the accumulated bend forward, because a
       // phrase bends repeatedly without a new attack.
       if (!build.slurOpen) {
-        build.pushRaw(0xCC, Category::Control, "SlurOn", {});
+        // ---- THE SPAN OPENS ONE NOTE EARLIER THAN THE FIRST RETUNE --------------------------------
+        //
+        // FF7's own reading of a slur is that the FIRST note after `0xCC` is an ATTACK (there is nothing
+        // to retune yet) and every later note inside the span retunes it. That only works if the span
+        // covers the note being bent into: the Player decides a note is slurred with
+        // `prevNoteEnd >= e.tick`, and a note decoded OUTSIDE a span has the two-tick release cut, so a
+        // span that opened on the retune itself left the previous note ending two ticks before it and
+        // the first retune re-attacked. MEASURED in the shipped app's own voice trace: the run
+        // `note 69, SlurOn, 71, 72, 74, 76` came out with 71 attacking and only 72/74/76 slurred.
+        //
+        // So the `0xCC` is INSERTED BEFORE the note that is being bent (the run's attack), which is
+        // where the figure actually begins. The decoder then gives that note its full length
+        // (`akao_seq.cpp`: the release cut is skipped inside a slur), the Player keys it normally, and
+        // every later note retunes it.
+        auto& events = build.ff7->events;
+        std::size_t noteAt = events.size();
+        for (std::size_t i = events.size(); i-- > 0;) {
+          if (events[i].category == Category::Note) {
+            noteAt = i;
+            break;
+          }
+        }
+        if (noteAt < events.size()) {
+          Event slurOn;
+          slurOn.opcode = 0xCC;
+          slurOn.category = Category::Control;
+          slurOn.mnemonic = "SlurOn";
+          slurOn.tick = events[noteAt].tick;
+          slurOn.operandBytes = 0;
+          events.insert(events.begin() + static_cast<std::ptrdiff_t>(noteAt), slurOn);
+        } else {
+          build.pushRaw(0xCC, Category::Control, "SlurOn", {});
+        }
         build.slurOpen = true;
-        tally.bump("$D6 + tie turned into an FF7 slur (a note that retunes the sounding voice)");
+        tally.bump("$D6 + tie turned into an FF7 slur, opened before the note it bends (a note that "
+                   "retunes the sounding voice)");
       }
+      // THE VOICE MUST STILL BE SOUNDING WHEN THE RETUNE ARRIVES. The note being bent into is the one
+      // before this one, and its FF7 length cut would have ended it two ticks early -- which made the
+      // Player treat this note as a NEW ATTACK (that is the "slurs aren't triggering" report). Held to
+      // this note's own tick, exactly as the source's tie holds it. See `holdPreviousNoteUntil`.
+      holdPreviousNoteUntil(build, build.tick);
       const int bent = std::clamp(build.slurSoundingKey + build.slurBentSemitones, 0, kFf5Ff7KeyMax);
       ensureOctave(build, bent / 12);
-      build.pushNote(ff5Ff7NoteOpcode(bent, index), Category::Note, "Note", ticks, bent);
+      // FULL length, not `ticks - 2`: inside a slur the voice runs into the next note (the Player's own
+      // slur test needs `prevNoteEnd >= next tick`), which is what docs/55 means by "the notes overlap".
+      build.pushNote(ff5Ff7NoteOpcode(bent, index), Category::Note, "Note", ticks, bent, ticks);
       build.slurSoundingKey = bent;
       build.slurBentSemitones = 0;
     } else {
@@ -935,15 +1087,17 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
       // register-linear glide -- so one `0xA4` with the driver's own length and interval is the faithful
       // conversion the target can carry.
       const int length = std::clamp(static_cast<int>(a) + 1, 1, 255);
-      build.pushRaw(0xA4, Category::Control, "PitchSlide",
-                    {static_cast<std::uint8_t>(length),
-                     static_cast<std::uint8_t>(b)});
+      // BUFFERED, NOT EMITTED. The next note-like event decides: a hold turns this slide into a slurred
+      // note (whose key IS the interval, so a 0xA4 here would apply it twice), anything else keeps it a
+      // pitch slide. See `Build::pendingSlides` and `flushPendingSlides`.
+      build.pendingSlides.push_back(
+          Build::PendingSlide{build.tick, static_cast<std::uint8_t>(length), b});
       // AND THE BEND IS ACCUMULATED, because the same `$D6` is what retunes a HELD voice: the next tie, if
       // there is one, is a slurred note at this offset from the sounding key. See `Build::slurBentSemitones`.
       // The signed operand is exactly the note number's offset (`$FB41 += operand2`), so adding it to the
       // sounding key is the key the driver will be playing when that tie arrives.
       build.slurBentSemitones += static_cast<std::int8_t>(b);
-      tally.bump("$D6 emitted with the driver's own counter (operand1 + 1 ticks) as FF7's length");
+      tally.bump("$D6 length is the driver's own counter (operand1 + 1 ticks)");
       tally.bump("$D6 semitone operand emitted RAW; hardware measured -5.02 semitones for a register ramp");
       break;
     }
@@ -1223,7 +1377,28 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
         tally.bump("infinite FF5 loop emitted as 0xCA LoopAgain (for ever)");
         break;
       }
-      build.pushRaw(0xC9, Category::Loop, "LoopUntil", {passes});
+      // ---- A COUNTED FF5 LOOP IS ALREADY UNROLLED IN THE MODEL, SO ITS BRACKET MUST NOT REPEAT IT -----
+      //
+      // The FF5 WALKER follows a counted `$F0`/`$F1` to completion and emits every pass: the model's
+      // timeline is the cartridge's, pass by pass, which is what makes the song's LENGTH and every event
+      // after the loop land on the right tick. The bracket is therefore an ANNOTATION around a region the
+      // model already plays in full.
+      //
+      // Emitting the source count here made the PLAYER repeat the first pass `count` more times on top of
+      // the unrolled passes -- the same music twice -- and it shifted everything after the loop. MEASURED on
+      // `218 The Silent Beyond` before this change: the model's last tick was 21,696 (the VGMTrans reference
+      // MIDI's own end is 21,694, i.e. the model was right), while the PLAYER's expanded timeline reached
+      // 28,990 and reported 417.5 s against the reference's 310.6 s. The player's own rule (`0xC9 n` repeats
+      // the body n times, then continues after it) is what an FF7 file means; the FF5 model supplies the
+      // repeats itself, so the count written here must be ONE.
+      //
+      // The SOURCE count is not lost: the loop region is still marked (the editor draws it), and the tally
+      // records how many to fold. What changes is that the player no longer multiplies an already-unrolled
+      // timeline. `ff5_convert`'s loop checks and `akseq_track`'s `loops`/`loop_point` are unaffected: the
+      // bracket is still a counted loop.
+      build.pushRaw(0xC9, Category::Loop, "LoopUntil", {1});
+      tally.bump("a counted FF5 $F0/$F1 is already unrolled in the model, so its 0xC9 count is written as 1 "
+                 "(the player must not expand it a second time)");
       break;
     }
 
@@ -1232,6 +1407,9 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
     case 0xFD:
     case 0xFE:
     case 0xFF:
+      // A slide still buffered when the track ENDS has no following note-like event to make it a slur, so
+      // it is emitted as a slide BEFORE the End -- an 0xA4 after an End is unreachable bytes.
+      flushPendingSlides(build);
       build.pushRaw(0xA0, Category::End, "End", {});
       break;
 
@@ -1816,6 +1994,9 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       closedAnOpenLoop = true;
       tally.bump("a $F0 with no matching $F1 closed with 0xCA LoopAgain at the track's end");
     }
+    // A `$D6` AT THE END OF A TRACK HAS NO FOLLOWING NOTE-LIKE EVENT TO DECIDE IT, so it is a pitch slide,
+    // exactly as it would be before an attack. Flushed before the End so the glide still happens.
+    flushPendingSlides(build);
     // AN OPEN SLUR IS CLOSED HERE TOO, for the same reason the loops are: an unclosed `0xCC` is a state this
     // converter invented and the reader would carry past the track's own End, so the span is finished before
     // whatever terminates the track.

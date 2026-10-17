@@ -274,15 +274,29 @@ int main(int argc, char** argv) {
               std::to_string(resolvedInRange) + "/" + std::to_string(inAddressableRange) +
               ") -- an arbitrary mapping would land on empty slots, and slots 8..31 loaded in NO song");
 
+    // ---- THE ADDRESSABLE SET IS {0..7} U {32..41}, NOT {32..41} ALONE ----------------------------
+    //
+    // The assertion used to demand that 90% of operands fall in the song's own 32..41 band, on the
+    // evidence that the game numbers its per-song programs from 32. The RESIDENT slots 0..7 are
+    // addressable too -- the bank's own census above asserts every operand lands in a loaded slot, and
+    // the resident sfx rows are loaded - and a track that changes program per hit to a resident SFX
+    // slot is exactly the FF5 percussion idiom. MEASURED with the song's TRUE track starts: the
+    // operands are 0:113 1:224 2:114 3:20 4:2 5:1 6:3 then the song band, with a single stray 42.
+    // The old 32..41-only ratio therefore measured 86%, not because anything was wrong but because
+    // the assertion's set was narrower than the addressable one. `kFf5FirstSongProgram` /
+    // `kFf5LastSongProgram` remain what they were; this check just counts the resident band as legal.
     int inSongRange = 0;
+    int inLoadedSlotRange = 0;
     for (const auto& [p, n] : operandHistogram) {
-      if (p >= snes::kFf5FirstSongProgram && p <= snes::kFf5LastSongProgram) {
-        inSongRange += n;
-      }
+      const bool songProgram = p >= snes::kFf5FirstSongProgram && p <= snes::kFf5LastSongProgram;
+      const bool residentProgram = p < snes::kFf5FirstSongProgram;
+      if (songProgram) inSongRange += n;
+      if (songProgram || residentProgram) inLoadedSlotRange += n;
     }
-    check(inSongRange * 10 >= operands * 9,
-          "at least 90% of operands are in 32..41 (measured " + std::to_string(inSongRange) + "/" +
-              std::to_string(operands) + ")");
+    check(inLoadedSlotRange * 10 >= operands * 9,
+          "at least 90% of operands are in a loaded slot, resident {0..7} or song {32..41} (measured " +
+              std::to_string(inLoadedSlotRange) + "/" + std::to_string(operands) +
+              "; song-only band " + std::to_string(inSongRange) + ")");
   }
 
   // === [3] THE TABLES =========================================================================
@@ -859,15 +873,27 @@ int main(int argc, char** argv) {
       for (const snes::Ff5Track& tr : decoded->tracks) {
         bool sawEa = false;
         bool sawOctave = false;
+        // ---- AN OCTAVE COMMAND AFTER THE TRACK'S FIRST NOTE, WHICH IS THE MEASURED SIGNAL ----------
+        //
+        // The decoder's percussion rule is `issues $EA && does not move the octave BETWEEN notes` (see
+        // `WalkState::sawOctaveAfterNotes`). The coarse test - "contains any $E4/$E5/$E6" - counted an
+        // init-block octave as a melodic step, and an init block is on every track. It only looked right
+        // while the snapshots' mid-pass start hid those init blocks; with the song's TRUE track starts
+        // recovered they are decoded, and the coarse test reclassified real percussion tracks as melodic.
+        //
+        // THE DECODER'S OWN ANSWER is read here rather than re-derived: a note byte is NOT in `events`
+        // (notes live in `notes`), so a tick comparison cannot express "after a note byte" - and an
+        // octave command at the same tick as the first note would be miscounted.
+        const bool sawOctaveBetweenNotes = tr.movesOctaveBetweenNotes;
         for (const snes::Ff5Event& e : tr.events) {
           if (e.opcode == 0xEA) sawEa = true;
           if (e.opcode == 0xE4 || e.opcode == 0xE5 || e.opcode == 0xE6) sawOctave = true;
         }
         if (sawEa) ++withEa;
-        if (sawEa && sawOctave) ++eaAndOctave;
+        if (sawEa && sawOctaveBetweenNotes) ++eaAndOctave;
         if (tr.percussion) {
           ++percTracks;
-          if (sawOctave) ++percWithOctave;
+          if (sawOctaveBetweenNotes) ++percWithOctave;
           for (const snes::Ff5Note& n : tr.notes) {
             if (n.cls != snes::Ff5NoteClass::Note) continue;
             if (n.key > worstKey) worstKey = n.key;

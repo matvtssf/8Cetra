@@ -302,6 +302,13 @@ struct Ff5Track {
   // The track issues $EA (ProgramChange), i.e. it changes instrument per hit: a percussion track, whose
   // notes come from 60 + noteIndex rather than through the octave. See the note in the walk.
   bool percussion = false;
+  // True when the track moves its OCTAVE REGISTER BETWEEN NOTES (`$E4`/`$E5`/`$E6` after at least one
+  // note byte has run). That, not "contains an octave command", is what marks a part melodic: every
+  // track's init block carries an octave command, and counting that as a melodic step misclassified
+  // real percussion tracks once the mid-pass snapshot start was fixed. Exposed so tests and views can
+  // ask the same question the decoder asked rather than re-deriving it from a tick ordering that
+  // cannot see note bytes (they live in `notes`, not `events`).
+  bool movesOctaveBetweenNotes = false;
   bool stoppedOnUnresolvedJump = false;
   std::uint16_t loopAddress = 0;
   std::int32_t loopTick = 0;
@@ -394,7 +401,42 @@ struct Ff5InstrumentTables {
 
 struct Ff5Song {
   // Eight entries, 0 = unused, in track order. These are the values at `dp $0C + 2t`.
+  //
+  // THEY ARE LIVE CURSORS, NOT TRACK STARTS. A `.spc` is dumped while a song plays, so each word is
+  // where that track had got to at the instant of the dump -- mid-pass, and for Silent Beyond 6 to 27
+  // bytes into its track (and, for four tracks, 7,680 ticks of counted rest past the start). See
+  // `trueTrackStarts` for what the song's own start actually is.
   std::vector<std::uint16_t> trackPointers;
+
+  // ---- THE SONG'S TRUE TRACK STARTS, RECOVERED FROM THE ARAM RELOCATION HEADER --------------------
+  //
+  // THE DEFECT THIS EXISTS FOR. A snapshot's `dp $0C+2t` holds LIVE positions; decoding from them
+  // starts every track mid-pass, which drops each track's init block (volume, pan, program, echo,
+  // ADSR, vibrato, master volume, and for Silent Beyond its opening TEMPO) and, where a track opens
+  // with a long counted rest, shifts its first note by the whole unspent count. On `218 The Silent
+  // Beyond` that is 7,680 ticks for tracks 4-7 -- the song's intro -- and the difference between the
+  // 251.5 s window the converter used to declare and the cartridge's own structure.
+  //
+  // WHERE THE TRUE STARTS ARE. The game copies each song's data to ARAM with the song's relocation
+  // header in front of it:
+  //
+  //     h+0x00  u16  the song's data base, as a 16-bit ROM address
+  //     h+0x02  u16 x8  track starts, as 16-bit ROM addresses
+  //     h+0x12  u16  the song's end, as a 16-bit ROM address
+  //     h+0x14       track 0's stream begins here
+  //
+  // so `start[i] = h + 0x14 + ((ptr[i] - ptr[0]) & 0xFFFF)` -- only DIFFERENCES are used, which is
+  // why the ROM itself is not needed. MEASURED on all 68 fixtures: a header is found and validated
+  // for 58 of them; the 10 that fail (stale or out-of-region pointers, or a live pointer that is
+  // EARLIER than its derived start, which no pass can produce) fall back to the live cursors and
+  // are reported. On `218 The Silent Beyond` the derived starts are
+  // `1C14 1D7B 1EB1 1FF3 2161 220D 22D1 2348` -- exactly the addresses VGMTrans' own FF5 importer
+  // names for this song's eight tracks.
+  std::array<std::uint16_t, kFf5TrackCount> trueTrackStarts{};
+  bool trueTrackStartsRecovered = false;
+  std::uint16_t songHeaderAddress = 0;   // where the relocation header was found in ARAM
+  std::uint16_t songDataStartAddress = 0;  // header + 0x14, i.e. track 0's true start
+  std::uint16_t songEndAddress = 0;      // the header's own end word, relocated
 
   std::vector<Ff5Track> tracks;
 
@@ -514,6 +556,18 @@ struct Ff5DecodeOptions {
   // True for an image this project synthesised from a cartridge (see `buildFf5SpcFromRom`), whose operands
   // still need relocating. False -- the default -- for a real snapshot, preserving VGMTrans' semantics.
   bool jumpBaseFromZeroPage = false;
+
+  // ---- RECOVER THE SONG'S TRUE TRACK STARTS FROM THE ARAM RELOCATION HEADER -------------------------
+  //
+  // A `.spc` snapshot's zero-page track pointers are LIVE CURSORS (the dump is taken mid-song), so
+  // walking from them starts every track part-way through a pass. The game also copies the song's own
+  // relocation header into ARAM -- `[base u16][8 track u16][end u16]`, followed by track 0's data --
+  // and that header names the song's real starts. `trueTrackStarts` in the result carries them.
+  //
+  // DEFAULT ON because it is the correct reading of a snapshot: the alternative plays a song from the
+  // middle of a phrase and drops every init command that precedes the cursor. A caller that wants the
+  // old mid-pass behaviour (a diff against an old decode, or a fixture that pins it) turns it off.
+  bool recoverTrueTrackStarts = true;
 };
 
 [[nodiscard]] base::Result<Ff5Song> decodeFf5SpcSong(

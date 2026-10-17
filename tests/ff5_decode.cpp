@@ -187,7 +187,18 @@ const Expected kSongs[] = {
      // `ff5_export_1to1` note in the converter) -- so this decode is strictly longer: track 0 goes from 17
      // commands to 85, and the tempo map gains the 120. NOTHING WAS REMOVED, which is the check to make on a
      // digest that grows.
-     0x7AAB049878684B8DULL,
+     // RE-PINNED AGAIN FOR THE TRUE TRACK STARTS (2026-10-17). Old value recorded:
+     // 0x7AAB049878684B8D -> 0x4C0BDD35BB6CE7FF.
+     //
+     // WHY IT MOVED, and it is the whole song rather than a coefficient: a `.spc` is dumped MID-SONG, so
+     // `dp $0C+2t` holds LIVE CURSORS, not the song's starts. Walking from them began every track
+     // mid-pass -- dropping each track's init block (volume, pan, program, echo, ADSR, vibrato and the
+     // OPENING TEMPO) and, for four tracks, 7,680 ticks of counted-rest intro. The walk now begins at the
+     // starts named by the song's own relocation header in ARAM, which for this song are $1C14 $1D7B
+     // $1EB1 $1FF3 $2161 $220D $22D1 $2348. THE TRACK-START CHECK ABOVE STILL PASSES UNCHANGED, because
+     // it pins `dp $0C`'s live values -- routing is unchanged; what the walk READ is not. The model's
+     // last tick now lands at 21,696 against the VGMTrans reference MIDI's 21,694.
+     0x4C0BDD35BB6CE7FFULL,
      true},
     {"101 Ahead on our Way.spc",
      {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},
@@ -204,12 +215,13 @@ const Expected kSongs[] = {
      // THIS PIN WAS ALREADY STALE AT HEAD: the decoder change landed in fdc9b5a on 2026-10-15 while the
      // pinned value still dated from the 2026-10-14 octave-origin re-pin, so `ctest` was red before this
      // round's driver-import work began. Recorded here so the next reader does not have to re-derive it.
-     // RE-PINNED AGAIN FOR THE REVISIT CAP CLOSING A COUNTED LOOP, old values recorded:
-     // 0x6E850EE5F54B25E9 -> 0xFBCF52BC146753D1 -> 0x369D3ABD1CB71AB3. Same recovery as
-     // `218 The Silent Beyond` above: a top-level counted `$F0` loop longer than the revisit cap is closed and
-     // the walk continues past it, so this song's tracks carry music the walk used to cut away. Recorded
-     // rather than waved through, and the growth is the expected direction.
-     0x369D3ABD1CB71AB3ULL,
+     // RE-PINNED AGAIN FOR THE TRUE TRACK STARTS (2026-10-17), old value recorded:
+     // 0x369D3ABD1CB71AB3 -> 0xC24CA26BCCFBD86A. Same recovery as
+     // `218 The Silent Beyond` above: the walk now begins at the song's REAL track starts instead of the
+     // snapshot's live mid-pass cursors, so each track's init block (program, envelope, echo, vibrato) and
+     // the material before the cursor are part of the decode. The track-start addresses are the LIVE
+     // values and are unchanged, so this is what the walk READ moving, not where it went.
+     0xC24CA26BCCFBD86AULL,
      true},
 };
 

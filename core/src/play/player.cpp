@@ -361,7 +361,20 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // The song's length, from the EXPANDED timeline - the extra passes are part of the music. Read off
   // the timeline the walk returned rather than re-scanned here: it is the same maximum over the same
   // events, and computing it twice is a second place for the two to disagree.
-  std::int32_t maxTick = timeline_.lastTick;
+  // THE SONG'S DECLARED LENGTH IS THE MUSIC'S OWN LENGTH, NOT THE PADDED TIMELINE'S.
+  //
+  // `timeline_.lastTick` is the maximum over the EXPANDED events, and for a song with an infinite track
+  // loop the expansion pads that track out to `musicLastTick` and then cuts the padding at the event
+  // boundary -- so a note that STARTS just before the cut can extend a little past it, and `lastTick` ends
+  // up a few dozen ticks longer than the music. That overhang is not music; it is the cut's own edge.
+  //
+  // MEASURED on `218 The Silent Beyond` after the FF5 true-start fix: the model's one pass ends at 21,696
+  // ticks, the reference MIDI at 21,694, and the padded `lastTick` was 21,790 -- 94 ticks of overhang that
+  // made the transport report 313.78 s against the reference's 312.40 s. The loop end already reads
+  // `musicLastTick` for exactly this reason (see below); the length has to agree with it.
+  //
+  // A sequence with no infinite loop has `musicLastTick == lastTick`, so nothing changes for it.
+  std::int32_t maxTick = timeline_.musicLastTick > 0 ? timeline_.musicLastTick : timeline_.lastTick;
 
   // --- the tempo map -----------------------------------------------------------------------
   //

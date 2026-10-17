@@ -220,7 +220,13 @@ int main() {
       const char* file;
       int events;
     };
-    const PanSong panSongs[] = {{"207 Beyond the Deep Blue Sea.spc", 6},
+    // 207's count is 4, NOT the 6 an earlier decode reported. Those two extra `$DB` events were
+    // sample-data garbage: a snapshot starts every track at its LIVE cursor, and on this song the
+    // mis-started walk ended up past `$5E67`, in the sample area, where it read two more `$DB`s as
+    // commands (the same walk also followed a `$FA` whose ABSOLUTE reading lands at `$5E55`). With the
+    // song's TRUE track starts the walk never leaves the sequence, and the four events are the four the
+    // song has. The pan-LFO rate/depth assertions below are unchanged and still run on all four.
+    const PanSong panSongs[] = {{"207 Beyond the Deep Blue Sea.spc", 4},
                                 {"134 The Evil Lord Exdeath.spc", 1},
                                 {"213 Intension of the Earth.spc", 1}};
     for (const PanSong& ps : panSongs) {
@@ -455,8 +461,12 @@ int main() {
         const char* file;
         int expectSlides;
       };
+      // 213's count grew from 280 to 308 with the true track starts: the walk now begins at each
+      // track's real start, so it reaches the slides inside the init/phrase material that the
+      // mid-pass cursor skipped. That is the direction the recovery predicts, and it is counted from
+      // the WALK (each execution of a `$D6` site), which is why it can exceed a byte census.
       const SlideSong songs[] = {{"216 The Decisive Battle.spc", 22},
-                                 {"213 Intension of the Earth.spc", 280}};
+                                 {"213 Intension of the Earth.spc", 308}};
       for (const SlideSong& s : songs) {
         bool ok3 = false;
         const auto bytes = readFile(std::string(dir) + "/" + s.file, &ok3);
@@ -735,9 +745,14 @@ int main() {
           // THE FOUR COUNTED LOOPS, at the ticks the raw bytes put them at. `$1C65 F0 07`, `$1C6D F0 07`,
           // `$1C75 F0 07` and `$1C7D F0 03` are track 0's own stream, and the walk used to stop at the FIRST
           // of them; see the revisit-cap note in `akao_snes_v3.cpp`.
-          check(shape.openTicks.count(3840) != 0 && shape.openTicks.count(3984) != 0 &&
-                    shape.openTicks.count(4128) != 0 && shape.openTicks.count(4272) != 0,
-                "218: track 0's four counted loops open at 3840/3984/4128/4272");
+          // RE-POSITIONED FOR THE TRUE TRACK STARTS. The four loops are the same source `$F0`s
+          // (`$1C65 F0 07`, `$1C6D F0 07`, `$1C75 F0 07`, `$1C7D F0 03`), but the model's ticks moved
+          // because the walk now begins at $1C14 and plays the song's opening rests, which the mid-pass
+          // cursor had already passed. Old positions 3840/3984/4128/4272; the source spacing was
+          // 144/144/144 and is now 192/192/192, the length of the rest each loop wraps.
+          check(shape.openTicks.count(7680) != 0 && shape.openTicks.count(7872) != 0 &&
+                    shape.openTicks.count(8064) != 0 && shape.openTicks.count(8256) != 0,
+                "218: track 0's four counted loops open at 7680/7872/8064/8256");
           // THE FLUTE'S `$F0 07` IS COUNTED, AND ITS FOR-EVER LOOP IS THE `$FA` FAR LATER. This is the
           // distinction the user's report was about ("the flute gets stuck in a loop"): the tiny 24-tick
           // `$F0 07` must repeat its seven passes and STOP, and the track's for-ever back-edge belongs to the
@@ -918,31 +933,124 @@ int main() {
           // Silent Beyond is exactly the song that exposes it: every one of its 44 `$D6` events is
           // `$D6 00 xx`, so the driver's glide is ONE tick, while the notes it precedes sound for tens of
           // ticks. The negative control at the end asserts the old mapping would fail this check.
+          // ---- A SLIDE HAS TWO FORMS IN THE OUTPUT, AND THIS IS WHERE IT IS COUNTED ---------------
+          //
+          // Since the user's slur request was implemented, a `$D6` FOLLOWED BY A TIE is no longer an
+          // FF7 pitch slide: the tie becomes a slurred NOTE whose key is the retuned pitch, and the
+          // interval lives in that key. A `$D6` followed by anything else remains an `0xA4` with the
+          // driver's own `operand1 + 1` length. So the invariant is
+          //
+          //     source slides == emitted 0xA4 events + notes inside a 0xCC..0xCD span
+          //
+          // and on THIS song every slide is followed by a tie, so the output is slur spans and no
+          // `0xA4` at all. Counting the two forms separately is what makes the check able to fail: a
+          // converter that dropped a slide entirely would lose one from the sum.
           std::vector<int> sourceOperands;
           for (const auto& t : song->tracks) {
             for (const auto& sl : t.pitchSlides) sourceOperands.push_back(sl.lengthOperand);
           }
           std::vector<int> emittedLengths;
+          int slurredNotes = 0;
+          int slurPairs = 0;
           for (const auto& t : seq->tracks) {
+            bool inside = false;
             for (const auto& ev : t.events) {
+              if (ev.opcode == 0xCC) {
+                inside = true;
+                ++slurPairs;
+                continue;
+              }
+              if (ev.opcode == 0xCD) {
+                inside = false;
+                continue;
+              }
               if (ev.opcode == 0xA4 && ev.operandBytes >= 2) emittedLengths.push_back(ev.raw[0]);
+              if (inside && ev.category == akseq::codec::akao::Category::Note) ++slurredNotes;
             }
           }
-          check(!sourceOperands.empty() && sourceOperands.size() == emittedLengths.size(),
-                "$D6: every source slide reaches the output (source " +
-                    std::to_string(sourceOperands.size()) + ", emitted " +
+          check(!sourceOperands.empty(),
+                "the source carries `$D6` slides (counted " + std::to_string(sourceOperands.size()) + ")");
+          // ONE NOTE INSIDE A SPAN IS THE ATTACK, NOT A RETUNE: the span opens before the note being
+          // bent (that is what makes the first retune possible), so the count of notes inside spans is
+          // slides + spans. Subtracting the spans is what turns the figure back into slides.
+          const int retunes = slurredNotes - slurPairs;
+          check(static_cast<std::size_t>(retunes) + emittedLengths.size() == sourceOperands.size(),
+                "$D6: every source slide reaches the output as a slur retune or an 0xA4 (source " +
+                    std::to_string(sourceOperands.size()) + ", retunes " + std::to_string(retunes) +
+                    ", 0xA4 " + std::to_string(emittedLengths.size()) + ")");
+          // THE EXCEPTION IS THE PORTAMENTO, AND IT IS MEASURED RATHER THAN EXCUSED. Silent Beyond's
+          // slides are all tie-followed, but FOUR of them are `$D6 18 05` -- a 25-tick glide of +5
+          // semitones on track 3, two of them on the ending loop. A one-tick glide IS an instant retune
+          // (so it becomes a slur), and a 25-tick glide is NOT: converting that to a retune deletes an
+          // audible slide. Those four therefore stay `0xA4` glides under their ties, and the count is
+          // pinned so a future change cannot quietly turn them back into instant retunes.
+          check(slurPairs == 36 && emittedLengths.size() == 4,
+                "Silent Beyond: 36 one-tick slides are slur spans and 4 long slides stay 0xA4 glides "
+                "(spans " + std::to_string(slurPairs) + ", 0xA4 " +
                     std::to_string(emittedLengths.size()) + ")");
-          bool allMatch = emittedLengths.size() == sourceOperands.size();
-          for (std::size_t i = 0; allMatch && i < sourceOperands.size(); ++i) {
-            const int want = std::clamp(sourceOperands[i] + 1, 1, 255);
-            if (emittedLengths[i] != want) allMatch = false;
+          bool portamentoKept = emittedLengths.size() == 4;
+          for (const int l : emittedLengths) portamentoKept = portamentoKept && l == 25;
+          check(portamentoKept,
+                "and every one of those four carries the driver's length (operand 0x18 + 1 = 25 ticks)");
+          // THE LENGTH RULE NOW APPLIES TO THE `0xA4` FORM, on a song that has one: song 216's sixteen
+          // tie-less slides are all `$D6 00 xx`, so each emitted length is exactly 1.
+          {
+            bool ok216 = false;
+            const auto bytes216 = readFile(std::string(dir) + "/216 The Decisive Battle.spc", &ok216);
+            if (ok216) {
+              const auto song216 = decodeFf5SpcSong(bytes216);
+              if (song216.ok()) {
+                const auto seq216 = convertFf5SongToFf7(*song216, {});
+                if (seq216.ok()) {
+                  std::size_t sourceCount = 0;
+                  for (const auto& t : song216->tracks) sourceCount += t.pitchSlides.size();
+                  std::vector<int> lengths216;
+                  int slurNotes216 = 0;
+                  int slurPairs216 = 0;
+                  for (const auto& t : seq216->tracks) {
+                    bool inside = false;
+                    for (const auto& ev : t.events) {
+                      if (ev.opcode == 0xCC) {
+                        inside = true;
+                        ++slurPairs216;
+                        continue;
+                      }
+                      if (ev.opcode == 0xCD) {
+                        inside = false;
+                        continue;
+                      }
+                      if (ev.opcode == 0xA4 && ev.operandBytes >= 2) lengths216.push_back(ev.raw[0]);
+                      if (inside && ev.category == akseq::codec::akao::Category::Note) ++slurNotes216;
+                    }
+                  }
+                  check(static_cast<std::size_t>(slurNotes216 - slurPairs216) + lengths216.size() ==
+                            sourceCount,
+                        "216: every source slide reaches the output (source " +
+                            std::to_string(sourceCount) + ", retunes " +
+                            std::to_string(slurNotes216 - slurPairs216) + ", 0xA4 " +
+                            std::to_string(lengths216.size()) + ")");
+                  // 216 has BOTH forms: 16 `$D6 00` (one tick) and 6 `$D6 60` (97 ticks), so its
+                  // emitted lengths are sixteen 1s and six 97s, each the driver's `operand1 + 1`.
+                  int ones = 0;
+                  int longOnes = 0;
+                  bool lengthIsTheDrivers = true;
+                  for (const int l : lengths216) {
+                    if (l == 1) ++ones;
+                    else if (l == 97) ++longOnes;
+                    else lengthIsTheDrivers = false;
+                  }
+                  check(lengthIsTheDrivers && ones == 16 && longOnes == 6,
+                        "$D6: an emitted 0xA4 carries the driver's `operand1 + 1` length (216: " +
+                            std::to_string(ones) + " one-tick and " + std::to_string(longOnes) +
+                            " long glides, out of " + std::to_string(lengths216.size()) + " event(s))");
+                  check(slurNotes216 == slurPairs216,
+                        "216's slides are NOT tie-followed, so they are all glides and no slur spans "
+                        "(notes in spans " + std::to_string(slurNotes216) + ", spans " +
+                            std::to_string(slurPairs216) + ")");
+                }
+              }
+            }
           }
-          check(allMatch, "$D6: FF7's length is the driver's `operand1 + 1` for every event");
-          // The strongest form on this song: all 44 operands are 0, so every emitted length is 1, and a
-          // mapping that used the note's duration could not produce that.
-          check(!emittedLengths.empty() &&
-                    *std::max_element(emittedLengths.begin(), emittedLengths.end()) == 1,
-                "Silent Beyond's `$D6 00 xx` glides are one tick each, as the driver's counter says");
           // The negative control: the sounding duration of the notes these slides precede is far longer, so
           // the mapping this replaced cannot satisfy the assertion above.
           int longestSounding = 0;
@@ -1107,24 +1215,44 @@ int main() {
         }
 
         // THE OLD OPTIONS, and this is the half that makes the check able to fail: the shipped path built
-        // these, so it must produce NO tick-0 cue and NO depth at all -- the dry reverb the user heard.
+        // these, so it must produce NO DERIVED cue -- the dry reverb the user heard.
+        //
+        // WHAT CHANGED, AND WHY THE CHECK HAD TO. It used to assert there were no `0xC2` and no `0xEA` AT
+        // ALL under the default options. That was only true while the snapshots' mid-pass start hid each
+        // track's init block: with the song's TRUE track starts the walk reaches the song's OWN `$E2`
+        // (EchoOn) and `$F5` (EchoVolume), so the default conversion now emits a `0xC2` per track that
+        // says so, plus the depth its own `$F5` carries. That is the SOURCE talking, not the derivation,
+        // and asserting zero would have to delete real commands to pass.
+        //
+        // The derivation's own signature is what is asserted instead, and it is still falsifiable: with
+        // the derived state there is exactly ONE more `0xC2` than the source-only conversion (the
+        // song-level cue the prologue writes), and the song's own EVOL depth 2015 appears only with it.
         Ff5ConvertOptions defaults{};
         auto dry = convertFf5SongToFf7(*song, defaults);
         if (dry.ok()) {
-          std::size_t dryAtZero = 0;
-          std::size_t dryDepths = 0;
-          for (const auto& track : dry->tracks) {
+          std::size_t routedCues = 0;
+          std::size_t dryCues = 0;
+          bool dryHasDerivedDepth = false;
+          for (const auto& track : routed->tracks) {
             for (const auto& ev : track.events) {
-              if (ev.opcode == 0xC2 && ev.tick == 0) ++dryAtZero;
-              if (ev.opcode == 0xEA) ++dryDepths;
+              if (ev.opcode == 0xC2) ++routedCues;
             }
           }
-          check(dryAtZero == 0,
-                "with no derived echo state there is no song-level reverb cue, which is what the shipped "
-                "path used to produce (counted " + std::to_string(dryAtZero) + ")");
-          check(dryDepths == 0,
-                "and no reverb depth either, so the wet path was silent (counted " +
-                    std::to_string(dryDepths) + ")");
+          for (const auto& track : dry->tracks) {
+            for (const auto& ev : track.events) {
+              if (ev.opcode == 0xC2) ++dryCues;
+              if (ev.opcode == 0xEA && ev.operandBytes >= 2 &&
+                  (static_cast<int>(ev.raw[0]) | (static_cast<int>(ev.raw[1]) << 8)) == 2015) {
+                dryHasDerivedDepth = true;
+              }
+            }
+          }
+          check(routedCues == dryCues + 1,
+                "the derived echo state adds exactly one song-level 0xC2 beyond the song's own $E2 "
+                "(routed " + std::to_string(routedCues) + ", source-only " + std::to_string(dryCues) + ")");
+          check(!dryHasDerivedDepth,
+                "and with no derived echo state the EVOL 25 -> 2015 depth is absent, so the wet path is "
+                "silent -- what the user heard");
         }
       }
     } else {
@@ -1258,22 +1386,24 @@ int main() {
     }
   }
 
-  // A SONG THAT SELECTS NO PROGRAM AT ALL, which is a real shape rather than a curiosity: 119 "The
-  // Fierce Battle" and 218 "The Silent Beyond" carry no `$EA` (measured), so they emit NO ProgramChange
-  // and a bank is only ever addressed through the driver's own default. The mapping modal's rows come
-  // from these operands, so for such a song there is nothing to map -- and this asserts the conversion
-  // still produces a playable sequence rather than an empty one.
+  // A SONG THAT SELECTS NO PROGRAM AT ALL still converts to a playable sequence.
+  //
+  // THE PREMISE CHANGED with the true track starts, and it is worth recording because the old text
+  // named 119 and 218: EVERY track's init block contains a `$EA`, so a song decoded from its real
+  // starts always selects programs -- 119 now issues 8 and 218's tracks do too. The only fixtures that
+  // still carry no `$EA` are the ten whose ARAM relocation header could not be validated and which
+  // therefore keep the snapshot's mid-pass cursors: 112, 121 and 132. 121 is used here.
   std::printf("\n=== a song with no $EA still converts \n");
   {
     bool fixtureOk = false;
     const std::vector<std::uint8_t> bytes =
-        readFile(dir + "/119 The Fierce Battle.spc", &fixtureOk);
+        readFile(dir + "/121 Royal Palace.spc", &fixtureOk);
     if (!fixtureOk) {
-      std::printf("  (skipping: 119 The Fierce Battle.spc is not present)\n");
+      std::printf("  (skipping: 121 Royal Palace.spc is not present)\n");
     } else {
       const auto song = decodeFf5SpcSong(bytes);
       if (!song.ok()) {
-        check(false, std::string("119 decodes: ") + song.error.detail);
+        check(false, std::string("121 decodes: ") + song.error.detail);
       } else {
         int ea = 0;
         for (const auto& t : song->tracks) {
@@ -1281,7 +1411,7 @@ int main() {
             if (ev.opcode == 0xEA && ev.operandBytes >= 1) ++ea;
           }
         }
-        check(ea == 0, "119 selects no program (counted " + std::to_string(ea) + ")");
+        check(ea == 0, "121 selects no program (counted " + std::to_string(ea) + ")");
         const auto conv = convertFf5SongToFf7(*song, {});
         check(conv.ok(), conv.ok() ? "it still converts to a playable sequence"
                                    : "it converts: " + conv.error.detail);
