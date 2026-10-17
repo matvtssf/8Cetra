@@ -238,6 +238,19 @@ struct Ff3EnvelopeLevels {
 [[nodiscard]] Ff3EnvelopeLevels ff3EnvelopeLevels(const Ff3AsrEnvelope& envelope,
                                                   std::size_t maxFrames = 1024);
 
+// THE TRAJECTORY THE DRIVER PLAYS FOR ONE NOTE OF `noteFrames` FRAMES, INCLUDING THE FORCED RELEASE.
+//
+// `ff3EnvelopeLevels` above plays the attack and then the sustain phase until the level reaches 0 - the
+// whole story only for a note long enough for the envelope to die inside it. docs/38 §4.2: the driver sets
+// the SUSTAIN time to 3/4 of the note's total length and then FORCES the release phase, so a note that has
+// not decayed by then is faded out by its own release table (the entry's third pointer). A trajectory that
+// stops at the note's end without that release CUTS the note where the hardware fades it - the user's
+// Crystal Cave "missing a crescendo fade ... fade out", and the same defect on every FF3 note whose
+// envelope outlives the note.
+[[nodiscard]] Ff3EnvelopeLevels ff3EnvelopeLevelsForNote(const Ff3AsrEnvelope& envelope,
+                                                       std::size_t noteFrames,
+                                                       std::size_t maxFrames = 1024);
+
 // Decode the whole volume-envelope directory. `window` is bank $36's $8000-$9FFF image, which is where the
 // driver keeps it - NOT the music bank the streams come from. The count comes from the DRIVER's own table
 // ($9A7C through $9ACC, 33 entries), not from a guess: docs/38 said 41 and the ROM says 33.

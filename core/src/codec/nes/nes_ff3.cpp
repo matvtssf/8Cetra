@@ -666,7 +666,17 @@ std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, st
                                               double stepTicks, std::int32_t releaseTick) {
   std::vector<Ff3EnvelopeStep> steps;
   if (!(stepTicks > 0.0)) return steps;
-  (void)releaseTick;  // the trajectory already ends where the driver's own level reaches 0
+  // `releaseTick` IS WHERE THE FORCED RELEASE BEGINS - the driver's auto-release, docs/38 §4.2: the
+  // sustain time is 3/4 of the note's total length, and when it expires the note is forced from sustain to
+  // release. It used to be DISCARDED here, which is why every FF3 note whose envelope outlived its own
+  // length was CUT where the hardware fades it by the release table - the user's Crystal Cave "missing a
+  // crescendo fade ... fade out".
+  std::size_t noteFrames = 0;
+  if (releaseTick > startTick) {
+    // The release begins at 3/4 of the note, so the note is 4/3 of the span already elapsed at that point.
+    const double sustainFrames = static_cast<double>(releaseTick - startTick) / stepTicks;
+    noteFrames = static_cast<std::size_t>(std::llround(sustainFrames * 4.0 / 3.0));
+  }
 
   // THE STEPS ARE THE TRAJECTORY THE DRIVER PLAYS, one level per envelope call.
   //
@@ -690,7 +700,8 @@ std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, st
   //
   // Monotone by construction: every step advances by at least the smallest writable delta, so no two
   // steps share a tick and the layout never has to invent time between them.
-  const Ff3EnvelopeLevels levels = ff3EnvelopeLevels(envelope, envelope.attack.size() + 600);
+  const Ff3EnvelopeLevels levels =
+      ff3EnvelopeLevelsForNote(envelope, noteFrames, envelope.attack.size() + 900);
   steps.reserve(levels.levels.size());
   std::int32_t at = startTick;
   for (std::size_t i = 0; i < levels.levels.size(); ++i) {
@@ -735,6 +746,110 @@ std::int32_t ff3EnvelopeTicks(const Ff3AsrEnvelope& envelope, double stepTicks) 
   const Ff3EnvelopeLevels levels = ff3EnvelopeLevels(envelope);
   if (levels.levels.empty()) return 0;
   return static_cast<std::int32_t>(std::lround(static_cast<double>(levels.levels.size()) * stepTicks));
+}
+
+namespace {
+
+// One frame of a sustain/release phase: advance the persistent level by the phase's fade rate, then add
+// the modification table's offset to THIS frame's copy only (the driver reloads the copy every frame and
+// never writes the offset back - docs/38 §4.2, `36/8670-86B2`). Returns the level for the frame.
+struct PhaseRunner {
+  const Ff3EnvelopePhase* phase = nullptr;
+  std::int32_t levelHundredths = 0;
+  std::size_t stepIndex = 0;
+  int framesLeft = 0;
+
+  void begin(const Ff3EnvelopePhase& which, std::int32_t startLevelHundredths) {
+    phase = &which;
+    levelHundredths = startLevelHundredths;
+    stepIndex = 0;
+    framesLeft = which.steps.empty() ? 0 : which.steps.front().frames;
+  }
+
+  int frame() {
+    if (phase == nullptr) return 0;
+    levelHundredths -= static_cast<std::int32_t>(phase->fadeRate);
+    if (levelHundredths < 0) levelHundredths = 0;
+    std::int32_t level = levelHundredths / 100;
+    if (!phase->steps.empty()) {
+      if (framesLeft == 0) {
+        if (phase->loops && phase->loopTo < phase->steps.size()) {
+          stepIndex = phase->loopTo;
+        } else {
+          ++stepIndex;
+          if (stepIndex >= phase->steps.size()) {
+            stepIndex = phase->loops ? 0 : phase->steps.size() - 1;
+          }
+        }
+        framesLeft = phase->steps[stepIndex].frames;
+      }
+      if (framesLeft > 0) {
+        level += phase->steps[stepIndex].offset;
+        --framesLeft;
+      }
+    }
+    if (level < 0) level = 0;
+    if (level > 15) level = 15;
+    return level;
+  }
+
+  [[nodiscard]] std::int32_t hundredths() const { return levelHundredths; }
+};
+
+}  // namespace
+
+Ff3EnvelopeLevels ff3EnvelopeLevelsForNote(const Ff3AsrEnvelope& envelope, std::size_t noteFrames,
+                                          std::size_t maxFrames) {
+  Ff3EnvelopeLevels out;
+  if (envelope.attack.empty() || maxFrames == 0) return out;
+  out.levels.reserve(std::min<std::size_t>(maxFrames, 512));
+
+  // THE ATTACK RUN: one level per frame, straight from the table.
+  for (const std::uint8_t level : envelope.attack) {
+    if (out.levels.size() >= maxFrames) return out;
+    out.levels.push_back(static_cast<std::uint8_t>(level & 0x0F));
+  }
+  if (out.levels.back() == 0) {
+    out.ended = true;
+    return out;
+  }
+
+  // THE SUSTAIN PHASE RUNS FOR 3/4 OF THE NOTE, THEN THE RELEASE IS FORCED.
+  //
+  // docs/38 §4.2: "at note start the driver sums the note's length plus ties and sets the sustain time to
+  // 3/4 of that total; when it expires the note is forced from sustain to release". UNTIL NOW THE RELEASE
+  // WAS NEVER PLAYED - `ff3EnvelopeSteps` took a `releaseTick` and discarded it, so a note that had not
+  // decayed to silence by its own end was simply CUT. That is the user's Crystal Cave report ("missing a
+  // crescendo fade ... fade out") and the reason a note on an FF3 envelope ends abruptly where the NSF
+  // fades it: the third table pointer exists precisely for this and was never read.
+  const std::size_t sustainFrames =
+      noteFrames == 0 ? 0 : std::max<std::size_t>(1, (noteFrames * 3 + 3) / 4);
+  PhaseRunner phase;
+  phase.begin(envelope.decayPhase.present ? envelope.decayPhase : envelope.releasePhase,
+              static_cast<std::int32_t>(out.levels.back()) * 100);
+  while (out.levels.size() < std::min(sustainFrames, maxFrames)) {
+    const int level = phase.frame();
+    out.levels.push_back(static_cast<std::uint8_t>(level));
+    if (level == 0 && phase.hundredths() == 0) {
+      out.ended = true;
+      return out;
+    }
+  }
+  if (out.levels.size() >= maxFrames) return out;
+  if (envelope.releasePhase.present) {
+    // THE RELEASE CONTINUES FROM THE LEVEL THE SUSTAIN LEFT BEHIND - the driver's own state, not the
+    // attack's peak.
+    phase.begin(envelope.releasePhase, phase.hundredths());
+    while (out.levels.size() < maxFrames) {
+      const int level = phase.frame();
+      out.levels.push_back(static_cast<std::uint8_t>(level));
+      if (level == 0 && phase.hundredths() == 0) {
+        out.ended = true;
+        return out;
+      }
+    }
+  }
+  return out;
 }
 
 Ff3EnvelopeLevels ff3EnvelopeLevels(const Ff3AsrEnvelope& envelope, std::size_t maxFrames) {

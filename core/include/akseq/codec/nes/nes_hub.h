@@ -84,6 +84,10 @@ struct NesImportTally {
   // the triangle is silenced). These are the rests that landed as tie events instead, counted separately
   // so a report can say how much of a song would otherwise have been cut off.
   int squareRestsAsTies = 0;
+  // FF3's `$E1-$EE` channel-volume writes that were FOLDED into the envelope's own level rather than
+  // emitted as an absolute one (docs/38 §4: the write is a multiplier on the envelope, not a level -
+  // see `channelVolumeNow` in nes_hub.cpp). A write on a channel with no envelope still lands as a level.
+  int channelVolumeFoldings = 0;
   int tiesFolded = 0;          // a tie EXTENDS its note (docs/37 §2.2), so the span carries it
   int tempoChanges = 0;
   int octaveChanges = 0;

@@ -783,7 +783,13 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // with the length of the shift reaches the intended level at the intended tick - without an
         // event in the unrepresentable window at all. Same curve, encodable position.
         const std::int32_t noteStart = tick;
-        const bool nearNoteStart = !needNoteAttack && at > noteStart && at - noteStart < 3 &&
+        // DISTANCES 1, 2 AND 3, not just 1 and 2. The delta table has no 3-tick entry either - a note byte's
+        // span must be 4 or more before 3 becomes writable - so a level change three ticks after a note's
+        // start was the one written in place and then pushed to +4 by the re-grid, holding the old level for
+        // an extra tick. docs/67 §12.4 #6 measured it as 40.5 % of the round trip's remaining error and
+        // proposed exactly this widening; FF3 Battle 1 track 1 then read peak 10 units at tick 147, in the
+        // window where its 2-tick decay steps begin.
+        const bool nearNoteStart = !needNoteAttack && at > noteStart && at - noteStart < 4 &&
                                    lastExpressionTick == noteStart;
         const std::int32_t fadeAt = nearNoteStart ? noteStart : at;
         const int fadeLength = nearNoteStart ? static_cast<int>(at - noteStart) : fadeTicks;

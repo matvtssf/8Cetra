@@ -1344,6 +1344,21 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
   // is a tempo-dependent number of ticks: `ff3EnvelopeStepTicks` (nes_ff3.h) derives it. FF3's `$E0` IS
   // the BPM, and the decoder's default is the frame law's own reference tempo.
   double streamTempo = source.tempo > 0 ? static_cast<double>(source.tempo) : 150.0;
+  // THE CHANNEL VOLUME IN FORCE AT EACH NOTE, which is NOT the value the track ends with.
+  //
+  // `$E1-$EE` is a MULTIPLIER on the envelope's level, not a level of its own: the driver's own mixing
+  // table is `floor(channelVolume * level / 15)` (docs/38 §4, verified 256/256 in docs/67 §4). So every
+  // note's curve has to be scaled by the channel volume that is current WHEN THE NOTE STARTS, and a
+  // `$E1-$EE` write between two notes must change that multiplier rather than push an absolute level.
+  //
+  // THE DEFECT THIS FIXES is the user's Lute of Noah report - "playing for a single frame louder than the
+  // rest but then super quiet for the rest of each note". That song writes `$E4` (channel volume 4) at the
+  // start and its envelope then runs at 18..25 of 127; the landing ALSO emitted the `$E4` as an absolute
+  // `A8 59`, and because same-tick order puts a control before the note, the note keyed on at 59 and every
+  // expression fade after it ramped down from there. Loud for one frame, quiet for the rest, exactly as
+  // reported. When an envelope IS selected the write therefore emits NOTHING (the scaling carries it); a
+  // channel with no envelope has nothing else to drive it, so its write still lands as an absolute level.
+  int channelVolumeNow = 15;
   NesImportTally& tally = out.tally;
   const bool noiseChannel = source.channel == Ff3Channel::Noise;
   const bool kickChannel = source.channel == Ff3Channel::Kick;
@@ -1458,8 +1473,7 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
         // landed inside a note and every operand stayed at full scale.
         const double stepTicks = ff3EnvelopeStepTicks(streamTempo);
         const bool traceEnvelope = akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG");
-        int traced = 0;
-        // ONE WRITE PER MASTER TICK, SAMPLING THE ENVELOPE AT THAT TICK.
+        int traced = 0;        // ONE WRITE PER MASTER TICK, SAMPLING THE ENVELOPE AT THAT TICK.
         //
         // The driver calls its envelope routine once per VIDEO FRAME (60 Hz) and a master tick is
         // `bpm/150` frames, so the two rates only coincide at 150 BPM. BELOW 75 BPM a tick is SHORTER
@@ -1473,31 +1487,82 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
         // tick - which is exactly what the FF1 landing now does, for exactly this reason. Measured on
         // FF3 `Lute of Noah` (song 4), the song the user reported: peak level error 93 of 127 on track 2
         // and RMS 6.85 before this change; see tests/nes_volume.cpp.
-        const std::vector<Ff3EnvelopeStep> steps = ff3EnvelopeSteps(curve, tick, stepTicks, 0);
+        // THE FORCED RELEASE, AT 3/4 OF THE NOTE (docs/38 §4.2: "at note start the driver sums the note's
+        // length plus ties and sets the sustain time to 3/4 of that total; when it expires the note is
+        // forced from sustain to release"). Passing 0 here meant the release phase was never played and the
+        // note was simply CUT at its end wherever the sustain had left the level - the user's "missing a
+        // crescendo fade ... fade out" on Crystal Cave, and the reason FF3 notes end abruptly when the NSF
+        // fades them.
+        const std::int32_t releaseTick = tick + (span * 3) / 4;
+        const std::vector<Ff3EnvelopeStep> steps =
+            ff3EnvelopeSteps(curve, tick, stepTicks, releaseTick);
         std::size_t nextStep = 0;
         int heldLevel = static_cast<int>(steps.empty() ? 0 : (steps.front().level & 0x0F));
         std::int32_t lastTickWritten = -1;
+        // THE CURVE IS WRITTEN AS ITS VERTICES, NOT AS EVERY FRAME.
+        //
+        // The driver steps the level once per frame, but the target's `0xA9 ExpressionFade` is a LINEAR RAMP
+        // of any length: a straight run of frames is ONE fade, exactly. Emitting every frame instead asks
+        // for a write every 1-2 ticks, and the delta stream cannot place a control 1 or 2 ticks after a
+        // note's start - so the layout moves them and the ramp LAGS (measured on FF3 Battle 1 after the
+        // release phase made the curves denser: peak level error 10 units at tick 147).
+        //
+        // A vertex is kept wherever the SLOPE CHANGES: the attack's peak, a tremolo's every turn, a point
+        // where the release takes over, and the note's last tick. Between two vertices the codec writes one
+        // fade, which the driver plays as the same straight line - so a crescendo or a fade-out becomes
+        // exactly what the user asked for ("we should be using the expression fade ins and outs for these")
+        // and a tremolo keeps every turn it needs.
+        struct Sample {
+          std::int32_t tick = 0;
+          int level = 0;
+        };
+        std::vector<Sample> samples;
+        samples.reserve(static_cast<std::size_t>(span) + 1);
         for (std::int32_t offset = 0; offset < span; ++offset) {
           const std::int32_t at = tick + offset;
           while (nextStep < steps.size() && steps[nextStep].tick <= at) {
             heldLevel = static_cast<int>(steps[nextStep].level & 0x0F);
             ++nextStep;
           }
+          if (at == lastTickWritten) continue;  // the loop can only produce one sample per tick
+          lastTickWritten = at;
+          samples.push_back(Sample{at, heldLevel});
+        }
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+          const bool firstSample = i == 0;
+          const bool lastSample = i + 1 == samples.size();
+          int slopeIn = 0;
+          int slopeOut = 0;
+          if (i > 0) slopeIn = samples[i].level - samples[i - 1].level;
+          if (i + 1 < samples.size()) slopeOut = samples[i + 1].level - samples[i].level;
+          // A vertex at a slope change; the endpoints always count. A run of EQUAL levels is a hold, and its
+          // two ends are all it needs - which is why a long sustained note costs no writes at all.
+          const bool vertex = firstSample || lastSample || slopeIn != slopeOut;
+          if (!vertex) continue;
+          // NOTHING IN THE NOTE'S OWN FIRST TWO TICKS. AKAO's note byte must hold a delta-table entry and the
+          // smallest is 3, so a control 1 or 2 ticks after a note's start cannot be written in place: the
+          // re-grid pushes it to +3 and the level then holds for an extra tick (measured on FF3 song 4 track
+          // 2: peak 4 units at tick 123, and 10 on Battle 1 before the release phase widened the curves).
+          // Skipping them here is the same approximation at the MODEL level, where the export can reproduce
+          // it exactly: the attack stays on the note's tick and the next write is a fade long enough to
+          // reach the level that belongs further in.
+          if (!firstSample && samples[i].tick - tick < 3 && samples[i].tick > tick) continue;
           // THE LEVEL HAS TO REACH 127 AT FULL SCALE: `level/channelVolume` are both 0..15, and the old
           // `(level * channelVolume * 8) / 15` topped out at `channelVolume * 8` = 120 of 127 even at
           // volume 15 - a permanent 0.5 dB shortfall on every FF3 note, which is part of the user's
           // "the volumes still aren't 100%". `127 / (15 * 15)` keeps the same ratio and lands on 127.
-          const int scaled = (heldLevel * source.channelVolume * 127) / (15 * 15);
+          // The channel volume is the one IN FORCE at this note (`channelVolumeNow`), not the value the
+          // track ends with.
+          const int scaled = (samples[i].level * channelVolumeNow * 127) / (15 * 15);
           if (traceEnvelope && traced < 12) {
-            std::printf("env-trace ch=%d env=%d note tick=%d span=%d chanVol=%d step=%d level=%d scaled=%d\n",
+            std::printf("env-trace ch=%d env=%d note tick=%d span=%d chanVol=%d at=%d level=%d scaled=%d\n",
                         static_cast<int>(source.channel), volumeEnvelope, tick, span,
-                        source.channelVolume, traced, heldLevel, scaled);
+                        channelVolumeNow, static_cast<int>(samples[i].tick), samples[i].level, scaled);
             ++traced;
           }
-          if (at == lastTickWritten) continue;  // the loop can only produce one sample per tick
-          lastTickWritten = at;
           Event volume = landedEvent(Category::Control, "Volume", 0,
-                                     static_cast<std::uint8_t>(std::clamp(scaled, 0, 127)), at, 0);
+                                     static_cast<std::uint8_t>(std::clamp(scaled, 0, 127)),
+                                     samples[i].tick, 0);
           volume.operand = std::clamp(scaled, 0, 127);
           track.events.push_back(volume);
         }
@@ -1558,12 +1623,20 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
     if (opcode < 0xEF) {
       // CHANNEL 3 IS GATED, as in FF2: consume the volume opcode and emit nothing for the triangle.
       if (source.channel == Ff3Channel::Triangle) continue;
-      // `$E1-$EE`: channel volume 2..15 (there is no "1", docs/38 §2.3).
-      Event event = landedEvent(Category::Control, "Volume", opcode,
-                                static_cast<std::uint8_t>(opcode - 0xE0 + 1), tick, 0);
-      track.events.push_back(event);
-      landedIndexByOffset[entry.offset] = landedIndex;
-      ++tally.volumeChanges;
+      // `$E1-$EE`: channel volume 2..15 (there is no "1", docs/38 §2.3). See `channelVolumeNow` above:
+      // this is the ENVELOPE's multiplier, so it emits a level of its own only when no envelope is
+      // selected - otherwise it would fight every envelope write with an absolute value.
+      channelVolumeNow = static_cast<int>(opcode) - 0xE0 + 1;
+      if (volumeEnvelope < 0) {
+        Event event = landedEvent(Category::Control, "Volume", opcode,
+                                  static_cast<std::uint8_t>(channelVolumeNow), tick, 0);
+        track.events.push_back(event);
+        landedIndexByOffset[entry.offset] = landedIndex;
+        ++tally.volumeChanges;
+      } else {
+        landedIndexByOffset[entry.offset] = landedIndex;
+        ++tally.channelVolumeFoldings;
+      }
       continue;
     }
 
