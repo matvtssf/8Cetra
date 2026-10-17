@@ -80,7 +80,8 @@ later.
 | [11-open-work.md](11-open-work.md) | Open work — requested, in progress, and known incomplete. The largest file here; the running record |
 | [12-instrument-sample-model.md](12-instrument-sample-model.md) | The instrument / sample model |
 | [14-mml-view.md](14-mml-view.md) | The MML view of the sequence model, and where BRR890's compiler disagreed with our decoder |
-| [15-qt-port-inventory.md](15-qt-port-inventory.md) | Every visual function in the retired `app/main.cpp`, as the port's control |
+| [15-qt-port-inventory.md](15-qt-port-inventory.md) | Every visual function in the retired `legacy/win32-shell/main.cpp`, as the port's control |
+| [legacy/README.md](../legacy/README.md) | Retired code kept for reference (the Win32 shell). Not built by default and NOT product code; do not audit it as if it were |
 | [17-qt-migration-plan.md](17-qt-migration-plan.md) | The Qt migration plan and the running log of what each round found |
 | [18-qt-defect-ledger.md](18-qt-defect-ledger.md) | The 21 inventory defects: what the port did with each |
 | [19-ui-spec.md](19-ui-spec.md) | The UI spec, in the user's own words. Authoritative over any pane that disagrees |

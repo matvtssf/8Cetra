@@ -199,19 +199,20 @@ add_subdirectory(tools)
 
 # THE WINDOWS SHELL IS RETIRED (docs/17-qt-migration-plan.md phase Q7).
 #
-# `app/` is the raw Win32/GDI shell this migration replaces. It is NO LONGER BUILT BY DEFAULT: the Qt 6
-# shell below is the application now. The source is kept so the port stays auditable and so a specific
-# phase can be compared against what it replaced, but it is opt-in:
+# The raw Win32/GDI shell now lives in legacy/win32-shell/ (audit UI-26). It is NO LONGER BUILT BY DEFAULT:
+# the Qt 6 shell below is the application now. The source is kept so the port stays auditable and so a
+# specific phase can be compared against what it replaced, but it is opt-in:
 #
 #     cmake -DAKSEQ_BUILD_WIN32_SHELL=ON
 #
-# Why opt-in rather than deleted: `app/main.cpp` is the reference for every behaviour ported in Q1-Q6, and
-# deleting it would remove the only way to answer "did the port change what this did?". It is also
-# ~10,000 lines that nothing in the objective asks to be destroyed.
-option(AKSEQ_BUILD_WIN32_SHELL "Also build the retired Win32/GDI shell in app/" OFF)
+# Why opt-in rather than deleted: legacy/win32-shell/main.cpp is the reference for every behaviour ported
+# in Q1-Q6, and deleting it would remove the only way to answer "did the port change what this did?". It is
+# also ~10,000 lines that nothing in the objective asks to be destroyed. Keeping it outside app/ makes the
+# product directory contain only the portable core, the audio backend and the Qt shell.
+option(AKSEQ_BUILD_WIN32_SHELL "Also build the retired Win32/GDI shell in legacy/win32-shell/" OFF)
 if(AKSEQ_BUILD_WIN32_SHELL AND WIN32 AND NOT AKSEQ_NO_CHIP)
   message(STATUS "akseq: building the RETIRED Win32 shell as well (AKSEQ_BUILD_WIN32_SHELL=ON)")
-  add_subdirectory(app)
+  add_subdirectory(legacy/win32-shell)
 endif()
 
 # THE AUDIO BACKEND, owned by the project rather than by a shell.
