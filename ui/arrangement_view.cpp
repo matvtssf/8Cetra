@@ -189,8 +189,10 @@ void ArrangementView::setMuteSolo(std::uint64_t mutedMask, std::uint64_t soloMas
 void ArrangementView::setPlayheadTick(std::int32_t tick) {
   if (playheadTick_ == tick) return;
   playheadTick_ = tick;
-  // One line, so this is a repaint and not a cache rebuild; the pane has no static layer to invalidate.
-  viewport()->update();
+  // NO REPAINT. The old comment said "one line, so this is a repaint" — but this pane has drawn no
+  // position line since PlayheadOverlay took the bar over: nothing in paintEvent reads the tick, so
+  // the per-tick update repainted every row, pan pot and badge at 60 Hz for a value this surface
+  // never shows. The bar itself lives in the overlay, which repaints only the strips it moved.
 }
 
 void ArrangementView::resizeEvent(QResizeEvent* event) {
@@ -1335,14 +1337,15 @@ void ArrangementView::wheelEvent(QWheelEvent* event) {
     QAbstractScrollArea::wheelEvent(event);
     return;
   }
-  const int steps = event->angleDelta().y();
-  if (steps == 0) {
+  const double delta = event->angleDelta().y();
+  if (delta == 0) {
     QAbstractScrollArea::wheelEvent(event);
     return;
   }
+  // SIZED BY THE DELTA, not one step per event — see `zoomFactorForWheelDelta`. A notched wheel keeps
+  // its 1.15-per-notch feel; a trackpad pinch becomes proportional instead of jackhammer steps.
   auto* mutableScale = const_cast<TimelineScale*>(scale_);
-  mutableScale->zoomAbout(steps > 0 ? 1.15 : 1.0 / 1.15,
-                          static_cast<int>(event->position().x()));
+  mutableScale->zoomAbout(zoomFactorForWheelDelta(delta), event->position().x());
   emit scaleChanged();
   event->accept();
 }

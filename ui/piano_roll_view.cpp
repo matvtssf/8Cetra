@@ -122,8 +122,11 @@ void PianoRollView::setSequence(const akseq::codec::akao::Sequence* seq, const Q
 void PianoRollView::setPlayheadTick(std::int32_t tick) {
   if (playheadTick_ == tick) return;
   playheadTick_ = tick;
-  // Only the playhead moved, so the static cache stays valid and this is one blit plus one line.
-  viewport()->update();
+  // NO REPAINT HERE, and that is not an optimization sneaking a behaviour change in: nothing this pane
+  // paints reads `playheadTick_` — the one bar the user sees is `PlayheadOverlay`'s, which schedules
+  // its own narrow strips. The old full `viewport()->update()` per tick made every playing frame
+  // re-blit the whole static cache and re-run the live layer for a value this surface never draws.
+  // The stored tick stays for the self-tests and the scrub path.
 }
 
 void PianoRollView::setSelectedEvent(int track, std::size_t eventIndex) {
@@ -205,20 +208,25 @@ void PianoRollView::zoomBy(double factor) {
 void PianoRollView::wheelEvent(QWheelEvent* event) {
   // Ctrl (or Cmd) + wheel zooms about the pointer
   if (event->modifiers() & Qt::ControlModifier) {
-    const int steps = event->angleDelta().y();
-    if (steps == 0) return;
+    const double delta = event->angleDelta().y();
+    if (delta == 0) return;
+    // CONTINUOUS, NOT ONE-STEP-PER-EVENT. A notched wheel sends one event per 120 units, so a 15%
+    // step per notch lands exactly where the old stepped code did; but high-resolution wheels and
+    // trackpads send many small deltas, and treating each as a full 1.15 step turned a gentle pinch
+    // into a jackhammer. Sizing the factor BY the delta makes every device proportional — and a zoom
+    // whose amount matches the gesture is what makes zooming feel smooth rather than merely fast.
+    const double factor = zoomFactorForWheelDelta(delta);
     if (scale_ != nullptr) {
       auto* mutableScale = const_cast<TimelineScale*>(scale_);
-      mutableScale->zoomAbout(steps > 0 ? 1.15 : 1.0 / 1.15,
-                              static_cast<int>(event->position().x()));
+      mutableScale->zoomAbout(factor, event->position().x());
       emit scaleChanged();
       event->accept();
       return;
     }
     const double before = pixelsPerTick();
-    const int anchorX = static_cast<int>(event->position().x());
-    const std::int32_t anchorTick = tickForX(anchorX);
-    zoomBy(steps > 0 ? 1.15 : 1.0 / 1.15);
+    const double anchorX = event->position().x();
+    const std::int32_t anchorTick = tickForX(static_cast<int>(anchorX));
+    zoomBy(factor);
     const double after = pixelsPerTick();
     if (before > 0.0 && after > 0.0) {
       const double tickOffsetAfter = static_cast<double>(anchorTick) * after;

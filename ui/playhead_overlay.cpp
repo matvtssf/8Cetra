@@ -47,9 +47,24 @@ void PlayheadOverlay::setSplitter(QSplitter* splitter, EffectRackView* rack) {
 
 void PlayheadOverlay::setPlayheadTick(std::int32_t tick) {
   if (tick_ == tick) return;
+  // THE BAR REPAINTS ONLY WHERE IT MOVED. A full-widget `update()` here repaints the whole editor-
+  // wide translucent surface once per timer tick while playing — a 2560x1440 window re-composited at
+  // 60 Hz just to move a 2px line. The bar, its halo and the head all live within a few pixels of the
+  // old and new x, so scheduling only those two strips lets Qt composite the rest of the widget for
+  // free (it is unchanged). The strips are full height because the bar is.
+  const int oldX = barX();
   tick_ = tick;
   ++tickSetCount_;
-  update();
+  const int newX = barX();
+  constexpr int kMargin = 8;  // the head is ±5px, the halo pen ±3px; cover both with room to spare
+  QRegion dirty;
+  if (oldX >= 0) dirty += QRect(oldX - kMargin, 0, kMargin * 2 + 1, height());
+  if (newX >= 0) dirty += QRect(newX - kMargin, 0, kMargin * 2 + 1, height());
+  if (dirty.isEmpty()) {
+    update();  // no scale yet (both x unknown): the next paint is a no-op anyway
+  } else {
+    update(dirty);
+  }
 }
 
 int PlayheadOverlay::barX() const {

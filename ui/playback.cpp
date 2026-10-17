@@ -785,7 +785,11 @@ void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexce
   }
 }
 
-Playback::Playback() = default;
+Playback::Playback() {
+  // `displayTickSmooth` extrapolates against this clock; a default-constructed QElapsedTimer is
+  // invalid and `nsecsElapsed` on one is undefined.
+  interpClock_.start();
+}
 
 Playback::~Playback() {
   // Stop the device before anything it points at is destroyed. stop() is idempotent and waits, so the
@@ -1109,6 +1113,41 @@ std::int32_t Playback::displayTick() const {  // THE PLAYHEAD, as opposed to the
     return tailHeldTick_;
   }
   return currentTick();
+}
+
+std::int32_t Playback::displayTickSmooth() {
+  // Cases 1 and 2 are the same as `displayTick`: a held position is exact already, and extrapolating
+  // from a ring-out's cursor would animate a stop.
+  if (stopped_) return heldTick_;
+  if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
+    return tailHeldTick_;
+  }
+  if (player_ == nullptr) return 0;
+
+  // The device thread publishes the frame cursor once per period (~480 frames here), so the raw read
+  // steps in ~10 ms quanta. A timer that polls it therefore shows the bar advancing 0, 1 or 2 quanta
+  // per tick as the timer's phase slides against the device's — the "stutter" no amount of timer
+  // tuning removes, because the information itself is quantized. The cure is to hold a (cursor, clock)
+  // anchor from the previous call and extrapolate the cursor across the gap: between two periods the
+  // rendered count is a straight line at the sample rate, so the estimate is exact to well under a
+  // millisecond and every call re-anchors so error cannot accumulate.
+  const std::uint64_t frames = player_->positionFrames();
+  const qint64 now = interpClock_.nsecsElapsed();
+  double estimate = static_cast<double>(frames);
+  constexpr double kMaxExtrapolationSeconds = 0.04;  // one poll's lead at most; bounds a stalled producer
+  if (interpAnchored_ && frames >= static_cast<std::uint64_t>(interpAnchorFrames_)) {
+    const double leadSeconds = static_cast<double>(now - interpAnchorNs_) * 1e-9;
+    if (leadSeconds >= 0.0 && leadSeconds <= kMaxExtrapolationSeconds) {
+      estimate = interpAnchorFrames_ + leadSeconds * kSampleRate;
+    }
+  }
+  // A cursor BELOW the anchor is a loop rewound or a seek applied mid-gesture: answer the raw cursor
+  // this once (the bar snaps to the jump) and re-anchor, so the next call extrapolates from the new
+  // position rather than across the jump.
+  interpAnchored_ = true;
+  interpAnchorFrames_ = static_cast<double>(frames);
+  interpAnchorNs_ = now;
+  return player_->tickAtFrame(static_cast<std::uint64_t>(estimate));
 }
 
 std::uint32_t Playback::soundingVoices() const {

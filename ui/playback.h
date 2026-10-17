@@ -32,6 +32,8 @@
 #include <mutex>
 #include <vector>
 
+#include <QElapsedTimer>
+
 namespace akseq::audio {
 class AudioOutput;
 }
@@ -98,6 +100,16 @@ class Playback {
   // path is advancing the Player's frame cursor to decay the reverb but the music has stopped — a cursor
   // that kept moving while nothing was playing would be a lie about what is happening.
   [[nodiscard]] std::int32_t displayTick() const;
+  // THE PLAYHEAD AT FRAME RATE, not at timer rate. The Player's frame cursor advances once per device
+  // period (~480 frames ≈ 10 ms), so polling it with a timer shows the bar advancing in irregular
+  // quanta: two periods on one poll, none on the next, decided by timer jitter the music knows nothing
+  // about. This reads the same atomic cursor but extrapolates it against a monotonic clock, so
+  // consecutive calls answer a straight line between device periods. Not const: each call re-anchors,
+  // so the estimate can never drift more than one poll away from the truth; a rewind (a loop, a seek)
+  // is detected as the cursor moving backwards and answers the raw cursor for that one call. The
+  // stopped and ring-out cases match `displayTick` exactly — interpolation is only for a cursor that
+  // is actually running.
+  [[nodiscard]] std::int32_t displayTickSmooth();
   // WHERE A STOP LANDED. `displayTick` returns 0 whenever `stopped_`, because that is where a stop normally
   // lands — but `stopAt` lands elsewhere, so the transport needs a way to ask. Returned without the stopped
   // short-circuit and otherwise identical, so a caller cannot get a different answer than the playhead shows.
@@ -350,6 +362,13 @@ class Playback {
   // transport's own state authoritative removes the dependency instead of tuning it.
   bool stopped_ = true;
   RenderTarget renderTarget_;
+
+  // `displayTickSmooth`'s anchor: the frame cursor and clock reading of the last call. UI-thread only
+  // (the play timer and the headless checks), so plain fields; `interpClock_` runs from construction.
+  QElapsedTimer interpClock_;
+  bool interpAnchored_ = false;
+  double interpAnchorFrames_ = 0.0;
+  qint64 interpAnchorNs_ = 0;
 
   std::unique_ptr<akseq::audio::AudioOutput> output_;
   std::shared_ptr<const akseq::play::AkaoBank> bank_;

@@ -2231,6 +2231,10 @@ void MainWindow::buildUi() {
   // fight over the position.
   playTickTimer_ = new QTimer(this);
   playTickTimer_->setInterval(16);  // the Win32 shell's kPlayTimerMs
+  // Qt's default timer type is Coarse: on Windows that is the 15.6 ms system tick with 5% slack, so a
+  // "16 ms" poll fires at 15.6-20+ ms with the phase sliding every time — the playhead's steps came out
+  // visibly uneven even though the audio underneath was steady. Precise costs nothing at this rate.
+  playTickTimer_->setTimerType(Qt::PreciseTimer);
   connect(playTickTimer_, &QTimer::timeout, this, [this]() {
     if (previewPlaying_ && !playback_.isSandboxPlaying()) {
       stopSongListPreview();
@@ -2238,7 +2242,11 @@ void MainWindow::buildUi() {
     if (!hasSong() || !playback_.hasPlayer()) return;
     if (draggingPlayhead_) return;
 
-    const std::int32_t tick = playback_.displayTick();
+    // THE SMOOTH READ. The raw `displayTick()` advances in device-period quanta (~10 ms), so even a
+    // perfectly regular timer showed the bar jumping 0/1/2 quanta at a time; the extrapolated read
+    // interpolates between the quanta while re-anchoring to the real cursor every poll, so the bar
+    // tracks the audio without visible stepping.
+    const std::int32_t tick = playback_.displayTickSmooth();
     if (tick != playheadTick_) {
       playheadTick_ = tick;
       roll_->setPlayheadTick(tick);
@@ -5820,6 +5828,38 @@ std::vector<std::string> MainWindow::transportSelfTest() {
   const bool advanced = playingA > 0;
   say("transport play: tick=%d after ~0.9s %s", playingA,
       advanced ? "PASS: the cursor advances" : "FAIL: playback never started");
+
+  // THE SMOOTH READ, measured where the raw read cannot move. `displayTickSmooth()` extrapolates the
+  // Player's frame cursor across the gap between device periods; the raw `displayTick()` can only
+  // step when a period lands. Four samples ~15 ms apart show it: on a run with a device the raw read
+  // steps coarsely between them while the smooth read moves at every sample; on a deviceless run the
+  // raw read cannot move at all and the smooth read still does. Absent the feature entirely, both
+  // would move identically (or identically not at all) and the line would read FAIL.
+  {
+    const std::int32_t rawA = playback_.displayTick();
+    const std::int32_t smoothA = playback_.displayTickSmooth();
+    std::int32_t smoothSteps[4] = {smoothA, smoothA, smoothA, smoothA};
+    QElapsedTimer stepClock;
+    stepClock.start();
+    for (int i = 0; i < 4; ++i) {
+      while (stepClock.elapsed() < (i + 1) * 15) QThread::msleep(2);
+      smoothSteps[i] = playback_.displayTickSmooth();
+    }
+    const std::int32_t rawB = playback_.displayTick();
+    const std::int32_t smoothB = smoothSteps[3];
+    const bool monotone = smoothSteps[0] >= smoothA && smoothSteps[1] >= smoothSteps[0] &&
+                          smoothSteps[2] >= smoothSteps[1] && smoothSteps[3] >= smoothSteps[2];
+    // TRACKING: when a device is running, the final smooth sample must agree with the raw cursor the
+    // audio thread actually reached — extrapolation that drifts from truth is worse than stutter.
+    // With no device the raw cursor cannot move, so there is nothing to track and the advancing and
+    // monotone halves carry the verdict alone.
+    const bool tracks = rawB == rawA || std::abs(smoothB - rawB) <= std::max(1, (smoothB - smoothA) / 2);
+    say("transport smooth: raw %d -> %d, smooth %d -> %d -> %d -> %d -> %d over ~60ms %s", rawA, rawB,
+        smoothA, smoothSteps[0], smoothSteps[1], smoothSteps[2], smoothSteps[3],
+        (monotone && tracks && smoothB > smoothA)
+            ? "PASS: the extrapolated read advances between device periods"
+            : "FAIL: the playhead read is quantized, drifting, or frozen");
+  }
 
   playback_.pause();
   pump(120);

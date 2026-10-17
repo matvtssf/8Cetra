@@ -67,6 +67,19 @@ inline constexpr int kPitchKeyWidth = 56;
 // the widget. Kept here because all three panes reserve the same amount.
 inline constexpr int kTimelineScrollBarReserve = 15;
 
+// The zoom factor for one wheel event, sized BY the event's delta. A notched wheel sends 120 units
+// per event, so one notch multiplies by exactly the 1.15 a step-per-event code produced — the feel is
+// unchanged for a normal mouse. High-resolution wheels and trackpads send many small deltas instead,
+// and sizing the factor by them turns a pinch into a proportional glide rather than a series of 15%
+// jumps, which is the difference between zooming that looks smooth and zooming that merely happens.
+inline double zoomFactorForWheelDelta(double delta) noexcept {
+  constexpr double kStepUnit = 120.0;   // angleDelta units per wheel notch
+  constexpr double kStepFactor = 1.15;  // what one notch has always zoomed here
+  constexpr double kMaxNotches = 3.0;   // cap a huge delta so one event cannot jump the view
+  const double notches = std::clamp(delta / kStepUnit, -kMaxNotches, kMaxNotches);
+  return std::pow(kStepFactor, notches);
+}
+
 class TimelineScale {
  public:
   [[nodiscard]] int originX() const noexcept { return originX_; }
@@ -129,6 +142,7 @@ class TimelineScale {
     if (pixelsPerTick_ <= 0.0) {
       // Fit means "start at the beginning": there is nothing to the left of it.
       scrollX_ = 0;
+      scrollXExact_ = 0.0;
     } else {
       clampScroll();
     }
@@ -154,21 +168,31 @@ class TimelineScale {
   // arithmetic is `tick * ppt` before and after, which is the same relation `xForTick` uses, so the
   // anchor cannot drift from the painter. Zooming about the left edge instead makes the user chase
   // the music across the pane — the usual reason a zoom feels wrong when its arithmetic is right.
-  void zoomAbout(double factor, int anchorX) noexcept {
+  //
+  // THE ANCHOR READS AND WRITES THE EXACT SCROLL. Rounding the scroll to whole pixels before the math
+  // dragged the content by up to half a pixel per step, and at a continuous wheel zoom's step rate the
+  // whole timeline visibly shimmered while it scaled. Integers return at the paint (`xForTick`), so no
+  // painter changes — the error just stops accumulating across steps.
+  void zoomAbout(double factor, double anchorX) noexcept {
     if (factor <= 0.0) return;
     const double before = pixelsPerTick();
-    const double anchorTick = static_cast<double>(anchorX - originX_ + scrollX_) / before;
+    const double anchorTick = (anchorX - originX_ + scrollXExact_) / before;
     setPixelsPerTick(before * factor);
     const double after = pixelsPerTick();
-    scrollX_ = static_cast<std::int32_t>(
-        std::clamp(std::round(anchorTick * after - (anchorX - originX_)), 0.0,
-                   static_cast<double>(maxScrollX())));
+    scrollXExact_ = std::clamp(anchorTick * after - (anchorX - originX_), 0.0,
+                               static_cast<double>(maxScrollX()));
+    scrollX_ = static_cast<std::int32_t>(std::llround(scrollXExact_));
   }
 
   void setScrollX(std::int32_t x) noexcept {
     scrollX_ = x;
+    scrollXExact_ = x;
     clampScroll();
   }
+
+  // The scroll at full precision. `scrollX()` rounds to whole pixels because scrollbars and painters
+  // are integer surfaces; the zoom anchor must NOT go through that rounding — see `zoomAbout`.
+  [[nodiscard]] double scrollXExact() const noexcept { return scrollXExact_; }
 
   // ---- the mapping. ONE definition, used by every painter and every hit test ----
   [[nodiscard]] int xForTick(std::int32_t tick) const noexcept {
@@ -178,7 +202,7 @@ class TimelineScale {
 
   [[nodiscard]] std::int32_t tickForX(int x) const noexcept {
     const double tick =
-        static_cast<double>(x - originX_ + scrollX_) / pixelsPerTick();
+        (x - originX_ + scrollXExact_) / pixelsPerTick();
     return static_cast<std::int32_t>(std::clamp(std::round(tick), 0.0, static_cast<double>(span_)));
   }
 
@@ -189,6 +213,7 @@ class TimelineScale {
  private:
   void clampScroll() noexcept {
     scrollX_ = std::clamp(scrollX_, 0, maxScrollX());
+    scrollXExact_ = std::clamp(scrollXExact_, 0.0, static_cast<double>(maxScrollX()));
   }
 
   int originX_ = kTimelineOrigin;
@@ -198,6 +223,9 @@ class TimelineScale {
   std::int32_t span_ = 1;
   int fitSpan_ = 1;
   std::int32_t scrollX_ = 0;
+  // `scrollX_` at full precision, kept in lockstep everywhere the scroll changes. Zooming keeps its
+  // anchor exact through this field; see `zoomAbout`.
+  double scrollXExact_ = 0.0;
 };
 
 }  // namespace akseq::ui
