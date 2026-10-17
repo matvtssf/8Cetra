@@ -3058,16 +3058,17 @@ void MainWindow::buildUi() {
 void MainWindow::setLanguage(akseq::loc::Locale locale) {
   if (akseq::loc::locale() == locale) return;
   akseq::loc::setLocale(locale);
-  // PERSISTED, because a language that resets on every launch is not a setting. The file the shell already
-  // READS for the remembered folder is the one it writes here, so there is one settings file and not two.
-  const std::vector<std::filesystem::path> candidates = settingsCandidates();
-  if (!candidates.empty()) {
-    auto loaded = akseq::config::loadSettings(candidates.front());
+  // PERSISTED, because a language that resets on every launch is not a setting. UI-12: write the SAME file
+  // every other setting uses (`activeSettingsPath`), not `candidates.front()`. On a machine where the preferred
+  // path is unwritable (the case the newest-wins resolution exists for) the two wrote different files.
+  const std::filesystem::path settingsPath = activeSettingsPath();
+  if (!settingsPath.empty()) {
+    auto loaded = akseq::config::loadSettings(settingsPath);
     akseq::config::Settings settings = loaded.ok() ? loaded.value : akseq::config::Settings{};
     settings.locale = locale == akseq::loc::Locale::Japanese ? "ja" : "en";
     std::error_code ec;
-    std::filesystem::create_directories(candidates.front().parent_path(), ec);
-    const auto written = akseq::config::saveSettings(candidates.front(), settings);
+    std::filesystem::create_directories(settingsPath.parent_path(), ec);
+    const auto written = akseq::config::saveSettings(settingsPath, settings);
     // A failed write is reported, not swallowed: a setting the user changed and the app silently forgot is the
     // kind of thing that teaches people not to trust the menu.
     if (!written.ok()) {
@@ -4212,6 +4213,10 @@ void MainWindow::onImportMidi() {
   playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
   applyMixer();
   applyMuteSolo();
+  // UI-07: Playback::load resets the reverb bypass/solo flags; re-push the shell's state beside the mixer so
+  // the first edit after enabling bypass does not start playing wet audio while the button still says bypass.
+  playback_.setReverbBypassed(reverbBypassed_);
+  playback_.setReverbSoloed(reverbSoloed_);
   refreshEditActions();
   refreshFromModel();
 }
@@ -4960,6 +4965,12 @@ void MainWindow::undoEdit() {
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
   playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  // Undo/redo rebuild the Player, so the mixer, mute/solo and reverb state have to be re-pushed as well
+  // (UI-07; the bank override above is the same rule as commitEdit).
+  applyMixer();
+  applyMuteSolo();
+  playback_.setReverbBypassed(reverbBypassed_);
+  playback_.setReverbSoloed(reverbSoloed_);
   refreshExpandedForViews();
   roll_->setSelectedEvent(-1, 0);
   refreshEditActions();
@@ -4996,6 +5007,12 @@ void MainWindow::redoEdit() {
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
   playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  // Undo/redo rebuild the Player, so the mixer, mute/solo and reverb state have to be re-pushed as well
+  // (UI-07; the bank override above is the same rule as commitEdit).
+  applyMixer();
+  applyMuteSolo();
+  playback_.setReverbBypassed(reverbBypassed_);
+  playback_.setReverbSoloed(reverbSoloed_);
   refreshExpandedForViews();
   roll_->setSelectedEvent(-1, 0);
   refreshEditActions();

@@ -247,7 +247,9 @@ class Playback {
   void stopSandbox();
   [[nodiscard]] bool isSandboxPlaying() const;
   [[nodiscard]] int sandboxPlayCount() const { return sandboxPlayCount_; }
-  [[nodiscard]] int sandboxPeak() const { return sandboxPeak_; }
+  [[nodiscard]] int sandboxPeak() const {
+    return sandboxPeak_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     return player_ ? player_->liveGainOfTrack(track) : -1;
   }
@@ -322,7 +324,9 @@ class Playback {
   std::atomic<bool> tailActive_{false};
   std::atomic<std::int64_t> tailFramesLeft_{0};
   std::atomic<bool> pendingRewind_{false};
-  std::uint64_t savedMuteMask_ = 0;
+  // UI-13: written on the device thread, read by the UI/MCP. All the sibling state in this class is atomic;
+  // these three were the exceptions, and a compiler is entitled to cache a plain field across the loop.
+  std::atomic<std::uint64_t> savedMuteMask_{0};
   // Where the user paused. The tail advances the Player's own frame cursor while it rings, so resume has to
   // seek back here or a pause at 1.3s would come back at 2.5s.
   std::int32_t heldTick_ = 0;
@@ -412,7 +416,7 @@ class Playback {
   std::unique_ptr<akseq::play::Player> sandboxPlayer_;
   std::atomic<bool> sandboxPlaying_{false};
   int sandboxPlayCount_ = 0;
-  int sandboxPeak_ = 0;
+  std::atomic<int> sandboxPeak_{0};
 };
 
 }  // namespace akseq::ui

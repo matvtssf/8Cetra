@@ -76,7 +76,7 @@ void Playback::beginTail() {
   if (tailActive_.load(std::memory_order_relaxed)) return;  // already ringing
   // The playhead's frozen value for this ring-out, captured BEFORE anything clears `heldTick_`.
   tailHeldTick_ = heldTick_;
-  savedMuteMask_ = mutedMask_;
+  savedMuteMask_.store(mutedMask_, std::memory_order_relaxed);
   renderTarget_.player->setMutedTracks(~std::uint64_t{0});  // all 64: key-off everything, start nothing
   tailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * kSampleRate),
                         std::memory_order_relaxed);
@@ -92,7 +92,8 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
       for (std::size_t i = 0; i < frames * 2; ++i) {
         peak = std::max(peak, std::abs(static_cast<int>(interleaved[i])));
       }
-      if (peak > sandboxPeak_) sandboxPeak_ = peak;
+      sandboxPeak_.store(std::max(sandboxPeak_.load(std::memory_order_relaxed), peak),
+                         std::memory_order_relaxed);
       mixAudition(interleaved, frames);
       return;
     }
@@ -122,7 +123,7 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     // for the ring-out to finish. Both happen HERE, on the render thread, because they must land after the
     // last tail frame and before anything else renders.
     if (renderTarget_.player != nullptr) {
-      renderTarget_.player->setMutedTracks(savedMuteMask_);
+      renderTarget_.player->setMutedTracks(savedMuteMask_.load(std::memory_order_relaxed));
       if (pendingRewind_.exchange(false, std::memory_order_relaxed)) {
         renderTarget_.player->rewind();
       }
@@ -693,7 +694,7 @@ void Playback::playSandbox(std::unique_ptr<akseq::play::Player> player) {
     player->render(testBuf, 512);
     int peak = 0;
     for (std::int16_t s : testBuf) peak = std::max(peak, std::abs(static_cast<int>(s)));
-    sandboxPeak_ = peak;
+    sandboxPeak_.store(peak, std::memory_order_relaxed);
     player->rewind();
   }
 
