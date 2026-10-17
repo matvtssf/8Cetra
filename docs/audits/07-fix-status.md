@@ -12,7 +12,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | Report | Fixed | Open / deferred |
 |---|---:|---:|
 | `02-core-bugs.md` | **19 / 20** | CORE-11 (generated table in public header) — deliberate refactor deferred |
-| `03-ui-app-bugs.md` | **21 / 27** | UI-04, UI-22/25/26 (five maintainability items), UI-15 closed |
+| `03-ui-app-bugs.md` | **22 / 27** | UI-04 remainder (render still on the GUI thread), UI-22/25/26 |
 | `04-tests-tools-build-bugs.md` | **23 / 55** | T-14 (other CWD uses), S-02, H-01..H-05 and the remaining MEDIUM/LOW |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
@@ -82,6 +82,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | S-06 | `package_dist.ps1` stages to `8Cetra.staging` and promotes over the previous package only after every check passes | `32982bb` |
 | CORE-19 | removed the derived articulation id that was written and never read | `32982bb` |
 | UI-15 | `renderFaulted_` is now actually set: a throwing RenderFn is caught, counted, and stops the stream instead of being retried forever | `32982bb` |
+| UI-04 (partial) | the 8 s key-off re-render now runs with `auditionMutex_` RELEASED (copies made under lock, buffer swapped after), so the device thread is never stalled by it; the render still runs on the GUI thread, so the window can still pause for its duration | `e7f4cbb` |
 | T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
@@ -104,8 +105,9 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 
 ## Still open
 
-- UI-04 (audition tail render on the GUI thread) — needs an off-thread render design.
-- UI-22 (giant `main()`), UI-25 (hardcoded fonts/sizes), UI-26 (retired Win32 shell under `app/`).
+- UI-04 remainder: the key-off render no longer holds the audio mutex, but it is still on the GUI thread —
+  a pending-swap handshake with `mixAudition` would move it fully off. UI-22 (giant `main()`), UI-25
+  (hardcoded fonts/sizes), UI-26 (retired Win32 shell under `app/`).
 - 04 T-14 (the remaining source-tree `WORKING_DIRECTORY` registrations), S-02 (patch scripts that rewrite
   sources), H-01..H-05 (repo hazards: root `.obj`, scratch size, four build trees, root clutter, untracked
   test sources).
