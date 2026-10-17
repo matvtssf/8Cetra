@@ -212,12 +212,12 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   setStyleSheet(
       theme_.dialogStyleSheet() +
       QStringLiteral(
-          "QLabel#songListCaption { color: %1; font-size: 11px; font-weight: bold; text-transform: uppercase; background: transparent; }"
-          "QLabel#songListValue { color: %2; font-size: 12px; font-family: monospace; font-weight: 600; background: transparent; }"
-          "QLabel#songListHeroTitle { color: %2; font-size: 16px; font-weight: bold; background: transparent; }"
-          "QLabel#songListHeroSub { color: %1; font-size: 11px; font-family: monospace; background: transparent; }"
-          "QLabel#songListTileCaption { color: %1; font-size: 10px; font-weight: bold; text-transform: uppercase; background: transparent; }"
-          "QLabel#songListTileValue { color: %2; font-size: 15px; font-weight: bold; font-family: monospace; background: transparent; }"
+          "QLabel#songListCaption { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; text-transform: uppercase; background: transparent; }"
+          "QLabel#songListValue { color: %2; font-size: " AKSEQ_QSS_PX_12 "; font-family: monospace; font-weight: 600; background: transparent; }"
+          "QLabel#songListHeroTitle { color: %2; font-size: " AKSEQ_QSS_PX_16 "; font-weight: bold; background: transparent; }"
+          "QLabel#songListHeroSub { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-family: monospace; background: transparent; }"
+          "QLabel#songListTileCaption { color: %1; font-size: " AKSEQ_QSS_PX_10 "; font-weight: bold; text-transform: uppercase; background: transparent; }"
+          "QLabel#songListTileValue { color: %2; font-size: " AKSEQ_QSS_PX_15 "; font-weight: bold; font-family: monospace; background: transparent; }"
           "QFrame#songListInfo { background: %3; border: 1px solid %4; border-radius: 3px; }"
           "QFrame#songListOutputDriverPane { background: %3; border: 1px solid %4; border-radius: 3px; }"
           "QFrame#songListHero { background: transparent; border: none; padding: 2px 0px; }"

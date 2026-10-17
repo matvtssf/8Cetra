@@ -13,6 +13,23 @@
 
 #include <cstdint>
 
+// AUDIT UI-25: THE QSS FONT SIZES, IN ONE PLACE.
+//
+// These are CSS pixels inside stylesheet text, not QFont point sizes (those come from Theme::uiFont). They
+// used to be 60 literal `font-size: Npx` values across seven UI files, so a size change meant grepping and
+// hoping. C++ can concatenate only string literals, not constexpr values, so the tokens are macros; every
+// stylesheet now reads `font-size: " AKSEQ_QSS_PX_11` and the number comes from here.
+#define AKSEQ_QSS_PX_8 "8px"
+#define AKSEQ_QSS_PX_10 "10px"
+#define AKSEQ_QSS_PX_11 "11px"
+#define AKSEQ_QSS_PX_12 "12px"
+#define AKSEQ_QSS_PX_13 "13px"
+#define AKSEQ_QSS_PX_14 "14px"
+#define AKSEQ_QSS_PX_15 "15px"
+#define AKSEQ_QSS_PX_16 "16px"
+#define AKSEQ_QSS_PX_20 "20px"
+#define AKSEQ_QSS_PX_22 "22px"
+
 namespace akseq::edit {
 enum class EffectKind : std::uint8_t;
 }

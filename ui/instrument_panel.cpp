@@ -313,17 +313,17 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   if (sampleView_ != nullptr) sampleView_->setTheme(theme);
   setStyleSheet(QStringLiteral(
                     "QLabel { background: transparent; color: %1; }"
-                    "QLabel#panelHeader { color: %2; font-weight: bold; font-size: 13px; text-transform: uppercase; }"
-                    "QLabel#formLabel { color: %1; font-weight: 600; font-size: 11px; text-transform: uppercase; }"
-                    "QListWidget { background: %3; color: %2; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: 12px; selection-background-color: %6; selection-color: %9; outline: none; }"
+                    "QLabel#panelHeader { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; text-transform: uppercase; }"
+                    "QLabel#formLabel { color: %1; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; text-transform: uppercase; }"
+                    "QListWidget { background: %3; color: %2; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: " AKSEQ_QSS_PX_12 "; selection-background-color: %6; selection-color: %9; outline: none; }"
                     "QListWidget::item { padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
                     "QListWidget::item:hover { background: %4; color: %9; }"
                     "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %9; font-weight: bold; }"
-                    "QLineEdit { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: 12px; }"
+                    "QLineEdit { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
                     "QLineEdit:focus { border: 1px solid %7; background: %4; color: %9; }"
-                    "QSpinBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: 12px; }"
+                    "QSpinBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
                     "QSpinBox:focus { border: 1px solid %7; background: %4; }"
-                    "QToolButton { background: %8; color: %2; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: 11px; margin-right: 2px; }"
+                    "QToolButton { background: %8; color: %2; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
                     "QToolButton:hover { background: %6; color: %9; border-color: %7; }"
                     "QToolButton:checked { background: %7; color: %9; border: 1px solid %7; font-weight: bold; }")
                     .arg(theme_.textDim.name(),         // %1

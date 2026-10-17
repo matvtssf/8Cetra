@@ -275,11 +275,11 @@ void SampleViewPane::setTheme(const Theme& theme) {
   theme_ = theme;
   setStyleSheet(QStringLiteral(
                     "QLabel { background: transparent; color: %1; }"
-                    "QLabel#panelHeader { color: %2; font-weight: bold; font-size: 13px; text-transform: uppercase; }"
-                    "QLabel#sectionHeader { color: %1; font-weight: bold; font-size: 11px; text-transform: uppercase; }"
-                    "QLabel#sampleTitle { color: %2; font-weight: bold; font-size: 13px; }"
-                    "QLabel#sampleMeta { color: %1; font-size: 11px; font-family: monospace; }"
-                    "QListWidget { background: %3; color: %2; border: 1px solid %5; border-radius: 3px; font-size: 12px; selection-background-color: %6; selection-color: %7; outline: none; }"
+                    "QLabel#panelHeader { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; text-transform: uppercase; }"
+                    "QLabel#sectionHeader { color: %1; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; text-transform: uppercase; }"
+                    "QLabel#sampleTitle { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; }"
+                    "QLabel#sampleMeta { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-family: monospace; }"
+                    "QListWidget { background: %3; color: %2; border: 1px solid %5; border-radius: 3px; font-size: " AKSEQ_QSS_PX_12 "; selection-background-color: %6; selection-color: %7; outline: none; }"
                     "QListWidget::item { padding: 5px 10px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
                     "QListWidget::item:hover { background: %4; color: %7; }"
                     "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %7; font-weight: bold; }")

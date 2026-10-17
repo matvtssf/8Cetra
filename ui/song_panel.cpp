@@ -668,54 +668,54 @@ void SongPanel::applyStyle() {
 
       // Hero Card
       "QFrame#songHeroCard { background: %2; border: 1px solid %3; border-radius: 4px; }"
-      "QLabel#songHeroTitle { color: %6; font-size: 20px; font-weight: bold; }"
+      "QLabel#songHeroTitle { color: %6; font-size: " AKSEQ_QSS_PX_20 "; font-weight: bold; }"
       "QLabel#songHeroFileName { color: %7; font-weight: 600; font-family: monospace; }"
       "QLabel#songHeroBankName { color: %8; font-weight: 500; }"
 
       // Badges
       // PLAIN TEXT, NO PLATE. A pill with a face and a rim made four little boxes across the header;
       // the words carry the state and the colour already separates them, so the box was decoration.
-      "QLabel#songBadgeAccent { color: %7; font-size: 11px; font-weight: bold; }"
-      "QLabel#songBadgeGreen { color: %9; font-size: 11px; font-weight: bold; }"
-      "QLabel#songBadgeAmber { color: %10; font-size: 11px; font-weight: bold; }"
-      "QLabel#songBadgeDim { color: %8; font-size: 11px; font-weight: bold; }"
+      "QLabel#songBadgeAccent { color: %7; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; }"
+      "QLabel#songBadgeGreen { color: %9; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; }"
+      "QLabel#songBadgeAmber { color: %10; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; }"
+      "QLabel#songBadgeDim { color: %8; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; }"
 
       // KPI Metric Tiles
       "QFrame#songKpiCard { background: %2; border: 1px solid %3; border-radius: 3px; }"
-      "QLabel#songKpiCaption { color: %8; font-size: 11px; font-weight: bold; letter-spacing: 0.5px; }"
-      "QLabel#songKpiValue { color: %6; font-size: 22px; font-weight: bold; font-family: monospace; }"
-      "QLabel#songKpiUnit { color: %8; font-size: 11px; font-weight: 500; }"
-      "QLabel#songKpiSub { color: %11; font-size: 11px; }"
+      "QLabel#songKpiCaption { color: %8; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold; letter-spacing: 0.5px; }"
+      "QLabel#songKpiValue { color: %6; font-size: " AKSEQ_QSS_PX_22 "; font-weight: bold; font-family: monospace; }"
+      "QLabel#songKpiUnit { color: %8; font-size: " AKSEQ_QSS_PX_11 "; font-weight: 500; }"
+      "QLabel#songKpiSub { color: %11; font-size: " AKSEQ_QSS_PX_11 "; }"
 
       // Cards
       "QFrame#songCard { background: %2; border: 1px solid %3; border-radius: 3px; }"
       "QFrame#songCardHeader { background: %12; border-bottom: 1px solid %3;"
       " border-top-left-radius: 3px; border-top-right-radius: 3px; }"
-      "QLabel#songCardTitle { color: %6; font-size: 12px; font-weight: bold; letter-spacing: 0.5px; }"
+      "QLabel#songCardTitle { color: %6; font-size: " AKSEQ_QSS_PX_12 "; font-weight: bold; letter-spacing: 0.5px; }"
 
       // Card Rows
-      "QLabel#songRowLabel { color: %6; font-size: 12px; font-weight: 600; }"
-      "QLabel#songRowHint { color: %8; font-size: 11px; }"
-      "QLabel#songMonoValue { color: %6; font-size: 12px; font-weight: 600; font-family: monospace; }"
-      "QLabel#songMonoHighlight { color: %6; font-size: 13px; font-weight: bold; font-family: monospace; }"
+      "QLabel#songRowLabel { color: %6; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; }"
+      "QLabel#songRowHint { color: %8; font-size: " AKSEQ_QSS_PX_11 "; }"
+      "QLabel#songMonoValue { color: %6; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; font-family: monospace; }"
+      "QLabel#songMonoHighlight { color: %6; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; font-family: monospace; }"
 
       // Breakdown Box
       "QFrame#songBreakdownFrame { background: %12; border: 1px solid %3; border-radius: 2px; }"
-      "QLabel#songBreakdownKey { color: %11; font-size: 10px; font-weight: bold; letter-spacing: 0.4px; }"
-      "QLabel#songBreakdownVal { color: %8; font-size: 12px; font-weight: 600; font-family: monospace; }"
+      "QLabel#songBreakdownKey { color: %11; font-size: " AKSEQ_QSS_PX_10 "; font-weight: bold; letter-spacing: 0.4px; }"
+      "QLabel#songBreakdownVal { color: %8; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; font-family: monospace; }"
 
       // Card action buttons. The Change button beside "Current Driver System" shares this rule with the
       // reverb button on purpose: they are the same kind of control (a row action that opens a modal), and
       // a second rule would be a second place for their padding to drift apart.
       "QPushButton#songReverbButton, QPushButton#songChangeButton { background: %4; color: %6;"
-      " border: 1px solid %3; border-radius: 2px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
+      " border: 1px solid %3; border-radius: 2px; padding: 6px 14px; font-size: " AKSEQ_QSS_PX_12 "; font-weight: 600; }"
       "QPushButton#songReverbButton:hover, QPushButton#songChangeButton:hover { background: %13;"
       " border-color: %5; color: %15; }"
       "QPushButton#songReverbButton:pressed, QPushButton#songChangeButton:pressed { background: %14; }"
 
       // General Text
-      "QLabel#songDim { color: %8; font-size: 11px; }"
-      "QLabel#songFaint { color: %11; font-size: 11px; }")
+      "QLabel#songDim { color: %8; font-size: " AKSEQ_QSS_PX_11 "; }"
+      "QLabel#songFaint { color: %11; font-size: " AKSEQ_QSS_PX_11 "; }")
       .arg(theme_.windowBg.name())          // %1
       .arg(theme_.panelBg.name())           // %2
       .arg(theme_.border.name())            // %3

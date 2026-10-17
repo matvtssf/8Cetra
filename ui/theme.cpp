@@ -274,17 +274,17 @@ QString Theme::dialogStyleSheet() const {
              // The dialog and its plain surfaces.
              "QDialog { background: %1; color: %2; border: 1px solid %4; border-radius: 4px; }"
              "QLabel { background: transparent; color: %2; border: none; }"
-             "QLabel#dialogNote { color: %7; font-size: 11px; }"
-             "QLabel#dialogHeaderTitle { font-weight: bold; font-size: 14px; color: %2; }"
-             "QLabel#openPrompt { font-weight: bold; font-size: 14px; color: %2; }"
-             "QLabel#openCardTitle { font-weight: bold; font-size: 13px; color: %2; }"
-             "QLabel#openCardDesc { font-size: 11px; color: %7; }"
-             "QLabel#openCardPlatformLabel { background: transparent; border: none; font-size: 14px; font-weight: bold; color: %8; }"
+             "QLabel#dialogNote { color: %7; font-size: " AKSEQ_QSS_PX_11 "; }"
+             "QLabel#dialogHeaderTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: %2; }"
+             "QLabel#openPrompt { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: %2; }"
+             "QLabel#openCardTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; color: %2; }"
+             "QLabel#openCardDesc { font-size: " AKSEQ_QSS_PX_11 "; color: %7; }"
+             "QLabel#openCardPlatformLabel { background: transparent; border: none; font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: %8; }"
              "QLabel#openCardBadge { background: %1; border: 1px solid %4; border-radius: 2px;"
-             " padding: 2px 7px; font-weight: bold; font-size: 10px; color: %8; }"
-             "QLabel#openCardArrow { font-size: 14px; font-weight: bold; color: %7; }"
+             " padding: 2px 7px; font-weight: bold; font-size: " AKSEQ_QSS_PX_10 "; color: %8; }"
+             "QLabel#openCardArrow { font-size: " AKSEQ_QSS_PX_14 "; font-weight: bold; color: %7; }"
              "QFrame#openCard:hover QLabel#openCardArrow { color: %10; }"
-             "QPushButton#modalCloseButton { background: transparent; border: none; color: %7; font-size: 13px; font-weight: bold; padding: 0px; border-radius: 2px; }"
+             "QPushButton#modalCloseButton { background: transparent; border: none; color: %7; font-size: " AKSEQ_QSS_PX_13 "; font-weight: bold; padding: 0px; border-radius: 2px; }"
              "QPushButton#modalCloseButton:hover { background: %6; color: #ffffff; }"
 
              // Inputs.
@@ -297,7 +297,7 @@ QString Theme::dialogStyleSheet() const {
 
              // Plain buttons and dialog actions.
              "QPushButton { background: %5; color: %2; border: 1px solid %4;"
-             " border-radius: 2px; padding: 5px 16px; min-height: 22px; font-weight: 600; font-size: 12px; }"
+             " border-radius: 2px; padding: 5px 16px; min-height: 22px; font-weight: 600; font-size: " AKSEQ_QSS_PX_12 "; }"
              "QPushButton:hover { background: %6; border-color: %8; color: #ffffff; }"
              "QPushButton:pressed { background: %9; }"
              "QPushButton:disabled { background: %3; color: %11; border-color: %4; }"
@@ -325,7 +325,7 @@ QString Theme::dialogStyleSheet() const {
              "QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid %4; color: %2; }"
              "QTableWidget::item:selected { background: %9; color: %2; }"
              "QHeaderView::section { background: %1; color: %7; border: none; border-bottom: 1px solid %4;"
-             " border-right: 1px solid %4; padding: 7px 10px; font-weight: bold; font-size: 11px; }"
+             " border-right: 1px solid %4; padding: 7px 10px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; }"
 
              // Lists in modals.
              "QListWidget { background: %3; border: 1px solid %4; border-radius: 3px; color: %2; }"
@@ -340,12 +340,12 @@ QString Theme::dialogStyleSheet() const {
              // Tabs in modals.
              "QTabWidget::pane { background: %9; border: 1px solid %4; border-radius: 3px; padding: 8px; }"
              "QTabBar::tab { background: %3; color: %7; border: 1px solid %4; border-top-left-radius: 2px;"
-             " border-top-right-radius: 2px; padding: 6px 16px; font-weight: bold; font-size: 11px; margin-right: 2px; }"
+             " border-top-right-radius: 2px; padding: 6px 16px; font-weight: bold; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
              "QTabBar::tab:selected { background: %9; color: %2; border-bottom: 1px solid %9; }"
              "QTabBar::tab:hover { background: %6; }"
 
              // Checkboxes in modals.
-             "QCheckBox { color: %2; font-size: 12px; spacing: 8px; }"
+             "QCheckBox { color: %2; font-size: " AKSEQ_QSS_PX_12 "; spacing: 8px; }"
              "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid %4; border-radius: 2px; background: %3; }"
              "QCheckBox::indicator:checked { background: %8; border-color: %8; }")
       .arg(panelBg.name(), textPrimary.name(), paneBg.name(), border.name(), controlBg.name(),

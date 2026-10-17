@@ -266,7 +266,7 @@ class StepArrowButton : public QToolButton {
     // one is what made the column read as a plate. Only the glyph is drawn, in the dim ink the transport's
     // own idle glyphs use.
     setStyleSheet(QStringLiteral("QToolButton#mapStepArrow { background: transparent; border: none;"
-                                 " color: %1; padding: 0px; font-size: 8px; }"
+                                 " color: %1; padding: 0px; font-size: " AKSEQ_QSS_PX_8 "; }"
                                  "QToolButton#mapStepArrow:hover { color: %2; }")
                       .arg(theme_.textDim.name(), theme_.accentHover.name()));
   }
@@ -826,7 +826,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                                // darker, not sure why it has a different style"*. Transparent here is what makes
                                // the two match: same border, same surface behind, same look.
                                "QComboBox#mapReverbBox { background: transparent; }"
-                               "QLabel#mapColumnHeader { color: %1; font-size: 11px; font-weight: bold;"
+                               "QLabel#mapColumnHeader { color: %1; font-size: " AKSEQ_QSS_PX_11 "; font-weight: bold;"
                                " text-transform: uppercase; padding: 2px 4px; }"
                                "QLabel#mapRowLabel { color: %2; }"
                                "QSpinBox#mapTransposeBox { background: %3; color: %2;"
