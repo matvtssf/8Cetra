@@ -268,3 +268,23 @@ add_test(NAME gate_m2_golden_digest
          COMMAND psfinfo --digest "${AKSEQ_FIXTURE_DIR}"
                                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/decode-digest.txt")
 set_tests_properties(gate_m2_golden_digest PROPERTIES SKIP_RETURN_CODE 3)
+
+# ---------------------------------------------------------------------------
+# THE UI GATE (audit 04 T-15). Until this existed, the only ctest that linked the shell was
+# gate_mcp_transport, and its checks are transport-level: clipped or overlapping widgets could coexist
+# with a green suite (AGENTS.md section 7 records exactly that failure). This runs the application's own
+# widget self-test headlessly, the same flag package_dist.ps1 already uses.
+# ---------------------------------------------------------------------------
+if(TARGET akseq-qt)
+  add_test(NAME gate_ui COMMAND $<TARGET_FILE:akseq-qt> --selftest-ui --exit-after 20000)
+  set_tests_properties(gate_ui PROPERTIES TIMEOUT 60)
+endif()
+
+# AUDIT 04 T-10: ctest's default timeout is 1500 s per test. The long decoders/renders get an explicit
+# bound so a hang names itself in minutes, not half an hour. (Not every test yet -- the rest are short.)
+foreach(long_test snes_library_scope playback_window gate_mcp_transport mml_roundtrip ff6_loops
+                  ff5_walkable_export)
+  if(TEST ${long_test})
+    set_tests_properties(${long_test} PROPERTIES TIMEOUT 300)
+  endif()
+endforeach()

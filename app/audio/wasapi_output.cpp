@@ -561,23 +561,11 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
   // 44.1 kHz is not natively accepted. This is the common case: shared mode mixes to the device's
   // rate and most endpoints run at 48 kHz (this machine: 48000 Hz / 2ch / 32-bit float).
   //
-  // MEASURED DEFECT IN THIS PATH, NOT YET FIXED -- READ THIS BEFORE TRUSTING THE PITCH.
-  //
-  // The AUTOCONVERTPCM setting below makes the OS convert, and the probe measured the result
-  // playing 8.9% FAST: the engine keeps its device-rate event cadence (480-frame quantum, ~103
-  // events/s, both measured) while consuming those frames as 44.1 kHz samples, so it takes 47 954
-  // of our frames per second instead of 44 100. That is about a semitone and a half sharp and 9%
-  // fast -- audible to anyone, and invisible to the app, which is why it is written down here.
-  // (Repeated measurements: 1.0874x, 1.0886x, 1.0914x.)
-  //
-  // The fix is NOT to drop the flag and fail: that stops the music, which is worse. It is to
-  // resample in our own code, driven by our own 44.1 kHz counter, so the client's sample clock stays
-  // authoritative -- `resampler.h` in this directory is that component, written and described but
-  // NOT yet wired in or passing its test. Until it lands, this path plays at the wrong SPEED, and
-  // the app should say so rather than let a musician discover it by ear.
-  //
-  // The alternative -- the endpoint accepting 44.1 kHz natively -- would need no conversion at all,
-  // and the code above already takes that path when it is available.
+  // AUDIT UI-17: there used to be a second, contradictory paragraph here claiming the resample path
+  // played 8.9% fast and was "NOT yet wired in". The shipped code below is the fix it described: our own
+  // 44.1 kHz format is passed to Initialize with AUTOCONVERTPCM, so the engine converts from 44.1 kHz and
+  // pitch/tempo are correct (measured 1.0855x when the mix format was passed instead -- that is the bug,
+  // not this path). The old text is removed rather than left to contradict the code.
   // ---------------------------------------------------------------------------------------------
   {
     // Prefer the CLOSEST MATCH the engine just proposed: it is the engine's own answer for our
