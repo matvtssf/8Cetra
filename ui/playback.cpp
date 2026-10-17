@@ -521,7 +521,11 @@ long long Playback::auditionTailEnergy() {
 }
 
 void Playback::stopAudition() {
-  std::lock_guard<std::mutex> lock(auditionMutex_);
+  // UNIQUE_LOCK, not lock_guard: the key-off re-render below is the expensive part (a full 8 s Player
+  // render), and AUDIT UI-04 is that it ran while holding the audio mutex -- stalling the device thread for
+  // the whole render, which is audible exactly when the user asked for a smooth ring-out. The render now
+  // happens with the mutex RELEASED; all shared state is still read and written only while it is held.
+  std::unique_lock<std::mutex> lock(auditionMutex_);
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   const std::size_t available = auditionPcm_.size() / 2;
   const std::size_t pos = auditionPos_;
@@ -557,6 +561,10 @@ void Playback::stopAudition() {
     options.bank = auditionBank_;
     options.image = auditionImage_;
     options.loop = false;
+    // RELEASE THE AUDIO MUTEX FOR THE RENDER (UI-04). Everything the render needs has been copied above;
+    // nothing shared is touched until the lock is retaken. The device thread keeps mixing the OLD buffer
+    // during this window, which is correct: it is the same audio the re-render reproduces up to `pos`.
+    lock.unlock();
     akseq::play::Player player(released, options);
     std::vector<std::int16_t> full(kAuditionFrames * 2, 0);
     player.render(full.data(), kAuditionFrames);
@@ -568,6 +576,12 @@ void Playback::stopAudition() {
       std::fprintf(stderr, "audition key-off: released at frame %zu (%d ticks), tail energy %lld\n", pos,
                    noteTicks, tail);
     }
+    // RETAKEN ONLY TO SWAP. The cursor advanced while the render ran (the device kept mixing the old
+    // buffer), so the resume point is the LIVE position, not the one captured before the render. The new
+    // buffer is identical to the old one up to `pos`, so rewinding from the live position by the same
+    // kKeyOffRewindFrames preserves the no-hole/no-repeat behaviour the comment below describes.
+    lock.lock();
+    const std::size_t resumeFrom = auditionPos_;
     auditionPcm_ = std::move(full);
     // RESUME BEHIND THE CURSOR, not at it. `auditionPos_` is advanced by the MIXER, which renders a whole device
     // buffer at a time, so it is ahead of what the user is hearing by one or two buffers. Resuming exactly at it
@@ -575,7 +589,7 @@ void Playback::stopAudition() {
     // words: *"when it's shut off, it cuts the sound for a couple ticks and then the reverb does the reverb
     // tail."* Rewinding by more than one buffer re-plays a couple of milliseconds instead of losing them, and a
     // repeat that short is inaudible where a hole is not.
-    auditionPos_ = pos > kKeyOffRewindFrames ? pos - kKeyOffRewindFrames : 0;
+    auditionPos_ = resumeFrom > kKeyOffRewindFrames ? resumeFrom - kKeyOffRewindFrames : 0;
     ++auditionRingOuts_;
     return;  // the channel stays active; the release and the reverb play out
   }
