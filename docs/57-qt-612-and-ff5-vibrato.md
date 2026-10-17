@@ -734,3 +734,90 @@ Stated plainly so the next round starts where this one stopped, not from scratch
 Reproduction commands for every number above are in the sections that state them; the probes live in `tools/ff5/diagnostics/` (with their own README):
 `tools/ff5/diagnostics/ff5_oracle_pitch.py`, `tools/ff5/diagnostics/ff5_lfo_census.cpp`, `tools/ff5/diagnostics/ff5_tuning_dump.cpp`,
 `tools/ff5/diagnostics/ff5_mcp.py`, `tools/ff5/diagnostics/ff5_loops.py` and `tools/ff5/diagnostics/ff5_export_1to1.py`.
+## 15. FF5's sample loops now use FF6's exact schema, and FF6's builder was not touched
+
+The user's report was "FF5's samples don't loop correctly", and the instruction was explicit: *"update the FF5
+samples to follow FF6's schema ... just copy FF6's implementation of the sample conversion"*, *"I asked you to
+fix FF5's samples not change FF6's"*.
+
+### 15.1 What was wrong with FF5's loops
+
+FF5's builder resampled every row to 44100 Hz and then chose the loop start by a **seam search**
+(`chooseLoopStartBlock`) within a tuning budget. The loop length was therefore almost never a whole number of
+source periods, and the builder PAID FOR THAT with a cents correction on the articulation — up to 57 cents
+uncapped and 22 under the budget. A wrap that is not a whole period is a discontinuity, and a pitch correction
+that hides the length error is an admission of it.
+
+### 15.2 What FF6 does (docs/49 sections 15–17), and what FF5 does now
+
+FF6 solves the loop EXACTLY and lets the RATE be the dependent variable:
+
+* both ends must land on the PSX grid — a repeat address is a 16-byte block and the encoder stores 28 samples
+  per block, so the start AND the sample end have to be multiples of 28;
+* route A keeps the cartridge's 32000 Hz when the grid already allows it (no resampling at all, no pitch
+  offset); route B picks `R = 896000 / g`, which puts both ends on the grid by construction;
+* whole copies of the loop body are appended so the loop can be a whole number of periods;
+* the wrap is then a splice of the same phase, so the cents correction has nothing left to say;
+* the stored rate is folded into the articulation — whole semitones into `unityKey`, the remainder into
+  `fineTuneCents` — because the SPU pitch register's 0x1000 means "the recorded rate" only for 44100 Hz.
+
+FF5 now uses the same `ExactLoopPlan`, the same encoder and the same rate-fold law. MEASURED on The Battle's
+bank: **40 articulations, 25 looped, 2 on route A (32000 Hz), 23 rate-moved onto the grid, 175 loop-body copies
+appended, and no looped row carries a loop pitch correction any more.**
+
+### 15.3 The one place FF5 cannot simply copy FF6: the gcd is not the only legal divisor
+
+FF6's `planExactLoop` uses `g = gcd(length, start)` and nothing else. For FF6's library that is enough, because
+its gcds are 16 or 32 (giving 56000 and 28000 Hz). Measured over FF5's 25 looped rows, that rule **fails
+eleven**:
+
+| rows | gcd | rate FF6's rule would force |
+| --- | --- | --- |
+| 17, 18, 30, 34 | 48 | 18666 Hz |
+| 14, 21, 33, 40 | 64 | 14000 Hz |
+| 22, 31 | 144 | 6222 Hz |
+| 26 | 288 | 3111 Hz |
+
+FF6's builder REFUSES the whole bank when a row cannot be placed. For FF5 that would refuse The Battle and six
+other songs. **Every divisor of the gcd is also a legal alignment** — `d | start` and `d | length` both follow
+from `d | gcd` — so FF5 searches divisors instead of only the gcd, and then prefers the rate closest to the
+cartridge's own 32000 Hz. All 25 rows solve exactly, at 28000–56000 Hz (`scratch/lead/ff5_rates2.py` recomputes
+the table from the library header). `d = 28` is route A and falls out of the same search rather than being
+special-cased. That search is FF5's own function, `ff5PlanExactLoop`.
+
+### 15.4 FF6 is untouched, and that is verified
+
+The working file's FF6 builder, from `buildFf6BankForImport(` to EOF, is **byte-identical to HEAD** (compared
+line by line, and `git diff` contains no changed line mentioning any FF6 identifier). An earlier attempt in this
+round factored three of FF6's constants out to share them with FF5, and the user's reaction was unambiguous;
+that attempt was reverted in full. FF5's bounds (`kFf5LoopRateMin/Max`, `kFf5LoopMaxCopies`) are deliberately
+DUPLICATED copies of FF6's values, with a comment saying so, precisely so FF6's code can stay read-only.
+
+### 15.5 The defect the test found: per-slot tuning copies lost the rate fold
+
+The bank's per-slot tuning copies re-set `unityKey` from the slot's own tuning word, which no longer carries the
+stored-rate fold. MEASURED before the fix: the tuning check reported a worst deviation of **801 cents** — about
+the 28000 Hz fold — on the nine slots that carry a tuning word. The copy path now re-derives the fold from the
+articulation's own `storedRateHz`; the same measurement is **1 cent**.
+
+Two expectations in `tests/ff5_bank.cpp` changed with the schema, because the articulation's fields now mean
+what they mean for FF6: the "reconstructs 69 - t" check and the 63..75 unity-key band check both remove the
+stored-rate fold first. FF6's own `tests/ff6_tuning.cpp` restates the same law for the same reason — not calling
+the builder's helper, so the check cannot agree with a bug in it.
+
+### 15.6 Verification
+
+* `ctest`: **84/84**, 100%. Zero warnings.
+* `ff5_bank`: **110 checks, 0 failures**.
+* In the shipped path: `akseq-qt.exe --rom <FF5> --snes-song 6 --replace-bank --selftest-reverb-bank` prints
+  "FF5 bank: 40 articulation(s) (25 looped, 15 one-shot) ... 2 kept 32000 Hz (route A), 23 had their rate MOVED
+  onto the 28-sample grid (route B), 175 whole loop-body copies ... no looped row needs a pitch correction",
+  "bank in use: FF5 sample bank (40 articulations)", and the self-test PASSES.
+
+### 15.7 What is still open
+
+* The loop extension multiplies sample length for short-bodied rows (row 18 needed 30 copies). The bank is
+  256,192 bytes of SPU-ADPCM, which fits the SPU's 512 KB, but a listener should confirm the extended rows do not
+  dull or click — the wrap is now phase-exact, which is the part that was wrong.
+* `storedRateHz` is now a field FF5's bank depends on; a future change that resamples without folding the rate
+  would be silent except for the tuning check, which is why it removes the fold explicitly.
