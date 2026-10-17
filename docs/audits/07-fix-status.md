@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **19 / 20** | CORE-11 (generated table in public header) — deliberate refactor deferred |
 | `03-ui-app-bugs.md` | **23 / 27** | UI-04 remainder (render still on the GUI thread), UI-22/25 |
-| `04-tests-tools-build-bugs.md` | **27 / 55** | H-01/H-04 (root clutter, deletion-only) and the remaining MEDIUM/LOW |
+| `04-tests-tools-build-bugs.md` | **28 / 55** | H-04 remainder (root files kept locally) and the remaining MEDIUM/LOW |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -93,6 +93,27 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
 | T-08 | `ff5_convert` and `ff5_adsr_conversion` return 3 when any named FF5 fixture is absent, so a partial fixture set is SKIP, not PASS | `ad7a957` |
 | T-14 | nine tests no longer rely on the source tree as CWD: seven FF6 tests use `AKSEQ_FF6_DIR`, `ff5_walkable_export` uses `AKSEQ_FF5_DIR`, and `snes_auto_bank`/`ff8_import` (already absolute) lost their `WORKING_DIRECTORY`. `snes_import_driver` keeps it deliberately — its driver reads relative fixture names, matching the shipped application | `e6ede36` |
+| H-01 | deleted 314 root `*.obj` (115 MB) and completed the approved rotation: 146 dist zips removed (newest kept), stale build trees removed (incl. 2.6 GB `build-verify-debug`), LOOPAUDITION/test.cwz removed; ~5.6 GB reclaimed | `f805a10` |
+| H-04 (partial) | root audio/screenshots/Cakewalk autosave quarantined under `scratch/_cleanup_quarantine/`, reference MIDIs moved to `scratch/reference-midi/`, `test.mid` and `FF7PSF/instruments.txt` untracked. Remaining root files are the local settings file, theme.qss, test.mid (ignored) and docs | `f805a10` / `0ffffa1` |
+
+## Cleanup executed (approved 2026-10-17)
+
+Measured, then rotated with a keep-newest policy; every delete was resolved and checked to be inside the
+repository. **Deletions reclaimed ~5,623 MB**, plus 115 MB of root objects.
+
+| Target | Action |
+|---|---|
+| `dist/` | 147 zips → newest only (`8Cetra-bd585d7`), its `.sha256`, and the current `dist/8Cetra` folder |
+| Build trees | kept `build-ui`; deleted `build-check`, `build-mcp`, `build-nes`, `build-release`, `build-verify-release`, `build-verify-debug` (2,631 MB alone) |
+| Root `*.obj` | all 314 deleted (regenerable host objects) |
+| `LOOPAUDITION/`, `test/test.cwz`, `PSF/single_note_test.minipsf` | deleted |
+| Root WAVs/PKFs, screenshots, Cakewalk autosave | moved to `scratch/_cleanup_quarantine/` (not destroyed) |
+| Reference MIDIs | moved to `scratch/reference-midi/` |
+| `test.mid`, `FF7PSF/instruments.txt` | untracked; files remain locally and are ignored |
+
+Scratch itself stays: its largest files (`ff5_voice_pitch.jsonl`, the FF8 traces) are cited by docs
+01/44/62/63, so deleting them would break the evidence trail. H-02's search cost is fixed by `.ignore`/
+AGENTS.md 6a instead. Docs de-bloat is the remaining cleanup item.
 
 ## Verification at this snapshot
 
