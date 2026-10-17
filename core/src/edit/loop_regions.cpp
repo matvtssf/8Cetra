@@ -136,7 +136,8 @@ Result<LoopMove> moveLoopRegion(Sequence& sequence, const LoopRegion& region,
     // would put "moved 0 ticks" in front of a user who just dragged something.
     return fail(Code::UnsupportedValue, "moveLoopRegion: a move of zero ticks is not a move");
   }
-  auto& events = sequence.tracks[region.track].events;
+  auto& track = sequence.tracks[region.track];
+  auto& events = track.events;
 
   // Find the pair exactly as the reader and `setLoopCount` do, matching the region's own ticks so a stale
   // region cannot rewrite whichever pair now sits where it used to.
@@ -205,17 +206,37 @@ Result<LoopMove> moveLoopRegion(Sequence& sequence, const LoopRegion& region,
                 "moveLoopRegion: no reachable distance exists for this region's predecessor");
   }
 
-  // Write the advance DIRECTLY. The table value IS the encoding, so re-snapping afterwards would destroy
-  // the conserved sum — the bug the note move hit and had to be rewritten for.
-  events[pred].deltaTime = predNew;
-  events[pred].duration = predNew;
+  // Write the advance AND THE BYTE THAT ENCODES IT (audit CORE-02). For a Note/Tie/Rest the length is
+  // not in `raw[]` -- it is the low part of the opcode (`opcode = pitchClass * 11 + deltaIndex`,
+  // akako_seq.cpp:309), and `akao::encode` writes `e.opcode`. Changing only `deltaTime` left the model
+  // and the bytes disagreeing: export re-emitted the old length, and a re-decode produced different
+  // ticks from the edited model. The pitch class is preserved and the new delta index is written into
+  // its low digit, which is exactly `song_edit`'s `setDelta` rule.
   const auto table = codec::akao::deltaTimeTable();
+  int newIndex = -1;
   for (std::size_t i = 0; i < table.size(); ++i) {
     if (static_cast<std::int32_t>(table[i]) == predNew) {
-      if (!events[pred].raw.empty()) events[pred].raw[0] = static_cast<std::uint8_t>(i);
+      newIndex = static_cast<int>(i);
       break;
     }
   }
+  if (newIndex < 0) {
+    return fail(Code::UnsupportedValue,
+                "moveLoopRegion: the chosen advance has no delta-table index");
+  }
+  Event& predecessor = events[pred];
+  // Keep the decoder's duration relation (the two-tick gate cut, or none on a slurred/legato track)
+  // instead of assuming `duration = delta`, which made the drawn note two ticks too long.
+  const int durationAdjustment = predecessor.duration - predecessor.deltaTime;
+  const std::uint8_t pitchClass = static_cast<std::uint8_t>(predecessor.opcode / 11u);
+  const std::uint8_t newOpcode = static_cast<std::uint8_t>(pitchClass * 11u + newIndex);
+  if (newOpcode > 0x99) {  // 0x00..0x99 are the timed note/tie/rest bytes; nothing else advances time
+    return fail(Code::UnsupportedValue,
+                "moveLoopRegion: the predecessor is not a timed note, tie or rest");
+  }
+  predecessor.opcode = newOpcode;
+  predecessor.deltaTime = predNew;
+  predecessor.duration = predNew + durationAdjustment;
 
   // Rebuild every tick from the running sum. This is what makes the operation coherent: an event's tick IS
   // the sum of the advances before it, so changing one advance moves that event and all after it, and
@@ -225,6 +246,9 @@ Result<LoopMove> moveLoopRegion(Sequence& sequence, const LoopRegion& region,
     tick += e.deltaTime;
     e.tick = tick;
   }
+  // The track's declared end follows the same sum (audit CORE-02: it was left stale, so the track length
+  // and the loop point disagreed with the events after a move).
+  track.endTick = tick;
 
   LoopMove move;
   move.requestedTicks = deltaTicks;

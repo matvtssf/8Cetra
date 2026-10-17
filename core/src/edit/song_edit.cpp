@@ -949,9 +949,28 @@ int soundingLengthFor(int deltaTime, int previousDeltaTime, int previousDuration
 // Branch destinations move too. A branch is an offset into the same image, so leaving it behind would
 // silently retarget a jump at whatever byte slid into its place.
 bool shiftFrom(Sequence& seq, std::uint32_t at, int delta) {
+  // THE SIZE CHECK COMES FIRST, AND THAT ORDER IS THE FIX FOR CORE-03.
+  //
+  // This used to move every track, event and branch offset and only then test the 16-bit size field.
+  // At ~64 KB a control insert whose span crossed 0xFFFF returned false AFTER the model had already
+  // been shifted, so the caller reported "edit failed" while the in-memory sequence disagreed with
+  // its own bytes. A requested shift that cannot be represented must leave the model untouched.
+  const std::int64_t newSize = static_cast<std::int64_t>(seq.size) + delta;
+  if (newSize < 0 || newSize > 0xFFFF) return false;
+
   for (auto& track : seq.tracks) {
     if (track.offset >= at) {
       track.offset = static_cast<std::uint32_t>(static_cast<std::int32_t>(track.offset) + delta);
+    }
+    // CORE-04: the loop pair is stored as BYTE OFFSETS (akao_seq.h:140-144), and the Player resolves
+    // the loop start by taking the first event whose offset is >= loopPoint (player.cpp:508-514).
+    // Leaving these behind after a length-changing edit made playback wrap at the event BEFORE the
+    // real loop start. Zero means "no loop"/"no end", so it is left alone.
+    if (track.loopPoint >= at && track.loopPoint > 0) {
+      track.loopPoint = static_cast<std::uint32_t>(static_cast<std::int32_t>(track.loopPoint) + delta);
+    }
+    if (track.loopEnd >= at && track.loopEnd > 0) {
+      track.loopEnd = static_cast<std::uint32_t>(static_cast<std::int32_t>(track.loopEnd) + delta);
     }
     for (auto& e : track.events) {
       if (e.offset >= at) {
@@ -962,14 +981,8 @@ bool shiftFrom(Sequence& seq, std::uint32_t at, int delta) {
       }
     }
   }
-  const std::int32_t size = static_cast<std::int32_t>(seq.size) + delta;
-  // The size field is 16 bits, so the sequence cannot grow past 65535 bytes however much room the
-  // image around it has. Truncating here would write a header describing a different sequence than
-  // the bytes beside it, which is the kind of corruption that only shows up as a decode failure much
-  // later. Refused instead, at the call site, before anything is mutated.
-  if (size < 0 || size > 0xFFFF) return false;
-  seq.size = static_cast<std::uint16_t>(size);
-  seq.length = static_cast<std::uint32_t>(size) + 0x10u;
+  seq.size = static_cast<std::uint16_t>(newSize);
+  seq.length = static_cast<std::uint32_t>(newSize) + 0x10u;
   return true;
 }
 

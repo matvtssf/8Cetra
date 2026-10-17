@@ -41,6 +41,10 @@ target_compile_definitions(akao_encode PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXT
 # without a single song file and run on any machine.
 add_executable(edit_undo edit_undo.cpp)
 target_link_libraries(edit_undo PRIVATE akseq_core)
+# Length-changing edit invariants (audit CORE-03/CORE-04): a refused insert must not mutate the model, and
+# a successful one must move the track's loop byte offsets. Fixture-free.
+add_executable(edit_shift edit_shift.cpp)
+target_link_libraries(edit_shift PRIVATE akseq_core)
 
 # Arrangement layout for the two-pane editor. No fixtures: it is pure geometry over a
 # Sequence, so it must be provable without a song file.
@@ -427,7 +431,7 @@ target_link_libraries(instrument_names PRIVATE akseq_core)
 target_compile_options(instrument_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_names COMMAND instrument_names)
 
-foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog encoding settings)
+foreach(tgt psf_robustness unit_checks akao_encode edit_undo edit_shift song_layout loc_catalog encoding settings)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)
   else()
@@ -439,6 +443,7 @@ endforeach()
 add_test(NAME robustness_psf_container COMMAND psf_robustness)
 add_test(NAME unit_known_answers COMMAND unit_checks)
 add_test(NAME edit_undo COMMAND edit_undo)
+add_test(NAME edit_shift COMMAND edit_shift)
 add_test(NAME song_layout COMMAND song_layout)
 add_test(NAME loc_catalog COMMAND loc_catalog)
 add_test(NAME encoding COMMAND encoding)
