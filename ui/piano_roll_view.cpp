@@ -1028,11 +1028,10 @@ void PianoRollView::ensureStaticCache() {
     if (!box.visible) continue;
     ++lastNotesPainted_;
 
-    const QColor trackBase = theme_.trackColour(static_cast<int>(note.track));
+    const QColor instBase = theme_.instrumentColour(note.program);
     // The slur is also an indicator on the notes, matching the notes' colours.
-    // Rather than forcing all slurred notes to a single brown tint across all tracks, derive the slurred
-    // note's highlight from the note's own track color so it matches the note's identity.
-    const QColor base = note.inSlur ? theme_.slurNoteColour(static_cast<int>(note.track)) : trackBase;
+    // Derived from the active instrument color so notes remain visually grouped by instrument.
+    const QColor base = note.inSlur ? theme_.slurInstrumentColour(note.program) : instBase;
     // AND IT OVERLAPS THE NOTE BEFORE IT. A slur is "no gap and no new attack", so the slurred note is
     // drawn a few pixels wider on the left, running into the note it bends from instead of touching it
     // edge to edge. See the constants: this is a drawing convention, not a timing claim.
@@ -1100,19 +1099,19 @@ void PianoRollView::ensureStaticCache() {
         p.save();
         if (bent) p.setClipPath(shape, Qt::IntersectClip);
         p.setPen(Qt::NoPen);
-        p.setBrush(theme_.slurHeldColour(static_cast<int>(note.track)));
+        p.setBrush(theme_.slurHeldInstrumentColour(note.program));
         p.drawRect(QRect(hx, r.top() + 1, hw, std::max(1, r.height() - 2)));
         p.restore();
       }
     }
 
-    // The 1px track rim, so the colour change does not hide which track the note is on — BUT ONLY WHERE
+    // The 1px instrument rim, so the colour change does not hide which instrument the note is on — BUT ONLY WHERE
     // THERE IS ROOM FOR IT. A rim needs two pixels of the block's width to itself, so on a slurred 1-3px
     // note the rim would BE the block and the colour change would vanish: measured on "Still More Fighting"
     // at the working zoom, where the slur runs are sixteenth notes 1-3px wide, the notes came out looking
     // pink with an amber edge — the reverse of what the user asked for. Below the threshold the fill wins.
     if (note.inSlur && r.width() >= 7 && r.height() >= 7) {
-      p.setPen(QPen(trackBase, 1.0));
+      p.setPen(QPen(instBase, 1.0));
       p.setBrush(Qt::NoBrush);
       // The rim traces the shape that was FILLED: on a bent note that is the bend, not the old rectangle.
       if (bent) {

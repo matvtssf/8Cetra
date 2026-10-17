@@ -213,6 +213,11 @@ struct Theme {
   [[nodiscard]] QColor slurNoteColour(int track) const;
   [[nodiscard]] QColor slurHeldColour(int track) const;
 
+  // Colors grouped by active instrument (program) rather than track number:
+  [[nodiscard]] QColor instrumentColour(int program) const;
+  [[nodiscard]] QColor slurInstrumentColour(int program) const;
+  [[nodiscard]] QColor slurHeldInstrumentColour(int program) const;
+
   QFont uiFont(int pointSizeDelta = 0, bool bold = false) const;
   // AUDIT UI-25: the MML pane's monospaced face and point size lived in mml_view.cpp. One Theme means one
   // place for the family and the size, even when the family is the OS's fixed font.

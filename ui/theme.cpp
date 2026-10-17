@@ -255,6 +255,18 @@ QColor Theme::slurHeldColour(int track) const {
   return trackColour(track).darker(130);
 }
 
+QColor Theme::instrumentColour(int program) const {
+  return trackColour(program);
+}
+
+QColor Theme::slurInstrumentColour(int program) const {
+  return instrumentColour(program).lighter(118);
+}
+
+QColor Theme::slurHeldInstrumentColour(int program) const {
+  return instrumentColour(program).darker(130);
+}
+
 QString Theme::dialogStyleSheet() const {
   // Colours come from this Theme and nowhere else: %1 panel, %2 text, %3 pane, %4 border, %5 control,
   // %6 control hover, %7 textDim, %8 accent, %9 panelAlt, %10 accentHover, %11 textFaint.

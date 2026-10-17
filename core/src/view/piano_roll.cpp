@@ -69,6 +69,7 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     int key;
     std::size_t track;
     std::size_t eventIndex;
+    int program = 0;
     // --- the slur figure, filled in below (see the note on NoteRect's own fields) ---------------
     bool inSlur = false;
     bool slurredInto = false;
@@ -107,8 +108,19 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     // THE SLIDE OFFSET `0xA4`'s DELTAS HAVE ACCUMULATED TO, cleared at every note — the driver clears it
     // at a note-on, so the first slide on a note is measured from the note's own pitch.
     int slideOffset = 0;
+    int currentProgram = 0;
+    for (const Event& ev : events) {
+      if (ev.opcode == 0xA1 || ev.opcode == 0xF2) {
+        currentProgram = ev.operand;
+        break;
+      }
+    }
     for (std::size_t i = 0; i < events.size(); ++i) {
       const Event& e = events[i];
+      if (e.opcode == 0xA1 || e.opcode == 0xF2) {
+        currentProgram = e.operand;
+        continue;
+      }
       if (e.opcode == 0xA4 || e.opcode == 0xD6) {
         // 0xA4 PitchSlide (FF7) and $D6 (its FF5 source) both carry (length, signed semitones). Recorded
         // and attached after the walk — see `PendingSlide`.
@@ -159,8 +171,10 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
       // short before the next note starts", and 889 of Barret's Theme's 1193 notes were affected. docs/10 §10.5:
       // "the duration encodes the full span, and the two-tick cut is the driver's, not the file's". Ties are
       // included, so a tied note is drawn through its whole written span.
-      raw.push_back(Raw{static_cast<std::uint32_t>(std::max(e.tick, 0)),
-                        static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i});
+      Raw noteRaw{static_cast<std::uint32_t>(std::max(e.tick, 0)),
+                  static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i};
+      noteRaw.program = currentProgram;
+      raw.push_back(std::move(noteRaw));
       lastNote = raw.size() - 1;
     }
   }
@@ -326,6 +340,7 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     rect.heldFromTick = n.heldFromTick;
     rect.heldToTick = n.heldToTick;
     rect.pitchSlides = n.slides;  // already in the order the slides were met, which is tick order
+    rect.program = n.program;
     layout.notes.push_back(rect);
   }
 

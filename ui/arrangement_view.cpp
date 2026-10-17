@@ -40,7 +40,7 @@ constexpr int kRulerHeight = 22;
 
 // The label column's own parts, measured from the column's LEFT edge. `labelWidth_` is 236, which is
 // what these have to fit inside; the row reads `N  <instrument>  [level]  <pan knob>  [M][S][W]`.
-constexpr int kNumberWidth = 16;
+constexpr int kNumberWidth = 18;
 constexpr int kNameMin = 48;
 // The level bar and the pan knob's grab area. The level is 44px rather than the 48 the two-pot row used
 // and the pan 40 rather than 48, because the row now also carries the W button and everything still has
@@ -450,7 +450,7 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
   //
   // `mixer row: noOverlap` in `--selftest-ui` is what found this; it asserts the row's parts are disjoint,
   // which no check of the row's ORDER could see.
-  parts.name = QRect(nameLeft, cy - 8, std::min(kNameMin, std::max(0, nameRight - nameLeft)), 16);
+  parts.name = QRect(nameLeft, cy - 8, std::max(0, nameRight - nameLeft), 16);
   return parts;
 }
 
@@ -806,72 +806,79 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     // ---- the label column: N  <instrument>  <pan pot>  [M][S][W] ----
     const RowParts parts = rowPartsFor(row);
 
-    p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
-    p.drawText(parts.number, Qt::AlignLeft | Qt::AlignVCenter, QString::fromStdString(row.label));
+    if (labelWidth_ >= parts.number.right()) {
+      p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
+      p.drawText(parts.number, Qt::AlignLeft | Qt::AlignVCenter, QString::fromStdString(row.label));
+    }
 
-    // The INSTRUMENT NAME, which is what the user asked the row to carry. Falls back to the channel
-    // number rather than to an empty field: a row whose name is blank reads as "no instrument", which is
-    // a different and usually wrong statement.
     const std::size_t trackIndex = row.track;
-    const std::string fallback = std::string("ch ") + row.label;
-    const std::string& name = (trackIndex < instrumentNames_.size() && !instrumentNames_[trackIndex].empty())
-                                  ? instrumentNames_[trackIndex]
-                                  : fallback;
-    p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
-    p.drawText(parts.name, Qt::AlignLeft | Qt::AlignVCenter,
-               QFontMetrics(theme_.uiFont(-1)).elidedText(QString::fromStdString(name),
-                                                         Qt::ElideRight, parts.name.width()));
+    const bool labelsFit = (parts.levelTrack.left() >= parts.number.right() + kPartGap);
+    if (labelsFit) {
+      // The INSTRUMENT NAME, which is what the user asked the row to carry. Falls back to the channel
+      // number rather than to an empty field: a row whose name is blank reads as "no instrument", which is
+      // a different and usually wrong statement.
+      const std::string fallback = std::string("ch ") + row.label;
+      const std::string& name = (trackIndex < instrumentNames_.size() && !instrumentNames_[trackIndex].empty())
+                                    ? instrumentNames_[trackIndex]
+                                    : fallback;
+      p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
+      if (parts.name.width() > 0) {
+        p.drawText(parts.name, Qt::AlignLeft | Qt::AlignVCenter,
+                   QFontMetrics(theme_.uiFont(-1)).elidedText(QString::fromStdString(name),
+                                                             Qt::ElideRight, parts.name.width()));
+      }
 
-    // The per-track LEVEL, back in the row where the controls now live. NO COLOURS FOR VOLUME AMOUNTS —
-    // the user: "no colours for volume amounts, the pan pot looks good, we will keep that colour, the
-    // volume value should use that colour as well." So the fill uses the pan pot's own rule: the override
-    // colour when the user has set one, the accent when the song's own value stands, dimmed when muted.
-    p.fillRect(parts.levelTrack, theme_.panelBg);
-    p.setPen(theme_.border);
-    p.drawRect(parts.levelTrack.adjusted(0, 0, -1, -1));
-    p.setPen(Qt::NoPen);
-    const QColor mixerInk =
-        muted ? theme_.textFaint
-              : (trackGain(static_cast<int>(row.track)) >= 0 ? theme_.soloed : theme_.accent);
-    p.fillRect(parts.levelFill, mixerInk);
+      // The per-track LEVEL, back in the row where the controls now live. NO COLOURS FOR VOLUME AMOUNTS —
+      // the user: "no colours for volume amounts, the pan pot looks good, we will keep that colour, the
+      // volume value should use that colour as well." So the fill uses the pan pot's own rule: the override
+      // colour when the user has set one, the accent when the song's own value stands, dimmed when muted.
+      p.fillRect(parts.levelTrack, theme_.panelBg);
+      p.setPen(theme_.border);
+      p.drawRect(parts.levelTrack.adjusted(0, 0, -1, -1));
+      p.setPen(Qt::NoPen);
+      const QColor mixerInk =
+          muted ? theme_.textFaint
+                : (trackGain(static_cast<int>(row.track)) >= 0 ? theme_.soloed : theme_.accent);
+      p.fillRect(parts.levelFill, mixerInk);
 
-    // The PAN KNOB — the same control the envelope pane's ADSR values use (`ui/knob.cpp`'s shared face),
-    // per the user: "we have a knob style already in the sample/instrument tab, feel free to utilize it."
-    // 0..127 with 64 as centre; the value it shows follows `parts.panValue`, which is the override when
-    // one exists and the song's live pan otherwise.
-    const int knobSize = std::clamp(rowHeightPx() - 6, 10, kKnobMax);
-    const QRectF knobDisk(parts.panTrack.center().x() - knobSize / 2.0,
-                          parts.panTrack.center().y() - knobSize / 2.0, knobSize, knobSize);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    paintKnobFace(p, knobDisk, theme_,
-                  static_cast<double>(parts.panValue) / 127.0, mixerInk,
-                  knobSize >= 14 ? 2.0 : 1.0);
-    p.setRenderHint(QPainter::Antialiasing, false);
+      // The PAN KNOB — the same control the envelope pane's ADSR values use (`ui/knob.cpp`'s shared face),
+      // per the user: "we have a knob style already in the sample/instrument tab, feel free to utilize it."
+      // 0..127 with 64 as centre; the value it shows follows `parts.panValue`, which is the override when
+      // one exists and the song's live pan otherwise.
+      const int knobSize = std::clamp(rowHeightPx() - 6, 10, kKnobMax);
+      const QRectF knobDisk(parts.panTrack.center().x() - knobSize / 2.0,
+                            parts.panTrack.center().y() - knobSize / 2.0, knobSize, knobSize);
+      p.setRenderHint(QPainter::Antialiasing, true);
+      paintKnobFace(p, knobDisk, theme_,
+                    static_cast<double>(parts.panValue) / 127.0, mixerInk,
+                    knobSize >= 14 ? 2.0 : 1.0);
+      p.setRenderHint(QPainter::Antialiasing, false);
 
-    // The M and S panels, in the row where the channel is named — the user's `[M] [S]`, in that order,
-    // first in the group and unchanged.
-    p.setBrush(muted ? theme_.muted : theme_.controlBg);
-    p.setPen(Qt::NoPen);
-    p.drawRoundedRect(parts.mute, 2, 2);
-    p.setPen(muted ? theme_.windowBg : theme_.textDim);
-    p.drawText(parts.mute, Qt::AlignCenter, mutedBadge);
+      // The M and S panels, in the row where the channel is named — the user's `[M] [S]`, in that order,
+      // first in the group and unchanged.
+      p.setBrush(muted ? theme_.muted : theme_.controlBg);
+      p.setPen(Qt::NoPen);
+      p.drawRoundedRect(parts.mute, 2, 2);
+      p.setPen(muted ? theme_.windowBg : theme_.textDim);
+      p.drawText(parts.mute, Qt::AlignCenter, mutedBadge);
 
-    p.setBrush(soloed ? theme_.soloed : theme_.controlBg);
-    p.setPen(Qt::NoPen);
-    p.drawRoundedRect(parts.solo, 2, 2);
-    p.setPen(soloed ? theme_.windowBg : theme_.textDim);
-    p.drawText(parts.solo, Qt::AlignCenter, soloBadge);
+      p.setBrush(soloed ? theme_.soloed : theme_.controlBg);
+      p.setPen(Qt::NoPen);
+      p.drawRoundedRect(parts.solo, 2, 2);
+      p.setPen(soloed ? theme_.windowBg : theme_.textDim);
+      p.drawText(parts.solo, Qt::AlignCenter, soloBadge);
 
-    // The W badge, LAST in the row: write mode. Lit in the solo colour when the track's bit is set,
-    // because then a mixer drag WRITES the value into the sequence at the playhead — the one state in
-    // which the row's controls reach the model. It is drawn last because that is where it now sits, so
-    // the painter's order and the row's order are the same thing.
-    const bool writing = (writeMask_ >> row.track) & 1ULL;
-    p.setBrush(writing ? theme_.soloed : theme_.controlBg);
-    p.setPen(Qt::NoPen);
-    p.drawRoundedRect(parts.write, 2, 2);
-    p.setPen(writing ? theme_.windowBg : theme_.textFaint);
-    p.drawText(parts.write, Qt::AlignCenter, writeBadge);
+      // The W badge, LAST in the row: write mode. Lit in the solo colour when the track's bit is set,
+      // because then a mixer drag WRITES the value into the sequence at the playhead — the one state in
+      // which the row's controls reach the model. It is drawn last because that is where it now sits, so
+      // the painter's order and the row's order are the same thing.
+      const bool writing = (writeMask_ >> row.track) & 1ULL;
+      p.setBrush(writing ? theme_.soloed : theme_.controlBg);
+      p.setPen(Qt::NoPen);
+      p.drawRoundedRect(parts.write, 2, 2);
+      p.setPen(writing ? theme_.windowBg : theme_.textFaint);
+      p.drawText(parts.write, Qt::AlignCenter, writeBadge);
+    }
 
     // A separator under the row, so the eye can follow a channel across the timeline.
     p.setPen(theme_.rowLine);
@@ -916,8 +923,20 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       const int h = (row.height < 16) ? 2 : kFixedBlipHeight;
       const int avail = std::max(row.height - h - 4, 1);
 
+      int activeProgram = 0;
+      for (const Event& ev : *eventsSource) {
+        if (ev.opcode == 0xA1 || ev.opcode == 0xF2) {
+          activeProgram = ev.operand;
+          break;
+        }
+      }
+
       for (std::size_t ei = 0; ei < eventsSource->size(); ++ei) {
         const Event& e = (*eventsSource)[ei];
+        if (e.opcode == 0xA1 || e.opcode == 0xF2) {
+          activeProgram = e.operand;
+          continue;
+        }
         if (e.category != Category::Note || e.key < 0) continue;
         const int x0 = scale_->xForTick(e.tick);
         // THE SPAN THE FILE WRITES, TIES INCLUDED — not the driver's two-tick cut.
@@ -934,6 +953,8 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
         const double norm = (highKey == lowKey) ? 0.5 : static_cast<double>(e.key - lowKey) / span;
         const int ny = y + 2 + static_cast<int>(std::round((1.0 - norm) * avail));
         ++lastPaintedBlips_;
+        const QColor blipInk = theme_.instrumentColour(activeProgram);
+        p.setBrush(muted ? blipInk.darker(180) : blipInk);
         p.drawRect(QRect(x0, ny, std::max(1, x1 - x0), h));
       }
     }

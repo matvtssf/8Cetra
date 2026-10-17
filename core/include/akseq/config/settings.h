@@ -164,7 +164,7 @@ inline constexpr int kMaxDividerPercent = 95;
 // are what "the track name needs to expand" can actually use: the row's own controls need about 190 px, and a
 // column wider than half a large window would leave no timeline.
 inline constexpr int kDefaultTimelineOrigin = 236;
-inline constexpr int kMinTimelineOrigin = 120;
+inline constexpr int kMinTimelineOrigin = 32;
 inline constexpr int kMaxTimelineOrigin = 480;
 // `Settings::timelineOrigin` above uses the literal form of this default; if one moves, the other must.
 static_assert(kDefaultTimelineOrigin == 236, "Settings::timelineOrigin's default must match this constant");

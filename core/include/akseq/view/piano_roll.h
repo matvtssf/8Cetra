@@ -82,6 +82,7 @@ struct NoteRect {
   // Index of the source event within `Track::events`. Carried so a front end can turn a click back
   // into a model change — an editor needs the identity of the note, not just where it is drawn.
   std::size_t eventIndex = 0;
+  int program = 0;
 
   // --- THE SLUR FIGURE, which is what the ear hears rather than when a note starts -------------------
   //
