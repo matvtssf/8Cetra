@@ -206,13 +206,18 @@ void ff1Tests() {
     checkEq(tail->operand, 0, "and the curve reaches the pattern's final level inside the note");
     checkEq(tail->tick, 4, "on its own tick, after the note has keyed on at full level");
   }
-  checkOpcode(converted, 0, 8, 0x84, "sq1 tie for the rest of the span");
-  // The 384-tick rest is ONE rest of 192 plus ANOTHER rest of 192 — never a tie.
-  checkOpcode(converted, 0, 9, 0x8F, "sq1 first rest chunk");
-  checkOpcode(converted, 0, 10, 0x8F, "sq1 second rest chunk");
-  if (const Event* rest = at(converted, 0, 10)) {
-    checkEq(rest->category == Category::Rest, true, "both chunks are rests");
+  // THE SQUARE'S 384-TICK REST IS PART OF ITS NOTE, NOT A REST BYTE. The landing extends the sounding
+  // note's span by the rest (`nes_hub.cpp`'s rest branch: docs/36 §2.4, the hardware sustains through a
+  // rest on the squares), so the model's one note is 768 ticks and the codec writes it as a note byte
+  // plus ties - never as a rest, which would cut the tone the game holds. Measured across the corpus by
+  // `tests/nes_volume_audit.exe --corpus`: 507 such rests, 24.7 s of full-level audio that used to be
+  // missing. `tally.rests` for this fixture is therefore 0 and the ties carry both halves.
+  checkOpcode(converted, 0, 8, 0x84, "sq1 tie for the note's second half");
+  checkOpcode(converted, 0, 9, 0x84, "sq1 tie that carries the sustained rest");
+  if (const Event* tie = at(converted, 0, 9)) {
+    checkEq(tie->category == Category::Tie, true, "it is a TIE, not a rest: the tone keeps sounding");
   }
+  checkOpcode(converted, 0, 10, 0x84, "sq1 tie for the last of the sustained span");
   checkOpcode(converted, 0, 11, 0xA1, "sq1 program change from the envelope pattern");
   // The counted loop's end: 0xC9 carries the play count.
   checkOpcode(converted, 0, 12, 0xC9, "sq1 loop until");
@@ -265,8 +270,10 @@ void ff1Tests() {
   checkEq(converted.tally.loopStarts, 1, "tally: one loop start");
   checkEq(converted.tally.loopUntils, 1, "tally: one loop end");
   checkEq(converted.tally.notes, 1, "tally: one note");
-  checkEq(converted.tally.rests, 2, "tally: the long rest became two rest bytes");
-  checkEq(converted.tally.ties, 1, "tally: one tie carried the note's second half");
+  checkEq(converted.tally.rests, 0,
+          "tally: the square's rest is NOT a rest byte - the hardware sustains through it");
+  checkEq(converted.tally.ties, 3,
+          "tally: three ties carry the 768-tick note (192 + 192 + 192 + 192, one byte each)");
   checkEq(converted.tally.programChanges, 1, "tally: the envelope pattern became a program");
   // ALL THREE tracks open in legato mode, including the two whose data is a bare `$FF`: the source
   // events are not empty for them (they carry the End), so they get the flag too. That is also why the

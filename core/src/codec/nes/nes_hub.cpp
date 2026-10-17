@@ -671,6 +671,10 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
   // user's "I'm not hearing any volume expression set for the macros".
   int currentEnvPattern = 0;
   int currentEnvSpeed = 0;
+  // HOW MANY FRAMES SINCE THIS CHANNEL'S LAST NOTE-ON. The driver restarts the volume macro at every
+  // NOTE and never at a rest (docs/36 §2.4), so the envelope position has to keep running across a rest
+  // when the rest is landed as a tie - which is what a square's rest is (see the rest branch below).
+  int framesIntoEnvelope = 0;
 
   for (const Ff1Event& entry : source.events) {
     if (!visited.insert(entry.offset).second) continue;  // a replay: the loop edge carries it
@@ -763,15 +767,75 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
         track.events.push_back(event);
         ++tally.notes;
         if (note.key < 0) ++tally.buggedOctaveNotes;
+        // A NOTE-ON RESTARTS THE MACRO (`Music_ApplyLength` zeroes `ch_envpos`), and the note's own
+        // frames are now behind the envelope position for whatever follows it.
+        framesIntoEnvelope = gatedTriangle ? 0 : note.lengthFrames;
         tick += span;
         continue;
       }
       // REST: the duration is the length table's entry for this code (docs/36 §2.2).
-      const std::int32_t span = masterTick(framesForLength(tempoTable, opcode & 0x0F));
-      Event event = landedEvent(Category::Rest, "Rest", opcode, opcode & 0x0F, tick, span);
-      event.duration = span;
-      track.events.push_back(event);
-      ++tally.rests;
+      const int restFrames = framesForLength(tempoTable, opcode & 0x0F);
+      const std::int32_t span = masterTick(restFrames);
+      // A REST CANNOT SILENCE AN FF1 SQUARE, AND THIS USED TO. docs/36 §2.4: `Music_Rest` silences ONLY
+      // the triangle (`STA CHAN_TRI + ch_freq+1` with $FF) because "rests are really only rests for the
+      // triangle, and are more like 'sustain note' for the squares"; `Music_ApplyLength_Rest` is the
+      // note path with the envelope restart REMOVED, so the square keeps its pitch and its volume macro
+      // steps on through the rest. Emitting an AKAO `Rest` cut the tone dead.
+      //
+      // MEASURED (docs/67 §12.4 #3, `nes_volume_audit --corpus`): 507 square rests across the corpus,
+      // 49.5 s during which the hardware still sounds, 24.7 s of it at full level - Ship 3.63 s, song 9
+      // 10.4 s. That is the user's "things like trills (really fast notes) ... are not correct": a
+      // note/rest alternation IS how this engine writes a repeated figure, and the import turned it into
+      // staccato.
+      //
+      // THE FIX IS TO EXTEND THE NOTE THAT IS SOUNDING, not to insert a tie event: the rest's span is
+      // added to the last note's own duration, so the note byte simply covers it (the codec writes the
+      // extra as ties inside the same note), and the envelope curve continues across it from the
+      // position the driver would be at. A separate tie EVENT would be equivalent in the driver - but
+      // not in the encoder: a note whose span the delta table cannot spell exactly (18 ticks = 16 + 2)
+      // leaves a two-tick hole before the next event, and `insertTimingFiller` fills an unowned gap
+      // with a REST, which cuts the very note the tie was meant to sustain. That is how the first
+      // version of this fix still lost 20 notes in `tests/nes_notes.cpp` (export span 16 against a
+      // model 140). Extending the note moves the leftover to the note's END, where a filler rest is
+      // silent by construction.
+      const bool gatedTriangleRest = source.channel == Ff1Channel::Triangle;
+      if (gatedTriangleRest) {
+        Event event = landedEvent(Category::Rest, "Rest", opcode, opcode & 0x0F, tick, span);
+        event.duration = span;
+        track.events.push_back(event);
+        ++tally.rests;
+      } else {
+        // THE NOTE KEEPS SOUNDING: its span is extended by the rest's, so the note byte simply covers the
+        // rest. Nothing else is emitted.
+        //
+        // THE ENVELOPE CURVE OVER THE REST IS DELIBERATELY NOT EMITTED, and the reason is a limit of the
+        // model rather than of the hardware: the codec writes a note as ONE byte (plus ties) and its
+        // cursor then stands at the note's end, so a control the hub places INSIDE an extended note is
+        // "behind the cursor" and the codec drags it to the note's end (`std::max(tick, event.tick)` in
+        // its Volume branch). Measured on FF1 Ship: emitting the curve over the rest took that song's
+        // round-trip peak error from 4 to 65 units. Holding the last level through the rest is the
+        // approximate that is worth having until the codec can split a note at its interior controls:
+        // the level may sit still where the hardware would step, but the channel no longer goes SILENT,
+        // which was 24.7 s of missing audio across the corpus (docs/67 §12.4 #3).
+        Event* sounding = nullptr;
+        for (auto it = track.events.rbegin(); it != track.events.rend(); ++it) {
+          if (it->category == Category::Note) {
+            sounding = &*it;
+            break;
+          }
+        }
+        if (sounding != nullptr) {
+          sounding->duration += span;
+          sounding->deltaTime += span;
+          ++tally.squareRestsAsTies;
+          if (akseq::base::debugEnvSet("AKSEQ_NES_REST_DEBUG")) {
+            std::printf("hub square rest: tick %d span %d -> note now %d long\n",
+                        static_cast<int>(tick), static_cast<int>(span),
+                        static_cast<int>(sounding->duration));
+          }
+        }
+      }
+      framesIntoEnvelope += restFrames;
       tick += span;
       continue;
     }

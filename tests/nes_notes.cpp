@@ -218,6 +218,22 @@ SongResult measure(const std::vector<std::uint8_t>& rom, int song) {
     const bool percussion = target.tracks[t].voiceKind == akao::VoiceKind::Percussion;
     const NoteDiff diff = compareNotes(notesOfTrack(target.tracks[t]),
                                        notesOfTrack(exported.value.tracks[t]), percussion);
+    if (akseq::base::debugEnvSet("AKSEQ_NES_NOTE_DEBUG") && diff.relengthed != 0) {
+      std::printf("      track %zu: %d re-lengthened\n", t + 1, diff.relengthed);
+      for (int side = 0; side < 2; ++side) {
+        const akao::Track& track = side == 0 ? target.tracks[t] : exported.value.tracks[t];
+        std::printf("        %s events:\n", side == 0 ? "model" : "export");
+        int shown = 0;
+        for (const akao::Event& event : track.events) {
+          if (event.tick > 200 || shown >= 40) break;
+          std::printf("          tick %4d %-14s delta %3d dur %3d key %d\n",
+                      static_cast<int>(event.tick),
+                      event.mnemonic != nullptr ? event.mnemonic : "?", static_cast<int>(event.deltaTime),
+                      static_cast<int>(event.duration), event.key);
+          ++shown;
+        }
+      }
+    }
     if (akseq::base::debugEnvSet("AKSEQ_NES_NOTE_DEBUG") && diff.missing != 0) {
       std::printf("      track %zu: %d model note(s), %d exported, %d missing\n", t + 1,
                   static_cast<int>(notesOfTrack(target.tracks[t]).size()),
@@ -305,6 +321,9 @@ void runCorpus(const std::vector<std::pair<const char*, std::vector<std::uint8_t
   for (const auto& [name, rom] : games) {
     const auto probe = nes::probeNesRom(rom);
     for (int song = 0; song < probe.songCount; ++song) {
+      if (akseq::base::debugEnvSet("AKSEQ_NES_NOTE_DEBUG")) {
+        std::printf("SONG %s %d\n", name, song);
+      }
       const SongResult result = measure(rom, song);
       if (result.notes == 0) continue;
       ++songsMeasured;

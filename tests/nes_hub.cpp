@@ -128,33 +128,42 @@ void shapeTests() {
   // pattern's whole curve collapsed onto the note's own tick and — with the codec's same-tick order
   // putting the curve before the note — the note keyed on with the curve's LAST value, i.e. silence.
   // The user heard it as "the attacks of notes is missing" and "the volumes still aren't 100%".
-  checkEvent(landed, 0, 7, Category::Rest, "Rest", 384, "sq1 rest");
-  checkEvent(landed, 0, 8, Category::Control, "EnvPattern", 768, "sq1 envelope pattern");
-  checkEvent(landed, 0, 9, Category::Control, "EnvSpeed", 768, "sq1 envelope speed");
-  checkEvent(landed, 0, 10, Category::Loop, "LoopUntil", 768, "sq1 loop end");
-  checkEvent(landed, 0, 11, Category::End, "End", 768, "sq1 end");
-  checkEq(static_cast<long long>(landed.sequence.tracks[0].events.size()), 12,
-          "twelve landed events: the replayed body is NOT transcribed twice, plus the curve");
+  // AN FF1 SQUARE'S REST SUSTAINS ITS NOTE, and this fixture is the measurement of that decision.
+  // docs/36 §2.4: a rest silences only the TRIANGLE; for the squares the hardware keeps the tone and its
+  // volume macro running (`Music_ApplyLength_Rest` is the note path with the envelope restart removed).
+  // The landing used to emit `Category::Rest` here, cutting a note the game sustains - docs/67 §12.4 #3
+  // measured 507 such rests and 24.7 s of full-level audio missing across the corpus, which is also how
+  // a note/rest alternation (a repeated figure, a trill) became staccato.
+  //
+  // So a square's rest now emits NO event of its own: it EXTENDS the last note's duration by the rest's
+  // span, and the note byte covers it (the driver never re-attacks). The envelope curve over the rest is
+  // deliberately NOT emitted yet: the codec writes a note as one byte and then stands at the note's end,
+  // so a control the hub places inside an extended note is dragged to the note's end - measured on FF1
+  // Ship, that took the round-trip peak error from 4 to 65 units. Holding the last level is the
+  // approximate that is worth having until the codec can split a note at its interior controls.
+  checkEvent(landed, 0, 7, Category::Control, "EnvPattern", 768, "sq1 envelope pattern");
+  checkEvent(landed, 0, 8, Category::Control, "EnvSpeed", 768, "sq1 envelope speed");
+  checkEvent(landed, 0, 9, Category::Loop, "LoopUntil", 768, "sq1 loop end");
+  checkEvent(landed, 0, 10, Category::End, "End", 768, "sq1 end");
+  checkEq(static_cast<long long>(landed.sequence.tracks[0].events.size()), 11,
+          "eleven landed events: no REST replaced a square's sustain, and no byte was invented for it");
   if (const Event* note = at(landed, 0, 6)) {
     checkEq(note->key, 53, "the note keeps its key (C3 + 5 = F3)");
-    checkEq(note->deltaTime, 384, "192 source frames are 384 master ticks");
-    checkEq(note->duration, 384, "and the note sounds its whole written span");
+    checkEq(note->deltaTime, 768,
+            "192 source frames plus the 192-frame rest that sustains it = 768 master ticks");
+    checkEq(note->duration, 768, "and the note sounds the whole sustained span");
     checkEq(note->raw[0], 0x58, "the source byte is preserved in raw[0]");
     checkEq(note->opcode, 0x58, "and in opcode");
     checkEq(note->operand, 8, "the length code is the operand");
-  }
-  if (const Event* rest = at(landed, 0, 7)) {
-    checkEq(rest->duration, 384, "the rest's span comes from the length table in force");
-    checkEq(rest->raw[0], 0xC8, "the rest keeps its source byte");
   }
   if (const Event* tempo = at(landed, 0, 0)) {
     checkEq(tempo->operand, 0, "$F9 selects length table 0");
     checkEq(tempo->raw[0], 0xF9, "the tempo command keeps its source byte");
   }
-  if (const Event* speed = at(landed, 0, 9)) {
+  if (const Event* speed = at(landed, 0, 8)) {
     checkEq(speed->operand, 0x0C, "$F8's operand reaches the model");
   }
-  if (const Event* pattern = at(landed, 0, 8)) {
+  if (const Event* pattern = at(landed, 0, 7)) {
     // THE PROGRAM IS THE VOICE, NOT THE ENVELOPE. This used to assert 1*16+5 - the envelope pattern
     // index OR'd into the instrument slot - which resolves correctly in replace mode (the bank maps all
     // sixteen slots of a voice onto that voice's one articulation) but is off the key the MAPPER and the
@@ -167,14 +176,14 @@ void shapeTests() {
   }
   // THE LOOP EDGE: normalized count (the source wrote 1, meaning 2 plays) and the destination as
   // the LoopStart's index in this track's events.
-  if (const Event* loopEnd = at(landed, 0, 10)) {
+  if (const Event* loopEnd = at(landed, 0, 9)) {
     checkEq(loopEnd->operand, 2, "the play count is normalized to plays ($D1 = n+1 = 2)");
     checkEq(loopEnd->target, 2, "and the destination is the LoopStart's event index");
     checkEq(loopEnd->raw[0], 0xD1, "the loop command keeps its source byte");
   }
   check(landed.sequence.tracks[0].loops, "the track is marked as looping");
   checkEq(landed.sequence.tracks[0].loopPoint, 2, "loopPoint is the LoopStart's index");
-  checkEq(landed.sequence.tracks[0].loopEnd, 10, "loopEnd is the LoopUntil's index");
+  checkEq(landed.sequence.tracks[0].loopEnd, 9, "loopEnd is the LoopUntil's index");
   checkEq(landed.sequence.tracks[0].endTick, 768,
           "the pass is 384 source frames = 768 master ticks (the repeat is the edge's count)");
   check(landed.sequence.tracks[0].reachedEnd, "the channel ends at $FF");
@@ -205,7 +214,8 @@ void shapeTests() {
   // The tally is the number the import can be held to.
   checkEq(landed.tally.tracks, 3, "tally: three tracks");
   checkEq(landed.tally.notes, 2, "tally: two notes");
-  checkEq(landed.tally.rests, 1, "tally: one rest");
+  checkEq(landed.tally.rests, 0, "tally: no REST - the square's rest landed as a tie");
+  checkEq(landed.tally.squareRestsAsTies, 1, "tally: one square rest landed as a tie");
   checkEq(landed.tally.tempoChanges, 1, "tally: one tempo change");
   checkEq(landed.tally.octaveChanges, 2, "tally: two octave changes");
   checkEq(landed.tally.instrumentChanges, 2, "tally: one pattern and one speed");

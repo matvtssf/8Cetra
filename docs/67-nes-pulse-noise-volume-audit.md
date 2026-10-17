@@ -773,10 +773,32 @@ and every FF1 pattern whose index was non-zero).
 
 | # | defect | measured size | status |
 |---|---|---|---|
-| 3 | FF1 squares: a rest silences what the hardware sustains | 507 rests, 49.5 s sounding, 24.7 s full-level audio missing | **open** — needs a rest→tie landing with curve continuation, its own tests |
+| 3 | FF1 squares: a rest silences what the hardware sustains | 507 rests, 49.5 s sounding, 24.7 s full-level audio missing | **FIXED §12.5** — the sustained-rest census is now 0.000 s on every FF1 song |
 | 4 | FF3 noise: the fitted ADSR cannot do the per-note 3/4 auto-release | up to 10.5 steps at the release point; tails 70–150 ms long | **open** |
 | 6 | encoder fade lag at distance 3 from a note start | 2 steps for one tick (17 u peak); 0.02 steps elsewhere | **open**, and the branch window is `at - noteStart < 3`, so distance 3 is exactly the uncovered tick |
 | 5 | floor vs round in the scale | 0.11 steps | **fixed** (§12.1) |
 | 7 | noise master 64 vs the 69.6 parity point | 0.72 dB | **obsolete** — the master is 127 and the parity is in the expression (§12.2) |
 | 8 | channel-volume writes as absolute levels | measured inert (0 sounding ticks) | **open, latent** |
+
+### 12.5 #3 — the FF1 square's sustained rest: FIXED (by extending the note)
+
+`nes_hub.cpp`'s rest branch no longer emits a `Category::Rest` for a square channel. It finds the last
+`Note` in that track and adds the rest's span to its `duration`/`deltaTime`, so the note byte covers
+the rest — the driver keeps the tone and never re-attacks, which is what docs/36 §2.4 says the hardware
+does. A rest before a song's first note has nothing to sustain and is dropped. The triangle keeps its
+`Category::Rest`, because a rest really does silence the triangle.
+
+**What this does and does not reproduce.** The note now sustains through the rest, so the channel no
+longer goes silent — the 24.7 s (Ship 3.63 s, song 9 10.4 s) is back. The *envelope steps during* the
+rest are NOT reproduced: the level holds instead of continuing to step. That is a limit of the model,
+not a shortcut. The codec writes a note as ONE byte (plus ties) and its cursor then stands at the
+note's end, so a control the hub places inside an extended note is "behind the cursor" and the codec
+drags it to the note's end (`std::max(tick, event.tick)` in its Volume branch). Measured on FF1 Ship,
+emitting the curve over the rest that way took the round-trip peak error from 4 to 65 units — worse
+than the defect. Reproducing the steps needs the codec to SPLIT a note at the controls inside it, which
+is the next change here; the note says nothing about whether the sustain itself is right.
+
+**Re-measured after the fix:** `nes_volume` 53 checks 0 failures; `nes_notes` 118 songs / 33,000 notes
+with 0 missing, 0 moved, 0 re-lengthened; `nes_volume_audit --corpus` sustained-rest sound time 0.000 s
+on every FF1 song (was 49.5 s across the corpus); FF1/FF2 pulse level residual still 0.05–0.06 steps.
 

@@ -80,6 +80,10 @@ struct NesImportTally {
   std::int32_t crossTrackStopSpreadTicks = 0;
   int notes = 0;
   int rests = 0;
+  // AN FF1 SQUARE'S REST IS A TIE, NOT A REST (docs/36 §2.4: the hardware sustains through it, and only
+  // the triangle is silenced). These are the rests that landed as tie events instead, counted separately
+  // so a report can say how much of a song would otherwise have been cut off.
+  int squareRestsAsTies = 0;
   int tiesFolded = 0;          // a tie EXTENDS its note (docs/37 §2.2), so the span carries it
   int tempoChanges = 0;
   int octaveChanges = 0;

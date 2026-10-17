@@ -117,6 +117,39 @@ Event controlEvent(std::uint8_t opcode, const char* mnemonic, std::int32_t tick,
   return event;
 }
 
+// Emit a span of `ticks` as TIES ONLY, with no note and no rest: the bytes that EXTEND a note which is
+// already sounding. This is what an FF1 square channel's rest becomes (`nes_hub.cpp`'s rest branch):
+// docs/36 §2.4, a rest cannot silence a square - `Music_ApplyLength_Rest` does not reset the envelope
+// position, so the hardware keeps the tone and its volume macro running through it. AKAO's tie byte is
+// the same instruction: same voice, no re-attack, clock advanced. Returns the number of tie bytes.
+int emitTieSpan(std::vector<Event>& out, std::int32_t tick, int ticks, NesTargetTally& tally) {
+  int remaining = ticks;
+  int ties = 0;
+  std::int32_t at = tick;
+  while (remaining > 0) {
+    int used = 0;
+    const int index = deltaIndexFor(remaining, &used);
+    if (index < 0) {
+      tally.ticksNotRepresentable += remaining;
+      break;
+    }
+    Event event;
+    event.tick = at;
+    event.operandBytes = 0;
+    event.opcode = static_cast<std::uint8_t>(kTieBase + index);
+    event.category = Category::Tie;
+    event.mnemonic = "Tie";
+    event.deltaTime = used;
+    event.duration = used;
+    out.push_back(event);
+    ++ties;
+    ++tally.ties;
+    at += used;
+    remaining -= used;
+  }
+  return ties;
+}
+
 // Emit a span of `ticks` as one note (or rest) plus as many ties as the delta table needs. Returns
 // the number of tie bytes emitted and adds whatever could not be expressed to `tally`.
 int emitSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int pitchClass, int key,
@@ -602,6 +635,19 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         emitSpan(track.events, tick, span, 0, -1, true, tally);
         tick += span;
         needNoteAttack = true;
+        continue;
+      }
+
+      // A TIE THE HUB ASKED FOR IN THE MODEL: the model's own vocabulary has ties, so the codec has to
+      // write one (tie bytes extend the note already sounding - same voice, no re-attack - and the
+      // expression is NOT re-armed, because no note started). The FF1 rest landing reaches the same
+      // effect by EXTENDING the note instead (see `nes_hub.cpp`'s rest branch and docs/67 §12.5), so a
+      // Tie event is not what an FF1 square's rest produces today; this branch is what makes a Tie a
+      // first-class event for any landing that does emit one.
+      if (event.category == Category::Tie) {
+        const int span = event.deltaTime != 0 ? event.deltaTime : event.duration;
+        emitTieSpan(track.events, tick, span, tally);
+        tick += span;
         continue;
       }
 
