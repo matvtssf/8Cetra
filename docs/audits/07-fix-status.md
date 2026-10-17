@@ -89,6 +89,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | H-03 | `package_dist.ps1` now defaults to `build-ui` and REFUSES a tree whose `CMAKE_PREFIX_PATH` is not the Qt kit it would deploy. Verified on build-mcp: exact mismatch message, exit 1, nothing written | `f73b0c9` |
 | H-02 | AGENTS.md section 6a states the search rule (scratch ~3 GB, dist ~2 GB, build*/), and a root `.ignore` lists them plus `legacy/` and `*.obj` | `f73b0c9` |
 | H-05 | re-checked: `tests/nes_notes.cpp` and `tests/nes_volume_audit.cpp` are both tracked now, so a clean clone configures (closed by the tree's own commits) | tree |
+| S-02 | the scratch patch/probe scripts that rewrite sources are recorded as non-product tools in AGENTS.md 6b ("never add them to tools/, never run them in a build") | `0d87107` |
 | T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
@@ -111,10 +112,11 @@ repository. **Deletions reclaimed ~5,623 MB**, plus 115 MB of root objects.
 | Root WAVs/PKFs, screenshots, Cakewalk autosave | moved to `scratch/_cleanup_quarantine/` (not destroyed) |
 | Reference MIDIs | moved to `scratch/reference-midi/` |
 | `test.mid`, `FF7PSF/instruments.txt` | untracked; files remain locally and are ignored |
+| Docs | 16 historical docs archived to `docs/archive/`, 23 links repaired (0 unresolved), `docs/STATE.md` added, Start-here index, TOCs on the three largest reference docs |
 
 Scratch itself stays: its largest files (`ff5_voice_pitch.jsonl`, the FF8 traces) are cited by docs
 01/44/62/63, so deleting them would break the evidence trail. H-02's search cost is fixed by `.ignore`/
-AGENTS.md 6a instead. Docs de-bloat is the remaining cleanup item.
+AGENTS.md 6a instead. The cleanup programme is now complete except for local-only root files.
 
 ## Verification at this snapshot
 
@@ -133,10 +135,7 @@ AGENTS.md 6a instead. Docs de-bloat is the remaining cleanup item.
 ## Still open
 
 - UI-04 remainder: the key-off render no longer holds the audio mutex, but it is still on the GUI thread —
-  a pending-swap handshake with `mixAudition` would move it fully off. UI-22 (giant `main()`), UI-25
-  remainder (literal `font-size: Npx` values in the stylesheets).
-- 04 S-02 (patch scripts that rewrite sources; they live in untracked `scratch/`), H-04 remainder (root files
-  kept locally).
-- Docs de-bloat: one-line index, `docs/STATE.md`, archive the historical docs, TOCs. The rest of the
-  cleanup programme (dist, build trees, root `.obj`, LOOPAUDITION, `test.cwz`, scratch retention) is done
-  and recorded above.
+  a pending-swap handshake with `mixAudition` would move it fully off.
+- H-04 remainder: local-only root files (`akseq-settings.txt`, `test.mid`, `theme.qss`) stay on disk by design.
+- Final pass: relink `akseq-qt` once no instance is running, then ctest, 9 selftests, ui-strings en+ja,
+  screenshot.
