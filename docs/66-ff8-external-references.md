@@ -63,7 +63,7 @@ but its MediaWiki API is readable; the `ff7-mods.github.io` flat-wiki mirror was
 | S15 | ValleyBell `AKAO2MID.bas` | <https://github.com/ValleyBell/MidiConverters/blob/master/AKAO2MID.bas> | Independent FF7-AKAO → MIDI converter in BASIC; second opinion on opcode behaviour, and the only implementation that extracts note velocity (see VGMTrans #300) | Medium-high (independent implementation; FF7 only) |
 | S16 | FF8 Qhimm wiki page — PlaystationMedia | <https://qhimm-modding.fandom.com/wiki/FF8/PlaystationMedia> (API `?action=parse&page=FF8/PlaystationMedia&prop=wikitext`) | FF8 PSX ISO layout. States **root file IDs 30→127 are "AKAO files (music)"**; field `.DAT` section 8 = "Sounds/AKAOs" | Medium-high (wiki, one author, but specific and testable) |
 | S17 | OpenVIII (MaKiPL) | <https://github.com/MaKiPL/OpenVIII-monogame> — `Core/AV/Music/Music.cs`, `Core/AV/Sound/Sound.cs`, `Core/Field/Core/Services/Implementation/MusicService.cs` | Open-source FF8 engine. **It plays the PC version's music, not PSX AKAO**: `.sgt`/`.ogg`/`.wav`/`.mp3` via DirectMusic/NAudio, and `Sound/audio.fmt` for PC sound effects. No AKAO parser | High (code read) — and valuable mainly as a *negative* result |
-| S18 | FF8 PC soundfont (community) | <https://musical-artifacts.com/artifacts/7937> | "Converted the `ff8.dls` file (from the PC version) … into .sf2". Confirms the **PC** port's music data is DLS, unrelated to PSX AKAO | Medium (community artifact) |
+| S18 | FF8 PC soundfont (community) | <https://musical-artifacts.com/artifacts/7937> | "Converted the `ff8.dls` file (from the PC version) … into .sf2". Confirms the **PC** port's music data is DLS, unrelated to PSX AKAO | Medium (community artifact). **Unavailable on re-check 2026-10-17 (HTTP 403) — see §13.1: snippet-only evidence** |
 | S19 | Qhimm forum — "FF7/FF8 Midi audio" | <https://forums.qhimm.com/index.php?topic=19234.0> | Community discussion only: FF7 PC used MIDI synthesis; FF8 PC had a MIDI/DLS-based soundtrack before OGG. No PSX AKAO content | Low (anecdote), cited only for the PC-port distinction |
 | S20 | Qhimm forum — "[FF8] Engine reverse engineering" | <https://forums.qhimm.com/index.php?topic=16838.25> | Battle/kernel/save reverse engineering. **Contains no sound-driver work** — the thread the task pointed at is not a sound source | Negative result, recorded |
 | S21 | r/FinalFantasy "Final Fantasy 8 Sound Chip?" | <https://www.reddit.com/r/FinalFantasy/comments/t5as3l/final_fantasy_8_sound_chip/> | Community statement that PSX FF8 music is "AKAO frames in a format similar to FF7" with an `INSTR.ALL` of 16-byte ADPCM frames | Low (community), consistent with S1/S6 |
@@ -863,3 +863,185 @@ the state struct.
   also saying it is VGMTrans's taxonomy (docs/02 §2.12 already establishes this; repeat it in any user-facing plan).
 - **Everything FF8-specific that appears here without an external URL is ours** and is tagged [M] or [UNVERIFIED].
   It should be treated as a hypothesis to re-measure, not a fact to build on.
+
+---
+
+## 13. Verification pass — 2026-10-17 (network restored)
+
+Purpose: (a) re-check every citation in §2 against the live source and re-find the quoted text; (b) resolve, or
+narrow, the one measurement conflict left open by docs/63 §63.8.2 and docs/65 U-23 (tick calibration 240 vs
+250 Hz). Research only — no product code touched, nothing committed.
+
+Caveat on method: the checks below are URL-level plus verbatim-string checks against today's live pages. They
+confirm that the sources resolve and still say what §3–§11 quote them as saying; they cannot detect a silent
+content edit made at some unarchived revision. Where a page is bot-blocked, the alternative route used is named.
+
+### 13.1 Citation re-check — results
+
+All 23 URLs in §2 were re-fetched on 2026-10-17. **21 resolve and all quoted facts are still present; 1 source is
+unavailable and 2 need a different access route.** No quoted fact in §3–§11 had to be corrected.
+
+| Source | 2026-10-17 access | Quoted string re-found |
+|---|---|---|
+| S1 AKAO sequence (flat-wiki) | 200 | yes — `214.998204` |
+| S2 Code_Map (flat-wiki) | 200 | yes — `_AkaoTimerCallback` |
+| S3 INSTRx.ALL / INSTRx.DAT | page HTML **403** (Cloudflare); **MediaWiki API 200** | yes — API returns the same wikitext |
+| S4 AKAO frames / FFRTT | fandom page 403 to bots (API 200); `wiki.ffrtt.ru` 200 | yes |
+| S5 opcode pages 0xa8aa / 0xb4b5 / 0xfd | 200 / 200 / 200 | yes |
+| S6 VGMTrans Akao sources (`master`) | 200 | yes — `Final Fantasy 8`, `kAkaoArtSize`, `simply a guess`, `FF8 106` |
+| S7 VGMTrans PSF loader | 200 | yes |
+| S8 VGMTrans PR #526 / issues #126 #124 #125 #98 #434 #300 | 200 | yes — PR #526 body contains "Final Fantasy VIII" |
+| S9 PSF spec v1.4 (raw text) | 200 | yes — `initial PC/SP from the _lib EXE` |
+| S10 `psflib`, S11 `psfpoint` | 200 | yes (repos live) |
+| S12 PSF-SPU-Player repo | 200 | yes |
+| S13 player/provider sources (raw) | 200 | yes — `PSF1_MUSIC_DRIVER_AKAO_LATE`, `PSF1_MUSIC_DRIVER_AKAO_LATE = 2`, `214.998204082` |
+| S14 Audacious psf tree | 200 | yes |
+| S15 ValleyBell `AKAO2MID.bas` | 200 | yes — `AKAO` |
+| S16 FF8/PlaystationMedia | page 403 to bots; **API 200** | yes — `AKAO files (music)` |
+| S17 OpenVIII `Music.cs` | 200 | yes — `.sgt` |
+| S18 musical-artifacts FF8 soundfont | **403 direct and via the reader bridge — UNAVAILABLE** | **no**; §6.5/§6.7's `ff8.dls` claim is now snippet-only and must be re-checked before use (trust downgraded in §2) |
+| S19 Qhimm "FF7/FF8 Midi audio" | 403 to a plain HTTP client; **fetched successfully through the reader bridge**, content unchanged | yes (anecdote only) |
+| S20 Qhimm "[FF8] Engine reverse engineering" | 200 | yes |
+| S21 r/FinalFantasy sound-chip thread | 200 | yes |
+
+New sources added by this pass (numbering continues from S22):
+
+| # | Source | URL | Covers | Trust |
+|---|---|---|---|---|
+| S23 | psx-spx — Timers | <https://psx-spx.consoledev.net/timers/> (raw: <https://raw.githubusercontent.com/psx-spx/psx-spx.github.io/stable/docs/timers.md>) | PS1 root counters: register map, MODE bits, timer-2 prescaler | High — hardware reference maintained by the community |
+| S24 | psx-spx — Kernel (BIOS) | <https://psx-spx.consoledev.net/kernelbios/> (raw: <https://raw.githubusercontent.com/psx-spx/psx-spx.github.io/stable/docs/kernelbios.md>) | BIOS B(02h) `init_timer`, kernel event classes/specs/modes, `ChangeClearRCnt` | High |
+
+Quotes used below:
+
+> S23: "timer 2, mapped at `0x1f801120` and always running from the system clock, but with an optional prescaler to
+> divide it by 8." — and the MODE bit table: "9 PSCL (Timer 2) Prescaler (0=Divide by 1, 1=Divide by 8)".
+
+> S24, event classes: "F2000002h Root counter 2 (one-eighth of system clock) (hardware timer)"; event specs:
+> "0002h interrupted"; event modes: "1000h Execute callback function, and stay busy (do NOT mark event as ready)".
+
+> S24, B(02h) `init_timer(t,reload,flags)`: "When t=0..2, resets the old timer mode by setting
+> [1F801104h+t*16]=0000h, applies the reload value by [1F801108h+t*16]=reload, computes the new mode:
+> if flags.bit4=0 then mode=0048h else mode=0049h / if flags.bit0=0 then mode=mode OR 100h / if flags.bit12=1 then
+> mode=mode OR 10h — and applies it by setting [1F801104h+t*16]=mode."
+
+### 13.2 U-23 — the 240-vs-250 question: the hardware-timer half is CLOSED at 240.000 Hz
+
+U-23 as it stood (docs/65 §9.2 and Appendix C; docs/63 §63.8.2): 908 Choir Chant's adjacent 192-tick notes are
+2.71 s apart in the reference player's trace (70.85 ticks/s) while the `tempo = 18569` 240-model predicts 2.8235 s
+(68.0 ticks/s) — a +4.17 % discrepancy, exactly 25/24, with two candidates: (1) the driver's tick clock is ~250 Hz;
+(2) the reference player's scheduling is fast.
+
+**Finding 1 [M] — the driver programs a 240.000 Hz timer, from the FF8 image itself.** In the psflib base text:
+
+| VMA | What it does |
+|---|---|
+| `0x80014C98`–`0x80014CA8` | `SetRCnt(RCntCNT2, 17640, RCntMdINTR)`: `lui $a0,0xF200; ori $a0,$a0,2` = spec **`0xF2000002`**; `addiu $a1,$zero,0x44E8` = reload **17640**; `addiu $a2,$zero,0x1000` = flags; `jal 0x800473C4` |
+| `0x80014CB4` | `StartRCnt(RCntCNT2)` (`jal 0x80047498`) |
+| `0x80014CD0`–`0x80014CEC` | `OpenEvent(0xF2000002, 2, 0x1000, 0x8001AD60)` (`jal 0x80047204`, handler in `a3`), then `EnableEvent` (`jal 0x80047244`); the returned event id is kept at `0x8005169C` |
+| `0x800473C4` | the SDK `SetRCnt` wrapper. It loads the root-counter base pointer from `0x8005E960` = **`0x1F801100`** and the interrupt-control base from `0x8005E95C` = **`0x1F801070`** (both verified in the image data), then does exactly what S24's B(02h) describes: `[base+n*16+4]=0` (MODE reset), `[base+n*16+8]=17640` (TARGET), then writes the new MODE. For timer 2 it builds **0x248** = REPT(0x40) \| ZRET(0x08) \| **PSCL = /8 (0x200)**, and because flags bit12 (`RCntMdINTR`) is set it ORs 0x10 (CMP IRQ) → **hardware MODE = 0x0258** |
+| `0x8001AD60` | the timer event handler: `GetRCnt(0xF2000002)` on entry (`jal 0x80047460`; the wrapper reads COUNT at **`0x1F801120`**), the tick work, then a second `GetRCnt` at `0x8001B160`, `delta = now − entry`, and **`addiu $t0,$t0,0x44E8` at `0x8001B180`** — the wrap correction using the same 17640 as the period |
+
+That is the complete timer setup: reload 17640, prescaler /8, target-edge interrupt, repeated, event class
+`F2000002` ("Root counter 2") — and the handler measures elapsed time in RCnt2 counts with a 17640 wrap.
+
+**Finding 2 — the arithmetic.** PSX system clock 33,868,800 Hz (S23 timer 2 = system clock, PSCL=/8):
+33,868,800 / 8 = **4,233,600 Hz**; 4,233,600 / 17,640 = **240.000 Hz exactly**. The sequencer time base is that
+count rate, so `tickRate = 240 × tempo / 65536` (= `tempo / 273.0667` ticks/s) and
+`BPM = tickRate × 60/48 = tempo × 300/65536 = tempo / 218.4533333`.
+
+**Finding 3 — three independent descriptions of the same clock agree.** S24's B(02h) mode formula is exactly the
+construction in the FF8 wrapper (0x48/0x49, then 0x100, then 0x10; timer 2 adds the 0x200 prescaler); S24's event
+class table calls `F2000002h` "Root counter 2 (one-eighth of system clock)"; and S13's emulation code (below) uses
+the same /8 divisor.
+
+**Finding 4 — the reference player's own counter model is also 240.000 Hz for this configuration.** S13,
+`psx_hw.cc` `psx_hw_runcounters()`: `root_cnts[i].count += (768/8) * psx_counter_scale;` when
+`mode & RC_DIV8` (0x200) — i.e. +96 counts per 44,100 Hz slice; 96 × 44,100 = 4,233,600, the same clock.
+
+**Finding 5 — 250 Hz is not representable by this counter with a 16-bit target.** 4,233,600 / 250 = 16,934.4
+(non-integer; /1 clock would need 135,475.2 > 0xFFFF). The nearest programmable values are 16,934 (250.006 Hz) and
+16,935 (249.985 Hz); neither is present anywhere in the driver — the base text has exactly two `0x44E8` constants
+(the `SetRCnt` reload at `0x80014CA0` and the wrap correction at `0x8001B180`) and no timer setup around 0x4226.
+
+**Verdict (model question): CLOSED — the driver's tick clock is 240.000 Hz, not ~250 Hz.** Keep
+`BPM = tempo/218.4533333` and `tickRate = tempo × 240/65536` in the replayer, and cite S23/S24 next to the driver
+addresses. The "250 Hz driver clock" hypothesis can be struck from docs/63 §63.8.2 and docs/65 U-23.
+
+### 13.3 What external evidence does *not* settle: where the +4.17 % lives
+
+If the timer is exactly 240 Hz and the driver adds `tempo` to a 16-bit accumulator once per interrupt, 908's
+192-tick notes must be 2.8235 s, and the trace says 2.71 s. So the discrepancy must live either in the driver's
+*tick conversion* (below the timer) or in the reference player's timebase. I read the complete timing path of the
+reference player to look for a 25/24 (4.166 %) factor. It contains none:
+
+- `psf2_provider_audacious.cc`, main render loop (~2810–2845): **one** `audacious_run_cpu_for_output_sample(core)`
+  and **one** `SPUasync(384, audacious_audio_update)` per output sample.
+- `audacious_run_cpu_for_output_sample` (~2644–2690): `tempo_accumulator += tempo_percent; while (accumulator >= 100)
+  { psx_hw_slice(); … }`, with `g_tempo_percent = 100` by default (line 145) and the trace tool never overriding it
+  → exactly one `psx_hw_slice()` per output sample.
+- `psx_hw.cc:946` `psx_hw_slice()`: `psx_hw_runcounters(); if (!WAI) mips_execute(768/CLOCK_DIV);`.
+- `psx_hw.cc:2023` `psx_hw_runcounters()`: RCnt2 gets `(768/8)=96` counts per slice on the PSCL path, compares
+  against target, `psx_irq_set(1 << (4+2))` = IRQ6, `count %= target` because ZRET is set.
+- `psx_hw.cc:204`: `#define CLOCK_DIV (8) // 33 MHz / this = what we run the R3000 at to keep the CPU usage not
+  insane` — **the CPU is emulated 8× slow; the counters are not.** This is the only non-real-time ratio in the path,
+  and it changes CPU time per emulated second, not the counter rate.
+- `psx_hw.cc:1210–1285`: the HLE IRQ handler delivers the emulated-kernel counter event
+  (`CounterEvent[i][1].fhandler`) when `irq_data & (1 << (i+4))`, and clears the IRQ afterwards.
+- `peops/spu.cc` `SPUasync`: `ttemp += cycles; dosampies = ttemp/384;` — called with 384, it yields exactly one
+  audio frame per call, so audio frames and slices stay 1:1.
+- `psf_spu_trace.c`: renders in `kFramesPerBlock = 4096` blocks at `TRACE_SAMPLE_RATE 44100` and records
+  `sample_pos`; no tempo/refresh override anywhere.
+
+So the public timing path is exact 1:1 between slices, counter counts and audio samples, and has no 25/24 factor.
+That rules out the two explanations that would have been easiest: a fast counter step, or an audio-vs-emulation
+ratio. What remains, in order of plausibility:
+
+1. **The driver's tick conversion itself (new, and directly testable).** The 240.000 Hz figure is the *interrupt*
+   rate; the trace measures *musical ticks*. If the driver's accumulator applies a 25/24 factor to `tempo` (or
+   divides the period by 25/24), the music is genuinely 4.17 % faster than `tempo/218.4533` while the timer stays
+   at 240 Hz. The discriminating number: measured counts per tick = 4,233,600 / 70.85 = **59,754.5**; the
+   240-model predicts 17,640 × 65,536 / 18,569 = **62,259.3**; the ratio is exactly 25/24. If the driver's counter
+   shows ~59,754 counts/tick the factor is in the driver's conversion; if it shows ~62,259 the trace's time base is
+   compressed. Both measurement points are known (`0x8001AD60` handler, tick accumulator around `0x8001B160`).
+2. **Event-delivery jitter vs the driver's RCnt delta arithmetic** (`0x8001B160`–`0x8001B188`). A missed IRQ at a
+   counter wrap makes the driver add 0x44E8 and *lose* time (slower), so this bias is the wrong direction to explain
+   a fast oracle. [UNVERIFIED]
+3. **Trace-side instrumented timebase**: the render loop sets the logger position to `render_start_sample +
+   iterations` while `core->sample_pos` advances by delivered audio frames; these coincide only if every
+   `SPUasync(384, …)` yields exactly one frame (the SPU code implies it does). Worth one line of instrumentation in
+   the calibration gate. [UNVERIFIED]
+
+**Verdict (U-23 itself): not closed by external evidence, but split into a closed half and an open half.**
+Closed: the driver/timer clock is 240.000 Hz; the 250 Hz clock hypothesis is refuted. Open: whether the +4.17 %
+is the driver's own tempo conversion (25/24) or the oracle's timebase. The replayer should keep the 240 model for
+display/authoring (it matches the file intent and the `length` tags), and treat absolute agreement with the
+reference player as an open cross-check. This is a sharpening of docs/63's two-candidate list, not a retraction.
+
+### 13.4 PSF `length` tag provenance — [UNVERIFIED], and why it matters to the argument
+
+- `FF8PSF/info.txt` says only: `"Final Fantasy 8" PSF set - ripped by Neill Corlett, minipsf repack by CathSith2`.
+  It does not say how `length`/`fade` were determined — every value in the set is a whole number of seconds.
+- No public documentation of the method was found. The PSF spec (S9) defines *what* `length`/`fade` mean but not
+  how a ripper should measure them; the Wikipedia PSF article (<https://en.wikipedia.org/wiki/Portable_Sound_Format>)
+  establishes only that Neill Corlett wrote the format and wrote Highly Experimental, the reference player.
+- Therefore the census's 0.19 % median tag agreement with the 240 model is **corroboration, not proof**: if the
+  lengths were computed from tick counts with a 240-family law, or measured in a 240-consistent player, they are not
+  independent of the model. What the tags *do* establish is negative evidence: the FF8 PSF set was not authored on a
+  250-based clock, or every tag would be ~4 % shorter than it is.
+- For a true hardware reference, a real console or a second, independently written emulator with real RCnt timing is
+  needed; the tags and the reference player cannot settle the last 4 % between them.
+
+### 13.5 Resulting instructions for the plan (record only — nothing in docs/65 was edited here)
+
+1. Keep the 240 model for decode/display/authoring: `BPM = tempo/218.4533333`, `tickRate = tempo*240/65536`; cite
+   S23/S24 plus the FF8 driver addresses (`0x80014CA0` SetRCnt, `0x800473C4` mode builder, `0x8001AD60` handler,
+   `0x8001B180` wrap) wherever the timer is described.
+2. Re-word U-23 in docs/65 §9.2: the hardware timer is closed at 240.000 Hz; the open item is the 25/24 between the
+   driver's tick conversion and the reference player's timebase. Resolver: in the Phase-0 gate, log RCnt2 COUNT
+   (`0x1F801120`) and the driver's tick counter against `sample_pos`, and read counts/tick — ~59,754 means the
+   driver has the 25/24 factor, ~62,259 means the trace time base is compressed.
+3. Do not import the reference player's absolute rate into the replayer; use it for relative checks only
+   (voice activity, opcode effects, loop structure) until the gate passes.
+4. If a 250-family calibration constant is ever proposed, it has no external, hardware or driver-side support
+   (§13.2 finding 5) — reject it unless the Phase-0 measurement above demands it.
+
