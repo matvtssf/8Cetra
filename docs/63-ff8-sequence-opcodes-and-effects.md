@@ -845,21 +845,45 @@ timestamps by 250/240 reproduces the 240-family predictions:
 (The 110 and 203 loop-period autocorrelations were ambiguous — several strong peaks bracketing both
 models — so they are excluded from the calibration fit, not from the census.)
 
+**(e) The hardware timer itself is programmed at 240.000 Hz — the "which clock" half is settled
+(2026-10-17, external pass, docs/66 §13).** The FF8 driver in the psflib sets up its own Root Counter 2:
+`SetRCnt(RCntCNT2 = 0xF2000002, reload = 0x44E8 = 17640, flags = 0x1000)` at `0x80014CA0`, then
+`StartRCnt`, `OpenEvent(0xF2000002, spec 2, mode 0x1000, handler 0x8001AD60)` and `EnableEvent`. The SDK
+wrapper at `0x800473C4` writes through the image's hardware base pointers (`0x8005E960` = `0x1F801100`,
+`0x8005E95C` = `0x1F801070`) and builds timer-2 `MODE = 0x258` = REPT | ZRET | **PSCL /8** | CMP-IRQ. The
+handler measures `GetRCnt` deltas and corrects a wrap with `+0x44E8` (`0x8001B180`). Arithmetic:
+`33,868,800 / 8 = 4,233,600 Hz; 4,233,600 / 17,640 = 240.000 Hz exactly`, so `BPM = tempo/218.4533333`
+and `tickRate = tempo × 240 / 65536`. psx-spx independently documents timer 2 as the system clock with an
+optional /8 prescaler and event class `F2000002h` as "root counter 2". **250 Hz is not even programmable
+on this timer:** `4,233,600 / 250 = 16,934.4` (non-integer) and the /1 source would need 135,475.2
+(> 0xFFFF); the image contains exactly two `0x44E8` constants (the reload and the wrap) and no timer setup
+near 250. The 250-clock hypothesis is therefore **refuted**.
+
 **What this means, and what it does not.** The file's intended timing is the 240-family model: the
 retail tempo values are the exact fixed-point encodings of round BPMs under it (`0x4000` = 75 BPM,
-`0x5555` = 100, `0x4444` = 80, `0x4CCD` = 90, ...), and the PSF tags agree to 0.18 %. The reference
-oracle's sequence clock runs fast by exactly 250/240; **relative** trace timing is valid, **absolute**
-trace timestamps need the factor. Two things remain open and are recorded honestly:
+`0x5555` = 100, `0x4444` = 80, `0x4CCD` = 90, ...), the PSF tags agree to 0.18 %, and the hardware timer
+is now measured at exactly 240 Hz. **Relative** trace timing is valid; **absolute** trace timestamps need
+the 250/240 factor. The one thing still open is *where the factor comes from* — it is no longer "which
+clock":
 
-1. **Whether the retail PS1 driver itself is 240 or 250.** The tags could have been computed from the
-   documented formula by the ripper (their fit is suspiciously exact — most songs land within 0.2 % of
-   the formula, which is what a formula-derived tag does), so they are *not* independent hardware
-   evidence. A hardware capture, or a second emulator's trace of 908, would settle it. The driver image
-   contains no timer/IRQ programming, so the tick source itself is host-side in this emulator family.
+1. **The last 4.17 % (25/24).** The driver's timer is 240.000 Hz, yet the reference player's sequencer
+   advances ~4.17 % faster. Measured counts per musical tick from the trace = `4,233,600 / 70.85 =
+   59,754.5`; the 240-model predicts `17,640 × 65,536 / 18,569 = 62,259.3`; the ratio is exactly 25/24.
+   Two candidates: (a) the driver's own tick conversion carries a 25/24 factor (testable by logging
+   `GetRCnt` at the `0x8001AD60` handler: ~59,754 counts/tick means driver-side, ~62,259 means the
+   trace's time base is compressed), or (b) the oracle's HLE interrupt/sample-position bookkeeping
+   compresses time. PSF-SPU-Player's public path is exact 1:1 on inspection (one slice + one
+   `SPUasync(384)` per output sample, 96 counts/slice, `CLOCK_DIV` affects only the CPU, no 25/24
+   constant), which weakens (b) but does not eliminate an HLE-delivery artifact. The driver-code
+   experiment in docs/64 §7.5 is the resolver.
 2. **An internal inconsistency in the oracle**: its effect clocks are exactly 240 Hz (vibrato pitch
    writes, 184-frame intervals) and 80 Hz (volume fades, 551.25-frame intervals), i.e. *not* scaled by
    the same 4.17 %. The sequencer clock and the effects clock therefore disagree by 4.17 % within the
-   same trace. That is not explained yet.
+   same trace. That remains unexplained and is part of item 1.
+3. **Tag provenance is [UNVERIFIED]** (docs/66 §13.4): `FF8PSF/info.txt` credits Corlett/CathSith2 but
+   no method statement exists, so the tags corroborate 240 and rule out a 250-based authoring clock
+   without being independent proof. A console capture or a second independent emulator is the arbiter;
+   the driver-side counts/tick measurement is the cheap decisive test in the meantime.
 
 **Product rule (recommended).** Decode, display and play using the 240-family model
 (`BPM = tempo/218.453333`, `tickRate = tempo×240/65536`), because it is the file's intent, it matches
@@ -1023,7 +1047,7 @@ usage confirmed; wet/dry mapping remains [UNVERIFIED].**
 | C-05 | U-21 slur closure | **Not CC..CD**: `CD` is a `jr $ra` no-op; the lookahead helper clears `track+0x9A` bits 0/2 when the next note-like event is a REST, so the audible span is CC .. next rest (1,572 notes vs 629 for encoded markers) | §63.5.3, `slur_census.py` |
 | C-06 | U-22 direct-art threshold | **No value threshold exists**: A1/FE 0A always resolve to an art id (mappers identity in this corpus; gate flags dormant), FE 14 is the bank slot. Operand sets extracted per song | §63.4.3, `ff8_program_operands.csv`, `ff8_articulation_usage.csv` |
 | C-07 | U-15 table comparison | Duration table identical to FF7; pitch table standard; LFO forms 1..12 identical to the project's FF7 `FORM_01..0C`; forms 0/13/14/15 are FF8-only (0 and 14 are used) | §63.4.6 |
-| C-08 | U-23 tick calibration | **Settled as a calibration factor**: file intent + tags = 240-family (median tag error 0.18 %, round BPM encoding); the oracle advances sequences at the 250-family (direct end-time test: 908 ends at 43.50 s vs 45.18 predicted @240 and 43.37 @250); calibration = oracle × 250/240, verified on 4 independent cases | §63.8.2, `tick_calibration.py`, `tag_compare.py` |
+| C-08 | U-23 tick calibration | **Hardware clock settled at 240.000 Hz** (the driver programs RCnt2 with reload 0x44E8 and PSCL /8: 4,233,600/17,640 = 240.000; psx-spx confirms; 250 is not programmable). File intent + tags = 240-family (median tag error 0.18 %, round BPM encoding). The oracle advances sequences at the 250-family (908 ends at 43.50 s vs 45.18 @240 / 43.37 @250); calibration = oracle × 250/240, verified on 4 cases. **Still open: where the 25/24 lives** (driver tick conversion vs oracle time base) — counts/tick discriminator in §63.8.2(d), docs/64 §7.5 | §63.8.2, docs/66 §13, `tick_calibration.py`, `tag_compare.py` |
 | C-09 | Do the effect opcodes do what their names say? | Pitch slide (208 Unrest), tremolo (213), pan LFO (301), vibrato (39 songs) all confirmed in traces; noise/pitch-mod/portamento unused in the retail set; `D0/D1/CD` are no-ops but **`FE 1A/1B` is a real legato switch that no retail sequence uses** (driver closeout) | §63.5, §63.10, docs/64 §6.11 |
 | C-10 | Which songs use which effects | **Per-song 83 × 42 matrix** produced; exact song lists for slide/tremolo/pan-LFO/slur/vibrato | `ff8_effect_matrix.csv`, §63.5 |
 | C-11 | Is the allocator mandatory? | **Yes**: 14 songs have 25-32 tracks vs 24 voices; traces show 23-24 simultaneous active voices and all 24 voices used | §63.6.2 |
@@ -1034,7 +1058,8 @@ usage confirmed; wet/dry mapping remains [UNVERIFIED].**
 
 | # | Question | Why it is open | What would close it |
 |---|---|---|---|
-| O-01 | **Whether the retail PS1 hardware runs the sequence at 240 or 250** | Tags are consistent with the documented 240 formula to rounding, so they were most likely computed with it; the oracle advances at 250. Cannot distinguish "ripper used the formula" from "hardware really is 240" with only these fixtures | a hardware audio capture of 908 (song length 45.2 s vs 43.4 s), or a second emulator's trace of 908 |
+| O-01 | ~~Whether the retail PS1 hardware runs the sequence at 240 or 250~~ | **CLOSED (docs/66 §13):** the driver programs RCnt2 itself at reload 0x44E8 with PSCL /8 = **240.000 Hz exactly**; 250 is not representable on that timer. The hardware clock question is answered | docs/66 §13.2 + psx-spx S23/S24 |
+| O-02b | **Where the remaining 25/24 tick advance lives** (driver conversion vs oracle time base) | Measured counts/tick 59,754.5 vs 240-model 62,259.3 (ratio exactly 25/24); PSF-SPU-Player's public timing path is 1:1 on inspection, but HLE event delivery is not fully excluded | log RCnt2 COUNT at the `0x8001AD60` handler and read counts/tick: ~59,754 = driver-side factor, ~62,259 = trace-side compression (docs/64 §7.5) |
 | O-02 | Why the oracle's effect clock (240/80 Hz) is not scaled while its sequence clock is 4.17 % fast | Internal inconsistency within one trace; the tick source is host-side (no timer/IRQ programming in the driver image) | PSF-SPU-Player's AKAO/CPU scheduler source, or a stepping debugger run |
 | O-03 | Modulator rate and shape units | Shape waveforms are now known (C-07) but the rate operand's unit (1, 12, 24, 30, 32) and the depth scale are not converted to Hz/cents | trace a single note with a known `B4` setup and measure the PITCH period/amplitude; or read the vibrato handler's accumulator code |
 | O-04 | Vibrato persistence / reset point | No `VibratoOff`, only three depth-0 events; the driver keeps it as track state | A/B a stream with two notes after a vibrato setup and check whether the second note re-attacks with vibrato already applied |
@@ -1051,10 +1076,11 @@ usage confirmed; wet/dry mapping remains [UNVERIFIED].**
 The driver-code track's final pass closed the remaining semantics rows and corrected two statements this
 document made from the sequence side alone: `DD/DE/DF` are **depth** fades (not rate fades) and legato exists
 as `FE 1A`/`1B` even though no retail sequence emits it. Closed here: O-05, O-07, O-08, O-09. Still genuinely
-open: **O-01** (does retail hardware run the sequence at 240 or 250 — needs a hardware or second-emulator
-capture; the product pins the 240-family law, see §63.8.2), **O-02** (why PSF-SPU-Player's sequence clock is
-4.17 % fast while its effect clock is not), O-03/O-04 (vibrato rate units/persistence), O-06 (`FE 12` operand
-count), O-10 (alias intent), O-11 (`E0` flag consumer). None blocks the decoder, the importer, or Phase 1.
+open: ~~**O-01**~~ (the hardware timer is now settled at **240.000 Hz**, docs/66 §13 — O-01 closed),
+**O-02b / O-02** (where the remaining 25/24 tick advance lives and why PSF-SPU-Player's sequence clock is
+4.17 % fast while its effect clock is not; resolver = counts/tick at the `0x8001AD60` handler), O-03/O-04
+(vibrato rate units/persistence), O-06 (`FE 12` operand count), O-10 (alias intent), O-11 (`E0` flag
+consumer). None blocks the decoder, the importer, or Phase 1.
 
 ---
 

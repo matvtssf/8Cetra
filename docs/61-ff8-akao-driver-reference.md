@@ -682,11 +682,22 @@ experiments were run:
   213 loop 66.61 → 69.39 vs 69.60 (−0.3 %).
 * Recorded caveat: the tags fit the 240 formula so exactly that they were most likely computed *with* it, so
   they are not independent hardware evidence; and the oracle's effect clocks (240 Hz vibrato, 80 Hz volume
-  fades) are **not** scaled by the same 4.17 %, so the offset is specific to the sequence scheduler. Whether
-  retail hardware is 240 or 250 therefore remains open (O-01 in docs/63 §63.11.2); a hardware capture or a
-  second emulator's 908 trace settles it.
+  fades) are **not** scaled by the same 4.17 %, so the offset is specific to the sequence scheduler.
 
-Product rule: decode/display/play at 240; scale oracle timestamps by 250/240 when comparing.
+**[V] THE HARDWARE CLOCK IS NOW CLOSED at 240.000 Hz (external verification pass, docs/66 §13).** The FF8
+driver in the psflib programs its own Root Counter 2: `SetRCnt(RCntCNT2 = 0xF2000002, reload = 0x44E8 =
+17,640, flags = 0x1000)` at `0x80014CA0`, then `StartRCnt`, `OpenEvent(handler 0x8001AD60)`, `EnableEvent`.
+The SDK wrapper `0x800473C4` writes through the image's hardware bases (`0x8005E960` = `0x1F801100`,
+`0x8005E95C` = `0x1F801070`) and builds timer-2 `MODE = 0x258` = REPT | ZRET | **PSCL /8** | CMP-IRQ; the
+handler measures `GetRCnt` deltas and wraps with `+0x44E8` at `0x8001B180`. Arithmetic: `33,868,800 / 8 =
+4,233,600 Hz`, `/17,640 = 240.000 Hz exactly`. psx-spx independently documents timer 2 as the system clock
+with an optional /8 prescaler. **250 Hz is not representable on that timer** (16,934.4 is non-integer; the
+/1 source would need 135,475.2 > 0xFFFF) and the image contains exactly two `0x44E8` constants, so the
+250-clock hypothesis is refuted. What remains open is only **where the last 25/24 of tick advance lives**
+(measured counts/tick 59,754.5 vs the 240-model's 62,259.3 — driver conversion vs oracle time base; O-02b in
+docs/63 §63.11.2, resolver = log `GetRCnt` at `0x8001AD60`).
+
+Product rule: decode/display/play at the 240-family law; scale oracle timestamps by 250/240 when comparing.
 
 ---
 
@@ -836,8 +847,10 @@ file list (§8) is the implementation contract.
   composition, steal-path register list, allocator tie-break). Still code-open: `track+0x24 & 0x200`
   selection, `E0` flag `0x10000`, `D4..D7` side-chain routing, vibrato offset asymmetry, reverb preset
   selection (docs/64 §11.2).
-* Measurement: **tick calibration 240 vs 250 Hz** (docs/63 §63.8.2, U-23 in docs/65) — the only measurement
-  conflict in the set; resolve with one 908 trace plus one loop period.
+* Measurement: ~~tick calibration 240 vs 250 Hz~~ — **the hardware clock is closed at 240.000 Hz** (driver
+  programs RCnt2 with reload `0x44E8` and PSCL /8; docs/66 §13). Residual O-02b: where the last 25/24 of
+  tick advance lives between the driver's conversion and the oracle's time base — resolver = log `GetRCnt` at
+  the `0x8001AD60` handler and read counts/tick (docs/64 §7.5).
 * Corpus bookkeeping: four merged Celebration files are one payload (U-24) — de-duplicate by content.
 * Direct-articulation operand threshold (`A1` vs slot index) — U-22, docs/63's operand CSV plus docs/62's
   use-set rule.

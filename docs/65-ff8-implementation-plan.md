@@ -3,9 +3,12 @@
 **Status: final planning document (2026-10-17, closing pass). Not implemented. No product code was changed to
 write it, and none should be changed until the Lead merges this plan.** **All research docs (61-66) are
 integrated**, including the final census, the driver code map, the bank/use-set census, the external
-references and the census closing pass (Appendix E). The tick calibration is settled as a factor (product =
-file's 240-family law, oracle = ×250/240); the only residual is the hardware-level O-01 research question
-with no product dependency. §9.2 is the closing ledger and **Appendix D is the Phase-1 kickoff checklist**.
+references and the census closing pass (Appendix E), plus the external verification pass (docs/66 §13). The
+tick calibration is settled: the driver's hardware timer is **240.000 Hz** (RCnt2 reload `0x44E8`, PSCL /8;
+docs/66 §13) and the product pins the file's 240-family law, with the oracle's sequence clock running at
+×250/240 as a trace-calibration factor. The only residual is **where the 25/24 lives** (driver conversion vs
+oracle time base), a research question with no product dependency. §9.2 is the closing ledger and
+**Appendix D is the Phase-1 kickoff checklist**.
 
 This is the executable plan for making Final Fantasy VIII's AKAO (`VERSION_3_1`, PlayStation) a first-class
 music system in 8Cetra, in both directions:
@@ -74,8 +77,9 @@ tags so a reader can tell a claim about *this repository* from a claim about *FF
 the Lead's driver reference (`docs/61`), the bank/sample format + census + use-set (`docs/62`), the final
 opcode/effect census and closing pass (`docs/63`, Appendix E), the driver code map (`docs/64`, including the
 allocator, effects, timing and tables) and the external references (`docs/66`). The **closing ledger** is §9.2
-and **Appendix C**; the tick calibration is settled as a factor (§4.6, P-10) and the only residual is the
-hardware-level O-01 question, which has no product dependency and does not block Phase 1. **Appendix D is the
+and **Appendix C**; the tick calibration is settled as a factor (§4.6, P-10) on top of the now-closed
+hardware clock (240.000 Hz, docs/66 §13); the only residual is the 25/24 locus, which has no product
+dependency and does not block Phase 1. **Appendix D is the
 Phase-1 kickoff checklist** — PR-sized, in implementation order, each with its files, test and dependency.
 
 Anything not tagged is structural reasoning from the cited code.
@@ -252,9 +256,13 @@ against an independent implementation that already plays the format.
   3.884% for 250. The **oracle** advances sequences at the **250-family** (908's 55 s trace: last key-off
   43.496 s; 240 predicts 45.18 s, 250 predicts 43.37 s; four cases match to 0.1-0.3% under oracle×250/240).
   **Product rule: pin the 240-family law; expose `PlayerOptions::ff8TickRateScale` for oracle-exact A/B.**
-  One hardware-level sub-question remains (O-01): whether real retail hardware runs 240 or 250 — the tags fit
-  240 too exactly to be hardware-measured, and the oracle's own 240 Hz effect clock is not scaled. No product
-  decision depends on O-01; a hardware capture or a second emulator closes it.
+  **The hardware clock is now closed (docs/66 §13):** the driver programs RCnt2 itself — `SetRCnt(RCntCNT2,
+  reload 0x44E8 = 17640, flags 0x1000)` at `0x80014CA0`, timer-2 `MODE 0x258` = PSCL /8, and the handler
+  wraps at `0x44E8` — so `4,233,600 / 17,640 = 240.000 Hz` exactly, and 250 Hz is not even representable
+  (16,934.4). The remaining question is **O-02b**: where the last 25/24 of tick advance lives (measured
+  counts/tick 59,754.5 vs the model's 62,259.3). Resolver: log RCnt2 COUNT at the `0x8001AD60` handler and
+  read counts/tick (docs/64 §7.5) — ~59,754 means a driver-side conversion factor, ~62,259 means the trace
+  time base is compressed. No product decision depends on it.
   Every tick→seconds, fade, loop and length conversion uses the pinned 240 law; the conversion constant is
   exposed so the oracle comparison is possible.
 * **The complete opcode delta between V1_0 and V3_1.** **RESOLVED** (`docs/61 §61.6`, `docs/63 §63.4`):
@@ -893,7 +901,9 @@ Therefore:
   (`BPM = tempo/218.453333`, `tickRate = tempo*240/65536`), the oracle runs at the 250-family (0.182% vs
   3.884% tag medians; four calibration cases at oracle×250/240), and the **product rule is to pin 240** with
   `PlayerOptions::ff8TickRateScale` exposed for oracle-exact A/B. P-10 verifies the factor, not the choice.
-  Residual O-01 (real hardware 240 or 250) is a research question with no product dependency.
+  The hardware clock is closed at 240.000 Hz (docs/66 §13: the driver programs RCnt2 with reload 0x44E8 and
+  PSCL /8); the only residual is O-02b, where the last 25/24 of tick advance lives, with no product
+  dependency.
 
 The player's tempo-map machinery itself is version-neutral and reused unchanged; the cue builder's per-opcode
 decoding (including this cut rule) is what changes.
@@ -1484,10 +1494,11 @@ it (`driver.h:34-37`).
   (908's 55 s trace: last key-off 43.496 s; 240 predicts 45.18 s, 250 predicts 43.37 s; four cases agree to
   0.1-0.3% under an oracle × 250/240 calibration). **Product rule: pin the 240-family law as the timing**
   (that is what an exported song played on real hardware / the game intends), and expose
-  `PlayerOptions::ff8TickRateScale` if a sample-accurate oracle match is ever wanted. One sub-question stays
-  open (O-01): whether retail hardware is really 240 or 250 — the tags fit 240 so exactly that they were
-  probably computed with the formula, and the oracle's own 240 Hz effect clock is not scaled, which is
-  unexplained; a hardware capture or second emulator settles it. No product decision depends on O-01.
+  `PlayerOptions::ff8TickRateScale` if a sample-accurate oracle match is ever wanted. The hardware clock is
+  settled at 240.000 Hz (docs/66 §13: RCnt2 reload 0x44E8, PSCL /8, handler wrap 0x44E8; 250 is not
+  representable on the timer). One sub-question stays open as **O-02b**: where the last 25/24 of tick
+  advance lives (measured counts/tick 59,754.5 vs the 240-model's 62,259.3), resolved by logging RCnt2 COUNT
+  at the `0x8001AD60` handler (docs/64 §7.5). No product decision depends on it.
 * **Tempo and meter cross-check.** The oracle's start record reports `tempo 18569`, `ticksPerBeat 48`,
   `beatsPerMeasure 4` for `102 Balamb Garden` (`trace-102.jsonl`); the decoder's first tempo/meter event must
   agree with it, giving a per-song gate that needs no audio at all. `FE 15` is `(ticks/beat, beats/measure)`;
@@ -2750,7 +2761,7 @@ Each risk has a **detection**: the gate or measurement that tells us it is real,
 | R-FF8-19 | **A registry comment is wrong about why FF8 lacks legato** — RESOLVED (docs/64's note handler): the `delta-2` cut is real in FF8; `D0`/`D1` and `CD` are `jr $ra` no-ops, so `legatoMode=false` is right but the stated reason is not | resolved | low | docs/64 note path `0x8001BAA8`/`0x8001BCB8`, `0x8001D4F8`/`0x8001D500` | fix the driver.h comment and `legatoClaimsAreHonest`'s wording; make the 2A03 importer skip D0/D1 for an FF8 target (§7.3.1) |
 | R-FF8-20 | **The importer under-imports direct-articulation songs**: a region-only walk misses **14.4% of referenced song-bank bytes and under-imports 62 of 86 documents** | high | high | I-14 use-set census against `ff8_use_set.csv`; A/B on 106/901/104a | use the `region_arts ∪ drum_arts ∪ direct_arts` rule (`docs/62 §9.6.1`), materialize direct arts as one-region instruments, report the direct-art byte count per song |
 | R-FF8-21 | **Envelope composition is implemented as a per-note formula instead of the driver's seed+gate state machine**, so the second note of a track drifts | medium | medium | P-3 against the trace's adsr1/adsr2 (102's `B1 63` → sustain `0x3F` is the reference) | implement §5.5 exactly; keep the composed register captured per note and the seed state per track |
-| R-FF8-22 | **The wrong tick family is implemented**: the product must pin the file's 240-family law; if code instead pins the oracle's 250-family, every song plays 4.2% fast and every fade/length/loop with it (and vice versa: an oracle comparison must apply the factor, not change the product law) | resolved-as-factor, residual O-01 | medium | P-10 reproduces all four calibration cases; P-4 at the product law; the tag check at 0.182% | one `PlayerOptions::ff8TickRateScale`, used by transport/fades/length/export-tempo writer; document O-01 |
+| R-FF8-22 | **The wrong tick family is implemented**: the product must pin the file's 240-family law; if code instead pins the oracle's 250-family, every song plays 4.2% fast and every fade/length/loop with it (and vice versa: an oracle comparison must apply the factor, not change the product law) | resolved: hardware timer measured at 240.000 Hz (docs/66 §13) | medium | P-10 reproduces all four calibration cases; P-4 at the product law; the tag check at 0.182% | one `PlayerOptions::ff8TickRateScale`, used by transport/fades/length/export-tempo writer; residual O-02b is trace-side only |
 | R-FF8-23 | **`FE 1C` per-pitch-class transposition is dropped on the FF7 path**, so an FF8→FF7 converted song plays in the wrong key in some registers | medium | medium (3 events, 2 songs) | conversion census + C-7 playback vs the FF8 source | bake `key += table[key % 12]` into the converted note keys at conversion time; report the table id |
 | R-FF8-24 | **A conversion copies an FF7 `A1` as an FF8 `A1`**, which in FF8 means "direct art", not "instrument slot" — the converted song then plays raw art envelopes and ignores its bank | medium | high | conversion round-trip: FE 14 expected for bank programs; `A1` only for direct arts | the §7.1.2 rule; a test that asserts each converted program change's opcode path |
 
@@ -2777,7 +2788,8 @@ Each risk has a **detection**: the gate or measurement that tells us it is real,
 
 | # | Question | Resolver | Blocks |
 |---|---|---|---|
-| **O-01** | Real retail hardware: 240 or 250 Hz tick family? The tags fit 240 exactly (suggesting a formula), the oracle is 250, and the oracle's own 240 Hz effect clock is not scaled by the same factor | hardware capture or a second emulator | nothing product-side; the product pins 240 |
+| ~~O-01~~ | ~~Real retail hardware: 240 or 250 Hz tick family?~~ — **CLOSED (docs/66 §13):** the driver programs RCnt2 with reload 0x44E8 and PSCL /8, giving **240.000 Hz exactly**; 250 Hz is not representable on the timer (16,934.4) and the image contains no such constant. | — | — |
+| **O-02b** | Where the last +4.17% (25/24) of tick advance lives: the driver's own conversion or the reference player's time base (measured counts/tick 59,754.5 vs the 240-model's 62,259.3) | log RCnt2 COUNT at the `0x8001AD60` handler and read counts/tick (docs/64 §7.5): ~59,754 = driver-side, ~62,259 = trace-side | nothing product-side; product pins the 240 law |
 | ~~U-20~~ | **CLOSED (docs/64 §5.6):** `track+0xF4` is a **global voice index 0..23** for both players — the alternate player's sync `0x800164D8` calls the same allocator `0x80015FE0` over the absolute table `0x80073CB0`; its init only pre-seeds 12..23. No private numbering. | — | — |
 | ~~U-4~~ | **CLOSED (docs/64 §6.2):** the final SPU volume is `VOL_L/R = gain*panLaw[pan]>>15` with `gain=(trackVol>>8)*(s16 track+0x46)>>7 + tremolo`, `pan=(pan>>8)+panLFO+0x80`; the region volume `track+0x10A` is applied at the SPU write `0x80014E50` as `(VOL*regionVol)>>7`, 0 = no scaling. | — | — |
 | ~~U-27~~ | **CLOSED (docs/64 §6.x):** `FE 19` is a **per-note** expression fade — operands (start s8<<23, length ticks 0=>256, end s8) stashed at `+0x58`/`+0x88`/`+0x5C` and copied to `+0x44`/`+0x86`/`+0x48` at each note start, so it restarts per note. | — | — |
@@ -2924,11 +2936,12 @@ depends on a guess; "open" items are all listed in §9.2 with resolvers and none
 | **task-9 use-set census** | `used_arts = region ∪ drum ∪ direct`; 60/83 payloads name direct arts, 266 direct-only references, **2,187,408 B = 14.4% reachable only through direct arts**; 62/86 documents under-imported by a region-only walk | §6.2 item 8, I-14, R-FF8-20 |
 | **task-9 schema artifacts** | `bank_schema.json` / `bank_model_102.json` / `BANK_SCHEMA.md` / `gen_bank_model.py::parse()` as the typed reference model | §4.4, §4.9, §6.2 item 9 |
 
-**Still open at close (after the driver-code closeout, which closed U-20, U-4, U-25, U-27 and D2/D3):**
-O-01 (real-hardware 240 vs 250 — research only; the product pins the 240-family law), U-8/U-17
-(overlay/collection-budget relaxation for generated exports), U-9 (FF8 reverb preset DSP equality), U-10
-(V3_1 length-changing edit primitives). **None blocks Phase 1**; Phase 1 needs only the importer, and every
-byte-level rule it needs is settled. One product-side change is now required by the closeout: the FF8 row in
+**Still open at close (after the driver-code and external-verification closeouts, which closed U-20, U-4,
+U-25, U-27, D2/D3 and O-01):** O-02b (where the last 25/24 of tick advance lives — research only; the
+hardware timer is settled at 240.000 Hz and the product pins the 240 law), U-8/U-17 (overlay/collection-budget
+relaxation for generated exports), U-9 (FF8 reverb preset DSP equality), U-10 (V3_1 length-changing edit
+primitives). **None blocks Phase 1**; Phase 1 needs only the importer, and every byte-level rule it needs is
+settled. One product-side change is now required by the closeout: the FF8 row in
 `config::driver.h` becomes `legatoMode = true` with the `FE 1A`/`1B` encoding documented (the current comment
 and value are both wrong), and the 2A03 importer emits `FE 1A`/`1B` for an FF8 target instead of `D0`/`D1`.
 
@@ -3022,10 +3035,12 @@ Appendix D — Phase-1 kickoff checklist; this is an additional appendix, not a 
   predicts 43.37 s. All-corpus tag comparison: 240 median |error| 0.182 % vs 250 3.884 % (62 songs). The
   calibration is **oracle x 250/240**, verified on four cases (908 end, 102/208/213 loop periods) to
   0.1-0.3 %. **Replayer rule: pin the 240-family law (`tickRate = tempo*240/65536`) as the product
-  timing; expose the constant if a sample-accurate match to the oracle is ever needed.** Remaining open
-  sub-question O-01: whether retail hardware is 240 or 250 (the tags fit 240 so exactly that they were
-  probably computed with the formula; a hardware capture or a second emulator settles it). The oracle's
-  own effect clocks (240 Hz, 80 Hz) are not scaled by the same factor, which is unexplained.
+  timing; expose the constant if a sample-accurate match to the oracle is ever needed.** **O-01 is closed by
+  the external verification pass (docs/66 §13):** the driver programs RCnt2 with reload `0x44E8` and PSCL /8,
+  i.e. 240.000 Hz exactly, and 250 Hz is not representable on that timer. The remaining open item is
+  **O-02b**, where the last 25/24 of tick advance lives (driver conversion vs oracle time base; resolver =
+  counts/tick at the `0x8001AD60` handler, docs/64 §7.5). The oracle's own effect clocks (240 Hz, 80 Hz) are
+  not scaled by the same factor, which is part of O-02b and still unexplained.
 * **Housekeeping for the census tables elsewhere in this plan:** the effect-matrix rows quoted in
   Appendix C are correct; the slur row should read `CC` 136 / 16 songs (not 271, which included the no-op
   `CD`), the legato rows should read "reserved no-ops `D0` 39 / `D1` 40 in 5 songs", and the ADSR row now
