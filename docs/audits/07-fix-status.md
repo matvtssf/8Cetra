@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **20 / 20** | — |
 | `03-ui-app-bugs.md` | **27 / 27** | — |
-| `04-tests-tools-build-bugs.md` | **39 / 55** | B-05/B-07/B-08 (build/install/generated-header), S-08/S-09/S-12/S-14, T-13 and a few LOW items |
+| `04-tests-tools-build-bugs.md` | **40 / 55** | B-07/B-08 (install rules, generated-header staleness), S-08/S-09/S-12/S-14, T-13 and a few LOW items |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -100,6 +100,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | B-11 | one `akseq_chip_test_support` INTERFACE target carries the chip test-harness include path; ~15 test targets link it instead of each reaching into `core/src/chip` | `95ff41b` |
 | B-12 | `gate_mcp_transport` now requires `TARGET akseq-qt`, so it cannot claim to drive an application that is not in the build | `95ff41b` |
 | B-13 | `cmake_minimum_required(VERSION 3.20...3.31)` — a policy range, matching Qt 6.12's own | `95ff41b` |
+| B-05 | the locale catalog is generated into `${CMAKE_CURRENT_BINARY_DIR}/include`, exported publicly by `akseq_core`; the checked-in copy is deleted and its source path gitignored, so a build can no longer mutate a tracked file | `60fc942` |
 | T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
@@ -154,9 +155,9 @@ AGENTS.md 6a instead. The cleanup programme is now complete except for local-onl
 
 - H-04 remainder: local-only root files (`akseq-settings.txt`, `test.mid`, `theme.qss`) stay on disk by design,
   and one locked `FF6_flute_CARTRIDGE_looped.wav` awaits its holder.
-- The rest of report 04's MEDIUM/LOW list is open by design: B-05/B-07/B-08 (build mutating a tracked
-  header, install rules, tracked generated headers with no staleness check), S-08/S-09/S-12/S-14 (remaining
-  hardcoded paths, network installer, recursive deletes, probe kills), T-13 and a few LOW test findings.
+- The rest of report 04's MEDIUM/LOW list is open by design: B-07/B-08 (install rules, tracked generated
+  headers with no staleness check), S-08/S-09/S-12/S-14 (remaining hardcoded paths, network installer,
+  recursive deletes, probe kills), T-13 and a few LOW test findings.
 - Observed while validating S-04, NOT caused by it: `smoke_app.ps1`'s window lookup returns client 0x0
   ("the window never laid out") against the current Qt shell. The script's settings backup/restore was
   verified independently; the window-lookup failure predates this batch and needs its own fix.
