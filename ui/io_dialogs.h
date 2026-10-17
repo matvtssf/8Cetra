@@ -224,6 +224,17 @@ class OpenChoiceDialog : public QDialog {
   OpenChoice choice_ = OpenChoice::Cancel;
 };
 
+// Prompt shown when opening a new song while the current song has unsaved edits.
+class UnsavedChangesDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  explicit UnsavedChangesDialog(const Theme& theme, QWidget* parent = nullptr);
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+};
+
 // ---------------------------------------------------------------------------
 // Instrument Mapping Modal (SNES -> FF7 Driver & Replace Soundbank)
 // ---------------------------------------------------------------------------

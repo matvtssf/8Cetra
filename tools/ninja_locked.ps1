@@ -55,7 +55,7 @@ try {
         Write-Host "ninja_locked: could not take the build lock within $timeoutSeconds s" -ForegroundColor Red
         exit 5
     }
-    $tree = Join-Path $root $buildDir
+    $tree = if ([System.IO.Path]::IsPathRooted($buildDir)) { $buildDir } else { Join-Path $root $buildDir }
     Write-Host "ninja_locked: lock held; ninja -C $buildDir $($ninjaArgs -join ' ')"
     & ninja -C $tree @ninjaArgs
     exit $LASTEXITCODE

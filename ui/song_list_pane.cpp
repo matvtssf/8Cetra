@@ -84,26 +84,6 @@ SongListPane::SongListPane(const Theme& theme, QWidget* parent)
   mainLayout->setContentsMargins(16, 14, 16, 14);
   mainLayout->setSpacing(12);
 
-  // Top header strip
-  auto* headerFrame = new QFrame(this);
-  headerFrame->setObjectName(QStringLiteral("songListPaneHeader"));
-  auto* headerLayout = new QVBoxLayout(headerFrame);
-  headerLayout->setContentsMargins(12, 10, 12, 10);
-  headerLayout->setSpacing(4);
-
-  headerTitle_ = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.pane.title")), headerFrame);
-  headerTitle_->setObjectName(QStringLiteral("songListHeroTitle"));
-  headerTitle_->setProperty("locKey", QStringLiteral("songlist.pane.title"));
-  headerLayout->addWidget(headerTitle_);
-
-  headerHint_ = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.pane.hint")), headerFrame);
-  headerHint_->setObjectName(QStringLiteral("songListHeroSub"));
-  headerHint_->setProperty("locKey", QStringLiteral("songlist.pane.hint"));
-  headerHint_->setWordWrap(true);
-  headerLayout->addWidget(headerHint_);
-
-  mainLayout->addWidget(headerFrame);
-
   // Body content: Left (List + actions) & Right (Facts)
   auto* bodyRow = new QHBoxLayout();
   bodyRow->setSpacing(14);
@@ -170,37 +150,38 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
   actionRow->setContentsMargins(0, 4, 0, 2);
   actionRow->setSpacing(6);
 
-  playPreviewBtn_ = new QPushButton(QString::fromStdString(akseq::loc::tr("songlist.preview.play")), left->parentWidget());
-  playPreviewBtn_->setObjectName(QStringLiteral("secondaryButton"));
+  playPreviewBtn_ = new TransportButton(TransportIcon::Play, theme_, left->parentWidget());
+  playPreviewBtn_->setFixedSize(30, 30);
+  playPreviewBtn_->setBaseColor(theme_.transportPlay, theme_.transportPlayHover);
+  playPreviewBtn_->setActiveColor(theme_.transportPlay, theme_.transportPlayHover);
+  playPreviewBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("transport.play.hint")));
   playPreviewBtn_->setCursor(Qt::PointingHandCursor);
-  connect(playPreviewBtn_, &QPushButton::clicked, this, [this]() {
+  connect(playPreviewBtn_, &QToolButton::clicked, this, [this]() {
     const int row = list_->currentRow();
     if (row >= 0) emit previewPlayRequested(row);
   });
   actionRow->addWidget(playPreviewBtn_);
 
-  stopPreviewBtn_ = new QPushButton(QString::fromStdString(akseq::loc::tr("songlist.preview.stop")), left->parentWidget());
-  stopPreviewBtn_->setObjectName(QStringLiteral("secondaryButton"));
+  stopPreviewBtn_ = new TransportButton(TransportIcon::Stop, theme_, left->parentWidget());
+  stopPreviewBtn_->setFixedSize(30, 30);
+  stopPreviewBtn_->setBaseColor(theme_.transportStop, theme_.transportStopHover);
+  stopPreviewBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("transport.stop.hint")));
   stopPreviewBtn_->setCursor(Qt::PointingHandCursor);
-  connect(stopPreviewBtn_, &QPushButton::clicked, this, &SongListPane::previewStopRequested);
+  stopPreviewBtn_->setEnabled(false);
+  connect(stopPreviewBtn_, &QToolButton::clicked, this, &SongListPane::previewStopRequested);
   actionRow->addWidget(stopPreviewBtn_);
 
   openBtn_ = new QPushButton(QString::fromStdString(akseq::loc::tr("songlist.action.open")), left->parentWidget());
   openBtn_->setObjectName(QStringLiteral("primaryButton"));
+  openBtn_->setFixedHeight(30);
   openBtn_->setCursor(Qt::PointingHandCursor);
   connect(openBtn_, &QPushButton::clicked, this, [this]() {
     const int row = list_->currentRow();
     if (row >= 0) emit songOpenRequested(row);
   });
-  actionRow->addWidget(openBtn_);
+  actionRow->addWidget(openBtn_, 1);
 
   left->addLayout(actionRow);
-
-  // Status readout below buttons
-  previewStatus_ = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.preview.status.idle")), left->parentWidget());
-  previewStatus_->setObjectName(QStringLiteral("songListPreviewStatus"));
-  previewStatus_->setWordWrap(true);
-  left->addWidget(previewStatus_);
 }
 
 void SongListPane::buildInfoColumn(QVBoxLayout* column) {
@@ -294,6 +275,15 @@ void SongListPane::setRowVisible(Field field, bool visible) {
 
 void SongListPane::setTheme(const Theme& theme) {
   theme_ = theme;
+  if (playPreviewBtn_ != nullptr) {
+    playPreviewBtn_->setTheme(theme);
+    playPreviewBtn_->setBaseColor(theme_.transportPlay, theme_.transportPlayHover);
+    playPreviewBtn_->setActiveColor(theme_.transportPlay, theme_.transportPlayHover);
+  }
+  if (stopPreviewBtn_ != nullptr) {
+    stopPreviewBtn_->setTheme(theme);
+    stopPreviewBtn_->setBaseColor(theme_.transportStop, theme_.transportStopHover);
+  }
   applyStyles();
 }
 
@@ -336,11 +326,15 @@ void SongListPane::applyStyles() {
 }
 
 void SongListPane::retranslate() {
-  headerTitle_->setText(QString::fromStdString(akseq::loc::tr("songlist.pane.title")));
-  headerHint_->setText(QString::fromStdString(akseq::loc::tr("songlist.pane.hint")));
-  playPreviewBtn_->setText(QString::fromStdString(akseq::loc::tr("songlist.preview.play")));
-  stopPreviewBtn_->setText(QString::fromStdString(akseq::loc::tr("songlist.preview.stop")));
-  openBtn_->setText(QString::fromStdString(akseq::loc::tr("songlist.action.open")));
+  if (playPreviewBtn_ != nullptr) {
+    playPreviewBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("transport.play.hint")));
+  }
+  if (stopPreviewBtn_ != nullptr) {
+    stopPreviewBtn_->setToolTip(QString::fromStdString(akseq::loc::tr("transport.stop.hint")));
+  }
+  if (openBtn_ != nullptr) {
+    openBtn_->setText(QString::fromStdString(akseq::loc::tr("songlist.action.open")));
+  }
 
   for (auto& row : rows_) {
     if (row.caption != nullptr) {
@@ -518,11 +512,13 @@ int SongListPane::currentRow() const {
 }
 
 void SongListPane::setPreviewStatus(bool playing, const QString& statusText) {
-  if (previewStatus_ != nullptr) {
-    previewStatus_->setText(statusText);
-    previewStatus_->setStyleSheet(
-        playing ? QStringLiteral("color: %1; font-weight: bold;").arg(theme_.accent.name())
-                : QStringLiteral("color: %1;").arg(theme_.textDim.name()));
+  Q_UNUSED(statusText);
+  if (playPreviewBtn_ != nullptr) {
+    playPreviewBtn_->setVisualState(playing ? TransportButton::VisualState::Active
+                                           : TransportButton::VisualState::Normal);
+  }
+  if (stopPreviewBtn_ != nullptr) {
+    stopPreviewBtn_->setEnabled(playing);
   }
 }
 

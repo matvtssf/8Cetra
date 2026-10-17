@@ -267,6 +267,7 @@ QString Theme::dialogStyleSheet() const {
 
              // Inputs.
              "QSpinBox { background: %3; color: %2; border: 1px solid %4; border-radius: 2px; padding: 1px 4px; selection-background-color: %8; min-height: 22px; }"
+             "QSpinBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px; color: %2; selection-background-color: %8; selection-color: #ffffff; }"
              "QLineEdit, QComboBox { background: %3; color: %2; border: 1px solid %4; border-radius: 2px; padding: 4px 8px; selection-background-color: %8; min-height: 22px; }"
              "QSpinBox:focus, QLineEdit:focus, QComboBox:focus { border: 1px solid %8; }"
              "QComboBox QAbstractItemView { background: %1; color: %2; border: 1px solid %4;"

@@ -291,6 +291,7 @@ class MainWindow : public QMainWindow {
   }
 
   [[nodiscard]] bool hasSong() const { return !seq_.tracks.empty(); }
+  [[nodiscard]] bool isSongUnsaved() const { return hasSong() && (isNewSong_ || undo_.canUndo()); }
   // THE DEBUG SEAM, AS A NESTED CLASS. It reads the sequence, the flattened image, the Playback and the
   // mute/solo masks — all private, and correctly so. Nesting it is how it gets that access: a nested class
   // is a member, so the compiler grants it the enclosing class's access without widening the public
@@ -1064,6 +1065,7 @@ class MainWindow : public QMainWindow {
   // meanings. Do not collapse them back.
   std::string currentDriverId_ = std::string(akseq::config::kDefaultDriverId);
   bool isNewSong_ = false;
+  bool previewPlaying_ = false;
   bool draggingPlayhead_ = false;
 
   // SNES ROM support

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "theme.h"
+#include "transport_button.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 
 #include <QWidget>
@@ -87,15 +88,12 @@ class SongListPane : public QWidget {
   Theme theme_ = Theme::dark();
   Mode mode_ = Mode::Empty;
 
-  QLabel* headerTitle_ = nullptr;
-  QLabel* headerHint_ = nullptr;
   QLabel* badgeLabel_ = nullptr;
   QLabel* countLabel_ = nullptr;
   QListWidget* list_ = nullptr;
-  QPushButton* playPreviewBtn_ = nullptr;
-  QPushButton* stopPreviewBtn_ = nullptr;
+  TransportButton* playPreviewBtn_ = nullptr;
+  TransportButton* stopPreviewBtn_ = nullptr;
   QPushButton* openBtn_ = nullptr;
-  QLabel* previewStatus_ = nullptr;
 
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 

@@ -127,7 +127,7 @@ if (-not $NoBuild) {
     }
 
     $log = Join-Path $build 'package-build.log'
-    & ninja -C $build akseq-qt *> $log
+    & pwsh -File (Join-Path $repo 'tools\ninja_locked.ps1') -BuildDir $build akseq-qt *> $log
     if ($LASTEXITCODE -ne 0) {
         Get-Content $log -Tail 30
         Fail "BUILD FAILED - see $log"

@@ -189,6 +189,45 @@ class TransposeInputFilter : public QObject {
   }
 };
 
+class TransposeSpinBox : public QSpinBox {
+ public:
+  explicit TransposeSpinBox(QWidget* parent = nullptr) : QSpinBox(parent) {
+    setObjectName(QStringLiteral("mapTransposeBox"));
+    setButtonSymbols(QAbstractSpinBox::NoButtons);
+    setRange(-kMaxTranspose, kMaxTranspose);
+    setKeyboardTracking(false);
+    setAccelerated(true);
+    setAlignment(Qt::AlignCenter);
+    if (lineEdit() != nullptr) {
+      lineEdit()->setAlignment(Qt::AlignCenter);
+      lineEdit()->installEventFilter(new TransposeInputFilter(this));
+    }
+  }
+
+ protected:
+  void resizeEvent(QResizeEvent* event) override {
+    QSpinBox::resizeEvent(event);
+    if (lineEdit() != nullptr) {
+      lineEdit()->setGeometry(rect().adjusted(2, 1, -2, -1));
+    }
+  }
+
+  void focusInEvent(QFocusEvent* event) override {
+    QSpinBox::focusInEvent(event);
+    if (lineEdit() != nullptr) {
+      QTimer::singleShot(0, lineEdit(), &QLineEdit::selectAll);
+    }
+  }
+
+  void mousePressEvent(QMouseEvent* event) override {
+    const bool hadFocus = hasFocus();
+    QSpinBox::mousePressEvent(event);
+    if (!hadFocus && lineEdit() != nullptr) {
+      lineEdit()->selectAll();
+    }
+  }
+};
+
 // THE KEY A PREVIEW AUDITIONS ON, and the empty image the INPUT column passes. A preview is a single note
 // about one sample, not a phrase: middle C is the key a person expects to hear when they ask "what does this
 // one sound like", and it resolves on every bank these dialogs are given.
@@ -795,6 +834,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                                "QSpinBox#mapTransposeBox { background: %3; color: %2;"
                                " border: 1px solid %4; border-radius: 2px; padding: 0px 2px; min-height: 22px; }"
                                "QSpinBox#mapTransposeBox:focus { border: 1px solid %5; }"
+                               "QSpinBox#mapTransposeBox::up-button, QSpinBox#mapTransposeBox::down-button { width: 0px; height: 0px; border: none; }"
                                "QSpinBox#mapTransposeBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px; color: %2; }")
                     .arg(theme.textDim.name(), theme.textPrimary.name(), theme.paneBg.name(),
                          theme.border.name(), theme.accent.name()));
@@ -1025,21 +1065,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     transposeRow->setContentsMargins(0, 0, 0, 0);
     transposeRow->setSpacing(0);
 
-    auto* box = new QSpinBox(transposeCell);
-    box->setObjectName(QStringLiteral("mapTransposeBox"));
-    box->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    box->setRange(-kMaxTranspose, kMaxTranspose);
+    auto* box = new TransposeSpinBox(transposeCell);
     // THE ROW'S STARTING TRANSPOSE, when the caller knows one. Empty for the FF4 import — the user's "default
     // ONLY FOR FF123" — and filled from the NES importer's per-driver table for a NES import.
     const auto startTranspose = preferredTranspose_.find(snesId);
     box->setValue(startTranspose != preferredTranspose_.end() ? startTranspose->second : 0);
-    box->setKeyboardTracking(false);
-    box->setAccelerated(true);
-    box->setAlignment(Qt::AlignCenter);
-    if (auto* le = box->findChild<QLineEdit*>()) {
-      le->setAlignment(Qt::AlignCenter);
-      le->installEventFilter(new TransposeInputFilter(box));
-    }
     // THE RANGE COMES FROM THE CODE. The sentence used to say "-24 to +24" while the box allowed 48, so
     // the tooltip contradicted the control it described; a substitution cannot drift.
     box->setToolTip(QString::fromStdString(akseq::loc::tr(
@@ -1845,6 +1875,68 @@ void InstrumentMappingDialog::mousePressEvent(QMouseEvent* event) {
 // A DRAG ON THE HEADER STRIP MOVES THE WINDOW. Bounded to the top 36px so a press that lands on a CARD
 // cannot be swallowed by the window manager - the defect that made the three choices unclickable.
 void OpenChoiceDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
+      windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
+}
+
+UnsavedChangesDialog::UnsavedChangesDialog(const Theme& theme, QWidget* parent)
+    : QDialog(parent) {
+  setWindowTitle(QString::fromStdString(akseq::loc::tr("songlist.unsaved.title")));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setMinimumWidth(380);
+  setStyleSheet(theme.dialogStyleSheet());
+
+  auto* col = new QVBoxLayout(this);
+  col->setContentsMargins(18, 16, 18, 18);
+  col->setSpacing(14);
+
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* title = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.unsaved.title")), this);
+  title->setObjectName(QStringLiteral("dialogHeaderTitle"));
+  topRow->addWidget(title);
+  topRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), this);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  closeBtn->setToolTip(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  topRow->addWidget(closeBtn);
+
+  col->addLayout(topRow);
+
+  auto* prompt = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.unsaved.prompt")), this);
+  prompt->setWordWrap(true);
+  col->addWidget(prompt);
+
+  auto* btnRow = new QHBoxLayout();
+  btnRow->setContentsMargins(0, 8, 0, 0);
+  btnRow->setSpacing(8);
+  btnRow->addStretch(1);
+
+  auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("songlist.unsaved.cancel")), this);
+  cancelBtn->setCursor(Qt::PointingHandCursor);
+  connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+  btnRow->addWidget(cancelBtn);
+
+  auto* continueBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("songlist.unsaved.continue")), this);
+  continueBtn->setObjectName(QStringLiteral("primaryButton"));
+  continueBtn->setCursor(Qt::PointingHandCursor);
+  connect(continueBtn, &QPushButton::clicked, this, &QDialog::accept);
+  btnRow->addWidget(continueBtn);
+
+  col->addLayout(btnRow);
+}
+
+void UnsavedChangesDialog::mousePressEvent(QMouseEvent* event) {
   if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
       windowHandle() != nullptr) {
     windowHandle()->startSystemMove();

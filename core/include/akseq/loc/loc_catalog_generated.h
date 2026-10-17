@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 613> kCatalog = {{
+inline constexpr std::array<Entry, 617> kCatalog = {{
     {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
     {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
     {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
@@ -439,6 +439,10 @@ inline constexpr std::array<Entry, 613> kCatalog = {{
     {"songlist.preview.stop", "Stop Preview", "試聴停止"},
     {"songlist.tempo", "TEMPO", "テンポ"},
     {"songlist.title", "Song List", "曲一覧"},
+    {"songlist.unsaved.cancel", "Cancel", "キャンセル"},
+    {"songlist.unsaved.continue", "Continue", "続行"},
+    {"songlist.unsaved.prompt", "The currently loaded song has unsaved changes. Opening another song will discard these changes. Do you want to continue?", "現在読み込まれている曲には未保存の変更があります。別の曲を開くとこれらの変更は破棄されます。続行しますか？"},
+    {"songlist.unsaved.title", "Unsaved Changes", "未保存の変更"},
     {"status.audio", "audio: {state}", "音声: {state}"},
     {"status.bank", "bank: {name}", "音源: {name}"},
     {"status.channel.selected", "channel {channel} selected - {count} channels shown", "チャンネル {channel} を選択 - {count} チャンネル表示"},
