@@ -693,9 +693,20 @@ handler measures `GetRCnt` deltas and wraps with `+0x44E8` at `0x8001B180`. Arit
 4,233,600 Hz`, `/17,640 = 240.000 Hz exactly`. psx-spx independently documents timer 2 as the system clock
 with an optional /8 prescaler. **250 Hz is not representable on that timer** (16,934.4 is non-integer; the
 /1 source would need 135,475.2 > 0xFFFF) and the image contains exactly two `0x44E8` constants, so the
-250-clock hypothesis is refuted. What remains open is only **where the last 25/24 of tick advance lives**
-(measured counts/tick 59,754.5 vs the 240-model's 62,259.3 — driver conversion vs oracle time base; O-02b in
-docs/63 §63.11.2, resolver = log `GetRCnt` at `0x8001AD60`).
+250-clock hypothesis is refuted.
+
+**[V] The last 25/24 is also solved, and it is the emulator shell, not the driver (docs/64 §7.5).** An
+argument trace of the tick path in 102 Balamb Garden shows the driver adds the **raw tempo operand once per
+RCnt2 overflow, carry at exactly `0x10000`, with no scaling**: tempo `18,569` in 1,231/1,231 calls after the
+optional `*(u8)0x8007286` scale branch (that byte is 0 during PSF playback); carry/callback ratio 0.28396 vs
+`18,569/65,536 = 0.283345` (0.2 %, integer edge); driver tick rate **68.0004/s**, i.e. **62,258 timer
+counts/tick** — exactly the 240-model. On the emulator side, raw RCnt2 IRQs equal timer callbacks exactly (no
+double dispatch), but the player shell executes **1.040–1.042 `psx_hw_slice()` calls per emitted audio
+sample** (25/24 = 1.04167), which makes the emulated CPU advance 25/24 per rendered audio second — hence the
+observed 70.85 ticks/s and 59,754 counts/tick. The cause is a block/frame accounting effect in that provider
+loop (735 slices/frame vs `SPUasync`'s 384-cycle sample accumulator; 4096 = 5·735+421, so the accumulators
+re-phase per block). **Consequence: do not rescale FF8 tempo by 24/25 anywhere — the raw tempo and 240 Hz
+timer are the truth; oracle absolute timestamps need ×250/240 only because of this shell artifact.**
 
 Product rule: decode/display/play at the 240-family law; scale oracle timestamps by 250/240 when comparing.
 
@@ -848,9 +859,9 @@ file list (§8) is the implementation contract.
   selection, `E0` flag `0x10000`, `D4..D7` side-chain routing, vibrato offset asymmetry, reverb preset
   selection (docs/64 §11.2).
 * Measurement: ~~tick calibration 240 vs 250 Hz~~ — **the hardware clock is closed at 240.000 Hz** (driver
-  programs RCnt2 with reload `0x44E8` and PSCL /8; docs/66 §13). Residual O-02b: where the last 25/24 of
-  tick advance lives between the driver's conversion and the oracle's time base — resolver = log `GetRCnt` at
-  the `0x8001AD60` handler and read counts/tick (docs/64 §7.5).
+  programs RCnt2 with reload `0x44E8` and PSCL /8; docs/66 §13). The last 25/24 is also closed: the driver's
+  own conversion measures exact-240 (68.0004 ticks/s = 62,258 counts/tick), and the emulator shell runs
+  1.040–1.042 CPU slices per emitted audio sample (docs/64 §7.5) — an emulator artifact, not an FF8 fact.
 * Corpus bookkeeping: four merged Celebration files are one payload (U-24) — de-duplicate by content.
 * Direct-articulation operand threshold (`A1` vs slot index) — U-22, docs/63's operand CSV plus docs/62's
   use-set rule.

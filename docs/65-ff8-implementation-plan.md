@@ -6,8 +6,9 @@ integrated**, including the final census, the driver code map, the bank/use-set 
 references and the census closing pass (Appendix E), plus the external verification pass (docs/66 §13). The
 tick calibration is settled: the driver's hardware timer is **240.000 Hz** (RCnt2 reload `0x44E8`, PSCL /8;
 docs/66 §13) and the product pins the file's 240-family law, with the oracle's sequence clock running at
-×250/240 as a trace-calibration factor. The only residual is **where the 25/24 lives** (driver conversion vs
-oracle time base), a research question with no product dependency. §9.2 is the closing ledger and
+×250/240 as a trace-calibration factor. The 25/24 itself is now explained as an **emulator-shell artifact**
+(1.040–1.042 CPU slices per emitted audio sample; docs/64 §7.5), so nothing about FF8 timing remains open.
+§9.2 is the closing ledger and
 **Appendix D is the Phase-1 kickoff checklist**.
 
 This is the executable plan for making Final Fantasy VIII's AKAO (`VERSION_3_1`, PlayStation) a first-class
@@ -78,8 +79,8 @@ the Lead's driver reference (`docs/61`), the bank/sample format + census + use-s
 opcode/effect census and closing pass (`docs/63`, Appendix E), the driver code map (`docs/64`, including the
 allocator, effects, timing and tables) and the external references (`docs/66`). The **closing ledger** is §9.2
 and **Appendix C**; the tick calibration is settled as a factor (§4.6, P-10) on top of the now-closed
-hardware clock (240.000 Hz, docs/66 §13); the only residual is the 25/24 locus, which has no product
-dependency and does not block Phase 1. **Appendix D is the
+hardware clock (240.000 Hz, docs/66 §13), and the 25/24 is an emulator-shell artifact (docs/64 §7.5) with no
+product dependency; nothing about FF8 timing remains open. **Appendix D is the
 Phase-1 kickoff checklist** — PR-sized, in implementation order, each with its files, test and dependency.
 
 Anything not tagged is structural reasoning from the cited code.
@@ -259,10 +260,11 @@ against an independent implementation that already plays the format.
   **The hardware clock is now closed (docs/66 §13):** the driver programs RCnt2 itself — `SetRCnt(RCntCNT2,
   reload 0x44E8 = 17640, flags 0x1000)` at `0x80014CA0`, timer-2 `MODE 0x258` = PSCL /8, and the handler
   wraps at `0x44E8` — so `4,233,600 / 17,640 = 240.000 Hz` exactly, and 250 Hz is not even representable
-  (16,934.4). The remaining question is **O-02b**: where the last 25/24 of tick advance lives (measured
-  counts/tick 59,754.5 vs the model's 62,259.3). Resolver: log RCnt2 COUNT at the `0x8001AD60` handler and
-  read counts/tick (docs/64 §7.5) — ~59,754 means a driver-side conversion factor, ~62,259 means the trace
-  time base is compressed. No product decision depends on it.
+  (16,934.4). The last 25/24 is **closed as an emulator-shell artifact** (docs/64 §7.5): the driver's own
+  conversion is exact-240 (raw tempo added once per RCnt2 overflow, carry 0x10000, no scaling — measured
+  68.0004 ticks/s = 62,258 counts/tick), while the shell runs 1.040–1.042 CPU slices per emitted audio
+  sample (25/24), making the emulated CPU advance 25/24 per rendered second. Never rescale FF8 tempo by
+  24/25; use the factor only when comparing oracle timestamps.
   Every tick→seconds, fade, loop and length conversion uses the pinned 240 law; the conversion constant is
   exposed so the oracle comparison is possible.
 * **The complete opcode delta between V1_0 and V3_1.** **RESOLVED** (`docs/61 §61.6`, `docs/63 §63.4`):
@@ -902,8 +904,8 @@ Therefore:
   3.884% tag medians; four calibration cases at oracle×250/240), and the **product rule is to pin 240** with
   `PlayerOptions::ff8TickRateScale` exposed for oracle-exact A/B. P-10 verifies the factor, not the choice.
   The hardware clock is closed at 240.000 Hz (docs/66 §13: the driver programs RCnt2 with reload 0x44E8 and
-  PSCL /8); the only residual is O-02b, where the last 25/24 of tick advance lives, with no product
-  dependency.
+  PSCL /8), and the last 25/24 is an emulator-shell artifact (docs/64 §7.5), so FF8 timing is fully closed:
+  the raw tempo and the 240 Hz timer are the truth.
 
 The player's tempo-map machinery itself is version-neutral and reused unchanged; the cue builder's per-opcode
 decoding (including this cut rule) is what changes.
@@ -1051,7 +1053,7 @@ delivers. `[V]` = measured/verified in this repository or on the fixtures; `[D-n
 | Overlay voice | `0xF4`/`0xF5`, implemented `[V]` | **no overlay opcode in FF8; alias tracks and the second player provide layering** `[V docs/64 §6.11]` | same `[I]` | none | none |
 | Alternate voice | `0xF8`/`0xF9`, implemented `[V]` | **not an opcode; the driver has a second sequence player (SE/alternate) that shares the 24 voices** `[V docs/64 §6.11]` | unknown | none | none |
 | Reserved voices | `0xFA/0xFB/0xFC` family `[V absent in FF7 set]` | `FE 10/11/1D/1E` manipulate a reserved mask; reserved track keeps voice index = track index; zero retail events `[V docs/64 §5.2]` | likely | none | none |
-| Tempo / meter | `0xE8`, `0xFD`, `0xFE` `[V]` | **`FE 00` tempo (`BPM = value/218.453333`, `tickRate = value*240/65536`), `FE 01` fade, `FE 15/16`; the file's 240-family law is the product timing, the oracle's 250-family is a calibration factor (Appendix E, O-01)** `[V docs/63 §63.8]` | `FE`-space at 3.2 `[D-66]` | per-driver | per-driver |
+| Tempo / meter | `0xE8`, `0xFD`, `0xFE` `[V]` | **`FE 00` tempo (`BPM = value/218.453333`, `tickRate = value*240/65536`), `FE 01` fade, `FE 15/16`; the file's 240-family law is the product timing, the oracle's 250-family is a trace-calibration factor only — hardware timer 240.000 Hz, emulator shell 25/24 (Appendix E)** `[V docs/63 §63.8]` | `FE`-space at 3.2 `[D-66]` | per-driver | per-driver |
 | Drum kit | 12 x 5-byte records in overlay, `0xEC` `[V]` | **8-byte records at `drum_ptr + note*8`; file table = highest used key + 1 records (50..92) + 4-byte pad; 78/86 documents; on/off `FE 04/05`** `[V docs/62 §5]` | same `[I]` | slot map | synth kick |
 | Sample banks | one shared + OWA second `[V]` | **two shared collections (ids 0 and 5) + one per-song; use-set union incl. direct arts** `[V docs/62 §8/§9.6]` | same `[I]` | per song / whole ROM `[V]` | per song |
 | Loop | `0xC8/0xC9`, `0xF0/0xF1`, jump `[V]` | `FE 08/09` branch/break; **4,158 LoopStart / 4,157 LoopUntil in 66 songs** `[V measured]` | same | `$FC`, docs/51 | jump loops |
@@ -1238,7 +1240,7 @@ drivers that came before it".
 | loop start/until/branch/break | `C8`/`C9` (4,158/4,157) + `FE 08`/`FE 09` (2 LoopBreak in `401 Mods de Chocobo`) | `Loop` | `ExpandedTimeline`, `loopRegions`, seek | `FE` encodings |
 | jump (including **alias jumps**) | **`FE 06`/`FE 07`**: `dest = (opcode_address + 2) + s16le(operand)`; 1,253 jumps in 70 songs (1,171 same-track, 26 alias, the rest forward intro skips) | `Jump` | coverage, loops, **alias model** | **new**: alias detection/termination (§2.6a) |
 | end | `A0` (625 events); `0xE1`–`0xFF` dispatch to a generic end; `0xFF` is rewritten to `0xCA` inside the executor | `End` | track termination | none |
-| tempo / tempo fade | `FE 00` (u16; **240 events / 83 songs**, 74 distinct values) / `FE 01` (0 events) | `Tempo` | `Player::tempoMap_` | late divisor; **the 240-family law is pinned for the product, the oracle's 250-family is a calibration factor (Appendix E, O-01)** |
+| tempo / tempo fade | `FE 00` (u16; **240 events / 83 songs**, 74 distinct values) / `FE 01` (0 events) | `Tempo` | `Player::tempoMap_` | late divisor; **the 240-family law is pinned for the product, the oracle's 250-family is a trace-calibration factor only (Appendix E; hardware timer 240.000 Hz + emulator 25/24)** |
 | time signature / measure | `FE 15` (168) / `FE 16` (161) | `Meter` | transport ruler | encoding only |
 | unknown/opaque | `D2`, `D3` (semantics unverified; never used); unused `FE 0B..0F/13/17/18/1A/1B` | `Unknown` | preserved through `SourceOverlay` | **never guessed**; a hard error in the decoder until docs/64 assigns meaning |
 
@@ -1496,9 +1498,9 @@ it (`driver.h:34-37`).
   (that is what an exported song played on real hardware / the game intends), and expose
   `PlayerOptions::ff8TickRateScale` if a sample-accurate oracle match is ever wanted. The hardware clock is
   settled at 240.000 Hz (docs/66 §13: RCnt2 reload 0x44E8, PSCL /8, handler wrap 0x44E8; 250 is not
-  representable on the timer). One sub-question stays open as **O-02b**: where the last 25/24 of tick
-  advance lives (measured counts/tick 59,754.5 vs the 240-model's 62,259.3), resolved by logging RCnt2 COUNT
-  at the `0x8001AD60` handler (docs/64 §7.5). No product decision depends on it.
+  representable on the timer). The last 25/24 is **closed as an emulator-shell artifact** (docs/64 §7.5:
+  1.040–1.042 CPU slices per emitted audio sample; the driver's conversion measures exact-240 at 62,258
+  counts/tick). No product scaling is needed or wanted.
 * **Tempo and meter cross-check.** The oracle's start record reports `tempo 18569`, `ticksPerBeat 48`,
   `beatsPerMeasure 4` for `102 Balamb Garden` (`trace-102.jsonl`); the decoder's first tempo/meter event must
   agree with it, giving a per-song gate that needs no audio at all. `FE 15` is `(ticks/beat, beats/measure)`;
@@ -2605,7 +2607,7 @@ one starts**; UI text/catalog work may overlap a phase boundary, code may not.
 
 | Phase | Scope | Depends on | Exit gate(s) |
 |---|---|---|---|
-| **0. Research close-out** | **ALL research docs are landed and integrated:** docs/61 (driver reference incl. the sequence language and allocator), docs/62 (bank format, census, use-set), docs/63 (final opcode/effect census + closing pass), docs/64 (driver code map incl. allocator, effects, timing, tables), docs/66 (citations). The opcode table, allocator rule, use-set rule, bank layouts and the tick family are frozen; only the hardware-level O-01 (240 vs 250 on retail hardware) remains, with no product dependency | this plan merged | every corpus claim has a doc + a measurement command; **nothing blocks Phase 1**; `P-10` verifies the calibration factor in Phase 2 |
+| **0. Research close-out** | **ALL research docs are landed and integrated:** docs/61 (driver reference incl. the sequence language and allocator), docs/62 (bank format, census, use-set), docs/63 (final opcode/effect census + closing pass), docs/64 (driver code map incl. allocator, effects, timing, tables), docs/66 (citations). The opcode table, allocator rule, use-set rule, bank layouts and the tick family are frozen, and the timing question is fully closed (hardware timer 240.000 Hz, driver conversion exact-240, oracle fast only by an emulator-shell 25/24) | this plan merged | every corpus claim has a doc + a measurement command; **nothing blocks Phase 1**; `P-10` verifies the calibration factor in Phase 2 |
 | **1. Input: V3_1 codec + import** | `identify`, `decodeV3_1`, bank/set/kit/collection parsing, `importFf8Song`, psfinfo modes, tests, UI opens an FF8 song read-only (piano roll/notation/sequencer, no playback) | Phase 0 | I-1, I-2, I-3, I-4, I-11 green; a human can open all 86 songs and read the piano roll; **zero unknown reachable opcodes** |
 | **2. Input: bank model + playback** | `SampleRegion`/`instrumentSets`/kit in `AkaoBank`; region lookup; the seed+gate ADSR composition; pitch; the per-note allocator (measured rule, free/steal/drop); per-voice state; `voicesOfTrack`; UI voice columns + 16-slot/region display + ARAM split; **calibration-factor gate P-10** | Phase 1 | I-5..I-10, I-14 + P-1..P-11 green on the sampled songs; FF7 suite unchanged; **FF8 flips to `Current`** and is playable in the app |
 | **3. Output: native FF8 round-trip export** | V3_1 encoder + image-less layout; overlay assembly; MiniPSF packaging + tags; psflib locate/validate setting; `exportSong` target branch; export dialog target choice | Phase 2 | I-5, I-6, I-12 green; an unedited FF8 song exported re-opens byte-identically; a PSF-SPU-Player A/B detects the export as AKAO late and plays it |
@@ -2781,7 +2783,7 @@ Each risk has a **detection**: the gate or measurement that tells us it is real,
 | U-18 | Note cut real (`0x800517D8`, tie test `0x8001BCB8`, flags `track+0x9A & 5`); `D0/D1/CD` no-ops; **`FE 1A/1B` = legato on/off** (cut suppression, `track+0x30` bit 0x40, docs/64 §6.11) — so `legatoMode` must be **true** for FF8 and the encoder emits `FE 1A/1B`, while the 2A03/FF7 importer must not emit `D0/D1`. |
 | U-19/U-22 | Direct-art path closed (`docs/63 §63.4.3`, `docs/62 §9.6.1`): `A1`/`FE 0A` **always** resolve the operand as an articulation id; `FE 14` is the 16-slot bank — no threshold exists. 60/83 payloads name ≥1 direct art; **59 payloads have direct-only arts (266 references); 2,187,408 B = 14.4% of referenced song-bank bytes are reachable ONLY through direct arts**; 62/86 documents would be under-imported by a region-only walk. |
 | U-21 | Slur closure closed (`docs/64 §6.2`, `docs/63 §63.5.3`): `CC` is a per-note latch, cleared by the scanner at the next **rest**; `CD` never reads. Driver-effective span = `CC`..next rest, 1,572 notes over 136 spans vs 629 by markers; 101/136 spans are longer than the encoded markers imply. |
-| **U-23** | **Tick calibration closed as a factor** (`docs/63 §63.8.2`, `docs/61 §61.7.1`, Appendix E): the file's intended timing is the **240-family** (`BPM = tempo/218.453333`, `tickRate = tempo*240/65536`) — 62-song tag median error 0.182% vs 3.884% for 250; the **oracle** advances at the **250-family** (908 end time 43.496 s: 240 predicts 45.18 s, 250 43.37 s; 102/208/213 loop periods match at oracle×250/240 to 0.1-0.3%). **Product rule: pin the 240 law, expose `ff8TickRateScale` for oracle-exact A/B.** Residual **O-01** (real hardware 240 vs 250) is a research question with no product dependency. |
+| **U-23** | **Tick calibration FULLY CLOSED** (`docs/63 §63.8.2`, `docs/61 §61.7.1`, docs/66 §13, docs/64 §7.5): the hardware timer is **240.000 Hz** (driver programs RCnt2 reload 0x44E8, PSCL /8; 250 not representable); the driver's conversion is **exact-240** (raw tempo once per RCnt2 overflow, carry 0x10000, no scaling; measured 68.0004 ticks/s = 62,258 counts/tick); the file's intent is the 240-family (`BPM = tempo/218.453333`, `tickRate = tempo*240/65536`) with 62-song tag median error 0.182% vs 3.884% for 250. The oracle's 4.17% fast sequence clock is an **emulator-shell artifact** (1.040–1.042 CPU slices per emitted audio sample; 908 end 43.496 s vs 45.18 s @240, loop periods match at oracle×250/240 to 0.1–0.3%). **Product rule: pin the 240 law, expose `ff8TickRateScale` for oracle-comparison only; never rescale the product.** No residual timing question. |
 | U-24 (added) | Payload dedupe: 86 files = 84 distinct images = **83 distinct song payloads** (the four Celebration files share one payload). Import/extract de-duplicates by payload, not file count. |
 
 **Still open** (none blocks Phase 1; all have a named resolver):
@@ -2789,7 +2791,7 @@ Each risk has a **detection**: the gate or measurement that tells us it is real,
 | # | Question | Resolver | Blocks |
 |---|---|---|---|
 | ~~O-01~~ | ~~Real retail hardware: 240 or 250 Hz tick family?~~ — **CLOSED (docs/66 §13):** the driver programs RCnt2 with reload 0x44E8 and PSCL /8, giving **240.000 Hz exactly**; 250 Hz is not representable on the timer (16,934.4) and the image contains no such constant. | — | — |
-| **O-02b** | Where the last +4.17% (25/24) of tick advance lives: the driver's own conversion or the reference player's time base (measured counts/tick 59,754.5 vs the 240-model's 62,259.3) | log RCnt2 COUNT at the `0x8001AD60` handler and read counts/tick (docs/64 §7.5): ~59,754 = driver-side, ~62,259 = trace-side | nothing product-side; product pins the 240 law |
+| ~~O-02b~~ | ~~Where the last +4.17% (25/24) of tick advance lives~~ — **CLOSED (docs/64 §7.5):** driver conversion exact-240 (62,258 counts/tick measured); the 25/24 is the emulator shell (1.040–1.042 CPU slices per emitted audio sample; RCnt2 IRQs equal callbacks, no HLE double dispatch). Only the internal 24-vs-25 spill arithmetic is undocumented, and it is emulator-side. | — | — |
 | ~~U-20~~ | **CLOSED (docs/64 §5.6):** `track+0xF4` is a **global voice index 0..23** for both players — the alternate player's sync `0x800164D8` calls the same allocator `0x80015FE0` over the absolute table `0x80073CB0`; its init only pre-seeds 12..23. No private numbering. | — | — |
 | ~~U-4~~ | **CLOSED (docs/64 §6.2):** the final SPU volume is `VOL_L/R = gain*panLaw[pan]>>15` with `gain=(trackVol>>8)*(s16 track+0x46)>>7 + tremolo`, `pan=(pan>>8)+panLFO+0x80`; the region volume `track+0x10A` is applied at the SPU write `0x80014E50` as `(VOL*regionVol)>>7`, 0 = no scaling. | — | — |
 | ~~U-27~~ | **CLOSED (docs/64 §6.x):** `FE 19` is a **per-note** expression fade — operands (start s8<<23, length ticks 0=>256, end s8) stashed at `+0x58`/`+0x88`/`+0x5C` and copied to `+0x44`/`+0x86`/`+0x48` at each note start, so it restarts per note. | — | — |
@@ -2903,7 +2905,7 @@ Working notes with the raw measured numbers (so a later round does not re-derive
 ## Appendix B — how this plan updates as the research lands
 
 This document is a **living plan**. All six research docs (61–66) have landed and are integrated; what
-remains is the residual hardware question O-01 and the follow-ups listed in §9.2 (none product-blocking).
+remains are the follow-ups listed in §9.2 (none product-blocking); the timing question is fully closed.
 Nothing else in the architecture changes when they land; that is the point of writing the plan against
 interfaces rather than against bytes.
 
@@ -2912,7 +2914,7 @@ interfaces rather than against bytes.
 | **docs/61/62/63/64/66** — ALL LANDED, integrated | already applied: §0.1/§0.2 facts; §2.2's two program paths; §2.5's final census; §2.6a's 26 alias tracks; §3's matrix; §4.2/§4.4/§4.5's discovery, art-id space, collection/ADPCM facts; §4.6/§5.3/§5.5/§5.7's timing, allocator, envelope and effects; §6.2's use-set; §7's conversion rules and loss lists; §9.2's closed ledger |
 | **Use-set census (task-9)** — LANDED, integrated | §6.2 item 8, I-14: 60/83 payloads with direct arts, 266 direct-only references, 2,187,408 B = 14.4% reachable only through direct arts; 62/86 documents would be under-imported by a region-only walk |
 | **Census closing pass (Appendix E)** — LANDED, integrated | U-13/U-15/U-21/U-22 closed; **U-23 closed as a factor**: product = file's 240-family law, oracle = ×250/240; shapes 1..12 identical to FF7, 0/13/14/15 FF8-only (0 and 14 used); `CC` 136/16 spans, 1,572 driver-effective notes |
-| **O-01** (real hardware 240 vs 250) — OPEN, research-only | only §9.2's ledger and Appendix E; does not change any product rule |
+| **O-01/O-02b** — CLOSED by the external + driver closeouts | hardware timer 240.000 Hz (docs/66 §13), driver conversion exact-240 and the oracle's 25/24 as an emulator-shell artifact (docs/64 §7.5); §9.2's ledger now has no timing item |
 | **User decisions** | §0.3's five decisions, §7.0's auto-decision rules, and any §10 acceptance item the user changes |
 
 **Scope discipline for editors of this document.** It is research/planning only: no code, no test, no UI
@@ -2937,11 +2939,11 @@ depends on a guess; "open" items are all listed in §9.2 with resolvers and none
 | **task-9 schema artifacts** | `bank_schema.json` / `bank_model_102.json` / `BANK_SCHEMA.md` / `gen_bank_model.py::parse()` as the typed reference model | §4.4, §4.9, §6.2 item 9 |
 
 **Still open at close (after the driver-code and external-verification closeouts, which closed U-20, U-4,
-U-25, U-27, D2/D3 and O-01):** O-02b (where the last 25/24 of tick advance lives — research only; the
-hardware timer is settled at 240.000 Hz and the product pins the 240 law), U-8/U-17 (overlay/collection-budget
-relaxation for generated exports), U-9 (FF8 reverb preset DSP equality), U-10 (V3_1 length-changing edit
-primitives). **None blocks Phase 1**; Phase 1 needs only the importer, and every byte-level rule it needs is
-settled. One product-side change is now required by the closeout: the FF8 row in
+U-25, U-27, D2/D3, O-01 and O-02b):** U-8/U-17 (overlay/collection-budget relaxation for generated exports),
+U-9 (FF8 reverb preset DSP equality), U-10 (V3_1 length-changing edit primitives). **None blocks Phase 1**;
+Phase 1 needs only the importer, and every byte-level rule it needs is settled. The timing picture is
+complete: 240.000 Hz hardware timer, exact-240 driver conversion, oracle fast only by an emulator-shell
+25/24 — never rescale the product. One product-side change is now required by the closeout: the FF8 row in
 `config::driver.h` becomes `legatoMode = true` with the `FE 1A`/`1B` encoding documented (the current comment
 and value are both wrong), and the 2A03 importer emits `FE 1A`/`1B` for an FF8 target instead of `D0`/`D1`.
 
@@ -3038,9 +3040,11 @@ Appendix D — Phase-1 kickoff checklist; this is an additional appendix, not a 
   timing; expose the constant if a sample-accurate match to the oracle is ever needed.** **O-01 is closed by
   the external verification pass (docs/66 §13):** the driver programs RCnt2 with reload `0x44E8` and PSCL /8,
   i.e. 240.000 Hz exactly, and 250 Hz is not representable on that timer. The remaining open item is
-  **O-02b**, where the last 25/24 of tick advance lives (driver conversion vs oracle time base; resolver =
-  counts/tick at the `0x8001AD60` handler, docs/64 §7.5). The oracle's own effect clocks (240 Hz, 80 Hz) are
-  not scaled by the same factor, which is part of O-02b and still unexplained.
+  **and the 25/24 itself is closed (O-02b)**: the driver's argument trace measures exact-240 conversion
+  (raw tempo once per RCnt2 overflow, carry 0x10000, no scaling; 68.0004 ticks/s = 62,258 counts/tick), while
+  the player shell runs 1.040–1.042 CPU slices per emitted audio sample (25/24), so its CPU advances faster
+  per rendered second — the same reason its effect clocks (240/80 Hz, audio-side) are not scaled. This is an
+  emulator-side artifact with no FF8 or product consequence (docs/64 §7.5).
 * **Housekeeping for the census tables elsewhere in this plan:** the effect-matrix rows quoted in
   Appendix C are correct; the slur row should read `CC` 136 / 16 songs (not 271, which included the no-op
   `CD`), the legato rows should read "reserved no-ops `D0` 39 / `D1` 40 in 5 songs", and the ADSR row now

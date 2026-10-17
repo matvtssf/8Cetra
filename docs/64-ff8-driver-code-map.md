@@ -1421,6 +1421,84 @@ measure` triple from RAM at `counter_base`/`+2`/`+4`/`+6` (see
 observable timing structure and it matches this layout (`+0x68` length, `+0x6A` counter, `+0x64`
 beat count read as u16 at `counter_base+4`).
 
+### 7.5 Where the last 4.17% lives: the driver is exact-240, the emulator clock is 25/24 fast
+`[MEASURED]` + `[READ-FROM-CODE]`
+
+This closes the "240 vs 250 Hz" item of docs/63 §63.8.2 and docs/65 U-23.
+
+**Question.** The external evidence is that the driver programs RCnt2 itself: `SetRCnt(2, 0x44E8,
+0x1000)` at `0x80014CA0` -> reload 17,640 counts at PSCL/8 = 4,233,600 Hz = 240.000 Hz, exactly.
+With tempo 18,569 that predicts 240 x 18,569 / 65,536 = 68.000 musical ticks/s, but PSF-SPU-Player
+measures ~70.85/s (+4.17%). Which side is wrong?
+
+**Method.** The argument tracer (`scratch/ff8/driver/ff8_pc_trace`, args mode) was extended so every
+voice-0 time marker carries the rendered `sample_pos`, and the PSF-SPU-Player core was instrumented
+(trace-only counters, no code paths changed) to count: RCnt2 IRQ events, `psx_hw_slice()` calls,
+`psx_hw_runcounters()` calls, `psx_hw_frame()` calls, and the provider's render iterations / emitted
+samples. Watched PCs: `0x8001AD60` (timer callback entry), `0x8001AA6C` (raw tempo operand in `a0`),
+`0x8001AA9C` (post-scale step in `a0`), `0x8001AAD8` (musical-tick carry path). Runs: 5 s and 3 s of
+102 Balamb Garden, 44,100 Hz.
+
+**Driver-side arithmetic — exact 240:**
+
+* `a0` at `0x8001AA6C` (raw tempo) = **18,569** (`0x4889`) in 1,226 of 1,231 sampled sub-tick calls; the
+  other 5 are the boot value `0xFFFF`, sampled before `FE 00` runs.
+* `a0` at `0x8001AA9C` (step after the optional scaling at `0x8001AA74..0x8001AA94`) = **18,569 in all
+  1,231 calls**: the `*(u8*)0x8007286` scale factor is 0 during PSF playback, so the
+  `tempo + tempo*scale>>7` path is never taken. No hidden scaling factor exists.
+* Carry events / callbacks = (352 - 5) / (1,227 - 5) = 347/1,222 = **0.28396** vs 18,569/65,536 =
+  **0.283345** — the 0.2 % difference is the +/-1 edge of the integer carry, i.e. one raw tempo add
+  per callback and a carry threshold of exactly `0x10000`.
+* Sub-tick calls / callbacks = 1,231/1,227 = **1.003**: the delta/catch-up path (`s6 = f(delta, acc)`)
+  normally runs exactly one sub-tick, so one `0x8001AA28` call per RCnt2 overflow.
+* Therefore the driver's own conversion is **240.000 x 18,569/65,536 = 68.0004 musical ticks/s**, i.e.
+  **62,258 timer counts per musical tick** — exactly the 240-model (matches the model figure 62,259.3).
+
+**Emulator-side measurement — the artifact:**
+
+* Timer callbacks and raw RCnt2 IRQ events agree exactly (729/729 in the 3 s run), so the HLE BIOS is not
+  double-dispatching the handler.
+* The emulator's own counter code (`psx_hw_runcounters`, `root_cnts[i].count += 768/8` per slice vs target
+  17,640) makes the IRQ rate **exactly 240 Hz in slice time**. The observed callback counts per 1/60 s mark
+  window are 4 in 283 windows, 8 in 11 and 7 in 1 (plus 5 startup windows with 0): the high windows contain
+  *two* video-frame boundaries, because one 735-slice video frame is only 706.1 rendered samples on the fast
+  slice clock. That is the expected pattern for an exact-240 timer sampled on a 25/24-fast slice clock — it
+  is not evidence of a wrong timer.
+* Emulator accounting over the 3 s run: **137,831 `psx_hw_slice()` calls for 132,300 output samples =
+  1.041805 CPU slices per sample** (25/24 = 1.041667, +0.013 %). `psx_hw_runcounters()` per slice = 1.0;
+  `psx_hw_frame()` = 62.35/s, i.e. 735 slices per frame.
+* Consequence: the emulated PlayStation advances 25/24 CPU time per rendered audio second. Measured over
+  steady-state windows (after the ~0.5 s startup, e.g. marks 30..299 and 120..299 of the 300-marker 5 s
+  run): **249.5 timer callbacks/s and 70.85 musical ticks/s**, against 240.0 and 68.0 nominal (+3.96 % and
+  +4.19 %), with 1.0401 CPU slices per output sample. Timer counts per musical tick = 4,233,600/70.85 =
+  **59,754** — numerically identical to the reference player's 70.85/s and 59,754.5 counts/tick. The whole
+  anomaly is the 25/24 slice rate; the driver contributes nothing.
+* The mechanism is visible in a per-block render log: the 4,096-frame render blocks alternate between
+  **4,096 slices -> 3,675 emitted samples** and **3,989 slices -> 4,096 emitted samples** (steady average
+  8,085 slices / 7,771 samples = 25/24). It is a block/frame boundary accounting effect in the audacious
+  provider loop (`audacious_run_cpu_for_output_sample` + `SPUasync(384)`): the slice clock runs at
+  735 slices per video frame while sample production is chunked at 384 cycles and accumulated
+  (`SPUasync`: `ttemp += cycles; dosampies = ttemp/384`), and 4,096 = 5 x 735 + 421, so the two
+  accumulators re-phase every block and the loop runs extra CPU slices per emitted sample.
+
+**Verdict.** The AKAO driver is exact-240: raw tempo 18,569 added once per RCnt2 overflow, carry at
+`0x10000`, no tempo scaling, one callback per 1/240 s. The last 4.17 % is **not** an FF8 timing fact — it
+is a **25/24 clock artifact of the emulator/player shell** (1.040-1.042 CPU slices per output sample,
+measured directly), and the same experiment reproduces the reference player's 70.85 ticks/s and 59,754
+counts/tick exactly once the startup transient is excluded.
+
+**Consequences for the project.** (a) Do not rescale FF8 tempo by 24/25 anywhere; the tempo operand and
+the 240 Hz timer are the truth. (b) For any measurement in PSF-SPU-Player, divide observed tick rates by
+25/24, or drive the emulator from emitted samples (fix the provider loop so one loop iteration emits one
+sample) before comparing against wall time. (c) Oracle calibration cannot "fix" this from FF8 data; it is
+a shell bug.
+
+**Still ambiguous.** Why the provider loop nets exactly 25/24 rather than phase noise around 1.0 (the
+24-vs-25 spill in the `SPUasync` 384-cycle accumulator is the likely arithmetic, but only the net ratio
+was measured, not that mechanism). The release GUI player uses the same provider code, so it is expected
+to play FF8 at the same +4.17 %.
+
+
 ---
 
 ## 8. Tables
