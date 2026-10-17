@@ -2417,7 +2417,6 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
   std::size_t loopAlignedSourceRate = 0;
   std::size_t loopAlignedRateMoved = 0;
   std::size_t loopCopiesAppended = 0;
-  std::string unsolvedRows;  // TEMP measurement
 
   for (const std::uint8_t rowByte : order) {
     const std::size_t i = rowByte;
@@ -2777,10 +2776,6 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
                 snes::kFf5LibrarySampleCount, wanted.size(), excluded, excludedNoData, excludedOutOfRange,
                 excludedNotWholeBlocks, excludedTooShort, excludedNoResample, excludedNoBlocks,
                 bank.sampleSize, looped, loopAlignedSourceRate, loopAlignedRateMoved, loopCopiesAppended);
-  if (!unsolvedRows.empty()) {
-    std::snprintf(counts + std::strlen(counts), sizeof(counts) - std::strlen(counts), "; UNSOLVED:%s",
-                  unsolvedRows.c_str());
-  }
   if (detail != nullptr) *detail = counts;
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
@@ -2861,7 +2856,6 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   std::size_t loopAlignedSourceRate = 0;
   std::size_t loopAlignedRateMoved = 0;
   std::size_t loopCopiesAppended = 0;
-  std::string unsolvedRows;  // TEMP measurement
   // LIBRARY POSITION -> ARTICULATION INDEX, so the program map can be filled after the walk rather than
   // searched per program. A position that produced no articulation (an absent or unusable sample) keeps
   // -1 and its programs stay unmapped.
