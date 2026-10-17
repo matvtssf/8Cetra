@@ -1669,10 +1669,19 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
         if (before > 0) {
           const std::span<const Ff5Note> preLoop(source.notes.data(), before);
           const std::span<const Ff5Note> body(source.notes.data() + before, source.notes.size() - before);
-          if (ff5PreLoopIsPassTail(preLoop, body)) {
+          if (options.trimPreLoopPassTails && ff5PreLoopIsPassTail(preLoop, body)) {
             ni = before;
             tally.bump("a looping track's pre-loop notes ARE a contiguous run of the loop body: dropped as the "
                        "tail of a pass the snapshot caught mid-way (docs/44 section 11.12)");
+          } else if (ff5PreLoopIsPassTail(preLoop, body)) {
+            // THE TAIL IS KEPT, AND THAT IS THE FIX. Dropping it deleted this track's opening notes while the
+            // ticks of what survived stayed absolute, which moved the whole track later: MEASURED on
+            // `116 Harvest` tracks 1/2/3 (tick 0 -> 752/1120/1104) and `101 Ahead on our Way` track 1 (0 ->
+            // 144). See `Ff5ConvertOptions::trimPreLoopPassTails` for the whole measurement. Keeping it plays
+            // a fragment of a pass first, which is what the cartridge was actually playing at that instant,
+            // and it keeps the track in sync -- the right trade.
+            tally.bump("a looping track's pre-loop notes ARE a run of the loop body: KEPT, because dropping "
+                       "them moves the whole track later and desyncs it (see trimPreLoopPassTails)");
           } else {
             tally.bump("a looping track's pre-loop notes are NOT in the loop body: kept as the song's opening "
                        "(docs/44 section 11.12)");

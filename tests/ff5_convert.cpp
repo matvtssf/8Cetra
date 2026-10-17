@@ -559,6 +559,101 @@ int main() {
     }
   }
 
+  // --- NO TRACK MAY LOSE ITS OPENING TO THE PRE-LOOP TRIM -------------------------------------------
+  //
+  // THE USER'S REPORT, in their words: "There's no leading delay on any channels, so all music that has
+  // silence on any channels before notes play has that silence eliminated, causing all channels to go out of
+  // sync." Whatever the mechanism they heard, THIS is the measurable form of that class of bug, and it was
+  // real: a looping track's pre-loop material used to be DELETED when it looked like the tail of a pass, and
+  // because the ticks of what survived stayed absolute, the whole track moved LATER. MEASURED over all 68
+  // snapshots, 526 tracks: `116 Harvest` tracks 1/2/3 went from first note at tick 0 to 752/1120/1104, and
+  // `101 Ahead on our Way` track 1 from 0 to 144. A track 1,120 ticks late is out of sync for its whole
+  // length.
+  //
+  // THE CHECK IS IN BOTH DIRECTIONS ON PURPOSE. Keeping the material is the default and must leave every
+  // track on its true tick; the option must still BITE, or a later change could "fix" this by ignoring the
+  // option and the check would pass while the capability silently died.
+  std::printf("\n=== a track's first note must stay on the source's own tick ===\n");
+  {
+    struct FirstNoteShape {
+      int compared = 0;
+      int movedByDefault = 0;
+      int movedWithTrimOn = 0;
+      int worstDefault = 0;  // the largest shift the default produces, in ticks
+    };
+    const auto firstNoteOfFf5 = [](const akseq::codec::snes::Ff5Song& song) {
+      std::vector<std::int32_t> out;
+      for (const auto& track : song.tracks) {
+        std::int32_t first = -1;
+        for (const auto& note : track.notes) {
+          if (note.cls == akseq::codec::snes::Ff5NoteClass::Note) {
+            first = note.tick;
+            break;
+          }
+        }
+        out.push_back(first);
+      }
+      return out;
+    };
+    const auto firstNoteOfFf7 = [](const akseq::codec::akao::Sequence& seq) {
+      std::vector<std::int32_t> out;
+      for (const auto& track : seq.tracks) {
+        std::int32_t first = -1;
+        for (const auto& e : track.events) {
+          if (e.category == akseq::codec::akao::Category::Note) {
+            first = e.tick;
+            break;
+          }
+        }
+        out.push_back(first);
+      }
+      return out;
+    };
+    const auto scan = [&](const akseq::codec::snes::Ff5ConvertOptions& options) {
+      FirstNoteShape shape;
+      for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() != ".spc") continue;
+        bool ok = false;
+        const auto bytes = readFile(entry.path().string(), &ok);
+        if (!ok) continue;
+        const auto song = decodeFf5SpcSong(bytes);
+        if (!song.ok()) continue;
+        const auto seq = convertFf5SongToFf7(*song, options);
+        if (!seq.ok()) continue;
+        const auto src = firstNoteOfFf5(*song);
+        const auto dst = firstNoteOfFf7(*seq);
+        const std::size_t n = std::min(src.size(), dst.size());
+        for (std::size_t t = 0; t < n; ++t) {
+          if (src[t] < 0 || dst[t] < 0) continue;
+          ++shape.compared;
+          if (src[t] != dst[t]) {
+            ++shape.movedByDefault;
+            shape.worstDefault = std::max(shape.worstDefault, std::abs(dst[t] - src[t]));
+          }
+        }
+      }
+      return shape;
+    };
+
+    akseq::codec::snes::Ff5ConvertOptions keepEverything;  // the default: trimPreLoopPassTails == false
+    const FirstNoteShape kept = scan(keepEverything);
+    check(kept.compared > 400,
+          "the first-note scan covers the corpus (tracks compared: " + std::to_string(kept.compared) + ")");
+    check(kept.movedByDefault == 0,
+          "every track's first note is on the source's own tick (moved: " +
+              std::to_string(kept.movedByDefault) + ", worst shift " + std::to_string(kept.worstDefault) +
+              " ticks)");
+
+    akseq::codec::snes::Ff5ConvertOptions trimTheTails;
+    trimTheTails.trimPreLoopPassTails = true;
+    const FirstNoteShape trimmed = scan(trimTheTails);
+    check(trimmed.movedByDefault > 0,
+          "the trim option still BITES: turning it on moves the tracks it was moving before (moved: " +
+              std::to_string(trimmed.movedByDefault) + ")");
+    check(trimmed.compared == kept.compared,
+          "the two settings are compared over the same tracks");
+  }
+
   // --- A COUNTED `$F0` LOOP MUST STAY COUNTED, AND A DRIVER WRAP MUST STAY FOR-EVER ------------------
   //
   // THE USER'S FLUTE REPORT: "The flute gets stuck in a loop (while the ending does loop and fade out, the

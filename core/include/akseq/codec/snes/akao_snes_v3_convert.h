@@ -273,6 +273,29 @@ inline constexpr std::array<std::uint8_t, 32> kFf5SustainRateToFf7 = {
 // v1's `instrumentMapping` is keyed by FF4 sample ids and its `songSampleIds` is FF4's manifest, so
 // sharing the struct would make one game's ids silently meaningful in the other.
 struct Ff5ConvertOptions {
+  // DROP A LOOPING TRACK'S PRE-LOOP MATERIAL WHEN IT LOOKS LIKE THE TAIL OF A PASS. OFF BY DEFAULT, AND
+  // THAT DEFAULT IS A MEASURED REVERSAL.
+  //
+  // The trim exists because an FF5 snapshot's per-track cursor can be caught MID-PASS, so the material before
+  // the loop point is sometimes the tail of a pass the cartridge had already played -- replaying it plays a
+  // fragment, and dropping it plays the loop body from its start. That much is true.
+  //
+  // WHAT IS NOT TRUE IS THAT IT IS FREE. MEASURED over all 68 snapshots (526 tracks compared: the first NOTE
+  // of the decoded FF5 source against the first NOTE of the converted FF7 stream), with the trim ON **four
+  // tracks are moved off their true tick** -- `116 Harvest` tracks 1/2/3 from tick 0 to 752/1120/1104, and
+  // `101 Ahead on our Way` track 1 from 0 to 144 -- because their opening notes were deleted while the ticks
+  // of what survived stayed absolute. A track shifted by 1,120 ticks is a channel out of sync for its whole
+  // length, which is the user's report ("all channels out of sync") in its measurable form. With the trim
+  // OFF, **526 of 526 match the source exactly**.
+  //
+  // AND KEEPING IT COSTS NOTHING: with the trim OFF, all 67 ROM songs still export and re-walk under the FF7
+  // program ceiling (`ff5_walkable_export`: 0 unwalkable) and its two note-count pins do not move. So the
+  // size argument the trim was introduced for does not bind on this corpus.
+  //
+  // The capability is KEPT rather than deleted because the fragment it removes is real music, not a
+  // mis-decode; it was simply the wrong default. A caller that wants the old behaviour turns this on.
+  bool trimPreLoopPassTails = false;
+
   // FF5 sample id -> FF7 program. Authoritative, consulted before any name-based fallback.
   std::map<int, int> instrumentMapping;
 

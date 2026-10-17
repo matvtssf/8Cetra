@@ -215,11 +215,21 @@ int main() {
     if (songBad) ++unwalkableSongs;
   }
   check(songs == 67, "all 67 ROM songs convert and encode (got " + std::to_string(songs) + ")");
-  // THE OTHER DIRECTION OF THE CONDITION: some tracks must STILL be trimmed, or the converter has become one
-  // that keeps everything. Measured: 35 of 135 looping tracks carry a contiguous pre-loop run of the body.
+  // SOME TRACKS STILL EMIT FEWER NOTES THAN THE DECODER FOUND, AND THAT IS NOT A TRIM ANY MORE.
+  //
+  // This used to be documented as "the other direction of the conditional pre-loop trim", and that claim was
+  // WRONG: the trim has since been turned OFF by default because it moved tracks off their true ticks (see
+  // `Ff5ConvertOptions::trimPreLoopPassTails` and the first-note scan in `ff5_convert`), and this check kept
+  // passing anyway -- because `tailTracks` counts EVERY track that emits fewer notes than the decode, for any
+  // reason (a dropped `$F9` LoopBreak, a track stopped on an unresolved jump, a revisit cap). So it never
+  // pinned the trim at all, and a "version that keeps everything" would have passed it.
+  //
+  // It is kept because a sizeable drop in this number would still mean something changed wholesale, but it is
+  // named for what it measures now. The trim's own behaviour is pinned where it belongs, in `ff5_convert`'s
+  // two-direction check: 0 of 526 first notes may move by default, and the option must still move 4.
   check(tailTracks > 0,
-        "the conditional trim still drops the tracks whose pre-loop material IS a contiguous run of the body "
-        "(got " + std::to_string(tailTracks) + ")");
+        "some tracks emit fewer notes than the decode found, for one of the known reasons (got " +
+            std::to_string(tailTracks) + ")");
   check(unwalkableSongs == 0,
         "every encoded song re-walks (" + std::to_string(unwalkableSongs) + " of " +
             std::to_string(songs) + " cannot)");
