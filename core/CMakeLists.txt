@@ -11,6 +11,7 @@ set(AKSEQ_CORE_SOURCES
   src/base/sha256.cpp
   src/psf/psf_file.cpp
   src/codec/akao/akao_seq.cpp
+  src/codec/akao/akao_ff8_import.cpp
   src/codec/akao/akao_encode.cpp
   src/emu/mips.cpp
   src/emu/machine.cpp

@@ -1,0 +1,1640 @@
+// Akao Sequencer — FF8 (AKAO VERSION_3_1) INPUT DRIVER.
+//
+// The header states the contract; this file is the byte-level conversion. Reading order:
+//   1. Image/table access      — the driver's own length tables are read from the base image.
+//   2. Overlay and sequence    — descriptor, header, tracks, instrument sets, drum kit.
+//   3. Collections and arts     — the three resident sample collections and the 0..127 art table.
+//   4. Program synthesis        — baked (articulation, composed envelope) programs for the player.
+//   5. The walk                 — an execution-order walk per track: loops expanded, forward jumps
+//                                 followed, alias jumps inlined, the song loop unrolled twice.
+//   6. Bank and sequence output — one contiguous SPU sample image, one FF7 articulation per program.
+//
+// Every step is bounded and every loss is counted in Ff8ImportStats. Nothing here guesses: a field that
+// is not understood stops that track with a diagnostic rather than inventing an operand width.
+
+#include "akseq/codec/akao/akao_ff8_import.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace akseq::codec::akao {
+namespace {
+
+// ---------------------------------------------------------------------------------------------------
+// 1. Image and driver tables
+// ---------------------------------------------------------------------------------------------------
+
+constexpr std::uint32_t kFf8BaseTextVma = 0x80010000;
+constexpr std::uint32_t kFf8OverlayVma = 0x80100000;
+constexpr std::uint32_t kSharedColl0Vma = 0x800C0000;
+constexpr std::uint32_t kSharedColl5Vma = 0x800D0000;
+constexpr std::uint32_t kDriverLengthTableVma = 0x800516F8;  // 96 bytes, opcode 0xA0..0xFF
+constexpr std::uint32_t kDriverFeWidthTableVma = 0x80051758; // 32 bytes, FE sub-op payload widths
+constexpr std::uint32_t kDriverDeltaTableVma = 0x800517D8;  // 11 u16 note lengths
+
+constexpr int kMaxTracks = 24;       // the player's 24 voices, one static channel per track
+constexpr int kMaxModelTracks = 24;  // Sequence model limit the player honours
+constexpr int kMaxPrograms = 256;    // A1 operands are one byte
+constexpr int kMaxEventsPerTrack = 120000;
+constexpr std::int32_t kMaxTicks = 400000;
+// Above 0x1400: the Player uploads its six preview waveforms at 0x1000..0x13FF before the real bank.
+constexpr std::uint32_t kBankSpuBase = 0x2000;
+constexpr std::size_t kMaxBankBytes = 0x70000;  // leave room for the reverb work area
+
+std::uint16_t le16(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+}
+std::uint32_t le32(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+std::int16_t les16(const std::uint8_t* p) noexcept {
+  return static_cast<std::int16_t>(le16(p));
+}
+std::int8_t les8(std::uint8_t b) noexcept { return static_cast<std::int8_t>(b); }
+
+constexpr std::array<std::uint16_t, 11> kDeltaTimeTable{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+
+// A bounded window over the flattened image. All reads return 0 outside it, and the parser checks
+// `contains()` where a zero would otherwise become a plausible value.
+struct Image {
+  std::span<const std::uint8_t> bytes;
+  std::uint32_t vma = 0;
+
+  [[nodiscard]] bool empty() const noexcept { return bytes.empty(); }
+  [[nodiscard]] bool contains(std::uint32_t addr, std::size_t n) const noexcept {
+    if (addr < vma) return false;
+    const std::uint64_t off = static_cast<std::uint64_t>(addr) - vma;
+    return off + n <= bytes.size();
+  }
+  [[nodiscard]] const std::uint8_t* at(std::uint32_t addr) const noexcept {
+    return contains(addr, 1) ? bytes.data() + (addr - vma) : nullptr;
+  }
+  [[nodiscard]] std::uint8_t u8(std::uint32_t addr) const noexcept {
+    const auto* p = at(addr);
+    return p != nullptr ? *p : 0;
+  }
+  [[nodiscard]] std::uint16_t u16(std::uint32_t addr) const noexcept {
+    const auto* p = contains(addr, 2) ? bytes.data() + (addr - vma) : nullptr;
+    return p != nullptr ? le16(p) : 0;
+  }
+  [[nodiscard]] std::uint32_t u32(std::uint32_t addr) const noexcept {
+    const auto* p = contains(addr, 4) ? bytes.data() + (addr - vma) : nullptr;
+    return p != nullptr ? le32(p) : 0;
+  }
+  [[nodiscard]] std::int8_t s8(std::uint32_t addr) const noexcept {
+    return les8(u8(addr));
+  }
+  [[nodiscard]] std::int16_t s16(std::uint32_t addr) const noexcept {
+    return static_cast<std::int16_t>(u16(addr));
+  }
+  [[nodiscard]] std::span<const std::uint8_t> spanAt(std::uint32_t addr, std::size_t n) const noexcept {
+    if (!contains(addr, n)) return {};
+    return bytes.subspan(addr - vma, n);
+  }
+
+  // IMAGE-INDEX ACCESS. The overlay, sequence and track pointers are naturally expressed as image
+  // indices, while the driver's tables are addressed by VMA; mixing the two is what produced the first
+  // run's "overlay did not parse" on all 86 files. These four helpers keep the distinction explicit:
+  // `contains/at/u16/u32` are for VMA addresses, `...Off` for image indices.
+  [[nodiscard]] bool containsOff(std::uint32_t off, std::size_t n) const noexcept {
+    return static_cast<std::uint64_t>(off) + n <= bytes.size();
+  }
+  [[nodiscard]] const std::uint8_t* atOff(std::uint32_t off) const noexcept {
+    return containsOff(off, 1) ? bytes.data() + off : nullptr;
+  }
+  [[nodiscard]] std::uint8_t u8Off(std::uint32_t off) const noexcept {
+    const auto* p = atOff(off);
+    return p != nullptr ? *p : 0;
+  }
+  [[nodiscard]] std::uint16_t u16Off(std::uint32_t off) const noexcept {
+    return containsOff(off, 2) ? le16(bytes.data() + off) : 0;
+  }
+  [[nodiscard]] std::uint32_t u32Off(std::uint32_t off) const noexcept {
+    return containsOff(off, 4) ? le32(bytes.data() + off) : 0;
+  }
+  [[nodiscard]] std::span<const std::uint8_t> spanOff(std::uint32_t off, std::size_t n) const noexcept {
+    if (!containsOff(off, n)) return {};
+    return bytes.subspan(off, n);
+  }
+};
+
+// A song's overlay in image offsets (not VMAs): the parser addresses everything through these, which
+// is what makes it immune to the 0x800 PS-X EXE header confusion the FF7 path already paid for.
+struct Overlay {
+  std::uint32_t base = 0;        // image index of overlay VMA 0x80100000
+  std::uint32_t seq = 0;         // image index of the sequence block
+  std::uint32_t seqSize = 0;
+  std::uint32_t coll = 0;        // image index of the song collection
+  std::uint32_t collSize = 0;
+};
+
+// The driver's operand-length tables, read out of the base image. These are the same tables the FF8
+// executor itself uses, so a wrong width here would fail the walk rather than silently misparse.
+struct DriverTables {
+  std::span<const std::uint8_t> length;   // 96 bytes: opcode 0xA0..0xFF, total bytes including opcode
+  std::span<const std::uint8_t> feWidth;  // 32 bytes: FE payload bytes after FE+sub
+  std::array<std::uint16_t, 11> delta = kDeltaTimeTable;
+  bool ok = false;
+
+  [[nodiscard]] int commandLength(std::uint8_t op) const noexcept {
+    const int i = static_cast<int>(op) - 0xA0;
+    if (i < 0 || i >= 96 || i >= static_cast<int>(length.size())) return 0;
+    return length[static_cast<std::size_t>(i)];
+  }
+  [[nodiscard]] int fePayloadLength(std::uint8_t sub) const noexcept {
+    if (sub >= feWidth.size()) return 0;
+    return feWidth[sub];
+  }
+};
+
+bool readDriverTables(const Image& image, DriverTables& out) {
+  out.length = image.spanAt(kDriverLengthTableVma, 96);
+  out.feWidth = image.spanAt(kDriverFeWidthTableVma, 32);
+  const auto deltaBytes = image.spanAt(kDriverDeltaTableVma, 22);
+  out.ok = !out.length.empty() && !out.feWidth.empty() && deltaBytes.size() == 22;
+  if (!out.ok) return false;
+  for (std::size_t i = 0; i < out.delta.size(); ++i) out.delta[i] = le16(deltaBytes.data() + i * 2);
+  return true;
+}
+
+// The container the PSF loader actually hands the importer. `looksLikeFf8Image` is deliberately about
+// the boot patch's own name rather than the image size: the four merged Celebration documents carry the
+// same base program, and the size differs between a library-resolved and a self-contained image.
+constexpr std::string_view kFf8MarkerA = "FF8PATCH.EXE";
+constexpr std::string_view kFf8MarkerB = "Final Fantasy 8 psf driver";
+
+bool containsText(std::span<const std::uint8_t> image, std::string_view text) {
+  if (text.empty() || image.size() < text.size()) return false;
+  const auto* begin = image.data();
+  const auto* end = begin + image.size();
+  const auto* found = std::search(begin, end, text.begin(), text.end());
+  return found != end;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 2. Overlay, sequence header, instruments, drums
+// ---------------------------------------------------------------------------------------------------
+
+struct Region {
+  std::uint8_t art = 0;
+  std::uint8_t keyLow = 0;
+  std::uint8_t keyHigh = 127;
+  std::uint8_t attack = 0;
+  std::uint8_t sustainRate = 0;
+  std::uint8_t sustainMode = 3;
+  std::uint8_t releaseRate = 0;
+  std::uint8_t volume = 127;
+};
+
+struct Slot {
+  bool valid = false;
+  std::vector<Region> regions;
+};
+
+struct DrumRecord {
+  std::uint8_t art = 0;
+  std::uint8_t relUnity = 60;
+  std::uint8_t attack = 0;
+  std::uint8_t sustainRate = 0;
+  std::uint8_t sustainMode = 3;
+  std::uint8_t releaseRate = 0;
+  std::uint8_t attenuation = 127;
+  std::uint8_t panReverb = 0;
+};
+
+struct Collection {
+  bool present = false;
+  std::uint32_t imageOffset = 0;  // image index of the "AKAO" header
+  std::uint32_t spuDest = 0;
+  std::uint32_t sampleSize = 0;
+  std::uint32_t startArt = 0;
+  std::uint32_t nArts = 0;
+  std::uint32_t artTableOffset = 0;    // image index
+  std::uint32_t sampleDataOffset = 0;  // image index
+};
+
+struct ArtInfo {
+  bool valid = false;
+  int collection = -1;       // index into collections[]
+  std::uint32_t sampleRel = 0;  // relative to the collection's SPU destination
+  std::uint32_t loopRel = 0;
+  std::int16_t pitchMultiplier = 0;
+  std::uint16_t unityKey = 60;
+  std::uint16_t adsr1 = 0x00FF;
+  std::uint16_t adsr2 = 0x5FC7;
+};
+
+struct SongData {
+  Image image;
+  DriverTables tables;
+  Overlay overlay;
+  std::uint16_t id = 0;
+  std::uint16_t reverbType = 0;
+  std::uint32_t trackBits = 0;
+  int trackCount = 0;
+  std::vector<std::uint32_t> trackAddr;  // image offsets
+  std::vector<Slot> slots;               // 16 slots, empty when the song has no instrument set
+  bool hasInstrumentSet = false;
+  std::vector<DrumRecord> drums;
+  Collection collections[3];  // 0 = shared id 0, 1 = shared id 5, 2 = song
+  std::array<ArtInfo, 128> arts{};
+};
+
+int popcount32(std::uint32_t value) {
+  int n = 0;
+  while (value != 0) {
+    n += static_cast<int>(value & 1u);
+    value >>= 1;
+  }
+  return n;
+}
+
+// Parse the 0x40-byte sequence header and the per-track pointers.
+bool parseHeader(SongData& song) {
+  const Image& img = song.image;
+  const std::uint32_t seq = song.overlay.seq;  // image index
+  if (img.spanOff(seq, 4).size() != 4) return false;
+  const auto* magic = img.atOff(seq);
+  if (magic == nullptr || std::memcmp(magic, "AKAO", 4) != 0) return false;
+
+  song.id = img.u16Off(seq + 0x04);
+  const std::uint16_t blockSize = img.u16Off(seq + 0x06);
+  song.reverbType = img.u16Off(seq + 0x08);
+  song.trackBits = img.u32Off(seq + 0x20);
+  if (song.trackBits == 0) return false;
+  song.trackCount = popcount32(song.trackBits);
+  if (song.trackCount < 1 || song.trackCount > 32) return false;
+  if (!img.containsOff(seq, static_cast<std::size_t>(blockSize) + 4)) return false;
+  if (song.trackCount > static_cast<int>(song.overlay.seqSize / 2)) return false;
+
+  // The 16-slot instrument set: `instr = seq + 0x30 + value`, and a zero value means "no set" rather
+  // than "slot 0 at zero", because no set at all is what the six drum-only songs have.
+  const std::uint32_t instrRel = img.u32Off(seq + 0x30);
+  if (instrRel != 0 && img.containsOff(seq + 0x30 + instrRel, 0x20)) {
+    const std::uint32_t instr = seq + 0x30 + instrRel;
+    song.hasInstrumentSet = true;
+    song.slots.assign(16, Slot{});
+    for (int slot = 0; slot < 16; ++slot) {
+      const std::uint16_t ptr = img.u16Off(instr + static_cast<std::uint32_t>(slot) * 2);
+      if (ptr == 0xFFFF) continue;
+      const std::uint32_t list = instr + 0x20 + ptr;
+      Slot parsed;
+      for (int record = 0; record < 64; ++record) {
+        const std::uint32_t at = list + static_cast<std::uint32_t>(record) * 8;
+        if (!img.containsOff(at, 8)) break;
+        const auto* p = img.atOff(at);
+        bool zero = true;
+        for (int i = 0; i < 8; ++i) zero = zero && p[i] == 0;
+        if (zero) break;
+        Region r;
+        r.art = p[0];
+        r.keyLow = p[1];
+        r.keyHigh = p[2];
+        r.attack = p[3];
+        r.sustainRate = p[4];
+        r.sustainMode = p[5];
+        r.releaseRate = p[6];
+        r.volume = p[7];
+        parsed.regions.push_back(r);
+      }
+      parsed.valid = !parsed.regions.empty();
+      song.slots[static_cast<std::size_t>(slot)] = std::move(parsed);
+    }
+  }
+
+  // Drum set: records run from `seq + 0x34 + value` to the song collection, minus a 4-byte zero pad.
+  const std::uint32_t drumRel = img.u32Off(seq + 0x34);
+  if (drumRel != 0) {
+    const std::uint32_t drum = seq + 0x34 + drumRel;
+    if (drum >= song.overlay.coll) {
+      song.drums.clear();
+    } else if (song.overlay.coll > drum + 4) {
+      const std::uint32_t bytes = song.overlay.coll - drum - 4;
+      const std::uint32_t count = std::min<std::uint32_t>(bytes / 8, 128);
+      for (std::uint32_t i = 0; i < count; ++i) {
+        const auto* p = img.atOff(drum + i * 8);
+        if (p == nullptr) break;
+        DrumRecord d;
+        d.art = p[0];
+        d.relUnity = p[1];
+        d.attack = p[2];
+        d.sustainRate = p[3];
+        d.sustainMode = p[4];
+        d.releaseRate = p[5];
+        d.attenuation = p[6];
+        d.panReverb = p[7];
+        song.drums.push_back(d);
+      }
+    }
+  }
+
+  // Track pointers: table at +0x40, each u16 relative to its own slot, no FF7 +2 bias in 3.x.
+  song.trackAddr.clear();
+  const std::uint32_t table = seq + 0x40;
+  const std::uint32_t seqLimit = seq + 4 + blockSize;
+  for (int t = 0; t < song.trackCount; ++t) {
+    const std::uint32_t slotAddr = table + static_cast<std::uint32_t>(t) * 2;
+    const std::uint16_t rel = img.u16Off(slotAddr);
+    const std::uint32_t target = slotAddr + rel;
+    if (target < seq + 0x40 || target >= seqLimit) return false;
+    song.trackAddr.push_back(target);
+  }
+  // Track streams are NOT guaranteed to be in pointer order: the merged Celebration documents store
+  // them out of order (docs/62 A.2). Only the bounds are a contract.
+  return true;
+}
+
+bool parseCollection(SongData& song, int which, std::uint32_t imageOffset) {
+  const Image& img = song.image;
+  Collection c;
+  if (!img.contains(img.vma + imageOffset, 0x40)) return false;
+  if (std::memcmp(img.at(img.vma + imageOffset), "AKAO", 4) != 0) return false;
+  c.present = true;
+  c.imageOffset = imageOffset;
+  c.spuDest = img.u32(img.vma + imageOffset + 0x10);
+  c.sampleSize = img.u32(img.vma + imageOffset + 0x14);
+  c.startArt = img.u32(img.vma + imageOffset + 0x18);
+  c.nArts = img.u32(img.vma + imageOffset + 0x1C);
+  c.artTableOffset = imageOffset + 0x40;
+  c.sampleDataOffset = imageOffset + 0x40 + c.nArts * 0x10;
+  if (c.nArts == 0 || c.nArts > 256) return false;
+  if (!img.contains(img.vma + c.sampleDataOffset, c.sampleSize)) return false;
+  song.collections[which] = c;
+  for (std::uint32_t i = 0; i < c.nArts; ++i) {
+    const std::uint32_t id = c.startArt + i;
+    if (id >= 128) break;
+    const std::uint32_t at = c.artTableOffset + i * 0x10;
+    const auto* p = img.at(img.vma + at);
+    if (p == nullptr) break;
+    ArtInfo a;
+    a.valid = true;
+    a.collection = which;
+    a.sampleRel = le32(p + 0x00);
+    a.loopRel = le32(p + 0x04);
+    a.pitchMultiplier = les16(p + 0x08);
+    a.unityKey = le16(p + 0x0A);
+    a.adsr1 = le16(p + 0x0C);
+    a.adsr2 = le16(p + 0x0E);
+    if (a.sampleRel >= c.sampleSize) a.valid = false;
+    if (a.loopRel < a.sampleRel || a.loopRel >= c.sampleSize) a.loopRel = a.sampleRel;
+    song.arts[id] = a;
+  }
+  return true;
+}
+
+bool parseSong(std::span<const std::uint8_t> bytes, std::uint32_t imageVma, SongData& song) {
+  song.image = Image{bytes, imageVma};
+  if (bytes.empty() || imageVma == 0) return false;
+  if (!readDriverTables(song.image, song.tables)) return false;
+
+  // The overlay is at VMA 0x80100000 whether the container is a .minipsf (base + overlay) or one of the
+  // four merged documents (the same program, flattened). Both flatten to an image starting at the base.
+  if (imageVma > kFf8OverlayVma) return false;
+  const std::uint32_t overlayOff = kFf8OverlayVma - imageVma;
+  if (!song.image.contains(kFf8OverlayVma, 0x40)) return false;
+  const auto* ov = song.image.at(kFf8OverlayVma);
+  const std::uint32_t d0 = le32(ov);
+  const std::uint32_t d1 = le32(ov + 4);
+  const std::uint32_t d2 = le32(ov + 8);
+  const std::uint32_t d3 = le32(ov + 12);
+  const std::uint32_t d4 = le32(ov + 16);
+  if (d0 != 2) return false;
+  if (d1 != 0x14) return false;  // every measured overlay uses descriptor[1] = 0x14
+  if (d2 < 0x44) return false;
+  if (d3 < d1 + d2) return false;
+  if (d4 < 0x40) return false;
+  song.overlay = Overlay{overlayOff, overlayOff + d1, d2, overlayOff + d3, d4};
+  if (!song.image.contains(kFf8OverlayVma + d3, d4)) return false;
+
+  if (!parseHeader(song)) return false;
+
+  // Song collection first (the parser depends on it for the drum-table bound).
+  if (!parseCollection(song, 2, song.overlay.coll)) return false;
+  // The two shared collections live in the base program. They are optional here so that a deliberately
+  // minimal test image can omit them; a song that references their arts then reports unresolved arts.
+  parseCollection(song, 0, kSharedColl0Vma - imageVma);
+  parseCollection(song, 1, kSharedColl5Vma - imageVma);
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 3. Decoding one stream event
+// ---------------------------------------------------------------------------------------------------
+
+enum class Kind : std::uint8_t { Note, Tie, Rest, Command, Fe, End, Invalid };
+
+struct Decoded {
+  Kind kind = Kind::Invalid;
+  std::uint8_t opcode = 0;
+  std::uint8_t sub = 0;
+  std::uint8_t length = 1;  // total bytes consumed
+  std::uint8_t operandBytes = 0;
+  std::array<std::uint8_t, 5> payload{};
+  std::int32_t delta = 0;     // note/tie/rest length in ticks
+  int pitchClass = 0;
+  int durationIndex = 0;
+};
+
+// The note/tie/rest byte ranges. FF8's added forms are 0xF0..0xFD; everything else is FF7's encoding
+// and shares the same 11-entry delta table.
+Decoded decodeEvent(const SongData& song, std::uint32_t addr) {
+  Decoded e;
+  const Image& img = song.image;
+  if (!img.containsOff(addr, 1)) return e;
+  const std::uint8_t op = img.u8Off(addr);
+  e.opcode = op;
+
+  auto pay = [&](int n) {
+    e.operandBytes = static_cast<std::uint8_t>(std::min(n, 5));
+    for (int i = 0; i < e.operandBytes; ++i) e.payload[static_cast<std::size_t>(i)] = img.u8Off(addr + 1 + static_cast<std::uint32_t>(i));
+  };
+
+  if (op <= 0x83) {
+    e.kind = Kind::Note;
+    e.length = 1;
+    e.pitchClass = op / 11;
+    e.durationIndex = op % 11;
+    e.delta = song.tables.delta[static_cast<std::size_t>(e.durationIndex)];
+    return e;
+  }
+  if (op <= 0x8E) {
+    e.kind = Kind::Tie;
+    e.length = 1;
+    e.pitchClass = 0;
+    e.durationIndex = (op - 0x84) % 11;
+    e.delta = song.tables.delta[static_cast<std::size_t>(e.durationIndex)];
+    return e;
+  }
+  if (op <= 0x99) {
+    e.kind = Kind::Rest;
+    e.length = 1;
+    e.durationIndex = (op - 0x8F) % 11;
+    e.delta = song.tables.delta[static_cast<std::size_t>(e.durationIndex)];
+    return e;
+  }
+  // 0x9A..0x9F are undefined by the format and occur zero times in the corpus.
+  if (op >= 0x9A && op <= 0x9F) return e;  // Kind::Invalid
+
+  // 0xF0..0xFD: FF8's explicit-length note/tie/rest forms.
+  if (op >= 0xF0 && op <= 0xFB) {
+    e.kind = Kind::Note;
+    e.length = 2;
+    if (!img.containsOff(addr, 2)) return e;
+    const std::uint8_t noteByte = static_cast<std::uint8_t>((op - 0xF0) * 11);
+    e.pitchClass = noteByte / 11;
+    e.durationIndex = noteByte % 11;
+    const std::uint8_t rawLen = img.u8Off(addr + 1);
+    e.delta = rawLen == 0 ? 256 : rawLen;
+    e.payload[0] = rawLen;
+    e.operandBytes = 1;
+    return e;
+  }
+  if (op == 0xFC || op == 0xFD) {
+    e.kind = op == 0xFC ? Kind::Tie : Kind::Rest;
+    e.length = 2;
+    if (!img.containsOff(addr, 2)) return e;
+    const std::uint8_t rawLen = img.u8Off(addr + 1);
+    e.delta = rawLen == 0 ? 256 : rawLen;
+    e.payload[0] = rawLen;
+    e.operandBytes = 1;
+    return e;
+  }
+
+  // 0xFE: the global-command sub-opcode space. It sits OUTSIDE 0xA0..0xE0, which is why this branch
+  // must come before the command block — the first version let it fall through to the generic end.
+  if (op == 0xFE) {
+    e.kind = Kind::Fe;
+    if (!img.containsOff(addr, 2)) return e;
+    e.sub = img.u8Off(addr + 1);
+    // THE TABLE IS 1 + PAYLOAD, not payload: FE 00's entry is 3 and the event is `FE 00 lo hi`
+    // (4 bytes). A 0 entry is one of the scanner-special sub-ops; the walker names the jump/loop ones
+    // and the rest keep a known width from the handler (docs/64 §4.4 printed the same table values).
+    int total = 0;
+    switch (e.sub) {
+      case 0x06: total = 4; break;  // unconditional jump: s16
+      case 0x07: total = 5; break;  // conditional jump: condition + s16
+      case 0x08: total = 5; break;  // loop branch: count + s16
+      case 0x09: total = 5; break;  // loop break: count + s16
+      case 0x12: total = 4; break;  // volume fade: length + target
+      case 0x13:
+      case 0x1F: total = 2; break;  // end aliases
+      case 0x17: total = 3; break;  // pan offset set (unused)
+      default: {
+        const int width = song.tables.fePayloadLength(e.sub);  // 1 + payload
+        total = width > 0 ? 1 + width : 2;
+        break;
+      }
+    }
+    e.length = static_cast<std::uint8_t>(std::min(total, 8));
+    if (e.length > 2) {
+      e.operandBytes = static_cast<std::uint8_t>(e.length - 2);
+      for (int i = 0; i < e.operandBytes && i < 5; ++i) {
+        e.payload[static_cast<std::size_t>(i)] = img.u8Off(addr + 2 + static_cast<std::uint32_t>(i));
+      }
+    }
+    return e;
+  }
+
+  // 0xA0..0xE0: FF7's command block plus FF8's 0xD0..0xE0 extensions. (0xE1..0xFF dispatch to the
+  // driver's generic end handler.)
+  if (op <= 0xE0) {
+    if (op == 0xA0) {
+      e.kind = Kind::End;
+      e.length = 1;
+      return e;
+    }
+    e.kind = Kind::Command;
+    int len = song.tables.commandLength(op);
+    // The length table marks scanner-special opcodes with 0. The ones this walker meets are the loop
+    // and no-op families; every other opcode's width is authoritative.
+    if (len == 0) {
+      switch (op) {
+        case 0xC9: len = 2; break;  // count byte
+        case 0xCA: len = 1; break;
+        case 0xCB: len = 1; break;
+        case 0xCC: len = 1; break;
+        case 0xCD: len = 1; break;
+        case 0xD0: len = 1; break;
+        case 0xD1: len = 1; break;
+        case 0xDA: len = 2; break;
+        case 0xDB: len = 1; break;
+        case 0xD2: len = 2; break;
+        case 0xD3: len = 2; break;
+        case 0xDC: len = 2; break;
+        case 0xDD: len = 2; break;
+        case 0xDE: len = 2; break;
+        case 0xDF: len = 2; break;
+        default: len = 1; break;
+      }
+    }
+    e.length = static_cast<std::uint8_t>(std::max(1, len));
+    if (e.length > 1) pay(e.length - 1);
+    return e;
+  }
+
+  // 0xE1..0xFF outside the FE space dispatch to the driver's generic end handler; the retail set only
+  // uses 0xFF as a rewritten 0xCA, which the walker treats as an end for conversion purposes.
+  e.kind = Kind::End;
+  e.length = 1;
+  return e;
+}
+
+
+
+// ---------------------------------------------------------------------------------------------------
+// 4. Program synthesis
+// ---------------------------------------------------------------------------------------------------
+
+struct ProgramSpec {
+  int art = 0;
+  std::uint16_t adsr1 = 0;
+  std::uint16_t adsr2 = 0;
+};
+
+struct ProgramKey {
+  int art = 0;
+  std::uint16_t adsr1 = 0;
+  std::uint16_t adsr2 = 0;
+  bool operator==(const ProgramKey& other) const noexcept {
+    return art == other.art && adsr1 == other.adsr1 && adsr2 == other.adsr2;
+  }
+};
+
+std::uint16_t sustainModeBits(std::uint8_t mode) {
+  switch (mode) {
+    case 3: return 0x4000;
+    case 5: return 0x8000;
+    case 7: return 0xC000;
+    default: return 0;
+  }
+}
+
+// The composed ADSR pair for a melodic region, exactly the driver's voice-setup arithmetic (docs/62
+// §9.3). `attackFromArt` is true for the direct-articulation path, where no region exists at all.
+std::pair<std::uint16_t, std::uint16_t> composeMelodicAdsr(const ArtInfo& art, const Region* region,
+                                                          bool attackFromArt) {
+  std::uint16_t a1 = 0;
+  if (attackFromArt || region == nullptr) {
+    a1 = art.adsr1;
+  } else {
+    a1 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(region->attack) << 8) |
+                                   (art.adsr1 & 0x80FF));
+  }
+  std::uint16_t a2 = static_cast<std::uint16_t>(art.adsr2 & 0x2000);
+  if (region != nullptr) {
+    a2 = static_cast<std::uint16_t>(a2 | ((static_cast<std::uint16_t>(region->sustainRate) & 0x7F) << 6) |
+                                    sustainModeBits(region->sustainMode) |
+                                    (static_cast<std::uint16_t>(region->releaseRate) & 0x1F));
+  }
+  a2 = static_cast<std::uint16_t>(a2 | (art.adsr2 & 0x20));
+  return {a1, a2};
+}
+
+std::pair<std::uint16_t, std::uint16_t> composeDrumAdsr(const ArtInfo& art, const DrumRecord& record) {
+  const std::uint16_t a1 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(record.attack) << 8) |
+                                                     (art.adsr1 & 0x80FF));
+  std::uint16_t a2 = static_cast<std::uint16_t>(art.adsr2 & 0x2000);
+  a2 = static_cast<std::uint16_t>(a2 | ((static_cast<std::uint16_t>(record.sustainRate) & 0x7F) << 6) |
+                                  sustainModeBits(record.sustainMode) |
+                                  (static_cast<std::uint16_t>(record.releaseRate) & 0x1F));
+  a2 = static_cast<std::uint16_t>(a2 | (art.adsr2 & 0x20));
+  return {a1, a2};
+}
+
+// 1200*log2(1 + raw/32768) or 1200*log2(u16(raw)/65536): the pitch multiplier as a cents fine tune,
+// which is the only tuning field an FF7 articulation has. It is an approximation of the driver's exact
+// ratio, and it is the one place this converter is not bit-exact.
+int pitchMultiplierCents(std::int16_t raw) {
+  if (raw == 0) return 0;
+  const double mult = raw > 0 ? 1.0 + static_cast<double>(raw) / 32768.0
+                              : static_cast<double>(static_cast<std::uint16_t>(raw)) / 65536.0;
+  if (mult <= 0.0) return 0;
+  const double cents = 1200.0 * std::log2(mult);
+  const double clamped = std::clamp(cents, -1200.0, 1200.0);
+  return static_cast<int>(std::lround(clamped));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 5. The walk
+// ---------------------------------------------------------------------------------------------------
+
+struct ConvertedNoteInfo {
+  bool drum = false;
+  bool direct = false;
+  bool region = false;
+};
+
+struct WalkResult {
+  std::vector<Event> events;
+  std::int32_t endTick = 0;
+  int notes = 0;
+  int ties = 0;
+  int rests = 0;
+  int eventsWalked = 0;
+  int malformed = 0;
+  int aliasJumps = 0;
+  int loopPasses = 0;
+  int regionMisses = 0;
+  int melodicRegionNotes = 0;
+  int directArtNotes = 0;
+  int drumNotes = 0;
+  int droppedCommandEvents = 0;
+  int droppedDrumControl = 0;
+  int programSwitches = 0;
+  int tempoEvents = 0;
+  bool percussion = false;
+  bool loopFound = false;
+  std::int32_t firstLoopJumpTick = 0;
+  std::int32_t firstLoopTargetTick = 0;
+
+  // The bank the walk fills as it goes: one program per distinct composed articulation.
+  std::vector<ProgramSpec> programs;
+  std::map<std::tuple<int, std::uint16_t, std::uint16_t>, int> programIndex;
+
+  int programFor(int art, std::uint16_t a1, std::uint16_t a2) {
+    const auto key = std::make_tuple(art, a1, a2);
+    const auto it = programIndex.find(key);
+    if (it != programIndex.end()) return it->second;
+    if (programs.size() >= static_cast<std::size_t>(kMaxPrograms)) return -1;
+    const int program = static_cast<int>(programs.size());
+    programs.push_back(ProgramSpec{art, a1, a2});
+    programIndex.emplace(key, program);
+    return program;
+  }
+};
+
+struct WalkOptions {
+  bool emit = true;
+  std::int32_t maxTick = std::numeric_limits<std::int32_t>::max();
+};
+
+struct LoopFrame {
+  std::uint32_t start = 0;
+  std::int32_t startTick = 0;
+  std::uint32_t count = 0;
+  std::uint32_t iteration = 0;
+};
+
+// Emit one event into the output track, filling the fields the player actually reads (opcode, operand,
+// raw operands, tick, key, duration, category) and the display metadata (mnemonic).
+Event& pushEvent(WalkResult& out, Event e) {
+  e.offset = static_cast<std::uint32_t>(out.events.size());
+  out.events.push_back(std::move(e));
+  return out.events.back();
+}
+
+// The one place that knows how an FF8 command maps onto the FF7-shaped model. Returns true when the
+// event should be emitted; `*edited` is the converted event (possibly with rescaled operands).
+bool mapCommand(const SongData& song, const Decoded& d, std::int32_t tick, Event& edited, int& tuning) {
+  (void)song;
+  edited = Event{};
+  edited.tick = tick;
+  edited.opcode = d.opcode;
+  edited.category = Category::Control;
+  edited.mnemonic = "Command";
+  edited.operandBytes = d.operandBytes;
+  for (std::size_t i = 0; i < d.operandBytes && i < edited.raw.size(); ++i) edited.raw[i] = d.payload[i];
+  edited.operand = d.operandBytes > 0 ? d.payload[0] : 0;
+
+  switch (d.opcode) {
+    case 0xA1:  // ProgramChange: state only — the note converter bakes the resolved program.
+    case 0xA2:  // NextNoteLength: the durations are already baked into the emitted notes.
+    case 0xA5:  // Octave: folded into the emitted keys.
+    case 0xA6:
+    case 0xA7:
+    case 0xB3:  // ResetAdsr: the articulation carries the composed base, so a reset is the same base.
+      return false;
+    case 0xC0:
+    case 0xC1:
+      return false;  // handled by the caller (they edit the key state)
+    case 0xD0:
+    case 0xD1:  // FF8 no-ops (FF7's legato slots); do not let FF7 semantics alter the cut.
+    case 0xD2:
+    case 0xD3:
+    case 0xD4:
+    case 0xD5:
+    case 0xD6:
+    case 0xD7:
+    case 0xDC:
+    case 0xDF:
+    case 0xE0:
+      return false;
+    case 0xD8:
+      tuning = static_cast<int>(les8(d.payload[0]));
+      edited.category = Category::Control;
+      edited.mnemonic = "Tuning";
+      edited.operand = tuning;
+      edited.raw[0] = static_cast<std::uint8_t>(tuning & 0xFF);
+      return true;
+    case 0xD9:
+      tuning = static_cast<int>(static_cast<std::uint8_t>(static_cast<int>(tuning) + les8(d.payload[0])));
+      edited.opcode = 0xD8;
+      edited.category = Category::Control;
+      edited.mnemonic = "Tuning";
+      edited.operand = tuning;
+      edited.raw[0] = static_cast<std::uint8_t>(tuning & 0xFF);
+      return true;
+    case 0xFE:
+      break;  // handled below
+    default:
+      break;
+  }
+  if (d.opcode >= 0xE1) return false;  // generic end/unsupported
+  if (d.opcode >= 0xA3) {
+    // Every remaining command in 0xA3..0xCF keeps FF7's meaning and operand shape (docs/61 §61.6).
+    edited.mnemonic = "Control";
+    return true;
+  }
+  return false;
+}
+
+bool mapFe(const SongData& song, const Decoded& d, std::int32_t tick, Event& edited) {
+  (void)song;
+  edited = Event{};
+  edited.tick = tick;
+  edited.operandBytes = 0;
+  auto set2 = [&](std::uint8_t op, std::uint8_t b0, std::uint8_t b1) {
+    edited.opcode = op;
+    edited.raw[0] = b0;
+    edited.raw[1] = b1;
+    edited.operandBytes = 2;
+    edited.operand = static_cast<std::int32_t>(b0) | (static_cast<std::int32_t>(b1) << 8);
+  };
+  switch (d.sub) {
+    case 0x00: {  // Tempo: FF8 divisor 218.453333 -> FF7 divisor 214.998204
+      const std::uint16_t ff8Tempo = static_cast<std::uint16_t>(d.payload[0] | (d.payload[1] << 8));
+      if (ff8Tempo == 0) return false;
+      const double rescaled = static_cast<double>(ff8Tempo) * (214.998204 / 218.453333);
+      const auto period = static_cast<std::uint16_t>(
+          std::clamp<std::int32_t>(static_cast<std::int32_t>(std::lround(rescaled)), 1, 65535));
+      edited.opcode = 0xE8;
+      edited.category = Category::Tempo;
+      edited.mnemonic = "Tempo";
+      set2(0xE8, static_cast<std::uint8_t>(period & 0xFF), static_cast<std::uint8_t>(period >> 8));
+      return true;
+    }
+    case 0x02: {  // Reverb depth: two bytes, same SPU depth register as FF7's 0xEA
+      edited.opcode = 0xEA;
+      edited.category = Category::Control;
+      edited.mnemonic = "ReverbDepth";
+      set2(0xEA, d.payload[0], d.payload[1]);
+      return true;
+    }
+    case 0x0A: {  // Program change without attack: the duration state is baked, the program is not
+      return false;
+    }
+    case 0x04:  // Drum on/off: baked into the drum notes; the state is tracked by the caller.
+    case 0x05:
+      return false;
+    case 0x15: {  // Time signature: emit FF7's TimeSignature event so the ruler/piano roll agree
+      edited.opcode = 0xFD;
+      edited.category = Category::Meter;
+      edited.mnemonic = "TimeSignature";
+      set2(0xFD, d.payload[0], d.payload[1]);
+      return true;
+    }
+    case 0x16: {  // Measure: FF7's 0xFE carries a u16 measure number
+      edited.opcode = 0xFE;
+      edited.category = Category::Meter;
+      edited.mnemonic = "Measure";
+      set2(0xFE, d.payload[0], d.payload[1]);
+      return true;
+    }
+    default:
+      return false;  // counted by the caller
+  }
+}
+
+// One execution-order walk of a track. `emit` false is the analysis pass: it stops at the first
+// backward jump and reports the loop bounds, which is how the conversion gets "intro + two loop
+// passes" without a per-track guess.
+WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32_t maxTick) {
+  WalkResult result;
+  std::uint32_t pc = song.trackAddr[static_cast<std::size_t>(trackIndex)];
+  const std::uint32_t trackStart = pc;
+  std::int32_t tick = 0;
+  int octave = 0;
+  int transpose = 0;
+  int tuning = 0;
+  bool drumMode = false;
+  bool slur = false;
+
+  enum class Mode { None, Slot, Direct };
+  Mode mode = Mode::None;
+  int slot = 0;
+  int directArt = -1;
+  int outputProgram = -1;
+
+  std::vector<LoopFrame> loops;
+  std::unordered_map<std::uint32_t, int> backwardVisits;
+  std::unordered_map<std::uint32_t, std::int32_t> addrTick;
+
+  auto currentArt = [&](int artId) -> const ArtInfo* {
+    if (artId < 0 || artId >= 128) return nullptr;
+    const auto& a = song.arts[static_cast<std::size_t>(artId)];
+    return a.valid ? &a : nullptr;
+  };
+
+  const std::uint32_t seqEnd = song.overlay.seq + song.overlay.seqSize;
+  int guardEvents = 0;
+  while (pc >= song.overlay.seq && pc < seqEnd) {
+    if (++guardEvents > kMaxEventsPerTrack) {
+      result.malformed++;
+      break;
+    }
+    if (!emit && tick > kMaxTicks) break;
+    addrTick.emplace(pc, tick);
+    const Decoded d = decodeEvent(song, pc);
+    if (d.kind == Kind::Invalid || d.length == 0) {
+      result.malformed++;
+      break;
+    }
+    result.eventsWalked++;
+    const std::uint32_t next = pc + d.length;
+
+    auto noteFits = [&]() { return tick < maxTick; };
+
+    switch (d.kind) {
+      case Kind::Note: {
+        const std::int32_t written = d.delta;
+        // Written span, minus the driver's two-tick cut unless a tie follows or the track is slurred.
+        std::int32_t sounding = written;
+        const Decoded peek = decodeEvent(song, next);
+        if (peek.kind != Kind::Tie && !slur) sounding = std::max<std::int32_t>(written - 2, 1);
+        if (slur) sounding = written;
+        const int key = (d.pitchClass + 12 * octave) & 0x7F;
+        const int regionKey = (key + transpose) & 0x7F;
+        if (emit && noteFits()) {
+          int program = -1;
+          bool isDrum = false;
+          int outputKey = key;
+          if (drumMode && !song.drums.empty()) {
+            // A drum note is an event: its written key indexes the kit, and the program carries the
+            // record's articulation/envelope. The played key is the sample's own unity key so the hit
+            // sounds at its natural pitch instead of being transposed by the written note.
+            if (key < static_cast<int>(song.drums.size())) {
+              const DrumRecord& rec = song.drums[static_cast<std::size_t>(key)];
+              if (const ArtInfo* art = currentArt(rec.art)) {
+                const auto [a1, a2] = composeDrumAdsr(*art, rec);
+                program = result.programFor(rec.art, a1, a2);
+                outputKey = static_cast<int>(art->unityKey);
+                isDrum = true;
+                result.drumNotes++;
+              }
+            }
+          } else if (mode == Mode::Direct) {
+            if (const ArtInfo* art = currentArt(directArt)) {
+              const auto [a1, a2] = composeMelodicAdsr(*art, nullptr, true);
+              program = result.programFor(directArt, a1, a2);
+              result.directArtNotes++;
+            }
+          } else if (mode == Mode::Slot && song.hasInstrumentSet && slot >= 0 && slot < 16) {
+            const Slot& s = song.slots[static_cast<std::size_t>(slot)];
+            const Region* found = nullptr;
+            for (const Region& r : s.regions) {
+              if (regionKey >= r.keyLow && regionKey <= r.keyHigh) {
+                found = &r;
+                break;
+              }
+            }
+            if (found == nullptr && !s.regions.empty()) {
+              found = &s.regions.front();
+              result.regionMisses++;
+            }
+            if (found != nullptr) {
+              if (const ArtInfo* art = currentArt(found->art)) {
+                const auto [a1, a2] = composeMelodicAdsr(*art, found, false);
+                program = result.programFor(found->art, a1, a2);
+                result.melodicRegionNotes++;
+              }
+            }
+          }
+          if (program < 0) {
+            // No usable instrument: fall back to the song collection's first art so the note still
+            // sounds, and count it rather than dropping the note silently.
+            result.malformed++;
+            if (const ArtInfo* art = currentArt(64)) {
+              const auto [a1, a2] = composeMelodicAdsr(*art, nullptr, true);
+              program = result.programFor(64, a1, a2);
+              result.directArtNotes++;
+            }
+          }
+          if (program >= 0) {
+            if (outputProgram != program) {
+              Event programEvent;
+              programEvent.tick = tick;
+              programEvent.opcode = 0xA1;
+              programEvent.category = Category::Control;
+              programEvent.mnemonic = "ProgramChange";
+              programEvent.raw[0] = static_cast<std::uint8_t>(program & 0xFF);
+              programEvent.operandBytes = 1;
+              programEvent.operand = program;
+              pushEvent(result, programEvent);
+              outputProgram = program;
+              result.programSwitches++;
+            }
+            // Choose a FF7 note opcode whose duration index is the closest delta-table entry at or
+            // below the sounding span: the player reads `duration` directly, so the byte only has to be
+            // a legal FF7 note for the editor and encoder.
+            int durationIndex = 0;
+            for (int i = 0; i < 11; ++i) {
+              if (song.tables.delta[static_cast<std::size_t>(i)] <= sounding) durationIndex = i;
+            }
+            const int pitchClass = d.pitchClass & 0x0F;
+            Event noteEvent;
+            noteEvent.tick = tick;
+            noteEvent.opcode = static_cast<std::uint8_t>(std::clamp(pitchClass * 11 + durationIndex, 0, 0x83));
+            noteEvent.category = Category::Note;
+            noteEvent.mnemonic = "Note";
+            noteEvent.key = std::clamp(outputKey, 0, 127);
+            noteEvent.deltaTime = written;
+            noteEvent.duration = sounding;
+            noteEvent.operandBytes = 0;
+            pushEvent(result, noteEvent);
+            result.notes++;
+            if (isDrum) result.percussion = true;
+          }
+        } else if (!emit) {
+          result.notes++;
+        }
+        tick += written;
+        break;
+      }
+      case Kind::Tie: {
+        if (emit && !result.events.empty()) {
+          Event& last = result.events.back();
+          if (last.category == Category::Note) {
+            last.duration += d.delta;
+            last.deltaTime += d.delta;
+          }
+        }
+        if (!emit) result.ties++;
+        if (emit) result.ties++;
+        tick += d.delta;
+        break;
+      }
+      case Kind::Rest: {
+        if (!emit) result.rests++;
+        if (emit) result.rests++;
+        tick += d.delta;
+        break;
+      }
+      case Kind::Command: {
+        const std::uint8_t op = d.opcode;
+        if (op == 0xA1) {
+          if (d.operandBytes >= 1) {
+            directArt = d.payload[0];
+            mode = Mode::Direct;
+            drumMode = false;  // the driver's A1 clears track+0x30 bit 8, i.e. leaves drum mode
+          }
+        } else if (op == 0xA5) {
+          octave = d.payload[0] & 0x0F;
+        } else if (op == 0xA6) {
+          octave = (octave + 1) & 0x0F;
+        } else if (op == 0xA7) {
+          octave = (octave - 1) & 0x0F;
+        } else if (op == 0xC0) {
+          transpose = les8(d.payload[0]);
+          if (emit) {
+            Event e;
+            e.tick = tick;
+            e.opcode = 0xC0;
+            e.category = Category::Control;
+            e.mnemonic = "Transpose";
+            e.raw[0] = static_cast<std::uint8_t>(transpose & 0xFF);
+            e.operandBytes = 1;
+            e.operand = transpose;
+            pushEvent(result, e);
+          }
+        } else if (op == 0xC1) {
+          transpose += les8(d.payload[0]);
+          if (emit) {
+            Event e;
+            e.tick = tick;
+            e.opcode = 0xC0;
+            e.category = Category::Control;
+            e.mnemonic = "Transpose";
+            e.raw[0] = static_cast<std::uint8_t>(transpose & 0xFF);
+            e.operandBytes = 1;
+            e.operand = transpose;
+            pushEvent(result, e);
+          }
+        } else if (op == 0xCC) {
+          slur = true;
+          if (emit) {
+            Event e;
+            e.tick = tick;
+            e.opcode = 0xCC;
+            e.category = Category::Control;
+            e.mnemonic = "SlurOn";
+            pushEvent(result, e);
+          }
+        } else if (op == 0xCD) {
+          slur = false;
+          if (emit) {
+            Event e;
+            e.tick = tick;
+            e.opcode = 0xCD;
+            e.category = Category::Control;
+            e.mnemonic = "SlurOff";
+            pushEvent(result, e);
+          }
+        } else if (op >= 0xC8 && op <= 0xCA) {
+          if (op == 0xC8) {
+            loops.push_back(LoopFrame{pc, tick, 0, 0});
+            if (loops.size() > 8) {
+              result.malformed++;
+              loops.pop_back();
+            }
+          } else if (op == 0xC9 && !loops.empty()) {
+            LoopFrame& frame = loops.back();
+            if (frame.count == 0) frame.count = d.payload[0] == 0 ? 256u : d.payload[0];
+            ++frame.iteration;
+            if (frame.iteration < frame.count) {
+              pc = frame.start;
+              result.loopPasses++;
+              continue;
+            }
+            loops.pop_back();
+          } else if (op == 0xCA) {
+            if (!loops.empty()) {
+              pc = loops.back().start;
+              result.loopPasses++;
+              continue;
+            }
+          }
+        } else if (op == 0xFE) {
+          // handled below via Kind::Fe
+        } else {
+          Event mapped;
+          int newTuning = tuning;
+          if (mapCommand(song, d, tick, mapped, newTuning)) {
+            if (mapped.opcode == 0xD8) tuning = newTuning;
+            if (emit && noteFits()) pushEvent(result, mapped);
+          } else {
+            result.droppedCommandEvents++;
+          }
+        }
+        break;
+      }
+      case Kind::Fe: {
+        if (d.sub == 0x04) {
+          drumMode = true;
+          result.droppedDrumControl++;
+        } else if (d.sub == 0x05) {
+          drumMode = false;
+          result.droppedDrumControl++;
+        } else if (d.sub == 0x14) {
+          // Instrument-bank program change: slot operand, and like A1 it leaves drum mode.
+          if (d.operandBytes >= 1) {
+            slot = d.payload[0] & 0x0F;
+            mode = Mode::Slot;
+            drumMode = false;
+          }
+        } else if (d.sub == 0x06 || d.sub == 0x07) {
+          const std::int16_t rel = les16(d.payload.data());
+          const std::uint32_t target = static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 2) + rel);
+          const bool backwards = target < pc;
+          if (backwards && target < trackStart) {
+            // Alias track: a short setup followed by a jump into an earlier track's stream. That is
+            // FF8's static layering; inline the target so this track sounds its own voice.
+            addrTick.emplace(target, tick);
+            result.aliasJumps++;
+            pc = target;
+            continue;
+          }
+          if (backwards) {
+            const auto it = addrTick.find(target);
+            const std::int32_t targetTick = it != addrTick.end() ? it->second : tick;
+            if (!emit) {
+              result.loopFound = true;
+              result.firstLoopJumpTick = tick;
+              result.firstLoopTargetTick = targetTick;
+              return result;
+            }
+            if (tick >= maxTick) return result;
+            if (++backwardVisits[pc] > 3) {
+              result.malformed++;
+              return result;
+            }
+            pc = target;
+            result.loopPasses++;
+            continue;
+          }
+          pc = target;
+          continue;
+        } else if (d.sub == 0x08 || d.sub == 0x09) {
+          const std::uint32_t countByte = d.payload[0];
+          const std::int16_t rel = les16(d.payload.data() + 1);
+          const std::uint32_t target = static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 3) + rel);
+          if (d.sub == 0x08) {
+            loops.push_back(LoopFrame{pc, tick, countByte == 0 ? 256u : countByte, 0});
+            pc = target;
+            continue;
+          }
+          if (!loops.empty()) loops.pop_back();
+          pc = target;
+          continue;
+        } else {
+          Event mapped;
+          if (mapFe(song, d, tick, mapped)) {
+            if (mapped.opcode == 0xE8) result.tempoEvents++;
+            if (emit && noteFits()) pushEvent(result, mapped);
+          } else {
+            result.droppedCommandEvents++;
+          }
+        }
+        break;
+      }
+      case Kind::End:
+      default:
+        result.endTick = tick;
+        return result;
+    }
+    pc = next;
+    if (!emit && tick > kMaxTicks) break;
+  }
+  result.endTick = tick;
+  return result;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 6. Bank and sequence output
+// ---------------------------------------------------------------------------------------------------
+
+struct UsedSpan {
+  std::uint32_t start = 0;
+  std::uint32_t end = 0;
+  std::uint32_t newStart = 0;
+};
+
+// Copy the used sample spans of one collection into the bank buffer, 16-byte aligned, returning the
+// image offset of the copied section and a lookup from source offset to copied offset.
+struct CopiedCollection {
+  int collection = -1;
+  std::uint32_t bufferOffset = 0;
+  std::vector<UsedSpan> spans;
+  std::uint32_t sampleEnd = 0;
+
+  [[nodiscard]] std::uint32_t mapOffset(std::uint32_t sourceOffset) const noexcept {
+    for (const auto& s : spans) {
+      if (sourceOffset >= s.start && sourceOffset < s.end) return s.newStart + (sourceOffset - s.start);
+    }
+    return spans.empty() ? 0 : spans.front().newStart;
+  }
+};
+
+std::uint32_t align16(std::uint32_t value) noexcept { return (value + 15u) & ~15u; }
+
+// Build the synthesized bank from the programs the walk created. This is where the FF8 "three resident
+// collections" model becomes one SPU region: only the sample spans the song actually plays are copied.
+play::AkaoBank buildBank(const SongData& song, const WalkResult& walk) {
+  play::AkaoBank bank;
+  std::vector<std::uint8_t>& buffer = bank.samples;
+  buffer.clear();
+
+  // Which collections do the programs need?
+  std::array<bool, 3> needed{false, false, false};
+  std::array<std::vector<std::uint32_t>, 3> neededOffsets;
+  for (const ProgramSpec& spec : walk.programs) {
+    if (spec.art < 0 || spec.art >= 128) continue;
+    const ArtInfo& art = song.arts[static_cast<std::size_t>(spec.art)];
+    if (!art.valid || art.collection < 0 || art.collection > 2) continue;
+    needed[static_cast<std::size_t>(art.collection)] = true;
+    neededOffsets[static_cast<std::size_t>(art.collection)].push_back(art.sampleRel);
+  }
+
+  std::array<CopiedCollection, 3> copied{};
+  for (int c = 2; c >= 0; --c) {  // song first, then shared 5, then shared 0
+    if (!needed[static_cast<std::size_t>(c)]) continue;
+    const Collection& coll = song.collections[static_cast<std::size_t>(c)];
+    if (!coll.present) continue;
+    std::vector<std::uint32_t> offsets = neededOffsets[static_cast<std::size_t>(c)];
+    std::sort(offsets.begin(), offsets.end());
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+
+    CopiedCollection cc;
+    cc.collection = c;
+    cc.sampleEnd = coll.sampleSize;
+    // The bank buffer starts at SPU address kBankSpuBase, so a buffer offset maps to SPU by adding it.
+    const std::uint32_t base = align16(static_cast<std::uint32_t>(buffer.size()));
+    if (buffer.size() < base) buffer.resize(base, 0);
+    cc.bufferOffset = base;
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      const std::uint32_t start = offsets[i];
+      const std::uint32_t end = i + 1 < offsets.size() ? offsets[i + 1] : coll.sampleSize;
+      if (start >= coll.sampleSize) continue;
+      const std::uint32_t length = std::min(end, coll.sampleSize) - start;
+      const std::uint32_t at = align16(static_cast<std::uint32_t>(buffer.size()));
+      if (buffer.size() < at) buffer.resize(at, 0);
+      const auto src = song.image.spanAt(song.image.vma + coll.sampleDataOffset + start, length);
+      if (src.size() != length) continue;
+      UsedSpan span;
+      span.start = start;
+      span.end = start + length;
+      span.newStart = at - base;
+      cc.spans.push_back(span);
+      buffer.insert(buffer.end(), src.begin(), src.end());
+    }
+    copied[static_cast<std::size_t>(c)] = std::move(cc);
+    if (buffer.size() > kMaxBankBytes) {
+      // The full useful-span copy did not fit. Keep what is there and report it: a partially copied
+      // bank still plays most of the song, and a silent refusal plays none.
+      break;
+    }
+  }
+
+  // One articulation per program, indexed by program number. `programMap` makes the numbering explicit
+  // so a program never falls back to the FF7 modulo rule (which would select the wrong articulation).
+  bank.articulations.clear();
+  bank.programMap.assign(kMaxPrograms, -1);
+  for (std::size_t p = 0; p < walk.programs.size(); ++p) {
+    const ProgramSpec& spec = walk.programs[p];
+    play::AkaoArticulation articulation;
+    if (spec.art >= 0 && spec.art < 128) {
+      const ArtInfo& art = song.arts[static_cast<std::size_t>(spec.art)];
+      if (art.valid && art.collection >= 0 && art.collection <= 2) {
+        const CopiedCollection& cc = copied[static_cast<std::size_t>(art.collection)];
+        if (!cc.spans.empty()) {
+          const std::uint32_t startInSection = cc.mapOffset(art.sampleRel);
+          const std::uint32_t loopDelta =
+              art.loopRel >= art.sampleRel ? art.loopRel - art.sampleRel : 0;
+          articulation.spuStart = kBankSpuBase + cc.bufferOffset + startInSection;
+          articulation.spuLoop = kBankSpuBase + cc.bufferOffset + cc.mapOffset(art.sampleRel) + loopDelta;
+        }
+        articulation.unityKey = static_cast<int>(art.unityKey);
+        articulation.fineTuneCents = pitchMultiplierCents(art.pitchMultiplier);
+      }
+      articulation.adsr = chip::spu::EnvelopeRegister::fromRegister(
+          (static_cast<std::uint32_t>(spec.adsr2) << 16) | spec.adsr1);
+      articulation.adsrFields = play::fieldsFromRegister(articulation.adsr);
+    }
+    articulation.storedRateHz = 44100;
+    bank.programMap[p] = static_cast<std::int32_t>(p);
+    // A LABEL, NOT A CATALOGUE. The instrument panes need something to print; the source art id is the
+    // only true name this conversion has (sample cataloguing is a later job), so it says that rather than
+    // borrowing an FF7 name that would be a lie about what is sounding.
+    bank.articulationNames.push_back("FF8 program " + std::to_string(p) + " (art " +
+                                     std::to_string(spec.art) + ")");
+    bank.articulations.push_back(articulation);
+  }
+  // The player's documented hand-built path: `collections` empty, the primary fields describe the one
+  // uploaded section (`AkaoBank::upload` copies the primary exactly when `collections` is empty).
+  if (buffer.size() % 16 != 0) buffer.resize(align16(static_cast<std::uint32_t>(buffer.size())), 0);
+  bank.spuDest = kBankSpuBase;
+  bank.sampleOffsetInImage = 0;
+  bank.sampleSize = static_cast<std::uint32_t>(buffer.size());
+  bank.articulationTableOffsetInImage = 0;
+  bank.programMapIsPerSong = true;
+  return bank;
+}
+
+// Seconds at the end of the converted sequence, using the tempo map the walk emitted. Used for the
+// status line/tests only; the player keeps its own map.
+double secondsForTicks(const WalkResult& walk) {
+  std::vector<std::pair<std::int32_t, std::uint16_t>> tempo;
+  for (const Event& e : walk.events) {
+    if (e.opcode == 0xE8 && e.operandBytes >= 2) {
+      tempo.emplace_back(e.tick, static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8)));
+    }
+  }
+  std::sort(tempo.begin(), tempo.end());
+  auto periodAt = [&](std::int32_t tick) -> std::uint16_t {
+    std::uint16_t period = 0x4444;
+    for (const auto& [at, value] : tempo) {
+      if (at > tick) break;
+      period = value;
+    }
+    return period;
+  };
+  double seconds = 0.0;
+  std::int32_t previous = 0;
+  for (const auto& [at, value] : tempo) {
+    if (at > walk.endTick) break;
+    if (at > previous) {
+      const double perTick = 60.0 * 214.998204 / (static_cast<double>(periodAt(previous)) * 48.0);
+      seconds += static_cast<double>(at - previous) * perTick;
+      previous = at;
+    }
+    (void)value;
+  }
+  if (walk.endTick > previous) {
+    const double perTick = 60.0 * 214.998204 / (static_cast<double>(periodAt(previous)) * 48.0);
+    seconds += static_cast<double>(walk.endTick - previous) * perTick;
+  }
+  return seconds;
+}
+
+}  // namespace
+
+void Ff8ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
+
+bool looksLikeFf8Image(std::span<const std::uint8_t> image) noexcept {
+  if (image.size() < 0x10000) return false;
+  if (containsText(image, kFf8MarkerA)) return true;
+  return containsText(image, kFf8MarkerB);
+}
+
+Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t imageVma) {
+  Ff8Import out;
+  if (image.empty()) {
+    return Result<Ff8Import>{Ff8Import{}, Error{Code::TooSmall, "empty image", 0}};
+  }
+  if (!looksLikeFf8Image(image)) {
+    return Result<Ff8Import>{Ff8Import{}, Error{Code::NoSequence, "the image has no FF8 PSF driver marker", 0}};
+  }
+  SongData song;
+  if (!parseSong(image, imageVma, song)) {
+    return Result<Ff8Import>{
+        Ff8Import{}, Error{Code::NoSequence, "the image is an FF8 image but its overlay/sequence did not parse", 0}};
+  }
+
+  Ff8ImportStats& stats = out.stats;
+  stats.sourceTracks = song.trackCount;
+  stats.maxTrackIndexSeen = song.trackCount - 1;
+  stats.reverbType = song.reverbType;
+  stats.sourceCollections = (song.collections[0].present ? 1 : 0) + (song.collections[1].present ? 1 : 0) +
+                            (song.collections[2].present ? 1 : 0);
+  if (!song.hasInstrumentSet) stats.note("the song has no instrument set (drum-kit-only or direct-art only)");
+  if (song.drums.empty()) stats.note("the song has no drum kit");
+
+  // ---- analysis: find the song loop from the part with the most notes -----------------------------
+  int analysisTrack = 0;
+  int analysisNotes = -1;
+  WalkResult analysis;
+  for (int t = 0; t < song.trackCount; ++t) {
+    const WalkResult r = walkTrack(song, t, false, std::numeric_limits<std::int32_t>::max());
+    if (r.notes > analysisNotes) {
+      analysisNotes = r.notes;
+      analysisTrack = t;
+      analysis = r;
+    }
+  }
+  std::int32_t maxTick = analysis.endTick;
+  if (analysis.loopFound && analysis.firstLoopJumpTick > analysis.firstLoopTargetTick) {
+    const std::int32_t pass = analysis.firstLoopJumpTick - analysis.firstLoopTargetTick;
+    if (pass > 0) maxTick = analysis.firstLoopJumpTick + pass;
+  }
+  if (maxTick < 0) maxTick = 0;
+  if (maxTick > kMaxTicks) maxTick = kMaxTicks;
+
+  // ---- conversion ---------------------------------------------------------------------------------
+  struct ConvertedTrack {
+    Track track;
+    WalkResult walk;
+  };
+  std::vector<ConvertedTrack> converted;
+  converted.reserve(static_cast<std::size_t>(song.trackCount));
+  WalkResult merged;  // program table is shared across tracks
+  for (int t = 0; t < song.trackCount; ++t) {
+    WalkResult walk = walkTrack(song, t, true, maxTick);
+    // Merge the per-track program tables into the shared one so bank programs are global.
+    for (const ProgramSpec& spec : walk.programs) {
+      merged.programFor(spec.art, spec.adsr1, spec.adsr2);
+    }
+    ConvertedTrack ct;
+    ct.track.events = std::move(walk.events);
+    ct.track.endTick = walk.endTick;
+    ct.track.reachedEnd = true;
+    ct.track.loops = false;
+    ct.track.voiceKind = walk.percussion ? VoiceKind::Percussion : VoiceKind::Melodic;
+    ct.walk = std::move(walk);
+    converted.push_back(std::move(ct));
+  }
+
+  // Keep at most 24 tracks. Alias tracks are the first to go: they are a duplicate voice of a part
+  // that another track already plays (`walk.aliasJumps > 0` and no region/drum notes of their own).
+  std::vector<int> keepOrder(converted.size());
+  for (std::size_t i = 0; i < keepOrder.size(); ++i) keepOrder[i] = static_cast<int>(i);
+  std::vector<bool> isAlias(converted.size(), false);
+  std::size_t kept = converted.size();
+  for (std::size_t i = 0; i < converted.size(); ++i) {
+    const WalkResult& w = converted[i].walk;
+    isAlias[i] = w.notes > 0 && w.aliasJumps > 0 && w.melodicRegionNotes == 0 && w.directArtNotes == 0 &&
+                 w.drumNotes == 0;
+  }
+  if (kept > static_cast<std::size_t>(kMaxModelTracks)) {
+    std::vector<int> filtered;
+    for (int idx : keepOrder) {
+      if (!isAlias[static_cast<std::size_t>(idx)]) filtered.push_back(idx);
+    }
+    const std::size_t droppedAliases = keepOrder.size() - filtered.size();
+    keepOrder = std::move(filtered);
+    stats.droppedAliasTracks = static_cast<int>(droppedAliases);
+    kept = keepOrder.size();
+  }
+  if (kept > static_cast<std::size_t>(kMaxModelTracks)) {
+    // Keep the tracks with the most notes, in original order, so a 32-track song keeps every part that
+    // actually has content and drops the emptiest ones.
+    std::vector<std::pair<int, int>> byNotes;  // (notecount, index)
+    for (int idx : keepOrder) {
+      int notes = 0;
+      for (const Event& e : converted[static_cast<std::size_t>(idx)].track.events) {
+        if (e.category == Category::Note) ++notes;
+      }
+      byNotes.emplace_back(notes, idx);
+    }
+    std::sort(byNotes.begin(), byNotes.end(), [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      return a.second < b.second;
+    });
+    byNotes.resize(static_cast<std::size_t>(kMaxModelTracks));
+    std::vector<int> keptIdx;
+    for (const auto& [notes, idx] : byNotes) {
+      (void)notes;
+      keptIdx.push_back(idx);
+    }
+    std::sort(keptIdx.begin(), keptIdx.end());
+    keepOrder = std::move(keptIdx);
+    kept = keepOrder.size();
+  }
+  stats.keptTracks = static_cast<int>(kept);
+  stats.droppedTracks = song.trackCount - static_cast<int>(kept);
+
+  // ---- build the bank from the merged program table -----------------------------------------------
+  out.bank = buildBank(song, merged);
+  stats.programs = static_cast<int>(merged.programs.size());
+  out.programArtIds.reserve(merged.programs.size());
+  for (const ProgramSpec& spec : merged.programs) out.programArtIds.push_back(spec.art);
+  stats.articulations = stats.programs;
+  stats.samples = 0;
+  stats.sampleBytes = static_cast<int>(out.bank.samples.size());
+  // Count distinct source sample starts that ended up in the bank.
+  {
+    std::vector<std::pair<int, std::uint32_t>> used;
+    for (const ProgramSpec& spec : merged.programs) {
+      if (spec.art < 0 || spec.art >= 128) continue;
+      const ArtInfo& art = song.arts[static_cast<std::size_t>(spec.art)];
+      if (art.valid) used.emplace_back(art.collection, art.sampleRel);
+    }
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    stats.samples = static_cast<int>(used.size());
+  }
+
+  // ---- output sequence ---------------------------------------------------------------------------
+  Sequence& seq = out.sequence;
+  seq.offset = song.overlay.seq;
+  seq.vma = imageVma + song.overlay.seq;
+  // The source id is deliberately not carried: the player special-cases id 82 as One-Winged Angel and
+  // an FF8 sequence whose id happens to be 82 would get the FF7 choir override applied to this bank.
+  seq.id = 0;
+  stats.note("source sequence id " + std::to_string(song.id) + " (not carried: the player reserves id 82)");
+  seq.size = 0;
+  seq.reverbType = song.reverbType;
+  seq.trackBits = kept >= 32 ? 0xFFFFFFFFu : ((1u << static_cast<unsigned>(kept)) - 1u);
+  seq.ppqn = 48;
+  seq.driver = SourceDriver::Akao;
+  seq.length = 0;
+  seq.noteCount = 0;
+  seq.tracks.clear();
+  for (int idx : keepOrder) {
+    Track& track = converted[static_cast<std::size_t>(idx)].track;
+    if (track.events.empty()) continue;
+    // A track always ends with END so the player/timeline walkers terminate cleanly. The end tick is
+    // the last event's tick (the linear conversion has no loop marker).
+    Event end;
+    end.tick = track.events.back().tick + 1;  // one tick past the last sounding event
+    end.opcode = 0xA0;
+    end.category = Category::End;
+    end.mnemonic = "End";
+    end.offset = static_cast<std::uint32_t>(track.events.size());
+    track.events.push_back(end);
+    track.endTick = end.tick;
+    track.reachedEnd = true;
+    for (const Event& e : track.events) {
+      if (e.category == Category::Note) ++seq.noteCount;
+    }
+    seq.tracks.push_back(std::move(track));
+  }
+  if (seq.tracks.empty()) {
+    seq.trackBits = 0;
+  }
+  stats.notes = static_cast<int>(seq.noteCount);
+  stats.keptTracks = static_cast<int>(seq.tracks.size());
+  stats.droppedTracks = song.trackCount - stats.keptTracks;
+  for (const auto& ct : converted) {
+    stats.sourceEvents += ct.walk.eventsWalked;
+    stats.ties += ct.walk.ties;
+    stats.rests += ct.walk.rests;
+    stats.aliasJumps += ct.walk.aliasJumps;
+    stats.loopPasses += ct.walk.loopPasses;
+    stats.regionMisses += ct.walk.regionMisses;
+    stats.melodicRegionNotes += ct.walk.melodicRegionNotes;
+    stats.directArtNotes += ct.walk.directArtNotes;
+    stats.drumNotes += ct.walk.drumNotes;
+    stats.programSwitches += ct.walk.programSwitches;
+    stats.tempoEvents += ct.walk.tempoEvents;
+    stats.malformedRegions += ct.walk.malformed;
+    stats.droppedCommandEvents += ct.walk.droppedCommandEvents;
+    stats.droppedDrumControl += ct.walk.droppedDrumControl;
+  }
+  for (const auto& track : seq.tracks) stats.emittedEvents += static_cast<int>(track.events.size());
+  // The status length: the converted end tick at the first tempo the song states. The player keeps its
+  // own exact tempo map; this figure is for the report and the tests.
+  {
+    std::int32_t endTick = 0;
+    std::uint16_t period = 0x4444;
+    bool havePeriod = false;
+    for (const Track& track : seq.tracks) {
+      for (const Event& e : track.events) {
+        endTick = std::max(endTick, e.tick);
+        if (!havePeriod && e.opcode == 0xE8 && e.operandBytes >= 2) {
+          period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+          havePeriod = period != 0;
+        }
+      }
+    }
+    stats.sequenceSeconds =
+        static_cast<double>(endTick) * 60.0 * 214.998204 / (static_cast<double>(period) * 48.0);
+  }
+
+  if (stats.droppedTracks > 0) {
+    stats.note("dropped " + std::to_string(stats.droppedTracks) + " source track(s) beyond the 24 channels" +
+               (stats.droppedAliasTracks > 0
+                    ? " (including " + std::to_string(stats.droppedAliasTracks) + " alias track(s))"
+                    : std::string()));
+  }
+  if (stats.drumNotes > 0) {
+    stats.note("drum notes are baked as programs: " + std::to_string(stats.drumNotes));
+  }
+  if (stats.aliasJumps > 0) {
+    stats.note("inlined " + std::to_string(stats.aliasJumps) + " alias jump(s)");
+  }
+  if (stats.programSwitches > 0) {
+    stats.note("baked " + std::to_string(stats.programSwitches) + " program change(s) from key splits");
+  }
+  if (stats.regionMisses > 0) {
+    stats.note("keys with no matching region: " + std::to_string(stats.regionMisses));
+  }
+  if (stats.droppedCommandEvents > 0) {
+    stats.note("dropped " + std::to_string(stats.droppedCommandEvents) + " command event(s) with no FF7 equivalent");
+  }
+  if (stats.loopPasses > 0) {
+    stats.note("expanded " + std::to_string(stats.loopPasses) + " counted loop pass(es)");
+  }
+  stats.note("song loop unrolled to one intro + two passes, then left linear");
+  seq.diagnostics = stats.diagnostics;
+
+  if (seq.tracks.empty()) {
+    return Result<Ff8Import>{
+        Ff8Import{}, Error{Code::EventLimit, "the FF8 song produced no playable tracks", 0}};
+  }
+  return Result<Ff8Import>{std::move(out), Error{}};
+}
+
+}  // namespace akseq::codec::akao

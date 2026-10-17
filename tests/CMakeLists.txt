@@ -862,3 +862,14 @@ add_test(NAME ff5_walkable_export COMMAND ff5_walkable_export)
 # `***Skipped` while `FF5SNES/` was present. Same reason `snes_import_driver` sets it.
 set_tests_properties(ff5_walkable_export PROPERTIES SKIP_RETURN_CODE 3
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+# THE FF8 (VERSION_3_1) INPUT DRIVER. Fixture-backed: opens 102 field by field, renders it through the
+# real Player and a synthesized bank, then opens every FF8PSF document. Exits 3 (SKIP) without the
+# fixture set, like every other fixture-backed test here.
+add_executable(ff8_import ff8_import.cpp)
+target_link_libraries(ff8_import PRIVATE akseq_core)
+target_compile_options(ff8_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff8_import PRIVATE "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DIR}/FF8PSF\"")
+add_test(NAME ff8_import COMMAND ff8_import)
+set_tests_properties(ff8_import PROPERTIES SKIP_RETURN_CODE 3
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

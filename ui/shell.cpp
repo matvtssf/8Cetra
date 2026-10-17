@@ -21,6 +21,7 @@
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
+#include "akseq/codec/akao/akao_ff8_import.h"  // the FF8 (VERSION_3_1) input driver
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
 #include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
 #include "akseq/codec/nes/nes_song_names.h"  // the ROM-order song names (docs/41)
@@ -4299,12 +4300,13 @@ void MainWindow::onImportMidi() {
   std::string ignored;
   // THE BANK SURVIVES A MODEL CHANGE, SO ITS NAME MUST TOO.
   //
-  // This reload passes no override and no label, and `Playback` keeps the replaced bank across a rebuild --
-  // so the bank stayed and its NAME fell back to a generic one. Measured: an FF5 song reported
-  // `FF4 sample bank` after a reverb change, which is both the wrong game and a lie about which samples were
-  // playing. `Playback` now remembers the last override label itself, so this call needs no change; the
-  // comment is here because the omission looks like an oversight and is not.
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored);
+  // A no-override reload does NOT keep the replaced bank: `Playback::load` re-finds it from `flattened_`,
+  // which for an imported song is the FF7 host image, so the import's samples are lost and the transport
+  // falls back to "FF7 sample bank". Passing the current override back is the fix; "no override" and
+  // "same override" are not the same request.
+  const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
+                                                      : std::shared_ptr<const akseq::play::AkaoBank>();
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
   applyMixer();
   applyMuteSolo();
   refreshEditActions();
@@ -5050,7 +5052,11 @@ void MainWindow::undoEdit() {
   }
   seq_.noteCount = liveNotes;
   std::string ignored;
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored);
+  // An imported bank is an OVERRIDE and a no-override reload re-finds the FF7 host bank, i.e. it loses
+  // the import's samples. This is the undo/redo path; the same rule as `commitEdit`.
+  const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
+                                                      : std::shared_ptr<const akseq::play::AkaoBank>();
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
   refreshExpandedForViews();
   roll_->setSelectedEvent(-1, 0);
   refreshEditActions();
@@ -5082,7 +5088,11 @@ void MainWindow::redoEdit() {
   }
   seq_.noteCount = liveNotes;
   std::string ignored;
-  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored);
+  // An imported bank is an OVERRIDE and a no-override reload re-finds the FF7 host bank, i.e. it loses
+  // the import's samples. This is the undo/redo path; the same rule as `commitEdit`.
+  const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
+                                                      : std::shared_ptr<const akseq::play::AkaoBank>();
+  playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
   refreshExpandedForViews();
   roll_->setSelectedEvent(-1, 0);
   refreshEditActions();
@@ -9683,20 +9693,96 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     if (error) *error = QStringLiteral("flatten: %1").arg(QString::fromStdString(program.error.detail));
     return false;
   }
-  auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
-  if (!decoded.ok()) {
-    if (error)
-      *error = QStringLiteral("decode: %1: %2")
-                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
-                        QString::fromStdString(decoded.error.detail));
-    return false;
-  }
-
-  seq_ = std::move(decoded.value);
-  flattened_ = program.value.image;
   songPath_ = resolvedPath;
   if (fsPath.has_parent_path()) {
     songFolder_ = fsPath.parent_path();
+  }
+
+  // ---- FF8 (AKAO VERSION_3_1): A SECOND INPUT DRIVER ---------------------------------------------
+  //
+  // The FF8 round's input driver, converted to the FF7 model the player already speaks: one static
+  // channel per track (no dynamic allocator), key-split regions baked into the stream as program
+  // changes, and the song's samples synthesized into one bank. The FF8 image is NOT kept in
+  // `flattened_`: that member is the FF7 host image every export is built on, and the FF8 overlay in
+  // it would make the PSF export path read a bank table that is not there. The import's own bank is
+  // passed to the player as an override instead.
+  const bool isFf8 = akseq::codec::akao::looksLikeFf8Image(program.value.image);
+  std::shared_ptr<const akseq::play::AkaoBank> importedBank;
+  std::string importedBankLabel;
+  if (isFf8) {
+    auto imported = akseq::codec::akao::importFf8(program.value.image, program.value.loadVma);
+    if (!imported.ok()) {
+      if (error) {
+        *error = QStringLiteral("FF8 import: %1: %2")
+                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                          QString::fromStdString(imported.error.detail));
+      }
+      return false;
+    }
+    seq_ = std::move(imported.value.sequence);
+    auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
+    const std::size_t programs = bank->articulationCount();
+    importedBank = std::move(bank);
+    importedBankLabel = "FF8 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
+                        std::to_string(programs) + " programs)";
+    driverId_ = "ff8";
+    // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths. Resolved the same way the
+    // SNES imports resolve it, so every mode agrees about which container an export lands in.
+    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_)) {
+      flattened_.clear();
+      std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
+                                                          : (songFolder_ / "101 The Prelude.minipsf");
+      if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
+        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+      }
+      if (std::filesystem::exists(hostPsf)) {
+        if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+          if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+            flattened_ = std::move(hostFlat.value.image);
+          }
+        }
+      }
+    }
+    // ---- THE INSTRUMENT MAPPING MODAL ----
+    //
+    // Shown exactly like the FF4/FF5/FF6 imports show it. The DEFAULT button ("Replace Soundbank /
+    // Convert Original") is the FF8 path: the song keeps its own synthesized bank and its own
+    // samples. The FF7-instrument arrangement needs the mapped programs merged into the bank, which is
+    // the next increment; until then an explicit Arrange keeps the FF8 bank and says so rather than
+    // silently doing nothing.
+    if (!suppressModals_) {
+      std::vector<int> rows;
+      std::map<int, std::string> names;
+      rows.reserve(imported.value.programArtIds.size());
+      for (std::size_t i = 0; i < imported.value.programArtIds.size(); ++i) {
+        const int id = static_cast<int>(i);
+        rows.push_back(id);
+        names[id] = "FF8 program " + std::to_string(id) + " (art " +
+                    std::to_string(imported.value.programArtIds[i]) + ")";
+      }
+      if (!rows.empty()) {
+        InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this);
+        dialog.setPlayback(&playback_);
+        const auto answer = dialog.exec();
+        if (answer == QDialog::Accepted && !dialog.result().replaceSoundbank) {
+          statusBar()->showMessage(
+              tr("FF8 mapping: arranging to FF7 instruments is not implemented yet; playing the FF8 "
+                 "instruments. Use Replace Soundbank to keep this bank."));
+        }
+      }
+    }
+  } else {
+    auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) {
+      if (error)
+        *error = QStringLiteral("decode: %1: %2")
+                     .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
+                          QString::fromStdString(decoded.error.detail));
+      return false;
+    }
+    seq_ = std::move(decoded.value);
+    flattened_ = program.value.image;
+    driverId_ = "ff7";
   }
 
   // The file's own declared playback window, so the song ends the way its tags say it should rather
@@ -9715,7 +9801,8 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // A bank or device failure is reported, not fatal: the UI still opens, seeks and edits, which is
   // what the Win32 shell did when the audio backend was absent.
   std::string playError;
-  if (!playback_.load(seq_, flattened_, playbackSeconds, fadeSeconds, &playError)) {
+  if (!playback_.load(seq_, flattened_, playbackSeconds, fadeSeconds, &playError, importedBank,
+                      importedBankLabel)) {
     // No catalog key covered this one, so `status.playback.unavailable` is added to both catalogs rather
     // than left as the last hardcoded English sentence in the shell.
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
