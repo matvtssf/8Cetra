@@ -227,9 +227,9 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     const int leftGutterW = origin - metrics::kPad * 2;
     if (isSwitch) {
       p.drawText(QRect(metrics::kPad, yOn - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-                 QStringLiteral("ON"));
+                 QString::fromStdString(akseq::loc::tr("effect.rack.on")));
       p.drawText(QRect(metrics::kPad, yOff - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-                 QStringLiteral("OFF"));
+                 QString::fromStdString(akseq::loc::tr("effect.rack.off")));
     } else if (isPitchWheel) {
       p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
                  QStringLiteral("+12st"));

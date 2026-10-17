@@ -96,7 +96,7 @@ class LaneCanvas : public QWidget {
   }
   [[nodiscard]] QString pageValues() const {
     if (page_ == 1) {
-      if (tempo_.empty()) return QStringLiteral("no tempo events");
+      if (tempo_.empty()) return QString::fromStdString(akseq::loc::tr("effect.rack.noTempo"));
       QStringList parts;
       for (const auto& pt : tempo_) {
         parts << QStringLiteral("%1:%2 BPM").arg(pt.first).arg(QString::number(pt.second, 'f', 1));
@@ -108,8 +108,9 @@ class LaneCanvas : public QWidget {
       return parts.join(QStringLiteral("   "));
     }
     if (lanes_.empty()) {
-      return QStringLiteral("no %1 lane on this track")
-          .arg(QString::fromLatin1(akseq::edit::effectKindName(kind_)));
+      return QString::fromStdString(akseq::loc::tr(
+          "effect.rack.noLane",
+          {{"lane", std::string(akseq::edit::effectKindName(kind_))}}));
     }
     return valuesText(lanes_.front());
   }
@@ -256,20 +257,23 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
         break;
       }
     }
-    if (parts.isEmpty()) return QStringLiteral("no values");
+    if (parts.isEmpty()) return QString::fromStdString(akseq::loc::tr("effect.rack.noValues"));
     return parts.join(QStringLiteral("   "));
   }
 
   if (lane.kind == EffectKind::Slur || lane.kind == EffectKind::Legato || lane.kind == EffectKind::SampleOffset) {
     QStringList parts;
     for (const auto& pt : lane.points) {
-      parts << QStringLiteral("%1:%2").arg(pt.tick).arg(pt.value > 0 ? QStringLiteral("On") : QStringLiteral("Off"));
+      parts << QStringLiteral("%1:%2")
+                   .arg(pt.tick)
+                   .arg(QString::fromStdString(akseq::loc::tr(
+                       pt.value > 0 ? "effect.rack.on" : "effect.rack.off")));
       if (parts.size() >= 12) {
         parts << QStringLiteral("...");
         break;
       }
     }
-    if (parts.isEmpty()) return QStringLiteral("no values");
+    if (parts.isEmpty()) return QString::fromStdString(akseq::loc::tr("effect.rack.noValues"));
     return parts.join(QStringLiteral("   "));
   }
 
@@ -346,9 +350,9 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   const int leftGutterW = originX_ - metrics::kPad * 2;
   if (isSwitch) {
     p.drawText(QRect(metrics::kPad, yOn - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-               QStringLiteral("ON"));
+               QString::fromStdString(akseq::loc::tr("effect.rack.on")));
     p.drawText(QRect(metrics::kPad, yOff - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
-               QStringLiteral("OFF"));
+               QString::fromStdString(akseq::loc::tr("effect.rack.off")));
   } else if (isPitchWheel) {
     p.drawText(QRect(metrics::kPad, plotTop - 7, leftGutterW, 14), Qt::AlignRight | Qt::AlignVCenter,
                QStringLiteral("+12st"));

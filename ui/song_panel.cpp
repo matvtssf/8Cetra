@@ -802,7 +802,9 @@ void SongPanel::refresh() {
   const bool knownDriver = driver != nullptr;
 
   // 1. Hero Card
-  heroTitle_->setText(facts_.title.isEmpty() ? QStringLiteral("Untitled") : facts_.title);
+  heroTitle_->setText(facts_.title.isEmpty()
+                          ? QString::fromStdString(akseq::loc::tr("song.title.untitled"))
+                          : facts_.title);
   heroFileName_->setText(facts_.fileName.isEmpty() ? QStringLiteral("—") : facts_.fileName);
   heroBankName_->setText(facts_.bankName.isEmpty() ? QStringLiteral("—") : facts_.bankName);
 
@@ -825,14 +827,15 @@ void SongPanel::refresh() {
   }
 
   if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
-    heroSystemBadge_->setText(QStringLiteral("SNES S-DSP"));
-    driverArchBadge_->setText(QStringLiteral("Super Nintendo"));
+    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.snes")));
+    driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.snes")));
   } else {
-    heroSystemBadge_->setText(QStringLiteral("PS1 SPU"));
-    driverArchBadge_->setText(QStringLiteral("PlayStation 1"));
+    heroSystemBadge_->setText(QString::fromStdString(akseq::loc::tr("song.badge.ps1")));
+    driverArchBadge_->setText(QString::fromStdString(akseq::loc::tr("song.arch.ps1")));
   }
 
-  heroStatusBadge_->setText(facts_.dirty ? QStringLiteral("MODIFIED") : QStringLiteral("CLEAN DECODED"));
+  heroStatusBadge_->setText(QString::fromStdString(
+      akseq::loc::tr(facts_.dirty ? "song.badge.modified" : "song.badge.clean")));
 
   // 1b. THE IMPORT NOTE, which is the one row a user needs when the file they opened does not hold all of
   // its own music. Both the label and its row disappear when there is nothing to say, so a complete import
@@ -851,10 +854,10 @@ void SongPanel::refresh() {
 
   // 2. KPI Metrics
   kpiLengthValue_->setText(formatTime(facts_.lengthSeconds));
-  kpiLengthUnit_->setText(QStringLiteral("m:ss"));
+  kpiLengthUnit_->setText(QString::fromStdString(akseq::loc::tr("song.unit.length")));
 
   kpiTempoValue_->setText(QString::number(facts_.bpm, 'f', 2));
-  kpiTempoUnit_->setText(QStringLiteral("BPM"));
+  kpiTempoUnit_->setText(QString::fromStdString(akseq::loc::tr("song.unit.tempo")));
 
   if (facts_.maxTracks > 0) {
     kpiTracksValue_->setText(QStringLiteral("%1 / %2").arg(facts_.trackCount).arg(facts_.maxTracks));
@@ -884,7 +887,8 @@ void SongPanel::refresh() {
 
   // 4. Memory (ARAM)
   const bool overBudget = facts_.aramTotalBytes > 0 && facts_.aramUsedBytes > facts_.aramTotalBytes;
-  aramStatusBadge_->setText(overBudget ? QStringLiteral("OVER BUDGET") : QStringLiteral("WITHIN BUDGET"));
+  aramStatusBadge_->setText(QString::fromStdString(
+      akseq::loc::tr(overBudget ? "song.badge.overBudget" : "song.badge.withinBudget")));
   aramStatusBadge_->setObjectName(overBudget ? QStringLiteral("songBadgeAmber") : QStringLiteral("songBadgeGreen"));
   aramStatusBadge_->setStyleSheet(QStringLiteral("color: %1;")
                                       .arg(overBudget ? caution(theme_).name() : positive(theme_).name()));
@@ -950,11 +954,13 @@ void SongPanel::refresh() {
 
   // 6. Playback & Polyphony
   if (facts_.hasLoop) {
-    loopBadge_->setText(QStringLiteral("LOOPING ENABLED"));
+    loopBadge_->setText(QString::fromStdString(akseq::loc::tr("song.loop.enabled")));
     loopBadge_->setStyleSheet(QStringLiteral("color: %1;").arg(caution(theme_).name()));
-    loopRangeVal_->setText(QStringLiteral("Tick %1 .. %2").arg(facts_.loopStart).arg(facts_.loopEnd));
+    loopRangeVal_->setText(QString::fromStdString(akseq::loc::tr(
+        "song.loop.range",
+        {{"start", std::to_string(facts_.loopStart)}, {"end", std::to_string(facts_.loopEnd)}})));
   } else {
-    loopBadge_->setText(QStringLiteral("NO LOOP DEFINED"));
+    loopBadge_->setText(QString::fromStdString(akseq::loc::tr("song.loop.none")));
     loopBadge_->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textDim.name()));
     loopRangeVal_->setText(QStringLiteral("—"));
   }

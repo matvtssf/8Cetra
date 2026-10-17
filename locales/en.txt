@@ -908,6 +908,8 @@ songlist.unsaved.title = Unsaved Changes
 songlist.unsaved.prompt = The currently loaded song has unsaved changes. Opening another song will discard these changes. Do you want to continue?
 songlist.unsaved.continue = Continue
 songlist.unsaved.cancel = Cancel
+songlist.output.title = TARGET DRIVER
+songlist.output.prompt = Select the output music system driver for the imported song:
 map.reverb = REVERB
 map.reverb.hint = The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.
 map.reverb.none = None (Bypassed)
@@ -916,3 +918,25 @@ map.reverb.none = None (Bypassed)
 # when the user needed the sentence.
 keyboard.nodevice = No audition output is available ({why}).
 driver.change.hint = Driver migration is not implemented yet: changing the driver would need the song rewritten for another opcode set, so this button is a placeholder.
+# AUDIT UI-08: user-visible strings that were painted or set as English literals in the Song tab, the shell
+# status line and the effect rack/lane gutters.
+song.title.untitled = Untitled
+song.badge.snes = SNES S-DSP
+song.arch.snes = Super Nintendo
+song.badge.ps1 = PS1 SPU
+song.arch.ps1 = PlayStation 1
+song.badge.modified = MODIFIED
+song.badge.clean = CLEAN DECODED
+song.unit.length = m:ss
+song.unit.tempo = BPM
+song.badge.overBudget = OVER BUDGET
+song.badge.withinBudget = WITHIN BUDGET
+song.loop.enabled = LOOPING ENABLED
+song.loop.range = Tick {start} .. {end}
+song.loop.none = NO LOOP DEFINED
+shell.session.restored = Session restored
+effect.rack.on = ON
+effect.rack.off = OFF
+effect.rack.noTempo = no tempo events
+effect.rack.noLane = no {lane} lane on this track
+effect.rack.noValues = no values

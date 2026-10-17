@@ -3387,7 +3387,7 @@ bool MainWindow::restoreRestartSession() {
   if (rail >= 0) onRailChanged(rail);
   if (track >= 0) onTrackSelected(track);
 
-  statusBar()->showMessage(QStringLiteral("Session restored"), 4000);
+  statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("shell.session.restored")), 4000);
   return true;
 }
 
@@ -8363,6 +8363,11 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
 }
 
 bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
+  stopSongListPreview();
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
   SongListDialog dialog(theme_, mode, this);
   std::vector<std::filesystem::path> folderPaths;
   if (mode == SongListDialog::Mode::Folder) {
