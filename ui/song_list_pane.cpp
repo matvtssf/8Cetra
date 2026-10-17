@@ -98,29 +98,14 @@ SongListPane::SongListPane(const Theme& theme, QWidget* parent)
   buildLeftColumn(leftCol);
   bodyRow->addWidget(leftContainer);
 
-  auto* rightColLayout = new QVBoxLayout();
-  rightColLayout->setContentsMargins(0, 0, 0, 0);
-  rightColLayout->setSpacing(10);
-
   auto* rightContainer = new QFrame(this);
   rightContainer->setObjectName(QStringLiteral("songListInfo"));
   auto* rightCol = new QVBoxLayout(rightContainer);
-  rightCol->setContentsMargins(16, 12, 16, 12);
-  rightCol->setSpacing(8);
+  rightCol->setContentsMargins(16, 14, 16, 14);
+  rightCol->setSpacing(10);
   buildInfoColumn(rightCol);
   rightCol->addStretch(1);
-  rightColLayout->addWidget(rightContainer, 1);
-
-  auto* outputPane = new QFrame(this);
-  outputPane->setObjectName(QStringLiteral("songListOutputDriverPane"));
-  auto* outputCol = new QVBoxLayout(outputPane);
-  outputCol->setContentsMargins(16, 14, 16, 14);
-  outputCol->setSpacing(8);
-  buildOutputDriverSection(outputCol);
-  outputCol->addStretch(1);
-  rightColLayout->addWidget(outputPane, 1);
-
-  bodyRow->addLayout(rightColLayout, 1);
+  bodyRow->addWidget(rightContainer, 1);
 
   mainLayout->addLayout(bodyRow, 1);
 
@@ -377,47 +362,6 @@ void SongListPane::retranslate() {
     badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.nes")));
     countLabel_->setText(QString::fromStdString(akseq::loc::tr(
         "songlist.count", {{"count", std::to_string(nesTitles_.size())}})));
-  }
-
-  if (outputTitle_ != nullptr) {
-    outputTitle_->setText(QString::fromStdString(akseq::loc::tr("songlist.output.title")));
-  }
-  if (outputPrompt_ != nullptr) {
-    outputPrompt_->setText(QString::fromStdString(akseq::loc::tr("songlist.output.prompt")));
-  }
-  if (outputDriverCombo_ != nullptr) {
-    const int savedIdx = outputDriverCombo_->currentIndex();
-    outputDriverCombo_->blockSignals(true);
-    outputDriverCombo_->clear();
-    int index = 0;
-    for (const std::string_view driverId : {"ff7", "ff8"}) {
-      const auto* d = akseq::config::driverById(driverId);
-      if (d == nullptr) continue;
-      const QString label = QString::fromStdString(akseq::loc::tr(d->title));
-      const QString status =
-          QString::fromStdString(akseq::loc::tr(akseq::config::driverStatusKey(d->status)));
-      outputDriverCombo_->addItem(QStringLiteral("%1   %2").arg(label, status));
-      outputDriverCombo_->setItemData(index, QString::fromLatin1(d->id.data(), static_cast<int>(d->id.size())),
-                                      Qt::UserRole);
-      ++index;
-    }
-    outputDriverCombo_->setCurrentIndex(savedIdx >= 0 ? savedIdx : 0);
-    outputDriverCombo_->blockSignals(false);
-    if (driverNote_ != nullptr) {
-      const QString id = outputDriverCombo_->currentData().toString();
-      const auto* d = akseq::config::driverById(id.toStdString());
-      if (d != nullptr) {
-        const int channels = d->budget.channels;
-        const std::string version(akseq::config::akaoVersionName(d->akaoVersion));
-        driverNote_->setText(
-            d->status == akseq::config::DriverStatus::Current
-                ? QString::fromStdString(akseq::loc::tr(
-                      "newsong.driver.playable",
-                      {{"channels", std::to_string(channels)}, {"version", version}}))
-                : QString::fromStdString(akseq::loc::tr(
-                      "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
-      }
-    }
   }
 }
 
@@ -700,72 +644,6 @@ void SongListPane::parseSelectedFile() {
   infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver.title)));
   infoRow(Field::Akao).value->setText(
       QString::fromStdString(std::string(akseq::config::akaoVersionName(driver.akaoVersion))));
-}
-
-void SongListPane::buildOutputDriverSection(QVBoxLayout* column) {
-  outputTitle_ = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.output.title")), this);
-  outputTitle_->setObjectName(QStringLiteral("songListHeroTitle"));
-  column->addWidget(outputTitle_);
-
-  outputPrompt_ = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.output.prompt")), this);
-  outputPrompt_->setObjectName(QStringLiteral("songListHeroSub"));
-  outputPrompt_->setWordWrap(true);
-  column->addWidget(outputPrompt_);
-
-  auto* form = new QFormLayout();
-  form->setContentsMargins(0, 4, 0, 0);
-  form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-
-  outputDriverCombo_ = new QComboBox(this);
-  outputDriverCombo_->setObjectName(QStringLiteral("songListOutputDriverCombo"));
-
-  int index = 0;
-  for (const std::string_view driverId : {"ff7", "ff8"}) {
-    const auto* d = akseq::config::driverById(driverId);
-    if (d == nullptr) continue;
-    const QString label = QString::fromStdString(akseq::loc::tr(d->title));
-    const QString status =
-        QString::fromStdString(akseq::loc::tr(akseq::config::driverStatusKey(d->status)));
-    outputDriverCombo_->addItem(QStringLiteral("%1   %2").arg(label, status));
-    outputDriverCombo_->setItemData(index, QString::fromLatin1(d->id.data(), static_cast<int>(d->id.size())),
-                                    Qt::UserRole);
-    ++index;
-  }
-  outputDriverCombo_->setCurrentIndex(0);
-  form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), outputDriverCombo_);
-  column->addLayout(form);
-
-  driverNote_ = new QLabel(this);
-  driverNote_->setObjectName(QStringLiteral("songListCaption"));
-  driverNote_->setWordWrap(true);
-  column->addWidget(driverNote_);
-
-  const auto updateDriverNote = [this]() {
-    const QString id = outputDriverCombo_->currentData().toString();
-    const auto* d = akseq::config::driverById(id.toStdString());
-    if (d == nullptr) {
-      driverNote_->setText(QString());
-      return;
-    }
-    const int channels = d->budget.channels;
-    const std::string version(akseq::config::akaoVersionName(d->akaoVersion));
-    driverNote_->setText(
-        d->status == akseq::config::DriverStatus::Current
-            ? QString::fromStdString(akseq::loc::tr(
-                  "newsong.driver.playable",
-                  {{"channels", std::to_string(channels)}, {"version", version}}))
-            : QString::fromStdString(akseq::loc::tr(
-                  "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
-  };
-
-  connect(outputDriverCombo_, &QComboBox::currentIndexChanged, this, updateDriverNote);
-  updateDriverNote();
-}
-
-std::string SongListPane::selectedOutputDriverId() const {
-  if (outputDriverCombo_ == nullptr) return "ff7";
-  const QString id = outputDriverCombo_->currentData().toString();
-  return id.isEmpty() ? "ff7" : id.toStdString();
 }
 
 void SongListPane::clearInfo() {
