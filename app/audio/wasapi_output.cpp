@@ -770,7 +770,19 @@ void WasapiOutput::deviceThreadMain() noexcept {
     const RenderFn renderFn = render_.load(std::memory_order_acquire);
     void* renderUser = user_.load(std::memory_order_acquire);
     if (renderFn != nullptr) {
-      const std::size_t produced = ring_->push(framesAvailable, renderFn, renderUser);
+      // AUDIT UI-15: renderFaulted_ had no store of true anywhere, so the "device invalidated" branch and
+      // its status words were dead. A render callback that THROWS is the failure this flag is for: catch it
+      // here, count it, and let the branch below stop the stream instead of retrying a faulting producer for
+      // ever while it is merely counted as a slowdown.
+      std::size_t produced = 0;
+      try {
+        produced = ring_->push(framesAvailable, renderFn, renderUser);
+      } catch (...) {
+        renderFaulted_.store(true, std::memory_order_relaxed);
+        callbackErrors_.fetch_add(1, std::memory_order_relaxed);
+        setMessage("the render callback threw; playback was stopped to avoid retrying it");
+        break;
+      }
       renderedFrames_.fetch_add(produced, std::memory_order_relaxed);
       if (produced < framesAvailable && renderFaulted_.load(std::memory_order_relaxed)) {
         setMessage("the audio device was lost (AUDCLNT_E_DEVICE_INVALIDATED); restart playback to "

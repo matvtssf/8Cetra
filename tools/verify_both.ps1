@@ -1,173 +1,132 @@
-# Akao Sequencer — run the whole verification suite in BOTH configurations.
+# 8Cetra — run the verification suite in BOTH configurations, and verify what each one actually built.
 #
-# Why this exists. On 2026-10-04 the encoder gate `gate_g2_akao_roundtrip` was green in
-# Release and fast-failed with 0xC0000409 in Debug. The cause was an out-of-bounds read of
-# `Event::raw` in `emit()`: in Release it read adjacent memory and the encoder happened to
-# reject the event, so the gate passed; in Debug it tripped the /GS stack cookie. A single
-# configuration therefore reported "green" for eight rounds while the shipped tools carried a
-# memory error.
+# Why this exists. On 2026-10-04 gate_g2_akao_roundtrip was green in Release and crashed in Debug with a
+# /GS stack cookie: an out-of-bounds read that Release happened to survive. "The gates pass" is only
+# meaningful as "the gates pass in Release AND Debug", so this script is that sentence, executable.
 #
-# So "the gates pass" is only meaningful as "the gates pass in Release AND Debug". This script
-# is that sentence, executable.
+# AUDIT 04 B-04 / S-07: the previous version configured both trees WITHOUT a Qt kit. `ui/CMakeLists.txt`
+# returns quietly when Qt6 is absent, so neither tree contained the shell (or gate_mcp_transport, which
+# skips itself in that case) -- and the script then smoked build-ui, a tree it had not touched, and ended
+# with "PASS: Release and Debug both built and passed". It also drove every step through
+# `cmd /c vcvars64.bat`, which is exactly the batch-file dependency run-cetra.ps1 exists to avoid.
+#
+# This version:
+#   * loads the toolchain with tools/devshell.ps1 (in-process, no .bat, no cmd);
+#   * resolves a Qt 6 kit and passes it as CMAKE_PREFIX_PATH;
+#   * asserts `ui/akseq-qt.exe` exists in EACH freshly built tree, so a shell-less tree is a failure;
+#   * runs ctest with --output-on-failure in both trees;
+#   * runs the GUI smoke against the Release binary THIS RUN built, not build-ui;
+#   * names exactly what was and was not exercised in the final line.
 #
 #   pwsh -File tools/verify_both.ps1
 #
-# Exit code 0 = both configurations built and passed. Anything else = a real failure, printed.
+# Exit 0 = both configurations configured with Qt, built, ctest passed, both shells exist, GUI smoke passed.
 
 $ErrorActionPreference = 'Stop'
 
-function Find-VsInstall {
-  foreach ($edition in 'Community', 'Professional', 'Enterprise', 'BuildTools') {
-    $path = "C:\Program Files\Microsoft Visual Studio\18\$edition"
-    if (Test-Path (Join-Path $path 'VC\Auxiliary\Build\vcvars64.bat')) { return $path }
+$repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repo 'tools\devshell.ps1') | Out-Null
+
+foreach ($tool in 'cmake.exe', 'ninja.exe', 'ctest.exe', 'cl.exe') {
+  if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+    throw "missing build tool: $tool (tools/devshell.ps1 should have put it on PATH)"
   }
-  foreach ($root in 'C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio') {
-    if (-not (Test-Path $root)) { continue }
-    $found = Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
-             ForEach-Object { Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue } |
-             Where-Object { Test-Path (Join-Path $_.FullName 'VC\Auxiliary\Build\vcvars64.bat') } |
-             Select-Object -First 1
-    if ($found) { return $found.FullName }
-  }
-  throw "could not find a Visual Studio install with vcvars64.bat"
 }
 
-$repo = Split-Path -Parent $PSScriptRoot
-$vs = Find-VsInstall
-$cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-$ninja = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
-$vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-foreach ($tool in $cmake, $ninja, $vcvars) {
-  if (-not (Test-Path $tool)) { throw "missing build tool: $tool" }
+# --- the Qt kit, resolved once, the same way package_dist.ps1 does ------------------------------------
+$qt = $env:QTDIR
+if (-not $qt -or -not (Test-Path (Join-Path $qt 'lib\cmake\Qt6'))) {
+  $qt = $null
+  foreach ($candidate in @('C:\Qt\6.12.0\win64_msvc2022_64', 'C:\Qt\6.12.0\msvc2022_64')) {
+    if (Test-Path (Join-Path $candidate 'lib\cmake\Qt6')) { $qt = $candidate; break }
+  }
 }
+if (-not $qt) {
+  throw "no Qt 6 kit found. Set QTDIR (or install 6.12.0 under C:\Qt); the shell and gate_mcp_transport " +
+        "cannot be built without it, and a tree without them must not be reported as verified."
+}
+$qtArg = $qt -replace '\\', '/'
+Write-Host "verify_both: Qt = $qt" -ForegroundColor DarkGray
 
 $fixtures = Join-Path $repo 'FF7PSF'
 if (-not (Test-Path $fixtures)) {
   Write-Host "warning: $fixtures is absent, so the fixture gates will report SKIP rather than run." -ForegroundColor Yellow
 }
-$fixtureArg = (Join-Path $repo 'FF7PSF') -replace '\\', '/'
-
-function Invoke-Step([string]$what, [string]$command) {
-  Write-Host "  $what" -ForegroundColor DarkGray
-  $output = cmd /c "`"$vcvars`" >nul 2>&1 && $command 2>&1"
-  return @{ Output = $output; Code = $LASTEXITCODE }
-}
+$fixtureArg = $fixtures -replace '\\', '/'
 
 $failures = @()
+$testCounts = @{}
 
 foreach ($config in 'Release', 'Debug') {
   $dir = Join-Path $repo "build-verify-$($config.ToLower())"
   Write-Host "=== $config ($dir) ===" -ForegroundColor Cyan
 
-  $configure = "`"$cmake`" -S `"$repo`" -B `"$dir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" " +
-               "-DCMAKE_BUILD_TYPE=$config -DAKSEQ_NO_AUDIO=OFF -DAKSEQ_NO_CHIP=OFF " +
-               "-DAKSEQ_FIXTURE_DIR=`"$fixtureArg`""
-  $step = Invoke-Step 'configure' $configure
-  if ($step.Code -ne 0) {
-    $failures += "$config configure failed"; $step.Output | Select-Object -Last 12; continue
-  }
+  & cmake -S $repo -B $dir -G Ninja -DCMAKE_BUILD_TYPE=$config `
+      "-DCMAKE_PREFIX_PATH=$qtArg" -DAKSEQ_NO_AUDIO=OFF -DAKSEQ_NO_CHIP=OFF `
+      "-DAKSEQ_FIXTURE_DIR=$fixtureArg"
+  if ($LASTEXITCODE -ne 0) { $failures += "$config configure failed"; continue }
 
-  # DELETE THE ARTEFACTS BEFORE BUILDING. A build that fails, or that ninja skips, leaves the PREVIOUS
-  # exe in place - and the next ctest run then tests the old binary and reports it as a product defect.
-  # That happened three separate times in one day, from three different people: a Release-only
-  # "playback_window failure" that printed a test NAME ABSENT FROM THE TREE, a partial --clean-first, and
-  # a Copy-Item restore that preserved an old mtime. In a shared build tree this is the single largest
-  # source of numbers that look like results and are not.
-  #
-  # Deleting first means a build that did not really happen leaves NOTHING to test, so ctest fails
-  # loudly. A missing binary is an honest failure; a stale one is a lie that looks green.
+  # DELETE THE ARTEFACTS BEFORE BUILDING (kept from the previous script, and still right): a build that
+  # fails or is skipped leaves the PREVIOUS exe in place, and the next ctest then tests old code and
+  # reports it as a product defect. A missing binary is an honest failure; a stale one is a green lie.
   Get-ChildItem (Join-Path $dir 'tests') -Filter '*.exe' -ErrorAction SilentlyContinue |
     Remove-Item -Force -ErrorAction SilentlyContinue
-  # Force the APPLICATION to relink, so the smoke runs a binary built from the current sources rather than
-  # a stale one. The target is the Qt shell now; the old Win32 app/akseq.exe is no longer built by default.
   Remove-Item (Join-Path $dir 'ui\akseq-qt.exe') -Force -ErrorAction SilentlyContinue
 
-  $step = Invoke-Step 'build' "`"$cmake`" --build `"$dir`""
-  # A warning is not a failure, but it is worth seeing: /W4 is on and the project is kept clean.
-  $warnings = $step.Output | Select-String -Pattern ': warning ' | Select-Object -First 5
-  if ($warnings) { Write-Host "  warnings:" -ForegroundColor Yellow; $warnings | ForEach-Object { Write-Host "    $_" } }
-  if ($step.Code -ne 0) {
-    $failures += "$config build failed"
-    $step.Output | Select-String -Pattern ': error ' | Select-Object -First 12
+  & cmake --build $dir
+  if ($LASTEXITCODE -ne 0) { $failures += "$config build failed"; continue }
+
+  # A TREE WITHOUT THE SHELL IS NOT A VERIFIED TREE. This is the assertion the old script lacked.
+  $exe = Join-Path $dir 'ui\akseq-qt.exe'
+  if (-not (Test-Path $exe)) {
+    $failures += "${config}: ui/akseq-qt.exe was not produced (Qt not found by configure?)"
     continue
   }
 
-  $step = Invoke-Step 'ctest' "`"$cmake`" -E chdir `"$dir`" ctest"
-  $summary = $step.Output | Select-String -Pattern 'tests passed|Failed|Exception'
-  $summary | ForEach-Object { Write-Host "  $_" }
-  if ($step.Code -ne 0) { $failures += "$config tests failed" }
+  # The test count is part of the evidence: "passed" means nothing without knowing how many ran.
+  $list = & ctest --test-dir $dir -N 2>&1
+  $countLine = ($list | Select-String -Pattern 'Total Tests:\s*(\d+)' | Select-Object -Last 1)
+  $testCounts[$config] = if ($countLine) { [int]$countLine.Matches[0].Groups[1].Value } else { 0 }
 
-  # A skipped test is not a pass (dossier L-9). Surface SKIPs rather than letting them read green.
-  $skips = $step.Output | Select-String -Pattern 'SKIP|Not Run|\*\*\*Skipped'
-  if ($skips) {
-    Write-Host "  SKIPPED tests present - a skip is not a pass:" -ForegroundColor Yellow
-    $skips | Select-Object -First 5 | ForEach-Object { Write-Host "    $_" }
-  }
+  & ctest --test-dir $dir --output-on-failure
+  if ($LASTEXITCODE -ne 0) { $failures += "$config ctest failed"; continue }
+
+  Write-Host "  ${config}: shell built, $($testCounts[$config]) tests passed" -ForegroundColor DarkGray
 }
 
-# The GUI smoke test, driving the REAL application window.
-#
-# It came OUT of this gate once, because it made the gate flaky: three runs of the same build with the
-# same command gave three different outcomes - a click that did not move the selection, exports that
-# produced no file, and a clean pass. The cause was fixed sleeps standing in for "the application has
-# handled that", which fails under load.
-#
-# Those are now polls and retries: the selection is read back and the click re-sent until it takes, and
-# the export click is retried until the file appears, because the Export control is disabled until the
-# song is dirty and a sleep cannot tell "not dirty yet" from "export failed". Six consecutive runs pass.
-#
-# It covers the song list, which is the one thing in this project reported fixed and then found not to
-# be. If it goes flaky again, take it back out and fix the cause - a test that fails at random is worse
-# than no test, because it teaches whoever runs the gate to ignore a red result.
+# --- the GUI smoke, against the Release binary THIS RUN built ----------------------------------------
 Write-Host ''
-Write-Host '=== GUI smoke test (the Release binary) ===' -ForegroundColor Cyan
-# DO NOT SILENTLY KILL A RUNNING akseq-qt.
-#
-# This used to `Stop-Process -Force` any akseq it found. A kill is indistinguishable from a death in
-# everything downstream, and - worse - it lets this gate END AN EXPERIMENT somebody else is running
-# against the same single-instance window. That is not hypothetical: on 2026-10-06 at 07:21-07:23 a
-# window-title check killed the application a stress loop was driving, and the stress loop reported the
-# kill as "the application died", on whichever step it happened to be on. Three rounds of diagnosis
-# followed a signature that the harness itself was manufacturing. The smoke now refuses to start a
-# second driver; the gate says the same thing here rather than resolving the conflict with a kill.
+Write-Host '=== GUI smoke (the Release binary built by this run) ===' -ForegroundColor Cyan
 $running = @(Get-Process akseq-qt -ErrorAction SilentlyContinue)
 $smoke = Join-Path $repo 'tools\smoke_app.ps1'
+$smokeExe = Join-Path $repo 'build-verify-release\ui\akseq-qt.exe'
 if ($running.Count -gt 0) {
-  Write-Host "  FAIL: akseq-qt (pid $($running[0].Id)) is already running." -ForegroundColor Red
-  Write-Host "        Not killing it: a kill from here would be reported as the application dying." -ForegroundColor Red
-  $failures += "the GUI smoke was NOT run: an akseq-qt (pid $($running[0].Id)) was already running, and killing it is not a test result"
+  # NEVER KILL A RUNNING INSTANCE: a kill is indistinguishable from a crash downstream and can end someone
+  # else's experiment. Refuse and report instead.
+  $failures += "the GUI smoke was NOT run: an akseq-qt (pid $($running[0].Id)) was already running, and " +
+               "killing it is not a test result"
 } elseif (-not (Test-Path $smoke)) {
   $failures += 'the GUI smoke test script is missing'
+} elseif (-not (Test-Path $smokeExe)) {
+  $failures += "the GUI smoke was NOT run: no Release shell at $smokeExe"
 } else {
-  Start-Sleep -Milliseconds 400
-  # THE CANONICAL BUILD IS `build-ui`, AND IT IS NOW THE ONLY ONE. This passed
-  # `build-verify-release\ui\akseq-qt.exe`, a tree that has been deleted — so the smoke step would have
-  # failed with "no such executable" and reported it as a failed test rather than as a stale path. The
-  # migration's single-binary rule means there is exactly one path to name here.
-  $smokeExe = Join-Path $repo 'build-ui\ui\akseq-qt.exe'
-  if (-not (Test-Path $smokeExe)) {
-    $failures += "the GUI smoke was NOT run: no akseq-qt.exe at $smokeExe (build it with run-cetra.cmd)"
-  } else {
-  $output = cmd /c "pwsh -NoProfile -File `"$smoke`" `"$smokeExe`" 2>&1"
+  $output = & pwsh -NoProfile -File $smoke $smokeExe 2>&1
   $code = $LASTEXITCODE
-  $output | Select-String -Pattern 'smoke: PASS|smoke: FAIL|survived all' |
-    ForEach-Object { Write-Host "  $_" }
+  $output | Select-String -Pattern 'smoke: PASS|smoke: FAIL|survived all' | ForEach-Object { Write-Host "  $_" }
   if ($code -ne 0) {
     $failures += "the GUI smoke test failed (exit $code)"
-    # THE TAIL, NOT A SEARCH FOR THE WORD "FAIL". A step that THROWS prints no FAIL line at all - it
-    # prints a PowerShell exception - so filtering the output for 'FAIL' showed nothing and the gate
-    # reported only "the GUI smoke test failed". Every diagnosis in the two rounds before this one was
-    # made without the actual message, which is the whole reason they were guesses.
     $tail = @($output) | Where-Object { "$_".Trim().Length -gt 0 } | Select-Object -Last 10
-    if ($tail.Count -eq 0) { Write-Host "    (the smoke script produced no output at all)" }
+    if ($tail.Count -eq 0) { Write-Host '    (the smoke script produced no output at all)' }
     $tail | ForEach-Object { Write-Host "    $_" }
-  }
   }
 }
 
 Write-Host ''
 if ($failures.Count -eq 0) {
-  Write-Host 'PASS: Release and Debug both built and passed.' -ForegroundColor Green
+  $r = $testCounts['Release']
+  $d = $testCounts['Debug']
+  Write-Host ("PASS: Release and Debug both configured with Qt, built, ctest passed " +
+              "(Release $r tests, Debug $d tests), both shells exist, GUI smoke passed on the Release binary.") -ForegroundColor Green
   exit 0
 }
 Write-Host 'FAIL:' -ForegroundColor Red

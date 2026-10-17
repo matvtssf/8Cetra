@@ -288,13 +288,14 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
     // bytes is specific enough that a coincidence is not a live risk, which is why no offset and no
     // count is hard-coded here.
     const std::uint8_t* firstRecord = data + tableAt;
-    std::size_t id = best.articulations.size();
+    // (The derived articulation id this loop used to compute was never read -- CORE-19. The MATCH COUNT is
+    // what admits the section; the primary record index adds nothing the reader does not already get from
+    // startingArtId below, so the dead variable is gone rather than documented.)
     std::size_t matches = 0;
     for (std::size_t i = 0; i < best.articulations.size(); ++i) {
       const std::uint8_t* primaryRecord = data + bestTableAt + i * kArtSize;
       if (std::memcmp(primaryRecord, firstRecord, kArtSize) != 0) continue;
       ++matches;
-      id = i;
       if (matches > 1) break;
     }
     if (matches != 1) continue;

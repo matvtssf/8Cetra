@@ -230,6 +230,13 @@ if ($prov) {
 if (-not $gitSha) { $gitShort = 'unknown'; $gitDirty = $false }
 
 # --- 3. stage the package ------------------------------------------------------------------------
+# AUDIT S-06: build and verify in a STAGING folder, and only replace the previous package once every
+# check has passed. The old code deleted dist/8Cetra before windeployqt even ran, so any later failure
+# (missing DLL, selftest, --ui-strings, zip entry count) left the user with a half-written folder and no
+# known-good package. `$pkg` points at the staging folder for sections 3-8 and is promoted just before the
+# zip/summary, so every existing check runs against the new package without being rewritten.
+$finalPkg = $pkg
+$pkg = "$finalPkg.staging"
 Step "Staging $pkg"
 if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
 New-Item -ItemType Directory -Path $pkg -Force | Out-Null
@@ -606,6 +613,14 @@ foreach ($loc in 'en', 'ja') {
     Write-Host "      $(Verdict $r.Out 'ui strings:')"
     if ($r.Exit -ne 0 -or $r.Out -match ' ui strings: .*FAIL') { Write-Host $r.Out; Fail "--ui-strings failed in locale $loc inside the package" }
 }
+
+# --- 8b. promote the verified staging folder over the previous package ----------------------------
+# Reached only after every check above passed; a failure exits earlier and leaves the previous package
+# exactly as it was, with the staging folder beside it for inspection.
+Step 'Promoting the verified package'
+if (Test-Path -LiteralPath $finalPkg) { Remove-Item -LiteralPath $finalPkg -Recurse -Force }
+Move-Item -LiteralPath $pkg -Destination $finalPkg
+$pkg = $finalPkg
 
 # --- 9. summary + zip ----------------------------------------------------------------------------
 Step 'Package summary'
