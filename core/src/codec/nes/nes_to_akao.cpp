@@ -705,6 +705,24 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         lastExpression = volume;
         const std::int32_t since = lastExpressionTick > 0 || lastExpressionTickSet ? at - lastExpressionTick : 0;
         const int fadeTicks = std::clamp<std::int32_t>(since, 1, 255);
+        // A LEVEL THAT CHANGES IN THE NOTE'S FIRST TWO TICKS IS A FADE STARTING ON THE NOTE'S OWN TICK.
+        //
+        // AKAO's delta stream cannot place a control 1 or 2 ticks after a note's start: the note byte's
+        // own length must be a delta-table entry and the smallest is 3, so the encoder has to push such
+        // a control to tick+3 (the one move the format forces, `regridTrackToWritableTicks`). For a
+        // PERCUSSIVE FF3 envelope - level 14 on the note, 2 on the next frame - that push holds the
+        // attack level for 25 ms and then snaps, and `tests/nes_volume.cpp --sweep` measured it as the
+        // corpus's worst remaining defect: FF3 song 18, peak 102 of 127 units in exactly that window.
+        //
+        // THE FADE IS THE SAME RAMP, PLACED WHERE IT CAN BE WRITTEN. `0xA9 len target` at tick T ramps
+        // from the level in force at T to `target` over `len` ticks, so starting it ON the note's tick
+        // with the length of the shift reaches the intended level at the intended tick - without an
+        // event in the unrepresentable window at all. Same curve, encodable position.
+        const std::int32_t noteStart = tick;
+        const bool nearNoteStart = !needNoteAttack && at > noteStart && at - noteStart < 3 &&
+                                   lastExpressionTick == noteStart;
+        const std::int32_t fadeAt = nearNoteStart ? noteStart : at;
+        const int fadeLength = nearNoteStart ? static_cast<int>(at - noteStart) : fadeTicks;
         if (!lastExpressionTickSet || needNoteAttack) {
           track.events.push_back(
               controlEvent(kOpExpression, "Expression", at, volume, 1, static_cast<std::uint8_t>(volume)));
@@ -714,11 +732,11 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           fade.offset = 0;
           fade.opcode = kOpExpressionFade;
           fade.operandBytes = 2;
-          fade.raw[0] = static_cast<std::uint8_t>(fadeTicks);
+          fade.raw[0] = static_cast<std::uint8_t>(std::clamp(fadeLength, 1, 255));
           fade.raw[1] = static_cast<std::uint8_t>(volume);
           fade.category = akseq::codec::akao::Category::Control;
           fade.mnemonic = "ExpressionFade";
-          fade.tick = at;
+          fade.tick = fadeAt;
           fade.operand = volume;
           track.events.push_back(fade);
         }

@@ -1381,26 +1381,45 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
         const double stepTicks = ff3EnvelopeStepTicks(streamTempo);
         const bool traceEnvelope = akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG");
         int traced = 0;
-        for (const Ff3EnvelopeStep& step : ff3EnvelopeSteps(curve, tick, stepTicks, 0)) {
-          // THE DRIVER STOPS ADVANCING WHEN THE NOTE ENDS, so a step past the note is not played: without
-          // this the full attack+decay runs played under every note and one song grew from 1804 events to
-          // 59244. The level is a 4-BIT field, and the runs carry values above it (0x1F appears), which is
-          // what saturated the scaled volume at 127.
-          if (step.tick >= tick + span) break;
+        // ONE WRITE PER MASTER TICK, SAMPLING THE ENVELOPE AT THAT TICK.
+        //
+        // The driver calls its envelope routine once per VIDEO FRAME (60 Hz) and a master tick is
+        // `bpm/150` frames, so the two rates only coincide at 150 BPM. BELOW 75 BPM a tick is SHORTER
+        // than a frame and the envelope advances more than one step per tick: the steps land 1 tick
+        // apart, sometimes twice on one tick. The AKAO delta stream cannot place a write 1 or 2 ticks
+        // after a note's start (a note byte must hold a delta-table entry of at least 3), so the encoder
+        // has to move them, and two that land on one tick collapse to the last.
+        //
+        // Emitting every STEP was therefore asking for a grid the target does not have. What a driver can
+        // actually hold is ONE level per tick, so the honest sample is the level at the START of each
+        // tick - which is exactly what the FF1 landing now does, for exactly this reason. Measured on
+        // FF3 `Lute of Noah` (song 4), the song the user reported: peak level error 93 of 127 on track 2
+        // and RMS 6.85 before this change; see tests/nes_volume.cpp.
+        const std::vector<Ff3EnvelopeStep> steps = ff3EnvelopeSteps(curve, tick, stepTicks, 0);
+        std::size_t nextStep = 0;
+        int heldLevel = static_cast<int>(steps.empty() ? 0 : (steps.front().level & 0x0F));
+        std::int32_t lastTickWritten = -1;
+        for (std::int32_t offset = 0; offset < span; ++offset) {
+          const std::int32_t at = tick + offset;
+          while (nextStep < steps.size() && steps[nextStep].tick <= at) {
+            heldLevel = static_cast<int>(steps[nextStep].level & 0x0F);
+            ++nextStep;
+          }
           // THE LEVEL HAS TO REACH 127 AT FULL SCALE: `level/channelVolume` are both 0..15, and the old
           // `(level * channelVolume * 8) / 15` topped out at `channelVolume * 8` = 120 of 127 even at
           // volume 15 - a permanent 0.5 dB shortfall on every FF3 note, which is part of the user's
           // "the volumes still aren't 100%". `127 / (15 * 15)` keeps the same ratio and lands on 127.
-          const int scaled = ((static_cast<int>(step.level) & 0x0F) * source.channelVolume * 127) /
-                             (15 * 15);
+          const int scaled = (heldLevel * source.channelVolume * 127) / (15 * 15);
           if (traceEnvelope && traced < 12) {
             std::printf("env-trace ch=%d env=%d note tick=%d span=%d chanVol=%d step=%d level=%d scaled=%d\n",
                         static_cast<int>(source.channel), volumeEnvelope, tick, span,
-                        source.channelVolume, traced, step.level, scaled);
+                        source.channelVolume, traced, heldLevel, scaled);
             ++traced;
           }
+          if (at == lastTickWritten) continue;  // the loop can only produce one sample per tick
+          lastTickWritten = at;
           Event volume = landedEvent(Category::Control, "Volume", 0,
-                                     static_cast<std::uint8_t>(std::clamp(scaled, 0, 127)), step.tick, 0);
+                                     static_cast<std::uint8_t>(std::clamp(scaled, 0, 127)), at, 0);
           volume.operand = std::clamp(scaled, 0, 127);
           track.events.push_back(volume);
         }

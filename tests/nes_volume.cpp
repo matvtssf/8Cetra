@@ -310,9 +310,131 @@ void measureSong(const char* romPath, int song, const char* what) {
   check(compared > 0, std::string(what) + ": at least one track was measured");
 }
 
+// ============================================================================
+// THE CORPUS SWEEP (`--sweep`): every song of all three games, worst error per song.
+//
+// The four checks above are the gate; this is the coverage measurement that says whether the fix
+// generalised or only fixed the songs a test happens to name. It is an argument rather than part of the
+// gate because 24+31+65 songs is a second of work, not a millisecond, and because a corpus whose worst
+// member is known is more useful read than asserted.
+// ============================================================================
+struct SongScore {
+  std::string game;
+  int song = 0;
+  double worst = 0.0;
+  double rms = 0.0;
+  int track = 0;
+  int ticks = 0;
+};
+
+SongScore sweepSong(const char* romPath, const char* gameName, int song) {
+  SongScore score;
+  score.game = gameName;
+  score.song = song;
+  std::vector<std::uint8_t> rom;
+  if (!readFile(romPath, rom)) return score;
+  const auto decoded = akseq::codec::nes::decodeNesRomSong(rom, song);
+  if (!decoded.ok) {
+    if (akseq::base::debugEnvSet("AKSEQ_NES_VOL_DEBUG")) {
+      std::printf("    %s song %d: IMPORT FAILED (%s)\n", gameName, song, decoded.error.c_str());
+    }
+    return score;
+  }
+  Sequence model = decoded.sequence;
+  std::vector<std::vector<int>> modelLevels;
+  for (const Track& track : model.tracks) modelLevels.push_back(trajectoryOf(track, track.endTick));
+  akao::layoutImageLessSequence(model);
+  akao::EncodeReport report;
+  const auto bytes = akao::encode(model, &report);
+  if (!bytes.ok()) {
+    if (akseq::base::debugEnvSet("AKSEQ_NES_VOL_DEBUG")) {
+      std::printf("    %s song %d: EXPORT ENCODE FAILED (%s)\n", gameName, song,
+                  bytes.error.detail.c_str());
+    }
+    return score;
+  }
+  const auto exported = akao::decode(bytes.value, 0x800110C0);
+  if (!exported.ok()) {
+    if (akseq::base::debugEnvSet("AKSEQ_NES_VOL_DEBUG")) {
+      std::printf("    %s song %d: EXPORT DECODE FAILED (%s)\n", gameName, song,
+                  exported.error.detail.c_str());
+    }
+    return score;
+  }
+  for (std::size_t t = 0; t < model.tracks.size() && t < exported.value.tracks.size(); ++t) {
+    const std::int32_t ticks = model.tracks[t].endTick;
+    if (ticks <= 0) continue;
+    // `ticks` IS SET FOR EVERY TRACK MEASURED, whatever its error: an earlier version set it only when a
+    // track beat the running worst, so a song whose volume curve matched EXACTLY (error 0) fell out of
+    // the corpus count - the figure went DOWN as the import got better, which is the measurement lying.
+    if (score.ticks == 0) score.ticks = static_cast<int>(ticks);
+    const TrackScore track = compare(modelLevels[t], trajectoryOf(exported.value.tracks[t], ticks), 1e9);
+    if (track.worst >= score.worst) {
+      score.worst = track.worst;
+      score.rms = track.rms;
+      score.track = static_cast<int>(t);
+      score.ticks = static_cast<int>(ticks);
+    }
+  }
+  return score;
+}
+
+int runSweep(const char* ff1, const char* ff2, const char* ff3) {
+  std::vector<SongScore> all;
+  const auto add = [&](const char* path, const char* name, int from, int to, int* present) {
+    std::vector<std::uint8_t> probe;
+    if (!readFile(path, probe)) {
+      std::printf("  (%s: image not present, skipped)\n", path);
+      return;
+    }
+    ++*present;
+    for (int song = from; song < to; ++song) all.push_back(sweepSong(path, name, song));
+  };
+  int present = 0;
+  add(ff1, "FF1", 0, 24, &present);
+  add(ff2, "FF2", 0, 31, &present);
+  add(ff3, "FF3", 0, 65, &present);
+  if (present == 0) {
+    std::printf("  no image present: nothing to sweep\n");
+    return 3;
+  }
+  std::sort(all.begin(), all.end(),
+            [](const SongScore& a, const SongScore& b) { return a.worst > b.worst; });
+  double sumWorst = 0.0;
+  double sumRms = 0.0;
+  std::size_t counted = 0;
+  for (const SongScore& score : all) {
+    if (score.ticks <= 0) continue;
+    sumWorst += score.worst;
+    sumRms += score.rms;
+    ++counted;
+  }
+  std::printf("  corpus: %zu songs measured, mean peak %.2f, mean rms %.2f (of 127 units)\n", counted,
+              counted ? sumWorst / static_cast<double>(counted) : 0.0,
+              counted ? sumRms / static_cast<double>(counted) : 0.0);
+  std::printf("  worst %zu songs:\n", std::min<std::size_t>(all.size(), 12));
+  for (std::size_t i = 0; i < all.size() && i < 12; ++i) {
+    const SongScore& score = all[i];
+    if (score.ticks <= 0) continue;
+    std::printf("    %s song %2d  track %d  peak %5.1f  rms %5.2f  (%d ticks)\n", score.game.c_str(),
+                score.song, score.track + 1, score.worst, score.rms, score.ticks);
+  }
+  // THE WORST SONG, MEASURED IN FULL, so the sweep and the diagnostic agree about what went wrong.
+  if (akseq::base::debugEnvSet("AKSEQ_NES_VOL_DEBUG")) {
+    for (const SongScore& score : all) {
+      if (score.ticks <= 0) continue;
+      const char* path = score.game == "FF1" ? ff1 : score.game == "FF2" ? ff2 : ff3;
+      std::printf("  worst song in detail:\n");
+      measureSong(path, score.song, (score.game + " worst").c_str());
+      break;
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   std::printf("nes_volume: the volume macro through the export and back\n");
   // The three images are fixtures (D9). If none is present, this test must SKIP rather than pass: a
   // green result with no ROM in sight would be evidence of nothing at all.
@@ -327,6 +449,10 @@ int main() {
     return 3;
   }
 
+  if (argc > 1 && std::string(argv[1]) == "--sweep") {
+    return runSweep(ff1.c_str(), ff2.c_str(), ff3.c_str());
+  }
+
   // FF1 Ship: the song the user named, and the one whose channel 2 was reported broken.
   measureSong(ff1.c_str(), 4, "FF1 Ship");
   // FF1 Prelude: the slowest, most sustained square writing in the game - a held macro rather than a
@@ -336,6 +462,9 @@ int main() {
   measureSong(ff2.c_str(), 4, "FF2 Main Theme");
   // FF3 Battle 1: the noise and kick channels, and the driver's 41-volume envelope bank.
   measureSong(ff3.c_str(), 41, "FF3 Battle 1");
+  // FF3 Lute of Noah: reported by the user as "especially bad". The slowest FF3 piece with the most
+  // sustained square writing, which is where a stretched or truncated macro is most audible.
+  measureSong(ff3.c_str(), 4, "FF3 Lute of Noah");
 
   std::printf("nes_volume: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

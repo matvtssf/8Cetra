@@ -317,6 +317,40 @@ void volumeEnvelopeTests() {
   std::printf("    envelope 3: attack %zu steps, decay %zu, release %zu (entry $%04X)\n",
               fourth.attack.size(), fourth.decay.size(), fourth.release.size(), fourth.entry);
   check(!fourth.attack.empty(), "and later envelopes carry runs too");
+
+  // ============================================================================================
+  // THE ATTACK IS AT POINTER [0], AND THIS IS THE CHECK THAT WOULD HAVE CAUGHT IT NOT BEING
+  // ============================================================================================
+  //
+  // docs/38 §4: the record is "three word addresses: attack/sustain/release". The decoder used to read
+  // the attack run from `entry + 6` - the bytes after the struct - which is the attack only for the
+  // envelopes whose table happens to be packed there (envelope 0's is, which is why one envelope looked
+  // right). Every envelope that SHARES a table with another one decoded the DECAY table as its attack,
+  // and because the table is `0LLLLLLL vv` pairs it produced bytes above $0F in a field the format says
+  // is a plain `$0-$F` list. Envelope 6, which is what FF3 `Lute of Noah`'s square 2 plays, decoded as
+  // `5 0 2 0 B0 9B BB 9B C7 9B F 6 8 9 A B C D E F` - the user's "FF3's Lute of Noah is especially bad".
+  for (std::size_t index = 0; index < decoded.value.size(); ++index) {
+    for (const std::uint8_t level : decoded.value[index].attack) {
+      if (level > 0x0F) {
+        check(false, "envelope " + std::to_string(index) + " has a non-level byte in its attack run");
+        return;
+      }
+    }
+  }
+  check(true, "every envelope's attack run is a plain 0..15 level list");
+  // AND THE SHARED TABLE IS SHARED, which is what makes the bug impossible to reintroduce by accident:
+  // envelope 6's attack pointer IS envelope 5's attack pointer, and both must decode that table.
+  checkEq(decoded.value[6].attack.size(), decoded.value[5].attack.size(),
+          "envelope 6's attack is the table envelope 5 also points at");
+  check(decoded.value[6].attack == decoded.value[5].attack,
+        "and both read the same bytes, rather than the decay table after their own struct");
+  checkEq(static_cast<long long>(decoded.value[6].attack.size()), 18LL,
+          "envelope 6's attack is the ROM's eighteen-step ramp");
+  checkEq(static_cast<long long>(decoded.value[6].attack.front()), 0x0BLL,
+          "starting at B, as the ROM holds");
+  checkEq(static_cast<long long>(decoded.value[3].attack.size()), 22LL,
+          "envelope 3's attack is the twenty-two-step run it shares with envelope 2");
+  checkEq(static_cast<long long>(decoded.value[3].attack.front()), 0x0FLL, "starting at F");
   // THE EXPANSION, with the timing passed in rather than guessed: attack, then decay, then a release that
   // ENDS on the release tick. The counts and the spacing are what the driver would play.
   const auto steps = akseq::codec::nes::ff3EnvelopeSteps(first, 0, 2, 100);

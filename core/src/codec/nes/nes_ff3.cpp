@@ -500,11 +500,36 @@ Result<std::vector<Ff3AsrEnvelope>> decodeFf3VolumeEnvelopes(std::span<const std
     }
     Ff3AsrEnvelope envelope;
     envelope.entry = entry;
+    // THE ATTACK IS AT THE FIRST POINTER, NOT INLINE AFTER THE STRUCT.
+    //
+    // The record is THREE WORD ADDRESSES - attack, sustain/decay, release (docs/38 §4: "41 volume
+    // envelopes (36:9A7C, struct[0x29] of three word addresses: attack/sustain/release)"). This used to
+    // read the attack run from `entry + 6`, which is only the attack for the envelopes whose attack
+    // table happens to be packed immediately after its own struct - envelope 0's is, so the defect was
+    // invisible on the one the test looked at. For every envelope that SHARES a table with another one
+    // (env 3's attack is env 2's, env 6's attack is env 5's), the bytes at `entry + 6` are the DECAY
+    // table and the attack decoded as garbage: `5 0 2 0 B0 9B BB 9B C7 9B F 6 8 9 A B C D E F` for
+    // env 6 - bytes above $0F in a field the format says is a plain `$0-$F` list.
+    //
+    // MEASURED on FF3 `Lute of Noah` (song 4), whose square 2 plays envelope 6: the garbage curve is the
+    // wild level zigzag (values jumping 0 -> 11 -> 15 -> 6 every frame) the user hears as "FF3's Lute of
+    // Noah is especially bad", and it is what `tests/nes_volume.cpp` measured as a peak level error of
+    // 93 of 127 units on that track.
+    const std::uint16_t attackAt = readLe16(entry);
     const std::uint16_t decayAt = readLe16(static_cast<std::uint16_t>(entry + 2));
     const std::uint16_t releaseAt = readLe16(static_cast<std::uint16_t>(entry + 4));
-    if (!readRun(static_cast<std::uint16_t>(entry + kEntryHeader), envelope.attack)) {
+    if (!readRun(attackAt, envelope.attack)) {
       return fail<std::vector<Ff3AsrEnvelope>>(
-          Code::TrackOutOfRange, "an FF3 volume envelope's attack run is not terminated by $FF", entry);
+          Code::TrackOutOfRange, "an FF3 volume envelope's attack run is not terminated by $FF", attackAt);
+    }
+    // EVERY ATTACK ENTRY IS A LEVEL. The check is what would have caught the read above: a byte above
+    // $0F cannot be a volume, so it means the pointer or the terminator is wrong.
+    for (const std::uint8_t level : envelope.attack) {
+      if (level > 0x0F) {
+        return fail<std::vector<Ff3AsrEnvelope>>(
+            Code::UnsupportedValue,
+            "an FF3 volume envelope's attack run holds a byte above $0F, which is not a level", attackAt);
+      }
     }
     // THE DECAY AND RELEASE ARE A FADE RATE PLUS A MODIFICATION TABLE, not level runs (docs/38 §4.2).
     // Keep the raw bytes for diagnostics, and parse the phase into the rate, the `0LLLLLLL vv` steps and
