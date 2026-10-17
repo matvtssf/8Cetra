@@ -75,8 +75,15 @@ needs no container work, only FF8-aware data parsing.
 
 **[V] SPU budget (song 102, Balamb Garden):** shared coll 0 occupies `0x3100..0xA080`; shared coll 5 occupies
 `0xB000..0x2AF40`; the song's collection occupies `0x2B000..0x6A700`; the reverb work area is in the
-`0x79000` class. Total just under the 512 KiB SPU RAM. The exact per-song totals and the 13 MB claim are being
-census-ed in docs/62.
+`0x79000` class. Total is 83.5 % of the 512 KiB SPU RAM for that song; the corpus peak is `0x6AF80`
+(215 Wounded), docs/62.
+
+**[V] Sample volume across the corpus (docs/62 census):** 86 `.psf` files are **84 distinct song payloads**
+(every `.minipsf` reproduces an existing `.psf` payload exactly, and seven pairs are duplicate content). Sum of
+per-song sample sections = 15,559,616 B (14.84 MiB); **distinct content = 13,487,360 B (12.86 MiB = 13.49 MB
+decimal)** plus 164,160 B of shared banks; nominal grand total 15.06 MiB. **The user's "about 13 megs" is
+therefore measured and confirmed for the unique sample data.** 4,096 art records collapse to 1,464 unique
+samples (fillers repeat the last real sample).
 
 ---
 
@@ -178,14 +185,19 @@ So an FF8 instrument is a **key-split multisample**: several keyboard ranges, ea
 articulation/sample, with per-range envelope overrides. This is the structural difference from FF7 (one
 articulation per program).
 
-**[D]** The drum kit (`seq+0x34` nonzero) is 128 records of 8 bytes:
+**[D]** The drum kit (`seq+0x34` nonzero) is a table of 8-byte records:
 
 ```
 artID u8 | relUnityKey u8 | attackRate u8 | sustainRate u8 | sustainMode u8 | releaseRate u8 |
 attenuation u8 | pan (bit7 = reverb enable, low 7 bits = pan)
 ```
 
-The drum path (code `0x8001B820`) uses the same articulation table and merge rules as the melodic path.
+**[D]** The driver indexes this table by *note number* directly: `0x8001B820` computes `note * 8` and reads
+`player->drum_set_ptr + note*8`, so the file-side table only needs records up to the highest note used. The
+measured files match exactly: the table is `collection_offset - drum_offset - 4` bytes, i.e.
+`highest_used_key + 1` records plus a 4-byte zero pad (docs/62, 78/86 songs). **Do not describe it as a fixed
+128-record block.** The drum path uses the same articulation table and ADSR merge rules as the melodic path,
+with the region bytes at record offsets `+2/+3/+4/+5` (attack/sustainRate/sustainMode/releaseRate).
 Drum kit presence across the corpus is being measured in docs/62.
 
 ---
@@ -223,18 +235,25 @@ Each articulation record is 16 bytes:
 the time the voice code sees an articulation, its addresses are absolute SPU RAM addresses and its ADSR values
 are still the per-sample bases.
 
-**[D] ADSR composition at voice setup** (`0x8001B4F4..0x8001B6xx` melodic, `0x8001B820+` drum):
+**[D] ADSR composition at voice setup** (melody `0x8001B42C..0x8001B68C`, drum `0x8001B820..0x8001BAxx`;
+identical logic, drum record fields at `+2/+3/+4/+5` instead of `+3/+4/+5/+6`). `flags = track+0x30`:
 
 ```
-ADSR1 = (art.ADSR1 & 0x80FF) | (region.attackRate << 8)      ; 7-bit attack rate in bits 8..14
-ADSR2 = (art.ADSR2 & 0x201F) | (region.sustainRate << 6)     ; 7-bit sustain rate in bits 6..12
-ADSR2 |= sustainMode mapping: 3 -> 0x4000, 5 -> 0x8000, 7 -> 0xC000   ; bits 14..15
-ADSR2 |= releaseRate (bits 0..4)                              ; tail of the same function
+ADSR1:  if (flags & 0x100) == 0 -> attack = region.attackRate << 8   else keep art.ADSR1 & 0x7F00
+        ADSR1 = attack | (art.ADSR1 & 0x80FF)
+
+ADSR2:  if (flags & 0x800) == 0 -> base = (art.ADSR2 & 0x201F) | (region.sustainRate << 6)
+        else                     -> base = art.ADSR2 & 0x3FDF        (clears bit 5 only)
+        sustainMode 3/5/7 -> base |= 0x4000 / 0x8000 / 0xC000       (bits 14..15)
+        if (flags & 0x1000) == 0 -> base = (base & 0xFFE0) | (region.releaseRate & 0x1F)
+        ADSR2 = base
 ```
 
 This resolves an old uncertainty: **the per-sample articulation carries the envelope, and the per-region bytes
-in the instrument are only overrides.** VGMTrans guessed the same masks (`AkaoFormat.cpp`), but here it is read
-out of the driver, including the sustain-mode mapping and the release bits.
+in the instrument are gated overrides.** VGMTrans guessed the same masks (`AkaoFormat.cpp`), but here it is read
+out of the driver, including the three override gates, the sustain-mode mapping and the release bits. The bank
+teammate's trace check validates it: an observed ADSR2 of `0x4FCC` = mode 3 (`0x4000`) + sustain rate 63
+(`0x0FC0`) + release 12 (`0x0C`).
 
 **[D] Pitch computation** `0x8001B690(art, note, volumeScale, outPitch)`:
 
@@ -261,10 +280,23 @@ region is a 16-byte zero block.
 | 64..127 | the song's own collection (startArt 64, 32 or 64 records) |
 
 The loader's RAM table is indexed by art id and later loads overwrite earlier ones. `0x8001B400` then remaps
-`0x40..0x7F` to `+0x20` when a driver flag (`0x400`) is set — the exact condition is an open question (docs/62).
+`0x40..0x7F` to `+0x20` when a driver flag (`0x400`) is set. **[V]** That flag never occurs in the FF8 set, so
+the remap is a dormant format feature for FF8 (it exists for another `VERSION_3_1` game).
 
-**[V]** This is the concrete form of the user's "strings are global" memory: the shared banks are the
-always-resident sample set; per-song collections add up to 64 samples and dominate the SPU budget.
+**[V]** Measured usage (docs/62):
+* **No song references arts 0..31.** Shared collection 0 is loaded unconditionally by the PSF boot patch but no
+  music uses it; it is almost certainly the default/SFX bank. Open question: the SFX path.
+* **Collection id 5 is the real global instrument source:** its arts 32..43 are referenced by **52 songs**,
+  always as a complete 12-id set in instrument slot 0 — a 12-zone global patch (unity keys 60/72/96 groups).
+  This is the concrete form of the user's "strings are global" memory.
+* The song's own collection supplies arts 64..127; arts 105..127 are never referenced.
+* 4,096 art records across the set collapse to 1,464 unique samples; 102's arts 86..127 alias art 85, coll 5's
+  arts 44..63 alias 43, coll 0's arts 18..255 alias 17.
+
+**[V]** Instrument-bank census: 1,631 melodic regions, 4..47 per song, slots used 1..11 (no song uses all 16);
+3 malformed regions with `keyLow > keyHigh`; 78/86 songs have a drum kit (50..92 records, 423 used records);
+6 songs have no melodic instrument set (308, and the five chant songs 904..908, which are drum-kit-only).
+Per-song collections add 32 or 64 arts and dominate the SPU budget.
 
 ---
 
@@ -565,7 +597,7 @@ alongside the identical `0xA0..0xCF` table.
 | Doc | Contents |
 |---|---|
 | docs/62 | Song/sample bank format in full, articulation table proofs, ADPCM, per-song census, shared-bank usage |
-| docs/63 | VERSION_3_1 sequence opcode catalogue, note encoding, effects census over all 96 songs, dynamic evidence |
+| docs/63 | VERSION_3_1 sequence opcode catalogue, note encoding, effects census over all 84 distinct songs (96 files incl. alternates/minipsf), dynamic evidence |
 | docs/64 | Driver code map: boot, sequencer tick, opcode handlers, voice allocator, effects, tables |
 | docs/65 | Implementation plan: FF8 input driver, native replayer + allocator, FF8 output driver, FF7↔FF8 conversion, phases |
 | docs/66 | External references and citations (Qhimm AKAO docs, PSF spec, psf2/PeOPS AKAO_LATE, VGMTrans limits) |
