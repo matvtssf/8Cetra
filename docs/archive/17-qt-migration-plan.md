@@ -23,7 +23,7 @@ text editing, IME, dialogs, high-DPI — and gives a real theming vocabulary. It
 C++20 `akseq_core` directly, with **no `extern "C"` ABI** (which `core/` does not have today).
 
 The choice and its comparison against Sciter, JUCE and Flutter is recorded in
-[03-architecture.md](03-architecture.md) §3.8 and resolves **OQ-1**.
+[03-architecture.md](../03-architecture.md) §3.8 and resolves **OQ-1**.
 
 ## 17.2 The architectural shift
 
@@ -68,7 +68,7 @@ ui/            NEW        Qt widgets, theme, models
 app/           rewritten  thin main(): QApplication + MainWindow
 ```
 
-The `/ui` directory is finally created as [03-architecture.md](03-architecture.md) §3.9 always
+The `/ui` directory is finally created as [03-architecture.md](../03-architecture.md) §3.9 always
 intended. The Qt shell is the application; the Win32 shell is kept **buildable** behind
 `AKSEQ_BUILD_WIN32_SHELL=ON` (off by default since Q7) so the port stays auditable, not as a fallback UI.
 
@@ -149,7 +149,7 @@ feature — it is a design decision the port must carry.
 
 ## 17.8 Verification
 
-Per [04-verification-and-testing.md](04-verification-and-testing.md): **assert what is true, and
+Per [04-verification-and-testing.md](../04-verification-and-testing.md): **assert what is true, and
 never a screenshot where a number will do.**
 
 ### Dialog styling is now one shared stylesheet, and dialogs are photographable
@@ -980,7 +980,7 @@ cover much of what the clicks were for without depending on pixel positions.
 
 ### 17.9.22 The audit found a real gap: six keyboard bindings were never ported
 
-`docs/15-qt-port-inventory.md` §1.15 inventories `windowProc` — the owner of every hit-test — and lists the
+`docs/archive/15-qt-port-inventory.md` §1.15 inventories `windowProc` — the owner of every hit-test — and lists the
 keyboard paths. I had never compared them. Doing so found that **the Win32 shell had ten bindings and the
 Qt shell had four**, and the missing six included the two that make the mixer usable without a mouse.
 
@@ -1268,7 +1268,7 @@ and rewriting them to say "the Qt shell" would destroy the evidence.
 | `docs/14-mml-view.md` | one clarifier on §9: the tab it records was the Win32 shell's, `MmlView` is the Qt one | §8's "the tab itself" bullet, and the `app/main.cpp` build failure |
 | `docs/16-handover.md` | a header note, and the old `build\app` binaries re-rendered so a stale path cannot be launched by reflex | all eight references — a dated handover of a past session |
 | `docs/11-open-work.md` | a header note only | all fifteen — every one is a round log ("this bug was found in `app/main.cpp`", a line number, a `build\app` path) |
-| `docs/15-qt-port-inventory.md` | a header note only | the remaining ~37 — the inventory's subject *is* what `app/main.cpp` did and where it went |
+| `docs/archive/15-qt-port-inventory.md` | a header note only | the remaining ~37 — the inventory's subject *is* what `app/main.cpp` did and where it went |
 
 **One behaviour in those logs is still current**, so its history is worth reading as such: the
 `FF7PSF` fallback that walks up from the executable (`build\app` -> `build` -> the repository root) is
@@ -2637,7 +2637,7 @@ indexed by sample id with an unused entry 0, and the difference is up to ±208 c
 that read `0xE3`. That is recorded in `buildFf4Bank`'s comment and in the new document below rather than
 changed, because no oracle found so far can arbitrate it and a wrong guess moves every instrument's pitch.
 
-**4. THE GM-DEFAULT IDEA IS WRITTEN DOWN, NOT BUILT.** `docs/26-instrument-tuning-across-games.md` records
+**4. THE GM-DEFAULT IDEA IS WRITTEN DOWN, NOT BUILT.** `docs/archive/26-instrument-tuning-across-games.md` records
 the user's observation with the two mechanisms measured side by side — FF4's 22 samples all land on unity
 key 69–71, while this repository reads FF7's articulations as spanning 52…127 with 81 of 99 at 127 — the
 proposal (one GM reference pitch per program plus a per-game transpose/octave offset, transpose only),
@@ -2817,7 +2817,7 @@ The round's new panes were complete: `EffectRackView`, `PlayheadOverlay`, `Rever
 missing, and nothing in the tree said so — `docs/26` and `docs/30` both describe this layer as working,
 because when they were written it was.
 
-**WHAT WAS REBUILT** is listed in `docs/33-shell-round-resume.md`; it is appended in one block at the foot of
+**WHAT WAS REBUILT** is listed in `docs/archive/33-shell-round-resume.md`; it is appended in one block at the foot of
 `shell.cpp` rather than spliced into the six thousand lines above, because this file has already lost a round
 to a line-range splice that silently deleted a class (AGENTS.md §6). `TimelineScale` is allocated once and
 never moved: the panes take a `const` pointer and `const_cast` it internally to write their scroll into it, so

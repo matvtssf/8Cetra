@@ -8,7 +8,7 @@ on it without this document having acted first.
 Task: `task-2` on the team board. Writer: `echo-researcher`. Probes: `scratch/eon_*.py` (this file's
 only other output).
 
-**Numbering collision, recorded rather than hidden:** `docs/28-state-of-the-sequencer-tab.md` already
+**Numbering collision, recorded rather than hidden:** `docs/archive/28-state-of-the-sequencer-tab.md` already
 exists, so this file makes a second `28-` document. The requested path was
 `docs/28-ff4-per-channel-echo.md` and that is what was written; if the reader prefers one number per
 document, `31-` is free and this file should be renamed — `docs/README.md` already has a note about

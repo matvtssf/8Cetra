@@ -2,9 +2,9 @@
 
 Written for the user, so a glance answers "where is each thing I asked for". Every number here is measured and
 its instrument is named; every open item names the exact next step. The detailed records live in
-[44-ff5-snes-akao-reference.md](44-ff5-snes-akao-reference.md) (§10–§11), [49-ff6-snes-akao-reference.md](49-ff6-snes-akao-reference.md)
-(§14.5), [50-ff6-effects-specification.md](50-ff6-effects-specification.md) (§2.1/§2.1a) and the Lead's
-[52-ff5-ff6-cross-driver-verification.md](52-ff5-ff6-cross-driver-verification.md) (§1–§12).
+[44-ff5-snes-akao-reference.md](../44-ff5-snes-akao-reference.md) (§10–§11), [49-ff6-snes-akao-reference.md](../49-ff6-snes-akao-reference.md)
+(§14.5), [50-ff6-effects-specification.md](../50-ff6-effects-specification.md) (§2.1/§2.1a) and the Lead's
+[52-ff5-ff6-cross-driver-verification.md](../52-ff5-ff6-cross-driver-verification.md) (§1–§12).
 
 ## 0. The follow-up report of 2026-10-14 — three items, all three root-caused
 

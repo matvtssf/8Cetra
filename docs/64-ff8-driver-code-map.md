@@ -1659,7 +1659,7 @@ sequencer's tables are all in the `0x80051xxx-0x80052xxx` window; the handler co
 * `docs/61-ff8-akao-driver-reference.md` — the synthesis: container, banks, sequence language, allocator, FF7 comparison.
 * `docs/62-ff8-bank-and-sample-format.md` — the data side of the same driver (instrument sets, articulations, sample collections).
 * `docs/63-ff8-sequence-opcodes-and-effects.md` — the behavioural census that this code map's tables decode.
-* `docs/65-ff8-implementation-plan.md` — the plan that uses this map.
+* `docs/archive/65-ff8-implementation-plan.md` — the plan that uses this map.
 * `docs/66-ff8-external-references.md` — external sources and the FF7 `Code_Map` comparison.
 
 ## 11. Open items

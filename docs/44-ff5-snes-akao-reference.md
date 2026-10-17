@@ -31,6 +31,24 @@ which makes it the version that answers the question "what did the driver do bef
 
 ---
 
+## Contents
+
+- [1. The fixture set](#1-the-fixture-set)
+- [2. File and memory layout](#2-file-and-memory-layout)
+- [3. Command set](#3-command-set)
+- [4. The slur question — ANSWERED](#4-the-slur-question-answered)
+- [5. Effects](#5-effects)
+- [5A. Method lessons — checks that looked like proof and were not](#5a-method-lessons-checks-that-looked-like-proof-and-were-not)
+- [6. Instruments, samples and song naming](#6-instruments-samples-and-song-naming)
+- [7. How this was verified](#7-how-this-was-verified)
+- [8. Open questions](#8-open-questions)
+- [9. Round record — 2026-10-13 (accuracy round: tuning, loops, sequences)](#9-round-record-2026-10-13-accuracy-round-tuning-loops-sequences)
+- [10. Round record — 2026-10-13/14 (loops measured and fixed; the whole game library; what is still open)](#10-round-record-2026-10-1314-loops-measured-and-fixed-the-whole-game-library-what-is-still-open)
+- [11. Round record — 2026-10-13/14, round 2 (the defects the user names by song)](#11-round-record-2026-10-1314-round-2-the-defects-the-user-names-by-song)
+- [12. Round record — 2026-10-14 (the loop-clicking complaint: the seam is real, and three of its rows were never loops)](#12-round-record-2026-10-14-the-loop-clicking-complaint-the-seam-is-real-and-three-of-its-rows-were-never-loops)
+- [13. Round record — 2026-10-14/15 (FF5's reverb was DRY, and the reason was a split path)](#13-round-record-2026-10-1415-ff5s-reverb-was-dry-and-the-reason-was-a-split-path)
+- [14. Round record — 2026-10-17 (the six song defects, and the jump base that was in the header all along)](#14-round-record-2026-10-17-the-six-song-defects-and-the-jump-base-that-was-in-the-header-all-along)
+
 ## 1. The fixture set
 
 | what | file | size | identity |

@@ -22,6 +22,29 @@ SPC-only reading of this driver agree, and it is what this round spent the most 
 
 ---
 
+## Contents
+
+- [1. The fixture set](#1-the-fixture-set)
+- [2. ROM and ARAM layout](#2-rom-and-aram-layout)
+- [3. The song header — the V4 shape, and FF6's sequence-init routine](#3-the-song-header-the-v4-shape-and-ff6s-sequence-init-routine)
+- [4. Command set](#4-command-set)
+- [5. Note, rest and tie](#5-note-rest-and-tie)
+- [6. Tempo](#6-tempo)
+- [6A. The two rate laws, in one place](#6a-the-two-rate-laws-in-one-place)
+- [7. Pitch](#7-pitch)
+- [8. Key, tie, slur and legato](#8-key-tie-slur-and-legato)
+- [9. Voices, state layout and the DSP mirror](#9-voices-state-layout-and-the-dsp-mirror)
+- [10. Envelope: FF6 is CPU-controlled ADSR, and GAIN is never used](#10-envelope-ff6-is-cpu-controlled-adsr-and-gain-is-never-used)
+- [10A. Percussion — FF6 has no drum table, and VGMTrans' model does not apply](#10a-percussion-ff6-has-no-drum-table-and-vgmtrans-model-does-not-apply)
+- [11. The ROM-only song table](#11-the-rom-only-song-table)
+- [12. Checks that looked like proof and were not](#12-checks-that-looked-like-proof-and-were-not)
+- [12A. Multiple loop points, and the one command that selects a loop from outside the sequence](#12a-multiple-loop-points-and-the-one-command-that-selects-a-loop-from-outside-the-sequence)
+- [13. Open questions](#13-open-questions)
+- [14. Round record — loops, `$DB`, the LFO operand roles, and the loop flags (2026-10-13)](#14-round-record-loops-db-the-lfo-operand-roles-and-the-loop-flags-2026-10-13)
+- [15. Round record — 2026-10-15/16: the loop conversion is rebuilt to be EXACT BY CONSTRUCTION](#15-round-record-2026-10-1516-the-loop-conversion-is-rebuilt-to-be-exact-by-construction)
+- [16. HANDOFF, 2026-10-16: the exact loop build is DESIGNED AND GATED but NOT YET WIRED](#16-handoff-2026-10-16-the-exact-loop-build-is-designed-and-gated-but-not-yet-wired)
+- [17. Round record — 2026-10-16/17: the exact loop is WIRED for FF6, and the period menu was measured and reverted](#17-round-record-2026-10-1617-the-exact-loop-is-wired-for-ff6-and-the-period-menu-was-measured-and-reverted)
+
 ## 1. The fixture set
 
 | what | file | size | identity |

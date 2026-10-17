@@ -50,10 +50,10 @@ means **what an agent is told to read first decides whether the session is usefu
 | `core/include/akseq/codec/snes/ff5_rom_songs_generated.h` | 1.81 MB / 18,409 | **~452,000** | Generated song table. One read is larger than most context windows and several times a 128k one. |
 | `docs/44-ff5-snes-akao-reference.md` | 401 KB / 4,759 | ~103,000 | "Read this before touching `core/src/codec/snes/`" — the instruction itself exhausts a 128k window. |
 | `docs/11-open-work.md` | 363 KB / 4,687 | ~93,000 | Running record, grows forever. |
-| `docs/65-ff8-implementation-plan.md` | 274 KB / 2,594 | ~70,000 | Plan + census + appendix in one file. |
+| `docs/archive/65-ff8-implementation-plan.md` | 274 KB / 2,594 | ~70,000 | Plan + census + appendix in one file. |
 | `ui/shell.cpp` | 735 KB / 13,031 | ~188,000 | The whole shell in one translation unit. |
 | `app/main.cpp` | 510 KB / 9,413 | ~130,000 | Retired Win32 shell, **not built by default**; kept as port reference. |
-| `docs/17-qt-migration-plan.md` | 272 KB / 3,000 | ~69,000 | Migration plan + four months of round logs. |
+| `docs/archive/17-qt-migration-plan.md` | 272 KB / 3,000 | ~69,000 | Migration plan + four months of round logs. |
 | `docs/49-ff6-snes-akao-reference.md` | 237 KB / 2,981 | ~61,000 | Verified FF6 reference. |
 
 Five docs exceed 200 KB, three more exceed 100 KB, fifteen exceed 50 KB. The docs' **average** file is

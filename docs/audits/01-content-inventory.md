@@ -485,8 +485,8 @@ Documentation cleanup (different currency: tokens, not bytes):
 | # | Candidate | Size | Recommendation |
 |---|---|---:|---|
 | D1 | `docs/README.md` index rows | 54.9 KB (~14 k tokens) | Replace 66 multi-sentence rows with one line each; move the summaries into their docs |
-| D2 | `docs/11-open-work.md` + `docs/17-qt-migration-plan.md` | 649.5 KB (~162 k tokens) | Split each into a current `STATE.md`-style head and an append-only archive; stop pointing agents at the whole file |
-| D3 | `docs/65-ff8-implementation-plan.md` | 280.3 KB (~70 k tokens) | Keep, but add a section TOC and a "read the named §" rule; it duplicates 61-66 conclusions |
+| D2 | `docs/11-open-work.md` + `docs/archive/17-qt-migration-plan.md` | 649.5 KB (~162 k tokens) | Split each into a current `STATE.md`-style head and an append-only archive; stop pointing agents at the whole file |
+| D3 | `docs/archive/65-ff8-implementation-plan.md` | 280.3 KB (~70 k tokens) | Keep, but add a section TOC and a "read the named §" rule; it duplicates 61-66 conclusions |
 | D4 | `docs/44`, `docs/49` | 652.9 KB (~163 k tokens) | Keep as authoritative references; add § TOCs and per-task routing; never "read this before touching code" without a section |
 | D5 | 16 historical docs (05, 09, 15, 18, 21-locale, 23, 25, 26-seq, 27-one-bar, 28, 29, 30, 33, 34, 42, handoff) | 344.6 KB (~86 k tokens) | Archive after linking each from a supersession table |
 | D6 | `docs/58` heading + index gaps (`58`, `67`, `handoff`) | 21-43 KB | Fix the H1, add the three missing index links, fix `docs/16` references in three source files |

@@ -96,7 +96,7 @@ Qt6Svg comes from the base bundle — which is where `tools/package_dist.ps1` ex
 
 All operational references moved with it: `tools/devshell.ps1`, `tools/package_dist.ps1`,
 `tools/build_voice.ps1`, `tools/selftests_all.ps1`, `tools/akseq_mcp_probe.ps1`, `run-cetra.ps1`,
-`README.md`, `README.ja.md`, `docs/20` and `docs/handoff-gemini-ff5-import.md`. The historical statements in
+`README.md`, `README.ja.md`, `docs/20` and `docs/archive/handoff-gemini-ff5-import.md`. The historical statements in
 `docs/17` (Q0 "Qt 6.9.3 installed") are left as the record of what was true then.
 
 ---

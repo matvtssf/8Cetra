@@ -1,6 +1,6 @@
 # 18 — The 21 inventory defects: what the port did with each
 
-`docs/15-qt-port-inventory.md` §F records 21 defects found by reading `app/main.cpp`. That inventory was
+`docs/archive/15-qt-port-inventory.md` §F records 21 defects found by reading `app/main.cpp`. That inventory was
 read-only: it found them and fixed nothing. This is the ledger for what the Qt port did with each one.
 
 It exists because "ported 1:1 with no loss of functionality" is not the same as "reproduced faithfully".

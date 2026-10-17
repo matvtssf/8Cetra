@@ -15,7 +15,7 @@ anything not listed here is a gap in this document, not a permission to drop it.
 
 Where a claim could not be verified from the source, it is marked **UNSURE** rather than guessed.
 
-**Retired as of Q7 (docs/17-qt-migration-plan.md)**: the application is now the Qt shell (`ui/`,
+**Retired as of Q7 (docs/archive/17-qt-migration-plan.md)**: the application is now the Qt shell (`ui/`,
 `build-ui/ui/akseq-qt.exe`), so every `app/main.cpp` reference below is the historical record of what
 the Win32 shell did and where the port put it — which is this inventory's whole purpose.
 

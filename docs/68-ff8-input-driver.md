@@ -5,7 +5,7 @@ This document describes the input driver added for the FF8 round: it reads an FF
 existing player already speaks — an FF7-shaped `Sequence` plus a hand-built `AkaoBank`. It is the
 implementation companion to the research docs [61](61-ff8-akao-driver-reference.md),
 [62](62-ff8-bank-and-sample-format.md), [63](63-ff8-sequence-opcodes-and-effects.md),
-[64](64-ff8-driver-code-map.md) and the plan [65](65-ff8-implementation-plan.md).
+[64](64-ff8-driver-code-map.md) and the plan [65](archive/65-ff8-implementation-plan.md).
 
 **Scope, as the user set it.** Input only (no FF8 output driver yet), and the conversion is treated like
 FF8 → FF7: **no dynamic channel allocation**. The Player maps track *i* to voice *i* permanently when the

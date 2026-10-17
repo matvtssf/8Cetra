@@ -160,6 +160,16 @@ Scope searches to `core/`, `ui/`, `tests/`, `tools/`, `docs/` (or use the glob/g
 explicit path), and leave `legacy/` alone unless the question is about the retired shell. The repository's
 `.ignore` lists these for tools that honour it. Audit report 00 section 2 records the sizes.
 
+### 6b. `scratch/` scripts are not product tools (audit 04 S-02)
+
+`scratch/` contains ~73 one-off `patch_*.py` / probe scripts that REWRITE `core/` and `ui/` sources in place.
+They are untracked, unreviewed, and written for a single measurement; several were used during the audit itself
+and two of them changed a file while a build was running. They are not shipped, not tested, and not safe to run
+against a checkout without reading them first. Never add them to `tools/`, never invoke one as part of a build
+or verification, and prefer a reviewed `edit` with a `git diff` over a scripted rewrite. If a probe is worth
+keeping, promote it deliberately (a named tool, tests, a comment saying what it measures) rather than running
+the scratch copy.
+
 ## 7. Verification bar for this project
 
 Leave the tree in this state before reporting done:
@@ -242,7 +252,7 @@ and had to be written again from the header's contract.
 That is the whole argument for committing often. The same session then restored the mapping modal across eight
 commits (`b430cd1` … `23bc553`), each one verified, instead of risking another single uncommitted heap.
 
-See `docs/README.md` for the documentation index and `docs/17-qt-migration-plan.md` for the migration log,
+See `docs/README.md` for the documentation index and `docs/archive/17-qt-migration-plan.md` for the migration log,
 which records each round's findings and open defects.
 
 ## 10. NEVER CLAIM TO BE OUT OF CONTEXT. YOU CANNOT KNOW, AND SAYING IT STOPS THE WORK.

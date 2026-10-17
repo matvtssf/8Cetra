@@ -23,7 +23,7 @@ chevrons, and the press/release click fix) — **all of that is repaired** and c
 **There is no copy to restore from.** `git show HEAD:ui/io_dialogs.cpp` at the time of the rewrite was 676
 lines and contained **zero** occurrences of `SquarePlayButton`, `StepArrowButton` or `kMaxTranspose`; the
 full version only ever existed in the working tree, which the rewrite overwrote. Verified by grep across the
-whole workspace: those identifiers survive only in `docs/17-qt-migration-plan.md` prose.
+whole workspace: those identifiers survive only in `docs/archive/17-qt-migration-plan.md` prose.
 
 ## Stage 1 — DONE (`b430cd1`)
 
