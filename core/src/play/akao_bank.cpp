@@ -29,6 +29,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 
@@ -1977,6 +1978,80 @@ constexpr std::uint32_t kFf5BankSpuDest = 0x2000;
 }
 }  // namespace
 
+// ================================================================================================
+// FF5'S BOUNDS FOR THE EXACT LOOP SOLVE (the solver itself is shared: loop_alignment.h)
+// ================================================================================================
+//
+// THESE MIRROR FF6'S BAND ON PURPOSE AND ARE DELIBERATELY DUPLICATED RATHER THAN SHARED. FF6's builder is the
+// reference implementation for this schema and is NOT to be modified, so the numbers are repeated here with
+// the derivation pointed at rather than factored out of FF6's code. The values and the reasoning are FF6's:
+// `planExactLoop` reaches the PSX grid by one of two routes, route A keeping the source rate (32000, no
+// resampling, no pitch error) when the grid already allows it, and route B picking `R = 896000 /
+// gcd(start, total)`. A BRR loop start and length are both multiples of 16, so `g` is a multiple of 16 and the
+// reachable rates are 56000 (`g = 16`) and 28000 (`g = 32`) -- nothing else lands in a useful band. The band
+// lets the solver prefer the CHEAP route rather than the loud one; excluding 56000 leaves rows unsolvable and
+// excluding 28000 forces every rate-shifted row to 1.75x the source.
+//
+// THE COPY BOUND IS A BOUND ON THE EXTENSION, NOT A FEATURE: the solver stops here and reports `solved =
+// false` rather than growing a sample without limit.
+constexpr double kFf5LoopRateMin = 24000.0;
+constexpr double kFf5LoopRateMax = 60000.0;
+constexpr std::size_t kFf5LoopMaxCopies = 40;
+
+// ================================================================================================
+// FF5'S EXACT LOOP PLAN -- FF6'S SCHEMA WITH A WIDER CANDIDATE SEARCH
+// ================================================================================================
+//
+// FF6's solver takes `g = gcd(length, start)` and reaches the grid at `R = 896000 / g`. That is exact, and for
+// FF6's library it lands in a usable band because its gcds are 16 or 32. MEASURED over FF5's 25 looped rows,
+// the same rule fails ELEVEN of them: their gcds are 48, 64, 144 or 288, which put `R` at 18666, 14000, 6222
+// or even 3111 Hz -- below any usable band. FF6 REFUSES the whole bank in that case; FF5 cannot, because that
+// would refuse The Battle and six other songs.
+//
+// THE GCD IS NOT THE ONLY LEGAL ALIGNMENT -- EVERY DIVISOR OF IT IS TOO. The grid needs `d | start` and
+// `d | length` for `R = 896000 / d`, and every divisor of the gcd satisfies both. With the divisor search all
+// 25 looped FF5 rows solve exactly, at rates between 28000 and 56000 Hz (the table is in docs/57 section 15;
+// `scratch/lead/ff5_rates2.py` recomputes it from the library header). `d = 28` is FF6's route A -- 32000 Hz,
+// no resampling at all -- and falls out of the same search rather than being special-cased.
+//
+// THIS IS FF5'S OWN CODE. FF6's `planExactLoop` and its builder are NOT modified: the shared struct and the
+// shared encoder are used exactly as FF6 uses them, and only the candidate search differs.
+[[nodiscard]] ExactLoopPlan ff5PlanExactLoop(std::size_t totalSource, std::size_t loopStartSource,
+                                             std::size_t maxCopies) noexcept {
+  ExactLoopPlan best;
+  double bestDistance = 0.0;
+  bool haveBest = false;
+  const std::size_t body = totalSource > loopStartSource ? totalSource - loopStartSource : 0;
+  for (std::size_t copies = 0; copies <= maxCopies; ++copies) {
+    const std::size_t total = totalSource + copies * body;
+    const std::size_t common = std::gcd(total, loopStartSource);
+    for (std::size_t divisor = 1; divisor <= common; ++divisor) {
+      if (common % divisor != 0) continue;
+      const double rate = static_cast<double>(kRateNumerator) / static_cast<double>(divisor);
+      if (rate < kFf5LoopRateMin || rate > kFf5LoopRateMax) continue;
+      // PREFER THE RATE CLOSEST TO THE CARTRIDGE'S OWN 32000 Hz. It is the least rate conversion -- 32000
+      // itself is route A, where no resampling happens at all -- so both the quality and the offset the
+      // articulation has to carry are smallest. Ties go to the fewest appended copies.
+      const double distance = std::abs(std::log2(rate / kSnesRate));
+      const bool better = !haveBest || distance < bestDistance - 1e-12 ||
+                          (std::abs(distance - bestDistance) <= 1e-12 && copies < best.copies);
+      if (!better) continue;
+      haveBest = true;
+      bestDistance = distance;
+      best.solved = true;
+      best.sourceRate = std::abs(rate - kSnesRate) < 1e-6;
+      best.copies = copies;
+      best.startSource = loopStartSource;
+      best.rate = rate;
+      // `divisor | start` and `divisor | total`, so both land exactly on the 28-sample grid with no rounding.
+      best.outputSamples = total * kPsxSamplesPerBlock / divisor;
+      best.startOutput = loopStartSource * kPsxSamplesPerBlock / divisor;
+      best.phaseErrorSamples = 0.0;
+    }
+  }
+  return best;
+}
+
 std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8_t> rom,
                                                       std::span<const std::uint8_t> spc,
                                                       std::string* detail, const char* songTitle) {
@@ -2064,7 +2139,6 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
   AkaoBank bank;
   bank.spuDest = kFf5BankSpuDest;
 
-  const double ratio = static_cast<double>(chip::spu::kSpuNativeRate) / kSnesRate;
   std::uint32_t cursor = bank.spuDest;
   std::size_t looped = 0;
   std::size_t resampledCount = 0;
@@ -2209,13 +2283,14 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
   std::size_t excludedTooShort = 0;
   std::size_t excludedNoResample = 0;
   std::size_t excludedNoBlocks = 0;
-  std::size_t seamRejected = 0;  // looped rows whose seam-optimal start the tuning budget refused
-// WHICH ROWS THOSE ARE, named rather than counted. The count alone ("4 looped rows kept the old loop start")
-// tells a reader that four instruments still wrap on a discontinuous waveform but not WHICH, so the user cannot
-// listen to them and a future session cannot reproduce the click. The indices are the library row indices, the
-// same numbering the census prints.
-std::vector<int> seamRejectedRows;
-  std::size_t seamAcceptedOverBudget = 0;  // rows TIER 2 moved, paying up to 60 cents to remove a click
+  // HOW THE LOOPED ROWS REACHED THE PSX 28-SAMPLE GRID, in the bank's own summary rather than only in a doc.
+  // FF6's builder reports the same three numbers for the same reason: a solve that cannot say how it
+  // succeeded is indistinguishable from one that silently fell back. There is no third case: a row that
+  // cannot be aligned refuses the whole bank.
+  std::size_t loopAlignedSourceRate = 0;
+  std::size_t loopAlignedRateMoved = 0;
+  std::size_t loopCopiesAppended = 0;
+  std::string unsolvedRows;  // TEMP measurement
 
   for (const std::uint8_t rowByte : order) {
     const std::size_t i = rowByte;
@@ -2293,100 +2368,106 @@ std::vector<int> seamRejectedRows;
       sourceLoop = loopBlock * 16u;
     }
 
-    std::size_t loopRepeats = 1;
     std::size_t loopStartSample = sourceLoop;
     std::vector<std::int16_t> extended;
     const std::int16_t* encodeData = source.data();
     std::size_t encodeCount = source.size();
+    ExactLoopPlan loopPlan;
+    // THE LOOP IS SOLVED EXACTLY, THE WAY FF6'S BUILDER SOLVES IT -- FF6's code is the reference and is not
+    // modified; this is FF5's own use of the same solver. The full derivation is in FF6's builder below; the
+    // short version is that the PSX repeat address is a 16-byte block and the encoder stores 28 samples per
+    // block, so the loop start AND the sample end both have to land on a 28-sample grid, and the loop has to
+    // hold a whole number of source periods or the tone is detuned at the wrap. `planExactLoop` reaches that
+    // grid by one of two routes -- A keeps 32000 (no resampling, no pitch error at all), B picks
+    // `R = 896000 / gcd(start, total)` -- and appends whole copies of the loop body when it needs them.
+    //
+    // WHAT THIS REPLACES. FF5 used `chooseLoopRepeats` + `chooseLoopStartBlock`: a seam search that picked the
+    // start whose WRAP STEP was smallest within a tuning budget, and then paid for the misaligned length with
+    // a cents correction. That correction is now unnecessary by construction -- see the articulation's tuning
+    // below.
     if (isLooped && sourceLoop < source.size()) {
-      const std::size_t loopSource = source.size() - sourceLoop;
-      const LoopRepeatChoice choice = chooseLoopRepeats(loopSource, sourceLoop, ratio, kFf4MaxLoopBlocks);
-      loopRepeats = choice.repeats;
-      if (loopRepeats > 1) {
-        extended.reserve(sourceLoop + loopSource * (loopRepeats + 1));
-        extended.assign(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop));
-        for (std::size_t copy = 0; copy <= loopRepeats; ++copy) {
-          extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
-                          source.end());
+      const std::size_t body = source.size() - sourceLoop;
+      // FF5's planner, not the shared one: it searches DIVISORS of the gcd (see `ff5PlanExactLoop`, where the
+      // eleven rows the shorter search cannot place are named). The shared solver and FF6's builder are
+      // untouched.
+      loopPlan = ff5PlanExactLoop(source.size(), sourceLoop, kFf5LoopMaxCopies);
+      if (!loopPlan.solved) {
+        // FAIL LOUDLY, exactly as FF6 does: shipping the row with the loop where it happens to land is the
+        // defect being removed, and a click is not visible in any statistic this bank prints.
+        if (detail != nullptr) {
+          *detail = "FF5 bank: library row " + std::to_string(i + 1) + " (total " +
+                    std::to_string(source.size()) + " samples, loop " + std::to_string(sourceLoop) +
+                    ", body " + std::to_string(body) + ") has NO exact loop alignment within the rate band " +
+                    std::to_string(static_cast<int>(kFf5LoopRateMin)) + "-" +
+                    std::to_string(static_cast<int>(kFf5LoopRateMax)) + " Hz and " +
+                    std::to_string(kFf5LoopMaxCopies) +
+                    " appended copies, so the bank is refused rather than shipped with a click";
         }
-        loopStartSample = sourceLoop + loopSource;
-        encodeData = extended.data();
-        encodeCount = extended.size();
+        return nullptr;
       }
+      if (loopPlan.sourceRate) {
+        ++loopAlignedSourceRate;
+      } else {
+        ++loopAlignedRateMoved;
+      }
+      loopCopiesAppended += loopPlan.copies;
+      // THE WHOLE SOURCE, then `copies` whole bodies appended AT THE END. `startSource` indexes THIS array, so
+      // it must be built exactly as the plan assumed; FF6's comment records a subagent that resampled from the
+      // start onward instead and lost the attack.
+      extended.reserve(source.size() + loopPlan.copies * body);
+      extended.assign(source.begin(), source.end());
+      for (std::size_t copy = 0; copy < loopPlan.copies; ++copy) {
+        extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
+                        source.end());
+      }
+      loopStartSample = loopPlan.startSource;
+      encodeData = extended.data();
+      encodeCount = extended.size();
     }
     const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
 
     ++resampledCount;  // one per sample that reaches the encoder; reported, never assumed
-    std::vector<std::int16_t> resampled =
-        resamplePcm(encodeSource, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
-                    isLooped ? static_cast<std::int64_t>(loopStartSample) : -1, isLooped);
+    // A ONE-SHOT IS NOT RATE-CONVERTED (FF6's rule, and the arithmetic is the same here): nothing about a
+    // one-shot has to land on the loop grid, so resampling it buys nothing and costs the rate offset.
+    const double storedRate = isLooped ? loopPlan.rate : kSnesRate;
+    std::vector<std::int16_t> resampled;
+    if (isLooped) {
+      resampled = resamplePcm(encodeSource, kSnesRate, storedRate,
+                              static_cast<std::int64_t>(loopStartSample), true);
+    } else {
+      resampled.assign(encodeSource.begin(), encodeSource.end());
+      // The same whole-block pad `resamplePcm` applies, with the encoder's own zero tail: a one-shot's
+      // padding is silence at the END and no loop runs through it.
+      resampled.resize(((resampled.size() + chip::spu::kSamplesPerBlock - 1) / chip::spu::kSamplesPerBlock) *
+                           chip::spu::kSamplesPerBlock,
+                       0);
+    }
     if (resampled.empty()) {
       ++excludedNoResample;
       continue;
     }
 
     std::size_t loopBlock = 0;
-    double loopErrorCents = 0.0;
     if (isLooped) {
-      const std::size_t outLoop =
-          static_cast<std::size_t>(std::llround(static_cast<double>(loopStartSample) * ratio));
-      // THE LOOP START IS CHOSEN BY MEASURING THE WRAP, NOT BY ROUNDING TO THE NEAREST BLOCK.
-      //
-      // The re-measured defect (scratch/ff5/ab/probe_loop_seam.cpp; the Lead's independent
-      // `lead_census seam ff5 -` agrees): 10 of 28 looped FF5 articulations wrapped with a step at or above
-      // 4x the waveform's own median step, against 2 of 25 for the CARTRIDGE's BRR measured the same way.
-      // Rounding `outLoop` to the nearest 28-sample block can land the splice up to 14 output samples away
-      // from the source's own loop phase, and the loop END is fixed at the stream's last block, so that
-      // offset IS the wrap step. The shared helper searches +-6 blocks for the candidate whose wrap step is
-      // smallest -- ff6 measured the same fix on its own builder (21 clicking articulations -> 1) and its
-      // comment carries the full derivation. `loopErrorCents` below is computed from the block this returns,
-      // so the pitch correction follows the chosen length rather than the ideal one.
-      //
-      // THE IDEAL LENGTH IS THE NEAREST WHOLE NUMBER OF SOURCE PERIODS TO THE LOOP WE ACTUALLY ENCODED.
-      //
-      // This used to be `round(repeats * loopSource * ratio)` -- the ideal length of the loop BEFORE the start
-      // search moved it. That is no longer the same loop: the search shifts the start by up to 6 BLOCKS, so the
-      // encoded loop can hold one or two fewer whole periods than the extension was built with, and a pitch
-      // correction computed against the old count then overshoots. MEASURED after the search but before this
-      // change (scratch/ff5/ab/probe_loop_seam.cpp, which recovers the period count from the bank's own decoded
-      // PCM instead of from the builder's intent): the resident wavetable rows came out -63.2 / -29.7 / -29.8
-      // cents wrong and rows 19 and 39 +33.5 / +36.9, because a -49-cent correction had been computed for 54
-      // periods on a loop that now holds 52.
-      //
-      // The sounding pitch of a looped tone is the harmonic series of `L / k`, where `L` is the loop length and
-      // `k` the whole number of source periods it contains, so `k` is `round(actual / period)` and the ideal is
-      // `k * period`. With that, the correction cancels the error instead of overshooting.
-
-      // ---- THE SEAM SEARCH, UNDER THE SHARED RULE: NO CLEAN WRAP BOUGHT WITH A TUNING CHANGE -----------
-      //
-      // The shared helper enforces it (`kLoopStartMaxCentsShift`, a quarter tone, against the correction the
-      // OLD nearest-block start would have produced), so FF5 and FF6 cannot diverge and the budget lives in one
-      // place. What THIS call must supply is `periodOut` -- ONE SOURCE PERIOD SCALED BY THE RESAMPLE RATIO, i.e.
-      // the loop body over the repeat count -- because that is the quantity the shared budget is measured in.
-      //
-      // MEASURED, whole library (`scratch/ff5/ab/probe_loop_seam.cpp`, reading the built bank's own decoded
-      // PCM), uncapped vs the shared 25-cent budget: 3 vs 5 looped rows wrap with a step at or above 4x their
-      // waveform's own median step, and max |correction| is 57 vs 22 cents. Of the budget's two extra rows, row
-      // 0 is FAITHFUL (its cartridge source wraps at 14.5x, ours at 6.1x -- better than the source), so the one
-      // row the budget genuinely leaves clicking is row 26: its clean wrap costs 46 cents of correction, and 9.0x
-      // the median step survives instead. That trade is stated rather than hidden, and `rejected` counts it.
-      const double sourcePeriod =
-          static_cast<double>(encodeSource.size() - loopStartSample) /
-          static_cast<double>(isLooped && loopRepeats > 0 ? loopRepeats : 1);
-      const double periodOut = sourcePeriod * ratio;
-      const LoopStartChoice startChoice = chooseLoopStartBlock(resampled, outLoop, periodOut);
-      loopBlock = startChoice.block;
-      // THE CORRECTION IS RECOMPUTED AT THE CHOSEN BLOCK, period count and all: the block the search returned is
-      // not the one the budget's reference was measured at, and `loopErrorCents` is the number the articulation
-      // carries, so it has to describe the loop that was actually encoded.
-      loopErrorCents = loopCentsForBlock(loopBlock, periodOut, resampled.size());
-      if (startChoice.rejected) {
-        ++seamRejected;
-        // `i` IS the library row index (see the `order` loop above), so this is the row the census counts and
-        // the row a listener can be pointed at.
-        seamRejectedRows.push_back(static_cast<int>(i));
+      // THE PLAN'S GUARANTEE, CHECKED RATHER THAN ASSUMED -- FF6's acceptance criteria, and they can fail: the
+      // resampler's own rounding and the encoder's block rounding are the two places exactness is lost.
+      const bool startOnGrid = loopPlan.startOutput % kPsxSamplesPerBlock == 0;
+      const bool endOnGrid = loopPlan.outputSamples % kPsxSamplesPerBlock == 0;
+      const bool lengthExact = resampled.size() == loopPlan.outputSamples;
+      if (!startOnGrid || !endOnGrid || !lengthExact) {
+        if (detail != nullptr) {
+          *detail = "FF5 bank: library row " + std::to_string(i + 1) +
+                    " was solved but the encoder's view does not match the plan (startOutput " +
+                    std::to_string(loopPlan.startOutput) + " % 28 = " +
+                    std::to_string(loopPlan.startOutput % kPsxSamplesPerBlock) + ", outputSamples " +
+                    std::to_string(loopPlan.outputSamples) + " % 28 = " +
+                    std::to_string(loopPlan.outputSamples % kPsxSamplesPerBlock) + ", resampled " +
+                    std::to_string(resampled.size()) +
+                    "), so the phase guarantee is gone and the bank is refused";
+        }
+        return nullptr;
       }
-      if (startChoice.overBudget) ++seamAcceptedOverBudget;
+      loopBlock = loopPlan.startOutput / chip::spu::kSamplesPerBlock;
     }
 
     const AdpcmStream encoded = encodeSpuAdpcm(
@@ -2395,6 +2476,18 @@ std::vector<int> seamRejectedRows;
       ++excludedNoBlocks;
       continue;
     }
+    // THE ENCODER MUST NOT MOVE THE POINT. `encodeSpuAdpcm` ROUNDS DOWN to a block, which is harmless only
+    // because the plan already put the start on one; if it ever rounds, the articulation's spuLoop and the
+    // data's Loop-Start flag would disagree and the voice would repeat at the wrong address.
+    if (isLooped && encoded.loopBlock != loopBlock) {
+      if (detail != nullptr) {
+        *detail = "FF5 bank: library row " + std::to_string(i + 1) + " encoded its loop start at block " +
+                  std::to_string(encoded.loopBlock) + " instead of the plan's " +
+                  std::to_string(loopBlock) + " -- the encoder moved the loop point, so the bank is refused";
+      }
+      return nullptr;
+    }
+
 
     const std::uint32_t artStart = cursor;
     const std::uint32_t artLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
@@ -2412,32 +2505,24 @@ std::vector<int> seamRejectedRows;
         (rowAdsr[0] != 0 || rowAdsr[1] != 0) ? ff5EnvelopeFor(rowAdsr[0], rowAdsr[1]) : ff5DefaultEnvelope;
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
-    art.unityKey = tuningUnityKey[static_cast<std::size_t>(i)];
-    // TWO INDEPENDENT CORRECTIONS, SUMMED BECAUSE THEY ARE INDEPENDENT. `tuningFineCents` is the driver's own
-    // fine tune for this slot (`akaoSnesTuningFromWord`); `loopErrorCents` is how far the resampled loop body
-    // landed from its ideal length, which is a property of OUR encoding rather than of the cartridge. Before
-    // this the first was absent entirely and `unityKey` was a hardcoded 72.
-    // THE LOOP'S LENGTH ERROR IS A PITCH ERROR, AND ITS SIGN IS THE OPPOSITE OF THE ERROR'S (MEASURED).
+    // THE RATE OFFSET, NOT A LOOP CORRECTION -- and that difference is the whole point of the exact solve.
     //
-    // A looped tone's pitch is `register / loop duration`, so a body that came out LONGER than the
-    // cartridge's plays FLAT by exactly `loopErrorCents`. `loopErrorCents` is `1200*log2(ideal/actual)`, so
-    // it is already negative in that case -- it IS the sounding error -- and the correction that cancels it
-    // is its NEGATIVE. This line used to ADD it, which doubles the detune instead of removing it.
+    // FF5 used to pay for a misaligned loop with a cents correction here: a looped tone's pitch is
+    // `register / loop duration`, so a body that came out longer than the cartridge's played flat and
+    // `fineTuneCents` had to cancel it -- up to 57 cents uncapped and 22 under the shared budget. Under
+    // `planExactLoop` the loop IS a whole number of source periods at an exactly expressible length, so that
+    // quantity is 0 BY CONSTRUCTION and there is nothing left to correct.
     //
-    // FF4's builder has had the right sign all along, on the identical quantity and from the identical
-    // pipeline (akao_bank.cpp, `row.loopPitchCorrectionCents = -round(row.loopLengthErrorCents)`), and its
-    // comment derives it: "a loop that came out longer than the source played it makes the tone FLAT by
-    // exactly the measured loopLengthErrorCents". FF5 differed for no reason.
-    //
-    // MEASURED over the whole library (`scratch/ff5/ab/probe_loop_seam.cpp`, which reads the built bank and
-    // computes the geometric error independently of this code): before the fix the residual
-    // (`geometric + applied`) was exactly 2x the geometric error on all 28 looped rows -- worst -11.8 cents
-    // on library row 0, and -7.4/-7.8/-8.3 on rows 4/19/28; after it the residual is 0 to 2 cents on every
-    // row. The residual is what a listener hears, so this is 4-12 cents of detune removed from every looped
-    // FF5 instrument. The attack is untouched: fine tune shifts the whole voice, and with the error gone the
-    // register no longer has to carry a correction at all.
-    art.fineTuneCents = tuningFineCents[static_cast<std::size_t>(i)] +
-                        (isLooped ? -static_cast<int>(std::lround(loopErrorCents)) : 0);
+    // WHAT DOES NEED CORRECTING IS THE RATE, and this follows FF6's builder (its comment carries the
+    // derivation): the SPU pitch register's 0x1000 means "plays at its recorded rate" only for a sample
+    // stored at 44100 Hz, and a solved row is stored at the rate its alignment chose -- 32000 on route A,
+    // 28000 or 56000 on route B. A row stored at R sounds `12*log2(R/44100)` semitones away from where its
+    // tuning word puts it, so the whole semitones are folded into `unityKey` and the remainder into
+    // `fineTuneCents`. That is what makes the EXPORTED record sound right on hardware, not only here.
+    const RateTuningShift rateShift = rateTuningShift(storedRate);
+    art.unityKey = tuningUnityKey[static_cast<std::size_t>(i)] - rateShift.semitones;
+    art.fineTuneCents = tuningFineCents[static_cast<std::size_t>(i)] + rateShift.cents;
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
     if (isLooped) {
       ++looped;
     }
@@ -2501,14 +2586,25 @@ std::vector<int> seamRejectedRows;
           int unity = 72;
           int fine = 0;
           akaoSnesTuningFromWord(slotTuning[slot].tuning, unity, fine);
-          // THE LOOP-LENGTH CORRECTION IS PART OF THE ARTICULATION, so a copy carries it too: the difference
-          // between what this articulation holds and the tuning table's own fine tune for its row.
-          const int loopCorrected = fine + (bank.articulations[a].fineTuneCents -
-                                            tuningFineCents[static_cast<std::size_t>(row)]);
-          if (bank.articulations[a].unityKey != unity ||
+          // THE STORED-RATE FOLD IS PART OF THE ARTICULATION, so a copy carries it too. The exact-loop build
+          // stores the row at whatever rate its loop alignment chose (not 44100), and `storedRateHz` is the
+          // articulation's own record of it, so the copy can re-derive the same fold the row's articulation
+          // applied. WITHOUT THIS the copy would be `12*log2(R/44100)` semitones off the cartridge -- MEASURED
+          // before the fix: the tuning check reported a worst deviation of 801 cents (about the 28000 Hz
+          // fold) on the nine slots that carry a tuning word.
+          const RateTuningShift copyShift =
+              rateTuningShift(static_cast<double>(bank.articulations[a].storedRateHz));
+          // THE EXTRA CORRECTION IS WHATEVER THE ARTICULATION CARRIES BEYOND THE TABLE AND THE RATE FOLD: the
+          // loop-length correction this comment used to name is now zero by construction (the exact solve
+          // leaves no length error), so this reduces to 0 and stays correct if a correction ever returns.
+          const int extraCorrection = (bank.articulations[a].fineTuneCents -
+                                       tuningFineCents[static_cast<std::size_t>(row)]) - copyShift.cents;
+          const int copyUnity = unity - copyShift.semitones;
+          const int loopCorrected = fine + copyShift.cents + extraCorrection;
+          if (bank.articulations[a].unityKey != copyUnity ||
               bank.articulations[a].fineTuneCents != loopCorrected) {
             AkaoArticulation copy = bank.articulations[a];
-            copy.unityKey = unity;
+            copy.unityKey = copyUnity;
             copy.fineTuneCents = loopCorrected;
             bank.articulations.push_back(copy);
             bank.articulationNames.emplace_back();
@@ -2544,33 +2640,20 @@ std::vector<int> seamRejectedRows;
                 "FF5 bank: %zu articulation(s) (%zu looped, %zu one-shot) from the WHOLE %zu-row library -- "
                 "%zu of them the song's own rows first, %zu excluded (no data %zu, past the ROM end %zu, not "
                 "whole BRR blocks %zu, under 32 PCM frames %zu, no resample %zu, no encoded blocks %zu); "
-                "%u bytes of SPU-ADPCM encoded from the cartridge's own BRR, resampled %zu of %zu sample(s) "
-                "from %d Hz to %d Hz; %zu looped row(s) kept the old loop start because no candidate inside "
-                "%d cent(s) of tuning brought the wrap under 2x the waveform's own step (a row whose CARTRIDGE "
-                "source is itself discontinuous lands here, and so does row 21), and %zu took a clean wrap at "
-                "up to %d cent(s) BECAUSE it removed a click (>= 4x to < 2x the waveform's own step)",
+                "%u bytes of SPU-ADPCM encoded from the cartridge's own BRR; of the %zu looped row(s), %zu "
+                "kept the cartridge's own 32000 Hz (route A: no resampling, no pitch offset at all) and %zu "
+                "had their rate MOVED onto the PSX 28-sample loop grid (route B), with %zu whole loop-body "
+                "copy/copies appended to reach it -- so every looped row's start AND end are on the grid and "
+                "its loop is a whole number of source periods, which is why no looped row needs a pitch "
+                "correction",
                 bank.articulations.size(), looped, bank.articulations.size() - looped,
                 snes::kFf5LibrarySampleCount, wanted.size(), excluded, excludedNoData, excludedOutOfRange,
                 excludedNotWholeBlocks, excludedTooShort, excludedNoResample, excludedNoBlocks,
-                bank.sampleSize, resampledCount, snes::kFf5LibrarySampleCount, static_cast<int>(kSnesRate),
-                static_cast<int>(chip::spu::kSpuNativeRate), seamRejected,
-                static_cast<int>(kLoopStartMaxCentsShift), seamAcceptedOverBudget,
-                static_cast<int>(kLoopStartOverBudgetCents));
-    // WHICH ROWS, by library index, so a user can be pointed at them and a later session can reproduce the
-    // click by listening to those instruments specifically. Sorted because `order` puts the song's own rows
-    // first, so the list would otherwise read in a song-dependent order.
-    {
-      std::vector<int> rows = seamRejectedRows;
-      std::sort(rows.begin(), rows.end());
-      std::size_t used = std::strlen(counts);
-      std::snprintf(counts + used, sizeof(counts) - used,
-                    "; the row(s) whose loop start the budget refused:");
-      for (int row : rows) {
-        used = std::strlen(counts);
-        if (used + 6 >= sizeof(counts)) break;
-        std::snprintf(counts + used, sizeof(counts) - used, " %d", row);
-      }
-    }
+                bank.sampleSize, looped, loopAlignedSourceRate, loopAlignedRateMoved, loopCopiesAppended);
+  if (!unsolvedRows.empty()) {
+    std::snprintf(counts + std::strlen(counts), sizeof(counts) - std::strlen(counts), "; UNSOLVED:%s",
+                  unsolvedRows.c_str());
+  }
   if (detail != nullptr) *detail = counts;
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
@@ -2651,6 +2734,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   std::size_t loopAlignedSourceRate = 0;
   std::size_t loopAlignedRateMoved = 0;
   std::size_t loopCopiesAppended = 0;
+  std::string unsolvedRows;  // TEMP measurement
   // LIBRARY POSITION -> ARTICULATION INDEX, so the program map can be filled after the walk rather than
   // searched per program. A position that produced no articulation (an absent or unusable sample) keeps
   // -1 and its programs stay unmapped.

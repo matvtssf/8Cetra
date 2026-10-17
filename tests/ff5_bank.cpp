@@ -779,12 +779,17 @@ int main(int argc, char** argv) {
           if (slots[slot].tuning == 0) continue;  // a zero word is the un-tuned case; nothing to check
           const double t = snes::ff5TuningSemitones(slots[slot].tuning);
           const akseq::play::AkaoArticulation& a = bank->articulations[static_cast<std::size_t>(art)];
-          // The articulation must reconstruct 69 - t. It carries unityKey and fineTuneCents, and the engine
-          // forms the exponent as (key - unityKey + fine/100), so unityKey - fine/100 is the quantity to
-          // compare. A loop-error correction rides along in fineTuneCents, so the tolerance is a few cents --
-          // which is still far tighter than the 3 semitones that separated 69 from 72.
+          // The articulation must reconstruct 69 - t -- AND IT NOW CARRIES THE ROW'S STORED-RATE OFFSET, which
+          // is new and deliberate: the exact-loop build stores a looped row at 32000/28000/56000 Hz instead of
+          // 44100, and the SPU pitch register's 0x1000 means "the recorded rate" only at 44100, so a row stored
+          // at R sounds `12*log2(R/44100)` semitones away from the cartridge's intent unless that offset is
+          // folded in -- the whole semitones into `unityKey`, the remainder into `fineTuneCents`. This is
+          // FF6's law, restated here rather than called from the builder (`tests/ff6_tuning.cpp` restates it
+          // for FF6 for the same reason: a check that called the builder's own helper would agree with any bug
+          // in it).
+          const double rateOffset = 12.0 * std::log2(static_cast<double>(a.storedRateHz) / 44100.0);
           const double implied = static_cast<double>(a.unityKey) - a.fineTuneCents / 100.0;
-          const double want = 69.0 - t;
+          const double want = 69.0 - t - rateOffset;
           const int cents = static_cast<int>(std::lround(std::abs(implied - want) * 100.0));
           worstCents = std::max(worstCents, cents);
           ++checked;
@@ -963,11 +968,17 @@ int main(int argc, char** argv) {
         int inBand = 0;
         int overCeiling = 0;
         for (const akseq::play::AkaoArticulation& a : bank->articulations) {
-          if (a.unityKey >= 63 && a.unityKey <= 75) ++inBand;
+          // THE BAND IS ABOUT THE CARTRIDGE'S OWN TUNING KEY, so the stored-rate fold comes off first: the
+          // articulation's `unityKey` carries it now (FF6's law), and a row stored at 28000 Hz has its key
+          // moved by about +8, which is correct for playback and outside the band for a different reason.
+          const double rateOffset = 12.0 * std::log2(static_cast<double>(a.storedRateHz) / 44100.0);
+          const int rawUnityKey = a.unityKey + static_cast<int>(std::lround(rateOffset));
+          if (rawUnityKey >= 63 && rawUnityKey <= 75) ++inBand;
           if (registerFor(86, a.unityKey, a.fineTuneCents) >= 16384.0) ++overCeiling;
         }
         check(inBand == static_cast<int>(bank->articulations.size()),
-              "every FF5 articulation's unity key is in the FF5 band 63..75 (got " +
+              "every FF5 articulation's CARTRIDGE unity key is in the FF5 band 63..75, with the stored-rate "
+              "fold removed (got " +
                   std::to_string(inBand) + " of " + std::to_string(bank->articulations.size()) + ")");
         check(overCeiling == 0,
               "no FF5 articulation reaches the register ceiling at The Battle's top key 86 (got " +
