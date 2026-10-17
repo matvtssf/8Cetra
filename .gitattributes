@@ -13,3 +13,5 @@
 *.psflib binary
 *.wav    binary
 *.spc    binary
+# MIDI contains NUL bytes; mark it binary so a text=auto checkout never normalises it. (AUDIT 04 G-05.)
+*.mid    binary

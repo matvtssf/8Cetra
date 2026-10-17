@@ -670,6 +670,20 @@ if (-not $NoZip) {
     $entries = ([System.IO.Compression.ZipFile]::OpenRead($zip)).Entries.Count
     Write-Host "  $entries entries"
     if ($entries -lt $files.Count) { Fail "the zip holds $entries entries but the folder has $($files.Count) files" }
+    # AUDIT 04 G-06: KEEP THE NEWEST PACKAGE ONLY. Every run used to add another `8Cetra-<sha>-win64.zip`
+    # (14-15 MB) and nothing ever pruned them, which is how dist/ reached 1.95 GB / 130+ zips. The package
+    # that just passed verification is the newest by mtime; older zips and their .sha256 files go.
+    $distRoot = Split-Path -Parent $zip
+    $allZips = Get-ChildItem -LiteralPath $distRoot -Filter '8Cetra-*-win64.zip' -File |
+               Sort-Object LastWriteTime -Descending
+    foreach ($old in $allZips | Select-Object -Skip 1) {
+      $resolved = (Resolve-Path -LiteralPath $old.FullName).Path
+      if ($resolved.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Remove-Item -LiteralPath $resolved -Force
+        Remove-Item -LiteralPath ($resolved + '.sha256') -Force -ErrorAction SilentlyContinue
+        Write-Host "  pruned older package $($old.Name)"
+      }
+    }
 } else {
     Write-Host '  -NoZip: folder only.'
 }

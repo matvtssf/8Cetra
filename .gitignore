@@ -75,8 +75,14 @@ CMakeUserPresets.json
 *.m3u8
 /testdata/
 
+# AUDIT 04 G-02: ad-hoc verification screenshots, not documentation. `docs/images/` and `docs/shots/` are the
+# documented sets; `shots/` grew without bound and was tracked.
+/shots/
+
+# AUDIT 04 G-05: SoundFonts written by the MIDI/SF2 export test into its working directory.
+*.sf2
+
 # Scratch / reconnaissance
-/scratch/
 psf-robustness-scratch/
 
 # The application's own settings file. `settingsCandidates()` lists the user's profile directory first and the
@@ -85,7 +91,6 @@ psf-robustness-scratch/
 # which during development is the repository root. Machine-local state, not source: it holds window geometry,
 # the last song and the user's zoom.
 /akseq-settings.txt
-akseq-settings.txt
 
 # Playback trace dumps: the jsonl event streams a debugging round writes at the repository root
 # (tifa.jsonl, flowers.jsonl, ...). Reproducible from the songs themselves, and tens of megabytes
