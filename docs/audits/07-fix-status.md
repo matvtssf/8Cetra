@@ -12,7 +12,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | Report | Fixed | Open / deferred |
 |---|---:|---:|
 | `02-core-bugs.md` | **20 / 20** | — |
-| `03-ui-app-bugs.md` | **25 / 27** | UI-04 remainder (render still on the GUI thread); UI-25's earlier partial work is now the full tokenisation |
+| `03-ui-app-bugs.md` | **27 / 27** | — |
 | `04-tests-tools-build-bugs.md` | **29 / 55** | H-04 remainder (root files kept locally) and the remaining LOW/hygiene findings |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
@@ -82,7 +82,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | S-06 | `package_dist.ps1` stages to `8Cetra.staging` and promotes over the previous package only after every check passes | `32982bb` |
 | CORE-19 | removed the derived articulation id that was written and never read | `32982bb` |
 | UI-15 | `renderFaulted_` is now actually set: a throwing RenderFn is caught, counted, and stops the stream instead of being retried forever | `32982bb` |
-| UI-04 (partial) | the 8 s key-off re-render now runs with `auditionMutex_` RELEASED (copies made under lock, buffer swapped after), so the device thread is never stalled by it; the render still runs on the GUI thread, so the window can still pause for its duration | `e7f4cbb` |
+| UI-04 | complete: `stopAudition` launches the key-off re-render with `std::async` and `mixAudition` adopts the finished buffer on the device thread (live-cursor rewind, slot kept active while a render is in flight, stale renders discarded on a new audition). `--selftest-ui` with a song now starts a reverb audition, stops it, pumps the mixer and asserts launch + adoption + tail still sounding | `f48db1c` |
 | UI-26 | retired 9,413-line Win32 shell moved from `app/` (next to the live audio backend) to `legacy/win32-shell/`, with legacy/README.md and docs/README.md marking it reference-only; the opt-in build still works | `886dc3c` |
 | UI-25 | all 60 QSS `font-size: Npx` literals across seven UI files are now ten Theme tokens (`AKSEQ_QSS_PX_*`, documented as CSS px vs QFont points); one runtime `%6px` value stays an argument | `61b8e9d` |
 | UI-22 | the 38 CLI option declarations moved out of `main()` into `ui/command_line.h/.cpp` (`CommandLineOptions` + `registerOptions`); main.cpp 973 → 712 lines. Runtime-verified in a separate build tree (ui-strings en+ja, selftest-ui, smoke all exit 0) because a running instance held the canonical link | `48c4f0d` |
@@ -142,9 +142,11 @@ AGENTS.md 6a instead. The cleanup programme is now complete except for local-onl
 
 ## Still open
 
-- UI-04 remainder: the key-off render no longer holds the audio mutex, but it is still on the GUI thread —
-  a pending-swap handshake with `mixAudition` would move it fully off.
 - H-04 remainder: local-only root files (`akseq-settings.txt`, `test.mid`, `theme.qss`) stay on disk by design,
   and one locked `FF6_flute_CARTRIDGE_looped.wav` awaits its holder.
+- The rest of report 04's MEDIUM/LOW list is open by design: B-05…B-13 (build/install/generated-header
+  hygiene), S-04/S-08…S-14 (script safety and hardcoded paths), T-13 and the remaining LOW test findings.
+  None of them is a CRITICAL/HIGH defect; they are the next tier after the audit's priority bar.
 
-The final relink/verification pass is done (see above), and the package in `dist/8Cetra` is current.
+The final relink/verification pass is done, and the package in `dist/8Cetra` is the committed UI-04 build
+(`8Cetra-f48db1c-win64.zip`, SHA256 `35E35B68…EDD6`).
