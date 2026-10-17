@@ -31,6 +31,9 @@
 namespace {
 int g_checks = 0;
 int g_failures = 0;
+// AUDIT 04 T-08: a missing named fixture now makes the whole run SKIP (exit 3) instead of passing over
+// fewer songs.
+bool g_missingFixture = false;
 void check(bool ok, const std::string& what) {
   ++g_checks;
   if (!ok) {
@@ -52,7 +55,14 @@ std::vector<std::uint8_t> readAll(const std::string& p, bool* ok) {
 
 int main(int argc, char** argv) {
   namespace snes = akseq::codec::snes;
+  // AUDIT 04 T-08/T-14: this used to default to the RELATIVE "FF5SNES", ignoring AKSEQ_FF5_DIR entirely.
+  // Run from the repo root it found the fixtures; run by ctest from build-ui/tests it silently skipped the
+  // end-to-end section. The compile definition is the contract; argv[1] stays as an explicit override.
+#ifdef AKSEQ_FF5_DIR
+  const std::string dir = argc > 1 ? argv[1] : AKSEQ_FF5_DIR;
+#else
   const std::string dir = argc > 1 ? argv[1] : "FF5SNES";
+#endif
 
   std::printf("\n=== the FF5 -> FF7 ADSR tables are applied, and are not a copy ===\n");
   {
@@ -99,6 +109,7 @@ int main(int argc, char** argv) {
     const auto bytes = readAll(dir + "/107 The Battle.spc", &ok);
     if (!ok) {
       std::printf("  (skipping: 107 The Battle.spc is not present)\n");
+      g_missingFixture = true;
     } else {
       const auto song = snes::decodeFf5SpcSong(bytes);
       if (!song.ok()) {
@@ -147,5 +158,9 @@ int main(int argc, char** argv) {
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+  if (g_failures == 0 && g_missingFixture) {
+    std::printf("SKIP: a named FF5SNES fixture was absent, so coverage was partial\n");
+    return 3;
+  }
   return g_failures == 0 ? 0 : 1;
 }

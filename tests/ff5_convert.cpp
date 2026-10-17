@@ -52,6 +52,10 @@ namespace {
 
 int g_failures = 0;
 int g_checks = 0;
+// AUDIT 04 T-08: a partially populated FF5SNES produced a green run over fewer songs. Any named fixture that
+// is absent now sets this, and main() exits 3 below (the target carries SKIP_RETURN_CODE 3) so ctest says
+// SKIPPED rather than PASS for a run that silently covered less.
+bool g_missingFixture = false;
 
 void check(bool ok, const std::string& what) {
   ++g_checks;
@@ -107,6 +111,7 @@ int main() {
     const auto bytes = readFile(dir + "/" + f.file, &ok);
     if (!ok) {
       std::printf("  (skipping %s: not present)\n", f.file);
+      g_missingFixture = true;
       continue;
     }
     auto song = decodeFf5SpcSong(bytes);
@@ -234,6 +239,7 @@ int main() {
       const auto bytes = readFile(std::string(dir) + "/" + ps.file, &ok);
       if (!ok) {
         std::printf("  (skipping: %s is not present)\n", ps.file);
+        g_missingFixture = true;
         continue;
       }
       const auto song = decodeFf5SpcSong(bytes);
@@ -304,6 +310,7 @@ int main() {
     const auto bytes = readFile(std::string(dir) + "/222 The Prelude.spc", &ok);
     if (!ok) {
       std::printf("  (skipping: 222 The Prelude.spc is not present)\n");
+      g_missingFixture = true;
     } else {
       const auto song = decodeFf5SpcSong(bytes);
       check(song.ok(), song.ok() ? "222 decodes for the pan-fade check"
@@ -359,6 +366,7 @@ int main() {
     const auto bytes = readFile(std::string(dir) + "/108 Victory's Fanfare.spc", &ok);
     if (!ok) {
       std::printf("  (skipping: 108 Victory's Fanfare.spc is not present)\n");
+      g_missingFixture = true;
     } else {
       const auto song = decodeFf5SpcSong(bytes);
       check(song.ok(), song.ok() ? "108 decodes for the snare-loop check"
@@ -572,6 +580,7 @@ int main() {
         const auto bytes = readFile(std::string(dir) + "/" + s.file, &ok3);
         if (!ok3) {
           std::printf("  (skipping: %s is not present)\n", s.file);
+          g_missingFixture = true;
           continue;
         }
         const auto song = decodeFf5SpcSong(bytes);
@@ -917,6 +926,7 @@ int main() {
     const auto bytes = readFile(dir + "/107 The Battle.spc", &fixtureOk);
     if (!fixtureOk) {
       std::printf("  (skipping: 107 The Battle.spc is not present)\n");
+      g_missingFixture = true;
     } else {
       const auto song = decodeFf5SpcSong(bytes);
       if (!song.ok()) {
@@ -1357,6 +1367,7 @@ int main() {
       }
     } else {
       std::printf("  NOTE  fixture missing; echo-state checks skipped\n");
+      g_missingFixture = true;
     }
   }
   //
@@ -1384,6 +1395,7 @@ int main() {
         readFile(dir + "/101 Ahead on our Way.spc", &fixtureOk);
     if (!fixtureOk) {
       std::printf("  (skipping: 101 Ahead on our Way.spc is not present)\n");
+      g_missingFixture = true;
     } else {
       const auto bankSong = decodeFf5SpcSong(bankBytes);
       if (!bankSong.ok()) {
@@ -1500,6 +1512,7 @@ int main() {
         readFile(dir + "/121 Royal Palace.spc", &fixtureOk);
     if (!fixtureOk) {
       std::printf("  (skipping: 121 Royal Palace.spc is not present)\n");
+      g_missingFixture = true;
     } else {
       const auto song = decodeFf5SpcSong(bytes);
       if (!song.ok()) {
@@ -1576,5 +1589,9 @@ int main() {
                          " are shorter than every FF7 length and are absorbed by the remainder)");
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+  if (g_failures == 0 && g_missingFixture) {
+    std::printf("SKIP: at least one named FF5SNES fixture was absent, so coverage was partial\n");
+    return 3;
+  }
   return g_failures == 0 ? 0 : 1;
 }
