@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 617> kCatalog = {{
+inline constexpr std::array<Entry, 619> kCatalog = {{
     {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
     {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
     {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
@@ -64,6 +64,7 @@ inline constexpr std::array<Entry, 617> kCatalog = {{
     {"driver.alloc.lowest", "no mapping: the lowest-priority free channel is used, whichever track it is", "対応付けなし: 空きチャンネルのうち最も優先度の低いものを、トラックに関係なく使います"},
     {"driver.alloc.onetoone", "tracks map to channels one to one", "トラックとチャンネルは 1 対 1 で対応します"},
     {"driver.change", "Change", "変更"},
+    {"driver.change.hint", "Driver migration is not implemented yet: changing the driver would need the song rewritten for another opcode set, so this button is a placeholder.", "ドライバーの移行はまだ実装されていません。別のドライバーへ変更するには曲を別のオペコード体系に書き換える必要があるため、このボタンはプレースホルダーです。"},
     {"driver.current", "Current Driver System", "現在のドライバーシステム"},
     {"driver.dialog.close", "Close", "閉じる"},
     {"driver.dialog.note", "Migration rewrites the song for another driver. It is not implemented yet, so this is a placeholder.", "移行は曲を別のドライバー向けに書き換えます。まだ実装されていないため、これはプレースホルダーです。"},
@@ -229,6 +230,7 @@ inline constexpr std::array<Entry, 617> kCatalog = {{
     {"keyboard.hint", "click a key to hear it. {count} sample(s) assigned, each marked at its own unity key.", "鍵をクリックすると鳴ります。サンプル {count} 個が割り当てられ、それぞれ基準鍵に印があります。"},
     {"keyboard.noassign", "no sample is assigned to this instrument, so no key has anything to play", "この楽器にはサンプルが割り当てられていないため、どの鍵も鳴りません"},
     {"keyboard.nobank", "no sample bank is loaded, so there is nothing to play", "サンプルバンクが読み込まれていないため、再生できません"},
+    {"keyboard.nodevice", "No audition output is available ({why}).", "試聴出力が利用できません（{why}）。"},
     {"keyboard.nofile", "the audition could not be written to {file}: {why}", "試聴用の音を {file} に書き出せませんでした: {why}"},
     {"keyboard.nosample", "this instrument has no sample assigned, so this key has nothing to play", "この楽器にはサンプルが割り当てられていないため、この鍵は鳴りません"},
     {"keyboard.one.to.one", "in this driver each track sounds on its own channel", "このドライバーでは、各トラックがそれぞれのチャンネルで鳴ります"},

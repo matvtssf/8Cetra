@@ -315,17 +315,17 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                     "QLabel { background: transparent; color: %1; }"
                     "QLabel#panelHeader { color: %2; font-weight: bold; font-size: 13px; text-transform: uppercase; }"
                     "QLabel#formLabel { color: %1; font-weight: 600; font-size: 11px; text-transform: uppercase; }"
-                    "QListWidget { background: %3; color: %2; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: 12px; selection-background-color: %6; selection-color: #ffffff; outline: none; }"
+                    "QListWidget { background: %3; color: %2; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: 12px; selection-background-color: %6; selection-color: %9; outline: none; }"
                     "QListWidget::item { padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
-                    "QListWidget::item:hover { background: %4; color: #ffffff; }"
-                    "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: #ffffff; font-weight: bold; }"
+                    "QListWidget::item:hover { background: %4; color: %9; }"
+                    "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %9; font-weight: bold; }"
                     "QLineEdit { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: 12px; }"
-                    "QLineEdit:focus { border: 1px solid %7; background: %4; color: #ffffff; }"
+                    "QLineEdit:focus { border: 1px solid %7; background: %4; color: %9; }"
                     "QSpinBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: 12px; }"
                     "QSpinBox:focus { border: 1px solid %7; background: %4; }"
                     "QToolButton { background: %8; color: %2; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: 11px; margin-right: 2px; }"
-                    "QToolButton:hover { background: %6; color: #ffffff; border-color: %7; }"
-                    "QToolButton:checked { background: %7; color: #ffffff; border: 1px solid %7; font-weight: bold; }")
+                    "QToolButton:hover { background: %6; color: %9; border-color: %7; }"
+                    "QToolButton:checked { background: %7; color: %9; border: 1px solid %7; font-weight: bold; }")
                     .arg(theme_.textDim.name(),         // %1
                          theme_.textPrimary.name(),     // %2
                          theme_.paneBg.name(),          // %3
@@ -333,7 +333,8 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                          theme_.border.name(),          // %5
                          theme_.controlBgHover.name(),  // %6
                          theme_.accent.name(),          // %7
-                         theme_.controlBg.name()));     // %8
+                         theme_.controlBg.name(),       // %8
+                         theme_.textOnAccent.name()));  // %9
   if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1, true));
   updateSummary();
 }

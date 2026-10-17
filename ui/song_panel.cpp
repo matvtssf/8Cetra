@@ -710,7 +710,7 @@ void SongPanel::applyStyle() {
       "QPushButton#songReverbButton, QPushButton#songChangeButton { background: %4; color: %6;"
       " border: 1px solid %3; border-radius: 2px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
       "QPushButton#songReverbButton:hover, QPushButton#songChangeButton:hover { background: %13;"
-      " border-color: %5; color: #ffffff; }"
+      " border-color: %5; color: %15; }"
       "QPushButton#songReverbButton:pressed, QPushButton#songChangeButton:pressed { background: %14; }"
 
       // General Text
@@ -729,7 +729,8 @@ void SongPanel::applyStyle() {
       .arg(theme_.textFaint.name())         // %11
       .arg(theme_.paneBg.name())            // %12
       .arg(theme_.controlBgHover.name())    // %13
-      .arg(theme_.controlBgPressed.name()); // %14
+      .arg(theme_.controlBgPressed.name())   // %14
+      .arg(theme_.textOnAccent.name());      // %15
 
   setStyleSheet(qss);
 }

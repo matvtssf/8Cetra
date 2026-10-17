@@ -303,12 +303,13 @@ class SquarePlayButton : public QToolButton {
     // The glyph IS the control; hover and the accent are the only two states that change anything, which is
     // the same relationship the transport's buttons have with their own bar.
     setStyleSheet(QStringLiteral("QToolButton#mapPlayButton { background: %1; color: %2;"
-                                 " border: none; padding: 0px; font-size: %4px; }"
-                                 "QToolButton#mapPlayButton:hover { background: %3; color: #ffffff; }"
-                                 "QToolButton#mapPlayButton[playing=\"true\"] { background: %5;"
-                                 " color: #ffffff; }")
+                                 " border: none; padding: 0px; font-size: %6px; }"
+                                 "QToolButton#mapPlayButton:hover { background: %3; color: %5; }"
+                                 "QToolButton#mapPlayButton[playing=\"true\"] { background: %4;"
+                                 " color: %5; }")
                       .arg(theme_.panelBg.name(), theme_.textPrimary.name(),
-                           theme_.controlBgHover.name(), theme_.accent.name())
+                           theme_.controlBgHover.name(), theme_.accent.name(),
+                           theme_.textOnAccent.name())
                       .arg(kGlyphPointSize));
   }
 
@@ -1758,9 +1759,17 @@ QString choosePsfSavePath(QWidget* parent, const QString& sourcePath, const QStr
   if (!psfSavePathOverride().isEmpty()) return psfSavePathOverride();
   const QFileInfo info(sourcePath);
   const QString suggested = info.absolutePath() + QLatin1Char('/') + suggestedName;
-  // Literal, not a catalog key, deliberately: a reconstruction must not invent a translation id.
-  return QFileDialog::getSaveFileName(parent, QStringLiteral("Export PSF"), suggested,
-                                      QStringLiteral("PSF files (*.minipsf *.psf)"));
+  // AUDIT UI-09: use the same catalogued title/filter and the same instance dialog helper as every other
+  // exporter. The literal `Export PSF` / `PSF files (...)` was the one dialog that stayed English in
+  // Japanese and could not preselect a name. The reconstruction comment that justified the literal is now
+  // obsolete: the catalog keys exist (io.title.exportPsf, io.filter.psf) and are already used by exportPsf.
+  QString chosen;
+  const QString filter = fileFilter(locText("io.filter.psf"), QStringLiteral("*.minipsf *.psf"));
+  if (!chooseSaveFile(parent, locText("io.title.exportPsf"), filter, QStringLiteral("minipsf"), suggested,
+                      chosen)) {
+    return {};
+  }
+  return chosen;
 }
 
 bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequence& edited,

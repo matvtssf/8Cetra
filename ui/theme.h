@@ -88,6 +88,9 @@ struct Theme {
   QColor textPrimary;
   QColor textDim;
   QColor textFaint;
+  // Text drawn ON an accent/selection fill. Added so the stylesheets that used to spell `#ffffff` can
+  // interpolate a token instead (audit UI-10 / the "one Theme, no colour literals" rule).
+  QColor textOnAccent;
 
   // interaction
   QColor accent;        // selection, the active tab, the playhead when idle

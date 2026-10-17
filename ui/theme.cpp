@@ -75,6 +75,7 @@ Theme Theme::dark() {
   t.textPrimary = rgb(kTextPrimary);
   t.textDim = rgb(kTextDim);
   t.textFaint = rgb(kTextFaint);
+  t.textOnAccent = QColor(255, 255, 255);
 
   t.accent = QColor(88, 148, 232);
   t.accentHover = QColor(116, 174, 250);

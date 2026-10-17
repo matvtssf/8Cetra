@@ -911,3 +911,8 @@ songlist.unsaved.cancel = Cancel
 map.reverb = REVERB
 map.reverb.hint = The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.
 map.reverb.none = None (Bypassed)
+# AUDIT UI-11: used by the retired Win32 shell's failure paths. They were absent from both catalogs, so a
+# missing backend or a refused driver change rendered as the literal key (⟦keyboard.nodevice⟧) -- exactly
+# when the user needed the sentence.
+keyboard.nodevice = No audition output is available ({why}).
+driver.change.hint = Driver migration is not implemented yet: changing the driver would need the song rewritten for another opcode set, so this button is a placeholder.
