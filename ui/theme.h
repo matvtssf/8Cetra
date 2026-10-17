@@ -214,6 +214,9 @@ struct Theme {
   [[nodiscard]] QColor slurHeldColour(int track) const;
 
   QFont uiFont(int pointSizeDelta = 0, bool bold = false) const;
+  // AUDIT UI-25: the MML pane's monospaced face and point size lived in mml_view.cpp. One Theme means one
+  // place for the family and the size, even when the family is the OS's fixed font.
+  [[nodiscard]] static QFont monoFont();
   QString uiFontFamily;
 
   // THE SHARED STYLESHEET FOR A MODAL DIALOG.

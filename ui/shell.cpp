@@ -945,8 +945,7 @@ class FilePane : public QFrame {
       // edge. Expressed as the label's own vertical margins because the grid gives each caption one cell; the
       // value matches the pane's bottom padding so the two halves of the gap are the same size.
       label->setContentsMargins(0, 6, 0, 6);
-      QFont small = label->font();
-      small.setPointSize(7);
+      QFont small = theme_.uiFont(-2);  // caption size decided by Theme, not a literal (audit UI-25)
       label->setFont(small);
       grid->addWidget(label, 1, index);
       // KEPT, so a language change can re-word the caption. The bug this closes: these four labels were

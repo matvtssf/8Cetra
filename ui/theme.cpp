@@ -3,6 +3,7 @@
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/view/piano_roll.h"
 
+#include <QFontDatabase>
 #include <array>
 
 namespace akseq::ui {
@@ -52,6 +53,14 @@ QFont Theme::uiFont(int pointSizeDelta, bool bold) const {
   QFont f(uiFontFamily.isEmpty() ? QStringLiteral("Segoe UI") : uiFontFamily);
   f.setPointSizeF(qMax(6.0, 9.0 + pointSizeDelta));
   if (bold) f.setWeight(QFont::DemiBold);
+  return f;
+}
+
+QFont Theme::monoFont() {
+  // The system fixed face, because the MML document is a column of aligned tokens. The size lives here so a
+  // pane does not carry its own 9.5 (audit UI-25).
+  QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+  f.setPointSizeF(9.5);
   return f;
 }
 

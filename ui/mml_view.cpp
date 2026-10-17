@@ -17,9 +17,9 @@ MmlView::MmlView(QWidget* parent) : QPlainTextEdit(parent) {
   setLineWrapMode(QPlainTextEdit::NoWrap);
   setFrameShape(QFrame::NoFrame);
   // A monospaced face, because the document is a column of aligned tokens and a proportional face
-  // would destroy the alignment the format depends on being readable.
-  QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-  mono.setPointSizeF(9.5);
+  // would destroy the alignment the format depends on being readable. Face and size come from Theme
+  // (audit UI-25), not from a literal here.
+  QFont mono = Theme::monoFont();
   setFont(mono);
   setTabStopDistance(4 * QFontMetricsF(mono).horizontalAdvance(QLatin1Char(' ')));
 }
