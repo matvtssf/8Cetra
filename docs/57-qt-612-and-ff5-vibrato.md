@@ -821,3 +821,61 @@ the builder's helper, so the check cannot agree with a bug in it.
   dull or click — the wrap is now phase-exact, which is the part that was wrong.
 * `storedRateHz` is now a field FF5's bank depends on; a future change that resamples without folding the rate
   would be silent except for the tuning check, which is why it removes the fold explicitly.
+
+## 16. FF4's sample loops now use the same exact schema, with its warm-up copy kept
+
+The user, after FF5 improved: *"We need to do FF4 too, by the way, just to make sure its samples are still fully
+superior."* FF4 was the last builder on the OLD scheme, and it was the worst case of it: `chooseLoopRepeats`
+lengthened a short loop until the 28-sample block grid's error was small, and the residual was paid as a cents
+correction on the articulation. Measured on that scheme: the **flute and guitar -417.5 cents (four semitones)**,
+the bass wavetable -97.5, the trumpet +80.5.
+
+### 16.1 What changed
+
+FF4 now uses the same schema as FF5 (`docs/57` section 15) and FF6: both loop ends land exactly on the PSX grid
+with the RATE as the dependent variable, whole body copies are appended as the grid requires, and the stored
+rate is folded into the articulation's `unityKey`/`fineTuneCents`. There is no length error left to correct.
+
+**Measured after: all 22 FF4 articulations are stored off 44100 Hz, 0 rows carry a loop pitch correction, and the
+bank is 150,208 bytes of SPU-ADPCM** (inside the existing 160 KB ceiling; the pre-extension bank was 104 KB).
+
+### 16.2 FF4 keeps its warm-up copy, and the plan accounts for it
+
+The encoder carries the ADPCM predictor's two-sample history from block to block, so the block at the loop start
+would otherwise be encoded with the history the ATTACK left, while the player arrives at the wrap with the
+loop's own history -- a click every loop, which is what "the flute is still not looping correctly" was. FF4's
+builder already put a warm-up copy at the front and started the loop one copy in.
+
+That is GEOMETRY, not a detail, so `ff4PlanExactLoop` solves for a loop that begins `attack + 1 body` and ends at
+`attack + (repeats + 1) bodies`. `repeats == 1` is the ROM's own loop content, unchanged.
+
+### 16.3 Shared, not copied
+
+The divisor-grid search that makes FF4 and FF5 solvable was extracted to `chooseDivisorGridRate`, and FF5's
+planner was refactored onto it. FF4 has its own geometry-aware planner on top. FF6's builder remains
+byte-identical to HEAD: the helpers are new code placed ABOVE both old builders rather than edits to FF6.
+
+### 16.4 Tests: four expectations changed because the schema changed them
+
+Each one was rewritten to the new invariant, not relaxed to make a change pass:
+
+* `flute.loopRepeats > 1` became an EXACTNESS assertion. The flute now needs no extension at all -- the rate
+  alone lands its two-block loop on the grid -- and its length error and correction are both 0.
+* The "long loops are never repeated" pin became "no looped row carries a correction, and every stored rate is
+  in the band". Extension is now a property of the loop's gcd, not of its length, so the old invariant was
+  describing the old chooser.
+* The dbass periodicity formula now uses the row's own stored rate instead of a hard-coded 44100/32000.
+* The articulation-tuning pin now includes the rate fold, restated independently as `ff6_tuning.cpp` does.
+
+Results: `ff4_import` **1250 checks, 0 failures**; `akao_bank_collections` **649 checks, 0 failures**, including
+"from RAM: 22/22 articulation(s) decode back above 18 dB" (the reference is now resampled to each row's stored
+rate, so the SNR means what it claims); `ctest` **85/85**; zero warnings.
+
+### 16.5 Still open
+
+* FF4's bank relies on `storedRateHz` exactly as FF5's and FF6's do. A future change that resamples without
+  folding the rate would be caught by `akao_bank_collections`' register check (register = 0x1000 * R / 44100 at
+  the row's key) and by the tuning pins.
+* `dist` repackaging after this commit is pending: a running `akseq-qt.exe` from another job holds the link
+  (`LNK1104`), and that process is not mine to kill. The source, the tests and the `build-ui` binary are at this
+  commit; the packaged copy lags by one relink.
