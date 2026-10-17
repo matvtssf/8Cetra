@@ -11,7 +11,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 
 | Report | Fixed | Open / deferred |
 |---|---:|---:|
-| `02-core-bugs.md` | **19 / 20** | CORE-11 (generated table in public header) — deliberate refactor deferred |
+| `02-core-bugs.md` | **20 / 20** | — |
 | `03-ui-app-bugs.md` | **23 / 27** | UI-04 remainder (render still on the GUI thread), UI-22/25 |
 | `04-tests-tools-build-bugs.md` | **28 / 55** | H-04 remainder (root files kept locally) and the remaining MEDIUM/LOW |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
@@ -28,7 +28,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | CORE-06/10/13/14 | `flatten()` bounds before allocation; `_lib` traversal refused; `_libN` gaps kept; duplicate tag removed | `8ad61f6` |
 | CORE-07/09/12/17/18/20 | coverage read bound; trace seqlock re-check; dead `loopTick()` removed; direct-articulation validated; atomic voice pitches; WAV size guard | `95749ee` |
 | CORE-08/15/16 | BRR scan bounded + no re-walk of accepted payloads; impossible 0xE4-0xE7 cases removed; dead transpose bookkeeping removed | `5f042af` |
-| CORE-19/11 | open — CORE-11 is a compile-time refactor, CORE-19's derivation is unused but correct | — |
+| CORE-11 | the 960 KB generated FF5 table is now owned by one data `.cpp` and exposed through spans under the old names; the public header carries only record types and small constants, and the generator applies the split so regeneration cannot revert it | `bd7a7fd` |
 
 ### UI/app (report 03)
 
@@ -134,9 +134,8 @@ AGENTS.md 6a instead. Docs de-bloat is the remaining cleanup item.
 - UI-04 remainder: the key-off render no longer holds the audio mutex, but it is still on the GUI thread —
   a pending-swap handshake with `mixAudition` would move it fully off. UI-22 (giant `main()`), UI-25
   remainder (literal `font-size: Npx` values in the stylesheets).
-- 04 S-02 (patch scripts that rewrite sources; they live in untracked `scratch/`), H-01/H-04 (root `.obj`
-  and root clutter — deletion-only, part of the cleanup programme below).
-- CORE-11 (generated FF5 table in a public header).
-- The cleanup programme from report 01 (dist rotation, scratch archive, stale build trees, root `.obj`,
-  LOOPAUDITION, `test.cwz`, docs de-bloat, untracking) — queued and waiting for the user's go-ahead;
-  nothing has been deleted.
+- 04 S-02 (patch scripts that rewrite sources; they live in untracked `scratch/`), H-04 remainder (root files
+  kept locally).
+- Docs de-bloat: one-line index, `docs/STATE.md`, archive the historical docs, TOCs. The rest of the
+  cleanup programme (dist, build trees, root `.obj`, LOOPAUDITION, `test.cwz`, scratch retention) is done
+  and recorded above.
