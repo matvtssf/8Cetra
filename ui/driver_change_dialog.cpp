@@ -1,4 +1,5 @@
 #include "driver_change_dialog.h"
+#include "dialog_chrome.h"
 
 #include "akseq/config/driver.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — the driver names are CATALOG keys, resolved here
@@ -34,11 +35,7 @@ DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QD
   dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
   topRow->addWidget(dialogTitle);
   topRow->addStretch(1);
-  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  auto* closeBtn = makeModalCloseButton(this);
   topRow->addWidget(closeBtn);
   column->addLayout(topRow);
 

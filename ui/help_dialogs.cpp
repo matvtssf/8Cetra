@@ -1,4 +1,5 @@
 #include "help_dialogs.h"
+#include "dialog_chrome.h"
 
 #include <QDialogButtonBox>
 #include <QFont>
@@ -31,11 +32,7 @@ QHBoxLayout* makeHeaderRow(QDialog* dialog, const QString& title) {
   topRow->addWidget(titleLabel);
   topRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("✕"), dialog);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
-  QObject::connect(closeBtn, &QPushButton::clicked, dialog, &QDialog::reject);
+  auto* closeBtn = makeModalCloseButton(dialog);
   topRow->addWidget(closeBtn);
 
   return topRow;

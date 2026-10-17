@@ -1,4 +1,5 @@
 #include "song_list_dialog.h"
+#include "dialog_chrome.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
@@ -7,6 +8,8 @@
 #include "akseq/loc/loc.h"
 #include "akseq/psf/psf_file.h"  // loadChain / flatten / parseTagSeconds: the same read openSong does
 
+#include <QComboBox>
+#include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -106,11 +109,7 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   titleRow->addWidget(prompt);
   titleRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), headerFrame);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  auto* closeBtn = makeModalCloseButton(this);
   titleRow->addWidget(closeBtn);
 
   headerLayout->addLayout(titleRow);
@@ -133,15 +132,32 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   list_->setFixedWidth(340);
   row->addWidget(list_);
 
-  // ---- the info column: what the selection is -------------------------------------------
+  // ---- the right column: split in half (top = info, bottom = output driver) -------------
+  auto* rightCol = new QVBoxLayout();
+  rightCol->setContentsMargins(0, 0, 0, 0);
+  rightCol->setSpacing(10);
+
+  // Top half: what's there now
   auto* infoPane = new QFrame(this);
   infoPane->setObjectName(QStringLiteral("songListInfo"));
   auto* infoColumn = new QVBoxLayout(infoPane);
-  infoColumn->setContentsMargins(16, 14, 16, 14);
-  infoColumn->setSpacing(10);
+  infoColumn->setContentsMargins(16, 12, 16, 12);
+  infoColumn->setSpacing(6);
   buildInfoColumn(infoColumn);
   infoColumn->addStretch(1);
-  row->addWidget(infoPane, 1);
+  rightCol->addWidget(infoPane, 1);
+
+  // Bottom half: new section asking what the output driver should be
+  auto* outputPane = new QFrame(this);
+  outputPane->setObjectName(QStringLiteral("songListOutputDriverPane"));
+  auto* outputColumn = new QVBoxLayout(outputPane);
+  outputColumn->setContentsMargins(16, 14, 16, 14);
+  outputColumn->setSpacing(8);
+  buildOutputDriverSection(outputColumn);
+  outputColumn->addStretch(1);
+  rightCol->addWidget(outputPane, 1);
+
+  row->addLayout(rightCol, 1);
 
   column->addLayout(row, 1);
 
@@ -176,6 +192,7 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
           "QLabel#songListTileCaption { color: %1; font-size: 10px; font-weight: bold; text-transform: uppercase; background: transparent; }"
           "QLabel#songListTileValue { color: %2; font-size: 15px; font-weight: bold; font-family: monospace; background: transparent; }"
           "QFrame#songListInfo { background: %3; border: 1px solid %4; border-radius: 3px; }"
+          "QFrame#songListOutputDriverPane { background: %3; border: 1px solid %4; border-radius: 3px; }"
           "QFrame#songListHero { background: transparent; border: none; padding: 2px 0px; }"
           "QFrame#songListTileContainer { background: transparent; border: none; }"
           "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 3px; }"

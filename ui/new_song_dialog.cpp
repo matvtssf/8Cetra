@@ -1,4 +1,5 @@
 #include "new_song_dialog.h"
+#include "dialog_chrome.h"
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/driver.h"
@@ -96,11 +97,7 @@ NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(pare
   topRow->addWidget(dialogTitle);
   topRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  auto* closeBtn = makeModalCloseButton(this);
   topRow->addWidget(closeBtn);
 
   column->addLayout(topRow);

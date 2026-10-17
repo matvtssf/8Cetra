@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 619> kCatalog = {{
+inline constexpr std::array<Entry, 621> kCatalog = {{
     {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
     {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
     {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
@@ -433,6 +433,8 @@ inline constexpr std::array<Entry, 619> kCatalog = {{
     {"songlist.hint", "Select a song to see its details.", "曲を選ぶと詳細が表示されます"},
     {"songlist.length", "LENGTH", "長さ"},
     {"songlist.offset", "ROM OFFSET", "ROM オフセット"},
+    {"songlist.output.prompt", "Select the output music system driver for the imported song:", "取り込む曲の出力音楽システムドライバを選択してください："},
+    {"songlist.output.title", "TARGET DRIVER", "ターゲットドライバ"},
     {"songlist.pane.hint", "Browse songs in the collection. Select a song to preview-play in sandbox.", "コレクション内の曲を一覧表示します。曲を選択するとサンドボックスで試聴再生します。"},
     {"songlist.pane.title", "SONG LIST", "曲一覧"},
     {"songlist.preview.play", "Play Preview", "試聴再生"},

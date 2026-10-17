@@ -1,4 +1,5 @@
 #include "export_dialog.h"
+#include "dialog_chrome.h"
 
 #include "akseq/loc/loc.h"
 
@@ -75,11 +76,7 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   titleRow->addWidget(headerTitle);
   titleRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("✕"), headerFrame);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  auto* closeBtn = makeModalCloseButton(this);
   titleRow->addWidget(closeBtn);
 
   headerLayout->addLayout(titleRow);

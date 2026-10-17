@@ -11,6 +11,7 @@
 // needs no special case for the dialog being dismissed.
 
 #include "io_dialogs.h"
+#include "dialog_chrome.h"
 
 #include "playback.h"  // the audition columns call playAuditionFromBank on the shell's own player
 
@@ -649,12 +650,8 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   topRow->addWidget(prompt);
   topRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), this);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
+  auto* closeBtn = makeModalCloseButton(this);
   closeBtn->setToolTip(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
   topRow->addWidget(closeBtn);
 
   col->addLayout(topRow);
@@ -859,11 +856,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   titleRow->addWidget(prompt);
   titleRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), headerFrame);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  auto* closeBtn = makeModalCloseButton(this);
   titleRow->addWidget(closeBtn);
 
   headerLayout->addLayout(titleRow);
@@ -1912,12 +1905,8 @@ UnsavedChangesDialog::UnsavedChangesDialog(const Theme& theme, QWidget* parent)
   topRow->addWidget(title);
   topRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), this);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
+  auto* closeBtn = makeModalCloseButton(this);
   closeBtn->setToolTip(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
   topRow->addWidget(closeBtn);
 
   col->addLayout(topRow);

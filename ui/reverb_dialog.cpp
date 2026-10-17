@@ -1,4 +1,5 @@
 #include "reverb_dialog.h"
+#include "dialog_chrome.h"
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
@@ -76,11 +77,7 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
   titleRow->addWidget(title);
   titleRow->addStretch(1);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("✕"), headerFrame);
-  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
-  closeBtn->setFixedSize(24, 24);
-  closeBtn->setCursor(Qt::PointingHandCursor);
-  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  auto* closeBtn = makeModalCloseButton(this);
   titleRow->addWidget(closeBtn);
 
   headerLayout->addLayout(titleRow);
