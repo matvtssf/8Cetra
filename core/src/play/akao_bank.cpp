@@ -1555,9 +1555,9 @@ double ff4DecayToSilenceMs(unsigned sampleRate, unsigned decayRate) noexcept {
 // ================================================================================================
 // THE EXACT LOOP SOLVE'S BOUNDS AND DIVISOR GRID, SHARED BY THE FF4 AND FF5 BUILDERS (FF6 keeps its
 // own copies: its builder is the reference schema and is not to be modified)
-// THESE MIRROR FF6'S BAND ON PURPOSE AND ARE DELIBERATELY DUPLICATED RATHER THAN SHARED. FF6's builder is the
-// reference implementation for this schema and is NOT to be modified, so the numbers are repeated here with
-// the derivation pointed at rather than factored out of FF6's code. The values and the reasoning are FF6's:
+// THESE MIRROR FF6'S BAND ON PURPOSE, AND ARE DELIBERATELY DUPLICATED RATHER THAN TAKEN FROM FF6'S CODE. FF6's
+// builder is the reference implementation for this schema and is NOT to be modified, so the numbers are
+// repeated here with the derivation pointed at rather than factored out of FF6's code.
 // `planExactLoop` reaches the PSX grid by one of two routes, route A keeping the source rate (32000, no
 // resampling, no pitch error) when the grid already allows it, and route B picking `R = 896000 /
 // gcd(start, total)`. A BRR loop start and length are both multiples of 16, so `g` is a multiple of 16 and the
@@ -1567,9 +1567,9 @@ double ff4DecayToSilenceMs(unsigned sampleRate, unsigned decayRate) noexcept {
 //
 // THE COPY BOUND IS A BOUND ON THE EXTENSION, NOT A FEATURE: the solver stops here and reports `solved =
 // false` rather than growing a sample without limit.
-constexpr double kFf5LoopRateMin = 24000.0;
-constexpr double kFf5LoopRateMax = 60000.0;
-constexpr std::size_t kFf5LoopMaxCopies = 40;
+constexpr double kExactLoopRateMin = 24000.0;
+constexpr double kExactLoopRateMax = 60000.0;
+constexpr std::size_t kExactLoopMaxCopies = 40;
 
 // ================================================================================================
 // FF5'S EXACT LOOP PLAN -- FF6'S SCHEMA WITH A WIDER CANDIDATE SEARCH
@@ -1601,7 +1601,7 @@ constexpr std::size_t kFf5LoopMaxCopies = 40;
     for (std::size_t divisor = 1; divisor <= common; ++divisor) {
       if (common % divisor != 0) continue;
       const double rate = static_cast<double>(kRateNumerator) / static_cast<double>(divisor);
-      if (rate < kFf5LoopRateMin || rate > kFf5LoopRateMax) continue;
+      if (rate < kExactLoopRateMin || rate > kExactLoopRateMax) continue;
       // PREFER THE RATE CLOSEST TO THE CARTRIDGE'S OWN 32000 Hz. It is the least rate conversion -- 32000
       // itself is route A, where no resampling happens at all -- so both the quality and the offset the
       // articulation has to carry are smallest. Ties go to the fewest appended copies.
@@ -1650,7 +1650,7 @@ struct DivisorGridRate {
   for (std::size_t divisor = 1; divisor <= common; ++divisor) {
     if (common % divisor != 0) continue;
     const double rate = static_cast<double>(kRateNumerator) / static_cast<double>(divisor);
-    if (rate < kFf5LoopRateMin || rate > kFf5LoopRateMax) continue;
+    if (rate < kExactLoopRateMin || rate > kExactLoopRateMax) continue;
     const double distance = std::abs(std::log2(rate / kSnesRate));
     if (best.ok && distance >= bestDistance - 1e-12) continue;
     best.ok = true;
@@ -1875,7 +1875,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     double storedRate = kSnesRate;
     if (looped && sourceLoop < source.size()) {
       const std::size_t loopSource = source.size() - sourceLoop;
-      ff4Plan = ff4PlanExactLoop(source.size(), sourceLoop, kFf5LoopMaxCopies);
+      ff4Plan = ff4PlanExactLoop(source.size(), sourceLoop, kExactLoopMaxCopies);
       if (ff4Plan.solved) {
         storedRate = ff4Plan.rate;
         loopRepeats = ff4Plan.copies;
@@ -2517,7 +2517,7 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
       // FF5's planner, not the shared one: it searches DIVISORS of the gcd (see `ff5PlanExactLoop`, where the
       // eleven rows the shorter search cannot place are named). The shared solver and FF6's builder are
       // untouched.
-      loopPlan = ff5PlanExactLoop(source.size(), sourceLoop, kFf5LoopMaxCopies);
+      loopPlan = ff5PlanExactLoop(source.size(), sourceLoop, kExactLoopMaxCopies);
       if (!loopPlan.solved) {
         // FAIL LOUDLY, exactly as FF6 does: shipping the row with the loop where it happens to land is the
         // defect being removed, and a click is not visible in any statistic this bank prints.
@@ -2525,9 +2525,9 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
           *detail = "FF5 bank: library row " + std::to_string(i + 1) + " (total " +
                     std::to_string(source.size()) + " samples, loop " + std::to_string(sourceLoop) +
                     ", body " + std::to_string(body) + ") has NO exact loop alignment within the rate band " +
-                    std::to_string(static_cast<int>(kFf5LoopRateMin)) + "-" +
-                    std::to_string(static_cast<int>(kFf5LoopRateMax)) + " Hz and " +
-                    std::to_string(kFf5LoopMaxCopies) +
+                    std::to_string(static_cast<int>(kExactLoopRateMin)) + "-" +
+                    std::to_string(static_cast<int>(kExactLoopRateMax)) + " Hz and " +
+                    std::to_string(kExactLoopMaxCopies) +
                     " appended copies, so the bank is refused rather than shipped with a click";
         }
         return nullptr;
