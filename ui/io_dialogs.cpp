@@ -40,7 +40,9 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMouseEvent>
+#include <QTimer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStringList>
@@ -160,9 +162,32 @@ void setError(QString* error, const akseq::base::Error& failure) {
 constexpr int kMaxTranspose = 48;
 
 // THE FLOOR FOR THE VALUE BOX, in pixels. Three characters ("-48") plus the stylesheet's padding and a
-// caret's worth of room: measured at 9pt it lands a little under this, and a value box that clips its own
-// widest legal value is worse than one that is 4px too wide.
-constexpr int kTransposeBoxMinWidth = 46;
+// caret's worth of room: sized comfortably so the widest value fits without clipping or obscuring.
+constexpr int kTransposeBoxMinWidth = 52;
+
+// Auto-select text on click/focus so typing immediately replaces the existing number.
+class TransposeInputFilter : public QObject {
+ public:
+  explicit TransposeInputFilter(QObject* parent = nullptr) : QObject(parent) {}
+
+ protected:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (event->type() == QEvent::FocusIn) {
+      if (auto* le = qobject_cast<QLineEdit*>(watched)) {
+        QTimer::singleShot(0, le, &QLineEdit::selectAll);
+      }
+    } else if (event->type() == QEvent::MouseButtonPress) {
+      if (auto* le = qobject_cast<QLineEdit*>(watched)) {
+        if (!le->hasFocus()) {
+          le->setFocus();
+          le->selectAll();
+          return true;
+        }
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+};
 
 // THE KEY A PREVIEW AUDITIONS ON, and the empty image the INPUT column passes. A preview is a single note
 // about one sample, not a phrase: middle C is the key a person expects to hear when they ask "what does this
@@ -768,8 +793,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                                " text-transform: uppercase; padding: 2px 4px; }"
                                "QLabel#mapRowLabel { color: %2; }"
                                "QSpinBox#mapTransposeBox { background: %3; color: %2;"
-                               " border: 1px solid %4; border-radius: 2px; padding: 0px 4px; }"
-                               "QSpinBox#mapTransposeBox:focus { border: 1px solid %5; }")
+                               " border: 1px solid %4; border-radius: 2px; padding: 0px 2px; min-height: 22px; }"
+                               "QSpinBox#mapTransposeBox:focus { border: 1px solid %5; }"
+                               "QSpinBox#mapTransposeBox QLineEdit { background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px; color: %2; }")
                     .arg(theme.textDim.name(), theme.textPrimary.name(), theme.paneBg.name(),
                          theme.border.name(), theme.accent.name()));
 
@@ -1010,6 +1036,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     box->setKeyboardTracking(false);
     box->setAccelerated(true);
     box->setAlignment(Qt::AlignCenter);
+    if (auto* le = box->findChild<QLineEdit*>()) {
+      le->setAlignment(Qt::AlignCenter);
+      le->installEventFilter(new TransposeInputFilter(box));
+    }
     // THE RANGE COMES FROM THE CODE. The sentence used to say "-24 to +24" while the box allowed 48, so
     // the tooltip contradicted the control it described; a substitution cannot drift.
     box->setToolTip(QString::fromStdString(akseq::loc::tr(
@@ -1223,6 +1253,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       // about one row, and a second pass is a second chance for them to disagree.
       const auto box = transpose_.find(snesId);
       if (box != transpose_.end() && box->second != nullptr) {
+        box->second->interpretText();
         result_.transpose[snesId] = box->second->value();
       }
       // AND THE NOISE CHECKBOX, read in the same pass: ONE flag for the whole dialog, because there is one      // noise channel — false as soon as any of its rows is unchecked.
@@ -1238,12 +1269,22 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // with empty parts together to fit all tracks". It is OFFERED only by the FF8 caller, so the FF4/FF5/FF6
   // modals are byte-for-byte the dialogs they were.
   if (offerMergeTracks) {
+    // THE SAME SWITCH STYLE AS THE NES "noise" ROW. That control is a QCheckBox whose LABEL is on the LEFT
+    // and whose indicator is on the RIGHT (`Qt::RightToLeft` moves it there without a second widget), named
+    // `mapNoiseBox` and sized by the dialog sheet's checkbox rule. A bare full-width left-aligned checkbox
+    // read as a stray form control rather than part of this modal, so this option is built the same way,
+    // right-aligned like the row switches above it.
     auto* mergeRow = new QHBoxLayout();
+    mergeRow->addStretch(1);
     mergeTracksBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.mergeTracks")), this);
+    mergeTracksBox_->setObjectName(QStringLiteral("mapNoiseBox"));
+    mergeTracksBox_->setLayoutDirection(Qt::RightToLeft);
+    // The noise switch sits on the scroll area's pane surface, so its default control face blends in; this
+    // one sits on the dialog's own surface, where that same face shows as a pale strip around the label.
+    mergeTracksBox_->setStyleSheet(QStringLiteral("QCheckBox { background: transparent; }"));
     mergeTracksBox_->setChecked(mergeTracksDefault);
     mergeTracksBox_->setToolTip(QString::fromStdString(akseq::loc::tr("map.mergeTracks.desc")));
     mergeRow->addWidget(mergeTracksBox_);
-    mergeRow->addStretch(1);
     col->addLayout(mergeRow);
   }
 
