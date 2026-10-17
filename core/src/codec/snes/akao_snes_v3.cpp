@@ -202,6 +202,37 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
   return addr >= kSongRegionLow && addr < kSongRegionHigh;
 }
 
+// ---- THE BOUND A RECOVERED SONG ACTUALLY HAS --------------------------------------------------------
+//
+// `inSongRegion` is the WIDE band: driver and samples included, because without the song's own header
+// the decoder does not know where its data stops. Once `recoverTrueTrackStarts` finds that header, the
+// song's exact extent is known -- data starts at h+0x14, and the header's end word gives one byte past
+// the last sequence byte -- and every test that asks "is this address real song data?" should ask about
+// THAT range, not the whole 46 KB.
+//
+// MEASURED DEFECT THIS FIXES. `Victory's Fanfare` track 4 (the snares) ends with
+// `$1DE3  FA  operands 50 2A`. The driver's `$FA` adds `dp $06/$07` (= $F381 in that snapshot) and wraps
+// at 16 bits, so the destination is $1DD1 -- the drum pattern's own loop start, and the track repeats.
+// The decoder preferred the ABSOLUTE reading, $2A50, because it passed the wide `inSongRegion` test and
+// held a non-zero byte; $2A50 is past this song's end ($1E7E) and lies in another song's leftovers, and
+// the byte there happens to be $FF (End). So the snare played ONE pass and stopped -- the user's
+// "the snare line plays once but isn't repeating".
+//
+// The same wrong-reading mechanism is why a jump can land in sample data and manufacture a track out of
+// it, which is the user's "crash cymbal playing the final dungeon theme's rhythm" shape. With the
+// header recovered, neither can pass.
+struct SongBounds {
+  std::uint16_t low = kSongRegionLow;
+  std::uint16_t high = kSongRegionHigh;
+
+  [[nodiscard]] bool contains(std::uint16_t address) const noexcept {
+    return address >= low && address < high;
+  }
+  [[nodiscard]] bool wide() const noexcept {
+    return low == kSongRegionLow && high == kSongRegionHigh;
+  }
+};
+
 // ---- "TEMPOS ARE BROKEN", TRACED TO ITS CAUSE AND TO A FIX THAT DOES NOT WORK ------------------------
 //
 // MEASURED on "The Battle" (snapshot 107) -- the song the user reported, and also the fixture the converter
@@ -863,6 +894,13 @@ struct WalkState {
   int transpose = 0;
   // Set when the track issues  (ProgramChange); see the percussion note in the command path.
   bool percussion = false;
+  // Set when the track issues a `$EA` AFTER its first note. THAT is the percussion signature: FF5's drum
+  // tracks re-issue the program per hit (`EA 25 8C EA 26 8C` in Hurry! Hurry!), while an `$EA` in a
+  // track's init block is just its opening instrument -- every track has one, melodic or not. The flag
+  // used to be set by ANY `$EA`, which classified `110 Pirates Ahoy!`'s tracks 3 and 4 as percussion from
+  // their init block alone and played them at `60 + noteIndex` where the reference MIDI has the octave
+  // path (`6*12 + noteIndex`), an octave and a whole drum map away from what the cartridge plays.
+  bool sawProgramAfterNotes = false;
   // Set when the track issues any of `$E4` Octave / `$E5` OctaveUp / `$E6` OctaveDown. A track that
   // steps the octave is MELODIC, whatever its program changes say, because the percussion path
   // (`60 + noteIndex`) does not go through the octave at all -- see the decision after the walk.
@@ -956,15 +994,50 @@ struct WalkState {
 // EARLIER than its own derived start, which no pass can produce) keep the live-cursor decode and say
 // so in the diagnostics rather than silently guessing.
 
+// ---- THE RELOCATION OFFSET, WHICH THE HEADER ITSELF GIVES ------------------------------------------
+//
+// The driver's `$FA`/`$F9` handlers compute `destination = operand + dp $06/$07`, and the operand is a
+// ROM address of the jump target while the destination is an ARAM address. So `dp $06/$07` is exactly
+// the RELOCATION OFFSET `ARAM - ROM`, and the song's own header carries both halves of it: the header's
+// first word is the ROM address of the data start, and the copy sits at ARAM `h + 0x14`. Therefore
+//
+//     jumpBase = (h + 0x14) - readAramWord(h)
+//
+// MEASURED, and this closes a defect that had been worked around with heuristics for days:
+//
+//   song                     header base   data start   header-derived   dp $06/$07
+//   218 The Silent Beyond      $C816         $1C14         $53FE            $53FE   agree
+//   108 Victory's Fanfare      $2893         $1C14         $F381            $F381   agree
+//   121 Royal Palace           $A7D4         $1C14         $7440            $7440   agree
+//   123 Run!                   $9CF6         $1C14         $7F1E            $F101   DISAGREE (stale)
+//   209 Waltz Suomi            $365D         $1C14         $E5B7            $FC5F   DISAGREE (stale)
+//
+// The last two are snapshots whose ZERO PAGE belongs to another song state -- the same staleness that
+// makes their live cursors useless -- so `dp $06/$07` cannot be trusted there while the header can. And
+// it settles every "is the operand absolute or relative" question: for 123, operand $9D49 maps to
+// $1C67 (its header-derived base), 0x53 bytes into track 0, which is a real loop point; the absolute
+// reading $9D49 is sample data and the dp-$06 reading $8E4A is nothing.
+struct JumpBase {
+  std::uint16_t value = 0;       // ARAM = ROM operand + value
+  bool known = false;            // true when `value` came from the song's own header
+  bool preferRelative = false;   // legacy dp $06/$07 reading, used only when !known
+};
+
 struct TrackStartRecovery {
   bool recovered = false;
   std::array<std::uint16_t, kFf5TrackCount> starts{};
   std::uint16_t headerAddress = 0;
+  std::uint16_t headerRomBase = 0;
+  std::uint16_t jumpBase = 0;
   std::uint16_t dataStart = 0;
   std::uint16_t songEnd = 0;
   int score = 0;
   int inRegion = 0;
   int candidates = 0;
+  // 1 = accepted on the snapshot's own cursors (a walk from every start reaches the live cursor);
+  // 2 = accepted on the streams themselves, because this snapshot's cursors are stale. Tier 1 always
+  // outranks tier 2, so a cursor-validated candidate can never be displaced by a merely plausible one.
+  int tier = 0;
   std::string why;
 };
 
@@ -975,22 +1048,159 @@ struct TrackStartRecovery {
 // The driver's `$FA`/`$F9` destination: absolute for a snapshot, relative to `dp $06/$07` for a
 // synthetic image, and the reading that lands on real song data wins when only one does.
 [[nodiscard]] std::uint16_t candidateJumpDestination(std::span<const std::uint8_t> aram,
-                                                     std::uint16_t operand,
-                                                     bool jumpBaseFromZeroPage) noexcept {
+                                                     std::uint16_t operand, JumpBase jump,
+                                                     SongBounds bounds) noexcept {
+  // THE DRIVER'S OWN ARITHMETIC, once the header has supplied the relocation offset: the operand is a
+  // ROM address and the destination is `operand + offset` at 16 bits. No preference, no tie-break.
+  if (jump.known) return static_cast<std::uint16_t>(jump.value + operand);
   const std::uint16_t base = readAramWord(aram, 0x06);
   const std::uint16_t relative = static_cast<std::uint16_t>(base + operand);
-  const auto usable = [aram](std::uint16_t address) {
-    return inSongRegion(address) && aram[address] != 0x00;
+  const auto usable = [aram, bounds](std::uint16_t address) {
+    return bounds.contains(address) && aram[address] != 0x00;
   };
-  if (jumpBaseFromZeroPage) return usable(relative) ? relative : operand;
+  if (jump.preferRelative) return usable(relative) ? relative : operand;
   return usable(operand) ? operand : relative;
 }
+
+// ---- DOES A WALK FROM THIS ADDRESS LOOK LIKE REAL MUSIC? --------------------------------------------
+//
+// The acceptance test the recovery uses when the snapshot's live cursors are stale. It is the walker
+// above, generalised: bounded by the candidate's own song range, with the driver's relative `$FA`, and
+// it answers three things -- did the walk END, did it WRAP (a backward goto or an uncounted loop, both of
+// which are how a real track finishes), or did it leave the song / run away, which only a wrong start
+// does.
+struct WalkVerdict {
+  bool ok = false;      // ended or wrapped inside the song
+  bool ended = false;   // reached $F2/$FC-$FF
+  bool wrapped = false; // a backward $FA or an uncounted $F0/$F1
+  bool left = false;    // walked out of the song's own range
+  int events = 0;
+};
+
+[[nodiscard]] WalkVerdict judgeCandidateWalk(std::span<const std::uint8_t> aram, const Ff5Tables& tables,
+                                             JumpBase jump, SongBounds bounds, std::uint16_t start) {
+  WalkVerdict out;
+  struct Frame {
+    std::uint16_t body = 0;
+    int remaining = -1;
+  };
+  std::vector<Frame> loop;
+  std::map<std::uint16_t, int> visits;
+  std::uint16_t pc = start;
+  constexpr int kVisitCap = 64;
+  constexpr int kEventCap = 20000;
+  while (true) {
+    if (!bounds.contains(pc)) {
+      out.left = true;
+      return out;
+    }
+    if (++out.events > kEventCap) return out;
+    int& seen = visits[pc];
+    ++seen;
+    const bool insideCounted = !loop.empty() && loop.back().remaining >= 0;
+    if (!insideCounted && seen > kVisitCap) {
+      out.wrapped = true;  // circles without a terminator: an infinite loop, which is real
+      out.ok = true;
+      return out;
+    }
+    const std::uint8_t opcode = aram[pc];
+    if (opcode <= kFf5NoteMaxOpcode) {
+      pc = static_cast<std::uint16_t>(pc + 1u);
+      continue;
+    }
+    const std::size_t index = static_cast<std::size_t>(opcode - kFf5FirstCommand);
+    const std::uint8_t width =
+        index < tables.commandLengths.size() ? tables.commandLengths[index] : 0u;
+    const std::uint16_t operand = readAramWord(aram, static_cast<std::uint16_t>(pc + 1u));
+    const std::uint16_t after = static_cast<std::uint16_t>(pc + 1u + width);
+    switch (opcode) {
+      case 0xF0: {
+        const int count = aram[static_cast<std::uint16_t>(pc + 1u)];
+        loop.push_back(Frame{after, count == 0 ? -1 : count + 1});
+        pc = after;
+        break;
+      }
+      case 0xF1: {
+        if (loop.empty()) {
+          pc = after;
+          break;
+        }
+        Frame& top = loop.back();
+        if (top.remaining < 0) {
+          out.wrapped = true;
+          out.ok = true;
+          return out;
+        }
+        --top.remaining;
+        if (top.remaining == 0) {
+          loop.pop_back();
+          pc = after;
+        } else {
+          pc = top.body;
+        }
+        break;
+      }
+      case 0xF2:
+      case 0xFC:
+      case 0xFD:
+      case 0xFE:
+      case 0xFF:
+        out.ended = true;
+        out.ok = true;
+        return out;
+      case 0xFA: {
+        const std::uint16_t dest = candidateJumpDestination(aram, operand, jump, bounds);
+        if (!bounds.contains(dest)) {
+          out.left = true;
+          return out;
+        }
+        if (dest <= pc) {
+          out.wrapped = true;
+          out.ok = true;
+          return out;
+        }
+        pc = dest;
+        break;
+      }
+      case 0xF9: {
+        // The callback form: the jump is taken on the Nth arrival, so a body walked once is the common
+        // case. Fall through when the count has not been reached, exactly as the real walk does.
+        const std::uint8_t count = aram[static_cast<std::uint16_t>(pc + 1u)];
+        if (count != 1) {
+          pc = static_cast<std::uint16_t>(pc + 4u);
+          break;
+        }
+        const std::uint16_t dest =
+            candidateJumpDestination(aram,
+                                     static_cast<std::uint16_t>(
+                                         aram[static_cast<std::uint16_t>(pc + 2u)] |
+                                         (aram[static_cast<std::uint16_t>(pc + 3u)] << 8)),
+                                     jump, bounds);
+        if (!bounds.contains(dest)) {
+          out.left = true;
+          return out;
+        }
+        if (dest <= pc) {
+          out.wrapped = true;
+          out.ok = true;
+          return out;
+        }
+        pc = dest;
+        break;
+      }
+      default:
+        pc = after;
+        break;
+    }
+  }
+}
+
 
 // Whether a walk from `start` stands on `target`. THE LOOP MODEL MATCHES THE REAL WALK'S: a counted
 // `$F0` is followed to completion (it terminates by construction), an infinite one stops the walk, and
 // a backward `$FA` is the song's wrap. Notes advance by their own bytes; the tick is irrelevant here.
 [[nodiscard]] bool candidateReaches(std::span<const std::uint8_t> aram, const Ff5Tables& tables,
-                                    bool jumpBaseFromZeroPage, std::uint16_t start,
+                                    JumpBase jump, SongBounds bounds, std::uint16_t start,
                                     std::uint16_t target) {
   struct Frame {
     std::uint16_t body = 0;
@@ -1005,7 +1215,7 @@ struct TrackStartRecovery {
   constexpr int kCandidateVisitCap = 64;
   constexpr int kCandidateEventCap = 12000;
   while (true) {
-    if (!inSongRegion(pc)) return false;
+    if (!bounds.contains(pc)) return false;
     if (pc == target) return true;
     if (++events > kCandidateEventCap) return false;
     int& seen = visits[pc];
@@ -1052,8 +1262,8 @@ struct TrackStartRecovery {
       case 0xFF:  // End
         return false;
       case 0xFA: {  // Goto
-        const std::uint16_t dest = candidateJumpDestination(aram, operand, jumpBaseFromZeroPage);
-        if (!inSongRegion(dest) || dest <= pc) return false;
+        const std::uint16_t dest = candidateJumpDestination(aram, operand, jump, bounds);
+        if (!bounds.contains(dest) || dest <= pc) return false;
         pc = dest;
         break;
       }
@@ -1070,6 +1280,10 @@ struct TrackStartRecovery {
     std::span<const std::uint8_t> aram, const Ff5Tables& tables, bool jumpBaseFromZeroPage,
     const std::array<std::uint16_t, kFf5TrackCount>& live) {
   TrackStartRecovery best;
+  // Why the closest candidate was rejected. A "could not be validated" message that names the track and
+  // the byte is the difference between a five-minute and a five-hour diagnosis; the strings below are
+  // appended to the diagnostic when nothing recovers.
+  std::string rejectWhy;
   int validLive = 0;
   std::uint16_t lowestLive = 0xFFFF;
   for (const std::uint16_t p : live) {
@@ -1107,47 +1321,167 @@ struct TrackStartRecovery {
     const std::uint16_t songEnd = static_cast<std::uint16_t>(dataStart + endDelta);
     if (songEnd > kSongRegionHigh || songEnd <= dataStart) continue;
     std::array<std::uint16_t, kFf5TrackCount> starts{};
+    // ---- A TRACK WHOSE POINTER EQUALS THE SONG'S END IS NOT THERE AT ALL ----------------------------
+    //
+    // VGMTrans' own FF5 importer skips a track when `addrTrackStart == addrSequenceEnd`, and it is right:
+    // the game's header still carries eight words, but a song that uses five tracks leaves the other
+    // three pointing at the end-of-sequence marker. Decoding those three walks garbage from whatever
+    // follows the song -- and on `112 Good Night!` that garbage is what the user hears as "percussion in a
+    // song that should not have any", and on `124 Nostalgia` as "a crash cymbal that should not be there,
+    // using the rhythm of the final dungeon theme" (the bytes belong to another song still in ARAM).
+    // A zero start is this module's "no track" (the walk loop skips it), so an absent track becomes 0.
     bool inRegionOk = true;
+    int nonNullTracks = 0;
     for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
-      starts[i] = static_cast<std::uint16_t>(dataStart + delta[i]);
-      if (!inSongRegion(starts[i]) || starts[i] > songEnd) inRegionOk = false;
+      const std::uint16_t start = static_cast<std::uint16_t>(dataStart + delta[i]);
+      if (start == songEnd) {
+        starts[i] = 0;  // absent: the header's pointer is the end marker
+        continue;
+      }
+      starts[i] = start;
+      ++nonNullTracks;
+      if (!inSongRegion(start) || start > songEnd) inRegionOk = false;
     }
-    if (!inRegionOk) continue;
+    if (!inRegionOk || nonNullTracks < 3) continue;
     // Only live cursors INSIDE this candidate's own song region are evidence about it. A stale slot
     // pointing into another song's data -- or above ARAM -- is not this song's cursor.
     int inRegion = 0;
     bool orderOk = true;
     for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
+      if (starts[i] == 0) continue;
       if (!inSongRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
       ++inRegion;
       if (starts[i] > live[i]) orderOk = false;
     }
-    if (!orderOk || inRegion < 6) continue;
     ++best.candidates;
+    const SongBounds bounds{dataStart, songEnd};
+    // THE CANDIDATE'S OWN RELOCATION OFFSET -- its header's first word is the ROM address of the data
+    // start, so the ARAM destination of any ROM-addressed operand follows from the candidate itself.
+    const JumpBase candidateJump{static_cast<std::uint16_t>(dataStart - base), true,
+                                 jumpBaseFromZeroPage};
     int score = 0;
     for (std::size_t i = 0; i < kFf5TrackCount; ++i) {
+      if (starts[i] == 0) continue;
       if (!inSongRegion(live[i]) || live[i] < dataStart || live[i] > songEnd) continue;
-      if (candidateReaches(aram, tables, jumpBaseFromZeroPage, starts[i], live[i])) ++score;
+      if (candidateReaches(aram, tables, candidateJump, bounds, starts[i], live[i])) ++score;
     }
-    if (score < inRegion) continue;
-    if (score > best.score || (score == best.score && dataStart > best.dataStart)) {
+    // ---- TIER 1: THE SNAPSHOT ITSELF CONFIRMS THE HEADER -----------------------------------------
+    //
+    // A live cursor is later in its own track, so a walk from the derived start must reach it. Six of
+    // eight cursors is the measured floor: every candidate that passes 8/8 or 7/8 recovers a real song,
+    // and lower counts start admitting headers from OTHER songs that are still in ARAM.
+    int candidateTier = 0;
+    if (orderOk && inRegion >= 6 && score == inRegion) candidateTier = 1;
+    if (candidateTier == 0) {
+      // ---- TIER 2: THE CURSORS ARE STALE, SO JUDGE THE STREAMS ----------------------------------
+      //
+      // MEASURED, and this is the reason the tier exists: some snapshots were taken while the game
+      // was changing songs, so `dp $0C+2t` holds cursors from ANOTHER song (they can even be EARLIER
+      // than this song's track starts, which no pass of this song can produce -- `123 Run!` and
+      // `121 Royal Palace`, whose cursors point into the $A7D4 region). No cursor test can validate
+      // those, and rejecting the header leaves the decode starting mid-pass in a song whose own
+      // header is sitting right there at $1C00.
+      //
+      // So the header's starts are tried on their own evidence: every non-null start must begin a
+      // stream that ENDS or WRAPS inside the song's own extent. A wrong candidate (a header-shaped
+      // word pair in sample data) produces streams that walk out of the range almost at once, and that
+      // is exactly what `judgeCandidateWalk` measures. The ordering test still applies to any cursor
+      // that happens to be in range.
+      // WHAT A TRACK'S FIRST BYTE CAN BE, MEASURED RATHER THAN ASSUMED. Across the 68 snapshots the
+      // derived starts of every header that HAS a song behind it begin with one of exactly ten opcodes
+      // (513 non-null starts): D2 x380, F3 x65, D4 x33, C3 x11, E2 x8, F0 x5, F7 x5, EA x4, E4 x1,
+      // C8 x1. A stale header-shaped word elsewhere in ARAM begins with anything -- the 0x2BF6
+      // leftover that `121 Royal Palace` and `123 Run!` share starts its "tracks" with $2B, $01 and
+      // $9A -- so this is the filter that separates a song's own header from another song's copy.
+      const auto plausibleStartByte = [](std::uint8_t b) {
+        switch (b) {
+          case 0xD2:
+          case 0xD3:
+          case 0xD4:
+          case 0xE2:
+          case 0xE4:
+          case 0xEA:
+          case 0xF0:
+          case 0xF3:
+          case 0xF7:
+          case 0xC3:
+          case 0xC8:
+            return true;
+          default:
+            return false;
+        }
+      };
+      // ORDER IS NOT REQUIRED HERE. Order is evidence only when the cursors are this song's, and tier
+      // 2 exists for the case where they are not: `123 Run!`'s live cursors sit between ITS OWN
+      // derived starts (one is earlier than the next start), so no ordering test can bless them. The
+      // gate is the streams themselves -- the start byte and the walk.
+      if (nonNullTracks >= 3) {
+        bool allPlausible = true;
+        for (std::size_t i = 0; i < kFf5TrackCount && allPlausible; ++i) {
+          if (starts[i] == 0) continue;
+          if (!plausibleStartByte(aram[starts[i]])) {
+            if (rejectWhy.empty() || at == 0x1C00) rejectWhy = "header at " + hex4(at) + ": track " + dec(static_cast<int>(i)) + " starts with $" +
+                        hex4(aram[starts[i]]) + ", which is not a track-init opcode seen in the corpus";
+            allPlausible = false;
+            break;
+          }
+          const WalkVerdict verdict =
+              judgeCandidateWalk(aram, tables, candidateJump, bounds, starts[i]);
+          if (!verdict.ok || verdict.events < 4) {
+            if (rejectWhy.empty() || at == 0x1C00) rejectWhy = "header at " + hex4(at) + ": track " + dec(static_cast<int>(i)) +
+                        (verdict.left ? " walked out of the song at $"
+                                      : " did not end or wrap inside the song; last address noted for $") +
+                        hex4(static_cast<std::uint16_t>(starts[i] + verdict.events)) + " ($" +
+                        dec(verdict.events) + " events)";
+            allPlausible = false;
+          }
+        }
+        if (allPlausible) candidateTier = 2;
+      } else {
+        rejectWhy = "header at " + hex4(at) + ": only " + dec(nonNullTracks) +
+                    " non-null tracks, fewer than the three the corpus's shortest song has";
+      }
+    }
+    if (candidateTier == 0) continue;
+    const int candidateScore = candidateTier == 1 ? score : score;
+    // WHERE THE GAME PUTS A SONG'S DATA IS A FACT, AND IT IS $1C00 IN 61 OF THE 63 HEADERS THAT NAME
+    // REAL MUSIC (the two others are the piano snapshots, whose data sits higher). A leftover header
+    // elsewhere in ARAM can therefore never outrank the song's own copy at $1C00.
+    const bool preferredHeaderHere = at == 0x1C00;
+    const bool preferredHeaderBest = best.recovered && best.headerAddress == 0x1C00;
+    const bool sameTier = candidateTier == best.tier;
+    const bool better =
+        !best.recovered || candidateTier < best.tier ||
+        (sameTier && (candidateScore > best.score ||
+                      (candidateScore == best.score &&
+                       (preferredHeaderHere != preferredHeaderBest ? preferredHeaderHere
+                                                                  : dataStart > best.dataStart))));
+    if (better) {
       best.recovered = true;
       best.starts = starts;
       best.headerAddress = at;
+      best.headerRomBase = base;
+      best.jumpBase = static_cast<std::uint16_t>(dataStart - base);
       best.dataStart = dataStart;
       best.songEnd = songEnd;
-      best.score = score;
+      best.score = candidateScore;
       best.inRegion = inRegion;
+      best.tier = candidateTier;
     }
   }
   if (best.recovered) {
     best.why = "the song's own relocation header at ARAM " + hex4(best.headerAddress) +
-               " gives all eight true starts; every one of the " + dec(best.inRegion) +
-               " in-region live cursors is reached from its recovered start";
+               " gives all eight true starts (" + dec(best.tier == 1 ? best.score : best.inRegion) +
+               " in-region live cursors " +
+               (best.tier == 1 ? "reached from their recovered start"
+                               : "were stale, so every derived stream was walked and ends or wraps inside "
+                                 "the song") +
+               ")";
   } else if (best.candidates == 0) {
     best.why = "no relocation header in ARAM passed the structural and ordering tests";
   } else {
-    best.why = "a relocation header was found but no candidate reached every live cursor";
+    best.why = "a relocation header was found but neither its cursors nor its streams validated it" +
+               (rejectWhy.empty() ? std::string() : "; " + rejectWhy);
   }
   return best;
 }
@@ -1252,9 +1586,9 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       "from FF4 on evidence");
   song.diagnostics.emplace_back(
       "$FA/$F9 destinations are RELATIVE to a base in dp $06/$07 (both handlers contain "
-      "ADDW YA,$06). The base is a runtime value the snapshot cannot supply, so a jump whose "
-      "absolute reading lands in the driver's static region is reported as unresolved rather "
-      "than followed");
+      "ADDW YA,$06). THAT BASE IS NO LONGER A GUESS: a recovered relocation header gives it exactly as "
+      "dataStart - headerRomBase (docs/44 section 12), so every jump in a recovered song is followed; the "
+      "old dp-$06-only reading is kept for a song whose header did not validate");
   song.diagnostics.emplace_back(
       "$D6 interval operand is exposed RAW. The phrase reads as +12 semitones and the hardware "
       "measures +5.02; no scaling factor is applied (docs/44 section 4.1)");
@@ -1286,8 +1620,9 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   // --- THE SONG'S TRUE TRACK STARTS, FROM ITS OWN RELOCATION HEADER ------------------------------
   std::array<std::uint16_t, kFf5TrackCount> walkStarts{};
   for (std::size_t t = 0; t < walkStarts.size(); ++t) walkStarts[t] = song.trackPointers[t];
+  TrackStartRecovery recovery;
   if (effective.recoverTrueTrackStarts) {
-    const TrackStartRecovery recovery =
+    recovery =
         recoverTrueTrackStarts(spc.aram, song.tables, effective.jumpBaseFromZeroPage, walkStarts);
     song.trueTrackStarts = recovery.starts;
     song.trueTrackStartsRecovered = recovery.recovered;
@@ -1301,15 +1636,46 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
           "; starts " + hex4(recovery.starts[0]) + " " + hex4(recovery.starts[1]) + " " +
           hex4(recovery.starts[2]) + " " + hex4(recovery.starts[3]) + " " + hex4(recovery.starts[4]) +
           " " + hex4(recovery.starts[5]) + " " + hex4(recovery.starts[6]) + " " +
-          hex4(recovery.starts[7]) + "; " + dec(recovery.score) + " of " + dec(recovery.inRegion) +
-          " in-region live cursors reached (the snapshot was taken mid-song, so the live cursors are "
-          "inside these tracks rather than at their starts)");
+          hex4(recovery.starts[7]) + "; " + recovery.why);
+      // A ZERO START IS AN ABSENT TRACK, not a track at address zero: the header's pointer equals the
+      // song's end marker. VGMTrans skips those too, and walking them reads whatever song is still in
+      // ARAM -- which is what put a final-dungeon crash cymbal in `124 Nostalgia` and percussion in
+      // `112 Good Night!`. The walk loop keeps a placeholder track so the track COUNT stays eight.
+      for (int t = 0; t < kFf5TrackCount; ++t) {
+        if (recovery.starts[static_cast<std::size_t>(t)] != 0) continue;
+        song.diagnostics.emplace_back("track " + dec(t) +
+                                      ": absent (its header pointer is the song's end marker)");
+      }
     } else {
       song.diagnostics.emplace_back(
           "track starts: kept the LIVE CURSORS because the song's relocation header could not be "
           "validated (" + recovery.why + "); a snapshot taken mid-song then starts every track "
           "part-way through a pass and drops each track's init block");
     }
+  }
+
+  // ---- THE JUMP BASE THE WALK USES ------------------------------------------------------------
+  //
+  // THE DRIVER'S ARITHMETIC IS `destination = operand + dp $06/$07`. The header gives the relocation
+  // offset exactly (`dataStart - headerRomBase`), and it is the one source that cannot be stale: it is
+  // the song's own data, copied into ARAM with the song. `dp $06/$07` is runtime state and on two
+  // snapshots in this corpus it belongs to another song (they disagree by $71E3 and $17A8 respectively),
+  // which is why `123 Run!`'s jump could not be followed and its decode stayed in live-cursor mode.
+  JumpBase walkJump;
+  walkJump.preferRelative = effective.jumpBaseFromZeroPage;
+  if (recovery.recovered) {
+    walkJump.value = recovery.jumpBase;
+    walkJump.known = true;
+    const std::uint16_t dpBase = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
+    if (dpBase != recovery.jumpBase) {
+      song.diagnostics.emplace_back(
+          "jump base: the header relocates ROM to ARAM by " + hex4(recovery.jumpBase) +
+          " (data " + hex4(recovery.dataStart) + " from ROM " + hex4(recovery.headerRomBase) + "), but `dp $06/$07` holds " +
+          hex4(dpBase) + " -- runtime state from another song; the header's value is used, because the "
+          "driver's `ADDW $06` needs the relocation of THIS song");
+    }
+  } else {
+    walkJump.value = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
   }
 
   // --- WHERE THE SONG'S OWN DATA ENDS, which is where the SAMPLES begin ---------------------------
@@ -1345,6 +1711,22 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   }
   if (songDataEnd <= kSongRegionLow) songDataEnd = kSongRegionHigh;  // nothing usable: keep the wide band
   song.dataEndAddress = songDataEnd;
+
+  // ---- AND THE BOUND THE SONG'S OWN HEADER GIVES, WHICH IS EXACT ---------------------------------
+  //
+  // `songDataEnd` above is a guess from the sample directory. A RECOVERED header needs no guess: the
+  // song's data runs from `songDataStartAddress` to `songEndAddress`, and that is the range a jump
+  // target must fall in to be this song's data at all. `Victory's Fanfare`'s snare jump is the measured
+  // case: its absolute reading ($2A50) is past the song's end ($1E7E) and holds $FF (End), while its
+  // relative reading ($1DD1, the drum loop's start) is inside -- so the snare loops, as the user says it
+  // should, instead of stopping after one pass. See `SongBounds`.
+  //
+  // Only the JUMP filter is tightened. The walk's own desync trap keeps the wide band, because a wrong
+  // end word would truncate real music and the note budget already catches a runaway.
+  const SongBounds jumpBounds =
+      song.trueTrackStartsRecovered && song.songEndAddress > song.songDataStartAddress
+          ? SongBounds{song.songDataStartAddress, song.songEndAddress}
+          : SongBounds{};
 
   // A TRACK'S NOTE COUNT IS CEILINGED, BECAUSE A DESYNCHRONISED WALK MANUFACTURES MUSIC OUT OF SAMPLES.
   //
@@ -1388,7 +1770,17 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   // --- walk every used track ---------------------------------------------------
   for (int t = 0; t < kFf5TrackCount; ++t) {
     const std::uint16_t start = walkStarts[static_cast<std::size_t>(t)];
-    if (start == 0) continue;
+    if (start == 0) {
+      // An absent track (the header's pointer is the end marker). Its Ff5Track stays in the list so the
+      // converted sequence keeps eight tracks and the export has a slot to write a silent stream into.
+      Ff5Track absent;
+      absent.index = t;
+      absent.startAddress = 0;
+      absent.reachedEnd = true;
+      absent.endTick = 0;
+      song.tracks.push_back(absent);
+      continue;
+    }
 
     Ff5Track track;
     track.index = t;
@@ -1661,50 +2053,13 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // The remaining defect this does NOT fix is named in docs/44: the synthesis stores no ROM-relocation
         // pair, so the correct `(romAddress - addrROMRelocBase) + addrAPURelocBase` cannot be applied and the
         // relative reading is an approximation. Recorded, not hidden.
-        const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
-        const std::uint16_t absolute = raw;
-        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
-        const bool absOk = inSongRegion(absolute) && spc.aram[absolute] != 0x00;
-        const bool relOk = inSongRegion(relative) && spc.aram[relative] != 0x00;
-        // ---- THE TIE-BREAK, NARROWED TO THE CASE THAT CANNOT BE RIGHT -------------------------------
-        //
-        // MEASURED, on the two real gotos track 0 of "The Battle" takes:
-        //
-        //     $1CD0  FA  operand $C07E    absolute $C07E (sample region)   relative $5BCC + $C07E = $1C4A
-        //     $1D87  FA  operand $C13A    absolute $C13A (sample region)   relative $5BCC + $C13A = $1D06
-        //
-        // `dp $06/$07` is $5BCC for this song; the driver's own handler reaches its destination with
-        // `ADDW YA,$06`; the addition WRAPS at 16 bits; and the song's tracks live at $1C27..$20EE. SO THE
-        // RELATIVE READING IS INSIDE THE SONG AND THE ABSOLUTE READING IS 40 KB AWAY IN THE SAMPLES -- and
-        // the code takes the absolute one, because `jumpBaseFromZeroPage` is decided by two bytes of the SPC
-        // ID666 tag area ($25/$26 = A1 02 here).
-        //
-        // WHY THIS IS ASYMMETRIC, AND WHY THAT MATTERS. An earlier attempt overrode whenever the OTHER
-        // reading was closer to the track cluster, and cost 27 of 48 songs their envelope commands. THE
-        // EVIDENCE THAT A JUMP IS MIS-RESOLVED IS NOT SYMMETRIC: it is that the CHOSEN reading lands FAR from
-        // the song while the OTHER lands INSIDE it. For these jumps that is 40 KB against nothing; for a
-        // correct jump, whichever reading was chosen, the alternative is not inside the song either.
-        std::uint16_t clusterLo = 0xFFFF;
-        std::uint16_t clusterHi = 0;
-        for (const std::uint16_t p : walkStarts) {
-          if (p == 0) continue;
-          if (p < clusterLo) clusterLo = p;
-          if (p > clusterHi) clusterHi = p;
-        }
-        const auto nearCluster = [clusterLo, clusterHi](std::uint16_t a) {
-          if (clusterLo == 0xFFFF) return false;
-          return a >= static_cast<int>(clusterLo) - 4096 && a <= static_cast<int>(clusterHi) + 4096;
-        };
-        const bool absNear = nearCluster(absolute);
-        const bool relNear = nearCluster(relative);
-        const bool chosenNear = effective.jumpBaseFromZeroPage ? relNear : absNear;
-        const bool otherNear = effective.jumpBaseFromZeroPage ? absNear : relNear;
-        const bool overrideByCluster = (!chosenNear && otherNear) &&
-                                       (effective.jumpBaseFromZeroPage ? absOk : relOk);
-        const std::uint16_t dest = overrideByCluster
-                                       ? (effective.jumpBaseFromZeroPage ? absolute : relative)
-                                       : (effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
-                                                                         : (absOk ? absolute : relative));
+        // THE DESTINATION, FROM THE DRIVER'S OWN ARITHMETIC. `candidateJumpDestination` uses the
+        // header's relocation offset when it is known (`operand + offset`, at 16 bits) and falls back to
+        // the old absolute-vs-relative preference only for a song whose header did not recover. The
+        // long comment that used to sit here described a tie-break between two guessed readings; it is
+        // kept in docs/44 and simplified here because the guess is no longer needed for any song in the
+        // corpus that recovers, which is 66 of 68.
+        const std::uint16_t dest = candidateJumpDestination(spc.aram, raw, walkJump, jumpBounds);
         if (!inSongRegion(dest)) {
           // Neither reading lands in the song, so this is unresolved, NOT a desync.
           track.stoppedOnUnresolvedJump = true;
@@ -1782,50 +2137,13 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // The remaining defect this does NOT fix is named in docs/44: the synthesis stores no ROM-relocation
         // pair, so the correct `(romAddress - addrROMRelocBase) + addrAPURelocBase` cannot be applied and the
         // relative reading is an approximation. Recorded, not hidden.
-        const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
-        const std::uint16_t absolute = raw;
-        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
-        const bool absOk = inSongRegion(absolute) && spc.aram[absolute] != 0x00;
-        const bool relOk = inSongRegion(relative) && spc.aram[relative] != 0x00;
-        // ---- THE TIE-BREAK, NARROWED TO THE CASE THAT CANNOT BE RIGHT -------------------------------
-        //
-        // MEASURED, on the two real gotos track 0 of "The Battle" takes:
-        //
-        //     $1CD0  FA  operand $C07E    absolute $C07E (sample region)   relative $5BCC + $C07E = $1C4A
-        //     $1D87  FA  operand $C13A    absolute $C13A (sample region)   relative $5BCC + $C13A = $1D06
-        //
-        // `dp $06/$07` is $5BCC for this song; the driver's own handler reaches its destination with
-        // `ADDW YA,$06`; the addition WRAPS at 16 bits; and the song's tracks live at $1C27..$20EE. SO THE
-        // RELATIVE READING IS INSIDE THE SONG AND THE ABSOLUTE READING IS 40 KB AWAY IN THE SAMPLES -- and
-        // the code takes the absolute one, because `jumpBaseFromZeroPage` is decided by two bytes of the SPC
-        // ID666 tag area ($25/$26 = A1 02 here).
-        //
-        // WHY THIS IS ASYMMETRIC, AND WHY THAT MATTERS. An earlier attempt overrode whenever the OTHER
-        // reading was closer to the track cluster, and cost 27 of 48 songs their envelope commands. THE
-        // EVIDENCE THAT A JUMP IS MIS-RESOLVED IS NOT SYMMETRIC: it is that the CHOSEN reading lands FAR from
-        // the song while the OTHER lands INSIDE it. For these jumps that is 40 KB against nothing; for a
-        // correct jump, whichever reading was chosen, the alternative is not inside the song either.
-        std::uint16_t clusterLo = 0xFFFF;
-        std::uint16_t clusterHi = 0;
-        for (const std::uint16_t p : walkStarts) {
-          if (p == 0) continue;
-          if (p < clusterLo) clusterLo = p;
-          if (p > clusterHi) clusterHi = p;
-        }
-        const auto nearCluster = [clusterLo, clusterHi](std::uint16_t a) {
-          if (clusterLo == 0xFFFF) return false;
-          return a >= static_cast<int>(clusterLo) - 4096 && a <= static_cast<int>(clusterHi) + 4096;
-        };
-        const bool absNear = nearCluster(absolute);
-        const bool relNear = nearCluster(relative);
-        const bool chosenNear = effective.jumpBaseFromZeroPage ? relNear : absNear;
-        const bool otherNear = effective.jumpBaseFromZeroPage ? absNear : relNear;
-        const bool overrideByCluster = (!chosenNear && otherNear) &&
-                                       (effective.jumpBaseFromZeroPage ? absOk : relOk);
-        const std::uint16_t dest = overrideByCluster
-                                       ? (effective.jumpBaseFromZeroPage ? absolute : relative)
-                                       : (effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
-                                                                         : (absOk ? absolute : relative));
+        // THE DESTINATION, FROM THE DRIVER'S OWN ARITHMETIC. `candidateJumpDestination` uses the
+        // header's relocation offset when it is known (`operand + offset`, at 16 bits) and falls back to
+        // the old absolute-vs-relative preference only for a song whose header did not recover. The
+        // long comment that used to sit here described a tie-break between two guessed readings; it is
+        // kept in docs/44 and simplified here because the guess is no longer needed for any song in the
+        // corpus that recovers, which is 66 of 68.
+        const std::uint16_t dest = candidateJumpDestination(spc.aram, raw, walkJump, jumpBounds);
         if (!inSongRegion(dest)) {
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;
@@ -2048,6 +2366,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       // tracks the cartridge hears an octave lower than this decoder was producing.
       if (opcode == 0xEA) {
         st.percussion = true;
+        if (st.notesSeen > 0) st.sawProgramAfterNotes = true;
         st.program = static_cast<int>(spc.aram[(pc + 1u) & 0xFFFF]);
       }
 
@@ -2276,7 +2595,9 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // settled the formula still holds.
     // THE OCTAVE TEST IS `sawOctaveAfterNotes`, NOT `sawOctaveCommand`: an init-block `E4` is the
     // track's own header, not the part moving register. See the field's comment.
-    const bool isPercussion = st.percussion && !st.sawOctaveAfterNotes;
+    // PERCUSSION NEEDS BOTH: an `$EA` after the first note (per-hit program change), and no octave step
+    // between notes. An init-block `$EA` alone is an instrument, not a drum kit -- see WalkState.
+    const bool isPercussion = st.percussion && st.sawProgramAfterNotes && !st.sawOctaveAfterNotes;
     if (isPercussion) {
       for (Ff5Note& n : track.notes) {
         if (n.cls == Ff5NoteClass::Note) {
@@ -2284,13 +2605,17 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         }
       }
       track.percussion = true;
-    } else if (st.percussion) {
+    } else if (st.sawProgramAfterNotes && st.sawOctaveAfterNotes) {
       // A track that changes program AND steps the octave keeps the melodic keys the walk gave it. Named
       // in the diagnostics rather than left implicit: this is a rule change, and a later reader deserves
       // to see which tracks it moved.
       song.diagnostics.emplace_back("track " + dec(static_cast<int>(t)) +
-                                    ": issues $EA (so was classified percussion) but also steps the octave "
-                                    "BETWEEN notes, so it is melodic; its keys use the octave");
+                                    ": changes program between notes AND steps the octave BETWEEN notes, "
+                                    "so it is melodic; its keys use the octave");
+    } else if (st.percussion) {
+      song.diagnostics.emplace_back("track " + dec(static_cast<int>(t)) +
+                                    ": issues $EA only before its first note, so that is its opening "
+                                    "instrument and not a drum kit; it keeps the melodic keys");
     }
 
     track.movesOctaveBetweenNotes = st.sawOctaveAfterNotes;

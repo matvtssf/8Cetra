@@ -684,6 +684,11 @@ struct Build {
   bool sawOctave = false;
   int expression = -1;      // the last 0xA8 value; -1 means none has been stated
   bool anchoredExpression = false;
+  // THE PAN STATE, for exactly the reason the expression state exists: FF5's `$D5 PanFade` fades from the
+  // CURRENT pan (the driver computes `(target - current) / length`, the same shape as `$D3`), so the
+  // converter must know what the current pan is. `-1` means none has been stated yet.
+  int pan = -1;
+  bool anchoredPan = false;
   // PRE-SEEDED FROM FF5 DEFAULT ENVELOPE, NOT LEFT UNSET. MEASURED on "The Battle": its ADSR family is
   // "$EA x98, $ED x3, $EE x2, $EF x2" -- THERE IS NO $EB AND NO $EC AT ALL. 0xB0 was emitted only when BOTH
   // $EC and $ED had been seen, so this song got NO decay and NO sustain command and played on whatever
@@ -824,6 +829,29 @@ void anchorExpression(Build& build, Tally& tally) {
   }
   build.pushRaw(0xA8, Category::Control, "Expression", {value});
   build.anchoredExpression = true;
+}
+
+// THE PAN ANCHOR, AND WHY IT IS NOT A RESET. `anchorExpression` above exists because an FF7 fade needs a
+// known starting value; it emits the LAST STATED value once. The pan had the same need and got a
+// different answer: `$D5` emitted `0xAA Pan(0)` before EVERY fade, i.e. an absolute reset to hard left.
+// MEASURED on `222 The Prelude`, whose harp has 32 `$D5` events alternating direction: with the reset in
+// front of each one, every fade ran LEFT to RIGHT and the harp never came back -- the user's "it goes left
+// to right, and when it's supposed to go back right to left, it goes left to right again".
+//
+// The driver has no such reset: `$D5`'s handler stores the length and the delta `(target - current)` and
+// the per-tick stepper adds it to `$FA41+X`, the current pan. So the anchor is the current pan, emitted
+// ONCE (after which the Player's own 0xAB run keeps the pan state up to date), and a fade with no stated
+// pan starts from the FF7 centre the driver's own default produces.
+void anchorPan(Build& build, Tally& tally) {
+  if (build.anchoredPan) return;
+  std::uint8_t value = 64;
+  if (build.pan >= 0) {
+    value = static_cast<std::uint8_t>(build.pan);
+  } else {
+    tally.bump("pan fade with no preceding $D4: anchored at centre (64)");
+  }
+  build.pushRaw(0xAA, Category::Control, "Pan", {value});
+  build.anchoredPan = true;
 }
 
 std::uint8_t panToFf7(std::uint8_t ff5Pan) noexcept {
@@ -1041,7 +1069,9 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
       break;
 
     case 0xD4:  // Pan
-      build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(a)});
+      build.pan = panToFf7(a);
+      build.anchoredPan = true;
+      build.pushRaw(0xAA, Category::Control, "Pan", {static_cast<std::uint8_t>(build.pan)});
       break;
 
     case 0xD5:  // PanFade — length 0 degenerates to $D4.
@@ -1050,12 +1080,14 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
         break;
       }
       if (a == 0) {
-        build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(b)});
+        build.pan = panToFf7(b);
+        build.anchoredPan = true;
+        build.pushRaw(0xAA, Category::Control, "Pan", {static_cast<std::uint8_t>(build.pan)});
       } else {
-        build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(0)});  // the start point
+        anchorPan(build, tally);
         build.pushRaw(0xAB, Category::Control, "PanFade", {a, panToFf7(b)});
-        anchorExpression(build, tally);  // documented, but the pan anchor is the meaningful one
-        tally.bump("$D5 emits a Pan anchor before the fade, per docs/27 section 7");
+        build.pan = panToFf7(b);
+        tally.bump("$D5 fades from the CURRENT pan, as the driver computes (target - current) / length");
       }
       break;
 

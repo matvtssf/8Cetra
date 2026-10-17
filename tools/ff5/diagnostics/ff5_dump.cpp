@@ -110,7 +110,12 @@ int main(int argc, char** argv) {
     spcBytes = built.value;
   }
   snes::Ff5DecodeOptions dopt;
-  dopt.jumpBaseFromZeroPage = true;
+  // THE JUMP MODEL FOLLOWS THE SOURCE, and this used to be forced to the ROM path's relative reading for
+  // BOTH. A synthesized ROM image carries unrelocated operands, so it needs `jumpBaseFromZeroPage`; a
+  // real `.spc` snapshot does not, and the decoder's own provenance check (a zero SPC PC means the image
+  // was synthesized) already selects correctly. Forcing it here made `--spc` dumps disagree with the
+  // application on exactly the songs whose jumps the two readings resolve differently.
+  if (spcPath.empty()) dopt.jumpBaseFromZeroPage = true;
   const auto song = snes::decodeFf5SpcSong(spcBytes, dopt);
   if (!song.ok()) {
     std::printf("FAIL: the FF5 decode refused the song\n");

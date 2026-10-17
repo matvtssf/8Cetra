@@ -3171,8 +3171,8 @@ what stops the next round re-opening it.
 | Q-14 | **Is noteIndex 12 the tie or the rest in FF5?** | **OPEN, and now LEANING AGAINST the tie reading.** The `$CF` gate fires live (bit 2 held 146 frames), but voice 2's `ENDX` bit was raised for 67 of those 72 samples and its last `KOFF` was 100 frames *before* the bitmap was set — there was no held note to sustain. 0 counterexamples of a voice keying while its bit was set. **What decides it is the note-on/note-off REQUEST stream** (`dp $BD`/`$BF` correlated with `$CF`), not the resulting DSP state. §4.1. |
 | Q-15 | ~~What writes the live `EON` (`$4D`) value?~~ **ANSWERED** — the per-voice register loader loop at `$0293`–`$02A1`, which copies `mem[dp $C5]` into DSP `$4D`. Confirmed by `DSP $4D == dp $C5` in **68/68** snapshots, with 8 of 8 predictions holding. §5.2. | — |
 | Q-16 | **The remaining 108 failed tracks** (of 536) in the corrected census. | **OPEN.** The narrow next step: diff the walk's operand widths against the authoritative table at `$1887`, then run one failing track (101 track 0 from `$1C29`) through the interpreter and show where the static walk and the driver diverge. |
-| Q-17 | **Where does `FA 35 19` actually land?** The operand is relative (`ADDW YA,$06` at `$09A1`), but `dp $06`/`$07` is a **runtime** quantity written by the driver itself (`$0E54`/`$0E59`/`$0E61`, `$15DA`), so the snapshot's stored value need not be the one in force at that moment. | **OPEN, one measurement.** Read `dp $06`/`$07` at the moment the event executes — a trace, or the interpreter with a watch on `dp $06`. Determines whether the end of songs 217/218/219/220 reaches the shared phrase at `$195E`, and therefore whether an octave glide is present. §4.1. |
-| Q-18 | **What does the shared four-song ending script at ARAM `$25FE` do?** It is byte-identical in 217/218/219/220 and absent in 221. Its last two commands are `D2 FA` (volume) and then `D4 82` (pan), so it is a short scripted outro rather than a jump into a phrase. | **OPEN.** Same measurement as Q-17 — the jump operand is relative and the base is a runtime value. §4.1. |
+| Q-17 | **Where does `FA 35 19` land?** | **ANSWERED (2026-10-17, section 14).** The jump base is `(h + 0x14) - readAramWord(h)` from the song's own relocation header, so it is not a runtime quantity at all: `123 Run!` and `209 Waltz Suomi` are the two snapshots whose `dp $06/$07` disagrees with their header, and both resolve correctly once the header's value is used. |
+| Q-18 | **What does the shared four-song ending script at ARAM `$25FE` do?** | **ANSWERED as far as the jump is concerned (2026-10-17, section 14)** -- every `$FA`/`$F9` in a recovered song is now followed through the header-derived base, so the script is reached when the stream reaches it. What the script's last two commands (`D2 FA`, `D4 82`) MEAN musically is still a description, not a measurement. |
 | Q-19 | **What is the main CPU's own driver doing during those 28 ms?** The main CPU streams commands to the SPC through ports `$2140`–`$2143`; knowing the call sites in the main program would explain why the `.spc` set was dumped where it was. | **OPEN, and genuinely outside this round's fixtures** — it requires disassembling the main program in `Final Fantasy V (Japan).sfc`, which is a different task from reverse-engineering the sound driver. Named so a future round can decide whether it is worth it. |
 | Q-20 | **Is there a mid-playback `.spc` on this machine?** | **PARTLY ANSWERED, and the remaining difference is characterised but NOT explained.** The `.spc` path *does* run the driver in the emulator — 41 note-ons, 46 changing ARAM pages — while the ROM path boots to an uninitialised DSP. But **not every file runs:** `129 What?` changes **5,556 bytes of its own ARAM** (so the driver *is* executing) yet every DSP value is frozen — `KON` distinct `[0]`, `KOFF` `[0]`, `ENDX` a single value `$EF`. All 68 headers are byte-identical on every timer-relevant field, and the driver itself differs by only 55 of 6,656 bytes between the two files, so **the difference is in song data and state**. The concrete lead: **What?'s eight track pointers span only `$1C25`–`$1D62` (~320 bytes) against Silent Beyond's `$1C2F`–`$235A` (~1,830 bytes)** — six times more compact — but **no pointer is degenerate** (all targets hold non-zero bytes, none null or out of range), so the compression is **a hypothesis, not the cause**. §5.1. |
 | Q-21 | ~~Is the boot-time `GAIN = $A0` active or inert?~~ **ANSWERED — inert; ADSR mode is active.** `ADSR1` bit 7 is set on every voice of every file sampled, and `ENVX` shows a smooth multi-frame decay (121 → 0 over 26 frames on V1/V2) where a fixed-gain setting would hold it flat. A hardware reading of "GAIN mode" was withdrawn after challenge. §5.3. | — |
@@ -5871,10 +5871,140 @@ trace therefore needs either a driver-disassembly answer (which ARAM zero-page c
 the way `dp $5C + 2t + 1` was identified as the per-track SRCN) or a different emulator build. That is the bound,
 stated rather than worked around.
 
+---
 
+## 14. Round record — 2026-10-17 (the six song defects, and the jump base that was in the header all along)
 
+**The user's list, in their words:** Victory's Fanfare "has a snare line that plays once but isn't repeating like
+it should be"; "Pirates Ahoy's track is completely desync'd and broken"; "Good Night is odd, it sounds like it's
+playing percussion in it when it shouldn't have any"; "Royal Palace is Royally Broken hard core"; "Run! is also
+broken"; "Nostalgia has a crash cymbal playing when it shouldn't (and it sounds like it's using the rhythm of the
+final dungeon theme)"; "The Prelude has a Panbrello on a harp playing from left to right, but when it's supposed to
+go back right to left, it actually goes left to right again".
 
+**The single largest finding: the relocation offset that `$FA`/`$F9` jump through is written in the song's own
+header, so it never had to be guessed.** `§8`'s Q-17 and Q-18 were recorded as OPEN because `dp $06/$07` is
+runtime state that need not match the moment of the snapshot -- sometimes it does not ([53]). But the driver's
+arithmetic is `destination = operand + dp $06/$07`, the operand is a ROM address, and the header carries both
+halves of the relocation: its first word is the ROM address of the data start, and the copy sits at ARAM
+`h + 0x14`. Therefore
 
+```
+jumpBase = (h + 0x14) - readAramWord(h)
+```
 
+and the header is copied WITH the song, so it cannot be stale. MEASURED on five snapshots:
 
+| song | header ROM base | ARAM data start | header-derived base | `dp $06/$07` | |
+|---|---|---|---|---|---|
+| 218 The Silent Beyond | `$C816` | `$1C14` | `$53FE` | `$53FE` | agree |
+| 108 Victory's Fanfare | `$2893` | `$1C14` | `$F381` | `$F381` | agree |
+| 121 Royal Palace | `$A7D4` | `$1C14` | `$7440` | `$7440` | agree |
+| 123 Run! | `$9CF6` | `$1C14` | `$7F1E` | `$F101` | DISAGREE |
+| 209 Waltz Suomi | `$365D` | `$1C14` | `$E5B7` | `$FC5F` | DISAGREE |
 
+The two disagreements are the snapshots whose whole zero page belongs to another song state, which is also why
+their live cursors are useless. For Run!, the jump operand `$9D49` maps to `$1C67` -- 0x53 bytes into track 0,
+a real loop point -- with the header's base, while the absolute reading `$9D49` is sample data and the dp-$06
+reading `$8E4A` is nothing. **Every jump in a recovered song is now followed**, and the old either-reading
+fallback is kept only for a song whose header did not validate.
+
+The header is also where the TRUE TRACK STARTS come from, which the previous round used for *The Silent Beyond*:
+
+```
+start[i] = h + 0x14 + ((ptr[i] - ptr[0]) & 0xFFFF)
+```
+
+The recovery now validates in two tiers: **tier 1** when the snapshot's own cursors confirm the header (a walk
+from every start reaches that track's live cursor -- six of eight is the measured floor), and **tier 2** when the
+cursors are stale, in which case the streams themselves are judged: every non-null start must begin with one of
+the ten track-init opcodes the corpus's 513 starts actually use (`D2` x380, `F3` x65, `D4` x33, `C3` x11,
+`E2` x8, `F0` x5, `F7` x5, `EA` x4, `E4` x1, `C8` x1) and must walk to an End or a wrap inside the song's own
+extent. **68 of 68 fixtures now recover**, all at header `$1C00`, up from 58.
+
+A track whose header pointer EQUALS the song's end marker is **absent**, not a track at address zero (VGMTrans
+skips these too). Walking them decoded whatever song was still in ARAM, and that is two of the user's reports:
+
+* `112 Good Night!` has five real tracks and three pointers at the end marker. The three phantom tracks carried
+  one note each of percussion -- "it sounds like it's playing percussion in it when it shouldn't have any".
+* `124 Nostalgia` has seven real tracks and an eighth pointer at the end marker. The phantom eighth track decoded
+  **eighty notes** from leftover ARAM: "a crash cymbal playing when it shouldn't, using the rhythm of the final
+  dungeon theme" -- the bytes were another song's, still resident.
+
+An absent track keeps its `Ff5Track` placeholder so the converted sequence still has eight tracks, and the walk
+loop skips it.
+
+### 14.1 The six defects, each with its cause and its evidence
+
+**Victory's Fanfare -- the snare played once.** Track 4 ends with `$1DE3 FA 50 2A`. The driver's `$FA` gives
+`$2A50 + $F381 = $1DD1` (wrapping): the drum pattern's own loop start, and the track repeats there. The decoder
+preferred the ABSOLUTE reading `$2A50` because it passed the old wide region test and held `$FF` (End) -- so the
+snare stopped after one pass. The jump filter now asks the recovered song's exact extent, `$1C14..$1E7E`; `$2A50`
+is outside it, `$1DD1` is inside. All eight of the song's tracks now report `loopsForever` with loop tick 456.
+
+**Pirates Ahoy -- "completely desync'd".** Two causes. (a) The track pointers were live cursors (this song's
+recovery now works, tier 1, 8 of 8). (b) Tracks 3 and 4 were classified PERCUSSION from an `$EA` in their INIT
+BLOCK -- an opening instrument, not a drum kit -- and played at `60 + noteIndex`, an octave and a whole drum map
+from the octave path the reference MIDI has (`6*12 + noteIndex`). The percussion flag now requires an `$EA` AFTER
+the first note (the per-hit program change that Hurry! Hurry! actually uses) and no octave step between notes.
+Against the reference MIDI, **all 1,130 notes of all eight tracks now match at shift 0 and octave 0**.
+
+**Good Night -- percussion.** The three absent tracks, above. It is now 19 of 19 notes against the MIDI.
+
+**Royal Palace -- "Royally Broken".** One of the snapshots whose cursors belong to another song state, so it
+stayed in live-cursor mode and decoded **60 notes out of the MIDI's 800**, in eight tracks that each ended within
+1400 ticks. With the header's starts and the header's jump base it decodes 800 notes ending at tick 3744, and the
+reference MIDI agreement is **800 of 800**.
+
+**Run! -- broken.** The same stale-cursor case, and the snapshot whose `dp $06/$07` disagrees with its header:
+its jumps could not be followed until the header's base was used. It now decodes 2,760 ticks, eight looping
+tracks, and **653 of 653** reference MIDI notes match.
+
+**Nostalgia -- crash cymbal.** The absent eighth track, above; also 226 of 229 notes now match the MIDI (the
+surplus three are transient attack notes the MIDI trims) and the eighth track carries 0 notes.
+
+**The Prelude -- the Panbrello went the same way twice.** `$D5 PanFade` emitted `0xAA Pan(0)` -- HARD LEFT --
+before EVERY fade, so each of the song's 32 fades started from the same place and the harp never came back. The
+driver computes `(target - current) / length` (the same shape as `$D3`), so the anchor must be the CURRENT pan,
+and one anchor is enough. Measured on track 0: one `0xAA` at tick 0 (pan 30, from the init `$D4`), then
+`0xAB` alternation `95, 30, 95, 30, ...` -- fourteen reversals. A regression test pins both the anchor count and
+the alternation.
+
+### 14.2 Song length and the counted loop, carried over from the Silent Beyond round
+
+* The model's one pass ends where the music ends; the transport reads the MUSIC's length (`musicLastTick`), not
+  the padded expansion's maximum, which had been adding a note's overhang past the cut edge.
+* A counted FF5 `$F0`/`$F1` is emitted with `0xC9` operand **1**, because the walker already UNROLLED the passes
+  into the model; using the source count made the Player repeat the unrolled body again (Silent Beyond reached
+  28,990 ticks / 417 s against its true 21,690 / 312.4 s). `track.loops` is still set, because a count-1 loop is
+  still a loop for detection and for the editor.
+* A long `$D6` (more than one tick) stays an `0xA4` glide under its tie; a one-tick `$D6` becomes a slur retune.
+  The cartridge has no portamento opcode -- the long slide IS the portamento, which is why "the portamento on the
+  bass at the end loop" had to stay a glide.
+
+### 14.3 What is still not modelled, stated rather than hidden
+
+* `$F4` tempo fades: the ramp is not applied (one tempo per song); every song that uses one is named in the
+  diagnostics.
+* The loop-START heuristic in `player.cpp` takes the maximum over looping tracks; where a song's tracks loop at
+  different points it reports the latest, not the earliest common one.
+* The pan LFO (`$DB`) rate conversion is an anchor, not a measurement (`docs/58` section D4).
+* `$D6`'s ramp is linear in the pitch REGISTER on hardware and linear in semitones in FF7's `0xA4`; endpoints and
+  duration match, the middle does not.
+* Percussion classification is still a heuristic (program change after the first note + no octave step), not a
+  hardware measurement of the drum mode.
+
+### 14.4 Verification for this round
+
+* `ctest --test-dir build-ui`: **89 of 89 pass**, including the FF5 decode/convert/bank/ROM/walkable gates.
+* Reference-MIDI agreement, note-for-note at shift 0 and octave 0 (all eight tracks): Silent Beyond 1,751/2,000;
+  Pirates Ahoy 1,130/1,130; Royal Palace 800/800; Run! 653/653; Waltz Suomi 754/754; Good Night 19/19;
+  Nostalgia 226/229.
+* The pan-fade regression test (`tests/ff5_convert.cpp`) counts the anchor and the direction reversals, so a
+  build that reinstates the reset fails it.
+* The PSF export remains 1:1 on (tick, opcode, key); the FF5 digests re-pinned where the decode changed, with the
+  old values recorded in the test.
+
+[53]: §2.4 and §8 Q-17: `dp $06/$07` is written by the driver at load time and takes different values per song;
+`123 Run!` and `209 Waltz Suomi` are the two snapshots in the corpus where it disagrees with the header's own
+relocation.

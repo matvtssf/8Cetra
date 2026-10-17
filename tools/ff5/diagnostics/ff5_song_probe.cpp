@@ -18,6 +18,11 @@
 // Compares the decoded model's own end tick against `buildExpandedTimeline`'s, per track, so a loop
 // the converter unrolled AND ALSO wrapped in 0xC8/0xC9 is visible as a timeline longer than the
 // model. Prints the loop opcodes with their operands, the tempo map, and the song's music length.
+// ff5_sb_probe.cpp -- Silent Beyond: the converted model and the timeline the PLAYER plays.
+//
+// Compares the decoded model's own end tick against `buildExpandedTimeline`'s, per track, so a loop
+// the converter unrolled AND ALSO wrapped in 0xC8/0xC9 is visible as a timeline longer than the
+// model. Prints the loop opcodes with their operands, the tempo map, and the song's music length.
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
@@ -65,11 +70,12 @@ int main(int argc, char** argv) {
   for (auto p : song.value.trackPointers) std::printf("%04X ", p);
   std::printf("\ntrue starts : ");
   for (auto p : song.value.trueTrackStarts) std::printf("%04X ", p);
-  std::printf(" recovered=%d\n", song.value.trueTrackStartsRecovered ? 1 : 0);
+  std::printf(" recovered=%d header=%04X dataStart=%04X songEnd=%04X\n",
+              song.value.trueTrackStartsRecovered ? 1 : 0, song.value.songHeaderAddress,
+              song.value.songDataStartAddress, song.value.songEndAddress);
   for (const auto& d : song.value.diagnostics) {
-    if (d.find("track ") != std::string::npos && d.find("F0") == std::string::npos) continue;
-    if (d.find("$F3") != std::string::npos || d.find("F0") != std::string::npos ||
-        d.find("tempo") != std::string::npos)
+    if (d.rfind("track starts:", 0) == 0 || d.find("tempo") != std::string::npos ||
+        d.find("absent") != std::string::npos)
       std::printf("  diag: %s\n", d.c_str());
   }
 

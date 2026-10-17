@@ -288,6 +288,62 @@ int main() {
     check(oldDepthWorst > 127, "the old raw-depth mapping (240) fails the over-swing check");
   }
 
+  // --- A PAN FADE STARTS WHERE THE PAN IS, NOT AT A RESET --------------------------------------------
+  //
+  // THE USER'S DEFECT, verbatim: "The Prelude has a Panbrello on a harp playing from left to right, but
+  // when it's supposed to go back right to left, it actually goes left to right again." The cause was
+  // measured: `$D5 PanFade` emitted an `0xAA Pan(0)` -- HARD LEFT -- before EVERY fade, so each of the
+  // song's 32 fades started from the same place. The driver computes `(target - current) / length`, the
+  // same shape as `$D3`, so the anchor has to be the CURRENT pan and only one of them is needed.
+  //
+  // What a regression looks like: a second `0xAA` on the track. What the fix looks like: one anchor and a
+  // run of `0xAB` whose targets REVERSE direction repeatedly. Both are counted here rather than eyeballed.
+  std::printf("\n=== a pan fade starts where the pan IS, not at a reset ===\n");
+  {
+    bool ok = false;
+    const auto bytes = readFile(std::string(dir) + "/222 The Prelude.spc", &ok);
+    if (!ok) {
+      std::printf("  (skipping: 222 The Prelude.spc is not present)\n");
+    } else {
+      const auto song = decodeFf5SpcSong(bytes);
+      check(song.ok(), song.ok() ? "222 decodes for the pan-fade check"
+                                 : "222 decodes: " + song.error.detail);
+      if (song.ok()) {
+        const auto conv = convertFf5SongToFf7(*song, {});
+        check(conv.ok(), conv.ok() ? "222 converts for the pan-fade check"
+                                   : "222 converts: " + conv.error.detail);
+        if (conv.ok()) {
+          int anchors = 0;
+          int fades = 0;
+          int reversals = 0;
+          int lastTarget = -1;
+          int lastDirection = 0;
+          for (const auto& e : conv->tracks[0].events) {
+            if (e.opcode == 0xAA) ++anchors;
+            if (e.opcode != 0xAB) continue;
+            ++fades;
+            const int target = static_cast<int>(e.raw[1]);
+            if (lastTarget >= 0) {
+              const int direction = target > lastTarget ? 1 : (target < lastTarget ? -1 : 0);
+              if (direction != 0) {
+                if (lastDirection != 0 && direction != lastDirection) ++reversals;
+                lastDirection = direction;
+              }
+            }
+            lastTarget = target;
+          }
+          check(fades >= 8, "222's harp carries the fade run (counted " + std::to_string(fades) + ")");
+          check(anchors == 1,
+                "222 emits ONE pan anchor, not a reset before every fade (counted " +
+                    std::to_string(anchors) + " anchor(s) for " + std::to_string(fades) + " fades)");
+          check(reversals >= 6,
+                "its fade targets ALTERNATE, so the harp comes back the other way (counted " +
+                    std::to_string(reversals) + " reversals)");
+        }
+      }
+    }
+  }
+
   // --- THE TEMPO LAW ASSUMES `dp $9C == $80`, AND THAT IS NOW CHECKED RATHER THAN ASSUMED ------------
   //
   // The driver's tempo is `sub_0304`: `delta` is computed from `dp $9C` and `dp $7D`, added to the 8-bit
@@ -1411,7 +1467,14 @@ int main() {
             if (ev.opcode == 0xEA && ev.operandBytes >= 1) ++ea;
           }
         }
-        check(ea == 0, "121 selects no program (counted " + std::to_string(ea) + ")");
+        // IT USED TO SELECT NONE, AND THAT WAS THE DEFECT. `121 Royal Palace` was one of the songs whose
+        // snapshot cursors belong to another song state, so the decode started every track mid-pass and
+        // never saw an init block -- the fixture recorded `ea == 0` as the observed behaviour. With the
+        // song's true starts recovered from its own header (docs/44 section 14), each track begins at its init block
+        // and the opening programs are there, so the check is inverted: a decode that drops them again is
+        // the regression to catch.
+        check(ea >= 8, "121 selects its opening programs from the recovered init blocks (counted " +
+                           std::to_string(ea) + ")");
         const auto conv = convertFf5SongToFf7(*song, {});
         check(conv.ok(), conv.ok() ? "it still converts to a playable sequence"
                                    : "it converts: " + conv.error.detail);
