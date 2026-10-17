@@ -129,13 +129,22 @@ AGENTS.md 6a instead. The cleanup programme is now complete except for local-onl
 - The first rewritten run exposed a real PowerShell trap: unquoted `-DCMAKE_BUILD_TYPE=$config` passed the
   literal string `$config`, generating `rule ..._$config` in `rules.ninja` (ninja: "expected newline"). The
   arguments are quoted and the script now asserts `CMAKE_BUILD_TYPE` in the cache after configure.
-- Canonical `build-ui/ui/akseq-qt.exe`: last successful relink 12:44:03; later relinks were blocked by a
-  running instance (reported as LNK1104, never worked around).
+- **Final pass (2026-10-17 14:04–14:09, app closed):** clean rebuild of `build-ui` (350 files) relinked
+  `ui/akseq-qt.exe` at **14:04:13**; **zero warnings in `ui/`** (one warning total, the known
+  `tests/nes_ff3_diag.cpp` C4456); ctest **91/91**; `selftests_all` **9/9** (incl. transport, en+ja strings);
+  screenshot exit 0, 3840×2064 PNG, notation self-check `CONSISTENT`/`ALIGNED`; no stray processes.
+- **Packaged and smoke-tested the thing the user runs:** `tools/package_dist.ps1 -BuildDir build-ui` rebuilt,
+  verified and promoted `dist/8Cetra` (24 files, 34.7 MB) and wrote
+  `dist/8Cetra-a13214d-win64.zip` (SHA256 `0963E756…2290`). The packaged `8Cetra.exe` passes
+  `--ui-strings` and `--selftest-ui`. `dist` was then rotated to that single newest zip + folder.
+- One root file, `FF6_flute_CARTRIDGE_looped.wav`, remains at the root because another process holds it open;
+  every other root stray was quarantined under `scratch/_cleanup_quarantine/`.
 
 ## Still open
 
 - UI-04 remainder: the key-off render no longer holds the audio mutex, but it is still on the GUI thread —
   a pending-swap handshake with `mixAudition` would move it fully off.
-- H-04 remainder: local-only root files (`akseq-settings.txt`, `test.mid`, `theme.qss`) stay on disk by design.
-- Final pass: relink `akseq-qt` once no instance is running, then ctest, 9 selftests, ui-strings en+ja,
-  screenshot.
+- H-04 remainder: local-only root files (`akseq-settings.txt`, `test.mid`, `theme.qss`) stay on disk by design,
+  and one locked `FF6_flute_CARTRIDGE_looped.wav` awaits its holder.
+
+The final relink/verification pass is done (see above), and the package in `dist/8Cetra` is current.
