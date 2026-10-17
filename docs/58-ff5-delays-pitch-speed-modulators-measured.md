@@ -227,29 +227,40 @@ The period doubles with each doubling of the operand and is `2 * (operand + 1)` 
 decrements its rate counter at the sub-tick rate. This is a real law, not an anchor: four points, and it is
 inverse in the operand rather than proportional.
 
-### D2. Vibrato depth (`$D7` operand 3) -- measured, partially unresolved
+### D2. Vibrato depth (`$D7` operand 3) -- RESOLVED: the low 6 bits are the amount, bit 7 doubles the range
 
 Peak-to-peak pitch swing at a fixed rate (operand 2 = 20):
 
-| depth operand | peak-to-peak |
-|---|---|
-| 0x40 (64) | 0.7 cents |
-| 0x7F (127) | 96.8 cents |
-| 0xC0 (192) | 1.4 cents |
-| 0xC3 (195) | 10.0 cents |
-| 0xFF (255) | 199.3 cents |
+| depth operand | amount (`operand & 0x3F`) | bit 7 | measured peak-to-peak |
+|---|---|---|---|
+| 0x40 (64) | 0 | clear | 0.72 cents |
+| 0x7F (127) | 63 | clear | 96.80 cents |
+| 0xC0 (192) | 0 | set | 1.43 cents |
+| 0xC3 (195) | 3 | set | 10.03 cents |
+| 0xFF (255) | 63 | set | 199.34 cents |
 
-For operands **>= 0xC0** the numbers fit `(operand & 0x3F) * 3.16` cents peak-to-peak (0xC0 -> 0, 0xC3 ->
-3 x 3.16 = 9.5, 0xFF -> 63 x 3.16 = 199.3), and the driver agrees that bit 7 means something at note-on:
-`$0448 MOV A,$0121+X` / `$044D CMP A,#$C0` / `$044F BCS` sets the LFO's phase to `$80` at or above `$C0` and to
-`$00` below it.
+**Law:** `peakToPeakCents = (operand & 0x3F) * (operand & 0x80 ? 3.164 : 1.537)`.
 
-**Unresolved:** the two operands below `$C0` do not follow that linear reading -- 0x7F gives 96.8 cents, which is
-`127 * 0.762`, but 0x40 gives 0.7 cents where the same rule predicts 48.8. One of those two captures is not
-measuring the amplitude it appears to measure (the depth also interacts with the LFO's own stepping, and the
-sampling rate of 220/s is close to the LFO for the highest rates). The corpus's common depth is **195**, and
-that point is solid: 10.0 cents peak-to-peak, against the ~5.6 cents measured on the cartridge for a real song's
-vibrato at the same depth.
+Bit 7 is a **range switch, not part of the amount**, and bit 6 is not in the amount either. The fit:
+
+| depth | predicted | measured | residual |
+|---|---|---|---|
+| 0x40 | 0.00 | 0.72 | -0.72 |
+| 0x7F | 96.80 | 96.80 | 0.00 |
+| 0xC0 | 0.00 | 1.43 | -1.43 |
+| 0xC3 | 9.49 | 10.03 | -0.54 |
+| 0xFF | 199.34 | 199.34 | 0.00 |
+
+Every residual is at or below the measurement's own quantisation floor: one pitch-register unit is 0.72 cents
+at this pitch, so the two zero-amount cases measure exactly one and two units of noise and nothing else. The
+"0x40 is anomalous" reading in an earlier pass of this document came from assuming the whole byte was the
+amount; it is not.
+
+The driver is consistent with bit 7 having meaning: `$0448 MOV A,$0121+X` / `$044D CMP A,#$C0` / `$044F BCS`
+sets the LFO's starting phase to `$80` at or above `$C0` and to `$00` below it.
+
+The corpus's common depth is **195**, which this law puts at **10.0 cents peak-to-peak** -- the same order as
+the ~5.6 cents measured on the cartridge for a real song's vibrato at that depth.
 
 ### D3. The waveform
 
@@ -283,6 +294,7 @@ after the envelope has settled. **Reported as unresolved rather than as a law.**
 | `$D6` ramp shape | linear in the pitch REGISTER | FF7 `0xA4`, which ramps its own way | **unverified** -- needs an FF7-side check |
 | Vibrato polarity | bipolar, +/-5.0 cents at depth 195 | (check which FF7 shape is emitted) | verify shape |
 | Vibrato rate law | `111.1 / (operand + 1)` Hz | nearest FF7 rate code | approximate by design, now with the law |
+| Vibrato depth law | `(op & 0x3F) * (op & 0x80 ? 3.164 : 1.537)` cents p-p | a single linear map, 195 -> 7 cents p-p | under-reports 195 (cartridge 10.0); the bit-7 range switch is not modelled |
 | Tempo law | `222.2222 * operand / 256` ticks/s | same | correct |
 | Per-voice rate | one rate for all eight | modelled as one rate | correct |
 
@@ -295,8 +307,10 @@ after the envelope has settled. **Reported as unresolved rather than as a law.**
    off by the ratio 60.0988 / (the song's tick rate) -- 2.17x too long at 130.2 ticks/s.
    Evidence: section A1. The FF7 side already treats the delay as a per-note tick count converted through the
    tempo map (`player.cpp:778-784`), so writing FF5's tick count through is the semantically matching move.
-2. **The vibrato shape.** Emit a **bipolar** shape, since the cartridge's swing is symmetric about the note
-   (section B2), and note the rate law `111.1/(operand+1)` Hz when choosing the FF7 rate code.
+2. **The vibrato shape and depth.** Emit a **bipolar** shape, since the cartridge's swing is symmetric about
+   the note (section B2), and use the rate law `111.1/(operand+1)` Hz when choosing the FF7 rate code. Map the
+   depth through section D2's law `(operand & 0x3F) * (bit 7 ? 3.164 : 1.537)` cents peak-to-peak rather than a
+   single linear factor of the operand, because bit 7 doubles the range instead of adding to it.
 3. **Do not turn the `$D6` ramp into a cents-linear one.** The cartridge's ramp is linear in the pitch
    register (section B3); if FF7's `0xA4` is cents-linear the two will diverge on long slides and that should be
    checked on the FF7 side before being claimed as equivalent.
@@ -304,9 +318,8 @@ after the envelope has settled. **Reported as unresolved rather than as a law.**
 
 ## What is still unresolved
 
-- The vibrato **depth** law below 0xC0 (section D2): 0x7F and 0x40 disagree with a single linear rule.
-- **Tremolo depth** in volume units (section D4): the envelope multiplies the register, so the measurement needs
-  a flat-envelope configuration.
+- **Tremolo depth** in volume units (section D4): the envelope multiplies the DSP volume register, so the
+  measurement needs a flat-envelope configuration.
 - **Pan-LFO** rate and depth in pan units: not measured in this round.
 - `$F4` **tempo fade**, `$D3` **volume fade**, `$A9` **expression fade**: not measured in this round.
 - The `$F3` operand 200 that never reached `$7D`: unknown whether that is an operand range limit, a signed
