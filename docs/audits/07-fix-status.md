@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **20 / 20** | — |
 | `03-ui-app-bugs.md` | **27 / 27** | — |
-| `04-tests-tools-build-bugs.md` | **46 / 55** | S-09's automatic per-archive digest (vendor metadata lacks one) and the LOW items listed below |
+| `04-tests-tools-build-bugs.md` | **51 / 55** | S-09's automatic per-archive digest (vendor metadata lacks one), G-05's broad-glob rescope, H-04 local files, H-06 info |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -109,6 +109,11 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | B-08 | eight tracked generated headers carry a `GENERATED-PROVENANCE` digest of their generator source(s); the new `generated_provenance` ctest gate fails when a generator changed without regenerating. Proven by touching a generator (exit 1) and restoring it (0); fixture-free | `923c56e` |
 | S-14 | probes no longer call `subprocess.terminate()` and call it polite: `tools/win_close.py` posts WM_CLOSE to the child's windows and waits, used by the MCP client/probe and the PSF client before the force fallback. Measured: a spawned app closed this way exits 0 | `32911f6` |
 | T-13 | `vibrato_rate.cpp` now exercises the CALL SITE: it renders a real 0xB4 (rate 3, shape 6) through Player and asserts `vibratoRateHzOf(0)` is 2.0833 Hz, not the raw operand. Proven by mutation: the reverted cast reports 3.000000 Hz and fails two checks | `40042ea` |
+| G-01 | `test.mid` untracked and ignored; the two reference MIDIs remain documented local fixtures under `scratch/reference-midi/` | `33e4610` |
+| G-02 | the 30 tracked ad-hoc screenshots in `shots/` are untracked (files kept on disk) and `/shots/` is ignored; `docs/images`/`docs/shots` remain documented | `33e4610` |
+| G-03 | duplicate ignore rules removed (`/scratch/`, `akseq-settings.txt`) | `33e4610` |
+| G-04 | the tracked build output is gone, via B-05 | `60fc942` |
+| G-06 | `package_dist.ps1` prunes every older `8Cetra-*-win64.zip` and its `.sha256` after the new package verifies, so the dist graveyard cannot regrow | `33e4610` |
 | T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
@@ -164,9 +169,10 @@ AGENTS.md 6a instead. The cleanup programme is now complete except for local-onl
 
 - H-04 remainder: local-only root files (`akseq-settings.txt`, `test.mid`, `theme.qss`) stay on disk by design,
   and one locked `FF6_flute_CARTRIDGE_looped.wav` awaits its holder.
-- The rest of report 04's MEDIUM/LOW list is open by design: B-08 (tracked generated headers with no
-  staleness check), S-09's archive-digest verification, S-14 (probe terminate/kill), T-13 and a few LOW test
-  findings.
+- The rest of report 04's list is either impossible from its source or a policy decision: S-09's per-archive
+  digest (the vendor publishes only a package-level SHA1), G-05's broad `*.bin`/`*.lib`/… globs (rescoping
+  needs a per-directory audit of what legitimately ships), H-04's local-only root files and H-06 (historical
+  in-flight note).
 - Observed while validating S-04, NOT caused by it: `smoke_app.ps1`'s window lookup returns client 0x0
   ("the window never laid out") against the current Qt shell. The script's settings backup/restore was
   verified independently; the window-lookup failure predates this batch and needs its own fix.
