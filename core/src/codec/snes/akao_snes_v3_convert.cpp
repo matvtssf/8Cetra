@@ -1936,14 +1936,25 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     // whether an `$F0` sits exactly at the tick the cartridge returns to: 3840 == 3840 on Silent Beyond,
     // 3840 != 472 on The Battle.
     bool sourceCarriesTheWrap = false;
+    bool driverJumpClosesThePass = false;
     for (const auto& ev : source.events) {
-      if (ev.opcode == 0xF0 && ev.tick == loopStartTick) {
-        sourceCarriesTheWrap = true;
-        break;
+      if (ev.opcode == 0xF0 && ev.tick == loopStartTick) sourceCarriesTheWrap = true;
+      // THE JUMP THAT ENDED THE WALK, if the walk ended on one. A `$FA`/`$F9` back-edge is the driver's
+      // own wrap and needs the 0xCA fallback even when a counted `$F0` happens to sit at the same tick --
+      // MEASURED on `108 Victory's Fanfare` track 4 (the snares), whose `$F0` at tick 456 is a counted
+      // three-pass figure while its real wrap is the `$FA` at tick 648 back to 456. The old test saw the
+      // `$F0` at the loop tick and concluded the source already carried the wrap, so the snare played ONE
+      // pass -- the user's "the snare line plays once but isn't repeating".
+      //
+      // The Silent Beyond flute case that test was written for has NO jump at the end: its wrap was the
+      // counted loop's `$F1`, and the walk's next `$FA` sits 1,152 ticks PAST the model's end, unvisited.
+      // So the discriminator is an exact tick match with `source.endTick`, not "a jump exists".
+      if ((ev.opcode == 0xFA || ev.opcode == 0xF9) && ev.tick == source.endTick) {
+        driverJumpClosesThePass = true;
       }
     }
-    const bool driverWrapNeedsFallback =
-        source.loopsForever && source.loopAddress != 0 && !sourceCarriesTheWrap;
+    const bool driverWrapNeedsFallback = source.loopsForever && source.loopAddress != 0 &&
+                                         (!sourceCarriesTheWrap || driverJumpClosesThePass);
     bool loopStartEmitted = !driverWrapNeedsFallback;
 
     while (ei < source.events.size() || ni < source.notes.size()) {

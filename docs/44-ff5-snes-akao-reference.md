@@ -5940,7 +5940,7 @@ loop skips it.
 `$2A50 + $F381 = $1DD1` (wrapping): the drum pattern's own loop start, and the track repeats there. The decoder
 preferred the ABSOLUTE reading `$2A50` because it passed the old wide region test and held `$FF` (End) -- so the
 snare stopped after one pass. The jump filter now asks the recovered song's exact extent, `$1C14..$1E7E`; `$2A50`
-is outside it, `$1DD1` is inside. All eight of the song's tracks now report `loopsForever` with loop tick 456.
+is outside it, `$1DD1` is inside. All eight of the song's tracks now report `loopsForever` with loop tick 456, AND the converter emits the `0xCA` for them: its "the source already carries the wrap" test used to pass when a counted `$F0` sat at the loop tick, which is true of the snare track (its `$F0` at 456 is a three-pass figure and its real wrap is the `$FA` at 648), so the loop was suppressed. The test now additionally requires that no `$FA`/`$F9` closes the pass at exactly `endTick`; the Silent Beyond flute case it was written for has no such jump, so both songs are right.
 
 **Pirates Ahoy -- "completely desync'd".** Two causes. (a) The track pointers were live cursors (this song's
 recovery now works, tier 1, 8 of 8). (b) Tracks 3 and 4 were classified PERCUSSION from an `$EA` in their INIT

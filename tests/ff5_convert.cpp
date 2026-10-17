@@ -344,6 +344,50 @@ int main() {
     }
   }
 
+  // --- A TRACK THAT LOOPS BY THE DRIVER'S OWN `$FA` MUST GET ITS `0xCA` -----------------------------
+  //
+  // THE USER'S REPORT: "Victory's Fanfare has a snare line that plays once but isn't repeating like it
+  // should be." Its track 4 wraps with `$FA` at tick 648 back to tick 456, and a counted `$F0` happens to
+  // sit at that same tick -- so the converter's "the source already carries the wrap" test concluded the
+  // loop was already in the stream and emitted `0xA0 End` instead of `0xC8`/`0xCA`. A build with the old
+  // test fails the `0xCA` check below; a build that always emits the fallback fails the Silent Beyond
+  // flute check (a duplicate loop at the counted `$F0`'s tick), so the pair pins both directions of the
+  // discriminator.
+  std::printf("\n=== a driver `$FA` wrap survives a counted `$F0` at the same tick ===\n");
+  {
+    bool ok = false;
+    const auto bytes = readFile(std::string(dir) + "/108 Victory's Fanfare.spc", &ok);
+    if (!ok) {
+      std::printf("  (skipping: 108 Victory's Fanfare.spc is not present)\n");
+    } else {
+      const auto song = decodeFf5SpcSong(bytes);
+      check(song.ok(), song.ok() ? "108 decodes for the snare-loop check"
+                                 : "108 decodes: " + song.error.detail);
+      if (song.ok()) {
+        check(song->tracks.size() > 4 && song->tracks[4].loopsForever,
+              "108's snare track loops (the decoder's own answer)");
+        const auto conv = convertFf5SongToFf7(*song, {});
+        check(conv.ok(), conv.ok() ? "108 converts for the snare-loop check"
+                                   : "108 converts: " + conv.error.detail);
+        if (conv.ok()) {
+          int loopAgain = 0;
+          int loopStarts = 0;
+          int end = 0;
+          for (const auto& e : conv->tracks[4].events) {
+            if (e.opcode == 0xC8) ++loopStarts;
+            if (e.opcode == 0xCA) ++loopAgain;
+            if (e.opcode == 0xA0) ++end;
+          }
+          check(loopAgain == 1,
+                "108's snare track ends with `0xCA LoopAgain` (counted " + std::to_string(loopAgain) + ")");
+          check(loopStarts >= 1 && end == 0,
+                "and it opens a loop instead of ending (" + std::to_string(loopStarts) + " open(s), " +
+                    std::to_string(end) + " `0xA0`)");
+        }
+      }
+    }
+  }
+
   // --- THE TEMPO LAW ASSUMES `dp $9C == $80`, AND THAT IS NOW CHECKED RATHER THAN ASSUMED ------------
   //
   // The driver's tempo is `sub_0304`: `delta` is computed from `dp $9C` and `dp $7D`, added to the 8-bit
