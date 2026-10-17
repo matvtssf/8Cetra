@@ -246,7 +246,20 @@ int main(int argc, char** argv) {
     // pause: the playhead must hold. Asserted on the TICK, not on `frames` — the frame counter keeps
     // advancing through the reverb ring-out by design, and a check on it would call correct behaviour a bug.
     check(seam->pause(nullptr), "pause is accepted");
-    QCoreApplication::processEvents();
+    // AUDIT 04 T-09: WAIT FOR THE PAUSE TO BE APPLIED before measuring the tick. The old code slept 300 ms
+    // and then asserted the tick had not moved, which passes trivially if the transport never started or the
+    // pause had not been handled yet. Poll `paused` with a bounded deadline FIRST, then measure a 300 ms
+    // window from the tick the paused transport reports.
+    bool paused = false;
+    int pauseWaited = 0;
+    while (pauseWaited < 2000) {
+      QCoreApplication::processEvents();
+      if (findBool(callStatus(), "paused", &paused) && paused) break;
+      QThread::msleep(25);
+      pauseWaited += 25;
+    }
+    check(paused, "the transport reports paused before the hold is measured",
+          "paused after " + std::to_string(pauseWaited) + " ms");
     long long pausedTick = 0;
     check(findNumber(callStatus(), "tick", &pausedTick), "status reports a tick");
     QThread::msleep(300);
@@ -255,8 +268,6 @@ int main(int argc, char** argv) {
     findNumber(callStatus(), "tick", &stillTick);
     check(stillTick == pausedTick, "PAUSE HELD THE PLAYHEAD",
           std::to_string(pausedTick) + " -> " + std::to_string(stillTick));
-    bool paused = false;
-    check(findBool(callStatus(), "paused", &paused) && paused, "the transport reports paused");
 
     // seek
     check(seam->seek(1000.0, false, nullptr), "seek is accepted");

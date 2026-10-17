@@ -376,7 +376,8 @@ int main() {
       ++failures;
     }
   }
-  Check(true, "every driver title is a catalogue key (checked above, one failure each)");
+  // AUDIT 04 T-12: `Check(true, ...)` passed even if `drivers()` were empty; pin that there were drivers.
+  Check(!drivers().empty(), "every driver title is a catalogue key (checked above, one failure each)");
 
   // A driver this build does not have is a real state and must answer null rather than the default.
   Check(driverById("ff10") == nullptr, "an unknown driver id resolves to null, not to a fallback");

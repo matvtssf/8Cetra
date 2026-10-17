@@ -337,7 +337,9 @@ void volumeEnvelopeTests() {
       }
     }
   }
-  check(true, "every envelope's attack run is a plain 0..15 level list");
+  // AUDIT 04 T-12: `check(true, ...)` claimed coverage of "every envelope" even when there were none.
+  check(!decoded.value.empty(), "every envelope's attack run is a plain 0..15 level list (" +
+                                    std::to_string(decoded.value.size()) + " envelopes)");
   // AND THE SHARED TABLE IS SHARED, which is what makes the bug impossible to reintroduce by accident:
   // envelope 6's attack pointer IS envelope 5's attack pointer, and both must decode that table.
   checkEq(decoded.value[6].attack.size(), decoded.value[5].attack.size(),

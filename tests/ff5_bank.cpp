@@ -204,13 +204,17 @@ int main(int argc, char** argv) {
     check(snes::ff5ResolveProgram(first, 32).kind == Ff5ProgramKind::SongSample, "program 32 -> song");
     check(snes::ff5ResolveProgram(first, 41).kind == Ff5ProgramKind::SongSample, "program 41 -> song");
     check(snes::ff5ResolveProgram(first, 42).kind == Ff5ProgramKind::OutOfRange, "program 42 -> out of range");
+    int slotsChecked = 0;
     for (int p = 0; p < 42; ++p) {
+      ++slotsChecked;
       if (snes::ff5ResolveProgram(first, static_cast<std::uint8_t>(p)).slot != p) {
         check(false, "program == slot for program " + std::to_string(p));
         break;
       }
     }
-    check(true, "program == slot for every program 0..41 (the whole answer)");
+    // AUDIT 04 T-12: this used to be `check(true, ...)`, which passes even if the loop never ran.
+    check(slotsChecked == 42, "program == slot for every program 0..41 (" +
+                                  std::to_string(slotsChecked) + " slots examined)");
 
     // (c) THE EMPIRICAL TEST: over the corpus, does every $EA operand land on a LOADED slot?
     int operands = 0;
