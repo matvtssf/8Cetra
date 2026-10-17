@@ -191,10 +191,18 @@ id** and seed the track's voice state from that art record directly (`0x8001B400
 `0x8001C1A8`). `0x8001C280` maps operands in `0x80..0xAF` and `0xD0..0xFF` up by `0x10`/`0x20` depending on
 flag bits, and passes the rest through; `0x8001B400`'s `0x40..0x7F → +0x20` remap never fires in the FF8 set.
 `FE 14` is the different path: it indexes the 16-slot instrument set, sets the track's region-list pointer and
-sets the attack-override gate. Consequence (measured by the bank teammate): **song 102 sounds articulation 80,
-which no instrument region references** — the sequence's own program change is the reference. The importer's
-"which samples does this song use" set must therefore be the union of instrument-region arts, drum-kit arts, and
-A1/`FE 0A` direct-articulation operands.
+sets the attack-override gate. Consequence, now measured three ways by the bank teammate:
+* song 102 sounds articulation **80** (and its program-change operands include 80/81) although no instrument
+  region and no drum record references it, and its ADSR2 is the raw art value `0x4F47`;
+* song 104a has **nine** sounding arts (66,67,68,69,71,73,74,75,79) in no region and no drum record, all with
+  raw art envelopes; its program-change operands are 66..76;
+* song 106's **entire** collection is played directly — every sounding art (64..70,72) has the raw art envelope
+  and the A1 operand set is exactly 64..73, so its collection is used even though slot 0 (the shared patch) is
+  the only instrument slot it references.
+
+**The importer's "which samples does this song use" set is therefore
+`region_arts ∪ drum_arts ∪ direct_arts`, where `direct_arts` is the set of A1/`FE 0A` operands that resolve to
+articulation ids** (docs/62 §9.6 states the rule and its four consequences for the plan).
 
 **[D]** The drum kit (`seq+0x34` nonzero) is a table of 8-byte records:
 
@@ -273,9 +281,12 @@ This resolves an old uncertainty and corrects an earlier reading of this documen
 state seeded from the articulation and then modified by the instrument region's gated override bytes and by the
 sequence's ADSR opcodes** (`0xAD..0xBF` write `track+0x106`/`+0x108` directly). The bank teammate's trace check
 validates the shape: an observed ADSR2 of `0x4FCC` = mode 3 (`0x4000`) + sustain rate 63 (`0x0FC0`) + release
-12 (`0x0C`); the 63 is most likely set earlier in the track by an ADSR opcode, which is exactly why the driver
-has the three gates. **[?]** the remaining question is only which ADSR opcode supplied the 63 in that
-track (docs/63/64).
+12 (`0x0C`). **The provenance of the 63 is now measured:** song 102's streams contain **`0xB1 AdsrSustainRate`
+with operand 63 in 17 tracks** and **`0xAD AdsrAttackRate` with operand 32 in 5 tracks**, which is exactly the
+observed sustain field `0x3F` and attack bits `0x20` — the ADSR command sets the gate and overwrites the track
+word, the region bytes are used as stored when the gates are clear. A second trace dataset (30 s on 104a and
+106) confirms the composition exactly: melodic art 82/83 -> ADSR2 `0x5FC7` with region sr 127 / sm 3 / rr 7;
+drum records 64/70 -> `0xDFCD` and `0x5FCC` from their drum-record sr 127 / sm 7 or 3 / rr 13 or 12.
 
 **[D] Pitch computation** `0x8001B690(art, note, volumeScale, outPitch)`:
 
@@ -658,11 +669,12 @@ alongside the identical `0xA0..0xCF` table.
    Per-song ARAM peak is 83.5 % of 512 KiB, so no song exceeds the hardware.
 7. **`0xFE 1C`** occurs in FF8 although VGMTrans says it was dropped after SaGa Frontier 2 — what it does, and
    whether FF8's use of it differs from the older games.
-8. **ADSR sustain field provenance:** which ADSR opcode (`0xAD..0xBF`) set the observed sustain rate 63 in
-   song 102's sounding tracks (docs/62's trace discrepancy) — expected to be a sequence ADSR command writing
-   `track+0x108`, which also changes the importer's ADSR-override detection.
-9. **Direct-articulation inventory:** the full per-song set of arts selected by A1/`FE 0A` (the bank teammate
-   found art 80 in song 102); needed for the importer's sample-usage set and the FF8→FF7 bank export.
+8. ~~ADSR sustain field provenance~~ — **RESOLVED**: song 102 carries `0xB1` sustain-rate 63 (17 tracks) and
+   `0xAD` attack-rate 32 (5 tracks); the ADSR opcodes set the gates and overwrite the track words, region bytes
+   apply only when the gate is clear (docs/62 §9.3, three traces).
+9. **Direct-articulation inventory:** the *rule* is resolved (`region_arts ∪ drum_arts ∪ direct_arts`, measured
+   on 102/104a/106), and docs/62 §9.6 states it. The remaining work is mechanical: the per-song direct-operand
+   list for all 84 songs (docs/63 census) and using it in the bank builder and the FF8→FF7 export.
 10. **Alternate-player voice indexing** (0x80072F70/0x80073C34, init writes `+0xF4` = 12..23): whether it uses a
     private numbering; one trace probe settles it.
 
