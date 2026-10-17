@@ -27,6 +27,21 @@ void drawSongs(QPainter& p, qreal s, const QColor& c) {
   }
 }
 
+void drawInfo(QPainter& p, qreal s, const QColor& c) {
+  // An info mark (circle with 'i' glyph)
+  p.setPen(QPen(c, std::max<qreal>(1.2, s * 0.08), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  p.setBrush(Qt::NoBrush);
+  p.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68));
+
+  // The dot of the 'i'
+  p.setPen(Qt::NoPen);
+  p.setBrush(c);
+  p.drawEllipse(QPointF(s * 0.50, s * 0.35), s * 0.065, s * 0.065);
+
+  // The stem of the 'i'
+  p.drawRoundedRect(QRectF(s * 0.44, s * 0.46, s * 0.12, s * 0.26), s * 0.04, s * 0.04);
+}
+
 void drawInstruments(QPainter& p, qreal s, const QColor& c) {
   // A piano key: a rounded body with three black keys cut in above it.
   p.setPen(Qt::NoPen);
@@ -280,7 +295,8 @@ QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qr
   QPainter p(&pm);
   p.setRenderHint(QPainter::Antialiasing, true);
   switch (which) {
-    case SidebarIcon::Songs:       drawSongs(p, s, colour); break;
+    case SidebarIcon::SongList:    drawSongs(p, s, colour); break;
+    case SidebarIcon::Info:        drawInfo(p, s, colour); break;
     case SidebarIcon::Instruments: drawInstruments(p, s, colour); break;
     case SidebarIcon::Sequencer:   drawSequencer(p, s, colour); break;
     case SidebarIcon::Mml:         drawMml(p, s, colour); break;

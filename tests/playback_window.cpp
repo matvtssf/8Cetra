@@ -1073,7 +1073,7 @@ int main() {
       // distinguish the broken version from the fixed one is not a check.
       track.events.push_back(control(0x21, 0xB4, 3, 0, 0, 1, 1));    // vibrato: rate 1, shape 1
       track.events.push_back(control(0x22, 0xB5, 1, 0, 12, 0, 0));   // vibrato depth
-      track.events.push_back(control(0x23, 0xB8, 3, 0, 0, 25, 1));   // tremolo: rate 25, shape 1
+      track.events.push_back(control(0x23, 0xB8, 3, 0, 0, 5, 1));    // tremolo: rate 5, shape 1 (~24.4 Hz)
       track.events.push_back(control(0x24, 0xB9, 1, 0, 120, 0, 0));  // tremolo depth
 
       Event note = noteEvent(0, 480, 0x25);
@@ -1119,11 +1119,12 @@ int main() {
         return std::sqrt(real * real + imag * imag) /
                static_cast<double>(envelope.empty() ? 1 : envelope.size());
       };
-      const double atTremoloRate = energyAt(25.0);
+      const double targetTremoloHz = akseq::play::lfoRateHzForCode(5, 1);
+      const double atTremoloRate = energyAt(targetTremoloHz);
       const double atVibratoRate = energyAt(1.0);
       const double ratio = atTremoloRate / (atVibratoRate > 1e-9 ? atVibratoRate : 1e-9);
-      std::printf("      envelope energy: 25 Hz %.4f, 1 Hz %.4f  (ratio %.1f)\n", atTremoloRate,
-                  atVibratoRate, ratio);
+      std::printf("      envelope energy: %.1f Hz %.4f, 1 Hz %.4f  (ratio %.1f)\n", targetTremoloHz,
+                  atTremoloRate, atVibratoRate, ratio);
       check(atTremoloRate > atVibratoRate * 2.0,
             "the tremolo modulates the volume at ITS OWN rate, not the vibrato's");
     }

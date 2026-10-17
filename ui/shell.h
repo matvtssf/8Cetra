@@ -17,6 +17,7 @@
 #include "insert_dialogs.h"  // `InsertPosition`, shared by the Insert handlers and the dialogs
 #include "mml_view.h"
 #include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
+#include "song_list_pane.h"
 #include "song_panel.h"
 #include "piano_roll_view.h"
 #include "timeline_scale.h"
@@ -891,6 +892,10 @@ class MainWindow : public QMainWindow {
   // The folder's .psf/.minipsf files, in the sorted order the modal lists them. One helper for both the
   // dialog and the check that photographs it, so the two cannot disagree about what a row is.
   [[nodiscard]] std::vector<std::filesystem::path> folderSongPaths() const;
+  [[nodiscard]] bool isNesRomOpen() const {
+    return !romBytes_.empty() && nesRomProbe_.game != akseq::codec::nes::NesGame::Unknown &&
+           nesRomProbe_.songCount > 0;
+  }
   void onRailChanged(int index);
   // NO SONG, NO TABS. Every tab describes a sequence, so with nothing loaded all five rail buttons hide
   // and the stack shows the empty-state page — the rail itself stays visible, which is the one piece of
@@ -969,8 +974,12 @@ class MainWindow : public QMainWindow {
   SongPanel* songPanel_ = nullptr;
   // Fills `songPanel_` from the current song, bank and layout. Called wherever the model changes.
   void refreshSongPanel();
+  SongListPane* songListPane_ = nullptr;
+  void refreshSongListPane();
+  void previewPlaySong(int row);
+  void stopSongListPreview();
   // THE EMPTY-STATE PAGE. With no song loaded every tab hides, so the body would be a bare stack widget
-  // otherwise; this page says what is missing and where the way in is. It is the stack's page 4.
+  // otherwise; this page says what is missing and where the way in is. It is the stack's page 5.
   QWidget* emptyPage_ = nullptr;
   QLabel* emptyLabel_ = nullptr;
   QLabel* emptyHint_ = nullptr;
@@ -981,7 +990,7 @@ class MainWindow : public QMainWindow {
   void openHelpDialog();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
   // swaps tabs and the stack swaps panes, which is all the old column did.)
-  int mmlTabIndex_ = 3;  // the rail's MML entry
+  int mmlTabIndex_ = 4;  // the rail's MML entry (Song List=0, Info=1, Instruments=2, Sequencer=3, MML=4, Samples=5)
   QString songPath_;
   std::filesystem::path songFolder_;
   int railIndex_ = 0;

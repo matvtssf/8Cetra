@@ -1,0 +1,114 @@
+// SongListPane — the "Song List" sidebar tab: browse songs in a collection,
+// view details, and preview-play in sandbox without modifying the active song.
+
+#pragma once
+
+#include "theme.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
+
+#include <QWidget>
+
+#include <array>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+class QLabel;
+class QListWidget;
+class QPushButton;
+class QTimer;
+class QVBoxLayout;
+
+namespace akseq::ui {
+
+class SongListPane : public QWidget {
+  Q_OBJECT
+
+ public:
+  enum class Mode { Empty, Folder, Rom, Nes };
+
+  explicit SongListPane(const Theme& theme, QWidget* parent = nullptr);
+
+  void setTheme(const Theme& theme);
+  void retranslate();
+
+  void clearCollection();
+  void setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow, int activeRow = -1);
+  void setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
+                   const akseq::codec::snes::SnesRomInfo& rom, const std::string& driverId,
+                   int currentRow, int activeRow = -1);
+  void setNesSongs(const std::vector<std::string>& titles, const std::string& driverId,
+                   int currentRow, int activeRow = -1);
+
+  [[nodiscard]] int selectedRow() const;
+  [[nodiscard]] int currentRow() const;
+  [[nodiscard]] Mode mode() const noexcept { return mode_; }
+
+  void setPreviewStatus(bool playing, const QString& statusText);
+
+ signals:
+  void songSelected(int row);
+  void previewPlayRequested(int row);
+  void previewStopRequested();
+  void songOpenRequested(int row);
+
+ private:
+  enum class Field {
+    Title,
+    File,
+    Folder,
+    Game,
+    Driver,
+    Akao,
+    Tracks,
+    Channels,
+    Length,
+    Tempo,
+    Offset,
+    Bytes,
+    Count
+  };
+
+  struct InfoRow {
+    QLabel* caption = nullptr;
+    QLabel* value = nullptr;
+  };
+
+  void buildLeftColumn(QVBoxLayout* left);
+  void buildInfoColumn(QVBoxLayout* column);
+  [[nodiscard]] InfoRow& infoRow(Field field) { return rows_[static_cast<std::size_t>(field)]; }
+  void setRowVisible(Field field, bool visible);
+  void updateInfoRow(int row);
+  void onRowChanged(int row);
+  void parseSelectedFile();
+  void clearInfo();
+  void applyStyles();
+
+  Theme theme_ = Theme::dark();
+  Mode mode_ = Mode::Empty;
+
+  QLabel* headerTitle_ = nullptr;
+  QLabel* headerHint_ = nullptr;
+  QLabel* badgeLabel_ = nullptr;
+  QLabel* countLabel_ = nullptr;
+  QListWidget* list_ = nullptr;
+  QPushButton* playPreviewBtn_ = nullptr;
+  QPushButton* stopPreviewBtn_ = nullptr;
+  QPushButton* openBtn_ = nullptr;
+  QLabel* previewStatus_ = nullptr;
+
+  std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
+
+  std::vector<std::filesystem::path> folderPaths_;
+  std::vector<akseq::codec::snes::SnesSongEntry> romSongs_;
+  akseq::codec::snes::SnesRomInfo rom_{};
+  std::string romDriverId_;
+  std::vector<std::string> nesTitles_;
+  std::string nesDriverId_;
+
+  int lastParsedRow_ = -1;
+  int activeSongRow_ = -1;
+  QTimer* parseTimer_ = nullptr;
+};
+
+}  // namespace akseq::ui

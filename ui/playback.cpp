@@ -84,6 +84,20 @@ void Playback::beginTail() {
 }
 
 void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
+  if (sandboxPlaying_.load(std::memory_order_relaxed)) {
+    std::unique_lock<std::mutex> lock(sandboxMutex_, std::try_to_lock);
+    if (lock.owns_lock() && sandboxPlayer_ != nullptr) {
+      sandboxPlayer_->render(interleaved, frames);
+      int peak = 0;
+      for (std::size_t i = 0; i < frames * 2; ++i) {
+        peak = std::max(peak, std::abs(static_cast<int>(interleaved[i])));
+      }
+      if (peak > sandboxPeak_) sandboxPeak_ = peak;
+      mixAudition(interleaved, frames);
+      return;
+    }
+  }
+
   if (playing_.load(std::memory_order_relaxed)) {
     if (renderTarget_.player != nullptr) renderTarget_.player->render(interleaved, frames);
     // A CLICK IS AUDIBLE OVER THE SONG, which is what auditioning a key while a track plays means. Mixed
@@ -654,6 +668,42 @@ void Playback::stopAudition() {
   }
 }
 
+void Playback::playSandbox(std::unique_ptr<akseq::play::Player> player) {
+  if (player == nullptr) {
+    stopSandbox();
+    return;
+  }
+  if (output_ == nullptr || !output_->isRunning()) startAudio();
+
+  // If running headless or without active stream, pre-render a test slice to measure peak
+  if (output_ == nullptr || !output_->isRunning()) {
+    std::int16_t testBuf[1024];
+    std::fill(std::begin(testBuf), std::end(testBuf), std::int16_t{0});
+    player->render(testBuf, 512);
+    int peak = 0;
+    for (std::int16_t s : testBuf) peak = std::max(peak, std::abs(static_cast<int>(s)));
+    sandboxPeak_ = peak;
+    player->rewind();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(sandboxMutex_);
+    sandboxPlayer_ = std::move(player);
+    sandboxPlaying_.store(true, std::memory_order_relaxed);
+    ++sandboxPlayCount_;
+  }
+}
+
+void Playback::stopSandbox() {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  sandboxPlaying_.store(false, std::memory_order_relaxed);
+  sandboxPlayer_.reset();
+}
+
+bool Playback::isSandboxPlaying() const {
+  return sandboxPlaying_.load(std::memory_order_relaxed);
+}
+
 void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   // TRY-LOCK, NOT LOCK: this is the device thread (see `audio_output.h`). Losing the race to the UI thread
@@ -836,6 +886,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
 
 void Playback::play() {
   if (player_ == nullptr) return;
+  stopSandbox();
   if (output_ == nullptr || !output_->isRunning()) {
     startAudio();
   }
@@ -911,6 +962,7 @@ void Playback::stop() {
 
 void Playback::seekToTick(std::int32_t tick) {
   if (player_ == nullptr) return;
+  heldTick_ = tick;
   // A REQUEST: the render thread applies it. Rewriting the cue cursor from the UI thread while the
   // device callback reads it is a data race, not a feature.
   player_->seekToTick(tick);

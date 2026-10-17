@@ -150,6 +150,13 @@ inline constexpr double kAkaoVibratoRate1Hz = 6.25;  // 1/6.25 s = 160.0 ms, exa
   return kAkaoVibratoRate1Hz / static_cast<double>(divisor);
 }
 
+// In the FF7 SPU driver (0x8002EE44/0x8002EF14), the LFO table is advanced by 1 entry
+// every `code` driver ticks (~243.75 Hz = kAkaoVibratoRate1Hz * 39).
+// The LFO cycle frequency in Hz is therefore (kAkaoVibratoRate1Hz * 39.0) / (code * loopLength).
+// For Shape 6 (dominant vibrato, loop length 39), this matches vibratoRateHzForCode exactly.
+// For Shape 5 or 3 (2-step alternating square flutter), code 3 produces ~40.6 Hz flutter.
+[[nodiscard]] double lfoRateHzForCode(int code, int shape) noexcept;
+
 // The NAME of a `Player::CueRecord::kind`, for human output and for a test's assertion message. Lives here
 // rather than in the application so the core's own tests can name a cue without duplicating the table — and
 // so adding a CueKind without adding its name is a visible omission. An unknown value returns "Unknown".

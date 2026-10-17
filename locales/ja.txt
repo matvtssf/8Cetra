@@ -133,7 +133,9 @@ help.keys.5 = F4 ビブラート／トレモロの深さ: 100% → 50% → 200% 
 status.settings.repaired = 設定: {count} 行を読み取れず既定値を使用しました。最初の内容: {first}
 
 # --- sidebar tabs (docs/09) ---------------------------------------------------------------
-#. Tab labels sit three-across in a 268px column, so they must stay short. Tab 1 reuses app.songs.
+#. Tab labels sit three-across in a 268px column, so they must stay short.
+app.tab.songlist = 曲一覧
+app.tab.info = 情報
 app.tab.instruments = 音色
 #. The instrument bank: the 93 articulations the songs address, and the names for them.
 app.tab.sequencer = シーケンサー
@@ -476,6 +478,8 @@ modulation.shape.unsupported = このビルドでは対応していない波形
 help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   R リバーブ   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
 
 
+app.tab.songlist.hint = 曲一覧 - コレクション内の曲のブラウズと試聴
+app.tab.info.hint = 情報 - 曲の詳細、ドライバー、ハードウェア容量
 app.tab.songs.hint = 曲一覧 - フォルダ内の .minipsf
 app.tab.instruments.hint = 音色 - バンクのプログラム
 app.tab.sequencer.hint = シーケンサー - トラックとノート
@@ -709,6 +713,17 @@ songlist.tempo = テンポ
 songlist.offset = ROM オフセット
 songlist.aramBase = ARAM ベース
 songlist.bytes = バイト数
+songlist.pane.title = 曲一覧
+songlist.pane.hint = コレクション内の曲を一覧表示します。曲を選択するとサンドボックスで試聴再生します。
+songlist.preview.play = 試聴再生
+songlist.preview.stop = 試聴停止
+songlist.preview.status.playing = サンドボックスで再生中（変換済み）
+songlist.preview.status.idle = 試聴待機中
+songlist.action.open = エディターで開く
+songlist.count = コレクション内に {count} 曲
+songlist.badge.folder = フォルダー
+songlist.badge.snes = SNES ROM
+songlist.badge.nes = NES ROM
 map.reverb = リバーブ
 map.reverb.hint = この取り込みがシーケンスヘッダーに書き込むリバーブプリセットです。すべてのトラックがリバーブに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。
 map.reverb.none = なし（バイパス）

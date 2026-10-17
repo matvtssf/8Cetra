@@ -111,6 +111,8 @@ set(AKSEQ_UI_SOURCES
   sample_view_pane.cpp
   song_panel.h
   song_panel.cpp
+  song_list_pane.h
+  song_list_pane.cpp
   song_list_dialog.h
   song_list_dialog.cpp
   driver_change_dialog.h

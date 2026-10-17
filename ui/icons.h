@@ -16,11 +16,13 @@
 namespace akseq::ui {
 
 enum class SidebarIcon {
-  Songs,        // a list
+  SongList,     // a list
+  Info,         // an info mark (circle with 'i')
   Instruments,  // a piano key
   Sequencer,    // note blocks on a grid
   Mml,          // a text cursor in a line
   Samples,      // a waveform
+  Songs = SongList,  // backwards compatibility
 };
 
 // `colour` is the glyph colour; the icon is generated at `size` logical pixels and carries the

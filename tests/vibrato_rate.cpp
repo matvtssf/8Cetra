@@ -21,6 +21,7 @@
 #include "test_harness.h"
 
 using akseq::play::kAkaoVibratoRate1Hz;
+using akseq::play::lfoRateHzForCode;
 using akseq::play::vibratoRateHzForCode;
 
 int main() {
@@ -61,6 +62,22 @@ int main() {
   for (int code = 1; code < 10; ++code) {
     AKSEQ_CHECK(vibratoRateHzForCode(code + 1) < vibratoRateHzForCode(code));
   }
+
+  // --- lfoRateHzForCode: shape-aware driver tick calculation ---
+  // For Shape 6 (loopLength = 39), lfoRateHzForCode matches vibratoRateHzForCode exactly.
+  for (int code = 1; code <= 10; ++code) {
+    AKSEQ_CHECK(std::fabs(lfoRateHzForCode(code, 6) - vibratoRateHzForCode(code)) < 1e-12);
+  }
+
+  // For 2-step alternating flutter shapes (Shape 5 and Shape 3, loopLength = 2),
+  // as used in Hurry, Faster! BSine/Moog lead (B4 rate 3 shape 3, B8 rate 3 shape 5):
+  // Table steps at (6.25 * 39) / 3 = 81.25 steps/sec -> frequency = 81.25 / 2 = 40.625 Hz flutter.
+  const double flutterHz5 = lfoRateHzForCode(3, 5);
+  const double flutterHz3 = lfoRateHzForCode(3, 3);
+  std::printf("    flutter rate 3 shape 5 (tremolo) -> %.2f Hz\n", flutterHz5);
+  std::printf("    flutter rate 3 shape 3 (vibrato) -> %.2f Hz\n", flutterHz3);
+  AKSEQ_CHECK(std::fabs(flutterHz5 - 40.625) < 1e-3);
+  AKSEQ_CHECK(std::fabs(flutterHz3 - 40.625) < 1e-3);
 
   return akseq::chip::test::finish("test_vibrato_rate");
 }

@@ -636,6 +636,9 @@ void MainWindow::updateLoadedState() {
 
 void MainWindow::onRailChanged(int index) {
   if (index < 0 || index >= kRailCount) return;
+  if (railIndex_ == 0 && index != 0) {
+    stopSongListPreview();
+  }
   railIndex_ = index;
 
   // Checkable buttons in a plain QVBoxLayout are not a group, so the previous selection is cleared
@@ -646,10 +649,11 @@ void MainWindow::onRailChanged(int index) {
   applyRailIcons();
 
   const bool loaded = hasSong();
-  const bool songsTab = (index == 0);
-  const bool mmlTab = (index == mmlTabIndex_);
-  const bool instrumentsTab = (index == 1);
-  const bool samplesTab = (index == 4);
+  const bool songListTab = (index == 0);
+  const bool infoTab = (index == 1);
+  const bool instrumentsTab = (index == 2);
+  const bool mmlTab = (index == mmlTabIndex_);  // 4
+  const bool samplesTab = (index == 5);
 
   // Page 0 is always the editor, so the tabs that own no pane of their own (Sequencer) show it rather
   // than a blank region — a blank body would read as "this tab is broken".
@@ -659,16 +663,18 @@ void MainWindow::onRailChanged(int index) {
       // rail buttons were unchecked by `updateLoadedState`; the pane selection stays honest here so
       // a direct call cannot show an editor with nothing in it.
       mainStack_->setCurrentWidget(emptyPage_);
+    } else if (songListTab) {
+      mainStack_->setCurrentIndex(4);
+      refreshSongListPane();
+    } else if (infoTab) {
+      mainStack_->setCurrentIndex(3);
+      refreshSongPanel();
     } else if (instrumentsTab || samplesTab) {
       mainStack_->setCurrentIndex(1);
       // 0 = by program, 1 = by articulation id. The two tabs are the same model read two ways.
       instruments_->setTab(instrumentsTab ? 0 : 1);
     } else if (mmlTab) {
       mainStack_->setCurrentIndex(2);
-    } else if (songsTab) {
-      // The Songs tab shows the SONG, not the editor. See the comment where `songPanel_` is built.
-      mainStack_->setCurrentIndex(3);
-      refreshSongPanel();
     } else {
       // Sequencer owns the editor. Page 0 is also the fallback for any tab that owns no pane of its own,
       // because a blank body reads as "this tab is broken".
@@ -2760,6 +2766,30 @@ void MainWindow::buildUi() {
           [this]() { openDriverChangeDialog(); });
   mainStack_->addWidget(songPanel_);  // index 3
 
+  // --- Song List: browse and preview songs in the collection ---
+  songListPane_ = new SongListPane(theme_, mainStack_);
+  connect(songListPane_, &SongListPane::songSelected, this, &MainWindow::previewPlaySong);
+  connect(songListPane_, &SongListPane::previewPlayRequested, this, &MainWindow::previewPlaySong);
+  connect(songListPane_, &SongListPane::previewStopRequested, this, &MainWindow::stopSongListPreview);
+  connect(songListPane_, &SongListPane::songOpenRequested, this, [this](int row) {
+    stopSongListPreview();
+    if (isNesRomOpen()) {
+      QString error;
+      openNesSong(row, &error);
+    } else if (!snesSongs_.empty()) {
+      QString error;
+      openSnesSong(row, &error);
+    } else {
+      const auto paths = folderSongPaths();
+      if (row >= 0 && row < static_cast<int>(paths.size())) {
+        QString error;
+        openSong(QString::fromStdString(paths[static_cast<std::size_t>(row)].string()), &error);
+      }
+    }
+    onRailChanged(3);  // Switch to Sequencer tab
+  });
+  mainStack_->addWidget(songListPane_);  // index 4
+
   // ---- the empty-state page: what the body shows when every tab is hidden ----------------
   //
   // The old rule kept the Songs tab alive without a song because it was where a song was chosen. The
@@ -3196,6 +3226,7 @@ void MainWindow::retranslateUi() {
   // everything above already re-worded, this tab still showed "Open…", "New Song…" and "no song is loaded"
   // beside an otherwise Japanese window (docs/21).
   if (songPanel_ != nullptr) songPanel_->retranslate();
+  if (songListPane_ != nullptr) songListPane_->retranslate();
   // THE EMPTY-STATE PAGE. The two labels remember their catalog keys (set where they are built), so the
   // no-song body follows the language switch like everything else.
   if (emptyLabel_ != nullptr && emptyHint_ != nullptr) {
@@ -3361,6 +3392,7 @@ void MainWindow::applyTheme() {
   // the panel styling its own fields by object name; this is the belt to that brace.
   if (instruments_ != nullptr) instruments_->setTheme(theme_);
   if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
+  if (songListPane_ != nullptr) songListPane_->setTheme(theme_);
 }
 
 void MainWindow::reloadUiTheme() {
@@ -3388,6 +3420,7 @@ void MainWindow::reloadUiTheme() {
 
   if (instruments_ != nullptr) instruments_->setTheme(theme_);
   if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
+  if (songListPane_ != nullptr) songListPane_->setTheme(theme_);
 
   statusBar()->showMessage(QStringLiteral("UI theme refreshed (F5)"), 4000);
 }
@@ -5578,7 +5611,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     // the label while the pane is off screen measured the pane's visibility, not the label's — and would have
     // passed or failed for the wrong reason either way. Selecting the tab is also what the user does.
     if (instruments_ != nullptr && !hasSong()) {
-      onRailChanged(1);
+      onRailChanged(2);
       int emptyLabels = 0;
       for (QLabel* l : instruments_->findChildren<QLabel*>()) {
         if (l->objectName() == QLatin1String("paneEmpty") && l->isVisibleTo(instruments_)) ++emptyLabels;
@@ -5592,12 +5625,14 @@ std::vector<std::string> MainWindow::uiSelfTest() {
 
   // The tab loop: the rail must survive every tab change, and each tab must own the page it claims.
   // With no song, every tab answers the empty-state page instead — that is the policy, not a defect.
-  for (int tab = 0; tab < 5; ++tab) {
+  for (int tab = 0; tab < kRailCount; ++tab) {
     onRailChanged(tab);
     const bool railVisible = rail_ != nullptr && rail_->isVisible();
     const int page = mainStack_ == nullptr ? -1 : mainStack_->currentIndex();
-    const int expectedPage = hasSong() ? (tab == 1 || tab == 4 ? 1 : tab == mmlTabIndex_ ? 2 : tab == 0 ? 3 : 0)
-                                       : 4;
+    const int expectedPage =
+        hasSong()
+            ? (tab == 0 ? 4 : tab == 1 ? 3 : (tab == 2 || tab == 5 ? 1 : tab == mmlTabIndex_ ? 2 : 0))
+            : 5;
     const bool pageCorrect = (page == expectedPage);
     say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,
         (railVisible && pageCorrect) ? "PASS: navigation reachable, the tab owns its page"
@@ -5612,7 +5647,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   // check makes is about the pane's own layout, which does not change with the load state; the load-state
   // claim is asserted by the no-song block above.
   if (instruments_ != nullptr && hasSong()) {
-    for (int tab : {1, 4}) {
+    for (int tab : {2, 5}) {
       onRailChanged(tab);
       const bool visible = instruments_->isVisible();
       const int w = instruments_->width();
@@ -5625,28 +5660,34 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     // for the Instruments layout had nowhere to read them from. These lines are how a layout change is
     // verified without a screenshot — a number like the black key's height as a fraction of the white key's
     // is evidence; "looks like a keyboard" is not.
-    onRailChanged(1);  // Instruments
+    onRailChanged(2);  // Instruments
     say("instruments model: %s", instruments_->summary().toStdString().c_str());
     say("instruments envelope: %s", instruments_->envelopeSummary().toStdString().c_str());
     say("instruments keyboard: %s", instruments_->keyboardSummary().toStdString().c_str());
     say("instruments sampleview: %s", instruments_->sampleViewSummary().toStdString().c_str());
-    onRailChanged(4);  // Samples, same panel read the other way
+    onRailChanged(5);  // Samples, same panel read the other way
     say("samples model: %s", instruments_->summary().toStdString().c_str());
   }
 
-  // THE SONGS TAB OWNS ITS OWN PANEL. It used to show page 0 — the editor, which is the Sequencer's pane —
-  // so the tab named Songs showed no song information at all. With a song loaded this asserts the page is
-  // the Song panel AND that the panel has facts to show; with no song the tab does not exist, and the same
-  // navigation lands on the empty state instead — which is the claim, not a failure.
-  if (songPanel_ != nullptr) {
+  // THE SONG LIST AND INFO TABS OWN THEIR OWN PANELS.
+  if (songListPane_ != nullptr) {
     onRailChanged(0);
+    const QWidget* expected = hasSong() ? static_cast<QWidget*>(songListPane_) : emptyPage_;
+    const bool rightPage = mainStack_ != nullptr && mainStack_->currentWidget() == expected;
+    say("song list tab: shows%s=%d %s", hasSong() ? "SongListPane" : "EmptyState", rightPage ? 1 : 0,
+        rightPage ? "PASS: the navigation lands on SongListPane"
+                  : "FAIL: the Song List navigation does not show SongListPane");
+  }
+
+  if (songPanel_ != nullptr) {
+    onRailChanged(1);
     const QWidget* expected = hasSong() ? static_cast<QWidget*>(songPanel_) : emptyPage_;
     const bool rightPage = mainStack_ != nullptr && mainStack_->currentWidget() == expected;
-    say("songs tab: shows%s=%d %s", hasSong() ? "SongPanel" : "EmptyState", rightPage ? 1 : 0,
-        rightPage ? "PASS: the navigation lands on the pane the load state names"
-                  : "FAIL: the Songs navigation shows neither the panel nor the empty state");
+    say("info tab: shows%s=%d %s", hasSong() ? "SongPanel" : "EmptyState", rightPage ? 1 : 0,
+        rightPage ? "PASS: the navigation lands on Info (SongPanel)"
+                  : "FAIL: the Info navigation does not show SongPanel");
     if (hasSong()) {
-      say("songs tab content: %s", songPanel_->summary().toStdString().c_str());
+      say("info tab content: %s", songPanel_->summary().toStdString().c_str());
     }
   }
 
@@ -5749,7 +5790,7 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // The RAIL, added because it was the one piece of navigation the user always sees and it was the
       // one piece that did not translate — its labels were English literals in the entry table. These
       // four lines are what stops that regressing unnoticed.
-      "app.songs",           "app.tab.mml.hint",   "app.tab.samples.hint", "help.bindings",
+      "app.tab.songlist",    "app.tab.info",       "app.tab.mml.hint",   "app.tab.samples.hint", "help.bindings",
       // THE LOCALE-AUDIT ROUND (docs/21). Each of these was a hardcoded English literal or a bare `tr()`
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.
@@ -6332,6 +6373,200 @@ struct SnesBankChoice {
 }
 
 }  // namespace
+
+void MainWindow::refreshSongListPane() {
+  if (songListPane_ == nullptr) return;
+  if (!hasSong()) {
+    songListPane_->clearCollection();
+    return;
+  }
+
+  // 1. NES ROM mode
+  if (isNesRomOpen()) {
+    std::vector<std::string> titles;
+    titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
+    for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
+    songListPane_->setNesSongs(titles, driverId_, songListPane_->currentRow(), activeNesSongIndex_);
+    return;
+  }
+
+  // 2. SNES ROM mode
+  if (!snesSongs_.empty()) {
+    songListPane_->setRomSongs(snesSongs_, romInfo_, driverId_, songListPane_->currentRow(), activeSnesSongIndex_);
+    return;
+  }
+
+  // 3. Folder mode (.minipsf / .psf files)
+  const auto paths = folderSongPaths();
+  int current = songListPane_->currentRow();
+  int active = -1;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    if (QString::fromStdString(paths[i].string()) == songPath_) active = static_cast<int>(i);
+  }
+  if (current < 0) current = active;
+  songListPane_->setFolderSongs(paths, current, active);
+}
+
+void MainWindow::previewPlaySong(int row) {
+  if (songListPane_ == nullptr || row < 0) return;
+
+  stopSongListPreview();
+
+  // If main transport is playing, pause it so preview is clearly audible
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
+
+  // Ensure FF7 project container is loaded into flattened_ if not present yet
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto chain = akseq::psf::loadChain(defaultPsf);
+      if (chain.ok()) {
+        auto prog = akseq::psf::flatten(chain.value);
+        if (prog.ok()) flattened_ = prog.value.image;
+      }
+    }
+  }
+
+  // 1. NES ROM mode
+  if (isNesRomOpen()) {
+    if (row >= nesRomProbe_.songCount) return;
+    akseq::codec::nes::NesTargetOptions targetOptions{};
+    std::vector<akseq::codec::nes::NesBankVoiceSpec> nesVoiceSpecs =
+        akseq::codec::nes::nesImportVoiceSpecs();
+    if (!runningDriver().multisample) {
+      akseq::codec::nes::appendNesHighVoiceCopies(nesVoiceSpecs);
+    }
+    targetOptions.multisample = runningDriver().multisample;
+    targetOptions.highPrograms = akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs);
+    const auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, row, targetOptions);
+    if (!song.ok) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    for (const akseq::codec::nes::NesBankVoiceSpec& spec : nesVoiceSpecs) {
+      const std::size_t slot =
+          static_cast<std::size_t>(akseq::codec::nes::nesVoiceIndexOf(spec.kind));
+      if (slot >= song.voiceAdsrFields.size() || !song.voiceAdsrFields[slot].has_value()) continue;
+      for (akseq::codec::nes::NesBankVoiceSpec& target : nesVoiceSpecs) {
+        if (akseq::codec::nes::nesVoiceIndexOf(target.kind) !=
+            akseq::codec::nes::nesVoiceIndexOf(spec.kind)) {
+          continue;
+        }
+        target.adsrFields = *song.voiceAdsrFields[slot];
+      }
+    }
+    const auto nesBank = akseq::codec::nes::buildNesBank(nesVoiceSpecs, 44100.0, 0x1000);
+    std::shared_ptr<const akseq::play::AkaoBank> bank =
+        akseq::codec::nes::buildNesBankForImport(nesBank);
+    akseq::play::PlayerOptions options;
+    options.sampleRate = Playback::kSampleRate;
+    options.bank = bank;
+    options.image = flattened_;
+    options.loop = true;
+    auto player = std::make_unique<akseq::play::Player>(song.sequence, options);
+    playback_.playSandbox(std::move(player));
+    songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    return;
+  }
+
+  // 2. SNES ROM mode
+  if (!snesSongs_.empty()) {
+    if (row >= static_cast<int>(snesSongs_.size())) return;
+    const auto& snesEntry = snesSongs_[static_cast<std::size_t>(row)];
+    const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+    if (importDriver == nullptr || importDriver->decodeRomSong == nullptr) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    akseq::codec::snes::SnesImportOptions opts{};
+    opts.reverbType = 7;
+    opts.convertSwellsToExpressionFade = true;
+    auto decoded = importDriver->decodeRomSong(romBytes_, snesEntry.index, opts);
+    if (!decoded.ok()) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    SnesBankChoice bankChoice = snesBankForImport(driverId_, romBytes_, {}, snesEntry.title.c_str());
+    std::shared_ptr<const akseq::play::AkaoBank> bank = bankChoice.bank;
+    if (bank == nullptr || bank->empty()) {
+      bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
+    }
+    akseq::play::PlayerOptions options;
+    options.sampleRate = Playback::kSampleRate;
+    options.bank = bank;
+    options.image = flattened_;
+    options.loop = true;
+    auto player = std::make_unique<akseq::play::Player>(decoded.value, options);
+    playback_.playSandbox(std::move(player));
+    songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    return;
+  }
+
+  // 3. Folder mode
+  const auto paths = folderSongPaths();
+  if (row >= static_cast<int>(paths.size())) return;
+  const auto& path = paths[static_cast<std::size_t>(row)];
+  auto chain = akseq::psf::loadChain(path);
+  if (!chain.ok()) {
+    songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+    return;
+  }
+  auto program = akseq::psf::flatten(chain.value);
+  if (!program.ok()) {
+    songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+    return;
+  }
+  auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+    return;
+  }
+  double playbackSeconds = 0.0;
+  double fadeSeconds = 0.0;
+  if (!chain.value.empty()) {
+    if (auto v = chain.value.front().tags.find("length")) {
+      if (auto s = akseq::psf::parseTagSeconds(*v)) playbackSeconds = *s;
+    }
+    if (auto v = chain.value.front().tags.find("fade")) {
+      if (auto s = akseq::psf::parseTagSeconds(*v)) fadeSeconds = *s;
+    }
+  }
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  auto foundBank = akseq::play::AkaoBank::find(program.value.image);
+  if (foundBank) {
+    bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*foundBank));
+  } else {
+    bank = playback_.sharedBank();
+    if (bank == nullptr || bank->empty()) {
+      bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
+    }
+  }
+  akseq::play::PlayerOptions options;
+  options.sampleRate = Playback::kSampleRate;
+  options.bank = bank;
+  options.image = program.value.image;
+  options.playbackSeconds = playbackSeconds;
+  options.fadeSeconds = fadeSeconds;
+  options.loop = true;
+  auto player = std::make_unique<akseq::play::Player>(decoded.value, options);
+  playback_.playSandbox(std::move(player));
+  songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+}
+
+void MainWindow::stopSongListPreview() {
+  playback_.stopSandbox();
+  if (songListPane_ != nullptr) {
+    songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.idle"));
+  }
+}
 
 QWidget* MainWindow::dialogForCheck(const QString& which) {
   // Photographing a dialog needs it CONSTRUCTED and SHOWN, not exec()d - a modal loop blocks the timer
@@ -9450,6 +9685,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   seq_ = std::move(decoded.value);
   flattened_ = program.value.image;
   songPath_ = resolvedPath;
+  if (fsPath.has_parent_path()) {
+    songFolder_ = fsPath.parent_path();
+  }
 
   // The file's own declared playback window, so the song ends the way its tags say it should rather
   // than looping for ever. Read from the tags, not guessed (docs/08).
@@ -9880,6 +10118,7 @@ void MainWindow::refreshFromModel() {
   // loaded by any other route: a command-line argument, a song-list click, an FF4 import. The screenshot is
   // what found it: a loaded song in the status bar beside a panel insisting there was none.
   refreshSongPanel();
+  refreshSongListPane();
   // THE ARAM PANE, from the same place the metre field is set: the end of the one function every load path
   // ends in. `refreshAramPane` computes the budget itself rather than reading the Song panel's `SongFacts`,
   // which is built in a different function — one computation, so the two cannot disagree.
@@ -12913,7 +13152,7 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
       return false;
     }
     akseq::play::PlayerOptions options;
-    options.sampleRate = 44100;
+    options.sampleRate = Playback::kSampleRate;
     options.loop = false;
     options.image = image;
     if (auto bank = akseq::play::AkaoBank::find(image)) {

@@ -168,7 +168,9 @@ help.keys.5 = F4 vibrato/tremolo depth: 100% -> 50% -> 200% -> off
 status.settings.repaired = settings: {count} line(s) could not be read and used defaults; first: {first}
 
 # --- sidebar tabs (docs/09) ---------------------------------------------------------------
-#. Tab labels sit three-across in a 268px column, so they must stay short. Tab 1 reuses app.songs.
+#. Tab labels sit three-across in a 268px column, so they must stay short.
+app.tab.songlist = SONG LIST
+app.tab.info = INFO
 app.tab.instruments = INSTRUMENTS
 #. The instrument bank: the 93 articulations the songs address, and the names for them.
 app.tab.sequencer = SEQUENCER
@@ -620,6 +622,8 @@ help.bindings = Space play/pause   Esc stop   N snap   M mute   S solo   L loop 
 
 
 #. Rail tooltips. The label is the tab's name; the hint says what the tab is for.
+app.tab.songlist.hint = Song List - browse and preview songs in the collection
+app.tab.info.hint = Info - song details, driver and hardware budget
 app.tab.songs.hint = Songs - the folder's .minipsf files
 app.tab.instruments.hint = Instruments - the bank's programs
 app.tab.sequencer.hint = Sequencer - tracks and notes
@@ -884,6 +888,17 @@ songlist.tempo = TEMPO
 songlist.offset = ROM OFFSET
 songlist.aramBase = ARAM BASE
 songlist.bytes = BYTES
+songlist.pane.title = SONG LIST
+songlist.pane.hint = Browse songs in the collection. Select a song to preview-play in sandbox.
+songlist.preview.play = Play Preview
+songlist.preview.stop = Stop Preview
+songlist.preview.status.playing = Playing in sandbox (converted)
+songlist.preview.status.idle = Ready to preview
+songlist.action.open = Open in Editor
+songlist.count = {count} songs in collection
+songlist.badge.folder = FOLDER
+songlist.badge.snes = SNES ROM
+songlist.badge.nes = NES ROM
 map.reverb = REVERB
 map.reverb.hint = The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.
 map.reverb.none = None (Bypassed)

@@ -39,6 +39,8 @@ namespace akseq::ui {
 
 class Playback {
  public:
+  static constexpr unsigned kSampleRate = 48000;
+
   Playback();
   ~Playback();
 
@@ -235,6 +237,17 @@ class Playback {
                                   const std::vector<std::uint8_t>& image, int sampleId, int key,
                                   int velocity, const std::array<std::uint8_t, 8>& adsr);
   void stopAudition();
+
+  // ---------------------------------------------------------------------------
+  // SANDBOX PREVIEW PLAYBACK (Song List tab)
+  // ---------------------------------------------------------------------------
+  // Plays a preview song in an isolated Player without modifying the editor's
+  // Sequence, Player, cursor or history.
+  void playSandbox(std::unique_ptr<akseq::play::Player> player);
+  void stopSandbox();
+  [[nodiscard]] bool isSandboxPlaying() const;
+  [[nodiscard]] int sandboxPlayCount() const { return sandboxPlayCount_; }
+  [[nodiscard]] int sandboxPeak() const { return sandboxPeak_; }
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     return player_ ? player_->liveGainOfTrack(track) : -1;
   }
@@ -389,6 +402,13 @@ class Playback {
   // timeline on every paint.
   akseq::play::ExpandedTimeline musicTimeline_;
   bool hasTimeline_ = false;
+
+  // Sandbox playback state
+  std::mutex sandboxMutex_;
+  std::unique_ptr<akseq::play::Player> sandboxPlayer_;
+  std::atomic<bool> sandboxPlaying_{false};
+  int sandboxPlayCount_ = 0;
+  int sandboxPeak_ = 0;
 };
 
 }  // namespace akseq::ui

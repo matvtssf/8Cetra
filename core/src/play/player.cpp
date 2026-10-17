@@ -1315,6 +1315,19 @@ void Player::applyRewind() noexcept {
   chip_.resetRenderState();
 }
 
+double lfoRateHzForCode(int code, int shape) noexcept {
+  const int divisor = code <= 0 ? 1 : code;
+  const LfoForm* form = lfoForm(static_cast<unsigned>(shape));
+  const double loopLength = (form != nullptr && form->count > 3)
+      ? static_cast<double>(form->count - 3 - form->loopStart)
+      : 39.0;
+  const double effectiveLoop = loopLength > 0.0 ? loopLength : 39.0;
+  // In the FF7 SPU driver (0x8002EE44/0x8002EF14), the LFO table is advanced by 1 entry
+  // every `code` driver ticks (~243.75 Hz = kAkaoVibratoRate1Hz * 39).
+  // Therefore the LFO cycle frequency in Hz is (kAkaoVibratoRate1Hz * 39.0) / (code * loopLength).
+  return (kAkaoVibratoRate1Hz * 39.0) / (static_cast<double>(divisor) * effectiveLoop);
+}
+
 void Player::applyModulationCue(const Cue& cue) noexcept {
   // One implementation, used by both the live cue path and the seek/loop state replay. A seek that
   // restored the instrument and volume but not the vibrato would land in the middle of a phrase with
@@ -1325,12 +1338,11 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       // a is the rate CODE, b is the SHAPE. The depth is deliberately NOT touched here: it belongs to
       // the separate 0xB5 cue, and setting it from this one was the bug docs/10 describes.
       //
-      // The rate used to be taken as a literal frequency, so `rate 1` produced a 1 Hz LFO. Measured
-      // against the user's recording of a real SPU player, our solo flute note came out with a 1051 ms
-      // period where the reference is 160 ms. vibratoRateHzForCode (player.h) holds the conversion and
-      // records which part of it is anchored on that measurement and which part is not derived.
-      if (cue.a > 0) m.vibratoRateHz = vibratoRateHzForCode(cue.a);
+      // The rate is a tick divisor on the driver's ~243.75 Hz LFO clock. lfoRateHzForCode converts the
+      // rate code and shape to the cycle frequency in Hz: for Shape 6 (loop length 39), it is 6.25 / code Hz;
+      // for 2-step flutter shapes (Shape 3/5), rate 3 produces ~40.6 Hz.
       if (cue.b > 0) m.vibratoShape = cue.b;
+      if (cue.a > 0) m.vibratoRateHz = lfoRateHzForCode(cue.a, m.vibratoShape);
       m.vibrato = true;
       // The delay is carried in frames and counted from the LAST KEY-ON, not from this cue. See
       // Modulation in player.h for the measurement: the user's recording of a real SPU player shows
@@ -1343,21 +1355,21 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       m.vibratoDelaySeconds = static_cast<double>(cue.c) / static_cast<double>(sampleRate_);
       break;
     case CueKind::VibratoDepth:
-      if (cue.a > 0) m.vibratoDepth = static_cast<double>(cue.a);
+      if (cue.a >= 0) m.vibratoDepth = static_cast<double>(cue.a);
       break;
     case CueKind::VibratoOff:
       m.vibrato = false;
       break;
     case CueKind::Tremolo:
-      if (cue.a > 0) m.tremoloRateHz = static_cast<double>(cue.a);
       if (cue.b > 0) m.tremoloShape = cue.b;
+      if (cue.a > 0) m.tremoloRateHz = lfoRateHzForCode(cue.a, m.tremoloShape);
       m.tremolo = true;
       // Per-note delay, exactly as the vibrato above, and inferred from the identical 0xB8 operand
       // layout rather than from a measurement of its own.
       m.tremoloDelaySeconds = static_cast<double>(cue.c) / static_cast<double>(sampleRate_);
       break;
     case CueKind::TremoloDepth:
-      if (cue.a > 0) m.tremoloDepth = static_cast<double>(cue.a);
+      if (cue.a >= 0) m.tremoloDepth = static_cast<double>(cue.a);
       break;
     case CueKind::TremoloOff:
       m.tremolo = false;
@@ -1365,13 +1377,13 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     case CueKind::PanLfo:
       // a is the rate, b is the SHAPE, and there is no delay - 0xBC carries two operands, which the
       // reference confirms by reading raw_rate then type and nothing else.
-      if (cue.a > 0) m.panRateHz = static_cast<double>(cue.a);
       if (cue.b > 0) m.panShape = cue.b;
+      if (cue.a > 0) m.panRateHz = lfoRateHzForCode(cue.a, m.panShape);
       m.panLfo = true;
       m.panStartSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
       break;
     case CueKind::PanLfoDepth:
-      if (cue.a > 0) m.panDepth = static_cast<double>(cue.a);
+      if (cue.a >= 0) m.panDepth = static_cast<double>(cue.a);
       break;
     case CueKind::PanLfoOff:
       m.panLfo = false;
