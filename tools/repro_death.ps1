@@ -85,7 +85,9 @@ function Get-NewestAkseqEvent([int]$pidWanted, [datetime]$since) {
 
 $deaths = @(); $hangs = @(); $kills = @(); $survived = 0
 for ($run = 1; $run -le $Runs; ++$run) {
-  if (-not $Quiet) { Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force }
+  # AUDIT 04 S-10: this used to kill EVERY akseq-qt before each run. A second session's app is
+  # indistinguishable from a leftover, and killing it manufactures a fake "killed" measurement. The loop
+  # stops only the process it started (`$procId`).
   Start-Sleep -Milliseconds 500
   $outPath = Join-Path $root 'scratch\repro.out'
   $errPath = Join-Path $root 'scratch\repro.err'
@@ -175,6 +177,5 @@ for ($run = 1; $run -le $Runs; ++$run) {
     Get-Process -Id $procId -ErrorAction SilentlyContinue | Stop-Process -Force
   }
 }
-Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Output ("repro: SUMMARY crashed={0} hung={1} killed={2} survived={3}" -f $deaths.Count, $hangs.Count, $kills.Count, $survived)
 if ($deaths.Count -gt 0) { exit 1 } elseif ($hangs.Count -gt 0) { exit 3 } elseif ($kills.Count -gt 0) { exit 4 } else { exit 0 }

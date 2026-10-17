@@ -64,10 +64,16 @@ if (-not $interpreter) {
   exit 2
 }
 
-# Qt's runtime DLLs must be findable by the application this starts. The kit's bin directory is the one the
-# build already uses, and it is added only if it exists, so a machine that deploys Qt differently still runs.
-$qtBin = 'C:\Qt\6.12.0\msvc2022_64\bin'
-if (Test-Path $qtBin) { $env:Path = "$qtBin;$env:Path" }
+# Qt's runtime DLLs must be findable by the application this starts. Resolve the kit the same way the rest
+# of the tooling does ($QTDIR first, then the two installer spellings), instead of naming one kit that does
+# not exist on this machine (audit 04 S-11).
+$qtBin = $null
+$qtCandidates = @('C:\Qt\6.12.0\win64_msvc2022_64\bin', 'C:\Qt\6.12.0\msvc2022_64\bin')
+if ($env:QTDIR) { $qtCandidates = @((Join-Path $env:QTDIR 'bin')) + $qtCandidates }
+foreach ($candidate in $qtCandidates) {
+  if (Test-Path $candidate) { $qtBin = $candidate; break }
+}
+if ($qtBin) { $env:Path = "$qtBin;$env:Path" }
 
 # A RUNNING APPLICATION WOULD HOLD THE LINK AND, WORSE, COULD BE THE ONE THE PROBE TALKS TO. Never killed —
 # AGENTS.md §7: a kill from a second process is indistinguishable from a crash.

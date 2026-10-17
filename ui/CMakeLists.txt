@@ -49,7 +49,9 @@ target_include_directories(akseq-qt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(akseq-qt PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
 
 if(MSVC)
-  target_compile_options(akseq-qt PRIVATE /W4 /permissive- /utf-8)
+  # AUDIT 04 B-06: /WX makes AGENTS.md section 7's "zero warnings in ui/" a build rule instead of a promise.
+  # The clean build is warning-free today; a new warning now fails the build at the point it is introduced.
+  target_compile_options(akseq-qt PRIVATE /W4 /permissive- /utf-8 /WX)
 else()
   target_compile_options(akseq-qt PRIVATE -Wall -Wextra -Wpedantic)
 endif()

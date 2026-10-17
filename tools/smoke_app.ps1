@@ -93,15 +93,29 @@ Write-Output "smoke:         interaction intent without depending on pixel posit
 # Recorded before anything runs, and compared at the end. See the note there.
 $fixtureBefore = @(Get-ChildItem $fixturePath -File | Select-Object -ExpandProperty Name | Sort-Object)
 
-# A fresh settings file, so the application starts on a known song rather than whatever the last run
+# A fresh settings state, so the application starts on a known song rather than whatever the last run
 # left behind. Without this the note-click coordinates below mean different things on every run.
-# BOTH settings paths are cleared. The app moved from %APPDATA%\AkaoSequencer to %APPDATA%\Cetra, and
-# this line was left pointing at the old one - so after that move the smoke stopped clearing the
-# application's settings and no longer started from a known state. The app falls back to the legacy path
-# when the new one is absent, so leaving either behind can carry window geometry, zoom and the divider
-# into a run that expects defaults.
-Remove-Item (Join-Path $env:APPDATA "Cetra\settings.txt") -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $env:APPDATA "AkaoSequencer\settings.txt") -Force -ErrorAction SilentlyContinue
+#
+# AUDIT 04 S-04: THIS USED TO DELETE THE USER'S SETTINGS FILES OUTRIGHT. They live outside the repository
+# (%APPDATA%\Cetra and the legacy %APPDATA%\AkaoSequencer), and deleting them silently reset the user's
+# window geometry, last song and zoom after every smoke run. They are now backed up here and restored in a
+# `finally` at the end of the script, so the run starts from defaults AND leaves the user's state as it found
+# it - including on the early-exit paths below.
+$smokeSettings = @()
+$smokeBackupDir = Join-Path $root 'scratch\smoke-settings-backup'
+Remove-Item $smokeBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($rel in 'Cetra\settings.txt', 'AkaoSequencer\settings.txt') {
+  $settingsPath = Join-Path $env:APPDATA $rel
+  $backup = Join-Path $smokeBackupDir ([IO.Path]::GetFileName($env:APPDATA) + '-' + ($rel -replace '[\\]', '-'))
+  if (Test-Path $settingsPath) {
+    New-Item -ItemType Directory -Force -Path $smokeBackupDir | Out-Null
+    Copy-Item -LiteralPath $settingsPath -Destination $backup -Force
+    Remove-Item -LiteralPath $settingsPath -Force
+    $smokeSettings += @{ Path = $settingsPath; Backup = $backup }
+  } else {
+    $smokeSettings += @{ Path = $settingsPath; Backup = $null }
+  }
+}
 
 # REFUSE TO RUN ALONGSIDE ANOTHER INSTANCE. This used to `Stop-Process -Force` any akseq it found,
 # which makes this script and any other driver of the same single-instance application kill each
@@ -120,6 +134,8 @@ if ($existing.Count -gt 0) {
   exit 2
 }
 Start-Sleep -Milliseconds 400
+
+try {
 
 # Run against a COPY of the fixtures, never the real ones. The application writes an exported song
 # beside its source - and a WAV export is tens of megabytes - so a mis-aimed click here would litter
@@ -952,3 +968,18 @@ Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Output "smoke: application closed"
 Write-Output "smoke: PASS -- survived all $($steps.Count) steps with a clean stderr"
 exit 0
+} finally {
+  # AUDIT 04 S-04: restore the user's settings exactly as found. A path that did not exist before the run is
+  # removed again (the run may have created it), so "no settings" is preserved as faithfully as "these
+  # settings". This runs on every exit path, including the failure `exit`s inside the try block.
+  foreach ($s in $smokeSettings) {
+    if ($s.Backup -and (Test-Path -LiteralPath $s.Backup)) {
+      $dir = Split-Path -Parent $s.Path
+      if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+      Copy-Item -LiteralPath $s.Backup -Destination $s.Path -Force
+    } else {
+      Remove-Item -LiteralPath $s.Path -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Remove-Item -LiteralPath $smokeBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+}

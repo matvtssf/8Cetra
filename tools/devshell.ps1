@@ -16,6 +16,10 @@
 # Configure once, then `ninja -C <dir>` for every incremental build. Ninja is on PATH after this.
 # The Qt DLL directory is also added, which the application needs at run time.
 
+# AUDIT 04 S-13: an error must stop the sequence rather than leaving the caller to notice a half-configured
+# environment. (Dot-sourcing means this also sets the caller's policy; every caller in this repo wants Stop.)
+$ErrorActionPreference = 'Stop'
+
 $vsInstall = 'C:\Program Files\Microsoft Visual Studio\18\Community'
 $devShell  = Join-Path $vsInstall 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
 

@@ -73,7 +73,7 @@ Write-Output ("churn: {0}   (built {1:yyyy-MM-dd HH:mm:ss})" -f $Exe, (Get-Item 
 
 $crashes = @(); $hangRuns = 0; $killed = 0; $survived = 0
 for ($run = 1; $run -le $Runs; ++$run) {
-  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
+  # AUDIT 04 S-10: stop only the process this run started, never every akseq-qt on the machine.
   Start-Sleep -Milliseconds 400
   $outPath = Join-Path $root 'scratch\churn.out'; $errPath = Join-Path $root 'scratch\churn.err'
   Remove-Item $outPath, $errPath -ErrorAction SilentlyContinue
@@ -158,7 +158,6 @@ for ($run = 1; $run -le $Runs; ++$run) {
     Get-Process -Id $procId -ErrorAction SilentlyContinue | Stop-Process -Force
   }
 }
-Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Output ("churn: SUMMARY crashed={0} killed={1} survived={2}" -f $crashes.Count, $killed, $survived)
 $crashes | ForEach-Object { Write-Output "  $_" }
 if ($crashes.Count -gt 0) { exit 1 } else { exit 0 }

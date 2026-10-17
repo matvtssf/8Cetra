@@ -50,7 +50,6 @@ target_link_libraries(edit_shift PRIVATE akseq_core)
 # Sequence, so it must be provable without a song file.
 add_executable(song_layout song_layout.cpp)
 target_link_libraries(song_layout PRIVATE akseq_core)
-target_link_libraries(edit_undo PRIVATE akseq_core)
 
 # Localization catalog coverage (docs/07). Fixture-free: it reads the source-of-truth catalogs and
 # the generated table and compares them, so it runs on any machine. It is the gate that makes

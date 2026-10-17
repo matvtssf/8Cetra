@@ -2,6 +2,9 @@
 # The manifest records names, sizes and SHA-256 digests only - never file content.
 param([string]$FixtureDir = "FF7PSF")
 
+# AUDIT 04 S-13: a missing fixture directory must fail rather than emitting an empty manifest.
+$ErrorActionPreference = 'Stop'
+
 $rows = Get-ChildItem $FixtureDir -File | Sort-Object Name | ForEach-Object {
   $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
   "{0}  {1,8}  {2}" -f $h, $_.Length, $_.Name
