@@ -40,6 +40,8 @@
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -96,6 +98,18 @@ struct Ff8ImportStats {
   void note(std::string text);
 };
 
+// ONE ROW OF THE FF8 MAPPING MODAL: an INSTRUMENT, not a sample.
+//
+// FF8's instruments are the sixteen bank slots (each a key-split multisample), the direct-articulation
+// arts an `A1`/`FE 0A` can name, and the drum kit. The mapping modal lists these, because that is the
+// thing a user maps onto an FF7 instrument; a per-sample list would be the wrong granularity (and the
+// user said so: "we need it to only play INSTRUMENTs and not samples").
+struct Ff8InstrumentRow {
+  int id = 0;             // 0..15 = slot, 100+art = direct articulation, 300 = drum kit
+  int program = -1;       // the bank program a press on the row's play button auditions
+  std::string label;      // "Instrument slot 0", "Direct art 80", "Drum kit"
+};
+
 struct Ff8Import {
   Sequence sequence;
   play::AkaoBank bank;
@@ -104,6 +118,11 @@ struct Ff8Import {
   // mapping modal shows it so a row can say which FF8 sample/instrument it is; nothing in the player
   // reads it.
   std::vector<int> programArtIds;
+  // The instrument rows the mapping modal should offer, and the row each bank program belongs to
+  // (parallel to `bank.articulations`). An arranged import redirects a whole row onto the chosen FF7
+  // instrument, which is why the mapping is per row and not per program.
+  std::vector<Ff8InstrumentRow> instrumentRows;
+  std::vector<int> programRow;
 };
 
 // Is this flattened PSF image an FF8 image? The FF8 PSF boot patch leaves its own name in the base
@@ -111,6 +130,17 @@ struct Ff8Import {
 // PS-X EXE text size: the four merged Celebration documents carry the same program under a different
 // container, and a size test would reject them while this finds them.
 [[nodiscard]] bool looksLikeFf8Image(std::span<const std::uint8_t> image) noexcept;
+
+// ARRANGE: play a converted FF8 song through an FF7 bank instead of its own samples.
+//
+// `programRow[p]` is the mapping-modal instrument row of bank program `p` (exposed by `Ff8Import`), and
+// `mapping` is the user's row -> FF7 program choice. The result is a COPY of `host` whose `programMap`
+// redirects every FF8 program to the chosen FF7 articulation, so the sequence does not have to be
+// rewritten: its baked A1 program numbers keep working. A row the user left unmapped falls back to the
+// host's own mapping of the same program number.
+[[nodiscard]] std::shared_ptr<const play::AkaoBank> arrangeFf8BankOnFf7(
+    const play::AkaoBank& host, const std::vector<int>& programRow,
+    const std::map<int, int>& mapping);
 
 // Convert one FF8 image. `imageVma` is the flattened image's load address (`Program::loadVma`, normally
 // 0x80010000). The image must contain the base program (the psflib) as well as the song overlay, because

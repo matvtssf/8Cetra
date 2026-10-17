@@ -47,8 +47,9 @@ constexpr std::uint32_t kDriverDeltaTableVma = 0x800517D8;  // 11 u16 note lengt
 
 constexpr int kMaxTracks = 24;       // the player's 24 voices, one static channel per track
 constexpr int kMaxModelTracks = 24;  // Sequence model limit the player honours
-constexpr int kMaxPrograms = 256;    // A1 operands are one byte
+constexpr int kMaxPrograms = 256;    // A1 operands are one byte, so note-addressed programs stop there
 constexpr int kMaxEventsPerTrack = 120000;
+constexpr int kMaxLibraryPrograms = 4096;  // bank capacity beyond the A1 byte, for mapping/library rows
 constexpr std::int32_t kMaxTicks = 400000;
 // Above 0x1400: the Player uploads its six preview waveforms at 0x1000..0x13FF before the real bank.
 constexpr std::uint32_t kBankSpuBase = 0x2000;
@@ -603,18 +604,29 @@ Decoded decodeEvent(const SongData& song, std::uint32_t addr) {
 // 4. Program synthesis
 // ---------------------------------------------------------------------------------------------------
 
+// `row` is the mapping-modal instrument this program belongs to: slot 0..15, direct art 100+art, drum
+// 300. It is part of the identity because the same articulation used from two instruments must be
+// mappable independently when the user arranges the song onto FF7 instruments.
+const ArtInfo* currentArtFor(const SongData& song, int artId) noexcept {
+  if (artId < 0 || artId >= 128) return nullptr;
+  const ArtInfo& art = song.arts[static_cast<std::size_t>(artId)];
+  return art.valid ? &art : nullptr;
+}
+
 struct ProgramSpec {
   int art = 0;
   std::uint16_t adsr1 = 0;
   std::uint16_t adsr2 = 0;
+  int row = 0;
 };
 
 struct ProgramKey {
   int art = 0;
   std::uint16_t adsr1 = 0;
   std::uint16_t adsr2 = 0;
+  int row = 0;
   bool operator==(const ProgramKey& other) const noexcept {
-    return art == other.art && adsr1 == other.adsr1 && adsr2 == other.adsr2;
+    return art == other.art && adsr1 == other.adsr1 && adsr2 == other.adsr2 && row == other.row;
   }
 };
 
@@ -706,17 +718,33 @@ struct WalkResult {
   std::int32_t firstLoopTargetTick = 0;
   std::uint32_t firstLoopTargetAddr = 0;
 
-  // The bank the walk fills as it goes: one program per distinct composed articulation.
+  // The bank the walk fills as it goes: one program per distinct composed articulation and instrument
+  // row. The cap is the A1 operand's one byte, because these programs ARE addressed by the sequence.
   std::vector<ProgramSpec> programs;
-  std::map<std::tuple<int, std::uint16_t, std::uint16_t>, int> programIndex;
+  std::map<std::tuple<int, std::uint16_t, std::uint16_t, int>, int> programIndex;
 
-  int programFor(int art, std::uint16_t a1, std::uint16_t a2) {
-    const auto key = std::make_tuple(art, a1, a2);
+  int programFor(int row, int art, std::uint16_t a1, std::uint16_t a2) {
+    const auto key = std::make_tuple(art, a1, a2, row);
     const auto it = programIndex.find(key);
     if (it != programIndex.end()) return it->second;
     if (programs.size() >= static_cast<std::size_t>(kMaxPrograms)) return -1;
     const int program = static_cast<int>(programs.size());
-    programs.push_back(ProgramSpec{art, a1, a2});
+    programs.push_back(ProgramSpec{art, a1, a2, row});
+    programIndex.emplace(key, program);
+    return program;
+  }
+
+  // A program that only the MAPPING MODAL can reach (an unselected instrument's audition program).
+  // It is not addressed by any sequence A1, so the one-byte operand limit does not apply; the bank and
+  // its program map are sized from the vector instead. This is the capacity beyond 256 that a library
+  // view needs.
+  int libraryProgramFor(int row, int art, std::uint16_t a1, std::uint16_t a2) {
+    const auto key = std::make_tuple(art, a1, a2, row);
+    const auto it = programIndex.find(key);
+    if (it != programIndex.end()) return it->second;
+    if (programs.size() >= static_cast<std::size_t>(kMaxLibraryPrograms)) return -1;
+    const int program = static_cast<int>(programs.size());
+    programs.push_back(ProgramSpec{art, a1, a2, row});
     programIndex.emplace(key, program);
     return program;
   }
@@ -1014,7 +1042,7 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
               const DrumRecord& rec = song.drums[static_cast<std::size_t>(key)];
               if (const ArtInfo* art = currentArt(rec.art)) {
                 const auto [a1, a2] = composeDrumAdsr(*art, rec);
-                program = result.programFor(rec.art, a1, a2);
+                program = result.programFor(300, rec.art, a1, a2);
                 outputKey = static_cast<int>(art->unityKey);
                 isDrum = true;
                 result.drumNotes++;
@@ -1023,7 +1051,7 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
           } else if (mode == Mode::Direct) {
             if (const ArtInfo* art = currentArt(directArt)) {
               const auto [a1, a2] = composeMelodicAdsr(*art, nullptr, true);
-              program = result.programFor(directArt, a1, a2);
+              program = result.programFor(100 + (directArt & 0x7F), directArt, a1, a2);
               result.directArtNotes++;
             }
           } else if (mode == Mode::Slot && song.hasInstrumentSet && slot >= 0 && slot < 16) {
@@ -1042,7 +1070,7 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             if (found != nullptr) {
               if (const ArtInfo* art = currentArt(found->art)) {
                 const auto [a1, a2] = composeMelodicAdsr(*art, found, false);
-                program = result.programFor(found->art, a1, a2);
+                program = result.programFor(slot, found->art, a1, a2);
                 result.melodicRegionNotes++;
               }
             }
@@ -1053,7 +1081,7 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             result.malformed++;
             if (const ArtInfo* art = currentArt(64)) {
               const auto [a1, a2] = composeMelodicAdsr(*art, nullptr, true);
-              program = result.programFor(64, a1, a2);
+              program = result.programFor(-1, 64, a1, a2);
               result.directArtNotes++;
             }
           }
@@ -1355,15 +1383,23 @@ play::AkaoBank buildBank(const SongData& song, const WalkResult& walk) {
   std::vector<std::uint8_t>& buffer = bank.samples;
   buffer.clear();
 
-  // Which collections do the programs need?
+  // EVERY REAL SAMPLE OF THE THREE RESIDENT COLLECTIONS IS IMPORTED, not only the ones a program
+  // currently references. The user's report was exact: "not all samples from that song are being
+  // imported, the global Strings need to also be imported". The global patch is shared collection 5
+  // (arts 32..43) and collection 0 (arts 0..17) - both resident at boot - while the song collection
+  // holds the song's own samples. Filler arts alias the last real sample, so collecting unique sample
+  // offsets collapses them and the whole set fits the SPU budget: at worst 0x3FF80 of song data plus
+  // 164,160 bytes of shared data, which is under the 512 KiB ARAM ceiling.
   std::array<bool, 3> needed{false, false, false};
   std::array<std::vector<std::uint32_t>, 3> neededOffsets;
-  for (const ProgramSpec& spec : walk.programs) {
-    if (spec.art < 0 || spec.art >= 128) continue;
-    const ArtInfo& art = song.arts[static_cast<std::size_t>(spec.art)];
-    if (!art.valid || art.collection < 0 || art.collection > 2) continue;
-    needed[static_cast<std::size_t>(art.collection)] = true;
-    neededOffsets[static_cast<std::size_t>(art.collection)].push_back(art.sampleRel);
+  for (int c = 0; c < 3; ++c) {
+    if (!song.collections[static_cast<std::size_t>(c)].present) continue;
+    needed[static_cast<std::size_t>(c)] = true;
+    for (int artId = 0; artId < 128; ++artId) {
+      const ArtInfo& art = song.arts[static_cast<std::size_t>(artId)];
+      if (!art.valid || art.collection != c) continue;
+      neededOffsets[static_cast<std::size_t>(c)].push_back(art.sampleRel);
+    }
   }
 
   std::array<CopiedCollection, 3> copied{};
@@ -1409,7 +1445,11 @@ play::AkaoBank buildBank(const SongData& song, const WalkResult& walk) {
   // One articulation per program, indexed by program number. `programMap` makes the numbering explicit
   // so a program never falls back to the FF7 modulo rule (which would select the wrong articulation).
   bank.articulations.clear();
-  bank.programMap.assign(kMaxPrograms, -1);
+  // The map covers every program the bank holds, including the instrument-representative programs
+  // added for mapping rows. Note-addressed programs stay under the one-byte A1 limit; the larger map is
+  // what lets a row audition a program beyond 255 without the FF7 modulo fallback selecting the wrong
+  // articulation.
+  bank.programMap.assign(std::max<std::size_t>(256, walk.programs.size()), -1);
   for (std::size_t p = 0; p < walk.programs.size(); ++p) {
     const ProgramSpec& spec = walk.programs[p];
     play::AkaoArticulation articulation;
@@ -1490,6 +1530,21 @@ double secondsForTicks(const WalkResult& walk) {
 }  // namespace
 
 void Ff8ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
+
+std::shared_ptr<const play::AkaoBank> arrangeFf8BankOnFf7(
+    const play::AkaoBank& host, const std::vector<int>& programRow, const std::map<int, int>& mapping) {
+  auto arranged = std::make_shared<play::AkaoBank>(host);
+  arranged->programMap.assign(std::max<std::size_t>(256, programRow.size()), -1);
+  for (std::size_t p = 0; p < programRow.size(); ++p) {
+    const auto it = mapping.find(programRow[p]);
+    // A row the modal left as "no suggestion (leave unchanged)" may arrive as an absent entry or as a
+    // negative sentinel; both mean "use the host bank's own mapping of this program number".
+    const std::int32_t target =
+        (it != mapping.end() && it->second >= 0) ? it->second : static_cast<std::int32_t>(p);
+    arranged->programMap[p] = static_cast<std::int32_t>(host.articulationForProgram(target));
+  }
+  return arranged;
+}
 
 bool looksLikeFf8Image(std::span<const std::uint8_t> image) noexcept {
   if (image.size() < 0x10000) return false;
@@ -1573,7 +1628,7 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     WalkResult walk = walkTrack(song, t, true, maxTick);
     // Merge the per-track program tables into the shared one so bank programs are global.
     for (const ProgramSpec& spec : walk.programs) {
-      merged.programFor(spec.art, spec.adsr1, spec.adsr2);
+      merged.programFor(spec.row, spec.art, spec.adsr1, spec.adsr2);
     }
     ConvertedTrack ct;
     ct.track.events = std::move(walk.events);
@@ -1583,6 +1638,75 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     ct.track.voiceKind = walk.percussion ? VoiceKind::Percussion : VoiceKind::Melodic;
     ct.walk = std::move(walk);
     converted.push_back(std::move(ct));
+  }
+
+  // ---- the mapping modal's rows: INSTRUMENTS, not samples -----------------------------------------
+  //
+  // Every valid instrument slot is a row, whether or not the sequence selects it, because a user may
+  // want to map that instrument anyway - and slot 0 is the shared global patch (strings/choir), which
+  // several songs carry but never program. A representative program is synthesized for an unselected
+  // slot so its play button has something to audition. Direct arts become a row each (their program is
+  // created by the walk), and the drum kit is one row.
+  for (int slotIndex = 0; slotIndex < 16 && song.hasInstrumentSet; ++slotIndex) {
+    const Slot& slot = song.slots[static_cast<std::size_t>(slotIndex)];
+    if (!slot.valid) continue;
+    bool haveRow = false;
+    for (const ProgramSpec& spec : merged.programs) {
+      if (spec.row == slotIndex) {
+        haveRow = true;
+        break;
+      }
+    }
+    if (haveRow) continue;
+    const Region* region = nullptr;
+    for (const Region& r : slot.regions) {
+      if (currentArtFor(song, r.art) != nullptr) {
+        region = &r;
+        break;
+      }
+    }
+    if (region == nullptr) continue;
+    const ArtInfo& art = song.arts[static_cast<std::size_t>(region->art)];
+    const auto [a1, a2] = composeMelodicAdsr(art, region, false);
+    merged.libraryProgramFor(slotIndex, region->art, a1, a2);
+  }
+  if (!song.drums.empty()) {
+    bool haveDrumRow = false;
+    for (const ProgramSpec& spec : merged.programs) {
+      if (spec.row == 300) {
+        haveDrumRow = true;
+        break;
+      }
+    }
+    if (!haveDrumRow) {
+      for (const DrumRecord& rec : song.drums) {
+        if (currentArtFor(song, rec.art) == nullptr) continue;
+        const ArtInfo& art = song.arts[static_cast<std::size_t>(rec.art)];
+        const auto [a1, a2] = composeDrumAdsr(art, rec);
+        merged.libraryProgramFor(300, rec.art, a1, a2);
+        break;
+      }
+    }
+  }
+  {
+    std::map<int, int> representative;
+    for (std::size_t p = 0; p < merged.programs.size(); ++p) {
+      representative.emplace(merged.programs[p].row, static_cast<int>(p));
+    }
+    for (int slotIndex = 0; slotIndex < 16; ++slotIndex) {
+      const auto it = representative.find(slotIndex);
+      if (it == representative.end()) continue;
+      out.instrumentRows.push_back(Ff8InstrumentRow{slotIndex, it->second,
+                                                    "Instrument slot " + std::to_string(slotIndex)});
+    }
+    for (const auto& [row, program] : representative) {
+      if (row >= 100 && row < 228) {
+        out.instrumentRows.push_back(Ff8InstrumentRow{row, program,
+                                                      "Direct art " + std::to_string(row - 100)});
+      }
+    }
+    const auto drum = representative.find(300);
+    if (drum != representative.end()) out.instrumentRows.push_back(Ff8InstrumentRow{300, drum->second, "Drum kit"});
   }
 
   // Keep at most 24 tracks. Alias tracks are the first to go: they are a duplicate voice of a part
@@ -1643,20 +1767,21 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   }
 
   stats.articulations = stats.programs;
-  stats.samples = 0;
   stats.sampleBytes = static_cast<int>(out.bank.samples.size());
-  // Count distinct source sample starts that ended up in the bank.
+  // Every real sample of the three resident collections is in the bank now (fillers alias their last
+  // real sample, so unique offsets are the count of actual samples).
   {
     std::vector<std::pair<int, std::uint32_t>> used;
-    for (const ProgramSpec& spec : merged.programs) {
-      if (spec.art < 0 || spec.art >= 128) continue;
-      const ArtInfo& art = song.arts[static_cast<std::size_t>(spec.art)];
+    for (int artId = 0; artId < 128; ++artId) {
+      const ArtInfo& art = song.arts[static_cast<std::size_t>(artId)];
       if (art.valid) used.emplace_back(art.collection, art.sampleRel);
     }
     std::sort(used.begin(), used.end());
     used.erase(std::unique(used.begin(), used.end()), used.end());
     stats.samples = static_cast<int>(used.size());
   }
+  out.programRow.reserve(merged.programs.size());
+  for (const ProgramSpec& spec : merged.programs) out.programRow.push_back(spec.row);
 
   // ---- output sequence ---------------------------------------------------------------------------
   Sequence& seq = out.sequence;

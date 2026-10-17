@@ -6661,6 +6661,54 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   // FF4SNES/instruments.json, matched against `instrumentModel_`, which is the live FF7 bank. If that file
   // is missing the dialog still builds; it just has nothing to name the rows with, which is itself worth
   // seeing.
+  if (which == QLatin1String("ff8map")) {
+    // AN FF8 SONG PHOTOGRAPHS THE FF8 MODAL, built through the same import and the same rows/preview banks
+    // `openSong` uses. Photographing a stand-in (the FF4 or FF5 modal) would prove nothing about what an FF8
+    // open shows; this branch imports the fixture so the picture is the real dialog for the real song.
+    const std::filesystem::path ff8ShotSong = "FF8PSF/102 Balamb Garden.psf";
+    if (std::filesystem::exists(ff8ShotSong)) {
+      auto chain = akseq::psf::loadChain(ff8ShotSong);
+      if (chain.ok()) {
+        auto program = akseq::psf::flatten(chain.value);
+        if (program.ok() && akseq::codec::akao::looksLikeFf8Image(program.value.image)) {
+          auto imported = akseq::codec::akao::importFf8(program.value.image, program.value.loadVma);
+          if (imported.ok()) {
+            std::vector<int> rows;
+            std::map<int, std::string> names;
+            std::map<int, int> inputPrograms;
+            auto bank = std::make_shared<akseq::play::AkaoBank>(imported.value.bank);
+            for (const auto& row : imported.value.instrumentRows) {
+              rows.push_back(row.id);
+              names[row.id] = row.label;
+              inputPrograms[row.id] = row.program;
+            }
+            // THE OUTPUT COLUMN NEEDS A REAL FF7 BANK. A photograph taken before any song is open would
+            // otherwise have no target bank and its output play buttons would be silently dead - the same
+            // class of bug the input column had. Load the project's default host image exactly as
+            // `openSong` does.
+            if (flattened_.empty()) {
+              const std::filesystem::path hostPsf = "FF7PSF/101 The Prelude.minipsf";
+              if (std::filesystem::exists(hostPsf)) {
+                if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+                  if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+                    flattened_ = std::move(hostFlat.value.image);
+                  }
+                }
+              }
+            }
+            akseq::ui::ImportPreviewBanks preview;
+            preview.sourceBank = bank;
+            preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 map shot");
+            preview.image = flattened_;
+            auto* dlg = new InstrumentMappingDialog(theme_, rows, names, {}, instrumentModel_, this, {},
+                                                    preview, {}, {}, {}, inputPrograms);
+            dlg->setPlayback(&playback_);
+            return dlg;
+          }
+        }
+      }
+    }
+  }
   if (which == QLatin1String("map")) {
     // THE NES MAPPER, when the session's ROM is one of the three NES games: its rows are the 2A03 voices, the
     // driver's own table is their preferred program, and the noise row carries the checkbox. Built from the
@@ -9745,29 +9793,81 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     }
     // ---- THE INSTRUMENT MAPPING MODAL ----
     //
-    // Shown exactly like the FF4/FF5/FF6 imports show it. The DEFAULT button ("Replace Soundbank /
-    // Convert Original") is the FF8 path: the song keeps its own synthesized bank and its own
-    // samples. The FF7-instrument arrangement needs the mapped programs merged into the bank, which is
-    // the next increment; until then an explicit Arrange keeps the FF8 bank and says so rather than
-    // silently doing nothing.
-    if (!suppressModals_) {
+    // THE ROWS ARE INSTRUMENTS, NOT SAMPLES. Each FF8 bank slot is one instrument (a key-split
+    // multisample), each direct `A1` art is one instrument, and the kit is one row - so the input column
+    // auditions the thing a user maps, not one sample out of a region. Rows the song never selects are
+    // included too (slot 0 is the shared global patch and carries the Strings), because the point of the
+    // modal is to map them.
+    //
+    // THE PREVIEW BANKS ARE WIRED. The first version passed no `ImportPreviewBanks`, so both audition
+    // buttons fell back to the Player's synthetic beep: the user's "I can't hear the instruments playing
+    // when I press play on the FF8 input instruments". The input column now plays the synthesized FF8
+    // bank and the output column the project's locked FF7 bank, which is what makes arranging to FF7
+    // samples audible before it is applied.
+    //
+    // THE DEFAULT BUTTON ("Replace Soundbank / Convert Original") keeps the FF8 bank. ARRANGE now works:
+    // the mapped FF7 program is written into a copy of the FF7 bank's program map for every program that
+    // belongs to that instrument row, so the same sequence plays through FF7's samples without touching
+    // the sequence - the FF8 envelopes/regions stay baked, the samples and instruments change.
+    // THE ARRANGE PATH, exercised headlessly. Same helper the modal uses; the demo mapping is empty, so
+    // every row takes the fallback and the bank label proves the arrange branch ran.
+    if (qEnvironmentVariableIsSet("AKSEQ_FF8_ARRANGE_DEMO")) {
+      const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange demo");
+      if (hostBank && hostBank->articulationCount() > 0) {
+        importedBank =
+            akseq::codec::akao::arrangeFf8BankOnFf7(*hostBank, imported.value.programRow, {});
+        importedBankLabel = "FF7 sample bank (arranged from FF8: " +
+                            std::to_string(imported.value.instrumentRows.size()) + " instruments)";
+      }
+    } else if (!suppressModals_) {
       std::vector<int> rows;
       std::map<int, std::string> names;
-      rows.reserve(imported.value.programArtIds.size());
-      for (std::size_t i = 0; i < imported.value.programArtIds.size(); ++i) {
-        const int id = static_cast<int>(i);
-        rows.push_back(id);
-        names[id] = "FF8 program " + std::to_string(id) + " (art " +
-                    std::to_string(imported.value.programArtIds[i]) + ")";
+      std::map<int, int> inputPrograms;
+      const auto& instrumentRows = imported.value.instrumentRows;
+      if (!instrumentRows.empty()) {
+        rows.reserve(instrumentRows.size());
+        for (const auto& row : instrumentRows) {
+          rows.push_back(row.id);
+          names[row.id] = row.label;
+          inputPrograms[row.id] = row.program;
+        }
+      } else {
+        // No instrument set at all (a sequence-only document): fall back to the programs themselves.
+        for (std::size_t i = 0; i < imported.value.programArtIds.size(); ++i) {
+          const int id = static_cast<int>(i);
+          rows.push_back(id);
+          names[id] = "FF8 program " + std::to_string(id);
+          inputPrograms[id] = id;
+        }
       }
       if (!rows.empty()) {
-        InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this);
+        akseq::ui::ImportPreviewBanks preview;
+        preview.sourceBank = importedBank;
+        preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 mapping modal");
+        preview.image = flattened_;
+        InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this, {}, preview, {},
+                                       {}, {}, inputPrograms);
         dialog.setPlayback(&playback_);
-        const auto answer = dialog.exec();
-        if (answer == QDialog::Accepted && !dialog.result().replaceSoundbank) {
-          statusBar()->showMessage(
-              tr("FF8 mapping: arranging to FF7 instruments is not implemented yet; playing the FF8 "
-                 "instruments. Use Replace Soundbank to keep this bank."));
+        if (dialog.exec() != QDialog::Accepted) {
+          // Same contract as every other import: closing the mapping modal cancels the open.
+          if (error) error->clear();
+          return false;
+        }
+        const auto mappingAnswer = dialog.result();
+        if (!mappingAnswer.replaceSoundbank) {
+          const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange");
+          if (hostBank && hostBank->articulationCount() > 0) {
+            importedBank = akseq::codec::akao::arrangeFf8BankOnFf7(
+                *hostBank, imported.value.programRow, mappingAnswer.mapping);
+            importedBankLabel =
+                "FF7 sample bank (arranged from FF8: " + std::to_string(rows.size()) + " instruments)";
+            statusBar()->showMessage(
+                tr("FF8 instruments mapped onto the FF7 sample set"));
+          } else {
+            statusBar()->showMessage(
+                tr("FF8 mapping: no FF7 host bank is available to arrange onto; keeping the FF8 "
+                   "instruments."));
+          }
         }
       }
     }

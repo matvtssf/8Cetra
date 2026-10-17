@@ -46,6 +46,14 @@ The importer expects the **flattened** image the PSF loader already builds (`psf
   VMA `0x800D0000` id 5). Each has a `0x40`-byte header and `0x10`-byte articulation records; sample and
   loop offsets are relative to the collection's SPU destination. The effective art-id space is
   `0..127`: shared id 0 supplies `0..31`, shared id 5 overwrites `32..63`, the song supplies `64..`.
+  **The load order matters** (id 0, then id 5, then the song): later collections overwrite earlier ones,
+  and parsing the song first let id 0's 256 filler records clobber the song's arts. All three collections
+  are parsed in the driver's order.
+* **Every real sample is imported, not only referenced ones.** The song collection, the global patch
+  (id 5, which carries the shared Strings/choir), and the shared sound-effect bank (id 0) are all copied
+  whole. Filler arts alias their last real sample, so collecting unique sample starts collapses them; the
+  user's report — *"not all samples from that song are being imported, the global Strings need to also be
+  imported"* — was this gap.
 * **Driver tables** — the command length table (`0x800516F8`, 96 bytes), the `0xFE` sub-opcode width
   table (`0x80051758`, 32 bytes) and the eleven-entry note-length table (`0x800517D8`) are read from the
   base image. A wrong width therefore fails the walk instead of silently desynchronising a track.
@@ -68,11 +76,18 @@ Every distinct `(articulation, composed ADSR)` is one program (up to 256). When 
 program than the track last selected, an `0xA1` is emitted before it. This is what lets one FF7-shaped
 bank carry FF8's many-to-one key splits.
 
-**The bank is synthesized.** The used sample spans of the three resident collections are copied verbatim
+**The bank is synthesized.** Every real sample of the three resident collections is copied verbatim
 (16-byte ADPCM blocks, loop offsets preserved) into one contiguous section at SPU `0x2000`; each program
 gets an articulation with those absolute addresses, the composed ADSR register (and its eight fields, so
 sequence ADSR commands can edit it), the art's unity key, and the art's raw pitch multiplier expressed as
 a cents fine tune. No sample catalogue is built: program labels are just `FF8 program N (art A)`.
+
+The bank is no longer capped at 128 entries. Note-addressed programs still stop at 256 because an `A1`
+operand is one byte, but the bank itself now holds up to **4096** programs: every instrument slot gets a
+representative program (even a slot the sequence never selects), so the mapping modal can list and
+audition the whole instrument palette, and `programMap` is sized from the vector rather than a fixed 128.
+Measured bank sizes after the change: 102 = 52 samples / 419,264 bytes; 908 = 46 / 375,360; 215 = 36 /
+421,440; 212b = 59 / 419,840 — all inside the 512 KiB ARAM budget with the `0x2000` base.
 
 **The walk is an execution walk, one output track per source track.** Per track it follows forward
 `FE 06` jumps, expands counted `0xC8`/`0xC9` (and `FE 08`/`FE 09`) loops, and **inlines an alias track**:
@@ -109,10 +124,24 @@ synthesized bank to `Playback::load` as an override labelled `FF8 sample bank (N
 previous image was empty or also FF8): the export and bank paths build on that image, and an FF8 overlay in
 it would make the PSF export read a bank table that is not there.
 
-The **instrument mapping modal** the FF4/FF5/FF6 imports use is shown for FF8 too. Its default button
-(*Replace Soundbank / Convert Original*) plays the FF8 bank and therefore keeps the FF8 samples. The
-*Arrange to FF7 instruments* button is not implemented for FF8 yet; choosing it keeps the FF8 bank and
-says so in the status bar rather than silently doing nothing.
+The **instrument mapping modal** the FF4/FF5/FF6 imports use is shown for FF8 too, and it is wired the
+way those imports are:
+
+* **The rows are INSTRUMENTS, not samples.** Each FF8 bank slot is one row (a key-split multisample),
+  each direct `A1` art is a row, and the drum kit is a row. Slots the sequence never selects are included
+  — slot 0 is the shared global patch, so the Strings are map-able even in a song that never programs it.
+  A row's play button auditions that instrument through the synthesized FF8 bank.
+* **Both audition columns have real banks.** The input column plays the FF8 bank above; the output column
+  plays the project's locked FF7 bank loaded from `flattened_`. The first version passed no preview banks,
+  so both buttons fell back to the Player's synthetic beep — the user's *"I can't hear the instruments
+  playing when I press play on the FF8 input instruments"*. Verified headlessly with
+  `AKSEQ_MAP_PREVIEW_DEMO`: input rows peak 2,500..6,000 LSB and output rows peak ~5,200 through the
+  99-articulation FF7 project bank.
+* **Arrange now works.** *Convert Original / Replace Soundbank* keeps the FF8 bank. *Arrange to Driver*
+  creates a copy of the FF7 host bank whose `programMap` redirects every program of a mapped instrument
+  row to the chosen FF7 articulation (`arrangeFf8BankOnFf7`). The sequence is not rewritten — its baked
+  `A1` numbers keep working — so the same notes play FF7's samples and instruments. Rows left at
+  "no suggestion (leave unchanged)" fall back to the host's own mapping.
 
 Reloads caused by edits must not lose an imported bank: `Playback::load` re-finds the bank from
 `flattened_` when no override is passed, so `commitEdit`, `undoEdit`, `redoEdit` and the reverb rebuild
@@ -131,10 +160,13 @@ pwsh -File tools\ninja_locked.ps1 -BuildDir build-ui ff8_import psfinfo akseq-qt
 ```
 
 The test asserts, on 102: 26 source tracks → at most 24 kept, notes match the sequence count, tempo
-rescaled to 18275, ≥20 baked programs, ≥4 samples, a non-empty block-aligned bank whose articulation
-addresses are inside it, `adsr == adsrFromFields(adsrFields)`, a 2 s render above the noise floor, and on
-the whole fixture set: 86/86 import, every one with notes, no `0xF4`/`0xF8`/`0xEC`/`0xED`, ≤24 tracks.
-908 Choir Chant additionally proves drum-only songs sound (16 drum notes, RMS ≈1590).
+rescaled to 18275, ≥20 baked programs, ≥50 samples (every song + shared sample), a >350,000-byte bank,
+instrument rows present including "Instrument slot 0" for the global patch, every program assigned to a
+row, `adsr == adsrFromFields(adsrFields)`, a 2 s render above the noise floor, and on the whole fixture
+set: 86/86 import, every one with notes, no `0xF4`/`0xF8`/`0xEC`/`0xED`, ≤24 tracks. A synthetic
+8-articulation host bank checks `arrangeFf8BankOnFf7` redirects mapped rows and leaves unmapped ones on
+the host's own mapping. 908 Choir Chant additionally proves drum-only songs sound (16 drum notes, RMS
+≈1590). 61 checks, 0 failures.
 
 ## 68.7 Known limitations (next increments)
 
@@ -147,9 +179,18 @@ the whole fixture set: 86/86 import, every one with notes, no `0xF4`/`0xF8`/`0xE
 4. **Not mapped (counted):** region volume (`track+0x10A`), drum attenuation and pan/reverb byte, `FE 1C`
    key-adjust windows, `FE 19` per-note expression fade, `FE 12` volume fade, secondary volume/pan offsets,
    and the reserved/unknown commands.
-5. **Arrange to FF7 instruments** in the mapping modal is not implemented; only the FF8 bank path.
+5. **No name-based mapping suggestions.** The modal's output column starts at "no suggestion (leave
+   unchanged)" because FF8 has no instrument names without a catalogue; the user picks each FF7
+   instrument by hand. Arrange still applies a sensible fallback for untouched rows.
 6. **No sample catalogue or names** (deliberately: the user said cataloguing is later); the program
    labels the bank carries are `FF8 program N (art A)`.
+6a. **The whole FF8 library cannot be resident at once, and the bank does not pretend it can.** Measured
+   with the fixture: the shared psflib library is **30 unique samples** (id 0: 18 / 28,544 bytes; id 5:
+   12 / 130,880 bytes), the largest song collection is **41 unique samples / 262,016 bytes**, and all 82
+   song collections together hold **1,055 unique sample payloads / 11.36 MiB** (exact-byte dedupe). One
+   song plus the shared libraries is at most ~71 samples / ~421 KiB, which fits; 11.36 MiB cannot fit in
+   512 KiB, so a per-song bank is the model and the rest of the library is reachable by opening the song
+   that owns it. Bank metadata capacity was raised to 4096 programs regardless.
 7. **Converted length can exceed the container's `length` tag** on a few songs (measured: 215 Wounded,
    203 Martial Law, 212b Fithos Variation) because the loop pass is measured from the shared loop point
    and the tag is a shorter playback window. The app still stops at the tag (it is passed to `Playback`

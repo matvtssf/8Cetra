@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -224,7 +225,48 @@ int main() {
       check(!song.import.bank.samples.empty(), "the synthesized bank carries sample bytes");
       check(static_cast<int>(song.import.bank.articulations.size()) >= 20,
             "the song resolves its key-split regions into many programs");
-      check(song.import.stats.samples >= 4, "the song uses several distinct source samples");
+      check(song.import.stats.samples >= 50,
+            "the bank imports every real sample of the song plus both shared collections (52 for 102)");
+      check(song.import.bank.samples.size() > 350000,
+            "the bank's sample bytes cover the whole resident set, not just referenced spans");
+      // The modal rows are INSTRUMENTS: slots, direct arts, drum kit - and slot 0 (the global patch that
+      // carries the shared strings) must be one of them even if a sequence never selects it.
+      check(!song.import.instrumentRows.empty(), "the mapping modal has instrument rows");
+      bool hasSlotZero = false;
+      for (const auto& row : song.import.instrumentRows) {
+        if (row.id == 0 && row.label == "Instrument slot 0") hasSlotZero = true;
+        check(row.program >= 0 &&
+                  row.program < static_cast<int>(song.import.bank.articulations.size()),
+              "every instrument row points at a real bank program");
+      }
+      check(hasSlotZero, "the global-patch slot 0 (shared strings) is offered as an instrument row");
+      check(song.import.programRow.size() == song.import.bank.articulations.size(),
+            "every bank program is assigned to a modal instrument row");
+      // ARRANGE: a row mapped onto an FF7 program must redirect every program of that row through the
+      // host bank's program map, so the sequence plays FF7's instrument without being rewritten.
+      {
+        akseq::play::AkaoBank host;
+        host.articulations.resize(8);
+        host.programMap = {0, 1, 2, 3, 4, 5, 6, 7};
+        const std::map<int, int> userMapping{{0, 3}, {300, 5}};
+        const auto arranged = akseq::codec::akao::arrangeFf8BankOnFf7(
+            host, song.import.programRow, userMapping);
+        bool mappedRowOk = true;
+        bool unmappedRowOk = true;
+        for (std::size_t p = 0; p < song.import.programRow.size(); ++p) {
+          const int row = song.import.programRow[p];
+          if (row == 0) mappedRowOk = mappedRowOk && arranged->programMap[p] == 3;
+          if (row == 300) mappedRowOk = mappedRowOk && arranged->programMap[p] == 5;
+          if (row != 0 && row != 300) {
+            unmappedRowOk = unmappedRowOk &&
+                            arranged->programMap[p] == static_cast<std::int32_t>(p % 8);
+          }
+        }
+        check(mappedRowOk, "arrange redirects every program of a mapped instrument row");
+        check(unmappedRowOk, "arrange keeps the host bank's mapping for unmapped rows");
+        check(arranged->articulations.size() == 8,
+              "arrange keeps the FF7 host's articulations/samples");
+      }
       // The tempo operand is RESCALED for the FF7 player's divisor (218.453333 -> 214.998204):
       // 18569 becomes 18275. A raw copy would play the song 1.6% fast.
       bool tempoOk = false;
@@ -345,10 +387,14 @@ int main() {
       if (song.ok) {
         check(song.import.stats.drumNotes > 0, "908 produces drum notes");
         check(song.import.sequence.noteCount > 0, "908 produces notes");
-        check(song.import.stats.samples == 16,
-              "908's sixteen drum articulations resolve to sixteen distinct samples");
-        check(song.import.bank.samples.size() > 100000,
-              "908's bank carries the drum samples (not one shared filler span)");
+        // The bank now imports EVERY real sample of the song and the two shared collections, so the
+        // count is no longer "one per program": 908's 16 drum samples plus the shared library's 18 + 12.
+        check(song.import.stats.samples >= 45,
+              "908's bank carries its drum samples AND the shared global collection samples");
+        std::set<int> arts(song.import.programArtIds.begin(), song.import.programArtIds.end());
+        check(arts.size() == 16, "908's sixteen drum articulations are sixteen distinct recipes");
+        check(song.import.bank.samples.size() > 300000,
+              "908's bank carries the whole resident sample set (not one shared filler span)");
         const auto pcm = render(song.import.sequence, song.import.bank, 1.0);
         check(rms(pcm) > 500.0, "908 renders real audio (RMS well above the noise floor)");
         bool noDrumOpcode = true;
