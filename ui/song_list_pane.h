@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+class QComboBox;
 class QLabel;
 class QListWidget;
 class QPushButton;
@@ -43,6 +44,7 @@ class SongListPane : public QWidget {
 
   [[nodiscard]] int selectedRow() const;
   [[nodiscard]] int currentRow() const;
+  [[nodiscard]] std::string selectedOutputDriverId() const;
   [[nodiscard]] Mode mode() const noexcept { return mode_; }
 
   void setPreviewStatus(bool playing, const QString& statusText);
@@ -77,6 +79,7 @@ class SongListPane : public QWidget {
 
   void buildLeftColumn(QVBoxLayout* left);
   void buildInfoColumn(QVBoxLayout* column);
+  void buildOutputDriverSection(QVBoxLayout* column);
   [[nodiscard]] InfoRow& infoRow(Field field) { return rows_[static_cast<std::size_t>(field)]; }
   void setRowVisible(Field field, bool visible);
   void updateInfoRow(int row);
@@ -94,6 +97,10 @@ class SongListPane : public QWidget {
   TransportButton* playPreviewBtn_ = nullptr;
   TransportButton* stopPreviewBtn_ = nullptr;
   QPushButton* openBtn_ = nullptr;
+  QComboBox* outputDriverCombo_ = nullptr;
+  QLabel* driverNote_ = nullptr;
+  QLabel* outputTitle_ = nullptr;
+  QLabel* outputPrompt_ = nullptr;
 
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 

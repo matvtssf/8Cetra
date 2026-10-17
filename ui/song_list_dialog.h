@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <vector>
 
+class QComboBox;
 class QLabel;
 class QListWidget;
 class QTimer;
@@ -66,6 +67,7 @@ class SongListDialog : public QDialog {
   // The row the user accepted, or -1. The shell owns the load itself: the dialog never touches the
   // filesystem beyond the read-only parse a selection performs.
   [[nodiscard]] int selectedRow() const;
+  [[nodiscard]] std::string selectedOutputDriverId() const;
 
  protected:
   void mousePressEvent(QMouseEvent* event) override;
@@ -81,6 +83,7 @@ class SongListDialog : public QDialog {
   };
 
   void buildInfoColumn(QVBoxLayout* column);
+  void buildOutputDriverSection(QVBoxLayout* column);
   [[nodiscard]] InfoRow& infoRow(Field field) { return rows_[static_cast<std::size_t>(field)]; }
   void setRowVisible(Field field, bool visible);
   void onRowChanged(int row);
@@ -91,6 +94,8 @@ class SongListDialog : public QDialog {
   Mode mode_ = Mode::Folder;
 
   QListWidget* list_ = nullptr;
+  QComboBox* outputDriverCombo_ = nullptr;
+  QLabel* driverNote_ = nullptr;
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 
   std::vector<std::filesystem::path> folderPaths_;
