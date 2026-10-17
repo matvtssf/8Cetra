@@ -150,44 +150,60 @@ void ff1Tests() {
     checkEq(converted.tally.legatoTracks, nonEmpty, "and the tally counts one per non-empty track");
   }
 
-  // The loop opens before its body, so it comes next; then the octave-and-note pair. FF1's base key
-  // is C3 (48), so pitch class 5 in octave 0 is key 53.
+  // The loop opens before its body, so it comes next. FF1's base key is C3 (48), so pitch class 5 in
+  // octave 0 is key 53.
   checkOpcode(converted, 0, 2, 0xC8, "sq1 loop start");
-  checkOpcode(converted, 0, 6, 0xA5, "sq1 octave for the note");
-  if (const Event* octave = at(converted, 0, 6)) {
+  // ============================================================================
+  // THE ORDER OF A NOTE'S OWN CURVE, AND THE DEFECT IT USED TO PIN
+  // ============================================================================
+  //
+  // The model emits a note's attack level BEFORE the note (the player's cue order inside a frame is
+  // NoteOff, NoteOn, Volume, so a level emitted before the note-on is the level it keys on), and the
+  // codec sorts a finished track by TICK. So the emitted stream is:
+  //
+  //   tick 0  : LegatoOn, Tempo, LoopStart, 0xA8 Expression 127, 0xA5 Octave, the note
+  //   tick 2  : 0xA9 ExpressionFade -> 59
+  //   tick 4  : 0xA9 ExpressionFade -> 0
+  //   tick 192: the tie that carries the rest of the span
+  //
+  // THE ATTACK MUST COME BEFORE THE NOTE AT THE SAME TICK and the ramps MUST come after it. Until
+  // this round the landing truncated each envelope step's time to whole frames
+  // (`masterTick(int(step * 8 / rate))`), so a fast pattern's 15,8,0 all landed on the note's own tick
+  // and — because same-tick order puts the curve before the note — the note keyed on with the curve's
+  // LAST level, which for every decaying pattern is ZERO. The user heard it as "the attacks of notes
+  // is missing" and "the volumes still aren't 100%". These four assertions are what stops it coming
+  // back: the attack is full, it precedes the note, and the two ramps sit at their own ticks after it.
+  checkOpcode(converted, 0, 3, 0xA8, "sq1 envelope attack level (the first level is an instant set)");
+  if (const Event* attack = at(converted, 0, 3)) {
+    checkEq(attack->operand, 127, "raw level 15 is full AKAO volume, scaled exactly once");
+    checkEq(attack->tick, 0, "and the attack sits on the note's own tick");
+  }
+  checkOpcode(converted, 0, 4, 0xA5, "sq1 octave for the note");
+  if (const Event* octave = at(converted, 0, 4)) {
     checkEq(octave->operand, 4, "octave 4 for key 53");
   }
   // The note is 192 FRAMES = 384 master ticks: pitchClass 5, delta index 0 (the table's 192), so
   // 5*11 + 0 = 55, with a tie byte to carry the second 192.
-  checkOpcode(converted, 0, 7, 55, "sq1 note byte");
-  if (const Event* note = at(converted, 0, 7)) {
+  checkOpcode(converted, 0, 5, 55, "sq1 note byte");
+  if (const Event* note = at(converted, 0, 5)) {
     checkEq(note->category == Category::Note, true, "and it is a note");
     checkEq(note->deltaTime, 192, "carrying the first half of the span");
     checkEq(note->key, 53, "with the absolute key");
+    checkEq(note->tick, 0, "and it starts on the same tick as its own attack level");
+  }
+  // THE RAMPS COME AFTER THE NOTE, each on the tick the driver changes the level at. Pattern $E0 at
+  // speed index 0 ($80 = 16 steps per frame) is entirely traversed inside two frames, so the model's
+  // per-master-tick sampling of the pattern gives three values: 15 at tick 0, 8 at tick 2, 0 at tick 4.
+  checkOpcode(converted, 0, 6, 0xA9, "sq1 envelope curve change 1 is a FADE");
+  checkOpcode(converted, 0, 7, 0xA9, "sq1 envelope curve change 2 is a FADE");
+  if (const Event* first = at(converted, 0, 6)) {
+    checkEq(first->tick, 2, "the first ramp sits two ticks in, not on the note's tick");
+  }
+  if (const Event* tail = at(converted, 0, 7)) {
+    checkEq(tail->operand, 0, "and the curve reaches the pattern's final level inside the note");
+    checkEq(tail->tick, 4, "on its own tick, after the note has keyed on at full level");
   }
   checkOpcode(converted, 0, 8, 0x84, "sq1 tie for the rest of the span");
-  // THE FF1 ENVELOPE'S ATTACK LEVEL, as `0xA8 Expression`: the model carries the RAW 0..15 level and this is the
-  // ONE place it becomes AKAO's 0..127 — a level of 15 is 127. (Before, the model pre-scaled it and
-  // this clamp collapsed every level above 1 to 127, so the curve had three values.)
-  //
-  // `A8` RATHER THAN `A3`, and the driver's own files are the authority: they use `A8` on most tracks (values
-  // 16..66) while setting `A3 Volume` ONCE per track, because expression is the per-voice SCALE that a level over
-  // time belongs in (docs/11 44.8). These three assertions are the reason the change had to travel with them: it
-  // was attempted alone in 44.9, broke exactly here, and was reverted rather than left red.
-  // `A8` FOR THE FIRST LEVEL, `A9` FOR EVERY LATER ONE — the driver's own curve idiom (docs/11 44.15): its files
-  // carry 5-6 instant sets and 8-44 `A9 ExpressionFade` ramps per track, where this import used to stamp up to
-  // 150 instant sets on one track. These assertions are the reason the change had to travel with them: the first
-  // version of it (44.9) broke here and was reverted rather than left red, and the fade conversion moves the
-  // second and third exactly as predicted.
-  checkOpcode(converted, 0, 3, 0xA8, "sq1 envelope attack level (the first level is an instant set)");
-  checkOpcode(converted, 0, 4, 0xA9, "sq1 envelope curve change 1 is a FADE");
-  checkOpcode(converted, 0, 5, 0xA9, "sq1 envelope curve change 2 is a FADE");
-  if (const Event* attack = at(converted, 0, 3)) {
-    checkEq(attack->operand, 127, "raw level 15 is full AKAO volume, scaled exactly once");
-  }
-  if (const Event* tail = at(converted, 0, 5)) {
-    checkEq(tail->operand, 0, "and the curve reaches the pattern's final level inside the note");
-  }
   // The 384-tick rest is ONE rest of 192 plus ANOTHER rest of 192 — never a tie.
   checkOpcode(converted, 0, 9, 0x8F, "sq1 first rest chunk");
   checkOpcode(converted, 0, 10, 0x8F, "sq1 second rest chunk");

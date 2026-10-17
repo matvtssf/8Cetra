@@ -689,39 +689,36 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
       const std::int32_t available = std::max(bound - runStart, 0);
       const std::int32_t count = static_cast<std::int32_t>(resampleEnd - index);
 
+      // ===============================================================================================
+      // THE RUN IS NO LONGER RESAMPLED, AND THAT IS THE FIX FOR THE VOLUME MACROS.
+      // ===============================================================================================
+      //
+      // This block used to spread the run EVENLY over the window at the largest delta that fitted it:
+      //
+      //     chosen = the largest {192..3} with  chosen * (count-1) <= window
+      //
+      // which is the OPPOSITE of preserving the model's timing. A NES macro is a decay of a few ticks
+      // inside a note that lasts many, so the window is always far longer than the run and `chosen` came
+      // out at 4 or 6 - STRETCHING a six-tick decay across the rest of the note. Measured on FF1 Ship
+      // (song 4) track 1 by `tests/nes_volume.cpp`: the model held 93 after its last step at tick 1694,
+      // and the export produced a 59-50-42-33-42-50-59-67 dip in the middle of that hold (peak error 60,
+      // RMS 9.96 of 127 units). FF3 Battle 1 was worse: peak 101, RMS 29.25. That is the user's "the
+      // volumes still aren't 100%", and it is heard as a macro that slides when it should snap.
+      //
+      // THE RESAMPLE IS NOT NEEDED ANY MORE. The gaps it existed for are 1, 2 and 5 ticks (the delta
+      // table has no such entries), and `insertTimingFiller` now covers exactly those with
+      // `0xA2 NextNoteLength` plus a TIe or REST - pushed and proven by `scratch/nes/a2_probe.cpp`, which
+      // decodes the bytes back and watches the clock advance the full 1, 2 or 5 ticks. The one case the
+      // filler cannot express is a control closer than THREE ticks to the start of the note it lives in
+      // (the note byte itself must hold a table entry), and that case is handled just above by moving the
+      // step to `voiceStart + 3` - a one-tick move, not a re-spacing.
+      //
+      // So the model's ticks are the authority wherever the format can write them, which is the property
+      // `gate_g2_akao_roundtrip` asserts and which the volume macro depends on completely.
       if (needsResample && count > 1 && available > 0) {
-        // THE LAST EVENT OF THE WINDOW KEEPS ITS OWN TICK, which is what this pass always claimed and did
-        // not do. Laying every event at `runStart + i*chosen` left the tail short whenever the window was
-        // not exactly filled: on FF3 song 42 the closing `LoopUntil`, `VibratoOff` and `LegatoOff` at
-        // tick 6156 landed at 6096-6104 and the track ended 44 ticks early. The spacing is therefore
-        // computed over the events BEFORE the last one, and the last one stays where the model put it.
-        const std::int32_t lastTick = track.events[resampleEnd - 1].tick;
-        const std::int32_t span = std::max(lastTick - runStart, 0);
-        const std::int32_t steps = count - 1;
-        std::int32_t chosen = 0;
-        for (const std::int32_t delta : {192, 96, 48, 32, 24, 16, 12, 8, 6, 4, 3}) {
-          if (static_cast<std::int64_t>(delta) * steps <= span) {
-            chosen = delta;
-            break;
-          }
-        }
-        if (chosen >= 3) {
-          std::int32_t at = runStart;
-          for (std::size_t i = index; i + 1 < resampleEnd; ++i) {
-            if (track.events[i].tick != at) {
-              ++report->moved;
-              report->worstShift = std::max(report->worstShift, track.events[i].tick - at);
-              // PASS 2'S OWN COUNT, so the resample's contribution is separable from pass 1's.
-              ++report->pass2Moved;
-              const std::int32_t shift2 = std::abs(track.events[i].tick - at);
-              report->pass2Worst = std::max(report->pass2Worst, shift2);
-              if (shift2 > 63) report->pass2Materially += 1;
-            }
-            track.events[i].tick = at;
-            at += chosen;
-          }
-          ++report->coarsenedRuns;
-        }
+        // Counted, so the report stays honest about how many runs NEEDED a repair. The repair is now
+        // the filler's, not this pass's, so the count is all that is left to do here.
+        ++report->coarsenedRuns;
       }
       index = resampleEnd > index ? resampleEnd : runEnd;
     }
@@ -1028,17 +1025,17 @@ void layoutImageLessSequence(Sequence& seq) {
     constexpr double kMsPerMasterTickAtNesFrameLaw = 7.58 / 2.0;
     const double worstMs = static_cast<double>(regrid.worstShift) * kMsPerMasterTickAtNesFrameLaw;
     // THE COUNT THAT MATTERS IS THE AUDIBLE ONE, so both are reported. `worstMs` is a single event's
-    // largest move and reads alarmingly (23.7 s on FF3 song 42) while the exported song still plays
-    // recognisably, because a control run resampled inside a long note moves in ticks without changing
-    // what is heard. `movedMaterially` counts events shifted by more than ~0.5 s, which is the number a
-    // listener could notice - so a reader can tell "the model's timing was rewritten" from "one corner of
-    // it was". Any change to this refactor should drive `movedMaterially` down, not `worstMs`.
+    // largest move and used to read alarmingly (23.7 s on FF3 song 42) because a control run was
+    // resampled across a whole note; that resample is gone (see the note in
+    // `regridTrackToWritableTicks`), so what remains is the one move the format forces - a control
+    // closer than three ticks to its note's start, pushed to the third tick - which is one master tick,
+    // 3.8 ms, and is counted per event here.
     char detail[448];
     std::snprintf(detail, sizeof(detail),
                   "the image-less model's ticks are finer than AKAO's delta table (no 1-, 2- or "
                   "5-tick wait exists), so %zu event tick(s) were moved to reach a writable spacing - "
                   "%zu of them by more than half a second (pass 1 cursor clamp: %zu moved / %zu large / "
-                  "worst %d ticks; pass 2 control resample: %zu moved / %zu large / worst %d ticks), "
+                  "worst %d ticks; in-note near-start steps: %zu moved / %zu large / worst %d ticks), "
                   "the largest by %.1f ms; no event was dropped, every note keeps its span, and the "
                   "track's end tick is unchanged",
                   regrid.moved, regrid.movedMaterially, regrid.pass1Moved, regrid.pass1Materially,

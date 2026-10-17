@@ -176,26 +176,103 @@ void decodeTests() {
   check(nesSongName(NesGame::Unknown, 0) == nullptr, "an unknown image has no names");
   check(nesSongName(NesGame::Ff3, -1) == nullptr, "a negative song resolves to null");
 
-  // Real FF1 ROM check for Ship song (song 4) if present
+  // =============================================================================================
+  // THE REAL FF1 IMAGE, AND THE USER'S OWN REPORT: "there's definitely something wrong with the
+  // expression settings with channel 2 in FF1's Ship song".
+  //
+  // Ship is ROM row 4 (docs/36 §2.1), and its second channel is pattern $E2 at speed index 3 ($F8 03,
+  // six table positions per frame). That pattern decays 8,8,8,8,7,7,... to 0 over 32 entries, i.e. in
+  // about 5.3 frames — so within ONE 6-frame note the level must fall from 8 to 0 across the note's
+  // ticks, not all at once.
+  //
+  // THIS IS THE MEASUREMENT THE DEFECT FAILED. The landing used to truncate each envelope step's time
+  // to whole frames, which put the whole curve on the note's own tick; the codec then ordered the
+  // curve before the note (correct, for the attack) so the note keyed on with the curve's LAST level —
+  // zero. Measured before the fix: every expression of a note at tick 0, ending at 0. After: 67 at the
+  // note's tick (level 8 of 15, scaled once), then falling on its own ticks.
+  //
+  // Skipped silently when the image is absent, because a ROM is fixture data (D9) and is not committed.
   std::ifstream realFf1("FF123NES/Final Fantasy (USA).nes", std::ios::binary);
   if (realFf1) {
     std::vector<std::uint8_t> realRom((std::istreambuf_iterator<char>(realFf1)),
                                       std::istreambuf_iterator<char>());
     const auto shipSong = decodeNesRomSong(realRom, 4);
-    check(shipSong.ok, "FF1 Ship song decodes from real ROM");
+    check(shipSong.ok, "FF1 Ship song decodes from the real image");
     if (shipSong.ok && shipSong.sequence.tracks.size() >= 2) {
       const auto& ch2 = shipSong.sequence.tracks[1];
       check(!ch2.events.empty(), "Ship channel 2 has events");
-      int attackExpressions = 0;
-      int notesFound = 0;
-      for (const auto& ev : ch2.events) {
-        if (ev.opcode == 0xA8) ++attackExpressions;
-        if (ev.category == akseq::codec::akao::Category::Note) ++notesFound;
+
+      // The first note and the expression events that belong to it: everything from the first
+      // Expression to the next note is that note's own curve.
+      std::size_t firstNote = ch2.events.size();
+      for (std::size_t i = 0; i < ch2.events.size(); ++i) {
+        if (ch2.events[i].category == akseq::codec::akao::Category::Note) {
+          firstNote = i;
+          break;
+        }
       }
-      check(attackExpressions > 0, "Ship channel 2 has instant attack expression events");
-      check(notesFound > 0, "Ship channel 2 has notes");
-      std::printf("    FF1 Ship ch2: %d notes, %d attack expressions, %zu total events\n",
-                  notesFound, attackExpressions, ch2.events.size());
+      check(firstNote < ch2.events.size(), "Ship channel 2 has a note");
+      const std::int32_t firstNoteTick = firstNote < ch2.events.size() ? ch2.events[firstNote].tick : -1;
+
+      // A DIAGNOSTIC, kept: the first dozen events of the channel with their opcode and tick, so a
+      // reordered or missing curve is SEEN rather than inferred. Run with AKSEQ_NES_ENV_DEBUG=1.
+      if (akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG")) {
+        for (std::size_t i = 0; i < ch2.events.size() && i < 16; ++i) {
+          std::printf("    ship-ch2 %2zu  op 0x%02X  %-14s tick %d  operand %d\n", i,
+                      ch2.events[i].opcode,
+                      ch2.events[i].mnemonic != nullptr ? ch2.events[i].mnemonic : "?",
+                      ch2.events[i].tick, ch2.events[i].operand);
+        }
+      }
+
+      // THE ATTACK: an instant set, on the note's own tick, at the pattern's first level. The Octave
+      // event sits between it and the note (the codec writes the octave when it reaches the note), so
+      // the attack is found by searching back for the nearest 0xA8 rather than by assuming the
+      // immediately preceding event.
+      std::size_t attackIndex = ch2.events.size();
+      for (std::size_t i = firstNote; i > 0; --i) {
+        const auto& candidate = ch2.events[i - 1];
+        if (candidate.opcode == 0xA8 && candidate.tick == firstNoteTick) {
+          attackIndex = i - 1;
+          break;
+        }
+        if (candidate.category == akseq::codec::akao::Category::Note) break;
+      }
+      check(attackIndex < ch2.events.size(),
+            "the first note is preceded by an instant 0xA8 attack on its own tick");
+      if (attackIndex < ch2.events.size()) {
+        const int attack = ch2.events[attackIndex].operand;
+        std::printf("    FF1 Ship ch2 first note at tick %d, attack expression %d of 127\n",
+                    firstNoteTick, attack);
+        check(attack > 0, "the attack is NOT silent (the defect keyed the note on at 0)");
+        checkEq(attack, 8 * 127 / 15, "level 8 of 15 scales to 67 once, as the model's contract says");
+      }
+
+      // THE CURVE: the rest of the note's levels land on their OWN ticks, in order, and fall. The
+      // note's own curve is the run of `0xA9` fades that follows it — the next note's `0xA8` attack is
+      // a different note's, so the scan stops there rather than at the next Note event.
+      int curveEvents = 0;
+      int offTick = 0;
+      int rises = 0;
+      int lastLevel = ch2.events[attackIndex < ch2.events.size() ? attackIndex : firstNote].operand;
+      std::int32_t lastTick = firstNoteTick;
+      for (std::size_t i = firstNote + 1; i < ch2.events.size(); ++i) {
+        const auto& event = ch2.events[i];
+        if (event.opcode != 0xA9) break;
+        ++curveEvents;
+        if (event.tick <= firstNoteTick) ++offTick;
+        if (event.tick < lastTick) ++rises;
+        if (event.operand > lastLevel) ++rises;
+        lastLevel = event.operand;
+        lastTick = event.tick;
+      }
+      std::printf("    FF1 Ship ch2 first note's curve: %d events, %d on/behind the note's tick, "
+                  "%d out of order or rising, final level %d\n", curveEvents, offTick, rises,
+                  lastLevel);
+      check(curveEvents > 0, "the note's own envelope curve survives to the stream");
+      checkEq(offTick, 0, "no curve step is stamped on the note's own tick (the truncation defect)");
+      checkEq(rises, 0, "the curve falls in order, tick by tick");
+      checkEq(lastLevel, 0, "and it reaches silence inside the note, as pattern $E2 does");
     }
   }
 }

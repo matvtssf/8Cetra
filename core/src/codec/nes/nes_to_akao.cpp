@@ -695,6 +695,11 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // so most of those repeats were noise: the driver had to read 150 events to reproduce 20-odd levels.
         if (volume == lastExpression) {
           ++tally.volumeRepeatsSkipped;
+          // A NOTE'S ATTACK IS SATISFIED BY A LEVEL ALREADY IN FORCE, and the flag has to be cleared
+          // anyway: leaving it set would turn this note's first *change* into an instant set instead
+          // of the ramp it is. The level a note keys on with is the expression in force, so an equal
+          // value needs no write — but the attack is consumed.
+          needNoteAttack = false;
           continue;
         }
         lastExpression = volume;

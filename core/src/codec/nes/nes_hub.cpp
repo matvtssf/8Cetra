@@ -729,34 +729,35 @@ void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
         // level or curve here is an effect the hardware cannot play (the user: "volume effects won't work
         // on channel 3, it's a gated channel"). docs/36 4 says FF1's envelope select is squares-only.
         const bool gatedTriangle = source.channel == Ff1Channel::Triangle;
-        const int attackVolume = gatedTriangle ? 0
-                                              : ff1EnvelopeVolumeAt(currentEnvPattern, currentEnvSpeed, 0);
+        // ONE VOLUME EVENT PER MASTER TICK THE LEVEL ACTUALLY CHANGES ON, positioned at the tick it
+        // belongs to. The driver advances the pattern by `ff1EnvSpeeds()[speed] / 8` positions per
+        // FRAME (docs/36 §4), and a master tick is HALF a frame, so a fast pattern moves up to eight
+        // positions between two ticks — finer than the sequence can express. What the stream CAN
+        // express is the level at the start of each tick, and that is what is emitted: the note keys on
+        // with the level at its own tick, and every later tick carries the level the hardware holds then.
+        //
+        // THIS USED TO TRUNCATE THE STEP TIMES, and that is the defect behind two of the user's reports.
+        // The old code walked envelope STEPS and stamped each at
+        // `tick + masterTick(static_cast<int>(step * 8 / rate))`: `static_cast<int>` threw the fraction
+        // away, so at FF1 Ship's channel-2 speed (index 3 = $30 = 6 steps/frame) the first FIVE steps all
+        // landed on the note's own tick. The curve $E2's 8,7,5,4,2,0 then arrived as one same-tick run
+        // that ended at ZERO — and `nes_to_akao.cpp` sorts a track by tick and keeps same-tick order, so
+        // every one of those `0xA8` sets preceded the note's bytes and the note KEYED ON SILENT. The
+        // user's "the attacks of notes is missing", "the depth of the volume might be too deep" and
+        // "the volumes still aren't 100%" are all this one arithmetic slip, measured on FF1 song 4's
+        // second channel. A pattern that holds (rate 0) still emits its one held level.
+        //
+        // The level at the note's own tick PRECEDES the note, because that is what the note keys on.
         if (!gatedTriangle) {
-          track.events.push_back(landedEvent(Category::Control, "Volume", 0xA3,
-                                             static_cast<std::uint8_t>(attackVolume), tick, 0));
-          ++tally.volumeChanges;
-        }
-        // THE REST OF THE CURVE: one event per CHANGE, `8 / rate` frames apart, at the driver's own
-        // traversal law. Pushed AFTER the note, which is safe now that `nes_to_akao.cpp` breaks a
-        // sounding note into pieces at each `Volume` tick (`controlTicks`).
-        if (!gatedTriangle) {
-          const int rate =
-              static_cast<int>(ff1EnvSpeeds()[static_cast<std::size_t>(currentEnvSpeed)]);
-          const double framesPerStep = rate > 0 ? 8.0 / static_cast<double>(rate) : 0.0;
-          int lastVolume = attackVolume;
-          for (int step = 1;; ++step) {
-            const double frames =
-                framesPerStep > 0.0 ? static_cast<double>(step) * framesPerStep : 0.0;
-            const std::int32_t at = tick + masterTick(static_cast<int>(frames));
-            if (at >= tick + span) break;
-            const int volume = ff1EnvelopeVolumeAt(currentEnvPattern, currentEnvSpeed, step);
-            if (volume != lastVolume) {
-              lastVolume = volume;
-              track.events.push_back(landedEvent(Category::Control, "Volume", 0xA3,
-                                                 static_cast<std::uint8_t>(volume), at, 0));
-              ++tally.volumeChanges;
-            }
-            if (framesPerStep <= 0.0) break;  // rate 0: the driver holds the first entry
+          int lastVolume = -1;
+          for (std::int32_t offset = 0; offset < span; offset += kNesTicksToMaster) {
+            const int frameAt = static_cast<int>(offset / kNesTicksToMaster);
+            const int volume = ff1EnvelopeVolumeAt(currentEnvPattern, currentEnvSpeed, frameAt);
+            if (volume == lastVolume) continue;
+            lastVolume = volume;
+            track.events.push_back(landedEvent(Category::Control, "Volume", 0xA3,
+                                               static_cast<std::uint8_t>(volume), tick + offset, 0));
+            ++tally.volumeChanges;
           }
         }
         track.events.push_back(event);
@@ -1386,7 +1387,12 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
           // 59244. The level is a 4-BIT field, and the runs carry values above it (0x1F appears), which is
           // what saturated the scaled volume at 127.
           if (step.tick >= tick + span) break;
-          const int scaled = ((static_cast<int>(step.level) & 0x0F) * source.channelVolume * 8) / 15;
+          // THE LEVEL HAS TO REACH 127 AT FULL SCALE: `level/channelVolume` are both 0..15, and the old
+          // `(level * channelVolume * 8) / 15` topped out at `channelVolume * 8` = 120 of 127 even at
+          // volume 15 - a permanent 0.5 dB shortfall on every FF3 note, which is part of the user's
+          // "the volumes still aren't 100%". `127 / (15 * 15)` keeps the same ratio and lands on 127.
+          const int scaled = ((static_cast<int>(step.level) & 0x0F) * source.channelVolume * 127) /
+                             (15 * 15);
           if (traceEnvelope && traced < 12) {
             std::printf("env-trace ch=%d env=%d note tick=%d span=%d chanVol=%d step=%d level=%d scaled=%d\n",
                         static_cast<int>(source.channel), volumeEnvelope, tick, span,

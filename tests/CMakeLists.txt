@@ -688,6 +688,22 @@ add_executable(nes_export_diag nes_export_diag.cpp)
 target_link_libraries(nes_export_diag PRIVATE akseq_core)
 target_compile_options(nes_export_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 
+# THE VOLUME MACRO THROUGH THE EXPORT AND BACK. Decodes a real FF1/FF2/FF3 song, lays the model out,
+# encodes it with the exact function `--export-psf` calls, decodes the bytes again and compares the
+# expression trajectory the DRIVER will produce against the model's, tick by tick. This is the
+# measurement behind the user's "I expect the PSF output conversion in FF7's driver to sound near
+# identical ... we need to spend extra time and care on the volume macros". The ROMs are fixtures (D9)
+# and are never committed, so the test SKIPS without them rather than passing on nothing.
+add_executable(nes_volume nes_volume.cpp)
+target_link_libraries(nes_volume PRIVATE akseq_core)
+target_compile_options(nes_volume PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+# THE ROMS LIVE IN THE SOURCE TREE, not beside the build, so the directory is compiled in rather than
+# guessed from the working directory - otherwise `ctest` runs from `build-ui` and the test silently
+# SKIPS, which is a green result that measured nothing.
+target_compile_definitions(nes_volume PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
+add_test(NAME nes_volume COMMAND nes_volume)
+set_tests_properties(nes_volume PROPERTIES SKIP_RETURN_CODE 3)
+
 # DIAGNOSTIC, not a test: the full 39-voice bank the exporter splices, with the key whose driver pitch is
 # unity per articulation - the measurement behind the noise rate and the kick pitch.
 add_executable(nes_noise_diag nes_noise_diag.cpp)

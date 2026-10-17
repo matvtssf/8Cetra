@@ -113,21 +113,21 @@ void shapeTests() {
   if (const Event* first = at(landed, 0, 3)) {
     checkEq(first->operand, 15, "the curve starts at full volume, as a RAW 0..15 level");
   }
-  checkEvent(landed, 0, 4, Category::Control, "Volume", 0, "sq1 envelope curve change 1");
-  checkEvent(landed, 0, 5, Category::Control, "Volume", 0, "sq1 envelope curve change 2");
+  checkEvent(landed, 0, 4, Category::Control, "Volume", 2, "sq1 envelope curve change 1");
+  checkEvent(landed, 0, 5, Category::Control, "Volume", 4, "sq1 envelope curve change 2");
   checkEvent(landed, 0, 6, Category::Note, "Note", 0, "sq1 note");
   // THE FF1 ENVELOPE EXPANSION, WHICH ROUND 23 LEFT UNCOVERED. `$E0-$EF` IS FF1's only volume, and the
-  // landing turns (pattern, `$F8` speed) into one Volume event per CHANGE inside the note's span. The
+  // landing turns (pattern, `$F8` speed) into one Volume event per MASTER TICK the level changes on. The
   // note here starts before the stream's `$E5`/`$F8 0C`, so the driver's defaults (pattern 0, speed
-  // index 0 = rate 0x80 = 16 steps/frame) are in force and the whole 32-entry curve is traversed in
-  // under two frames: three changes, all at the note's own tick. The operands are the RAW 0..15 levels
+  // index 0 = rate 0x80 = 16 steps/frame) are in force: a master tick is half a frame, so the pattern
+  // reads 15 at the note's tick, 8 one tick in and 0 two ticks in. The operands are the RAW 0..15 levels
   // the codec scales ONCE.
   //
-  // ONLY THE ATTACK LEVEL IS SCHEDULED TODAY, and the reason is recorded at the FF1 note in
-  // nes_hub.cpp: the model->target codec advances its OWN tick cursor by each note's span, so a
-  // control event whose tick falls inside a sounding note is stamped onto the note's END — where a
-  // decaying pattern's 0 is latched by the next note-on and silences it. The level that belongs at the
-  // note's own tick is written; the curve's later steps need the codec to interleave note and tie.
+  // THE TICKS ARE THE POINT. This used to assert all three at tick 0, which pinned a real defect: the
+  // landing truncated each step's time to whole frames (`masterTick(int(step * 8 / rate))`), so a fast
+  // pattern's whole curve collapsed onto the note's own tick and — with the codec's same-tick order
+  // putting the curve before the note — the note keyed on with the curve's LAST value, i.e. silence.
+  // The user heard it as "the attacks of notes is missing" and "the volumes still aren't 100%".
   checkEvent(landed, 0, 7, Category::Rest, "Rest", 384, "sq1 rest");
   checkEvent(landed, 0, 8, Category::Control, "EnvPattern", 768, "sq1 envelope pattern");
   checkEvent(landed, 0, 9, Category::Control, "EnvSpeed", 768, "sq1 envelope speed");
@@ -173,11 +173,11 @@ void shapeTests() {
   check(landed.sequence.tracks[0].reachedEnd, "the channel ends at $FF");
 
   // Square 2 landed independently: its own note and its own timeline, and no tempo of its own. Like
-  // square 1 it carries the driver's default envelope curve (three changes at the note's tick).
+  // square 1 it carries the driver's default envelope curve, sampled once per master tick.
   checkEvent(landed, 1, 0, Category::Control, "Octave", 0, "sq2 octave");
   checkEvent(landed, 1, 1, Category::Control, "Volume", 0, "sq2 envelope attack level");
-  checkEvent(landed, 1, 2, Category::Control, "Volume", 0, "sq2 curve change 1");
-  checkEvent(landed, 1, 3, Category::Control, "Volume", 0, "sq2 curve change 2");
+  checkEvent(landed, 1, 2, Category::Control, "Volume", 2, "sq2 curve change 1");
+  checkEvent(landed, 1, 3, Category::Control, "Volume", 4, "sq2 curve change 2");
   checkEvent(landed, 1, 4, Category::Note, "Note", 0, "sq2 note");
   checkEvent(landed, 1, 5, Category::End, "End", 384, "sq2 end");
   checkEq(landed.sequence.tracks[1].endTick, 384, "a whole note is 192 frames = 384 master ticks");
@@ -228,9 +228,11 @@ void infiniteLoopTests() {
   checkEvent(landed, 0, 0, Category::Control, "Octave", 0, "unbounded: octave");
   checkEvent(landed, 0, 1, Category::Loop, "LoopStart", 0, "unbounded: loop start");
   checkEvent(landed, 0, 2, Category::Control, "Volume", 0, "unbounded: envelope attack level");
-  // The note's own envelope attack level sits between the note and the wrap.
-  checkEvent(landed, 0, 3, Category::Control, "Volume", 0, "unbounded: curve change 1");
-  checkEvent(landed, 0, 4, Category::Control, "Volume", 0, "unbounded: curve change 2");
+  // The note's own envelope attack level sits between the note and the wrap, and the rest of the curve
+  // follows it one master tick apart (the note here is 192 frames long, so the curve inside it is
+  // sampled at ticks 0, 2 and 4).
+  checkEvent(landed, 0, 3, Category::Control, "Volume", 2, "unbounded: curve change 1");
+  checkEvent(landed, 0, 4, Category::Control, "Volume", 4, "unbounded: curve change 2");
   checkEvent(landed, 0, 5, Category::Note, "Note", 0, "unbounded: note");
   checkEvent(landed, 0, 6, Category::Jump, "LoopForever", 384, "unbounded: the wrap is a jump");
   checkEq(static_cast<long long>(landed.sequence.tracks[0].events.size()), 7,
@@ -261,8 +263,8 @@ void buggedOctaveTests() {
 
   checkEvent(landed, 0, 0, Category::Control, "OctaveBugged", 0, "bugged octave is named");
   checkEvent(landed, 0, 1, Category::Control, "Volume", 0, "and its envelope attack level");
-  checkEvent(landed, 0, 2, Category::Control, "Volume", 0, "and its curve changes");
-  checkEvent(landed, 0, 3, Category::Control, "Volume", 0, "and its second curve change");
+  checkEvent(landed, 0, 2, Category::Control, "Volume", 2, "and its curve changes");
+  checkEvent(landed, 0, 3, Category::Control, "Volume", 4, "and its second curve change");
   checkEvent(landed, 0, 4, Category::Note, "Note", 0, "and its note still lands");
   if (const Event* event = at(landed, 0, 0)) {
     checkEq(event->operand, 4, "$DC is octave index 4, past the table");
