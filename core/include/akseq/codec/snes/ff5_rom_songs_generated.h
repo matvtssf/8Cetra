@@ -19,6 +19,10 @@
 // counts exactly by scratch/ff5/rom_vs_snapshot.cpp, which links the shipped library.
 #pragma once
 
+// AUDIT CORE-11: data only. Included by ff5_rom_songs_data.cpp; public types live in
+// akseq/codec/snes/akao_snes_v3_rom.h and the public names are spans over these arrays.
+#include "akseq/codec/snes/akao_snes_v3_rom.h"
+
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -26,30 +30,11 @@
 
 namespace akseq::codec::snes {
 
-struct Ff5RomSong {
-  int id = 0;
-  std::string_view title;
-  std::uint32_t aramBase = 0;   // where this song's data sits in ARAM
-  std::uint32_t dataOffset = 0; // into kFf5SongData
-  std::uint32_t dataLength = 0;
-  std::array<std::uint16_t, 8> trackPointers{};  // written to dp $0C by the game
-  std::uint8_t directoryIndex = 0;               // into kFf5SampleDirectories
-  std::uint32_t zeroPageOffset = 0;              // into kFf5ZeroPages
-  std::uint32_t lowPatchIndex = 0;               // into kFf5LowPatches
-  // THE SONG'S OWN ECHO STATE, captured from the DSP register file of the snapshot it came from.
-  // `buildFf5SpcFromRom` writes these into the synthesised image so a ROM import carries the echo
-  // the cartridge had: EON is the per-voice routing mask, EVOL the wet amount (0..127) and EDL the
-  // delay-line length in 16 ms units. Without them every ROM song imported at one corpus default.
-  std::uint8_t echoOn = 0;      // EON, DSP $4D
-  std::uint8_t echoVolume = 0;  // EVOL, the louder of DSP $2C/$3C
-  std::uint8_t echoDelay = 0;   // EDL, DSP $7D, in 16 ms units
-};
-
 // The zero page is PER-SONG runtime state rather than shared code: it holds the driver's working
 // variables -- tempo, volume, transpose, and the base the FA/F9 jumps resolve against -- which the
 // game sets when it starts a song. Sharing one snapshot's zero page across every song decodes some
 // correctly and others not, which is the pattern that was measured.
-inline constexpr std::array<std::array<std::uint8_t, 256>, 67> kFf5ZeroPages{{
+inline constexpr std::array<std::array<std::uint8_t, 256>, 67> kFf5ZeroPagesData{{
     {{
         0x00, 0x00, 0x00, 0x02, 0x04, 0x0E, 0x16, 0x36, 0xF1, 0x03, 0xFC, 0x0B, 0x29, 0x1C, 0xC7, 0x1C,
         0x4E, 0x1D, 0x41, 0x1E, 0xC5, 0x1E, 0xA8, 0x1F, 0xD9, 0x1F, 0x91, 0x20, 0x00, 0x00, 0x00, 0x00,
@@ -1258,13 +1243,11 @@ inline constexpr std::array<std::array<std::uint8_t, 256>, 67> kFf5ZeroPages{{
     }},
 }};
 
-inline constexpr std::uint32_t kFf5DriverAramHigh = 0x1B00u;
-
 // The BASE low region, shared by every song, and a per-song SPARSE PATCH over it. `const`, not
 // `constexpr`: 6912 initialisers in a constexpr array is more than the compiler wants to chew on.
 // The patch exists because the region is the driver's CODE plus its working state, and the state
 // differs per song -- by a few hundred bytes out of 6912, so patches cost a fraction of 67 copies.
-inline const std::array<std::uint8_t, 6912> kFf5DriverImage{{
+inline const std::array<std::uint8_t, 6912> kFf5DriverImageData{{
     0x00, 0x00, 0x00, 0x02, 0x04, 0x0E, 0x16, 0x36, 0xF1, 0x03, 0xFC, 0x0B, 0x29, 0x1C, 0xC7, 0x1C,
     0x4E, 0x1D, 0x41, 0x1E, 0xC5, 0x1E, 0xA8, 0x1F, 0xD9, 0x1F, 0x91, 0x20, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x92, 0x20, 0x00, 0x00,
@@ -1699,13 +1682,8 @@ inline const std::array<std::uint8_t, 6912> kFf5DriverImage{{
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 }};
 
-struct Ff5LowPatch {
-  std::uint16_t offset = 0;
-  std::uint8_t value = 0;
-};
-
 // Per song, the bytes of $0000-$1AFF that differ from kFf5DriverImage.
-inline const std::array<std::vector<Ff5LowPatch>, 67> kFf5LowPatches{{
+inline const std::array<std::vector<Ff5LowPatch>, 67> kFf5LowPatchesData{{
     {},
     {
         {0x0003, 0x04}, {0x0004, 0xC3}, {0x0006, 0x4A}, {0x0007, 0x2A}, {0x0008, 0xFA}, {0x0009, 0x08}, {0x000A, 0xFA}, {0x000B, 0x08},
@@ -3318,7 +3296,7 @@ inline const std::array<std::vector<Ff5LowPatch>, 67> kFf5LowPatches{{
     },
 }};
 
-inline constexpr std::array<std::uint8_t, 77022> kFf5SongData{{
+inline constexpr std::array<std::uint8_t, 77022> kFf5SongDataRaw{{
     // 101 Ahead on our Way
     0xFE, 0xE5, 0xFE, 0xE5, 0xA1, 0xE6, 0x2A, 0xE7, 0x1D, 0xE8, 0xA5, 0xE8, 0x8B, 0xE9, 0xB9, 0xE9,
     0x6F, 0xEA, 0x7A, 0xEB, 0xF3, 0x82, 0xF7, 0x64, 0x00, 0xF5, 0x32, 0xF8, 0xB4, 0xD2, 0xFA, 0xD4,
@@ -8230,7 +8208,7 @@ inline constexpr std::array<std::uint8_t, 77022> kFf5SongData{{
     0x8F, 0xE5, 0x44, 0x71, 0xE6, 0x71, 0x62,
 }};
 
-inline constexpr std::array<std::array<std::uint8_t, 256>, 66> kFf5SampleDirectories{{
+inline constexpr std::array<std::array<std::uint8_t, 256>, 66> kFf5SampleDirectoriesData{{
     {{
         0x00, 0x48, 0x00, 0x48, 0x24, 0x48, 0x24, 0x48, 0x48, 0x48, 0x48, 0x48, 0x6C, 0x48, 0x87, 0x48,
         0xAB, 0x48, 0xC6, 0x48, 0xD8, 0x48, 0xD8, 0x48, 0xEA, 0x48, 0xEA, 0x48, 0xFC, 0x48, 0xFC, 0x48,
@@ -9421,7 +9399,7 @@ inline constexpr std::array<std::array<std::uint8_t, 256>, 66> kFf5SampleDirecto
     }},
 }};
 
-inline constexpr std::array<Ff5RomSong, 67> kFf5RomSongs{{
+inline constexpr std::array<Ff5RomSong, 67> kFf5RomSongsData{{
     {101, "Ahead on our Way", 0x1C00u, 0u, 1488u, {0x1C14u, 0x1CB7u, 0x1D40u, 0x1E33u, 0x1EBBu, 0x1FA1u, 0x1FCFu, 0x2085u}, 0, 0, 0, 15, 25, 5},
     {102, "A Presentiment", 0x1C00u, 1488u, 2273u, {0x1C14u, 0x1D14u, 0x1E02u, 0x1F3Eu, 0x206Bu, 0x216Au, 0x2244u, 0x239Au}, 1, 1, 1, 66, 60, 5},
     {103, "Four Valiant Hearts", 0x1C00u, 3761u, 1584u, {0x1C14u, 0x1C85u, 0x1D7Eu, 0x1E69u, 0x1F54u, 0x1FADu, 0x205Au, 0x20FBu}, 2, 2, 2, 31, 25, 5},

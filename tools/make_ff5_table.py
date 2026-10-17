@@ -358,7 +358,39 @@ w("")
 w("}  // namespace akseq::codec::snes")
 w("")
 
-io.open(OUT, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
+# AUDIT CORE-11 — THE GENERATED HEADER IS DATA-ONLY AND IS INCLUDED BY EXACTLY ONE .cpp.
+#
+# It used to be included by the public `akao_snes_v3_rom.h`, so every TU that named an FF5 ROM type parsed
+# ~960 KB of arrays. The public header now declares `Ff5RomSong` / `Ff5LowPatch` and the historical names as
+# spans; `core/src/codec/snes/ff5_rom_songs_data.cpp` includes this file and defines the spans. This
+# post-pass keeps the generator's output in that shape:
+#   * the record structs and the ARAM-high constant move to the public header;
+#   * array names get a `Data` suffix so the public spans can carry the old names;
+#   * the file includes the public header for its types.
+# Do not remove this: without it, regenerating silently reverts the split and the data .cpp stops compiling.
+import re as _re
+_text = '\n'.join(lines) + '\n'
+for _name in ('Ff5RomSong', 'Ff5LowPatch'):
+    _m = _re.search(r'struct ' + _name + r' \{.*?\n\};\n\n', _text, _re.S)
+    if _m:
+        _text = _text[:_m.start()] + _text[_m.end():]
+_text = _re.sub(r'inline constexpr std::uint32_t kFf5DriverAramHigh = 0x1B00u;\n\n', '', _text)
+for _old, _new in (
+        ('kFf5ZeroPages{{', 'kFf5ZeroPagesData{{'),
+        ('kFf5DriverImage{{', 'kFf5DriverImageData{{'),
+        ('kFf5LowPatches{{', 'kFf5LowPatchesData{{'),
+        ('kFf5SongData{{', 'kFf5SongDataRaw{{'),
+        ('kFf5SampleDirectories{{', 'kFf5SampleDirectoriesData{{'),
+        ('kFf5RomSongs{{', 'kFf5RomSongsData{{')):
+    _text = _text.replace(_old, _new)
+_text = _text.replace(
+    '#pragma once\n',
+    '#pragma once\n\n'
+    '// AUDIT CORE-11: data only. Included by ff5_rom_songs_data.cpp; public types live in\n'
+    '// akseq/codec/snes/akao_snes_v3_rom.h and the public names are spans over these arrays.\n'
+    '#include "akseq/codec/snes/akao_snes_v3_rom.h"\n', 1)
+
+io.open(OUT, 'w', encoding='utf-8', newline='\n').write(_text)
 print("wrote %s" % OUT)
 print("table bytes: driver %d + songs %d + dirs %d = %d"
       % (len(base_low), total, 256 * len(uniq_dirs),

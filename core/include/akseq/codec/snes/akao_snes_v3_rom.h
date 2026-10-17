@@ -50,17 +50,57 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
-#include "akseq/codec/snes/ff5_rom_songs_generated.h"
 #include "akseq/codec/snes/ff5_rom_verified_generated.h"
 
 namespace akseq::codec::snes {
+
+// AUDIT CORE-11: the generated table used to be included HERE, so every translation unit that named an FF5
+// ROM type parsed ~960 KB of byte arrays. The record types and the small public constants live here; the
+// arrays live in ff5_rom_songs_data.cpp, are included by exactly one .cpp, and are exposed below through
+// spans under their historical names (so callers keep `kFf5RomSongs[i]` / `.size()` / `.empty()`).
+struct Ff5RomSong {
+  int id = 0;
+  std::string_view title;
+  std::uint32_t aramBase = 0;    // where this song's data sits in ARAM
+  std::uint32_t dataOffset = 0;  // into kFf5SongData
+  std::uint32_t dataLength = 0;
+  std::array<std::uint16_t, 8> trackPointers{};  // written to dp $0C by the game
+  std::uint8_t directoryIndex = 0;               // into kFf5SampleDirectories
+  std::uint32_t zeroPageOffset = 0;              // into kFf5ZeroPages
+  std::uint32_t lowPatchIndex = 0;               // into kFf5LowPatches
+  // THE SONG'S OWN ECHO STATE, captured from the DSP register file of the snapshot it came from.
+  std::uint8_t echoOn = 0;      // EON, DSP $4D
+  std::uint8_t echoVolume = 0;  // EVOL, the louder of DSP $2C/$3C
+  std::uint8_t echoDelay = 0;   // EDL, DSP $7D, in 16 ms units
+};
+
+struct Ff5LowPatch {
+  std::uint16_t offset = 0;
+  std::uint8_t value = 0;
+};
+
+// ARAM address of the 42-entry sample directory (docs/44 section 4) and the shared driver image's high
+// boundary, both metadata rather than table data.
+inline constexpr std::uint16_t kFf5SampleDirectory = 0x1B00;
+inline constexpr std::uint32_t kFf5DriverAramHigh = 0x1B00u;
+
+// The table, exposed as spans/views. Definitions (and the generated arrays behind them) are in
+// ff5_rom_songs_data.cpp; nothing here is constexpr data, so a TU that only needs a type compiles quickly.
+extern const std::span<const Ff5RomSong> kFf5RomSongs;
+extern const std::span<const std::uint8_t> kFf5DriverImage;
+extern const std::span<const std::array<std::uint8_t, 256>> kFf5ZeroPages;
+extern const std::span<const std::vector<Ff5LowPatch>> kFf5LowPatches;
+extern const std::span<const std::uint8_t> kFf5SongData;
+extern const std::span<const std::array<std::uint8_t, 256>> kFf5SampleDirectories;
 
 // The ROM this table is valid for, named for the record. It is NOT the probe's test: `probeFf5Rom`
 // identifies the image by the DRIVER IMAGE's own bytes at `kFf5RomDriverBase` (ARAM $0200-$18FF, compared
@@ -79,7 +119,7 @@ inline constexpr std::uint32_t kFf5RomDriverBase = 0x4044Fu;
 // self-describing without redefining it.
 
 // ARAM address of the 42-entry sample directory (docs/44 section 4).
-inline constexpr std::uint16_t kFf5SampleDirectory = 0x1B00;
+// (Declared above with the record types; kept only once, audit CORE-11.)
 
 struct Ff5RomProbe {
   bool isFf5Rom = false;
