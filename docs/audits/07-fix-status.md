@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **20 / 20** | — |
 | `03-ui-app-bugs.md` | **27 / 27** | — |
-| `04-tests-tools-build-bugs.md` | **29 / 55** | H-04 remainder (root files kept locally) and the remaining LOW/hygiene findings |
+| `04-tests-tools-build-bugs.md` | **35 / 55** | B-05/B-07/B-08/B-09/B-11..B-13 (build/generated-header/install hygiene), S-08/S-09/S-12/S-14, T-13 and a few LOW items |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -90,6 +90,12 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | H-02 | AGENTS.md section 6a states the search rule (scratch ~3 GB, dist ~2 GB, build*/), and a root `.ignore` lists them plus `legacy/` and `*.obj` | `f73b0c9` |
 | H-05 | re-checked: `tests/nes_notes.cpp` and `tests/nes_volume_audit.cpp` are both tracked now, so a clean clone configures (closed by the tree's own commits) | tree |
 | S-02 | the scratch patch/probe scripts that rewrite sources are recorded as non-product tools in AGENTS.md 6b ("never add them to tools/, never run them in a build") | `0d87107` |
+| S-04 | `smoke_app.ps1` now backs up and restores the user's settings in a `finally` instead of deleting them; verified absent→absent and byte-identical for existing files | `e3a3a82` |
+| S-10 | `repro_death.ps1` / `repro_songchurn.ps1` stop only the PID they started, not every `akseq-qt` | `e3a3a82` |
+| S-11 | `akseq_mcp_probe.ps1` resolves `$QTDIR`, then both kit spellings, instead of naming a nonexistent kit | `e3a3a82` |
+| S-13 | `devshell.ps1` and `make-fixture-manifest.ps1` now set `$ErrorActionPreference='Stop'` | `e3a3a82` |
+| B-06 | `ui/` compiles with `/WX`: the zero-warning bar is now a build rule, and the tree passes it | `e3a3a82` |
+| B-10 | removed the duplicate `target_link_libraries(edit_undo)` link line | `e3a3a82` |
 | T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
@@ -144,9 +150,12 @@ AGENTS.md 6a instead. The cleanup programme is now complete except for local-onl
 
 - H-04 remainder: local-only root files (`akseq-settings.txt`, `test.mid`, `theme.qss`) stay on disk by design,
   and one locked `FF6_flute_CARTRIDGE_looped.wav` awaits its holder.
-- The rest of report 04's MEDIUM/LOW list is open by design: B-05…B-13 (build/install/generated-header
-  hygiene), S-04/S-08…S-14 (script safety and hardcoded paths), T-13 and the remaining LOW test findings.
-  None of them is a CRITICAL/HIGH defect; they are the next tier after the audit's priority bar.
+- The rest of report 04's MEDIUM/LOW list is open by design: B-05/B-07/B-08/B-09/B-11…B-13 (build,
+  install, generated-header hygiene), S-08/S-09/S-12/S-14 (hardcoded paths, network installer, recursive
+  deletes, probe kills), T-13 and a few LOW test findings. None is a CRITICAL/HIGH defect.
+- Observed while validating S-04, NOT caused by it: `smoke_app.ps1`'s window lookup returns client 0x0
+  ("the window never laid out") against the current Qt shell. The script's settings backup/restore was
+  verified independently; the window-lookup failure predates this batch and needs its own fix.
 
 The final relink/verification pass is done, and the package in `dist/8Cetra` is the committed UI-04 build
 (`8Cetra-f48db1c-win64.zip`, SHA256 `35E35B68…EDD6`).
