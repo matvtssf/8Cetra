@@ -56,6 +56,7 @@
 #include <QFileSystemWatcher>
 #include <QGuiApplication>
 #include <QProcess>
+#include <QEventLoop>
 #include <QTextStream>
 #include <QScreen>
 #include <QFileInfo>
@@ -205,6 +206,26 @@ std::filesystem::path defaultSongFolder() {
   std::error_code ec;
   if (std::filesystem::is_directory(here, ec)) return here;
   return {};
+}
+
+// UI-02: wait for a child process WITHOUT blocking Qt's event loop. The old waitForFinished() calls
+// blocked the GUI thread for 180 s / 300 s while the MCP job deadline was 60 s, so the window stopped
+// repainting and the client had already been told the call failed. Pumping the loop keeps the window alive
+// and lets the dispatcher service other events (it refuses re-entrant job execution separately); the wait
+// is still bounded, and a timeout kills the child.
+bool waitForProcessPumping(QProcess& process, int timeoutMs) {
+  QEventLoop loop;
+  QTimer timer;
+  timer.setSingleShot(true);
+  QObject::connect(&process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &loop,
+                   &QEventLoop::quit);
+  QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+  timer.start(timeoutMs);
+  loop.exec();
+  if (process.state() == QProcess::NotRunning) return true;
+  process.kill();
+  process.waitForFinished(2000);
+  return false;
 }
 
 }  // namespace
@@ -13710,9 +13731,12 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
                                      QString::fromStdString(jsonl.string()));
     QProcess process;
     process.start(command);
-    if (!process.waitForFinished(180000)) {
-      process.kill();
-      *error = "the oracle trace did not finish within 180 s";
+    if (!process.waitForStarted(10000)) {
+      *error = "the oracle trace process could not start";
+      return false;
+    }
+    if (!waitForProcessPumping(process, 175000)) {
+      *error = "the oracle trace did not finish within 175 s";
       return false;
     }
     const QString stdoutText = QString::fromUtf8(process.readAllStandardOutput());
@@ -13775,9 +13799,12 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     process.start(QString::fromStdString(ctest.string()),
                   {QStringLiteral("-R"), QString::fromStdString("^" + name + "$"),
                    QStringLiteral("--output-on-failure")});
-    if (!process.waitForFinished(300000)) {
-      process.kill();
-      *error = "the gate did not finish within 300 s";
+    if (!process.waitForStarted(10000)) {
+      *error = "the gate process could not start";
+      return false;
+    }
+    if (!waitForProcessPumping(process, 295000)) {
+      *error = "the gate did not finish within 295 s";
       return false;
     }
     const QString text = QString::fromUtf8(process.readAllStandardOutput());

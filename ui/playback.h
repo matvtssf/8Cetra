@@ -299,6 +299,10 @@ class Playback {
  private:
   void startAudio();
   void stopAudio();
+  // True when a real device callback is running. The UI-side request methods must NOT call
+  // Player::render when it is: the callback is already inside render on the device thread and Player is
+  // not thread-safe (UI-03). With no device (headless checks) the request is drained here instead.
+  [[nodiscard]] bool deviceRunning() const;
   // Mix the audition slot into an already-rendered buffer. Called on the device thread from EVERY branch of
   // `renderForDevice`, so a click is heard whether the transport is playing, ringing out after a pause, or
   // stopped. Non-blocking: see the try-lock note on `playAudition`.

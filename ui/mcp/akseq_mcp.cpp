@@ -847,6 +847,24 @@ class JobEvent : public QEvent {
   std::shared_ptr<Job> job_;
 };
 
+// THE PENDING-JOB QUEUE, declared before the Dispatcher so `customEvent` can retire its own entry
+// (UI-01: it used to be popped only by stop(), so the 65th call of a session was refused for ever and
+// the error blamed the application for not draining a queue the application never drained).
+std::mutex g_queueMutex;
+std::deque<std::shared_ptr<Job>> g_queue;
+
+// Remove one job from the pending queue, if it is still there. Under the queue mutex; called on the GUI
+// thread from the dispatcher and on the transport thread from submitAndWait.
+void retireQueuedJob(const std::shared_ptr<Job>& job) {
+  std::lock_guard<std::mutex> lock(g_queueMutex);
+  for (auto it = g_queue.begin(); it != g_queue.end(); ++it) {
+    if (*it == job) {
+      g_queue.erase(it);
+      return;
+    }
+  }
+}
+
 // LIVES ON THE GUI THREAD. Its only job is to drain the queue on the thread that owns the engine and the
 // widgets, which is the whole threading contract (akseq_mcp.h rules 1-2).
 class Dispatcher : public QObject {
@@ -863,22 +881,33 @@ class Dispatcher : public QObject {
     }
     auto* jobEvent = static_cast<JobEvent*>(event);
     const std::shared_ptr<Job>& job = jobEvent->job();
+    // NO REENTRANT DISPATCH. The oracle/gate tools spin a nested Qt event loop while their QProcess runs
+    // (they must not freeze the window), which means a job posted during that wait could re-enter here.
+    // Re-post it instead and let the outer dispatch finish first.
+    static thread_local bool t_inDispatch = false;
+    if (t_inDispatch) {
+      QCoreApplication::postEvent(this, new JobEvent(job));
+      return;
+    }
+    t_inDispatch = true;
     // RUN, THEN PUBLISH, THEN WAKE. In that order and under the job's mutex, so the waiter cannot observe
     // `done` before the result it is about to read.
     runner_(*job);
+    t_inDispatch = false;
     {
       std::lock_guard<std::mutex> lock(job->m);
       job->done = true;
     }
     job->cv.notify_all();
+    // AND RETIRE IT. The job is no longer pending once it has run; leaving it in the queue was the leak
+    // that made the 65th tool call fail for the rest of the session.
+    retireQueuedJob(job);
   }
 
  private:
   Runner runner_;
 };
 
-std::mutex g_queueMutex;
-std::deque<std::shared_ptr<Job>> g_queue;
 Dispatcher* g_dispatcher = nullptr;
 
 // THE SEAM, SET ONCE BY `start` ON THE GUI THREAD AND READ BY `runJob` ON THE SAME THREAD. It lives here
@@ -906,6 +935,7 @@ bool submitAndWait(const std::shared_ptr<Job>& job) {
   if (dispatcher == nullptr) {
     job->ok = false;
     job->error = "the MCP dispatcher is not running";
+    retireQueuedJob(job);  // never queued for real: the queue is a pending list, not a leak
     return false;
   }
   QCoreApplication::postEvent(dispatcher, new JobEvent(job));
@@ -1679,7 +1709,14 @@ std::string handleRpcDocument(const std::string& body) {
   // bounded gate run are all seconds-long by nature, and a 5 s deadline would refuse work that is progressing
   // — MEASURED as `akseq_ui_click` timing out, because one slow window render in the same run held the GUI
   // thread past the deadline for every other queued job.
-  if (!def->gui || isP2Tool(job->tool) || std::string(def->name).rfind("akseq_decode", 0) == 0 ||
+  // The two process-running tools are slower than the analysis deadline by nature and now wait with a
+  // pumped event loop instead of blocking the GUI thread; their job deadlines are raised to match the wait
+  // (UI-02). Everything else slow keeps the 60 s analysis deadline.
+  if (job->tool == "akseq_run_gate") {
+    job->timeoutMs = 310000;
+  } else if (job->tool == "akseq_oracle_trace") {
+    job->timeoutMs = 190000;
+  } else if (!def->gui || isP2Tool(job->tool) || std::string(def->name).rfind("akseq_decode", 0) == 0 ||
       std::string(def->name).rfind("akseq_coverage", 0) == 0 ||
       std::string(def->name).rfind("akseq_roundtrip", 0) == 0 ||
       std::string(def->name).rfind("akseq_bank", 0) == 0 ||
@@ -1735,7 +1772,7 @@ void httpSend(SOCKET s, int code, const char* status, const std::string& body,
   char header[512];
   const int n = std::snprintf(header, sizeof(header),
                               "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
-                              "Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                              "Connection: close\r\n\r\n",
                               code, status, contentType, static_cast<int>(body.size()));
   send(s, header, n, 0);
   std::size_t sent = 0;
@@ -1773,6 +1810,11 @@ bool httpReadRequest(SOCKET s, std::string& method, std::string& target, std::st
   std::string lower;
   lower.reserve(head.size());
   for (char c : head) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  // AUDIT 06 L-07: refuse a browser-originated request outright. The seam is a local debug endpoint, not
+  // a web API; the wildcard CORS header that used to be sent let a malicious page POST a simple
+  // `text/plain` request (no preflight) and read the answer, i.e. drive akseq_load_song/play/etc. on the
+  // user's machine. No local tool sends Origin, so rejecting it costs nothing legitimate.
+  if (lower.find("\norigin:") != std::string::npos) return false;
   std::size_t contentLength = 0;
   if (const std::size_t cl = lower.find("content-length:"); cl != std::string::npos) {
     contentLength = static_cast<std::size_t>(std::atoll(head.c_str() + cl + 15));

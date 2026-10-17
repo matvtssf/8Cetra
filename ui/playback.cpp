@@ -788,6 +788,11 @@ void Playback::stopAudio() {
   if (output_ != nullptr) output_->stop();
 }
 
+// UI-03: the render thread is the ONLY owner of Player::render while a device callback exists. The UI
+// request methods (stop/stopAt/holdAtTick) may only drain a request when no callback is running, i.e. in
+// the headless/check paths; otherwise they leave the request for renderForDevice.
+bool Playback::deviceRunning() const { return output_ != nullptr && output_->isRunning(); }
+
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
                     double playbackSeconds, double fadeSeconds, std::string* error,
                     std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
@@ -967,7 +972,9 @@ void Playback::stop() {
   // Already stopped: nothing is ringing, so the rewind can be applied immediately and idempotently.
   if (player_ != nullptr) {
     player_->rewind();
-    player_->render(nullptr, 0);
+    // UI-03: with a device running, the callback drains the rewind request; calling render here would be a
+    // second thread inside Player::render.
+    if (!deviceRunning()) player_->render(nullptr, 0);
   }
 }
 
@@ -1003,7 +1010,8 @@ void Playback::stopAt(std::int32_t tick) {
   if (tailActive_.load(std::memory_order_relaxed)) tailHeldTick_ = tick;
   if (player_ != nullptr) {
     player_->seekToTick(tick);
-    player_->render(nullptr, 0);  // no audio, no time moved: it only lets the seek take effect
+    // UI-03: the device callback applies the request; only a headless/no-device run drains it here.
+    if (!deviceRunning()) player_->render(nullptr, 0);
   }
 }
 
@@ -1022,7 +1030,8 @@ void Playback::holdAtTick(std::int32_t tick) {
   if (player_ != nullptr) {
     player_->seekToTick(tick);
     // One zero-frame render applies the request, in the stop path's own idiom: no audio, no time moved.
-    player_->render(nullptr, 0);
+    // UI-03: not while a device callback owns the Player.
+    if (!deviceRunning()) player_->render(nullptr, 0);
   }
 }
 
