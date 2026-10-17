@@ -1552,6 +1552,153 @@ double ff4DecayToSilenceMs(unsigned sampleRate, unsigned decayRate) noexcept {
   return 1000.0 * static_cast<double>(samples) / static_cast<double>(rate) * toSixtyDb;
 }
 
+// ================================================================================================
+// THE EXACT LOOP SOLVE'S BOUNDS AND DIVISOR GRID, SHARED BY THE FF4 AND FF5 BUILDERS (FF6 keeps its
+// own copies: its builder is the reference schema and is not to be modified)
+// THESE MIRROR FF6'S BAND ON PURPOSE AND ARE DELIBERATELY DUPLICATED RATHER THAN SHARED. FF6's builder is the
+// reference implementation for this schema and is NOT to be modified, so the numbers are repeated here with
+// the derivation pointed at rather than factored out of FF6's code. The values and the reasoning are FF6's:
+// `planExactLoop` reaches the PSX grid by one of two routes, route A keeping the source rate (32000, no
+// resampling, no pitch error) when the grid already allows it, and route B picking `R = 896000 /
+// gcd(start, total)`. A BRR loop start and length are both multiples of 16, so `g` is a multiple of 16 and the
+// reachable rates are 56000 (`g = 16`) and 28000 (`g = 32`) -- nothing else lands in a useful band. The band
+// lets the solver prefer the CHEAP route rather than the loud one; excluding 56000 leaves rows unsolvable and
+// excluding 28000 forces every rate-shifted row to 1.75x the source.
+//
+// THE COPY BOUND IS A BOUND ON THE EXTENSION, NOT A FEATURE: the solver stops here and reports `solved =
+// false` rather than growing a sample without limit.
+constexpr double kFf5LoopRateMin = 24000.0;
+constexpr double kFf5LoopRateMax = 60000.0;
+constexpr std::size_t kFf5LoopMaxCopies = 40;
+
+// ================================================================================================
+// FF5'S EXACT LOOP PLAN -- FF6'S SCHEMA WITH A WIDER CANDIDATE SEARCH
+// ================================================================================================
+//
+// FF6's solver takes `g = gcd(length, start)` and reaches the grid at `R = 896000 / g`. That is exact, and for
+// FF6's library it lands in a usable band because its gcds are 16 or 32. MEASURED over FF5's 25 looped rows,
+// the same rule fails ELEVEN of them: their gcds are 48, 64, 144 or 288, which put `R` at 18666, 14000, 6222
+// or even 3111 Hz -- below any usable band. FF6 REFUSES the whole bank in that case; FF5 cannot, because that
+// would refuse The Battle and six other songs.
+//
+// THE GCD IS NOT THE ONLY LEGAL ALIGNMENT -- EVERY DIVISOR OF IT IS TOO. The grid needs `d | start` and
+// `d | length` for `R = 896000 / d`, and every divisor of the gcd satisfies both. With the divisor search all
+// 25 looped FF5 rows solve exactly, at rates between 28000 and 56000 Hz (the table is in docs/57 section 15;
+// `scratch/lead/ff5_rates2.py` recomputes it from the library header). `d = 28` is FF6's route A -- 32000 Hz,
+// no resampling at all -- and falls out of the same search rather than being special-cased.
+//
+// THIS IS FF5'S OWN CODE. FF6's `planExactLoop` and its builder are NOT modified: the shared struct and the
+// shared encoder are used exactly as FF6 uses them, and only the candidate search differs.
+[[nodiscard]] ExactLoopPlan ff5PlanExactLoop(std::size_t totalSource, std::size_t loopStartSource,
+                                             std::size_t maxCopies) noexcept {
+  ExactLoopPlan best;
+  double bestDistance = 0.0;
+  bool haveBest = false;
+  const std::size_t body = totalSource > loopStartSource ? totalSource - loopStartSource : 0;
+  for (std::size_t copies = 0; copies <= maxCopies; ++copies) {
+    const std::size_t total = totalSource + copies * body;
+    const std::size_t common = std::gcd(total, loopStartSource);
+    for (std::size_t divisor = 1; divisor <= common; ++divisor) {
+      if (common % divisor != 0) continue;
+      const double rate = static_cast<double>(kRateNumerator) / static_cast<double>(divisor);
+      if (rate < kFf5LoopRateMin || rate > kFf5LoopRateMax) continue;
+      // PREFER THE RATE CLOSEST TO THE CARTRIDGE'S OWN 32000 Hz. It is the least rate conversion -- 32000
+      // itself is route A, where no resampling happens at all -- so both the quality and the offset the
+      // articulation has to carry are smallest. Ties go to the fewest appended copies.
+      const double distance = std::abs(std::log2(rate / kSnesRate));
+      const bool better = !haveBest || distance < bestDistance - 1e-12 ||
+                          (std::abs(distance - bestDistance) <= 1e-12 && copies < best.copies);
+      if (!better) continue;
+      haveBest = true;
+      bestDistance = distance;
+      best.solved = true;
+      best.sourceRate = std::abs(rate - kSnesRate) < 1e-6;
+      best.copies = copies;
+      best.startSource = loopStartSource;
+      best.rate = rate;
+      // `divisor | start` and `divisor | total`, so both land exactly on the 28-sample grid with no rounding.
+      best.outputSamples = total * kPsxSamplesPerBlock / divisor;
+      best.startOutput = loopStartSource * kPsxSamplesPerBlock / divisor;
+      best.phaseErrorSamples = 0.0;
+    }
+  }
+  return best;
+}
+
+// ================================================================================================
+// THE DIVISOR GRID, FOR ANY LOOP GEOMETRY (FF5's planner above and FF4's below both use it)
+// ================================================================================================
+//
+// A loop lands EXACTLY on the PSX grid when `d | start` and `d | total` for `rate = 896000 / d`: both ends
+// are then whole numbers of 28-sample blocks with no rounding at all. The candidates are therefore the
+// divisors of `gcd(start, total)`, and the choice among them is the rate closest to the cartridge's own
+// 32000 Hz -- the least rate conversion, so the best quality and the smallest offset for the articulation to
+// carry. (`d = 28` is 32000 Hz exactly, which is FF6's route A: it falls out of this rather than being
+// special-cased.) FF6's own `planExactLoop` tries only `d = gcd`, which is enough for FF6's library and is
+// why FF6's code is left alone.
+struct DivisorGridRate {
+  bool ok = false;
+  std::size_t divisor = 0;
+  double rate = 0.0;
+};
+
+[[nodiscard]] DivisorGridRate chooseDivisorGridRate(std::size_t startSource, std::size_t totalSource) noexcept {
+  DivisorGridRate best;
+  if (startSource == 0 || totalSource <= startSource) return best;
+  const std::size_t common = std::gcd(startSource, totalSource);
+  double bestDistance = 0.0;
+  for (std::size_t divisor = 1; divisor <= common; ++divisor) {
+    if (common % divisor != 0) continue;
+    const double rate = static_cast<double>(kRateNumerator) / static_cast<double>(divisor);
+    if (rate < kFf5LoopRateMin || rate > kFf5LoopRateMax) continue;
+    const double distance = std::abs(std::log2(rate / kSnesRate));
+    if (best.ok && distance >= bestDistance - 1e-12) continue;
+    best.ok = true;
+    best.divisor = divisor;
+    best.rate = rate;
+    bestDistance = distance;
+  }
+  return best;
+}
+
+// ================================================================================================
+// FF4'S EXACT LOOP PLAN -- THE WARM-UP COPY IS PART OF THE GEOMETRY
+// ================================================================================================
+//
+// FF4's builder keeps a warm-up copy at the FRONT that the loop never plays, and starts the loop one copy in
+// (see the comment at its call site: the encoder carries the ADPCM predictor's two-sample history from block to
+// block, so the block at the loop start is otherwise encoded with the history the ATTACK left, while the player
+// arrives at the wrap with the loop's own history -- a click every loop). The exact solve has to respect that
+// geometry rather than the ROM's bare loop point, so for `repeats` copies of the body the encoded loop starts at
+// `attack + 1 body` and ends at `attack + (repeats + 1) bodies`.
+//
+// `repeats == 1` is the ROM's own loop, unchanged in content. The search extends it only as far as the grid
+// needs, and the rate is then chosen so that BOTH of those positions are exact.
+[[nodiscard]] ExactLoopPlan ff4PlanExactLoop(std::size_t totalSource, std::size_t loopStartSource,
+                                             std::size_t maxRepeats) noexcept {
+  ExactLoopPlan best;
+  const std::size_t body = totalSource > loopStartSource ? totalSource - loopStartSource : 0;
+  if (body == 0) return best;
+  double bestDistance = 0.0;
+  for (std::size_t repeats = 1; repeats <= maxRepeats; ++repeats) {
+    const std::size_t start = loopStartSource + body;
+    const std::size_t total = loopStartSource + body * (repeats + 1);
+    const DivisorGridRate grid = chooseDivisorGridRate(start, total);
+    if (!grid.ok) continue;
+    const double distance = std::abs(std::log2(grid.rate / kSnesRate));
+    if (best.solved && distance >= bestDistance - 1e-12) continue;
+    bestDistance = distance;
+    best.solved = true;
+    best.sourceRate = std::abs(grid.rate - kSnesRate) < 1e-6;
+    best.copies = repeats;
+    best.startSource = start;
+    best.rate = grid.rate;
+    best.outputSamples = total * kPsxSamplesPerBlock / grid.divisor;
+    best.startOutput = start * kPsxSamplesPerBlock / grid.divisor;
+    best.phaseErrorSamples = 0.0;
+  }
+  return best;
+}
 Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc) {
   Ff4Bank result;
   const std::uint8_t* const data = rom.data();
@@ -1681,7 +1828,6 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
               [](const Instrument& a, const Instrument& b) { return a.aramAt < b.aramAt; });
   }
 
-  const double ratio = static_cast<double>(chip::spu::kSpuNativeRate) / kSnesRate;
 
   constexpr std::uint32_t kSpuDest = 0x1000u;
   std::uint32_t cursor = kSpuDest;  // absolute SPU byte address of the next block
@@ -1716,11 +1862,28 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     std::vector<std::int16_t> extended;
     const std::int16_t* encodeData = source.data();
     std::size_t encodeCount = source.size();
+    // THE LOOP IS SOLVED EXACTLY, THE WAY FF5'S AND FF6'S ARE (see `ff4PlanExactLoop`): both ends on the PSX
+    // 28-sample grid, with the RATE as the dependent variable, so the loop is a whole number of source periods
+    // and needs no pitch correction. THIS REPLACES `chooseLoopRepeats`, which lengthened the loop until the
+    // block grid error was small and then PAID FOR WHAT REMAINED in cents on the articulation -- measured up to
+    // -417.5 cents (four semitones) on the flute and the guitar, and -97.5 on the bass wavetable.
+    //
+    // FF4's warm-up copy is PART OF THE GEOMETRY, not an afterthought: `ff4PlanExactLoop` solves for a loop
+    // that begins one body copy in (after the warm-up) and reports `copies` as the number of body copies the
+    // loop body needs. The rate is then exact for both ends.
+    ExactLoopPlan ff4Plan;
+    double storedRate = kSnesRate;
     if (looped && sourceLoop < source.size()) {
       const std::size_t loopSource = source.size() - sourceLoop;
-      const LoopRepeatChoice choice = chooseLoopRepeats(loopSource, sourceLoop, ratio, kFf4MaxLoopBlocks);
-      loopRepeats = choice.repeats;
-      if (loopRepeats > 1) {
+      ff4Plan = ff4PlanExactLoop(source.size(), sourceLoop, kFf5LoopMaxCopies);
+      if (ff4Plan.solved) {
+        storedRate = ff4Plan.rate;
+        loopRepeats = ff4Plan.copies;
+      }
+      // THE WARM-UP COPY IS ALWAYS BUILT WHEN THE PLAN IS SOLVED, even for `repeats == 1`, because the plan's
+      // geometry assumes it: the encoded loop starts one body copy in, and the rate is exact for THAT start.
+      // Skipping the copy would move both positions off the grid the rate was chosen for.
+      if (ff4Plan.solved) {
         // ONE EXTRA COPY AT THE FRONT, WHICH THE LOOP DOES NOT PLAY, AND THE LOOP STARTS AFTER IT.
         //
         // The encoder carries the ADPCM predictor's two-sample history from block to block - it has to, to
@@ -1739,7 +1902,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
           extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
                           source.end());
         }
-        loopStartSample = sourceLoop + loopSource;
+        loopStartSample = ff4Plan.solved ? ff4Plan.startSource : sourceLoop + loopSource;
         encodeData = extended.data();
         encodeCount = extended.size();
       }
@@ -1747,7 +1910,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
 
     std::vector<std::int16_t> resampled =
-        resamplePcm(encodeSource, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
+        resamplePcm(encodeSource, kSnesRate, storedRate,
                     looped ? static_cast<std::int64_t>(loopStartSample) : -1, looped);
     if (resampled.empty()) {
       result.error = "resampling produced no samples";
@@ -1757,21 +1920,44 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     std::size_t loopBlock = 0;
     double loopErrorCents = 0.0;
     if (looped) {
-      const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
-      const std::size_t outLoop =
-          static_cast<std::size_t>(std::llround(static_cast<double>(loopStartSample) * ratio));
-      loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
-      if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
-      const std::size_t ideal = static_cast<std::size_t>(
-          std::llround(static_cast<double>(encodeSource.size() - loopStartSample) * ratio));
-      const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
-      if (ideal > 0 && actual > 0) {
-        loopErrorCents = 1200.0 * std::log2(static_cast<double>(ideal) / static_cast<double>(actual));
+      // THE PLAN'S GUARANTEE, CHECKED RATHER THAN ASSUMED (the same acceptance criteria as FF5's and FF6's):
+      // the loop start AND the sample end must both be whole numbers of 28-sample blocks, and the resampler's
+      // own rounding must have produced exactly the length the plan promised. If any of that fails, the phase
+      // guarantee is gone and the row is refused rather than shipped with a click.
+      if (!ff4Plan.solved) {
+        result.error = std::string("sample ") + std::to_string(instrument.id) +
+                       " has no exact loop alignment within the rate band";
+        return result;
       }
+      const bool startOnGrid = ff4Plan.startOutput % kPsxSamplesPerBlock == 0;
+      const bool endOnGrid = ff4Plan.outputSamples % kPsxSamplesPerBlock == 0;
+      const bool lengthExact = resampled.size() == ff4Plan.outputSamples;
+      if (!startOnGrid || !endOnGrid || !lengthExact) {
+        result.error = std::string("sample ") + std::to_string(instrument.id) +
+                       " was solved but the encoder's view does not match the plan (startOutput " +
+                       std::to_string(ff4Plan.startOutput) + " % 28 = " +
+                       std::to_string(ff4Plan.startOutput % kPsxSamplesPerBlock) + ", outputSamples " +
+                       std::to_string(ff4Plan.outputSamples) + " % 28 = " +
+                       std::to_string(ff4Plan.outputSamples % kPsxSamplesPerBlock) + ", resampled " +
+                       std::to_string(resampled.size()) + ")";
+        return result;
+      }
+      loopBlock = ff4Plan.startOutput / chip::spu::kSamplesPerBlock;
+      // EXACT BY CONSTRUCTION, so there is no length error left to correct: the loop is a whole number of
+      // source periods at an exactly expressible length. The field stays for the row's record.
+      loopErrorCents = 0.0;
     }
 
     const AdpcmStream encoded = encodeSpuAdpcm(
         resampled, looped ? static_cast<std::int64_t>(loopBlock * chip::spu::kSamplesPerBlock) : -1);
+    // THE ENCODER MUST NOT MOVE THE POINT (FF5's and FF6's rule): `encodeSpuAdpcm` rounds down to a block,
+    // which is harmless only because the plan already put the start on one.
+    if (looped && encoded.loopBlock != loopBlock) {
+      result.error = std::string("sample ") + std::to_string(instrument.id) +
+                     " encoded its loop start at block " + std::to_string(encoded.loopBlock) +
+                     " instead of the plan's " + std::to_string(loopBlock);
+      return result;
+    }
     const std::vector<std::int16_t> roundTrip = decodeSpuAdpcm(encoded.blocks);
 
     Ff4BankRow row;
@@ -1821,7 +2007,17 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     // derivation the tests pin remains the thing they were verified against. The two are reported
     // separately (`loopPitchCorrectionCents`) because they are different facts about different tables.
     row.loopPitchCorrectionCents = -static_cast<int>(std::llround(row.loopLengthErrorCents));
-    articulation.fineTuneCents = row.fineTuneCents + row.loopPitchCorrectionCents;
+    // THE RATE FOLD, WHICH REPLACES MOST OF THAT CORRECTION. The exact solve stores a looped row at the rate
+    // its alignment chose -- 32000 (route A, no resampling) or a rate near it -- and the SPU pitch register's
+    // 0x1000 means "the recorded rate" only at 44100 Hz. A row stored at R therefore plays
+    // `12*log2(R/44100)` semitones away from where its own tuning byte puts it, so the whole semitones go into
+    // `unityKey` and the remainder into `fineTuneCents` -- FF6's and FF5's law, applied to FF4's row here.
+    // `row.loopLengthErrorCents` is now 0 by construction, so `loopPitchCorrectionCents` is 0 too and the
+    // fields stay for the row's record rather than silently disappearing.
+    const RateTuningShift articulationShift = rateTuningShift(storedRate);
+    articulation.unityKey = row.unityKey - articulationShift.semitones;
+    articulation.fineTuneCents = row.fineTuneCents + row.loopPitchCorrectionCents + articulationShift.cents;
+    articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
     row.spuLoop = articulation.spuLoop;
 
     result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(),
@@ -1979,78 +2175,6 @@ constexpr std::uint32_t kFf5BankSpuDest = 0x2000;
 }  // namespace
 
 // ================================================================================================
-// FF5'S BOUNDS FOR THE EXACT LOOP SOLVE (the solver itself is shared: loop_alignment.h)
-// ================================================================================================
-//
-// THESE MIRROR FF6'S BAND ON PURPOSE AND ARE DELIBERATELY DUPLICATED RATHER THAN SHARED. FF6's builder is the
-// reference implementation for this schema and is NOT to be modified, so the numbers are repeated here with
-// the derivation pointed at rather than factored out of FF6's code. The values and the reasoning are FF6's:
-// `planExactLoop` reaches the PSX grid by one of two routes, route A keeping the source rate (32000, no
-// resampling, no pitch error) when the grid already allows it, and route B picking `R = 896000 /
-// gcd(start, total)`. A BRR loop start and length are both multiples of 16, so `g` is a multiple of 16 and the
-// reachable rates are 56000 (`g = 16`) and 28000 (`g = 32`) -- nothing else lands in a useful band. The band
-// lets the solver prefer the CHEAP route rather than the loud one; excluding 56000 leaves rows unsolvable and
-// excluding 28000 forces every rate-shifted row to 1.75x the source.
-//
-// THE COPY BOUND IS A BOUND ON THE EXTENSION, NOT A FEATURE: the solver stops here and reports `solved =
-// false` rather than growing a sample without limit.
-constexpr double kFf5LoopRateMin = 24000.0;
-constexpr double kFf5LoopRateMax = 60000.0;
-constexpr std::size_t kFf5LoopMaxCopies = 40;
-
-// ================================================================================================
-// FF5'S EXACT LOOP PLAN -- FF6'S SCHEMA WITH A WIDER CANDIDATE SEARCH
-// ================================================================================================
-//
-// FF6's solver takes `g = gcd(length, start)` and reaches the grid at `R = 896000 / g`. That is exact, and for
-// FF6's library it lands in a usable band because its gcds are 16 or 32. MEASURED over FF5's 25 looped rows,
-// the same rule fails ELEVEN of them: their gcds are 48, 64, 144 or 288, which put `R` at 18666, 14000, 6222
-// or even 3111 Hz -- below any usable band. FF6 REFUSES the whole bank in that case; FF5 cannot, because that
-// would refuse The Battle and six other songs.
-//
-// THE GCD IS NOT THE ONLY LEGAL ALIGNMENT -- EVERY DIVISOR OF IT IS TOO. The grid needs `d | start` and
-// `d | length` for `R = 896000 / d`, and every divisor of the gcd satisfies both. With the divisor search all
-// 25 looped FF5 rows solve exactly, at rates between 28000 and 56000 Hz (the table is in docs/57 section 15;
-// `scratch/lead/ff5_rates2.py` recomputes it from the library header). `d = 28` is FF6's route A -- 32000 Hz,
-// no resampling at all -- and falls out of the same search rather than being special-cased.
-//
-// THIS IS FF5'S OWN CODE. FF6's `planExactLoop` and its builder are NOT modified: the shared struct and the
-// shared encoder are used exactly as FF6 uses them, and only the candidate search differs.
-[[nodiscard]] ExactLoopPlan ff5PlanExactLoop(std::size_t totalSource, std::size_t loopStartSource,
-                                             std::size_t maxCopies) noexcept {
-  ExactLoopPlan best;
-  double bestDistance = 0.0;
-  bool haveBest = false;
-  const std::size_t body = totalSource > loopStartSource ? totalSource - loopStartSource : 0;
-  for (std::size_t copies = 0; copies <= maxCopies; ++copies) {
-    const std::size_t total = totalSource + copies * body;
-    const std::size_t common = std::gcd(total, loopStartSource);
-    for (std::size_t divisor = 1; divisor <= common; ++divisor) {
-      if (common % divisor != 0) continue;
-      const double rate = static_cast<double>(kRateNumerator) / static_cast<double>(divisor);
-      if (rate < kFf5LoopRateMin || rate > kFf5LoopRateMax) continue;
-      // PREFER THE RATE CLOSEST TO THE CARTRIDGE'S OWN 32000 Hz. It is the least rate conversion -- 32000
-      // itself is route A, where no resampling happens at all -- so both the quality and the offset the
-      // articulation has to carry are smallest. Ties go to the fewest appended copies.
-      const double distance = std::abs(std::log2(rate / kSnesRate));
-      const bool better = !haveBest || distance < bestDistance - 1e-12 ||
-                          (std::abs(distance - bestDistance) <= 1e-12 && copies < best.copies);
-      if (!better) continue;
-      haveBest = true;
-      bestDistance = distance;
-      best.solved = true;
-      best.sourceRate = std::abs(rate - kSnesRate) < 1e-6;
-      best.copies = copies;
-      best.startSource = loopStartSource;
-      best.rate = rate;
-      // `divisor | start` and `divisor | total`, so both land exactly on the 28-sample grid with no rounding.
-      best.outputSamples = total * kPsxSamplesPerBlock / divisor;
-      best.startOutput = loopStartSource * kPsxSamplesPerBlock / divisor;
-      best.phaseErrorSamples = 0.0;
-    }
-  }
-  return best;
-}
 
 std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8_t> rom,
                                                       std::span<const std::uint8_t> spc,

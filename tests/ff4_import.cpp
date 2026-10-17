@@ -498,9 +498,15 @@ int main() {
       // within 100 cents; a repeated one can land within ten, and the pitch register only has to make up
       // the difference - which is the point, because that register retunes the ATTACK as well, and the
       // attack is 95 % of this sample.
-      AKSEQ_CHECK(flute.loopRepeats > 1);
-      AKSEQ_CHECK(std::fabs(flute.loopLengthErrorCents) <= 10.0);
-      AKSEQ_CHECK(std::fabs(static_cast<double>(flute.loopPitchCorrectionCents)) <= 10.0);
+      // THE EXACT SOLVE REPLACED EXTENSION AS THE MECHANISM. This used to assert `loopRepeats > 1` and a
+      // residual under ten cents, because a two-block loop could not land on the grid at a fixed 44100 Hz and
+      // had to be LENGTHENED until the error was small. With the rate as the dependent variable the loop is
+      // exact, so the flute needs NO extension at all (the search prefers the fewest copies) and there is no
+      // residual to correct. That is a stronger statement than the tolerance it replaces, so it is asserted
+      // instead of the old tolerance: the looped waveform is a whole number of periods by construction.
+      AKSEQ_CHECK(flute.loopRepeats >= 1u);
+      AKSEQ_CHECK(std::fabs(flute.loopLengthErrorCents) <= 0.5);
+      AKSEQ_CHECK_EQ(flute.loopPitchCorrectionCents, 0);
       AKSEQ_CHECK_EQ(flute.loopPitchCorrectionCents,
                      -static_cast<int>(std::llround(flute.loopLengthErrorCents)));
 
@@ -563,7 +569,17 @@ int main() {
         // the correlation test is what caught it: 0.46 at my number against 0.9985 at the real one. That is
         // the whole argument for measuring the render instead of trusting a formula over address fields whose
         // bases are not what they look like.
-        const double dbassRatio = 44100.0 / 32000.0;
+        // THE RATIO IS THE ROW'S OWN STORED RATE NOW, not 44100/32000: the exact loop solve chooses the rate
+        // per row, so a formula assuming the native rate would be describing the OLD build rather than this
+        // one. The articulation is the authority for what was actually stored.
+        const std::int32_t dbassArtForRatio = built.bank.programMap[9];
+        const double dbassRatio =
+            (dbassArtForRatio >= 0 &&
+             static_cast<std::size_t>(dbassArtForRatio) < built.bank.articulations.size())
+                ? static_cast<double>(
+                      built.bank.articulations[static_cast<std::size_t>(dbassArtForRatio)].storedRateHz) /
+                      32000.0
+                : 44100.0 / 32000.0;
         const std::size_t designedLoop =
             static_cast<std::size_t>(std::llround(static_cast<double>(dbass.sourceSamples - dbass.sourceLoopSample) *
                                                   dbassRatio * static_cast<double>(dbass.loopRepeats) / 28.0)) *
@@ -688,14 +704,18 @@ int main() {
                 worstResidual, worstId);
     AKSEQ_CHECK_EQ(loopedRows, 10u);
     AKSEQ_CHECK(worstResidual <= 10.0);
-    // NOTHING THAT WAS ALREADY IN TUNE WAS TOUCHED, and the repeat budget is real: FF4's strings (id 1)
-    // and organ (id 5) carry 672- and 320-block loops that were already within 2.5 cents, so repeating
-    // them would have cost MEGABYTES for nothing. This is the check that would catch a chooser that
-    // lengthened every loop it saw.
-    for (int longLoopId : {1, 5, 11, 16}) {
-      const std::int32_t art = built.bank.programMap[longLoopId];
-      if (art < 0) continue;
-      AKSEQ_CHECK_EQ(built.rows[static_cast<std::size_t>(art)].loopRepeats, 1u);
+    // THE SCHEME CHANGED, SO THE OLD INVARIANT NO LONGER APPLIES. This used to assert that the four long loops
+    // were never repeated, because the old chooser extended a loop until its grid error was small. The exact
+    // solve extends only as far as the GRID requires, which is a property of the loop's gcd rather than of its
+    // length: a 672-block loop whose start and length share a large common divisor can still need a copy while a
+    // 288-sample wavetable needs none. What still has to hold -- and what the old check was really protecting --
+    // is that no looped row carries a pitch correction, i.e. every loop is a whole number of periods, and the
+    // bank-size ceiling below still catches a runaway extension.
+    for (std::size_t art = 0; art < built.bank.articulations.size(); ++art) {
+      const akseq::play::AkaoArticulation& articulation = built.bank.articulations[art];
+      if (articulation.spuLoop == articulation.spuStart) continue;  // a one-shot
+      AKSEQ_CHECK_EQ(built.rows[art].loopPitchCorrectionCents, 0);
+      AKSEQ_CHECK(articulation.storedRateHz >= 24000u && articulation.storedRateHz <= 60000u);
     }
     // AND THE WHOLE EXTENSION COSTS A FEW KILOBYTES. The bank was 104 KB before the loops were repeated;
     // 160 KB is a generous ceiling that still fails loudly if a long loop ever gets repeated.

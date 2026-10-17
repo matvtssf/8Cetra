@@ -862,7 +862,20 @@ int main() {
           // true only because the loop points were being read from the wrong table.
           AKSEQ_CHECK(!row.looped || std::fabs(row.loopLengthErrorCents) < 1000.0);
           AKSEQ_CHECK(std::fabs(row.loopLengthErrorCents + row.loopPitchCorrectionCents) <= 1.0);
-          AKSEQ_CHECK_EQ(art.fineTuneCents, row.fineTuneCents + row.loopPitchCorrectionCents);
+          // THE ARTICULATION ALSO CARRIES THE ROW'S STORED-RATE FOLD, which is new: the exact loop solve stores
+          // a looped row at the rate its grid alignment chose rather than at 44100, and the SPU pitch
+          // register's 0x1000 means "the recorded rate" only at 44100. So the articulation's fields are the
+          // row's tuning PLUS `12*log2(storedRate/44100)` -- whole semitones into `unityKey`, remainder into
+          // `fineTuneCents` (FF6's and FF5's law). The law is RESTATED here rather than called from the
+          // builder, so this stays an independent check; `ff6_tuning.cpp` restates it for the same reason.
+          const double articulationRateOffset =
+              12.0 * std::log2(static_cast<double>(art.storedRateHz) / 44100.0);
+          const int articulationWhole = static_cast<int>(std::lround(articulationRateOffset));
+          const int articulationCents =
+              static_cast<int>(std::lround((articulationRateOffset - articulationWhole) * 100.0));
+          AKSEQ_CHECK_EQ(art.unityKey, row.unityKey - articulationWhole);
+          AKSEQ_CHECK_EQ(art.fineTuneCents,
+                         row.fineTuneCents + row.loopPitchCorrectionCents + articulationCents);
           AKSEQ_CHECK(row.sourceSamples >= 32u);
         }
         std::printf("  per-instrument SNR: worst %.2f dB on instrument %d, floor 18 dB\n", worstRow,
@@ -927,16 +940,28 @@ int main() {
         // would not. Rows carrying a loop correction are excluded here and checked separately below,
         // because for them 0x1000 is deliberately NOT the answer: the register must carry the
         // correction, or a wavetable loop plays at the wrong pitch.
+        // 0x1000 MEANS "PLAYS AT ITS OWN RATE" ONLY AT 44100 Hz, and the exact loop solve stores a row at the
+        // rate its grid alignment chose (32000 for route A, a rate near it for route B), while a one-shot is
+        // still stored at the cartridge's own 32000. So the register at the row's own key must be
+        // `0x1000 * storedRate / 44100` -- that is the register that makes a row stored at R sound at the
+        // cartridge's pitch, which is exactly what the articulation's rate fold is for.
         for (std::size_t i = 0; i < built.rows.size(); ++i) {
           const akseq::play::Ff4BankRow& row = built.rows[i];
           if (row.fineTuneCents != 0 || row.loopPitchCorrectionCents != 0) continue;
-          AKSEQ_CHECK_EQ(built.bank.pitchFor(row.unityKey, i), 4096);
+          const double storedRate = static_cast<double>(built.bank.articulations[i].storedRateHz);
+          const double expected = 4096.0 * storedRate / 44100.0;
+          // THE FOLD IS STORED AS WHOLE SEMITONES PLUS CENTS, so the register reconstructed from the exact ratio
+          // can be a unit or so off -- 4096 units span an octave, so one unit is 0.04 cent.
+          AKSEQ_CHECK(std::fabs(static_cast<double>(built.bank.pitchFor(row.unityKey, i)) - expected) <= 2.0);
         }
-        // THE CORRECTION REACHES THE REGISTER. `pitchFor` is semitones = key - unityKey + cents/100, so
-        // the register must be 0x1000 * 2^((tuning + correction)/1200) - the instrument's own tuning AND
-        // the loop correction, which is what the articulation carries.
+        // THE LOOP CORRECTION IS GONE, AND THE RATE FOLD REPLACED IT. Under the exact loop solve
+        // `loopLengthErrorCents` is 0 by construction, so no row carries `loopPitchCorrectionCents` any more --
+        // that IS the change (measured before it: up to -417.5 cents on the flute and the guitar, -97.5 on the
+        // bass wavetable). The arithmetic is kept as an assertion rather than deleted, because a regression that
+        // reintroduced a nonzero correction would leave the loop out of phase and this is where it would show.
         std::size_t correctedRows = 0;
         double worstCorrectionCents = 0.0;
+        std::size_t rateShiftedRows = 0;
         for (std::size_t i = 0; i < built.rows.size(); ++i) {
           const akseq::play::Ff4BankRow& row = built.rows[i];
           if (row.loopPitchCorrectionCents == 0) continue;
@@ -955,9 +980,14 @@ int main() {
           }
           AKSEQ_CHECK(std::fabs(got - expected) <= 1.0);
         }
-        std::printf("  loop pitch correction: %zu row(s) carry it, worst %.0f cents\n",
-                    correctedRows, worstCorrectionCents);
-        AKSEQ_CHECK(correctedRows >= 5);  // measured 6 of the 10 looped instruments past 50 cents
+        for (std::size_t i = 0; i < built.rows.size(); ++i) {
+          if (built.bank.articulations[i].storedRateHz != 44100u) ++rateShiftedRows;
+        }
+        std::printf("  loop pitch correction: %zu row(s) carry it, worst %.0f cents; rows stored off "
+                    "44100 Hz (the rate fold): %zu\n",
+                    correctedRows, worstCorrectionCents, rateShiftedRows);
+        AKSEQ_CHECK_EQ(correctedRows, 0u);
+        AKSEQ_CHECK(rateShiftedRows >= 5);
 
         // THE DECODER AGAINST PYTHON, sample for sample, through the bank the render path uses.
         if (rom.digestRom) {
@@ -1267,8 +1297,12 @@ int main() {
               fromRam[b] = replaceRam.read(static_cast<std::uint32_t>(built.bank.spuDest + offset + b));
             }
             const std::vector<std::int16_t> decoded = akseq::play::decodeSpuAdpcm(fromRam);
+            // THE REFERENCE IS RESAMPLED TO THE ROW'S STORED RATE, not 44100: the exact loop solve stores a
+            // rowed loop at the rate its grid alignment chose, so a 44100 reference would be comparing the
+            // encoded data against a different conversion and the SNR would collapse for a correct bank.
+            const double storedRate = static_cast<double>(built.bank.articulations[i].storedRateHz);
             const std::vector<std::int16_t> expected = akseq::play::resamplePcm(
-                row.brrPcm, 32000.0, 44100.0,
+                row.brrPcm, 32000.0, storedRate,
                 row.looped ? static_cast<std::int64_t>(row.sourceLoopSample) : -1, row.looped);
             double worst = 0.0;
             const double snr = snrOf(expected, decoded, &worst);
