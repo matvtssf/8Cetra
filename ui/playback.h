@@ -23,6 +23,7 @@
 #include "akseq/play/player.h"
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <span>
 #include <string>
@@ -374,6 +375,11 @@ class Playback {
   std::size_t auditionRingOutStart_ = 0;
   int auditionReverb_ = -1;  // the preset this audition plays through; < 0 means a dry audition
   int auditionRingOuts_ = 0;  // stops that handed over to the tail: UI thread only, for the gated check
+  // AUDIT UI-04, the off-thread half. The key-off re-render used to run on the GUI thread; it now runs on a
+  // worker and the DEVICE thread adopts the finished buffer here. Guarded by auditionMutex_; the worker
+  // lambda captures only copies (sequence, options, cursor), so it never touches Playback state.
+  std::future<std::vector<std::int16_t>> auditionKeyOffPending_;
+  std::size_t auditionKeyOffRewind_ = 0;  // frames to rewind from the live cursor when the buffer is adopted
   // THE AUDITION'S OWN SOURCE, kept so that a stop can be a real KEY OFF rather than a buffer swap: the same
   // sequence is re-rendered with its note released exactly at the cursor, which reproduces the voice's release
   // and the reverb's decay from the true state. The user: *"leave the channel active, and treat the play and stop

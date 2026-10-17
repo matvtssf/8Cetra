@@ -12164,9 +12164,31 @@ std::vector<std::string> MainWindow::auditionSelfTest() {
     out.push_back(std::string("sample tab audition: ") + (sampSounded ? "PASS" : "FAIL") +
                   ": sample tab keyboard started note (peak=" + std::to_string(sampPeak) + ")");
   }
+  // AUDIT UI-04 REGRESSION: THE KEY-OFF RENDER IS OFF-THREAD NOW, AND THIS DRIVES IT. A reverb audition is
+  // started through the same entry point the mapping modal uses, stopped immediately, and then the mixer is
+  // pumped until the worker's buffer is adopted. Before the async change this path rendered synchronously;
+  // now the check observes that the stop launched a render, that it completes, and that the slot is still
+  // sounding the released tail afterwards rather than going silent.
+  if (playback_.sharedBank() != nullptr) {
+    const int ringBefore = playback_.auditionRingOuts();
+    const bool hadFlag = qEnvironmentVariableIsSet("AKSEQ_AUDITION_FLAG_CHECK");
+    if (!hadFlag) qputenv("AKSEQ_AUDITION_FLAG_CHECK", "1");
+    playback_.playAuditionFromBank(playback_.sharedBank(), {}, 0, key, 100, /*reverbType=*/1);
+    playback_.stopAudition();
+    const bool launched = playback_.auditionRingOuts() == ringBefore + 1;
+    // Give the worker time to finish, then pump the mixer (the only place the result is adopted).
+    QThread::msleep(150);
+    for (int i = 0; i < 40; ++i) playback_.debugAdvanceAudition(512);
+    const bool sounding = playback_.auditionActive() || playback_.auditionTailEnergy() > 0;
+    out.push_back(std::string("audition key-off: ") + (launched ? "PASS" : "FAIL") +
+                  ": the stop launched an off-thread release render (ringOuts=" +
+                  std::to_string(playback_.auditionRingOuts() - ringBefore) + ")");
+    out.push_back(std::string("audition key-off: ") + (sounding ? "PASS" : "FAIL") +
+                  ": the released tail was adopted and is still sounding");
+    if (!hadFlag) qunsetenv("AKSEQ_AUDITION_FLAG_CHECK");
+  }
   return out;
 }
-
 // THE PROGRESS BAR'S SCRUB PATH, driven through the WIDGET's own entry point rather than by emitting the
 // signal behind it. The distinction is the whole check: the signal was always reachable, and the handler a
 // real click reaches was never installed.

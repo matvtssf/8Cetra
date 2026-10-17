@@ -358,6 +358,8 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   // a half-written slot: it sees either the previous note or this one complete.
   {
     std::lock_guard<std::mutex> lock(auditionMutex_);
+    auditionKeyOffPending_ = {};  // a new note supersedes any key-off render still in flight
+    auditionKeyOffRewind_ = 0;
     auditionPcm_ = std::move(pcm);
     auditionPos_ = 0;
     ++auditionCount_;
@@ -483,6 +485,8 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
 
   {
     std::lock_guard<std::mutex> lock(auditionMutex_);
+    auditionKeyOffPending_ = {};  // a new audition supersedes any key-off render still in flight
+    auditionKeyOffRewind_ = 0;
     auditionPcm_ = std::move(pcm);
     auditionPos_ = 0;
     ++auditionCount_;
@@ -561,37 +565,36 @@ void Playback::stopAudition() {
     options.bank = auditionBank_;
     options.image = auditionImage_;
     options.loop = false;
-    // RELEASE THE AUDIO MUTEX FOR THE RENDER (UI-04). Everything the render needs has been copied above;
-    // nothing shared is touched until the lock is retaken. The device thread keeps mixing the OLD buffer
-    // during this window, which is correct: it is the same audio the re-render reproduces up to `pos`.
+    // AUDIT UI-04, OFF-THREAD. The render used to run here on the GUI thread (first with the audio mutex
+    // held, then with it released). Both halves were real: the mutex stalled the device, and the work still
+    // froze the window. The render is now launched on a worker and adopted by the DEVICE thread in
+    // mixAudition when it is ready. Nothing shared is touched here: the lambda captures copies only, and the
+    // pending future is published under the lock so the mixer never sees a half-assigned one.
+    const std::size_t rewind = kKeyOffRewindFrames;
+    auditionKeyOffPending_ = {};  // discard a previous key-off render before starting another
     lock.unlock();
-    akseq::play::Player player(released, options);
-    std::vector<std::int16_t> full(kAuditionFrames * 2, 0);
-    player.render(full.data(), kAuditionFrames);
-    if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
-      long long tail = 0;
-      for (std::size_t i = pos; i < full.size() / 2; ++i) {
-        tail += std::abs(static_cast<int>(full[i * 2])) + std::abs(static_cast<int>(full[i * 2 + 1]));
-      }
-      std::fprintf(stderr, "audition key-off: released at frame %zu (%d ticks), tail energy %lld\n", pos,
-                   noteTicks, tail);
-    }
-    // RETAKEN ONLY TO SWAP. The cursor advanced while the render ran (the device kept mixing the old
-    // buffer), so the resume point is the LIVE position, not the one captured before the render. The new
-    // buffer is identical to the old one up to `pos`, so rewinding from the live position by the same
-    // kKeyOffRewindFrames preserves the no-hole/no-repeat behaviour the comment below describes.
+    auto future = std::async(std::launch::async,
+                             [released = std::move(released), options, pos]() {
+                               akseq::play::Player player(released, options);
+                               std::vector<std::int16_t> full(kAuditionFrames * 2, 0);
+                               player.render(full.data(), kAuditionFrames);
+                               if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
+                                 long long tail = 0;
+                                 for (std::size_t i = pos; i < full.size() / 2; ++i) {
+                                   tail += std::abs(static_cast<int>(full[i * 2])) +
+                                           std::abs(static_cast<int>(full[i * 2 + 1]));
+                                 }
+                                 std::fprintf(stderr,
+                                              "audition key-off: released at frame %zu, tail energy %lld\n",
+                                              pos, tail);
+                               }
+                               return full;
+                             });
     lock.lock();
-    const std::size_t resumeFrom = auditionPos_;
-    auditionPcm_ = std::move(full);
-    // RESUME BEHIND THE CURSOR, not at it. `auditionPos_` is advanced by the MIXER, which renders a whole device
-    // buffer at a time, so it is ahead of what the user is hearing by one or two buffers. Resuming exactly at it
-    // drops that audio and the stop sounds as a short silence before the tail — the user's report, in their
-    // words: *"when it's shut off, it cuts the sound for a couple ticks and then the reverb does the reverb
-    // tail."* Rewinding by more than one buffer re-plays a couple of milliseconds instead of losing them, and a
-    // repeat that short is inaudible where a hole is not.
-    auditionPos_ = resumeFrom > kKeyOffRewindFrames ? resumeFrom - kKeyOffRewindFrames : 0;
+    auditionKeyOffPending_ = std::move(future);
+    auditionKeyOffRewind_ = rewind;
     ++auditionRingOuts_;
-    return;  // the channel stays active; the release and the reverb play out
+    return;  // the channel stays active; mixAudition swaps in the release/reverb tail when it is ready
   }
 
   if (auditionReverb_ > 0 && auditionRingOutPcm_.size() / 2 > kRingOutTailStartFrames) {
@@ -738,9 +741,31 @@ void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexce
   std::unique_lock<std::mutex> lock(auditionMutex_, std::try_to_lock);
   if (!lock.owns_lock()) return;
 
+  // AUDIT UI-04: ADOPT THE KEY-OFF RENDER WHEN THE WORKER HAS FINISHED. This is the only place the result is
+  // taken, so the swap happens on the device thread at a buffer boundary, with the live cursor known.
+  const auto adoptKeyOff = [&]() {
+    if (!auditionKeyOffPending_.valid()) return;
+    if (auditionKeyOffPending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    try {
+      auditionPcm_ = auditionKeyOffPending_.get();
+      const std::size_t resume = auditionPos_;
+      // Resume behind the live cursor by the same rewind the synchronous version used: the device renders a
+      // whole buffer ahead of what is heard, so replaying a few milliseconds beats dropping them.
+      auditionPos_ = resume > auditionKeyOffRewind_ ? resume - auditionKeyOffRewind_ : 0;
+    } catch (...) {
+      // A render that failed must not silence the slot: keep the old buffer and drop the bad future.
+    }
+    auditionKeyOffPending_ = {};
+  };
+  adoptKeyOff();
+  const bool waitingForKeyOff = auditionKeyOffPending_.valid();
+
   const std::size_t available = auditionPcm_.size() / 2;
   const std::size_t pos = auditionPos_;
   if (pos >= available) {
+    // If a key-off render is still in flight, keep the slot ACTIVE and silent rather than deactivating it:
+    // deactivating here would throw away the tail the render exists to produce.
+    if (waitingForKeyOff) return;
     auditionActive_.store(false, std::memory_order_relaxed);
     return;
   }
@@ -755,7 +780,9 @@ void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexce
     interleaved[i * 2 + 1] = static_cast<std::int16_t>(std::clamp(right, -32768, 32767));
   }
   auditionPos_ += n;
-  if (auditionPos_ >= available) auditionActive_.store(false, std::memory_order_relaxed);
+  if (auditionPos_ >= available && !auditionKeyOffPending_.valid()) {
+    auditionActive_.store(false, std::memory_order_relaxed);
+  }
 }
 
 Playback::Playback() = default;
