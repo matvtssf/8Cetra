@@ -7371,53 +7371,47 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 // optional title (`probeNesRom`, nes_rom.h) — a renamed dump still opens, and a ROM that is not one
 // of the three is refused with the probe's own sentence.
 //
-// WHAT THIS DOES TODAY, PLAINLY: it identifies the game, decodes a song through the whole import
-// chain (bank -> decoder -> the document model -> the AKAO sequence) and reports what it found. It
-// hands that sequence to the player through the SYNTHESIZED NES bank, so an opened ROM plays.
+// Like FF4/5/6/7, opening a ROM inspects the image and opens the song picker modal WITHOUT wiping
+// the currently loaded song until the user picks and opens a song.
 void MainWindow::openNesRom(const std::filesystem::path& romPath) {
-  QString error;
-  // THE FIRST SONG PLAYS WITHOUT ASKING, because the user has not chosen one yet: the picker below is where a
-  // song is picked, and the mapper belongs to that choice. Importing song 0 with its dialog put the mapping in
-  // front of the song list - the user's *"the mapping pops up AFTER the song list is displayed, it should be
-  // the other way around"*.
-  if (!openNesRomForCheck(romPath, 0, &error, /*askAboutMapping=*/false)) {
-    // The check's own sentence, whether the image was not one of the three or the song refused.
-    statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+  std::ifstream f(romPath, std::ios::binary);
+  if (!f) {
+    statusBar()->showMessage(
+        uiText("status.rom.unreadable", {{"file", romPath.string()}}));
     return;
   }
+  std::vector<std::uint8_t> bytes;
+  bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  const auto probe = akseq::codec::nes::probeNesRom(bytes);
+  if (probe.game == akseq::codec::nes::NesGame::Unknown) {
+    statusBar()->showMessage(
+        uiText("status.rom.unsupported", {{"file", romPath.string()}}));
+    return;
+  }
+
+  romBytes_ = bytes;
+  romPath_ = romPath;
+  romInfo_ = {};
+  snesSongs_.clear();
+  activeSnesSongIndex_ = 0;
+  nesRomProbe_ = probe;
+  driverId_ = akseq::codec::nes::nesGameId(probe.game);
+
   const auto* driver = akseq::config::driverById(driverId_);
   const std::string gameName =
       driver != nullptr ? uiText(std::string(driver->title).c_str()).toStdString()
                         : std::string(driverId_);
-  // THE SONG'S OWN NAME LEADS, because that is what the user is looking at (docs/41): the ROM stores
-  // no titles, so this is the research table naming the row — and the game name is the fallback for a
-  // song the table does not reach rather than a silent blank.
-  const std::string songTitle = nesSongTitle(activeNesSongIndex_);
   statusBar()->showMessage(uiText("status.rom.loaded",
-                                  {{"title", songTitle.empty() ? gameName : songTitle},
+                                  {{"title", gameName},
                                    {"songs", std::to_string(nesRomProbe_.songCount)},
                                    {"file", romPath.filename().string()}}),
                            8000);
 
-  // THE PICKER. A card holds many songs and the table names them (docs/41), so the choice is a list
-  // rather than a number — and the row IS the song's title, which is what makes the names useful.
-  // `suppressModals_` keeps the headless check on the song it asked for.
-  if (!suppressModals_ && nesRomProbe_.songCount > 1) {
-    std::vector<std::string> titles;
-    titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
-    for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
-    SongListDialog picker(theme_, SongListDialog::Mode::Nes, this);
-    picker.setNesSongs(titles, driverId_, activeNesSongIndex_);
-    if (picker.exec() == QDialog::Accepted) {
-      const int row = picker.selectedRow();
-      if (row >= 0 && row != activeNesSongIndex_) {
-        QString songError;
-        if (!openNesSong(row, &songError) && !songError.isEmpty()) {
-          statusBar()->showMessage(
-              uiText("status.load.failed", {{"detail", songError.toStdString()}}));
-        }
-      }
-    }
+  if (!suppressModals_) {
+    showSongListDialog(SongListDialog::Mode::Nes);
+  } else {
+    QString error;
+    openNesSong(0, &error, false);
   }
 }
 
@@ -8372,6 +8366,11 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
       if (QString::fromStdString(folderPaths[i].string()) == songPath_) current = static_cast<int>(i);
     }
     dialog.setFolderSongs(folderPaths, current);
+  } else if (mode == SongListDialog::Mode::Nes) {
+    std::vector<std::string> titles;
+    titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
+    for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
+    dialog.setNesSongs(titles, driverId_, activeNesSongIndex_);
   } else {
     dialog.setRomSongs(snesSongs_, romInfo_, driverId_, activeSnesSongIndex_);
   }
@@ -8380,6 +8379,17 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   const int row = dialog.selectedRow();
   if (row < 0) return false;
 
+  if (mode == SongListDialog::Mode::Nes) {
+    QString error;
+    if (!openNesSong(row, &error)) {
+      if (!error.isEmpty()) {
+        statusBar()->showMessage(
+            uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
+      return false;
+    }
+    return true;
+  }
   if (mode == SongListDialog::Mode::Rom) {
     QString error;
     if (!openSnesSong(row, &error)) {

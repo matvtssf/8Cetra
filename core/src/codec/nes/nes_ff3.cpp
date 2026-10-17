@@ -871,38 +871,37 @@ Ff3EnvelopeAdsr adsrForFf3Envelope(const Ff3AsrEnvelope& envelope, double stepIn
   // instead of fading. Measured on the exported bank's own articulation (`psfinfo --audition`, 5 ms RMS
   // after the onset): 0.171 0.150 0.130 ... 0.037, then 0.049 0.114 0.166 0.173. An envelope whose job is
   // a fadeout must be monotone, so the modes that can turn around are not candidates at all.
+  // Per user instruction: decay and sustain level are set to maximum (15), so decay does not run
+  // and sustain level is 100% (preventing abnormalities with volume macros).
+  // Only the sustain rate (SR) and mode (decreasing linear or exponential) are searched to fit the fadeout.
   const std::size_t sampleCount = static_cast<std::size_t>(span * static_cast<double>(sampleRate));
 
   double best = std::numeric_limits<double>::infinity();
   std::array<std::uint8_t, 8> bestFields = result.fields;
-  for (int shift = 0; shift <= 15; ++shift) {
-    for (int level = 0; level <= 15; ++level) {
-      for (int mode = 4; mode <= 6; mode += 2) {
-        for (int rate = 0; rate <= 0x1F; ++rate) {
-          const std::array<std::uint8_t, 8> fields =
-              adsrFieldsFor(static_cast<std::uint8_t>(shift), static_cast<std::uint8_t>(level),
-                            static_cast<std::uint8_t>(rate), static_cast<std::uint8_t>(mode));
-          chip::spu::Envelope env;
-          env.configure(registerFor(fields));
-          env.keyOn();
-          double error = 0.0;
-          std::size_t point = 0;
-          for (std::size_t i = 0; i < sampleCount; ++i) {
-            env.tick();
-            const double t = static_cast<double>(i) / static_cast<double>(sampleRate);
-            while (point + 1 < static_cast<std::size_t>(kPoints) - 1 &&
-                   t >= targetTimes[point + 1]) {
-              ++point;
-            }
-            const double diff = static_cast<double>(env.currentLevel()) - target[point];
-            error += diff * diff;
-          }
-          error /= static_cast<double>(std::max<std::size_t>(sampleCount, 1));
-          if (error < best) {
-            best = error;
-            bestFields = fields;
-          }
+  for (int mode = 4; mode <= 6; mode += 2) {
+    for (int rate = 0; rate <= 0x7F; ++rate) {
+      const std::array<std::uint8_t, 8> fields =
+          adsrFieldsFor(15, 15,
+                        static_cast<std::uint8_t>(rate), static_cast<std::uint8_t>(mode));
+      chip::spu::Envelope env;
+      env.configure(registerFor(fields));
+      env.keyOn();
+      double error = 0.0;
+      std::size_t point = 0;
+      for (std::size_t i = 0; i < sampleCount; ++i) {
+        env.tick();
+        const double t = static_cast<double>(i) / static_cast<double>(sampleRate);
+        while (point + 1 < static_cast<std::size_t>(kPoints) - 1 &&
+               t >= targetTimes[point + 1]) {
+          ++point;
         }
+        const double diff = static_cast<double>(env.currentLevel()) - target[point];
+        error += diff * diff;
+      }
+      error /= static_cast<double>(std::max<std::size_t>(sampleCount, 1));
+      if (error < best) {
+        best = error;
+        bestFields = fields;
       }
     }
   }

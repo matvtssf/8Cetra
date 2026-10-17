@@ -534,7 +534,8 @@ void envelopeSpeedTests() {
   {
     akseq::codec::nes::Ff3AsrEnvelope fade;
     fade.attack = {15, 15, 14, 14, 13, 13, 12};
-    fade.decay = {11, 9, 7, 5, 3, 1, 0};
+    fade.decayPhase.present = true;
+    fade.decayPhase.fadeRate = 100;
     const double tickStep = tickSeconds;             // what nes_rom.cpp passes today
     const double frameStep = battle2 * tickSeconds;  // one envelope call
     const double tickFall = akseq::codec::nes::adsrFallToSilenceMs(

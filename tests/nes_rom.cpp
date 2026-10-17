@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -174,6 +175,29 @@ void decodeTests() {
   check(std::string(nesSongName(NesGame::Ff3, 0)) == "Resting at the Inn", "FF3 song 1 is the inn");
   check(nesSongName(NesGame::Unknown, 0) == nullptr, "an unknown image has no names");
   check(nesSongName(NesGame::Ff3, -1) == nullptr, "a negative song resolves to null");
+
+  // Real FF1 ROM check for Ship song (song 4) if present
+  std::ifstream realFf1("FF123NES/Final Fantasy (USA).nes", std::ios::binary);
+  if (realFf1) {
+    std::vector<std::uint8_t> realRom((std::istreambuf_iterator<char>(realFf1)),
+                                      std::istreambuf_iterator<char>());
+    const auto shipSong = decodeNesRomSong(realRom, 4);
+    check(shipSong.ok, "FF1 Ship song decodes from real ROM");
+    if (shipSong.ok && shipSong.sequence.tracks.size() >= 2) {
+      const auto& ch2 = shipSong.sequence.tracks[1];
+      check(!ch2.events.empty(), "Ship channel 2 has events");
+      int attackExpressions = 0;
+      int notesFound = 0;
+      for (const auto& ev : ch2.events) {
+        if (ev.opcode == 0xA8) ++attackExpressions;
+        if (ev.category == akseq::codec::akao::Category::Note) ++notesFound;
+      }
+      check(attackExpressions > 0, "Ship channel 2 has instant attack expression events");
+      check(notesFound > 0, "Ship channel 2 has notes");
+      std::printf("    FF1 Ship ch2: %d notes, %d attack expressions, %zu total events\n",
+                  notesFound, attackExpressions, ch2.events.size());
+    }
+  }
 }
 
 }  // namespace

@@ -349,6 +349,8 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // THE TICK THE LAST LEVEL WAS SET AT, so the next one can be a RAMP from it rather than an instant jump.
     std::int32_t lastExpressionTick = 0;
     bool lastExpressionTickSet = false;
+    // Every note starts with an attack (an instant 0xA8 Expression set), unless mid-note steps bend the level.
+    bool needNoteAttack = true;
     // LEGATO, NOT SLUR — AND THE ONE TIME SLUR WAS RIGHT IS RECORDED HERE SO IT IS NOT RE-LEARNED.
     //
     // An earlier round opened every track with `0xCC SlurOn` so a note would sound its whole written
@@ -455,6 +457,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
             currentOctave = kickKey / 12;
           }
           tick += span;
+          needNoteAttack = true;
           continue;
         }
         int key = event.key;
@@ -590,6 +593,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // measured from the note's own pitch.
         slideSemitonesInForce = 0;
         tick += span;
+        needNoteAttack = true;
         continue;
       }
 
@@ -597,6 +601,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         const int span = event.deltaTime != 0 ? event.deltaTime : event.duration;
         emitSpan(track.events, tick, span, 0, -1, true, tally);
         tick += span;
+        needNoteAttack = true;
         continue;
       }
 
@@ -693,17 +698,12 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           continue;
         }
         lastExpression = volume;
-        // A CURVE IS A RAMP, NOT A STAIRCASE OF INSTANT SETS. Measured against the driver's own file (docs/11
-        // 44.15): it carries 5-6 `A8 Expression` and 8-44 `A9 ExpressionFade` per track, while this import wrote
-        // 150 instant `A8` sets on one track - one per landing of a per-note envelope. The driver's own music
-        // BENDS the level over the interval between landings; ours snapped to each landing. So the first level of
-        // a track is an instant set (as the driver's files open) and every later one is a fade whose duration is
-        // the ticks since the previous level, clamped to the byte the format carries.
         const std::int32_t since = lastExpressionTick > 0 || lastExpressionTickSet ? at - lastExpressionTick : 0;
         const int fadeTicks = std::clamp<std::int32_t>(since, 1, 255);
-        if (!lastExpressionTickSet) {
+        if (!lastExpressionTickSet || needNoteAttack) {
           track.events.push_back(
               controlEvent(kOpExpression, "Expression", at, volume, 1, static_cast<std::uint8_t>(volume)));
+          needNoteAttack = false;
         } else {
           Event fade;
           fade.offset = 0;
