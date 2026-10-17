@@ -32,6 +32,20 @@ std::uint32_t readLe32(const std::uint8_t* p) {
          (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
+// DOES AN ACCESS OF `width` BYTES AT `index` STAY INSIDE RAM?
+//
+// The 8 MB physical window mirrors 2 MB of RAM, and the accessors fold the address with
+// `& (kRamSize - 1)`. Without this test an access whose START lands in the last bytes of RAM runs
+// off `ram_`: a `sw` at 0x001FFFFF wrote three bytes past a 2 MB heap vector (audit CORE-01). On
+// the real machine those widths must be aligned to their size, so the boundary case is an address
+// error; here it is counted as an unmapped access and the read returns 0 / the write is dropped.
+// This is deliberately a width check and not an alignment check: the CPU core already raises no
+// exceptions for misalignment elsewhere, and tightening every unaligned access would change the
+// driver paths this oracle exists to observe.
+bool ramAccessFits(std::size_t index, std::size_t width) noexcept {
+  return index + width <= Machine::kRamSize;
+}
+
 }  // namespace
 
 Machine::Machine() : ram_(kRamSize, 0) { reset(); }
@@ -116,6 +130,10 @@ std::uint16_t Machine::read16(std::uint32_t address) {
   const std::uint32_t p = physical(address);
   if (p < 0x00800000u) {
     const std::size_t i = p & (kRamSize - 1);
+    if (!ramAccessFits(i, 2u)) {
+      ++unmappedReads_;
+      return 0;
+    }
     return readLe16(ram_.data() + i);
   }
   if (p >= kIoBase && p < 0x1F803000u) return static_cast<std::uint16_t>(readIo(p));
@@ -128,6 +146,10 @@ std::uint32_t Machine::read32(std::uint32_t address) {
   const std::uint32_t p = physical(address);
   if (p < 0x00800000u) {
     const std::size_t i = p & (kRamSize - 1);
+    if (!ramAccessFits(i, 4u)) {
+      ++unmappedReads_;
+      return 0;
+    }
     return readLe32(ram_.data() + i);
   }
   if (p >= 0x1F801000u && p < 0x1F803000u) return readIo(p);
@@ -158,6 +180,10 @@ void Machine::write16(std::uint32_t address, std::uint16_t value) {
   const std::uint32_t p = physical(address);
   if (p < 0x00800000u) {
     const std::size_t i = p & (kRamSize - 1);
+    if (!ramAccessFits(i, 2u)) {
+      ++unmappedWrites_;
+      return;
+    }
     ram_[i] = static_cast<std::uint8_t>(value & 0xFF);
     ram_[i + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
     return;
@@ -174,6 +200,10 @@ void Machine::write32(std::uint32_t address, std::uint32_t value) {
   const std::uint32_t p = physical(address);
   if (p < 0x00800000u) {
     const std::size_t i = p & (kRamSize - 1);
+    if (!ramAccessFits(i, 4u)) {
+      ++unmappedWrites_;
+      return;
+    }
     ram_[i] = static_cast<std::uint8_t>(value & 0xFF);
     ram_[i + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
     ram_[i + 2] = static_cast<std::uint8_t>((value >> 16) & 0xFF);

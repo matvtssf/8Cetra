@@ -126,6 +126,12 @@ add_executable(lfo_forms lfo_forms.cpp)
 target_link_libraries(lfo_forms PRIVATE akseq_core)
 target_compile_options(lfo_forms PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME lfo_forms COMMAND lfo_forms)
+# Guest RAM width bounds (audit CORE-01): the emulator must not write past its 2 MB RAM vector when
+# a guest performs a 16/32-bit access whose start is in the last bytes. Fixture-free.
+add_executable(emu_bounds emu_bounds.cpp)
+target_link_libraries(emu_bounds PRIVATE akseq_core)
+target_compile_options(emu_bounds PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME emu_bounds COMMAND emu_bounds)
 # Modulation spans: the data behind the track list's modulation badges. Fixture-free.
 add_executable(modulation modulation.cpp)
 target_link_libraries(modulation PRIVATE akseq_core)
