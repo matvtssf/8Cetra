@@ -413,11 +413,14 @@ Counting rule: static census over distinct bytes, one count per encoded event (l
 | "Tremolo / pitch mod not obviously audible but assumed present" | Tremolo: **5 events in ONE song (213 Intruders)**. Pitch modulation: **0 events**. Noise: **0 events**. Portamento: **0 events**. The driver supports all of them (handlers exist), the retail arrangements do not use them. | §63.4 |
 | (the user's point 3, allocation) | 1,399 track streams but at most 32 per song, and **14 songs have more tracks than the 24 SPU voices** — allocation is mandatory, and the trace shows all 24 voices in use. | §6 |
 
-Also worth stating in the user's terms: **legato is not present in FF8 at all.** The 79 events that a
-naive FF7-name mapping calls "legato on/off" are `0xD0`/`0xD1`, and the driver's handlers for both are
-literal `jr $ra` no-ops (§63.4.2). They are reserved opcodes the compiler still emits, not articulation
-switches. Do not implement legato for FF8 and do not map it into the FF8→FF7 conversion as anything
-other than "drop it".
+Also worth stating in the user's terms: **legato is never used in the retail FF8 set, but the driver does
+have a working legato switch.** The 79 events a naive FF7-name mapping calls "legato on/off" are
+`0xD0`/`0xD1`, and the driver's handlers for both are literal `jr $ra` no-ops (§63.4.2) — reserved opcodes
+the compiler still emits, not articulation switches. **The real switch is `FE 1A`/`FE 1B` (legato on/off):**
+the driver sets/clears `track+0x30` bit `0x40`, tested at `0x8001BCFC` before the `delta-2` cut is applied
+(driver closeout 2026-10-17, docs/64 §6.11). No retail sequence emits it, which is why it reads as "unused"
+in this census. Consequence for conversions: do not emit `D0`/`D1`; emit `FE 1A`/`FE 1B` when legato is
+needed, and map FF8 `FE 1A`/`1B` back to FF7's `D0`/`D1` on the way out.
 
 ### 63.5.2 Effect totals
 
@@ -1021,7 +1024,7 @@ usage confirmed; wet/dry mapping remains [UNVERIFIED].**
 | C-06 | U-22 direct-art threshold | **No value threshold exists**: A1/FE 0A always resolve to an art id (mappers identity in this corpus; gate flags dormant), FE 14 is the bank slot. Operand sets extracted per song | §63.4.3, `ff8_program_operands.csv`, `ff8_articulation_usage.csv` |
 | C-07 | U-15 table comparison | Duration table identical to FF7; pitch table standard; LFO forms 1..12 identical to the project's FF7 `FORM_01..0C`; forms 0/13/14/15 are FF8-only (0 and 14 are used) | §63.4.6 |
 | C-08 | U-23 tick calibration | **Settled as a calibration factor**: file intent + tags = 240-family (median tag error 0.18 %, round BPM encoding); the oracle advances sequences at the 250-family (direct end-time test: 908 ends at 43.50 s vs 45.18 predicted @240 and 43.37 @250); calibration = oracle × 250/240, verified on 4 independent cases | §63.8.2, `tick_calibration.py`, `tag_compare.py` |
-| C-09 | Do the effect opcodes do what their names say? | Pitch slide (208 Unrest), tremolo (213), pan LFO (301), vibrato (39 songs) all confirmed in traces; noise/pitch-mod/portamento/legato unused or no-op in FF8 | §63.5, §63.10 |
+| C-09 | Do the effect opcodes do what their names say? | Pitch slide (208 Unrest), tremolo (213), pan LFO (301), vibrato (39 songs) all confirmed in traces; noise/pitch-mod/portamento unused in the retail set; `D0/D1/CD` are no-ops but **`FE 1A/1B` is a real legato switch that no retail sequence uses** (driver closeout) | §63.5, §63.10, docs/64 §6.11 |
 | C-10 | Which songs use which effects | **Per-song 83 × 42 matrix** produced; exact song lists for slide/tremolo/pan-LFO/slur/vibrato | `ff8_effect_matrix.csv`, §63.5 |
 | C-11 | Is the allocator mandatory? | **Yes**: 14 songs have 25-32 tracks vs 24 voices; traces show 23-24 simultaneous active voices and all 24 voices used | §63.6.2 |
 | C-12 | Alias tracks are real voices | 215 Wounded: 346 trace activations vs 334 predicted by 17 tracks / 9 unique streams | §63.6.4 |
@@ -1035,13 +1038,23 @@ usage confirmed; wet/dry mapping remains [UNVERIFIED].**
 | O-02 | Why the oracle's effect clock (240/80 Hz) is not scaled while its sequence clock is 4.17 % fast | Internal inconsistency within one trace; the tick source is host-side (no timer/IRQ programming in the driver image) | PSF-SPU-Player's AKAO/CPU scheduler source, or a stepping debugger run |
 | O-03 | Modulator rate and shape units | Shape waveforms are now known (C-07) but the rate operand's unit (1, 12, 24, 30, 32) and the depth scale are not converted to Hz/cents | trace a single note with a known `B4` setup and measure the PITCH period/amplitude; or read the vibrato handler's accumulator code |
 | O-04 | Vibrato persistence / reset point | No `VibratoOff`, only three depth-0 events; the driver keeps it as track state | A/B a stream with two notes after a vibrato setup and check whether the second note re-attacks with vibrato already applied |
-| O-05 | `0xDD/0xDE/0xDF` depth-fade vs rate-fade | Unused in the retail set; VGMTrans and the driver-code reading disagree | disassemble the three handlers to the field they write (track+0x??) |
+| O-05 | ~~`0xDD/0xDE/0xDF` depth-fade vs rate-fade~~ | **CLOSED (driver closeout)**: they are **depth** fades — `DD` writes `track+0xAA` (vibrato raw depth), `DE` writes `+0xBC` (tremolo), `DF` writes `+0xCA` (pan-LFO); the rate fields `+0xA2/+0xB6/+0xC4` are untouched | docs/64 §6.4; corrects this row's earlier "rate fades" wording |
 | O-06 | `FE 12 VolumeFade` operand count | Scanner-special in the driver length table and unused | a synthetic stream exercising it in the oracle |
-| O-07 | `FE 1C` meaning | 3 events; docs/64 now reads it as a per-pitch-class transposition table | docs/64 §6.3/§8.5 (driver-code track) |
-| O-08 | `FE 0B/0C/0E/0F/1A/1B` semantics | Unused; operand counts known | docs/64 handler disassembly |
-| O-09 | Allocator tie-break and release-tail window | Trace resolution (60 Hz) too coarse; code read says quietest ENVX, free lowest index | docs/64 (authoritative); a sub-frame trace would confirm |
+| O-07 | ~~`FE 1C` meaning~~ | **CLOSED**: per-pitch-class key-adjust window — `player+0x38 = 0x80051824 + operand` (raw byte offset), note start adds `(s8)*(window + key%12)` to the key. Retail operands 2/9/11. `FE 07` compares a different word (`player+0x60`), not `+0x38` | docs/64 §8.5/§6.3 |
+| O-08 | ~~`FE 0B/0C/0E/0F/1A/1B` semantics~~ | **CLOSED**: `0B` = SE/extra-voice trigger (two u16 relative targets, context `0x80074EE8`, `0x80017AAC`); `0C`/`0D` reserved no-ops; `0E`/`0F` set/fade secondary volume `+0xDE`; `1A`/`1B` = **legato on/off** (cut suppression, `track+0x30` bit 0x40) | docs/64 §6.5-§6.11 |
+| O-09 | ~~Allocator tie-break and release-tail window~~ | **CLOSED**: free iff priority exactly 0; free scan takes the lowest index; steal takes the **strictly smallest signed priority**, lowest index on ties; `0x7FFF` (active) voices are never stolen; priority = live ENVX | docs/64 §5.7 |
 | O-10 | Alias-track musical intent | Confirmed the target sounds twice; whether every alias song intends doubling vs unison-thickening is inferred | listening test / bank comparison of the alias programs |
-| O-11 | `0xE0` musical purpose | Sets `track+0x10000` flag; unused | docs/64 handler context |
+| O-11 | `0xE0` musical purpose | Sets `track+0x10000` flag; unused; the flag's consumer is still unidentified | docs/64 §11.2 |
+
+### 63.11.3 Post-census closeout (driver code map, 2026-10-17)
+
+The driver-code track's final pass closed the remaining semantics rows and corrected two statements this
+document made from the sequence side alone: `DD/DE/DF` are **depth** fades (not rate fades) and legato exists
+as `FE 1A`/`1B` even though no retail sequence emits it. Closed here: O-05, O-07, O-08, O-09. Still genuinely
+open: **O-01** (does retail hardware run the sequence at 240 or 250 — needs a hardware or second-emulator
+capture; the product pins the 240-family law, see §63.8.2), **O-02** (why PSF-SPU-Player's sequence clock is
+4.17 % fast while its effect clock is not), O-03/O-04 (vibrato rate units/persistence), O-06 (`FE 12` operand
+count), O-10 (alias intent), O-11 (`E0` flag consumer). None blocks the decoder, the importer, or Phase 1.
 
 ---
 

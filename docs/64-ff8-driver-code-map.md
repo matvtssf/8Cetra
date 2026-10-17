@@ -309,6 +309,21 @@ The "driver idle loop" question from the FF7 document does not arise in FF8: the
 interrupt callback. The FF8 driver's *own* idle semantics are therefore not observable here — the
 game never runs, only the patched stub and the interrupt callback.
 
+### 2.6 Which interrupt drives it `[MEASURED]` + `[READ-FROM-CODE]`
+
+The PC trace's 60 Hz markers line up with the **game library's VSync handler chain**, whose entry is
+`0x80042A40` (that address is the first executed PC of every traced frame after the idle spin is
+interrupted). `0x80042A40` calls `0x80042AB0` (the frame-service body) and the BIOS returns into the
+handler; the sound library's part is the registered callback **`0x8001AD60`**, entered with
+`RA = 0x80001000` -- the HLE BIOS's "call this handler" convention, which is how PSX VBlank/root-
+counter callbacks are dispatched (`psx_hw.cc`'s `psx_bios_exception` sets PC to the registered
+function pointer). The driver then derives its own clock from the library counter
+**`0x80042634(-1)`** (`0x8006C454/0x8006C458/0x8006C45C`), and converts the frame delta into
+0..4 sub-ticks as in 7.1. The handler fires **once per video frame**; the 240 Hz sub-tick rate is
+generated *inside* the driver (`delta << 2`), not by a timer interrupt. `[MEASURED: entry PC,
+callback RA, once-per-frame rate]` The VBlank-vs-root-counter identity of the library's handler is
+not visible from the driver side; only its once-per-frame period is measured.
+
 ---
 
 ## 3. Data structures
@@ -758,14 +773,19 @@ their handlers and are marked `*`.
 
 ### 4.4 `0xFE` sub-opcode table — `0x80052818`, 32 entries `[READ-FROM-DATA]`
 
-Payload lengths are bytes *after* the `0xFE`+sub-opcode pair, from `0x80051758`.
+Payload lengths are bytes *after* the `0xFE`+sub-opcode pair. The table at `0x80051758` stores
+**1 + payload** for the normal entries (the scanner adds the value to a pointer that is already past
+the `0xFE` but still on the sub-opcode byte), and **0** for the entries the lookahead scanner
+special-cases (jumps, loops, and the few it does not know). The `payload` column below is the
+handlers' own read count, checked against the table one entry at a time.
+`[READ-FROM-DATA]` + `[READ-FROM-CODE]`
 
 | FE | name | handler | payload | semantics / evidence |
 |---|---|---|---|---|
 | 00 | Tempo | `0x8001C39C` | 2 | writes `player+0x20 = ((b1<<8)|b0) << 16` (16.16 tempo; `player+0x22` is the u16 tempo) and clears the tempo fade `+0x5C` |
 | 01 | TempoFade | `0x8001C3E8` | 3 | b0 = duration (0=>0x100), b1/b2 = target tempo bytes; step = (target - current) / duration into `+0x24`; sets `+0x5C` |
-| 02 | ReverbDepth | `0x8001C490` | 2 | reverb depth (value in the high byte) into the reverb state |
-| 03 | ReverbDepthFade | `0x8001C530` | 3 | duration + target reverb depth |
+| 02 | ReverbDepth | `0x8001C490` | 2 | reverb depth = `(b1 << 20) | (b0 << 12)` (20-bit depth, 12 fractional bits) at `player+0x48`; if the reverb unit is present (`*(u32*)0x80074F18 != 0`) the change glides over a fixed **0x30 ticks** (`player+0x5A = 0x30`, step `player+0x4C = (target - current&0xFFFFF000)/0x30`), else applied directly. `[READ-FROM-CODE]` |
+| 03 | ReverbDepthFade | `0x8001C530` | 2 | b0 = duration (0 => 0x100) -> `player+0x5A`; b1/b2 = target depth -> `player+0x4C = (target - (player+0x48 & 0xFFFFF000)) / duration`. `[READ-FROM-CODE]` |
 | 04 | DrumOn (V2) | `0x8001DA7C` | 1 | drum-kit select / drum mode on |
 | 05 | DrumOff | `0x8001DAB4` | 1 | drum mode off |
 | 06 | Jump | `0x8001C5D8` | 0 | reads a u16 relative offset and jumps the track stream |
@@ -773,24 +793,24 @@ Payload lengths are bytes *after* the `0xFE`+sub-opcode pair, from `0x80051758`.
 | 08 | LoopBranch | `0x8001D8D0` | 0 | branch-to-loop-start form (uses the loop layer stack) |
 | 09 | LoopBreak | `0x8001D93C` | 0 | break-out form of the loop stack |
 | 0A | ProgramChangeNoAttack | `0x8001CB1C` | 1 | resolves the program to a region like A1 but does not re-attack (art resolver + deferred region scan, `0x8001B400`/`0x8001C280`) |
-| 0B | (unknown) | `0x8001DD1C` | 5 | calls `0x80017AAC`, which is the **SE voice-start API** — the only sequencer command that reaches the SE/effect layer. Purpose unknown; flagged UNVERIFIED |
-| 0C | (unknown) | `0x8001C87C` | 3 | narrow command, no calls; UNVERIFIED |
-| 0D | (unknown) | `0x8001C890` | 1 | UNVERIFIED |
-| 0E | (unknown) | `0x8001C898` | 2 | UNVERIFIED |
-| 0F | (unknown) | `0x8001C8DC` | 3 | UNVERIFIED |
+| 0B | SE/extra-voice trigger | `0x8001DD1C` | 4 | reads **two u16 relative targets**; each non-zero becomes `stream + value + 2` (zero stays 0); then fills a context block at `0x80074EE8` with `{0, 0, pan = track+0x8C>>8, expression = track+0x44>>23}` and calls `0x80017AAC`, the **SE voice-start API** — the only sequencer command that reaches the SE layer. Shape: a sound-effect/extra-voice trigger with two sample pointers carrying the track's current pan and expression. Unused in the retail census (`docs/63` §63.4.5); name `[INFERRED]` from the call. `[READ-FROM-CODE]` |
+| 0C | (reserved, skip) | `0x8001C87C` | 2 | handler is only `stream += 2; return` — reserved no-op with a 2-byte payload. Unused. `[READ-FROM-CODE]` |
+| 0D | (reserved, no-op) | `0x8001C890` | 0 | handler is a bare `jr $ra` — reserved no-op, no payload. Unused. `[READ-FROM-CODE]` |
+| 0E | Set volume-half `+0xDE` | `0x8001C898` | 1 | `track+0xDE = operand << 8`; clears `track+0x8A`; when flag bit 0x100 is clear, sets dirty `0x03`. `track+0xDE`'s high byte is the **secondary volume** used by the alternate volume path (6.10). Unused. `[READ-FROM-CODE]` |
+| 0F | Volume-half fade | `0x8001C8DC` | 2 | b0 = length (0 => 0x100) -> `track+0x8A`; b1 = target -> step = `((target<<8) - (track+0xDE & 0xFF00)) / length`; same fade machinery as FE 12 but on `+0xDE`. Unused. `[READ-FROM-CODE]` |
 | 10 | AllocReservedVoices | `0x8001D7D0` | 1 | sets the "reserved voices" mask in the player |
 | 11 | FreeReservedVoices | `0x8001D7E4` | 1 | clears it |
-| 12 | VolumeFade | `0x8001C684` | 0 | reads duration + target volume, computes the fade step for `+0x82/+0xDA` |
-| 13 | (unimplemented) | `0x8001DF50` | 0 | generic End |
+| 12 | VolumeFade | `0x8001C684` | 2 | b0 = duration (0 => 0x100) -> `track+0x82`; b1 = target volume; step = `((target<<8) - (track+0x80 & 0x7F00)) / duration` stored in the low half of the cache word at `track+0xDA`, and `+0x80 = target<<8`; per tick `0x80015254` adds the step to `+0x80` while `+0x82` counts down. Scanner-special (length-table 0) although the handler reads exactly 2 bytes. `[READ-FROM-CODE]` |
+| 13 | (reserved) | `0x8001DF50` | 0 | aliases the generic End handler. Unused. `[READ-FROM-CODE]` |
 | 14 | ProgChangeKeySplit | `0x8001CBA4` | 2 | key-split program change; indexes the player-side program table (see open questions) |
 | 15 | TimeSignature | `0x8001DACC` | 3 | time signature (numerator/denominator) |
 | 16 | Measure | `0x8001DB04` | 3 | measure length used by the `+0x68/+0x6A` counters |
-| 17 | (unknown) | `0x8001DDD4` | 0 | UNVERIFIED |
-| 18 | (unknown) | `0x8001DE18` | 0 | UNVERIFIED |
-| 19 | ExpressionFadePerNote | `0x8001C7C4` | 2 | expression fade applied per note (variant of A9) |
-| 1A | (unknown) | `0x8001C854` | 1 | UNVERIFIED |
-| 1B | (unknown) | `0x8001C868` | 1 | UNVERIFIED |
-| 1C | SetCondTable | `0x8001DEE0` | 2 | reads one byte and stores `player+0x38 = 0x80051824 + byte` — a per-pitch-class transposition table selector used at note start (`0x8001BE48`: `key += (s8)table[key % 12]`) |
+| 17 | Reverb/pan-parameter on | `0x8001DDD4` | 1 | `track+0x6A = operand << 8`, `track+0x6C = 0`, `track+0x30 |= 0x800`, then calls **C2 ReverbOn**. `track+0x6A` is added to the pan position in the alternate volume path (6.10), so this is a pan-offset/reverb parameter command. Unused; name `[INFERRED]`, code `[READ-FROM-CODE]` |
+| 18 | Reverb/pan-parameter fade | `0x8001DE18` | 2 | b0 = length (0 => 0x100) -> `track+0x6C`; b1 = target -> step = `(target - (track+0x6A & 0xFF00)) / length`; fades `track+0x6A`. Unused; name `[INFERRED]`, code `[READ-FROM-CODE]` |
+| 19 | ExpressionFadePerNote | `0x8001C7C4` | 3 | per-**note** expression fade: b0 (s8) = start expression -> `track+0x58 = b0<<23`; b1 = length (0 => 0x100) -> `track+0x88`; b2 (s8) = end expression; step = `(b2<<23 - track+0x58)/length` -> `track+0x5C`. At each note start the note path copies `+0x58 -> +0x44` (accumulator), `+0x5C -> +0x48` (step) and `+0x88 -> +0x86` (countdown), so **the fade restarts at every note and lasts b1 ticks** — per note, not per track. Same fixed-point unit as A8 (signed 8-bit << 23). `[READ-FROM-CODE]` |
+| 1A | Cut-suppression on | `0x8001C854` | 0 | `track+0x30 |= 0x40`. Bit 0x40 is tested at `0x8001BCFC`, where it suppresses the -2 note cut — FF8's real legato-equivalent switch (`D0` is a no-op; see 6.2). Unused in the retail census. `[READ-FROM-CODE]` |
+| 1B | Cut-suppression off | `0x8001C868` | 0 | `track+0x30 &= ~0x40`. Unused. `[READ-FROM-CODE]` |
+| 1C | Set key-adjust table | `0x8001DEE0` | 1 | one byte; `player+0x38 = 0x80051824 + operand`. At note start the driver does `key += (s8)*(player+0x38 + key % 12)` (`0x8001BE48..0x8001BE64`), a per-pitch-class semitone correction. The operand is a **raw byte offset** into the table region (four overlapping 12-byte windows fit before the pan-law table at `0x80051854`); retail operands are 2, 9 and 11 (117 Tell Me x2, 313 Love Grows x1), so the windows are deliberately unaligned. Scale-aware transposition/correction. `[READ-FROM-CODE]` + `[READ-FROM-DATA]` |
 | 1D | UseReservedVoices | `0x8001DF10` | 1 | reserved-voice usage |
 | 1E | UseNoReservedVoices | `0x8001DF30` | 1 | clears it |
 | 1F | (unimplemented) | `0x8001DF50` | 0 | generic End |
@@ -953,6 +973,29 @@ It does **not** touch the SPU or the voice struct; the caller re-programmes the 
 new track's register cache immediately afterwards. The victim is "detached" from its tracks, so the
 old note simply stops being updated (and its next note will allocate again).
 
+### 5.3.1 What the steal path re-programs `[READ-FROM-CODE]`
+
+When `0x80015FE0` allocates a voice (fresh, reserved or stolen) it calls
+**`0x80014FFC(voice, &track+0xF4, track+0x10A)`**, which writes, in order:
+
+| SPU register (voice base `0x1F801C00 + voice*16`) | value |
+|---|---|
+| `0x1F801C00` VOL_L | `(s16)cache+0x18` scaled by the region volume (below) & 0x7FFF |
+| `0x1F801C02` VOL_R | `(s16)cache+0x1A` scaled the same way & 0x7FFF |
+| `0x1F801C04` PITCH | `cache+0x10` |
+| `0x1F801C06` SSA | `cache+0x08 >> 3` |
+| `0x1F801C08` ADSR1 | `cache+0x12` |
+| `0x1F801C0A` ADSR2 | `cache+0x14` |
+| `0x1F801C0E` LSAX (repeat address) | `cache+0x0C >> 3` |
+
+and then clears the dirty word `cache+4`. The volume scaling is `regionVol = track+0x10A`:
+if it is **0 the cached volumes are written unchanged** (0 means "no scaling / 1.0"), otherwise
+each side becomes `((s16)cachedVol * regionVol) >> 7`, masked 0x7FFF (`0x80014E50` does the same
+scaling for the per-tick flush). So a *steal* resets the stolen voice completely from the **new**
+track's cache (both volumes, pitch, sample start, ADSR1/2, repeat address) and clears the new
+track's dirty flags; the values the new note needs are then written by the normal note path and the
+next per-tick flush. Nothing of the victim's state survives except that its tracks now have no voice.
+
 ### 5.4 What "priority" actually is `[MEASURED]` + `[READ-FROM-CODE]`
 
 The priority word is **not a musical importance score**. It is an audibility/liveness state:
@@ -1024,6 +1067,40 @@ from voice 0 upward, so under light load voices are used in ascending order and 
 a low-numbered voice for a long time; under pressure the quietest voice is stolen, so the set of
 voices in use rotates.
 
+### 5.6 The second player (alternate / SE) `[READ-FROM-CODE]`
+
+There are **two players** sharing the 24-voice table:
+
+* **BGM player**: track array `0x80070D60`, 32 slots x 0x110; state pointer at `0x80074F08`
+  (struct `0x80073D70`). This is the player every PSF song uses.
+* **second / alternate player**: track array **`0x80072F70`**, **12 slots** x 0x110; pointer stored
+  at **`0x80073C34`**; state block `0x80075028`. The tick swaps `0x80074F08` to
+  `*(u32*)0x80073C34` and calls `0x8001AA28(..., 1)` for it, then restores `0x80074F08 = 0x80073D70`
+  (`0x8001AF10..0x8001AF48`). Its voice-sync pass is `0x800164D8`, which at `0x80016600` calls the
+  **same** allocator `0x80015FE0(a0 = *(0x80073C34), ...)`.
+
+Init (`0x80014B48..0x80014B98`) seeds the 12 slots with `+0xF4 = 12..23` (loop counter `0xC..0x17`
+stored by `0x80014B6C` into `+0xF4`), i.e. the alternate player's slots start out owning the
+**upper half of the global voice table**. Because the allocator and the ageing/steal routines index
+the absolute table at `0x80073CB0`, **`track+0xF4` is always a global hardware voice index 0..23**
+(or 24 = none) for both players — there is no private 0..11 numbering. The initial 12..23 values are
+a static reservation that lets the alternate player start with its own half of the SPU.
+
+This closes docs/65 U-20 / docs/61 §61.5.1's last sub-item. The alternate player is **inactive in
+every PSF trace measured** (`0x80073CA8` stays 0 and no `0x80015FE0` call with `a0 = 0x80072F70`
+occurs), so this verdict is static-only; the code path is shared and unambiguous.
+
+### 5.7 Allocator tie-break exactness `[READ-FROM-CODE]`
+
+* Free test: `lh v0, 4(a1); bnez v0` — a voice is free **exactly when its priority word is 0**
+  (any non-zero, including a negative ENVX sample, is occupied).
+* The free scan is `for (v = 0; v < 24; v++)`, so the **lowest free index wins**.
+* The steal scan (`0x80015F4C`) keeps a running best initialised to `0x7FFF` and replaces it only on
+  **`slt` (strictly less)**, so on equal priorities the **lowest index wins**; it treats `0x7FFF`
+  as not stealable, i.e. a fully active voice is never chosen.
+* Because the ageing pass frees a voice as soon as its sampled ENVX is 0, a priority-0 voice is
+  almost always already free, so the steal path practically takes the quietest *releasing* voice.
+
 ---
 
 ## 6. Effects
@@ -1081,6 +1158,17 @@ are added on top rather than replacing the pitch.
   `track+0x98` ticks, using the same `+0x90/+0x4C` pitch-ramp machinery as A4, with the `+0xE8`
   target adjusted. `[INFERRED: the exact portamento rate unit is "ticks for the whole slide"; the
   block divides by the rate and stores the per-tick step, consistent with A4's length operand]`
+
+**FF8's real legato switch is `FE 1A`/`FE 1B`** `[READ-FROM-CODE]`:
+
+* `FE 1A` (`0x8001C854`): `track+0x30 |= 0x40` -- "suppress the -2 cut".
+* `FE 1B` (`0x8001C868`): `track+0x30 &= ~0x40`.
+* The note path tests this flag at `0x8001BCFC` and sets `track+0x64 = track+0x62` (no cut) when
+  `track+0x60 == 0` and the flag is set. The `track+0x9A` bit-2 "legato" bit that the FF7 driver
+  used is dead code in FF8; the `D0`/`D1` opcodes that would have set it are no-ops. So for a
+  FF7->FF8 conversion, "legato" maps to `FE 1A` (plus, if a span of notes must be joined, the normal
+  `CC` slur latch which suppresses the cut when the next event is a note). `FE 1A`/`FE 1B` are not
+  used by the retail FF8 census (`docs/63`), so this is code-only evidence.
 
 ### 6.3 Transpose, tuning and the transposition table `[READ-FROM-CODE]`
 
@@ -1156,6 +1244,20 @@ Fields: `+0xC4` rate, `+0xC6` running flag, `+0xC8` shape, `+0xCA` depth (`opera
   `+0xF2 = ((+0xCA>>8) * amplitude) >> 15`, dirty `0x03`.
 * `BE` clears the state; `DF` is the depth fade with (length, target).
 
+**`DD`/`DE`/`DF` are DEPTH fades, not rate fades** `[READ-FROM-CODE]` -- this corrects the earlier
+"rate fade" note in docs/63 §63.11 item 4. The three handlers all:
+1. read a length byte (0 => 0x100) and store it as a countdown (`DD`: `track+0xAC`, `DE`: `+0xBE`,
+   `DF`: `+0xCC`);
+2. read a target byte and compute a signed per-tick step into the adjacent field (`DD`: step
+   `track+0xAE = ((target<<8) - track+0xAA) / length`; `DE`: step `+0xC0 = (((target & 0x7F)<<8) -
+   track+0xBC) / length`; `DF`: step `+0xCE = ((target<<7) - track+0xCA) / length`);
+3. the per-tick consumers then add the step to the **depth** field itself while the countdown runs:
+   `0x800153B0` adds `+0xAE` to `+0xAA` (vibrato raw depth, then recomputes `+0xA8`),
+   `0x800154A8` adds `+0xC0` to `+0xBC` (tremolo depth),
+   `0x80015578` adds `+0xCE` to `+0xCA` (pan-LFO depth).
+   The **rate** fields (`+0xA2`, `+0xB6`, `+0xC4`) are not touched by any of the three.
+They are unused by the retail FF8 set, which is why the census could not settle them.
+
 ### 6.7 Volume / expression / pan / fades `[READ-FROM-CODE]`
 
 * `A3` Volume: `track+0x80 = operand << 8`; zeroes the volume-fade counter `+0x82`; dirty `0x03`.
@@ -1195,7 +1297,14 @@ matching dirty bits so the voice is re-programmed:
 
 * `C2` ReverbOn: ORs the track bit into `player+0x40` (BGM) or `0x80075028+0x20` (SE player) and sets
   a global "reverb state dirty" bit (`*(u32*)0x80077288+8 |= 0x100`). `C3` clears the bit.
-* `FE 02` ReverbDepth sets the per-player reverb depth; `FE 03` is its fade. The reverb coefficients
+* `FE 02` ReverbDepth: `player+0x48 = (b1 << 20) | (b0 << 12)` (20-bit depth, 12 fractional bits).
+  If the reverb unit is active (`*(u32*)0x80074F18 != 0`) the handler sets a fixed 0x30-tick glide:
+  `player+0x5A = 0x30`, `player+0x4C = (target - (current & 0xFFFFF000)) / 0x30`; otherwise the new
+  depth is applied directly and the glide counter is cleared.
+* `FE 03` ReverbDepthFade: b0 = duration (0 => 0x100) -> `player+0x5A`; b1/b2 = 20-bit target ->
+  `player+0x4C = (target - (player+0x48 & 0xFFFFF000)) / duration`.
+  The reverb itself is the 24-voice EON mask (`C2`/`C3`); the reverb *preset* is not chosen by
+  sequence opcodes in FF8 (the sequences only change depth). The reverb coefficients
   themselves are a table of PSX presets in the image (FF7's driver has the same seven-preset table;
   FF8's is at the address range reported in the FF7 doc — see open questions for the FF8 address).
 * `CB` ResetVoiceEffects calls NoiseOff + PitchModOff + ReverbOff (0x8001DC64), so it is the "clear
@@ -1205,17 +1314,34 @@ matching dirty bits so the voice is re-programmed:
 
 * Noise: `C4`/`C5` OR/clear the track bit in the player's noise mask (`player+0x3C` BGM /
   `0x80075028+0x1C` SE) and set the "noise dirty" flag (`0x110` in `0x80077288+8`). `AC` sets the
-  noise clock (bits 7..6 mode, bits 5..0 value; absolute or relative, modulo 0x40). `CE`/`CF` add a
-  delayed off/toggle: the operand+1 (0 => 0x101) is stored in `+0xD0` and the per-tick countdown
-  XORs the noise mask bit when it expires (`0x800152C8`-block).
+  noise clock (bits 7..6 mode, bits 5..0 value; absolute or relative, modulo 0x40). `CE` NoiseOnDelay
+  (`0x8001DB7C`) calls **C4 NoiseOn immediately**, then stores `operand+1` (0 => 0x101) in
+  `track+0xD0`; the per-tick block at `0x800152C8` decrements `+0xD0`, and when it reaches 0 it
+  **XORs** the track bit in the player's noise mask (`player+0x1C` for the alternate player's
+  state block) and raises the global "noise dirty" flag `0x110` -- i.e. it turns noise back off
+  after the delay. `CF` NoiseDelayToggle (`0x8001DBC0`) sets the same `+0xD0` countdown **without**
+  enabling noise first: if the noise bit was on, the expiry turns it off; if it was off, the XOR
+  turns it on. So CE = "noise on, off after n", CF = "toggle noise after n".
 * Pitch modulation: `C6`/`C7` OR/clear the pitch-mod mask (`player+0x44` / `0x80075028+0x24`) and
-  set a flag (`0x100`); `D2`/`D3` are its delayed/toggle variants, using `+0xD2` and the
-  `0x8001533C`-block. Pitch-mod is the SPU's per-voice PMON bit (voice N modulates voice N+1).
+  set a flag (`0x100`); `D2` PitchModOnDelay
+  (`0x8001DBF0`) calls **C6 PitchModOn immediately**, then stores `operand+1` (0 => 0x101) in
+  `track+0xD2`; the per-tick block at `0x8001533C` decrements `+0xD2`, and at 0 **XORs** the track
+  bit in the player's pitch-mod mask (`player+0x44`) and raises the global flag `0x100` -- the
+  delayed auto-off. `D3` PitchModDelayToggle (`0x8001DC34`) sets the same `+0xD2` countdown without
+  enabling pitch-mod first (delayed toggle). Pitch-mod is the SPU's per-voice PMON bit (voice N
+  modulates voice N+1). Both unused by the retail set.
 * Side chains: `D4`/`D5` set/clear flag bit `0x10` ("pitch side chain on"), `D6`/`D7` set/clear bit
   `0x20` ("pitch-to-volume side chain on"). Their actual audio effect would be in the layer that
   consumes those bits; the note path and the LFO path read them in the voice-resolution code
   (`0x80015668`-adjacent). `[INFERRED: names follow FF7's command list; exact modulation routing
   unverified]`
+* **Alternate volume/pan parameter path** (FE 0E/0F, FE 17/18) `[READ-FROM-CODE]`: the per-side
+  volume computation has a second copy at `0x80015D40..0x80015E38` which is used when
+  `track+0x24 & 0x200` is set. That copy takes its volume from the high byte of `track+0xDE`
+  (written by `FE 0E`/`FE 0F`) instead of `+0x80`, and adds `track+0x6A` (written by `FE 17`/`FE 18`)
+  to the pan position. `FE 17` also calls ReverbOn. All four are unused by the retail census, so
+  their musical purpose is [INFERRED] as the FF8 equivalent of a secondary/alternate voice layer's
+  volume and pan balance. Nothing in the PSF set uses `track+0x24 & 0x200`.
 * `E0` sets flag bit `0x10000` on the track. No consumer of that bit was found in the functions
   mapped here. `[UNVERIFIED]`
 
@@ -1227,8 +1353,12 @@ inside the note-with-explicit-duration range `0xF0..0xFD`, and `0xF4..0xF9` ther
 overlay commands. The FF8 driver's "second voice layer" is instead a **second sequence player**
 struct (`0x80073CA8`, track-array pointer `0x80073C34`, per-player state `0x80075028`) that the tick
 runs alongside the BGM player (`0x8001AA28(...,1)`) and that has its own voice-sync pass
-(`0x800164D8`). `FE 0B` is the only BGM command that calls into the SE/alternate voice API
-(`0x80017AAC`), and its purpose is unverified.
+(`0x800164D8`). `FE 0B` is the only BGM command that calls into the SE/alternate voice API: the handler
+`0x8001DD1C` reads two u16 relative targets, fills a context block at `0x80074EE8` with
+`{0, 0, pan = track+0x8C>>8, expression = track+0x44>>23}` and calls `0x80017AAC` (the SE
+voice-start routine). Its shape -- two pointers plus the track's current pan and expression -- is a
+**sound-effect/extra-voice trigger**; it is unused by the retail FF8 set, so the exact meaning of the
+two targets is not observable and the name is `[INFERRED]`.
 
 **Consequence for the project:** the FF8 driver does not need FF7's overlay-voice machinery; the
 "overlay" concept from FF7 PSFs does not map. If a FF8 song sounds layered, the layer comes from
@@ -1350,13 +1480,59 @@ Shape pointers `[READ-FROM-DATA]`:
 So 8Cetra's existing `lfo_forms.h` implementation is **directly reusable for FF8 shapes 0..12**; only
 13..15 need new data.
 
+### 8.4.1 Pan-law and gain tables `[READ-FROM-DATA]` + `[READ-FROM-CODE]`
+
+The two tables that turn a track's volume/expression/pan state into the two SPU voice volumes sit
+immediately *before* the LFO forms, so the data region is contiguous:
+
+| address | size | content |
+|---|---|---|
+| `0x80051824` | 48 bytes | 4 overlapping 12-byte signed key-adjust windows (see 8.5); `FE 1C` selects a byte offset into this |
+| `0x80051854` | 512 bytes | **pan law**, 256 signed 16-bit entries: left gain `panLaw[p]`, right gain `panLaw[p ^ 0xFF]`, p = pan position 0..255. Entry 128 (`0x80051954`) is centre and is also the mono-path gain |
+| `0x80051A54` | .. | the 16 LFO shape streams from 8.4 |
+
+The volume composition chain (`0x80015668` head and the `0x800158D0` / `0x80015D40` copies):
+
+```
+gain   = ((track+0x80 volume) >> 8) * (s16) track+0x44-high-word(expression)  >> 7
+gain  +=  (s16) track+0xF0   (tremolo offset)
+pan   =  ((track+0x8C pan) >> 8) + (track+0xF2 pan-LFO offset) + 0x80     ; 0x80015Dxx also adds track+0x6A
+VOL_L =  (gain * panLaw[pan & 0xFF]) >> 15                                 ; -> track+0x10C
+VOL_R =  (gain * panLaw[(pan & 0xFF) ^ 0xFF]) >> 15                        ; -> track+0x10E
+if (*(u32*)0x800728C & 2)   ; stereo/mono global flag
+    VOL_L = VOL_R = (gain * panLaw[128]) >> 15
+```
+
+The per-side values are stored in the track's register cache (`track+0x10C`/`+0x10E`) and written to
+SPU `0x1F801C00`/`0x1F801C02` by the flush `0x80014E50(voice, volL, volR, track+0x10A)`, which
+applies the **region volume** as a final scale: `SPU VOL = ((s16)VOL * regionVol) >> 7` when
+`regionVol != 0`, and an unchanged `VOL & 0x7FFF` when `regionVol == 0` (0 means 1.0). So:
+
+```
+final SPU volume = panLaw[pan] * (volume * expression >> 7 + tremolo) >> 15
+                   * regionVolume (0 => x1) >> 7
+```
+
+with every value masked to 0x7FFF at the SPU write. This closes docs/64 §11 item 7.
+
 ### 8.5 Transposition tables — `0x80051824` (12 signed bytes each)
 
 Reached only via `FE 1C` (selector operand) and read at note start as
 `key += (s8)(table[key % 12])`. The first table (`0x80051824`) starts
 `FF 00 00 00 00 FF 00 FF 00 ...` = mostly 0 with -1 entries, i.e. a small rotation. Dump with
 `handler_summary.out`/`dump_tables.py`; the full set of tables is contiguous and selector-bounded by
-the song data. `[READ-FROM-DATA]` `[UNVERIFIED: how many tables exist — the selector operand's
+the song data. The region is exactly `0x80051824..0x80051853` (48 bytes, immediately before the
+pan-law table); the four 12-byte windows are:
+
+```
++0x00:  0  0  0 -1  0  0  0  0 -1  0 -1  0
++0x0C:  0  0  0 -1  0  0  0  0 -1  0 -1  0
++0x18:  0 +1  0  0  0  0 +1  0 +1  0  0  0
++0x24:  0 +1  0  0  0  0 +1  0 +1  0  0  0
+```
+
+and the retail operands are 2, 9 and 11, i.e. **unaligned windows** of this byte array -- the
+selector is a raw byte offset, not a table index. `[READ-FROM-DATA]` `[UNVERIFIED: how many tables exist — the selector operand's
 range in the census has not been cross-checked here]`
 
 ### 8.6 Voice priority table — `0x80073CB0` (24 x 8 bytes)
@@ -1410,28 +1586,43 @@ sequencer's tables are all in the `0x80051xxx-0x80052xxx` window; the handler co
 
 ## 11. Open items
 
-1. **Second-player voice indexing** — the alternate player's track array (`0x80072F70`, pointer at
-   `0x80073C34`) initialises twelve `+0xF4` values as 12..23; whether it uses a private numbering or the
-   global 24-voice table is unverified (one trace probe settles it). `[UNVERIFIED]`
-2. **`D2`/`D3` semantics** — one-byte operands, handlers `0x8001DBF0`/`0x8001DC34`; the retail set never
-   uses them in a way the trace can classify. `[READ-FROM-CODE, semantics UNVERIFIED]`
-3. **`DD`/`DE`/`DF` rate-fade commands** — each reads a length byte (0 => 256) and sits beside the
-   vibrato/tremolo/pan-LFO handlers; the likely mapping is vibrato-rate / tremolo-rate / pan-LFO-rate
-   fade, not proven. `[INFERRED]`
-4. **`FE 1C`** — reads one byte and stores `0x80051824 + byte` into `player+0x38`; the table's meaning
-   (a condition/pattern selector used by `FE 07`) is not established. `[READ-FROM-CODE, meaning UNVERIFIED]`
-5. **Unused `FE` sub-ops** (`0B..0F`, `13`, `17`, `18`, `1A`, `1B`, `1F`) — handlers exist; the retail
-   census never exercises them (docs/63 §63.4.5).
-6. **`FE 19` unit** — per-note expression fade; the handler advances `track+0x58`/`track+0x88`; the unit is
-   an open question for the lane model.
-7. **Region-volume rule** — the region volume byte becomes `track+0x10A` (0 => 1.0, else value/128); how it
-   composes with track volume and expression in the final SPU volume is not fully traced.
-8. **Overall timing calibration (240 vs 250 Hz)** — see docs/63 §63.8.2. The driver's base interrupt is
-   inferred to be 240 Hz from the PSY-Q constant `0x44E8` (`4233600/17640 = 240`), but the emulator trace
-   measures the clean songs ~4.2 % faster, matching 250/240. The code map cannot settle which is right;
-   it is an oracle-calibration item, not a code-reading item. `[UNVERIFIED]`
-9. **Steal-path register list** — `0x80016280` re-homes tracks and the caller re-programs the voice; which
-   SPU registers are written on the steal path before the new note starts is not enumerated here
-   (docs/63's trace shows the effect, the register list is not claimed).
+### 11.1 Closed this pass
+
+| item | verdict | evidence |
+|---|---|---|
+| Second-player voice indexing (docs/65 U-20) | **CLOSED**: `track+0xF4` is always a **global** voice index 0..23 for both players; the alternate player's array (`0x80072F70`, 12 slots, pointer `0x80073C34`) is merely pre-seeded with 12..23 and uses the same allocator/table | 0x80014B48-0x80014B98 init; 0x80016600 allocator call with `a0 = *(0x80073C34)` |
+| `D2`/`D3` | **CLOSED**: D2 = pitch-mod on with delayed auto-off (`+0xD2 = n+1`, 0=>0x101); D3 = delayed toggle of the pitch-mod mask, does not enable it | 0x8001DBF0 / 0x8001DC34; per-tick 0x8001533C |
+| `DD`/`DE`/`DF` | **CLOSED**: they are **depth** fades (vibrato depth `+0xAA`, tremolo depth `+0xBC`, pan-LFO depth `+0xCA`), not rate fades | 0x8001CF6C / 0x8001D0D0 / 0x8001D1F0; per-tick 0x800153B0 / 0x800154A8 / 0x80015578 |
+| `FE 1C` table meaning | **CLOSED**: a per-pitch-class semitone correction table selected by a raw byte offset; `key += (s8)*(0x80051824 + operand + key%12)`. Retail operands 2, 9, 11. Not used by `FE 07` | 0x8001DEE0; 0x8001BE48; table at 0x80051824 |
+| `FE 07` condition source | **CLOSED (premise corrected)**: `FE 07` compares the **u16 at `player+0x60`** against its operand, not `player+0x38`; no writer of `player+0x60` exists in the driver, so in a PSF (BSS zero) it is 0 and the branch is taken unless the operand is 0 | 0x8001C604; scanner 0x8001B340 |
+| Unused `FE` sub-ops | **CLOSED**: `0B` = SE/extra-voice trigger (two pointer targets + pan/expression -> 0x80017AAC); `0C`/`0D` = reserved skip/no-op; `0E`/`0F` = secondary volume `+0xDE` set/fade; `13`/`1F` = End alias; `17`/`18` = pan-offset `+0x6A` set/fade + ReverbOn; `1A`/`1B` = **real cut-suppression (legato) on/off** | see 4.4 rows with handler addresses |
+| `FE 19` unit | **CLOSED**: per-note. Operands = (start expression s8 <<23, length ticks 0=>256, end expression s8); stashes `+0x58/+0x88/+0x5C`, note start copies them into `+0x44/+0x86/+0x48`, so the fade restarts every note | 0x8001C7C4; 0x8001BEB0-0x8001BED4 |
+| Region-volume rule | **CLOSED**: per-side volume = panLaw(pan) * (volume*expression>>7 + tremolo) >> 15 (table 0x80051854, mono flag 0x800728C bit 2 -> centre entry); region volume `track+0x10A` is applied at the SPU write by 0x80014E50 as `(vol*regionVol)>>7`, with 0 = no scaling | 0x800158D0/0x80015D40 blocks; 0x80014E50; 0x80014FFC |
+| Steal-path register list | **CLOSED**: `0x80014FFC` re-programmes VOL_L, VOL_R, PITCH, SSA, ADSR1, ADSR2, LSAX (repeat address) and clears the dirty word; nothing of the victim survives | 0x80014FFC |
+| Allocator tie-break exactness | **CLOSED**: free = priority exactly 0; free scan lowest index; steal = strictly smallest signed priority, lowest index on ties; 0x7FFF never stolen | 0x80015FE0; 0x80015F4C (`slt`) |
+| D0/D1/CD no-ops | **CLOSED** (previous pass): literal `jr $ra; nop`; the legato function is `FE 1A`/`FE 1B` | 0x8001D4F0/0x8001D4F8/0x8001D500; 0x8001C854/0x8001C868 |
+
+### 11.2 Still open (code map)
+
+1. **`track+0x24` bit `0x200`** -- selects the alternate volume/pan path (secondary volume `+0xDE`,
+   pan offset `+0x6A`) but no writer of that bit was found in the sequence handlers or the note path
+   (it is probably set by the SE voice layer / alternate player init). `[UNVERIFIED]`
+2. **`E0` (flag `0x10000`)** -- no consumer found; the census never uses it. `[UNVERIFIED]`
+3. **`D4..D7` side chains (`0x30` bits `0x10`/`0x20`)** -- set/clear verified; the audible routing
+   (what the "side chain" actually modulates) is not located. `[INFERRED names only]`
+4. **Vibrato offset asymmetry** -- the vibrato application doubles a non-negative pitch offset
+   (`0x80015744..0x80015748`) and not a negative one; the reason (unsigned pitch field vs intended
+   asymmetry) is not established. `[UNVERIFIED]`
+5. **Vibrato persistence** -- no VibratoOff is used by the retail set and the intended reset point is
+   not established (docs/63 §63.11 item 3). `[UNVERIFIED]`
+6. **`track+0x24`, `+0x68`, `+0x6C`, `+0x2C`..`+0x3C` player-area residue** -- a few player/track
+   words are read but their writers were not found; none is needed for playback modelling.
+   `[UNVERIFIED]`
+7. **Timing calibration 240 vs 250 Hz** -- the driver's sub-tick rate is `delta << 2` per VSync frame
+   and the musical tick is gated by the tempo accumulator; whether the emulator's 60 Hz VSync is
+   60.0000 or 59.94 (and how the PSF length tags were authored) is an oracle-calibration item, not a
+   code fact (docs/63 §63.8.2). `[UNVERIFIED at the emulator level]`
+8. **Reverb preset selection** -- sequences only set depth; which code selects the PSX reverb preset
+   (and the preset table address in the FF8 image) was not located. `[UNVERIFIED]`
 
 ---

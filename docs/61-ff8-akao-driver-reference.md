@@ -395,8 +395,11 @@ owner-player pointer (`0x800772F8[voice]`).
 **Two players share the 24 voices:** the BGM player's track array is `0x80070D60` (32 tracks of `0x110` bytes;
 player state `0x80074F08`), and a second (SE / alternate) player has its track array at `0x80072F70` and a
 pointer at `0x80073C34` (state `0x80075028`). The tick entry `0x8001AD60` updates both, then processes their
-track arrays through `0x8001AA28`. **[?]** The alternate player's voice-index base (whether its `+0xF4` values
-are 12..23 or a private numbering) is the one remaining allocator open item (docs/64).
+track arrays through `0x8001AA28`. **Closed (docs/64 §5.6):** `track+0xF4` is a **global** hardware voice index 0..23 for both players.
+The alternate player's 12-slot array (`0x80072F70`, pointer `0x80073C34`) is merely *pre-seeded* with
+12..23 by the init loop `0x80014B48..0x80014B98`, and its sync pass `0x800164D8` calls the same
+allocator `0x80015FE0` (`a0 = *(0x80073C34)`, call site `0x80016600`) which indexes the absolute table
+`0x80073CB0` -- there is no private numbering. The alternate player is inactive in every PSF trace.
 
 **What this means for the user's point 3.** A *track* keeps its assigned voice across its notes
 (`track+0xF4` is not cleared by the note path; the only writers are init, stop-all, the allocator and the
@@ -507,9 +510,14 @@ FF8's extensions:
 | `15` | 2 | **Time signature / meter**: two bytes -> `player+0x68`, `player+0x64`; resets beat counters. PSF-SPU-Player's LATE detector looks for `FE 15` | `0x8001DACC` |
 | `16` | 2 | **Measure**: little-endian u16 -> `player+0x6C`. PSF-SPU-Player's LATE detector looks for `FE 16` | `0x8001DB04` |
 | `19` | 4 | Per-note expression fade | `0x8001C7C4` |
-| `1C` | 1 | one byte indexes the table at `0x80051824`; the resulting pointer is stored in `player+0x38`. **Present in the FF8 set (3 occurrences) even though VGMTrans says it was dropped after SaGa Frontier 2** | `0x8001DEE0`, [V] |
+| `1C` | 1 | one byte is a **raw offset** selecting a per-pitch-class key-adjust window in the byte array at `0x80051824`; stored in `player+0x38`, and at note start the driver adds `(s8)*(player+0x38 + key%12)` to the key -- scale-aware transposition. Retail operands 2, 9, 11 (3 events); VGMTrans says the opcode was dropped after SaGa Frontier 2 but FF8 uses it. **RESOLVED (docs/64 §8.5)** | `0x8001DEE0`, [V] |
 | `1D`, `1E` | 0 | use / do not use reserved voices (player flags at `+0x08`) | `0x8001DF10`, `0x8001DF30` |
-| `0B..0F, 13, 17, 18, 1A, 1B, 1F` | mix | present in the dispatch table but not used by the FF8 set (`13`, `1F` are generic end); names to be confirmed against the FF7 table | [D], census [V] |
+| `0B` | 2 u16 | SE / extra-voice trigger: two relative targets, sets the extra context `0x80074EE8` (pan/expression) and calls `0x80017AAC` | `0x8001D680`, [D] |
+| `0C`, `0D` | 0 | reserved skip / no-op | [D] |
+| `0E`, `0F` | 1 / 2 | set / fade the secondary volume `track+0xDE` | [D] |
+| `13`, `1F` | 0 | generic end aliases | [D] |
+| `17`, `18` | 1 / 2 | set / fade the pan offset `track+0x6A` (and ReverbOn) | [D] |
+| `1A`, `1B` | 0 | **legato on / off: the real cut-suppression switch** (`track+0x30` bit `0x40`, tested at `0x8001BCFC`). Retail FF8 never emits them; `D0`/`D1`/`CD` are dead no-ops, so this pair is FF8's only working legato encoding. **RESOLVED (docs/64 §6)** | [D], census [V] |
 
 ### Executor behaviour and track state
 
@@ -580,7 +588,8 @@ mandatory, not cosmetic.
 |---|---|---|---|
 | Pitch slide (`A4`) | 12 | **1** (208 Unrest) | lengths 4–6 ticks, ±1 and −3/−4/−5 semitones |
 | Slur (`CC`/`CD`) | 271 | **16** | top: 212a/212b Fithos (76 each), 104a/b Don't Be Afraid, 105 The Winner, 201 My Mind, 319 Residents |
-| Legato | 79 | 5 | 901 The Landing, 212a/b Fithos, 105 The Winner, 114 Breezy |
+| `D0`/`D1` reserved | 79 | 5 | 901 The Landing, 212a/b Fithos, 105 The Winner, 114 Breezy — **inert no-ops** (FF7's LegatoOn/Off slots) |
+| Legato (`FE 1A`/`1B`) | **0** | **0** | the real cut-suppression switch exists and works (docs/64 §6), but no retail FF8 sequence uses it |
 | Vibrato (`B4`/`B5`) | 402 | **42** | no VibratoOff anywhere; delay 48 is the common setting |
 | Tremolo (`B8`/`B9`) | 10 | **1** (213 Intruders) | present but exotic |
 | Pan LFO (`BC`/`BD`) | 6 | **1** (301 The Spy) | present but exotic |
@@ -701,12 +710,16 @@ Product rule: decode/display/play at 240; scale oracle timestamps by 250/240 whe
 
 ## 61.9 Open questions this document is tracking
 
-1. ~~Opcode table and note encoding~~ — **RESOLVED in §61.6**. Remaining: exact semantics of
-   `D2/D3/DA/DB/DC/DD/DE/DF` and a handful of `FE` sub-ops (`0B..0F/13/17/18/1A/1B`), and the
-   `0xFE 06/08/09` jump-graph traversal for the full event census (docs/63/64).
+1. ~~Opcode table and note encoding~~ — **RESOLVED in §61.6**. Remaining: only the
+   `0xFE 06/08/09` jump-graph traversal for the full event census (docs/63/64). **Closed 2026-10-17
+   (docs/64 §6/§9):** `D2`/`D3` are pitch-mod "on with delayed off"/"delayed toggle" (counter
+   `+0xD2`); `DD`/`DE`/`DF` are **depth** fades of vibrato/tremolo/pan-LFO (fields `+0xAA`/`+0xBC`/
+   `+0xCA`, not the rate fields); `FE 0B` is an SE/extra-voice trigger; `FE 0C`/`0D` are reserved
+   no-ops; `FE 0E`/`0F` set/fade the secondary volume `+0xDE`; `FE 17`/`18` set/fade the pan offset
+   `+0x6A` plus ReverbOn; `FE 1A`/`1B` are the real cut-suppression (legato) switch.
 2. ~~Voice priority algorithm~~ — **RESOLVED in §61.5.1**: free-lowest-index, then steal the voice with the
    lowest current envelope level (ENVX), drop-and-report on failure; tracks keep a voice until stolen. One
-   remaining sub-item: the alternate player's voice-index base.
+   alternate player's voice-index base is **resolved** (global numbering, docs/64 §5.6).
 3. ~~Articulation id remap~~ — **RESOLVED**: `0x8001B400`'s `0x400` flag never occurs in the FF8 set (dormant);
    the live path is the `0x8001C280` program→art mapping described in §61.3.
 4. ~~desc[2]/desc[4] residual~~ — **RESOLVED** (docs/62): `desc[4] = 0x40 + 0x10*nArts + sampleSize − trailing
@@ -716,8 +729,10 @@ Product rule: decode/display/play at 240; scale oracle timestamps by 250/240 whe
    to be folded in, including the effects the retail arrangements never use.
 6. ~~The 13 MB claim~~ — **CONFIRMED** (docs/62): 12.86 MiB of unique sample data (13.49 MB), 15.06 MiB nominal.
    Per-song ARAM peak is 83.5 % of 512 KiB, so no song exceeds the hardware.
-7. **`0xFE 1C`** occurs in FF8 although VGMTrans says it was dropped after SaGa Frontier 2 — what it does, and
-   whether FF8's use of it differs from the older games.
+7. ~~**`0xFE 1C`** meaning~~ — **RESOLVED (docs/64 §8.5)**: a per-pitch-class
+   key-adjust window selector (raw byte offset into `0x80051824`; note start adds the signed byte at
+   `window + key%12` to the key). Retail operands 2/9/11. VGMTrans's "dropped after SaGa Frontier 2"
+   note is wrong for FF8.
 8. ~~ADSR sustain field provenance~~ — **RESOLVED**: song 102 carries `0xB1` sustain-rate 63 (17 tracks) and
    `0xAD` attack-rate 32 (5 tracks); the ADSR opcodes set the gates and overwrite the track words, region bytes
    apply only when the gate is clear (docs/62 §9.3, three traces).
@@ -803,17 +818,24 @@ envelope, and key-on is a rising edge, not a set bit.
    direct-art selection that bypasses the instrument bank, so the importer must take the union of region, drum
    and direct arts (docs/62 §9.6).
 7. *FF1–7 → FF8: one sample per instrument by default, dynamic channeling on, all effects mapped* — the plan's
-   D4/A1–A10 and §7.1/§7.3 rule sheets state it exactly, including that FF8 has no working legato command
-   (D0/D1/CD are no-ops) so the 2A03 importer must not emit it.
+   D4/A1–A10 and §7.1/§7.3 rule sheets state it exactly. **Legato correction (2026-10-17, docs/64 §6):** FF8's
+   `D0`/`D1`/`CD` really are `jr $ra` no-ops, but FF8 *does* have a working legato switch — **`FE 1A`/`FE 1B`
+   set/clear `track+0x30` bit `0x40`, which suppresses the FF7 `delta-2` note cut**. No retail FF8 sequence
+   emits it, which is why the census counts it as unused. So the 2A03/FF7 importer must NOT emit `D0`/`D1`, and
+   SHOULD emit `FE 1A`/`FE 1B` when it needs legato semantics; the cut is real and legato can defeat it.
 
 **What would change in product code when implementation starts (none changed in this round).**
-`config::driver.h`'s FF8 comment needs the U-18 correction ("the cut exists; the legato command does not");
-`legatoClaimsAreHonest` needs the same wording; the FF8 row stays `legatoMode = false`. The plan's Phase 1–3
+`config::driver.h`'s FF8 comment needs the U-18 correction: the note cut is real, `D0`/`D1`/`CD` are no-ops,
+and the legato encoding is `FE 1A`/`1B`. Consequently the FF8 row should be `legatoMode = true` (the driver can
+express legato; the plan emits `FE 1A`/`1B`), and `legatoClaimsAreHonest` should say that. The plan's Phase 1–3
 file list (§8) is the implementation contract.
 
 **Remaining unknowns, each with a resolver, none blocking Phase 1.**
-* Code-level: alternate-player voice indexing; `D2/D3`; `DD/DE/DF` exact semantics; `FE 1C`; unused FE
-  sub-ops; `FE 19` unit; region-volume composition; steal-path register list (docs/64 §11).
+* Code-level: **all of the docs/64 §11 code-reading items are closed** (alternate-player
+  voice indexing, `D2`/`D3`, `DD`/`DE`/`DF`, `FE 1C`, unused FE sub-ops, `FE 19` unit, region-volume
+  composition, steal-path register list, allocator tie-break). Still code-open: `track+0x24 & 0x200`
+  selection, `E0` flag `0x10000`, `D4..D7` side-chain routing, vibrato offset asymmetry, reverb preset
+  selection (docs/64 §11.2).
 * Measurement: **tick calibration 240 vs 250 Hz** (docs/63 §63.8.2, U-23 in docs/65) — the only measurement
   conflict in the set; resolve with one 908 trace plus one loop period.
 * Corpus bookkeeping: four merged Celebration files are one payload (U-24) — de-duplicate by content.
