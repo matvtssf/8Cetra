@@ -1,0 +1,7 @@
+# Audit 04 H-02: keep generated data and build products out of recursive searches.
+# ripgrep and ag honour .ignore; editors and `Select-String -Recurse` do not, so AGENTS.md 6a says the same.
+scratch/
+dist/
+build*/
+legacy/
+*.obj

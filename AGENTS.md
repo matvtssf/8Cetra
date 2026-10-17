@@ -151,6 +151,15 @@ So:
 - If an edit fails to apply, **confirm by reading the file** before assuming it landed. Silent no-op edits
   happened more than once here (a `String.Replace` that matched nothing and reported success).
 
+### 6a. Never run recursive searches over the generated-data directories (audit 04 H-02)
+
+`scratch/` is ~3 GB (multi-hundred-MB JSONL traces), `dist/` holds ~2 GB of zips, and `build*/` holds several
+GB of objects. A `Select-String -Recurse`, `rg` or `Get-ChildItem -Recurse` from the repository root reads
+those before it reaches source, which is slow and is how a search for a symbol ends in an emulator trace.
+Scope searches to `core/`, `ui/`, `tests/`, `tools/`, `docs/` (or use the glob/grep tools, which take an
+explicit path), and leave `legacy/` alone unless the question is about the retired shell. The repository's
+`.ignore` lists these for tools that honour it. Audit report 00 section 2 records the sizes.
+
 ## 7. Verification bar for this project
 
 Leave the tree in this state before reporting done:

@@ -16,14 +16,20 @@
 # licence is still open, which is also why nothing here claims to be a release.
 #
 # Usage:
-#   pwsh -File tools/package_dist.ps1                       build, package, verify, zip
+#   pwsh -File tools/package_dist.ps1                       build build-ui, package, verify, zip
 #   pwsh -File tools/package_dist.ps1 -NoZip                stop after the verified folder
 #   pwsh -File tools/package_dist.ps1 -BuildDir build-ui    package an existing build tree
+#
+# AUDIT 04 H-03: the default used to be `build-release`, an OLD tree linked against Qt 6.9.3, while the
+# deployed runtime is resolved as 6.12.0. Packaging now defaults to the canonical build-ui tree AND refuses
+# a tree whose CMake cache was configured against a different Qt kit, so a minor-version mismatch cannot be
+# shipped silently.
 
 [CmdletBinding()]
 param(
     # Build tree to take akseq-qt.exe from. Rebuilt from the current sources before packaging.
-    [string]$BuildDir = 'build-release',
+    # Defaults to the canonical tree (H-03); any other tree is accepted only if its Qt kit matches.
+    [string]$BuildDir = 'build-ui',
     # Output root. The package lands in <DistDir>\8Cetra, the zip beside it.
     [string]$DistDir  = 'dist',
     # Name of the packaged executable. The product name, so the tester sees "8Cetra" and not "akseq-qt".
@@ -64,6 +70,26 @@ $qtBin    = Join-Path ($qtPrefix -replace '/', '\') 'bin'
 Write-Host "DEBUG_QT qtPrefix=$qtPrefix qtBin=$qtBin"
 $srcExe   = Join-Path $build 'ui\akseq-qt.exe'
 $pkg      = Join-Path $repo (Join-Path $DistDir '8Cetra')
+
+# AUDIT 04 H-03: THE DEPLOYED KIT MUST BE THE ONE THE EXE WAS LINKED AGAINST. The audit found four build
+# trees, three on Qt 6.9.3, while windeployqt came from 6.12.0 -- a minor-version mismatch that can be a start
+# failure or a subtle ABI mismatch. The cache names the Qt the tree was configured with; compare it to the kit
+# that will be deployed and refuse a mismatch instead of shipping it.
+if (-not (Test-Path -LiteralPath $srcExe)) {
+  Fail "no shell at $srcExe -- build it first: cmake --build $BuildDir --target akseq-qt (or pass -BuildDir)"
+}
+$cachePath = Join-Path $build 'CMakeCache.txt'
+if (-not (Test-Path -LiteralPath $cachePath)) { Fail "no CMakeCache.txt in $build; cannot prove which Qt kit the exe was linked against" }
+$prefixLine = Select-String -LiteralPath $cachePath -Pattern '^CMAKE_PREFIX_PATH:[A-Z]+=(.*)$' | Select-Object -Last 1
+if (-not $prefixLine) { Fail "CMAKE_PREFIX_PATH is absent from $cachePath; cannot prove the Qt kit (reconfigure the tree)" }
+$configuredKits = ($prefixLine.Matches[0].Groups[1].Value -split ';') |
+                  Where-Object { $_ -match 'Qt' } |
+                  ForEach-Object { ($_ -replace '\\', '/').TrimEnd('/').ToLowerInvariant() }
+$wantKit = $qtPrefix.ToLowerInvariant()
+if (-not ($configuredKits | Where-Object { $_ -eq $wantKit })) {
+  Fail ("$build was configured against Qt '$($configuredKits -join ', ')', but packaging deploys '$qtPrefix'. " +
+        "Reconfigure $build with -DCMAKE_PREFIX_PATH=$qtPrefix, or delete it and rebuild; refusing to mix Qt versions.")
+}
 
 # RESOLVES THE QT KIT EVERY TIME IT IS ASKED, because a script-scope variable holding it turned out to be
 # EMPTY by the time the deploy step ran (measured: `$qtBin` printed at setup and was null at the call site).
