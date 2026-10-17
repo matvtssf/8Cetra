@@ -286,7 +286,181 @@ over time with no per-track fixed assignment. The *rule* (priority source, tie-b
 
 ---
 
-## 61.6 FF7 vs FF8 at a glance
+## 61.6 The sequence language and its executor — verified
+
+This section is the most important finding of the round, and it settles the user's working hypothesis:
+**FF8's sequence language is FF7's language plus extensions.** The names, order, operand widths and semantics
+of `0xA0..0xCF` are the same as FF7's; FF8 adds `0xD0..0xE0` and uses the `0xFE` sub-opcode space for global
+commands. All addresses below are VMA in the base image and were read out of the driver.
+
+### Note encoding
+
+**[D]** The per-track event executor is `0x8001BAA8(track, trackMask)`; it reads one opcode byte from
+`*(track+0x00)` (the stream pointer) and:
+
+| byte | meaning | evidence |
+|---|---|---|
+| `0x00..0x82` | note: `pitchClass = b / 11`, `durationIndex = b % 11` | duration table at `0x800517D8` is exactly FF7's `{192,96,48,24,12,6,3,32,16,8,4}`; the note path divides by 11 (`0xBA2E8BA3` magic) and multiplies by 12 to get a key |
+| `0x83` | note (B, duration index 10) — last normal note, not a tie | same rule |
+| `0x84..0x8E` | tie, extends the previous note | `0x8001BC40` compares the classification against `0x84` |
+| `0x8F..0x99` | rest | same |
+| `0x9A..0x9F` | undefined; the driver returns them without operand handling, and the census finds **zero** occurrences | [V] |
+| `0xF0..0xFB` | note **with explicit length**: `noteByte = (op - 0xF0) * 11`, then one length byte | executor `0x8001BB2C..0x8001BB54`; 10,326 occurrences across the set [V] |
+| `0xFC` | tie with explicit length | scanner classifies it as `0x84` |
+| `0xFD` | rest with explicit length | scanner classifies it as `0x8F` |
+| `0xFE` | sub-opcode (global commands), see below | executor + table `0x80052818` |
+| `0xFF` | rewritten to `0xCA` before dispatch (loop/end-of-track handling) | executor `0x8001BB58` |
+
+The "with explicit length" extension is what VGMTrans calls `op_note_with_length` for versions >= 3.0. Its
+existence, and the unchanged 11-entry duration table, are why FF8 note streams look like FF7 streams with
+occasional two-byte notes.
+
+### Command bytes `0xA0..0xEF`
+
+**[D]** Dispatch table `0x80052698`, 96 entries, index `opcode - 0xA0`; handlers called with the track mask in
+`a1`. The **total event length** (including the opcode byte) comes from the driver's own table at
+`0x800516F8` (96 bytes; `0` marks a scanner-special opcode). Payload length = value - 1.
+
+`0xA0..0xCF` is **FF7's table, unchanged**, which is a strong, direct confirmation of the user's "FF8 is the
+accumulation of earlier drivers" reading:
+
+```
+A0 End (0)            A1 ProgramChange (1)    A2 NextNoteLength (1)   A3 Volume (1)
+A4 PitchSlide (2)     A5 Octave (1)           A6 OctaveUp (0)         A7 OctaveDown (0)
+A8 Expression (1)     A9 ExpressionFade (2)   AA Pan (1)              AB PanFade (2)
+AC NoiseClock (1)     AD AdsrAttackRate (1)   AE AdsrDecayRate (1)    AF AdsrSustainLevel (1)
+B0 AdsrDecaySustain (2) B1 AdsrSustainRate (1) B2 AdsrReleaseRate (1) B3 ResetAdsr (0)
+B4 Vibrato (3)        B5 VibratoDepth (1)     B6 VibratoOff (0)       B7 AdsrAttackMode (1)
+B8 Tremolo (3)        B9 TremoloDepth (1)     BA TremoloOff (0)       BB AdsrSustainMode (1)
+BC PanLfo (2)         BD PanLfoDepth (1)      BE PanLfoOff (0)        BF AdsrReleaseMode (1)
+C0 Transpose (1)      C1 TransposeRel (1)     C2 ReverbOn (0)         C3 ReverbOff (0)
+C4 NoiseOn (0)        C5 NoiseOff (0)         C6 PitchModOn (0)       C7 PitchModOff (0)
+C8 LoopStart (0)      C9 LoopUntil (1)        CA LoopAgain (0)        CB ResetVoiceEffects (0)
+CC SlurOn (0)         CD SlurOff (0)          CE NoiseOnDelay (1)     CF NoiseDelayToggle (1)
+```
+
+(Operand counts in parentheses are the FF7 counts from docs/10 and agree with FF8's length table, except the
+scanner-special loop/jump opcodes whose operands the scanner consumes itself.)
+
+FF8's extensions:
+
+| Opcode | Len | Semantics (handler address) | Confidence |
+|---|---|---|---|
+| `D0`, `D1` | 0 | no-ops (`0x8001D4F8`, `0x8001D500`) — but they do occur in real streams, so they must be preserved by an encoder | [D]+[V] |
+| `D2` | 1 | `0x8001DBF0`, reads one byte, interacts with global state | [?] |
+| `D3` | 1 | `0x8001DC34`, reads one byte, compares with a state field | [?] |
+| `D4`, `D5` | 0 | set / clear track flag bit `0x10` at `track+0x30` | [D] |
+| `D6`, `D7` | 0 | set / clear track flag bit `0x20` at `track+0x30` | [D] |
+| `D8` | 1 | tuning: signed byte -> `track+0xE6`, multiplies the track's current pitch base | [D] |
+| `D9` | 1 | tuning: signed byte added to `track+0xE6` | [D] |
+| `DA`, `DB` | 1 / special | write / clear `track+0x98` | [D] |
+| `DC` | 1 | signed byte -> `track+0xD6` | [D] |
+| `DD`, `DE`, `DF` | 0 | read a length byte (0 => 256) and sit immediately beside the vibrato / tremolo / pan-LFO handlers — almost certainly vibrato-rate / tremolo-rate / pan-LFO-rate fades | [I], handlers `0x8001CF6C` / `0x8001D0D0` / `0x8001D1F0` |
+| `E0` | 0 | sets track flag bit `0x10000` at `track+0x30` | [D] |
+| `E1..0xFF` | — | all map to `0x8001DF50` (generic end/unsupported); treat as end of track | [D] |
+
+### `0xFE` sub-opcodes (global commands)
+
+**[D]** Dispatch table `0x80052818` (32 handlers); payload sizes after the sub-opcode byte come from
+`0x80051758`. Confirmed by the handlers' own reads:
+
+| Sub | Payload | Semantics | Evidence |
+|---|---|---|---|
+| `00` | 2 | **Tempo**: little-endian u16 stored in the high half of the player tempo word (`player+0x20`); timer reload | `0x8001C39C`; trace tempo / PSF-SPU-Player's LATE detector looks for exactly `FE 00 + u16` |
+| `01` | 3 | Tempo fade: length (0 => 256) + 2-byte delta | `0x8001C3E8` |
+| `02` | 2 | Reverb depth: two bytes -> reverb volume registers; resets `player+0x5A` | `0x8001C490` |
+| `03` | 3 | Reverb depth fade | `0x8001C530` |
+| `04` | 1 | Drum on (V2): requires `player+0x34` drum-set pointer; sets track flag bits | `0x8001DA7C` |
+| `05` | 1 | Drum off | `0x8001DAB4` |
+| `06` | 2 | Unconditional jump: `s16` LE added to the operand address | `0x8001C5D8` |
+| `07` | 3 | Conditional jump: condition byte + `s16` LE target, compares a player counter | `0x8001C604` |
+| `08` | special | Loop branch: count byte (0 => 256) + `s16` LE target; loops until the loop counter reaches count | `0x8001D8D0` |
+| `09` | special | Loop break: same shape, breaks out of the loop when the counter matches | `0x8001D93C` |
+| `0A` | 1 | Program change with no attack (instrument change without retriggering the envelope) | handler `0x8001CB1C` |
+| `10`, `11` | 1 / 0 | allocate / free reserved voices | `0x8001D7D0`, `0x8001D7E4` |
+| `12` | 1 | Volume fade: length (0=>256) + target volume | `0x8001C684` |
+| `14` | 1 | Program change with key split (V2): selects an instrument through the key-split table | `0x8001CBA4` |
+| `15` | 2 | **Time signature / meter**: two bytes -> `player+0x68`, `player+0x64`; resets beat counters. PSF-SPU-Player's LATE detector looks for `FE 15` | `0x8001DACC` |
+| `16` | 2 | **Measure**: little-endian u16 -> `player+0x6C`. PSF-SPU-Player's LATE detector looks for `FE 16` | `0x8001DB04` |
+| `19` | 4 | Per-note expression fade | `0x8001C7C4` |
+| `1C` | 1 | one byte indexes the table at `0x80051824`; the resulting pointer is stored in `player+0x38`. **Present in the FF8 set (3 occurrences) even though VGMTrans says it was dropped after SaGa Frontier 2** | `0x8001DEE0`, [V] |
+| `1D`, `1E` | 0 | use / do not use reserved voices (player flags at `+0x08`) | `0x8001DF10`, `0x8001DF30` |
+| `0B..0F, 13, 17, 18, 1A, 1B, 1F` | mix | present in the dispatch table but not used by the FF8 set (`13`, `1F` are generic end); names to be confirmed against the FF7 table | [D], census [V] |
+
+### Executor behaviour and track state
+
+**[D]** `0x8001BAA8` executes commands until it reaches a note-like event, then calls the lookahead helper
+`0x8001B1F4(track)`, which scans forward (skipping commands with the same length table, following the loop
+opcodes it understands) to classify the *next* note event as note / tie / rest. The classification drives the
+note-length cut, exactly as in FF7 (docs/10 §10.5): the sounding length is `length - 2` unless the next event is
+a tie or slur/legato is on. Then it starts the note and returns; the tick advances the stream only on note
+events.
+
+Track-structure anchors read so far (offsets in the track object):
+
+| Offset | Meaning | Evidence |
+|---|---|---|
+| `+0x00` | current stream pointer (commands advance it) | executor |
+| `+0x04` | loop-start pointer stack (4 entries) | C8 handler `0x8001D7EC` |
+| `+0x14` | instrument-set pointer for the current program (resolved from the 16-entry table) | `0x8001B460..0x8001B4B8` |
+| `+0x28` | current pitch base used by the tuning handlers and pitch math | D8/D9 handlers, pitch code |
+| `+0x2C` | pitch fraction | `0x8001C0E4` region |
+| `+0x30` | track flags (drum bit `8`, effect enables, `0x40` legato-ish, `0x10`/`0x20` set by D4..D7, `0x10000` by E0) | executor + handlers |
+| `+0x60` | "voice is currently owned/active" flag | note path `0x8001BCE4` |
+| `+0x62` | current note length (ticks) | note path |
+| `+0x64` | sounding length (what the key-off scheduler uses) | note path |
+| `+0x66` | current articulation id after the `0x8001B400` remap | `0x8001B510` |
+| `+0x6E` | event counter | executor |
+| `+0x70` | four u16 loop counters | C8/C9/FE 08/09 |
+| `+0x80` | volume (`u8 << 8`) | A3 handler |
+| `+0x94` | pitch-slide amount | A4 handler |
+| `+0x98` | state written by DA/DB | handlers |
+| `+0x9A` | effect flags (bit 1 = slur-on from CC, bit 2 = ...; cleared on note end) | CC/CD handlers, executor |
+| `+0xD4` | current loop layer (0..3) | C8/C9 |
+| `+0xD6` | written by DC | DC handler |
+| `+0xD8` | note-length override area (read by note path) | `0x8001BC14` |
+| `+0xE6` | tuning value written by D8/D9 | handlers |
+| `+0xE8` | key-range / transposition field used by instrument search | `0x8001B444` |
+| `+0xF8` | dirty/enable flags (`0x4000` set on note start) | note path |
+| `+0xFC` | sample start address for the current articulation (SPU address, copied from the art table) | `0x8001B52C` |
+| `+0x100` | loop address for the current articulation | `0x8001B538` |
+| `+0x106` | composed ADSR1 | `0x8001B564` |
+| `+0x108` | composed ADSR2 | `0x8001B5A4` |
+| `+0x10A` | region volume (0 => 1.0) | `0x8001B674` |
+
+### Independent walker result
+
+**[V]** A linear walker built from the driver's length tables (scratch/ff8/lead/walk.py) and run over all 86
+`.psf` files decodes **1,376 tracks, 180,697 events, 83,414 notes, 0 unknown opcodes, 0 overruns**; the only
+walk terminator it does not follow is `FE 06` (unconditional jump, 1,171 tracks are loop-backs), which is why
+the event total is a lower bound until the census teammate resolves the jump graph. Commands actually used by
+the retail set include the vibrato, tremolo, pan-LFO, slur, pitch-slide, loop and tuning families — so the
+user's "few synthetic effects audible" is a statement about the *arrangements*, not about the driver: the
+commands are present and exercised.
+
+---
+
+## 61.7 Timing, tempo and transport
+
+**[D]** `FE 00` writes a little-endian u16 tempo into the high half of the player's tempo word
+(`player+0x20`), and the timer derives tick length from it. **[V/D]** The conversion for the late AKAO family
+is `BPM = tempo / 218.453333...` (FF7: `/ 214.998204...`). The tempo word is exactly what PSF-SPU-Player's
+LATE detector reads (`FE 00 + u16` within the first track), which is also how the player classifies FF8 as
+`driver_type=2` (AKAO_LATE).
+
+**[D]** `FE 15` (meter) stores beats-per-measure/denominator and resets the beat and tick counters; `FE 16`
+(measure) stores the measure number. Their player-state offsets (`+0x64`, `+0x68`, `+0x6C`) sit next to the
+tempo word (`+0x20`), the beat/tick/measure counters that PSF-SPU-Player heuristically finds at
+`base-2/+0/+2/+4/+6` — which is the **FF7 AkaoPlayer layout** (docs/66 §5.5). FF8 therefore keeps FF7's
+player-state structure, which is the strongest external evidence for the "FF7 driver plus extensions" model,
+alongside the identical `0xA0..0xCF` table.
+
+**[I]** The tick source is a PSX timer/Root Counter interrupt; PSF-SPU-Player's LATE detection expects the
+`FE 00/15/16` trio in the first track, which is how the retail sequences initialise transport at startup.
+
+---
+
+## 61.8 FF7 vs FF8 at a glance
 
 | Dimension | FF7 (`VERSION_1_0`) | FF8 (`VERSION_3_1`) | Evidence |
 |---|---|---|---|
@@ -304,25 +478,29 @@ over time with no per-track fixed assignment. The *rule* (priority source, tie-b
 
 ---
 
-## 61.7 Open questions this document is tracking
+## 61.9 Open questions this document is tracking
 
-1. **Opcode table and note encoding for VERSION_3_1.** VGMTrans's map is a hypothesis; its version
-   auto-detection actually falls back to `VERSION_3_2` for FF8 PSFs (no `album` tag), so its 0xFE sub-op and
-   E4/E5/E6 readings are not trustworthy for FF8. Driver handler mapping is docs/64, stream census is docs/63.
+1. ~~Opcode table and note encoding~~ — **RESOLVED in §61.6** from the driver's own dispatch and length
+   tables. Remaining: exact semantics of `D2/D3/DA/DB/DC/DD/DE/DF` and a handful of `FE` sub-ops
+   (`0B..0F/13/17/18/1A/1B`), and the `0xFE 06/08/09` jump-graph traversal for the full event census.
 2. **Voice priority algorithm and stealing rule** (docs/64): where the priority comes from, what happens on
-   release tails, whether frame-quantised round-robin or lowest-index-first.
+   release tails, whether frame-quantised round-robin or lowest-index-first. This is now the single most
+   important unknown for the input driver and the plan.
 3. **Articulation id remap at `0x8001B400`** and its interaction with the three collections.
 4. **desc[2] / desc[4] residual** on a handful of songs (0x10..0x30 discrepancy), and why art records 21..63 in
    song 102 are duplicates of art 21 (placeholder samples).
-5. **Effect completeness:** every AKAO opcode from the FF7 table must be located in the FF8 driver and its FF8
-   encoding identified, including effects that are inaudible in the retail soundtrack. docs/63/64.
+5. **Effect completeness:** the commands are present and exercised (vibrato, tremolo, pan LFO, slur,
+   pitch-slide, tuning, loops), but per-song usage and the audible rendering of each still need the census
+   (docs/63) and handler-level semantics (docs/64), including effects the retail arrangements do not use.
 6. **The 13 MB claim** and the real per-song ARAM demand (docs/62 census).
 7. **Exact sample-slot allocation** (SPU destination addresses) and whether any songs exceed 512 KiB of
    simultaneous samples.
+8. **`0xFE 1C`** occurs in FF8 although VGMTrans says it was dropped after SaGa Frontier 2 — what it does, and
+   whether FF8's use of it differs from the older games.
 
 ---
 
-## 61.8 Reference index
+## 61.10 Reference index
 
 | Doc | Contents |
 |---|---|
