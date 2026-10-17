@@ -339,8 +339,8 @@ NesBankSample synthesizeNesKick(double sampleRate, double widthMs, int amplitude
     peak = std::max(peak, std::abs(value));
   }
 
-  // The bank's contract: a sample's peak IS its amplitude. The recording arrives at 30455 of a possible
-  // 32767, so this is the one gain applied - about +0.4 dB at the usual 32000 - and no more.
+  // The bank's contract: a sample's peak IS its amplitude. The recording arrives at full scale (32767)
+  // after doubling the amplitude per user request, so this normalizes to the requested amplitude.
   const double scale = peak > 0.0 ? static_cast<double>(amplitude) / peak : 0.0;
   sample.pcm.reserve(count);
   for (const double value : resampled) sample.pcm.push_back(clampToPcm(value * scale));

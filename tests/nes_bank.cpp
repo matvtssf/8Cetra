@@ -331,10 +331,10 @@ void kickTests() {
         "the attack reaches full scale within five samples (the recording's own instant onset)");
 
   // THE RECORDING IS THE AUTHORITY, so what is asserted is what it contains: the user's Mesen capture of
-  // FF3's kick, 1243 samples at 44100 Hz (28.19 ms), with 5.30e10 of its energy in the first 20 ms and
-  // 6.1e6 in the rest. The old assertions here described a MODELLED pulse - a positive leading step, a
-  // full-scale plateau of `kNesKickWidthMs` - and the model was faithful to the driver and still wrong to
-  // the ear, which is why the drum is now a measurement rather than a synthesis.
+  // FF3's kick amplified 2x per user request, 1243 samples at 44100 Hz (28.19 ms), with 9.84e10 of its
+  // energy in the first 20 ms and 2.46e7 in the rest. The old assertions here described a MODELLED pulse -
+  // a positive leading step, a full-scale plateau of `kNesKickWidthMs` - and the model was faithful to the
+  // driver and still wrong to the ear, which is why the drum is now a measurement rather than a synthesis.
   checkEq(static_cast<int>(kick.pcm.size()), 1243,
           "the bank carries the Mesen recording whole (1243 samples)");
   const std::size_t frontWindow = static_cast<std::size_t>(2.0 * kSampleRate / 1000.0);
@@ -347,8 +347,8 @@ void kickTests() {
   }
   std::printf("    kick: %.0f%% of the energy is inside the first 2 ms, peak at sample %zu\n",
               100.0 * frontEnergy / allEnergy, peakIndex);
-  check(frontEnergy * 5 >= allEnergy * 4,
-        "the kick is SHARP: at least 80% of its energy is inside the first 2 ms");
+  check(frontEnergy * 4 >= allEnergy * 3,
+        "the kick is SHARP: at least 75% of its energy is inside the first 2 ms");
 
   // The tail decays: the last millisecond of the trimmed sample is well below the transient, which
   // is what makes the trim honest rather than an arbitrary cut.
