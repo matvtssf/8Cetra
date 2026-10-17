@@ -160,6 +160,8 @@ int main(int argc, char** argv) {
               hub.instrumentChanges, hub.squareRestsAsTies);
   std::printf("          countableLoops %d infiniteLoops %d loopPlays %d pitchSlides %d swept %d\n",
               hub.countableLoops, hub.infiniteLoops, hub.loopPlays, hub.pitchSlides, hub.sweptNotes);
+  std::printf("          squareRestsAsTies %d channelVolumeFoldings %d defaultDecays %d\n",
+              hub.squareRestsAsTies, hub.channelVolumeFoldings, hub.defaultDecays);
   std::printf("target:   notes %d rests %d ties %d programChanges %d vibratoArms %d vibratoOffs %d "
               "pitchSlides %d\n",
               target.notes, target.rests, target.ties, target.programChanges, target.vibratoArms,

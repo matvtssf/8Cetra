@@ -439,12 +439,48 @@ void ff3Tests() {
   checkEvent(landed, 3, 1, Category::Control, "Octave", 0, "noise: octave");
   checkEvent(landed, 3, 2, Category::Control, "HiHatPreset", 0, "noise: the hi-hat preset");
   checkEvent(landed, 3, 3, Category::Control, "NoiseOn", 0, "noise: the flag goes on");
-  checkEvent(landed, 3, 4, Category::Note, "Note", 0, "noise: the first hit");
-  checkEvent(landed, 3, 5, Category::Control, "SnarePreset", 192, "noise: the snare preset");
-  checkEvent(landed, 3, 6, Category::Control, "NoiseOn", 192, "noise: the flag re-arms on a new row");
-  checkEvent(landed, 3, 7, Category::Note, "Note", 192, "noise: the second hit");
-  checkEvent(landed, 3, 8, Category::Control, "NoiseOff", 384, "noise: the flag goes off");
-  checkEvent(landed, 3, 9, Category::End, "End", 384, "noise: end");
+  // THE NOISE CHANNEL'S DEFAULT DECAY (docs/38 §4.2): with no volume envelope selected the driver fades the
+  // channel's level to zero over 3/4 of the note (the table at 36:8815 is exactly 3/4 of each length code),
+  // and the landing now writes that as a pair of Volume events per note - the level on the note's tick and
+  // 0 at the 3/4 point, which the codec turns into ONE `0xA9 ExpressionFade`. The user: "Fanfare definitely
+  // has an issue with the noise envelope, if you can't do it via ADSR then do it via the expression settings
+  // and expression fades." Before this the six hits had no expression writer at all and simply stopped.
+  checkEvent(landed, 3, 4, Category::Control, "Volume", 0, "noise: the decay's starting level");
+  checkEvent(landed, 3, 5, Category::Control, "Volume", 144, "noise: the decay's 3/4 end point");
+  if (const Event* decayEnd = at(landed, 3, 5)) {
+    checkEq(decayEnd->operand, 0, "and it ends at silence");
+  }
+  checkEvent(landed, 3, 6, Category::Note, "Note", 0, "noise: the first hit");
+  // The decay pair makes the second hit's indices depend on where its two writes sort against the preset
+  // and the noise flag, so the rest of this track is asserted by SEARCH rather than by position.
+  const auto findFrom = [&](std::size_t from, const std::string& mnemonic) -> const Event* {
+    const auto& events = landed.sequence.tracks[3].events;
+    for (std::size_t i = from; i < events.size(); ++i) {
+      if (events[i].mnemonic != nullptr && mnemonic == events[i].mnemonic) return &events[i];
+    }
+    return nullptr;
+  };
+  if (const Event* snare = findFrom(6, "SnarePreset")) {
+    checkEq(snare->tick, 192, "noise: the snare preset lands on the second row");
+  } else {
+    check(false, "noise: the snare preset is missing");
+  }
+  if (const Event* rearm = findFrom(6, "NoiseOn")) {
+    checkEq(rearm->tick, 192, "noise: the flag re-arms on a new row");
+  } else {
+    check(false, "noise: the re-armed flag is missing");
+  }
+  if (const Event* second = findFrom(8, "Note")) {
+    checkEq(second->tick, 192, "noise: the second hit");
+    checkEq(second->key, 0x0B, "and it carries the snare row's value");
+  } else {
+    check(false, "noise: the second hit is missing");
+  }
+  if (const Event* off = findFrom(8, "NoiseOff")) {
+    checkEq(off->tick, 384, "noise: the flag goes off");
+  } else {
+    check(false, "noise: the flag-off is missing");
+  }
   if (const Event* seed = at(landed, 3, 0)) {
     checkEq(seed->operand, nesProgramNumber(akseq::codec::nes::NesVoiceIndex::Noise, 0),
             "the noise seed is the noise voice's own program (5 * 16)");
@@ -452,10 +488,7 @@ void ff3Tests() {
   if (const Event* flag = at(landed, 3, 3)) {
     checkEq(flag->operand, 0x04, "the flag carries the hi-hat row's period code");
   }
-  if (const Event* flag = at(landed, 3, 6)) {
-    checkEq(flag->operand, 0x0B, "and the snare row's when the key changes");
-  }
-  if (const Event* note = at(landed, 3, 4)) {
+  if (const Event* note = at(landed, 3, 6)) {
     checkEq(note->key, 0x04, "the noise note keeps the row's raw value, not a MIDI pitch");
   }
 

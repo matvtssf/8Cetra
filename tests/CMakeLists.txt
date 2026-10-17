@@ -727,6 +727,16 @@ target_compile_definitions(nes_volume_audit PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOU
 add_test(NAME nes_volume_audit COMMAND nes_volume_audit --scale)
 set_tests_properties(nes_volume_audit PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# DIAGNOSTIC, not a test: one FF3 song, every fact a fix round needs - the hub's and the conversion's
+# tallies, each track's program / vibrato arms / pitch slides / expression writes / loop bytes, and (with
+# --adsr) the fitted articulation ADSR and its measured miss. Built on demand:
+#   ninja -C build-ui nes_ff3_diag
+#   build-ui/tests/nes_ff3_diag.exe 4 --tracks --adsr
+add_executable(nes_ff3_diag nes_ff3_diag.cpp)
+target_link_libraries(nes_ff3_diag PRIVATE akseq_core)
+target_compile_options(nes_ff3_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(nes_ff3_diag PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
+
 # DIAGNOSTIC, not a test: the full 39-voice bank the exporter splices, with the key whose driver pitch is
 # unity per articulation - the measurement behind the noise rate and the kick pitch.
 add_executable(nes_noise_diag nes_noise_diag.cpp)

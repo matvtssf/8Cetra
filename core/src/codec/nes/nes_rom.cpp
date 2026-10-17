@@ -371,7 +371,18 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber,
     const auto fitted = adsrForFf3Envelope(envelopes[static_cast<std::size_t>(hub.noiseEnvelope)],
                                            stepSeconds, noteSeconds);
     const std::size_t slot = static_cast<std::size_t>(NesVoiceIndex::Noise);
-    out.voiceAdsrFields[slot] = fitted.fields;
+    // THE NOISE ENVELOPE NOW TRAVELS AS EXPRESSION, SO THE ARTICULATION STAYS NEUTRAL.
+    //
+    // The user: "Fanfare definitely has an issue with the noise envelope, if you can't do it via ADSR then
+    // do it via the expression settings and expression fades. When it can be done via ADSR we should be
+    // though." One ADSR cannot do this channel's law - the driver's envelope has a PER-NOTE release at 3/4
+    // of each note (docs/38 §4.2) - and the fit was measured missing by tens of milliseconds: docs/67 §12.4
+    // #4 records it still at 0.11/0.37/0.70 of full scale where the hardware is silent, with tails 70-150 ms
+    // long. So `landFf3Track` now expands the noise envelope into expression writes like the squares', and
+    // writing the fitted ADSR as well would MULTIPLY a second copy of the same shape on top of them.
+    //
+    // The fit is still computed and reported: `voiceAdsrMiss` is the measurement of what the ADSR alone
+    // would have cost, which is what says whether the expression path is the right answer for a given song.
     out.voiceAdsrMiss[slot] = fitted.missSeconds;
     // THE MID-SONG ADSR LOSS, REPORTED. One articulation carries one envelope, so the fit above is made
     // against the envelope the noise channel spends the MOST time in - and every note it spent in a

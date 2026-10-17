@@ -635,6 +635,15 @@ void seedChannelVoiceIfUnnamed(Track& track, NesVoiceIndex voice, NesImportTally
     // compare (C4130) would compare pointers and silently never match. "EnvPattern" counts as naming
     // the voice too: FF1's `$E0-$EF` is its instrument command (docs/36 §2.2) and carries the program
     // number on the bank's contract.
+    //
+    // AND IT ONLY COUNTS AT TICK 0. A timbre command later in the stream does not name the voice for the
+    // notes BEFORE it: until the first `$F5-$F7` arrives the track plays whatever program the bank's slot 0
+    // holds, and slot 0 is Pulse12. That is the user's "Good Ol' Fellows ... the Triangle Channel ... is
+    // playing a 12.5% pulse": FF3 song 9's triangle track sends its first timbre command at tick 24, so the
+    // first notes of the line - and every note of a track that never sends one - came out as a 12.5% pulse
+    // while the diagnostic showed the track's program as 64. Seeding at tick 0 makes the channel's own
+    // voice the default and the first real timbre command still overrides it, because it lands later.
+    if (event.tick != 0) continue;
     if (event.category != Category::Control) continue;
     const std::string_view mnemonic(event.mnemonic);
     if (mnemonic == "Instrument" || mnemonic == "EnvPattern") return;
@@ -1455,8 +1464,17 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
       // THE ENVELOPE, EXPANDED INTO VOLUME EVENTS. volume = channelVolume * (envelopeValue + modification);
       // the modification is not modelled, so the level alone is scaled by the channel volume, and the model's
       // operand is 0..127 against the driver's 0..15.
+      //
+      // THE NOISE CHANNEL IS INCLUDED, ON THE USER'S INSTRUCTION: "Fanfare definitely has an issue with the
+      // noise envelope, if you can't do it via ADSR then do it via the expression settings and expression
+      // fades. When it can be done via ADSR we should be though." A single articulation's ADSR cannot do
+      // what this channel needs - the driver's envelope has a PER-NOTE release at 3/4 of each note - and the
+      // fitted approximation was measured missing by tens of milliseconds (docs/67 §12.4 #4: still at
+      // 0.11/0.37/0.70 of full scale where the hardware is silent, tails 70-150 ms long). So the noise
+      // envelope now travels as expression like the squares' does, and `nes_rom.cpp` leaves the noise
+      // articulation neutral rather than fitting an ADSR that would multiply on top of it.
       if (envelopes != nullptr && volumeEnvelope >= 0 &&
-          static_cast<std::size_t>(volumeEnvelope) < envelopes->size() && !kickChannel && !noiseChannel &&
+          static_cast<std::size_t>(volumeEnvelope) < envelopes->size() && !kickChannel &&
           source.channel != Ff3Channel::Triangle) {   // CHANNEL 3 IS A GATED CHANNEL (the user: "it is
                                                        // either on or off, so the volume effects playing on
                                                        // channel 3 are incorrect"): the 2A03 triangle has no
@@ -1576,6 +1594,27 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
       if (!kickChannel && !noiseChannel) {
         landPitchSlides(pitchEnvelopeNow, event.key, span, streamTempo, tick, track.events, tally);
         landSweepSlide(sweepByteNow, event.key, span, streamTempo, tick, track.events, tally);
+      } else if (!kickChannel && source.channel != Ff3Channel::Triangle) {
+        // NO VOLUME ENVELOPE: THE DRIVER'S DEFAULT DECAY (docs/38 §4.2).
+        //
+        // "For notes with no volume envelope, the driver applies a default decay from the table at
+        // `36:8815` = 48 36 24 1B 18 12 0D 0C 09 07 06 04 03 02 01 00 - exactly 3/4 of each length code's
+        // ticks (96->72, 48->36, 24->18, ...), so the default decay reproduces the auto-release ratio."
+        // So such a note starts at the channel's level and fades to SILENCE over 3/4 of its own length - a
+        // fade-out the export was not playing at all: FF3 song 7's (Fanfare) noise channel and its six
+        // percussion hits wrote no expression, so they simply stopped.
+        //
+        // Two writes are all the format needs: the level on the note's tick and 0 at the 3/4 point, which
+        // the codec turns into ONE `0xA9 ExpressionFade` - the user's own prescription ("do it via the
+        // expression settings and expression fades").
+        const int fullLevel = std::clamp((channelVolumeNow * 127) / 15, 0, 127);
+        track.events.push_back(landedEvent(Category::Control, "Volume", 0,
+                                           static_cast<std::uint8_t>(fullLevel), tick, 0));
+        const std::int32_t decayEnd = tick + (span * 3) / 4;
+        if (decayEnd > tick) {
+          track.events.push_back(landedEvent(Category::Control, "Volume", 0, 0, decayEnd, 0));
+        }
+        ++tally.defaultDecays;
       }
       track.events.push_back(event);
       landedIndexByOffset[entry.offset] = static_cast<std::uint32_t>(track.events.size() - 1);
