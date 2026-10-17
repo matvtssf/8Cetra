@@ -575,6 +575,8 @@ map.noiseFlag = noise
 map.noiseFlag.hint = Keep the hardware's noise behaviour on this voice: the target's noise generator replaces the mapped sample's data, so the instrument you chose is the voice it is built around. Uncheck it and the mapped instrument plays as an ordinary tone.
 map.apply = Arrange to Driver
 map.apply.desc = Re-route the song to the current driver's instrument palette using this mapping. Modulators such as vibrato and tremolo are affected.
+map.mergeTracks = Merge tracks with empty parts to fit all channels
+map.mergeTracks.desc = FF8 songs can have more tracks than the 24 hardware voices. When on, tracks whose parts never overlap in time share a channel: each handoff resets volume, pan, pitch, envelope and effects so the next part starts clean. Turn off to keep one track per channel and drop the busiest overflow instead.
 map.cancel = Cancel
 map.noSuggestion = no suggestion (leave unchanged)
 map.noSuggestion.desc = No FF7 instrument answers to this name, so the converter's own default is kept. Pick one yourself if you know which sample belongs here.
@@ -668,6 +670,9 @@ status.language.changed = language changed; the panes that draw their own text f
 status.settings.unwritable = the settings file could not be written, so this choice will not be remembered
 
 status.playback.unavailable = playback unavailable: {detail}
+status.ff8.merged = merged {parts} part(s) into {channels} channels so every FF8 track plays
+status.ff8.mergeUnavailable = {tracks} FF8 track(s) could not be placed: their parts overlap in time, which needs the dynamic FF8 driver; kept the 24 busiest
+status.ff8.noHostBank = no FF7 host bank is available to arrange onto, so the FF8 instruments are kept
 
 
 transport.play.hint = Play (Space)

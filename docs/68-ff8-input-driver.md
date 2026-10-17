@@ -96,8 +96,22 @@ the walk continues at the target. The song's own backward jump is unrolled into 
 passes and then left linear — the file's `length` tag then ends playback at the same time the real song
 would, without asking the Player to loop a sequence that has no loop markers.
 
-More than 24 source tracks cannot sound on 24 channels: alias tracks are dropped first (a part another
-track already plays), then the emptiest tracks down to 24. That count is reported, not hidden.
+More than 24 source tracks cannot all sound on 24 channels under a static one-channel-per-track layout.
+Two things happen, in order:
+
+1. Alias tracks are dropped first (a part another track already plays).
+2. **Track consolidation** (default on, and a checkbox in the FF8 mapping modal): tracks whose parts do
+   not overlap in time share a channel, because a static layout only needs a channel while a part is
+   sounding. Parts are grouped by their note windows, and each shared channel emits a **handoff reset**
+   before the next part: volume 127, expression 127, pan 64, transpose 0, ADSR back to the articulation
+   (`0xB3`), vibrato/tremolo/pan-LFO off, reverb off, noise off, pitch-mod off, slur off, portamento off.
+   The next part's own setup events (its initial volume/pan/program and effects, written at tick 0 in the
+   source) are moved to the handoff so they configure that part instead of leaking onto the previous one.
+   `0xB3` and the reset set are covered by the test, and a merged channel is asserted to contain no two
+   overlapping notes.
+3. Songs whose parts genuinely overlap need more channels than the hardware has (the driver used dynamic
+   voice allocation). Consolidation cannot fit those; the 24 busiest tracks are kept and the report says
+   the overlap needs N channels. This is the case the dynamic FF8 driver will solve.
 
 ## 68.4 What maps to what
 
@@ -137,6 +151,10 @@ way those imports are:
   playing when I press play on the FF8 input instruments"*. Verified headlessly with
   `AKSEQ_MAP_PREVIEW_DEMO`: input rows peak 2,500..6,000 LSB and output rows peak ~5,200 through the
   99-articulation FF7 project bank.
+* **Track consolidation checkbox.** The modal carries "Merge tracks with empty parts to fit all
+  channels", checked by default. It is an import decision read by both accept buttons: when unchecked the
+  shell re-converts with `Ff8ImportOptions::mergeEmptyTracks = false` before arranging/loading, so the
+  sequence, bank and program table all agree with the choice.
 * **Arrange now works.** *Convert Original / Replace Soundbank* keeps the FF8 bank. *Arrange to Driver*
   creates a copy of the FF7 host bank whose `programMap` redirects every program of a mapped instrument
   row to the chosen FF7 articulation (`arrangeFf8BankOnFf7`). The sequence is not rewritten — its baked
@@ -166,13 +184,23 @@ row, `adsr == adsrFromFields(adsrFields)`, a 2 s render above the noise floor, a
 set: 86/86 import, every one with notes, no `0xF4`/`0xF8`/`0xEC`/`0xED`, ≤24 tracks. A synthetic
 8-articulation host bank checks `arrangeFf8BankOnFf7` redirects mapped rows and leaves unmapped ones on
 the host's own mapping. 908 Choir Chant additionally proves drum-only songs sound (16 drum notes, RMS
-≈1590). 61 checks, 0 failures.
+≈1590). The consolidation section imports 303/412 with the toggle on and asserts the channel count, the
+source-track accounting, no overlapping notes inside a channel and the handoff resets; 203 is the negative
+case (needs 31 channels, falls back to 24). 84 checks, 0 failures.
+
+Merged audio was compared with the unmerged render: 303's first 20 s correlates 1.0000 (the extra merged
+parts are later in the song) and the whole render's RMS is unchanged (2787.8 vs 2786.6), so consolidation
+did not disturb the parts that were already playing.
 
 ## 68.7 Known limitations (next increments)
 
 1. **No loop markers** — the converted song plays one intro plus two passes linearly; the `length` tag
    ends it at the right time, but it does not loop in the player.
-2. **Tracks beyond 24** are dropped (alias tracks first). 14 FF8 songs exceed 24 tracks.
+2. **Tracks beyond 24** are consolidated by non-overlapping parts when possible; 3 of the 14 songs with
+   more than 24 tracks fit this way (303 Movin' 31 -> 23 channels, 412 Overture 27 -> 20, 402 Ride On
+   27 -> 23). The other 11 need 25-31 non-overlapping channels because their parts overlap in time
+   (measured: 102 needs 25, 203 needs 31, 409 needs 26); they keep the 24 busiest tracks and report why.
+   Those songs are exactly what dynamic channel prioritisation will fix, not a static merge.
 3. **Region selection is first-match key containment**, while the driver's scan is history-dependent
    (forward/backward from the previous region). Songs with wide overlapping zones may pick a neighbouring
    region for a note.

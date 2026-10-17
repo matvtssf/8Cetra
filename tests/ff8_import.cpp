@@ -69,7 +69,7 @@ struct Loaded {
   Ff8Import import;
 };
 
-Loaded loadSong(const fs::path& file) {
+Loaded loadSong(const fs::path& file, const akseq::codec::akao::Ff8ImportOptions& options = {}) {
   Loaded out;
   auto chain = akseq::psf::loadChain(file);
   if (!chain.ok()) {
@@ -82,7 +82,7 @@ Loaded loadSong(const fs::path& file) {
     return out;
   }
   out.image = std::move(program.value.image);
-  auto imported = importFf8(out.image, program.value.loadVma);
+  auto imported = importFf8(out.image, program.value.loadVma, options);
   if (!imported.ok()) {
     out.detail = "import: " + std::string(akseq::base::codeName(imported.error.code)) + " " +
                  imported.error.detail;
@@ -404,6 +404,74 @@ int main() {
           }
         }
         check(noDrumOpcode, "908's drums are baked as programs, not 0xEC");
+      }
+    }
+  }
+
+  // --- [5] track consolidation ---------------------------------------------------------------------
+  //
+  // FF8 songs have more tracks than the 24 PS1 voices because its driver allocates voices dynamically.
+  // A static conversion has to share channels between parts that never overlap; the handoff resets the
+  // sticky per-voice state. 303 Movin' (31 tracks) and 412 Overture (27) fit this way, so they must keep
+  // every track and produce no overlapping notes inside any output channel.
+  {
+    int fitting = 0;
+    for (const char* name : {"303 Movin'.psf", "412 Overture.psf"}) {
+      const fs::path file = fixtureDir / name;
+      if (!fs::exists(file)) continue;
+      std::printf("[5] %s consolidates its %s tracks\n", name, "many");
+      Loaded song = loadSong(file);
+      check(song.ok, std::string(name) + " imports: " + song.detail);
+      if (!song.ok) continue;
+      ++fitting;
+      check(song.import.stats.mergedTracks > 0, std::string(name) + " merges parts onto shared channels");
+      check(song.import.stats.mergedLanes <= 24, std::string(name) + " fits the 24 channels");
+      check(song.import.stats.mergedLanes == static_cast<int>(song.import.sequence.tracks.size()),
+            std::string(name) + " reports the channel count it produced");
+      check(song.import.stats.droppedTracks == 0, std::string(name) + " keeps every source track");
+      check(song.import.stats.sourceTracks ==
+                song.import.stats.mergedTracks + song.import.stats.mergedLanes,
+            std::string(name) + " accounts for every source track as a lane or a merged part");
+      // NO OVERLAPPING NOTES INSIDE ONE CHANNEL - the safety property of the merge, checked on the real
+      // output rather than trusted from the partition.
+      bool noOverlap = true;
+      bool resetsPresent = false;
+      for (const auto& track : song.import.sequence.tracks) {
+        std::vector<std::pair<std::int32_t, std::int32_t>> notes;
+        for (const auto& e : track.events) {
+          if (e.category == Category::Note) {
+            notes.emplace_back(e.tick, e.tick + std::max<std::int32_t>(e.duration, 1));
+          }
+          if (e.opcode == 0xB3 || e.opcode == 0xC3) resetsPresent = true;
+        }
+        std::sort(notes.begin(), notes.end());
+        for (std::size_t i = 1; i < notes.size(); ++i) {
+          if (notes[i - 1].second > notes[i].first) noOverlap = false;
+        }
+      }
+      check(noOverlap, std::string(name) + " has no overlapping notes inside a channel");
+      check(resetsPresent, std::string(name) + " writes handoff resets (ADSR/reverb) between parts");
+    }
+    check(fitting > 0, "the fixture set has at least one song that consolidation can fit");
+  }
+  {
+    // THE OPTION ITSELF: the same 32-track song (203 Martial Law) needs 31 non-overlapping channels, so
+    // consolidation cannot fit it and the old busiest-24 fallback must still be reachable - and turning
+    // the option off must be observably different from turning it on.
+    const fs::path file = fixtureDir / "203 Martial Law.psf";
+    if (fs::exists(file)) {
+      std::printf("[5b] 203 Martial Law: dynamic-allocation case\n");
+      Loaded merged = loadSong(file);
+      akseq::codec::akao::Ff8ImportOptions noMerge;
+      noMerge.mergeEmptyTracks = false;
+      Loaded plain = loadSong(file, noMerge);
+      check(merged.ok && plain.ok, "203 imports in both modes");
+      if (merged.ok && plain.ok) {
+        check(merged.import.stats.mergeFailed, "203's parts overlap too densely for a static merge");
+        check(merged.import.sequence.tracks.size() == 24, "203 keeps 24 channels when merging cannot fit");
+        check(merged.import.stats.droppedTracks > 0, "203 reports the tracks it could not place");
+        check(plain.import.stats.mergedTracks == 0, "203 with consolidation off merges nothing");
+        check(plain.import.sequence.tracks.size() == 24, "203 with consolidation off still stays at 24");
       }
     }
   }

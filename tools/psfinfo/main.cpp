@@ -65,6 +65,9 @@ int g_fail = 0;
 // and `--ff4-dump` both read them and neither has to repeat them.
 fs::path g_ff4RomPath;
 fs::path g_ff4SpcPath;
+// FF8 track consolidation: on by default (the static conversion's way to keep every part), turned off
+// with `--ff8-no-merge` so the old drop-to-24 behaviour can be compared.
+bool g_ff8NoMerge = false;
 
 void pass(const std::string& what) {
   ++g_pass;
@@ -1280,6 +1283,7 @@ void usage() {
       "AUDIO\n"
       "  psfinfo --render <file> [out.wav] [maxSeconds] [noloop] [rateHz] [muteMaskHex]\n"
       "  psfinfo --ff8-import <file>       FF8 (VERSION_3_1) import report: tracks/notes/programs/samples\n"
+      "                                    --ff8-no-merge disables FF8 track consolidation\n"
       "  psfinfo --ff8-render <file> [out.wav] [seconds] [rateHz]\n"
       "                                   render an FF8 song through the real Player and the synthesized\n"
       "                                   FF8 bank; prints peak/RMS and writes the WAV. Exits 1 if silent.\n"
@@ -4514,6 +4518,12 @@ int main(int argc, char** argv) {
   // positional argument where the mode expects it.
   for (int i = 1; i < argc;) {
     const std::string option = argv[i];
+    if (option == "--ff8-no-merge") {
+      g_ff8NoMerge = true;
+      for (int j = i; j + 1 <= argc; ++j) argv[j] = argv[j + 1];
+      --argc;
+      continue;
+    }
     if (option == "--ff4-bank" || option == "--ff4-spc") {
       if (i + 1 >= argc) {
         std::printf("error: %s needs a file\n", option.c_str());
@@ -4576,7 +4586,9 @@ int main(int argc, char** argv) {
                   "ff8.psflib is refused)\n");
       return 1;
     }
-    auto imported = akao::importFf8(program.value.image, program.value.loadVma);
+    akao::Ff8ImportOptions importOptions;
+    importOptions.mergeEmptyTracks = !g_ff8NoMerge;
+    auto imported = akao::importFf8(program.value.image, program.value.loadVma, importOptions);
     if (!imported.ok()) {
       std::printf("error: FF8 import: %s: %s\n", akseq::base::codeName(imported.error.code),
                   imported.error.detail.c_str());
@@ -4590,6 +4602,9 @@ int main(int argc, char** argv) {
                 "%d sample bytes\n",
                 song.sequence.tracks.size(), song.stats.droppedTracks, song.stats.droppedAliasTracks,
                 song.stats.programs, song.stats.samples, song.stats.sampleBytes);
+    std::printf("tracks     : %d source; %d merged into %d channels; %d empty dropped; merge %s\n",
+                song.stats.sourceTracks, song.stats.mergedTracks, song.stats.mergedLanes,
+                song.stats.droppedEmptyTracks, song.stats.mergeFailed ? "FAILED (dense overlap)" : "ok");
     std::printf("notes      : %d region, %d direct-art, %d drum; %d baked program changes\n",
                 song.stats.melodicRegionNotes, song.stats.directArtNotes, song.stats.drumNotes,
                 song.stats.programSwitches);

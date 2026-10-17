@@ -6701,7 +6701,10 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
             preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 map shot");
             preview.image = flattened_;
             auto* dlg = new InstrumentMappingDialog(theme_, rows, names, {}, instrumentModel_, this, {},
-                                                    preview, {}, {}, {}, inputPrograms);
+                                                    preview, {}, {}, {}, inputPrograms,
+                                                    /*reverbChoice=*/-1,
+                                                    /*offerMergeTracks=*/true,
+                                                    /*mergeTracksDefault=*/true);
             dlg->setPlayback(&playback_);
             return dlg;
           }
@@ -9809,16 +9812,65 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // the mapped FF7 program is written into a copy of the FF7 bank's program map for every program that
     // belongs to that instrument row, so the same sequence plays through FF7's samples without touching
     // the sequence - the FF8 envelopes/regions stay baked, the samples and instruments change.
+    // ONE PLACE THAT APPLIES A MAPPING ANSWER, whether it came from the modal or from a headless check.
+    // The checkbox is an IMPORT decision, not a mapping one: the first import ran with consolidation on
+    // only to populate the rows, so turning it off re-converts and carries the new bank/program table into
+    // the arrange step below.
+    const auto applyMappingAnswer = [&](const akseq::ui::InstrumentMappingResult& answer) {
+      if (!answer.mergeEmptyParts) {
+        akseq::codec::akao::Ff8ImportOptions mergeOff;
+        mergeOff.mergeEmptyTracks = false;
+        auto reimported = akseq::codec::akao::importFf8(program.value.image, program.value.loadVma, mergeOff);
+        if (reimported.ok()) {
+          seq_ = std::move(reimported.value.sequence);
+          importedBank = std::make_shared<akseq::play::AkaoBank>(std::move(reimported.value.bank));
+          importedBankLabel = "FF8 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
+                              std::to_string(importedBank->articulationCount()) + " programs)";
+          imported.value.stats = reimported.value.stats;
+          imported.value.instrumentRows = std::move(reimported.value.instrumentRows);
+          imported.value.programRow = std::move(reimported.value.programRow);
+        }
+      }
+      if (!answer.replaceSoundbank) {
+        const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange");
+        if (hostBank && hostBank->articulationCount() > 0) {
+          importedBank =
+              akseq::codec::akao::arrangeFf8BankOnFf7(*hostBank, imported.value.programRow, answer.mapping);
+          importedBankLabel = "FF7 sample bank (arranged from FF8: " +
+                              std::to_string(imported.value.instrumentRows.size()) + " instruments)";
+        } else {
+          statusBar()->showMessage(uiText("status.ff8.noHostBank"));
+        }
+      }
+      if (imported.value.stats.mergedTracks > 0) {
+        statusBar()->showMessage(
+            uiText("status.ff8.merged", {{"parts", std::to_string(imported.value.stats.mergedTracks)},
+                                         {"channels", std::to_string(imported.value.stats.mergedLanes)}}));
+      } else if (imported.value.stats.mergeFailed) {
+        statusBar()->showMessage(
+            uiText("status.ff8.mergeUnavailable",
+                   {{"tracks", std::to_string(imported.value.stats.droppedTracks)}}));
+      }
+    };
+
     // THE ARRANGE PATH, exercised headlessly. Same helper the modal uses; the demo mapping is empty, so
     // every row takes the fallback and the bank label proves the arrange branch ran.
     if (qEnvironmentVariableIsSet("AKSEQ_FF8_ARRANGE_DEMO")) {
-      const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange demo");
-      if (hostBank && hostBank->articulationCount() > 0) {
-        importedBank =
-            akseq::codec::akao::arrangeFf8BankOnFf7(*hostBank, imported.value.programRow, {});
-        importedBankLabel = "FF7 sample bank (arranged from FF8: " +
-                            std::to_string(imported.value.instrumentRows.size()) + " instruments)";
-      }
+      akseq::ui::InstrumentMappingResult demo;
+      demo.accepted = true;
+      demo.replaceSoundbank = false;
+      applyMappingAnswer(demo);
+      importedBank =
+          akseq::codec::akao::arrangeFf8BankOnFf7(*lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange demo"),
+                                                 imported.value.programRow, {});
+      importedBankLabel = "FF7 sample bank (arranged from FF8: " +
+                          std::to_string(imported.value.instrumentRows.size()) + " instruments)";
+    } else if (qEnvironmentVariableIsSet("AKSEQ_FF8_NO_MERGE_DEMO")) {
+      akseq::ui::InstrumentMappingResult demo;
+      demo.accepted = true;
+      demo.replaceSoundbank = true;
+      demo.mergeEmptyParts = false;
+      applyMappingAnswer(demo);
     } else if (!suppressModals_) {
       std::vector<int> rows;
       std::map<int, std::string> names;
@@ -9846,29 +9898,17 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 mapping modal");
         preview.image = flattened_;
         InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this, {}, preview, {},
-                                       {}, {}, inputPrograms);
+                                       {}, {}, inputPrograms,
+                                       /*reverbChoice=*/-1,
+                                       /*offerMergeTracks=*/true,
+                                       /*mergeTracksDefault=*/true);
         dialog.setPlayback(&playback_);
         if (dialog.exec() != QDialog::Accepted) {
           // Same contract as every other import: closing the mapping modal cancels the open.
           if (error) error->clear();
           return false;
         }
-        const auto mappingAnswer = dialog.result();
-        if (!mappingAnswer.replaceSoundbank) {
-          const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange");
-          if (hostBank && hostBank->articulationCount() > 0) {
-            importedBank = akseq::codec::akao::arrangeFf8BankOnFf7(
-                *hostBank, imported.value.programRow, mappingAnswer.mapping);
-            importedBankLabel =
-                "FF7 sample bank (arranged from FF8: " + std::to_string(rows.size()) + " instruments)";
-            statusBar()->showMessage(
-                tr("FF8 instruments mapped onto the FF7 sample set"));
-          } else {
-            statusBar()->showMessage(
-                tr("FF8 mapping: no FF7 host bank is available to arrange onto; keeping the FF8 "
-                   "instruments."));
-          }
-        }
+        applyMappingAnswer(dialog.result());
       }
     }
   } else {

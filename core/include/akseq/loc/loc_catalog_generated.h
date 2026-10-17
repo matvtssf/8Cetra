@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 608> kCatalog = {{
+inline constexpr std::array<Entry, 613> kCatalog = {{
     {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
     {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
     {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
@@ -251,6 +251,8 @@ inline constexpr std::array<Entry, 608> kCatalog = {{
     {"map.matchGmTooltip", "Chosen for this sample by its General MIDI number, not by its name (score {score}).", "名前ではなくGeneral MIDI番号からこのサンプルに選ばれました（スコア {score}）。"},
     {"map.matchKindRejected", "A closer name was found and skipped: it is a drum and this instrument is melodic, or the reverse.", "より近い名前がありましたが除外しました: 打楽器と旋律楽器が一致しないためです。"},
     {"map.matchTooltip", "Chosen for this sample by name (score {score}).", "名前からこのサンプルに選ばれました（スコア {score}）。"},
+    {"map.mergeTracks", "Merge tracks with empty parts to fit all channels", "空きパートのトラックを統合して全チャンネルに収める"},
+    {"map.mergeTracks.desc", "FF8 songs can have more tracks than the 24 hardware voices. When on, tracks whose parts never overlap in time share a channel: each handoff resets volume, pan, pitch, envelope and effects so the next part starts clean. Turn off to keep one track per channel and drop the busiest overflow instead.", "FF8 の曲はハードウェアの24声部より多いトラックを持つことがあります。オンの場合、時間的に重ならないパートを持つトラックが1チャンネルを共有します。切り替えのたびに音量・パン・ピッチ・エンベロープ・エフェクトをリセットするので、次のパートは初期状態から鳴ります。オフにすると1トラック1チャンネルを保ち、あふれたトラックは間引かれます。"},
     {"map.noModel", "The FF7 instrument list is empty, so there is nothing to suggest. Load an FF7 song first, or check that the FF7PSF folder is present.", "FF7楽器リストが空のため候補がありません。先にFF7の曲を読み込むか、FF7PSFフォルダがあるか確認してください。"},
     {"map.noSuggestion", "no suggestion (leave unchanged)", "候補なし（変更しません）"},
     {"map.noSuggestion.desc", "No FF7 instrument answers to this name, so the converter's own default is kept. Pick one yourself if you know which sample belongs here.", "この名前に対応するFF7楽器がないため、変換側の既定値をそのまま使います。該当するサンプルが分かる場合は手動で選択してください。"},
@@ -456,6 +458,9 @@ inline constexpr std::array<Entry, 608> kCatalog = {{
     {"status.export.failed", "export failed: {detail}", "書き出しに失敗しました: {detail}"},
     {"status.export.nothing", "nothing to export: no edits yet", "書き出す編集がありません"},
     {"status.export.wrote", "wrote {file} ({bytes} bytes)", "{file} を書き出しました（{bytes} バイト）"},
+    {"status.ff8.mergeUnavailable", "{tracks} FF8 track(s) could not be placed: their parts overlap in time, which needs the dynamic FF8 driver; kept the 24 busiest", "{tracks} 個の FF8 トラックを配置できません: パートが時間的に重なり、動的な FF8 ドライバが必要です。最も忙しい 24 トラックを残しました"},
+    {"status.ff8.merged", "merged {parts} part(s) into {channels} channels so every FF8 track plays", "{parts} 個のパートを {channels} チャンネルに統合し、FF8 の全トラックを再生します"},
+    {"status.ff8.noHostBank", "no FF7 host bank is available to arrange onto, so the FF8 instruments are kept", "アレンジ先の FF7 ホストバンクがないため、FF8 の音色をそのまま使います"},
     {"status.folder.unchanged", "folder unchanged", "フォルダは変更していません"},
     {"status.hints", "[ ] note   shift+[ ] song", "[ ] 音符　shift+[ ] 曲全体"},
     {"status.insert.cancelled", "insert cancelled", "挿入をキャンセルしました"},

@@ -254,6 +254,10 @@ struct ImportPreviewBanks {
 struct InstrumentMappingResult {
   bool accepted = false;
   bool replaceSoundbank = false;
+  // FF8 TRACK CONSOLIDATION: merge source tracks whose parts do not overlap in time onto one channel so a
+  // song with more tracks than channels keeps every part. Default true; only an FF8 caller that offered the
+  // checkbox can turn it off.
+  bool mergeEmptyParts = true;
   std::map<int, int> mapping;
   // CONVERT OR ARRANGE, for a source that has its own LFO to give up.
   //
@@ -334,7 +338,14 @@ class InstrumentMappingDialog : public QDialog {
       // so the FF4 mapping modal is exactly what it was; the NES mapper passes its per-driver default (2,
       // Studio Medium) and the user can change it here. The user: *"are you adding a reverb selection to the
       // mapping modal? That works for me."*
-      int reverbChoice = -1);
+      int reverbChoice = -1,
+      // FF8 TRACK CONSOLIDATION. When `offerMergeTracks` is true the modal shows a checkbox - checked unless
+      // `mergeTracksDefault` says otherwise - "Merge tracks with empty parts to fit all channels". A static
+      // one-channel-per-track conversion needs it for songs with more tracks than the 24 PS1 voices; the
+      // parts sharing a channel must not overlap in time, and every handoff resets the channel's sticky
+      // volume/pan/pitch/ADSR/LFO/noise/slur/portamento state. Defaulted off so no other import changes.
+      bool offerMergeTracks = false,
+      bool mergeTracksDefault = true);
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -448,6 +459,8 @@ class InstrumentMappingDialog : public QDialog {
   // constructor's locals are gone.
   std::vector<int> ff7Programs_;
   ImportPreviewBanks banks_;
+  // The FF8 consolidation checkbox, null unless the caller offered it.
+  QCheckBox* mergeTracksBox_ = nullptr;
   // THE TARGET DRIVER'S BANK - resolved in the constructor from the PROJECT's own image, never from the
   // source bank the input column is previewing. The OUTPUT column lists ITS instruments and the OUTPUT
   // button renders through IT, which is what makes the mapping go FF4 -> FF7 rather than FF4 -> FF4.

@@ -687,10 +687,13 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::set<int>& noiseFlagRows,
     const std::map<int, int>& preferredTranspose,
     const std::map<int, int>& inputPrograms,
-    int reverbChoice)
+    int reverbChoice,
+    bool offerMergeTracks,
+    bool mergeTracksDefault)
     : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
       noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms),
       reverbChoice_(reverbChoice) {
+  result_.mergeEmptyParts = mergeTracksDefault;
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
   // - a row tooltip that blames each name for a table that was never passed is a wrong diagnosis, and it is
@@ -1206,6 +1209,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     // either: -1 stays -1 for a caller that built no row, and 0 is "none", which the shell turns into "no
     // per-track ReverbOn" rather than a preset the user did not ask for.
     if (reverbBox_ != nullptr) result_.reverbType = reverbBox_->currentData().toInt();
+    // THE FF8 CONSOLIDATION CHECKBOX is part of the same answer: it changes what the conversion does to the
+    // track list, so it has to be read by BOTH accept buttons exactly like the mapping is.
+    if (mergeTracksBox_ != nullptr) result_.mergeEmptyParts = mergeTracksBox_->isChecked();
     for (auto& [snesId, combo] : combos_) {
       const int idx = combo->currentIndex();
       if (idx < 0 || idx >= static_cast<int>(ff7ProgValues.size())) {
@@ -1226,6 +1232,20 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       }
     }
   };
+
+  // THE FF8 CONSOLIDATION OPTION, above the action bar. Checked by default, because a static conversion
+  // otherwise has to drop tracks in a song that has more than 24 of them; the user's words: "merge tracks
+  // with empty parts together to fit all tracks". It is OFFERED only by the FF8 caller, so the FF4/FF5/FF6
+  // modals are byte-for-byte the dialogs they were.
+  if (offerMergeTracks) {
+    auto* mergeRow = new QHBoxLayout();
+    mergeTracksBox_ = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.mergeTracks")), this);
+    mergeTracksBox_->setChecked(mergeTracksDefault);
+    mergeTracksBox_->setToolTip(QString::fromStdString(akseq::loc::tr("map.mergeTracks.desc")));
+    mergeRow->addWidget(mergeTracksBox_);
+    mergeRow->addStretch(1);
+    col->addLayout(mergeRow);
+  }
 
   // Bottom action bar
   auto* btnRow = new QHBoxLayout();

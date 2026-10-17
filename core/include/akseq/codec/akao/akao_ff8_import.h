@@ -81,6 +81,16 @@ struct Ff8ImportStats {
   int programSwitches = 0;     // baked A1 events emitted
   int regionMisses = 0;        // a key that matched no region of the current instrument
 
+  // TRACK CONSOLIDATION. FF8 songs can have more tracks than the 24 PS1 voices because its driver
+  // allocates voices dynamically; a static one-channel-per-track conversion has to merge parts that do
+  // not overlap in time. `mergedTracks` counts the parts that live in a shared channel beyond one per
+  // lane, `mergedLanes` is how many channels those parts occupy, and `mergeFailed` says the overlap was
+  // too dense and the old drop-to-24 fallback was used instead.
+  int mergedTracks = 0;
+  int mergedLanes = 0;
+  int droppedEmptyTracks = 0;
+  bool mergeFailed = false;
+
   int droppedCommandEvents = 0;  // FF8 commands with no FF7 player equivalent
   int droppedDrumControl = 0;    // FE 04/05, baked into the notes instead
   int loopPasses = 0;
@@ -142,10 +152,21 @@ struct Ff8Import {
     const play::AkaoBank& host, const std::vector<int>& programRow,
     const std::map<int, int>& mapping);
 
+struct Ff8ImportOptions {
+  // CONSOLIDATE TRACKS THAT ARE NOT PLAYING AT THE SAME TIME. FF8 supports more tracks than the PS1 has
+  // voices because its driver allocates them dynamically; a static conversion (one channel per track)
+  // has to either drop tracks or share a channel between parts that never overlap. On by default, which
+  // is the user's request: "merge tracks with empty parts together to fit all tracks". At every handoff
+  // the channel's volume/expression/pan/pitch/ADSR/LFO/noise/slur/portamento state is reset, because
+  // those are sticky hardware registers and the next part must not inherit the previous part's effect.
+  bool mergeEmptyTracks = true;
+};
+
 // Convert one FF8 image. `imageVma` is the flattened image's load address (`Program::loadVma`, normally
 // 0x80010000). The image must contain the base program (the psflib) as well as the song overlay, because
 // the driver's own length tables are read from it — a `.psf` whose `_lib` did not resolve has no tables
 // and is refused with `Code::NoSequence` rather than guessed at.
-[[nodiscard]] Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t imageVma);
+[[nodiscard]] Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t imageVma,
+                                          const Ff8ImportOptions& options = {});
 
 }  // namespace akseq::codec::akao

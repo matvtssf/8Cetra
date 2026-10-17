@@ -1552,7 +1552,51 @@ bool looksLikeFf8Image(std::span<const std::uint8_t> image) noexcept {
   return containsText(image, kFf8MarkerB);
 }
 
-Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t imageVma) {
+namespace {
+
+// THE HARDWARE STATE A MERGED CHANNEL MUST NOT INHERIT FROM THE PREVIOUS PART.
+//
+// FF7/FF8 tracks own sticky per-voice state: volume and expression multiply, pan, transpose/pitch-slide,
+// ADSR field overrides, vibrato/tremolo/pan-LFO, reverb on/off, noise, pitch modulation, slur and
+// portamento. When two source tracks share one channel, the second part would otherwise start with the
+// first part's register values. These are the defaults the Player itself starts every track with
+// (player.cpp: volume/expression 127, pan 64, depths 0, transpose 0, ADSR from the articulation), so
+// re-emitting them at the handoff restores a clean channel before the next part's own setup events.
+void appendHandoffReset(std::vector<Event>& out, std::int32_t tick) {
+  const auto push = [&out, tick](std::uint8_t opcode, std::int32_t operand, const char* mnemonic,
+                                 std::uint8_t operandBytes) {
+    Event e;
+    e.tick = tick;
+    e.opcode = opcode;
+    e.category = Category::Control;
+    e.mnemonic = mnemonic;
+    e.offset = static_cast<std::uint32_t>(out.size());
+    if (operandBytes > 0) {
+      e.raw[0] = static_cast<std::uint8_t>(operand & 0xFF);
+      e.operand = static_cast<std::int32_t>(e.raw[0]);
+      e.operandBytes = operandBytes;
+    }
+    out.push_back(std::move(e));
+  };
+  push(0xA3, 127, "Volume", 1);        // 0xA3 Volume
+  push(0xA8, 127, "Expression", 1);    // 0xA8 Expression
+  push(0xAA, 64, "Pan", 1);            // 0xAA Pan (centre)
+  push(0xC0, 0, "Transpose", 1);       // 0xC0 Transpose 0 (also clears pitch-slide state)
+  push(0xB3, 0, "ResetAdsr", 0);       // 0xB3 Reset ADSR to the articulation's own fields
+  push(0xB6, 0, "VibratoOff", 0);
+  push(0xBA, 0, "TremoloOff", 0);
+  push(0xBE, 0, "PanLfoOff", 0);
+  push(0xC3, 0, "ReverbOff", 0);
+  push(0xC5, 0, "NoiseOff", 0);
+  push(0xC7, 0, "PitchModOff", 0);
+  push(0xCD, 0, "SlurOff", 0);
+  push(0xDB, 0, "PortamentoOff", 0);
+}
+
+}  // namespace
+
+Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t imageVma,
+                            const Ff8ImportOptions& options) {
   Ff8Import out;
   if (image.empty()) {
     return Result<Ff8Import>{Ff8Import{}, Error{Code::TooSmall, "empty image", 0}};
@@ -1709,8 +1753,13 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     if (drum != representative.end()) out.instrumentRows.push_back(Ff8InstrumentRow{300, drum->second, "Drum kit"});
   }
 
-  // Keep at most 24 tracks. Alias tracks are the first to go: they are a duplicate voice of a part
-  // that another track already plays (`walk.aliasJumps > 0` and no region/drum notes of their own).
+  // KEEP AT MOST 24 (kMaxModelTracks) CHANNELS.
+  //
+  // Alias tracks are the first to go when there are too many: they are a duplicate voice of a part
+  // another track already plays (`aliasJumps > 0`, no region/drum notes of their own). What remains is
+  // either kept as-is (<= 24), consolidated onto shared channels whose parts never overlap in time (the
+  // user's "merge tracks with empty parts together to fit all tracks"), or, when the overlap is too dense
+  // for that to fit, cut down to the 24 tracks with the most notes as before.
   std::vector<int> keepOrder(converted.size());
   for (std::size_t i = 0; i < keepOrder.size(); ++i) keepOrder[i] = static_cast<int>(i);
   std::vector<bool> isAlias(converted.size(), false);
@@ -1720,6 +1769,14 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     isAlias[i] = w.notes > 0 && w.aliasJumps > 0 && w.melodicRegionNotes == 0 && w.directArtNotes == 0 &&
                  w.drumNotes == 0;
   }
+
+  // The parts that survive: normally one lane per source track; populated below when consolidation runs.
+  struct LanePlan {
+    std::vector<int> parts;
+    std::int32_t lastTick = 0;
+  };
+  std::vector<LanePlan> lanes;
+  std::size_t representedTracks = converted.size();
   if (kept > static_cast<std::size_t>(kMaxModelTracks)) {
     std::vector<int> filtered;
     for (int idx : keepOrder) {
@@ -1730,9 +1787,101 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     stats.droppedAliasTracks = static_cast<int>(droppedAliases);
     kept = keepOrder.size();
   }
-  if (kept > static_cast<std::size_t>(kMaxModelTracks)) {
-    // Keep the tracks with the most notes, in original order, so a 32-track song keeps every part that
-    // actually has content and drops the emptiest ones.
+  if (kept > static_cast<std::size_t>(kMaxModelTracks) && options.mergeEmptyTracks) {
+    // A PART IS "ACTIVE" WHILE ITS NOTES SOUND, not across its whole event stream. Every FF8 track
+    // writes its initial volume/pan/program at tick 0 even if its first note is a minute later, so
+    // spanning the events made every track look like it overlapped every other and nothing could merge.
+    // Notes are the audible claim on a channel; the control events before the first note belong to that
+    // part and are moved to the handoff when the part starts (see the lane builder below).
+    struct Activity {
+      int idx = 0;
+      std::int32_t first = 0;
+      std::int32_t last = 0;  // last note's END, so a sustained note's window is its sound
+      int notes = 0;
+    };
+    std::vector<Activity> activities;
+    activities.reserve(keepOrder.size());
+    for (int idx : keepOrder) {
+      Activity a;
+      a.idx = idx;
+      const auto& events = converted[static_cast<std::size_t>(idx)].track.events;
+      a.first = std::numeric_limits<std::int32_t>::max();
+      for (const Event& e : events) {
+        if (e.category != Category::Note) continue;
+        ++a.notes;
+        a.first = std::min(a.first, e.tick);
+        a.last = std::max(a.last, e.tick + std::max<std::int32_t>(e.duration, 1));
+      }
+      if (a.notes == 0) {
+        ++stats.droppedEmptyTracks;  // no notes: nothing to hear, so nothing to merge
+        continue;
+      }
+      activities.push_back(a);
+    }
+    std::sort(activities.begin(), activities.end(), [](const Activity& a, const Activity& b) {
+      if (a.first != b.first) return a.first < b.first;
+      return a.idx < b.idx;
+    });
+    std::vector<LanePlan> plan;
+    bool fit = true;
+    for (const Activity& a : activities) {
+      int best = -1;
+      for (std::size_t l = 0; l < plan.size(); ++l) {
+        // STRICTLY before: two parts touching at the same tick would share the channel for that tick and
+        // one note would steal the other's voice. The handoff reset is also written at the boundary tick,
+        // so a shared tick would reorder the previous part's last event and the reset.
+        if (plan[l].lastTick < a.first && (best < 0 || plan[l].lastTick > plan[best].lastTick)) best = static_cast<int>(l);
+      }
+      if (best >= 0) {
+        plan[static_cast<std::size_t>(best)].parts.push_back(a.idx);
+        plan[static_cast<std::size_t>(best)].lastTick = a.last;
+      } else if (plan.size() < static_cast<std::size_t>(kMaxModelTracks)) {
+        LanePlan lane;
+        lane.parts.push_back(a.idx);
+        lane.lastTick = a.last;
+        plan.push_back(std::move(lane));
+      } else {
+        fit = false;
+        break;
+      }
+    }
+    if (fit) {
+      lanes = std::move(plan);
+      std::size_t represented = 0;
+      for (const LanePlan& lane : lanes) represented += lane.parts.size();
+      representedTracks = represented;
+      stats.mergedLanes = static_cast<int>(lanes.size());
+      stats.mergedTracks = static_cast<int>(represented - lanes.size());
+      keepOrder.clear();  // lanes are the output plan
+    } else {
+      stats.mergeFailed = true;
+      // How many channels the note overlap actually needs, so the report can say whether the song is
+      // merely close (25-26 lanes) or genuinely beyond a static layout.
+      std::vector<std::int32_t> laneEnds;
+      for (const Activity& a : activities) {
+        int best = -1;
+        for (std::size_t l = 0; l < laneEnds.size(); ++l) {
+          if (laneEnds[l] < a.first && (best < 0 || laneEnds[l] > laneEnds[static_cast<std::size_t>(best)])) {
+            best = static_cast<int>(l);
+          }
+        }
+        if (best >= 0) {
+          laneEnds[static_cast<std::size_t>(best)] = a.last;
+        } else {
+          laneEnds.push_back(a.last);
+        }
+      }
+      stats.note("track consolidation needs " + std::to_string(laneEnds.size()) +
+                 " channels for non-overlapping parts; keeping the 24 busiest tracks");
+      keepOrder = std::vector<int>();  // rebuilt below by the fallback
+      for (std::size_t i = 0; i < converted.size(); ++i) {
+        if (!isAlias[i]) keepOrder.push_back(static_cast<int>(i));
+      }
+    }
+  }
+  if (lanes.empty() && kept > static_cast<std::size_t>(kMaxModelTracks)) {
+    // The overlap graph needed more than 24 channels: keep the tracks with the most notes, in original
+    // order, and say so in the ledger.
     std::vector<std::pair<int, int>> byNotes;  // (notecount, index)
     for (int idx : keepOrder) {
       int notes = 0;
@@ -1753,10 +1902,14 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     }
     std::sort(keptIdx.begin(), keptIdx.end());
     keepOrder = std::move(keptIdx);
-    kept = keepOrder.size();
+    representedTracks = keepOrder.size();
+    stats.mergedTracks = 0;
+    stats.mergedLanes = 0;
   }
+  if (lanes.empty()) representedTracks = keepOrder.size();
+  kept = lanes.empty() ? keepOrder.size() : lanes.size();
   stats.keptTracks = static_cast<int>(kept);
-  stats.droppedTracks = song.trackCount - static_cast<int>(kept);
+  stats.droppedTracks = song.trackCount - static_cast<int>(representedTracks);
 
   // ---- build the bank from the merged program table -----------------------------------------------
   out.bank = buildBank(song, merged);
@@ -1798,9 +1951,68 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   seq.driver = SourceDriver::Akao;
   seq.length = 0;
   seq.noteCount = 0;
+  // BUILD THE OUTPUT TRACKS. With consolidation, a lane's parts are copied into one track in time order
+  // with the handoff reset written before each new part; without it, one source track per output track.
+  std::vector<Track> outputTracks;
+  outputTracks.reserve(lanes.empty() ? keepOrder.size() : lanes.size());
+  if (!lanes.empty()) {
+    for (const LanePlan& lane : lanes) {
+      Track track;
+      bool anyMelodic = false;
+      bool anyPercussion = false;
+      for (std::size_t k = 0; k < lane.parts.size(); ++k) {
+        const Track& part = converted[static_cast<std::size_t>(lane.parts[k])].track;
+        std::int32_t partFirstNote = std::numeric_limits<std::int32_t>::max();
+        for (const Event& e : part.events) {
+          if (e.category != Category::Note) continue;
+          partFirstNote = std::min(partFirstNote, e.tick);
+        }
+        if (partFirstNote == std::numeric_limits<std::int32_t>::max()) continue;
+        // The next part's first note bounds this part's tail: state written after the next part has
+        // started belongs to the next part, not to a stale register write from this one.
+        std::int32_t tailLimit = std::numeric_limits<std::int32_t>::max();
+        if (k + 1 < lane.parts.size()) {
+          for (const Event& e : converted[static_cast<std::size_t>(lane.parts[k + 1])].track.events) {
+            if (e.category == Category::Note) tailLimit = std::min(tailLimit, e.tick);
+          }
+        }
+        const std::int32_t handoff = partFirstNote;
+        if (k > 0) {
+          // A reset FIRST, then this part's setup: its initial volume/pan/LFO/program writes are moved
+          // to the handoff so they configure this part instead of leaking onto the previous one.
+          appendHandoffReset(track.events, handoff);
+        }
+        for (const Event& e : part.events) {
+          const bool global = e.opcode == 0xE8 || e.opcode == 0xFD || e.opcode == 0xFE;
+          Event copy = e;
+          if (!global && e.tick < partFirstNote) {
+            copy.tick = handoff;
+          } else if (!global && e.tick >= tailLimit) {
+            continue;
+          }
+          track.events.push_back(std::move(copy));
+        }
+        if (part.voiceKind == VoiceKind::Percussion) {
+          anyPercussion = true;
+        } else {
+          anyMelodic = true;
+        }
+      }
+      std::stable_sort(track.events.begin(), track.events.end(),
+                       [](const Event& a, const Event& b) { return a.tick < b.tick; });
+      for (std::size_t i = 0; i < track.events.size(); ++i) {
+        track.events[i].offset = static_cast<std::uint32_t>(i);
+      }
+      track.voiceKind = (anyPercussion && !anyMelodic) ? VoiceKind::Percussion : VoiceKind::Melodic;
+      outputTracks.push_back(std::move(track));
+    }
+  } else {
+    for (int idx : keepOrder) {
+      outputTracks.push_back(std::move(converted[static_cast<std::size_t>(idx)].track));
+    }
+  }
   seq.tracks.clear();
-  for (int idx : keepOrder) {
-    Track& track = converted[static_cast<std::size_t>(idx)].track;
+  for (Track& track : outputTracks) {
     if (track.events.empty()) continue;
     // A track always ends with END so the player/timeline walkers terminate cleanly. The end tick is
     // the last event's tick (the linear conversion has no loop marker).
@@ -1823,7 +2035,6 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   }
   stats.notes = static_cast<int>(seq.noteCount);
   stats.keptTracks = static_cast<int>(seq.tracks.size());
-  stats.droppedTracks = song.trackCount - stats.keptTracks;
   for (const auto& ct : converted) {
     stats.sourceEvents += ct.walk.eventsWalked;
     stats.ties += ct.walk.ties;
