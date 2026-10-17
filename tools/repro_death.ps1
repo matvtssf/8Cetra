@@ -18,7 +18,7 @@
 # NOTE: this reproducer was written for the retired Win32 shell's crash signatures (drawApp/loadSong
 # offsets, WndProc user-callback exceptions). The crash CLASSIFICATION below is generic and still useful
 # for any Windows GUI binary; the RVA hints and the resolve_rva example are Win32-shell-era and no longer
-# name live code. See docs/17-qt-migration-plan.md phase Q7.
+# name live code. See docs/archive/17-qt-migration-plan.md phase Q7.
 param(
   [string]$Exe = 'build-ui\ui\akseq-qt.exe',
   [int]$Runs = 3,

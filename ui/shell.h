@@ -1,4 +1,4 @@
-// The Qt shell — docs/17-qt-migration-plan.md phases Q1/Q2.
+// The Qt shell — docs/archive/17-qt-migration-plan.md phases Q1/Q2.
 //
 // This replaces the single 2,290-line drawApp() of the Win32 shell with a widget tree. The point of
 // the change is structural, not cosmetic: in the Win32 version every control's rectangle was computed

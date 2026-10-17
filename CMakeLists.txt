@@ -199,7 +199,7 @@ add_subdirectory(tools)
 # user hearing nothing. Every other test target is unaffected by the move, because none of them depends on a
 # target defined later.
 
-# THE WINDOWS SHELL IS RETIRED (docs/17-qt-migration-plan.md phase Q7).
+# THE WINDOWS SHELL IS RETIRED (docs/archive/17-qt-migration-plan.md phase Q7).
 #
 # The raw Win32/GDI shell now lives in legacy/win32-shell/ (audit UI-26). It is NO LONGER BUILT BY DEFAULT:
 # the Qt 6 shell below is the application now. The source is kept so the port stays auditable and so a

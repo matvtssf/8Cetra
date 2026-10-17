@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **20 / 20** | — |
 | `03-ui-app-bugs.md` | **25 / 27** | UI-04 remainder (render still on the GUI thread); UI-25's earlier partial work is now the full tokenisation |
-| `04-tests-tools-build-bugs.md` | **28 / 55** | H-04 remainder (root files kept locally) and the remaining MEDIUM/LOW |
+| `04-tests-tools-build-bugs.md` | **29 / 55** | H-04 remainder (root files kept locally) and the remaining LOW/hygiene findings |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits

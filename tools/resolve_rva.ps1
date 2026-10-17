@@ -12,7 +12,7 @@
 # because /DEBUG silently flips the linker's /OPT default to NOREF and doubles .text.
 #
 # WHICH BINARY. This was written against the Win32 shell (app/akseq.exe). That shell is retired as of
-# docs/17-qt-migration-plan.md phase Q7, so point -Exe at the Qt shell. Nothing here is Win32-specific: it
+# docs/archive/17-qt-migration-plan.md phase Q7, so point -Exe at the Qt shell. Nothing here is Win32-specific: it
 # resolves an RVA from a PE image and its PDB, which the Qt shell has too.
 #
 # ⚠ THE PDB IS THE POINT, AND `build-ui` HAS NONE. The migration's single-binary rule now leaves exactly one

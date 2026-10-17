@@ -34,7 +34,7 @@
 #   pwsh -File tools/smoke_app.ps1 [path\to\akseq-qt.exe]
 #
 # Default exe is build-ui/ui/akseq-qt.exe — THE QT SHELL, which replaced the Win32 app/akseq.exe at
-# docs/17-qt-migration-plan.md phase Q7. Exits 0 if the application survived every step, 1 otherwise, and
+# docs/archive/17-qt-migration-plan.md phase Q7. Exits 0 if the application survived every step, 1 otherwise, and
 # prints the stderr so an assertion is visible rather than merely fatal.
 
 param(

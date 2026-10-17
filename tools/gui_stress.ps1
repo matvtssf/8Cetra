@@ -9,7 +9,7 @@
 #
 # FOR THE ADDRESS-SANITIZER USE THIS WAS WRITTEN FOR, point -Exe at an ASan build of the Qt shell. The old
 # default here was build-asan\app\akseq.exe — the retired Win32 shell, which is no longer built by default
-# (docs/17-qt-migration-plan.md phase Q7), so that path no longer resolves to anything.
+# (docs/archive/17-qt-migration-plan.md phase Q7), so that path no longer resolves to anything.
 param(
   [string]$Exe = 'build-ui\ui\akseq-qt.exe',
   [int]$Minutes = 4,

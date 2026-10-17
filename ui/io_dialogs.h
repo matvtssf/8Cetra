@@ -1,4 +1,4 @@
-// Import / export for the Qt shell (docs/17-qt-migration-plan.md, phase Q5).
+// Import / export for the Qt shell (docs/archive/17-qt-migration-plan.md, phase Q5).
 //
 // WHAT THIS REPLACES. The Win32 shell reached these six operations through three private helpers —
 // `pickOpenMidi` / `pickSaveMidi` (hand-rolled `IFileOpenDialog` COM, ~55 lines for a file picker) and

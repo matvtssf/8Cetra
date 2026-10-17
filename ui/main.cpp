@@ -1,4 +1,4 @@
-// The Qt 6 desktop shell — thin entry point (docs/17-qt-migration-plan.md).
+// The Qt 6 desktop shell — thin entry point (docs/archive/17-qt-migration-plan.md).
 //
 // This file is deliberately small. Everything it used to do — opening the window, laying out the
 // regions, loading a song — now belongs to MainWindow in shell.cpp, which is the point of the
