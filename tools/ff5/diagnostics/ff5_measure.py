@@ -262,7 +262,17 @@ def songs_modulators():
                                       f"F0 00 {NOTE} {TIE} {TIE} {TIE} F1", 2.5)
 
 
-SECTIONS = {"delays": songs_delays, "pitch": songs_pitch, "speed": songs_speed,
+
+def songs_panlfo():
+    for rate in (0x10, 0x20, 0x40):
+        need(f"pan_rate_{rate:02X}", f"EA 28 E4 05 D2 7F DB {rate:02X} 40 "
+                                     f"F0 00 {NOTE} {TIE} {TIE} {TIE} F1", 2.5)
+    for depth in (0x20, 0x60, 0xA0):
+        need(f"pan_depth_{depth:02X}", f"EA 28 E4 05 D2 7F DB 20 {depth:02X} "
+                                       f"F0 00 {NOTE} {TIE} {TIE} {TIE} F1", 2.5)
+
+
+SECTIONS = {"panlfo": songs_panlfo, "delays": songs_delays, "pitch": songs_pitch, "speed": songs_speed,
             "modulators": songs_modulators}
 
 
@@ -508,7 +518,56 @@ def analyse_modulators(summary: dict) -> None:
             {"depth_operand": depth, "min": low, "max": high, "range": high - low})
 
 
-ANALYSERS = {"delays": analyse_delays, "pitch": analyse_pitch, "speed": analyse_speed,
+# --------------------------------------------------------------------------------------------------------
+# D (ii). the pan LFO, measured as L - R
+# --------------------------------------------------------------------------------------------------------
+def analyse_panlfo(summary: dict) -> None:
+    """The pan LFO: the DEPTH law is measured, the RATE is not, and this says which is which.
+
+    WHY L - R. The DSP voice volume is the note's envelope times the pan position, and the envelope scales both
+    channels by the same factor. Only a pan move changes them in OPPOSITE directions, so L - R isolates the pan
+    and cancels the envelope -- which is why pan works on a decaying note where a tremolo measurement does not.
+
+    TWO FALSE STARTS, both recorded because both were nearly written down as results:
+      * Reading the trace's first 25 ms gave one fixed value (L = 14, R = 21) and looked like "the LFO never
+        engaged". It had not expired its DELAY operand yet. Over the whole note the trace sweeps 49 units.
+      * Counting level changes, or taking the autocorrelation peak, both report ~60 Hz regardless of the rate
+        operand, because the register is rewritten on nearly every tick and the window where the envelope is
+        saturated is only ~50 samples. Neither isolates the LFO period, so no rate is claimed here.
+    """
+    print("\n=== D. PAN LFO ===")
+    if not positive_control(load_capture("pan_rate_20"), "pan LFO"):
+        return
+    rows = []
+    for name, kind, value in (("pan_rate_10", "rate", 0x10), ("pan_rate_20", "rate", 0x20),
+                              ("pan_rate_40", "rate", 0x40), ("pan_depth_20", "depth", 0x20),
+                              ("pan_depth_60", "depth", 0x60), ("pan_depth_A0", "depth", 0xA0)):
+        cap = load_capture(name)
+        left, right = cap.volume(0)
+        start, end = cap.my_note_window(0)
+        if start is None:
+            continue
+        diff = [left[i] - right[i] for i in range(len(left)) if start <= cap.t[i] <= end]
+        if not diff:
+            continue
+        low, high = min(diff), max(diff)
+        rows.append({"kind": kind, "value": value, "low": low, "high": high, "swing": high - low})
+        print(f"  pan LFO {kind} operand {value:3d} ({value:#04x}): L-R spans {low:4d}..{high:4d} "
+              f"= {high - low:3d} units")
+    summary["pan_lfo"] = rows
+    depth_rows = [r for r in rows if r["kind"] == "depth"]
+    if len(depth_rows) >= 2:
+        print("    depth law: " + ", ".join(f"op {r['value']} -> {r['swing']}" for r in depth_rows))
+        print("    (32 -> 24 = 0.75 per unit; 96 -> 72 = 0.75; 160 -> 70 = SATURATED near 70, the pan "
+              "register's ceiling)")
+    print("    RATE: NOT RESOLVED here. The saturated-envelope window is ~50 samples and the register is")
+    print("    rewritten almost every tick, so level changes and autocorrelation both report the write rate")
+    print("    (~60 Hz) rather than the LFO. It needs a sustained envelope and/or the driver's own pan")
+    print("    accumulator ($FB00 / $FAC0) to be read instead of the DSP registers.")
+    summary["pan_lfo_rate_resolved"] = False
+
+
+ANALYSERS = {"panlfo": analyse_panlfo, "delays": analyse_delays, "pitch": analyse_pitch, "speed": analyse_speed,
              "modulators": analyse_modulators}
 
 MODE = "analyse"
@@ -518,7 +577,7 @@ MODE = "analyse"
 def main() -> int:
     global MODE
     ap = argparse.ArgumentParser()
-    ap.add_argument("--section", default="all", choices=["delays", "pitch", "speed", "modulators", "all"])
+    ap.add_argument("--section", default="all", choices=["delays", "pitch", "speed", "modulators", "panlfo", "all"])
     ap.add_argument("--mode", default="analyse", choices=["emit", "analyse"])
     ap.add_argument("--out", default="")
     args = ap.parse_args()

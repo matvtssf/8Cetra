@@ -1,4 +1,6 @@
-# FF5's delays, pitch, speed and modulators, measured off the cartridge
+# F### D5. Tremolo depth -- NOT resolved
+
+F5's delays, pitch, speed and modulators, measured off the cartridge
 
 Status: measured 2026-10-16 against the Japanese FF5 ROM through headless Mesen 2 MCP. Every number below comes
 from a capture in `scratch/lead/cap_*.json`, produced by the probes in `tools/ff5/diagnostics/`; the re-run
@@ -270,7 +272,33 @@ period (median dwell 100.46 ms at rate operand 20, i.e. a ~5.4 Hz alternation). 
 The practical reading: over this depth range the modulation is a **two-level (square-like) alternation** rather
 than a sampled sine, and a converter that wants the cartridge's sound should not assume a sine.
 
-### D4. Tremolo depth -- NOT resolved
+### D4. Pan LFO (`$DB`) -- depth law measured, rate not resolved
+
+Measured as **`L - R`** of the voice's DSP volume registers, which cancels the envelope because the envelope
+scales both channels by the same factor and only a pan move changes them in opposite directions.
+
+| `$DB` depth operand | `L - R` span |
+|---|---|
+| 0x20 (32) | 24 units |
+| 0x60 (96) | 72 units |
+| 0xA0 (160) | 70 units |
+| (depth fixed 0x40, rate 0x10 / 0x20 / 0x40) | 49 / 48 / 48 units |
+
+**Depth law: about 0.75 pan units per depth unit** -- 32 -> 24 and 96 -> 72 are both exactly 0.75 -- **saturating
+near 70**, which is the pan register's own ceiling rather than the LFO's. With the depth fixed, the rate operand
+does not change the swing, as it should not.
+
+**Rate: NOT resolved.** The window in which the envelope stays saturated is only about 50 samples, and the
+register is rewritten almost every tick, so both a level-change count and an autocorrelation report the *write*
+rate (~60 Hz) regardless of the operand. Resolving it needs a sustained envelope (a sustaining articulation)
+and/or reading the driver's own pan accumulator at `$FB00`/`$FAC0` instead of the DSP registers.
+
+Reported honestly as two false starts: reading only the trace's first 25 ms showed a fixed `L = 14, R = 21` and
+looked like "the LFO never engaged" -- it had not expired its **delay** operand yet; and counting level changes
+produced a confident 60-70 Hz that was the register's write rate, not the LFO.
+
+
+### D5. Tremolo depth -- NOT resolved
 
 Voice volume on the DSP `$x0`/`$x1` registers swung only 12-17 units for depth operands 32, 96, 128 and 192 --
 without a monotonic relationship. The reason is structural: the DSP volume register is *multiplied by the
@@ -295,6 +323,7 @@ after the envelope has settled. **Reported as unresolved rather than as a law.**
 | Vibrato polarity | bipolar, +/-5.0 cents at depth 195 | (check which FF7 shape is emitted) | verify shape |
 | Vibrato rate law | `111.1 / (operand + 1)` Hz | nearest FF7 rate code | approximate by design, now with the law |
 | Vibrato depth law | `(op & 0x3F) * (op & 0x80 ? 3.164 : 1.537)` cents p-p | a single linear map, 195 -> 7 cents p-p | under-reports 195 (cartridge 10.0); the bit-7 range switch is not modelled |
+| Pan-LFO depth law | ~0.75 pan units per depth unit, saturating near 70 | not modelled | our converter derives the pan rate from the delay byte instead (docs/57 section 3) |
 | Tempo law | `222.2222 * operand / 256` ticks/s | same | correct |
 | Per-voice rate | one rate for all eight | modelled as one rate | correct |
 
@@ -318,9 +347,12 @@ after the envelope has settled. **Reported as unresolved rather than as a law.**
 
 ## What is still unresolved
 
-- **Tremolo depth** in volume units (section D4): the envelope multiplies the DSP volume register, so the
+- **Tremolo depth** in volume units (section D5): the envelope multiplies the DSP volume register, so the
   measurement needs a flat-envelope configuration.
-- **Pan-LFO** rate and depth in pan units: not measured in this round.
+- **Pan-LFO RATE** (section D4): the depth law is measured (~0.75 units per unit, saturating near 70), but
+  the rate is not -- the saturated-envelope window is ~50 samples and the register is rewritten almost
+  every tick, so level changes and autocorrelation both report the write rate rather than the LFO.
+  It needs a sustaining articulation and/or the driver's own pan accumulator at `$FB00`/`$FAC0`.
 - `$F4` **tempo fade**, `$D3` **volume fade**, `$A9` **expression fade**: not measured in this round.
 - The `$F3` operand 200 that never reached `$7D`: unknown whether that is an operand range limit, a signed
   interpretation, or this host snapshot's own tempo state reasserting itself.
