@@ -6,16 +6,18 @@
 // is a 1051 ms period on our side before this fix. The anchor and the reason codes 2..10 are NOT
 // derived are recorded in player.h beside the function; what this file pins is the numbers.
 //
-// WHAT THIS TEST DOES AND DOES NOT CATCH, measured rather than assumed. Reverting the call site in
-// player.cpp to `static_cast<double>(cue.a)` does NOT fail this file - it tests the conversion
-// function, and that function is still correct in player.h. The call-site regression is caught by the
-// render measurement instead (scratch/vib_measure.py on a solo flute): reverting it moves the detected
-// LFO period from 149 ms back to 1051 ms, against the reference recording's 160 ms. Both facts are
-// recorded here because a test that looks like it guards the wiring but does not is worse than none.
+// WHAT THIS TEST CATCHES NOW, measured rather than assumed (audit 04 T-13). It used to test only the
+// conversion function, so reverting the call site in player.cpp to `static_cast<double>(cue.a)` did NOT fail
+// it. It now also builds a real 0xB4 event (rate code 3, shape 6), renders it through Player, and asserts the
+// rate the Player reports for the track is the SHAPE-AWARE LFO frequency (6.25/3 Hz) and not the raw operand
+// 3. Proven by mutation: with the reverted cast the test reports "player reports 3.000000 Hz" and fails two
+// checks; with the real call site it reports 2.083333 Hz and passes.
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 #include "akseq/play/player.h"
 #include "test_harness.h"
@@ -78,6 +80,65 @@ int main() {
   std::printf("    flutter rate 3 shape 3 (vibrato) -> %.2f Hz\n", flutterHz3);
   AKSEQ_CHECK(std::fabs(flutterHz5 - 40.625) < 1e-3);
   AKSEQ_CHECK(std::fabs(flutterHz3 - 40.625) < 1e-3);
+
+  // --- AUDIT 04 T-13: THE CALL SITE, not only the conversion function -------------------------------
+  //
+  // The header comment above records that reverting `player.cpp` to `static_cast<double>(cue.a)` does not
+  // fail the checks above. It does fail THIS one: the Player is given a real 0xB4 event (rate code 3, shape
+  // 6), rendered for a few modulation steps, and the rate it reports for the track must be the SHAPE-AWARE
+  // LFO frequency (6.25/3 Hz here), not the raw operand 3. A regression to the bare cast reports 3.0.
+  {
+    using akseq::codec::akao::Category;
+    using akseq::codec::akao::Event;
+    using akseq::codec::akao::Sequence;
+    using akseq::codec::akao::Track;
+
+    Sequence seq;
+    seq.ppqn = 48;
+    seq.length = 8192;
+    seq.size = 8192 - 0x10;
+    Track track;
+    track.offset = 0x20;
+    std::uint32_t offset = 0x20;
+    Event note;
+    note.offset = offset++;
+    note.opcode = 0x0B;
+    note.category = Category::Note;
+    note.mnemonic = "Note";
+    note.tick = 0;
+    note.duration = 96;
+    note.deltaTime = 96;
+    note.key = 60;
+    track.events.push_back(note);
+    Event vibrato;
+    vibrato.offset = offset++;
+    vibrato.opcode = 0xB4;  // Vibrato: raw[1] = rate CODE, raw[2] = shape
+    vibrato.operandBytes = 2;
+    vibrato.category = Category::Unknown;
+    vibrato.mnemonic = "Vibrato";
+    vibrato.tick = 0;
+    vibrato.raw[1] = 3;
+    vibrato.raw[2] = 6;
+    track.events.push_back(vibrato);
+    track.reachedEnd = true;
+    seq.tracks.push_back(std::move(track));
+
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.playbackSeconds = 0.0;
+    options.fadeSeconds = 0.0;
+    options.loop = false;
+    akseq::play::Player player(seq, options);
+    std::vector<std::int16_t> pcm(512 * 2, 0);
+    player.render(pcm.data(), 512);
+
+    const double got = player.vibratoRateHzOf(0);
+    const double want = lfoRateHzForCode(3, 6);
+    std::printf("    call-site vibrato rate: player reports %.6f Hz (raw operand 3, shape 6)\n", got);
+    AKSEQ_CHECK(player.vibratoArmedOf(0));
+    AKSEQ_CHECK(std::fabs(got - want) < 1e-9);
+    AKSEQ_CHECK(std::fabs(got - 3.0) > 1e-6);  // the exact shape of the reverted-cast regression
+  }
 
   return akseq::chip::test::finish("test_vibrato_rate");
 }
