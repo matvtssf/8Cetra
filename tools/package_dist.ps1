@@ -52,6 +52,10 @@ if (-not $qtPrefix -or -not (Test-Path -LiteralPath $qtPrefix)) {
     if (Test-Path -LiteralPath (Join-Path $candidate 'bin\windeployqt.exe')) { $qtPrefix = $candidate; break }
   }
 }
+# DEFINED BEFORE ITS FIRST CALL. AUDIT 04: the first `Fail` call sits 32 lines above the definition, so
+# on a machine without the Qt kit the "friendly" failure was a CommandNotFound error instead.
+function Fail([string]$m) { Write-Host "package_dist: $m" -ForegroundColor Red; exit 1 }
+
 if (-not $qtPrefix) {
   Fail 'Qt 6.12.0 kit not found: looked for win64_msvc2022_64 and msvc2022_64 under C:\Qt\6.12.0, and $env:QTDIR'
 }
@@ -73,7 +77,6 @@ function Resolve-QtKit {
 }
 
 function Step([string]$m) { Write-Host "`n=== $m" -ForegroundColor Cyan }
-function Fail([string]$m) { Write-Host "package_dist: $m" -ForegroundColor Red; exit 1 }
 
 # A build is only meaningful if the sources did not move while it ran. On this tree more than one agent
 # edits at once, so a package can otherwise capture a half-finished edit and hand the user an exe that

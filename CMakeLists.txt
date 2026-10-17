@@ -54,10 +54,20 @@ enable_testing()
 # (docs/04 4.5). One resolved value serves the compile-time definitions and the gate commands that
 # take it as an argument, so neither depends on a working directory.
 # ---------------------------------------------------------------------------
-set(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/testdata"
+set(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/FF7PSF"
     CACHE PATH "Directory holding the user-supplied PSF fixtures")
 if(NOT IS_ABSOLUTE "${AKSEQ_FIXTURE_DIR}")
   get_filename_component(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/${AKSEQ_FIXTURE_DIR}" ABSOLUTE)
+endif()
+# AUDIT 04 B-01: the default used to be `<src>/testdata`, which this repository neither contains nor tracks.
+# A plain configure therefore compiled a nonexistent path into eight gate tests, every one returned 3, and
+# ctest reported success having verified nothing. FF7PSF is the directory the README tells a user to fill,
+# and every documented configure line already passed it explicitly. When it is genuinely absent (a fresh
+# clone with no fixtures) say so at configure time instead of letting the gates go quiet.
+if(NOT EXISTS "${AKSEQ_FIXTURE_DIR}")
+  message(WARNING
+    "akseq: fixture directory '${AKSEQ_FIXTURE_DIR}' does not exist. The PSF gates will report SKIPPED "
+    "(a skip is never a pass). Put your PSF set in FF7PSF/ or pass -DAKSEQ_FIXTURE_DIR=<dir>.")
 endif()
 
 # THE QT SHELL'S SOURCES, DECLARED HERE RATHER THAN IN ui/CMakeLists.txt, because TWO targets need them and
@@ -170,8 +180,8 @@ function(akseq_deploy_qt_runtime target)
     return()
   endif()
   add_custom_command(TARGET ${target} POST_BUILD
-    COMMAND Qt6::windeployqt --release --no-compiler-runtime --no-system-d3d-compiler --no-opengl-sw
-            --no-translations "$<TARGET_FILE:${target}>"
+    COMMAND Qt6::windeployqt $<IF:$<CONFIG:Debug>,--debug,--release> --no-compiler-runtime
+            --no-system-d3d-compiler --no-opengl-sw --no-translations "$<TARGET_FILE:${target}>"
     COMMENT "deploying the Qt runtime beside $<TARGET_FILE_NAME:${target}>")
 endfunction()
 

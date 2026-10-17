@@ -29,8 +29,8 @@ setlocal
 set REPO=%~dp0
 set BUILD=%REPO%build-ui
 set EXE=%BUILD%\ui\akseq-qt.exe
-set QTBIN=C:\Qt\6.9.3\msvc2022_64\bin
-set QTPREFIX=C:/Qt/6.9.3/msvc2022_64
+set QTBIN=C:\Qt\6.12.0\win64_msvc2022_64\bin
+set QTPREFIX=C:/Qt/6.12.0/win64_msvc2022_64
 
 set VCVARS=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat
 set NINJA=C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe

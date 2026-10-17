@@ -742,8 +742,10 @@ add_executable(nes_volume_audit nes_volume_audit.cpp)
 target_link_libraries(nes_volume_audit PRIVATE akseq_core)
 target_compile_options(nes_volume_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(nes_volume_audit PRIVATE "AKSEQ_NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
-add_test(NAME nes_volume_audit COMMAND nes_volume_audit --scale)
-set_tests_properties(nes_volume_audit PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+# AUDIT 04 T-04: this was registered as `add_test(nes_volume_audit COMMAND nes_volume_audit --scale)`,
+# but the binary is a DIAGNOSTIC: it prints an audit and asserts nothing, so the test could never fail and
+# its green tick meant nothing. It stays as a target for humans; it is no longer a ctest.
+
 
 # DIAGNOSTIC, not a test: one FF3 song, every fact a fix round needs - the hub's and the conversion's
 # tallies, each track's program / vibrato arms / pitch slides / expression writes / loop bytes, and (with

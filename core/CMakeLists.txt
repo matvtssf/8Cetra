@@ -98,7 +98,13 @@ add_dependencies(akseq_core akseq_loc_catalog)
 target_include_directories(akseq_core PUBLIC include)
 # The generated catalog contains UTF-8 Japanese. Without /utf-8 MSVC would read it in the host code
 # page and mangle it, which is exactly the class of bug docs/07 exists to prevent.
-target_compile_options(akseq_core PUBLIC /utf-8)
+#
+# AUDIT 04 B-02: /utf-8 is an MSVC flag. It used to be set unconditionally, so a GCC/Clang configure of
+# core/ failed with "unrecognized command-line option '/utf-8'". The non-MSVC branch below already exists
+# for the warnings; the UTF-8 option belongs inside the same guard.
+if(MSVC)
+  target_compile_options(akseq_core PUBLIC /utf-8)
+endif()
 target_compile_features(akseq_core PUBLIC cxx_std_20)
 target_link_libraries(akseq_core PRIVATE ${AKSEQ_ZLIB_TARGET})
 

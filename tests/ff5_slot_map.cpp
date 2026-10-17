@@ -112,7 +112,9 @@ int main() {
     std::printf("\nSKIP: %zu .spc fixtures at %s, and the slot map is keyed by ordinal\n",
                 snapshots.size(), snapshotDir.string().c_str());
     std::printf("checks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
-    return g_failures == 0 ? 0 : 1;
+    // AUDIT 04 T-02: this used to return 0 -- a PASS on a machine with no fixtures, even though the
+    // target is registered with SKIP_RETURN_CODE 3. Return 3 so ctest records SKIPPED, never green.
+    return 3;
   }
   // The library's rows are ROM windows, so the ROM itself is needed to read them.
   bool romOk = false;

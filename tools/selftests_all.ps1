@@ -95,6 +95,31 @@ foreach ($case in $cases) {
 
 $rows | Format-Table -AutoSize -Wrap
 Write-Output ""
+
+# AUDIT 04 T-07: the verification bar also says `--ui-strings` resolves in BOTH locales, and nothing ran
+# that here -- so a one-locale run (or a second English run, the historical bug) passed unnoticed. Run each
+# locale, require exit 0 with no UNRESOLVED/FAIL line, and require the two reports to DIFFER.
+$localeReports = @{}
+foreach ($loc in @('en', 'ja')) {
+  $argv = @('--locale', $loc, '--ui-strings', '--exit-after', '8000')
+  $out = & $exe @argv 2>&1 | Out-String
+  $code = $LASTEXITCODE
+  $bad = @($out -split "`n" | Where-Object { $_ -match 'UNRESOLVED|FAIL' }).Count
+  $localeReports[$loc] = $out
+  $rows += [pscustomobject]@{
+    flag    = "ui-strings-$loc"
+    exit    = $code
+    fixture = 'nothing'
+    verdict = if ($bad -eq 0) { "$loc resolved" } else { "$bad UNRESOLVED/FAIL line(s)" }
+  }
+  if ($code -ne 0 -or $bad -gt 0) { $failed++ }
+}
+if ($localeReports['en'] -eq $localeReports['ja']) {
+  $failed++
+  Write-Output "FAIL: --ui-strings produced identical output for en and ja (the old one-locale bug)"
+}
+$rows | Format-Table -AutoSize -Wrap
+Write-Output ""
 Write-Output ("selftests: {0} run, {1} failed, {2} skipped (of {3} flag(s))" -f ($rows.Count - $skipped), $failed, $skipped, $rows.Count)
 if ($failed -gt 0) { exit 1 }
 exit 0
