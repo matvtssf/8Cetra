@@ -157,7 +157,7 @@ void lawTests() {
 
 void waveformTests() {
   std::printf(" waveforms\n");
-  const auto pulse = synthesizeNesPulse(NesPulseDuty::Duty25, kPeriodA4, kSampleRate, 69, 24000);
+  const auto pulse = synthesizeNesPulse(NesPulseDuty::Duty25, kPeriodA4, kSampleRate, 69, 12000);
   checkEq(static_cast<long long>(pulse.pcm.size()),
           static_cast<long long>(std::lround(kSampleRate / nesPulseHz(kPeriodA4))),
           "a cycle is one period of samples");
@@ -170,11 +170,11 @@ void waveformTests() {
                                       std::pair{NesPulseDuty::Duty25, 0.25},
                                       std::pair{NesPulseDuty::Duty50, 0.50},
                                       std::pair{NesPulseDuty::Duty75, 0.75}}) {
-    const auto generated = synthesizeNesPulse(duty, kPeriodA4, kSampleRate, 69, 24000);
+    const auto generated = synthesizeNesPulse(duty, kPeriodA4, kSampleRate, 69, 12000);
     checkNear(measuredDutyFraction(generated), expected, 0.05, "the measured duty matches its name");
   }
 
-  const auto triangle = synthesizeNesTriangle(kPeriodC4, kSampleRate, kKeyC4, 24000);
+  const auto triangle = synthesizeNesTriangle(kPeriodC4, kSampleRate, kKeyC4, 12000);
   checkEq(static_cast<long long>(triangle.pcm.size()),
           static_cast<long long>(std::lround(kSampleRate / nesTriangleHz(kPeriodC4))),
           "the triangle cycle is one period of samples");
@@ -225,14 +225,14 @@ void waveformTests() {
   }
   checkEq(crossings, 2, "the placeholder is one sine cycle (two zero crossings)");
   check(placeholder.looped, "the placeholder loops");
-  checkNear(static_cast<double>(std::abs(placeholder.pcm[placeholder.pcm.size() / 4])), 24000.0, 200.0,
+  checkNear(static_cast<double>(std::abs(placeholder.pcm[placeholder.pcm.size() / 4])), 12000.0, 200.0,
             "the placeholder reaches its amplitude at the quarter cycle");
 }
 
 void tuningTests() {
   std::printf(" tuning\n");
-  const auto pulse = synthesizeNesPulse(NesPulseDuty::Duty50, kPeriodC4, kSampleRate, kKeyC4, 24000);
-  const auto triangle = synthesizeNesTriangle(kPeriodC4, kSampleRate, kKeyC4, 24000);
+  const auto pulse = synthesizeNesPulse(NesPulseDuty::Duty50, kPeriodC4, kSampleRate, kKeyC4, 12000);
+  const auto triangle = synthesizeNesTriangle(kPeriodC4, kSampleRate, kKeyC4, 12000);
 
   // THE GATE: at the sample's OWN unity key the only error is the cycle-length quantisation, and the
   // sample carries the correction for it, so what the sample reports IS what it measures.
@@ -263,7 +263,7 @@ void tuningTests() {
   constexpr int kReferenceIndex = 24;  // C4: key 36 + 24
   const auto periods = akseq::codec::nes::ff3NoteFreqs();
   const auto reference = synthesizeNesPulse(NesPulseDuty::Duty50, periods[kReferenceIndex],
-                                            kSampleRate, 36 + kReferenceIndex, 24000);
+                                            kSampleRate, 36 + kReferenceIndex, 12000);
   const double realized = nesSampleHz(reference);
   double worst = 0.0;
   int worstKey = 0;
@@ -604,14 +604,14 @@ void bankTests() {
 void noiseCodeTests() {
   std::printf(" noise code voices\n");
   const double cpu = akseq::codec::nes::kNesCpuHz;
-  const auto fast = akseq::codec::nes::synthesizeNesNoiseCode(4, kSampleRate, 69, 24000, false);
-  const auto slow = akseq::codec::nes::synthesizeNesNoiseCode(15, kSampleRate, 69, 24000, false);
+  const auto fast = akseq::codec::nes::synthesizeNesNoiseCode(4, kSampleRate, 69, 12000, false);
+  const auto slow = akseq::codec::nes::synthesizeNesNoiseCode(15, kSampleRate, 69, 12000, false);
   check(!fast.looped && fast.loopStartSample == -1, "a noise voice is a one-shot");
   checkEq(static_cast<long long>(fast.pcm.size()),
           static_cast<long long>(std::ceil(kSampleRate * 0.12)), "the burst is 120 ms at the bank's rate");
   int fastPeak = 0;
   for (const std::int16_t value : fast.pcm) fastPeak = std::max(fastPeak, std::abs(static_cast<int>(value)));
-  checkEq(fastPeak, 24000, "and it reaches its amplitude");
+  checkEq(fastPeak, 12000, "and it reaches its amplitude");
 
   // Code 15 is 219.9 Hz, so one LFSR step is ~200.6 samples: the runs are long enough to measure exactly.
   const double slowHz = cpu / (2.0 * (4068.0 + 1.0));
@@ -644,7 +644,7 @@ void noiseCodeTests() {
             "the level changes track the step rate (a maximal LFSR changes on about half of them)");
 
   // The periodic mode is a different sequence from the white one at the same rate.
-  const auto periodic = akseq::codec::nes::synthesizeNesNoiseCode(15, kSampleRate, 69, 24000, true);
+  const auto periodic = akseq::codec::nes::synthesizeNesNoiseCode(15, kSampleRate, 69, 12000, true);
   check(periodic.pcm != slow.pcm, "the 93-step periodic tap is a different sequence from white");
 }
 

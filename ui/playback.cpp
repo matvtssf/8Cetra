@@ -232,6 +232,17 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     noiseClock.tick = 0;
     noiseClock.operand = auditionNoiseClock;
     track.events.push_back(noiseClock);
+
+    akseq::codec::akao::Event noiseVol;
+    noiseVol.offset = 0;
+    noiseVol.opcode = 0xA3;
+    noiseVol.operandBytes = 1;
+    noiseVol.raw[0] = 64;
+    noiseVol.category = akseq::codec::akao::Category::Control;
+    noiseVol.mnemonic = "Volume";
+    noiseVol.tick = 0;
+    noiseVol.operand = 64;
+    track.events.push_back(noiseVol);
   }
 
   akseq::codec::akao::Event note;

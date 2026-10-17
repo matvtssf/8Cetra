@@ -447,7 +447,7 @@ NesBankSample synthesizeNesVoice(NesVoiceKind kind, int period, double sampleRat
     case NesVoiceKind::NoiseCodePeriodic:
       return synthesizeNesNoiseCode(period, sampleRate, unityKey, amplitude, true);
     case NesVoiceKind::Kick:
-      return synthesizeNesKick(sampleRate, kNesKickWidthMs, amplitude, unityKey);
+      return synthesizeNesKick(sampleRate, kNesKickWidthMs, amplitude == 12000 ? 32000 : amplitude, unityKey);
   }
   return synthesizeNesPulse(NesPulseDuty::Duty50, period, sampleRate, unityKey, amplitude);
 }

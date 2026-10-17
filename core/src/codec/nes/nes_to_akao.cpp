@@ -306,6 +306,9 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     const Track& source = nesSequence.tracks[trackIndex];
     Track& track = target.tracks[trackIndex];
     const bool percussion = source.voiceKind == VoiceKind::Percussion;
+    const bool isNoiseTrack = std::any_of(source.events.begin(), source.events.end(), [](const Event& e) {
+      return (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "NoiseOn") || e.opcode == kOpNoiseOn;
+    });
     int volumeTrace = 0;
     // The tick this track's cycle opens at, so its length can be measured when it closes.
     std::int32_t loopStartTick = -1;
@@ -666,7 +669,10 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // left. `std::max` keeps the cursor monotonic for sources whose ticks already agree with it
         // (FF2/FF3), where this is a no-op.
         const int operand = std::clamp(event.operand, 0, 127);
-        const int volume = operand <= 15 ? operand * 127 / 15 : operand;
+        int volume = operand <= 15 ? operand * 127 / 15 : operand;
+        if (isNoiseTrack) {
+          volume = (volume + 1) / 2;
+        }
         const std::int32_t at = std::max(tick, event.tick);
         if (akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG") && volumeTrace < 14) {
           std::printf("vol-trace srcTick=%d cursor=%d at=%d vol=%d\n", event.tick, tick, at, volume);
@@ -1084,15 +1090,21 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       // our export set none, so the driver's default applied and the imported song's level was not what the
       // model asked for - the user's *"the volume is not playing"*. One event per track is also what the driver's
       // files do, against the 150 `A8` events this import used to stamp on its busiest track.
+      // The noise channel's master volume is cut in half (64 vs 127) because the SPU noise generator is hardware/baked-in
+      // rather than a synthesized sample whose amplitude was halved.
+      const bool isNoiseTrack = std::any_of(track.events.begin(), track.events.end(), [](const Event& e) {
+        return (e.mnemonic != nullptr && std::string_view(e.mnemonic) == "NoiseOn") || e.opcode == kOpNoiseOn;
+      });
+      const int initialVol = isNoiseTrack ? 64 : 127;
       Event volumeHead;
       volumeHead.offset = 0;
       volumeHead.opcode = kOpVolume;
       volumeHead.operandBytes = 1;
-      volumeHead.raw[0] = 127;
+      volumeHead.raw[0] = static_cast<std::uint8_t>(initialVol);
       volumeHead.category = akseq::codec::akao::Category::Control;
       volumeHead.mnemonic = "Volume";
       volumeHead.tick = 0;
-      volumeHead.operand = 127;
+      volumeHead.operand = initialVol;
       track.events.insert(track.events.begin(), volumeHead);
       ++tally.volumeEvents;
       // THE KICK STAYS DRY. FF3's kick is the only PERCUSSION track these imports produce (the hub sets

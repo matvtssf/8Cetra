@@ -160,11 +160,11 @@ struct NesBankSample {
 // duty's DC, so a 12.5% cycle is a short tall pulse over a shallow negative floor, exactly as the
 // hardware's filtered output looks). `amplitude` is the peak of the *filtered* shape.
 [[nodiscard]] NesBankSample synthesizeNesPulse(NesPulseDuty duty, int period, double sampleRate,
-                                               int unityKey = 69, int amplitude = 24000);
+                                               int unityKey = 69, int amplitude = 12000);
 
 // One full triangle cycle at `period`.
 [[nodiscard]] NesBankSample synthesizeNesTriangle(int period, double sampleRate, int unityKey = 69,
-                                                  int amplitude = 24000);
+                                                  int amplitude = 12000);
 
 // The kick, per docs/39 §5: a 0 -> 127 -> 0 DAC pulse of width `widthMs`, through the TND mixer
 // formula, then the 90 Hz and 440 Hz high-passes and the 14 kHz low-pass. One-shot; the tail after
@@ -185,17 +185,17 @@ struct NesBankSample {
 // code's own rate, played at step 1.0, reproduces it exactly. `periodic` selects the 93-step tap
 // (bit0 XOR bit6) instead of the 32767-step white tap (bit0 XOR bit1).
 [[nodiscard]] NesBankSample synthesizeNesNoiseCode(int periodCode, double sampleRate, int unityKey = 69,
-                                                   int amplitude = 24000, bool periodic = false);
+                                                   int amplitude = 12000, bool periodic = false);
 
 // The noise placeholder of docs/40 Phase 2: `every noise instrument imports as a placeholder
 // program (an SFX sample or a sine — the sample is never meant to sound) plus a noise flag in the
 // sequence`. This is that sine, one cycle so it can be looped cheaply.
 [[nodiscard]] NesBankSample synthesizeNesNoisePlaceholder(double sampleRate, double hz = 1000.0,
-                                                          int unityKey = 69, int amplitude = 24000);
+                                                          int unityKey = 69, int amplitude = 12000);
 
 // Generate one voice from the kind the importer's instrument table names.
 [[nodiscard]] NesBankSample synthesizeNesVoice(NesVoiceKind kind, int period, double sampleRate,
-                                               int unityKey = 69, int amplitude = 24000);
+                                               int unityKey = 69, int amplitude = 12000);
 
 
 
