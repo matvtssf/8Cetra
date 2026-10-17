@@ -1,0 +1,58 @@
+// 8Cetra — the command line surface (audit UI-22).
+//
+// main.cpp used to declare all of these inline and then have a ~900-line main() body. The options are
+// data: the struct below names the surface, registerOptions() is the single place that turns it into
+// QCommandLineOptions, and main() only consults the struct. Behaviour is unchanged.
+#pragma once
+
+#include <QCommandLineOption>
+
+class QCommandLineParser;
+
+namespace akseq::ui {
+
+struct CommandLineOptions {
+  QCommandLineOption folderOption{QStringLiteral("uninitialised")};
+  QCommandLineOption romOption{QStringLiteral("uninitialised")};
+  QCommandLineOption snesSongOption{QStringLiteral("uninitialised")};
+  QCommandLineOption spcOption{QStringLiteral("uninitialised")};
+  QCommandLineOption replaceBankOption{QStringLiteral("uninitialised")};
+  QCommandLineOption nesRomOption{QStringLiteral("uninitialised")};
+  QCommandLineOption nesSongOption{QStringLiteral("uninitialised")};
+  QCommandLineOption exportPsfOption{QStringLiteral("uninitialised")};
+  QCommandLineOption exportPsfDialogOption{QStringLiteral("uninitialised")};
+  QCommandLineOption nesNotesOption{QStringLiteral("uninitialised")};
+  QCommandLineOption mcpPortOption{QStringLiteral("uninitialised")};
+  QCommandLineOption reverbBankOption{QStringLiteral("uninitialised")};
+  QCommandLineOption snesModalOption{QStringLiteral("uninitialised")};
+  QCommandLineOption dividersOption{QStringLiteral("uninitialised")};
+  QCommandLineOption nesImportOption{QStringLiteral("uninitialised")};
+  QCommandLineOption playOption{QStringLiteral("uninitialised")};
+  QCommandLineOption reportOption{QStringLiteral("uninitialised")};
+  QCommandLineOption editTestOption{QStringLiteral("uninitialised")};
+  QCommandLineOption uiTestOption{QStringLiteral("uninitialised")};
+  QCommandLineOption localeOption{QStringLiteral("uninitialised")};
+  QCommandLineOption stringsOption{QStringLiteral("uninitialised")};
+  QCommandLineOption transportOption{QStringLiteral("uninitialised")};
+  QCommandLineOption mmlClickOption{QStringLiteral("uninitialised")};
+  QCommandLineOption spanOption{QStringLiteral("uninitialised")};
+  QCommandLineOption shotOption{QStringLiteral("uninitialised")};
+  QCommandLineOption shotDelayOption{QStringLiteral("uninitialised")};
+  QCommandLineOption shotDialogOption{QStringLiteral("uninitialised")};
+  QCommandLineOption trackOption{QStringLiteral("uninitialised")};
+  QCommandLineOption railOption{QStringLiteral("uninitialised")};
+  QCommandLineOption rackTabOption{QStringLiteral("uninitialised")};
+  QCommandLineOption zoomOption{QStringLiteral("uninitialised")};
+  QCommandLineOption scrollOption{QStringLiteral("uninitialised")};
+  QCommandLineOption newSongOption{QStringLiteral("uninitialised")};
+  QCommandLineOption outputDriverOption{QStringLiteral("uninitialised")};
+  QCommandLineOption exitAfterOption{QStringLiteral("uninitialised")};
+  QCommandLineOption restoreOption{QStringLiteral("uninitialised")};
+  QCommandLineOption songSwitchOption{QStringLiteral("uninitialised")};
+  QCommandLineOption debugVelocityOption{QStringLiteral("uninitialised")};
+};
+
+// Adds every option and the positional SONG argument to `parser`.
+void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts);
+
+}  // namespace akseq::ui

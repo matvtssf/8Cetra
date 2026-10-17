@@ -1,0 +1,277 @@
+// 8Cetra — command line registration (audit UI-22). See command_line.h.
+#include "command_line.h"
+
+#include <QCommandLineParser>
+
+namespace akseq::ui {
+
+void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
+  opts.folderOption = QCommandLineOption(QStringLiteral("folder"),
+                                  QStringLiteral("Folder of .minipsf songs to list."),
+                                  QStringLiteral("path"));
+  parser.addOption(opts.folderOption);
+  // THE FF4 SIDE, on the command line. Without these the SNES import could only be reached by two file
+  // dialogs and a modal that exec()s, so no script could exercise the application path at all - and the
+  // two real defects of the previous round lived in exactly that unexercised seam. `--snes-song` implies
+  // accepting the scorer's suggestions rather than opening the modal, because a script cannot click one.
+  opts.romOption = QCommandLineOption(QStringLiteral("rom"),
+                               QStringLiteral("Open a Final Fantasy IV / FF2us ROM and list its songs."),
+                               QStringLiteral("path"));
+  parser.addOption(opts.romOption);
+  opts.snesSongOption = QCommandLineOption(QStringLiteral("snes-song"),
+                                    QStringLiteral("Import ROM song N (0-based), auto-mapping the "
+                                                   "instruments with the name scorer."),
+                                    QStringLiteral("N"));
+  parser.addOption(opts.snesSongOption);
+
+  // ---- FF5 SNAPSHOTS GET THE SAME HEADLESS ENTRY POINT AS THE ROMS ---------------------------------
+  //
+  // The FF4/FF5 import is reachable only through a file dialog and the Open modal, neither of which a
+  // script can drive — and the two real defects of the round before last lived in exactly that
+  // unexercised seam (see the comment above `romOption`). A `.spc` is ONE song with no index to choose,
+  // so this is a single flag and it calls the SAME `openSpc` a user's clicks call.
+  opts.spcOption = QCommandLineOption(QStringLiteral("spc"),
+                               QStringLiteral("Open an FF5 .spc snapshot (or refuse it, saying why)."),
+                               QStringLiteral("path"));
+  parser.addOption(opts.spcOption);
+  opts.replaceBankOption = QCommandLineOption(
+      QStringLiteral("replace-bank"),
+      QStringLiteral("With --snes-song, import through the FF4 sample bank instead of the FF7 one "
+                     "(the modal's Replace Soundbank button)."));
+  parser.addOption(opts.replaceBankOption);
+  // THE NES SIDE OF THE SAME SEAM (docs/40): the FF1/2/3 import is otherwise reachable only through
+  // the file dialog, which is exactly the untested seam the SNES flags above exist to close.
+  opts.nesRomOption = QCommandLineOption(
+      QStringLiteral("nes-rom"),
+      QStringLiteral("Open a Final Fantasy 1/2/3 (NES) ROM, identify it and import a song."),
+      QStringLiteral("path"));
+  parser.addOption(opts.nesRomOption);
+  opts.nesSongOption = QCommandLineOption(QStringLiteral("nes-song"),
+                                   QStringLiteral("With --nes-rom, import song N (0-based)."),
+                                   QStringLiteral("N"));
+  parser.addOption(opts.nesSongOption);
+  // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
+  // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
+  // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've
+  // replaced the bank", "the reverb doesn't sound like it's on"). This drives the same body the button
+  // drives: the same host resolution, the same sequence patch and the same bank rewrite.
+  opts.exportPsfOption = QCommandLineOption(
+      QStringLiteral("export-psf"),
+      QStringLiteral("Export the loaded song as a PSF to this path, print what went into it, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(opts.exportPsfOption);
+  // THE BUTTON'S OWN PATH, WITH THE SAVE PICKER ANSWERED. `--export-psf` drives the headless entry point;
+  // the dialog path used to be a DIFFERENT body and kept a defect the headless one did not have ("the
+  // sequence at 0x0 is not inside the song's own overlay"), which is why this exists: the check has to
+  // take the path the user takes.
+  opts.exportPsfDialogOption = QCommandLineOption(
+      QStringLiteral("export-psf-dialog"),
+      QStringLiteral("Export through the Export dialog's PSF entry (the save picker is answered with "
+                     "this path), print what went into it, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(opts.exportPsfDialogOption);
+  // WHAT THE IMPORT ACTUALLY PRODUCED, as data rather than as a picture. The comparison the NES work
+  // is judged by is a REGISTER-CALL comparison: the driver's calls on the hardware (captured from
+  // Mesen's APU writes) against the events this importer made of them. A CSV of every landed event is
+  // the app's side of that, and unlike the MML pane it is machine-readable.
+  opts.nesNotesOption = QCommandLineOption(
+      QStringLiteral("nes-notes"),
+      QStringLiteral("Write every landed event of a loaded NES song to this path as CSV, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(opts.nesNotesOption);
+  // THE DEBUG SEAM'S DOOR (docs/47). A loopback MCP server an LLM or a script drives, so a playback defect
+  // can be answered from tool calls instead of guessed at. INERT unless this is given or AKSEQ_MCP_PORT is
+  // set: no socket, no thread, no cost — which is why it can be off by default in a shipped product.
+  //
+  // `0` means the same as absent, deliberately, so a script can pass a port variable that may be empty
+  // without accidentally enabling the server on a well-known port.
+  opts.mcpPortOption = QCommandLineOption(
+      QStringLiteral("mcp-port"),
+      QStringLiteral("Serve the akseq-mcp debug seam on 127.0.0.1:<port> (0 or absent = off, or set "
+                     "AKSEQ_MCP_PORT). See docs/47-mcp-and-debugging.md."),
+      QStringLiteral("port"));
+  parser.addOption(opts.mcpPortOption);
+  // THE BANK MUST SURVIVE AN EDIT. A reverb-preset change in the Song Info tab rebuilds the Player, and
+  // the reported defect was that the imported FF4 bank disappeared when it did. This drives the real
+  // handler and prints the bank before and after, so the claim is measured rather than assumed.
+  opts.reverbBankOption = QCommandLineOption(
+      QStringLiteral("selftest-reverb-bank"),
+      QStringLiteral("With --snes-song --replace-bank, change the reverb preset and check the replaced "
+                     "bank is still in use, then exit."));
+  parser.addOption(opts.reverbBankOption);
+  // THE MAPPING MODAL MUST BE ASKED FOR EVERY FF4 IMPORT. This drives two imports through the USER path
+  // (the headless import entry clears the latch itself, so it cannot see the defect) and reports how many
+  // times the mapping step asked.
+  opts.snesModalOption = QCommandLineOption(
+      QStringLiteral("selftest-snes-modal"),
+      QStringLiteral("With --rom, import two songs and check the mapping modal is asked for each, then "
+                     "exit."));
+  parser.addOption(opts.snesModalOption);
+  // EVERY DIVIDER MOVES AND EVERY DIVIDER IS REMEMBERED. The user asked whether the track list's divider can
+  // be moved and kept persistent, and for all of them to persist. Each handle is driven with
+  // `QSplitter::moveSplitter` and both positions are taken through the record-then-apply path a drag and a
+  // restart use, because the drag handler only records while a mouse button is held.
+  opts.dividersOption = QCommandLineOption(
+      QStringLiteral("selftest-dividers"),
+      QStringLiteral("Check every divider handle moves and both positions persist, then exit."));
+  parser.addOption(opts.dividersOption);
+  // THE NES IMPORT'S OWN CROSS-ENGINE CHECK. The user's report is about the ORDER — a song was already
+  // loaded when the NES ROM was imported — so this loads another driver's song first and then re-imports
+  // the NES song through the same entry point the FC/NES picker uses, and compares the track rows against
+  // the bank in use. A single fresh import cannot reproduce it.
+  opts.nesImportOption = QCommandLineOption(
+      QStringLiteral("selftest-nes-import"),
+      QStringLiteral("With --nes-rom, load another driver's song, re-import the NES song, check the track "
+                     "rows name the NES bank, then exit."));
+  parser.addOption(opts.nesImportOption);
+  opts.playOption = QCommandLineOption(QStringLiteral("play"),
+                                QStringLiteral("Start playback immediately (for a headless check)."));
+  parser.addOption(opts.playOption);
+  opts.reportOption = QCommandLineOption(QStringLiteral("report"),
+                                  QStringLiteral("Print frame time and transport state every 2 s."));
+  parser.addOption(opts.reportOption);
+  opts.editTestOption = QCommandLineOption(QStringLiteral("selftest-edit"),
+                                    QStringLiteral("Exercise delete/undo/redo/transpose, then exit."));
+  parser.addOption(opts.editTestOption);
+  opts.uiTestOption = QCommandLineOption(
+      QStringLiteral("selftest-ui"),
+      QStringLiteral("Check what stays visible across rail tabs, then exit."));
+  parser.addOption(opts.uiTestOption);
+  // The UI language. L-2 requires the locale to be selectable and persistent; this is the selectable
+  // half, and without it a Japanese build cannot be exercised at all.
+  opts.localeOption = QCommandLineOption(QStringLiteral("locale"),
+                                  QStringLiteral("UI language: en or ja."),
+                                  QStringLiteral("code"));
+  parser.addOption(opts.localeOption);
+  // Print the text of the fixed UI strings. THE POINT IS THE ABSENCE OF RAW KEYS: a call that resolves
+  // through the wrong function (or a missing catalog entry) shows the key itself, so this report is how
+  // "the UI is localized" becomes checkable rather than assumed.
+  // ⚠ THE LANGUAGE ARGUMENT IS NOT READ HERE, AND THIS FLAG USED TO LOOK LIKE IT TOOK ONE.
+  //
+  // The verification bar says "`--ui-strings` resolves in both `en` and `ja`", and an earlier round checked
+  // it as `--ui-strings en` / `--ui-strings ja`. `QCommandLineOption("ui-strings", "...")` with no value
+  // name takes NO argument, so `en` and `ja` were POSITIONAL arguments that nothing ever read -- and the
+  // two runs produced BYTE-IDENTICAL output. The check passed while exercising the English table twice.
+  //
+  // The real switch is `--locale en|ja`, which must come with it: `--locale ja --ui-strings`. MEASURED, the
+  // two runs differ on 104 lines, so the Japanese table is real and reachable. The help text now says so,
+  // and a stray argument is REPORTED rather than silently dropped, because a check that cannot fail is
+  // worse than no check at all -- it is a green light wired to nothing.
+  opts.stringsOption = QCommandLineOption(
+      QStringLiteral("ui-strings"),
+      QStringLiteral("Print resolved UI strings, then exit. Takes NO argument: to choose the language, pass "
+                     "--locale en|ja as well."));
+  parser.addOption(opts.stringsOption);
+  // Drives the transport and asserts each action. Added because the transport was reported broken — "stop
+  // replays the song, pause doesn't work" — and both were true while every existing check passed.
+  opts.transportOption = QCommandLineOption(
+      QStringLiteral("selftest-transport"),
+      QStringLiteral("Drive play/pause/stop and assert what each must do, then exit."));
+  parser.addOption(opts.transportOption);
+  opts.mmlClickOption = QCommandLineOption(
+      QStringLiteral("mml-click"),
+      QStringLiteral("Check the MML pane's click-to-tick mapping, then exit."));
+  parser.addOption(opts.mmlClickOption);
+  opts.spanOption = QCommandLineOption(
+      QStringLiteral("mml-spans"),
+      QStringLiteral("Print the MML span histogram, then exit."));
+  parser.addOption(opts.spanOption);
+  // The app screenshots ITSELF and exits.
+  //
+  // WHY IN-APP RATHER THAN A SCRIPT. Every earlier attempt to capture the window used a helper: spawn the
+  // GUI, enumerate windows, PrintWindow, kill. That needs an external script file — which on this machine
+  // trips the PowerShell execution-policy prompt — and it can leave the GUI running if anything throws.
+  // Here `QWidget::grab()` renders the widget tree directly, so there is no window enumeration, no P/Invoke,
+  // no helper file, and the process is guaranteed to exit because it is the same timer that saves.
+  opts.shotOption = QCommandLineOption(QStringLiteral("screenshot"),
+                                QStringLiteral("Save a PNG of the window, then exit."),
+                                QStringLiteral("path"));
+  parser.addOption(opts.shotOption);
+  opts.shotDelayOption = QCommandLineOption(
+      QStringLiteral("shot-delay"),
+      QStringLiteral("Milliseconds to wait before the screenshot (default 1500)."),
+      QStringLiteral("ms"));
+  parser.addOption(opts.shotDelayOption);
+  // Photograph a DIALOG. The modal dialogs are only reachable through menus, so before this the Open,
+  // Tempo and Meter modals could not be looked at at all - and "verify visual work by looking at it" is a
+  // project rule (AGENTS.md 4). Names the dialog, saves `<dir>\<name>.png`, then exits.
+  opts.shotDialogOption = QCommandLineOption(QStringLiteral("shot-dialog"),
+                                      QStringLiteral("Show the named dialog, save its PNG, then exit.")
+                                          + QStringLiteral(" One of: open, songlist, tempo, meter, reverb, map."),
+                                      QStringLiteral("name"));
+  parser.addOption(opts.shotDialogOption);
+  parser.addOption(QCommandLineOption(
+      QStringLiteral("shot-dialog-dir"), QStringLiteral("Directory for --shot-dialog."),
+      QStringLiteral("dir")));
+  // The window size, for checks that depend on available room — see the comment at the `resize` below.
+  parser.addOption(QCommandLineOption(QStringLiteral("width"),
+                                      QStringLiteral("Resize the window to this width before measuring."),
+                                      QStringLiteral("px")));
+  parser.addOption(QCommandLineOption(QStringLiteral("height"),
+                                      QStringLiteral("Resize the window to this height before measuring."),
+                                      QStringLiteral("px")));
+  opts.trackOption = QCommandLineOption(QStringLiteral("track"),
+                                 QStringLiteral("Select a 1-based track, for a headless check."),
+                                 QStringLiteral("n"));
+  parser.addOption(opts.trackOption);
+  opts.railOption = QCommandLineOption(QStringLiteral("rail"),
+                                QStringLiteral("Select a 1-based rail tab (1 Songs, 2 Instruments, "
+                                               "3 Sequencer, 4 MML, 5 Samples)."),
+                                QStringLiteral("n"));
+  parser.addOption(opts.railOption);
+  opts.rackTabOption = QCommandLineOption(
+      QStringLiteral("rack-tab"),
+      QStringLiteral("Select a 0-based effect rack tab (0 Main, 1..N inserted effects)."),
+      QStringLiteral("n"));
+  parser.addOption(opts.rackTabOption);
+  opts.zoomOption = QCommandLineOption(QStringLiteral("zoom"),
+                                QStringLiteral("Zoom the shared axis by this factor, for a headless check."),
+                                QStringLiteral("factor"));
+  parser.addOption(opts.zoomOption);
+  opts.scrollOption = QCommandLineOption(QStringLiteral("scroll"),
+                                  QStringLiteral("Scroll the timeline to this x, for a headless check."),
+                                  QStringLiteral("x"));
+  parser.addOption(opts.scrollOption);
+  opts.newSongOption = QCommandLineOption(
+      QStringLiteral("new-song"),
+      QStringLiteral("Create a new song: <driver>:<tracks>, e.g. ff7:16. For a headless check."),
+      QStringLiteral("spec"));
+  parser.addOption(opts.newSongOption);
+  // WHICH DRIVER THE SESSION IS IN, WITHOUT THE MODAL. The Song Info pane's "Current Driver System" change
+  // is otherwise reachable only by clicking through a dialog, so "do the mapping modal's OUTPUT suggestions
+  // follow the currently opened output driver" could not be measured at all -- the user's own report. This
+  // runs the SAME write the accepted dialog runs (`MainWindow::setOutputDriverForCheck` -> `onDriverChange`),
+  // and it is applied BEFORE any song is opened so the catalogue the import resolves is the one in force.
+  opts.outputDriverOption = QCommandLineOption(
+      QStringLiteral("output-driver"),
+      QStringLiteral("Put this driver in force for the run (e.g. ff5), as the Song Info pane's change does."),
+      QStringLiteral("id"));
+  parser.addOption(opts.outputDriverOption);
+  // Exit by itself after N milliseconds.
+  //
+  // THIS EXISTS BECAUSE ITS ABSENCE MADE EVERY SMOKE TEST HANG. `--rail`, `--track` and `--report` only
+  // configure a GUI; the app then runs until someone closes the window, so any command that launched it
+  // could never return and looked like a stuck background job. A check that needs the app to run must be
+  // able to say when it is done.
+  opts.exitAfterOption = QCommandLineOption(
+      QStringLiteral("exit-after"),
+      QStringLiteral("Quit after this many milliseconds (for a smoke test)."),
+      QStringLiteral("ms"));
+  parser.addOption(opts.exitAfterOption);
+  opts.restoreOption = QCommandLineOption(
+      QStringLiteral("restore-session"),
+      QStringLiteral("Restore previous session after hot-reload restart."));
+  parser.addOption(opts.restoreOption);
+  // Open the Nth song in the folder partway through the run, as if it had been clicked in the sidebar.
+  opts.songSwitchOption = QCommandLineOption(QStringLiteral("song"),
+                                      QStringLiteral("Open the Nth song in the folder at 900ms (for checks)."),
+                                      QStringLiteral("n"));
+  parser.addOption(opts.songSwitchOption);
+  opts.debugVelocityOption = QCommandLineOption(
+      QStringLiteral("debug-keyboard-velocity"),
+      QStringLiteral("Show visual velocity meter on the instrument/sample keyboard (for debugging)."));
+  parser.addOption(opts.debugVelocityOption);
+  parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
+}
+
+}  // namespace akseq::ui
