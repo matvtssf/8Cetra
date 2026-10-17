@@ -69,12 +69,12 @@ def check_inert_without_flag(exe: Path) -> None:
                                stderr=subprocess.DEVNULL, text=True, cwd=str(REPO))
     time.sleep(1.2)
     listening = port_is_open(probe)
-    process.terminate()
-    try:
-        out, _ = process.communicate(timeout=10)
-    except subprocess.TimeoutExpired:
+    # AUDIT 04 S-14: the imported terminate() posts WM_CLOSE first; raw process.terminate() is TerminateProcess.
+    terminate(process)
+    why = None if process.poll() is None else process.returncode
+    if process.poll() is None:
         process.kill()
-        out, _ = process.communicate()
+    out, _ = process.communicate()
     check("no server listening without --mcp-port", not listening, f"port {probe} answered")
     check("no readiness line without --mcp-port", "[akseq-mcp]" not in (out or ""),
           "the process announced a server it was not asked for")

@@ -228,13 +228,20 @@ def terminate(process: subprocess.Popen, timeout: float = 15.0) -> int:
 
     A FORCE-KILL IS NOT AN EXIT CODE, and treating it as one produced a false failure the first time this
     client ran: the app was fine, but Windows reported the termination as exit 1 and the client called that a
-    warning. So the shutdown asks politely first — `terminate()` is a WM_CLOSE-posting close on Windows, which
-    is the same path the X button and `--exit-after` take, so the settings write and the MCP server's
-    `aboutToQuit` teardown both run — and only if that times out does it kill, reporting -1 rather than
-    inventing a code.
+    warning. So the shutdown posts WM_CLOSE to the app's windows (win_close.post_close), which is the same path
+    the X button and `--exit-after` take, so the settings write and the MCP server's `aboutToQuit` teardown
+    both run. Only if that times out does it call terminate()/kill(), reporting -1 rather than inventing a code.
+    (AUDIT 04 S-14: this comment used to claim subprocess.terminate() itself was polite; on Windows it is
+    TerminateProcess, so the claim was false.)
     """
     if process.poll() is not None:
         return process.returncode if process.returncode is not None else -1
+    try:
+        from win_close import post_close
+    except ImportError:
+        post_close = None
+    if post_close is not None and post_close(process, timeout=timeout):
+        return process.returncode if process.returncode is not None else 0
     process.terminate()
     try:
         return process.wait(timeout=timeout)

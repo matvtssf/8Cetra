@@ -8,14 +8,21 @@ and the per-arch one is 200, so the failure is a path-layout change, not a netwo
 So this reads the repository's OWN `Updates.xml` -- the package list, the archive names and the package sizes
 are the vendor's, not a list written here -- downloads the requested packages, and extracts them with py7zr.
 
+AUDIT 04 S-09: the default destination is AKSEQ_QT_INSTALL_DIR or %USERPROFILE%\\Qt, NOT a system-wide C:\\Qt,
+and an unattended run should be treated as a network mutation. The repository publishes a PACKAGE-level SHA1
+(of package metadata), not a digest per archive, so authenticity for the archives themselves can only be
+checked when the operator supplies one: --expect-sha1 ARCHIVE=SHA1. py7zr validates each archive's internal
+CRC during extraction (corruption is caught; substitution is not).
+
 USAGE:
-    python tools/install_qt_6120.py                    # install 6.12.0 win64_msvc2022_64 into %USERPROFILE%\Qt (or AKSEQ_QT_INSTALL_DIR)
-    python tools/install_qt_6120.py --dest D:\Qt --dry-run
+    python tools/install_qt_6120.py                    # install 6.12.0 win64_msvc2022_64 into %USERPROFILE%\\Qt (or AKSEQ_QT_INSTALL_DIR)
+    python tools/install_qt_6120.py --dest D:\\Qt --dry-run
 """
 from __future__ import annotations
 
 import os
 import argparse
+import hashlib
 import re
 import sys
 import urllib.request
@@ -93,7 +100,19 @@ def main() -> int:
     parser.add_argument("--version", default="6.12.0")
     parser.add_argument("--arch", default="win64_msvc2022_64")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--expect-sha1", action="append", default=[], metavar="ARCHIVE=SHA1",
+                        help="verify one downloaded archive against an operator-supplied SHA1 (repeatable). "
+                             "Needed because the online repository's Updates.xml publishes a package-level "
+                             "SHA1 (of package metadata), not a digest per downloadable archive.")
     args = parser.parse_args()
+
+    expected_sha1 = {}
+    for spec in args.expect_sha1:
+        name, _, digest = spec.partition("=")
+        if not name or len(digest) != 40 or any(c not in "0123456789abcdefABCDEF" for c in digest):
+            print(f"bad --expect-sha1 '{spec}': expected ARCHIVE=<40 hex chars>", file=sys.stderr)
+            return 2
+        expected_sha1[name] = digest.lower()
 
     version_dir = "qt6_" + args.version.replace(".", "")
     # THE DIRECTORY DROPS THE `win64_` PREFIX the package name keeps: the repository offers
@@ -130,6 +149,17 @@ def main() -> int:
                 continue
             with urllib.request.urlopen(url, timeout=600) as answer:  # noqa: S310 - a fixed https vendor URL
                 data = answer.read()
+            # AUDIT 04 S-09: optional authenticity check. The repository does not publish per-archive digests,
+            # so an operator who has one (from a signed release note, an internal mirror, etc.) can supply it;
+            # a mismatch refuses the run instead of extracting unverified bytes. py7zr also validates the
+            # archives' own CRCs during extraction, which catches corruption but not substitution.
+            want = expected_sha1.get(archive)
+            if want is not None:
+                got = hashlib.sha1(data).hexdigest()
+                if got != want:
+                    print(f"FAIL: {archive} SHA1 {got} != expected {want}; refusing to install", file=sys.stderr)
+                    return 1
+                print("    SHA1 verified against --expect-sha1")
             total += len(data)
             local = install_dir / "_download" / archive
             local.parent.mkdir(parents=True, exist_ok=True)

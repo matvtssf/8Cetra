@@ -132,12 +132,21 @@ class McpClient:
 
     def stderr(self):
         try:
-            self.proc.terminate()
+            from win_close import post_close
+            if not post_close(self.proc, timeout=10):
+                self.proc.terminate()
             return self.proc.stderr.read()
         except Exception:
             return ""
 
     def close(self):
+        # AUDIT 04 S-14: ask the app to close first; terminate() is TerminateProcess on Windows.
+        try:
+            from win_close import post_close
+            if post_close(self.proc, timeout=10):
+                return
+        except Exception:
+            pass
         try:
             self.proc.terminate()
             self.proc.wait(timeout=10)
