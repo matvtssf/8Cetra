@@ -345,11 +345,9 @@ class InstrumentMappingDialog : public QDialog {
       // player for the input sounds are only playing the 12.5% pulse and nothing else"*. Defaulted empty, so
       // the FF4 path is unchanged: there the id IS the sample id the bank answers.
       const std::map<int, int>& inputPrograms = {},
-      // THE REVERB PRESET TO OFFER, as a `Sequence::reverbType`. -1 (the default) builds NO reverb row at all,
-      // so the FF4 mapping modal is exactly what it was; the NES mapper passes its per-driver default (2,
-      // Studio Medium) and the user can change it here. The user: *"are you adding a reverb selection to the
-      // mapping modal? That works for me."*
-      int reverbChoice = -1,
+      // THE REVERB PRESET TO OFFER, as a `Sequence::reverbType`. Defaults to 4 (Hall, the converter default
+      // for SNES conversions); the NES mapper passes its per-driver default (2, Studio Medium).
+      int reverbChoice = 4,
       // FF8 TRACK CONSOLIDATION. When `offerMergeTracks` is true the modal shows a checkbox - checked unless
       // `mergeTracksDefault` says otherwise - "Merge tracks with empty parts to fit all channels". A static
       // one-channel-per-track conversion needs it for songs with more tracks than the 24 PS1 voices; the

@@ -1091,6 +1091,7 @@ class MainWindow : public QMainWindow {
   // defect as the discarded Replace Soundbank flag beside it. Lives next to the mapping because the two are
   // decided together and are handed to the converter together.
   std::map<int, int> rememberedSnesTranspose_;
+  int rememberedSnesReverb_ = -1;
   // When true the mapping modal is skipped and the scorer's suggestions are used directly. Set by
   // `openSnesSongForCheck(..., autoMap = true)`; false everywhere else, so a click still asks.
   bool snesAutoMap_ = false;

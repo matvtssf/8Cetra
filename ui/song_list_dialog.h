@@ -83,7 +83,7 @@ class SongListDialog : public QDialog {
   // THE INFO COLUMN AS A FIXED SET OF ROWS, addressed by field. A row is a caption above its value;
   // each mode hides the rows its source has no answer for (a ROM song has no folder, a folder file has
   // no ROM offset), which is why the rows are table entries rather than twelve loose members.
-  enum class Field { Title, File, Folder, Game, Driver, Akao, Tracks, Channels, Length, Tempo, Offset, Bytes, Count };
+  enum class Field { Title, File, Folder, Game, Driver, Akao, Tracks, Channels, Length, Tempo, Offset, Bytes, Reverb, Count };
   struct InfoRow {
     QLabel* caption = nullptr;
     QLabel* value = nullptr;

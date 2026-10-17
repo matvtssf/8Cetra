@@ -7927,6 +7927,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     const auto res = mapDlg.result();
     rememberedSnesMapping_ = res.mapping;
     rememberedSnesTranspose_ = res.transpose;
+    rememberedSnesReverb_ = res.reverbType;
     replaceSnesBank_ = res.replaceSoundbank;
   }
 
@@ -8023,7 +8024,8 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // templates and its FIR set is 0 in all 56 non-silent ones (docs/44 section 5.2), so the converter
   // picks the preset from the snapshot's own DSP echo registers. 7 is the same default the FF4 path
   // uses and the converter overrides it from the snapshot when it can.
-  opts.reverbType = 7;
+  opts.reverbType = rememberedSnesReverb_ >= 0 ? rememberedSnesReverb_ : 7;
+  if (rememberedSnesReverb_ >= 0) opts.deriveReverbFromEcho = false;
   // ---- AND THE DEPTH, WHICH THIS PATH NEVER DERIVED ------------------------------------------------
   //
   // THE DEFECT THE USER HEARD: "Reverb is working for FF6 but not quite for FF5 yet." The preset above was
@@ -8602,6 +8604,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // decision about ONE song's instrument set, not a session-wide preference.
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
     // EVERY SONG PLAYS FROM THE ROM. THE `.spc` FALLBACK IS GONE, on the user's instruction:
     //
     //   "we are not supporting SPC files at this time, that is for a later date"
@@ -8655,6 +8658,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // THE PER-IMPORT LATCH, as everywhere else: one decision per import, always asked.
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
 
     // ---- THE BANK CHOICE, WHICH THIS BRANCH WAS DROPPING ------------------------------------------
     //
@@ -8816,6 +8820,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         auto res = mapDlg.result();
         rememberedSnesMapping_ = res.mapping;
         rememberedSnesTranspose_ = res.transpose;
+        rememberedSnesReverb_ = res.reverbType;
         // CONVERT vs ARRANGE. This is the one driver where the modal's second button means something
         // different, so the choice travels to the converter rather than being collapsed into the mapping.
         snesArrange_ = res.arrange;
@@ -8840,7 +8845,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     for (const auto& [sampleId, semis] : rememberedSnesTranspose_) {
       opts.transpose.emplace_back(sampleId, semis);
     }
-    opts.reverbType = 7;
+    opts.reverbType = rememberedSnesReverb_ >= 0 ? rememberedSnesReverb_ : 7;
+    if (rememberedSnesReverb_ >= 0) opts.deriveReverbFromEcho = false;
     opts.convertSwellsToExpressionFade = true;
     opts.arrange = snesArrange_;
     opts.replaceSoundbank = replaceSnesBank_;
@@ -8941,6 +8947,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // how a script says "answer for me"; that path re-fills the map from the scorer below.
   rememberedSnesMapping_.clear();
   rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
 
   // Make sure we have the FF7 SPU bank in flattened_ for playback
   if (flattened_.empty()) {
@@ -9121,6 +9128,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         // THE TRANSPOSE IS REMEMBERED LIKE THE MAPPING. It was read from the result and dropped, so the
         // semitones the user set were never handed to the converter and every row reverted to 0.
         rememberedSnesTranspose_ = res.transpose;
+        rememberedSnesReverb_ = res.reverbType;
         replaceSnesBank_ = res.replaceSoundbank;
       }
       // A probe run leaves the mapping empty, which is what a user who closed the dialog without choosing
@@ -9141,7 +9149,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // simply never set by this caller.
   opts.replaceSoundbank = replaceSnesBank_;
   opts.convertSwellsToExpressionFade = true;
-  opts.reverbType = 7;
+  opts.reverbType = rememberedSnesReverb_ >= 0 ? rememberedSnesReverb_ : 7;
+  if (rememberedSnesReverb_ >= 0) opts.deriveReverbFromEcho = false;
 
   auto decoded = akseq::codec::snes::decodeSnesSongToFf7(romBytes_, snesEntry.index, opts);
   if (!decoded.ok()) {
@@ -9257,6 +9266,7 @@ bool MainWindow::openSnesSongForCheck(int songIndex, bool autoMap, QString* erro
   // one's mapping, and a batch check would prove nothing about the scorer.
   rememberedSnesMapping_.clear();
   rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
   snesBankDetail_.clear();
   snesAutoMap_ = autoMap;
   snesForceReplaceBank_ = replaceBank;
@@ -9647,6 +9657,7 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {  std::vector<std
   snesMappingProbe_ = true;
   rememberedSnesMapping_.clear();
   rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
   std::vector<int> asksPerImport;
   std::vector<int> leakedAtAsk;
   QString lastError;

@@ -53,6 +53,7 @@ Ff5ConvertOptions ff5Options(const SnesImportOptions& o) {
   for (const auto& [sampleId, semis] : o.transpose) out.instrumentTransposeSemitones[sampleId] = semis;
   out.convertSwellsToExpressionFade = o.convertSwellsToExpressionFade;
   out.reverbType = o.reverbType;
+  out.deriveReverbFromEcho = o.deriveReverbFromEcho;
   out.useSampleIdsAsPrograms = o.replaceSoundbank;
   return out;
 }
@@ -67,6 +68,7 @@ Ff6ConvertOptions ff6Options(const SnesImportOptions& o) {
   for (const auto& [sampleId, semis] : o.transpose) out.instrumentTransposeSemitones[sampleId] = semis;
   out.convertSwellsToExpressionFade = o.convertSwellsToExpressionFade;
   out.reverbType = o.reverbType;
+  out.deriveReverbFromEcho = o.deriveReverbFromEcho;
   out.arrange = o.arrange;
   out.replaceSoundbank = o.replaceSoundbank;
   return out;

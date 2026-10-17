@@ -1,6 +1,7 @@
 #include "song_list_dialog.h"
 #include "dialog_chrome.h"
 
+#include "akseq/chip/spu_reverb.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/driver.h"
@@ -43,11 +44,12 @@ std::pair<QLabel*, QLabel*> addInfoDetailRow(QVBoxLayout* column, std::string_vi
   auto* row = new QWidget();
   row->setObjectName(QStringLiteral("songListDetailRow"));
   auto* rowLayout = new QHBoxLayout(row);
-  rowLayout->setContentsMargins(0, 3, 0, 3);
-  rowLayout->setSpacing(8);
+  rowLayout->setContentsMargins(0, 1, 0, 1);
+  rowLayout->setSpacing(6);
 
   auto* caption = new QLabel(QString::fromStdString(akseq::loc::tr(captionKey)), row);
   caption->setObjectName(QStringLiteral("songListCaption"));
+  caption->setFixedWidth(110);
   rowLayout->addWidget(caption);
 
   auto* value = new QLabel(row);
@@ -63,8 +65,8 @@ std::pair<QLabel*, QLabel*> addInfoTile(QHBoxLayout* rowLayout, std::string_view
   auto* tile = new QFrame();
   tile->setObjectName(QString::fromLatin1(tileName));
   auto* tileLayout = new QVBoxLayout(tile);
-  tileLayout->setContentsMargins(10, 8, 10, 8);
-  tileLayout->setSpacing(2);
+  tileLayout->setContentsMargins(8, 4, 8, 4);
+  tileLayout->setSpacing(1);
 
   auto* caption = new QLabel(QString::fromStdString(akseq::loc::tr(captionKey)), tile);
   caption->setObjectName(QStringLiteral("songListTileCaption"));
@@ -135,14 +137,14 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   // ---- the right column: split in half (top = info, bottom = output driver) -------------
   auto* rightCol = new QVBoxLayout();
   rightCol->setContentsMargins(0, 0, 0, 0);
-  rightCol->setSpacing(10);
+  rightCol->setSpacing(8);
 
   // Top half: what's there now
   auto* infoPane = new QFrame(this);
   infoPane->setObjectName(QStringLiteral("songListInfo"));
   auto* infoColumn = new QVBoxLayout(infoPane);
-  infoColumn->setContentsMargins(16, 12, 16, 12);
-  infoColumn->setSpacing(6);
+  infoColumn->setContentsMargins(14, 10, 14, 8);
+  infoColumn->setSpacing(4);
   buildInfoColumn(infoColumn);
   infoColumn->addStretch(1);
   rightCol->addWidget(infoPane, 1);
@@ -151,8 +153,8 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   auto* outputPane = new QFrame(this);
   outputPane->setObjectName(QStringLiteral("songListOutputDriverPane"));
   auto* outputColumn = new QVBoxLayout(outputPane);
-  outputColumn->setContentsMargins(16, 14, 16, 14);
-  outputColumn->setSpacing(8);
+  outputColumn->setContentsMargins(14, 10, 14, 8);
+  outputColumn->setSpacing(4);
   buildOutputDriverSection(outputColumn);
   outputColumn->addStretch(1);
   rightCol->addWidget(outputPane, 1);
@@ -287,8 +289,8 @@ void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
   auto* detailsCard = new QFrame(this);
   detailsCard->setObjectName(QStringLiteral("songListDetails"));
   auto* detailsLayout = new QVBoxLayout(detailsCard);
-  detailsLayout->setContentsMargins(4, 2, 4, 4);
-  detailsLayout->setSpacing(6);
+  detailsLayout->setContentsMargins(4, 2, 4, 2);
+  detailsLayout->setSpacing(3);
 
   const auto driver = addInfoDetailRow(detailsLayout, "driver.label");
   infoRow(Field::Driver) = {driver.first, driver.second};
@@ -300,6 +302,8 @@ void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
   infoRow(Field::Offset) = {offset.first, offset.second};
   const auto bytes = addInfoDetailRow(detailsLayout, "songlist.bytes");
   infoRow(Field::Bytes) = {bytes.first, bytes.second};
+  const auto reverb = addInfoDetailRow(detailsLayout, "map.reverb");
+  infoRow(Field::Reverb) = {reverb.first, reverb.second};
 
   column->addWidget(detailsCard);
 }
@@ -336,6 +340,7 @@ void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& pa
   setRowVisible(Field::Folder, true);
   setRowVisible(Field::Length, true);
   setRowVisible(Field::Tempo, true);
+  setRowVisible(Field::Reverb, true);
   const int row =
       (currentRow >= 0 && currentRow < list_->count()) ? currentRow : (list_->count() > 0 ? 0 : -1);
   // CLEAR BEFORE the selection, not after: `setCurrentRow` fires `onRowChanged`, which fills the path's
@@ -369,6 +374,7 @@ void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongE
   setRowVisible(Field::Channels, true);
   setRowVisible(Field::Offset, true);
   setRowVisible(Field::Bytes, true);
+  setRowVisible(Field::Reverb, true);
   const int row =
       (currentRow >= 0 && currentRow < list_->count()) ? currentRow : (list_->count() > 0 ? 0 : -1);
   // CLEAR BEFORE the selection — the same order the folder setter uses (see the comment there).
@@ -411,6 +417,7 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
   setRowVisible(Field::Bytes, false);
   setRowVisible(Field::Game, true);
   setRowVisible(Field::Channels, true);
+  setRowVisible(Field::Reverb, true);
   const int row =
       (currentRow >= 0 && currentRow < list_->count()) ? currentRow : (list_->count() > 0 ? 0 : -1);
   // CLEAR BEFORE the selection — the same order the other two setters use.
@@ -463,6 +470,8 @@ void SongListDialog::onRowChanged(int row) {
       infoRow(Field::Channels)
           .value->setText(QStringLiteral("%1").arg(driver->budget.channels));
     }
+    infoRow(Field::Reverb).caption->setText(QString::fromStdString(akseq::loc::tr("map.reverb")));
+    infoRow(Field::Reverb).value->setText(QString::fromStdString(akseq::loc::tr("map.reverb.none")));
     return;
   }
 
@@ -510,6 +519,8 @@ void SongListDialog::onRowChanged(int row) {
       infoRow(Field::Tracks).value->setText(QString());
       infoRow(Field::Channels).value->setText(QString());
     }
+    infoRow(Field::Reverb).caption->setText(QString::fromStdString(akseq::loc::tr("songlist.echo")));
+    infoRow(Field::Reverb).value->setText(QStringLiteral("EDL: 80ms  EFB: 48  EVOL: 32"));
     return;
   }
 
@@ -575,6 +586,17 @@ void SongListDialog::parseSelectedFile() {
   infoRow(Field::Akao).value->setText(
       // The version NAME is a std::string_view into the registry's own table; the label needs a copy.
       QString::fromStdString(std::string(akseq::config::akaoVersionName(driver.akaoVersion))));
+
+  infoRow(Field::Reverb).caption->setText(QString::fromStdString(akseq::loc::tr("map.reverb")));
+  if (seq.reverbType > 0 && seq.reverbType < akseq::chip::spu::kReverbPresetCount) {
+    const char* pName = akseq::chip::spu::kReverbPresets[seq.reverbType].name;
+    infoRow(Field::Reverb).value->setText(
+        QStringLiteral("%1: %2").arg(seq.reverbType).arg(QString::fromUtf8(pName)));
+  } else if (seq.reverbType == 0) {
+    infoRow(Field::Reverb).value->setText(QString::fromStdString(akseq::loc::tr("map.reverb.none")));
+  } else {
+    infoRow(Field::Reverb).value->setText(QString::number(seq.reverbType));
+  }
 }
 
 void SongListDialog::buildOutputDriverSection(QVBoxLayout* column) {
@@ -588,7 +610,8 @@ void SongListDialog::buildOutputDriverSection(QVBoxLayout* column) {
   column->addWidget(prompt);
 
   auto* form = new QFormLayout();
-  form->setContentsMargins(0, 4, 0, 0);
+  form->setContentsMargins(0, 2, 0, 0);
+  form->setVerticalSpacing(3);
   form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
   outputDriverCombo_ = new QComboBox(this);

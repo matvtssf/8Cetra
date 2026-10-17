@@ -100,6 +100,7 @@ struct SnesImportOptions {
   // rather than inside it because the two are edited independently.
   std::vector<std::pair<int, int>> transpose;
   int reverbType = 7;
+  bool deriveReverbFromEcho = true;
   bool convertSwellsToExpressionFade = true;
 
   // ARRANGE RATHER THAN CONVERT, for a driver whose source has an LFO to give up. The user described the

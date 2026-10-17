@@ -913,6 +913,7 @@ songlist.unsaved.continue = Continue
 songlist.unsaved.cancel = Cancel
 songlist.output.title = TARGET DRIVER
 songlist.output.prompt = Select the output music system driver for the imported song:
+songlist.echo = ECHO
 map.reverb = REVERB
 map.reverb.hint = The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.
 map.reverb.none = None (Bypassed)
