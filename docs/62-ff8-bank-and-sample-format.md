@@ -887,11 +887,11 @@ the file-side region rates are used as stored, and only the sequence ADSR comman
 
 **Direct articulation playback.** `[MEASURED]` one art that *sounds* on song 102, art id 80
 (sample 0x261B0, SPU 0x511B0), is **not referenced by any of the 16 instrument slots**. Its observed
-`ADSR2` is its own art base (`0x4F47`) with no region modification. So FF8 has a second way to start a
-voice - select an articulation directly and use its envelope unchanged - in addition to
-instrument/region selection. This is the missing piece for the "unreferenced song collection" case of
-106/901 (§6.7): either the sequence addresses articulations directly, or the collection is carried
-over. `[UNVERIFIED]` which opcode does it.
+`ADSR2` is its own art base (`0x4F47`) with no region modification. FF8 therefore has a second way to
+start a voice - select an articulation directly and use its envelope unchanged - in addition to
+instrument/region selection. `[FROM-DRIVER-CODE]` the mechanism is the `A1`/`FE 0A` program-change
+operand, which can carry an articulation id and seed the voice from the art table directly. It is
+measured on 102 (art 80), 104a (nine direct arts) and 106 (its whole collection); see §9.6.
 
 ### 9.4 Drum record indexing
 
@@ -901,6 +901,8 @@ mode at +4, release at +5, attenuation at +6, pan/reverb at +7. It never reads a
 which is exactly why the on-disk table only needs records up to the highest note the song uses
 (§5.1), and why the 4 bytes before the collection are a zero pad rather than another record.
 
+
+### 9.5 Additions the internal model needs
 
 Against `12-instrument-sample-model.md` §2, FF8 requires:
 
