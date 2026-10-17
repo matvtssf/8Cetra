@@ -658,10 +658,26 @@ periods, `length` tags, playback speed):
 **[I]** The best reading is therefore: **the driver's intended timing is the 240-family formula (agreeing with
 the length tags), and PSF-SPU-Player's trace timebase is ~4 % fast relative to it.** Relative trace timing
 (key-on order, voice assignment, envelope shape, effect rates) is unaffected; absolute trace timestamps need a
-calibration factor. A full 45 s 908 trace (end time ≈43.4 s if the oracle is fast) plus the all-song tag
-comparison under both models is the confirming experiment, run by the census teammate (docs/63 §63.8.2 /
-docs/65 U-23). Until it lands, treat any absolute number derived from a trace as approximate and the tempo law
-as the intended timing.
+calibration factor.
+
+**[V] CLOSED (docs/63 §63.8.2, `scratch/ff8/seq/tick_calibration.py` + `tag_compare.py`).** The confirming
+experiments were run:
+
+* A full 55 s trace of 908 reaches the sequence's last key-on at **40.775 s** and its last key-off at
+  **43.496 s**. The 240 model predicts 42.35 s / 45.18 s; the 250 model predicts 40.65 s / 43.37 s. The oracle
+  is the 250-family, by direct end-time measurement (0.3 %), not inference.
+* The all-corpus tag comparison: **240-family median |error| 0.182 %** vs **250-family 3.884 %** over 62 songs
+  (`scratch/ff8/seq/ff8_tag_compare.csv`). Every song is uniformly ~4 % short under 250 — a constant factor.
+* Calibration = oracle × **250/240**, verified on four independent cases: 908 end 43.496 → 45.31 s vs 45.18
+  predicted (+0.3 %); 102 loop 94.98 → 98.94 vs 98.82 (+0.1 %); 208 loop 65.91 → 68.66 vs 68.57 (+0.1 %);
+  213 loop 66.61 → 69.39 vs 69.60 (−0.3 %).
+* Recorded caveat: the tags fit the 240 formula so exactly that they were most likely computed *with* it, so
+  they are not independent hardware evidence; and the oracle's effect clocks (240 Hz vibrato, 80 Hz volume
+  fades) are **not** scaled by the same 4.17 %, so the offset is specific to the sequence scheduler. Whether
+  retail hardware is 240 or 250 therefore remains open (O-01 in docs/63 §63.11.2); a hardware capture or a
+  second emulator's 908 trace settles it.
+
+Product rule: decode/display/play at 240; scale oracle timestamps by 250/240 when comparing.
 
 ---
 

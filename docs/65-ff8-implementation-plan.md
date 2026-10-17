@@ -1,8 +1,10 @@
 # 65 — FF8 as an input and output driver: the implementation plan
 
-**Status: final planning document (2026-10-17). Not implemented. No product code was changed to write it, and
-none should be changed until the Lead merges this plan.** Research docs 61, 62 and 66 are integrated; 63 and
-64 are in progress and the plan names exactly what they resolve (§9.2).
+**Status: final planning document (2026-10-17, closing pass). Not implemented. No product code was changed to
+write it, and none should be changed until the Lead merges this plan.** **All research docs (61-66) are
+integrated**, including the final census, the driver code map, the bank/use-set census and the external
+references. One measurement remains open — the absolute tick calibration (U-23, gate P-10) — and it does not
+block Phase 1; §9.2 is the closing ledger and Appendix D is the Phase-1 kickoff checklist.
 
 This is the executable plan for making Final Fantasy VIII's AKAO (`VERSION_3_1`, PlayStation) a first-class
 music system in 8Cetra, in both directions:
@@ -67,13 +69,13 @@ tags so a reader can tell a claim about *this repository* from a claim about *FF
 | **[I]** | Inferred by this plan from the evidence present, not yet measured. Must be discharged by a test or a fixture measurement before it becomes a coding dependency. |
 | **[U]** | Unverified / open. Listed in §9.2 so it cannot be forgotten. |
 
-**Research integration status.** `docs/61` (the Lead's FF8 driver reference, including the verified sequence
-language and allocator), `docs/62` (bank/sample format, census and the 13 MB decomposition) and `docs/66`
-(external references) have landed and are integrated here. `docs/63` (final opcode/effect doc) and `docs/64`
-(driver code map) are still in progress; every claim depending on them is tagged and listed in §9.2. When
-they land, the places that change are §4.3's opaque opcode rows, §5.3's second-player note, §5.5's Q3
-envelope detail and §7.1.4's verdicts — **the architecture does not change**, which is the point of writing
-the plan against interfaces rather than bytes.
+**Research integration status.** **All research docs (61-66) have landed and are integrated here**, including
+the Lead's driver reference (`docs/61`), the bank/sample format + census + use-set (`docs/62`), the final
+opcode/effect census (`docs/63`), the driver code map (`docs/64`, including the allocator, effects, timing and
+tables) and the external references (`docs/66`). The **closing ledger** is §9.2 and **Appendix C**; the only
+measurement still open is the absolute tick calibration (U-23, gate P-10), which is a Phase-2 calibration and
+does not block Phase 1. **Appendix D is the Phase-1 kickoff checklist** — PR-sized, in implementation order,
+each with its files, test and dependency.
 
 Anything not tagged is structural reasoning from the cited code.
 
@@ -186,45 +188,39 @@ pad; 50..92 records measured), then the **per-song sample collection** (0x40-byt
     EXE is not the product architecture (it cannot be seeked, edited, or traced per event), so the priority
     allocator, ADSR composition, pitch law and effects have to be modelled in `play/`.
 
-**About the sequence corpus (measured by the census teammate's clean decode of the whole set; docs/63
-publishes it):**
+**About the sequence corpus (final census, docs/63; 2026-10-17):**
 
-16. **The whole set decodes with zero unknown opcodes**: 86 images, **1,468 track streams**, **224,217 static
-    events**, **76,595 notes** (73,150 plain + 3,445 explicit-length), 16,359 ties + 3,410 tie-length bytes,
-    49,874 rests + 6,714 rest-length bytes. **1,468 tracks across 86 songs is more tracks than the 24 SPU
-    voices**, so dynamic allocation is a hard requirement of the corpus, not an inference from one song. The
-    decode's own timing check — median **0.19%** length-tag error from the parser + tempo map — validates PPQN
-    48, the tick formula and the tempo law independently.
+16. **The whole set decodes with zero unknown opcodes and exact byte coverage.** The 86 image files are **83
+    distinct music payloads** (the four Celebration files share one payload; they differ only in tags). Over
+    the 83: **1,399 track streams**, **198,564 static events**, **262,946 track bytes** (only 394 bytes of
+    trailing padding), **67,547 notes** (64,156 plain + 3,391 explicit-length), **17,153 ties**, **50,540
+    rests**; per-image totals are 1,468 streams / 224,217 events / 86,719 notes. `0x83` is a real note (169
+    events), not a tie. The 62-song length check closes to a **median 0.18%** against the PSF `length` tags,
+    validating PPQN 48, the delta table, the tempo formula and the loop model together.
 17. **The static effect census is small but non-empty, and it settles the user's auditory impressions:**
-    pitch slide **12 events in 1 song** (`208 Unrest`), tremolo **10 in 1 song** (`213 Intruders`), pan LFO
-    **6 in 1 song** (`301 The Spy`), vibrato **402 in 42 songs** (with **no VibratoOff anywhere**), slur
-    **271 in 16 songs** (so slur is common, not one song), portamento **0**; noise, pitch modulation,
-    LoopAgain and `E0` are **zero**. ReverbOn **1,335 / ReverbOff 6**, reverb type **Hall (4) in every
-    image**; Expression is the dominant controller (**34,471** events); ProgramChange **468** plus
-    ProgramChangeKeySplit **949**; ADSR commands only **225**; LoopStart/Until **4,599/4,598**; LoopBreak
-    (`FE 09`) 2 in `401 Mods de Chocobo`; drum on (`FE 04`) **185 in 61 songs**; 243 tempo events. **The
-    earlier census row "legato 79 events / 5 songs" is relabelled: those are `D0`/`D1` occurrences, and the
-    driver's `D0`/`D1` handlers are `jr $ra` no-ops** (the driver-code pass settled it) — FF8 has **no
-    effective legato command**; `CC` is the only working slur-on and `CD` (slur-off) is also a no-op, so a
-    slur span ends through the note path/scanner, not through an opcode. The user's rule applies unchanged:
-    the rare effects still exist as commands and handlers and **must be supported** by the output driver even
-    where the retail soundtrack barely uses them.
+    vibrato **198 setups + 198 depths in 39 songs** (`B4`/`B5`; delay 48/rate 1/shape 6 dominates; **no
+    VibratoOff anywhere**), slur **136 `CC` in 16 songs** (with **`CD` a no-op**, so the audible span runs
+    `CC` → the next rest, covering **1,572 notes vs 629** by marker count — see §4.3), pitch slide **12 in 1
+    song** (`208 Unrest`), tremolo **5+5 in 1** (`213 Intruders`), pan LFO **3+3 in 1** (`301 The Spy`),
+    tuning **213 in 10**, portamento/noise/pitch-mod **0**; Expression **29,383 in all 83** (the dominant
+    controller); `A1` program changes **465 in 60** + `FE 14` **889 in 56**; ADSR commands **180+2**; reverb
+    **1,278 on / 6 off / 134 depth**; drum on (`FE 04`) **182 in 58**; loop **8,315 (4,158+4,157) in 66**;
+    LoopBreak `FE 09` **2 in 1**; tempo `FE 00` **240 in 83**. The earlier "legato 79 events" are `D0`/`D1`
+    **no-op** occurrences (39+40) — FF8 has **no legato command**. The user's rule applies unchanged: the
+    rare effects exist as commands and handlers and **must be supported** by the output driver.
 18. **The 13 MB claim is confirmed, quantitatively** (docs/62 §8.4): the distinct sample content across the
     whole set is **12.86 MiB (13.49 MB decimal)**; the nominal sum is 15.06 MiB because the four pairs of
     re-cuts and the four Celebration files duplicate payloads. Per song the sample section is
     0xA180..0x3FF80 bytes and every song's collection is uploaded to the **same SPU destination `0x2B000`**,
     overwriting the previous song; the peak sample end is `0x6AF80` = 83.5% of SPU RAM. So "samples are
     loaded dynamically" is precise: **per song, not per note**, with the two shared collections permanent.
-19. **Alias tracks are FF8's static voice-layering mechanism, and they are new to this project.** 11 songs
-    have tracks that set program/pan and then perform a **backward `FE 06` jump into an earlier track's
-    stream**, re-executing it as a second, independently voiced part (`215 Wounded` tracks 9..16 alias 0..7;
-    `307` seven aliases; `406` five; `116` three; `208`, `212a`, `212b` one each). Variant songs (`207b`,
-    `212b`, `318b`) instead jump **forward** at track start to skip an intro. This is what FF8 uses in place of
-    FF7's `0xF4 OverlayVoiceOn`: the layering is expressed as **two tracks reading one byte stream with two
-    sets of track state**, not as a per-track second articulation. It changes the decoder's termination model
-    (§4.3), the player's track model (§5.2), the encoder's layout (§6.1) and both conversions (§7). It is the
-    single most surprising fact in the corpus and is treated as a first-class feature, not a special case
-    bolted on.
+19. **Alias tracks are FF8's static voice-layering mechanism.** **26 alias tracks across 11 songs**: a short
+    setup track (`A1`/`FE 14`, `A3`, `AA`) then a backward `FE 06` jump into an earlier track's stream
+    (`215 Wounded` 8, `307` 7, `406` 5, `116` 3, Celebration 3, `208`/`212a`/`212b` 1 each). The trace proves
+    the doubling (215: 346 activations vs 177×17/9 ≈ 334 predicted). Four variant songs also contain
+    **forward** intro-skip jumps (`207b` 24, `212b` 22, `318b` 18, `401` 2). This replaces FF7's
+    `0xF4 OverlayVoiceOn` and changes the decoder's termination model, the player's track model, the encoder's
+    layout and both conversions.
 
 ### 0.2 What remains uncertain
 
@@ -234,30 +230,42 @@ has the tooling to drive it (`tools/psf_mcp_client.py`, `tools/psf_trace.ps1`) p
 `scratch/ff8/trace-102.jsonl` for `102 Balamb Garden` — so every FF8 claim in this plan is checkable
 against an independent implementation that already plays the format.
 
-* **Nothing about the BGM allocator.** That is now fully decoded (`docs/61 §61.5.1`, §5.3): free lowest index,
-  steal the voice whose *current envelope level* is lowest, drop-and-report when nothing can be stolen,
-  persistent track affinity. There are **no calibration constants** — the priority *is* the live SPU envelope
-  level (`ENVX`), so a native replayer can use its own rendered envelope level as the priority with no extra
-  driver state. The one genuine allocator open item is the **second player's 12-voice indexing**: its track
-  array `0x80072F70` (pointer `0x80073C34`) initialises `+0xF4 = 12..23`, which may be a private numbering;
-  one trace probe settles it.
+* **Nothing about the BGM allocator.** Fully decoded (`docs/64 §5`, §5.3): free lowest index; steal the voice
+  with the smallest priority **strictly below `0x7FFF`** (first minimum wins, so ties break by lowest index);
+  **voices owned by an active track are `0x7FFF` and are not stealable**, so when all 24 are active the
+  allocation fails and the note is dropped; the priority of a released voice *is* its live `ENVX`, so the
+  replayer uses its own rendered envelope level and there are no calibration constants. A reserved-voice track
+  keeps a voice index equal to its track index. The one genuine allocator open item is the **second player's
+  12-voice indexing**: track array `0x80072F70` (pointer `0x80073C34`) initialises `+0xF4 = 12..23`, possibly
+  a private numbering; one trace probe settles it (U-20).
 * **How much each song loads, and when.** **RESOLVED by the bank census** (`docs/62 §7-§8`): every song's
   collection is uploaded to the *same* SPU destination `0x2B000` and simply overwrites the previous song's
   area; only the two shared collections are permanent residents. The user's 13 MB observation is confirmed as
-  a corpus total: **12.86 MiB of unique sample data** (13.49 MB decimal) across 84 distinct songs, with a
+  a corpus total: **12.86 MiB of unique sample data** (13.49 MB decimal) across 83 distinct songs, with a
   nominal 15.06 MiB once the re-encodings are counted. Per song the resident set is its own collection
   (0xA180..0x3FF80 bytes) plus the two shared collections (164,160 B), peaking at `0x6AF80` = 83.5% of SPU RAM.
-* **The complete opcode delta between V1_0 and V3_1.** Now largely resolved (`docs/61 §61.6`): `0xA0`–`0xCF`
-  identical, `0xD0`–`0xDF` mostly retained with exceptions, `0xE0` new, `0xE1`–`0xFF` generic end, and the
-  `0xFE` sub-op table read from the driver. Remaining semantics: `D2/D3`, the `DD/DE/DF` fades'
-  confirmations, `FE 0B..0F/13/17/18/1A/1B`, and `FE 1C` (present, 3 occurrences). docs/63 is the authority.
-* **The direct-articulation playback path — RESOLVED.** A program-change operand (`A1`, and `FE 0A`) can
-  address an **articulation id directly**, bypassing the 16-slot instrument set and using the art's raw
-  envelope/tuning, and the corpus uses it heavily in places (`docs/62 §9.6`: 102's `A1` operands include
-  arts 80/81; 104a's operands are 66..76; **106's whole collection is played directly**). The importer must
-  therefore take the **use-set union** `region_arts ∪ drum_arts ∪ direct_arts` and materialize a direct art as
-  a one-region instrument (art base envelope, no overrides); the exporter can re-express it content (U-19
-  resolved; the operand-range threshold that separates a slot index from a direct art id is docs/63's, U-22).
+* **Absolute tick calibration — RESOLVED as a factor (Appendix E; docs/63 §63.8.2, docs/61 §61.7.1).** The
+  file's intended timing is the **240-family** (`tickRate = tempo*240/65536` Hz, `BPM = tempo/218.453333`):
+  round tempo values encode exactly, and the 62-song tag check gives 0.182% median error for 240 versus
+  3.884% for 250. The **oracle** advances sequences at the **250-family** (908's 55 s trace: last key-off
+  43.496 s; 240 predicts 45.18 s, 250 predicts 43.37 s; four cases match to 0.1-0.3% under oracle×250/240).
+  **Product rule: pin the 240-family law; expose `PlayerOptions::ff8TickRateScale` for oracle-exact A/B.**
+  One hardware-level sub-question remains (O-01): whether real retail hardware runs 240 or 250 — the tags fit
+  240 too exactly to be hardware-measured, and the oracle's own 240 Hz effect clock is not scaled. No product
+  decision depends on O-01; a hardware capture or a second emulator closes it.
+  Every tick→seconds, fade, loop and length conversion uses the pinned 240 law; the conversion constant is
+  exposed so the oracle comparison is possible.
+* **The complete opcode delta between V1_0 and V3_1.** **RESOLVED** (`docs/61 §61.6`, `docs/63 §63.4`):
+  `0xA0`–`0xCF` identical, `0xD0`–`0xDF` documented with two no-op slots and the extension handlers,
+  `0xE0` one flag command, `0xE1`–`0xFF` generic end, `0xFE` sub-ops tabulated. The only unresolved handler
+  semantics are **`D2`/`D3`** (delayed/toggle pitch-mod variants; unused in retail) and the unused `FE`
+  sub-ops; `FE 1C` is now known (a per-pitch-class transposition table, `docs/64 §6.3/§8.5`).
+* **The direct-articulation playback path — RESOLVED, and the "threshold" question dissolved.** `A1`/`FE 0A`
+  **always** resolve their operand as an **articulation id** (direct art, raw art envelope); the 16-slot
+  instrument bank is selected by **`FE 14`**, not by `A1` (`docs/63 §63.4.3`, `docs/64 §4.3`). So 59 of 83
+  songs name arts their bank does not reference (236 direct-only instances), and the importer must take
+  `used_arts = region_arts ∪ drum_arts ∪ direct_arts`; a direct art becomes a one-region instrument. There is
+  no operand-range threshold to find (U-19 resolved, U-22 closed as posed).
 * **Whether the FF8 driver binary can be legally distributed with 8Cetra.** It cannot be bundled (D9: no
   copyrighted sample or driver data in the repository or binary). The output driver therefore never embeds it:
   an FF8 export is a data-only MiniPSF with `_lib=ff8.psflib`, and the user's own psflib supplies the driver
@@ -619,30 +627,35 @@ allocation view (§5.7) will show a stable map where the hardware has none. More
 played through the FF8 driver and an FF8 song played back natively would use two different allocation
 policies, so an A/B between them would be meaningless.
 
-### 2.2 Gap B — program change vs per-song instrument bank (D3)
+### 2.2 Gap B — program change vs per-song instrument bank (D3), and TWO program paths
 
 **Exists.** FF7: `ProgramChange 0xA1` selects an articulation by `programMap` or `program % count`
 (`akao_bank.h:200-204`); one shared bank in the psflib for the whole game.
 
-**FF8 needs.** The song's overlay holds a **16-slot melodic instrument bank** (1..11 slots used in practice;
-6 of 86 songs have none) and an **optional drum kit** (one 8-byte record per key up to the highest used key,
-drum kit**, with the sequence referencing them by relative pointer (`+0x30`/`+0x34`; §0.1 item 12). A
-program change therefore selects an instrument *in this song's set*, not a game-wide articulation; and a
-track can switch to the drum kit (MIDI-channel-10-style mapping: a note's key is the kit piece). The
-instrument bank is per song — "FF8 music tends to dedicate banks of instruments to themselves", the user's
-own observation — with the two shared collections supplying the global samples. **The hard number is 16**:
-FF8 has 16 melodic program slots (0..15) plus one drum kit, against FF7's 128-articulation bank. That
-asymmetry is the single most important constraint on every conversion rule in §7.
+**FF8 needs — and the program model has two paths, not one (`docs/63 §63.4.3`, `docs/64 §4.3`):**
 
-**Smallest change.** `AkaoBank` gains an `InstrumentSet` list: `{program 0..15, vector<Region>, isDrum}`,
-and `AkaoBank::articulationForProgram` becomes version-aware: V1_0 answers `program % count`; V3_1 answers
-`instrumentSets[songSet].instruments[program].regionFor(key).articulation`. The per-song set and its pointer
-are decoded from the overlay image the sequence came from, so `PlayerOptions::image` (already passed for
-`0xEC`, `player.h:64-67`) is the same input the FF8 bank builder needs.
+* **`A1` / `FE 0A` resolve their operand as an ARTICULATION ID**, not a bank slot. They index the 128-entry
+  articulation RAM table directly, bypassing the instrument bank; the voice then uses the art's raw envelope,
+  tuning and sample. `A1` occurs 465 times in 60 songs; `FE 0A` never occurs.
+* **`FE 14 ProgramChangeKeySplit` selects the 16-slot instrument bank**: operand → slot → key-split region
+  list → articulation for the note's key. 889 events in 56 songs. **This is FF8's instrument selection.**
+* Consequence for the importer: the per-song bank is a **16-slot melodic set plus one optional drum kit**
+  (1..11 slots used in practice; 6 of 83 songs have no instrument set at all), the program map is keyed by
+  `FE 14`'s operand, and the sample set is the union of bank regions, drum records and direct `A1` arts
+  (`docs/62 §9.6`). **The hard number is 16**, against FF7's 128-articulation bank — the single most important
+  constraint on every conversion rule in §7.
 
-**What breaks if ignored.** Every FF8 song will play the wrong samples: program 3 in song 102 and program 3
-in song 204 are different instruments. The UI's instrument list would show a global catalog that does not
-exist in FF8.
+**Smallest change.** `AkaoBank` gains an `InstrumentSet` list
+`{program 0..15, vector<Region>, isDrum}` plus a `directArticulations` map for `A1`-selected arts (materialized
+as one-region instruments). `AkaoBank::articulationForProgram` becomes version-aware: V1_0 answers
+`program % count`; V3_1 answers `instrumentSets[songSet].instruments[slot].regionFor(key).articulation` for
+`FE 14`, or the direct art for `A1`. The per-song set and its pointer are decoded from the overlay image the
+sequence came from, so `PlayerOptions::image` (already passed for `0xEC`, `player.h:64-67`) is the same input
+the FF8 bank builder needs.
+
+**What breaks if ignored.** Every FF8 song plays the wrong samples, and an `A1`-only import (106, 901, and 59
+songs' worth of direct arts) loses an entire collection. The UI's instrument list would show a global catalog
+that does not exist in FF8, and a converter would map FF7 programs to the wrong FF8 path.
 
 ### 2.3 Gap C — one sample per instrument vs multisample key regions (D1) — the central gap
 
@@ -742,24 +755,26 @@ now answered this at the level the plan needs:
 * **`0xA0`–`0xCF` are FF7's table unchanged** — same opcodes, same operands, same order. That is the user's
   "FF8 is the accumulation of all the drivers that came before it" measured: the common control surface is
   inherited.
-* **`0xD0`–`0xDF` largely keeps FF7's meanings with two exceptions, `0xE0` is new, and `0xE1`–`0xFF` all
-  dispatch to a generic end handler; the `0xFE` sub-opcode space** carries the version's global commands
-  (`docs/61 §61.6`): `FE 00` tempo, `FE 01` tempo fade, `FE 02/03` reverb depth/fade, `FE 04/05` drum on/off,
-  `FE 06/07` jumps, `FE 08/09` loop branch/break, `FE 0A` program-change-no-attack, `FE 10/11`
-  allocate/free reserved voices, `FE 12` volume fade, `FE 14` key-split program change, `FE 15/16`
-  time signature/measure, `FE 19` per-note expression fade, `FE 1C` (present, 3 occurrences), `FE 1D/1E`
-  use/no-use reserved voices. The remaining unknown semantics (`D2/D3`, the `DD/DE/DF` rate-fade confirmation,
-  `FE 0B..0F/13/17/18/1A/1B`) are `[U-2]` and are preserved verbatim until docs/64 says otherwise.
-* **The static effect census** (whole set) is: vibrato **402 events / 42 songs**, slur **271 / 16**,
-  pitch slide **12 / 1** (`208 Unrest`), tremolo **10 / 1** (`213 Intruders`), pan LFO **6 / 1**
-  (`301 The Spy`), **no** VibratoOff, **zero** noise/pitch-mod/portamento/LoopAgain/`E0`; ReverbOn **1,335** /
-  ReverbOff **6**; Expression **34,471** (dominant controller); ProgramChange **468** + ProgramChangeKeySplit
-  **949**; ADSR **225**; LoopStart/Until **4,599/4,598**; LoopBreak (`FE 09`) **2, both in `401 Mods de
-  Chocobo`**; drum on (`FE 04`) **185 in 61 songs**; 243 tempo events. **The earlier "legato 79 / 5 songs"
-  row is relabelled: those are `D0`/`D1` occurrences and the handlers are `jr $ra` no-ops, so FF8 has no
-  effective legato.** The user's hearing is confirmed *and* corrected — slur is common (16 songs, not 1),
-  vibrato is common, and the exotic three are each a single song — while the driver still has commands and
-  handlers for everything, which is why **all effects must be supported** by the output driver.
+* **`0xD0`–`0xDF`** is documented handler-by-handler (`docs/63 §63.4.2`, `docs/64 §6`): `D0`/`D1` and `CD` are
+  **literal no-op slots**, `D2`/`D3` are delayed/toggle pitch-mod variants (unused; semantics unverified),
+  `D4..D7` are the pitch side-chain / pitch-to-volume flags, `D8/D9` tuning, `DA/DB` portamento on/off,
+  `DC` fixed-duration, `DD/DE/DF` the vibrato/tremolo/pan-LFO **depth fades** (length + target), and `E0` a
+  flag-set command; `0xE1`–`0xFF` dispatch to the generic end. The **`0xFE` space** carries the global
+  commands: `FE 00` tempo, `FE 01` tempo fade, `FE 02/03` reverb depth/fade, `FE 04/05` drum on/off, `FE 06/07`
+  jumps, `FE 08/09` loop branch/break, `FE 0A` program-change-no-attack, `FE 10/11` alloc/free reserved
+  voices, `FE 12` volume fade, **`FE 14` instrument-bank program change**, `FE 15/16` meter/measure,
+  `FE 19` per-note expression fade, **`FE 1C` per-pitch-class transposition table**, `FE 1D/1E` use/no-use
+  reserved voices. Only `D2/D3` and the never-used `FE` sub-ops remain opaque, and they never occur.
+* **The static effect census** (final, docs/63 §63.5, distinct 83 payloads): vibrato **198 setups + 198 depths
+  in 39 songs**, slur **136 `CC` in 16 songs** (span = `CC`..next rest, 1,572 notes; `CD` no-op), pitch slide
+  **12 / 1** (`208 Unrest`), tremolo **5+5 / 1** (`213 Intruders`), pan LFO **3+3 / 1** (`301 The Spy`),
+  tuning **213 / 10**, portamento/noise/pitch-mod **0**; Expression **29,383 / 83** (dominant); `A1` **465 /
+  60** + `FE 14` **889 / 56**; ADSR **180+2**; reverb **1,278 on / 6 off / 134 depth**; LoopStart/Until
+  **4,158 / 4,157 in 66**; LoopBreak **2 / 1**; drum on (`FE 04`) **182 / 58**; tempo **240 / 83**; jumps
+  **1,253 / 70**. The "legato 79" are `D0`/`D1` no-ops, so FF8 has **no legato command**. The user's hearing
+  is confirmed *and* corrected — slur is common (16 songs, not 1), vibrato is common, the exotic three are
+  each one song — while the driver still has handlers for everything, which is why **all effects must be
+  supported** by the output driver.
 * Every V3_1 opcode gets an `opcodeInfo()`-style row (opcode, operand width, mnemonic, category) exactly as
   V1_0 has (`akao_seq.h:277-285`), so the encoder and any converter can be checked against the table that
   decodes.
@@ -802,11 +817,13 @@ misread as loops truncate a song's second layer to silence while still "decoding
 voices with two articulations, and it is implemented (`player.h:924-981`, docs/21). There is no concept of two
 tracks reading one byte stream.
 
-**FF8 needs.** **Alias tracks**: in 11 songs a track sets its own program/pan, then performs a **backward
-`FE 06` jump into an earlier track's stream** and re-executes it as a second, independently voiced part
-(`215 Wounded` tracks 9..16 alias 0..7; `307` seven; `406` five; `116` three; `208`/`212a`/`212b` one each;
-variant songs `207b`/`212b`/`318b` jump forward to skip an intro). This is FF8's layering mechanism in place of
-`0xF4`: it costs nothing in the file (the stream is shared) and gives the alias its own track state.
+**FF8 needs.** **Alias tracks**: **26 alias tracks across 11 songs**, each a short setup (`A1`/`FE 14`, `A3`,
+`AA`) followed by a **backward `FE 06` jump into an earlier track's stream** and re-execution as a second,
+independently voiced part (`215 Wounded` 8, `307` 7, `406` 5, `116` 3, Celebration 3, `208`/`212a`/`212b` 1
+each), plus **forward intro-skip jumps** in four variants (`207b` 24, `212b` 22, `318b` 18, `401` 2) that
+leave the intro bytes as dead code. This is FF8's layering mechanism in place of `0xF4`: it costs nothing in
+the file (the stream is shared) and gives the alias its own track state. The trace proves the doubling (215:
+346 activations vs 177×17/9 ≈ 334 predicted).
 
 **Smallest change.**
 
@@ -845,12 +862,13 @@ notes). The driver:
 * then decides the *sounding* length at `0x8001BCB8`: if the next event class is a **tie** (`0x84..0x8E`), the
   sounding length is the full duration; else if `track+0x9A & 5` (the **slur/legato flag word**, the same one
   FF7 uses), the sounding length is the full duration; else **`duration -= 2`**. So **the `delta-2` cut is
-  real in FF8** and applies to the 73,150 plain notes;
-* `0xCC SlurOn` sets the slur flag; **`0xCD` (FF7's SlurOff) is a literal `jr $ra` no-op in FF8**, and the
-  flag is cleared by `0xCB ResetVoiceEffects` and by the note path/scanner — so an FF8 slur span ends at the
-  next note/scanner clear, not at a `CD`. `0xDA`/`0xDB` are the portamento on/off pair (`DA` reads a rate
-  byte into `track+0x98`, `DB` clears it), and **`D0`/`D1` (V1_0's LegatoOn/LegatoOff) are also
-  `jr $ra` no-ops** (`0x8001D4F8`, `0x8001D500`).
+  real in FF8** and applies to the 64,156 plain notes;
+* `0xCC SlurOn` sets the slur latch; **`0xCD` (FF7's SlurOff) is a literal `jr $ra` no-op**, and the latch is
+  cleared by the **lookahead scanner when it finds a rest** (`0x8001B23C`, `&0xFFFA`) — so an FF8 slur is a
+  per-note join latch, and a span of slurred notes is written as `CC` before each joined note, not as a
+  `CC..CD` bracket. `0xDA`/`0xDB` are the portamento on/off pair (`DA` reads a rate byte into `track+0x98`,
+  sets the same latch; `DB` clears it); **`D0`/`D1` (V1_0's LegatoOn/LegatoOff) are also `jr $ra` no-ops**
+  (`0x8001D4F8`, `0x8001D500`).
 
 Therefore:
 
@@ -862,9 +880,14 @@ Therefore:
   full-written-span behaviour, the closest FF8 encoding is **`0xCC` SlurOn** (with the span ending through
   the note path/scanner, since `CD` is inert), which removes the cut but also removes the re-attack — a trade
   to state in the conversion report;
-* `slur` (`CC` working; 271 `CC` events in 16 songs) is FF8's only exposed no-cut command, and it is
-  implemented. Explicit-length notes (`0xF0`–`0xFB` + length byte) carry their own length and are unaffected
-  by the cut.
+* `slur` (`CC` working; 136 events in 16 songs, and the driver-effective span is `CC`..next rest) is FF8's
+  only exposed no-cut command, and it is implemented. Explicit-length notes (`0xF0`–`0xFB` + length byte)
+  carry their own length and are unaffected by the cut.
+* **Absolute timing is settled (Appendix E):** the file's intent is the 240-family law
+  (`BPM = tempo/218.453333`, `tickRate = tempo*240/65536`), the oracle runs at the 250-family (0.182% vs
+  3.884% tag medians; four calibration cases at oracle×250/240), and the **product rule is to pin 240** with
+  `PlayerOptions::ff8TickRateScale` exposed for oracle-exact A/B. P-10 verifies the factor, not the choice.
+  Residual O-01 (real hardware 240 or 250) is a research question with no product dependency.
 
 The player's tempo-map machinery itself is version-neutral and reused unchanged; the cue builder's per-opcode
 decoding (including this cut rule) is what changes.
@@ -994,30 +1017,30 @@ delivers. `[V]` = measured/verified in this repository or on the fixtures; `[D-n
 | Sample memory | 512 KiB `[V]` | 512 KiB `[V]` | 512 KiB | 64 KiB `[V]` | none (synth) |
 | Sequence header | 0x14 `[V]` | **0x40** `[V measured]` | 0x40 | SNES song header | ROM tables |
 | Track ceiling | 24 (24-bit mask) `[V]` | **32 (u32 mask); 1,468 track streams corpus-wide; 14/86 songs >24** `[V measured]` | 32 `[I]` | 8 `[V]` | 5/4 |
-| Track→voice | 1:1 + release alternation `[V]` | **dynamic: free-lowest-index, steal the voice whose live envelope level is lowest, drop-and-report; track affinity persists until stolen** `[V docs/61 §61.5.1]` | same `[V registry]` | 1:1 per SPC voice | 1:1 |
-| Voice layering | `0xF4` overlay voice / `0xF8` alternate `[V]`, implemented | **alias tracks: a track backward-jumps into another's stream** (11 songs) `[V measured]` | same `[I]` | none | none |
-| Control surface | `0xA0`–`0xFF` V1_0 table `[V]` | **`0xA0`–`0xCF` identical to FF7; `0xD0`–`0xE0` new; `0xFE` sub-op space** `[V measured]` | `0xFE` changes at 3.2 `[D-66]` | — | — |
-| Effect usage (static census) | vibrato 1,077 / slide 164 / tremolo 25 spans `[V]` (docs/02) | vibrato **402/42 songs**, slur (`CC`) **271/16**, slide **12/1**, tremolo **10/1**, pan LFO **6/1**, **zero** noise/pitch-mod/portamento; `D0`/`D1` 79 events but **no-ops** `[V measured + driver]` | — | per game `[V]` | per game `[V]` |
-| Program changes | `0xA1`/`0xF2` `[V]` | `FE 0A` no-attack + `FE 14` key-split; 468 + 949 events `[V measured]` | same `[D-66]` | per song slot map | per channel |
-| Program → instrument | game-wide bank, `program % n` `[V]` | **per-song bank: 16 melodic slots 0..15 + 1 drum kit** `[V measured]` | same `[I]` | per-song slot map (V3/V4), ROM bank (V1) `[V]` | per-song channel |
+| Track→voice | 1:1 + release alternation `[V]` | **dynamic: free-lowest-index; steal smallest ENVX (< 0x7FFF, first minimum wins); active voices are not stealable, so a full pool drops the note; track affinity persists until stolen** `[V docs/64 §5]` | same `[V registry]` | 1:1 per SPC voice | 1:1 |
+| Voice layering | `0xF4` overlay voice / `0xF8` alternate `[V]`, implemented | **alias tracks (26 across 11 songs) + forward intro-skip jumps (4 variants); no overlay opcode** `[V measured]` | same `[I]` | none | none |
+| Control surface | `0xA0`–`0xFF` V1_0 table `[V]` | **`0xA0`–`0xCF` identical to FF7; `0xD0`–`0xDF` documented (2 no-op slots), `0xE0` flag command, `0xE1`–`0xFF` generic end; `0xFE` sub-op space** `[V docs/63 §63.4]` | `0xFE` changes at 3.2 `[D-66]` | — | — |
+| Effect usage (static census, 83 payloads) | vibrato 1,077 / slide 164 / tremolo 25 spans `[V]` (docs/02) | vibrato **198+198/39 songs**, slur (`CC`) **136/16** (1,572 notes by driver rule), slide **12/1**, tremolo **5+5/1**, pan LFO **3+3/1**, tuning 213/10, **zero** noise/pitch-mod/portamento; `D0`/`D1` 79 events but **no-ops** `[V docs/63 §63.5]` | — | per game `[V]` | per game `[V]` |
+| Program changes | `0xA1`/`0xF2` `[V]` | **TWO paths: `A1`/`FE 0A` = direct articulation id (465/60 songs); `FE 14` = 16-slot instrument bank (889/56)** `[V docs/63 §63.4.3]` | `0xFE 14` equivalent exists at 3.2 `[D-66]` | per song slot map | per channel |
+| Program → instrument | game-wide bank, `program % n` `[V]` | **per-song bank: 16 melodic slots + 1 variable-length drum kit, entered through `FE 14`; direct arts bypass it** `[V measured]` | same `[I]` | per-song slot map (V3/V4), ROM bank (V1) `[V]` | per song channel |
 | Samples per instrument | one `[V]` | **multisample key regions (8-byte records)** `[V measured]` | multisample `[V registry]` | one | one |
-| ADSR location | articulation `[V]` | **articulation base + per-region overrides (attack/sustain/mode/release)** `[V measured]` | same `[I]` | per-instrument table/GAIN | envelope programs |
+| ADSR location | articulation `[V]` | **articulation base seeds + per-region overrides through 3 track gates; sequence ADSR commands override** `[V docs/62 §9.3]` | same `[I]` | per-instrument table/GAIN | envelope programs |
 | ADSR encoding | PSX ADSR1/2 `[V]` | PSX ADSR1/2 `[V driver code]` | same | SNES ADSR/GAIN, docs/46 | software |
-| Note length | implicit in byte, `delta-2` cut `[V]` | **note-with-duration opcodes `0xF0`–`0xFD`; no cut** `[V measured + docs/66 §8.2]` | same | per-driver | frame envelopes |
-| Slur / legato | both `[V]`, measured docs/55 | **slur working (`CC`; 271 events/16 songs; `CD` is a no-op so spans end at the note path/scanner); no effective legato (`D0/D1` are `jr $ra` no-ops)** `[V driver code]` | same | tie/slur flags, docs/50 | none |
-| Portamento | `0xDA/0xDB`, `0xA4` slide `[V]` | **zero events**, but the command exists in the `0xD0`–`0xE0` surface — support it `[V measured]` | — | FF5 slide, FF6 `0xC8` | sweep (FF3) |
-| Vibrato / tremolo / pan LFO | full family `[V]` | vibrato 402/42, tremolo 10/1, pan LFO 6/1; **no VibratoOff at all** `[V measured]` | same | FF5/FF6 LFOs | software |
-| Pitch modulation / noise | `0xC6/C7`, `0xC4/C5` `[V]` | **zero events**; commands exist and must be supported `[V measured]` | same | SNES PMON/echo | noise channel |
-| Reverb | header type + per-track send + depth `[V]` | **type Hall 4 in all 86; 1,335 ReverbOn / 6 Off; `FE 02/03` depth** `[V measured]` | same `[I]` | per-channel echo, docs/31 | none |
-| Overlay voice | `0xF4`/`0xF5`, implemented `[V]` | **no `0xF4`; alias tracks fulfil the role** `[V measured]` | same `[I]` | none | none |
-| Alternate voice | `0xF8`/`0xF9`, implemented `[V]` | unknown; may live in `0xD0`–`0xE0` `[U-3]` | unknown | none | none |
-| Reserved voices | `0xFA/0xFB/0xFC` family `[V absent in FF7 set]` | `FE 1D/1E` exist in the version's model — docs/64 | likely | none | none |
-| Tempo / meter | `0xE8`, `0xFD`, `0xFE` `[V]` | **`FE 00` tempo (BPM = value/218.453333), `FE 01` fade, `FE 15/16` meter/measure** `[V measured + docs/66]` | same | per-driver | per-driver |
-| Drum kit | 12 x 5-byte records in overlay, `0xEC` `[V]` | **8-byte records indexed by note (`drum_ptr + note*8`); the file table is variable-length — highest used key + 1 records (50..92 measured), then a 4-byte zero pad; 78/86 songs carry one; on/off moved to `FE 04`/`FE 05`** `[V docs/62 §5]` | same `[I]` | slot map | synth kick |
-| Sample banks | one shared + OWA second `[V]` | **two shared collections (ids 0 and 5) + one per-song (3 collections in the 4 large files)** `[V measured]` | same `[I]` | per song / whole ROM `[V]` | per song |
-| Loop | `0xC8/0xC9`, `0xF0/0xF1`, jump `[V]` | `FE 08/09` branch/break; 4,599 LoopStart / 4,598 LoopUntil `[V measured]` | same | `$FC`, docs/51 | jump loops |
+| Note length | implicit in byte, `delta-2` cut `[V]` | **FF7's delta table + `0xF0..0xFD` explicit-length escape; the `delta-2` cut is real** `[V docs/63 §63.3]` | same | per-driver | frame envelopes |
+| Slur / legato | both `[V]`, measured docs/55 | **slur is a per-note latch (`CC`; 136/16 songs) whose span ends at the next rest; `CD` and `D0`/`D1` are literal no-ops — no legato command** `[V docs/64 §6.2]` | same | tie/slur flags, docs/50 | none |
+| Portamento | `0xDA/0xDB`, `0xA4` slide `[V]` | **`DA/DB` are real (`DA` rate → `track+0x98`, sets the no-cut latch); zero retail events** `[V docs/64 §6.2]` | — | FF5 slide, FF6 `0xC8` | sweep (FF3) |
+| Vibrato / tremolo / pan LFO | full family `[V]` | vibrato 198+198/39, tremolo 5+5/1, pan LFO 3+3/1; `DD/DE/DF` are their depth fades; **no VibratoOff at all** `[V measured]` | same | FF5/FF6 LFOs | software |
+| Pitch modulation / noise | `0xC6/C7`, `0xC4/C5` `[V]` | **zero events**; handlers exist (`D2/D3` are delayed/toggle pitch-mod) and must be supported `[V docs/64 §6.10]` | same | SNES PMON/echo | noise channel |
+| Reverb | header type + per-track send + depth `[V]` | **type Hall 4 in all 83; 1,278 ReverbOn / 6 Off / 134 depth; `FE 02/03`** `[V measured]` | same `[I]` | per-channel echo, docs/31 | none |
+| Overlay voice | `0xF4`/`0xF5`, implemented `[V]` | **no overlay opcode in FF8; alias tracks and the second player provide layering** `[V docs/64 §6.11]` | same `[I]` | none | none |
+| Alternate voice | `0xF8`/`0xF9`, implemented `[V]` | **not an opcode; the driver has a second sequence player (SE/alternate) that shares the 24 voices** `[V docs/64 §6.11]` | unknown | none | none |
+| Reserved voices | `0xFA/0xFB/0xFC` family `[V absent in FF7 set]` | `FE 10/11/1D/1E` manipulate a reserved mask; reserved track keeps voice index = track index; zero retail events `[V docs/64 §5.2]` | likely | none | none |
+| Tempo / meter | `0xE8`, `0xFD`, `0xFE` `[V]` | **`FE 00` tempo (`BPM = value/218.453333`, `tickRate = value*240/65536`), `FE 01` fade, `FE 15/16`; absolute-rate calibration open (U-23)** `[V docs/63 §63.8]` | `FE`-space at 3.2 `[D-66]` | per-driver | per-driver |
+| Drum kit | 12 x 5-byte records in overlay, `0xEC` `[V]` | **8-byte records at `drum_ptr + note*8`; file table = highest used key + 1 records (50..92) + 4-byte pad; 78/86 documents; on/off `FE 04/05`** `[V docs/62 §5]` | same `[I]` | slot map | synth kick |
+| Sample banks | one shared + OWA second `[V]` | **two shared collections (ids 0 and 5) + one per-song; use-set union incl. direct arts** `[V docs/62 §8/§9.6]` | same `[I]` | per song / whole ROM `[V]` | per song |
+| Loop | `0xC8/0xC9`, `0xF0/0xF1`, jump `[V]` | `FE 08/09` branch/break; **4,158 LoopStart / 4,157 LoopUntil in 66 songs** `[V measured]` | same | `$FC`, docs/51 | jump loops |
 | High notes | bake octave copies `[V]`, docs/60 | **never bake** `[V registry]`, docs/60 §5 | never bake | never bake | bake |
-| Output packaging | surgical patch into own overlay `[V]` | overlay onto user's psflib; per-song bank written `[V docs/61]` | same | FF7 host + bank replace `[V]` | FF7 host `[V]` |
+| Output packaging | surgical patch into own overlay `[V]` | data-only MiniPSF overlay + user's `ff8.psflib`; per-song bank written `[V docs/61]` | same | FF7 host + bank replace `[V]` | FF7 host `[V]` |
 
 Two rows deserve a note because they are the ones a reader will otherwise assume:
 
@@ -1170,41 +1193,41 @@ drivers that came before it".
 
 | Semantic kind | FF8 encoding | `Category` | Existing consumer | New concept? |
 |---|---|---|---|---|
-| plain note | `0x00`–`0x83` (73,150 notes; `0x83` is a real note) | `Note` | player `NoteOn`, piano roll, MML | `delta-2` cut as FF7 (U-18 resolved) |
-| explicit-length note | `0xF0`–`0xFB` + one length byte (`noteByte = (op-0xF0)*11`) | `Note` | same; `Event::duration` carries the explicit length | **new length form** (same 11-entry table inside it) |
-| tie / rest (plain and length forms) | `0x84`–`0x8E` ties, `0x8F`–`0x99` rests; `0xFC` tie+len, `0xFD` rest+len | `Tie`/`Rest` | tie extension, notation | none |
-| program change | `A1` (468) + `FE 0A` no-attack + `FE 14` key-split (949); **the operand resolves either through the 16-slot instrument set or as a direct articulation id** (`docs/62 §9.6`) | `Control` | `CueKind::Program`, bank region lookup | **instrument = FF8 slot 0..15 OR a direct art**; the decoder records the operand, the bank resolution decides which, and a direct art becomes a one-region instrument |
-| volume / expression | `A3`/`A8` (Expression 34,471, dominant) + `FE 12` volume fade + `FE 19` per-note expression fade (4-byte payload) | `Control` | `CueKind::Volume`, volume lane | **per-note expression fade** has no FF7 analogue |
+| plain note | `0x00`–`0x83` (64,156 notes; `0x83` is a real note, 169 events) | `Note` | player `NoteOn`, piano roll, MML | `delta-2` cut as FF7 (U-18 resolved) |
+| explicit-length note | `0xF0`–`0xFB` + one length byte (`noteByte = (op-0xF0)*11`; 3,391 events) | `Note` | same; `Event::duration` carries the explicit length | **new length form** (same 11-entry table inside it) |
+| tie / rest (plain and length forms) | `0x84`–`0x8E` ties (14,955), `0x8F`–`0x99` rests (44,792); `0xFC` tie+len (2,198), `0xFD` rest+len (5,748) | `Tie`/`Rest` | tie extension, notation | none |
+| program change — direct | **`A1` (465 events / 60 songs)**: operand is an **articulation id**, resolved in the 128-entry art table (raw art envelope, no region) | `Control` | `CueKind::Program`, bank region lookup | **direct art = a one-region instrument with no overrides**; `FE 0A` is the no-attack variant (0 events) |
+| program change — bank | **`FE 14` (889 events / 56 songs)**: operand selects one of the 16 instrument slots, then the key-split region | `Control` | `CueKind::Program`, bank region lookup | **this is FF8's "instrument change"**; it is what a converter should emit |
+| volume / expression | `A3`/`A8` (Expression 29,383, dominant) + `FE 12` volume fade (0 events) + `FE 19` per-note expression fade (0 events) | `Control` | `CueKind::Volume`, volume lane | **per-note expression fade** re-applies at each note start (no FF7 analogue) |
 | pan | `AA`/`AB` | `Control` | `CueKind::Pan`, pan lane | none |
-| ADSR field edits | inherited ADSR opcodes `AD`–`BF` (225 events) | `Control` | `CueKind::Adsr` | **region-composed base** (§2.4) |
+| ADSR field edits | inherited ADSR opcodes `AD`–`BF` (180 + 2 reset events) | `Control` | `CueKind::Adsr` | **these patch the track's composed register and set the track's gates**; they override the region bytes (§5.5) |
 | pitch slide | `A4` (12 events, `208 Unrest`; lengths 4-6 ticks, offsets ±1/-3/-4/-5 semitones) | `Control` | `CueKind::PitchSlide`, PitchWheel lane | none |
-| transpose / tuning | `C0/C1` transpose (inherited); `D8/D9` tuning (signed byte, `track+0xE6`, multiplies the pitch base) | `Control` | `CueKind::Tuning` | none; both survive in FF8 |
-| vibrato | `B4`/`B5` (402 events, 42 songs; **no VibratoOff**) | `Control` | `CueKind::Vibrato/Depth` + lane | none |
-| tremolo | `B8`/`B9` (10 events, `213 Intruders`) | `Control` | `CueKind::Tremolo/Depth` + lane | none |
-| pan LFO | `BC`/`BD`/`BE` (6 events, `301 The Spy`) | `Control` | `CueKind::PanLfo` + banded lane | none |
-| vibrato/tremolo/pan-LFO rate fades | `DD`/`DE`/`DF` + one length byte (`0 => 256`), beside the vibrato/tremolo/pan-LFO handlers | `Control` | rate-fade variants of the three lanes | new lane form (FF7 has depth fades at the same opcodes; FF8's are rate fades `[I]`) |
-| pitch mod on/off | inherited `C6`/`C7` (**zero events**) | `Control` | `CueKind::PitchModOn/Off`, PMON | support required, unused in retail |
-| noise on/off/clock | inherited `C4`/`C5`/`AC` (**zero events**) | `Control` | `CueKind::NoiseOn/Off/NoiseClock` | support required, unused |
-| reverb on/off/depth | `C2`/`C3` (1,335 on / 6 off) + **`FE 02`/`FE 03`** depth/fade | `Control` | `CueKind::Reverb` | per-v3 depth opcodes |
-| slur | `CC` (271 events, 16 songs) — the only working slur-on; `CD` is a no-op, so the span ends at the note path/scanner | `Control` | record `Cue::slur`, slur spans | FF8's span source differs from FF7's explicit on/off pair |
-| legato | `D0`/`D1` (79 events, 5 songs) — **`jr $ra` no-ops in the driver** | `Control` | decode and preserve for fidelity, but no audible behaviour | FF8 has the opcodes but not the feature (U-18) |
-| portamento | `DA`/`DB` (**zero events**) — `DA` writes `track+0x98`, `DB` clears it | `Control` | `CueKind::PortamentoOn/Off` | support required, unused |
-| track flags | `D4/D5` set/clear `track+0x30` bit 0x10; `D6/D7` bit 0x20; `E0` bit 0x10000 | `Control` | new track-flag state | new: semantics unknown `[U-2]`, preserve raw |
-| overlay voice | **absent** — replaced by alias tracks (§2.6a) | — | alias model | **new track concept** |
-| alternate voice | no distinct opcode identified; may be the `D4..D7` flags `[U-3]` | `Control` | alternate-voice machinery | `[U]` |
-| reserved voices | `FE 10`/`FE 11` allocate/free; `FE 1D`/`FE 1E` use/no-use | `Control` | **nothing today** | **new**: feeds the allocator (§5.3) |
-| drum on/off | **`FE 04`/`FE 05`** (185 DrumOn, 61 songs) — *not* FF7's `EC`/`ED` | `Control` | `CueKind::Drum` | kit is per-song and variable-length (highest key + 1) |
-| loop start/until/branch/break | `C8`/`C9` (4,599/4,598) + `FE 08`/`FE 09` (2 LoopBreak in `401 Mods de Chocobo`) | `Loop` | `ExpandedTimeline`, `loopRegions`, seek | `FE` encodings |
-| jump (including **alias jumps**) | `FE 06`/`FE 07` (unconditional/conditional); alias tracks jump backward into another stream | `Jump` | coverage, loops, **alias model** | **new**: alias detection/termination (§2.6a) |
-| end | `A0`; **`0xE1`–`0xFF` also dispatch to a generic end/unsupported handler**; `0xFF` is rewritten to `0xCA` first | `End` | track termination | none |
-| tempo / tempo fade | `FE 00` (u16) / `FE 01`; 243 tempo events, seven dominant values | `Tempo` | `Player::tempoMap_` | late divisor |
-| time signature / measure | `FE 15` / `FE 16` | `Meter` | transport ruler | encoding only |
-| unknown/opaque `[U-2]` | `D2`, `D3` (one byte each, semantics unknown); `FE 1C` (3 occurrences, unknown); unused `FE 0B..0F/13/17/18/1A/1B` | `Unknown` | preserved through `SourceOverlay` | **never guessed**; a hard error in the decoder until docs/64 assigns meaning |
+| transpose / tuning | `C0/C1` transpose (0 events); `D8/D9` tuning (213/10 songs; signed byte → `track+0xE6`, scales the pitch) | `Control` | `CueKind::Tuning` | none; both survive in FF8 |
+| per-pitch-class transposition | **`FE 1C`** (3 events): operand selects a 12-byte signed table at `0x80051824`; at note start `key += table[key % 12]` | `Control` | new per-note key adjustment | **new (no FF7 opcode)**; a converter bakes it into the note keys |
+| vibrato | `B4`/`B5` (198+198 events, 39 songs; **no VibratoOff**) | `Control` | `CueKind::Vibrato/Depth` + lane | none |
+| tremolo | `B8`/`B9` (5+5 events, `213 Intruders`) | `Control` | `CueKind::Tremolo/Depth` + lane | none |
+| pan LFO | `BC`/`BD`/`BE` (3+3 events, `301 The Spy`) | `Control` | `CueKind::PanLfo` + banded lane | none |
+| vibrato/tremolo/pan-LFO **depth** fades | **`DD`/`DE`/`DF`** (0 events): length (0=>256) + target depth, beside each LFO handler | `Control` | depth-fade variants of the three lanes | same semantic slot as FF7's depth fades; code-confirmed in `docs/64 §6.4-6.6` |
+| pitch mod on/off + delay | `C6`/`C7` (0 events); `D2`/`D3` are the delayed/toggle variants (0 events) | `Control` | `CueKind::PitchModOn/Off`, PMON | support required, unused; `D2/D3` semantics unverified |
+| noise on/off/clock/delay | `C4`/`C5`/`AC`/`CE`/`CF` (**all 0 events**) | `Control` | `CueKind::NoiseOn/Off/NoiseClock` | support required, unused |
+| reverb on/off/depth | `C2`/`C3` (1,278 on / 6 off) + **`FE 02`/`FE 03`** depth/fade (134) | `Control` | `CueKind::Reverb` | per-v3 depth opcodes |
+| slur | **`CC` (136 events, 16 songs)** — a **per-note join latch**: cleared by the scanner at the next **rest**; `CD` (135 events) is a literal no-op. Driver-effective span = `CC`..next rest, **1,572 notes vs 629 by marker** | `Control` | record `Cue::slur`, slur spans | FF8's span source differs from FF7's on/off bracket; a converter must close spans at rests |
+| legato | `D0`/`D1` (39+40 events, 5 songs) — **`jr $ra` no-ops** | `Control` | decode and preserve for fidelity, no audible behaviour | FF8 has the opcode slots but not the feature |
+| portamento | **`DA`/`DB`** (0 events): `DA` reads a rate byte into `track+0x98` and sets the no-cut latch; `DB` clears it | `Control` | `CueKind::PortamentoOn/Off` | real mechanism, unused in retail |
+| track flags | `D4/D5` set/clear `track+0x30` bit 0x10 (pitch side-chain); `D6/D7` bit 0x20 (pitch-to-volume); `E0` bit 0x10000 | `Control` | new track-flag state | semantics partly inferred; preserve raw |
+| overlay voice | **absent** — FF8 has no `0xF4`; alias tracks provide the layering (§2.6a) | — | alias model | **new track concept** |
+| alternate voice | **not an opcode**: a second sequence player (`0x80073CA8`, array `0x80072F70`) shares the 24 voices; `FE 0B` calls its API (unverified) | — | second-player model (or ignored for BGM-only playback) | `[U-20]` second-player indexing |
+| reserved voices | `FE 10`/`FE 11` allocate/free; `FE 1D`/`FE 1E` use/no-use (0 events each) | `Control` | **nothing today** | **new**: feeds the allocator; a reserved track keeps voice index = track index |
+| drum on/off | **`FE 04`/`FE 05`** (182 DrumOn, 58 songs) — *not* FF7's `EC`/`ED` | `Control` | `CueKind::Drum` | kit is per-song and variable-length (highest key + 1) |
+| loop start/until/branch/break | `C8`/`C9` (4,158/4,157) + `FE 08`/`FE 09` (2 LoopBreak in `401 Mods de Chocobo`) | `Loop` | `ExpandedTimeline`, `loopRegions`, seek | `FE` encodings |
+| jump (including **alias jumps**) | **`FE 06`/`FE 07`**: `dest = (opcode_address + 2) + s16le(operand)`; 1,253 jumps in 70 songs (1,171 same-track, 26 alias, the rest forward intro skips) | `Jump` | coverage, loops, **alias model** | **new**: alias detection/termination (§2.6a) |
+| end | `A0` (625 events); `0xE1`–`0xFF` dispatch to a generic end; `0xFF` is rewritten to `0xCA` inside the executor | `End` | track termination | none |
+| tempo / tempo fade | `FE 00` (u16; **240 events / 83 songs**, 74 distinct values) / `FE 01` (0 events) | `Tempo` | `Player::tempoMap_` | late divisor + **absolute-rate calibration (U-23)** |
+| time signature / measure | `FE 15` (168) / `FE 16` (161) | `Meter` | transport ruler | encoding only |
+| unknown/opaque | `D2`, `D3` (semantics unverified; never used); unused `FE 0B..0F/13/17/18/1A/1B` | `Unknown` | preserved through `SourceOverlay` | **never guessed**; a hard error in the decoder until docs/64 assigns meaning |
 
-One count to reconcile: docs/61's walker reports **10,326** explicit-length forms while the census advance
-reports 3,445 explicit-length notes + 3,410 tie-len + 6,714 rest-len. The two counts cover different sets
-(and the walker's jump handling differs); docs/63's final table is the authority and the plan's gates use
-whatever it states. The plan does not depend on the total.
+The old "counts to reconcile" note is gone: docs/63's final census is the single authority used above
+(83 distinct payloads; per-image totals quoted only where the 86-file view matters).
 
 **Alias tracks in the model (new, and load-bearing).** The decoder detects an alias when a track's
 control-flow reaches a jump whose destination lies **inside the byte range another track has already
@@ -1427,7 +1450,8 @@ Decoding to PCM for the app:
 | widest simultaneous use | from the oracle trace's max active voices (a display number, not enforcement) |
 
 **The 13 MB claim is confirmed and decomposed** (`docs/62 §8.4`): 12.86 MiB (13.49 MB) of **unique** sample
-content across 84 distinct songs; the 14.84 MiB sum double-counts the four re-cut pairs and the four
+content across **83 distinct payloads (84 distinct images, 86 files)**; the 14.84 MiB sum double-counts the
+four re-cut pairs and the four
 Celebration duplicates. Sequence bytes are only **368,864 B** in total, so the volume is sample data — which
 is why "per-song banks" is true: every song uploads its own collection to `0x2B000`, overwriting the previous
 song, while the two shared collections stay resident. The user's rule governs: show the limit, never enforce
@@ -1437,24 +1461,41 @@ it (`driver.h:34-37`).
 
 * **Ticks.** The player's tempo map (`Player::TempoPoint`, `player.h:523-544`) and the 48-PPQN base are
   version-neutral. The V3_1 decoder fills `tick`/`deltaTime`/`duration` per docs/63; the player's
-  `frameAtTick` integration then works unchanged, including mid-song tempo changes.
-* **Tempo law is version-specific, and this is a silent-defect class.** FF7 divides the tempo operand by
-  214.9982; FF8 (the "late" driver) divides by **218.453333**. A shared player that hard-codes FF7's divisor
-  would play every FF8 song about 1.6% fast — not obviously wrong until compared to the oracle or to the
-  container's own `length` tag. So the divisor becomes a field of the playback options, sourced from the
-  detected driver version, and the `setTempo` editor path (`song_edit.h:178-187`) uses the same one.
+  `frameAtTick` integration then works unchanged, including mid-song tempo changes (240 `FE 00` events over
+  83 songs; tempo changes are common).
+* **Two clocks, and they are not the same thing.** The driver's **update rate is 240 Hz** (4 sub-ticks per
+  60 Hz frame, `docs/64 §7.1`), while the **musical tick length** is tempo-driven:
+  `tickRate = tempo * 240 / 65536` Hz, equivalently `BPM = tempo / 218.453333` (`docs/63 §63.8`). FF7's
+  divisor is 214.998204; a shared player that hard-codes FF7's plays every FF8 song ~1.6% fast. The divisor
+  (and the 240 constant) become fields of the playback options, sourced from the detected version, and the
+  `setTempo` editor path (`song_edit.h:178-187`) uses the same pair.
+* **Absolute-rate calibration — RESOLVED as a factor (Appendix E, docs/63 §63.8.2, docs/61 §61.7.1).** The
+  file's intent is the **240-family** law (`tickRate = tempo*240/65536` Hz, `BPM = tempo/218.453333`): the
+  retail tempo values are exact fixed-point encodings of round BPMs, and the 62-song tag check gives a 240
+  median |error| of 0.182% versus 3.884% for 250. The **oracle** advances sequences at the **250-family**
+  (908's 55 s trace: last key-off 43.496 s; 240 predicts 45.18 s, 250 predicts 43.37 s; four cases agree to
+  0.1-0.3% under an oracle × 250/240 calibration). **Product rule: pin the 240-family law as the timing**
+  (that is what an exported song played on real hardware / the game intends), and expose
+  `PlayerOptions::ff8TickRateScale` if a sample-accurate oracle match is ever wanted. One sub-question stays
+  open (O-01): whether retail hardware is really 240 or 250 — the tags fit 240 so exactly that they were
+  probably computed with the formula, and the oracle's own 240 Hz effect clock is not scaled, which is
+  unexplained; a hardware capture or second emulator settles it. No product decision depends on O-01.
 * **Tempo and meter cross-check.** The oracle's start record reports `tempo 18569`, `ticksPerBeat 48`,
   `beatsPerMeasure 4` for `102 Balamb Garden` (`trace-102.jsonl`); the decoder's first tempo/meter event must
-  agree with it, giving a per-song gate that needs no audio at all.
+  agree with it, giving a per-song gate that needs no audio at all. `FE 15` is `(ticks/beat, beats/measure)`;
+  the sequence's first meter is displayed by the transport, exactly as FF7's.
 * **Length and fade** come from the PSF tags exactly as FF7 does (`parseTagSeconds`), so a song ends the way
   its container says rather than looping for ever. The decoded tick length converted through the version's
-  tempo law must land within a small tolerance of the `length` tag — a whole-song timing gate (§4.8 I-9).
-* **Loop** is the sequence's own counted loop, unrolled by `ExpandedTimeline`; the FF7 defect ledger warns
-  that loop points are byte offsets (`akao_seq.h:140-145`) and that a decoded-tick loop point produced a
-  nonsense loop once (`player.h:1131-1139`). The V3_1 decoder must fill the same byte-offset fields.
-* **The two/three file variants** of a song (e.g. `104a`/`104b`, `109a`/`109b`, `207a`/`207b`,
-  `318a`/`318b`, `917a`/`917b`) are separate containers and separate documents. The app must not try to
-  "merge" them; the Song List shows them as distinct songs, as it already does for FF7 alternates.
+  tempo law must land within a small tolerance of the `length` tag — a whole-song timing gate (§4.8 I-9) — and
+  the same integration is what produced the 0.18% median in the census.
+* **Loop** is the sequence's own counted loop (`C8`/`C9`) plus the final backward `FE 06` jump; the song-level
+  loop is identical on every track of a song (`docs/63 §63.7.3`), so the app can read it from track 0. Loop
+  points are byte offsets (`akao_seq.h:140-145`), and a decoded-tick loop point produced a nonsense loop once
+  (`player.h:1131-1139`). The V3_1 decoder fills the same byte-offset fields; `ExpandedTimeline` unrolls.
+* **The file variants** (`104a/b`, `109a/b`, `207a/b`, `212a/b`, `318a/b`, `917a/b`, and the four merged
+  Celebration files) are separate containers. The app treats them as distinct songs; it must not merge them.
+  The four merged Celebration payloads are **byte-identical music** (`docs/63 §63.1`), which is a tag-level
+  duplicate, not a decoding special case.
 
 ### 4.7 What the importer hands the rest of the app
 
@@ -1504,7 +1545,7 @@ oracle. Each item below is a gate with a number.
 | I-11 | **Foreign-input refusal** | Feed FF7 songs, SNES ROMs, NES ROMs and truncated FF8 data through `identify`/`importFf8Song` | every one produces a structured error or is identified as its own format; none is mis-parsed as FF8 |
 | I-12 | **Re-import of our own export** | Export the corpus with §6 and re-open | byte-exact for native round-trip (sequence + bank); an FF8→FF8 edit round-trips without loss |
 | I-13 | **Alias tracks** | Walk every song and assert the alias census: the 11 songs and their alias groups are detected exactly as the census found (215 tracks 9..16 → 0..7; 307 seven; 406 five; 116 three; 208/212a/212b one each), the aliased track's notes are decoded, the walk does not confuse a backward alias jump with a loop, and no track hits the event cap | 11/11 songs match the census; aliased tracks' note counts equal the census's; the variant forward-skip songs (207b/212b/318b) decode to their intended body (not the intro) |
-| I-14 | **Use-set census** | For every song compute `used_arts = region_arts ∪ drum_arts ∪ direct_arts` (`docs/62 §9.6`) and compare with the reference bank model (`scratch/ff8/bank/bank_model_102.json`, `gen_bank_model.py::parse()`) | 102 and 104a match the reference exactly; **106's whole collection arrives as direct arts**; no song loses arts because the importer only walked regions |
+| I-14 | **Use-set census** | For every song compute `used_arts = region_arts ∪ drum_arts ∪ direct_arts` (`docs/62 §9.6.1`) and compare with the reference bank model / `scratch/ff8/bank/ff8_use_set.csv` | 102 matches (direct arts 80/81, 33-art union); 104a matches (direct arts 66..76, 9 direct-only); 106 matches (whole collection direct — 127,360 B reachable only through `A1`; union = shared slot-0 arts + its direct arts); corpus totals: 60/83 payloads with direct arts, 266 direct-only references, 2,187,408 direct-only bytes |
 
 Gate I-3 is the one that must be green before any playback work starts; I-8 is the one that must be green
 before the allocator is called faithful. The rest can land as the corresponding code does.
@@ -1632,12 +1673,17 @@ base-image VMA):
 * **Allocation `0x80015FE0`**: a track requests a voice (its `track+0xF8` dirty word is nonzero). The
   allocator takes the **lowest-numbered free voice** (the first entry with priority `0`), writes `0x7FFF`,
   and stores the index in `track+0xF4`.
-* **No free voice: steal `0x80015F4C`.** It picks the voice with the **smallest signed priority below
-  `0x7FFF`** — i.e. the *quietest* voice, which for a release tail is the most-decayed one — resets that
-  voice (`0x80016280`), sets the victim's owning track's `+0xF4` to `24` ("no voice"), and hands the voice to
-  the requester.
-* **No stealable voice: the allocation fails.** A player flag is set and the note is **dropped**, not
-  force-played.
+* **No free voice: steal `0x80015F4C`.** It scans `v = 0..23` and keeps the **smallest signed priority,
+  strictly less than `0x7FFF`, first minimum wins** (so equal priorities break to the **lowest index**). If
+  the best is still `0x7FFF` — **every voice owned by an active track** — it returns `24` ("nothing
+  stealable"); the player sets its "no voice" flag and the **note is dropped**, never force-played. When a
+  victim exists, `0x80016280` walks both 32-track arrays and sets `+0xF4 = 24` for every track referencing it,
+  then the caller re-programs the stolen voice from the new track's register cache.
+* **Only released voices are stealable.** Active voices are stamped `0x7FFF`; a held note is never cut by the
+  allocator. The "pressure" the user hears is released-tail stealing, which is why the trace sees only a
+  handful of steals per dense song (12 in 203, 67 in 407, 1 in 409 over 30-60 s, `docs/63 §63.6.3`).
+* **Reserved voices** (`FE 10/11/1D/1E`): a track whose reserved bit is set skips the free-pool scan and keeps
+  **voice index = its track index** (`track+0xF4 = trackIndex`); zero retail events use this.
 * **Priority lifecycle `0x80016344` — there is no decay arithmetic at all.** `0x8003E4C4` reads the
   driver's SPU-register mirror (base `0x8006699C`, 16 bytes/voice) and copies each voice's **current envelope
   amplitude (ENVX)** into the voice table's priority field. So: free = `0`; allocated/active = `0x7FFF`;
@@ -1662,7 +1708,8 @@ base-image VMA):
 
 **Remaining uncertainty (small, and not blocking):** the second player's 12-voice indexing. There is **no
 decay function to calibrate** — the priority *is* the rendered envelope level, which the replayer already
-computes.
+computes. The ageing pass (`0x80016344`) is what produces that: owned voices get `0x7FFF`; unowned voices get
+their live `ENVX`; a voice still referenced by any track stays `0x7FFF`; at `0` it is reclaimed.
 
 **Implementation spec** (this is now the product rule, not a fallback):
 
@@ -1700,9 +1747,9 @@ A note's lifecycle, and what changes:
 |---|---|---|
 | note-on | cue → track's voice; pitch from articulation + key + track transpose/tuning; envelope composed from `adsrOfTrack_` | cue → **allocator chooses voice**; articulation/region chosen by key; envelope composed from **articulation base + region overrides**; pitch from articulation; region volume applied |
 | held | modulation applied to the track's voice(s) | applied to the voice(s) bound to the track; if the track has two live notes, both |
-| tie/slur | retune the sounding voice; a tie extends the note-off | per docs/63 semantics; the replayer must express whichever it is |
-| note-off | release the track's voice; the voice remains "owned" until silent | **release the note's voice; the track KEEPS it** (`track+0xF4` is not cleared), the voice's priority begins decaying, and the voice becomes stealable as the tail decays (§5.3). A re-key by the same track reuses its voice while it still owns it |
-| steal | FF7 alternates by policy; no stealing in the one-to-one path | the allocator steals the most-decayed released voice when the pool is full; the victim's track loses its voice (`track+0xF4 := 24`) and reallocates on its next note. This is the audible form of "notes don't stay on a channel" |
+| tie/slur | retune the sounding voice; a tie extends the note-off | **slur is a per-note latch**, not a bracket: `CC` sets the join bit before a note, the scanner clears it at the next **rest**; a tie extends the note-off exactly as FF7's does |
+| note-off | release the track's voice; the voice remains "owned" until silent | **release the note's voice; the track KEEPS it** (`track+0xF4` is not cleared), the voice's priority becomes its live `ENVX` and it becomes stealable as the tail decays (§5.3). A re-key by the same track reuses its voice while it still owns it |
+| steal | FF7 alternates by policy; no stealing in the one-to-one path | the allocator steals the **quietest released** voice when the pool is full (active voices are never stolen); when nothing is stealable the note is dropped and counted. The victim's track loses its voice (`track+0xF4 := 24`) and reallocates on its next note |
 | plain-note length | key-off at `delta - 2` unless slur/legato | **same cut, same flag word**: `track+0x9A & 5`, next-event-is-tie test (`docs/64` note path); explicit-length notes carry their own length; `D0`/`D1` are inert |
 | re-key on same track | stops/retunes the previous voice | allocate a new voice; the previous note's release continues |
 | reverb send | per-track flag → the track's voices' EON bit | per-track flag → all voices currently bound to the track |
@@ -1731,15 +1778,19 @@ The driver's actual model is **stateful seeds plus per-note region overrides beh
 3. Apply the region volume and the track's `0xA3 Volume` / `0xA8 Expression` as the player already does
    (`gainOfTrack_`, `player.h:996`); whether region volume multiplies or replaces is **[U-4]**, and the
    default in the implementation is multiply (the safe reading) with a test naming it.
-4. Sequence ADSR field edits (`0xAD..0xB2`, `0xB7/0xBB/0xBF`) write into this same per-track state *after*
-   the region step, because the driver's gates are precisely how an opcode's value is kept; when an opcode
-   has set `0x100`/`0x800`/`0x1000`, the region must not overwrite it.
+4. Sequence ADSR field edits (`0xAD..0xB2`, `0xB7/0xBB/0xBF`) **patch the track's `+0x106`/`+0x108` u16
+   fields directly and set the matching track gates**, then the voice is re-programmed (`docs/64 §6.8`):
+   `AD`=attack byte bits 8-14, `AE`=decay bits 4-7, `AF`=sustain level bits 0-3, `B7`=attack mode,
+   `B1`=sustain rate, `B2`=release rate, `BB`/`BF`=sustain/release mode, `B0`=AE+AF, `B3`=reset to the
+   region/art values. So the sequence layer **wins over the bank** wherever it writes, which is why the
+   trace's `B1 63` shows up as `ADSR2` sustain field `0x3F` on 102 (§63.5.6) — the Q3 case is explained, not
+   a mystery: the ADSR commands are the missing half.
 5. Write the two SPU half-words at note-on (`chip/spu_adsr.h`).
 
 Because two notes of one track can select different regions, the player captures the **composed register per
 note** for the voice, while the track keeps the seed/edit state. A replayer that recomputes `ADSR2` from the
-art base every note will disagree with the driver after the first note — and the trace already shows a
-sustain-rate field (`0x3F`) that the naive formula would put at `0x5F`/`0x59`, which is the open Q3/U-20.
+art base every note will disagree with the driver after the first note (the resonance between the art base,
+the region bytes and any ADSR command is state, and the trace's `0x3F` case is the proof).
 
 ### 5.6 Pitch
 
@@ -1769,21 +1820,23 @@ because the output driver has to emit them.
 |---|---|---|---|
 | volume / expression | per track | decode; lane | emit |
 | pan | per track | decode; lane | emit |
-| ADSR field edits | per track over the note's base | decode | emit |
-| vibrato / tremolo | per track, applied to bound voices | decode; measured laws reused (docs/32) | emit |
+| ADSR field edits | per track, patching the composed register and setting the track gates | decode; §5.5 | emit |
+| vibrato / tremolo | per track, applied to bound voices; **LFO shapes 0..12 are byte-identical to FF7's `lfo_forms.h`** (`docs/64 §8.4`), shapes 13..15 are FF8-only | decode; the FF7 measured laws are reusable for shapes 0..12 | emit |
+| vibrato/tremolo/pan-LFO **depth fades** (`DD`/`DE`/`DF`) | per track, same three lanes | decode (0 retail events); `docs/64 §6.4-6.6` | emit |
 | pan LFO / panbrello | per track | decode; banded lane already exists | emit |
 | pitch slide / bend | per track (applies to the sounding voice) | decode; PitchWheel lane | emit |
 | transpose / tuning | per track | decode | emit |
-| pitch modulation (PMON) | per voice bit, driven per track | decode; the chip already models NON/PMON | emit |
-| noise (NON + clock) | chip-global clock + per voice bit | decode | emit |
+| **per-pitch-class transposition (`FE 1C`)** | per track, at note-on (12-byte table) | decode; `key += table[key % 12]` | bake into the note keys (no FF7 equivalent) |
+| pitch modulation (PMON) | per voice bit, driven per track | decode; the chip already models NON/PMON; `D2/D3` are its delayed/toggle variants | emit |
+| noise (NON + clock) | chip-global clock + per voice bit | decode; `CE/CF` delayed off/toggle | emit |
 | reverb on/off/depth/fade | per track send + chip unit | decode; per-voice EON already implemented | emit |
-| overlay voice / alternate voice | special allocations | **FF8 has no `0xF4`; alias tracks provide the layering** (§2.6a) — decode the alias as an independent track. Alternate voice: `[U-3]` | emit an alias track for an FF7 overlay; native FF8 output preserves its own alias structure |
-| per-note expression fade (`FE 19`) | per note within a track | decode; applies the expression ramp per note rather than per track | emit where target supports (FF7 has per-track expression fades only) |
-| reserved voices | allocator input | decode if present | emit where target supports |
+| overlay voice / alternate voice | special allocations | **FF8 has no overlay opcode; alias tracks provide the layering** (§2.6a). The second sequence player (SE/alternate) is a separate concern and does not affect BGM songs | emit an alias track for an FF7 overlay; native FF8 output preserves its own alias structure |
+| per-note expression fade (`FE 19`) | per note within a track | decode; the fade restarts at each note start (`docs/64 §6.7`) | emit where target supports (FF7 has per-track expression fades only) |
+| reserved voices | allocator input | decode if present (0 retail events); reserved track keeps voice index = track index | emit where target supports |
 | drum kit switch | per track | decode; the kit is per song and variable-length (`drum_ptr + note*8`) | emit |
 
-The FF7 engine already implements every row in column 3 except overlay/alternate for FF8 (unknown) and
-reserved voices (nothing today).
+The FF7 engine already implements every row in column 3 except alias tracks (new track concept), the
+per-pitch-class transposition, and reserved voices (nothing today).
 
 ### 5.8 ARAM, sample residency and the "dynamic loading" model
 
@@ -1845,15 +1898,17 @@ Seek and loop already work by replaying cues to the target frame (`applySeek`, `
 
 | # | Gate | Method | Pass condition |
 |---|---|---|---|
-| P-1 | **Allocator agrees with hardware** | Predicted KON → voice index vs the oracle trace, sampled songs (102 first, then the dense >24-track songs); steals compared as events | 100% of KON edges match on the sampled songs; no steal in our run absent from the trace; ties/decay calibration recorded |
-| P-2 | **Pitch register agrees** | Compare our `voicePitch()` per keyed voice against `k:"v"` pitch in the trace | every note within the documented tolerance (the position quantisation of the SPU's pitch register), no octave errors |
-| P-3 | **Envelope agrees** | Compare our composed ADSR1/2 fields at note-on against the trace's adsr1/adsr2, and the envelope level trend | all four regions of a split instrument produce the trace's ADSR1/2; region overrides appear where expected |
-| P-4 | **Note timing agrees** | Compare note-on frames with the oracle's KON frames for one full loop of a song | within 1 tick's worth of frames for every note; end/loop tick equal |
+| P-1 | **Allocator agrees with hardware** | Predicted KON → voice index vs the oracle trace, sampled songs (102 first, then the dense >24-track songs); steals compared as events; the trace's `ENVX` per voice compared with our rendered envelope level | 100% of KON edges match on the sampled songs; no steal in our run absent from the trace; the tie-break (first minimum = lowest index among equal ENVX) and the "active voices are not stealable" rule both hold |
+| P-2 | **Pitch register agrees** | Compare our `voicePitch()` per keyed voice against `k:"v"` pitch in the trace | every note within the documented tolerance (the position quantisation of the SPU's pitch register), no octave errors; region/pitch-multiplier resolution exact |
+| P-3 | **Envelope agrees** | Compare our composed ADSR1/2 fields at note-on against the trace's adsr1/adsr2, and the envelope level trend | the composed values match for the region and ADSR-command cases (102's `B1 63` → `ADSR2` sustain `0x3F` is the reference); no per-note recomputation drift |
+| P-4 | **Note timing agrees** | Compare note-on frames with the oracle's KON frames for one full loop of a song, **at both candidate tick constants** | within 1 tick's worth of frames for every note at the winning constant; end/loop tick equal; the constant is recorded |
 | P-5 | **No dropped notes** | Count notes requested vs keyed, per song | zero unexplained drops; any allocator refusal counted and reported |
 | P-6 | **FF7 regression** | Full `ctest` gate suite (the FF7 policy untouched) | every existing test green, cue traces byte-identical for the FF7 oracle songs |
 | P-7 | **Determinism / seek** | Linear render vs seeked render of the same window; two renders of one song | identical binding sequence, identical PCM; `spu_determinism`'s standard |
 | P-8 | **Audio A/B** | Render vs PSF-SPU-Player WAV for 102/119/409 | spectral distance bounded, no gross timbre mismatch, the per-region selection audible on string/piano passages |
 | P-9 | **Budget readout** | ARAM figures and voice counts for all songs | resident bytes and max active voices reported for every song; over-budget flagged, not prevented |
+| **P-10** | **Tick calibration (U-23)** | Trace 908 Choir Chant (192-tick notes) and one loop period (102/208/203); compare the 240 and 250 models against the oracle's wall-clock timing and the PSF `length` tag | one constant wins by a margin larger than the trace resolution; it is recorded in `PlayerOptions` and used by the transport, fades, loop and export-tempo writer; the losing model is documented |
+| **P-11** | **Direct-art playback** | Songs whose playback depends on `A1` direct arts (106, 901, 102 art 80) | every direct art sounds with its own sample and raw art envelope; the use-set report matches the census (I-14) |
 
 ### 5.12 Modules and files for playback
 
@@ -1971,12 +2026,15 @@ Rules, and the reasons:
    assumption); if the oracle rejects it, fall back to the measured `startArt = 64, nArts <= 64` and report
    the tighter cap. Either way the hard bounds are **≤128 arts** and **≤0x3FF80 sample bytes**.
 8. **The sample-selection input is the USE-SET, not the structure.** The set a song actually plays is
-   `used_arts = region_arts ∪ drum_arts ∪ direct_arts` (`docs/62 §9.6`), where `direct_arts` come from
-   `A1`/`FE 0A` operands that address an articulation directly. The bank builder and the export report both
-   consume that union; "collection present" is not "collection used" (106's whole collection is played
-   directly; 901 is the same shape). A direct art is re-expressed in the output as a **one-region instrument**
-   (art base envelope, no overrides) — nothing is lost, because the art carries envelope, tuning and
-   addresses.
+   `used_arts = region_arts (FE 14-selected slots) ∪ drum_arts ∪ direct_arts (A1 operands; FE 0A has zero
+   events)` (`docs/62 §9.6.1`). Measured over the corpus: **60 of 83 payloads name at least one direct art;
+   59 payloads have direct-only arts (266 references / 2,187,408 B = 14.4% of all referenced song-bank
+   bytes)**; a region/drum-only walk under-imports **62 of 86 documents**. The `A1` operand is the art id
+   verbatim, and `FE 14` operands `0x00..0x0A` are slot indexes — no threshold to guess. Shared id 5 is
+   reached by 43 songs (all 12 samples), id 0 by 3 documents. The bank builder, the importer and the export
+   report all consume that union; a direct art is re-expressed in the output as a **one-region instrument**
+   (art base envelope, no overrides), which is lossless because the art carries envelope, tuning and
+   addresses. Reference CSV: `scratch/ff8/bank/ff8_use_set.csv`; JSON: `use_set.json`.
 9. **A ready-made reference model exists and the importer should follow it.** `scratch/ff8/bank/` has
    `bank_schema.json` (draft-07, `format: ff8-akao-bank`, `model_version: 1`), a fully populated
    `bank_model_102.json` (descriptor, sequence, 16 slots, kit, 64 arts/22 samples, both shared collections,
@@ -2156,14 +2214,14 @@ decision the plan takes now so an implementation does not have to invent policy:
 
 | # | Condition | Action |
 |---|---|---|
-| A1 | Source has >16 distinct programs | Group instruments into 16-slot sets by track usage (a track's programs stay together); rewrite program operands to 0..15; if one track exceeds 16, keep the first 16 by use-count and report each dropped program with its note count. |
+| A1 | Source has >16 distinct programs | Group instruments into 16-slot sets by track usage (a track's programs stay together); rewrite program operands to 0..15 and **emit them as `FE 14`** (the bank path; `A1` in FF8 means direct art — R-FF8-24); if one track exceeds 16, keep the first 16 by use-count and report each dropped program with its note count. |
 | A2 | Any note would exceed `+24` semitones above its articulation root (the SPU's 4x pitch ceiling) | In the FF8 bank, add a region backed by an octave-up copy of the sample (content exactly 2x decimated, per the NES `nesOctaveCopyOf` math, `docs/60`) and root it 12 semitones higher; repeat at +24 if needed. This is **not** sequence baking: it is FF8 multisample used as designed. If the sample budget cannot afford the copy, report the affected notes and leave them pinned. |
 | A3 | Source is one-sample-per-instrument (FF7/SNES/NES) | Default bank = **one region, key 0..127**, articulation = the assigned sample, region envelope derived from the source articulation (§7.1.3). |
 | A4 | Source is FF8→FF8 | Regions, kit, sample collection preserved verbatim (only the container/sequence is re-encoded). |
 | A5 | Source has a drum kit / percussion programs | Emit FF8's drum table (one 8-byte record per key up to the highest used key plus a 4-byte pad); map keys by GM note where the catalog has one, else by the source's own ordering; pieces with no mapping are reported. |
 | A6 | Source note count is zero in a track | Track is emitted (FF8 allows empty tracks) but counted in the report; no instruments are assigned for it. |
 | A7 | Target is FF7 from FF8 | Allocator-off downgrade (§7.2), region flattening with baked program changes, ADSR from the selected articulation. |
-| A8 | Tempo operand survives a conversion | Convert through **semantic BPM**, not through the raw operand: V1_0 divisor 214.9982, V3_1 divisor 218.453333. A raw operand copy is a 1.6% tempo error and is forbidden by the converter's own tests. |
+| A8 | Tempo operand survives a conversion | Convert through **semantic BPM**, not through the raw operand: V1_0 divisor 214.9982, V3_1 divisor 218.453333, plus the settled tick calibration constant (U-23/P-10) for every tick→seconds conversion. A raw operand copy is a 1.6% tempo error and is forbidden by the converter's tests. |
 | A9 | A source effect has no FF8 equivalent | Report it by name and count; do not substitute a different effect silently. If a *close* equivalent exists (see §7.1.4), use it and mark the mapping as approximate in the report. |
 | A10 | The generated overlay exceeds the size budget | Drop samples in a defined order (least-used articulation first, keeping every articulation used by a note), then re-check; if still over, fail with the numbers rather than truncate. |
 | A11 | Source is FF7 and a track has `0xF4` overlay in force | Emit an **FF8 alias track** that re-executes the primary track's stream with the secondary articulation as its program (the native FF8 form of the same layering, §2.6a), or, when the target layout cannot share streams, duplicate that track's events with the secondary program baked in. The report states which form was used. |
@@ -2178,12 +2236,15 @@ always fits. The allocator is set to the real FF8 rule (§5.3: free-lowest-index
 drop-and-report) for the target document (the user: "leave the dynamic channeling on"). The sheet's *stable*
 track order is preserved, so the arrangement and the piano roll are unchanged.
 
-**7.1.2 Programs and the 16-slot bank.** FF7 programs 0..127 become FF8 slots 0..15 by rule A1. Because the
-sequence's `0xA1` operands are rewritten to the slot, a track that changes instrument still does so at the
-same tick. The per-song bank is exactly the FF8 model: 16 melodic instruments + one kit. The mapping from
-FF7 program to slot is deterministic and is reported (the export report lists
-`program -> slot -> sample(s)`), so a user can see where each FF7 instrument went. The Instruments tab of a
-converted document shows the 16 slots with their source names and the assigned sample.
+**7.1.2 Programs and the 16-slot bank.** FF7 programs 0..127 become FF8 slots 0..15 by rule A1, and the
+sequence's program-change events are re-encoded as **`FE 14`** (the instrument-bank path) — **not** `A1`:
+in FF8 `A1` selects an articulation directly, so copying FF7's `A1` verbatim would bypass the bank and use the
+raw art envelope (`docs/63 §63.4.3`). A track that changes instrument still does so at the same tick. The
+per-song bank is exactly the FF8 model: 16 melodic instruments + one kit. The mapping from FF7 program to slot
+is deterministic and is reported (the export report lists `program -> slot -> sample(s)`), so a user can see
+where each FF7 instrument went. The Instruments tab of a converted document shows the 16 slots with their
+source names and the assigned sample. `A1` is emitted only when the converter deliberately wants a direct-art
+voice (e.g. re-exporting an FF8 song or a one-sample instrument whose raw art envelope is intentional).
 
 **7.1.3 One sample per instrument, and the ADSR.** The user's explicit default: one region covering
 0..127, articulation = FF7's articulation for that program (`articulationForProgram`), region envelope bytes
@@ -2215,21 +2276,24 @@ are verified against the oracle (§5.11 P-2/P-3).
 | volume, expression, their fades (`0xA3`, `0xA8`, `0xA9`) | **inherited opcodes, copied verbatim**; `FE 12`/`FE 19` exist for FF8's own fades | exact encoding; fade stepping law re-checked |
 | pan, pan fade (`0xAA`, `0xAB`) | inherited, copied | exact |
 | ADSR field edits (`0xAD..0xB2`, `0xB7/0xBB/0xBF`, `0xB3`) | inherited, copied; applied on top of the region-composed base | exact where fields map; report any field the target's composition masks out |
-| vibrato (`0xB4/B5/B6`), tremolo (`0xB8/B9/BA`), pan LFO (`0xBC/BD/BE`) | inherited, copied; **LFO rate/depth laws re-derived from the FF8 driver** (docs/32's method), never assumed equal to FF7's | encoding exact; effect size may differ and is gated against the oracle |
+| vibrato (`0xB4/B5/B6`), tremolo (`0xB8/B9/BA`), pan LFO (`0xBC/BD/BE`) | inherited, copied; **the LFO shape tables are byte-identical for shapes 0..12** (`docs/64 §8.4`) so the FF7 laws are reusable for those; re-verify depth/rate scaling against the oracle | encoding exact; effect size gated against the oracle |
+| vibrato/tremolo/pan-LFO **depth fades** (`DD`/`DE`/`DF`) | inherited, copied — FF7 has the same three depth-fade opcodes with the same field layout (`docs/64 §6.4-6.6`) | exact |
+| **per-pitch-class transposition (`FE 1C`)** | FF8-only: a 12-byte signed table applied per note (`key += table[key % 12]`). **No FF7 opcode**: bake the resulting key into the note during conversion and report the table used | lossy in the sense that the articulation changes with it; the sounding notes are exact |
 | pitch slide (`0xA4`), octave (`0xA5/A6/A7`), transpose (`0xC0/C1`) | inherited, copied | exact |
-| tuning (`0xD8/D9`), portamento (`0xDA/DB`), legato (`0xD0/D1`), pitch-mod delay (`0xD2/D3`), side chains (`0xD4..D7`), fixed duration (`0xDC`), LFO depth/rate fades (`0xDD..DF`) | **`0xD0`–`0xE0` is new/changed surface**: map by semantic name where docs/63 confirms the opcode survives (legato `D0/D1` is confirmed present, 79 events), else re-express or report | uncertain per opcode; each row in docs/63's table gets a conversion verdict |
+| tuning (`0xD8/D9`), portamento (`0xDA/DB`), pitch-mod (`0xD2/D3`), side chains (`0xD4..D7`), fixed duration (`0xDC`) | **retained in FF8 with the same opcode numbers** (`docs/63 §63.4.2`, `docs/64 §6`): tuning is a real handler (`track+0xE6`), `DA/DB` are portamento on/off, `D2/D3` are the delayed/toggle pitch-mod variants, `D4..D7` the side-chain flags, `DC` fixed-duration — copy them, with `DC` dropped for FF8 target (no consumer path in V3.1) | exact for tuning/portamento/side chains; `DC` reported |
+| legato (`0xD0/D1`) | **no-op in FF8** — see the legato row below | lossy |
 | pitch modulation on/off (`0xC6/C7`) | inherited, copied (PMON) | exact encoding; zero FF8 events, still supported |
 | noise on/off/clock (`0xC4/C5/AC`) | inherited, copied | exact encoding; zero FF8 events |
-| reverb on/off (`0xC2/C3`) | inherited, copied (1,335/6 events in FF8) | exact |
+| reverb on/off (`0xC2/C3`) | inherited, copied (1,278 on / 6 off events in FF8) | exact |
 | reverb depth (`0xEA`), depth fade (`0xEB`) | FF8 uses **`FE 02`/`FE 03`** for depth: map through the semantic depth value | near-exact; depth unit re-derived |
 | overlay voice (`0xF4/F5/F6/F7`) | **no FF8 opcode: emit an alias track (A11)**, secondary program on the alias, primary stream shared | semantic match (FF8's own layering mechanism) |
-| alternate voice (`0xF8/F9`) | `[U-3]`; if no equivalent, emit an alias/doubled track or report the release-tail loss | possibly lossy |
-| reserved voices (`0xFA/FB/FC`) | FF8's `FE 1D/1E` reserved-voice family | near-exact if semantics match; report |
-| slur (`0xCC/CD`) | inherited, copied (271 events in FF8) | exact |
-| legato (`0xD0/D1`) | **no FF8 equivalent**: FF8's D0/D1 handlers are `jr $ra` no-ops and the `delta-2` cut is real. Emit the note so it *sounds* its full written span without losing the re-attack: a plain note plus a short tie extension (the tie suppresses the cut, `docs/64`'s note path), quantised to the delta table and reported; the alternative is a `0xCC`/`0xCD` slur pair, which also suppresses the cut but loses the re-attack | near-exact via the tie extension; slur-pair fallback is audibly different |
+| alternate voice (`0xF8/F9`) | **no FF8 opcode**: emit an alias/doubled track or report the release-tail loss (the second sequence player is not reachable from a BGM sequence) | possibly lossy |
+| reserved voices (`0xFA/FB/FC`) | `FE 10`/`FE 11` allocate/free, `FE 1D`/`FE 1E` use/no-use | near-exact if semantics match; 0 retail events |
+| slur (`0xCC/CD`) | FF8's `CC` is a **per-note latch**, so an FF7 slur *span* becomes **`CC` before each joined note**, and the span closes when the scanner hits a rest (`CD` is a no-op) | exact in effect if the note run contains a rest at the span end; otherwise a final `CC` may bleed into the next phrase — quantise by inserting the rest/closing event and report |
+| legato (`0xD0/D1`) | **no FF8 equivalent**: `D0`/`D1` are `jr $ra` no-ops and the `delta-2` cut is real. Emit the note so it *sounds* its full written span without losing the re-attack: a plain note plus a short tie extension (the tie suppresses the cut, `docs/64`'s note path), quantised to the delta table and reported; the alternative is `CC` before the note, which also suppresses the cut but loses the re-attack | near-exact via the tie extension; slur fallback is audibly different |
 | tie (`0x83..0x8E`) | inherited family; FF8 has plain and explicit-length ties | exact in effect |
 | loop (`0xC8/C9`, `0xF0/F1`), jump (`0xEE/EF`), end (`0xA0`) | inherited; `FE 08/09` branch/break and `FE 06/07` jumps also exist | exact for the inherited forms; the FE forms are output-only |
-| tempo (`0xE8`), tempo fade (`0xE9`) | **FF8 uses `FE 00`/`FE 01`**; convert through semantic BPM (A8) | exact in effect, re-encoded |
+| tempo (`0xE8`), tempo fade (`0xE9`) | **FF8 uses `FE 00`/`FE 01`**; convert through semantic BPM (A8) and write with the settled tick calibration constant | exact in effect, re-encoded; the writer shares `tempoDivisorForVersion` and the tick-rate constant |
 | meter (`0xFD/FE`) | **FF8 uses `FE 15`/`FE 16`** | exact in effect, re-encoded |
 | drum on/off (`FE 04/FE 05`) | FF8 moved drum on/off **out of `EC`/`ED`** (which fall into FF8's generic-end range) into `FE 04`/`FE 05`; 185 DrumOn in 61 songs; kit remapped (A5) | control exact; kit inventory may change; reported |
 | F3/unknown (`0xF3`) | if the target has no equivalent, drop with a count | lossy/neutral |
@@ -2353,17 +2417,30 @@ program. Pieces with no GM note mapping are reported. The alternative — buildi
 is offered only for songs that already use `0xEC`-style kit selection, because FF7's kit is a track state and
 FF8's is a program-level instrument; the default is drum programs.
 
-**7.2.6 Effects and voice semantics.** FF8-only features with no FF7 equivalent are reported and dropped:
-the `0xD0`–`0xE0`/`FE`-only commands whose V1_0 counterpart does not exist (each named by opcode and count),
-per-note expression fade (`FE 19`) which FF7 can only approximate as a per-track expression fade, key-split
-program change (`FE 14`) which becomes a plain program change per note, reserved voices (`FE 1D/1E`), and any
-`[U-2]` opaque opcode. **The `0xA0`–`0xCF` range needs no translation at all** (the census shows it is FF7's
-table unchanged), so this loss list is short and enumerable — the mirror of §7.1.4's short translation
-surface.
+**7.2.6 Effects and voice semantics.** FF8-only features with no direct FF7 equivalent are handled one by one
+(`docs/63 §63.9`, `docs/64 §6`):
+
+* **`FE 14` instrument selection** becomes a plain program change per note (the FF7 bank is flat, so this is
+  the flattening in §7.2.2, not a loss).
+* **`A1` direct arts** become program changes to the flattened articulation for that art (no loss).
+* **`FE 1C` per-pitch-class transposition** has no FF7 opcode: bake the resulting key into the notes and report
+  the table used.
+* **`FE 19` per-note expression fade** becomes a per-track expression fade (approximation; counted).
+* **`DD/DE/DF` LFO depth fades are shared with FF7** and copied directly — not a loss.
+* **Reserved voices (`FE 10/11/1D/1E`), `D2/D3` and the unused `FE` sub-ops** are dropped and counted; all have
+  zero retail events.
+* **Alias tracks** are materialised per A13 (separate track > `0xF4` overlay > merged notes), and the chosen
+  form is recorded per group.
+* **Tempo** is re-encoded through BPM using the settled tick calibration.
+
+**The `0xA0`–`0xCF` range needs no translation at all** (the census shows it is FF7's table unchanged), and
+`0xD0`–`0xDF` survives almost intact, so this loss list is short and enumerable — the mirror of §7.1.4's short
+translation surface.
 
 FF7 lacks a per-note allocator, so FF8 songs whose musical intent depends on it (a release tail ringing under
 the next note) will lose that tail: the report counts notes whose release overlaps the next note-on on the
-same track — the measured size of the downgrade.
+same track — the measured size of the downgrade. The measured steal counts (12 in 203, 67 in 407, 1 in 409)
+are the direct evidence of how often that matters.
 
 **7.2.7 Loop and timing.** Loop ranges carried; tempo through BPM; a song whose FF8 loop nests deeper than
 four levels (FF7's driver limit is 4, `akao_seq.h:120`) is flattened/reported.
@@ -2378,12 +2455,12 @@ four levels (FF7's driver limit is 4, `akao_seq.h:120`) is flattened/reported.
 * **No high-note baking** — that is the whole point of the FF8 target. The NES voices are rooted at keys
   48/60 and reach key 106; FF8's bank can carry the octave-copy samples as **regions** (A2) instead of
   program changes, so the note keys stay untouched and the piano roll shows what the source wrote.
-* **No `D0`/`D1` legato for FF8.** FF8's legato handlers are `jr $ra` no-ops (U-18), so the 2A03 importer
-  must not emit `D0`/`D1` for this target. The NES "full written span with a re-attack" can be encoded as a
-  plain note plus a short tie extension (the tie suppresses the cut and keeps the re-attack, at delta-table
-  quantisation); if that cannot be expressed for a note, the fallback is a `0xCC`/`0xCD` slur pair and the
-  report states that the re-attack is lost. This replaces the FF7-target `LegatoOn` behaviour
-  (`driver.h:200-242` documents the flag's purpose).
+* **No `D0`/`D1` legato for FF8.** FF8's legato handlers are `jr $ra` no-ops and `CD` is a no-op too, so the
+  2A03 importer must not emit `D0`/`D1` for this target. The NES "full written span with a re-attack" can be
+  encoded as a plain note plus a short tie extension (the tie suppresses the cut and keeps the re-attack, at
+  delta-table quantisation); if that cannot be expressed for a note, the fallback is a `CC` before the note
+  (FF8's slur is a per-note latch) and the report states that the re-attack is lost. This replaces the
+  FF7-target `LegatoOn` behaviour (`driver.h:200-242` documents the flag's purpose).
 * **One sample per instrument by default** (A3): the synthesized pulse/triangle/noise/kick each become one
   region, key 0..127, with the source envelope mapped into the region/articulation fields. The NES volume
   macros (software envelopes) become `0xA9` expression fades / ADSR per the established rules
@@ -2446,20 +2523,25 @@ FF8 target's 32-track ceiling is above every source's (5, 8, 24).
 **FF8 → FF7 (downgrade) — losses, each counted and reported:**
 
 1. **Dynamic allocation** (the defining feature): releases are cut where the next note re-keys the track;
-   the report counts the overlaps. For >24-track songs, tracks 24..31 are merged onto voices 0..7 by default
-   and colliding notes are lost (or the user chooses "drop tracks").
+   the report counts the overlaps and the measured steals (12 in 203, 67 in 407, 1 in 409 over 30-60 s, per
+   `docs/63 §63.6.3`). For >24-track songs, tracks 24..31 are merged onto voices 0..7 by default and
+   colliding notes are lost (or the user chooses "drop tracks").
 2. **Multisample regions**: flattened; each note whose key crosses a region boundary gains a program change.
    The 128-articulation bank space can be exhausted by many-region instruments; overflow is reported.
 3. **Per-song banks**: compacted into one 128-art FF7 bank; samples shared across instruments are
    deduplicated; if the FF7 host's bank area cannot hold the result, samples/articulations are dropped in the
    defined order and reported.
-4. **Effects with no FF7 opcode**: reserved voices, any V3_1-only opcode docs/63 finds, and (if FF8 lacks
-   them) FF7's own overlay/alternate semantics are not representable; each is listed.
-5. **Drum kit inventory**: FF8's 128 pieces become FF7 drum programs/notes; pieces without a GM note mapping
+4. **Effects with no FF7 opcode**: `FE 1C` (baked into keys, no loss in sound), `FE 19` (approximated as a
+   per-track expression fade), `D2/D3` and reserved voices/unused `FE` sub-ops (all zero retail events),
+   and the second-player/SE path; each is listed with a count.
+5. **Alias tracks**: materialised per A13; the chosen form (separate track / `0xF4` overlay / merged notes) is
+   recorded per group, and form 3's collisions are counted. 26 alias tracks across 11 songs.
+6. **Drum kit inventory**: FF8's kit keys become FF7 drum programs/notes; pieces without a GM note mapping
    are dropped.
-6. **Loop depth / control flow** beyond FF7's four-deep loop stack.
-7. **Tempo quantisation**: BPM converted to V1_0's 16-bit period; the residual is reported (the editor
-   already reports achieved BPM, `song_edit.h:163-172`).
+7. **Loop depth / control flow** beyond FF7's four-deep loop stack (FF8 has no distinct pattern/loop-depth
+   feature in the retail data, so this is theoretical).
+8. **Tempo quantisation**: BPM converted to V1_0's 16-bit period; the residual is reported (the editor
+   already reports achieved BPM, `song_edit.h:163-172`), and the tick-calibration constant (U-23) is shared.
 
 **FF7 → FF8 (upgrade) — losses, each counted and reported:**
 
@@ -2469,9 +2551,13 @@ FF8 target's 32-track ceiling is above every source's (5, 8, 24).
    records** (§6.3), with the writer using `startArt = 0` for the full ID space; an FF7 bank section is
    483 KiB for 93 arts, so a song using most of FF7's bank loses the least-used articulations (A10). FF8's
    shared strings are not available to a converted song; it carries all its own samples.
-3. **Effects with no FF8 equivalent** (to be enumerated by docs/63): reported, not substituted.
+3. **Effects with no FF8 equivalent**: `F3` and any V1_0 opcode with no V3.1 handler (none in the inherited
+   `0xA0`–`0xCF` range; `DC` fixed-duration has a handler but no V3.1 consumer path). Reported, not
+   substituted. `FE`-space features have no FF7 source, so they are not a conversion loss.
 4. **High notes beyond the bank's reach** only if the octave-copy regions cannot fit the budget (A2).
-5. **Loop depth** beyond the FF8 driver's own limit (docs/63).
+5. **Absolute tick calibration** (U-23): if the settled constant is 250 rather than 240, the exported tempo
+   operand is computed with the settled one, so the exported song plays at the intended speed; no loss, but
+   it is the one place a wrong constant would silently scale every song.
 
 **SNES/NES → FF8 — additional losses:**
 
@@ -2498,9 +2584,9 @@ one starts**; UI text/catalog work may overlap a phase boundary, code may not.
 
 | Phase | Scope | Depends on | Exit gate(s) |
 |---|---|---|---|
-| **0. Research close-out** | docs/61 (driver reference), docs/62 (bank/census) and docs/66 (citations) are **landed and integrated**; remaining: docs/63 (final opcode/effect doc) and docs/64 (driver code map) merged; the V3_1 opcode table frozen (mostly done, `docs/61 §61.6`); the allocator rule recorded (**done**, `docs/61 §61.5.1`); the 13 MB decomposition measured (**done**, 12.86 MiB, docs/62 §8.4); **the cheap table-identity tests run** (FF7 vs FF8 in-memory tables: LFO waves, volume/pan tables, pitch table `0x800517F4`, note-duration table — a byte compare decides reuse for whole feature areas, `docs/66 §10.4`); the alias-track detection rule stated | this plan merged | every corpus claim has a doc + a measurement command; **no open byte-level question blocks Phase 1**; table-comparison results recorded (identical or not, per table) |
+| **0. Research close-out** | **ALL research docs are landed and integrated:** docs/61 (driver reference incl. the sequence language and allocator), docs/62 (bank format, census, use-set), docs/63 (final opcode/effect census), docs/64 (driver code map incl. allocator, effects, timing, tables), docs/66 (citations). The opcode table, allocator rule, use-set rule and bank layouts are frozen; the only measurement still open is the tick calibration (U-23, gate P-10) — it does not block Phase 1 | this plan merged | every corpus claim has a doc + a measurement command; **no open byte-level question blocks Phase 1**; `P-10` is scheduled in Phase 2, not Phase 0 |
 | **1. Input: V3_1 codec + import** | `identify`, `decodeV3_1`, bank/set/kit/collection parsing, `importFf8Song`, psfinfo modes, tests, UI opens an FF8 song read-only (piano roll/notation/sequencer, no playback) | Phase 0 | I-1, I-2, I-3, I-4, I-11 green; a human can open all 86 songs and read the piano roll; **zero unknown reachable opcodes** |
-| **2. Input: bank model + playback** | `SampleRegion`/`instrumentSets`/kit in `AkaoBank`; region lookup; the seed+gate ADSR composition; pitch; the per-note allocator (measured rule, free/steal/drop); per-voice state; `voicesOfTrack`; UI voice columns + 16-slot/region display + ARAM split | Phase 1 | I-5..I-10 + P-1..P-9 green on the sampled songs; FF7 suite unchanged; **FF8 flips to `Current`** and is playable in the app |
+| **2. Input: bank model + playback** | `SampleRegion`/`instrumentSets`/kit in `AkaoBank`; region lookup; the seed+gate ADSR composition; pitch; the per-note allocator (measured rule, free/steal/drop); per-voice state; `voicesOfTrack`; UI voice columns + 16-slot/region display + ARAM split; **tick calibration gate P-10** | Phase 1 | I-5..I-10, I-14 + P-1..P-11 green on the sampled songs (P-10 settles the tick constant); FF7 suite unchanged; **FF8 flips to `Current`** and is playable in the app |
 | **3. Output: native FF8 round-trip export** | V3_1 encoder + image-less layout; overlay assembly; MiniPSF packaging + tags; psflib locate/validate setting; `exportSong` target branch; export dialog target choice | Phase 2 | I-5, I-6, I-12 green; an unedited FF8 song exported re-opens byte-identically; a PSF-SPU-Player A/B detects the export as AKAO late and plays it |
 | **4. Conversion: FF7 → FF8** | semantic V1_0→V3_1 conversion; 16-slot remap; one-region bank + ADSR base/tweak; octave-copy regions (A2); effects table §7.1.4; sample selection/budget; report | Phase 3 | C-1..C-6 (below); an FF7 song exported to FF8 plays in PSF-SPU-Player; the report states every loss |
 | **5. Conversion: FF8 → FF7 downgrade** | priority off/merge; region flattening + baked program changes; bank compaction + splice; kit → drum programs; effects losses; report | Phases 2, 3 | C-7..C-12; an FF8 song exported to FF7 plays in the FF7 player and its allocation is stable (track→voice identity asserted) |
@@ -2581,6 +2667,11 @@ trace, plus a short WAV A/B for three songs.
 * C-6: visual/audio sanity: three songs rendered with the FF8 target and compared to the FF7 render —
   same arrangement, same envelope character on at least the string/piano instruments, and the ADSR
   residual report is within the stated bound.
+* C-17: **program-path gate**: every converted FF7 program change is emitted as `FE 14` (bank), and `A1`
+  appears only for deliberately direct-art voices (R-FF8-24); the emission is asserted per event by decoding
+  the exported sequence and checking the opcode/operand path.
+* C-18: **tempo gate**: an exported FF7→FF8 song's *decoded* tempo map, run through the settled tick
+  calibration (P-10), reproduces the source song's transport length within the 0.18% census tolerance.
 
 **Phase 5 (FF8→FF7):**
 * C-7: convert all 86 FF8 songs; every export opens in the FF7 reader, decodes, and plays in our player.
@@ -2592,8 +2683,10 @@ trace, plus a short WAV A/B for three songs.
   re-opens byte-identically through `exportSong`'s existing round trip.
 * C-11: ADSR: the exported articulation's composed envelope equals the FF8 region-composed envelope for the
   selected region (field-by-field).
-* C-12: loss report: every FF8-only effect, every lost collision, every kit piece without a mapping is
-  listed with a count.
+* C-12: loss report: every FF8-only effect, every lost collision, every kit piece without a mapping, every
+  `FE 1C` table baked and every direct-only byte converted is listed with a count.
+* C-19: **direct-art gate**: for 106 and 901, the exported FF7 bank contains the arts that were reachable only
+  through `A1` (14.4% of referenced bytes corpus-wide), and the converted program changes cover them.
 
 **Phase 6 (other sources/targets):**
 * C-13: NES→FF8: no baked high notes (assert `highNotesLeftToMultisample == 0` and that the converter
@@ -2645,35 +2738,44 @@ Each risk has a **detection**: the gate or measurement that tells us it is real,
 | R-FF8-17 | **The V3_1 opcode table is taken from VGMTrans's 3.2 map**, which is wrong for FF8 | medium | high | docs/62/61's driver-derived tables (already in hand) + docs/63's census (zero unknown); the remaining unknowns (`D2/D3`, `FE 1C`, unused `FE` sub-ops) stay opaque | derive from the driver's own dispatch/length tables (`docs/61 §61.6`), never from VGMTrans alone; the encoder refuses unknown bytes |
 | R-FF8-18 | **The FF7/FF8 in-memory tables are assumed identical and are not**, so LFO depth/rate or volume arithmetic is silently wrong | medium | medium | Phase 0 table compare + P-2/P-3 oracle agreement | treat each table as its own measurement; reuse only what the byte compare proves |
 | R-FF8-19 | **A registry comment is wrong about why FF8 lacks legato** — RESOLVED (docs/64's note handler): the `delta-2` cut is real in FF8; `D0`/`D1` and `CD` are `jr $ra` no-ops, so `legatoMode=false` is right but the stated reason is not | resolved | low | docs/64 note path `0x8001BAA8`/`0x8001BCB8`, `0x8001D4F8`/`0x8001D500` | fix the driver.h comment and `legatoClaimsAreHonest`'s wording; make the 2A03 importer skip D0/D1 for an FF8 target (§7.3.1) |
-| R-FF8-20 | **The importer under-imports direct-articulation songs** (106/901-style): walking only instrument regions misses a whole collection, and 102/104a lose the odd voice | medium (a few songs' completeness) | I-14 use-set census; A/B on 106; sample-identity comparison | use the `region_arts ∪ drum_arts ∪ direct_arts` rule (`docs/62 §9.6`), materialize direct arts as one-region instruments, and report the direct-art count per song |
-| R-FF8-21 | **Envelope composition is implemented as a per-note formula instead of the driver's seed+gate state machine**, so the second note of a track drifts | medium | medium | P-3 against the trace's adsr1/adsr2 (the Q3 sustain-rate `0x3F` case is the canary) | implement §5.5 exactly; keep the composed register captured per note and the seed state per track |
+| R-FF8-20 | **The importer under-imports direct-articulation songs**: a region-only walk misses **14.4% of referenced song-bank bytes and under-imports 62 of 86 documents** | high | high | I-14 use-set census against `ff8_use_set.csv`; A/B on 106/901/104a | use the `region_arts ∪ drum_arts ∪ direct_arts` rule (`docs/62 §9.6.1`), materialize direct arts as one-region instruments, report the direct-art byte count per song |
+| R-FF8-21 | **Envelope composition is implemented as a per-note formula instead of the driver's seed+gate state machine**, so the second note of a track drifts | medium | medium | P-3 against the trace's adsr1/adsr2 (102's `B1 63` → sustain `0x3F` is the reference) | implement §5.5 exactly; keep the composed register captured per note and the seed state per track |
+| R-FF8-22 | **The tick calibration is wrong (240 vs 250 Hz)**, silently scaling every song by 4.2% and every fade/length/loop with it | medium | high (whole-transport fidelity) | P-10: 908/905 known-tick notes + a loop period against the oracle; P-4 at both constants | model it as one `PlayerOptions` constant, use it everywhere (transport, fades, length, export tempo writer), and settle it before Phase 2 exits |
+| R-FF8-23 | **`FE 1C` per-pitch-class transposition is dropped on the FF7 path**, so an FF8→FF7 converted song plays in the wrong key in some registers | medium | medium (3 events, 2 songs) | conversion census + C-7 playback vs the FF8 source | bake `key += table[key % 12]` into the converted note keys at conversion time; report the table id |
+| R-FF8-24 | **A conversion copies an FF7 `A1` as an FF8 `A1`**, which in FF8 means "direct art", not "instrument slot" — the converted song then plays raw art envelopes and ignores its bank | medium | high | conversion round-trip: FE 14 expected for bank programs; `A1` only for direct arts | the §7.1.2 rule; a test that asserts each converted program change's opcode path |
 
-### 9.2 Open questions (each with its resolver)
+### 9.2 Open questions — the closing ledger
+
+**Closed** (kept so the resolutions are auditable):
+
+| # | Resolution |
+|---|---|
+| U-1 | Allocator decoded (`docs/64 §5`): voice table `0x80073CB0`, free-lowest-index `0x80015FE0`, steal-lowest-ENVX `0x80015F4C` (active voices `0x7FFF` are **not** stealable; first minimum wins), drop-on-failure, persistent track affinity in `track+0xF4`. Priority = live envelope level; no calibration constants. |
+| U-2 | V3_1 opcode catalogue closed for everything the retail set uses (`docs/63 §63.4`); only `D2`/`D3` semantics and the never-used `FE` sub-ops remain unverified, and they never occur. |
+| U-3 | There is **no overlay/alternate opcode** in FF8's V3.1 BGM player (`docs/64 §6.11`); layering is alias tracks + a second (SE) sequence player; reserved voices are `FE 10/11/1D/1E` with 0 retail events. |
+| U-6/U-7/U-12 | Loop authority, descriptor trailing-zero law, `0x8001B400` remap dormancy — all resolved by docs/62 §2.2/§6.4/§8.3 (see earlier revisions of this table). |
+| U-13 | Alias census closed (`docs/63 §63.7.4`): **26 alias tracks in 11 songs**; forward intro-skip jumps in 4 variants (`207b 24, 212b 22, 318b 18, 401 2`); detection rule = tiny setup-only track + backward `FE 06` landing on an earlier track's event boundary. |
+| U-14 | `0xD0`–`0xDF` handler semantics documented (`docs/64 §6`): `D0/D1/CD` no-ops, `D2/D3` delayed/toggle pitch-mod, `D4..D7` side-chain flags, `D8/D9` tuning, `DA/DB` portamento, `DC` fixed-duration, `DD/DE/DF` LFO depth fades. |
+| U-15 | Table comparisons closed (`docs/64 §8`): note-duration table **identical** to FF7; LFO shapes **0..12 identical** to `lfo_forms.h` (13..15 FF8-only); pitch table is 12-TET; `FE 1C` transposition tables are FF8-only. |
+| U-18 | Note cut real (`0x800517D8`, tie test `0x8001BCB8`, flags `track+0x9A & 5`); `D0/D1/CD` no-ops; `legatoMode=false` right for the right reason (no command). |
+| U-19/U-22 | Direct-art path closed (`docs/62 §9.6.1`): `A1` operand is the **art id verbatim** in this corpus; `FE 14` operands `0x00..0x0A` are slot indexes — no threshold to find. 60/83 payloads name ≥1 direct art; **59 payloads have direct-only arts (266 references); 2,187,408 B = 14.4% of referenced song-bank bytes are reachable ONLY through direct arts**; 62/86 documents would be under-imported by a region-only walk. |
+| U-21 | Slur closure closed (`docs/64 §6.2`): `CC` is a per-note latch, cleared by the scanner at the next **rest**; `CD` never reads. A span is `CC` per joined note. |
+| U-23 (added) | Tick calibration open — see below. |
+| U-24 (added) | Payload dedupe: 86 files = 84 distinct images = **83 distinct song payloads** (the four Celebration files share one payload). Import/extract de-duplicates by payload, not file count. |
+
+**Still open** (none blocks Phase 1; all have a named resolver):
 
 | # | Question | Resolver | Blocks |
 |---|---|---|---|
-| ~~U-1~~ | **RESOLVED** (docs/61 §61.5.1, docs/64): voice table `0x80073CB0` (24 x 8, `+0x04` signed priority = live ENVX after release), free-lowest-index allocation `0x80015FE0`, steal-minimum-priority `0x80015F4C`, track affinity in `track+0xF4` (only allocator/init/stop/steal write it), failed allocation drops the note. The priority is the rendered envelope level, so **no calibration constants exist**. Remaining: the second player's 12-voice indexing (U-20) | docs/61 §61.5.1 (done) | §5.3 |
-| U-2 | The remaining V3_1 opcode semantics (`D2/D3`, `DD/DE/DF` fade confirmation, `FE 0B..0F/13/17/18/1A/1B`, `FE 1C`) | docs/63/64 | §4.3's opaque rows |
-| U-3 | Whether FF8's `D4..D7`/`E0` track flags are the alternate-voice mechanism, and the `FE 10/11/1D/1E` reserved-voice semantics | docs/63/64 | §7.1.4 completeness |
-| U-4 | The **region volume** composition rule (multiply vs replace) and how it interacts with `0xA3`/`0xA8`; the trace's sustain-rate field (`0x3F` vs formula's `0x5F`/`0x59`) — docs/62 Q3 | docs/62 §9.3 + docs/64 | P-3 exactness |
-| U-5 | Whether the driver loads samples mid-song (vs at boot only) | docs/64 + trace inspection | §5.8, if a "sample upload" cue is needed |
-| ~~U-6~~ | **RESOLVED** (docs/62 §6.4): the art record's `loopOffset` is authoritative for where the loop starts; blocks are `0x02` except the last (`0x03` looped, `0x01` one-shot); loop-start bit never set | docs/62 (done) | §6.3.3 |
-| ~~U-7~~ | **RESOLVED** (docs/62 §2.2): `desc[4] = 0x40 + 0x10*nArts + sample_size - trailingZeroBlocks`, trailing zeros 0/0x10/0x20/0x30 — the discrepancy is explained 86/86 | docs/62 (done) | I-2 |
-| U-8 | Whether a larger overlay than 0x70800 plays under PSF-SPU-Player / the driver | Phase 3 experiment | C-4 budget relaxation |
-| U-9 | FF8's reverb preset table vs FF7's (all 86 songs declare type 4; is it the same meaning?) | docs/63/64 | reverb fidelity |
-| U-10 | The V3_1 equivalent of the length-changing edit primitives | a small design after Phase 3 | editing completeness |
-| U-11 | Whether FF9 is worth doing in the same change (V3_2 shares most of the code) | Phase 7 estimate | scope |
-| ~~U-12~~ | **RESOLVED** (docs/62 §8.3): the `0x8001B400` remap fires only on driver-flag bit `0x400`, which no FF8 sequence carries; applying it would move song arts into an uncovered range — **do not apply it** | docs/62 (done) | art-id resolution |
-| U-13 | The exact alias-detection rule and the full alias-group census (the 11 songs are known; the group boundaries and which jumps are aliases vs loops need the census) | docs/63 | I-13 |
-| U-14 | Semantics of the `0xD0`–`0xE0` opcodes that FF7 also has but FF8 may repurpose (tuning, portamento, fixed duration, LFO fades, side chains) | docs/63/64 | §7.1.4 verdicts |
-| U-15 | Whether FF8's LFO wave tables, volume/pan tables and note-duration table are byte-identical to FF7's | Phase 0 table compare (`docs/66 §10.4`) | whether the player's measured laws can be reused |
-| U-16 | Whether `FE 19` per-note expression fade applies to the note or the track, and its unit | docs/63/64 | lane model |
-| U-17 | Whether the 0x70800 overlay size / `0x3FF80` collection budget can be relaxed for generated exports | Phase 3 experiment (U-8) | C-4 conversion quality |
-| ~~U-18~~ | **RESOLVED** (docs/64 note handler, 2026-10-17): FF8's plain notes take the FF7 `delta-2` cut (table at `0x800517D8`, tie test at `0x8001BCB8`, flag word `track+0x9A & 5`), so `driver.h`'s reason for `legatoMode=false` is wrong; `D0`/`D1` and `CD` are `jr $ra` no-ops so the conclusion stands. Actions: fix the registry comment, skip D0/D1 in the 2A03→FF8 path, and relabel the census's 79 "legato" events as inert opcode occurrences | docs/64 (done) | §2.7, §7.1.4, §7.3.1 |
-| ~~U-19~~ | **RESOLVED** (docs/62 §9.6): the direct-articulation path is the `A1`/`FE 0A` operand addressing an art id directly (bypassing the 16-slot set, raw art envelope); the importer must use `used_arts = region_arts ∪ drum_arts ∪ direct_arts` and materialize a direct art as a one-region instrument. Residual: the operand-range threshold between a slot index and a direct art id | docs/62 (done); threshold in docs/63 | I-14, §6.2 |
-| U-22 | The operand-range threshold that separates a 16-slot instrument index from a direct articulation id, and the mid-range mapping | docs/63 | §4.3/§7 import |
-| U-20 | The second player's 12-voice indexing (`0x80072F70`, pointer `0x80073C34`, init writes `+0xF4 = 12..23`) | docs/64 + one trace probe | §5.3 edge cases |
-| U-21 | Whether an FF8 slur span is per note (flag cleared by the scanner/note path, since `CD` is a no-op) — the conversion must know how to close a slur it emits | docs/64 + oracle | §7.1.4/§7.3.1 slur encoding |
+| **U-23** | **Absolute tick calibration (240 vs 250 Hz)** — the only remaining measurement conflict. `BPM = tempo/218.453333`, `tickRate = tempo*240/65536` is the file's intent (round-BPM encodings, 62-song tag check at 0.18%), but the oracle renders clean songs ~4.2% faster (908: 192-tick note = 2.71 s = 70.85 ticks/s vs 68.0; 102/208 −3.9%, 203 −0.9%, 110 +1.0%), which is the 250/240 ratio; the oracle's own vsync could also be the cause | **Gate P-10**: trace 908/905 and one loop period, compare both models; pin `PlayerOptions::ff8TickRateScale` and apply it to fades/length/transport/export | every tick→seconds conversion (P-4, transport, fades) |
+| **U-20** | Second player's 12-voice indexing (`0x80072F70`, pointer `0x80073C34`, init `+0xF4 = 12..23`) | docs/64 follow-up + one trace probe | §5.3 edge cases (not BGM music) |
+| **U-4** | Region-volume composition with `0xA3`/`0xA8` in the final SPU volume (`track+0x10A`) | docs/64 follow-up | P-3 exactness; default = multiply, tested |
+| **U-27** | `FE 19` per-note expression fade unit (`track+0x58`/`+0x88`); and whether the second `FE` writes are needed | docs/64 follow-up | lane model |
+| **U-25** | Steal-path SPU register list (which registers the caller re-programs after `0x80016280`) | docs/64 §11.9 | P-1 steal-event detail (not the rule) |
+| **U-2 (residual)** | `D2`/`D3` operand semantics (unused in retail) | docs/64 follow-up | none — preserve raw |
+| **U-8/U-17** | Overlay-size / collection-budget relaxation for generated exports | Phase 3 oracle experiment | C-4 quality only |
+| **U-9** | FF8 reverb preset DSP equality with FF7's seven presets (`docs/64 §6.9` says the table is the same seven; the DSP is unverified) | oracle/reverb A/B | reverb timbre exactness |
+| **U-10/U-11** | V3_1 length-changing edit primitives; FF9 scope | post-Phase-3 design / Phase 7 | editing completeness, scope |
 
 ### 9.3 Recommended order of work (and why)
 
@@ -2706,22 +2808,23 @@ Every item is a user requirement, its test, and the phase that makes it true.
 | # | User's requirement (quote) | Acceptance test | Phase |
 |---|---|---|---|
 | A-1 | "become experts on FF8's AKAO (PS1) sound driver" | docs/62/63/64/66 merged; every byte-level claim sourced; this plan's citations resolve | 0 |
-| A-2 | Open and read FF8 songs (the set is the user's `FF8PSF/`) | 86 `.psf` + 82 `.minipsf` open; piano roll matches the oracle's note count/keys; the import census reports each song's `used_arts = region ∪ drum ∪ direct` (I-14) | 1 |
+| A-2 | Open and read FF8 songs (the set is the user's `FF8PSF/`) | 86 `.psf` + 82 `.minipsf` open; piano roll matches the oracle's note count/keys; the import census reports each song's `used_arts = region ∪ drum ∪ direct` (I-14) with corpus totals 60/83 payloads naming direct arts, 266 direct-only references, 2,187,408 direct-only bytes | 1 |
 | A-3 | "There's not as many synthetic effects used in [FF8] ... assume it's supposed because the sound effects might use them" | the effect census is complete per opcode; the plan's §7.1.4 covers every FF8 effect with a generator and a test; "all effects need to be supported" is checked by C-5 | 0 (census), 4 (generators) |
-| A-4 | "The driver likely loads all samples dynamically because the sequences and instruments in total are about 13 megs" | per-song resident bytes measured and reported; the 13 MB decomposed into sequence (measured 368,864 B) + per-song + shared sample bytes with the numbers in docs/62; the ARAM meter shows resident vs 512 KiB | 0, 2 |
-| A-5 | "The output driver uses dynamic channel priority allocation ... any output channel can be used between 1 and 24" | P-1/P-2: per-note voice assignment matches the oracle on sampled songs, steals included; `voicesOfTrack` shows a note's voice changing; a >24-track song plays; the allocation view shows the real lifecycle | 2 |
-| A-6 | "I can hear slurs being used in one song ... that song also uses pitch slides" | the census names the song(s), the slur/slide opcodes and counts; the decoder maps them; the player reproduces them; P-4 timing/legato | 0, 2 |
-| A-7 | "If we import an FF8 song into FF7, we must not use channel priority, it must be 'downgraded'." | C-8: every FF7-target export has voice == track for 0..23; the priority flag is off; overlaps/merges counted | 5 |
-| A-8 | "...we can still adopt the ADSR used from all the samples" | C-11: the FF7 articulation envelope equals the FF8 region-composed envelope per field | 5 |
-| A-9 | "sample library banks ... support far more samples ... FF8 dedicates banks to songs; strings are the only global samples" | per-song + shared collection census **and the use-set union**; a converted song carries its own bank; SF2/MIDI exports name the samples; the strings/shared finding confirmed or refuted with numbers (id 5 = global 12-zone patch in 52 songs; id 0 unused) | 0, 2 |
+| A-4 | "The driver likely loads all samples dynamically because the sequences and instruments in total are about 13 megs" | per-song resident bytes measured and reported; the 13 MB decomposed into **unique sample data 12.86 MiB** + per-song + shared sample bytes with the numbers in docs/62; the ARAM meter shows resident vs 512 KiB (peak 0x6AF80 = 83.5%) | 0, 2 |
+| A-5 | "The output driver uses dynamic channel priority allocation ... any output channel can be used between 1 and 24" | P-1/P-2: per-note voice assignment matches the oracle on sampled songs, **steals and tie-breaks included**; `voicesOfTrack` shows a note's voice changing; a >24-track song plays; the allocation view shows the real lifecycle | 2 |
+| A-6 | "I can hear slurs being used in one song ... that song also uses pitch slides" | the census names the songs (slur **136 `CC` in 16 songs**, 1,572 notes by driver rule; slide **12 in `208 Unrest`**); the decoder maps them; the player reproduces the per-note latch; P-4 timing | 0, 2 |
+| A-7 | "If we import an FF8 song into FF7, we must not use channel priority, it must be 'downgraded'." | C-8: every FF7-target export has voice == track for 0..23; the priority flag is off; overlaps/merges counted (measured steals 12/67/1 in 203/407/409) | 5 |
+| A-8 | "...we can still adopt the ADSR used from all the samples" | C-11: the FF7 articulation envelope equals the FF8 composed (art seed + region + ADSR-command) envelope per field | 5 |
+| A-9 | "sample library banks ... support far more samples ... FF8 dedicates banks to songs; strings are the only global samples" | per-song + shared collection census **and the use-set union**; a converted song carries its own bank; SF2/MIDI exports name the samples; the shared finding confirmed with numbers (id 5 = global 12-zone patch reached by 43 songs; id 0 reached by 3 documents) | 0, 2 |
 | A-10 | "If any FF1 to 7 song is imported while the FF8 output driver is used, assign one sample per instrument by default, leave dynamic channeling on, adapt all previous drivers to FF8's equivalents" | C-1..C-6 (FF7→FF8), C-13/C-14 (NES/SNES→FF8); default one region 0..127; priority on; every source effect mapped or listed | 4, 6 |
-| A-11 | "we're eventually going to output to FF8's sound system in PSF" | Phase 3 + 4: exported MiniPSF loads in PSF-SPU-Player as AKAO late and plays; native round-trip byte-exact; edited song round-trips | 3, 4 |
+| A-11 | "we're eventually going to output to FF8's sound system in PSF" | Phase 3 + 4: exported MiniPSF loads in PSF-SPU-Player as AKAO late and plays; native round-trip byte-exact; edited song round-trips; **the tick calibration (P-10) is applied so the exported song's speed matches the source** | 3, 4 |
 | A-12 | "Lean HEAVILY on FF7 as it's very likely FF8's driver is just FF7's with extra features" | the plan's reuse table (§0.3, §2.12) is realised: the SPU engine, PSF pipeline, model, lanes and converters are reused; the diff is four deltas | all |
-| A-13 | "all effects need to be supported" | the conversion census (C-5) reports zero ungenerated FF8 effect events; each effect kind has an on/off and a fade path where the format has them | 4 |
+| A-13 | "all effects need to be supported" | the conversion census (C-5) reports zero ungenerated FF8 effect events; each effect kind has an on/off and a fade path where the format has them (including the zero-event noise/pitch-mod/portamento) | 4 |
 | A-14 | Hardware limits shown, not enforced | ARAM/overlay/voice meters present; no conversion refuses to write because of a hardware limit (it reports) | 2, 4 |
-| A-16 | FF8's layering mechanism ("alias tracks") is preserved and converted, not lost | I-13 census; P-4 on `215 Wounded`; A11/A13 round-trip tests: an FF7 overlay song → FF8 → FF7 preserves the second layer's intent | 1, 2, 4, 5 |
-| A-17 | The effect census is complete and every command, used or not, has a supported path | §2.5's census table reproduced by `--ff8-histogram`; C-5; zero-effect commands (noise, pitch mod, portamento) still have generators and tests | 0, 4 |
-| A-18 | The near-isomorphic `0xA0`–`0xCF` fact is exploited, not re-derived | conversion tests assert byte-identical event copies for that range, and only the `D0`–`E0`/`FE` surface is translated | 4 |
+| A-16 | FF8's layering mechanism ("alias tracks") is preserved and converted, not lost | I-13 census (**26 alias tracks / 11 songs**, exact groups from `ff8_alias_groups.csv`); P-4 on `215 Wounded`; A11/A13 round-trip tests preserve the second layer's intent | 1, 2, 4, 5 |
+| A-17 | The effect census is complete and every command, used or not, has a supported path | §2.5's census table reproduced by `--ff8-histogram`; C-5; zero-effect commands (noise, pitch mod, portamento, `D2/D3`) still have generators/preserve paths and tests | 0, 4 |
+| A-18 | The near-isomorphic `0xA0`–`0xCF` fact is exploited, not re-derived — **and the two program paths are kept distinct** | conversion tests assert byte-identical event copies for `0xA0`–`0xCF`; only the `D0`–`DF`/`FE` surface is translated; FF7 `A1` becomes FF8 `FE 14` (bank) unless a direct art is intended (R-FF8-24) | 4 |
+| A-19 | The transport plays at the right speed and fades/loops/lengths agree with the container | P-10 constant pinned; P-4 timing at that constant; the `length` tag check reproduces the census median (0.18%) | 2 |
 | A-15 | No regression to the existing 90-song FF7 set and the SNES/NES paths | full `ctest` in Release and Debug; every `gate_` green; FF7 cue traces unchanged; `--selftest-*` exit 0 | every phase (P-6) |
 
 ---
@@ -2766,6 +2869,7 @@ are marked "(new)" and are part of the phase that produces them; the rest exist 
 | Bank dump (regions/kit/collections) | `psfinfo.exe --ff8-bank "FF8PSF\FF8 102 Balamb Garden.minipsf"` (new) |
 | Oracle trace | `pwsh tools\psf_trace.ps1 -Psf "FF8PSF\FF8 102 Balamb Garden.minipsf" -Out scratch\ff8\trace-102.jsonl -Seconds 12 -RequireAkao` |
 | Oracle A/B summary | `pwsh tools\psf_trace.ps1 -Psf <file> -McpJson scratch\ff8\<song>-mcp.json -Seconds 30 -RequireAkao` |
+| **Tick calibration (P-10/U-23)** | `pwsh tools\psf_trace.ps1 -Psf "FF8PSF\908 Choir Chant.psf" -Out scratch\ff8\trace-908.jsonl -Seconds 30 -RequireAkao`, then compare a 192-tick note's wall-clock span and one loop period against the 240 and 250 models; repeat for 102/208/203 |
 | Render our player | `psfinfo.exe --ff8-render <file> out.wav 30` (new) |
 | Export and re-open | `psfinfo.exe --ff8-export "FF7PSF\101 The Prelude.minipsf" out.minipsf` then `--ff8-census out.minipsf` (new) |
 | Round-trip edit check | `psfinfo.exe --ff8-roundtrip <file>` (new; mirrors `--verify`'s reload-and-diff) |
@@ -2776,16 +2880,16 @@ Working notes with the raw measured numbers (so a later round does not re-derive
 
 ## Appendix B — how this plan updates as the research lands
 
-This document is a **living plan**. Three docs are still in progress, and each owns a specific set of edits
-here. Nothing else in the architecture changes when they land; that is the point of writing the plan against
-interfaces rather than against bytes.
+This document is a **living plan**. All six research docs (61–66) have landed; what remains is one
+measurement (the tick calibration, U-23) and the follow-ups listed in §9.2. Nothing else in the
+architecture changes when they land; that is the point of writing the plan against interfaces rather than
+against bytes.
 
 | When this lands | Update exactly these places |
 |---|---|
-| **docs/62** (bank/sample format + census) — **LANDED, integrated** | already applied: §4.2's descriptor/trailing-zero laws and drum bounds, §4.4's art-id space/drum table/envelope seeds, §4.5's collection and art-record fields/ADPCM flags/pitch multiplier, §6.3's ARAM budget, §0.1 item 18's 13 MB decomposition, U-4/U-6/U-7/U-12; only U-4's region-volume detail still open |
-| **docs/63** (opcode/effect census) — in progress | §2.5's census table (if the final numbers differ), §4.3's remaining opaque cells (`D2/D3`, `FE 1C`, unused `FE` sub-ops) and the alias-detection rule, §5.7's effect classification, U-2/U-3/U-13/U-14/U-16/U-19/U-21 |
-| **docs/64** (driver code map) — in progress | §5.3's second-player indexing, §5.5's Q3 sustain-rate mystery, §6.2's envelope derivation, R-FF8-1/R-FF8-19 status, U-4/U-19/U-20/U-21 |
-| **Phase 0 table comparisons** | §2.12's "do not rebuild these" list and §5.7's law-reuse claims (only where a table is byte-identical) |
+| **docs/61/62/63/64/66** — ALL LANDED, integrated | already applied: §0.1/§0.2 facts; §2.2's two program paths; §2.5's final census; §2.6a's 26 alias tracks; §3's matrix; §4.2/§4.4/§4.5's discovery, art-id space, collection/ADPCM facts; §4.6/§5.3/§5.5/§5.7's timing, allocator, envelope and effects; §6.2's use-set; §7's conversion rules and loss lists; §9.2's closed ledger |
+| **Use-set census (task-9)** — LANDED, integrated | §6.2 item 8, I-14: 60/83 payloads with direct arts, 266 direct-only references, 2,187,408 B = 14.4% reachable only through direct arts; 62/86 documents would be under-imported by a region-only walk |
+| **Tick calibration (U-23)** — OPEN | §4.6/§5.11 P-10, §9.2 U-23, R-FF8-22, and the transport/fade/length constants; when settled, record the winning constant in `PlayerOptions` and here |
 | **User decisions** | §0.3's five decisions, §7.0's auto-decision rules, and any §10 acceptance item the user changes |
 
 **Scope discipline for editors of this document.** It is research/planning only: no code, no test, no UI
@@ -2794,47 +2898,121 @@ cite docs/61–66, a fixture measurement, or the driver code; a claim that is ne
 `[U]`. When a phase completes, the plan is updated to say so in §8 and the completed gate's evidence is
 recorded beside it — a plan that quietly forgets which gates passed is how a roadmap becomes fiction.
 
-## Appendix C — late research landing (2026-10-17, closing pass)
+## Appendix C — closing research ledger (2026-10-17)
 
-docs/63 and docs/64 landed after Appendix B was written. What changes here, and the one new open item:
+Status of every research landing at the close of the planning round. "Closed" means the plan no longer
+depends on a guess; "open" items are all listed in §9.2 with resolvers and none blocks Phase 1.
 
-* **§2.5 / §5.7 effect classification** — final census (docs/63 §63.5): pitch slide 12 events in ONE song
-  (208 Unrest); tremolo 10 events in ONE song (213 Intruders); pan LFO 6 events in ONE song (301 The Spy);
-  vibrato 396 events in 39 songs; slur `CC` 136 events in 16 songs; `CD`/`D0`/`D1` are driver no-ops;
-  portamento `DA`/`DB` zero; noise zero; pitch-mod zero. Use these numbers wherever the plan quotes an
-  earlier count (the earlier "271 slur" figure was the CC+CD total; CC-only is 136).
-* **§4.3 opaque cells** — docs/63 §63.4 gives the final opcode/operand catalogue up to what the retail set
-  exercises; `D2`/`D3`, `FE 1C` and the unused `FE` sub-ops remain UNVERIFIED in docs/64 §11, which is
-  consistent with the plan's treatment of them as decode-and-preserve.
-* **§5.3 allocator** — docs/64 §5 is the full write-up; the plan's rule is identical (free-lowest-index,
-  steal the voice with the lowest live ENVX, drop-and-report, track affinity). The one remaining sub-item is
-  the alternate player's voice indexing (docs/64 §11 item 1; open item U-20).
-* **§5.5 envelope** — docs/64 §5 and docs/62 §9.3 agree with the plan's seed+gate model; the Q3
-  sustain-rate puzzle is resolved as a sequence `0xB1`/`0xAD` override (docs/62 §9.3), so §5.5's
-  "Q3 sustain-rate mystery" can be struck as resolved.
-* **§6.2 envelope derivation** — unchanged; the region+art fields are complete in docs/62.
-* **NEW open item U-23 — tick calibration (240 vs 250 Hz), the only remaining measurement conflict.**
-  docs/63 §63.8.2 measures the cleanest songs (908 Choir Chant, 905/906/907, 904) about **4.2 % faster**
-  than the `tempo*240/65536 Hz` model predicts (70.85 ticks/s measured vs 68.0 predicted at tempo 18569),
-  and loop autocorrelation agrees in direction for 102/208 (−3.9 %), 203 (−0.9 %) and 110 (+1.0 %). The
-  250/240 ratio is exactly 1.0417, so the working hypothesis is that the driver's real tick clock is 250 Hz
-  per tempo unit, not the 240 Hz implied by the PSY-Q constant `0x44E8`. **Resolver:** a Phase-0/2
-  calibration gate — trace 908 and one loop period, compare against both models, then pin a single
-  calibration constant in the replayer (and apply it to fade/length conversions too). Until it is settled,
-  every tick->seconds conversion in this plan is a model, not a measurement; no other FF8 fact depends on
-  it.
-* **Open item U-24 — the four Celebration files.** The census's hash audit (docs/63 §63.1) shows `902`,
-  `903`, `917a`, `917b` carry byte-identical sequence and collection payloads (four container variants of
-  one song). The "86 files / 84 distinct songs" wording elsewhere means "84 distinct overlay hashes"; for
-  decode and census purposes the corpus is **83 distinct sequence payloads**. Import must de-duplicate by
-  payload content, not by file count.
+| Landing | What it settled | Where it is in this plan |
+|---|---|---|
+| **docs/61** driver reference | image/overlay layout, boot hook, the sequence language skeleton, FE space, allocator | §0.1 items 11-15, §4.1-§4.3, §5.3 |
+| **docs/62** bank/sample format + census | descriptor size laws, instrument slots/regions, variable-length drum tables, 0x10-byte arts with relative addressing, pitch multiplier (not cents), art-id space, filler arts, ADPCM flags, 13 MB decomposition, use-set rule | §0.1 item 18, §2.3/§2.4, §4.2/§4.4/§4.5, §5.5, §6.2/§6.3, §7 |
+| **docs/63** final opcode/effect census | 83 payloads / 1,399 streams / 198,564 events / 67,547 notes; `0xA0`-`0xCF` identical to FF7; `A1` = direct art vs `FE 14` = instrument bank; 26 alias tracks + 4 forward-jump variants; final effect counts (`CC` 136/16, vibrato 396/39, slide 12/1, tremolo 10/1, pan LFO 6/1); the 4.2% tick discrepancy | §0.1 items 16-19, §2.2/§2.5/§2.6a, §3, §4.3, §4.6, §5.7 |
+| **docs/64** driver code map | note handler (`delta-2` cut, slur latch), allocator (free-lowest-index, steal-lowest-ENVX, active not stealable, drop-on-failure), envelope seed+gates and ADSR-command overrides, effects handlers (`D0/D1/CD` no-ops, `DD/DE/DF` depth fades, `FE 1C` transposition, `FE 19`), LFO tables 0..12 identical to FF7, timing clocks, open items | §2.7, §4.3, §4.6, §5.3, §5.4, §5.5, §5.7, §9 |
+| **docs/66** external references | PSF layering, AKAO_LATE detection, VGMTrans limitations, FF7 baseline; the negative result that no public FF8 priority documentation exists | §0.2, §4.1, §7, §9 |
+| **task-9 use-set census** | `used_arts = region ∪ drum ∪ direct`; 60/83 payloads name direct arts, 266 direct-only references, **2,187,408 B = 14.4% reachable only through direct arts**; 62/86 documents under-imported by a region-only walk | §6.2 item 8, I-14, R-FF8-20 |
+| **task-9 schema artifacts** | `bank_schema.json` / `bank_model_102.json` / `BANK_SCHEMA.md` / `gen_bank_model.py::parse()` as the typed reference model | §4.4, §4.9, §6.2 item 9 |
+
+**Still open at close:** U-23 (tick calibration, gate P-10), U-20 (second-player indexing), U-4 (region-volume
+composition), U-27 (`FE 19` unit), U-25 (steal-path register list), `D2/D3` semantics, overlay/collection-budget
+relaxation (U-8/U-17), reverb DSP equality (U-9), V3_1 length-changing edit primitives (U-10). **None blocks
+Phase 1**; Phase 1 needs only the importer, and every byte-level rule it needs is settled.
+
+---
+
+## Appendix D — Phase-1 kickoff checklist
+
+The user starts here in the morning. Each item is a PR-sized change, in implementation order; the "gate"
+column names the test/gate that proves it (gate ids from §4.8/§5.11), and "depends" names the prior item.
+Nothing in this list needs further research.
+
+### D.1 Scaffolding and dispatch (PR 1)
+
+| Step | Files | Work | Gate | Depends |
+|---|---|---|---|---|
+| D1.1 | `core/include/akseq/codec/akao/akao_family.h` (new) | `AkaoVersion` identification interface: `identify(image, loadVma) -> {version, offset, vma}`; V1_0 keeps the existing path, V3_1 is a new branch, everything else is a structured `UnsupportedVersion` | unit test: FF7 image -> V1_0, FF8 payload -> V3_1, garbage -> error | — |
+| D1.2 | `core/src/codec/akao/akao_identify.cpp` (new) | descriptor probes (`{2,0x14,size,off,size}`; `AKAO` at +0x14; merged VMA 0x80010000/0x80100000) + `AKAO` header sanity for V1_0 | I-11 (`identify` refuses non-FF8 and wrong versions) | D1.1 |
+| D1.3 | `tools/psfinfo/main.cpp` | `--ff8-open <file>` and `--ff8-census <dir>` commands, wiring `identify` into the existing CLI shape | `psfinfo --ff8-open` on 86+82 files exits 0 | D1.2 |
+
+### D.2 V3_1 structure + decoder (PR 2-3)
+
+| Step | Files | Work | Gate | Depends |
+|---|---|---|---|---|
+| D2.1 | `core/include/akseq/codec/akao/akao_seq_v3_1.h` (new) | version constants (0x40 header, u32 mask at 0x20, u16 table at 0x40, no +2 bias), `Ff8SongInfo`, `findFf8Sequences` | I-1/I-2 on a handful of files | D1.2 |
+| D2.2 | `core/src/codec/akao/akao_seq_v3_1.cpp` (new) | the opcode table as data (dispatch `0x80052698`, lengths `0x800516F8`, FE table `0x80052818`/`0x80051758`): notes 0x00-0x83, ties 0x84-0x8E, rests 0x8F-0x99, explicit length `0xF0`-`0xFD`, A0-DF, FE sub-ops, `0xFF`->0xCA | I-3 zero unknown on 102/104a/106/119; table-vs-driver length cross-check | D2.1 |
+| D2.3 | `core/include/akseq/codec/akao/akao_seq.h` + `.cpp` | `Track::sharedStreamOf`/`streamStart`; per-track visited-address termination (alias != loop); forward-jump handling | I-13 alias census (11 songs/26 tracks), 207b/212b/318b body decode | D2.2 |
+| D2.4 | `core/src/codec/akao/akao_seq_v3_1.cpp` | full walk: tick from the delta table/`A2`, note cut (`delta-2` unless tie or flags & 5), ADSR/controller/loop/jump/tempo/meter categories, `Event::raw` fidelity | I-3 full corpus: 83/83 zero unknown, 0 desync, event counts match docs/63; I-4 tracks/notes/end-tick table | D2.3 |
+| D2.5 | `tools/psfinfo/main.cpp`, `tests/ff8_decode.cpp` (new) | `--ff8-disasm`, `--ff8-coverage`, `--ff8-digest`; the digest file `tests/ff8-decode-digest.txt` | I-3, I-4, I-5 (gate scripts); digest stable across runs | D2.4 |
+
+### D.3 Bank/sample import + use-set (PR 4-5)
+
+| Step | Files | Work | Gate | Depends |
+|---|---|---|---|---|
+| D3.1 | `core/include/akseq/codec/akao/akao_bank_v3_1.h` + `.cpp` (new) | parse instrument set (16 slots, 0xFFFF, slot-0 pointer 0), regions, variable-length drum table, collection header + 0x10-byte arts (relative sample/loop, raw pitch multiplier), one Sample per unique offset | I-6 bank round-trip on 102/104a/106; bank structures equal the reference JSON (`bank_model_102.json`) | D2.1 |
+| D3.2 | same | decode ADPCM to PCM (reuse `chip::spu::decodeBlock`), the END-REPEAT / END-MUTE block flags, looped/one-shot classification; absolute SPU addresses | I-7: decode every articulation of 102; loop-seam/END counts match docs/62 | D3.1 |
+| D3.3 | `core/include/akseq/play/akao_bank.h` + `.cpp` | `SampleRegion`/`InstrumentSetEntry`/variable `drumKitV3`, `regionForProgram`, FF8 bank builder from the PODs; `use-set = region ∪ drum ∪ direct` with direct arts materialized as one-region instruments; default-empty fields keep FF7 untouched | I-6, I-14 (102/104a/106 + corpus totals), `akao_bank_collections` still green | D3.1 |
+| D3.4 | `config/instrument_model.h` (+ `.cpp`) | mirror the 16 slots/regions/kit in the catalog (samples list, display data); no manifest format change | `instrument_model` suite; I-14 readout shows 16 slots + direct arts | D3.3 |
+
+### D.4 Import aggregate + read-only UI (PR 6)
+
+| Step | Files | Work | Gate | Depends |
+|---|---|---|---|---|
+| D4.1 | `core/include/akseq/codec/akao/akao_ff8_import.h` + `.cpp` (new) | `Ff8Song` aggregate (`sequence`, `Ff8SongInfo`, bank, instrument model, playback window); discovery order (descriptor -> seq -> set -> kit -> collections -> use-set); structured errors | I-1/I-2 sweep over 86+82; I-11 refusal cases | D2.4, D3.3 |
+| D4.2 | `ui/shell.cpp`, `ui/playback.cpp` | `openSong` identifies V3_1 and calls `importFf8Song`; `driverId_ = "ff8"`; `Playback` load overload with an explicit bank; status strings via the catalog | `--selftest-ff8-open` (new) opens all songs; `--ui-strings` both locales; no playback yet | D4.1 |
+| D4.3 | `ui/song_panel.cpp`, `ui/instrument_panel.cpp`, `ui/sample_view_pane.cpp` | read-only Song Info (83 payloads, tracks >24 flagged, 16 slots, regions, collection sizes, resident ARAM, use-set counts); piano roll/notation/sequencer render | visual check on 102/215/106; no crash on the 3 malformed-region songs (203/307/312) | D4.2 |
+| D4.4 | `tests/ff8_import.cpp`, `tests/fixtures.manifest` | corpus sweep + digest, fixture manifest entries | **Phase-1 exit: I-1..I-4, I-6, I-11, I-13, I-14 green; 83/83 payloads and 86/86 documents open; zero unknown opcodes** | D4.2 |
+
+### D.5 What Phase 1 deliberately does NOT do
+
+No playback (Phase 2), no encoder (Phase 3), no conversion (Phases 4-6), no voice-allocation UI (Phase 2/6).
+The tick calibration (U-23/P-10) is Phase 2, and the `length`-tag check (I-9) is a Phase-2 gate. Phase 1's
+exit is "the app can read, display and census every FF8 song with zero unknowns" — the foundation the rest of
+the plan is written on.
 
 
+## Appendix E — census closing pass (2026-10-17): U-13, U-15, U-21, U-22, U-23
 
+Written by the census track (docs/63 owner). It closes the U-list rows that belonged to the sequence
+census; the authoritative detail is in docs/63 and `scratch/ff8/seq/`. (Note: docs/65 has a separate
+Appendix D — Phase-1 kickoff checklist; this is an additional appendix, not a replacement.)
 
-
-
-
-
-
-
+* **U-13 RESOLVED (docs/63 §63.7.4).** 26 alias tracks in 11 songs, exact groups and target offsets
+  tabulated (215 Wounded 8, 307 Fisherman's Horizon 7, 406 The Castle 5, 116 Waltz 3, Celebration 3,
+  208 Unrest 1, 212a/212b 1 each). Detection rule: short track of setup events (`A1`/`FE 14`, `A3`, `AA`)
+  followed by `FE 06` whose target is before the track's own start and is the start address of an event in
+  an earlier track. Forward-jump variants are the intro-skip edits of 207b (24 tracks), 212b (22), 318b (18)
+  plus 401's two `LoopBreak` targets. Trace confirmation: 215 Wounded shows 346 voice activations for 177
+  unique-stream notes, i.e. the aliased stream really sounds twice (17 tracks / 9 unique streams).
+  For I-13 and the FF8->FF7 downgrade: an alias pair becomes either two FF7 tracks or one `0xF4` overlay.
+* **U-15 RESOLVED (docs/63 §63.4.6).** Note duration table identical to FF7. Pitch table is the standard
+  semitone table. LFO shapes 1..12 are byte-identical to the project's FF7 `FORM_01..FORM_0C` (exact
+  prefixes; FF8 tables carry one extra terminal value), so those laws can be reused verbatim. Shapes
+  0, 13, 14, 15 are FF8-only tables; shape 0 (12-entry alternating ramp) and shape 14 (44-entry wave) are
+  actually used by the retail set, so they must be carried as FF8 data. No separate FF8 volume/pan table
+  was found beyond `vol<<8` linear scaling.
+* **U-21 RESOLVED (docs/63 §63.5.3).** `CD` is a `jr $ra` no-op; the lookahead helper `0x8001B1F4` clears
+  `track+0x9A` bits 0/2 when the next note-like event is a REST. So the audible span is **CC .. the next
+  rest**, not CC..CD: 1,572 notes across 136 spans vs only 629 inside the encoded CC..CD markers, and in
+  101/136 spans the driver's slur is longer than the encoder's markers imply. **Conversion rule: an FF8
+  slur emitted into FF7 must be closed at the next rest (encoded length accordingly), and an FF7 slur
+  imported into FF8 must emit `CC` at the start and accept that the span ends at the next rest.**
+* **U-22 RESOLVED as posed (docs/63 §63.4.3).** There is no operand-value threshold: `A1`/`FE 0A` always
+  resolve the operand as an articulation id (the two mapper functions are identity in this corpus because
+  their gate flags 0x400 / 0x2 / 0x4 are dormant and every operand is < 0x80), while `FE 14` is the
+  16-slot instrument bank. Per-song operand lists: `scratch/ff8/seq/ff8_program_operands.csv`; the union
+  rule and per-song direct-only sets: `ff8_articulation_usage.csv` (59 of 83 payloads have direct-only
+  arts; docs/62 §9.6.1 reconciles the 266-instance per-document count).
+* **U-23 RESOLVED as a calibration factor (docs/63 §63.8.2, docs/61 §61.7.1).** The file's intended timing
+  is the 240-family; the oracle advances sequences at the 250-family. Direct end-time test: a full 55 s
+  trace of 908 puts the last key-on at 40.775 s and last key-off at 43.496 s; 240 predicts 45.18 s and 250
+  predicts 43.37 s. All-corpus tag comparison: 240 median |error| 0.182 % vs 250 3.884 % (62 songs). The
+  calibration is **oracle x 250/240**, verified on four cases (908 end, 102/208/213 loop periods) to
+  0.1-0.3 %. **Replayer rule: pin the 240-family law (`tickRate = tempo*240/65536`) as the product
+  timing; expose the constant if a sample-accurate match to the oracle is ever needed.** Remaining open
+  sub-question O-01: whether retail hardware is 240 or 250 (the tags fit 240 so exactly that they were
+  probably computed with the formula; a hardware capture or a second emulator settles it). The oracle's
+  own effect clocks (240 Hz, 80 Hz) are not scaled by the same factor, which is unexplained.
+* **Housekeeping for the census tables elsewhere in this plan:** the effect-matrix rows quoted in
+  Appendix C are correct; the slur row should read `CC` 136 / 16 songs (not 271, which included the no-op
+  `CD`), the legato rows should read "reserved no-ops `D0` 39 / `D1` 40 in 5 songs", and the ADSR row now
+  has operand values (docs/63 §63.5.6: 182 events / 25 songs, e.g. 102's `B1=63` x17 and `AD=32` x5).

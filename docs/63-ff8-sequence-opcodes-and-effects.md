@@ -117,9 +117,10 @@ tracks 1399  static events 198564  notes 67547  ties 17153  rests 50540  tracks-
 `scratch/ff8/seq/ff8_song_pass.csv` has one row per distinct song: seq id, track count, track mask,
 sequence size, track bytes, padding, static/exec events and notes, structural issues, jump-destination
 counts and a PASS/FAIL. **All 83 rows are PASS.** The jump-destination analysis in the same file counts
-1,253 `Jump` events: 1,171 land exactly on another event's start address, 26 are the cross-track
-"alias" jumps (§7.4, all verified to land on an event boundary of the target track) and the remainder
-are the forward intro-skip jumps (§7.5, also boundary-exact).
+1,255 jump-family events (1,253 `Jump` + 2 `LoopBreak`): **1,255 land exactly on another event's start
+address, 0 land anywhere else** (66 forward, 1,189 backward; the backward ones include the 26
+cross-track "alias" jumps of §63.7.4 and the forward ones include the intro-skip jumps of §63.7.5, all
+boundary-exact).
 
 ---
 
@@ -308,12 +309,14 @@ driver-code track:
   referenced by instrument regions reached through `FE 14`, and (c) arts referenced by the 128-record
   drum kit. `scratch/ff8/seq/art_refs.py` computes exactly this and writes
   `ff8_articulation_usage.csv`.
-* **[MEASURED] 59 of 83 songs name articulation ids via `A1` that their own instrument bank does not
-  reference** (236 direct-only art instances). Example: `106 Find Your Way` uses `A1` operands
-  `0x40..0x49` while its bank references only `0x20..0x2B`. Example: `102 Balamb Garden` uses `A1`
-  operands `0x50` and `0x51` (arts 80, 81), neither referenced by its bank — which is exactly the
-  "art 80 sounds with nothing referencing it" observation from the trace. An importer that follows
-  only the instrument bank will miss samples; the union rule above is required.
+* **[MEASURED] 59 of 83 distinct songs name articulation ids via `A1` that their own instrument bank
+  does not reference** (255 direct-only art instances by this document's "all 16 slots" bank model;
+  docs/62 §9.6.1 counts 266 over 86 documents with the FE14-selected-slot restriction — the two agree
+  on the 59-payload headline and the reconciliation is recorded in docs/62). Example: `106 Find Your
+  Way` uses `A1` operands `0x40..0x49` while its bank references only `0x20..0x2B`. Example: `102
+  Balamb Garden` uses `A1` operands `0x50` and `0x51` (arts 80, 81), neither referenced by its bank —
+  which is exactly the "art 80 sounds with nothing referencing it" observation from the trace. An
+  importer that follows only the instrument bank will miss samples; the union rule above is required.
 
 ### 63.4.4 `0xE0` and the `0xFE` sub-opcode space
 
@@ -372,6 +375,24 @@ Top-level bytes never used as an event start anywhere in the 262,946 decoded tra
 
 **[MEASURED]** "Never seen" is a corpus statement, not a decoder limitation: the decoder implements all
 of them with the driver's operand widths, so an encoder may emit them and a reader will consume them.
+
+### 63.4.6 Which driver tables are byte-identical to FF7 (U-15)
+
+`scratch/ff8/driver/lfo_compare.py` and `ff7_compare.py` (driver-code track) were re-run for this
+document; results:
+
+| table | FF8 location | result |
+|---|---|---|
+| note duration table (11 u16) | `0x800517D8` | values exactly FF7's `{192,96,48,24,12,6,3,32,16,8,4}` **[MEASURED]** |
+| pitch table (12 u32) | `0x800517F4` | `{0x1000,0x10F3,0x11F5,0x1306,0x1428,0x155B,0x16A0,0x17F9,0x1966,0x1AE8,0x1C82,0x1E34}` — the standard semitone table, also present in the FF7 image |
+| command length table (96 u8) | `0x800516F8` | matches FF7's operand widths for `0xA0..0xCF` entry by entry; the `0` entries are the scanner-special loop/jump ops (§63.2.1) |
+| LFO wave tables (16 pointers) | `0x80052258` | shapes **1..12 are byte-identical to the project's FF7 `FORM_01..FORM_0C`** (`core/include/akseq/play/lfo_forms.h`) as exact prefixes (FF8 tables carry one extra terminal value). Shapes **0, 13, 14, 15 differ**: shape 0 is a 12-entry alternating `±8191/±16383/...` ramp, shape 13 is a 260-value waveform starting `-4791,-13878,-15687,-3608`, shape 14 a 44-value wave starting `0,4813,7789,7793,4823,13`, shape 15 a 400-value wave starting `0,19252,31157,31173,19294,52`. |
+| volume/pan tables | — | no evidence of an FF7-identical table beyond the LFO forms; the FF8 volume path is `vol<<8` with linear scaling (docs/61) |
+
+**Reuse verdict**: the player can reuse FF7's measured laws **verbatim** for the duration table, the
+pitch table and LFO forms 1..12. FF8-only forms 0/13/14/15 must be carried as FF8 tables; the retail set
+uses shape 6 (×146), shape 0 (×45), shape 1 (×5), shape 8 (×3) and shape 14 (×2) — so shape 0 and shape
+14 are actually audible and are the two "different" forms that matter, while 13/15 are unused.
 
 ---
 
@@ -643,11 +664,21 @@ the address of the first operand byte (`0x8001C5D8`):
 dest = (address_of_opcode + 2) + s16le(operand)
 ```
 
-The decoder tested all four combinations (LE/BE × four candidate bases) against every jump
-destination: LE + operand-base lands on another event's start for **1,092/1,253 jumps**; the remaining
-161 are the alias jumps and forward jumps that land on the *target track's* event boundaries (all
-verified, §63.2.3). The other conventions fail immediately. `LoopBranch`/`LoopBreak` are the same shape
-with a count byte first (base = opcode+3).
+The decoder tested candidate encodings — {LE, BE} × {opcode address, opcode+2 (operand), after the
+operands} — against every jump destination, testing each destination for membership in the song's set of
+parsed event-start addresses (`scratch/ff8/seq/jump_verify.py`):
+
+| op | endian | base | lands on a boundary | total |
+|---|---|---|---|---|
+| Jump | **LE** | **operand address (opcode+2)** | **1,253 / 1,253** | 1,253 |
+| Jump | LE | after the operands | 1,019 | 1,253 |
+| Jump | LE | opcode address | 1,005 | 1,253 |
+| Jump | BE | any | 86-89 | 1,253 |
+| LoopBreak | LE | any of the three | 2 / 2 | 2 |
+
+So the convention is exact: **every one of the 1,255 jump-family destinations is the start address of a
+parsed event**; forward jumps 66, backward jumps 1,189. `LoopBranch`/`LoopBreak` are the same shape with
+a count byte first (base = opcode+3). The decoder's own `jump_report()` agrees: 1,255 boundary, 0 bad.
 
 ### 63.7.3 Song loop and length
 
@@ -681,15 +712,21 @@ and then jumps backward into an earlier track's stream. Detection rule used (and
 2. its last event is `FE 06` with a target address **before the track's own start**, and
 3. that target is the start address of an event in an earlier track.
 
-| Song | tracks | aliases | alias → target |
+| Song | tracks | aliases | alias track → target track (target byte offset in sequence) |
 |---|---|---|---|
-| 215 Wounded | 17 | **8** | 9..16 → 0..7 (+0x18 or so, at the first Rest/Expression of the part) |
-| 307 Fisherman's Horizon | 17 | **7** | 10..16 → 0..6 (at the target's ReverbOn) |
-| 406 The Castle | 28 | **5** | 23..27 → 0..4 (at the target's FE 14) |
-| 116 Waltz For the Moon | 23 | 3 | 20..22 → 3..5 |
-| 902/903/917a/917b Celebration | 23 | 3 | (same payload) |
-| 208 Unrest | 18 | 1 | 17 → 16 |
-| 212a/212b Fithos | 23 | 1 each | 22 → 21 |
+| 215 Wounded | 17 | **8** | 9→0 (0x7A), 10→1 (0x94), 11→2 (0xC8), 12→3 (0xF5), 13→4 (0x124), 14→5 (0x164), 15→6 (0x198), 16→7 (0x1C5) — targets are the first Rest/Expression of each part |
+| 307 Fisherman's Horizon | 17 | **7** | 10→0 (0x79), 11→1 (0xE8), 12→2 (0x133), 13→3 (0x172), 14→4 (0x219), 15→5 (0x2AC), 16→6 (0x37C) — targets are the target's ReverbOn |
+| 406 The Castle | 28 | **5** | 23→0 (0x7A), 24→1 (0x17E), 25→2 (0x1E6), 26→3 (0x212), 27→4 (0x2C4) — targets are the target's FE 14 |
+| 116 Waltz For the Moon | 23 | 3 | 20→3 (0x584), 21→4 (0x78B), 22→5 (0x9C2) |
+| 902/903/917a/917b Celebration | 23 | 3 | 16→13, 17→14, 18→15 (part doubling of the last three parts; same payload in all four images) |
+| 208 Unrest | 18 | 1 | 17→16 (0x71B) |
+| 212a Fithos Lusec Wecos Vinosec | 23 | 1 | 22→21 (0x1CAB) |
+| 212b Fithos Lusec Wecos Vinosec (Variation) | 23 | 1 | 22→21 (0x1D4E) |
+
+The detection rule is mechanical and was applied to all 83 payloads: the alias track is short (5-20
+bytes), all of its events are setup (`A1`/`FE 14`, `A3` Volume, `AA` Pan), its last event is `FE 06`
+with a target *before* the track's own start, and that target is the start address of an event in an
+earlier track. `ff8_alias_groups.csv` also contains the complementary forward-jump rows.
 
 Interpretation: the alias track is a second, independently-programmed voice playing the same part —
 a static doubling/layering. It is FF8's functional equivalent of FF7's `0xF4` overlay voice
@@ -737,8 +774,8 @@ parents. 401 Mods de Chocobo's 2 forward jumps are `LoopBreak` targets, not intr
 * **[MEASURED]** Two modulation rates in the driver are fixed and independent of song tempo: expression
   and volume fades write `VOLL/VOLR` at **80.0 Hz** (interval 551.25 frames = 44100/80, measured in 213
   and 212a, both different tempos), and vibrato pitch writes at **240.0 Hz** (interval 184 frames,
-  measured in 102). 240 = 3×80. **[INFERRED]** the driver's base interrupt is 240 Hz and the tempo word
-  is the per-interrupt fixed-point increment, which is exactly the `tempo×240/65536` model.
+  measured in 102). 240 = 3×80. These are *effects-clock* measurements; the sequencer clock is a
+  different, faster clock in the oracle (§63.8.2), so they are not evidence for the sequencer constant.
 * **Time signature** `FE 15` two bytes (ticks/beat, beats/measure): `48,4` in 114 events, `48,6` ×13,
   `48,3` ×13, `48,1` ×8, ... `0,0` ×3. **Measure** `FE 16` u16.
 * **Tempo fades** (`FE 01`) and volume fades (`FE 12`) are never used in the retail set; 243 tempo
@@ -746,37 +783,90 @@ parents. 401 Mods de Chocobo's 2 forward jumps are `LoopBreak` targets, not intr
   83 songs; 410 The Successor has 29, 309 Where I Belong 24, 219 Ami 20) and the tick↔second conversion
   must be piecewise (the length check above integrates them).
 
-### 63.8.2 Cross-check against the emulator, and one honest discrepancy
+### 63.8.2 Cross-check against the emulator — RESOLVED as a calibration factor
 
-**[MEASURED]** A clean periodic song settles the tick duration: 908 Choir Chant is a one-track drum
-pattern of adjacent 192-tick notes (tempo 18569); the trace's key-ons are at 0.09, 2.79, 5.50, 8.22 s —
-**192 ticks = 2.71 s**, i.e. 70.85 ticks/s. 905/906/907 give the same, and 904 (288-tick notes) 70.8.
-The model above predicts **68.0** ticks/s for tempo 18569, i.e. the emulator is **~4.2 % faster** on
-these songs.
+The apparent "240 vs 250" conflict is **settled as a property of the reference emulator's sequence
+clock, not of the file's timing**. Three independent measurements, all re-runnable:
 
-**[MEASURED]** The same direction, smaller size, appears in loop-period autocorrelation of long traces:
-102's body repeats at 94.98 s vs 98.82 predicted (−3.9 %); 208 at 65.91 vs 68.57 (−3.9 %); 203 at 103.08
-vs 104.00 (−0.9 %); 213 ambiguous (66.61 or 69.78 vs 69.60); 110 at 109.08 vs 108.00 (+1.0 %).
+**(a) The oracle's absolute sequence clock is the 250-family.** A clean periodic song gives the
+per-note period directly: 908 Choir Chant is a one-track drum pattern of adjacent 192-tick notes at
+tempo 18569. `scratch/ff8/seq/tick_calibration.py` over all traced fixed-interval songs:
 
-There are two candidate explanations and **neither is proven**:
+| trace | tempo | encoded tick delta | measured period | implied tick rate | 240-model | 250-model | err vs 240 | err vs 250 |
+|---|---|---|---|---|---|---|---|---|
+| 908 Choir Chant | 18569 | 192 | 2.7105 s (119,511 fr) | 70.68 Hz | 68.00 | 70.84 | +3.9 % | −0.2 % |
+| 905 Male Chant | 18569 | 192 | 2.7023 s | 70.99 | 68.00 | 70.84 | +4.4 % | +0.2 % |
+| 906 Alto Chant | 18569 | 192 | 2.7023 s | 70.99 | 68.00 | 70.84 | +4.4 % | +0.2 % |
+| 907 Female Chant | 18569 | 192 | 2.7023 s | 70.99 | 68.00 | 70.84 | +4.4 % | +0.2 % |
+| 904 Bass Chant | 18569 | 288 | 4.0715 s | 70.70 | 68.00 | 70.84 | +4.0 % | −0.2 % |
+| 305 Drifting | 10923 | 48 | 1.1594 s | 41.39 | 40.00 | 41.67 | +3.5 % | −0.7 % |
 
-1. the driver's real tick clock is about 250 Hz per tempo unit rather than 240 (250/240 = 1.0417), and
-   the display formula everyone quotes (240) is close but not the physical rate; or
-2. PSF-SPU-Player's scheduling of this driver is slightly fast for some songs (its root-counter
-   emulation or its per-frame instruction budget), with an error that is not constant across songs.
+Fixed-interval mean |error|: **240 = 4.10 %, 250 = 0.29 %** over 6 songs and 2 tempos.
 
-The 240 Hz and 80 Hz *modulation* measurements above argue for the 240 constant (they are exact), but
-they are effects-clock measurements, not the sequencer tick. The tempo values round-tripping to round
-BPMs argue the *intended* tempo is the 240 model. For the product this means: **decode and display
-timing with `BPM = tempo/218.4533` (it matches the file's intent and the 62-song tag check), and treat
-absolute playback-rate agreement with the reference player as an open cross-check.** This is the same
-class of problem docs/10 §10.5.2 already records for FF7 (an ~11 % tempo disagreement with the driver on
-one song), so it is worth a hardware or second-emulator reference before the FF8 player's final timing
-is locked.
+**(b) The decisive direct measurement — where the song ends.** A fresh 55 s trace of 908
+(`scratch/ff8/traces/908-long.jsonl`) contains the whole song, which ends at tick 3072 (last note onset
+at tick 2880). Measured in the oracle:
 
-**[UNVERIFIED]** remaining timing details: whether the tick accumulator is exactly as modelled (a
-16.16 increment per 240 Hz interrupt), how tempo changes interact with an in-flight tick, and whether
-`FE 15`/`FE 16` reset the tick phase.
+| event | oracle (measured) | predicted @240 | predicted @250 |
+|---|---|---|---|
+| last key-on | **40.775 s** | 42.35 s | 40.65 s |
+| last key-off | **43.496 s** | 45.18 s | 43.37 s |
+
+The oracle reaches the end 0.3 % later than the 250 model and 3.8 % earlier than the 240 model. So the
+oracle's *sequence* clock is the 250-family, i.e. it advances the driver ~4.17 % (= 250/240) faster than
+the documented formula.
+
+**(c) The PSF `length` tags are the 240-family, corpus-wide.** `scratch/ff8/seq/tag_compare.py` predicts
+every song's length (`intro + n × loop-pass`, tempo-map integrated) under both constants and compares
+with the tag:
+
+| model | songs | median abs error | p90 |
+|---|---|---|---|
+| 240-family (`tempo×240/65536`) | 62 | **0.182 %** | 4.60 % |
+| 250-family (`tempo×250/65536`) | 62 | **3.884 %** | 4.18 % |
+
+Named checks: 908 predicts 45.18 s @240 / 43.37 s @250 vs tag **0:45**; 102 predicts 197.6 / 189.7 vs
+tag **3:18** (198); 203 predicts 208.0 / 199.7 vs tag **3:28** (208). Under the 250-family every song is
+uniformly ~4 % short, which is the signature of a *constant factor*, not of independent noise.
+
+**(d) The calibration, verified.** The two families differ by exactly 250/240. Multiplying oracle
+timestamps by 250/240 reproduces the 240-family predictions:
+
+| check | oracle | ×250/240 | 240-model prediction | error |
+|---|---|---|---|---|
+| 908 last key-off | 43.496 s | 45.31 s | 45.18 s | +0.3 % |
+| 102 loop period | 94.98 s | 98.94 s | 98.82 s | +0.1 % |
+| 208 loop period | 65.91 s | 68.66 s | 68.57 s | +0.1 % |
+| 213 loop period | 66.61 s | 69.39 s | 69.60 s | −0.3 % |
+
+(The 110 and 203 loop-period autocorrelations were ambiguous — several strong peaks bracketing both
+models — so they are excluded from the calibration fit, not from the census.)
+
+**What this means, and what it does not.** The file's intended timing is the 240-family model: the
+retail tempo values are the exact fixed-point encodings of round BPMs under it (`0x4000` = 75 BPM,
+`0x5555` = 100, `0x4444` = 80, `0x4CCD` = 90, ...), and the PSF tags agree to 0.18 %. The reference
+oracle's sequence clock runs fast by exactly 250/240; **relative** trace timing is valid, **absolute**
+trace timestamps need the factor. Two things remain open and are recorded honestly:
+
+1. **Whether the retail PS1 driver itself is 240 or 250.** The tags could have been computed from the
+   documented formula by the ripper (their fit is suspiciously exact — most songs land within 0.2 % of
+   the formula, which is what a formula-derived tag does), so they are *not* independent hardware
+   evidence. A hardware capture, or a second emulator's trace of 908, would settle it. The driver image
+   contains no timer/IRQ programming, so the tick source itself is host-side in this emulator family.
+2. **An internal inconsistency in the oracle**: its effect clocks are exactly 240 Hz (vibrato pitch
+   writes, 184-frame intervals) and 80 Hz (volume fades, 551.25-frame intervals), i.e. *not* scaled by
+   the same 4.17 %. The sequencer clock and the effects clock therefore disagree by 4.17 % within the
+   same trace. That is not explained yet.
+
+**Product rule (recommended).** Decode, display and play using the 240-family model
+(`BPM = tempo/218.453333`, `tickRate = tempo×240/65536`), because it is the file's intent, it matches
+FF7's own model family, and it matches the tags. When comparing against PSF-SPU-Player traces, scale
+oracle timestamps by **250/240**. If the player's audio ever has to match the oracle sample-for-sample,
+make the constant a setting rather than hard-coding either value.
+
+**[UNVERIFIED]** remaining timing details: the physical tick source (no timer/IRQ setup in the driver
+image), how tempo changes interact with an in-flight tick, and whether `FE 15`/`FE 16` reset the tick
+phase.
 
 ---
 
@@ -917,32 +1007,41 @@ usage confirmed; wet/dry mapping remains [UNVERIFIED].**
 
 ---
 
-## 63.11 Open questions
+## 63.11 Closed/open ledger
 
-1. **Absolute tick rate.** ~4 % disagreement between the 240-constant model and PSF-SPU-Player's
-   rendering of some songs (§63.8.2). Needs a hardware or second-emulator reference before the player's
-   final tempo is fixed. Note this is *display/playback* timing; the relative timing and the file's
-   intended tempo are not in doubt.
-2. **Modulator rate units.** `0xB4`'s rate operand (1, 24, 30, 32, 12, ...) and the shape indices
-   (`6` ×146, `0` ×45, `1`, `8`, `14`) are not decoded to waveforms or Hz in FF8. FF7's shapes are
-   documented in docs/10 §10.4; FF8's are presumably the same tables but the values differ (no shape 3
-   or 12 in FF8's set) and the mapping is [UNVERIFIED].
-3. **Vibrato persistence.** No `VibratoOff` and only three depth-0 events: the intended reset point is
-   not established. [UNVERIFIED]
-4. **`0xDD/0xDE/0xDF`.** Called "vibrato/tremolo/pan-LFO depth fade" by VGMTrans but the FF8 handlers
-   sit beside the LFO setups and read a length byte; the driver-code track reads them as **rate** fades.
-   Unused in the retail set, so the census cannot settle it. [UNVERIFIED]
-5. **`FE 12 VolumeFade`** is scanner-special in the FF8 length table (like a jump) yet has a normal
-   handler; its operand count could not be verified from the table alone (unused). [UNVERIFIED]
-6. **`FE 1C`** (3 events in 117 Tell Me and 313 Love Grows) indexes a table at `0x80051824` and stores
-   a pointer at `player+0x38`; meaning unknown. [UNVERIFIED]
-7. **`0xFE 0B/0C/0E/0F/1A/1B`** exist in the handler table with operand counts but are unused; names
-   unknown. [UNVERIFIED]
-8. **Allocator tie-breaks** (§63.6.3): trace resolution cannot separate "quietest ENVX" from
-   "lowest index among quiet voices"; docs/64 is the authority.
-9. **Alias-track semantics at the note level**: confirmed that the target stream sounds twice; whether
-   the driver *intends* doubling or unison-thickening for every alias song is [INFERRED] from context.
-10. **`0xE0`** sets track flag `0x10000` and is unused; its musical purpose is unknown. [UNVERIFIED]
+### 63.11.1 Closed by this document (with the evidence)
+
+| # | Question | Resolution | Evidence |
+|---|---|---|---|
+| C-01 | Is FF8's note encoding FF7's? | **Yes**, `0x00..0x83` notes (0x83 = B/idx 10), `0x84..0x8E` ties, `0x8F..0x99` rests; plus FF8's explicit-length `0xF0..0xFD` (notes / tie / rest) | §63.3, zero-unknown byte-coverage census |
+| C-02 | Operand map and event sizes for every opcode | **Fully mapped**: 898,564-byte corpus parses with 0 unknowns; decoder sizes equal the driver's own length tables for every non-special opcode | §63.2, `driver_tables.py` |
+| C-03 | Jump offset convention | **LE s16 relative to the operand address**; all 1,255 jump-family destinations land on parsed event starts | §63.7.2, `jump_verify.py` |
+| C-04 | U-13 alias census | **26 alias tracks in 11 songs**, exact groups and target offsets tabulated; detection rule stated; forward-jump variants catalogued | §63.7.4/§63.7.5, `ff8_alias_groups.csv` |
+| C-05 | U-21 slur closure | **Not CC..CD**: `CD` is a `jr $ra` no-op; the lookahead helper clears `track+0x9A` bits 0/2 when the next note-like event is a REST, so the audible span is CC .. next rest (1,572 notes vs 629 for encoded markers) | §63.5.3, `slur_census.py` |
+| C-06 | U-22 direct-art threshold | **No value threshold exists**: A1/FE 0A always resolve to an art id (mappers identity in this corpus; gate flags dormant), FE 14 is the bank slot. Operand sets extracted per song | §63.4.3, `ff8_program_operands.csv`, `ff8_articulation_usage.csv` |
+| C-07 | U-15 table comparison | Duration table identical to FF7; pitch table standard; LFO forms 1..12 identical to the project's FF7 `FORM_01..0C`; forms 0/13/14/15 are FF8-only (0 and 14 are used) | §63.4.6 |
+| C-08 | U-23 tick calibration | **Settled as a calibration factor**: file intent + tags = 240-family (median tag error 0.18 %, round BPM encoding); the oracle advances sequences at the 250-family (direct end-time test: 908 ends at 43.50 s vs 45.18 predicted @240 and 43.37 @250); calibration = oracle × 250/240, verified on 4 independent cases | §63.8.2, `tick_calibration.py`, `tag_compare.py` |
+| C-09 | Do the effect opcodes do what their names say? | Pitch slide (208 Unrest), tremolo (213), pan LFO (301), vibrato (39 songs) all confirmed in traces; noise/pitch-mod/portamento/legato unused or no-op in FF8 | §63.5, §63.10 |
+| C-10 | Which songs use which effects | **Per-song 83 × 42 matrix** produced; exact song lists for slide/tremolo/pan-LFO/slur/vibrato | `ff8_effect_matrix.csv`, §63.5 |
+| C-11 | Is the allocator mandatory? | **Yes**: 14 songs have 25-32 tracks vs 24 voices; traces show 23-24 simultaneous active voices and all 24 voices used | §63.6.2 |
+| C-12 | Alias tracks are real voices | 215 Wounded: 346 trace activations vs 334 predicted by 17 tracks / 9 unique streams | §63.6.4 |
+| C-13 | ADSR command usage | 182 events / 25 songs with operand values; 102's `B1=63`/`AD=32` match the oracle's ADSR2 `0x3F`/ADSR1 `0x20` | §63.5.6, `ff8_adsr_commands.csv` |
+
+### 63.11.2 Still open (and how to close each)
+
+| # | Question | Why it is open | What would close it |
+|---|---|---|---|
+| O-01 | **Whether the retail PS1 hardware runs the sequence at 240 or 250** | Tags are consistent with the documented 240 formula to rounding, so they were most likely computed with it; the oracle advances at 250. Cannot distinguish "ripper used the formula" from "hardware really is 240" with only these fixtures | a hardware audio capture of 908 (song length 45.2 s vs 43.4 s), or a second emulator's trace of 908 |
+| O-02 | Why the oracle's effect clock (240/80 Hz) is not scaled while its sequence clock is 4.17 % fast | Internal inconsistency within one trace; the tick source is host-side (no timer/IRQ programming in the driver image) | PSF-SPU-Player's AKAO/CPU scheduler source, or a stepping debugger run |
+| O-03 | Modulator rate and shape units | Shape waveforms are now known (C-07) but the rate operand's unit (1, 12, 24, 30, 32) and the depth scale are not converted to Hz/cents | trace a single note with a known `B4` setup and measure the PITCH period/amplitude; or read the vibrato handler's accumulator code |
+| O-04 | Vibrato persistence / reset point | No `VibratoOff`, only three depth-0 events; the driver keeps it as track state | A/B a stream with two notes after a vibrato setup and check whether the second note re-attacks with vibrato already applied |
+| O-05 | `0xDD/0xDE/0xDF` depth-fade vs rate-fade | Unused in the retail set; VGMTrans and the driver-code reading disagree | disassemble the three handlers to the field they write (track+0x??) |
+| O-06 | `FE 12 VolumeFade` operand count | Scanner-special in the driver length table and unused | a synthetic stream exercising it in the oracle |
+| O-07 | `FE 1C` meaning | 3 events; docs/64 now reads it as a per-pitch-class transposition table | docs/64 §6.3/§8.5 (driver-code track) |
+| O-08 | `FE 0B/0C/0E/0F/1A/1B` semantics | Unused; operand counts known | docs/64 handler disassembly |
+| O-09 | Allocator tie-break and release-tail window | Trace resolution (60 Hz) too coarse; code read says quietest ENVX, free lowest index | docs/64 (authoritative); a sub-frame trace would confirm |
+| O-10 | Alias-track musical intent | Confirmed the target sounds twice; whether every alias song intends doubling vs unison-thickening is inferred | listening test / bank comparison of the alias programs |
+| O-11 | `0xE0` musical purpose | Sets `track+0x10000` flag; unused | docs/64 handler context |
 
 ---
 
@@ -967,8 +1066,15 @@ All commands assume the repo root, and `$py` is the bundled Python
 # 4b. ADSR command operands per song
 & $py scratch\ff8\seq\adsr_census.py
 
-# 5. direct-articulation usage (A1 / FE 0A / FE 14 / drum kit union)
+# 5. direct-articulation usage (A1 / FE 0A / FE 14 / drum kit union) + U-22 operand histogram
 & $py scratch\ff8\seq\art_refs.py
+
+# 5b. U-23 tick calibration: fixed-interval songs, loop periods, deadline test, tag comparison
+& $py scratch\ff8\seq\tick_calibration.py
+& $py scratch\ff8\seq\tag_compare.py
+
+# 5c. jump-encoding candidates against every parsed event start
+& $py scratch\ff8\seq\jump_verify.py
 
 # 6. dynamic traces (writes + 60 Hz voice snapshots); ~1-3 s wall per song second
 .\scratch\ff8\seq\run_traces.ps1
@@ -998,6 +1104,9 @@ All commands assume the repo root, and `$py` is the bundled Python
 | `scratch/ff8/seq/analyze_trace.py` | per-trace effect signatures (pitch ramps, LFO runs, volume writes) |
 | `scratch/ff8/seq/alloc_report.py`, `alloc_experiments.py` | channel-allocation tables and the pan/tenure/steal experiments |
 | `scratch/ff8/seq/timing_check.py` | decoder timeline vs trace key-on instants |
+| `scratch/ff8/seq/tick_calibration.py` | U-23: fixed-interval and loop-period measurement against both tick models |
+| `scratch/ff8/seq/tag_compare.py` | U-23: all-corpus PSF length-tag comparison under both tick models |
+| `scratch/ff8/seq/jump_verify.py` | jump-encoding candidates scored against every parsed event start |
 | `scratch/ff8/seq/mdis.py` | MIPS disassembler helper for the driver image |
 | `scratch/ff8/seq/ff8_song_pass.csv` | per-song decode validation (all PASS) |
 | `scratch/ff8/seq/ff8_opcode_catalogue.csv`, `ff8_opcode_table.json` | the machine-readable opcode catalogue |
@@ -1005,9 +1114,10 @@ All commands assume the repo root, and `$py` is the bundled Python
 | `scratch/ff8/seq/ff8_loops.csv`, `ff8_tempo.csv`, `ff8_alias_groups.csv`, `ff8_pitch_slides.csv` | structure tables |
 | `scratch/ff8/seq/ff8_slur_spans_corrected.csv`, `ff8_slur_legato_raw.csv` | slur/no-op evidence |
 | `scratch/ff8/seq/ff8_adsr_commands.csv`, `ff8_adsr_commands.json` | ADSR command operands per song/track |
-| `scratch/ff8/seq/ff8_articulation_usage.csv` | direct-articulation vs bank references per song |
+| `scratch/ff8/seq/ff8_articulation_usage.csv`, `ff8_program_operands.csv`, `ff8_articulation_usage.json` | direct-articulation vs bank references; U-22 rule and per-song operand lists |
+| `scratch/ff8/seq/ff8_tick_calibration.csv/.json`, `ff8_tag_compare.csv`, `ff8_jump_verify.json` | U-23/U-15/jump evidence tables |
 | `scratch/ff8/seq/ff8_summary.json`, `ff8_value_survey.json`, `ff8_trace_alloc_summary.json` | headline numbers and operand surveys |
-| `scratch/ff8/traces/*.jsonl` | PSF-SPU-Player traces (register writes + 60 Hz voice snapshots) |
+| `scratch/ff8/traces/*.jsonl` | PSF-SPU-Player traces (register writes + 60 Hz voice snapshots; incl. `908-long.jsonl` for the U-23 end-time test) |
 
 ### 63.13.1 Decoder iterations (what was wrong and how it was caught)
 
