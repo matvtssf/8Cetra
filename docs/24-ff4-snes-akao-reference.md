@@ -1831,3 +1831,36 @@ FF7 bank in place and the FF7 catalogue names the rows, because the FF7 programs
 
 
 
+
+---
+
+## The pan written before a note is in force at that note (2026-10-16)
+
+The user reported, against Zeromus (*The Final Battle*): *"It doesn't sound like the panning is taking
+effect before a note starts, so later in the song when it bounces between the right and left speakers, it
+bounces out of order."*
+
+**The converter was right; the sequencer's order was not.** FF4's `0xF3` pan is written in the stream
+immediately before the note it applies to, and the conversion preserves that: the disassembly of song 7's
+track 1 shows `AA Pan 110`, `Note`, `AA Pan 17`, `Note`, `AA Pan 110`, `Note`, ... on consecutive ticks
+(the `110`/`17` alternation is the hard-R/hard-L bounce). The Player sorted cues within a frame by
+`CueKind` enumerator, and `Pan` sat **after** `NoteOn` in that order, while a note-on latches the track's
+pan from `panOfTrack_`. So every note attacked with the **previous** pan and the new one was stored for
+the next note: the alternation arrived one note late, which is exactly "out of order".
+
+Two changes in `core/include/akseq/play/player.h` / `core/src/play/player.cpp`:
+
+1. `CueKind::Volume` and `CueKind::Pan` now sit **before** `NoteOff`/`NoteOn` in the enum, which is the
+   within-frame application order. Volume had the same ordering defect but was inaudible because its
+   handler also rewrites the sounding voice in the same frame; Pan did not, which is why only panning
+   was heard.
+2. A Pan cue now **writes the voice** rather than only remembering a number, which is what the hardware
+   does (the DSP's per-voice left/right volume registers are plain register writes). This also makes an
+   `0xAB PanFade` move a note already sounding, and keeps the tremolo/pan-LFO modulation bases in step
+   the way the Volume case already did.
+
+Checks: `tests/ff4_import.cpp` [1b] is a fixture-free same-tick Pan+Note check — before the fix all 4
+notes of the alternation were on the wrong side and had the wrong L/R ratio, after it 0/4. Section [8b]
+does the same against the converted song with the Player seeked into the bounce: 18 note-ons checked,
+0 on the wrong side, 0 with the wrong L/R ratio; the expected pan for each note is read from the song's
+own `0xAA` events, not typed in.

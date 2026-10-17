@@ -236,9 +236,15 @@ Frame mixFrame(const ChipState& state) noexcept {
   return mixChain(left, right, state);
 }
 
-void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept {
+void render(ChipState& state, std::int16_t* out, std::size_t frames,
+            std::int16_t* reverbSend) noexcept {
   const unsigned oversample = normalizeOversample(state.oversample);
   state.decimator.ensureConfigured(oversample);
+  // THE SEND BUS IS DECIMATED BY ITS OWN FILTER, pushed in lockstep with the dry path. `configure` is
+  // called through ensureConfigured like the dry one, so a caller that changes the oversampling factor
+  // gets both filters re-selected together - a mismatch would make an all-voices-send bus differ from
+  // the dry output by the filter's transient alone.
+  if (reverbSend != nullptr) state.reverbSendDecimator.ensureConfigured(oversample);
   const unsigned outputRate = state.outputRate == 0 ? kSpuNativeRate : state.outputRate;
   const unsigned internalRate = outputRate * oversample;
 
@@ -251,6 +257,11 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept {
       const std::int32_t noiseSample = state.noise.sample();
       std::int32_t left = 0;
       std::int32_t right = 0;
+      // EON: the same per-voice output, accumulated into a second sum for the voices that send it to
+      // the reverb. `mainVolume` is applied to this sum below exactly as it is to the dry sum, which
+      // is what makes an all-send mask produce a send bus identical to `out` sample for sample.
+      std::int32_t sendLeft = 0;
+      std::int32_t sendRight = 0;
       for (Voice& voice : state.voices) {
         voice.lastVolume = voice.rendered(noiseSample);
         if (!voice.audible()) continue;
@@ -258,6 +269,10 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept {
         const std::int32_t vr = applyVolume(voice.lastVolume, voice.volumeRight.level);
         left += vl;
         right += vr;
+        if (voice.reverbSend) {
+          sendLeft += vl;
+          sendRight += vr;
+        }
         const std::int32_t amp = std::max(std::abs(vl), std::abs(vr));
         if (amp > voice.peakLevel) {
           voice.peakLevel = static_cast<std::int16_t>(std::min(amp, 32767));
@@ -267,6 +282,10 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept {
       // Exactly `oversample` pushes happen per output frame, so the last one always completes a
       // frame and left()/right() are valid when the loop below reads them.
       (void)state.decimator.push(mixed.left, mixed.right);
+      if (reverbSend != nullptr) {
+        const Frame send = mixChain(sendLeft, sendRight, state);
+        (void)state.reverbSendDecimator.push(send.left, send.right);
+      }
 
       // 2. One internal tick of pitch and envelope.
       tickVoices(state, oversample, internalRate);
@@ -277,6 +296,10 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept {
     }
     out[frame * 2] = state.decimator.left();
     out[frame * 2 + 1] = state.decimator.right();
+    if (reverbSend != nullptr) {
+      reverbSend[frame * 2] = state.reverbSendDecimator.left();
+      reverbSend[frame * 2 + 1] = state.reverbSendDecimator.right();
+    }
   }
 }
 

@@ -300,6 +300,140 @@ int main() {
   }
 
   // =============================================================================================
+  // [1b] A PAN WRITTEN BEFORE A NOTE IS IN FORCE AT THAT NOTE.
+  //
+  // THE USER'S REPORT, against Zeromus (FF4's "The Final Battle"): "It doesn't sound like the panning
+  // is taking effect before a note starts, so later in the song when it bounces between the right and
+  // left speakers, it bounces out of order." The FF4 converter writes a `0xF3` pan immediately before
+  // the note it applies to (the disassembly of the converted song shows `AA Pan 110` then `Note` on the
+  // SAME tick, then `AA Pan 17` then `Note` on the next). The Player's within-frame order put
+  // `CueKind::Pan` AFTER `CueKind::NoteOn`, and the note-on latches the track's pan - so every note in
+  // the bounce played with the PREVIOUS pan, which is exactly "out of order": the alternation arrives
+  // one note late, and the first note of the run plays centred.
+  //
+  // THIS SECTION IS FIXTURE-FREE, so it fails on a machine without the ROM. It checks the two facts the
+  // hardware makes true and the old ordering broke:
+  //   * a Pan that shares a frame with a NoteOn is part of the state that NoteOn attacks under;
+  //   * a Pan written during a HELD note moves that note (the DSP's pan is a voice register write, not
+  //     a value latched at key-on - the same reason `CueKind::Volume` updates the sounding voice).
+  // =============================================================================================
+  std::printf("[1b] pan-before-note: a same-tick Pan is in force at the NoteOn\n");
+  {
+    const auto control = [](std::uint32_t offset, std::uint8_t opcode, std::int32_t tick,
+                            std::int32_t value) {
+      akao::Event e = makeEvent(offset, opcode, 1, tick, akao::Category::Control, "Pan");
+      e.operand = value;
+      e.raw[0] = static_cast<std::uint8_t>(value);
+      return e;
+    };
+    const auto play = [](const akao::Sequence& seq, std::vector<akseq::play::Player::CueRecord>* out) {
+      akseq::play::PlayerOptions options;
+      options.playbackSeconds = 0.0;
+      options.fadeSeconds = 0.0;
+      akseq::play::Player player(seq, options);
+      player.startCueTrace();
+      const std::size_t frames = 44100 * 2;
+      std::vector<std::int16_t> pcm(frames * 2, 0);
+      player.render(pcm.data(), frames);
+      std::vector<akseq::play::Player::CueRecord> recs(akseq::play::Player::kCueTraceMaxRead);
+      std::uint64_t cursor = 0;
+      std::uint64_t skipped = 0;
+      std::size_t n = 0;
+      while ((n = player.peekCues(cursor, recs.data(), recs.size(), &cursor, &skipped)) > 0) {
+        out->insert(out->end(), recs.begin(), recs.begin() + static_cast<std::ptrdiff_t>(n));
+        if (n < recs.size()) break;
+      }
+    };
+
+    // ---- (a) SAME-TICK PAN + NOTE -----------------------------------------------------------------
+    // Four notes, each preceded on its OWN tick by the pan it must be played with. The values alternate
+    // 110 (right) and 17 (left) - the Final Battle's bounce - so a one-note-late pan turns R,L,R,L into
+    // C,R,L,R. Nothing here depends on the FF4 converter: it is the Player's ordering, which is where
+    // the defect is.
+    {
+      akao::Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 8192;
+      seq.size = static_cast<std::uint16_t>(8192 - 0x10);
+      akao::Track track;
+      track.offset = 0x20;
+      std::uint32_t offset = 0x20;
+      const int pans[4] = {110, 17, 110, 17};
+      for (int i = 0; i < 4; ++i) {
+        track.events.push_back(control(offset++, 0xAA, i * 48, pans[i]));
+        akao::Event note = noteEvent(offset++, i * 48, 46);
+        note.key = 60;
+        track.events.push_back(note);
+      }
+      track.reachedEnd = true;
+      seq.tracks.push_back(std::move(track));
+
+      std::vector<akseq::play::Player::CueRecord> recs;
+      play(seq, &recs);
+      int noteOns = 0;
+      int wrongSide = 0;
+      int wrongRatio = 0;
+      for (const auto& r : recs) {
+        if (std::string(akseq::play::cueKindName(r.kind)) != "NoteOn") continue;
+        const int expected = pans[noteOns % 4];
+        ++noteOns;
+        const bool wantRightLouder = expected > 64;
+        if (wantRightLouder ? !(r.volumeRight > r.volumeLeft) : !(r.volumeLeft > r.volumeRight)) {
+          ++wrongSide;
+        }
+        // AND THE RATIO, not only the side: the pan is a per-side volume, so 110 must give left/right
+        // = (127-110)/63 = 0.2698 and 17 must give 3.766. A "side" check alone would pass a pan of 65.
+        if (r.volumeLeft > 0 && r.volumeRight > 0) {
+          const double leftGain = expected <= 64 ? 1.0 : (127.0 - expected) / 63.0;
+          const double rightGain = expected >= 64 ? 1.0 : expected / 64.0;
+          const double want = leftGain / rightGain;
+          const double got = static_cast<double>(r.volumeLeft) / static_cast<double>(r.volumeRight);
+          if (std::fabs(got - want) > 0.02) ++wrongRatio;
+        }
+      }
+      std::printf("  same-tick Pan+Note: %d note-on(s), %d with the wrong louder side, %d with the wrong "
+                  "L/R ratio\n", noteOns, wrongSide, wrongRatio);
+      AKSEQ_CHECK_EQ(noteOns, 4);
+      AKSEQ_CHECK_EQ(wrongSide, 0);
+      AKSEQ_CHECK_EQ(wrongRatio, 0);
+    }
+
+    // ---- (b) PAN DURING A HELD NOTE -----------------------------------------------------------------
+    // The voice register is written when the command executes, so a held note moves with it. The old
+    // Pan case only stored `panOfTrack_`, so the note did not move until the NEXT key-on.
+    {
+      akao::Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 8192;
+      seq.size = static_cast<std::uint16_t>(8192 - 0x10);
+      akao::Track track;
+      track.offset = 0x20;
+      std::uint32_t offset = 0x20;
+      track.events.push_back(control(offset++, 0xAA, 0, 64));   // centred
+      akao::Event held = noteEvent(offset++, 0, 400);           // held through the pan
+      held.key = 60;
+      track.events.push_back(held);
+      track.events.push_back(control(offset++, 0xAA, 96, 17));  // left, mid-note (tick 96)
+      track.reachedEnd = true;
+      seq.tracks.push_back(std::move(track));
+      std::vector<akseq::play::Player::CueRecord> recs;
+      play(seq, &recs);
+      bool sawLatePan = false;
+      bool latePanMovedVoice = false;
+      for (const auto& r : recs) {
+        if (std::string(akseq::play::cueKindName(r.kind)) != "Pan") continue;
+        if (r.a != 17) continue;
+        sawLatePan = true;
+        latePanMovedVoice = r.volumeLeft > r.volumeRight;
+      }
+      std::printf("  mid-note Pan: cue seen=%d, the sounding voice moved left=%d\n", sawLatePan ? 1 : 0,
+                  latePanMovedVoice ? 1 : 0);
+      AKSEQ_CHECK(sawLatePan);
+      AKSEQ_CHECK(latePanMovedVoice);
+    }
+  }
+
+  // =============================================================================================
   // [2] THE FF4 BANK: what loops, what it encodes, what a program selects, and what sounds.
   // =============================================================================================
   const std::string romPath = findFf4Rom();
@@ -1563,8 +1697,14 @@ int main() {
       const char* spc;
     };
     // ROM index and snapshot, from the table tests/test_akao_snes.cpp validates.
-    const std::vector<EchoSong> echoSongs = {
-        {39, "08 Fight 1.spc"}, {20, "03 Kingdom Baron.spc"}, {44, "02 Red Wings.spc"}};
+    // Song 7 is Zeromus (The Final Battle): the user's report names its later EchoOffs, and it is the
+    // case where the transitions are NOT one per channel - tracks 0..3 turn their echo off at tick
+    // 11136 and back on at 12288 while tracks 6 and 7 never do, which is exactly the shape a single
+    // song-level switch cannot express and the shape this Player model has to keep apart.
+    const std::vector<EchoSong> echoSongs = {{39, "08 Fight 1.spc"},
+                                             {20, "03 Kingdom Baron.spc"},
+                                             {44, "02 Red Wings.spc"},
+                                             {7, "43 The Final Battle.spc"}};
     const std::filesystem::path spcDir = std::filesystem::path(romPath).parent_path();
     for (const EchoSong& es : echoSongs) {
       const std::filesystem::path spcPath = spcDir / es.spc;
@@ -1650,6 +1790,13 @@ int main() {
       if (es.song == 20) {
         AKSEQ_CHECK((enabling == std::vector<int>{2, 3, 4, 5, 6}));
         AKSEQ_CHECK((disabling == std::vector<int>{0, 1}));
+      }
+      // SONG 7, from its own snapshot's census (`psfinfo --ff4-echo`: EA x10, EB x6): six channels turn
+      // their echo on, and channels 0..3 BOTH enable and disable because they turn it off at one point
+      // and back on later. A model that ORs the channels (or takes the last command) cannot report this.
+      if (es.song == 7) {
+        AKSEQ_CHECK((enabling == std::vector<int>{0, 1, 2, 3, 6, 7}));
+        AKSEQ_CHECK((disabling == std::vector<int>{0, 1, 2, 3, 4, 5}));
       }
       // ONE FOR ONE: no cue is dropped, none is invented, and no two channels share a track.
       // NOTE: a track's first cue may be an `EchoOff` - a channel whose echo is off from the start says
@@ -1755,6 +1902,190 @@ int main() {
       std::printf("  converted Fight 1 through the player after the EchoOffs: reverb %s\n",
                   player.songReverbEnabled() ? "ON" : "OFF");
       AKSEQ_CHECK(player.songReverbEnabled());
+    }
+  }
+
+  // =============================================================================================
+  // [8b] THE FINAL BATTLE'S L/R BOUNCE, THROUGH THE REAL PLAYER.
+  //
+  // The synthetic check in [1b] pins the ordering on a hand-built sequence. This one pins it on the
+  // song the user actually reported: its later section writes `F3` pans immediately before notes on
+  // consecutive ticks, alternating hard right (110) and hard left (17), and that is the passage they
+  // hear "bounce out of order". The check does not hardcode those numbers: it reads the pan and note
+  // events out of the converted sequence, seeks the Player to just before the section, and requires
+  // every note-on's own L/R ratio to be the ratio of the pan written at or before it. A one-note-late
+  // pan fails on every note in the run.
+  // =============================================================================================
+  std::printf("\n[8b] The Final Battle: the L/R bounce is in force at each note it is written before\n");
+  {
+    const auto song = snes::decodeSnesSongToFf7(rom, 7, snes::SnesConvertOptions{});
+    AKSEQ_CHECK(song.ok());
+    if (song.ok()) {
+      // Track 0 is FF4 channel 1, the bouncing lead. Find the run from the pan values themselves:
+      // the first tick where a 0xAA sits on the same tick as a note. (The converter writes the pan
+      // BEFORE the note in the stream, which is preserved; this looks for the same-tick pairing.)
+      struct PanEvent {
+        std::int32_t tick;
+        int pan;
+      };
+      std::vector<PanEvent> pans;
+      std::vector<std::int32_t> noteTicks;
+      for (const auto& e : song.value.tracks.front().events) {
+        if (e.opcode == 0xAA) pans.push_back({e.tick, e.raw[0] & 0x7F});
+        if (e.category == akao::Category::Note) noteTicks.push_back(e.tick);
+      }
+      AKSEQ_CHECK(!pans.empty());
+      AKSEQ_CHECK(!noteTicks.empty());
+      // The bounce is where pans are dense: pick the widest hard L/R alternation on consecutive notes.
+      std::int32_t runStart = -1;
+      for (const PanEvent& p : pans) {
+        if (p.pan <= 32 || p.pan >= 96) {
+          runStart = p.tick;
+          break;
+        }
+      }
+      AKSEQ_CHECK(runStart >= 0);
+
+      akseq::play::PlayerOptions options;
+      options.playbackSeconds = 0.0;
+      options.fadeSeconds = 0.0;
+      akseq::play::Player player(song.value, options);
+      player.seekToTick(runStart > 192 ? runStart - 192 : 0);
+      player.startCueTrace();
+      std::vector<std::int16_t> pcm(44100 * 2 * 8, 0);
+      player.render(pcm.data(), 44100 * 6);
+      std::vector<akseq::play::Player::CueRecord> recs(akseq::play::Player::kCueTraceMaxRead);
+      std::vector<akseq::play::Player::CueRecord> all;
+      std::uint64_t cursor = 0;
+      std::uint64_t skipped = 0;
+      std::size_t n = 0;
+      while ((n = player.peekCues(cursor, recs.data(), recs.size(), &cursor, &skipped)) > 0) {
+        all.insert(all.end(), recs.begin(), recs.begin() + static_cast<std::ptrdiff_t>(n));
+        if (n < recs.size()) break;
+      }
+      // tick -> expected pan (the last pan at or before the tick; 64 is the driver's reset value).
+      const std::int32_t lastNoteTick = *std::max_element(noteTicks.begin(), noteTicks.end());
+      const std::int32_t lastPanTick =
+          pans.empty() ? 0 : std::max_element(pans.begin(), pans.end(),
+                                              [](const PanEvent& a, const PanEvent& b) {
+                                                return a.tick < b.tick;
+                                              })
+                                  ->tick;
+      const std::int32_t panTableEnd = std::max(lastNoteTick, lastPanTick);
+      std::map<std::int32_t, int> panAtTick;
+      for (std::int32_t t = 0; t <= panTableEnd + 1; ++t) {
+        int pan = 64;
+        for (const PanEvent& p : pans) {
+          if (p.tick <= t) pan = p.pan;
+        }
+        panAtTick[t] = pan;
+      }
+      std::map<std::uint64_t, std::int32_t> noteTickForFrame;
+      for (const std::int32_t t : noteTicks) noteTickForFrame[player.frameAtTick(t)] = t;
+
+      std::size_t checked = 0;
+      std::size_t wrongSide = 0;
+      std::size_t wrongRatio = 0;
+      std::string firstWrong;
+      for (const auto& r : all) {
+        if (std::string(akseq::play::cueKindName(r.kind)) != "NoteOn") continue;
+        if (r.track != 0) continue;
+        const auto found = noteTickForFrame.find(r.frame);
+        if (found == noteTickForFrame.end()) continue;
+        const int expected = panAtTick[found->second];
+        ++checked;
+        // PAN 64 IS CENTRED, so neither side is louder and that is the correct outcome - the side test
+        // only has meaning away from centre.
+        const bool centred = expected == 64;
+        const bool wantRight = expected > 64;
+        const bool sideWrong =
+            centred ? !(r.volumeLeft == r.volumeRight)
+                    : (wantRight ? !(r.volumeRight > r.volumeLeft) : !(r.volumeLeft > r.volumeRight));
+        if (sideWrong) {
+          ++wrongSide;
+          if (firstWrong.empty()) {
+            firstWrong = "tick " + std::to_string(found->second) + " pan " + std::to_string(expected) +
+                         " L=" + std::to_string(r.volumeLeft) + " R=" + std::to_string(r.volumeRight);
+          }
+        }
+        if (r.volumeLeft > 0 && r.volumeRight > 0) {
+          const double leftGain = expected <= 64 ? 1.0 : (127.0 - expected) / 63.0;
+          const double rightGain = expected >= 64 ? 1.0 : expected / 64.0;
+          const double got = static_cast<double>(r.volumeLeft) / static_cast<double>(r.volumeRight);
+          if (std::fabs(got - leftGain / rightGain) > 0.02) ++wrongRatio;
+        }
+      }
+      std::printf("  The Final Battle, track 1: %zu note-on(s) checked from tick %d, %zu on the wrong side, "
+                  "%zu with the wrong L/R ratio%s%s\n",
+                  checked, runStart, wrongSide, wrongRatio,
+                  firstWrong.empty() ? "" : "; first wrong: ", firstWrong.c_str());
+      // NON-VACUITY: the run has to be a real alternation, not one pan and silence.
+      AKSEQ_CHECK(checked >= 6);
+      AKSEQ_CHECK_EQ(wrongSide, std::size_t{0});
+      AKSEQ_CHECK_EQ(wrongRatio, std::size_t{0});
+    }
+  }
+
+  // =============================================================================================
+  // [8c] THE FINAL BATTLE'S LATE EOFF, THROUGH THE REAL PLAYER.
+  //
+  // The report: "There's EOFF commands later in the song, I think it takes effect in the PSF exportation
+  // but it's not shutting off the reverb send in the sequencer." [8] proved the file carries one cue per
+  // channel; `reverb_bypass.cpp` [6] proved the engine's send bus is per voice. This closes the loop on
+  // the song itself: seek the Player to just before tick 11136, render past it, and require the four
+  // channels whose own stream wrote `0xC3` there to read dry while the two that never did still read
+  // wet - and the reverse after their `0xC2` at 12288. A song-level OR (the old model) cannot report
+  // both halves at once, so this fails on it.
+  // =============================================================================================
+  std::printf("\n[8c] The Final Battle: the late EchoOffs shut off THEIR channels' sends, not the song\n");
+  {
+    const auto song = snes::decodeSnesSongToFf7(rom, 7, snes::SnesConvertOptions{});
+    AKSEQ_CHECK(song.ok());
+    if (song.ok()) {
+      // What the file says, re-derived from the converted sequence rather than hardcoded.
+      std::set<int> offAt11136;
+      std::set<int> onAt12288;
+      for (std::size_t t = 0; t < song.value.tracks.size(); ++t) {
+        for (const auto& e : song.value.tracks[t].events) {
+          if (e.opcode == 0xC3 && e.tick == 11136) offAt11136.insert(static_cast<int>(t));
+          if (e.opcode == 0xC2 && e.tick == 12288) onAt12288.insert(static_cast<int>(t));
+        }
+      }
+      AKSEQ_CHECK((offAt11136 == std::set<int>{0, 1, 2, 3}));
+      AKSEQ_CHECK((onAt12288 == std::set<int>{0, 1, 2, 3}));
+
+      const auto sendsAfter = [&song](std::int32_t seekTick, double seconds) {
+        akseq::play::PlayerOptions options;
+        options.playbackSeconds = 0.0;
+        options.fadeSeconds = 0.0;
+        akseq::play::Player player(song.value, options);
+        player.seekToTick(seekTick);
+        const std::size_t frames = static_cast<std::size_t>(44100.0 * seconds);
+        std::vector<std::int16_t> pcm(frames * 2, 0);
+        player.render(pcm.data(), frames);
+        std::vector<bool> sends(song.value.tracks.size(), false);
+        for (std::size_t t = 0; t < sends.size(); ++t) sends[t] = player.trackReverbSend(t);
+        return std::pair<bool, std::vector<bool>>{player.songReverbEnabled(), sends};
+      };
+
+      const auto afterOff = sendsAfter(10900, 2.0);
+      const auto afterOn = sendsAfter(12200, 2.0);
+      std::printf("  after tick 11136: song reverb %s, sends by track:", afterOff.first ? "ON" : "OFF");
+      for (std::size_t t = 0; t < afterOff.second.size(); ++t) {
+        std::printf(" %zu:%s", t + 1, afterOff.second[t] ? "on" : "off");
+      }
+      std::printf("\n  after tick 12288: song reverb %s, sends by track:", afterOn.first ? "ON" : "OFF");
+      for (std::size_t t = 0; t < afterOn.second.size(); ++t) {
+        std::printf(" %zu:%s", t + 1, afterOn.second[t] ? "on" : "off");
+      }
+      std::printf("\n");
+      // THE FIX: the four channels that sent EOFF are dry, the two that never did are still wet, and the
+      // global "is the reverb running" answer is still YES because channels 7 and 8 still ask for it.
+      AKSEQ_CHECK(afterOff.first);
+      for (const int t : {0, 1, 2, 3}) AKSEQ_CHECK(!afterOff.second[static_cast<std::size_t>(t)]);
+      for (const int t : {6, 7}) AKSEQ_CHECK(afterOff.second[static_cast<std::size_t>(t)]);
+      // AND THE 0xC2 AT 12288 TURNS THOSE SAME FOUR BACK ON.
+      for (const int t : {0, 1, 2, 3}) AKSEQ_CHECK(afterOn.second[static_cast<std::size_t>(t)]);
     }
   }
 

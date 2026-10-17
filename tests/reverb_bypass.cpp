@@ -164,6 +164,110 @@ int main() {
   check(differingSamples(bypassChunked, dry) == 0,
         "bypassed in CHUNKS == the reverb was never switched on, sample for sample");
 
+  // =============================================================================================
+  // [6] THE REVERB SEND IS PER TRACK: A TRACK'S `0xC3` TAKES ITS OWN AUDIO OUT OF THE WET MIX.
+  //
+  // THE USER'S REPORT, against Zeromus (FF4's "The Final Battle"): "There's EOFF commands later in the
+  // song, I think it takes effect in the PSF exportation but it's not shutting off the reverb send in
+  // the sequencer and that needs to be fixed." They were right, and the sentence names the mechanism:
+  // FF4's `0xEB` clears that CHANNEL's bit in the S-DSP's EON mask, and the conversion writes it as
+  // `0xC3 ReverbOff` on that channel's own track. The file was already right; the ENGINE was not -
+  // `CueKind::Reverb` only kept a song-level `any track asks` flag and the wet input was the FULL dry
+  // mix, so one track's EchoOff changed nothing audible whenever another track still asked.
+  //
+  // WHAT IS MEASURED, and it is an exact equality rather than a spectral estimate: with the reverb
+  // SOLOED (the output is the wet bus only), a render where track 0 plays and sends NOTHING must be
+  // sample-for-sample identical to a render where track 0 never played at all. If track 0 leaks into
+  // the send, the two differ. The third render is the non-vacuity control: with track 0 SENDING, the
+  // same comparison must differ - otherwise the test would pass on a build where the send bus is simply
+  // dead.
+  // =============================================================================================
+  std::printf("\n    [6] per-track reverb send: a track with 0xC3 does not reach the wet bus\n");
+  {
+    // 0 is "track 0 sends nothing" (0xC3 at tick 0), 1 is "track 0 sends" (0xC2 at tick 0), and 2 is
+    // "track 0 never played" - the reference the first must equal when only the send matters.
+    const auto renderTwoTracks = [](int shape) {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 8192;
+      seq.size = 8192 - 0x10;
+      seq.reverbType = 3;  // Studio Large
+      std::uint32_t offset = 0x20;
+      auto note = [&offset](std::int32_t tick, int key) {
+        Event e;
+        e.offset = offset++;
+        e.opcode = 0x0B;
+        e.category = Category::Note;
+        e.mnemonic = "Note";
+        e.tick = tick;
+        e.duration = 384;  // 4 s at 120 BPM: the whole render
+        e.deltaTime = 384;
+        e.key = key;
+        return e;
+      };
+      Track first;
+      first.offset = offset++;
+      if (shape != 2) {
+        first.events.push_back(control(offset++, shape == 0 ? 0xC3 : 0xC2, 0, 0, 0));
+        first.events.push_back(note(0, 48));  // low note, distinct from track 1's
+      }
+      first.reachedEnd = true;
+      Track second;
+      second.offset = offset++;
+      second.events.push_back(control(offset++, 0xC2, 0, 0, 0));
+      // 0xEA ReverbDepth: a 16-bit little-endian depth. Full wet, so the wet bus is a large signal.
+      Event depth;
+      depth.offset = offset++;
+      depth.opcode = 0xEA;
+      depth.operandBytes = 2;
+      depth.category = Category::Control;
+      depth.mnemonic = "ReverbDepth";
+      depth.tick = 0;
+      depth.raw[0] = 0x00;
+      depth.raw[1] = 0x28;  // 10240, the player's full-wet depth
+      depth.operand = 10240;
+      second.events.push_back(depth);
+      second.events.push_back(note(0, 84));  // high note
+      second.reachedEnd = true;
+      seq.tracks.push_back(std::move(first));
+      seq.tracks.push_back(std::move(second));
+
+      akseq::play::PlayerOptions options;
+      options.playbackSeconds = 0.0;
+      options.fadeSeconds = 0.0;
+      akseq::play::Player player(seq, options);
+      player.setReverbSoloed(true);  // the output IS the wet bus
+      std::vector<std::int16_t> pcm(frames * 2, 0);
+      player.render(pcm.data(), frames);
+      return pcm;
+    };
+    const std::vector<std::int16_t> trackOff = renderTwoTracks(0);
+    const std::vector<std::int16_t> trackOn = renderTwoTracks(1);
+    const std::vector<std::int16_t> trackAbsent = renderTwoTracks(2);
+
+    // NON-VACUITY: the soloed wet bus is audible in the reference.
+    double energy = 0.0;
+    for (const std::int16_t s : trackAbsent) energy += static_cast<double>(s) * static_cast<double>(s);
+    std::printf("    [6a] reference wet energy %.3e (must be audible)\n", energy);
+    check(energy > 0.0, "the soloed reverb bus carries the sending track's audio");
+
+    // THE FIX. Before it, `trackOff` and `trackAbsent` differed on every sample where the low note's
+    // reverb was present, because the whole dry mix fed the reverb.
+    std::printf("    [6b] track 0 sends NOTHING vs track 0 absent: %zu of %zu samples differ\n",
+                differingSamples(trackOff, trackAbsent), frames * 2);
+    check(differingSamples(trackOff, trackAbsent) == 0,
+          "a track's EchoOff removes it from the wet bus - the wet render equals a render without it");
+
+    // AND THE CONTROL: with track 0 SENDING, the two must NOT be the same. If this check fails, the
+    // equality above is vacuous (the send bus is dead and every shape sounds alike).
+    std::printf("    [6c] track 0 SENDS vs track 0 absent: %zu of %zu samples differ\n",
+                differingSamples(trackOn, trackAbsent), frames * 2);
+    check(differingSamples(trackOn, trackAbsent) > frames * 2 / 5,
+          "when the track DOES ask for echo, its audio IS on the wet bus");
+    check(differingSamples(trackOn, trackOff) > frames * 2 / 5,
+          "0xC2 and 0xC3 on the same track produce different wet audio");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

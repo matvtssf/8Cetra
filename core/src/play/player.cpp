@@ -165,6 +165,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // `oversample` is deliberately NOT set here. It is configuration for a caller that wants the quality
   // trade (`kDefaultOversample` is 2), and hard-coding it in the Player would take that switch away.
   chip_.outputRate = options.sampleRate;
+  // The reverb send scratch bus is allocated ONCE, here, so the render path only ever writes into it.
+  // See the member's comment for why it is not an inline array.
+  reverbSendBus_.assign(kReverbSendChunkFrames * 2, 0);
   isOwa_ = (sequence.id == 82);
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;
@@ -199,6 +202,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   voiceOfTrack_.resize(trackCount);
   gainOfTrack_.assign(trackCount, kVolumeUnity);
   panOfTrack_.assign(trackCount, 64);
+  // NO TRACK SENDS TO THE REVERB UNTIL ITS OWN 0xC2 SAYS SO, which is the cleared EON the conversion's
+  // tracks 5/6 rely on (they open with a 0xC3). Sized here so the cue handler and the getter never have
+  // to grow it mid-render.
+  reverbOnOfTrack_.assign(trackCount, false);
   for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = static_cast<std::uint8_t>(i);
   // THE OVERLAY LAYER STARTS CLOSED ON EVERY TRACK. 0xF4 is the only thing that opens one, so a song
   // without it - which is every song in the collection except 104 Anxious Heart - takes exactly the code
@@ -1283,6 +1290,13 @@ void Player::applyRewind() noexcept {
   pitchModMask_ = 0;
   chip_.setNoiseMask(0);
   chip_.setPitchModulationMask(0);
+  // THE ECHO SEND IS A REGISTER TOO. A rewind restarts the song, and a track that had turned its echo
+  // off by the end would otherwise still be dry at the start (or wet, in the other direction). Cleared
+  // here; the cues replayed from tick 0 are what set it back.
+  std::fill(reverbOnOfTrack_.begin(), reverbOnOfTrack_.end(), false);
+  songReverbEnabled_ = false;
+  reverb_.setEnabled(false);
+  chip_.setReverbSendMask(0);
   refreshModulationArmed();
   for (auto& voice : chip_.voices) {
     voice.on = false;
@@ -1291,6 +1305,7 @@ void Player::applyRewind() noexcept {
     voice.history = chip::spu::History{};
     voice.loop = chip::spu::LoopState{};
     voice.hasSamples = false;
+    voice.reverbSend = false;
   }
   // AND THE OUTPUT STAGE. It is NOT per-voice - the decimation delay line, the chip clock's carried
   // remainder and the noise shift register still hold samples from the pass that just ended, so a
@@ -1374,22 +1389,25 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     // the live cue path and the seek/loop state replay call. Putting it anywhere else is how a seek
     // ends up restoring the instrument and the vibrato but not the reverb.
     case CueKind::Reverb:
-      // PER TRACK, THEN OR'D - and the reason is the driver's own behaviour, measured. `0xC2`/`0xC3`
-      // name a TRACK and the real FF7 driver sets the echo-send (EON) bit of that track's VOICE: a stock
-      // FF7 song carries one `0xC2` per track, and the driver's EON mask grows bit by bit as the voices
-      // key on. A converted FF4 song whose per-channel echo was collapsed into ONE song-level cue left
-      // the reverb fed by a single voice (measured: EON = {0, 1} where the stock song reaches 0x7FFF).
+      // `0xC2`/`0xC3` name a TRACK, and the real FF7 driver sets the echo-send (EON) bit of that track's
+      // VOICE: a stock FF7 song carries one `0xC2` per track, and the driver's EON mask grows bit by bit
+      // as the voices key on. TWO FACTS FOLLOW, and the old comment here stopped after the first:
       //
-      // The reverb here is a global effect on the summed mix, so this engine hears the effect whenever
-      // ANY track asks for it - which is the same answer the converter's old song-level union produced,
-      // now computed as it happens rather than baked into one track's stream. That is what lets the file
-      // carry the per-track form the driver needs while this engine hears the same thing it did before.
+      //   * whether the reverb unit RUNS at all is the OR across tracks (`songReverbEnabled_`);
+      //   * the WET INPUT is per voice - only the voices whose own bit is set feed it. The engine used
+      //     to take the full dry mix as the reverb input, so one channel's EchoOff was inaudible while
+      //     any other channel still asked for echo. That is the user's "it's not shutting off the
+      //     reverb send in the sequencer", on The Final Battle's late `EB`s.
+      //
+      // Both are updated here and the per-voice half is applied by `applyTrackReverbSend`, so the seek /
+      // loop replay (which calls this function) restores the same registers the live path set.
       if (cue.a == 0 || cue.a == 1) {
         if (cue.track >= 0) {
           if (static_cast<std::size_t>(cue.track) >= reverbOnOfTrack_.size()) {
             reverbOnOfTrack_.resize(static_cast<std::size_t>(cue.track) + 1, false);
           }
           reverbOnOfTrack_[static_cast<std::size_t>(cue.track)] = (cue.a == 1);
+          applyTrackReverbSend(static_cast<std::size_t>(cue.track));
         }
         songReverbEnabled_ = std::any_of(reverbOnOfTrack_.begin(), reverbOnOfTrack_.end(),
                                          [](bool on) { return on; });
@@ -1704,6 +1722,31 @@ void Player::applyOverlayBalance(std::size_t track) noexcept {
   layerVoice.volumeRight.level = side(secondaryGain, rightGain);
 }
 
+// THE PER-TRACK ECHO SEND, ON EVERY VOICE THE TRACK OWNS. `0xC2`/`0xC3` name a track; the chip's EON
+// register names voices. This is the one place that translation happens, so the live cue, the seek /
+// loop state replay and the note-on all put the same bit on the same voices.
+//
+// ALL THREE VOICES, not just the primary: a track can alternate its notes between two voices (0xF8) and
+// can key a second layer (0xF4), and the reverb send belongs to the TRACK - the driver's EON bit is set
+// per channel, whichever SPU voice that channel's note happens to occupy. Setting only
+// `voiceOfTrack_[track]` would leave a layer wet when its track had asked to be dry.
+void Player::applyTrackReverbSend(std::size_t track) noexcept {
+  if (track >= reverbOnOfTrack_.size()) return;
+  const bool on = reverbOnOfTrack_[track];
+  const std::size_t primary = track < voiceOfTrack_.size() ? voiceOfTrack_[track] : 0xFF;
+  if (primary < chip_.voices.size()) chip_.voices[primary].reverbSend = on;
+  if (track < alternateVoiceOfTrack_.size()) {
+    const std::uint8_t alt = alternateVoiceOfTrack_[track];
+    if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) chip_.voices[alt].reverbSend = on;
+  }
+  if (track < overlayVoiceOfTrack_.size()) {
+    const std::uint8_t layer = overlayVoiceOfTrack_[track];
+    if (layer != kNoOverlayVoice && layer < chip::spu::kVoiceCount) {
+      chip_.voices[layer].reverbSend = on;
+    }
+  }
+}
+
 // ============================================================================
 // THE CUE TRACE (docs/47 §2.3) — what the render thread emitted, frame-stamped
 // ============================================================================
@@ -1714,8 +1757,8 @@ void Player::applyOverlayBalance(std::size_t track) noexcept {
 namespace {
 constexpr const char* kCueKindNames[] = {
     "Program",        "Adsr",           "Drum",          "OverlayOff",    "OverlayOn",
-    "OverlayBalance", "AlternateVoiceOff", "AlternateVoiceOn", "NoteOff",   "NoteOn",
-    "Volume",         "Pan",            "Tempo",         "Vibrato",       "VibratoOff",
+    "OverlayBalance", "AlternateVoiceOff", "AlternateVoiceOn", "Volume",    "Pan",
+    "NoteOff",        "NoteOn",         "Tempo",         "Vibrato",       "VibratoOff",
     "Tremolo",        "TremoloOff",     "VibratoDepth",  "TremoloDepth",  "Reverb",
     "PitchSlide",     "PanLfo",         "PanLfoOff",     "PanLfoDepth",   "Tuning",
     "NoiseOn",        "NoiseOff",       "PitchModOn",    "PitchModOff",   "NoiseClock",
@@ -2004,6 +2047,9 @@ void Player::apply(const Cue& cue) noexcept {
           break;
         }
         overlayVoiceOfTrack_[cue.track] = static_cast<std::uint8_t>(chosen);
+        // A LAYER ALLOCATED AFTER THE TRACK'S LAST 0xC2/0xC3 has to inherit that track's send bit, or
+        // an Anxious-Heart-style layer opened late in a dry section would still feed the reverb.
+        applyTrackReverbSend(cue.track);
       }
       break;
     }
@@ -2225,6 +2271,11 @@ void Player::apply(const Cue& cue) noexcept {
       voice.volumeRight.level =
           std::clamp(static_cast<std::int32_t>(static_cast<double>(primaryGain) * rightGain), 0,
                      kVolumeUnity);
+      // THE SEND IS A VOICE REGISTER TOO, so a note keyed on a voice that was claimed after the track's
+      // last `0xC2`/`0xC3` still gets the track's current state. (The cue path sets it on the voices
+      // that existed when the command arrived; this covers one claimed later - the on-demand primary
+      // allocation, the 0xF8 alternate, and a layer keyed at the end of the frame.)
+      voice.reverbSend = cue.track < reverbOnOfTrack_.size() && reverbOnOfTrack_[cue.track];
       voice.keyOn(chip_.ram);
       // ---- THE SECOND LAYER: its own chip voice, its own articulation -----------------------------
       //
@@ -2264,6 +2315,8 @@ void Player::apply(const Cue& cue) noexcept {
         layer.volumeRight.level =
             std::clamp(static_cast<std::int32_t>(static_cast<double>(secondaryGain) * rightGain), 0,
                        kVolumeUnity);
+        // THE LAYER IS THE SAME TRACK, so it carries the same EON bit (see applyTrackReverbSend).
+        layer.reverbSend = cue.track < reverbOnOfTrack_.size() && reverbOnOfTrack_[cue.track];
         layer.keyOn(chip_.ram);
       }
       if (layered && bank_ && !bank_->empty()) {
@@ -2284,6 +2337,7 @@ void Player::apply(const Cue& cue) noexcept {
           layer.volumeRight.level =
               std::clamp(static_cast<std::int32_t>(static_cast<double>(secondaryGain) * rightGain), 0,
                          kVolumeUnity);
+          layer.reverbSend = cue.track < reverbOnOfTrack_.size() && reverbOnOfTrack_[cue.track];
           layer.keyOn(chip_.ram);
         }
       }
@@ -2394,9 +2448,43 @@ void Player::apply(const Cue& cue) noexcept {
       if (overlayOnOfTrack_[cue.track]) applyOverlayBalance(cue.track);
       break;
     }
-    case CueKind::Pan:
+    case CueKind::Pan: {
+      // A PAN IS A VOICE-REGISTER WRITE, NOT A VALUE LATCHED AT KEY-ON, and it is applied here for that
+      // reason as well as for the ordering fix above it. Storing the track's pan alone was enough for the
+      // NEXT note and did nothing to a note already sounding, so a `0xAB PanFade` (which the Player emits
+      // as a run of Pan cues) never moved the note it was fading, and the `0xAA` written immediately before
+      // a `Note` was still applied after the note had latched the old pan: The Final Battle's L/R bounce
+      // arrived one note late, which is the user's "it bounces out of order". This mirrors the Volume case
+      // below, including the modulation bases, because a tremolo or pan LFO recomputes both sides from them.
       panOfTrack_[cue.track] = std::clamp(cue.a, 0, 127);
+      const std::int32_t pan = panOfTrack_[cue.track];
+      const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
+      const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+      const std::int32_t gain = gainOfTrack_[cue.track];
+      const auto side = [gain](double scale) {
+        return std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * scale), 0,
+                          kVolumeUnity);
+      };
+      if (voiceIndex < chip_.voices.size()) {
+        auto& sounding = chip_.voices[voiceIndex];
+        sounding.volumeLeft.level = side(leftGain);
+        sounding.volumeRight.level = side(rightGain);
+        voiceBaseLeft_[cue.track] = sounding.volumeLeft.level;
+        voiceBaseRight_[cue.track] = sounding.volumeRight.level;
+      }
+      // THE ALTERNATE VOICE THE TRACK ALTERNATES ONTO (0xF8) holds the note that is sounding from the
+      // OTHER side of the pair, so it gets the same two levels and its own modulation bases.
+      const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
+      if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+        auto& alternate = chip_.voices[alt];
+        alternate.volumeLeft.level = side(leftGain);
+        alternate.volumeRight.level = side(rightGain);
+        altVoiceBaseLeft_[cue.track] = alternate.volumeLeft.level;
+        altVoiceBaseRight_[cue.track] = alternate.volumeRight.level;
+      }
+      if (overlayOnOfTrack_[cue.track]) applyOverlayBalance(cue.track);
       break;
+    }
     case CueKind::Vibrato:
     case CueKind::VibratoOff:
     case CueKind::Tremolo:
@@ -2527,6 +2615,10 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
     voice.history = chip::spu::History{};
     voice.loop = chip::spu::LoopState{};
     voice.hasSamples = false;
+    // EON is per-voice state the replay below re-establishes from the `0xC2`/`0xC3` cues already
+    // passed; leaving the previous pass's bits would keep a channel wet that turned dry at the loop
+    // point. The per-track flags and the song-level enable are cleared with it further down.
+    voice.reverbSend = false;
   }
   // AND THE OUTPUT STAGE, which is NOT per-voice: the decimation delay line, the chip clock's carried
   // remainder and the noise shift register hold samples from the pass that just ended. Without this
@@ -2850,6 +2942,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
           static_cast<std::int32_t>(static_cast<double>(secondaryGain) * leftGain), 0, kVolumeUnity);
       layerVoice.volumeRight.level = std::clamp(
           static_cast<std::int32_t>(static_cast<double>(secondaryGain) * rightGain), 0, kVolumeUnity);
+      layerVoice.reverbSend = t < reverbOnOfTrack_.size() && reverbOnOfTrack_[t];
       layerVoice.keyOn(chip_.ram);
     }
     std::size_t chunk = frames - done;
@@ -2860,6 +2953,11 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       }
     }
     if (chunk == 0) chunk = 1;  // never spin on a cue we just applied
+    // THE WET SEND BUS IS ONE CHUNK AHEAD, NOT ONE SONG AHEAD. `reverbSendBus_` is a member sized for
+    // `kReverbSendChunkFrames`, so a long cue-free stretch is rendered in pieces of at most that many
+    // frames. The chip is chunk-invariant (test_spu_determinism) and the reverb processes one frame at a
+    // time from its own state, so this is the same audio - it just bounds the scratch buffer.
+    chunk = std::min<std::size_t>(chunk, kReverbSendChunkFrames);
     // Modulation is applied once per step, and a step of a whole cue-length chunk would be slower
     // than the vibrato it is meant to produce - a 5 Hz wave sampled every 250 ms is not a wave.
     if (modulationArmed_.load(std::memory_order_relaxed)) {
@@ -2879,7 +2977,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
           static_cast<std::size_t>(totalFrames_ - (elapsedFrames_ + done));
       chunk = std::min<std::size_t>(chunk, std::max<std::size_t>(remaining, 1));
     }
-    chip::spu::render(chip_, interleaved + done * 2, chunk);
+    chip::spu::render(chip_, interleaved + done * 2, chunk, reverbSendBus_.data());
     // THE BYPASS IS RE-ASSERTED EVERY CHUNK, NOT READ ONCE PER render() CALL.
     //
     // It used to be checked once, at the top of this function, which made it a no-op for any 0xC2 the
@@ -2902,18 +3000,25 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     } else {
       reverb_.setEnabled(songReverbEnabled_);
     }
-    // The reverb runs over the SUMMED voices, which is what the hardware does - it is a global effect
-    // on the SPU's output, not a per-voice one. Added to the dry signal and clamped, because the wet
-    // can push a loud passage past full scale and wrapping there would be audible as a click rather
-    // than as clipping.
+    // THE REVERB INPUT IS THE SEND BUS, NOT THE DRY MIX. This is the per-voice EON the report was
+    // about: a voice whose track sent `0xC3` contributes nothing here while the voices that still send
+    // keep their tail, which is what the file already says and what the hardware does. With every voice
+    // sending, the bus equals the dry mix sample for sample (see `chip::spu::render`), so songs that
+    // never turn echo off sound exactly as they did before.
+    //
+    // The effect itself is still global - it is one network on the summed send - and the dry signal is
+    // added back per frame and clamped, because the wet can push a loud passage past full scale and
+    // wrapping there would be audible as a click rather than as clipping.
     if (reverb_.enabled()) {
       std::int16_t* out = interleaved + done * 2;
+      const std::int16_t* send = reverbSendBus_.data();
       for (std::size_t f = 0; f < chunk; ++f) {
         const float dryL = static_cast<float>(out[f * 2]) / 32768.0f;
         const float dryR = static_cast<float>(out[f * 2 + 1]) / 32768.0f;
         float wetL = 0.0f;
         float wetR = 0.0f;
-        reverb_.process(dryL, dryR, &wetL, &wetR);
+        reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
+                        static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
         const float mixL = soloed ? wetL : (dryL + wetL);
         const float mixR = soloed ? wetR : (dryR + wetR);
         out[f * 2] = static_cast<std::int16_t>(std::clamp(
@@ -2926,10 +3031,10 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       // does not start with a step change - and so the downsampler's window is warm.
       float wetL = 0.0f;
       float wetR = 0.0f;
-      std::int16_t* out = interleaved + done * 2;
+      const std::int16_t* send = reverbSendBus_.data();
       for (std::size_t f = 0; f < chunk; ++f) {
-        reverb_.process(static_cast<float>(out[f * 2]) / 32768.0f,
-                        static_cast<float>(out[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
+        reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
+                        static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
       }
     }
     done += chunk;

@@ -669,6 +669,14 @@ class Player {
   // conversion could not produce. The render thread owns the value; a check reads it single-threaded
   // after a render, which is the only way it may be read.
   [[nodiscard]] bool songReverbEnabled() const noexcept { return songReverbEnabled_; }
+  // WHETHER A TRACK'S ECHO SEND IS ON, i.e. its own EON bit - the per-channel half of the reverb that
+  // `songReverbEnabled` deliberately reduces to an OR. Exposed for the FF4 check that renders past The
+  // Final Battle's EchoOffs: the four channels that sent `0xEB` must read false while the two that
+  // never did must still read true, which no single global flag can report. Render thread owns the
+  // value; a check reads it single-threaded after a render, like `songReverbEnabled` above.
+  [[nodiscard]] bool trackReverbSend(std::size_t track) const noexcept {
+    return track < reverbOnOfTrack_.size() && reverbOnOfTrack_[track];
+  }
 
   void releaseAllVoices(double seconds) noexcept {
     ringOutSeconds_.store(seconds, std::memory_order_relaxed);
@@ -727,7 +735,19 @@ class Player {
     // because they put the F5 at tick 24, which is a case the song never exercises.
     OverlayOff, OverlayOn, OverlayBalance,
     AlternateVoiceOff, AlternateVoiceOn,
-    NoteOff, NoteOn, Volume, Pan, Tempo,
+    // VOLUME AND PAN COME BEFORE THE NOTES, because a note-on LATCHES both of them from the track's
+    // state (`apply()`'s NoteOn case reads `gainOfTrack_` and `panOfTrack_`). They used to sit after
+    // `NoteOn`, which is a one-note-late every time a sequence writes the control on the same tick as
+    // the note it applies to - and that is exactly how FF4 writes a pan. The user's report: "It doesn't
+    // sound like the panning is taking effect before a note starts, so later in the song when it
+    // bounces between the right and left speakers, it bounces out of order" (The Final Battle, whose
+    // converted stream is `AA Pan 110`, `Note`, `AA Pan 17`, `Note`, ... on consecutive ticks). The
+    // note attacks with the PREVIOUS pan and the new one is stored for the next note, so the L/R
+    // alternation arrives shifted by one note. Volume had the same ordering but was inaudible because
+    // its cue also rewrites the sounding voice in the same frame; Pan did not, so it was heard.
+    //
+    // `NoteOff` still precedes `NoteOn`, for the reason spelled out above.
+    Volume, Pan, NoteOff, NoteOn, Tempo,
     // Modulation. Appended rather than inserted: the enum order IS the within-frame application
     // order, and the note ordering above it is deliberate and load-bearing.
     //
@@ -848,6 +868,11 @@ class Player {
   // Write the current balance into the voices that are ALREADY sounding, so an 0xF7 fade is audible on a
   // held note rather than only from the next note-on.
   void applyOverlayBalance(std::size_t track) noexcept;
+  // PUT A TRACK'S ECHO-SEND STATE ONTO THE CHIP'S EON BITS. One implementation, called by the `0xC2`/
+  // `0xC3` cue, by the note-on (a voice may be claimed after the cue), and by the seek/loop state replay,
+  // so the register cannot be right in one path and stale in another. The voices a track owns are its
+  // primary, its alternate (0xF8) and its overlay layer - all three belong to the same track.
+  void applyTrackReverbSend(std::size_t track) noexcept;
   std::vector<Cue> cues_;
   std::size_t nextCue_ = 0;
   // ---- THE CUE TRACE RING (docs/47 §2.3) ---------------------------------------------------------
@@ -1139,8 +1164,27 @@ class Player {
   // THE SONG'S REVERB IS THE OR OF THESE. `0xC2`/`0xC3` name a track and the real driver sets that
   // track's voice's echo-send bit, so the per-track flags are what the sequence actually says; the
   // global effect this engine runs is on whenever any of them is. See the case in `applyModulationCue`.
+  //
+  // AND THE SEND ITSELF IS PER VOICE, not the union. The OR above only decides whether the reverb unit
+  // runs at all; the WET INPUT is the chip's send bus, summed over the voices whose EON bit is set
+  // (`chip::spu::Voice::reverbSend`, driven by these same cues). That distinction is the user's second
+  // report - "it's not shutting off the reverb send in the sequencer": with the wet input taken from the
+  // full dry mix, one channel's `0xC3` changed nothing audible while another channel still asked for
+  // echo. The bus is in `ChipState::reverbSendMask` / the per-voice bit; `applyTrackReverbSend` is the
+  // one place a track's flag becomes that bit.
   std::vector<bool> reverbOnOfTrack_;
   bool songReverbEnabled_ = false;
+  // THE WET SEND BUS FOR ONE CHUNK, filled by `chip::spu::render`'s `reverbSend` out-parameter and
+  // consumed by the reverb pass in the same iteration. `render()` caps a chunk at
+  // `kReverbSendChunkFrames` to fit it.
+  //
+  // ON THE HEAP, like the cue-trace rings above and for the same measured reason: `Player` is constructed
+  // on the STACK in several tests, and adding an inline array here for the same data is what made
+  // `playback_window` die with 0xC00000FD (STATUS_STACK_OVERFLOW) before its first printf - a pre-main
+  // looking crash that is really a constructor frame larger than the 1 MB default stack. Allocated once
+  // in the constructor, so the audio path never allocates.
+  static constexpr std::size_t kReverbSendChunkFrames = 4096;
+  std::vector<std::int16_t> reverbSendBus_;
   // The ring-out, written by the UI thread and applied by the device thread.
   std::atomic<bool> ringOutRequested_{false};
   std::atomic<bool> ringOutActive_{false};

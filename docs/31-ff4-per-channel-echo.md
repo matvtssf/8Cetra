@@ -656,7 +656,16 @@ so nothing is coloured) and larger for the two set-1 songs, whose whole characte
 
 ---
 
-## 6. THE DESIGN — **NOT APPLIED**
+## 6. THE DESIGN — **APPLIED 2026-10-16** (the per-voice send described here, with one simplification)
+
+> **STATUS.** Everything below was written as a specification in the round that only converted the
+> commands per track. The engine half (options (a)+(b2)) shipped on 2026-10-16 after the user reported
+> the audible consequence: *"There's EOFF commands later in the song, I think it takes effect in the PSF
+> exportation but it's not shutting off the reverb send in the sequencer."* See **§6.4** for what
+> shipped, the measurements, and the one place this document's earlier assumption was wrong (the PSX SPU
+> DOES have a per-voice reverb-enable register — EON is `1F801D98h/9Ah`, the exact analogue of the S-DSP's
+> `$4D` — so no new format cue was needed after all: the existing per-track `0xC2`/`0xC3` are the register
+> writes).
 
 Nothing below has been implemented. `core/src/play/player.cpp` and everything under `ui/` belong to
 another writer active in this session; this section is the specification, not the change.
@@ -818,6 +827,43 @@ distribution is (a)'s. They are complements, not alternatives.
    specifically. That is a separate, cheap decision and it is **NOT APPLIED** here.
 
 ---
+
+### 6.4 WHAT SHIPPED (2026-10-16) — the per-voice send, and the measurement that pins it
+
+**The engine change, in the register's own terms.** The PSX SPU has a per-voice EON bit
+(`1F801D98h/9Ah`, 24 bits, bit N = voice N feeds the reverb input) — this document's §6.1 said the PSX
+had no such bit and that a "send level" would be our own model. That sentence was wrong, and it is
+recorded here rather than quietly deleted: the bit exists, and the FF7 driver's per-track `0xC2`/`0xC3`
+write exactly it. So the conversion needed **no new opcode**; the file already carried the correct
+per-track commands, and the defect was entirely in the engine.
+
+What changed:
+
+| file | change |
+|---|---|
+| `core/include/akseq/chip/spu_voice.h` | `Voice::reverbSend` (the EON bit); `ChipState::reverbSendMask` + `setReverbSendMask`; a second `Decimator` for the send bus; `render()` gained an optional `reverbSend` out-parameter. |
+| `core/src/chip/spu_voice.cpp` | `render()` sums a **send bus** over the voices with EON set, applies the main volume to it exactly as to the dry mix, and decimates it in lockstep with the dry path. With every voice sending, the bus is **sample-for-sample the dry output**, so songs that never turn echo off are bit-identical to before. |
+| `core/src/play/player.cpp` | the `0xC2`/`0xC3` cue sets the track flag **and** the voices' EON bits (`applyTrackReverbSend`, which covers the primary, the 0xF8 alternate and the 0xF4 layer); a note-on latches the track's current bit onto whichever voice it keys; seek/loop replay and rewind restore the bits; the reverb input is now the send bus instead of the full dry mix. |
+| `core/include/akseq/play/player.h` | `Player::trackReverbSend(track)` — the per-track getter a check can read, beside `songReverbEnabled()` which stays the OR (does the effect run at all). |
+
+**The measurements.** New checks, each shown to fail against the old engine:
+
+* `tests/reverb_bypass.cpp` [6]: reverb soloed, so the output IS the wet bus. Two tracks sound, track 0
+  opens with `0xC3`, track 1 with `0xC2`. With the fix, the render is **identical sample-for-sample**
+  to a render in which track 0 never played — 0 of 176400 samples differ; before the fix **174212 of
+  176400 differed**, i.e. track 0 was in the wet mix. The non-vacuity control (track 0 with `0xC2`
+  instead) differs on 174212 samples, so the equality is not a dead bus.
+* `tests/ff4_import.cpp` [8c]: **The Final Battle** converted from the cartridge, Player seeked to tick
+  10900 and rendered past 11136. The four channels whose own stream carries `0xC3` at 11136 read
+  `trackReverbSend == false`, channels 7–8 (which never sent `EB`) still read `true`, and the song-level
+  OR still reads ON; after the `0xC2` at 12288 the same four read true again. A single global switch
+  cannot report both halves at once, which is exactly the old-model failure.
+* The existing per-track-cue pin ([8]) now also covers song 7: enables `{0,1,2,3,6,7}`, disables
+  `{0,1,2,3,4,5}` — re-derived from the SPC snapshot's own `EA`/`EB` census, not copied.
+
+**Full bar at the time of shipping:** `ctest --test-dir build-ui` 85/85 pass (the one mid-round
+`playback_window` SEGFAULT was the send-bus scratch array making `sizeof(Player)` too large for a stack
+construction — it is a heap vector now, with the reason recorded at the member).
 
 ## 7. WHAT IS STILL UNKNOWN
 

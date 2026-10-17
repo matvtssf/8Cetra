@@ -101,6 +101,12 @@ struct Voice {
   // PMON, 1F801D90h/92h: modulate this voice's step by the voice below it. Bit 0 is unused on
   // hardware (voice 0 has no predecessor) and is ignored by ChipState::setPitchModulationMask.
   bool pitchModulation = false;
+  // EON, 1F801D98h/9Ah: does THIS voice's output feed the reverb input? One bit per voice, like NON
+  // and PMON - the PSX's reverb is a global network but the SEND is per voice, which is the register
+  // the FF7 driver's per-track `0xC2`/`0xC3` set. Defaults to false, matching a cleared EON at reset;
+  // `keyOn` deliberately keeps it, because the register is a register and not note state. The Player
+  // sets it from each track's `0xC2`/`0xC3` cues (a track = a voice in this model).
+  bool reverbSend = false;
 
   // --- running state ---
   Envelope envelope{};
@@ -207,8 +213,14 @@ struct ChipState {
   NoiseGenerator noise{};
   std::uint32_t noiseMask = 0;      // NON: one bit per voice, 1F801D94h/96h
   std::uint32_t pitchModMask = 0;   // PMON: one bit per voice, 1F801D90h/92h
+  std::uint32_t reverbSendMask = 0; // EON: one bit per voice, 1F801D98h/9Ah
   NativeClock nativeClock{};
   Decimator decimator{};
+  // THE WET SEND BUS HAS ITS OWN DECIMATOR, for the same reason the dry path has one: the send is
+  // accumulated at the internal (oversampled) rate and must come out at the output rate. It is pushed
+  // in lockstep with `decimator`, so when every voice sends (EON = all) the send bus is sample-for-
+  // sample the dry mix and the reverb input is exactly what it was before EON was modelled.
+  Decimator reverbSendDecimator;
 
   void setMainVolume(std::uint16_t left, std::uint16_t right) noexcept {
     mainVolumeLeft = VoiceVolume::fromRegister(left).level;
@@ -227,6 +239,12 @@ struct ChipState {
     pitchModMask = effective;
     for (std::size_t i = 0; i < voices.size(); ++i)
       voices[i].pitchModulation = ((effective >> i) & 1u) != 0;
+  }
+  // EON: which voices feed the reverb input. This is the per-voice reverb SEND, the register the FF7
+  // driver's per-track `0xC2`/`0xC3` set; it is not the reverb's global enable.
+  void setReverbSendMask(std::uint32_t mask) noexcept {
+    reverbSendMask = mask;
+    for (std::size_t i = 0; i < voices.size(); ++i) voices[i].reverbSend = ((mask >> i) & 1u) != 0;
   }
   // SPUCNT bits 8..13 (1F801DAAh). Chip-wide, and shared by every noise voice.
   void setNoiseClock(std::uint32_t value) noexcept { noise.setClock(value); }
@@ -253,11 +271,12 @@ struct ChipState {
   // throws away the three samples in front of a block that is already decoded.
   //
   // The caller is still responsible for the voices' own state (on, envelope, pitchCounter, history,
-  // loop, hasSamples). Nothing here touches a register: the noise clock, the NON/PMON masks and the
+  // loop, hasSamples). Nothing here touches a register: the noise clock, the NON/PMON/EON masks and the
   // output configuration all persist.
   void resetRenderState() noexcept {
     nativeClock.reset();
     decimator.configure(oversample);
+    reverbSendDecimator.configure(oversample);
     noise.resetState();
   }
 };
@@ -280,7 +299,13 @@ struct ChipState {
 // of the frame completes one decimated output sample.
 //
 // `out` holds `frames` interleaved L/R int16 pairs.
-void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept;
+//
+// `reverbSend`, when non-null, receives the WET SEND BUS at the same output rate: the same mix, but
+// summed only over the voices whose EON bit is set (`Voice::reverbSend`), with the main volume applied
+// so that an all-voices-send bus is sample-for-sample the dry output. That equality is what keeps the
+// reverb's input exactly what it was before the send became per-voice. Pass nullptr to skip the work.
+void render(ChipState& state, std::int16_t* out, std::size_t frames,
+            std::int16_t* reverbSend = nullptr) noexcept;
 
 // Pure-DSP channel mixer: sum already-rendered voice samples with per-voice and main volume, with
 // saturation. Kept separate from Voice so the mixing rules are testable without any decoding.
