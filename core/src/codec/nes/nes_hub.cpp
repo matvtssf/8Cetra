@@ -84,11 +84,31 @@ VibratoShape vibratoFromSteps(std::int32_t delayFrames, const std::vector<int>& 
       std::lround(static_cast<double>(delayFrames) * nesFrameTicks(bpm)));
   shape.loops = loops;
   std::set<int> distinct;
-  for (const int delta : deltas) {
-    shape.amplitude = std::max(shape.amplitude, static_cast<int>(std::abs(delta)));
-    distinct.insert(delta);
-  }
+  for (const int delta : deltas) distinct.insert(delta);
   shape.levels = static_cast<int>(distinct.size());
+  // THE SWING IS THE PEAK-TO-PEAK OF THE CUMULATIVE OFFSET, NOT THE LARGEST STEP.
+  //
+  // docs/38 §4.1: "offsets are RELATIVE AND CUMULATIVE on the period register". So every two-level NES
+  // vibrato - `-1:6 +1:6` looping, the shape the hardware trace verifies - runs the period between base
+  // and base-1: a swing of ONE period unit, i.e. HALF a unit either side of its centre. Taking the largest
+  // STEP (`|+1| = 1`) as the amplitude made the AKAO vibrato twice as wide as the hardware's - measured on
+  // FF3 "Resting at the Inn": the exported `0xB5` depth was 8 (8.1 cents) where one period unit at C5 is
+  // only 4 cents either side. The user's report on that song is "sounds like a detune is being missed":
+  // the hardware's wobble is narrow and sits half a unit off the written pitch; ours was twice as wide and
+  // centred on it.
+  long long low = 0;
+  long long high = 0;
+  {
+    long long running = 0;
+    const std::size_t count = std::min(deltas.size(), holds.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      running += deltas[i];
+      low = std::min(low, running);
+      high = std::max(high, running);
+    }
+  }
+  const int peakToPeak = static_cast<int>(high - low);
+  shape.amplitude = std::max(1, peakToPeak);
   const double cycleFrames = cycleFramesOf(deltas, holds);
   if (cycleFrames > 0.0) shape.rateHz = 60.0988 / cycleFrames;
   return shape;

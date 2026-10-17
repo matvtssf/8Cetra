@@ -611,10 +611,17 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // The volume changes do not need the split: they are emitted at their own ticks as `0xA3 Volume`
         // control events, and a control event arriving while a note still sounds applies to that voice.
         if (hasCurrentVibrato && currentVibrato.amplitude > 0) {
-          int depth = nesPitchDepthForNote(key, currentVibrato.amplitude);
+          // HALF THE PEAK-TO-PEAK: THE NES VIBRATO IS UNIPOLAR (docs/38 §4.1, "offsets are relative and
+          // cumulative"). Every two-level NES vibrato runs the period between base and base-1, so it swings
+          // HALF a peak-to-peak either side of its centre - `currentVibrato.amplitude` is that peak-to-peak
+          // now, and AKAO's `0xB5` is a symmetric bipolar depth. Taking the full swing put a 2x-wide wobble
+          // on every FF3 song with a vibrato (measured on "Resting at the Inn": depth 8 = 8.1 cents a side
+          // where one period unit at C5 is 4).
+          int depth = nesPitchDepthForNote(key, currentVibrato.amplitude) / 2;
           if (!options.programMap.empty()) {
             depth = std::clamp(static_cast<int>(std::round(static_cast<double>(depth) * 0.7)), 1, 127);
           }
+          depth = std::clamp(depth, 1, 127);
           if (depth > 0) {
             track.events.push_back(controlEvent(kOpVibratoDepth, "VibratoDepth", tick, depth, 1,
                                                 static_cast<std::uint8_t>(depth)));
