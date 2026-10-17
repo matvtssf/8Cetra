@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **19 / 20** | CORE-11 (generated table in public header) — deliberate refactor deferred |
 | `03-ui-app-bugs.md` | **21 / 27** | UI-04, UI-22/25/26 (five maintainability items), UI-15 closed |
-| `04-tests-tools-build-bugs.md` | **17 / 55** | T-08/T-09/T-11/T-12/T-14/T-16, S-02, H-01..H-05 and the remaining MEDIUM/LOW |
+| `04-tests-tools-build-bugs.md` | **23 / 55** | T-14 (other CWD uses), S-02, H-01..H-05 and the remaining MEDIUM/LOW |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -82,6 +82,11 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | S-06 | `package_dist.ps1` stages to `8Cetra.staging` and promotes over the previous package only after every check passes | `32982bb` |
 | CORE-19 | removed the derived articulation id that was written and never read | `32982bb` |
 | UI-15 | `renderFaulted_` is now actually set: a throwing RenderFn is caught, counted, and stops the stream instead of being retried forever | `32982bb` |
+| T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
+| T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
+| T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
+| T-08 | `ff5_convert` and `ff5_adsr_conversion` return 3 when any named FF5 fixture is absent, so a partial fixture set is SKIP, not PASS | `ad7a957` |
+| T-14 (partial) | `ff5_adsr_conversion` used the relative `"FF5SNES"` and ignored `AKSEQ_FF5_DIR`, which is why ctest skipped it; it now uses the compile-time path. Other source-tree `WORKING_DIRECTORY` usages remain | `ad7a957` |
 
 ## Verification at this snapshot
 
@@ -100,11 +105,11 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 ## Still open
 
 - UI-04 (audition tail render on the GUI thread) — needs an off-thread render design.
-- UI-15 (unreachable render-fault flag), UI-17 (stale resampler paragraph; dead resampler file), UI-22
-  (giant `main()`), UI-25 (hardcoded fonts/sizes), UI-26 (retired Win32 shell under `app/`).
-- 04 T-08..T-12 (partial skips, MCP timing, per-test timeouts, orphan sources, tautological checks), B-04
-  (`verify_both.ps1` overclaims), S-02/S-06/S-07 (dangerous script paths/order), H-01..H-05 (repo hazards).
-- CORE-11 (generated table in a public header) / CORE-19 (unused derived id).
+- UI-22 (giant `main()`), UI-25 (hardcoded fonts/sizes), UI-26 (retired Win32 shell under `app/`).
+- 04 T-14 (the remaining source-tree `WORKING_DIRECTORY` registrations), S-02 (patch scripts that rewrite
+  sources), H-01..H-05 (repo hazards: root `.obj`, scratch size, four build trees, root clutter, untracked
+  test sources).
+- CORE-11 (generated FF5 table in a public header).
 - The cleanup programme from report 01 (dist rotation, scratch archive, stale build trees, root `.obj`,
   LOOPAUDITION, `test.cwz`, docs de-bloat, untracking) — queued and waiting for the user's go-ahead;
   nothing has been deleted.
