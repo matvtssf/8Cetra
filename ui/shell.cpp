@@ -544,7 +544,8 @@ struct RailEntry {
   const char* hintKey;
 };
 constexpr RailEntry kRail[] = {
-    {SidebarIcon::Songs, "app.songs", "app.tab.songs.hint"},
+    {SidebarIcon::SongList, "app.tab.songlist", "app.tab.songlist.hint"},
+    {SidebarIcon::Info, "app.tab.info", "app.tab.info.hint"},
     {SidebarIcon::Instruments, "app.tab.instruments", "app.tab.instruments.hint"},
     {SidebarIcon::Sequencer, "app.tab.sequencer", "app.tab.sequencer.hint"},
     {SidebarIcon::Mml, "app.tab.mml", "app.tab.mml.hint"},

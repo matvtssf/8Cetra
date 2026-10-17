@@ -227,6 +227,14 @@ This is the note the user asked for, and it is kept in four places so it cannot 
    the single switch that keeps the two paths mutually exclusive — the shell already asks it before appending
    the copies (`if (replaceNesBank && !runningDriver().multisample)`), and `appendNesHighVoiceCopies` is never
    reached on a multisample target.
+5. **One integration detail to fix in the same change.** The shell currently reads the flag off
+   `runningDriver()`, the *session's output-driver choice*. For an NES import that is always a one-sample
+   answer today (FF1/2/3 are sources, and every `Current` driver is FF4/5/6/7), so the two readings cannot
+   differ. The moment FF8/9 become `Current`, though, a user who selects one as the output driver would get
+   `multisample = true` while the bank builder is still the VERSION_1_0 one — i.e. no copies AND no regions.
+   The correct answer for this import is the **bank's** target, `config::defaultDriver()`, because the NES
+   bank and the PSX player are this build's only output path; the shell line should be changed in the same
+   change that builds the multisample regions, and not before.
 
 ## 6. Limits, stated
 

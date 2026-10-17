@@ -31,8 +31,22 @@ $exe = Join-Path $root "$BuildDir\ui\akseq-qt.exe"
 if (-not (Test-Path $exe)) { Write-Output "FAIL: no app at $exe"; exit 1 }
 
 $env:QT_QPA_PLATFORM = "offscreen"
-$qtBin = "C:\Qt\6.12.0\msvc2022_64\bin"
-if (Test-Path $qtBin) { $env:Path = "$qtBin;$env:Path" }
+# THE KIT'S DIRECTORY NAME IS NOT STABLE, and this line used to hardcode the wrong one. Qt's online
+# installer puts the kit at `win64_msvc2022_64` on this machine while other packagings use
+# `msvc2022_64`; the old path did not exist, so the offscreen plugin under it was never on PATH and
+# every test below died on the platform plugin (measured: all seven exit 0xC0000409 with no verdict
+# line, which reads as seven product crashes and is not one). Try both, and say so if neither is there
+# rather than silently running windowed.
+$qtBin = $null
+foreach ($candidate in @("C:\Qt\6.12.0\win64_msvc2022_64\bin", "C:\Qt\6.12.0\msvc2022_64\bin")) {
+  if (Test-Path (Join-Path $candidate "qoffscreen.dll")) { $qtBin = $candidate; break }
+}
+if (-not $qtBin) {
+  Write-Output "note: no Qt kit's offscreen plugin found; running on the default platform (the checks still run)"
+  Remove-Item Env:QT_QPA_PLATFORM
+} else {
+  $env:Path = "$qtBin;$env:Path"
+}
 
 $ff6 = Join-Path $root "FF6SNES\Final Fantasy VI (Japan).sfc"
 $psf = Join-Path $root "FF7PSF\101 The Prelude.minipsf"

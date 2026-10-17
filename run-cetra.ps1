@@ -39,7 +39,21 @@ $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
 $build = Join-Path $repo $BuildDir
 $exe = Join-Path $build 'ui\akseq-qt.exe'
-$qtPrefix = 'C:/Qt/6.12.0/msvc2022_64'
+# THE KIT'S DIRECTORY NAME IS NOT STABLE, so it is resolved rather than guessed — the same rule
+# `tools/package_dist.ps1` already follows. This line used to hardcode `msvc2022_64`, which is NOT the
+# kit installed on this machine (`win64_msvc2022_64`), so `-BuildOnly` on a fresh tree printed "Qt6 not
+# found; the Qt shell is skipped" and then failed on the missing `akseq-qt` target. Measured on the
+# verification worktree at commit a919739; the existing build-ui happened to have been configured with
+# the right path long ago, which is why it never showed.
+$qtPrefix = $null
+foreach ($candidate in @('C:/Qt/6.12.0/win64_msvc2022_64', 'C:/Qt/6.12.0/msvc2022_64')) {
+    if (Test-Path (Join-Path $candidate 'bin/windeployqt.exe')) { $qtPrefix = $candidate; break }
+}
+if (-not $qtPrefix) {
+    Write-Host "run-cetra: no Qt 6.12.0 kit under C:\Qt\6.12.0 (looked for win64_msvc2022_64 and msvc2022_64)" -ForegroundColor Red
+    Write-Host "           the shell cannot build without it; 'tools/install_qt_6120.py' installs it." -ForegroundColor Red
+    exit 1
+}
 
 function Fail([string]$message) {
     Write-Host "run-cetra: $message" -ForegroundColor Red
