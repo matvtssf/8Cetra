@@ -12,7 +12,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | Report | Fixed | Open / deferred |
 |---|---:|---:|
 | `02-core-bugs.md` | **20 / 20** | — |
-| `03-ui-app-bugs.md` | **24 / 27** | UI-04 remainder (render still on the GUI thread), UI-25 remainder (stylesheet px sizes) |
+| `03-ui-app-bugs.md` | **25 / 27** | UI-04 remainder (render still on the GUI thread); UI-25's earlier partial work is now the full tokenisation |
 | `04-tests-tools-build-bugs.md` | **28 / 55** | H-04 remainder (root files kept locally) and the remaining MEDIUM/LOW |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
@@ -84,7 +84,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | UI-15 | `renderFaulted_` is now actually set: a throwing RenderFn is caught, counted, and stops the stream instead of being retried forever | `32982bb` |
 | UI-04 (partial) | the 8 s key-off re-render now runs with `auditionMutex_` RELEASED (copies made under lock, buffer swapped after), so the device thread is never stalled by it; the render still runs on the GUI thread, so the window can still pause for its duration | `e7f4cbb` |
 | UI-26 | retired 9,413-line Win32 shell moved from `app/` (next to the live audio backend) to `legacy/win32-shell/`, with legacy/README.md and docs/README.md marking it reference-only; the opt-in build still works | `886dc3c` |
-| UI-25 (partial) | widget-code font decisions moved into Theme: `Theme::monoFont()` for the MML pane, `theme_.uiFont(-2)` for rail captions. Literal `font-size: Npx` values inside the QSS stylesheets remain (they are px, not QFont points, and need a size-token table) | `52f4baf` |
+| UI-25 | all 60 QSS `font-size: Npx` literals across seven UI files are now ten Theme tokens (`AKSEQ_QSS_PX_*`, documented as CSS px vs QFont points); one runtime `%6px` value stays an argument | `61b8e9d` |
 | UI-22 | the 38 CLI option declarations moved out of `main()` into `ui/command_line.h/.cpp` (`CommandLineOptions` + `registerOptions`); main.cpp 973 → 712 lines. Runtime-verified in a separate build tree (ui-strings en+ja, selftest-ui, smoke all exit 0) because a running instance held the canonical link | `48c4f0d` |
 | H-03 | `package_dist.ps1` now defaults to `build-ui` and REFUSES a tree whose `CMAKE_PREFIX_PATH` is not the Qt kit it would deploy. Verified on build-mcp: exact mismatch message, exit 1, nothing written | `f73b0c9` |
 | H-02 | AGENTS.md section 6a states the search rule (scratch ~3 GB, dist ~2 GB, build*/), and a root `.ignore` lists them plus `legacy/` and `*.obj` | `f73b0c9` |
