@@ -127,3 +127,7 @@ LOOPAUDITION/
 /tools/ff5/diagnostics/_logs/
 /tools/ff5/diagnostics/*.exe
 /tools/ff5/diagnostics/*.obj
+
+# AUDIT H-01/H-04 cleanup: local-only artefacts that must not be committed again.
+/test.mid
+/FF7PSF/instruments.txt
