@@ -28,6 +28,12 @@ bool recordLengthAt(std::span<const std::uint8_t> image, std::size_t at, std::ui
   if (at + 2u + length > image.size()) return false;
   const std::size_t payload = at + 2u;
   const std::size_t blocks = length / 9u;
+  // CORE-08: the walk below is per candidate offset, so bound it. A real record is a packed sample --
+  // hundreds of blocks at most -- and 4096 blocks (36 KB) is far above anything the cartridges contain.
+  // The END flag in the last block is checked BEFORE walking, which makes the common non-record cheap.
+  constexpr std::size_t kMaxRecordBlocks = 4096;
+  if (blocks > kMaxRecordBlocks) return false;
+  if ((image[payload + (blocks - 1) * 9u] & 1u) == 0u) return false;
   for (std::size_t b = 0; b < blocks; ++b) {
     const bool end = (image[payload + b * 9u] & 1u) != 0u;
     if (b + 1 == blocks) {
@@ -74,10 +80,13 @@ SnesBrrBank extractSnesBrrBankFromRom(std::span<const std::uint8_t> rom) {
   // EVERY CANDIDATE RECORD, once. The map is ordered, which is what the chains and the region walk below
   // both rely on.
   std::map<std::uint32_t, std::uint32_t> records;
+  std::size_t coveredUntil = 0;  // CORE-08: a candidate that starts inside an accepted record is skipped
   for (std::size_t at = 0; at + 2u < rom.size(); ++at) {
+    if (at < coveredUntil) continue;
     std::uint32_t length = 0;
     if (recordLengthAt(rom, at, &length)) {
       records[static_cast<std::uint32_t>(at)] = length;
+      coveredUntil = at + 2u + length;
     }
   }
   if (records.empty()) return out;

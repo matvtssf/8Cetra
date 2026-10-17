@@ -513,31 +513,19 @@ std::size_t transposeTrack(Sequence& seq, std::size_t track, int semitones) {
 }
 
 std::size_t transposeAll(Sequence& seq, int semitones, std::size_t* skipped) {
-  std::size_t moved = 0;
-  std::size_t left = 0;
-  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
-    for (auto& e : seq.tracks[t].events) {
-      if (e.category != Category::Note || e.key < 0) continue;
-      ++left;  // assume unmoved until proven otherwise
+  // Count the notes once, up front, and derive "skipped" from the moved count: the old version also
+  // counted the total a second time afterwards and built a `before` vector nothing filled (CORE-16).
+  std::size_t totalNotes = 0;
+  for (const auto& tr : seq.tracks) {
+    for (const auto& e : tr.events) {
+      if (e.category == Category::Note && e.key >= 0) ++totalNotes;
     }
   }
-  // Count unmoved by comparing before and after per track, which is cheaper than tracking failures
-  // individually and cannot disagree with the model.
-  std::vector<int> before;
-  before.reserve(1024);
+  std::size_t moved = 0;
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
     moved += transposeTrack(seq, t, semitones);
   }
-  if (skipped != nullptr) {
-    std::size_t totalNotes = 0;
-    for (const auto& tr : seq.tracks) {
-      for (const auto& e : tr.events) {
-        if (e.category == Category::Note && e.key >= 0) ++totalNotes;
-      }
-    }
-    *skipped = totalNotes - moved;
-  }
-  (void)left;
+  if (skipped != nullptr) *skipped = totalNotes - std::min(moved, totalNotes);
   return moved;
 }
 

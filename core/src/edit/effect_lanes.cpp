@@ -271,22 +271,18 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         }
         break;
       case 0xCC:  // SlurOn
-      case 0xE4:
         addPoint(slur.points, e, e.tick, 1, 1);
         haveSlur = true;
         break;
       case 0xCD:  // SlurOff
-      case 0xE5:
         addPoint(slur.points, e, e.tick, 0, 0);
         haveSlur = true;
         break;
       case 0xD0:  // LegatoOn
-      case 0xE6:
         addPoint(legato.points, e, e.tick, 1, 1);
         haveLegato = true;
         break;
       case 0xD1:  // LegatoOff
-      case 0xE7:
         addPoint(legato.points, e, e.tick, 0, 0);
         haveLegato = true;
         break;
@@ -548,22 +544,18 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
           sampleOffsetOn = false;
           break;
         case 0xCC:
-        case 0xE4:
           slurOn = true;
           slurSeen = true;
           break;
         case 0xCD:
-        case 0xE5:
           slurOn = false;
           slurSeen = true;
           break;
         case 0xD0:
-        case 0xE6:
           legatoOn = true;
           legatoSeen = true;
           break;
         case 0xD1:
-        case 0xE7:
           legatoOn = false;
           legatoSeen = true;
           break;
