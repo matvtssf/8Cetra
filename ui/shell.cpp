@@ -3132,7 +3132,7 @@ void MainWindow::buildUi() {
   // after every widget it can show or hide exists. Calling it mid-build showed songs but left the MML
   // pane unreachable.
   resetReverbPlaybackState();
-  onRailChanged(0);
+  onRailChanged(railIndex_);  // Sequencer tab is default
 
   // Live UI theme file watcher setup
   themeWatcher_ = new QFileSystemWatcher(this);
@@ -5748,7 +5748,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     out.push_back("ui self-test: no song loaded, so the pane checks were not measured");
   }
 
-  onRailChanged(0);
+  onRailChanged(railIndex_);
   return out;
 }
 

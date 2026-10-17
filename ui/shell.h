@@ -993,7 +993,7 @@ class MainWindow : public QMainWindow {
   int mmlTabIndex_ = 4;  // the rail's MML entry (Song List=0, Info=1, Instruments=2, Sequencer=3, MML=4, Samples=5)
   QString songPath_;
   std::filesystem::path songFolder_;
-  int railIndex_ = 0;
+  int railIndex_ = 3;  // Sequencer tab is default
   int snapMode_ = 0;
   // The last voice mask this transport was given. Kept because the strip repaints only on a CHANGE, so it
   // cannot be read back as a live value — see soundingChannelCount.
