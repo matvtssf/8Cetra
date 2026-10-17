@@ -1523,7 +1523,7 @@ before the allocator is called faithful. The rest can land as the corresponding 
 | `ui/playback.cpp` | extend | `load` overload taking an explicit bank |
 | `tools/psfinfo/main.cpp` | extend | new modes: `--ff8-open`, `--ff8-census`, `--ff8-bank`, `--ff8-disasm`, `--ff8-coverage`, `--ff8-digest` (mirroring the V1_0 modes, `main.cpp:1240-1346`) |
 | `core/include/akseq/codec/akao/akao_seq.h` (+ `.cpp`) | extend | `Track::sharedStreamOf`/`streamStart` for alias tracks; optional `Event` length field if the V3_1 note encoding needs one beyond `duration` |
-| `tests/ff8_decode.cpp`, `tests/ff8_bank.cpp`, `tests/ff8_roundtrip.cpp`, `tests/ff8_import.cpp` | new | gates I-1..I-7, I-11..I-13 |
+| `tests/ff8_decode.cpp`, `tests/ff8_bank.cpp`, `tests/ff8_roundtrip.cpp`, `tests/ff8_import.cpp` | new | gates I-1..I-7, I-11..I-14 |
 | `tests/ff8_oracle_trace.cpp` | new | gates I-8/I-9 against captured traces (fixture-gated, skip with the FF7 suite's "fixtures absent" convention) |
 | `tests/fixtures.manifest` | extend | FF8 fixture names/sizes/SHA-256 (the files stay uncommitted, D13) |
 
@@ -1959,6 +1959,17 @@ Rules, and the reasons:
    envelope fields the same way. Songs with no percussion get no kit (`drum_ptr = 0`, 8 of 86 official songs).
 5. **Volume.** The region's volume byte has no direct FF7 equivalent; the builder uses neutral unless the
    source has a documented per-sample level, and reports it.
+6. **16-slot ceiling is a first-class conversion constraint.** It is the single largest source of loss when
+   importing FF7 (128 programs) and must be reported in the export dialog and in the report file (see §7.6).
+7. **Articulation capacity: the writer owns the collection's `startArt`.** The measured corpus uses
+   `startArt = 64, nArts = 32 or 64`, but the loader is generic (`globalTable[startArt + i]` into a
+   128-entry table), so a generated collection can legitimately use **`startArt = 0` and up to 128
+   articulation records** — and because the boot order is shared-then-song, a song collection at startArt 0
+   shadows the shared patch, which is harmless for a self-contained generated song. The design choice is
+   therefore: **emit `startArt = 0, nArts = N <= 128`**, which lets a converted FF7 song carry up to 128
+   samples instead of 64. This must be validated against PSF-SPU-Player in Phase 3 (a gate, not an
+   assumption); if the oracle rejects it, fall back to the measured `startArt = 64, nArts <= 64` and report
+   the tighter cap. Either way the hard bounds are **≤128 arts** and **≤0x3FF80 sample bytes**.
 8. **The sample-selection input is the USE-SET, not the structure.** The set a song actually plays is
    `used_arts = region_arts ∪ drum_arts ∪ direct_arts` (`docs/62 §9.6`), where `direct_arts` come from
    `A1`/`FE 0A` operands that address an articulation directly. The bank builder and the export report both
@@ -1973,15 +1984,6 @@ Rules, and the reasons:
    `gen_bank_model.py` (whose `parse()` is the reference reader for the C++ importer). The plan's C++ model
    (§4.4) is that JSON's typed shape; use it for the census/gate comparison rather than re-deriving the
    format a third time.
-7. **Articulation capacity: the writer owns the collection's `startArt`.** The measured corpus uses
-   `startArt = 64, nArts = 32 or 64`, but the loader is generic (`globalTable[startArt + i]` into a
-   128-entry table), so a generated collection can legitimately use **`startArt = 0` and up to 128
-   articulation records** — and because the boot order is shared-then-song, a song collection at startArt 0
-   shadows the shared patch, which is harmless for a self-contained generated song. The design choice is
-   therefore: **emit `startArt = 0, nArts = N <= 128`**, which lets a converted FF7 song carry up to 128
-   samples instead of 64. This must be validated against PSF-SPU-Player in Phase 3 (a gate, not an
-   assumption); if the oracle rejects it, fall back to the measured `startArt = 64, nArts <= 64` and report
-   the tighter cap. Either way the hard bounds are **≤128 arts** and **≤0x3FF80 sample bytes**.
 
 ### 6.3 The sample-collection builder (PCM → PSX ADPCM, ARAM allocation, records)
 
@@ -2527,7 +2529,8 @@ transport is disabled with a stated reason (the pattern `docs/34` established fo
 
 **Exit evidence.** A corpus sweep command whose output can be pasted into the docs: 86/86 `.psf` and 82/82
 `.minipsf` open; opcode census table; per-song track/note/region/collection table; **the alias census gate
-I-13** (11 songs, the exact alias groups, no alias misread as a loop).
+I-13** (11 songs, the exact alias groups, no alias misread as a loop); **the use-set gate I-14** (102/104a
+match the reference bank model, 106's collection arrives as direct arts).
 
 ### 8.2 Phase 2 detail — the engine change, done as a seam
 
@@ -2642,7 +2645,7 @@ Each risk has a **detection**: the gate or measurement that tells us it is real,
 | R-FF8-17 | **The V3_1 opcode table is taken from VGMTrans's 3.2 map**, which is wrong for FF8 | medium | high | docs/62/61's driver-derived tables (already in hand) + docs/63's census (zero unknown); the remaining unknowns (`D2/D3`, `FE 1C`, unused `FE` sub-ops) stay opaque | derive from the driver's own dispatch/length tables (`docs/61 §61.6`), never from VGMTrans alone; the encoder refuses unknown bytes |
 | R-FF8-18 | **The FF7/FF8 in-memory tables are assumed identical and are not**, so LFO depth/rate or volume arithmetic is silently wrong | medium | medium | Phase 0 table compare + P-2/P-3 oracle agreement | treat each table as its own measurement; reuse only what the byte compare proves |
 | R-FF8-19 | **A registry comment is wrong about why FF8 lacks legato** — RESOLVED (docs/64's note handler): the `delta-2` cut is real in FF8; `D0`/`D1` and `CD` are `jr $ra` no-ops, so `legatoMode=false` is right but the stated reason is not | resolved | low | docs/64 note path `0x8001BAA8`/`0x8001BCB8`, `0x8001D4F8`/`0x8001D500` | fix the driver.h comment and `legatoClaimsAreHonest`'s wording; make the 2A03 importer skip D0/D1 for an FF8 target (§7.3.1) |
-| R-FF8-20 | **The direct-articulation path is not modelled** (U-19): songs 106/901 carry collections nothing references, and 102 art 80 sounds with its own envelope — our player would render those voices with the wrong sample or not at all | medium | medium (a few songs' timbre) | A/B against the oracle on 106/901; sample-identity comparison | find the opcode (docs/63/64); until then report the unreferenced collections in the import census and do not silently drop the arts |
+| R-FF8-20 | **The importer under-imports direct-articulation songs** (106/901-style): walking only instrument regions misses a whole collection, and 102/104a lose the odd voice | medium (a few songs' completeness) | I-14 use-set census; A/B on 106; sample-identity comparison | use the `region_arts ∪ drum_arts ∪ direct_arts` rule (`docs/62 §9.6`), materialize direct arts as one-region instruments, and report the direct-art count per song |
 | R-FF8-21 | **Envelope composition is implemented as a per-note formula instead of the driver's seed+gate state machine**, so the second note of a track drifts | medium | medium | P-3 against the trace's adsr1/adsr2 (the Q3 sustain-rate `0x3F` case is the canary) | implement §5.5 exactly; keep the composed register captured per note and the seed state per track |
 
 ### 9.2 Open questions (each with its resolver)
@@ -2667,7 +2670,8 @@ Each risk has a **detection**: the gate or measurement that tells us it is real,
 | U-16 | Whether `FE 19` per-note expression fade applies to the note or the track, and its unit | docs/63/64 | lane model |
 | U-17 | Whether the 0x70800 overlay size / `0x3FF80` collection budget can be relaxed for generated exports | Phase 3 experiment (U-8) | C-4 conversion quality |
 | ~~U-18~~ | **RESOLVED** (docs/64 note handler, 2026-10-17): FF8's plain notes take the FF7 `delta-2` cut (table at `0x800517D8`, tie test at `0x8001BCB8`, flag word `track+0x9A & 5`), so `driver.h`'s reason for `legatoMode=false` is wrong; `D0`/`D1` and `CD` are `jr $ra` no-ops so the conclusion stands. Actions: fix the registry comment, skip D0/D1 in the 2A03→FF8 path, and relabel the census's 79 "legato" events as inert opcode occurrences | docs/64 (done) | §2.7, §7.1.4, §7.3.1 |
-| U-19 | **The direct-articulation playback path**: songs 106 and 901 carry whole sample collections no instrument region references, and 102's art 80 sounds with its own art envelope — which opcode starts a voice by articulation id directly? | docs/63/64 + oracle | playback fidelity for those songs; §7's sample selection |
+| ~~U-19~~ | **RESOLVED** (docs/62 §9.6): the direct-articulation path is the `A1`/`FE 0A` operand addressing an art id directly (bypassing the 16-slot set, raw art envelope); the importer must use `used_arts = region_arts ∪ drum_arts ∪ direct_arts` and materialize a direct art as a one-region instrument. Residual: the operand-range threshold between a slot index and a direct art id | docs/62 (done); threshold in docs/63 | I-14, §6.2 |
+| U-22 | The operand-range threshold that separates a 16-slot instrument index from a direct articulation id, and the mid-range mapping | docs/63 | §4.3/§7 import |
 | U-20 | The second player's 12-voice indexing (`0x80072F70`, pointer `0x80073C34`, init writes `+0xF4 = 12..23`) | docs/64 + one trace probe | §5.3 edge cases |
 | U-21 | Whether an FF8 slur span is per note (flag cleared by the scanner/note path, since `CD` is a no-op) — the conversion must know how to close a slur it emits | docs/64 + oracle | §7.1.4/§7.3.1 slur encoding |
 
@@ -2702,14 +2706,14 @@ Every item is a user requirement, its test, and the phase that makes it true.
 | # | User's requirement (quote) | Acceptance test | Phase |
 |---|---|---|---|
 | A-1 | "become experts on FF8's AKAO (PS1) sound driver" | docs/62/63/64/66 merged; every byte-level claim sourced; this plan's citations resolve | 0 |
-| A-2 | Open and read FF8 songs (the set is the user's `FF8PSF/`) | 86 `.psf` + 82 `.minipsf` open; piano roll matches the oracle's note count/keys | 1 |
+| A-2 | Open and read FF8 songs (the set is the user's `FF8PSF/`) | 86 `.psf` + 82 `.minipsf` open; piano roll matches the oracle's note count/keys; the import census reports each song's `used_arts = region ∪ drum ∪ direct` (I-14) | 1 |
 | A-3 | "There's not as many synthetic effects used in [FF8] ... assume it's supposed because the sound effects might use them" | the effect census is complete per opcode; the plan's §7.1.4 covers every FF8 effect with a generator and a test; "all effects need to be supported" is checked by C-5 | 0 (census), 4 (generators) |
 | A-4 | "The driver likely loads all samples dynamically because the sequences and instruments in total are about 13 megs" | per-song resident bytes measured and reported; the 13 MB decomposed into sequence (measured 368,864 B) + per-song + shared sample bytes with the numbers in docs/62; the ARAM meter shows resident vs 512 KiB | 0, 2 |
 | A-5 | "The output driver uses dynamic channel priority allocation ... any output channel can be used between 1 and 24" | P-1/P-2: per-note voice assignment matches the oracle on sampled songs, steals included; `voicesOfTrack` shows a note's voice changing; a >24-track song plays; the allocation view shows the real lifecycle | 2 |
 | A-6 | "I can hear slurs being used in one song ... that song also uses pitch slides" | the census names the song(s), the slur/slide opcodes and counts; the decoder maps them; the player reproduces them; P-4 timing/legato | 0, 2 |
 | A-7 | "If we import an FF8 song into FF7, we must not use channel priority, it must be 'downgraded'." | C-8: every FF7-target export has voice == track for 0..23; the priority flag is off; overlaps/merges counted | 5 |
 | A-8 | "...we can still adopt the ADSR used from all the samples" | C-11: the FF7 articulation envelope equals the FF8 region-composed envelope per field | 5 |
-| A-9 | "sample library banks ... support far more samples ... FF8 dedicates banks to songs; strings are the only global samples" | per-song + shared collection census; a converted song carries its own bank; SF2/MIDI exports name the samples; the strings/shared finding confirmed or refuted with numbers | 0, 2 |
+| A-9 | "sample library banks ... support far more samples ... FF8 dedicates banks to songs; strings are the only global samples" | per-song + shared collection census **and the use-set union**; a converted song carries its own bank; SF2/MIDI exports name the samples; the strings/shared finding confirmed or refuted with numbers (id 5 = global 12-zone patch in 52 songs; id 0 unused) | 0, 2 |
 | A-10 | "If any FF1 to 7 song is imported while the FF8 output driver is used, assign one sample per instrument by default, leave dynamic channeling on, adapt all previous drivers to FF8's equivalents" | C-1..C-6 (FF7→FF8), C-13/C-14 (NES/SNES→FF8); default one region 0..127; priority on; every source effect mapped or listed | 4, 6 |
 | A-11 | "we're eventually going to output to FF8's sound system in PSF" | Phase 3 + 4: exported MiniPSF loads in PSF-SPU-Player as AKAO late and plays; native round-trip byte-exact; edited song round-trips | 3, 4 |
 | A-12 | "Lean HEAVILY on FF7 as it's very likely FF8's driver is just FF7's with extra features" | the plan's reuse table (§0.3, §2.12) is realised: the SPU engine, PSF pipeline, model, lanes and converters are reused; the diff is four deltas | all |
