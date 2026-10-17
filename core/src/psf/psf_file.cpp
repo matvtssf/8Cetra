@@ -445,12 +445,27 @@ namespace {
 std::vector<std::string> collectLibNames(const Tags& tags) {
   std::vector<std::string> names;
   if (auto lib = tags.find("_lib")) names.push_back(*lib);
-  for (int n = 2;; ++n) {
-    auto name = tags.find("_lib" + std::to_string(n));
-    if (!name) break;
-    names.push_back(*name);
+  // CORE-14: a numbered library is collected whether or not every earlier number is present. This
+  // used to stop at the first gap, so a file carrying `_lib` and `_lib3` (but not `_lib2`) silently
+  // lost `_lib3`. The spec's numbered libraries are contiguous by convention, but silently dropping
+  // a tag is not a robustness property; `kMaxLibDepth` bounds how many can exist.
+  for (int n = 2; n <= kMaxLibDepth; ++n) {
+    if (auto name = tags.find("_lib" + std::to_string(n))) names.push_back(*name);
   }
   return names;
+}
+
+// Is a `_lib` value a path INSIDE the referencing file's own directory? CORE-10: the tag text was
+// joined to the directory unchecked, so `_lib=..\..\..\somefile` read an arbitrary file outside the
+// PSF's folder (and fed it to the PS-X EXE parser). psflib applies the same rule: a library reference
+// is a sibling name, not an absolute path and not a way out of the directory.
+bool libNameStaysInDirectory(const std::string& name) {
+  const std::filesystem::path p(name);
+  if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
+  for (const auto& part : p) {
+    if (part == "..") return false;
+  }
+  return true;
 }
 
 Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int maxDepth, int depth) {
@@ -472,6 +487,12 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
   // Deepest library first, then this file, then the numbered libraries — the ordering
   // documented by psflib and required by the superimposition rules in the PSF spec.
   for (std::size_t i = 0; i < libNames.size(); ++i) {
+    if (!libNameStaysInDirectory(libNames[i])) {
+      return failResult<std::vector<Psf>>(
+          Code::CorruptHeader, path.filename().string() + " references `" + libNames[i] +
+                                   "`, which leaves the PSF's own directory; a library reference must "
+                                   "name a sibling file");
+    }
     if (i == 1) chain.push_back(self);
     const std::filesystem::path libPath = dir / libNames[i];
     if (!std::filesystem::exists(libPath)) {
@@ -509,34 +530,54 @@ Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {
     exes.push_back(std::move(exe.value));
   }
 
-  std::uint32_t start = exes.front().textVma;
-  std::uint32_t end = exes.front().textVma + exes.front().textSize;
+  // CORE-06: bounds are computed in 64 bits and validated BEFORE anything is allocated. The old code
+  // folded `textVma + textSize` in 32 bits, then allocated `end - start`, and only afterwards checked
+  // that each section fits -- so a crafted chain (library at 0x1000, song at 0xFFFFFF00) asked for
+  // just under 4 GiB and let `std::bad_alloc` escape through a Result API. 8 MB is the physical window
+  // the guest can address and far beyond any real PSF chain (FF7's psflib is under 1 MB).
+  constexpr std::uint64_t kMaxFlatImageSize = 0x00800000u;
+  std::uint64_t start = exes.front().textVma;
+  std::uint64_t end = static_cast<std::uint64_t>(exes.front().textVma) + exes.front().textSize;
   for (const auto& e : exes) {
-    start = std::min(start, e.textVma);
-    end = std::max(end, static_cast<std::uint32_t>(e.textVma + e.textSize));
+    start = std::min(start, static_cast<std::uint64_t>(e.textVma));
+    end = std::max(end, static_cast<std::uint64_t>(e.textVma) + e.textSize);
   }
   if (end <= start) {
     return failResult<Program>(Code::BadPsxExe, "flattened image would be empty");
+  }
+  if (end - start > kMaxFlatImageSize) {
+    return failResult<Program>(Code::CorruptHeader,
+                               "flattened image would span " + hexSize(static_cast<std::size_t>(end - start)) +
+                                   " bytes (0x" + hex32(static_cast<std::uint32_t>(start)) + "..0x" +
+                                   hex32(static_cast<std::uint32_t>(end)) +
+                                   "), beyond the 8 MB a PSF chain can address");
+  }
+
+  // Validate every member against the range BEFORE allocating the image (the old order allocated
+  // first, which is what made the crafted chain expensive rather than merely refused).
+  for (const auto& e : exes) {
+    if (static_cast<std::uint64_t>(e.textVma) < start ||
+        static_cast<std::uint64_t>(e.textVma) + e.textSize > end) {
+      return failResult<Program>(Code::BadPsxExe,
+                                 "text section " + hex32(e.textVma) + "+" + hex32(e.textSize) +
+                                     " does not fit the image range " + hex32(static_cast<std::uint32_t>(start)) +
+                                     ".." + hex32(static_cast<std::uint32_t>(end)));
+    }
   }
 
   Program program;
   // Initial PC and SP come from the deepest library, not from the overlay. [dossier 2.4]
   program.initialPc = exes.front().initialPc;
   program.initialSp = exes.front().initialSp;
-  program.loadVma = start;
-  program.endVma = end;
+  program.loadVma = static_cast<std::uint32_t>(start);
+  program.endVma = static_cast<std::uint32_t>(end);
   program.image.assign(static_cast<std::size_t>(end - start), 0);
 
   // Apply in order, so a later member overwrites an earlier one: the overlay replaces the
   // placeholder region inside the library image.
   for (const auto& e : exes) {
-    if (e.textVma < start || static_cast<std::uint64_t>(e.textVma) + e.textSize > end) {
-      return failResult<Program>(Code::BadPsxExe,
-                                 "text section " + hex32(e.textVma) + "+" + hex32(e.textSize) +
-                                     " does not fit the image range " + hex32(start) + ".." + hex32(end));
-    }
     std::copy(e.text.begin(), e.text.end(),
-              program.image.begin() + static_cast<std::ptrdiff_t>(e.textVma - start));
+              program.image.begin() + static_cast<std::ptrdiff_t>(e.textVma - program.loadVma));
   }
 
   return Result<Program>{std::move(program), Error{}};
@@ -572,12 +613,17 @@ Result<Psf> makeSelfContained(const Psf& song, const Psf& library, const Program
   std::copy(image.begin(), image.end(), out.exe.begin() + kPsxExeHeaderSize);
 
   // NO `_lib` ANYWHERE, and say so: a player that still found a library reference would overlay the
-  // song back onto the ORIGINAL bank and undo the whole point of merging.
+  // song back onto the ORIGINAL bank and undo the whole point of merging. Numbered libraries are
+  // removed for EVERY number, not just 2..5: `collectLibNames` now accepts a gap (CORE-14), so a
+  // surviving `_lib6` would re-introduce exactly the overlay this function exists to prevent.
   std::erase_if(out.tags.items, [](const auto& p) {
-    return p.first == "_lib" || p.first == "_lib2" || p.first == "_lib3" || p.first == "_lib4" ||
-           p.first == "_lib5";
+    if (p.first == "_lib") return true;
+    if (p.first.size() <= 4 || p.first.compare(0, 4, "_lib") != 0) return false;
+    for (std::size_t i = 4; i < p.first.size(); ++i) {
+      if (p.first[i] < '0' || p.first[i] > '9') return false;
+    }
+    return true;
   });
-  out.tags.set("_selfcontained", "1");
 
   // The tag SECTION is carried verbatim by `serialize`, so it has to be rebuilt here rather than left
   // pointing at the old tag text.

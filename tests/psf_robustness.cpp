@@ -288,6 +288,25 @@ int main(int argc, char** argv) {
     expectCode("program smaller than a PS-X EXE header", Code::BadPsxExe, parseExe(tiny));
   }
 
+  // --- CORE-06: a hostile chain cannot force a ~4 GiB flattened image ----------------
+  //
+  // Two parseable members whose textVmAs are far apart used to make flatten() compute
+  // `end - start` as a 32-bit range and allocate it before validating the members: a library
+  // at 0x1000 and a song at 0xFFFFFF00 asked for just under 4 GiB, and std::bad_alloc escaped
+  // through a Result API. This test would TERMINATE on the old code (uncaught bad_alloc); the
+  // fixed code refuses the range with CorruptHeader before allocating.
+  {
+    Psf lib;
+    lib.exe = makeExe(0x80010000, 0x1000, 0x10, 0x801FFFF0, 0x10);
+    Psf overlay;
+    overlay.exe = makeExe(0x80010000, 0xFFFFFF00u, 0x10, 0x801FFFF0, 0x10);
+    std::vector<Psf> chain;
+    chain.push_back(std::move(lib));
+    chain.push_back(std::move(overlay));
+    expectCode("hostile textVma cannot force a ~4 GiB flattened image", Code::CorruptHeader,
+               flatten(chain));
+  }
+
   // --- `_lib` chain resolution -------------------------------------------
   {
     const fs::path dir = scratchDir;
@@ -341,6 +360,29 @@ int main(int argc, char** argv) {
       } else {
         fail("resolvable `_lib` chain",
              std::string(codeName(chain.error.code)) + ": " + chain.error.detail);
+      }
+
+      // CORE-10: a `_lib` value must name a sibling file, not a way out of the directory.
+      // The old code joined it unchecked and read the target (or reported LibMissing if absent);
+      // the fixed code refuses the reference with CorruptHeader before touching the filesystem.
+      const auto traversal = makeValidPsf(goodExe, "[TAG]\n_lib=../escape.psflib\n");
+      // CORE-14: `_lib` and `_lib3` with no `_lib2` used to drop `_lib3` silently; a gap must not lose it.
+      const auto gap = makeValidPsf(goodExe, "[TAG]\n_lib=lib.psflib\n_lib3=lib.psflib\n");
+      if (!writeFile(dir / "traversal.minipsf", traversal) ||
+          !writeFile(dir / "gap.minipsf", gap)) {
+        fail("_lib traversal/gap fixtures", "could not write the two fixture files");
+      } else {
+        expectCode("`_lib` path traversal is refused", Code::CorruptHeader,
+                   loadChain(dir / "traversal.minipsf"));
+        auto gapChain = loadChain(dir / "gap.minipsf");
+        if (gapChain.ok() && gapChain.value.size() == 3) {
+          pass("`_lib`/`_lib3` with no `_lib2`: the later numbered library is still collected (3 members)");
+        } else if (gapChain.ok()) {
+          fail("`_lib` gap keeps `_lib3`", "got " + std::to_string(gapChain.value.size()) + " members");
+        } else {
+          fail("`_lib` gap keeps `_lib3`",
+               std::string(codeName(gapChain.error.code)) + ": " + gapChain.error.detail);
+        }
       }
     }
 
