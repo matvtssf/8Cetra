@@ -313,8 +313,44 @@ Per-song collections add 32 or 64 arts and dominate the SPU budget.
   `BPM = tempo / 218.453333…` for the late AKAO family (`0x44E8` divisor) versus `tempo / 214.998204…` for FF7
   (`0x43D1`); this matches VGMTrans's `getTempoInBPM` and PSF-SPU-Player's `psf1_tempo_bpm` table bit-for-bit.
 
+### 61.5.1 Voice allocation and priority — decoded
+
+**[D]** The driver keeps a **24-entry voice table at `0x80073CB0`**, 8 bytes per entry. The field at entry
+`+0x04` is a **signed 16-bit priority**: `0` means free, `0x7FFF` means just allocated / actively owned.
+
+Allocation is `0x80015FE0(trackArray, allowedMask, trackMask, &outVoiceMask)`:
+
+1. For each track whose dirty/needs-voice word (`track+0xF8`) is nonzero:
+   * if the track is allowed a **reserved voice** (player masks, `FE 10/11/1D/1E`), it gets that reserved
+     index directly;
+   * otherwise the driver scans the voice table **from voice 0 upward and takes the first entry with
+     priority 0** — the lowest-numbered free voice. It stores the index in `track+0xF4` and stamps `0x7FFF`
+     into the table entry.
+2. If all 24 are busy, `0x80015F4C` **steals the voice with the smallest signed priority** (initial best
+   `0x7FFF`); a stealable voice is reset by `0x80016280(victim)`, which also walks both track arrays and sets
+   every track whose `+0xF4` equals the victim to `0x18` (= "no voice").
+3. If nothing can be stolen, allocation fails, a player flag is set and the note is dropped — the driver does
+   not force-play it.
+
+Priority lifecycle (`0x80016344`, called from the tick when the "voices dirty" flag rises): voices owned by an
+active track are stamped `0x7FFF`; voices no longer owned are aged by the library call
+`0x8003E4C4(voice, &priority)` and become stealable as they decay; at `0` the voice is reset. **So "lowest
+priority" is release age, not a musical importance score** — exactly the user's description. **[?]** the exact
+decay law inside `0x8003E4C4` is the one remaining allocator detail (docs/64).
+
+**Two players share the 24 voices:** the BGM player's track array is `0x80070D60` (32 tracks of `0x110` bytes;
+player state `0x80074F08`), and a second player (SE / alternate) has its track array at `0x80072F70` and state
+at `0x80075028`. The tick entry `0x8001AD60` updates both, then processes their track arrays through
+`0x8001AA28`.
+
+**What this means for the user's point 3.** A *track* keeps its assigned voice across its notes
+(`track+0xF4` is not cleared by the note path); voice changes happen only when a steal re-homes it, and the
+stolen track picks a new voice on its next note. With up to 32 tracks on 24 voices, busy songs force steals,
+which is exactly why the SPU trace shows notes of one line moving between hardware voices. Our replayer must
+reproduce the rule as: free-lowest-index, then steal-lowest-decay, then drop-and-report.
+
 **[V]** Dynamic allocation is visible in the trace: notes of a continuing line appear on different SPU voices
-over time with no per-track fixed assignment. The *rule* (priority source, tie-break, stealing) is docs/64.
+over time with no per-track fixed assignment.
 
 ---
 
