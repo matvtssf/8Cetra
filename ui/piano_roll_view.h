@@ -214,10 +214,8 @@ class PianoRollView : public QAbstractScrollArea {
                       std::int32_t landedTick);
   // The shared axis moved here (a zoom or a scroll); the shell re-reads it into every pane.
   void scaleChanged();
-  // THE WIDTH A FIT SHOULD USE, reported from `resizeEvent` where it is real. The shell cannot measure this:
-  // `viewport()` read from outside a pane that has not been laid out returns its 100x30 default, and a scale
-  // fitted to that is many times too small. The pane is the only thing that knows its own body width.
-  void bodyWidthChanged(int width);
+  // (The old `bodyWidthChanged(int)` signal was emitted from resizeEvent and connected nowhere; the
+  // caller that needs the width asks the pane. Removed so signal_audit can stay at zero -- audit UI-06.)
 
  protected:
   void paintEvent(QPaintEvent* event) override;

@@ -166,13 +166,11 @@ void CakewalkZoomWidget::setZoomContinuous(std::function<void(double newZoom)> c
 
 void CakewalkZoomWidget::triggerZoomIn() {
   if (zoomStep_) zoomStep_(true);
-  emit zoomInClicked();
   update();
 }
 
 void CakewalkZoomWidget::triggerZoomOut() {
   if (zoomStep_) zoomStep_(false);
-  emit zoomOutClicked();
   update();
 }
 
@@ -352,7 +350,6 @@ void CakewalkZoomWidget::mouseMoveEvent(QMouseEvent* event) {
     const double targetZoom = std::clamp(dragStartZoom_ * factor, minZoom_, maxZoom_);
 
     if (zoomContinuous_) zoomContinuous_(targetZoom);
-    emit zoomContinuousChanged(targetZoom);
     update();
     return;
   }

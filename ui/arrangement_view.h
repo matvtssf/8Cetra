@@ -234,10 +234,8 @@ class ArrangementView : public QAbstractScrollArea {
   // A click or drag on the ruler or the body asks to move the position indicator. The pane does not own the
   // transport, so the tick is reported and the shell seeks.
   void playheadSeeked(std::int32_t tick);
-  // The vertical zoom changed. There was no signal for this, which is why a vertical zoom was never persisted:
-  // the pane adjusted its own `verticalZoom_` and nothing else could know it had. Emitted from `setVerticalZoom`
-  // so both the buttons and the settings restore announce it.
-  void verticalZoomChanged(double factor);
+  // (The old `verticalZoomChanged(double)` signal was emitted from setVerticalZoom and connected nowhere;
+  // the zoom is persisted through the shell's own state push. Removed for the signal audit -- UI-06.)
 
  protected:
   void paintEvent(QPaintEvent* event) override;

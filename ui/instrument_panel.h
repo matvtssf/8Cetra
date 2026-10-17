@@ -119,9 +119,9 @@ class InstrumentPanel : public QWidget {
   void auditionKeyReleaseForCheck(int key);
 
  signals:
-  // `path` is where the caller should write it. The panel does not touch the filesystem itself: where
-  // the manifest lives is the shell's business, and a panel that wrote files would be untestable.
-  void saveRequested();
+  // (The old `saveRequested()` signal was emitted on every field commit and connected nowhere. The pane's
+  // edits are exported explicitly through File > Export Manifest, which reads this pane's model; the signal
+  // and two comments claiming a connection existed are gone -- audit UI-06.)
   void statusMessage(const QString& text);
   void auditionRequested(int sampleId, int key, int velocity,
                          const std::array<std::uint8_t, 8>& adsr);

@@ -944,7 +944,6 @@ void InstrumentPanel::commitFields() {
 
   updateSummary();
   emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.status.changed")));
-  emit saveRequested();
 }
 
 QString InstrumentPanel::envelopeSummary() const {

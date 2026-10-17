@@ -42,10 +42,8 @@ class CakewalkZoomWidget : public QWidget {
   [[nodiscard]] QSize sizeHint() const override;
   [[nodiscard]] QSize minimumSizeHint() const override;
 
- signals:
-  void zoomInClicked();
-  void zoomOutClicked();
-  void zoomContinuousChanged(double newZoom);
+  // (The old zoomInClicked/zoomOutClicked/zoomContinuousChanged signals were emitted here and connected
+  // nowhere; the shell drives zoom through its own callbacks. Removed for the signal audit -- UI-06.)
 
  protected:
   void paintEvent(QPaintEvent* event) override;

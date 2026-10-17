@@ -276,10 +276,7 @@ void PianoRollView::resizeEvent(QResizeEvent* event) {
   // origin back they differ by 180px, and reporting the key width here makes the fitted scale 180px too
   // optimistic — the end of the song then falls off the right edge of a pane that claims it fits.
   const int body = viewport()->width() - originX();
-  if (body > 0 && body != reportedBodyWidth_) {
-    reportedBodyWidth_ = body;
-    emit bodyWidthChanged(body);
-  }
+  if (body > 0) reportedBodyWidth_ = body;  // no signal: the caller asks (audit UI-06)
 }
 
 // The song's last tick, from the sequence itself rather than from the built layout — so this is

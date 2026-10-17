@@ -99,5 +99,9 @@ if not unconnected:
 # health without the number right above it.
 print()
 print('RESULT: %d unconnected signal(s).' % len(unconnected))
-print('        Exit 0 means "the audit ran", NOT "zero unconnected signals". See')
-print('        tests/signal_audit.cmake and docs/29-unconnected-signals.md.')
+# AUDIT 04 T-05: this used to always exit 0, so `gate_signal_audit` could never fail. An unconnected
+# signal is exactly what the gate exists to catch; the exit code now says so and ctest goes red.
+print('        Exit 0 means ZERO unconnected signals. See docs/29-unconnected-signals.md.')
+if unconnected:
+    raise SystemExit(1)
+raise SystemExit(0)

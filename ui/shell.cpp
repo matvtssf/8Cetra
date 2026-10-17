@@ -2415,12 +2415,9 @@ void MainWindow::buildUi() {
 
   // --- Instruments / Samples: one panel, two tabs, at full work-area width ---
   instruments_ = new InstrumentPanel(theme_, mainStack_);
-  // THE CONNECTION THAT WAS MISSING. The pane emits `saveRequested` when a field is committed, and nothing
-  // was connected to it — so editing an instrument name or an origin and expecting it to persist wrote
-  // NOTHING, anywhere. The edit lived in the pane's model and died with the process, which makes an
-  // "editable manifest" indistinguishable from a read-only one. Same for `statusMessage`: the keyboard's
-  // velocity readout was computed correctly and then thrown at a signal with no receiver.
-  // Manifest export is performed explicitly via File menu, not triggered on field edits
+  // MANIFEST EDITS ARE EXPORTED EXPLICITLY (File > Export Manifest), which reads this pane's model. The
+  // pane used to also emit a `saveRequested` signal that nobody connected; it was removed with its two
+  // misleading comments (audit UI-06). `statusMessage` below is the connection this block really needs.
   connect(instruments_, &InstrumentPanel::statusMessage, this,
           [this](const QString& text) { statusBar()->showMessage(text, 5000); });
   connect(instruments_, &InstrumentPanel::auditionRequested, this,
@@ -4639,11 +4636,10 @@ std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& o
 }
 
 void MainWindow::onExportManifest() {
-  // THE PANE'S MODEL, NOT THE SHELL'S. This is the fix for a dead end the audit found: the instrument pane
-  // has a `saveRequested` signal that nothing was connected to, so editing a name or an origin and
-  // expecting it to persist did nothing at all — the edit lived in the pane's model and was thrown away at
-  // exit. The pane owns the edits, so the pane's model is what gets written; the shell's copy is built from
-  // the bank and would have exported the pre-edit values.
+  // THE PANE'S MODEL, NOT THE SHELL'S. The pane owns the edits, so the pane's model is what gets written;
+  // the shell's copy is built from the bank and would have exported the pre-edit values. This is the
+  // explicit export path -- there is no auto-save on field edits (the old `saveRequested` signal that
+  // implied one was removed; audit UI-06).
   const akseq::config::InstrumentModel& model =
       instruments_ != nullptr ? instruments_->model() : instrumentModel_;
 

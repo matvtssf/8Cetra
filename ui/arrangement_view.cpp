@@ -563,9 +563,7 @@ void ArrangementView::setVerticalZoom(double factor) {
   updateScrollBars();
   if (vZoomWidget_ != nullptr) vZoomWidget_->update();
   viewport()->update();
-  // ANNOUNCED, so the shell can persist it. The pane cannot save it itself — it has no access to the settings —
-  // and without this signal a vertical zoom lived only until the window closed.
-  emit verticalZoomChanged(verticalZoom_);
+  // (No signal here any more: the shell reads the zoom back when it persists its own state -- audit UI-06.)
 }
 
 // THE TICK UNDER AN X, on the shared axis - the same arithmetic the painter and the pointer readouts use, so a
