@@ -84,6 +84,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | UI-15 | `renderFaulted_` is now actually set: a throwing RenderFn is caught, counted, and stops the stream instead of being retried forever | `32982bb` |
 | UI-04 (partial) | the 8 s key-off re-render now runs with `auditionMutex_` RELEASED (copies made under lock, buffer swapped after), so the device thread is never stalled by it; the render still runs on the GUI thread, so the window can still pause for its duration | `e7f4cbb` |
 | UI-26 | retired 9,413-line Win32 shell moved from `app/` (next to the live audio backend) to `legacy/win32-shell/`, with legacy/README.md and docs/README.md marking it reference-only; the opt-in build still works | `886dc3c` |
+| UI-25 (partial) | widget-code font decisions moved into Theme: `Theme::monoFont()` for the MML pane, `theme_.uiFont(-2)` for rail captions. Literal `font-size: Npx` values inside the QSS stylesheets remain (they are px, not QFont points, and need a size-token table) | `52f4baf` |
 | T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
@@ -108,7 +109,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 
 - UI-04 remainder: the key-off render no longer holds the audio mutex, but it is still on the GUI thread —
   a pending-swap handshake with `mixAudition` would move it fully off. UI-22 (giant `main()`), UI-25
-  (hardcoded fonts/sizes).
+  remainder (literal `font-size: Npx` values in the stylesheets).
 - 04 S-02 (patch scripts that rewrite sources; they live in untracked `scratch/`), H-01..H-05 (repo hazards:
   root `.obj`, scratch size, four build trees, root clutter, untracked test sources).
 - CORE-11 (generated FF5 table in a public header).
