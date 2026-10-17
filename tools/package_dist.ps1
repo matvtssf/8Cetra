@@ -42,10 +42,35 @@ $ErrorActionPreference = 'Stop'
 
 $repo     = $PSScriptRoot | Split-Path -Parent
 $build    = Join-Path $repo $BuildDir
-$qtPrefix = 'C:/Qt/6.12.0/msvc2022_64'
-$qtBin    = 'C:\Qt\6.12.0\msvc2022_64\bin'
+$qtPrefix = $env:QTDIR
+if (-not $qtPrefix -or -not (Test-Path -LiteralPath $qtPrefix)) {
+  # THE KIT'S DIRECTORY NAME IS NOT STABLE, so it is resolved rather than guessed: Qt's online installer uses
+  # `win64_msvc2022_64` on this machine while other packagings use `msvc2022_64`. A wrong guess fails LATE, at
+  # windeployqt, after a full rebuild -- which is the most expensive place to discover it.
+  $qtPrefix = $null
+  foreach ($candidate in @('C:\Qt\6.12.0\win64_msvc2022_64', 'C:\Qt\6.12.0\msvc2022_64')) {
+    if (Test-Path -LiteralPath (Join-Path $candidate 'bin\windeployqt.exe')) { $qtPrefix = $candidate; break }
+  }
+}
+if (-not $qtPrefix) {
+  Fail 'Qt 6.12.0 kit not found: looked for win64_msvc2022_64 and msvc2022_64 under C:\Qt\6.12.0, and $env:QTDIR'
+}
+$qtPrefix = ($qtPrefix -replace '\\', '/').TrimEnd('/')
+$qtBin    = Join-Path ($qtPrefix -replace '/', '\') 'bin'
+Write-Host "DEBUG_QT qtPrefix=$qtPrefix qtBin=$qtBin"
 $srcExe   = Join-Path $build 'ui\akseq-qt.exe'
 $pkg      = Join-Path $repo (Join-Path $DistDir '8Cetra')
+
+# RESOLVES THE QT KIT EVERY TIME IT IS ASKED, because a script-scope variable holding it turned out to be
+# EMPTY by the time the deploy step ran (measured: `$qtBin` printed at setup and was null at the call site).
+# A path that is re-derived at the point of use cannot be shadowed on the way there.
+function Resolve-QtKit {
+  if ($env:QTDIR -and (Test-Path -LiteralPath (Join-Path $env:QTDIR 'bin\windeployqt.exe'))) { return $env:QTDIR }
+  foreach ($candidate in @('C:\Qt\6.12.0\win64_msvc2022_64', 'C:\Qt\6.12.0\msvc2022_64')) {
+    if (Test-Path -LiteralPath (Join-Path $candidate 'bin\windeployqt.exe')) { return $candidate }
+  }
+  return $null
+}
 
 function Step([string]$m) { Write-Host "`n=== $m" -ForegroundColor Cyan }
 function Fail([string]$m) { Write-Host "package_dist: $m" -ForegroundColor Red; exit 1 }
@@ -212,7 +237,11 @@ Copy-Item -LiteralPath $srcExe -Destination (Join-Path $pkg $ExeName)
 # (platforms/qwindows.dll is the one that cannot be omitted: without it the app aborts with
 # "could not find or load the Qt platform plugin windows").
 Step 'Deploying the Qt runtime (windeployqt)'
-& (Join-Path $qtBin 'windeployqt.exe') --release --no-compiler-runtime --no-system-d3d-compiler `
+Write-Host "DEBUG_QT2 qtBin= exists="
+$qtKit = Resolve-QtKit
+if (-not $qtKit) { Fail 'Qt 6.12.0 kit not found: no windeployqt under the known kits or $env:QTDIR' }
+$qtDeployExe = Join-Path $qtKit 'bin\windeployqt.exe'
+& $qtDeployExe --release --no-compiler-runtime --no-system-d3d-compiler `
     --no-opengl-sw --no-translations (Join-Path $pkg $ExeName) | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail 'windeployqt failed' }
 
@@ -390,7 +419,7 @@ New-Item -ItemType Directory -Path $tpDir -Force | Out-Null
 
 # If a Qt installation ever does ship the texts, copy them; otherwise record that they are linked, not
 # bundled. Either way the NOTICE below tells the truth about which of the two happened.
-$qtLicDir = Join-Path 'C:\Qt\6.12.0\msvc2022_64' 'LICENSES'
+$qtLicDir = Join-Path ([string](Resolve-QtKit)) 'LICENSES'
 $haveQtTexts = Test-Path -LiteralPath $qtLicDir
 if ($haveQtTexts) {
     Copy-Item -LiteralPath $qtLicDir -Destination (Join-Path $tpDir 'Qt-LICENSES') -Recurse
@@ -458,10 +487,16 @@ if ($dumpbin) {
     # Windows ships these itself, so they are expected to be absent from the package. Everything else
     # that is imported must be present BESIDE THE EXE (or in a plugin folder, but plugins import only
     # what the top level already has).
+    #
+    # `ntdll`, `mscms` AND THE ICU SET ARE WINDOWS SYSTEM LIBRARIES. Windows 10 and later ship ICU
+    # (`icuuc`/`icuin`/`icu-uc`/`icu-in`) in System32 and have done since 1703, and `mscms` is the Windows
+    # Color System. Their absence from the package is CORRECT, and leaving them out of this pattern made the
+    # isolation check fail on a perfectly good package ("MISSING IMPORTS: icuuc.dll mscms.dll ntdll.dll").
     $systemDll = '^(kernel32|user32|ole32|oleaut32|shell32|advapi32|gdi32|gdiplus|winmm|avrt|comdlg32|comctl32' +
                  '|ws2_32|bcrypt|ncrypt|dwmapi|uxtheme|version|winspool|netapi32|userenv|dnsapi|iphlpapi' +
                  '|secur32|crypt32|wtsapi32|shlwapi|msimg32|opengl32|imm32|rpcrt4|mpr|authz|setupapi' +
-                 '|d3d9|d3d11|d3d12|dxgi|dwrite|uiautomationcore|winhttp|api-ms-win-)'
+                 '|d3d9|d3d11|d3d12|dxgi|dwrite|uiautomationcore|winhttp|api-ms-win-' +
+                 '|ntdll|mscms|icuuc|icuin|icu-uc|icu-in)'
     $missing = [System.Collections.Generic.SortedSet[string]]::new()
     foreach ($f in (Get-ChildItem -LiteralPath $pkg -Recurse -Include *.exe, *.dll)) {
         $deps = & $dumpbin /DEPENDENTS $f.FullName 2>$null |
