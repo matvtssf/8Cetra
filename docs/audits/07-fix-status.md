@@ -13,7 +13,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 |---|---:|---:|
 | `02-core-bugs.md` | **20 / 20** | — |
 | `03-ui-app-bugs.md` | **27 / 27** | — |
-| `04-tests-tools-build-bugs.md` | **43 / 55** | B-08 (generated-header staleness), S-09 digest, S-14, T-13 and a few LOW items |
+| `04-tests-tools-build-bugs.md` | **44 / 55** | S-09 digest, S-14, T-13 and a few LOW items |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -106,6 +106,7 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | B-07 | install rules for the shell (root), `akseq_core` (lib/) and core headers (include/) plus CPack ZIP metadata; the Qt/MSVC deploy stays in `package_dist.ps1` and says so. Vendored zlib's absolute install rules are removed with `SKIP_INSTALL_ALL`. Verified with a repo-local prefix: install exits 0 with the exe at the root | `b20e68d` |
 | S-12 | `build_voice.ps1`'s `-Reconfigure` delete now asserts the resolved path is a `build-*` tree under the repo before removing it | `b20e68d` |
 | S-04 (extension) | `verify_checks.ps1` had the same user-state deletion as smoke_app: it now backs up and restores both settings paths in a `finally`. Verified by a real battery run: 7/7 checks pass and both paths are unchanged | `b20e68d` |
+| B-08 | eight tracked generated headers carry a `GENERATED-PROVENANCE` digest of their generator source(s); the new `generated_provenance` ctest gate fails when a generator changed without regenerating. Proven by touching a generator (exit 1) and restoring it (0); fixture-free | `923c56e` |
 | T-09 | MCP pause check polls `paused` (2 s deadline) before measuring the 300 ms tick hold, so it cannot pass on a transport that never started | `cd6db79` |
 | T-11 | deleted `tests/gui_probe.cpp`, `diag_mml_cost.cpp`, `diag_mml_edit_cost.cpp` — no CMake target, no assertions | `cd6db79` |
 | T-12 | three `check(true, ...)` "every ..." summaries now assert the iterated set is non-empty/complete | `cd6db79` |
@@ -136,7 +137,8 @@ AGENTS.md 6a instead. The cleanup programme is now complete except for local-onl
 
 ## Verification at this snapshot
 
-- `build-ui` Release/Ninja: **ctest 91/91 passed, 0 failed** — 90 previous tests plus the new `gate_ui`.
+- `build-ui` Release/Ninja: **ctest 92/92 passed, 0 failed** — the 90 previous tests plus `gate_ui` and the
+  new `generated_provenance` gate.
 - **`verify_both.ps1` clean run (measured, not claimed):** Release **91/91 passed**, Debug **91/91 passed**,
   `ui/akseq-qt.exe` produced in both trees, test counts printed by the script. Its GUI-smoke step correctly
   REFUSED to run because an `akseq-qt` (pid 52828) was already running — the script forbids killing it, so the
