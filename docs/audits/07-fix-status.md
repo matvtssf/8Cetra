@@ -177,5 +177,9 @@ AGENTS.md 6a instead. The cleanup programme is now complete except for local-onl
   ("the window never laid out") against the current Qt shell. The script's settings backup/restore was
   verified independently; the window-lookup failure predates this batch and needs its own fix.
 
-The final relink/verification pass is done, and the package in `dist/8Cetra` is the committed UI-04 build
-(`8Cetra-f48db1c-win64.zip`, SHA256 `35E35B68…EDD6`).
+The final relink/verification pass is done. The package in `dist/8Cetra` was rebuilt from the closing tree and
+its own smoke checks pass (`--ui-strings` 65/65, `--selftest-ui` including the new key-off checks):
+
+- `dist/8Cetra-90b876c-win64.zip`, SHA256 `82C4CA59…B9E9`, 24 files / 34.8 MB — and the G-06 pruning was
+  exercised for real: the previous package was removed by the script itself, leaving one zip.
+- Closing state: **ctest 92/92 passed**, `selftests_all` **9/9**, no stray processes.
