@@ -158,13 +158,13 @@ The FF8 test file is the template. The FF9 file must cover:
 * Portamento/slur semantics beyond what FF7's model carries, and the FF7 articulation's inability to hold
   a per-note envelope override.
 
-## 8. Checklist (this round's work; `docs/76` records what actually shipped)
+## 8. Checklist (every item shipped; `docs/76` records what actually landed and how it was verified)
 
 - [x] Research set `docs/69`–`docs/75`.
-- [ ] `akao_ff9_import.h/.cpp`.
-- [ ] `tests/ff9_import.cpp` + CMake block.
-- [ ] `psfinfo --ff9-import/--ff9-render/--ff9-no-merge/--ff9-library`.
-- [ ] UI detection, override, reload sites, mapping modal, `ff9map`.
-- [ ] Capacity groundwork (`docs/75` §8's safe increases) and the census tool.
-- [ ] `docs/76` implementation companion; `docs/README.md` rows.
-- [ ] Zero warnings, full `ctest`, selftests, `--ui-strings`, screenshots, packaged app.
+- [x] `akao_ff9_import.h/.cpp`.
+- [x] `tests/ff9_import.cpp` + CMake block.
+- [x] `psfinfo --ff9-import/--ff9-render/--ff9-no-merge/--ff9-library`.
+- [x] UI detection, override, reload sites, mapping modal, `ff9map`.
+- [x] Capacity groundwork (`docs/75` §8's safe increases) and the census tool.
+- [x] `docs/76` implementation companion; `docs/README.md` rows.
+- [x] Zero warnings, full `ctest`, selftests, `--ui-strings`, screenshots, packaged app.
