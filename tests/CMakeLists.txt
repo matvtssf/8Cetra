@@ -3,6 +3,18 @@
 # core/src/chip directly.
 add_library(akseq_chip_test_support INTERFACE)
 target_include_directories(akseq_chip_test_support INTERFACE ${CMAKE_SOURCE_DIR}/core/src/chip)
+
+# AUDIT 04 B-08: eight generated headers are committed because regenerating them needs fixtures the repo must
+# not contain. Nothing detected a generator edited without regenerating its header; this gate records a digest
+# of the generator source in each header and fails when the two disagree. Fixture-free.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME generated_provenance
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/check_generated_provenance.py --check)
+else()
+  message(STATUS "akseq tests: Python3 interpreter not found; generated_provenance gate is not registered")
+endif()
+
 # THE FF6 SLUR WINDOWS, pinned by the check the pre-fix tree fails: no REST may lie inside a
 # `0xCC`..`0xCD` window (the driver clears BOTH flags at the rest), the span rule holds inside and outside,
 # and 119 The Serpent Trench keeps the continuous run the Mesen watch measured. Needs the ROM, so it exits

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Check that every tracked generated header still matches its generator (audit 04 B-08).
+
+WHY THIS EXISTS. Eight generated headers are committed because regenerating them needs copyrighted fixtures
+the repository must not contain. Nothing detected a generator being edited without regenerating its header,
+which is the trap the locale table already had (B-05). This gate records a digest of the GENERATOR SOURCE in
+the header itself and fails when the two disagree.
+
+WHAT IT CAN AND CANNOT SEE. It sees "the generator changed but the checked-in header did not" - the common
+staleness mistake. It CANNOT see fixture content changing, because the fixtures are not in the repository;
+that is why the generated tables carry their own provenance notes about which ROM/snapshots produced them.
+
+WORKFLOW after editing a generator:
+    python tools/check_generated_provenance.py --write   # re-stamp the headers
+    git add the header(s) and the generator; commit them together.
+
+Exit 0 = every provenance line matches; 1 = stale or missing; 2 = bad usage/IO.
+"""
+import hashlib
+import io
+import os
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PREFIX = "// GENERATED-PROVENANCE generator-sha256="
+
+MAPPING = {
+    "core/include/akseq/codec/snes/ff5_rom_songs_generated.h":
+        ["tools/make_ff5_table.py", "tools/make_ff5_rom_songs.py"],
+    "core/include/akseq/codec/snes/ff5_rom_verified_generated.h":
+        ["tools/make_ff5_verified.py"],
+    "core/include/akseq/codec/snes/ff5_sample_library_generated.h":
+        ["tools/make_ff5_sample_library.py"],
+    "core/include/akseq/codec/snes/ff5_slot_map_generated.h":
+        ["tools/make_ff5_slot_map.py"],
+    "core/include/akseq/codec/snes/ff6_rom_songs_generated.h":
+        ["tools/make_ff6_rom_songs.py"],
+    "core/include/akseq/codec/snes/ff6_sample_library_generated.h":
+        ["tools/make_ff6_sample_library.py"],
+    "core/include/akseq/codec/snes/ff6_slot_map_generated.h":
+        ["tools/make_ff6_slot_map.py"],
+    "core/include/akseq/codec/snes/ff6_tuning_generated.h":
+        ["tools/make_ff6_tuning.py"],
+}
+
+
+def generator_digest(generators):
+    h = hashlib.sha256()
+    for rel in sorted(generators):
+        path = os.path.join(REPO, rel)
+        h.update(rel.encode("utf-8") + b"\0")
+        with open(path, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()
+
+
+def provenance_line(generators):
+    return PREFIX + generator_digest(generators) + " generators=" + ",".join(sorted(generators))
+
+
+def write_headers():
+    for header, generators in MAPPING.items():
+        path = os.path.join(REPO, header)
+        lines = io.open(path, encoding="utf-8").read().split("\n")
+        # Replace an existing line anywhere in the banner, else put it on the second line.
+        new = provenance_line(generators)
+        for i, line in enumerate(lines[:40]):
+            if line.startswith(PREFIX):
+                lines[i] = new
+                break
+        else:
+            lines.insert(1, new)
+        io.open(path, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
+        print("stamped", header)
+
+
+def check_headers():
+    failures = 0
+    for header, generators in MAPPING.items():
+        path = os.path.join(REPO, header)
+        lines = io.open(path, encoding="utf-8").read().split("\n")
+        found = next((l for l in lines[:40] if l.startswith(PREFIX)), None)
+        want = provenance_line(generators)
+        if found is None:
+            print("FAIL %s: no provenance line; run --write after regenerating" % header)
+            failures += 1
+        elif found != want:
+            print("FAIL %s: generator source changed since the header was stamped" % header)
+            print("     header: %s" % found)
+            print("     now:    %s" % want)
+            print("     regenerate and re-stamp, then commit the generator and header together")
+            failures += 1
+        else:
+            print("ok   %s" % header)
+    return failures
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0] not in ("--write", "--check"):
+        print("usage: check_generated_provenance.py --check|--write", file=sys.stderr)
+        return 2
+    if argv[0] == "--write":
+        write_headers()
+        return 0
+    failures = check_headers()
+    print("%d stale or unstamped generated header(s)" % failures)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
