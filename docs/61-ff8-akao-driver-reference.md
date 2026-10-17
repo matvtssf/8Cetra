@@ -688,7 +688,7 @@ alongside the identical `0xA0..0xCF` table.
 | Doc | Contents |
 |---|---|
 | docs/62 | Song/sample bank format in full, articulation table proofs, ADPCM, per-song census, shared-bank usage |
-| docs/63 | VERSION_3_1 sequence opcode catalogue, note encoding, effects census over all 84 distinct songs (96 files incl. alternates/minipsf), dynamic evidence |
+| docs/63 | VERSION_3_1 sequence opcode catalogue, note encoding, effects census over 83 distinct sequence payloads (86 files incl. alternates; the four merged Celebration files are byte-identical), dynamic evidence |
 | docs/64 | Driver code map: boot, sequencer tick, opcode handlers, voice allocator, effects, tables |
 | docs/65 | Implementation plan: FF8 input driver, native replayer + allocator, FF8 output driver, FF7↔FF8 conversion, phases |
 | docs/66 | External references and citations (Qhimm AKAO docs, PSF spec, psf2/PeOPS AKAO_LATE, VGMTrans limits) |
@@ -718,3 +718,59 @@ starts at file `0xF0800`. (b) `desc[4]` is a size, not an offset. (c) The driver
 authoritative for stream walking; the command table `0x80052698` and FE table `0x80052818` give handler
 addresses. (d) The trace's note/voice units: SSA/LSA are SPU register units (bytes/8), ENVX is the live
 envelope, and key-on is a rising edge, not a set bit.
+
+## 61.12 Status at the close of the research round (2026-10-17)
+
+**What the round produced.** Six documents, all committed on `main`, all evidence-tagged and cross-linked:
+
+| Doc | The question it answers |
+|---|---|
+| 61 (this) | What the FF8 PSF is, how it boots, what the sequence language is, how the bank/envelope/allocator work, and how FF8 differs from FF7 — the synthesis a reader should start with |
+| 62 | The song/sample bank and census: every layout proved from the loader, the 13 MB claim measured, `used_arts` defined, ADPCM/loop/ADSR facts |
+| 63 | The sequence language and effects census: zero-unknown decode of the whole corpus, per-song effect matrix, alias tracks, loop/jump rules, FF7↔FF8 diff sheet, dynamic confirmations |
+| 64 | The code map: every boot step, struct, dispatch table, handler, allocator path, LFO/transposition table, with the nine remaining code-level unknowns |
+| 65 | The implementation plan: architecture audit and gaps, input-driver/playback/output-driver designs, conversion rules (FF7↔FF8, NES/SNES→FF8), phases/gates, risks, acceptance checklist, decisions D1–D5 |
+| 66 | External evidence: FF7 AKAO baseline/`Code_Map`, PSF layering, AKAO early/late detection, VGMTrans limitation, negative result on public FF8 RE, citations |
+
+**The user's seven hypotheses, answered with measurements.**
+
+1. *Few synthetic effects but the driver supports them all* — confirmed: the driver has the full FF7
+   `A0..CF` command set plus FF8 extensions, and the census shows how rarely the exotic ones are used
+   (slide 1 song, tremolo 1, pan LFO 1). Support all of them in the output driver, but do not expect to hear
+   them in the retail soundtrack.
+2. *Samples load dynamically, ~13 MB* — confirmed: 12.86 MiB unique sample data (13.49 MB), per-song
+   collections plus two shared banks; the driver uploads the song collection per song into the SPU.
+3. *Dynamic channel priority, any of 24 voices per track* — confirmed and fully decoded: lowest-free voice,
+   else steal the voice with the lowest live envelope (ENVX); a track keeps its voice until stolen; 14 songs
+   have more than 24 tracks. Failure drops the note.
+4. *Slurs in probably one song; slides in a few; vibrato; tremolo assumed* — corrected by measurement:
+   slurs in 16 songs (audible leader 212a/b Fithos), slides in exactly one (208 Unrest), vibrato in 39 songs,
+   tremolo in one (213 Intruders), pan LFO in one (301 The Spy); portamento/noise/pitch-mod unused.
+5. *FF8→FF7 must downgrade priority and pin channels, but may adopt ADSR* — confirmed as the plan's D5:
+   deterministic track→voice pinning, region flattening with baked sample changes, ADSR carried through the
+   articulation/region model.
+6. *The sample bank must grow; only strings are global* — measured: shared collection id 5 (arts 32..43) is
+   referenced by 52 songs as a 12-zone global patch in instrument slot 0; collection id 0 is unused by music;
+   every song otherwise carries its own 32/64-articulation collection.
+7. *FF1–7 → FF8: one sample per instrument by default, dynamic channeling on, all effects mapped* — the plan's
+   D4/A1–A10 and §7.1/§7.3 rule sheets state it exactly, including that FF8 has no working legato command
+   (D0/D1/CD are no-ops) so the 2A03 importer must not emit it.
+
+**What would change in product code when implementation starts (none changed in this round).**
+`config::driver.h`'s FF8 comment needs the U-18 correction ("the cut exists; the legato command does not");
+`legatoClaimsAreHonest` needs the same wording; the FF8 row stays `legatoMode = false`. The plan's Phase 1–3
+file list (§8) is the implementation contract.
+
+**Remaining unknowns, each with a resolver, none blocking Phase 1.**
+* Code-level: alternate-player voice indexing; `D2/D3`; `DD/DE/DF` exact semantics; `FE 1C`; unused FE
+  sub-ops; `FE 19` unit; region-volume composition; steal-path register list (docs/64 §11).
+* Measurement: **tick calibration 240 vs 250 Hz** (docs/63 §63.8.2, U-23 in docs/65) — the only measurement
+  conflict in the set; resolve with one 908 trace plus one loop period.
+* Corpus bookkeeping: four merged Celebration files are one payload (U-24) — de-duplicate by content.
+* Direct-articulation operand threshold (`A1` vs slot index) — U-22, docs/63's operand CSV plus docs/62's
+  use-set rule.
+
+**Scope statement.** This round was research and planning only. No `core/`, `ui/`, `app/` or `tests/` file
+was modified, no fixture was committed, and no build or test gate was run because no product code changed.
+Fixtures live in `FF8PSF/` (gitignored); research scripts and traces live under `scratch/ff8/` (gitignored);
+the durable deliverables are docs/61–66.
