@@ -90,6 +90,13 @@ $failures = @()
 
 if ($Reconfigure -or -not (Test-Path (Join-Path $dir 'CMakeCache.txt'))) {
   if ($Reconfigure -and (Test-Path $dir)) {
+    # AUDIT 04 S-12: this recursive delete is only ever safe because $dir is a build tree under the repo.
+    # Prove that before removing it, so a future edit to $dir cannot turn the line into a workspace delete.
+    $expectedPrefix = (Join-Path $repo 'build-')
+    $resolvedDir = (Resolve-Path -LiteralPath $dir).Path
+    if (-not $resolvedDir.StartsWith($expectedPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw "refusing to recursively delete '$resolvedDir': it is not a build-* tree under $repo"
+    }
     Write-Host "=== removing the old build-voice tree ===" -ForegroundColor Cyan
     Remove-Item $dir -Recurse -Force
   }

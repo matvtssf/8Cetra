@@ -23,9 +23,23 @@ Set-Location -LiteralPath $root
 # A STALE SETTINGS FILE CAN FAIL A CHECK THAT IS NOT BROKEN (docs/30): a remembered scale is applied to the
 # song, and the follow/fit checks then measure the restored view rather than a fresh one. Removed here so the
 # battery measures the shipping defaults.
+#
+# AUDIT 04 S-04 (same class, this script): these are the USER'S files - one in the repository, one under
+# %APPDATA% - and deleting them reset remembered state after every verification run. They are backed up and
+# restored in a `finally` around the whole battery, including on a failing `exit`.
+$settingsBackup = @()
 foreach ($candidate in @('akseq-settings.txt', (Join-Path $env:APPDATA '8Cetra\settings.txt'))) {
-    if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate -Force }
+    $copy = $null
+    if (Test-Path -LiteralPath $candidate) {
+        $copy = Join-Path $root ('scratch\verify-settings-' + [IO.Path]::GetFileName($candidate) + '-' + [IO.Path]::GetRandomFileName())
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $copy) | Out-Null
+        Copy-Item -LiteralPath $candidate -Destination $copy -Force
+        Remove-Item -LiteralPath $candidate -Force
+    }
+    $settingsBackup += @{ Path = $candidate; Copy = $copy }
 }
+
+try {
 
 $checks = @(
     @{ Name = 'selftest-ui';        Args = @('--selftest-ui', $Song) },
@@ -69,3 +83,16 @@ foreach ($check in $checks) {
 Write-Host ""
 Write-Host ("OVERALL: " + $(if ($overall -eq 0) { 'PASS - every check exited 0 with no FAIL' } else { 'FAIL - see the lines above' }))
 exit $overall
+} finally {
+    # AUDIT 04 S-04: restore the settings exactly as found, on every exit path.
+    foreach ($s in $settingsBackup) {
+        if ($s.Copy -and (Test-Path -LiteralPath $s.Copy)) {
+            $dir = Split-Path -Parent $s.Path
+            if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            Copy-Item -LiteralPath $s.Copy -Destination $s.Path -Force
+            Remove-Item -LiteralPath $s.Copy -Force -ErrorAction SilentlyContinue
+        } else {
+            Remove-Item -LiteralPath $s.Path -Force -ErrorAction SilentlyContinue
+        }
+    }
+}

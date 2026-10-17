@@ -23,6 +23,10 @@ else()
   set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
   set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
   set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
+  # AUDIT 04 B-07: zlib's own install rules bake ABSOLUTE paths ("${CMAKE_INSTALL_PREFIX}/lib") at configure
+  # time, so they ignore `cmake --install --prefix` and try to write C:\Program Files. zlib is vendored and
+  # must not install anything: this switch removes its install rules without touching ours.
+  set(SKIP_INSTALL_ALL ON CACHE BOOL "zlib is vendored; do not install it" FORCE)
   FetchContent_Declare(zlib
     GIT_REPOSITORY https://github.com/madler/zlib.git
     GIT_TAG v1.3.1
@@ -299,3 +303,28 @@ foreach(long_test snes_library_scope playback_window gate_mcp_transport mml_roun
 endforeach()
 
 endif()  # BUILD_TESTING (audit 04 B-09): gates belong to the test suite.
+
+# ---------------------------------------------------------------------------
+# INSTALL RULES AND CPACK (audit 04 B-07).
+#
+# `cmake --install` used to do nothing: distribution depended entirely on tools/package_dist.ps1. These
+# rules make the INSTALL part reproducible: the shell lands at the prefix root, the core library and headers
+# under lib/ and include/. CPack can then zip that prefix.
+#
+# WHAT THESE RULES DELIBERATELY DO NOT DO YET: deploy the Qt runtime (windeployqt) and the MSVC runtime. That
+# step still lives in package_dist.ps1, which remains the SHIPPING path; a CPack zip from this install tree is
+# a development artefact until the runtime deploy is moved here too. Stated rather than implied, because an
+# install tree that starts only on a developer machine is not a distribution.
+# ---------------------------------------------------------------------------
+if(TARGET akseq-qt)
+  install(TARGETS akseq-qt RUNTIME DESTINATION .)
+endif()
+install(TARGETS akseq_core ARCHIVE DESTINATION lib)
+install(DIRECTORY core/include/akseq DESTINATION include)
+
+set(CPACK_PACKAGE_NAME "8Cetra")
+set(CPACK_PACKAGE_VENDOR "8Cetra")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "8Cetra development install tree (Qt runtime NOT deployed; use tools/package_dist.ps1 to ship)")
+set(CPACK_GENERATOR "ZIP")
+include(CPack)
