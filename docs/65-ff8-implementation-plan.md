@@ -2794,6 +2794,41 @@ cite docs/61–66, a fixture measurement, or the driver code; a claim that is ne
 `[U]`. When a phase completes, the plan is updated to say so in §8 and the completed gate's evidence is
 recorded beside it — a plan that quietly forgets which gates passed is how a roadmap becomes fiction.
 
+## Appendix C — late research landing (2026-10-17, closing pass)
+
+docs/63 and docs/64 landed after Appendix B was written. What changes here, and the one new open item:
+
+* **§2.5 / §5.7 effect classification** — final census (docs/63 §63.5): pitch slide 12 events in ONE song
+  (208 Unrest); tremolo 10 events in ONE song (213 Intruders); pan LFO 6 events in ONE song (301 The Spy);
+  vibrato 396 events in 39 songs; slur `CC` 136 events in 16 songs; `CD`/`D0`/`D1` are driver no-ops;
+  portamento `DA`/`DB` zero; noise zero; pitch-mod zero. Use these numbers wherever the plan quotes an
+  earlier count (the earlier "271 slur" figure was the CC+CD total; CC-only is 136).
+* **§4.3 opaque cells** — docs/63 §63.4 gives the final opcode/operand catalogue up to what the retail set
+  exercises; `D2`/`D3`, `FE 1C` and the unused `FE` sub-ops remain UNVERIFIED in docs/64 §11, which is
+  consistent with the plan's treatment of them as decode-and-preserve.
+* **§5.3 allocator** — docs/64 §5 is the full write-up; the plan's rule is identical (free-lowest-index,
+  steal the voice with the lowest live ENVX, drop-and-report, track affinity). The one remaining sub-item is
+  the alternate player's voice indexing (docs/64 §11 item 1; open item U-20).
+* **§5.5 envelope** — docs/64 §5 and docs/62 §9.3 agree with the plan's seed+gate model; the Q3
+  sustain-rate puzzle is resolved as a sequence `0xB1`/`0xAD` override (docs/62 §9.3), so §5.5's
+  "Q3 sustain-rate mystery" can be struck as resolved.
+* **§6.2 envelope derivation** — unchanged; the region+art fields are complete in docs/62.
+* **NEW open item U-23 — tick calibration (240 vs 250 Hz), the only remaining measurement conflict.**
+  docs/63 §63.8.2 measures the cleanest songs (908 Choir Chant, 905/906/907, 904) about **4.2 % faster**
+  than the `tempo*240/65536 Hz` model predicts (70.85 ticks/s measured vs 68.0 predicted at tempo 18569),
+  and loop autocorrelation agrees in direction for 102/208 (−3.9 %), 203 (−0.9 %) and 110 (+1.0 %). The
+  250/240 ratio is exactly 1.0417, so the working hypothesis is that the driver's real tick clock is 250 Hz
+  per tempo unit, not the 240 Hz implied by the PSY-Q constant `0x44E8`. **Resolver:** a Phase-0/2
+  calibration gate — trace 908 and one loop period, compare against both models, then pin a single
+  calibration constant in the replayer (and apply it to fade/length conversions too). Until it is settled,
+  every tick->seconds conversion in this plan is a model, not a measurement; no other FF8 fact depends on
+  it.
+* **Open item U-24 — the four Celebration files.** The census's hash audit (docs/63 §63.1) shows `902`,
+  `903`, `917a`, `917b` carry byte-identical sequence and collection payloads (four container variants of
+  one song). The "86 files / 84 distinct songs" wording elsewhere means "84 distinct overlay hashes"; for
+  decode and census purposes the corpus is **83 distinct sequence payloads**. Import must de-duplicate by
+  payload content, not by file count.
+
 
 
 

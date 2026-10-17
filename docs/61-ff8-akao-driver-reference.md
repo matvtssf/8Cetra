@@ -78,8 +78,11 @@ needs no container work, only FF8-aware data parsing.
 `0x79000` class. Total is 83.5 % of the 512 KiB SPU RAM for that song; the corpus peak is `0x6AF80`
 (215 Wounded), docs/62.
 
-**[V] Sample volume across the corpus (docs/62 census):** 86 `.psf` files are **84 distinct song payloads**
-(every `.minipsf` reproduces an existing `.psf` payload exactly, and seven pairs are duplicate content). Sum of
+**[V] Sample volume across the corpus (docs/62 census):** 86 `.psf` files; every `.minipsf` reproduces an
+existing `.psf` payload exactly, and the four merged Celebration files (`902`, `903`, `917a`, `917b`) carry
+**byte-identical sequence and collection payloads**, so the census counts **83 distinct sequence payloads**
+(docs/63) while 84 overlay hashes differ in tags/container details (docs/62) — the two figures are the same
+corpus measured by different keys. Sum of
 per-song sample sections = 15,559,616 B (14.84 MiB); **distinct content = 13,487,360 B (12.86 MiB = 13.49 MB
 decimal)** plus 164,160 B of shared banks; nominal grand total 15.06 MiB. **The user's "about 13 megs" is
 therefore measured and confirmed for the unique sample data.** 4,096 art records collapse to 1,464 unique
