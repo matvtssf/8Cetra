@@ -59,6 +59,12 @@
 #include <string>
 #include <vector>
 
+// AUDIT 04 T-16: the fixture directory came from an optional compile definition, so a configure that dropped
+// it produced a test whose only fixture path was the empty string. Fail at compile time instead.
+#ifndef AKSEQ_FIXTURE_DIR
+#error "AKSEQ_FIXTURE_DIR is not defined: build this test through CMake (tests/CMakeLists.txt)"
+#endif
+
 namespace fs = std::filesystem;
 namespace akao = akseq::codec::akao;
 using akseq::base::Code;

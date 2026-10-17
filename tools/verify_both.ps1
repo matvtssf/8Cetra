@@ -61,10 +61,20 @@ foreach ($config in 'Release', 'Debug') {
   $dir = Join-Path $repo "build-verify-$($config.ToLower())"
   Write-Host "=== $config ($dir) ===" -ForegroundColor Cyan
 
-  & cmake -S $repo -B $dir -G Ninja -DCMAKE_BUILD_TYPE=$config `
-      "-DCMAKE_PREFIX_PATH=$qtArg" -DAKSEQ_NO_AUDIO=OFF -DAKSEQ_NO_CHIP=OFF `
+  # QUOTE EVERY -D VALUE. PowerShell passed `-DCMAKE_BUILD_TYPE=$config` LITERALLY in argument mode: CMake
+  # recorded CMAKE_BUILD_TYPE as the string "$config", generated `rule ..._$config` in rules.ninja, and every
+  # build died with "expected newline". The first rewritten run reproduced exactly that; quoting makes the
+  # variable expand (and the post-configure assertion below catches a recurrence).
+  & cmake -S $repo -B $dir -G Ninja "-DCMAKE_BUILD_TYPE=$config" `
+      "-DCMAKE_PREFIX_PATH=$qtArg" "-DAKSEQ_NO_AUDIO=OFF" "-DAKSEQ_NO_CHIP=OFF" `
       "-DAKSEQ_FIXTURE_DIR=$fixtureArg"
   if ($LASTEXITCODE -ne 0) { $failures += "$config configure failed"; continue }
+  $cachedType = Select-String -Path (Join-Path $dir 'CMakeCache.txt') -Pattern '^CMAKE_BUILD_TYPE:STRING=(.+)$' |
+                Select-Object -Last 1
+  if (-not $cachedType -or $cachedType.Matches[0].Groups[1].Value.Trim() -ne $config) {
+    $failures += "$config configure produced CMakeCache CMAKE_BUILD_TYPE '$($cachedType.Matches[0].Groups[1].Value)'"
+    continue
+  }
 
   # DELETE THE ARTEFACTS BEFORE BUILDING (kept from the previous script, and still right): a build that
   # fails or is skipped leaves the PREVIOUS exe in place, and the next ctest then tests old code and

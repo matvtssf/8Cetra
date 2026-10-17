@@ -55,6 +55,11 @@
 #include <string>
 #include <vector>
 
+// AUDIT 04 T-16: require the fixture definition instead of silently compiling an empty fixture path.
+#ifndef AKSEQ_FIXTURE_DIR
+#error "AKSEQ_FIXTURE_DIR is not defined: build this test through CMake (tests/CMakeLists.txt)"
+#endif
+
 namespace {
 
 namespace fs = std::filesystem;

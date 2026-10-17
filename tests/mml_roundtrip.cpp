@@ -60,6 +60,12 @@
 #include "akseq/psf/psf_file.h"
 #include "test_harness.h"
 
+// AUDIT 04 T-16: required, not optional. Without this guard a configure that dropped the definition compiled
+// a binary whose fixture path was empty and which then reported SKIP forever.
+#ifndef AKSEQ_FIXTURE_DIR
+#error "AKSEQ_FIXTURE_DIR is not defined: build this test through CMake (tests/CMakeLists.txt)"
+#endif
+
 namespace akao = akseq::codec::akao;
 namespace mml = akseq::mml;
 namespace fs = std::filesystem;

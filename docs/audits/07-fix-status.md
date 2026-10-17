@@ -11,9 +11,9 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 
 | Report | Fixed | Open / deferred |
 |---|---:|---:|
-| `02-core-bugs.md` | **18 / 20** | CORE-11 (generated table in public header), CORE-19 (derived id) — deliberate deferrals |
-| `03-ui-app-bugs.md` | **19 / 27** | UI-04, UI-15/17/22/25/26 (five LOW/maintainability items) |
-| `04-tests-tools-build-bugs.md` | **13 / 55** | T-08..T-12, B-04, S-02/S-06/S-07, H-01..H-05 and the remaining MEDIUM/LOW |
+| `02-core-bugs.md` | **19 / 20** | CORE-11 (generated table in public header) — deliberate refactor deferred |
+| `03-ui-app-bugs.md` | **21 / 27** | UI-04, UI-22/25/26 (five maintainability items), UI-15 closed |
+| `04-tests-tools-build-bugs.md` | **17 / 55** | T-08/T-09/T-11/T-12/T-14/T-16, S-02, H-01..H-05 and the remaining MEDIUM/LOW |
 | `06-lead-crosschecks.md` | **7 / 8** | only the informational L-08 modelling note |
 
 ## Closed, with commits
@@ -75,19 +75,27 @@ committing UI work (`9358c94`); hashes move, so use `git log --oneline` for the 
 | UI-24 | the never-shown EffectLanesView is no longer fed a playhead tick every 16 ms unless visible | `3960c67` |
 | UI-27 | `Resampler::compact()` keeps two frames, so `pos_ = 1.0` still has a right neighbour (no OOB read) | `3960c67` |
 | S-03 | `gui_stress.ps1` cleanup kills only the instance it started, not every akseq-qt | `3960c67` |
+| T-15 | ctest now runs the shell's own `--selftest-ui` as `gate_ui` (60 s timeout); it passes in 1.56 s | `7c107d5` |
+| T-10 | long tests carry `TIMEOUT 300`, `gate_ui` 60, instead of ctest's 1500 s default | `7c107d5` |
+| UI-17 | removed the contradictory "8.9% fast / not wired in" paragraph from the resampler path | `7c107d5` |
+| B-04 / S-07 | `verify_both.ps1` rewritten: devshell (no cmd), Qt prefix, asserts the shell exists in each tree, `--output-on-failure`, test counts, smokes the Release binary it built, refuses while another instance runs | `32982bb` |
+| S-06 | `package_dist.ps1` stages to `8Cetra.staging` and promotes over the previous package only after every check passes | `32982bb` |
+| CORE-19 | removed the derived articulation id that was written and never read | `32982bb` |
+| UI-15 | `renderFaulted_` is now actually set: a throwing RenderFn is caught, counted, and stops the stream instead of being retried forever | `32982bb` |
 
 ## Verification at this snapshot
 
-- Canonical binary: `build-ui/ui/akseq-qt.exe` **relinked 2026-10-17 12:44:03** from the current tree.
-- `build-ui` Release/Ninja: **ctest 90/90 passed, 0 failed**, all 8 `gate_` green.
-- `tools/selftests_all.ps1` on the relinked binary: **9/9**, including `ui-strings-en/ja` and a real
-  `selftest-transport` PASS.
-- Screenshot smoke on the relinked binary: `--screenshot ... --exit-after 6000` on `101 The Prelude.minipsf`
-  exits 0 and writes a 2800x2000 PNG; the notation self-diagnostic reports `CONSISTENT` ordering and
-  `ALIGNED` rows. No stray `akseq-qt` processes remain.
-- `signal_audit.py`: **0 unconnected**. `loc_catalog`: 4368 checks, 0 failures; catalogs 641 keys each.
-- Caveat: the relink includes another session's uncommitted `ui/song_list_pane.*` edits (tree was not fully
-  quiet); the audit's own commits are separate and pushed.
+- `build-ui` Release/Ninja: **ctest 91/91 passed, 0 failed** — 90 previous tests plus the new `gate_ui`.
+- **`verify_both.ps1` clean run (measured, not claimed):** Release **91/91 passed**, Debug **91/91 passed**,
+  `ui/akseq-qt.exe` produced in both trees, test counts printed by the script. Its GUI-smoke step correctly
+  REFUSED to run because an `akseq-qt` (pid 52828) was already running — the script forbids killing it, so the
+  final line is FAIL on that one item only. That is the B-04/S-07 behaviour working: it now fails with a
+  precise reason instead of printing a false PASS.
+- The first rewritten run exposed a real PowerShell trap: unquoted `-DCMAKE_BUILD_TYPE=$config` passed the
+  literal string `$config`, generating `rule ..._$config` in `rules.ninja` (ninja: "expected newline"). The
+  arguments are quoted and the script now asserts `CMAKE_BUILD_TYPE` in the cache after configure.
+- Canonical `build-ui/ui/akseq-qt.exe`: last successful relink 12:44:03; later relinks were blocked by a
+  running instance (reported as LNK1104, never worked around).
 
 ## Still open
 
