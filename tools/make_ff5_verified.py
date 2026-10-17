@@ -9,14 +9,16 @@ The check is a comparison against the SNAPSHOT, which is the only independent gr
 the snapshot is the state the real hardware had while the real song played, so a ROM decode that
 reproduces its note counts is right and one that does not is wrong. The snapshots are gitignored, so this
 runs where they exist and the generated file ships with the result."""
+from pathlib import Path
 import glob
 import io
 import os
 import re
 
-D = r'C:\AI_Work\Akao_Sequencer\FF5SNES'
-HDR = r'C:\AI_Work\Akao_Sequencer\core\include\akseq\codec\snes\ff5_rom_songs_generated.h'
-OUT = r'C:\AI_Work\Akao_Sequencer\core\include\akseq\codec\snes\ff5_rom_verified_generated.h'
+ROOT = str(Path(__file__).resolve().parent.parent)
+D = os.environ.get('AKSEQ_FF5_DIR', os.path.join(ROOT, 'FF5SNES'))
+HDR = os.path.join(ROOT, 'core', 'include', 'akseq', 'codec', 'snes', 'ff5_rom_songs_generated.h')
+OUT = os.path.join(ROOT, 'core', 'include', 'akseq', 'codec', 'snes', 'ff5_rom_verified_generated.h')
 
 # The table's own order is what the decoder indexes, so read the ids in order.
 s = io.open(HDR, encoding='utf-8').read()
@@ -30,7 +32,7 @@ if not rows:
 # `scratch/ff5/rom_vs_snapshot.exe` (which links the shipped library and compares each ROM decode against
 # its snapshot's note counts). Parse it if present; otherwise ship an EMPTY list, because an unverified
 # song must not be offered as though it were right.
-LIST = r'C:\AI_Work\Akao_Sequencer\scratch\ff5\verified.txt'
+LIST = os.path.join(ROOT, 'scratch', 'ff5', 'verified.txt')
 verified = []
 if os.path.exists(LIST):
     for line in io.open(LIST, encoding='utf-8', errors='replace'):

@@ -1,3 +1,4 @@
+from pathlib import Path
 #!/usr/bin/env python3
 """Hardware measurement tool for FF4 SNES S-DSP GAIN envelopes and instruments.
 
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, r"C:\AI_Work\Akao_Sequencer\scratch")
+sys.path.insert(0, os.path.join(str(Path(__file__).resolve().parent.parent), 'scratch'))
 try:
     from mesen_verify_client import Mesen
 except ImportError:
@@ -51,10 +52,10 @@ except ImportError:
         def write(self, memory_type, address, value):
             return self.cmd("write_memory", address=address, value=value, memory_type=memory_type)
 
-MESEN_EXE = r"C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe"
-DOTNET_ROOT = r"C:\InfinityTester\SNES Version\.dotnet"
+MESEN_EXE = os.environ.get('AKSEQ_MESEN_EXE', r'C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe')
+DOTNET_ROOT = os.environ.get('AKSEQ_MESEN_DOTNET', r'C:\InfinityTester\SNES Version\.dotnet')
 PORT = 12345
-ISO_DIR = r"C:\AI_Work\Akao_Sequencer\scratch\mesen_single"
+ISO_DIR = os.path.join(str(Path(__file__).resolve().parent.parent), 'scratch', 'mesen_single')
 NTSC_FRAME_S = 1.0 / 60.0988
 
 PERIOD_TABLE = [
@@ -241,7 +242,7 @@ def main():
     args = parser.parse_args()
 
     rates = measure_gain_rates()
-    out_json = r"C:\AI_Work\Akao_Sequencer\scratch\measured_gain_rates.json"
+    out_json = os.path.join(str(Path(__file__).resolve().parent.parent), 'scratch', 'measured_gain_rates.json')
     with open(out_json, "w") as f:
         json.dump(rates, f, indent=2)
     print(f"Rates saved to {out_json}")

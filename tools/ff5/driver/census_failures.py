@@ -25,6 +25,7 @@ This script reports:
     before the failure, which is the direct test of the hypothesis.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import json
 import os
@@ -34,7 +35,7 @@ from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 CENSUS = os.path.join(ROOT, "scratch", "ff5", "census")
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 

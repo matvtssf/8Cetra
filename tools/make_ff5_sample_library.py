@@ -18,6 +18,7 @@ WHAT WAS MEASURED, and each of these is why the design looks the way it does:
 
 OUTPUT: `ff5_sample_library_generated.h`, one row per unique sample carrying its ROM address, its length,
 and its loop point. Samples are keyed by CONTENT, so the list is unique by construction."""
+from pathlib import Path
 import glob
 import hashlib
 import io
@@ -55,10 +56,11 @@ def decode_brr(data: bytes) -> list:
                 p2, p1 = p1, v
     return pcm
 
-D = r'C:\AI_Work\Akao_Sequencer\FF5SNES'
-OUT = r'C:\AI_Work\Akao_Sequencer\core\include\akseq\codec\snes\ff5_sample_library_generated.h'
-AUDITION = r'C:\AI_Work\Akao_Sequencer\FF5SNES\audition'
-MANIFEST = r'C:\AI_Work\Akao_Sequencer\FF5SNES\sample_library.json'
+ROOT = str(Path(__file__).resolve().parent.parent)
+D = os.environ.get('AKSEQ_FF5_DIR', os.path.join(ROOT, 'FF5SNES'))
+OUT = os.path.join(ROOT, 'core', 'include', 'akseq', 'codec', 'snes', 'ff5_sample_library_generated.h')
+AUDITION = os.path.join(D, 'audition')
+MANIFEST = os.path.join(D, 'sample_library.json')
 DIR = 0x1B00
 DELIM = bytes([0x02] + [0x00] * 8)
 ROM_BASE_FOR_RESIDENTS = 0x03D641
@@ -547,8 +549,8 @@ print("wrote %s/manifest.tsv so the namer reads the same library" % AUDITION)
 #
 # So `instruments.json` is now ONLY ever read, for the names it holds. The library's own metadata goes to
 # `sample_library.json`, a file this script owns and the user does not edit.
-INSTRUMENTS = r'C:\AI_Work\Akao_Sequencer\FF5SNES\instruments.json'
-NAMES = r'C:\AI_Work\Akao_Sequencer\FF5SNES\audition\names.json'
+INSTRUMENTS = os.path.join(D, 'instruments.json')
+NAMES = os.path.join(D, 'audition', 'names.json')
 
 # THE EXISTING INSTRUMENT FILE IS READ BEFORE IT IS WRITTEN, because writing it blind DESTROYED the user's
 # names once already: the first version of this generator replaced a 398-entry file holding real names
@@ -651,7 +653,7 @@ for m in manifest:
 # instrument list, please stop importing them until I'm done" -- and they were right, because writing there
 # reformatted their working file on every run. Keeping the measured data in a file this script owns means a
 # re-run can never touch their work, and it cannot collide with whatever shape they settle on.
-LIBRARY_JSON = r'C:\AI_Work\Akao_Sequencer\FF5SNES\sample_library.json'
+LIBRARY_JSON = os.path.join(D, 'sample_library.json')
 existing = {}
 if os.path.exists(LIBRARY_JSON):
     try:

@@ -14,13 +14,14 @@ finds them and says which reading is right:
 Reported as a measurement, not a guess.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import json
 import os
 import sys
 from collections import Counter, defaultdict
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 CENSUS = os.path.join(ROOT, "scratch", "ff5", "census")
 
 

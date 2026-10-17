@@ -21,6 +21,7 @@ FF5 noteIndex 12 is the TIE behaviour whatever docs/24's FF4 label says - which 
 finding, because it means the FF4 note law was carried over unexamined.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -29,7 +30,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 
 LEAD_DP = {0x5E: 0x2207, 0x60: 0x2209, 0x62: 0x220D, 0x64: 0x2411,

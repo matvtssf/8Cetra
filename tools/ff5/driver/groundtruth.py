@@ -11,6 +11,7 @@ Establishes, independently of every other agent's work:
 Nothing here is derived from another agent's code or report.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import hashlib
 import os
@@ -19,7 +20,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import Spc, load_all  # noqa: E402
 
-FIXTURE = r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+FIXTURE = os.path.join(ROOT, 'FF5SNES')
 HDR = 0x2000          # ARAM address of the song header (verified below, not assumed)
 NTRACK = 8
 

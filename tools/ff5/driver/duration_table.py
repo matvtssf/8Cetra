@@ -17,6 +17,7 @@ What I do here, with my own decoder and my own walk:
 Read-only outside scratch/ff5/audit/.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import re
@@ -26,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 from spc700 import decode_one, TABLE  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 
 # docs/24 section 1.2, the FF4 table read out of FF4's own driver at ARAM $18B1

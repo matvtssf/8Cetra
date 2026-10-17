@@ -21,6 +21,7 @@ The falsifiable predictions of that shift:
 This script prints the raw bytes and evaluates P1-P3 rather than asserting them.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -29,7 +30,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-FIXTURE = r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+FIXTURE = os.path.join(ROOT, 'FF5SNES')
 
 
 def main() -> None:

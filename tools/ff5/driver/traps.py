@@ -17,6 +17,7 @@ Traps enumerated, each measured:
   T8  non-standard X/Y/PSW/SP - files whose snapshot registers are not the common value
 """
 from __future__ import annotations
+from pathlib import Path
 
 import hashlib
 import os
@@ -26,7 +27,7 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-FIXTURE = r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+FIXTURE = os.path.join(ROOT, 'FF5SNES')
 OUTLIER = "ff6FierceBattle_ff5.spc"
 
 

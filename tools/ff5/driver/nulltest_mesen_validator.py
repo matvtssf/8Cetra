@@ -14,13 +14,14 @@ ok=True for a table that is provably wrong, the validator cannot support the cla
 table is right.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 DRIVER = os.path.join(ROOT, "scratch", "ff5", "driver")
 MESEN = r"C:\InfinityTester\SNES Version\mesen-mcp\Core\SNES\Spc.Instructions.cpp"
 

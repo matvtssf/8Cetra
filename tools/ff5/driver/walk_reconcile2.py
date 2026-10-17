@@ -14,6 +14,7 @@ the driver rather than by analogy to FF4. `$F9` should be in the same dispatch t
 index = $F9 - $D2 = 39.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import json
 import os
@@ -24,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 from spc700 import decode_one  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 WIDTHS = os.path.join(ROOT, "scratch", "ff5", "census", "widths_v3.json")
 DISPATCH = 0x182B

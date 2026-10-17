@@ -13,12 +13,13 @@ Nothing is read into; this only parses scratch/ff5/census/census_corrected.json 
 result, and writes nothing outside scratch/ff5/audit/.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import json
 import os
 import sys
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 CENSUS = os.path.join(ROOT, "scratch", "ff5", "census")
 
 

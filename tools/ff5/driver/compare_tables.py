@@ -11,6 +11,7 @@ after it, which is precisely the failure docs/24 section 11 was written about. M
 disagreements with the same length are cosmetic and are listed separately.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import importlib.util
 import os
@@ -18,7 +19,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 
 
 def load_mod_disasm(path: str):
@@ -71,7 +72,7 @@ def main() -> None:
         print()
         # count how often the disputed opcodes actually occur in the FF5 driver
         from spc import load_all
-        spcs = load_all(r"C:\AI_Work\Akao_Sequencer\FF5SNES")
+        spcs = load_all(os.path.join(ROOT, 'FF5SNES'))
         code = spcs[0].aram[0x0200:0x1A00]
         for o, a, b in len_bad:
             n = code.count(o)

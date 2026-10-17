@@ -41,6 +41,7 @@ OUTPUT (committed): this script, FF6SNES/sample_library.json, and
 core/include/akseq/codec/snes/ff6_sample_library_generated.h.
 OUTPUT (NOT committed, D9): the raw .brr and audition .wav per sample, under scratch/ff6/samples/.
 """
+from pathlib import Path
 import glob
 import hashlib
 import json
@@ -48,7 +49,7 @@ import os
 import sys
 import wave
 
-ROOT = r'C:\AI_Work\Akao_Sequencer'
+ROOT = str(Path(__file__).resolve().parent.parent)
 D = os.path.join(ROOT, 'FF6SNES')
 OUTDIR = os.path.join(ROOT, 'scratch', 'ff6', 'samples')
 BRRDIR = os.path.join(OUTDIR, 'brr')

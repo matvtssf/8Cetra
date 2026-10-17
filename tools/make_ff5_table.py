@@ -19,12 +19,14 @@ WHAT THIS FILE CONTAINS, and its honest standing: a table DERIVED FROM THE SNAPS
 as the title list, which also had to come from research because the Japanese ROM stores no titles. It is
 verified per song against the snapshot's own decode -- the loader's output must reproduce the snapshot's
 note counts exactly, which `scratch/ff5/rom_vs_snapshot.cpp` checks."""
+from pathlib import Path
 import glob
 import io
 import os
 
-D = r'C:\AI_Work\Akao_Sequencer\FF5SNES'
-OUT = r'C:\AI_Work\Akao_Sequencer\core\include\akseq\codec\snes\ff5_rom_songs_generated.h'
+ROOT = str(Path(__file__).resolve().parent.parent)
+D = os.environ.get('AKSEQ_FF5_DIR', os.path.join(ROOT, 'FF5SNES'))
+OUT = os.path.join(ROOT, 'core', 'include', 'akseq', 'codec', 'snes', 'ff5_rom_songs_generated.h')
 
 # The driver image is the same code for every song; only zero-page runtime state varies, and that is
 # per song. $0000-$1AFF holds the driver and its tables; the loader also needs the eight track

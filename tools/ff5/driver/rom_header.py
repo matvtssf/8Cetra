@@ -18,10 +18,11 @@ then a map-mode byte, then the licence/version bytes), and whether the file size
 of two.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 
-ROM = r"C:\AI_Work\Akao_Sequencer\FF5SNES\Final Fantasy V (Japan).sfc"
+ROM = os.path.join(str(Path(__file__).resolve().parents[3]), 'FF5SNES', 'Final Fantasy V (Japan).sfc')
 
 
 def main() -> None:

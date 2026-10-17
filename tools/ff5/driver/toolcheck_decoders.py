@@ -14,6 +14,7 @@ easy to get wrong.
 Read-only. Nothing here writes outside scratch/ff5/audit/.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import re
@@ -22,7 +23,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import spc700  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 
 TARGETS = [
     ("task-1 driver-analyst", r"scratch\ff5\driver\spc700dis.py"),

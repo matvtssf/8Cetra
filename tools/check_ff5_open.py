@@ -37,7 +37,11 @@ def run_spc(path):
     Without it the process starts and dies with no output, which is indistinguishable from a broken
     --spc flag; that ambiguity is why this comment exists.
     """
-    qt_bin = r"C:\Qt\6.9.3\msvc2022_64\bin"
+    qt_candidates = []
+    if os.environ.get('QTDIR'):
+        qt_candidates.append(os.path.join(os.environ['QTDIR'], 'bin'))
+    qt_candidates += [r'C:\Qt\6.12.0\win64_msvc2022_64\bin', r'C:\Qt\6.12.0\msvc2022_64\bin']
+    qt_bin = next((p for p in qt_candidates if os.path.isdir(p)), qt_candidates[0])
     ps = (
         "$env:PATH = '%s;' + $env:PATH; & '%s' --spc '%s' --exit-after 1500 2>&1 | Out-String"
         % (qt_bin, EXE, path)

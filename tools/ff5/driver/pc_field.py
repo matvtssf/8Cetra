@@ -10,6 +10,7 @@ A candidate is judged by whether the PC it produces points at a plausible instru
 site in that file's OWN ARAM, and by how many files land on the nominal boot PC $02A1.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -17,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import Spc, load_all  # noqa: E402
 
-FIXTURE = r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+FIXTURE = os.path.join(ROOT, 'FF5SNES')
 
 
 def main() -> None:

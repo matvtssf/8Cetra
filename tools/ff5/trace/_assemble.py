@@ -11,9 +11,11 @@ Parts:
 Assembly replaces everything from the dispatch banner onward, so re-running is
 idempotent and never duplicates a section.
 """
+from pathlib import Path
+import os
 import re
 
-BASE = r"C:\AI_Work\Akao_Sequencer\scratch\ff5\trace"
+BASE = os.path.join(str(Path(__file__).resolve().parents[3]), 'scratch', 'ff5', 'trace')
 MAIN = BASE + r"\spc700run.py"
 
 

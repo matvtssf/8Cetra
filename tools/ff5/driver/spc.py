@@ -39,8 +39,9 @@ TWO TRAPS THIS FILE ENCODES, each of which bit an earlier reading:
    checkable.
 """
 from __future__ import annotations
-
 import os
+from pathlib import Path
+
 
 ARAM_OFF = 0x100
 ARAM_LEN = 0x10000
@@ -109,7 +110,7 @@ def load_all(folder: str) -> list[Spc]:
 
 if __name__ == "__main__":
     import sys
-    folder = sys.argv[1] if len(sys.argv) > 1 else r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+    folder = sys.argv[1] if len(sys.argv) > 1 else os.path.join(str(Path(__file__).resolve().parents[3]), 'FF5SNES')
     for s in load_all(folder):
         print(f"{os.path.basename(s.path):38s} size={s.size:6d} pc=${s.pc:04X} "
               f"a=${s.a:02X} x=${s.x:02X} y=${s.y:02X} psw=${s.psw:02X} sp=${s.sp:02X} "

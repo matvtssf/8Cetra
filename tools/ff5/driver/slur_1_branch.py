@@ -25,6 +25,7 @@ Mesen-validated table). Every instruction is printed WITH its raw bytes so no re
 on my mnemonic formatting alone - a limitation I hit earlier with `MOV X,$05` vs `MOV $05,X`.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -33,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 from spc700 import TABLE, decode_one  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 
 REGIONS = [(0x0340, 0x035A), (0x04B0, 0x04D2), (0x0628, 0x0656)]

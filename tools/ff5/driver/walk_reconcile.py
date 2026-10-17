@@ -26,6 +26,7 @@ Method: implement THEIR semantics in my own code with each difference on a flag,
 reproduce their 324/104/108, then flip flags to find which one produces my 213/284/39.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import json
 import os
@@ -35,7 +36,7 @@ import collections
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 WIDTHS = os.path.join(ROOT, "scratch", "ff5", "census", "widths_v3.json")
 END_OPS = {0xF2, 0xFC, 0xFD, 0xFE, 0xFF}

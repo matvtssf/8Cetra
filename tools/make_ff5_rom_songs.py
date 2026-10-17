@@ -17,12 +17,14 @@ WHAT WAS RULED OUT, so nobody repeats it:
   * there is no song-title string table, and none of FF5's known English titles appear in the ROM.
 Earlier rounds' tests (65 distinct gaps refuting `base + index x stride`, and the longest consecutive
 pointer run being 1) are consistent with all of this."""
+from pathlib import Path
 import glob
 import json
 import os
 
-D = r'C:\AI_Work\Akao_Sequencer\FF5SNES'
-OUT = r'C:\AI_Work\Akao_Sequencer\core\include\akseq\codec\snes\ff5_rom_songs_generated.h'
+ROOT = str(Path(__file__).resolve().parent.parent)
+D = os.environ.get('AKSEQ_FF5_DIR', os.path.join(ROOT, 'FF5SNES'))
+OUT = os.path.join(ROOT, 'core', 'include', 'akseq', 'codec', 'snes', 'ff5_rom_songs_generated.h')
 rom = open(os.path.join(D, 'Final Fantasy V (Japan).sfc'), 'rb').read()
 snaps = sorted(glob.glob(os.path.join(D, '*.spc')))
 

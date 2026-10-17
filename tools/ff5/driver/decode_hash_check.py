@@ -20,6 +20,7 @@ the SPLIT differs. A hash over (start, length, bytes) cannot.
 I do NOT read their code to do this. The format is from their message.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import hashlib
 import os
@@ -29,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 from spc700 import TABLE, decode_one  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 LO, HI = 0x0200, 0x181B
 THEIR_HASH = "78937cbeb535d6eae45aba3b51550004d748ad073111286983621194087700e5"

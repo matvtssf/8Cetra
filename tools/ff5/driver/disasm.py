@@ -23,6 +23,7 @@ Three independent structural tests:
 Nothing here reads or trusts another agent's disassembly.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -32,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 from spc700 import TABLE, OPERANDS, decode_one, length, selftest  # noqa: E402
 
-FIXTURE = r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+FIXTURE = os.path.join(ROOT, 'FF5SNES')
 CODE_LO, CODE_HI = 0x0200, 0x1A00       # probes this range; extent is verified, not assumed
 
 BRANCH = {"BPL", "BMI", "BVC", "BVS", "BCC", "BCS", "BNE", "BEQ", "BRA"}

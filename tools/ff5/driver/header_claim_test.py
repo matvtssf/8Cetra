@@ -25,6 +25,7 @@ can be an artefact - this tests the Lead's specific claim directly and per point
   one base explains all of them at a window long enough that accidental matches are unlikely.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -33,7 +34,7 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 ROM_PATH = os.path.join(FIXTURE, "Final Fantasy V (Japan).sfc")
 SLICE = 0                      # settled by rom_header.py: NO copier header

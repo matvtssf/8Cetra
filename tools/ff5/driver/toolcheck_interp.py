@@ -22,6 +22,7 @@ compares against the previous round's table, so the inheritance is either proven
 rather than inferred from a docstring.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import ast
 import importlib.util
@@ -32,7 +33,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import spc700  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 GEN = os.path.join(ROOT, "scratch", "ff5", "trace", "generated_table.txt")
 RUN = os.path.join(ROOT, "scratch", "ff5", "trace", "spc700run.py")
 MOD = os.path.join(ROOT, "scratch", "mod_disasm.py")

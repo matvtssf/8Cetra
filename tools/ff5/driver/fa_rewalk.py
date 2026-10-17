@@ -22,6 +22,7 @@ bank ($195C-$19DF), dp $06/$07 read from the snapshot, and whether the four all-
 songs (111, 131, 209, 222) recover.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import json
 import os
@@ -31,7 +32,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 WIDTHS = os.path.join(ROOT, "scratch", "ff5", "census", "widths_v3.json")
 BANK_LO, BANK_HI = 0x195C, 0x19DF

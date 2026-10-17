@@ -32,6 +32,7 @@ THE DISCRIMINATING TESTS, in order of how hard they are to fake:
 Read-only outside scratch/ff5/audit/.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -40,7 +41,7 @@ from collections import Counter, defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 ROM_PATH = os.path.join(FIXTURE, "Final Fantasy V (Japan).sfc")
 WIN = 48

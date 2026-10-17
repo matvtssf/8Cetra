@@ -23,6 +23,7 @@ This is the same shape as the checks that have been working all round: find the 
 data, do not trust the transcription of it.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -30,7 +31,7 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FF4 = os.path.join(ROOT, "FF4SNES")
 FF5 = os.path.join(ROOT, "FF5SNES")
 

@@ -10,6 +10,7 @@ the four writes do not all happen, or something else writes EON.
 This disassembles $0645-$0670 completely and reports every instruction that writes A.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 from spc700 import decode_one  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 WRITES_A = {0xE8: "MOV A,#imm", 0xE4: "MOV A,dp", 0xF4: "MOV A,dp+X", 0xE5: "MOV A,!abs",
             0xF5: "MOV A,!abs+X", 0xF6: "MOV A,!abs+Y", 0xE6: "MOV A,(X)", 0xBF: "MOV A,(X)+",

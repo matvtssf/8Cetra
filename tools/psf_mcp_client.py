@@ -66,7 +66,7 @@ class McpClient:
         if not os.path.isfile(server):
             raise ToolError("MCP server not found: %s\n"
                             "Set AKSEQ_SPU_MCP_SERVER or AKSEQ_PSF_PLAYER. See "
-                            "C:\\AI_Work\\PSF-SPU-Player\\MCP-BUILD.md." % server)
+                            "the PSF-SPU-Player repository's MCP-BUILD.md." % server)
         _default_cache_dir()
         self.server = server
         self.proc = subprocess.Popen(

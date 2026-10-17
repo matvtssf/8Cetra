@@ -14,6 +14,7 @@ test's false-negative rate, i.e. what fraction of single-opcode errors it would 
 Same for the recursive-walk coverage: corrupt one length and see how coverage moves.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -22,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import spc700  # noqa: E402
 from spc import load_all  # noqa: E402
 
-FIXTURE = r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+FIXTURE = os.path.join(ROOT, 'FF5SNES')
 LO, HI = 0x0200, 0x1A00
 
 

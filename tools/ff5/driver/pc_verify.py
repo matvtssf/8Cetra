@@ -5,6 +5,7 @@ This file exists because I once quoted the WRONG LAYOUT's column as if it were t
 one, and the Lead caught it. The fix is structural: print the layout next to the value.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -12,7 +13,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-FIXTURE = r"C:\AI_Work\Akao_Sequencer\FF5SNES"
+FIXTURE = os.path.join(ROOT, 'FF5SNES')
 
 # THE layout, derived in pc_field.py and confirmed by the Lead independently.
 LAYOUT = "pc = raw[0x25] | (raw[0x26] << 8)"

@@ -10,6 +10,7 @@ Then the DSP write sites are disassembled so the register number each one select
 a KOFF request must end up writing DSP register $5C (or the driver's own voice-off path).
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -19,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 from spc700 import decode_one  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 LO, HI = 0x0200, 0x1A00
 WATCH_DP = {0xBB, 0xBC, 0xBD, 0xBF, 0xCF, 0xD0, 0x3C, 0x3D}

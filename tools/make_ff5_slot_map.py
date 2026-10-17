@@ -31,13 +31,14 @@ the row one LOWER than the map claimed. The bank is not detectable as wrong by e
 it plays a complete, plausible instrument -- which is why it survived the mapping modal, the bank
 builder and the mixer. The user's report was "samples are still defaulting to FF7 samples".
 """
+from pathlib import Path
 import glob
 import io
 import json
 import os
 import re
 
-REPO = r'C:\AI_Work\Akao_Sequencer'
+REPO = str(Path(__file__).resolve().parent.parent)
 DIRADDR = 0x1B00
 DELIM = bytes([0x02] + [0] * 8)
 OUT = os.path.join(REPO, 'core', 'include', 'akseq', 'codec', 'snes', 'ff5_slot_map_generated.h')

@@ -18,6 +18,7 @@ finds the true offsets from the data itself, so the correction is measured rathe
 Read-only.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import os
 import sys
@@ -25,7 +26,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spc import load_all  # noqa: E402
 
-ROOT = r"C:\AI_Work\Akao_Sequencer"
+ROOT = str(Path(__file__).resolve().parents[3])
 FIXTURE = os.path.join(ROOT, "FF5SNES")
 ROM_PATH = os.path.join(FIXTURE, "Final Fantasy V (Japan).sfc")
 

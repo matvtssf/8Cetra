@@ -9,11 +9,12 @@ So this reads the repository's OWN `Updates.xml` -- the package list, the archiv
 are the vendor's, not a list written here -- downloads the requested packages, and extracts them with py7zr.
 
 USAGE:
-    python tools/install_qt_6120.py                    # install 6.12.0 win64_msvc2022_64 into C:\\Qt
-    python tools/install_qt_6120.py --dest C:\\Qt --dry-run
+    python tools/install_qt_6120.py                    # install 6.12.0 win64_msvc2022_64 into %USERPROFILE%\Qt (or AKSEQ_QT_INSTALL_DIR)
+    python tools/install_qt_6120.py --dest D:\Qt --dry-run
 """
 from __future__ import annotations
 
+import os
 import argparse
 import re
 import sys
@@ -88,7 +89,7 @@ def wanted_archives(names: list[str]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dest", default="C:\\Qt")
+    parser.add_argument("--dest", default=os.environ.get('AKSEQ_QT_INSTALL_DIR', str(Path.home() / 'Qt')))
     parser.add_argument("--version", default="6.12.0")
     parser.add_argument("--arch", default="win64_msvc2022_64")
     parser.add_argument("--dry-run", action="store_true")
