@@ -680,3 +680,26 @@ alongside the identical `0xA0..0xCF` table.
 
 Raw research artifacts: `scratch/ff8/` (decompressed EXEs, probes, traces, per-area subdirs). Fixtures are
 `FF8PSF/` (not committed; see `.gitignore`).
+
+## 61.11 Reproducing the measurements
+
+All scripts are untracked research tools under `scratch/ff8/`; they need the `FF8PSF/` fixtures (not
+committed) and, for disassembly, Python with capstone installed into `scratch/ff8/pylibs`.
+
+| What | How |
+|---|---|
+| Decompress every PSF payload into `scratch/ff8/exe/*.bin` | `scratch/ff8/probe1.py` (zlib; base = `ff8.psflib`, overlays = songs) |
+| Overlay descriptors + sequence/instrument/sample offsets, all songs | `scratch/ff8/lead/descriptors.py`; output `scratch/ff8/lead/descriptors.json` |
+| Collection sizes / `desc[4]` residual / art dumps | `scratch/ff8/lead/collsize.py` |
+| Independent VERSION_3_1 stream walk (opcode/event/notes, unknown check) | `scratch/ff8/lead/walk.py`; tables read from the driver at `0x800516F8`, `0x80051758`, `0x800517D8` |
+| Driver constant/xref sweeps and disassembly | `scratch/ff8/lead/consts.py`, `callers.py`, `dispatch2.py`; capstone MIPS32 LE, image text at file `0x800` = VMA `0x80010000` |
+| Bank-format proofs, census, ADPCM decode, worked examples | `scratch/ff8/bank/` (`census.py`, `bank_stats.py`, `worked_examples.py`, `disasm_*.txt`, `census.csv`, `wav/`) |
+| Song/opcode/effect census and decoder | `scratch/ff8/seq/` (docs/63) |
+| Dynamic SPU oracle (register writes + 60 Hz voice snapshots) | `tools/psf_trace.ps1 -Psf 'FF8PSF\102 Balamb Garden.psf' -Out scratch\ff8\trace-102.jsonl -Seconds 12` (PSF-SPU-Player's own core; reports `akaoDriverType=2`) |
+
+Reproduction notes: (a) the VMA↔file mapping for the base image is `file = VMA − 0x80010000 + 0x800`, and for
+a per-song overlay `file = VMA − 0x80100000 + 0x800`; for the four merged (base+overlay) files the overlay
+starts at file `0xF0800`. (b) `desc[4]` is a size, not an offset. (c) The driver's operand-length tables are
+authoritative for stream walking; the command table `0x80052698` and FE table `0x80052818` give handler
+addresses. (d) The trace's note/voice units: SSA/LSA are SPU register units (bytes/8), ENVX is the live
+envelope, and key-on is a rising edge, not a set bit.
