@@ -518,6 +518,9 @@ status.playback.unavailable = 再生できません: {detail}
 status.ff8.merged = {parts} 個のパートを {channels} チャンネルに統合し、FF8 の全トラックを再生します
 status.ff8.mergeUnavailable = {tracks} 個の FF8 トラックを配置できません: パートが時間的に重なり、動的な FF8 ドライバが必要です。最も忙しい 24 トラックを残しました
 status.ff8.noHostBank = アレンジ先の FF7 ホストバンクがないため、FF8 の音色をそのまま使います
+status.ff9.merged = {parts} 個のパートを {channels} チャンネルに統合し、FF9 の全トラックを再生します
+status.ff9.mergeUnavailable = {tracks} 個の FF9 トラックを配置できません: パートが時間的に重なり、動的な FF9 ドライバが必要です。最も忙しい 24 トラックを残しました
+status.ff9.noHostBank = アレンジ先の FF7 ホストバンクがないため、FF9 の音色をそのまま使います
 
 
 transport.play.hint = 再生 (Space)

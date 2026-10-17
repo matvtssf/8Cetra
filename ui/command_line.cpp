@@ -197,7 +197,9 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   // project rule (AGENTS.md 4). Names the dialog, saves `<dir>\<name>.png`, then exits.
   opts.shotDialogOption = QCommandLineOption(QStringLiteral("shot-dialog"),
                                       QStringLiteral("Show the named dialog, save its PNG, then exit.")
-                                          + QStringLiteral(" One of: open, songlist, tempo, meter, reverb, map."),
+                                          + QStringLiteral(
+                                                " One of: open, songlist, tempo, meter, reverb, map, "
+                                                "ff8map, ff9map."),
                                       QStringLiteral("name"));
   parser.addOption(opts.shotDialogOption);
   parser.addOption(QCommandLineOption(

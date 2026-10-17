@@ -22,28 +22,33 @@ why it is a real design problem and not a matter of raising a constant.
 | Distinct region tuples | **1,785** | census |
 | Distinct slot configurations | **533** | census |
 | Drum records (total / distinct) | 386 / **365** | census |
-| Sample payload instances | 2,084 … 2,278 depending on dedupe method | see note below |
-| **Globally unique sample payloads** (SHA-1 of decoded payload bytes) | **1,966** | `probe_final.py` |
+| Sample payload instances | 2,278 per-document starts | `psfinfo --ff9-library` |
+| **Globally unique sample payloads** (SHA-256-prefix of the payload bytes) | **2,033** | product census |
 | Per-song sample bytes (sum) | **28.54 MiB** (29,923,392 B) | collection `sampleSize` sums |
-| **Unique sample bytes after dedupe** | **25.64 MiB** (26,889,024 B) | census |
-| Cross-song dedupe saving | **10.1 %** | census |
+| **Unique sample bytes after dedupe** | **25.42 MiB** (26,657,424 B) | product census |
+| Cross-song dedupe saving | **10.9 %** | product census |
 | Largest per-song collection | **438,400 B** (428.1 KiB) = 83.6 % of ARAM | `204b Song of Memories (Alternate)` |
 | Smallest per-song collection | 81,792 B (79.9 KiB) | `119 Fanfare` |
 | Songs with a drum kit | 73 | `docs/72` §4 |
 | Songs with >24 tracks | 14 | `docs/71` §1.2 |
 
-Two payload counts are quoted in the research notes: 2,278 "per-song sample starts" and 2,084 distinct
-starts across the corpus, before content dedupe; after hashing the decoded payload bytes the unique count
-is **1,966**. The difference between the raw and unique counts is the measurement of reuse: **10.1 %** of
-the ADPCM bytes are shared between songs (mostly short percussive hits and jingles reused by the battle
-and fanfare families). The preliminary probe's 2,033 unique / 25.42 MiB figures were computed with a
-slightly different span rule (next-start vs art-loop bound); both agree on the order of magnitude and the
-conclusion.
+**The canonical numbers are the product census's** — `psfinfo --ff9-library FF9PSF` prints them and
+`tests/ff9_import.cpp` asserts 10,240 arts / 7,720 regions / 2,033 unique payloads / 28,544,392 per-song
+bytes / 26,657,424 unique bytes. The earlier independent probe (`scratch/ff9/probe_final.py`) used a
+slightly different span rule (art starts counted per song after dropping filler offsets) and reported
+1,966 unique / 25.64 MiB; the difference is the rule, not the data. Both agree that the corpus is
+~25.5 MiB of mostly-unique sample data.
+
+The raw-to-unique difference is the measurement of reuse: **10.9 %** of the ADPCM bytes are shared between
+songs (mostly short percussive hits and jingles reused by the battle and fanfare families). The product
+census is the canonical figure; the independent probe's 1,966 / 25.64 MiB used a different span rule
+(per-song art starts after dropping filler) and both agree on the order of magnitude and the conclusion:
+the corpus is ~25.5 MiB of mostly-unique sample data.
 
 ## 2. The union versus the hardware: why "increase the maximum" is not the answer
 
 * **512 KiB ARAM** total (`docs/72` §8).
-* **25.64 MiB of unique sample data** in the corpus — 51× the whole sound RAM.
+* **25.42 MiB of unique sample data** in the corpus — 51× the whole sound RAM.
 * Even one song can be 83.6 % of ARAM (`204b`), and 24-voice playback also needs the driver's tables and
   sequence.
 * The FF8 round's lesson holds: a *single* song's bank is what can be resident; the corpus is a library

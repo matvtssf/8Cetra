@@ -19,6 +19,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_ff8_import.h"
+#include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 // Outside the AKSEQ_NO_CHIP guard: this tool builds without the chip, and the modulation-span analysis
 // has no chip dependency.
@@ -68,6 +69,8 @@ fs::path g_ff4SpcPath;
 // FF8 track consolidation: on by default (the static conversion's way to keep every part), turned off
 // with `--ff8-no-merge` so the old drop-to-24 behaviour can be compared.
 bool g_ff8NoMerge = false;
+// The FF9 twin: `--ff9-no-merge`.
+bool g_ff9NoMerge = false;
 
 void pass(const std::string& what) {
   ++g_pass;
@@ -1287,6 +1290,14 @@ void usage() {
       "  psfinfo --ff8-render <file> [out.wav] [seconds] [rateHz]\n"
       "                                   render an FF8 song through the real Player and the synthesized\n"
       "                                   FF8 bank; prints peak/RMS and writes the WAV. Exits 1 if silent.\n"
+      "  psfinfo --ff9-import <file>       FF9 (VERSION_3_2) import report: tracks/notes/programs/samples\n"
+      "                                    --ff9-no-merge disables FF9 track consolidation\n"
+      "  psfinfo --ff9-render <file> [out.wav] [seconds] [rateHz]\n"
+      "                                   render an FF9 song through the real Player and the synthesized\n"
+      "                                   FF9 bank; prints peak/RMS and writes the WAV. Exits 1 if silent.\n"
+      "  psfinfo --ff9-library <dir>      the FF9 sound-library census: arts, samples, unique sample\n"
+      "                                   payloads/bytes after content dedupe (docs/75), one TSV line per\n"
+      "                                   document plus the corpus totals on stderr.\n"
   "                                   muteMaskHex solos: bit N set MUTES track N, and tracks are\n"
   "                                   1-based, so 3FFD silences every track except the first (e.g.\n"
   "                                   Tifa's Theme's program-46 flute) and FFFFFFFE silences all but\n"
@@ -4524,6 +4535,12 @@ int main(int argc, char** argv) {
       --argc;
       continue;
     }
+    if (option == "--ff9-no-merge") {
+      g_ff9NoMerge = true;
+      for (int j = i; j + 1 <= argc; ++j) argv[j] = argv[j + 1];
+      --argc;
+      continue;
+    }
     if (option == "--ff4-bank" || option == "--ff4-spc") {
       if (i + 1 >= argc) {
         std::printf("error: %s needs a file\n", option.c_str());
@@ -4663,6 +4680,199 @@ int main(int argc, char** argv) {
     std::printf("error: this build has no chip layer, so --ff8-render cannot run\n");
     return 1;
 #endif
+  }
+  // FF9 (AKAO VERSION_3_2) INPUT DRIVER: the same two modes, with the FF9 importer. Detection is
+  // structural (docs/69 §8) - there is no string marker in an FF9 image.
+  if (arg1 == "--ff9-import" || arg1 == "--ff9-render") {
+    if (argc < 3) {
+      std::printf("error: %s needs a .psf/.minipsf file [out.wav] [seconds] [rateHz]\n", arg1.c_str());
+      return 2;
+    }
+    auto chain = loadChain(fs::path(argv[2]));
+    if (!chain.ok()) {
+      std::printf("error: chain: %s\n", akseq::base::codeName(chain.error.code));
+      return 1;
+    }
+    auto program = flatten(chain.value);
+    if (!program.ok()) {
+      std::printf("error: flatten: %s\n", program.error.detail.c_str());
+      return 1;
+    }
+    if (!akao::looksLikeFf9Image(program.value.image)) {
+      std::printf("error: this is not an FF9 image (no AKAO sequence at 0x80100000 / collection at "
+                  "0x80120000; a .minipsf whose psflib did not resolve is refused)\n");
+      return 1;
+    }
+    akao::Ff9ImportOptions importOptions;
+    importOptions.mergeEmptyTracks = !g_ff9NoMerge;
+    // The container's own playback window (docs/76 §5): FF9 sequences repeat counted sections far past
+    // the tag, so the tag is what the set intends a listener to hear and the conversion is clamped to it.
+    if (auto tag = chain.value.back().tags.find("length")) {
+      if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) importOptions.maxSeconds = *parsed;
+    }
+    auto imported = akao::importFf9(program.value.image, program.value.loadVma, importOptions);
+    if (!imported.ok()) {
+      std::printf("error: FF9 import: %s: %s\n", akseq::base::codeName(imported.error.code),
+                  imported.error.detail.c_str());
+      return 1;
+    }
+    const akao::Ff9Import& song = imported.value;
+    std::printf("ff9        : %s\n", argv[2]);
+    std::printf("sequence   : %d tracks, %zu notes, %.2f s at the file's tempo, reverb type %d\n",
+                song.stats.sourceTracks, song.sequence.noteCount, song.stats.sequenceSeconds,
+                song.stats.reverbType);
+    std::printf("converted  : %zu tracks kept, %d dropped (%d alias), %d program(s), %d sample(s), "
+                "%d sample bytes\n",
+                song.sequence.tracks.size(), song.stats.droppedTracks, song.stats.droppedAliasTracks,
+                song.stats.programs, song.stats.samples, song.stats.sampleBytes);
+    std::printf("tracks     : %d source; %d merged into %d channels; %d empty dropped; merge %s\n",
+                song.stats.sourceTracks, song.stats.mergedTracks, song.stats.mergedLanes,
+                song.stats.droppedEmptyTracks, song.stats.mergeFailed ? "FAILED (dense overlap)" : "ok");
+    std::printf("notes      : %d region, %d direct-art, %d drum; %d baked program changes\n",
+                song.stats.melodicRegionNotes, song.stats.directArtNotes, song.stats.drumNotes,
+                song.stats.programSwitches);
+    std::printf("collection : %d art(s) at absolute id %d..%d; %d dropped command(s), %d conditional jump(s)\n",
+                song.stats.artCount, song.stats.artStart,
+                song.stats.artStart + song.stats.artCount - 1, song.stats.droppedCommandEvents,
+                song.stats.conditionalJumps);
+    std::printf("bank       : spuDest 0x%X, %zu sample bytes, %zu articulations%s\n",
+                song.bank.spuDest, song.bank.samples.size(), song.bank.articulations.size(),
+                song.bank.empty() ? " (EMPTY - would not play)" : "");
+    for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    for (std::size_t i = 0; i < std::min<std::size_t>(song.programArtIds.size(), 6); ++i) {
+      const auto& art = song.bank.articulations[i];
+      std::printf("  program %zu: art %d, spuStart 0x%X, spuLoop 0x%X, unity %d, tune %d cents\n", i,
+                  song.programArtIds[i], art.spuStart, art.spuLoop, art.unityKey, art.fineTuneCents);
+    }
+    if (arg1 == "--ff9-import") return song.sequence.tracks.empty() ? 1 : 0;
+#ifndef AKSEQ_NO_CHIP
+    if (song.sequence.tracks.empty() || song.bank.empty()) {
+      std::printf("error: nothing to render (no tracks or empty bank)\n");
+      return 1;
+    }
+    const fs::path outPath = argc > 3 ? fs::path(argv[3]) : fs::path();
+    const double seconds = argc > 4 ? std::atof(argv[4]) : 45.0;
+    const unsigned rate = argc > 5 ? static_cast<unsigned>(std::atoi(argv[5])) : 44100u;
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+    std::vector<std::int16_t> stereo(frames * 2, 0);
+    {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = rate;
+      options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      options.playbackSeconds = seconds;
+      options.loop = false;
+      akseq::play::Player player(song.sequence, options);
+      constexpr std::size_t kChunk = 512;
+      std::size_t done = 0;
+      while (done < frames) {
+        const std::size_t n = std::min(kChunk, frames - done);
+        player.render(stereo.data() + done * 2, n);
+        done += n;
+      }
+    }
+    std::int32_t peak = 0;
+    double sum = 0.0;
+    for (auto sample : stereo) {
+      peak = std::max(peak, std::abs(static_cast<std::int32_t>(sample)));
+      sum += static_cast<double>(sample) * static_cast<double>(sample);
+    }
+    const double rms = stereo.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(stereo.size()));
+    std::printf("render     : %.2f s at %u Hz, peak %d, RMS %.1f\n", seconds, rate, peak, rms);
+    if (!outPath.empty()) {
+      if (!akseq::play::writeWav(outPath.string(), stereo, rate)) {
+        std::printf("error: cannot write %s\n", outPath.string().c_str());
+        return 1;
+      }
+      std::printf("wrote      : %s\n", outPath.string().c_str());
+    }
+    return rms > 1.0 ? 0 : 1;
+#else
+    std::printf("error: this build has no chip layer, so --ff9-render cannot run\n");
+    return 1;
+#endif
+  }
+  // FF9 SOUND-LIBRARY CENSUS (docs/75): every document's collection, hashed by content so the corpus
+  // dedupe is reproducible. One TSV row per document on stdout, the corpus totals on stderr.
+  if (arg1 == "--ff9-library") {
+    if (argc < 3) {
+      std::printf("error: --ff9-library needs a directory of .psf files\n");
+      return 2;
+    }
+    const fs::path dir(argv[2]);
+    if (!fs::is_directory(dir)) {
+      std::printf("error: %s is not a directory\n", dir.string().c_str());
+      return 2;
+    }
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (!entry.is_regular_file()) continue;
+      if (entry.path().extension() != ".psf" && entry.path().extension() != ".minipsf") continue;
+      files.push_back(entry.path());
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+      std::printf("error: no .psf files in %s\n", dir.string().c_str());
+      return 2;
+    }
+    std::map<std::uint64_t, std::uint32_t> unique;  // content hash -> payload bytes
+    std::uint64_t perSongBytes = 0;
+    int docCount = 0;
+    int totalArts = 0;
+    int totalRegions = 0;
+    int totalDrums = 0;
+    int totalStarts = 0;
+    int failures = 0;
+    std::printf("document\tartStart\tartCount\tregions\tdrums\tsampleStarts\tsampleBytes\n");
+    for (const fs::path& file : files) {
+      auto chain = loadChain(file);
+      if (!chain.ok()) {
+        std::fprintf(stderr, "skip %s: chain %s\n", file.filename().string().c_str(),
+                     akseq::base::codeName(chain.error.code));
+        ++failures;
+        continue;
+      }
+      auto program = flatten(chain.value);
+      if (!program.ok()) {
+        std::fprintf(stderr, "skip %s: flatten %s\n", file.filename().string().c_str(),
+                     program.error.detail.c_str());
+        ++failures;
+        continue;
+      }
+      auto census = akao::censusFf9Document(program.value.image, program.value.loadVma);
+      if (!census.ok()) {
+        std::fprintf(stderr, "skip %s: %s\n", file.filename().string().c_str(),
+                     census.error.detail.c_str());
+        ++failures;
+        continue;
+      }
+      const akao::Ff9SampleCensus& c = census.value;
+      ++docCount;
+      totalArts += c.artCount;
+      totalRegions += c.regions;
+      totalDrums += c.drumRecords;
+      totalStarts += c.sampleStarts;
+      perSongBytes += c.sampleBytes;
+      for (const auto& [hash, bytes] : c.samples) unique.emplace(hash, bytes);
+      std::printf("%s\t%d\t%d\t%d\t%d\t%d\t%llu\n", file.filename().string().c_str(), c.artStart,
+                  c.artCount, c.regions, c.drumRecords, c.sampleStarts,
+                  static_cast<unsigned long long>(c.sampleBytes));
+    }
+    std::uint64_t uniqueBytes = 0;
+    for (const auto& [hash, bytes] : unique) uniqueBytes += bytes;
+    std::fprintf(stderr,
+                 "ff9 library: %d document(s), %d failed; %d art(s), %d region(s), %d drum record(s)\n"
+                 "  sample payloads: %d per-document starts, %zu unique by content\n"
+                 "  sample bytes   : %llu per-song total (%.2f MiB), %llu unique (%.2f MiB), "
+                 "dedupe saving %.1f%%\n",
+                 docCount, failures, totalArts, totalRegions, totalDrums, totalStarts, unique.size(),
+                 static_cast<unsigned long long>(perSongBytes),
+                 static_cast<double>(perSongBytes) / 1048576.0,
+                 static_cast<unsigned long long>(uniqueBytes),
+                 static_cast<double>(uniqueBytes) / 1048576.0,
+                 perSongBytes == 0 ? 0.0
+                                   : 100.0 * (1.0 - static_cast<double>(uniqueBytes) /
+                                                       static_cast<double>(perSongBytes)));
+    return failures == 0 ? 0 : 1;
   }
   if (arg1 == "--probe") {
     if (argc < 3) {

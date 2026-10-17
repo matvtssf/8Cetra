@@ -23,6 +23,7 @@
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
 #include "akseq/codec/akao/akao_ff8_import.h"  // the FF8 (VERSION_3_1) input driver
+#include "akseq/codec/akao/akao_ff9_import.h"  // the FF9 (VERSION_3_2) input driver
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
 #include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
 #include "akseq/codec/nes/nes_song_names.h"  // the ROM-order song names (docs/41)
@@ -6662,6 +6663,59 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       }
     }
   }
+  if (which == QLatin1String("ff9map")) {
+    // AN FF9 SONG PHOTOGRAPHS THE FF9 MODAL, built through the same import and the same rows/preview
+    // banks `openSong` uses (the FF8 shot's twin; docs/74 §4). Photographing a stand-in would prove
+    // nothing about what opening an FF9 document shows, so this branch imports the fixture itself.
+    const std::filesystem::path ff9ShotSong = "FF9PSF/105 Vivi's Theme.psf";
+    if (std::filesystem::exists(ff9ShotSong)) {
+      auto chain = akseq::psf::loadChain(ff9ShotSong);
+      if (chain.ok()) {
+        auto program = akseq::psf::flatten(chain.value);
+        if (program.ok() && akseq::codec::akao::looksLikeFf9Image(program.value.image)) {
+          akseq::codec::akao::Ff9ImportOptions shotOptions;
+          if (auto tag = chain.value.back().tags.find("length")) {
+            if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) shotOptions.maxSeconds = *parsed;
+          }
+          auto imported = akseq::codec::akao::importFf9(program.value.image, program.value.loadVma,
+                                                        shotOptions);
+          if (imported.ok()) {
+            std::vector<int> rows;
+            std::map<int, std::string> names;
+            std::map<int, int> inputPrograms;
+            auto bank = std::make_shared<akseq::play::AkaoBank>(imported.value.bank);
+            for (const auto& row : imported.value.instrumentRows) {
+              rows.push_back(row.id);
+              names[row.id] = row.label;
+              inputPrograms[row.id] = row.program;
+            }
+            // The output column needs a real FF7 bank, exactly as the FF8 shot's comment explains.
+            if (flattened_.empty()) {
+              const std::filesystem::path hostPsf = "FF7PSF/101 The Prelude.minipsf";
+              if (std::filesystem::exists(hostPsf)) {
+                if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+                  if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+                    flattened_ = std::move(hostFlat.value.image);
+                  }
+                }
+              }
+            }
+            akseq::ui::ImportPreviewBanks preview;
+            preview.sourceBank = bank;
+            preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF9 map shot");
+            preview.image = flattened_;
+            auto* dlg = new InstrumentMappingDialog(theme_, rows, names, {}, instrumentModel_, this, {},
+                                                    preview, {}, {}, {}, inputPrograms,
+                                                    /*reverbChoice=*/-1,
+                                                    /*offerMergeTracks=*/true,
+                                                    /*mergeTracksDefault=*/true);
+            dlg->setPlayback(&playback_);
+            return dlg;
+          }
+        }
+      }
+    }
+  }
   if (which == QLatin1String("map")) {
     // THE NES MAPPER, when the session's ROM is one of the three NES games: its rows are the 2A03 voices, the
     // driver's own table is their preferred program, and the noise row carries the checkbox. Built from the
@@ -9751,6 +9805,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // it would make the PSF export path read a bank table that is not there. The import's own bank is
   // passed to the player as an override instead.
   const bool isFf8 = akseq::codec::akao::looksLikeFf8Image(program.value.image);
+  // FF9 (AKAO VERSION_3_2) is detected structurally and runs the same contract with its own importer
+  // (docs/69 §8, docs/74 §4). The predicate is checked after FF8's so the FF8 overlay can never be
+  // mistaken for a FF9 document.
+  const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
   std::shared_ptr<const akseq::play::AkaoBank> importedBank;
   std::string importedBankLabel;
   if (isFf8) {
@@ -9772,7 +9830,8 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     driverId_ = "ff8";
     // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths. Resolved the same way the
     // SNES imports resolve it, so every mode agrees about which container an export lands in.
-    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_)) {
+    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
+        akseq::codec::akao::looksLikeFf9Image(flattened_)) {
       flattened_.clear();
       std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
                                                           : (songFolder_ / "101 The Prelude.minipsf");
@@ -9898,6 +9957,145 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         dialog.setPlayback(&playback_);
         if (dialog.exec() != QDialog::Accepted) {
           // Same contract as every other import: closing the mapping modal cancels the open.
+          if (error) error->clear();
+          return false;
+        }
+        applyMappingAnswer(dialog.result());
+      }
+    }
+  } else if (isFf9) {
+    // FF9 (AKAO VERSION_3_2) runs the same contract as FF8 with its own importer: one static channel per
+    // track, regions/drums baked as programs, the song's single collection synthesized into one bank,
+    // and a real FF7 host image kept in `flattened_` for export (docs/74 §4).
+    //
+    // THE CONTAINER'S LENGTH TAG IS THE PLAYBACK WINDOW. FF9 sequences repeat counted sections far past
+    // the tag (median 1.7x, one document 32x - docs/76 §5), so the import is clamped to the tag the set
+    // declares; without it the converted timeline would be the control-flow length instead of the song.
+    akseq::codec::akao::Ff9ImportOptions ff9Options;
+    if (!chain.value.empty()) {
+      if (auto tag = chain.value.back().tags.find("length")) {
+        if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) ff9Options.maxSeconds = *parsed;
+      }
+    }
+    auto imported = akseq::codec::akao::importFf9(program.value.image, program.value.loadVma, ff9Options);
+    if (!imported.ok()) {
+      if (error) {
+        *error = QStringLiteral("FF9 import: %1: %2")
+                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                          QString::fromStdString(imported.error.detail));
+      }
+      return false;
+    }
+    seq_ = std::move(imported.value.sequence);
+    auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
+    const std::size_t programs = bank->articulationCount();
+    importedBank = std::move(bank);
+    importedBankLabel = "FF9 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
+                        std::to_string(programs) + " programs)";
+    driverId_ = "ff9";
+    // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths, exactly as the FF8/SNES imports.
+    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
+        akseq::codec::akao::looksLikeFf9Image(flattened_)) {
+      flattened_.clear();
+      std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
+                                                          : (songFolder_ / "101 The Prelude.minipsf");
+      if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
+        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+      }
+      if (std::filesystem::exists(hostPsf)) {
+        if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+          if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+            flattened_ = std::move(hostFlat.value.image);
+          }
+        }
+      }
+    }
+    // ONE PLACE THAT APPLIES A MAPPING ANSWER (the FF8 lambda's twin). The merge checkbox is an IMPORT
+    // decision: turning it off re-converts before the arrange step, so the bank/program table match.
+    const auto applyMappingAnswer = [&](const akseq::ui::InstrumentMappingResult& answer) {
+      if (!answer.mergeEmptyParts) {
+        akseq::codec::akao::Ff9ImportOptions mergeOff = ff9Options;
+        mergeOff.mergeEmptyTracks = false;
+        auto reimported = akseq::codec::akao::importFf9(program.value.image, program.value.loadVma, mergeOff);
+        if (reimported.ok()) {
+          seq_ = std::move(reimported.value.sequence);
+          importedBank = std::make_shared<akseq::play::AkaoBank>(std::move(reimported.value.bank));
+          importedBankLabel = "FF9 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
+                              std::to_string(importedBank->articulationCount()) + " programs)";
+          imported.value.stats = reimported.value.stats;
+          imported.value.instrumentRows = std::move(reimported.value.instrumentRows);
+          imported.value.programRow = std::move(reimported.value.programRow);
+        }
+      }
+      if (!answer.replaceSoundbank) {
+        const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF9 arrange");
+        if (hostBank && hostBank->articulationCount() > 0) {
+          importedBank =
+              akseq::codec::akao::arrangeFf9BankOnFf7(*hostBank, imported.value.programRow, answer.mapping);
+          importedBankLabel = "FF7 sample bank (arranged from FF9: " +
+                              std::to_string(imported.value.instrumentRows.size()) + " instruments)";
+        } else {
+          statusBar()->showMessage(uiText("status.ff9.noHostBank"));
+        }
+      }
+      if (imported.value.stats.mergedTracks > 0) {
+        statusBar()->showMessage(
+            uiText("status.ff9.merged", {{"parts", std::to_string(imported.value.stats.mergedTracks)},
+                                         {"channels", std::to_string(imported.value.stats.mergedLanes)}}));
+      } else if (imported.value.stats.mergeFailed) {
+        statusBar()->showMessage(
+            uiText("status.ff9.mergeUnavailable",
+                   {{"tracks", std::to_string(imported.value.stats.droppedTracks)}}));
+      }
+    };
+    // Headless exercises of the same helper, matching the FF8 demo switches.
+    if (qEnvironmentVariableIsSet("AKSEQ_FF9_ARRANGE_DEMO")) {
+      akseq::ui::InstrumentMappingResult demo;
+      demo.accepted = true;
+      demo.replaceSoundbank = false;
+      applyMappingAnswer(demo);
+      importedBank = akseq::codec::akao::arrangeFf9BankOnFf7(
+          *lockedFf7ProjectBank(flattened_, playback_, "FF9 arrange demo"), imported.value.programRow, {});
+      importedBankLabel = "FF7 sample bank (arranged from FF9: " +
+                          std::to_string(imported.value.instrumentRows.size()) + " instruments)";
+    } else if (qEnvironmentVariableIsSet("AKSEQ_FF9_NO_MERGE_DEMO")) {
+      akseq::ui::InstrumentMappingResult demo;
+      demo.accepted = true;
+      demo.replaceSoundbank = true;
+      demo.mergeEmptyParts = false;
+      applyMappingAnswer(demo);
+    } else if (!suppressModals_) {
+      std::vector<int> rows;
+      std::map<int, std::string> names;
+      std::map<int, int> inputPrograms;
+      const auto& instrumentRows = imported.value.instrumentRows;
+      if (!instrumentRows.empty()) {
+        rows.reserve(instrumentRows.size());
+        for (const auto& row : instrumentRows) {
+          rows.push_back(row.id);
+          names[row.id] = row.label;
+          inputPrograms[row.id] = row.program;
+        }
+      } else {
+        for (std::size_t i = 0; i < imported.value.programArtIds.size(); ++i) {
+          const int id = static_cast<int>(i);
+          rows.push_back(id);
+          names[id] = "FF9 program " + std::to_string(id);
+          inputPrograms[id] = id;
+        }
+      }
+      if (!rows.empty()) {
+        akseq::ui::ImportPreviewBanks preview;
+        preview.sourceBank = importedBank;
+        preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF9 mapping modal");
+        preview.image = flattened_;
+        InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this, {}, preview, {},
+                                       {}, {}, inputPrograms,
+                                       /*reverbChoice=*/-1,
+                                       /*offerMergeTracks=*/true,
+                                       /*mergeTracksDefault=*/true);
+        dialog.setPlayback(&playback_);
+        if (dialog.exec() != QDialog::Accepted) {
           if (error) error->clear();
           return false;
         }

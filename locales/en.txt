@@ -673,6 +673,9 @@ status.playback.unavailable = playback unavailable: {detail}
 status.ff8.merged = merged {parts} part(s) into {channels} channels so every FF8 track plays
 status.ff8.mergeUnavailable = {tracks} FF8 track(s) could not be placed: their parts overlap in time, which needs the dynamic FF8 driver; kept the 24 busiest
 status.ff8.noHostBank = no FF7 host bank is available to arrange onto, so the FF8 instruments are kept
+status.ff9.merged = merged {parts} part(s) into {channels} channels so every FF9 track plays
+status.ff9.mergeUnavailable = {tracks} FF9 track(s) could not be placed: their parts overlap in time, which needs the dynamic FF9 driver; kept the 24 busiest
+status.ff9.noHostBank = no FF7 host bank is available to arrange onto, so the FF9 instruments are kept
 
 
 transport.play.hint = Play (Space)

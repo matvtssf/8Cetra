@@ -921,6 +921,16 @@ target_compile_definitions(ff8_import PRIVATE "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff8_import COMMAND ff8_import)
 set_tests_properties(ff8_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF9 (VERSION_3_2) INPUT DRIVER. Fixture-backed: opens 105 field by field (including a 2-second
+# render), then every FF9PSF document, the 32-track/32-art corner documents, and the corpus-wide
+# sound-library census of docs/75. Exits 3 (SKIP) without the fixture set, like ff8_import.
+add_executable(ff9_import ff9_import.cpp)
+target_link_libraries(ff9_import PRIVATE akseq_core)
+target_compile_options(ff9_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff9_import PRIVATE "AKSEQ_FF9_DIR=\"${CMAKE_SOURCE_DIR}/FF9PSF\"")
+add_test(NAME ff9_import COMMAND ff9_import)
+set_tests_properties(ff9_import PROPERTIES SKIP_RETURN_CODE 3)
+
 # AUDIT 04 T-14: the FF6 tests below used to rely on WORKING_DIRECTORY "" to turn their
 # relative "FF6SNES/..." path into a fixture. Give them the directory CMake actually knows instead, so the
 # tests do not depend on the process CWD at all.
