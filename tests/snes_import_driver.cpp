@@ -143,16 +143,22 @@ int main(int argc, char** argv) {
           "every FF5 song reports an ARAM address, not a fabricated ROM offset (" + std::to_string(aram) +
               " of " + std::to_string(songs.size()) + ")");
     check(zeroLength == 0, "no FF5 song reports a zero length");
-    // Song 0 is "Ahead on our Way": aramBase 0x1B80 and 1554 bytes, straight out of the generated table.
-    // Song 101's eight track pointers (0x1C29..0x2091) all fall inside that span, so the base is the
-    // address the pointers are expressed against rather than a decorative field.
-    check(songs[0].address == 0x1B80u,
-          "FF5 song 0's ARAM base is 0x1B80, got 0x" + [&] {
+    // Song 0 is "Ahead on our Way": the block now begins at the song's RELOCATION HEADER, 0x1C00, and
+    // runs to its end plus a tail -- 1,488 bytes. It used to begin at 0x1B80 (the sample directory below
+    // the header) and run 1,554 bytes, because the capture started at the lowest LIVE track cursor and
+    // walked back only to the first $FF; on `110 Pirates Ahoy!` that $FF sits INSIDE the header ($1C05),
+    // so the ROM route received half a header, decoded from live cursors, and played the song mid-pass.
+    // `121 Royal Palace` was worse: its live cursors are stale pointers into another song's data, so the
+    // captured block WAS that other region and the import decoded 1..22 notes per track. The generator
+    // now takes the region from the header itself (docs/44 section 14); these two numbers pin that.
+    check(songs[0].address == 0x1C00u,
+          "FF5 song 0's block starts at its relocation header 0x1C00, got 0x" + [&] {
             char buf[16];
             std::snprintf(buf, sizeof buf, "%X", songs[0].address);
             return std::string(buf);
           }());
-    check(songs[0].length == 1554u, "FF5 song 0 is 1554 bytes of song data");
+    check(songs[0].length == 1488u,
+          "FF5 song 0 is 1,488 bytes of header + song data (got " + std::to_string(songs[0].length) + ")");
   }
   {
     std::size_t romOffsets = 0, zeroLength = 0;

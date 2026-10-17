@@ -57,6 +57,47 @@ for f in snaps:
     if not live:
         print("  skipped %s: no usable track pointers" % name)
         continue
+
+    # ---- THE SONG'S OWN RELOCATION HEADER IS THE AUTHORITATIVE ARAM REGION ----------------------
+    #
+    # THE DEFECT THIS FIXES, measured against the app's ROM route (2026-10-17):
+    #
+    #   * `110 Pirates Ahoy!` captured from `min(live)` = $1C25 and walked back only until the first
+    #     $FF -- which sits at $1C05, INSIDE the header -- so the saved region started at $1C06 and
+    #     cut the header in half. The ROM image therefore had no header to recover true starts from,
+    #     decoded from the snapshot's live cursors (mid-pass), and played 185/176/86/... notes where
+    #     the cartridge plays 134/126/54/....
+    #   * `121 Royal Palace` is worse: its live cursors are stale pointers into ANOTHER song's data
+    #     ($A7D4..), so the captured "song" was that other region entirely and the ROM route decoded
+    #     1..22 notes per track -- the user's "the musical equivalent of a smashed stained glass
+    #     window".
+    #
+    # The game copies the song's relocation header into ARAM with the song, and it sits at $1C00 for
+    # every song in the corpus. Capturing from there keeps the header, gives the decoder its exact
+    # true starts and jump base, and makes the ROM route produce the same sequence as the `.spc` route.
+    # The live cursors stay as the fallback for a snapshot whose header does not validate.
+    def word(x):
+        return a[x] | (a[(x + 1) & 0xFFFF] << 8)
+
+    header = None
+    for h in [0x1C00] + list(range(0x1C00, 0xD180, 2)):
+        base = word(h)
+        if base == 0 or word(h + 2) != base:
+            continue
+        hp = [word(h + 2 + 2 * i) for i in range(8)]
+        data_start = h + 0x14
+        deltas = [(q - base) & 0xFFFF for q in hp]
+        end_delta = (word(h + 0x12) - base) & 0xFFFF
+        if end_delta <= 0x20 or end_delta < max(deltas):
+            continue
+        song_end = data_start + end_delta
+        if song_end > 0xD200 or song_end <= data_start:
+            continue
+        starts = [data_start + d for d in deltas]
+        if any(x < 0x1B00 or x > song_end for x in starts):
+            continue
+        header = (h, base, starts, song_end)
+        break
     # The song's data region, measured: from its lowest live pointer to where ARAM stops looking like
     # song data. `max(pointer)` is NOT the extent -- an unused slot holds a stale pointer (song 112's
     # max is $AD7B against a ~1 KB song).
@@ -100,6 +141,17 @@ for f in snaps:
             break
         cap_lo -= 1
         back += 1
+    if header is not None:
+        h, base, starts, song_end = header
+        region_ptrs = [0 if x == song_end else x for x in starts]
+        region_lo = h
+        # The end word is one past the sequence; keep a small tail so the end marker itself is in the
+        # image, and never past the fill boundary.
+        region_data = a[h:min(0xD200, song_end + 0x40)]
+    else:
+        region_ptrs = [q if 0x0200 <= q < 0xD200 else 0 for q in ptrs]
+        region_lo = cap_lo
+        region_data = a[cap_lo:lo + ext]
     stem = os.path.splitext(name)[0]
     parts = stem.split(' ', 1)
     title = parts[1] if len(parts) > 1 and parts[0].isdigit() else stem
@@ -116,14 +168,17 @@ for f in snaps:
         # case: song 219 "Dear Friends" carries $E1C5 in its eighth slot, which is above ARAM entirely --
         # a stale register, not a track. Shipping it would have the decoder read from $E1C5, and a table
         # assertion in tests/ff5_rom.cpp now catches a row like that.
-        "ptrs": [q if 0x0200 <= q < 0xD200 else 0 for q in ptrs],
+        # THE TRUE STARTS WHEN THE SONG'S HEADER VALIDATES, the snapshot's live cursors otherwise.
+        # The ROM image writes these to `dp $0C`, so true starts make the ROM route decode exactly
+        # what the `.spc` route decodes instead of beginning every track mid-pass.
+        "ptrs": region_ptrs,
         # THE ZERO PAGE IS PER-SONG RUNTIME STATE, not shared code. It holds the driver's working
         # variables -- tempo, volume, transpose and the pointers the FA/F9 jumps resolve against (see
         # docs/44 on the `dp $06`/`dp $07` base) -- and the game sets them when it starts a song. Using
         # one snapshot's zero page for every song therefore decodes some songs correctly and others
         # not, which is exactly the pattern measured: 20 of 67 matched with a shared driver image.
         "zp": bytes(a[0x0000:0x0100]),
-        "lo": cap_lo, "data": bytes(a[cap_lo:lo + ext]), "ext": (lo + ext) - cap_lo,
+        "lo": region_lo, "data": region_data, "ext": len(region_data),
         # THE SONG'S OWN ECHO STATE, from its captured DSP block (see the read at the top of this loop).
         "eon": eon, "evol": evol, "edl": edl,
     })

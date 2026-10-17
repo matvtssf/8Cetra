@@ -518,8 +518,14 @@ class MainWindow : public QMainWindow {
   // the `.spc` route used to set it, so `--replace-bank` was accepted and ignored there: every scripted FF5
   // measurement ran on the FF7 bank, whose unity keys are ~37-40 against the FF5 bank's 69-74, so high notes
   // hit the 14-bit register ceiling and flatlined at 16383.
+  //
+  // `fromRom` SAYS WHICH ROUTE THIS IS, and it decides one default: a song imported from its own
+  // cartridge uses that game's own sample bank, not the FF7 bank. Without it every FF5 ROM import played
+  // FF7 instruments with the FF5 sequence's converted ADSR, because the per-game builder's success was
+  // not acted on (only the ARAM auto-bank set `replaceSnesBank_`). The mapping modal's answer still
+  // overrides, so "Arrange to Driver" remains available.
   bool openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error, const QString& label = {},
-                    bool replaceBank = false);
+                    bool replaceBank = false, bool fromRom = false);
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //

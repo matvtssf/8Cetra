@@ -9,6 +9,7 @@
 #include "new_song_dialog.h"
 #include "reverb_dialog.h"
 #include "song_list_dialog.h"
+#include "transport_button.h"
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
 #include "io_dialogs.h"
@@ -1226,135 +1227,6 @@ class SpuChannelStrip : public QWidget {
 };
 
 // ---------------------------------------------------------------------------------------------
-// TransportButton — custom-painted transport button with clean state colors and no CSS glitches.
-// ---------------------------------------------------------------------------------------------
-class TransportButton : public QToolButton {
- public:
-  enum class VisualState {
-    Normal,
-    Active,
-    ActiveAlt,
-  };
-
-  TransportButton(TransportIcon icon, const Theme& theme, QWidget* parent = nullptr)
-      : QToolButton(parent), iconType_(icon), theme_(theme) {
-    setFixedSize(30, metrics::kRibbonHeight - 12);
-    setFocusPolicy(Qt::NoFocus);
-  }
-
-  void setBaseColor(const QColor& c, const QColor& hoverC) {
-    baseColor_ = c;
-    hoverColor_ = hoverC;
-    update();
-  }
-
-  void setActiveColor(const QColor& c, const QColor& hoverC) {
-    activeColor_ = c;
-    activeHoverColor_ = hoverC;
-    update();
-  }
-
-  void setAltColor(const QColor& c, const QColor& hoverC) {
-    altColor_ = c;
-    altHoverColor_ = hoverC;
-    update();
-  }
-
-  void setVisualState(VisualState st) {
-    if (state_ == st) return;
-    state_ = st;
-    update();
-  }
-
-  [[nodiscard]] VisualState visualState() const { return state_; }
-
-  void setIconType(TransportIcon icon) {
-    if (iconType_ == icon) return;
-    iconType_ = icon;
-    update();
-  }
-
-  void setRightClickHandler(std::function<void()> handler) {
-    onRightClick_ = std::move(handler);
-  }
-
- protected:
-  void mousePressEvent(QMouseEvent* event) override {
-    if (event->button() == Qt::RightButton) {
-      if (onRightClick_) onRightClick_();
-      event->accept();
-      return;
-    }
-    QToolButton::mousePressEvent(event);
-  }
-
-  void paintEvent(QPaintEvent* event) override {
-    Q_UNUSED(event);
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing, true);
-
-    const bool enabled = isEnabled();
-    const bool hovered = enabled && underMouse();
-    const bool pressed = isDown();
-
-    // 1. Background and border
-    QColor bg = Qt::transparent;
-    QColor border = Qt::transparent;
-
-    if (state_ == VisualState::Active) {
-      bg = (hovered || pressed) ? activeHoverColor_ : activeColor_;
-      border = activeHoverColor_;
-    } else if (state_ == VisualState::ActiveAlt) {
-      bg = (hovered || pressed) ? altHoverColor_ : altColor_;
-      border = altHoverColor_;
-    } else {
-      if (hovered || pressed) {
-        bg = pressed ? theme_.controlBgPressed : theme_.controlBgHover;
-        border = theme_.border;
-      }
-    }
-
-    if (bg.alpha() > 0) {
-      p.setPen(border.alpha() > 0 ? QPen(border, 1) : Qt::NoPen);
-      p.setBrush(bg);
-      p.drawRoundedRect(rect().adjusted(0, 0, -1, -1), metrics::kRadius, metrics::kRadius);
-    }
-
-    // 2. Glyph color
-    QColor glyphColor;
-    if (!enabled) {
-      glyphColor = theme_.textFaint;
-    } else if (state_ == VisualState::Active || state_ == VisualState::ActiveAlt) {
-      glyphColor = theme_.controlBg;
-    } else {
-      glyphColor = baseColor_;
-    }
-
-    // 3. Draw icon glyph
-    const int iconSize = 18;
-    const int x = (width() - iconSize) / 2;
-    const int y = (height() - iconSize) / 2;
-    p.save();
-    p.translate(x, y);
-    const QIcon icon = transportIcon(iconType_, glyphColor, iconSize, state_ != VisualState::Normal);
-    icon.paint(&p, 0, 0, iconSize, iconSize, Qt::AlignCenter, enabled ? QIcon::Normal : QIcon::Disabled);
-    p.restore();
-  }
-
- private:
-  TransportIcon iconType_;
-  Theme theme_;
-  VisualState state_ = VisualState::Normal;
-  std::function<void()> onRightClick_;
-  QColor baseColor_;
-  QColor hoverColor_;
-  QColor activeColor_;
-  QColor activeHoverColor_;
-  QColor altColor_;
-  QColor altHoverColor_;
-};
-
-// ---------------------------------------------------------------------------------------------
 // BarBeatTickWidget — MMM:BB:TTT fixed-column readout.
 // ---------------------------------------------------------------------------------------------
 class BarBeatTickWidget : public QWidget {
@@ -1851,6 +1723,7 @@ void TransportBar::setHasSong(bool loaded) {
   if (rewind_ != nullptr) rewind_->setEnabled(loaded);
   if (progress_ != nullptr) progress_->setEnabled(loaded);
   if (reverbButton_ != nullptr) reverbButton_->setEnabled(loaded);
+  if (loopButton_ != nullptr) loopButton_->setEnabled(loaded);
   if (!loaded) {
     if (bars_ != nullptr) bars_->setValues(1, 1, 0, false);
     if (position_ != nullptr) position_->setText(QStringLiteral("— / —"));
@@ -7509,7 +7382,7 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
 // write the temporary snapshot" -- an unnecessary dependency on a writable directory, and a second code
 // path that could drift. There is no file involved now.
 bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
-                              const QString& label, bool replaceBank) {
+                              const QString& label, bool replaceBank, bool fromRom) {
   if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
   // THE BANK DECISION REACHES THIS PATH ONLY FROM HERE. The FF5 import below consumes
   // `snesForceReplaceBank_` (it is what sets the converter's `useSampleIdsAsPrograms`, so the sequence names
@@ -7804,7 +7677,15 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // A FOREIGN GAME PLAYS ITS OWN SAMPLES BY DEFAULT. There is no curated FF7 mapping for it, so "Arrange to
   // Driver" would leave the FF7 bank playing with the converter's raw operand -- the state the user reported
   // as "the samples don't import". The modal's own buttons still override this when it opens.
-  if (bankChoice.autoBuilt && bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+  //
+  // AND SO DOES A SONG FROM ITS OWN CARTRIDGE, for the same reason. This rule used to be gated on
+  // `autoBuilt` alone, which is only true for the ARAM fallback bank; the PER-GAME builder's success was
+  // never acted on. So the `.spc` route auto-selected the game's samples while an FF5 ROM import played the
+  // FF7 bank with the FF5 sequence's converted ADSR -- the user's "ADSR is not landing" and, on a song whose
+  // instruments carry the melody, "a smashed stained-glass window". `fromRom` is the route, and the modal
+  // (which opens after this block) still overrules it with the user's own answer.
+  if (bankChoice.bank != nullptr && !bankChoice.bank->empty() &&
+      (bankChoice.autoBuilt || fromRom)) {
     replaceSnesBank_ = true;
     // THE ROWS NAME THE SAMPLE THEIR AUDITION PLAYS, which is the user's "just list the samples like they are
     // in the samples/instruments": `Sample 07` beside program 121 rather than an invented instrument name.
@@ -8542,7 +8423,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // bank choice and the per-import resets all apply to a ROM song exactly as they do to a `.spc`.
     //
     songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
-    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title));
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title), /*replaceBank=*/false,
+                        /*fromRom=*/true);
   }
 
   // ---- AN FF6 ROM SONG: THE DRIVER'S OWN DECODE, ITS OWN ROWS, AND THE MODAL THE USER ASKS FOR ------

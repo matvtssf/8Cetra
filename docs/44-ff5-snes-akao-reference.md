@@ -6008,3 +6008,41 @@ the alternation.
 [53]: §2.4 and §8 Q-17: `dp $06/$07` is written by the driver at load time and takes different values per song;
 `123 Run!` and `209 Waltz Suomi` are the two snapshots in the corpus where it disagrees with the header's own
 relocation.
+
+### 14.5 The ROM ROUTE had the same song, captured from the wrong place
+
+**Found 2026-10-17 from the user's second listen:** "Pirates Ahoy is still broken", "Royal Palace
+sequence sounds VERY VERY broken... like a smashed stained glass window", "Good Night... ADSR is not
+landing", while "Run! actually plays properly now". That set is exactly the signature of the app's
+**SNES-ROM Song List route**, which is a different input from an opened `.spc`:
+
+| song | `.spc` route (already correct) | ROM route BEFORE this fix | ROM route now |
+|---|---|---|---|
+| 123 Run! | 653/653 MIDI notes | 653/653 (its captured block happened to include the header) | 653/653 |
+| 110 Pirates Ahoy! | 1,130/1,130 | 185/176/86/... notes, live-cursor starts | **1,130/1,130** |
+| 121 Royal Palace | 800/800 | **1..22 notes per track** | **800/800** |
+| 112 Good Night! | 19/19 | 19/19 notes but on the FF7 bank | 19/19 on the FF5 bank |
+
+The table the ROM route reads (`ff5_rom_songs_generated.h`) was captured from each snapshot starting at
+its LOWEST LIVE CURSOR and walking back only to the first `$FF` byte. Two consequences:
+
+* **`110 Pirates Ahoy!`**: the `$FF` sits at `$1C05`, INSIDE the relocation header, so the saved block
+  began at `$1C06` -- missing the base word, `ptr[0]` and `ptr[1]`. The image had no header to recover
+  true starts from, so the ROM route decoded from the mid-pass live cursors: 185/176/86 notes where the
+  cartridge plays 134/126/54.
+* **`121 Royal Palace`**: its live cursors are stale pointers into ANOTHER song's data (`$A7D4..$AC8E`),
+  so the captured "song" was that other region entirely and the import decoded 1..22 notes per track --
+  the smashed-window sound.
+
+The generator now takes the region from the song's own relocation header (`h = $1C00`, validated by the
+same structural test the decoder uses) and stores the TRUE track starts, so the ROM image carries both
+the header and the right `dp $0C` values. Every song in the corpus validates, and the ROM route now
+produces the same sequence as the `.spc` route -- measured by `tools/ff5/diagnostics/ff5_audit_rom.py`,
+which runs the app with `--rom --snes-song N` and compares every track against the reference MIDI.
+
+**And the bank.** A ROM import previously left the FF7 sample bank in place unless the user pressed
+"Replace Soundbank": the per-game FF5 bank WAS built successfully but `replaceSnesBank_` was only set
+for the ARAM *fallback* bank, so the sequence's converted ADSR shaped FF7 instruments instead of the
+cartridge's own samples -- the user's "ADSR is not landing". The FF5 ROM route now defaults to the
+game's own bank (the mapping modal's answer still overrides it), so a ROM song and the same song opened
+as a `.spc` play through the same samples.
