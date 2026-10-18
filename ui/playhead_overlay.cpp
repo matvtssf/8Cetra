@@ -36,8 +36,23 @@ PlayheadOverlay::PlayheadOverlay(QWidget* parent) : QWidget(parent) {
 }
 
 void PlayheadOverlay::setScale(const TimelineScale* scale) {
+  // THE BAR MOVES ONLY WHERE IT MOVED — same rule as setPlayheadTickF. This is called from
+  // refreshTimelineScale, which the zoom pump drives at 125 Hz during a glide; a full-widget
+  // update() here re-composited the whole editor-wide translucent surface per glide frame. When a
+  // scale already exists, the bar's old and new x are known, so two strips cover it; a FIRST scale
+  // (or a null one) still gets the full update because there is no old position to bridge from.
+  const double oldX = barXF();
   scale_ = scale;
-  update();
+  const double newX = barXF();
+  if (oldX < 0 || newX < 0) {
+    update();
+    return;
+  }
+  constexpr int kMargin = 8;
+  QRegion dirty;
+  dirty += QRect(static_cast<int>(oldX) - kMargin, 0, kMargin * 2 + 1, height());
+  dirty += QRect(static_cast<int>(newX) - kMargin, 0, kMargin * 2 + 1, height());
+  update(dirty);
 }
 
 void PlayheadOverlay::setSplitter(QSplitter* splitter, EffectRackView* rack) {

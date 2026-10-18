@@ -228,7 +228,13 @@ void PianoRollView::zoomBy(double factor) {
   if (scale_ != nullptr) {
     auto* mutableScale = const_cast<TimelineScale*>(scale_);
     if (mutableScale != nullptr) {
-      mutableScale->zoomBy(factor);
+      // ANIMATED, like the wheel: the Cakewalk buttons and the Ctrl+Shift+/- shortcut set a target
+      // and the shell's pump glides there. The anchor is the body's left edge, so the tick already at
+      // the edge stays there — the old zoomBy kept the scroll PIXEL constant, which silently changed
+      // which tick sat at the edge: an instant content jump on every press. Direct zoom stays
+      // available where a settled scale is wanted in one step (setZoom, and the restored-from-
+      // settings path).
+      mutableScale->zoomToward(factor, static_cast<double>(scale_->originX()));
       applyScale();
       emit scaleChanged();
       return;

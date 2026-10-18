@@ -320,6 +320,14 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] double lastPaintMs() const;
   [[nodiscard]] int lastNotesPainted() const;
   [[nodiscard]] bool cacheWasReused() const;
+  // The arrangement's last paint and the zoom pump's per-frame numbers — the 60fps question is
+  // answered by NUMBERS PER PANE, not by the notation's number alone: one zoom frame is the pump
+  // tick PLUS every pane it repaints, and "smooth" is whether that total fits the display's budget.
+  [[nodiscard]] double arrangementPaintMs() const;
+  [[nodiscard]] double rackPaintMs() const;
+  [[nodiscard]] double zoomPumpLastMs() const { return zoomPumpLastMs_; }
+  [[nodiscard]] double zoomPumpMaxMs() const { return zoomPumpMaxMs_; }
+  [[nodiscard]] int zoomPumpFrames() const { return zoomPumpFrames_; }
 
   // Point the sidebar at a folder of songs and fill the list. Used by --folder and by the folder
   // picker; a bare launch takes the remembered folder from settings instead.
@@ -1055,6 +1063,11 @@ class MainWindow : public QMainWindow {
   // itself when the scale settles. Idle except during a zoom gesture.
   QTimer* zoomPumpTimer_ = nullptr;
   QElapsedTimer zoomPumpClock_;
+  // The last glide's frame numbers, published through --report: the pump tick's cost (the state half
+  // of a zoom frame; the panes' paints are reported separately by each pane).
+  double zoomPumpLastMs_ = 0.0;
+  double zoomPumpMaxMs_ = 0.0;
+  int zoomPumpFrames_ = 0;
   void startZoomPump();
   std::string lastSoundingNote_;
   // The driver the current song is being edited under. A property of the SESSION, not of the sequence:

@@ -309,6 +309,12 @@ int main(int argc, char** argv) {
     if (!window.hasSong()) return;
     std::printf("paint %6.2f ms  cache=%s  notes=%d\n", window.lastPaintMs(),
                 window.cacheWasReused() ? "reused" : "REBUILT", window.lastNotesPainted());
+    std::printf("arrPaint %6.2f ms  rackPaint %6.2f ms\n", window.arrangementPaintMs(),
+                window.rackPaintMs());
+    if (window.zoomPumpFrames() > 0) {
+      std::printf("zoomFrame %6.2f ms last / %6.2f ms worst over %d frames (state half; panes paint after)\n",
+                  window.zoomPumpLastMs(), window.zoomPumpMaxMs(), window.zoomPumpFrames());
+    }
     for (const std::string& line : window.transportReport()) std::printf("  %s\n", line.c_str());
     std::fflush(stdout);
   });

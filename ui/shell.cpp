@@ -2325,8 +2325,12 @@ void MainWindow::buildUi() {
   // THE ZOOM PUMP. Wheel clicks set a target on the shared axis; this timer glides the axis to it and
   // stops the moment it settles. 60 fps pacing (a zoom frame is a few ms — see the piano roll's paint
   // report), Precise like the play timer: a coarse tick would show in the glide's ease-out.
+  // 8 MS, not 16: the same vsync-beat argument as the play timer below. A 16 ms pump against a
+  // 16.7 ms display gives some display frames two glide steps and some none — the glide visibly
+  // stutters at its ease-out even though every step is small. At 8 ms every display frame samples a
+  // fresh scale, and the tick's own cost is microseconds (the paints land after, coalesced by Qt).
   zoomPumpTimer_ = new QTimer(this);
-  zoomPumpTimer_->setInterval(16);
+  zoomPumpTimer_->setInterval(8);
   zoomPumpTimer_->setTimerType(Qt::PreciseTimer);
   connect(zoomPumpTimer_, &QTimer::timeout, this, [this]() {
     if (timeline_ == nullptr || !timeline_->hasZoomTarget()) {
@@ -2335,9 +2339,16 @@ void MainWindow::buildUi() {
     }
     // Approach FIRST, then push: refreshTimelineScale repaints every pane from the scale, so each
     // pump tick is one frame of the glide. dt from the pump's own clock, so a late tick advances the
-    // animation by the right amount instead of by one nominal frame.
+    // animation by the right amount instead of by one nominal frame. The tick is TIMED and the
+    // numbers published: "is the zoom hitting 60fps" is answered by measuring the frame, not by
+    // asserting it.
+    QElapsedTimer frameClock;
+    frameClock.start();
     timeline_->approachZoom(static_cast<double>(zoomPumpClock_.restart()) / 1000.0);
     refreshTimelineScale();
+    zoomPumpLastMs_ = static_cast<double>(frameClock.nsecsElapsed()) / 1.0e6;
+    zoomPumpMaxMs_ = std::max(zoomPumpMaxMs_, zoomPumpLastMs_);
+    ++zoomPumpFrames_;
     if (!timeline_->hasZoomTarget()) zoomPumpTimer_->stop();
   });
 
@@ -10846,9 +10857,22 @@ void MainWindow::startZoomPump() {
   if (zoomPumpTimer_ == nullptr) return;
   if (!zoomPumpClock_.isValid()) zoomPumpClock_.start();
   if (!zoomPumpTimer_->isActive()) {
+    // A NEW GLIDE, not a continuation: reset the frame counters so --report reports the last glide's
+    // numbers rather than a maximum accumulated across every gesture since launch.
+    zoomPumpLastMs_ = 0.0;
+    zoomPumpMaxMs_ = 0.0;
+    zoomPumpFrames_ = 0;
     zoomPumpClock_.restart();
     zoomPumpTimer_->start();
   }
+}
+
+double MainWindow::arrangementPaintMs() const {
+  return arrangement_ == nullptr ? 0.0 : arrangement_->lastPaintMs();
+}
+
+double MainWindow::rackPaintMs() const {
+  return rack_ == nullptr ? 0.0 : rack_->lastPaintMs();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -10974,8 +10998,16 @@ void MainWindow::resolveTimelineScale() {
 void MainWindow::hZoomForCheck(double factor) {
   if (timeline_ == nullptr || factor <= 0.0) return;
   userChoseScale_ = true;
-  timeline_->zoomBy(factor);
+  // THE ANIMATED PATH, not the direct one. This check used to call zoomBy — an instant jump — which
+  // meant the headless zoom check never exercised the code the user actually runs: the wheel sets a
+  // target and the pump glides. Setting the target here runs the same pump (the event loop drives it
+  // while the process lives), so the report's frame numbers and the settled scale both measure the
+  // real thing. The settle is exact, so the report's ppt assertion is unchanged. The anchor is the
+  // mid-body, where a pointer plausibly sits.
+  const double anchorX = static_cast<double>(timeline_->originX() + timeline_->fitSpan() / 2);
+  timeline_->zoomToward(factor, anchorX);
   refreshTimelineScale();
+  startZoomPump();
 }
 
 void MainWindow::hScrollForCheck(int x) {
