@@ -27,6 +27,10 @@
 // different preset tables; `akao_snes_v1.h` re-exports them as aliases for the FF4-side spelling.
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
+// THE ARRANGE PATH'S FF7 VIBRATO DEFAULTS (`kFf7DefaultVibratoDelay`/`Rate`/`Shape`/`Depth`) are shared
+// with FF6 and live in the v4 header; include it rather than duplicate the measured constants (build fix,
+// 2026-10-18: the committed tree used them here before any declaration was visible - cl C2065).
+#include "akseq/codec/snes/akao_snes_v4_convert.h"
 
 #include <algorithm>
 #include <cmath>

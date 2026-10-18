@@ -36,6 +36,14 @@
 namespace akseq::codec::snes {
 namespace {
 
+// LFO CONSTANTS, DECLARED AHEAD OF THEIR FIRST USE (build fix, 2026-10-18): the 0xD8 tremolo handler above
+// uses the FF4 rate law and the FF7 step clock; their explanatory block sits with the vibrato conversion
+// further down the file, after the handler, so the declarations used to be invisible there (cl C2065 on the
+// committed tree). The values are unchanged and the detailed comments stay with the conversion below.
+constexpr double kFf4VibratoRateK = 107.0;   // Hz, measured
+constexpr double kFf7VibratoRateK = 6.25;    // Hz, the player's shipped constant
+constexpr double kFf7LfoStepHz = 243.858;    // LFO table step clock (docs/82 section 1.1)
+
 using akseq::codec::akao::Category;
 using akseq::codec::akao::deltaTimeTable;
 using akseq::codec::akao::Event;
@@ -1912,13 +1920,12 @@ std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept {
 // whose frequency is closest in log terms - 2 here, the -27% side, because 3.125 is proportionally closer
 // to 4.28 than 6.25 is. The residual is an irreducible loss of this pair (FF7's rate is one byte) and is
 // reported by the caller, not hidden; docs/32's schema is where that loss is recorded per conversion.
-constexpr double kFf4VibratoRateK = 107.0;   // Hz, measured
-constexpr double kFf7VibratoRateK = 6.25;    // Hz, the player's shipped constant
+// The constants themselves are declared at the top of this anonymous namespace (hoisted above the 0xD8
+// handler, which uses them before this point in the file).
 // The LFO's step clock: one TABLE ENTRY per `rate` effects ticks at 243.858 Hz (docs/82 section 1.1,
 // measured), so a form's audible cycle is loopEntries x rate / 243.858 - the loop length is PART OF
 // THE RATE LAW. Emitted shape 2 loops over 2 entries (kForm02, docs/82 section 1.2), so a code chosen
 // by 6.25/f alone renders ~14x too fast; the code must be 243.858 / (f x loop).
-constexpr double kFf7LfoStepHz = 243.858;
 
 [[nodiscard]] std::uint8_t ff7VibratoCodeForFf4Rate(std::uint8_t ff4Rate, bool preferMusical) noexcept {
   const int divisor = static_cast<int>(ff4Rate) >> 1;  // the driver's own halving
