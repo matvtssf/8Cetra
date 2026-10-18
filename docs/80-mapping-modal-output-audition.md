@@ -85,6 +85,16 @@ Example after the fix, row 32: `map preview output row 32 #32 harp: ... program=
 * `tools\selftests_all.ps1 -BuildDir build-ui`: **9 run, 0 failed, 0 skipped** (7 `--selftest-*` plus
   `--ui-strings` en and ja).
 * `ui/` recompiled with `/W4`: **0 warnings**.
+* **THE PACKAGED BINARY THE USER RUNS.** `tools\package_dist.ps1 -BuildDir build-ui` produced
+  `dist\8Cetra-ca1fd98-win64.zip`; `dist\8Cetra\8Cetra.exe` is byte-identical to
+  `build-ui\ui\akseq-qt.exe` (SHA-256 `BA79BC30…`), and running the PACKAGED exe with the FF6 ROM and the
+  demo printed:
+
+  ```
+  map preview output row 32 #32 harp: ... program=47 ... art=47
+  map preview check: output dropdown text vs data key vs rendered program on 5 row(s): 0 mismatch(es) -> PASS
+  map preview check: accept-button readback carries the dropdown's choice on 5 row(s): 0 mismatch(es) -> PASS
+  ```
 
 ## 5. The screenshot, looked at
 
