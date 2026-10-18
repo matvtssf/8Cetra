@@ -209,6 +209,57 @@ class TimelineScale {
     return static_cast<double>(originX_) + tick * pixelsPerTick() - scrollXExact_;
   }
 
+  // ---- ANIMATED ZOOM ----
+  //
+  // A notched mouse wheel delivers ONE event per click. Zooming per event therefore jumps a whole
+  // 15% step per click — however fast the frames render, the picture arrives in discrete leaps, and
+  // next to a DAW whose input arrives as a continuous stream it reads as broken. So wheel zooms
+  // accumulate a TARGET scale and the actual scale approaches it exponentially: one click glides
+  // through its 15% in about a tenth of a second, a fast spin reads as one continuous accelerating
+  // motion, and a trackpad's many small deltas blend instead of stacking. The anchor is held for the
+  // whole glide — the tick under the pointer when the gesture began stays under the pointer until
+  // the scale settles — so the music does not swim while it scales.
+
+  // Feed one wheel event: multiply the TARGET scale by `factor`, anchored at `anchorX`. Direct,
+  // immediate zoom stays available through `zoomAbout`.
+  void zoomToward(double factor, double anchorX) noexcept {
+    if (factor <= 0.0) return;
+    const double now = pixelsPerTick();
+    // The tick under the pointer right now; it stays under the pointer for the whole glide.
+    zoomAnchorTick_ = (anchorX - originX_ + scrollXExact_) / now;
+    zoomAnchorX_ = anchorX;
+    targetPpt_ = now * factor;
+    // A settle check needs a finite state even at absurd factors; clamp like zoom_set does.
+    if (!(targetPpt_ > 0.0) || !std::isfinite(targetPpt_)) targetPpt_ = now;
+  }
+
+  // Advance the glide by `dtSeconds`. Returns true while the scale is still moving, so the caller
+  // knows whether to keep repainting; when it returns false the target has been reached exactly and
+  // the animation state is cleared.
+  bool approachZoom(double dtSeconds) noexcept {
+    if (targetPpt_ <= 0.0) return false;
+    const double now = pixelsPerTick();
+    const double remaining = targetPpt_ / now;
+    if (!std::isfinite(remaining) || remaining <= 0.0) {
+      targetPpt_ = 0.0;
+      return false;
+    }
+    // Settled: within a tenth of a percent the rest of the glide is invisible — snap to the target.
+    if (std::abs(std::log(remaining)) < 0.001) {
+      applyAnimatedScale(targetPpt_);
+      targetPpt_ = 0.0;
+      return false;
+    }
+    // Exponential in log-space: a constant FRACTION of the remaining distance per unit time, so the
+    // glide is fast at first, eases out, and repeated wheel clicks blend into one continuous chase.
+    constexpr double kTauSeconds = 0.045;
+    const double k = 1.0 - std::exp(-std::max(dtSeconds, 0.0) / kTauSeconds);
+    applyAnimatedScale(now * std::pow(remaining, k));
+    return true;
+  }
+
+  [[nodiscard]] bool hasZoomTarget() const noexcept { return targetPpt_ > 0.0; }
+
   [[nodiscard]] std::int32_t tickForX(int x) const noexcept {
     const double tick =
         (x - originX_ + scrollXExact_) / pixelsPerTick();
@@ -220,6 +271,16 @@ class TimelineScale {
   [[nodiscard]] bool tickBefore(std::int32_t a, std::int32_t b) const noexcept { return a < b; }
 
  private:
+  // Set the live scale to `ppt` and re-derive the scroll from the held anchor, exactly as `zoomAbout`
+  // does — the anchor arithmetic is the same relation `xForTick` uses, so nothing drifts from the
+  // painter while the scale animates.
+  void applyAnimatedScale(double ppt) noexcept {
+    setPixelsPerTick(ppt);
+    scrollXExact_ = std::clamp(zoomAnchorTick_ * ppt - (zoomAnchorX_ - originX_), 0.0,
+                               static_cast<double>(maxScrollX()));
+    scrollX_ = static_cast<std::int32_t>(std::llround(scrollXExact_));
+  }
+
   void clampScroll() noexcept {
     scrollX_ = std::clamp(scrollX_, 0, maxScrollX());
     scrollXExact_ = std::clamp(scrollXExact_, 0.0, static_cast<double>(maxScrollX()));
@@ -235,6 +296,11 @@ class TimelineScale {
   // `scrollX_` at full precision, kept in lockstep everywhere the scroll changes. Zooming keeps its
   // anchor exact through this field; see `zoomAbout`.
   double scrollXExact_ = 0.0;
+  // The animated zoom's destination scale and the anchor held across the glide. `targetPpt_ <= 0`
+  // means no glide is in flight.
+  double targetPpt_ = 0.0;
+  double zoomAnchorX_ = 0.0;
+  double zoomAnchorTick_ = 0.0;
 };
 
 }  // namespace akseq::ui

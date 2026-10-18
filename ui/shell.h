@@ -768,6 +768,7 @@ class MainWindow : public QMainWindow {
   // event (docs/09 §9.9) — the same verified export path a note edit takes.
   void cycleMeter();
   void commitTempo(const QString& text);
+  void checkSlurTrimmed(int track, std::size_t eventIndex, int newDuration);
   // Re-read the metre from the model into the field, so a newly opened song cannot leave the field showing a
   // signature the sequence does not have. The field is read-only now, so this is the ONLY thing that writes it.
   void refreshMeterField();
@@ -1049,6 +1050,12 @@ class MainWindow : public QMainWindow {
   std::int32_t playbackStartTick_ = 0;
   bool markerSet_ = false;
   QTimer* playTickTimer_ = nullptr;
+  // THE ZOOM PUMP. A wheel click sets a target scale on the shared axis (TimelineScale::zoomToward);
+  // this timer advances the glide while it runs and repaints through refreshTimelineScale, then stops
+  // itself when the scale settles. Idle except during a zoom gesture.
+  QTimer* zoomPumpTimer_ = nullptr;
+  QElapsedTimer zoomPumpClock_;
+  void startZoomPump();
   std::string lastSoundingNote_;
   // The driver the current song is being edited under. A property of the SESSION, not of the sequence:
   // the format has no field for it, and pretending otherwise would mean writing an invented byte.

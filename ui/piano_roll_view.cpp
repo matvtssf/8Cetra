@@ -33,6 +33,39 @@ constexpr int kRulerHeight = 0;
 // time to say something about how it is drawn.
 constexpr int kSlurOverlapPx = 4;  // how far a slurred note runs back into the note it bends from
 constexpr int kSlurArcLift = 7;    // how far the arc rises above the higher of the two note heads
+
+static QCursor makeScissorsCursor() {
+  QPixmap px(24, 24);
+  px.fill(Qt::transparent);
+  QPainter p(&px);
+  p.setRenderHint(QPainter::Antialiasing, true);
+  // Blades crossing at pivot (8, 8)
+  p.setPen(QPen(Qt::black, 2.8, Qt::SolidLine, Qt::RoundCap));
+  p.drawLine(QPointF(2, 2), QPointF(15, 15));
+  p.drawLine(QPointF(2, 14), QPointF(15, 3));
+  // White blade core
+  p.setPen(QPen(Qt::white, 1.4, Qt::SolidLine, Qt::RoundCap));
+  p.drawLine(QPointF(2, 2), QPointF(14, 14));
+  p.drawLine(QPointF(2, 14), QPointF(14, 2));
+  // Finger loops (handles)
+  p.setPen(QPen(Qt::black, 2.2));
+  p.setBrush(Qt::NoBrush);
+  p.drawEllipse(QRectF(13, 13, 8, 8));
+  p.drawEllipse(QRectF(13, 1, 8, 8));
+  p.setPen(QPen(QColor(220, 220, 220), 1.2));
+  p.drawEllipse(QRectF(13, 13, 8, 8));
+  p.drawEllipse(QRectF(13, 1, 8, 8));
+  // Pivot screw
+  p.setPen(Qt::black);
+  p.setBrush(QColor(255, 200, 50));
+  p.drawEllipse(QRectF(6.5, 6.5, 3.5, 3.5));
+  return QCursor(px, 2, 2);
+}
+
+static const QCursor& getScissorsCursor() {
+  static const QCursor cur = makeScissorsCursor();
+  return cur;
+}
 }  // namespace
 
 PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
@@ -41,6 +74,10 @@ PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
   setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
   viewport()->setAutoFillBackground(false);
   viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
+  viewport()->setMouseTracking(true);
+  setMouseTracking(true);
+  viewport()->setFocusPolicy(Qt::StrongFocus);
+  setFocusPolicy(Qt::StrongFocus);
   // NAMED SO A CHECK CAN ADDRESS IT. The notation is the one pane a screenshot cannot verify by itself:
   // its vertical scroll decides whether any note is on screen at all, and a selected track whose notes sit
   // below the visible rows paints an empty grid that looks exactly like a pane that draws nothing. The
@@ -218,7 +255,9 @@ void PianoRollView::wheelEvent(QWheelEvent* event) {
     const double factor = zoomFactorForWheelDelta(delta);
     if (scale_ != nullptr) {
       auto* mutableScale = const_cast<TimelineScale*>(scale_);
-      mutableScale->zoomAbout(factor, event->position().x());
+      // ANIMATED, not stepped: the wheel sets a target and the shell's zoom pump glides the shared
+      // axis to it, anchored here. A notched wheel glides through each 15% instead of jumping it.
+      mutableScale->zoomToward(factor, event->position().x());
       emit scaleChanged();
       event->accept();
       return;
@@ -1049,6 +1088,9 @@ void PianoRollView::ensureStaticCache() {
         selectedEventTrack_ >= 0 && static_cast<int>(note.track) == selectedEventTrack_ &&
         note.eventIndex == selectedEventIndex_;
 
+    // Glowing brighter when selected
+    const QColor baseColor = isSelected ? base.lighter(165) : base;
+
     // ONE STRAIGHT COLOUR. A note is a bar, and a bar reads best as a solid block.
     //
     // This was a vertical gradient with a lighter top edge, which is fine on a tall note and unreadable on
@@ -1061,11 +1103,17 @@ void PianoRollView::ensureStaticCache() {
     p.setPen(Qt::NoPen);
     if (r.height() >= 9 && r.width() >= 4) {
       QLinearGradient grad(r.topLeft(), r.bottomLeft());
-      grad.setColorAt(0.0, base.lighter(118));
-      grad.setColorAt(1.0, base);
+      if (isSelected) {
+        grad.setColorAt(0.0, baseColor.lighter(135));
+        grad.setColorAt(0.5, baseColor);
+        grad.setColorAt(1.0, baseColor.darker(110));
+      } else {
+        grad.setColorAt(0.0, base.lighter(118));
+        grad.setColorAt(1.0, base);
+      }
       p.setBrush(grad);
     } else {
-      p.setBrush(base);
+      p.setBrush(baseColor);
     }
 
     // ---- THE PITCH SLIDE BEND: the note's body follows the pitch it is bent to ---------------------
@@ -1128,16 +1176,27 @@ void PianoRollView::ensureStaticCache() {
         p.drawRect(r.adjusted(0, 0, -1, -1));
       }
     }
-    // The selection outline is drawn in the cache because it only changes with the selection, which
-    // is part of the cache key.
+    // The selection outline and glowing aura:
     if (isSelected) {
-      p.setPen(QPen(theme_.textPrimary, 1.0));
+      p.save();
+      // Outer bright glow halo
+      QColor glow = base.lighter(210);
+      glow.setAlpha(190);
+      p.setPen(QPen(glow, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
       p.setBrush(Qt::NoBrush);
+      if (bent) {
+        p.drawPath(shape);
+      } else {
+        p.drawRoundedRect(r.adjusted(-1, -1, 1, 1), metrics::kRadiusSmall + 1, metrics::kRadiusSmall + 1);
+      }
+      // Inner crisp white highlight
+      p.setPen(QPen(Qt::white, 1.2));
       if (bent) {
         p.drawPath(shape);
       } else {
         p.drawRect(r.adjusted(0, 0, -1, -1));
       }
+      p.restore();
     }
   }
 
@@ -1505,12 +1564,136 @@ int PianoRollView::pianoKeyReceiverCount() const {
   return receivers(SIGNAL(pianoKeyClicked(int)));
 }
 
+void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers modifiers) {
+  if (noteDrag_ != DragKind::None || dragging_) return;
+
+  if (pos.x() < dividerX()) {
+    viewport()->setCursor(Qt::PointingHandCursor);
+    return;
+  }
+  if (kRulerHeight > 0 && pos.y() < kRulerHeight) {
+    viewport()->setCursor(Qt::ArrowCursor);
+    return;
+  }
+
+  if (modifiers & Qt::AltModifier) {
+    viewport()->setCursor(getScissorsCursor());
+    return;
+  }
+
+  if (!hasLayout_ && seq_ != nullptr) rebuildLayout();
+  if (!hasLayout_) {
+    viewport()->setCursor(Qt::ArrowCursor);
+    return;
+  }
+
+  constexpr int kResizeHandle = 6;
+  for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
+    if (selectedTrack_ >= 0 && static_cast<int>(it->track) != selectedTrack_) continue;
+    const NoteBox box = noteBoxFor(*it);
+    if (!box.visible || !box.rect.contains(pos)) continue;
+
+    const bool onLeftEdge = box.rect.width() >= 3 * kResizeHandle
+                                ? pos.x() <= box.rect.left() + kResizeHandle
+                                : pos.x() < box.rect.center().x();
+    const bool onRightEdge = box.rect.width() >= 3 * kResizeHandle
+                                 ? pos.x() >= box.rect.right() - kResizeHandle
+                                 : pos.x() >= box.rect.center().x();
+
+    if (onLeftEdge || onRightEdge) {
+      viewport()->setCursor(Qt::SizeHorCursor);
+      return;
+    }
+
+    if (modifiers & Qt::ShiftModifier) {
+      viewport()->setCursor(Qt::SizeVerCursor);
+    } else {
+      viewport()->setCursor(Qt::SizeAllCursor);
+    }
+    return;
+  }
+
+  viewport()->setCursor(Qt::ArrowCursor);
+}
+
+void PianoRollView::keyPressEvent(QKeyEvent* event) {
+  if (noteDrag_ == DragKind::Move) {
+    if (event->key() == Qt::Key_Shift) {
+      viewport()->setCursor(Qt::SizeVerCursor);
+      dragPendingTick_ = dragOriginalStartTick_;
+      viewport()->update();
+    } else if (event->key() == Qt::Key_Control) {
+      isDuplicateDrag_ = true;
+      viewport()->update();
+    }
+  } else if (noteDrag_ == DragKind::None) {
+    const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
+    updateHoverCursor(pos, event->modifiers());
+  }
+  QAbstractScrollArea::keyPressEvent(event);
+}
+
+void PianoRollView::keyReleaseEvent(QKeyEvent* event) {
+  if (noteDrag_ == DragKind::Move) {
+    if (event->key() == Qt::Key_Shift) {
+      if (!(event->modifiers() & Qt::ShiftModifier)) {
+        viewport()->setCursor(Qt::SizeAllCursor);
+        const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
+        std::int32_t target = tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
+        if (snapMode_ != 0) {
+          const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
+          const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
+          const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
+          if (step > 0) target = (target / step) * step;
+        }
+        dragPendingTick_ = std::max<std::int32_t>(target, 0);
+        viewport()->update();
+      }
+    } else if (event->key() == Qt::Key_Control) {
+      if (!(event->modifiers() & Qt::ControlModifier)) {
+        isDuplicateDrag_ = false;
+        viewport()->update();
+      }
+    }
+  } else if (noteDrag_ == DragKind::None) {
+    const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
+    updateHoverCursor(pos, event->modifiers());
+  }
+  QAbstractScrollArea::keyReleaseEvent(event);
+}
+
 void PianoRollView::mousePressEvent(QMouseEvent* event) {
-  if (event->button() != Qt::LeftButton || seq_ == nullptr) {
+  if (seq_ == nullptr) {
     QAbstractScrollArea::mousePressEvent(event);
     return;
   }
   const QPoint pos = event->position().toPoint();
+
+  // Right-clicking a note: if not selected, select it and highlight it; releasing deletes it.
+  if (event->button() == Qt::RightButton) {
+    if (!hasLayout_) rebuildLayout();
+    if (!hasLayout_) return;
+    for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
+      if (selectedTrack_ >= 0 && static_cast<int>(it->track) != selectedTrack_) continue;
+      const NoteBox box = noteBoxFor(*it);
+      if (!box.visible || !box.rect.contains(pos)) continue;
+
+      if (selectedEventTrack_ != static_cast<int>(it->track) || selectedEventIndex_ != it->eventIndex) {
+        setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
+        emit noteSelected(static_cast<int>(it->track), it->eventIndex);
+      }
+      rightClickTrack_ = static_cast<int>(it->track);
+      rightClickEvent_ = it->eventIndex;
+      viewport()->update();
+      return;
+    }
+    return;
+  }
+
+  if (event->button() != Qt::LeftButton) {
+    QAbstractScrollArea::mousePressEvent(event);
+    return;
+  }
 
   // Clicking the piano keys auditions the key — THE KEYBOARD ONLY, which is `dividerX()` wide. A click in the
   // grid strip beside it falls through to the ruler and the note hit test, because that strip is grid.
@@ -1542,38 +1725,55 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
       setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
       emit noteSelected(static_cast<int>(it->track), it->eventIndex);
 
-      // Which part of the note was grabbed decides what the drag does: the last few pixels of the
-      // right edge resize, anywhere else moves the pitch. This is the convention every piano roll
-      // uses, and getting it the other way round makes a note impossible to move without changing it.
+      // Alt + Click: Scissors tool -> split note in two
+      if (event->modifiers() & Qt::AltModifier) {
+        const std::int32_t splitTick = tickForX(pos.x());
+        emit noteSplitRequested(static_cast<int>(it->track), it->eventIndex, splitTick);
+        viewport()->update();
+        return;
+      }
+
+      // Left and right edges resize start or end. Middle moves anywhere.
       constexpr int kResizeHandle = 6;
       const auto& track = seq_->tracks[it->track];
       const int duration =
           it->eventIndex < track.events.size() ? track.events[it->eventIndex].duration : 0;
-      const bool onEdge = box.rect.width() >= 3 * kResizeHandle
-                              ? pos.x() >= box.rect.right() - kResizeHandle
-                              : pos.x() >= box.rect.center().x();  // a tiny note resizes from halfway
+      const bool onLeftEdge = box.rect.width() >= 3 * kResizeHandle
+                                  ? pos.x() <= box.rect.left() + kResizeHandle
+                                  : pos.x() < box.rect.center().x();
+      const bool onRightEdge = box.rect.width() >= 3 * kResizeHandle
+                                   ? pos.x() >= box.rect.right() - kResizeHandle
+                                   : pos.x() >= box.rect.center().x();
 
-      // THREE GRABS, NOT TWO. The user: "Notes should be movable." A drag can change the note's PITCH
-      // (vertical), its LENGTH (the right edge) or its START IN TIME (horizontal), and the last of the
-      // three is the one a sequencer is for. The body therefore splits: the right edge resizes, the top
-      // half moves in pitch, and the bottom half moves in time.
-      //
-      // Pitch and time are split by the note's own height rather than by a modifier key, because a
-      // modifier for a plain drag is a thing the user has to be told and this one is discoverable: on a
-      // 10px row the top five pixels are pitch and the bottom five are time, and the status line says
-      // which is in force as soon as the drag starts.
-      const bool timeGrab = !onEdge && pos.y() >= box.rect.center().y();
-      noteDrag_ = onEdge ? DragKind::Length : (timeGrab ? DragKind::Move : DragKind::Pitch);
+      if (onLeftEdge) {
+        noteDrag_ = DragKind::ResizeStart;
+        viewport()->setCursor(Qt::SizeHorCursor);
+      } else if (onRightEdge) {
+        noteDrag_ = DragKind::Length;
+        viewport()->setCursor(Qt::SizeHorCursor);
+      } else {
+        noteDrag_ = DragKind::Move;
+        if (event->modifiers() & Qt::ShiftModifier) {
+          viewport()->setCursor(Qt::SizeVerCursor);
+        } else {
+          viewport()->setCursor(Qt::SizeAllCursor);
+        }
+      }
+
+      isDuplicateDrag_ = (event->modifiers() & Qt::ControlModifier) != 0;
       dragTrack_ = static_cast<int>(it->track);
       dragEvent_ = it->eventIndex;
       dragOrigin_ = pos;
       dragOriginalKey_ = it->key;
       dragOriginalDuration_ = duration;
       dragOriginalStartTick_ = static_cast<std::int32_t>(it->tick);
+      dragOriginalEndTick_ = dragOriginalStartTick_ + dragOriginalDuration_;
       dragPendingKey_ = it->key;
       dragPendingTicks_ = duration;
-      dragPendingTick_ = static_cast<std::int32_t>(it->tick);
+      dragPendingTick_ = dragOriginalStartTick_;
+      dragPendingStartTick_ = dragOriginalStartTick_;
       dragMoved_ = false;
+      viewport()->update();
       return;
     }
   }
@@ -1591,82 +1791,117 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
 }
 
 void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
+  const QPoint pos = event->position().toPoint();
+
   if (dragging_) {
-    seekFromX(event->position().toPoint().x());
+    seekFromX(pos.x());
     return;
   }
 
   if (noteDrag_ == DragKind::None) {
+    updateHoverCursor(pos, event->modifiers());
     QAbstractScrollArea::mouseMoveEvent(event);
     return;
   }
 
-  const QPoint pos = event->position().toPoint();
   const int dy = pos.y() - dragOrigin_.y();
   const int dx = pos.x() - dragOrigin_.x();
   if (std::abs(dy) > 2 || std::abs(dx) > 2) dragMoved_ = true;
   if (!dragMoved_) return;
 
+  isDuplicateDrag_ = (event->modifiers() & Qt::ControlModifier) != 0;
+
   if (noteDrag_ == DragKind::Move) {
-    // The pointer's tick IS the new start, snapped by the same ladder the playhead uses: a drag that
-    // could land on any tick would ask for a position the format cannot write, and the snap is what makes
-    // a drag repeatable rather than one pixel out every time.
-    std::int32_t target = tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
+    const bool shiftLocked = (event->modifiers() & Qt::ShiftModifier) != 0;
+    viewport()->setCursor(shiftLocked ? Qt::SizeVerCursor : Qt::SizeAllCursor);
+
+    const int rows = rowHeight_ > 0 ? -dy / rowHeight_ : 0;
+    dragPendingKey_ = std::clamp(dragOriginalKey_ + rows, 0, 127);
+
+    if (shiftLocked) {
+      dragPendingTick_ = dragOriginalStartTick_;
+    } else {
+      std::int32_t target = tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
+      if (snapMode_ != 0) {
+        const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
+        const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
+        const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
+        if (step > 0) target = (target / step) * step;
+      }
+      dragPendingTick_ = std::max<std::int32_t>(target, 0);
+    }
+    viewport()->update();
+    return;
+  }
+
+  if (noteDrag_ == DragKind::ResizeStart) {
+    viewport()->setCursor(Qt::SizeHorCursor);
+    std::int32_t target = tickForX(pos.x());
     if (snapMode_ != 0) {
       const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
       const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
       const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
       if (step > 0) target = (target / step) * step;
     }
-    dragPendingTick_ = std::max<std::int32_t>(target, 0);
-    // Preview only: the model is untouched until the button comes up, so a refused edit leaves nothing
-    // behind and the undo history gets one entry per gesture.
+    dragPendingStartTick_ = std::clamp<std::int32_t>(target, 0, std::max(0, static_cast<int>(dragOriginalEndTick_ - 1)));
+    dragPendingTicks_ = std::max(1, static_cast<int>(dragOriginalEndTick_ - dragPendingStartTick_));
+    dragPendingTick_ = dragPendingStartTick_;
     viewport()->update();
     return;
   }
 
-  if (noteDrag_ == DragKind::Pitch) {
-    // Pitch moves in pitch-row steps, which is what the pointer is actually over. The core decides
-    // whether the move is legal (an octave change may be needed) and refuses rather than corrupting.
-    const int rows = rowHeight_ > 0 ? -dy / rowHeight_ : 0;
-    const int target = dragOriginalKey_ + rows;
-    if (target >= 0 && target <= 127) {
-      dragPendingKey_ = target;
-      // Preview: the note itself does not move until release, so a refused edit leaves nothing behind.
+  if (noteDrag_ == DragKind::Length) {
+    viewport()->setCursor(Qt::SizeHorCursor);
+    std::int32_t endTick = tickForX(pos.x());
+    if (snapMode_ != 0) {
+      const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
+      const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
+      const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
+      if (step > 0) endTick = (endTick / step) * step;
+    }
+    const int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
+    if (newTicks > 0) {
+      dragPendingTicks_ = newTicks;
       viewport()->update();
     }
     return;
   }
-
-  // Length: the pointer's tick is the new end, snapped by the same ladder the playhead uses. Snapping
-  // to a grid is the only way a drag can land on a length the format can express.
-  const std::int32_t endTick = tickForX(pos.x());
-  const int newTicks = static_cast<int>(endTick) - static_cast<int>(dragOriginalStartTick_);
-  if (newTicks > 0) {
-    dragPendingTicks_ = newTicks;
-    viewport()->update();
-  }
 }
 
 void PianoRollView::commitNoteDrag() {
-  // ONE commit per gesture, on release. This is the whole reason the drag state exists rather than writing
-  // the model on every move — and it is a named function rather than a block inside the release handler so
-  // that the GESTURE can be checked without synthesising Qt mouse events. `noteDragDragCheck` drives this,
-  // which is the difference between "the primitive is tested" and "the drag is tested".
   if (noteDrag_ == DragKind::None) return;
   const DragKind kind = noteDrag_;
-  if (kind == DragKind::Pitch && dragPendingKey_ != dragOriginalKey_) {
-    emit notePitchChanged(dragTrack_, dragEvent_, dragPendingKey_);
-  } else if (kind == DragKind::Length && dragPendingTicks_ != dragOriginalDuration_) {
-    emit noteLengthChanged(dragTrack_, dragEvent_, dragPendingTicks_);
-  } else if (kind == DragKind::Move && dragPendingTick_ != dragOriginalStartTick_) {
-    // The shell owns the model write, so the edit joins the undo stack like every other one. The
-    // requested tick is passed through as well as the tick the move lands on, because the format can only
-    // express eleven distances: the shell reports the difference rather than implying the note went
-    // wherever the pointer was.
-    emit noteStartMoved(dragTrack_, dragEvent_, dragPendingTick_, dragPendingTick_);
+  const bool duplicate = isDuplicateDrag_;
+
+  if (kind == DragKind::Move) {
+    if (duplicate) {
+      emit noteDuplicateRequested(dragTrack_, dragEvent_, dragPendingKey_, dragPendingTick_,
+                                  dragOriginalDuration_);
+    } else {
+      if (dragPendingKey_ != dragOriginalKey_ || dragPendingTick_ != dragOriginalStartTick_) {
+        emit noteMoved(dragTrack_, dragEvent_, dragPendingKey_, dragPendingTick_);
+      }
+      if (dragPendingTick_ != dragOriginalStartTick_) {
+        emit noteStartMoved(dragTrack_, dragEvent_, dragPendingTick_, dragPendingTick_);
+      }
+    }
+  } else if (kind == DragKind::ResizeStart) {
+    if (dragPendingStartTick_ != dragOriginalStartTick_ || dragPendingTicks_ != dragOriginalDuration_) {
+      emit noteStartResized(dragTrack_, dragEvent_, dragPendingStartTick_, dragPendingTicks_);
+    }
+  } else if (kind == DragKind::Length) {
+    if (dragPendingTicks_ != dragOriginalDuration_) {
+      emit noteLengthChanged(dragTrack_, dragEvent_, dragPendingTicks_);
+    }
+  } else if (kind == DragKind::Pitch) {
+    if (dragPendingKey_ != dragOriginalKey_) {
+      emit notePitchChanged(dragTrack_, dragEvent_, dragPendingKey_);
+    }
   }
+
   noteDrag_ = DragKind::None;
+  isDuplicateDrag_ = false;
+  dragMoved_ = false;
   viewport()->update();
 }
 
@@ -1803,6 +2038,25 @@ int PianoRollView::noteDragCheck() {
 }
 
 void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
+  const QPoint pos = event->position().toPoint();
+
+  if (event->button() == Qt::RightButton) {
+    if (rightClickTrack_ >= 0) {
+      for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
+        if (static_cast<int>(it->track) == rightClickTrack_ && it->eventIndex == rightClickEvent_) {
+          const NoteBox box = noteBoxFor(*it);
+          if (box.visible && box.rect.contains(pos)) {
+            emit noteDeleteRequested(rightClickTrack_, rightClickEvent_);
+          }
+          break;
+        }
+      }
+      rightClickTrack_ = -1;
+    }
+    QAbstractScrollArea::mouseReleaseEvent(event);
+    return;
+  }
+
   if (dragging_) {
     dragging_ = false;
     QAbstractScrollArea::mouseReleaseEvent(event);
@@ -1810,8 +2064,9 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
   }
 
   if (noteDrag_ != DragKind::None) {
-    noteDrag_ = DragKind::None;
     if (!dragMoved_) {
+      noteDrag_ = DragKind::None;
+      isDuplicateDrag_ = false;
       QAbstractScrollArea::mouseReleaseEvent(event);
       return;
     }
@@ -1920,6 +2175,18 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
           s.tick = static_cast<std::uint32_t>(
               std::max<std::int32_t>(static_cast<std::int32_t>(s.tick) + shift, 0));
         }
+        if (dragPendingKey_ >= 0) {
+          for (const auto& row : layout_.rows) {
+            if (row.key == dragPendingKey_) {
+              preview.y = row.y;
+              break;
+            }
+          }
+        }
+      } else if (noteDrag_ == DragKind::ResizeStart && dragPendingTicks_ > 0 && layoutPpt > 0.0) {
+        preview.tick = static_cast<std::uint32_t>(std::max<std::int32_t>(dragPendingStartTick_, 0));
+        preview.w = static_cast<int>(
+            std::lround(static_cast<double>(dragPendingTicks_) * layoutPpt));
       } else if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0 && layoutPpt > 0.0) {
         preview.w = static_cast<int>(
             std::lround(static_cast<double>(dragPendingTicks_) * layoutPpt));
@@ -1938,15 +2205,16 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
       if (!box.visible) break;
 
       const QRect r = box.rect;
-      p.setBrush(Qt::NoBrush);
+      if (isDuplicateDrag_) {
+        QColor dup = theme_.instrumentColour(note.program).lighter(140);
+        dup.setAlpha(150);
+        p.setBrush(dup);
+      } else {
+        p.setBrush(Qt::NoBrush);
+      }
       // A dashed rim in the playhead's colour: it has to read as "not committed yet" against a note that may
       // be any track colour, and the playhead colour is the one the theme already reserves for "attention,
       // transiently".
-      //
-      // AND ON A BENT NOTE THE DASHES FOLLOW THE BEND. This was the third rectangle drawn through a bend,
-      // and the one the user actually reported: a `drawRoundedRect` around the note's BOX put a dashed
-      // straight line along the note's original row, so clicking a sliding note drew a horizontal dash
-      // right across its glide — "if I click on it the outline isn't bent around the bent lines".
       p.setPen(QPen(theme_.playhead, 1.5, Qt::DashLine));
       if (!preview.pitchSlides.empty()) {
         p.drawPath(noteShapePath(r, preview));
@@ -1956,7 +2224,8 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
 
       // The length readout, so a resize is a number rather than a guess — drawn only when the note is tall
       // enough to hold text, because a clipped label is worse than none.
-      if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0 && r.height() >= 11) {
+      if ((noteDrag_ == DragKind::Length || noteDrag_ == DragKind::ResizeStart) &&
+          dragPendingTicks_ > 0 && r.height() >= 11) {
         p.setPen(theme_.textPrimary);
         p.setFont(theme_.uiFont(-1));
         p.drawText(r.adjusted(3, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,

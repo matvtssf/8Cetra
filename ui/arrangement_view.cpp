@@ -1342,10 +1342,10 @@ void ArrangementView::wheelEvent(QWheelEvent* event) {
     QAbstractScrollArea::wheelEvent(event);
     return;
   }
-  // SIZED BY THE DELTA, not one step per event — see `zoomFactorForWheelDelta`. A notched wheel keeps
-  // its 1.15-per-notch feel; a trackpad pinch becomes proportional instead of jackhammer steps.
+  // SIZED BY THE DELTA and ANIMATED: the wheel sets a target on the shared axis and the shell's zoom
+  // pump glides to it, anchored here — see `zoomFactorForWheelDelta` and `TimelineScale::zoomToward`.
   auto* mutableScale = const_cast<TimelineScale*>(scale_);
-  mutableScale->zoomAbout(zoomFactorForWheelDelta(delta), event->position().x());
+  mutableScale->zoomToward(zoomFactorForWheelDelta(delta), event->position().x());
   emit scaleChanged();
   event->accept();
 }

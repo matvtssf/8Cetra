@@ -2127,8 +2127,8 @@ void MainWindow::buildUi() {
     hZoomForCheck(factor);
     userChoseScale_ = true;
   });
-  connect(roll_, &PianoRollView::scaleChanged, this, [this]() { refreshTimelineScale(); });
-  connect(arrangement_, &ArrangementView::scaleChanged, this, [this]() { refreshTimelineScale(); });
+  connect(roll_, &PianoRollView::scaleChanged, this, [this]() { refreshTimelineScale(); startZoomPump(); });
+  connect(arrangement_, &ArrangementView::scaleChanged, this, [this]() { refreshTimelineScale(); startZoomPump(); });
   connect(roll_, &PianoRollView::noteSelected, this, [this](int track, std::size_t eventIndex) {
     selectedEditTrack_ = track;
     selectedEditIndex_ = eventIndex;
@@ -2186,6 +2186,7 @@ void MainWindow::buildUi() {
                   {{"detail", akseq::base::codeName(r.error.code)}}));
               return;
             }
+            checkSlurTrimmed(track, eventIndex, chosen);
             // `status.resize.done` is the catalog's own sentence for this pair — it was written as a
             // `snprintf` literal here and reached nothing (docs/21). It is also the undo label, so leaving it
             // English made `status.undid` half-English in Japanese mode.
@@ -2194,6 +2195,102 @@ void MainWindow::buildUi() {
                                                            {"track", std::to_string(track + 1)}})
                                  .toStdString()
                                  .c_str());
+          });
+  connect(roll_, &PianoRollView::noteStartMoved, this,
+          [this](int track, std::size_t eventIndex, std::int32_t requestedTick,
+                 std::int32_t landedTick) {
+            auto r = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
+                                                eventIndex, landedTick);
+            if (!r.ok()) {
+              statusBar()->showMessage(uiText(
+                  "status.drag.refused",
+                  {{"detail", akseq::base::codeName(r.error.code)}}));
+              return;
+            }
+            if (track < static_cast<int>(seq_.tracks.size()) && r.value.eventIndex < seq_.tracks[track].events.size()) {
+              checkSlurTrimmed(track, r.value.eventIndex, seq_.tracks[track].events[r.value.eventIndex].duration);
+            }
+            applyModelChange(uiText("status.move.done",
+                                    {{"from", std::to_string(r.value.tickBefore)},
+                                     {"to", std::to_string(r.value.tickAfter)},
+                                     {"track", std::to_string(track + 1)}})
+                                 .toStdString()
+                                 .c_str());
+          });
+  connect(roll_, &PianoRollView::noteMoved, this,
+          [this](int track, std::size_t eventIndex, int newKey, std::int32_t newTick) {
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            std::size_t curIdx = eventIndex;
+            if (curIdx < seq_.tracks[track].events.size() && newKey != seq_.tracks[track].events[curIdx].key) {
+              std::vector<akseq::edit::Shift> shifts;
+              akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
+                                                   curIdx, newKey, &shifts);
+            }
+            if (curIdx < seq_.tracks[track].events.size() && newTick != seq_.tracks[track].events[curIdx].tick) {
+              auto rMove = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
+                                                      curIdx, newTick);
+              if (rMove.ok()) curIdx = rMove.value.eventIndex;
+            }
+            if (curIdx < seq_.tracks[track].events.size()) {
+              checkSlurTrimmed(track, curIdx, seq_.tracks[track].events[curIdx].duration);
+            }
+            applyModelChange("Move note");
+          });
+  connect(roll_, &PianoRollView::noteStartResized, this,
+          [this](int track, std::size_t eventIndex, std::int32_t newStartTick, int newDuration) {
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            auto& trk = seq_.tracks[track];
+            if (eventIndex >= trk.events.size()) return;
+
+            auto rMove = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
+                                                    eventIndex, newStartTick);
+            std::size_t actualIdx = rMove.ok() ? rMove.value.eventIndex : eventIndex;
+            akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), actualIdx, newDuration);
+            checkSlurTrimmed(track, actualIdx, newDuration);
+            applyModelChange("Resize note start");
+          });
+  connect(roll_, &PianoRollView::noteDuplicateRequested, this,
+          [this](int track, std::size_t eventIndex, int newKey, std::int32_t newTick, int duration) {
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            std::vector<akseq::edit::Shift> shifts;
+            auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
+                                             eventIndex + 1, newKey, &shifts);
+            if (r.ok()) {
+              std::size_t newIdx = r.value.eventIndex;
+              if (newIdx < seq_.tracks[track].events.size() && newKey != seq_.tracks[track].events[newIdx].key) {
+                akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track), newIdx, newKey, &shifts);
+              }
+              if (duration > 0 && newIdx < seq_.tracks[track].events.size()) {
+                akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), newIdx, duration);
+              }
+              if (newIdx < seq_.tracks[track].events.size() && newTick != seq_.tracks[track].events[newIdx].tick) {
+                akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track), newIdx, newTick);
+              }
+              applyModelChange("Duplicate note");
+            } else {
+              statusBar()->showMessage(uiText("status.insert.refused", {{"detail", akseq::base::codeName(r.error.code)}}));
+            }
+          });
+  connect(roll_, &PianoRollView::noteSplitRequested, this,
+          [this](int track, std::size_t eventIndex, std::int32_t /*splitTick*/) {
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            const auto& trk = seq_.tracks[track];
+            if (eventIndex >= trk.events.size()) return;
+            const int key = trk.events[eventIndex].key;
+            std::vector<akseq::edit::Shift> shifts;
+            auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
+                                             eventIndex + 1, key, &shifts);
+            if (r.ok()) {
+              applyModelChange("Split note");
+            } else {
+              statusBar()->showMessage(uiText("status.insert.refused", {{"detail", akseq::base::codeName(r.error.code)}}));
+            }
+          });
+  connect(roll_, &PianoRollView::noteDeleteRequested, this,
+          [this](int track, std::size_t eventIndex) {
+            selectedEditTrack_ = track;
+            selectedEditIndex_ = eventIndex;
+            deleteSelectedNote();
           });
   connect(roll_, &PianoRollView::playheadSeeked, this, [this](std::int32_t tick) {
     // The view already applied the snap ladder; the Player just has to follow the ruler.
@@ -2223,6 +2320,25 @@ void MainWindow::buildUi() {
     updateInstrumentReadout();
     pushLiveMix();
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
+  });
+
+  // THE ZOOM PUMP. Wheel clicks set a target on the shared axis; this timer glides the axis to it and
+  // stops the moment it settles. 60 fps pacing (a zoom frame is a few ms — see the piano roll's paint
+  // report), Precise like the play timer: a coarse tick would show in the glide's ease-out.
+  zoomPumpTimer_ = new QTimer(this);
+  zoomPumpTimer_->setInterval(16);
+  zoomPumpTimer_->setTimerType(Qt::PreciseTimer);
+  connect(zoomPumpTimer_, &QTimer::timeout, this, [this]() {
+    if (timeline_ == nullptr || !timeline_->hasZoomTarget()) {
+      zoomPumpTimer_->stop();
+      return;
+    }
+    // Approach FIRST, then push: refreshTimelineScale repaints every pane from the scale, so each
+    // pump tick is one frame of the glide. dt from the pump's own clock, so a late tick advances the
+    // animation by the right amount instead of by one nominal frame.
+    timeline_->approachZoom(static_cast<double>(zoomPumpClock_.restart()) / 1000.0);
+    refreshTimelineScale();
+    if (!timeline_->hasZoomTarget()) zoomPumpTimer_->stop();
   });
 
   // The play timer now POLLS THE PLAYER'S OWN FRAME CURSOR. The Win32 shell did exactly this, and for
@@ -4869,6 +4985,51 @@ void MainWindow::onModulation() {
   applyModelChange((modLabel + " (" + modState + ")").c_str());
 }
 
+void MainWindow::checkSlurTrimmed(int track, std::size_t eventIndex, int newDuration) {
+  if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+  auto& trk = seq_.tracks[track];
+  if (eventIndex >= trk.events.size()) return;
+
+  bool slurOn = false;
+  for (std::size_t i = 0; i <= eventIndex && i < trk.events.size(); ++i) {
+    if (trk.events[i].opcode == 0xCC) slurOn = true;
+    else if (trk.events[i].opcode == 0xCD) slurOn = false;
+  }
+  if (!slurOn) return;
+
+  std::int32_t nextNoteTick = -1;
+  std::size_t nextNoteIdx = 0;
+  for (std::size_t i = eventIndex + 1; i < trk.events.size(); ++i) {
+    if (trk.events[i].category == akseq::codec::akao::Category::Note && trk.events[i].key >= 0) {
+      nextNoteTick = trk.events[i].tick;
+      nextNoteIdx = i;
+      break;
+    }
+  }
+  if (nextNoteTick < 0) return;
+
+  const std::int32_t firstNoteEnd = trk.events[eventIndex].tick + newDuration;
+  if (firstNoteEnd < nextNoteTick) {
+    bool removed = false;
+    for (int i = static_cast<int>(eventIndex) - 1; i >= 0; --i) {
+      if (trk.events[i].category == akseq::codec::akao::Category::Note) break;
+      if (trk.events[i].opcode == 0xCC) {
+        trk.events.erase(trk.events.begin() + i);
+        removed = true;
+        break;
+      }
+    }
+    if (!removed) {
+      akseq::codec::akao::Event offEv;
+      offEv.opcode = 0xCD;
+      offEv.mnemonic = "SlurOff";
+      offEv.category = akseq::codec::akao::Category::Control;
+      offEv.tick = firstNoteEnd;
+      trk.events.insert(trk.events.begin() + nextNoteIdx, offEv);
+    }
+  }
+}
+
 void MainWindow::deleteSelectedNote() {
   if (selectedEditTrack_ < 0) {
     statusBar()->showMessage(uiText("status.delete.nonote"));
@@ -5533,6 +5694,43 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   // What must NOT regress is the reason the old checks existed: a tab change must never leave the user with
   // no navigation at all, and the no-song body must say so rather than show a blank or an editor with nothing
   // in it.
+  // ---- ANIMATED ZOOM: the glide reaches its target exactly and holds its anchor. ----
+  //
+  // The wheel no longer moves the scale directly: it sets a target (`zoomToward`) and the shell's pump
+  // glides the axis there (`approachZoom` per tick). Three facts must hold, because the whole feel of
+  // the zoom rests on them: the glide ENDS AT THE TARGET exactly (a zoom that lands 0.4% off drifts
+  // the settings file every gesture), the tick under the pointer does not move during the glide (the
+  // anchor is the whole point), and the glide terminates (the pump must stop). Absent the animation,
+  // `approachZoom` answers false immediately and the "glide" line fails on frames=0.
+  {
+    TimelineScale zoomScale;
+    zoomScale.setOriginX(236);
+    zoomScale.setPixelsPerTick(0.1);
+    zoomScale.fit(969, 10048);
+    const double before = zoomScale.pixelsPerTick();
+    const double anchorX = 400.0;
+    const std::int32_t anchorTick = zoomScale.tickForX(static_cast<int>(anchorX));
+    zoomScale.zoomToward(1.15, anchorX);
+    int frames = 0;
+    int previousDir = 0;
+    bool monotone = true;
+    while (zoomScale.approachZoom(1.0 / 60.0) && frames < 600) {
+      // The scale must move TOWARD the target only — a glide that overshoots and comes back is not an
+      // ease-out, it is a wobble.
+      const int dir = zoomScale.pixelsPerTick() > before ? 1 : -1;
+      if (previousDir != 0 && dir != previousDir) monotone = false;
+      previousDir = dir;
+      ++frames;
+    }
+    const bool settled = !zoomScale.hasZoomTarget() &&
+                         std::abs(zoomScale.pixelsPerTick() - before * 1.15) < 1e-9;
+    const int anchorDrift =
+        std::abs(zoomScale.xForTick(anchorTick) - static_cast<int>(anchorX));
+    say("zoom anim: frames=%d settle=%s monotone=%s anchorDrift=%dpx %s", frames,
+        settled ? "exact" : "OFF", monotone ? "yes" : "NO", anchorDrift,
+        (settled && monotone && anchorDrift <= 1 && frames > 0) ? "PASS: the wheel zoom glides to its target and holds its anchor"
+                                                                : "FAIL: the zoom animation is missing or drifts");
+  }
   // ---- THE NO-SONG RULE: no tab exists, the rail does, and the body is the empty state. ----
   {
     updateLoadedState();
@@ -10640,6 +10838,19 @@ void MainWindow::refreshFromModel() {
 
 // ---------------------------------------------------------------------------------------------
 // The axis: one owner, three readers
+// THE ZOOM GLIDE'S ENGINE. A wheel event only SETS a target (TimelineScale::zoomToward); this starts
+// the timer that gets the axis there. Idempotent: every click of a fast wheel lands here while the
+// pump is already running, and the pump's tick picks up the moved target on its own.
+void MainWindow::startZoomPump() {
+  if (timeline_ == nullptr || !timeline_->hasZoomTarget()) return;
+  if (zoomPumpTimer_ == nullptr) return;
+  if (!zoomPumpClock_.isValid()) zoomPumpClock_.start();
+  if (!zoomPumpTimer_->isActive()) {
+    zoomPumpClock_.restart();
+    zoomPumpTimer_->start();
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 //
 // THE ORIGIN IS ONE NUMBER, NOT THREE. `kTimelineOrigin` is the left gutter the arrangement's label column,
