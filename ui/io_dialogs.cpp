@@ -354,10 +354,12 @@ class ComboFilterController : public QObject {
   }
 
  private:
-  // THE POPUP RESIZES WITH ITS LIST. The unfiltered height is the cap: the first Show finds the view
-  // already sized by the combo's own maximum-visible-rows rule, and a filtered popup never grows past
-  // that - it only shrinks. A top-level resize keeps its top-left corner, which is where the combo
-  // pinned it.
+  // THE POPUP RESIZES WITH ITS LIST, BUT ONLY IN HEIGHT. The width is pinned: it keeps whatever the
+  // combo opened the popup at, at least the dropdown's own width, so opening does not flicker to a
+  // smaller size and typing does not breathe the popup wider and narrower row by row. The height's
+  // cap is the unfiltered size: the first Show finds the view already sized by the combo's own
+  // maximum-visible-rows rule, and a filtered popup never grows past that - it only shrinks. A
+  // top-level resize keeps its top-left corner, which is where the combo pinned it.
   void resizePopup() {
     QAbstractItemView* view = combo_->view();
     int rowHeight = view->sizeHintForRow(0);
@@ -367,9 +369,11 @@ class ComboFilterController : public QObject {
       rowHeight = view->fontMetrics().height() + 8;
     }
     if (unfilteredHeight_ <= 0) unfilteredHeight_ = view->height();
-    const int height =
+    const int viewHeight =
         qMin(proxy_->rowCount() * rowHeight + 2 * view->frameWidth(), unfilteredHeight_);
-    view->setFixedHeight(height);
+    const int width = qMax(container_->width(), combo_->width());
+    container_->setFixedWidth(width);
+    view->setFixedHeight(viewHeight);
     container_->adjustSize();
   }
 
