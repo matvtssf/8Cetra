@@ -96,13 +96,14 @@ def draw_forms(forms, path):
         d.text((cx + 8, cy + 2), "shape %d  (%s)" % (index, source), font=F_LABEL, fill=INK)
         d.text((cx + 8, cy + 18), "amplitude 0..%d, loop from step %d, %d-step loop, mean %.1f"
                % (hi, loop_start, max(1, length - 3 - loop_start), mean), font=F_TINY, fill=DIM)
-    d.text((20, height - 46), "Each form is an AMPLITUDE profile: the last three entries are control, and "
+    d.text((20, height - 64), "Each form is an AMPLITUDE profile: the last three entries are control, and "
                               "the loop runs from the marked step. The SIGN comes from how a driver applies "
                               "the form, which is why", font=F_SUB, fill=DIM)
-    d.text((20, height - 28), "FF4's unipolar vibrato is converted to shape 2 for FF7 rather than to shape 0 "
+    d.text((20, height - 46), "FF4's unipolar vibrato is converted to shape 2 for FF7 rather than to shape 0 "
                               "(docs/24 section 13, docs/32), on a LOOP-AWARE rate code (docs/82: shape 2's "
-                              "2-entry loop is part of the rate law). FF7 songs' own observed shapes are 6, 1, "
-                              "3, 5, 0, 0x0A and 0x0C for vibrato, and 6, 0, 5, 0x0A for tremolo.", font=F_SUB, fill=DIM)
+                              "2-entry loop is part of the rate law).", font=F_SUB, fill=DIM)
+    d.text((20, height - 28), "FF7 songs' own observed shapes are 6, 1, 3, 5, 0, 0x0A and 0x0C for vibrato, "
+                              "and 6, 0, 5, 0x0A for tremolo (docs/10 section 10.4).", font=F_SUB, fill=DIM)
     img.save(path)
     return path, len(forms)
 
