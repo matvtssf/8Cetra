@@ -178,14 +178,15 @@ expires, then starts from entry 0.)
 
 ### 1.8 What this changes in our model (implementation ledger)
 
-| item | was | now (measured) | where |
-|---|---|---|---|
-| rate law | `kAkaoVibratoRate1Hz = 6.25 / code` | `243.858 / (loopLen × code)` — the player's shape-aware form is right, the constant is 0.04 % off; the loop lengths were the real error | `player.h:165`, `player.cpp:1364` |
-| form tables | 13 hand-transcribed arrays, wrong regions for 01/07/09/0B | driver pointer-table dump (§1.2) | `lfo_forms.h` |
-| depth | `centsRange` 65.1/840 by bit 7 | integer law §1.3 incl. doubling | `player.cpp:1575-1590` |
-| delay | per-note from key-on (measured earlier) | confirmed from the driver | `player.cpp:1530` |
-| phase | per-note restart | resets to entry 0 | `player.cpp:1530-1553` |
-| tempo | `tempo/214.998204` (wiki) | `tempo/257.99` ticks/s against the real driver — affects LFO delay conversion only if we target driver-accurate ms; our internal tempo map is self-consistent | `akao_seq` tempo users |
+| item | was | now (measured) | where | state |
+|---|---|---|---|---|
+| rate law | `kAkaoVibratoRate1Hz = 6.25 / code` | `243.858 / (loopLen × code)` — the loop length is part of the law | the player's shape-aware form already had it; the **converters** were the bug | **SHIPPED**: every converter (FF4/FF5/FF6/NES) now emits loop-aware codes — the FF4 14× buzz is fixed (commit 59eabf4) |
+| form tables | 13 transcribed arrays | driver pointer-table dump (§1.2): **shipped tables were essentially right**; only form 00's ramp misses its leading +8191 | `lfo_forms.h` | form 00 delta noted; [U] whether worth regenerating (loop pair identical) |
+| depth | `centsRange` 65.1/840 by bit 7 | integer law §1.3 incl. doubling | `player.cpp` applyModulation | **SHIPPED** (51f4218) |
+| delay | per-note from key-on | confirmed from the driver | `player.cpp` | already right |
+| phase | per-note restart | resets to entry 0 | `player.cpp` | already right |
+| tremolo | `vol × (1 ± depth/128)` | measured identical (§1.6) | `player.cpp` | already right |
+| tempo | `tempo/214.998204` (wiki) | `tempo/257.99` ticks/s against the real driver | internal tempo map self-consistent | recorded; only matters for driver-exact ms |
 
 ### 1.9 Conversion laws into FF7 (the exporter's table)
 
@@ -227,10 +228,22 @@ solo-voice fixture or the driver's decompressed image.
 
 ## 3. FF4 / FF5 / FF6 (SNES) — current state of evidence
 
+**The rig.** The SNES twin of the PS1 measurement exists as a recipe:
+`tools/lfo_oracle/measure_spc_lfo.py` polls the S-DSP registers over the Mesen MCP while an `.spc`
+snapshot plays (docs/48's protocol; Mesen loads `.spc` directly). **It is unvalidated on this
+machine** — the trusted Mesen MCP build (`C:\InfinityTester\...`) is absent, and AGENTS.md forbids
+fresh downloads; the prior SNES measurements below came from that rig on the machine that had it.
+
 FF4 (docs/24, docs/32 §2.1 — Mesen-measured): vibrato `D8 d r x` unipolar-up staircase,
 f = 214±1/r Hz, depth ≤0.52×x cents p-p above the note, delay = operand+1 ticks, cadence every 2
 driver ticks at 214.6 Hz; tremolo `D7`/pan `D9` share the block structure (rate law measured only
-for the vibrato) `[U]` — **Mesen fixtures for these two are the top SNES gap.**
+for the vibrato) `[U]` — Mesen fixtures for these two are the top SNES gap.
+
+**The FF4 "inconsistent vibrato" report, root-caused and fixed.** The converter emitted FF7 shape 2
+(a 2-entry loop) but computed the rate code with shape 6's 39-entry-loop law, so the standard
+r = 50 vibrato rendered at ~60.9 Hz — a 14× buzz — on the real driver and in our player alike. With
+the measured rate law (cycle = loop × rate / 243.858) the loop-aware code is 28 (4.35 Hz, +1.3 %),
+and the "unavoidable 24 % rate loss" of docs/32 §4 disappears for the shape-2 path (commit 59eabf4).
 
 FF5 (docs/58 — Mesen-measured): vibrato `D7 delay rate depth`, delay = raw ticks (no +1), rate =
 111.1/(op+1) Hz, depth = (op&0x3F)×(bit7?3.164:1.537) cents p-p, bipolar two-level square; tremolo
@@ -265,19 +278,22 @@ the ±3.3 vs ±6.8 c dispute was a one-sided-vs-p-p confusion, both right.
 
 ## 6. Arrangement defaults (the "if I open an FF5 song with FF7 samples" table)
 
-When a song's source driver is X and it is arranged with driver Y's sounds, the LFO defaults to
-**Y's native idiom**, not a byte translation:
+**SHIPPED (commit 8a1d952):** in ARRANGE/mapped mode every converter (FF4, FF5, FF6, NES) emits
+FF7's corpus-dominant vibrato **in full** — `0xB4 delay 96 rate 1 shape 6` + `0xB5 depth 10`
+(x976/1077 and x977/1075 of FF7's own events, docs/10 §10.4) — so an FF5 song arranged with FF7's
+samples hears FF7's vibrato style, not its own settings in an FF7 dialect. REPLACE mode stays
+faithful: the source's measured waveform, delay, rate and depth through the measured laws.
 
 | arranged with | vibrato default | tremolo default | pan LFO default |
 |---|---|---|---|
-| FF7/FF8/FF9 (PS1) | shape 06, rate 1, depth 10, delay 96 (the corpus's dominant setting) | shape 06, rate 1–2, depth 60 | shape 06, rate 12, depth 64 |
-| FF4 | `D8`-family staircase, r = 50 (4.29 Hz), x = 20 | `D7` | `D9` |
-| FF5 | `D7` two-level square, rate 20, depth 195 (10.0 c p-p) | `D9` | `DB` |
-| FF6 | `C9` triangle, rate 47, depth 18 (corpus mode) | `CB` | — (slide) |
-| NES | ±1 period square, 6-frame half-period | FF1 zigzag | — |
+| FF7/FF8/FF9 (PS1) | **96/1/6, depth 10 — shipped as the arrange quad** | shape 06, rate 1–2, depth 60 | shape 06, rate 12, depth 64 |
+| FF4 | replace: `D8` staircase (now shape 2 + loop-aware code 28 at r=50) | `D7` | `D9` |
+| FF5 | replace: `D7` measured square → shape 1, rate 20 → code 23 | `D9` | `DB` |
+| FF6 | replace: `C9` triangle → shape 0 family, rate law with kFf6LfoStepHz | `CB` | — (slide) |
+| NES | replace: ±1 period square → shape 1, codes 16/24 (±1.5%) | FF1 zigzag | — |
 
-Rationale: docs/10/63/71 censuses (PS1: delay 96 rate 1 shape 6 depth 10 dominates); docs/44 (FF5
-rate 20 on 128 of 134 sites, depth 195); docs/50 (FF6 depth 18 dominant); docs/43 (NES env 7 = ⅔ of
+Source-side common settings, for reference and future per-target defaults: FF4 r = 50, x = 20;
+FF5 rate 20 (128 of 134 events), depth 195; FF6 rate 47, depth 18 (254 of 300); NES env 7 (⅔ of
 uses). These are *defaults*, overridable per song; the source's own values win whenever the target
 can express them within its measured law.
 
