@@ -669,15 +669,26 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
                                        std::to_string(toEncode->length)}};
   }
 
-  std::copy(encoded.value.begin(), encoded.value.end(), song.exe.begin() +
-                                                           static_cast<std::ptrdiff_t>(sequenceInExe));
-
-  // The program changed, so it must be recompressed and the CRC recomputed. Tags, reserved bytes
-  // and the version are carried through untouched.
-  psf::WriteOptions options;
-  options.preserveOriginalProgram = false;
-
-  psf::Psf toWrite = song;
+  // WHICH PROGRAM IS THE WRITE TARGET, AND THE OVERFLOW THIS USED TO CAUSE (measured 2026-10-18).
+  //
+  // The copy that used to sit here wrote the encoded sequence into the SOURCE program unconditionally. That
+  // is right when the source program is what gets written, but for an IMPORTED song the source is the FF7
+  // HOST container (`FF7PSF/101 The Prelude.minipsf`): its overlay is a 0x8000-byte PS-X EXE text, so there
+  // are exactly 0x8000 bytes at `sequenceInExe = 0x800` - and a converted FF8/FF9 sequence is routinely
+  // 40-66 KB. Measured with MSVC AddressSanitizer on the committed build: `heap-buffer-overflow ... WRITE of
+  // size 65353` at this line for FF8 `407 The Legendary Beast`, 55915 for FF8 `214 Premonition`, 44298 for
+  // FF8 `409 The Extreme` and 40575 for FF9 `205 Hunter's Chance`. In the Release build that 8-30 KB heap
+  // overwrite is what crashed the shell process while exporting those documents (nondeterministically:
+  // 0xC0000374 / 0xC0000005 / 0xC0000409); a sequence between 0x8000 and 0x10000 bytes overran the same
+  // buffer silently (e.g. 131/402/317, which is why they did not crash - their output files were correct
+  // anyway, because the container is rebuilt from the flattened image).
+  //
+  // THE FILE IS NOT BUILT FROM THIS PROGRAM when a flattened image is available: the container is rebuilt
+  // below from `flat.value.image` with the encoded sequence written at `sequenceInImage`, and the
+  // self-contained result throws the patched source program away. So the copy is only performed when it
+  // actually fits; when it does not and there is an image to rebuild from, it is skipped (the sequence is
+  // still written to the image below); when it does not fit AND nothing else can carry the sequence, this is
+  // a structured error rather than a heap overwrite.
   // A REWRITE FORCES THE SELF-CONTAINED CONTAINER. The only rewrite this build has is the replaced
   // sample bank, and a bank lives inside the merged program: an overlay that still names its `.psflib`
   // would have the library's own bank put back over it, which is the defect this exists to fix. So the
@@ -692,15 +703,36 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   // written. The cost is size — ~500 KB instead of 1 KB — which is the right trade for a file the user carries.
   const bool wantSelfContained = static_cast<bool>(rewriteImage) || outPath.extension() == ".psf" ||
                                  outPath.extension() == ".minipsf";
-  if (wantSelfContained && chain.value.size() < 2) {
-    if (rewriteImage) {
-      return Result<ExportReport>{
-          ExportReport{},
-          Error{Code::Io,
-                "exportSong: replacing the sample bank needs a host whose bank lives in a `_lib` "
-                "library; this source is already self-contained"}};
-    }
+  if (wantSelfContained && chain.value.size() < 2 && rewriteImage) {
+    return Result<ExportReport>{
+        ExportReport{},
+        Error{Code::Io,
+              "exportSong: replacing the sample bank needs a host whose bank lives in a `_lib` "
+              "library; this source is already self-contained"}};
   }
+  const bool rebuildsFromImage = wantSelfContained && chain.value.size() > 1;
+  const bool fitsSourceProgram =
+      sequenceInExe <= song.exe.size() && encoded.value.size() <= song.exe.size() - sequenceInExe;
+  if (fitsSourceProgram) {
+    std::copy(encoded.value.begin(), encoded.value.end(),
+              song.exe.begin() + static_cast<std::ptrdiff_t>(sequenceInExe));
+  } else if (!rebuildsFromImage) {
+    return Result<ExportReport>{
+        ExportReport{},
+        Error{Code::CorruptHeader,
+              "exportSong: the encoded sequence is " + std::to_string(encoded.value.size()) +
+                  " byte(s) and only " +
+                  std::to_string(song.exe.size() > sequenceInExe ? song.exe.size() - sequenceInExe : 0) +
+                  " fit the source program's overlay at 0x" + std::to_string(sequenceInExe) +
+                  "; there is no flattened image to rebuild the container from"}};
+  }
+
+  // The program changed, so it must be recompressed and the CRC recomputed. Tags, reserved bytes
+  // and the version are carried through untouched.
+  psf::WriteOptions options;
+  options.preserveOriginalProgram = false;
+
+  psf::Psf toWrite = song;
   if (wantSelfContained && chain.value.size() > 1) {
     auto flat = psf::flatten(chain.value);
     // WHERE THE SEQUENCE SITS IN THE FLATTENED IMAGE. It is NOT `sequenceInExe - 0x800`: that offset is
@@ -738,6 +770,15 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
       } else if (rewriteImage) {
         return Result<ExportReport>{ExportReport{}, made.error};
       }
+    } else if (!fitsSourceProgram) {
+      // Neither carrier can hold the sequence: the flattened image is too small AND the source program's
+      // overlay was already skipped above because the sequence does not fit it either. Fail loudly rather
+      // than writing a container whose sequence is the host's old one.
+      return Result<ExportReport>{
+          ExportReport{},
+          Error{Code::CorruptHeader,
+                "exportSong: neither the flattened image nor the source program can hold the " +
+                    std::to_string(encoded.value.size()) + "-byte encoded sequence"}};
     }
   }
 

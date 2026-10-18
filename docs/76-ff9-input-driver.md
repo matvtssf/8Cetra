@@ -465,13 +465,23 @@ Measured through the PSF-SPU-Player oracle, 4 s each, converted and arranged exp
 Every one of those documents' **arranged** twin was exported and traced the same way and reports the same
 `detected=1`/`driverType=1`/`renderFailed=0` (the arranged file is the same sequence with the baked program
 numbers rewritten and the host bank untouched, so its key-on/ENVX figures equal the converted ones). One
-build-level caveat, stated because it is visible rather than because it belongs to this fix: on the shared
-working build some of the largest documents (`205` here, `214`/`407`/`409 The Extreme` under FF8) can crash
-the **shell process** while exporting, at shutdown rather than in the sequence: repeated runs produce a
-complete, valid, playing file (the traces above are those files), and a probe that runs the same core steps
-(`layoutImageLessSequence` → `encode` → bank splice → `makeSelfContained` → `serialize`) completes cleanly for
-the same documents. The shipped pre-round binary also crashes on FF8 214/407, so the crash is a separate
-shell-layer defect (reported to the Lead), not the encoder normalisation.
+crash that the matrix exposed in the largest documents (`205` here, `214`/`407`/`409 The Extreme` under FF8)
+is **fixed and measured**. AddressSanitizer placed it in `core/src/edit/song_edit.cpp` (`exportSong`):
+the encoded sequence was copied into the SOURCE program unconditionally, but an imported song's source is
+the FF7 host container whose overlay is a 0x8000-byte PS-X EXE text - a converted FF8/FF9 sequence is
+40-66 KB, so the copy overran the heap (`WRITE of size 65353` for 407, 55915 for 214, 44298 for 409 The
+Extreme, 40575 for 205; the Release fail-fast codes 0xC0000374/0xC0000409 were this). Sequence sizes
+between 0x8000 and 0x10000 overran the same buffer silently (131/402/317), which is why those files were
+still correct - the container is rebuilt from the flattened image and the patched source program is thrown
+away. The fix copies only when the sequence fits the source program, skips the redundant copy when the
+container will be rebuilt from the flattened image (the file is byte-identical), and otherwise returns a
+structured error instead of overwriting the heap. Measured after: **5 consecutive converted + 5 arranged
+exports of each of 205/214/407/409 exit 0** with byte-identical file sizes to the known-good files
+(205 548742/721215, 214 577657/720935, 407 577608/721026, 409 579523/720588 bytes) and each traced
+`akaoDetected=1`/`driverType=1` with music (205 175 key-ons/13 voices, 214 190/7, 407 97/5, 409 59/3).
+The ASan run of the pre-fix code fails deterministically in the new regression section
+`tests/ff7_export.cpp` [4] (`exportSong` through a synthetic Prelude-shaped host); after the fix the same
+test is 195 checks, 0 failures, 0 ASan errors.
 
 The controls' key-on counts are unchanged by the fix because nothing about their playback was changed: the
 normalisation is a no-op when track 1 already carries the trio (asserted per control in the test below).

@@ -43,6 +43,7 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/song_edit.h"
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
@@ -50,6 +51,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <span>
 #include <string>
@@ -64,7 +66,10 @@
 #endif
 
 namespace fs = std::filesystem;
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
 using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
 using akseq::psf::Psf;
 using akseq::psf::WriteOptions;
 
@@ -244,6 +249,199 @@ void checkExported(const Sequence& laidOut, const std::string& label) {
 }
 
 // ============================================================================
+// exportSong: the shell's own export preparation, in process
+// ============================================================================
+//
+// THE DEFECT THIS PINS (measured 2026-10-18 with MSVC AddressSanitizer). `akseq::edit::exportSong` used to
+// copy the ENCODED sequence into the source program unconditionally (`core/src/edit/song_edit.cpp:672`).
+// That is correct when the source program is the song being edited, but an imported export uses the FF7
+// HOST as the source (`FF7PSF/101 The Prelude.minipsf`), whose overlay is a 0x8000-byte PS-X EXE text: the
+// sequence starts at +0x800, so exactly 0x8000 bytes are available - and converted FF8/FF9 sequences are
+// routinely 40-66 KB. ASAN measured `heap-buffer-overflow ... WRITE of size 65353` for FF8 `407 The
+// Legendary Beast`, 55915 for FF8 `214 Premonition`, 44298 for FF8 `409 The Extreme` and 40575 for FF9 `205
+// Hunter's Chance`; in the Release shell those 8-30 KB heap overwrites crashed the process
+// nondeterministically (0xC0000374 / 0xC0000005 / 0xC0000409), while sequences between 0x8000 and 0x10000
+// bytes overran the same buffer silently.
+//
+// THE FIX: the copy only runs when the encoded sequence fits the source program. When it does not and the
+// container is rebuilt from the flattened image (which has room), the copy is skipped; if neither carrier
+// can hold the sequence, `exportSong` returns a structured error instead of corrupting memory.
+//
+// The check below runs the exact call with a synthetic host of the same shape and a model whose encoded
+// sequence is larger than 0x8000. It is fixture-free: with the overflow present it overwrites this test
+// process's heap (and is a fail-fast under a checked build), so a reappearance cannot pass quietly.
+bool writePsfFile(const fs::path& path, std::vector<std::uint8_t> exe,
+                  const std::vector<std::pair<std::string, std::string>>& tags) {
+  Psf psf;
+  psf.exe = std::move(exe);
+  psf.tags.declaresUtf8 = true;
+  for (const auto& [name, value] : tags) psf.tags.set(name, value);
+  akseq::psf::rebuildTagSection(psf);
+  WriteOptions options;
+  options.preserveOriginalProgram = false;
+  auto bytes = akseq::psf::serialize(psf, options);
+  if (!bytes.ok()) return false;
+  std::ofstream out(path, std::ios::binary);
+  if (!out) return false;
+  out.write(reinterpret_cast<const char*>(bytes.value.data()),
+            static_cast<std::streamsize>(bytes.value.size()));
+  return out.good();
+}
+
+std::vector<std::uint8_t> makeSyntheticExe(std::uint32_t textVma, std::size_t textBytes) {
+  std::vector<std::uint8_t> exe(kPsxExeHeaderSize + textBytes, 0);
+  std::memcpy(exe.data(), "PS-X EXE", 8);
+  putLe32(exe, 0x10, textVma);                                // initial PC
+  putLe32(exe, 0x18, textVma);                                // text VMA
+  putLe32(exe, 0x1C, static_cast<std::uint32_t>(textBytes));  // text size
+  putLe32(exe, 0x30, 0x801FFFF0);                             // initial SP
+  return exe;
+}
+
+// The shell's FF7 host, synthesised with the Prelude's own shape: a library program at 0x80010000 and a
+// song overlay at 0x801D0000 with the Prelude's 0x8000-byte text. `image` is the flattened program the
+// shell passes to `exportSong`; the `_lib` chain is what makes the export rebuild the container from the
+// image (the imported-song path).
+struct SyntheticHost {
+  bool ok = false;
+  fs::path songPath;
+  std::vector<std::uint8_t> image;
+};
+
+SyntheticHost makeSyntheticHost() {
+  SyntheticHost host;
+  const fs::path dir("ff7-export-scratch");
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  host.songPath = dir / "host.minipsf";
+  const bool libOk =
+      writePsfFile(dir / "host.psflib", makeSyntheticExe(kHostLoadVma, kHostTextBytes), {});
+  const bool songOk =
+      writePsfFile(host.songPath, makeSyntheticExe(kSequenceVma, 0x8000), {{"_lib", "host.psflib"}});
+  if (!libOk || !songOk) return host;
+  auto chain = akseq::psf::loadChain(host.songPath);
+  if (!chain.ok()) return host;
+  auto flat = akseq::psf::flatten(chain.value);
+  if (!flat.ok()) return host;
+  host.image = std::move(flat.value.image);
+  host.ok = true;
+  return host;
+}
+
+// The shell anchors an image-less model to the host's sequence slot before calling `exportSong`.
+Sequence anchoredToHost(Sequence model) {
+  model.vma = kSequenceVma;
+  model.offset = kSequenceVma - kHostLoadVma;
+  return model;
+}
+
+// Read an `exportSong` file back: parse the container (CRC included), decode the sequence from the file's
+// own program, assert the players' detector rule, and compare the bytes with `expected` when given.
+void checkExportedByExportSong(const fs::path& path, const std::string& label,
+                               std::span<const std::uint8_t> expected = {}) {
+  auto parsed = akseq::psf::parseFile(path);
+  if (!parsed.ok()) {
+    check(false, label + ": the exported file parses (" +
+                       std::string(akseq::base::codeName(parsed.error.code)) + ": " + parsed.error.detail + ")");
+    return;
+  }
+  check(true, label + ": the exported file parses, CRC and all");
+  auto exe = akseq::psf::parseExe(parsed.value.exe);
+  if (!exe.ok()) {
+    check(false, label + ": the exported program has a readable PS-X EXE header");
+    return;
+  }
+  const std::span<const std::uint8_t> image = exe.value.text;
+  auto decoded = akseq::codec::akao::decode(image, exe.value.textVma);
+  if (!decoded.ok()) {
+    check(false, label + ": the exported program's sequence decodes (" +
+                       std::string(akseq::base::codeName(decoded.error.code)) + ": " + decoded.error.detail + ")");
+    return;
+  }
+  check(decoded.value.vma == kSequenceVma, label + ": the sequence is at the host's own sequence slot");
+  if (decoded.value.offset > image.size() || decoded.value.length > image.size() - decoded.value.offset) {
+    check(false, label + ": the decoded sequence lies inside the exported image");
+    return;
+  }
+  const auto sequenceBytes = image.subspan(decoded.value.offset, decoded.value.length);
+  check(detectorFindsEarlyHeader(sequenceBytes),
+        label + ": track 1's first 128 bytes pass the players' early-format detector");
+  if (!expected.empty()) {
+    check(sequenceBytes.size() == expected.size() &&
+              std::equal(expected.begin(), expected.end(), sequenceBytes.begin()),
+          label + ": the exported sequence is exactly the encoder's output (" +
+              std::to_string(expected.size()) + " bytes)");
+  }
+}
+
+void testExportSongOverflowRegression() {
+  std::printf("\n[export core] a sequence larger than the host overlay must not be written into it\n");
+  const SyntheticHost host = makeSyntheticHost();
+  check(host.ok, "the synthetic FF7 host pair is written and flattens");
+  if (!host.ok) return;
+
+  // A deliberately image-less model whose encoded sequence is larger than the host's 0x8000-byte overlay -
+  // the size class of FF8 407's 65,353-byte sequence, the document that crashed the shell reliably.
+  Sequence model;
+  model.id = 1;
+  model.trackBits = 1;
+  model.ppqn = 48;
+  Track track;
+  for (int i = 0; i < 12000; ++i) {
+    Event event;
+    event.opcode = 0xEA;  // ReverbDepth: a three-byte control event
+    event.category = Category::Control;
+    event.mnemonic = "ReverbDepth";
+    event.operandBytes = 2;
+    event.raw[0] = 0x00;
+    event.raw[1] = 0x28;
+    track.events.push_back(event);
+  }
+  model.tracks.push_back(std::move(track));
+
+  Sequence expectedModel = model;
+  akseq::codec::akao::layoutImageLessSequence(expectedModel);
+  auto expectedBytes = akseq::codec::akao::encode(expectedModel);
+  if (!expectedBytes.ok()) {
+    check(false, "the overflow fixture encodes");
+    return;
+  }
+  check(expectedBytes.value.size() > 0x8000,
+        "the fixture's encoded sequence (" + std::to_string(expectedBytes.value.size()) +
+            " bytes) is larger than the host overlay (0x8000)");
+
+  const fs::path out = fs::path("ff7-export-scratch") / "overflow-regression.psf";
+  std::error_code ec;
+  fs::remove(out, ec);
+  // THE SHELL'S CALL, IN PROCESS. Before the fix this wrote the whole sequence past the source program's
+  // heap vector (an 8-30 KB overflow); now the copy is skipped and the file is built from the image.
+  auto report = akseq::edit::exportSong(host.songPath, anchoredToHost(model), host.image, out, {}, {}, {});
+  check(report.ok(), report.ok()
+                         ? "exportSong accepts a sequence larger than the source overlay"
+                         : "exportSong accepts a sequence larger than the source overlay (" +
+                               report.error.detail + ")");
+  if (!report.ok()) return;
+  check(report.value.sequenceBytes == expectedBytes.value.size(),
+        "the report's sequence size is the encoder's (" + std::to_string(report.value.sequenceBytes) + ")");
+  checkExportedByExportSong(out, "overflow regression", expectedBytes.value);
+}
+
+void runThroughExportSong(const SyntheticHost& host, Sequence model, const std::string& safeName,
+                          const std::string& label) {
+  const fs::path out = fs::path("ff7-export-scratch") / (safeName + ".psf");
+  std::error_code ec;
+  fs::remove(out, ec);
+  auto report = akseq::edit::exportSong(host.songPath, anchoredToHost(std::move(model)), host.image, out,
+                                        {}, {}, {});
+  check(report.ok(), label + ": exportSong (the shell's path) accepts the converted sequence");
+  if (!report.ok()) return;
+  check(report.value.sequenceBytes > 0x8000,
+        label + ": the sequence is in the host-overlay-overflow size class (" +
+            std::to_string(report.value.sequenceBytes) + " bytes)");
+  checkExportedByExportSong(out, label);
+}
+
+// ============================================================================
 // Imports: the model the shell exports
 // ============================================================================
 
@@ -392,11 +590,18 @@ int main() {
   const fs::path ff8Dir(AKSEQ_FF8_DIR);
   const bool haveFf9 = fs::is_directory(ff9Dir);
   const bool haveFf8 = fs::is_directory(ff8Dir);
+  std::printf("ff7_export: the FF7 PSF export must start track 1 with the initial-state cluster\n");
+
+  // FIXTURE-FREE: the shell's export call itself, with a sequence larger than the host overlay. It runs
+  // before the fixture check so a machine without FF9PSF/FF8PSF still checks the overflow regression.
+  testExportSongOverflowRegression();
   if (!haveFf9 && !haveFf8) {
-    std::printf("ff7_export: SKIP (no FF9PSF/ or FF8PSF/ fixture directory)\n");
+    std::printf("ff7_export: %d check(s), %d failure(s) (SKIP the corpus: no FF9PSF/ or FF8PSF/)\n",
+                g_checks, g_failures);
     return 3;
   }
-  std::printf("ff7_export: the FF7 PSF export must start track 1 with the initial-state cluster\n");
+  const SyntheticHost host = makeSyntheticHost();
+  check(host.ok, "the synthetic FF7 host is available for the exportSong checks");
 
   // ---- FF9: the lane-consolidated documents that reported detected=0 -----------------------------
   //
@@ -472,6 +677,66 @@ int main() {
         check(!reportsNormalisation(probe),
               "102 Balamb Garden.psf: the control already carries its cluster, so nothing is rewritten");
         runConvertedFf8(control, "102 Balamb Garden.psf (converted)");
+      }
+    }
+  }
+
+  // ---- the largest documents through the SHELL'S export call -------------------------------------
+  //
+  // These are the four documents that crashed the shell process while exporting before the fix: their
+  // converted sequences are 40-66 KB, larger than the FF7 host overlay's 0x8000 bytes. Converted and
+  // arranged twins both go through `exportSong`; the arranged twin passes no bank rewrite (host bank) and
+  // the converted one a bank splice in the shell (a no-op here - the overflow path is the same and the file
+  // is rebuilt from the image either way).
+  if (host.ok) {
+    std::printf("[4] the largest documents through exportSong (the shell's path): 205 / 214 / 407 / 409\n");
+    if (haveFf9) {
+      const fs::path file = ff9Dir / "205 Hunter's Chance.psf";
+      if (!fs::exists(file)) {
+        check(false, "205 Hunter's Chance.psf: fixture present");
+      } else {
+        Loaded song = loadFf9(file);
+        if (!song.ok) {
+          check(false, "205 Hunter's Chance.psf: imports (" + song.detail + ")");
+        } else {
+          runThroughExportSong(host, song.sequence, "shell-205-converted",
+                               "205 Hunter's Chance.psf (converted, shell)");
+          Sequence arranged = song.sequence;
+          std::map<int, int> mapping;
+          if (!song.programRow.empty()) mapping[song.programRow.front()] = 7;
+          akseq::codec::akao::arrangeFf9SequenceOnFf7(arranged, song.programRow, mapping);
+          runThroughExportSong(host, std::move(arranged), "shell-205-arranged",
+                               "205 Hunter's Chance.psf (arranged, shell)");
+        }
+      }
+    }
+    if (haveFf8) {
+      struct ShellDoc {
+        const char* name;
+        const char* safe;
+      };
+      for (const ShellDoc& doc : {ShellDoc{"214 Premonition.psf", "shell-214"},
+                                  ShellDoc{"407 The Legendary Beast.psf", "shell-407"},
+                                  ShellDoc{"409 The Extreme.psf", "shell-409"}}) {
+        const fs::path file = ff8Dir / doc.name;
+        if (!fs::exists(file)) {
+          check(false, std::string(doc.name) + ": fixture present");
+          continue;
+        }
+        const std::string label = file.filename().string();
+        Loaded song = loadFf8(file);
+        if (!song.ok) {
+          check(false, label + ": imports (" + song.detail + ")");
+          continue;
+        }
+        runThroughExportSong(host, song.sequence, std::string(doc.safe) + "-converted",
+                             label + " (converted, shell)");
+        Sequence arranged = song.sequence;
+        std::map<int, int> mapping;
+        if (!song.programRow.empty()) mapping[song.programRow.front()] = 7;
+        akseq::codec::akao::arrangeFf8SequenceOnFf7(arranged, song.programRow, mapping);
+        runThroughExportSong(host, std::move(arranged), std::string(doc.safe) + "-arranged",
+                             label + " (arranged, shell)");
       }
     }
   }

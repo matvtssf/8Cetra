@@ -456,16 +456,24 @@ Measured through the PSF-SPU-Player, 4 s each, converted + arranged exports (`to
 Every arranged twin of these documents was exported and traced the same way and reported `detected=1`,
 `driverType=1`, `renderFailed=0`; the arranged files carry the host bank unchanged (the rule above), so the
 sequence bytes are the only difference from the converted twin (each arranged file is ~721 KB - the host
-bank - against ~548-579 KB for the spliced converted one). One build-level caveat, stated because it is
-visible rather than because it belongs to this fix: on the shared working build some of the largest
-documents (214 Premonition, 407 The Legendary Beast, 409 The Extreme) can crash the **shell process** while
-exporting, at shutdown rather than in the sequence. Repeated runs produce a complete, valid, playing file
-(the traces above are those files), and a probe that runs the same core steps (`layoutImageLessSequence` ->
-`encode` -> bank splice -> `makeSelfContained` -> `serialize`) completes cleanly for the same documents.
-The shipped pre-round `dist\8Cetra\8Cetra.exe` also crashes on 214 and 407, so the crash is a separate
-shell-layer defect (reported to the Lead), not this encoder normalisation. 108's 2 key-ons / 0 ENVX in its
-first 4 s is the song's own quiet opening, not silence of the file: `psfinfo --ff8-render` of the SOURCE also
-peaks at 0 over its first 8 s, while a 20 s render peaks at 5316 (source) and 1452 (converted export).
+bank - against ~548-579 KB for the spliced converted one). The crash the matrix exposed in the largest
+documents (214 Premonition, 407 The Legendary Beast, 409 The Extreme; FF9 205) is **fixed and measured**.
+AddressSanitizer placed it in `core/src/edit/song_edit.cpp` (`exportSong`): the encoded sequence was copied
+into the SOURCE program unconditionally, but an imported song's source is the FF7 host container whose
+overlay is a 0x8000-byte PS-X EXE text - these converted sequences are 40-66 KB, so the copy overran the
+heap (`WRITE of size 65353` for 407, 55915 for 214, 44298 for 409 The Extreme, 40575 for FF9 205; the
+Release fail-fast codes 0xC0000374/0xC0000409 were this). Sizes between 0x8000 and 0x10000 overran it
+silently (131/402/317), which is why their files were correct - the container is rebuilt from the flattened
+image and the patched source program is thrown away. The fix copies only when the sequence fits, skips the
+redundant copy when the container will be rebuilt from the flattened image (byte-identical output), and
+otherwise returns a structured error instead of overwriting the heap. Measured after: **5 converted + 5
+arranged exports of each of 214/407/409 The Extreme exit 0** with byte-identical sizes to the known-good
+files (214 577657/720935, 407 577608/721026, 409 579523/720588 bytes) and each traced
+`akaoDetected=1`/`driverType=1` with music (214 190 key-ons/7 voices, 407 97/5, 409 59/3). The new
+regression section `tests/ff7_export.cpp` [4] fails deterministically on the pre-fix code under ASan and
+passes at 195 checks / 0 failures after it. 108's 2 key-ons / 0 ENVX in its first 4 s is the song's own
+quiet opening, not silence of the file: `psfinfo --ff8-render` of the SOURCE also peaks at 0 over its first
+8 s, while a 20 s render peaks at 5316 (source) and 1452 (converted export).
 
 **The exported container's tag section is the spec-canonical form.** `psf::rebuildTagSection`
 (`core/src/psf/psf_file.cpp`) wrote `"[TAG]\n"` before the tag text: an empty first tag line between the
