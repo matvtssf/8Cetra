@@ -1,0 +1,218 @@
+// Akao Sequencer — the DRIVER PLUGIN REGISTRY, and the built-in adapters behind it (docs/83 §2).
+//
+// WHAT THIS PINS, and why each check would fail if the contract regressed:
+//
+//   [1] The registry is populated with the built-ins through the PUBLIC API, with the versions and
+//       input kinds the interface promises. If registration moved behind a compile-time list, an
+//       external driver could not join it and this test would still pass only because it called the
+//       same list.
+//
+//   [2] Detection order. FF8 and FF9 answer with their structural predicates; FF7 is the fallback and
+//       must not claim an FF8/FF9 image (that would be a WRONG import, not merely a slow one).
+//
+//   [3] An adapter is not a second implementation: for a real fixture, `InputDriver::read` and the
+//       direct importer call produce the same sequence transcription and the same bank shape. This is
+//       the check that makes the plugin layer safe to route sessions through.
+//
+//   [4] A duplicate id is rejected and reported, so a plugin cannot silently shadow a built-in.
+//
+//   [5] The output side publishes the FF7 writer with `OneToOne` — the allocation policy is a driver
+//       property (docs/83 §3), and this is where a wrong policy would surface first.
+//
+// Fixture-dependent checks exit 3 (CTest SKIP) when the fixture set is absent, like the other
+// fixture-backed tests here.
+#include "akseq/codec/akao/akao_ff8_import.h"
+#include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/driver/registry.h"
+#include "akseq/psf/psf_file.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using akseq::config::AkaoVersion;
+using akseq::config::ChannelAllocation;
+using akseq::driver::InputDriver;
+using akseq::driver::InputKind;
+using akseq::driver::InputBytes;
+using akseq::driver::ImportOptions;
+using akseq::driver::OutputDriver;
+using akseq::driver::registerInputDriver;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+// A duplicate registration must be refused and reported; the registry keeps the first one.
+class ShadowDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "ff7"; }
+  [[nodiscard]] AkaoVersion version() const noexcept override { return AkaoVersion::V1_0; }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::PsfImage; }
+  [[nodiscard]] bool canRead(const InputBytes&) const noexcept override { return true; }
+  [[nodiscard]] akseq::base::Result<akseq::driver::ImportedSong> read(
+      const InputBytes&, const ImportOptions&) const override {
+    return {};
+  }
+};
+
+constexpr std::string_view kFixtures[] = {"FF8PSF", "FF9PSF", "FF7PSF"};
+
+std::string fixtureFile(std::string_view dir, const char* name) {
+  return (fs::path(AKSEQ_SOURCE_DIR) / dir / name).string();
+}
+
+// One real document from a fixture set, flattened the same way the app flattens it.
+struct Loaded {
+  bool ok = false;
+  std::string detail;
+  akseq::psf::Program program;
+};
+
+Loaded loadOne(std::string_view dir, const char* name) {
+  Loaded out;
+  const std::string path = fixtureFile(dir, name);
+  auto chain = akseq::psf::loadChain(path);
+  if (!chain.ok()) {
+    out.detail = chain.error.detail;
+    return out;
+  }
+  auto program = akseq::psf::flatten(chain.value);
+  if (!program.ok()) {
+    out.detail = program.error.detail;
+    return out;
+  }
+  out.ok = true;
+  out.program = std::move(program.value);
+  return out;
+}
+
+}  // namespace
+
+int main() {
+  std::printf("plugin_registry: the driver plugin contract and its built-in adapters\n");
+
+  // ---- [1] the built-in set through the public API --------------------------------------------
+  akseq::driver::registerBuiltinDrivers();
+  const auto inputs = akseq::driver::inputDrivers();
+  const auto outputs = akseq::driver::outputDrivers();
+  check(inputs.size() >= 3, "at least three input drivers are registered");
+  check(outputs.size() >= 1, "at least one output driver is registered");
+
+  const InputDriver* ff7 = akseq::driver::inputDriverById("ff7");
+  const InputDriver* ff8 = akseq::driver::inputDriverById("ff8");
+  const InputDriver* ff9 = akseq::driver::inputDriverById("ff9");
+  check(ff7 != nullptr, "ff7 input driver is discoverable by id");
+  check(ff8 != nullptr, "ff8 input driver is discoverable by id");
+  check(ff9 != nullptr, "ff9 input driver is discoverable by id");
+  if (ff7 != nullptr) {
+    check(ff7->version() == AkaoVersion::V1_0, "ff7 input reports VERSION_1_0");
+    check(ff7->kind() == InputKind::PsfImage, "ff7 input reads PSF images");
+  }
+  if (ff8 != nullptr) {
+    check(ff8->version() == AkaoVersion::V3_1, "ff8 input reports VERSION_3_1");
+    check(ff8->kind() == InputKind::PsfImage, "ff8 input reads PSF images");
+  }
+  if (ff9 != nullptr) {
+    check(ff9->version() == AkaoVersion::V3_2, "ff9 input reports VERSION_3_2");
+    check(ff9->kind() == InputKind::PsfImage, "ff9 input reads PSF images");
+  }
+  check(akseq::driver::inputDriverById("gb") == nullptr, "an unknown input id returns null");
+
+  const OutputDriver* ff7Out = akseq::driver::outputDriverById("ff7");
+  check(ff7Out != nullptr, "ff7 output driver is discoverable by id");
+  if (ff7Out != nullptr) {
+    check(ff7Out->allocation() == ChannelAllocation::OneToOne,
+          "ff7 output publishes the OneToOne allocation policy");
+    check(!ff7Out->wantsDriverBase(), "ff7 output patches a host image and does not want a driver base");
+    akseq::driver::OutputRequest noSong;
+    check(!ff7Out->canEncode(noSong), "ff7 output refuses a request with no sequence");
+  }
+  check(akseq::driver::outputDriverById("ff8") == nullptr &&
+            akseq::driver::outputDriverById("ff9") == nullptr,
+        "ff8/ff9 output drivers are not registered before their encoders exist");
+
+  // ---- [4] duplicate ids ----------------------------------------------------------------------
+  const std::size_t inputsBefore = akseq::driver::inputDrivers().size();
+  const ShadowDriver shadow;
+  const bool accepted = akseq::driver::registerInputDriver(&shadow);
+  check(!accepted, "a duplicate input id is refused");
+  check(akseq::driver::inputDrivers().size() == inputsBefore, "a refused registration changes nothing");
+  check(!akseq::driver::registerInputDriver(nullptr), "a null input driver is refused");
+  bool reported = false;
+  for (const std::string& diagnostic : akseq::driver::registryDiagnostics()) {
+    if (diagnostic.find("duplicate id 'ff7'") != std::string::npos) reported = true;
+  }
+  check(reported, "the duplicate registration is reported by name");
+
+  // ---- [2] and [3], with fixtures ------------------------------------------------------------
+  bool anyFixture = false;
+  for (std::string_view dir : kFixtures) {
+    if (fs::exists(fs::path(AKSEQ_SOURCE_DIR) / dir)) anyFixture = true;
+  }
+  if (!anyFixture) {
+    std::printf("  SKIP: no fixture set beside the source tree\n");
+    std::printf("plugin_registry: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 3 : 1;
+  }
+
+  if (fs::exists(fs::path(AKSEQ_SOURCE_DIR) / "FF8PSF")) {
+    const Loaded song = loadOne("FF8PSF", "102 Balamb Garden.psf");
+    check(song.ok, "an FF8 fixture flattens" + (song.ok ? std::string() : ": " + song.detail));
+    if (song.ok && ff8 != nullptr) {
+      InputBytes bytes;
+      bytes.image = song.program.image;
+      bytes.loadVma = song.program.loadVma;
+      const InputDriver* detected = akseq::driver::detectInputDriver(bytes);
+      check(detected == ff8, "an FF8 image is detected as the ff8 driver, not ff7");
+      check(ff7 == nullptr || !ff7->canRead(bytes), "the ff7 adapter declines an FF8 image");
+      auto direct = akseq::codec::akao::importFf8(bytes.image, bytes.loadVma);
+      auto viaDriver = ff8->read(bytes, ImportOptions{});
+      check(direct.ok() == viaDriver.ok(), "the adapter and the direct importer agree on success");
+      if (direct.ok() && viaDriver.ok()) {
+        const std::string a = akseq::codec::akao::toText(direct.value.sequence, false);
+        const std::string b = akseq::codec::akao::toText(viaDriver.value.sequence, false);
+        check(a == b, "the adapter's sequence transcription equals the direct importer's");
+        check(viaDriver.value.bank.articulations.size() == direct.value.bank.articulations.size(),
+              "the adapter carries the same articulation count as the direct importer");
+        check(viaDriver.value.sourceDriverId == "ff8", "the adapter names its own driver id");
+      }
+    }
+  }
+
+  if (fs::exists(fs::path(AKSEQ_SOURCE_DIR) / "FF9PSF")) {
+    const Loaded song = loadOne("FF9PSF", "105 Vivi's Theme.psf");
+    check(song.ok, "an FF9 fixture flattens" + (song.ok ? std::string() : ": " + song.detail));
+    if (song.ok && ff9 != nullptr) {
+      InputBytes bytes;
+      bytes.image = song.program.image;
+      bytes.loadVma = song.program.loadVma;
+      const InputDriver* detected = akseq::driver::detectInputDriver(bytes);
+      check(detected == ff9, "an FF9 image is detected as the ff9 driver, not ff7/ff8");
+      auto direct = akseq::codec::akao::importFf9(bytes.image, bytes.loadVma);
+      auto viaDriver = ff9->read(bytes, ImportOptions{});
+      check(direct.ok() == viaDriver.ok(), "the ff9 adapter and the direct importer agree on success");
+      if (direct.ok() && viaDriver.ok()) {
+        check(akseq::codec::akao::toText(direct.value.sequence, false) ==
+                  akseq::codec::akao::toText(viaDriver.value.sequence, false),
+              "the ff9 adapter's sequence transcription equals the direct importer's");
+        check(viaDriver.value.sourceDriverId == "ff9", "the ff9 adapter names its own driver id");
+      }
+    }
+  }
+
+  std::printf("plugin_registry: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

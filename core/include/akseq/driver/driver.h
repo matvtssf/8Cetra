@@ -1,0 +1,163 @@
+// Akao Sequencer — the input/output DRIVER plugin contract (v1).
+//
+// WHY THIS EXISTS. The user's words, 2026-10-18: "we need to try to keep input and output 'drivers'
+// modular ... people [should be] able to create their own input and output drivers for this tool."
+// An input driver turns a container into the canonical song model; an output driver turns the model
+// back into bytes for a target container. The built-in FF7/FF8/FF9 paths are registered through this
+// same API a third-party driver uses, so the contract is exercised by the project itself.
+//
+// THE CANONICAL SONG MODEL is `codec::akao::Sequence` plus `play::AkaoBank` — the FF7-shaped model
+// every importer already produces and the Player already plays. A driver therefore never needs to
+// know which game a song came from. The cost of that choice is stated where it belongs: an effect the
+// FF7 model cannot express cannot survive a conversion even if the target driver has it, and the
+// mapping report counts it rather than pretending (docs/83 Section 5, docs/77).
+//
+// DESIGN RULES (docs/83 Section 2; a plugin that breaks them will not pass review):
+//   1. A driver is a PURE FUNCTION of its bytes plus an options struct. No UI, no globals, no I/O,
+//      no thread state. Report through `base::Result` and the diagnostics vector.
+//   2. `id()` is STABLE and PERSISTED (the settings file, exported tags). Titles are catalogue keys.
+//   3. Capabilities are published, not sniffed: version, allocation policy, whether a driver base is
+//      needed. The UI reads this instead of hard-coding driver-id checks.
+//   4. Static registration only in v1 — see registry.h.
+//   5. Fixtures are never embedded. FF8/FF9 export takes the user's own container as the base.
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/config/driver.h"
+#include "akseq/play/akao_bank.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace akseq::driver {
+
+// WHAT KIND OF CONTAINER A DRIVER READS. Not every input is a flattened PSF image: the SNES path reads
+// an SPC snapshot and the NES path reads a ROM. The enum is separate from the driver id so a driver can
+// declare what it accepts and the shell can refuse to offer it for the wrong file.
+enum class InputKind : std::uint8_t {
+  PsfImage = 0,     // a flattened PSF program image (PS-X EXE text, loadVma = its address)
+  SpcSnapshot = 1,  // a .spc SPC700 snapshot
+  RomImage = 2,     // a cartridge ROM
+};
+
+// The bytes handed to an input driver.
+struct InputBytes {
+  std::span<const std::uint8_t> image{};
+  // The load address of `image[0]`. For a PSF image this is the PS-X EXE's text address; for a ROM it
+  // is 0; for an SPC snapshot it is 0.
+  std::uint32_t loadVma = 0;
+  InputKind kind = InputKind::PsfImage;
+  // Diagnostics only. A driver must NEVER branch on a path: the same bytes must import the same way
+  // whether they came from a file, a psflib, or a test buffer.
+  std::string path;
+};
+
+struct ImportOptions {
+  // FF8/FF9: consolidate tracks whose parts never overlap into a channel when the source has more
+  // tracks than the target has voices (the user's "merge tracks with empty parts" switch).
+  bool mergeEmptyTracks = true;
+  // The container's `length` tag, in seconds, when the caller has it. Some drivers' execution-order
+  // walks run longer than the tag says to listen (FF9: median 1.70x, docs/76 Section 5); the tag is
+  // what the set intends to be heard, so it clamps the converted span. 0 = no clamp.
+  double maxSeconds = 0.0;
+};
+
+// The canonical model an input driver produces, plus what a caller needs to show a user about it.
+struct ImportedSong {
+  codec::akao::Sequence sequence;
+  play::AkaoBank bank;
+  // A human label for the bank ("FF8 sample bank (2 collections)"), already localised by the caller
+  // if it wants; drivers emit English diagnostic text.
+  std::string bankLabel;
+  // The id of the driver that produced this song, copied into `ImportedSong` so a session can say
+  // "imported as FF9" without consulting the registry again.
+  std::string sourceDriverId;
+  // Everything the driver wants the user to know about this import: dropped effects, clamped spans,
+  // merged tracks, unresolved references. Ordered; deterministic.
+  std::vector<std::string> report;
+};
+
+class InputDriver {
+ public:
+  virtual ~InputDriver() = default;
+  [[nodiscard]] virtual std::string_view id() const noexcept = 0;
+  [[nodiscard]] virtual config::AkaoVersion version() const noexcept = 0;
+  [[nodiscard]] virtual InputKind kind() const noexcept = 0;
+  // Is this file for me? MUST be cheap and structural, and MUST NOT call read(). Later drivers are
+  // asked only after earlier ones decline, so a driver that answers true on everything shadows the rest.
+  [[nodiscard]] virtual bool canRead(const InputBytes& bytes) const noexcept = 0;
+  [[nodiscard]] virtual base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                        const ImportOptions& options) const = 0;
+};
+
+// WHAT AN OUTPUT DRIVER HANDS BACK.
+//
+// The forms are separate because the containers are: FF7's export patches a host image that the caller
+// already owns; FF8's is a per-song overlay for a MiniPSF whose driver lives in the user's psflib;
+// FF9's public set is self-contained, so the encoder composes a full text image. The container-level
+// bytes (PSF header, compression, tags) belong to the caller (core/psf + edit::exportSong), not to a
+// driver, which is what keeps a driver testable with plain byte vectors.
+enum class OutputForm : std::uint8_t {
+  SequenceBlock = 0,  // a V1_0 sequence block to patch into the caller's host image (FF7)
+  Overlay = 1,        // a per-song overlay for a MiniPSF; `libraryName` names the required `_lib` (FF8)
+  TextImage = 2,      // a full text image the caller wraps in a PSF header (FF9)
+};
+
+struct OutputRequest {
+  // The song to encode. Not null.
+  const codec::akao::Sequence* sequence = nullptr;
+  // The bank to carry, when the target has one. Null for the FF7 host-image path, whose samples are
+  // already in the host image.
+  const play::AkaoBank* bank = nullptr;
+  // FF7: the caller's host image to patch, and the address `hostImage[0]` carries.
+  std::span<const std::uint8_t> hostImage{};
+  std::uint32_t hostVma = 0;
+  // FF8/FF9: the user's own container flattened the same way the importers flatten it. This is the
+  // driver base (FF9's boot patch + driver code, or an FF8 psflib). A driver that needs it says so
+  // through `wantsDriverBase()` and refuses encoding without it.
+  std::span<const std::uint8_t> driverBase{};
+  // The song title, already resolved by the caller. Used only for the tag it writes (never for logic).
+  std::string title;
+};
+
+// The effect-mapping accounting a driver must fill in. Every class of event it writes is counted so the
+// export dialog can tell the user what a conversion could not carry. The struct lives here (not inside
+// the effect map module) because it is part of the output contract: a third-party driver must report too.
+struct OutputReport {
+  int identity = 0;      // written with the same opcode and operands the model holds
+  int relocated = 0;     // same effect, target-specific opcode or sub-op (e.g. E8 -> FE 00)
+  int converted = 0;     // same effect, rescaled (tempo divisor, tuning law, explicit-length note form)
+  int approximated = 0;  // representable but lossy
+  int dropped = 0;       // no representation in the target; every dropped class is named
+  std::vector<std::string> diagnostics;
+};
+
+struct OutputResult {
+  OutputForm form = OutputForm::SequenceBlock;
+  std::vector<std::uint8_t> bytes;
+  // Overlay form: the `_lib` value the exported file must carry. Empty for the other forms.
+  std::string libraryName;
+  OutputReport report;
+};
+
+class OutputDriver {
+ public:
+  virtual ~OutputDriver() = default;
+  [[nodiscard]] virtual std::string_view id() const noexcept = 0;
+  [[nodiscard]] virtual config::AkaoVersion version() const noexcept = 0;
+  // THE HARDWARE POLICY THE TARGET USES. The Player selects its channel-allocation mode from this, so
+  // the question "why is the output staggered?" is answered by the chosen driver, not by a UI flag.
+  [[nodiscard]] virtual config::ChannelAllocation allocation() const noexcept = 0;
+  // Does encode() require `OutputRequest::driverBase`? FF8/FF9 yes, FF7 no (it patches a host image).
+  [[nodiscard]] virtual bool wantsDriverBase() const noexcept = 0;
+  // Can this driver encode this song at all? Called before encode() so the UI can say "needs your
+  // ff8.psflib" instead of failing after the user picked a filename.
+  [[nodiscard]] virtual bool canEncode(const OutputRequest& request) const noexcept = 0;
+  [[nodiscard]] virtual base::Result<OutputResult> encode(const OutputRequest& request) const = 0;
+};
+
+}  // namespace akseq::driver

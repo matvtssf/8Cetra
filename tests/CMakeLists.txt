@@ -947,6 +947,17 @@ target_compile_definitions(ff9_import PRIVATE "AKSEQ_FF9_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff9_import COMMAND ff9_import)
 set_tests_properties(ff9_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE DRIVER PLUGIN CONTRACT (docs/83 Section 2). Built-in input/output drivers register through the
+# same public API a third-party plugin uses; this test asserts registry contents, detection order,
+# adapter-vs-direct-importer equivalence on real fixtures, and duplicate-id refusal. AKSEQ_SOURCE_DIR
+# finds the fixture sets without hard-coding this checkout's path.
+add_executable(plugin_registry plugin_registry.cpp)
+target_link_libraries(plugin_registry PRIVATE akseq_core)
+target_compile_options(plugin_registry PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(plugin_registry PRIVATE "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+add_test(NAME plugin_registry COMMAND plugin_registry)
+set_tests_properties(plugin_registry PROPERTIES SKIP_RETURN_CODE 3)
+
 # AUDIT 04 T-14: the FF6 tests below used to rely on WORKING_DIRECTORY "" to turn their
 # relative "FF6SNES/..." path into a fixture. Give them the directory CMake actually knows instead, so the
 # tests do not depend on the process CWD at all.

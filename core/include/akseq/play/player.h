@@ -37,6 +37,7 @@
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/timeline_expand.h"
 
@@ -84,6 +85,11 @@ struct PlayerOptions {
   // operand is a relative offset to a drum kit living in the same overlay as the sequence — the
   // kit is not in the sample bank, so the bank alone cannot answer it.
   std::span<const std::uint8_t> image{};
+  // HOW THIS SESSION ALLOCATES HARDWARE VOICES (docs/83 §3). The policy belongs to the OUTPUT driver
+  // the user selected, not to where the song came from: FF8/FF9 are `LowestPriority` ("it doesn't map,
+  // it just finds the lowest channel priority"), FF7 is `OneToOne`. The default keeps every existing
+  // caller byte-identical.
+  config::ChannelAllocation allocation = config::ChannelAllocation::OneToOne;
   // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
   // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
   // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending
@@ -311,6 +317,31 @@ class Player {
     if (voice >= chip_.voices.size()) return 0;
     return static_cast<std::uint16_t>(chip_.voices[voice].volumeLeft.level);
   }
+
+  // ---- DYNAMIC CHANNEL ENGAGEMENT (docs/83 §3, §4) ----------------------------------------------
+  // WHAT THE VU METERS READ IN DYNAMIC MODE, one record per voice: whether an allocator holds it, its
+  // priority (the live envelope level — the same quantity the fallback rule compares), which track it
+  // is serving, and how often it has been taken from another track since playback started. Published by
+  // the render thread and read by the UI, so the same relaxed-ordering argument as `soundingVoices()`
+  // applies: a meter one frame stale is invisible, and the alternative is a lock on the audio path.
+  struct VoiceStatus {
+    bool engaged = false;
+    std::uint16_t level = 0;
+    std::uint8_t track = 0xFF;  // 0xFF = not serving any track
+    std::uint32_t steals = 0;
+  };
+  [[nodiscard]] VoiceStatus voiceStatus(std::size_t voice) const noexcept;
+  // The voice the allocator currently gives `track`, or 0xFF when the track is sounding on none. In
+  // OneToOne mode this is the fixed mapping; in LowestPriority it changes per note (that is the stagger).
+  [[nodiscard]] std::uint8_t voiceOfTrack(std::size_t track) const noexcept;
+  // Notes the allocator could not place (every voice busy and no stealable priority). Non-zero is
+  // audible loss and the UI shows it; zero in every OneToOne session.
+  [[nodiscard]] std::uint32_t dynamicDrops() const noexcept {
+    return dynamicDrops_.load(std::memory_order_relaxed);
+  }
+  // The policy this Player is running, so a caller can say which mode the meters reflect.
+  [[nodiscard]] config::ChannelAllocation allocationPolicy() const noexcept { return allocationPolicy_; }
+
   // WHICH CHIP VOICE A TRACK'S OVERLAY LAYER TOOK, or kNoOverlayVoice when it has none. The index is
   // allocated at runtime, so a caller - a test, or a future indicator - cannot know it in advance.
   [[nodiscard]] std::uint8_t overlayVoiceOf(std::size_t track) const noexcept {
@@ -1176,6 +1207,13 @@ class Player {
   // Which voices are producing output, one bit each, published for the transport's channel visualizer. See
   // `soundingVoices()`: written once per render from `Voice::audible()`.
   std::atomic<std::uint32_t> soundingVoices_{0};
+  // DYNAMIC-ALLOCATION STATE (docs/83 §3): the policy this Player loaded with, the track each voice is
+  // serving in dynamic mode (0xFF = none), how often each voice was stolen, and notes the allocator had
+  // to drop. In OneToOne mode the track array stays 0xFF and the getters derive the fixed mapping.
+  config::ChannelAllocation allocationPolicy_ = config::ChannelAllocation::OneToOne;
+  std::array<std::atomic<std::uint8_t>, 24> voiceTrack_{};
+  std::array<std::atomic<std::uint32_t>, 24> voiceSteals_{};
+  std::atomic<std::uint32_t> dynamicDrops_{0};
   // EACH VOICE'S CURRENT ENVELOPE LEVEL, published with the mask above for the transport's oscillators.
   std::array<std::atomic<std::uint16_t>, 24> voiceLevels_{};
   std::array<std::atomic<std::uint16_t>, 24> voiceVolLevels_{};

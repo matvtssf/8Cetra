@@ -10,6 +10,12 @@ option(AKSEQ_NO_CHIP "Build without the chip layer and the player that drives it
 set(AKSEQ_CORE_SOURCES
   src/base/sha256.cpp
   src/psf/psf_file.cpp
+  # THE DRIVER PLUGIN CONTRACT (docs/83): the registry plus the built-in input/output drivers. The
+  # built-ins register through the same API a third-party plugin uses, so the contract is exercised by
+  # the project's own tests (docs/84).
+  src/driver/registry.cpp
+  src/driver/builtin_inputs.cpp
+  src/driver/builtin_outputs.cpp
   src/codec/akao/akao_seq.cpp
   src/codec/akao/akao_ff8_import.cpp
   src/codec/akao/akao_ff9_import.cpp

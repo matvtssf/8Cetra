@@ -152,6 +152,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // control.
   for (auto& g : gainOverride_) g.store(-1, std::memory_order_relaxed);
   for (auto& p : panOverride_) p.store(-1, std::memory_order_relaxed);
+  // THE CHANNEL-ALLOCATION POLICY COMES FROM THE OUTPUT DRIVER (docs/83 §3): FF8/FF9 ask for
+  // `LowestPriority`, FF7 for `OneToOne`. The default keeps every existing caller byte-identical.
+  allocationPolicy_ = options.allocation;
+  for (auto& track : voiceTrack_) track.store(0xFF, std::memory_order_relaxed);
+  for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
   // TELL THE CHIP THE RATE THE CALLER ACTUALLY CONSUMES, and this line is LOAD-BEARING, not tidiness.
   //
@@ -1208,6 +1213,45 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     fadeFrames_ = 0;
     totalFrames_ = static_cast<std::uint64_t>(totalSeconds_ * options.sampleRate);
   }
+}
+
+// --- the dynamic-engagement getters the VU meters read --------------------------------------
+//
+// These are the ONLY source of the transport's channel display (docs/83 §4): no second model, no
+// UI-side allocation. In OneToOne mode they report the fixed mapping, so the meters behave exactly as
+// they did before this feature existed; in LowestPriority mode the allocator publishes `voiceTrack_`.
+Player::VoiceStatus Player::voiceStatus(std::size_t voice) const noexcept {
+  VoiceStatus status;
+  if (voice >= chip::spu::kVoiceCount) return status;
+  const std::uint32_t mask = soundingVoices_.load(std::memory_order_relaxed);
+  status.engaged = ((mask >> voice) & 1u) != 0u;
+  status.level = voiceLevels_[voice].load(std::memory_order_relaxed);
+  status.track = voiceTrack_[voice].load(std::memory_order_relaxed);
+  status.steals = voiceSteals_[voice].load(std::memory_order_relaxed);
+  if (status.track == 0xFF && allocationPolicy_ != config::ChannelAllocation::LowestPriority) {
+    // OneToOne: the fixed primary mapping. Overlay (0xF4) and alternate (0xF8) layers are reported by
+    // their own getters, so a strip can show them without this one claiming the track's number.
+    for (std::size_t track = 0; track < voiceOfTrack_.size(); ++track) {
+      if (voiceOfTrack_[track] == voice) {
+        status.track = static_cast<std::uint8_t>(track);
+        break;
+      }
+    }
+  }
+  return status;
+}
+
+std::uint8_t Player::voiceOfTrack(std::size_t track) const noexcept {
+  if (track >= voiceOfTrack_.size()) return 0xFF;
+  if (allocationPolicy_ != config::ChannelAllocation::LowestPriority) {
+    return voiceOfTrack_[track];
+  }
+  for (std::size_t voice = 0; voice < voiceTrack_.size(); ++voice) {
+    if (voiceTrack_[voice].load(std::memory_order_relaxed) == track) {
+      return static_cast<std::uint8_t>(voice);
+    }
+  }
+  return 0xFF;
 }
 
 // --- the tempo map -----------------------------------------------------------------------
