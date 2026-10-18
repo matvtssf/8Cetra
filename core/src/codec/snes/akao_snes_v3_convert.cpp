@@ -1171,14 +1171,26 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
         tally.bump("$D7 with depth 0 emitted as VibratoOff (the driver's own disable)");
         break;
       }
-      // SHAPE 1 IS THE MEASURED WAVEFORM: docs/58's register trace shows a BIPOLAR two-level
-      // square (-5.02/+5.01 cents about the note), which is FF7's form 01 exactly. The old choices
-      // (2 = unipolar up in replace mode, 6 = sine in mapped mode) predate that measurement and
-      // rendered a waveform the cartridge does not produce in either mode.
-      build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, ff7Rate, 1u});
-      build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff7Depth});
-      tally.bump("vibrato converted through the measured delay/rate/depth laws (docs/58); shape 1 "
-                 "(bipolar square) is the cartridge's measured waveform");
+      // TWO SHAPES BY MODE, per the arrangement contract (docs/82 section 6): REPLACE mode keeps the
+      // cartridge's measured waveform - docs/58's register trace shows a BIPOLAR two-level square
+      // (-5.02/+5.01 cents about the note), which is FF7's form 01 exactly - with the loop-aware
+      // rate. ARRANGE mode plays FF7's own idiom (the user: "arrange it with FF7's samples, I want
+      // to hear FF7's vibrato style - a sinewave lfo"), so shape 6 with its 39-entry loop law.
+      if (options.useSampleIdsAsPrograms) {
+        build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, ff7Rate, 1u});
+        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff7Depth});
+        tally.bump("vibrato converted through the measured delay/rate/depth laws (docs/58); shape 1 "
+                   "(bipolar square) is the cartridge's measured waveform");
+      } else {
+        const double ff5Hz = kFf5LfoBaseHz / (static_cast<double>(b) + 1.0);
+        const int sineCode = std::clamp(
+            static_cast<int>(std::lround(243.858 / (ff5Hz * 39.0))), 1, 127);
+        build.pushRaw(0xB4, Category::Control, "Vibrato",
+                      {delayTicks, static_cast<std::uint8_t>(sineCode), 6u});
+        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff7Depth});
+        tally.bump("vibrato arranged to FF7's idiom: shape 6 sine, delay/rate/depth through the "
+                   "measured laws (docs/58, docs/82 section 6)");
+      }
       break;
     }
     case 0xD8: build.pushRaw(0xB6, Category::Control, "VibratoOff", {}); break;
