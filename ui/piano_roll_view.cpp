@@ -1730,6 +1730,7 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     if (box.rect.contains(pos)) {
       setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
       emit noteSelected(static_cast<int>(it->track), it->eventIndex);
+      if (it->key >= 0) auditionKey(it->key);
 
       // Alt + Click: Scissors tool -> split note in two
       if (event->modifiers() & Qt::AltModifier) {
@@ -1827,7 +1828,10 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
     if (shiftLocked) {
       dragPendingTick_ = dragOriginalStartTick_;
     } else {
-      std::int32_t target = tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
+      const double ppt = pixelsPerTick();
+      const std::int32_t deltaTicks =
+          ppt > 0.0 ? static_cast<std::int32_t>(std::lround(static_cast<double>(dx) / ppt)) : 0;
+      std::int32_t target = dragOriginalStartTick_ + deltaTicks;
       if (snapMode_ != 0) {
         const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
         const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
@@ -1886,9 +1890,6 @@ void PianoRollView::commitNoteDrag() {
     } else {
       if (dragPendingKey_ != dragOriginalKey_ || dragPendingTick_ != dragOriginalStartTick_) {
         emit noteMoved(dragTrack_, dragEvent_, dragPendingKey_, dragPendingTick_);
-      }
-      if (dragPendingTick_ != dragOriginalStartTick_) {
-        emit noteStartMoved(dragTrack_, dragEvent_, dragPendingTick_, dragPendingTick_);
       }
     }
   } else if (kind == DragKind::ResizeStart) {
@@ -2048,15 +2049,7 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
 
   if (event->button() == Qt::RightButton) {
     if (rightClickTrack_ >= 0) {
-      for (auto it = layout_.notes.rbegin(); it != layout_.notes.rend(); ++it) {
-        if (static_cast<int>(it->track) == rightClickTrack_ && it->eventIndex == rightClickEvent_) {
-          const NoteBox box = noteBoxFor(*it);
-          if (box.visible && box.rect.contains(pos)) {
-            emit noteDeleteRequested(rightClickTrack_, rightClickEvent_);
-          }
-          break;
-        }
-      }
+      emit noteDeleteRequested(rightClickTrack_, rightClickEvent_);
       rightClickTrack_ = -1;
     }
     QAbstractScrollArea::mouseReleaseEvent(event);
@@ -2171,6 +2164,9 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
         // The pending position, expressed as a `NoteRect` so `noteBoxFor` can be reused — one
         // computation of where a note is, shared by the committed note, this preview and the hit test.
         preview.tick = static_cast<std::uint32_t>(std::max<std::int32_t>(dragPendingTick_, 0));
+        if (layoutPpt > 0.0) {
+          preview.x = static_cast<int>(std::lround(static_cast<double>(preview.tick) * layoutPpt)) + layout_.marginLeft;
+        }
         // AND THE SLIDES TRAVEL WITH IT. The slide ticks are absolute on the music timeline, so a
         // preview whose note has moved but whose slides have not would draw the bend at the position the
         // note is LEAVING — a preview that contradicts the gesture, which is the whole failure this
@@ -2191,6 +2187,7 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
         }
       } else if (noteDrag_ == DragKind::ResizeStart && dragPendingTicks_ > 0 && layoutPpt > 0.0) {
         preview.tick = static_cast<std::uint32_t>(std::max<std::int32_t>(dragPendingStartTick_, 0));
+        preview.x = static_cast<int>(std::lround(static_cast<double>(preview.tick) * layoutPpt)) + layout_.marginLeft;
         preview.w = static_cast<int>(
             std::lround(static_cast<double>(dragPendingTicks_) * layoutPpt));
       } else if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0 && layoutPpt > 0.0) {

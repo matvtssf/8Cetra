@@ -505,9 +505,16 @@ std::size_t transposeTrack(Sequence& seq, std::size_t track, int semitones) {
   if (track >= seq.tracks.size() || semitones == 0) return 0;
   std::size_t moved = 0;
   auto& events = seq.tracks[track].events;
+  std::vector<Shift> shifts;
   for (std::size_t i = 0; i < events.size(); ++i) {
     if (events[i].category != Category::Note || events[i].key < 0) continue;
-    if (setNoteKey(seq, track, i, events[i].key + semitones).ok()) ++moved;
+    const int targetKey = events[i].key + semitones;
+    if (targetKey < 0 || targetKey > 127) continue;
+    auto r = setNoteKeyAcrossOctaves(seq, track, i, targetKey, &shifts);
+    if (r.ok()) {
+      ++moved;
+      i = r.value.eventIndex;
+    }
   }
   return moved;
 }

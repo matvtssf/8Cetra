@@ -133,9 +133,10 @@ void ArrangementView::applyScale() {
 
 void ArrangementView::setSequence(const akseq::codec::akao::Sequence* seq) {
   ++setSequenceCalls_;
+  const int prevTrack = selectedTrack_;
   seq_ = seq;
   hasLayout_ = false;
-  selectedTrack_ = -1;
+  selectedTrack_ = prevTrack;
   regions_.clear();
   viewport()->update();
   updateScrollBars();

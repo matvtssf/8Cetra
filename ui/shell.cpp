@@ -4267,12 +4267,28 @@ void MainWindow::applyModelChange(const char* label) {
   // The layout is derived from the model, so an edit invalidates it. `refreshExpandedForViews` is what
   // rebuilds both panes from the UNROLLED timeline — the same walk the audio takes — rather than from the
   // model, where a counted loop appears once against an axis that counts every pass.
+  const int keepTrack = selectedTrack() >= 0 ? selectedTrack() : selectedEditTrack_;
+  const double keepPpt = timeline_ != nullptr ? timeline_->pixelsPerTick() : -1.0;
+  const int keepScroll = timeline_ != nullptr ? timeline_->scrollX() : -1;
+
   refreshExpandedForViews();
-  roll_->setSelectedTrack(selectedTrack());
+
+  if (arrangement_ != nullptr && keepTrack >= 0) {
+    arrangement_->setSelectedTrack(keepTrack);
+  }
+  if (roll_ != nullptr && keepTrack >= 0) {
+    roll_->setSelectedTrack(keepTrack);
+  }
   roll_->setSelectedEvent(selectedEditTrack_, selectedEditIndex_);
   transport_->setPlaying(playback_.isPlaying());
   refreshEffectRack();
-  resolveTimelineScale();
+
+  if (timeline_ != nullptr && keepPpt > 0.0) {
+    timeline_->setPixelsPerTick(keepPpt);
+    if (keepScroll >= 0) timeline_->setScrollX(keepScroll);
+  } else {
+    resolveTimelineScale();
+  }
   refreshTimelineScale();
   refreshEditActions();
 
@@ -5008,6 +5024,7 @@ void MainWindow::checkSlurTrimmed(int track, std::size_t eventIndex, int newDura
   }
   if (!slurOn) return;
 
+  // Find the note directly after it (Note B):
   std::int32_t nextNoteTick = -1;
   std::size_t nextNoteIdx = 0;
   for (std::size_t i = eventIndex + 1; i < trk.events.size(); ++i) {
@@ -5019,24 +5036,45 @@ void MainWindow::checkSlurTrimmed(int track, std::size_t eventIndex, int newDura
   }
   if (nextNoteTick < 0) return;
 
+  // Check if there are notes after Note B (Note C, ...):
+  bool hasNoteAfterNext = false;
+  for (std::size_t i = nextNoteIdx + 1; i < trk.events.size(); ++i) {
+    if (trk.events[i].category == akseq::codec::akao::Category::Note && trk.events[i].key >= 0) {
+      hasNoteAfterNext = true;
+      break;
+    }
+  }
+
   const std::int32_t firstNoteEnd = trk.events[eventIndex].tick + newDuration;
   if (firstNoteEnd < nextNoteTick) {
-    bool removed = false;
-    for (int i = static_cast<int>(eventIndex) - 1; i >= 0; --i) {
-      if (trk.events[i].category == akseq::codec::akao::Category::Note) break;
+    // Slurring should shut off for the note directly after it (Note B),
+    // but then it should be turned on again for the notes after it (Note C, ...).
+
+    // Remove any 0xCC between eventIndex and nextNoteIdx
+    for (int i = static_cast<int>(nextNoteIdx) - 1; i > static_cast<int>(eventIndex); --i) {
       if (trk.events[i].opcode == 0xCC) {
         trk.events.erase(trk.events.begin() + i);
-        removed = true;
-        break;
+        --nextNoteIdx;
       }
     }
-    if (!removed) {
-      akseq::codec::akao::Event offEv;
-      offEv.opcode = 0xCD;
-      offEv.mnemonic = "SlurOff";
-      offEv.category = akseq::codec::akao::Category::Control;
-      offEv.tick = firstNoteEnd;
-      trk.events.insert(trk.events.begin() + nextNoteIdx, offEv);
+
+    // Shut off slurring before Note B with 0xCD SlurOff:
+    akseq::codec::akao::Event offEv;
+    offEv.opcode = 0xCD;
+    offEv.mnemonic = "SlurOff";
+    offEv.category = akseq::codec::akao::Category::Control;
+    offEv.tick = trk.events[nextNoteIdx].tick;
+    trk.events.insert(trk.events.begin() + nextNoteIdx, offEv);
+    ++nextNoteIdx;
+
+    // Turn slurring back on after Note B so subsequent notes stay slurred:
+    if (hasNoteAfterNext) {
+      akseq::codec::akao::Event onEv;
+      onEv.opcode = 0xCC;
+      onEv.mnemonic = "SlurOn";
+      onEv.category = akseq::codec::akao::Category::Control;
+      onEv.tick = trk.events[nextNoteIdx].tick;
+      trk.events.insert(trk.events.begin() + nextNoteIdx + 1, onEv);
     }
   }
 }
@@ -5049,28 +5087,54 @@ void MainWindow::deleteSelectedNote() {
   std::vector<akseq::edit::Shift> shifts;
   auto result = akseq::edit::deleteNote(seq_, static_cast<std::size_t>(selectedEditTrack_),
                                         selectedEditIndex_, &shifts);
-  if (!result.ok()) {
-    // `status.delete.refused` — "cannot delete: {detail}", which existed and was reached by nothing (docs/21).
-    statusBar()->showMessage(uiText(
-        "status.delete.refused", {{"detail", akseq::base::codeName(result.error.code)}}));
+  if (result.ok()) {
+    const int editedTrack = selectedEditTrack_ + 1;
+    applyModelChange(uiText("status.delete.done",
+                            {{"note", std::to_string(result.value.eventIndex)},
+                             {"track", std::to_string(editedTrack)},
+                             {"shifts", std::to_string(shifts.size())}})
+                         .toStdString()
+                         .c_str());
+    selectedEditTrack_ = -1;
+    selectedEditIndex_ = 0;
     return;
   }
-  // The note is gone, so nothing is selected. Keeping the index would select whichever event slid
-  // into its place, and the next keystroke would edit something the user never pointed at.
-  // The catalog's sentence, with the delete's own facts as substitutions. The keys existed and were
-  // unreached; the message was hardcoded English built by `snprintf`.
-  //
-  // NOTE the ORDER: the selection is cleared FIRST, because the sentence reports the track that was edited and
-  // `selectedEditTrack_` is reset to -1 below. Reading it after would report track 0 for every delete.
-  const int editedTrack = selectedEditTrack_ + 1;
-  applyModelChange(uiText("status.delete.done",
-                          {{"note", std::to_string(result.value.eventIndex)},
-                           {"track", std::to_string(editedTrack)},
-                           {"shifts", std::to_string(shifts.size())}})
-                       .toStdString()
-                       .c_str());
-  selectedEditTrack_ = -1;
-  selectedEditIndex_ = 0;
+
+  // Fallback if predecessor cannot merge time: convert note to a Rest of the same duration!
+  if (static_cast<std::size_t>(selectedEditTrack_) < seq_.tracks.size()) {
+    auto& events = seq_.tracks[selectedEditTrack_].events;
+    if (selectedEditIndex_ < events.size()) {
+      auto& ev = events[selectedEditIndex_];
+      if (ev.category == akseq::codec::akao::Category::Note) {
+        ev.category = akseq::codec::akao::Category::Rest;
+        const auto table = akseq::edit::deltaTimeTable();
+        int durIdx = 0;
+        for (std::size_t d = 0; d < table.size(); ++d) {
+          if (static_cast<int>(table[d]) == ev.deltaTime) {
+            durIdx = static_cast<int>(d);
+            break;
+          }
+        }
+        ev.opcode = static_cast<std::uint8_t>(0xA0 + durIdx);
+        ev.mnemonic = "Rest";
+        ev.key = -1;
+        ev.duration = 0;
+        const int editedTrack = selectedEditTrack_ + 1;
+        applyModelChange(uiText("status.delete.done",
+                                {{"note", std::to_string(selectedEditIndex_)},
+                                 {"track", std::to_string(editedTrack)},
+                                 {"shifts", "0"}})
+                             .toStdString()
+                             .c_str());
+        selectedEditTrack_ = -1;
+        selectedEditIndex_ = 0;
+        return;
+      }
+    }
+  }
+
+  statusBar()->showMessage(uiText(
+      "status.delete.refused", {{"detail", akseq::base::codeName(result.error.code)}}));
 }
 
 void MainWindow::insertNoteAtSelection() {
@@ -5118,14 +5182,40 @@ void MainWindow::transposeSelection(int semitones, bool wholeSong) {
                              {"moved", std::to_string(moved)},
                              {"skipped", std::to_string(skipped)}});
   } else {
-    if (selectedEditTrack_ < 0) {
+    int track = selectedTrack();
+    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) {
+      track = selectedEditTrack_;
+    }
+    if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) {
       statusBar()->showMessage(uiText("status.transpose.notrack"));
       return;
     }
-    moved = akseq::edit::transposeTrack(seq_, static_cast<std::size_t>(selectedEditTrack_), semitones);
+
+    auto& trk = seq_.tracks[track];
+    if (selectedEditTrack_ == track && selectedEditIndex_ < trk.events.size() &&
+        trk.events[selectedEditIndex_].category == akseq::codec::akao::Category::Note &&
+        trk.events[selectedEditIndex_].key >= 0) {
+      const int keyBefore = trk.events[selectedEditIndex_].key;
+      const int targetKey = std::clamp(keyBefore + semitones, 0, 127);
+      std::vector<akseq::edit::Shift> shifts;
+      auto r = akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
+                                                    selectedEditIndex_, targetKey, &shifts);
+      if (r.ok()) {
+        selectedEditIndex_ = r.value.eventIndex;
+        applyModelChange(uiText("undo.label.key", {{"before", std::to_string(keyBefore)},
+                                                   {"after", std::to_string(targetKey)},
+                                                   {"track", std::to_string(track + 1)},
+                                                   {"shifts", std::to_string(shifts.size())}})
+                             .toStdString()
+                             .c_str());
+        return;
+      }
+    }
+
+    moved = akseq::edit::transposeTrack(seq_, static_cast<std::size_t>(track), semitones);
     report = akseq::loc::tr("status.transpose.done",
                             {{"count", std::to_string(moved)},
-                             {"track", std::to_string(selectedEditTrack_ + 1)},
+                             {"track", std::to_string(track + 1)},
                              {"semitones", (semitones >= 0 ? "+" : "") + std::to_string(semitones)}});
   }
   if (moved == 0) {
