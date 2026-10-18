@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QTextBrowser>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -91,7 +92,9 @@ AboutDialog::AboutDialog(const Theme& theme, QWidget* parent)
   setWindowTitle(locText("about.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumSize(560, 580);
+  // FIXED IN BOTH STATES: the story expands INSIDE this footprint and never resizes the modal,
+  // which is why the collapsed view stays compact and the detail lives behind the link.
+  setFixedSize(560, 540);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
@@ -131,37 +134,52 @@ AboutDialog::AboutDialog(const Theme& theme, QWidget* parent)
   buildLabel->setObjectName(QStringLiteral("dialogNote"));
   cardLayout->addWidget(buildLabel);
 
-  cardLayout->addSpacing(6);
+  cardLayout->addSpacing(4);
 
-  // Acknowledgements section
-  auto* ackHeading = new QLabel(locText("about.ack.heading"), card);
-  QFont headingFont = ackHeading->font();
-  headingFont.setBold(true);
-  ackHeading->setFont(headingFont);
-  cardLayout->addWidget(ackHeading);
+  auto* devLabel = new QLabel(locText("about.dev.line"), card);
+  devLabel->setObjectName(QStringLiteral("dialogNote"));
+  devLabel->setWordWrap(true);
+  cardLayout->addWidget(devLabel);
 
-  const char* ackEntries[] = {"about.ack.sources", "about.ack.oracles"};
-  for (const char* k : ackEntries) {
-    auto* label = new QLabel(locText(k), card);
-    label->setWordWrap(true);
-    cardLayout->addWidget(label);
+  auto* storyLink = new QLabel(card);
+  storyLink->setTextFormat(Qt::RichText);
+  storyLink->setTextInteractionFlags(Qt::TextBrowserInteraction);
+  storyLink->setText(
+      QStringLiteral("<a href=\"#story\">%1</a>").arg(locText("about.more.link")));
+  cardLayout->addWidget(storyLink);
+
+  // The full story — how this was made, the acknowledgements, the licence — is built once, hidden,
+  // and opens INSIDE the space the modal already had. The paragraphs stay in the locale catalog
+  // like every other user-visible string; the HTML here is only the wrapping.
+  auto* story = new QTextBrowser(card);
+  story->setObjectName(QStringLiteral("aboutStory"));
+  story->setOpenExternalLinks(false);
+  story->setFrameShape(QFrame::NoFrame);
+  story->setVisible(false);
+  {
+    QString html = QStringLiteral("<html><body>");
+    html += QStringLiteral("<b>%1</b>").arg(locText("about.story.heading").toHtmlEscaped());
+    for (const char* k : {"about.story.dev", "about.story.slop", "about.story.tools"}) {
+      html += QStringLiteral("<p>%1</p>").arg(locText(k).toHtmlEscaped());
+    }
+    html += QStringLiteral("<b>%1</b>").arg(locText("about.ack.heading").toHtmlEscaped());
+    for (const char* k : {"about.ack.sources", "about.ack.oracles"}) {
+      html += QStringLiteral("<p>%1</p>").arg(locText(k).toHtmlEscaped());
+    }
+    html += QStringLiteral("<b>%1</b>").arg(locText("about.license.heading").toHtmlEscaped());
+    html += QStringLiteral("<p>%1</p>").arg(locText("about.license.body").toHtmlEscaped());
+    html += QStringLiteral("<p><i>%1</i></p>").arg(locText("about.disclaimer").toHtmlEscaped());
+    html += QStringLiteral("</body></html>");
+    story->setHtml(html);
   }
+  cardLayout->addWidget(story, 3);
 
-  cardLayout->addSpacing(6);
-
-  // Licence section
-  auto* licenceHeading = new QLabel(locText("about.license.heading"), card);
-  licenceHeading->setFont(headingFont);
-  cardLayout->addWidget(licenceHeading);
-
-  auto* licenceLabel = new QLabel(locText("about.license.body"), card);
-  licenceLabel->setWordWrap(true);
-  cardLayout->addWidget(licenceLabel);
-
-  auto* disclaimerLabel = new QLabel(locText("about.disclaimer"), card);
-  disclaimerLabel->setObjectName(QStringLiteral("dialogNote"));
-  disclaimerLabel->setWordWrap(true);
-  cardLayout->addWidget(disclaimerLabel);
+  connect(storyLink, &QLabel::linkActivated, story, [story, storyLink]() {
+    const bool showing = !story->isVisible();
+    story->setVisible(showing);
+    storyLink->setText(QStringLiteral("<a href=\"#story\">%1</a>").arg(
+        locText(showing ? "about.less.link" : "about.more.link")));
+  });
 
   cardLayout->addStretch(1);
   column->addWidget(card, 1);

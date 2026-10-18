@@ -293,6 +293,9 @@ QString Theme::dialogStyleSheet() const {
              "QDialog { background: %1; color: %2; border: 1px solid %4; border-radius: 4px; }"
              "QLabel { background: transparent; color: %2; border: none; }"
              "QLabel#dialogNote { color: %7; font-size: " AKSEQ_QSS_PX_11 "; }"
+             // The About modal's expandable story pane: a read-only text browser that must disappear
+             // into the card it scrolls inside, not draw its own surface over it.
+             "QTextBrowser#aboutStory { background: transparent; color: %2; border: none; }"
              "QLabel#dialogHeaderTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: %2; }"
              "QLabel#openPrompt { font-weight: bold; font-size: " AKSEQ_QSS_PX_14 "; color: %2; }"
              "QLabel#openCardTitle { font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; color: %2; }"
