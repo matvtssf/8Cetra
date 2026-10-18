@@ -1041,14 +1041,15 @@ std::size_t adsrSlotEvents = 0;
         }
         case 0xC9: {  // VibratoOn: (delay, rate, depth)
           if (options.arrange) {
-            // ARRANGE: FF7's own default vibrato, and FF6's setting is DISCARDED by design.
+            // ARRANGE: FF7's corpus-dominant vibrato IN FULL (delay 96 rate 1 shape 6 x976, depth 10
+            // x977 - docs/82 section 6); FF6's own setting is discarded by design, the delay included.
             build.pushRaw(0xB4, Category::Control, "Vibrato",
-                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
+                          {static_cast<std::uint8_t>(kFf7DefaultVibratoDelay),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoRate),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoShape)});
             build.pushRaw(0xB5, Category::Control, "VibratoDepth",
                           {static_cast<std::uint8_t>(kFf7DefaultVibratoDepth)});
-            tally.bump("$C9 replaced by FF7's DEFAULT vibrato (Arrange)");
+            tally.bump("$C9 replaced by FF7's DEFAULT vibrato (Arrange: 96/1/6, depth 10)");
             break;
           }
           // CONVERT: carry FF6's setting across through the physical law (Rule V-1) and report the error.
@@ -1076,12 +1077,13 @@ std::size_t adsrSlotEvents = 0;
           break;
         case 0xCB: {  // TremoloOn: raw order (delay, depth, rate) - the same roles as $C9
           if (options.arrange) {
+            // ARRANGE: FF7's idiom with the source's depth intent (the tremolo corpus is too thin
+            // for its own mode - five events in one FF8 song - so the depth converts, the shape
+            // defaults to 0, the delay to FF7's default). `b` (raw[1]) is the DEPTH; raw[2] is the
+            // RATE. The old arrange path converted the rate operand as a depth.
             build.pushRaw(0xB8, Category::Control, "Tremolo",
-                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
+                          {static_cast<std::uint8_t>(kFf7DefaultVibratoDelay),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoRate), 0});
-            // `b` (raw[1]) is the DEPTH; raw[2] is the RATE. The old arrange path converted the
-            // rate operand as a depth - the same role swap the driver itself plays, applied by us
-            // in the wrong direction.
             build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(b, tally)});
             tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
             break;

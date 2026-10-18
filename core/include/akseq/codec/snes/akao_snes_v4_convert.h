@@ -179,11 +179,13 @@ inline constexpr double kFf7LfoHzAtRate1 = 6.25;
 inline constexpr int kFf7LfoMinRate = 1;
 inline constexpr int kFf7LfoMaxRate = 255;
 
-// FF7's typical vibrato, which ARRANGE uses: shape 6 (sine) at rate 1. Named rather than inlined because
-// Arrange is defined by using it.
+// FF7's CORPUS-DOMINANT vibrato, which ARRANGE uses in full: `delay 96 rate 1 shape 6` x976 of the
+// 1077 FF7 0xB4 events, `depth 10` x977 (docs/10 section 10.4's census; docs/82 section 6). The old
+// depth 20 was not the corpus mode. Named rather than inlined because Arrange is defined by using it.
 inline constexpr int kFf7DefaultVibratoRate = 1;
 inline constexpr int kFf7DefaultVibratoShape = 6;
-inline constexpr int kFf7DefaultVibratoDepth = 20;
+inline constexpr int kFf7DefaultVibratoDepth = 10;
+inline constexpr int kFf7DefaultVibratoDelay = 96;
 
 // FF6's fifteen-value ladder is FOURTEEN values and FF7 packs eleven, so exactly the same decomposition
 // problem FF5 has applies here - and FF6's ladder is a different set from FF5's, so FF5's answer cannot be

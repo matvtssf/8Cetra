@@ -617,14 +617,16 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           // now, and AKAO's `0xB5` is a symmetric bipolar depth. Taking the full swing put a 2x-wide wobble
           // on every FF3 song with a vibrato (measured on "Resting at the Inn": depth 8 = 8.1 cents a side
           // where one period unit at C5 is 4).
-          int depth = nesPitchDepthForNote(key, currentVibrato.amplitude) / 2;
-          if (!options.programMap.empty()) {
-            depth = std::clamp(static_cast<int>(std::round(static_cast<double>(depth) * 0.7)), 1, 127);
-          }
-          depth = std::clamp(depth, 1, 127);
-          if (depth > 0) {
+          //
+          // MAPPED mode plays FF7's corpus depth (10) instead: the per-note law is a REPLACE-mode
+          // fidelity feature, and arranged playback should hear FF7's idiom (docs/82 section 6).
+          if (options.programMap.empty()) {
+            int depth = nesPitchDepthForNote(key, currentVibrato.amplitude) / 2;
+            depth = std::clamp(depth, 1, 127);
             track.events.push_back(controlEvent(kOpVibratoDepth, "VibratoDepth", tick, depth, 1,
                                                 static_cast<std::uint8_t>(depth)));
+          } else {
+            track.events.push_back(controlEvent(kOpVibratoDepth, "VibratoDepth", tick, 10, 1, 10u));
           }
         }
         emitSpan(track.events, tick, span, pitchClass, key, false, tally);
@@ -869,9 +871,12 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
               tally.vibratoRateErrorPercent = std::max(tally.vibratoRateErrorPercent, error);
             }
           } else {
-            // APPLY SETTINGS / MAPPED: Import sequence into current driver in typical FF7 style.
-            shape = 6u;  // standard FF7 39-step sine vibrato
-            code = 1u;   // standard FF7 vibrato rate
+            // APPLY SETTINGS / MAPPED: the song should HEAR like FF7, so the vibrato is FF7's
+            // corpus-dominant setting IN FULL - delay 96 rate 1 shape 6, depth 10 (x976/1077
+            // events, docs/82 section 6). The per-note depth law below is a REPLACE-mode fidelity
+            // feature; arranged playback uses the default depth.
+            shape = 6u;
+            code = 1u;
           }
           const int delay = std::clamp(event.vibrato.delayTicks, 0, 255);
           track.events.push_back(controlEvent(kOpVibrato, "Vibrato", tick, delay, 3,

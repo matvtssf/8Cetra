@@ -18,6 +18,7 @@
 // repeats a counted loop while its counter remains, so this file jumps. See the loop_end site.
 
 #include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_v4_convert.h"  // kFf7DefaultVibrato*: the arrange quad's home
 
 #include "akseq/chip/spu_reverb.h"
 
@@ -1120,15 +1121,17 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
         tally(folded_, 0xD8,
               "FF4's unipolar vibrato becomes FF7 shape 2 (unipolar vibrato matching FF4's original speed setting)");
       } else {
-        // APPLY SETTINGS / MAPPED: Import sequence into current driver making it sound like an FF7 song.
-        // Utilizes typical FF7 vibrato settings (shape 6 sine, rate 1).
-        const std::uint8_t code = ff7VibratoCodeForFf4Rate(args[1], /*preferMusical=*/true);
-        const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), code, kFf7VibratoShapeSine};
+        // APPLY SETTINGS / MAPPED: the song should HEAR like FF7, so the vibrato is FF7's
+        // corpus-dominant setting IN FULL - delay 96 rate 1 shape 6, depth 10 (x976/1077 events,
+        // docs/82 section 6) - not the source's values in an FF7 dialect.
+        const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(kFf7DefaultVibratoDelay),
+                                              static_cast<std::uint8_t>(kFf7DefaultVibratoRate),
+                                              static_cast<std::uint8_t>(kFf7DefaultVibratoShape)};
         pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
-        const int depth = std::clamp(static_cast<int>(std::round(static_cast<double>(args[2]) * 0.5)), 1, 127);
-        push1(0xB5, Category::Control, "VibratoDepth", static_cast<std::uint8_t>(depth));
+        push1(0xB5, Category::Control, "VibratoDepth",
+              static_cast<std::uint8_t>(kFf7DefaultVibratoDepth));
         tally(folded_, 0xD8,
-              "FF4's vibrato mapped to FF7 typical vibrato (shape 6 sine, rate 1)");
+              "FF4's vibrato arranged to FF7's corpus default (96/1/6, depth 10; docs/82 section 6)");
       }
       if (args[1] != 0) {
         tally(clamped_, 0xD8,
