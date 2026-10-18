@@ -76,6 +76,14 @@ Every distinct `(articulation, composed ADSR)` is one program (up to 256). When 
 program than the track last selected, an `0xA1` is emitted before it. This is what lets one FF7-shaped
 bank carry FF8's many-to-one key splits.
 
+**The programs are global, and the `0xA1` numbers are globalised.** Each track's walk numbers its programs
+from zero in its own table; `importFf8` merges those tables into one bank and then rewrites that track's
+`0xA1` operands to the merged numbers (`Ff8Import::sourceTrackPrograms` records the per-source-track
+mapping, and the merged table's first-use order is the order the first appearances in the A1 stream
+follow). This was a real defect, found by the oracle cross-check: before the fix, 152 of 102's 153 baked
+program changes named another track's program - most of the song played the wrong sample. The shell's
+export/arrange paths depend on these numbers being the bank's own.
+
 **The bank is synthesized.** Every real sample of the three resident collections is copied verbatim
 (16-byte ADPCM blocks, loop offsets preserved) into one contiguous section at SPU `0x2000`; each program
 gets an articulation with those absolute addresses, the composed ADSR register (and its eight fields, so
@@ -122,7 +130,7 @@ Two things happen, in order:
 | `FE 00` tempo (u16, `BPM = t/218.4533`) | `0xE8` with the operand rescaled to the FF7 divisor (`t × 214.998204/218.4533`; 18569 → 18275) |
 | `FE 02` reverb depth | `0xEA` |
 | `FE 15` / `FE 16` meter / measure | `0xFD` / `0xFE` (display events; the Player ignores them, the views do not) |
-| `FE 04`/`FE 05` drum on/off | state only — drum notes are baked as programs; no `0xEC` is emitted |
+| `FE 04`/`FE 05` drum on/off | state only — drum notes are baked as programs; no `0xEC` is emitted. A drum note is emitted at the kit record (`relUnity`), which is the driver's per-hit pitch |
 | `FE 06`/`FE 07`, `FE 08`/`FE 09` jumps/loops | walk control, no output event |
 | `FE 14`, `A1`, `FE 0A` | state only — the resolved program is baked as `0xA1` when needed |
 | `A0..CF` (FF7's unchanged block) | passed through: volume, expression, pan, ADSR field edits, LFOs, reverb, noise, pitch-mod, slur, portamento |
@@ -155,11 +163,19 @@ way those imports are:
   channels", checked by default. It is an import decision read by both accept buttons: when unchecked the
   shell re-converts with `Ff8ImportOptions::mergeEmptyTracks = false` before arranging/loading, so the
   sequence, bank and program table all agree with the choice.
-* **Arrange now works.** *Convert Original / Replace Soundbank* keeps the FF8 bank. *Arrange to Driver*
-  creates a copy of the FF7 host bank whose `programMap` redirects every program of a mapped instrument
-  row to the chosen FF7 articulation (`arrangeFf8BankOnFf7`). The sequence is not rewritten — its baked
-  `A1` numbers keep working — so the same notes play FF7's samples and instruments. Rows left at
-  "no suggestion (leave unchanged)" fall back to the host's own mapping.
+* **Arrange now works, and it is the host bank with a rewritten sequence.** *Convert Original / Replace
+  Soundbank* keeps the FF8 bank. *Arrange to Driver* **does not touch a bank at all**: it rewrites the
+  converted sequence's baked `0xA1` program numbers to the FF7 programs the user chose for each instrument
+  row (`arrangeFf8SequenceOnFf7`, using `programRow`), then plays through the FF7 host bank that
+  `flattened_` already carries. A row left at "no suggestion (leave unchanged)" keeps the host's own
+  mapping of the same number, masked to the FF7 driver's one-byte/128-record program space. This is the
+  user's rule: *"arranged mode in FF8 to FF7 music would just utilize FF7's samples"* - no per-sample
+  change and no bank redirect exists on this path. The earlier arrangement redirected a *copy* of the FF7
+  bank's `programMap` while the sequence still named FF8 programs; that could not be exported as an FF7
+  sequence (its A1 operands were not the host's) and the shell no longer calls it (`arrangeFf8BankOnFf7`
+  remains for the FF8 test and FF9's own path). The export of an arranged song carries no bank rewrite:
+  `psfBankRewrite` returns an empty closure for driver `ff8` after the arrange branch set
+  `arrangedOnHostBank_`, and `psfExportForCheck` prints "bank the image's own".
 
 Reloads caused by edits must not lose an imported bank: `Playback::load` re-finds the bank from
 `flattened_` when no override is passed, so `commitEdit`, `undoEdit`, `redoEdit` and the reverb rebuild
@@ -186,7 +202,7 @@ set: 86/86 import, every one with notes, no `0xF4`/`0xF8`/`0xEC`/`0xED`, ≤24 t
 the host's own mapping. 908 Choir Chant additionally proves drum-only songs sound (16 drum notes, RMS
 ≈1590). The consolidation section imports 303/412 with the toggle on and asserts the channel count, the
 source-track accounting, no overlapping notes inside a channel and the handoff resets; 203 is the negative
-case (needs 31 channels, falls back to 24). 84 checks, 0 failures.
+case (needs 31 channels, falls back to 24). 181 checks, 0 failures. The oracle, drum-pitch, loop-inflation and export-plan regressions are sections [6]..[10].
 
 Merged audio was compared with the unmerged render: 303's first 20 s correlates 1.0000 (the extra merged
 parts are later in the song) and the whole render's RMS is unchanged (2787.8 vs 2786.6), so consolidation
@@ -227,3 +243,188 @@ did not disturb the parts that were already playing.
    records overwrite the song's 64..127 arts and every region points at one sample; the importer does the
    driver's load order (id 0, id 5, song) for exactly this reason. This was the one defect the first
    fixture run exposed and it is now covered by `tests/ff8_import.cpp`'s per-program sample assertions.
+
+## 68.8 Oracle audit: every sample the real driver keys is imported, correctly looped and tuned
+
+The audit's authority is the **PSF-SPU-Player** emulator core, running the real FF8 MIPS driver out of the
+flattened PSF image (`C:\AI_Work\PSF-SPU-Player`, external checkout, read-only). The raw tracer
+(`tools\psf_trace.ps1` wrapping `psf_spu_trace.exe`) records every SPU register write (`k=w`: SSA/LSAX/
+PITCH/ADSR1/ADSR2/KEYON_LO/HI) and every 60 Hz voice snapshot (`k=v`). The importer side of the comparison
+is its own source-sample origin table, exposed by `psfinfo --ff8-sample-map`: for every copied sample, the
+real driver's address `collectionSpuDest + art.sampleOffset` (SSA byte address; the SSA register is that /
+8) next to the synthesized bank's address, plus the art's loop offset, unity key, raw pitch multiplier and
+ADSR base, and every alias art id that names the same bytes.
+
+**Commands** (fixture set `FF8PSF/`, traces under `scratch/ff8/audit/traces/`; `AKSEQ_SPU_CACHE` and
+`PSF_SPU_MCP_STATUS` point under `scratch\verify\psf-cache` so the checkout stays read-only):
+
+```powershell
+$env:AKSEQ_SPU_CACHE="$PWD\scratch\verify\psf-cache"
+$env:PSF_SPU_MCP_STATUS="$env:AKSEQ_SPU_CACHE\mcp-live.json"
+foreach ($s in @('102 Balamb Garden','106 Find Your Way','110 Force Your Way',
+                 '318a Tears of the Moon','318b Tears of the Moon (Descent)','908 Choir Chant')) {
+  $safe = $s -replace '[^A-Za-z0-9]','_'
+  pwsh -NoProfile -File tools\psf_trace.ps1 -Psf "FF8PSF\$s.psf" `
+       -Out "scratch\ff8\audit\traces\$safe-60.jsonl" -Seconds 60 -RequireAkao
+}
+python scratch\ff8\audit\audit_ff8_samples.py    # writes audit-report.{json,md}
+```
+
+`audit_ff8_samples.py` (scratch, not ctest - the external checkout may be absent) maps every traced key-on
+back to `(collection, sample start)` through the real collection destinations and reports presence, loop
+delta, ADSR provenance, identity and the converted-direction pitch match. Result over the six songs:
+
+| song | driver-keyed distinct samples | missing from bank | loop delta | ADSR | pitch identity | converted notes -> trace key-on |
+|---|---|---|---|---|---|---|
+| 102 Balamb Garden | 21 (shared id 5 arts 36..41 + song 64,65,66,67,68,70,71,76,77,78,79,80,82,83,84) | **0** | 334/334 | 0 unexplained | 334/334 integer note | 322/322 |
+| 106 Find Your Way | 15 (shared 32,36..41 + song 64..70,72) | **0** | 490/490 | 0 unexplained | 490/490 | 446/446 |
+| 110 Force Your Way | 27 (shared 32,33,36..43 + song 64,68,69,70,72,73,75,79..84,86,91,92,93) | **0** | 1992/1992 | 0 unexplained | 1992/1992 | 1929/1999 |
+| 318a Tears of the Moon | 28 (shared 32..39 + song 64..84) | **0** | 383/383 | 0 unexplained | 383/383 | 338/338 |
+| 318b Tears of the Moon (Descent) | 28 (shared 32..39 + song 64..84) | **0** | 374/374 | 0 unexplained | 374/374 | 374/374 |
+| 908 Choir Chant | 16 (all song-collection drum arts 64..79) | **0** | 16/16 | 0 unexplained | 16/16 | 16/16 |
+
+How each column is measured:
+
+* **driver-keyed**: distinct SSA (start address) values in key-ons that are not the provider's 24-voice
+  register reset (SSA 0x200 / PITCH 0x3FFF). Mapped to the importer's origin table, so a mismatch would be
+  a sample the importer did not copy. The canonical art list per collection is identical to the Lead's
+  independent 60 s `ssa_map.py` list for 102 (the same 21 samples; the Lead's "23" was an arithmetic slip
+  over that list) and to 908's 16 drum arts. 908's art 127 sighting is the filler alias of art 79: the
+  origin table records it under `alias-only arts` because both ids name the same bytes, and the drum record
+  carries art 79.
+* **loop delta**: LSAX-written key-ons only. The driver does not rewrite LSAX for every key-on (110: 2016
+  SSA writes, 1992 LSAX writes), so a stale loop address is skipped, not counted as a disagreement. A
+  zero-length placeholder sample shares its start with the next sample but keeps its own loop, so the check
+  accepts the loop of any art record that names the start (which fixed 110's 10 apparent mismatches).
+* **ADSR**: the traced ADSR1/ADSR2 versus the bank program's composed fields. Every key-on is either the
+  program's composed envelope or that envelope with the stream's own attack-rate override (0xAD); 0
+  unexplained in all six songs. (The audit originally masked the direct-articulation ADSR2 down to the two
+  bits the region path re-applies - see §68.10 defect 4.)
+* **pitch identity**: `unityKey + 12*log2(PITCH / (4096*multiplier))` must land on an integer driver note
+  using the origin table's copied unity key and raw multiplier; worst fractional note over all six songs
+  0.043. The cents representation the FF7 articulation stores loses at most 0.50 cents.
+* **converted notes -> trace key-on**: the honest direction for conversion fidelity, and per note, not an
+  average. Every converted note in the first 60 s (track, tick, key, program/art, plus the track's 0xC0
+  transpose and 0xD8 tuning state) must find a trace key-on of the same sample at the expected pitch. The
+  trace's own clock runs at 0.9611x the converted timeline on this provider (fitted per song, used only to
+  align the two clocks; sample/pitch/loop/ADSR facts do not use it). Unmatched converted notes are counted,
+  not called pitch errors: 110's 70 are on the 3 of 27 source tracks the static 24-channel conversion
+  drops, and 102's 12 unmatched key-ons are the two dropped tracks' voices.
+
+**Drum pitch**: the driver pitches a drum hit from the kit record's **relative unity key**, not the
+articulation's unity key. 908's 16 chant records all carry relUnity 53 against art unity 72, and the traced
+PITCH is 1366 = 4096*2^((53-72)/12) on every one; emitting the art unity key played them 19 semitones
+sharp. 318a's record art 64/relUnity 65 (art unity 72) is the same defect at 7 semitones. The audit now
+checks 908 16/16, 318a/b 2/2 and 110 6/7 drum samples against the records' relUnity pitch set (110's one
+"mismatch" is two records sharing one art, which per-sample matching cannot attribute; the parsed set
+contains the observed pitch).
+
+**What the trace cannot measure, and the conversion does not claim:** region volume
+(`track+0x10A`), drum attenuation and pan/reverb byte, and the reserved commands are still not mapped
+(§68.7.4). Sample identity does not imply mix fidelity, and the audit says nothing about them.
+
+## 68.9 The converted FF7-output export: the samples are loaded by the real FF7 driver
+
+`Convert Original / Replace Soundbank` exports the FF8 song as a **converted FF7 song**: the converted
+sequence laid out as an image-less FF7 sequence at the FF7 host's own sequence VMA (the Prelude host the
+import already loaded: `songFolder_/101 The Prelude.minipsf`, else `FF7PSF/101 The Prelude.minipsf`), plus
+a **compact copy of the synthesized bank** spliced into the host image by `replaceBankInImage`. Compact
+means: the exported sequence's baked programs are `maxA1 + 1` records (`compactBankForExport`; program 0 is
+always included because a track with no initial A1 starts there), so the FF7 host's 128-record table can
+hold them; the samples are the whole imported set. The rest of the host's own record table is left in
+place - `replaceBankInImage` now preserves the host's unused tail instead of zeroing it (§68.10 defect 6).
+
+**The host must be the FF7 container, not the FF8 file.** `psfExportHost` used to return `songPath_` for
+any song with a real file, which for an FF8 import is the FF8 `.psf`; `exportSong` then patched a converted
+FF7 sequence into the FF8 overlay and `replaceBankInImage` failed with "the image carries no sample bank to
+replace". Imported drivers now resolve the FF7 host exactly as ROM imports do, and `exportPsfTo` anchors an
+image-less sequence (`length == 0`) to the host's decoded sequence VMA. The image-less export also goes
+straight to `exportSong` instead of through `exportPsfToPath`: that wrapper laid the model out first, which
+set its `length` and made `exportSong` take the image-preserving path and mix host sequence bytes into the
+converted stream. Measured: a converted 106 exported that way crashed the real FF7 driver at 0.18 s
+("BREAK!").
+
+**The prove-it-through-the-real-driver commands** (files under `scratch/ff8/audit/export/`, traces beside
+them; `AKSEQ_SPU_CACHE`/`PSF_SPU_MCP_STATUS` under `scratch\verify\psf-cache`):
+
+```powershell
+.\build-ui\ui\akseq-qt.exe "FF8PSF\102 Balamb Garden.psf" `
+    --export-psf "scratch\ff8\audit\export\102-converted.minipsf" --exit-after 20000
+.\build-ui\ui\akseq-qt.exe "FF8PSF\106 Find Your Way.psf" `
+    --export-psf "scratch\ff8\audit\export\106-converted.minipsf" --exit-after 20000
+$env:AKSEQ_FF8_ARRANGE_DEMO="1"
+.\build-ui\ui\akseq-qt.exe "FF8PSF\102 Balamb Garden.psf" `
+    --export-psf "scratch\ff8\audit\export\102-arranged.minipsf" --exit-after 20000
+Remove-Item Env:AKSEQ_FF8_ARRANGE_DEMO
+foreach ($f in @('102-converted','106-converted','102-arranged')) {
+  pwsh -NoProfile -File tools\psf_trace.ps1 -Psf "scratch\ff8\audit\export\$f.psf" `
+       -Out "scratch\ff8\audit\export\$f-trace.jsonl" -Seconds 15 -RequireAkao
+}
+python scratch\ff8\audit\audit_export.py
+```
+
+Measured on the exported files with the PSF-SPU-Player oracle (all three: `akaoDetected=1`,
+**`akaoDriverType=1` = the real FF7 MIPS driver**, 15 s rendered, `renderFailed=0`, `sawPitchWrite=1`):
+
+| export | bank the file carries | key-ons / 15 s | distinct SSA (byte) | SSA range vs bank | activity |
+|---|---|---|---|---|---|
+| 102-converted | spliced FF8 bank (26 records, 419,264 sample bytes at SPU 0x1020) | 313 musical | 12 | every SSA inside **0x01020..0x271D0** (the spliced FF8 bank window) and equal to a record start (12/12) | 13 voices ENVX>0 at the Lead's independent read (14 on the current file's per-voice census), max 32767; max 5 simultaneous keyed voices |
+| 106-converted | spliced FF8 bank (17 records, 286,784 sample bytes) | 237 musical | 12 | every SSA inside the spliced window; 12/12 record starts | 15 voices ENVX>0; max 6 simultaneous |
+| 102-arranged | the host Prelude bank, untouched (no rewrite) | 313 musical | 12 | every SSA is a host art start, **0x01160..0xC710** (the Prelude bank's own starts) | 14 voices ENVX>0; max 4 simultaneous |
+
+The converted exports therefore play the FF8 samples through the **FF7 driver**, and the arranged export
+plays the host bank's own samples with the sequence's program numbers rewritten - which is the user's rule
+("arranged mode in FF8 to FF7 music would just utilize FF7's samples"). `scratch/ff8/audit/audit_export.py`
+is the re-runnable check behind the table (driver type, SSA inside the carried bank and equal to a record
+start, nonzero PITCH/ADSR writes and voices reaching ENVX).
+
+**A converted song needs a non-zero sequence id.** The FF8 importer set `seq.id = 0` to avoid the Player's
+id-82 One-Winged-Angel special case, but the real FF7 driver treats sequence id 0 as "no sequence": a
+converted 102 exported with id 0 ran the driver and keyed only the register-reset voices, while the same
+file with id 1 keyed 211 notes in 15 s with 13 voices in ENVX. The id is now 1 (82 still avoided).
+
+## 68.10 Defects the oracle audit found and fixed
+
+1. **Track-local A1 program numbers were not globalised** (102: 152 of 153 wrong; most tracks played
+   another track's program). Fixed in `importFf8` with the merge-order remap, exposed as
+   `Ff8Import::sourceTrackPrograms`; tested by `tests/ff8_import.cpp` [7], which fails if the remap is
+   removed.
+2. **Drum notes were emitted at the art's unity key instead of the record's relative unity key** (908: 19
+   semitones sharp on all 16 chant records). Fixed in `walkTrack`; tested by [9].
+3. **Counted loops re-entered AT the 0xC8 instead of after it.** The driver pushes the stream pointer after
+   the opcode; re-entering at the LoopStart pushed a fresh frame and count every pass. 110 Force Your Way
+   converted to 2,856 s / 27,130 notes / 10,886 loop passes; after the fix 315.78 s / 7,292 notes / 5,222
+   passes, and its converted-note/trace-key-on match went from 69% to 96.5%. Tested by [8].
+4. **Direct-articulation notes got a masked ADSR2.** The region-composition path re-applies only two ADSR2
+   bits; the direct path must use the art record unchanged (`0x5FC7`, not `0x2020`), which had left every
+   direct-art program with sustainRate 0 / release rate 0. That is 106's whole melodic layer (1,330 notes).
+   Fixed in `composeMelodicAdsr`.
+5. **The exported sequence's programs and the spliced bank had to agree.** Handled by
+   `compactBankForExport` + the shell's span computation; tested by [10] (records written == span, every
+   record address inside the spliced section).
+6. **A zeroed record tail crashes the real FF7 driver.** A converted 106 (17 records) exported with the
+   host table's tail zeroed crashed the driver with "BREAK!" at 0.18 s; the same file with the host's own
+   tail records played (78 key-ons in 5 s). `replaceBankInImage` now keeps the host's records for the
+   entries the exported bank does not name.
+7. **Image-less exports took the image-preserving encode path** (host bytes mixed into the converted
+   stream) and were anchored to the source game's overlay VMA. Fixed in `exportSong` / `exportPsfTo` /
+   `psfExportHost`.
+8. **Sequence id 0** (above).
+
+## 68.11 Oracle caveats and open items
+
+* **The audit clock is not the model clock.** The provider's traced wall time runs at ~0.9611x the
+  converted timeline (same ratio across five songs), so the note-to-key-on alignment fits a line per song.
+  Sample identity, loop addresses, ADSR and pitch identity do not depend on it. The converted tempo itself
+  is unchanged (102 = 196.2 s converted vs its 198 s tag).
+* **110's converted length (315.8 s) still exceeds its 3:41 tag** - the documented intro + two loop passes
+  model (§68.7.7), now at a plausible scale rather than the inflated 2,856 s.
+* **Region selection remains history-dependent** (§68.7.3); 110's 70 unmatched converted notes are on its 3
+  dropped source tracks and dense arpeggios. Region volume and drum attenuation/pan remain unmapped
+  (§68.7.4).
+* **FF9 is only half-covered.** The host/anchoring/image-less-export fixes are written against driver id
+  (not "ff8"), so they apply to FF9 too, but FF9's *arrange* path still uses `arrangeFf9BankOnFf7` and its
+  export would splice an FF9-derived bank, not the host's. That needs the same sequence-rewrite treatment
+  as §68.5 before FF9 arranged export can be claimed.
+
+

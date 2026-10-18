@@ -589,7 +589,20 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
       kPsxExeHeaderSize + (edited.vma - songExe.value.textVma);
 
   // The overlay: the bytes the model does not determine, taken from the source it was decoded from.
-  auto ranges = codec::akao::measure(edited);
+  // AN IMAGE-LESS MODEL IS LAID OUT BEFORE MEASURING IT: there is no source image for the overlay path, and
+  // `measure` needs the layout's byte offsets. Laying it out here (once) also means the encoder writes the
+  // laid-out model plainly instead of mixing it with host bytes, which is what the image-preserving path
+  // would otherwise do - and did: a converted 106 exported that way crashed the real FF7 driver at 0.18 s
+  // ("BREAK!") because preserved host sequence bytes landed in the middle of its operand stream.
+  codec::akao::Sequence laidOut;
+  codec::akao::Sequence* layoutTarget = nullptr;
+  if (edited.length == 0) {
+    laidOut = edited;
+    codec::akao::layoutImageLessSequence(laidOut);
+    layoutTarget = &laidOut;
+  }
+  const codec::akao::Sequence& measured = layoutTarget != nullptr ? *layoutTarget : edited;
+  auto ranges = codec::akao::measure(measured);
   if (!ranges.ok()) return Result<ExportReport>{ExportReport{}, ranges.error};
 
   // A length-changing edit moved the sequence, so move the two images it lives in by the same amount
@@ -631,28 +644,20 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
 
   SourceOverlay overlay;
   overlay.source = flattened;
-  overlay.sourceOffset = edited.offset;
+  overlay.sourceOffset = measured.offset;
   overlay.ranges = std::move(ranges.value);
 
   codec::akao::EncodeReport encodeReport{};
-  // AN IMAGE-LESS MODEL IS LAID OUT FIRST, then encoded plainly: there is no source image for the
-  // overlay path to preserve (see `layoutImageLessSequence` above). Everything that already carries a
-  // byte image keeps the overlay path unchanged.
-  codec::akao::Sequence laidOut;
-  const codec::akao::Sequence* toEncode = &edited;
-  // AN IMAGE-LESS MODEL IS LAID OUT FIRST. Gating this on the driver was tried and REVERTED: the converted
-  // NES sequence no longer reports driver `Nes` at this point, so the gate broke the NES export itself
-  // ("size field (0) implies a length of 16") - worse than the problem it was meant to solve. The FF4
-  // interaction is an open question, recorded in scratch/nes/RESUME.md.
-  if (edited.length == 0) {
-    laidOut = edited;
-    codec::akao::layoutImageLessSequence(laidOut);
-
-    toEncode = &laidOut;
-  }
-  auto encoded = toEncode == &edited
+  // ENCODE THE MODEL THAT WAS MEASURED. An image-less model has no source image for the overlay path - the
+  // layout above is its byte image - so it is encoded plainly; a model that carries its own bytes keeps the
+  // overlay path unchanged. Gating the layout on the driver was tried and REVERTED: the converted NES
+  // sequence no longer reports driver `Nes` at this point, so the gate broke the NES export itself ("size
+  // field (0) implies a length of 16"). The FF4 interaction is an open question, recorded in
+  // scratch/nes/RESUME.md.
+  const codec::akao::Sequence* toEncode = layoutTarget != nullptr ? layoutTarget : &edited;
+  auto encoded = layoutTarget == nullptr
                      ? codec::akao::encodePreservingSource(edited, overlay, &encodeReport)
-                     : codec::akao::encode(laidOut, &encodeReport);
+                     : codec::akao::encode(*layoutTarget, &encodeReport);
   if (!encoded.ok()) return Result<ExportReport>{ExportReport{}, encoded.error};
 
   if (encoded.value.size() != toEncode->length) {
@@ -661,7 +666,7 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
         Error{Code::CorruptHeader, "exportSong: the encoder produced " +
                                        std::to_string(encoded.value.size()) +
                                        " bytes, not the sequence length " +
-                                       std::to_string(edited.length)}};
+                                       std::to_string(toEncode->length)}};
   }
 
   std::copy(encoded.value.begin(), encoded.value.end(), song.exe.begin() +

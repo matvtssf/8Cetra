@@ -3474,6 +3474,19 @@ bool replaceBankInImage(std::vector<std::uint8_t>& image, const AkaoBank& bank, 
     return static_cast<std::uint32_t>(static_cast<std::int64_t>(a) + delta);
   };
 
+  // THE RECORD WINDOW IS A FIXED 128-RECORD STRUCTURE THE HOST DRIVER USES AS-IS. A converted export that
+  // names fewer programs than the host table holds must NOT leave the tail zeroed: measured through the
+  // export oracle, a converted 106 Force Your Way (17 records) exported with a zeroed tail crashed the real
+  // FF7 driver with "BREAK!" 0.18 s in, while the same file with the host's own tail records played
+  // normally (78 key-ons in 5 s, 13 voices in ENVX). The tail is captured here, BEFORE the sample clear -
+  // the FF7 art table sits INSIDE the sample section's declared range, which the clear below zeroes - and
+  // restored after our own records are written.
+  const std::size_t windowEnd =
+      std::min<std::size_t>(tableAt + kMaxRecordsInTable * kArtSize, image.size());
+  const std::vector<std::uint8_t> hostRecords(
+      image.begin() + static_cast<std::ptrdiff_t>(tableAt),
+      image.begin() + static_cast<std::ptrdiff_t>(windowEnd));
+
   // 1. the samples: the whole host section is cleared first, so nothing of the bank being replaced can
   // be reached by any address.
   std::fill(image.begin() + static_cast<std::ptrdiff_t>(samplesAt),
@@ -3481,16 +3494,17 @@ bool replaceBankInImage(std::vector<std::uint8_t>& image, const AkaoBank& bank, 
   std::copy(bank.samples.begin(), bank.samples.end(),
             image.begin() + static_cast<std::ptrdiff_t>(samplesAt + kZeroMarker));
 
-  // 2. the records, then the rest of the window zeroed.
+  // 2. the records we have, then the HOST's own records for the entries the export does not name.
   for (std::size_t p = 0; p < records.size(); ++p) {
     const AkaoArticulation& art = *records[p];
     writeArticulationRecord(image, tableAt + p * kArtSize, art, shiftAddress(art.spuStart),
                             shiftAddress(art.spuLoop));
   }
-  const std::size_t windowEnd =
-      std::min<std::size_t>(tableAt + kMaxRecordsInTable * kArtSize, image.size());
-  std::fill(image.begin() + static_cast<std::ptrdiff_t>(tableAt + records.size() * kArtSize),
-            image.begin() + static_cast<std::ptrdiff_t>(windowEnd), std::uint8_t{0});
+  const std::size_t writtenBytes = records.size() * kArtSize;
+  if (tableAt + writtenBytes < windowEnd) {
+    std::copy(hostRecords.begin() + static_cast<std::ptrdiff_t>(writtenBytes), hostRecords.end(),
+              image.begin() + static_cast<std::ptrdiff_t>(tableAt + writtenBytes));
+  }
 
   if (out != nullptr) {
     out->sampleImageOffset = static_cast<std::uint32_t>(samplesAt + kZeroMarker);
@@ -3500,6 +3514,36 @@ bool replaceBankInImage(std::vector<std::uint8_t>& image, const AkaoBank& bank, 
     out->tableImageOffset = static_cast<std::uint32_t>(tableAt);
   }
   return true;
+}
+
+AkaoBank compactBankForExport(const AkaoBank& bank, std::size_t programs) {
+  AkaoBank out;
+  if (programs == 0 || programs > kMaxRecordsInTable || bank.articulations.empty() ||
+      bank.samples.empty()) {
+    return out;
+  }
+  // EVERYTHING EXCEPT THE ARTICULATION TABLE TRAVELS UNCHANGED. The samples are the imported bank itself,
+  // not a selection: the export's job is to carry the samples, and a program the sequence never names is
+  // unreachable in the file anyway.
+  out = bank;
+  out.articulations.clear();
+  out.articulationNames.clear();
+  out.programMap.assign(programs, -1);
+  std::vector<int> oldToNew(bank.articulations.size(), -1);
+  for (std::size_t p = 0; p < programs; ++p) {
+    const std::size_t old = bank.articulationForProgram(static_cast<std::int32_t>(p));
+    if (old >= oldToNew.size()) return AkaoBank{};
+    int& mapped = oldToNew[old];
+    if (mapped < 0) {
+      mapped = static_cast<int>(out.articulations.size());
+      out.articulations.push_back(bank.articulations[old]);
+      out.articulationNames.push_back(old < bank.articulationNames.size()
+                                          ? bank.articulationNames[old]
+                                          : std::string());
+    }
+    out.programMap[p] = mapped;
+  }
+  return out;
 }
 
 }  // namespace akseq::play

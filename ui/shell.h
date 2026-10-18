@@ -1129,6 +1129,11 @@ class MainWindow : public QMainWindow {
   // [FUTURE]" while the build played it on the PlayStation driver, because one member was carrying both
   // meanings. Do not collapse them back.
   std::string currentDriverId_ = std::string(akseq::config::kDefaultDriverId);
+  // ARRANGED FF8->FF7 MODE PLAYS THE HOST BANK ITSELF. The arrange branch of `applyMappingAnswer` rewrites
+  // the converted sequence's baked program numbers to FF7 program numbers and leaves the host bank
+  // (`flattened_`) as the bank in use; this flag tells `psfBankRewrite` that the image already carries the
+  // arranged bank, so an export must not splice anything over it. It is only consulted for driver "ff8".
+  bool arrangedOnHostBank_ = false;
   bool isNewSong_ = false;
   bool previewPlaying_ = false;
   bool draggingPlayhead_ = false;

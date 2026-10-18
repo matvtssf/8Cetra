@@ -44,6 +44,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace akseq::codec::akao {
@@ -120,10 +121,67 @@ struct Ff8InstrumentRow {
   std::string label;      // "Instrument slot 0", "Direct art 80", "Drum kit"
 };
 
+// ONE SOURCE SAMPLE the synthesized bank carries. FF8's samples are addressed by the real driver as
+// `collection.spu_dest + art.sample_offset` (SPU byte address), so this record keeps BOTH identities: the
+// address the real FF8 driver would key on (spuStart/spuLoop) and the address the synthesized bank puts
+// the same bytes at (bankStart/bankLoop). The oracle audit is a set comparison between the two: every
+// SSA/LSA the traced driver writes must map onto one of these samples, with the same loop delta.
+struct Ff8SampleOrigin {
+  int collection = -1;                   // 0 = shared id 0, 1 = shared id 5, 2 = the song collection
+  std::uint32_t collectionSpuDest = 0;  // the collection's real driver destination (SPU byte address)
+  std::uint32_t sourceOffset = 0;       // sample start relative to collectionSpuDest
+  std::uint32_t sourceLength = 0;       // bytes copied: this start to the next sample start
+  std::uint32_t sourceLoopOffset = 0;   // loop start relative to collectionSpuDest (== start when one-shot)
+  std::uint32_t spuStart = 0;           // real FF8 driver SSA byte address (collectionSpuDest + sourceOffset)
+  std::uint32_t spuLoop = 0;            // real FF8 driver LSA byte address
+  std::uint32_t bankStart = 0;          // synthesized bank SPU byte address of the sample start
+  std::uint32_t bankLoop = 0;           // synthesized bank SPU byte address of the loop start
+  int art = -1;                         // the first articulation id that names this start
+  std::vector<int> arts;                // every articulation id that aliases this start (filler records)
+  // The loop offset each aliasing articulation gives this start. Filler records usually repeat the same
+  // fields, but zero-length placeholder samples share a start with the next sample while keeping their own
+  // loop, so the canonical art's loop is not necessarily the one the driver selected - the audit has to be
+  // able to accept the loop of any art that names this start.
+  std::vector<std::pair<int, std::uint32_t>> artLoops;  // (art id, loop offset relative to the destination)
+  int unityKey = 60;                    // that art's unity key
+  int pitchMultiplierRaw = 0;           // that art's raw s16 pitch multiplier
+  std::uint16_t adsr1 = 0;              // that art's own ADSR base (not the composed program envelope)
+  std::uint16_t adsr2 = 0;
+};
+
+// ONE DRUM-KIT RECORD, keyed by its index in the kit (the note the sequence writes indexes this table).
+// The converted program carries the composed envelope, but the ORACLE needs the fields the conversion does
+// not model - chiefly `relUnity`, which the real driver uses for the drum's played pitch. Exposed so the
+// audit can explain the pitch a trace shows instead of asserting the converted one is right.
+struct Ff8DrumVoice {
+  int key = 0;
+  int art = 0;
+  int relUnity = 60;
+  int attack = 0;
+  int sustainRate = 0;
+  int sustainMode = 3;
+  int releaseRate = 0;
+  int attenuation = 127;
+  int panReverb = 0;
+};
+
 struct Ff8Import {
   Sequence sequence;
   play::AkaoBank bank;
   Ff8ImportStats stats;
+  // Every source sample the bank carries, one per unique (collection, sample start). This is the table the
+  // oracle audit compares the real driver's register trace against, and the export path uses it to prove
+  // the spliced bank covers the played material.
+  std::vector<Ff8SampleOrigin> samples;
+  // The song's drum kit, one entry per record (index == key). Empty for a song without a kit.
+  std::vector<Ff8DrumVoice> drums;
+  // `sourceTrackPrograms[t]` is the bank-program index of every program source track `t` creates, in the
+  // order its own walk created them. The converted sequence's `0xA1` operands are the SAME numbers: the
+  // walk numbers programs locally, then importFf8 globalises them into the shared table, and a track's
+  // i-th program is `sourceTrackPrograms[t][i]`. Exposed because a regression that drops the
+  // globalisation still leaves valid-looking program numbers in the sequence; this table is the invariant
+  // the test can check.
+  std::vector<std::vector<int>> sourceTrackPrograms;
   // The source articulation each baked program came from, parallel to the bank's articulations. The
   // mapping modal shows it so a row can say which FF8 sample/instrument it is; nothing in the player
   // reads it.
@@ -151,6 +209,21 @@ struct Ff8Import {
 [[nodiscard]] std::shared_ptr<const play::AkaoBank> arrangeFf8BankOnFf7(
     const play::AkaoBank& host, const std::vector<int>& programRow,
     const std::map<int, int>& mapping);
+
+// ARRANGE, SEQUENCE SIDE: make the converted sequence name FF7 programs directly.
+//
+// THE RULE. Arranged FF8 -> FF7 music simply uses FF7's samples. So the arranged path must not synthesize
+// or redirect a bank at all: it rewrites each baked `0xA1` program number to the FF7 program the user
+// mapped that instrument row to, and the song then plays through the FF7 host bank the export already
+// carries. No per-sample change, no bank splice, no programMap overlay - the row mapping and the
+// sequence's own baked program selection are the whole arrangement.
+//
+// `programRow[p]` is bank program `p`'s instrument row (from `Ff8Import::programRow`) and `mapping` is the
+// modal's row -> FF7 program choice. A row left at "no suggestion" keeps the host bank's own mapping of the
+// same number: the operand is masked to the FF7 driver's one-byte, 128-record program space. Returns the
+// number of `0xA1` events rewritten.
+std::size_t arrangeFf8SequenceOnFf7(Sequence& sequence, const std::vector<int>& programRow,
+                                    const std::map<int, int>& mapping);
 
 struct Ff8ImportOptions {
   // CONSOLIDATE TRACKS THAT ARE NOT PLAYING AT THE SAME TIME. FF8 supports more tracks than the PS1 has

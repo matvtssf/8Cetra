@@ -643,19 +643,25 @@ std::uint16_t sustainModeBits(std::uint8_t mode) {
 // §9.3). `attackFromArt` is true for the direct-articulation path, where no region exists at all.
 std::pair<std::uint16_t, std::uint16_t> composeMelodicAdsr(const ArtInfo& art, const Region* region,
                                                           bool attackFromArt) {
+  // DIRECT ARTICULATION: THE ENVELOPE IS THE ART RECORD, BOTH WORDS. There is no region to compose, so the
+  // driver plays the art's own ADSR1/ADSR2 unchanged (docs/62 §9.6; the trace confirms it - 106's direct
+  // arts show their raw art bytes, e.g. ADSR2 0x5FC7). The first version returned
+  // `(art.adsr2 & 0x2000) | (art.adsr2 & 0x20)` here - only the two bits the region path re-applies - so
+  // every direct-art program got sustainRate 0 / sustainMode 0 / releaseRate 0: a note that never decays
+  // or releases. That was 106's whole melodic layer (1,330 direct-art notes), and the exported bank's
+  // records showed it (fields 0,15,15,0,0,0,0,0 where the art says 0,15,15,127,7,0,3,0).
+  if (region == nullptr) return {art.adsr1, art.adsr2};
   std::uint16_t a1 = 0;
-  if (attackFromArt || region == nullptr) {
+  if (attackFromArt) {
     a1 = art.adsr1;
   } else {
     a1 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(region->attack) << 8) |
                                    (art.adsr1 & 0x80FF));
   }
   std::uint16_t a2 = static_cast<std::uint16_t>(art.adsr2 & 0x2000);
-  if (region != nullptr) {
-    a2 = static_cast<std::uint16_t>(a2 | ((static_cast<std::uint16_t>(region->sustainRate) & 0x7F) << 6) |
-                                    sustainModeBits(region->sustainMode) |
-                                    (static_cast<std::uint16_t>(region->releaseRate) & 0x1F));
-  }
+  a2 = static_cast<std::uint16_t>(a2 | ((static_cast<std::uint16_t>(region->sustainRate) & 0x7F) << 6) |
+                                  sustainModeBits(region->sustainMode) |
+                                  (static_cast<std::uint16_t>(region->releaseRate) & 0x1F));
   a2 = static_cast<std::uint16_t>(a2 | (art.adsr2 & 0x20));
   return {a1, a2};
 }
@@ -1036,14 +1042,19 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
           int outputKey = key;
           if (drumMode && !song.drums.empty()) {
             // A drum note is an event: its written key indexes the kit, and the program carries the
-            // record's articulation/envelope. The played key is the sample's own unity key so the hit
-            // sounds at its natural pitch instead of being transposed by the written note.
+            // record's articulation/envelope. THE PLAYED KEY IS THE RECORD'S RELATIVE UNITY KEY, not the
+            // articulation's: the real driver pitches a drum hit from that byte (measured with the oracle -
+            // 908's chant records all carry relUnity 53 against art unity 72, and the traced PITCH register
+            // is exactly 4096*2^((53-72)/12)*multiplier = 1366). Emitting the art's unity key instead played
+            // every drum 19 semitones sharp on that song; 104a's second record (relUnity 65, art unity 72)
+            // was 7 semitones sharp. The FF7 model expresses the driver's per-record pitch by putting the
+            // note at relUnity, because the converted articulation already carries art unity + multiplier.
             if (key < static_cast<int>(song.drums.size())) {
               const DrumRecord& rec = song.drums[static_cast<std::size_t>(key)];
               if (const ArtInfo* art = currentArt(rec.art)) {
                 const auto [a1, a2] = composeDrumAdsr(*art, rec);
                 program = result.programFor(300, rec.art, a1, a2);
-                outputKey = static_cast<int>(art->unityKey);
+                outputKey = static_cast<int>(rec.relUnity);
                 isDrum = true;
                 result.drumNotes++;
               }
@@ -1217,14 +1228,21 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             if (frame.count == 0) frame.count = d.payload[0] == 0 ? 256u : d.payload[0];
             ++frame.iteration;
             if (frame.iteration < frame.count) {
-              pc = frame.start;
+              // RE-ENTER AFTER THE 0xC8, NOT AT IT. The driver's LoopStart handler pushes the stream
+              // pointer as it stands after the opcode has been fetched, so the loop body starts one byte
+              // past the LoopStart. Re-entering AT the 0xC8 re-executed it: a fresh loop frame and count
+              // were pushed every pass, the nesting guard eventually discarded frames, and songs with hot
+              // counted loops inflated enormously - 110 Force Your Way converted to 2,856 s (a 123,328-tick
+              // "pass", 10,886 loop passes) instead of its tag length. That is also why the trace only
+              // matched 69% of 110's converted notes: the expanded timeline had drifted.
+              pc = frame.start + 1;
               result.loopPasses++;
               continue;
             }
             loops.pop_back();
           } else if (op == 0xCA) {
             if (!loops.empty()) {
-              pc = loops.back().start;
+              pc = loops.back().start + 1;
               result.loopPasses++;
               continue;
             }
@@ -1378,7 +1396,11 @@ std::uint32_t align16(std::uint32_t value) noexcept { return (value + 15u) & ~15
 
 // Build the synthesized bank from the programs the walk created. This is where the FF8 "three resident
 // collections" model becomes one SPU region: only the sample spans the song actually plays are copied.
-play::AkaoBank buildBank(const SongData& song, const WalkResult& walk) {
+// `origins` receives the identity table both the oracle audit and the export path need: the address the
+// real FF8 driver keys each copied sample at, and the address the synthesized bank puts it at.
+play::AkaoBank buildBank(const SongData& song, const WalkResult& walk,
+                         std::vector<Ff8SampleOrigin>& origins) {
+  origins.clear();
   play::AkaoBank bank;
   std::vector<std::uint8_t>& buffer = bank.samples;
   buffer.clear();
@@ -1439,6 +1461,48 @@ play::AkaoBank buildBank(const SongData& song, const WalkResult& walk) {
       // The full useful-span copy did not fit. Keep what is there and report it: a partially copied
       // bank still plays most of the song, and a silent refusal plays none.
       break;
+    }
+  }
+
+  // THE ORIGIN TABLE: one row per copied span, with the identity of the real driver's addressing. The
+  // canonical art for a span is the first art (lowest id) that starts there; every later art with the same
+  // start aliases the same bytes, which is the FF8 filler-record pattern. The real driver's SSA/LSA are
+  // `collection.spuDest + sample/loop offset`, exactly what the collection loader at 0x800146F0 writes
+  // into its art table (docs/62 §7.1), so a trace's register values can be mapped back to this table.
+  for (int c = 0; c < 3; ++c) {
+    const Collection& coll = song.collections[static_cast<std::size_t>(c)];
+    const CopiedCollection& cc = copied[static_cast<std::size_t>(c)];
+    if (!coll.present || cc.spans.empty()) continue;
+    for (const UsedSpan& span : cc.spans) {
+      Ff8SampleOrigin origin;
+      origin.collection = c;
+      origin.collectionSpuDest = coll.spuDest;
+      origin.sourceOffset = span.start;
+      origin.sourceLength = span.end - span.start;
+      origin.bankStart = kBankSpuBase + cc.bufferOffset + span.newStart;
+      // The canonical art: the lowest art id of this collection that starts at this span. The full alias
+      // list matters to the audit: FF8 filler records repeat the last sample, and a drum record may name
+      // an alias (e.g. 908's art 127 names art 79's bytes), so "which art owns this start" has to say so
+      // rather than silently picking the low id.
+      for (int artId = 0; artId < 128; ++artId) {
+        const ArtInfo& art = song.arts[static_cast<std::size_t>(artId)];
+        if (!art.valid || art.collection != c || art.sampleRel != span.start) continue;
+        if (origin.art < 0) {
+          origin.art = artId;
+          origin.sourceLoopOffset = art.loopRel;
+          origin.unityKey = static_cast<int>(art.unityKey);
+          origin.pitchMultiplierRaw = art.pitchMultiplier;
+          origin.adsr1 = art.adsr1;
+          origin.adsr2 = art.adsr2;
+        }
+        origin.arts.push_back(artId);
+        origin.artLoops.emplace_back(artId, art.loopRel);
+      }
+      if (origin.art < 0) continue;  // a sample only an aliased art could name; not reachable by the driver
+      origin.spuStart = coll.spuDest + origin.sourceOffset;
+      origin.spuLoop = coll.spuDest + origin.sourceLoopOffset;
+      origin.bankLoop = origin.bankStart + (origin.sourceLoopOffset - origin.sourceOffset);
+      origins.push_back(origin);
     }
   }
 
@@ -1546,6 +1610,26 @@ std::shared_ptr<const play::AkaoBank> arrangeFf8BankOnFf7(
   return arranged;
 }
 
+std::size_t arrangeFf8SequenceOnFf7(Sequence& sequence, const std::vector<int>& programRow,
+                                    const std::map<int, int>& mapping) {
+  std::size_t rewritten = 0;
+  for (Track& track : sequence.tracks) {
+    for (Event& e : track.events) {
+      if (e.opcode != 0xA1 || e.operandBytes < 1) continue;
+      const int program = e.operand;
+      int target = program & 0x7F;  // the FF7 driver's program space is one byte and 128 records
+      if (program >= 0 && program < static_cast<int>(programRow.size())) {
+        const auto it = mapping.find(programRow[static_cast<std::size_t>(program)]);
+        if (it != mapping.end() && it->second >= 0) target = it->second & 0x7F;
+      }
+      e.raw[0] = static_cast<std::uint8_t>(target & 0xFF);
+      e.operand = target;
+      ++rewritten;
+    }
+  }
+  return rewritten;
+}
+
 bool looksLikeFf8Image(std::span<const std::uint8_t> image) noexcept {
   if (image.size() < 0x10000) return false;
   if (containsText(image, kFf8MarkerA)) return true;
@@ -1611,6 +1695,22 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   }
 
   Ff8ImportStats& stats = out.stats;
+  // THE SONG'S DRUM KIT, record for record (index == key). The conversion bakes the records that are
+  // played into programs; the table is kept because the oracle audit needs `relUnity`, which is the field
+  // the real driver's drum pitch comes from and which the converted FF7 articulation cannot carry.
+  for (const DrumRecord& rec : song.drums) {
+    Ff8DrumVoice voice;
+    voice.key = static_cast<int>(out.drums.size());
+    voice.art = static_cast<int>(rec.art);
+    voice.relUnity = static_cast<int>(rec.relUnity);
+    voice.attack = static_cast<int>(rec.attack);
+    voice.sustainRate = static_cast<int>(rec.sustainRate);
+    voice.sustainMode = static_cast<int>(rec.sustainMode);
+    voice.releaseRate = static_cast<int>(rec.releaseRate);
+    voice.attenuation = static_cast<int>(rec.attenuation);
+    voice.panReverb = static_cast<int>(rec.panReverb);
+    out.drums.push_back(voice);
+  }
   stats.sourceTracks = song.trackCount;
   stats.maxTrackIndexSeen = song.trackCount - 1;
   stats.reverbType = song.reverbType;
@@ -1668,12 +1768,31 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   std::vector<ConvertedTrack> converted;
   converted.reserve(static_cast<std::size_t>(song.trackCount));
   WalkResult merged;  // program table is shared across tracks
+  int renumberedProgramRefs = 0;
   for (int t = 0; t < song.trackCount; ++t) {
     WalkResult walk = walkTrack(song, t, true, maxTick);
-    // Merge the per-track program tables into the shared one so bank programs are global.
-    for (const ProgramSpec& spec : walk.programs) {
-      merged.programFor(spec.row, spec.art, spec.adsr1, spec.adsr2);
+    // Merge the per-track program tables into the shared one so bank programs are global, then GLOBALISE
+    // THE A1 OPERANDS. Each track's walk numbered its programs from zero in ITS OWN table (`WalkResult::
+    // programFor`), but the bank holds the merged table: when an earlier track already introduced a
+    // program this track also uses, the merged index is not the local index. Without this remap the
+    // second track's `0xA1` would name another track's program and play the wrong sample. The remap is
+    // the same walk order in which the merge appended the programs, so it is exact by construction.
+    std::vector<int> remap(walk.programs.size());
+    for (std::size_t local = 0; local < walk.programs.size(); ++local) {
+      const ProgramSpec& spec = walk.programs[local];
+      remap[local] = merged.programFor(spec.row, spec.art, spec.adsr1, spec.adsr2);
     }
+    for (Event& e : walk.events) {
+      if (e.opcode != 0xA1 || e.operandBytes < 1) continue;
+      const int local = e.operand;
+      if (local < 0 || local >= static_cast<int>(remap.size())) continue;
+      const int global = remap[static_cast<std::size_t>(local)];
+      if (global < 0) continue;  // the merged table hit its A1 limit; the note is already unreachable
+      if (global != local) ++renumberedProgramRefs;
+      e.raw[0] = static_cast<std::uint8_t>(global & 0xFF);
+      e.operand = global;
+    }
+    out.sourceTrackPrograms.push_back(remap);
     ConvertedTrack ct;
     ct.track.events = std::move(walk.events);
     ct.track.endTick = walk.endTick;
@@ -1912,7 +2031,7 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   stats.droppedTracks = song.trackCount - static_cast<int>(representedTracks);
 
   // ---- build the bank from the merged program table -----------------------------------------------
-  out.bank = buildBank(song, merged);
+  out.bank = buildBank(song, merged, out.samples);
   stats.programs = static_cast<int>(merged.programs.size());
   out.programArtIds.reserve(merged.programs.size());
   for (const ProgramSpec& spec : merged.programs) {
@@ -1942,7 +2061,12 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   seq.vma = imageVma + song.overlay.seq;
   // The source id is deliberately not carried: the player special-cases id 82 as One-Winged Angel and
   // an FF8 sequence whose id happens to be 82 would get the FF7 choir override applied to this bank.
-  seq.id = 0;
+  // THE FF7 DRIVER TREATS SEQUENCE ID 0 AS "NO SEQUENCE". The converted song must name a valid FF7
+  // sequence id, and id 82 is avoided because the FF8 round removed the source id for exactly that reason
+  // (the player reserves 82 for One-Winged Angel). Measured through the export oracle: an exported
+  // converted 102 with id 0 ran the FF7 driver but keyed only the 2 reset voices; with id 1 the same file
+  // keyed 211 notes in 15 s and put 13 voices into ENVX, i.e. it played.
+  seq.id = 1;
   stats.note("source sequence id " + std::to_string(song.id) + " (not carried: the player reserves id 82)");
   seq.size = 0;
   seq.reverbType = song.reverbType;
@@ -2086,6 +2210,10 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   if (stats.programSwitches > 0) {
     stats.note("baked " + std::to_string(stats.programSwitches) + " program change(s) from key splits");
   }
+  if (renumberedProgramRefs > 0) {
+    stats.note("globalised " + std::to_string(renumberedProgramRefs) +
+               " track-local program reference(s) to the shared bank program table");
+  }
   if (stats.regionMisses > 0) {
     stats.note("keys with no matching region: " + std::to_string(stats.regionMisses));
   }
@@ -2106,3 +2234,5 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
 }
 
 }  // namespace akseq::codec::akao
+
+

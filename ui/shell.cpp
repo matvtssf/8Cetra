@@ -4985,11 +4985,17 @@ bool MainWindow::exportPsfInteractive(QString* error) {
 }
 
 QString MainWindow::psfExportHost() const {
-  // THE SONG'S OWN FILE WHEN IT HAS ONE. An FF4 ROM import does not: `songPath_` is a display name
-  // ("[rom] title"), so the file test fails and the container has to come from a real FF7 song. A PSF's
-  // driver, SPU setup and bank geometry live in the container and cannot be invented - which is why
-  // this is a search for a host rather than a synthetic container.
-  if (!songPath_.isEmpty() && QFile::exists(songPath_)) return songPath_;
+  // THE SONG'S OWN FILE WHEN IT HAS ONE - BUT AN IMPORTED SONG DOES NOT HAVE A USABLE ONE.
+  //
+  // An FF4 ROM import's `songPath_` is a display name ("[rom] title"), so the file test already failed and
+  // the container came from a real FF7 song. An FF8/FF9 import is different: `songPath_` IS a real file
+  // (the game's own .psf), but its program holds the SOURCE GAME's driver, sequence frame and sample
+  // collections, not the converted FF7 model. Returning it made `exportSong` patch the converted sequence
+  // into the FF8 overlay and then look for an FF7 bank in the FF8 image - measured: "psf export: FAIL -
+  // replaceBankInImage: the image carries no sample bank to replace". The host is the FF7 container the
+  // import already loaded into `flattened_`, so imported drivers resolve it the same way a ROM import does.
+  const bool imported = !driverId_.empty() && driverId_ != "ff7";
+  if (!imported && !songPath_.isEmpty() && QFile::exists(songPath_)) return songPath_;
   std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
   if (!std::filesystem::exists(defaultPsf)) {
     defaultPsf = "FF7PSF/101 The Prelude.minipsf";
@@ -5013,21 +5019,63 @@ QString MainWindow::psfExportHost() const {
 }
 
 akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
+  // ARRANGED MODE CARRIES NO BANK. An FF8->FF7 arrangement is the host FF7 bank with the converted
+  // sequence's program numbers rewritten; the image already carries that bank, so writing records or
+  // samples over it would be at best a no-op and at worst a different bank than the one arranged. The flag
+  // is set by the arrange branch of `applyMappingAnswer` together with the sequence rewrite, and it is the
+  // one fact that distinguishes "the bank in use is the host's own" from "the bank in use was imported".
+  if (arrangedOnHostBank_ && driverId_ == "ff8") return {};
   // A REPLACED BANK HAS TO TRAVEL IN THE FILE. `bankWasOverridden` is the load path's own answer to
   // "did this song play through a bank the image does not hold" - the FF4 import's Replace Soundbank.
   if (playback_.bankWasOverridden()) {
     const std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBank();
     if (bank == nullptr) return {};
-    return [this, bank](std::vector<std::uint8_t>& image, std::string* error) {
+    // THE EXPORTED BANK IS THE PROGRAM SPAN THE SEQUENCE CAN NAME, NOT THE IN-APP BANK. An imported bank's
+    // program map is deliberately larger than the FF7 host's 128-record table (max(256, programs) so the
+    // Player can address library programs); `replaceBankInImage` writes one 64-byte record per program and
+    // refuses more than the host table holds. The sequence's `0xA1` operands are the only programs the
+    // exported driver can ever be handed, so the splice keeps exactly programs `0..maxA1`, with program 0
+    // always present because a track that never emits an A1 starts on program 0.
+    int maxProgram = -1;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == 0xA1 && e.operandBytes >= 1) maxProgram = std::max(maxProgram, e.operand);
+      }
+    }
+    const std::size_t programSpan = static_cast<std::size_t>(std::max(maxProgram, 0) + 1);
+    if (maxProgram >= 128) {
+      return [maxProgram](std::vector<std::uint8_t>&, std::string* error) {
+        if (error != nullptr) {
+          *error = "psf export: the converted sequence bakes program " + std::to_string(maxProgram) +
+                   ", which is outside the FF7 host's 128-record program space";
+        }
+        return false;
+      };
+    }
+    const akseq::play::AkaoBank compact = akseq::play::compactBankForExport(*bank, programSpan);
+    if (compact.empty()) {
+      return [programSpan](std::vector<std::uint8_t>&, std::string* error) {
+        if (error != nullptr) {
+          *error = "psf export: the converted bank cannot be compacted to " +
+                   std::to_string(programSpan) + " program record(s)";
+        }
+        return false;
+      };
+    }
+    const auto compactBank = std::make_shared<const akseq::play::AkaoBank>(std::move(compact));
+    return [this, compactBank, programSpan, maxProgram, bank](std::vector<std::uint8_t>& image,
+                                                             std::string* error) {
       akseq::play::BankSplice splice;
-      if (!akseq::play::replaceBankInImage(image, *bank, &splice, error)) return false;
+      if (!akseq::play::replaceBankInImage(image, *compactBank, &splice, error)) return false;
       // PRINTED, NOT INFERRED: the whole question is which bytes the driver will read.
-      char buf[512];
+      char buf[640];
       std::snprintf(buf, sizeof(buf),
                     "psf export: bank spliced: %zu record(s) at image +0x%X, %zu sample byte(s) at "
-                    "image +0x%X landing on SPU 0x%05X (host table was at +0x%X)",
+                    "image +0x%X landing on SPU 0x%05X; the sequence's baked programs span %zu (max A1 "
+                    "%d), the in-app bank held %zu",
                     splice.recordsWritten, splice.tableImageOffset, splice.sampleBytes,
-                    splice.sampleImageOffset, splice.spuDest, splice.tableImageOffset);
+                    splice.sampleImageOffset, splice.spuDest, programSpan, maxProgram,
+                    bank->articulationCount());
       psfExportDetail_.push_back(buf);
       return true;
     };
@@ -5066,7 +5114,14 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
   psfExportDetail_.clear();
 
   // Ensure sequence VMA and offset match the host container
-  if (seq_.vma == 0) {
+  //
+  // AN IMAGE-LESS MODEL IS ANCHORED TO THE HOST'S OWN SEQUENCE SLOT, not only a vma==0 one. FF8/FF9/SNES/
+  // NES imports set `length = 0` (there is no source image of the converted model) and that is exactly what
+  // `exportPsfToPath` lays out with `layoutImageLessSequence`; `exportSong` then patches the encoded
+  // sequence at `seq_.vma`. For an FF8 import that was the FF8 overlay's VMA (0x80100014), which is outside
+  // the FF7 host overlay's text and would have punched the host driver's code out. The host's own decoded
+  // sequence address is the only slot the FF7 driver will read.
+  if (seq_.vma == 0 || seq_.length == 0) {
     auto chain = akseq::psf::loadChain(akseq::ui::songPath(hostPsf));
     if (chain.ok()) {
       auto flat = akseq::psf::flatten(chain.value);
@@ -5127,6 +5182,41 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
   psfTagLengthSeconds_ = -1.0;
   psfTagFadeSeconds_ = -1.0;
 
+  // AN IMAGE-LESS IMPORT (FF8/FF9/SNES/NES) IS EXPORTED THROUGH `exportSong` DIRECTLY.
+  //
+  // `exportPsfToPath` lays out an image-less model itself, which sets its `length` before `exportSong`
+  // sees it; `exportSong` then takes the image-preserving path and mixes bytes of the host sequence into
+  // the converted stream. That is not theoretical: a converted 106 exported that way crashed the real FF7
+  // driver at 0.18 s ("BREAK!"), and the converted 102's own body was being half-preserved from the
+  // Prelude's sequence. `exportSong` already lays out an image-less model and encodes it plainly, so the
+  // imported path hands it the model untouched and reports the layout notes the exportPsfToPath wrapper
+  // would have reported.
+  if (seq_.length == 0) {
+    const auto report = akseq::edit::exportSong(
+        akseq::ui::songPath(hostPsf), seq_, flattened_, akseq::ui::songPath(outPath),
+        undo_.shifts(), psfBankRewrite(), tags);
+    if (!report.ok()) {
+      *error = report.error.detail.empty()
+                   ? QStringLiteral("PSF export failed")
+                   : QString::fromStdString(report.error.detail);
+      return false;
+    }
+    std::string timingWarning;
+    for (const std::string& note : report.value.layoutNotes) {
+      if (note.rfind("WARNING: ", 0) == 0) {
+        if (timingWarning.empty()) timingWarning = note;
+        std::fprintf(stderr, "psf export: %s\n", note.c_str());
+      } else {
+        std::fprintf(stderr, "psf export: layout note: %s\n", note.c_str());
+      }
+    }
+    std::fflush(stderr);
+    if (!timingWarning.empty()) {
+      *error = QString::fromStdString(timingWarning);
+      return false;
+    }
+    return true;
+  }
   return akseq::ui::exportPsfToPath(hostPsf, seq_, flattened_, undo_.shifts(), outPath, error,
                                     psfBankRewrite(), tags);
 }
@@ -10642,15 +10732,26 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         }
       }
       if (!answer.replaceSoundbank) {
-        const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange");
-        if (hostBank && hostBank->articulationCount() > 0) {
-          importedBank =
-              akseq::codec::akao::arrangeFf8BankOnFf7(*hostBank, imported.value.programRow, answer.mapping);
-          importedBankLabel = "FF7 sample bank (arranged from FF8: " +
-                              std::to_string(imported.value.instrumentRows.size()) + " instruments)";
-        } else {
-          statusBar()->showMessage(uiText("status.ff8.noHostBank"));
-        }
+        // ARRANGED MODE USES FF7'S OWN SAMPLES, SO IT DOES NOT IMPORT, REDIRECT OR SPLICE A BANK.
+        //
+        // The row mapping is applied to the converted sequence's baked `0xA1` program numbers: each one is
+        // rewritten to the FF7 program the user chose for that instrument row (`programRow` says which row
+        // a bank program belongs to; a row the modal left unmapped keeps the host bank's own program of the
+        // same number, masked to the FF7 driver's one-byte/128-record space). The host FF7 bank that
+        // `flattened_` already carries is then the bank in use - no per-sample change, no programMap
+        // overlay, and the export carries no bank rewrite at all. This is the user's rule: "arranged mode
+        // in FF8 to FF7 music would just utilize FF7's samples". The previous arrangement redirected a
+        // COPY of the FF7 bank's program map while leaving FF8 program numbers in the sequence, which could
+        // not be exported as an FF7 sequence because its programs were not the host's.
+        const std::size_t rewritten = akseq::codec::akao::arrangeFf8SequenceOnFf7(
+            seq_, imported.value.programRow, answer.mapping);
+        importedBank.reset();
+        arrangedOnHostBank_ = true;
+        importedBankLabel = "FF7 sample bank (arranged from FF8: " +
+                            std::to_string(imported.value.instrumentRows.size()) + " instruments, " +
+                            std::to_string(rewritten) + " program change(s) remapped)";
+      } else {
+        arrangedOnHostBank_ = false;
       }
       if (imported.value.stats.mergedTracks > 0) {
         statusBar()->showMessage(
@@ -10663,18 +10764,14 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       }
     };
 
-    // THE ARRANGE PATH, exercised headlessly. Same helper the modal uses; the demo mapping is empty, so
-    // every row takes the fallback and the bank label proves the arrange branch ran.
+    // THE ARRANGE PATH, exercised headlessly. Same helper the modal uses. The demo mapping is empty, so
+    // every row takes the fallback: the converted sequence's program numbers are rewritten to FF7 program
+    // numbers and no bank override is installed, because arranged music plays the FF7 host bank's samples.
     if (qEnvironmentVariableIsSet("AKSEQ_FF8_ARRANGE_DEMO")) {
       akseq::ui::InstrumentMappingResult demo;
       demo.accepted = true;
       demo.replaceSoundbank = false;
       applyMappingAnswer(demo);
-      importedBank =
-          akseq::codec::akao::arrangeFf8BankOnFf7(*lockedFf7ProjectBank(flattened_, playback_, "FF8 arrange demo"),
-                                                 imported.value.programRow, {});
-      importedBankLabel = "FF7 sample bank (arranged from FF8: " +
-                          std::to_string(imported.value.instrumentRows.size()) + " instruments)";
     } else if (qEnvironmentVariableIsSet("AKSEQ_FF8_NO_MERGE_DEMO")) {
       akseq::ui::InstrumentMappingResult demo;
       demo.accepted = true;
@@ -13371,6 +13468,13 @@ std::vector<std::string> MainWindow::preferencesSelfTest() {
                            QString::fromStdString(mcpStatus_), this);
 
   {
+    // THE PANE OPENS ON THE SESSION'S DRIVER, SO SELECT WASAPI BEFORE MEASURING THE WASAPI LIST. The dialog
+    // is built with `current`, which is whatever the user's `akseq-settings.txt` chose. On this machine that
+    // is ASIO, and the first version of this check therefore compared the WASAPI device count against an
+    // ASIO device list: measured `wasapi devices=8 pane rows=6 expected=9`, a FAIL caused by the settings
+    // file rather than by the pane. Choosing the driver is what a user does (the ASIO half below already
+    // does exactly this), so the WASAPI half does it too and the check measures the thing it names.
+    dialog.chooseDriverForCheck(akseq::audio::DriverKind::Wasapi);
     const auto wasapi = akseq::audio::enumerateOutputDevices(akseq::audio::DriverKind::Wasapi);
     // +1 because the pane offers "System default output" as an explicit choice above the enumerated
     // endpoints; it is a CHOICE, not a fabricated device, and the check states that difference rather

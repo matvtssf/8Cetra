@@ -575,6 +575,19 @@ struct BankSplice {
 [[nodiscard]] bool replaceBankInImage(std::vector<std::uint8_t>& image, const AkaoBank& bank,
                                       BankSplice* out, std::string* error);
 
+// A COPY OF A BANK THAT AN EXPORTED FF7 IMAGE CAN HOLD.
+//
+// `replaceBankInImage` writes one 64-byte record per program, indexed by the program number the driver is
+// handed, into the host image's 128-record table. The FF8/FF9 imports synthesize a bank whose program map
+// is deliberately larger - `max(256, programs)` - because the in-app Player can address programs a sequence
+// never names; the exported FF7 driver cannot (its table is 128 records, and a `0xA1` operand is one byte),
+// so a verbatim splice of an imported bank is refused with "N records do not fit the host's 128-record
+// table". This returns a copy whose records are exactly programs `0..programs-1`, each keeping the same
+// articulation it selected before, so nothing the exported sequence names changes meaning. Every sample is
+// kept: the export is the sample bank, not a guess at which samples are referenced. Returns an empty bank
+// when `programs` is 0 or exceeds the host table size.
+[[nodiscard]] AkaoBank compactBankForExport(const AkaoBank& bank, std::size_t programs);
+
 // The 12-entry base-pitch table a record carries, for an articulation whose natural rate is
 // `unityKey` plus `fineTuneCents`. Measured against the driver's own records: the driver plays key K
 // as `table[K % 12] * 2^(floor(K/12) - 6)`, so `table[c] = 4096 * 2^((72 + c - unityKey +
