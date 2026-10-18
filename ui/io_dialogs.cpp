@@ -46,10 +46,12 @@
 #include <QTimer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSortFilterProxyModel>
 #include <QStringList>
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QStyle>
 #include <QToolButton>
 #include <QScreen>
@@ -873,6 +875,26 @@ InstrumentMappingDialog::InstrumentMappingDialog(
 
   col->addWidget(headerFrame);
 
+  // THE INSTRUMENT FILTER. One bar, pinned between the header and the scroll so it never scrolls
+  // away, narrowing EVERY row's dropdown at once: each combo looks at its own list through a
+  // QSortFilterProxyModel (wrapped below, one per row), and this box sets the filter text on all of
+  // them. The readback and the preview are DATA-KEYED - every item carries its program number under
+  // Qt::UserRole, which is the role `currentData()` reads - so a narrowed list cannot split a row
+  // from the value it selects.
+  auto* filterBox = new QLineEdit(this);
+  filterBox->setObjectName(QStringLiteral("mapFilterBox"));
+  filterBox->setPlaceholderText(
+      QString::fromStdString(akseq::loc::tr("map.filter.placeholder")));
+  filterBox->setClearButtonEnabled(true);
+  connect(filterBox, &QLineEdit::textChanged, this, [this](const QString& text) {
+    for (auto& entry : combos_) {
+      if (entry.second == nullptr) continue;
+      auto* proxy = qobject_cast<QSortFilterProxyModel*>(entry.second->model());
+      if (proxy != nullptr) proxy->setFilterFixedString(text);
+    }
+  });
+  col->addWidget(filterBox);
+
   auto* scroll = new QScrollArea(this);
   scroll->setWidgetResizable(true);
   scroll->setFrameShape(QFrame::NoFrame);
@@ -1034,6 +1056,28 @@ InstrumentMappingDialog::InstrumentMappingDialog(
           locText(modelSize_ == 0 ? "map.noModel" : "map.noSuggestion.desc"));
     }
     combo->setCurrentIndex(bestIdx);
+    // THE FILTER VIEW: the row's list, seen through a proxy the modal's filter bar drives. The list is
+    // REBUILT into a model this dialog owns rather than wrapping the combo's own model: setModel deletes
+    // the combo's default model, so a proxy whose source was THAT model pointed at freed rows and every
+    // dropdown rendered blank (measured: currentText() empty on all rows). Each carried-over item keeps
+    // its text, its per-item tooltip, and its program number under Qt::UserRole - the role `currentData()`
+    // reads - so the readback and the preview stay DATA-KEYED no matter how the filter narrows the list
+    // (the placeholder row carries -1, which both readers already treat as "no suggestion"). The selected
+    // row is re-set after the swap; with the filter empty, source and proxy rows are identical.
+    auto* source = new QStandardItemModel(combo);
+    for (int i = 0; i < combo->count(); ++i) {
+      auto* item = new QStandardItem(combo->itemText(i));
+      item->setData(ff7ProgValues[static_cast<std::size_t>(i)]);
+      const QVariant tip = combo->itemData(i, Qt::ToolTipRole);
+      if (tip.isValid()) item->setToolTip(tip.toString());
+      source->appendRow(item);
+    }
+    auto* proxy = new QSortFilterProxyModel(combo);
+    proxy->setSourceModel(source);
+    proxy->setFilterCaseSensitivity(Qt::CaseInsensitive);
+    const int selectedRow = combo->currentIndex();
+    combo->setModel(proxy);
+    combo->setCurrentIndex(selectedRow);
     combos_[snesId] = combo;
     rowLabels_[snesId] = label;
     // THE ROW'S RESULT, IN WORDS, under the same trace switch the input resolution uses above. Added
@@ -1259,7 +1303,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // left on the "no suggestion" placeholder is OMITTED from the mapping rather than stored as a guess:
   // the converter then applies its own default for that program, which is the behaviour the mapping had
   // before for an unknown id, but here it is a state the user chose on purpose and can see.
-  const auto collect = [this, ff7ProgValues]() {
+  const auto collect = [this]() {
     result_.mapping.clear();
     result_.transpose.clear();
     result_.keepNoiseFlag = true;
@@ -1271,11 +1315,15 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     // track list, so it has to be read by BOTH accept buttons exactly like the mapping is.
     if (mergeTracksBox_ != nullptr) result_.mergeEmptyParts = mergeTracksBox_->isChecked();
     for (auto& [snesId, combo] : combos_) {
-      const int idx = combo->currentIndex();
-      if (idx < 0 || idx >= static_cast<int>(ff7ProgValues.size())) {
+      // DATA-KEYED, NOT ROW-KEYED: the selected item carries its program under Qt::UserRole, so the
+      // instrument filter (which reshuffles the dropdown's rows) cannot mis-map a choice. No
+      // selection at all is an invalid variant; the placeholder row carries -1 and is left OUT of the
+      // mapping on purpose - the converter applies its own default for that program.
+      const QVariant chosen = combo->currentData();
+      if (!chosen.isValid()) {
         result_.mapping[snesId] = snesId;
-      } else if (ff7ProgValues[idx] >= 0) {  // < 0 is the placeholder: no suggestion
-        result_.mapping[snesId] = ff7ProgValues[idx];
+      } else if (chosen.toInt() >= 0) {  // < 0 is the placeholder: no suggestion
+        result_.mapping[snesId] = chosen.toInt();
       }
       // THE TRANSPOSE IS READ IN THE SAME PASS, for the same reason the mapping is: the two are one answer
       // about one row, and a second pass is a second chance for them to disagree.
@@ -1438,9 +1486,11 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   const auto selectedOutputProgram = [this, snesId]() -> int {
     const auto it = combos_.find(snesId);
     if (it == combos_.end() || it->second == nullptr) return -1;
-    const int idx = it->second->currentIndex();
-    if (idx < 0 || idx >= static_cast<int>(ff7Programs_.size())) return -1;
-    return ff7Programs_[idx];  // -1 is the "no suggestion" placeholder: no chosen program
+    // DATA-KEYED like the readback: the item carries its program (the placeholder carries -1), so
+    // the instrument filter cannot split the row from the value it selects.
+    const QVariant chosen = it->second->currentData();
+    if (!chosen.isValid()) return -1;
+    return chosen.toInt();  // -1 is the "no suggestion" placeholder: no chosen program
   };
   int program = snesId;
   // ...UNLESS THE CALLER SAID WHICH PROGRAM THIS ROW'S SOURCE VOICE IS. The NES mapper's rows are numbered for

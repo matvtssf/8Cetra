@@ -568,6 +568,7 @@ open.rom.desc = Open a Super Famicom / SNES ROM (.sfc, .smc) or an FF5 sound sna
 open.nes = ROM (FF1, FF2, FF3. NSF coming soon)
 open.nes.desc = Open a Famicom / NES ROM file (.nes) — Final Fantasy 1, 2 or 3
 map.title = Instrument Mapping
+map.filter.placeholder = Filter the instrument lists...
 map.prompt = Map input instruments to output driver instruments:
 map.replaceSoundbank = Convert Original
 map.replaceSoundbank.desc = Transcode and use native input samples on current driver. Modulators such as vibrato and tremolo are affected.
