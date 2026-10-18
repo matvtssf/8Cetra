@@ -174,6 +174,26 @@ struct InstrumentEffectValues {
 [[nodiscard]] InstrumentEffectValues effectValuesFromRegion(const InstrumentRegion& region) noexcept;
 [[nodiscard]] InstrumentEffectValues effectValuesFromDrumRecord(const InstrumentDrumRecord& record) noexcept;
 
+// THE EIGHT AKAO ADSR FIELDS a region/record's four envelope bytes select, composed over the articulation's
+// own fields exactly as the driver composes ADSR1/ADSR2 (docs/62 section 9.3, docs/72 section 7):
+//
+//     ADSR1 = (attack << 8) | (art.ADSR1 & 0x80FF)          -> attack rate + attack mode from the region,
+//                                                              decay rate and sustain level from the art
+//     ADSR2 = (sustainRate << 6) | sustainModeBits(mode) | releaseRate | (art.ADSR2 & 0x2020)
+//                                                              -> sustain/release rates and the sustain
+//                                                                 mode from the region, release mode from
+//                                                                 the art
+//
+// It exists so the UI's preview and any future bank writer compose the register the SAME way; the importers
+// already contain this arithmetic (`composeMelodicAdsr`/`composeDrumAdsr`), and this is the shared statement
+// of it rather than a second implementation that can drift.
+//
+// `articulation` is the eight-field form `AkaoArticulation::adsrFields` carries (attack, decay, sustain
+// level, sustain rate, release rate, attack mode, sustain mode, release mode); the returned array uses the
+// same layout and the same encoding `adsrFromFields` reads.
+[[nodiscard]] std::array<std::uint8_t, 8> composeInstrumentEnvelope(
+    const std::array<std::uint8_t, 8>& articulation, const InstrumentEnvelope& envelope) noexcept;
+
 // =============================================================================
 // 2. The selection tool: per driver, per effect, per context
 // =============================================================================

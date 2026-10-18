@@ -19,12 +19,12 @@
 #include "theme.h"
 
 #include <QLineEdit>
+#include <QString>
 #include <QWidget>
 
 #include <functional>
 
 namespace akseq::ui {
-
 // THE SHARED KNOB FACE. `rect` is the outer bounding box; `fraction` is 0..1 across the sweep;
 // `valueColour` is the arc the value paints (the envelope's accent, the arrangement's override colour);
 // `penWidth` is the arc stroke. Draws the unfilled track, the value arc, the body disc and the pointer —
@@ -38,7 +38,10 @@ class Knob : public QWidget {
  public:
   using Changed = std::function<void(int)>;
 
-  Knob(const Theme& theme, int maximum, Changed changed, QWidget* parent);
+  // `diameter` is the control's OUTER size. The envelope pane's eight knobs are 34px; the instrument tab's
+  // key-map strips are 40px, because the control there sits beside a sample chooser rather than in a dense
+  // grid and its value has to be readable at a glance. The sweep and pointer scale with the rect.
+  Knob(const Theme& theme, int maximum, Changed changed, QWidget* parent, int diameter = 34);
 
   [[nodiscard]] int value() const { return value_; }
   [[nodiscard]] int maximum() const { return max_; }
@@ -47,6 +50,14 @@ class Knob : public QWidget {
   // with `loading_` as well — a knob that reported a change it was merely displaying would mark the bank
   // dirty.
   void setValue(int value);
+
+  // HOW THE VALUE READS ON THE KNOB. Most knobs are their own number, but two cases are not: a sustain
+  // MODE is stored as the driver's number (0/3/5/7) while the knob's positions are 0..3, and an "inherit
+  // the track's state" detent (a region's pan/reverb) has no number at all. The formatter is display-only:
+  // dragging still moves the raw value, and typing still takes the raw value, so nothing downstream has to
+  // know a knob can look different from what it stores.
+  using Formatter = std::function<QString(int)>;
+  void setValueFormatter(Formatter formatter);
 
   void setTheme(const Theme& theme);
 
@@ -67,6 +78,7 @@ class Knob : public QWidget {
   int max_ = 1;
   int value_ = 0;
   Changed changed_;
+  Formatter formatter_;
   bool dragging_ = false;
   int dragFromY_ = 0;
   int dragFromValue_ = 0;

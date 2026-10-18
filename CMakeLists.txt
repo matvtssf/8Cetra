@@ -115,8 +115,16 @@ set(AKSEQ_UI_SOURCES
   timeline_scale.h
   envelope_pane.h
   envelope_pane.cpp
+  # THE COMPACT ADSR PREVIEW that stands beside the instrument tab's key-map strips (it is not the
+  # EnvelopePane above: that pane is the full articulation editor and is no longer in the instrument tab).
+  envelope_preview.h
+  envelope_preview.cpp
   instrument_panel.h
   instrument_panel.cpp
+  # THE EFFECT DESTINATIONS MODAL. Moved out of the instrument pane's body at the user's request ("it's
+  # making the instrument pane messy"); it is read-only capability information.
+  instrument_destinations_dialog.h
+  instrument_destinations_dialog.cpp
   io_dialogs.h
   io_dialogs.cpp
   keyboard_pane.h

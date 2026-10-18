@@ -406,4 +406,23 @@ InstrumentEffectValues effectValuesFromDrumRecord(const InstrumentDrumRecord& re
   return values;
 }
 
+std::array<std::uint8_t, 8> composeInstrumentEnvelope(
+    const std::array<std::uint8_t, 8>& articulation, const InstrumentEnvelope& envelope) noexcept {
+  std::array<std::uint8_t, 8> fields = articulation;
+  // ATTACK: the low seven bits are the rate; bit 7 is the exponential-attack flag, which is ADSR1 bit 15
+  // and therefore field 5's bit 2 in this encoding (`adsrFromFields`). The articulation's own mode is
+  // REPLACED, not kept - the driver's composition masks ADSR1 with 0x80FF and ORs the region's whole byte
+  // back in, so a region attack of 0x00 really does mean linear.
+  fields[0] = static_cast<std::uint8_t>(envelope.attack & 0x7F);
+  fields[5] = static_cast<std::uint8_t>((envelope.attack & 0x80) != 0 ? 4 : 0);
+  // SUSTAIN RATE, SUSTAIN MODE and RELEASE RATE come from the record; the decay rate, the sustain LEVEL and
+  // the release MODE stay the articulation's own (the two `& 0x20`/`& 0x80FF` masks in the driver).
+  fields[3] = static_cast<std::uint8_t>(envelope.sustainRate & 0x7F);
+  // The model stores the driver's mode NUMBERS (0/3/5/7); ADSR2's two bits are selected by mode & 6
+  // (3 -> bit 14, 5 -> bit 15, 7 -> both), which is the same mapping `sustainModeBits` performs.
+  fields[6] = static_cast<std::uint8_t>(envelope.sustainMode & 0x06);
+  fields[4] = static_cast<std::uint8_t>(envelope.releaseRate & 0x1F);
+  return fields;
+}
+
 }  // namespace akseq::config

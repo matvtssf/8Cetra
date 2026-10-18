@@ -576,34 +576,52 @@ output driver is a different question (§81.6 item 2).
 
 ### 81.4.3 The instrument tab
 
-The tab is still docs/19's Instruments pane — the field block with the Type switch on its right, the
-envelope at the top, the keyboard above the sample view, no "Assigned Samples" and no "Sample Details"
-section — with **two sections added between the field block and the sample view** (`instrument_panel.h:24-38`):
+**The 2026-10-18 rework changed this section's SHAPE, at the user's request**, and the current pane is:
 
-* **KEY MAP** — the selected instrument's key-split **REGIONS** (melodic, ten columns: low key, high key,
-  sample, volume, pan, reverb, attack, sustain rate, sustain mode, release) or per-key **DRUM RECORDS** (drum:
-  key, sample, rel unity, volume, pan, reverb, attack, sustain rate, sustain mode, release). Cells edit the
-  model in place, add/remove rows, and an instrument with no map gets a hint sentence rather than an empty
-  grid. The cells' pan/reverb allow `-1` ("inherit"), which is the format's honest default for a melodic
-  region. `[C]` (`instrument_panel.h:212-240`)
-* **EFFECT DESTINATIONS** — the selection tool made visible. The pane shows the **OUTPUT DRIVER** it was told
-  by the shell (never guessed), a **TARGET DRIVER** picker over every registered driver, and an 8-row
-  `EFFECT / STORAGE / CARRIER` table built from `config::planInstrumentEffects(profile, kind)` — so a user
-  can see, for the driver they are about to convert to, which effects ride in instrument data (`NATIVE`),
-  FF7's kit (`SEQUENCE KIT`), baked stream events (`BAKED`) or nowhere (`UNSUPPORTED`). A sentence below the
-  table states what this build would do with the values for that target (native / import-bake / no encoder
-  in this build). `[C]` (`instrument_panel.h:242-258`; locale keys `instrument.dest.*`,
-  `instrument.storage.*`, `instrument.application.*`)
+* **the field block** (name / source / GM / TYPE) unchanged, with the **EFFECT DESTINATIONS...** button now
+  beside the key map's heading rather than a section of its own;
+* **THE KEYBOARD, ABOVE THE KEY MAP** — the user: *"The keyboard should be on top above the Keymap. The
+  sample numbers on the keyboard should be aligned to the bottom of the key ... separate the samples by
+  colour ... utilize the same sample colours."* The key bed draws each key's sample number **bottom-aligned**
+  just above a 3px **sample colour band**, both in the sequencer's per-sample colour (the same 16-colour
+  `Theme::instrumentColour` / core `trackColour` table the piano roll paints notes with); a sample chooser's
+  current text is tinted the same colour. `[C]` (`keyboard_pane.h` SampleColourProvider, `sampleColouredKeyCount()`,
+  `numberBottomGap()`; `instrument_panel.cpp` `sampleColourForId`)
+* **THE KEY MAP AS HORIZONTAL CHANNEL STRIPS** — the user: *"horizontal channel strips. Volume, Pan, ADSR
+  settings should all be knobs ... Reverb should be an on off switch ... Sample column should be first ...
+  add an envelope preview on the right side of the table."* Each region/drum record is one strip:
+  **SAMPLE first** (a combo whose rows carry their sample colour), then LOW KEY / HIGH KEY (or KEY / REL
+  UNITY) as text fields with **stacked** up/down arrows, then VOLUME / PAN / ATTACK / SUSTAIN RATE / SUSTAIN
+  MODE / RELEASE as the shared **`Knob`** (the envelope pane's and the arrangement pan pot's control, 40px
+  here with its value readable), then **REVERB** as the mapping modal's on/off switch design (a
+  `QCheckBox` with its label left and its indicator right): checked = on, unchecked = off, and for a melodic
+  region a **partially-checked "INHERIT"** state for the model's `-1` (keep the track's send). A strip is
+  selected by clicking it; the selected strip is outlined and drives the preview. `[C]`
+  (`instrument_panel.cpp` `buildStrip`, `buildStripHeader`, `ChannelStrip`)
+* **THE ADSR ENVELOPE PREVIEW at the right of the strips** — the highlighted row's envelope composed over
+  its sample's articulation (`config::composeInstrumentEnvelope`), drawn by `EnvelopePreview` from the REAL
+  level generator (`chip::spu::Envelope::configure(adsrFromFields(...))`, `keyOn()`, `tick()`) as the old
+  envelope pane did; with no row highlighted it shows the resolved articulation's own envelope, and with
+  neither it draws only its frame and baseline. `[C]` (`ui/envelope_preview.h`; `instrument_panel.cpp`
+  `previewFields`, `updateEnvelopePreview`; `composeInstrumentEnvelope` in `config/instrument_standard.h`)
+* **THE ENVELOPE PANE IS GONE** — its eight read-only knobs are now the strips' editable knobs and its graph
+  is the preview; the user: *"There is an envelope pane down below, that should probably be removed."*
+* **EFFECT DESTINATIONS MOVED TO A MODAL** — the user: *"it's making the instrument pane messy."* One button
+  opens `InstrumentDestinationsDialog`, which owns the **OUTPUT DRIVER** line (the shell's fact), a
+  **TARGET DRIVER** picker over every registered driver, the 8-row `EFFECT / STORAGE / CARRIER` table built
+  from `config::planInstrumentEffects(profile, kind)` and the APPLICATION sentence (native / import-bake / no
+  encoder in this build). It is read-only. `[C]` (`ui/instrument_destinations_dialog.h`;
+  `instrument_panel.cpp` `openDestinationsDialog`; locale keys `instrument.dest.*`, `instrument.storage.*`,
+  `instrument.application.*`)
+* **THE SAMPLE VIEW** remains at the bottom of the stack.
 
-Both sections are read-only about the song: the key map edits the in-memory model (the same manifest
-boundary every other field uses), and the destination table is a capability report from the registry. The
-pane does **not** bake anything itself and there is no bake button in it: the bake belongs to the
-FF8/FF9 importers, which own the note-to-record knowledge and the stream; the pane reports the decision
-rather than taking it. `[C]` (`instrument_panel.cpp:379-383`)
+The map still edits the in-memory model only (the same manifest boundary every other field uses), and the
+pane still does **not** bake anything itself: the bake belongs to the FF8/FF9 importers, which own the
+note-to-record knowledge and the stream. `[C]` (`instrument_panel.cpp` `onMapValueEdited`)
 
 For an FF8/FF9 import the tab lists the **song's real instruments**, not the conversion's programs: the shell
 builds an `InstrumentModel` from the import's `SourceInstrumentSet` and hands it to the pane with
-`setSourceModel`. `[C]` (`instrument_panel.h:77-82`, `shell.cpp:11287-11373`)
+`setSourceModel`. `[C]` (`instrument_panel.h`, `shell.cpp` `instrumentModelFromSourceInstruments`)
 
 ### 81.4.4 The shell wiring
 
@@ -613,18 +631,23 @@ id), one `Instrument` per source instrument row, each region's `art` resolved to
 program that auditions it (`sourceBankProgramForArt`), the region's volume/envelope copied straight, pan and
 reverb left at `-1` because a melodic region has no such field, and the drum kit's records mapped one for one
 (`attenuation` → `volume`, `panReverb & 0x7F` → `pan`, bit 7 → `reverb`). A source art that no program
-carries maps to `-1` ("unassigned") rather than to an invented sample. `[C]` (`shell.cpp:11287-11373`)
+carries maps to `-1` ("unassigned") rather than to an invented sample. `[C]` (`shell.cpp`)
 
 `applyInstrumentPanelContext` runs at the end of `refreshFromModel` (the one place every load path ends): it
 tells the pane the running output driver, and, only when a song came from an FF8/FF9 import, replaces the
 pane's model with the source model. `refreshFromModel` clears the source set for any other driver, so opening
 an FF7 song after an FF8 import cannot leave the tab describing the previous document. A driver change
-re-tells the pane (`onDriverChange`), so the destination table follows the output driver. `[C]`
-(`shell.cpp:11287-11390`, `:11418-11425`, `:6186-6189`)
+re-tells the pane (`onDriverChange`). `[C]` (`shell.cpp`)
 
-`--selftest-ui` prints the pane's own readback — `instruments standard: <summary>` — which is how the layout
-is verified without a screenshot; a table that stopped filling would look exactly like one with nothing to
-show. `[C]` (`shell.cpp:6396-6400`)
+`--selftest-ui` prints the pane's own readbacks — `instruments standard:` (the map rows and the running
+driver's destination rows) and `instruments envelope:` (the preview) — and `summary()` carries the LAYOUT
+facts the rework is judged by: the strip count and height, the preview's x/points, `destinationsButton=`, and
+`removedSections: assignedSamples / sampleDetails / envelopePane / destSection`, each counted by searching the
+pane's labels for the section headings. A section that was supposed to disappear but is still on screen, or a
+strip list that stopped filling, therefore shows up in the report rather than only in a screenshot. `[C]`
+(`instrument_panel.cpp` `summary`, `instrumentMapSummary`; `shell.cpp` `--selftest-ui`) The modal has its own
+headless path: `--shot-dialog instdest` builds the real dialog, and `summary()` prints its target/output/table
+rows for a check.
 
 ---
 
@@ -648,6 +671,7 @@ the pane and the bake read. `[C]` (the file states each check's purpose; line re
 | `testRegionLookup` | inclusive bounds, reversed pair still covers, a gap has no region, first match wins on overlap |
 | `testDrumRecordLookup` | written-key lookup with gaps; FF7's `24 + key % 12` (36→24, 38→26, 95→35) |
 | `testEffectValuesForNote` | region values resolve; a key outside the map gets the neutral answer; a drum note resolves through the kit |
+| `testComposeEnvelope` | the region-over-articulation ADSR composition the preview draws: attack rate + shape flag from the region, decay/sustain level/release mode from the articulation, sustain mode 7 ⇒ both ADSR2 bits, mode 3 ⇒ the decreasing bit |
 | `testManifestCarriesTheStandard` | region and drum fields round-trip through `writeManifest`/`parseManifest`; an instrument with no map writes no map lines |
 | `testManifestKeepsOldFilesWorking` | a pre-existing manifest still loads; a bad record value is reported and the rest applies |
 
@@ -724,10 +748,11 @@ from the repository root.
 * `cmake --build build-ui --parallel` — clean; the UI target is `/W4 /permissive- /WX` and emitted no warning,
   and `core` emitted none under `/W4 /we4062`.
 * `ctest --test-dir build-ui --output-on-failure -j 4` — **97/97 passed, 0 failed** (the whole `ctest -N`
-  list; run twice: before and after the UI render fix). The two tests this round adds:
-  `instrument_standard` — **182 checks, 0 failures**; `instrument_bake` — **353 checks, 0 failures**
-  (the bake suite was additionally mutation-checked by its author against six deliberately broken
-  implementations, each caught).
+  list, run again after the 2026-10-18 key-map rework). The two tests this round adds:
+  `instrument_standard` — **192 checks, 0 failures** (including the new `testComposeEnvelope` section that
+  pins the region-over-articulation ADSR composition the preview draws); `instrument_bake` —
+  **353 checks, 0 failures** (the bake suite was additionally mutation-checked by its author against six
+  deliberately broken implementations, each caught).
 * `ff8_import` — **246 checks, 0 failures**, fixtures present; the new `[13]`, `[14]`, `[14b]` sections assert
   on real documents that the baked defaults reach the converted model: 104a's `0xBC` record reaches the
   stream as `AA 0x3C` **on the hit's own tick, before the note**; 110's dry record writes a `C3` before its
@@ -735,21 +760,37 @@ from the repository root.
 * `ff9_import` — **1839 checks, 0 failures**; its new `[7]` section derives the expected pans/attenuation
   from the source kit and asserts the converted stream carries them before the hit (106 Feel My Blade:
   **58 volume, 5 pan, 5 reverb events**, 3 off-centre pan values expected and found).
-* `tools\selftests_all.ps1 -BuildDir build-ui` — **9 run, 0 failed, 0 skipped**, including
+* `tools\selftests_all.ps1 -BuildDir build-ui` — **10 run, 0 failed, 0 skipped**, including
   `--ui-strings --locale en` and `--locale ja` both resolved.
-* `tools\verify_checks.ps1 -Song "FF8PSF\FF8 104 Don't Be Afraid.minipsf"` — **OVERALL: PASS**; the
-  `selftest-ui` line for the loaded FF8 document reports
-  `instruments=12 samples=25 … mapKind=regions mapRows=12 … destDriver="ff7" targetDrivers=9 destRows=8
-  destFirstStorage="BAKED" application=importBake` — i.e. the tab is showing the song's twelve real source
-  instruments, not the conversion's programs, and the destination table is filled.
-* **Screenshots, looked at** (`--rail 3` is the Instruments tab): `shots/instrument-ff8-104.png` (English)
-  and `shots/instrument-ff8-104-ja.png` (Japanese). The UK/JP runs show the same numeric content with every
-  new word translated (`キーマップ`, `エフェクトの格納先`, `焼き込み`, …), so the retranslate path is real.
-  **The first render was defective and is recorded here rather than quietly fixed**: every KEY MAP cell
-  showed only the spin arrows because a 60px fixed-width `QSpinBox` collided with the pane's `padding: 2px
-  8px` rule, clipping the value text to a sliver. The fix (minimum width from font metrics, a cell-specific
-  padding rule, fixed columns and five visible rows) is what the final screenshots show; the defect was
-  caught by opening the image, not by any check — which is why §81.5.2's screenshot step is not optional.
+* `tools\verify_checks.ps1 -Song "FF8PSF\FF8 104 Don't Be Afraid.minipsf"` — **OVERALL: PASS** (after the
+  rework: `selftest-ui exit=0 FAIL=0`, `ui-strings` 65/65 in both locales). The loaded FF8 document's report
+  reads `instruments=12 samples=25 … mapKind=regions strips=12 … dest driver="ff7" application=importBake`,
+  and the key map line carries the keyboard's rework evidence: `sampleColours=88 numbersBottomGap=6
+  numberedKeys=88` — every key painted its sample colour and the numbers sit 6px above the key's bottom edge
+  (2px inset + 3px band + 1 clear row), which is the bottom-alignment claim measured rather than asserted.
+* **Screenshots, looked at** (`--rail 3` is the Instruments tab), from `akseq-qt.exe`:
+  * `shots/instrument-strips.png` and `-ja.png` — an FF8 song's real instruments as **horizontal strips**:
+    SAMPLE first (`016` in the sample's own colour), LOW KEY / HIGH KEY text fields, the six knobs with
+    readable values, the REVERB switch showing `INHERIT` for a melodic region, the ENVELOPE preview beside
+    them (a real curve with 28,977 generator points), the keyboard above with bottom-aligned coloured
+    numbers, and the destination modal's button in the map heading. The Japanese run shows every new word
+    translated (`サンプル`, `最低鍵`, `エンベロープ`, `継承`, `エフェクトの格納先...`), so the retranslate
+    path is real.
+  * `shots/instrument-ff7.png` — an FF7 instrument with no map: the hint sentence
+    "no key map: the assigned samples cover the whole keyboard. ADD REGION starts one." and the
+    whole-keyboard sample colour (`#0`) on every key.
+  * `shots/instdest.png` — the **EFFECT DESTINATIONS modal** (`--shot-dialog instdest`), the real dialog: the
+    OUTPUT DRIVER line, the TARGET DRIVER picker and all eight EFFECT/STORAGE/CARRIER rows plus the
+    APPLICATION sentence, with the Close button.
+  **The strips' first render was defective and is recorded here rather than quietly fixed**: the knob values
+  were crossed by the pointer (the pointer reached too far into the knob), the sample/REMOVE controls were
+  clipped at the pane's right edge, and the key bed stretched into a tall empty box because it was the only
+  expanding widget in the column. The fixes (a shorter pointer + centred value on the 40px strip knob,
+  narrower strip columns with a scrolling fallback, a fixed vertical policy plus a bottom stretch) are what
+  the final screenshots show; each was caught by opening the image, not by any check — which is why
+  §81.5.2's screenshot step is not optional. The `summary()` readback also had a wiring error — it compared
+  the hidden sample view's stale y and called the correct layout "FAIL: panes out of order" — now fixed to
+  check only the visible panes, and the preview's x is compared against the strips' x.
 * **Not claimed:** the FF9 driver measurement cited in §81.6.1 is docs/79 §79.14, measured by a separate
   round on its own traces; this round verified only that the FF8/FF9 *importers* bake the values the record
   data carries, not that in-app playback reproduces the driver's exact mix (it does not claim to: §81.3.5).

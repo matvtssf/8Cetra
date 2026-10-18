@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <utility>
 
 namespace akseq::ui {
 
@@ -31,6 +32,36 @@ constexpr int kTopMargin = 6;
 // be the legend.
 constexpr int kHintHeight = 15;
 constexpr int kSideMargin = 6;
+
+// THE SAMPLE COLOUR BAND, at the foot of every coloured key. It is an INSET stripe - 2px from each side
+// and 2px from the bottom - so it reads as something drawn ON the key rather than as the key's own bottom
+// border, and 3px tall so it survives on the narrowest black key that can hold one at all.
+constexpr int kColourBandHeight = 3;
+constexpr int kColourBandInset = 2;
+// The sample number's BASELINE sits this far above the key's bottom: the band's 2 + 3px plus one clear row
+// between the band and the ink. A baseline, not a centred box: the labels are digits and '#', whose ink ends
+// exactly on the baseline, so this is the number's own bottom edge and `numberBottomGap()` can be measured.
+constexpr int kNumberBottomMargin = kColourBandInset + kColourBandHeight + 1;
+// 12% of 255, rounded. A range-aid on WHITE keys only: the band is the exact statement of the sample, and
+// the key's own surface - plain, pressed accent or sounding accent - has to stay the dominant read.
+constexpr int kFaceTintAlpha = 31;
+
+// The stripe a key's sample colour is drawn in, or an empty rect when the key is too narrow to hold one.
+// ONE function for the painter and for `measureSampleColours`, so a key cannot be counted as coloured and
+// then painted plain (or the other way round).
+QRect colourBandRect(const QRect& keyRect) {
+  if (!keyRect.isValid()) return QRect();
+  const int w = keyRect.width() - kColourBandInset * 2;
+  if (w < 1) return QRect();
+  return QRect(keyRect.left() + kColourBandInset,
+               keyRect.bottom() - kColourBandInset - kColourBandHeight + 1, w, kColourBandHeight);
+}
+
+// The baseline a key's sample number is drawn on. Digits have no descender, so the baseline IS the ink's
+// bottom; `numberBottomGap()` and the painter both take it from here rather than each doing the arithmetic.
+int sampleNumberBaseline(const QRect& keyRect) {
+  return keyRect.bottom() - kNumberBottomMargin;
+}
 }  // namespace
 
 KeyboardPane::KeyboardPane(const Theme& theme, QWidget* parent) : QWidget(parent) {
@@ -160,6 +191,30 @@ void KeyboardPane::layoutKeys() {
   measureNumberedKeys();
 }
 
+void KeyboardPane::measureSampleColours() {
+  // THE ONE RESOLUTION OF A KEY'S SAMPLE COLOUR, from the same assignment, provider and RECT the painter
+  // reads. Doing it here rather than in `paintEvent` is what keeps four consumers in step: the band, the
+  // number's ink, the white-key wash and the readback accessors. A key is left invalid - "paints none" -
+  // when there is no provider, no assignment, or the provider has no colour for that sample, and then the
+  // pane draws exactly the key it drew before this API existed.
+  int coloured = 0;
+  for (int i = 0; i < kKeyCount; ++i) {
+    resolvedColour_[i] = QColor();
+    if (!sampleColourProvider_) continue;
+    const int key = kFirstKey + i;
+    const int sample = sampleForKey(key);
+    // An unassigned key is not offered to the provider at all: it has no sample to colour, and a key that
+    // painted a colour while nothing is assigned would read as assigned.
+    if (sample < 0) continue;
+    const QColor colour = sampleColourProvider_(sample);
+    if (!colour.isValid()) continue;
+    resolvedColour_[i] = colour;
+    const QRect r = isBlackKey(key) ? blackRect_[i] : whiteRect_[i];
+    if (colourBandRect(r).isValid()) ++coloured;
+  }
+  sampleColouredKeys_ = coloured;
+}
+
 void KeyboardPane::measureNumberedKeys() {
   // "The keys must show the SAMPLE NUMBER" (docs/19 item 3) is bounded by arithmetic, not by intent: 88 keys
   // across a pane a few hundred pixels wide leaves ~9px for a white key and ~5px for a black one, and "#12"
@@ -169,6 +224,12 @@ void KeyboardPane::measureNumberedKeys() {
   // legible the number is.
   numberedKeys_ = numberedWhite_ = numberedBlack_ = 0;
   numberedCatalogForm_ = numberedCompact_ = 0;
+  // The colours live on the same layout-time geometry as the label counts, so resolve them here too: a
+  // resize or an assignment change re-measures both, and the two accessor families can never be one
+  // change out of step with each other.
+  measureSampleColours();
+  // The bottom-alignment measurement below needs a label; while none fits this is the honest -1.
+  numberBottomGap_ = -1;
   // The widest label that would NOT fit on a black key, and the width available. Reported because
   // `black=0` on its own cannot distinguish "the black keys are too narrow for any digit" from "a black key
   // was never asked" — and those need different fixes. Measured here, from the same font and rect the fit
@@ -195,6 +256,10 @@ void KeyboardPane::measureNumberedKeys() {
       ++numberedBlack_;
     } else {
       ++numberedWhite_;
+      // The FIRST numbered white key is the measurement point for the bottom alignment (the keys are walked
+      // in pitch order, so this is the lowest numbered one). Taken from the same baseline the painter draws
+      // with, so the reported gap describes the screen and not a separate copy of the constants.
+      if (numberBottomGap_ < 0) numberBottomGap_ = r.bottom() - sampleNumberBaseline(r);
     }
     if (label.startsWith(QLatin1Char('#'))) {
       ++numberedCatalogForm_;
@@ -210,6 +275,16 @@ void KeyboardPane::setKeyAssignments(const std::vector<KeyAssignment>& assignmen
   update();
 }
 
+void KeyboardPane::setSampleColourProvider(SampleColourProvider provider) {
+  // The palette stays the caller's: this pane only asks it, per sample, at layout time. Passing an empty
+  // function is the documented way to turn the colouring off again and must restore the plain key look, so
+  // the stored colours are re-resolved from scratch - leaving them behind would paint colours the caller
+  // has already withdrawn.
+  sampleColourProvider_ = std::move(provider);
+  measureNumberedKeys();
+  update();
+}
+
 int KeyboardPane::sampleForKey(int key) const {
   // LAST MATCH WINS would be a rule nobody could predict; FIRST match wins, and the caller supplies ranges
   // in key order. A key outside every range has no sample, which is a real state (an unassigned
@@ -218,6 +293,12 @@ int KeyboardPane::sampleForKey(int key) const {
     if (key >= a.firstKey && key <= a.lastKey) return a.sampleId;
   }
   return -1;
+}
+
+QColor KeyboardPane::sampleColourForKey(int key) const {
+  const int index = key - kFirstKey;
+  if (index < 0 || index >= kKeyCount) return QColor();
+  return resolvedColour_[index];
 }
 
 QRect KeyboardPane::whiteKeyRect(int index) const {
@@ -299,44 +380,72 @@ void KeyboardPane::drawSampleNumber(QPainter& p, int key, const QRect& r) const 
   if (label.isEmpty()) return;
   // The SAME font `measureNumberedKeys` fitted the label with: asking the question twice with a different
   // size is how a label ends up drawn at the width the count said it did not fit. The painter's font is put
-  // back afterwards, so the octave labels that follow are not drawn in a key number's size.
+  // back on EVERY path — the old version returned from the white-key branch without restoring it, so the
+  // octave label drawn after it inherited a key number's size.
   const QFont previous = p.font();
   p.setFont(theme_.uiFont(pointDelta));
-  // At the TOP of the key: clear of the octave label at the bottom, and — on a white key — clear of the
-  // black keys, which are centred on the key's boundary and never over its middle. The ink follows the key
-  // it is written on: dark on a white key, light on a black one.
-  p.setPen(isBlackKey(key) ? theme_.keyWhiteShadow : theme_.keyBlackEdge);
-  // THE LABEL IS BOUNDED BY THE BLACK KEYS, not by the white key's own rectangle.
-  //
-  // The black keys are drawn AFTER the whites and at the TOP of the bed, which is exactly where the number
-  // goes. So a white key whose full width was offered to the text had its number half-covered by the black
-  // key standing on its edge, and the neighbouring white key's number began immediately after — at any
-  // realistic key width the result reads as one smudge, "#0#0#0", rather than as a number per key. That is
-  // what the zoomed capture showed and what the counts could not: `numberedKeys=88/88` was TRUE and useless.
-  //
-  // WHICH SIDE. A black key at `index - 1` is the semitone BELOW this white key, and it sits on this key's
-  // LEFT edge; a black key at `index + 1` sits on the RIGHT edge. Each edge that carries one is inset by half
-  // the drawn black width, and the two are independent — C has no black key below it (B is not black) and
-  // therefore only its right edge is inset, while a key between two sharps has both.
-  //
-  // My first attempt got this backwards: it treated "any neighbouring black key exists" as a single
-  // condition and then inset only the LEFT, so on every C the left was already free and the inset was a
-  // no-op. Nothing changed on screen, which is how the identical screenshot hash caught it.
-  if (!isBlackKey(key)) {
-    // `key - kFirstKey` is the index into the key arrays; `blackKeyRect` takes an index, not a key.
-    const int index = key - kFirstKey;
-    // `blackKeyRect()` is the black key's SLIDE hit area, deliberately narrower than the drawn key
-    // (`whiteKeyWidth * 58 / 200` — see layoutKeys), so the real overlap is half of the drawn width.
-    const int blackHalfW = std::max(1, whiteKeyWidth() * kBlackWidthPercent / 200);
-    QRect textRect(r.left(), r.top() + 2, r.width(), 12);
-    if (blackKeyRect(index - 1).isValid()) textRect.setLeft(r.left() + blackHalfW + 1);
-    if (blackKeyRect(index + 1).isValid()) textRect.setRight(r.right() - blackHalfW - 1);
-    if (textRect.width() >= 4) {
-      p.drawText(textRect, Qt::AlignHCenter | Qt::AlignTop, label);
-    }
-    return;
+  const QFontMetrics fm(p.font());
+  // THE SAMPLE'S OWN COLOUR, when the provider resolved one; otherwise the ink that follows the key - dark
+  // on a white key, light on a black one - which is the pre-colour behaviour kept as the fallback.
+  const QColor sampleColour = resolvedColour_[key - kFirstKey];
+  // BOTTOM-ALIGNED: the baseline sits just above the colour band and the label is centred on the key's FULL
+  // width. The full width is usable only here, at the foot of the key: the black keys that forced the old
+  // top-positioned label to inset away from the key's edges stop at kBlackHeightPercent of the bed, well
+  // above this line. That is also what makes `fittedKeyLabel`'s full-width fit test describe what is
+  // actually drawn - before, a label it counted as fitting could be clipped by the black-key inset.
+  const int textW = fm.horizontalAdvance(label);
+  const int x = r.left() + (r.width() - textW) / 2;
+  const int baseline = sampleNumberBaseline(r);
+  // A ONE-PIXEL DROP SHADOW, white keys only. The sample palette is the piano roll's: brightened in
+  // lightness and saturation so it reads on a near-BLACK roll, which leaves its lighter hues (the yellows
+  // and greens) at barely one step of contrast against a near-white key - a number in that colour alone
+  // would be unreadable, and an unreadable number is the defect this pane exists to avoid. The shadow is
+  // the key's own ink token (`keyBlackEdge`), so the number itself is still literally the sample's colour
+  // and no colour literal appears here. A black key needs none: the palette was chosen for a dark surface,
+  // which is what it is drawn on.
+  if (sampleColour.isValid() && !isBlackKey(key)) {
+    p.setPen(theme_.keyBlackEdge);
+    p.drawText(x + 1, baseline, label);
   }
-  p.drawText(QRect(r.left(), r.top() + 2, r.width(), 12), Qt::AlignHCenter | Qt::AlignTop, label);
+  p.setPen(sampleColour.isValid() ? sampleColour
+                                  : (isBlackKey(key) ? theme_.keyWhiteShadow : theme_.keyBlackEdge));
+  p.drawText(x, baseline, label);
+  p.setFont(previous);
+}
+
+void KeyboardPane::drawOctaveLabel(QPainter& p, int key, const QRect& r) const {
+  if (key % 12 != 0) return;
+  const QString label = QStringLiteral("C%1").arg(key / 12 - 1);
+  // At the TOP of the key, where the sample numbers used to be: both labels are single-line and a key is
+  // ~14px wide, so they cannot share the foot of the key on every C. A NOTE LETTER is a technical
+  // identifier (L-10), like a register name or a hex value, so this stays a literal rather than a catalog
+  // key: "C" is "C" in every locale.
+  const QFont previous = p.font();
+  // The theme's smallest size: the top of the key is bounded by the black keys standing on its edges, and
+  // that is what "C4" has to fit between.
+  p.setFont(theme_.uiFont(-3));
+  const QFontMetrics fm(p.font());
+  // THE LABEL IS BOUNDED BY THE BLACK KEYS, not by the white key's own rectangle. The black keys are drawn
+  // AFTER the whites and at the TOP of the bed, which is exactly where this label now goes; a centred label
+  // would run under the black key on its right on every C.
+  //
+  // WHICH SIDE: a black key at `index - 1` is the semitone BELOW this white key and sits on this key's LEFT
+  // edge; one at `index + 1` sits on the RIGHT edge. Each edge that carries one is inset by half the drawn
+  // black width. C has no black key below it (B is white), so only its right edge is inset; a key between
+  // two sharps would have both. This is the same rule the sample number used while it lived at the top.
+  const int index = key - kFirstKey;
+  // `blackKeyRect()` is the black key's SLIDE hit area (see layoutKeys); the drawn key's half-width is its
+  // own `whiteKeyWidth * 58 / 200`, which is the real overlap.
+  const int blackHalfW = std::max(1, whiteKeyWidth() * kBlackWidthPercent / 200);
+  QRect textRect(r.left(), r.top() + 2, r.width(), fm.height());
+  if (blackKeyRect(index - 1).isValid()) textRect.setLeft(r.left() + blackHalfW + 1);
+  if (blackKeyRect(index + 1).isValid()) textRect.setRight(r.right() - blackHalfW - 1);
+  // A key too narrow for the label gets no clipped label: the same rule the sample number follows.
+  const bool fits = textRect.width() >= fm.horizontalAdvance(label);
+  if (fits) {
+    p.setPen(theme_.keyBlackEdge);
+    p.drawText(textRect, Qt::AlignHCenter | Qt::AlignTop, label);
+  }
   p.setFont(previous);
 }
 
@@ -484,23 +593,29 @@ void KeyboardPane::paintEvent(QPaintEvent* event) {
       face = theme_.accentHover;
     }
     p.fillRect(r, face);
+
+    // THE SAMPLE COLOUR, as a range-aid WASH over the face and then as a BAND at the foot. The wash is 12%
+    // alpha of the sample's own colour, on white keys only - a black key's surface is too dark to carry it
+    // and its band already says which sample serves it. It is drawn OVER the pressed/sounding accent on
+    // purpose: the accent still supplies 88% of the surface, so a sounding key still reads as sounding,
+    // while a range of samples stays visible at a glance even where every key is lit.
+    const QColor sampleColour = resolvedColour_[i];
+    if (sampleColour.isValid()) {
+      QColor tint = sampleColour;
+      tint.setAlpha(kFaceTintAlpha);
+      p.fillRect(r, tint);
+    }
     p.setPen(theme_.keyWhiteShadow);
     p.drawRect(r.adjusted(0, 0, -1, -1));
+    // The band is SOLID and sits at the foot of the key, below the number: the exact statement of the
+    // sample, where a black key - which stops at kBlackHeightPercent of the bed - can never cover it.
+    const QRect band = colourBandRect(r);
+    if (sampleColour.isValid() && band.isValid()) p.fillRect(band, sampleColour);
 
-    // THE SAMPLE NUMBER THIS KEY IS SERVED BY (docs/19 item 3). Drawn at the TOP of the key, where the
-    // number cannot collide with the octave label at the bottom, and where a black key — which is centred
-    // on this key's BOUNDARY, not over its middle — never covers it.
+    // THE SAMPLE NUMBER THIS KEY IS SERVED BY (docs/19 item 3), now at the BOTTOM of the key, and the
+    // octave label on every C, which moved to the TOP when the numbers took the foot (see drawOctaveLabel).
     drawSampleNumber(p, key, r);
-
-    // The octave label on every C, which is how a keyboard is read. C4 is key 60, so the octave number is
-    // key/12 - 1 and the label sits on the Cs alone. A NOTE LETTER is a technical identifier (L-10), like a
-    // register name or a hex value, so this is the pane's only literal and it is deliberately not a catalog
-    // key: "C" is "C" in every locale.
-    if (key % 12 == 0 && r.width() >= 12) {
-      p.setPen(theme_.keyBlackEdge);
-      p.drawText(QRect(r.left(), r.bottom() - 13, r.width(), 12),
-                 Qt::AlignCenter, QStringLiteral("C%1").arg(key / 12 - 1));
-    }
+    drawOctaveLabel(p, key, r);
   }
 
   // Then the black keys OVER them — the order a real keyboard is stacked in.
@@ -519,6 +634,10 @@ void KeyboardPane::paintEvent(QPaintEvent* event) {
     p.fillRect(r, face);
     p.setPen(theme_.keyBlackEdge);
     p.drawRect(r.adjusted(0, 0, -1, -1));
+    // The same colour band on a black key. No face wash here: see the white pass for why.
+    const QColor sampleColour = resolvedColour_[i];
+    const QRect band = colourBandRect(r);
+    if (sampleColour.isValid() && band.isValid()) p.fillRect(band, sampleColour);
     // A black key carries the number too, when one fits in its width. `measureNumberedKeys` has already
     // answered whether it does, so the drawing does not re-decide it with different arithmetic.
     drawSampleNumber(p, key, r);

@@ -41,24 +41,26 @@ void paintKnobFace(QPainter& p, const QRectF& rect, const Theme& theme, double f
   p.setBrush(theme.panelAltBg);
   p.drawEllipse(body);
 
-  // The pointer, at the same angle the arc ended at. It occupies the OUTER HALF of the body only, so a
+  // The pointer, at the same angle the arc ended at. It occupies the OUTER PART of the body only, so a
   // value printed in the centre stays clear of it at every angle — drawn from the centre outward, the
-  // number and the pointer crossed each other at the ends of the range.
+  // number and the pointer crossed each other at the ends of the range. The inner end sits at 0.6 of the
+  // radius rather than 0.45: a three-digit value on the key-map strips is wide enough to touch a pointer
+  // that reaches further in (measured on a screenshot, 2026-10-18).
   const double radians = (kStartDegrees - kSweepDegrees * fraction) * kPi / 180.0;
   const QPointF centre = body.center();
   const double radius = body.width() / 2.0 - 1.0;
   p.setPen(QPen(theme.textPrimary, penWidth > 2 ? 2 : 1));
-  p.drawLine(QPointF(centre.x() + radius * 0.45 * std::cos(radians),
-                     centre.y() - radius * 0.45 * std::sin(radians)),
+  p.drawLine(QPointF(centre.x() + radius * 0.60 * std::cos(radians),
+                     centre.y() - radius * 0.60 * std::sin(radians)),
              QPointF(centre.x() + radius * std::cos(radians),
                      centre.y() - radius * std::sin(radians)));
 }
 
-Knob::Knob(const Theme& theme, int maximum, Changed changed, QWidget* parent)
+Knob::Knob(const Theme& theme, int maximum, Changed changed, QWidget* parent, int diameter)
     : QWidget(parent), theme_(theme), max_(std::max(1, maximum)), changed_(std::move(changed)) {
-  // Small on purpose: eight of them plus their labels share the envelope pane with a graph, and a knob's
-  // job is to be turned, not to be admired.
-  setFixedSize(34, 34);
+  // Small by default on purpose: eight of them plus their labels share the envelope pane with a graph, and
+  // a knob's job is to be turned, not to be admired. The instrument tab's strips ask for a larger one.
+  setFixedSize(diameter, diameter);
   // A vertical drag is the gesture, so the pointer says so: a knob that looks clickable is a knob nobody
   // tries to drag.
   setCursor(Qt::SizeVerCursor);
@@ -77,6 +79,11 @@ void Knob::setTheme(const Theme& theme) {
   update();
 }
 
+void Knob::setValueFormatter(Formatter formatter) {
+  formatter_ = std::move(formatter);
+  update();
+}
+
 void Knob::paintEvent(QPaintEvent* event) {
   Q_UNUSED(event);
   QPainter p(this);
@@ -91,9 +98,20 @@ void Knob::paintEvent(QPaintEvent* event) {
   const QRectF body = outer.adjusted(5.0, 5.0, -5.0, -5.0);
   const QPointF centre = body.center();
   p.setPen(theme_.textPrimary);
-  p.setFont(theme_.uiFont(-3, true));
-  p.drawText(QRectF(body.left(), centre.y() + 2.0, body.width(), 10.0),
-             Qt::AlignHCenter | Qt::AlignTop, QString::number(value_));
+  // THE VALUE'S SIZE FOLLOWS THE CONTROL'S: a 34px knob keeps the envelope pane's -3pt readout, a 40px
+  // strip knob has room for -1pt, which is the difference between a number that can be read and a smudge.
+  // The bigger knob centres its number because the value is three digits there and the pointer's inner end
+  // reaches into the lower half at the extremes of the sweep; the small knob keeps its long-standing
+  // below-centre position so the envelope pane's look does not move.
+  const QString displayed = formatter_ ? formatter_(value_) : QString::number(value_);
+  if (width() >= 38) {
+    p.setFont(theme_.uiFont(-2, true));
+    p.drawText(body, Qt::AlignCenter, displayed);
+  } else {
+    p.setFont(theme_.uiFont(-3, true));
+    p.drawText(QRectF(body.left(), centre.y() + 2.0, body.width(), 10.0),
+               Qt::AlignHCenter | Qt::AlignTop, displayed);
+  }
 }
 
 void Knob::mousePressEvent(QMouseEvent* event) {

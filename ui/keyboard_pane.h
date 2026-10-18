@@ -25,6 +25,19 @@
 // `keyboard.velocity`). `velocityAtY` is the ONE function that produces it, so the press path and the
 // report cannot end up describing different rules.
 //
+// SAMPLE COLOUR, AND WHY THE NUMBERS MOVED TO THE FOOT OF THE KEY. The sample a key is served by is now
+// drawn twice: as its number, and as the sequencer's own colour for that sample — the same 16-colour
+// instrument table the piano roll shades notes with — as a 3px band inset at the foot of the key plus a
+// 12%-alpha wash on white keys. The palette is NOT this pane's: the caller installs a `SampleColourProvider`
+// so the one-Theme rule holds and an empty provider restores the plain key look. The numbers are
+// BOTTOM-ALIGNED for the same reason the band is: the foot of a key is the one region a black key can never
+// cover, so a white key's number finally has its FULL width to fit in (the old top position had to inset
+// away from the black keys standing on the key's edges, while `measureNumberedKeys` measured the full width
+// — a label counted as fitting could be clipped). The octave label therefore moved to the key's top, where
+// the numbers used to be: two single-line labels at the bottom of a key ~14px wide would overprint on
+// every C. The lit keys still come from the model, and the velocity rule, hover/accent marks and hit test
+// are unchanged.
+//
 // The lit keys come from the model, not from a guess: the caller passes the notes actually sounding on the
 // selected track at the playhead tick, so the keyboard agrees with the notation rather than approximating
 // it.
@@ -33,8 +46,10 @@
 
 #include "theme.h"
 
+#include <QColor>
 #include <QWidget>
 
+#include <functional>
 #include <set>
 #include <vector>
 
@@ -72,6 +87,20 @@ class KeyboardPane : public QWidget {
   [[nodiscard]] const std::vector<KeyAssignment>& keyAssignments() const { return assignments_; }
   // The sample id serving a key, or -1 when nothing is assigned to it.
   [[nodiscard]] int sampleForKey(int key) const;
+
+  // WHICH COLOUR A KEY IS. The sample/instrument palette belongs to the sequencer, so this pane is TOLD
+  // the mapping instead of owning one: still one Theme, still no colour literal in a paint routine, and
+  // the keyboard cannot drift from the piano roll's note colours. The id handed to the provider is
+  // `sampleForKey`'s (the bank's articulation index); an EMPTY provider is a real state — no song or no
+  // sample selected — and means "no colouring", i.e. the plain key look this pane had before.
+  using SampleColourProvider = std::function<QColor(int sampleId)>;
+  void setSampleColourProvider(SampleColourProvider provider);
+  // The colour a key actually paints (its band, face wash and number ink), or an invalid QColor when it
+  // paints none. Resolved once at layout time from the same provider, assignment and rect the painter
+  // reads, so a readback cannot describe a different colour from the one on screen. A key outside
+  // [kFirstKey, kFirstKey + kKeyCount) has no colour.
+  [[nodiscard]] QColor sampleColourForKey(int key) const;
+
   // HOW MANY KEYS ACTUALLY DRAW A NUMBER. A number is only drawn where it FITS — a black key is ~5px wide
   // at a body width and cannot hold "#12" — so this is measured during layout rather than asserted, and the
   // report can tell "no assignment" apart from "the label did not fit". `catalogFormCount` is how many keys
@@ -83,6 +112,16 @@ class KeyboardPane : public QWidget {
   [[nodiscard]] int numberedBlackCount() const { return numberedBlack_; }
   [[nodiscard]] int numberedCatalogFormCount() const { return numberedCatalogForm_; }
   [[nodiscard]] int numberedCompactFormCount() const { return numberedCompact_; }
+  // HOW MANY KEYS PAINT A COLOUR BAND. A band needs a resolved colour AND room for its 2px inset on both
+  // sides, so this is measured with the same band rect the painter uses rather than assumed to be 88. On
+  // a pane wide enough for an 11px white key it is all 88; a very narrow pane leaves some keys no room.
+  [[nodiscard]] int sampleColouredKeyCount() const { return sampleColouredKeys_; }
+  // THE BOTTOM ALIGNMENT, MEASURED. Pixels from the first numbered WHITE key's ink bottom to that key's
+  // rect bottom; -1 when no white key carries a number. The ink bottom IS the baseline here — the labels
+  // are digits and '#' and carry no descender — and the number is drawn with exactly that baseline, so
+  // "bottom-aligned" is a number in the report rather than an adjective. The gap contains the colour band
+  // (2px inset + 3px tall) plus one clear row between the band and the ink.
+  [[nodiscard]] int numberBottomGap() const { return numberBottomGap_; }
   // WHY A BLACK KEY CARRIES NO NUMBER, as two widths: the key's own width, and what the shortest possible
   // label needs at the theme's smallest size. `black=0` alone cannot distinguish "too narrow for any digit"
   // from "never asked", and those need different fixes. The white-key accessor below already exists for the
@@ -154,10 +193,26 @@ class KeyboardPane : public QWidget {
   // How many keys can carry a label at the current width and font. Kept apart from the painting so the
   // report measures the same question the painting asks.
   void measureNumberedKeys();
+  // Resolve every key's sample colour through the provider, from the same assignments and rects the
+  // painter reads, and count the keys whose band has room. Run by `measureNumberedKeys`, which every
+  // geometry, assignment, theme and provider change already calls.
+  void measureSampleColours();
+  // The octave label ("C4") on every C, at the key's top since the sample numbers moved to its foot.
+  // Bounded by the neighbouring black keys exactly as the number used to be: drawn before the black keys
+  // are painted over the white ones, so an un-inset label would vanish under them.
+  void drawOctaveLabel(QPainter& p, int key, const QRect& r) const;
 
   Theme theme_ = Theme::dark();
   std::set<int> sounding_;
   std::vector<KeyAssignment> assignments_;
+  // The caller's palette mapping; empty until `setSampleColourProvider` is called and after it is cleared.
+  SampleColourProvider sampleColourProvider_;
+  // LAYOUT-TIME colours, one per key in key order, so the band, the number ink and the readback are one
+  // resolution rather than three lookups that could disagree. QColor's default constructor is the invalid
+  // colour, which is exactly "this key paints no sample colour".
+  QColor resolvedColour_[kKeyCount];
+  int sampleColouredKeys_ = 0;
+  int numberBottomGap_ = -1;
   int pressedKey_ = -1;
   // The key and depth of the LAST press, kept after the button is released so the velocity marker stays on
   // screen to be read. `pressedKey_` is the live one; these are what the marker falls back to.

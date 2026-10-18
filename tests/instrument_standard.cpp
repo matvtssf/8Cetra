@@ -369,6 +369,33 @@ void testEffectValuesForNote() {
   CHECK(hit.reverb == 0, "the kit record's reverb resolves", num(hit.reverb), "0");
 }
 
+void testComposeEnvelope() {
+  // THE COMPOSITION THE TAB'S PREVIEW AND ANY FUTURE BANK WRITER USE: a region's four envelope bytes over
+  // the articulation's own eight ADSR fields, exactly as the driver composes ADSR1/ADSR2 (docs/62 §9.3).
+  // The articulation's decay rate, sustain level and release MODE survive; the region replaces the attack
+  // (rate + shape flag), sustain rate, sustain mode and release rate.
+  const std::array<std::uint8_t, 8> articulation = {10, 11, 12, 13, 14, 4, 2, 4};
+  const akseq::config::InstrumentEnvelope envelope{/*attack*/ 12, /*sustainRate*/ 34,
+                                                   /*sustainMode*/ 7, /*releaseRate*/ 9};
+  const auto fields = akseq::config::composeInstrumentEnvelope(articulation, envelope);
+  CHECK(fields[0] == 12, "the attack rate comes from the region", num(fields[0]), "12");
+  CHECK(fields[5] == 0, "a region attack byte below 0x80 means linear attack", num(fields[5]), "0");
+  CHECK(fields[1] == 11 && fields[2] == 12, "decay rate and sustain level stay the articulation's",
+        num(fields[1]) + "/" + num(fields[2]), "11/12");
+  CHECK(fields[3] == 34, "the sustain rate comes from the region", num(fields[3]), "34");
+  // sustainMode 7 selects BOTH ADSR2 bits = 4|2 = 6 in the eight-field encoding.
+  CHECK(fields[6] == 6, "sustain mode 7 sets both ADSR2 bits", num(fields[6]), "6");
+  CHECK(fields[4] == 9, "the release rate comes from the region", num(fields[4]), "9");
+  CHECK(fields[7] == articulation[7], "the release MODE stays the articulation's", num(fields[7]), "4");
+  // BIT 7 of the region's attack byte is the exponential-attack flag, which lives in field 5 bit 2 - the
+  // rate itself is the low seven bits.
+  const auto exponential = akseq::config::composeInstrumentEnvelope(
+      articulation, akseq::config::InstrumentEnvelope{static_cast<int>(0x8C), 0, 3, 0});
+  CHECK(exponential[0] == 0x0C, "the attack rate masks off the shape flag", num(exponential[0]), "12");
+  CHECK(exponential[5] == 4, "the exponential flag sets the attack-mode field", num(exponential[5]), "4");
+  CHECK(exponential[6] == 2, "sustain mode 3 sets the decreasing bit", num(exponential[6]), "2");
+}
+
 // --- persistence ------------------------------------------------------------------------------------
 
 void testManifestCarriesTheStandard() {
@@ -486,6 +513,7 @@ int main() {
   testRegionLookup();
   testDrumRecordLookup();
   testEffectValuesForNote();
+  testComposeEnvelope();
   testManifestCarriesTheStandard();
   testManifestKeepsOldFilesWorking();
 

@@ -54,6 +54,33 @@ file, the pane is wrong.
 ### 5. Sample Details
 * **Remove it.** *"It's basically just a repeat of what's in the Samples tab."*
 
+### 6. The 2026-10-18 key-map rework (this supersedes parts of items 2-4)
+The user's words: *"horizontal channel strips. Volume, Pan, ADSR settings should all be knobs. Reverb should be
+an on off switch ... Sample column should be first. The keyboard should be on top above the Keymap. The sample
+numbers on the keyboard should be aligned to the bottom of the key ... separate the samples by colour ...
+use the same sample colours ... add an envelope preview on the right side of the table ... The Effect
+Destinations looks like an informational panel ... move it to a modal ... There is an envelope pane down
+below, that should probably be removed."*
+
+* **The keyboard is ABOVE the key map**, above every other pane in the detail stack. Its sample numbers are
+  **bottom-aligned** on each key, drawn over a **3px band in the sequencer's own sample colour** (the piano
+  roll's per-instrument palette), with a 12% colour wash on white keys. The octave label ("C4") moved to the
+  key's top where the number used to be.
+* **The key map is a list of horizontal CHANNEL STRIPS**, one per region/drum record, in this order:
+  **SAMPLE** (a chooser, first as requested, its rows and current text in the sample's colour), LOW/HIGH KEY
+  (or KEY/REL UNITY) as text fields with **stacked** up/down arrows, then VOLUME, PAN, ATTACK, SUSTAIN RATE,
+  SUSTAIN MODE and RELEASE as **knobs** (the existing knob design, 40px), then **REVERB** as the mapping
+  modal's on/off switch (label left, indicator right; on = checked, off = unchecked, and a melodic region's
+  "inherit" = partially checked). A strip is selected by clicking it and is outlined.
+* **An ADSR ENVELOPE PREVIEW sits at the right of the strips**, showing the highlighted row's real envelope
+  curve; with no row highlighted it shows the resolved articulation's own envelope.
+* **The bottom ENVELOPE PANE is REMOVED.** Its knobs are the strips' editable knobs; its graph is the
+  preview. `EnvelopePane` remains in the codebase for any other use but is not in this tab.
+* **EFFECT DESTINATIONS is a MODAL** opened by a button beside the key map's heading; it keeps the OUTPUT
+  DRIVER line, the TARGET DRIVER picker, the eight-row table and the APPLICATION sentence.
+* The **SAMPLE VIEW** stays at the bottom of the stack. The "keep open space" instruction in item 2 is
+  satisfied by the preview column's fixed width and the layout's bottom stretch.
+
 ---
 
 ## MML tab

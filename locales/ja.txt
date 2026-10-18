@@ -254,6 +254,36 @@ instrument.map.column.sustainrate = サステインレート
 instrument.map.column.sustainmode = サステインモード
 instrument.map.column.release = リリース
 
+#. 各ストリップのツールチップ。値はドライバー自身の単位で、音量/減衰の文はドライバーの法則そのもの
+#. (0 = スケーリングなし、それ以外は raw/128 - docs/79 79.3.1)。
+instrument.map.tip.sample = このリージョン/レコードが鳴らすサンプル。番号はサンプルバンクの ID
+instrument.map.tip.low = このリージョンが担当する最低音
+instrument.map.tip.high = このリージョンが担当する最高音
+instrument.map.tip.key = このキットレコードが対応する書き込みキー
+instrument.map.tip.relunity = このレコードがサンプルを鳴らす音程 (自然なキーとの相対)
+instrument.map.tip.volume = リージョン音量 / ドラム減衰: 0 はスケーリングなし、それ以外は raw/128
+instrument.map.tip.pan = ドライバー自身の単位のパン。最後の位置はトラックのパンを継承
+instrument.map.tip.attack = アタックレート。bit 7 は指数アタックフラグ
+instrument.map.tip.sustainrate = サステインレート
+instrument.map.tip.sustainmode = サステインモード。ドライバーの値は 0/3/5/7 の4つ
+instrument.map.tip.release = リリースレート
+instrument.map.tip.reverb = このレコードのリバーブ ON/OFF。「継承」はトラックの送りを変更しません
+#. リバーブスイッチ自身に表示する状態の語 (マッピングモーダルの ON/OFF デザイン)。3つ目は旋律リージョンの
+#. 「-1」= 上書きしない、つまりトラックのリバーブ送りをそのまま使う状態です。
+instrument.switch.on = ON
+instrument.switch.off = OFF
+instrument.switch.inherit = 継承
+#. ストリップの横の ADSR プレビュー。強調表示された行のカーブを、そのサンプルのアーティキュレーションに
+#. 重ねて表示します。{row} はキャプション上の 1 始まりの行番号です。
+instrument.preview.heading = エンベロープ
+instrument.preview.none = 行を選ぶとエンベロープが表示されます
+instrument.preview.sample = サンプル {sample}
+instrument.preview.region = R{row}  サンプル {sample}  キー {low}-{high}
+instrument.preview.record = R{row}  サンプル {sample}  キー {key}
+#. TYPE スイッチの横にある、エフェクトの格納先モーダルを開くボタン ({driver} は実行中のドライバー)。
+instrument.dest.open = エフェクトの格納先...
+instrument.dest.open.tip = {driver} の各エフェクトの格納先。内部でターゲットドライバーを切り替えて比較できます
+
 #. エフェクトの格納先。選択したターゲットドライバーが、FF8/FF9 の楽器が持つ 8 個のエフェクトを
 #. どこに格納するかを示します。OUTPUT DRIVER はこのビルドが実際に再生するドライバー、TARGET DRIVER は
 #. 登録された全ドライバーを切り替えて表を比較するための選択です。表の下の文が、このビルドが実際に

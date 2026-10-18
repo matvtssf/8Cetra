@@ -296,6 +296,36 @@ instrument.map.column.sustainrate = SUSTAIN RATE
 instrument.map.column.sustainmode = SUSTAIN MODE
 instrument.map.column.release = RELEASE
 
+#. The strip controls' tooltips: one per editable field. The numbers are the driver's own units, and the
+#. volume/attenuation sentence is the driver's own law (0 = no scaling, otherwise raw/128 - docs/79 79.3.1).
+instrument.map.tip.sample = the sample this region or record plays; the number is the sample bank's id
+instrument.map.tip.low = the lowest key this region covers
+instrument.map.tip.high = the highest key this region covers
+instrument.map.tip.key = the written key this kit record answers
+instrument.map.tip.relunity = the pitch this record plays the sample at, relative to its natural key
+instrument.map.tip.volume = region volume / drum attenuation: 0 means no scaling, otherwise raw/128
+instrument.map.tip.pan = pan in the driver's own units; the last position means inherit the track's pan
+instrument.map.tip.attack = attack rate; bit 7 is the exponential-attack flag
+instrument.map.tip.sustainrate = sustain rate
+instrument.map.tip.sustainmode = sustain mode; the driver has four values, 0/3/5/7
+instrument.map.tip.release = release rate
+instrument.map.tip.reverb = reverb on/off for this record; inherit leaves the track's send alone
+#. The reverb switch's own state words, shown ON the switch (it is the mapping modal's on/off design). The
+#. third state is a melodic region's "-1": no override, so the track's reverb send is kept.
+instrument.switch.on = ON
+instrument.switch.off = OFF
+instrument.switch.inherit = INHERIT
+#. The ADSR preview beside the strips: the curve of the HIGHLIGHTED row, composed over its sample's own
+#. articulation. {row} is 1-based in the caption (a row label, not an index into a file).
+instrument.preview.heading = ENVELOPE
+instrument.preview.none = select a row to see its envelope
+instrument.preview.sample = SAMPLE {sample}
+instrument.preview.region = R{row}  SAMPLE {sample}  KEYS {low}-{high}
+instrument.preview.record = R{row}  SAMPLE {sample}  KEY {key}
+#. The button beside the TYPE switch that opens the effect-destinations modal ({driver} is the running one).
+instrument.dest.open = EFFECT DESTINATIONS...
+instrument.dest.open.tip = where each effect is stored for {driver}; pick another target driver inside to compare
+
 #. The instrument tab's EFFECT DESTINATIONS section: where a target driver stores each of the eight
 #. effects an FF8/FF9 instrument carries. OUTPUT DRIVER is the driver this build plays; TARGET DRIVER is
 #. a picker over every registered driver, so the table can be compared across drivers; the sentence under

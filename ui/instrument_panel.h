@@ -1,52 +1,47 @@
 // InstrumentPanel — the Instruments and Samples tabs (docs/12-instrument-sample-model.md, docs/17 Q5).
 //
-// THE SHAPE IS docs/19's "Instruments tab", and it was rebuilt to it after a round that contradicted the
-// spec: the instrument list is the body's LEFT column, the fields (Name / Source / GM) are the first row of
-// the detail stack with the TYPE switch on their RIGHT, and below them the panes are ENVELOPE, then
-// KEYBOARD, then SAMPLE VIEW (which owns the sample list in its own left column). Two sections are gone
-// rather than moved: "Assigned Samples" — the sample's number is on the keys and its row is highlighted in
-// the sample list now — and "Sample Details", which repeated the Samples tab.
+// THE SHAPE, as of the 2026-10-18 rework:
 //
-// The model splits two things the old shell had merged into one flat name map:
+//   list column (LEFT)   the instruments (or, on the Samples tab, nothing — the sample list lives in the
+//                        sample view's own column)
+//   detail stack (RIGHT) 1 NAME / SOURCE / GM / TYPE field block, with the EFFECT DESTINATIONS button
+//                          under the TYPE switch
+//                        2 KEYBOARD — the 88-key bed, above the map so the numbers it draws are the first
+//                          thing read
+//                        3 KEY MAP — the instrument's key-split REGIONS (melodic) or per-key DRUM RECORDS,
+//                          drawn as horizontal CHANNEL STRIPS: sample chooser first, then the key fields,
+//                          then VOLUME / PAN / ATTACK / SUSTAIN RATE / SUSTAIN MODE / RELEASE as knobs (the
+//                          same Knob the envelope pane and the arrangement's pan pot use), REVERB as the
+//                          mapping modal's on/off switch, and an ADSR ENVELOPE PREVIEW at the right that
+//                          follows the highlighted strip
+//                        4 SAMPLE VIEW — the waveform plus the sample list in its own column
 //
-//   Sample     — the bank's articulation PLUS the documentation the user supplies (source, GM patch)
-//   Instrument — the thing a ProgramChange selects, with its OWN name and source, and a LIST of
-//                assigned sample ids (a list because FF8/FF9 need many-to-one)
+// THE OLD TABLE IS GONE, at the user's request ("horizontal channel strips. Volume, Pan, ADSR settings
+// should all be knobs ... Reverb should be an on off switch ... Sample column should be first ... add an
+// envelope preview on the right side of the table"). The old bottom EnvelopePane is gone too: its knobs
+// were read-only and the strips' knobs are the editable form of the same eight ADSR fields, with the
+// preview showing the resulting curve. `envelopeSummary()` is kept as a headless readback and now reports
+// the preview (the real level-generator curve, as before).
 //
-// The panel is editable, and that is the point: `names.json` is a migration input, not the destination.
-// Edits are held in the model and written through the same manifest the Win32 shell used, so an edit
-// here survives a restart without ever touching the song.
+// THE EFFECT DESTINATIONS MOVED TO A MODAL. The capability table "looks like an informational panel ... it's
+// making the instrument pane messy", so the pane keeps one button and `InstrumentDestinationsDialog` owns the
+// OUTPUT/TARGET driver lines, the eight-row EFFECT/STORAGE/CARRIER table and the APPLICATION sentence.
 //
-// WHAT THIS DELIBERATELY DOES NOT DO. It does not write to the sequence. An instrument name is
-// documentation ABOUT the music, not part of it — the format has nowhere to put it. Keeping that
-// boundary is what makes the editor safe to use on a file you care about.
-//
-// THE FF8/FF9 INSTRUMENT STANDARD (docs/79, config/instrument_standard.h) added two sections between the
-// field block and the sample view, because an FF8/FF9 instrument carries more than a sample id:
-//
-//   KEY MAP              — the instrument's key-split REGIONS (melodic) or per-key DRUM RECORDS, edited
-//                          straight into the model. FF4-FF7 instruments usually have no map, and then a
-//                          hint sentence replaces the grid rather than an empty table.
-//   EFFECT DESTINATIONS  — where the selected TARGET driver stores each of the eight effects: its own
-//                          instrument data, FF7's sequence-resident kit, a baked sequence event, or nowhere.
-//                          A sentence under the table says what THIS build would do with the values for that
-//                          driver; this pane never bakes anything itself (the FF8/FF9 importers own the
-//                          note-to-record knowledge and the stream), so there is no bake action here.
-//
-// BOTH SECTIONS ARE READ-ONLY ABOUT THE SONG: the key map edits the in-memory model (the same manifest
-// boundary every other field uses), and the destination table is a capability report from the driver
-// registry. The output driver is told to the pane by the shell (`setOutputDriverId`); it is never guessed.
+// THE PANE IS READ-ONLY ABOUT THE SONG: the key map edits the in-memory model (the manifest boundary every
+// other field uses), and the destination modal is a capability report from the driver registry. The running
+// output driver is told to the pane by the shell (`setOutputDriverId`); it is never guessed.
 
 #pragma once
 
-#include "envelope_pane.h"
+#include "envelope_preview.h"
 #include "keyboard_pane.h"
 #include "sample_view_pane.h"
 #include "theme.h"
 
 #include "akseq/config/instrument_model.h"
-#include "akseq/play/akao_bank.h"
+#include "akseq/config/driver.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/akao_bank.h"
 
 #include <QWidget>
 
@@ -55,14 +50,12 @@
 #include <string>
 #include <vector>
 
-class QComboBox;
-class QEvent;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QSpinBox;
-class QTableWidget;
 class QToolButton;
+class QVBoxLayout;
 
 namespace akseq::ui {
 
@@ -82,9 +75,9 @@ class InstrumentPanel : public QWidget {
   // unsaved marker, so both entry points leave the pane in the same consistent state.
   void setSourceModel(const akseq::config::InstrumentModel& model);
   // WHICH DRIVER THIS BUILD PLAYS, as a fact from the shell: called on song load and on driver change.
-  // It sets the OUTPUT DRIVER line and the DEFAULT selection of the TARGET DRIVER picker (the picker
-  // itself lists every registered driver so the user can compare their capability profiles). An id the
-  // registry does not know is a real state and selects the default profile rather than inventing a row.
+  // It is shown in the EFFECT DESTINATIONS modal's OUTPUT DRIVER line and used as that dialog's default
+  // TARGET, and `summary()` reports it. An id the registry does not know is a real state and falls back to
+  // the default driver rather than inventing a title.
   void setOutputDriverId(const std::string& driverId);
   // 0 = Instruments (by program), 1 = Samples (by articulation id).
   void setTab(int tab);
@@ -119,23 +112,24 @@ class InstrumentPanel : public QWidget {
   void applyManifest(const std::string& manifestText);
   // A one-line description of what the panel is showing, for the status bar and for a headless check.
   //
-  // THIS IS WHERE THE LAYOUT IS READ BACK. docs/19's five items are claims about ARRANGEMENT — a field block
-  // with the Type switch on its right, the envelope at the top of the stack, the keyboard above the sample
-  // view, the sample list inside the sample view, and two sections GONE — and a build cannot show any of
-  // them. So the summary carries the numbers that can falsify them: the widget coordinates that give the
-  // stack order, the geometry that puts the switch right of the fields, the columns of the sample view, and
-  // a search of the widget tree for the two removed sections' headings.
+  // THIS IS WHERE THE LAYOUT IS READ BACK. The 2026-10-18 rework is a set of claims about ARRANGEMENT (the
+  // keyboard above the key map, the map drawn as strips rather than a table, an envelope preview beside it,
+  // the Effect Destinations section gone from the body, the old envelope pane gone) and a build cannot show
+  // any of them. The summary carries the numbers that can falsify them: the widget coordinates that give the
+  // stack order, the strip count/height, the preview's presence and point count, and a search of the widget
+  // tree for the removed sections' headings.
   [[nodiscard]] QString summary() const;
-  // HEADLESS READBACK of the two sections added for the FF8/FF9 instrument standard: the selected
-  // instrument's map mode and every row, then the eight destination rows for the selected target driver
-  // (effect, storage word, carrier) and the APPLICATION verdict. This is how the layout is verified
-  // without a screenshot — a table that stopped filling would look exactly like one with nothing to show.
+  // HEADLESS READBACK of the key map and the driver standard: the selected instrument's map mode and every
+  // strip row (sample, keys, knobs, reverb), the envelope preview's state, then the running driver's eight
+  // destination rows and the APPLICATION verdict. This is how the arrangement is verified without a
+  // screenshot — a strip that stopped filling would look exactly like one with nothing to show.
   [[nodiscard]] QString instrumentMapSummary() const;
-  // The envelope pane's state, so a check can confirm the curve is the real generator rather than a
+  // The envelope PREVIEW's state, so a check can confirm the curve is the real generator rather than a
   // placeholder: a drawn curve with no points would look plausible and mean nothing.
   [[nodiscard]] QString envelopeSummary() const;
   // The keyboard's own check: it hit-tests the centre of a black key and reports which key that resolved
-  // to. If drawing and hit-testing ever drift, this number is where it shows.
+  // to, plus the sample colours painted and where the numbers sit vertically. If drawing and hit-testing
+  // ever drift, or the numbers are not bottom-aligned, these numbers are where it shows.
   [[nodiscard]] QString keyboardSummary() const;
   // The waveform's state: how many samples were decoded and where the loop is. A pane that drew an empty
   // graph would look the same as one whose decode produced nothing, so the count is reported.
@@ -147,6 +141,10 @@ class InstrumentPanel : public QWidget {
   // How many keys are lit. "The keyboard highlights what is playing" is otherwise unverifiable from a
   // report, and a keyboard that lights nothing looks the same as one that is correct during a rest.
   [[nodiscard]] int soundingKeyCount() const;
+  // The kind the pane is currently showing, for a headless caller (the shell's `--shot-dialog instdest`
+  // builds the destinations modal with the same profile column the pane would). A one-line accessor rather
+  // than making the shell guess: the two controls describe the same instrument.
+  [[nodiscard]] akseq::config::InstrumentKind currentKindForCheck() const;
 
   // Visual velocity meter is hidden by default; can be enabled for debugging.
   void setShowVelocityMeter(bool show);
@@ -169,13 +167,6 @@ class InstrumentPanel : public QWidget {
   // not own the bank -- the shell does -- so the edit is passed up rather than applied here.
   void sampleLoopStartEdited(int sampleId, int block);
 
- protected:
-  // FOCUS ON A CELL WIDGET SELECTS ITS ROW. A QSpinBox cell widget swallows the click that would
-  // otherwise select the table row, and REMOVE ROW must delete the row the user is looking at rather
-  // than one that happens to be first. One event filter covers every map cell, installed as they are
-  // built (and dropped with the widgets on a rebuild).
-  bool eventFilter(QObject* watched, QEvent* event) override;
-
  private:
   void rebuildList();
   // WHETHER THE LOADED BANK SUPPLIES THE INSTRUMENT NAMES. True for the bank an FF4 import builds (it
@@ -186,8 +177,7 @@ class InstrumentPanel : public QWidget {
   // THE PROGRAMS THE INSTRUMENT LIST SHOWS, in order: the bank's own when it carries names (one per program
   // its `programMap` selects - the FF4 sample ids an imported song's ProgramChange carries), otherwise every
   // program the model records. ONE derivation, because the rows and the "(n)" in the heading are the same
-  // claim and drifted apart the moment they were computed twice: the list showed 22 FF4 instruments under a
-  // heading that said 128.
+  // claim and drifted apart the moment they were computed twice.
   [[nodiscard]] std::vector<int> listedPrograms() const;
   void showInstrument(int program);
   void showSample(int id);
@@ -197,44 +187,31 @@ class InstrumentPanel : public QWidget {
   // `applyKindToWidgets` the only writer, so a click and a model load cannot leave the two disagreeing.
   [[nodiscard]] akseq::config::InstrumentKind kindFromWidgets() const;
   void applyKindToWidgets(akseq::config::InstrumentKind kind);
-  // The sample list this panel shows lives in the SampleViewPane's left column (docs/19 item 4), so it is
-  // rebuilt from the MODEL and pushed there rather than owned here.
+  // The sample list this panel shows lives in the SampleViewPane's left column, so it is rebuilt from the
+  // MODEL and pushed there rather than owned here.
   void pushSampleList();
   // The one sentence a list row's tooltip carries. Shared by the list build and by a commit that changes the
   // kind, so the tooltip cannot drift from the switch it describes.
   [[nodiscard]] QString instrumentTip(const akseq::config::Instrument& instrument) const;
-  // Put the sample the pane has resolved onto the keyboard's keys. ONE range covering the whole keyboard for
-  // FF7 (docs/19 item 4) — held as a range list so FF8/9's per-key assignment needs no new pane API.
+  // Put the HIGHLIGHTED instrument's key map onto the keyboard's keys: one range per region (or one range
+  // per drum key) so the numbers and the sample colours show what each key will play. An instrument with no
+  // map keeps the FF4-FF7 shape (the resolved sample over the whole keyboard).
   void pushKeyboardAssignments();
-  // Everything that follows "the pane is now looking at this sample": the envelope, the waveform, the
-  // keyboard's numbers. One function, so those four cannot drift apart on different paths.
+  // Everything that follows "the pane is now looking at this sample": the waveform, the keyboard, the
+  // preview when no map row is highlighted. One function, so those cannot drift apart on different paths.
   void showResolvedSample(int sampleId);
 
-  // ---- THE FF8/FF9 INSTRUMENT STANDARD: the KEY MAP section ------------------------------------
+  // ---- THE KEY MAP: horizontal channel strips -------------------------------------------------
   //
-  // A table cell is a value in the MODEL, not in the widget: rebuilding the table is only ever done on
-  // a selection/kind/model change, never from a cell's own edit, or the QSpinBox that emitted the change
-  // would be deleted underneath itself. `onMapCellEdited` therefore only writes the model and re-reads
-  // the summary.
-  void rebuildKeyMapTable();
-  void applyMapHeaders(akseq::config::InstrumentKind kind);
-  // THE COLUMN WIDTHS ARE COMPUTED, NOT CONTENT-SIZED BY THE VIEW. A cell's QSpinBox must be at least as
-  // wide as three digits plus its own buttons, and every column must be at least as wide as its header;
-  // the view then stretches each cell widget to its column, so a wider header column never leaves the
-  // blank strip a fixed-width widget used to leave beside it.
-  void applyMapColumnWidths();
-  void updateMapButtons();
-  void onMapCellEdited(int row, int column, int value);
-  void onAddMapRow();
-  void onRemoveMapRow();
-  // The map's row type: which model field a table column edits. Stored per rebuild, because the melodic
-  // and drum tables have ten columns each but two of them (LOW/HIGH vs KEY, REL UNITY) are different
-  // fields in the same position.
+  // A STRIP'S CONTROLS WRITE THE MODEL DIRECTLY and never rebuild the strip list from a control's own
+  // callback: rebuilding would delete the widget that emitted the change. Only a selection/kind/model change
+  // (and ADD/REMOVE) rebuilds. `MapField` names the model field a control edits so one callback can serve
+  // every control.
   enum class MapField : std::uint8_t {
+    Sample,
     LowKey,
     HighKey,
     Key,
-    Sample,
     RelUnity,
     Volume,
     Pan,
@@ -244,24 +221,41 @@ class InstrumentPanel : public QWidget {
     SustainMode,
     Release,
   };
-
-  // ---- THE FF8/FF9 INSTRUMENT STANDARD: the EFFECT DESTINATIONS section ------------------------
-  //
-  // The table is built from `config::planInstrumentEffects` for the KIND currently shown and the profile
-  // of the TARGET driver selected in the picker — the panel never decides for itself which driver is
-  // running (the shell tells it) nor which storage a driver uses (the core's table does).
-  void rebuildDestTable();
-  void updateApplicationLine();
-  void updateDriverLine();
-  void selectTargetDriver(const std::string& driverId);
+  void rebuildKeyMapStrips();
+  // The column captions above the strips, built with the same fixed widths the strips use so the two cannot
+  // drift apart when a font or a column changes.
+  void buildStripHeader(QVBoxLayout* column, akseq::config::InstrumentKind kind);
+  QWidget* buildStrip(int row, akseq::config::InstrumentKind kind);
+  // One value of one strip was edited: clamp it into the model, mark dirty, refresh the preview/summary.
+  void onMapValueEdited(int row, MapField field, int value);
+  void updateMapButtons();
+  void onAddMapRow();
+  void onRemoveMapRow();
+  // The highlighted strip: one place sets the strip's visual state, the keyboard's assignments and the
+  // envelope preview, so a click cannot leave them describing different rows.
+  void selectMapRow(int row);
+  void applyStripSelection();
+  void updateEnvelopePreview();
+  // The eight ADSR fields the highlighted row composes over its sample's articulation, or the resolved
+  // sample's own fields when no row is highlighted.
+  [[nodiscard]] std::array<std::uint8_t, 8> previewFields() const;
+  [[nodiscard]] std::array<std::uint8_t, 8> sampleAdsrFields(int sampleId) const;
+  // The instrument the list selection points at, or nullptr.
+  [[nodiscard]] const akseq::config::Instrument* selectedInstrument() const;
   [[nodiscard]] akseq::config::InstrumentKind currentKind() const;
-  [[nodiscard]] const akseq::config::DriverInstrumentProfile& targetProfile() const;
-  [[nodiscard]] QString targetDriverId() const;
-  // The APPLICATION verdict for the selected target: "native" when every destination row is instrument
-  // data, "importBake" when the conversion writes the leftovers into a stream this build encodes, and
-  // "noEncoder" otherwise. One derivation, so the sentence and the readback cannot disagree.
+  // THE SEQUENCER'S SAMPLE COLOURS, indexed exactly like the piano roll's note colours
+  // (`Theme::instrumentColour` = the core's own `trackColour` table): a key's sample number and its colour
+  // band are drawn in the colour of the sample that serves it.
+  [[nodiscard]] QColor sampleColourForId(int sampleId) const;
+  // The running driver (the shell's fact) and its capability profile; never inferred from the song.
+  [[nodiscard]] QString runningDriverId() const;
+  [[nodiscard]] const akseq::config::DriverInstrumentProfile& runningProfile() const;
+  // The APPLICATION verdict for the RUNNING driver: "native" when every destination row is instrument data,
+  // "importBake" when the conversion writes the leftovers into a stream this build encodes, and "noEncoder"
+  // otherwise. The modal states the same rule for a selectable target.
   [[nodiscard]] QString applicationName() const;
-  [[nodiscard]] QString applicationSentence() const;
+  // Open the EFFECT DESTINATIONS modal for the currently selected kind.
+  void openDestinationsDialog();
 
   Theme theme_ = Theme::dark();
   akseq::config::InstrumentModel model_;
@@ -289,7 +283,7 @@ class InstrumentPanel : public QWidget {
   // The two columns of the body: the list (`listColumn_`, hidden on the Samples tab because the sample list
   // is inside the sample view there) and the scrolling detail stack.
   QWidget* listColumn_ = nullptr;
-  // The field block: Name/Source/GM on the LEFT, the Type switch on the RIGHT (docs/19 item 1).
+  // The field block: Name/Source/GM on the LEFT, the Type switch + destinations button on the RIGHT.
   QWidget* form_ = nullptr;
   QWidget* typeBlock_ = nullptr;
   QLabel* nameLabel_ = nullptr;
@@ -298,7 +292,8 @@ class InstrumentPanel : public QWidget {
   QLabel* typeLabel_ = nullptr;
   QToolButton* kindMelodic_ = nullptr;
   QToolButton* kindDrum_ = nullptr;
-  EnvelopePane* envelope_ = nullptr;
+  QToolButton* destinationsButton_ = nullptr;
+  EnvelopePreview* envelopePreview_ = nullptr;
   KeyboardPane* keyboard_ = nullptr;
   SampleViewPane* sampleView_ = nullptr;
 
@@ -306,25 +301,24 @@ class InstrumentPanel : public QWidget {
   QWidget* keyMapSection_ = nullptr;
   QLabel* keyMapHeading_ = nullptr;
   QLabel* keyMapKind_ = nullptr;  // REGIONS / DRUM RECORDS, following the selected instrument's kind
-  QLabel* keyMapHint_ = nullptr;  // replaces the table when there is no map; keeps the ADD button beside it
+  QLabel* keyMapHint_ = nullptr;  // replaces the strips when there is no map; keeps the ADD button beside it
   QToolButton* mapAdd_ = nullptr;
   QToolButton* mapRemove_ = nullptr;
-  QTableWidget* mapTable_ = nullptr;
-  std::array<MapField, 10> mapFields_{};  // table column -> model field, set per kind by applyMapHeaders
+  // THE STRIP AREA: the column of strips on the left, the envelope preview on the right. Both are built
+  // into `keyMapBody_`; `stripsLayout_` is the VBox the strips and the header row live in.
+  QWidget* keyMapBody_ = nullptr;
+  QWidget* stripHeader_ = nullptr;
+  QVBoxLayout* stripsLayout_ = nullptr;
+  std::vector<QWidget*> stripWidgets_;
+  QWidget* previewColumn_ = nullptr;
+  QLabel* previewHeading_ = nullptr;
+  QLabel* previewCaption_ = nullptr;
   int mapSelectedRow_ = -1;
-  bool mapLoading_ = false;  // guards the cell signals while the table is being populated
+  bool mapLoading_ = false;  // guards the control signals while the strips are being populated
 
-  // ---- THE EFFECT DESTINATIONS SECTION -----------------------------------------------------------
-  QWidget* destSection_ = nullptr;
-  QLabel* destHeading_ = nullptr;
-  QLabel* destDriverLabel_ = nullptr;
-  QLabel* destDriverValue_ = nullptr;  // the RUNNING driver (the shell's fact), translated title
-  QLabel* destTargetLabel_ = nullptr;
-  QComboBox* destTarget_ = nullptr;  // every registered driver; the table describes the selected one
-  QTableWidget* destTable_ = nullptr;
-  QLabel* destApplication_ = nullptr;  // one localized sentence: native / importBake / noEncoder
-  // The running driver, kept as its catalogue TITLE KEY so retranslate() can re-word the OUTPUT DRIVER
-  // line without the shell having to call setOutputDriverId again for a language switch.
+  // The running driver, kept as its catalogue TITLE KEY so retranslate() can re-word the button's tooltip
+  // without the shell having to call setOutputDriverId again for a language switch.
+  std::string runningDriverId_ = std::string(akseq::config::kDefaultDriverId);
   std::string runningDriverTitleKey_;
   // TRUE WHEN THE MODEL CAME FROM `setSourceModel` RATHER THAN A BANK. The FF8/FF9 import's synthesized
   // bank carries articulationNames, so `bankCarriesNames()` would otherwise make the list describe the
@@ -335,21 +329,16 @@ class InstrumentPanel : public QWidget {
   int soundingKeyCount_ = 0;
   // The selection, held as IDS rather than as list rows: the sample list lives in another pane now, so "the
   // row you clicked" is no longer this panel's to read. `instrumentRow_` is an index into
-  // `model_.instruments` (row == program, which `modelFromBank` guarantees) and `currentSampleId_` is a
-  // sample id — using one as the other was the bug waiting in the old `sampleById(row)`.
+  // `model_.instruments` and `currentSampleId_` is a sample id.
   int instrumentRow_ = -1;
   int currentSampleId_ = -1;
   // The sample the panel RESOLVED to show. Written wherever the selection changes, so the waveform and the
-  // keyboard cannot disagree with the panel about which sound is on screen — the Win32 shell needed an
-  // explicit note about this, because the panel is showing an instrument while the sound belongs to a
-  // sample and those are different things by design.
+  // keyboard cannot disagree with the panel about which sound is on screen.
   int panelSample_ = -1;
-  // What happened when the shell handed over `instruments.json`: "(no file)", "applied" or "refused". It is
-  // reported rather than shown, because the catalog has no sentence for a refused instruments file — a gap
-  // worth naming rather than papering over with an English literal.
+  // What happened when the shell handed over `instruments.json`: "(no file)", "applied" or "refused".
   QString jsonStatus_;
-  // Kept for the envelope pane: it shows the articulation's OWN ADSR bytes, and the model's Sample
-  // does not carry them — they belong to the bank, not to the documentation.
+  // The ADSR bytes come from the bank, not from the model's Sample: they are hardware, and the model
+  // deliberately carries documentation rather than hardware.
   const akseq::play::AkaoBank* bank_ = nullptr;
 };
 

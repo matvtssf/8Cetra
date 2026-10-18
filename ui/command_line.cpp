@@ -210,7 +210,7 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                                       QStringLiteral("Show the named dialog, save its PNG, then exit.")
                                           + QStringLiteral(
                                                 " One of: open, songlist, tempo, meter, reverb, map, "
-                                                "ff8map, ff9map."),
+                                                "ff8map, ff9map, instdest."),
                                       QStringLiteral("name"));
   parser.addOption(opts.shotDialogOption);
   parser.addOption(QCommandLineOption(
