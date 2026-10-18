@@ -165,6 +165,27 @@ int main() {
     check(!ff9Out->canEncode(noRequest), "ff9 output refuses a request with no sequence");
   }
 
+  // ---- [6] THE OUTPUT TARGET FOLLOWS THE GAME (the user's rule, 2026-10-18) ---------------------
+  //
+  // "Every game's driver set should target its corresponding output target if it exists. If FF8 is
+  // loaded, FF8's output needs to be targeted... there's no FF1 to 6 output driver ... it should use the
+  // lowest target by default, so that would be FF7." The fallback is the FIRST registered output driver,
+  // so the table order is part of the contract and is asserted rather than assumed.
+  {
+    check(!outputs.empty() && outputs.front() == ff7Out,
+          "the lowest output target (the fallback) is ff7, registered first");
+    check(akseq::driver::outputTargetForSource("ff7") == ff7Out, "an FF7 song targets the FF7 output");
+    check(akseq::driver::outputTargetForSource("ff8") == ff8Out, "an FF8 song targets the FF8 output");
+    check(akseq::driver::outputTargetForSource("ff9") == ff9Out, "an FF9 song targets the FF9 output");
+    // Games with an input driver but no writer: the lowest target, not null and not their own id.
+    for (const std::string_view source :
+         {"ff4", "ff5", "ff6", "ff1", "ff2", "ff3", "gb", "unknown"}) {
+      check(akseq::driver::outputTargetForSource(source) == ff7Out,
+            std::string("a song from '") + std::string(source) +
+                "' (no output driver of its own) targets the lowest target, ff7");
+    }
+  }
+
   // ---- [4] duplicate ids ----------------------------------------------------------------------
   const std::size_t inputsBefore = akseq::driver::inputDrivers().size();
   const ShadowDriver shadow;

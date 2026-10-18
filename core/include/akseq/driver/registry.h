@@ -47,6 +47,18 @@ void registerBuiltinDrivers() noexcept;
 // predicate must not be asked after a permissive one (docs/83 Section 2 rule 3).
 [[nodiscard]] const InputDriver* detectInputDriver(const InputBytes& bytes) noexcept;
 
+// WHICH OUTPUT DRIVER A SONG'S GAME TARGETS — the user's rule, 2026-10-18: "Every game's driver set
+// should target its corresponding output target if it exists. If FF8 is loaded, FF8's output needs to be
+// targeted. If FF7's song is input, it should be targeting the FF7 output. Currently there's no FF1 to 6
+// output driver (requires more work) but it should use the lowest target by default, so that would be
+// FF7."
+//
+// A game's own output driver wins when one is registered under the same stable id ("ff8" input ->
+// "ff8" output). Otherwise the LOWEST target is the answer — registration order is the catalogue order
+// and ff7 is registered first, which is exactly why the fallback is ff7 rather than an arbitrary row.
+// Null only when no output driver is registered at all (a build with no writers).
+[[nodiscard]] const OutputDriver* outputTargetForSource(std::string_view sourceDriverId) noexcept;
+
 // Non-fatal registry problems (duplicate ids, a null driver passed in). Empty is the healthy state.
 [[nodiscard]] std::span<const std::string> registryDiagnostics() noexcept;
 

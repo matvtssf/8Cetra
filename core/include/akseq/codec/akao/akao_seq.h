@@ -37,6 +37,17 @@ inline constexpr std::uint32_t kMaxTrackBits = 0xFFFFFF;  // only 24 bits are me
 inline constexpr std::int32_t kPpqn = 48;                 // VGMTrans: setPPQN(0x30)
 inline constexpr std::size_t kTrackPointerSize = 2;
 inline constexpr int kMaxTracks = 24;
+// THE MODEL'S TRACK CEILING, WHICH IS NOT THE V1_0 FORMAT'S. VERSION_1_0 (FF7) carries a 24-bit track
+// mask and its driver sounds one channel per track, so `kMaxTracks` above is that format's real limit.
+// VERSION_3_x (FF8/FF9) carries a 32-bit mask and a DYNAMIC allocator — a track does not own a voice, so
+// the music may be written in up to 32 parts over the same 24 hardware voices (docs/78 §78.3.1,
+// docs/82 §82.3.1: 14 of 84 FF8 and 14 of 108 FF9 documents exceed 24 tracks).
+//
+// The model therefore has to carry the larger number, and the player/encoders decide what each output
+// driver can do with it: the dynamic allocator runs all 32 tracks over 24 voices, while a OneToOne
+// session (FF7) clamps to 24 exactly as before. Keeping one 24 constant would have made "keep the
+// tracks" impossible for the very driver whose format defines 32.
+inline constexpr int kMaxModelTracks = 32;
 inline constexpr std::size_t kMaxEventsPerTrack = 200000;
 
 enum class Category : std::uint8_t {

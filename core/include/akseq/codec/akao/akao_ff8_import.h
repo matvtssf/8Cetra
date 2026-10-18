@@ -270,6 +270,13 @@ struct Ff8ImportOptions {
   // the channel's volume/expression/pan/pitch/ADSR/LFO/noise/slur/portamento state is reset, because
   // those are sticky hardware registers and the next part must not inherit the previous part's effect.
   bool mergeEmptyTracks = true;
+  // HOW MANY TRACKS THE TARGET MODEL HONOURS. THE DEFAULT IS THE STATIC (FF7) CASE and keeps every
+  // existing caller identical: at most 24, which is all a one-channel-per-track driver can sound. When
+  // the session's OUTPUT driver is FF8 or FF9, its dynamic allocator has no per-track voice, so the
+  // import passes `kMaxModelTracks` (32) and NO track is merged, dropped or truncated — the user's
+  // "keeping the tracks". The model carries the extra parts; the Player's allocator places their notes
+  // on the same 24 voices per note. Values above 32 are clamped by the importer.
+  int maxModelTracks = 24;
 };
 
 // Convert one FF8 image. `imageVma` is the flattened image's load address (`Program::loadVma`, normally

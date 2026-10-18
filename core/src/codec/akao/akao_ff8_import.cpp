@@ -48,7 +48,6 @@ constexpr std::uint32_t kDriverFeWidthTableVma = 0x80051758; // 32 bytes, FE sub
 constexpr std::uint32_t kDriverDeltaTableVma = 0x800517D8;  // 11 u16 note lengths
 
 constexpr int kMaxTracks = 24;       // the player's 24 voices, one static channel per track
-constexpr int kMaxModelTracks = 24;  // Sequence model limit the player honours
 constexpr int kMaxPrograms = 256;    // A1 operands are one byte, so note-addressed programs stop there
 constexpr int kMaxEventsPerTrack = 120000;
 constexpr int kMaxLibraryPrograms = 4096;  // bank capacity beyond the A1 byte, for mapping/library rows
@@ -2176,13 +2175,22 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   // FF7-shaped programs and the source instrument set.
   out.sourceInstruments = buildSourceInstruments(song, out.instrumentRows);
 
-  // KEEP AT MOST 24 (kMaxModelTracks) CHANNELS.
+  // HOW MANY TRACKS THIS IMPORT MAY KEEP — the target model's ceiling, supplied by the caller. The static
+  // FF7 target passes 24 (`Ff8ImportOptions`'s default), which is all a one-channel-per-track driver can
+  // sound. An FF8/FF9 OUTPUT target passes `kMaxModelTracks` (32) and then nothing below merges, aliases
+  // or truncates: every source part survives into the model and the Player's dynamic allocator places its
+  // notes on the 24 voices per note — the user's "keeping the tracks" (docs/86).
+  const std::size_t maxModelTracks = static_cast<std::size_t>(
+      std::clamp(options.maxModelTracks, 1, kMaxModelTracks));
+
+  // KEEP AT MOST `maxModelTracks` CHANNELS.
   //
   // Alias tracks are the first to go when there are too many: they are a duplicate voice of a part
   // another track already plays (`aliasJumps > 0`, no region/drum notes of their own). What remains is
-  // either kept as-is (<= 24), consolidated onto shared channels whose parts never overlap in time (the
-  // user's "merge tracks with empty parts together to fit all tracks"), or, when the overlap is too dense
-  // for that to fit, cut down to the 24 tracks with the most notes as before.
+  // either kept as-is (<= the ceiling), consolidated onto shared channels whose parts never overlap in
+  // time (the user's "merge tracks with empty parts together to fit all tracks"), or, when the overlap is
+  // too dense for that to fit, cut down to the busiest tracks as before. With the 32-track ceiling this
+  // block does not run at all for a retail FF8 document (the importer accepts at most 32).
   std::vector<int> keepOrder(converted.size());
   for (std::size_t i = 0; i < keepOrder.size(); ++i) keepOrder[i] = static_cast<int>(i);
   std::vector<bool> isAlias(converted.size(), false);
@@ -2200,7 +2208,7 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   };
   std::vector<LanePlan> lanes;
   std::size_t representedTracks = converted.size();
-  if (kept > static_cast<std::size_t>(kMaxModelTracks)) {
+  if (kept > maxModelTracks) {
     std::vector<int> filtered;
     for (int idx : keepOrder) {
       if (!isAlias[static_cast<std::size_t>(idx)]) filtered.push_back(idx);
@@ -2210,7 +2218,7 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     stats.droppedAliasTracks = static_cast<int>(droppedAliases);
     kept = keepOrder.size();
   }
-  if (kept > static_cast<std::size_t>(kMaxModelTracks) && options.mergeEmptyTracks) {
+  if (kept > maxModelTracks && options.mergeEmptyTracks) {
     // A PART IS "ACTIVE" WHILE ITS NOTES SOUND, not across its whole event stream. Every FF8 track
     // writes its initial volume/pan/program at tick 0 even if its first note is a minute later, so
     // spanning the events made every track look like it overlapped every other and nothing could merge.
@@ -2258,7 +2266,7 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
       if (best >= 0) {
         plan[static_cast<std::size_t>(best)].parts.push_back(a.idx);
         plan[static_cast<std::size_t>(best)].lastTick = a.last;
-      } else if (plan.size() < static_cast<std::size_t>(kMaxModelTracks)) {
+      } else if (plan.size() < maxModelTracks) {
         LanePlan lane;
         lane.parts.push_back(a.idx);
         lane.lastTick = a.last;
@@ -2302,9 +2310,9 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
       }
     }
   }
-  if (lanes.empty() && kept > static_cast<std::size_t>(kMaxModelTracks)) {
-    // The overlap graph needed more than 24 channels: keep the tracks with the most notes, in original
-    // order, and say so in the ledger.
+  if (lanes.empty() && kept > maxModelTracks) {
+    // The overlap graph needed more channels than the target model has: keep the tracks with the most
+    // notes, in original order, and say so in the ledger.
     std::vector<std::pair<int, int>> byNotes;  // (notecount, index)
     for (int idx : keepOrder) {
       int notes = 0;
@@ -2317,7 +2325,7 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
       if (a.first != b.first) return a.first > b.first;
       return a.second < b.second;
     });
-    byNotes.resize(static_cast<std::size_t>(kMaxModelTracks));
+    byNotes.resize(maxModelTracks);
     std::vector<int> keptIdx;
     for (const auto& [notes, idx] : byNotes) {
       (void)notes;
@@ -2458,9 +2466,15 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     }
     seq.tracks.push_back(std::move(track));
   }
-  if (seq.tracks.empty()) {
-    seq.trackBits = 0;
-  }
+  // THE HEADER MASK DESCRIBES THE TRACKS THAT EXIST, not the source count it was seeded from: the empty
+  // filter above can remove a part that carried no events at all, and a mask naming more tracks than the
+  // model holds makes the model inconsistent for every consumer that derives a count from it (the V3
+  // writer derives its own, but `toText`, the FF7 encoder's checks and the MCP snapshot read this one).
+  seq.trackBits = seq.tracks.empty()
+                      ? 0u
+                      : (seq.tracks.size() >= 32
+                             ? 0xFFFFFFFFu
+                             : ((std::uint32_t{1} << seq.tracks.size()) - 1u));
   stats.notes = static_cast<int>(seq.noteCount);
   stats.keptTracks = static_cast<int>(seq.tracks.size());
   for (const auto& ct : converted) {
@@ -2507,7 +2521,8 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   }
 
   if (stats.droppedTracks > 0) {
-    stats.note("dropped " + std::to_string(stats.droppedTracks) + " source track(s) beyond the 24 channels" +
+    stats.note("dropped " + std::to_string(stats.droppedTracks) +
+               " source track(s) beyond the target's " + std::to_string(maxModelTracks) + " channels" +
                (stats.droppedAliasTracks > 0
                     ? " (including " + std::to_string(stats.droppedAliasTracks) + " alias track(s))"
                     : std::string()));

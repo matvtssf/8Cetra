@@ -185,7 +185,17 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // See the member's comment for why it is not an inline array.
   reverbSendBus_.assign(kReverbSendChunkFrames * 2, 0);
   isOwa_ = (sequence.id == 82);
-  const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
+  // HOW MANY TRACKS THIS PLAYER RUNS. The ceiling is the OUTPUT DRIVER's allocation policy, not one
+  // number: `LowestPriority` (FF8/FF9) is a dynamic allocator, so the music may be written in the model's
+  // full 32 parts and every note competes for the same 24 voices (docs/78 §78.3.1, docs/82 §82.3.1).
+  // `OneToOne` (FF7) keeps the old clamp to the voice count: that driver sounds one static channel per
+  // track, so track 25 has no channel to own. The user's instruction is exactly this distinction —
+  // "we need to ensure that we use the dynamic channel priority ... keeping the tracks".
+  const std::size_t trackCeiling =
+      allocationPolicy_ == config::ChannelAllocation::LowestPriority
+          ? static_cast<std::size_t>(codec::akao::kMaxModelTracks)
+          : chip::spu::kVoiceCount;
+  const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), trackCeiling);
   tracks_ = trackCount;
   modulation_.assign(trackCount, Modulation{});
   // -1 is "this track has not keyed since the song started", the same sentinel the modulation uses for
@@ -278,7 +288,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 
   // Allocate alternate voices for tracks that use 0xF8 (starting after primary tracks)
   std::size_t nextAltVoice = trackCount;
-  for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
+  // BOUND BY `trackCount`, NOT BY THE SEQUENCE: a 32-track model in a OneToOne session is clamped to 24
+  // (the ceiling above), and this table is sized to the clamp. Walking `sequence.tracks` would write past
+  // the end of `alternateVoiceOfTrack_` for a dynamic song opened under the FF7 driver.
+  for (std::size_t t = 0; t < trackCount; ++t) {
     bool hasAlt = false;
     for (const auto& ev : sequence.tracks[t].events) {
       if (ev.opcode == 0xF8) {

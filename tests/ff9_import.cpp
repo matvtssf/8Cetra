@@ -2004,6 +2004,59 @@ int main() {
     }
   }
 
+  // ---- [18] KEEPING THE TRACKS (the user's rule, docs/86) ---------------------------------------------
+  //
+  // With a dynamic (FF9/FF8) OUTPUT target the shell passes `maxModelTracks = kMaxModelTracks` (32) and
+  // `mergeEmptyTracks = false`, so a >24-track document keeps every part: the output driver's allocator
+  // places each note on the same 24 voices, which is what the real driver does and what the static
+  // conversion's merge could not represent. The static default is measured by [3] and must not change.
+  {
+    const fs::path file = fixtureDir / "416 Final Battle.psf";
+    if (!fs::exists(file)) {
+      std::printf("  SKIP: FF9PSF/416 Final Battle.psf is not present\n");
+    } else {
+      std::printf("[18] 416 Final Battle: a dynamic target keeps every track\n");
+      const Loaded dynamic = loadSong(file, [] {
+        akseq::codec::akao::Ff9ImportOptions options;
+        options.mergeEmptyTracks = false;
+        options.maxModelTracks = akseq::codec::akao::kMaxModelTracks;
+        return options;
+      }());
+      check(dynamic.ok, "416 imports for the kept-track check: " + dynamic.detail);
+      if (dynamic.ok) {
+        check(dynamic.import.stats.sourceTracks > 24, "416 has more source tracks than the PS1 has voices");
+        // 416's 32 source tracks include five that carry no events at all; the importer drops an EMPTY
+        // part (nothing to hear) but no track with content, and the model's mask must describe exactly the
+        // tracks that exist. `droppedTracks`/`mergedTracks` staying zero is the "nothing was sacrificed"
+        // part of the user's rule.
+        check(dynamic.import.sequence.tracks.size() > 24,
+              "416 keeps more tracks than the 24-voice static ceiling under a dynamic target (" +
+                  std::to_string(dynamic.import.sequence.tracks.size()) + ")");
+        check(static_cast<int>(dynamic.import.sequence.tracks.size()) ==
+                  dynamic.import.stats.keptTracks,
+              "416's sequence and its own kept-track count agree");
+        check(dynamic.import.stats.mergedTracks == 0, "416 merges nothing when the target is dynamic");
+        check(dynamic.import.stats.mergedLanes == 0, "416 creates no shared lane when the target is dynamic");
+        check(dynamic.import.stats.droppedTracks == 0, "416 drops no non-empty track when the target is dynamic");
+        const std::size_t tracks = dynamic.import.sequence.tracks.size();
+        const std::uint32_t expectedBits =
+            tracks >= 32 ? 0xFFFFFFFFu : ((std::uint32_t{1} << tracks) - 1u);
+        check(dynamic.import.sequence.trackBits == expectedBits,
+              "416's kept-track model track mask covers every track it holds");
+        // THE STATIC DEFAULT ON THE SAME DOCUMENT still reduces to what the FF7 driver can sound, so the
+        // option is a real branch rather than a number nothing reads.
+        const Loaded stat = loadSong(file, optionsFor(file));
+        check(stat.ok, "416 still imports for the static target");
+        if (stat.ok) {
+          check(static_cast<int>(stat.import.sequence.tracks.size()) <= 24,
+                "416 under the static default still fits 24 channels");
+          check(stat.import.sequence.tracks.size() < dynamic.import.sequence.tracks.size(),
+                "the dynamic target keeps strictly more tracks than the static one");
+        }
+      }
+    }
+  }
+
   std::printf("ff9_import: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

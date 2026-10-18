@@ -657,6 +657,61 @@ int main() {
     check(fnv1a(defaultPcm) != 0, "the render is not silence (the digest is of real audio)");
   }
 
+  // ===========================================================================
+  // [9] KEEPING THE TRACKS: 32 parts run over the same 24 voices
+  // ===========================================================================
+  //
+  // THE USER'S RULE, 2026-10-18: "If FF8 or 9's output driver is used, we need to ensure that we use the
+  // dynamic channel priority in the hardware VU meter, keeping the tracks." The FF8/FF9 format carries up
+  // to 32 tracks (`akao_seq.h` `kMaxModelTracks`) over 24 voices; a dynamic session must therefore run
+  // every part, with the allocator placing each note. A OneToOne (FF7) session must keep clamping to 24,
+  // because that driver sounds one static channel per track — the old behaviour, and the reason the clamp
+  // is now conditional rather than removed.
+  //
+  // The notes are spaced 10 ticks apart and short: a voice's release (rate 14, ~71 ticks) is over well
+  // before the pressure could build, so every onset finds a free voice and NOTHING should be stolen or
+  // dropped. What the check proves is that tracks 25..32 exist and sound at all.
+  {
+    std::printf("[9] a 32-track model: dynamic keeps every track, OneToOne still clamps to 24\n");
+    constexpr int kParts = 32;
+    std::vector<Track> tracks;
+    tracks.reserve(kParts);
+    for (int t = 0; t < kParts; ++t) {
+      // Track t's single note is at tick 2 + t*10, key 60, held 8 ticks.
+      tracks.push_back(makeTrack(0x20u + static_cast<std::uint32_t>(t) * 0x40u, 0,
+                                 {noteEvent(60, 2 + t * 10, 8)}));
+    }
+    akseq::play::PlayerOptions dynamicOptions = options(ChannelAllocation::LowestPriority);
+    dynamicOptions.bank = sharedBank();
+    dynamicOptions.playbackSeconds = 9.0;  // 32 notes x 10 ticks = 310 ticks = 3.5 s at 96 ticks/s
+    akseq::play::Player dynamic(makeSequence(tracks), dynamicOptions);
+    check(dynamic.voiceCount() == static_cast<std::size_t>(kParts),
+          "the dynamic player holds all 32 tracks (a clamped player would hold 24)");
+    for (int t = 0; t < kParts; ++t) {
+      // Render up to the onset, then read the track's voice back: each part must have been given one.
+      run(dynamic, static_cast<int>(frameAtTick(4 + t * 10)) - static_cast<int>(dynamic.positionFrames()));
+      check(dynamic.voiceOfTrack(static_cast<std::size_t>(t)) != 0xFF,
+            "track " + std::to_string(t + 1) + " (beyond the 24 voices) was granted a voice");
+    }
+    check(dynamic.notesTriggered() == static_cast<std::uint64_t>(kParts),
+          "every one of the 32 parts keyed its note");
+    check(dynamic.dynamicDrops() == 0, "spaced notes never needed a drop");
+    check(voiceOwnershipConsistent(dynamic), "the published per-voice track map is consistent");
+
+    // THE SAME SEQUENCE UNDER FF7's POLICY. One static channel per track, so the extra eight parts are
+    // outside what that driver can sound: the old clamp must still hold, and (critically) it must not
+    // walk the 24-entry tables with a 32-track index.
+    akseq::play::PlayerOptions oneToOneOptions = options(ChannelAllocation::OneToOne);
+    oneToOneOptions.bank = sharedBank();
+    oneToOneOptions.playbackSeconds = 9.0;
+    akseq::play::Player oneToOne(makeSequence(tracks), oneToOneOptions);
+    check(oneToOne.voiceCount() == 24, "OneToOne still clamps a 32-track model to the 24 voices");
+    run(oneToOne, static_cast<int>(frameAtTick(4 + (kParts - 1) * 10)));
+    check(oneToOne.notesTriggered() == 24,
+          "OneToOne plays the 24 tracks it has channels for and nothing beyond them");
+    check(oneToOne.dynamicDrops() == 0, "OneToOne reports no drops (it has no allocator)");
+  }
+
   std::printf("player_dynamic_alloc: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {
     std::printf("player_dynamic_alloc: FAIL\n");

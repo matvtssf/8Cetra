@@ -292,6 +292,13 @@ struct Ff9ImportOptions {
   // hear, so when it is supplied the converted span is CLAMPED to it; without it the sequence keeps its
   // own control-flow length. 0 = no clamp.
   double maxSeconds = 0.0;
+
+  // HOW MANY TRACKS THE TARGET MODEL HONOURS (the FF8 option's twin, and the same reasoning). 24 is the
+  // static/FF7 conversion, where a channel per track is all the hardware can offer. When the session's
+  // OUTPUT driver is FF9 (or FF8), the dynamic allocator has no per-track voice, so the import passes
+  // `kMaxModelTracks` (32) and all source parts are kept — the user's "keeping the tracks". Values above
+  // 32 are clamped by the importer.
+  int maxModelTracks = 24;
 };
 
 // Convert one FF9 image. `imageVma` is the flattened image's load address (`Program::loadVma`, normally

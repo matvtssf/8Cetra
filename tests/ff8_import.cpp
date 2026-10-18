@@ -1041,6 +1041,43 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
     }
   }
 
+  {
+    // [5c] KEEPING THE TRACKS (the user's rule, docs/86). With a dynamic (FF8/FF9) OUTPUT target the shell
+    // passes `maxModelTracks = kMaxModelTracks` (32) and `mergeEmptyTracks = false`, so a >24-track song's
+    // parts survive into the model instead of being consolidated or truncated. That is the data the
+    // FF8 output driver's dynamic allocator needs: the real driver never loses a part, it loses individual
+    // notes under pressure (docs/78 §78.3.3). The static default must stay exactly as [5b] measures it.
+    const fs::path file = fixtureDir / "203 Martial Law.psf";
+    if (fs::exists(file)) {
+      std::printf("[5c] 203 Martial Law: a dynamic target keeps every track\n");
+      akseq::codec::akao::Ff8ImportOptions keepAll;
+      keepAll.mergeEmptyTracks = false;
+      keepAll.maxModelTracks = akseq::codec::akao::kMaxModelTracks;
+      Loaded kept = loadSong(file, keepAll);
+      check(kept.ok, "203 imports for the kept-track check: " + kept.detail);
+      if (kept.ok) {
+        check(kept.import.stats.sourceTracks > 24, "203 has more source tracks than the PS1 has voices");
+        check(kept.import.sequence.tracks.size() > 24,
+              "203 keeps more tracks than the 24-voice static ceiling when the target is dynamic (" +
+                  std::to_string(kept.import.sequence.tracks.size()) + ")");
+        check(static_cast<int>(kept.import.sequence.tracks.size()) == kept.import.stats.keptTracks,
+              "203's sequence and its own kept-track count agree");
+        check(kept.import.stats.mergedTracks == 0, "203 merges nothing when the target is dynamic");
+        check(kept.import.stats.mergedLanes == 0, "203 creates no shared lane when the target is dynamic");
+        check(kept.import.stats.droppedTracks == 0, "203 drops no non-empty track when the target is dynamic");
+        check(kept.import.stats.droppedAliasTracks == 0,
+              "203 drops no alias track when the target is dynamic (they are real layers there)");
+        // THE MODEL'S TRACK BITS COVER EVERY KEPT TRACK: the V3 encoder and the FF7 encoder's own checks
+        // both read this mask, and a mask wider than the track list would claim parts the model lacks.
+        const std::size_t tracks = kept.import.sequence.tracks.size();
+        const std::uint32_t expectedBits =
+            tracks >= 32 ? 0xFFFFFFFFu : ((std::uint32_t{1} << tracks) - 1u);
+        check(kept.import.sequence.trackBits == expectedBits,
+              "the kept-track model's track mask covers every track it holds");
+      }
+    }
+  }
+
   // --- [6] ORACLE: every sample the real driver keyed is imported, with its loop base ------------------
   //
   // The SSA/LSA register pairs below were measured on the real FF8 driver with the PSF-SPU-Player tracer
