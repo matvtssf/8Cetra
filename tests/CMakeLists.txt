@@ -102,6 +102,14 @@ target_link_libraries(instrument_model PRIVATE akseq_core)
 target_compile_options(instrument_model PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_model COMMAND instrument_model)
 
+# The FF8/FF9 instrument standard and the driver capability table (config/instrument_standard.h): the
+# "selection tool" the instrument tab and the bake both read. Fixture-free - it is a table of format claims
+# plus the volume law and lookup rules, and it must be provable without a song.
+add_executable(instrument_standard instrument_standard.cpp)
+target_link_libraries(instrument_standard PRIVATE akseq_core)
+target_compile_options(instrument_standard PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME instrument_standard COMMAND instrument_standard)
+
 # The music system driver registry. Fixture-free: it is a table of budgets, channel rules and
 # catalogue keys, and the Song tab prints all of them together. It exists because the user's point was
 # that the SONG's track count and the DRIVER's channel count are DIFFERENT numbers, and one careless edit

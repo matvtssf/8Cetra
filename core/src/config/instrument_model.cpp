@@ -279,6 +279,27 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
   return model;
 }
 
+InstrumentEffectValues effectValuesForNote(const Instrument& instrument, int key) noexcept {
+  // A DRUM INSTRUMENT RESOLVES THROUGH ITS KIT, A MELODIC ONE THROUGH ITS KEY MAP. `kind` is the user's
+  // label and decides which map the pane is showing, so the bake has to ask the same question or an
+  // instrument the user labelled a kit would keep its melodic region defaults (and vice versa).
+  if (instrument.kind == InstrumentKind::Drum) {
+    if (const InstrumentDrumRecord* record = instrument.drumRecordForKey(key); record != nullptr) {
+      return effectValuesFromDrumRecord(*record);
+    }
+    // A key with no record in a kit is silence, not "neutral defaults": the driver's kit lookup returns
+    // no record and the note does not sound (docs/79 section 79.2). Unassigned is expressed through the
+    // region path below, where a region naming no sample is likewise a hole in the map.
+  }
+  if (const InstrumentRegion* region = instrument.regionForKey(key); region != nullptr) {
+    return effectValuesFromRegion(*region);
+  }
+  // NO MAP FOR THIS KEY: the neutral answer, not an error. An FF4-FF7 instrument is one sample over the
+  // whole keyboard and carries no defaults; `volume = unity` and `pan/reverb = inherit` is exactly what
+  // "no instrument-level field" means, and the bake treats it as "leave the track alone".
+  return InstrumentEffectValues{};
+}
+
 // --- matching a name from another bank --------------------------------------------------------------
 //
 // See the block comment in instrument_model.h for the rules and the scores. This section is the whole
@@ -945,6 +966,37 @@ bool splitKey(std::string_view key, std::string_view& kind, int& index, std::str
   return parseInt(key.substr(first + 1, second - first - 1), index);
 }
 
+// Split "instrument.42.region.0.volume" into its five parts. The record form is checked FIRST: a 5-part
+// key would otherwise be read as `instrument.42` with the field "region.0.volume", which is a valid 3-part
+// shape with an unknown field name - so the order is not cosmetic, it is what makes the record fields
+// reachable at all.
+bool splitRecordKey(std::string_view key, std::string_view& kind, int& index,
+                    std::string_view& record, int& recordIndex, std::string_view& field) {
+  const std::size_t first = key.find('.');
+  if (first == std::string_view::npos) return false;
+  const std::size_t second = key.find('.', first + 1);
+  if (second == std::string_view::npos) return false;
+  const std::size_t third = key.find('.', second + 1);
+  if (third == std::string_view::npos) return false;
+  const std::size_t fourth = key.find('.', third + 1);
+  if (fourth == std::string_view::npos) return false;
+  kind = key.substr(0, first);
+  record = key.substr(second + 1, third - second - 1);
+  field = key.substr(fourth + 1);
+  return parseInt(key.substr(first + 1, second - first - 1), index) &&
+         parseInt(key.substr(third + 1, fourth - third - 1), recordIndex);
+}
+
+// The record a 5-part manifest key names, resized into existence on first sight. The writer emits the
+// fields in order, but a hand-edited file may start at any index; a sparse start leaves default records
+// before it, which is the same thing the UI would show for an untouched slot.
+template <class T>
+T& recordAt(std::vector<T>& records, int index) {
+  const std::size_t at = static_cast<std::size_t>(index < 0 ? 0 : index);
+  if (records.size() <= at) records.resize(at + 1);
+  return records[at];
+}
+
 void appendField(std::string& out, const char* prefix, int index, const char* field,
                  const std::string& value) {
   if (value.empty()) return;  // empty is the default; writing it would only add noise
@@ -955,6 +1007,25 @@ void appendField(std::string& out, const char* prefix, int index, const char* fi
   out += field;
   out += '=';
   out += value;
+  out += '\n';
+}
+
+// A FIELD OF A RECORD INSIDE AN INSTRUMENT: `instrument.<program>.region.<i>.<field>`. The 5-part key is a
+// SHAPE OLDER BUILDERS DO NOT KNOW, and that is deliberate: `parseManifest`'s contract is that an unknown
+// key is ignored rather than fatal, so a manifest written by this build still opens in an earlier one -
+// it just loses the instrument-standard fields instead of refusing the file.
+void appendRecordField(std::string& out, int program, const char* record, std::size_t recordIndex,
+                       const char* field, int value) {
+  out += "instrument.";
+  out += std::to_string(program);
+  out += '.';
+  out += record;
+  out += '.';
+  out += std::to_string(recordIndex);
+  out += '.';
+  out += field;
+  out += '=';
+  out += std::to_string(value);
   out += '\n';
 }
 
@@ -1012,6 +1083,44 @@ std::string writeManifest(const InstrumentModel& model) {
     if (!ids.empty() && !isDefault) {
       appendField(out, "instrument", instrument.program, "samples", ids);
     }
+
+    // ---- THE FF8/FF9 INSTRUMENT STANDARD ---------------------------------------------------------
+    //
+    // Written FIELD BY FIELD with the record index in the key, and only when the instrument HAS the map:
+    // an FF4-FF7 instrument leaves both empty and produces not one extra byte, so a fresh bank yields the
+    // same manifest it always did. Every field of every record is written (rather than only non-defaults)
+    // because a record's fields are a set: a half-written region whose volume happened to be 127 would be
+    // indistinguishable from one the user never created.
+    for (std::size_t i = 0; i < instrument.regions.size(); ++i) {
+      const InstrumentRegion& region = instrument.regions[i];
+      appendRecordField(out, instrument.program, "region", i, "low", region.lowKey);
+      appendRecordField(out, instrument.program, "region", i, "high", region.highKey);
+      appendRecordField(out, instrument.program, "region", i, "sample", region.sample);
+      appendRecordField(out, instrument.program, "region", i, "volume", region.volume);
+      appendRecordField(out, instrument.program, "region", i, "pan", region.pan);
+      appendRecordField(out, instrument.program, "region", i, "reverb", region.reverb);
+      appendRecordField(out, instrument.program, "region", i, "attack", region.envelope.attack);
+      appendRecordField(out, instrument.program, "region", i, "sustainrate",
+                        region.envelope.sustainRate);
+      appendRecordField(out, instrument.program, "region", i, "sustainmode",
+                        region.envelope.sustainMode);
+      appendRecordField(out, instrument.program, "region", i, "release", region.envelope.releaseRate);
+    }
+    for (std::size_t i = 0; i < instrument.drumRecords.size(); ++i) {
+      const InstrumentDrumRecord& record = instrument.drumRecords[i];
+      appendRecordField(out, instrument.program, "drum", i, "key", record.key);
+      appendRecordField(out, instrument.program, "drum", i, "sample", record.sample);
+      appendRecordField(out, instrument.program, "drum", i, "relunity", record.relUnityKey);
+      appendRecordField(out, instrument.program, "drum", i, "volume", record.volume);
+      appendRecordField(out, instrument.program, "drum", i, "pan", record.pan);
+      appendRecordField(out, instrument.program, "drum", i, "reverb", record.reverb);
+      appendRecordField(out, instrument.program, "drum", i, "attack", record.envelope.attack);
+      appendRecordField(out, instrument.program, "drum", i, "sustainrate",
+                        record.envelope.sustainRate);
+      appendRecordField(out, instrument.program, "drum", i, "sustainmode",
+                        record.envelope.sustainMode);
+      appendRecordField(out, instrument.program, "drum", i, "release", record.envelope.releaseRate);
+    }
   }
 
   return out;
@@ -1050,6 +1159,85 @@ bool parseManifest(const std::string& text, InstrumentModel& model, std::string*
     std::string_view kind;
     std::string_view field;
     int index = -1;
+    // THE RECORD FORM FIRST (see `splitRecordKey`): a 5-part key parsed as a 3-part one would look like a
+    // valid instrument field with a dotted unknown name, and the instrument-standard data would silently
+    // never load.
+    std::string_view record;
+    int recordIndex = -1;
+    if (splitRecordKey(key, kind, index, record, recordIndex, field)) {
+      sawAnything = true;
+      Instrument* instrument = const_cast<Instrument*>(model.instrumentForProgram(index));
+      if (instrument == nullptr) {
+        if (error != nullptr) *error += std::string(key) + ": no such program\n";
+        continue;
+      }
+      if (kind != "instrument" || (record != "region" && record != "drum")) {
+        if (error != nullptr) *error += std::string(key) + ": unknown record section\n";
+        continue;
+      }
+      int v = 0;
+      if (!parseInt(value, v)) {
+        if (error != nullptr) *error += std::string(key) + ": not an integer\n";
+        continue;
+      }
+      // CLAMPED TO THE FORMAT'S RANGES rather than rejected: a hand-edited file with one out-of-range
+      // value should still load the rest, and a region whose key range is 0..999 must not become a key
+      // range the UI has to defend against later. The bake and the pane both assume these ranges.
+      const auto clamped = [&v](int low, int high) { return std::clamp(v, low, high); };
+      if (record == "region") {
+        InstrumentRegion& region = recordAt(instrument->regions, recordIndex);
+        if (field == "low") {
+          region.lowKey = clamped(0, 127);
+        } else if (field == "high") {
+          region.highKey = clamped(0, 127);
+        } else if (field == "sample") {
+          region.sample = clamped(-1, 65535);
+        } else if (field == "volume") {
+          region.volume = clamped(0, 127);
+        } else if (field == "pan") {
+          region.pan = clamped(-1, 127);
+        } else if (field == "reverb") {
+          region.reverb = clamped(-1, 1);
+        } else if (field == "attack") {
+          region.envelope.attack = clamped(0, 255);
+        } else if (field == "sustainrate") {
+          region.envelope.sustainRate = clamped(0, 127);
+        } else if (field == "sustainmode") {
+          region.envelope.sustainMode = clamped(0, 7);
+        } else if (field == "release") {
+          region.envelope.releaseRate = clamped(0, 31);
+        } else if (error != nullptr) {
+          *error += std::string(key) + ": unknown region field\n";
+        }
+      } else {
+        InstrumentDrumRecord& drum = recordAt(instrument->drumRecords, recordIndex);
+        if (field == "key") {
+          drum.key = clamped(0, 127);
+        } else if (field == "sample") {
+          drum.sample = clamped(-1, 65535);
+        } else if (field == "relunity") {
+          drum.relUnityKey = clamped(0, 127);
+        } else if (field == "volume") {
+          drum.volume = clamped(0, 127);
+        } else if (field == "pan") {
+          drum.pan = clamped(0, 127);
+        } else if (field == "reverb") {
+          drum.reverb = clamped(0, 1);
+        } else if (field == "attack") {
+          drum.envelope.attack = clamped(0, 255);
+        } else if (field == "sustainrate") {
+          drum.envelope.sustainRate = clamped(0, 127);
+        } else if (field == "sustainmode") {
+          drum.envelope.sustainMode = clamped(0, 7);
+        } else if (field == "release") {
+          drum.envelope.releaseRate = clamped(0, 31);
+        } else if (error != nullptr) {
+          *error += std::string(key) + ": unknown drum field\n";
+        }
+      }
+      continue;
+    }
+
     if (!splitKey(key, kind, index, field)) {
       if (error != nullptr) *error += std::string(key) + ": malformed key\n";
       continue;

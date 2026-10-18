@@ -30,6 +30,10 @@ set(AKSEQ_CORE_SOURCES
   src/config/settings.cpp
   src/config/instrument_names.cpp
   src/config/instrument_model.cpp
+  # THE INSTRUMENT STANDARD'S DRIVER TABLE (config/instrument_standard.h): the "selection tool" that says
+  # where each per-instrument effect lives for each output driver. Always compiled; it depends on nothing
+  # but the driver registry.
+  src/config/instrument_standard.cpp
   src/midi/midi_io.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp

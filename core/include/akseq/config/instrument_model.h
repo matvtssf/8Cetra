@@ -27,16 +27,14 @@
 #include <vector>
 
 #include "akseq/config/instrument_names.h"
+#include "akseq/config/instrument_standard.h"
 
 namespace akseq::config {
 
-// WHAT A THING IS, as a classification the user owns. Not inferred at play time: the sequence's own
-// 0xEC/0xED is a per-track RUNTIME state and is deliberately not folded in here, because an instrument
-// one track plays as a kit and another plays melodically has no correct static value. See docs/12 7.2.
-enum class InstrumentKind : std::uint8_t {
-  Melodic = 0,
-  Drum = 1,
-};
+// WHAT A THING IS, as a classification the user owns (`InstrumentKind`), and what an instrument's
+// FF8/FF9 fields ARE (`InstrumentRegion`, `InstrumentDrumRecord`, `InstrumentEnvelope`), now live in
+// `instrument_standard.h`: the driver capability table needs both, and this header includes it. Code
+// that includes the model still sees them in this namespace.
 
 // A DRUM'S NUMBER IS A NOTE, NOT A PROGRAM, and this is the whole reason the two are separate
 // fields. General MIDI names a melodic instrument by PROGRAM (0..127) and a kit piece by PERCUSSION
@@ -90,11 +88,55 @@ struct Instrument {
   int drumNote = kDrumNoteUnassigned;
   InstrumentKind kind = InstrumentKind::Melodic;
   std::vector<int> samples;            // SAMPLE IDS assigned to this instrument, in order
+
+  // ==========================================================================================
+  // THE FF8/FF9 INSTRUMENT STANDARD (instrument_standard.h, docs/79)
+  // ==========================================================================================
+  //
+  // `samples` above is the FF4-FF7 answer: one sample per program. An FF8/FF9 melodic instrument is a
+  // KEY-SPLIT MULTISAMPLE instead, and `regions` is that map: each entry covers a key range, names the
+  // sample, and carries the region's volume and four envelope bytes. The driver's own rule applies -
+  // the FIRST region whose range contains the note wins - and an empty list is not an error: it means
+  // "the assigned samples cover the whole keyboard", which is exactly what the FF4-FF7 migration
+  // produces, so an old bank or manifest needs no new fields to keep working.
+  //
+  // `drumRecords` is the per-key kit of a drum instrument. FF8/FF9 key it by the written key and each
+  // record carries the articulation, the played pitch, attenuation, pan and reverb-on. FF7's 0xEC kit is
+  // the same shape with twelve records keyed 24..35 (docs/12 section 8) - the user's point that FF7 drums
+  // ARE instruments - so the tab edits both through this one field; `config::drumRecordForKey` applies
+  // the driver's own `24 + key % 12` read for the twelve-record form.
+  //
+  // THE DEFAULTS BELONG TO THE RECORD, NOT THE SAMPLE: 15 corpus cases name one articulation from records
+  // with contradictory attenuation/pan/pitch (docs/79 section 79.4), so putting them on `Sample` would be
+  // structurally wrong. `Sample` stays the thing that makes a sound; the region/record is the thing that
+  // SELECTS it and supplies its defaults.
+  std::vector<InstrumentRegion> regions;
+  std::vector<InstrumentDrumRecord> drumRecords;
+
+  // The region the driver would select for `key`, or nullptr when the instrument has no region map. One
+  // implementation (`firstRegionForKey`) shared with the bake, so the pane and the stream cannot pick
+  // different regions for the same note.
+  [[nodiscard]] const InstrumentRegion* regionForKey(int key) const noexcept {
+    return firstRegionForKey(regions.data(), regions.size(), key);
+  }
+  // The kit record for a written key, applying FF7's twelve-record `24 + key % 12` rule when that is the
+  // shape the kit has. nullptr when there is no kit or no record for the key (a gap is allowed: an FF8
+  // kit may have unused keys between used ones). Fully qualified because the member has the same name.
+  [[nodiscard]] const InstrumentDrumRecord* drumRecordForKey(int key) const noexcept {
+    return ::akseq::config::drumRecordForKey(drumRecords.data(), drumRecords.size(), key);
+  }
+
   // DERIVED, NOT AUTHORITATIVE: whether any sequence event selects this instrument as a drum kit.
   // Evidence, kept beside the user's `kind` rather than replacing it - where the two disagree the user's
   // value wins, and the disagreement is worth SHOWING rather than resolving. docs/12 7.2.
   bool observedDrumUse = false;
 };
+
+// The effect values one note on this instrument resolves to: the region's (or drum record's) defaults
+// when the instrument has a map for the key, otherwise the neutral default (unity volume, inherit pan
+// and reverb, no envelope override). Never returns an "unknown": the bake needs an answer for every note
+// and an instrument with no map is genuinely "no defaults", not "ask again".
+[[nodiscard]] InstrumentEffectValues effectValuesForNote(const Instrument& instrument, int key) noexcept;
 
 struct InstrumentModel {
   std::vector<Sample> samples;

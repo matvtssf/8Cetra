@@ -1,0 +1,409 @@
+// The instrument standard's driver table and the value-level rules. See the header for why this is DATA
+// rather than a switch: a driver's capability is a claim beside its justification, and the compile-time
+// checks below refuse a row that contradicts the format's own generation.
+//
+// Sources for every row (the documents, not memory):
+//   * FF7   - docs/77 sections 1-2 (the opcode matrix), docs/79 section 79.7.3 and section 79.12
+//             (its 0xEC kit: articulation, relative unity, attenuation u16, pan - no reverb bit);
+//   * FF8   - docs/79 sections 79.2-79.5 (region fields, drum record fields, no melodic pan/reverb);
+//   * FF9   - docs/72 sections 3-4 and 7, docs/77 section 2 (the same record shapes; the same composition);
+//   * FF4/5/6 - docs/77 section 1 rows for volume/pan/echo/ADSR and sections 5.4-5.6 (their command sets);
+//   * FF1-3 - docs/77 section 1 and section 5 (no pan, no echo; volume by envelope/level commands).
+
+#include "akseq/config/driver.h"
+#include "akseq/config/instrument_standard.h"
+
+#include <cstddef>
+
+namespace akseq::config {
+namespace {
+
+// ---------------------------------------------------------------------------------------------------
+// Rows, written with one constructor per storage so the difference between "the format stores it here"
+// and "this build bakes it as that command" is visible in the row itself.
+// ---------------------------------------------------------------------------------------------------
+
+constexpr EffectMethod unsupported() noexcept { return EffectMethod{}; }
+
+constexpr EffectMethod nativeData(std::string_view field) noexcept {
+  return EffectMethod{EffectStorage::NativeInstrumentData, field, EffectStorage::NativeInstrumentData,
+                      field};
+}
+
+constexpr EffectMethod sequenceInstrument(std::string_view field) noexcept {
+  return EffectMethod{EffectStorage::SequenceInstrument, field, EffectStorage::SequenceInstrument, field};
+}
+
+constexpr EffectMethod baked(std::string_view command) noexcept {
+  return EffectMethod{EffectStorage::SequenceEvent, command, EffectStorage::Unsupported, {}};
+}
+
+constexpr EffectMethod bakedOverSequenceInstrument(std::string_view command,
+                                                   std::string_view field) noexcept {
+  return EffectMethod{EffectStorage::SequenceEvent, command, EffectStorage::SequenceInstrument, field};
+}
+
+using Methods = std::array<EffectMethod, kInstrumentEffectCount>;
+
+constexpr DriverInstrumentProfile makeProfile(std::string_view id, bool streamWritable,
+                                              Methods melodic, Methods drum) noexcept {
+  DriverInstrumentProfile profile;
+  profile.driverId = id;
+  profile.melodic = melodic;
+  profile.drum = drum;
+  profile.streamWritable = streamWritable;
+  return profile;
+}
+
+// ---- AKAO VERSION_1_0 (FF7): the only output stream this build writes ------------------------------
+//
+// It has no instrument-level volume or pan in the sample bank (docs/79 section 79.5: the melodic voice
+// setup writes no pan and no volume beyond the region byte, and FF7's bank has no region byte at all), so
+// everything melodic is baked as the commands the driver does understand. Its DRUMS are different: the
+// `0xEC DrumOn` kit is a real per-key instrument record carrying attenuation and pan - the user's point
+// that FF7 drums are treated like instruments - so those two effects have a SEQUENCE-INSTRUMENT home.
+// The kit has no reverb bit, so reverb is baked track-wide there (a documented scope loss when one kit
+// mixes dry and wet pieces, docs/79 section 79.7.3).
+constexpr DriverInstrumentProfile kFf7 = makeProfile(
+    "ff7", true,
+    //                                 volume                 pan                 reverb
+    Methods{baked("0xA3 Volume"), baked("0xAA Pan"), baked("0xC2/C3 ReverbOn/Off"),
+            //                           attack               sustain rate          sustain mode
+            baked("0xAD AttackRate"), baked("0xB1 SustainRate"), baked("0xBB SustainMode"),
+            //                           release              key split
+            baked("0xB2 ReleaseRate"), baked("0xA1 ProgramChange per region")},
+    Methods{bakedOverSequenceInstrument("0xA3 Volume", "0xEC kit +2..+3 attenuation (u16)"),
+            bakedOverSequenceInstrument("0xAA Pan", "0xEC kit +4 pan"),
+            baked("0xC2/C3 ReverbOn/Off"), baked("0xAD AttackRate"), baked("0xB1 SustainRate"),
+            baked("0xBB SustainMode"), baked("0xB2 ReleaseRate"),
+            sequenceInstrument("0xEC DrumOn 12-record kit (keys 24..35)")});
+
+// ---- AKAO VERSION_3_1 / VERSION_3_2 (FF8 / FF9): the standard this model exists for ------------------
+//
+// Melodic: the region record has volume and the four envelope fields; pan and reverb are NOT in a melodic
+// instrument (docs/79 section 79.5), so those two are baked even on a native FF8/FF9 output. Drum: the
+// record carries all four effects plus the played pitch, which is why the kit is exact natively.
+constexpr Methods kMelodicV3 = {
+    nativeData("region +7 volume"), baked("0xAA Pan"), baked("0xC2/C3 ReverbOn/Off"),
+    nativeData("region +3..+6 envelope"), nativeData("region +3..+6 envelope"),
+    nativeData("region +3..+6 envelope"), nativeData("region +3..+6 envelope"),
+    nativeData("instrument slot region list")};
+
+constexpr Methods kDrumV3 = {
+    nativeData("drum record +6 attenuation"), nativeData("drum record +7 low 7 bits"),
+    nativeData("drum record +7 bit 7 reverb-on"), nativeData("drum record +2..+5 envelope"),
+    nativeData("drum record +2..+5 envelope"), nativeData("drum record +2..+5 envelope"),
+    nativeData("drum record +2..+5 envelope"), nativeData("key-indexed drum table")};
+
+constexpr DriverInstrumentProfile kFf8 = makeProfile("ff8", false, kMelodicV3, kDrumV3);
+constexpr DriverInstrumentProfile kFf9 = makeProfile("ff9", false, kMelodicV3, kDrumV3);
+
+// ---- SUPER FAMICOM: AKAO V1 (FF4), V3 (FF5), V4 (FF6) ------------------------------------------------
+//
+// Their sequences have per-track volume/pan/echo commands and (FF5/FF6) ADSR commands, but the instrument
+// data has no place for any of them: what their instruments carry is the sample, its loop and its tuning,
+// with the envelope coming from a per-game table that is not per-instrument in FF4's case (docs/79 section
+// 79.12). So the SNES rows are BAKED, and the commands are each format's own - not FF7's - because that is
+// what a SNES output driver would write.
+constexpr DriverInstrumentProfile kFf4 = makeProfile(
+    "ff4", false,
+    Methods{baked("$F2 VolumeFade (length 0 = set)"), baked("$F3 PanFade (length 0 = set)"),
+            baked("$EA/$EB EchoOn/Off"), unsupported(), unsupported(), unsupported(),
+            baked("$DD GainRelease"), baked("$DB ProgramChange per region")},
+    Methods{baked("$F2 VolumeFade (length 0 = set)"), baked("$F3 PanFade (length 0 = set)"),
+            baked("$EA/$EB EchoOn/Off"), unsupported(), unsupported(), unsupported(),
+            baked("$DD GainRelease"), baked("$DB ProgramChange per key record")});
+
+constexpr DriverInstrumentProfile kFf5 = makeProfile(
+    "ff5", false,
+    Methods{baked("$D2 Volume"), baked("$D4 Pan"), baked("$E2/$E3 EchoOn/Off"),
+            baked("$EB AttackRate"), baked("$ED SustainRate"), unsupported(),
+            baked("$EE ReleaseRate"), baked("$EA ProgramChange per region")},
+    Methods{baked("$D2 Volume"), baked("$D4 Pan"), baked("$E2/$E3 EchoOn/Off"),
+            baked("$EB AttackRate"), baked("$ED SustainRate"), unsupported(),
+            baked("$EE ReleaseRate"), baked("$EA ProgramChange per key record")});
+
+constexpr DriverInstrumentProfile kFf6 = makeProfile(
+    "ff6", false,
+    Methods{baked("$C4 Volume"), baked("$C6 Pan"), baked("$D4/$D5 EchoOn/Off"),
+            baked("$DD AdsrAR"), baked("$DF AdsrSR"), unsupported(), unsupported(),
+            baked("$DC ProgramChange per region")},
+    Methods{baked("$C4 Volume"), baked("$C6 Pan"), baked("$D4/$D5 EchoOn/Off"),
+            baked("$DD AdsrAR"), baked("$DF AdsrSR"), unsupported(), unsupported(),
+            baked("$DC ProgramChange per key record")});
+
+// ---- THE 2A03 LINE (FF1/FF2/FF3) --------------------------------------------------------------------
+//
+// Two squares, a triangle, a noise channel (and DPCM): no pan register and no echo unit anywhere in the
+// hardware, so Pan and Reverb are Unsupported rather than approximate. Volume exists as a per-channel
+// level/envelope command, but it is a channel gain, not an instrument field (docs/77 section 1).
+constexpr DriverInstrumentProfile kFf1 = makeProfile(
+    "ff1", false,
+    Methods{baked("$E0-$EF volume envelope pattern"), unsupported(), unsupported(), unsupported(),
+            unsupported(), unsupported(), unsupported(), unsupported()},
+    Methods{baked("$E0-$EF volume envelope pattern"), unsupported(), unsupported(), unsupported(),
+            unsupported(), unsupported(), unsupported(), unsupported()});
+
+constexpr DriverInstrumentProfile kFf2 = makeProfile(
+    "ff2", false,
+    Methods{baked("$E1-$EF fixed level"), unsupported(), unsupported(), unsupported(), unsupported(),
+            unsupported(), unsupported(), unsupported()},
+    Methods{baked("$E1-$EF fixed level"), unsupported(), unsupported(), unsupported(), unsupported(),
+            unsupported(), unsupported(), unsupported()});
+
+constexpr DriverInstrumentProfile kFf3 = makeProfile(
+    "ff3", false,
+    Methods{baked("$E1-$EE fixed level"), unsupported(), unsupported(), unsupported(), unsupported(),
+            unsupported(), unsupported(), unsupported()},
+    Methods{baked("$E1-$EE fixed level"), unsupported(), unsupported(), unsupported(), unsupported(),
+            unsupported(), unsupported(), unsupported()});
+
+// The table, in the registry's own order (ff7, ff8, ff9, ff1, ff2, ff3, ff4, ff5, ff6). Order is data so a
+// caller that lists drivers and their profiles cannot put them in two different orders.
+constexpr DriverInstrumentProfile kProfiles[] = {kFf7, kFf8, kFf9, kFf1, kFf2, kFf3, kFf4, kFf5, kFf6};
+
+constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
+  for (const DriverInstrumentProfile& profile : kProfiles) {
+    if (profile.driverId == id) return &profile;
+  }
+  return nullptr;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The compile-time checks that keep the table honest.
+// ---------------------------------------------------------------------------------------------------
+//
+// They exist because a capability table is exactly the kind of data that is edited once and never re-read:
+// a wrong row would make the instrument tab promise a field the driver does not have, or make the bake
+// skip an effect the stream could have carried. Each check is written against the FORMAT's generation
+// (config::driver.h's AkaoVersion), not against the ids, so a renamed id cannot quietly pass it.
+
+[[nodiscard]] constexpr const MusicSystemDriver* driverRowFor(std::string_view id) noexcept {
+  for (const MusicSystemDriver& driver : drivers()) {
+    if (driver.id == id) return &driver;
+  }
+  return nullptr;
+}
+
+// Every registry row has a profile, and every profile names a registry row. A driver added without an
+// answer is a build error, not a UI column that silently reads "unknown".
+[[nodiscard]] constexpr bool profilesCoverTheRegistry() noexcept {
+  for (const MusicSystemDriver& driver : drivers()) {
+    if (findProfile(driver.id) == nullptr) return false;
+  }
+  for (const DriverInstrumentProfile& profile : kProfiles) {
+    if (driverRowFor(profile.driverId) == nullptr) return false;
+  }
+  return true;
+}
+
+// A NATIVE INSTRUMENT-DATA CLAIM IS FF8/FF9'S ALONE. VERSION_3_0 and above is where instruments become
+// multisample and drum records carry the three defaults (docs/79 sections 79.2-79.5); below that boundary
+// the bank is one record per sample with no volume/pan/reverb fields. A row that claims otherwise would
+// make the tab show a NATIVE badge for a field no driver can read.
+[[nodiscard]] constexpr bool nativeDataClaimsAreHonest() noexcept {
+  for (const DriverInstrumentProfile& profile : kProfiles) {
+    const MusicSystemDriver* driver = driverRowFor(profile.driverId);
+    if (driver == nullptr) continue;
+    const bool isV3 = akaoVersionFamily(driver->akaoVersion) == AkaoVersionFamily::Ps1 &&
+                      driver->akaoVersion >= AkaoVersion::V3_0;
+    for (const Methods* methods : {&profile.melodic, &profile.drum}) {
+      for (const EffectMethod& method : *methods) {
+        if (method.storage == EffectStorage::NativeInstrumentData && !isV3) return false;
+        if (method.nativeStorage == EffectStorage::NativeInstrumentData && !isV3) return false;
+      }
+    }
+  }
+  return true;
+}
+
+// A SEQUENCE-INSTRUMENT CLAIM IS FF7'S ALONE: the `0xEC` kit is VERSION_1_0's mechanism (docs/12 section
+// 8), and FF8/FF9 move drum mode out of the sequence into `FE 04` with the kit outside it (docs/77).
+[[nodiscard]] constexpr bool sequenceInstrumentClaimsAreHonest() noexcept {
+  for (const DriverInstrumentProfile& profile : kProfiles) {
+    const MusicSystemDriver* driver = driverRowFor(profile.driverId);
+    if (driver == nullptr) continue;
+    const bool isV1 = akaoVersionFamily(driver->akaoVersion) == AkaoVersionFamily::Ps1 &&
+                      driver->akaoVersion < AkaoVersion::V3_0;
+    for (const Methods* methods : {&profile.melodic, &profile.drum}) {
+      for (const EffectMethod& method : *methods) {
+        if (method.storage == EffectStorage::SequenceInstrument && !isV1) return false;
+        if (method.nativeStorage == EffectStorage::SequenceInstrument && !isV1) return false;
+      }
+    }
+  }
+  return true;
+}
+
+// THE ONLY WRITABLE STREAM IS THE ONE THE BUILD PLAYS. If a driver claims a writable sequence stream while
+// the build has no encoder for it, the instrument tab would offer a bake that cannot be written.
+[[nodiscard]] constexpr bool writableStreamsAreImplemented() noexcept {
+  for (const DriverInstrumentProfile& profile : kProfiles) {
+    if (!profile.streamWritable) continue;
+    if (profile.driverId != kDefaultDriverId) return false;
+  }
+  return true;
+}
+
+// FF8/FF9 MELODIC REGIONS HAVE NO PAN OR REVERB FIELD, and the table must not imply they do: docs/79
+// section 79.5 measured the melodic voice setup's complete store list and neither appears. The row's
+// nativeStorage must be Unsupported for those two effects, and the build's storage must be baked. This is
+// the one row a careless edit is most likely to "improve" wrongly.
+[[nodiscard]] constexpr bool v3MelodicPanReverbAreBaked() noexcept {
+  for (const DriverInstrumentProfile& profile : {kFf8, kFf9}) {
+    for (const InstrumentEffect effect : {InstrumentEffect::Pan, InstrumentEffect::Reverb}) {
+      const EffectMethod& method = profile.melodic[static_cast<std::size_t>(effect)];
+      if (method.nativeStorage != EffectStorage::Unsupported) return false;
+      if (method.storage != EffectStorage::SequenceEvent) return false;
+    }
+  }
+  return true;
+}
+
+// THE KEY-SPLIT ROW IS THE MULTISAMPLE CAPABILITY, and it must agree with the registry's own `multisample`
+// flag: the two descriptions of the same fact are checked against each other rather than trusted.
+[[nodiscard]] constexpr bool keySplitAgreesWithMultisampleFlag() noexcept {
+  for (const DriverInstrumentProfile& profile : kProfiles) {
+    const MusicSystemDriver* driver = driverRowFor(profile.driverId);
+    if (driver == nullptr) continue;
+    const bool native =
+        profile.melodic[static_cast<std::size_t>(InstrumentEffect::KeySplit)].storage ==
+        EffectStorage::NativeInstrumentData;
+    if (native != driver->multisample) return false;
+  }
+  return true;
+}
+
+static_assert(profilesCoverTheRegistry(),
+              "a driver in config::drivers() has no DriverInstrumentProfile (or a profile names no "
+              "driver): every music system must answer where its instrument effects live");
+static_assert(nativeDataClaimsAreHonest(),
+              "a driver claims NativeInstrumentData outside AKAO VERSION_3_0+: only FF8/FF9 instrument "
+              "records carry volume, pan, reverb and per-region envelope fields (docs/79 sections 79.2-79.5)");
+static_assert(sequenceInstrumentClaimsAreHonest(),
+              "a driver claims a sequence-resident instrument record outside AKAO VERSION_1_0: the 0xEC "
+              "drum kit is FF7's mechanism only (docs/12 section 8, docs/77 section 2)");
+static_assert(writableStreamsAreImplemented(),
+              "a driver claims a writable sequence stream but this build only encodes AKAO VERSION_1_0 "
+              "(the FF7 driver); add the encoder in the same change as the claim");
+static_assert(v3MelodicPanReverbAreBaked(),
+              "FF8/FF9 melodic regions carry no pan and no reverb (docs/79 section 79.5): those rows must "
+              "stay Unsupported-natively and baked, and a row claiming otherwise makes the tab promise a "
+              "field the driver's voice setup never reads");
+static_assert(keySplitAgreesWithMultisampleFlag(),
+              "the key-split storage row and MusicSystemDriver::multisample describe the same capability "
+              "and disagree: fix one of them rather than leaving two sources of truth");
+
+}  // namespace
+
+double instrumentVolumeGain(int raw) noexcept {
+  // The driver's two-way law (docs/79 section 79.3.1): 0 is the "no scaling" branch, everything else is
+  // raw/128. Clamped, because a malformed record must not become louder than unity.
+  if (raw <= 0) return 1.0;
+  const int clamped = raw > kInstrumentVolumeMax ? kInstrumentVolumeMax : raw;
+  return static_cast<double>(clamped) / 128.0;
+}
+
+const DriverInstrumentProfile* instrumentProfileForDriver(std::string_view driverId) noexcept {
+  return findProfile(driverId);
+}
+
+const DriverInstrumentProfile& instrumentProfileFor(const MusicSystemDriver& driver) noexcept {
+  const DriverInstrumentProfile* profile = findProfile(driver.id);
+  // The static_assert above proves this cannot be null, but the fallback keeps the reference contract
+  // even if a future edit broke the check while compiling an old translation unit.
+  return profile != nullptr ? *profile : kProfiles[0];
+}
+
+const DriverInstrumentProfile& defaultInstrumentProfile() noexcept {
+  const MusicSystemDriver& driver = defaultDriver();
+  return instrumentProfileFor(driver);
+}
+
+std::array<InstrumentEffectPlan, kInstrumentEffectCount> planInstrumentEffects(
+    const DriverInstrumentProfile& profile, InstrumentKind kind) noexcept {
+  std::array<InstrumentEffectPlan, kInstrumentEffectCount> plan{};
+  for (int i = 0; i < kInstrumentEffectCount; ++i) {
+    const auto effect = static_cast<InstrumentEffect>(i);
+    plan[static_cast<std::size_t>(i)] = InstrumentEffectPlan{effect, kind, profile.method(effect, kind)};
+  }
+  return plan;
+}
+
+const char* instrumentEffectNameKey(InstrumentEffect effect) noexcept {
+  switch (effect) {
+    case InstrumentEffect::Volume: return "instrument.effect.volume";
+    case InstrumentEffect::Pan: return "instrument.effect.pan";
+    case InstrumentEffect::Reverb: return "instrument.effect.reverb";
+    case InstrumentEffect::AttackRate: return "instrument.effect.attack";
+    case InstrumentEffect::SustainRate: return "instrument.effect.sustainrate";
+    case InstrumentEffect::SustainMode: return "instrument.effect.sustainmode";
+    case InstrumentEffect::ReleaseRate: return "instrument.effect.release";
+    case InstrumentEffect::KeySplit: return "instrument.effect.keysplit";
+  }
+  return "instrument.effect.volume";
+}
+
+const char* effectStorageNameKey(EffectStorage storage) noexcept {
+  switch (storage) {
+    case EffectStorage::NativeInstrumentData: return "instrument.storage.native";
+    case EffectStorage::SequenceInstrument: return "instrument.storage.kit";
+    case EffectStorage::SequenceEvent: return "instrument.storage.baked";
+    case EffectStorage::Unsupported: return "instrument.storage.unsupported";
+  }
+  return "instrument.storage.unsupported";
+}
+
+bool regionCoversKey(const InstrumentRegion& region, int key) noexcept {
+  const int low = region.lowKey <= region.highKey ? region.lowKey : region.highKey;
+  const int high = region.lowKey <= region.highKey ? region.highKey : region.lowKey;
+  return key >= low && key <= high;
+}
+
+const InstrumentRegion* firstRegionForKey(const InstrumentRegion* regions, std::size_t count,
+                                          int key) noexcept {
+  if (regions == nullptr) return nullptr;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (regionCoversKey(regions[i], key)) return &regions[i];
+  }
+  return nullptr;
+}
+
+const InstrumentDrumRecord* drumRecordForKey(const InstrumentDrumRecord* records, std::size_t count,
+                                             int key) noexcept {
+  if (records == nullptr) return nullptr;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (records[i].key == key) return &records[i];
+  }
+  // FF7's kit is twelve records read as `record[note % 12]` (keys 24..35, docs/12 section 8); a caller
+  // handing this function the absolute key the driver wrote must land on the same record the driver does.
+  if (count == 12) {
+    const int wrapped = 24 + (((key % 12) + 12) % 12);
+    for (std::size_t i = 0; i < count; ++i) {
+      if (records[i].key == wrapped) return &records[i];
+    }
+  }
+  return nullptr;
+}
+
+InstrumentEffectValues effectValuesFromRegion(const InstrumentRegion& region) noexcept {
+  InstrumentEffectValues values;
+  values.volume = region.volume;
+  values.pan = region.pan;
+  values.reverb = region.reverb;
+  values.envelope = region.envelope;
+  values.hasEnvelope = true;
+  return values;
+}
+
+InstrumentEffectValues effectValuesFromDrumRecord(const InstrumentDrumRecord& record) noexcept {
+  InstrumentEffectValues values;
+  values.volume = record.volume;
+  values.pan = record.pan;
+  values.reverb = record.reverb;
+  values.envelope = record.envelope;
+  values.hasEnvelope = true;
+  return values;
+}
+
+}  // namespace akseq::config

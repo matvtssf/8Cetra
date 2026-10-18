@@ -1,0 +1,304 @@
+// THE INSTRUMENT STANDARD: what an FF8/FF9 instrument actually carries, and how each driver can carry it.
+//
+// =============================================================================
+// Why this file exists
+// =============================================================================
+//
+// The application's instrument model used to know one thing about an instrument's sound: which SAMPLE it
+// selects. That is FF4/FF5/FF6/FF7's standard - one sample per articulation, pan and echo live in the
+// SEQUENCE, never in the instrument data (docs/79 section 79.12) - and it is why the instrument tab could
+// not describe an FF8/FF9 instrument at all.
+//
+// FF8 (VERSION_3_1) and FF9 (VERSION_3_2) instruments carry more, and docs/79 measured every field against
+// the real driver:
+//
+//   * A MELODIC instrument is up to sixteen key-split slots; each slot is a list of 8-byte REGIONS
+//     (art id, low key, high key, four envelope bytes, volume). The driver picks the first region whose
+//     key range contains the note (docs/62 section 4.2, docs/72 section 3).
+//   * A DRUM KIT is a key-indexed table of 8-byte RECORDS (art id, relative unity key, the same four
+//     envelope bytes, attenuation, pan + reverb-on). The written key indexes the table and the record is
+//     the whole per-key instrument: it names the sound, the played pitch, the envelope and three defaults
+//     - attenuation, pan and reverb-on (docs/79 sections 79.2, 79.3).
+//   * The defaults are per RECORD, not per SAMPLE: 15 corpus cases name one articulation from records with
+//     different attenuation/pan/pitch (docs/79 section 79.4), so they cannot live on the articulation.
+//
+// FF7's drum kit is the same SHAPE of data - a per-key record carrying articulation, relative unity,
+// attenuation and pan - with two differences: it is twelve records indexed by `note % 12` (keys 24..35),
+// and it lives in the SEQUENCE (the `0xEC DrumOn` operand points at it, docs/12 section 8) rather than in
+// the sample bank. It carries no reverb bit. The user's own note is the reason this is modelled as a member
+// of the same family rather than as an FF8/FF9 special case: "FF7 drums ARE treated like instruments".
+//
+// EVERY DRIVER EXCEPT FF8/FF9 HAS NO INSTRUMENT-LEVEL HOME FOR THESE FIELDS. Their sequences do have
+// commands that can imitate them - `0xAA Pan`, `0xA3 Volume`, `0xC2`/`0xC3` on the PS1 line; `$D4`, `$D2`,
+// `$E2`/`$E3` on FF5; and so on - so the values have to be BAKED INTO THE STREAM at the notes they apply
+// to. That is the second half of the user's request: "In output drivers other than FF8/FF9 we should have a
+// function for most of these per-sample-effects to bake into the sequence stream as their output drivers
+// don't support the settings since they're 1-sample instrument based."
+//
+// =============================================================================
+// The selection tool: `DriverInstrumentProfile`
+// =============================================================================
+//
+// So every effect has two facts, and they are different questions:
+//
+//   1. WHERE THE FORMAT PUTS IT - `nativeStorage`/`nativeCarrier`. FF8/FF9 have a real instrument field;
+//      FF7 has the sequence-resident `0xEC` kit for attenuation and pan (no reverb); the SNES and NES
+//      engines have no instrument-level home at all.
+//   2. WHAT THIS BUILD WILL DO WITH IT - `storage`/`carrier`. A format's native representation is only
+//      useful when there is a writer for it. This build's only output stream is AKAO VERSION_1_0 (the
+//      FF7 driver), so before an FF8/FF9 output driver exists the answer is "bake it as the FF7 command",
+//      and `DriverInstrumentProfile::streamWritable` is what says so. A future FF8 output driver changes
+//      one flag and one storage row, not a chain of call sites.
+//
+// The profile is DATA, not a switch statement, for the same reason `config/driver.h` is a table: the
+// claim and its justification sit beside each other, a test can iterate every driver, and a driver cannot
+// silently answer differently in two places. Every entry in the driver registry must have a profile
+// (asserted at compile time in the .cpp), so a new music system cannot be added without answering.
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string_view>
+
+namespace akseq::config {
+
+// The driver registry's row type (`config/driver.h`). Only a reference is taken here, so a forward
+// declaration is enough and this header does not pull the whole registry in.
+struct MusicSystemDriver;
+
+// WHAT A THING IS, as a classification the user owns. Not inferred at play time: the sequence's own
+// 0xEC/0xED is a per-track RUNTIME state and is deliberately not folded in here, because an instrument
+// one track plays as a kit and another plays melodically has no correct static value. See docs/12 7.2.
+//
+// IT LIVES IN THIS HEADER so the driver profiles below can key a method by context (a melodic region and
+// a drum record answer differently even on the same driver) without the standard layer depending on the
+// larger model header.
+enum class InstrumentKind : std::uint8_t {
+  Melodic = 0,
+  Drum = 1,
+};
+
+// =============================================================================
+// 1. The values an FF8/FF9 instrument carries
+// =============================================================================
+
+// THE FOUR ENVELOPE FIELDS a region and a drum record both carry (+3..+6). Encoding is the driver's own
+// composition input (docs/62 section 9.3): the driver shifts `attack` into ADSR1's high byte, packs
+// `sustainRate`/`sustainMode`/`releaseRate` into ADSR2, and keeps the articulation's own mode bits.
+//
+//   attack        0..127; bit 7 is the exponential-attack flag (ADSR1 bit 15)
+//   sustainRate   0..127
+//   sustainMode   0, 3, 5 or 7 - the driver maps these onto ADSR2 bits 15/14 (sustainModeBits)
+//   releaseRate   0..31
+struct InstrumentEnvelope {
+  int attack = 0;
+  int sustainRate = 0;
+  int sustainMode = 3;
+  int releaseRate = 0;
+
+  [[nodiscard]] bool operator==(const InstrumentEnvelope& other) const noexcept {
+    return attack == other.attack && sustainRate == other.sustainRate &&
+           sustainMode == other.sustainMode && releaseRate == other.releaseRate;
+  }
+  [[nodiscard]] bool operator!=(const InstrumentEnvelope& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
+// THE VOLUME SCALE'S UNIT. The driver multiplies a voice's composed volume by this byte:
+//
+//     SPU VOL = ((cachedVol * raw) >> 7) & 0x7FFF        (docs/79 section 79.3.1)
+//
+// with ONE special case: raw == 0 means "no scaling" (x1.0), because that is the branch the driver takes
+// before a record has set anything. So the useful range is 0..127 where 0 and 127 are both close to unity
+// and the middle values really are quieter. `instrumentVolumeGain` is the ONE conversion from the byte to
+// a linear gain, so the bake, the UI readout and the tests cannot disagree about what a value means.
+inline constexpr int kInstrumentVolumeUnity = 0;
+inline constexpr int kInstrumentVolumeMax = 127;
+
+// The linear gain of a volume/attenuation byte. raw 0 => 1.0 (the driver's no-scaling branch); otherwise
+// raw/128. Values outside 0..127 are clamped rather than wrapped - a malformed record must not become a
+// louder one.
+[[nodiscard]] double instrumentVolumeGain(int raw) noexcept;
+
+// ONE KEY-SPLIT REGION of a multisample instrument. The first region whose [lowKey, highKey] contains the
+// note wins, which is the driver's own first-match rule (docs/68 section 6; docs/72 section 3).
+//
+// `pan` and `reverb` are PRODUCT EXTENSIONS, and they are -1 ("inherit the track's state") by default
+// because FF8/FF9 melodic regions do not carry them: only drum records do (docs/79 section 79.5). Keeping
+// them on the region rather than only on the kit is what lets a user give a melodic instrument default
+// pan/reverb on an output driver that bakes, without pretending FF8's regional record has a field it does
+// not. A value of -1 is the honest default and the bake leaves the track alone for it.
+struct InstrumentRegion {
+  int lowKey = 0;        // 0..127 inclusive
+  int highKey = 127;     // 0..127 inclusive; >= lowKey
+  int sample = -1;       // a SAMPLE id in InstrumentModel::samples, -1 = unassigned
+  int volume = 127;      // see the volume scale above
+  InstrumentEnvelope envelope{};
+  int pan = -1;          // 0..127, 64 = centre, -1 = inherit the track's pan
+  int reverb = -1;       // 0 = off, 1 = on, -1 = inherit the track's send
+};
+
+// ONE PER-KEY DRUM RECORD. FF8/FF9: the record table is keyed by the WRITTEN key (the kit index); FF7:
+// records index keys 24..35 and the player reads record `note % 12`. Both are the same model here - the
+// key field says which - and the driver profile says where the driver stores the record.
+struct InstrumentDrumRecord {
+  int key = 24;          // the kit index: absolute written key for FF8/FF9, 24..35 for FF7's 12 records
+  int sample = -1;       // a SAMPLE id in InstrumentModel::samples, -1 = unassigned
+  int relUnityKey = 60;  // the driver's played pitch for this record (the key played does not transpose it)
+  int volume = 127;      // attenuation, same 0..127 scale as a region's volume
+  int pan = 64;          // 0..127, 64 = centre (FF7: `0xEC` record +4)
+  int reverb = 1;        // 0/1: this voice's EON send (FF8/FF9 only; FF7's kit has no bit for it)
+  InstrumentEnvelope envelope{};
+};
+
+// ONE NOTE'S RESOLVED DEFAULTS, after the model (region or drum record) is consulted. `pan`/`reverb` of
+// -1 mean "inherit", which is a real answer and never zero. `hasEnvelope` says whether the four envelope
+// bytes are this instrument's own - a neutral record (an FF4-FF7 instrument with no map) must NOT have its
+// envelope baked, because the articulation's own envelope is the right one and writing zeroes over it
+// would silence a note's attack. This is what the bake consumes and what the UI previews, so a display can
+// never disagree with what the stream will receive.
+struct InstrumentEffectValues {
+  int volume = kInstrumentVolumeUnity;
+  int pan = -1;
+  int reverb = -1;
+  InstrumentEnvelope envelope{};
+  bool hasEnvelope = false;
+  [[nodiscard]] bool operator==(const InstrumentEffectValues& other) const noexcept {
+    return volume == other.volume && pan == other.pan && reverb == other.reverb &&
+           envelope == other.envelope && hasEnvelope == other.hasEnvelope;
+  }
+};
+
+[[nodiscard]] InstrumentEffectValues effectValuesFromRegion(const InstrumentRegion& region) noexcept;
+[[nodiscard]] InstrumentEffectValues effectValuesFromDrumRecord(const InstrumentDrumRecord& record) noexcept;
+
+// =============================================================================
+// 2. The selection tool: per driver, per effect, per context
+// =============================================================================
+
+// THE EFFECTS this standard knows. A region/record carries Volume (region volume / drum attenuation), Pan,
+// Reverb and the four envelope fields; KeySplit is the region map itself - "which sample does this key
+// play" - which is listed among the effects because a driver with no multisample support must bake it as
+// program changes instead (that is exactly what the FF8/FF9 importers already do, docs/68 section 6).
+enum class InstrumentEffect : std::uint8_t {
+  Volume = 0,
+  Pan = 1,
+  Reverb = 2,
+  AttackRate = 3,
+  SustainRate = 4,
+  SustainMode = 5,
+  ReleaseRate = 6,
+  KeySplit = 7,
+};
+inline constexpr int kInstrumentEffectCount = 8;
+
+// WHERE ONE EFFECT CAN LIVE.
+enum class EffectStorage : std::uint8_t {
+  // The driver has no way to express the effect at all. Pan and reverb on the 2A03 are the real cases:
+  // the chip has two square channels and no pan register, and no echo unit, so a NES tune's pan is not
+  // "missing", it does not exist.
+  Unsupported = 0,
+  // The driver's own instrument/sample data carries it: an FF8/FF9 region's volume, a drum record's
+  // attenuation/pan/reverb, an articulation's envelope. No sequence bytes are needed.
+  NativeInstrumentData = 1,
+  // The driver stores a per-key instrument RECORD in the SEQUENCE rather than the bank: FF7's `0xEC
+  // DrumOn` kit, whose 5-byte records carry articulation, relative unity, attenuation and pan. It is
+  // still instrument data - the user is right that FF7 drums are treated like instruments - it just
+  // lives in the stream, and it is why an FF7 drum kit is in this family at all.
+  SequenceInstrument = 2,
+  // No instrument-level field exists, so the effect must be written into the stream as control events at
+  // the notes it applies to. This is the bake: docs/79 section 79.7.2 option A.
+  SequenceEvent = 3,
+};
+
+struct EffectMethod {
+  // WHAT THIS BUILD WILL DO. A native row here means the build can write that representation today.
+  EffectStorage storage = EffectStorage::Unsupported;
+  // The driver's own field or command, UNTRANSLATED because it is a format fact ("0xAA Pan",
+  // "region +7 volume"). Empty for Unsupported.
+  std::string_view carrier;
+
+  // WHAT THE FORMAT ITSELF CAN CARRY, when that differs from what this build does. For FF7 drums: the
+  // format stores attenuation and pan in the `0xEC` kit, while this build bakes them as `0xA3`/`0xAA`
+  // until the kit writer exists. For FF8/FF9 melodic pan/reverb: the format has no field (Unsupported)
+  // and the build bakes them. `nativeStorage == storage` when they agree, which is the ordinary case.
+  EffectStorage nativeStorage = EffectStorage::Unsupported;
+  std::string_view nativeCarrier;
+
+  [[nodiscard]] bool native() const noexcept {
+    return storage == EffectStorage::NativeInstrumentData ||
+           storage == EffectStorage::SequenceInstrument;
+  }
+};
+
+// ONE DRIVER'S ANSWER FOR EVERY EFFECT, in both a melodic and a drum context. The two contexts genuinely
+// differ on the same driver - FF7's kit carries drum attenuation and pan natively but its melodic bank
+// carries neither - which is why this is not one flat array.
+struct DriverInstrumentProfile {
+  std::string_view driverId;  // matches MusicSystemDriver::id
+  std::array<EffectMethod, kInstrumentEffectCount> melodic{};
+  std::array<EffectMethod, kInstrumentEffectCount> drum{};
+  // Whether this build can WRITE this driver's sequence stream. Only AKAO VERSION_1_0 (the FF7 driver) is
+  // written here today; the FF8/FF9/SNS/NES rows describe formats whose output drivers do not exist yet,
+  // which is why their SequenceEvent rows are declarations rather than executable bake steps.
+  bool streamWritable = false;
+
+  [[nodiscard]] const EffectMethod& method(InstrumentEffect effect,
+                                           InstrumentKind kind) const noexcept {
+    const auto index = static_cast<std::size_t>(effect);
+    return kind == InstrumentKind::Drum ? drum[index] : melodic[index];
+  }
+};
+
+// The profile for a driver, or nullptr for an id the registry does not have. nullptr is a real answer (a
+// settings file naming a removed driver) and is never silently turned into the default here.
+[[nodiscard]] const DriverInstrumentProfile* instrumentProfileForDriver(std::string_view driverId) noexcept;
+
+// The profile for a registry row. Never null: the registry's ids and the profiles' ids are checked against
+// each other at compile time.
+[[nodiscard]] const DriverInstrumentProfile& instrumentProfileFor(const MusicSystemDriver& driver) noexcept;
+
+// The profile the build actually plays - AKAO VERSION_1_0, i.e. FF7's. Exposed for the bake, which always
+// writes that stream today; when an FF8 output driver lands, the bake is replaced by native storage for
+// its rows and this function keeps its meaning ("the stream this build writes").
+[[nodiscard]] const DriverInstrumentProfile& defaultInstrumentProfile() noexcept;
+
+// ONE ROW OF THE DESTINATION TABLE the instrument tab shows: which storage will be used, in the driver's
+// own words, and which the format could use instead. Built from the profile, so the table cannot disagree
+// with what the bake does.
+struct InstrumentEffectPlan {
+  InstrumentEffect effect = InstrumentEffect::Volume;
+  InstrumentKind kind = InstrumentKind::Melodic;
+  EffectMethod method{};
+};
+[[nodiscard]] std::array<InstrumentEffectPlan, kInstrumentEffectCount> planInstrumentEffects(
+    const DriverInstrumentProfile& profile, InstrumentKind kind) noexcept;
+
+// The catalogue key for an effect name ("VOLUME", "PAN", ...), so the pane's words come from locales and
+// the profiles only carry format facts.
+[[nodiscard]] const char* instrumentEffectNameKey(InstrumentEffect effect) noexcept;
+
+// The catalogue key for a short storage word ("NATIVE", "SEQUENCE KIT", "BAKED", "UNSUPPORTED").
+[[nodiscard]] const char* effectStorageNameKey(EffectStorage storage) noexcept;
+
+// =============================================================================
+// 3. The value-level rules shared by the model, the bake and the UI
+// =============================================================================
+
+// A region's key range contains `key` (inclusive both ends, and a low/high pair that arrived reversed is
+// read the way it was written rather than silently swapped - the caller can validate).
+[[nodiscard]] bool regionCoversKey(const InstrumentRegion& region, int key) noexcept;
+
+// The first region whose range contains `key`, or nullptr. The driver's own rule, used by the model-level
+// bake so it cannot pick a different region than the UI highlighted.
+[[nodiscard]] const InstrumentRegion* firstRegionForKey(const InstrumentRegion* regions, std::size_t count,
+                                                        int key) noexcept;
+
+// The kit record for a key: exact key first, then - when the table is an FF7 12-record kit keyed 24..35 -
+// the `24 + key % 12` record the driver would read. nullptr when the table has no answer.
+[[nodiscard]] const InstrumentDrumRecord* drumRecordForKey(const InstrumentDrumRecord* records,
+                                                           std::size_t count, int key) noexcept;
+
+}  // namespace akseq::config
