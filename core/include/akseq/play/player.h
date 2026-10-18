@@ -540,6 +540,11 @@ class Player {
   [[nodiscard]] const ExpandedTimeline& timeline() const noexcept { return timeline_; }
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept;
+  // THE PLAYHEAD'S SUB-TICK POSITION. `tickAtFrame` computes exactly this value and then truncates it
+  // to a whole tick — right for scheduling a note, wrong for drawing a bar: at a working zoom one tick
+  // is several pixels, so a bar fed whole ticks steps in visible jumps no matter how evenly it is
+  // polled. Same tempo map, same segment search, without the truncation.
+  [[nodiscard]] double tickAtFrameF(double frame) const noexcept;
   [[nodiscard]] double secondsAtTick(std::int32_t tick) const noexcept;
   // The tempo in force at a position, which is what a transport should show while playing.
   [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept;

@@ -100,6 +100,16 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
   std::vector<PendingSlide> slides;
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
     const auto& events = seq.tracks[t].events;
+    // THE PANE DRAWS ONE TRACK, SO THE WALK SKIPS THE REST. Every piece of state below — the tie
+    // chain, the slide offset, the running program — is local to this track (declared inside the
+    // loop), and a slide can only ever attach to a note of its own track, so skipping the others
+    // cannot change the notes that come out. What it changes is the cost: the state machine, the
+    // slide scan and the note emission are all O(selected track) instead of O(song), which is the
+    // difference between a zoom step that rebuilds the layout in a few milliseconds and one that
+    // walks every note of a 7800-note song per wheel notch. `lastTick` below keeps the SONG's span
+    // so the geometry this layout reports does not move.
+    const bool wanted = options.track < 0 || static_cast<int>(t) == options.track;
+    if (!wanted) continue;
     // WHICH NOTE A TIE EXTENDS. A tie has no pitch of its own, so it can only lengthen the note before
     // it; a rest ends that, and a new note starts a new one. The commands in between do NOT end it — an
     // FF5 hold is literally written as `note, $D6 pitch slide, tie, $D6, tie, ...` (The Silent Beyond's
@@ -241,15 +251,28 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     }
   }
 
-  std::uint32_t lastTick = 0;
+  // THE SPAN STAYS THE SONG'S EVEN WHEN ONE TRACK IS DRAWN. `lastTick` feeds `tickSpan`, which sizes
+  // `rollWidth` and `ticksToPixels` — the geometry every note's x is derived from and the fit fallback
+  // the pane reads back. The track-filtered walk above no longer sees the other tracks, so the span is
+  // measured here directly: same definition the unfiltered walk produced (every note-on's written span,
+  // ties included), minus the state machine, which only the drawn track's notes need.
+  std::uint32_t lastTickAll = 0;
+  if (options.track >= 0) {
+    for (const auto& track : seq.tracks) {
+      for (std::size_t i = 0; i < track.events.size(); ++i) {
+        const Event& e = track.events[i];
+        if (e.category != Category::Note || e.key < 0) continue;
+        lastTickAll = std::max(
+            lastTickAll, static_cast<std::uint32_t>(std::max(e.tick, 0)) + writtenTicksOfNote(track, i));
+      }
+    }
+  }
+
+  std::uint32_t lastTick = lastTickAll;
   int keyLow = 127;
   int keyHigh = 0;
   for (const Raw& n : raw) {
     lastTick = std::max(lastTick, n.tick + n.duration);
-    // THE RANGE COMES FROM THE TRACKS THAT WILL BE DRAWN. `options.track` is -1 for "all of them", which is what
-    // the SVG export uses; a pane passes the track the user selected. Without this the rows were sized for every
-    // track at once and the selected one was drawn at a fraction of its proper height.
-    if (options.track >= 0 && static_cast<int>(n.track) != options.track) continue;
     keyLow = std::min(keyLow, n.key);
     keyHigh = std::max(keyHigh, n.key);
   }

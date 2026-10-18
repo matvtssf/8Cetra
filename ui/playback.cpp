@@ -1116,13 +1116,17 @@ std::int32_t Playback::displayTick() const {  // THE PLAYHEAD, as opposed to the
 }
 
 std::int32_t Playback::displayTickSmooth() {
+  return static_cast<std::int32_t>(displayTickSmoothF());
+}
+
+double Playback::displayTickSmoothF() {
   // Cases 1 and 2 are the same as `displayTick`: a held position is exact already, and extrapolating
   // from a ring-out's cursor would animate a stop.
   if (stopped_) return heldTick_;
   if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
     return tailHeldTick_;
   }
-  if (player_ == nullptr) return 0;
+  if (player_ == nullptr) return 0.0;
 
   // The device thread publishes the frame cursor once per period (~480 frames here), so the raw read
   // steps in ~10 ms quanta. A timer that polls it therefore shows the bar advancing 0, 1 or 2 quanta
@@ -1147,7 +1151,7 @@ std::int32_t Playback::displayTickSmooth() {
   interpAnchored_ = true;
   interpAnchorFrames_ = static_cast<double>(frames);
   interpAnchorNs_ = now;
-  return player_->tickAtFrame(static_cast<std::uint64_t>(estimate));
+  return player_->tickAtFrameF(estimate);
 }
 
 std::uint32_t Playback::soundingVoices() const {

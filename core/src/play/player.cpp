@@ -1234,6 +1234,23 @@ std::int32_t Player::tickAtFrame(std::uint64_t frame) const noexcept {
   return point.tick + static_cast<std::int32_t>(ticks);
 }
 
+double Player::tickAtFrameF(double frame) const noexcept {
+  if (tempoMap_.empty() || frame <= 0.0) return 0.0;
+  std::size_t index = 0;
+  for (std::size_t i = 1; i < tempoMap_.size(); ++i) {
+    if (static_cast<double>(tempoMap_[i].startFrame) <= frame) {
+      index = i;
+    } else {
+      break;
+    }
+  }
+  const TempoPoint& point = tempoMap_[index];
+  const double framesPerTick = point.secondsPerTick * static_cast<double>(sampleRate_);
+  if (framesPerTick <= 0.0) return static_cast<double>(point.tick);
+  return static_cast<double>(point.tick) +
+         (frame - static_cast<double>(point.startFrame)) / framesPerTick;
+}
+
 double Player::secondsAtTick(std::int32_t tick) const noexcept {
   if (tempoMap_.empty() || tick <= 0) return 0.0;
   std::size_t index = 0;

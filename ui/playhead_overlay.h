@@ -59,12 +59,18 @@ class PlayheadOverlay : public QWidget {
   // The tick the transport is at. Positive ticks only; a negative value hides the bar, which is what an
   // empty window should show rather than a bar parked at the left edge.
   void setPlayheadTick(std::int32_t tick);
+  // THE POSITION WITH ITS FRACTION. The transport's smooth read is exact to a fraction of a tick; a
+  // bar drawn from the truncated whole tick jumps several pixels at a working zoom, which is the
+  // jerkiness neither the timer nor the extrapolation could remove. This stores the fraction and
+  // repaints only when the bar's SUB-PIXEL x moves, so the bar glides at the poll rate.
+  void setPlayheadTickF(double tickF);
 
   [[nodiscard]] std::int32_t playheadTick() const { return tick_; }
   // The x the bar is drawn at, and whether it is inside the widget at all. Reported so the shell's
   // self-test can assert that this ONE bar is where the shared axis says it is, rather than trusting that
   // a line appeared somewhere on screen.
   [[nodiscard]] int barX() const;
+  [[nodiscard]] double barXF() const;
   [[nodiscard]] bool barVisible() const;
   // Counters for the headless check. "The bar is not visible" has three different causes — it was never
   // told a tick, it was told one but never asked to paint, or it painted onto a widget with no size — and
@@ -85,6 +91,7 @@ class PlayheadOverlay : public QWidget {
   QPointer<EffectRackView> rack_;
   Theme theme_ = Theme::dark();
   std::int32_t tick_ = -1;
+  double tickF_ = -1.0;
   int tickSetCount_ = 0;
   int paintCount_ = 0;
   int earlyOutNoTick_ = 0;

@@ -2230,10 +2230,13 @@ void MainWindow::buildUi() {
   // `draggingPlayhead_` suppresses the poll while the user is scrubbing the ruler, so the two cannot
   // fight over the position.
   playTickTimer_ = new QTimer(this);
-  playTickTimer_->setInterval(16);  // the Win32 shell's kPlayTimerMs
-  // Qt's default timer type is Coarse: on Windows that is the 15.6 ms system tick with 5% slack, so a
-  // "16 ms" poll fires at 15.6-20+ ms with the phase sliding every time — the playhead's steps came out
-  // visibly uneven even though the audio underneath was steady. Precise costs nothing at this rate.
+  // 8 MS, NOT 16. Two reasons, both about the bar the user watches: a 16 ms timer beats against the
+  // display's 16.7 ms vsync — some vsyncs get two polls, some none, and the bar visibly stutters even
+  // though every number underneath is smooth. And the sub-tick read below only helps if the bar is
+  // repainted often enough for its motion to be continuous; at 125 Hz with two-pixel-wide dirty strips
+  // the poll itself is nearly free. (Qt's default timer type is Coarse — the 15.6 ms system tick with
+  // 5% slack — which is why the old timer's steps came out uneven; Precise costs nothing at this rate.)
+  playTickTimer_->setInterval(8);
   playTickTimer_->setTimerType(Qt::PreciseTimer);
   connect(playTickTimer_, &QTimer::timeout, this, [this]() {
     if (previewPlaying_ && !playback_.isSandboxPlaying()) {
@@ -2242,22 +2245,27 @@ void MainWindow::buildUi() {
     if (!hasSong() || !playback_.hasPlayer()) return;
     if (draggingPlayhead_) return;
 
-    // THE SMOOTH READ. The raw `displayTick()` advances in device-period quanta (~10 ms), so even a
-    // perfectly regular timer showed the bar jumping 0/1/2 quanta at a time; the extrapolated read
-    // interpolates between the quanta while re-anchoring to the real cursor every poll, so the bar
-    // tracks the audio without visible stepping.
-    const std::int32_t tick = playback_.displayTickSmooth();
+    // THE SMOOTH READ, twice over. The raw `displayTick()` advances in device-period quanta (~10 ms),
+    // so even a perfectly regular timer showed the bar jumping 0/1/2 quanta at a time; the extrapolated
+    // read interpolates between the quanta while re-anchoring to the real cursor every poll. The
+    // FRACTIONAL read is what the bar draws from — truncated whole ticks step several pixels at a
+    // working zoom, which reads as jerkiness at any poll rate.
+    const double tickF = playback_.displayTickSmoothF();
+    const std::int32_t tick = static_cast<std::int32_t>(tickF);
+    // THE BAR GETS EVERY POLL. It early-outs on sub-pixel movement internally, so a paused transport
+    // costs one double compare here; the heavy work below stays gated on the whole tick.
+    if (playhead_ != nullptr) playhead_->setPlayheadTickF(tickF);
     if (tick != playheadTick_) {
       playheadTick_ = tick;
       roll_->setPlayheadTick(tick);
       // EVERY pane that draws a position, and the ONE overlay that draws it over all of them. Pushing the
       // tick to each pane as well as the overlay is deliberate: the overlay is the only bar the user sees,
-      // but a pane that is scrolled or repainted on its own must not draw a stale one.
+      // but a pane that is scrolled or repainted on its own must not draw a stale one. (The overlay's
+      // push now happens above, every poll, with the fraction.)
       if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
       // AUDIT UI-24: lanes_ is constructed but never shown (the effect rack replaced it). Feeding it every
       // 16 ms did 480 lines of hidden-widget work per tick; skip it unless it is actually visible.
       if (lanes_ != nullptr && lanes_->isVisible()) lanes_->setPlayheadTick(tick);
-      if (playhead_ != nullptr) playhead_->setPlayheadTick(tick);
       // KEEP THE BAR ON SCREEN. This is the "follow" the user asked for: a song that is playing should not
       // run off the right edge of the pane while the transport counts up.
       followPlayhead(tick);

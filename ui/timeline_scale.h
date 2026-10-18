@@ -200,6 +200,15 @@ class TimelineScale {
            scrollX_;
   }
 
+  // THE SAME MAPPING WITHOUT THE ROUNDING, for the one drawing that moves every frame: the playhead
+  // bar. An integer x steps a whole pixel at a time, which at a working zoom is a whole tick or more
+  // — the bar visibly jerks between ticks even when the position read is smooth. The painter
+  // anti-aliases fractional coordinates, so a bar drawn at this x glides. The exact scroll (not the
+  // rounded one) keeps the fractional part honest.
+  [[nodiscard]] double xForTickF(double tick) const noexcept {
+    return static_cast<double>(originX_) + tick * pixelsPerTick() - scrollXExact_;
+  }
+
   [[nodiscard]] std::int32_t tickForX(int x) const noexcept {
     const double tick =
         (x - originX_ + scrollXExact_) / pixelsPerTick();

@@ -110,6 +110,11 @@ class Playback {
   // stopped and ring-out cases match `displayTick` exactly — interpolation is only for a cursor that
   // is actually running.
   [[nodiscard]] std::int32_t displayTickSmooth();
+  // The same read WITHOUT the truncation to whole ticks. A bar drawn from the integer read steps one
+  // tick at a time — several pixels at a working zoom — which is the jerkiness no amount of timer
+  // tuning removes. The overlay draws from this; the integer read stays for the readouts, the follow
+  // logic and the self-test, which all reason in whole ticks.
+  [[nodiscard]] double displayTickSmoothF();
   // WHERE A STOP LANDED. `displayTick` returns 0 whenever `stopped_`, because that is where a stop normally
   // lands — but `stopAt` lands elsewhere, so the transport needs a way to ask. Returned without the stopped
   // short-circuit and otherwise identical, so a caller cannot get a different answer than the playhead shows.

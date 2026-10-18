@@ -7,6 +7,7 @@
 #include <QPolygon>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <cmath>
 #include <vector>
 
 namespace akseq::ui {
@@ -46,20 +47,28 @@ void PlayheadOverlay::setSplitter(QSplitter* splitter, EffectRackView* rack) {
 }
 
 void PlayheadOverlay::setPlayheadTick(std::int32_t tick) {
-  if (tick_ == tick) return;
+  setPlayheadTickF(static_cast<double>(tick));
+}
+
+void PlayheadOverlay::setPlayheadTickF(double tickF) {
+  if (tickF_ == tickF) return;
   // THE BAR REPAINTS ONLY WHERE IT MOVED. A full-widget `update()` here repaints the whole editor-
-  // wide translucent surface once per timer tick while playing — a 2560x1440 window re-composited at
+  // wide translucent surface once per timer tick while playing — a 2560x1600 window re-composited at
   // 60 Hz just to move a 2px line. The bar, its halo and the head all live within a few pixels of the
   // old and new x, so scheduling only those two strips lets Qt composite the rest of the widget for
   // free (it is unchanged). The strips are full height because the bar is.
-  const int oldX = barX();
-  tick_ = tick;
+  const double oldX = barXF();
+  tickF_ = tickF;
+  tick_ = tickF_ >= 0.0 ? static_cast<std::int32_t>(tickF_) : -1;
   ++tickSetCount_;
-  const int newX = barX();
+  const double newX = barXF();
+  // SUB-PIXEL EARLY-OUT: below a twentieth of a pixel the strip would paint an identical picture, and
+  // at fit zoom a 125 Hz poll moves the bar less than that. Skipping keeps the idle cost zero.
+  if (oldX >= 0 && newX >= 0 && std::abs(newX - oldX) < 0.05) return;
   constexpr int kMargin = 8;  // the head is ±5px, the halo pen ±3px; cover both with room to spare
   QRegion dirty;
-  if (oldX >= 0) dirty += QRect(oldX - kMargin, 0, kMargin * 2 + 1, height());
-  if (newX >= 0) dirty += QRect(newX - kMargin, 0, kMargin * 2 + 1, height());
+  if (oldX >= 0) dirty += QRect(static_cast<int>(oldX) - kMargin, 0, kMargin * 2 + 1, height());
+  if (newX >= 0) dirty += QRect(static_cast<int>(newX) - kMargin, 0, kMargin * 2 + 1, height());
   if (dirty.isEmpty()) {
     update();  // no scale yet (both x unknown): the next paint is a no-op anyway
   } else {
@@ -68,8 +77,13 @@ void PlayheadOverlay::setPlayheadTick(std::int32_t tick) {
 }
 
 int PlayheadOverlay::barX() const {
-  if (scale_ == nullptr || tick_ < 0) return -1;
-  return scale_->xForTick(tick_);
+  const double x = barXF();
+  return x < 0.0 ? -1 : static_cast<int>(std::lround(x));
+}
+
+double PlayheadOverlay::barXF() const {
+  if (scale_ == nullptr || tickF_ < 0.0) return -1.0;
+  return scale_->xForTickF(tickF_);
 }
 
 bool PlayheadOverlay::barVisible() const {
@@ -80,19 +94,24 @@ bool PlayheadOverlay::barVisible() const {
 void PlayheadOverlay::paintEvent(QPaintEvent* event) {
   // The event rect is deliberately unused: the bar spans the widget's whole height by definition, and
   // clipping it to a partial update rect would draw a bar with a gap in it — the opposite of one bar.
+  // Qt still clips the painter to the update region, which is how the strip updates stay cheap.
   Q_UNUSED(event);
   ++paintCount_;
   lastPaintSize_ = size();
-  if (scale_ == nullptr || tick_ < 0) {
+  if (scale_ == nullptr || tickF_ < 0.0) {
     ++earlyOutNoTick_;
     return;
   }
 
-  const int sharedX = scale_->xForTick(tick_);
+  // THE FRACTIONAL X. Rounding here would undo the sub-tick read: the painter anti-aliases fractional
+  // coordinates, so drawing at the exact x is what makes the bar glide instead of stepping.
+  const double sharedX = scale_->xForTickF(tickF_);
+  const int sharedXi = static_cast<int>(std::lround(sharedX));
 
   // Collect vertical segments where the timeline body lives, skipping dividers (splitter handles),
-  // scrollbars, and the effect rack tabs at the bottom. Each segment computes its own x based on that
-  // pane's timeline origin (e.g. at the edge of the piano keys in the piano roll view).
+  // scrollbars, and the effect rack tabs at the bottom. Each span re-tests visibility against the
+  // pane's own x (e.g. at the edge of the piano keys in the piano roll view) but DRAWS at the shared
+  // fractional x, so the bar is one continuous line through every seam by construction.
   struct Span {
     int top = 0;
     int bottom = 0;
@@ -107,7 +126,7 @@ void PlayheadOverlay::paintEvent(QPaintEvent* event) {
 
       int spanTop = 0;
       int spanBottom = 0;
-      int paneX = sharedX;
+      int paneX = sharedXi;
       int minX = scale_->originX();
 
       if (auto* roll = qobject_cast<PianoRollView*>(w)) {
@@ -146,8 +165,8 @@ void PlayheadOverlay::paintEvent(QPaintEvent* event) {
   }
 
   if (spans.empty()) {
-    if (sharedX >= scale_->originX() && sharedX <= width()) {
-      spans.push_back({0, height(), sharedX});
+    if (sharedXi >= scale_->originX() && sharedXi <= width()) {
+      spans.push_back({0, height(), sharedXi});
     } else {
       ++earlyOutOffscreen_;
       return;
@@ -158,24 +177,23 @@ void PlayheadOverlay::paintEvent(QPaintEvent* event) {
   QPainter p(this);
   p.setRenderHint(QPainter::Antialiasing, true);
 
-  // A SOFT HALO, then the bar.
+  // A SOFT HALO, then the bar — both at the fractional x, so the bar is one continuous sub-pixel line.
   QColor halo = theme_.playhead;
   halo.setAlpha(64);
   for (const auto& s : spans) {
     if (s.bottom <= s.top) continue;
     p.setPen(QPen(halo, kBarWidth + 4));
-    p.drawLine(s.x, s.top, s.x, s.bottom);
+    p.drawLine(QPointF(sharedX, s.top), QPointF(sharedX, s.bottom));
     p.setPen(QPen(theme_.playhead, kBarWidth));
-    p.drawLine(s.x, s.top, s.x, s.bottom);
+    p.drawLine(QPointF(sharedX, s.top), QPointF(sharedX, s.bottom));
   }
 
   // The head, at the top of the first span.
-  const int headTop = spans.front().top;
-  const int headX = spans.front().x;
-  QPolygon head;
-  head << QPoint(headX - kHeadWidth / 2, headTop)
-       << QPoint(headX + kHeadWidth / 2, headTop)
-       << QPoint(headX, headTop + kHeadHeight);
+  const double headTop = spans.front().top;
+  QPolygonF head;
+  head << QPointF(sharedX - kHeadWidth / 2.0, headTop)
+       << QPointF(sharedX + kHeadWidth / 2.0, headTop)
+       << QPointF(sharedX, headTop + kHeadHeight);
   p.setPen(Qt::NoPen);
   p.setBrush(theme_.playhead);
   p.drawPolygon(head);
