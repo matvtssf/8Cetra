@@ -7279,8 +7279,12 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
                                  QString::fromStdString(playback_.describeAudioStream()),
                                  QString::fromStdString(mcpStatus_), this);
   }
-  if (which == QLatin1String("about")) {
-    return new AboutDialog(theme_, this);
+  if (which == QLatin1String("about") || which == QLatin1String("about-expanded")) {
+    // `about-expanded` is the same dialog with the story opened. The acknowledgements and the licence
+    // live ONLY behind that link (help_dialogs.cpp builds the QTextBrowser hidden), so a capture of
+    // `about` cannot show them: reviewing an acknowledgement edit off that photograph would be looking
+    // at a blank of the thing that changed.
+    return new AboutDialog(theme_, this, which == QLatin1String("about-expanded"));
   }
   if (which == QLatin1String("help")) {
     return new HelpDialog(theme_, this);

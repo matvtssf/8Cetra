@@ -728,8 +728,13 @@ about.description = Sequencer and sound driver tool for Squaresoft PlayStation, 
 about.version = Version {version}
 about.build = Pre-preview development build
 about.ack.heading = Acknowledgements
+#. What was READ. No code from any of these is shipped; they are cited so a reader can check a claim.
 about.ack.sources = The PSF format was created and documented by Neill Corlett. Our AKAO knowledge owes the VGMTrans project (zlib licence), the Qhimm community's documentation, and psflib by Christopher Snowhill (MIT).
-about.ack.oracles = Playback and hardware behaviour was measured against BRR890's PSF SPU Player (GPL-2.0-or-later), the Mesen 2 emulator by Sour (GPLv3), and the hardware references by nocash (psx-spx) and the NESdev wiki. NES research builds on Disch's FF1 disassembly, GilGalad75's driver rebuild, and Quantam's FF2/FF3 specifications. UI smoothness techniques were studied from SoundCraft (MIT/Apache-2.0).
+#. What was DERIVED. These are ports and transcriptions that are still in our source today, so they are
+#. separated from the reading list above rather than mixed into it. Keep this in step with the
+#. provenance comments in core/: if a file header here and a file header there disagree, that is a defect.
+about.ack.code = The SPU reverb DSP is a port of Neill Corlett's PeOPS reverb: the algorithm and its eight downsampling coefficients are his, from a player whose licence this project has not been able to identify. The noise generator's LFSR and waveform table are the ones pcsx-r derived and DuckStation ships. The VGMTrans AKAO sources were transcribed into our own reference tools under zlib. The NES decoders carry verbatim copies of the game drivers' own lookup tables from Disch's FF1 disassembly and Quantam's FF2/FF3 specifications.
+about.ack.oracles = Playback and hardware behaviour was measured against BRR890's PSF SPU Player (GPL-2.0-or-later), the Mesen 2 emulator by Sour (GPLv3), DuckStation and vgmstream, and the hardware references by nocash (psx-spx) and the NESdev wiki. NES research builds on Disch's FF1 disassembly, GilGalad75's driver rebuild, and Quantam's FF2/FF3 specifications. UI smoothness techniques were studied from SoundCraft (MIT/Apache-2.0).
 about.license.heading = Licence
 about.license.body = 8Cetra is released under the MIT licence. It runs on Qt 6, licensed by The Qt Company under the GNU LGPL v3, and uses zlib by Jean-loup Gailly and Mark Adler.
 about.disclaimer = 8Cetra is a fan-made tool, not affiliated with or endorsed by Square Enix. Final Fantasy is a trademark of Square Enix Holdings Co., Ltd. No game music, samples or other copyrighted data are included: you supply your own files.

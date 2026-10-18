@@ -263,10 +263,28 @@ Christopher Snowhill による [psflib](https://github.com/kode54/psflib) (MIT) 
 独立した参照実装です。完全な一覧とライセンス状況は `docs/02-formats-psf-akao.md` §2.7 を
 参照してください。
 
+**他人の成果から導いたコード。** これらは読んだだけではなく、移植あるいは転記として今も
+ソースに残っているため、上記の参照資料とは別に挙げます:
+
+- SPU の**リバーブ DSP** は Neill Corlett 氏の PeOPS リバーブの移植で、その8つのダウンサンプリング
+  係数も同氏のものです。そのプレイヤーのライセンスは確認できていないため、これは満たされた義務
+  ではなく**未解決**の義務として扱ってください;
+- リバーブのディレイ演算の参照実装は Michael Panzlaff 氏の
+  [lv2-psx-reverb](https://github.com/ipatix/lv2-psx-reverb) (ISC) です;
+- **ノイズ生成器**の LFSR と波形テーブルは pcsx-r が導出し DuckStation が搭載しているものです;
+- VGMTrans の AKAO ソースは zlib のもとで `tools/vgmref/` に転記しています;
+- **NES デコーダ**は、[Disch 氏の FF1 逆アセンブリ](https://github.com/Entroper/FF1Disassembly)と
+  [Quantam 氏の FF2/FF3 仕様](https://github.com/TheRealQuantam/RetroDocs)から、ドライバ自身の
+  ルックアップテーブルをそのままコピーして含んでいます。
+
+「8Cetra について」の謝辞も同じ内容を述べています。両者が食い違った場合、正しいのは
+`core/` のファイル先頭のコメントであり、両方とも誤りです。
+
 **検証。** 再生は BRR890 氏の [PSF SPU Player](https://github.com/brr890/PSF-SPU-Player)
 (GPL-2.0-or-later) との比較で測定しました。MML の方言を確定させた AKAO MML コンパイラも
 同氏の提供によるものです。SNES と NES の挙動は [Mesen 2](https://github.com/SourMesen/Mesen2)
-エミュレータ (GPLv3) で測定しました。NES の研究は
+エミュレータ (GPLv3) で測定し、PSX のチップ挙動は DuckStation と vgmstream と突き合わせました。
+NES の研究は
 [Disch 氏の FF1 逆アセンブリ](https://github.com/Entroper/FF1Disassembly)、GilGalad75 氏の
 ドライバ再構築、そして [Quantam 氏の FF2/FF3 仕様](https://github.com/TheRealQuantam/RetroDocs)
 に基づいています。

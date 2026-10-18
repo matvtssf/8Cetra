@@ -16,6 +16,7 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTextBrowser>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -689,7 +690,7 @@ void PreferencesDialog::chooseDriverForCheck(akseq::audio::DriverKind driver) {
 // AboutDialog
 // ============================================================================
 
-AboutDialog::AboutDialog(const Theme& theme, QWidget* parent)
+AboutDialog::AboutDialog(const Theme& theme, QWidget* parent, bool expandStory)
     : QDialog(parent), theme_(theme) {
   setWindowTitle(locText("about.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
@@ -764,8 +765,19 @@ AboutDialog::AboutDialog(const Theme& theme, QWidget* parent)
     for (const char* k : {"about.story.dev", "about.story.slop", "about.story.tools"}) {
       html += QStringLiteral("<p>%1</p>").arg(locText(k).toHtmlEscaped());
     }
+    // ONE ENTRY PER KIND OF DEBT, and the three that matter are separated because they are not the
+    // same claim. `sources` is what was READ (other people's projects and documentation). `code` is
+    // what was DERIVED from someone else's implementation and still lives in our source as a port or
+    // a transcription -- if that paragraph says something different from what the file headers say,
+    // the file header is right and this is the defect. `oracles` is what was MEASURED against and
+    // ships nothing. Adding a source means adding a key here and in both locale catalogs; locgen
+    // refuses a catalog whose key sets disagree, so the translation cannot be forgotten silently.
     html += QStringLiteral("<b>%1</b>").arg(locText("about.ack.heading").toHtmlEscaped());
-    for (const char* k : {"about.ack.sources", "about.ack.oracles"}) {
+    // A NAMED ANCHOR before the FIRST paragraph, for the capture aid below: the acknowledgements sit
+    // below the fold in a 540px modal, so `about-expanded` scrolls here rather than photographing the
+    // story's opening paragraph. It is a position marker only and renders nothing.
+    html += QStringLiteral("<a name=\"ack\"></a>");
+    for (const char* k : {"about.ack.sources", "about.ack.code", "about.ack.oracles"}) {
       html += QStringLiteral("<p>%1</p>").arg(locText(k).toHtmlEscaped());
     }
     html += QStringLiteral("<b>%1</b>").arg(locText("about.license.heading").toHtmlEscaped());
@@ -782,6 +794,18 @@ AboutDialog::AboutDialog(const Theme& theme, QWidget* parent)
     storyLink->setText(QStringLiteral("<a href=\"#story\">%1</a>").arg(
         locText(showing ? "about.less.link" : "about.more.link")));
   });
+
+  // THE CAPTURE AID (see the header): opened HERE rather than by a synthetic click, so a screenshot
+  // shows exactly the widget the link controls. `cardLayout->addStretch(1)` used to come next, and it
+  // is contended with the browser: the story expands into the row the stretch was taking.
+  if (expandStory) {
+    story->setVisible(true);
+    storyLink->setText(
+        QStringLiteral("<a href=\"#story\">%1</a>").arg(locText("about.less.link")));
+    // The layout has to exist before the browser has a viewport to scroll in, so the scroll is
+    // DEFERRED one turn of the event loop rather than silently doing nothing on a 0-height widget.
+    QTimer::singleShot(0, story, [story]() { story->scrollToAnchor(QStringLiteral("ack")); });
+  }
 
   cardLayout->addStretch(1);
   column->addWidget(card, 1);

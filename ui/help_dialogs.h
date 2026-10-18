@@ -128,11 +128,16 @@ class PreferencesDialog : public QDialog {
 
 // The About dialog, opened from Help -> About.
 // Displays the application name, pre-1.0 version string, description, and build metadata.
+//
+// `expandStory` opens the "full story" browser on construction. It exists for `--shot-dialog
+// about-expanded` (a capture aid, reachable from no menu): the acknowledgements, the licence and the
+// disclaimer are only in that browser, so it is the only way a screenshot can show them. The default
+// is the state a user opens the dialog in.
 class AboutDialog : public QDialog {
   Q_OBJECT
 
  public:
-  explicit AboutDialog(const Theme& theme, QWidget* parent = nullptr);
+  explicit AboutDialog(const Theme& theme, QWidget* parent = nullptr, bool expandStory = false);
 
  protected:
   void mousePressEvent(QMouseEvent* event) override;

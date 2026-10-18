@@ -259,10 +259,28 @@ The `_lib` chain algorithm follows the PSF specification;
 [psflib](https://github.com/kode54/psflib) (MIT) by Christopher Snowhill is a useful independent
 reference for it. See `docs/02-formats-psf-akao.md` §2.7 for the full list and licence status.
 
+**Code derived from other people's work.** These are not just read — they are still in the source
+as ports and transcriptions, so they are listed apart from the reading list above:
+
+- the SPU **reverb DSP** is a port of Neill Corlett's PeOPS reverb, and its eight downsampling
+  coefficients are his. The player's licence has not been identified, so treat this as the one
+  obligation here that is **unresolved** rather than satisfied;
+- [lv2-psx-reverb](https://github.com/ipatix/lv2-psx-reverb) by Michael Panzlaff (ISC) is the
+  reference for the reverb delay arithmetic;
+- the **noise generator's** LFSR and waveform table are the ones pcsx-r derived and DuckStation ships;
+- VGMTrans' AKAO sources are transcribed into `tools/vgmref/` under zlib;
+- the **NES decoders** carry verbatim copies of the game drivers' own lookup tables, from
+  [Disch's FF1 disassembly](https://github.com/Entroper/FF1Disassembly) and
+  [Quantam's FF2/FF3 specifications](https://github.com/TheRealQuantam/RetroDocs).
+
+The About modal's Acknowledgements section states the same thing; if the two ever disagree, the
+file headers in `core/` are authoritative and both are wrong.
+
 **Verification.** Playback was measured against BRR890's
 [PSF SPU Player](https://github.com/brr890/PSF-SPU-Player) (GPL-2.0-or-later), who also donated
 the AKAO MML compiler that settled our MML dialect. SNES and NES behaviour was measured with the
-[Mesen 2](https://github.com/SourMesen/Mesen2) emulator (GPLv3). NES research builds on
+[Mesen 2](https://github.com/SourMesen/Mesen2) emulator (GPLv3), and the PSX chip behaviour was
+cross-checked against DuckStation and vgmstream. NES research builds on
 [Disch's FF1 disassembly](https://github.com/Entroper/FF1Disassembly), GilGalad75's driver
 rebuild, and [Quantam's FF2/FF3 specifications](https://github.com/TheRealQuantam/RetroDocs).
 
