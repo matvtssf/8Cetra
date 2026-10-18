@@ -2400,13 +2400,22 @@ QString InstrumentPanel::summary() const {
   // THE STRIPS AND THE PREVIEW, READ BACK. Both x values are relative to `keyMapBody_` (the strips host is
   // its first child, the preview column its second), so `previewX > stripsX` is the claim "the preview is
   // to the RIGHT of the strips"; `stripHeight` proves the rows are real controls rather than empty rows.
+  //
+  // THE CLAIM ONLY EXISTS WHEN THERE IS A KEY MAP. An FF7 instrument has none - the pane hides `keyMapBody_`
+  // and shows the ADD REGION hint instead (docs/81, `instrument-ff7.png`) - so there are no strips and no
+  // preview to place. The first version of this line compared two hidden widgets' x values and printed
+  // "FAIL: preview not right of strips" for every FF7 song, which made `--selftest-ui` red under
+  // `tools\verify_checks.ps1`'s default FF7 song; the round verified with an FF8 document, where a map
+  // exists, so the default invocation was never looked at. It is asserted whenever a map exists, and
+  // reported as a NOTE (which `--selftest-ui` does not count as a failure) otherwise.
+  const bool hasKeyMap = keyMapBody_ != nullptr && keyMapBody_->isVisibleTo(this);
   const QWidget* stripsHost =
       keyMapBody_ != nullptr && keyMapBody_->layout() != nullptr
           ? keyMapBody_->layout()->itemAt(0)->widget()
           : nullptr;
   const int stripsX = stripsHost != nullptr ? stripsHost->x() : -1;
   const int previewX = previewColumn_ != nullptr ? previewColumn_->x() : -1;
-  const bool previewRightOfStrips = stripsX >= 0 && previewX > stripsX;
+  const bool previewRightOfStrips = hasKeyMap && stripsX >= 0 && previewX > stripsX;
   const int stripRows = static_cast<int>(stripWidgets_.size());
   const int stripHeight = stripRows > 0 ? stripWidgets_.front()->height() : 0;
   const int previewPoints = envelopePreview_ != nullptr ? envelopePreview_->pointCount() : 0;
@@ -2470,8 +2479,10 @@ QString InstrumentPanel::summary() const {
       .arg(detailSections)
       .arg(envelopeSections)
       .arg(destinationSections)
-      .arg(previewRightOfStrips ? QStringLiteral("PASS: strips then preview")
-                                : QStringLiteral("FAIL: preview not right of strips"));
+      .arg(!hasKeyMap ? QStringLiteral("NOTE: no key map, nothing to place")
+                      : (previewRightOfStrips
+                             ? QStringLiteral("PASS: strips then preview")
+                             : QStringLiteral("FAIL: preview not right of strips")));
 }
 
 }  // namespace akseq::ui
