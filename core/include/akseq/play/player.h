@@ -90,6 +90,14 @@ struct PlayerOptions {
   // it just finds the lowest channel priority"), FF7 is `OneToOne`. The default keeps every existing
   // caller byte-identical.
   config::ChannelAllocation allocation = config::ChannelAllocation::OneToOne;
+  // THE FF9 RESERVED-VOICE CURSOR (docs/82 §82.2.8), off by default so no FF7 session can see it. FF9's
+  // allocator scans for a voice from a cursor (`FE 10 N` sets it, `FE 11` clears it) that ordinary tracks
+  // may not scan below; the tracks a sequence marks with `FE 1D` (and un-marks with `FE 1E`) may scan from
+  // voice 0 and use the reserved block. The events are decoded into the Sequence model, but whether they
+  // MEAN this is a property of the OUTPUT driver the user selected - FF8's identically numbered opcodes
+  // have 0 uses in its corpus and FF7's `0xFE` is the measure marker - so the flag is set by the app from
+  // the chosen driver, never inferred from the song.
+  bool reservedVoiceCursor = false;
   // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
   // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
   // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending
@@ -858,7 +866,13 @@ class Player {
     // logs the event without acting on it. They are deliberately not wired rather than guessed at, and
     // no song in the FF7 set uses them (0 events): a guess would put a wrong behaviour behind a name
     // that looks authoritative.
-    NoiseOn, NoiseOff, PitchModOn, PitchModOff, NoiseClock
+    NoiseOn, NoiseOff, PitchModOn, PitchModOff, NoiseClock,
+    // FF9's reserved-voice state: `FE 10 N` / `FE 11` move the scan cursor and `FE 1D` / `FE 1E` set or
+    // clear a track's permission to use the reserved block (docs/82 §82.2.8). APPENDED rather than
+    // inserted where it logically belongs, because `CueRecord::kind` is the numeric CueKind value and the
+    // MCP tool reports it as a stable number — renumbering the kinds after the insertion point would
+    // change what a caller's log says. `a` is the sub-opcode (0x10/0x11/0x1D/0x1E) and `b` its operand.
+    ReservedVoices
   };
 
   struct Cue {
@@ -930,6 +944,37 @@ class Player {
   [[nodiscard]] std::size_t resolveProgram(std::int32_t program) const noexcept;
   // True when no track uses `voice` as its own and no track uses it as an overlay layer.
   [[nodiscard]] bool voiceIsFree(std::size_t voice) const noexcept;
+  // ---- THE DYNAMIC (LOWEST-PRIORITY) ALLOCATOR, docs/83 §3 ----------------------------------------
+  //
+  // The measured rule of docs/78 §78.2.3-78.2.5 and docs/82 §82.2.3-82.2.5, run at every note onset:
+  // flush the track's sounding voice, then the lowest free voice, else steal the strictly smallest live
+  // envelope level < 0x7FFF (lowest index on ties), else drop. It lives in `apply`'s note path and uses
+  // `voiceOfTrack_` as the driver's `track+F4`/`track+0x118`, so every existing cue path that reads the
+  // track's current voice keeps working without a second model.
+  [[nodiscard]] bool dynamicAllocation() const noexcept {
+    return allocationPolicy_ == config::ChannelAllocation::LowestPriority;
+  }
+  // Grant a voice for `track`'s new note. Returns false when nothing was stealable (the drop). It flushes
+  // and detaches the track's previous voice first, publishes the grant in `voiceTrack_`, and counts a
+  // steal / a drop.
+  [[nodiscard]] bool allocateDynamicVoice(std::size_t track) noexcept;
+  // The detach of the measured allocators (`0x80016280` / `0x80058830`): the voice stops being any
+  // track's, WITHOUT a key-off — the victim of a steal is cut, not released.
+  void detachDynamicVoice(std::size_t voice) noexcept;
+  // Drop every grant (a rewind / a seek rebuilds the allocation from the cues), and — on a rewind, which
+  // restarts playback — the cumulative steal and drop counters.
+  void resetDynamicVoiceState(bool resetCounters) noexcept;
+  // A voice the dynamic allocator may never take for a primary: the 0xF4 overlay layer's second voice and
+  // the 0xF8 alternate voice. They are allocated by their own mechanisms, and letting the primary pool
+  // steal them is what "leaking into the primary pool" would mean.
+  [[nodiscard]] bool voiceIsSecondary(std::size_t voice) const noexcept;
+  // Where this track's free/steal scan starts: 0 for a track permitted by `FE 1D`, the `FE 10` cursor
+  // otherwise. Always 0 unless the FF9 reserved-voice option is on.
+  [[nodiscard]] std::size_t dynamicScanStart(std::size_t track) const noexcept;
+  // Put the track's NON/PMON register bits on a voice it has just been granted: the driver keeps those
+  // masks per TRACK and expands them onto whichever voice the track's note lands on, and a stolen voice
+  // must not keep the previous owner's bits.
+  void applyDynamicVoiceMasks(std::size_t track, std::size_t voice) noexcept;
   // THE TWO LAYERS' GAINS, from the track's own volume and the 0xF6 balance. One implementation, called
   // by both the note-on path and the balance path - the Volume cue's comment records what happened the
   // last time this arithmetic existed in two places.
@@ -1214,6 +1259,25 @@ class Player {
   std::array<std::atomic<std::uint8_t>, 24> voiceTrack_{};
   std::array<std::atomic<std::uint32_t>, 24> voiceSteals_{};
   std::atomic<std::uint32_t> dynamicDrops_{0};
+  // THE VOICES GRANTED BY THE ALLOCATOR IN THE CURRENT CUE PASS. The measured allocators stamp a voice
+  // `0x7FFF` when they grant it and the next ageing pass replaces that with its live ENVX; the stamp is
+  // what stops a second note in the same tick from being handed a voice whose envelope is still 0 because
+  // it was keyed on a moment ago. A member bitmask is the same thing at our cue granularity — cleared at
+  // the start of each pass, set on every grant. A held voice is neither free nor stealable.
+  std::uint32_t dynamicHeld_ = 0;
+  // THE FF9 RESERVED-VOICE STATE (docs/82 §82.2.8). The cursor is `player+0x38` (`FE 10`/`FE 11`) and the
+  // permission mask `player+0x08` (`FE 1D`/`FE 1E`), both per player and positional, so both are replayed
+  // by a seek the same way the reverb and the modulation are. Inert unless `PlayerOptions::reservedVoiceCursor`
+  // was set.
+  bool reservedVoiceCursor_ = false;
+  std::uint8_t reservedVoiceStart_ = 0;
+  std::uint32_t reservedVoicePermission_ = 0;
+  // Whether a track's 0xC4/0xC6 (NoiseOn/PitchModOn) is in force. The chip register is one bit per VOICE,
+  // but the driver's command names a TRACK and the mask is rebuilt onto whatever voice the track lands on;
+  // without the per-track record a voice granted after the cue would lose it, and a stolen voice would keep
+  // the previous owner's. Only read/written in dynamic mode.
+  std::vector<bool> noiseOfTrack_;
+  std::vector<bool> pitchModOfTrack_;
   // EACH VOICE'S CURRENT ENVELOPE LEVEL, published with the mask above for the transport's oscillators.
   std::array<std::atomic<std::uint16_t>, 24> voiceLevels_{};
   std::array<std::atomic<std::uint16_t>, 24> voiceVolLevels_{};

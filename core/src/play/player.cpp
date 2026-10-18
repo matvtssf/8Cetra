@@ -222,7 +222,15 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // tracks 5/6 rely on (they open with a 0xC3). Sized here so the cue handler and the getter never have
   // to grow it mid-render.
   reverbOnOfTrack_.assign(trackCount, false);
-  for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = static_cast<std::uint8_t>(i);
+  // IN DYNAMIC MODE A TRACK HAS NO VOICE UNTIL ITS FIRST NOTE IS ALLOCATED ONE, exactly as the measured
+  // drivers keep `track+0xF4` / `track+0x118` at 24 until the allocator grants a voice. Seeding the
+  // identity here would let a Program or Volume cue for a track that has not played yet write into a
+  // voice another track has already been granted, so the identity seed is a OneToOne fact only.
+  if (allocationPolicy_ == config::ChannelAllocation::LowestPriority) {
+    for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = 0xFF;
+  } else {
+    for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = static_cast<std::uint8_t>(i);
+  }
   // THE OVERLAY LAYER STARTS CLOSED ON EVERY TRACK. 0xF4 is the only thing that opens one, so a song
   // without it - which is every song in the collection except 104 Anxious Heart - takes exactly the code
   // path it took before this feature existed.
@@ -247,6 +255,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   }
 
   primaryAssigned_.assign(trackCount, !usesOverlay);
+  // THE ON-DEMAND CLAIM IS A ONETOONE FEATURE. In dynamic mode every note onset allocates its own voice
+  // through the measured rule, so "this track's primary has been taken" is not a separate fact; marking
+  // all true keeps the overlay-layer path (which tests it) working without a second claim mechanism.
+  if (allocationPolicy_ == config::ChannelAllocation::LowestPriority) {
+    primaryAssigned_.assign(trackCount, true);
+  }
+  // The reserved-voice cursor is FF9's mechanism, and it is the OUTPUT driver's choice - see the option.
+  reservedVoiceCursor_ = options.reservedVoiceCursor;
+  noiseOfTrack_.assign(trackCount, false);
+  pitchModOfTrack_.assign(trackCount, false);
   pendingLayerKey_.assign(trackCount, -1);
   pendingLayerVoice_.assign(trackCount, kNoOverlayVoice);
   overlayDisabled_ = options.disableOverlay;
@@ -1004,6 +1022,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
                               static_cast<std::int32_t>(e.raw[0]) |
                                   (static_cast<std::int32_t>(e.raw[1]) << 8)});
           break;
+        // ---- FF9's reserved-voice commands, when the output driver says they mean that -----------------
+        //
+        // `0xFE` is a SUB-OPCODE space, not one command: in FF7's own sequences it is the measure marker
+        // (a u16 measure number), while FF9 gives `10`/`11`/`1D`/`1E` the cursor and permission meanings
+        // docs/82 §82.2.8 decoded. Whether these bytes mean the FF9 thing is a property of the driver the
+        // user chose, never of the song, so the cues are built ONLY for a LowestPriority session that set
+        // PlayerOptions::reservedVoiceCursor. Every FF7 session takes the old path untouched.
+        case 0xFE: {
+          if (allocationPolicy_ != config::ChannelAllocation::LowestPriority ||
+              !options.reservedVoiceCursor) {
+            break;
+          }
+          const std::uint8_t sub = e.raw[0];
+          if (sub == 0x10 || sub == 0x11) {  // FE 10 N sets the cursor, FE 11 clears it
+            cues_.push_back(Cue{frameOf(e.tick), CueKind::ReservedVoices, track, sub, e.raw[1]});
+          } else if (sub == 0x1D || sub == 0x1E) {  // per-track permission to use the reserved block
+            cues_.push_back(Cue{frameOf(e.tick), CueKind::ReservedVoices, track, sub, 0});
+          }
+          break;
+        }
         default:
           break;
       }
@@ -1224,11 +1262,18 @@ Player::VoiceStatus Player::voiceStatus(std::size_t voice) const noexcept {
   VoiceStatus status;
   if (voice >= chip::spu::kVoiceCount) return status;
   const std::uint32_t mask = soundingVoices_.load(std::memory_order_relaxed);
-  status.engaged = ((mask >> voice) & 1u) != 0u;
   status.level = voiceLevels_[voice].load(std::memory_order_relaxed);
   status.track = voiceTrack_[voice].load(std::memory_order_relaxed);
   status.steals = voiceSteals_[voice].load(std::memory_order_relaxed);
-  if (status.track == 0xFF && allocationPolicy_ != config::ChannelAllocation::LowestPriority) {
+  if (allocationPolicy_ == config::ChannelAllocation::LowestPriority) {
+    // ENGAGED MEANS THE ALLOCATOR HOLDS THE VOICE, which is what the dynamic strip's labels describe:
+    // published at the grant and cleared by the detach, so a voice newly granted (envelope still 0) is
+    // already engaged and a released one stays engaged while its tail rings.
+    status.engaged = status.track != 0xFF;
+    return status;
+  }
+  status.engaged = ((mask >> voice) & 1u) != 0u;
+  if (status.track == 0xFF) {
     // OneToOne: the fixed primary mapping. Overlay (0xF4) and alternate (0xF8) layers are reported by
     // their own getters, so a strip can show them without this one claiming the track's number.
     for (std::size_t track = 0; track < voiceOfTrack_.size(); ++track) {
@@ -1380,6 +1425,13 @@ void Player::applyRewind() noexcept {
   pitchModMask_ = 0;
   chip_.setNoiseMask(0);
   chip_.setPitchModulationMask(0);
+  // AND THE DYNAMIC ALLOCATOR IS PART OF "THE SONG FROM THE START". A rewind restarts playback, so the
+  // grants, the FF9 cursor/permission and the two cumulative counters (steals and drops, documented as
+  // "since playback started") all go back to their initial state, exactly like notesTriggered_. The cue
+  // stream then re-allocates every note from the beginning.
+  if (dynamicAllocation()) resetDynamicVoiceState(true);
+  std::fill(noiseOfTrack_.begin(), noiseOfTrack_.end(), false);
+  std::fill(pitchModOfTrack_.begin(), pitchModOfTrack_.end(), false);
   // THE ECHO SEND IS A REGISTER TOO. A rewind restarts the song, and a track that had turned its echo
   // off by the end would otherwise still be dry at the start (or wet, in the other direction). Cleared
   // here; the cues replayed from tick 0 are what set it back.
@@ -1763,7 +1815,166 @@ bool Player::voiceIsFree(std::size_t voice) const noexcept {
   for (const std::uint8_t v : alternateVoiceOfTrack_) {
     if (v != kNoAlternateVoice && static_cast<std::size_t>(v) == voice) return false;
   }
+  // IN DYNAMIC MODE a voice is free exactly when the allocator holds nothing on it AND its live envelope
+  // is 0 - the same rule the allocator itself uses. The layer is a second voice on the SAME 24, so it must
+  // not take a granted voice, nor a release tail that has been detached from its track but is still
+  // sounding: that tail is the one the stagger exists to let ring.
+  if (dynamicAllocation()) {
+    if (voice >= chip::spu::kVoiceCount) return false;
+    if (voiceTrack_[voice].load(std::memory_order_relaxed) != 0xFF) return false;
+    if (((dynamicHeld_ >> voice) & 1u) != 0u) return false;
+    if (chip_.voices[voice].envelope.level != 0) return false;
+  }
   return true;
+}
+
+// ---- THE DYNAMIC (LOWEST-PRIORITY) ALLOCATOR (docs/83 §3) -------------------------------------------
+//
+// The rule is docs/78 §78.2.3-78.2.5 and docs/82 §82.2.3-82.2.5, measured instruction by instruction:
+//
+//   1. a note that starts while its track still holds a sounding voice keys that voice off first, and is
+//      given a DIFFERENT voice; the released voice stays occupied until its live envelope reaches 0;
+//   2. else the lowest-numbered free voice in the scan range (free == live envelope level 0);
+//   3. else steal the voice with the strictly smallest signed priority < 0x7FFF, lowest index on ties --
+//      the priority IS the live envelope level, read here at the instant of the decision;
+//   4. else drop the note, count it, and key nothing.
+//
+// A stolen voice is detached from its track and hard-cut (no KOFF): the note-on path reprograms every
+// register from the new track's cached state and keys it on, so the victim's sample position and envelope
+// are replaced rather than released -- which is the measured "hard cut/inherit, not a release".
+bool Player::allocateDynamicVoice(std::size_t track) noexcept {
+  // 1. THE FLUSH. The previous voice is released, NOT reused, and NOT detached from the hardware: it
+  //    keeps its registers and runs its own ADSR release while no track points at it. Only the
+  //    ownership is cleared, so the voice is a tail the allocator may later find free (level 0) or steal
+  //    (quietest level). This is what staggers the channel assignment across notes.
+  const std::size_t previous = voiceOfTrack_[track];
+  if (previous < chip::spu::kVoiceCount) {
+    auto& tail = chip_.voices[previous];
+    if (tail.envelope.phase != chip::spu::Phase::Off &&
+        tail.envelope.phase != chip::spu::Phase::Release) {
+      tail.keyOff();
+    }
+    if (voiceTrack_[previous].load(std::memory_order_relaxed) == track) {
+      voiceTrack_[previous].store(0xFF, std::memory_order_relaxed);
+    }
+    voiceOfTrack_[track] = 0xFF;
+  }
+  // THE SCAN RANGE. FF9's cursor is the only thing that makes this start anywhere but 0: a track the
+  // sequence marked with FE 1D may use the reserved block (scan from 0), every other track starts at the
+  // FE 10 cursor and can neither allocate from nor steal the reserved block below it (docs/82 §82.2.8).
+  const std::size_t start = dynamicScanStart(track);
+  std::size_t chosen = chip::spu::kVoiceCount;
+  for (std::size_t v = start; v < chip::spu::kVoiceCount; ++v) {
+    if (voiceIsSecondary(v)) continue;
+    if (((dynamicHeld_ >> v) & 1u) != 0u) continue;  // the driver's 0x7FFF stamp for this pass
+    if (chip_.voices[v].envelope.level == 0) {
+      chosen = v;
+      break;
+    }
+  }
+  // 2. THE STEAL. `best` starts at 0x7FFF and only a STRICTLY smaller value replaces it, so a voice whose
+  //    envelope is at full scale is unstealable -- exactly the measured `slt` comparison -- and an exact
+  //    tie keeps the first (lowest-index) voice found. The priority is the live envelope level read here,
+  //    not a copy: the audio path has just advanced it.
+  bool stolen = false;
+  if (chosen >= chip::spu::kVoiceCount) {
+    std::int32_t best = 0x7FFF;
+    for (std::size_t v = start; v < chip::spu::kVoiceCount; ++v) {
+      if (voiceIsSecondary(v)) continue;
+      if (((dynamicHeld_ >> v) & 1u) != 0u) continue;
+      const std::int32_t priority = chip_.voices[v].envelope.level;
+      if (priority < best) {
+        best = priority;
+        chosen = v;
+      }
+    }
+    stolen = chosen < chip::spu::kVoiceCount;
+  }
+  // 3. THE DROP. Every voice in the scan range is at full scale or was granted this pass: the measured
+  //    drivers set the "no voice" player flag and keep the track sounding nothing new. Counted, because
+  //    this is audible loss and the VU strip shows the number (docs/83 §4).
+  if (chosen >= chip::spu::kVoiceCount) {
+    ++dynamicDrops_;
+    return false;
+  }
+  // THE VICTIM'S DETACH, BEFORE THE GRANT: it stops being any track's voice, and the registers a track
+  // mask had put on it (NON/PMON) go with it -- the hard cut. No key-off here, deliberately. The detach
+  // runs for a FREE voice too: the only way a "free" voice (ENVX 0) can still have an owner is the
+  // slow-attack case, where the ageing pass would have detached it as well.
+  detachDynamicVoice(chosen);
+  // A steal is counted when the voice was taken from the STOLEN path, whether or not it still had an owner
+  // at that instant: most measured victims are ownerless release tails (docs/78 §78.3.3, docs/82 §82.3.3),
+  // and a counter that only saw detached-note victims would miss them.
+  if (stolen) ++voiceSteals_[chosen];
+  voiceOfTrack_[track] = static_cast<std::uint8_t>(chosen);
+  voiceTrack_[chosen].store(static_cast<std::uint8_t>(track), std::memory_order_relaxed);
+  dynamicHeld_ |= std::uint32_t{1} << chosen;
+  return true;
+}
+
+void Player::detachDynamicVoice(std::size_t voice) noexcept {
+  if (voice >= chip::spu::kVoiceCount) return;
+  const std::uint8_t owner = voiceTrack_[voice].load(std::memory_order_relaxed);
+  if (owner != 0xFF && owner < voiceOfTrack_.size() && voiceOfTrack_[owner] == voice) {
+    voiceOfTrack_[owner] = 0xFF;
+  }
+  voiceTrack_[voice].store(0xFF, std::memory_order_relaxed);
+  // The register masks are per TRACK and are expanded onto whichever voice the track holds, so a voice
+  // that stops serving a track loses the previous owner's bits. Without this a stolen voice would keep
+  // playing noise (0xC4 NON) for the thief.
+  const std::uint32_t bit = std::uint32_t{1} << voice;
+  if ((noiseMask_ & bit) != 0) {
+    noiseMask_ &= ~bit;
+    chip_.setNoiseMask(noiseMask_);
+  }
+  if ((pitchModMask_ & bit) != 0) {
+    pitchModMask_ &= ~bit;
+    chip_.setPitchModulationMask(pitchModMask_);
+  }
+}
+
+void Player::resetDynamicVoiceState(bool resetCounters) noexcept {
+  for (std::size_t t = 0; t < voiceOfTrack_.size(); ++t) voiceOfTrack_[t] = 0xFF;
+  for (auto& published : voiceTrack_) published.store(0xFF, std::memory_order_relaxed);
+  dynamicHeld_ = 0;
+  reservedVoiceStart_ = 0;
+  reservedVoicePermission_ = 0;
+  if (resetCounters) {
+    for (auto& steals : voiceSteals_) steals.store(0, std::memory_order_relaxed);
+    dynamicDrops_.store(0, std::memory_order_relaxed);
+  }
+}
+
+bool Player::voiceIsSecondary(std::size_t voice) const noexcept {
+  for (const std::uint8_t layer : overlayVoiceOfTrack_) {
+    if (layer != kNoOverlayVoice && static_cast<std::size_t>(layer) == voice) return true;
+  }
+  for (const std::uint8_t alt : alternateVoiceOfTrack_) {
+    if (alt != kNoAlternateVoice && static_cast<std::size_t>(alt) == voice) return true;
+  }
+  return false;
+}
+
+std::size_t Player::dynamicScanStart(std::size_t track) const noexcept {
+  if (!reservedVoiceCursor_) return 0;
+  if (track < 32 && ((reservedVoicePermission_ >> track) & 1u) != 0u) return 0;
+  return std::min<std::size_t>(reservedVoiceStart_, chip::spu::kVoiceCount);
+}
+
+void Player::applyDynamicVoiceMasks(std::size_t track, std::size_t voice) noexcept {
+  if (track >= noiseOfTrack_.size() || voice >= chip::spu::kVoiceCount) return;
+  const std::uint32_t bit = std::uint32_t{1} << voice;
+  const std::uint32_t wantedNoise = noiseOfTrack_[track] ? (noiseMask_ | bit) : (noiseMask_ & ~bit);
+  if (wantedNoise != noiseMask_) {
+    noiseMask_ = wantedNoise;
+    chip_.setNoiseMask(noiseMask_);
+  }
+  const std::uint32_t wantedPitchMod =
+      pitchModOfTrack_[track] ? (pitchModMask_ | bit) : (pitchModMask_ & ~bit);
+  if (wantedPitchMod != pitchModMask_) {
+    pitchModMask_ = wantedPitchMod;
+    chip_.setPitchModulationMask(pitchModMask_);
+  }
 }
 
 void Player::overlayGains(std::size_t track, std::int32_t* primary, std::int32_t* secondary) const noexcept {
@@ -1873,8 +2084,9 @@ constexpr const char* kCueKindNames[] = {
     "Tremolo",        "TremoloOff",     "VibratoDepth",  "TremoloDepth",  "Reverb",
     "PitchSlide",     "PanLfo",         "PanLfoOff",     "PanLfoDepth",   "Tuning",
     "NoiseOn",        "NoiseOff",       "PitchModOn",    "PitchModOff",   "NoiseClock",
+    "ReservedVoices",
 };
-static_assert(std::size(kCueKindNames) == 30,
+static_assert(std::size(kCueKindNames) == 31,
               "the CueKind enum grew or shrank: add the name here in enum order");
 }  // namespace
 
@@ -2048,13 +2260,15 @@ std::size_t Player::peekModulation(std::uint64_t cursor, ModRecord* out, std::si
 
 void Player::apply(const Cue& cue) noexcept {
   if (cue.track >= tracks_) return;
+  const bool dynamic = dynamicAllocation();
   // CLAIM THE PRIMARY BEFORE THE REFERENCE BELOW IS TAKEN. Doing it here rather than inside the NoteOn
   // case is what keeps this change small: `voice` is a reference and cannot be re-seated, so a claim
   // made after the binding would leave every write in the note-on path aimed at the previous voice. The
   // kind is already known, so the claim happens exactly when a note needs it and never earlier - which
   // is the whole point, because a Program cue must NOT claim: all fifteen tracks carry a tick-0 program,
   // so claiming there would reserve 0..14 and reproduce the very arrangement that was measured wrong.
-  if (cue.kind == CueKind::NoteOn && !primaryAssigned_[cue.track]) {
+  // IN ONETOONE MODE ONLY: a LowestPriority session allocates every onset through the measured rule below.
+  if (!dynamic && cue.kind == CueKind::NoteOn && !primaryAssigned_[cue.track]) {
     for (std::size_t v = 0; v < chip::spu::kVoiceCount; ++v) {
       if (voiceIsFree(v)) {
         voiceOfTrack_[cue.track] = static_cast<std::uint8_t>(v);
@@ -2062,6 +2276,16 @@ void Player::apply(const Cue& cue) noexcept {
       }
     }
     primaryAssigned_[cue.track] = true;
+  }
+  // ---- THE DYNAMIC ALLOCATOR, AT THE NOTE ONSET (docs/83 §3) -------------------------------------
+  //
+  // The measured drivers run this in their 240 Hz voice-sync pass; here every onset asks, which is the
+  // same ordering because a cue IS the onset. A SLUR is a retune of the sounding voice, not a new note,
+  // so it must not allocate (the same reason its branch below never reaches `keyOn`); a MUTED note is not
+  // going to be keyed either, so it must not spend a voice. A DROP returns with nothing keyed at all —
+  // not even the overlay layer, whose key state is recorded below.
+  if (dynamic && cue.kind == CueKind::NoteOn && !cue.slur && !isTrackMuted(cue.track)) {
+    if (!allocateDynamicVoice(cue.track)) return;
   }
   // A NOTE ON A TRACK WITH THE OVERLAY ARMED REMEMBERS ITS KEY, and the layer is keyed at the end of the
   // frame - see `flushPendingLayers` and the header. The layer voice is deliberately NOT allocated yet:
@@ -2071,7 +2295,11 @@ void Player::apply(const Cue& cue) noexcept {
     pendingLayerKey_[cue.track] = cue.a;
   }
   std::size_t voiceIndex = voiceOfTrack_[cue.track];
-  if (cue.kind == CueKind::NoteOn && alternateOnOfTrack_[cue.track]) {
+  // THE 0xF8 ALTERNATE VOICE IS A ONETOONE MECHANISM. It exists so a track's successive notes can use two
+  // voices and let the previous release ring, which is exactly what the dynamic allocator now does for
+  // every note of every track; running both would let one allocator hand out the other's voice. The
+  // alternate voice stays RESERVED out of the primary pool (voiceIsSecondary), so nothing leaks.
+  if (!dynamic && cue.kind == CueKind::NoteOn && alternateOnOfTrack_[cue.track]) {
     const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
     if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
       if (!cue.slur) {
@@ -2090,8 +2318,15 @@ void Player::apply(const Cue& cue) noexcept {
   if (cue.kind == CueKind::NoteOn) {
     lastNoteVoiceOfTrack_[cue.track] = static_cast<std::uint8_t>(voiceIndex);
   }
-  if (voiceIndex >= chip::spu::kVoiceCount) return;
-  auto& voice = chip_.voices[voiceIndex];
+  // A TRACK MAY HAVE NO VOICE IN DYNAMIC MODE — before its first note, after a steal, or after a drop.
+  // The cues that only change TRACK state (program, volume, pan, reverb, ADSR, overlay) still have to run,
+  // or a program or a fade written in such a gap is lost; they write no voice register, and the ones that
+  // would are guarded by `hasVoice` below. In OneToOne a track always has one, so this is the old path.
+  const bool hasVoice = voiceIndex < chip::spu::kVoiceCount;
+  if (!hasVoice && !dynamic) return;
+  // `voice` is a reference and cannot be re-seated, so it is bound to the granted voice when there is one
+  // and to a harmless placeholder when there is not: every write to it below is behind `hasVoice`.
+  auto& voice = chip_.voices[hasVoice ? voiceIndex : 0];
   const auto& instruments = previewInstruments();
 
   switch (cue.kind) {
@@ -2101,12 +2336,14 @@ void Player::apply(const Cue& cue) noexcept {
       if (bank_ && !bank_->empty()) {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
         const AkaoArticulation& art = bank_->articulations[programOfTrack_[cue.track]];
-        const std::uint32_t startAddr = (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart)
-                                            ? art.spuLoop
-                                            : art.spuStart;
-        voice.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
-        voice.configure(art.adsr);
-        voice.loop.repeatAddress = art.spuLoop / 16u;
+        if (hasVoice) {
+          const std::uint32_t startAddr = (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart)
+                                              ? art.spuLoop
+                                              : art.spuStart;
+          voice.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
+          voice.configure(art.adsr);
+          voice.loop.repeatAddress = art.spuLoop / 16u;
+        }
         // A program change resets the track's envelope to the new articulation's own fields.
         adsrOfTrack_[cue.track] = art.adsrFields;
         adsrOverrideOfTrack_[cue.track] = false;
@@ -2114,15 +2351,17 @@ void Player::apply(const Cue& cue) noexcept {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
         const PreviewInstrument& inst =
             instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
-        voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
-        voice.configure(inst.adsr);
+        if (hasVoice) {
+          voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+          voice.configure(inst.adsr);
+        }
         // AND THE SAME RESET ON THE PREVIEW PATH, which has no articulation to copy fields from: clearing the
         // override means the synthetic instrument's own register is the default again until the sequence's
         // next ADSR event edits it. Without this a `$DC` would keep the previous program's shaped envelope.
         adsrOverrideOfTrack_[cue.track] = false;
       }
       const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
-      if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+      if (hasVoice && alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
         chip_.voices[alt].startBlock = voice.startBlock;
         chip_.voices[alt].configure(voice.envelope.reg);
         chip_.voices[alt].loop.repeatAddress = voice.loop.repeatAddress;
@@ -2239,6 +2478,10 @@ void Player::apply(const Cue& cue) noexcept {
       // the pitch the note would have had, or the bend arrives somewhere the player would not have
       // played.
       if (cue.slur) {
+        // A SLUR WITH NO VOICE IS SILENCE. It is a retune of whatever the track is sounding, so when the
+        // dynamic allocator has taken that voice away (or the track has not keyed yet) there is nothing to
+        // bend; writing the placeholder voice here would retune another track's note.
+        if (!hasVoice) break;
         // THE PITCH MUST BE COMPUTED EXACTLY AS THE NORMAL NOTE-ON WOULD, ON WHICHEVER PATH APPLIES.
         //
         // The first version of this used the PREVIEW formula unconditionally and behind a `bank_` guard,
@@ -2402,6 +2645,10 @@ void Player::apply(const Cue& cue) noexcept {
       // allocation, the 0xF8 alternate, and a layer keyed at the end of the frame.)
       voice.reverbSend = cue.track < reverbOnOfTrack_.size() && reverbOnOfTrack_[cue.track];
       voice.keyOn(chip_.ram);
+      // A voice the dynamic allocator has just granted carries the TRACK's NON/PMON bits, not whatever the
+      // previous owner left there (see applyDynamicVoiceMasks). OneToOne never needs this: its voice is
+      // the track's own and the register bits were written by the track's own cues.
+      if (dynamic) applyDynamicVoiceMasks(cue.track, voiceIndex);
       // ---- THE SECOND LAYER: its own chip voice, its own articulation -----------------------------
       //
       // THE SAME NOTE, THE SAME PITCH, A DIFFERENT ARTICULATION. docs/21 measured the pair as the same
@@ -2501,7 +2748,10 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     }
     case CueKind::NoteOff:
-      voice.keyOff();
+      // WITH NO VOICE THERE IS NOTHING TO KEY OFF. Dynamic mode detaches a track whose voice was stolen,
+      // and the measured driver's release pass then has no mapping for it - the victim is silently cut and
+      // its old owner cannot KOFF the voice the thief is now using. This guard is that rule.
+      if (hasVoice) voice.keyOff();
       {
         const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
         if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
@@ -2629,25 +2879,58 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     case CueKind::Tempo:
       break;
+    // FF9's reserved-voice state (docs/82 §82.2.8). It is positional state, like the reverb and the
+    // modulation, so a seek restores it by replaying these cues — see resetToFrame.
+    case CueKind::ReservedVoices: {
+      if (cue.a == 0x10) {
+        reservedVoiceStart_ =
+            static_cast<std::uint8_t>(std::clamp<std::int32_t>(cue.b, 0, chip::spu::kVoiceCount));
+      } else if (cue.a == 0x11) {
+        reservedVoiceStart_ = 0;
+      } else if (cue.track < 32) {
+        const std::uint32_t bit = std::uint32_t{1} << cue.track;
+        if (cue.a == 0x1D) {
+          reservedVoicePermission_ |= bit;
+        } else if (cue.a == 0x1E) {
+          reservedVoicePermission_ &= ~bit;
+        }
+      }
+      break;
+    }
     // THE HARDWARE REGISTERS. NON and PMON are one bit per VOICE, and the driver's command names a
     // TRACK, so the bit is the track's voice. Bit 0 of PMON is ignored on hardware - voice 0 has no
     // predecessor to be modulated by - and the chip drops it too, so a 0xC6 on track 1 is a no-op
     // rather than a wrong bit.
     case CueKind::NoiseOn:
-      noiseMask_ |= 1u << voiceOfTrack_[cue.track];
-      chip_.setNoiseMask(noiseMask_);
+      // THE TRACK'S MASK IS RECORDED EVEN WITH NO VOICE. The driver's command names a TRACK and the chip
+      // register is one bit per VOICE; the bit is written here when the track has a voice and re-applied
+      // by applyDynamicVoiceMasks when the next note is granted one, so a 0xC4 in a gap is not lost.
+      if (cue.track < noiseOfTrack_.size()) noiseOfTrack_[cue.track] = true;
+      if (hasVoice) {
+        noiseMask_ |= 1u << voiceIndex;
+        chip_.setNoiseMask(noiseMask_);
+      }
       break;
     case CueKind::NoiseOff:
-      noiseMask_ &= ~(1u << voiceOfTrack_[cue.track]);
-      chip_.setNoiseMask(noiseMask_);
+      if (cue.track < noiseOfTrack_.size()) noiseOfTrack_[cue.track] = false;
+      if (hasVoice) {
+        noiseMask_ &= ~(1u << voiceIndex);
+        chip_.setNoiseMask(noiseMask_);
+      }
       break;
     case CueKind::PitchModOn:
-      pitchModMask_ |= 1u << voiceOfTrack_[cue.track];
-      chip_.setPitchModulationMask(pitchModMask_);
+      if (cue.track < pitchModOfTrack_.size()) pitchModOfTrack_[cue.track] = true;
+      if (hasVoice) {
+        pitchModMask_ |= 1u << voiceIndex;
+        chip_.setPitchModulationMask(pitchModMask_);
+      }
       break;
     case CueKind::PitchModOff:
-      pitchModMask_ &= ~(1u << voiceOfTrack_[cue.track]);
-      chip_.setPitchModulationMask(pitchModMask_);
+      if (cue.track < pitchModOfTrack_.size()) pitchModOfTrack_[cue.track] = false;
+      if (hasVoice) {
+        pitchModMask_ &= ~(1u << voiceIndex);
+        chip_.setPitchModulationMask(pitchModMask_);
+      }
       break;
     case CueKind::NoiseClock:
       // CHIP-WIDE, not per-voice: SPUCNT bits 8..13. One track setting it changes the generator for
@@ -2751,6 +3034,12 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   // between a first play and a replay of the same pass, and 0 with it. As in applyRewind it resets the
   // output stage only; resetting the voices too made the replay worse, 232 samples instead of 58.
   chip_.resetRenderState();
+  // THE DYNAMIC ALLOCATOR'S STATE IS POSITIONAL TOO. The grants and the per-pass held mask describe the
+  // instant the playhead was at, and the FF9 cursor/permission are driver registers set by events before
+  // it; both are rebuilt by the state cues replayed below and by the notes the cursor will trigger. A
+  // OneToOne session leaves them alone: its fixed mapping is not positional, and re-running the on-demand
+  // overlay claim would move voices under a seek.
+  if (dynamicAllocation()) resetDynamicVoiceState(false);
 
   // Restore the per-track state that was in force AT THE LOOP POINT, not the song's initial state.
   // Half the songs loop from a point that is not tick 0, so replaying the state-setting cues up to
@@ -2820,6 +3109,10 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::PitchModOn:
       case CueKind::PitchModOff:
       case CueKind::NoiseClock:
+      // The FF9 reserved-voice cursor and permission are driver registers in exactly the same sense: a
+      // seek past an `FE 10` has to restore the cursor that was in force where it landed, or the notes
+      // after the seek allocate against the song's opening state.
+      case CueKind::ReservedVoices:
         apply(cue);
         break;
       case CueKind::Vibrato:
@@ -3013,6 +3306,11 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       continue;
     }
     const std::uint64_t current = cueCursor;
+    // THE DRIVER'S 0x7FFF STAMP IS PER PASS. docs/78 §78.2.7 / docs/82 §82.2.6: an allocation stamps
+    // 0x7FFF and the next ageing pass replaces it with the live ENVX. Our cue batch IS the pass, so the
+    // held mask is cleared here, before this batch's onsets: a voice granted earlier in the SAME batch is
+    // neither free nor stealable even though its envelope is still 0 because it was keyed on a moment ago.
+    if (dynamicAllocation()) dynamicHeld_ = 0;
     while (nextCue_ < cues_.size() && cues_[nextCue_].frame <= current) {
       apply(cues_[nextCue_]);
       // RECORD AFTER APPLYING, and with `current` rather than the cue's own frame: `apply` has just written
@@ -3227,6 +3525,20 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   // be silent while its voice still rings out its release, and a track can be playing while its voice has
   // already been stolen.
   {
+    // THE AGEING PASS'S RECLAIM HALF (docs/78 §78.2.7 / docs/82 §82.2.6). A voice whose envelope has
+    // returned to Off is finished: the measured drivers detach it from every track once its live level
+    // reads 0, and that detach is what makes its track's next note allocate a fresh voice. Doing it here
+    // — after the chunk has been rendered, before anything is published — keeps the ownership map and the
+    // levels describing the same instant. Only a voice that has genuinely FINISHED is detached: a voice
+    // whose attack has not left level 0 yet is still its track's note.
+    if (dynamicAllocation()) {
+      for (std::size_t v = 0; v < chip_.voices.size(); ++v) {
+        if (chip_.voices[v].envelope.phase == chip::spu::Phase::Off &&
+            voiceTrack_[v].load(std::memory_order_relaxed) != 0xFF) {
+          detachDynamicVoice(v);
+        }
+      }
+    }
     std::uint32_t mask = 0;
     for (std::size_t v = 0; v < chip_.voices.size() && v < 32; ++v) {
       if (chip_.voices[v].audible()) mask |= (std::uint32_t{1} << v);
