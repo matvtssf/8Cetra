@@ -55,6 +55,17 @@ DrumKit           a Special case of Instrument with kind == drum
 today a name is a string in a side file keyed by an index, so it cannot follow a sample if the bank is
 re-ordered, and it cannot exist for an instrument at all.
 
+**WHERE PER-INSTRUMENT DEFAULTS BELONG (measured after this document was written; the cross-driver table
+is docs/79 §79.12).** Do not put volume/pan/reverb on `Sample`/articulation identity: one articulation is
+named by several records with different defaults (15 FF8 corpus cases; FF7 drum kits do the same). The
+measured placement is two levels: (a) a **default volume** on the region/program (FF8's melodic region
+volume and its drum attenuation share one driver sink, `track+0x10A`), and (b) a **drum-record layer**
+(key -> articulation, relative unity key, volume/attenuation, pan, reverb-on) for drum-instrument records,
+which is almost exactly the `Player::DrumRecord` shape the FF7 `0xEC` kits already use (FF8 adds the reverb
+bit). FF4/FF5/FF6 have **no** instrument-level defaults - their pan and echo are per-track sequence state -
+so this layer exists for FF8 (and FF9, unmeasured) rather than for the whole series. FF7 needs nothing
+imported: its kit defaults already apply at playback from the sequence.
+
 ## 3. Why the kind matters, and what the sequence data says
 
 **The user asked whether FF7 handles drums as melodic or drum instruments. It uses DRUM INSTRUMENTS,
