@@ -5020,12 +5020,12 @@ QString MainWindow::psfExportHost() const {
 }
 
 akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
-  // ARRANGED MODE CARRIES NO BANK. An FF8->FF7 arrangement is the host FF7 bank with the converted
+  // ARRANGED MODE CARRIES NO BANK. An FF8/FF9 -> FF7 arrangement is the host FF7 bank with the converted
   // sequence's program numbers rewritten; the image already carries that bank, so writing records or
   // samples over it would be at best a no-op and at worst a different bank than the one arranged. The flag
   // is set by the arrange branch of `applyMappingAnswer` together with the sequence rewrite, and it is the
   // one fact that distinguishes "the bank in use is the host's own" from "the bank in use was imported".
-  if (arrangedOnHostBank_ && driverId_ == "ff8") return {};
+  if (arrangedOnHostBank_ && (driverId_ == "ff8" || driverId_ == "ff9")) return {};
   // A REPLACED BANK HAS TO TRAVEL IN THE FILE. `bankWasOverridden` is the load path's own answer to
   // "did this song play through a bank the image does not hold" - the FF4 import's Replace Soundbank.
   if (playback_.bankWasOverridden()) {
@@ -11105,6 +11105,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     }
     // ONE PLACE THAT APPLIES A MAPPING ANSWER (the FF8 lambda's twin). The merge checkbox is an IMPORT
     // decision: turning it off re-converts before the arrange step, so the bank/program table match.
+    arrangedOnHostBank_ = false;
     const auto applyMappingAnswer = [&](const akseq::ui::InstrumentMappingResult& answer) {
       if (!answer.mergeEmptyParts) {
         akseq::codec::akao::Ff9ImportOptions mergeOff = ff9Options;
@@ -11125,15 +11126,25 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         }
       }
       if (!answer.replaceSoundbank) {
-        const auto hostBank = lockedFf7ProjectBank(flattened_, playback_, "FF9 arrange");
-        if (hostBank && hostBank->articulationCount() > 0) {
-          importedBank =
-              akseq::codec::akao::arrangeFf9BankOnFf7(*hostBank, imported.value.programRow, answer.mapping);
-          importedBankLabel = "FF7 sample bank (arranged from FF9: " +
-                              std::to_string(imported.value.instrumentRows.size()) + " instruments)";
-        } else {
-          statusBar()->showMessage(uiText("status.ff9.noHostBank"));
-        }
+        // ARRANGED MODE USES FF7'S OWN SAMPLES, SO IT DOES NOT IMPORT, REDIRECT OR SPLICE A BANK (the
+        // FF8 round's rule, docs/68 §68.5/§68.9). The row mapping is applied to the converted sequence's
+        // baked `0xA1` program numbers: each is rewritten to the FF7 program the user chose for that
+        // instrument row (`programRow` says which row a bank program belongs to; a row left unmapped
+        // keeps the host bank's own program of the same number, masked to the FF7 driver's
+        // one-byte/128-record space). The host FF7 bank that `flattened_` already carries is then the
+        // bank in use - no per-sample change, no programMap overlay, and the export carries no bank
+        // rewrite at all. The previous arrangement redirected a COPY of the FF7 bank's program map while
+        // leaving FF9 program numbers in the sequence, which could not be exported as an FF7 sequence
+        // because its programs were not the host's - the export then tried to splice an FF9-sized bank
+        // into the FF7 host ("the replacement bank needs 483232 byte(s) of the host's sample section,
+        // which holds 483216").
+        const std::size_t rewritten = akseq::codec::akao::arrangeFf9SequenceOnFf7(
+            seq_, imported.value.programRow, answer.mapping);
+        importedBank.reset();
+        arrangedOnHostBank_ = true;
+        importedBankLabel = "FF7 sample bank (arranged from FF9: " +
+                            std::to_string(imported.value.instrumentRows.size()) + " instruments, " +
+                            std::to_string(rewritten) + " program change(s) remapped)";
       }
       if (imported.value.stats.mergedTracks > 0) {
         statusBar()->showMessage(
@@ -11151,10 +11162,6 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       demo.accepted = true;
       demo.replaceSoundbank = false;
       applyMappingAnswer(demo);
-      importedBank = akseq::codec::akao::arrangeFf9BankOnFf7(
-          *lockedFf7ProjectBank(flattened_, playback_, "FF9 arrange demo"), imported.value.programRow, {});
-      importedBankLabel = "FF7 sample bank (arranged from FF9: " +
-                          std::to_string(imported.value.instrumentRows.size()) + " instruments)";
     } else if (qEnvironmentVariableIsSet("AKSEQ_FF9_NO_MERGE_DEMO")) {
       akseq::ui::InstrumentMappingResult demo;
       demo.accepted = true;
