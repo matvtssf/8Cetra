@@ -672,19 +672,24 @@ std::uint16_t sustainModeBits(std::uint8_t mode) {
 // §9.3). `attackFromArt` is true for the direct-articulation path, where no region exists at all.
 std::pair<std::uint16_t, std::uint16_t> composeMelodicAdsr(const ArtInfo& art, const Region* region,
                                                           bool attackFromArt) {
+  // DIRECT ARTICULATION: THE ENVELOPE IS THE ART RECORD, BOTH WORDS (the FF8 round's §68.10 defect 4).
+  // There is no region to compose, so the driver plays the art's own ADSR1/ADSR2 unchanged. The first
+  // version returned `(art.adsr2 & 0x2000) | (art.adsr2 & 0x20)` here - only the two bits the region path
+  // re-applies - so every direct-art program got sustainRate 0 / sustainMode 0 / releaseRate 0: a note
+  // that never decays or releases. FF9's direct-art notes (Mode::Direct) are exactly this path, and the
+  // oracle audit's ADSR comparison is what caught it (docs/76 §11).
+  if (region == nullptr) return {art.adsr1, art.adsr2};
   std::uint16_t a1 = 0;
-  if (attackFromArt || region == nullptr) {
+  if (attackFromArt) {
     a1 = art.adsr1;
   } else {
     a1 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(region->attack) << 8) |
                                    (art.adsr1 & 0x80FF));
   }
   std::uint16_t a2 = static_cast<std::uint16_t>(art.adsr2 & 0x2000);
-  if (region != nullptr) {
-    a2 = static_cast<std::uint16_t>(a2 | ((static_cast<std::uint16_t>(region->sustainRate) & 0x7F) << 6) |
-                                    sustainModeBits(region->sustainMode) |
-                                    (static_cast<std::uint16_t>(region->releaseRate) & 0x1F));
-  }
+  a2 = static_cast<std::uint16_t>(a2 | ((static_cast<std::uint16_t>(region->sustainRate) & 0x7F) << 6) |
+                                  sustainModeBits(region->sustainMode) |
+                                  (static_cast<std::uint16_t>(region->releaseRate) & 0x1F));
   a2 = static_cast<std::uint16_t>(a2 | (art.adsr2 & 0x20));
   return {a1, a2};
 }
@@ -804,6 +809,17 @@ Event& pushEvent(WalkResult& out, Event e) {
   return out.events.back();
 }
 
+// The FF7 driver's tempo period for an FF9 `FE 00` word. The two AKAO generations use different BPM
+// divisors (FF9/FF8 218.453333, FF7 214.998204 - docs/70 §4), so the word is rescaled by their ratio.
+// Shared by the stream mapping and the global-tempo fallback below so the two can never disagree (413:
+// raw FE 00 word 16384 -> FF7 period 16125).
+std::uint16_t ff7TempoPeriodForFf9(std::uint16_t word) {
+  if (word == 0) return 0;
+  const double rescaled = static_cast<double>(word) * (214.998204 / 218.453333);
+  return static_cast<std::uint16_t>(
+      std::clamp<std::int32_t>(static_cast<std::int32_t>(std::lround(rescaled)), 1, 65535));
+}
+
 // The one place that knows how an FF8 command maps onto the FF7-shaped model. Returns true when the
 // event should be emitted; `*edited` is the converted event (possibly with rescaled operands).
 bool mapCommand(const SongData& song, const Decoded& d, std::int32_t tick, Event& edited, int& tuning) {
@@ -884,10 +900,8 @@ bool mapFe(const SongData& song, const Decoded& d, std::int32_t tick, Event& edi
   switch (d.sub) {
     case 0x00: {  // Tempo: FF8 divisor 218.453333 -> FF7 divisor 214.998204
       const std::uint16_t ff8Tempo = static_cast<std::uint16_t>(d.payload[0] | (d.payload[1] << 8));
-      if (ff8Tempo == 0) return false;
-      const double rescaled = static_cast<double>(ff8Tempo) * (214.998204 / 218.453333);
-      const auto period = static_cast<std::uint16_t>(
-          std::clamp<std::int32_t>(static_cast<std::int32_t>(std::lround(rescaled)), 1, 65535));
+      const std::uint16_t period = ff7TempoPeriodForFf9(ff8Tempo);
+      if (period == 0) return false;
       edited.opcode = 0xE8;
       edited.category = Category::Tempo;
       edited.mnemonic = "Tempo";
@@ -961,12 +975,17 @@ std::int32_t measurePassTicks(const SongData& song, std::uint32_t start) {
           if (frame.count == 0) frame.count = d.payload[0] == 0 ? 256u : d.payload[0];
           ++frame.iteration;
           if (frame.iteration < frame.count) {
-            pc = frame.start;
+            // RE-ENTER AFTER THE 0xC8, NOT AT IT (the FF8 round's §68.10 defect 3). The driver's
+            // LoopStart handler pushes the stream pointer as it stands after the opcode has been
+            // fetched, so the loop body starts one byte past the LoopStart. Re-entering AT the 0xC8
+            // re-executed it every pass: a fresh frame and count were pushed each time, and the pass
+            // length grew without bound.
+            pc = frame.start + 1;
             continue;
           }
           loops.pop_back();
         } else if (d.opcode == 0xCA && !loops.empty()) {
-          pc = loops.back().start;
+          pc = loops.back().start + 1;
           continue;
         }
         break;
@@ -1031,6 +1050,17 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
   int currentVolume = 127;
   InstrumentBakeState bakeState;
 
+  // THE NOTE THE NEXT TIE CONTINUES, WHICH IS NOT ALWAYS `result.events.back()` (the FF8 round's
+  // §68.10 defect 9). A tie does not always arrive immediately after its note: the streams interleave
+  // parameter changes with the ties of a held note (`Note, Tie, ExpressionFade, Tie, ...`), and the old
+  // rule ("extend only when the LAST EMITTED event is the note") dropped every tie after the first
+  // interleaved control, cutting long notes short. A new Note replaces the index, a Rest clears it (a
+  // release ends the note a tie would continue), and control events leave it alone. Ties are folded into
+  // the note rather than emitted as events: that is the image-less model's own shape (a note owns its
+  // whole written span), and the exporter rewrites a note that owns events inside its span into a note
+  // byte plus tie bytes.
+  std::size_t lastNoteEvent = static_cast<std::size_t>(-1);
+
   std::vector<LoopFrame> loops;
   std::unordered_map<std::uint32_t, int> backwardVisits;
   std::unordered_map<std::uint32_t, std::int32_t> addrTick;
@@ -1081,14 +1111,17 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
           config::InstrumentEffectValues bakedValues;
           if (drumMode && !song.drums.empty()) {
             // A drum note is an event: its written key indexes the kit, and the program carries the
-            // record's articulation/envelope. The played key is the sample's own unity key so the hit
-            // sounds at its natural pitch instead of being transposed by the written note.
+            // record's articulation/envelope. THE PLAYED KEY IS THE RECORD'S RELATIVE UNITY KEY, not the
+            // articulation's: the real driver pitches a drum hit from that byte (`record + 1`, docs/79
+            // §79.14), measured with the oracle on FF9 as it was on FF8 (docs/76 §9). The FF7 model
+            // expresses the driver's per-record pitch by putting the note at relUnity, because the
+            // converted articulation already carries art unity + multiplier.
             if (key < static_cast<int>(song.drums.size())) {
               const DrumRecord& rec = song.drums[static_cast<std::size_t>(key)];
               if (const ArtInfo* art = currentArt(rec.art)) {
                 const auto [a1, a2] = composeDrumAdsr(*art, rec);
                 program = result.programFor(300, rec.art, a1, a2);
-                outputKey = static_cast<int>(art->unityKey);
+                outputKey = static_cast<int>(rec.relUnity);
                 isDrum = true;
                 result.drumNotes++;
                 // THE RECORD'S THREE DEFAULTS, in the model's units (docs/79 section 79.3; the record
@@ -1195,6 +1228,7 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             noteEvent.operandBytes = 0;
             pushEvent(result, noteEvent);
             result.notes++;
+            lastNoteEvent = result.events.size() - 1;
             if (isDrum) result.percussion = true;
           }
         } else if (!emit) {
@@ -1204,11 +1238,20 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
         break;
       }
       case Kind::Tie: {
-        if (emit && !result.events.empty()) {
-          Event& last = result.events.back();
-          if (last.category == Category::Note) {
-            last.duration += d.delta;
-            last.deltaTime += d.delta;
+        // A TIE CONTINUES THE NOTE BEFORE IT EVEN WHEN CONTROL EVENTS WERE EMITTED IN BETWEEN (see
+        // `lastNoteEvent`). It always extends BOTH fields:
+        //   * `duration` is what the Player schedules the note-off from;
+        //   * `deltaTime` is the written span this image-less model gives the note, and the exporter reads
+        //     it as the note's span (`spanOfOwnTime`) when it rewrites the note byte and inserts the tie
+        //     bytes for any control that lands inside the span.
+        // Adding the tie to the last emitted event instead would be wrong the moment a control event
+        // follows the note: it would move that control later in the tick timeline while still cutting the
+        // note.
+        if (emit && lastNoteEvent < result.events.size()) {
+          Event& note = result.events[lastNoteEvent];
+          if (note.category == Category::Note) {
+            note.duration += d.delta;
+            note.deltaTime += d.delta;
           }
         }
         if (!emit) result.ties++;
@@ -1217,6 +1260,8 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
         break;
       }
       case Kind::Rest: {
+        // A REST RELEASES THE VOICE, so a tie after it must not resurrect the previous note.
+        lastNoteEvent = static_cast<std::size_t>(-1);
         if (!emit) result.rests++;
         if (emit) result.rests++;
         tick += d.delta;
@@ -1294,14 +1339,21 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             if (frame.count == 0) frame.count = d.payload[0] == 0 ? 256u : d.payload[0];
             ++frame.iteration;
             if (frame.iteration < frame.count) {
-              pc = frame.start;
+              // RE-ENTER AFTER THE 0xC8, NOT AT IT (the FF8 round's §68.10 defect 3). The driver's
+              // LoopStart handler pushes the stream pointer as it stands after the opcode has been
+              // fetched, so the loop body starts one byte past the LoopStart. Re-entering AT the 0xC8
+              // re-executed it: a fresh loop frame and count were pushed every pass, the nesting guard
+              // eventually discarded frames, and songs with hot counted loops inflated enormously. FF9's
+              // length-tag clamp hides the inflation in the converted seconds, which is why the oracle
+              // audit measures the note counts and key-on alignment instead (docs/76 §11).
+              pc = frame.start + 1;
               result.loopPasses++;
               continue;
             }
             loops.pop_back();
           } else if (op == 0xCA) {
             if (!loops.empty()) {
-              pc = loops.back().start;
+              pc = loops.back().start + 1;
               result.loopPasses++;
               continue;
             }
@@ -1478,8 +1530,12 @@ struct CopiedCollection {
 std::uint32_t align16(std::uint32_t value) noexcept { return (value + 15u) & ~15u; }
 
 // Build the synthesized bank from the programs the walk created: FF9's single collection becomes one
-// contiguous SPU region, copying the sample spans the collection declares.
-play::AkaoBank buildBank(const SongData& song, const WalkResult& walk) {
+// contiguous SPU region, copying the sample spans the collection declares. `origins` is filled with the
+// identity of every copied span in BOTH address spaces (the real FF9 driver's and the synthesized bank's),
+// which is the table the oracle audit compares a PSF-SPU-Player register trace against.
+play::AkaoBank buildBank(const SongData& song, const WalkResult& walk,
+                         std::vector<Ff9SampleOrigin>& origins) {
+  origins.clear();
   play::AkaoBank bank;
   std::vector<std::uint8_t>& buffer = bank.samples;
   buffer.clear();
@@ -1523,6 +1579,45 @@ play::AkaoBank buildBank(const SongData& song, const WalkResult& walk) {
       span.newStart = at - base;
       copied.spans.push_back(span);
       buffer.insert(buffer.end(), src.begin(), src.end());
+    }
+  }
+
+  // THE ORIGIN TABLE: one row per copied span, with the identity of the real driver's addressing. The
+  // canonical art for a span is the first art (lowest absolute id) that starts there; every later art
+  // with the same start aliases the same bytes, which is the FF9 filler-record pattern. The real
+  // driver's SSA/LSA are `collection.spuDest + sample/loop offset` (docs/72 §2), so a trace's register
+  // values can be mapped back to this table. FF9 has one collection, so the absolute art window is the
+  // collection's own [startArt, startArt + nArts).
+  if (song.collection.present && !copied.spans.empty()) {
+    const Collection& coll = song.collection;
+    for (const UsedSpan& span : copied.spans) {
+      Ff9SampleOrigin origin;
+      origin.collection = 0;
+      origin.collectionSpuDest = coll.spuDest;
+      origin.sourceOffset = span.start;
+      origin.sourceLength = span.end - span.start;
+      origin.bankStart = kBankSpuBase + copied.bufferOffset + span.newStart;
+      for (std::uint32_t i = 0; i < coll.nArts; ++i) {
+        const std::uint32_t artId = coll.startArt + i;
+        if (artId >= kArtSpace) break;
+        const ArtInfo& art = song.arts[static_cast<std::size_t>(artId)];
+        if (!art.valid || art.sampleRel != span.start) continue;
+        if (origin.art < 0) {
+          origin.art = static_cast<int>(artId);
+          origin.sourceLoopOffset = art.loopRel;
+          origin.unityKey = static_cast<int>(art.unityKey);
+          origin.pitchMultiplierRaw = art.pitchMultiplier;
+          origin.adsr1 = art.adsr1;
+          origin.adsr2 = art.adsr2;
+        }
+        origin.arts.push_back(static_cast<int>(artId));
+        origin.artLoops.emplace_back(static_cast<int>(artId), art.loopRel);
+      }
+      if (origin.art < 0) continue;  // an unreachable span: no art names it
+      origin.spuStart = coll.spuDest + origin.sourceOffset;
+      origin.spuLoop = coll.spuDest + origin.sourceLoopOffset;
+      origin.bankLoop = origin.bankStart + (origin.sourceLoopOffset - origin.sourceOffset);
+      origins.push_back(origin);
     }
   }
 
@@ -1653,6 +1748,26 @@ std::shared_ptr<const play::AkaoBank> arrangeFf9BankOnFf7(
     arranged->programMap[p] = static_cast<std::int32_t>(host.articulationForProgram(target));
   }
   return arranged;
+}
+
+std::size_t arrangeFf9SequenceOnFf7(Sequence& sequence, const std::vector<int>& programRow,
+                                    const std::map<int, int>& mapping) {
+  std::size_t rewritten = 0;
+  for (Track& track : sequence.tracks) {
+    for (Event& e : track.events) {
+      if (e.opcode != 0xA1 || e.operandBytes < 1) continue;
+      const int program = e.operand;
+      int target = program & 0x7F;  // the FF7 driver's program space is one byte and 128 records
+      if (program >= 0 && program < static_cast<int>(programRow.size())) {
+        const auto it = mapping.find(programRow[static_cast<std::size_t>(program)]);
+        if (it != mapping.end() && it->second >= 0) target = it->second & 0x7F;
+      }
+      e.raw[0] = static_cast<std::uint8_t>(target & 0xFF);
+      e.operand = target;
+      ++rewritten;
+    }
+  }
+  return rewritten;
 }
 
 bool looksLikeFf9Image(std::span<const std::uint8_t> image) noexcept {
@@ -1819,6 +1934,23 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
   }
 
   Ff9ImportStats& stats = out.stats;
+  // THE SONG'S DRUM KIT, record for record (index == key; the FF8 round's exposure, §68.8). The
+  // conversion bakes the records that are played into programs; the table is kept because the oracle
+  // audit needs `relUnity`, which is the field the real driver's drum pitch comes from and which the
+  // converted FF7 articulation cannot carry.
+  for (const DrumRecord& rec : song.drums) {
+    Ff9DrumVoice voice;
+    voice.key = static_cast<int>(out.drums.size());
+    voice.art = static_cast<int>(rec.art);
+    voice.relUnity = static_cast<int>(rec.relUnity);
+    voice.attack = static_cast<int>(rec.attack);
+    voice.sustainRate = static_cast<int>(rec.sustainRate);
+    voice.sustainMode = static_cast<int>(rec.sustainMode);
+    voice.releaseRate = static_cast<int>(rec.releaseRate);
+    voice.attenuation = static_cast<int>(rec.attenuation);
+    voice.panReverb = static_cast<int>(rec.panReverb);
+    out.drums.push_back(voice);
+  }
   stats.sourceTracks = song.trackCount;
   stats.maxTrackIndexSeen = song.trackCount - 1;
   stats.reverbType = song.reverbType;
@@ -1894,12 +2026,32 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
   std::vector<ConvertedTrack> converted;
   converted.reserve(static_cast<std::size_t>(song.trackCount));
   WalkResult merged;  // program table is shared across tracks
+  int renumberedProgramRefs = 0;
   for (int t = 0; t < song.trackCount; ++t) {
     WalkResult walk = walkTrack(song, t, true, maxTick);
-    // Merge the per-track program tables into the shared one so bank programs are global.
-    for (const ProgramSpec& spec : walk.programs) {
-      merged.programFor(spec.row, spec.art, spec.adsr1, spec.adsr2);
+    // Merge the per-track program tables into the shared one so bank programs are global, then GLOBALISE
+    // THE A1 OPERANDS (the FF8 round's §68.10 defect 1). Each track's walk numbered its programs from zero
+    // in ITS OWN table (`WalkResult::programFor`), but the bank holds the merged table: when an earlier
+    // track already introduced a program this track also uses, the merged index is not the local index.
+    // Without this remap the second track's `0xA1` would name another track's program and play the wrong
+    // sample. The remap is the same walk order in which the merge appended the programs, so it is exact by
+    // construction.
+    std::vector<int> remap(walk.programs.size());
+    for (std::size_t local = 0; local < walk.programs.size(); ++local) {
+      const ProgramSpec& spec = walk.programs[local];
+      remap[local] = merged.programFor(spec.row, spec.art, spec.adsr1, spec.adsr2);
     }
+    for (Event& e : walk.events) {
+      if (e.opcode != 0xA1 || e.operandBytes < 1) continue;
+      const int local = e.operand;
+      if (local < 0 || local >= static_cast<int>(remap.size())) continue;
+      const int global = remap[static_cast<std::size_t>(local)];
+      if (global < 0) continue;  // the merged table hit its A1 limit; the note is already unreachable
+      if (global != local) ++renumberedProgramRefs;
+      e.raw[0] = static_cast<std::uint8_t>(global & 0xFF);
+      e.operand = global;
+    }
+    out.sourceTrackPrograms.push_back(remap);
     ConvertedTrack ct;
     ct.track.events = std::move(walk.events);
     ct.track.endTick = walk.endTick;
@@ -2152,7 +2304,7 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
   stats.droppedTracks = song.trackCount - static_cast<int>(representedTracks);
 
   // ---- build the bank from the merged program table -----------------------------------------------
-  out.bank = buildBank(song, merged);
+  out.bank = buildBank(song, merged, out.samples);
   stats.programs = static_cast<int>(merged.programs.size());
   out.programArtIds.reserve(merged.programs.size());
   for (const ProgramSpec& spec : merged.programs) {
@@ -2182,9 +2334,13 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
   Sequence& seq = out.sequence;
   seq.offset = song.layout.seq;
   seq.vma = imageVma + song.layout.seq;
-  // The source id is deliberately not carried: the player special-cases id 82 as One-Winged Angel and
-  // an FF9 sequence whose id happens to be 82 would get the FF7 choir override applied to this bank.
-  seq.id = 0;
+  // THE SEQUENCE ID IS 1, NOT 0 (the FF8 round's §68.9 finding, measured again on FF9). The source id
+  // is deliberately not carried: the player special-cases id 82 as One-Winged Angel and an FF9 sequence
+  // whose id happens to be 82 would get the FF7 choir override applied to this bank. But the real FF7
+  // driver treats sequence id 0 as "no sequence": a converted FF9 export with id 0 ran the FF7 driver
+  // and keyed only the register-reset voices (measured on 105: 2 key-ons, 0 voices in ENVX over 15 s),
+  // while the same file with id 1 keys the song. 1 avoids both.
+  seq.id = 1;
   stats.note("source sequence id " + std::to_string(song.id) + " (not carried: the player reserves id 82)");
   seq.size = 0;
   seq.reverbType = song.reverbType;
@@ -2274,6 +2430,50 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
   }
   if (seq.tracks.empty()) {
     seq.trackBits = 0;
+  }
+  // THE CONVERTED SONG MUST CARRY THE SONG'S TEMPO EVEN WHEN THE TRACK THAT STATED IT WAS DROPPED.
+  //
+  // FF9 songs state their tempo with an `FE 00` on a conductor-ish track, and the conversion emits it as
+  // the FF7 driver's `0xE8`. On a document whose tracks cannot fit 24 channels, the fallback keeps the
+  // busiest tracks: measured on `413 Place of Memory` AFTER the counted-loop fix, the only `FE 00` lives
+  // on source track 0 (34 notes), which no longer makes the top 24 - so the converted sequence had no
+  // tempo event at all and played at the model's default period (measured converted span 200.1 s against
+  // the file's 217 s `length` tag). Tempo is a GLOBAL stream fact in an AKAO sequence, not a property of
+  // one part, so when no kept track states it the song's first tempo is written on the first output
+  // track at tick 0. The converted span then matches the tag again and `sequenceSeconds` agrees with the
+  // window the file declares.
+  {
+    bool anyTempo = false;
+    for (const Track& track : seq.tracks) {
+      for (const Event& e : track.events) {
+        if (e.opcode == 0xE8) {
+          anyTempo = true;
+          break;
+        }
+      }
+      if (anyTempo) break;
+    }
+    if (!anyTempo && !seq.tracks.empty()) {
+      const std::uint16_t tempo = ff7TempoPeriodForFf9(firstTempoWord(song));
+      if (tempo != 0) {
+        Event tempoEvent;
+        tempoEvent.tick = 0;
+        tempoEvent.opcode = 0xE8;
+        tempoEvent.category = Category::Control;
+        tempoEvent.mnemonic = "Tempo";
+        tempoEvent.raw[0] = static_cast<std::uint8_t>(tempo & 0xFF);
+        tempoEvent.raw[1] = static_cast<std::uint8_t>(tempo >> 8);
+        tempoEvent.operandBytes = 2;
+        tempoEvent.operand = tempo;
+        Track& first = seq.tracks.front();
+        first.events.insert(first.events.begin(), tempoEvent);
+        for (std::size_t i = 0; i < first.events.size(); ++i) {
+          first.events[i].offset = static_cast<std::uint32_t>(i);
+        }
+        stats.note("the source track that stated the tempo was dropped; its first tempo (" +
+                   std::to_string(tempo) + ") is written on the first output track");
+      }
+    }
   }
   stats.notes = static_cast<int>(seq.noteCount);
   stats.keptTracks = static_cast<int>(seq.tracks.size());
@@ -2366,6 +2566,10 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
     stats.note("baked instrument defaults into the stream: " + std::to_string(stats.bakedVolumeEvents) +
                " volume, " + std::to_string(stats.bakedPanEvents) + " pan, " +
                std::to_string(stats.bakedReverbEvents) + " reverb event(s)");
+  }
+  if (renumberedProgramRefs > 0) {
+    stats.note("globalised " + std::to_string(renumberedProgramRefs) +
+               " track-local program reference(s) to the shared bank program table");
   }
   if (stats.regionMisses > 0) {
     stats.note("keys with no matching region: " + std::to_string(stats.regionMisses));
