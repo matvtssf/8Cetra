@@ -28,6 +28,7 @@
 #include <string>
 
 class QCheckBox;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QSpinBox;
@@ -51,9 +52,10 @@ class ExportDialog : public QDialog {
   // fadeout: a song that loops wants a fade and one that ends does not, and starting at zero would mean every
   // user typing the same number.
   ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,
-               double lengthSeconds, QWidget* parent = nullptr);
+               double lengthSeconds, const QString& outputDriverId, QWidget* parent = nullptr);
 
   [[nodiscard]] ExportFormat format() const;
+  [[nodiscard]] QString outputDriverId() const;
   [[nodiscard]] QString title() const;
   [[nodiscard]] QString artist() const;
   [[nodiscard]] QString comment() const;
@@ -61,6 +63,9 @@ class ExportDialog : public QDialog {
   [[nodiscard]] bool includeSf2() const;
   [[nodiscard]] double lengthSeconds() const;
   [[nodiscard]] double fadeSeconds() const;
+  // WHICH OUTPUT DRIVER WRITES THE PSF (docs/83 §6). The list is `driver::outputDrivers()` - the plugin
+  // registry - so it names exactly the encoders this build has. Meaningful only on the PSF tab; the
+  // other formats ignore it (MIDI/WAV are not PSF containers).
 
   // One line for `--report` and the headless check: what this dialog would export.
   [[nodiscard]] QString summary() const;
@@ -79,6 +84,7 @@ class ExportDialog : public QDialog {
   QLineEdit* artist_ = nullptr;
   QLineEdit* comment_ = nullptr;
   QLabel* system_ = nullptr;
+  QComboBox* outputDriver_ = nullptr;
   QCheckBox* includeSf2_ = nullptr;
   QSpinBox* length_ = nullptr;
   QSpinBox* fade_ = nullptr;

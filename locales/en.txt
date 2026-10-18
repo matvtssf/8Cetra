@@ -872,6 +872,7 @@ export.meta.artist = Artist
 export.meta.artistPlaceholder = optional
 export.meta.comment = Comment
 export.meta.system = Music system
+export.meta.outputDriver = Output driver
 export.length = Song length
 export.fadeout = Fadeout
 export.secondsSuffix = s
@@ -919,6 +920,8 @@ io.title.exportPsf = Export PSF
 io.title.exportSf2 = Export SoundFont 2
 io.title.exportWav = Export WAV
 io.title.importMidi = Import MIDI
+io.title.driverBase = Choose the driver base document (your own FF9 PSF or ff8.psflib)
+io.filter.driverBase = PSF / psflib (*.psf *.minipsf *.psflib)
 map.program = Program {number}
 #. Numbering fallback in the instrument mapping dialog, when the driver carries no program names.
 map.unnamedInstrument = Instrument {id}

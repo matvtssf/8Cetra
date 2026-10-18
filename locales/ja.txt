@@ -713,6 +713,7 @@ export.meta.artist = アーティスト
 export.meta.artistPlaceholder = 任意
 export.meta.comment = コメント
 export.meta.system = 音楽システム
+export.meta.outputDriver = 出力ドライバー
 export.length = 曲の長さ
 export.fadeout = フェードアウト
 export.secondsSuffix = 秒
@@ -758,6 +759,8 @@ io.title.exportPsf = PSF の書き出し
 io.title.exportSf2 = SoundFont 2 の書き出し
 io.title.exportWav = WAV の書き出し
 io.title.importMidi = MIDI の読み込み
+io.title.driverBase = ドライバーベース文書を選択（お持ちの FF9 PSF または ff8.psflib）
+io.filter.driverBase = PSF / psflib (*.psf *.minipsf *.psflib)
 map.program = プログラム {number}
 map.unnamedInstrument = 楽器 {id}
 

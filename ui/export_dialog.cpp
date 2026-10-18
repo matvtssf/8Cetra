@@ -1,4 +1,8 @@
 #include "export_dialog.h"
+
+#include "akseq/config/driver.h"
+#include "akseq/driver/registry.h"
+#include "akseq/loc/loc.h"
 #include "dialog_chrome.h"
 
 #include "akseq/loc/loc.h"
@@ -11,6 +15,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QComboBox>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -49,7 +54,7 @@ double ExportDialog::defaultFadeFor(double lengthSeconds) {
 }
 
 ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,
-                           double lengthSeconds, QWidget* parent)
+                           double lengthSeconds, const QString& outputDriverId, QWidget* parent)
     : QDialog(parent), theme_(theme) {
   setWindowTitle(text("export.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
@@ -124,6 +129,27 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   system_->setObjectName(QStringLiteral("openCardBadge"));
   form->addRow(text("export.meta.system"), system_);
 
+  // WHICH ENCODER WRITES THE PSF. Built from the plugin registry (docs/83 §2), not from the config
+  // catalogue: a driver is offered here exactly when this build can encode with it. Hidden on the other
+  // two tabs, where a PSF container is not being written at all.
+  outputDriver_ = new QComboBox(formCard);
+  outputDriver_->setObjectName(QStringLiteral("exportOutputDriver"));
+  for (const akseq::driver::OutputDriver* driver : akseq::driver::outputDrivers()) {
+    const akseq::config::MusicSystemDriver* system = akseq::config::driverById(driver->id());
+    const QString label = system != nullptr
+                              ? QString::fromStdString(akseq::loc::tr(system->title))
+                              : QString::fromStdString(std::string(driver->id()));
+    outputDriver_->addItem(label);
+    outputDriver_->setItemData(outputDriver_->count() - 1,
+                               QString::fromLatin1(driver->id().data(),
+                                                   static_cast<int>(driver->id().size())),
+                               Qt::UserRole);
+  }
+  if (const int wanted = outputDriver_->findData(outputDriverId); wanted >= 0) {
+    outputDriver_->setCurrentIndex(wanted);
+  }
+  form->addRow(text("export.meta.outputDriver"), outputDriver_);
+
   length_ = makeSeconds(formCard, lengthSeconds, 3600);
   form->addRow(text("export.length"), length_);
   fade_ = makeSeconds(formCard, defaultFadeFor(lengthSeconds), 600);
@@ -151,12 +177,20 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   const auto syncSf2 = [this]() {
     const bool midi = format() == ExportFormat::MidiSf2;
     includeSf2_->setVisible(midi);
+    // The output driver is a PSF concept; showing it on the MIDI/WAV tabs would offer a choice that
+    // changes nothing. Hidden rather than disabled, like the SF2 checkbox beside it.
+    if (outputDriver_ != nullptr) outputDriver_->setVisible(format() == ExportFormat::Psf);
     // Fadeout applies to rendered audio only: a PSF is a container and a MIDI is notes, so neither has a tail to
     // fade. Disabled rather than hidden, because the value is still worth SEEING — it is what a WAV would use.
     fade_->setEnabled(format() == ExportFormat::Wav);
   };
   connect(tabs_, &QTabWidget::currentChanged, this, [syncSf2](int) { syncSf2(); });
   syncSf2();
+}
+
+QString ExportDialog::outputDriverId() const {
+  const QVariant current = outputDriver_ == nullptr ? QVariant() : outputDriver_->currentData(Qt::UserRole);
+  return current.toString();
 }
 
 ExportFormat ExportDialog::format() const {

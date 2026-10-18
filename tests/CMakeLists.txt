@@ -995,3 +995,21 @@ foreach(ff6test ff6_channel_pointers ff6_loop_break ff6_loop_structure ff6_loop_
                   ff6_effect_order ff6_slot_adsr)
   target_compile_definitions(${ff6test} PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 endforeach()
+
+# THE OUTPUT-DRIVER CONTAINER WRITER (docs/83 Section 6): Overlay -> MiniPSF at VMA 0x80100000, TextImage ->
+# self-contained PSF around the user's own driver base. The test builds its own synthetic template, so it
+# needs no fixtures; it pins the PS-X EXE text address, the `_lib` tag, the base||tail layout and the two
+# refusals (SequenceBlock, Overlay without a library).
+add_executable(psf_writer psf_writer.cpp)
+target_link_libraries(psf_writer PRIVATE akseq_core)
+target_compile_options(psf_writer PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME psf_writer COMMAND psf_writer)
+
+# THE DYNAMIC CHANNEL-PRIORITY ALLOCATOR (docs/83 Section 3): lowest free voice, else steal the smallest live
+# ENVX, else drop; a released voice stays allocated until its envelope reaches zero, which is what makes the
+# channel assignment stagger across notes and lets ADSR releases ring. The test pins the rule order, the
+# no-KOFF steal, the stagger, the drop counter, the FF9 reserved cursor and OneToOne byte-equality.
+add_executable(player_dynamic_alloc player_dynamic_alloc.cpp)
+target_link_libraries(player_dynamic_alloc PRIVATE akseq_core)
+target_compile_options(player_dynamic_alloc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME player_dynamic_alloc COMMAND player_dynamic_alloc)

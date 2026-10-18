@@ -18,6 +18,8 @@
 #include "akseq/base/error.h"
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/config/driver.h"
+#include "akseq/driver/psf_writer.h"
+#include "akseq/driver/registry.h"
 #include "akseq/config/settings.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/loop_regions.h"
@@ -4973,7 +4975,8 @@ void MainWindow::onExportDialog() {
   // second count that could disagree with it.
   const QString stem =
       songPath_.isEmpty() ? QString() : QFileInfo(songPath_).completeBaseName();
-  ExportDialog dialog(theme_, stem, QString::fromStdString(driverId_), playback_.totalSeconds(), this);
+  ExportDialog dialog(theme_, stem, QString::fromStdString(driverId_), playback_.totalSeconds(),
+                      QString::fromStdString(currentDriverId_), this);
   if (dialog.exec() != QDialog::Accepted) {
     statusBar()->showMessage(uiText("status.export.cancelled", {{"what", "export"}}), 4000);
     return;
@@ -4989,6 +4992,10 @@ void MainWindow::onExportDialog() {
       // and until now the PSF writer ignored all five and inherited the HOST container's tags instead - so
       // an imported song exported as "The Prelude" with the Prelude's 4:19/9 s window. See
       // `ExportTagOverrides` in song_edit.h.
+      // THE OUTPUT DRIVER CHOSEN IN THE DIALOG (docs/83 §6). Defaults to the session driver and is
+      // overridable per export; the PSF writer dispatches on it.
+      psfOutputDriverId_ = dialog.outputDriverId().toStdString();
+      if (psfOutputDriverId_.empty()) psfOutputDriverId_ = currentDriverId_;
       psfTagTitle_ = dialog.title();
       psfTagArtist_ = dialog.artist();
       psfTagComment_ = dialog.comment();
@@ -5033,6 +5040,28 @@ bool MainWindow::exportPsfInteractive(QString* error) {
     return false;
   }
 
+  // A PLUGIN OUTPUT DRIVER DOES NOT PATCH AN FF7 HOST, so it must not ask for one: it writes its own
+  // container and its own driver base (asked for inside `exportPsfWithOutputDriver`). Routing here, before
+  // the host resolution, is what keeps the user from seeing a pointless FF7 prompt first.
+  if (psfOutputDriverId_ != "ff7") {
+    QString pluginStem = QFileInfo(songPath_).completeBaseName();
+    if (pluginStem.startsWith(QLatin1Char('['))) {
+      const int closeBracket = pluginStem.indexOf(QLatin1Char(']'));
+      if (closeBracket >= 0 && closeBracket + 1 < pluginStem.length()) {
+        pluginStem = pluginStem.mid(closeBracket + 1).trimmed();
+      }
+    }
+    if (pluginStem.isEmpty()) pluginStem = QStringLiteral("song");
+    const akseq::driver::OutputDriver* pluginDriver =
+        akseq::driver::outputDriverById(psfOutputDriverId_);
+    const bool selfContained =
+        pluginDriver != nullptr && pluginDriver->version() == akseq::config::AkaoVersion::V3_2;
+    const QString pluginPath = akseq::ui::choosePsfSavePath(
+        this, QString(), pluginStem + (selfContained ? QStringLiteral("_export.psf")
+                                                     : QStringLiteral("_export.minipsf")));
+    if (pluginPath.isEmpty()) return false;
+    return exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), pluginPath, error);
+  }
   QString hostPsf = psfExportHost();
   if (hostPsf.isEmpty()) {
     // Prompt user to pick a host PSF template
@@ -5184,6 +5213,15 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
 }
 
 bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QString* error) {
+  // THE OUTPUT DRIVER DECIDES WHICH WRITER RUNS (docs/83 §6). FF7 patches a host image, as this path has
+  // always done; every other registered output driver writes its own container through `driver::writePsf`.
+  // A driver that is not registered cannot be selected, so an unknown id is a caller error, not a fallback.
+  const akseq::driver::OutputDriver* outputDriver =
+      akseq::driver::outputDriverById(psfOutputDriverId_);
+  if (outputDriver != nullptr && outputDriver->id() != "ff7") {
+    return exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), outPath, error);
+  }
+
   if (error != nullptr) error->clear();
   if (hostPsf.isEmpty() || !QFile::exists(hostPsf)) {
     if (error != nullptr) *error = QStringLiteral("no host PSF container is available");
@@ -5299,10 +5337,159 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
                                     psfBankRewrite(), tags);
 }
 
+// THE PLUGIN-WRITER EXPORT PATH (docs/83 Section 6): FF8 -> a MiniPSF overlay that names ff8.psflib;
+// FF9 -> a self-contained PSF composed around the user's own 0xF0000 driver base. Everything the file
+// needs beyond the song model comes from the user's own container, never from this build.
+bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QString& outPath,
+                                           QString* error) {
+  const akseq::driver::OutputDriver* driver =
+      akseq::driver::outputDriverById(driverId.toStdString());
+  if (driver == nullptr) {
+    if (error != nullptr) *error = QStringLiteral("no such output driver: %1").arg(driverId);
+    return false;
+  }
+
+  // THE USER'S CONTAINER. FF8's export is a MiniPSF whose driver lives in ff8.psflib; FF9's public set is
+  // self-contained, so its driver base comes from any real FF9 document the user owns.
+  QString basePath = outputDriverBasePath_;
+  if (basePath.isEmpty() || !QFile::exists(basePath)) {
+    basePath = QFileDialog::getOpenFileName(this, uiText("io.title.driverBase"),
+                                            QString::fromStdString(songFolder_.string()),
+                                            uiText("io.filter.driverBase"));
+    if (basePath.isEmpty()) {
+      if (error != nullptr) *error = QStringLiteral("no driver-base document was chosen");
+      return false;
+    }
+    outputDriverBasePath_ = basePath;
+  }
+
+  auto chain = akseq::psf::loadChain(akseq::ui::songPath(basePath));
+  if (!chain.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(chain.error.detail));
+    }
+    return false;
+  }
+  auto flat = akseq::psf::flatten(chain.value);
+  if (!flat.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(flat.error.detail));
+    }
+    return false;
+  }
+
+  // FF9 wants the 0xF0000 driver prefix; FF8 wants the flattened psflib image it validates against. The
+  // driver validates its own requirement through canEncode() below.
+  std::vector<std::uint8_t> driverBase = flat.value.image;
+  if (driver->version() == akseq::config::AkaoVersion::V3_2 && driverBase.size() > 0xF0000) {
+    driverBase.resize(0xF0000);
+  }
+
+  akseq::driver::OutputRequest request;
+  request.sequence = &seq_;
+  request.bank = playback_.sharedBank().get();
+  request.driverBase = driverBase;
+  request.title = currentSongLabel();
+  if (!driver->canEncode(request)) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1: this song cannot be written by the %2 driver")
+                   .arg(uiText("io.psf.export"), driverId);
+    }
+    return false;
+  }
+
+  akseq::driver::PsfWriteRequest write;
+  write.driver = driver;
+  write.song = request;
+  write.outputPath = akseq::ui::songPath(outPath);
+  write.templatePath = akseq::ui::songPath(basePath);
+  // THE DIALOG'S TAGS GO INTO THE FILE, through the same seconds formatting the FF7 path uses, applied by
+  // the writer LAST so a container rebuild cannot discard them.
+  const auto secondsTag = [](double seconds) {
+    const int whole = static_cast<int>(seconds + 0.5);
+    return QStringLiteral("%1:%2").arg(whole / 60).arg(whole % 60, 2, 10, QLatin1Char('0')).toStdString();
+  };
+  QString tagTitle = psfTagTitle_.isEmpty() ? QString::fromStdString(currentSongLabel()) : psfTagTitle_;
+  if (tagTitle.startsWith(QLatin1Char('['))) {
+    const int close = tagTitle.indexOf(QStringLiteral("] "));
+    if (close > 0) tagTitle = tagTitle.mid(close + 2);
+  }
+  write.tags["title"] = tagTitle.toStdString();
+  const double window = psfTagLengthSeconds_ > 0.0 ? psfTagLengthSeconds_ : playback_.totalSeconds();
+  if (window > 0.0) write.tags["length"] = secondsTag(window);
+  if (psfTagFadeSeconds_ > 0.0) write.tags["fade"] = secondsTag(psfTagFadeSeconds_);
+  if (!psfTagArtist_.isEmpty()) write.tags["artist"] = psfTagArtist_.toStdString();
+  if (!psfTagComment_.isEmpty()) write.tags["comment"] = psfTagComment_.toStdString();
+
+  psfExportDetail_.clear();
+  auto written = akseq::driver::writePsf(write);
+  if (!written.ok()) {
+    if (error != nullptr) *error = QString::fromStdString(written.error.detail);
+    for (const std::string& line : written.value.report.diagnostics) {
+      psfExportDetail_.push_back(line);
+    }
+    return false;
+  }
+
+  // THE EFFECT-MAPPING ACCOUNTING IS PART OF THE EXPORT, not a log line: the user asked for every converted
+  // effect to map, so what could not map is reported where the export happened.
+  const akseq::driver::OutputReport& report = written.value.report;
+  psfExportDetail_.push_back(
+      QStringLiteral("driver=%1 form=%2 written=%3")
+          .arg(driverId, written.value.form == akseq::driver::OutputForm::Overlay
+                             ? QStringLiteral("minipsf")
+                             : QStringLiteral("self-contained"),
+               QString::fromStdString(written.value.outputPath.string()))
+          .toStdString());
+  psfExportDetail_.push_back(
+      QStringLiteral("events: identity=%1 relocated=%2 converted=%3 approximated=%4 dropped=%5")
+          .arg(report.identity)
+          .arg(report.relocated)
+          .arg(report.converted)
+          .arg(report.approximated)
+          .arg(report.dropped)
+          .toStdString());
+  for (const std::string& line : report.diagnostics) {
+    psfExportDetail_.push_back(line);
+  }
+  // A LIBRARY-DEPENDENT FILE MUST NOT BE CALLED `.psf`, and a self-contained one must not be `.minipsf`:
+  // the format's convention is what players use to decide whether to look for a companion.
+  const bool libraryFile = written.value.form == akseq::driver::OutputForm::Overlay;
+  std::filesystem::path finalPath = written.value.outputPath;
+  const std::filesystem::path wantExtension = libraryFile ? ".minipsf" : ".psf";
+  if (finalPath.extension() != wantExtension) {
+    std::filesystem::path wanted = finalPath;
+    wanted.replace_extension(wantExtension);
+    std::error_code ec;
+    std::filesystem::rename(finalPath, wanted, ec);
+    if (!ec) finalPath = wanted;
+    psfExportDetail_.push_back(
+        QStringLiteral("renamed to %1 (a %2 file)")
+            .arg(QString::fromStdString(finalPath.filename().string()),
+                 libraryFile ? QStringLiteral("library-dependent") : QStringLiteral("self-contained"))
+            .toStdString());
+  }
+  return true;
+}
+
 std::vector<std::string> MainWindow::psfExportForCheck(const QString& outPath) {
   std::vector<std::string> out;
   if (!hasSong()) {
     out.push_back("psf export: FAIL - no song is loaded");
+    return out;
+  }
+  // A PLUGIN OUTPUT DRIVER NEEDS NO FF7 HOST CONTAINER (docs/83 §6): it writes its own. Routing before the
+  // host lookup is what lets the check exercise the real writer instead of failing on a file it does not
+  // want.
+  if (psfOutputDriverId_ != "ff7") {
+    out.push_back("psf export: driver " + psfOutputDriverId_ + " base " +
+                  (outputDriverBasePath_.isEmpty()
+                       ? std::string("(none)")
+                       : QFileInfo(outputDriverBasePath_).fileName().toStdString()));
+    QString error;
+    const bool ok = exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), outPath, &error);
+    out.push_back(std::string("psf export: ") + (ok ? "OK" : ("FAIL - " + error.toStdString())));
+    for (const std::string& line : psfExportDetail_) out.push_back(line);
     return out;
   }
   const QString host = psfExportHost();
@@ -6239,8 +6426,25 @@ void MainWindow::openDriverChangeDialog() {
   onDriverChange(QString::fromStdString(picked));
 }
 
+void MainWindow::setOutputDriverBaseForCheck(const QString& path) {
+  outputDriverBasePath_ = path;
+}
+
 std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
   const std::string wanted = driverId.toStdString();
+  // A REGISTERED PLUGIN OUTPUT DRIVER IS A REAL ANSWER FOR A CHECK even while its catalogue row is still
+  // `Future`: registration is the gate that says "this build can encode with it", and a check that could not
+  // select it would leave the new writer unverifiable. The same two writes the accepted dialog performs.
+  if (const akseq::config::MusicSystemDriver* pluginKnown = akseq::config::driverById(wanted);
+      pluginKnown != nullptr && akseq::driver::outputDriverById(wanted) != nullptr) {
+    currentDriverId_ = wanted;
+    psfOutputDriverId_ = wanted;
+    playback_.setChannelAllocation(pluginKnown->allocation);
+    // THE FF9 DRIVER ALONE GIVES 0xFE 10/11/1D/1E THEIR RESERVED-CURSOR MEANING (docs/82); FF7 and FF8
+    // keep the measure-marker reading. This is a property of the OUTPUT driver the user chose.
+    playback_.setReservedVoiceCursor(pluginKnown->akaoVersion == akseq::config::AkaoVersion::V3_2);
+    return currentDriverId_;
+  }
   // THE SAME WRITE THE ACCEPTED DIALOG PERFORMS. A check that set `currentDriverId_` itself would pass even
   // if the path a click takes had no refresh in it, which is the defect being measured.
   if (wanted.empty() || wanted == currentDriverId_) return currentDriverId_;
@@ -6267,6 +6471,7 @@ void MainWindow::onDriverChange(const QString& driverId) {
   if (const akseq::config::MusicSystemDriver* sessionDriver =
           akseq::config::driverById(currentDriverId_)) {
     playback_.setChannelAllocation(sessionDriver->allocation);
+    playback_.setReservedVoiceCursor(sessionDriver->akaoVersion == akseq::config::AkaoVersion::V3_2);
     if (hasSong()) {
       const auto keepBank = playback_.bankWasOverridden()
                                 ? playback_.sharedBank()
@@ -7739,7 +7944,8 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   }
   if (which == QLatin1String("export")) {
     const QString title = songPath_.isEmpty() ? QStringLiteral("101 The Prelude") : QFileInfo(songPath_).completeBaseName();
-    return new ExportDialog(theme_, title, QStringLiteral("PlayStation (SPU)"), playback_.totalSeconds(), this);
+    return new ExportDialog(theme_, title, QStringLiteral("PlayStation (SPU)"), playback_.totalSeconds(),
+                            QString::fromStdString(currentDriverId_), this);
   }
   // THE FF4 INSTRUMENT-MAPPING MODAL, for the same reason the three above exist: the preset the scorer
   // chooses is invisible to every test in the suite. `sample-link`'s 250 checks prove the SCORER ranks

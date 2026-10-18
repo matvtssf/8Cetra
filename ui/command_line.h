@@ -47,6 +47,9 @@ struct CommandLineOptions {
   QCommandLineOption scrollOption{QStringLiteral("uninitialised")};
   QCommandLineOption newSongOption{QStringLiteral("uninitialised")};
   QCommandLineOption outputDriverOption{QStringLiteral("uninitialised")};
+  // THE USER'S OWN DRIVER-BASE DOCUMENT for a non-FF7 PSF export (an FF9 .psf's 0xF0000 prefix
+  // or an ff8.psflib). A check must name the copy it used; the build never ships one.
+  QCommandLineOption driverBaseOption{QStringLiteral("uninitialised")};
   QCommandLineOption exitAfterOption{QStringLiteral("uninitialised")};
   QCommandLineOption restoreOption{QStringLiteral("uninitialised")};
   QCommandLineOption songSwitchOption{QStringLiteral("uninitialised")};

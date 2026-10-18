@@ -151,6 +151,10 @@ class Playback {
   // caller is unchanged. Changing it needs a reload to take effect, which `MainWindow` does by loading the
   // current song again.
   void setChannelAllocation(akseq::config::ChannelAllocation allocation) { allocation_ = allocation; }
+  // WHETHER 0xFE 10/11/1D/1E MEAN FF9'S RESERVED-VOICE CURSOR in this session (docs/82, docs/83 §3).
+  // Set from the OUTPUT driver, never from song content: true for FF9, false for FF7 and FF8 (FF8 does not
+  // use the mechanism; its identically numbered ops have no retail use). Needs a reload to take effect.
+  void setReservedVoiceCursor(bool on) { reservedVoiceCursor_ = on; }
   [[nodiscard]] akseq::config::ChannelAllocation channelAllocation() const { return allocation_; }
   // DYNAMIC-ENGAGEMENT STATE for the VU meters, forwarded from the Player: per-voice status (engaged,
   // live level, the track it serves, steals), the voice a track currently holds, and the notes the
@@ -521,6 +525,7 @@ class Playback {
   int reverbWet_ = 100;
   // The session driver's channel-allocation policy, applied to the Player on the next load (docs/83 §3).
   akseq::config::ChannelAllocation allocation_ = akseq::config::ChannelAllocation::OneToOne;
+  bool reservedVoiceCursor_ = false;
   std::uint64_t mutedMask_ = 0;
   std::string status_ = "audio not started";
   std::string bankName_ = "preview";

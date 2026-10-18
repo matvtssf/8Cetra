@@ -16,6 +16,10 @@ set(AKSEQ_CORE_SOURCES
   src/driver/registry.cpp
   src/driver/builtin_inputs.cpp
   src/driver/builtin_outputs.cpp
+  # THE PSF CONTAINER WRITER for driver output (docs/83 Section 6): a driver returns bytes plus a
+  # declared form; this turns that into a MiniPSF (Overlay) or a self-contained PSF (TextImage,
+  # around the user's own driver base). Separate from the drivers, which never do file I/O.
+  src/driver/psf_writer.cpp
   src/codec/akao/akao_seq.cpp
   src/codec/akao/akao_ff8_import.cpp
   src/codec/akao/akao_ff9_import.cpp

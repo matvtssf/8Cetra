@@ -94,6 +94,12 @@ int main(int argc, char** argv) {
     std::printf("output-driver: %s in force\n", inForce.c_str());
   }
 
+  // THE DRIVER-BASE DOCUMENT for a non-FF7 PSF export (docs/83 §6). Applied after the driver so the check
+  // names the copy it used; ignored by the FF7 host-image path.
+  if (parser.isSet(opts.driverBaseOption)) {
+    window.setOutputDriverBaseForCheck(parser.value(opts.driverBaseOption));
+  }
+
   // THE SONG-LIST MODAL IS SUPPRESSED FOR EVERY CHECK RUN — and the decision is made BEFORE any load,
   // not after: `--rom` opens a ROM (and would open the picker over it) further down, so the flag has to
   // already be set there or a headless run blocks on a modal no one will ever click. Any of the

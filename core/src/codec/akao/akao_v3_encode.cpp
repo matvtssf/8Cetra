@@ -188,11 +188,86 @@ bool isBranch(const Event& event) noexcept {
   return event.raw[0] == 0x06 || event.raw[0] == 0x07 || event.raw[0] == 0x08 || event.raw[0] == 0x09;
 }
 
+// THE TIME BASE OF THE BYTE STREAM. Only notes/ties/rests advance a track's clock, through their delta;
+// commands are instantaneous. A mapped model, however, carries every event's ABSOLUTE tick, and a converted
+// source expresses "nothing playing" as a gap, not as a rest event. Writing the mapped events back to back
+// therefore collapses the song: measured on 105 Vivi's Theme, an 11,696-tick converted timeline (171.9 s)
+// re-imported as 62.1 s with the same note count because its 5,856-tick gaps were never written. This pass
+// makes the written stream's clock match the model by filling every positive gap with explicit-length rests
+// (0xFD, one byte of ticks, chained in chunks of at most 256) and padding each track to its endTick.
+constexpr std::int32_t kMaxRestChunk = 256;  // the explicit form's byte: 0 means 256
+
+// THE DELTA TABLE OF A NOTE/TIE/REST BYTE (docs/02 section 2.16): index = op % 11 for notes 0x00..0x83,
+// (op - 0x84) % 11 for ties 0x84..0x8E, (op - 0x8F) % 11 for rests 0x8F..0x99.
+constexpr std::array<std::uint16_t, 11> kV3DeltaTable{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+
+// How many ticks the written byte itself advances a track's clock. The mapped model carries no
+// deltaTime/duration for a converted song (both fields are 0), so the byte is the only source of truth:
+// deriving it from the model fields would leave the conversion's own durations unaccounted for.
+std::int32_t ticksFromEventByte(const Event& event) noexcept {
+  const std::uint8_t op = event.opcode;
+  if (op <= 0x83) return kV3DeltaTable[op % 11];
+  if (op >= 0x84 && op <= 0x8E) return kV3DeltaTable[(op - 0x84) % 11];
+  if (op >= 0x8F && op <= 0x99) return kV3DeltaTable[(op - 0x8F) % 11];
+  if (op >= 0xF0 && op <= 0xFD) return event.raw[0] == 0 ? 256 : event.raw[0];
+  return 0;  // commands do not advance the clock
+}
+
+void fillTrackGaps(Track& track) {
+  std::vector<Event> filled;
+  filled.reserve(track.events.size() + 8);
+  std::int32_t cursor = 0;
+  const auto appendRest = [&filled](std::int32_t tick, std::int32_t ticks) {
+    Event rest;
+    rest.opcode = 0xFD;  // explicit-length rest: operand byte is ticks (0 = 256)
+    rest.operandBytes = 1;
+    rest.raw[0] = ticks >= kMaxRestChunk ? 0 : static_cast<std::uint8_t>(ticks);
+    rest.category = Category::Rest;
+    rest.mnemonic = "Rest (gap)";
+    rest.tick = tick;
+    rest.deltaTime = ticks;
+    rest.duration = ticks;
+    filled.push_back(rest);
+  };
+  const auto fillTo = [&appendRest](std::int32_t from, std::int32_t to) {
+    std::int32_t at = from;
+    while (at < to) {
+      const std::int32_t chunk = std::min<std::int32_t>(to - at, kMaxRestChunk);
+      appendRest(at, chunk);
+      at += chunk;
+    }
+  };
+  for (const Event& event : track.events) {
+    if (event.opcode == 0xA0) continue;  // the terminator is re-appended after the padding
+    if (event.tick > cursor) {
+      fillTo(cursor, event.tick);
+      cursor = event.tick;
+    }
+    filled.push_back(event);
+    // Notes, ties and rests advance the clock by exactly what their byte says; everything else (0xA0..)
+    // does not advance it at all.
+    cursor += ticksFromEventByte(event);
+  }
+  // PAD TO THE TRACK'S DECLARED END. The END command itself does not advance the clock, so a track whose
+  // last note ends early would otherwise shorten the song.
+  if (track.endTick > cursor) {
+    fillTo(cursor, track.endTick);
+    cursor = track.endTick;
+  }
+  Event end;
+  end.opcode = 0xA0;
+  end.category = Category::End;
+  end.mnemonic = "End";
+  end.tick = cursor;
+  filled.push_back(end);
+  track.events = std::move(filled);
+  track.endTick = cursor;
+}
+
 }  // namespace
 
 Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::AkaoBank* bank,
-                                         const V3EncodeOptions& options) {
-  V3SequenceBlock block;
+                                         const V3EncodeOptions& options) {  V3SequenceBlock block;
   if (options.version != AkaoVersion::V3_1 && options.version != AkaoVersion::V3_2) {
     return fail<V3SequenceBlock>(Code::UnsupportedValue,
                                  "the V3 sequence writer needs VERSION_3_1 or VERSION_3_2, not " +
@@ -214,18 +289,13 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
                                  "the sequence carries " + std::to_string(eventCount) + " events");
   }
 
-  // A track must end with the AKAO terminator (0xA0), and a model built without a byte layout may not
-  // carry one; append it rather than writing a stream a reader walks past.
+  // THE TIME BASE FIRST, THEN THE TERMINATOR. `fillTrackGaps` appends each track's 0xA0 itself (at the
+  // track's final tick) after filling the clock; appending one here too would leave two terminators and
+  // would let a gap-collapsed stream through unchanged.
   std::vector<Track> tracks = sequence.tracks;
-  for (Track& track : tracks) {
-    if (!track.events.empty() && track.events.back().opcode == 0xA0) continue;
-    Event end;
-    end.opcode = 0xA0;
-    end.category = Category::End;
-    end.mnemonic = "End";
-    end.tick = track.events.empty() ? 0 : track.events.back().tick;
-    track.events.push_back(end);
-    ++eventCount;
+  for (std::size_t t = 0; t < tracks.size(); ++t) {
+    fillTrackGaps(tracks[t]);
+    eventCount = eventCount + 1;  // the appended END
   }
 
   // The A1 / FE 0A rewrite: a program becomes the absolute art id of the articulation the bank selects.

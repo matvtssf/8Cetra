@@ -51,6 +51,34 @@ unlock the link — report the `LNK1104` instead (AGENTS.md §7, §9).
 - Cleanup executed: ~5.6 GB reclaimed (dist rotation to newest, stale build trees, root `.obj`, quarantined
   root audio, archived docs). `scratch/` is retained because its large traces are cited evidence.
 
+## Where the output-driver round stands (started 2026-10-18)
+
+The user's request: enable FF8/FF9 **output** drivers, start using the dynamic channel-priority output system,
+make the VU meters show which dynamic channels are engaged, map converted effects to the target driver's
+vocabulary, and keep input/output drivers modular so third parties can add their own (GBA, PSX FF5/6, FFOrigins,
+DS FF3/4). `docs/83` is the design of record; `docs/84` is the third-party driver guide.
+
+Landed so far (commits `a342219`, `ef37b6b`):
+
+- the plugin contract (`core/include/akseq/driver/`): InputDriver/OutputDriver, registry with duplicate-id
+  refusal, FF8/FF9/FF7 input adapters over the tested importers, the FF7 output adapter;
+- `PlayerOptions::allocation` + the `VoiceStatus`/`voiceOfTrack`/`dynamicDrops` getters the meters read;
+- the VU strip's dynamic-engagement display (track number per voice in dynamic mode, accent for a relocated
+  voice, mapping/drops tooltip), fed from Playback/Player, with OneToOne rendering unchanged;
+- `onDriverChange` applies the session driver's allocation policy and reloads the open Player;
+- `psfinfo --ff9-extract-base` (the user's own 0xF0000 driver prefix, so the FF9 writer can compose a
+  self-contained file around it);
+- the Export dialog's output-driver selector over `driver::outputDrivers()` and the dispatch in `exportPsfTo`.
+
+In flight (do not assume done until the commits and the verification doc say so): the dynamic
+channel-priority allocator in the Player, and the FF8/FF9 effect map + V3.x encoder + output drivers. The
+capability table (`config/driver.h`) still marks FF8/FF9 `Future` and stays that way until their output paths
+are verified; the dialogs filter on it.
+
+Not in this round: dynamic `.dll` plugin loading, a richer interchange model, FF8/FF9 instrument key-split
+rebuild on export (converted songs export one articulation per program), and drum-kit translation for native
+FF7 sources.
+
 ## Verification bar
 
 AGENTS.md §7 is the contract: zero warnings in `ui/`, every ctest listed by `ctest -N` green (every `gate_`

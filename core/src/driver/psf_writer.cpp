@@ -1,0 +1,163 @@
+// Akao Sequencer — the PSF container writer for output drivers (docs/83 §6).
+#include "akseq/driver/psf_writer.h"
+
+#include "akseq/codec/akao/akao_ff8_import.h"
+#include "akseq/psf/psf_file.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::driver {
+namespace {
+
+using base::Code;
+using base::Error;
+using base::Result;
+
+constexpr std::size_t kPsxExeHeaderSize = 0x800;  // NOT psf::kHeaderSize (that is the 16-byte container)
+constexpr std::size_t kFf9DriverBaseBytes = 0xF0000;
+
+base::Result<PsfWriteResult> fail(Code code, std::string detail) {
+  return Result<PsfWriteResult>{PsfWriteResult{}, Error{code, std::move(detail), 0}};
+}
+
+void putLe32(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t value) {
+  bytes[at + 0] = static_cast<std::uint8_t>(value & 0xFF);
+  bytes[at + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+  bytes[at + 2] = static_cast<std::uint8_t>((value >> 16) & 0xFF);
+  bytes[at + 3] = static_cast<std::uint8_t>((value >> 24) & 0xFF);
+}
+
+// A PS-X EXE image whose text is the overlay at VMA 0x80100000.
+//
+// A miniPSF's entry point and stack live in its library (psf::flatten takes them from the deepest
+// library), so this header's PC/SP are not what starts the file; they are set to the overlay's own
+// address so the image is self-describing if anything inspects it. The text address and size ARE load-
+// bearing: flatten() places this text at textVma, and `interpret` expects an FF8 overlay there.
+std::vector<std::uint8_t> makeOverlayExe(std::span<const std::uint8_t> overlay) {
+  std::vector<std::uint8_t> exe(kPsxExeHeaderSize + overlay.size(), 0);
+  const char magic[] = "PS-X EXE";
+  std::copy_n(magic, 8, exe.begin());
+  putLe32(exe, 0x10, 0x80100000u);                    // initial PC
+  putLe32(exe, 0x18, 0x80100000u);                    // text VMA: the FF8 overlay address
+  putLe32(exe, 0x1C, static_cast<std::uint32_t>(overlay.size()));
+  putLe32(exe, 0x30, 0x801FFF00u);                    // initial SP (unused by the library's entry)
+  const std::string region = "Sony Computer Entertainment Inc.";
+  std::copy(region.begin(), region.end(), exe.begin() + 0x4C);
+  std::copy(overlay.begin(), overlay.end(), exe.begin() + static_cast<std::ptrdiff_t>(kPsxExeHeaderSize));
+  return exe;
+}
+
+// Apply the caller's tag overrides on top of whatever container the form produced. `set` replaces an
+// existing key and appends a missing one.
+void applyTags(psf::Psf& psf, const std::map<std::string, std::string>& tags) {
+  if (tags.empty()) return;
+  // _lib IS NOT A COSMETIC TAG: it names the companion that supplies the driver, and the DRIVER owns that
+  // fact (OutputResult::libraryName). A caller-supplied _lib is ignored rather than allowed to point the
+  // file at the wrong library -- the export dialog's tags are title/artist/comment/length/fade only.
+  std::optional<std::string> library;
+  if (auto existing = psf.tags.find("_lib")) library = *existing;
+  for (const auto& [name, value] : tags) {
+    if (name == "_lib") continue;
+    psf.tags.set(name, value);
+  }
+  if (library) psf.tags.set("_lib", *library);
+  psf::rebuildTagSection(psf);
+}
+
+Result<std::vector<std::uint8_t>> serialise(psf::Psf& psf) {
+  psf::WriteOptions options;
+  // The program changed, so it must be recompressed and the CRC recomputed.
+  options.preserveOriginalProgram = false;
+  return psf::serialize(psf, options);
+}
+
+}  // namespace
+
+base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
+  if (request.driver == nullptr) return fail(Code::UnsupportedValue, "writePsf: no output driver");
+  if (request.outputPath.empty()) return fail(Code::Io, "writePsf: no output path");
+  if (request.song.sequence == nullptr) return fail(Code::UnsupportedValue, "writePsf: no song");
+
+  auto encoded = request.driver->encode(request.song);
+  if (!encoded.ok()) return Result<PsfWriteResult>{PsfWriteResult{}, encoded.error};
+  OutputResult& output = encoded.value;
+  if (output.bytes.empty()) {
+    return fail(Code::CorruptHeader, "writePsf: the driver produced no bytes");
+  }
+
+  psf::Psf container;
+  switch (output.form) {
+    case OutputForm::SequenceBlock:
+      // The FF7 host-image path is `edit::exportSong`: it patches a container the user already has, and
+      // this request carries no host image. Refusing is the honest answer; a second FF7 writer would be
+      // exactly the drift the plugin contract exists to prevent.
+      return fail(Code::UnsupportedValue,
+                  "writePsf: a SequenceBlock output is written by the host-image export path, not here");
+
+    case OutputForm::Overlay: {
+      if (output.libraryName.empty()) {
+        return fail(Code::CorruptHeader,
+                    "writePsf: an Overlay output names no library; the file could not play");
+      }
+      container.header.version = psf::kPsf1Version;
+      container.exe = makeOverlayExe(output.bytes);
+      container.tags.set("_lib", output.libraryName);
+      if (!container.tags.find("title")) container.tags.set("title", "exported song");
+      psf::rebuildTagSection(container);
+      break;
+    }
+
+    case OutputForm::TextImage: {
+      if (request.templatePath.empty()) {
+        return fail(Code::UnsupportedValue,
+                    "writePsf: a self-contained output needs the user's own document as the driver base");
+      }
+      auto chain = psf::loadChain(request.templatePath);
+      if (!chain.ok()) return Result<PsfWriteResult>{PsfWriteResult{}, chain.error};
+      auto flat = psf::flatten(chain.value);
+      if (!flat.ok()) return Result<PsfWriteResult>{PsfWriteResult{}, flat.error};
+      if (flat.value.image.size() < kFf9DriverBaseBytes) {
+        return fail(Code::CorruptHeader,
+                    "writePsf: the template is shorter than the 0xF0000-byte driver base");
+      }
+      std::vector<std::uint8_t> image(flat.value.image.begin(),
+                                     flat.value.image.begin() +
+                                         static_cast<std::ptrdiff_t>(kFf9DriverBaseBytes));
+      image.insert(image.end(), output.bytes.begin(), output.bytes.end());
+      auto made = psf::makeSelfContained(chain.value.back(), chain.value.front(), flat.value, image);
+      if (!made.ok()) return Result<PsfWriteResult>{PsfWriteResult{}, made.error};
+      container = std::move(made.value);
+      break;
+    }
+  }
+
+  applyTags(container, request.tags);
+  if (output.form != OutputForm::TextImage) {
+    // Overlay: the container was built here and its tag section rebuilt above; serialise() carries the
+    // section verbatim, so a mismatch would silently write the old text.
+    psf::rebuildTagSection(container);
+  }
+
+  auto bytes = serialise(container);
+  if (!bytes.ok()) return Result<PsfWriteResult>{PsfWriteResult{}, bytes.error};
+
+  std::ofstream out(request.outputPath, std::ios::binary | std::ios::trunc);
+  if (!out) return fail(Code::Io, "writePsf: cannot open " + request.outputPath.string());
+  out.write(reinterpret_cast<const char*>(bytes.value.data()),
+            static_cast<std::streamsize>(bytes.value.size()));
+  if (!out) return fail(Code::Io, "writePsf: write failed for " + request.outputPath.string());
+
+  PsfWriteResult result;
+  result.outputPath = request.outputPath;
+  result.form = output.form;
+  result.report = std::move(output.report);
+  return Result<PsfWriteResult>{std::move(result), Error{}};
+}
+
+}  // namespace akseq::driver

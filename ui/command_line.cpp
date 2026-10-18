@@ -266,6 +266,14 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Put this driver in force for the run (e.g. ff5), as the Song Info pane's change does."),
       QStringLiteral("id"));
   parser.addOption(opts.outputDriverOption);
+  // THE DRIVER-BASE DOCUMENT for a non-FF7 export (docs/83 §6): FF8 composes around the user's
+  // ff8.psflib, FF9 around any real FF9 document's 0xF0000 driver prefix. Required by the export
+  // check for ff8/ff9, ignored by ff7.
+  opts.driverBaseOption = QCommandLineOption(
+      QStringLiteral("driver-base"),
+      QStringLiteral("Driver-base document for a non-FF7 PSF export (FF9 .psf or ff8.psflib)."),
+      QStringLiteral("path"));
+  parser.addOption(opts.driverBaseOption);
   // Exit by itself after N milliseconds.
   //
   // THIS EXISTS BECAUSE ITS ABSENCE MADE EVERY SMOKE TEST HANG. `--rail`, `--track` and `--report` only

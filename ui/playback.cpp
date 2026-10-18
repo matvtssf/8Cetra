@@ -969,6 +969,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // THE OUTPUT DRIVER'S ALLOCATION POLICY (docs/83 §3): FF8/FF9 are lowest-priority dynamic channels,
   // FF7 is one-to-one. The shell sets this from the session driver before calling load.
   options.allocation = allocation_;
+  options.reservedVoiceCursor = reservedVoiceCursor_;
 
   player_ = std::make_unique<akseq::play::Player>(seq, options);
   renderTarget_.self = this;

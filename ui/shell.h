@@ -753,6 +753,13 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] akseq::edit::ImageRewrite psfBankRewrite();
   // Export to a path the caller already has: the shipping body, without the dialog.
   bool exportPsfTo(const QString& hostPsf, const QString& outPath, QString* error);
+  // THE PLUGIN-WRITER PATH (docs/83 §6): encode through the session's output driver and let
+  // `driver::writePsf` build the container. Used for every output driver that is not FF7's host-image
+  // writer; `driverId` is resolved through `driver::outputDriverById`.
+  bool exportPsfWithOutputDriver(const QString& driverId, const QString& outPath, QString* error);
+  // The user's own driver-base document, remembered across exports: an FF9 `.psf` (its 0xF0000 prefix is
+  // the driver + boot patch) or an FF8 `.psflib`. Never shipped or copied into a build.
+  QString outputDriverBasePath_;
   // THE BUTTON'S OWN PATH: resolve the host, ask where it goes, then run `exportPsfTo`. Factored out of
   // the button's slot so the check below can drive the same path with the save picker pre-answered.
   bool exportPsfInteractive(QString* error);
@@ -902,6 +909,8 @@ class MainWindow : public QMainWindow {
   // output driver changes, and a stub that set the id alone would measure nothing. Returns the driver id that
   // ended up in force, or empty when the id is not a `Current` driver this build can run.
   [[nodiscard]] std::string setOutputDriverForCheck(const QString& driverId);
+  // CHECK SEAM: the user's own driver-base document for a non-FF7 PSF export.
+  void setOutputDriverBaseForCheck(const QString& path);
   // The write itself, separated from the modal so the check and the click share one body: a check that set
   // `currentDriverId_` on its own could pass while the path a user takes did nothing.
   void onDriverChange(const QString& driverId);
@@ -1156,6 +1165,10 @@ class MainWindow : public QMainWindow {
   // pane's engine badge and the export/mapping paths need to know what the music came from. It is not a
   // driver this build can play.
   std::string driverId_ = "ff7";
+  // THE OUTPUT DRIVER LAST CHOSEN IN THE EXPORT DIALOG (docs/83 §6). The session driver seeds it; a
+  // per-export override wins. xportPsfTo dispatches on it (ff7 = host-image patch, then the FF8/FF9
+  // data writers once their encoders are registered).
+  std::string psfOutputDriverId_ = "ff7";
   // THE DRIVER THE SEQUENCER IS IN — the Song Info pane's "Current Driver System" row, which its Change
   // button sets through `driver_change_dialog.h`. Only a `DriverStatus::Current` driver can be selected, so
   // this is always one this build can actually play, and `runningDriver()` resolves it before falling back.
