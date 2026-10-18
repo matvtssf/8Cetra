@@ -146,12 +146,12 @@ app still never ships or embeds Square's driver: every byte of the base comes fr
 | Explicit override still wins | `--output-driver ff7` on FF9 105; `--output-driver ff9` on the FF7 Prelude | first restores `mask=0x000F80`; second plays dynamically and exports FF9 with `--driver-base` |
 | The translation controller only opens when needed | `--selftest-ui` on FF8 102 / FF9 105, then the same songs with `--output-driver ff7` | FF8: `mapping modal: skipped: FF8 -> FF8 needs no translation (PASS)`; FF9: `... FF9 -> FF9 needs no translation (PASS)`; forced FF7 target: `... shown: cross-system translation to FF7 needs instrument mapping`; a native FF7 source: `not applicable`; and `output target: source=ff9 rule=ff9 target=ff7 session=ff7 ... PASS` records the override honestly |
 | Song List offers FF9 and suggests by song | `--shot-dialog songlist` | looked at [songlist-ff9-target.png](images/songlist-ff9-target.png): DRIVER MODE `FINAL FANTASY IX`, AKAO `VERSION_3_2`, TARGET DRIVER `FINAL FANTASY IX`, "PLAYABLE. 24 HARDWARE CHANNELS; AKAO VERSION_3_2." |
-| Tests | `ctest --test-dir build-ui` | every test listed by `ctest -N` green, `gate_` included |
+| Tests | `ctest --test-dir build-ui` | every test listed by `ctest -N` green, `gate_` included; the final clean-tree run at `e7281d3` (see Packaging) was **103/103 passed** with the fixtures present |
 | New unit checks | `player_dynamic_alloc` 244 checks (was 205), `plugin_registry` 54 (was 42), `ff8_import` 283, `ff9_import` 2424 | 0 failures |
-| Selftests | `tools/selftests_all.ps1 -BuildDir build-ui` | 10 run, 0 failed, 0 skipped |
+| Selftests | `tools/selftests_all.ps1 -BuildDir build-ui` | 10 run, 0 failed, 0 skipped — re-run against the **packaged** `8Cetra.exe` with the same result |
 | Strings | `--ui-strings --locale en/ja` | 65 of 65 resolved in both |
 | Warnings | `cmake --build build-ui` | zero new warnings |
-| Packaging | `tools/package_dist.ps1 -BuildDir build-ui` | `dist/8Cetra/8Cetra.exe` SHA-256 `E96E03CE…A2A2E772` equals the built `build-ui/ui/akseq-qt.exe`; the package zip (`dist/8Cetra-b8248a2-win64.zip`, SHA-256 `67C6B722…8874ED8E`) matches its `.sha256`. The packaged exe was then re-run: FF9 default reports the target PASS, dynamic mask `0x00001F`, and its no-flag FF9 export writes the same 223,168-byte self-contained PSF. |
+| Packaging | a **detached worktree at `e7281d3`** (the pushed commit, with the fixture sets copied in) was built and packaged, because the shared working tree held another round's in-flight edits at that moment; those edits were not touched, committed or packaged | `dist/8Cetra/8Cetra.exe` SHA-256 `199B19C7…43CF2F8`; `dist/8Cetra-e7281d3-win64.zip` SHA-256 `3145F8E0…6B5189AC` matches its `.sha256`. The **shipped** exe was then re-run: `mapping modal: skipped: FF8 -> FF8 needs no translation (PASS)`, `… FF9 -> FF9 needs no translation (PASS)`, forced FF7 target `mapping modal: would show for an FF7 target (suppressed in this headless run)` with `rule=ff9 target=ff7 … PASS`, and its no-flag FF9 export still writes a self-contained PSF. |
 
 ## 6. Honest limits
 
