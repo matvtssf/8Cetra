@@ -312,6 +312,9 @@ struct Ff6ConvertOptions {
   // THE HEADER'S 16-BIT ID AT 0x04. 0 is not a song index and an exported PSF with one does not play, so
   // the default keeps it non-zero and the import passes the source ordinal.
   int songId = 1;
+
+  // Which CPU-controlled branch to take (0 = StopAndReport, 1 = Tier 1 loop, 2 = Tier 2 gate 1, 3 = Tier 3 gate 2).
+  int cpuJumpBranch = 0;
 };
 
 // --- the conversion census -------------------------------------------------------------------

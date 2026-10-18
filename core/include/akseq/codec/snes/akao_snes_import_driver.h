@@ -121,6 +121,9 @@ struct SnesImportOptions {
   // as its program numbers because the replaced soundbank maps those sample IDs to its articulations.
   // When false (Arrange to Driver / map to FF7), instrumentMapping translates sample IDs to FF7 programs.
   bool replaceSoundbank = false;
+
+  // Which CPU-controlled branch to take for drivers with dynamic phase jumps (e.g. FF6 $FC)
+  int cpuJumpBranch = 0;
 };
 
 // THE CONTRACT. Every method is pure with respect to the application: the same bytes and options must give

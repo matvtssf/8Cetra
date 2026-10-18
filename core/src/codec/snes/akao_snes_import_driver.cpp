@@ -71,6 +71,7 @@ Ff6ConvertOptions ff6Options(const SnesImportOptions& o) {
   out.deriveReverbFromEcho = o.deriveReverbFromEcho;
   out.arrange = o.arrange;
   out.replaceSoundbank = o.replaceSoundbank;
+  out.cpuJumpBranch = o.cpuJumpBranch;
   return out;
 }
 

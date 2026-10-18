@@ -112,6 +112,47 @@ int main() {
   // per-track loops in the PLAYER.
   check(gausAgains > 0 && gausUntils == 0,
         "118 Gau (equal cycles, offset loop points) stays on LoopAgain: a count cannot fix a phase offset");
+
+  // ---- DANCING MAD MULTI-TIER CPU JUMP BRANCHING ----------------------------------------------------
+  //
+  // Dancing Mad (song 20) carries two $FC gates per track (16 total).
+  // Branch 1 (Fall-through): decodes Tier 1 and loops at tick 4998.
+  // Branch 2 (Gate 1): takes first $FC and decodes Tier 2.
+  // Branch 3 (Gate 2): takes second $FC and decodes Tier 3.
+  {
+    akseq::codec::snes::Ff6ConvertOptions optTier1;
+    optTier1.cpuJumpBranch = 1;
+    const auto conv1 = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 20, optTier1);
+
+    akseq::codec::snes::Ff6ConvertOptions optTier2;
+    optTier2.cpuJumpBranch = 2;
+    const auto conv2 = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 20, optTier2);
+
+    akseq::codec::snes::Ff6ConvertOptions optTier3;
+    optTier3.cpuJumpBranch = 3;
+    const auto conv3 = akseq::codec::snes::decodeFf6RomSongToFf7(rom, 20, optTier3);
+
+    std::printf("    Dancing Mad notes: Tier1=%zu, Tier2=%zu, Tier3=%zu\n",
+                conv1.ok() ? conv1.value.noteCount : 0,
+                conv2.ok() ? conv2.value.noteCount : 0,
+                conv3.ok() ? conv3.value.noteCount : 0);
+    check(conv1.ok(), "Dancing Mad Tier 1 (fall-through loop) decodes cleanly");
+    if (conv1.ok()) {
+      check(conv1.value.noteCount > 200, "Dancing Mad Tier 1 has full note count (>200 notes)");
+      check(conv1.value.tracks.size() == 8, "Dancing Mad Tier 1 decodes all 8 tracks");
+    }
+    check(conv2.ok(), "Dancing Mad Tier 2 (Gate 1 branch) decodes cleanly");
+    if (conv2.ok()) {
+      check(conv2.value.noteCount > 100, "Dancing Mad Tier 2 has notes");
+      check(conv2.value.tracks.size() == 8, "Dancing Mad Tier 2 decodes 8 tracks");
+    }
+
+    check(conv3.ok(), "Dancing Mad Tier 3 (Gate 2 branch) decodes cleanly");
+    if (conv3.ok()) {
+      check(conv3.value.noteCount > 50, "Dancing Mad Tier 3 has notes");
+    }
+  }
+
   if (g_failures == 0) std::printf("ff6_loop_structure: PASS\n");
   else std::printf("ff6_loop_structure: %d FAILURE(S)\n", g_failures);
   return g_failures == 0 ? 0 : 1;

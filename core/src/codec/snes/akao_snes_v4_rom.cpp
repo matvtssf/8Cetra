@@ -260,7 +260,9 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
         "song index " + std::to_string(songIndex) + " is outside the " +
             std::to_string(probe.songCount) + " this image offers");
   }
-  auto decoded = decodeFf6RomSong(rom, song, Ff6DecodeOptions{}, probe.driverRomBase);
+  Ff6DecodeOptions decodeOptions;
+  decodeOptions.cpuJumpBranch = options.cpuJumpBranch;
+  auto decoded = decodeFf6RomSong(rom, song, decodeOptions, probe.driverRomBase);
   if (!decoded.ok()) {
     return failed<akseq::codec::akao::Sequence>(decoded.error.code, decoded.error.detail);
   }

@@ -336,6 +336,7 @@ struct SongData {
   Collection collection;               // FF9 has exactly one per song (docs/72 §6)
   std::array<ArtInfo, kArtSpace> arts{};  // ABSOLUTE art ids: the collection's records live at
                                           // [startArt, startArt+nArts) (docs/72 §2)
+  bool branchConditionalJumps = false;
 };
 
 int popcount32(std::uint32_t value) {
@@ -1471,9 +1472,15 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
         } else if (d.sub == 0x07) {
           // FE 07 <cond> <s16>: the CPU-conditional jump. The corpus's 34 events are all the same
           // shape and sit immediately before an FE 06 loop-back, and every candidate displacement base
-          // terminates every track (docs/71 §5). The converter consumes the five bytes and FALLS
-          // THROUGH - the conservative reading - and counts the event so a future trace can settle it.
+          // terminates every track (docs/71 §5).
           result.conditionalJumps++;
+          if (song.branchConditionalJumps && d.operandBytes >= 3) {
+            const std::int16_t rel = les16(d.payload.data() + 1);
+            const std::uint32_t target =
+                static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 2) + rel);
+            pc = target;
+            continue;
+          }
         } else if (d.sub == 0x06) {
           const std::int16_t rel = les16(d.payload.data());
           const std::uint32_t target = static_cast<std::uint32_t>(static_cast<std::int64_t>(pc + 2) + rel);
@@ -2027,6 +2034,7 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
         Ff9Import{}, Error{Code::NoSequence, "the image has no AKAO sequence+collection at the FF9 VMAs", 0}};
   }
   SongData song;
+  song.branchConditionalJumps = options.branchConditionalJumps;
   if (!parseSong(image, imageVma, song)) {
     return Result<Ff9Import>{
         Ff9Import{}, Error{Code::NoSequence, "the image is an FF9 image but its sequence/collection did not parse", 0}};

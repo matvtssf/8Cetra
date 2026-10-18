@@ -355,6 +355,8 @@ struct Ff6Track {
   // THE TRACK IS INCOMPLETE AND SAYS SO; the caller must not present it as whole.
   bool stoppedOnCpuJump = false;
   bool budgetExhausted = false;
+  int cpuJumpSites = 0;
+  std::vector<std::uint32_t> cpuJumpDestinations;
 };
 
 struct Ff6Tables {
@@ -412,6 +414,7 @@ struct Ff6Song {
   // rather than trust a comment.
   int adsrWrites = 0;
   bool gainSeen = false;
+  int cpuJumpSites = 0;
 
   std::size_t noteCount = 0;
   std::size_t restCount = 0;
@@ -458,6 +461,12 @@ struct Ff6DecodeOptions {
   // An event budget per track. A desynchronised walk can run away, and a bound turned into a recorded
   // `BudgetExhausted` is honest where an unbounded one is a hang. Zero means "the default".
   std::size_t maxEventsPerTrack = 0;
+  // Which CPU-controlled branch to take:
+  // 0 = stop on first $FC and report (default / legacy)
+  // 1 = fall through $FC (do not take jump; loops Tier 1)
+  // 2 = take first $FC gate (branches into Tier 2)
+  // 3 = take first and second $FC gate (branches into Tier 3)
+  int cpuJumpBranch = 0;
 };
 
 // Decode one song from the ROM. The driver's own tables are read from the cartridge's copy when one has

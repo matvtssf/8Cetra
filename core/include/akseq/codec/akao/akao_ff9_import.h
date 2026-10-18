@@ -299,6 +299,9 @@ struct Ff9ImportOptions {
   // `kMaxModelTracks` (32) and all source parts are kept — the user's "keeping the tracks". Values above
   // 32 are clamped by the importer.
   int maxModelTracks = 24;
+
+  // Whether to take CPU conditional jumps (FE 07), e.g. for boss battle phase transitions (song 416 Final Battle)
+  bool branchConditionalJumps = false;
 };
 
 // Convert one FF9 image. `imageVma` is the flattened image's load address (`Program::loadVma`, normally

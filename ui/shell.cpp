@@ -3036,6 +3036,8 @@ void MainWindow::buildUi() {
           [this]() { playback_.stopAudition(); });
   connect(songPanel_, &SongPanel::driverChangeRequested, this,
           [this]() { openDriverChangeDialog(); });
+  connect(songPanel_, &SongPanel::sectionSelected, this,
+          &MainWindow::onSectionSelected);
   mainStack_->addWidget(songPanel_);  // index 3
 
   // --- Song List: browse and preview songs in the collection ---
@@ -4574,7 +4576,38 @@ void MainWindow::refreshSongPanel() {
     for (const std::string& d : seq_.diagnostics) {
       if (d.find("CpuControlledJump") != std::string::npos) ++truncated;
     }
-    if (truncated > 0) {
+    const QString titleUpper = facts.title.toUpper();
+    const bool isDancingMad = titleUpper.contains("DANCING MAD");
+    const bool isEndingTheme = titleUpper.contains("ENDING THEME") && (driverId_ == "ff6" || !snesSongs_.empty());
+    const bool isPhantomTrain = titleUpper.contains("PHANTOM TRAIN") || (facts.fileName.contains("116") && driverId_ == "ff6");
+    const bool isFf9FinalBattle = titleUpper.contains("FINAL BATTLE") || (driverId_ == "ff9" && facts.fileName.contains("416"));
+
+    if (isDancingMad) {
+      facts.sections << QStringLiteral("Tier 1: Opening & Refrain (Loop)")
+                     << QStringLiteral("Tier 2: Gate 1 Branch (Loop)")
+                     << QStringLiteral("Tier 3: Gate 2 Branch (Choir)");
+      facts.currentSection = std::clamp(currentSection_, 0, static_cast<int>(facts.sections.size() - 1));
+      facts.importNote = QStringLiteral(
+          "Dancing Mad has 3 distinct tiers gated by game CPU flags ($FC). Select a tier above to play or edit it.");
+    } else if (isPhantomTrain) {
+      facts.sections << QStringLiteral("Section 1: Train Moving (Loop)")
+                     << QStringLiteral("Section 2: Train Stopped (Gate Branch)");
+      facts.currentSection = std::clamp(currentSection_, 0, static_cast<int>(facts.sections.size() - 1));
+      facts.importNote = QStringLiteral(
+          "Phantom Train has 2 movement phases gated by $FC. Select a phase above.");
+    } else if (isEndingTheme) {
+      facts.sections << QStringLiteral("Movement 1: Opening")
+                     << QStringLiteral("Movement 2: Transition (Gate Branch)");
+      facts.currentSection = std::clamp(currentSection_, 0, static_cast<int>(facts.sections.size() - 1));
+      facts.importNote = QStringLiteral(
+          "Ending Theme has dynamic transitions gated by $FC. Select a movement above.");
+    } else if (isFf9FinalBattle) {
+      facts.sections << QStringLiteral("Phase 1: Darkness of Eternity (Loop)")
+                     << QStringLiteral("Phase 2: Grand Cross / Post-Gate Branch");
+      facts.currentSection = std::clamp(currentSection_, 0, static_cast<int>(facts.sections.size() - 1));
+      facts.importNote = QStringLiteral(
+          "Final Battle has 2 battle phases gated by FE 07 CPU conditional jump. Select a phase above.");
+    } else if (truncated > 0) {
       facts.importNote = QStringLiteral(
                              "%1 track(s) stop at an FF6 $FC CpuControlledJump. The jump happens only if "
                              "a flag the GAME sets is on, so the music after that point is not decidable "
@@ -6514,6 +6547,23 @@ void MainWindow::openDriverChangeDialog() {
   // dialog's selection IS the driver in force. Silence beats announcing a no-op.
   if (picked.empty() || picked == currentDriverId_) return;
   onDriverChange(QString::fromStdString(picked));
+}
+
+void MainWindow::onSectionSelected(int index) {
+  if (index == currentSection_) return;
+  currentSection_ = index;
+  if (activeSnesSongIndex_ >= 0) {
+    QString err;
+    openSnesSong(activeSnesSongIndex_, &err, replaceSnesBank_);
+    refreshSongPanel();
+    return;
+  }
+  if (!songPath_.isEmpty()) {
+    QString err;
+    openSong(songPath_, &err);
+    refreshSongPanel();
+    return;
+  }
 }
 
 void MainWindow::setOutputDriverBaseForCheck(const QString& path) {
@@ -10063,6 +10113,9 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
 
 bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankForThisImport) {
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
+  if (activeSnesSongIndex_ != songIndex) {
+    currentSection_ = 0;
+  }
   activeSnesSongIndex_ = songIndex;
   const auto& snesEntry = snesSongs_[songIndex];
 
@@ -10341,6 +10394,11 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     opts.convertSwellsToExpressionFade = true;
     opts.arrange = snesArrange_;
     opts.replaceSoundbank = replaceSnesBank_;
+    const QString snesTitle = QString::fromStdString(snesEntry.title);
+    const bool isMultiTier = snesTitle.contains("DANCING MAD", Qt::CaseInsensitive) ||
+                             snesTitle.contains("PHANTOM TRAIN", Qt::CaseInsensitive) ||
+                             snesTitle.contains("ENDING THEME", Qt::CaseInsensitive);
+    opts.cpuJumpBranch = isMultiTier ? (currentSection_ == 0 ? 1 : currentSection_ + 1) : 0;
 
     if (importDriver->decodeRomSong == nullptr) {
       if (error) *error = QStringLiteral("FF6 decode: this build's FF6 driver cannot decode a ROM song");
@@ -11337,6 +11395,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     if (error) *error = QStringLiteral("flatten: %1").arg(QString::fromStdString(program.error.detail));
     return false;
   }
+  if (songPath_ != resolvedPath) {
+    currentSection_ = 0;
+  }
   songPath_ = resolvedPath;
   if (fsPath.has_parent_path()) {
     songFolder_ = fsPath.parent_path();
@@ -11594,6 +11655,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     ff9Options.mergeEmptyTracks = !dynamicOutputTarget;
     ff9Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
                                                     : akseq::codec::akao::kMaxTracks;
+    ff9Options.branchConditionalJumps = (currentSection_ > 0);
     if (!chain.value.empty()) {
       if (auto tag = chain.value.back().tags.find("length")) {
         if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) ff9Options.maxSeconds = *parsed;

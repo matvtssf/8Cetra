@@ -937,35 +937,42 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         case 0xFA: break;                                              // ZeroCpuSharedCounter
         case 0xFB: break;                                              // IgnoreMasterVolume
         case 0xFC: {                                                   // CpuControlledJump
-          // THE OPERAND IS A REAL DESTINATION. WHAT IS NOT IN THE SEQUENCE IS THE DECISION.
-          //
-          // An earlier version of this comment called the operand "a slot selector, not an address", and
-          // that was WRONG. docs/51 section 1.1 reads the handler at ARAM $1759 (ROM 0x051C69) and finds
-          // the operand added to the relocation delta exactly as `$F6`'s is: the destination IS nameable.
-          // What cannot be resolved is the CONDITION -- `mov a $8f / and a $dd / beq`, i.e. jump when bit
-          // `voice` of dp $DD is set AND CLEAR IT. The game CPU writes dp $DD and the driver image contains
-          // no initialisation of it, so the sequence does not say whether the jump is taken.
-          //
-          // THE LIVE WITNESS, which is what makes this a fact rather than a reading of code: of the 166
-          // snapshots exactly two -- the same file twice, `116 The Phantom Train.spc` and `ff6-116.spc` --
-          // have dp $DD nonzero, and it is $FF: all eight gate bits set. Song 116's tracks 0-3 are four
-          // rests, an `$FC` and an `$F6` back, so the fixture catches the mechanism in the act.
-          //
-          // SO THE TRACK STOPS, and it stops for the honest reason: the destination would be a guess about
-          // WHICH of the song's regions this play is in. `loops` measured Dancing Mad's structure in full
-          // (16 `$FC` sites, two per track, gating a first region and then a second) and the app must not
-          // present that song as one song with one loop.
-          track.end = Ff6TrackEnd::CpuJump;
-          track.stoppedOnCpuJump = true;
-          track.endRomAddress = pc;
-          addDiagnostic(out, "track " + std::to_string(t) +
-                                 ": stopped at an $FC CpuControlledJump at ROM 0x" +
-                                 std::to_string(pc) +
-                                 " — the destination is a real address, but whether the jump is TAKEN is a "
-                                 "bit in dp $DD that the GAME CPU writes and the sequence never contains, "
-                                 "so this track's music after this point is not decidable from the ROM "
-                                 "alone (docs/51)");
-          done = true;
+          const std::uint32_t destination = relo(0, 1);
+          track.cpuJumpSites++;
+          track.cpuJumpDestinations.push_back(destination);
+          out.cpuJumpSites++;
+
+          if (options.cpuJumpBranch == 0) {
+            track.end = Ff6TrackEnd::CpuJump;
+            track.stoppedOnCpuJump = true;
+            track.endRomAddress = pc;
+            addDiagnostic(out, "track " + std::to_string(t) +
+                                   ": stopped at an $FC CpuControlledJump at ROM 0x" +
+                                   std::to_string(pc) +
+                                   " — the destination is a real address, but whether the jump is TAKEN is a "
+                                   "bit in dp $DD that the GAME CPU writes and the sequence never contains, "
+                                   "so this track's music after this point is not decidable from the ROM "
+                                   "alone (docs/51)");
+            done = true;
+            break;
+          } else if (options.cpuJumpBranch == 1) {
+            // Fall through: treat CPU bit as 0, continue to the section's loop
+            pc += 3;
+            continue;
+          } else if (options.cpuJumpBranch == 2) {
+            // Take gate 1, fall through on gate 2
+            if (track.cpuJumpSites == 1) {
+              pc = destination;
+              continue;
+            } else {
+              pc += 3;
+              continue;
+            }
+          } else if (options.cpuJumpBranch >= 3) {
+            // Take gate 1 and gate 2
+            pc = destination;
+            continue;
+          }
           break;
         }
         case 0xFD: case 0xFE: case 0xFF:                               // End (duplicated)

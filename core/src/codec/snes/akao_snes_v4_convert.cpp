@@ -1643,6 +1643,11 @@ std::size_t adsrSlotEvents = 0;
     }
   }
 
+  if (song.cpuJumpSites > 0) {
+    seq.diagnostics.push_back("song has " + std::to_string(song.cpuJumpSites) +
+                              " $FC CpuControlledJump site(s) across tracks");
+  }
+
   // ---- UNUSED TRACK SLOTS ARE REMOVED BEFORE THE LAYOUT, AND THAT ORDER IS REQUIRED -------------------
   //
   // `encode()` refuses the sequence outright when any byte of the event region is claimed by no event, and
