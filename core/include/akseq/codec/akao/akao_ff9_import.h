@@ -38,8 +38,13 @@
 //   * more than 24 source tracks cannot sound on 24 channels; the overflow is dropped (alias tracks
 //     first) or merged with handoff resets when the merge option is on (default);
 //   * `FE 07` CPU-conditional jumps are consumed and fallen through, counted (`conditionalJumps`);
-//   * region volume, drum attenuation/pan, and the FF9 commands with no FF7 equivalent are not mapped;
-//     they are counted.
+//   * the FF9 commands with no FF7 equivalent are not mapped; they are counted.
+//
+// WHAT IT BAKES RATHER THAN DROPS (docs/79 section 79.7.2 option A). The FF7 model has no instrument-level
+// home for an FF8/FF9 drum record's attenuation, pan and reverb-on, nor for a melodic region's volume, so
+// those values are written into the converted stream as the FF7 driver's own control events immediately
+// before each note (`bakedVolumeEvents` / `bakedPanEvents` / `bakedReverbEvents`). The envelope fields are
+// already composed into the baked program's articulation and are not duplicated.
 //
 // The output is proven by `tests/ff9_import.cpp`: a synthetic in-memory FF9 image checks the parser and
 // the converter field by field, and the fixture-backed section opens every song in FF9PSF/ when present
@@ -48,6 +53,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/akao/akao_source_instruments.h"
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
@@ -102,6 +108,12 @@ struct Ff9ImportStats {
 
   int droppedCommandEvents = 0;  // FF9 commands with no FF7 player equivalent
   int droppedDrumControl = 0;    // FE 04/05, baked into the notes instead
+  // THE INSTRUMENT DEFAULTS THE CONVERSION BAKED INTO THE STREAM (docs/79 section 79.7.2 option A):
+  // per drum record its attenuation, pan and reverb-on, and per melodic region its volume. De-duplicated
+  // per track, so a constant pan is one event rather than one per hit.
+  int bakedVolumeEvents = 0;
+  int bakedPanEvents = 0;
+  int bakedReverbEvents = 0;
   int conditionalJumps = 0;      // FE 07 events consumed and fallen through (docs/71 §5)
   int loopPasses = 0;
   int aliasJumps = 0;            // backward jumps into another track's stream (inlined)
@@ -143,6 +155,12 @@ struct Ff9Import {
   // instrument, which is why the mapping is per row and not per program.
   std::vector<Ff9InstrumentRow> instrumentRows;
   std::vector<int> programRow;
+  // THE SONG'S OWN INSTRUMENTS, byte for byte: the sixteen key-split slots with their regions, the
+  // direct-articulation rows, and - the only exposure of it on this path - the drum-kit records. The
+  // art ids are FF9's ABSOLUTE ids (docs/72 §2), so a direct-art row's `directArt` is the operand the
+  // sequence actually writes. `instrumentRows` is this same data PROJECTED onto the synthesized bank;
+  // `akao_source_instruments.h` states why both exist.
+  SourceInstrumentSet sourceInstruments;
 };
 
 // Is this flattened PSF image an FF9 image? There is no string marker in an FF9 image (docs/69 §8), so

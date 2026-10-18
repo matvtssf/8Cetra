@@ -44,7 +44,10 @@ file, the pane is wrong.
   multiple samples in an instrument outside of a drum. So we should just treat the sample assigned to the
   entire keyboard."* So: **one assigned sample covering all keys, with its number drawn on the keys.**
 * The assignment numbers matter because they *"will be majorly important in FF8 and 9"* — keep the data path
-  able to express a per-key-range assignment later, but **do not build that UI yet**.
+  able to express a per-key-range assignment later, but **do not build that UI yet**. **UPDATE 2026-10-18:**
+  the per-key-range UI now exists — the Instruments tab's KEY MAP section edits FF8/FF9 key-split regions and
+  FF7's twelve-record drum kit, and EFFECT DESTINATIONS shows where each value lives per output driver. See
+  [docs/81](81-instrument-standard.md); this item's "not yet" is historical, not current.
 * The click-to-change-the-cursor idea the user floated is **not required**; the important part is the number
   display.
 

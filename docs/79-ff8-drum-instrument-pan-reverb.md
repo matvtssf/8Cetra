@@ -1,9 +1,10 @@
 # 79 — FF8 drum records carry per-key attenuation, pan and reverb-on (and the driver consumes all three)
 
-**Status: research only. No product code was changed by this round.** The user's request was *"don't
-fix this, only research the driver and use the PSF MCP to confirm if possible"*, so this document is
-the whole deliverable: the driver arithmetic, the oracle measurement, the corpus census, the model
-options and the corrections to the existing FF8 docs. **§79.14 adds the FF9 (VERSION_3_2) counterpart, measured on its own driver (research only).**
+**Status: research (§79.0-§79.12) plus two later sections.** The user's request for the research round was
+*"don't fix this, only research the driver and use the PSF MCP to confirm if possible"*, so §79.0-§79.12 are
+the measurement, the model options and the corrections to the existing FF8 docs. **§79.13 records the
+implementation round that followed** (the model layer, the driver capability table and the bake now exist;
+no longer research-only), and **§79.14 is the FF9 (VERSION_3_2) counterpart** measured on its own driver.
 
 **Evidence tags.** `[D]` = read from the driver disassembly (addresses are VMAs in the flattened
 FF8 base image `FF8PSF/ff8.psflib`, text VMA `0x80010000`, file offset = VMA − `0x80010000` + `0x800`;
@@ -787,6 +788,77 @@ justified for FF8 (and later FF9), matches playback FF7 already has, and is not 
   sequence; the only gap is that the editor does not expose kit records as editable instruments, which is
   the `DrumKit` item already designed in docs/12 §2.
 
+---
+
+## 79.13 Implementation status (this round)
+
+**The status line at the top of this document dates from the research round; this section records what
+happened after it.** The research above is unchanged; what follows records what was built on it and what was
+not. Everything here cites the code as it stands in the tree; the round's verification evidence is in docs/81
+§81.5.
+
+**What §79.7 recommended, and what exists now:**
+
+| §79.7 item | this round |
+|---|---|
+| **Option A** — bake the defaults as per-note sequence events (no model change) | **Implemented as the general bake**, not only for FF8/FF9: `appendInstrumentEffectEvents` writes `0xA3` volume (scaled from the track's own volume by the record byte, docs/79 §79.3.1's law), `0xAA` pan, `0xC2`/`0xC3` reverb, and the four ADSR field commands (`0xAD`/`0xB7`/`0xB1`/`0xBB`/`0xB2`), with per-track dedup (`InstrumentBakeState`) and per-effect writes only when the value differs. `bakeInstrumentModel` applies it to a decoded `Sequence`; `canBakeFor` refuses any target whose stream this build cannot encode. `core/include/akseq/codec/akao/akao_instrument_bake.h`, `core/src/codec/akao/akao_instrument_bake.cpp` |
+| **Option B** — extend the model with a real drum-record layer | **The model layer exists**: `Instrument::regions` (key-split regions: art/sample, key range, volume, envelope) and `Instrument::drumRecords` (key, sample, relUnityKey, volume/attenuation, pan, reverb, envelope), with the driver's own lookup rules — `firstRegionForKey` (first match wins) and `drumRecordForKey` (FF7's `24 + key % 12` twelve-record read). `effectValuesForNote` resolves one note to the same `InstrumentEffectValues` the bake consumes and the tab previews. Persistence is the existing manifest, in five-part record keys. `core/include/akseq/config/instrument_standard.h`, `core/include/akseq/config/instrument_model.h`, `core/src/config/instrument_model.cpp` |
+| **Option B's Player half** (per-voice pan override, per-voice reverb participation) | **Not implemented.** The Player was not extended: `InstrumentDrumRecord` is a model/editor record, and `Player::DrumRecord` still applies only FF7's `0xEC` kit. Exact in-app per-voice reproduction of an FF8 drum record is therefore still Option B's remaining half. |
+| **Option C** — the native FF8 output driver | **Not implemented** (unchanged). `DriverInstrumentProfile` describes what such a writer would need — FF8/FF9 rows are `NativeInstrumentData` for the record fields, `streamWritable` is false for both, and the instrument tab says "this build has no {driver} output encoder". `core/src/config/instrument_standard.cpp` |
+
+**Also built on this document's findings:**
+
+* **The selection tool.** `DriverInstrumentProfile` answers, per driver and per context (melodic/drum),
+  where each of the eight effects lives: `NativeInstrumentData`, `SequenceInstrument` (FF7's `0xEC` kit —
+  the user's "FF7 drums ARE instruments"), `SequenceEvent` (bake it), or `Unsupported`. Native and build
+  storage are separate facts, so FF7's native kit attenuation/pan is not hidden by the fact that this build
+  bakes them today. Six compile-time checks keep the rows honest (no native claims below `VERSION_3_0`, no
+  sequence-instrument claims outside `VERSION_1_0`, no unwritable stream claims, FF8/FF9 melodic pan/reverb
+  baked, key-split row agreeing with the registry's `multisample` flag). `core/include/akseq/config/instrument_standard.h`, `core/src/config/instrument_standard.cpp`
+* **The instrument tab** shows an FF8/FF9 import's real instruments (slot regions, direct arts, the kit)
+  instead of the conversion's synthesized programs, and an EFFECT DESTINATIONS table for a selectable
+  target driver — the "selection tool" visible to the user. `SourceInstrumentSet` is what the importers
+  expose for it (`core/include/akseq/codec/akao/akao_source_instruments.h`); the shell's
+  `instrumentModelFromSourceInstruments`/`applyInstrumentPanelContext` build and install the model
+  (`ui/shell.cpp`); the pane's KEY MAP section edits the map into the manifest
+  (`ui/instrument_panel.h/.cpp`).
+
+**What remains, stated against this document's own open items:**
+
+1. **§79.7.4's FF9 question is only half answered.** docs/72 §4 had already measured the same 8-byte record
+   layout; this round treats FF9 as the same shape as FF8 in the profile table. The **driver-consumption**
+   half — does FF9's driver read `+6` as attenuation and `+7` as pan/EON like FF8's `0x8001B820` — was
+   `[U]` when this section was written; **§79.14, appended in the same round, measures it** (and
+   `ff8_pc_trace.exe` turned out to be generic, not FF8-specific).
+2. **The drum record's `relUnityKey` semantics for FF9** are taken from docs/72 §4 ("relative unity key")
+   by layout analogy, not from an FF9 driver read. §79.14 now has that read: record `+1` is the pitch
+   calculator's key argument (the exact pitch law is still `[U]`, §79.14.10).
+3. **Exact per-voice EON is not achieved.** The bake writes the record's reverb-on as the track's `C2`/`C3`
+   send, which is §79.7.2's limitation (c) and §79.7.3's "an FF7 export cannot carry per-note reverb as
+   instrument data" — unchanged.
+4. **The importer half of Option A is implemented.** Both importers now call the bake at note conversion:
+   a drum note's record attenuation/pan/reverb-on and a melodic region's volume are written as the FF7
+   driver's own control events after the program change and before the note, counted as
+   `bakedVolumeEvents`/`bakedPanEvents`/`bakedReverbEvents` in the import report. The record's four
+   envelope bytes are still **not** baked there because they are already composed into the synthesized
+   program's articulation; docs/68 §68.7.4 item 4 should be updated (it now reads as if the conversion
+   dropped these fields).
+5. **FF7 kit extraction into the tab** (§79.12's last bullet: "the only gap is that the editor does not
+   expose kit records as editable instruments") is still not wired: nothing populates
+   `Instrument::drumRecords` from a decoded FF7 sequence, and the `u16 0..127*128` attenuation scale would
+   need normalising to the model's 0..127 when it is (docs/79 §79.7.3 records the exact map).
+
+**One correction to the research above, from the code that was built on it:** §79.12's FF9 row (as written
+then) said the record shape was `[U] likely a similar drum-record shape (docs/72); do not assume`. docs/72 §4
+(already written before this round) measured the layout over 73 documents, so the layout is `[M]`; the
+driver's consumption was still `[U]` (item 1) and is measured in §79.14. §79.12's row now carries the measured
+summary and points there.
+
+**Verification.** The tests for the model, the table and the bake, and the exact commands the round runs, are
+listed in docs/81 §81.5; the evidence line there is filled by the verification pass.
+
+---
+
 ## 79.14 FF9 (VERSION_3_2): measured
 
 **Status: research only. No FF9 product code was changed by this section and no FF9 output driver exists.**
@@ -819,8 +891,8 @@ bank parser is `scratch/ff9drums/ff9bank.py` (docs/72 §2-4's layouts, re-checke
 `tools/psf_trace.ps1` (wrapping `psf_spu_trace.exe`: every SPU write incl. `SSA`, `PITCH`, `ADSR1/2`,
 `VOLL/VOLR`, `KEYON_LO/HI`, `EON_LO/HI`, at frame resolution) and `ff8_pc_trace.exe` (driver-argument trace:
 a watch list of function entry VMAs, logging `a0..a3` and `ra` after each `MARK` frame). **`ff8_pc_trace.exe`
-is generic despite its name** — it runs an FF9 `VERSION_3_2` PSF with FF9 VMAs in the watch list; §79.7.4's statement that
-it is FF8-specific is corrected by §79.14.9.
+is generic despite its name** — it runs an FF9 `VERSION_3_2` PSF with FF9 VMAs in the watch list; §79.7.4's and
+§79.13's statements that it is FF8-specific are corrected by §79.14.9.
 
 **Join.** For each drum note: (1) the drum-setup call `0x8005E170(track, trackMask, key)` gives the track
 pointer and key; (2) the next voice-programmer call for that track (`0x800577EC(voice,block,atten)` full, or
@@ -1181,13 +1253,13 @@ Une`) — a model that mapped 0 to silence would mute those instruments.
    `[U] likely a similar drum-record shape; do not assume`. It is replaced by the measured summary, which
    points here.
 2. **docs/79 §79.7.4's FF9 note** said `ff8_pc_trace.exe` is "specific to the FF8 base image". It is generic:
-   an FF9 PSF with FF9 VMAs in the watch list traces fine, and the FF9 measurement above uses it.
+   an FF9 PSF with FF9 VMAs in the watch list traces fine, and the FF9 measurement above uses it. §79.13's
    item 1 (as appended by the implementation round) was written before this measurement and now points here.
 3. **docs/69 §5's "runtime state tables" rule generalises to the whole FF9 document image.** It is not only
    the decode tables: unexecuted code is nop-filled and unread data (including shared tables) is zero
    (§79.14.1). A future FF9 reader must not treat "zero in one document" as "not part of the format" and
    must not read a shared table from a single image.
-4. **docs/72 §11 item 1 is answered**: region volume, drum attenuation and pan/reverb are now measured (this
+4. **docs/72 §11 item 1 is resolved**: region volume, drum attenuation and pan/reverb are now mapped (this
    section); docs/72's §2/§3/§4 layouts are confirmed by the driver (`+6` attenuation, `+7` pan|reverb for
    drums; `+7` volume for regions; `+1`/`+2` key range for regions).
 5. **docs/72 §4's "no transpose" rule** is confirmed at the driver (`key = pitchClass + 12*octave`, used

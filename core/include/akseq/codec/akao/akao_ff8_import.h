@@ -28,7 +28,13 @@
 //   * more than 24 source tracks cannot sound on 24 channels; the overflow is dropped (alias tracks —
 //     the doubling tracks FF8 uses instead of FF7's 0xF4 overlay — are dropped first, because they
 //     duplicate a part that another track already plays);
-//   * region volume, drum attenuation/pan, and the unused FF8 commands are not mapped; they are counted.
+//   * the unused FF8 commands are not mapped; they are counted.
+//
+// WHAT IT BAKES RATHER THAN DROPS (docs/79 section 79.7.2 option A). The FF7 model has no instrument-level
+// home for an FF8 drum record's attenuation, pan and reverb-on, nor for a melodic region's volume, so those
+// four values are written into the converted stream as the FF7 driver's own control events immediately
+// before each note (`bakedVolumeEvents` / `bakedPanEvents` / `bakedReverbEvents`). The envelope fields are
+// already composed into the baked program's articulation and are not duplicated.
 //
 // The output is proven by `tests/ff8_import.cpp`: a synthetic in-memory FF8 image checks the parser and
 // the converter field by field, and the fixture-backed section opens every song in FF8PSF/ when present
@@ -37,6 +43,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/akao/akao_source_instruments.h"
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
@@ -94,6 +101,13 @@ struct Ff8ImportStats {
 
   int droppedCommandEvents = 0;  // FF8 commands with no FF7 player equivalent
   int droppedDrumControl = 0;    // FE 04/05, baked into the notes instead
+  // THE INSTRUMENT DEFAULTS THE CONVERSION BAKED INTO THE STREAM (docs/79 section 79.7.2 option A):
+  // per drum record its attenuation, pan and reverb-on, and per melodic region its volume. Baked only for
+  // a target driver whose profile says the value has no instrument-level home (the FF7 stream does not),
+  // and de-duplicated per track, so a constant pan is one event rather than one per hit.
+  int bakedVolumeEvents = 0;
+  int bakedPanEvents = 0;
+  int bakedReverbEvents = 0;
   int loopPasses = 0;
   int aliasJumps = 0;            // backward jumps into another track's stream (inlined)
   int malformedRegions = 0;
@@ -191,6 +205,13 @@ struct Ff8Import {
   // instrument, which is why the mapping is per row and not per program.
   std::vector<Ff8InstrumentRow> instrumentRows;
   std::vector<int> programRow;
+  // THE SONG'S OWN INSTRUMENTS, byte for byte: the sixteen key-split slots with their regions, the
+  // direct-articulation rows, and the drum-kit records. `instrumentRows` is this same data PROJECTED
+  // onto the synthesized bank - one row per instrument a press can audition - which is what an arranged
+  // import maps; this is the undigested source shape the instrument tab lists, and what an FF8 OUTPUT
+  // driver will have to write back. The two are built from the same parse, so a caller can cross-check
+  // the projection against the source. `akao_source_instruments.h` states why both exist.
+  SourceInstrumentSet sourceInstruments;
 };
 
 // Is this flattened PSF image an FF8 image? The FF8 PSF boot patch leaves its own name in the base

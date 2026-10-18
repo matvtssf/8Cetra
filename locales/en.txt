@@ -269,6 +269,73 @@ instrument.knob.hint = drag a knob, or click it and type a number - the graph mo
 instrument.knob.readonly = shown as played; editing the envelope is not implemented yet
 instrument.samplefield.hint = type a value, Enter applies it and writes the manifest, Escape abandons it
 
+# --- the FF8/FF9 instrument standard (docs/79): key map, drum records, effect destinations -------------
+#. The instrument tab's KEY MAP section. An FF8/FF9 instrument carries either key-split REGIONS or a
+#. per-key DRUM RECORD table; an FF4-FF7 instrument usually carries neither, and the hint says what that
+#. means rather than drawing an empty grid.
+instrument.map.heading = KEY MAP
+instrument.map.regions = REGIONS
+instrument.map.drums = DRUM RECORDS
+instrument.map.hint.none = no key map: the assigned samples cover the whole keyboard. {add} starts one.
+instrument.map.add = ADD REGION
+instrument.map.add.kit = ADD KIT RECORD
+instrument.map.remove = REMOVE ROW
+instrument.map.add.tip = add a key-split region; the first region whose key range contains a note wins
+instrument.map.add.kit.tip = add a per-key drum record; FF7's kit is twelve records read at 24 + key % 12 (keys 24..35)
+instrument.map.remove.tip = remove the row selected in the key map
+instrument.map.column.low = LOW KEY
+instrument.map.column.high = HIGH KEY
+instrument.map.column.key = KEY
+instrument.map.column.sample = SAMPLE
+instrument.map.column.relunity = REL UNITY
+instrument.map.column.volume = VOLUME
+instrument.map.column.pan = PAN
+instrument.map.column.reverb = REVERB
+instrument.map.column.attack = ATTACK
+instrument.map.column.sustainrate = SUSTAIN RATE
+instrument.map.column.sustainmode = SUSTAIN MODE
+instrument.map.column.release = RELEASE
+
+#. The instrument tab's EFFECT DESTINATIONS section: where a target driver stores each of the eight
+#. effects an FF8/FF9 instrument carries. OUTPUT DRIVER is the driver this build plays; TARGET DRIVER is
+#. a picker over every registered driver, so the table can be compared across drivers; the sentence under
+#. the table says what THIS build would do with the values.
+instrument.dest.heading = EFFECT DESTINATIONS
+instrument.dest.driver = OUTPUT DRIVER
+instrument.dest.target = TARGET DRIVER
+instrument.dest.column.effect = EFFECT
+instrument.dest.column.storage = STORAGE
+instrument.dest.column.carrier = CARRIER
+#. {command} is the driver's own field name or opcode, untranslated because it is a format fact.
+instrument.dest.bakedas = baked as {command}
+instrument.dest.nativeas = native: {command}
+#. The APPLICATION sentence under the destination table. Exactly one is shown, for the selected target:
+#. values the driver stores natively; values the conversion bakes; or a driver this build cannot write.
+instrument.application.native = these values are stored in the instrument data of this driver
+instrument.application.importBake = values this driver cannot store are baked into the sequence stream when a song is converted
+instrument.application.noEncoder = this build has no {driver} output encoder - imported songs play through the FF7 stream
+
+#. The eight effect names and the four storage words the destination table is built from. The storage
+#. words are the EffectStorage values: native instrument data, FF7's sequence-resident kit, a value baked
+#. into the sequence as an event, and the drivers that cannot express the effect at all.
+instrument.effect.volume = VOLUME
+instrument.effect.pan = PAN
+instrument.effect.reverb = REVERB
+instrument.effect.attack = ATTACK
+instrument.effect.sustainrate = SUSTAIN RATE
+instrument.effect.sustainmode = SUSTAIN MODE
+instrument.effect.release = RELEASE
+instrument.effect.keysplit = KEY SPLIT
+instrument.storage.native = NATIVE
+instrument.storage.kit = SEQUENCE KIT
+instrument.storage.baked = BAKED
+instrument.storage.unsupported = UNSUPPORTED
+
+#. A key map edit is an unsaved model edit, the same kind as "instrument.status.changed".
+instrument.status.mapchanged = key map changed (unsaved)
+#. A source sample's name when the import knows only its articulation number ("FF8 program 0 (art 64)").
+instrument.sample.art = art {art}
+
 keyboard.nobank = no sample bank is loaded, so there is nothing to play
 keyboard.nosample = this instrument has no sample assigned, so this key has nothing to play
 keyboard.unnamed = key {key} -> sample {sample} (not named yet)

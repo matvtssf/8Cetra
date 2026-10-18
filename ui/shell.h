@@ -27,6 +27,7 @@
 #include "mcp/akseq_debug_seams.h"  // the seam the MCP server is handed
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/akao/akao_source_instruments.h"  // the FF8/FF9 import's own instrument set
 #include "akseq/codec/nes/nes_rom.h"  // NesRomProbe / decodeNesRomSong — the NES ROM import path
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/instrument_model.h"
@@ -1093,6 +1094,23 @@ class MainWindow : public QMainWindow {
   // The instrument/sample model. Three of the io_dialogs functions need it (MIDI, SF2 and the manifest),
   // and it is built from the bank the Player parsed — the same construction the instrument pane uses.
   akseq::config::InstrumentModel instrumentModel_;
+  // THE FF8/FF9 INSTRUMENT STANDARD'S SOURCE DATA, kept from the import.
+  //
+  // The import's synthesized bank holds one program per (articulation, composed envelope) - the right shape
+  // for PLAYBACK and a meaningless INSTRUMENT list for the tab. The importer already parses the song's real
+  // instruments (sixteen key-split slots of regions, the direct arts, the key-indexed drum kit) and exposes
+  // them as `SourceInstrumentSet`; this member is that set, kept for the session so the tab can show the
+  // song's instruments and their FF8/FF9 fields instead of the conversion's internal programs.
+  //
+  // Null for every other driver, and cleared by `refreshFromModel` when the driver is not FF8/FF9 so a
+  // song opened after an FF8 one cannot inherit its instrument list.
+  std::shared_ptr<const akseq::codec::akao::SourceInstrumentSet> sourceInstruments_;
+  // The importer's bank-program -> source-art table for `sourceInstruments_`, needed to resolve a region's
+  // or record's ART to the synthesized bank program (sample id) that plays it.
+  std::vector<int> sourceProgramArtIds_;
+  // Push the source instrument model (when there is one) and the running output driver into the instrument
+  // panel. Called from every load path through `refreshFromModel`, and from the driver Change dialog.
+  void applyInstrumentPanelContext();
   std::int32_t playheadTick_ = 0;
   std::int32_t lastTick_ = 0;
   // WHERE PLAYBACK LAST STARTED. Stop returns here rather than to zero, so a stop after working on bar 40

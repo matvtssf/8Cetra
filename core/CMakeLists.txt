@@ -14,6 +14,10 @@ set(AKSEQ_CORE_SOURCES
   src/codec/akao/akao_ff8_import.cpp
   src/codec/akao/akao_ff9_import.cpp
   src/codec/akao/akao_encode.cpp
+  # THE INSTRUMENT-DEFAULT BAKE: writes FF8/FF9 per-record/per-region effects into the AKAO stream as the
+  # target driver's own commands. The FF8/FF9 importers call it per note; the decoded-sequence path is
+  # `bakeInstrumentModel`. See config/instrument_standard.h for the driver table it obeys.
+  src/codec/akao/akao_instrument_bake.cpp
   src/emu/mips.cpp
   src/emu/machine.cpp
   src/view/piano_roll.cpp

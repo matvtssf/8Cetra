@@ -227,6 +227,73 @@ instrument.knob.hint = ノブをドラッグ、またはクリックして数値
 instrument.knob.readonly = 再生どおりの表示です。エンベロープの編集は未実装です
 instrument.samplefield.hint = 値を入力し、Enter で適用してマニフェストに保存、Escape で破棄します
 
+# --- FF8/FF9 の楽器標準 (docs/79): キーマップ、ドラムレコード、エフェクトの格納先 -----------------
+#. 楽器タブのキーマップ欄。FF8/FF9 の楽器は鍵盤分割リージョン (REGIONS) か、鍵ごとのドラム
+#. レコード表のどちらかを持ちます。FF4-FF7 の楽器は通常どちらも持たないため、空の表ではなく
+#. 案内文でその意味を示します。
+instrument.map.heading = キーマップ
+instrument.map.regions = リージョン
+instrument.map.drums = ドラムレコード
+instrument.map.hint.none = キーマップがありません: 割り当てたサンプルが鍵盤全体を担当します。{add} で作成できます。
+instrument.map.add = リージョン追加
+instrument.map.add.kit = キットレコード追加
+instrument.map.remove = 行削除
+instrument.map.add.tip = 鍵盤分割リージョンを追加します。その鍵を含む最初のリージョンが使われます
+instrument.map.add.kit.tip = 鍵ごとのドラムレコードを追加します。FF7 のキットは 24 + 鍵 % 12 で読む 12 レコードです
+instrument.map.remove.tip = キーマップで選択している行を削除します
+instrument.map.column.low = 最低鍵
+instrument.map.column.high = 最高鍵
+instrument.map.column.key = 鍵
+instrument.map.column.sample = サンプル
+instrument.map.column.relunity = 基準鍵
+instrument.map.column.volume = 音量
+instrument.map.column.pan = パン
+instrument.map.column.reverb = リバーブ
+instrument.map.column.attack = アタック
+instrument.map.column.sustainrate = サステインレート
+instrument.map.column.sustainmode = サステインモード
+instrument.map.column.release = リリース
+
+#. エフェクトの格納先。選択したターゲットドライバーが、FF8/FF9 の楽器が持つ 8 個のエフェクトを
+#. どこに格納するかを示します。OUTPUT DRIVER はこのビルドが実際に再生するドライバー、TARGET DRIVER は
+#. 登録された全ドライバーを切り替えて表を比較するための選択です。表の下の文が、このビルドが実際に
+#. どう扱うかを示します。
+instrument.dest.heading = エフェクトの格納先
+instrument.dest.driver = 出力ドライバー
+instrument.dest.target = ターゲットドライバー
+instrument.dest.column.effect = エフェクト
+instrument.dest.column.storage = 格納先
+instrument.dest.column.carrier = キャリア
+#. {command} はドライバー自身のフィールド名または命令です。形式上の事実なので翻訳しません。
+instrument.dest.bakedas = {command} として焼き込み
+instrument.dest.nativeas = ネイティブ: {command}
+#. 格納先の表の下に出る APPLICATION の文。選択中のターゲットに対して 1 つだけ表示します:
+#. ドライバーが楽器データに格納する値、変換時に焼き込まれる値、このビルドが書き出せないドライバー。
+instrument.application.native = これらの値はこのドライバーの楽器データに格納されます
+instrument.application.importBake = このドライバーが格納できない値は、曲の変換時にシーケンスストリームへ焼き込まれます
+instrument.application.noEncoder = このビルドには {driver} の出力エンコーダーがありません - 読み込んだ曲は FF7 ストリームで再生されます
+
+#. 格納先の表を作る 8 個のエフェクト名と 4 つの格納先の語。格納先の語は EffectStorage の値です:
+#. ネイティブの楽器データ、FF7 のシーケンス常駐キット、イベントとしてシーケンスに焼き込む値、
+#. エフェクト自体を表現できないドライバー。
+instrument.effect.volume = 音量
+instrument.effect.pan = パン
+instrument.effect.reverb = リバーブ
+instrument.effect.attack = アタック
+instrument.effect.sustainrate = サステインレート
+instrument.effect.sustainmode = サステインモード
+instrument.effect.release = リリース
+instrument.effect.keysplit = 鍵盤分割
+instrument.storage.native = ネイティブ
+instrument.storage.kit = シーケンスキット
+instrument.storage.baked = 焼き込み
+instrument.storage.unsupported = 非対応
+
+#. キーマップの編集は未保存のモデル編集です ("instrument.status.changed" と同じ種類)。
+instrument.status.mapchanged = キーマップを変更しました (未保存)
+#. インポートがアーティキュレーション番号しか分からないときのサンプル名 ("FF8 program 0 (art 64)")。
+instrument.sample.art = アート {art}
+
 keyboard.nobank = サンプルバンクが読み込まれていないため、再生できません
 keyboard.nosample = この楽器にはサンプルが割り当てられていないため、この鍵は鳴りません
 keyboard.unnamed = 鍵 {key} -> サンプル {sample} (未命名)

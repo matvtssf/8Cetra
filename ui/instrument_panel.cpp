@@ -1,17 +1,28 @@
 #include "instrument_panel.h"
 
+#include "akseq/codec/akao/akao_instrument_bake.h"  // canBakeFor — the APPLICATION sentence's middle case
+#include "akseq/config/driver.h"                    // the TARGET DRIVER picker lists every registered driver
 #include "akseq/loc/loc.h"  // akseq::loc::tr — every user-visible word in this pane comes from the catalog
 
+#include <QComboBox>
+#include <QEvent>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStringList>
+#include <QTableWidget>
+#include <QTableWidgetItem>
 #include <QToolButton>
+#include <QValidator>
 #include <QPainter>
 #include <QSet>
 #include <QVBoxLayout>
@@ -19,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <string>
 
 namespace akseq::ui {
 
@@ -51,6 +63,110 @@ int cornerEmptyCount(QWidget* widget) {
   if (img.pixel(img.width() - 1, img.height() - 1) != middle) ++empty;
   return empty;
 }
+
+// ---- THE KEY MAP'S CELL VALUES -------------------------------------------------------------------
+//
+// The table's ten columns, for both kinds. The count is fixed by the standard: a melodic region and a
+// drum record carry the same number of editable fields (docs/79 sections 79.2-79.4); only two of the
+// columns mean different fields in the two tables (LOW/HIGH keys versus KEY and REL UNITY).
+constexpr int kMapColumnCount = 10;
+// The header/row heights the two tables are sized from, so a table's height fits its own contents
+// instead of taking whatever the scroll area's layout gives it (which clipped the old panes).
+constexpr int kTableHeaderHeight = 26;
+constexpr int kTableRowHeight = 30;
+
+// ---- THE KEY MAP'S CELL SIZE ---------------------------------------------------------------------
+//
+// MEASURED FROM A SCREENSHOT, NOT GUESSED. The cells were a fixed 60px while this pane's generic
+// `QSpinBox` stylesheet rule gives them `padding: 2px 8px`; with the two spin sub-control buttons that
+// left the value text a 2-4px sliver, so every cell showed only its arrows. The cells therefore get
+// their own objectName (`mapSpin`, a narrower padding rule) AND a width measured from the font: the
+// widest value a spin box can hold here is three digits ("255"), and 56px covers the sub-control
+// buttons, frame and padding around it. A larger display font then widens the cells instead of clipping
+// the number.
+constexpr int kMapSpinMinWidth = 88;
+constexpr int kMapHeaderPad = 24;
+// How many map rows the table's own viewport shows before it scrolls internally. It showed ~4 once the
+// horizontal scroll bar took a row's height, which is what made the table look cut off; the OUTER detail
+// scroll still owns the whole pane's overflow (the table is one widget in it).
+constexpr int kMapVisibleRows = 5;
+
+int mapCellMinimumWidth(const QWidget* widget) {
+  if (widget == nullptr) return kMapSpinMinWidth;
+  const QFontMetrics metrics(widget->font());
+  return std::max(kMapSpinMinWidth, metrics.horizontalAdvance(QStringLiteral("255")) + 56);
+}
+
+int clampTo(int value, int minimum, int maximum) {
+  return value < minimum ? minimum : (value > maximum ? maximum : value);
+}
+
+// 0/3/5/7 ARE THE ONLY SUSTAIN-MODE VALUES THE DRIVER HAS (docs/79 section 79.3: two ADSR2 bits, four
+// combinations). The cell counts 0..3 and DISPLAYS the driver's own numbers, so the column reads as the
+// format's values rather than as an index into a private list.
+int sustainModeFromIndex(int index) {
+  static constexpr std::array<int, 4> kModes = {0, 3, 5, 7};
+  return kModes[static_cast<std::size_t>(clampTo(index, 0, 3))];
+}
+
+int sustainModeIndex(int mode) {
+  if (mode <= 0) return 0;
+  if (mode <= 3) return 1;
+  if (mode <= 5) return 2;
+  return 3;
+}
+
+// A SUSTAIN-MODE CELL. A plain 0..7 QSpinBox would offer three values the driver does not have; this one
+// counts 0..3 and renders 0/3/5/7, so what the user reads is the value the model and the driver use.
+class SustainModeSpinBox : public QSpinBox {
+ public:
+  explicit SustainModeSpinBox(QWidget* parent) : QSpinBox(parent) { setRange(0, 3); }
+
+  [[nodiscard]] int mode() const { return sustainModeFromIndex(value()); }
+  void setMode(int mode) { setValue(sustainModeIndex(mode)); }
+
+ protected:
+  [[nodiscard]] QString textFromValue(int value) const override {
+    return QString::number(sustainModeFromIndex(value));
+  }
+  [[nodiscard]] int valueFromText(const QString& text) const override {
+    const int wanted = text.trimmed().toInt();
+    for (int index = 0; index < 4; ++index) {
+      if (sustainModeFromIndex(index) == wanted) return index;
+    }
+    return value();
+  }
+  [[nodiscard]] QValidator::State validate(QString& input, int& pos) const override {
+    Q_UNUSED(pos);
+    const QString trimmed = input.trimmed();
+    if (trimmed.isEmpty()) return QValidator::Intermediate;
+    bool ok = false;
+    const int wanted = trimmed.toInt(&ok);
+    if (!ok) return QValidator::Invalid;
+    for (int index = 0; index < 4; ++index) {
+      if (sustainModeFromIndex(index) == wanted) return QValidator::Acceptable;
+    }
+    return QValidator::Invalid;
+  }
+};
+
+// The key a new drum record is seeded with: FF7's kit is twelve records at keys 24..35, so the first
+// record starts at 24 and later ones follow the last; a used key is skipped rather than duplicated,
+// because the driver reads an exact key first (config::drumRecordForKey).
+int nextDrumKey(const std::vector<akseq::config::InstrumentDrumRecord>& records) {
+  std::array<bool, 128> used{};
+  for (const akseq::config::InstrumentDrumRecord& record : records) {
+    if (record.key >= 0 && record.key < 128) used[static_cast<std::size_t>(record.key)] = true;
+  }
+  int candidate = records.empty() ? 24 : clampTo(records.back().key + 1, 24, 127);
+  while (candidate < 127 && used[static_cast<std::size_t>(candidate)]) ++candidate;
+  if (!used[static_cast<std::size_t>(candidate)]) return candidate;
+  for (int key = 24; key < 128; ++key) {
+    if (!used[static_cast<std::size_t>(key)]) return key;
+  }
+  return 127;
+}
+
 }  // namespace
 
 InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(parent) {
@@ -224,7 +340,156 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   connect(kindMelodic_, &QToolButton::clicked, this, &InstrumentPanel::commitFields);
   connect(kindDrum_, &QToolButton::clicked, this, &InstrumentPanel::commitFields);
 
-  // ---- 2. THE SAMPLE VIEW, AT THE TOP OF THE STACK. The user: "Sample View, please put the sample view
+  // ---- 2. THE KEY MAP: the key-split REGIONS or the per-key DRUM RECORDS this instrument carries.
+  //
+  // FF8/FF9 instruments carry one or the other (docs/79 sections 79.2-79.4); an FF4-FF7 instrument
+  // usually carries neither, and the section then shows a hint sentence instead of an empty grid — an
+  // empty table reads as broken, while the hint says the assigned samples cover the whole keyboard.
+  keyMapSection_ = new QWidget(details);
+  auto* keyMapColumn = new QVBoxLayout(keyMapSection_);
+  keyMapColumn->setContentsMargins(metrics::kPad, metrics::kPadSmall, metrics::kPad, metrics::kPad);
+  keyMapColumn->setSpacing(metrics::kPadSmall);
+
+  auto* mapHeaderRow = new QHBoxLayout();
+  mapHeaderRow->setContentsMargins(0, 0, 0, 0);
+  mapHeaderRow->setSpacing(metrics::kPadSmall);
+  keyMapHeading_ = new QLabel(keyMapSection_);
+  keyMapHeading_->setObjectName(QStringLiteral("panelHeader"));
+  keyMapKind_ = new QLabel(keyMapSection_);
+  keyMapKind_->setObjectName(QStringLiteral("formLabel"));
+  mapAdd_ = new QToolButton(keyMapSection_);
+  mapRemove_ = new QToolButton(keyMapSection_);
+  // THE BUTTONS SIT ON THE HEADING'S LINE. Left to the box layout they take the row's full height, and a
+  // QToolButton with this pane's 5px padding beside a 13px bold heading read as its own taller row. Fixed
+  // vertically and centred on the heading, so a font change moves them with the words rather than off them.
+  mapAdd_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  mapRemove_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  mapHeaderRow->addWidget(keyMapHeading_, 0, Qt::AlignVCenter);
+  mapHeaderRow->addWidget(keyMapKind_, 0, Qt::AlignVCenter);
+  mapHeaderRow->addStretch(1);
+  mapHeaderRow->addWidget(mapAdd_, 0, Qt::AlignVCenter);
+  mapHeaderRow->addWidget(mapRemove_, 0, Qt::AlignVCenter);
+  keyMapColumn->addLayout(mapHeaderRow);
+  connect(mapAdd_, &QToolButton::clicked, this, &InstrumentPanel::onAddMapRow);
+  connect(mapRemove_, &QToolButton::clicked, this, &InstrumentPanel::onRemoveMapRow);
+
+  mapTable_ = new QTableWidget(keyMapSection_);
+  mapTable_->setObjectName(QStringLiteral("instrumentMapTable"));
+  mapTable_->setColumnCount(kMapColumnCount);
+  mapTable_->setRowCount(0);
+  // THE TABLE IS A GRID OF CONTROLS, NOT A SPREADSHEET: every value is a QSpinBox cell widget, so item
+  // editing is off, there is no alternating stripe, one row is selected at a time, and the columns are
+  // given explicit widths by applyMapColumnWidths (each wide enough for the spin box it holds).
+  mapTable_->setAlternatingRowColors(false);
+  mapTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+  mapTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+  mapTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  mapTable_->verticalHeader()->setVisible(false);
+  mapTable_->verticalHeader()->setDefaultSectionSize(kTableRowHeight);
+  mapTable_->horizontalHeader()->setFixedHeight(kTableHeaderHeight);
+  // THE COLUMN WIDTHS ARE SET EXPLICITLY (applyMapColumnWidths), not sized to contents: with cell widgets
+  // the view's content hint is the empty item's, which would shrink a column below the spin box it holds.
+  // The last column is NOT stretched: a stretched last section became a wide empty cell with its number
+  // stranded at the far right (screenshot 2026-10-18), and every column here is already wide enough for
+  // the widest value, so the widths are uniform and the table simply leaves its leftover space outside
+  // the last column.
+  mapTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+  mapTable_->horizontalHeader()->setStretchLastSection(false);
+  mapTable_->horizontalHeader()->setHighlightSections(false);
+  mapTable_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+  // The horizontal scroll bar is part of this height: when the ten columns need it, it takes a row's
+  // worth of viewport, which is what clipped the fifth row to ~4.
+  mapTable_->setMinimumHeight(kTableHeaderHeight + kTableRowHeight * kMapVisibleRows +
+                              metrics::kScrollBarThickness + 10);
+  mapTable_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  keyMapColumn->addWidget(mapTable_);
+
+  keyMapHint_ = new QLabel(keyMapSection_);
+  keyMapHint_->setObjectName(QStringLiteral("mapHint"));
+  keyMapHint_->setWordWrap(true);
+  keyMapHint_->setContentsMargins(0, metrics::kPadSmall, 0, metrics::kPadSmall);
+  keyMapColumn->addWidget(keyMapHint_);
+  detailColumn->addWidget(keyMapSection_);
+
+  // ---- 3. EFFECT DESTINATIONS: where the selected TARGET driver stores each of the eight effects.
+  //
+  // The OUTPUT DRIVER line is the driver this build plays (the shell's fact, set by `setOutputDriverId`);
+  // the TARGET DRIVER picker is the comparison tool — every registered driver's capability profile can
+  // be read here without changing the running driver. The sentence under the table says what THIS build
+  // would do with the values for the selected target; there is deliberately no bake button, because the
+  // bake belongs to the FF8/FF9 importers, which own the note-to-record knowledge and the stream.
+  destSection_ = new QWidget(details);
+  auto* destColumn = new QVBoxLayout(destSection_);
+  destColumn->setContentsMargins(metrics::kPad, metrics::kPadSmall, metrics::kPad, metrics::kPad);
+  destColumn->setSpacing(metrics::kPadSmall);
+
+  auto* destHeaderRow = new QHBoxLayout();
+  destHeaderRow->setContentsMargins(0, 0, 0, 0);
+  destHeaderRow->setSpacing(metrics::kPad);
+  destHeading_ = new QLabel(destSection_);
+  destHeading_->setObjectName(QStringLiteral("panelHeader"));
+  destHeaderRow->addWidget(destHeading_);
+  destHeaderRow->addStretch(1);
+  destDriverLabel_ = new QLabel(destSection_);
+  destDriverLabel_->setObjectName(QStringLiteral("formLabel"));
+  destDriverValue_ = new QLabel(destSection_);
+  destHeaderRow->addWidget(destDriverLabel_);
+  destHeaderRow->addWidget(destDriverValue_);
+  destColumn->addLayout(destHeaderRow);
+
+  auto* destTargetRow = new QHBoxLayout();
+  destTargetRow->setContentsMargins(0, 0, 0, 0);
+  destTargetRow->setSpacing(metrics::kPadSmall);
+  destTargetLabel_ = new QLabel(destSection_);
+  destTargetLabel_->setObjectName(QStringLiteral("formLabel"));
+  destTarget_ = new QComboBox(destSection_);
+  destTarget_->setObjectName(QStringLiteral("targetDriverCombo"));
+  destTargetRow->addWidget(destTargetLabel_);
+  destTargetRow->addWidget(destTarget_);
+  destTargetRow->addStretch(1);
+  destColumn->addLayout(destTargetRow);
+
+  destTable_ = new QTableWidget(destSection_);
+  destTable_->setObjectName(QStringLiteral("effectDestTable"));
+  destTable_->setColumnCount(3);
+  destTable_->setRowCount(akseq::config::kInstrumentEffectCount);
+  destTable_->setAlternatingRowColors(false);
+  destTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+  destTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+  destTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  destTable_->verticalHeader()->setVisible(false);
+  destTable_->verticalHeader()->setDefaultSectionSize(kTableRowHeight);
+  destTable_->horizontalHeader()->setFixedHeight(kTableHeaderHeight);
+  destTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+  destTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+  destTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+  destTable_->horizontalHeader()->setStretchLastSection(false);
+  destTable_->horizontalHeader()->setHighlightSections(false);
+  destTable_->setFixedHeight(kTableHeaderHeight +
+                             kTableRowHeight * akseq::config::kInstrumentEffectCount + 4);
+  destColumn->addWidget(destTable_);
+
+  destApplication_ = new QLabel(destSection_);
+  destApplication_->setObjectName(QStringLiteral("applicationLine"));
+  destApplication_->setWordWrap(true);
+  destColumn->addWidget(destApplication_);
+  detailColumn->addWidget(destSection_);
+
+  // THE PICKER: every registered driver, with its stable id as the item's data so the selection can be
+  // mapped back to a profile no matter how the title is translated at the moment.
+  for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
+    destTarget_->addItem(QString::fromStdString(akseq::loc::tr(driver.title)),
+                         QString::fromUtf8(driver.id.data(), static_cast<int>(driver.id.size())));
+  }
+  // CONNECTED AFTER THE ITEMS EXIST: addItem() changes the current index while the first item lands, and
+  // a handler running during construction would read half-built widgets.
+  connect(destTarget_, &QComboBox::currentIndexChanged, this, [this](int) {
+    rebuildDestTable();
+    updateApplicationLine();
+    updateSummary();
+  });
+
+  // ---- 4. THE SAMPLE VIEW, AT THE TOP OF THE STACK. The user: "Sample View, please put the sample view
   // section at the top" — a later instruction than docs/19 item 2's "move the envelope to the top", so it
   // wins, and the envelope and keyboard follow below in their own order. It owns the sample list in its own
   // right-hand column and the metadata under the waveform.
@@ -258,11 +523,11 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
     emit sampleLoopStartEdited(id, block);
   });
 
-  // ---- 3. THE ENVELOPE, below the sample view.
+  // ---- 5. THE ENVELOPE, below the sample view.
   envelope_ = new EnvelopePane(theme_, details);
   detailColumn->addWidget(envelope_);
 
-  // ---- 4. THE KEYBOARD, below the envelope.
+  // ---- 6. THE KEYBOARD, below the envelope.
   keyboard_ = new KeyboardPane(theme_, details);
   connect(keyboard_, &KeyboardPane::keyPressed, this, [this](int key, int velocity) {
     emit statusMessage(QString::fromStdString(
@@ -295,6 +560,16 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
     if (tab_ == 0) showInstrument(row);
   });
 
+  // THE STANDARD SECTIONS START ON THE DEFAULT DRIVER. The OUTPUT DRIVER line says "(unknown driver)"
+  // until the shell calls `setOutputDriverId`, while the TARGET DRIVER picker starts on the default
+  // profile so the destination table has an answer to show. The shell replaces both on song load, which
+  // is what keeps the pane from guessing which stream is being written.
+  selectTargetDriver(std::string(akseq::config::defaultDriver().id));
+  updateDriverLine();
+  rebuildKeyMapTable();
+  rebuildDestTable();
+  updateApplicationLine();
+
   // ⚠ THE PANEL STYLES ITSELF, AND THAT IS NOT BELT-AND-BRACES. The shell's `applyTheme()` re-themes the
   // arrangement, the notation, the lanes and the MML view, but NOT this pane — `instruments_->setTheme()` has
   // no caller anywhere (`ui/shell.cpp:516-531`, `:691`). So everything this pane's stylesheet does was dead
@@ -323,9 +598,27 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                     "QLineEdit:focus { border: 1px solid %7; background: %4; color: %9; }"
                     "QSpinBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
                     "QSpinBox:focus { border: 1px solid %7; background: %4; }"
+                    // THE KEY MAP'S CELL SPIN BOXES GET A NARROWER PADDING. The generic rule above is right
+                    // for the GM fields, whose text sits alone in a wide control; in a table cell the 8px
+                    // side padding plus the two spin sub-control buttons left no room for the digits at all,
+                    // so every cell showed only its arrows. The width comes from applyMapColumnWidths,
+                    // measured from the font, so a larger display font widens the cell instead of clipping.
+                    "QSpinBox#mapSpin { padding: 1px 2px; }"
                     "QToolButton { background: %8; color: %2; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
                     "QToolButton:hover { background: %6; color: %9; border-color: %7; }"
-                    "QToolButton:checked { background: %7; color: %9; border: 1px solid %7; font-weight: bold; }")
+                    "QToolButton:checked { background: %7; color: %9; border: 1px solid %7; font-weight: bold; }"
+                    // THE FF8/FF9 STANDARD'S CONTROLS. The target-driver picker and the two tables would
+                    // otherwise fall back to Qt's light defaults inside this dark pane; every colour is a
+                    // Theme token, so there is no literal here.
+                    "QComboBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 3px 8px; min-height: 22px; font-size: " AKSEQ_QSS_PX_12 "; }"
+                    "QComboBox:focus { border: 1px solid %7; }"
+                    "QComboBox::drop-down { border: none; width: 18px; }"
+                    "QComboBox QAbstractItemView { background: %4; color: %2; border: 1px solid %5; selection-background-color: %6; selection-color: %9; }"
+                    "QTableWidget { background: %3; color: %2; border: 1px solid %5; gridline-color: %5; font-size: " AKSEQ_QSS_PX_11 "; selection-background-color: %6; selection-color: %9; }"
+                    "QTableWidget::item { padding: 2px 6px; color: %2; }"
+                    "QTableWidget::item:selected { background: %6; color: %9; }"
+                    "QHeaderView::section { background: %8; color: %1; border: none; border-bottom: 1px solid %5; border-right: 1px solid %5; padding: 3px 6px; font-size: " AKSEQ_QSS_PX_10 "; font-weight: 600; }"
+                    "QTableCornerButton::section { background: %8; border: none; }")
                     .arg(theme_.textDim.name(),         // %1
                          theme_.textPrimary.name(),     // %2
                          theme_.paneBg.name(),          // %3
@@ -336,12 +629,18 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                          theme_.controlBg.name(),       // %8
                          theme_.textOnAccent.name()));  // %9
   if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1, true));
+  // THE KEY MAP'S CELL WIDTHS ARE MEASURED FROM THE FONT, and a theme change can change the stylesheet's
+  // font size, so they are re-measured here rather than only when the table is rebuilt.
+  applyMapColumnWidths();
   updateSummary();
 }
 
 void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
                               const akseq::config::InstrumentNames& names) {
   bank_ = bank;
+  // A BANK-DERIVED MODEL: the list describes the BANK's programs again (the FF7 catalogue or the
+  // importing game's own names). `setSourceModel` is the other shape, and it sets this false's opposite.
+  modelOwnsList_ = false;
   // BOTH panes that read hardware need the bank, and the waveform pane needs it before it can resolve
   // anything — the first version of this forgot to forward it and the pane reported "no bank parsed"
   // while the panel happily listed 99 samples. A pane with a dependency the parent holds has to be given
@@ -409,6 +708,40 @@ void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
     const int wanted = currentSampleId_ >= 0 ? currentSampleId_ : model_.samples.front().id;
     showSample(wanted);
   }
+  // THE STANDARD SECTIONS DESCRIBE THE MODEL THAT JUST ARRIVED, not the previous one. The list's own
+  // selection signal normally rebuilds them through `showInstrument`; these two calls cover the states
+  // where it does not fire (an empty model, or the Samples tab, whose list is the sample view's).
+  rebuildKeyMapTable();
+  rebuildDestTable();
+  updateApplicationLine();
+  updateSummary();
+}
+
+void InstrumentPanel::setSourceModel(const akseq::config::InstrumentModel& model) {
+  // THE SHELL'S MODEL REPLACES OURS WHOLESALE. This is the FF8/FF9 import path: the song's REAL
+  // instruments, translated from the importer's source set by shell.cpp, whose records the synthesized
+  // bank's programs cannot describe. The panel owns its copy, exactly as it owns the bank-derived one.
+  model_ = model;
+  // THE MODEL OWNS THE LIST FROM HERE ON. The synthesized bank carries `articulationNames`, so letting
+  // `bankCarriesNames()` answer would make the list describe the bank's PROGRAMS instead of the source
+  // instruments this model was built from — the two are different records by construction.
+  modelOwnsList_ = true;
+  dirty_ = false;
+  instrumentRow_ = -1;
+  currentSampleId_ = -1;
+  panelSample_ = -1;
+  pushSampleList();
+  // The list's row 0 selects the first instrument (and rebuilds the two standard sections through
+  // `showInstrument`); an empty model selects nothing, which the explicit calls below still describe.
+  rebuildList();
+  if (tab_ == 1 && !model_.samples.empty()) {
+    const int firstId = model_.samples.front().id;
+    if (firstId >= 0) showSample(firstId);
+  }
+  rebuildKeyMapTable();
+  rebuildDestTable();
+  updateApplicationLine();
+  updateSummary();
 }
 
 void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
@@ -445,6 +778,11 @@ void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
   } else if (tab_ == 1 && keepSample >= 0) {
     showSample(keepSample);
   }
+  // The docs supply key maps too (a manifest can carry regions and drum records), so the standard
+  // sections are rebuilt from the model that just changed rather than left describing the old one.
+  rebuildKeyMapTable();
+  rebuildDestTable();
+  updateApplicationLine();
   updateSummary();
 }
 
@@ -473,6 +811,11 @@ void InstrumentPanel::applyManifest(const std::string& manifestText) {
   } else if (tab_ == 1 && keepSample >= 0) {
     showSample(keepSample);
   }
+  // THE MANIFEST IS WHERE A USER'S KEY MAP AND DRUM KIT ARE PERSISTED, so the standard sections are
+  // rebuilt from the model that just changed — a row added before the save has to appear after it.
+  rebuildKeyMapTable();
+  rebuildDestTable();
+  updateApplicationLine();
   updateSummary();
 }
 
@@ -566,12 +909,18 @@ void InstrumentPanel::setTab(int tab) {
   applyColumnVisibility();
   if (typeBlock_ != nullptr) typeBlock_->setVisible(tab_ == 0);
   if (sampleView_ != nullptr) sampleView_->setVisible(tab_ == 1);
+  // THE FF8/FF9 STANDARD'S TWO SECTIONS LIVE ON THE INSTRUMENTS TAB, exactly as the Type switch does.
+  // They describe one instrument's map and one driver's capability table, which are instrument-tab facts;
+  // on the Samples tab they would be describing a sample selection they do not follow.
+  if (keyMapSection_ != nullptr) keyMapSection_->setVisible(tab_ == 0);
+  if (destSection_ != nullptr) destSection_->setVisible(tab_ == 0);
   rebuildList();
   // The Samples tab opens on a sample rather than on nothing, for the reason recorded in `setBank`: this
   // tab's list belongs to the sample view, so it has no `setCurrentRow(0)` of its own to run.
   if (tab_ == 1 && currentSampleId_ < 0 && !model_.samples.empty()) {
     showSample(model_.samples.front().id);
   }
+  updateMapButtons();
 }
 
 void InstrumentPanel::setLoadedState(bool loaded) {
@@ -586,6 +935,9 @@ void InstrumentPanel::setLoadedState(bool loaded) {
   // label ended up invisible while its pane was on screen — `setTab` ran afterwards and restored the list
   // column, and the swap above had already been undone. `setTab` owns that property and consults `loaded_`.
   applyColumnVisibility();
+  // ADD is a model edit, and there is no model of a song to edit while none is loaded. The two standard
+  // sections themselves are inside `body_`, so hiding the body hides them as it does every other section.
+  updateMapButtons();
 }
 
 void InstrumentPanel::applyColumnVisibility() {
@@ -623,7 +975,8 @@ void InstrumentPanel::rebuildList() {
     heading_->setText(QStringLiteral("  %1 (%2)")
                           .arg(QString::fromStdString(akseq::loc::tr("app.tab.instruments")))
                           .arg(programs.size()));
-    for (const int program : programs) {
+    for (std::size_t rowIndex = 0; rowIndex < programs.size(); ++rowIndex) {
+      const int program = programs[rowIndex];
       // THE NAME, IF THERE IS ONE. A blank list of bare numbers is unreadable — the earlier version
       // labelled a row with the number alone, so 128 rows all looked the same and the list said nothing.
       // The bank's name comes first when there is one; the model's own resolution (the instrument's name,
@@ -639,19 +992,29 @@ void InstrumentPanel::rebuildList() {
                                        : bank_->articulationForProgram(program);
         name = QString::fromStdString(bank_->nameForArticulation(articulation)).trimmed();
       }
+      // THE RECORD THIS ROW DESCRIBES. With a caller-built model (`setSourceModel`) the list IS the model
+      // in order, so row == index; a bank-derived model is keyed by program. One lookup, used for the
+      // label fallback AND the tooltip, so a row cannot name itself from one record and describe another.
+      const akseq::config::Instrument* record =
+          modelOwnsList_ && rowIndex < model_.instruments.size()
+              ? &model_.instruments[rowIndex]
+              : model_.instrumentForProgram(program);
       if (name.isEmpty()) {
-        name = QString::fromStdString(model_.labelForProgram(program)).trimmed();
+        name = record != nullptr && !record->name.empty()
+                   ? QString::fromStdString(record->name).trimmed()
+                   : QString::fromStdString(model_.labelForProgram(program)).trimmed();
       }
       QString label = QStringLiteral("%1").arg(program, 3, 10, QLatin1Char('0'));
       if (!name.isEmpty() && name != QString::number(program)) {
         label += QStringLiteral("  %1").arg(name);
       }
       auto* item = new QListWidgetItem(label, list_);
-      // Row == program in both shapes (`modelFromBank` records every program 0..127 in order, and the bank's
-      // rows are program numbers themselves), so the tooltip's record is the same one `showInstrument` will
-      // read when this row is selected.
-      if (const akseq::config::Instrument* instrument = model_.instrumentForProgram(program)) {
-        item->setToolTip(instrumentTip(*instrument));
+      // Row == program in both bank-derived shapes (`modelFromBank` records every program 0..127 in order,
+      // and the bank's rows are program numbers themselves); a caller-built model is row == index, which
+      // is the other shape. Either way the tooltip's record is the one `showInstrument` will read for
+      // this row.
+      if (record != nullptr) {
+        item->setToolTip(instrumentTip(*record));
       }
     }
   }
@@ -662,7 +1025,8 @@ void InstrumentPanel::rebuildList() {
   // and a screenshot alone cannot be grepped for "no FF7 name appears". Inert unless the variable is set.
   if (qEnvironmentVariableIsSet("AKSEQ_INSTRUMENT_LIST_DUMP")) {
     std::printf("instrument list: %d row(s), names from %s\n", list_->count(),
-                bankCarriesNames() ? "the loaded bank" : "the FF7 catalogue");
+                modelOwnsList_ ? "the caller's model"
+                               : bankCarriesNames() ? "the loaded bank" : "the FF7 catalogue");
     for (int i = 0; i < list_->count(); ++i) {
       std::printf("  [%2d] %s\n", i, list_->item(i)->text().toUtf8().constData());
     }
@@ -672,6 +1036,11 @@ void InstrumentPanel::rebuildList() {
 }
 
 bool InstrumentPanel::bankCarriesNames() const {
+  // THE CALLER'S MODEL OWNS THE LIST WHEN IT CAME FROM `setSourceModel`. An FF8/FF9 import's synthesized
+  // bank DOES carry articulationNames ("FF8 program 0 (art 64)"), so answering from the bank here would
+  // make the list describe the bank's programs instead of the source instruments the caller handed over.
+  // Samples' names may still come from the bank; only the instrument list is the model's.
+  if (modelOwnsList_) return false;
   if (bank_ == nullptr) return false;
   for (std::size_t i = 0; i < bank_->articulationCount(); ++i) {
     if (!bank_->nameForArticulation(i).empty()) return true;
@@ -712,6 +1081,10 @@ void InstrumentPanel::showInstrument(int row) {
   // By row/index, for the reason commitFields records: the list mirrors `model_.instruments` in order.
   if (row < 0 || row >= static_cast<int>(model_.instruments.size())) {
     instrumentRow_ = -1;
+    // Nothing is selected, so the standard sections must describe nothing rather than the instrument
+    // that was selected before (a stale map under an empty selection reads as a different instrument).
+    rebuildKeyMapTable();
+    updateSummary();
     return;
   }
   const auto& instrument = model_.instruments[static_cast<std::size_t>(row)];
@@ -762,6 +1135,13 @@ void InstrumentPanel::showInstrument(int row) {
   // THE HIGHLIGHTED SAMPLE IS THE ONE THE INSTRUMENT USES (docs/19 item 4), so the sample list follows the
   // instrument rather than keeping whatever the previous instrument had selected.
   if (sampleView_ != nullptr) sampleView_->setSelectedSample(firstSample);
+  // THE FF8/FF9 STANDARD FOLLOWS THE SELECTION, and this is the one place it is rebuilt from: the key map
+  // is this instrument's own regions/records, and the destination table's column depends on its kind.
+  // The rebuild happens now, after `loading_` is back false and the model is settled — never from inside a
+  // cell's own edit, which would delete the QSpinBox that emitted it.
+  rebuildKeyMapTable();
+  rebuildDestTable();
+  updateApplicationLine();
   updateSummary();
 }
 
@@ -901,6 +1281,11 @@ void InstrumentPanel::commitFields() {
               instrument.generalMidiPatch != newPatch || instrument.kind != newKind ||
               instrument.drumNote != drumNote;
     if (!changed) return;
+    // THE KIND CHANGE REBUILDS THE STANDARD SECTIONS: they are two different maps (regions vs records)
+    // and two different columns of the driver's destination table, so patching them in place would leave
+    // a melodic table describing a drum instrument. Only a kind change forces the rebuild; a name edit
+    // must not delete the map cell the user was just typing in.
+    const bool kindChanged = instrument.kind != newKind;
     instrument.name = newName;
     instrument.source = newSource;
     instrument.generalMidiPatch = newPatch;
@@ -908,12 +1293,19 @@ void InstrumentPanel::commitFields() {
     instrument.kind = newKind;
 
     // The list label and tooltip have to follow the edit, or the row would keep the old name while the field
-    // shows the new one — the two would disagree and only one of them would be the model.
+    // shows the new one — the two would disagree and only one of them would be the model. The prefix is
+    // the instrument's PROGRAM, which is what `rebuildList` wrote: a caller-built model's row is not
+    // necessarily its program number, so using the row here would change the label on every commit.
     if (auto* item = list_->item(instrumentRow_)) {
       item->setText(QStringLiteral("%1  %2")
-                        .arg(instrumentRow_, 3, 10, QLatin1Char('0'))
+                        .arg(instrument.program, 3, 10, QLatin1Char('0'))
                         .arg(name_->text()));
       item->setToolTip(instrumentTip(instrument));
+    }
+    if (kindChanged) {
+      rebuildKeyMapTable();
+      rebuildDestTable();
+      updateApplicationLine();
     }
   } else {
     // BY ID, not by row. The sample list lives in the sample view's left column now (docs/19 item 4), so
@@ -1147,6 +1539,612 @@ QString InstrumentPanel::keyboardSummary() const {
       .arg(keyboard_->y());
 }
 
+// =====================================================================================================
+// THE FF8/FF9 INSTRUMENT STANDARD, part 1: the KEY MAP (docs/79 sections 79.2-79.4)
+// =====================================================================================================
+
+akseq::config::InstrumentKind InstrumentPanel::currentKind() const {
+  if (instrumentRow_ >= 0 && instrumentRow_ < static_cast<int>(model_.instruments.size())) {
+    return model_.instruments[static_cast<std::size_t>(instrumentRow_)].kind;
+  }
+  return akseq::config::InstrumentKind::Melodic;
+}
+
+void InstrumentPanel::applyMapHeaders(akseq::config::InstrumentKind kind) {
+  if (mapTable_ == nullptr) return;
+  static constexpr std::array<const char*, kMapColumnCount> kMelodicKeys = {
+      "instrument.map.column.low",       "instrument.map.column.high",
+      "instrument.map.column.sample",    "instrument.map.column.volume",
+      "instrument.map.column.pan",       "instrument.map.column.reverb",
+      "instrument.map.column.attack",    "instrument.map.column.sustainrate",
+      "instrument.map.column.sustainmode", "instrument.map.column.release"};
+  static constexpr std::array<const char*, kMapColumnCount> kDrumKeys = {
+      "instrument.map.column.key",       "instrument.map.column.sample",
+      "instrument.map.column.relunity",  "instrument.map.column.volume",
+      "instrument.map.column.pan",       "instrument.map.column.reverb",
+      "instrument.map.column.attack",    "instrument.map.column.sustainrate",
+      "instrument.map.column.sustainmode", "instrument.map.column.release"};
+  // THE FIELDS THE COLUMNS EDIT, in the same order as the headers. Two columns differ between the kinds
+  // (a drum row has KEY and REL UNITY where a melodic row has LOW KEY and HIGH KEY); the other eight are
+  // the same model fields in both tables.
+  static constexpr std::array<MapField, kMapColumnCount> kMelodicFields = {
+      MapField::LowKey,  MapField::HighKey,  MapField::Sample,     MapField::Volume,
+      MapField::Pan,     MapField::Reverb,   MapField::Attack,     MapField::SustainRate,
+      MapField::SustainMode, MapField::Release};
+  static constexpr std::array<MapField, kMapColumnCount> kDrumFields = {
+      MapField::Key,     MapField::Sample,   MapField::RelUnity,   MapField::Volume,
+      MapField::Pan,     MapField::Reverb,   MapField::Attack,     MapField::SustainRate,
+      MapField::SustainMode, MapField::Release};
+  const bool drum = kind == akseq::config::InstrumentKind::Drum;
+  mapFields_ = drum ? kDrumFields : kMelodicFields;
+  QStringList headers;
+  headers.reserve(kMapColumnCount);
+  for (const char* key : (drum ? kDrumKeys : kMelodicKeys)) {
+    headers << QString::fromStdString(akseq::loc::tr(key));
+  }
+  mapTable_->setHorizontalHeaderLabels(headers);
+}
+
+void InstrumentPanel::applyMapColumnWidths() {
+  if (mapTable_ == nullptr) return;
+  // EVERY COLUMN IS AT LEAST AS WIDE AS ITS CELL'S SPIN BOX, and at least as wide as its own header. The
+  // view stretches each cell widget to its column, so the value is never squeezed into a fixed-width
+  // widget, and a column made wider by its header does not leave the blank strip the old 60px widget left
+  // sitting at its left edge. The 4px on top of the cell width is the view's own cell margin: a widget
+  // whose minimum equals its column would otherwise be clamped against that margin. No column is
+  // stretched — a stretched last section put its number at the far right of a wide empty cell (screenshot
+  // 2026-10-18); the widths are uniform and the table leaves its leftover space outside the last column.
+  const int cellWidth = mapCellMinimumWidth(mapTable_);
+  QHeaderView* header = mapTable_->horizontalHeader();
+  if (header == nullptr) return;
+  for (int column = 0; column < mapTable_->columnCount(); ++column) {
+    const int headerWidth = header->sectionSizeHint(column) + kMapHeaderPad;
+    mapTable_->setColumnWidth(column, std::max(cellWidth + 4, headerWidth));
+  }
+}
+
+void InstrumentPanel::updateMapButtons() {
+  if (mapAdd_ == nullptr) return;
+  // ADD is a model edit, so it needs an instrument to edit and a loaded song to belong to; REMOVE needs
+  // a row. A disabled control is the honest state here: an ADD on an empty list would create nothing.
+  const bool hasInstrument = loaded_ && tab_ == 0 && instrumentRow_ >= 0 &&
+                             instrumentRow_ < static_cast<int>(model_.instruments.size());
+  mapAdd_->setEnabled(hasInstrument);
+  mapRemove_->setEnabled(mapTable_ != nullptr && mapTable_->rowCount() > 0);
+}
+
+void InstrumentPanel::rebuildKeyMapTable() {
+  if (mapTable_ == nullptr) return;
+  const akseq::config::InstrumentKind kind = currentKind();
+  applyMapHeaders(kind);
+  // THE COLUMNS ARE MEASURED HERE, after the headers changed with the kind (and with the language) and
+  // before any cell is placed: their widths are the floor a cell's spin box needs, so the widget is never
+  // narrower than the number it must show.
+  applyMapColumnWidths();
+  const int cellWidth = mapCellMinimumWidth(mapTable_);
+
+  const akseq::config::Instrument* instrument = nullptr;
+  if (instrumentRow_ >= 0 && instrumentRow_ < static_cast<int>(model_.instruments.size())) {
+    instrument = &model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  }
+  const int sampleCount = static_cast<int>(model_.samples.size());
+  const int rows = instrument == nullptr
+                       ? 0
+                       : kind == akseq::config::InstrumentKind::Drum
+                             ? static_cast<int>(instrument->drumRecords.size())
+                             : static_cast<int>(instrument->regions.size());
+
+  mapLoading_ = true;
+  // ZERO FIRST, THEN THE ROW COUNT: shrinking to zero is what DELETES the old cell widgets (and with them
+  // their event filters and signal connections), so a rebuild cannot leak a QSpinBox bound to a stale row.
+  mapTable_->setRowCount(0);
+  mapTable_->setRowCount(rows);
+  for (int row = 0; row < rows; ++row) {
+    for (int column = 0; column < kMapColumnCount; ++column) {
+      const MapField field = mapFields_[static_cast<std::size_t>(column)];
+      // THE MODEL'S OWN VALUE FOR THIS CELL, read once before the widget exists; the spin box's range
+      // clamps it and the model is never written while the table is being populated.
+      int initial = 0;
+      if (kind == akseq::config::InstrumentKind::Drum) {
+        const akseq::config::InstrumentDrumRecord& record =
+            instrument->drumRecords[static_cast<std::size_t>(row)];
+        switch (field) {
+          case MapField::Key: initial = record.key; break;
+          case MapField::Sample: initial = record.sample; break;
+          case MapField::RelUnity: initial = record.relUnityKey; break;
+          case MapField::Volume: initial = record.volume; break;
+          case MapField::Pan: initial = record.pan; break;
+          case MapField::Reverb: initial = record.reverb; break;
+          case MapField::Attack: initial = record.envelope.attack; break;
+          case MapField::SustainRate: initial = record.envelope.sustainRate; break;
+          case MapField::SustainMode: initial = record.envelope.sustainMode; break;
+          case MapField::Release: initial = record.envelope.releaseRate; break;
+          case MapField::LowKey:
+          case MapField::HighKey:
+            break;
+        }
+      } else {
+        const akseq::config::InstrumentRegion& region =
+            instrument->regions[static_cast<std::size_t>(row)];
+        switch (field) {
+          case MapField::LowKey: initial = region.lowKey; break;
+          case MapField::HighKey: initial = region.highKey; break;
+          case MapField::Sample: initial = region.sample; break;
+          case MapField::Volume: initial = region.volume; break;
+          case MapField::Pan: initial = region.pan; break;
+          case MapField::Reverb: initial = region.reverb; break;
+          case MapField::Attack: initial = region.envelope.attack; break;
+          case MapField::SustainRate: initial = region.envelope.sustainRate; break;
+          case MapField::SustainMode: initial = region.envelope.sustainMode; break;
+          case MapField::Release: initial = region.envelope.releaseRate; break;
+          case MapField::Key:
+          case MapField::RelUnity:
+            break;
+        }
+      }
+
+      QSpinBox* spin = nullptr;
+      if (field == MapField::SustainMode) {
+        auto* mode = new SustainModeSpinBox(mapTable_);
+        mode->setMode(initial);
+        spin = mode;
+      } else {
+        auto* box = new QSpinBox(mapTable_);
+        switch (field) {
+          // KEYS: 0..127 for a region's range and for a kit record's index.
+          case MapField::LowKey:
+          case MapField::HighKey:
+          case MapField::Key:
+          case MapField::RelUnity:
+            box->setRange(0, 127);
+            break;
+          // SAMPLE IDS: -1 is "unassigned" and is a real state, drawn as "—" rather than as sample 0.
+          case MapField::Sample:
+            box->setRange(-1, std::max(-1, sampleCount - 1));
+            box->setSpecialValueText(QStringLiteral("—"));
+            break;
+          case MapField::Volume:
+            box->setRange(0, 127);
+            break;
+          case MapField::Pan:
+            box->setRange(-1, 127);
+            box->setSpecialValueText(QStringLiteral("—"));
+            break;
+          case MapField::Reverb:
+            box->setRange(-1, 1);
+            box->setSpecialValueText(QStringLiteral("—"));
+            break;
+          // THE ENVELOPE FIELDS. Attack is 0..255 because bit 7 is the driver's exponential-attack flag
+          // (docs/79 section 79.3); release is the driver's 5-bit rate.
+          case MapField::Attack:
+            box->setRange(0, 255);
+            break;
+          case MapField::SustainRate:
+            box->setRange(0, 127);
+            break;
+          case MapField::Release:
+            box->setRange(0, 31);
+            break;
+          case MapField::SustainMode:
+            break;
+        }
+        box->setValue(clampTo(initial, box->minimum(), box->maximum()));
+        spin = box;
+      }
+      // A CELL SPIN BOX THAT CAN ACTUALLY BE READ. The old fixed 60px was narrower than this pane's
+      // generic QSpinBox padding plus the two sub-control buttons, so the value text collapsed to a sliver
+      // and only the arrows showed. `mapSpin` narrows the padding (its rule is in setTheme), the width
+      // comes from the font metrics, and the text is right-aligned because these are numbers. The width is
+      // a MINIMUM, not a fixed width, so the view stretches the widget to fill its column and no blank
+      // strip is left beside it.
+      spin->setObjectName(QStringLiteral("mapSpin"));
+      spin->setMinimumWidth(cellWidth);
+      spin->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+      // THE ROW IS SELECTED BY FOCUS, because the cell widget swallows the click that would have selected
+      // it; `eventFilter` turns FocusIn into the row selection REMOVE ROW acts on.
+      spin->installEventFilter(this);
+      mapTable_->setCellWidget(row, column, spin);
+      auto* item = new QTableWidgetItem();
+      item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+      mapTable_->setItem(row, column, item);
+      // THE EDIT WRITES THE MODEL, NOTHING ELSE. This handler must never rebuild the table: the QSpinBox
+      // that emitted the signal is the table's own child, and a rebuild here would delete it mid-edit.
+      connect(spin, &QSpinBox::valueChanged, this, [this, row, column, field, spin](int) {
+        if (mapLoading_) return;
+        const int value =
+            field == MapField::SustainMode ? sustainModeFromIndex(spin->value()) : spin->value();
+        onMapCellEdited(row, column, value);
+      });
+    }
+  }
+
+  // THE SECTION'S OWN WORDS, re-resolved here so `retranslate()` and a rebuild cannot disagree: every
+  // string comes from the key it was built with, never from a second copy.
+  keyMapHeading_->setText(QString::fromStdString(akseq::loc::tr("instrument.map.heading")));
+  const bool drum = kind == akseq::config::InstrumentKind::Drum;
+  keyMapKind_->setText(
+      QString::fromStdString(akseq::loc::tr(drum ? "instrument.map.drums" : "instrument.map.regions")));
+  mapAdd_->setText(
+      QString::fromStdString(akseq::loc::tr(drum ? "instrument.map.add.kit" : "instrument.map.add")));
+  mapAdd_->setToolTip(QString::fromStdString(
+      akseq::loc::tr(drum ? "instrument.map.add.kit.tip" : "instrument.map.add.tip")));
+  mapRemove_->setText(QString::fromStdString(akseq::loc::tr("instrument.map.remove")));
+  mapRemove_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.map.remove.tip")));
+  keyMapHint_->setText(QString::fromStdString(akseq::loc::tr(
+      "instrument.map.hint.none", {{"add", mapAdd_->text().toStdString()}})));
+
+  // NO MAP IS A REAL STATE, and the hint replaces the grid: the assigned samples cover the whole
+  // keyboard, which is the FF4-FF7 shape the migration produces. The ADD button stays beside it.
+  const bool hasMap = rows > 0;
+  mapTable_->setVisible(hasMap);
+  keyMapHint_->setVisible(!hasMap);
+  if (hasMap) {
+    // A TABLE THAT GROWS WITHOUT A CEILING WOULD PUSH THE SAMPLE VIEW OFF THE SCREEN: kMapVisibleRows rows
+    // are shown at once and the table scrolls internally past that (the detail stack has its own scroll
+    // area). THE SCROLL BAR IS PART OF THE HEIGHT: the old formula counted rows only, so when the ten
+    // columns needed a horizontal scroll bar it took a row's worth of the viewport and the fifth row was
+    // clipped — the "~4 rows" the screenshot showed.
+    const int visibleRows = std::min(rows, kMapVisibleRows);
+    mapTable_->setFixedHeight(kTableHeaderHeight + kTableRowHeight * visibleRows +
+                              metrics::kScrollBarThickness + 10);
+    mapSelectedRow_ = clampTo(mapSelectedRow_ < 0 ? 0 : mapSelectedRow_, 0, rows - 1);
+    mapTable_->selectRow(mapSelectedRow_);
+  } else {
+    mapSelectedRow_ = -1;
+  }
+  mapLoading_ = false;
+  updateMapButtons();
+}
+
+void InstrumentPanel::onMapCellEdited(int row, int column, int value) {
+  if (mapLoading_ || !loaded_ || tab_ != 0) return;
+  if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(model_.instruments.size())) return;
+  if (column < 0 || column >= kMapColumnCount) return;
+  auto& instrument = model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  const MapField field = mapFields_[static_cast<std::size_t>(column)];
+  const int lastSample = std::max(-1, static_cast<int>(model_.samples.size()) - 1);
+  if (instrument.kind == akseq::config::InstrumentKind::Drum) {
+    if (row < 0 || row >= static_cast<int>(instrument.drumRecords.size())) return;
+    auto& record = instrument.drumRecords[static_cast<std::size_t>(row)];
+    switch (field) {
+      case MapField::Key: record.key = clampTo(value, 0, 127); break;
+      case MapField::Sample: record.sample = clampTo(value, -1, lastSample); break;
+      case MapField::RelUnity: record.relUnityKey = clampTo(value, 0, 127); break;
+      case MapField::Volume: record.volume = clampTo(value, 0, 127); break;
+      case MapField::Pan: record.pan = clampTo(value, -1, 127); break;
+      case MapField::Reverb: record.reverb = clampTo(value, -1, 1); break;
+      case MapField::Attack: record.envelope.attack = clampTo(value, 0, 255); break;
+      case MapField::SustainRate: record.envelope.sustainRate = clampTo(value, 0, 127); break;
+      case MapField::SustainMode: record.envelope.sustainMode = value; break;
+      case MapField::Release: record.envelope.releaseRate = clampTo(value, 0, 31); break;
+      case MapField::LowKey:
+      case MapField::HighKey:
+        break;
+    }
+  } else {
+    if (row < 0 || row >= static_cast<int>(instrument.regions.size())) return;
+    auto& region = instrument.regions[static_cast<std::size_t>(row)];
+    switch (field) {
+      case MapField::LowKey: region.lowKey = clampTo(value, 0, 127); break;
+      case MapField::HighKey: region.highKey = clampTo(value, 0, 127); break;
+      case MapField::Sample: region.sample = clampTo(value, -1, lastSample); break;
+      case MapField::Volume: region.volume = clampTo(value, 0, 127); break;
+      case MapField::Pan: region.pan = clampTo(value, -1, 127); break;
+      case MapField::Reverb: region.reverb = clampTo(value, -1, 1); break;
+      case MapField::Attack: region.envelope.attack = clampTo(value, 0, 255); break;
+      case MapField::SustainRate: region.envelope.sustainRate = clampTo(value, 0, 127); break;
+      case MapField::SustainMode: region.envelope.sustainMode = value; break;
+      case MapField::Release: region.envelope.releaseRate = clampTo(value, 0, 31); break;
+      case MapField::Key:
+      case MapField::RelUnity:
+        break;
+    }
+  }
+  mapSelectedRow_ = row;
+  // AN UNSAVED MODEL EDIT, the same class of change as a field commit, so it marks dirty and says so
+  // through the status bar instead of replacing the widget (which would end the edit in progress).
+  dirty_ = true;
+  updateSummary();
+  emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.status.mapchanged")));
+}
+
+void InstrumentPanel::onAddMapRow() {
+  if (!loaded_ || tab_ != 0) return;
+  if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(model_.instruments.size())) return;
+  auto& instrument = model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  const int firstSample = instrument.samples.empty() ? -1 : instrument.samples.front();
+  if (instrument.kind == akseq::config::InstrumentKind::Drum) {
+    akseq::config::InstrumentDrumRecord record;
+    // THE KIT'S OWN KEYS: FF7's kit is twelve records at keys 24..35, so the first record is 24 and a
+    // later one follows the last; the rest of the record is the struct's defaults (relUnity 60,
+    // volume 127, pan 64 centre, reverb on).
+    record.key = nextDrumKey(instrument.drumRecords);
+    record.sample = firstSample;
+    instrument.drumRecords.push_back(record);
+    mapSelectedRow_ = static_cast<int>(instrument.drumRecords.size()) - 1;
+  } else {
+    // THE SPEC'S SEED: the whole keyboard, the first assigned sample, full volume, and pan/reverb left to
+    // inherit the track's state (-1), which is the honest default for a melodic region.
+    akseq::config::InstrumentRegion region;
+    region.lowKey = 0;
+    region.highKey = 127;
+    region.sample = firstSample;
+    region.volume = 127;
+    region.pan = -1;
+    region.reverb = -1;
+    instrument.regions.push_back(region);
+    mapSelectedRow_ = static_cast<int>(instrument.regions.size()) - 1;
+  }
+  dirty_ = true;
+  // A STRUCTURAL EDIT (the row count changed) is one of the two places a rebuild is correct — there is no
+  // cell edit in flight here, only a button click.
+  rebuildKeyMapTable();
+  updateSummary();
+  emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.status.mapchanged")));
+}
+
+void InstrumentPanel::onRemoveMapRow() {
+  if (!loaded_ || tab_ != 0) return;
+  if (instrumentRow_ < 0 || instrumentRow_ >= static_cast<int>(model_.instruments.size())) return;
+  if (mapSelectedRow_ < 0) return;
+  auto& instrument = model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  if (instrument.kind == akseq::config::InstrumentKind::Drum) {
+    if (mapSelectedRow_ >= static_cast<int>(instrument.drumRecords.size())) return;
+    instrument.drumRecords.erase(instrument.drumRecords.begin() + mapSelectedRow_);
+  } else {
+    if (mapSelectedRow_ >= static_cast<int>(instrument.regions.size())) return;
+    instrument.regions.erase(instrument.regions.begin() + mapSelectedRow_);
+  }
+  dirty_ = true;
+  // The selection may now point past the end; `rebuildKeyMapTable` clamps it and highlights a surviving
+  // row rather than leaving the table with nothing selected.
+  rebuildKeyMapTable();
+  updateSummary();
+  emit statusMessage(QString::fromStdString(akseq::loc::tr("instrument.status.mapchanged")));
+}
+
+bool InstrumentPanel::eventFilter(QObject* watched, QEvent* event) {
+  // THE ROW FOLLOWS THE CELL THE USER IS EDITING. QTableWidget's own selection never sees a click on a
+  // cell widget, so without this REMOVE ROW would always act on whichever row happened to be selected
+  // first. Mapping back through `cellWidget` keeps the widget the single source of truth for position.
+  if (event != nullptr && event->type() == QEvent::FocusIn && mapTable_ != nullptr) {
+    for (int row = 0; row < mapTable_->rowCount(); ++row) {
+      for (int column = 0; column < mapTable_->columnCount(); ++column) {
+        if (mapTable_->cellWidget(row, column) == watched) {
+          mapSelectedRow_ = row;
+          mapTable_->selectRow(row);
+          return QWidget::eventFilter(watched, event);
+        }
+      }
+    }
+  }
+  return QWidget::eventFilter(watched, event);
+}
+
+// =====================================================================================================
+// THE FF8/FF9 INSTRUMENT STANDARD, part 2: the EFFECT DESTINATIONS
+// =====================================================================================================
+
+QString InstrumentPanel::targetDriverId() const {
+  if (destTarget_ != nullptr) {
+    const int index = destTarget_->currentIndex();
+    if (index >= 0) return destTarget_->itemData(index).toString();
+  }
+  const std::string_view fallback = akseq::config::defaultDriver().id;
+  return QString::fromUtf8(fallback.data(), static_cast<int>(fallback.size()));
+}
+
+const akseq::config::DriverInstrumentProfile& InstrumentPanel::targetProfile() const {
+  const std::string id = targetDriverId().toStdString();
+  if (const akseq::config::DriverInstrumentProfile* profile =
+          akseq::config::instrumentProfileForDriver(id)) {
+    return *profile;
+  }
+  // AN UNKNOWN ID FALLS BACK TO THE DEFAULT PROFILE rather than an empty one: `setOutputDriverId` selects
+  // the default row in that case, so this branch is only reachable if the picker itself was rebuilt
+  // without the registry.
+  return akseq::config::defaultInstrumentProfile();
+}
+
+QString InstrumentPanel::applicationName() const {
+  // THE THREE ANSWERS, in the order the shell's rule states them (Lead, 2026-10-18): every destination row
+  // stored in instrument data -> "native"; otherwise a stream this build can write -> "importBake";
+  // otherwise "noEncoder". One derivation for the sentence, the summary and the readback.
+  const auto plan = akseq::config::planInstrumentEffects(targetProfile(), currentKind());
+  bool allNative = true;
+  for (const akseq::config::InstrumentEffectPlan& row : plan) {
+    if (row.method.storage != akseq::config::EffectStorage::NativeInstrumentData &&
+        row.method.storage != akseq::config::EffectStorage::SequenceInstrument) {
+      allNative = false;
+      break;
+    }
+  }
+  if (allNative) return QStringLiteral("native");
+  if (akseq::codec::akao::canBakeFor(targetProfile())) return QStringLiteral("importBake");
+  return QStringLiteral("noEncoder");
+}
+
+QString InstrumentPanel::applicationSentence() const {
+  const QString application = applicationName();
+  if (application == QLatin1String("native")) {
+    return QString::fromStdString(akseq::loc::tr("instrument.application.native"));
+  }
+  if (application == QLatin1String("importBake")) {
+    return QString::fromStdString(akseq::loc::tr("instrument.application.importBake"));
+  }
+  // THE THIRD SENTENCE NAMES THE DRIVER, from the catalogue title the picker itself displays, so the
+  // sentence and the combo row cannot call it two different things.
+  std::string driverTitle = akseq::loc::tr("driver.unknown");
+  if (const akseq::config::MusicSystemDriver* driver =
+          akseq::config::driverById(targetDriverId().toStdString())) {
+    driverTitle = akseq::loc::tr(driver->title);
+  }
+  return QString::fromStdString(
+      akseq::loc::tr("instrument.application.noEncoder", {{"driver", driverTitle}}));
+}
+
+void InstrumentPanel::rebuildDestTable() {
+  if (destTable_ == nullptr) return;
+  destHeading_->setText(QString::fromStdString(akseq::loc::tr("instrument.dest.heading")));
+  destDriverLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.dest.driver")));
+  destTargetLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.dest.target")));
+  destTable_->setHorizontalHeaderLabels(
+      {QString::fromStdString(akseq::loc::tr("instrument.dest.column.effect")),
+       QString::fromStdString(akseq::loc::tr("instrument.dest.column.storage")),
+       QString::fromStdString(akseq::loc::tr("instrument.dest.column.carrier"))});
+
+  const auto plan = akseq::config::planInstrumentEffects(targetProfile(), currentKind());
+  destTable_->setRowCount(akseq::config::kInstrumentEffectCount);
+  for (int i = 0; i < akseq::config::kInstrumentEffectCount; ++i) {
+    const akseq::config::InstrumentEffectPlan& row = plan[static_cast<std::size_t>(i)];
+    const akseq::config::EffectMethod& method = row.method;
+    auto* effectItem = new QTableWidgetItem(
+        QString::fromStdString(akseq::loc::tr(akseq::config::instrumentEffectNameKey(row.effect))));
+    auto* storageItem = new QTableWidgetItem(
+        QString::fromStdString(akseq::loc::tr(akseq::config::effectStorageNameKey(method.storage))));
+    // THE CARRIER IS THE FORMAT'S OWN TEXT, wrapped in the storage word's sentence: the command/field
+    // inside {command} is untranslated because it is a format fact, while "baked as"/"native:" is not.
+    QString carrier;
+    if (method.storage == akseq::config::EffectStorage::SequenceEvent) {
+      carrier = QString::fromStdString(
+          akseq::loc::tr("instrument.dest.bakedas", {{"command", std::string(method.carrier)}}));
+    } else if (method.native()) {
+      carrier = QString::fromStdString(
+          akseq::loc::tr("instrument.dest.nativeas", {{"command", std::string(method.carrier)}}));
+    }
+    auto* carrierItem = new QTableWidgetItem(carrier);
+    // WHEN THE FORMAT COULD STORE WHAT THIS BUILD BAKES (FF7's `0xEC` kit for a drum record's attenuation
+    // and pan), the tooltip names that native home; the column itself keeps saying what will happen.
+    if (!method.nativeCarrier.empty() && method.nativeStorage != method.storage) {
+      carrierItem->setToolTip(QString::fromStdString(akseq::loc::tr(
+          "instrument.dest.nativeas", {{"command", std::string(method.nativeCarrier)}})));
+    }
+    for (QTableWidgetItem* item : {effectItem, storageItem, carrierItem}) {
+      item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    }
+    destTable_->setItem(i, 0, effectItem);
+    destTable_->setItem(i, 1, storageItem);
+    destTable_->setItem(i, 2, carrierItem);
+  }
+}
+
+void InstrumentPanel::updateApplicationLine() {
+  if (destApplication_ == nullptr) return;
+  destApplication_->setText(applicationSentence());
+}
+
+void InstrumentPanel::updateDriverLine() {
+  if (destDriverValue_ == nullptr) return;
+  // The RUNNING driver, re-resolved from its catalogue key: an F2 language switch must re-word this line
+  // without the shell having to call setOutputDriverId again.
+  destDriverValue_->setText(QString::fromStdString(
+      runningDriverTitleKey_.empty() ? akseq::loc::tr("driver.unknown")
+                                     : akseq::loc::tr(runningDriverTitleKey_)));
+}
+
+void InstrumentPanel::selectTargetDriver(const std::string& driverId) {
+  if (destTarget_ == nullptr) return;
+  for (int index = 0; index < destTarget_->count(); ++index) {
+    if (destTarget_->itemData(index).toString().toStdString() == driverId) {
+      if (destTarget_->currentIndex() != index) {
+        // BLOCKED, because the caller (setOutputDriverId) rebuilds the table itself and a second rebuild
+        // through the signal would double the work without changing the result.
+        const QSignalBlocker blocker(destTarget_);
+        destTarget_->setCurrentIndex(index);
+      }
+      return;
+    }
+  }
+}
+
+void InstrumentPanel::setOutputDriverId(const std::string& driverId) {
+  const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(driverId);
+  runningDriverTitleKey_ = driver != nullptr ? std::string(driver->title) : std::string();
+  updateDriverLine();
+  // AN UNKNOWN ID IS A REAL STATE (an old settings file naming a removed driver): the picker falls back to
+  // the default profile rather than inventing a row for it, and the OUTPUT DRIVER line says so.
+  selectTargetDriver(driver != nullptr ? driverId : std::string(akseq::config::defaultDriver().id));
+  rebuildDestTable();
+  updateApplicationLine();
+  updateSummary();
+}
+
+// =====================================================================================================
+// THE HEADLESS READBACK of the two sections
+// =====================================================================================================
+
+QString InstrumentPanel::instrumentMapSummary() const {
+  const akseq::config::Instrument* instrument = nullptr;
+  if (instrumentRow_ >= 0 && instrumentRow_ < static_cast<int>(model_.instruments.size())) {
+    instrument = &model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  }
+  const akseq::config::InstrumentKind kind = currentKind();
+  const QString mode = instrument == nullptr
+                           ? QStringLiteral("none")
+                           : kind == akseq::config::InstrumentKind::Drum ? QStringLiteral("drums")
+                                                                        : QStringLiteral("regions");
+  QString out = QStringLiteral("map kind=%1 row=%2 regions=%3 drums=%4\n")
+                    .arg(mode)
+                    .arg(instrumentRow_)
+                    .arg(instrument == nullptr ? 0 : static_cast<int>(instrument->regions.size()))
+                    .arg(instrument == nullptr ? 0 : static_cast<int>(instrument->drumRecords.size()));
+  if (instrument == nullptr) {
+    out += QStringLiteral("  (no instrument selected)\n");
+  } else if (kind == akseq::config::InstrumentKind::Drum) {
+    for (std::size_t i = 0; i < instrument->drumRecords.size(); ++i) {
+      const akseq::config::InstrumentDrumRecord& record = instrument->drumRecords[i];
+      out += QStringLiteral(
+                 "  drum[%1] key=%2 sample=%3 relUnity=%4 volume=%5 pan=%6 reverb=%7 env=%8/%9/%10/%11\n")
+                 .arg(static_cast<int>(i))
+                 .arg(record.key)
+                 .arg(record.sample)
+                 .arg(record.relUnityKey)
+                 .arg(record.volume)
+                 .arg(record.pan)
+                 .arg(record.reverb)
+                 .arg(record.envelope.attack)
+                 .arg(record.envelope.sustainRate)
+                 .arg(record.envelope.sustainMode)
+                 .arg(record.envelope.releaseRate);
+    }
+  } else {
+    for (std::size_t i = 0; i < instrument->regions.size(); ++i) {
+      const akseq::config::InstrumentRegion& region = instrument->regions[i];
+      out += QStringLiteral(
+                 "  region[%1] low=%2 high=%3 sample=%4 volume=%5 pan=%6 reverb=%7 env=%8/%9/%10/%11\n")
+                 .arg(static_cast<int>(i))
+                 .arg(region.lowKey)
+                 .arg(region.highKey)
+                 .arg(region.sample)
+                 .arg(region.volume)
+                 .arg(region.pan)
+                 .arg(region.reverb)
+                 .arg(region.envelope.attack)
+                 .arg(region.envelope.sustainRate)
+                 .arg(region.envelope.sustainMode)
+                 .arg(region.envelope.releaseRate);
+    }
+  }
+
+  const auto plan = akseq::config::planInstrumentEffects(targetProfile(), kind);
+  out += QStringLiteral("dest driver=\"%1\" rows=%2 application=%3\n")
+             .arg(targetDriverId())
+             .arg(akseq::config::kInstrumentEffectCount)
+             .arg(applicationName());
+  for (int i = 0; i < akseq::config::kInstrumentEffectCount; ++i) {
+    const akseq::config::EffectMethod& method = plan[static_cast<std::size_t>(i)].method;
+    out += QStringLiteral("  dest[%1] effect=%2 storage=%3 carrier=%4\n")
+               .arg(i)
+               .arg(QString::fromStdString(akseq::loc::tr(akseq::config::instrumentEffectNameKey(
+                   static_cast<akseq::config::InstrumentEffect>(i)))))
+               .arg(QString::fromStdString(
+                   akseq::loc::tr(akseq::config::effectStorageNameKey(method.storage))))
+               .arg(method.carrier.empty() ? QStringLiteral("-")
+                                           : QString::fromStdString(std::string(method.carrier)));
+  }
+  return out;
+}
+
 void InstrumentPanel::retranslate() {
   // The field block: three labels, the Type label and the two switch halves, each from the key it was built
   // with. The switch's tooltips carry the EVIDENCE about a drum kit, so they are rebuilt by the same code that
@@ -1170,6 +2168,26 @@ void InstrumentPanel::retranslate() {
   if (kindDrum_ != nullptr) {
     kindDrum_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind.drum")));
     kindDrum_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.kind.set.drum")));
+  }
+  // THE FF8/FF9 STANDARD'S TWO SECTIONS. Their headings, sub-label, hint, button words, column headers,
+  // effect names, storage words and the APPLICATION sentence all live in the catalogue, so the two tables
+  // are REBUILT rather than re-worded — a rebuilt cell is the only way a storage word changes language.
+  if (keyMapSection_ != nullptr) {
+    rebuildKeyMapTable();
+  }
+  if (destSection_ != nullptr) {
+    updateDriverLine();
+    // The picker's rows carry catalogue KEYS in their order, so the titles are re-worded in place and the
+    // selected id does not move. (The ids are item data, untouched by setItemText.)
+    for (int i = 0; i < destTarget_->count() &&
+                    i < static_cast<int>(akseq::config::drivers().size());
+         ++i) {
+      destTarget_->setItemText(
+          i, QString::fromStdString(
+                 akseq::loc::tr(akseq::config::drivers()[static_cast<std::size_t>(i)].title)));
+    }
+    rebuildDestTable();
+    updateApplicationLine();
   }
   // The panes' own words, then this pane's heading through the one function that sets it.
   if (envelope_ != nullptr) envelope_->retranslate();
@@ -1245,6 +2263,36 @@ QString InstrumentPanel::summary() const {
     if (sample.generalMidiPatch >= 0) ++gmAssigned;
   }
 
+  // THE FF8/FF9 STANDARD'S SECTIONS, READ BACK. These are APPENDED (the original fields keep their order and
+  // their numbers, so a reader that parses the earlier ones is unaffected): the map's mode and row count, the
+  // model's two map sizes, the selected target driver, the destination table's size and first storage word,
+  // and the APPLICATION verdict the sentence below the table states.
+  const akseq::config::Instrument* selectedInstrument = nullptr;
+  if (instrumentRow_ >= 0 && instrumentRow_ < static_cast<int>(model_.instruments.size())) {
+    selectedInstrument = &model_.instruments[static_cast<std::size_t>(instrumentRow_)];
+  }
+  const akseq::config::InstrumentKind mapKindEnum = currentKind();
+  const QString mapKind =
+      selectedInstrument == nullptr
+          ? QStringLiteral("none")
+          : mapKindEnum == akseq::config::InstrumentKind::Drum ? QStringLiteral("drums")
+                                                               : QStringLiteral("regions");
+  const int mapRows =
+      selectedInstrument == nullptr
+          ? 0
+          : mapKindEnum == akseq::config::InstrumentKind::Drum
+                ? static_cast<int>(selectedInstrument->drumRecords.size())
+                : static_cast<int>(selectedInstrument->regions.size());
+  const int regionCount =
+      selectedInstrument == nullptr ? 0 : static_cast<int>(selectedInstrument->regions.size());
+  const int drumCount =
+      selectedInstrument == nullptr ? 0 : static_cast<int>(selectedInstrument->drumRecords.size());
+  const QString destDriver = targetDriverId();
+  const int targetDrivers = destTarget_ != nullptr ? destTarget_->count() : 0;
+  const int destRows = destTable_ != nullptr ? destTable_->rowCount() : 0;
+  const QString destFirstStorage =
+      destRows > 0 && destTable_->item(0, 1) != nullptr ? destTable_->item(0, 1)->text() : QString();
+
   return QStringLiteral(
              "instruments=%1 samples=%2 tab=%3 dirty=%4"
              "  listColW=%5 panelListShown=%6"
@@ -1252,7 +2300,9 @@ QString InstrumentPanel::summary() const {
              "  stackY: fields=%12 sampleView=%13 envelope=%14 keyboard=%15 order=%16"
              "  sampleListRows=%17 sampleListW=%18 sampleListH=%19 waveW=%20"
              "  gmAssigned=%21/%22 gmJson=%23"
-             "  cornersEmpty: nameField=%24/4  removedSections: assignedSamples=%25 sampleDetails=%26")
+             "  cornersEmpty: nameField=%24/4  removedSections: assignedSamples=%25 sampleDetails=%26"
+             "  mapKind=%27 mapRows=%28 regionCount=%29 drumCount=%30"
+             "  destDriver=\"%31\" targetDrivers=%32 destRows=%33 destFirstStorage=\"%34\" application=%35")
       .arg(model_.instruments.size())
       .arg(model_.samples.size())
       .arg(tab_ == 0 ? QStringLiteral("instruments") : QStringLiteral("samples"))
@@ -1282,7 +2332,16 @@ QString InstrumentPanel::summary() const {
       .arg(jsonStatus_.isEmpty() ? QStringLiteral("(not offered)") : jsonStatus_)
       .arg(cornerEmptyCount(name_))
       .arg(assignedSections)
-      .arg(detailSections);
+      .arg(detailSections)
+      .arg(mapKind)
+      .arg(mapRows)
+      .arg(regionCount)
+      .arg(drumCount)
+      .arg(destDriver)
+      .arg(targetDrivers)
+      .arg(destRows)
+      .arg(destFirstStorage)
+      .arg(applicationName());
 }
 
 }  // namespace akseq::ui

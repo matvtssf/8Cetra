@@ -221,13 +221,14 @@ did not disturb the parts that were already playing.
 3. **Region selection is first-match key containment**, while the driver's scan is history-dependent
    (forward/backward from the previous region). Songs with wide overlapping zones may pick a neighbouring
    region for a note.
-4. **Not mapped (counted):** region volume (`track+0x10A`), drum attenuation and pan/reverb byte, `FE 1C`
-   key-adjust windows, `FE 19` per-note expression fade, `FE 12` volume fade, secondary volume/pan offsets,
-   and the reserved/unknown commands. **The drum record's attenuation/pan/reverb bytes are no longer a
-   mystery, only unimplemented:** the driver semantics are established and measured in
-   [docs/79](79-ff8-drum-instrument-pan-reverb.md) (per-record defaults, the equal-power pan law at
-   `0x80051854`, the EON reverb bit and the attenuation multiply), so this item is now a mapping/Player
-   job rather than a research one.
+4. **Not mapped (counted):** `FE 1C` key-adjust windows, `FE 19` per-note expression fade, `FE 12` volume
+   fade, secondary volume/pan offsets, and the reserved/unknown commands. **Region volume and the drum
+   record's attenuation/pan/reverb bytes are no longer in this list**: the driver semantics were measured in
+   [docs/79](79-ff8-drum-instrument-pan-reverb.md) and the converter now BAKES them into the converted
+   stream as the FF7 driver's own `0xA3`/`0xAA`/`0xC2`-`0xC3` events before each note (option A of docs/79
+   §79.7.2; the implementation, the driver table it obeys and its limits are
+   [docs/81](81-instrument-standard.md), and `Ff8ImportStats::bakedVolumeEvents`/`bakedPanEvents`/
+   `bakedReverbEvents` count what was written).
 5. **No name-based mapping suggestions.** The modal's output column starts at "no suggestion (leave
    unchanged)" because FF8 has no instrument names without a catalogue; the user picks each FF7
    instrument by hand. Arrange still applies a sensible fallback for untouched rows.
@@ -324,9 +325,11 @@ checks 908 16/16, 318a/b 2/2 and 110 6/7 drum samples against the records' relUn
 "mismatch" is two records sharing one art, which per-sample matching cannot attribute; the parsed set
 contains the observed pitch).
 
-**What the trace cannot measure, and the conversion does not claim:** region volume
-(`track+0x10A`), drum attenuation and pan/reverb byte, and the reserved commands are still not mapped
-(§68.7.4). Sample identity does not imply mix fidelity, and the audit says nothing about them.
+**What the trace cannot measure:** the absolute pregain (a track state at the moment of a hit), and the
+reserved commands are still not mapped (§68.7.4). **Region volume and drum attenuation/pan/reverb are now
+baked into the converted stream** (docs/79 §79.7.2 option A, docs/81), so a converted song's mix is no longer
+missing them; sample identity does not imply bit-exact mix fidelity, and this audit makes no claim about
+that.
 
 ## 68.9 The converted FF7-output export: the samples are loaded by the real FF7 driver
 

@@ -6183,6 +6183,10 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // seem to always map to the currently opened output driver". The same helper the load paths use rebuilds
   // both copies of the model, so the screen and the conversion cannot disagree.
   rebuildInstrumentModelFromTargetManifest();
+  // THE INSTRUMENT PANE'S DESTINATION TABLE follows the driver too: which output stream a value would be
+  // stored in (or baked into) is a fact about the driver, and the pane must not keep describing the one
+  // the session had a moment ago.
+  if (instruments_ != nullptr) instruments_->setOutputDriverId(currentDriverId_);
   const akseq::config::MusicSystemDriver* chosen = akseq::config::driverById(currentDriverId_);
   statusBar()->showMessage(
       QStringLiteral("%1: %2").arg(
@@ -6389,6 +6393,11 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     say("instruments envelope: %s", instruments_->envelopeSummary().toStdString().c_str());
     say("instruments keyboard: %s", instruments_->keyboardSummary().toStdString().c_str());
     say("instruments sampleview: %s", instruments_->sampleViewSummary().toStdString().c_str());
+    // THE FF8/FF9 INSTRUMENT STANDARD, read back: the key map / kit rows the pane shows, and the
+    // destination table for the running output driver. Without this a table that silently stopped
+    // filling would look exactly like one whose driver has no effects to report.
+    say("instruments standard: %s", instruments_->instrumentMapSummary().toStdString().c_str());
+    say("instruments output driver: %s", std::string(runningDriver().id).c_str());
     onRailChanged(5);  // Samples, same panel read the other way
     say("samples model: %s", instruments_->summary().toStdString().c_str());
   }
@@ -10675,6 +10684,12 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     importedBank = std::move(bank);
     importedBankLabel = "FF8 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
                         std::to_string(programs) + " programs)";
+    // THE SONG'S REAL INSTRUMENTS, kept for the instrument tab. Moved out of the import result because
+    // the conversion's own bank/program tables are not an instrument list (the pane's model is built from
+    // this set in `applyInstrumentPanelContext`).
+    sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+        std::move(imported.value.sourceInstruments));
+    sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ff8";
     // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths. Resolved the same way the
     // SNES imports resolve it, so every mode agrees about which container an export lands in.
@@ -10729,6 +10744,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
           imported.value.stats = reimported.value.stats;
           imported.value.instrumentRows = std::move(reimported.value.instrumentRows);
           imported.value.programRow = std::move(reimported.value.programRow);
+          // THE STRINGS ARRIVE WITH THEIR MERGE FLAG, so the tab's instruments are the re-converted
+          // document's, not the first pass's.
+          sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+              std::move(reimported.value.sourceInstruments));
+          sourceProgramArtIds_ = reimported.value.programArtIds;
         }
       }
       if (!answer.replaceSoundbank) {
@@ -10847,6 +10867,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     importedBank = std::move(bank);
     importedBankLabel = "FF9 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
                         std::to_string(programs) + " programs)";
+    // THE SONG'S REAL INSTRUMENTS, for the instrument tab (the FF8 branch's twin).
+    sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+        std::move(imported.value.sourceInstruments));
+    sourceProgramArtIds_ = imported.value.programArtIds;
     driverId_ = "ff9";
     // A REAL FF7 HOST IMAGE for the export/instrument-catalogue paths, exactly as the FF8/SNES imports.
     if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
@@ -10880,6 +10904,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
           imported.value.stats = reimported.value.stats;
           imported.value.instrumentRows = std::move(reimported.value.instrumentRows);
           imported.value.programRow = std::move(reimported.value.programRow);
+          // The FF8 branch's twin: the re-converted document's instruments replace the first pass's.
+          sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+              std::move(reimported.value.sourceInstruments));
+          sourceProgramArtIds_ = reimported.value.programArtIds;
         }
       }
       if (!answer.replaceSoundbank) {
@@ -11256,6 +11284,115 @@ void MainWindow::rebuildInstrumentModelFromTargetManifest() {
   }
 }
 
+namespace {
+
+// THE SONG'S REAL INSTRUMENTS, from the FF8/FF9 import's source set, as the panel's model.
+//
+// WHY THE SHELL BUILDS THIS AND NOT THE PANEL. The panel deliberately knows nothing about PSF files or
+// importers; it edits a model. The converter is what knows that a region's `art` resolves to a synthesized
+// bank program, so the translation from the source game's record shapes to the model's lives here, in the
+// one place that already holds both the import result and the bank.
+//
+// SAMPLE IDS ARE SYNTHESIZED-BANK PROGRAM IDS, which is what the sample view, the envelope pane and the
+// keyboard audition can actually play. A source art that no program carries (an unused direct art) maps to
+// -1 ("unassigned") rather than to an invented sample.
+akseq::config::InstrumentModel instrumentModelFromSourceInstruments(
+    const akseq::codec::akao::SourceInstrumentSet& source, const akseq::play::AkaoBank& bank,
+    const std::vector<int>& programArtIds) {
+  using akseq::config::Instrument;
+  using akseq::config::InstrumentDrumRecord;
+  using akseq::config::InstrumentEnvelope;
+  using akseq::config::InstrumentKind;
+  using akseq::config::InstrumentModel;
+  using akseq::config::InstrumentRegion;
+  using akseq::config::Sample;
+
+  InstrumentModel model;
+  model.samples.reserve(bank.articulationCount());
+  for (std::size_t i = 0; i < bank.articulationCount(); ++i) {
+    Sample sample;
+    sample.id = static_cast<int>(i);
+    const int art = i < programArtIds.size() ? programArtIds[i] : -1;
+    if (art >= 0) {
+      sample.name = akseq::loc::tr("instrument.sample.art", {{"art", std::to_string(art)}});
+    }
+    const akseq::play::AkaoArticulation& articulation = bank.articulations[i];
+    sample.spuStart = articulation.spuStart;
+    sample.spuLoop = articulation.spuLoop;
+    sample.unityKey = articulation.unityKey;
+    sample.fineTuneCents = articulation.fineTuneCents;
+    model.samples.push_back(std::move(sample));
+  }
+
+  const auto programForArt = [&programArtIds](int art) {
+    return akseq::codec::akao::sourceBankProgramForArt(programArtIds, art);
+  };
+
+  model.instruments.reserve(source.instruments.size());
+  for (const akseq::codec::akao::SourceInstrument& row : source.instruments) {
+    Instrument instrument;
+    instrument.program = row.program;
+    instrument.name = row.label;
+    instrument.kind = row.drumKit ? InstrumentKind::Drum : InstrumentKind::Melodic;
+    if (row.drumKit) instrument.drumNote = akseq::config::kDrumNoteAny;
+    for (const akseq::codec::akao::SourceInstrumentRegion& region : row.regions) {
+      InstrumentRegion out;
+      out.lowKey = region.keyLow;
+      out.highKey = region.keyHigh;
+      out.sample = programForArt(region.art);
+      out.volume = region.volume;
+      out.envelope = InstrumentEnvelope{region.attack, region.sustainRate, region.sustainMode,
+                                        region.releaseRate};
+      // A melodic region carries no pan/reverb in the format (docs/79 section 79.5), so the model's
+      // "inherit the track's state" default is the honest value; the pane may still set one, and the
+      // bake is what would apply it.
+      instrument.regions.push_back(out);
+      if (out.sample >= 0) instrument.samples.push_back(out.sample);
+    }
+    if (row.drumKit) {
+      for (const akseq::codec::akao::SourceDrumRecord& drum : source.drums) {
+        // AN UNUSED KIT SLOT IS ALL ZERO, and its art id is the sentinel. The parsed table runs to the
+        // collection/sequence bound, so 908's 63 records are 16 used keys and 47 zero pads (docs/79
+        // section 79.2: "1..16 used keys per kit"); listing the pads would be a wall of silent rows.
+        if (drum.art == 0) continue;
+        InstrumentDrumRecord record;
+        record.key = drum.key;
+        record.sample = programForArt(drum.art);
+        record.relUnityKey = drum.relUnity;
+        record.volume = drum.attenuation;
+        record.pan = drum.panReverb & 0x7F;
+        record.reverb = (drum.panReverb & 0x80) != 0 ? 1 : 0;
+        record.envelope = InstrumentEnvelope{drum.attack, drum.sustainRate, drum.sustainMode,
+                                             drum.releaseRate};
+        instrument.drumRecords.push_back(record);
+        if (record.sample >= 0) instrument.samples.push_back(record.sample);
+      }
+    }
+    std::sort(instrument.samples.begin(), instrument.samples.end());
+    instrument.samples.erase(std::unique(instrument.samples.begin(), instrument.samples.end()),
+                             instrument.samples.end());
+    model.instruments.push_back(std::move(instrument));
+  }
+  return model;
+}
+
+}  // namespace
+
+void MainWindow::applyInstrumentPanelContext() {
+  if (instruments_ == nullptr) return;
+  const akseq::config::MusicSystemDriver& driver = runningDriver();
+  // THE OUTPUT DRIVER, as a fact from the shell: the pane never guesses which stream is being written.
+  instruments_->setOutputDriverId(std::string(driver.id));
+  // THE SONG'S OWN INSTRUMENT SET, when it came from an FF8/FF9 import. A song opened afterwards clears
+  // this in `refreshFromModel`, so the two cannot describe different songs.
+  if (sourceInstruments_ == nullptr || playback_.bank() == nullptr || driverId_ != "ff8" &&
+                                                                        driverId_ != "ff9") {
+    return;
+  }
+  instruments_->setSourceModel(instrumentModelFromSourceInstruments(
+      *sourceInstruments_, *playback_.bank(), sourceProgramArtIds_));
+}
+
 void MainWindow::refreshFromModel() {
   const QString name = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
 
@@ -11282,6 +11419,15 @@ void MainWindow::refreshFromModel() {
   // samples side of the model gets its hardware numbers. names.json was already folded in at load.
   instruments_->setBank(playback_.bank(), instrumentNames_);
 
+  // AN FF8/FF9 SOURCE INSTRUMENT SET BELONGS TO THE SONG THAT CARRIED IT. Cleared at the one place every
+  // load path ends, so opening an FF7 song after an FF8 import cannot leave the tab describing the previous
+  // document's instruments. `refreshFromModel` also runs after every edit; the guard is by driver, so the
+  // set survives its own song's edits and nothing else.
+  if (driverId_ != "ff8" && driverId_ != "ff9") {
+    sourceInstruments_.reset();
+    sourceProgramArtIds_.clear();
+  }
+
   // The shell's OWN copy of the model, because three of the io_dialogs operations need one (MIDI, SF2 and
   // the manifest) and the pane's copy is the pane's. Built from the bank the Player parsed, the same way
   // the pane builds its own — one construction, two owners, which is what keeps an export in step with
@@ -11304,6 +11450,10 @@ void MainWindow::refreshFromModel() {
   // `instrumentModel_` built under the previous driver and the mapping modal's OUTPUT suggestions describing
   // the wrong catalogue. One construction, every path.
   rebuildInstrumentModelFromTargetManifest();
+  // AND THE PANE'S OWN CONTEXT: the running output driver's destination table, and - for an FF8/FF9
+  // import - the song's real instruments rather than the conversion's internal programs. AFTER the
+  // catalogue overlay above, because the source model replaces the pane's model wholesale.
+  applyInstrumentPanelContext();
 
   // FF4'S OWN NAMES, BY SAMPLE ID, for an FF4 import's track rows. The block above loads the manifest
   // beside the SONG - which for a ROM import is nothing, and the model then carries whatever the FF7

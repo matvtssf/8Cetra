@@ -20,6 +20,22 @@
 // WHAT THIS DELIBERATELY DOES NOT DO. It does not write to the sequence. An instrument name is
 // documentation ABOUT the music, not part of it — the format has nowhere to put it. Keeping that
 // boundary is what makes the editor safe to use on a file you care about.
+//
+// THE FF8/FF9 INSTRUMENT STANDARD (docs/79, config/instrument_standard.h) added two sections between the
+// field block and the sample view, because an FF8/FF9 instrument carries more than a sample id:
+//
+//   KEY MAP              — the instrument's key-split REGIONS (melodic) or per-key DRUM RECORDS, edited
+//                          straight into the model. FF4-FF7 instruments usually have no map, and then a
+//                          hint sentence replaces the grid rather than an empty table.
+//   EFFECT DESTINATIONS  — where the selected TARGET driver stores each of the eight effects: its own
+//                          instrument data, FF7's sequence-resident kit, a baked sequence event, or nowhere.
+//                          A sentence under the table says what THIS build would do with the values for that
+//                          driver; this pane never bakes anything itself (the FF8/FF9 importers own the
+//                          note-to-record knowledge and the stream), so there is no bake action here.
+//
+// BOTH SECTIONS ARE READ-ONLY ABOUT THE SONG: the key map edits the in-memory model (the same manifest
+// boundary every other field uses), and the destination table is a capability report from the driver
+// registry. The output driver is told to the pane by the shell (`setOutputDriverId`); it is never guessed.
 
 #pragma once
 
@@ -34,12 +50,18 @@
 
 #include <QWidget>
 
+#include <array>
+#include <cstdint>
+#include <string>
 #include <vector>
 
+class QComboBox;
+class QEvent;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QSpinBox;
+class QTableWidget;
 class QToolButton;
 
 namespace akseq::ui {
@@ -53,6 +75,17 @@ class InstrumentPanel : public QWidget {
   // Build the model from the bank. `sampleCount` is the bank's articulation count, which is what makes
   // the migration lossless: each name in names.json attaches to the SAMPLE at that index.
   void setBank(const akseq::play::AkaoBank* bank, const akseq::config::InstrumentNames& names);
+  // REPLACE THE MODEL WITH ONE THE CALLER BUILT. The shell builds this from an FF8/FF9 import's SOURCE
+  // instrument set (`instrumentModelFromSourceInstruments` in shell.cpp) — the song's real key-split
+  // instruments, which the synthesized bank's programs cannot describe. `setBank` stays the path for a
+  // bank-derived (FF7/SNES) model. The panel owns the copy it is handed and resets the selection and the
+  // unsaved marker, so both entry points leave the pane in the same consistent state.
+  void setSourceModel(const akseq::config::InstrumentModel& model);
+  // WHICH DRIVER THIS BUILD PLAYS, as a fact from the shell: called on song load and on driver change.
+  // It sets the OUTPUT DRIVER line and the DEFAULT selection of the TARGET DRIVER picker (the picker
+  // itself lists every registered driver so the user can compare their capability profiles). An id the
+  // registry does not know is a real state and selects the default profile rather than inventing a row.
+  void setOutputDriverId(const std::string& driverId);
   // 0 = Instruments (by program), 1 = Samples (by articulation id).
   void setTab(int tab);
   void setTheme(const Theme& theme);
@@ -93,6 +126,11 @@ class InstrumentPanel : public QWidget {
   // stack order, the geometry that puts the switch right of the fields, the columns of the sample view, and
   // a search of the widget tree for the two removed sections' headings.
   [[nodiscard]] QString summary() const;
+  // HEADLESS READBACK of the two sections added for the FF8/FF9 instrument standard: the selected
+  // instrument's map mode and every row, then the eight destination rows for the selected target driver
+  // (effect, storage word, carrier) and the APPLICATION verdict. This is how the layout is verified
+  // without a screenshot — a table that stopped filling would look exactly like one with nothing to show.
+  [[nodiscard]] QString instrumentMapSummary() const;
   // The envelope pane's state, so a check can confirm the curve is the real generator rather than a
   // placeholder: a drawn curve with no points would look plausible and mean nothing.
   [[nodiscard]] QString envelopeSummary() const;
@@ -131,6 +169,13 @@ class InstrumentPanel : public QWidget {
   // not own the bank -- the shell does -- so the edit is passed up rather than applied here.
   void sampleLoopStartEdited(int sampleId, int block);
 
+ protected:
+  // FOCUS ON A CELL WIDGET SELECTS ITS ROW. A QSpinBox cell widget swallows the click that would
+  // otherwise select the table row, and REMOVE ROW must delete the row the user is looking at rather
+  // than one that happens to be first. One event filter covers every map cell, installed as they are
+  // built (and dropped with the widgets on a rebuild).
+  bool eventFilter(QObject* watched, QEvent* event) override;
+
  private:
   void rebuildList();
   // WHETHER THE LOADED BANK SUPPLIES THE INSTRUMENT NAMES. True for the bank an FF4 import builds (it
@@ -164,6 +209,59 @@ class InstrumentPanel : public QWidget {
   // Everything that follows "the pane is now looking at this sample": the envelope, the waveform, the
   // keyboard's numbers. One function, so those four cannot drift apart on different paths.
   void showResolvedSample(int sampleId);
+
+  // ---- THE FF8/FF9 INSTRUMENT STANDARD: the KEY MAP section ------------------------------------
+  //
+  // A table cell is a value in the MODEL, not in the widget: rebuilding the table is only ever done on
+  // a selection/kind/model change, never from a cell's own edit, or the QSpinBox that emitted the change
+  // would be deleted underneath itself. `onMapCellEdited` therefore only writes the model and re-reads
+  // the summary.
+  void rebuildKeyMapTable();
+  void applyMapHeaders(akseq::config::InstrumentKind kind);
+  // THE COLUMN WIDTHS ARE COMPUTED, NOT CONTENT-SIZED BY THE VIEW. A cell's QSpinBox must be at least as
+  // wide as three digits plus its own buttons, and every column must be at least as wide as its header;
+  // the view then stretches each cell widget to its column, so a wider header column never leaves the
+  // blank strip a fixed-width widget used to leave beside it.
+  void applyMapColumnWidths();
+  void updateMapButtons();
+  void onMapCellEdited(int row, int column, int value);
+  void onAddMapRow();
+  void onRemoveMapRow();
+  // The map's row type: which model field a table column edits. Stored per rebuild, because the melodic
+  // and drum tables have ten columns each but two of them (LOW/HIGH vs KEY, REL UNITY) are different
+  // fields in the same position.
+  enum class MapField : std::uint8_t {
+    LowKey,
+    HighKey,
+    Key,
+    Sample,
+    RelUnity,
+    Volume,
+    Pan,
+    Reverb,
+    Attack,
+    SustainRate,
+    SustainMode,
+    Release,
+  };
+
+  // ---- THE FF8/FF9 INSTRUMENT STANDARD: the EFFECT DESTINATIONS section ------------------------
+  //
+  // The table is built from `config::planInstrumentEffects` for the KIND currently shown and the profile
+  // of the TARGET driver selected in the picker — the panel never decides for itself which driver is
+  // running (the shell tells it) nor which storage a driver uses (the core's table does).
+  void rebuildDestTable();
+  void updateApplicationLine();
+  void updateDriverLine();
+  void selectTargetDriver(const std::string& driverId);
+  [[nodiscard]] akseq::config::InstrumentKind currentKind() const;
+  [[nodiscard]] const akseq::config::DriverInstrumentProfile& targetProfile() const;
+  [[nodiscard]] QString targetDriverId() const;
+  // The APPLICATION verdict for the selected target: "native" when every destination row is instrument
+  // data, "importBake" when the conversion writes the leftovers into a stream this build encodes, and
+  // "noEncoder" otherwise. One derivation, so the sentence and the readback cannot disagree.
+  [[nodiscard]] QString applicationName() const;
+  [[nodiscard]] QString applicationSentence() const;
 
   Theme theme_ = Theme::dark();
   akseq::config::InstrumentModel model_;
@@ -203,6 +301,37 @@ class InstrumentPanel : public QWidget {
   EnvelopePane* envelope_ = nullptr;
   KeyboardPane* keyboard_ = nullptr;
   SampleViewPane* sampleView_ = nullptr;
+
+  // ---- THE KEY MAP SECTION (FF8/FF9 regions or drum records) ------------------------------------
+  QWidget* keyMapSection_ = nullptr;
+  QLabel* keyMapHeading_ = nullptr;
+  QLabel* keyMapKind_ = nullptr;  // REGIONS / DRUM RECORDS, following the selected instrument's kind
+  QLabel* keyMapHint_ = nullptr;  // replaces the table when there is no map; keeps the ADD button beside it
+  QToolButton* mapAdd_ = nullptr;
+  QToolButton* mapRemove_ = nullptr;
+  QTableWidget* mapTable_ = nullptr;
+  std::array<MapField, 10> mapFields_{};  // table column -> model field, set per kind by applyMapHeaders
+  int mapSelectedRow_ = -1;
+  bool mapLoading_ = false;  // guards the cell signals while the table is being populated
+
+  // ---- THE EFFECT DESTINATIONS SECTION -----------------------------------------------------------
+  QWidget* destSection_ = nullptr;
+  QLabel* destHeading_ = nullptr;
+  QLabel* destDriverLabel_ = nullptr;
+  QLabel* destDriverValue_ = nullptr;  // the RUNNING driver (the shell's fact), translated title
+  QLabel* destTargetLabel_ = nullptr;
+  QComboBox* destTarget_ = nullptr;  // every registered driver; the table describes the selected one
+  QTableWidget* destTable_ = nullptr;
+  QLabel* destApplication_ = nullptr;  // one localized sentence: native / importBake / noEncoder
+  // The running driver, kept as its catalogue TITLE KEY so retranslate() can re-word the OUTPUT DRIVER
+  // line without the shell having to call setOutputDriverId again for a language switch.
+  std::string runningDriverTitleKey_;
+  // TRUE WHEN THE MODEL CAME FROM `setSourceModel` RATHER THAN A BANK. The FF8/FF9 import's synthesized
+  // bank carries articulationNames, so `bankCarriesNames()` would otherwise make the list describe the
+  // BANK's programs instead of the source model's instruments. Samples' names may still come from the
+  // bank — only the list and the instrument records are the model's.
+  bool modelOwnsList_ = false;
+
   int soundingKeyCount_ = 0;
   // The selection, held as IDS rather than as list rows: the sample list lives in another pane now, so "the
   // row you clicked" is no longer this panel's to read. `instrumentRow_` is an index into

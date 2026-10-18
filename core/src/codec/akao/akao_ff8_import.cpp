@@ -14,6 +14,8 @@
 
 #include "akseq/codec/akao/akao_ff8_import.h"
 
+#include "akseq/codec/akao/akao_instrument_bake.h"  // the per-note instrument-effect bake (docs/79 option A)
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -723,6 +725,10 @@ struct WalkResult {
   std::int32_t firstLoopJumpTick = 0;
   std::int32_t firstLoopTargetTick = 0;
   std::uint32_t firstLoopTargetAddr = 0;
+  // WHAT THE PER-NOTE INSTRUMENT-EFFECT BAKE WROTE on this track. The FF7 model has no instrument-level
+  // home for an FF8 drum record's attenuation/pan/reverb or a region's volume, so they are baked into the
+  // stream at the notes they apply to (docs/79 section 79.7.2 option A) and counted here.
+  InstrumentBakeStats baked;
 
   // The bank the walk fills as it goes: one program per distinct composed articulation and instrument
   // row. The cap is the A1 operand's one byte, because these programs ARE addressed by the sequence.
@@ -997,6 +1003,13 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
   int directArt = -1;
   int outputProgram = -1;
 
+  // THE TRACK'S CONVERTED EFFECT STATE. `currentVolume` is the A3 operand the converted stream has in
+  // force (the driver's own initial 127 until one arrives), which is the base an FF8 attenuation byte
+  // scales; `bakeState` is the bake's memory of what it has already written, so a constant value does not
+  // become one event per note. Both are per SOURCE TRACK: merged lanes keep each part's state separate.
+  int currentVolume = 127;
+  InstrumentBakeState bakeState;
+
   // THE NOTE THE NEXT TIE CONTINUES, WHICH IS NOT ALWAYS `result.events.back()`.
   //
   // A tie does not always arrive immediately after its note. FF8 streams interleave parameter changes with
@@ -1057,6 +1070,13 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
           int program = -1;
           bool isDrum = false;
           int outputKey = key;
+          // THE PER-NOTE DEFAULTS THE FF7 STREAM HAS NO INSTRUMENT FIELD FOR. docs/79 section 79.7.2
+          // option A: an FF8 drum record's attenuation, pan and reverb-on, and a melodic region's volume,
+          // are written into the converted stream as the FF7 driver's own control events immediately
+          // before the note they belong to. The bake decides WHAT to write from the driver profile (a
+          // native field writes nothing), so this conversion never names a command itself.
+          bool bakeEffects = false;
+          config::InstrumentEffectValues bakedValues;
           if (drumMode && !song.drums.empty()) {
             // A drum note is an event: its written key indexes the kit, and the program carries the
             // record's articulation/envelope. THE PLAYED KEY IS THE RECORD'S RELATIVE UNITY KEY, not the
@@ -1074,6 +1094,15 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
                 outputKey = static_cast<int>(rec.relUnity);
                 isDrum = true;
                 result.drumNotes++;
+                // THE RECORD'S THREE DEFAULTS, in the units the model documents (docs/79 section 79.3):
+                // attenuation is the 0..127 volume scale, pan is the AA encoding's low seven bits, and the
+                // reverb-on bit is that record's own voice EON send. The record's envelope is NOT baked:
+                // it is already composed into the program's articulation by `composeDrumAdsr` above.
+                bakeEffects = true;
+                bakedValues.volume = rec.attenuation;
+                bakedValues.pan = rec.panReverb & 0x7F;
+                bakedValues.reverb = (rec.panReverb & 0x80) != 0 ? 1 : 0;
+                bakedValues.hasEnvelope = false;
               }
             }
           } else if (mode == Mode::Direct) {
@@ -1100,6 +1129,14 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
                 const auto [a1, a2] = composeMelodicAdsr(*art, found, false);
                 program = result.programFor(slot, found->art, a1, a2);
                 result.melodicRegionNotes++;
+                // THE REGION'S VOLUME IS THE ONE DEFAULT THE CONVERSION LOSES. Its four envelope bytes are
+                // already composed into the program's articulation, and pan/reverb are not region fields at
+                // all (docs/79 section 79.5), so they stay "inherit the track's state" - baked as -1.
+                bakeEffects = true;
+                bakedValues.volume = found->volume;
+                bakedValues.hasEnvelope = false;
+                bakedValues.pan = -1;
+                bakedValues.reverb = -1;
               }
             }
           }
@@ -1126,6 +1163,26 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
               pushEvent(result, programEvent);
               outputProgram = program;
               result.programSwitches++;
+            }
+            // THE BAKE GOES HERE: after the program change (which reloads the track's envelope, so an
+            // envelope event written before it would be discarded) and before the note. The volume base is
+            // the A3 the CONVERTED stream has in force, so an attenuation byte scales the track's real level
+            // rather than replacing it.
+            if (bakeEffects) {
+              InstrumentBakeNote bakeNote;
+              bakeNote.tick = tick;
+              bakeNote.kind = isDrum ? config::InstrumentKind::Drum : config::InstrumentKind::Melodic;
+              bakeNote.values = bakedValues;
+              bakeNote.trackVolume = currentVolume;
+              const std::size_t before = result.events.size();
+              appendInstrumentEffectEvents(result.events, tick, bakeNote, bakeNote.kind, bakeState,
+                                           config::defaultInstrumentProfile(), &result.baked);
+              // THE IMPORTER'S EVENT INDEX IS THE MODEL'S `offset` (the encoder re-lays bytes later), so the
+              // appended events take their real index rather than the 0 the bake leaves for a decoded
+              // sequence's separate layout pass.
+              for (std::size_t i = before; i < result.events.size(); ++i) {
+                result.events[i].offset = static_cast<std::uint32_t>(i);
+              }
             }
             // Choose a FF7 note opcode whose duration index is the closest delta-table entry at or
             // below the sounding span: the player reads `duration` directly, so the byte only has to be
@@ -1283,7 +1340,27 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
           int newTuning = tuning;
           if (mapCommand(song, d, tick, mapped, newTuning)) {
             if (mapped.opcode == 0xD8) tuning = newTuning;
-            if (emit && noteFits()) pushEvent(result, mapped);
+            if (emit && noteFits()) {
+              pushEvent(result, mapped);
+              // AND THE CONVERTED TRACK'S EFFECT STATE MOVES WITH IT. The bake must compare against the
+              // stream's own A3/AA/C2/C3, not against what it last wrote: a source volume event between two
+              // drum hits is a real change, and a stale memory would either skip a needed event or repeat a
+              // value that is already in force.
+              switch (mapped.opcode) {
+                case 0xA3:
+                  if (mapped.operandBytes >= 1) {
+                    currentVolume = std::clamp(mapped.operand, 0, 127);
+                    bakeState.volume = currentVolume;
+                  }
+                  break;
+                case 0xAA:
+                  if (mapped.operandBytes >= 1) bakeState.pan = std::clamp(mapped.operand, 0, 127);
+                  break;
+                case 0xC2: bakeState.reverb = 1; break;
+                case 0xC3: bakeState.reverb = 0; break;
+                default: break;
+              }
+            }
           } else {
             result.droppedCommandEvents++;
           }
@@ -1706,6 +1783,96 @@ void appendHandoffReset(std::vector<Event>& out, std::int32_t tick) {
   push(0xDB, 0, "PortamentoOff", 0);
 }
 
+// THE SOURCE INSTRUMENT SET (akao_source_instruments.h): the song's own instrument tables, exposed
+// WITHOUT the conversion's projection onto the synthesized bank. `rows` is `instrumentRows`, built by
+// importFf8 from the same parse; the source set keeps the fields that projection cannot carry (region
+// key splits, per-region envelope overrides, the raw drum bytes) so the instrument tab and a future FF8
+// output driver read the song, not the FF7-shaped conversion of it.
+SourceInstrumentSet buildSourceInstruments(const SongData& song,
+                                           const std::vector<Ff8InstrumentRow>& rows) {
+  SourceInstrumentSet set;
+  set.hasInstrumentSet = song.hasInstrumentSet;
+  set.hasDrumKit = !song.drums.empty();
+
+  auto rowFor = [&rows](int id) -> const Ff8InstrumentRow* {
+    for (const Ff8InstrumentRow& row : rows) {
+      if (row.id == id) return &row;
+    }
+    return nullptr;
+  };
+
+  // ROW 0..15: the key-split slots, their regions COPIED verbatim. The conversion bakes each used
+  // (art, composed envelope) into a program and loses which slot/region it came from; the instrument
+  // tab needs the split points and per-region overrides as the source stores them.
+  for (int slotIndex = 0; slotIndex < 16 && song.hasInstrumentSet; ++slotIndex) {
+    const Slot& slot = song.slots[static_cast<std::size_t>(slotIndex)];
+    if (!slot.valid) continue;
+    SourceInstrument instrument;
+    instrument.row = slotIndex;
+    if (const Ff8InstrumentRow* row = rowFor(slotIndex)) {
+      instrument.program = row->program;
+      instrument.label = row->label;
+    } else {
+      // The modal's own naming for a slot ("Instrument slot N"). A slot whose regions all name
+      // unresolved arts gets no representative program and therefore no row; it is still an instrument
+      // the SONG declares, so it is listed with program -1 rather than hidden.
+      instrument.label = "Instrument slot " + std::to_string(slotIndex);
+    }
+    instrument.regions.reserve(slot.regions.size());
+    for (const Region& region : slot.regions) {
+      instrument.regions.push_back(SourceInstrumentRegion{region.art, region.keyLow, region.keyHigh,
+                                                          region.attack, region.sustainRate,
+                                                          region.sustainMode, region.releaseRate,
+                                                          region.volume});
+    }
+    set.instruments.push_back(std::move(instrument));
+  }
+
+  // ROW 100+art: the direct-articulation rows the walk synthesized. An `A1` operand selects an art
+  // directly, with no region, so the row has no key split and no composed envelope; the row id carries
+  // the art (`row - 100`). FF8's row ids stop at 227 (the art space is 128), so nothing collides with
+  // the kit's reserved row 300.
+  for (const Ff8InstrumentRow& row : rows) {
+    if (row.id < 100 || row.id == 300) continue;
+    SourceInstrument instrument;
+    instrument.row = row.id;
+    instrument.program = row.program;
+    instrument.label = row.label;
+    instrument.directArt = row.id - 100;
+    set.instruments.push_back(std::move(instrument));
+  }
+
+  // ROW 300: the drum kit. One row, because the kit is one instrument to map; the records themselves
+  // are `set.drums`, and the row's program is the representative record the modal's play button
+  // auditions. A kit present with no usable art (program -1) is still listed.
+  if (set.hasDrumKit) {
+    SourceInstrument instrument;
+    instrument.row = 300;
+    instrument.drumKit = true;
+    if (const Ff8InstrumentRow* row = rowFor(300)) {
+      instrument.program = row->program;
+      instrument.label = row->label;
+    } else {
+      instrument.label = "Drum kit";
+    }
+    set.instruments.push_back(std::move(instrument));
+  }
+
+  // THE KIT TABLE ITSELF, parsed records verbatim and keyed by index. The driver reads
+  // `drum_set_ptr + note*8`, so the index IS the key a sequence writes; keeping every parsed record -
+  // including the all-zero keys below the used range - is what lets an oracle compare a driver's kit
+  // byte for byte. `Ff8Import::drums` stays the FF8-shaped exposure of the same table for its existing
+  // callers; this is the shared one.
+  set.drums.reserve(song.drums.size());
+  for (std::size_t i = 0; i < song.drums.size(); ++i) {
+    const DrumRecord& record = song.drums[i];
+    set.drums.push_back(SourceDrumRecord{static_cast<int>(i), record.art, record.relUnity,
+                                         record.attack, record.sustainRate, record.sustainMode,
+                                         record.releaseRate, record.attenuation, record.panReverb});
+  }
+  return set;
+}
+
 }  // namespace
 
 Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t imageVma,
@@ -1900,6 +2067,13 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     const auto drum = representative.find(300);
     if (drum != representative.end()) out.instrumentRows.push_back(Ff8InstrumentRow{300, drum->second, "Drum kit"});
   }
+
+  // ---- THE SOURCE INSTRUMENT SET: the song's own tables, not the conversion's projection -------------
+  //
+  // Built here because it needs the parse (`song`) and the modal rows above; nothing later in the
+  // conversion reads or changes it. See akako_source_instruments.h for why the import exposes both the
+  // FF7-shaped programs and the source instrument set.
+  out.sourceInstruments = buildSourceInstruments(song, out.instrumentRows);
 
   // KEEP AT MOST 24 (kMaxModelTracks) CHANNELS.
   //
@@ -2203,6 +2377,12 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
     stats.malformedRegions += ct.walk.malformed;
     stats.droppedCommandEvents += ct.walk.droppedCommandEvents;
     stats.droppedDrumControl += ct.walk.droppedDrumControl;
+    // THE INSTRUMENT DEFAULTS THE CONVERSION BAKED (docs/79 option A). Counted per effect rather than as
+    // one number, because "the drums have their pan now" and "the drums have their level now" are separate
+    // claims a listener can check separately.
+    stats.bakedVolumeEvents += ct.walk.baked.volumeEvents;
+    stats.bakedPanEvents += ct.walk.baked.panEvents;
+    stats.bakedReverbEvents += ct.walk.baked.reverbEvents;
   }
   for (const auto& track : seq.tracks) stats.emittedEvents += static_cast<int>(track.events.size());
   // The status length: the converted end tick at the first tempo the song states. The player keeps its
@@ -2238,6 +2418,14 @@ Result<Ff8Import> importFf8(std::span<const std::uint8_t> image, std::uint32_t i
   }
   if (stats.programSwitches > 0) {
     stats.note("baked " + std::to_string(stats.programSwitches) + " program change(s) from key splits");
+  }
+  if (stats.bakedVolumeEvents + stats.bakedPanEvents + stats.bakedReverbEvents > 0) {
+    // docs/79 section 79.7.2 option A: the FF7 model has no instrument-level home for these, so they are
+    // written into the converted stream at the notes they apply to. Reported so a listener can tell a
+    // conversion that carried the defaults from one that dropped them.
+    stats.note("baked instrument defaults into the stream: " + std::to_string(stats.bakedVolumeEvents) +
+               " volume, " + std::to_string(stats.bakedPanEvents) + " pan, " +
+               std::to_string(stats.bakedReverbEvents) + " reverb event(s)");
   }
   if (renumberedProgramRefs > 0) {
     stats.note("globalised " + std::to_string(renumberedProgramRefs) +

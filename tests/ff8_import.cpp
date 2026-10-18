@@ -238,6 +238,117 @@ void checkTraceKeyed(const Ff8Import& song, const TraceKeyedSample* table, std::
   check(loopOk == static_cast<int>(count), label + ": every trace-keyed loop base is preserved");
 }
 
+// Little-endian writers for the synthetic image. The format is byte-addressed, so the test assembles it
+// the way the parser reads it rather than through a struct.
+void put16(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint16_t value) {
+  bytes[at] = static_cast<std::uint8_t>(value & 0xFF);
+  bytes[at + 1] = static_cast<std::uint8_t>(value >> 8);
+}
+
+void put32(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint32_t value) {
+  put16(bytes, at, static_cast<std::uint16_t>(value & 0xFFFF));
+  put16(bytes, at + 2, static_cast<std::uint16_t>(value >> 16));
+}
+
+// A SYNTHETIC FF8 IMAGE: the smallest image that parses, carrying exactly the source data the
+// source-instrument-set test pins - one key-split slot with two regions, one direct articulation, and a
+// four-record drum kit. The layout follows the real image: base text at 0x80010000 (the driver's operand
+// tables are read from the base program's VMAs), overlay and song at 0x80100000, the collection after
+// the sequence block. The bytes are assembled explicitly so a field offset or field-order bug in the
+// parser/exposure fails the exact assertions rather than a "some value was set" check.
+struct SyntheticImage {
+  std::vector<std::uint8_t> bytes;
+  std::uint32_t vma = 0x80010000;
+};
+
+SyntheticImage makeSyntheticFf8Image() {
+  constexpr std::size_t kOverlay = 0xF0000;        // VMA 0x80100000 in the flattened image
+  constexpr std::size_t kSeq = kOverlay + 0x14;    // overlay descriptor puts the sequence at +0x14
+  constexpr std::size_t kColl = kOverlay + 0x118;  // the 0x100-byte sequence block ends here
+  constexpr std::size_t kInstr = kSeq + 0x90;      // instrRel 0x60 from seq+0x30
+  constexpr std::size_t kRegions = kInstr + 0x20;  // slot 0's list (pointer 0)
+  constexpr std::size_t kDrums = kSeq + 0xE0;      // drumRel 0xAC from seq+0x34
+  constexpr std::size_t kTrack = kSeq + 0x70;      // track 0's pointer rel 0x30 from seq+0x40
+  SyntheticImage image;
+  image.bytes.assign(0xF0200, 0);
+  auto& b = image.bytes;
+  // The boot-patch marker `looksLikeFf8Image` keys on.
+  std::memcpy(b.data() + 0x800, "FF8PATCH.EXE", std::strlen("FF8PATCH.EXE"));
+  // The driver's operand-length / FE-width / delta tables at the VMAs the real base program holds them.
+  b[0x416F8 + 1] = 2;     // 0xA1 ProgramChange: opcode + one operand
+  b[0x41758 + 0x14] = 2;  // FE 14: opcode + sub + one slot byte
+  b[0x41758 + 0x04] = 1;  // FE 04: opcode + sub, no payload
+  constexpr std::uint16_t kDelta[11] = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+  for (std::size_t i = 0; i < 11; ++i) put16(b, 0x417D8 + i * 2, kDelta[i]);
+  // Overlay descriptor: {2, 0x14, seqSize, seq-to-collection, collection size}.
+  put32(b, kOverlay + 0x00, 2);
+  put32(b, kOverlay + 0x04, 0x14);
+  put32(b, kOverlay + 0x08, 0x104);
+  put32(b, kOverlay + 0x0C, 0x118);
+  put32(b, kOverlay + 0x10, 0xD0);
+  // Sequence header.
+  std::memcpy(b.data() + kSeq, "AKAO", 4);
+  put16(b, kSeq + 0x04, 7);      // sequence id
+  put16(b, kSeq + 0x06, 0x100);  // blockSize: the block ends where the collection begins
+  put16(b, kSeq + 0x08, 4);      // reverb type
+  put32(b, kSeq + 0x20, 0x1);    // one track
+  put32(b, kSeq + 0x30, 0x60);   // instrument set at seq+0x90
+  put32(b, kSeq + 0x34, 0xAC);   // drum kit at seq+0xE0
+  put16(b, kSeq + 0x40, 0x30);   // track 0's stream at seq+0x70
+  // The track: select slot 0, play a key in its first region; select direct art 5 and play again;
+  // enter drum mode, play kit key 0; end.
+  const std::uint8_t track[] = {0xFE, 0x14, 0x00, 0x0B, 0xA1, 0x05, 0x0B, 0xFE, 0x04, 0x00, 0xA0};
+  std::memcpy(b.data() + kTrack, track, sizeof(track));
+  // The instrument set: slot 0 only, its region list at instr+0x20, terminated by an all-zero record.
+  put16(b, kInstr, 0x0000);
+  for (int slot = 1; slot < 16; ++slot) put16(b, kInstr + static_cast<std::size_t>(slot) * 2, 0xFFFF);
+  const std::uint8_t region0[] = {1, 0, 63, 5, 7, 3, 9, 100};  // art lo hi attack sr sm rr vol
+  const std::uint8_t region1[] = {2, 64, 127, 6, 8, 5, 10, 110};
+  std::memcpy(b.data() + kRegions, region0, sizeof(region0));
+  std::memcpy(b.data() + kRegions + 8, region1, sizeof(region1));
+  // The drum kit: four raw records (the collection follows immediately, so the table is exactly four).
+  const std::uint8_t drums[4][8] = {
+      {3, 53, 4, 5, 3, 6, 100, 0xC1},  // art relUnity attack sr sm rr attenuation pan/reverb
+      {4, 60, 7, 9, 5, 11, 90, 0x7F},
+      {5, 62, 8, 10, 7, 12, 80, 0x40},
+      {6, 64, 9, 11, 3, 13, 70, 0x00},
+  };
+  std::memcpy(b.data() + kDrums, drums, sizeof(drums));
+  // The song collection: eight art records, all one sample span, so every art the track names resolves.
+  std::memcpy(b.data() + kColl, "AKAO", 4);
+  put32(b, kColl + 0x04, 0);       // collection id
+  put32(b, kColl + 0x10, 0x3000);  // SPU destination
+  put32(b, kColl + 0x14, 0x10);    // sample-data size: one 16-byte block
+  put32(b, kColl + 0x18, 0);       // start art id
+  put32(b, kColl + 0x1C, 8);       // art count
+  for (int art = 0; art < 8; ++art) {
+    const std::size_t at = kColl + 0x40 + static_cast<std::size_t>(art) * 0x10;
+    put32(b, at + 0x00, 0);       // sample start, relative to the collection's SPU destination
+    put32(b, at + 0x04, 0);       // loop start
+    put16(b, at + 0x08, 0);       // pitch multiplier
+    put16(b, at + 0x0A, 60);      // unity key
+    put16(b, at + 0x0C, 0x00FF);  // ADSR1 base
+    put16(b, at + 0x0E, 0x5FC7);  // ADSR2 base
+  }
+  for (std::size_t i = 0; i < 0x10; ++i) b[kColl + 0xC0 + i] = static_cast<std::uint8_t>(0x11 * (i + 1));
+  return image;
+}
+
+const akseq::codec::akao::SourceInstrument* findSourceInstrument(
+    const akseq::codec::akao::SourceInstrumentSet& set, int row) {
+  for (const auto& instrument : set.instruments) {
+    if (instrument.row == row) return &instrument;
+  }
+  return nullptr;
+}
+
+const akseq::codec::akao::Ff8InstrumentRow* findInstrumentRow(const Ff8Import& song, int id) {
+  for (const auto& row : song.instrumentRows) {
+    if (row.id == id) return &row;
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesized bank\n");
@@ -254,6 +365,89 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
     std::copy(marker, marker + std::strlen(marker), fake.begin() + 0x1000);
     check(looksLikeFf8Image(fake), "the boot-patch marker identifies an FF8 image");
     check(!importFf8(fake, 0x80010000).ok(), "an FF8 marker with no driver tables/overlay is refused");
+  }
+
+  // --- [1b] the source instrument set, from a synthetic image ------------------------------------
+  //
+  // Exact row ids, labels, region bytes and drum bytes without a fixture: the synthetic image carries
+  // one key-split slot (two regions), one direct articulation and a four-record kit. A transposed field,
+  // a dropped region or an off-by-one row id fails one of these checks.
+  {
+    std::printf("[1b] a synthetic FF8 image: the source instrument set\n");
+    const SyntheticImage synth = makeSyntheticFf8Image();
+    check(looksLikeFf8Image(synth.bytes), "the synthetic image carries the FF8 boot marker");
+    const auto imported = importFf8(synth.bytes, synth.vma);
+    check(imported.ok(), "the synthetic FF8 image imports");
+    if (imported.ok()) {
+      const Ff8Import& song = imported.value;
+      const auto& set = song.sourceInstruments;
+      check(set.hasInstrumentSet, "the synthetic image exposes an instrument set");
+      check(set.hasDrumKit, "the synthetic image exposes a drum kit");
+      check(set.instruments.size() == 3, "three source instruments: slot 0, direct art 5 and the kit");
+      const auto* slot = findSourceInstrument(set, 0);
+      check(slot != nullptr, "row 0 is the key-split slot");
+      if (slot != nullptr) {
+        const auto* row = findInstrumentRow(song, 0);
+        check(row != nullptr && slot->program == row->program,
+              "row 0's program is the one the modal row auditions");
+        check(slot->label == "Instrument slot 0", "row 0 carries the modal's slot label");
+        check(!slot->drumKit && slot->directArt == -1, "row 0 is neither a direct art nor the kit");
+        check(slot->regions.size() == 2, "row 0 has the synthetic slot's two regions");
+        if (slot->regions.size() == 2) {
+          const auto& r0 = slot->regions[0];
+          check(r0.art == 1 && r0.keyLow == 0 && r0.keyHigh == 63 && r0.attack == 5 &&
+                    r0.sustainRate == 7 && r0.sustainMode == 3 && r0.releaseRate == 9 && r0.volume == 100,
+                "region 0's eight bytes are exposed verbatim");
+          const auto& r1 = slot->regions[1];
+          check(r1.art == 2 && r1.keyLow == 64 && r1.keyHigh == 127 && r1.attack == 6 &&
+                    r1.sustainRate == 8 && r1.sustainMode == 5 && r1.releaseRate == 10 && r1.volume == 110,
+                "region 1's eight bytes are exposed verbatim");
+        }
+      }
+      const auto* direct = findSourceInstrument(set, 105);
+      check(direct != nullptr, "direct art 5 is row 105");
+      if (direct != nullptr) {
+        const auto* row = findInstrumentRow(song, 105);
+        check(row != nullptr && direct->program == row->program,
+              "row 105's program is the one the modal row auditions");
+        check(direct->directArt == 5 && direct->regions.empty() && !direct->drumKit &&
+                  direct->label == "Direct art 5",
+              "row 105 names art 5 and has no regions");
+      }
+      const auto* kit = findSourceInstrument(set, 300);
+      check(kit != nullptr, "the kit is row 300");
+      if (kit != nullptr) {
+        const auto* row = findInstrumentRow(song, 300);
+        check(row != nullptr && kit->program == row->program,
+              "row 300's program is the one the modal row auditions");
+        check(kit->drumKit && kit->regions.empty() && kit->label == "Drum kit",
+              "row 300 is the kit row: drumKit, no regions, the modal's label");
+      }
+      check(set.drums.size() == 4, "the synthetic kit exposes four records");
+      const int expected[4][8] = {{3, 53, 4, 5, 3, 6, 100, 0xC1},
+                                  {4, 60, 7, 9, 5, 11, 90, 0x7F},
+                                  {5, 62, 8, 10, 7, 12, 80, 0x40},
+                                  {6, 64, 9, 11, 3, 13, 70, 0x00}};
+      bool exact = set.drums.size() == 4;
+      bool legacyAgrees = song.drums.size() == 4;
+      for (std::size_t i = 0; i < set.drums.size() && i < 4; ++i) {
+        const auto& drum = set.drums[i];
+        const int* want = expected[i];
+        if (drum.key != static_cast<int>(i) || drum.art != want[0] || drum.relUnity != want[1] ||
+            drum.attack != want[2] || drum.sustainRate != want[3] || drum.sustainMode != want[4] ||
+            drum.releaseRate != want[5] || drum.attenuation != want[6] || drum.panReverb != want[7]) {
+          exact = false;
+        }
+        if (legacyAgrees && (song.drums[i].art != drum.art || song.drums[i].panReverb != drum.panReverb)) {
+          legacyAgrees = false;
+        }
+      }
+      check(exact, "every drum record is exposed byte for byte, panReverb included");
+      check(legacyAgrees, "the existing Ff8Import::drums table still carries the same kit");
+      std::printf("  synthetic source instruments: %zu row(s), %zu kit record(s), set=%d kit=%d\n",
+                  set.instruments.size(), set.drums.size(), set.hasInstrumentSet ? 1 : 0,
+                  set.hasDrumKit ? 1 : 0);
+    }
   }
 
   const fs::path fixtureDir(AKSEQ_FF8_DIR);
@@ -427,6 +621,7 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
     int maxTracks = 0;
     int maxPrograms = 0;
     std::vector<std::string> failures;
+    bool sourceSetOk = true;
     for (const auto& file : files) {
       Loaded song = loadSong(file);
       if (!song.ok) {
@@ -468,6 +663,44 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
       if (!song.import.sequence.diagnostics.empty() && song.import.sequence.tracks.empty()) {
         failures.push_back(file.filename().string() + ": no tracks after conversion");
       }
+      // THE SOURCE INSTRUMENT SET on every document: row ids/shapes are the format's, the kit row
+      // exists exactly when the kit table does, the drum table is index-keyed, and the FF8-shaped
+      // `drums` exposure carries the same records. [12] checks the exact measured values for 102/908.
+      const auto& set = song.import.sourceInstruments;
+      if (set.hasDrumKit != !set.drums.empty()) sourceSetOk = false;
+      if (set.drums.size() != song.import.drums.size()) sourceSetOk = false;
+      for (std::size_t i = 0; i < set.drums.size() && i < song.import.drums.size(); ++i) {
+        const auto& drum = set.drums[i];
+        const auto& legacy = song.import.drums[i];
+        if (drum.key != static_cast<int>(i) || drum.art != legacy.art ||
+            drum.relUnity != legacy.relUnity || drum.panReverb != legacy.panReverb) {
+          sourceSetOk = false;
+        }
+      }
+      for (const auto& instrument : set.instruments) {
+        if (instrument.program != -1 &&
+            (instrument.program < 0 ||
+             instrument.program >= static_cast<int>(song.import.bank.articulations.size()))) {
+          sourceSetOk = false;
+        }
+        if (instrument.row >= 0 && instrument.row < 16) {
+          if (instrument.regions.empty() || instrument.drumKit || instrument.directArt != -1) {
+            sourceSetOk = false;
+          }
+        } else if (!instrument.drumKit) {
+          if (!instrument.regions.empty() || instrument.row - 100 != instrument.directArt ||
+              instrument.directArt < 0 || instrument.directArt >= 128) {
+            sourceSetOk = false;
+          }
+        }
+        if (instrument.drumKit && (instrument.row != 300 || !instrument.regions.empty())) {
+          sourceSetOk = false;
+        }
+      }
+      for (const auto& row : song.import.instrumentRows) {
+        const auto* instrument = findSourceInstrument(set, row.id);
+        if (instrument == nullptr || instrument->program != row.program) sourceSetOk = false;
+      }
     }
     std::printf("  %d/%zu documents imported, %d with notes, %d alias inlining, %d with drums, max %d tracks, "
                 "highest baked program %d\n",
@@ -477,6 +710,8 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
     check(imported == static_cast<int>(files.size()), "every document imported");
     check(withNotes == imported, "every imported document has notes");
     check(maxTracks <= 24, "no converted sequence exceeds the 24 static channels");
+    check(sourceSetOk, "every document's source instrument set has the format's row shapes, covers every "
+                       "instrument row and agrees with the FF8-shaped drum table");
   }
 
   // --- [4] a drum-kit-only song -------------------------------------------------------------------
@@ -912,6 +1147,259 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
       }
     } else {
       std::printf("  SKIP: FF8PSF/FF8 901 The Landing (Alternate).minipsf is not present\n");
+    }
+  }
+
+  // --- [12] THE SOURCE INSTRUMENT SET: slots, direct arts and the kit, from the real documents ---------
+  //
+  // `sourceInstruments` is the SONG's own instrument tables - what the instrument tab lists, and what an
+  // FF8 output driver must write back - as opposed to `instrumentRows`, the projection onto the
+  // synthesized bank. 102 has 7 used slots / 31 regions and NO drum set (docs/62 §11.3) and plays art 80
+  // directly (docs/62 A11). 908 Choir Chant is the drum-only document docs/79 measured: a 63-record table
+  // (highest used key 62), 16 used records, arts 64..79, relUnity 53 against art unity 72, every used
+  // record's pan/reverb byte 0xC0. Both container forms of that document ("908 Choir Chant.psf" and
+  // "FF8 912 Choir Chant.minipsf") must expose the identical kit.
+  {
+    const fs::path gardenFile = fixtureDir / "102 Balamb Garden.psf";
+    if (fs::exists(gardenFile)) {
+      std::printf("[12] 102 Balamb Garden: the source instrument set\n");
+      const Loaded song = loadSong(gardenFile);
+      check(song.ok, "102 imports for the source instrument set: " + song.detail);
+      if (song.ok) {
+        const auto& set = song.import.sourceInstruments;
+        check(set.hasInstrumentSet, "102 exposes an instrument set");
+        check(!set.hasDrumKit, "102 has no drum set (docs/62 section 11.3), so it has no kit row");
+        int slots = 0;
+        int regions = 0;
+        bool shapeOk = true;
+        for (const auto& instrument : set.instruments) {
+          if (instrument.row < 16) {
+            ++slots;
+            regions += static_cast<int>(instrument.regions.size());
+            if (instrument.regions.empty() || instrument.drumKit || instrument.directArt != -1) {
+              shapeOk = false;
+            }
+          }
+        }
+        check(slots == 7, "102's seven used instrument slots are exposed (" + std::to_string(slots) + ")");
+        check(regions == 31, "102's 31 key-split regions are exposed (" + std::to_string(regions) + ")");
+        check(shapeOk, "every slot row carries its regions and is neither a direct art nor the kit");
+        // The modal's rows and the source instruments view the same parse: every row must be present in
+        // the source set with its program and label, and every direct-art row carries the art its id
+        // encodes as an absolute id in the source's 0..127 space.
+        bool rowsPresent = true;
+        int directRows = 0;
+        bool sawArt80 = false;
+        for (const auto& row : song.import.instrumentRows) {
+          const auto* instrument = findSourceInstrument(set, row.id);
+          if (instrument == nullptr || instrument->program != row.program ||
+              instrument->label != row.label) {
+            rowsPresent = false;
+          }
+        }
+        for (const auto& instrument : set.instruments) {
+          if (instrument.directArt < 0) continue;
+          ++directRows;
+          if (instrument.directArt == 80) sawArt80 = true;
+          if (instrument.directArt != instrument.row - 100 || !instrument.regions.empty() ||
+              instrument.directArt >= 128) {
+            rowsPresent = false;
+          }
+        }
+        check(rowsPresent, "every modal row is present in the source set with the same program and label");
+        check(directRows == 2, "102's two direct arts are exposed as source rows (" +
+                                   std::to_string(directRows) + ")");
+        check(sawArt80, "102's directly-played art 80 is one of the direct-art rows (docs/62 A11)");
+        std::printf("  source instruments: 102 = %d slot(s)/%d region(s), %d direct art(s), no kit\n", slots,
+                    regions, directRows);
+      }
+    } else {
+      std::printf("  SKIP: FF8PSF/102 Balamb Garden.psf is not present\n");
+    }
+  }
+  {
+    const fs::path chantFile = fixtureDir / "908 Choir Chant.psf";
+    const fs::path chantMini = fixtureDir / "FF8 912 Choir Chant.minipsf";
+    if (fs::exists(chantFile)) {
+      std::printf("[12b] 908/912 Choir Chant: the drum-kit exposure\n");
+      const Loaded psf = loadSong(chantFile);
+      check(psf.ok, "908 imports for the source instrument set: " + psf.detail);
+      if (psf.ok) {
+        const auto& set = psf.import.sourceInstruments;
+        check(set.hasDrumKit, "908 exposes a drum kit");
+        check(!set.hasInstrumentSet, "908 is drum-only: it has no instrument set (docs/62 A4)");
+        check(set.instruments.size() == 1, "908 lists exactly the kit row, because the kit is its only "
+                                           "instrument definition");
+        const auto* kit = findSourceInstrument(set, 300);
+        check(kit != nullptr && kit->drumKit && kit->regions.empty() && kit->label == "Drum kit",
+              "908's single source instrument is the kit row 300");
+        check(set.drums.size() == 63,
+              "908's kit table is the 63 records docs/62 section 5.1 derives (highest used key 62 + 1), "
+              "not the 16 used records only (" + std::to_string(set.drums.size()) + ")");
+        check(psf.import.drums.size() == set.drums.size(),
+              "the existing Ff8Import::drums table and the source kit have the same length");
+        bool identical = psf.import.drums.size() == set.drums.size();
+        std::set<int> usedArts;
+        int used = 0;
+        bool allPanReverbC0 = true;
+        bool allRelUnity53 = true;
+        bool keysInMeasuredRange = true;
+        for (std::size_t i = 0; i < set.drums.size(); ++i) {
+          const auto& drum = set.drums[i];
+          if (drum.key != static_cast<int>(i)) keysInMeasuredRange = false;
+          const bool zero = drum.art == 0 && drum.relUnity == 0 && drum.attack == 0 &&
+                            drum.sustainRate == 0 && drum.sustainMode == 0 && drum.releaseRate == 0 &&
+                            drum.attenuation == 0 && drum.panReverb == 0;
+          if (zero) continue;
+          ++used;
+          usedArts.insert(drum.art);
+          if (drum.panReverb != 0xC0) allPanReverbC0 = false;
+          if (drum.relUnity != 53) allRelUnity53 = false;
+          if (drum.key < 36 || drum.key > 62) keysInMeasuredRange = false;
+          if (identical) {
+            const auto& legacy = psf.import.drums[i];
+            if (legacy.art != drum.art || legacy.relUnity != drum.relUnity ||
+                legacy.attack != drum.attack || legacy.sustainRate != drum.sustainRate ||
+                legacy.sustainMode != drum.sustainMode || legacy.releaseRate != drum.releaseRate ||
+                legacy.attenuation != drum.attenuation || legacy.panReverb != drum.panReverb) {
+              identical = false;
+            }
+          }
+        }
+        check(used == 16, "908's kit has the 16 used records docs/79 measured (" + std::to_string(used) + ")");
+        check(usedArts.size() == 16 && !usedArts.empty() && *usedArts.begin() == 64 &&
+                  *usedArts.rbegin() == 79,
+              "908's 16 used records name exactly the arts 64..79 (one per record)");
+        check(keysInMeasuredRange, "908's used drum keys stay in the measured 36..62 range and every key is "
+                                   "the record's index");
+        check(allPanReverbC0, "every used record's RAW panReverb byte is 0xC0 (centre pan + reverb on)");
+        check(allRelUnity53, "every used record's relUnity is 53 (the art-unity-72 pitch defect)");
+        check(identical, "Ff8Import::drums still carries the identical kit the source exposure does");
+        if (fs::exists(chantMini)) {
+          const Loaded mini = loadSong(chantMini);
+          check(mini.ok, "912 (the minipsf copy of the same document) imports: " + mini.detail);
+          if (mini.ok) {
+            const auto& other = mini.import.sourceInstruments.drums;
+            bool sameKit = other.size() == set.drums.size() &&
+                           std::equal(set.drums.begin(), set.drums.end(), other.begin(),
+                                      [](const auto& a, const auto& b) {
+                                        return a.key == b.key && a.art == b.art &&
+                                               a.relUnity == b.relUnity && a.attack == b.attack &&
+                                               a.sustainRate == b.sustainRate &&
+                                               a.sustainMode == b.sustainMode &&
+                                               a.releaseRate == b.releaseRate &&
+                                               a.attenuation == b.attenuation &&
+                                               a.panReverb == b.panReverb;
+                                      });
+            check(sameKit, "912's source kit is byte-identical to 908's (the same document, two containers)");
+          }
+        }
+        std::printf("  source instruments: 908/912 = drum-only, kit %zu record(s), %d used (arts 64..79, "
+                    "relUnity 53, panReverb 0xC0)\n",
+                    set.drums.size(), used);
+      }
+    } else {
+      std::printf("  SKIP: FF8PSF/908 Choir Chant.psf is not present\n");
+    }
+  }
+
+  // --- [13] THE INSTRUMENT DEFAULTS ARE BAKED INTO THE CONVERTED STREAM --------------------------------
+  //
+  // docs/79 section 79.7.2 option A: an FF8 drum record's attenuation, pan and reverb-on have no FF7
+  // instrument field, so the conversion writes them as the FF7 driver's own 0xA3 / 0xAA / 0xC2-0xC3 events
+  // immediately before each hit. These checks are on the CONVERTED MODEL, which is what the Player and the
+  // PSF export read - a conversion that dropped the defaults again would have no AA 0x3C anywhere.
+  {
+    const fs::path file = fixtureDir / "104a Don't Be Afraid.psf";
+    if (fs::exists(file)) {
+      std::printf("[13] 104a Don't Be Afraid: the drum record defaults are baked\n");
+      const Loaded song = loadSong(file);
+      check(song.ok, "104a imports for the baked defaults: " + song.detail);
+      if (song.ok) {
+        check(song.import.stats.drumNotes > 0, "104a converts drum notes (" +
+                                                  std::to_string(song.import.stats.drumNotes) + ")");
+        check(song.import.stats.bakedVolumeEvents > 0,
+              "104a's drum attenuation is baked as 0xA3 events (" +
+                  std::to_string(song.import.stats.bakedVolumeEvents) + ")");
+        check(song.import.stats.bakedPanEvents > 0,
+              "104a's drum pan is baked as 0xAA events (" +
+                  std::to_string(song.import.stats.bakedPanEvents) + ")");
+        // 104's two records are key 55 (panReverb 0xBC -> pan 0x3C) and key 72 (0xC0 -> centre), docs/62
+        // section 5.2. The OFF-CENTRE one is the discriminating value: centre could come from anywhere.
+        bool foundOffCentrePan = false;
+        bool panBeforeNote = false;
+        for (const auto& track : song.import.sequence.tracks) {
+          for (std::size_t i = 0; i < track.events.size(); ++i) {
+            const auto& e = track.events[i];
+            if (e.opcode != 0xAA || e.operandBytes < 1) continue;
+            if (e.operand != 0x3C) continue;
+            foundOffCentrePan = true;
+            // THE ORDER MATTERS: a pan written after the note would move the NEXT hit, so a note must follow
+            // this AA on the same tick. (The bake's contract: after any program change, before the note.)
+            for (std::size_t j = i + 1; j < track.events.size() && track.events[j].tick == e.tick; ++j) {
+              if (track.events[j].category == Category::Note) panBeforeNote = true;
+            }
+          }
+        }
+        check(foundOffCentrePan, "the 0xBC record's pan 0x3C reaches the stream (dropped defaults would "
+                                 "leave only centre or nothing)");
+        check(panBeforeNote, "the baked pan is written on the note's tick, before the note it applies to");
+      }
+    } else {
+      std::printf("  SKIP: FF8PSF/104a Don't Be Afraid.psf is not present\n");
+    }
+  }
+  {
+    const fs::path file = fixtureDir / "110 Force Your Way.psf";
+    if (fs::exists(file)) {
+      std::printf("[14] 110 Force Your Way: the reverb-off record reaches the stream\n");
+      const Loaded song = loadSong(file);
+      check(song.ok, "110 imports for the baked defaults: " + song.detail);
+      if (song.ok) {
+        // 110 is the corpus song whose kit has exactly one record with bit 7 clear (key 36, panReverb
+        // 0x40 - docs/79 section 79.3.3), so at least one C3 must have been written for it.
+        check(song.import.stats.bakedReverbEvents > 0,
+              "110's reverb-on/off records are baked as 0xC2/0xC3 events (" +
+                  std::to_string(song.import.stats.bakedReverbEvents) + ")");
+        bool reverbOffBeforeNote = false;
+        for (const auto& track : song.import.sequence.tracks) {
+          for (std::size_t i = 0; i < track.events.size(); ++i) {
+            if (track.events[i].opcode != 0xC3) continue;
+            for (std::size_t j = i + 1; j < track.events.size() && track.events[j].tick == track.events[i].tick;
+                 ++j) {
+              if (track.events[j].category == Category::Note) reverbOffBeforeNote = true;
+            }
+          }
+        }
+        check(reverbOffBeforeNote, "the dry record's reverb-off is written before the hit it applies to");
+      }
+    } else {
+      std::printf("  SKIP: FF8PSF/110 Force Your Way.psf is not present\n");
+    }
+  }
+  {
+    // THE DRUM-ONLY SONG: every used record is attenuation 127 / centre / reverb-on (docs/79 section 79.6.2),
+    // so its level is baked but no off-centre pan appears - the negative control for the pan above.
+    const fs::path file = fixtureDir / "908 Choir Chant.psf";
+    if (fs::exists(file)) {
+      std::printf("[14b] 908 Choir Chant: uniform records bake level, not pan\n");
+      const Loaded song = loadSong(file);
+      check(song.ok, "908 imports for the baked defaults: " + song.detail);
+      if (song.ok) {
+        check(song.import.stats.bakedVolumeEvents > 0,
+              "908's attenuation reaches the stream as 0xA3 events (" +
+                  std::to_string(song.import.stats.bakedVolumeEvents) + ")");
+        int offCentre = 0;
+        for (const auto& track : song.import.sequence.tracks) {
+          for (const auto& e : track.events) {
+            if (e.opcode == 0xAA && e.operandBytes >= 1 && e.operand != 64) ++offCentre;
+          }
+        }
+        check(offCentre == 0, "908's all-centre kit writes no off-centre pan (" + std::to_string(offCentre) +
+                                  ")");
+      }
+    } else {
+      std::printf("  SKIP: FF8PSF/908 Choir Chant.psf is not present\n");
     }
   }
 

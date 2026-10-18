@@ -171,13 +171,14 @@ python scratch\ff9\probe_combined.py    # drum songs, keys, tempo, header census
 
 ## 11. Open items
 
-1. Region volume (byte 7), drum attenuation (byte 6) and pan/reverb (byte 7) were parsed but not mapped
-   onto the FF7 model — same gap as FF8 (`docs/68` §6), counted in the import stats. **The driver
-   semantics are now measured (docs/79 §79.14):** the drum `+6` is the attenuation sink `track+0x12E`,
-   `+7` low 7 bits is the `AA`-encoded pan `track+0xBE`, bit 7 is the voice EON via `player+0x40`, and the
-   melodic region `+7` volume is consumed through the same attenuation sink (measured on 1013 drum key-ons
-   and 1607 melodic notes). Mapping these values into the converted stream is a separate implementation
-   task.
+1. Region volume (byte 7), drum attenuation (byte 6) and pan/reverb (byte 7) were parsed but not mapped onto
+   the FF7 model — same gap as FF8 (`docs/68` §6), counted in the import stats. **The driver semantics are
+   now measured (docs/79 §79.14) and the converter now BAKES the values into the converted stream** as the
+   FF7 driver's own `0xA3`/`0xAA`/`0xC2`-`0xC3` events before each note (docs/79 §79.7.2 option A,
+   `docs/81`, `Ff9ImportStats::bakedVolumeEvents`/`bakedPanEvents`/`bakedReverbEvents`). The measured
+   arithmetic: drum `+6` → attenuation sink `track+0x12E`, `+7` low 7 bits → pan `track+0xBE` in AA units,
+   bit 7 → voice EON via `player+0x40`; melodic region `+7` → the same `track+0x12E` sink; 1013/1013 drum
+   key-ons and 1607 melodic notes measured.
 2. The drum kit's "no transpose" rule is proven for the corpus's drum notes; whether the driver clamps a
    key beyond the table is unverified (no corpus note exceeds its table).
 3. The pitch multiplier's effect is approximated as cents (`docs/74` §5); an exact replayer is out of

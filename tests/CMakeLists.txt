@@ -110,6 +110,14 @@ target_link_libraries(instrument_standard PRIVATE akseq_core)
 target_compile_options(instrument_standard PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_standard COMMAND instrument_standard)
 
+# The instrument-default bake (codec/akao/akao_instrument_bake.h): which effects a target driver needs
+# baked, the exact AKAO commands, the per-track dedup and the decoded-sequence insertion order. Fixture-free
+# so it runs everywhere; the FF8/FF9 importers' fixture tests prove the same writer on real songs.
+add_executable(instrument_bake instrument_bake.cpp)
+target_link_libraries(instrument_bake PRIVATE akseq_core)
+target_compile_options(instrument_bake PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME instrument_bake COMMAND instrument_bake)
+
 # The music system driver registry. Fixture-free: it is a table of budgets, channel rules and
 # catalogue keys, and the Song tab prints all of them together. It exists because the user's point was
 # that the SONG's track count and the DRIVER's channel count are DIFFERENT numbers, and one careless edit
