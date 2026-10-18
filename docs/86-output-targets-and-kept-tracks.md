@@ -108,14 +108,14 @@ app still never ships or embeds Square's driver: every byte of the base comes fr
 | Claim | Command | Measured |
 |---|---|---|
 | FF9 song targets FF9 output by default | `akseq-qt "FF9PSF/105 Vivi's Theme.psf" --selftest-ui` | `output target: source=ff9 target=ff9 session=ff9 allocation=lowest player=lowest PASS` |
-| The rule is real, not a label: FF7 unchanged, FF9 dynamic | `--play --report` | FF7 Prelude `spuChannels mask=0x002400` (static channel labels); FF9 105 `mask=0x00001F` (dynamic track labels, staggered). Both screenshots looked at: [out-ff7-default-static.png](../shots/out-ff7-default-static.png), [out-ff9-default-dynamic.png](../shots/out-ff9-default-dynamic.png) |
+| The rule is real, not a label: FF7 unchanged, FF9 dynamic | `--play --report` | FF7 Prelude `spuChannels mask=0x002400` (static channel labels); FF9 105 `mask=0x00001F` (dynamic track labels, staggered). Both screenshots looked at: [ff7-default-static.png](images/ff7-default-static.png), [ff9-default-dynamic.png](images/ff9-default-dynamic.png) |
 | FF9 output reachable with **no flags** | `akseq-qt "FF9PSF/105 Vivi's Theme.psf" --export-psf out.psf` | `psf export: driver ff9 base 105 Vivi's Theme.psf` / `driver=ff9 form=self-contained`; re-imports as 22 tracks, 1804 notes, driver=ff9 |
 | …and through the Export dialog | `--export-psf-dialog out.psf` | same writer, written from the button path |
 | FF8 keeps its tracks | `"FF8PSF/102 Balamb Garden.psf" --play --report` | `songTracks=26`, `bank="FF8 sample bank (26 channels, 26 programs)"` (was 24 after merging); export without flags writes a MiniPSF `_lib=ff8.psflib`, re-imports as 26 tracks / 901 notes |
 | 32 source tracks survive | `"FF9PSF/416 Final Battle.psf" --play --report` | `songTracks=27` (the five empty source parts carry nothing), `mask=0x0000FF` dynamic (was clamped to 24) |
 | FF4/FF5/FF6/NES use the lowest target | FF5 `.spc`, FF4 ROM `--snes-song 5`, FF1 NES | `info tab content: ... driver=ff5 currentDriver=ff7`, `driver=ff4 ... currentDriver=ff7`, `driver=ff1 ... currentDriver=ff7` |
 | Explicit override still wins | `--output-driver ff7` on FF9 105; `--output-driver ff9` on the FF7 Prelude | first restores `mask=0x000F80`; second plays dynamically and exports FF9 with `--driver-base` |
-| Song List offers FF9 and suggests by song | `--shot-dialog songlist` | looked at [out-songlist-ff9-target.png](../shots/out-songlist-ff9-target.png): DRIVER MODE `FINAL FANTASY IX`, AKAO `VERSION_3_2`, TARGET DRIVER `FINAL FANTASY IX`, "PLAYABLE. 24 HARDWARE CHANNELS; AKAO VERSION_3_2." |
+| Song List offers FF9 and suggests by song | `--shot-dialog songlist` | looked at [songlist-ff9-target.png](images/songlist-ff9-target.png): DRIVER MODE `FINAL FANTASY IX`, AKAO `VERSION_3_2`, TARGET DRIVER `FINAL FANTASY IX`, "PLAYABLE. 24 HARDWARE CHANNELS; AKAO VERSION_3_2." |
 | Tests | `ctest --test-dir build-ui` | every test listed by `ctest -N` green, `gate_` included |
 | New unit checks | `player_dynamic_alloc` 244 checks (was 205), `plugin_registry` 54 (was 42), `ff8_import` 283, `ff9_import` 2424 | 0 failures |
 | Selftests | `tools/selftests_all.ps1 -BuildDir build-ui` | 10 run, 0 failed, 0 skipped |
