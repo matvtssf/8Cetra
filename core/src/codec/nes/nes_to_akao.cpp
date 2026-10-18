@@ -850,10 +850,22 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           if (isReplaceMode) {
             // REPLACE SOUNDBANKS: Faithful conversion to closest settings in the music system.
             // Shape 1 (bipolar square, LFO_FORM_01) matches the original 2-level square vibrato.
+            // THE LOOP IS PART OF THE RATE LAW (docs/82 section 1.1, measured): one table entry per
+            // `rate` effects clocks at 243.858 Hz, and shape 1 loops over TWO entries, so the
+            // audible rate is 243.858/(code x 2). The old 6.25/code grid assumed shape 6's 39-entry
+            // loop and rendered the wobble ~19x too fast. NES's 5.008 Hz and 7.511 Hz land on codes
+            // 24 (5.08 Hz, +1.4%) and 16 (7.62 Hz, +1.5%) - the old grid's -13..+30% disappears.
             shape = 1u;
             if (event.vibrato.rateHz > 0.0) {
-              code = std::clamp(static_cast<int>(std::round(kAkaoVibratoRate1Hz / event.vibrato.rateHz)), 1, 20);
-              const double error = std::fabs(kAkaoVibratoRate1Hz / code - event.vibrato.rateHz) / event.vibrato.rateHz * 100.0;
+              constexpr double kFf7LfoStepHz = 243.858;
+              constexpr int kShape1LoopEntries = 2;
+              code = std::clamp(
+                  static_cast<int>(std::round(kFf7LfoStepHz /
+                                              (event.vibrato.rateHz * kShape1LoopEntries))),
+                  1, 127);
+              const double audible = kFf7LfoStepHz / (code * kShape1LoopEntries);
+              const double error =
+                  std::fabs(audible - event.vibrato.rateHz) / event.vibrato.rateHz * 100.0;
               tally.vibratoRateErrorPercent = std::max(tally.vibratoRateErrorPercent, error);
             }
           } else {

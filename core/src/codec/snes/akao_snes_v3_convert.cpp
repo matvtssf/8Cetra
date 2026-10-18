@@ -674,13 +674,17 @@ struct Tally {
 }
 
 // FF5's rate byte -> FF7's rate code, through the measured laws on both sides:
-// FF5 f = 111.1 / (operand + 1) Hz (docs/58); FF7 code = 6.25 / f. Exact at the corpus's standard
-// rate 20 (5.29 Hz -> code 1); the quantisation error is FF7's grid, not this map's.
+// FF5 f = 111.1 / (operand + 1) Hz (docs/58); FF7's audible rate is 243.858 / (code x loopEntries)
+// (docs/82 section 1.1 - one table entry per `rate` effects clocks, and the emitted shape 1 loops
+// over TWO entries). The corpus's standard rate 20 (5.29 Hz) lands on code 23 (5.30 Hz, +0.2%).
 [[nodiscard]] std::uint8_t ff5LfoRateToFf7(std::uint8_t rate, Tally& tally) {
   if (rate == 0) return static_cast<std::uint8_t>(kFf7StandardLfoRate);
   const double hz = kFf5LfoBaseHz / (static_cast<double>(rate) + 1.0);
-  const long code = std::lround(kFf7LfoReferenceHz / hz);
-  tally.bump("an FF5 LFO rate converted through the measured 111.1/(op+1) Hz law (docs/58)");
+  constexpr double kFf7LfoStepHz = 243.858;   // docs/82 section 1.1, measured
+  constexpr int kShape1LoopEntries = 2;       // kForm01 = {+full, -full}
+  const long code = std::lround(kFf7LfoStepHz / (hz * kShape1LoopEntries));
+  tally.bump("an FF5 LFO rate converted through the measured 111.1/(op+1) Hz law (docs/58), "
+             "loop-aware for shape 1");
   return static_cast<std::uint8_t>(std::clamp<long>(code, 1, 127));
 }
 

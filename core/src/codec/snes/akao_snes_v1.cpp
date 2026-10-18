@@ -1036,7 +1036,17 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // once per sequence tick. It was written through unadjusted, which is one tick short - see the D8
       // case for the two-song measurement that fixes the unit.
       const int delayTicks = std::clamp(static_cast<int>(args[0]) + 1, 0, 255);
-      const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), args[1], 0};
+      // THE RATE IS A DIVISOR ON THE SAME BASE as the vibrato's (docs/32: same block structure, the
+      // same $10C7 divide - the law itself is [U] for the tremolo, no song window was measured), and
+      // the emitted shape 0 loops over 2 entries, so the code is loop-aware like the vibrato's.
+      const int tremDivisor = static_cast<int>(args[1]) >> 1;
+      int tremCode = 1;
+      if (tremDivisor > 0) {
+        const double tremHz = kFf4VibratoRateK / static_cast<double>(tremDivisor);
+        tremCode = std::clamp(static_cast<int>(std::lround(kFf7LfoStepHz / (tremHz * 2.0))), 1, 127);
+      }
+      const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks),
+                                            static_cast<std::uint8_t>(tremCode), 0};
       pushFf7(walk, 0xB8, Category::Control, "Tremolo", tick, raw);
       // 0xB8's third operand is the SHAPE, not the depth (player.cpp:839-846); FF4's third is the
       // depth, so the depth goes to 0xB9 where the player reads it.
@@ -1901,6 +1911,11 @@ std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept {
 // reported by the caller, not hidden; docs/32's schema is where that loss is recorded per conversion.
 constexpr double kFf4VibratoRateK = 107.0;   // Hz, measured
 constexpr double kFf7VibratoRateK = 6.25;    // Hz, the player's shipped constant
+// The LFO's step clock: one TABLE ENTRY per `rate` effects ticks at 243.858 Hz (docs/82 section 1.1,
+// measured), so a form's audible cycle is loopEntries x rate / 243.858 - the loop length is PART OF
+// THE RATE LAW. Emitted shape 2 loops over 2 entries (kForm02, docs/82 section 1.2), so a code chosen
+// by 6.25/f alone renders ~14x too fast; the code must be 243.858 / (f x loop).
+constexpr double kFf7LfoStepHz = 243.858;
 
 [[nodiscard]] std::uint8_t ff7VibratoCodeForFf4Rate(std::uint8_t ff4Rate, bool preferMusical) noexcept {
   const int divisor = static_cast<int>(ff4Rate) >> 1;  // the driver's own halving
@@ -1908,12 +1923,15 @@ constexpr double kFf7VibratoRateK = 6.25;    // Hz, the player's shipped constan
   const double targetHz = kFf4VibratoRateK / static_cast<double>(divisor);
   // In musical / mapped mode, oscillation below ~3.8 Hz drops into an unnatural dragging pitch wobble;
   // Code 1 (6.25 Hz) provides standard expressive vibrato for typical rates like r=50 (4.28 Hz).
-  // In replaceSoundbank mode, preferMusical is false, so it faithfully picks the closest code by ratio (Code 2).
+  // In replaceSoundbank mode, preferMusical is false, so it faithfully picks the closest code by ratio.
   if (preferMusical && targetHz >= 3.8) return 1u;
+  // THE SHAPE'S LOOP IS PART OF THE LAW: this path emits shape 2, whose loop is 2 entries
+  // (kForm02 loop {0, +full}), so the audible rate is 243.858 / (code x 2), not 6.25 / code.
+  constexpr int kShape2LoopEntries = 2;
   int best = 1;
   double bestError = 1e9;
   for (int code = 1; code <= 127; ++code) {
-    const double hz = kFf7VibratoRateK / static_cast<double>(code);
+    const double hz = kFf7LfoStepHz / (static_cast<double>(code) * kShape2LoopEntries);
     const double error = std::fabs(std::log2(hz / targetHz));
     if (error < bestError) {
       bestError = error;

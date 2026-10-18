@@ -326,9 +326,12 @@ Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept {
   // docs/50 section 2.1 derives as the clean linear form; `ff6ConvertLfoRateWithDepth` is the general one.
   out.sourceHz = kFf6LfoHzPerRateStep * static_cast<double>(rate + 1);
 
-  // FF7's grid runs the OTHER WAY: `kAkaoVibratoRate1Hz / code`, so the nearest code to the wanted
-  // frequency is `round(6.25 / hz)` - and it must be at least 1, because code 0 is not a divisor.
-  const double wanted = kFf7LfoHzAtRate1 / out.sourceHz;
+  // FF7's audible rate is 243.858 / (code x loopEntries) - one table entry per `rate` effects clocks
+  // (docs/82 section 1.1, measured), and this converter's callers emit SHAPE 0, whose loop is TWO
+  // entries (kForm00's loop {+full, -full}). The old `6.25 / code` grid assumed shape 6's 39-entry
+  // loop and rendered ~19x too fast on the real driver and in our player alike.
+  constexpr int kShape0LoopEntries = 2;
+  const double wanted = (kFf7LfoHzAtRate1 * 39.0) / (out.sourceHz * kShape0LoopEntries);
   int code = static_cast<int>(std::lround(wanted));
   // A rate code is a byte; the ceiling is 255, whose frequency is 0.0245 Hz. FF6's slowest is 0.144 Hz,
   // so the slow end FITS here (it did not fit FF4 - docs/50 section 13 records that direction).
@@ -341,7 +344,7 @@ Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept {
     out.clamped = true;
   }
   out.targetRate = code;
-  out.targetHz = kFf7LfoHzAtRate1 / static_cast<double>(code);
+  out.targetHz = (kFf7LfoHzAtRate1 * 39.0) / (static_cast<double>(code) * kShape0LoopEntries);
   out.errorHz = out.targetHz - out.sourceHz;
   // In cents, because that is how a rate error is heard: a 5 % rate difference is about 84 cents of
   // modulation speed and is audible in a sustained note, while the same 5 % in absolute Hz is not a
@@ -376,7 +379,9 @@ Ff6LfoConversion ff6ConvertLfoRateWithDepth(int rate, int depth) noexcept {
   // unexplained 3.366x between the driver's started timer and the LFO's actual step rate.
   out.sourceHz = static_cast<double>(increment) * kFf6LfoStepHz / kFf6LfoPhaseWord;
 
-  const double wanted = kFf7LfoHzAtRate1 / out.sourceHz;
+  // Loop-aware like the sibling above: the convert path emits shape 0, whose loop is two entries.
+  constexpr int kShape0LoopEntries = 2;
+  const double wanted = (kFf7LfoHzAtRate1 * 39.0) / (out.sourceHz * kShape0LoopEntries);
   int code = static_cast<int>(std::lround(wanted));
   if (code > kFf7LfoMaxRate) {
     code = kFf7LfoMaxRate;
@@ -387,7 +392,7 @@ Ff6LfoConversion ff6ConvertLfoRateWithDepth(int rate, int depth) noexcept {
     out.clamped = true;
   }
   out.targetRate = code;
-  out.targetHz = kFf7LfoHzAtRate1 / static_cast<double>(code);
+  out.targetHz = (kFf7LfoHzAtRate1 * 39.0) / (static_cast<double>(code) * kShape0LoopEntries);
   out.errorHz = out.targetHz - out.sourceHz;
   if (out.sourceHz > 0.0) {
     out.errorCents = 1200.0 * std::log2(out.targetHz / out.sourceHz);
