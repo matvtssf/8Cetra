@@ -6,12 +6,17 @@
 #include "akseq/view/piano_roll.h"
 
 #include <QElapsedTimer>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
 #include <QRect>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QVBoxLayout>
 
 #include <algorithm>
 #include <map>
@@ -66,6 +71,189 @@ static const QCursor& getScissorsCursor() {
   static const QCursor cur = makeScissorsCursor();
   return cur;
 }
+
+static QCursor makePencilCursor() {
+  QPixmap px(24, 24);
+  px.fill(Qt::transparent);
+  QPainter p(&px);
+  p.setRenderHint(QPainter::Antialiasing, true);
+  // Tip pointing to (0, 0)
+  QPolygonF tip;
+  tip << QPointF(0, 0) << QPointF(6, 1) << QPointF(1, 6);
+  p.setPen(Qt::NoPen);
+  p.setBrush(QColor(25, 25, 25));
+  p.drawPolygon(tip);
+
+  QPolygonF wood;
+  wood << QPointF(6, 1) << QPointF(10, 5) << QPointF(5, 10) << QPointF(1, 6);
+  p.setBrush(QColor(225, 185, 135));
+  p.drawPolygon(wood);
+
+  QPolygonF body;
+  body << QPointF(10, 5) << QPointF(18, 13) << QPointF(13, 18) << QPointF(5, 10);
+  p.setBrush(QColor(245, 195, 35));
+  p.setPen(QPen(QColor(50, 40, 10), 1.0));
+  p.drawPolygon(body);
+
+  QPolygonF ferrule;
+  ferrule << QPointF(18, 13) << QPointF(20, 15) << QPointF(15, 20) << QPointF(13, 18);
+  p.setBrush(QColor(180, 185, 190));
+  p.setPen(QPen(QColor(70, 75, 80), 0.8));
+  p.drawPolygon(ferrule);
+
+  QPolygonF eraser;
+  eraser << QPointF(20, 15) << QPointF(23, 18) << QPointF(18, 23) << QPointF(15, 20);
+  p.setBrush(QColor(240, 110, 130));
+  p.setPen(QPen(QColor(80, 20, 30), 1.0));
+  p.drawPolygon(eraser);
+  return QCursor(px, 0, 0);
+}
+
+static const QCursor& getPencilCursor() {
+  static const QCursor cur = makePencilCursor();
+  return cur;
+}
+
+static QCursor makeStopSignCursor() {
+  QPixmap px(24, 24);
+  px.fill(Qt::transparent);
+  QPainter p(&px);
+  p.setRenderHint(QPainter::Antialiasing, true);
+  // Red circle with slash
+  p.setPen(QPen(QColor(220, 45, 45), 2.5));
+  p.setBrush(QColor(220, 45, 45, 40));
+  p.drawEllipse(QRectF(3, 3, 18, 18));
+  p.setPen(QPen(QColor(220, 45, 45), 2.5, Qt::SolidLine, Qt::RoundCap));
+  p.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5));
+  return QCursor(px, 12, 12);
+}
+
+static const QCursor& getStopSignCursor() {
+  static const QCursor cur = makeStopSignCursor();
+  return cur;
+}
+
+class ToolPopupWidget : public QWidget {
+ public:
+  ToolPopupWidget(PianoRollView* roll, const Theme& theme, QWidget* parent = nullptr)
+      : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint), roll_(roll), theme_(theme) {
+    setAttribute(Qt::WA_DeleteOnClose, true);
+    setFixedSize(230, 90);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(6, 6, 6, 6);
+    layout->setSpacing(4);
+
+    auto* buttonRow = new QHBoxLayout();
+    buttonRow->setContentsMargins(0, 0, 0, 0);
+    buttonRow->setSpacing(4);
+
+    descLabel_ = new QLabel(this);
+    descLabel_->setAlignment(Qt::AlignCenter);
+    descLabel_->setFont(theme_.uiFont(-2));
+    descLabel_->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(theme_.textDim.name()));
+
+    const auto makeToolBtn = [this](PianoRollTool tool, const std::string& descKey) {
+      auto* btn = new QPushButton(this);
+      btn->setFixedSize(50, 46);
+      btn->setFocusPolicy(Qt::NoFocus);
+      btn->setCursor(Qt::PointingHandCursor);
+      btn->setToolTip(QString::fromStdString(akseq::loc::tr(descKey)));
+
+      QPixmap px(32, 32);
+      px.fill(Qt::transparent);
+      {
+        QPainter p(&px);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        if (tool == PianoRollTool::Pencil) {
+          p.setBrush(QColor(245, 195, 35));
+          p.setPen(Qt::black);
+          QPolygonF b;
+          b << QPointF(10, 6) << QPointF(22, 18) << QPointF(18, 22) << QPointF(6, 10);
+          p.drawPolygon(b);
+          p.setBrush(Qt::black);
+          QPolygonF tip;
+          tip << QPointF(3, 7) << QPointF(7, 3) << QPointF(2, 2);
+          p.drawPolygon(tip);
+        } else if (tool == PianoRollTool::Select) {
+          QPolygonF arr;
+          arr << QPointF(8, 6) << QPointF(8, 24) << QPointF(14, 19) << QPointF(22, 19);
+          p.setPen(QPen(Qt::white, 1.5));
+          p.setBrush(theme_.accent);
+          p.drawPolygon(arr);
+        } else if (tool == PianoRollTool::Move) {
+          p.setPen(QPen(theme_.accentHover, 2.5, Qt::SolidLine, Qt::RoundCap));
+          p.drawLine(16, 6, 16, 26);
+          p.drawLine(6, 16, 26, 16);
+          p.setPen(QPen(Qt::white, 1.2));
+          p.drawLine(16, 6, 16, 26);
+          p.drawLine(6, 16, 26, 16);
+        } else if (tool == PianoRollTool::Delete) {
+          p.setPen(QPen(QColor(235, 75, 90), 2.0));
+          p.setBrush(QColor(235, 75, 90, 80));
+          p.drawRoundedRect(QRectF(8, 10, 16, 16), 3, 3);
+          p.drawLine(6, 10, 26, 10);
+          p.drawLine(12, 6, 20, 6);
+        }
+      }
+      btn->setIcon(QIcon(px));
+      btn->setIconSize(QSize(28, 28));
+
+      const bool isCurrent = (roll_ != nullptr && roll_->currentTool() == tool);
+      btn->setStyleSheet(QStringLiteral(
+          "QPushButton { background: %1; border: 1.5px solid %2; border-radius: 4px; } "
+          "QPushButton:hover { background: %3; border: 1.5px solid %4; }")
+          .arg(isCurrent ? theme_.controlBgHover.name() : theme_.controlBg.name(),
+               isCurrent ? theme_.accent.name() : theme_.border.name(),
+               theme_.controlBgHover.name(),
+               theme_.accentHover.name()));
+
+      btn->installEventFilter(this);
+      btn->setProperty("tool_desc", QString::fromStdString(akseq::loc::tr(descKey)));
+
+      QObject::connect(btn, &QPushButton::clicked, [this, tool]() {
+        if (roll_ != nullptr) roll_->setTool(tool);
+        close();
+      });
+
+      return btn;
+    };
+
+    buttonRow->addWidget(makeToolBtn(PianoRollTool::Pencil, "tool.pencil.desc"));
+    buttonRow->addWidget(makeToolBtn(PianoRollTool::Select, "tool.select.desc"));
+    buttonRow->addWidget(makeToolBtn(PianoRollTool::Move, "tool.move.desc"));
+    buttonRow->addWidget(makeToolBtn(PianoRollTool::Delete, "tool.delete.desc"));
+
+    layout->addLayout(buttonRow);
+    layout->addWidget(descLabel_);
+
+    setStyleSheet(QStringLiteral(
+        "ToolPopupWidget { background: %1; border: 1.5px solid %2; border-radius: 6px; }")
+        .arg(theme_.windowBg.name(), theme_.accent.name()));
+
+    std::string initKey = "tool.pencil.desc";
+    if (roll_ != nullptr) {
+      if (roll_->currentTool() == PianoRollTool::Select) initKey = "tool.select.desc";
+      else if (roll_->currentTool() == PianoRollTool::Move) initKey = "tool.move.desc";
+      else if (roll_->currentTool() == PianoRollTool::Delete) initKey = "tool.delete.desc";
+    }
+    descLabel_->setText(QString::fromStdString(akseq::loc::tr(initKey)));
+  }
+
+ protected:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (event->type() == QEvent::Enter) {
+      const QString desc = watched->property("tool_desc").toString();
+      if (!desc.isEmpty() && descLabel_ != nullptr) descLabel_->setText(desc);
+    }
+    return QWidget::eventFilter(watched, event);
+  }
+
+ private:
+  PianoRollView* roll_ = nullptr;
+  Theme theme_;
+  QLabel* descLabel_ = nullptr;
+};
 }  // namespace
 
 PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
@@ -1379,6 +1567,29 @@ int PianoRollView::keyAt(const QPoint& pos) const {
   return -1;
 }
 
+int PianoRollView::pitchKeyAtY(int y) const {
+  if (layout_.rows.empty()) const_cast<PianoRollView*>(this)->rebuildLayout();
+  if (layout_.rows.empty() || rowHeight_ <= 0) return -1;
+  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  for (const auto& row : layout_.rows) {
+    const int rowY = bodyY + row.y;
+    if (y >= rowY && y < rowY + rowHeight_) return row.key;
+  }
+  return -1;
+}
+
+void PianoRollView::setTool(PianoRollTool tool) {
+  currentTool_ = tool;
+  const QPoint pos = viewport()->mapFromGlobal(QCursor::pos());
+  updateHoverCursor(pos, QGuiApplication::keyboardModifiers());
+}
+
+void PianoRollView::showToolPopup(const QPoint& globalPos) {
+  auto* popup = new ToolPopupWidget(this, theme_);
+  popup->move(globalPos - QPoint(popup->width() / 2, popup->height() / 2));
+  popup->show();
+}
+
 bool PianoRollView::gridStripIsNotKeyboardForCheck() const {  // THE USER'S SECOND REPORT, AS A CHECK: a click on the grid to the LEFT of bar 1 must not audition.
   //
   // Probed at three x positions across the strip, at a y that IS over a key row — so if the audition branch
@@ -1582,6 +1793,12 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
     return;
   }
 
+  // Dead area by the piano roll before the song starts:
+  if (pos.x() < xForTick(0)) {
+    viewport()->setCursor(getStopSignCursor());
+    return;
+  }
+
   if (modifiers & Qt::AltModifier) {
     viewport()->setCursor(getScissorsCursor());
     return;
@@ -1589,7 +1806,7 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
 
   if (!hasLayout_ && seq_ != nullptr) rebuildLayout();
   if (!hasLayout_) {
-    viewport()->setCursor(Qt::ArrowCursor);
+    viewport()->setCursor(currentTool_ == PianoRollTool::Pencil ? getPencilCursor() : Qt::ArrowCursor);
     return;
   }
 
@@ -1598,6 +1815,11 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
     if (selectedTrack_ >= 0 && static_cast<int>(it->track) != selectedTrack_) continue;
     const NoteBox box = noteBoxFor(*it);
     if (!box.visible || !box.rect.contains(pos)) continue;
+
+    if (currentTool_ == PianoRollTool::Delete) {
+      viewport()->setCursor(Qt::CrossCursor);
+      return;
+    }
 
     const bool onLeftEdge = box.rect.width() >= 3 * kResizeHandle
                                 ? pos.x() <= box.rect.left() + kResizeHandle
@@ -1619,7 +1841,14 @@ void PianoRollView::updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers m
     return;
   }
 
-  viewport()->setCursor(Qt::ArrowCursor);
+  // Over empty grid on piano roll:
+  if (currentTool_ == PianoRollTool::Pencil) {
+    viewport()->setCursor(getPencilCursor());
+  } else if (currentTool_ == PianoRollTool::Delete) {
+    viewport()->setCursor(Qt::CrossCursor);
+  } else {
+    viewport()->setCursor(Qt::ArrowCursor);
+  }
 }
 
 void PianoRollView::keyPressEvent(QKeyEvent* event) {
@@ -1675,6 +1904,12 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
   }
   const QPoint pos = event->position().toPoint();
 
+  // Middle-click opens tool popup modal
+  if (event->button() == Qt::MiddleButton) {
+    showToolPopup(event->globalPosition().toPoint());
+    return;
+  }
+
   // Right-clicking a note: if not selected, select it and highlight it; releasing deletes it.
   if (event->button() == Qt::RightButton) {
     if (!hasLayout_) rebuildLayout();
@@ -1728,6 +1963,11 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     const NoteBox box = noteBoxFor(*it);
     if (!box.visible) continue;
     if (box.rect.contains(pos)) {
+      if (currentTool_ == PianoRollTool::Delete) {
+        emit noteDeleteRequested(static_cast<int>(it->track), it->eventIndex);
+        return;
+      }
+
       setSelectedEvent(static_cast<int>(it->track), it->eventIndex);
       emit noteSelected(static_cast<int>(it->track), it->eventIndex);
       if (it->key >= 0) auditionKey(it->key);
@@ -1785,6 +2025,23 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
     }
   }
 
+  // Dead area by the piano roll before song starts: prevent note creation or seek
+  if (pos.x() < xForTick(0)) {
+    return;
+  }
+
+  // Clicking on empty grid in Pencil mode creates a new note:
+  if (currentTool_ == PianoRollTool::Pencil) {
+    const int key = pitchKeyAtY(pos.y());
+    const std::int32_t tick = tickForX(pos.x());
+    const int track = selectedTrack_ >= 0 ? selectedTrack_ : 0;
+    if (key >= 0 && tick >= 0) {
+      emit noteCreateRequested(track, key, tick);
+      auditionKey(key);
+      return;
+    }
+  }
+
   // Clicking empty space clears the selection (docs/09 §9.5) AND MOVES THE POSITION INDICATOR.
   //
   // The seek came first, because it is what a user does most: "me clicking on the timeline anywhere ... it
@@ -1813,7 +2070,14 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
 
   const int dy = pos.y() - dragOrigin_.y();
   const int dx = pos.x() - dragOrigin_.x();
-  if (std::abs(dy) > 2 || std::abs(dx) > 2) dragMoved_ = true;
+  if (std::abs(dy) > 2 || std::abs(dx) > 2) {
+    dragMoved_ = true;
+    if (!soundingKeys_.empty()) {
+      soundingKeys_.clear();
+      viewport()->update();
+      emit pianoKeyReleased();
+    }
+  }
   if (!dragMoved_) return;
 
   isDuplicateDrag_ = (event->modifiers() & Qt::ControlModifier) != 0;
@@ -1891,6 +2155,9 @@ void PianoRollView::commitNoteDrag() {
       if (dragPendingKey_ != dragOriginalKey_ || dragPendingTick_ != dragOriginalStartTick_) {
         emit noteMoved(dragTrack_, dragEvent_, dragPendingKey_, dragPendingTick_);
       }
+      if (dragPendingTick_ != dragOriginalStartTick_) {
+        emit noteStartMoved(dragTrack_, dragEvent_, dragPendingTick_, dragPendingTick_);
+      }
     }
   } else if (kind == DragKind::ResizeStart) {
     if (dragPendingStartTick_ != dragOriginalStartTick_ || dragPendingTicks_ != dragOriginalDuration_) {
@@ -1898,7 +2165,23 @@ void PianoRollView::commitNoteDrag() {
     }
   } else if (kind == DragKind::Length) {
     if (dragPendingTicks_ != dragOriginalDuration_) {
-      emit noteLengthChanged(dragTrack_, dragEvent_, dragPendingTicks_);
+      bool extendedOverNext = false;
+      std::size_t nextIdx = 0;
+      for (const auto& other : layout_.notes) {
+        if (static_cast<int>(other.track) == dragTrack_ && static_cast<std::int32_t>(other.tick) > dragOriginalStartTick_) {
+          if (!extendedOverNext || other.tick < layout_.notes[nextIdx].tick) {
+            nextIdx = other.eventIndex;
+            if (dragOriginalStartTick_ + dragPendingTicks_ > static_cast<std::int32_t>(other.tick)) {
+              extendedOverNext = true;
+            }
+          }
+        }
+      }
+      if (extendedOverNext) {
+        emit noteLengthExtendedOverNext(dragTrack_, dragEvent_, dragPendingTicks_, nextIdx);
+      } else {
+        emit noteLengthChanged(dragTrack_, dragEvent_, dragPendingTicks_);
+      }
     }
   } else if (kind == DragKind::Pitch) {
     if (dragPendingKey_ != dragOriginalKey_) {
@@ -2046,6 +2329,12 @@ int PianoRollView::noteDragCheck() {
 
 void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
   const QPoint pos = event->position().toPoint();
+
+  if (!soundingKeys_.empty()) {
+    soundingKeys_.clear();
+    viewport()->update();
+    emit pianoKeyReleased();
+  }
 
   if (event->button() == Qt::RightButton) {
     if (rightClickTrack_ >= 0) {
@@ -2208,6 +2497,48 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
       if (!box.visible) break;
 
       const QRect r = box.rect;
+
+      if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0) {
+        bool hasNextNote = false;
+        akseq::view::NoteRect nextNoteRect;
+        for (const auto& other : layout_.notes) {
+          if (other.track == note.track && other.tick > note.tick) {
+            if (!hasNextNote || other.tick < nextNoteRect.tick) {
+              nextNoteRect = other;
+              hasNextNote = true;
+            }
+          }
+        }
+        if (hasNextNote && (preview.tick + static_cast<std::uint32_t>(dragPendingTicks_) > nextNoteRect.tick)) {
+          const int hxStart = xForTick(nextNoteRect.tick);
+          const int hxEnd = xForTick(preview.tick + dragPendingTicks_);
+          const int hw = hxEnd - hxStart;
+          if (hw > 0) {
+            p.save();
+            p.setPen(Qt::NoPen);
+            p.setBrush(theme_.slurHeldInstrumentColour(note.program));
+            p.drawRect(QRect(hxStart, r.top() + 1, hw, std::max(1, r.height() - 2)));
+            p.restore();
+          }
+
+          const NoteBox toBox = noteBoxFor(nextNoteRect);
+          if (toBox.visible) {
+            const int fromX = std::min(r.right() - kSlurOverlapPx, toBox.rect.left());
+            const int toX = toBox.rect.left();
+            const int fromY = r.top();
+            const int toY = toBox.rect.top();
+            const int lift = std::min(fromY, toY) - kSlurArcLift;
+            QPainterPath arc;
+            arc.moveTo(fromX, fromY);
+            arc.quadTo((fromX + toX) / 2, 2 * lift - (fromY + toY) / 2, toX, toY);
+            p.save();
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(theme_.slurCurve, 1.8, Qt::SolidLine, Qt::RoundCap));
+            p.drawPath(arc);
+            p.restore();
+          }
+        }
+      }
       if (isDuplicateDrag_) {
         QColor dup = theme_.instrumentColour(note.program).lighter(140);
         dup.setAlpha(150);

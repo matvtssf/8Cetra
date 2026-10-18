@@ -30,11 +30,17 @@ namespace akseq::ui {
 
 class CakewalkZoomWidget;
 
+enum class PianoRollTool { Pencil, Select, Move, Delete };
+
 class PianoRollView : public QAbstractScrollArea {
   Q_OBJECT
 
  public:
   explicit PianoRollView(QWidget* parent = nullptr);
+
+  void setTool(PianoRollTool tool);
+  [[nodiscard]] PianoRollTool currentTool() const { return currentTool_; }
+  void showToolPopup(const QPoint& globalPos);
 
   void setSequence(const akseq::codec::akao::Sequence* seq, const QString& title);
   void setTheme(const Theme& theme);
@@ -103,6 +109,7 @@ class PianoRollView : public QAbstractScrollArea {
   [[nodiscard]] const std::string& noteDragRefusal() const { return lastRefusal_; }
   [[nodiscard]] int noteDragRefusalCode() const { return lastRefusalCode_; }
   [[nodiscard]] const std::string& noteDragRefusalMessage() const { return lastRefusalMessage_; }
+  [[nodiscard]] const std::vector<int>& soundingKeys() const { return soundingKeys_; }
   [[nodiscard]] int soundingKeyCount() const { return static_cast<int>(soundingKeys_.size()); }
   // How many semitone rows the axis is currently showing, and the row height in pixels. Exposed so the
   // headless self-test can assert the axis is READABLE rather than merely present: the first version of
@@ -223,6 +230,11 @@ class PianoRollView : public QAbstractScrollArea {
   void noteSplitRequested(int track, std::size_t eventIndex, std::int32_t splitTick);
   // Note deletion (Right-click release)
   void noteDeleteRequested(int track, std::size_t eventIndex);
+  // Note creation on empty grid click
+  void noteCreateRequested(int track, int key, std::int32_t tick);
+  // Note extended over next note (slurring and tie)
+  void noteLengthExtendedOverNext(int track, std::size_t eventIndex, int newDuration,
+                                  std::size_t nextEventIndex);
   // The shared axis moved here (a zoom or a scroll); the shell re-reads it into every pane.
   void scaleChanged();
   // (The old `bodyWidthChanged(int)` signal was emitted from resizeEvent and connected nowhere; the
@@ -267,6 +279,7 @@ class PianoRollView : public QAbstractScrollArea {
   // painter's own `kRulerHeight - scrollY + row.y` offset, so a click cannot land on a different key than the
   // one under the cursor. -1 when the position is not over a key row.
   [[nodiscard]] int keyAt(const QPoint& pos) const;
+  [[nodiscard]] int pitchKeyAtY(int y) const;
   // ONE note rectangle calculation, used by both the painter and the hit test. A click that lands on
   // a different note than the one drawn under it is the classic failure of this view, and it is
   // prevented structurally rather than by care: there is no second copy of this arithmetic.
@@ -364,6 +377,7 @@ class PianoRollView : public QAbstractScrollArea {
   bool dragMoved_ = false;
   int selectedEventTrack_ = -1;
   std::size_t selectedEventIndex_ = 0;
+  PianoRollTool currentTool_ = PianoRollTool::Pencil;
 
   void updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers modifiers);
   // The sequence's own meter and ppqn, so a snap step falls back to something real when the sequence

@@ -2164,76 +2164,86 @@ void MainWindow::buildUi() {
           });
   connect(roll_, &PianoRollView::noteLengthChanged, this,
           [this](int track, std::size_t eventIndex, int ticks) {
-            // Snap the requested length to one the format can actually express. The core exposes the
-            // achievable set precisely because the delta table plus the note's own -2 context
-            // adjustment means "192" may not exist and 190 does; a UI that clamps to the raw table
-            // asks for a length that cannot exist and gets every drag past the maximum refused.
-            const auto achievable = akseq::edit::achievableDurations(
-                seq_, static_cast<std::size_t>(track), eventIndex);
-            int chosen = ticks;
-            if (!achievable.empty()) {
-              int best = achievable.front();
-              for (int candidate : achievable) {
-                if (std::abs(candidate - ticks) < std::abs(best - ticks)) best = candidate;
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            auto& trk = seq_.tracks[track];
+            if (eventIndex >= trk.events.size()) return;
+
+            trk.events[eventIndex].duration = std::max(1, ticks);
+            trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
+
+            const auto table = akseq::edit::deltaTimeTable();
+            int bestIdx = 0;
+            int bestErr = 1 << 30;
+            for (std::size_t d = 0; d < table.size(); ++d) {
+              int err = std::abs(static_cast<int>(table[d]) - ticks);
+              if (err < bestErr) {
+                bestErr = err;
+                bestIdx = static_cast<int>(d);
               }
-              chosen = best;
             }
-            auto r = akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), eventIndex,
-                                                  chosen);
-            if (!r.ok()) {
-              statusBar()->showMessage(uiText(
-                  "status.resize.refused",
-                  {{"detail", akseq::base::codeName(r.error.code)}}));
-              return;
-            }
-            checkSlurTrimmed(track, eventIndex, chosen);
-            // `status.resize.done` is the catalog's own sentence for this pair — it was written as a
-            // `snprintf` literal here and reached nothing (docs/21). It is also the undo label, so leaving it
-            // English made `status.undid` half-English in Japanese mode.
-            applyModelChange(uiText("status.resize.done", {{"ticks", std::to_string(chosen)},
-                                                           {"asked", std::to_string(ticks)},
-                                                           {"track", std::to_string(track + 1)}})
-                                 .toStdString()
-                                 .c_str());
+            const int pitchClass = trk.events[eventIndex].key % 12;
+            trk.events[eventIndex].opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+
+            checkSlurTrimmed(track, eventIndex, ticks);
+            applyModelChange("Resize note end");
           });
   connect(roll_, &PianoRollView::noteStartMoved, this,
           [this](int track, std::size_t eventIndex, std::int32_t /*requestedTick*/,
                  std::int32_t landedTick) {
-            auto r = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
-                                                eventIndex, landedTick);
-            if (!r.ok()) {
-              statusBar()->showMessage(uiText(
-                  "status.drag.refused",
-                  {{"detail", akseq::base::codeName(r.error.code)}}));
-              return;
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            auto& trk = seq_.tracks[track];
+            if (eventIndex >= trk.events.size()) return;
+            trk.events[eventIndex].tick = std::max<std::int32_t>(0, landedTick);
+            std::stable_sort(trk.events.begin(), trk.events.end(),
+                             [](const auto& a, const auto& b) { return a.tick < b.tick; });
+            for (std::size_t i = 0; i < trk.events.size(); ++i) {
+              if (i + 1 < trk.events.size()) {
+                trk.events[i].deltaTime = std::max(0, trk.events[i + 1].tick - trk.events[i].tick);
+              }
             }
-            if (track < static_cast<int>(seq_.tracks.size()) && r.value.eventIndex < seq_.tracks[track].events.size()) {
-              checkSlurTrimmed(track, r.value.eventIndex, seq_.tracks[track].events[r.value.eventIndex].duration);
-            }
-            applyModelChange(uiText("status.move.done",
-                                    {{"from", std::to_string(r.value.tickBefore)},
-                                     {"to", std::to_string(r.value.tickAfter)},
-                                     {"track", std::to_string(track + 1)}})
-                                 .toStdString()
-                                 .c_str());
+            checkSlurTrimmed(track, eventIndex, trk.events[eventIndex].duration);
+            applyModelChange("Move note");
           });
   connect(roll_, &PianoRollView::noteMoved, this,
           [this](int track, std::size_t eventIndex, int newKey, std::int32_t newTick) {
             if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
-            std::size_t curIdx = eventIndex;
-            if (curIdx < seq_.tracks[track].events.size() && newKey != seq_.tracks[track].events[curIdx].key) {
+            auto& trk = seq_.tracks[track];
+            if (eventIndex >= trk.events.size()) return;
+
+            if (newKey != trk.events[eventIndex].key) {
               std::vector<akseq::edit::Shift> shifts;
-              (void)akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
-                                                         curIdx, newKey, &shifts);
+              auto rKey = akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
+                                                               eventIndex, newKey, &shifts);
+              if (rKey.ok()) eventIndex = rKey.value.eventIndex;
             }
-            if (curIdx < seq_.tracks[track].events.size() && newTick != seq_.tracks[track].events[curIdx].tick) {
-              auto rMove = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
-                                                      curIdx, newTick);
-              if (rMove.ok()) curIdx = rMove.value.eventIndex;
+
+            if (newTick != trk.events[eventIndex].tick) {
+              trk.events[eventIndex].tick = std::max<std::int32_t>(0, newTick);
+              std::stable_sort(trk.events.begin(), trk.events.end(),
+                               [](const auto& a, const auto& b) { return a.tick < b.tick; });
+              const auto table = akseq::edit::deltaTimeTable();
+              for (std::size_t i = 0; i < trk.events.size(); ++i) {
+                auto& ev = trk.events[i];
+                if (i + 1 < trk.events.size()) {
+                  ev.deltaTime = std::max(0, trk.events[i + 1].tick - ev.tick);
+                }
+                if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0) {
+                  int bestIdx = 0;
+                  int bestErr = 1 << 30;
+                  for (std::size_t d = 0; d < table.size(); ++d) {
+                    int err = std::abs(static_cast<int>(table[d]) - (ev.duration > 0 ? ev.duration : ev.deltaTime));
+                    if (err < bestErr) {
+                      bestErr = err;
+                      bestIdx = static_cast<int>(d);
+                    }
+                  }
+                  const int pitchClass = ev.key % 12;
+                  ev.opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+                }
+              }
             }
-            if (curIdx < seq_.tracks[track].events.size()) {
-              checkSlurTrimmed(track, curIdx, seq_.tracks[track].events[curIdx].duration);
-            }
+
+            checkSlurTrimmed(track, eventIndex, trk.events[eventIndex].duration);
             applyModelChange("Move note");
           });
   connect(roll_, &PianoRollView::noteStartResized, this,
@@ -2242,11 +2252,35 @@ void MainWindow::buildUi() {
             auto& trk = seq_.tracks[track];
             if (eventIndex >= trk.events.size()) return;
 
-            auto rMove = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
-                                                    eventIndex, newStartTick);
-            std::size_t actualIdx = rMove.ok() ? rMove.value.eventIndex : eventIndex;
-            (void)akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), actualIdx, newDuration);
-            checkSlurTrimmed(track, actualIdx, newDuration);
+            trk.events[eventIndex].tick = std::max<std::int32_t>(0, newStartTick);
+            trk.events[eventIndex].duration = std::max(1, newDuration);
+            trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
+
+            std::stable_sort(trk.events.begin(), trk.events.end(),
+                             [](const auto& a, const auto& b) { return a.tick < b.tick; });
+
+            const auto table = akseq::edit::deltaTimeTable();
+            for (std::size_t i = 0; i < trk.events.size(); ++i) {
+              auto& ev = trk.events[i];
+              if (i + 1 < trk.events.size()) {
+                ev.deltaTime = std::max(0, trk.events[i + 1].tick - ev.tick);
+              }
+              if (ev.category == akseq::codec::akao::Category::Note && ev.key >= 0) {
+                int bestIdx = 0;
+                int bestErr = 1 << 30;
+                for (std::size_t d = 0; d < table.size(); ++d) {
+                  int err = std::abs(static_cast<int>(table[d]) - ev.duration);
+                  if (err < bestErr) {
+                    bestErr = err;
+                    bestIdx = static_cast<int>(d);
+                  }
+                }
+                const int pitchClass = ev.key % 12;
+                ev.opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+              }
+            }
+
+            checkSlurTrimmed(track, eventIndex, newDuration);
             applyModelChange("Resize note start");
           });
   connect(roll_, &PianoRollView::noteDuplicateRequested, this,
@@ -2261,10 +2295,13 @@ void MainWindow::buildUi() {
                 (void)akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track), newIdx, newKey, &shifts);
               }
               if (duration > 0 && newIdx < seq_.tracks[track].events.size()) {
-                (void)akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), newIdx, duration);
+                seq_.tracks[track].events[newIdx].duration = duration;
+                seq_.tracks[track].events[newIdx].deltaTime = duration;
               }
               if (newIdx < seq_.tracks[track].events.size() && newTick != seq_.tracks[track].events[newIdx].tick) {
-                (void)akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track), newIdx, newTick);
+                seq_.tracks[track].events[newIdx].tick = std::max<std::int32_t>(0, newTick);
+                std::stable_sort(seq_.tracks[track].events.begin(), seq_.tracks[track].events.end(),
+                                 [](const auto& a, const auto& b) { return a.tick < b.tick; });
               }
               applyModelChange("Duplicate note");
             } else {
@@ -2281,6 +2318,23 @@ void MainWindow::buildUi() {
             auto r = akseq::edit::insertNote(seq_, static_cast<std::size_t>(track),
                                              eventIndex + 1, key, &shifts);
             if (r.ok()) {
+              std::size_t secondNoteIdx = r.value.eventIndex;
+              // Cutting a note: shut off slurring for that one single note, then restore for notes after it
+              akseq::codec::akao::Event offEv;
+              offEv.opcode = 0xCD;
+              offEv.mnemonic = "SlurOff";
+              offEv.category = akseq::codec::akao::Category::Control;
+              offEv.tick = seq_.tracks[track].events[secondNoteIdx].tick;
+              seq_.tracks[track].events.insert(seq_.tracks[track].events.begin() + secondNoteIdx, offEv);
+              ++secondNoteIdx;
+
+              akseq::codec::akao::Event onEv;
+              onEv.opcode = 0xCC;
+              onEv.mnemonic = "SlurOn";
+              onEv.category = akseq::codec::akao::Category::Control;
+              onEv.tick = seq_.tracks[track].events[secondNoteIdx].tick;
+              seq_.tracks[track].events.insert(seq_.tracks[track].events.begin() + secondNoteIdx + 1, onEv);
+
               applyModelChange("Split note");
             } else {
               statusBar()->showMessage(uiText("status.insert.refused", {{"detail", akseq::base::codeName(r.error.code)}}));
@@ -2291,6 +2345,66 @@ void MainWindow::buildUi() {
             selectedEditTrack_ = track;
             selectedEditIndex_ = eventIndex;
             deleteSelectedNote();
+          });
+  connect(roll_, &PianoRollView::noteCreateRequested, this,
+          [this](int track, int key, std::int32_t tick) {
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            auto& trk = seq_.tracks[track];
+
+            akseq::codec::akao::Event ev;
+            ev.category = akseq::codec::akao::Category::Note;
+            ev.tick = std::max<std::int32_t>(0, tick);
+            ev.key = std::clamp(key, 0, 127);
+            const int defaultDur = seq_.ppqn > 0 ? seq_.ppqn : 48;
+            ev.duration = defaultDur;
+            ev.deltaTime = defaultDur;
+            ev.mnemonic = "Note";
+
+            const auto table = akseq::edit::deltaTimeTable();
+            int bestIdx = 0;
+            for (std::size_t d = 0; d < table.size(); ++d) {
+              if (static_cast<int>(table[d]) == defaultDur) { bestIdx = static_cast<int>(d); break; }
+            }
+            const int pitchClass = ev.key % 12;
+            ev.opcode = static_cast<std::uint8_t>(pitchClass * 11 + bestIdx);
+
+            trk.events.push_back(ev);
+            std::stable_sort(trk.events.begin(), trk.events.end(),
+                             [](const auto& a, const auto& b) { return a.tick < b.tick; });
+
+            for (std::size_t i = 0; i < trk.events.size(); ++i) {
+              if (i + 1 < trk.events.size()) {
+                trk.events[i].deltaTime = std::max(0, trk.events[i + 1].tick - trk.events[i].tick);
+              }
+            }
+
+            applyModelChange("Create note");
+          });
+  connect(roll_, &PianoRollView::noteLengthExtendedOverNext, this,
+          [this](int track, std::size_t eventIndex, int newDuration, std::size_t nextEventIndex) {
+            if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+            auto& trk = seq_.tracks[track];
+            if (eventIndex >= trk.events.size()) return;
+
+            trk.events[eventIndex].duration = std::max(1, newDuration);
+            trk.events[eventIndex].deltaTime = trk.events[eventIndex].duration;
+
+            // Turn on slurring before nextEventIndex if not already on
+            bool slurOn = false;
+            for (std::size_t i = 0; i <= nextEventIndex && i < trk.events.size(); ++i) {
+              if (trk.events[i].opcode == 0xCC) slurOn = true;
+              else if (trk.events[i].opcode == 0xCD) slurOn = false;
+            }
+            if (!slurOn && nextEventIndex < trk.events.size()) {
+              akseq::codec::akao::Event onEv;
+              onEv.opcode = 0xCC;
+              onEv.mnemonic = "SlurOn";
+              onEv.category = akseq::codec::akao::Category::Control;
+              onEv.tick = trk.events[nextEventIndex].tick;
+              trk.events.insert(trk.events.begin() + nextEventIndex, onEv);
+            }
+
+            applyModelChange("Extend note (slur)");
           });
   connect(roll_, &PianoRollView::playheadSeeked, this, [this](std::int32_t tick) {
     // The view already applied the snap ladder; the Player just has to follow the ruler.
@@ -5202,6 +5316,10 @@ void MainWindow::transposeSelection(int semitones, bool wholeSong) {
                                                     selectedEditIndex_, targetKey, &shifts);
       if (r.ok()) {
         selectedEditIndex_ = r.value.eventIndex;
+        if (playback_.auditionActive()) {
+          const int program = track < 0 ? 0 : programAtPlayhead(static_cast<std::size_t>(track));
+          playback_.playAudition(program, targetKey);
+        }
         applyModelChange(uiText("undo.label.key", {{"before", std::to_string(keyBefore)},
                                                    {"after", std::to_string(targetKey)},
                                                    {"track", std::to_string(track + 1)},
@@ -5213,6 +5331,11 @@ void MainWindow::transposeSelection(int semitones, bool wholeSong) {
     }
 
     moved = akseq::edit::transposeTrack(seq_, static_cast<std::size_t>(track), semitones);
+    if (playback_.auditionActive()) {
+      const int program = track < 0 ? 0 : programAtPlayhead(static_cast<std::size_t>(track));
+      const int curKey = (roll_ != nullptr && !roll_->soundingKeys().empty()) ? roll_->soundingKeys().front() : 60;
+      playback_.playAudition(program, std::clamp(curKey + semitones, 0, 127));
+    }
     report = akseq::loc::tr("status.transpose.done",
                             {{"count", std::to_string(moved)},
                              {"track", std::to_string(track + 1)},
