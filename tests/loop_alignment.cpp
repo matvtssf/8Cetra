@@ -95,6 +95,11 @@ int main() {
     // The rows that matter, from the library the FF6 bank is built from: name, total, loop start, body. Each
     // is solved and every result is checked against BOTH grid conditions -- which is the property that the old
     // conversion could not satisfy and the reason this work exists.
+    //
+    // `kick` USED TO BE HERE AND IS NOT ANY MORE (2026-10-18). The user reported the kick looping; the
+    // cartridge's END block is 0x05 = END=1 LOOP=0, so it is a ONE-SHOT and the bank no longer solves a loop
+    // for it (`tests/ff6_loops.cpp` pins that). `strings` -- a genuinely looped row, and the largest body in
+    // the library -- takes its place so this stays a sample of the rows the solver is actually asked to solve.
     struct Row {
       const char* name;
       std::size_t total;
@@ -104,7 +109,7 @@ int main() {
     const Row rows[] = {
         {"flute", 1968, 1936, 32.0},   {"trumpet", 1920, 1824, 96.0}, {"oboe", 2704, 2656, 48.0},
         {"cello", 5504, 944, 0.0},     {"organh", 4784, 48, 0.0},     {"celes", 5504, 944, 0.0},
-        {"shaku", 5872, 2032, 0.0},    {"kick", 2192, 2000, 192.0},   {"harp", 1696, 1648, 48.0},
+        {"shaku", 5872, 2032, 0.0},    {"strings", 16736, 1424, 0.0}, {"harp", 1696, 1648, 48.0},
     };
     int solved = 0;
     int sourceRate = 0;

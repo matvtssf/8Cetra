@@ -200,9 +200,9 @@ int main() {
   Check(materialOkRows == rowsSeen,
         "every row covers its source and keeps its loop start on a whole-copy boundary (" +
             std::to_string(materialOkRows) + " of " + std::to_string(rowsSeen) + ")");
-  Check(loopedRows == 44, "the library's 44 looped rows are looped here (" + std::to_string(loopedRows) +
-                              ")");
-  Check(oneShotRows == 27, "and its 27 one-shots are one-shots (" + std::to_string(oneShotRows) + ")");
+  Check(loopedRows == 43, "the library's 43 looped rows are looped here (" + std::to_string(loopedRows) +
+                              "); the figure was 44 while the kick was mistakenly looped");
+  Check(oneShotRows == 28, "and its 28 one-shots are one-shots (" + std::to_string(oneShotRows) + ")");
   Check(wiringOkRows == loopedRows,
         "every looped row's stored rate, loop offset and length match the solve (" +
             std::to_string(wiringOkRows) + " of " + std::to_string(loopedRows) + ")");
@@ -255,6 +255,87 @@ int main() {
     Check(std::fabs(haveLoopOutput - wantLoopOutput) < 0.5,
           "at the cartridge's own loop start (" + std::to_string(haveLoopOutput) + " output samples vs " +
               std::to_string(wantLoopOutput) + " from source sample " + std::to_string(sourceLoop) + ")");
+  }
+  // ---- [4c] THE KICK, the row the user reported looping when it is a one-shot ------------------------
+  //
+  // THE USER'S REPORT (2026-10-18): "a percussive drum sample imported from FF6 looping (the kick) when
+  // it's not supposed to". The cartridge answers it directly: the row's END-flagged BRR block is `0x05`
+  // (END=1, LOOP=0), so the S-DSP plays it ONCE -- the runtime directory's interior loop field is not
+  // what makes a voice repeat. MEASURED before the fix, the bank followed the directory and looped the
+  // last 192 source samples (6 ms) for ever. This pins the one-shot three ways: the source bytes, the
+  // encoded bank row, and the real voice.
+  {
+    const std::size_t art = 41;
+    const AkaoArticulation& a = bank->articulations[art];
+    const snes::Ff6LibrarySample& s = snes::kFf6LibrarySamples[art];
+    const BrrStream brr =
+        decodeBrr(std::span<const std::uint8_t>(rom.data() + s.romAddress, s.lengthBytes));
+    const std::uint8_t endHeader = rom[s.romAddress + s.lengthBytes - 9u];
+    const auto hex2 = [](unsigned value) {
+      char text[8];
+      std::snprintf(text, sizeof text, "%02X", value & 0xFFu);
+      return std::string(text);
+    };
+    std::printf("-- kick (art %zu): END header 0x%s, %zu source samples, stored %u Hz, loop offset %u\n",
+                art, hex2(endHeader).c_str(), brr.pcm.size(), a.storedRateHz, a.spuLoop - a.spuStart);
+    Check((endHeader & 0x01u) != 0u, "the kick's last BRR block is END-flagged");
+    Check((endHeader & 0x02u) == 0u,
+          "and carries NO loop bit (END=1, LOOP=0), so the cartridge plays the kick once");
+    Check(a.spuLoop == a.spuStart, "the kick articulation is a one-shot (spuLoop == spuStart)");
+    Check(a.storedRateHz == 32000u, "the kick is stored at the cartridge's own rate, not resampled");
+
+    // THE ENCODED ROW ENDS WITH END+MUTE, which is what stops a keyed voice for good -- the PS1
+    // equivalent of the S-DSP's END-without-REPEAT, whose semantic tests/spu_loop_flags.cpp pins.
+    const std::size_t startBlock = (a.spuStart - bank->spuDest) / 16u;
+    std::uint8_t lastFlag = 0;
+    std::size_t blocks = 0;
+    for (std::size_t b = startBlock; b < bank->samples.size() / 16u; ++b) {
+      lastFlag = bank->samples[b * 16u + 1u];
+      ++blocks;
+      if ((lastFlag & 0x01u) != 0u) break;
+    }
+    const std::size_t expectedSamples =
+        ((brr.pcm.size() + kPsxSamplesPerBlock - 1) / kPsxSamplesPerBlock) * kPsxSamplesPerBlock;
+    Check(blocks * kPsxSamplesPerBlock == expectedSamples,
+          "the encoded kick is its one-shot length (" +
+              std::to_string(blocks * kPsxSamplesPerBlock) + " stored samples vs " +
+              std::to_string(expectedSamples) + ")");
+    Check(lastFlag == 0x01u,
+          "the encoded kick ends with End+Mute (0x01, got 0x" + hex2(lastFlag) +
+              "), so the PS1 voice stops there");
+
+    // THE REAL VOICE. At the natural rate the row is 2192 source samples = 68 ms; render half a second
+    // and require the voice OFF and the output EXACTLY silent after the END -- which is what
+    // "one-shot" means to the listener.
+    chip::spu::ChipState state;
+    state.setMainVolume(0x3FFF, 0x3FFF);
+    state.ram.writeBlock(bank->spuDest / 16u, bank->samples.data(), bank->samples.size());
+    chip::spu::Voice& voice = state.voices[0];
+    // ABSOLUTE BLOCK ADDRESSES. `AkaoArticulation::spuStart`/`spuLoop` are absolute SPU byte addresses and
+    // `Voice::startBlock`/`repeatAddress` are absolute 16-byte block indices into the same RAM the write
+    // above landed at `spuDest`. (An earlier version of the flute check below subtracted `spuDest` here,
+    // which pointed the voice 0x200 blocks -- one section -- before the row and rendered a DIFFERENT
+    // sample while its statistics still passed; see the fix note there.)
+    voice.startBlock = static_cast<std::uint16_t>(a.spuStart / 16u);
+    voice.loop.repeatAddress = static_cast<std::uint16_t>(a.spuLoop / 16u);
+    voice.pitch = static_cast<std::uint16_t>(chip::spu::kPitchUnity);
+    voice.configure(a.adsr);
+    voice.setVolume(0x3FFF, 0x3FFF);
+    voice.keyOn(state.ram);
+    const std::uint32_t frames = 22050;  // 0.5 s at 44.1 kHz: more than seven times the kick's length
+    std::vector<std::int16_t> kickOut(static_cast<std::size_t>(frames) * 2, 0);
+    chip::spu::render(state, kickOut.data(), frames);
+    long double lateEnergy = 0.0;
+    for (std::uint32_t f = frames / 2; f < frames; ++f) {
+      const long double left = kickOut[static_cast<std::size_t>(f) * 2];
+      const long double right = kickOut[static_cast<std::size_t>(f) * 2 + 1];
+      lateEnergy += left * left + right * right;
+    }
+    std::printf("-- kick through the voice: on=%d endx=%d, late energy %.0Lf\n", voice.on ? 1 : 0,
+                voice.loop.endx ? 1 : 0, lateEnergy);
+    Check(voice.loop.endx, "the kick crossed its END block in the render");
+    Check(!voice.on, "the kick's END+Mute switched the voice OFF (the one-shot case)");
+    Check(lateEnergy == 0.0, "and the output is EXACTLY silent after it, so the kick cannot sustain");
   }
   Check(bank->sampleSize < 409152u,
         "the bank is smaller than the searching conversion's 409152 bytes (" +
@@ -328,8 +409,15 @@ int main() {
     state.setMainVolume(0x3FFF, 0x3FFF);
     state.ram.writeBlock(bank->spuDest / 16u, bank->samples.data(), bank->samples.size());
     chip::spu::Voice voice;
-    voice.startBlock = static_cast<std::uint16_t>(startBlock);
-    voice.loop.repeatAddress = static_cast<std::uint16_t>(loopSample / kPsxSamplesPerBlock);
+    // ABSOLUTE, AND THIS WAS A LATENT TEST DEFECT FOUND WHILE FIXING THE KICK (2026-10-18). This used
+    // `(a.spuStart - bank->spuDest) / 16`, but the upload above lands the section AT `spuDest` and
+    // `Voice::startBlock` is an absolute block index -- so the voice was pointed one section (0x200
+    // blocks) BEFORE the flute and rendered a different sample. The checks below still passed on a
+    // wrap-step ratio that landed near the flute's by luck, which is exactly the "green light wired to
+    // the wrong bytes" shape to avoid. Absolute addresses make the voice render the row the assertions
+    // are about.
+    voice.startBlock = static_cast<std::uint16_t>(a.spuStart / 16u);
+    voice.loop.repeatAddress = static_cast<std::uint16_t>(a.spuLoop / 16u);
     voice.pitch = static_cast<std::uint16_t>(chip::spu::kPitchUnity);
     voice.configure(chip::spu::EnvelopeRegister::fromRegister(0x00000F3Fu));
     voice.setVolume(0x3FFF, 0x3FFF);

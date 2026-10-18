@@ -864,8 +864,10 @@ constexpr std::size_t kFf4MaxLoopBlocks = 512;  // 162 ms of loop: the grid floo
 // step**, against **3 of 43** for the CARTRIDGE's own BRR measured the same way -- so the transcode was
 // manufacturing about seven times as many clicking loops as the source material contains. The start search
 // takes that to **2 of 44 on the Lead's probe**, and both survivors are rows the CARTRIDGE itself has a seam
-// on (row 7 is a source CLICK, row 41 is the row whose `hasLoop` disagrees with the BRR flag -- see the
+// on (row 7 is a source CLICK, row 41 is the row whose `hasLoop` disagreed with the BRR flag -- see the
 // loop-flag note in the FF6 section). The mean ratio over the 44 falls from 6.5 to 0.7 on `seam_probe`.
+// (Those are the pre-2026-10-18 figures, when the kick was still looped; the bank now loops 43 rows and
+// row 41 is a one-shot, so its survivor is gone.)
 //
 // WHY A SEARCH AND NOT AN EXACT RULE. The ideal start is not block-aligned, so the choice is between
 // candidate blocks; which one lines the two ends up depends on the waveform's own period, and for a
@@ -2848,7 +2850,10 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   std::size_t looped = 0;
   std::size_t encodedCount = 0;
   // HOW OFTEN THE LIBRARY'S hasLoop AND THE HARDWARE'S BRR END|LOOP FLAG DISAGREE. Counted because the
-  // BRR bit is what makes a voice repeat, so every disagreement is a row whose loop state we changed.
+  // library DECIDES and the flag VETOES, so every disagreement is either a deliberate library exception
+  // (the five resident SFX: the flag loops, the library plays once) or a data error the veto caught (the
+  // library says loop, the flag does not). After the 2026-10-18 fix the count is exactly 5, all of the
+  // first kind; it used to be 6, with the kick of the second.
   std::size_t loopFlagDisagreements = 0;
   // HOW THE LOOPED ROWS WERE ALIGNED, in the bank's own summary rather than only in a doc. The old method
   // searched and could not say whether it had succeeded; these two counts do: `sourceRate` rows kept 32000
@@ -2916,54 +2921,34 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     if (brr.pcm.size() < 32u) continue;
 
     const std::span<const std::int16_t> source(brr.pcm);
-    // WHETHER IT LOOPS IS THE LIBRARY'S ANSWER, on the same grounds FF5's builder records: the extraction
-    // established it from the real snapshots, where the driver's own `loop == start` and parked-at-end
-    // conventions are visible, and it is a property of the SAMPLE rather than of one song's use of it.
-    // WHETHER A SAMPLE LOOPS IS THE BRR END BLOCK'S LOOP BIT, NOT THE DIRECTORY'S CONVENTION -- AND THE
-    // TWO DISAGREE ON 6 OF THE 71 ROWS.
+    // WHETHER IT LOOPS NEEDS TWO FACTS, AND THE HARDWARE'S IS A VETO.
     //
-    // `s.hasLoop` is the extraction's reading of the RUNTIME DSP directory's `loop == start` convention
-    // (tools/make_ff6_sample_library.py: `loop > start and loop < end` -> a loop, `loop == start` -> none,
-    // `loop >= end` -> parked). That convention is right about WHERE a loop starts when there is one, but
-    // it is not what makes the hardware loop: the S-DSP repeats a voice when the END-flagged BRR block
-    // ALSO carries the LOOP bit, and plays through to silence when it does not. `decodeBrr` latches that
-    // bit from the END block alone (`out.looped = loopFlag`), so it IS the hardware's answer.
+    // §14.4 made the BRR END block's LOOP bit the authority. §14.5aj reversed that to the library's
+    // `hasLoop`, because the two disagreed on 6 of the 71 rows and the library is the explicit per-row file.
+    // THE USER'S REPORT (2026-10-18) is why the reversal was wrong for the most audible of those rows:
+    // "a percussive drum sample imported from FF6 looping (the kick) when it's not supposed to". The kick
+    // (library row 42) has an interior directory loop point at byte 1125, so the library said `hasLoop` --
+    // but its END-flagged BRR block is `0x05` = END=1 **LOOP=0**. The S-DSP repeats a voice ONLY when the
+    // END block carries the LOOP bit, so the cartridge plays the kick ONCE; the reversal looped the last
+    // 192 source samples (6 ms) for ever -- the "note that never stops" shape §14.4 had removed once.
     //
-    // THE SIX DISAGREEMENTS, MEASURED (`scratch/lead/lead_census.exe loopflags ff6`):
-    //   * rows 0, 1, 2, 5, 6 -- library says one-shot, the END block header is `0x8B`/`0x97`, END=1 LOOP=1
-    //     on EVERY block. The hardware loops them back to the loop address, which the directory sets EQUAL
-    //     TO THE START, so it repeats the whole 36/18-byte stream. We played them once.
-    //   * row 41 (the `kick`, 1233 bytes, 137 blocks) -- library says loop at offset 1125, the END block
-    //     header is `0x05`, END=1 **LOOP=0**. The hardware plays it ONCE. We sustained it forever, which is
-    //     the "note that never stops" shape of defect.
+    // THE RULE, FINAL: a row may be looped only when BOTH the library says so (which also supplies WHERE
+    // the loop starts) AND the BRR END block carries the LOOP bit (which is what makes the hardware repeat
+    // at all). The library is regenerated with that same rule, so data and builder now agree on every row:
+    // 43 looped / 28 one-shot, where the hardware flag alone would flag 48.
     //
-    // SO THE BRR BIT DECIDES WHETHER, AND THE LIBRARY DECIDES WHERE. When the bit is set and the directory
-    // found no interior loop point, the loop begins at the stream start -- that is what a directory whose
-    // `loop` equals its `start` means, and it is the only loop address the driver ever loaded for those
-    // rows. Every disagreement is COUNTED so it stays visible.
+    // THE FIVE TINY RESIDENT SFX ARE THE ONE DELIBERATE EXCEPTION IN THE OTHER DIRECTION, and they are why
+    // the library still decides the rows where it says one-shot: rows 0,1,2,5,6 are END=1 LOOP=1 with
+    // `loop == start`, so the hardware repeats a 64/32-sample stream whose body is a pulse train --
+    // wrapping it is a ~670 Hz buzz, the user's "click click click". The user's own
+    // FF5SNES/instruments.json marks the byte-identical content one-shot, and
+    // ff5_sample_library_generated.h records the same correction for FF5. They stay one-shots.
+    //
+    // Every disagreement is still COUNTED and named in the bank summary, so the exception stays visible
+    // instead of being remembered as an absence of disagreements.
     const bool brrLoops = brr.looped;
-    // ================================================================================================
-    // THE LIBRARY'S OWN PER-ROW LOOP FLAG DECIDES, NOT THE BRR BIT — A REVERSAL, WITH THE NUMBERS
-    // ================================================================================================
-    //
-    // §14.5 made the BRR END|LOOP bit the authority ("the hardware's"). MEASURED, that choice disagrees with
-    // the cartridge's own directory on **6 of the 71 rows**, and the disagreement is not harmless:
-    //
-    //     sfx1, sfx2, sfx3, sfx6, sfx7 : we LOOPED them; the library says they play ONCE
-    //                                    (their length came out 41x-61x their row's resampled size, because
-    //                                     the loop-extension repeated a one-shot)
-    //     kick                         : we played it ONCE; the library says it LOOPS
-    //
-    // A one-shot that we loop repeats a non-looping waveform, which CLICKS on every wrap — the user's
-    // standing "sample looping clicking" report — and the 41-61x inflation is the same wrong flag showing up
-    // in the length table rather than a second defect. The five rows are resident samples whose directory
-    // entry has `loop == start`: the library's documented convention is **`loop == start` means NO LOOP**
-    // (`loopConvention` in `FF6SNES/sample_library.json`), which our derived `spuLoop > spuStart` test cannot
-    // see because the loop-extension hands them a non-zero offset.
-    //
-    // SO THE LIBRARY FLAG WINS: it is the explicit per-row fact, and the BRR bit was a derived guess at it.
-    // Every disagreement is still COUNTED and named, so the reversal stays visible.
-    bool isLooped = (s.hasLoop != 0);
+    const bool libraryLoops = (s.hasLoop != 0);
+    const bool isLooped = libraryLoops && brrLoops;
     std::size_t sourceLoop = source.size();
     if (isLooped) {
       std::size_t loopBlock = s.loopOffset / 9u;
@@ -2976,9 +2961,12 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
       if (detail != nullptr && loopFlagDisagreements == 1) {
         *detail += std::string(detail->empty() ? "" : "; ") +
                    "FF6 bank: the library's hasLoop and the BRR END|LOOP flag DISAGREE on this row (" +
-                   (brrLoops ? "the BRR loops" : "the BRR does not loop") +
-                   ", the library says the opposite); the LIBRARY's own per-row flag is used, because a "
-                   "one-shot looped by mistake clicks on every wrap";
+                   (brrLoops ? "the BRR loops, the library says one-shot; the library wins, because these "
+                               "are the 1-2 ms resident pulse-train SFX and the user's FF5 file marks the "
+                               "byte-identical content one-shot"
+                             : "the library says looped but the BRR does not loop; the hardware plays it "
+                               "once, so it is a one-shot") +
+                   ")";
       }
     }
 
@@ -3323,8 +3311,10 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
       (loopFlagDisagreements > 0
            ? "; " + std::to_string(loopFlagDisagreements) +
                  " row(s) where the library's hasLoop and the BRR END|LOOP flag disagreed, settled by the "
-                 "BRR bit (the hardware's)"
-           : std::string()) +
+                 "LIBRARY's per-row flag (the resident 1-2 ms SFX: the hardware would repeat a pulse train, "
+                 "which is the clicking buzz, and the user's FF5 file marks the identical content one-shot); "
+                 "the hardware bit still vetoes -- NO row is looped whose END block has LOOP=0"
+           : "; no row disagrees with the hardware's END|LOOP flag") +
       // HOW THE LOOPS WERE ALIGNED, in the artefact rather than only in a doc. Every looped row is exact by
       // construction, so the two counts below are the whole story: the rows that kept the source rate (no
       // resampling, no pitch offset) and the rows whose rate the solve had to move to reach the grid.

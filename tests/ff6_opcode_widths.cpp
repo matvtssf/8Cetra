@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -794,50 +795,164 @@ int main() {
               " target unit(s) of spread across an octave), so this is a bounded loss, not no loss");
   }
 
-  // ---- 14. EVERY ROW'S LOOP DECISION MUST MATCH THE LIBRARY'S OWN FLAG -----------------------------
+  // ---- 14. THE BANK'S LOOP DECISION: HARDWARE FOR "WHETHER", AND EVERY DRUM ROW CHECKED ------------
   //
-  // THE DEFECT THIS PINS. §14.5 made the BRR END|LOOP bit the authority for WHETHER a row loops. MEASURED,
-  // that disagreed with the cartridge's own directory on **6 of the 71 rows**:
+  // THE USER'S REPORT (2026-10-18), and the regression it exposed: "a percussive drum sample imported
+  // from FF6 looping (the kick) when it's not supposed to". The bank used to take WHETHER a row loops
+  // from the library's `hasLoop` alone. The library's kick row says `hasLoop: true` because the runtime
+  // directory names an interior loop at byte 1125 -- but that row's own END-flagged BRR block is `0x05`
+  // = END=1 **LOOP=0**, and the S-DSP repeats a voice ONLY when the END block carries the LOOP bit. The
+  // hardware plays the kick ONCE. The bank followed the directory and sustained a 6 ms tail for ever --
+  // the "note that never stops" shape §14.4 had already removed, re-created by the §14.5 reversal.
   //
-  //     sfx1 sfx2 sfx3 sfx6 sfx7 : we LOOPED them, the library says they play ONCE
-  //                                (their length came out 41x-61x their row's resampled size, because the
-  //                                 loop-extension repeated a one-shot)
-  //     kick                     : we played it ONCE, the library says it LOOPS
+  // THE RULE, and it is a hardware rule rather than a convention: a row may be looped only when its BRR
+  // END block carries the LOOP bit. The library still supplies WHERE the loop starts, and it also
+  // decides the ONE class the hardware alone cannot settle -- the five 1-2 ms resident SFX whose
+  // `loop == start`: wrapping their pulse-train bodies is a ~670 Hz buzz and the user's own
+  // `FF5SNES/instruments.json` marks the byte-identical content one-shot (the same argument
+  // `ff5_sample_library_generated.h` records for FF5). So the decision is `library.hasLoop &&
+  // brr.looped`, and the checks below test each half separately.
   //
-  // A one-shot we loop repeats a non-looping waveform and CLICKS on every wrap -- the user's standing
-  // "sample looping clicking" report. The library's flag is the explicit per-row fact; the derived
-  // `spuLoop > spuStart` test cannot see it, and neither could the BRR bit.
-  //
-  // THE ANCHOR IS ZERO DISAGREEMENTS, and it was SIX before the fix. The articulation order IS the library
-  // order (names are pushed in the same branch as the articulations), so row `a` is articulation `a`.
+  // NON-VACUOUS BY CONSTRUCTION: on the pre-fix tree "the library says loop while the END block says
+  // one-shot" is ONE row (the kick) and "the bank loops without the END-block bit" is ONE row, so both
+  // anchors fail on the old code; restoring either the old data or the old builder fails here.
   {
+    struct DrumRow {
+      std::size_t index;          // 0-based library row, == articulation index
+      std::uint32_t contentHash;  // pins the row rather than its position
+      const char* name;
+    };
+    // THE 18 ROWS FF6SNES/sample_library.json CLASSIFIES `is_drum` (commit 1f3e7e5). The content hash is
+    // the guard: if the library reorders, this list fails loudly instead of checking a neighbour.
+    const DrumRow kDrums[] = {
+        {22, 0xd1c4c7ceu, "chh"},    {24, 0x831784ceu, "ohh"},        {25, 0x3bfa4539u, "crash"},
+        {27, 0x1279e119u, "rsnare"}, {30, 0xeb20f897u, "toms"},       {40, 0x4e348a09u, "hsnare"},
+        {41, 0xbfe716b9u, "kick"},   {42, 0x3337282du, "agogo"},      {45, 0xb0cd9dacu, "guica"},
+        {49, 0x4135fb64u, "snap"},   {50, 0xb868a300u, "rim"},        {52, 0xc2e42c18u, "guiro"},
+        {53, 0x2af33687u, "conga"},  {54, 0x22d0197eu, "maracas"},    {55, 0xf1efe9a3u, "clave"},
+        {62, 0x364341b2u, "jingles"}, {67, 0x1a487d67u, "metalhit10"}, {68, 0xad51d269u, "metalhitlow"},
+    };
+
     const auto bank = akseq::play::akaoSnesBankForImport(
         "ff6", rom, {}, akseq::codec::snes::kFf6RomSongs[0].title, nullptr);
-    Check(bank != nullptr, "the FF6 bank still builds, so the loop-flag check is not vacuous");
+    Check(bank != nullptr, "the FF6 bank still builds, so the loop-flag checks are not vacuous");
     if (bank) {
-      std::size_t compared = 0;
-      std::size_t disagreements = 0;
-      std::string firstFew;
-      const std::size_t rows = std::min(bank->articulations.size(),
-                                        akseq::codec::snes::kFf6LibrarySampleCount);
+      const std::size_t rows =
+          std::min(bank->articulations.size(), akseq::codec::snes::kFf6LibrarySampleCount);
+      const auto brrForRow = [&](std::size_t row) {
+        const akseq::codec::snes::Ff6LibrarySample& s =
+            akseq::codec::snes::kFf6LibrarySamples[row];
+        if (s.romAddress == 0 || s.lengthBytes == 0 || s.romAddress + s.lengthBytes > rom.size() ||
+            s.lengthBytes % 9 != 0) {
+          return akseq::play::BrrStream{};
+        }
+        return akseq::play::decodeBrr(
+            std::span<const std::uint8_t>(rom.data() + s.romAddress, s.lengthBytes));
+      };
+      const auto bankLoops = [&](std::size_t row) {
+        return bank->articulations[row].spuLoop > bank->articulations[row].spuStart;
+      };
+      const auto rowLabel = [&](std::size_t row) {
+        return bank->articulationNames[row].empty() ? "row " + std::to_string(row + 1)
+                                                    : bank->articulationNames[row];
+      };
+
+      // 14a. THE HARDWARE VETO, OVER ALL 71 ROWS. This is the kick's defect as an invariant: no
+      // articulation may loop when the cartridge's END block does not carry the LOOP bit.
+      std::size_t rowsCompared = 0;
+      std::size_t loopsWithoutEndBit = 0;
+      std::size_t libraryLoopsHardwarePlaysOnce = 0;
+      std::size_t hardwareLoopsLibraryPlaysOnce = 0;
+      std::string firstLoopWithoutBit;
+      std::string firstHardwareOnly;
       for (std::size_t a = 0; a < rows; ++a) {
-        const bool oursLoops = bank->articulations[a].spuLoop > bank->articulations[a].spuStart;
+        const akseq::play::BrrStream brr = brrForRow(a);
+        if (brr.pcm.size() < 32) continue;
+        ++rowsCompared;
         const bool libraryLoops = akseq::codec::snes::kFf6LibrarySamples[a].hasLoop != 0;
-        ++compared;
-        if (oursLoops == libraryLoops) continue;
-        ++disagreements;
-        if (disagreements <= 6) {
-          if (!firstFew.empty()) firstFew += ", ";
-          firstFew += bank->articulationNames[a] + (oursLoops ? "(we loop)" : "(we play once)");
+        if (libraryLoops && !brr.looped) ++libraryLoopsHardwarePlaysOnce;
+        if (!libraryLoops && brr.looped) {
+          ++hardwareLoopsLibraryPlaysOnce;
+          if (firstHardwareOnly.size() < 200) {
+            firstHardwareOnly += (firstHardwareOnly.empty() ? "" : ", ") + rowLabel(a);
+          }
+        }
+        if (bankLoops(a) && !brr.looped) {
+          ++loopsWithoutEndBit;
+          if (firstLoopWithoutBit.empty()) firstLoopWithoutBit = rowLabel(a);
         }
       }
-      Check(compared >= 71,
-            "all 71 library rows were compared (" + std::to_string(compared) + " compared)");
-      Check(disagreements == 0,
-            "our loop decision matches the library's own per-row flag on every row (" +
-                std::to_string(disagreements) + " disagreement(s)" +
-                (firstFew.empty() ? "" : ": " + firstFew) +
-                "); the pre-fix figure was SIX, so a return to the BRR bit fails here");
+      Check(rowsCompared == akseq::codec::snes::kFf6LibrarySampleCount,
+            "every library row's BRR was decoded for the hardware check (" +
+                std::to_string(rowsCompared) + " of " +
+                std::to_string(akseq::codec::snes::kFf6LibrarySampleCount) + ")");
+      Check(libraryLoopsHardwarePlaysOnce == 0,
+            "no row the library calls looped has an END block without the LOOP bit (" +
+                std::to_string(libraryLoopsHardwarePlaysOnce) +
+                " row(s); the kick was the ONE that made this fail before the fix)");
+      Check(loopsWithoutEndBit == 0,
+            "the bank loops NO row whose BRR END block has LOOP=0 (" +
+                std::to_string(loopsWithoutEndBit) + " row(s)" +
+                (firstLoopWithoutBit.empty() ? std::string() : ", first: " + firstLoopWithoutBit) +
+                "); a voice physically cannot repeat such a sample");
+      // THE OTHER DIRECTION IS DELIBERATE AND COUNTED, not silently ignored: the five tiny resident
+      // SFX loop on the hardware and are played once by choice (pulse-train bodies, and the user's own
+      // FF5 file marks the identical content one-shot). If that choice is ever revisited, this number
+      // changes and the comment above has to change with it.
+      Check(hardwareLoopsLibraryPlaysOnce == 5,
+            "the five resident 1-2 ms SFX are the ONLY rows the library plays once despite a LOOP=1 "
+            "END block (" + std::to_string(hardwareLoopsLibraryPlaysOnce) + " row(s): " +
+                (firstHardwareOnly.empty() ? "none" : firstHardwareOnly) + ")");
+
+      // 14b. EVERY DRUM ROW, row by row. The user asked for all FF6 drums that are supposed to be
+      // one-shot, so the check is per row rather than an aggregate: a drum loops exactly when its
+      // cartridge END block does (16 one-shots, plus crash and conga, which the hardware loops).
+      std::size_t drumsChecked = 0;
+      std::size_t drumsMismatched = 0;
+      std::string firstDrumMismatch;
+      for (const DrumRow& drum : kDrums) {
+        if (drum.index >= akseq::codec::snes::kFf6LibrarySampleCount) continue;
+        const akseq::codec::snes::Ff6LibrarySample& s =
+            akseq::codec::snes::kFf6LibrarySamples[drum.index];
+        Check(s.contentHash == drum.contentHash,
+              std::string("drum row ") + drum.name + " is library row " +
+                  std::to_string(drum.index + 1) + " (content hash pins it)");
+        if (drum.index >= rows) continue;
+        const akseq::play::BrrStream brr = brrForRow(drum.index);
+        if (brr.pcm.size() < 32) continue;
+        ++drumsChecked;
+        const bool want = brr.looped;
+        const bool got = bankLoops(drum.index);
+        if (want != got) {
+          ++drumsMismatched;
+          if (firstDrumMismatch.empty()) {
+            firstDrumMismatch = std::string(drum.name) + (got ? " loops" : " plays once");
+          }
+        }
+        Check(want == got, std::string("drum ") + drum.name + " " + (got ? "loops" : "is a one-shot") +
+                               ", the cartridge's END block " + (want ? "loops" : "plays it once"));
+      }
+      Check(drumsChecked == sizeof(kDrums) / sizeof(kDrums[0]),
+            "all 18 FF6 drum rows were checked against the cartridge (" +
+                std::to_string(drumsChecked) + ")");
+      Check(drumsMismatched == 0,
+            "every FF6 drum's bank loop state equals the cartridge's END|LOOP flag (" +
+                std::to_string(drumsMismatched) + " mismatch(es)" +
+                (firstDrumMismatch.empty() ? std::string() : ", first: " + firstDrumMismatch) + ")");
+
+      // 14c. THE KICK ITSELF, the row the user reported, pinned by content hash rather than position.
+      {
+        const std::size_t kick = 41;
+        Check(akseq::codec::snes::kFf6LibrarySamples[kick].contentHash == 0xbfe716b9u,
+              "library row 42 is the kick (content hash 0xbfe716b9)");
+        const akseq::play::BrrStream brr = brrForRow(kick);
+        Check(brr.pcm.size() >= 32 && brr.ended && !brr.looped,
+              "the cartridge's kick END block is END=1, LOOP=0, so the hardware plays it once");
+        Check(kick < rows && !bankLoops(kick),
+              "THE KICK IS A ONE-SHOT IN THE BUILT BANK (it was looped in the reported build)");
+        Check(akseq::codec::snes::kFf6LibrarySamples[kick].hasLoop == 0,
+              "the library's kick row says one-shot, so the data and the builder agree");
+      }
     }
   }
 

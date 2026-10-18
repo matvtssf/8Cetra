@@ -122,6 +122,15 @@ depending on which side the DSP's repeat-address register follows), and row 41 *
 stops on the cartridge** — the "note that never ends" shape. FF5's zero is the comparison that says this is
 not an inherent limit of the method.
 
+**UPDATE 2026-10-18 — the six are settled per row, not per side.** The user reported the kick looping
+("a percussive drum sample imported from FF6 looping (the kick) when it's not supposed to"), which was this
+table's row 41 defect shipping. The final rule is `hasLoop = an interior directory loop point AND the
+END-block LOOP bit`: the library is regenerated with it (**43 looped / 28 one-shot**; the hardware flag alone
+would loop 48), the builder enforces the hardware bit as a veto, and the five resident SFX stay one-shot
+deliberately (`FF5SNES/instruments.json` marks the byte-identical content one-shot, and wrapping their
+pulse-train bodies is the ~670 Hz click the user reported). Row 41 is now a one-shot. The all-drums audit and
+the two gates are in `docs/49` §**14.5aj-CORRECTION**.
+
 ---
 
 ## 4. The opcode census: what the corpus carries and what we emit

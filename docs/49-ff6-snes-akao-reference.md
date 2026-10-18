@@ -2253,6 +2253,89 @@ decision must equal `kFf6LibrarySamples[a].hasLoop`. VERIFIED NON-VACUOUS by res
 `FAIL our loop decision matches the library's own per-row flag on every row (6 disagreement(s): sfx1(we loop),
 sfx2(we loop), sfx3(we loop), sfx6(we loop), sfx7(we loop), kick(we play once))`.
 
+### 14.5aj-CORRECTION (2026-10-18) THE KICK IS A ONE-SHOT — THE LIBRARY FLAG NEEDS THE HARDWARE BIT AS A VETO
+
+**THE USER'S REPORT, verbatim:** *"I'm noticing a percussive drum sample imported from FF6 looping (the kick)
+when it's not supposed to. Can you check all other FF6 drums that are supposed to be one shot and prevent them
+from looping please?"*
+
+**THE REGRESSION.** §14.5aj's `isLooped = (s.hasLoop != 0)` looped the kick (library row 42): the runtime
+directory names an interior loop at byte 1125, so the extraction recorded `hasLoop: true`. But the row's own
+END-flagged BRR block is **`0x05` = END=1 LOOP=0**, and the S-DSP repeats a voice only when that block carries
+the LOOP bit — so the cartridge plays the kick ONCE. This is exactly the row §14.4 had already measured as the
+"sustained it forever" defect, re-created by the same-day reversal. MEASURED on the pre-fix tree
+(`dist\8Cetra\8Cetra.exe --rom FF6SNES\... --snes-song 0 --replace-bank --report`):
+
+```
+snes-bank: FF6 bank: 71 articulation(s) (44 looped, 27 one-shot), 371920 bytes ...
+kick articulation: stored 56000 Hz, loop offset 2000 source samples (3836 stored samples), END+REPEAT (0x03)
+through the real SPU voice: on=1 endx=1 after 0.5 s, late energy 2176506962606  <- the sustained 6 ms tail
+```
+
+**THE RULE, FINAL, and it is a hardware rule rather than a convention:** a row may loop only when **both** the
+library says so (which also supplies WHERE) **and** the BRR END block carries the LOOP bit. The hardware bit is
+a veto, not a preference. The library is now generated with the same rule
+(`tools/make_ff6_sample_library.py`), so data and builder agree on every row:
+
+```
+                        pre-fix   post-fix   hardware flag alone   directory alone
+rows looped               44         43             48                  44
+rows one-shot             27         28             23                  27
+bank bytes             371920     370992              -                   -
+```
+
+**THE FIVE RESIDENT SFX STAY ONE-SHOTS, and they are the reason the library, not the bit, still decides the
+one-shot direction.** Rows 0,1,2,5,6 are END=1 LOOP=1 with `loop == start`: the hardware would repeat a
+64/32-sample stream whose body is a pulse train — a ~670 Hz buzz, the user's standing "click click click".
+`FF5SNES/instruments.json` (the user's own file) marks the byte-identical content one-shot, and
+`ff5_sample_library_generated.h` records the same correction for FF5. The generator now records both
+observations per row in `FF6SNES/sample_library.json`: `endBlockHeader` (`0x8B`/`0x97` for those rows,
+`0x05` for the kick), `brrEndLoop` (the hardware fact) and `directoryLoopOffsets` (the directory observation),
+with `hasLoop` the decision. The builder counts every library-vs-hardware disagreement into the bank summary,
+so the five deliberate exceptions stay visible (the count is 5, was 6).
+
+**THE FULL DRUM AUDIT the user asked for — all 18 rows `is_drum` in the library, against the cartridge:**
+
+| row | name | END block | hardware | bank pre-fix | bank after |
+|---|---|---|---|---|---|
+| 23 | chh | no loop bit | one-shot | one-shot | one-shot |
+| 25 | ohh | no loop bit | one-shot | one-shot | one-shot |
+| 26 | crash | END+LOOP (`0xC3`) | **loops** | loops | loops |
+| 28 | rsnare | no loop bit | one-shot | one-shot | one-shot |
+| 31 | toms | no loop bit | one-shot | one-shot | one-shot |
+| 41 | hsnare | no loop bit | one-shot | one-shot | one-shot |
+| **42** | **kick** | **`0x05` END=1 LOOP=0** | **one-shot** | **LOOPS** | **one-shot** |
+| 43 | agogo | no loop bit | one-shot | one-shot | one-shot |
+| 46 | guica | no loop bit | one-shot | one-shot | one-shot |
+| 50 | snap | no loop bit | one-shot | one-shot | one-shot |
+| 51 | rim | no loop bit | one-shot | one-shot | one-shot |
+| 53 | guiro | no loop bit | one-shot | one-shot | one-shot |
+| 54 | conga | END+LOOP (`0x3B`) | **loops** | loops | loops |
+| 55 | maracas | no loop bit | one-shot | one-shot | one-shot |
+| 56 | clave | no loop bit | one-shot | one-shot | one-shot |
+| 63 | jingles | no loop bit | one-shot | one-shot | one-shot |
+| 68 | metalhit10 | no loop bit | one-shot | one-shot | one-shot |
+| 69 | metalhitlow | no loop bit | one-shot | one-shot | one-shot |
+
+So the kick is the ONLY drum whose loop state was wrong. The two that loop (crash, conga) do so on the
+cartridge **and** the directory names an interior loop for each; conga is also byte-identical to FF5 id 35,
+whose `hasLoop` is 1. The other 15 one-shots were already one-shots.
+
+**THE GATES, AND THEY WERE SEEN TO FAIL FIRST.** `tests/ff6_opcode_widths.cpp` section 14 now checks, on the
+built bank and on the ROM: (a) no row loops when its END block has LOOP=0; (b) every one of the 18 drum rows
+loops exactly when the cartridge does, pinned by content hash; (c) the kick specifically is a one-shot. On the
+pre-fix tree it reported **6 failures** (`the bank loops NO row whose BRR END block has LOOP=0 (1 row(s), first:
+kick)`, `drum kick loops, the cartridge's END block plays it once`, ...); after the fix, **111 checks, 0
+failures**. `tests/ff6_loops.cpp` [4c] renders the kick through the real SPU voice: pre-fix **8 failures**
+(stored 56000 Hz, END+REPEAT, `on=1`, late energy 2.18e12), after the fix **29 checks, 0 failures** (`on=0
+endx=1`, late energy exactly 0).
+
+**A LATENT TEST DEFECT FOUND WHILE DOING THIS, and fixed.** `tests/ff6_loops.cpp`'s flute voice check seeded
+`Voice::startBlock`/`repeatAddress` with `spuStart - spuDest`, but the upload lands the section AT `spuDest` and
+the voice takes ABSOLUTE block addresses — so it rendered a sample one section (0x200 blocks) before the flute
+and passed on a wrap ratio that landed near the flute's by luck (2.91x against the cartridge's 3.29x). With
+absolute addresses the same check renders the flute and measures 1.44x; the acceptance is unchanged.
+
 ### 14.5ak THE SLOT MAP IS FAITHFUL TO THE SNAPSHOT — SO THE SNAPSHOT'S OWN DIRECTORY IS THE QUESTIONABLE LINK
 
 **The test the wrong-sample defect needed**: read the song's own snapshot `$1B00` directory, walk each slot's BRR

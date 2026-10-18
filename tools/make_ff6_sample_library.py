@@ -518,14 +518,31 @@ for idx, r in enumerate(rows, start=1):
     r['index'] = idx
     r['key'] = 'snes_srcn_%02d' % idx
     r['isResident'] = r['resident']
-    # loop point: the DSP's `loop` field, expressed relative to the stream start (which is the directory
-    # `start`, and the first byte of the emitted .brr). `loop == start` means "does not loop" (docs/44
-    # 2.3, the convention FF5's ff5LoopIsRealLoopPoint uses); `loop >= end` is the parked case.
+    # THE LOOP DECISION IS TWO INDEPENDENT FACTS, AND BOTH MUST HOLD. The directory says WHERE a loop
+    # starts (`loop == start` = no interior point, `loop >= end` = parked, inside otherwise); the
+    # hardware says WHETHER a voice can repeat at all -- only an END-flagged BRR block that ALSO carries
+    # the LOOP bit (byte 0, bit 1) makes the S-DSP jump back. The two disagree on six of the 71 rows,
+    # and taking either one alone ships a wrong sample:
+    #   * row 42 (the `kick`) has an interior directory point at byte 1125, but its END block is `0x05`
+    #     = END=1 LOOP=0: the hardware plays it ONCE. Following the directory looped it for ever -- the
+    #     user's 2026-10-18 report, "the kick is looping when it's not supposed to".
+    #   * the five 1-2 ms resident SFX (rows 1-3, 6-7) have END=1 LOOP=1 with `loop == start`, so the
+    #     hardware repeats them; they are played ONCE here on purpose, because wrapping their
+    #     pulse-train bodies is a ~670 Hz buzz and the user's own FF5SNES/instruments.json marks the
+    #     byte-identical content one-shot (the same argument ff5_sample_library_generated.h records).
+    # So `hasLoop` below is the DECISION: an interior directory loop AND the hardware's LOOP bit. The
+    # directory observation stays in `loopPointKind`/`directoryLoopOffsets` and the hardware fact in
+    # `brrEndLoop`, so a future round can re-derive the decision without re-reading the fixtures.
     rel = sorted({e['loop'] - e['start'] for e in r['entries']})
     inside = [o for o in rel if 0 < o < r['length']]
     r['loopPointKind'] = ('inside' if inside else
                           ('parkedAtEnd' if any(o >= r['length'] for o in rel) else 'equalsStart'))
-    if inside:
+    r['directoryLoopOffsets'] = inside
+    # THE HARDWARE'S OWN ANSWER, from the last block of the walked stream: it carries the END flag (that
+    # is where the walk stopped) and bit 1 is the LOOP flag the S-DSP jumps on.
+    r['brrEndHeader'] = r['stream'][-9] if len(r['stream']) >= 9 else 0
+    r['brrEndLoop'] = bool(r['brrEndHeader'] & 0x02)
+    if inside and r['brrEndLoop']:
         r['hasLoop'] = True
         r['loopOffset'] = inside[0]
         r['loopOffsetAlternatives'] = inside
@@ -855,9 +872,18 @@ manifest = {
                        % (ROM_BANK_RESIDENT_PREFIX, ROM_BANK_CHAIN_START, ROM_BANK_END, RESIDENT_DIR_ROM)),
         'oracle': ('FF6SNES/*.spc are used ONLY to read the runtime directory and to verify the '
                    'ROM-derived addresses (the byte-exact run scan, the chain cross-check, the counts).'),
-        'loopConvention': ('loop > start and loop < end  -> a real loop inside the stream, offset = '
-                           'loop - start. loop == start -> no loop (the convention FF5 uses). '
-                           'loop >= end -> parked at the end, no loop.'),
+        'loopConvention': ('TWO facts decide it and BOTH must hold. The DSP directory says WHERE: loop > '
+                           'start and loop < end -> an interior loop (offset = loop - start); loop == '
+                           'start -> no interior point; loop >= end -> parked at the end. The hardware '
+                           'says WHETHER: the END-flagged BRR block must carry the LOOP bit '
+                           '(brrEndLoop), or the S-DSP plays the sample once whatever the directory '
+                           'says. hasLoop = an interior directory point AND that bit. Six of the 71 rows '
+                           'disagree on the two and each is settled explicitly: the kick (row 42) has an '
+                           'interior directory point (1125) but its END block is 0x05 = END=1 LOOP=0, so '
+                           'it is a one-shot -- the 2026-10-18 user report; the five 1-2 ms resident SFX '
+                           '(rows 1-3, 6-7) have END+LOOP with loop == start and are played once on '
+                           'purpose -- wrapping their pulse-train bodies is a buzz, and the user\'s '
+                           'FF5SNES/instruments.json marks the byte-identical content one-shot.'),
         'identity': ('A sample is its whole BRR stream from the directory start through the END-flagged '
                      'block, including the leading silent block (02 00*8 in 54 samples, 00 00*8 in 25) '
                      'that the ROM record also carries: the ROM u16 length counts it, so lengthBytes is '
@@ -921,6 +947,12 @@ manifest = {
         'loopOffsetBytes': r['loopOffset'],
         'loopBlock': (r['loopOffset'] // 9) if r['hasLoop'] else 0,
         'loopPointKind': r['loopPointKind'],
+        # THE TWO OBSERVATIONS BEHIND `hasLoop`, kept separately so the decision above can be re-derived
+        # without the fixtures: where the DSP directory puts the loop (if anywhere) and whether the
+        # cartridge's END-flagged BRR block carries the LOOP bit the S-DSP actually jumps on.
+        'endBlockHeader': '0x%02X' % r['brrEndHeader'],
+        'brrEndLoop': bool(r['brrEndLoop']),
+        'directoryLoopOffsets': r['directoryLoopOffsets'],
         'loopOffsetAlternatives': r['loopOffsetAlternatives'],
         'contentHash': r['contentHash'],
         'sha1': r['sha1'],
@@ -986,8 +1018,12 @@ w("//     because the ROM record's u16 length counts it too; the emitted bytes a
 w("//   * lengthBytes is the WALKED length (9-byte blocks to the END flag), never the gap to the next")
 w("//     directory start; the ROM record's own u16 prefix agrees with it for all %d per-song records;"
   % len(records))
-w("//   * `hasLoop` is the DSP directory's convention: loop inside the stream = loop, `loop == start` =")
-w("//     no loop (as in FF5), `loop >= end` = parked at the end = no loop;")
+w("//   * `hasLoop` is a DECISION and needs TWO facts: an interior DSP-directory loop point AND the")
+w("//     END-flagged BRR block's LOOP bit. The kick (row 42) has the first and not the second -- its END")
+w("//     block is 0x05 = END=1 LOOP=0, so the hardware plays it once -- and the five tiny resident SFX")
+w("//     have the second and not the first, so they are played once on purpose (pulse-train bodies, and")
+w("//     the user's FF5 file marks the identical content one-shot). ff6_sample_library.json carries both")
+w("//     observations (`directoryLoopOffsets`, `brrEndLoop`) so the decision is re-derivable;")
 w("//   * the eight resident samples (directory slots 0-7, identical in every snapshot) are the first")
 w("//     %d rows here; their (start, loop) pairs are also stored verbatim in the ROM at 0x%06X."
   % (resident_count, RESIDENT_DIR_ROM))
@@ -1044,6 +1080,10 @@ say("  absent from the ROM (and not in library) . %d  (%s)"
 say("  RESIDENT (directory slots 0-7) .......... %d" % resident_count)
 say("  per-song ................................ %d" % per_song_count)
 say("  looped / unlooped ....................... %d / %d" % (looped, len(rows) - looped))
+say("     the decision needs an interior directory point AND the END block's LOOP bit; the hardware")
+say("     flag alone would loop %d rows, and the directory alone would loop %d"
+    % (sum(1 for r in rows if r['brrEndLoop']),
+       sum(1 for r in rows if r['loopPointKind'] == 'inside')))
 say("  with a leading silent block kept in lengthBytes: %d (the ROM record's u16 length counts it too)"
     % sum(1 for r in rows if r['leadInBlocks']))
 say("     loop inside the stream / loop == start / parked at the end: %d / %d / %d"
