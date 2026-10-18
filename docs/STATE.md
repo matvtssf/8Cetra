@@ -83,6 +83,37 @@ sources, and carrying `FE 10/11/1D/1E` through the FF9 importer (the Player's re
 implemented and app-wired; the importer drops those ops today, so a retail FF9 song cannot exercise it
 end-to-end yet — scheduled as its own follow-up).
 
+## The output-target correction (2026-10-18, after using that build)
+
+The user's correction, and `docs/86` is its record: **"We don't have FF9 output yet, we need that"**, every
+game's driver set must target its own output target when one exists (FF8 song -> FF8 output, FF7 song -> FF7
+output; FF1–6 have no writer yet, so the **lowest target ff7**), and an FF8/FF9 output session must use the
+dynamic channel priority in the hardware VU meter **"keeping the tracks"**.
+
+What was wrong, measured: the Song List's output-driver list was a literal `{"ff7", "ff8"}` whose selection
+had no caller (so FF9 was absent and nothing it offered applied); the session target never followed the loaded
+game (an FF9 song played as static FF7, `mask=0x000F80`); FF8/FF9 imports still merged >24 tracks into 24 even
+though those drivers allocate voices dynamically; and FF9 export demanded a driver base even when the loaded
+document was itself an FF9 PSF.
+
+What now holds: `driver::outputTargetForSource` is the one rule (own writer, else the first-registered lowest
+target ff7); every load path (`openSong`, `openSpc`, `openNesSong`, both `openSnesSong` branches, `newSong`)
+resolves and applies the target before building the Player, and the PSF export default follows it; the Song
+List combo lists every registered `Current` writer (FF9 included), shows FF8/FF9 documents' own driver, and
+suggests the row's game's target — a user move is the only thing treated as an override; `kMaxModelTracks = 32`
+lets a dynamic target keep every FF8/FF9 part (the Player runs 24 voices in `LowestPriority`, clamps in
+`OneToOne`), and the importers take the target's ceiling and merge only for static targets; FF8/FF9 export uses
+the loaded document (or the psflib beside it) as the driver base. A manual FF7 target on a kept-track song
+warns (`status.target.tracksNotHeld`) instead of losing tracks silently.
+
+Verified on the packaged build: FF9 default is `source=ff9 target=ff9 session=ff9 allocation=lowest player=lowest
+PASS` with a staggered hardware mask, and `--export-psf` with **no flags** writes a self-contained FF9 PSF that
+re-imports as the same 22 tracks / 1804 notes; FF8 102 keeps 26 tracks (bank "26 channels, 26 programs") and
+export/re-import preserves 26 tracks / 901 notes; FF9 416 keeps its 27 non-empty tracks (was 24); FF7 stays
+`OneToOne` with the static mask; FF5/FF4/NES sessions report `currentDriver=ff7`. New checks: player 244,
+plugin_registry 54, ff8_import 283, ff9_import 2424 — all green; `selftests_all` 10/10; `--ui-strings` 65/65 in
+`en` and `ja`; zero warnings. `docs/86` has the commands, screenshots and the honest limits.
+
 ## Verification bar
 
 AGENTS.md §7 is the contract: zero warnings in `ui/`, every ctest listed by `ctest -N` green (every `gate_`

@@ -2,9 +2,12 @@
 #include "dialog_chrome.h"
 
 #include "akseq/chip/spu_reverb.h"
+#include "akseq/codec/akao/akao_ff8_import.h"  // looksLikeFf8Image: the file's own output target
+#include "akseq/codec/akao/akao_ff9_import.h"  // looksLikeFf9Image
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/driver.h"
+#include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
 #include "akseq/edit/song_edit.h"  // findTempo: the tempo an unselected file would open at
 #include "akseq/loc/loc.h"
 #include "akseq/psf/psf_file.h"  // loadChain / flatten / parseTagSeconds: the same read openSong does
@@ -445,6 +448,10 @@ void SongListDialog::onRowChanged(int row) {
   }
 
   if (mode_ == Mode::Nes) {
+    // NO 2A03 OUTPUT DRIVER EXISTS YET ("requires more work" in the user's words), so an NES song's
+    // default target is the LOWEST one, ff7 — through the same rule the source -> target helper applies
+    // in the shell, so the dialog and the load cannot disagree (docs/86).
+    suggestOutputDriver("ff7");
     // Everything a NES song can say comes from the research table and the registry: the card holds no
     // titles and no per-song metadata, which is why docs/41 exists at all.
     lastParsedRow_ = row;
@@ -476,6 +483,9 @@ void SongListDialog::onRowChanged(int row) {
   }
 
   if (mode_ == Mode::Rom) {
+    // FF4/FF5/FF6 have no output writer yet, so the lowest target (ff7) is the default — the same rule as
+    // the NES row above and the shell's helper (docs/86).
+    suggestOutputDriver("ff7");
     lastParsedRow_ = row;
     // Everything a ROM song can say is already in the entry the codec read; no parse is needed.
     if (row >= static_cast<int>(romSongs_.size())) return;
@@ -564,6 +574,26 @@ void SongListDialog::parseSelectedFile() {
     }
   }
 
+  // THE FILE'S OWN GAME DECIDES THE OUTPUT TARGET (the user's rule, docs/86). An FF8/FF9 document is not
+  // VERSION_1_0, so the V1.0 decode below fails for it and this branch is the only place the dialog can
+  // name its driver. The predicates are the importers' own structural checks, so the dialog cannot call a
+  // file FF9 that the open path would import as something else.
+  const bool isFf8 = akseq::codec::akao::looksLikeFf8Image(program.value.image);
+  const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
+  if (isFf8 || isFf9) {
+    const char* driverId = isFf8 ? "ff8" : "ff9";
+    if (const auto* d = akseq::config::driverById(driverId); d != nullptr) {
+      infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(d->title)));
+      infoRow(Field::Akao).value->setText(
+          QString::fromStdString(std::string(akseq::config::akaoVersionName(d->akaoVersion))));
+    }
+    // Its own game HAS an output driver, so that is what the session will target.
+    suggestOutputDriver(driverId);
+    return;
+  }
+  // A VERSION_1_0 (FF7) file: its own target exists and is the default.
+  suggestOutputDriver("ff7");
+
   auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
   if (!decoded.ok()) return;
   const auto& seq = decoded.value;
@@ -617,17 +647,28 @@ void SongListDialog::buildOutputDriverSection(QVBoxLayout* column) {
   outputDriverCombo_ = new QComboBox(this);
   outputDriverCombo_->setObjectName(QStringLiteral("songListOutputDriverCombo"));
 
+  // THE LIST COMES FROM THE PLUGIN REGISTRY, NOT A LITERAL. It used to be `{"ff7", "ff8"}`, so the FF9
+  // writer existed, was verified end to end (docs/85) and was still absent from the one place a session
+  // chooses its target — the user's "We don't have FF9 output yet, we need that". Every registered output
+  // driver whose catalogue row is `Current` is offered; the session target has to be playable, so a
+  // registered-but-Future plugin writer is not (yet) a legal answer here.
   int index = 0;
-  for (const std::string_view driverId : {"ff7", "ff8"}) {
-    const auto* d = akseq::config::driverById(driverId);
-    if (d == nullptr) continue;
+  for (const akseq::driver::OutputDriver* output : akseq::driver::outputDrivers()) {
+    const auto* d = akseq::config::driverById(output->id());
+    if (d == nullptr || d->status != akseq::config::DriverStatus::Current) continue;
     const QString label = QString::fromStdString(akseq::loc::tr(d->title));
-    const QString status =
-        QString::fromStdString(akseq::loc::tr(akseq::config::driverStatusKey(d->status)));
-    outputDriverCombo_->addItem(QStringLiteral("%1   %2").arg(label, status));
-    outputDriverCombo_->setItemData(index, QString::fromLatin1(d->id.data(), static_cast<int>(d->id.size())),
-                                    Qt::UserRole);
+    outputDriverCombo_->addItem(label);
+    outputDriverCombo_->setItemData(
+        index, QString::fromLatin1(d->id.data(), static_cast<int>(d->id.size())), Qt::UserRole);
     ++index;
+  }
+  // A BUILD WITH NO PLAYABLE WRITER WOULD HAVE AN EMPTY COMBO, which reads as a broken dialog; the
+  // registry guarantees ff7, and it is the lowest target the fallback rule names (docs/86).
+  if (outputDriverCombo_->count() == 0) {
+    const akseq::config::MusicSystemDriver& fallback = akseq::config::defaultDriver();
+    outputDriverCombo_->addItem(QString::fromStdString(akseq::loc::tr(fallback.title)));
+    outputDriverCombo_->setItemData(
+        0, QString::fromLatin1(fallback.id.data(), static_cast<int>(fallback.id.size())), Qt::UserRole);
   }
   outputDriverCombo_->setCurrentIndex(0);
   form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), outputDriverCombo_);
@@ -638,26 +679,41 @@ void SongListDialog::buildOutputDriverSection(QVBoxLayout* column) {
   driverNote_->setWordWrap(true);
   column->addWidget(driverNote_);
 
-  const auto updateDriverNote = [this]() {
-    const QString id = outputDriverCombo_->currentData().toString();
-    const auto* d = akseq::config::driverById(id.toStdString());
-    if (d == nullptr) {
-      driverNote_->setText(QString());
-      return;
-    }
-    const int channels = d->budget.channels;
-    const std::string version(akseq::config::akaoVersionName(d->akaoVersion));
-    driverNote_->setText(
-        d->status == akseq::config::DriverStatus::Current
-            ? QString::fromStdString(akseq::loc::tr(
-                  "newsong.driver.playable",
-                  {{"channels", std::to_string(channels)}, {"version", version}}))
-            : QString::fromStdString(akseq::loc::tr(
-                  "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
-  };
+  connect(outputDriverCombo_, &QComboBox::currentIndexChanged, this, [this](int) { refreshDriverNote(); });
+  // `activated` IS THE USER, `currentIndexChanged` IS NOT: the per-song suggestion below calls
+  // `setCurrentIndex`, so marking the choice there would make the first row look like a manual override
+  // and freeze the target for every later row.
+  connect(outputDriverCombo_, QOverload<int>::of(&QComboBox::activated), this,
+          [this](int) { outputDriverUserChosen_ = true; });
+  refreshDriverNote();
+}
 
-  connect(outputDriverCombo_, &QComboBox::currentIndexChanged, this, updateDriverNote);
-  updateDriverNote();
+void SongListDialog::suggestOutputDriver(const std::string& driverId) {
+  if (outputDriverCombo_ == nullptr || outputDriverUserChosen_) return;
+  const int wanted =
+      outputDriverCombo_->findData(QString::fromStdString(driverId), Qt::UserRole);
+  if (wanted < 0 || wanted == outputDriverCombo_->currentIndex()) return;
+  outputDriverCombo_->setCurrentIndex(wanted);
+  refreshDriverNote();
+}
+
+void SongListDialog::refreshDriverNote() {
+  if (driverNote_ == nullptr || outputDriverCombo_ == nullptr) return;
+  const QString id = outputDriverCombo_->currentData(Qt::UserRole).toString();
+  const auto* d = akseq::config::driverById(id.toStdString());
+  if (d == nullptr) {
+    driverNote_->setText(QString());
+    return;
+  }
+  const int channels = d->budget.channels;
+  const std::string version(akseq::config::akaoVersionName(d->akaoVersion));
+  driverNote_->setText(
+      d->status == akseq::config::DriverStatus::Current
+          ? QString::fromStdString(akseq::loc::tr(
+                "newsong.driver.playable",
+                {{"channels", std::to_string(channels)}, {"version", version}}))
+          : QString::fromStdString(akseq::loc::tr(
+                "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
 }
 
 std::string SongListDialog::selectedOutputDriverId() const {

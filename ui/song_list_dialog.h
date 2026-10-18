@@ -68,6 +68,10 @@ class SongListDialog : public QDialog {
   // filesystem beyond the read-only parse a selection performs.
   [[nodiscard]] int selectedRow() const;
   [[nodiscard]] std::string selectedOutputDriverId() const;
+  // DID THE USER ACTUALLY MOVE THE OUTPUT-DRIVER COMBO? A suggestion is not an instruction: the shell
+  // treats only a move as an explicit target, so the per-song auto-target rule (docs/86) is not defeated
+  // by the dialog's own default while a row's parse is still pending.
+  [[nodiscard]] bool outputDriverChosenByUser() const { return outputDriverUserChosen_; }
 
   void setPreviewStatus(bool playing);
 
@@ -91,6 +95,11 @@ class SongListDialog : public QDialog {
 
   void buildInfoColumn(QVBoxLayout* column);
   void buildOutputDriverSection(QVBoxLayout* column);
+  // WHAT THE HIGHLIGHTED SONG'S OWN GAME TARGETS (the user's rule, docs/86): FF8 -> ff8 output, FF9 ->
+  // ff9 output, anything without a writer of its own -> the lowest target (ff7). The suggestion only moves
+  // the combo while the user has not chosen a target by hand, so an explicit choice is never overwritten.
+  void suggestOutputDriver(const std::string& driverId);
+  void refreshDriverNote();
   [[nodiscard]] InfoRow& infoRow(Field field) { return rows_[static_cast<std::size_t>(field)]; }
   void setRowVisible(Field field, bool visible);
   void onRowChanged(int row);
@@ -104,6 +113,9 @@ class SongListDialog : public QDialog {
   TransportButton* playPreviewBtn_ = nullptr;
   TransportButton* stopPreviewBtn_ = nullptr;
   QComboBox* outputDriverCombo_ = nullptr;
+  // TRUE once the user has picked a target in the combo. The per-song suggestion then stops moving it, so
+  // an override chosen before opening (e.g. an FF8 song into the FF9 writer) survives the row change.
+  bool outputDriverUserChosen_ = false;
   QLabel* driverNote_ = nullptr;
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 

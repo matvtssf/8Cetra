@@ -774,6 +774,7 @@ status.ff8.noHostBank = no FF7 host bank is available to arrange onto, so the FF
 status.ff9.merged = merged {parts} part(s) into {channels} channels so every FF9 track plays
 status.ff9.mergeUnavailable = {tracks} FF9 track(s) could not be placed: their parts overlap in time, which needs the dynamic FF9 driver; kept the 24 busiest
 status.ff9.noHostBank = no FF7 host bank is available to arrange onto, so the FF9 instruments are kept
+status.target.tracksNotHeld = this output driver holds {held} tracks and the song has {tracks}: {extra} part(s) will not sound. Choose the FF8/FF9 output to keep them.
 
 
 transport.play.hint = Play (Space)

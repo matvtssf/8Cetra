@@ -5349,10 +5349,45 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     return false;
   }
 
-  // THE USER'S CONTAINER. FF8's export is a MiniPSF whose driver lives in ff8.psflib; FF9's public set is
-  // self-contained, so its driver base comes from any real FF9 document the user owns.
-  QString basePath = outputDriverBasePath_;
-  if (basePath.isEmpty() || !QFile::exists(basePath)) {
+  // WHICH DOCUMENT SUPPLIES THE DRIVER BASE — AND THE LOADED SONG CAN SUPPLY IT.
+  //
+  // This is what makes FF9 output reachable from the UI. An FF9 document IS its own 0xF0000-byte driver
+  // prefix, so a user who has an FF9 song open has already provided the base the writer needs; an FF8
+  // MiniPSF flattens together with the ff8.psflib it names, so the same is true there. Before this, the
+  // export asked the user to hunt down the very file on screen — a writer that existed (docs/85) but that
+  // nobody could reasonably reach, which is the user's "We don't have FF9 output yet".
+  //
+  // PRECEDENCE: a valid explicit base (the file dialog, `--driver-base`, or an earlier export) wins; then
+  // the loaded document when its own game is the target; then `ff8.psflib` beside the song; then ask. A
+  // REMEMBERED base that cannot serve THIS driver (an FF9 template while exporting FF8) is skipped rather
+  // than used and failed.
+  const auto baseServesDriver = [&driver](const QString& path) -> bool {
+    if (path.isEmpty() || !QFile::exists(path)) return false;
+    auto candidateChain = akseq::psf::loadChain(akseq::ui::songPath(path));
+    if (!candidateChain.ok()) return false;
+    auto candidateFlat = akseq::psf::flatten(candidateChain.value);
+    if (!candidateFlat.ok()) return false;
+    if (driver->version() == akseq::config::AkaoVersion::V3_1) {
+      return akseq::codec::akao::looksLikeFf8Image(candidateFlat.value.image);
+    }
+    // FF9's prefix carries no magic of its own (docs/83 §6), so the writer's requirement is the SPAN; a
+    // real FF9 document is far longer than the 0xF0000 bytes the writer takes from it.
+    return candidateFlat.value.image.size() >= 0xF0000;
+  };
+  QString basePath;
+  if (baseServesDriver(outputDriverBasePath_)) {
+    basePath = outputDriverBasePath_;
+  } else if (!songPath_.isEmpty() && QFile::exists(songPath_) &&
+             ((driver->version() == akseq::config::AkaoVersion::V3_2 && driverId_ == "ff9") ||
+              (driver->version() == akseq::config::AkaoVersion::V3_1 && driverId_ == "ff8")) &&
+             baseServesDriver(songPath_)) {
+    // THE SONG ON SCREEN IS THE USER'S OWN CONTAINER (the export composes around it; nothing ships).
+    basePath = songPath_;
+  } else if (driver->version() == akseq::config::AkaoVersion::V3_1) {
+    const QString besideSong = QString::fromStdString((songFolder_ / "ff8.psflib").string());
+    if (baseServesDriver(besideSong)) basePath = besideSong;
+  }
+  if (basePath.isEmpty()) {
     basePath = QFileDialog::getOpenFileName(this, uiText("io.title.driverBase"),
                                             QString::fromStdString(songFolder_.string()),
                                             uiText("io.filter.driverBase"));
@@ -5360,8 +5395,9 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
       if (error != nullptr) *error = QStringLiteral("no driver-base document was chosen");
       return false;
     }
-    outputDriverBasePath_ = basePath;
   }
+  // REMEMBERED, FOR THE NEXT EXPORT — AND ONLY AFTER IT WAS PROVEN TO SERVE THIS DRIVER above.
+  outputDriverBasePath_ = basePath;
 
   auto chain = akseq::psf::loadChain(akseq::ui::songPath(basePath));
   if (!chain.ok()) {
@@ -5482,12 +5518,15 @@ std::vector<std::string> MainWindow::psfExportForCheck(const QString& outPath) {
   // host lookup is what lets the check exercise the real writer instead of failing on a file it does not
   // want.
   if (psfOutputDriverId_ != "ff7") {
+    QString error;
+    const bool ok = exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), outPath, &error);
+    // THE BASE IS PRINTED AFTER THE EXPORT because it may have been resolved FROM THE LOADED SONG (an FF9
+    // document is its own prefix; an FF8 set's psflib sits beside the song) — printing before would say
+    // "(none)" about a base the writer in fact used (docs/86).
     out.push_back("psf export: driver " + psfOutputDriverId_ + " base " +
                   (outputDriverBasePath_.isEmpty()
                        ? std::string("(none)")
                        : QFileInfo(outputDriverBasePath_).fileName().toStdString()));
-    QString error;
-    const bool ok = exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), outPath, &error);
     out.push_back(std::string("psf export: ") + (ok ? "OK" : ("FAIL - " + error.toStdString())));
     for (const std::string& line : psfExportDetail_) out.push_back(line);
     return out;
@@ -6413,6 +6452,57 @@ void MainWindow::applyMixer() {
   }
 }
 
+// =============================================================================
+// THE OUTPUT TARGET RULE (docs/86; the user's words are on the declarations in shell.h)
+// =============================================================================
+std::string MainWindow::outputTargetForLoadedSong(const std::string& sourceDriverId) const {
+  // AN EXPLICIT CHOICE WINS FOR THE LOAD IT WAS MADE FOR — the Song List's output-driver combo when the
+  // user moved it, and the `--output-driver` check seam. `applyOutputTarget` consumes it, so the load
+  // after that resolves from the song's own game again.
+  std::string wanted = pendingOutputDriverId_;
+  if (wanted.empty()) {
+    // THE GAME'S OWN WRITER WHEN ONE EXISTS, otherwise the LOWEST target — the registry's rule, shared
+    // with every other caller (`driver::outputTargetForSource`). FF7 -> ff7, FF8 -> ff8, FF9 -> ff9, and
+    // FF1..FF6/NES/SNES (no writer yet) -> ff7, exactly as the user specified.
+    if (const akseq::driver::OutputDriver* target =
+            akseq::driver::outputTargetForSource(sourceDriverId);
+        target != nullptr) {
+      wanted = std::string(target->id());
+    }
+  }
+  // A TARGET THIS SESSION CANNOT PLAY IS NOT A TARGET: `onDriverChange` accepts only a `Current` row, and a
+  // registered plugin writer whose catalogue row is still `Future` would otherwise be applied silently
+  // (catalogue and registry are separate facts by design, docs/83 §2).
+  const akseq::config::MusicSystemDriver* row = akseq::config::driverById(wanted);
+  if (row != nullptr && row->status == akseq::config::DriverStatus::Current) return wanted;
+  return std::string(akseq::config::kDefaultDriverId);
+}
+
+bool MainWindow::outputTargetUsesDynamicAllocation(const std::string& driverId) const {
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId);
+  return driver != nullptr && driver->allocation() == akseq::config::ChannelAllocation::LowestPriority;
+}
+
+void MainWindow::applyOutputTarget(const std::string& driverId) {
+  pendingOutputDriverId_.clear();
+  const akseq::config::MusicSystemDriver* known = akseq::config::driverById(driverId);
+  if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
+  currentDriverId_ = driverId;
+  // THE PSF EXPORT'S DEFAULT IS THE SAME FACT. The Export dialog is seeded from `psfOutputDriverId_`, so
+  // an FF9 song's Export opens on the FF9 writer instead of the FF7 one; a per-export change still wins
+  // because the dialog hands its own value back.
+  psfOutputDriverId_ = driverId;
+  // THE PLAYER'S ALLOCATION POLICY AND FF9'S RESERVED-VOICE CURSOR BELONG TO THE OUTPUT DRIVER (docs/82,
+  // docs/83 §3). Both are read when the Player is constructed, so every load path calls this BEFORE
+  // `playback_.load`; a later manual change goes through `onDriverChange`, which reloads the Player.
+  playback_.setChannelAllocation(known->allocation);
+  playback_.setReservedVoiceCursor(known->akaoVersion == akseq::config::AkaoVersion::V3_2);
+  // The instrument pane's destination table is a fact about the output driver too (the same write
+  // `onDriverChange` makes). It is harmless before a song is loaded: `refreshFromModel` re-applies it with
+  // the loaded song's own context at the end of every load.
+  if (instruments_ != nullptr) instruments_->setOutputDriverId(driverId);
+}
+
 void MainWindow::openDriverChangeDialog() {
   DriverChangeDialog dialog(theme_, this);
   // SEEDED WITH THE DRIVER IN FORCE, so it opens on the current answer rather than on the first registry row.
@@ -6432,6 +6522,11 @@ void MainWindow::setOutputDriverBaseForCheck(const QString& path) {
 
 std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
   const std::string wanted = driverId.toStdString();
+  // THE CHECK SEAM'S CHOICE MUST WIN OVER THE SOURCE-DRIVEN AUTO-TARGET for the load that follows it,
+  // exactly like a Song List choice: `--output-driver ff9` on an FF7 song is an explicit request to encode
+  // that song with the FF9 writer, and a load that silently re-targeted it to ff7 would make the flag do
+  // nothing (the defect this check exists to catch one level down).
+  pendingOutputDriverId_ = wanted;
   // A REGISTERED PLUGIN OUTPUT DRIVER IS A REAL ANSWER FOR A CHECK even while its catalogue row is still
   // `Future`: registration is the gate that says "this build can encode with it", and a check that could not
   // select it would leave the new writer unverifiable. The same two writes the accepted dialog performs.
@@ -6465,6 +6560,23 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // boundary the deleted placeholder hint used to describe, now stated where it actually applies instead of
   // on a control that could not do anything.
   currentDriverId_ = picked;
+  // AND THE PSF EXPORT'S DEFAULT MOVES WITH IT: a session in FF9 output mode exports FF9 by default (the
+  // Export dialog is seeded from this id), which is the whole point of choosing the output driver.
+  psfOutputDriverId_ = picked;
+  // A STATIC TARGET CANNOT HOLD A KEPT-TRACK MODEL, AND MUST SAY SO. An FF8/FF9 import now keeps every
+  // part (up to the model's 32-track ceiling) because those drivers allocate voices dynamically (docs/86);
+  // the FF7 driver sounds one static channel per track over 24 voices, so a 26- or 32-track song switched to
+  // FF7 output would play only its first 24 parts (the Player clamps), and the FF7 export refuses it. Letting
+  // that read as "some tracks are silent" is the kind of unexplained loss this project reports instead.
+  if (hasSong() && known->allocation != akseq::config::ChannelAllocation::LowestPriority &&
+      seq_.tracks.size() > static_cast<std::size_t>(akseq::codec::akao::kMaxTracks)) {
+    statusBar()->showMessage(
+        uiText("status.target.tracksNotHeld",
+               {{"held", std::to_string(akseq::codec::akao::kMaxTracks)},
+                {"tracks", std::to_string(seq_.tracks.size())},
+                {"extra", std::to_string(seq_.tracks.size() - akseq::codec::akao::kMaxTracks)}}),
+        9000);
+  }
   // THE OUTPUT DRIVER'S CHANNEL-ALLOCATION POLICY follows the session driver (docs/83 Section 3): FF8 and
   // FF9 allocate the lowest-priority dynamic channel, FF7 is one-to-one. The Player reads the policy at
   // construction, so a change while a song is open reloads its Player (same bank, same window).
@@ -6515,6 +6627,11 @@ void MainWindow::newSong(const QString& driverId, int trackCount) {
   flattened_.clear();
   songPath_.clear();
   isNewSong_ = true;
+
+  // A NEW SONG'S OUTPUT TARGET follows the music system the New Song dialog named, when that system has a
+  // writer; otherwise the LOWEST target plays it (docs/86). The dialog's picker lists music systems rather
+  // than writers, so an FF5 new song is still an FF7-output session until a SNES writer exists.
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   std::string ignored;
   playback_.load(seq_, flattened_, 180.0, 10.0, &ignored);
@@ -6704,6 +6821,25 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     // filling would look exactly like one whose driver has no effects to report.
     say("instruments standard: %s", instruments_->instrumentMapSummary().toStdString().c_str());
     say("instruments output driver: %s", std::string(runningDriver().id).c_str());
+    // THE OUTPUT-TARGET RULE, AS A DURABLE CHECK (the user's rule, docs/86). A loaded song targets its own
+    // game's writer when one exists and the LOWEST target (ff7) otherwise, and the session's player must be
+    // running that target's allocation policy. Printed for every fixture so a script can assert the rule on
+    // FF7/FF8/FF9/FF4/FF5/FF6/NES without reading a screenshot, and marked PASS/FAIL so a regression is a
+    // failing line rather than a changed one nobody reads.
+    {
+      const std::string target = outputTargetForLoadedSong(driverId_);
+      const akseq::config::MusicSystemDriver& session = runningDriver();
+      const std::string sessionId(session.id);
+      const bool dynamic =
+          session.allocation == akseq::config::ChannelAllocation::LowestPriority;
+      const bool matches = target == sessionId &&
+                           playback_.channelAllocation() == session.allocation;
+      say("output target: source=%s target=%s session=%s allocation=%s player=%s %s",
+          driverId_.c_str(), target.c_str(), sessionId.c_str(), dynamic ? "lowest" : "onetoone",
+          playback_.channelAllocation() == akseq::config::ChannelAllocation::LowestPriority ? "lowest"
+                                                                                            : "onetoone",
+          matches ? "PASS" : "FAIL: the loaded song's target is not the driver in force");
+    }
     onRailChanged(5);  // Samples, same panel read the other way
     say("samples model: %s", instruments_->summary().toStdString().c_str());
   }
@@ -9386,6 +9522,11 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
 
   seq_ = std::move(converted.value);
 
+  // THE OUTPUT TARGET FOR A SUPER FAMICOM SONG. FF5 (and FF4 through the ROM path) has no output writer of
+  // its own yet — the user's "requires more work" — so the LOWEST target, ff7, is in force, exactly as the
+  // rule says. An explicit choice made in the Song List or on the command line still wins for this load.
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
   std::string playError;
   // THE BANK NAMES ITSELF BY THE DRIVER THAT BUILT IT, not by the one that happened to be first.
   //
@@ -9765,6 +9906,10 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
     }
   }
 
+  // THE OUTPUT TARGET: an NES import has no 2A03 writer, so the lowest target (ff7) plays it — the user's
+  // "no FF1 to 6 output driver ... lowest target by default". An explicit Song List / CLI choice wins.
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
   std::string playError;
   seq_ = song.sequence;
   // THE BANK SAYS WHAT IT IS: the synthesized 2A03 voices, not "FF4 sample bank".
@@ -9853,6 +9998,12 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   if (dialogRes != QDialog::Accepted) return false;
   const int row = dialog.selectedRow();
   if (row < 0) return false;
+
+  // THE OUTPUT-DRIVER CHOICE IS AN INSTRUCTION ONLY WHEN THE USER MADE IT. The combo also carries a
+  // per-song SUGGESTION (docs/86); a load that treated the untouched default as explicit would override the
+  // auto-target rule with whatever row happened to be selected — which is how the FF9 row would be offered
+  // and still never used. A real move is consumed by the load that follows (`applyOutputTarget`).
+  if (dialog.outputDriverChosenByUser()) pendingOutputDriverId_ = dialog.selectedOutputDriverId();
 
   if (mode == SongListDialog::Mode::Nes) {
     QString error;
@@ -10213,6 +10364,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       ff6BankLabel = "game sample bank (auto, " + std::to_string(bankOverride->articulationCount()) +
                      " articulation" + (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
     }
+    // THE OUTPUT TARGET: FF6 has no writer, so ff7 is the lowest target that can play it (docs/86).
+    applyOutputTarget(outputTargetForLoadedSong(driverId_));
     if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, ff6BankLabel)) {
       statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
     }
@@ -10526,6 +10679,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
                     bankOverride->articulationCount() == 1 ? "" : "s");
     }
   }
+  // THE OUTPUT TARGET: FF4 has no writer, so ff7 is the lowest target that can play it (docs/86).
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, f4BankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
@@ -11186,10 +11341,23 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // (docs/69 §8, docs/74 §4). The predicate is checked after FF8's so the FF8 overlay can never be
   // mistaken for a FF9 document.
   const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
+  // THE OUTPUT TARGET IS RESOLVED BEFORE THE IMPORT, because the importer is told how many tracks the
+  // target's model may keep (docs/86): a static FF7 target gets the old 24-channel conversion, while an
+  // FF8/FF9 target is a dynamic allocator with no per-track voice, so the import passes the 32-track model
+  // ceiling and NOTHING is merged, aliased away or dropped — the user's "keeping the tracks". A Song List
+  // choice or `--output-driver` that the user made explicitly wins here (pendingOutputDriverId_).
+  const std::string outputTarget =
+      outputTargetForLoadedSong(isFf8 ? "ff8" : isFf9 ? "ff9" : "ff7");
+  const bool dynamicOutputTarget = outputTargetUsesDynamicAllocation(outputTarget);
   std::shared_ptr<const akseq::play::AkaoBank> importedBank;
   std::string importedBankLabel;
   if (isFf8) {
-    auto imported = akseq::codec::akao::importFf8(program.value.image, program.value.loadVma);
+    akseq::codec::akao::Ff8ImportOptions ff8Options;
+    ff8Options.mergeEmptyTracks = !dynamicOutputTarget;
+    ff8Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
+                                                    : akseq::codec::akao::kMaxTracks;
+    auto imported =
+        akseq::codec::akao::importFf8(program.value.image, program.value.loadVma, ff8Options);
     if (!imported.ok()) {
       if (error) {
         *error = QStringLiteral("FF8 import: %1: %2")
@@ -11252,10 +11420,14 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // only to populate the rows, so turning it off re-converts and carries the new bank/program table into
     // the arrange step below.
     const auto applyMappingAnswer = [&](const akseq::ui::InstrumentMappingResult& answer) {
-      if (!answer.mergeEmptyParts) {
-        akseq::codec::akao::Ff8ImportOptions mergeOff;
-        mergeOff.mergeEmptyTracks = false;
-        auto reimported = akseq::codec::akao::importFf8(program.value.image, program.value.loadVma, mergeOff);
+      // RE-CONVERT ONLY WHEN THE ANSWER CHANGES THE IMPORT'S TRACK DECISION. The first pass used
+      // `ff8Options`; a checkbox that agrees with it needs no second conversion, and under a dynamic target
+      // merge stays off either way (the model keeps every part, docs/86).
+      if (answer.mergeEmptyParts != ff8Options.mergeEmptyTracks) {
+        akseq::codec::akao::Ff8ImportOptions reimportOptions = ff8Options;
+        reimportOptions.mergeEmptyTracks = answer.mergeEmptyParts;
+        auto reimported =
+            akseq::codec::akao::importFf8(program.value.image, program.value.loadVma, reimportOptions);
         if (reimported.ok()) {
           seq_ = std::move(reimported.value.sequence);
           importedBank = std::make_shared<akseq::play::AkaoBank>(std::move(reimported.value.bank));
@@ -11347,8 +11519,12 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this, {}, preview, {},
                                        {}, {}, inputPrograms,
                                        /*reverbChoice=*/-1,
-                                       /*offerMergeTracks=*/true,
-                                       /*mergeTracksDefault=*/true);
+                                       // THE MERGE SWITCH IS A STATIC-TARGET AFFORDANCE. Under an FF8/FF9
+                                       // target the model keeps every track (32-track ceiling, dynamic
+                                       // allocator), so there is nothing to merge and offering the control
+                                       // would suggest the tracks are still at risk.
+                                       /*offerMergeTracks=*/!dynamicOutputTarget,
+                                       /*mergeTracksDefault=*/!dynamicOutputTarget);
         dialog.setPlayback(&playback_);
         if (dialog.exec() != QDialog::Accepted) {
           // Same contract as every other import: closing the mapping modal cancels the open.
@@ -11367,6 +11543,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // the tag (median 1.7x, one document 32x - docs/76 §5), so the import is clamped to the tag the set
     // declares; without it the converted timeline would be the control-flow length instead of the song.
     akseq::codec::akao::Ff9ImportOptions ff9Options;
+    // THE TARGET'S TRACK CEILING AND MERGE DECISION, exactly as the FF8 branch above: a static FF7 target
+    // keeps the old 24-channel merge, a dynamic FF9/FF8 target keeps all 32 possible parts (docs/86).
+    ff9Options.mergeEmptyTracks = !dynamicOutputTarget;
+    ff9Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
+                                                    : akseq::codec::akao::kMaxTracks;
     if (!chain.value.empty()) {
       if (auto tag = chain.value.back().tags.find("length")) {
         if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) ff9Options.maxSeconds = *parsed;
@@ -11413,10 +11594,14 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // decision: turning it off re-converts before the arrange step, so the bank/program table match.
     arrangedOnHostBank_ = false;
     const auto applyMappingAnswer = [&](const akseq::ui::InstrumentMappingResult& answer) {
-      if (!answer.mergeEmptyParts) {
-        akseq::codec::akao::Ff9ImportOptions mergeOff = ff9Options;
-        mergeOff.mergeEmptyTracks = false;
-        auto reimported = akseq::codec::akao::importFf9(program.value.image, program.value.loadVma, mergeOff);
+      // RE-CONVERT ONLY WHEN THE ANSWER CHANGES THE IMPORT'S TRACK DECISION (the FF8 lambda's twin): under
+      // a dynamic target merge stays off either way, and a checkbox that agrees with the first pass needs
+      // no second conversion.
+      if (answer.mergeEmptyParts != ff9Options.mergeEmptyTracks) {
+        akseq::codec::akao::Ff9ImportOptions reimportOptions = ff9Options;
+        reimportOptions.mergeEmptyTracks = answer.mergeEmptyParts;
+        auto reimported = akseq::codec::akao::importFf9(program.value.image, program.value.loadVma,
+                                                        reimportOptions);
         if (reimported.ok()) {
           seq_ = std::move(reimported.value.sequence);
           importedBank = std::make_shared<akseq::play::AkaoBank>(std::move(reimported.value.bank));
@@ -11502,8 +11687,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         InstrumentMappingDialog dialog(theme_, rows, names, {}, instrumentModel_, this, {}, preview, {},
                                        {}, {}, inputPrograms,
                                        /*reverbChoice=*/-1,
-                                       /*offerMergeTracks=*/true,
-                                       /*mergeTracksDefault=*/true);
+                                       // The FF8 modal's rule (see above): a dynamic target keeps every
+                                       // track, so there is no static merge to offer.
+                                       /*offerMergeTracks=*/!dynamicOutputTarget,
+                                       /*mergeTracksDefault=*/!dynamicOutputTarget);
         dialog.setPlayback(&playback_);
         if (dialog.exec() != QDialog::Accepted) {
           if (error) error->clear();
@@ -11538,6 +11725,12 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       if (auto s = akseq::psf::parseTagSeconds(*v)) fadeSeconds = *s;
     }
   }
+
+  // PUT THE RESOLVED OUTPUT TARGET IN FORCE BEFORE THE PLAYER IS BUILT. The allocation policy (FF8/FF9's
+  // dynamic channels) and FF9's reserved-voice cursor are read when the Player is constructed, so this must
+  // precede `playback_.load`; it also consumes an explicit Song List / `--output-driver` choice. The panes are
+  // refreshed by `refreshFromModel` below, which reads the id this sets.
+  applyOutputTarget(outputTarget);
 
   // A bank or device failure is reported, not fatal: the UI still opens, seeks and edits, which is
   // what the Win32 shell did when the audio backend was absent.

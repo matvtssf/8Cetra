@@ -619,6 +619,7 @@ status.ff8.noHostBank = アレンジ先の FF7 ホストバンクがないため
 status.ff9.merged = {parts} 個のパートを {channels} チャンネルに統合し、FF9 の全トラックを再生します
 status.ff9.mergeUnavailable = {tracks} 個の FF9 トラックを配置できません: パートが時間的に重なり、動的な FF9 ドライバが必要です。最も忙しい 24 トラックを残しました
 status.ff9.noHostBank = アレンジ先の FF7 ホストバンクがないため、FF9 の音色をそのまま使います
+status.target.tracksNotHeld = この出力ドライバは {held} トラックまでです。曲は {tracks} トラックなので {extra} 個のパートは再生されません。FF8/FF9 出力を選ぶと保持されます。
 
 
 transport.play.hint = 再生 (Space)

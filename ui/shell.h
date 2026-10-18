@@ -914,6 +914,23 @@ class MainWindow : public QMainWindow {
   // The write itself, separated from the modal so the check and the click share one body: a check that set
   // `currentDriverId_` on its own could pass while the path a user takes did nothing.
   void onDriverChange(const QString& driverId);
+  // ============================================================================
+  // THE OUTPUT TARGET A LOADED SONG TARGETS (the user's rule, 2026-10-18; docs/86)
+  // ============================================================================
+  //
+  // "Every game's driver set should target its corresponding output target if it exists. If FF8 is loaded,
+  // FF8's output needs to be targeted. If FF7's song is input, it should be targeting the FF7 output.
+  // Currently there's no FF1 to 6 output driver (requires more work) but it should use the lowest target by
+  // default, so that would be FF7."
+  //
+  // `outputTargetForLoadedSong` is the rule; `applyOutputTarget` is the one write that puts a target in
+  // force (session id, export default, the Player's allocation policy and FF9's reserved-voice cursor).
+  // Every load path calls it before the Player is built, so playback, the VU meter and the export dialog
+  // cannot disagree about which driver is the output.
+  [[nodiscard]] std::string outputTargetForLoadedSong(const std::string& sourceDriverId) const;
+  // Does the target's allocation policy need the dynamic (lowest-priority) player? FF8/FF9 yes, FF7 no.
+  [[nodiscard]] bool outputTargetUsesDynamicAllocation(const std::string& driverId) const;
+  void applyOutputTarget(const std::string& driverId);
   // Why the metre field reads what it does, for the report: blank has two causes and they need different fixes.
   QString meterFieldDebug_;
   // The mixer's mute/solo semantics. Solo is expressed to the Player as "mute everything else" rather
@@ -1166,9 +1183,15 @@ class MainWindow : public QMainWindow {
   // driver this build can play.
   std::string driverId_ = "ff7";
   // THE OUTPUT DRIVER LAST CHOSEN IN THE EXPORT DIALOG (docs/83 §6). The session driver seeds it; a
-  // per-export override wins. xportPsfTo dispatches on it (ff7 = host-image patch, then the FF8/FF9
-  // data writers once their encoders are registered).
+  // per-export override wins. `exportPsfTo` dispatches on it (ff7 = host-image patch, else the FF8/FF9
+  // data writers).
   std::string psfOutputDriverId_ = "ff7";
+  // AN EXPLICIT OUTPUT-TARGET CHOICE THAT MUST WIN OVER THE SOURCE-DRIVEN RULE FOR THE NEXT LOAD. The Song
+  // List's output-driver combo (when the user moves it) and the headless `--output-driver` seam set it; the
+  // next `openSong`/ROM/NES load consumes it in `applyOutputTarget`. Empty is the normal state: then a load
+  // resolves its target from the song's own game. This is what keeps "load FF8 -> FF8 output" the default
+  // without making the user's deliberate "write this FF7 song with the FF9 driver" impossible.
+  std::string pendingOutputDriverId_;
   // THE DRIVER THE SEQUENCER IS IN — the Song Info pane's "Current Driver System" row, which its Change
   // button sets through `driver_change_dialog.h`. Only a `DriverStatus::Current` driver can be selected, so
   // this is always one this build can actually play, and `runningDriver()` resolves it before falling back.
