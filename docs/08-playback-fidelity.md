@@ -533,3 +533,29 @@ things and only one of them should be restored:
   match a fresh play-through. Any future test asserting play-vs-replay equality for a song with reverb
   is asserting something false; the modulation has that equality test and the reverb deliberately does
   not.
+## 8.13 The output rate is one number, and every live Player must be built at it
+
+The Preferences pane can set the WASAPI/ASIO stream to 44100, 48000 or 96000 Hz. The engine resolves that
+to one number - `Playback::audioRate_`, exposed as `Playback::audioSampleRate()` - and uses it for both
+halves of the contract: the rate the Player is constructed with, and the rate the device is opened at.
+`Playback::kSampleRate` (48000) remains only as the MCP offline render's rate; it is not the live rate.
+
+The Song List's four sandbox previews (NES, SNES, the FF7 folder branch and the FF8/FF9 branch) did not
+follow that rule: each built its Player at `Playback::kSampleRate`. With the output configured at 44100 Hz
+every preview rendered at 48000 and was replayed at 44100 - **8.84 % slow and flat**, reported as *"it's
+playing slower as if playing a 44100Hz song while the driver is 48000Hz"*. A sandbox Player's PCM is sent
+to the device with no resampling, so this is a pitch/tempo error, not a quality setting; and because the
+preview is still audible, no silence check could see it.
+
+Fixed by reading `playback_.audioSampleRate()` once at the top of `previewPlaySong` and building all four
+Players with it. `Player::sampleRate()` and `Playback::sandboxSampleRate()` expose the rate a preview
+*actually* renders at, and `--selftest-songlist-preview` asserts preview == engine rate for FF7, FF8 and
+FF9. The check pins 44100 Hz when the settings happen to say 48000, so it is falsifiable on any machine.
+Measured against the pre-fix build (`build-ui\ui\akseq-qt.exe`):
+
+| Configuration | Document | Before the fix | After the fix |
+|---|---|---|---|
+| 44100 Hz output | FF7 Prelude | `peak=4560 rate=48000/44100` **FAIL** | `peak=4591 rate=44100/44100` PASS |
+| 44100 Hz output | FF8 102 Balamb Garden | `peak=5433 rate=48000/44100` **FAIL** | `peak=5408 rate=44100/44100` PASS |
+| 44100 Hz output | FF9 105 Vivi's Theme | `peak=2362 rate=48000/44100` **FAIL** | `peak=2358 rate=44100/44100` PASS |
+| 96000 Hz output | all three | - | `rate=96000/96000` PASS |

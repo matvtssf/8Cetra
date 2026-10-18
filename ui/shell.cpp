@@ -7186,6 +7186,15 @@ void MainWindow::previewPlaySong(int row) {
 
   stopSongListPreview();
 
+  // THE PREVIEW MUST RENDER AT THE RATE THE DEVICE PLAYS AT, and there is exactly one place that knows it:
+  // `Playback::audioSampleRate()`. The four branches below each build their own sandbox Player, and every
+  // one used to pass `Playback::kSampleRate` (48000) - a constant that is now only the MCP offline render's
+  // rate. A sandbox Player's PCM goes to the device with no resampling, so the moment the configured output
+  // is not 48000 the preview plays at the wrong speed: measured 2026-10-18 with the output at 44100 Hz, all
+  // three document sets rendered at 48000 and played 8.84 % slow and flat (the user's "it's playing a bit
+  // slower"). Reading the engine's rate HERE, once, is what keeps the four branches from drifting apart.
+  const unsigned previewSampleRate = playback_.audioSampleRate();
+
   // If main transport is playing, pause it so preview is clearly audible
   if (playback_.isPlaying()) {
     playback_.pause();
@@ -7241,7 +7250,7 @@ void MainWindow::previewPlaySong(int row) {
     std::shared_ptr<const akseq::play::AkaoBank> bank =
         akseq::codec::nes::buildNesBankForImport(nesBank);
     akseq::play::PlayerOptions options;
-    options.sampleRate = Playback::kSampleRate;
+    options.sampleRate = previewSampleRate;
     options.bank = bank;
     options.image = flattened_;
     options.loop = true;
@@ -7277,7 +7286,7 @@ void MainWindow::previewPlaySong(int row) {
       bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
     }
     akseq::play::PlayerOptions options;
-    options.sampleRate = Playback::kSampleRate;
+    options.sampleRate = previewSampleRate;
     options.bank = bank;
     options.image = flattened_;
     options.loop = true;
@@ -7378,7 +7387,7 @@ void MainWindow::previewPlaySong(int row) {
       return;
     }
     akseq::play::PlayerOptions options;
-    options.sampleRate = Playback::kSampleRate;
+    options.sampleRate = previewSampleRate;
     options.bank = bank;
     // THE HOST IMAGE, NOT THE FF8/FF9 IMAGE: that is what `openSong` hands the Player once these imports
     // are loaded (the FF7 host in `flattened_`), and the converted stream has no 0xEC drum kits, so this
@@ -7412,7 +7421,7 @@ void MainWindow::previewPlaySong(int row) {
     }
   }
   akseq::play::PlayerOptions options;
-  options.sampleRate = Playback::kSampleRate;
+  options.sampleRate = previewSampleRate;
   options.bank = bank;
   options.image = program.value.image;
   options.playbackSeconds = playbackSeconds;
@@ -7442,6 +7451,20 @@ void MainWindow::stopSongListPreview() {
 
 std::vector<std::string> MainWindow::songListPreviewSelfTest() {
   std::vector<std::string> out;
+
+  // THE PREVIEW MUST RENDER AT THE RATE THE DEVICE PLAYS AT. A sandbox Player receives its rate from its
+  // caller, and the four preview branches used to pass the stale `Playback::kSampleRate` (48000) instead of
+  // the engine's configured rate: with the output at 44100 Hz the preview played 8.84 % slow and flat - the
+  // user's report on 2026-10-18. The check PINS a rate that differs from that constant so it is falsifiable
+  // even on a machine whose settings happen to say 48000: if the engine is already at 48000 it is moved to
+  // 44100 for the run, which is the same `setAudioOutput` + load path Preferences uses. The app exits at the
+  // end of this check, so the change is not restored - and a rate change here cannot invalidate the rate
+  // assertion itself, which compares each preview against `engineRate`, not against the settings file.
+  akseq::audio::AudioOutputDesc testOutput = playback_.audioOutputDesc();
+  const unsigned configuredRate = playback_.audioSampleRate();
+  const unsigned engineRate = configuredRate == 48000 ? 44100u : configuredRate;
+  testOutput.sampleRate = engineRate;
+  playback_.setAudioOutput(testOutput);
 
   struct DriverCase {
     const char* driver;
@@ -7502,20 +7525,26 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     // THE PEAK IS THE VERDICT. The user's report is a SILENCE report, so `isSandboxPlaying` alone would
     // call a Player whose bank resolves to nothing a success - the exact shape of check AGENTS.md §5
     // records being worthless. Two seconds covers the intro of every fixture here, and the render runs on
-    // this thread, so the measurement cannot race the device.
-    const int peak =
-        playback_.debugRenderSandboxPeak(static_cast<int>(Playback::kSampleRate) * 2);
+    // this thread, so the measurement cannot race the device. The SETTINGS-ONLY failure is the rate half:
+    // a preview can be audible and still play at the wrong speed, which is what this check exists to catch.
+    const unsigned previewRate = playback_.sandboxSampleRate();
+    const int peak = playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2);
     const bool playing = playback_.isSandboxPlaying();
     const int started = playback_.sandboxPlayCount() - playsBefore;
     stopSongListPreview();
 
     char line[512];
-    const bool pass = playing && started == 1 && peak > 0;
-    std::snprintf(line, sizeof(line), "songlist preview %s: started=%d playing=%d peak=%d %s",
-                  testCase.driver, started, playing ? 1 : 0, peak,
-                  pass ? "PASS: the preview produced audio"
-                       : (started == 0 ? "FAIL: the preview never reached the player"
-                                       : "FAIL: the preview started but rendered silence"));
+    const bool rateOk = previewRate == engineRate;
+    const bool pass = playing && started == 1 && peak > 0 && rateOk;
+    std::snprintf(line, sizeof(line),
+                  "songlist preview %s: started=%d playing=%d peak=%d rate=%u/%u %s", testCase.driver,
+                  started, playing ? 1 : 0, peak, previewRate, engineRate,
+                  pass ? "PASS: the preview produced audio at the output rate"
+                       : (started == 0
+                              ? "FAIL: the preview never reached the player"
+                              : (!rateOk ? "FAIL: the preview renders at a different rate than the output, "
+                                           "so it plays at the wrong speed"
+                                         : "FAIL: the preview started but rendered silence")));
     out.push_back(line);
   }
   return out;

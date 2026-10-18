@@ -743,6 +743,11 @@ bool Playback::isSandboxPlaying() const {
   return sandboxPlaying_.load(std::memory_order_relaxed);
 }
 
+unsigned Playback::sandboxSampleRate() {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  return sandboxPlayer_ != nullptr ? sandboxPlayer_->sampleRate() : 0u;
+}
+
 int Playback::debugRenderSandboxPeak(int frames) {
   if (frames <= 0) return 0;
   // THE SAME MUTEX THE DEVICE CALLBACK TRY-LOCKS. It does not block on it (a missed buffer is inaudible),

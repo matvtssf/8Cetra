@@ -130,10 +130,15 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   // exercised without a mouse - and "not previewing" is a SILENCE report, so the check has to measure
   // rendered audio rather than the playing flag. It opens and previews one song from the FF7, FF8 and
   // FF9 fixture folders and prints the sandbox play count and the peak sample for each.
+  //
+  // THE RATE IS PART OF THE CHECK, because a preview can be audible and still wrong: the sandbox Players
+  // were built at the stale `Playback::kSampleRate` (48000) while the engine and device ran at the
+  // configured output rate, which with 44100 Hz plays 8.84 % slow and flat (reported 2026-10-18). The
+  // check pins 44100 Hz when the settings say 48000 and prints `rate=<preview>/<output>` per driver.
   opts.songListPreviewOption = QCommandLineOption(
       QStringLiteral("selftest-songlist-preview"),
       QStringLiteral("Preview a song from the FF7, FF8 and FF9 fixture folders through the song list's "
-                     "own preview, print the measured audio peak, then exit."));
+                     "own preview, print the measured audio peak and render rate, then exit."));
   parser.addOption(opts.songListPreviewOption);
   opts.playOption = QCommandLineOption(QStringLiteral("play"),
                                 QStringLiteral("Start playback immediately (for a headless check)."));

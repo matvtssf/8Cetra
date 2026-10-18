@@ -661,6 +661,10 @@ class MainWindow : public QMainWindow {
   // cannot see: the reported state was a preview that claimed nothing was playing because the FF7 decoder
   // refused the image, and any fix that reached `playSandbox` with a bank resolving to silence would look
   // identical to a working one without it.
+  //
+  // THE RENDER RATE IS THE OTHER HALF, and it is checked against the engine's output rate rather than a
+  // constant: a preview Player built for 48000 while the device plays 44100 is audible and plays 8.84 %
+  // slow and flat, which no silence check and no screenshot can see (reported 2026-10-18).
   [[nodiscard]] std::vector<std::string> songListPreviewSelfTest();
 
   // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider

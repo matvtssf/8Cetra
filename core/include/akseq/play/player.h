@@ -715,6 +715,12 @@ class Player {
     ringOutRequested_.store(true, std::memory_order_relaxed);
   }
   [[nodiscard]] bool ringingOut() const noexcept { return ringOutActive_.load(std::memory_order_relaxed); }
+  // THE RATE THIS PLAYER RENDERS AT, fixed at construction from `PlayerOptions::sampleRate`. A caller that
+  // feeds these samples to a device must use the same rate, because the two cannot negotiate: a Player built
+  // for 48000 whose PCM is consumed at 44100 plays 8.84 % slow and flat. Exposed so a check can assert that
+  // a preview player agrees with the engine's output rate instead of trusting the call site that built it -
+  // the Song List preview hard-coded 48000 and was audibly slow whenever the configured output was 44100.
+  [[nodiscard]] unsigned sampleRate() const noexcept { return sampleRate_; }
   // How long this player will render for, which a ring-out extends. Distinct from totalSeconds(), which
   // is the SONG's length and does not change: the extra frames are tail, not music.
   [[nodiscard]] double renderSeconds() const noexcept {

@@ -45,6 +45,12 @@ namespace akseq::ui {
 
 class Playback {
  public:
+  // THE MCP OFFLINE RENDER'S FIXED RATE - NOT THE LIVE ONE. Live audio (the transport, the auditions and the
+  // Song List sandbox previews) runs at `audioSampleRate()`, resolved from the user's audio settings, and
+  // every live Player must be constructed with THAT. Using this constant for a live Player is a pitch/tempo
+  // error rather than a cosmetic difference: measured 2026-10-18, with the output configured at 44100 Hz a
+  // preview built at 48000 played 8.84 % slow and flat. The only remaining caller is the headless
+  // `akseq_render` seam, which writes the rate it used into the WAV header it produces.
   static constexpr unsigned kSampleRate = 48000;
 
   Playback();
@@ -316,6 +322,14 @@ class Playback {
   [[nodiscard]] int sandboxPeak() const {
     return sandboxPeak_.load(std::memory_order_relaxed);
   }
+  // A CHECK HOOK: the rate the currently-playing sandbox preview was built at, or 0 when nothing is
+  // playing. It exists because the preview Player is constructed by the caller, and a caller that hands it a
+  // rate other than `audioSampleRate()` produces audio the device plays at the wrong speed. That is not a
+  // hypothetical: the Song List preview hard-coded 48000 while the engine and device ran at the configured
+  // rate (measured 2026-10-18: settings 44100 Hz, preview 48000 Hz, 8.84 % slow and flat), so the check that
+  // verifies previews has to read the rate the preview actually renders at, not the rate it was supposed to.
+  // Non-const because it takes the sandbox lock; a check calls it on the GUI thread.
+  [[nodiscard]] unsigned sandboxSampleRate();
   // A CHECK HOOK: render `frames` from the sandbox preview on the calling thread and return the peak
   // sample (0 when nothing is playing). It advances the preview, so the caller must be done with it.
   //
