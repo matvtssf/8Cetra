@@ -46,6 +46,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -378,6 +379,11 @@ class InstrumentMappingDialog : public QDialog {
 
   [[nodiscard]] QString tooltipFor(int snesId) const;
 
+  // THE MAPPING THE ACCEPT BUTTONS WOULD RETURN, for the gated check. It runs the SAME collect pass the two
+  // buttons run, so "the mapping result carries the dropdown's choice" is checked on the code path a user
+  // takes rather than on a second derivation that could agree with a broken widget.
+  [[nodiscard]] std::map<int, int> mappingForCheck();
+
   // THE TRANSPOSE THE USER SET FOR A ROW, in semitones; 0 for a row that does not exist. Read back rather
   // than inferred, so a caller - or a check - can ask the dialog what it is about to return.
   [[nodiscard]] int transposeFor(int snesId) const;
@@ -426,6 +432,18 @@ class InstrumentMappingDialog : public QDialog {
   std::map<int, QCheckBox*> noiseBoxes_;
   // WHICH ROWS GET ONE, as the caller named them.
   std::set<int> noiseFlagRows_;
+  // THE PROGRAM THE USER SELECTED FOR A ROW, read through the DATA KEY (`Qt::UserRole`) so the filter proxy -
+  // which reshuffles the visible rows - cannot split the choice from the value it stands for.
+  // `std::nullopt` = no valid data (a broken item model); -1 = the "no suggestion" placeholder.
+  //
+  // ONE IMPLEMENTATION, THREE READERS: the mapping readback (`collectResult`), the OUTPUT preview
+  // (`startPreview`) and the gated demo's text/data/audio comparison. They disagreed once: after the filter
+  // rebuild each item's program was stored with `QStandardItem::setData()`'s DEFAULT role, which is
+  // `Qt::UserRole + 1`, while `QComboBox::currentData()` reads `Qt::UserRole` -- so the data read back invalid,
+  // the OUTPUT preview fell back to the row's SOURCE program and the mapping stored every row's identity while
+  // the dropdown showed the target's program. That is the user's "the play button for the output samples
+  // doesn't play what's listed in the dropdown".
+  [[nodiscard]] std::optional<int> chosenProgramFor(int snesId) const;
   // READ THE WIDGETS INTO THE RESULT: the one pass both accept buttons use, so the mapping and the transpose
   // they return cannot drift apart - and the same pass the Cancel check exercises.
   void collectResult();

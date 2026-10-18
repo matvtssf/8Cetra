@@ -1212,7 +1212,14 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     auto* source = new QStandardItemModel(combo);
     for (int i = 0; i < combo->count(); ++i) {
       auto* item = new QStandardItem(combo->itemText(i));
-      item->setData(ff7ProgValues[static_cast<std::size_t>(i)]);
+      // THE ROLE IS NOT THE DEFAULT, AND THAT WAS THE DEFECT. `QStandardItem::setData(value)` defaults to
+      // `Qt::UserRole + 1`, while `QComboBox::currentData()` (and `itemData`) read `Qt::UserRole` - so every
+      // rebuilt item's program was invisible to both readers: `currentData()` came back invalid, the OUTPUT
+      // preview fell back to the row's SOURCE program (the user: "the play button for the output samples
+      // doesn't play what's listed in the dropdown") and `collectResult` stored an identity mapping for every
+      // row. The program MUST live under the role `currentData()` reads; the filter proxy only reshuffles
+      // rows, so data-keying also keeps a narrowed list from mis-mapping a choice.
+      item->setData(ff7ProgValues[static_cast<std::size_t>(i)], Qt::UserRole);
       const QVariant tip = combo->itemData(i, Qt::ToolTipRole);
       if (tip.isValid()) item->setToolTip(tip.toString());
       source->appendRow(item);
@@ -1449,42 +1456,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // left on the "no suggestion" placeholder is OMITTED from the mapping rather than stored as a guess:
   // the converter then applies its own default for that program, which is the behaviour the mapping had
   // before for an unknown id, but here it is a state the user chose on purpose and can see.
-  const auto collect = [this]() {
-    result_.mapping.clear();
-    result_.transpose.clear();
-    result_.keepNoiseFlag = true;
-    // THE REVERB ROW IS PART OF THE SAME ANSWER, read here so the two accept buttons cannot disagree about it
-    // either: -1 stays -1 for a caller that built no row, and 0 is "none", which the shell turns into "no
-    // per-track ReverbOn" rather than a preset the user did not ask for.
-    if (reverbBox_ != nullptr) result_.reverbType = reverbBox_->currentData().toInt();
-    // THE FF8 CONSOLIDATION CHECKBOX is part of the same answer: it changes what the conversion does to the
-    // track list, so it has to be read by BOTH accept buttons exactly like the mapping is.
-    if (mergeTracksBox_ != nullptr) result_.mergeEmptyParts = mergeTracksBox_->isChecked();
-    for (auto& [snesId, combo] : combos_) {
-      // DATA-KEYED, NOT ROW-KEYED: the selected item carries its program under Qt::UserRole, so the
-      // instrument filter (which reshuffles the dropdown's rows) cannot mis-map a choice. No
-      // selection at all is an invalid variant; the placeholder row carries -1 and is left OUT of the
-      // mapping on purpose - the converter applies its own default for that program.
-      const QVariant chosen = combo->currentData();
-      if (!chosen.isValid()) {
-        result_.mapping[snesId] = snesId;
-      } else if (chosen.toInt() >= 0) {  // < 0 is the placeholder: no suggestion
-        result_.mapping[snesId] = chosen.toInt();
-      }
-      // THE TRANSPOSE IS READ IN THE SAME PASS, for the same reason the mapping is: the two are one answer
-      // about one row, and a second pass is a second chance for them to disagree.
-      const auto box = transpose_.find(snesId);
-      if (box != transpose_.end() && box->second != nullptr) {
-        box->second->interpretText();
-        result_.transpose[snesId] = box->second->value();
-      }
-      // AND THE NOISE CHECKBOX, read in the same pass: ONE flag for the whole dialog, because there is one      // noise channel — false as soon as any of its rows is unchecked.
-      const auto noiseBox = noiseBoxes_.find(snesId);
-      if (noiseBox != noiseBoxes_.end() && noiseBox->second != nullptr && !noiseBox->second->isChecked()) {
-        result_.keepNoiseFlag = false;
-      }
-    }
-  };
+  //
+  // THE PASS IS A MEMBER (`collectResult`) rather than a lambda local to this constructor, because the gated
+  // check must read the SAME answer the buttons return: a check that re-derived the mapping could agree with
+  // the audio while the result the import consumes was wrong. See its definition below the constructor.
+  const auto collect = [this]() { collectResult(); };
 
   // THE FF8 CONSOLIDATION OPTION, above the action bar. Checked by default, because a static conversion
   // otherwise has to drop tracks in a song that has more than 24 of them; the user's words: "merge tracks
@@ -1563,6 +1539,56 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // from this constructor is what produced the misleading `pressed=1 peak=0`.
 }
 
+// THE ACCEPT BUTTONS' ONE READ PASS, as a member so the gated check can read the SAME answer instead of
+// re-deriving it: a second derivation is a second chance to disagree with the audio, which this modal has now
+// produced twice (the "input plays the 12.5% pulse" defect and the output/data-role one).
+void InstrumentMappingDialog::collectResult() {
+  result_.mapping.clear();
+  result_.transpose.clear();
+  result_.keepNoiseFlag = true;
+  // THE REVERB ROW IS PART OF THE SAME ANSWER, read here so the two accept buttons cannot disagree about it
+  // either: -1 stays -1 for a caller that built no row, and 0 is "none", which the shell turns into "no
+  // per-track ReverbOn" rather than a preset the user did not ask for.
+  if (reverbBox_ != nullptr) result_.reverbType = reverbBox_->currentData().toInt();
+  // THE FF8 CONSOLIDATION CHECKBOX is part of the same answer: it changes what the conversion does to the
+  // track list, so it has to be read by BOTH accept buttons exactly like the mapping is.
+  if (mergeTracksBox_ != nullptr) result_.mergeEmptyParts = mergeTracksBox_->isChecked();
+  for (const auto& [snesId, combo] : combos_) {
+    (void)combo;
+    // DATA-KEYED, NOT ROW-KEYED: the selected item carries its program under Qt::UserRole, so the
+    // instrument filter (which reshuffles the dropdown's rows) cannot mis-map a choice. This is the same
+    // read the OUTPUT preview makes - see `chosenProgramFor`. No selection at all is a broken item model;
+    // the placeholder row carries -1 and is left OUT of the mapping on purpose - the converter applies its
+    // own default for that program.
+    const std::optional<int> chosen = chosenProgramFor(snesId);
+    if (!chosen.has_value()) {
+      result_.mapping[snesId] = snesId;
+    } else if (*chosen >= 0) {  // < 0 is the placeholder: no suggestion
+      result_.mapping[snesId] = *chosen;
+    }
+    // THE TRANSPOSE IS READ IN THE SAME PASS, for the same reason the mapping is: the two are one answer
+    // about one row, and a second pass is a second chance for them to disagree.
+    const auto box = transpose_.find(snesId);
+    if (box != transpose_.end() && box->second != nullptr) {
+      box->second->interpretText();
+      result_.transpose[snesId] = box->second->value();
+    }
+    // AND THE NOISE CHECKBOX, read in the same pass: ONE flag for the whole dialog, because there is one
+    // noise channel -- false as soon as any of its rows is unchecked.
+    const auto noiseBox = noiseBoxes_.find(snesId);
+    if (noiseBox != noiseBoxes_.end() && noiseBox->second != nullptr && !noiseBox->second->isChecked()) {
+      result_.keepNoiseFlag = false;
+    }
+  }
+}
+
+// THE ANSWER THE ACCEPT BUTTONS WOULD RETURN, for the gated demo. It runs `collectResult` - the buttons' own
+// pass - so the check covers the readback the import consumes, not just the preview's local derivation.
+std::map<int, int> InstrumentMappingDialog::mappingForCheck() {
+  collectResult();
+  return result_.mapping;
+}
+
 // WHERE THE AUDITION PLAYS, AND WHEN THE GATED CHECK RUNS.
 //
 // `setPlayback` is the first moment the dialog is BOTH fully constructed AND actually wired: the shell
@@ -1629,15 +1655,13 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   // WHICH PROGRAM. The output column previews what this row is ABOUT to become; a row left on the "no
   // suggestion" placeholder previews the converter's own default for that program, which is what will
   // actually play after the import - so the button never auditions something the mapping will not do.
-  const auto selectedOutputProgram = [this, snesId]() -> int {
-    const auto it = combos_.find(snesId);
-    if (it == combos_.end() || it->second == nullptr) return -1;
-    // DATA-KEYED like the readback: the item carries its program (the placeholder carries -1), so
-    // the instrument filter cannot split the row from the value it selects.
-    const QVariant chosen = it->second->currentData();
-    if (!chosen.isValid()) return -1;
-    return chosen.toInt();  // -1 is the "no suggestion" placeholder: no chosen program
-  };
+  //
+  // THE CHOICE IS READ THROUGH ONE IMPLEMENTATION (`chosenProgramFor`), the same one the accept buttons'
+  // readback uses. It used to be a local lambda reading `currentData()` directly, which is how this path and
+  // the readback could both be fooled by a widget whose data lived under the wrong role: the reported
+  // "the play button for the output samples doesn't play what's listed in the dropdown".
+  const std::optional<int> chosenProgram = chosenProgramFor(snesId);
+  const bool hasChosenProgram = chosenProgram.has_value() && *chosenProgram >= 0;
   int program = snesId;
   // ...UNLESS THE CALLER SAID WHICH PROGRAM THIS ROW'S SOURCE VOICE IS. The NES mapper's rows are numbered for
   // the user, while its bank answers (voice, instrument) program numbers, so the row's own id is not a program
@@ -1646,15 +1670,13 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
     program = wanted->second;
   }
   if (output) {
-    const int chosen = selectedOutputProgram();
-    if (chosen >= 0) program = chosen;
+    if (hasChosenProgram) program = *chosenProgram;
   } else if (borrowed) {
     // THE INPUT COLUMN BORROWING THE TARGET BANK must NOT ask for its own sample id: an FF4 sample id is
     // not an FF7 program, so it would sound whatever that number happens to map to in the FF7 bank. The
     // row's chosen mapping IS the honest thing to audition there, and the row's SNES id is the last resort
     // when nothing has been chosen - the same fallback the output column uses.
-    const int chosen = selectedOutputProgram();
-    program = chosen >= 0 ? chosen : snesId;
+    program = hasChosenProgram ? *chosenProgram : snesId;
   }
   // THE IMAGE GOES WITH THE BANK THAT ANSWERED, not with the column: the drum kits (0xEC) live in the
   // sequence overlay, so the FF7 image is only meaningful beside the FF7 bank, and an empty image is what
@@ -1809,13 +1831,76 @@ void InstrumentMappingDialog::runPreviewDemo() {
     press(rowId, false);
     stopPreview();
   }
-  // ...and the output column once, on the first row that has one, which is what this always did.
+  // THE OUTPUT COLUMN, EVERY ROW, ON THE THREE READS THE USER'S REPORT EXPOSED. *"The play button for the
+  // output samples doesn't play what's listed in the dropdown"* is precisely a disagreement between the TEXT a
+  // user reads, the DATA KEY the widget carries and the PROGRAM the preview renders - so all three are read
+  // independently here and compared, instead of the old single-row "it made a sound" press. A check that only
+  // pressed the first row's button passed while that button played the row's SOURCE program.
+  std::map<int, int> textPrograms;
+  int outputRowsChecked = 0;
+  int outputRowsFailed = 0;
+  for (const auto& [rowId, button] : outputPlay_) {
+    if (button == nullptr || combos_.count(rowId) == 0) continue;
+    ++outputRowsChecked;
+    const std::optional<int> dataProgram = chosenProgramFor(rowId);
+    // THE TEXT PROMISES a program as its leading "<number>: " prefix; the placeholder carries none.
+    int textProgram = -1;
+    {
+      const QString text = combos_[rowId]->currentText();
+      const int colon = text.indexOf(QLatin1Char(':'));
+      bool ok = false;
+      if (colon > 0) textProgram = text.left(colon).trimmed().toInt(&ok);
+      if (!ok) textProgram = -1;
+    }
+    textPrograms[rowId] = textProgram;
+    const bool dataMatchesText = textProgram >= 0
+                                     ? (dataProgram.has_value() && *dataProgram == textProgram)
+                                     : (!dataProgram.has_value() || *dataProgram < 0);
+    press(rowId, true);  // prints the per-row "map preview output ..." line
+    const int renderedProgram = lastPreviewProgram_;
+    stopPreview();
+    const bool audioMatchesText = textProgram < 0 || renderedProgram == textProgram;
+    if (dataMatchesText && audioMatchesText) continue;
+    ++outputRowsFailed;
+    std::fprintf(stderr,
+                 "map preview check: FAIL output row %d %s: text says program %d, data key says %s, the button "
+                 "rendered program %d\n",
+                 rowId, rowLabels_.count(rowId) != 0 ? rowLabels_.at(rowId).toUtf8().constData() : "?",
+                 textProgram,
+                 dataProgram.has_value() ? std::to_string(*dataProgram).c_str() : "INVALID",
+                 renderedProgram);
+  }
+  std::fprintf(stderr,
+               "map preview check: output dropdown text vs data key vs rendered program on %d row(s): %d "
+               "mismatch(es) -> %s\n",
+               outputRowsChecked, outputRowsFailed, outputRowsFailed == 0 ? "PASS" : "FAIL");
+
+  // ...AND THE READBACK, through the accept buttons' own pass. The mapping the import will consume must carry
+  // the program the dropdown lists; the data-role defect stored every row's SOURCE id instead, which made the
+  // whole modal a no-op even before the audition was considered.
+  const std::map<int, int> readback = mappingForCheck();
+  int readbackChecked = 0;
+  int readbackFailed = 0;
+  for (const auto& [rowId, textProgram] : textPrograms) {
+    const int wanted = textProgram >= 0 ? textProgram : rowId;  // a placeholder keeps the driver default
+    const auto it = readback.find(rowId);
+    const int got = it != readback.end() ? it->second : -999;
+    ++readbackChecked;
+    if (got == wanted) continue;
+    ++readbackFailed;
+    std::fprintf(stderr,
+                 "map preview check: FAIL readback row %d: the mapping stores program %d, the dropdown lists "
+                 "%d\n",
+                 rowId, got, wanted);
+  }
+  std::fprintf(stderr,
+               "map preview check: accept-button readback carries the dropdown's choice on %d row(s): %d "
+               "mismatch(es) -> %s\n",
+               readbackChecked, readbackFailed, readbackFailed == 0 ? "PASS" : "FAIL");
+
+  // The first output row, for the two flag A/Bs below.
   const int outputRow = !outputPlay_.empty() ? outputPlay_.begin()->first
                                              : (!combos_.empty() ? combos_.begin()->first : -1);
-  if (outputRow >= 0) {
-    press(outputRow, true);
-    stopPreview();
-  }
 
   // ===================== THE OUTPUT COLUMN'S TWO FLAGS, MEASURED =====================
   //
@@ -1919,6 +2004,21 @@ QString InstrumentMappingDialog::tooltipFor(int snesId) const {
   const auto it = combos_.find(snesId);
   if (it == combos_.end() || it->second == nullptr) return QString();
   return it->second->toolTip();
+}
+
+// THE PROGRAM THE USER SELECTED, read through the role the item model stores it under. ONE implementation for
+// the accept buttons' readback (`collectResult`), the OUTPUT preview (`startPreview`) and the gated demo's
+// three-way comparison, so the three cannot disagree about which program a row carries.
+std::optional<int> InstrumentMappingDialog::chosenProgramFor(int snesId) const {
+  const auto it = combos_.find(snesId);
+  if (it == combos_.end() || it->second == nullptr) return std::nullopt;
+  // DATA-KEYED, not row-keyed: the filter proxy reshuffles the visible rows, so an INDEX cannot name a
+  // program. `currentData()` reads Qt::UserRole, so the item model MUST store the program under that same
+  // role - it stored it under QStandardItem's default (Qt::UserRole + 1) between the filter rebuild and this
+  // fix, which is the reported "the play button for the output samples doesn't play what's listed".
+  const QVariant chosen = it->second->currentData();
+  if (!chosen.isValid()) return std::nullopt;
+  return chosen.toInt();  // -1 is the "no suggestion" placeholder
 }
 
 }  // namespace akseq::ui
