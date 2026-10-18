@@ -697,18 +697,12 @@ int main(int argc, char** argv) {
       }
     }
     if (mcpPort > 0) {
-      // The trace rings are enabled with the server and only with it: an ordinary run must not pay for a
-      // diagnostic nobody asked for.
-      if (akseq::mcp::DebugSeam* seam = akseq::mcp::makeShellDebugSeam(&window); seam != nullptr) {
-        seam->setTraceEnabled(true);
-        if (!akseq::mcp::start(mcpPort, seam)) {
-          // A seam that cannot start must not stop the product from running, so this is a warning with the
-          // reason on stdout and the application carries on.
-          std::fprintf(stderr, "akseq-mcp: failed to start on port %d (see stdout)\n", mcpPort);
-        }
-        // The seam is owned by the server for the life of the process; there is one and it outlives every
-        // job, so it is deliberately not deleted here (the reference implementation's contract too).
-      }
+      // THE WINDOW OWNS THE SEAM. It has already applied the stored switch in its constructor; this
+      // call pushes the command line's port through the SAME members, so the flag and the settings
+      // file converge on one listener path instead of racing two. The seam's own rules are unchanged:
+      // the trace rings are enabled only with the server, and a seam that cannot start is a warning
+      // rather than a failure to launch.
+      window.startMcpFromCommandLine(mcpPort);
       QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { akseq::mcp::stop(); });
     }
   }

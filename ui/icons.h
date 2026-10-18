@@ -22,6 +22,10 @@ enum class SidebarIcon {
   Sequencer,    // note blocks on a grid
   Mml,          // a text cursor in a line
   Samples,      // a waveform
+  // THE GEAR THAT OPENS PREFERENCES, pinned to the BOTTOM of the rail rather than in the tab column:
+  // it is not a view of the song, it is a property of the application, and the rail's own order is the
+  // views'. The user asked for it by name — "add a gear icon at the bottom of the side bar".
+  Gear,
   Songs = SongList,  // backwards compatibility
 };
 

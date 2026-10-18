@@ -73,7 +73,8 @@
 
 #include <akseq/audio/audio_output.h>
 
-#include "audio_stats.h"
+#include "audio_backends.h"
+#include <akseq/audio/audio_stats.h>
 #include "ring_buffer.h"
 
 #include <atomic>
@@ -101,17 +102,15 @@
 namespace akseq::audio {
 namespace {
 
-// Defined at the end of this file, beside the backend it bridges to (declared publicly in
-// audio_stats.h). Forward-declared here so WasapiOutput can be implemented against it.
-extern "C" void akseq_audio_fill_stats(void* output, akseq::audio::AudioStats* out);
-
 // ---------------------------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------------------------
 
 constexpr unsigned kChannels = 2;
+// The DEFAULT sample width. The width is a setting now (`AudioOutputDesc::bitsPerSample`), so this
+// is the fallback rather than a constant the stream is pinned to; the block alignment that follows
+// from it is computed per stream.
 constexpr unsigned kBitsPerSample = 16;
-constexpr unsigned kBlockAlign = kChannels * (kBitsPerSample / 8);
 
 // REFERENCE_TIME is in 100 ns units.
 constexpr REFERENCE_TIME kOneSecond = 10'000'000;
@@ -275,6 +274,10 @@ class WasapiOutput final : public AudioOutput {
   bool allocateEndpointBuffer(std::string& error);
   bool startThread(std::string& error);
   bool reapFinishedThread();
+  // Copies `produced` frames of the int16 scratch into the endpoint buffer in the negotiated width,
+  // and fills the rest of `frames` with silence. Always writes a COMPLETE buffer: the device has
+  // already been told how much it is getting, so a short write would be a dropout.
+  void writeEndpointFrames(BYTE* endpointBuffer, std::size_t produced, std::size_t frames) noexcept;
   // Joins and releases a thread that stop() left in place because it had not exited. Returns false while
   // it is still running, in which case nothing may be started or freed.
   bool reapStuckThreadLocked();
@@ -308,6 +311,30 @@ class WasapiOutput final : public AudioOutput {
   UINT32 deviceBufferFrames_ = 0;
   UINT32 padding_ = 0;
   std::size_t descRingFrames_ = 8192;
+  // The negotiated stream format. Kept as numbers rather than read back from the WAVEFORMATEX,
+  // because the format struct may be the device's mix format on the converted path while these two
+  // still describe what WE asked for and what the write path has to produce.
+  unsigned rate_ = 44100;
+  unsigned bits_ = 16;
+  std::size_t blockAlign_ = 4;  // channels * bytes per sample
+  // The period the user asked for, in frames; 0 means "the backend chooses".
+  unsigned requestedBufferFrames_ = 0;
+  // True when the stream was opened in EXCLUSIVE mode, which only "High" quality attempts.
+  bool exclusive_ = false;
+  // "High" quality was requested and exclusive mode was refused. The stream still starts — shared
+  // mode is a correct stream, only a different path to the device — and the reason is reported
+  // instead of being swallowed, because a setting that silently does nothing is worse than no
+  // setting at all.
+  bool highFellBack_ = false;
+  std::string highFallbackReason_;
+  [[nodiscard]] std::string highFallbackMessage() const {
+    return "high quality was requested but " + highFallbackReason_ +
+           "; running in shared mode instead";
+  }
+  // The interleaved int16 block the ring is popped into before it is widened into the endpoint
+  // buffer. Allocated once, in the size the endpoint asked for, because this is the audio path.
+  std::vector<std::int16_t> scratch_;
+
   // ATOMIC, because `stop()` on the UI thread clears them while the device thread is reading them, and
   // clearing them is what makes the stream's callback unreachable BEFORE the caller destroys the object
   // it points at. A plain pointer here was an AddressSanitizer use-after-free: see stop().
@@ -349,18 +376,23 @@ WasapiOutput::~WasapiOutput() {
 
 // --- format ---------------------------------------------------------------------------------
 
-// Builds the exact format we want: 44.1 kHz stereo signed 16-bit. The ring is int16 interleaved, so
-// this is what the endpoint must accept for the no-resampling path.
-WAVEFORMATEXTENSIBLE wantedFormat(unsigned sampleRate, unsigned channels) {
+// Builds the exact format we want: stereo, at the requested rate, at the requested sample width.
+//
+// THE RING IS INT16 AND STAYS INT16. The source of every sample in this application is the SPU
+// mixer, which produces signed 16-bit; a 24-bit request widens what reaches the ENDPOINT (the device
+// genuinely runs a 24-bit stream) rather than inventing resolution the format does not have. The
+// widening happens in the write path, so the ring and the render callback are untouched by it.
+WAVEFORMATEXTENSIBLE wantedFormat(unsigned sampleRate, unsigned channels, unsigned bits) {
+  const unsigned width = (bits == 24) ? 24u : 16u;
   WAVEFORMATEXTENSIBLE wf = {};
   wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
   wf.Format.nChannels = static_cast<WORD>(channels);
   wf.Format.nSamplesPerSec = sampleRate;
-  wf.Format.wBitsPerSample = static_cast<WORD>(kBitsPerSample);
-  wf.Format.nBlockAlign = static_cast<WORD>(channels * (kBitsPerSample / 8));
+  wf.Format.wBitsPerSample = static_cast<WORD>(width);
+  wf.Format.nBlockAlign = static_cast<WORD>(channels * (width / 8));
   wf.Format.nAvgBytesPerSec = sampleRate * wf.Format.nBlockAlign;
   wf.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-  wf.Samples.wValidBitsPerSample = static_cast<WORD>(kBitsPerSample);
+  wf.Samples.wValidBitsPerSample = static_cast<WORD>(width);
   wf.dwChannelMask = (channels == 2) ? (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT) : 0;
   wf.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
   return wf;
@@ -389,7 +421,8 @@ std::string WasapiOutput::status() const {
     case State::Stopping: state = "stopping"; break;
   }
   std::string out = state;
-  out += " 44100Hz stereo s16";
+  out += " " + std::to_string(rate_) + "Hz stereo s" + std::to_string(bits_);
+  if (exclusive_) out += " (exclusive)";
   if (resampled_) out += " (device resampling via OS converter)";
   if (ring_ != nullptr) {
     out += " | ring " + std::to_string(ring_->capacityFrames()) + " frames";
@@ -479,15 +512,33 @@ bool WasapiOutput::openDevice(const AudioOutputDesc& desc, std::string& error) {
     return false;
   }
 
-  hr = enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
-  if (FAILED(hr)) {
-    if (hr == E_NOTFOUND || hr == ERROR_NOT_FOUND) {
-      error = "no default audio output device; a headless or session-0 machine has none, and this "
-              "is a normal case -- the app runs with the playhead and no sound";
-    } else {
-      error = "no default audio output device (" + hrText(hr) + ")";
+  // THE CHOSEN ENDPOINT, WHEN THE USER CHOSE ONE. An id that no longer resolves — the interface was
+  // unplugged, or the settings file came from another machine — is a REFUSAL and not a silent
+  // fall-through to the default device: playing through the speakers when the interface is gone is
+  // exactly the "where did my sound go?" bug this reports instead.
+  if (!desc.deviceId.empty()) {
+    const std::wstring wide(desc.deviceId.begin(), desc.deviceId.end());
+    hr = enumerator_->GetDevice(wide.c_str(), &device_);
+    if (FAILED(hr) || device_ == nullptr) {
+      error = "the audio output device this song was set to use is no longer available (" +
+              hrText(hr) + "); pick another in Preferences";
+      if (device_ != nullptr) {
+        device_->Release();
+        device_ = nullptr;
+      }
+      return false;
     }
-    return false;
+  } else {
+    hr = enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
+    if (FAILED(hr)) {
+      if (hr == E_NOTFOUND || hr == ERROR_NOT_FOUND) {
+        error = "no default audio output device; a headless or session-0 machine has none, and this "
+                "is a normal case -- the app runs with the playhead and no sound";
+      } else {
+        error = "no default audio output device (" + hrText(hr) + ")";
+      }
+      return false;
+    }
   }
 
   // IAudioClient3 where available (Windows 10 1607+ and a capable driver). The static_cast-free
@@ -511,20 +562,85 @@ bool WasapiOutput::openDevice(const AudioOutputDesc& desc, std::string& error) {
 }
 
 bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& error) {
-  // Stereo, 16-bit, and the caller's rate (the default is the SPU's 44100, and that is the rate the
-  // whole path is built around). `channels` is deliberately pinned to 2: the ring, the block
-  // alignment and the silence padding all assume interleaved stereo, and pretending otherwise would
-  // be a rate/channel bug waiting to happen. The interface says "do not resample unless forced",
-  // so the rate is not silently corrected either -- a mismatch is reported.
-  const unsigned rate = desc.sampleRate == 0 ? 44100u : desc.sampleRate;
-  const WAVEFORMATEXTENSIBLE want = wantedFormat(rate, kChannels);
-  negotiatedRate_.store(rate, std::memory_order_relaxed);
+  // Stereo, at the caller's rate and the caller's sample width. `channels` is deliberately pinned to
+  // 2: the ring, the render callback and the silence padding all assume interleaved stereo, and
+  // pretending otherwise would be a channel bug waiting to happen.
+  //
+  // THE THREE SETTINGS THIS FUNCTION OWNS:
+  //   * the RATE — 44100 (the SPU's own), 48000 or 96000 from the preferences. Zero means 44100.
+  //   * the WIDTH — 16 or 24 bits. The ring stays int16; a 24-bit stream is widened in the write path.
+  //   * the PERIOD — `desc.bufferFrames`, clamped to what the endpoint accepts.
+  // Quality decides the MODE: Normal is shared, High tries exclusive first and falls back, saying so.
+  rate_ = desc.sampleRate == 0 ? 44100u : desc.sampleRate;
+  bits_ = (desc.bitsPerSample == 24) ? 24u : 16u;
+  blockAlign_ = static_cast<std::size_t>(kChannels) * (bits_ / 8);
+  requestedBufferFrames_ = desc.bufferFrames;
+  exclusive_ = false;
+
+  const WAVEFORMATEXTENSIBLE want = wantedFormat(rate_, kChannels, bits_);
+  negotiatedRate_.store(rate_, std::memory_order_relaxed);
   negotiatedChannels_.store(kChannels, std::memory_order_relaxed);
 
   const DWORD baseFlags =
       AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST;
 
-  // The clean path: the endpoint takes our native format, so nothing resamples.
+  // The period the endpoint is asked for. A requested frame count is converted to REFERENCE_TIME;
+  // with no request the long-standing 100 ms shared-mode default is kept, which is what every
+  // caller before the preferences existed got.
+  const auto periodFor = [this](unsigned frames) {
+    if (frames == 0 || rate_ == 0) return kRequestedBufferDuration;
+    REFERENCE_TIME period = static_cast<REFERENCE_TIME>(kOneSecond) * frames / rate_;
+    return period <= 0 ? kRequestedBufferDuration : period;
+  };
+  const REFERENCE_TIME requestedPeriod = periodFor(requestedBufferFrames_);
+
+  // ---------------------------------------------------------------------------------------------
+  // "High" quality: EXCLUSIVE mode first.
+  //
+  // What it buys is real and worth stating: the device runs its own clock at exactly our format, so
+  // nothing in the operating system touches the samples and the period is the driver's own smallest.
+  // What it costs is also real: exclusive mode fails when another application holds the endpoint, and
+  // Windows stops the shared mix for the duration. That is why it is a setting and not the default,
+  // and why a refusal falls through to the shared path with a message rather than failing the start.
+  // ---------------------------------------------------------------------------------------------
+  if (desc.quality == AudioQuality::High) {
+    WAVEFORMATEX* closestExclusive = nullptr;
+    const HRESULT support = client_->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &want.Format,
+                                                       &closestExclusive);
+    if (closestExclusive != nullptr) ::CoTaskMemFree(closestExclusive);
+    if (support == S_OK) {
+      // In exclusive mode the buffer duration and the periodicity are BOTH the device period and
+      // must be equal; a zero periodicity is rejected.
+      HRESULT hrx = client_->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, baseFlags, requestedPeriod,
+                                        requestedPeriod, &want.Format, nullptr);
+      if (hrx == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+        UINT32 frames = 0;
+        if (SUCCEEDED(client_->GetBufferSize(&frames)) && frames != 0) {
+          const REFERENCE_TIME aligned =
+              static_cast<REFERENCE_TIME>(kOneSecond) * frames / rate_;
+          hrx = client_->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, baseFlags, aligned, aligned,
+                                    &want.Format, nullptr);
+        }
+      }
+      if (SUCCEEDED(hrx)) {
+        exclusive_ = true;
+        resampled_ = false;
+        setMessage("exclusive mode: the device clock runs at " + std::to_string(rate_) + " Hz, so "
+                   "nothing is resampled in the operating system");
+        return true;
+      }
+      // AUDCLNT_E_DEVICE_IN_USE / EXCLUSIVE_MODE_NOT_ALLOWED / UNSUPPORTED_FORMAT all land here.
+      // The shared path below is the fallback, and `highFellBack` makes the message say so.
+      highFellBack_ = true;
+      highFallbackReason_ = "exclusive mode was refused (" + hrText(hrx) + ")";
+    } else {
+      highFellBack_ = true;
+      highFallbackReason_ = "this endpoint does not accept " + std::to_string(rate_) + " Hz " +
+                            std::to_string(bits_) + "-bit in exclusive mode";
+    }
+  }
+
+  // The clean shared path: the endpoint takes our native format, so nothing resamples.
   //
   // ppClosestMatch MUST be non-NULL in SHARED mode. Passing nullptr makes IsFormatSupported return
   // E_POINTER (0x80004003) as soon as the format is not natively accepted, which is the normal case
@@ -538,9 +654,12 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
   if (nativeAccepted) {
     if (closest != nullptr) ::CoTaskMemFree(closest);
     resampled_ = false;
-    hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, kRequestedBufferDuration, 0,
+    hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, requestedPeriod, 0,
                              &want.Format, nullptr);
-    if (SUCCEEDED(hr)) return true;
+    if (SUCCEEDED(hr)) {
+      if (highFellBack_) setMessage(highFallbackMessage());
+      return true;
+    }
 
     if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
       // Legitimate: re-align the period. Recover the aligned duration from the buffer size.
@@ -550,20 +669,24 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
             static_cast<REFERENCE_TIME>(kOneSecond * frames / want.Format.nSamplesPerSec);
         hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, aligned, 0, &want.Format,
                                  nullptr);
-        if (SUCCEEDED(hr)) return true;
+        if (SUCCEEDED(hr)) {
+          if (highFellBack_) setMessage(highFallbackMessage());
+          return true;
+        }
       }
     }
-    error = "the audio engine refused 44.1 kHz stereo 16-bit (" + hrText(hr) + ")";
+    error = "the audio engine refused " + std::to_string(rate_) + " Hz stereo " +
+            std::to_string(bits_) + "-bit (" + hrText(hr) + ")";
     return false;
   }
 
   // ---------------------------------------------------------------------------------------------
-  // 44.1 kHz is not natively accepted. This is the common case: shared mode mixes to the device's
+  // Our rate is not natively accepted. This is the common case: shared mode mixes to the device's
   // rate and most endpoints run at 48 kHz (this machine: 48000 Hz / 2ch / 32-bit float).
   //
   // AUDIT UI-17: there used to be a second, contradictory paragraph here claiming the resample path
   // played 8.9% fast and was "NOT yet wired in". The shipped code below is the fix it described: our own
-  // 44.1 kHz format is passed to Initialize with AUTOCONVERTPCM, so the engine converts from 44.1 kHz and
+  // format is passed to Initialize with AUTOCONVERTPCM, so the engine converts from it and
   // pitch/tempo are correct (measured 1.0855x when the mix format was passed instead -- that is the bug,
   // not this path). The old text is removed rather than left to contradict the code.
   // ---------------------------------------------------------------------------------------------
@@ -575,8 +698,8 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
     if (chosen == nullptr) {
       HRESULT hrm = client_->GetMixFormat(&chosen);
       if (FAILED(hrm) || chosen == nullptr) {
-        error = "the device does not accept 44.1 kHz and it proposed no alternative (" +
-                hrText(hrm) + ")";
+        error = "the device does not accept " + std::to_string(rate_) +
+                " Hz and it proposed no alternative (" + hrText(hrm) + ")";
         return false;
       }
     }
@@ -589,31 +712,32 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
     //
     // AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM means "the engine converts FROM the format given here TO
     // the mix format". Passing the mix format therefore declares there is nothing to convert, and
-    // the engine then consumes our frames at the DEVICE's cadence while we produce them at 44.1 kHz
+    // the engine then consumes our frames at the DEVICE's cadence while we produce them at our rate
     // — measured at 1.0855x against a wall clock, about a semitone and a half sharp.
     //
     // Passing our own format is what makes the converter engage: 44 100 of our frames per second in,
     // 48 000 device frames per second out, at the correct pitch and tempo. The device's proposed
     // closest match is still what we report and what the buffer alignment is computed from.
     const std::string convertedNote =
-        "device does not accept 44.1 kHz in shared mode; the Windows audio engine is converting "
-        "from our 44.1 kHz stereo 16-bit stream, so pitch and tempo stay correct.";
+        "device does not accept " + std::to_string(rate_) + " Hz in shared mode; the Windows audio "
+        "engine is converting from our " + std::to_string(rate_) + " Hz stereo " +
+        std::to_string(bits_) + "-bit stream, so pitch and tempo stay correct.";
 
-    hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, kRequestedBufferDuration, 0,
+    hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, requestedPeriod, 0,
                              &want.Format, nullptr);
     if (SUCCEEDED(hr)) {
-      setMessage(convertedNote);
+      setMessage(highFellBack_ ? (convertedNote + " | " + highFallbackReason_) : convertedNote);
       return true;
     }
     if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
       UINT32 frames = 0;
       if (SUCCEEDED(client_->GetBufferSize(&frames)) && frames != 0) {
         const REFERENCE_TIME aligned =
-            static_cast<REFERENCE_TIME>(kOneSecond * frames / want.Format.nSamplesPerSec);
+            static_cast<REFERENCE_TIME>(kOneSecond) * frames / rate_;
         hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, aligned, 0,
                                  &want.Format, nullptr);
         if (SUCCEEDED(hr)) {
-          setMessage(convertedNote);
+          setMessage(highFellBack_ ? (convertedNote + " | " + highFallbackReason_) : convertedNote);
           return true;
         }
       }
@@ -660,6 +784,10 @@ bool WasapiOutput::allocateEndpointBuffer(std::string& error) {
   std::size_t capacity = descRingFrames_ > kMinRingFrames ? descRingFrames_ : kMinRingFrames;
   ring_ = std::make_unique<SampleRing>(capacity, kChannels);
 
+  // The scratch block the ring is popped into. `framesAvailable` can never exceed the endpoint
+  // buffer, so this is the exact upper bound and it is allocated ONCE, off the audio path.
+  scratch_.assign(static_cast<std::size_t>(deviceBufferFrames_) * kChannels, 0);
+
   bufferEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
   if (bufferEvent_ == nullptr) {
     error = "could not create the audio buffer event (" + win32Text(::GetLastError()) + ")";
@@ -688,6 +816,41 @@ bool WasapiOutput::allocateEndpointBuffer(std::string& error) {
 }
 
 // --- the device thread ----------------------------------------------------------------------
+
+void WasapiOutput::writeEndpointFrames(BYTE* endpointBuffer, std::size_t produced,
+                                       std::size_t frames) noexcept {
+  if (endpointBuffer == nullptr) return;
+  if (bits_ == 24) {
+    // 16-bit source, 24-bit endpoint: place each sample at the TOP of its 24-bit word, which is the
+    // only widening that keeps full scale at full scale. The low byte is zero because the source has
+    // no information there - this is a format conversion, not invented resolution.
+    auto* dst = endpointBuffer;
+    const std::size_t limit = std::min(produced, frames);
+    for (std::size_t frame = 0; frame < limit; ++frame) {
+      for (unsigned ch = 0; ch < kChannels; ++ch) {
+        const auto value = static_cast<std::uint32_t>(
+            scratch_[frame * kChannels + ch]);
+        const std::uint32_t wide = (value & 0xFFFFu) << 8;
+        dst[0] = static_cast<BYTE>(wide & 0xFFu);
+        dst[1] = static_cast<BYTE>((wide >> 8) & 0xFFu);
+        dst[2] = static_cast<BYTE>((wide >> 16) & 0xFFu);
+        dst += 3;
+      }
+    }
+    if (limit < frames) {
+      std::memset(endpointBuffer + limit * blockAlign_, 0, (frames - limit) * blockAlign_);
+    }
+    return;
+  }
+
+  // 16-bit endpoint: the scratch IS the endpoint layout, so this is one contiguous copy. The tail
+  // is silence, which is what the underrun accounting already counted.
+  const std::size_t bytes = produced * blockAlign_;
+  if (bytes != 0) std::memcpy(endpointBuffer, scratch_.data(), bytes);
+  if (produced < frames) {
+    std::memset(endpointBuffer + bytes, 0, (frames - produced) * blockAlign_);
+  }
+}
 
 void WasapiOutput::deviceThreadMain() noexcept {
   // COM on this thread, MTA at the OS's request. The WASAPI event callback is delivered on an OS
@@ -803,15 +966,12 @@ void WasapiOutput::deviceThreadMain() noexcept {
       break;
     }
 
-    const std::size_t got =
-        ring_->popFrames(reinterpret_cast<std::int16_t*>(buffer), framesAvailable);
-    if (got != framesAvailable) {
-      // Always hand the device a COMPLETE buffer: the device has already been told how much it is
-      // getting, so the tail must be silence, not a short write. The silence is what the underrun
-      // accounting counted.
-      const std::size_t missing = framesAvailable - got;
-      std::memset(buffer + got * kBlockAlign, 0, missing * kBlockAlign);
-    }
+    // THE WIDENING HAPPENS HERE, not in the render callback. The ring is int16 because the SPU mixer
+    // is; a 24-bit endpoint consumes 3-byte samples, so the pop lands in the int16 scratch and is
+    // written out in the endpoint's own width. Everything is preallocated, so no branch of this
+    // allocates, locks or blocks.
+    const std::size_t got = ring_->popFrames(scratch_.data(), framesAvailable);
+    writeEndpointFrames(buffer, got, framesAvailable);
 
     const HRESULT hrr = renderClient_->ReleaseBuffer(framesAvailable, 0);
     if (FAILED(hrr)) {
@@ -876,6 +1036,9 @@ bool WasapiOutput::start(const AudioOutputDesc& desc, RenderFn render, void* use
   callbackErrors_.store(0, std::memory_order_relaxed);
   running_.store(false, std::memory_order_relaxed);
   resampled_ = false;
+  exclusive_ = false;
+  highFellBack_ = false;
+  highFallbackReason_.clear();
 
   if (render == nullptr) {
     setMessage("start() was called without a render callback");
@@ -1018,27 +1181,16 @@ bool WasapiOutput::reapStuckThreadLocked() {
 
 bool WasapiOutput::isRunning() const { return running_.load(std::memory_order_acquire); }
 
-// The bridge between the frozen interface pointer and the concrete backend. `WasapiOutput` is
-// private to this translation unit, so the app cannot name it; this plugin is what lets `app/` read
-// the counters without the frozen header carrying the type or the app doing a downcast.
-extern "C" void akseq_audio_fill_stats(void* output, akseq::audio::AudioStats* out) {
-  if (output == nullptr || out == nullptr) return;
-  auto* wasapi =
-      dynamic_cast<WasapiOutput*>(static_cast<akseq::audio::AudioOutput*>(output));
-  if (wasapi != nullptr) wasapi->fillStats(*out);
-}
-
 }  // namespace
 
-std::unique_ptr<AudioOutput> createAudioOutput() {
-  return std::make_unique<WasapiOutput>();
+// This backend's statistics reader, reached through `fillAudioStatsFrom` in `audio_backend.cpp`.
+// OUTSIDE the anonymous namespace on purpose: it is the one symbol another translation unit in this
+// layer resolves, and an internal-linkage copy would leave that caller with nothing to link to.
+void wasapiFillStats(AudioOutput* output, AudioStats* out) {
+  if (output == nullptr || out == nullptr) return;
+  if (auto* wasapi = dynamic_cast<WasapiOutput*>(output)) wasapi->fillStats(*out);
 }
 
-bool refreshAudioStats(AudioOutput* output, AudioStatsFn sink, void* user) {
-  AudioStats stats;
-  akseq_audio_fill_stats(output, &stats);
-  if (sink != nullptr) sink(user, stats);
-  return true;
-}
+std::unique_ptr<AudioOutput> makeWasapiOutput() { return std::make_unique<WasapiOutput>(); }
 
 }  // namespace akseq::audio

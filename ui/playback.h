@@ -34,6 +34,9 @@
 
 #include <QElapsedTimer>
 
+#include <akseq/audio/audio_output.h>
+#include <akseq/audio/audio_stats.h>
+
 namespace akseq::audio {
 class AudioOutput;
 }
@@ -179,9 +182,47 @@ class Playback {
   void setReverbSoloed(bool soloed);
   [[nodiscard]] bool reverbSoloed() const { return reverbSoloed_; }
   void setReverbWet(int percent);
+  // The level currently in force, as the Preferences pane's control needs to show it.
+  [[nodiscard]] int reverbWetPercent() const { return reverbWet_; }
 
   [[nodiscard]] const std::string& status() const { return status_; }
   [[nodiscard]] const std::string& bankName() const { return bankName_; }
+
+  // -----------------------------------------------------------------------------------------------
+  // THE AUDIO OUTPUT SETTINGS, from the Preferences pane.
+  //
+  // `setAudioOutput` STORES the desc and adopts its rate as the engine's render rate. It does NOT open
+  // a device on its own: a rate change means the Player has to be rebuilt at the new rate, and that is
+  // the caller's `load`. Stopping the old stream here (which it does, when the rate changed) is what
+  // makes the gap silent rather than out of tune.
+  //
+  // THE RATE IS NOT A COSMETIC SETTING. Every tick/frame conversion in this file uses it, and the
+  // Player is constructed with it, so a stream at 96 kHz whose Player rendered at 48 kHz would play at
+  // half speed. That is why the desc's rate and `audioRate_` are assigned together and why `startAudio`
+  // re-states the rate on the desc it hands the device.
+  void setAudioOutput(const akseq::audio::AudioOutputDesc& desc);
+  // THE APPLICATION WINDOW, FOR ASIO. An ASIO driver is handed an HWND at `init` and some drivers
+  // (the SSL interfaces among them) fail with ASE_HWMalfunction when they get the desktop window
+  // instead of the application's own — which reads as "hardware fault" for a driver that is simply
+  // being told the wrong thing. WASAPI ignores it. Not owned; null is legal and the backend falls
+  // back to the desktop window.
+  void setAudioWindowHandle(void* handle) { audioDesc_.windowHandle = handle; }
+  [[nodiscard]] const akseq::audio::AudioOutputDesc& audioOutputDesc() const { return audioDesc_; }
+  // The rate the engine is rendering at. Equal to `audioOutputDesc().sampleRate` except when that is 0
+  // ("the ASIO driver's own"), which is resolved to a concrete number here.
+  [[nodiscard]] unsigned audioSampleRate() const { return audioRate_; }
+  // The one-line description of the running stream, for the pane and the transport.
+  [[nodiscard]] std::string describeAudioStream() const;
+
+  // THE DEVICE'S OWN COUNTERS, so the transport can say "the audio is stuttering because this
+  // machine cannot keep up" instead of leaving the user to guess why the song crackles.
+  //
+  // `underruns` is the audible one: a device period that found no audio ready and had to be given
+  // silence. A user hearing that has a real problem and a fix (a larger buffer, a lower rate or
+  // quality), and the warning they get names both. Returns false when the backend cannot report at
+  // all — the portable stub, or no device — which is NOT the same as "no dropouts".
+  [[nodiscard]] bool audioStats(akseq::audio::AudioStats* out) const;
+
   // The parsed sample bank, so the instrument/sample panes can describe it. Null when no song has been
   // loaded or its image carried no bank. Exposed rather than copied because the bank is large and the
   // model is derived from it, not from a duplicate.
@@ -376,6 +417,10 @@ class Playback {
   qint64 interpAnchorNs_ = 0;
 
   std::unique_ptr<akseq::audio::AudioOutput> output_;
+  // The stream's configuration, from the Preferences pane. `audioRate_` is the resolved render rate
+  // (see `setAudioOutput`); it is the number BOTH the Player and the device are given.
+  akseq::audio::AudioOutputDesc audioDesc_;
+  unsigned audioRate_ = 48000;
   std::shared_ptr<const akseq::play::AkaoBank> bank_;
   // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
   // without a caller having to remember which call site it used.

@@ -73,6 +73,18 @@ int main() {
     a.notationZoom = 65;
     a.arrangementZoom = 130;
     a.loop = false;
+    a.audioDriver = "asio";
+    a.audioDeviceId = "SSL ASIO Driver 1";
+    a.audioSampleRate = 96000;
+    a.audioBits = 24;
+    a.audioBufferFrames = 256;
+    a.audioQuality = "high";
+    a.midiInput = "SSL 2+ MIDI";
+    a.midiOutput = "Microsoft GS Wavetable Synth";
+    a.mcpActive = true;
+    a.mcpPort = 4000;
+    a.vstBridgeEnabled = true;
+    a.vstBridgeInstallPath = "C:/Program Files/Common Files/VST3";
     const std::string text = formatSettings(a);
     const Settings b = parseSettings(text);
     check(b.locale == a.locale, "locale");
@@ -87,6 +99,21 @@ int main() {
     check(b.notationZoom == a.notationZoom, "notation zoom");
     check(b.arrangementZoom == a.arrangementZoom, "arrangement zoom");
     check(b.loop == a.loop, "loop");
+    // THE AUDIO OUTPUT, THE MCP SEAM AND THE VST SWITCH. Every one of these is a user choice the
+    // Preferences pane writes, so a field that does not round-trip is a setting that silently resets -
+    // which is the failure this check exists to catch.
+    check(b.audioDriver == a.audioDriver, "the audio driver id");
+    check(b.audioDeviceId == a.audioDeviceId, "the audio device id, spaces and all");
+    check(b.audioSampleRate == a.audioSampleRate, "the sample rate");
+    check(b.audioBits == a.audioBits, "the bit depth");
+    check(b.audioBufferFrames == a.audioBufferFrames, "the buffer size");
+    check(b.audioQuality == a.audioQuality, "the quality mode");
+    check(b.midiInput == a.midiInput, "the MIDI input name");
+    check(b.midiOutput == a.midiOutput, "the MIDI output name");
+    check(b.mcpActive == a.mcpActive, "the MCP switch");
+    check(b.mcpPort == a.mcpPort, "the MCP port");
+    check(b.vstBridgeEnabled == a.vstBridgeEnabled, "the VST bridge switch");
+    check(b.vstBridgeInstallPath == a.vstBridgeInstallPath, "the VST install path");
     check(b.diagnostics.empty(), "a file the app wrote reads back with no diagnostics");
     // Deterministic, so a file that has not changed does not show up as a diff.
     check(formatSettings(a) == text, "formatting is deterministic");
@@ -385,11 +412,52 @@ int main() {
     check(b.windowMaximized, "and so does the maximised flag");
   }
 
+  // THE AUDIO SETTINGS ARE VALIDATED, NOT TRUSTED. A hand-edited or truncated file can name a driver,
+  // a rate or a period this build has no path for; those values reach a device-open call where an
+  // impossible number is a failed start. The clamp must turn each back into a value the backend can
+  // actually be asked for.
+  {
+    Settings bad;
+    bad.audioDriver = "coreaudio";        // not a driver this build has
+    bad.audioQuality = "insane";          // not a mode
+    bad.audioBits = 20;                   // the write path implements 16 and 24
+    bad.audioSampleRate = 22050;          // not offered
+    bad.audioBufferFrames = 100;          // not on the ladder
+    bad.mcpPort = 80;                     // a privileged port the seam must not take
+    akseq::config::clampSettings(bad);
+    check(bad.audioDriver == "wasapi", "an unknown driver falls back to WASAPI");
+    check(bad.audioQuality == "normal", "an unknown quality falls back to Normal");
+    check(bad.audioBits == 16, "a width the write path cannot produce becomes 16");
+    check(bad.audioSampleRate == 44100, "an unoffered rate becomes 44100");
+    check(bad.audioBufferFrames == 0, "an off-ladder buffer becomes the backend default");
+    check(bad.mcpPort == 0, "a privileged MCP port is refused");
+
+    // The legitimate values must survive, or the clamp would erase every choice the pane makes.
+    Settings good;
+    good.audioDriver = "asio";
+    good.audioQuality = "high";
+    good.audioBits = 24;
+    good.audioSampleRate = 96000;
+    good.audioBufferFrames = 2048;
+    good.mcpPort = 3456;
+    // A rate of 0 means "the ASIO driver's own", which is a real choice and must survive too.
+    akseq::config::clampSettings(good);
+    check(good.audioDriver == "asio" && good.audioQuality == "high" && good.audioBits == 24 &&
+              good.audioSampleRate == 96000 && good.audioBufferFrames == 2048 &&
+              good.mcpPort == 3456,
+          "every legitimate audio choice survives the clamp");
+
+    Settings driverDefault;
+    driverDefault.audioDriver = "asio";
+    driverDefault.audioSampleRate = 0;
+    akseq::config::clampSettings(driverDefault);
+    check(driverDefault.audioSampleRate == 0, "rate 0 ('driver default') is a real value, not a bad one");
+  }
+
   // AUDIT 06 L-02: the mode key is detected while PARSING keys, not with a "timelineFit=" substring test.
   // A hand-edited file with spaces around '=' used to parse as true and then be forced false by the
   // inference; the literal text in a comment could also produce a false positive.
-  {
-    const Settings spaced = parseSettings("timelineFit = 1\ntimelinePixelsPerTick = 2.5\n");
+  {    const Settings spaced = parseSettings("timelineFit = 1\ntimelinePixelsPerTick = 2.5\n");
     check(spaced.timelineFit, "timelineFit=1 with spaces around '=' keeps the explicit value");
     check(std::abs(spaced.timelinePixelsPerTick - 2.5) < 1e-9, "the scale beside it parses");
     const Settings legacy = parseSettings("timelinePixelsPerTick=2.5\n");

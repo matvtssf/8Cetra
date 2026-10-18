@@ -23,6 +23,8 @@
 #include "timeline_scale.h"
 #include "playback.h"
 #include "theme.h"
+#include "help_dialogs.h"  // `PreferencesState` — what the preferences pane collects
+#include "mcp/akseq_debug_seams.h"  // the seam the MCP server is handed
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/nes/nes_rom.h"  // NesRomProbe / decodeNesRomSong — the NES ROM import path
@@ -471,6 +473,41 @@ class MainWindow : public QMainWindow {
   std::filesystem::path settingsPath_;
   // Resolve it once: the remembered path if there is one, else the first candidate.
   [[nodiscard]] std::filesystem::path activeSettingsPath();
+
+  // -------------------------------------------------------------------------------------------
+  // THE PREFERENCES PANE'S OWN STATE, as the session is actually running it.
+  //
+  // `audioSettings_` is what the device was opened with, not what the pane last showed, so the panel
+  // and the stream cannot disagree: a rate that failed to open is reported as the stream's error and
+  // the setting stays what it is. The MIDI port names are recorded even though nothing routes them
+  // yet, because the pane has to report the user's choice.
+  //
+  // The MCP fields are the SESSION's: `mcpActive_` is whether the seam was asked to run, and
+  // `mcpStatus_` is the server's own answer, which is what the pane displays.
+  akseq::audio::AudioOutputDesc audioSettings_;
+  std::string midiInputName_;
+  std::string midiOutputName_;
+  bool mcpActive_ = false;
+  int mcpPort_ = 0;
+  std::string mcpStatus_ = "not started";
+  bool vstBridgeEnabled_ = false;
+  std::string vstBridgeInstallPath_;
+  // The seam handed to the MCP server. Owned by the server for the life of the process once started,
+  // so it is deliberately not deleted here (see `ui/mcp/akseq_mcp.h`).
+  akseq::mcp::DebugSeam* mcpSeam_ = nullptr;
+  // Read the audio/MCP/VST half of the settings file into the members above and APPLY it. Called once
+  // at startup, before the first song is loaded, so the first stream is already the chosen one.
+  void applyPersistedPreferences();
+  // Start or stop the MCP seam to match `mcpActive_`/`mcpPort_`, and record what happened in
+  // `mcpStatus_`. Idempotent: the pane's Apply and the startup path both call it.
+  bool syncMcpServer();
+  // The state the Preferences pane opens with, assembled from the members above.
+  [[nodiscard]] PreferencesState preferencesState() const;
+  // Apply a state the pane returned. Restarts the audio device when the stream settings changed,
+  // re-applies the reverb level and locale, persists, and reports each step's outcome in the status
+  // line.
+  void applyPreferences(const PreferencesState& state);
+
   // Drive the follow across its three cases — well inside the body, past the right margin, and back before the
   // left one — and report what each did. Returns a printable summary.
   [[nodiscard]] std::string followSelfTest();
@@ -1004,6 +1041,12 @@ class MainWindow : public QMainWindow {
   // The New Song dialog, shared by the File menu and the Song panel's button so they cannot diverge.
   void openNewSongDialog();
   void openPreferencesDialog();
+ public:
+  // `--mcp-port N` PUSHES THE FLAG THROUGH THE SAME TWO MEMBERS THE PANE SETS, so there is one path to
+  // the listener rather than a second startup route that could disagree with the settings file. Called
+  // by `main` after the window exists; the constructor has already applied the stored switch.
+  void startMcpFromCommandLine(int port);
+ private:
   void openAboutDialog();
   void openHelpDialog();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
@@ -1265,6 +1308,39 @@ class MainWindow : public QMainWindow {
   // The effect rack's tabs: that Main is first and carries lanes, that every inserted effect got a tab
   // beside it, and that each of those tabs opens onto CONTENT rather than a blank page.
   [[nodiscard]] std::vector<std::string> effectRackSelfTest();
+  // THE PREFERENCES PANE AGAINST THE MACHINE. Checks that the pane's device list is the SAME list
+  // `akseq::audio::enumerateOutputDevices` returns — count and first label — for both WASAPI and (when
+  // this build carries it) ASIO. That is what makes "the pane shows real hardware, not placeholders" a
+  // measurement rather than a screenshot, and it is the one claim in this pane that a fabricated list
+  // would otherwise satisfy.
+  [[nodiscard]] std::vector<std::string> preferencesSelfTest();
+
+  // -------------------------------------------------------------------------------------------
+  // THE AUDIO HEALTH WARNING
+  //
+  // A stutter has two very different causes and the user sees only the symptom: the device never
+  // opened (a driver failure), or it opened and this machine cannot feed it fast enough (dropouts at
+  // too small a buffer). Both were silent before this pair; now both are said in a red status-bar
+  // readout that stays while the fault does and clears itself when it does not.
+  QLabel* audioAlert_ = nullptr;
+  QTimer* audioHealthTimer_ = nullptr;
+  // The counters at the previous poll, so a drop is read as a rate per second rather than a total.
+  std::uint64_t lastUnderruns_ = 0;
+  std::uint64_t lastOverruns_ = 0;
+  bool audioStatsPrimed_ = false;
+  // How many consecutive healthy polls have happened. The warning clears only after a few, so a
+  // warning that flickers between two dropouts is not re-shown and cleared every second.
+  int audioHealthyPolls_ = 0;
+  // The last fault text shown, so the label is only restyled/rewritten when it changes.
+  std::string lastAudioAlert_;
+  [[nodiscard]] bool checkAudioHealth();
+  void showAudioAlert(const QString& text);
+  void clearAudioAlert();
+  // The warning's own check: that it is wired, that its colour is the Theme's warning colour rather
+  // than a literal, that showing and clearing it drives the label's visibility, and that the numbers
+  // the sentence quotes are the device's negotiated ones. Reported by `--selftest-ui`.
+  [[nodiscard]] std::vector<std::string> audioWarningSelfTest();
+
   // One complete note TIME drag, driven through the notation's own pick-and-commit path. Exists because
   // `moveNoteStart` was tested with ZERO callers: the primitive was proven and the gesture was not.
   [[nodiscard]] std::vector<std::string> noteDragSelfTest();

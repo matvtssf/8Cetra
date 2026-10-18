@@ -16,7 +16,7 @@
 
 #include <akseq/audio/audio_output.h>
 
-#include "audio_stats.h"
+#include <akseq/audio/audio_stats.h>
 
 #include <memory>
 #include <string>
@@ -57,22 +57,20 @@ class NullOutput final : public AudioOutput {
   std::string error_;
 };
 
-// The same plugin entry point as the Windows backend defines; see audio_stats.h. Kept in the
-// anonymous namespace because `akseq_audio` is a static library, so internal linkage is enough and
-// the frozen interface gains nothing to keep stable.
-extern "C" void akseq_audio_fill_stats(void* output, AudioStats* out) {
-  if (output == nullptr || out == nullptr) return;
-  auto* nullOut = dynamic_cast<NullOutput*>(static_cast<AudioOutput*>(output));
-  if (nullOut != nullptr) nullOut->fillStats(*out);
-}
-
 }  // namespace
 
 std::unique_ptr<AudioOutput> createAudioOutput() { return std::make_unique<NullOutput>(); }
 
 bool refreshAudioStats(AudioOutput* output, AudioStatsFn sink, void* user) {
   AudioStats stats;
-  akseq_audio_fill_stats(output, &stats);
+  if (output == nullptr) {
+    // A null output has no backend to unwrap; the zeroed snapshot is the honest answer, and
+    // `available` stays false so the transport cannot report "0 dropouts" for a stream that does not
+    // exist.
+    if (sink != nullptr) sink(user, stats);
+    return true;
+  }
+  if (auto* nullOut = dynamic_cast<NullOutput*>(output)) nullOut->fillStats(stats);
   if (sink != nullptr) sink(user, stats);
   return true;  // "no device" is a successful report of no measurements; see `available`
 }

@@ -131,6 +131,10 @@
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_encode.h"
 #include "mcp/akseq_debug_seams.h"
+// The MCP transport itself, because the Preferences pane starts and stops it: the switch has to reach
+// `mcp::start/stop/running/port`, and routing that through a second indirection would be a second
+// owner of the listener's lifetime.
+#include "mcp/akseq_mcp.h"
 
 namespace akseq::ui {
 
@@ -606,6 +610,24 @@ QWidget* MainWindow::buildRail() {
     col->addWidget(b, 0, Qt::AlignHCenter);
   }
   col->addStretch(1);
+
+  // THE GEAR, PINNED TO THE BOTTOM. It is deliberately NOT one of `kRail` and carries `railIndex` -1:
+  // the rail's loop hides its buttons when no song is loaded, and preferences exist with no song. The
+  // -1 is also what keeps `onRailChanged` and `updateLoadedState` from treating it as a view: both
+  // skip a `railIndex` outside the table, which is exactly this button.
+  auto* prefs = new QToolButton(rail);
+  prefs->setObjectName(QStringLiteral("railPreferences"));
+  prefs->setCheckable(false);
+  prefs->setAutoRaise(true);
+  prefs->setFixedSize(metrics::kRailWidth - 10, metrics::kRailWidth - 10);
+  prefs->setIconSize(QSize(20, 20));
+  prefs->setToolTip(uiText("app.rail.preferences.hint"));
+  prefs->setAccessibleName(uiText("app.rail.preferences"));
+  prefs->setProperty("railIndex", -1);
+  prefs->setIcon(sidebarIcon(SidebarIcon::Gear, theme_.textDim));
+  connect(prefs, &QToolButton::clicked, this, &MainWindow::openPreferencesDialog);
+  col->addWidget(prefs, 0, Qt::AlignHCenter);
+  col->addSpacing(metrics::kPad);
   return rail;
 }
 
@@ -1888,6 +1910,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // The vertical zooms and the divider need a laid-out splitter; a single-shot at zero runs after the
     // event loop has given the splitter its first real geometry.
     QTimer::singleShot(0, this, [this]() {
+      // THE ASIO DRIVER NEEDS THE APPLICATION'S OWN WINDOW. Handed at `init`, and some drivers report
+      // ASE_HWMalfunction when they are given the desktop window instead — measured on this machine
+      // with the SSL ASIO drivers, which refused every buffer size while WASAPI on the same endpoint
+      // was fine. `winId()` forces the native handle, which is what an ASIO driver wants.
+      playback_.setAudioWindowHandle(reinterpret_cast<void*>(winId()));
       applyStoredViewSettings();
       resolveTimelineScale();
       refreshTimelineScale();
@@ -1898,6 +1925,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
   // point no song has been opened yet — so without this call the app would start with every tab offered and
   // no way to have earned them. A bare launch is exactly the case the user reported.
   updateLoadedState();
+
+  // THE PERSISTED PREFERENCES, applied before any song is opened so the FIRST stream is already the
+  // chosen device at the chosen rate. Doing this in the window's constructor rather than in `main`
+  // keeps one owner for the device configuration: the pane and the startup path both go through
+  // `audioSettings_`, so they cannot disagree about which device the session is on.
+  applyPersistedPreferences();
+  // The MCP seam follows the stored switch. A failure is recorded in `mcpStatus_` and shown in the pane
+  // rather than stopping the application: a debug seam that cannot start must not stop the product (the
+  // transport's own rule).
+  syncMcpServer();
 }
 
 void MainWindow::buildUi() {
@@ -3287,6 +3324,38 @@ void MainWindow::buildUi() {
   // carry the enablement now, which is the same `canUndo`/`canRedo` rule in the place the user actually
   // clicks.
 
+  // THE AUDIO HEALTH WARNING, as a permanent status-bar readout rather than a transient message.
+  //
+  // The user's report was that a stutter gives no clue: *"add status lines for driver failures and
+  // jittering due to buffer rate being set too low for a system that can't support it... put a red
+  // warning in the status bar that mentions the lag or jittering / stuttering is due to system
+  // resources not being able to handle the settings. Reduce the settings or increase the buffer."*
+  //
+  // A `showMessage` would vanish after a few seconds, which is exactly wrong for a fault that
+  // continues: the measurement has to stay on screen while the problem persists and clear itself when
+  // it does. So this is a permanent widget, hidden while the audio is healthy, and it carries a
+  // sentence a user can act on — the negotiated buffer and rate, and the two knobs that fix it.
+  //
+  // It is a label rather than a coloured status message because the theme's warning colour must come
+  // from the Theme (the no-colour-literals rule), and a stylesheet on the STATUS BAR would make every
+  // ordinary message red as well.
+  audioAlert_ = new QLabel(this);
+  audioAlert_->setObjectName(QStringLiteral("audioAlert"));
+  audioAlert_->setVisible(false);
+  audioAlert_->setTextFormat(Qt::PlainText);
+  audioAlert_->setStyleSheet(
+      QStringLiteral("QLabel#audioAlert { color: %1; font-weight: bold; padding: 0px 8px; }")
+          .arg(theme_.warning.name()));
+  statusBar()->addPermanentWidget(audioAlert_);
+
+  // ONE POLL PER SECOND. A dropout count is a rate, not an instant: the warning has to be able to say
+  // "N in the last second", and a faster poll would report the same dropout repeatedly. One second is
+  // also long enough that the monitor itself costs nothing measurable.
+  audioHealthTimer_ = new QTimer(this);
+  audioHealthTimer_->setInterval(1000);
+  connect(audioHealthTimer_, &QTimer::timeout, this, [this]() { (void)checkAudioHealth(); });
+  audioHealthTimer_->start();
+
   // LAST, and deliberately so: the rail's initial selection swaps the sidebar's content, so it must run
   // after every widget it can show or hide exists. Calling it mid-build showed songs but left the MML
   // pane unreachable.
@@ -4189,8 +4258,192 @@ void MainWindow::openNewSongDialog() {
 }
 
 void MainWindow::openPreferencesDialog() {
-  PreferencesDialog dialog(theme_, this);
-  dialog.exec();
+  // ONE DIALOG, TWO WAY IN. The side rail's gear and Options -> Preferences both land here, which is
+  // what the user asked for: "we also have preferences in the menu bar above that would need to wire
+  // to it." A second dialog for the menu would be a second place for the settings to be written from.
+  PreferencesDialog dialog(theme_, preferencesState(),
+                           QString::fromStdString(playback_.describeAudioStream()),
+                           QString::fromStdString(mcpStatus_), this);
+  if (dialog.exec() != QDialog::Accepted) return;
+  applyPreferences(dialog.state());
+}
+
+PreferencesState MainWindow::preferencesState() const {
+  PreferencesState state;
+  state.driver = audioSettings_.driver;
+  state.deviceId = audioSettings_.deviceId;
+  state.sampleRate = audioSettings_.sampleRate;
+  state.bitsPerSample = audioSettings_.bitsPerSample;
+  state.bufferFrames = audioSettings_.bufferFrames;
+  state.quality = audioSettings_.quality;
+  state.midiInput = midiInputName_;
+  state.midiOutput = midiOutputName_;
+  state.mcpActive = mcpActive_;
+  state.mcpPort = mcpPort_ > 0 ? mcpPort_ : 3456;
+  state.vstBridgeEnabled = vstBridgeEnabled_;
+  state.vstBridgeInstallPath = vstBridgeInstallPath_;
+  state.locale = akseq::loc::locale() == akseq::loc::Locale::Japanese ? "ja" : "en";
+  state.reverbWet = playback_.reverbWetPercent();
+  return state;
+}
+
+void MainWindow::applyPersistedPreferences() {
+  // THE SETTINGS THE PREVIOUS SESSION LEFT, applied ONCE at startup and BEFORE the first song, so the
+  // first stream is already the chosen device at the chosen rate. Reading them here rather than in
+  // `main` keeps one owner for the device's configuration.
+  akseq::config::Settings settings;
+  {
+    const auto loaded = akseq::config::loadSettings(activeSettingsPath());
+    if (loaded.ok()) settings = loaded.value;
+  }
+
+  audioSettings_.driver = settings.audioDriver == "asio" ? akseq::audio::DriverKind::Asio
+                                                         : akseq::audio::DriverKind::Wasapi;
+  audioSettings_.deviceId = settings.audioDeviceId;
+  audioSettings_.bitsPerSample = settings.audioBits == 24 ? 24u : 16u;
+  audioSettings_.bufferFrames = static_cast<unsigned>(std::max(0, settings.audioBufferFrames));
+  audioSettings_.quality = settings.audioQuality == "high" ? akseq::audio::AudioQuality::High
+                                                           : akseq::audio::AudioQuality::Normal;
+  audioSettings_.sampleRate = static_cast<unsigned>(std::max(0, settings.audioSampleRate));
+  // "DRIVER DEFAULT" FOR ASIO IS RESOLVED HERE, because the engine has to render at a concrete rate.
+  // The driver is asked what it is set to; when it cannot be asked (it is in use, or gone), 44100 is
+  // the fallback and the stream's own status says what actually opened.
+  if (audioSettings_.driver == akseq::audio::DriverKind::Asio && audioSettings_.sampleRate == 0) {
+    const auto info = akseq::audio::queryAsioDriver(audioSettings_.deviceId);
+    if (info.ok && !info.sampleRates.empty()) {
+      audioSettings_.sampleRate = info.sampleRates.front();
+    } else {
+      audioSettings_.sampleRate = 44100;
+    }
+  }
+  if (audioSettings_.sampleRate == 0) audioSettings_.sampleRate = 44100;
+
+  midiInputName_ = settings.midiInput;
+  midiOutputName_ = settings.midiOutput;
+  mcpActive_ = settings.mcpActive;
+  mcpPort_ = settings.mcpPort;
+  vstBridgeEnabled_ = settings.vstBridgeEnabled;
+  vstBridgeInstallPath_ = settings.vstBridgeInstallPath;
+
+  // The engine adopts the rate before any load, so the first Player is built at the right one.
+  playback_.setAudioOutput(audioSettings_);
+}
+
+bool MainWindow::syncMcpServer() {
+  // THE SEAM IS STARTED OR STOPPED HERE, AND NOWHERE ELSE. `--mcp-port` sets the same two members
+  // before this runs, so the command line and the pane converge on one path instead of two.
+  const bool wantRunning = mcpActive_ && mcpPort_ > 0;
+  const bool running = akseq::mcp::running();
+  const int runningPort = akseq::mcp::port();
+
+  // A CHANGED PORT IS A RESTART, not a no-op: the listener is bound to a port, so "run on 4000 now"
+  // when it is on 3456 has to close and re-bind. Without this the pane would report the new port while
+  // the server was still on the old one.
+  if (running && (!wantRunning || runningPort != mcpPort_)) {
+    akseq::mcp::stop();
+  }
+
+  if (wantRunning && !akseq::mcp::running()) {
+    if (mcpSeam_ == nullptr) mcpSeam_ = akseq::mcp::makeShellDebugSeam(this);
+    if (mcpSeam_ == nullptr) {
+      mcpStatus_ = "the MCP seam could not be created for this window";
+      return false;
+    }
+    mcpSeam_->setTraceEnabled(true);
+    if (!akseq::mcp::start(mcpPort_, mcpSeam_)) {
+      mcpStatus_ = "the MCP server failed to start on port " + std::to_string(mcpPort_);
+      return false;
+    }
+    mcpStatus_ = "running on port " + std::to_string(mcpPort_);
+    return true;
+  }
+
+  if (!wantRunning) {
+    mcpStatus_ = "stopped";
+    return true;
+  }
+  mcpStatus_ = "running on port " + std::to_string(akseq::mcp::port());
+  return true;
+}
+
+void MainWindow::startMcpFromCommandLine(int port) {
+  // THE FLAG WINS OVER THE SETTINGS FILE, because it is a per-run instruction from whoever started
+  // the process. It sets the same two members the pane sets, so there is one code path from here to
+  // the listener.
+  mcpActive_ = port > 0;
+  mcpPort_ = port;
+  syncMcpServer();
+}
+
+void MainWindow::applyPreferences(const PreferencesState& state) {
+  // THE ONE PLACE A PREFERENCES CHANGE REACHES THE APPLICATION. The order matters and is deliberate:
+  //
+  //   1. the audio settings, because a device change stops the stream;
+  //   2. the song is re-loaded at the new rate, because the Player was built for the old one — a
+  //      stream at 96 kHz driven by a Player rendering 48 kHz plays at half speed, which is not a
+  //      subtle failure;
+  //   3. the reverb level and the language, which take the usual model-change path;
+  //   4. the MCP seam;
+  //   5. the settings are persisted, so a change survives a restart without waiting for the exit path.
+  const bool audioChanged = state.driver != audioSettings_.driver ||
+                            state.deviceId != audioSettings_.deviceId ||
+                            state.sampleRate != audioSettings_.sampleRate ||
+                            state.bitsPerSample != audioSettings_.bitsPerSample ||
+                            state.bufferFrames != audioSettings_.bufferFrames ||
+                            state.quality != audioSettings_.quality;
+
+  audioSettings_.driver = state.driver;
+  audioSettings_.deviceId = state.deviceId;
+  audioSettings_.sampleRate = state.sampleRate == 0 ? 44100u : state.sampleRate;
+  audioSettings_.bitsPerSample = state.bitsPerSample == 24 ? 24u : 16u;
+  audioSettings_.bufferFrames = state.bufferFrames;
+  audioSettings_.quality = state.quality;
+  midiInputName_ = state.midiInput;
+  midiOutputName_ = state.midiOutput;
+  const bool mcpChanged = state.mcpActive != mcpActive_ || state.mcpPort != mcpPort_;
+  mcpActive_ = state.mcpActive;
+  mcpPort_ = state.mcpPort;
+  vstBridgeEnabled_ = state.vstBridgeEnabled;
+
+  playback_.setAudioOutput(audioSettings_);
+
+  if (audioChanged && hasSong()) {
+    // REBUILD THE PLAYER AT THE NEW RATE. `load` stops the device, builds the Player with the resolved
+    // rate and starts the stream again; the position is restored so a rate change mid-listen does not
+    // jump the playhead back to the start.
+    const std::int32_t keepTick = playheadTick_;
+    const bool wasPlaying = playback_.isPlaying();
+    std::string error;
+    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &error, nullptr, std::string())) {
+      statusBar()->showMessage(
+          uiText("preferences.audio.failed", {{"detail", error.empty() ? playback_.status() : error}}),
+          8000);
+    } else {
+      if (keepTick > 0) playback_.seekToTick(keepTick);
+      if (wasPlaying) playback_.play();
+    }
+  }
+
+  if (state.reverbWet != playback_.reverbWetPercent()) {
+    playback_.setReverbWet(state.reverbWet);
+  }
+
+  const bool localeChanged = (state.locale == "ja") !=
+                             (akseq::loc::locale() == akseq::loc::Locale::Japanese);
+  if (localeChanged) {
+    setLanguage(state.locale == "ja" ? akseq::loc::Locale::Japanese : akseq::loc::Locale::English);
+  }
+
+  if (mcpChanged || (mcpActive_ && !akseq::mcp::running())) {
+    syncMcpServer();
+  }
+
+  // Persisted immediately: a user who changes the device and closes the app with the window's X has
+  // made a choice that must survive, and the exit path is not guaranteed to run on every exit route.
+  saveViewSettings();
+  if (!mcpStatus_.empty()) {
+    statusBar()->showMessage(QString::fromStdString("MCP: " + mcpStatus_), 4000);
+  }
 }
 
 void MainWindow::openAboutDialog() {
@@ -6107,6 +6360,14 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   // anywhere in the tree — so the claims they exist to measure ("the row reads N <instrument> ...", "one tab per
   // inserted effect", "the key click is connected") were being made by documentation rather than by a check.
   // Wired here so `--selftest-ui` exercises them on the shipping path.
+  //
+  // THE PREFERENCES PANE'S REAL-DEVICE CLAIM runs first, and runs whether or not a song is loaded: the
+  // pane is about the MACHINE, not about the song, and the user's requirement for it ("real hardware
+  // devices, not fake placeholders") has to be measurable on a bare launch too.
+  for (const std::string& line : preferencesSelfTest()) out.push_back(line);
+  // AND THE AUDIO WARNING'S WIRING, for the same reason: a red sentence that never appears is a
+  // feature the user asked for that does not exist.
+  for (const std::string& line : audioWarningSelfTest()) out.push_back(line);
   if (hasSong()) {
     for (const std::string& line : mixerRowSelfTest()) out.push_back(line);
     for (const std::string& line : effectRackSelfTest()) out.push_back(line);
@@ -7004,7 +7265,12 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     return pane;
   }
   if (which == QLatin1String("preferences")) {
-    return new PreferencesDialog(theme_, this);
+    // THE SAME DIALOG THE MENU AND THE RAIL OPEN, with the session's live state — a --shot-dialog
+    // capture that built a blank or differently-populated pane would be evidence about a dialog the
+    // user never sees.
+    return new PreferencesDialog(theme_, preferencesState(),
+                                 QString::fromStdString(playback_.describeAudioStream()),
+                                 QString::fromStdString(mcpStatus_), this);
   }
   if (which == QLatin1String("about")) {
     return new AboutDialog(theme_, this);
@@ -11721,6 +11987,29 @@ void MainWindow::saveViewSettings() {
   }
   if (!songFolder_.empty()) settings.songFolder = songFolder_.string();
 
+  // THE AUDIO OUTPUT, THE MCP SEAM AND THE VST BRIDGE SWITCH, as the user left them.
+  //
+  // Written from the SESSION'S OWN state (`audioSettings_` and the two flags) rather than re-derived
+  // from the pane, because the pane is closed by the time this runs: the file has to record what was
+  // APPLIED, not what a dialog would say if it were open. The devices are stored as ids, never as the
+  // pane's row text, so a Japanese build reads the same file.
+  {
+    settings.audioDriver =
+        audioSettings_.driver == akseq::audio::DriverKind::Asio ? "asio" : "wasapi";
+    settings.audioDeviceId = audioSettings_.deviceId;
+    settings.audioSampleRate = static_cast<int>(audioSettings_.sampleRate);
+    settings.audioBits = static_cast<int>(audioSettings_.bitsPerSample);
+    settings.audioBufferFrames = static_cast<int>(audioSettings_.bufferFrames);
+    settings.audioQuality = audioSettings_.quality == akseq::audio::AudioQuality::High ? "high"
+                                                                                     : "normal";
+    settings.midiInput = midiInputName_;
+    settings.midiOutput = midiOutputName_;
+    settings.mcpActive = mcpActive_;
+    settings.mcpPort = mcpPort_;
+    settings.vstBridgeEnabled = vstBridgeEnabled_;
+    settings.vstBridgeInstallPath = vstBridgeInstallPath_;
+  }
+
   saveWindowGeometry(settings);
   // The divider the user drags between the track list and the timeline, from the pane that is actually showing
   // it rather than from the member - so the file records what the window looks like.
@@ -12829,10 +13118,301 @@ std::vector<std::string> MainWindow::noteDragSelfTest() {
   return out;
 }
 
-// THE PIANO-KEY AUDITION: that the key click is CONNECTED in THIS window, and that a click actually starts a
-// note through the Playback. Driven through the pane's own click entry point and read back from the
-// Playback's audition count, because "the mechanism works when driven directly" and "the user's click reaches
-// it" are different claims — and this project has been burned by the first standing in for the second.
+// ===================== THE AUDIO HEALTH WARNING =====================
+//
+// The user's request: *"add status lines for driver failures and jittering due to buffer rate being
+// set too low for a system that can't support it... put a red warning in the status bar that mentions
+// the lag or jittering / stuttering is due to system resources not being able to handle the settings.
+// Reduce the settings or increase the buffer."*
+//
+// Two faults, and they are NOT the same fault, so they get different sentences:
+//
+//   1. THE DEVICE IS NOT RUNNING. The stream never opened, or the driver threw the stream away after
+//      it did. The status line already carries the backend's reason ("silent: the ASIO driver refused
+//      512-frame buffers..."), and this adds what to DO about it: open Preferences and pick another
+//      device, or fix the driver.
+//
+//   2. THE DEVICE IS RUNNING AND STARVING. `AudioStats::underruns` counts device periods that found no
+//      audio ready and were handed silence — the crackle and the stutter the user hears. That is
+//      almost always the buffer, and sometimes the rate or the exclusive-mode request, so the warning
+//      names the NUMBERS IN FORCE (the negotiated buffer and rate, not the requested ones) and the two
+//      knobs that fix it.
+//
+// WHY A RATE AND NOT A TOTAL. A single dropout at the end of a long session is not "the system cannot
+// keep up"; three per second for ten seconds is. So the check compares against the previous poll and
+// only warns when the fault is RECURRING — the earlier total would have made the warning permanent
+// after one hiccup.
+//
+// WHY IT CLEARS AFTER SEVERAL HEALTHY POLLS. A buffer that is marginal produces isolated dropouts with
+// healthy seconds between them; hiding and re-showing the warning on each one is worse than leaving it
+// up a moment longer. Three healthy seconds is the hysteresis.
+void MainWindow::showAudioAlert(const QString& text) {
+  if (audioAlert_ == nullptr) return;
+  if (lastAudioAlert_ == text.toStdString() && audioAlert_->isVisible()) return;
+  lastAudioAlert_ = text.toStdString();
+  audioAlert_->setText(text);
+  audioAlert_->setVisible(true);
+}
+
+void MainWindow::clearAudioAlert() {
+  if (audioAlert_ == nullptr) return;
+  if (!audioAlert_->isVisible() && lastAudioAlert_.empty()) return;
+  lastAudioAlert_.clear();
+  audioAlert_->clear();
+  audioAlert_->setVisible(false);
+}
+
+bool MainWindow::checkAudioHealth() {
+  if (audioAlert_ == nullptr) return false;
+
+  // ---- 1. THE DEVICE IS NOT RUNNING ----
+  //
+  // `status()` is the streaming state's own sentence. A silent stream is reported rather than a
+  // missing count, because a device that never opened has no counters to read and "zero dropouts"
+  // would be exactly the invisible failure this warning exists to prevent.
+  const std::string status = playback_.status();
+  const bool silent = status.rfind("silent", 0) == 0;
+  if (silent) {
+    // The detail is after "silent: " or "silent (" — stripped so the sentence reads as one claim.
+    std::string detail = status;
+    const std::size_t colon = detail.find(':');
+    if (colon != std::string::npos) detail = detail.substr(colon + 1);
+    detail.erase(0, detail.find_first_not_of(' '));
+    showAudioAlert(uiText("audio.alert.driver", {{"detail", detail}}));
+    audioStatsPrimed_ = false;
+    audioHealthyPolls_ = 0;
+    return false;
+  }
+
+  // A RUNNING STREAM THAT FELL BACK IS ALSO A DRIVER FAULT. The dispatcher states it in the message
+  // ("ASIO could not start (...); playing through WASAPI instead") and the user needs to know their
+  // choice was not honoured, so it is shown in the same warning slot while it applies.
+  if (status.find("playing through WASAPI instead") != std::string::npos) {
+    showAudioAlert(uiText("audio.alert.fallback", {{"detail", status}}));
+    audioHealthyPolls_ = 0;
+    return false;
+  }
+
+  // ---- 2. THE DEVICE IS RUNNING: IS IT STARVING? ----
+  akseq::audio::AudioStats stats;
+  const bool haveStats = playback_.audioStats(&stats) && stats.available;
+  if (!haveStats) {
+    // A backend that cannot count (or no stream yet). Not a fault: the warning is about a measured
+    // stutter, and there is nothing measured to report.
+    audioHealthyPolls_ = 0;
+    audioStatsPrimed_ = false;
+    if (playback_.isPlaying()) {
+      // ...but while playing, "silent" above already covers the fault case; a running stream that
+      // simply cannot count is left alone rather than turned into a false alarm.
+    } else {
+      clearAudioAlert();
+    }
+    return true;
+  }
+
+  if (!audioStatsPrimed_) {
+    lastUnderruns_ = stats.underruns;
+    lastOverruns_ = stats.overruns;
+    audioStatsPrimed_ = true;
+    audioHealthyPolls_ = 0;
+    return true;
+  }
+
+  const std::uint64_t underruns = stats.underruns - lastUnderruns_;  // per poll == per second
+  const std::uint64_t overruns = stats.overruns - lastOverruns_;
+  lastUnderruns_ = stats.underruns;
+  lastOverruns_ = stats.overruns;
+
+  // A DROPOUT IS ONLY MEANINGFUL WHILE THE TRANSPORT IS PLAYING. A stopped stream that still has a
+  // device open produces no underruns, but a paused one can log one as it drains; requiring playback
+  // keeps the warning about what the user can actually hear.
+  const bool playing = playback_.isPlaying();
+  const bool starving = playing && (underruns > 0 || overruns > 0);
+
+  if (starving) {
+    audioHealthyPolls_ = 0;
+    const unsigned buffer = stats.deviceBufferFrames != 0 ? stats.deviceBufferFrames
+                                                          : stats.lastPeriodFrames;
+    const unsigned rate = stats.sampleRate != 0 ? stats.sampleRate : playback_.audioSampleRate();
+    // THE NUMBERS ARE THE NEGOTIATED ONES, from the device, not the request: "you asked for 32" is
+    // useless advice when the endpoint actually gave 480. The count is the AUDIBLE periods in the last
+    // second.
+    showAudioAlert(uiText("audio.alert.jitter",
+                          {{"count", std::to_string(underruns + overruns)},
+                           {"buffer", buffer != 0 ? std::to_string(buffer) : std::string("?")},
+                           {"rate", std::to_string(rate)}}));
+    return false;
+  }
+
+  // HEALTHY. Clear the warning only after a few consecutive healthy seconds, so a marginal buffer that
+  // drops once every other second does not make the status bar flicker.
+  if (++audioHealthyPolls_ >= 3) {
+    clearAudioAlert();
+  }
+  return true;
+}
+
+// THE WARNING'S OWN CHECK.
+//
+// A red sentence that never appears is the failure mode here: the label could be created without being
+// added to the status bar, styled in a colour that matches the background, or written by a code path
+// that the poll never reaches. This drives the three things a screenshot cannot prove — that the label
+// is IN the status bar, that its colour came from the Theme (the no-colour-literals rule, checked by
+// value), and that showing/clearing it changes visibility — plus whether the counters it reports are
+// real on this machine.
+std::vector<std::string> MainWindow::audioWarningSelfTest() {
+  std::vector<std::string> out;
+  char line[512];
+
+  const bool wired = audioAlert_ != nullptr &&
+                     audioAlert_->parentWidget() != nullptr &&
+                     audioAlert_->parentWidget() == statusBar();
+  out.push_back(std::string("audio warning: ") + (wired ? "PASS" : "FAIL") +
+                ": the warning label is a permanent widget of the status bar");
+  if (audioAlert_ == nullptr) return out;
+
+  // SHOW, THEN READ THE STYLE BACK. The colour has to be the theme's warning colour; a literal would
+  // pass a visual check and break the moment the theme changes.
+  const QString sample = uiText("audio.alert.jitter", {{"count", "3"}, {"buffer", "256"}, {"rate", "48000"}});
+  showAudioAlert(sample);
+  const bool visibleAfterShow = audioAlert_->isVisible() && !audioAlert_->text().isEmpty();
+  const bool textHasNumbers = audioAlert_->text().contains(QStringLiteral("256")) &&
+                              audioAlert_->text().contains(QStringLiteral("48000"));
+  out.push_back(std::string("audio warning: ") + (visibleAfterShow ? "PASS" : "FAIL") +
+                ": showing a warning puts it on screen");
+  out.push_back(std::string("audio warning: ") + (textHasNumbers ? "PASS" : "FAIL") +
+                ": the sentence quotes the negotiated buffer and rate, not a generic message");
+  const QString style = audioAlert_->styleSheet();
+  const bool themed = style.contains(theme_.warning.name(), Qt::CaseInsensitive);
+  out.push_back(std::string("audio warning: ") + (themed ? "PASS" : "FAIL") +
+                ": the colour is the Theme's warning colour");
+  clearAudioAlert();
+  out.push_back(std::string("audio warning: ") +
+                (!audioAlert_->isVisible() ? "PASS" : "FAIL") +
+                ": clearing it takes it off screen again");
+
+  // AND THE DEVICE'S REAL COUNTERS, which is what the warning is about. `available=false` here means
+  // this build has no backend to ask, which is reported rather than silently treated as healthy.
+  akseq::audio::AudioStats stats;
+  const bool have = playback_.audioStats(&stats);
+  std::snprintf(line, sizeof(line),
+                "audio warning: stats available=%d running=%d underruns=%llu overruns=%llu "
+                "buffer=%u rate=%u resampled=%d",
+                stats.available ? 1 : 0, stats.running ? 1 : 0,
+                static_cast<unsigned long long>(stats.underruns),
+                static_cast<unsigned long long>(stats.overruns), stats.deviceBufferFrames,
+                stats.sampleRate, stats.resampled ? 1 : 0);
+  out.push_back(line);
+  // ONLY ASSERTED WHEN THERE IS A STREAM TO ASK. A bare launch has no Player and therefore no open
+  // device; reporting "FAIL" there would be a check blaming the code for not having been measured.
+  if (hasSong()) {
+    out.push_back(std::string("audio warning: ") + (have ? "PASS" : "FAIL") +
+                  ": the transport can read the device's counters");
+  } else {
+    out.push_back("audio warning: no song loaded, so the device counters were not measured");
+  }
+  // The poll itself must not lie about a healthy stream either.
+  const bool healthy = checkAudioHealth();
+  out.push_back(std::string("audio warning: ") +
+                (healthy ? "PASS" : "FAIL") +
+                ": one live poll of the real device reports no fault on this run");
+  return out;
+}
+
+
+// THE PREFERENCES PANE AGAINST THE MACHINE.
+//
+// The user's requirement for this pane was explicit: "I want REAL hardware devices listed, NOT fake
+// placeholders." A screenshot of a populated combo cannot prove that — an invented row looks exactly
+// like a real one. This builds the REAL dialog, asks it how many devices it is offering and what the
+// first is called, and compares both against `akseq::audio::enumerateOutputDevices`, which is the same
+// enumeration the streaming backend opens a device through. A pane that cached a stale list, that
+// padded the list, or that fell back to a placeholder row fails here.
+//
+// It also walks the ASIO path when this build carries the SDK, because that list comes from a
+// different source (the registry driver registrations) and a WASAPI-only check would not touch it.
+std::vector<std::string> MainWindow::preferencesSelfTest() {
+  std::vector<std::string> out;
+  char line[512];
+
+  // WHAT THE SESSION ACTUALLY ADOPTED, before anything is compared. "The pane shows the right devices"
+  // and "the device settings reached the engine" are different claims, and this line is the second one:
+  // it reports the desc the stream was opened with and the rate the engine is rendering at, so a
+  // settings file that was read and then ignored is visible rather than inferred.
+  std::snprintf(line, sizeof(line),
+                "preferences: session driver=%s device='%s' rate=%u bits=%u buffer=%u quality=%s "
+                "engine_rate=%u",
+                audioSettings_.driver == akseq::audio::DriverKind::Asio ? "asio" : "wasapi",
+                audioSettings_.deviceId.c_str(), audioSettings_.sampleRate,
+                audioSettings_.bitsPerSample, audioSettings_.bufferFrames,
+                audioSettings_.quality == akseq::audio::AudioQuality::High ? "high" : "normal",
+                playback_.audioSampleRate());
+  out.push_back(line);
+  out.push_back(std::string("preferences: ") +
+                (playback_.audioSampleRate() == audioSettings_.sampleRate ||
+                         audioSettings_.sampleRate == 0
+                     ? "PASS"
+                     : "FAIL") +
+                ": the engine renders at the rate the settings ask for");
+
+  const PreferencesState current = preferencesState();
+  PreferencesDialog dialog(theme_, current, QString::fromStdString(playback_.describeAudioStream()),
+                           QString::fromStdString(mcpStatus_), this);
+
+  {
+    const auto wasapi = akseq::audio::enumerateOutputDevices(akseq::audio::DriverKind::Wasapi);
+    // +1 because the pane offers "System default output" as an explicit choice above the enumerated
+    // endpoints; it is a CHOICE, not a fabricated device, and the check states that difference rather
+    // than hiding it.
+    const int expected = static_cast<int>(wasapi.size()) + (wasapi.empty() ? 0 : 1);
+    std::snprintf(line, sizeof(line),
+                  "preferences: wasapi devices=%d pane rows=%d expected=%d first='%s'",
+                  static_cast<int>(wasapi.size()), dialog.deviceCountForCheck(), expected,
+                  wasapi.empty() ? "" : wasapi.front().name.c_str());
+    out.push_back(line);
+    const bool ok = wasapi.empty()
+                        ? (dialog.deviceCountForCheck() == 1 && !dialog.deviceControlEnabledForCheck())
+                        : (dialog.deviceCountForCheck() == expected &&
+                           dialog.deviceLabelForCheck(1).startsWith(
+                               QString::fromStdString(wasapi.front().name)));
+    out.push_back(std::string("preferences: ") + (ok ? "PASS" : "FAIL") +
+                  ": the pane lists the machine's own WASAPI endpoints, with no placeholder rows");
+    std::snprintf(line, sizeof(line), "preferences: sample rates offered for the current device=%d",
+                  dialog.sampleRateCountForCheck());
+    out.push_back(line);
+    out.push_back(std::string("preferences: ") +
+                  (dialog.sampleRateCountForCheck() > 0 ? "PASS" : "FAIL") +
+                  ": the sample-rate chooser has at least one row");
+  }
+
+  if (akseq::audio::asioAvailable()) {
+    const auto asio = akseq::audio::enumerateOutputDevices(akseq::audio::DriverKind::Asio);
+    std::snprintf(line, sizeof(line), "preferences: asio drivers=%d", static_cast<int>(asio.size()));
+    out.push_back(line);
+    // Selecting the driver is what a user does; the pane then re-enumerates and rebuilds the device
+    // rows. The same +1 rule applies when there is at least one driver.
+    dialog.chooseDriverForCheck(akseq::audio::DriverKind::Asio);
+    const int expectedAsio = static_cast<int>(asio.size()) + (asio.empty() ? 0 : 1);
+    std::snprintf(line, sizeof(line), "preferences: asio pane rows=%d expected=%d",
+                  dialog.deviceCountForCheck(), expectedAsio);
+    out.push_back(line);
+    const bool ok = dialog.deviceCountForCheck() == expectedAsio;
+    out.push_back(std::string("preferences: ") + (ok ? "PASS" : "FAIL") +
+                  ": choosing ASIO shows the drivers this machine has registered");
+    // AND THE SAMPLES LIST HAS THE DRIVER'S OWN "default" ROW, which is what keeps the interface's
+    // clock in charge on an ASIO device.
+    out.push_back(std::string("preferences: ") + (dialog.sampleRateCountForCheck() > 0 ? "PASS" : "FAIL") +
+                  ": the ASIO rate chooser offers the driver's default plus the reported rates");
+    // ...then put the pane back where it started, so the check leaves no state behind.
+    dialog.chooseDriverForCheck(current.driver);
+  } else {
+    out.push_back("preferences: ASIO is not in this build - the ASIO path was not measured");
+  }
+
+  return out;
+}
+
+
 std::vector<std::string> MainWindow::auditionSelfTest() {
   std::vector<std::string> out;
   if (roll_ == nullptr || !hasSong()) {

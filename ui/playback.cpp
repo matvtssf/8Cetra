@@ -15,28 +15,28 @@ namespace akseq::ui {
 
 namespace {
 
-// The SPU's native rate, given to BOTH the Player and the device from one constant. The Win32 shell
-// left both at their defaults and they agreed by accident; the moment either moved, every envelope
-// would have run 8.81% slow with nothing to show for it. One number, two consumers.
-constexpr unsigned kSampleRate = 48000;
-
-// THE AUDITION SLOT IS EIGHT SECONDS now, because the piano keyboard is a HELD note: key-on on press,
+// THE RENDER RATE IS NOW A SETTING, AND ONE NUMBER STILL DRIVES BOTH SIDES.
+//
+// It used to be a compile-time 48000 given to both the Player and the device, and the comment above it
+// was right about why: the moment the two disagree, every envelope runs at the wrong speed with
+// nothing to show for it. The Preferences pane lets the user pick 44100, 48000 or 96000, so the number
+// is now `Playback::audioRate_` — resolved from the desc at the moment the stream is (re)opened and
+// read by BOTH `options.sampleRate` and the device desc, so they still cannot drift apart. Everything
+// below that used to multiply the constant now multiplies the member for the same reason.
+//
+// The audition buffers are sized for the HIGHEST rate the pane offers, so a rate change never has to
+// reallocate a buffer that a pre-rendered note already lives in; the note's actual length is computed
+// from the live rate.
+constexpr unsigned kMaxSampleRate = 96000;
+// THE AUDITION SLOT IS EIGHT SECONDS, because the piano keyboard is a HELD note: key-on on press,
 // key-off on release (the user's own wording). The slot is pre-rendered — the whole note, start to end —
 // so it must be at least as long as the longest hold anyone will actually make, and a key-up that never
-// comes just lets it ring out and end. The note inside is written longer still (800 ticks at the
-// audition's own 120 BPM is over eight seconds), so the buffer, not the note, is what ends it.
-constexpr std::size_t kAuditionFrames = kSampleRate * 8;
+// comes just lets it ring out and end.
+constexpr std::size_t kMaxAuditionFrames = kMaxSampleRate * 8;
 // THE RING-OUT'S TWO NUMBERS: how long the note sounds in the ring-out buffer before it is released (48 ticks,
 // about half a second at the auditioner's tempo), and where the handover starts (one second in, so the note's
 // own release has already happened and what the user hears from there is the reverb decaying).
 constexpr int kRingOutReleaseTicks = 48;
-constexpr std::size_t kRingOutTailStartFrames = kSampleRate;
-// HOW LONG THE NOTE TAKES TO RELEASE INTO THE TAIL — a real key-off, not a step: the user's complaint was that a
-// stop "hard kill[s] the volume so you don't let the reverb ring out", and it was the step, not the tail.
-constexpr std::size_t kReleaseCrossfadeFrames = kSampleRate / 8;  // 125 ms
-// HOW FAR THE KEY-OFF REWINDS. The mixer renders ahead of what is audible, so resuming at the cursor skips the
-// difference and the stop has a hole in it; this covers a couple of device buffers.
-constexpr std::size_t kKeyOffRewindFrames = kSampleRate / 32;  // ~31 ms
 
 // Called on the device thread. No allocation, no locking, no I/O (NFR-1), and exactly
 // `frames * 2` samples written every time — a short write is a dropout, because the device has
@@ -78,7 +78,7 @@ void Playback::beginTail() {
   tailHeldTick_ = heldTick_;
   savedMuteMask_.store(mutedMask_, std::memory_order_relaxed);
   renderTarget_.player->setMutedTracks(~std::uint64_t{0});  // all 64: key-off everything, start nothing
-  tailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * kSampleRate),
+  tailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * audioRate_),
                         std::memory_order_relaxed);
   tailActive_.store(true, std::memory_order_relaxed);
 }
@@ -301,12 +301,16 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   }
 
   akseq::play::PlayerOptions options;
-  options.sampleRate = kSampleRate;
+  options.sampleRate = audioRate_;
   options.bank = bank;
   // The drum kits (0xEC) live in the sequence overlay rather than in the sample bank, so the auditioner
   // gets the same image the song's own Player did.
   options.image = image;
   options.loop = false;
+
+  // How long this rate's eight-second slot actually is. The buffer is allocated for the highest rate
+  // the pane offers so a rate change never reallocates, and only this many frames are filled.
+  const std::size_t auditionFrames = static_cast<std::size_t>(audioRate_) * 8;
 
   // THE RING-OUT BUFFER, rendered here because this is the only moment a Player is alive for this note: the SAME
   // note RELEASED EARLY, through the same preset and flags, so that a stop has a tail to hand over to. Rendered
@@ -320,11 +324,11 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
       }
     }
     akseq::play::Player ringOutPlayer(ringOut, options);
-    std::vector<std::int16_t> ringOutPcm(kAuditionFrames * 2, 0);
-    ringOutPlayer.render(ringOutPcm.data(), kAuditionFrames);
+    std::vector<std::int16_t> ringOutPcm(kMaxAuditionFrames * 2, 0);
+    ringOutPlayer.render(ringOutPcm.data(), auditionFrames);
     std::lock_guard<std::mutex> lock(auditionMutex_);
     auditionRingOutPcm_ = std::move(ringOutPcm);
-    auditionRingOutStart_ = kRingOutTailStartFrames;
+    auditionRingOutStart_ = static_cast<std::size_t>(auditionSampleRate_);
     auditionReverb_ = auditionReverb;
     // ...AND THE SOURCE ITSELF, so a stop can be a KEY OFF (see `stopAudition`): the sequence as it will be
     // played, plus the bank, image and rate needed to re-render it with the note released at the cursor.
@@ -332,7 +336,7 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     hasAuditionSource_ = true;
     auditionBank_ = bank;
     auditionImage_ = image;
-    auditionSampleRate_ = kSampleRate;
+    auditionSampleRate_ = audioRate_;
   } else {
     // A DRY AUDITION HAS NO TAIL. Clearing both here is what stops a later dry stop from ringing out on a
     // previous note's buffer, which would sound like a ghost.
@@ -344,8 +348,8 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   }
 
   akseq::play::Player auditioner(toPlay, options);
-  std::vector<std::int16_t> pcm(kAuditionFrames * 2, 0);
-  auditioner.render(pcm.data(), kAuditionFrames);
+  std::vector<std::int16_t> pcm(kMaxAuditionFrames * 2, 0);
+  auditioner.render(pcm.data(), auditionFrames);
 
   // THE PEAK, taken here because this is the only moment the whole slot is known and this thread owns it.
   // A peak of 0 means the note resolved to nothing — the bank has no sample for this key and program, or the
@@ -470,15 +474,16 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   }
 
   akseq::play::PlayerOptions options;
-  options.sampleRate = kSampleRate;
+  options.sampleRate = audioRate_;
   options.bank = bank;
   options.image = image;
   options.loop = false;
   options.directArticulation = static_cast<std::size_t>(sampleId);
 
   akseq::play::Player auditioner(toPlay, options);
-  std::vector<std::int16_t> pcm(kAuditionFrames * 2, 0);
-  auditioner.render(pcm.data(), kAuditionFrames);
+  const std::size_t auditionFrames = static_cast<std::size_t>(audioRate_) * 8;
+  std::vector<std::int16_t> pcm(kMaxAuditionFrames * 2, 0);
+  auditioner.render(pcm.data(), auditionFrames);
 
   int peak = 0;
   for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
@@ -554,7 +559,7 @@ void Playback::stopAudition() {
       // FRAMES TO TICKS at the audition's own tempo: the one-note sequence carries no tempo event, so the
       // Player's default 120 BPM applies and a tick is `1 / (2 * kPpqn)` of a second.
       const double ticksPerFrame =
-          static_cast<double>(akseq::codec::akao::kPpqn * 2) / static_cast<double>(kSampleRate);
+          static_cast<double>(akseq::codec::akao::kPpqn * 2) / static_cast<double>(audioRate_);
       noteTicks = std::max(1, static_cast<int>(static_cast<double>(pos) * ticksPerFrame));
       for (akseq::codec::akao::Event& event : released.tracks[0].events) {
         if (event.category == akseq::codec::akao::Category::Note) event.duration = noteTicks;
@@ -570,14 +575,15 @@ void Playback::stopAudition() {
     // froze the window. The render is now launched on a worker and adopted by the DEVICE thread in
     // mixAudition when it is ready. Nothing shared is touched here: the lambda captures copies only, and the
     // pending future is published under the lock so the mixer never sees a half-assigned one.
-    const std::size_t rewind = kKeyOffRewindFrames;
+    const std::size_t rewind = static_cast<std::size_t>(audioRate_) / 32;  // ~31 ms, offsets render-ahead
+    const std::size_t auditionFrames = static_cast<std::size_t>(options.sampleRate) * 8;
     auditionKeyOffPending_ = {};  // discard a previous key-off render before starting another
     lock.unlock();
     auto future = std::async(std::launch::async,
-                             [released = std::move(released), options, pos]() {
+                             [released = std::move(released), options, pos, auditionFrames]() {
                                akseq::play::Player player(released, options);
-                               std::vector<std::int16_t> full(kAuditionFrames * 2, 0);
-                               player.render(full.data(), kAuditionFrames);
+                               std::vector<std::int16_t> full(kMaxAuditionFrames * 2, 0);
+                               player.render(full.data(), auditionFrames);
                                if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
                                  long long tail = 0;
                                  for (std::size_t i = pos; i < full.size() / 2; ++i) {
@@ -597,28 +603,29 @@ void Playback::stopAudition() {
     return;  // the channel stays active; mixAudition swaps in the release/reverb tail when it is ready
   }
 
-  if (auditionReverb_ > 0 && auditionRingOutPcm_.size() / 2 > kRingOutTailStartFrames) {
+  if (auditionReverb_ > 0 && auditionRingOutPcm_.size() / 2 > static_cast<std::size_t>(auditionSampleRate_)) {
     // A CROSSFADE, NOT A JUMP. Handing the slot straight over to the ring-out buffer was a STEP from a loud
     // sustained note to a quiet decaying tail — the user heard exactly that: *"it's when you stop you hard kill
     // the volume so you don't let the reverb ring out"* — and it stayed a step however much tail followed it.
     // So the note is released over `kReleaseCrossfadeFrames` while the tail rises underneath it, which is what a
     // real key-off does.
     const std::size_t noteFrames = available - pos;
-    const std::size_t tailFrames = auditionRingOutPcm_.size() / 2 - kRingOutTailStartFrames;
-    const std::size_t fade = std::min({noteFrames, tailFrames, kReleaseCrossfadeFrames});
+    const std::size_t tailStart = static_cast<std::size_t>(auditionSampleRate_);
+    const std::size_t tailFrames = auditionRingOutPcm_.size() / 2 - tailStart;
+    const std::size_t fade = std::min({noteFrames, tailFrames, static_cast<std::size_t>(auditionSampleRate_) / 8});
     std::vector<std::int16_t> joined((fade + tailFrames) * 2, 0);
     for (std::size_t i = 0; i < fade; ++i) {
       const double g = static_cast<double>(i) / static_cast<double>(fade);  // 0 -> note, 1 -> tail
       for (int ch = 0; ch < 2; ++ch) {
         const double note = static_cast<double>(auditionPcm_[(pos + i) * 2 + ch]) * (1.0 - g);
         const double tail =
-            static_cast<double>(auditionRingOutPcm_[(kRingOutTailStartFrames + i) * 2 + ch]) * g;
+            static_cast<double>(auditionRingOutPcm_[(tailStart + i) * 2 + ch]) * g;
         joined[i * 2 + ch] = static_cast<std::int16_t>(std::clamp(note + tail, -32768.0, 32767.0));
       }
     }
     for (std::size_t i = fade; i < fade + tailFrames; ++i) {
       for (int ch = 0; ch < 2; ++ch) {
-        joined[i * 2 + ch] = auditionRingOutPcm_[(kRingOutTailStartFrames + (i - fade)) * 2 + ch];
+        joined[i * 2 + ch] = auditionRingOutPcm_[(tailStart + (i - fade)) * 2 + ch];
       }
     }
     // THE JOIN'S BIGGEST SAMPLE STEP, gated: the number that says whether this is a crossfade or a cut. A hard
@@ -655,7 +662,7 @@ void Playback::stopAudition() {
     env.keyOff();
 
     std::size_t fade = 0;
-    const std::size_t maxRelease = std::min<std::size_t>(available - pos, kSampleRate * 4);
+    const std::size_t maxRelease = std::min<std::size_t>(available - pos, static_cast<std::size_t>(audioRate_) * 4);
     while (fade < maxRelease && env.isOn() && env.level > 0) {
       const double g = levelAtKeyOff > 0
                            ? (static_cast<double>(env.level) / static_cast<double>(levelAtKeyOff))
@@ -683,7 +690,7 @@ void Playback::stopAudition() {
     auditionPcm_.resize((pos + fade) * 2);
     hasAuditionAdsr_ = false;
   } else {
-    const std::size_t fade = std::min<std::size_t>(available - pos, kSampleRate / 8);
+    const std::size_t fade = std::min<std::size_t>(available - pos, static_cast<std::size_t>(audioRate_) / 8);
     for (std::size_t i = 0; i < fade; ++i) {
       const double g = 1.0 - static_cast<double>(i) / static_cast<double>(fade);
       const auto left = static_cast<double>(auditionPcm_[(pos + i) * 2]) * g;
@@ -811,20 +818,72 @@ void Playback::startAudio() {
   renderTarget_.self = this;
   renderTarget_.player = player_.get();
   if (output_->isRunning()) {
-    char buf[96];
-    std::snprintf(buf, sizeof(buf), "WASAPI %u Hz stereo", kSampleRate);
-    status_ = buf;
+    status_ = describeAudioStream();
+    const std::string negotiated = output_->lastError();
+    if (!negotiated.empty()) status_ += " - " + negotiated;
     return;
   }
-  akseq::audio::AudioOutputDesc desc;
-  desc.sampleRate = kSampleRate;
+
+  // THE DESC COMES FROM THE PREFERENCES. Copy it and force the rate this engine is actually rendering
+  // at: `audioRate_` is set from the same desc when the settings are applied, and passing it here as
+  // well is what makes "the Player and the device agree" a property of one line rather than of two
+  // numbers that happen to match. A mismatch is a pitch/tempo error, not a warning.
+  akseq::audio::AudioOutputDesc desc = audioDesc_;
+  desc.sampleRate = audioRate_;
+  desc.channels = 2;
+  // The window handle is ASIO's parent for the driver's own dialogs. Null is legal; the backend falls
+  // back to the desktop window and says so.
   if (!output_->start(desc, &renderThunk, &renderTarget_)) {
     status_ = "silent: " + output_->lastError();
     return;
   }
-  char buf[96];
-  std::snprintf(buf, sizeof(buf), "WASAPI %u Hz stereo", kSampleRate);
-  status_ = buf;
+  // WHAT THE BACKEND NEGOTIATED, APPENDED TO THE SUMMARY. The backend puts the interesting half of the
+  // answer in its message: "exclusive mode: the device clock runs at N Hz", or the reason High quality
+  // fell back to shared mode, or that the Windows converter is in the path. The summary alone would say
+  // "24-bit high" for a stream that is neither exclusive nor unconverted, and a settings pane that
+  // reports the request instead of the result is the one thing this pane must not do.
+  status_ = describeAudioStream();
+  const std::string negotiated = output_->lastError();
+  if (!negotiated.empty()) status_ += " - " + negotiated;
+}
+
+std::string Playback::describeAudioStream() const {
+  const bool asio = audioDesc_.driver == akseq::audio::DriverKind::Asio;
+  std::string text = std::string(asio ? "ASIO " : "WASAPI ") + std::to_string(audioRate_) +
+                     " Hz stereo " + std::to_string(audioDesc_.bitsPerSample) + "-bit";
+  if (audioDesc_.quality == akseq::audio::AudioQuality::High) text += " high";
+  return text;
+}
+
+bool Playback::audioStats(akseq::audio::AudioStats* out) const {
+  if (out == nullptr || output_ == nullptr) return false;
+  *out = akseq::audio::AudioStats{};
+  // THE STATS PLUGIN IS THE ONE PLACE THE BACKEND PUBLISHES COUNTERS, and it is read here rather than
+  // from a downcast so a future backend answers it too. The sink copies the snapshot straight out.
+  return akseq::audio::refreshAudioStats(
+      const_cast<akseq::audio::AudioOutput*>(output_.get()),
+      [](void* user, const akseq::audio::AudioStats& snapshot) {
+        *static_cast<akseq::audio::AudioStats*>(user) = snapshot;
+      },
+      out);
+}
+
+void Playback::setAudioOutput(const akseq::audio::AudioOutputDesc& desc) {
+  audioDesc_ = desc;
+  // A RATE OF 0 MEANS "THE DRIVER'S OWN", which only ASIO offers. The engine still has to render at a
+  // concrete rate, so the desc's rate and `audioRate_` are resolved together: 0 becomes the rate the
+  // caller resolved from the driver (or 44100 when it could not ask). This is the ONE place the two are
+  // allowed to be set apart, and they are set together.
+  const unsigned rate = desc.sampleRate == 0 ? 44100u : desc.sampleRate;
+  if (rate != audioRate_) {
+    audioRate_ = rate;
+    // A RUNNING STREAM AT THE OLD RATE MUST NOT KEEP PLAYING, because the Player was built for the old
+    // one. The caller re-`load`s the song after this call, which rebuilds the Player at the new rate and
+    // starts the device again; stopping here makes the gap between those two steps silent rather than
+    // out of tune.
+    stopAudio();
+  }
+  status_ = describeAudioStream();
 }
 
 void Playback::stopAudio() {
@@ -870,7 +929,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   }
 
   akseq::play::PlayerOptions options;
-  options.sampleRate = kSampleRate;
+  options.sampleRate = audioRate_;
   options.bank = bank_;
   // The drum kits (0xEC) live in the sequence overlay rather than the sample bank, so the Player needs
   // the image it was decoded from as well.
@@ -1142,7 +1201,7 @@ double Playback::displayTickSmoothF() {
   if (interpAnchored_ && frames >= static_cast<std::uint64_t>(interpAnchorFrames_)) {
     const double leadSeconds = static_cast<double>(now - interpAnchorNs_) * 1e-9;
     if (leadSeconds >= 0.0 && leadSeconds <= kMaxExtrapolationSeconds) {
-      estimate = interpAnchorFrames_ + leadSeconds * kSampleRate;
+      estimate = interpAnchorFrames_ + leadSeconds * audioRate_;
     }
   }
   // A cursor BELOW the anchor is a loop rewound or a seek applied mid-gesture: answer the raw cursor
@@ -1187,7 +1246,7 @@ double Playback::secondsAt(std::int32_t tick) const {
 
 double Playback::currentSeconds() const {
   if (player_ == nullptr) return 0.0;
-  return player_->positionSeconds(kSampleRate);
+  return player_->positionSeconds(audioRate_);
 }
 
 double Playback::totalSeconds() const { return player_ == nullptr ? 0.0 : player_->totalSeconds(); }

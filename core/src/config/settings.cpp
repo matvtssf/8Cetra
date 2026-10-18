@@ -255,6 +255,44 @@ void clampSettings(Settings& settings) noexcept {
   // The reverb wet level. 0 is legitimate - it silences the effect entirely, which is how someone
   // checks that what they are hearing really is the reverb - so the low bound is 0 rather than 1.
   settings.reverbWet = std::clamp(settings.reverbWet, 0, 400);
+
+  // ---- the audio output ------------------------------------------------------------------------
+  //
+  // VALIDATED HERE, NOT TRUSTED. A hand-edited file can name a driver, a rate or a buffer this build
+  // has no path for, and the values reach a device-open call where an impossible number is a failed
+  // start rather than a clamped one. So:
+  //   * the driver and quality are STABLE IDS ("wasapi"/"asio", "normal"/"high") and anything else
+  //     falls back to the default rather than to a guessed match;
+  //   * the rate must be one the pane offers, or 0 (which means "the driver's own", ASIO only);
+  //   * the width is 16 or 24 - the two the write path implements;
+  //   * the buffer is 0 (backend default) or inside the offered ladder;
+  //   * the MCP port is 0 (off) or a legal TCP port.
+  {
+    if (settings.audioDriver != "wasapi" && settings.audioDriver != "asio") {
+      settings.audioDriver = "wasapi";
+    }
+    if (settings.audioQuality != "normal" && settings.audioQuality != "high") {
+      settings.audioQuality = "normal";
+    }
+    if (settings.audioBits != 16 && settings.audioBits != 24) settings.audioBits = 16;
+
+    // The rate ladder, written out rather than taken from the audio layer: `config` must not depend
+    // on the device layer, and the two lists are the same three numbers the catalogue documents.
+    const bool knownRate = settings.audioSampleRate == 0 || settings.audioSampleRate == 44100 ||
+                           settings.audioSampleRate == 48000 || settings.audioSampleRate == 96000;
+    if (!knownRate) settings.audioSampleRate = 44100;
+
+    const bool knownBuffer =
+        settings.audioBufferFrames == 0 || (settings.audioBufferFrames >= 32 &&
+                                            settings.audioBufferFrames <= 2048 &&
+                                            (settings.audioBufferFrames &
+                                             (settings.audioBufferFrames - 1)) == 0);
+    if (!knownBuffer) settings.audioBufferFrames = 0;
+
+    if (settings.mcpPort != 0 && (settings.mcpPort < 1024 || settings.mcpPort > 65535)) {
+      settings.mcpPort = 0;
+    }
+  }
 }
 
 // Is a `key=value` line's value an UNTERMINATED quoted string? If so the value continues on the next line, and
@@ -387,6 +425,34 @@ Settings parseSettings(std::string_view text) {
           // module must not depend on the registry - a file naming a driver this build does not have is
           // a real state, and the app decides what to do about it.
           settings.driver = value;
+        } else if (key == "audioDriver") {
+          // A STABLE ID, never the pane's translated row text: "WASAPI" must not become "WASAPI" in
+          // English and ワサピ in Japanese with the file following the language.
+          settings.audioDriver = value;
+        } else if (key == "audioDeviceId") {
+          // The DEVICE ID IS QUOTED BY THE WRITER, so a friendly name containing spaces or `#`
+          // survives; the unquoting happened above. It is opaque and must not be interpreted here.
+          settings.audioDeviceId = value;
+        } else if (key == "audioSampleRate") {
+          ok = parseInt(value, settings.audioSampleRate);
+        } else if (key == "audioBits") {
+          ok = parseInt(value, settings.audioBits);
+        } else if (key == "audioBufferFrames") {
+          ok = parseInt(value, settings.audioBufferFrames);
+        } else if (key == "audioQuality") {
+          settings.audioQuality = value;
+        } else if (key == "midiInput") {
+          settings.midiInput = value;
+        } else if (key == "midiOutput") {
+          settings.midiOutput = value;
+        } else if (key == "mcpActive") {
+          ok = parseBool(value, settings.mcpActive);
+        } else if (key == "mcpPort") {
+          ok = parseInt(value, settings.mcpPort);
+        } else if (key == "vstBridgeEnabled") {
+          ok = parseBool(value, settings.vstBridgeEnabled);
+        } else if (key == "vstBridgeInstallPath") {
+          settings.vstBridgeInstallPath = value;
         } else {
           // An unknown key is ignored rather than diagnosed: it is what a NEWER version's file looks
           // like to this one, and calling that an error would train the user to ignore the diagnostics.
@@ -445,6 +511,31 @@ std::string formatSettings(const Settings& settings) {
   // THE DRIVER, as a stable id. Written out so the Song tab's choice survives a restart, which is what
   // makes it a MODE rather than a label - and written as an id so a Japanese build reads the same file.
   appendStr(out, "driver", value.driver);
+
+  // ---- the audio output ------------------------------------------------------------------------
+  //
+  // Written as the IDS AND NUMBERS the pane chose, never as its row text: a translated row label in a
+  // settings file stops matching the moment the language changes.
+  out += "#\n# Audio output. `audioDriver` is `wasapi` or `asio`; `audioDeviceId` is the endpoint or\n";
+  out += "# ASIO driver the pane chose (empty means the system default output). `audioSampleRate`\n";
+  out += "# of 0 means the ASIO driver's own clock. `audioBufferFrames` of 0 means the backend\n";
+  out += "# default. `audioQuality` is `normal` or `high`, where high asks for exclusive mode.\n";
+  appendStr(out, "audioDriver", value.audioDriver);
+  appendStr(out, "audioDeviceId", value.audioDeviceId);
+  appendInt(out, "audioSampleRate", value.audioSampleRate);
+  appendInt(out, "audioBits", value.audioBits);
+  appendInt(out, "audioBufferFrames", value.audioBufferFrames);
+  appendStr(out, "audioQuality", value.audioQuality);
+  appendStr(out, "midiInput", value.midiInput);
+  appendStr(out, "midiOutput", value.midiOutput);
+
+  out += "#\n# The MCP debug seam. `mcpActive` starts the server at launch; it binds 127.0.0.1 only.\n";
+  appendBool(out, "mcpActive", value.mcpActive);
+  appendInt(out, "mcpPort", value.mcpPort);
+
+  out += "#\n# The VST bridge is not implemented yet; these record the switch and its install path.\n";
+  appendBool(out, "vstBridgeEnabled", value.vstBridgeEnabled);
+  appendStr(out, "vstBridgeInstallPath", value.vstBridgeInstallPath);
   return out;
 }
 

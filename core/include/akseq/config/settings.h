@@ -124,6 +124,46 @@ struct Settings {
   // is for the caller to resolve - core deliberately does not know the registry.
   std::string driver = "ff7";
 
+  // -------------------------------------------------------------------------------------------
+  // THE AUDIO OUTPUT, as the Preferences pane sets it.
+  //
+  // STORED AS IDS AND NUMBERS, NOT AS THE PANE'S ROWS. A device row is a string the OS supplies and a
+  // rate is a number; storing the index of a combo box would select a different device the moment a
+  // USB interface was unplugged and the list shifted. The ids are the ones
+  // `akseq::audio::enumerateOutputDevices` returns and are stable for a given physical device.
+  //
+  // THE DEFAULTS ARE THE BEHAVIOUR BEFORE THIS PANE EXISTED: WASAPI, the system default endpoint,
+  // 44 100 Hz (the SPU's own rate), 16 bits, the backend's default period, Normal quality. A user who
+  // never opens Preferences gets exactly the stream they had.
+  std::string audioDriver = "wasapi";  // "wasapi" | "asio"
+  std::string audioDeviceId;           // empty = the system default output
+  // 44100/48000/96000 from the pane's list, or 0 for "the ASIO driver's own rate" (the pane's
+  // "Driver default (ASIO)" row). WASAPI treats 0 as 44100.
+  int audioSampleRate = 44100;
+  int audioBits = 16;          // 16 or 24
+  int audioBufferFrames = 0;   // 32..2048, or 0 for "the backend chooses"
+  std::string audioQuality = "normal";  // "normal" | "high"
+
+  // MIDI ports, by the port's own name. Empty means "none". These are recorded so the pane reports
+  // what the user chose; no input is routed until there is a use for it, and saying so is better
+  // than pretending a port is live.
+  std::string midiInput;
+  std::string midiOutput;
+
+  // -------------------------------------------------------------------------------------------
+  // THE MCP SERVER (docs/47). The port is the only thing that varies: the transport binds loopback
+  // only, deliberately, so the seam cannot be reached from another machine even if the port is
+  // guessed. `mcpActive` is what the pane's switch sets, and it is applied at startup.
+  bool mcpActive = false;
+  int mcpPort = 0;  // 0 = the pane's default is not applied yet; 3456 is written when switched on
+
+  // -------------------------------------------------------------------------------------------
+  // THE VST BRIDGE. A PLACEHOLDER, recorded as settings so the pane's switch and its state survive a
+  // restart. There is no bridge to connect to yet; the fields exist so that turning the switch on
+  // now means the same thing it will mean when the bridge ships.
+  bool vstBridgeEnabled = false;
+  std::string vstBridgeInstallPath;  // where the bridge was installed, when there is one
+
   // Lines that could not be understood, for a status line. Empty in the normal case.
   std::vector<std::string> diagnostics;
 };

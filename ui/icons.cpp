@@ -286,6 +286,51 @@ void drawFileIcon(QPainter& p, qreal s, const QColor& c, FileIcon which) {
   }
 }
 
+void drawGear(QPainter& p, qreal s, const QColor& c) {
+  // A GEAR: eight teeth around a ring, and a hollow centre. Drawn as a polygon rather than as a font
+  // glyph so it takes the theme's colour and stays sharp at any size, the same rule as every other
+  // icon in this file.
+  const QPointF centre(s * 0.5, s * 0.5);
+  const qreal outer = s * 0.46;
+  const qreal inner = s * 0.34;
+  const int teeth = 8;
+  const qreal step = 2.0 * 3.14159265358979323846 / teeth;
+  QPainterPath path;
+  for (int i = 0; i < teeth; ++i) {
+    const qreal a0 = i * step;
+    // Each tooth occupies a little under half the step, so the gaps read as gaps.
+    const qreal aTooth0 = a0 - step * 0.20;
+    const qreal aTooth1 = a0 + step * 0.20;
+    const QPointF p1(centre.x() + std::cos(aTooth0) * inner, centre.y() + std::sin(aTooth0) * inner);
+    const QPointF p2(centre.x() + std::cos(aTooth0) * outer, centre.y() + std::sin(aTooth0) * outer);
+    const QPointF p3(centre.x() + std::cos(aTooth1) * outer, centre.y() + std::sin(aTooth1) * outer);
+    const QPointF p4(centre.x() + std::cos(aTooth1) * inner, centre.y() + std::sin(aTooth1) * inner);
+    if (i == 0) {
+      path.moveTo(p1);
+    } else {
+      path.lineTo(p1);
+    }
+    path.lineTo(p2);
+    path.lineTo(p3);
+    path.lineTo(p4);
+    // The gap between this tooth and the next is an arc along the inner radius.
+    const qreal aNext = (i + 1) * step - step * 0.20;
+    path.arcTo(QRectF(centre.x() - inner, centre.y() - inner, inner * 2, inner * 2),
+               -aTooth1 * 180.0 / 3.14159265358979323846,
+               -(aNext - aTooth1) * 180.0 / 3.14159265358979323846);
+  }
+  path.closeSubpath();
+  p.setPen(Qt::NoPen);
+  p.setBrush(c);
+  p.drawPath(path);
+
+  // The bore. Cleared rather than filled with the background, so the icon works on any surface.
+  p.setCompositionMode(QPainter::CompositionMode_Clear);
+  p.setBrush(Qt::black);
+  p.drawEllipse(centre, s * 0.135, s * 0.135);
+  p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+}
+
 }  // namespace
 
 QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qreal s = size;
@@ -301,6 +346,7 @@ QIcon sidebarIcon(SidebarIcon which, const QColor& colour, int size) {  const qr
     case SidebarIcon::Sequencer:   drawSequencer(p, s, colour); break;
     case SidebarIcon::Mml:         drawMml(p, s, colour); break;
     case SidebarIcon::Samples:     drawSamples(p, s, colour); break;
+    case SidebarIcon::Gear:        drawGear(p, s, colour); break;
   }
   p.end();
 

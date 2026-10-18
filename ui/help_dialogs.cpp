@@ -1,20 +1,30 @@
 #include "help_dialogs.h"
 #include "dialog_chrome.h"
+#include "theme.h"
 
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFont>
+#include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QSpinBox>
+#include <QTabWidget>
 #include <QTextBrowser>
 #include <QVBoxLayout>
 #include <QWindow>
 
-#include "akseq/loc/loc.h"
-#include "akseq/version.h"
-#include "theme.h"
+#include <cstdlib>
+
+#include <akseq/audio/audio_devices.h>
+#include <akseq/base/debug_env.h>
+#include <akseq/loc/loc.h>
+#include <akseq/version.h>
 
 namespace akseq::ui {
 
@@ -22,6 +32,13 @@ namespace {
 
 QString locText(const char* key) {
   return QString::fromUtf8(akseq::loc::tr(key));
+}
+
+// The catalog sentence, with substitutions. `Substitution` is the catalog's own pair type
+// (`akseq::loc::Substitution`); spelling it out rather than taking an initializer_list by a guessed
+// type is what keeps this overload from colliding with the plain one.
+QString locText(const char* key, std::initializer_list<akseq::loc::Substitution> subs) {
+  return QString::fromUtf8(akseq::loc::tr(key, subs));
 }
 
 QHBoxLayout* makeHeaderRow(QDialog* dialog, const QString& title) {
@@ -39,18 +56,34 @@ QHBoxLayout* makeHeaderRow(QDialog* dialog, const QString& title) {
   return topRow;
 }
 
+// A section heading inside a tab: bold, and separated from the rows above it.
+QLabel* sectionLabel(QWidget* parent, const QString& text) {
+  auto* label = new QLabel(text, parent);
+  QFont font = label->font();
+  font.setBold(true);
+  label->setFont(font);
+  return label;
+}
+
 }  // namespace
 
 // ============================================================================
 // PreferencesDialog
 // ============================================================================
 
-PreferencesDialog::PreferencesDialog(const Theme& theme, QWidget* parent)
-    : QDialog(parent), theme_(theme) {
+PreferencesDialog::PreferencesDialog(const Theme& theme, const PreferencesState& current,
+                                     const QString& liveStatus, const QString& mcpStatus,
+                                     QWidget* parent)
+    : QDialog(parent),
+      theme_(theme),
+      state_(current),
+      initial_(current),
+      liveStatus_(liveStatus),
+      mcpStatus_(mcpStatus) {
   setWindowTitle(locText("preferences.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumSize(440, 260);
+  setMinimumSize(600, 520);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
@@ -59,19 +92,558 @@ PreferencesDialog::PreferencesDialog(const Theme& theme, QWidget* parent)
 
   column->addLayout(makeHeaderRow(this, locText("preferences.title")));
 
-  // The preferences content area is intentionally blank as requested
-  // ("nothing will be in the preferences menu yet, leave it blank").
-  auto* blankCard = new QFrame(this);
-  blankCard->setObjectName(QStringLiteral("dialogCard"));
-  column->addWidget(blankCard, 1);
+  auto* tabs = new QTabWidget(this);
+  tabs->setObjectName(QStringLiteral("preferencesTabs"));
 
+  auto* hardware = new QWidget(tabs);
+  buildHardwareTab(hardware);
+  tabs->addTab(hardware, locText("preferences.hardware"));
+
+  auto* mcp = new QWidget(tabs);
+  buildMcpTab(mcp);
+  tabs->addTab(mcp, locText("preferences.mcp"));
+
+  auto* vst = new QWidget(tabs);
+  buildVstTab(vst);
+  tabs->addTab(vst, locText("preferences.vst"));
+
+  auto* interface = new QWidget(tabs);
+  buildInterfaceTab(interface);
+  tabs->addTab(interface, locText("preferences.interface"));
+
+  // A CAPTURE AID, INERT UNLESS SET. `--shot-dialog preferences` photographs whichever tab happens to
+  // be first, and the other three are simple forms that a reviewer should still be able to see: a
+  // screenshot is how this project catches a clipped row or an unreadable label, and a tab nobody can
+  // photograph is a tab nobody looks at. Same rule as this tree's other check hooks — it changes
+  // nothing a user can reach without setting the variable.
+  {
+    const std::string tabText = akseq::base::debugEnvValue("AKSEQ_PREFS_TAB");
+    if (!tabText.empty()) {
+      const int index = std::atoi(tabText.c_str());
+      if (index >= 0 && index < tabs->count()) tabs->setCurrentIndex(index);
+    }
+  }
+
+  column->addWidget(tabs, 1);
+
+  // The buttons. "Restore defaults" is not an Apply by itself: it fills the fields, and the user still
+  // confirms, so a stray click cannot silently replace every choice in the dialog.
   auto* buttons = new QDialogButtonBox(this);
-  auto* closeBtn = buttons->addButton(locText("dialog.close"), QDialogButtonBox::AcceptRole);
-  closeBtn->setObjectName(QStringLiteral("primaryButton"));
-  closeBtn->setDefault(true);
-  connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
-  connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  auto* defaultsBtn = buttons->addButton(locText("preferences.reset"),
+                                         QDialogButtonBox::ResetRole);
+  auto* cancelBtn = buttons->addButton(locText("dialog.cancel"), QDialogButtonBox::RejectRole);
+  auto* applyBtn = buttons->addButton(locText("preferences.apply"), QDialogButtonBox::AcceptRole);
+  applyBtn->setObjectName(QStringLiteral("primaryButton"));
+  applyBtn->setDefault(true);
+  connect(defaultsBtn, &QPushButton::clicked, this, [this]() {
+    applyDefaults();
+    readWidgetsIntoState();
+  });
+  connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+  connect(applyBtn, &QPushButton::clicked, this, [this]() {
+    readWidgetsIntoState();
+    accept();
+  });
   column->addWidget(buttons);
+
+  // Populate from the machine, after the widgets exist.
+  refreshDevices();
+}
+
+void PreferencesDialog::buildHardwareTab(QWidget* page) {
+  auto* layout = new QVBoxLayout(page);
+  layout->setContentsMargins(12, 12, 12, 12);
+  layout->setSpacing(10);
+
+  auto* form = new QFormLayout();
+  form->setContentsMargins(0, 0, 0, 0);
+  form->setHorizontalSpacing(16);
+  form->setVerticalSpacing(9);
+  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+  // DRIVER. ASIO appears only when this build carries the SDK; a build without it says so in the row
+  // rather than offering a driver it cannot open.
+  auto* driverCombo = new QComboBox(page);
+  driverCombo->addItem(locText("preferences.driver.wasapi"),
+                       static_cast<int>(akseq::audio::DriverKind::Wasapi));
+  if (akseq::audio::asioAvailable()) {
+    driverCombo->addItem(locText("preferences.driver.asio"),
+                         static_cast<int>(akseq::audio::DriverKind::Asio));
+  } else {
+    driverCombo->addItem(locText("preferences.driver.asio.unavailable"), -1);
+  }
+  driverCombo_ = driverCombo;
+  form->addRow(locText("preferences.driver"), driverCombo);
+
+  auto* deviceCombo = new QComboBox(page);
+  deviceCombo->setMinimumWidth(280);
+  deviceCombo_ = deviceCombo;
+  form->addRow(locText("preferences.output"), deviceCombo);
+
+  auto* deviceNote = new QLabel(page);
+  deviceNote->setObjectName(QStringLiteral("dialogNote"));
+  deviceNote->setWordWrap(true);
+  deviceNote_ = deviceNote;
+  form->addRow(QString(), deviceNote);
+
+  auto* rateCombo = new QComboBox(page);
+  rateCombo_ = rateCombo;
+  form->addRow(locText("preferences.rate"), rateCombo);
+
+  auto* rateNote = new QLabel(page);
+  rateNote->setObjectName(QStringLiteral("dialogNote"));
+  rateNote->setWordWrap(true);
+  rateNote_ = rateNote;
+  form->addRow(QString(), rateNote);
+
+  auto* bitsCombo = new QComboBox(page);
+  bitsCombo->addItem(locText("preferences.bits.16"), 16);
+  bitsCombo->addItem(locText("preferences.bits.24"), 24);
+  bitsCombo_ = bitsCombo;
+  form->addRow(locText("preferences.bits"), bitsCombo);
+
+  auto* bufferCombo = new QComboBox(page);
+  bufferCombo->addItem(locText("preferences.buffer.default"), 0);
+  for (const unsigned frames : akseq::audio::offeredBufferSizes()) {
+    bufferCombo->addItem(locText("preferences.buffer.frames",
+                                 {{"frames", std::to_string(frames)}}),
+                         static_cast<int>(frames));
+  }
+  bufferCombo_ = bufferCombo;
+  form->addRow(locText("preferences.buffer"), bufferCombo);
+
+  auto* qualityCombo = new QComboBox(page);
+  qualityCombo->addItem(locText("preferences.quality.normal"),
+                        static_cast<int>(akseq::audio::AudioQuality::Normal));
+  qualityCombo->addItem(locText("preferences.quality.high"),
+                        static_cast<int>(akseq::audio::AudioQuality::High));
+  qualityCombo_ = qualityCombo;
+  form->addRow(locText("preferences.quality"), qualityCombo);
+
+  auto* midiInCombo = new QComboBox(page);
+  midiInCombo->setMinimumWidth(280);
+  midiInCombo_ = midiInCombo;
+  form->addRow(locText("preferences.midi.in"), midiInCombo);
+
+  auto* midiOutCombo = new QComboBox(page);
+  midiOutCombo->setMinimumWidth(280);
+  midiOutCombo_ = midiOutCombo;
+  form->addRow(locText("preferences.midi.out"), midiOutCombo);
+
+  layout->addLayout(form);
+
+  auto* qualityNote = new QLabel(locText("preferences.quality.hint"), page);
+  qualityNote->setObjectName(QStringLiteral("dialogNote"));
+  qualityNote->setWordWrap(true);
+  layout->addWidget(qualityNote);
+
+  layout->addSpacing(4);
+  layout->addWidget(sectionLabel(page, locText("preferences.status")));
+  auto* status = new QLabel(page);
+  status->setObjectName(QStringLiteral("dialogNote"));
+  status->setWordWrap(true);
+  status->setText(liveStatus_.isEmpty() ? locText("preferences.status.unknown") : liveStatus_);
+  statusLabel_ = status;
+  layout->addWidget(status);
+  layout->addStretch(1);
+
+  // The MIDI ports are filled here rather than in refreshDevices: they do not depend on the audio
+  // driver, and re-enumerating them on every driver change would be work with no visible effect.
+  midiInCombo->addItem(locText("preferences.midi.none"), QString());
+  for (const auto& port : akseq::audio::enumerateMidiInputs()) {
+    midiInCombo->addItem(QString::fromStdString(port.name), QString::fromStdString(port.name));
+  }
+  midiOutCombo->addItem(locText("preferences.midi.none"), QString());
+  for (const auto& port : akseq::audio::enumerateMidiOutputs()) {
+    midiOutCombo->addItem(QString::fromStdString(port.name), QString::fromStdString(port.name));
+  }
+
+  // Selections, from the state the application is in now. A stored port that is no longer installed
+  // simply leaves the combo on "None" - the state is kept, so plugging it back in restores the choice.
+  const int driverIndex = driverCombo->findData(static_cast<int>(state_.driver));
+  driverCombo->setCurrentIndex(driverIndex >= 0 ? driverIndex
+                                                : (akseq::audio::asioAvailable() ? 0 : 0));
+  const int bitsIndex = bitsCombo->findData(static_cast<int>(state_.bitsPerSample));
+  bitsCombo->setCurrentIndex(bitsIndex >= 0 ? bitsIndex : 0);
+  const int bufferIndex = bufferCombo->findData(static_cast<int>(state_.bufferFrames));
+  bufferCombo->setCurrentIndex(bufferIndex >= 0 ? bufferIndex : 0);
+  const int qualityIndex = qualityCombo->findData(static_cast<int>(state_.quality));
+  qualityCombo->setCurrentIndex(qualityIndex >= 0 ? qualityIndex : 0);
+  const int midiInIndex = midiInCombo->findData(QString::fromStdString(state_.midiInput));
+  midiInCombo->setCurrentIndex(midiInIndex >= 0 ? midiInIndex : 0);
+  const int midiOutIndex = midiOutCombo->findData(QString::fromStdString(state_.midiOutput));
+  midiOutCombo->setCurrentIndex(midiOutIndex >= 0 ? midiOutIndex : 0);
+
+  // CHANGING THE DRIVER OR THE DEVICE OR THE WIDTH RE-PROBES. The sample rates an endpoint accepts are
+  // a property of the endpoint at the width being asked for, so the list follows the selection rather
+  // than being fixed when the dialog opens.
+  connect(driverCombo, &QComboBox::currentIndexChanged, this, [this](int) { refreshDevices(); });
+  connect(deviceCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+    refreshSampleRates();
+  });
+  connect(bitsCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+    refreshSampleRates();
+  });
+}
+
+void PreferencesDialog::buildMcpTab(QWidget* page) {
+  auto* layout = new QVBoxLayout(page);
+  layout->setContentsMargins(12, 12, 12, 12);
+  layout->setSpacing(10);
+
+  auto* enable = new QCheckBox(locText("preferences.mcp.enable"), page);
+  enable->setChecked(state_.mcpActive);
+  enable->setObjectName(QStringLiteral("preferencesMcpEnable"));
+  layout->addWidget(enable);
+
+  auto* form = new QFormLayout();
+  form->setHorizontalSpacing(16);
+  form->setVerticalSpacing(9);
+  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+  // THE ADDRESS IS A READ-ONLY FACT, NOT A SETTING. The transport binds loopback only — that is a
+  // deliberate property of the seam (`ui/mcp/akseq_mcp.h`: "A peer that is not 127.0.0.1 is closed
+  // without being served"), so offering an editable address would be offering a control that cannot
+  // take effect. The row still exists because "which address is it on?" is a question a user asks.
+  auto* address = new QLabel(locText("preferences.mcp.address.value"), page);
+  address->setObjectName(QStringLiteral("dialogNote"));
+  form->addRow(locText("preferences.mcp.address"), address);
+
+  auto* port = new QSpinBox(page);
+  port->setRange(1024, 65535);
+  port->setValue(state_.mcpPort > 0 ? state_.mcpPort : 3456);
+  port->setObjectName(QStringLiteral("preferencesMcpPort"));
+  form->addRow(locText("preferences.mcp.port"), port);
+
+  layout->addLayout(form);
+
+  auto* portNote = new QLabel(locText("preferences.mcp.port.hint"), page);
+  portNote->setObjectName(QStringLiteral("dialogNote"));
+  portNote->setWordWrap(true);
+  layout->addWidget(portNote);
+
+  layout->addSpacing(4);
+  layout->addWidget(sectionLabel(page, locText("preferences.status")));
+  // THE SERVER'S OWN ANSWER, not a guess from the checkbox: the checkbox is what the user ASKED for,
+  // and the status is what the listener is actually doing. They differ exactly when a start failed, and
+  // that is the case a user needs to see.
+  auto* status = new QLabel(
+      mcpStatus_.isEmpty() ? locText("preferences.mcp.status.unknown") : mcpStatus_, page);
+  status->setObjectName(QStringLiteral("preferencesMcpStatus"));
+  status->setWordWrap(true);
+  layout->addWidget(status);
+  layout->addStretch(1);
+
+  // Port 0 in the state means "never configured": the spin box shows the default and Apply writes it.
+  connect(enable, &QCheckBox::toggled, port, &QWidget::setEnabled);
+  port->setEnabled(enable->isChecked());
+}
+
+void PreferencesDialog::buildVstTab(QWidget* page) {
+  auto* layout = new QVBoxLayout(page);
+  layout->setContentsMargins(12, 12, 12, 12);
+  layout->setSpacing(10);
+
+  auto* enable = new QCheckBox(locText("preferences.vst.enable"), page);
+  enable->setChecked(state_.vstBridgeEnabled);
+  enable->setObjectName(QStringLiteral("preferencesVstEnable"));
+  layout->addWidget(enable);
+
+  auto* installRow = new QHBoxLayout();
+  auto* install = new QPushButton(locText("preferences.vst.install"), page);
+  install->setObjectName(QStringLiteral("preferencesVstInstall"));
+  // THE BUTTON IS PRESENT AND HONEST. It reports what the bridge would do and does not pretend to
+  // have done it: there is no VST3 to install yet, and a button that silently did nothing would read
+  // as a bug in the app rather than as a feature that has not shipped.
+  connect(install, &QPushButton::clicked, this, [this]() {
+    if (auto* label = findChild<QLabel*>(QStringLiteral("preferencesVstNote"))) {
+      label->setText(locText("preferences.vst.install.result"));
+    }
+  });
+  installRow->addWidget(install);
+  installRow->addStretch(1);
+  layout->addLayout(installRow);
+
+  auto* note = new QLabel(locText("preferences.vst.install.hint"), page);
+  note->setObjectName(QStringLiteral("preferencesVstNote"));
+  note->setWordWrap(true);
+  layout->addWidget(note);
+
+  layout->addSpacing(4);
+  auto* form = new QFormLayout();
+  form->setHorizontalSpacing(16);
+  form->setVerticalSpacing(9);
+  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  auto* connection = new QLabel(locText("preferences.vst.notImplemented"), page);
+  connection->setObjectName(QStringLiteral("dialogNote"));
+  connection->setWordWrap(true);
+  form->addRow(locText("preferences.vst.connection"), connection);
+  layout->addLayout(form);
+
+  layout->addStretch(1);
+  connect(enable, &QCheckBox::toggled, install, &QWidget::setEnabled);
+  install->setEnabled(enable->isChecked());
+}
+
+void PreferencesDialog::buildInterfaceTab(QWidget* page) {
+  auto* layout = new QVBoxLayout(page);
+  layout->setContentsMargins(12, 12, 12, 12);
+  layout->setSpacing(10);
+
+  auto* form = new QFormLayout();
+  form->setHorizontalSpacing(16);
+  form->setVerticalSpacing(9);
+  form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+  auto* language = new QComboBox(page);
+  language->addItem(locText("preferences.language.en"), QStringLiteral("en"));
+  language->addItem(locText("preferences.language.ja"), QStringLiteral("ja"));
+  language->setObjectName(QStringLiteral("preferencesLanguage"));
+  const int languageIndex = language->findData(QString::fromStdString(state_.locale));
+  language->setCurrentIndex(languageIndex >= 0 ? languageIndex : 0);
+  form->addRow(locText("preferences.language"), language);
+
+  // DELIBERATELY NOT HERE: a "tag code page" row. The settings file has carried that field since the
+  // Win32 shell and NOTHING reads it — no decode path consults it — so a control for it would be a
+  // switch that changes a number in a file and nothing a user can see or hear. A preferences pane must
+  // not offer choices that do nothing; when the decode path honours the field, the row comes back.
+  auto* reverb = new QSpinBox(page);
+  reverb->setRange(0, 400);
+  reverb->setValue(state_.reverbWet);
+  reverb->setSuffix(QStringLiteral(" %"));
+  reverb->setObjectName(QStringLiteral("preferencesReverbWet"));
+  form->addRow(locText("preferences.reverb"), reverb);
+
+  layout->addLayout(form);
+
+  auto* note = new QLabel(locText("preferences.interface.hint"), page);
+  note->setObjectName(QStringLiteral("dialogNote"));
+  note->setWordWrap(true);
+  layout->addWidget(note);
+  layout->addStretch(1);
+}
+
+void PreferencesDialog::refreshDevices() {
+  auto* driverCombo = static_cast<QComboBox*>(driverCombo_);
+  auto* deviceCombo = static_cast<QComboBox*>(deviceCombo_);
+  auto* deviceNote = static_cast<QLabel*>(deviceNote_);
+  if (driverCombo == nullptr || deviceCombo == nullptr) return;
+
+  const int driverData = driverCombo->currentData().toInt();
+  if (driverData < 0) {
+    // The ASIO row of a build without the SDK. Selecting it is a statement of intent, not a config.
+    deviceCombo->clear();
+    deviceCombo->addItem(locText("preferences.device.asioUnavailable"));
+    deviceCombo->setEnabled(false);
+    if (deviceNote != nullptr) deviceNote->setText(locText("preferences.device.asioUnavailable.hint"));
+    state_.driver = akseq::audio::DriverKind::Wasapi;
+    refreshSampleRates();
+    return;
+  }
+
+  state_.driver = static_cast<akseq::audio::DriverKind>(driverData);
+  devices_ = akseq::audio::enumerateOutputDevices(state_.driver);
+
+  const QSignalBlocker block(deviceCombo);
+  deviceCombo->clear();
+  if (devices_.empty()) {
+    // AN EMPTY LIST IS SAID, NOT FILLED. A placeholder row here would be a device the user can select
+    // and cannot play through, which is worse than being told there is none.
+    deviceCombo->addItem(state_.driver == akseq::audio::DriverKind::Asio
+                             ? locText("preferences.device.noAsio")
+                             : locText("preferences.device.none"));
+    deviceCombo->setEnabled(false);
+    if (deviceNote != nullptr) {
+      deviceNote->setText(state_.driver == akseq::audio::DriverKind::Asio
+                              ? locText("preferences.device.noAsio.hint")
+                              : locText("preferences.device.none.hint"));
+    }
+  } else {
+    deviceCombo->setEnabled(true);
+    for (const auto& device : devices_) {
+      QString label = QString::fromStdString(device.name);
+      if (!device.detail.empty()) {
+        label += QStringLiteral("  \u2014  ") + QString::fromStdString(device.detail);
+      }
+      if (device.isDefault) label += QStringLiteral("  (") + locText("preferences.device.default") + QLatin1Char(')');
+      deviceCombo->addItem(label, QString::fromStdString(device.id));
+    }
+    int wanted = -1;
+    if (!state_.deviceId.empty()) {
+      wanted = deviceCombo->findData(QString::fromStdString(state_.deviceId));
+    }
+    if (wanted < 0) {
+      // The "system default" is an explicit choice, and it is the empty id: the first row is the
+      // device Windows currently considers default, but the CHOICE "follow the system default" is a
+      // different thing and it is what an empty id means.
+      deviceCombo->insertItem(0, locText("preferences.device.systemDefault"), QString());
+      wanted = 0;
+    }
+    deviceCombo->setCurrentIndex(wanted);
+    if (deviceNote != nullptr) {
+      QString note = locText("preferences.device.count",
+                             {{"count", std::to_string(devices_.size())}});
+      deviceNote->setText(note);
+    }
+  }
+  refreshSampleRates();
+}
+
+void PreferencesDialog::refreshSampleRates() {
+  auto* rateCombo = static_cast<QComboBox*>(rateCombo_);
+  auto* rateNote = static_cast<QLabel*>(rateNote_);
+  auto* deviceCombo = static_cast<QComboBox*>(deviceCombo_);
+  auto* bitsCombo = static_cast<QComboBox*>(bitsCombo_);
+  if (rateCombo == nullptr || deviceCombo == nullptr || bitsCombo == nullptr) return;
+
+  const QString deviceId = deviceCombo->currentData().toString();
+  const unsigned bits = static_cast<unsigned>(bitsCombo->currentData().toInt());
+
+  deviceRates_.clear();
+  if (deviceCombo->isEnabled()) {
+    // THE DEVICE'S OWN ANSWER, probed at the width being asked for. This is what makes the list
+    // trustworthy: a rate that appears here is one the endpoint said it accepts.
+    deviceRates_ = akseq::audio::probeSampleRates(
+        state_.driver, deviceId.toStdString(), bits == 24 ? 24u : 16u);
+  }
+
+  const QSignalBlocker block(rateCombo);
+  rateCombo->clear();
+
+  const bool asio = state_.driver == akseq::audio::DriverKind::Asio;
+  if (asio) {
+    // THE ASIO "DRIVER DEFAULT" ROW, which is the user's own spec for this pane: an ASIO driver's
+    // clock belongs to the interface and its control panel, so "leave it where the driver has it" is
+    // a real and often the right choice. It is stored as rate 0 and resolved when the stream opens.
+    rateCombo->addItem(locText("preferences.rate.driverDefault"), 0);
+  }
+
+  const std::vector<unsigned> rates = deviceRates_.empty() ? akseq::audio::offeredSampleRates()
+                                                           : deviceRates_;
+  for (const unsigned rate : rates) {
+    rateCombo->addItem(locText("preferences.rate.hz", {{"rate", std::to_string(rate)}}),
+                       static_cast<int>(rate));
+  }
+  // THE RATE IN FORCE IS ALWAYS IN THE LIST, even when the device did not report it.
+  //
+  // Without this the combo silently snapped to the device's first reported rate while the session was
+  // running at the stored one, so the pane showed 48000 for a stream at 44100 and an Apply that touched
+  // nothing else would have committed a change the user never made. The current setting is a fact about
+  // the session and belongs on screen; the note below still says which rates the DEVICE reported, which
+  // is what tells the user whether their choice will be accepted or converted.
+  if (state_.sampleRate != 0 && rateCombo->findData(static_cast<int>(state_.sampleRate)) < 0) {
+    rateCombo->addItem(locText("preferences.rate.hz", {{"rate", std::to_string(state_.sampleRate)}}),
+                       static_cast<int>(state_.sampleRate));
+  }
+  int wanted = rateCombo->findData(static_cast<int>(state_.sampleRate));
+  if (wanted < 0) wanted = 0;
+  rateCombo->setCurrentIndex(wanted);
+
+  if (rateNote != nullptr) {
+    if (deviceRates_.empty() && deviceCombo->isEnabled()) {
+      // The probe answers nothing for a device that would not open; say so and be explicit that the
+      // ladder below is the pane's offer rather than the device's report.
+      rateNote->setText(asio ? locText("preferences.rate.unreported.asio")
+                             : locText("preferences.rate.unreported"));
+    } else {
+      QStringList list;
+      for (const unsigned rate : deviceRates_) list << QString::number(rate);
+      rateNote->setText(list.isEmpty() ? locText("preferences.rate.unreported")
+                                       : locText("preferences.rate.supported",
+                                                 {{"rates", list.join(QStringLiteral(", ")).toStdString()}}));
+    }
+  }
+}
+
+void PreferencesDialog::readWidgetsIntoState() {
+  auto* driverCombo = static_cast<QComboBox*>(driverCombo_);
+  auto* deviceCombo = static_cast<QComboBox*>(deviceCombo_);
+  auto* rateCombo = static_cast<QComboBox*>(rateCombo_);
+  auto* bitsCombo = static_cast<QComboBox*>(bitsCombo_);
+  auto* bufferCombo = static_cast<QComboBox*>(bufferCombo_);
+  auto* qualityCombo = static_cast<QComboBox*>(qualityCombo_);
+  auto* midiInCombo = static_cast<QComboBox*>(midiInCombo_);
+  auto* midiOutCombo = static_cast<QComboBox*>(midiOutCombo_);
+
+  const int driverData = driverCombo != nullptr ? driverCombo->currentData().toInt() : 0;
+  state_.driver = driverData < 0 ? akseq::audio::DriverKind::Wasapi
+                                 : static_cast<akseq::audio::DriverKind>(driverData);
+  state_.deviceId = deviceCombo != nullptr && deviceCombo->isEnabled()
+                        ? deviceCombo->currentData().toString().toStdString()
+                        : std::string();
+  if (rateCombo != nullptr) state_.sampleRate = static_cast<unsigned>(rateCombo->currentData().toInt());
+  if (bitsCombo != nullptr) state_.bitsPerSample = static_cast<unsigned>(bitsCombo->currentData().toInt());
+  if (bufferCombo != nullptr) {
+    state_.bufferFrames = static_cast<unsigned>(bufferCombo->currentData().toInt());
+  }
+  if (qualityCombo != nullptr) {
+    state_.quality = static_cast<akseq::audio::AudioQuality>(qualityCombo->currentData().toInt());
+  }
+  if (midiInCombo != nullptr) state_.midiInput = midiInCombo->currentData().toString().toStdString();
+  if (midiOutCombo != nullptr) {
+    state_.midiOutput = midiOutCombo->currentData().toString().toStdString();
+  }
+
+  if (auto* enable = findChild<QCheckBox*>(QStringLiteral("preferencesMcpEnable"))) {
+    state_.mcpActive = enable->isChecked();
+  }
+  if (auto* port = findChild<QSpinBox*>(QStringLiteral("preferencesMcpPort"))) {
+    state_.mcpPort = port->value();
+  }
+  if (auto* enable = findChild<QCheckBox*>(QStringLiteral("preferencesVstEnable"))) {
+    state_.vstBridgeEnabled = enable->isChecked();
+  }
+  if (auto* language = findChild<QComboBox*>(QStringLiteral("preferencesLanguage"))) {
+    state_.locale = language->currentData().toString().toStdString();
+  }
+  if (auto* reverb = findChild<QSpinBox*>(QStringLiteral("preferencesReverbWet"))) {
+    state_.reverbWet = reverb->value();
+  }
+
+  // WHETHER THE STREAM HAS TO BE RE-OPENED. A rate, a device, a driver, a width, a period or a quality
+  // change all mean a new device stream; the locale and the reverb level do not. The shell uses this
+  // rather than restarting audio on every Apply, because a restart re-loads the Player.
+  audioChanged_ = state_.driver != initial_.driver || state_.deviceId != initial_.deviceId ||
+                  state_.sampleRate != initial_.sampleRate ||
+                  state_.bitsPerSample != initial_.bitsPerSample ||
+                  state_.bufferFrames != initial_.bufferFrames || state_.quality != initial_.quality;
+}
+
+void PreferencesDialog::applyDefaults() {
+  auto* driverCombo = static_cast<QComboBox*>(driverCombo_);
+  auto* deviceCombo = static_cast<QComboBox*>(deviceCombo_);
+  auto* rateCombo = static_cast<QComboBox*>(rateCombo_);
+  auto* bitsCombo = static_cast<QComboBox*>(bitsCombo_);
+  auto* bufferCombo = static_cast<QComboBox*>(bufferCombo_);
+  auto* qualityCombo = static_cast<QComboBox*>(qualityCombo_);
+  auto* midiInCombo = static_cast<QComboBox*>(midiInCombo_);
+  auto* midiOutCombo = static_cast<QComboBox*>(midiOutCombo_);
+
+  // THE DEFAULTS ARE THE PRE-PANE BEHAVIOUR: WASAPI on the system default endpoint at 44.1 kHz, 16
+  // bits, the backend's own period, Normal quality, no MIDI ports. Restoring them is what "restore
+  // defaults" has to mean for a user who broke something and wants the app back.
+  if (driverCombo != nullptr) driverCombo->setCurrentIndex(0);
+  if (deviceCombo != nullptr && deviceCombo->isEnabled()) deviceCombo->setCurrentIndex(0);
+  refreshSampleRates();
+  if (rateCombo != nullptr) {
+    const int index = rateCombo->findData(44100);
+    rateCombo->setCurrentIndex(index >= 0 ? index : 0);
+  }
+  if (bitsCombo != nullptr) bitsCombo->setCurrentIndex(0);
+  if (bufferCombo != nullptr) bufferCombo->setCurrentIndex(0);
+  if (qualityCombo != nullptr) qualityCombo->setCurrentIndex(0);
+  if (midiInCombo != nullptr) midiInCombo->setCurrentIndex(0);
+  if (midiOutCombo != nullptr) midiOutCombo->setCurrentIndex(0);
+
+  if (auto* enable = findChild<QCheckBox*>(QStringLiteral("preferencesMcpEnable"))) {
+    enable->setChecked(false);
+  }
+  if (auto* enable = findChild<QCheckBox*>(QStringLiteral("preferencesVstEnable"))) {
+    enable->setChecked(false);
+  }
+  if (auto* reverb = findChild<QSpinBox*>(QStringLiteral("preferencesReverbWet"))) {
+    reverb->setValue(100);
+  }
 }
 
 void PreferencesDialog::mousePressEvent(QMouseEvent* event) {
@@ -81,6 +653,36 @@ void PreferencesDialog::mousePressEvent(QMouseEvent* event) {
     return;
   }
   QDialog::mousePressEvent(event);
+}
+
+// ---- the headless check's view of the pane -----------------------------------------------------
+
+int PreferencesDialog::deviceCountForCheck() const {
+  auto* combo = static_cast<const QComboBox*>(deviceCombo_);
+  return combo == nullptr ? 0 : combo->count();
+}
+
+QString PreferencesDialog::deviceLabelForCheck(int index) const {
+  auto* combo = static_cast<const QComboBox*>(deviceCombo_);
+  if (combo == nullptr || index < 0 || index >= combo->count()) return QString();
+  return combo->itemText(index);
+}
+
+bool PreferencesDialog::deviceControlEnabledForCheck() const {
+  auto* combo = static_cast<const QComboBox*>(deviceCombo_);
+  return combo != nullptr && combo->isEnabled();
+}
+
+int PreferencesDialog::sampleRateCountForCheck() const {
+  auto* combo = static_cast<const QComboBox*>(rateCombo_);
+  return combo == nullptr ? 0 : combo->count();
+}
+
+void PreferencesDialog::chooseDriverForCheck(akseq::audio::DriverKind driver) {
+  auto* combo = static_cast<QComboBox*>(driverCombo_);
+  if (combo == nullptr) return;
+  const int index = combo->findData(static_cast<int>(driver));
+  if (index >= 0) combo->setCurrentIndex(index);  // the signal rebuilds the device list
 }
 
 // ============================================================================

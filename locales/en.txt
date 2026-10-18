@@ -964,3 +964,75 @@ tool.move = Move
 tool.move.desc = Move notes anywhere in time and pitch
 tool.delete = Delete
 tool.delete.desc = Delete clicked notes
+
+# --- preferences (the gear at the bottom of the rail, and Options -> Preferences) ------------------
+app.rail.preferences = Preferences
+#. Accessible name of the gear button at the bottom of the side rail.
+app.rail.preferences.hint = Preferences - audio devices, MIDI, the MCP server and the VST bridge
+preferences.hardware = Hardware
+preferences.mcp = MCP
+preferences.vst = VST Bridge
+preferences.interface = Interface
+preferences.driver = Driver
+preferences.driver.wasapi = WASAPI
+preferences.driver.asio = ASIO
+preferences.driver.asio.unavailable = ASIO (not built in)
+preferences.output = Output device
+preferences.device.none = No output device was found
+preferences.device.none.hint = This machine reported no audio output endpoint. The app runs with the playhead and no sound; plug a device in and reopen this pane.
+preferences.device.noAsio = No ASIO driver is installed
+preferences.device.noAsio.hint = No driver is registered under SOFTWARE\ASIO. Install the interface's ASIO driver, or choose WASAPI.
+preferences.device.asioUnavailable = ASIO is not available in this build
+preferences.device.asioUnavailable.hint = This build was compiled without the ASIO SDK. Install the SDK and reconfigure to add the driver; WASAPI is used meanwhile.
+preferences.device.systemDefault = System default output
+preferences.device.default = default
+preferences.device.count = {count} device(s), enumerated from Windows now. The default one is marked.
+preferences.rate = Sample rate
+preferences.rate.hz = {rate} Hz
+preferences.rate.driverDefault = Driver default
+preferences.rate.supported = This device reports: {rates} Hz.
+preferences.rate.unreported = This device did not report which rates it accepts; the rates listed are the ones the app offers, and the engine will convert if the device refuses one.
+preferences.rate.unreported.asio = The ASIO driver did not report its rates. "Driver default" leaves the clock to the interface's own control panel.
+preferences.bits = Bit depth
+preferences.bits.16 = 16-bit
+preferences.bits.24 = 24-bit
+preferences.buffer = Buffer size
+preferences.buffer.default = Backend default
+preferences.buffer.frames = {frames} samples
+preferences.quality = Quality
+preferences.quality.normal = Normal
+preferences.quality.high = High
+preferences.quality.hint = Normal runs in shared mode, so other applications keep playing. High asks for exclusive mode at the device's lowest period and falls back to shared mode, saying so, when the endpoint refuses.
+preferences.midi.in = MIDI input
+preferences.midi.out = MIDI output
+preferences.midi.none = None
+preferences.status = Status
+preferences.status.unknown = The audio stream has not been opened yet.
+preferences.audio.failed = The audio device could not be opened: {detail}
+preferences.mcp.enable = Enable the MCP server at launch
+preferences.mcp.address = Address
+preferences.mcp.address.value = 127.0.0.1 (loopback only)
+preferences.mcp.port = Port
+preferences.mcp.port.hint = The server binds loopback only, by design, so it cannot be reached from another machine even if the port is guessed.
+preferences.mcp.status.unknown = The MCP status is reported after the server is started or stopped.
+preferences.vst.enable = Enable the VST bridge
+preferences.vst.install = Install VST...
+preferences.vst.install.hint = The VST bridge is not implemented yet. This button records the installation; it does not copy any files.
+preferences.vst.install.result = Not installed: the VST bridge is not implemented in this build.
+preferences.vst.connection = Connection
+preferences.vst.notImplemented = Not connected - the VST bridge is not implemented in this build.
+preferences.language = Language
+preferences.language.en = English
+preferences.language.ja = Japanese
+preferences.reverb = Reverb wet level
+preferences.interface.hint = The language applies immediately. The reverb wet level is a percentage of the depth the song's own reverb command asks for; 100 is what the player does by default.
+preferences.reset = Restore defaults
+preferences.apply = Apply
+
+# --- the audio health warning in the status bar ------------------------------------------------
+#. Shown in red while the audio output is not running; {detail} is the driver's own reason.
+audio.alert.driver = Audio output is not running: {detail}
+#. Shown when the chosen driver could not start and the app is playing through another one.
+audio.alert.fallback = The selected audio driver could not start: {detail}
+#. Shown when the device is running but starving: {count} dropouts in the last second, {buffer} samples, {rate} Hz.
+audio.alert.jitter = Audio dropouts: {count} in the last second, so playback stutters. This system cannot keep up with a {buffer}-sample buffer at {rate} Hz — raise the buffer size, or lower the sample rate or quality, in Preferences.

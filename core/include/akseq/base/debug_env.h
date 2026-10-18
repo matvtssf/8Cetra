@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdlib>
+#include <string>
 
 namespace akseq::base {
 
@@ -24,6 +25,24 @@ namespace akseq::base {
 #else
   const char* value = std::getenv(name);
   return value != nullptr && value[0] != '\0';
+#endif
+}
+
+// THE VALUE OF A DEBUG VARIABLE, for the gates that take a NUMBER rather than a flag (which tab a
+// capture should open on, how many frames a probe should render). Empty when the variable is unset,
+// so a caller can tell "not asked" from "asked for zero". Same CRT rationale as above: the value is
+// copied out and the CRT's buffer is freed, so a caller never sees a raw `getenv` pointer.
+[[nodiscard]] inline std::string debugEnvValue(const char* name) {
+#if defined(_MSC_VER)
+  char* value = nullptr;
+  std::size_t size = 0;
+  if (_dupenv_s(&value, &size, name) != 0 || value == nullptr) return {};
+  std::string out(value);
+  std::free(value);
+  return out;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string() : std::string(value);
 #endif
 }
 

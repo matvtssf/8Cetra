@@ -11,6 +11,11 @@
 // If the Lead would rather have a virtual on `AudioOutput`, `refreshAudioStats` is the single place
 // to forward from.
 //
+// IT LIVES IN THE PUBLIC TREE because the UI is a consumer: the transport's warning about dropouts
+// ("the system cannot keep up") is exactly these counters, and keeping them inside `app/audio` would
+// have left the one surface that has to report a stutter unable to read it. The header stays
+// separate from `audio_output.h` so the frozen interface is untouched.
+//
 // HOW TO USE IT (the app's side, once, after createAudioOutput()):
 //
 //     auto out = akseq::audio::createAudioOutput();
