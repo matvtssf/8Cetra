@@ -2197,7 +2197,7 @@ void MainWindow::buildUi() {
                                  .c_str());
           });
   connect(roll_, &PianoRollView::noteStartMoved, this,
-          [this](int track, std::size_t eventIndex, std::int32_t requestedTick,
+          [this](int track, std::size_t eventIndex, std::int32_t /*requestedTick*/,
                  std::int32_t landedTick) {
             auto r = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
                                                 eventIndex, landedTick);
@@ -2223,8 +2223,8 @@ void MainWindow::buildUi() {
             std::size_t curIdx = eventIndex;
             if (curIdx < seq_.tracks[track].events.size() && newKey != seq_.tracks[track].events[curIdx].key) {
               std::vector<akseq::edit::Shift> shifts;
-              akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
-                                                   curIdx, newKey, &shifts);
+              (void)akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track),
+                                                         curIdx, newKey, &shifts);
             }
             if (curIdx < seq_.tracks[track].events.size() && newTick != seq_.tracks[track].events[curIdx].tick) {
               auto rMove = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
@@ -2245,7 +2245,7 @@ void MainWindow::buildUi() {
             auto rMove = akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track),
                                                     eventIndex, newStartTick);
             std::size_t actualIdx = rMove.ok() ? rMove.value.eventIndex : eventIndex;
-            akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), actualIdx, newDuration);
+            (void)akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), actualIdx, newDuration);
             checkSlurTrimmed(track, actualIdx, newDuration);
             applyModelChange("Resize note start");
           });
@@ -2258,13 +2258,13 @@ void MainWindow::buildUi() {
             if (r.ok()) {
               std::size_t newIdx = r.value.eventIndex;
               if (newIdx < seq_.tracks[track].events.size() && newKey != seq_.tracks[track].events[newIdx].key) {
-                akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track), newIdx, newKey, &shifts);
+                (void)akseq::edit::setNoteKeyAcrossOctaves(seq_, static_cast<std::size_t>(track), newIdx, newKey, &shifts);
               }
               if (duration > 0 && newIdx < seq_.tracks[track].events.size()) {
-                akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), newIdx, duration);
+                (void)akseq::edit::setNoteDuration(seq_, static_cast<std::size_t>(track), newIdx, duration);
               }
               if (newIdx < seq_.tracks[track].events.size() && newTick != seq_.tracks[track].events[newIdx].tick) {
-                akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track), newIdx, newTick);
+                (void)akseq::edit::moveNoteStart(seq_, static_cast<std::size_t>(track), newIdx, newTick);
               }
               applyModelChange("Duplicate note");
             } else {

@@ -187,6 +187,12 @@ struct Theme {
   QColor effectPanLfo;
   QColor effectPanLfoFadeIn;
   QColor effectPanLfoFadeOut;
+  QColor effectSustaining;
+  QColor effectSustainingFadeIn;
+  QColor effectSustainingFadeOut;
+  QColor effectCrossfade;
+  QColor effectCrossfadeFadeIn;
+  QColor effectCrossfadeFadeOut;
   QColor effectUnknown;  // the fallback for a kind this build does not know
   QColor effectUnknownFadeIn;
   QColor effectUnknownFadeOut;

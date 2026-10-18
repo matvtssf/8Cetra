@@ -89,6 +89,10 @@ const char* effectKindName(EffectKind kind) {
       return "Legato";
     case EffectKind::PitchWheel:
       return "Pitch Wheel";
+    case EffectKind::Sustaining:
+      return "Sustaining";
+    case EffectKind::Crossfade:
+      return "Crossfade";
     case EffectKind::Count:
       break;
   }
@@ -168,6 +172,10 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   legato.kind = EffectKind::Legato;
   EffectLane pitchWheel;
   pitchWheel.kind = EffectKind::PitchWheel;
+  EffectLane sustaining;
+  sustaining.kind = EffectKind::Sustaining;
+  EffectLane crossfade;
+  crossfade.kind = EffectKind::Crossfade;
 
   bool havePan = false;
   bool haveVibrato = false;
@@ -177,6 +185,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   bool haveSlur = false;
   bool haveLegato = false;
   bool havePitchWheel = false;
+  bool haveSustaining = false;
+  bool haveCrossfade = false;
 
   // The values in force, so a fade knows where it starts.
   int panValue = 64;        // centred, the driver's own default
@@ -184,6 +194,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   int tremoloValue = 0;
   int reverbValue = 0;
   int pitchWheelValue = 0;
+  int crossfadeValue = 64;
 
   // PANBRELLO. `panLfoRate`/`panLfoShape` are not drawn - the band shows the excursion, which is what
   // the ear hears - but the RATE is part of "what the player actually does" and a lane that claimed to
@@ -298,6 +309,34 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         havePitchWheel = true;
         break;
       }
+      case 0xF8:  // AlternateVoiceOn (Sustaining)
+        addPoint(sustaining.points, e, e.tick, 1, 1);
+        haveSustaining = true;
+        break;
+      case 0xF9:  // AlternateVoiceOff (Sustaining off)
+        addPoint(sustaining.points, e, e.tick, 0, 0);
+        haveSustaining = true;
+        break;
+      case 0xF4:  // OverlayVoiceOn (Crossfade / Dual Voice)
+        addPoint(crossfade.points, e, e.tick, 64, 64);
+        haveCrossfade = true;
+        break;
+      case 0xF5:  // OverlayVoiceOff
+        addPoint(crossfade.points, e, e.tick, 0, 0);
+        haveCrossfade = true;
+        break;
+      case 0xF6:  // OverlayVolumeBalance
+        crossfadeValue = static_cast<int>(e.raw[0]) & 0x7F;
+        addPoint(crossfade.points, e, e.tick, crossfadeValue, crossfadeValue);
+        haveCrossfade = true;
+        break;
+      case 0xF7: {  // OverlayVolumeBalanceFade
+        const int target = static_cast<int>(e.raw[1]) & 0x7F;
+        fadePoints(crossfade.points, e, e.tick, crossfadeValue, target);
+        crossfadeValue = target;
+        haveCrossfade = true;
+        break;
+      }
       default:
         // A NOTE CLEARS THE SLIDE OFFSET — the driver does, and the player matches — so the wheel's
         // accumulated value restarts at the note it belongs to. Only a non-zero value needs a point: a
@@ -362,6 +401,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   if (haveSlur) lanes.push_back(std::move(slur));
   if (haveLegato) lanes.push_back(std::move(legato));
   if (havePitchWheel) lanes.push_back(std::move(pitchWheel));
+  if (haveSustaining) lanes.push_back(std::move(sustaining));
+  if (haveCrossfade) lanes.push_back(std::move(crossfade));
 
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
@@ -460,7 +501,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
                               EffectKind::ReverbDepth,  EffectKind::PanLfo,
                               EffectKind::Velocity,     EffectKind::SampleOffset,
                               EffectKind::Slur,         EffectKind::Legato,
-                              EffectKind::PitchWheel};
+                              EffectKind::PitchWheel,   EffectKind::Sustaining,
+                              EffectKind::Crossfade};
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -480,6 +522,10 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool legatoOn = false;
   bool pitchWheelSeen = false;
   bool pitchWheelOn = false;
+  bool sustainingSeen = false;
+  bool sustainingOn = false;
+  bool crossfadeSeen = false;
+  bool crossfadeOn = false;
   if (track < sequence.tracks.size()) {
     for (const Event& e : sequence.tracks[track].events) {
       switch (e.opcode) {
@@ -570,6 +616,26 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         case 0xDB:
           pitchWheelOn = false;
           break;
+        case 0xF8:
+          sustainingOn = true;
+          sustainingSeen = true;
+          break;
+        case 0xF9:
+          sustainingOn = false;
+          sustainingSeen = true;
+          break;
+        case 0xF4:
+          crossfadeOn = true;
+          crossfadeSeen = true;
+          break;
+        case 0xF5:
+          crossfadeOn = false;
+          crossfadeSeen = true;
+          break;
+        case 0xF6:
+        case 0xF7:
+          crossfadeSeen = true;
+          break;
         default:
           break;
       }
@@ -630,6 +696,14 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
       case EffectKind::PitchWheel:
         row.inUse = pitchWheelSeen;
         row.on = pitchWheelOn;
+        break;
+      case EffectKind::Sustaining:
+        row.inUse = sustainingSeen;
+        row.on = sustainingOn;
+        break;
+      case EffectKind::Crossfade:
+        row.inUse = crossfadeSeen;
+        row.on = crossfadeOn;
         break;
       case EffectKind::Count:
         break;
@@ -712,6 +786,15 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
     case EffectKind::PitchWheel:
       events.push_back(EffectEvent{0xDA, {1, 0, 0}, 1, "PortamentoOn"});
       break;
+    case EffectKind::Sustaining:
+      events.push_back(EffectEvent{0xF8, {0, 0, 0}, 0, "AlternateVoiceOn"});
+      break;
+    case EffectKind::Crossfade: {
+      const std::uint8_t p1 = static_cast<std::uint8_t>(program >= 0 ? program : 0);
+      const std::uint8_t p2 = static_cast<std::uint8_t>((program >= 0 ? program : 0) + 1);
+      events.push_back(EffectEvent{0xF4, {p1, p2, 0}, 2, "OverlayVoiceOn"});
+      break;
+    }
     case EffectKind::Count:
       break;
   }
@@ -748,6 +831,12 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       break;
     case EffectKind::PitchWheel:
       events.push_back(EffectEvent{0xDB, {0, 0, 0}, 0, "PortamentoOff"});
+      break;
+    case EffectKind::Sustaining:
+      events.push_back(EffectEvent{0xF9, {0, 0, 0}, 0, "AlternateVoiceOff"});
+      break;
+    case EffectKind::Crossfade:
+      events.push_back(EffectEvent{0xF5, {0, 0, 0}, 0, "OverlayVoiceOff"});
       break;
     case EffectKind::Volume:
     case EffectKind::Pan:

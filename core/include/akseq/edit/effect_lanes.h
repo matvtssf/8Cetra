@@ -63,12 +63,17 @@ enum class EffectKind : std::uint8_t {
   Legato,
   // 0xA4 PitchSlide / pitch bend / portamento: relative semitone pitch glide
   PitchWheel,
+  // 0xF8 AlternateVoiceOn / 0xF9 AlternateVoiceOff: note alternates channels
+  Sustaining,
+  // 0xF4 OverlayVoiceOn / 0xF5 OverlayVoiceOff / 0xF6 / 0xF7: Anxious Heart dual-sample crossfade
+  Crossfade,
   Count
 };
 
 // Whether an effect is a two-state switch (On/Off) rather than a continuous curve.
 [[nodiscard]] constexpr bool isSwitchEffect(EffectKind kind) noexcept {
-  return kind == EffectKind::Slur || kind == EffectKind::Legato || kind == EffectKind::SampleOffset;
+  return kind == EffectKind::Slur || kind == EffectKind::Legato ||
+         kind == EffectKind::SampleOffset || kind == EffectKind::Sustaining;
 }
 
 // The effect's name, for a lane label. Never null.

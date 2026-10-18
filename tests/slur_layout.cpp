@@ -200,6 +200,37 @@ int main() {
     check(only != nullptr && !only->inSlur, "and it is not in a slur figure");
   }
 
+  // --- first note trimmed shorter than second note start deletes slur ---
+  {
+    Sequence seq = oneTrack();
+    seq.tracks[0].events.push_back(control(0xCC, 0, 0x20));
+    seq.tracks[0].events.push_back(note(60, 0, 48, 0x21, /*slurred=*/true));
+    seq.tracks[0].events.push_back(note(64, 48, 48, 0x22, /*slurred=*/true));
+    seq.tracks[0].events.push_back(control(0xCD, 96, 0x23));
+
+    // Initially slurred:
+    PianoRollLayout layoutBefore = layoutOf(seq);
+    const NoteRect* firstBefore = findNote(layoutBefore, 0, 60);
+    const NoteRect* secondBefore = findNote(layoutBefore, 48, 64);
+    check(firstBefore != nullptr && firstBefore->inSlur, "initially first note in slur");
+    check(secondBefore != nullptr && secondBefore->slurredInto, "initially second note slurredInto");
+
+    // When first note is trimmed shorter than when second note starts (e.g. ends at tick 24 < 48):
+    seq.tracks[0].events[1].duration = 24;
+    for (auto it = seq.tracks[0].events.begin(); it != seq.tracks[0].events.end(); ++it) {
+      if (it->opcode == 0xCC) {
+        seq.tracks[0].events.erase(it);
+        break;
+      }
+    }
+
+    PianoRollLayout layoutAfter = layoutOf(seq);
+    const NoteRect* firstAfter = findNote(layoutAfter, 0, 60);
+    const NoteRect* secondAfter = findNote(layoutAfter, 48, 64);
+    check(firstAfter != nullptr && !firstAfter->inSlur, "after trim shorter than second note start, slur is deleted");
+    check(secondAfter != nullptr && !secondAfter->slurredInto, "after trim, second note is no longer slurred into");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

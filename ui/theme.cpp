@@ -168,6 +168,16 @@ Theme Theme::dark() {
   t.effectPanLfoFadeIn = t.effectPanFadeIn;
   t.effectPanLfoFadeOut = t.effectPanFadeOut;
 
+  // Sustaining: warm violet/indigo family (channel alternating).
+  t.effectSustaining = QColor(165, 105, 245);
+  t.effectSustainingFadeIn = QColor(210, 165, 255);
+  t.effectSustainingFadeOut = QColor(85, 40, 150);
+
+  // Crossfade: teal/cyan dual voice crossfade family.
+  t.effectCrossfade = QColor(40, 205, 195);
+  t.effectCrossfadeFadeIn = QColor(130, 245, 235);
+  t.effectCrossfadeFadeOut = QColor(15, 105, 95);
+
   // Unknown fallback shares Volume's palette.
   t.effectUnknown = t.effectVolume;
   t.effectUnknownFadeIn = t.effectVolumeFadeIn;
@@ -236,6 +246,14 @@ QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type)
       return type == EffectSegmentType::FadeIn ? effectPanLfoFadeIn
            : type == EffectSegmentType::FadeOut ? effectPanLfoFadeOut
            : effectPanLfo;
+    case akseq::edit::EffectKind::Sustaining:
+      return type == EffectSegmentType::FadeIn ? effectSustainingFadeIn
+           : type == EffectSegmentType::FadeOut ? effectSustainingFadeOut
+           : effectSustaining;
+    case akseq::edit::EffectKind::Crossfade:
+      return type == EffectSegmentType::FadeIn ? effectCrossfadeFadeIn
+           : type == EffectSegmentType::FadeOut ? effectCrossfadeFadeOut
+           : effectCrossfade;
     default:
       return type == EffectSegmentType::FadeIn ? effectUnknownFadeIn
            : type == EffectSegmentType::FadeOut ? effectUnknownFadeOut

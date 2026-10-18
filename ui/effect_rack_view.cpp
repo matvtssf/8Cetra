@@ -261,7 +261,8 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
     return parts.join(QStringLiteral("   "));
   }
 
-  if (lane.kind == EffectKind::Slur || lane.kind == EffectKind::Legato || lane.kind == EffectKind::SampleOffset) {
+  if (lane.kind == EffectKind::Slur || lane.kind == EffectKind::Legato ||
+      lane.kind == EffectKind::SampleOffset || lane.kind == EffectKind::Sustaining) {
     QStringList parts;
     for (const auto& pt : lane.points) {
       parts << QStringLiteral("%1:%2")
@@ -274,6 +275,33 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
       }
     }
     if (parts.isEmpty()) return QString::fromStdString(akseq::loc::tr("effect.rack.noValues"));
+    return parts.join(QStringLiteral("   "));
+  }
+
+  if (lane.kind == EffectKind::Crossfade) {
+    QStringList parts;
+    if (seq_ != nullptr && track_ >= 0 && track_ < static_cast<int>(seq_->tracks.size())) {
+      int prog1 = -1, prog2 = -1;
+      for (const auto& ev : seq_->tracks[track_].events) {
+        if (ev.opcode == 0xF4 && ev.raw.size() >= 2) {
+          prog1 = ev.raw[0];
+          prog2 = ev.raw[1];
+          break;
+        }
+      }
+      if (prog1 >= 0) {
+        parts << QStringLiteral("Voice A: %1   Voice B: %2").arg(prog1).arg(prog2);
+      }
+    }
+    for (const auto& pt : lane.points) {
+      if (pt.fadeStart) continue;
+      parts << QStringLiteral("%1:bal %2").arg(pt.tick).arg(pt.value);
+      if (parts.size() >= 12) {
+        parts << QStringLiteral("...");
+        break;
+      }
+    }
+    if (parts.isEmpty()) return QStringLiteral("Dual-sample crossfade (Anxious Heart): 0xF4/0xF6/0xF7");
     return parts.join(QStringLiteral("   "));
   }
 

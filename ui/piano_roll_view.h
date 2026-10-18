@@ -212,6 +212,17 @@ class PianoRollView : public QAbstractScrollArea {
   // snaps, and the status line has to say so rather than imply the note went where the pointer was.
   void noteStartMoved(int track, std::size_t eventIndex, std::int32_t requestedTick,
                       std::int32_t landedTick);
+  // A committed move anywhere (pitch, start tick, or both)
+  void noteMoved(int track, std::size_t eventIndex, int newKey, std::int32_t newTick);
+  // A committed resize of the START of the note
+  void noteStartResized(int track, std::size_t eventIndex, std::int32_t newStartTick, int newDuration);
+  // Note duplication (Ctrl-drag)
+  void noteDuplicateRequested(int track, std::size_t eventIndex, int newKey, std::int32_t newTick,
+                              int duration);
+  // Note scissor split (Alt-click)
+  void noteSplitRequested(int track, std::size_t eventIndex, std::int32_t splitTick);
+  // Note deletion (Right-click release)
+  void noteDeleteRequested(int track, std::size_t eventIndex);
   // The shared axis moved here (a zoom or a scroll); the shell re-reads it into every pane.
   void scaleChanged();
   // (The old `bodyWidthChanged(int)` signal was emitted from resizeEvent and connected nowhere; the
@@ -227,6 +238,8 @@ class PianoRollView : public QAbstractScrollArea {
   void mousePressEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
+  void keyPressEvent(QKeyEvent* event) override;
+  void keyReleaseEvent(QKeyEvent* event) override;
 
  private:
   void rebuildLayout();
@@ -331,7 +344,7 @@ class PianoRollView : public QAbstractScrollArea {
   // MOVE is the third kind: a horizontal drag changes WHEN the note sounds, which the format expresses
   // by handing time between the note and the event in front of it. Committed on release through
   // `akseq::edit::moveNoteStart`, one edit per gesture.
-  enum class DragKind { None, Pitch, Length, Move };
+  enum class DragKind { None, Pitch, Length, Move, ResizeStart };
   DragKind noteDrag_ = DragKind::None;
   int dragTrack_ = -1;
   std::size_t dragEvent_ = 0;
@@ -339,13 +352,20 @@ class PianoRollView : public QAbstractScrollArea {
   int dragOriginalKey_ = -1;
   int dragOriginalDuration_ = 0;
   std::int32_t dragOriginalStartTick_ = 0;
+  std::int32_t dragOriginalEndTick_ = 0;
   int dragPendingKey_ = -1;
   int dragPendingTicks_ = 0;
   // Where a MOVE would land, in ticks. Set on every mouse move and committed once on release.
   std::int32_t dragPendingTick_ = 0;
+  std::int32_t dragPendingStartTick_ = 0;
+  bool isDuplicateDrag_ = false;
+  int rightClickTrack_ = -1;
+  std::size_t rightClickEvent_ = 0;
   bool dragMoved_ = false;
   int selectedEventTrack_ = -1;
   std::size_t selectedEventIndex_ = 0;
+
+  void updateHoverCursor(const QPoint& pos, Qt::KeyboardModifiers modifiers);
   // The sequence's own meter and ppqn, so a snap step falls back to something real when the sequence
   // declares no meter at all.
   int meterTicksPerBeat_ = 0;
