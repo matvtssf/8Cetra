@@ -316,6 +316,18 @@ class Playback {
   [[nodiscard]] int sandboxPeak() const {
     return sandboxPeak_.load(std::memory_order_relaxed);
   }
+  // A CHECK HOOK: render `frames` from the sandbox preview on the calling thread and return the peak
+  // sample (0 when nothing is playing). It advances the preview, so the caller must be done with it.
+  //
+  // WHY THE COUNT AND THE PEAK ARE BOTH HERE. `sandboxPlayCount` proves a request REACHED `playSandbox`
+  // (the wiring); `sandboxPeak` is filled by the device callback, and a headless check has no device - so
+  // before this hook the only way to ask "did the preview produce AUDIO" was to infer it from
+  // `isSandboxPlaying`, which is true for a Player whose bank resolves to silence too. The audition slot
+  // has exactly the same pair (`auditionCount` / `auditionPeak`) and the mapping modal's gated check is
+  // the precedent; this is the sandbox's version of it. The user's report - "FF8 and FF9 music previewing
+  // in the song list ... are not previewing music" - is a silence report, so the check that verifies the
+  // fix has to measure sound, not a flag.
+  [[nodiscard]] int debugRenderSandboxPeak(int frames);
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     return player_ ? player_->liveGainOfTrack(track) : -1;
   }

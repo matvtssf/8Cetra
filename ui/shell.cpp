@@ -7303,11 +7303,8 @@ void MainWindow::previewPlaySong(int row) {
     songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
     return;
   }
-  auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
-  if (!decoded.ok()) {
-    songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
-    return;
-  }
+  // THE FILE'S OWN DECLARED PLAYBACK WINDOW, read before the driver branch below so FF7, FF8 and FF9 all
+  // hand the Player the same thing. Read from the tags, not guessed (docs/08).
   double playbackSeconds = 0.0;
   double fadeSeconds = 0.0;
   if (!chain.value.empty()) {
@@ -7317,6 +7314,91 @@ void MainWindow::previewPlaySong(int row) {
     if (auto v = chain.value.front().tags.find("fade")) {
       if (auto s = akseq::psf::parseTagSeconds(*v)) fadeSeconds = *s;
     }
+  }
+
+  // ---- FF8 (VERSION_3_1) AND FF9 (VERSION_3_2): THE PREVIEW WAS SILENT ----------------------------
+  //
+  // WHY THIS BRANCH EXISTS. The rest of this function decodes the image with `akao::decode`, the FF7
+  // decoder. An FF8 or FF9 document is a PS-X EXE carrying an AKAO VERSION_3_x driver: its sequence is not
+  // an FF7 sequence and the image has no FF7 AKAO header, so that decode fails and the preview reported
+  // the generic error instead of playing. MEASURED against this build: `diag_song` on
+  // "FF8PSF/102 Balamb Garden.psf" and "FF9PSF/105 Vivi's Theme.psf" both answer "no AKAO sequence header
+  // found in the image", and the song-list preview reported started=0 peak=0 for both while FF7 played.
+  // The user's report: "FF8 and FF9 music previewing in the song list in the sidebar and open modals are
+  // not previewing music."
+  //
+  // SO THE PREVIEW RUNS THE SAME INPUT DRIVER THE OPEN PATH RUNS. `openSong` detects these two by the same
+  // predicates and converts with `importFf8` / `importFf9`, which bake the key-split regions and the drum
+  // kit into the stream and synthesize the song's own sample bank. Previewing through anything else would
+  // make the list disagree with what opening the same row plays, which is the defect this branch removes.
+  //
+  // NO MAPPING MODAL HERE, deliberately: browsing a list must not ask a question per row, so the import's
+  // own bank is used - the same sound the modal's "Convert Original" keeps. Arranging to FF7 samples is
+  // still done by opening the song, which is where the choice belongs.
+  const bool isFf8 = akseq::codec::akao::looksLikeFf8Image(program.value.image);
+  const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
+  if (isFf8 || isFf9) {
+    akseq::codec::akao::Sequence sequence;
+    std::shared_ptr<const akseq::play::AkaoBank> bank;
+    QString importFailure;
+    if (isFf8) {
+      auto imported = akseq::codec::akao::importFf8(program.value.image, program.value.loadVma);
+      if (!imported.ok()) {
+        importFailure = QStringLiteral("FF8 import: %1: %2")
+                            .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                 QString::fromStdString(imported.error.detail));
+      } else {
+        sequence = std::move(imported.value.sequence);
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+    } else {
+      // THE CONTAINER'S LENGTH TAG IS THE PLAYBACK WINDOW (docs/76 §5), so the FF9 conversion is clamped
+      // exactly as `openSong` clamps it: without the tag the converted timeline is the control-flow
+      // length, which for FF9 runs up to 32x past what the set intends a listener to hear. The song's own
+      // tags live on the LAST chain member (the deepest library comes first - psf_file.h `loadChain`).
+      akseq::codec::akao::Ff9ImportOptions ff9Options;
+      if (!chain.value.empty()) {
+        if (auto tag = chain.value.back().tags.find("length")) {
+          if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) ff9Options.maxSeconds = *parsed;
+        }
+      }
+      auto imported = akseq::codec::akao::importFf9(program.value.image, program.value.loadVma, ff9Options);
+      if (!imported.ok()) {
+        importFailure = QStringLiteral("FF9 import: %1: %2")
+                            .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                 QString::fromStdString(imported.error.detail));
+      } else {
+        sequence = std::move(imported.value.sequence);
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+    }
+    if (!importFailure.isEmpty()) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    akseq::play::PlayerOptions options;
+    options.sampleRate = Playback::kSampleRate;
+    options.bank = bank;
+    // THE HOST IMAGE, NOT THE FF8/FF9 IMAGE: that is what `openSong` hands the Player once these imports
+    // are loaded (the FF7 host in `flattened_`), and the converted stream has no 0xEC drum kits, so this
+    // only keeps the preview identical to playing the row. It is empty-safe when no FF7 host is present.
+    options.image = flattened_;
+    options.playbackSeconds = playbackSeconds;
+    options.fadeSeconds = fadeSeconds;
+    options.loop = true;
+    auto player = std::make_unique<akseq::play::Player>(sequence, options);
+    playback_.playSandbox(std::move(player));
+    previewPlaying_ = true;
+    if (transport_ != nullptr) transport_->setHasSong(false);
+    songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+    return;
+  }
+
+  auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+    return;
   }
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   auto foundBank = akseq::play::AkaoBank::find(program.value.image);
@@ -7355,6 +7437,87 @@ void MainWindow::stopSongListPreview() {
   if (transport_ != nullptr) {
     transport_->setHasSong(hasSong());
   }
+}
+
+std::vector<std::string> MainWindow::songListPreviewSelfTest() {
+  std::vector<std::string> out;
+
+  struct DriverCase {
+    const char* driver;
+    const char* path;
+  };
+  // ONE DOCUMENT PER DRIVER FAMILY, the same fixtures the other headless checks use. FF7 is the control:
+  // the preview worked for it before this check existed, so a run in which it fails says the harness is
+  // broken rather than the feature being tested.
+  const DriverCase cases[] = {
+      {"ff7", "FF7PSF/101 The Prelude.minipsf"},
+      {"ff8", "FF8PSF/102 Balamb Garden.psf"},
+      {"ff9", "FF9PSF/105 Vivi's Theme.psf"},
+  };
+
+  for (const DriverCase& testCase : cases) {
+    QString error;
+    if (!openSong(QString::fromUtf8(testCase.path), &error)) {
+      out.push_back(std::string("songlist preview ") + testCase.driver + ": FAIL: could not open " +
+                    testCase.path + " (" + error.toStdString() + ")");
+      continue;
+    }
+    // THE ROW A USER WOULD CLICK. Both surfaces that emit `previewPlayRequested` list `folderSongPaths()`
+    // in that order and hand over the index, so the check takes the index from the same function rather
+    // than from wherever the last load left the selection (which is the previous folder's row number).
+    const std::filesystem::path loaded = akseq::ui::songPath(songPath_);
+    const auto paths = folderSongPaths();
+    int row = -1;
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+      if (paths[i].filename() == loaded.filename()) {
+        row = static_cast<int>(i);
+        break;
+      }
+    }
+    if (row < 0) {
+      out.push_back(std::string("songlist preview ") + testCase.driver +
+                    ": FAIL: the loaded song is not in the folder list the preview indexes");
+      continue;
+    }
+
+    // DRIVE THE SHIPPED WIRING, not the slot behind it. `clickPreviewForCheck` selects the row and
+    // presses the Songs tab's Preview button, whose click emits `previewPlayRequested` into the shell's
+    // connection - AGENTS.md §5's third trap is a mechanism that works when driven directly but is not
+    // connected in the shipped path. The Open modal's list connects the same two signals to the SAME
+    // slot (`showSongListDialog`), so proving this surface proves the slot; the driver branch inside it
+    // is what the user's report was about.
+    if (songListPane_ == nullptr) {
+      out.push_back(std::string("songlist preview ") + testCase.driver +
+                    ": FAIL: the Songs tab pane does not exist, so the click cannot be wired");
+      continue;
+    }
+    onRailChanged(0);
+    const int playsBefore = playback_.sandboxPlayCount();
+    if (!songListPane_->clickPreviewForCheck(row)) {
+      out.push_back(std::string("songlist preview ") + testCase.driver +
+                    ": FAIL: the pane refused to select the row");
+      continue;
+    }
+    // THE PEAK IS THE VERDICT. The user's report is a SILENCE report, so `isSandboxPlaying` alone would
+    // call a Player whose bank resolves to nothing a success - the exact shape of check AGENTS.md §5
+    // records being worthless. Two seconds covers the intro of every fixture here, and the render runs on
+    // this thread, so the measurement cannot race the device.
+    const int peak =
+        playback_.debugRenderSandboxPeak(static_cast<int>(Playback::kSampleRate) * 2);
+    const bool playing = playback_.isSandboxPlaying();
+    const int started = playback_.sandboxPlayCount() - playsBefore;
+    stopSongListPreview();
+
+    char line[512];
+    const bool pass = playing && started == 1 && peak > 0;
+    std::snprintf(line, sizeof(line), "songlist preview %s: started=%d playing=%d peak=%d %s",
+                  testCase.driver, started, playing ? 1 : 0, peak,
+                  pass ? "PASS: the preview produced audio"
+                       : (started == 0 ? "FAIL: the preview never reached the player"
+                                       : "FAIL: the preview started but rendered silence"));
+    out.push_back(line);
+  }
+  return out;
 }
 
 QWidget* MainWindow::dialogForCheck(const QString& which) {

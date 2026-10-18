@@ -48,6 +48,14 @@ class SongListPane : public QWidget {
 
   void setPreviewStatus(bool playing, const QString& statusText);
 
+  // A CHECK HOOK: select `row` and press the Preview button, so a headless check drives the SAME
+  // button -> signal -> shell connection a user's click drives instead of calling the shell's slot
+  // behind the wiring. That distinction is AGENTS.md section 5's third trap - a mechanism that works
+  // when driven directly but is not connected in the shipped path - and the preview defect this hook
+  // was added for is driver-specific, so the wiring had to be exercised for FF8/FF9 too. Returns false
+  // when the row does not exist; inert otherwise.
+  bool clickPreviewForCheck(int row);
+
  signals:
   void songSelected(int row);
   void previewPlayRequested(int row);

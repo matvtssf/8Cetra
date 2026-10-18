@@ -15,10 +15,14 @@
 #   selftest-dividers      needs nothing
 #   selftest-transport     needs nothing (reports "nothing to test" and exits 0)
 #   selftest-ui            needs nothing
+#   selftest-songlist-preview  no argument, but it opens one song from each of the FF7/FF8/FF9
+#                              fixture folders, so all three folders must exist
 #
 # MEASURED 2026-10-13, all seven exit 0 with these fixtures. If a fixture is genuinely missing on this
 # machine the run says SKIP for that flag and the table shows it, so a missing fixture can never be
-# mistaken for a pass -- and never for a failure either.
+# mistaken for a pass -- and never for a failure either. The 2026-10-18 round added
+# `selftest-songlist-preview` (the FF8/FF9 song-list preview fix), and it follows the same SKIP rule:
+# the three fixture FOLDERS are checked, not only file arguments.
 param(
   [string]$BuildDir = "build-ui",
   [int]$ExitAfterMs = 20000,
@@ -60,7 +64,9 @@ $cases = @(
   @{ flag = "selftest-edit";         args = @($psf);                                                    needs = "a song" },
   @{ flag = "selftest-snes-modal";   args = @("--rom", $ff6);                                           needs = "the FF6 ROM" },
   @{ flag = "selftest-reverb-bank";  args = @("--rom", $ff6, "--snes-song", "0", "--replace-bank");     needs = "a REPLACED bank" },
-  @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" }
+  @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" },
+  @{ flag = "selftest-songlist-preview"; args = @();                                                    needs = "the FF7/FF8/FF9 fixture folders";
+     needsPaths = @("FF7PSF", "FF8PSF", "FF9PSF") }
 )
 
 $rows = @()
@@ -73,6 +79,10 @@ foreach ($case in $cases) {
     if ($a -like "*.sfc" -or $a -like "*.nes" -or $a -like "*.minipsf") {
       if (-not (Test-Path $a)) { $skip = $true }
     }
+  }
+  # A flag whose FIXTURES ARE FOLDERS cannot say so in `args`, so it names them separately.
+  foreach ($p in @($case.needsPaths)) {
+    if ($p -and -not (Test-Path (Join-Path $root $p))) { $skip = $true }
   }
   if ($skip) {
     $rows += [pscustomobject]@{ flag = $case.flag; exit = "SKIP"; fixture = "MISSING ($($case.needs))" }

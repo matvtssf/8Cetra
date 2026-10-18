@@ -27,6 +27,7 @@ struct CommandLineOptions {
   QCommandLineOption snesModalOption{QStringLiteral("uninitialised")};
   QCommandLineOption dividersOption{QStringLiteral("uninitialised")};
   QCommandLineOption nesImportOption{QStringLiteral("uninitialised")};
+  QCommandLineOption songListPreviewOption{QStringLiteral("uninitialised")};
   QCommandLineOption playOption{QStringLiteral("uninitialised")};
   QCommandLineOption reportOption{QStringLiteral("uninitialised")};
   QCommandLineOption editTestOption{QStringLiteral("uninitialised")};

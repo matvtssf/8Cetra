@@ -182,6 +182,27 @@ Reloads caused by edits must not lose an imported bank: `Playback::load` re-find
 now hand the current override back (`bankWasOverridden() ? sharedBank() : nullptr`). Before this, an
 imported bank survived until the first edit and then silently reverted to the FF7 host bank.
 
+**The Songs tab's preview plays FF8 documents (fixed 2026-10-18).** The sidebar's song list and the Open
+modal both reach one function, `MainWindow::previewPlaySong`, and its folder branch used to hand every
+`.psf` to the FF7 decoder. An FF8 document is a PS-X EXE with an AKAO VERSION_3_1 sequence and no FF7
+header, so the decode failed and the preview produced no audio — measured against that build with
+`diag_song FF8PSF/102 Balamb Garden.psf`: "no AKAO sequence header found in the image". That branch now
+detects FF8 with the same `looksLikeFf8Image` predicate `openSong` uses and previews through `importFf8`
+and the song's own synthesized bank. It deliberately shows **no mapping modal**: browsing a list must not
+ask a question per row, and the import's own bank is the sound the modal's "Convert Original" keeps.
+Arranging to FF7 samples still happens by opening the song, where the choice belongs. FF9 got the twin
+branch (with its `length`-tag clamp) in the same fix; [docs/76](76-ff9-input-driver.md) §4 records it.
+
+Verified by `--selftest-songlist-preview`, which presses the Songs tab's **own Preview button** (the
+button → `previewPlayRequested` → shell connection, not the slot behind it) for one FF7, FF8 and FF9
+document and then renders two seconds of the sandbox player to measure the peak sample:
+
+| Document | Before the fix | After the fix |
+|---|---|---|
+| `FF7PSF/101 The Prelude.minipsf` (control) | `started=1 playing=1 peak=4560` PASS | same PASS |
+| `FF8PSF/102 Balamb Garden.psf` | `started=0 playing=0 peak=0` **FAIL** | `started=1 playing=1 peak=5433` PASS |
+| `FF9PSF/105 Vivi's Theme.psf` | `started=0 playing=0 peak=0` **FAIL** | `started=1 playing=1 peak=2362` PASS |
+
 ## 68.6 Verification
 
 ```powershell
@@ -190,6 +211,7 @@ pwsh -File tools\ninja_locked.ps1 -BuildDir build-ui ff8_import psfinfo akseq-qt
 .\build-ui\tests\ff8_import.exe
 .\build-ui\tools\psfinfo.exe --ff8-import "FF8PSF\102 Balamb Garden.psf"
 .\build-ui\tools\psfinfo.exe --ff8-render "FF8PSF\102 Balamb Garden.psf" scratch\ff8\impl\102.wav 60
+.\build-ui\ui\akseq-qt.exe --selftest-songlist-preview
 .\build-ui\ui\akseq-qt.exe "FF8PSF\102 Balamb Garden.psf" --screenshot scratch\ff8\impl\102.png --shot-delay 2500 --exit-after 7000
 ```
 

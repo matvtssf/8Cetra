@@ -75,6 +75,17 @@ whatever override the Player holds (`ui/shell.cpp` around the edit paths), so no
 needed there — and the 416 merge-off screenshot below is an end-to-end proof that an override survives a
 re-import in a real shell run.
 
+**The Songs tab's preview plays FF9 documents (fixed 2026-10-18).** The sidebar list and the Open modal
+share `MainWindow::previewPlaySong`, whose folder branch decoded every `.psf` as FF7; an FF9 image has no
+FF7 AKAO header, so the decode failed and the preview was silent (the reported *"FF8 and FF9 music
+previewing in the song list ... are not previewing music"*). The branch now detects FF9 with the same
+`looksLikeFf9Image` predicate `openSong` uses and previews through `importFf9` — length-tag clamp
+included, read from the chain's LAST member exactly as `openSong` reads it — with the song's own
+synthesized bank and no mapping modal. FF8's twin branch landed in the same fix; the measured
+before/after table is in [docs/68](68-ff8-input-driver.md) §68.5. The check is
+`--selftest-songlist-preview`, which drives the Songs tab's own Preview button for one FF7, FF8 and FF9
+document and measures the rendered peak (`ff9: started=1 playing=1 peak=2362` after the fix).
+
 ## 5. The one behavioural decision that needed a measurement: the length clamp
 
 The FF8 converter's model is execution-order: counted loops are expanded. Applying it to FF9 produced
@@ -114,7 +125,7 @@ carried in `stats.diagnostics`.
 | The song opens and draws | `akseq-qt.exe "FF9PSF\105 Vivi's Theme.psf" --screenshot shots\ff9-song.png --exit-after 3500`: **looked at** — title `105 Vivi's Theme.psf`, 22 tracks, 1,611 notes, tempo 85 BPM, 4/4, ARAM `55K/512K`, notes drawn in rows. |
 | The modal is real and photographable | `--shot-dialog ff9map --shot-dialog-dir shots`: **looked at** — instrument rows `#0..#9` (scrolls to 16 slots + kit), TRANSPOSE column, INPUT/OUTPUT audition buttons, and the merge switch checked at the bottom right. |
 | The >24-track path works in the shell | `AKSEQ_FF9_NO_MERGE_DEMO=1` + `416 Final Battle.psf --screenshot shots\ff9-416-nomerge.png`: **looked at** — 24 tracks, 1,584 notes, 6:04 (the 354 s tag), the 32-source-track song reduced to 24 with the reimport path exercised and no crash. |
-| Selftests | `--selftest-dividers`, `--selftest-ui`, `--selftest-transport` → exit 0; `--selftest-edit "<FF7 song>"` → PASS exit 0; `--selftest-nes-import --nes-rom "<FF1 .nes>"` → PASS exit 0; `--selftest-snes-modal --rom "<FF4 .sfc>" --spc "<FF4 .spc>"` → PASS exit 0; `--selftest-reverb-bank --rom "<FF4 .sfc>" --snes-song 1 --replace-bank` → PASS exit 0. (These flags need their fixture arguments; without them they correctly report "nothing to measure" and exit 1 — which is why the earlier fixture-less run is not the bar.) |
+| Selftests | `--selftest-dividers`, `--selftest-ui`, `--selftest-transport` → exit 0; `--selftest-edit "<FF7 song>"` → PASS exit 0; `--selftest-nes-import --nes-rom "<FF1 .nes>"` → PASS exit 0; `--selftest-snes-modal --rom "<FF4 .sfc>" --spc "<FF4 .spc>"` → PASS exit 0; `--selftest-reverb-bank --rom "<FF4 .sfc>" --snes-song 1 --replace-bank` → PASS exit 0; `--selftest-songlist-preview` (added 2026-10-18 with the FF8/FF9 preview fix) → exit 0, ff7/ff8/ff9 all `PASS: the preview produced audio`. (These flags need their fixture arguments; without them they correctly report "nothing to measure" and exit 1 — which is why the earlier fixture-less run is not the bar.) |
 | `--ui-strings` in both locales | `--locale en --ui-strings` and `--locale ja --ui-strings`: exit 0, 65/65 keys resolved (the package step prints the same count); the three new `status.ff9.*` keys are in both catalogues. |
 | Packaged | `tools/package_dist.ps1 -BuildDir build-check`: promoted `dist\8Cetra\8Cetra.exe`, **24 files, 34.8 MB**, zip `8Cetra-<hash>-win64.zip` (14.9 MB) with its SHA-256 printed. The package rebuilds and its own check step resolves the UI strings. |
 | The committed HEAD itself builds, not just the shared working tree | A fresh `git worktree` at the commit (`9334d0d`) configured and built `akseq-qt`, `psfinfo` and `ff9_import` with **exit 0** — this matters because the shared working tree also holds another agent's uncommitted UI work, so the commit had to be proved on its own. |

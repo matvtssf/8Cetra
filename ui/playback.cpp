@@ -743,6 +743,24 @@ bool Playback::isSandboxPlaying() const {
   return sandboxPlaying_.load(std::memory_order_relaxed);
 }
 
+int Playback::debugRenderSandboxPeak(int frames) {
+  if (frames <= 0) return 0;
+  // THE SAME MUTEX THE DEVICE CALLBACK TRY-LOCKS. It does not block on it (a missed buffer is inaudible),
+  // so taking the lock here cannot deadlock against the audio thread; if a device IS running the callback
+  // simply skips the buffers rendered during this call, and the check ends straight after.
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return 0;
+  std::vector<std::int16_t> buffer(static_cast<std::size_t>(frames) * 2, 0);
+  sandboxPlayer_->render(buffer.data(), static_cast<std::size_t>(frames));
+  int peak = 0;
+  for (const std::int16_t sample : buffer) {
+    peak = std::max(peak, std::abs(static_cast<int>(sample)));
+  }
+  sandboxPeak_.store(std::max(sandboxPeak_.load(std::memory_order_relaxed), peak),
+                     std::memory_order_relaxed);
+  return peak;
+}
+
 void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   // TRY-LOCK, NOT LOCK: this is the device thread (see `audio_output.h`). Losing the race to the UI thread

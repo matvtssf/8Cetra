@@ -527,6 +527,16 @@ void SongListPane::setPreviewStatus(bool playing, const QString& statusText) {
   }
 }
 
+bool SongListPane::clickPreviewForCheck(int row) {
+  if (list_ == nullptr || row < 0 || row >= list_->count()) return false;
+  list_->setCurrentRow(row);
+  if (playPreviewBtn_ == nullptr) return false;
+  // `click()`, not `emit previewPlayRequested(row)`: the button's own connection is the shipped path,
+  // and it is the half a direct call would skip.
+  playPreviewBtn_->click();
+  return true;
+}
+
 void SongListPane::updateInfoRow(int row) {
   if (row < 0) {
     clearInfo();

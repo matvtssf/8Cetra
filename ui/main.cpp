@@ -113,6 +113,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-snes-modal")) ||
                         parser.isSet(QStringLiteral("selftest-dividers")) ||
                         parser.isSet(QStringLiteral("selftest-nes-import")) ||
+                        parser.isSet(QStringLiteral("selftest-songlist-preview")) ||
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||
@@ -395,6 +396,22 @@ int main(int argc, char** argv) {
     QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.transportSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE SONG LIST'S PREVIEW FOR EVERY DRIVER FAMILY. One function serves the sidebar and the Open
+  // modal, so this drives it directly; each line names its driver and the measured audio peak, and any
+  // FAIL makes the exit code non-zero. Delayed like the other checks so the window, the bank parse and
+  // the audio device are up before the first preview starts.
+  if (parser.isSet(opts.songListPreviewOption)) {
+    QTimer::singleShot(800, &window, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.songListPreviewSelfTest()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("%s\n", line.c_str());
       }

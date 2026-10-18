@@ -653,6 +653,15 @@ class MainWindow : public QMainWindow {
   // the FC/NES picker uses. A single fresh import cannot reproduce it, which is why the existing fresh-load
   // checks were all green while the pane showed FF7 names. Needs `--nes-rom`.
   [[nodiscard]] std::vector<std::string> nesImportSelfTest();
+  // THE SONG LIST'S OWN PREVIEW, FOR EACH DRIVER THAT HAS A DOCUMENT SET. The user's report - "FF8 and
+  // FF9 music previewing in the song list in the sidebar and open modals are not previewing music" - is
+  // about `previewPlaySong`, the one function both surfaces reach. This drives the SHIPPING function (not
+  // a copy of it) on one FF7, one FF8 and one FF9 document, and reports the sandbox Playback's play count
+  // together with the peak sample RENDERED from the preview. The peak is the half a "<playing> flag" check
+  // cannot see: the reported state was a preview that claimed nothing was playing because the FF7 decoder
+  // refused the image, and any fix that reached `playSandbox` with a bank resolving to silence would look
+  // identical to a working one without it.
+  [[nodiscard]] std::vector<std::string> songListPreviewSelfTest();
 
   // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider
   // for the track list pane and keep it persistent? all dividers need to be persistent."* Movement is

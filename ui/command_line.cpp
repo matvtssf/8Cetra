@@ -124,6 +124,17 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("With --nes-rom, load another driver's song, re-import the NES song, check the track "
                      "rows name the NES bank, then exit."));
   parser.addOption(opts.nesImportOption);
+  // THE SONG LIST'S PREVIEW, FOR EVERY DRIVER. The user's report: "FF8 and FF9 music previewing in the
+  // song list in the sidebar and open modals are not previewing music." That preview is ONE function
+  // (`previewPlaySong`, reached identically from the sidebar pane and the Open modal), so it can be
+  // exercised without a mouse - and "not previewing" is a SILENCE report, so the check has to measure
+  // rendered audio rather than the playing flag. It opens and previews one song from the FF7, FF8 and
+  // FF9 fixture folders and prints the sandbox play count and the peak sample for each.
+  opts.songListPreviewOption = QCommandLineOption(
+      QStringLiteral("selftest-songlist-preview"),
+      QStringLiteral("Preview a song from the FF7, FF8 and FF9 fixture folders through the song list's "
+                     "own preview, print the measured audio peak, then exit."));
+  parser.addOption(opts.songListPreviewOption);
   opts.playOption = QCommandLineOption(QStringLiteral("play"),
                                 QStringLiteral("Start playback immediately (for a headless check)."));
   parser.addOption(opts.playOption);
