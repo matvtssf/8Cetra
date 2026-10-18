@@ -1057,7 +1057,8 @@ std::size_t adsrSlotEvents = 0;
                          static_cast<std::uint8_t>(conv.targetRate), 0});
           build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff6DepthToFf7(b, tally)});
           seq.diagnostics.push_back(
-              "vibrato at tick " + std::to_string(ev.tick) + ": FF6 rate " + std::to_string(b) + " = " +
+              "vibrato at tick " + std::to_string(ev.tick) + ": FF6 rate " +
+              std::to_string(ev.raw[2] & 0x3F) + " (depth operand " + std::to_string(b) + ") = " +
               std::to_string(conv.sourceHz) + " Hz -> FF7 rate " + std::to_string(conv.targetRate) +
               " = " + std::to_string(conv.targetHz) + " Hz, error " +
               std::to_string(static_cast<long long>(conv.errorCents)) + " cents" +
@@ -1068,13 +1069,15 @@ std::size_t adsrSlotEvents = 0;
         case 0xCA:  // VibratoOff
           build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
           break;
-        case 0xCB: {  // TremoloOn: (delay, rate, depth)
-          const std::uint8_t depth = ev.raw[2];
+        case 0xCB: {  // TremoloOn: raw order (delay, depth, rate) - the same roles as $C9
           if (options.arrange) {
             build.pushRaw(0xB8, Category::Control, "Tremolo",
                           {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoRate), 0});
-            build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
+            // `b` (raw[1]) is the DEPTH; raw[2] is the RATE. The old arrange path converted the
+            // rate operand as a depth - the same role swap the driver itself plays, applied by us
+            // in the wrong direction.
+            build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(b, tally)});
             tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
             break;
           }

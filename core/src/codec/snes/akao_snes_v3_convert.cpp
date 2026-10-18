@@ -153,7 +153,18 @@ inline constexpr std::size_t kFf5TailMatchMinNotes = 8;
 // FF5's rate in Hz; the audit for it is the same pitch-register trace over a long note, sampled with
 // timestamps, and this comment says so rather than implying the number was derived.
 constexpr double kFf7NarrowBranchCentsPerUnit = 1.017;  // 2 * 65.1 / 128, FF7's own narrow branch
-constexpr double kFf5VibratoCentsPerDepthUnit = 7.0 / 195.0;  // the cartridge's 6.8 cents at depth 195
+// MEASURED (docs/82 §3, from docs/58's cartridge traces): FF5's vibrato depth is
+// `(operand & 0x3F) * (bit7 ? 3.164 : 1.537)` cents peak-to-peak - bit 7 is a RANGE SWITCH, not part
+// of the amount, and the old linear 7.0/195 reading under-reported the standard 195 (10.0 cents
+// measured). FF7's own law converts depth units to cents at ~1.188 c/unit near small signals
+// (3 * 15/65536 * 1200/ln2: positive offsets doubled), so the inverse is cents / 1.188.
+constexpr double kFf5VibratoCentsPerDepthUnit = 1.537;
+constexpr double kFf5VibratoWideCentsPerDepthUnit = 3.164;
+constexpr double kFf7CentsPerDepthUnit = 1.188;
+// MEASURED (docs/58): FF5's LFO rate is `111.1 / (operand + 1)` Hz - larger = slower, the same
+// divisor shape as FF7's code. The old corpus-standard anchor (rate 20 -> code 1) is superseded.
+constexpr double kFf5LfoBaseHz = 111.1;
+constexpr double kFf7LfoReferenceHz = 6.25;             // FF7 rate code 1 (player.h's constant)
 constexpr int kFf5StandardLfoRate = 20;                 // the corpus's mode, 128 of 134 events
 constexpr int kFf7StandardLfoRate = 1;                  // FF7's own standard, 6.25 Hz
 // The corpus's standard PAN-LFO divider: `$DB`'s delay is 24 in five of its eight events, and the handler
@@ -645,25 +656,31 @@ struct Tally {
 // caller emits the OFF command instead of an operand nothing reads.
 [[nodiscard]] std::uint8_t ff5LfoDepthToFf7(std::uint8_t depth, Tally& tally) {
   if (depth == 0) return 0;
-  const double cents = static_cast<double>(depth) * kFf5VibratoCentsPerDepthUnit;
-  int raw = static_cast<int>(std::lround(cents / kFf7NarrowBranchCentsPerUnit));
+  // MEASURED LAW (docs/58, cartridge): bit 7 is a range switch on a 6-bit amount.
+  const double cents = static_cast<double>(depth & 0x3F) *
+                       ((depth & 0x80) != 0 ? kFf5VibratoWideCentsPerDepthUnit
+                                            : kFf5VibratoCentsPerDepthUnit);
+  int raw = static_cast<int>(std::lround(cents / kFf7CentsPerDepthUnit));
   // THE CLAMP IS THE LOAD-BEARING HALF. Bit 7 must never be set: no FF5 operand is an amplitude in two
   // ranges, and a value that reached the wide branch would multiply the depth by 13. This is the FF6 fix,
   // applied to the driver that needed it next.
   raw = std::clamp(raw, 1, 127);
-  tally.bump("an FF5 LFO depth converted through the cartridge-measured cents-per-unit relation");
+  tally.bump("an FF5 LFO depth converted through the cartridge-measured bit-7 range law "
+             "(docs/58: (d&0x3F) x (bit7 ? 3.164 : 1.537) cents p-p)");
   if (raw >= 100) {
     tally.bump("an FF5 LFO depth near FF7's narrow-branch ceiling (unexpected; check the census)");
   }
   return static_cast<std::uint8_t>(raw);
 }
 
-// FF5's rate byte -> FF7's rate code. Monotone, and exact at the corpus's standard setting.
+// FF5's rate byte -> FF7's rate code, through the measured laws on both sides:
+// FF5 f = 111.1 / (operand + 1) Hz (docs/58); FF7 code = 6.25 / f. Exact at the corpus's standard
+// rate 20 (5.29 Hz -> code 1); the quantisation error is FF7's grid, not this map's.
 [[nodiscard]] std::uint8_t ff5LfoRateToFf7(std::uint8_t rate, Tally& tally) {
   if (rate == 0) return static_cast<std::uint8_t>(kFf7StandardLfoRate);
-  const long code = std::lround(static_cast<double>(rate) / static_cast<double>(kFf5StandardLfoRate) *
-                                static_cast<double>(kFf7StandardLfoRate));
-  tally.bump("an FF5 LFO rate mapped onto FF7's rate grid by the corpus-standard anchor");
+  const double hz = kFf5LfoBaseHz / (static_cast<double>(rate) + 1.0);
+  const long code = std::lround(kFf7LfoReferenceHz / hz);
+  tally.bump("an FF5 LFO rate converted through the measured 111.1/(op+1) Hz law (docs/58)");
   return static_cast<std::uint8_t>(std::clamp<long>(code, 1, 127));
 }
 
@@ -1134,16 +1151,12 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
       break;
     }
 
-    case 0xD7: { // VibratoOn -- (delay, rate, depth). The rate and the depth are CONVERTED, not copied:
-                 // see the derivation above `ff5LfoDepthToFf7`. Copying either was a real defect: the depth
-                 // because bit 7 of FF7's operand selects a 13x wider range (439.7 cents for FF5's own
-                 // standard value of 195), and the rate because FF7's operand is a divisor (FF5's standard
-                 // 20 reads as 0.31 Hz). BOTH paths go through the same pair so the two modes cannot drift.
-      constexpr double kSnesFps = 60.0988;
-      const double delaySeconds = static_cast<double>(a) / kSnesFps;
-      const double bpm = build.currentBpm > 0.0 ? build.currentBpm : 120.0;
-      const std::uint8_t delayTicks = static_cast<std::uint8_t>(
-          std::clamp(static_cast<int>(std::round(delaySeconds * 0.8 * bpm)), 0, 255));
+    case 0xD7: { // VibratoOn -- (delay, rate, depth). All three go through measured laws now
+                 // (docs/82 §3, from docs/58's cartridge traces): the delay is RAW TICKS (the
+                 // driver counts the musical tick; the old 60.0988 fps conversion measured 2.17x
+                 // too long), the rate through 111.1/(op+1) Hz, the depth through the bit-7 range
+                 // law. BOTH modes go through the same trio so they cannot drift.
+      const std::uint8_t delayTicks = a;
       const std::uint8_t ff7Rate = ff5LfoRateToFf7(b, tally);
       const std::uint8_t ff7Depth = ff5LfoDepthToFf7(c, tally);
       // A DEPTH OF ZERO IS THE DRIVER'S OWN "OFF" (`sub_0B43` returns at `BEQ` before writing anything), so
@@ -1154,15 +1167,14 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
         tally.bump("$D7 with depth 0 emitted as VibratoOff (the driver's own disable)");
         break;
       }
-      // SHAPE 2 IS UNIPOLAR AND SHAPE 6 IS A SINE, and the driver's own waveform is neither a plain sine nor
-      // unipolar (its accumulator makes a triangle that crosses zero). The existing choice is kept: replace
-      // mode keeps the cartridge's one-sided character, mapped mode keeps FF7's sine.
-      build.pushRaw(0xB4, Category::Control, "Vibrato",
-                    {delayTicks, ff7Rate, static_cast<std::uint8_t>(options.useSampleIdsAsPrograms ? 2u : 6u)});
+      // SHAPE 1 IS THE MEASURED WAVEFORM: docs/58's register trace shows a BIPOLAR two-level
+      // square (-5.02/+5.01 cents about the note), which is FF7's form 01 exactly. The old choices
+      // (2 = unipolar up in replace mode, 6 = sine in mapped mode) predate that measurement and
+      // rendered a waveform the cartridge does not produce in either mode.
+      build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, ff7Rate, 1u});
       build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff7Depth});
-      tally.bump(options.useSampleIdsAsPrograms
-                     ? "vibrato converted in replace mode (unipolar shape 2)"
-                     : "vibrato mapped to FF7's own rate and a cartridge-anchored depth (shape 6 sine)");
+      tally.bump("vibrato converted through the measured delay/rate/depth laws (docs/58); shape 1 "
+                 "(bipolar square) is the cartridge's measured waveform");
       break;
     }
     case 0xD8: build.pushRaw(0xB6, Category::Control, "VibratoOff", {}); break;

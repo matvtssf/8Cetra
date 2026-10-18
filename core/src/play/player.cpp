@@ -1668,15 +1668,35 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     // applied to each voice from that voice's own base.
     const bool pitchModActive =
         (m.vibrato && vibratoSince >= 0.0) || slideRatio != 1.0 || tuningRatio != 1.0;
-    // DEPTH, calibrated against PeOPS SPU hardware ground truth (Suite 4 measurement):
-    // Depth 10 yields 10.17 cents peak-to-peak (±5.09 cents peak), scaling linearly at ~1.02 c p-p per unit.
-    // With raw depth 10, fraction = 10 / 128.0 = 0.078125, so centsRange = 65.1 produces ±5.086 cents (10.17 c p-p).
+    // DEPTH — the driver's own integer law, measured to the unit against the real FF7 driver
+    // (docs/82 §1.3; depth 48/127/0xFF all match the traced PITCH registers exactly):
+    //
+    //   depth16 = ((d & 0x7F) * ((pitch*15) >> 8)) >> 7        (bit 7 clear)
+    //   depth16 = ((d & 0x7F) * pitch)            >> 7        (bit 7 set: coarse range)
+    //   offset  = (depth16 * v) >> 16   (arithmetic, floor)
+    //   written = offset < 0 ? offset : offset * 2            (positive doubled)
+    //
+    // where pitch is the voice's base PITCH register and v the table value. Two consequences the
+    // old centsRange model missed: the excursion is PITCH-RELATIVE (constant-ish in cents across
+    // the keyboard, not a fixed cents range), and the waveform is ASYMMETRIC BY DESIGN - positive
+    // offsets doubled, so the note sits ~a third of the swing sharp on average. The old model
+    // rendered depth 10 as 10.17 cents at every pitch and centred the swing; the driver renders
+    // +28/-15 register units at base 1362.
     double semitones = 0.0;
-    if (m.vibrato && vibratoSince >= 0.0) {
-      const double raw = m.vibratoDepth;
-      const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 840.0 : 65.1;
-      const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
-      semitones = (centsRange / 100.0) * fraction * scale * wave;
+    if (m.vibrato && vibratoSince >= 0.0 && voiceBasePitch_[t] > 0) {
+      const int raw = static_cast<int>(m.vibratoDepth);
+      const double d = static_cast<double>(raw & 0x7F);
+      const double baseReg = static_cast<double>(voiceBasePitch_[t]);
+      const double factor = (raw & 0x80) != 0
+          ? baseReg
+          : static_cast<double>(static_cast<int>(baseReg * 15.0) >> 8);
+      const double depth16 = std::floor(d * factor / 128.0);
+      const double v = wave * 32768.0;
+      double offsetUnits = std::floor(depth16 * v / 65536.0);
+      if (offsetUnits >= 0.0) offsetUnits *= 2.0;
+      // The multiplicative application below multiplies baseReg by 2^(semitones/12); solving for
+      // the register ratio the driver writes gives the exact semitone count.
+      semitones = 12.0 * std::log2((baseReg + offsetUnits) / baseReg) * scale;
     }
     const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio;
     if (pitchModActive && voiceBasePitch_[t] > 0) {
