@@ -947,6 +947,36 @@ target_compile_definitions(ff9_import PRIVATE "AKSEQ_FF9_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff9_import COMMAND ff9_import)
 set_tests_properties(ff9_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF7-MODEL -> FF8/FF9 EFFECT MAP (docs/83 Section 5, docs/77). Table-driven and FIXTURE-FREE: one
+# track carries one event of every class (identity, relocated, converted, explicit-length, dropped) and
+# the test asserts the reported counts, the target opcodes/operands and the exact tempo rescale. A
+# mapping is the thing an export silently loses music through, so it is checked per event class rather
+# than by exporting a song and listening.
+add_executable(akao_effect_map akao_effect_map.cpp)
+target_link_libraries(akao_effect_map PRIVATE akseq_core)
+target_compile_options(akao_effect_map PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME akao_effect_map COMMAND akao_effect_map)
+
+# THE FF8/FF9 SEQUENCE + COLLECTION ENCODER (docs/83 Section 6). The structural half is FIXTURE-FREE:
+# a synthetic Sequence + AkaoBank is mapped, encoded through the REAL `ff8`/`ff9` output drivers, and the
+# FF8 descriptor/collection layout, the track pointer table, the art records and the sample payload are
+# asserted byte by byte; both encoders then round-trip through importFf8/importFf9 on a synthetic driver
+# base, so the notes, programs, tempo and samples are proven to survive.
+#
+# THE FIXTURE HALF repeats the round trip on the user's OWN container as the driver base (ff8.psflib for
+# FF8; the first 0xF0000 text bytes of an FF9 document for FF9) and exits 3 (CTest SKIP) without them,
+# like the other fixture-backed tests. The fixture-free checks run FIRST and can fail before the skip, so
+# CI still exercises the encoder.
+add_executable(v3_encode v3_encode.cpp)
+target_link_libraries(v3_encode PRIVATE akseq_core)
+target_compile_options(v3_encode PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(v3_encode PRIVATE
+    "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DIR}/FF8PSF\""
+    "AKSEQ_FF9_DIR=\"${CMAKE_SOURCE_DIR}/FF9PSF\"")
+add_test(NAME v3_encode COMMAND v3_encode)
+set_tests_properties(v3_encode PROPERTIES SKIP_RETURN_CODE 3)
+
+
 # THE DRIVER PLUGIN CONTRACT (docs/83 Section 2). Built-in input/output drivers register through the
 # same public API a third-party plugin uses; this test asserts registry contents, detection order,
 # adapter-vs-direct-importer equivalence on real fixtures, and duplicate-id refusal. AKSEQ_SOURCE_DIR

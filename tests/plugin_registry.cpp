@@ -140,9 +140,30 @@ int main() {
     akseq::driver::OutputRequest noSong;
     check(!ff7Out->canEncode(noSong), "ff7 output refuses a request with no sequence");
   }
-  check(akseq::driver::outputDriverById("ff8") == nullptr &&
-            akseq::driver::outputDriverById("ff9") == nullptr,
-        "ff8/ff9 output drivers are not registered before their encoders exist");
+  // THE V3.x OUTPUT DRIVERS EXIST NOW (docs/83 Section 6). This assertion used to say they were absent
+  // "before their encoders exist"; the encoders landed with `akao_effect_map` + `akao_v3_encode`, so the
+  // contract check is now that they are present and publish what their formats need: the V3.x versions,
+  // the lowest-priority allocation policy and a driver base requirement.
+  const OutputDriver* ff8Out = akseq::driver::outputDriverById("ff8");
+  const OutputDriver* ff9Out = akseq::driver::outputDriverById("ff9");
+  check(ff8Out != nullptr, "ff8 output driver is discoverable by id");
+  check(ff9Out != nullptr, "ff9 output driver is discoverable by id");
+  if (ff8Out != nullptr) {
+    check(ff8Out->version() == AkaoVersion::V3_1, "ff8 output reports VERSION_3_1");
+    check(ff8Out->allocation() == ChannelAllocation::LowestPriority,
+          "ff8 output publishes the lowest-priority allocation policy");
+    check(ff8Out->wantsDriverBase(), "ff8 output needs the user's container as its driver base");
+    akseq::driver::OutputRequest noRequest;
+    check(!ff8Out->canEncode(noRequest), "ff8 output refuses a request with no sequence");
+  }
+  if (ff9Out != nullptr) {
+    check(ff9Out->version() == AkaoVersion::V3_2, "ff9 output reports VERSION_3_2");
+    check(ff9Out->allocation() == ChannelAllocation::LowestPriority,
+          "ff9 output publishes the lowest-priority allocation policy");
+    check(ff9Out->wantsDriverBase(), "ff9 output needs the user's container as its driver base");
+    akseq::driver::OutputRequest noRequest;
+    check(!ff9Out->canEncode(noRequest), "ff9 output refuses a request with no sequence");
+  }
 
   // ---- [4] duplicate ids ----------------------------------------------------------------------
   const std::size_t inputsBefore = akseq::driver::inputDrivers().size();

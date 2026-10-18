@@ -1,0 +1,680 @@
+// Akao Sequencer — the shared AKAO VERSION_3_x sequence + collection writer. See `akao_v3_encode.h` for
+// the contract, the `0xFE` representation and the two container forms.
+#include "akseq/codec/akao/akao_v3_encode.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace akseq::codec::akao {
+namespace {
+
+using config::AkaoVersion;
+
+constexpr std::uint32_t kFf8ArtSpace = 128;  // docs/62 Section 6.1: the FF8 art ids a song can name
+constexpr std::uint32_t kFf9ArtSpace = 256;  // docs/72 Section 2: FF9's absolute 256-entry space
+constexpr std::size_t kMaxSequenceBytes = 0x10000 + 3;  // blockSize is a u16, block = 4 + blockSize
+constexpr std::uint32_t kMaxEvents = 200000;
+
+template <class T>
+Result<T> fail(Code code, std::string detail) {
+  return Result<T>{.value = {}, .error = Error{code, std::move(detail), 0}};
+}
+
+void putU16(std::vector<std::uint8_t>& out, std::size_t at, std::uint16_t value) {
+  out[at + 0] = static_cast<std::uint8_t>(value & 0xFF);
+  out[at + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+}
+
+void putU32(std::vector<std::uint8_t>& out, std::size_t at, std::uint32_t value) {
+  out[at + 0] = static_cast<std::uint8_t>(value & 0xFF);
+  out[at + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+  out[at + 2] = static_cast<std::uint8_t>((value >> 16) & 0xFF);
+  out[at + 3] = static_cast<std::uint8_t>((value >> 24) & 0xFF);
+}
+
+void appendU16(std::vector<std::uint8_t>& out, std::uint16_t value) {
+  out.push_back(static_cast<std::uint8_t>(value & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xFF));
+}
+
+bool allZero(const std::vector<std::uint8_t>& bytes, std::size_t begin, std::size_t end) {
+  for (std::size_t i = begin; i < end; ++i) {
+    if (bytes[i] != 0) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The ADSR base words from the eight AKAO envelope bytes.
+//
+// The FF8 importer composes a VOICE envelope from an art base plus a region's override bytes
+// (`composeMelodicAdsr`, docs/62 Section 9.3); for a direct-art voice (`A1`, no region) the art words
+// are used unchanged (docs/72 Section 7). AkaoBank keeps both the composed register and the eight raw
+// fields, and the eight fields are the lossless half (an `A5`-class sequence edit can only change one
+// field at a time). The composition below is exactly `adsrFromFields` in core/src/play/akao_bank.cpp,
+// re-stated here so the encoder does not depend on the chip/player layer's translation unit (the bank
+// source is compiled only when the chip layer is built, and an output driver has no business requiring
+// the renderer).
+std::array<std::uint8_t, 8> fieldsFromRegisterLocal(
+    const chip::spu::EnvelopeRegister& reg) noexcept {
+  std::array<std::uint8_t, 8> fields{};
+  fields[0] = static_cast<std::uint8_t>((reg.attackShift << 2) | (reg.attackStep & 0x03));
+  fields[1] = static_cast<std::uint8_t>(reg.decayShift & 0x0F);
+  fields[2] = static_cast<std::uint8_t>(reg.sustainLevel & 0x0F);
+  fields[3] = static_cast<std::uint8_t>((reg.sustainShift << 2) | (reg.sustainStep & 0x03));
+  fields[4] = static_cast<std::uint8_t>(reg.releaseShift & 0x1F);
+  fields[5] = static_cast<std::uint8_t>(reg.attackExponential ? 4 : 0);
+  fields[6] = static_cast<std::uint8_t>((reg.sustainExponential ? 4 : 0) |
+                                        (reg.sustainDecreasing ? 2 : 0));
+  fields[7] = static_cast<std::uint8_t>(reg.releaseExponential ? 4 : 0);
+  return fields;
+}
+
+std::array<std::uint8_t, 8> envelopeFieldsOf(const play::AkaoArticulation& art) noexcept {
+  bool allZeroFields = true;
+  for (const std::uint8_t byte : art.adsrFields) allZeroFields = allZeroFields && byte == 0;
+  if (!allZeroFields) return art.adsrFields;
+  return fieldsFromRegisterLocal(art.adsr);
+}
+
+std::uint16_t adsr1Word(const std::array<std::uint8_t, 8>& fields) noexcept {
+  return static_cast<std::uint16_t>(
+      ((fields[5] & 4u) ? 0x8000u : 0u) |
+      (static_cast<std::uint16_t>(fields[0] & 0x7Fu) << 8) |
+      (static_cast<std::uint16_t>(fields[1] & 0x0Fu) << 4) |
+      static_cast<std::uint16_t>(fields[2] & 0x0Fu));
+}
+
+std::uint16_t adsr2Word(const std::array<std::uint8_t, 8>& fields) noexcept {
+  return static_cast<std::uint16_t>(
+      ((fields[6] & 4u) ? 0x8000u : 0u) | ((fields[6] & 2u) ? 0x4000u : 0u) |
+      (static_cast<std::uint16_t>(fields[3] & 0x7Fu) << 6) |
+      ((fields[7] & 4u) ? 0x0020u : 0u) | static_cast<std::uint16_t>(fields[4] & 0x1Fu));
+}
+
+// The inverse of `pitchMultiplierCents` in the FF8 importer (docs/62 Section 6.2's measured law):
+//
+//   raw > 0 : ratio = 1 + raw/32768      raw < 0 : ratio = u16(raw)/65536
+//
+// AkaoBank carries the ratio as a cents fine tune (`fineTuneCents`), so this is the round trip the
+// importer's own comment says exists, bounded by the importer's -1200..+1200 clamp.
+std::int16_t pitchRawForCents(int cents) {
+  const double clamped = std::clamp(static_cast<double>(cents), -1200.0, 1200.0);
+  const double ratio = std::pow(2.0, clamped / 1200.0);
+  long raw = 0;
+  if (ratio >= 1.0) {
+    raw = std::lround((ratio - 1.0) * 32768.0);
+    raw = std::clamp<long>(raw, 0, 32767);
+  } else {
+    raw = std::lround(ratio * 65536.0);
+    raw = std::clamp<long>(raw, 0, 65535);
+    const auto word = static_cast<std::uint16_t>(raw);
+    return static_cast<std::int16_t>(static_cast<std::uint16_t>(word));  // two's-complement pattern
+  }
+  return static_cast<std::int16_t>(raw);
+}
+
+// THE PROGRAM -> ART ID RULE, stated once here rather than reached through `AkaoBank::articulationForProgram`
+// so the encoder links in an `AKSEQ_NO_CHIP` tree too (that method lives in the player's translation unit).
+std::size_t articulationForProgramLocal(const play::AkaoBank& bank, int program) noexcept {
+  const std::size_t count = bank.articulations.size();
+  if (count == 0) return 0;
+  if (program >= 0 && static_cast<std::size_t>(program) < bank.programMap.size()) {
+    const std::int32_t mapped = bank.programMap[static_cast<std::size_t>(program)];
+    if (mapped >= 0 && static_cast<std::size_t>(mapped) < count) {
+      return static_cast<std::size_t>(mapped);
+    }
+  }
+  int folded = program % static_cast<int>(count);
+  if (folded < 0) folded += static_cast<int>(count);
+  return static_cast<std::size_t>(folded);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Event widths. `0xFE` widths are the FF8 static table plus the V3_2 additions, as the FF9 importer
+// carries them (`kFeWidth` in akakao_ff9_import.cpp; `FE 00` is "1 + payload", so the total is one more
+// for the FE byte itself). The jump/loop family is resolved by the scanners, not by the table.
+// ---------------------------------------------------------------------------------------------------
+int feTotalWidth(std::uint8_t sub) noexcept {
+  switch (sub) {
+    case 0x06: return 4;  // FE 06 <s16>
+    case 0x07: return 5;  // FE 07 <cond> <s16>
+    case 0x08: return 5;  // FE 08 <count> <s16>
+    case 0x09: return 5;  // FE 09 <count> <s16>
+    case 0x12: return 4;  // FE 12 <len> <u16>
+    case 0x13: return 2;
+    case 0x1F: return 2;
+    case 0x17: return 3;
+    default: break;
+  }
+  constexpr std::array<std::uint8_t, 32> kFeWidth{
+      3, 4, 3, 4, 1, 1, 0, 0, 0, 0, 2, 5, 3, 1, 2, 3,
+      2, 1, 0, 0, 2, 3, 3, 0, 0, 4, 1, 1, 2, 1, 1, 0,
+  };
+  const std::size_t index = sub;
+  if (index >= kFeWidth.size()) return 0;
+  const int width = kFeWidth[index];
+  return width > 0 ? 1 + width : 2;
+}
+
+// The bytes a target-vocabulary event occupies, including its opcode. 0 means "not V3.x vocabulary".
+std::size_t eventBytes(const Event& event) noexcept {
+  const std::uint8_t op = event.opcode;
+  if (op < 0xA0) return 1;  // note / tie / rest, including the explicit-length forms' opcode byte...
+  if (op == 0xFE) return static_cast<std::size_t>(feTotalWidth(event.raw[0]));
+  if (op >= 0xF0 && op <= 0xFD) return 2;  // explicit-length note/tie/rest: opcode + ticks
+  if (op == 0xFF) return 1;
+  if (op >= 0xE0 && op <= 0xE7) {
+    switch (op) {
+      case 0xE1: return 2;
+      case 0xE4:
+      case 0xE5:
+      case 0xE6: return 3;
+      default: return 1;
+    }
+  }
+  if (event.operandBytes > event.raw.size()) return 0;
+  return 1 + static_cast<std::size_t>(event.operandBytes);
+}
+
+bool isBranch(const Event& event) noexcept {
+  if (event.opcode != 0xFE || event.operandBytes > 2) return false;
+  return event.raw[0] == 0x06 || event.raw[0] == 0x07 || event.raw[0] == 0x08 || event.raw[0] == 0x09;
+}
+
+}  // namespace
+
+Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::AkaoBank* bank,
+                                         const V3EncodeOptions& options) {
+  V3SequenceBlock block;
+  if (options.version != AkaoVersion::V3_1 && options.version != AkaoVersion::V3_2) {
+    return fail<V3SequenceBlock>(Code::UnsupportedValue,
+                                 "the V3 sequence writer needs VERSION_3_1 or VERSION_3_2, not " +
+                                     std::string(config::akaoVersionName(options.version)));
+  }
+  if (sequence.tracks.empty()) {
+    return fail<V3SequenceBlock>(Code::UnsupportedValue, "the sequence has no tracks");
+  }
+  if (sequence.tracks.size() > static_cast<std::size_t>(kV3MaxTracks)) {
+    return fail<V3SequenceBlock>(
+        Code::UnsupportedValue,
+        "the V3.x track mask is one u32, so at most 32 tracks fit; this model has " +
+            std::to_string(sequence.tracks.size()));
+  }
+  std::size_t eventCount = 0;
+  for (const Track& track : sequence.tracks) eventCount += track.events.size();
+  if (eventCount > kMaxEvents) {
+    return fail<V3SequenceBlock>(Code::EventLimit,
+                                 "the sequence carries " + std::to_string(eventCount) + " events");
+  }
+
+  // A track must end with the AKAO terminator (0xA0), and a model built without a byte layout may not
+  // carry one; append it rather than writing a stream a reader walks past.
+  std::vector<Track> tracks = sequence.tracks;
+  for (Track& track : tracks) {
+    if (!track.events.empty() && track.events.back().opcode == 0xA0) continue;
+    Event end;
+    end.opcode = 0xA0;
+    end.category = Category::End;
+    end.mnemonic = "End";
+    end.tick = track.events.empty() ? 0 : track.events.back().tick;
+    track.events.push_back(end);
+    ++eventCount;
+  }
+
+  // The A1 / FE 0A rewrite: a program becomes the absolute art id of the articulation the bank selects.
+  const auto artIdFor = [&](int program) -> Result<std::uint8_t> {
+    const std::size_t art =
+        bank != nullptr ? articulationForProgramLocal(*bank, program)
+                        : (program < 0 ? 0u : static_cast<std::size_t>(program));
+    const std::uint64_t absolute = static_cast<std::uint64_t>(options.startArt) + art;
+    if (absolute > 0xFF) {
+      return fail<std::uint8_t>(Code::UnsupportedValue,
+                                "program " + std::to_string(program) + " maps to art id " +
+                                    std::to_string(absolute) + ", which does not fit a byte");
+    }
+    return Result<std::uint8_t>{.value = static_cast<std::uint8_t>(absolute), .error = {}};
+  };
+
+  // Pass 1: widths. This is where an opcode outside the V3.x vocabulary is refused.
+  std::vector<std::vector<std::size_t>> widths(tracks.size());
+  int emittedEvents = 0;
+  for (std::size_t t = 0; t < tracks.size(); ++t) {
+    widths[t].reserve(tracks[t].events.size());
+    for (const Event& event : tracks[t].events) {
+      const std::size_t bytes = eventBytes(event);
+      if (bytes == 0) {
+        return fail<V3SequenceBlock>(Code::UnsupportedValue,
+                                     "event opcode 0x" + std::to_string(event.opcode) +
+                                         " is not in the V3.x vocabulary (operandBytes " +
+                                         std::to_string(event.operandBytes) + ")");
+      }
+      widths[t].push_back(bytes);
+    }
+    emittedEvents += static_cast<int>(tracks[t].events.size());
+  }
+
+  // Pass 2: layout. Header, then the 0x40-based u16 pointer table (`target = slot + value`, no +2 bias:
+  // docs/71 Section 1), then the track streams in track order.
+  std::vector<std::uint32_t> trackStarts(tracks.size(), 0);
+  std::vector<std::vector<std::uint32_t>> offsets(tracks.size());
+  std::uint32_t cursor = kV3TrackTableOffset + static_cast<std::uint32_t>(tracks.size()) * 2;
+  for (std::size_t t = 0; t < tracks.size(); ++t) {
+    trackStarts[t] = cursor;
+    offsets[t].reserve(tracks[t].events.size());
+    for (const std::size_t bytes : widths[t]) {
+      offsets[t].push_back(cursor);
+      cursor += static_cast<std::uint32_t>(bytes);
+    }
+  }
+  // THE FF9 INSTRUMENT-SET FIELD CANNOT BE ZERO. The project's own FF9 detection predicate requires a
+  // non-zero `instrRel` whose target lies inside the block (docs/69 Section 8; every one of the 108
+  // documents has a set). A converted song uses direct `A1` arts only, so FF9 gets a MINIMAL EMPTY set:
+  // sixteen 0xFFFF slot pointers and no region lists — semantically "no instrument set", structurally a
+  // valid one. FF8's header has no such requirement and six retail songs carry no set at all, so V3_1
+  // keeps the zero docs/83 Section 6 specifies.
+  std::uint32_t instrRel = 0;
+  std::uint32_t instrOffset = 0;
+  if (options.version == AkaoVersion::V3_2) {
+    instrOffset = cursor;
+    instrRel = instrOffset - 0x30;
+    cursor += 0x20;
+  }
+  const std::uint32_t minimum = std::max(options.minimumBlockBytes, 4u);
+  std::uint32_t total = std::max(cursor, minimum);
+  if (total > kMaxSequenceBytes) {
+    return fail<V3SequenceBlock>(Code::UnsupportedValue,
+                                 "the sequence block needs " + std::to_string(total) +
+                                     " bytes but the u16 size field holds at most " +
+                                     std::to_string(kMaxSequenceBytes));
+  }
+  if (total - 4 > 0xFFFFu) {
+    return fail<V3SequenceBlock>(Code::UnsupportedValue, "the sequence block size runs past 16 bits");
+  }
+
+  // The identity -> byte-offset table branch displacements are written against. Identities are the
+  // mapped sequence's `Event::offset` values (see `akao_effect_map.h`), and 0 means "no destination".
+  std::map<std::uint32_t, std::uint32_t> identityToOffset;
+  for (std::size_t t = 0; t < tracks.size(); ++t) {
+    for (std::size_t i = 0; i < tracks[t].events.size(); ++i) {
+      const std::uint32_t identity = tracks[t].events[i].offset;
+      if (identity == 0) continue;
+      identityToOffset.emplace(identity, offsets[t][i]);
+    }
+  }
+
+  block.bytes.assign(total, 0);
+  block.bytes[0] = 'A';
+  block.bytes[1] = 'K';
+  block.bytes[2] = 'A';
+  block.bytes[3] = 'O';
+  putU16(block.bytes, 0x04, options.sequenceId);
+  const auto blockSize = static_cast<std::uint16_t>(total - 4);
+  putU16(block.bytes, 0x06, blockSize);
+  putU16(block.bytes, 0x08, options.reverbType);
+  // +0x0A: the FF8 header's timestamp-ish half-word is zero in every measured song (docs/62 Section 3).
+  putU16(block.bytes, 0x0A, 0);
+  putU32(block.bytes, 0x0C, 0);
+  putU32(block.bytes, 0x10, options.masterVolume);
+  putU32(block.bytes, 0x14, options.collectionId);  // associated sample-set id = collection id
+  putU32(block.bytes, 0x18, 0);
+  putU32(block.bytes, 0x1C, 0);
+  std::uint32_t trackBits = 0;
+  for (std::size_t t = 0; t < tracks.size(); ++t) trackBits |= (1u << t);
+  putU32(block.bytes, 0x20, trackBits);
+  putU32(block.bytes, 0x24, 0);
+  putU32(block.bytes, 0x28, 0);
+  putU32(block.bytes, 0x2C, 0);
+  // Drum kit: none is written (the V3.x kit is a structure outside the sequence and a converted source's
+  // drums are baked as programs). The instrument-set offset is zero for FF8 and a minimal empty set for
+  // FF9 — see the layout note above.
+  putU32(block.bytes, 0x30, instrRel);
+  putU32(block.bytes, 0x34, 0);
+  putU32(block.bytes, 0x38, 0);
+  putU32(block.bytes, 0x3C, 0);
+  if (instrOffset != 0) {
+    for (std::uint32_t slot = 0; slot < 16; ++slot) {
+      putU16(block.bytes, instrOffset + slot * 2, 0xFFFF);
+    }
+  }
+  for (std::size_t t = 0; t < tracks.size(); ++t) {
+    const std::uint32_t slot = kV3TrackTableOffset + static_cast<std::uint32_t>(t) * 2;
+    const std::uint32_t relative = trackStarts[t] - slot;
+    if (relative > 0xFFFFu) {
+      return fail<V3SequenceBlock>(Code::UnsupportedValue,
+                                   "track " + std::to_string(t + 1) +
+                                       " needs a track pointer past 16 bits");
+    }
+    putU16(block.bytes, slot, static_cast<std::uint16_t>(relative));
+  }
+
+  // Pass 3: emit. Branch displacements are resolved here because only now is every destination's byte
+  // offset known.
+  int droppedBranches = 0;
+  for (std::size_t t = 0; t < tracks.size(); ++t) {
+    for (std::size_t i = 0; i < tracks[t].events.size(); ++i) {
+      const Event& event = tracks[t].events[i];
+      const std::uint8_t op = event.opcode;
+      std::vector<std::uint8_t>& out = block.bytes;
+      std::size_t at = offsets[t][i];
+
+      if (op < 0xA0) {
+        out[at] = op;
+        continue;
+      }
+      if (op == 0xFE) {
+        const std::uint8_t sub = event.raw[0];
+        out[at] = 0xFE;
+        out[at + 1] = sub;
+        switch (sub) {
+          case 0x00:  // FE 00 <u16 period>
+            out[at + 2] = event.raw[1];
+            out[at + 3] = event.raw[2];
+            break;
+          case 0x01: {  // FE 01 <duration> <u16 target period>
+            out[at + 2] = event.raw[1];
+            const auto target = static_cast<std::uint16_t>(event.target);
+            out[at + 3] = static_cast<std::uint8_t>(target & 0xFF);
+            out[at + 4] = static_cast<std::uint8_t>(target >> 8);
+            break;
+          }
+          case 0x02:
+            out[at + 2] = event.raw[1];
+            out[at + 3] = event.raw[2];
+            break;
+          case 0x03: {  // FE 03 <duration> <u16 target depth>
+            out[at + 2] = event.raw[1];
+            const auto target = static_cast<std::uint16_t>(event.target);
+            out[at + 3] = static_cast<std::uint8_t>(target & 0xFF);
+            out[at + 4] = static_cast<std::uint8_t>(target >> 8);
+            break;
+          }
+          case 0x04:
+          case 0x05:
+            break;  // drum mode: two bytes; no kit is written (the map drops these for converted songs)
+          case 0x06:  // FE 06 <s16 relative to the operand address (pc + 2)>
+          case 0x07:  // FE 07 <cond> <s16 relative to the operand address (pc + 3)>
+          case 0x08:  // FE 08 <count> <s16>
+          case 0x09: {
+            const auto found = identityToOffset.find(event.target);
+            if (event.target == 0 || found == identityToOffset.end()) {
+              ++droppedBranches;
+              block.diagnostics.push_back(
+                  "branch at byte " + std::to_string(at) + " (FE " +
+                  std::to_string(static_cast<int>(sub)) +
+                  ") has no resolvable destination; it was written with a zero displacement");
+              break;
+            }
+            const std::uint32_t payload = (sub == 0x06) ? static_cast<std::uint32_t>(at + 2)
+                                                        : static_cast<std::uint32_t>(at + 3);
+            const std::int64_t relative =
+                static_cast<std::int64_t>(found->second) - static_cast<std::int64_t>(payload);
+            if (relative < -32768 || relative > 32767) {
+              return fail<V3SequenceBlock>(Code::UnsupportedValue,
+                                           "a branch displacement does not fit its signed 16-bit field");
+            }
+            const auto word = static_cast<std::uint16_t>(static_cast<std::int16_t>(relative));
+            if (sub == 0x06) {
+              out[at + 2] = static_cast<std::uint8_t>(word & 0xFF);
+              out[at + 3] = static_cast<std::uint8_t>(word >> 8);
+            } else {
+              out[at + 2] = event.raw[1];  // condition / count
+              out[at + 3] = static_cast<std::uint8_t>(word & 0xFF);
+              out[at + 4] = static_cast<std::uint8_t>(word >> 8);
+            }
+            break;
+          }
+          case 0x0A: {  // FE 0A <art id>
+            const auto art = artIdFor(event.raw[1]);
+            if (!art.ok()) return fail<V3SequenceBlock>(art.error.code, art.error.detail);
+            out[at + 2] = art.value;
+            break;
+          }
+          case 0x10:  // FE 10 <byte>; FE 11 has no operand
+            out[at + 2] = event.raw[1];
+            break;
+          case 0x11:
+            break;
+          case 0x12:  // FE 12 <duration> <target>
+            out[at + 2] = event.raw[1];
+            out[at + 3] = event.raw[2];
+            break;
+          case 0x13:  // end alias
+          case 0x1F:  // end alias
+            break;
+          case 0x15:
+          case 0x16:  // the two FF7 operands carried across
+            out[at + 2] = event.raw[1];
+            out[at + 3] = event.raw[2];
+            break;
+          case 0x17:  // pan-offset set
+            out[at + 2] = event.raw[1];
+            break;
+          default:
+            return fail<V3SequenceBlock>(
+                Code::UnsupportedValue,
+                "FE sub-opcode 0x" + std::to_string(static_cast<int>(sub)) +
+                    " has no writer rule in this encoder (the effect map never emits it)");
+        }
+        continue;
+      }
+      if (op >= 0xF0 && op <= 0xFD) {  // explicit-length note/tie/rest: opcode + one tick byte
+        out[at] = op;
+        out[at + 1] = event.raw[0];
+        continue;
+      }
+      if (op == 0xFF) {
+        out[at] = 0xFF;
+        continue;
+      }
+      if (op >= 0xE0 && op <= 0xE7) {
+        out[at] = op;
+        const std::size_t operands = eventBytes(event) - 1;
+        for (std::size_t k = 0; k < operands && k < event.raw.size(); ++k) {
+          out[at + 1 + k] = event.raw[k];
+        }
+        continue;
+      }
+      // The shared 0xA0..0xDF block: opcode plus its operand bytes.
+      out[at] = op;
+      for (std::size_t k = 0; k < event.operandBytes; ++k) out[at + 1 + k] = event.raw[k];
+      if (op == 0xA1) {
+        const auto art = artIdFor(event.raw[0]);
+        if (!art.ok()) return fail<V3SequenceBlock>(art.error.code, art.error.detail);
+        out[at + 1] = art.value;
+      }
+    }
+  }
+
+  block.blockSize = blockSize;
+  block.tracks = static_cast<int>(tracks.size());
+  block.events = emittedEvents;
+  if (droppedBranches != 0) {
+    block.diagnostics.push_back(std::to_string(droppedBranches) +
+                                " branch event(s) written with a zero displacement because their "
+                                "destination did not survive the mapping");
+  }
+  return Result<V3SequenceBlock>{.value = std::move(block), .error = {}};
+}
+
+Result<V3CollectionBlock> encodeV3Collection(const play::AkaoBank& bank,
+                                             const V3EncodeOptions& options) {
+  V3CollectionBlock block;
+  if (options.version != AkaoVersion::V3_1 && options.version != AkaoVersion::V3_2) {
+    return fail<V3CollectionBlock>(Code::UnsupportedValue,
+                                   "the V3 collection writer needs VERSION_3_1 or VERSION_3_2");
+  }
+  const std::size_t arts = bank.articulations.size();
+  if (arts == 0) {
+    return fail<V3CollectionBlock>(Code::UnsupportedValue, "the bank has no articulations");
+  }
+  if (bank.samples.empty()) {
+    return fail<V3CollectionBlock>(Code::UnsupportedValue, "the bank has no sample payload");
+  }
+  const std::uint32_t artSpace =
+      options.version == AkaoVersion::V3_1 ? kFf8ArtSpace : kFf9ArtSpace;
+  if (static_cast<std::uint64_t>(options.startArt) + arts > artSpace) {
+    return fail<V3CollectionBlock>(
+        Code::UnsupportedValue,
+        std::string(config::akaoVersionName(options.version)) + " has " +
+            std::to_string(artSpace) + " art ids, but the collection would need ids " +
+            std::to_string(options.startArt) + ".." +
+            std::to_string(static_cast<std::uint64_t>(options.startArt) + arts - 1));
+  }
+
+  // The sample section is 16-byte block sized in both formats (docs/62 Section 6.4); pad rather than
+  // leaving a partial block, which would make the last sample unaddressable.
+  std::vector<std::uint8_t> samples = bank.samples;
+  if (samples.size() % 16 != 0) samples.resize(samples.size() + (16 - samples.size() % 16), 0);
+  if (samples.size() > 0xFFFFFFFFull) {
+    return fail<V3CollectionBlock>(Code::UnsupportedValue, "the sample section is larger than 4 GiB");
+  }
+  block.sampleSize = static_cast<std::uint32_t>(samples.size());
+  block.startArt = options.startArt;
+  block.arts = static_cast<int>(arts);
+  block.spuDest = options.spuDest;
+
+  block.bytes.assign(0x40 + arts * 0x10, 0);
+  block.bytes[0] = 'A';
+  block.bytes[1] = 'K';
+  block.bytes[2] = 'A';
+  block.bytes[3] = 'O';
+  putU32(block.bytes, 0x04, options.collectionId);
+  putU32(block.bytes, 0x10, options.spuDest);
+  putU32(block.bytes, 0x14, block.sampleSize);
+  putU32(block.bytes, 0x18, options.startArt);
+  putU32(block.bytes, 0x1C, static_cast<std::uint32_t>(arts));
+
+  bool reportedUnaligned = false;
+  bool reportedOutside = false;
+  for (std::size_t i = 0; i < arts; ++i) {
+    const play::AkaoArticulation& articulation = bank.articulations[i];
+    std::uint32_t sampleRel = 0;
+    std::uint32_t loopRel = 0;
+    if (articulation.spuStart >= bank.spuDest) {
+      sampleRel = articulation.spuStart - bank.spuDest;
+    } else if (!reportedOutside) {
+      block.diagnostics.push_back(
+          "an articulation's absolute sample address is below the bank's SPU destination; it was "
+          "written as sample 0 rather than underflowing");
+      reportedOutside = true;
+    }
+    if (articulation.spuLoop >= articulation.spuStart &&
+        articulation.spuLoop - bank.spuDest < block.sampleSize) {
+      loopRel = articulation.spuLoop - bank.spuDest;
+    } else {
+      loopRel = sampleRel;  // one-shot: the loop offset equals the sample offset (docs/62 Section 5.3)
+    }
+    if (sampleRel >= block.sampleSize) {
+      if (!reportedOutside) {
+        block.diagnostics.push_back(
+            "an articulation's sample address is past the bank's sample section; it was written as "
+            "sample 0");
+        reportedOutside = true;
+      }
+      sampleRel = 0;
+      loopRel = 0;
+    }
+    if ((sampleRel % 16) != 0 && !reportedUnaligned) {
+      block.diagnostics.push_back(
+          "an articulation's sample offset is not 16-byte aligned; the measured FF8/FF9 collections "
+          "are all aligned, so this bank will not match the format's own alignment rule");
+      reportedUnaligned = true;
+    }
+    const std::array<std::uint8_t, 8> fields = envelopeFieldsOf(articulation);
+    const std::int16_t pitchRaw = pitchRawForCents(articulation.fineTuneCents);
+    const std::uint16_t unity =
+        static_cast<std::uint16_t>(std::clamp(articulation.unityKey, 0, 0xFFFF));
+    const std::size_t at = 0x40 + i * 0x10;
+    putU32(block.bytes, at + 0x00, sampleRel);
+    putU32(block.bytes, at + 0x04, loopRel);
+    putU16(block.bytes, at + 0x08, static_cast<std::uint16_t>(pitchRaw));
+    putU16(block.bytes, at + 0x0A, unity);
+    putU16(block.bytes, at + 0x0C, adsr1Word(fields));
+    putU16(block.bytes, at + 0x0E, adsr2Word(fields));
+  }
+  block.bytes.insert(block.bytes.end(), samples.begin(), samples.end());
+
+  // FF8's descriptor[4] excludes up to three trailing all-zero 16-byte blocks of the sample section
+  // (docs/62 Section 2.2, measured 86/86). The bytes stay in the overlay; only the declared size shrinks.
+  std::uint32_t trim = 0;
+  if (options.trimTrailingZeroBlocks) {
+    while (trim < 0x30 && block.sampleSize > trim + 16 &&
+           allZero(samples, samples.size() - trim - 16, samples.size() - trim)) {
+      trim += 16;
+    }
+  }
+  block.declaredSize = static_cast<std::uint32_t>(0x40 + arts * 0x10) + block.sampleSize - trim;
+  return Result<V3CollectionBlock>{.value = std::move(block), .error = {}};
+}
+
+Result<V3Encoded> encodeV3Song(const Sequence& targetVocabularySequence, const play::AkaoBank& bank,
+                               const V3EncodeOptions& options) {
+  V3Encoded encoded;
+  if (options.form == V3Form::Ff8Overlay && options.version != AkaoVersion::V3_1) {
+    return fail<V3Encoded>(Code::UnsupportedValue,
+                           "the FF8 overlay form is VERSION_3_1 only; choose V3_2 for the FF9 tail");
+  }
+  if (options.form == V3Form::Ff9TextTail && options.version != AkaoVersion::V3_2) {
+    return fail<V3Encoded>(Code::UnsupportedValue,
+                           "the FF9 text-tail form is VERSION_3_2 only; choose V3_1 for the overlay");
+  }
+
+  auto sequence = encodeV3Sequence(targetVocabularySequence, &bank, options);
+  if (!sequence.ok()) {
+    return fail<V3Encoded>(sequence.error.code, sequence.error.detail);
+  }
+  auto collection = encodeV3Collection(bank, options);
+  if (!collection.ok()) {
+    return fail<V3Encoded>(collection.error.code, collection.error.detail);
+  }
+  encoded.version = options.version;
+  encoded.form = options.form;
+  encoded.sequence = std::move(sequence.value);
+  encoded.collection = std::move(collection.value);
+
+  if (options.form == V3Form::Ff8Overlay) {
+    const std::uint32_t collectionOffset =
+        kV3Ff8OverlayDescriptorSize + 4 + encoded.sequence.blockSize;
+    encoded.sequenceOffset = kV3Ff8OverlayDescriptorSize;
+    encoded.collectionOffset = collectionOffset;
+    encoded.bytes.assign(kV3Ff8OverlayDescriptorSize, 0);
+    putU32(encoded.bytes, 0x00, 2);  // descriptor[0]: format id, 2 in every measured overlay
+    putU32(encoded.bytes, 0x04, kV3Ff8OverlayDescriptorSize);  // descriptor[1]: sequence offset
+    putU32(encoded.bytes, 0x08, encoded.sequence.blockSize);   // descriptor[2]: sequence block size
+    putU32(encoded.bytes, 0x0C, collectionOffset);             // descriptor[3]
+    putU32(encoded.bytes, 0x10, encoded.collection.declaredSize);  // descriptor[4]
+    encoded.bytes.insert(encoded.bytes.end(), encoded.sequence.bytes.begin(),
+                         encoded.sequence.bytes.end());
+    encoded.bytes.insert(encoded.bytes.end(), encoded.collection.bytes.begin(),
+                         encoded.collection.bytes.end());
+  } else {
+    encoded.sequenceOffset = kV3Ff9SequenceOffset;
+    encoded.collectionOffset = kV3Ff9CollectionOffset;
+    const std::size_t total =
+        static_cast<std::size_t>(kV3Ff9CollectionOffset) + encoded.collection.bytes.size() +
+        kV3Ff9TrailingPad;
+    encoded.bytes.assign(total, 0);
+    std::copy(encoded.sequence.bytes.begin(), encoded.sequence.bytes.end(),
+              encoded.bytes.begin() + kV3Ff9SequenceOffset);
+    std::copy(encoded.collection.bytes.begin(), encoded.collection.bytes.end(),
+              encoded.bytes.begin() + kV3Ff9CollectionOffset);
+    encoded.diagnostics.push_back(
+        "FF9 text tail: sequence block at tail offset 0 (text 0xF0000 / VMA 0x80100000), collection "
+        "at tail offset 0x20000 (text 0x110000 / VMA 0x80120000), 0x20 trailing zero pad; the caller "
+        "prepends the user's 0xF0000-byte base text and wraps the PSF header");
+  }
+  for (const std::string& line : encoded.sequence.diagnostics) encoded.diagnostics.push_back(line);
+  for (const std::string& line : encoded.collection.diagnostics) {
+    encoded.diagnostics.push_back(line);
+  }
+  return Result<V3Encoded>{.value = std::move(encoded), .error = {}};
+}
+
+}  // namespace akseq::codec::akao

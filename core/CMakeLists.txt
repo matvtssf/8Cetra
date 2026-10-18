@@ -20,6 +20,11 @@ set(AKSEQ_CORE_SOURCES
   src/codec/akao/akao_ff8_import.cpp
   src/codec/akao/akao_ff9_import.cpp
   src/codec/akao/akao_encode.cpp
+  # THE FF7-MODEL -> V3.x EFFECT MAP and the shared FF8/FF9 sequence + collection writer (docs/83
+  # Sections 5-6). The map lives in its own module so it can be tested event-by-event and reused by any
+  # output driver; the writer is shared because V3_1 and V3_2 differ only in the container form.
+  src/codec/akao/akao_effect_map.cpp
+  src/codec/akao/akao_v3_encode.cpp
   # THE INSTRUMENT-DEFAULT BAKE: writes FF8/FF9 per-record/per-region effects into the AKAO stream as the
   # target driver's own commands. The FF8/FF9 importers call it per note; the decoded-sequence path is
   # `bakeInstrumentModel`. See config/instrument_standard.h for the driver table it obeys.
