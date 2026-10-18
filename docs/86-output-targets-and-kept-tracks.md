@@ -121,7 +121,7 @@ app still never ships or embeds Square's driver: every byte of the base comes fr
 | Selftests | `tools/selftests_all.ps1 -BuildDir build-ui` | 10 run, 0 failed, 0 skipped |
 | Strings | `--ui-strings --locale en/ja` | 65 of 65 resolved in both |
 | Warnings | `cmake --build build-ui` | zero new warnings |
-| Packaging | `tools/package_dist.ps1 -BuildDir build-ui` | `dist/8Cetra/8Cetra.exe` SHA-256 `E96E03CE…A2A2E772` equals the built `build-ui/ui/akseq-qt.exe`; `dist/8Cetra-fb178f0-win64.zip` SHA-256 `9A3B6C6B…7FD7EFA` matches its `.sha256`. The packaged exe was then re-run: FF9 default reports the target PASS, dynamic mask `0x00001F`, and its no-flag FF9 export writes the same 223,168-byte self-contained PSF. |
+| Packaging | `tools/package_dist.ps1 -BuildDir build-ui` | `dist/8Cetra/8Cetra.exe` SHA-256 `E96E03CE…A2A2E772` equals the built `build-ui/ui/akseq-qt.exe`; the package zip (`dist/8Cetra-b8248a2-win64.zip`, SHA-256 `67C6B722…8874ED8E`) matches its `.sha256`. The packaged exe was then re-run: FF9 default reports the target PASS, dynamic mask `0x00001F`, and its no-flag FF9 export writes the same 223,168-byte self-contained PSF. |
 
 ## 6. Honest limits
 
