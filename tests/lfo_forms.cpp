@@ -112,13 +112,23 @@ int main() {
                 halfNegative->value(2) == -0x7FFF,
             "shape 5 is a half wave, negative");
     }
-    // And 00 ramps through a staircase and then sustains a FULL square.
+    // And 00 ramps through a staircase and then sustains a FULL square. docs/82 section 1.2 measured the
+    // driver's own table entry-for-entry: `8191, -8191, 16383, -16383, 24575, -24575, 32767, -32767`, loop
+    // from entry 6 (the driver has a leading +8191 step; an earlier draft of docs/82 noted ours started at
+    // -8191 and looped from 5 - that draft is superseded, and the loop pair {32767, -32767} is the same
+    // either way). The table was corrected to the measured one; this expectation follows docs/82, not the
+    // old header.
     const LfoForm* staircase = lfoForm(0);
     if (staircase != nullptr) {
-      check(staircase->value(0) == -0x1FFF && staircase->value(1) == 0x3FFF,
-            "shape 0 opens with the staircase");
-      check(staircase->value(5) == 0x7FFF && staircase->value(6) == -0x7FFF,
-            "shape 0 sustains a full square after it");
+      check(staircase->count - 3 == 8, "shape 0 has the measured eight-entry staircase");
+      check(staircase->loopStart == 6, "shape 0 loops from the sixth entry (the measured loop point)");
+      check(staircase->value(0) == 0x1FFF && staircase->value(1) == -0x1FFF,
+            "shape 0 opens with the measured first staircase step, +8191 then -8191");
+      check(staircase->value(2) == 0x3FFF && staircase->value(3) == -0x3FFF &&
+                staircase->value(4) == 0x5FFF && staircase->value(5) == -0x5FFF,
+            "shape 0 steps up 16383 and 24575 in the measured order, positive entry first");
+      check(staircase->value(6) == 0x7FFF && staircase->value(7) == -0x7FFF,
+            "shape 0 sustains a full square after the staircase");
     }
 
     // 09 is the triangle: rises to the peak, falls to the trough, 16 entries.

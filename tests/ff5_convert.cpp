@@ -37,8 +37,10 @@
 #include "akseq/codec/snes/akao_snes_v1.h"  // loadSpc
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/play/lfo_forms.h"  // LfoForm: the emitted shape's loop length is part of the rate law
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -950,6 +952,38 @@ int main() {
               "The Battle's own depth operand is 195, the corpus's standard (got " +
                   std::to_string(depths.empty() ? -1 : depths.front()) + ")");
 
+        // THE TWO MODES, PER THE ARRANGEMENT CONTRACT (docs/82 section 6; commits db87f2e/8a1d952):
+        // REPLACE keeps the cartridge's measured bipolar SQUARE (shape 1) with the loop-aware rate through
+        // the measured laws; ARRANGE plays FF7's corpus-dominant vibrato IN FULL - delay 96 rate 1 shape 6,
+        // depth 10 (x976/1077 of FF7's own 0xB4 events) - so its rate is the constant 1 and the source rate
+        // is deliberately not converted.
+        //
+        // THE RATE LAW, derived here rather than copied from the conversion (docs/58 source law, docs/82
+        // section 1.1 FF7 step clock): FF5 f = 111.1/(operand+1) Hz; FF7 advances one table entry per
+        // `rate` effects clocks at 243.858 Hz, so the audible cycle is loopEntries x code / 243.858. Shape 1
+        // loops over TWO entries, so the replace code is round(243.858 / (f x 2)) - FF5's standard rate 20
+        // is 5.29 Hz and lands on code 23 (5.30 Hz, +0.2 %). The old `6.25/f` law picked code 1 (it assumed
+        // shape 6's 39-entry loop) and rendered every FF5 vibrato ~19x too fast.
+        constexpr double kFf5LfoBaseHz = 111.1;     // Hz, docs/58 (measured)
+        constexpr double kFf7LfoStepHz = 243.858;   // table entries/s, docs/82 section 1.1 (measured)
+        const akseq::play::LfoForm* square = akseq::play::lfoForm(1);
+        const int shape1Loop = square != nullptr ? static_cast<int>(square->count - 3 - square->loopStart) : 2;
+        const auto ff5ReplaceRateCode = [&](int rate) {
+          if (rate == 0) return 1;  // the driver cannot divide by zero; the slowest code is the answer
+          const double hz = kFf5LfoBaseHz / (static_cast<double>(rate) + 1.0);
+          return std::clamp(static_cast<int>(std::lround(kFf7LfoStepHz / (hz * shape1Loop))), 1, 127);
+        };
+        check(ff5ReplaceRateCode(20) == 23,
+              "the rate law's own cross-check: FF5's standard rate 20 = 5.29 Hz -> loop-aware code 23");
+
+        // Expected replace-mode 0xB4 rates, one per $D7 that emits vibrato (depth 0 becomes VibratoOff, not
+        // 0xB4), in source walk order - the order the converter emits them in.
+        std::vector<int> expectedReplaceRates;
+        for (const auto& [rate, depth] : vibratoOperands) {
+          if (depth == 0) continue;
+          expectedReplaceRates.push_back(ff5ReplaceRateCode(rate));
+        }
+
         for (const bool replaceMode : {false, true}) {
           Ff5ConvertOptions opts{};
           opts.useSampleIdsAsPrograms = replaceMode;
@@ -961,12 +995,18 @@ int main() {
           }
           std::vector<int> emittedDepths;
           std::vector<int> emittedRates;
+          std::vector<int> emittedShapes;
+          std::vector<int> emittedDelays;
           for (const auto& t : conv->tracks) {
             for (const auto& ev : t.events) {
               if ((ev.opcode == 0xB5 || ev.opcode == 0xB9) && ev.operandBytes >= 1) {
                 emittedDepths.push_back(ev.raw[0]);
               }
-              if (ev.opcode == 0xB4 && ev.operandBytes >= 2) emittedRates.push_back(ev.raw[1]);
+              if (ev.opcode == 0xB4 && ev.operandBytes >= 2) {
+                emittedDelays.push_back(ev.raw[0]);
+                emittedRates.push_back(ev.raw[1]);
+                if (ev.operandBytes >= 3) emittedShapes.push_back(ev.raw[2]);
+              }
             }
           }
           const std::string mode = replaceMode ? "replace-soundbank" : "mapped";
@@ -988,13 +1028,58 @@ int main() {
           check(deepest >= 4 && deepest <= 12,
                 mode + ": the corpus's standard depth maps into FF7's narrow branch at 4..12 units (deepest " +
                     std::to_string(deepest) + ")");
-          int offByRate = 0;
-          for (const int r : emittedRates) {
-            if (r != 1) ++offByRate;
+
+          if (replaceMode) {
+            // FAITHFUL REPLACE: shape 1, and every rate code is the loop-aware code for its source rate.
+            bool shapesOk = !emittedShapes.empty();
+            for (const int shape : emittedShapes) {
+              if (shape != 1) shapesOk = false;
+            }
+            check(shapesOk, "replace-soundbank: the cartridge's square is shape 1");
+            bool ratesOk = emittedRates.size() == expectedReplaceRates.size();
+            std::size_t firstMismatch = emittedRates.size();
+            for (std::size_t i = 0; i < emittedRates.size() && i < expectedReplaceRates.size(); ++i) {
+              if (emittedRates[i] != expectedReplaceRates[i]) {
+                ratesOk = false;
+                if (firstMismatch == emittedRates.size()) firstMismatch = i;
+              }
+            }
+            std::string detail;
+            if (!ratesOk) {
+              detail = " (emitted " + std::to_string(emittedRates.size()) + ", expected " +
+                       std::to_string(expectedReplaceRates.size());
+              if (firstMismatch < emittedRates.size() &&
+                  firstMismatch < expectedReplaceRates.size()) {
+                detail += ", first mismatch at " + std::to_string(firstMismatch) + ": got " +
+                          std::to_string(emittedRates[firstMismatch]) + " want " +
+                          std::to_string(expectedReplaceRates[firstMismatch]);
+              }
+              detail += ")";
+            }
+            check(ratesOk,
+                  "replace-soundbank: every emitted rate code is the loop-aware code for its source "
+                  "rate (docs/82 section 1.1)" + detail);
+          } else {
+            // ARRANGE: FF7's corpus-dominant vibrato in full, regardless of the source's setting.
+            bool quadOk = !emittedRates.empty() && emittedRates.size() == emittedShapes.size() &&
+                          emittedRates.size() == emittedDelays.size();
+            for (const int code : emittedRates) {
+              if (code != 1) quadOk = false;
+            }
+            for (const int shape : emittedShapes) {
+              if (shape != 6) quadOk = false;
+            }
+            for (const int delay : emittedDelays) {
+              if (delay != 96) quadOk = false;
+            }
+            check(quadOk,
+                  "mapped/arrange: FF7's corpus-default vibrato in full - delay 96, rate 1, shape 6");
+            bool depthDefault = !emittedDepths.empty();
+            for (const int d : emittedDepths) {
+              if (d != 10) depthDefault = false;
+            }
+            check(depthDefault, "mapped/arrange: the corpus-default depth 10");
           }
-          check(!emittedRates.empty() && offByRate == 0,
-                mode + ": FF5's standard rate 20 maps to FF7's own standard code 1 (stray: " +
-                    std::to_string(offByRate) + ")");
         }
 
         // THE NEGATIVE CONTROL, so this check cannot pass vacuously: the two mappings this change replaced,

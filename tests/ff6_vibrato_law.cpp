@@ -32,6 +32,7 @@
 
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/play/lfo_forms.h"  // LfoForm: the emitted shape's loop length is part of the rate law
 
 namespace {
 
@@ -62,11 +63,27 @@ int main() {
   near(shadow.sourceHz / gau.sourceHz, 1.52, 0.03,
        "and the two scale like their increments, 512/341, which is what says the increment law was right");
 
-  // THE TARGET IS FF7's GRID, which cannot express 4.94 Hz: `6.25 / code` gives code 1 = 6.25 Hz or code 2 =
-  // 3.125 Hz. Code 1 is the closer and is what both fixtures get; the residual error is the grid's, not ours.
-  check(gau.targetRate == 1 && shadow.targetRate == 1,
-        "both land on FF7 rate code 1 (6.25 Hz), the nearest the target's law can do");
-  near(gau.targetHz, 6.25, 0.001, "and that code means 6.25 Hz");
+  // THE TARGET IS FF7's GRID, WHICH IS LOOP-AWARE (docs/82 section 1.1, measured; commit 59eabf4). FF7's LFO
+  // advances ONE TABLE ENTRY per `rate` effects clocks, so a form's audible rate is
+  // loopEntries x code / 243.858 Hz - the loop length is part of the rate law. The FF6 convert path emits
+  // SHAPE 0, whose loop is TWO entries (kForm00: {+full, -full}), so the audible rate of a code is
+  // (kFf7LfoHzAtRate1 x 39) / (code x 2). The old `6.25/code` grid assumed shape 6's 39-entry loop; it
+  // rendered FF6's vibrato ~19x too fast and is exactly the defect this law replaced. 4.94 Hz cannot be
+  // exact on the integer grid - code 25 = 4.875 Hz, code 24 = 5.078 Hz - so the test derives the expected
+  // code from the law rather than copying the conversion's output.
+  const akseq::play::LfoForm* shape0 = akseq::play::lfoForm(0);
+  const int shape0Loop = shape0 != nullptr ? static_cast<int>(shape0->count - 3 - shape0->loopStart) : 2;
+  const akseq::play::LfoForm* shape6 = akseq::play::lfoForm(6);
+  const int shape6Loop = shape6 != nullptr ? static_cast<int>(shape6->count - 3 - shape6->loopStart) : 39;
+  const double ff7StepHz = akseq::codec::snes::kFf7LfoHzAtRate1 * static_cast<double>(shape6Loop);
+  const auto ff6LoopAwareCode = [&](double sourceHz) {
+    return static_cast<int>(std::lround(ff7StepHz / (sourceHz * static_cast<double>(shape0Loop))));
+  };
+  check(gau.targetRate == ff6LoopAwareCode(gau.sourceHz) &&
+            shadow.targetRate == ff6LoopAwareCode(shadow.sourceHz),
+        "both land on the loop-aware FF7 rate code for the shape 0 (2-entry loop) they emit");
+  near(gau.targetHz, ff7StepHz / (static_cast<double>(gau.targetRate) * shape0Loop), 0.001,
+       "and that code means that many Hz under the shape 0 loop law");
 
   // ---- the depth, asserted on what we EMIT rather than on the internal function -------------------
   //
@@ -98,18 +115,32 @@ int main() {
     check(seq.ok(), "song " + std::to_string(want.first) + " decodes");
     if (!seq.ok()) continue;
     int rateCode = -1;
+    int shape = -1;
     int depth = -1;
     for (const auto& track : seq.value.tracks) {
       for (const auto& e : track.events) {
-        if (e.opcode == 0xB4 && rateCode < 0) rateCode = e.raw[1];
+        if (e.opcode == 0xB4 && rateCode < 0) {
+          rateCode = e.raw[1];
+          shape = e.raw[2];
+        }
         if (e.opcode == 0xB5 && depth < 0) depth = e.raw[0];
       }
       if (rateCode >= 0 && depth >= 0) break;
     }
-    std::printf("    song %d: 0xB4 rate code %d, 0xB5 depth %d\n", want.first, rateCode, depth);
-    check(rateCode == 1,
-          "the emitted rate code is 1 (6.25 Hz), the nearest FF7 has to the cartridge's " +
-              std::to_string(want.second) + " Hz");
+    std::printf("    song %d: 0xB4 rate code %d (shape %d), 0xB5 depth %d\n", want.first, rateCode, shape,
+                depth);
+    // THE CONVERT PATH EMITS SHAPE 0, so the code must be the shape 0 (2-entry-loop) code for the
+    // cartridge's measured frequency - derived from the law, not read back from the conversion.
+    const int expectedCode = ff6LoopAwareCode(want.second);
+    check(rateCode == expectedCode && shape == 0,
+          "the emitted rate code is the loop-aware shape 0 code " + std::to_string(expectedCode) +
+              " for the cartridge's " + std::to_string(want.second) + " Hz");
+    // The nearest-grid residual: 7.51 Hz sits between code 17 (7.169) and code 16 (7.617), so 16 is the
+    // nearest and 1.4 % high; 15 would be 8.125 (8.2 % high). The residual is FF7's integer grid, not the
+    // source law, and it is bounded here rather than hidden.
+    near(ff7StepHz / (static_cast<double>(rateCode) * shape0Loop), want.second, 0.15,
+         "and the code's audible rate is the cartridge's frequency on the shape 0 loop law (nearest grid "
+         "point)");
     // THE DEPTH TARGET COMES FROM THE USER'S OWN A/B FILE (`cello_comparison_vibrato.wav`, take 1 ours, take 2
     // ChipSynth SFC). On the windows whose vibrato sidebands are symmetric -- a clean vibrato, no note change
     // inside -- the SFC measures 25-29 cents peak to peak, and our player turns a FF7 depth into 1.017 cents

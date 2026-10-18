@@ -58,6 +58,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/lfo_forms.h"  // LfoForm: the emitted shape's loop length is part of the rate law
 #include "akseq/play/player.h"
 #include "akseq/play/timeline_expand.h"
 #include "test_harness.h"
@@ -260,6 +261,35 @@ akao::Sequence loopedSequence(bool loopPointAtC8) {
   seq.length = 0x33;
   seq.size = static_cast<std::uint16_t>(0x33 - 0x10);
   return seq;
+}
+
+// THE LOOP-AWARE FF4 -> FF7 VIBRATO RATE CODE, from the measured laws rather than from the converter's
+// output (docs/82 section 1.1/1.2 and docs/32 section 2.1, shipped in commit 59eabf4):
+//   * FF4's rate law is 107/(operand2 >> 1) Hz (measured; the operand is a divisor the driver halves);
+//   * FF7's LFO advances ONE TABLE ENTRY per `rate` effects clocks at 243.858 Hz, so the audible cycle of
+//     a form is loopEntries x rate / 243.858 - the loop length is part of the rate law;
+//   * the FF4 replace path emits SHAPE 2, whose loop is two entries (kForm02), so code = 243.858/(f x 2),
+//     rounded to the nearest log-distance on FF7's integer grid.
+// The old law (`6.25/code`, i.e. the shape 6 39-entry law) is what rendered FF4's 4.28 Hz as a 60 Hz buzz.
+int ff4LoopAwareVibratoCode(int operand) {
+  constexpr double kFf4VibratoRateK = 107.0;   // Hz, measured (docs/32 section 2.1)
+  constexpr double kFf7LfoStepHz = 243.858;    // table entries per second (docs/82 section 1.1)
+  const akseq::play::LfoForm* shape2 = akseq::play::lfoForm(2);
+  const int loopEntries = shape2 != nullptr ? static_cast<int>(shape2->count - 3 - shape2->loopStart) : 2;
+  const int divisor = operand >> 1;  // the driver's own halving
+  if (divisor <= 0) return 1;
+  const double targetHz = kFf4VibratoRateK / static_cast<double>(divisor);
+  int best = 1;
+  double bestError = 1e9;
+  for (int code = 1; code <= 127; ++code) {
+    const double hz = kFf7LfoStepHz / (static_cast<double>(code) * loopEntries);
+    const double error = std::fabs(std::log2(hz / targetHz));
+    if (error < bestError) {
+      bestError = error;
+      best = code;
+    }
+  }
+  return best;
 }
 
 }  // namespace
@@ -1280,9 +1310,23 @@ int main() {
   // rate law is 107/(operand2>>1) Hz. FF7's shape tables make shape 0 bipolar and shape 2 unipolar, so the
   // conversion must emit shape 2 - and because shape 2's peak equals shape 0's, that also halves the
   // peak-to-peak to the measured hardware depth, which is why the depth operand passes through unchanged
-  // and no further depth scale may be applied. The rate cannot be exact (FF7's is an integer 6.25/code and
-  // r = 50 wants 1.46), so what is asserted is the nearest code BY RATIO: 2, the -27% side, not 1 at +46%.
-  std::printf("\n[5] the converted vibrato: replace mode (shape 2, code 2) vs mapped mode (shape 6, code 1)\n");
+  // and no further depth scale may be applied.
+  //
+  // THE RATE IS LOOP-AWARE (docs/82 section 1.1, measured; commit 59eabf4). FF7's LFO advances ONE TABLE
+  // ENTRY per `rate` effects clocks at 243.858 Hz, so a form's audible cycle is loopEntries x rate /
+  // 243.858. The replace path emits shape 2, which loops over TWO entries (kForm02), so the code is
+  // 243.858/(f x 2) - NOT 6.25/f (that is the shape 6 39-entry law, and it made every FF4 vibrato render
+  // ~14x too fast: FF4's standard r = 50 is 4.28 Hz, which the old law turned into a 60.9 Hz buzz). FF7's
+  // rate codes are integers, so 4.28 Hz still cannot be exact: it wants code 28.49 and lands on 28
+  // (243.858/(28 x 2) = 4.35 Hz, +1.3%). Each assertion below is derived from that law, not copied from
+  // the conversion's output.
+  //
+  // THE TWO MODES ARE DIFFERENT BY DESIGN (docs/82 section 6; commits db87f2e and 8a1d952): REPLACE stays
+  // faithful to the cartridge - shape 2 with the loop-aware rate, the source delay and depth. ARRANGE /
+  // mapped plays FF7's corpus-dominant vibrato IN FULL - delay 96 rate 1 shape 6, depth 10 (x976 of FF7's
+  // 1077 0xB4 events) - so the source's rate is deliberately not converted there.
+  std::printf("\n[5] the converted vibrato: replace mode (shape 2, loop-aware code) vs mapped mode "
+              "(FF7's corpus default)\n");
   {
     snes::SnesConvertOptions vopts{};
     vopts.replaceSoundbank = true;
@@ -1307,34 +1351,59 @@ int main() {
     std::printf("\n");
     AKSEQ_CHECK(vibratoEvents > 0);
     AKSEQ_CHECK(wrongShape == 0);
-    AKSEQ_CHECK(codes.count(2) > 0);
+    // THE CROSS-CHECK that the helper below really is the law the converter uses: FF4's corpus-standard
+    // rate r = 50 (docs/32 section 2.1) is 107/25 = 4.28 Hz, and 243.858/(4.28 x 2) rounds to code 28.
+    AKSEQ_CHECK(ff4LoopAwareVibratoCode(50) == 28);
+    AKSEQ_CHECK(codes.count(28) > 0);
+    // THE OLD LAW'S SIGNATURE: `6.25/f` would map r = 50 to code 2 (6.25/2 = 3.125 Hz, the shape 6 grid).
+    // A code 2 appearing again means the rate stopped being loop-aware, which is the 14x-fast defect.
+    AKSEQ_CHECK(codes.count(2) == 0);
+    // And every emitted code must be a value the measured law can produce from an FF4 rate operand.
+    std::set<int> lawImage;
+    for (int operand = 0; operand <= 255; ++operand) lawImage.insert(ff4LoopAwareVibratoCode(operand));
+    bool allFromLaw = true;
+    for (const int code : codes) {
+      if (lawImage.count(code) == 0) allFromLaw = false;
+    }
+    AKSEQ_CHECK(allFromLaw);
 
-    // Mapped mode (replaceSoundbank = false)
+    // MAPPED / ARRANGE MODE: FF7's corpus-dominant vibrato in full, the arrange contract of docs/82
+    // section 6 - delay 96, rate 1, shape 6, depth 10 - regardless of the source's own setting.
     snes::SnesConvertOptions mopts{};
     mopts.replaceSoundbank = false;
     std::size_t mappedVib = 0;
     std::size_t wrongMappedShape = 0;
-    std::set<int> mappedCodes;
+    std::size_t wrongMappedRate = 0;
+    std::size_t wrongMappedDelay = 0;
+    std::size_t mappedDepthEvents = 0;
+    std::size_t wrongMappedDepth = 0;
     for (const auto& entry : snes::listSnesSongs(rom)) {
       const auto converted = snes::decodeSnesSongToFf7(rom, entry.index, mopts);
       if (!converted.ok()) continue;
       for (const auto& track : converted.value.tracks) {
         for (const auto& event : track.events) {
+          if (event.opcode == 0xB5) {
+            ++mappedDepthEvents;
+            if (event.raw[0] != 10) ++wrongMappedDepth;
+            continue;
+          }
           if (event.opcode != 0xB4) continue;
           ++mappedVib;
-          mappedCodes.insert(event.raw[1]);
           if (event.raw[2] != 6) ++wrongMappedShape;
+          if (event.raw[1] != 1) ++wrongMappedRate;
+          if (event.raw[0] != 96) ++wrongMappedDelay;
         }
       }
     }
-    std::printf("  Mapped mode: 0xB4 events: %zu; shape != 6: %zu; distinct rate codes:", mappedVib,
-                wrongMappedShape);
-    for (const int code : mappedCodes) std::printf(" %d", code);
-    std::printf("\n");
+    std::printf("  Mapped mode: 0xB4 events: %zu; shape != 6: %zu; rate != 1: %zu; delay != 96: %zu; "
+                "0xB5 events: %zu (depth != 10: %zu)\n",
+                mappedVib, wrongMappedShape, wrongMappedRate, wrongMappedDelay, mappedDepthEvents,
+                wrongMappedDepth);
     AKSEQ_CHECK(mappedVib > 0);
     AKSEQ_CHECK(wrongMappedShape == 0);
-    AKSEQ_CHECK(mappedCodes.count(1) > 0);
-    AKSEQ_CHECK(!codes.empty() && *codes.rbegin() <= 3);
+    AKSEQ_CHECK(wrongMappedRate == 0);
+    AKSEQ_CHECK(wrongMappedDelay == 0);
+    AKSEQ_CHECK(mappedDepthEvents == mappedVib && wrongMappedDepth == 0);
   }
 
   // =============================================================================================
@@ -1361,7 +1430,12 @@ int main() {
   // the emitted 0xB4 operand in walk order and asserts the `+ 1`, then asserts the pairing is the
   // SAME IN BOTH SONGS - i.e. the delay does not move with the tempo. The old frames rule fails the
   // second half loudly (91 against 212 for the shared operand 90).
-  std::printf("\n[5b] the FF4 vibrato delay: `operand1 + 1` ticks, the same in every tempo\n");
+  //
+  // THIS IS THE REPLACE-MODE LAW. In mapped/arrange mode the arrange contract (docs/82 section 6, commit
+  // 8a1d952) deliberately replaces the whole vibrato with FF7's corpus default - delay 96 rate 1 shape 6,
+  // depth 10 - so the `+1` pairing only exists in replace mode; [5] checks the mapped quad. The same walk
+  // also checks the rate code against the loop-aware law, per event, from the source rate operand.
+  std::printf("\n[5b] the FF4 vibrato delay: `operand1 + 1` ticks, the same in every tempo (replace mode)\n");
   {
     struct DelaySong {
       int song;
@@ -1372,7 +1446,8 @@ int main() {
     const std::vector<DelaySong> delaySongs = {
         {19, "04 Theme of Love.spc", 76.0}, {7, "43 The Final Battle.spc", 175.8}};
     const std::filesystem::path spcDir = std::filesystem::path(romPath).parent_path();
-    const snes::SnesConvertOptions dopts{};
+    snes::SnesConvertOptions dopts{};
+    dopts.replaceSoundbank = true;  // the faithful path, where the source delay/rate/depth are carried
     std::map<int, int> delayForOperand;   // source operand -> emitted delay, across BOTH songs
     int pairs = 0;
     int songsDriven = 0;
@@ -1391,25 +1466,43 @@ int main() {
       if (!converted.ok()) continue;
       ++songsDriven;
 
-      std::vector<int> sourceOperands;      // D8's operand 1, in walk order
+      std::vector<int> sourceOperands;      // D8's operand 1 (delay), in walk order
+      std::vector<int> sourceRates;         // D8's operand 2 (rate), in walk order
       for (const auto& track : ff4.value.tracks) {
         for (const auto& event : track.events) {
-          if (event.opcode == 0xD8) sourceOperands.push_back(event.raw[0]);
+          if (event.opcode == 0xD8) {
+            sourceOperands.push_back(event.raw[0]);
+            sourceRates.push_back(event.raw[1]);
+          }
         }
       }
       std::vector<int> emittedDelays;       // 0xB4's delay operand, in walk order
+      std::vector<int> emittedCodes;        // 0xB4's rate operand, in walk order
+      std::vector<int> emittedShapes;       // 0xB4's shape operand, in walk order
       for (const auto& track : converted.value.tracks) {
         for (const auto& event : track.events) {
-          if (event.opcode == 0xB4) emittedDelays.push_back(event.raw[0]);
+          if (event.opcode != 0xB4) continue;
+          emittedDelays.push_back(event.raw[0]);
+          emittedCodes.push_back(event.raw[1]);
+          emittedShapes.push_back(event.raw[2]);
         }
       }
       std::printf("  song %2d (%s, %.1f BPM): %zu D8 -> %zu 0xB4\n", ds.song, ds.spc, ds.bpm,
                   sourceOperands.size(), emittedDelays.size());
       AKSEQ_CHECK(!sourceOperands.empty());
       AKSEQ_CHECK(sourceOperands.size() == emittedDelays.size());
+      AKSEQ_CHECK(sourceOperands.size() == sourceRates.size());
+      AKSEQ_CHECK(emittedDelays.size() == emittedCodes.size());
+      int rateLawMismatches = 0;
       for (std::size_t k = 0; k < sourceOperands.size() && k < emittedDelays.size(); ++k) {
         // THE FIX. The driver's countdown is `operand1 + 1` ticks, and the conversion writes ticks.
         AKSEQ_CHECK(emittedDelays[k] == sourceOperands[k] + 1);
+        // AND THE RATE IS THE LOOP-AWARE LAW for the shape it emits (docs/82 section 1.1): shape 2, whose
+        // loop is two entries, so code = 243.858/(107/(rate>>1) x 2) - derived in the helper, not copied.
+        if (k < emittedCodes.size() && k < sourceRates.size()) {
+          if (emittedCodes[k] != ff4LoopAwareVibratoCode(sourceRates[k])) ++rateLawMismatches;
+          if (k < emittedShapes.size() && emittedShapes[k] != 2) ++rateLawMismatches;
+        }
         ++pairs;
         const auto seen = delayForOperand.find(sourceOperands[k]);
         if (seen == delayForOperand.end()) {
@@ -1424,6 +1517,11 @@ int main() {
                         sourceOperands[k], seen->second, emittedDelays[k]);
           }
         }
+      }
+      AKSEQ_CHECK(rateLawMismatches == 0);
+      if (rateLawMismatches != 0) {
+        std::printf("    %d emitted rate code(s) differ from the loop-aware law for their source rate\n",
+                    rateLawMismatches);
       }
     }
     std::printf("  %d source/emitted delay pairs over %d song(s); %zu distinct operands, all with a "
