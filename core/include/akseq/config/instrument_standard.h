@@ -194,6 +194,56 @@ struct InstrumentEffectValues {
 [[nodiscard]] std::array<std::uint8_t, 8> composeInstrumentEnvelope(
     const std::array<std::uint8_t, 8>& articulation, const InstrumentEnvelope& envelope) noexcept;
 
+// THE SUSTAIN MODE, both directions, beside the composition above so the two cannot drift: the model stores
+// the driver's mode NUMBER (0/3/5/7) and ADSR2 carries it in bits 15/14. These are the same table the
+// importers' `sustainModeBits` and the driver's voice setup implement (docs/62 section 9.3).
+[[nodiscard]] inline std::uint16_t sustainModeBitsFor(int mode) noexcept {
+  switch (mode) {
+    case 3: return 0x4000;
+    case 5: return 0x8000;
+    case 7: return 0xC000;
+    default: return 0;
+  }
+}
+
+// The model's sustain-mode number for a composed ADSR2.
+[[nodiscard]] inline int sustainModeFromBits(std::uint16_t adsr2) noexcept {
+  switch (adsr2 & 0xC000u) {
+    case 0x4000u: return 3;
+    case 0x8000u: return 5;
+    case 0xC000u: return 7;
+    default: return 0;
+  }
+}
+
+// THE INVERSE OF THE COMPOSED REGISTER: the four envelope fields a COMPOSED ADSR1/ADSR2 pair carries, in the
+// model's own units (`attack` bit 7 = the exponential-attack flag, `sustainMode` 0/3/5/7, `releaseRate`
+// 0..31).
+//
+// WHY IT EXISTS. A converter that has already composed the source registers - or a direct-articulation note,
+// where the driver plays the art's ADSR1/ADSR2 unchanged - has registers, not record bytes, and the bake's
+// only envelope inputs are those four fields. Splitting the register back into them is exact for the five
+// sequence-expressible digits (docs/62 section 9.3):
+//
+//     attack       = ADSR1 bits 8..14 (rate), bit 15 -> the model's bit 7
+//     sustainRate  = ADSR2 bits 6..12
+//     sustainMode  = ADSR2 bits 15/14 through `sustainModeFromBits`
+//     releaseRate  = ADSR2 bits 0..4
+//
+// THE OTHER THREE DIGITS ARE DELIBERATELY NOT HERE: the DECAY rate (ADSR1 bits 4..7), the SUSTAIN LEVEL
+// (ADSR1 bits 0..3) and the RELEASE MODE (ADSR2 bit 5) have no model field - they stay the articulation's
+// (docs/81 section 81.3.7). So this is lossless with respect to every field the bake can write, and silent
+// about the ones it cannot.
+[[nodiscard]] inline InstrumentEnvelope envelopeFromComposedRegisters(std::uint16_t adsr1,
+                                                                    std::uint16_t adsr2) noexcept {
+  InstrumentEnvelope envelope;
+  envelope.attack = (static_cast<int>(adsr1 >> 8) & 0x7F) | ((adsr1 & 0x8000u) != 0 ? 0x80 : 0);
+  envelope.sustainRate = static_cast<int>((adsr2 >> 6) & 0x7F);
+  envelope.sustainMode = sustainModeFromBits(adsr2);
+  envelope.releaseRate = static_cast<int>(adsr2 & 0x1F);
+  return envelope;
+}
+
 // =============================================================================
 // 2. The selection tool: per driver, per effect, per context
 // =============================================================================

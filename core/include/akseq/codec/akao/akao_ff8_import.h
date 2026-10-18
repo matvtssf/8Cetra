@@ -31,10 +31,14 @@
 //   * the unused FF8 commands are not mapped; they are counted.
 //
 // WHAT IT BAKES RATHER THAN DROPS (docs/79 section 79.7.2 option A). The FF7 model has no instrument-level
-// home for an FF8 drum record's attenuation, pan and reverb-on, nor for a melodic region's volume, so those
-// four values are written into the converted stream as the FF7 driver's own control events immediately
-// before each note (`bakedVolumeEvents` / `bakedPanEvents` / `bakedReverbEvents`). The envelope fields are
-// already composed into the baked program's articulation and are not duplicated.
+// home for an FF8 drum record's attenuation, pan and reverb-on, nor for a melodic region's volume, nor for
+// an instrument's envelope (attack/sustain/release), so those values are written into the converted stream
+// as the FF7 driver's own control events immediately before each note (`bakedVolumeEvents` /
+// `bakedPanEvents` / `bakedReverbEvents` / `bakedEnvelopeEvents`). The envelope is baked on EVERY note path
+// even though the synthesized bank's articulation carries the same composed register: convert-original then
+// overrides the bank with identical values (no audible change), and the arranged path - which plays a HOST
+// FF7 bank whose articulations the source never chose - gets the source's envelope from the stream instead
+// of whichever host program the note landed on (docs/81 sections 81.3 and 81.4.2).
 //
 // The output is proven by `tests/ff8_import.cpp`: a synthetic in-memory FF8 image checks the parser and
 // the converter field by field, and the fixture-backed section opens every song in FF8PSF/ when present
@@ -102,12 +106,16 @@ struct Ff8ImportStats {
   int droppedCommandEvents = 0;  // FF8 commands with no FF7 player equivalent
   int droppedDrumControl = 0;    // FE 04/05, baked into the notes instead
   // THE INSTRUMENT DEFAULTS THE CONVERSION BAKED INTO THE STREAM (docs/79 section 79.7.2 option A):
-  // per drum record its attenuation, pan and reverb-on, and per melodic region its volume. Baked only for
-  // a target driver whose profile says the value has no instrument-level home (the FF7 stream does not),
-  // and de-duplicated per track, so a constant pan is one event rather than one per hit.
+  // per drum record its attenuation, pan and reverb-on, per melodic region its volume, and per note path the
+  // instrument's envelope (attack rate/mode, sustain rate/mode, release rate). Baked only for a target
+  // driver whose profile says the value has no instrument-level home (the FF7 stream does not), and
+  // de-duplicated per track, so a constant pan is one event rather than one per hit.
   int bakedVolumeEvents = 0;
   int bakedPanEvents = 0;
   int bakedReverbEvents = 0;
+  // The five envelope commands (0xAD/0xB7/0xB1/0xBB/0xB2) written by the bake. Counted per command, so one
+  // instrument section that writes its whole envelope contributes five; an unchanged envelope writes none.
+  int bakedEnvelopeEvents = 0;
   int loopPasses = 0;
   int aliasJumps = 0;            // backward jumps into another track's stream (inlined)
   int malformedRegions = 0;
@@ -226,7 +234,10 @@ struct Ff8Import {
 // `mapping` is the user's row -> FF7 program choice. The result is a COPY of `host` whose `programMap`
 // redirects every FF8 program to the chosen FF7 articulation, so the sequence does not have to be
 // rewritten: its baked A1 program numbers keep working. A row the user left unmapped falls back to the
-// host's own mapping of the same program number.
+// FIRST program baked for that row - one host articulation for the whole instrument, because a key-split
+// instrument must be ONE sample when arranged (the user's "multi-sample changes ... should be treated as one
+// sample"; see `rowFallbackTargets` in the .cpp). The host bank's own samples/articulation data are copied
+// unchanged; only the program map differs.
 [[nodiscard]] std::shared_ptr<const play::AkaoBank> arrangeFf8BankOnFf7(
     const play::AkaoBank& host, const std::vector<int>& programRow,
     const std::map<int, int>& mapping);
@@ -239,10 +250,15 @@ struct Ff8Import {
 // carries. No per-sample change, no bank splice, no programMap overlay - the row mapping and the
 // sequence's own baked program selection are the whole arrangement.
 //
+// ONE INSTRUMENT = ONE HOST PROGRAM. Every bank program baked for one instrument row (a slot's key-split
+// regions, a direct art, the drum kit) rewrites to the SAME target program, so a multisample instrument
+// plays ONE FF7 sample instead of changing samples at its split points.
+//
 // `programRow[p]` is bank program `p`'s instrument row (from `Ff8Import::programRow`) and `mapping` is the
-// modal's row -> FF7 program choice. A row left at "no suggestion" keeps the host bank's own mapping of the
-// same number: the operand is masked to the FF7 driver's one-byte, 128-record program space. Returns the
-// number of `0xA1` events rewritten.
+// modal's row -> FF7 program choice. A row left at "no suggestion" falls back to its representative program
+// (the first one baked for that row) rather than to each program's own number, for the one-sample rule
+// above; any target is masked to the FF7 driver's one-byte, 128-record program space. Returns the number of
+// `0xA1` events rewritten.
 std::size_t arrangeFf8SequenceOnFf7(Sequence& sequence, const std::vector<int>& programRow,
                                     const std::map<int, int>& mapping);
 

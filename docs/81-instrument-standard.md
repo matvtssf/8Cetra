@@ -42,7 +42,9 @@ its rationale. `[U]` = not established; listed in §81.6.
 3. **Those defaults are per record, not per sample.** 15 corpus cases name one articulation from records with
    contradictory attenuation/pan/pitch, so they cannot live on the articulation. `[M]` (docs/79 §79.4)
 4. **Only FF8/FF9 have an instrument-level home for them.** Every other driver must have the values **baked
-   into its own stream**, as its own commands, at the notes they apply to. `[DEC]` — the table in §81.2.
+   into its own stream**, as its own commands, at the notes they apply to — volume, pan, reverb-on **and the
+   instrument's envelope** (attack rate/shape, sustain rate/mode, release rate). `[DEC]` — the table in §81.2,
+   the bake in §81.3, and the importers' note-conversion bake in §81.4.2.
 5. **FF7's drums are the middle case**: the `0xEC DrumOn` kit is twelve 5-byte records in the *sequence*
    carrying articulation, relative unity, attenuation (`u16`) and pan — instrument data, just sequence-resident
    — and it has **no reverb bit**. `[C]`/`[D]` (docs/12 §8, docs/79 §79.7.3)
@@ -360,6 +362,25 @@ an FF4-FF7 instrument with no map — must not have the struct's zeroes baked ov
 envelope, which would silence the note's attack. `[C]` (`akao_instrument_bake.h:156-172`,
 `akao_instrument_bake.cpp:304-407`)
 
+**The FF8/FF9 converters set `hasEnvelope` on EVERY note path**, so the converted sequence is self-describing
+and an arranged song keeps the source's envelope when it plays a HOST FF7 bank:
+`[C]` (FF8 `akao_ff8_import.cpp` the note-conversion walk; FF9 `akao_ff9_import.cpp` the same)
+
+| note path | envelope handed to the bake | why |
+|---|---|---|
+| melodic region | `envelopeFromComposedRegisters(composeMelodicAdsr(art, region))` — the REGION's four bytes composed over the articulation base | the four record bytes are the driver's *input*, not its final register: the voice setup ORs the art's ADSR1 bit 15 into the attack shape (docs/62 §9.3), so the COMPOSED pair is the source's real envelope |
+| drum record | the same split of `composeDrumAdsr(art, record)` — record bytes `+2..+5` over the art base | the drum path is the melody path with the record indexed by the written key (docs/62 §9.3, docs/72 §7) |
+| direct art (`A1`/`FE 0A`, no region) | the art's own ADSR1/ADSR2 split back into the four fields | the driver plays the art record unchanged on that path (docs/62 §9.6); FF9's `416 Final Battle` is the corpus case (296 direct-art notes) |
+| malformed fallback (no usable instrument) | the fallback art's own pair, same split | the note is still played through the bank, so the arranged path must not give it the host program's ADSR |
+
+`envelopeFromComposedRegisters` (`config/instrument_standard.h`) is the documented inverse of the composition:
+it returns exactly the four digits the bake can write and says nothing about the three it cannot (below). Two
+more facts make the cluster per instrument section rather than per note: **the bake's envelope memory is
+invalidated at every `0xA1`** (a program change reloads the track's ADSR1/ADSR2 from the selected art —
+docs/62 §9.3), and **a source `0xAD`/`0xB7`/`0xB1`/`0xBB`/`0xB2` command updates that memory field by field**,
+because it edits the envelope in force exactly as the player's `Adsr` handler does. `[C]`
+(`akao_ff8_import.cpp` the `0xA1` branch and the source-command switch; `player.cpp` `CueKind::Adsr`)
+
 ### 81.3.3 The volume operand
 
 `bakedVolumeOperand(trackVolume, rawScale)` is the one place the record byte becomes a driver operand
@@ -466,6 +487,8 @@ data: `[C]`/`[D]` (`akao_instrument_bake.h:129-155`; docs/79 §79.7.2)
 | **Reverb-on is a per-track EON bit in FF7** | `C2`/`C3` set the track's send; a kit that mixes wet and dry records loses per-record precision — the last record per tick wins for the whole track. FF7's `0xEC` kit has no reverb bit to store it natively. | [D] docs/79 §79.3.3, §79.7.3 |
 | **Attenuation is baked as a track-volume scale** | `A3` is track state: it affects the notes after it, not one voice; two records with the same key but different attenuation cannot overlap. The bake scales from the track's *source* `A3`, so repeated notes of one record do not compound. | [C] `akao_instrument_bake.cpp:218-249`, `:631` |
 | **No key-split/region-map bake** | making a note play a different sample means creating a bank program and an `0xA1` change — the converter's job, and the FF8/FF9 importers already do it (docs/68 §68.4). The bake counts it zero; the profile row exists only so the tab can say so. | [C] `akao_instrument_bake.cpp:35-38`; docs/68 §68.4 |
+| **The envelope's other three digits stay the articulation's** | the bake writes attack rate + attack shape, sustain rate, sustain mode and release rate. The **decay rate, sustain level and release mode** have no `InstrumentEnvelope` field and are left to whatever articulation is in force. **Convert-original is exact**: the synthesized bank's register was composed from the same art and the sequence overrides it with identical digits. **Arranged to a host FF7 bank, those three digits are the HOST program's** — the user's envelope survives for attack/sustain/release, while the decay/sustain-level/release shape is the host articulation's. Named rather than approximated. `[D]` (the bake's own `0xAD`/`0xB7`/`0xB1`/`0xBB`/`0xB2` set, §81.3.2) |
+| **The attack SHAPE is composed, not raw** | a region/record byte whose bit 7 is clear still plays an exponential attack when the articulation's ADSR1 bit 15 is set (the voice setup ORs it in — docs/62 §9.3). The bake therefore splits the COMPOSED ADSR1/ADSR2 pair (`envelopeFromComposedRegisters`) and carries the composed shape: that is what makes the convert-original trace equal the source register exactly, and it is not an approximation of the record byte. The corpus never sets a region's bit 7 (values 0,24,43,44,48,51,52,53,58), so on the measured songs the split's attack equals the record's own byte. `[M]` docs/62 §9.3; `[C]` `instrument_standard.h` `envelopeFromComposedRegisters` |
 | **Only AKAO `VERSION_1_0` is writable** | `canBakeFor` requires `streamWritable` **and** the registry's version being `VERSION_1_0`; a baked FF5 command written as an FF7 byte would sound plausible in this player and be wrong the moment the file left it. | [C] `akao_instrument_bake.cpp:423-436` |
 | **No per-voice anything** | FF7's stream has no per-voice pan or EON command in this model; values are track state by construction. The model can express a per-record intent, not its per-voice reproduction. | [C]/[D] |
 | **A missing map is not an error** | a key outside every region gets the neutral answer (unity volume, inherit pan/reverb, no envelope). An FF4-FF7 instrument is one sample over the whole keyboard and carries no defaults, so the bake leaves the track alone. | [C] `instrument_model.cpp:297-301` |
@@ -482,6 +505,11 @@ data: `[C]`/`[D]` (`akao_instrument_bake.h:129-155`; docs/79 §79.7.2)
   the note is counted `notesNative` (or neither, if nothing needed writing), because duplicating a value the
   driver's own data already carries would create a second source of truth. `[C]`
   (`akao_instrument_bake.cpp:218-249`)
+* **It does not model the envelope's decay rate, sustain level and release mode.** Those three digits are the
+  articulation's (§81.3.7), and the bake has no field for them, so an arranged song cannot take them from the
+  source. The FF7 driver *does* have commands for them (`0xAE`/`0xAF`/`0xBF`) — a future model field could
+  bake them; this round states the gap instead of writing three more commands behind a four-field model. `[C]`
+  (`player.cpp` `CueKind::Adsr` cases `0xAE`/`0xAF`/`0xBF`; `InstrumentEnvelope`)
 
 ---
 
@@ -553,15 +581,17 @@ InstrumentBakeState bakeState;  // what the bake has already written, so a const
 `core/src/codec/akao/akao_ff9_import.cpp:1031-1032`)
 
 At each emitted note the converter resolves the **source** values and hands them to the shared writer, so the
-conversion never names a command itself:
+conversion never names a command itself. **Every note path now hands over the instrument's ENVELOPE as well**
+(§81.3.2 says how it is composed and why the memory is reset at each `0xA1`):
 
 | note kind | `InstrumentEffectValues` handed to the bake | why |
 |---|---|---|
-| drum record (drum mode, `FE 04`) | `volume` = record `+6` attenuation; `pan` = `panReverb & 0x7F`; `reverb` = bit 7; `hasEnvelope = false` | the three per-record defaults docs/79 §79.2-§79.3 measured; the record's four envelope bytes are **already composed into the synthesized program's articulation** by `composeDrumAdsr`, so they are not duplicated |
-| melodic region (slot mode) | `volume` = region `+7`; `pan` = `reverb` = `-1` (inherit); `hasEnvelope = false` | a region has volume + envelope and no pan/reverb (docs/79 §79.5); the envelope is already composed by `composeMelodicAdsr` |
-| direct art | nothing to bake | an `A1`/`FE 0A` selects an articulation directly: no region and no record defaults |
+| drum record (drum mode, `FE 04`) | `volume` = record `+6` attenuation; `pan` = `panReverb & 0x7F`; `reverb` = bit 7; `envelope` = `composeDrumAdsr` split back into the four fields; `hasEnvelope = true` | the three per-record defaults docs/79 §79.2-§79.3 measured, and the record's four envelope bytes as its own. The converted bank's articulation carries the same composed register, so convert-original overrides it with identical values; an ARRANGED song plays a host FF7 bank and needs the bytes in the stream |
+| melodic region (slot mode) | `volume` = region `+7`; `pan` = `reverb` = `-1` (inherit); `envelope` = `composeMelodicAdsr` split back into the four fields; `hasEnvelope = true` | a region has volume + envelope and no pan/reverb (docs/79 §79.5). The split is over the COMPOSED pair so the articulation's attack shape is carried too (§81.3.7) |
+| direct art | `envelope` = the art's own ADSR1/ADSR2 split back; `hasEnvelope = true`; volume stays unity, pan/reverb inherit | an `A1`/`FE 0A` selects an articulation directly and the driver plays its ADSR unchanged (docs/62 §9.6); no region and no record defaults exist. FF9's `416 Final Battle` is the corpus case |
+| malformed fallback (no usable instrument) | the fallback art's pair, same split | the note still sounds through the fallback program, so arranged mode must not give it the host program's ADSR |
 
-`[C]` (FF8 `akao_ff8_import.cpp:1073-1142`; FF9 `akao_ff9_import.cpp:1080-1136`)
+`[C]` (FF8 `akao_ff8_import.cpp` the `Kind::Note` case's four program paths; FF9 `akao_ff9_import.cpp` the same)
 
 The call sits **after** the `0xA1` program change (which reloads the track's envelope) and **before** the note
 event, which is the placement the header specifies; the appended events then take their real index as
@@ -571,17 +601,30 @@ the bake leaves 0). `[C]` (FF8 `akao_ff8_import.cpp:1167-1186`; FF9 `akao_ff9_im
 The importers also keep the state in step with **their own** emitted commands: when the converted stream
 carries a source `0xA3`/`0xAA`/`0xC2`/`0xC3`, the walk updates `currentVolume` and `bakeState`, so the bake
 dedupes against the stream's current volume/pan/reverb rather than against what it last wrote — a source
-volume change between two drum hits must not be skipped or repeated. `[C]`
-(`akao_ff8_import.cpp:1345-1362`; `akao_ff9_import.cpp:1323-1331`)
+volume change between two drum hits must not be skipped or repeated. A source ADSR command
+(`0xAD`/`0xB7`/`0xB1`/`0xBB`/`0xB2`) is tracked the same way, **field by field**, and an `0xA1` clears the
+envelope memory entirely. `[C]` (`akao_ff8_import.cpp` the emitted-command switch; `akao_ff9_import.cpp` the
+same)
 
 The result is counted per effect in the import report as `bakedVolumeEvents` / `bakedPanEvents` /
-`bakedReverbEvents` (`Ff8ImportStats`, `Ff9ImportStats`), and the importer's diagnostics say one sentence when
-any of them is non-zero. `[C]` (`akao_ff8_import.h:104-110`, `akao_ff9_import.h:111-116`; the summary line is
-built in each importer's diagnostics)
+`bakedReverbEvents` / `bakedEnvelopeEvents` (`Ff8ImportStats`, `Ff9ImportStats`), and the importer's diagnostics
+say one sentence when any of them is non-zero (`baked instrument defaults into the stream: N volume, N pan, N
+reverb, N envelope event(s)`). `bakedEnvelopeEvents` counts the five commands per writable field group, so one
+complete instrument section contributes five and an unchanged envelope contributes none. `[C]`
+(`akao_ff8_import.h`, `akao_ff9_import.h` `Ff8ImportStats`/`Ff9ImportStats`; the summary line is built in each
+importer's diagnostics)
 
 Consequence: **a converted FF8/FF9 song now carries the record defaults in its own FF7-shaped stream**, which
 discharges docs/68 §68.7.4 item 4 for the conversion path — the native-storage path of a future FF8/FF9
 output driver is a different question (§81.6 item 2).
+
+**The arranged path inherits all of it, and needs it.** `arrangeFf8SequenceOnFf7`/`arrangeFf9SequenceOnFf7`
+rewrite only the `0xA1` operands to the user's host FF7 programs and play/export the **host bank untouched**
+(`arrangedOnHostBank_`, no `psfBankRewrite`), so the only place an arranged instrument's ADSR can come from is
+the sequence's baked envelope — the host program's articulation is whatever the user mapped, not the source
+instrument's. The rewrite gives **every baked program of one instrument row the same host program** (one
+instrument = one sample, the user's rule) and falls an unmapped row back to its representative program
+(§81.6 item 12). `[C]`
 
 ### 81.4.3 The instrument tab
 
@@ -747,6 +790,24 @@ synthetic image and the real fixtures. `[C]`
   with the keys 36/38/54/59/80/81 present (docs/72 §4), and the two 32-art documents (`119 Fanfare`,
   `209 Ukulele de Chocobo`) prove the absolute-id rule survives exposure.
 
+**The envelope-bake sections (`[15]`/`[15b]` FF8, `[16]` FF9)** are fixture-gated and self-contained (no
+external oracle). `[C]`
+
+* a **cluster** is the five commands the bake writes between the `0xA1` and the note; the sections assert one
+  cluster per baked program change, five commands per cluster, and that composing each cluster over the
+  articulation's three non-sequence digits reproduces the program's ADSR1/ADSR2 exactly. A revert of
+  `hasEnvelope` writes no commands and fails every field comparison;
+* each cluster is then **attributed to the source record that selected it** — a slot's region through
+  `sourceInstruments`, a drum record through `sourceInstruments.drums`, a direct art through the exposed
+  art base — and compared against that record composed over the art base with the composition written out
+  independently in the test. FF8: 102 (region **and** direct-art paths) and 908 (drum-only). FF9: 105 and 131
+  (region + drum) and 416 (region + direct-art, the 296-note direct-art case);
+* the **arranged one-sample rule** (`[10]` FF8, `[14]`/`[17]` FF9): for 102, 105 and 412, a mapping and the
+  empty-mapping headless demo path each rewrite every program of one `programRow` to the **same** host
+  program, every operand is `<= 127` and inside the host bank, only A1 operands change, and
+  `arrangeFf8BankOnFf7`/`arrangeFf9BankOnFf7` returns the host bank with byte-identical samples and
+  articulations (only the program map differs).
+
 ### 81.5.2 The commands
 
 The workspace's own battery is `tools/verify_checks.ps1`; the song argument is load-bearing for
@@ -846,6 +907,100 @@ from the repository root.
 * `tools\package_dist.ps1 -BuildDir build-ui` — **PACKAGED**; the rebuilt `dist\8Cetra\8Cetra.exe` is the
   binary the screenshots above were taken from (same build tree, same timestamp family).
 
+**Round of 2026-10-18 (the envelope bake).** Everything below was measured on this tree; the export/trace
+work used the `build-ui` binaries from the round's shared build (the app binary belongs to the PSF-export
+track and was not rebuilt by this change; only `ff8_import`/`ff9_import` were rebuilt to verify it).
+
+* **The import reports now carry the envelope count.** `psfinfo --ff8-import` / `--ff9-import` print
+  `baked instrument defaults into the stream: N volume, N pan, N reverb, N envelope event(s)`:
+  `[M]`
+
+  | document | program changes | volume | pan | reverb | **envelope** |
+  |---|---|---|---|---|---|
+  | FF8 102 Balamb Garden | 153 | 10 | 0 | 0 | **765** = 5 x 153 |
+  | FF8 104a Don't Be Afraid | 455 | 8 | 2 | 1 | **2275** = 5 x 455 |
+  | FF8 908 Choir Chant (drum-only) | 16 | 1 | 1 | 0 | **80** = 5 x 16 |
+  | FF9 105 Vivi's Theme | 452 | 189 | 7 | 7 | **2267** = 5 x 452 + 7 |
+  | FF9 131 Zidane's Theme | 1592 | 60 | 5 | 5 | **7960** = 5 x 1592 |
+  | FF9 205 Hunter's Chance | 1745 | 260 | 195 | 7 | **8725** = 5 x 1745 |
+  | FF9 409 You're Not Alone! | 681 | 450 | 6 | 165 | **3406** = 5 x 681 + 1 |
+  | FF9 412 Assault of the White Dragons | 1468 | 89 | 5 | 5 | **7340** = 5 x 1468 |
+  | FF9 416 Final Battle (296 direct-art notes) | 380 | 36 | 0 | 0 | **1911** = 5 x 380 + 11 |
+
+  The five commands per writable field group are `0xAD`/`0xB7`/`0xB1`/`0xBB`/`0xB2`; the `+7`/`+1`/`+11` are
+  the extra single-field rewrites a SOURCE `0xAD`/`0xB1`/... command forces in 105/409/416 (the bake tracks
+  those commands so its dedupe sees the stream's real value, §81.4.2). The counts span every source track
+  the import walked, including the ones consolidation later dropped.
+* **Fixture tests.** `tests/ff8_import.cpp` — **274 checks, 0 failures**; `tests/ff9_import.cpp` — **2413
+  checks, 0 failures** (the full `ctest` is the round's final gate; these two are the suites this change
+  extends). The new sections, on the real fixtures: `[15]` FF8 102's **150 region clusters + 2 direct-art
+  clusters** (the 42 direct-art notes share two programs) plus `[15b]` 908's **16 drum clusters**, and FF9
+  `[16]` 105 (345 region / 107 drum), 131 (1341 region / 244 drum) and 416 (165 region / 215 direct) — **every
+  cluster equals the source record composed over its art base, 0 mismatched, 0 unattributed**; a revert of
+  `hasEnvelope` writes no commands and fails the per-field comparison. `[10]`/`[14]`/`[17]` check the arranged
+  one-sample rule (see below). `[C]`
+* **The ADSR reached the exported files, traced through the real FF7 driver.** 16 distinct exports
+  (converted and arranged) of the nine documents were written with `--export-psf` and traced with
+  `tools\psf_trace.ps1 -Seconds 15 -RequireAkao` — every file reported **`akaoDetected=1
+  driverType=1`** (the real FF7 MIPS driver). For the first 30 key-ons per file (16 for the 3.2 s 908),
+  comparing the traced `ADSR1`/`ADSR2` with the exported sequence plus its bank (`scratch\bake\
+  verify_adsr_trace.py`, which re-implements the Player's field edits and `adsrFromFields` independently):
+  `[M]`
+
+  | export | mode | compared | **five baked digits match** | full pair | host preset (negative control) |
+  |---|---|---|---|---|---|
+  | FF8 102 | converted | 30 | **30/30** | 30/30 | 30/30 (bank == source) |
+  | FF8 102 | arranged | 30 | **30/30** | 30/30 | **0/30** |
+  | FF8 104a | converted | 30 | **30/30** | 23/30 (7 = release-mode bit only) | 23/30 |
+  | FF8 104a | arranged | 30 | **30/30** | 30/30 | **0/30** |
+  | FF8 908 | converted | 16 | **16/16** | 16/16 | 16/16 |
+  | FF8 908 | arranged | 16 | **16/16** | 16/16 | **0/16** |
+  | FF9 105 | converted | 30 | **30/30** | 30/30 | 30/30 |
+  | FF9 105 | arranged | 30 | **30/30** | 30/30 | **0/30** |
+  | FF9 131 | converted | 30 | **30/30** | 30/30 | 30/30 |
+  | FF9 205 | arranged | 30 | **30/30** | 30/30 | **0/30** |
+  | FF9 409 | converted | 30 | **30/30** | 30/30 | 30/30 |
+  | FF9 409 | arranged | 30 | **30/30** | 30/30 | **0/30** |
+  | FF9 412 | converted | 30 | **30/30** | 30/30 | 30/30 |
+  | FF9 412 | arranged | 30 | **30/30** | 30/30 | **0/30** |
+  | FF9 416 | converted | 30 | **30/30** | 30/30 | 30/30 |
+  | FF9 416 | arranged | 30 | **30/30** | 30/30 | **0/30** |
+
+  The "five baked digits" are `ADSR1` bits 8..15 (attack rate + shape) and `ADSR2` bits 0..4/6..12/14..15
+  (release rate, sustain rate, sustain mode) — exactly what the bake writes. The **host preset** column is
+  the articulation's own register before the sequence's envelope commands: on every arranged export it is
+  **0/30**, i.e. the traced register is the SOURCE's five digits, not the host program's — the bake, not the
+  mapping, is what an arranged instrument's envelope comes from. The one full-pair difference (104a, 7
+  notes, all `ADSR2` bit 5) is NOT a baked digit: the real FF7 driver never programs bit 5 in these traces
+  (0 of 9,214 musical key-ons across the 16 traced exports) while our reader sees the record's release-mode
+  byte — a bank/real-driver property that predates this round, reported rather than folded in. A 15 s trace
+  also carries 24 power-on/reset key-ons with `(0,0)` registers in every file; they are counted and skipped.
+* **One instrument = one sample, at the export level.** With the headless arrange mapping (empty, the
+  `AKSEQ_*_ARRANGE_DEMO` path), the written sequence's distinct `0xA1` operands collapse from one per baked
+  program to one per INSTRUMENT: `[M]`
+
+  | export | converted distinct programs | arranged distinct host programs | instruments used | max operand |
+  |---|---|---|---|---|
+  | FF8 102 | 26 | **9** | 7 slots + 2 direct-art rows | 25 |
+  | FF9 105 | 32 | **9** | 9 slots (drum kit row included) | 31 |
+  | FF9 412 | 44 | **12** | 12 rows | 32 |
+
+  The 152/452/1468 `0xA1` events are unchanged in count — only their operands change — which is the check
+  `[10]`/`[14]`/`[17]` pins: every program of one `programRow` takes the SAME host program, every operand is
+  `<= 127` and inside the host bank, and only `A1` operands differ from the converted sequence (no note, no
+  effect, therefore no sample-selecting data). The arranged bank is the host bank byte for byte (samples,
+  articulations and SPU destination identical; only the program map differs).
+* **Not claimed / not measured this round:** the arranged trace for FF9 131 and the converted trace for FF9
+  205 were not produced before the app binary was handed to the export track (the app is not rebuilt here,
+  by agreement, so that only one builder touches `build-ui`); their import counts and their unit tests are
+  in the tables above, and the 105/412 arranged + 131/205 converted traces cover both modes of both drivers.
+  The release-mode observation above is a real-driver/bank-writer property, not a bake field; closing it
+  belongs to the bank writer, not to §81.3.
+* **Where the scratch evidence lives:** `scratch\bake\export\` (the PSFs), `scratch\bake\traces\` (the JSONL
+  traces), `scratch\bake\reports\` (the per-file JSON), and the read-only probes
+  `scratch\bake\verify_adsr_trace.py`, `one_sample_evidence.py`. Scratch is untracked/ignored and never
+  committed, as the workspace rules require.
+
 ---
 
 ## 81.6 Open items and known limits
@@ -896,12 +1051,29 @@ from the repository root.
 10. **FF4/FF5/FF6 command rows are declarations, not writers.** Their carriers come from docs/77's
     form-verified tables, and a future SNES output driver would have to write them; this build only has the
     FF7 encoder. `streamWritable` false is the fact the pane shows.
-11. **The converter bake's precision is the bake's precision.** A converted FF8/FF9 song inherits every
-    limitation in items 5-6 (the record defaults become track state in the FF7 stream), and the drum
-    record's envelope is not baked at all — it is already composed into the synthesized program's
-    articulation (`hasEnvelope = false`), which is exact but means the tab edits to a kit record's four
-    envelope bytes do not affect the converted stream. That is a deliberate split between "the model's
-    editable record" and "the artifact the conversion produced", not an oversight.
+11. **The converter bake is complete for every field the model carries, and exact in convert-original.** A
+    converted FF8/FF9 song inherits every limitation in items 5-6 (the record defaults become track state in
+    the FF7 stream). The instrument **envelope is now baked on every note path** (§81.4.2): convert-original is
+    exact — the synthesized articulation already carries the composed register, and the sequence overrides it
+    with the identical five values, so the traced ADSR1/ADSR2 is unchanged — while **arranged** to a host FF7
+    bank the source survives for attack rate/shape, sustain rate/mode and release rate, and the three digits
+    the model has no field for (decay rate, sustain level, release mode) are the HOST articulation's (§81.3.7).
+    An edit made in the tab's record editor reaches the converted stream for the four modelled bytes (it did
+    not before when `hasEnvelope` was false), and the arranged path now carries its own ADSR instead of
+    inheriting whichever host program the note was mapped to.
+12. **Arranged mode: one instrument = one host program, and the host bank is untouched.** The user's rule —
+    *"multi-sample changes for instruments like the strings for example should be treated as one sample and
+    samples shouldn't be changed"* — is implemented by `arrangeFf8SequenceOnFf7`/`arrangeFf9SequenceOnFf7`:
+    only `0xA1` operands are rewritten, **every baked program of one instrument row** (a slot's key-split
+    regions, a direct art, the drum kit) lands on the **same host program**, and a row the user left unmapped
+    falls back to that row's **representative** program (the first program baked for the row — the one the
+    modal auditions) rather than to each program's own number. The bank an arranged song plays and exports is
+    the **host FF7 bank unchanged** (`arrangedOnHostBank_`, empty `psfBankRewrite`): the arrangement
+    synthesizes no sample, no articulation and no program table. The drum kit is one row (300), so a kit's
+    records are one host program too — the kit is one instrument in the model. Tested by
+    `tests/ff8_import.cpp` [10] and `tests/ff9_import.cpp` [14]/[17] on 102 Balamb Garden, 105 Vivi's Theme and
+    412 Assault of the White Dragons: same-row collapse, legal operands, host-bank identity and "only A1
+    operands change". `[C]`
 
 ### 81.6.1 Documentation that now lags the code
 
@@ -915,7 +1087,9 @@ Named exactly, so the next round can reconcile rather than re-derive:
 | docs/77 §2 appendix | `0xB7` is "ADSR attack mode 1/5" | the shipped player composes ADSR1 bit 15 from `operand & 4` (`akao_bank.cpp:63`) and the bake writes 4/0, so the meaningful operands are 0 (linear) and 4 (exponential); the "1/5" naming is a reference-implementation label that does not describe this player |
 | docs/79 §79.12 (final table row) | FF9 was "not measured this round — the user said hold off on FF9 work"; `[U] likely a similar drum-record shape (docs/72); do not assume` | **updated in the same round**: §79.12's FF9 row now carries docs/79 §79.14's measurements (record fields consumed at FF9's own driver addresses, the region volume consumed, FF9's pan law = FF8's). The only remaining `[U]` is the exact drum pitch law (§79.14.10 item 1) |
 | docs/72 §11 item 1 | region volume, drum attenuation and pan/reverb "parsed but not yet mapped onto the FF7 model — same gap as FF8" | **the semantics are measured** (docs/79 §79.14, and the item now points there) and **the mapping exists**: the model carries the fields (`InstrumentRegion`/`InstrumentDrumRecord`) and both importers bake them into the converted stream (§81.4.2); the item's first sentence should be updated accordingly |
-| docs/68 §68.7.4 item 4 | drum attenuation and pan/reverb byte unmapped | **no longer true of the conversion**: both importers bake the record's attenuation/pan/reverb and the region's volume into the converted FF7 stream (§81.4.2), counted as `bakedVolumeEvents`/`bakedPanEvents`/`bakedReverbEvents`; that item should be updated to say so |
+| docs/68 §68.7.4 item 4 | drum attenuation and pan/reverb byte unmapped | **no longer true of the conversion**: both importers bake the record's attenuation/pan/reverb, the region's volume and every note path's envelope into the converted FF7 stream (§81.4.2), counted as `bakedVolumeEvents`/`bakedPanEvents`/`bakedReverbEvents`/`bakedEnvelopeEvents`; that item should be updated to say so |
+| docs/68 §68.5 / docs/76 §12 (arranged rule) | a row left at "no suggestion" "keeps the host's own mapping of the same number" | the code now falls back to the **row's representative program** — one host program per instrument, the user's one-sample rule (§81.6 item 12) — so that sentence should say so. The rest of both sections' arranged rule (host bank untouched, no splice) still holds |
+| docs/68 §68.9 / docs/76 §12 ("what the converted stream carries") | the converted sequence is described without its baked envelope | both importers now write `0xAD/0xB7/0xB1/0xBB/0xB2` after every program change (`bakedEnvelopeEvents`, §81.4.2); those lists should add the five envelope commands and their counts |
 | docs/79 §79.7.2 | options A and B are analysis, "no code" | both are now implemented in part: the model record layer (B's structure, without the Player-side per-voice path) and the bake (A); see §79.13, appended |
 
 ---

@@ -659,14 +659,10 @@ struct ProgramKey {
   }
 };
 
-std::uint16_t sustainModeBits(std::uint8_t mode) {
-  switch (mode) {
-    case 3: return 0x4000;
-    case 5: return 0x8000;
-    case 7: return 0xC000;
-    default: return 0;
-  }
-}
+// The model's mode number (0/3/5/7) as ADSR2's two bits. ONE implementation: `config::sustainModeBitsFor`
+// (instrument_standard.h), which sits beside the inverse the envelope bake uses, so the composition here and
+// the decomposed fields the bake writes cannot drift apart.
+std::uint16_t sustainModeBits(std::uint8_t mode) { return config::sustainModeBitsFor(mode); }
 
 // The composed ADSR pair for a melodic region, exactly the driver's voice-setup arithmetic (docs/62
 // §9.3). `attackFromArt` is true for the direct-articulation path, where no region exists at all.
@@ -1126,13 +1122,19 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
                 result.drumNotes++;
                 // THE RECORD'S THREE DEFAULTS, in the model's units (docs/79 section 79.3; the record
                 // shape is FF8's, docs/72 section 4): attenuation is the 0..127 volume scale, pan is the
-                // AA encoding's low seven bits, reverb-on is that record's own voice EON send. The
-                // record's envelope is already composed into the program's articulation.
+                // AA encoding's low seven bits, reverb-on is that record's own voice EON send.
+                //
+                // AND THE RECORD'S ENVELOPE IS BAKED, not merely composed into the program's articulation:
+                // the composed register is split back into the four fields the FF7 stream can write
+                // (`envelopeFromComposedRegisters`), so an ARRANGED song - which plays the HOST FF7 bank -
+                // still gets the drum's attack/sustain/release from its own record, and convert-original
+                // overrides its synthesized articulation with the identical values.
                 bakeEffects = true;
                 bakedValues.volume = rec.attenuation;
                 bakedValues.pan = rec.panReverb & 0x7F;
                 bakedValues.reverb = (rec.panReverb & 0x80) != 0 ? 1 : 0;
-                bakedValues.hasEnvelope = false;
+                bakedValues.envelope = config::envelopeFromComposedRegisters(a1, a2);
+                bakedValues.hasEnvelope = true;
               }
             }
           } else if (mode == Mode::Direct) {
@@ -1140,6 +1142,15 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
               const auto [a1, a2] = composeMelodicAdsr(*art, nullptr, true);
               program = result.programFor(100 + directArt, directArt, a1, a2);
               result.directArtNotes++;
+              // A DIRECT ARTICULATION HAS NO REGION AND NO RECORD DEFAULTS, BUT IT HAS AN ENVELOPE: the
+              // driver plays the art's own ADSR1/ADSR2 unchanged (`composeMelodicAdsr` returns them), so the
+              // four sequence-expressible fields are split back out of that pair. FF9's doc 416 is the
+              // corpus case (296 direct-art notes) and arranged mode is why it matters - the host program's
+              // ADSR is whatever the user mapped, not this art's. No region volume, so volume stays unity,
+              // and pan/reverb inherit because a direct art carries neither.
+              bakeEffects = true;
+              bakedValues.envelope = config::envelopeFromComposedRegisters(a1, a2);
+              bakedValues.hasEnvelope = true;
             }
           } else if (mode == Mode::Slot && song.hasInstrumentSet && slot >= 0 && slot < 16) {
             const Slot& s = song.slots[static_cast<std::size_t>(slot)];
@@ -1159,14 +1170,20 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
                 const auto [a1, a2] = composeMelodicAdsr(*art, found, false);
                 program = result.programFor(slot, found->art, a1, a2);
                 result.melodicRegionNotes++;
-                // THE REGION'S VOLUME IS THE ONE DEFAULT THE CONVERSION LOSES: its envelope is composed
-                // into the program's articulation already, and pan/reverb are not region fields (docs/79
-                // section 79.5), so they stay inherited.
+                // THE REGION'S VOLUME IS THE ONE DEFAULT THE CONVERSION LOSES ON ITS OWN. Its four envelope
+                // bytes are ALSO baked: the composed register is split back into the fields the FF7 stream
+                // can write (`envelopeFromComposedRegisters`), which matters in arranged mode - the host
+                // FF7 program's ADSR is not the source instrument's. The composed register's attack-shape
+                // bit includes the articulation base's (docs/62 section 9.3), so the split is over the
+                // COMPOSED pair rather than over the four raw region bytes; the two agree whenever the art
+                // does not force exponential attack (the measured corpus). Decay rate, sustain level and
+                // release mode have no model field and stay with the bank (docs/81 section 81.3.7).
                 bakeEffects = true;
                 bakedValues.volume = found->volume;
-                bakedValues.hasEnvelope = false;
                 bakedValues.pan = -1;
                 bakedValues.reverb = -1;
+                bakedValues.envelope = config::envelopeFromComposedRegisters(a1, a2);
+                bakedValues.hasEnvelope = true;
               }
             }
           }
@@ -1178,6 +1195,12 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
               const auto [a1, a2] = composeMelodicAdsr(*art, nullptr, true);
               program = result.programFor(-1, 64, a1, a2);
               result.directArtNotes++;
+              // THE FALLBACK PROGRAM IS STILL A REAL ARTICULATION played through the bank, so its envelope
+              // is baked too - an arranged song would otherwise give this note the host program's ADSR.
+              // Volume/pan/reverb stay neutral because no region and no drum record selected it.
+              bakeEffects = true;
+              bakedValues.envelope = config::envelopeFromComposedRegisters(a1, a2);
+              bakedValues.hasEnvelope = true;
             }
           }
           if (program >= 0) {
@@ -1193,6 +1216,13 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
               pushEvent(result, programEvent);
               outputProgram = program;
               result.programSwitches++;
+              // AN 0xA1 RELOADS THE ARTICULATION'S ENVELOPE (docs/62 section 9.3: the program change seeds
+              // the track's ADSR1/ADSR2 from the selected art). The bake's envelope memory is therefore
+              // stale even when the new instrument's four fields happen to equal the previous one's: in
+              // arranged mode the host program's own ADSR is in force until the sequence rewrites it.
+              // Volume, pan and reverb are TRACK state and survive a program change, so those are kept.
+              bakeState.hasEnvelope = false;
+              bakeState.attackMode = -1;
             }
             // THE BAKE GOES HERE: after the program change (which reloads the track's envelope) and before
             // the note. The volume base is the A3 the converted stream has in force.
@@ -1381,6 +1411,41 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
                   break;
                 case 0xC2: bakeState.reverb = 1; break;
                 case 0xC3: bakeState.reverb = 0; break;
+                // A SOURCE ADSR COMMAND EDITS ONE FIELD OF THE ENVELOPE IN FORCE (the player's own `Adsr`
+                // handler applies it field by field, player.cpp `case 0xAD` ... `0xBB`). The bake's dedupe
+                // must see that value, or the next note of the same instrument would be compared against
+                // what the bake once wrote instead of what the stream now holds.
+                case 0xAD:
+                  if (mapped.operandBytes >= 1) {
+                    // Rate only: the shape flag (the model's bit 7) is the separate 0xB7 command.
+                    bakeState.envelope.attack =
+                        (bakeState.envelope.attack & 0x80) | (mapped.operand & 0x7F);
+                  }
+                  break;
+                case 0xB7: {
+                  // The driver composes ADSR1 bit 15 from `operand & 4` (akao_bank.cpp, adsrFromFields), so
+                  // that bit alone is the shape in force; the model's attack byte carries it as 0x80.
+                  const bool exponential = (mapped.operand & 0x04) != 0;
+                  bakeState.attackMode = exponential ? 4 : 0;
+                  bakeState.envelope.attack =
+                      (bakeState.envelope.attack & 0x7F) | (exponential ? 0x80 : 0);
+                  break;
+                }
+                case 0xB1:
+                  if (mapped.operandBytes >= 1) bakeState.envelope.sustainRate = mapped.operand & 0x7F;
+                  break;
+                case 0xBB:
+                  // The driver reads ADSR2's two mode bits from the operand's bits 2/1, and the model's
+                  // 0/3/5/7 values ARE those operands passed through unchanged (instrument_standard.h,
+                  // sustainModeBitsFor). Keep the model value, not the two-bit field, so the compare against
+                  // the next record's sustainMode is the driver's own comparison.
+                  if (mapped.operandBytes >= 1) bakeState.envelope.sustainMode = mapped.operand & 0x07;
+                  break;
+                case 0xB2:
+                  // The driver's field is ADSR2's five bits (`adsrFromFields`), so anything above 31 in the
+                  // seven-bit operand is not the release rate in force.
+                  if (mapped.operandBytes >= 1) bakeState.envelope.releaseRate = mapped.operand & 0x1F;
+                  break;
                 default: break;
               }
             }
@@ -1731,6 +1796,25 @@ std::uint16_t firstTempoWord(const SongData& song) {
   return 0;
 }
 
+// THE HOST PROGRAM AN INSTRUMENT ROW FALLS BACK TO when the user left it at "no suggestion": the FIRST
+// program the conversion baked for that row - which is the row's own representative, the program its
+// audition button plays (`Ff9InstrumentRow::program`). ONE TARGET PER ROW is the user's multi-sample rule:
+// "multi-sample changes for instruments like the strings for example should be treated as one sample".
+// A key-split strings instrument's regions are ONE FF9 instrument, so arranged they must all select ONE FF7
+// program, hence one host sample; falling back to each baked program's own number would make one instrument
+// change FF7 samples across its key split. The masked-to-7-bits value is the FF7 driver's one-byte program
+// space (the same limit a mapped row obeys). A negative row is the malformed fallback program, which has no
+// instrument to share, so it keeps its own masked number.
+std::map<int, int> rowFallbackTargets(const std::vector<int>& programRow) {
+  std::map<int, int> targets;
+  for (std::size_t p = 0; p < programRow.size(); ++p) {
+    const int row = programRow[p];
+    if (row < 0) continue;  // no instrument row: leave the malformed fallback on its own number
+    targets.emplace(row, static_cast<int>(p) & 0x7F);  // first program of the row wins
+  }
+  return targets;
+}
+
 }  // namespace
 
 void Ff9ImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
@@ -1738,13 +1822,20 @@ void Ff9ImportStats::note(std::string text) { diagnostics.push_back(std::move(te
 std::shared_ptr<const play::AkaoBank> arrangeFf9BankOnFf7(
     const play::AkaoBank& host, const std::vector<int>& programRow, const std::map<int, int>& mapping) {
   auto arranged = std::make_shared<play::AkaoBank>(host);
+  const std::map<int, int> fallback = rowFallbackTargets(programRow);
   arranged->programMap.assign(std::max<std::size_t>(256, programRow.size()), -1);
   for (std::size_t p = 0; p < programRow.size(); ++p) {
-    const auto it = mapping.find(programRow[p]);
+    const int row = programRow[p];
+    const auto it = mapping.find(row);
     // A row the modal left as "no suggestion (leave unchanged)" may arrive as an absent entry or as a
-    // negative sentinel; both mean "use the host bank's own mapping of this program number".
-    const std::int32_t target =
-        (it != mapping.end() && it->second >= 0) ? it->second : static_cast<std::int32_t>(p);
+    // negative sentinel; both mean the row's own representative program, NOT this program's number - see
+    // rowFallbackTargets for why one row must be one host program.
+    std::int32_t target = static_cast<std::int32_t>(p);
+    if (it != mapping.end() && it->second >= 0) {
+      target = it->second;
+    } else if (const auto own = fallback.find(row); own != fallback.end()) {
+      target = own->second;
+    }
     arranged->programMap[p] = static_cast<std::int32_t>(host.articulationForProgram(target));
   }
   return arranged;
@@ -1752,6 +1843,10 @@ std::shared_ptr<const play::AkaoBank> arrangeFf9BankOnFf7(
 
 std::size_t arrangeFf9SequenceOnFf7(Sequence& sequence, const std::vector<int>& programRow,
                                     const std::map<int, int>& mapping) {
+  // THE ROW TARGETS ARE COMPUTED ONCE, so every program baked for one instrument row rewrites to the SAME
+  // host program - the user's one-sample rule for a key-split instrument - whether the row is mapped or
+  // falls back to its representative.
+  const std::map<int, int> fallback = rowFallbackTargets(programRow);
   std::size_t rewritten = 0;
   for (Track& track : sequence.tracks) {
     for (Event& e : track.events) {
@@ -1759,8 +1854,13 @@ std::size_t arrangeFf9SequenceOnFf7(Sequence& sequence, const std::vector<int>& 
       const int program = e.operand;
       int target = program & 0x7F;  // the FF7 driver's program space is one byte and 128 records
       if (program >= 0 && program < static_cast<int>(programRow.size())) {
-        const auto it = mapping.find(programRow[static_cast<std::size_t>(program)]);
-        if (it != mapping.end() && it->second >= 0) target = it->second & 0x7F;
+        const int row = programRow[static_cast<std::size_t>(program)];
+        const auto it = mapping.find(row);
+        if (it != mapping.end() && it->second >= 0) {
+          target = it->second & 0x7F;
+        } else if (const auto own = fallback.find(row); own != fallback.end()) {
+          target = own->second;
+        }
       }
       e.raw[0] = static_cast<std::uint8_t>(target & 0xFF);
       e.operand = target;
@@ -2497,6 +2597,7 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
     stats.bakedVolumeEvents += ct.walk.baked.volumeEvents;
     stats.bakedPanEvents += ct.walk.baked.panEvents;
     stats.bakedReverbEvents += ct.walk.baked.reverbEvents;
+    stats.bakedEnvelopeEvents += ct.walk.baked.envelopeEvents;
   }
   for (const auto& track : seq.tracks) stats.emittedEvents += static_cast<int>(track.events.size());
   // The status length: integrate the emitted tempo map up to the last event tick. The player keeps its
@@ -2560,12 +2661,15 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
   if (stats.programSwitches > 0) {
     stats.note("baked " + std::to_string(stats.programSwitches) + " program change(s) from key splits");
   }
-  if (stats.bakedVolumeEvents + stats.bakedPanEvents + stats.bakedReverbEvents > 0) {
+  if (stats.bakedVolumeEvents + stats.bakedPanEvents + stats.bakedReverbEvents +
+          stats.bakedEnvelopeEvents >
+      0) {
     // docs/79 section 79.7.2 option A: the FF7 model has no instrument-level home for these, so they are
     // written into the converted stream at the notes they apply to.
     stats.note("baked instrument defaults into the stream: " + std::to_string(stats.bakedVolumeEvents) +
                " volume, " + std::to_string(stats.bakedPanEvents) + " pan, " +
-               std::to_string(stats.bakedReverbEvents) + " reverb event(s)");
+               std::to_string(stats.bakedReverbEvents) + " reverb, " +
+               std::to_string(stats.bakedEnvelopeEvents) + " envelope event(s)");
   }
   if (renumberedProgramRefs > 0) {
     stats.note("globalised " + std::to_string(renumberedProgramRefs) +

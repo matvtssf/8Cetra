@@ -48,6 +48,7 @@
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +57,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -181,6 +183,285 @@ void checkBank(const akseq::play::AkaoBank& bank, const std::string& label) {
   check(addressesOk, label + ": every articulation address is aligned and inside the section");
   check(adsrOk, label + ": adsr is adsrFromFields(adsrFields)");
   check(bank.programMapIsPerSong, label + ": the bank reports a per-song program map");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// THE ENVELOPE BAKE, AS THE CONVERTED STREAM CARRIES IT (the FF8 test's helpers, for VERSION_3_2)
+// ---------------------------------------------------------------------------------------------------
+//
+// The importer writes a note's instrument envelope as five FF7 control commands AFTER the `0xA1` that selects
+// the instrument and BEFORE the note they apply to, in the bake's fixed order: 0xAD attack rate, 0xB7 attack
+// mode, 0xB1 sustain rate, 0xBB sustain mode, 0xB2 release rate. This is that window, one entry per program
+// change (the bake resets its envelope memory at every program change, so a cluster is always complete).
+struct StreamEnvelope {
+  int program = -1;
+  int attackRate = -1;
+  int attackMode = -1;
+  int sustainRate = -1;
+  int sustainMode = -1;
+  int releaseRate = -1;
+};
+
+std::vector<StreamEnvelope> streamEnvelopes(const Sequence& sequence) {
+  std::vector<StreamEnvelope> out;
+  for (const auto& track : sequence.tracks) {
+    bool inWindow = false;
+    StreamEnvelope current;
+    for (const auto& e : track.events) {
+      if (e.opcode == 0xA1 && e.operandBytes >= 1) {
+        inWindow = true;
+        current = StreamEnvelope{};
+        current.program = e.operand;
+        continue;
+      }
+      if (!inWindow) continue;
+      if (e.category == Category::Note) {
+        out.push_back(current);
+        inWindow = false;
+        continue;
+      }
+      switch (e.opcode) {
+        case 0xAD: current.attackRate = e.operand & 0x7F; break;
+        case 0xB7: current.attackMode = e.operand & 0xFF; break;
+        case 0xB1: current.sustainRate = e.operand & 0x7F; break;
+        case 0xBB: current.sustainMode = e.operand & 0x07; break;
+        case 0xB2: current.releaseRate = e.operand & 0x1F; break;
+        default: break;
+      }
+    }
+  }
+  return out;
+}
+
+// Recompose the ADSR1/ADSR2 register pair from the eight AKAO fields. This is the driver's packing
+// (`play::adsrFromFields`) written out independently, so a test never reads the production encoder's answer
+// back.
+struct ComposedAdsr {
+  std::uint16_t adsr1 = 0;
+  std::uint16_t adsr2 = 0;
+};
+
+ComposedAdsr composedFromFields(const std::array<std::uint8_t, 8>& f) {
+  ComposedAdsr r;
+  r.adsr1 = static_cast<std::uint16_t>(((f[5] & 4u) ? 0x8000u : 0u) |
+                                       (static_cast<std::uint16_t>(f[0] & 0x7Fu) << 8) |
+                                       (static_cast<std::uint16_t>(f[1] & 0x0Fu) << 4) |
+                                       static_cast<std::uint16_t>(f[2] & 0x0Fu));
+  r.adsr2 = static_cast<std::uint16_t>(((f[6] & 4u) ? 0x8000u : 0u) |
+                                       ((f[6] & 2u) ? 0x4000u : 0u) |
+                                       (static_cast<std::uint16_t>(f[3] & 0x7Fu) << 6) |
+                                       ((f[7] & 4u) ? 0x20u : 0u) |
+                                       static_cast<std::uint16_t>(f[4] & 0x1Fu));
+  return r;
+}
+
+// The model's four envelope fields for a composed register pair: exactly what the bake's five operands must
+// carry. `attack` bit 7 = exponential attack (ADSR1 bit 15), sustainMode = ADSR2 bits 15/14 as 0/3/5/7,
+// releaseRate = ADSR2 bits 0..4.
+struct EnvelopeFields {
+  int attack = 0;
+  int sustainRate = 0;
+  int sustainMode = 0;
+  int releaseRate = 0;
+};
+
+EnvelopeFields fieldsOfComposed(std::uint16_t adsr1, std::uint16_t adsr2) {
+  EnvelopeFields f;
+  f.attack = (static_cast<int>((adsr1 >> 8) & 0x7F)) | ((adsr1 & 0x8000u) != 0 ? 0x80 : 0);
+  f.sustainRate = static_cast<int>((adsr2 >> 6) & 0x7F);
+  f.releaseRate = static_cast<int>(adsr2 & 0x1Fu);
+  switch (adsr2 & 0xC000u) {
+    case 0x4000u: f.sustainMode = 3; break;
+    case 0x8000u: f.sustainMode = 5; break;
+    case 0xC000u: f.sustainMode = 7; break;
+    default: f.sustainMode = 0; break;
+  }
+  return f;
+}
+
+bool clusterMatches(const StreamEnvelope& cluster, const EnvelopeFields& want) {
+  return cluster.attackRate == (want.attack & 0x7F) &&
+         cluster.attackMode == ((want.attack & 0x80) != 0 ? 4 : 0) &&
+         cluster.sustainRate == want.sustainRate && cluster.sustainMode == want.sustainMode &&
+         cluster.releaseRate == want.releaseRate;
+}
+
+// THE FOUR ENVELOPE BYTES COMPOSED OVER THE ARTICULATION BASE, the arithmetic docs/62 section 9.3 records and
+// the importer's `composeMelodicAdsr`/`composeDrumAdsr` implement (written out here independently).
+ComposedAdsr composeRegionEnvelope(std::uint16_t artAdsr1, std::uint16_t artAdsr2,
+                                   const akseq::codec::akao::SourceInstrumentRegion& region) {
+  ComposedAdsr r;
+  r.adsr1 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(region.attack) << 8) |
+                                       (artAdsr1 & 0x80FFu));
+  std::uint16_t a2 = static_cast<std::uint16_t>(artAdsr2 & 0x2000u);
+  const std::uint16_t modeBits = region.sustainMode == 3   ? 0x4000u
+                                 : region.sustainMode == 5 ? 0x8000u
+                                 : region.sustainMode == 7 ? 0xC000u
+                                                           : 0u;
+  a2 = static_cast<std::uint16_t>(a2 |
+                                  ((static_cast<std::uint16_t>(region.sustainRate) & 0x7Fu) << 6) |
+                                  modeBits |
+                                  (static_cast<std::uint16_t>(region.releaseRate) & 0x1Fu));
+  r.adsr2 = static_cast<std::uint16_t>(a2 | (artAdsr2 & 0x20u));
+  return r;
+}
+
+ComposedAdsr composeDrumEnvelope(std::uint16_t artAdsr1, std::uint16_t artAdsr2,
+                                 const akseq::codec::akao::SourceDrumRecord& record) {
+  ComposedAdsr r;
+  r.adsr1 = static_cast<std::uint16_t>((static_cast<std::uint16_t>(record.attack) << 8) |
+                                       (artAdsr1 & 0x80FFu));
+  std::uint16_t a2 = static_cast<std::uint16_t>(artAdsr2 & 0x2000u);
+  const std::uint16_t modeBits = record.sustainMode == 3   ? 0x4000u
+                                 : record.sustainMode == 5 ? 0x8000u
+                                 : record.sustainMode == 7 ? 0xC000u
+                                                           : 0u;
+  a2 = static_cast<std::uint16_t>(a2 |
+                                  ((static_cast<std::uint16_t>(record.sustainRate) & 0x7Fu) << 6) |
+                                  modeBits |
+                                  (static_cast<std::uint16_t>(record.releaseRate) & 0x1Fu));
+  r.adsr2 = static_cast<std::uint16_t>(a2 | (artAdsr2 & 0x20u));
+  return r;
+}
+
+// The articulation's OWN ADSR1/ADSR2 base words, from the import's source-sample exposure (the origin row
+// whose `art` is this id). False when the id names only a filler alias - its own base words are not part of
+// the exposed source data, so the source-level check skips it rather than inventing one.
+bool sourceArtAdsr(const Ff9Import& song, int art, std::uint16_t* adsr1, std::uint16_t* adsr2) {
+  for (const auto& origin : song.samples) {
+    if (origin.art == art) {
+      *adsr1 = origin.adsr1;
+      *adsr2 = origin.adsr2;
+      return true;
+    }
+  }
+  return false;
+}
+
+// THE CONVERTED SEQUENCE'S ENVELOPE CLUSTERS, checked against the program's OWN composed register. A revert of
+// `hasEnvelope` writes no cluster at all (every field comparison then fails), and the completeness check below
+// also fails on a cluster missing one of the five commands.
+void checkEnvelopeClusters(const Ff9Import& song, const std::string& name) {
+  const auto clusters = streamEnvelopes(song.sequence);
+  int programChanges = 0;
+  for (const auto& track : song.sequence.tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode == 0xA1 && e.operandBytes >= 1) ++programChanges;
+    }
+  }
+  check(!clusters.empty(), name + ": the converted stream carries baked envelope clusters");
+  check(static_cast<int>(clusters.size()) == programChanges,
+        name + ": one envelope cluster per baked program change in the converted sequence (" +
+            std::to_string(clusters.size()) + " clusters, " + std::to_string(programChanges) +
+            " program changes; the import stats count " + std::to_string(song.stats.programSwitches) +
+            " over every source track, including the ones consolidation dropped)");
+  check(song.stats.bakedEnvelopeEvents >= 5 * static_cast<int>(clusters.size()),
+        name + ": at least the five envelope commands per program change (" +
+            std::to_string(song.stats.bakedEnvelopeEvents) + " events; a source ADSR command forces an extra "
+            "rewrite of the field it edits)");
+  int incomplete = 0;
+  int mismatched = 0;
+  for (const StreamEnvelope& cluster : clusters) {
+    if (cluster.attackRate < 0 || cluster.attackMode < 0 || cluster.sustainRate < 0 ||
+        cluster.sustainMode < 0 || cluster.releaseRate < 0) {
+      ++incomplete;
+      continue;
+    }
+    if (cluster.program < 0 || cluster.program >= static_cast<int>(song.bank.articulations.size())) {
+      ++mismatched;
+      continue;
+    }
+    const auto& fields = song.bank.articulations[static_cast<std::size_t>(cluster.program)].adsrFields;
+    const ComposedAdsr composed = composedFromFields(fields);
+    if (!clusterMatches(cluster, fieldsOfComposed(composed.adsr1, composed.adsr2))) {
+      ++mismatched;
+    }
+  }
+  check(incomplete == 0, name + ": every program change writes all five envelope commands (" +
+                           std::to_string(incomplete) + " incomplete)");
+  check(mismatched == 0, name + ": every baked envelope cluster reproduces its program's composed ADSR (" +
+                             std::to_string(static_cast<int>(clusters.size()) - mismatched - incomplete) +
+                             " checked, " + std::to_string(mismatched) + " mismatched)");
+}
+
+// ONE SONG'S CLUSTERS, EACH ATTRIBUTED TO THE SOURCE RECORD THAT SELECTED IT and compared against that
+// record composed over its articulation base - so a wrong field order, a dropped envelope or a direct-art
+// register split that lost the art's bits shows up as a mismatch, not merely as "an event exists".
+struct EnvelopePathCounts {
+  int region = 0;
+  int direct = 0;
+  int drum = 0;
+  int mismatched = 0;
+  int unmatched = 0;
+  int aliasArtSkips = 0;
+};
+
+EnvelopePathCounts checkSourceEnvelopePaths(const Ff9Import& song) {
+  EnvelopePathCounts counts;
+  for (const StreamEnvelope& cluster : streamEnvelopes(song.sequence)) {
+    const int p = cluster.program;
+    if (p < 0 || p >= static_cast<int>(song.programRow.size()) ||
+        p >= static_cast<int>(song.programArtIds.size())) {
+      ++counts.unmatched;
+      continue;
+    }
+    const int row = song.programRow[p];
+    const int art = song.programArtIds[p];
+    std::uint16_t art1 = 0;
+    std::uint16_t art2 = 0;
+    if (!sourceArtAdsr(song, art, &art1, &art2)) {
+      ++counts.aliasArtSkips;
+      continue;
+    }
+    const ComposedAdsr bankComposed =
+        composedFromFields(song.bank.articulations[static_cast<std::size_t>(p)].adsrFields);
+    if (row >= 0 && row < 16) {
+      const akseq::codec::akao::SourceInstrument* instrument = nullptr;
+      for (const auto& candidate : song.sourceInstruments.instruments) {
+        if (candidate.row == row) instrument = &candidate;
+      }
+      bool attributed = false;
+      if (instrument != nullptr) {
+        for (const auto& region : instrument->regions) {
+          if (region.art != art) continue;
+          const ComposedAdsr composed = composeRegionEnvelope(art1, art2, region);
+          if (composed.adsr1 != bankComposed.adsr1 || composed.adsr2 != bankComposed.adsr2) continue;
+          attributed = true;
+          ++counts.region;
+          if (!clusterMatches(cluster, fieldsOfComposed(composed.adsr1, composed.adsr2))) ++counts.mismatched;
+          break;
+        }
+      }
+      if (!attributed) ++counts.unmatched;
+    } else if (row == 300) {
+      bool attributed = false;
+      for (const auto& record : song.sourceInstruments.drums) {
+        if (record.art != art) continue;
+        const ComposedAdsr composed = composeDrumEnvelope(art1, art2, record);
+        if (composed.adsr1 != bankComposed.adsr1 || composed.adsr2 != bankComposed.adsr2) continue;
+        attributed = true;
+        ++counts.drum;
+        if (!clusterMatches(cluster, fieldsOfComposed(composed.adsr1, composed.adsr2))) ++counts.mismatched;
+        break;
+      }
+      if (!attributed) ++counts.unmatched;
+    } else if (row >= 100 && row < 228) {
+      // A DIRECT ARTICULATION: the driver plays the art's own ADSR1/ADSR2 unchanged.
+      ++counts.direct;
+      if (!clusterMatches(cluster, fieldsOfComposed(art1, art2))) ++counts.mismatched;
+    } else {
+      ++counts.unmatched;  // the malformed fallback row
+    }
+  }
+  return counts;
+}
+
+// A one-line readback of one song's path counts, so a failure says which path is wrong.
+std::string envelopePathSummary(const EnvelopePathCounts& c) {
+  return "region=" + std::to_string(c.region) + " direct=" + std::to_string(c.direct) +
+         " drum=" + std::to_string(c.drum) + " mismatched=" + std::to_string(c.mismatched) +
+         " unmatched=" + std::to_string(c.unmatched) +
+         " aliasArtSkips=" + std::to_string(c.aliasArtSkips);
 }
 
 // The converted-sequence invariants that make the output playable on the static player.
@@ -1395,10 +1676,22 @@ int main() {
           akseq::codec::akao::Sequence arranged = song.import.sequence;
           std::map<int, int> mapping;
           if (!song.import.programRow.empty()) mapping[song.import.programRow[0]] = 7;
+          // THE ONE-SAMPLE RULE'S EXPECTED TARGET PER ROW: the user's choice when the row is mapped, else the
+          // FIRST program baked for the row (its representative - the one the modal auditions), masked to the
+          // FF7 driver's one-byte program space.
+          std::map<int, int> rowFallback;
+          for (std::size_t p = 0; p < song.import.programRow.size(); ++p) {
+            const int row = song.import.programRow[p];
+            if (row >= 0) rowFallback.emplace(row, static_cast<int>(p) & 0x7F);
+          }
+          const int mappedRow = song.import.programRow.empty() ? -1 : song.import.programRow[0];
           const std::size_t rewritten = akseq::codec::akao::arrangeFf9SequenceOnFf7(
               arranged, song.import.programRow, mapping);
           check(rewritten > 0, "arrange rewrites the sequence's baked program changes");
           bool arrangedTargetsOk = true;
+          bool oneTargetPerRow = true;
+          bool operandsInHostSpace = true;
+          std::map<int, std::set<int>> targetsPerRow;
           int mappedCount = 0;
           for (std::size_t t = 0; t < arranged.tracks.size(); ++t) {
             for (std::size_t i = 0; i < arranged.tracks[t].events.size(); ++i) {
@@ -1408,14 +1701,108 @@ int main() {
               const int row = orig.operand < static_cast<int>(song.import.programRow.size())
                                   ? song.import.programRow[static_cast<std::size_t>(orig.operand)]
                                   : -1;
-              const int want = (row == song.import.programRow[0]) ? 7 : (orig.operand & 0x7F);
+              const auto fallback = rowFallback.find(row);
+              const int want = (row == mappedRow)
+                                   ? 7
+                                   : (fallback != rowFallback.end() ? fallback->second
+                                                                    : (orig.operand & 0x7F));
               if (e.operand != want) arrangedTargetsOk = false;
               if (e.operand == 7) ++mappedCount;
+              if (e.operand > 127 || !hostBank.has_value() ||
+                  e.operand >= static_cast<int>(hostBank->articulationCount())) {
+                operandsInHostSpace = false;
+              }
+              targetsPerRow[row].insert(e.operand);
             }
           }
-          check(arrangedTargetsOk, "arrange maps the chosen instrument row to its FF7 program and masks the rest");
+          for (const auto& [row, targets] : targetsPerRow) {
+            if (row >= 0 && targets.size() != 1) oneTargetPerRow = false;
+          }
+          check(arrangedTargetsOk,
+                "arrange maps the chosen instrument row to its FF7 program and falls unmapped rows back to "
+                "their representative program");
           check(mappedCount > 0, "at least one program change actually took the mapped FF7 program");
+          check(oneTargetPerRow,
+                "ONE INSTRUMENT = ONE HOST PROGRAM: every program of an instrument row rewrites to the same "
+                "FF7 program (a key-split instrument is one sample)");
+          check(operandsInHostSpace,
+                "every rewritten A1 operand is a legal host FF7 program (<= 127 and inside the host bank)");
           check(hostBank.has_value() && hostBank->articulationCount() > 0, "the arranged bank is the host's");
+
+          // THE HEADLESS AKSEQ_FF9_ARRANGE_DEMO PATH USES AN EMPTY MAPPING. Even then each row must fall back
+          // to ONE program, or the strings would change FF7 samples at their key-split points.
+          akseq::codec::akao::Sequence demo = song.import.sequence;
+          const std::size_t demoRewritten =
+              akseq::codec::akao::arrangeFf9SequenceOnFf7(demo, song.import.programRow, {});
+          bool demoOnePerRow = true;
+          std::map<int, std::set<int>> demoTargets;
+          for (std::size_t t = 0; t < demo.tracks.size(); ++t) {
+            for (std::size_t i = 0; i < demo.tracks[t].events.size(); ++i) {
+              const auto& e = demo.tracks[t].events[i];
+              if (e.opcode != 0xA1 || e.operandBytes < 1) continue;
+              const auto& orig = song.import.sequence.tracks[t].events[i];
+              const int row = orig.operand < static_cast<int>(song.import.programRow.size())
+                                  ? song.import.programRow[static_cast<std::size_t>(orig.operand)]
+                                  : -1;
+              demoTargets[row].insert(e.operand);
+            }
+          }
+          for (const auto& [row, targets] : demoTargets) {
+            if (row >= 0 && targets.size() != 1) demoOnePerRow = false;
+          }
+          check(demoRewritten == rewritten, "the demo (empty mapping) rewrites the same program changes");
+          check(demoOnePerRow,
+                "the demo path (empty mapping) still gives each instrument row ONE host program");
+
+          // THE ARRANGEMENT IS A SEQUENCE-OPERAND REWRITE AND NOTHING ELSE: no note, no effect and therefore
+          // no sample-selecting data may change.
+          bool onlyA1Changed = arranged.tracks.size() == song.import.sequence.tracks.size();
+          for (std::size_t t = 0; onlyA1Changed && t < arranged.tracks.size(); ++t) {
+            if (arranged.tracks[t].events.size() != song.import.sequence.tracks[t].events.size()) {
+              onlyA1Changed = false;
+              break;
+            }
+            for (std::size_t i = 0; i < arranged.tracks[t].events.size(); ++i) {
+              const auto& a = arranged.tracks[t].events[i];
+              const auto& b = song.import.sequence.tracks[t].events[i];
+              if (a.opcode == 0xA1) continue;
+              if (a.opcode != b.opcode || a.operand != b.operand || a.tick != b.tick ||
+                  a.operandBytes != b.operandBytes) {
+                onlyA1Changed = false;
+                break;
+              }
+            }
+          }
+          check(onlyA1Changed, "arrange rewrites ONLY A1 operands: the note/effect stream is untouched");
+
+          // THE ARRANGED BANK IS THE HOST BANK: the same samples and articulations, only the program map
+          // differs (the user's "samples shouldn't be changed").
+          if (hostBank.has_value()) {
+            std::map<int, int> fullMapping;
+            int rowIndex = 0;
+            for (const auto& row : song.import.instrumentRows) fullMapping[row.id] = 10 + (rowIndex++ % 60);
+            const auto arrangedBank = akseq::codec::akao::arrangeFf9BankOnFf7(
+                *hostBank, song.import.programRow, fullMapping);
+            bool hostSamplesKept =
+                arrangedBank != nullptr &&
+                arrangedBank->articulations.size() == hostBank->articulations.size() &&
+                arrangedBank->samples == hostBank->samples &&
+                arrangedBank->sampleSize == hostBank->sampleSize &&
+                arrangedBank->spuDest == hostBank->spuDest;
+            bool sameArticulations = hostSamplesKept;
+            for (std::size_t a = 0; sameArticulations && a < hostBank->articulations.size(); ++a) {
+              const auto& h = hostBank->articulations[a];
+              const auto& c = arrangedBank->articulations[a];
+              if (h.spuStart != c.spuStart || h.spuLoop != c.spuLoop ||
+                  h.adsrFields != c.adsrFields || h.unityKey != c.unityKey ||
+                  h.fineTuneCents != c.fineTuneCents) {
+                sameArticulations = false;
+              }
+            }
+            check(sameArticulations,
+                  "the arranged bank is the host bank with only a program map: its samples and "
+                  "articulations are byte-identical");
+          }
         }
       }
     } else {
@@ -1462,6 +1849,157 @@ int main() {
         check(reported, "the import reports that the tempo-bearing source track was dropped");
         check(song.import.stats.sequenceSeconds > 216.0 && song.import.stats.sequenceSeconds < 218.0,
               "413's converted span matches its 217 s tag again (was 200 s without the tempo event)");
+      }
+    }
+  }
+
+  // ---- [16] THE INSTRUMENT ENVELOPE IS BAKED, AND IT IS THE SOURCE RECORD'S ENVELOPE -------------------
+  //
+  // The user's rule: "When converting a song to anything below FF8: ... ADSRs should be baked into the musical
+  // sequence when converted." The bake writes 0xAD/0xB7/0xB1/0xBB/0xB2 after every program change; these
+  // checks compare each cluster against the SOURCE record composed over its art base (docs/62 section 9.3 /
+  // docs/72 section 7), not against the bank the converter synthesized. 105 and 131 cover the region and
+  // drum-record paths; 416 covers the direct-art path (296 direct-art notes).
+  {
+    struct SongCase {
+      const char* file;
+      const char* name;
+      bool wantRegion;
+      bool wantDirect;
+      bool wantDrum;
+    };
+    const SongCase cases[] = {
+        {"105 Vivi's Theme.psf", "105 Vivi's Theme", true, false, true},
+        {"131 Zidane's Theme.psf", "131 Zidane's Theme", true, false, true},
+        {"416 Final Battle.psf", "416 Final Battle", true, true, false},
+    };
+    for (const SongCase& c : cases) {
+      const fs::path file = fixtureDir / c.file;
+      if (!fs::exists(file)) {
+        std::printf("  SKIP: FF9PSF/%s is not present\n", c.file);
+        continue;
+      }
+      std::printf("[16] %s: the instrument envelope is baked from the source record\n", c.name);
+      const Loaded song = loadSong(file, optionsFor(file));
+      check(song.ok, std::string(c.name) + " imports for the envelope bake: " + song.detail);
+      if (!song.ok) continue;
+      check(song.import.stats.bakedEnvelopeEvents > 0,
+            std::string(c.name) + "'s instrument envelopes are baked (" +
+                std::to_string(song.import.stats.bakedEnvelopeEvents) + " envelope event(s))");
+      checkEnvelopeClusters(song.import, c.name);
+      const EnvelopePathCounts counts = checkSourceEnvelopePaths(song.import);
+      std::printf("  %s: %s\n", c.name, envelopePathSummary(counts).c_str());
+      if (c.wantRegion) {
+        check(counts.region > 0, std::string(c.name) + " exercises the melodic REGION envelope path");
+      }
+      if (c.wantDirect) {
+        check(counts.direct > 0, std::string(c.name) + " exercises the DIRECT-ART envelope path");
+      }
+      if (c.wantDrum) {
+        check(counts.drum > 0, std::string(c.name) + " exercises the DRUM-RECORD envelope path");
+      }
+      check(counts.mismatched == 0,
+            std::string(c.name) + ": every cluster equals the source record composed over its art base (" +
+                envelopePathSummary(counts) + ")");
+      check(counts.unmatched == 0,
+            std::string(c.name) + ": every envelope cluster is attributed to a source instrument path (" +
+                envelopePathSummary(counts) + ")");
+    }
+  }
+
+  // ---- [17] ARRANGED MODE: ONE INSTRUMENT = ONE HOST PROGRAM, AND NO SAMPLES CHANGED --------------------
+  //
+  // The user's rule: "When Arranged to a driver that doesn't support them, multi-sample changes for
+  // instruments like the strings for example should be treated as one sample and samples shouldn't be
+  // changed." The arranged path rewrites A1 operands only, so a key-split instrument's baked programs (one
+  // per region) must all name ONE host program: one sample. This is checked on 105 and 412, the two arranged
+  // fixtures docs/76 section 12 proves through the real driver, for the empty-mapping headless demo path and
+  // for a full row mapping.
+  {
+    const fs::path hostFile = fixtureDir.parent_path() / "FF7PSF" / "101 The Prelude.minipsf";
+    if (!fs::exists(hostFile)) {
+      std::printf("  SKIP: FF7PSF/101 The Prelude.minipsf is not present\n");
+    } else {
+      std::optional<akseq::play::AkaoBank> host;
+      auto chain = akseq::psf::loadChain(hostFile);
+      if (chain.ok()) {
+        auto flat = akseq::psf::flatten(chain.value);
+        if (flat.ok()) {
+          auto bank = akseq::play::AkaoBank::find(flat.value.image);
+          if (bank.has_value()) host = std::move(bank.value());
+        }
+      }
+      check(host.has_value(), "the FF7 host bank loads for the arranged checks");
+      if (host.has_value()) {
+        for (const char* name : {"105 Vivi's Theme.psf", "412 Assault of the White Dragons.psf"}) {
+          const fs::path file = fixtureDir / name;
+          if (!fs::exists(file)) {
+            std::printf("  SKIP: FF9PSF/%s is not present\n", name);
+            continue;
+          }
+          std::printf("[17] %s: arranged mode gives each instrument ONE host program\n", name);
+          const Loaded song = loadSong(file, optionsFor(file));
+          check(song.ok, std::string(name) + " imports for the arranged one-sample check: " + song.detail);
+          if (!song.ok) continue;
+          std::map<int, int> rowFallback;
+          for (std::size_t p = 0; p < song.import.programRow.size(); ++p) {
+            const int row = song.import.programRow[p];
+            if (row >= 0) rowFallback.emplace(row, static_cast<int>(p) & 0x7F);
+          }
+          const auto run = [&](const std::map<int, int>& mapping, const std::string& which) {
+            akseq::codec::akao::Sequence arranged = song.import.sequence;
+            const std::size_t rewritten = akseq::codec::akao::arrangeFf9SequenceOnFf7(
+                arranged, song.import.programRow, mapping);
+            check(rewritten > 0, which + ": arrange rewrites program changes");
+            bool oneTargetPerRow = true;
+            bool targetsOk = true;
+            bool operandsLegal = true;
+            bool onlyA1 = arranged.tracks.size() == song.import.sequence.tracks.size();
+            std::map<int, std::set<int>> targets;
+            for (std::size_t t = 0; t < arranged.tracks.size() && onlyA1; ++t) {
+              if (arranged.tracks[t].events.size() != song.import.sequence.tracks[t].events.size()) {
+                onlyA1 = false;
+                break;
+              }
+              for (std::size_t i = 0; i < arranged.tracks[t].events.size(); ++i) {
+                const auto& a = arranged.tracks[t].events[i];
+                const auto& b = song.import.sequence.tracks[t].events[i];
+                if (a.opcode != 0xA1) {
+                  if (a.opcode != b.opcode || a.operand != b.operand || a.tick != b.tick) onlyA1 = false;
+                  continue;
+                }
+                if (a.operandBytes < 1) continue;
+                const int row = b.operand >= 0 && b.operand < static_cast<int>(song.import.programRow.size())
+                                    ? song.import.programRow[static_cast<std::size_t>(b.operand)]
+                                    : -1;
+                targets[row].insert(a.operand);
+                const auto mapped = mapping.find(row);
+                const auto own = rowFallback.find(row);
+                const int want = mapped != mapping.end() ? (mapped->second & 0x7F)
+                                 : own != rowFallback.end() ? own->second
+                                                            : (b.operand & 0x7F);
+                if (a.operand != want) targetsOk = false;
+                if (a.operand > 127 || a.operand >= static_cast<int>(host->articulationCount())) {
+                  operandsLegal = false;
+                }
+              }
+            }
+            for (const auto& [row, set] : targets) {
+              if (row >= 0 && set.size() != 1) oneTargetPerRow = false;
+            }
+            check(oneTargetPerRow, which +
+                                       ": every program of an instrument row maps to ONE host program (a "
+                                       "key-split instrument is one sample)");
+            check(targetsOk, which + ": every A1 took the mapped program, or the row representative");
+            check(operandsLegal, which + ": every A1 operand is a legal host program (<= 127, inside the bank)");
+            check(onlyA1, which + ": only A1 operands change (no note, effect or sample data)");
+          };
+          run({}, "empty mapping (the AKSEQ_FF9_ARRANGE_DEMO path)");
+          std::map<int, int> fullMapping;
+          int rowIndex = 0;
+          for (const auto& row : song.import.instrumentRows) fullMapping[row.id] = 10 + (rowIndex++ % 60);
+          run(fullMapping, "full row mapping");
+        }
       }
     }
   }
