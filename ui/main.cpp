@@ -467,8 +467,12 @@ int main(int argc, char** argv) {
   if (parser.isSet(opts.shotDialogOption)) {
     const QString which = parser.value(opts.shotDialogOption);
     const QString dir = parser.value(QStringLiteral("shot-dialog-dir"));
-    const QString path = dir.isEmpty() ? which + QStringLiteral(".png")
-                                       : dir + QLatin1Char('/') + which + QStringLiteral(".png");
+    // A DIALOG NAME MAY CARRY ARGUMENTS (`instdest:ff4` selects the target driver), and ':' is not legal in
+    // a Windows file name: the photo path is sanitized while `which` keeps its meaning for dialogForCheck.
+    QString fileStem = which;
+    fileStem.replace(QLatin1Char(':'), QLatin1Char('-'));
+    const QString path = dir.isEmpty() ? fileStem + QStringLiteral(".png")
+                                       : dir + QLatin1Char('/') + fileStem + QStringLiteral(".png");
     // The dialog is kept alive here because the capture timer below needs it: a stack local in the show
     // lambda is gone by then, and grabbing the PARENT window does not include a child top-level dialog
     // (all three shots came back byte-identical until this grabbed the dialog itself).

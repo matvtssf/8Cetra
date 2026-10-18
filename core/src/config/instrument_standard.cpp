@@ -25,6 +25,15 @@ namespace {
 
 constexpr EffectMethod unsupported() noexcept { return EffectMethod{}; }
 
+// AN UNSUPPORTED EFFECT THAT STILL HAS SOMETHING TO SAY. Some drivers shape an effect by a mechanism that is
+// not a per-effected instrument field and not a sequence command: FF4's envelopes are the clearest case
+// (docs/45). The storage stays `Unsupported` — this build must not pretend a command exists — while the
+// carrier column carries the driver's OWN answer, so the destination report educates instead of printing a
+// bare dash. The text is a format/driver fact and is deliberately untranslated, like every other carrier.
+constexpr EffectMethod unsupportedWith(std::string_view explanation) noexcept {
+  return EffectMethod{EffectStorage::Unsupported, explanation, EffectStorage::Unsupported, {}};
+}
+
 constexpr EffectMethod nativeData(std::string_view field) noexcept {
   return EffectMethod{EffectStorage::NativeInstrumentData, field, EffectStorage::NativeInstrumentData,
                       field};
@@ -105,14 +114,30 @@ constexpr DriverInstrumentProfile kFf9 = makeProfile("ff9", false, kMelodicV3, k
 // with the envelope coming from a per-game table that is not per-instrument in FF4's case (docs/79 section
 // 79.12). So the SNES rows are BAKED, and the commands are each format's own - not FF7's - because that is
 // what a SNES output driver would write.
+//
+// FF4'S ENVELOPES ARE NOT ADSR AT ALL, and the report says so rather than a bare '—'. docs/45 measured it:
+// notes key on through an instantaneous ADSR attack to full scale, the driver then disables ADSR and hands
+// volume control to the S-DSP's hardware GAIN exponential decay, with per-note shaping done by the driver's
+// SOFTWARE volume programs (`$DC`, one level step per tick folded into the DSP volume). The only envelope
+// command is `$DD GainRelease`, which switches a releasing voice to GAIN decay rate 17. That is why the
+// attack/sustain rows are `Unsupported` (no command exists) yet carry the GAIN/software explanation - the
+// user's point that "it's good to educate that FF4 uses the GAIN envelope for it".
 constexpr DriverInstrumentProfile kFf4 = makeProfile(
     "ff4", false,
     Methods{baked("$F2 VolumeFade (length 0 = set)"), baked("$F3 PanFade (length 0 = set)"),
-            baked("$EA/$EB EchoOn/Off"), unsupported(), unsupported(), unsupported(),
-            baked("$DD GainRelease"), baked("$DB ProgramChange per region")},
+            baked("$EA/$EB EchoOn/Off"),
+            unsupportedWith("no ADSR: GAIN decay + $DC software volume programs"),
+            unsupportedWith("no ADSR: hardware GAIN decay (per-instrument)"),
+            unsupportedWith("no ADSR: GAIN decay is exponential"),
+            baked("$DD GainRelease (switches the voice to GAIN decay)"),
+            baked("$DB ProgramChange per region")},
     Methods{baked("$F2 VolumeFade (length 0 = set)"), baked("$F3 PanFade (length 0 = set)"),
-            baked("$EA/$EB EchoOn/Off"), unsupported(), unsupported(), unsupported(),
-            baked("$DD GainRelease"), baked("$DB ProgramChange per key record")});
+            baked("$EA/$EB EchoOn/Off"),
+            unsupportedWith("no ADSR: GAIN decay + $DC software volume programs"),
+            unsupportedWith("no ADSR: hardware GAIN decay (per-instrument)"),
+            unsupportedWith("no ADSR: GAIN decay is exponential"),
+            baked("$DD GainRelease (switches the voice to GAIN decay)"),
+            baked("$DB ProgramChange per key record")});
 
 constexpr DriverInstrumentProfile kFf5 = makeProfile(
     "ff5", false,

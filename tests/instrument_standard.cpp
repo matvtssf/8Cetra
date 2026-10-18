@@ -188,6 +188,66 @@ void testSnesAndNesCommands() {
   CHECK(!profileFor("ff5").streamWritable, "FF5's stream is described, not written", "yes", "no");
 }
 
+void testFf4GainExplanation() {
+  // FF4 HAS NO ADSR, AND THE REPORT SAYS WHAT IT HAS INSTEAD. The user asked for the destination table to
+  // educate: "ADSR isn't used except for the release on FF4 but it's good to educate that FF4 uses the GAIN
+  // envelope for it ... use the term 'software' with it so that it is explained." So FF4's
+  // attack/sustain-rate/sustain-mode rows stay UNSUPPORTED (there is no command to write) but carry the
+  // GAIN/`$DC` software-envelope explanation in the carrier column, and the release row names GainRelease.
+  const akseq::config::DriverInstrumentProfile* ff4 =
+      akseq::config::instrumentProfileForDriver("ff4");
+  CHECK(ff4 != nullptr, "FF4 has a profile", ff4 != nullptr ? "yes" : "no", "yes");
+  if (ff4 == nullptr) return;
+  const auto contains = [](const std::string& text, const char* needle) {
+    return text.find(needle) != std::string::npos;
+  };
+  for (const akseq::config::InstrumentKind kind :
+       {akseq::config::InstrumentKind::Melodic, akseq::config::InstrumentKind::Drum}) {
+    const char* kindName = kind == akseq::config::InstrumentKind::Melodic ? "melodic" : "drum";
+    for (const akseq::config::InstrumentEffect effect :
+         {akseq::config::InstrumentEffect::AttackRate,
+          akseq::config::InstrumentEffect::SustainRate,
+          akseq::config::InstrumentEffect::SustainMode}) {
+      const akseq::config::EffectMethod& method = ff4->method(effect, kind);
+      CHECK(method.storage == akseq::config::EffectStorage::Unsupported,
+            "FF4 has no ADSR command for this effect", kindName, "Unsupported");
+      CHECK(!method.carrier.empty(), "FF4's unsupported envelope rows still explain the GAIN envelope",
+            kindName, "a carrier");
+      CHECK(contains(std::string(method.carrier), "GAIN"),
+            "the explanation names the GAIN envelope", std::string(method.carrier), "GAIN");
+      // The word "software" belongs to the rows shaped by the `$DC` software volume programs; the decay rows
+      // name the hardware GAIN decay instead, which is the same mechanism's other half.
+      if (effect == akseq::config::InstrumentEffect::AttackRate) {
+        CHECK(contains(std::string(method.carrier), "software"),
+              "the attack explanation uses the word 'software' for the $DC volume programs",
+              std::string(method.carrier), "software");
+      }
+    }
+    CHECK(contains(std::string(ff4->method(akseq::config::InstrumentEffect::ReleaseRate, kind).carrier),
+                   "GainRelease"),
+          "FF4's release row names the GainRelease command", kindName, "GainRelease");
+  }
+  // THE EXPLANATION IS FF4'S OWN: every other driver's Unsupported rows stay a bare dash, or the column
+  // would start explaining drivers that do not need it.
+  for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
+    if (std::string(driver.id) == "ff4") continue;
+    const akseq::config::DriverInstrumentProfile& profile =
+        akseq::config::instrumentProfileFor(driver);
+    for (const akseq::config::InstrumentEffect effect :
+         {akseq::config::InstrumentEffect::AttackRate,
+          akseq::config::InstrumentEffect::SustainRate,
+          akseq::config::InstrumentEffect::SustainMode,
+          akseq::config::InstrumentEffect::ReleaseRate}) {
+      const akseq::config::EffectMethod& method =
+          profile.method(effect, akseq::config::InstrumentKind::Melodic);
+      if (method.storage == akseq::config::EffectStorage::Unsupported) {
+        CHECK(method.carrier.empty(), "only FF4's unsupported rows carry a GAIN explanation",
+              std::string(driver.id), "empty carrier");
+      }
+    }
+  }
+}
+
 void testKeySplitAgreesWithTheRegistryFlag() {
   for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
     const DriverInstrumentProfile& profile = akseq::config::instrumentProfileFor(driver);
@@ -507,6 +567,7 @@ int main() {
   testFf8AndFf9CarryTheStandardNatively();
   testFf7DrumsAreInstruments();
   testSnesAndNesCommands();
+  testFf4GainExplanation();
   testKeySplitAgreesWithTheRegistryFlag();
   testPlanAndKeys();
   testVolumeGainLaw();

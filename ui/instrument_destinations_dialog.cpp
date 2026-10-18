@@ -263,11 +263,21 @@ void InstrumentDestinationsDialog::rebuildDestTable() {
         QString::fromStdString(akseq::loc::tr(akseq::config::effectStorageNameKey(method.storage))));
     // THE CARRIER IS THE FORMAT'S OWN TEXT, wrapped in the storage word's sentence: the command/field
     // inside {command} is untranslated because it is a format fact, while "baked as"/"native:" is not.
+    //
+    // AN UNSUPPORTED EFFECT MAY STILL HAVE SOMETHING TO SAY. FF4 has no ADSR commands: its envelopes are the
+    // hardware GAIN decay plus the driver's `$DC` SOFTWARE volume programs (docs/45), so those rows carry
+    // that explanation in this column instead of a bare dash - the user asked for the report to educate
+    // ("it's good to educate that FF4 uses the GAIN envelope for it"). The storage word still says
+    // UNSUPPORTED, because this build has no command to write; the text explains what the driver does
+    // instead.
     QString carrier;
     if (method.storage == akseq::config::EffectStorage::SequenceEvent) {
       carrier = locText("instrument.dest.bakedas", {{"command", std::string(method.carrier)}});
     } else if (method.native()) {
       carrier = locText("instrument.dest.nativeas", {{"command", std::string(method.carrier)}});
+    } else if (method.storage == akseq::config::EffectStorage::Unsupported &&
+               !method.carrier.empty()) {
+      carrier = QString::fromStdString(std::string(method.carrier));
     }
     auto* carrierItem = new QTableWidgetItem(carrier);
     // WHEN THE FORMAT COULD STORE WHAT THIS BUILD BAKES (FF7's `0xEC` kit for a drum record's attenuation

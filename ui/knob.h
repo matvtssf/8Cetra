@@ -27,10 +27,11 @@
 namespace akseq::ui {
 // THE SHARED KNOB FACE. `rect` is the outer bounding box; `fraction` is 0..1 across the sweep;
 // `valueColour` is the arc the value paints (the envelope's accent, the arrangement's override colour);
-// `penWidth` is the arc stroke. Draws the unfilled track, the value arc, the body disc and the pointer —
-// everything a knob is except any text.
+// `penWidth` is the arc stroke; `showBody` draws the raised disc (the default) or leaves it out so the
+// surface behind the knob shows through. Draws the unfilled track, the value arc, optionally the body disc,
+// and the pointer — everything a knob is except any text.
 void paintKnobFace(QPainter& p, const QRectF& rect, const Theme& theme, double fraction,
-                   const QColor& valueColour, qreal penWidth);
+                   const QColor& valueColour, qreal penWidth, bool showBody = true);
 
 // The interactive knob, exactly as the envelope pane has always used it: drag vertically, turn with the
 // wheel, double-click to type a number.
@@ -59,6 +60,13 @@ class Knob : public QWidget {
   using Formatter = std::function<QString(int)>;
   void setValueFormatter(Formatter formatter);
 
+  // NO BODY FILL. The knob's raised disc is a raised surface on the envelope pane and the arrangement's
+  // track list, but in the instrument tab's strips the user asked for "no background colours for the knobs
+  // please ... or at least make it the same colour as the row": with the body off, only the arc and the
+  // pointer paint, so the strip's own background (including its selected colour) shows through and the
+  // knob cannot disagree with the row it sits on.
+  void setBodyVisible(bool visible);
+
   void setTheme(const Theme& theme);
 
  protected:
@@ -79,6 +87,7 @@ class Knob : public QWidget {
   int value_ = 0;
   Changed changed_;
   Formatter formatter_;
+  bool bodyVisible_ = true;
   bool dragging_ = false;
   int dragFromY_ = 0;
   int dragFromValue_ = 0;

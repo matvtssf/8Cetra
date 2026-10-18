@@ -53,11 +53,14 @@
 class QLabel;
 class QLineEdit;
 class QListWidget;
-class QSpinBox;
 class QToolButton;
 class QVBoxLayout;
 
 namespace akseq::ui {
+
+// The instrument tab's integer field (ui/value_spin.h): a line edit whose stacked up/down buttons are
+// painted in the Theme, replacing QSpinBox for the strips and the header block.
+class ValueSpin;
 
 class InstrumentPanel : public QWidget {
   Q_OBJECT
@@ -266,11 +269,11 @@ class InstrumentPanel : public QWidget {
   QListWidget* list_ = nullptr;
   QLineEdit* name_ = nullptr;
   QLineEdit* source_ = nullptr;
-  QSpinBox* gmPatch_ = nullptr;
+  ValueSpin* gmPatch_ = nullptr;
   // THE KIT PIECE, which is a NOTE and therefore has its own field: 35 is a kick as a note and
   // Fretless Bass as a program, so the two cannot share a control. Only enabled while the switch says
   // DRUM, because a melodic instrument has no kit piece to name.
-  QSpinBox* gmDrumNote_ = nullptr;
+  ValueSpin* gmDrumNote_ = nullptr;
   QLabel* gmDrumNoteLabel_ = nullptr;
   QLabel* heading_ = nullptr;
   // The "no song loaded" sentence, and the body it replaces. Both held so `setLoadedState` can swap them.

@@ -20,12 +20,13 @@ constexpr double kPi = 3.14159265358979323846;
 }  // namespace
 
 void paintKnobFace(QPainter& p, const QRectF& rect, const Theme& theme, double fraction,
-                   const QColor& valueColour, qreal penWidth) {
+                   const QColor& valueColour, qreal penWidth, bool showBody) {
   fraction = std::clamp(fraction, 0.0, 1.0);
 
   // The unfilled track, then the value arc over it: the arc is how a knob is read at a glance, and the
-  // pointer is how it is read exactly.
-  p.setPen(QPen(theme.gridLine, penWidth, Qt::SolidLine, Qt::FlatCap));
+  // pointer is how it is read exactly. The track is drawn a little stronger than a grid line so it still
+  // reads when the raised body is off.
+  p.setPen(QPen(theme.borderStrong, penWidth * 0.7, Qt::SolidLine, Qt::FlatCap));
   p.drawArc(rect, static_cast<int>(kStartDegrees * 16), static_cast<int>(-kSweepDegrees * 16));
   if (fraction > 0.0) {
     p.setPen(QPen(valueColour, penWidth, Qt::SolidLine, Qt::FlatCap));
@@ -37,9 +38,11 @@ void paintKnobFace(QPainter& p, const QRectF& rect, const Theme& theme, double f
   // scales with the knob so a 12px track-list knob keeps a visible rim, not a filled circle.
   const qreal inset = std::clamp(rect.width() * 0.15, 2.0, 5.0);
   const QRectF body = rect.adjusted(inset, inset, -inset, -inset);
-  p.setPen(QPen(theme.borderStrong, 1));
-  p.setBrush(theme.panelAltBg);
-  p.drawEllipse(body);
+  if (showBody) {
+    p.setPen(QPen(theme.borderStrong, 1));
+    p.setBrush(theme.panelAltBg);
+    p.drawEllipse(body);
+  }
 
   // The pointer, at the same angle the arc ended at. It occupies the OUTER PART of the body only, so a
   // value printed in the centre stays clear of it at every angle — drawn from the centre outward, the
@@ -84,6 +87,11 @@ void Knob::setValueFormatter(Formatter formatter) {
   update();
 }
 
+void Knob::setBodyVisible(bool visible) {
+  bodyVisible_ = visible;
+  update();
+}
+
 void Knob::paintEvent(QPaintEvent* event) {
   Q_UNUSED(event);
   QPainter p(this);
@@ -91,7 +99,7 @@ void Knob::paintEvent(QPaintEvent* event) {
 
   const QRectF outer = QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0);
   const double fraction = static_cast<double>(value_) / static_cast<double>(max_);
-  paintKnobFace(p, outer, theme_, fraction, theme_.accentHover, 3);
+  paintKnobFace(p, outer, theme_, fraction, theme_.accentHover, 3, bodyVisible_);
 
   // THE VALUE, INSIDE THE KNOB. Eight numbers that a reader has to compare; a knob without its value on
   // it is a knob you have to drag to find out about.

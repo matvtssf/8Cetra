@@ -81,6 +81,34 @@ below, that should probably be removed."*
 * The **SAMPLE VIEW** stays at the bottom of the stack. The "keep open space" instruction in item 2 is
   satisfied by the preview column's fixed width and the layout's bottom stretch.
 
+### 7. The second pass on the rework (2026-10-18, same day)
+Follow-ups, verbatim where they name a defect:
+
+* **The top block is a two-line header.** *"For GM let's put the full label MIDI PRG# and put it on the same
+  line as 'Name', and for GM NOTE we can put just 'NOTE' and put it on the same line as 'Source' just to
+  clean things up a bit up top.. and maybe make it look like a header."* Row 1 is `NAME` + `MIDI PRG#`,
+  row 2 is `SOURCE` + `NOTE`; a 1px rule under the block separates it from the keyboard.
+* **Knobs have no body fill.** *"I'd also prefer not to have background colours for the knobs please — or at
+  least make it the same colour as the row."* On the strips the raised disc is off, so the strip's own
+  background (including its selected tint) shows through; the envelope pane and the arrangement keep theirs.
+* **More contrast.** *"give the buttons and text borders more contrast."* Buttons, text fields, the sample
+  chooser, the reverb switch and the painted step buttons use the Theme's strong border.
+* **The step buttons are the widget's own.** *"The up and down buttons don't look right either."* After a
+  stylesheet attempt, both the strips' key fields and the header's two fields are `ValueSpin` (ui/value_spin.h):
+  a line edit whose stacked up/down triangles are painted in the Theme, with typing, wheel, arrow keys and
+  range checks; "no value" shows the em dash.
+* **The strip column ends after REVERB and the envelope grows.** *"The sample strips look too wide, we can
+  probably cut that pane's length to stop right after the reverb, and then make the envelope larger, then of
+  course below it we'll find more info we can put in that blank spot."* The column is sized to its controls;
+  the envelope preview takes the remaining width, grows to 300px tall, and the space below its caption is
+  left empty for that further information.
+* **Header captions are centred.** *"The header labels should probably be centered too please."*
+* **TYPE is ONE switch, not two checkboxes.** *"should it be switches for Melodic/Drum independently or
+  should it just switch between melodic and drum?"* It is one exclusive two-state switch: the model has one
+  `kind`, a `QButtonGroup` makes the halves mutually exclusive, and clicking the selected half cannot unset
+  it. The two labels are the two values the field can hold.
+
+
 ---
 
 ## MML tab

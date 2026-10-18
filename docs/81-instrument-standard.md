@@ -206,7 +206,7 @@ Rows are drivers (in registry order); cells are `storage` (`NATIVE`/`KIT`/`BAKED
 | **ff7** (`VERSION_1_0`) | BAKED `0xA3 Volume` | BAKED `0xAA Pan` | BAKED `0xC2/C3 ReverbOn/Off` | BAKED `0xAD AttackRate` | BAKED `0xB1 SustainRate` | BAKED `0xBB SustainMode` | BAKED `0xB2 ReleaseRate` | BAKED `0xA1 ProgramChange per region` |
 | **ff8** (`VERSION_3_1`) | NATIVE `region +7 volume` | BAKED `0xAA Pan` (no native field) | BAKED `0xC2/C3 ReverbOn/Off` (no native field) | NATIVE `region +3..+6 envelope` | NATIVE `region +3..+6 envelope` | NATIVE `region +3..+6 envelope` | NATIVE `region +3..+6 envelope` | NATIVE `instrument slot region list` |
 | **ff9** (`VERSION_3_2`) | NATIVE `region +7 volume` | BAKED `0xAA Pan` (no native field) | BAKED `0xC2/C3 ReverbOn/Off` (no native field) | NATIVE `region +3..+6 envelope` | NATIVE `region +3..+6 envelope` | NATIVE `region +3..+6 envelope` | NATIVE `region +3..+6 envelope` | NATIVE `instrument slot region list` |
-| **ff4** (SNES v1) | BAKED `$F2 VolumeFade (length 0 = set)` | BAKED `$F3 PanFade (length 0 = set)` | BAKED `$EA/$EB EchoOn/Off` | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | BAKED `$DD GainRelease` | BAKED `$DB ProgramChange per region` |
+| **ff4** (SNES v1) | BAKED `$F2 VolumeFade (length 0 = set)` | BAKED `$F3 PanFade (length 0 = set)` | BAKED `$EA/$EB EchoOn/Off` | UNSUPPORTED — *carrier explains:* no ADSR: GAIN decay + `$DC` software volume programs | UNSUPPORTED — no ADSR: hardware GAIN decay (per-instrument) | UNSUPPORTED — no ADSR: GAIN decay is exponential | BAKED `$DD GainRelease (switches the voice to GAIN decay)` | BAKED `$DB ProgramChange per region` |
 | **ff5** (SNES v3) | BAKED `$D2 Volume` | BAKED `$D4 Pan` | BAKED `$E2/$E3 EchoOn/Off` | BAKED `$EB AttackRate` | BAKED `$ED SustainRate` | UNSUPPORTED | BAKED `$EE ReleaseRate` | BAKED `$EA ProgramChange per region` |
 | **ff6** (SNES v4) | BAKED `$C4 Volume` | BAKED `$C6 Pan` | BAKED `$D4/$D5 EchoOn/Off` | BAKED `$DD AdsrAR` | BAKED `$DF AdsrSR` | UNSUPPORTED | UNSUPPORTED | BAKED `$DC ProgramChange per region` |
 | **ff1** (NES) | BAKED `$E0-$EF volume envelope pattern` | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
@@ -225,11 +225,20 @@ Notes that the table alone hides:
   That distinction is the point of the `carrier` column: a SNES output driver would write `$F2`/`$F3`/
   `$EA`/`$EB` (FF4), `$D2`/`$D4`/`$E2`/`$E3`/`$EB`-`$EE` (FF5) or `$C4`/`$C6`/`$D4`/`$D5`/`$DD`/`$DF`
   (FF6), and the table says so even though this build cannot encode those streams yet. A field a driver's
-  command set does not carry in the model's units is `UNSUPPORTED` rather than approximated: FF4 has no
-  per-track ADSR *rate* command (its instrument envelope is fixed and the sequence side is the `$DC`
-  volume-envelope preset plus `$DD` gain release, docs/27), FF5 has no sustain-mode command, and FF6 has no
-  release-rate command (its `$DD`/`$DF` are AR/SR; decay and sustain level sit on the instrument row).
-  `[C]`/`[D]` (`instrument_standard.cpp:101-133`; docs/77 §1)
+  command set does not carry in the model's units is `UNSUPPORTED` rather than approximated: FF5 has no
+  sustain-mode command, and FF6 has no release-rate command (its `$DD`/`$DF` are AR/SR; decay and sustain
+  level sit on the instrument row). `[C]`/`[D]` (`instrument_standard.cpp:101-133`; docs/77 §1)
+* **FF4 IS NOT AN ADSR DRIVER, AND THE UNSUPPORTED ROWS SAY SO.** The user asked for the report to educate:
+  *"ADSR isn't used except for the release on FF4 but it's good to educate that FF4 uses the GAIN envelope for
+  it ... use the term 'software' with it so that it is explained."* docs/45 measured the mechanism: notes key
+  on through an instantaneous attack to full scale, the driver disables ADSR and hands volume to the S-DSP's
+  hardware **GAIN exponential decay**, and per-note shaping is done by the driver's **software volume programs**
+  (`$DC`, one level step per tick folded into the DSP volume); the one envelope command is `$DD GainRelease`,
+  which switches the releasing voice to GAIN decay rate 17. So FF4's Attack/SustainRate/SustainMode rows are
+  `Unsupported` — there is no ADSR command to write — **and their carrier column carries that explanation**;
+  an `Unsupported` row with a non-empty carrier is shown rather than a bare dash. `[D]` docs/45 §1;
+  `[C]` (`instrument_standard.cpp` `unsupportedWith`, the FF4 profile; `instrument_destinations_dialog.cpp`
+  the carrier fill)
 * **The NES line has no pan and no echo at the hardware level** — two squares, a triangle, a noise channel
   and DPCM; no pan register and no echo unit. Its volume rows are channel-gain/envelope commands, encoded as
   baked `$E0-$EF` (FF1), `$E1-$EF` (FF2), `$E1-$EE` (FF3). `Unsupported` is the honest answer, not
@@ -246,7 +255,7 @@ Notes that the table alone hides:
 | **ff7** | BAKED `0xA3 Volume` — *native alternative:* SEQUENCE KIT `0xEC kit +2..+3 attenuation (u16)` | BAKED `0xAA Pan` — *native:* SEQUENCE KIT `0xEC kit +4 pan` | BAKED `0xC2/C3 ReverbOn/Off` (the kit has **no reverb bit**) | BAKED `0xAD AttackRate` | BAKED `0xB1 SustainRate` | BAKED `0xBB SustainMode` | BAKED `0xB2 ReleaseRate` | SEQUENCE KIT `0xEC DrumOn 12-record kit (keys 24..35)` |
 | **ff8** | NATIVE `drum record +6 attenuation` | NATIVE `drum record +7 low 7 bits` | NATIVE `drum record +7 bit 7 reverb-on` | NATIVE `drum record +2..+5 envelope` | NATIVE `drum record +2..+5 envelope` | NATIVE `drum record +2..+5 envelope` | NATIVE `drum record +2..+5 envelope` | NATIVE `key-indexed drum table` |
 | **ff9** | NATIVE `drum record +6 attenuation` | NATIVE `drum record +7 low 7 bits` | NATIVE `drum record +7 bit 7 reverb-on` | NATIVE `drum record +2..+5 envelope` | NATIVE `drum record +2..+5 envelope` | NATIVE `drum record +2..+5 envelope` | NATIVE `drum record +2..+5 envelope` | NATIVE `key-indexed drum table` |
-| **ff4** | BAKED `$F2 VolumeFade (length 0 = set)` | BAKED `$F3 PanFade (length 0 = set)` | BAKED `$EA/$EB EchoOn/Off` | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | BAKED `$DD GainRelease` | BAKED `$DB ProgramChange per key record` |
+| **ff4** | BAKED `$F2 VolumeFade (length 0 = set)` | BAKED `$F3 PanFade (length 0 = set)` | BAKED `$EA/$EB EchoOn/Off` | UNSUPPORTED — *carrier explains:* no ADSR: GAIN decay + `$DC` software volume programs | UNSUPPORTED — no ADSR: hardware GAIN decay (per-instrument) | UNSUPPORTED — no ADSR: GAIN decay is exponential | BAKED `$DD GainRelease (switches the voice to GAIN decay)` | BAKED `$DB ProgramChange per key record` |
 | **ff5** | BAKED `$D2 Volume` | BAKED `$D4 Pan` | BAKED `$E2/$E3 EchoOn/Off` | BAKED `$EB AttackRate` | BAKED `$ED SustainRate` | UNSUPPORTED | BAKED `$EE ReleaseRate` | BAKED `$EA ProgramChange per key record` |
 | **ff6** | BAKED `$C4 Volume` | BAKED `$C6 Pan` | BAKED `$D4/$D5 EchoOn/Off` | BAKED `$DD AdsrAR` | BAKED `$DF AdsrSR` | UNSUPPORTED | UNSUPPORTED | BAKED `$DC ProgramChange per key record` |
 | **ff1/ff2/ff3** | BAKED `$E0-$EF` / `$E1-$EF` / `$E1-$EE` (channel envelope) | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
@@ -619,6 +628,28 @@ The map still edits the in-memory model only (the same manifest boundary every o
 pane still does **not** bake anything itself: the bake belongs to the FF8/FF9 importers, which own the
 note-to-record knowledge and the stream. `[C]` (`instrument_panel.cpp` `onMapValueEdited`)
 
+**The second pass on this pane (same day, the user's next message) changed four more things:**
+
+* **The field block is a two-line header** — `NAME` + `MIDI PRG#` on the first line, `SOURCE` + `NOTE` on the
+  second, with a 1px rule under it; the old four-row form is gone. The two labels are the catalog's existing
+  `instrument.gmpatch`/`instrument.gmdrumnote` keys, re-worded to "MIDI PRG#" / "NOTE" in both locales.
+  `[C]` (`instrument_panel.cpp` the constructor's header block; `locales/en.txt`, `locales/ja.txt`)
+* **The step buttons are painted by the field itself.** After the stylesheet attempt (`subcontrol-position`
+  in `QSpinBox#stripSpin`) the user said "The up and down buttons don't look right either", so both the
+  strips' key fields and the header's two fields are `ValueSpin` — a `QLineEdit` that paints two stacked
+  triangles in the Theme's control face / strong border / text colour, with typing, wheel, Up/Down and range
+  checks; "no value" displays the catalog's em dash. `[C]` (`ui/value_spin.h`, `value_spin.cpp`)
+* **The strips stop after REVERB and the envelope takes the space.** The column is sized from its own
+  constants (`kStripsColumnWidth`), the preview column stretches, and the preview's height is capped at 300px
+  with the space below its caption deliberately empty for the further information the user wants there.
+  `[C]` (`instrument_panel.cpp` `kStripsColumnWidth`, `kPreviewMinHeight`/`kPreviewMaxHeight`)
+* **Knobs on strips have no body fill** (the row's own colour shows through; the envelope pane and the
+  arrangement keep the raised disc), **control borders use `Theme::borderStrong`** ("give the buttons and text
+  borders more contrast"), and **TYPE is one exclusive two-state switch** (`QButtonGroup`), answering the
+  user's question about independent switches: an instrument has one `kind`, so the control switches between
+  MELODIC and DRUM rather than toggling two independent flags. `[C]` (`ui/knob.h` `setBodyVisible`;
+  `instrument_panel.cpp` the stylesheet and `kindGroup`)
+
 For an FF8/FF9 import the tab lists the **song's real instruments**, not the conversion's programs: the shell
 builds an `InstrumentModel` from the import's `SourceInstrumentSet` and hands it to the pane with
 `setSourceModel`. `[C]` (`instrument_panel.h`, `shell.cpp` `instrumentModelFromSourceInstruments`)
@@ -665,6 +696,7 @@ the pane and the bake read. `[C]` (the file states each check's purpose; line re
 | `testFf8AndFf9CarryTheStandardNatively` | FF8/FF9 drums are native on all eight effects with named carriers; melodic volume/envelope/key-split native; melodic pan/reverb `Unsupported` natively and baked |
 | `testFf7DrumsAreInstruments` | FF7 kit volume/pan are `SequenceInstrument` natively, reverb is `Unsupported` natively and baked, melodic FF7 has no native home for any of the three |
 | `testSnesAndNesCommands` | FF5 pan carrier is `$D4 Pan`, FF6 volume `$C4 Volume`, 2A03 pan/reverb `Unsupported`, a described-but-unwritable stream |
+| `testFf4GainExplanation` | FF4's attack/sustain-rate/sustain-mode are `Unsupported` but carry a GAIN-envelope explanation naming the `$DC` software volume programs, its release row names GainRelease, and no other driver's Unsupported row carries one |
 | `testKeySplitAgreesWithTheRegistryFlag` | the table's key-split storage equals the registry's `multisample` for every driver |
 | `testPlanAndKeys` | `planInstrumentEffects` keeps the effect order and the kind; every name/storage word is a catalogue key |
 | `testVolumeGainLaw` | 0 ⇒ 1.0, 64 ⇒ 0.5, 127 ⇒ 127/128; negative and out-of-range bytes clamp rather than wrap |
@@ -748,9 +780,10 @@ from the repository root.
 * `cmake --build build-ui --parallel` — clean; the UI target is `/W4 /permissive- /WX` and emitted no warning,
   and `core` emitted none under `/W4 /we4062`.
 * `ctest --test-dir build-ui --output-on-failure -j 4` — **97/97 passed, 0 failed** (the whole `ctest -N`
-  list, run again after the 2026-10-18 key-map rework). The two tests this round adds:
-  `instrument_standard` — **192 checks, 0 failures** (including the new `testComposeEnvelope` section that
-  pins the region-over-articulation ADSR composition the preview draws); `instrument_bake` —
+  list, run again after the 2026-10-18 key-map rework and its second pass). The two tests this round adds:
+  `instrument_standard` — **230 checks, 0 failures** (including the new `testComposeEnvelope` section that
+  pins the region-over-articulation ADSR composition the preview draws, and `testFf4GainExplanation`, which
+  pins FF4's GAIN/`$DC` explanation in the destination table); `instrument_bake` —
   **353 checks, 0 failures** (the bake suite was additionally mutation-checked by its author against six
   deliberately broken implementations, each caught).
 * `ff8_import` — **246 checks, 0 failures**, fixtures present; the new `[13]`, `[14]`, `[14b]` sections assert
@@ -791,6 +824,22 @@ from the repository root.
   §81.5.2's screenshot step is not optional. The `summary()` readback also had a wiring error — it compared
   the hidden sample view's stale y and called the correct layout "FAIL: panes out of order" — now fixed to
   check only the visible panes, and the preview's x is compared against the strips' x.
+* **Second pass, same day** (the user's follow-up: MIDI PRG#/NOTE on the header lines, no knob background
+  fill, more border contrast, the step buttons, wider strips / larger envelope, centred header captions, and
+  the FF4 GAIN explanation). Evidence: `shots/instrument-strips4.png` and `-ja.png` (FF8) — the two-line
+  header (NAME + MIDI PRG#, SOURCE + NOTE), knobs without the raised disc so the row colour shows through,
+  the strip column ending after REVERB, the 300px envelope preview with its curve and the blank space below,
+  the step triangles painted by `ValueSpin` with the digits visible beside them, and the Japanese run showing
+  `MIDI プログラム#` / `ノート` translated; `shots/instrument-ff73.png` (FF7, no map); `shots/instdest-ff4.png`
+  — the FF4 destination table with ATTACK/SUSTAIN RATE/SUSTAIN MODE explaining the GAIN envelope and `$DC`
+  software volume programs, RELEASE saying `$DD GainRelease (switches the voice to GAIN decay)`. `verify_checks`
+  still reports OVERALL PASS, `selftest-ui` FAIL=0, `ui-strings` 65/65 both locales, and the pane's readback
+  now shows `stripsX=0 previewX=720 … preview points=28977`.
+  **A defect this pass caught by looking**: the first attempt at the custom step buttons subclassed
+  `QSpinBox` and turned its native buttons off; the fields then rendered their boxes and arrows but **no
+  digits** (the value text was not painted at all), which the screenshot showed and no test would have. It
+  was replaced with `ValueSpin` (a line edit that paints the buttons and keeps the text), which is what the
+  final screenshots show.
 * **Not claimed:** the FF9 driver measurement cited in §81.6.1 is docs/79 §79.14, measured by a separate
   round on its own traces; this round verified only that the FF8/FF9 *importers* bake the values the record
   data carries, not that in-app playback reproduces the driver's exact mix (it does not claim to: §81.3.5).

@@ -7622,16 +7622,26 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   // FF4SNES/instruments.json, matched against `instrumentModel_`, which is the live FF7 bank. If that file
   // is missing the dialog still builds; it just has nothing to name the rows with, which is itself worth
   // seeing.
-  if (which == QLatin1String("instdest")) {
+  if (which.startsWith(QLatin1String("instdest"))) {
     // THE INSTRUMENT TAB'S EFFECT-DESTINATIONS MODAL. It moved out of the pane body at the user's request,
     // and a modal that cannot be photographed is a modal whose table nobody has looked at -- the pane used
     // to be verified by `--selftest-ui`, so the replacement needs its own capture. The running driver is
     // the session's (the same fact the pane is given), and the kind is the pane's current one.
-    return new InstrumentDestinationsDialog(
+    //
+    // `instdest:<driver-id>` ALSO SELECTS A TARGET, so a check can look at another driver's answers -- the
+    // FF4 GAIN-envelope explanation in the CARRIER column, for instance -- instead of only the running
+    // driver's. The selection goes through the dialog's own check hook, i.e. the same refill a click does.
+    auto* dialog = new InstrumentDestinationsDialog(
         theme_, currentDriverId_,
         instruments_ != nullptr ? instruments_->currentKindForCheck()
                                 : akseq::config::InstrumentKind::Melodic,
         this);
+    const int colon = which.indexOf(QLatin1Char(':'));
+    if (colon >= 0) {
+      const QString target = which.mid(colon + 1);
+      if (!target.isEmpty()) dialog->setTargetDriverForCheck(target.toStdString());
+    }
+    return dialog;
   }
   if (which == QLatin1String("ff8map")) {
     // AN FF8 SONG PHOTOGRAPHS THE FF8 MODAL, built through the same import and the same rows/preview banks

@@ -125,6 +125,8 @@ set(AKSEQ_UI_SOURCES
   # making the instrument pane messy"); it is read-only capability information.
   instrument_destinations_dialog.h
   instrument_destinations_dialog.cpp
+  value_spin.h
+  value_spin.cpp
   io_dialogs.h
   io_dialogs.cpp
   keyboard_pane.h

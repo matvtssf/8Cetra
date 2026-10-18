@@ -3,10 +3,15 @@
 #include "instrument_destinations_dialog.h"
 #include "knob.h"
 
+#include "envelope_preview.h"
+#include "instrument_destinations_dialog.h"
+#include "value_spin.h"
+
 #include "akseq/codec/akao/akao_instrument_bake.h"  // canBakeFor — the APPLICATION verdict's middle case
 #include "akseq/config/driver.h"                    // the destination modal lists every registered driver
 #include "akseq/loc/loc.h"  // akseq::loc::tr — every user-visible word in this pane comes from the catalog
 
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFontMetrics>
@@ -20,9 +25,10 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPolygon>
 #include <QScrollArea>
 #include <QSet>
-#include <QSpinBox>
+#include <QSignalBlocker>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QtGlobal>
@@ -78,11 +84,15 @@ constexpr int kStripSpacing = 6;
 constexpr int kStripRowHeight = 56;
 constexpr int kStripHeaderHeight = 26;
 constexpr int kStripKnobDiameter = 42;
+// THE STRIPS COLUMN'S WIDTH, FROM THE SAME CONSTANTS THE STRIPS AND THEIR HEADER USE: the user's ask "the
+// sample strips look too wide, we can probably cut that pane's length to stop right after the reverb" is
+// answered by SIZING the column to its content instead of letting it take the row's slack; the envelope
+// preview then gets the slack and grows (the next request in the same message).
+constexpr int kStripsColumnWidth = 6 + kStripSampleWidth + 2 * kStripKeyWidth + 6 * kStripKnobWidth +
+                                   kStripSwitchWidth + 9 * kStripSpacing + 6;
 constexpr int kPreviewColumnWidth = 206;
-
-// THE ENVELOPE PREVIEW'S HEIGHT. Fixed, so the strips column and the preview column cannot make each
-// other jump as a row is selected (a re-laid-out pane under the pointer is its own defect).
-constexpr int kPreviewHeight = 136;
+constexpr int kPreviewMinHeight = 132;
+constexpr int kPreviewMaxHeight = 300;
 
 // ONE STRIP'S BACKGROUND AND ITS SELECTION. A plain QWidget paints nothing, so the strip's own border and
 // selection fill are drawn here; the child controls sit inside its margins. Selection is the same state the
@@ -170,17 +180,14 @@ QWidget* knobCell(Knob* knob) {
   return cell;
 }
 
-// A TEXT FIELD IN A STRIP (a key or a relative-unity key). Its own objectName so setTheme can give it the
-// STACKED up/down arrows the user asked for: the generic spin-box rule made the two sub-controls sit side
-// by side, which is the "left-up and right-down buttons" report. The buttons are positioned top-right and
-// bottom-right by the stylesheet.
-QSpinBox* keyField(QWidget* parent, int value) {
-  auto* box = new QSpinBox(parent);
-  box->setObjectName(QStringLiteral("stripSpin"));
-  box->setRange(0, 127);
-  box->setValue(clampTo(value, 0, 127));
+// A TEXT FIELD IN A STRIP (a key or a relative-unity key). `ValueSpin` paints the stacked up/down arrows in
+// the strip's own colours — the stylesheet route for a QSpinBox's sub-controls did not satisfy the user
+// ("The up and down buttons don't look right either"), so the widget is a line edit with the two buttons
+// drawn by the widget itself (see ui/value_spin.h for why).
+ValueSpin* keyField(const Theme& theme, QWidget* parent, int value) {
+  auto* box = new ValueSpin(theme, parent);
+  box->configure(0, 127, clampTo(value, 0, 127), /*emptyValue*/ -1);
   box->setFixedWidth(kStripKeyWidth);
-  box->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   return box;
 }
 
@@ -261,26 +268,30 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   fieldRowLayout->setSpacing(metrics::kPad);
 
   form_ = new QWidget(fieldRow);
-  auto* formLayout = new QFormLayout(form_);
-  formLayout->setContentsMargins(0, 0, 0, 0);
-  formLayout->setSpacing(metrics::kPadSmall);
-  formLayout->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  // THE FIELDS GROW, THEY DO NOT SIZE TO THEIR HINT. The user: "The source and name fields are far too short."
-  // `FieldsStayAtSizeHint` gave them their own ~150px hint whatever the pane did, so a name as long as
-  // "2a Opening ~ Bombing Mission" could not be read while it was being typed. The block has slack beside the
-  // Type switch and nothing else wants it, so the fields take it.
-  formLayout->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+  // THE FIELD BLOCK IS A TWO-LINE HEADER, at the user's request: "For GM let's put the full label MIDI
+  // PRG# and put it on the same line as 'Name', and for GM NOTE we can put just 'NOTE' and put it on the
+  // same line as 'Source' just to clean things up a bit up top.. and maybe make it look like a header."
+  // Row 1 is NAME + MIDI PRG#, row 2 is SOURCE + NOTE; the TYPE switch stays to their right.
+  auto* headerLayout = new QVBoxLayout(form_);
+  headerLayout->setContentsMargins(0, 0, 0, 0);
+  headerLayout->setSpacing(metrics::kPadSmall);
+  auto* headerRow1 = new QHBoxLayout();
+  headerRow1->setContentsMargins(0, 0, 0, 0);
+  headerRow1->setSpacing(metrics::kPadSmall);
+  auto* headerRow2 = new QHBoxLayout();
+  headerRow2->setContentsMargins(0, 0, 0, 0);
+  headerRow2->setSpacing(metrics::kPadSmall);
 
   name_ = new QLineEdit(form_);
   source_ = new QLineEdit(form_);
   name_->setMinimumWidth(kFieldMinWidth);
   source_->setMinimumWidth(kFieldMinWidth);
-  gmPatch_ = new QSpinBox(form_);
+  gmPatch_ = new ValueSpin(theme_, form_);
   // -1 is "not assigned", which is a real state and must be representable: an unsigned field would
-  // silently turn it into 0, and 0 is a real GM patch (Acoustic Grand Piano).
-  gmPatch_->setRange(-1, 127);
-  gmPatch_->setSpecialValueText(QStringLiteral("—"));
-  gmPatch_->setFixedWidth(80);
+  // silently turn it into 0, and 0 is a real GM patch (Acoustic Grand Piano). `ValueSpin` shows the
+  // catalog's em dash for it and paints the same stacked arrows as the strips' key fields.
+  gmPatch_->configure(-1, 127, -1, /*emptyValue*/ -1);
+  gmPatch_->setFixedWidth(96);
 
   // THE KIT PIECE FIELD. A drum's number is a GM PERCUSSION NOTE (35..81) while a melodic
   // instrument's is a PROGRAM (0..127), and the same integer means different things in the two
@@ -289,10 +300,10 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // there was nowhere else for them. 0 renders as "—" for the same reason -1 does on the patch:
   // "no particular piece" is a real state and must not read as note zero, which does not exist
   // (GM's percussive notes start at 35).
-  gmDrumNote_ = new QSpinBox(form_);
-  gmDrumNote_->setRange(akseq::config::kDrumNoteAny, akseq::config::kDrumNoteMax);
-  gmDrumNote_->setSpecialValueText(QStringLiteral("—"));
-  gmDrumNote_->setFixedWidth(80);
+  gmDrumNote_ = new ValueSpin(theme_, form_);
+  gmDrumNote_->configure(akseq::config::kDrumNoteAny, akseq::config::kDrumNoteMax,
+                         akseq::config::kDrumNoteAny, /*emptyValue*/ akseq::config::kDrumNoteAny);
+  gmDrumNote_->setFixedWidth(96);
   gmDrumNote_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote.set")));
 
   // The three field labels, each an EXISTING catalog key — the Win32 shell labelled the same three fields
@@ -304,17 +315,31 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // pointers is what makes `retranslate()` possible.
   nameLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.name")), form_);
   nameLabel_->setObjectName(QStringLiteral("formLabel"));
+  nameLabel_->setMinimumWidth(56);
   sourceLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.source")), form_);
   sourceLabel_->setObjectName(QStringLiteral("formLabel"));
+  sourceLabel_->setMinimumWidth(56);
   gmLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.gmpatch")), form_);
   gmLabel_->setObjectName(QStringLiteral("formLabel"));
+  gmLabel_->setMinimumWidth(92);
+  gmLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   gmDrumNoteLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote")), form_);
   gmDrumNoteLabel_->setObjectName(QStringLiteral("formLabel"));
-  formLayout->addRow(nameLabel_, name_);
-  formLayout->addRow(sourceLabel_, source_);
-  formLayout->addRow(gmLabel_, gmPatch_);
-  formLayout->addRow(gmDrumNoteLabel_, gmDrumNote_);
-  // The form takes the slack (stretch 1); the switch stays its own width at the far right.
+  gmDrumNoteLabel_->setMinimumWidth(92);
+  gmDrumNoteLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  headerRow1->addWidget(nameLabel_);
+  headerRow1->addWidget(name_, 1);
+  headerRow1->addSpacing(metrics::kPad);
+  headerRow1->addWidget(gmLabel_);
+  headerRow1->addWidget(gmPatch_);
+  headerLayout->addLayout(headerRow1);
+  headerRow2->addWidget(sourceLabel_);
+  headerRow2->addWidget(source_, 1);
+  headerRow2->addSpacing(metrics::kPad);
+  headerRow2->addWidget(gmDrumNoteLabel_);
+  headerRow2->addWidget(gmDrumNote_);
+  headerLayout->addLayout(headerRow2);
+  // The block takes the slack (stretch 1); the switch stays its own width at the far right.
   fieldRowLayout->addWidget(form_, 1, Qt::AlignTop);
 
   // The slack between the two halves belongs BETWEEN them: the block reads as fields on the left and one
@@ -337,8 +362,13 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   switchRow->setContentsMargins(0, 0, 0, 0);
   switchRow->setSpacing(0);
   // A TWO-STATE SWITCH, not a checkbox: the two states have names (MELODIC / DRUM), and the user has to be
-  // able to read which one the instrument is labelled as. Both are checkable and exclusive, so the widget
-  // cannot show neither or both.
+  // able to read which one the instrument is labelled as. THE GROUP MAKES IT EXCLUSIVE: an instrument is
+  // either melodic or a drum kit, never both and never neither (the user asked "should it be switches for
+  // Melodic/Drum independently or should it just switch between melodic and drum? I'm not sure exactly how
+  // that works" — it is ONE switch between the two labels, and the exclusive group is what makes that
+  // structurally true: clicking the checked half cannot turn it off, and the model has one `kind`).
+  auto* kindGroup = new QButtonGroup(this);
+  kindGroup->setExclusive(true);
   kindMelodic_ = new QToolButton(typeBlock_);
   kindMelodic_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind.melodic")));
   kindMelodic_->setCheckable(true);
@@ -347,12 +377,20 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   kindDrum_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind.drum")));
   kindDrum_->setCheckable(true);
   kindDrum_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.kind.set.drum")));
+  kindGroup->addButton(kindMelodic_);
+  kindGroup->addButton(kindDrum_);
   switchRow->addWidget(kindMelodic_);
   switchRow->addWidget(kindDrum_);
   typeColumn->addLayout(switchRow);
   fieldRowLayout->addWidget(typeBlock_, 0, Qt::AlignTop);
 
   detailColumn->addWidget(fieldRow);
+  // THE HEADER'S LINE: a 1px rule under the field block, so it reads as the pane's header rather than as
+  // two rows of controls floating above the keyboard (the user's "maybe make it look like a header").
+  auto* fieldDivider = new QWidget(details);
+  fieldDivider->setObjectName(QStringLiteral("fieldDivider"));
+  fieldDivider->setFixedHeight(1);
+  detailColumn->addWidget(fieldDivider);
 
   // The switch commits through the SAME path the text fields use, so a click and an Enter cannot leave the
   // model and the widgets describing different states — the failure this project has hit before, of one
@@ -446,16 +484,21 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // THE STRIPS COLUMN. `stripsHost_` is rebuilt wholesale on a selection/kind/model change (its first child
   // is the column-caption row); the controls inside a strip write the model without rebuilding it.
   auto* stripsHost = new QWidget(keyMapBody_);
+  stripsHost->setFixedWidth(kStripsColumnWidth);
   stripsLayout_ = new QVBoxLayout(stripsHost);
   stripsLayout_->setContentsMargins(0, 0, 0, 0);
   stripsLayout_->setSpacing(4);
   stripHeader_ = nullptr;
-  mapBodyRow->addWidget(stripsHost, 1);
+  // NO STRETCH: the column is exactly as wide as the controls it holds (see kStripsColumnWidth), so the
+  // strips end after the REVERB switch instead of running on to the preview.
+  mapBodyRow->addWidget(stripsHost, 0, Qt::AlignTop);
 
   // THE ENVELOPE PREVIEW, at the right of the strips: the highlighted row's real ADSR curve, stepped by the
-  // same level generator the audio uses (EnvelopePreview owns that drawing).
+  // same level generator the audio uses (EnvelopePreview owns that drawing). It takes the row's remaining
+  // width AND the column's spare height — the user asked for it LARGER now that the strips no longer eat
+  // the space - with a minimum so a narrow pane still shows a real curve.
   previewColumn_ = new QWidget(keyMapBody_);
-  previewColumn_->setFixedWidth(kPreviewColumnWidth);
+  previewColumn_->setMinimumWidth(kPreviewColumnWidth);
   auto* previewLayout = new QVBoxLayout(previewColumn_);
   previewLayout->setContentsMargins(0, 0, 0, 0);
   previewLayout->setSpacing(metrics::kPadSmall);
@@ -463,14 +506,21 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   previewHeading_->setObjectName(QStringLiteral("panelHeader"));
   previewLayout->addWidget(previewHeading_);
   envelopePreview_ = new EnvelopePreview(theme_, previewColumn_);
-  envelopePreview_->setMinimumHeight(kPreviewHeight);
+  // BIGGER, BUT NOT SO BIG IT READS AS EMPTY: the user asked for the envelope to grow now the strips no
+  // longer eat the width, and its height is capped so the curve keeps a readable slope and the space below
+  // stays free for the further information that goes there ("then of course below it we'll find more info
+  // we can put in that blank spot").
+  envelopePreview_->setMinimumHeight(kPreviewMinHeight);
+  envelopePreview_->setMaximumHeight(kPreviewMaxHeight);
+  envelopePreview_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
   previewLayout->addWidget(envelopePreview_);
   previewCaption_ = new QLabel(previewColumn_);
   previewCaption_->setObjectName(QStringLiteral("previewCaption"));
   previewCaption_->setWordWrap(true);
   previewLayout->addWidget(previewCaption_);
+  // THE SPACE BELOW THE CAPTION IS DELIBERATELY LEFT EMPTY for that further information.
   previewLayout->addStretch(1);
-  mapBodyRow->addWidget(previewColumn_, 0);
+  mapBodyRow->addWidget(previewColumn_, 1);
   keyMapColumn->addWidget(keyMapBody_);
 
   keyMapHint_ = new QLabel(keyMapSection_);
@@ -513,8 +563,12 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // dirty state with half-typed names and make "has the user changed anything" meaningless.
   connect(name_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
   connect(source_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
-  connect(gmPatch_, &QSpinBox::editingFinished, this, &InstrumentPanel::commitFields);
-  connect(gmDrumNote_, &QSpinBox::editingFinished, this, &InstrumentPanel::commitFields);
+  connect(gmPatch_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
+  connect(gmDrumNote_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
+  // A CLICKED STEP BUTTON COMMITS AT ONCE TOO: the field's own arrow press changes the value, and the
+  // model has to follow without waiting for a focus change.
+  gmPatch_->setChanged([this](int) { commitFields(); });
+  gmDrumNote_->setChanged([this](int) { commitFields(); });
 
   connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
     if (row < 0 || loading_) return;
@@ -546,6 +600,10 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   if (envelopePreview_ != nullptr) envelopePreview_->setTheme(theme);
   if (keyboard_ != nullptr) keyboard_->setTheme(theme);
   if (sampleView_ != nullptr) sampleView_->setTheme(theme);
+  // The header's integer fields are NOT rebuilt by `rebuildKeyMapStrips` (they are the header, not the map),
+  // so they are re-themed here — the strips' own ValueSpins are recreated with the new theme below.
+  if (gmPatch_ != nullptr) gmPatch_->setTheme(theme);
+  if (gmDrumNote_ != nullptr) gmDrumNote_->setTheme(theme);
   setStyleSheet(QStringLiteral(
                     "QLabel { background: transparent; color: %1; }"
                     "QLabel#panelHeader { color: %2; font-weight: bold; font-size: " AKSEQ_QSS_PX_13 "; text-transform: uppercase; }"
@@ -555,33 +613,28 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                     "QListWidget::item { padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
                     "QListWidget::item:hover { background: %4; color: %9; }"
                     "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: %9; font-weight: bold; }"
-                    "QLineEdit { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
+                    "QLineEdit { background: %4; color: %2; border: 1px solid %10; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
                     "QLineEdit:focus { border: 1px solid %7; background: %4; color: %9; }"
-                    "QSpinBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: " AKSEQ_QSS_PX_12 "; }"
-                    "QSpinBox:focus { border: 1px solid %7; background: %4; }"
-                    // THE STRIP'S TEXT FIELDS: THE UP BUTTON ON TOP, THE DOWN BUTTON BELOW. The generic rule
-                    // above made Qt lay the two sub-controls out side by side, which is the user's "not a fan
-                    // of the left-up and right-down buttons, if possible could we stack them where up is on
-                    // top and down is on bottom". The buttons are positioned explicitly here; the field's
-                    // right padding leaves them room so the digits never sit under the arrows.
-                    "QSpinBox#stripSpin { padding: 1px 16px 1px 3px; }"
-                    "QSpinBox#stripSpin::up-button { subcontrol-origin: border; subcontrol-position: top right; width: 13px; height: 11px; border-left: 1px solid %5; border-top: 1px solid %5; border-top-right-radius: 2px; background: %8; }"
-                    "QSpinBox#stripSpin::down-button { subcontrol-origin: border; subcontrol-position: bottom right; width: 13px; height: 11px; border-left: 1px solid %5; border-bottom: 1px solid %5; border-bottom-right-radius: 2px; background: %8; }"
-                    "QToolButton { background: %8; color: %2; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
+                    // THE STRIP'S AND THE HEADER'S INTEGER FIELDS. `ValueSpin` is a QLineEdit that paints its
+                    // own stacked up/down buttons (ui/value_spin.h); this rule only trims the horizontal
+                    // padding so its `textMargins` reserve is the space the arrows actually use.
+                    "QLineEdit#valueSpin { padding: 1px 2px; }"
+                    "QWidget#fieldDivider { background: %10; }"
+                    "QToolButton { background: %8; color: %2; border: 1px solid %10; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: " AKSEQ_QSS_PX_11 "; margin-right: 2px; }"
                     "QToolButton:hover { background: %6; color: %9; border-color: %7; }"
                     "QToolButton:checked { background: %7; color: %9; border: 1px solid %7; font-weight: bold; }"
                     // THE SAMPLE CHOOSER. The colour of the CURRENT sample is set on the widget by the strip
                     // (the `color` here is the fallback); the popup's rows carry their colours as item data.
-                    "QComboBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 3px 8px; min-height: 22px; font-size: " AKSEQ_QSS_PX_12 "; }"
+                    "QComboBox { background: %4; color: %2; border: 1px solid %10; border-radius: 2px; padding: 3px 8px; min-height: 22px; font-size: " AKSEQ_QSS_PX_12 "; }"
                     "QComboBox:focus { border: 1px solid %7; }"
                     "QComboBox::drop-down { border: none; width: 18px; }"
-                    "QComboBox QAbstractItemView { background: %4; color: %2; border: 1px solid %5; selection-background-color: %6; selection-color: %9; }"
+                    "QComboBox QAbstractItemView { background: %4; color: %2; border: 1px solid %10; selection-background-color: %6; selection-color: %9; }"
                     // THE REVERB SWITCH IS THE MAPPING MODAL'S ON/OFF DESIGN (its `mapNoiseBox`): a rounded
                     // checkbox whose label is on the LEFT and whose indicator is on the RIGHT, the indicator
                     // filling with the accent when on. The third, partially-checked state is "-1 = inherit the
                     // track's send", which a melodic region can really carry.
                     "QCheckBox#stripSwitch { color: %2; font-size: " AKSEQ_QSS_PX_11 "; spacing: 6px; background: transparent; }"
-                    "QCheckBox#stripSwitch::indicator { width: 15px; height: 15px; border: 1px solid %5; border-radius: 2px; background: %3; }"
+                    "QCheckBox#stripSwitch::indicator { width: 15px; height: 15px; border: 1px solid %10; border-radius: 2px; background: %3; }"
                     "QCheckBox#stripSwitch::indicator:checked { background: %7; border-color: %7; }"
                     "QCheckBox#stripSwitch::indicator:indeterminate { background: %3; border: 2px solid %7; }")
                     .arg(theme_.textDim.name(),         // %1
@@ -592,7 +645,8 @@ void InstrumentPanel::setTheme(const Theme& theme) {
                          theme_.controlBgHover.name(),  // %6
                          theme_.accent.name(),          // %7
                          theme_.controlBg.name(),       // %8
-                         theme_.textOnAccent.name()));  // %9
+                         theme_.textOnAccent.name(),    // %9
+                         theme_.borderStrong.name()));  // %10
   if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1, true));
   // THE STRIPS HOLD THEIR OWN THEME (border/selection fill) and their knobs are theme-coloured, so a theme
   // change rebuilds them; the preview and the panes above are re-themed directly.
@@ -1638,9 +1692,11 @@ void InstrumentPanel::buildStripHeader(QVBoxLayout* column, akseq::config::Instr
     label->setObjectName(QStringLiteral("formLabel"));
     // THE LONG CAPTIONS WRAP: "SUSTAIN RATE" and "SUSTAIN MODE" do not fit a 58px knob column, and an
     // elided caption ("SUSTAIN RA…") reads as a different field. Two lines at the header's 26px height.
+    // CENTRED, because the control under each caption is centred in its own slot and the user asked for the
+    // labels to be centred too.
     label->setWordWrap(true);
     label->setFixedWidth(width);
-    label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    label->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
     row->addWidget(label);
   };
   caption("instrument.map.column.sample", kStripSampleWidth);
@@ -1723,11 +1779,11 @@ QWidget* InstrumentPanel::buildStrip(int row, akseq::config::InstrumentKind kind
           });
   layout->addWidget(sample);
 
-  // ---- 2. THE KEY FIELDS (text inputs, with STACKED arrows: the stylesheet rule does the stacking) ----
+  // ---- 2. THE KEY FIELDS (text inputs, with STACKED arrows painted by `ValueSpin`) ----
   const auto addKeyField = [this, strip, layout, row](int value, MapField field, const char* tipKey) {
-    auto* box = keyField(strip, value);
+    auto* box = keyField(theme_, strip, value);
     box->setToolTip(QString::fromStdString(akseq::loc::tr(tipKey)));
-    connect(box, &QSpinBox::valueChanged, this, [this, row, field](int changed) {
+    box->setChanged([this, row, field](int changed) {
       if (mapLoading_) return;
       selectMapRow(row);
       onMapValueEdited(row, field, changed);
@@ -1760,6 +1816,10 @@ QWidget* InstrumentPanel::buildStrip(int row, akseq::config::InstrumentKind kind
     }, strip, kStripKnobDiameter);
     knob->setValue(value);
     if (formatter) knob->setValueFormatter(std::move(formatter));
+    // NO BODY FILL ON A STRIP: the user asked for "no background colours for the knobs ... or at least
+    // make it the same colour as the row", and with the disc off the strip's own background (selected or
+    // not) shows through, which is exactly "the same colour as the row".
+    knob->setBodyVisible(false);
     knob->setToolTip(QString::fromStdString(akseq::loc::tr(tipKey)));
     layout->addWidget(knobCell(knob), 0, Qt::AlignVCenter);
   };
@@ -1846,7 +1906,6 @@ QWidget* InstrumentPanel::buildStrip(int row, akseq::config::InstrumentKind kind
     onMapValueEdited(row, MapField::Reverb, value);
   });
   layout->addWidget(reverb, 0, Qt::AlignVCenter);
-  layout->addStretch(1);
 
   strip->onSelected = [this, row]() { selectMapRow(row); };
   stripWidgets_.push_back(strip);
