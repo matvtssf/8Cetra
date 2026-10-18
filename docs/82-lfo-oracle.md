@@ -1,0 +1,283 @@
+# 82 — The LFO oracle: every modulator in every AKAO driver, measured
+
+**Purpose.** One document that answers, per driver: what modulators exist, what every operand byte
+means in ticks / Hz / cents / units, which waveforms each driver can produce, how modulators start,
+restart and compose — and what to write when converting a modulator from any driver into any other.
+It exists so that a vibrato bug report has a place to be wrong against: every claim here is either
+measured with a cited command or marked open.
+
+**Method.** PS1 drivers (FF7/FF8/FF9) are measured by running the **unmodified game driver** in
+`PSF-SPU-Player`'s headless SPU tracer: `tools/lfo_oracle/make_ff7_lfo_fixture.py` builds minipsf
+fixtures whose sequence region is overwritten with hand-built sweeps (one long note per case, one
+case per operand value), and `psf_spu_trace.exe <song> <out.jsonl> <seconds>` records every SPU
+register write with its sample position. The SPU PITCH register is 12.12 fixed point, so any two
+values give exact cents (`1200·log2(a/b)`); VOLL/VOLR give tremolo and pan directly. SNES drivers
+(FF4/FF5/FF6) are measured through the headless Mesen 2 rig (docs/23, docs/58) and the driver
+disassemblies in docs/24/44/49; NES drivers through the APU traces in docs/43.
+
+Evidence tags, as docs/32 uses them:
+
+| tag | meaning |
+|---|---|
+| **[M]** | measured in this repository on this machine, command cited |
+| **[C]** | code reading — a fact about our source at a named location |
+| **[D]** | driver reading — the driver's own data or disassembly |
+| **[U]** | unverified, with what would settle it |
+
+---
+
+## 1. FF7 (PlayStation, AKAO VERSION_1_0) — fully measured
+
+Every number in this section is [M] unless tagged otherwise. Fixtures:
+`scratch/lfo/ff7_*.minipsf` + `ff7_manifest.json` (regenerate with the tool above; the template is
+`FF7PSF/105 Tifa's Theme.minipsf`), traces `scratch/lfo/ff7_*.jsonl`, traced 2026-10-18.
+
+### 1.1 The two clocks
+
+| clock | law | evidence |
+|---|---|---|
+| **effects / LFO clock** | **243.858 Hz** — the driver's timer reload `0x43D1` = 17361 at the PS1 SDK's RCnt2 prescaler: 33 868 800 / 8 / 17361 = 243.858. **Measured 243.65 ± 0.2 Hz** (median interval between the driver's steady-state PITCH rewrites = 181.0 samples @ 44.1 kHz; `[M]` ff7_rate.jsonl). The clock is **tempo-independent** — identical cadence at tempo 8760 and 65535 (`[M]` ff7_tempo.jsonl). | [M]+[D] |
+| **sequencer tick clock** | **ticks/s = tempo / 257.99** (tempo = the `0xE8` u16). Measured case periods at six tempo words (8760→65535) give tempo/tick-rate = 257.8–258.6 (`[M]` ff7_tempo.jsonl). Equivalently **BPM = tempo / 206.4** at 48 ppqn. The public wiki constant `tempo/214.998204` is **4.2 % off** against this measurement; note 257.99 × 24/25 = 247.7 and 214.998 × 1.2 = 258.0 — the ratio to the effects clock is exactly 25/24, an unexplained but reproducible factor (`[U]` mechanism, `[M]` value). | [M] |
+
+**Rate law (all three LFOs).** The LFO advances **one table entry per `rate` effects clocks**:
+measured write cadence = `rate × 181` samples for rate 1..12 at tempo 65535 (`[M]` ff7_rate.jsonl).
+One cycle of shape *s* is therefore
+
+```
+period_s = loop_entries(s) × rate / 243.858        f_Hz = 243.858 / (loop_entries(s) × rate)
+```
+
+Larger rate = **slower**. `rate` is *not* a sequencer tick count (the cadence did not scale with
+tempo — docs/32 §3.3's tempo-independence, now explained) and *not* literal Hz (the literal-Hz
+reading in old player code was wrong; the current `lfoRateHzForCode` model form is right).
+
+### 1.2 The 16 waveforms — read from the driver's own tables
+
+The driver stores 16 int16 tables plus a 16-entry pointer table. Both were located and dumped from
+the driver inside `FF7PSF/Final Fantasy 7.psflib` (image offsets: table data 0x3A844…, pointer table
+**0x3ADCC**) `[D]`, and every form was then **rendered by the real driver and measured**
+(`[M]` ff7_form.jsonl, depth 48, base 1362): the measured staircase matched the decoded table
+entry-for-entry for every form. Table format: entries until the control triple `0, 0, N`; the loop
+restarts at `entry(control_index + N/2)`. 0x8000 = full scale.
+
+| form | entries | loop from | shape (decoded [D], confirmed [M]) |
+|---|---|---|---|
+| 00 | 8 | 6 | ramp 8191/−8191 → 16383/−16383 → 24575/−24575, then loop **{32767, −32767}** — bipolar square with a 6-step depth fade-in |
+| 01 | 2 | 0 | **{32767, −32767}** — pure bipolar square, no ramp |
+| 02 | 7 | 5 | ramp 8191/0 → 16383/0 → 24575/0, then loop **{32767, 0}** — **one-sided UP square** with fade-in |
+| 03 | 3 | 1 | {32767} head, loop **{0, 32767}** — one-sided UP square, no ramp |
+| 04 | 7 | 5 | ramp −8191/0 → … → −24575/0, then loop **{−32767, 0}** — one-sided DOWN square with fade-in |
+| 05 | 3 | 1 | loop **{−32767, 0}** — one-sided DOWN square, no ramp |
+| 06 | 156 | 117 | **sine with amplitude ramp**: four growing sub-cycles over 117 entries (peaks 8191 → 16383 → 24575 → 32767), then a 39-entry full-scale sine loop. The common game form. |
+| 07 | 39 | 0 | one full-scale sine cycle (the tail of 06), no ramp |
+| 08 | 64 | 48 | triangle with a 48-entry growing ramp, 16-entry triangle loop |
+| 09 | 16 | 0 | plain 16-entry triangle, no ramp |
+| 0A | 80 | 60 | sine variant with a 60-entry ramp, 20-entry loop |
+| 0B | 20 | 0 | plain 20-entry sine/triangle variant |
+| 0C | 256 | 0 | 256-entry pseudo-random noise |
+| 0D | — | — | **alias of 09** (pointer table entry 13 = entry 9) [D] |
+| 0E | — | — | **alias of 08** (entry 14 = entry 8) [D] |
+| 0F | — | — | **alias of 09** (entry 15 = entry 9) [D] |
+
+Corrections this settles against the previous transcription in `core/include/akseq/play/lfo_forms.h`:
+the old per-form **assignment** was wrong for 01, 07, 09 and 0B (the old "form 01" data lives inside
+form 00's region; the real form 01 is the plain bipolar square; forms 07/09/0B start at the driver's
+pointer, not where the old transcription's prefix-match landed). The 13-vs-16 chart question of
+docs/32 §9 is **closed**: there are 13 tables and three pointer aliases. **Corpus usage**: FF7 songs
+use shapes 6 (×1065), 1, 5, 3, 0, 0x0A, 0x0C(0) — docs/10 §10.4 census.
+
+**Why vibrato "fades in" (the depth ramp).** The ramp is **table data, not a setting**: forms
+00/02/04/06/08/0A begin with 6–117 entries whose amplitude grows from zero to full, so at rate 1 the
+vibrato reaches full depth after 6–117 × 4.1 ms ≈ 25–480 ms of *gradually deepening* wobble; forms
+01/03/05/07/09/0B/0C have **no ramp** and do snap on at (nearly) full depth. The delay operand is
+separate: it is the silence **before** the LFO starts at all. A musician timing the swell "to the
+beat" is choosing delay + rate so that `delay×tick + ramp_entries×rate×(1/243.858)` lands where they
+want; there is no beat-aware logic in the driver. [M: the form-6 trace shows sub-cycles +6/−4 →
++14/−8 → +20/−11 → +28/−15 growing over the 117-entry head; ff7_form.jsonl]
+
+### 1.3 Depth — the bit-exact law
+
+Let `pitch` be the voice's current SPU PITCH register, `d` the raw 0xB5 byte, `v` the table value
+(−32768..32767). The driver computes (integer arithmetic, `>>` arithmetic floor):
+
+```
+depth16 = ((d & 0x7F) × ((pitch × 15) >> 8)) >> 7        if d < 0x80
+depth16 = ((d & 0x7F) × pitch)              >> 7        if d ≥ 0x80   (bit 7 = coarse mode)
+offset  = (depth16 × v) >> 16
+written = offset < 0 ? offset : offset × 2             (positive offsets doubled)
+```
+
+Verified against the traced registers **to the unit** at depth 48 (+28/−15 vs +28/−15), depth 127
+(+76/−39 exact) and depth 0xFF (+1350/−676 exact) `[M]` ff7_depth.jsonl; the same law is documented
+from FF8's disassembly in docs/64 §6.4. Consequences:
+
+- **Depth is pitch-relative** (cents roughly constant across the keyboard): the excursion scales
+  with `pitch`. The old wiki reading "bit 7 = ±50 vs ±700 cents" is **wrong**: bit 7 is a ×17.07
+  coarse range (15/65536 → 1/256 of pitch per unit), measured pp at base 1362: 115 units at d=127
+  vs 2026 at d=0xFF.
+- **The waveform is asymmetric by design**: positive offsets are doubled, so the audible swing sits
+  ~2:1 sharp-over-flat around the note (mean ≈ +⅓·pp). A converter that renders a symmetric LFO
+  loses this — the note sounds centred when it should sit slightly sharp.
+- Cents per depth unit at base 1362: ≈ 1.46 c p-p (0.9 × d units; one unit = 1.272 c there).
+  Our player's `centsRange = 65.1`/`840.0` model approximates this at one pitch only and loses the
+  doubling — replace with the integer law.
+
+### 1.4 Delay — ticks, counted from key-on
+
+`0xB4` operand 1 is a delay **in sequencer ticks, counted from the note's key-on**, not from the
+opcode's own tick: measured first-deviation = `delay / (tempo/257.99)` + ~0.02–0.06 s (the ramp's
+sub-unit head) at both tempo words (`[M]` ff7_delay_t*.jsonl: d=24@17520 → 0.3548 s vs 0.3534
+predicted; d=96 → 1.4152 vs 1.4136). During the delay the voice's pitch register stays at the plain
+note pitch (frozen LFO). **The delay restarts at every key-on**: with delay 96, five consecutive
+10-tick notes never wobbled (`[M]` ff7_short_t*.jsonl). docs/32's recording-based restart rule is
+confirmed from the driver itself.
+
+### 1.5 Phase
+
+The LFO **resets to table entry 0 at every key-on**: the first pitch write of each form case equals
+exactly entry 0's offset for that case's form (six forms, six matches) `[M]` ff7_form.jsonl. The LFO
+is not free-running across notes. (An armed-but-delayed LFO writes the plain pitch until the delay
+expires, then starts from entry 0.)
+
+### 1.6 Tremolo (`0xB8`/`0xB9`/`0xBA`)
+
+- Same LFO machinery: same clock, `rate` = effects clocks per entry, same form tables, same ramp
+  behaviour (`[M]` ff7_trem_rate.jsonl: cadence = rate × 181 samples).
+- Depth: `vol = base × (1 ± depth/128)` — measured pp/base = **depth/64 exactly** for depths 4…120
+  (pp 472 at d=4 → 14174 at d=120, ratio 118.1/7559 = 1/64.0) `[M]` ff7_trem_depth.jsonl. This is
+  the docs/64 `(operand & 0x7F) << 8` scaling confirmed at register level. Bit 7's coarse mode is
+  **[U]** for tremolo (one data point, mechanism unresolved).
+- The delay operand behaves like vibrato's (per-note, from key-on) — inferred from the identical
+  operand layout and the shared block structure; **not separately measured** `[U]`, settle with one
+  short-note fixture.
+
+### 1.7 Pan LFO (`0xBC`/`0xBD`/`0xBE`)
+
+- **No delay operand** (two operands: rate, shape) — matches docs/64's handler map.
+- Same clock/rate machinery. Measured depth swing (centred pan, base vol 7559): pp(L−R) ≈
+  100 × depth units for depth 32…127 (6428 at d=64, 12858 at d=127), i.e. a per-side swing of
+  ≈ `depth/302` of the base volume at that gain `[M]` ff7_pan_depth.jsonl. The SPU pan law between
+  L and R is a driver table (docs/64 §8.4.1), so the audible swing is table-shaped; the exact FF7
+  pan table extraction is **[U]** (recipe: locate `panLaw[256]` in the psflib image; the FF8
+  address is in docs/64).
+- Small depths are quantised hard by the pan registers (d=8 → pp 716 ≈ ±1.5 units).
+
+### 1.8 What this changes in our model (implementation ledger)
+
+| item | was | now (measured) | where |
+|---|---|---|---|
+| rate law | `kAkaoVibratoRate1Hz = 6.25 / code` | `243.858 / (loopLen × code)` — the player's shape-aware form is right, the constant is 0.04 % off; the loop lengths were the real error | `player.h:165`, `player.cpp:1364` |
+| form tables | 13 hand-transcribed arrays, wrong regions for 01/07/09/0B | driver pointer-table dump (§1.2) | `lfo_forms.h` |
+| depth | `centsRange` 65.1/840 by bit 7 | integer law §1.3 incl. doubling | `player.cpp:1575-1590` |
+| delay | per-note from key-on (measured earlier) | confirmed from the driver | `player.cpp:1530` |
+| phase | per-note restart | resets to entry 0 | `player.cpp:1530-1553` |
+| tempo | `tempo/214.998204` (wiki) | `tempo/257.99` ticks/s against the real driver — affects LFO delay conversion only if we target driver-accurate ms; our internal tempo map is self-consistent | `akao_seq` tempo users |
+
+### 1.9 Conversion laws into FF7 (the exporter's table)
+
+| source | rate | depth | shape | delay |
+|---|---|---|---|---|
+| FF7 native | code | byte | index | ticks |
+| FF8/FF9 native | same vocabulary (§2) | same law (§2) | 13 shared tables + 3 FF8-only | ticks |
+| FF4 `D8` | f = 214/r Hz [M docs/32] → `code = round(243.858/(f×loop))` with the chosen shape's loop | absolute-register offset, unipolar up [M docs/32] → shape 02/03 + depth from the note's pitch via §1.3 inverse | 02 (measured staircase≈ramped square) | operand+1 ticks [M docs/32] |
+| FF5 `D7` | f = 111.1/(op+1) Hz [M docs/58] | cents = (op&0x3F)×(bit7?3.164:1.537) p-p [M docs/58] → invert §1.3 at the note's pitch | measured two-level square, bipolar → **01** | raw ticks (no +1) [M docs/58] |
+| FF6 `C9` | increment = max(4,((rate+1)×256/max(depth,1))&~3); f = increment×stepHz/131072 [stepHz still open, docs/50] | excursion = 1×increment; cents/unit open [U docs/49 R-2] | triangle → 09 | ticks at 36.8664 Hz [D docs/50] |
+| NES FF2/FF3 | 60.0988/(2×halfFrames) Hz | period-linear: 1200·log2((p+d)/p) c p-p per note | square in period space → 03 (up-only per the hardware trace) or 01 | frames×3.2 ticks |
+| FF1 | — | envelope zigzag ±4/15 | → tremolo 01 | — |
+
+---
+
+## 2. FF8 (VERSION_3_1) and FF9 (VERSION_3_2) — confirmation measurements
+
+*(section being filled from the confirmation fixtures; the driver-map evidence in docs/64 is
+already quoted in §1.3/§1.7 — the same depth law and the same clock family were verified there at
+disassembly level, and docs/63 §63.8/63.10 measured the FF8 effects clock at exactly 240.000 Hz
+(RCnt2 reload 0x44E8) with vibrato pitch writes at 240 Hz.)*
+
+FF8 forms per docs/64 §8.4: shapes 1–12 byte-identical to FF7's, 0/13/14/15 differ; retail usage
+6 (×146), 0 (×45), 1, 8, 14. FF9: same vocabulary; only `E6` of the rate fades occurs (9 events,
+one song) — semantics still [U] (docs/70 §6).
+
+Confirmation results from `scratch/lfo/ff8_*` / `ff9_*`: **[pending this round]**
+
+---
+
+## 3. FF4 / FF5 / FF6 (SNES) — current state of evidence
+
+FF4 (docs/24, docs/32 §2.1 — Mesen-measured): vibrato `D8 d r x` unipolar-up staircase,
+f = 214±1/r Hz, depth ≤0.52×x cents p-p above the note, delay = operand+1 ticks, cadence every 2
+driver ticks at 214.6 Hz; tremolo `D7`/pan `D9` share the block structure (rate law measured only
+for the vibrato) `[U]` — **Mesen fixtures for these two are the top SNES gap.**
+
+FF5 (docs/58 — Mesen-measured): vibrato `D7 delay rate depth`, delay = raw ticks (no +1), rate =
+111.1/(op+1) Hz, depth = (op&0x3F)×(bit7?3.164:1.537) cents p-p, bipolar two-level square; tremolo
+depth `[U]`; pan LFO `DB rate depth` (no delay), depth = 0.75 pan units/unit, rate `[U]`.
+
+FF6 (docs/49/50): vibrato `C9 delay depth rate` (roles swapped vs FF4/FF5 — the rate law's divisor
+is the *depth* operand), increment = max(4,((rate+1)×256/max(depth,1))&~3), excursion = one
+increment, triangle; the absolute step constant has moved twice (124.07 → 1910.0 in code) and the
+3.366× timer conflict is open — **the Mesen fixture settles it.** Tremolo `CB` same shape; `$CD/$CE`
+is a pan *slide*, not an LFO; no other pan LFO exists.
+
+## 4. FF1/FF2/FF3 (NES) — current state of evidence
+
+docs/43 (with its own hardware trace): FF1 has **no** vibrato (tremolo only, via envelope zigzags
+`$EC–$EF`, triangle, ±4/15, rate = steps/frame × 7.512 Hz); FF2/FF3 vibrato is a **square in APU
+period-offset space** (±1 period unit typical), envelope steps counted in 60.0988 Hz frames
+(tempo-independent), FF3's dominant envelope = 5.01 Hz, 6-frame half-periods, 24-frame delay
+(measured 23 — off-by-one open); depth is period-linear (`1200·log2((p+d)/p)` c p-p at period p) —
+the ±3.3 vs ±6.8 c dispute was a one-sided-vs-p-p confusion, both right.
+
+## 5. The cross-driver matrix (what can play what)
+
+| source modulator | FF7 target | FF4 | FF5 | FF6 | NES |
+|---|---|---|---|---|---|
+| FF7 vibrato (sine 06) | — | staircase ≈ 02/04 family | two-level square 01/03/05 family | triangle 09 | ±1-period square |
+| FF4 unipolar pulse | **shape 02/03** (up square) + pitch-scaled depth | — | `$D7` w/ bipolar square (loses unipolarity unless depth halved & centred) | triangle (loses square) | period square (loses register-absolute law) |
+| FF5 bipolar pulse | **shape 01** | staircase | — | triangle | period square |
+| FF6 triangle | **shape 09** | staircase | square (loses triangle) | — | — |
+| FF7 tremolo | — | `$D7` | `$D9` | `$CB` | FF1 zigzag (triangle, fixed depth/rate) |
+| FF7 pan LFO | — | `$D9` (has delay) | `$DB` (no delay operand — delay lost) | **impossible** (no pan LFO; `$CD` is a slide) | impossible (mono) |
+| pitch slides | `0xA4` | `D6` | `D6` | `C8` | one-shot pitch envelopes |
+
+## 6. Arrangement defaults (the "if I open an FF5 song with FF7 samples" table)
+
+When a song's source driver is X and it is arranged with driver Y's sounds, the LFO defaults to
+**Y's native idiom**, not a byte translation:
+
+| arranged with | vibrato default | tremolo default | pan LFO default |
+|---|---|---|---|
+| FF7/FF8/FF9 (PS1) | shape 06, rate 1, depth 10, delay 96 (the corpus's dominant setting) | shape 06, rate 1–2, depth 60 | shape 06, rate 12, depth 64 |
+| FF4 | `D8`-family staircase, r = 50 (4.29 Hz), x = 20 | `D7` | `D9` |
+| FF5 | `D7` two-level square, rate 20, depth 195 (10.0 c p-p) | `D9` | `DB` |
+| FF6 | `C9` triangle, rate 47, depth 18 (corpus mode) | `CB` | — (slide) |
+| NES | ±1 period square, 6-frame half-period | FF1 zigzag | — |
+
+Rationale: docs/10/63/71 censuses (PS1: delay 96 rate 1 shape 6 depth 10 dominates); docs/44 (FF5
+rate 20 on 128 of 134 sites, depth 195); docs/50 (FF6 depth 18 dominant); docs/43 (NES env 7 = ⅔ of
+uses). These are *defaults*, overridable per song; the source's own values win whenever the target
+can express them within its measured law.
+
+## 7. Fixtures and how to regenerate everything
+
+```powershell
+# PS1: build the sweeps and trace them (real driver, headless)
+python tools/lfo_oracle/make_ff7_lfo_fixture.py --template "FF7PSF/105 Tifa's Theme.minipsf" --out scratch/lfo
+python tools/lfo_oracle/make_ff8ff9_fixtures.py --game ff8   # (and --game ff9)
+# trace: psf_spu_trace.exe scratch/lfo/<fixture> <out.jsonl> 70
+```
+
+SNES/NES fixtures go through the Mesen rig (docs/47 §3.1 safety rules; tools/mesen_launch.ps1) and
+the custom-ROM toolchain (tools/make_ff5_rom_songs.py family) — **[to be added as measured]**.
+
+## 8. Open items ledger
+
+| # | item | what settles it |
+|---|---|---|
+| U-1 | FF7 tremolo bit-7 mode; tremolo delay restart | one fixture each |
+| U-2 | FF7/FF8 pan law table (exact pan swing shape) | extract `panLaw[256]` from the driver image |
+| U-3 | FF8 forms 0/13/14/15 exact data; FF9 E4/E5/E6 semantics | confirmation fixtures (this round, §2) / FF9 driver disassembly |
+| U-4 | FF6 absolute LFO step constant + the 3.366× timer conflict | Mesen fixture with a known-rate vibrato song |
+| U-5 | FF4/FF5 tremolo and pan-LFO laws | Mesen fixtures |
+| U-6 | NES FF2 audible trace + the 24-frame-delay off-by-one | Mesen APU trace of an FF2 song |
+| U-7 | FF7 sequencer tick 25/24 factor mechanism | driver tick-accumulator disassembly |
