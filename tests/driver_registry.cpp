@@ -74,7 +74,11 @@ int main() {
   // MEASURED, before this line changed: the ROM lists 77 songs, `--snes-song 0` and `--snes-song 55` both
   // import at exit 0, all 77 convert and encode, and all 77 build a sample bank whose 1109 named programs
   // resolve. `Current` means "this build plays it", which is now the case.
-  Check(currentCount == 4, "four drivers are marked Current: FF7, FF4, FF5 and FF6");
+  // SIX, NOT FOUR: FF8 AND FF9 ARE CURRENT NOW (2026-10-18). Their input drivers have imported their whole
+  // corpora for rounds, and this round added the OUTPUT drivers: a converted song can be exported as a
+  // VERSION_3_1 MiniPSF (ff8.psflib) or a self-contained VERSION_3_2 PSF, verified by exporting and
+  // re-importing the result (docs/85). The status now says what the build does in both directions.
+  Check(currentCount == 6, "six drivers are marked Current: FF7, FF4, FF5, FF6, FF8 and FF9");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff4")->status == DriverStatus::Current,
         "FF4 is Current, because this build really does open FF4 music");

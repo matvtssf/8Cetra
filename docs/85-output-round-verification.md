@@ -67,6 +67,15 @@ fills every positive gap with explicit rests in ≤256-tick chunks. Post-fix: ex
 (`--report` with `--play` prints `spuChannels lit=5/24 mask=0x00001F` in ff9 mode and `mask=0x000F80` in ff7
 mode for the same song/time — a machine-readable echo of the same fact.)
 
+## 3a. The catalogue rows are Current now
+
+core/include/akseq/config/driver.h marks f8 and f9 DriverStatus::Current. That is what makes them
+selectable in the Song Info driver change and why the Export dialog's Output-driver list offers them (the list
+is built from the plugin registry, but the session driver it is seeded with needs a selectable catalogue row).
+The evidence for the flip is this document's section 2: both writers were exercised end to end on the user's
+own containers and their output re-imported with matching notes/length. 	ests/driver_registry.cpp now asserts
+**six** Current drivers (FF7, FF4, FF5, FF6, FF8, FF9) instead of four, and the comment there records why.
+
 ## 4. Test and build evidence
 
 | Check | Result |

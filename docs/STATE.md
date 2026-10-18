@@ -70,14 +70,18 @@ Landed so far (commits `a342219`, `ef37b6b`):
   self-contained file around it);
 - the Export dialog's output-driver selector over `driver::outputDrivers()` and the dispatch in `exportPsfTo`.
 
-In flight (do not assume done until the commits and the verification doc say so): the dynamic
-channel-priority allocator in the Player, and the FF8/FF9 effect map + V3.x encoder + output drivers. The
-capability table (`config/driver.h`) still marks FF8/FF9 `Future` and stays that way until their output paths
-are verified; the dialogs filter on it.
+The round is IMPLEMENTED AND VERIFIED (docs/85 is the verification companion). Commits: the plugin contract
+and adapters (`a342219`), the VU/driver-policy shell work (`ef37b6b`), the FF8/FF9 effect map + encoder +
+output drivers (`e8bb0eb`), the dynamic channel-priority allocator with its 205-check test (`53cc82a`), and the
+export path end to end (`5057798`: `driver::writePsf`, the Export dialog's output-driver selector, the
+`--output-driver`/`--driver-base` headless seam, and the measured timing fix in the V3.x writer).
+`config/driver.h` marks FF8 and FF9 `Current` in both directions.
 
 Not in this round: dynamic `.dll` plugin loading, a richer interchange model, FF8/FF9 instrument key-split
-rebuild on export (converted songs export one articulation per program), and drum-kit translation for native
-FF7 sources.
+rebuild on export (converted songs export one articulation per program), drum-kit translation for native FF7
+sources, and carrying `FE 10/11/1D/1E` through the FF9 importer (the Player's reserved-voice cursor is
+implemented and app-wired; the importer drops those ops today, so a retail FF9 song cannot exercise it
+end-to-end yet — scheduled as its own follow-up).
 
 ## Verification bar
 

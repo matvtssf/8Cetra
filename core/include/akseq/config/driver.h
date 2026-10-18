@@ -54,10 +54,13 @@
 // FF8's and FF9's entries below therefore carry the version their music is actually encoded in, which
 // is what makes "migrate the driver" a real operation rather than a label change.
 //
-// WHAT IS NOT CLAIMED. The channel-priority mechanism itself — the alternation that lets an ADSR
-// release ring out, and FF8/FF9's lowest-priority allocation — is recorded here as a CAPABILITY of
-// each driver and as a TODO, NOT as implemented behaviour. Nothing in `core/` allocates voices by
-// priority yet. Naming the flag is what stops the UI from implying otherwise.
+// THE CHANNEL-PRIORITY MECHANISM IS IMPLEMENTED NOW (2026-10-18). FF8/FF9's lowest-priority allocation —
+// lowest free voice, else steal the smallest live ENVX, else drop — runs in the Player when the session's
+// output driver asks for it (`ChannelAllocation::LowestPriority`), with FF9's reserved-voice cursor behind
+// `PlayerOptions::reservedVoiceCursor`; FF7 stays `OneToOne`. FF8 and FF9 also gained OUTPUT drivers this
+// round (VERSION_3_1 MiniPSF / self-contained VERSION_3_2 PSF), so their rows are `Current` in both
+// directions. Evidence: docs/78, docs/82, docs/83 and docs/85. The per-note release ALTERNATION of FF7's own
+// 1:1 driver (`OneToOneWithReleaseAlternation`) remains unimplemented and is still named as such.
 //
 // THIS PARAGRAPH USED TO SAY "the player maps one track to one voice", AND THAT IS NO LONGER TRUE OF
 // THE WHOLE TRACK. FF7's own `0xF4 OverlayVoiceOn` makes a track sound on TWO voices at once — its own
@@ -289,13 +292,16 @@ inline constexpr MusicSystemDriver kDrivers[] = {
      ChannelAllocation::OneToOneWithReleaseAlternation, {24, 512u * 1024u, 24}, true, true, true},
 
     // FF8 AND FF9 ARE THE MULTISAMPLE GENERATION, and that is the one capability row that separates them
-    // from FF7 here: VERSION_3_x instruments carry several samples with key regions, so the high notes a
-    // one-sample driver must bake a ProgramChange for are just notes there. See the field's comment; the
-    // import cannot use this yet because neither driver is implemented, and docs/60 §5 keeps the note.
-    {"ff8", "driver.title.ff8", AkaoVersion::V3_1, DriverStatus::Future,
+    // from FF7: VERSION_3_x instruments carry several samples with key regions, so the high notes a
+    // one-sample driver must bake a ProgramChange for are just notes there. Both rows are `Current` in BOTH
+    // directions now: their input drivers cover their retail corpora (1,696 FF9 tracks, docs/71; the FF8
+    // corpus, docs/63) and this round added their output writers — a converted song exports as a VERSION_3_1
+    // MiniPSF or a self-contained VERSION_3_2 PSF, verified by exporting and re-importing the result
+    // (docs/85). The Player's dynamic allocator is what their `LowestPriority` row selects.
+    {"ff8", "driver.title.ff8", AkaoVersion::V3_1, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},
 
-    {"ff9", "driver.title.ff9", AkaoVersion::V3_2, DriverStatus::Future,
+    {"ff9", "driver.title.ff9", AkaoVersion::V3_2, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false, false, true},
 
     // THE NES/SNES LINE. FF1 and FF2 first appeared on the Famicom/NES, where the 2A03 gives three
