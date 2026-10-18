@@ -549,6 +549,17 @@ The measured rows disagree about what a vibrato *is*, and the disagreement is no
 
 ## 9. The candidate BASE SET: the PS1 common vibrato LFO types 0-15
 
+> **CORRECTED 2026-10-18 (docs/82 §1.2, the measured audit).** The reconciliation this section
+> demands is **done**: the driver's own pointer table (driver image 0x3ADCC in the FF7 psflib)
+> aliases 0x0D/0x0F → 0x09 and 0x0E → 0x08, so there are 13 tables and no missing three. The badge
+> chart has been regenerated from that state: 0D/0E/0F are drawn as their alias targets, FF5's badge
+> is MEASURED (docs/58: a bipolar two-level square → shape 01, replacing the amber "reported shape
+> 00"), FF6 arrives (docs/50: a phase-accumulator triangle → shape 09), and FF7's census gains
+> shapes 3 and 0x0C (the noise form IS used — five sites in the uncapped census). FF2/FF3's vibrato
+> badges now map to shape 03: the hardware trace in docs/43 shows the period alternating base−1/base,
+> an up-only square. The one table data delta found: form 00's ramp was missing its leading +8191
+> (fixed in lfo_forms.h; the loop pair was already right).
+
 **Proposal from the user, recorded not implemented:** *"It looks like FF7 and FF8's vibratos look the same
 based on BRR890's twitter post, so maybe we should use that as our 'base modulator' reference that all games
 need to link to?"* The chart itself is now kept with this document at

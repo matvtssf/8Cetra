@@ -6,13 +6,14 @@
 # badge per driver that uses that shape, showing THAT DRIVER'S OWN index for it.
 #
 # Two rules the badges follow, because a reference chart that overstates is worse than none:
-#   * a badge is marked MEASURED only when we measured or counted it ourselves (FF7's census, FF4's Mesen
-#     captures); a badge that came from the user's knowledge or an external chart is marked REPORTED;
+#   * a badge is marked MEASURED only when we measured or counted it ourselves (FF7's census, FF4's and
+#     FF5's hardware traces); a badge that came from the user's knowledge or an external chart is marked
+#     REPORTED (none remains - 2026-10-18's audit measured the last one);
 #   * a badge may also be marked DRIVER-READ when the mapping comes from reading the source system's own
-#     driver/data this session (the FF2/FF3 NES engines, docs/37/38) - stronger than a report, weaker
-#     than a measurement, so it gets its own colour rather than borrowing one;
-#   * a panel we cannot draw is drawn as a placeholder saying why, not omitted silently - the external chart
-#     lists 16 types, our extraction has 13, and the difference is a reading task (docs/32 section 9).
+#     driver/data (the FF2/FF3 NES engines, docs/37/38/43) - stronger than a report, weaker than a
+#     measurement, so it gets its own colour rather than borrowing one;
+#   * the 13-vs-16 placeholder question is CLOSED (docs/82 section 1.2): the driver's own pointer table
+#     aliases 0x0D/0x0F -> 0x09 and 0x0E -> 0x08, so those three panels are drawn from their targets.
 #
 # Run: python tools\make_modulator_badges.py
 import math
@@ -50,32 +51,46 @@ F_TYPE = font(13)
 F_BADGE = font(12)
 F_TINY = font(11)
 
-# WHICH DRIVER USES WHICH SHAPE, and the driver's own index for it.
-# FF7: counted from the converter's own census, which found vibrato shapes 6, 1, 5, 0, 0x0A and tremolo
-#      6, 0, 5, 0x0A (lfo_forms.h's header comment, docs/10 section 10.4).
-# FF8: the external chart shows the same table; we hold no FF8 data, so it is noted in the footer only.
+# WHICH DRIVER USES WHICH SHAPE, and the driver's own index for it. Updated 2026-10-18 from the
+# measured audit (docs/82): the 13-vs-16 question is CLOSED (the driver's own pointer table aliases
+# 0x0D/0x0F -> 0x09 and 0x0E -> 0x08, so 13/14/15 are DRAWN as their alias targets), FF5's badge is
+# now MEASURED (docs/58's register trace: a bipolar two-level square, which is this base set's
+# shape 01 - the old amber "reported shape 00" predates that measurement), FF6 arrives (docs/50:
+# its LFO is a phase-accumulator TRIANGLE, mapping to shape 09 - the only driver in the set with no
+# pan LFO and a vibrato whose rate law divides by its own depth operand), and FF7's census gains
+# shape 3 and the noise form 0x0C (the full uncapped census: 6 x1065, 1 x13, 3 x14, 5 x14, 0 x1,
+# 0x0A x2, 0x0C x5 - docs/10 section 10.4).
+# FF7: counted from the converter's own census (docs/10 section 10.4), measured.
+# FF8: shapes 1-12 share FF7's tables byte for byte (docs/64 section 8.4); its exclusive 0/13/14/15
+#      are noted in the footer only.
 # FF4: measured on the hardware - its vibrato is unipolar upward, which is this base set's shape 2, and the
-#      converter now emits 2 for it (docs/24 section 13, docs/17 section 17.9.58).
-# FF5: the user reports shape 00. We have no FF5 data, so the badge says REPORTED.
+#      converter now emits 2 for it with a loop-aware rate code (docs/24 section 13, docs/82).
+# FF5: MEASURED (docs/58, cartridge): the vibrato is a bipolar two-level square -> shape 01; the
+#      converter emits 1 in replace mode.
 # FF2/FF3 (NES): the drivers have NO shape indices - every modulator is software - so these badges are the
-#      MAPPING to the closest base shape, written with an arrow. FF2/FF3 vibrato is a square wave in
-#      period-offset space (docs/37 section 3.2, docs/38 section 4.1) -> shape 01; FF2/FF3 tremolo is a
-#      unipolar-down square in level space (FF2's is written longhand in its volume envelopes, docs/37
-#      section 3.1; FF3's loops in its sustain/release tables, docs/38 section 4.2) -> shape 05; FF1 has
-#      NO vibrato at all and its tremolo is a level-space triangle riding a decay (docs/36 section 5)
-#      -> shape 09. Evidence class: DRIVER-READ (read from the engines' own data this session, not
-#      measured).
+#      MAPPING to the closest base shape, written with an arrow. The audible vibrato is an UP-ONLY
+#      square: the envelope deltas (-1 then +1) land on the period low byte's running value, so the
+#      period alternates base-1/base (measured in docs/43's APU trace of FF3 Battle 2: $7D/$7E
+#      alternation) -> shape 03. FF2's own audio is untraced, so its badge stays DRIVER-READ; FF3's
+#      is measured. Tremolo is a unipolar-down square in level space -> shape 05. FF1 has NO vibrato
+#      and its tremolo is a level-space triangle riding a decay (docs/36 section 5) -> shape 09.
 BADGES = {
-    0: [("FF7", "00", True), ("FF5", "00", False)],
-    1: [("FF7", "01", True), ("FF2", "\u219201", "read"), ("FF3", "\u219201", "read")],
+    0: [("FF7", "00", True)],
+    1: [("FF7", "01", True), ("FF5", "\u219201", True), ("FF2", "\u219201", "read")],
     2: [("FF4", "02", True)],
+    3: [("FF7", "03", True), ("FF3", "\u219203", True), ("FF2", "\u219203", "read")],
     5: [("FF7", "05", True), ("FF2", "\u219205", "read"), ("FF3", "\u219205", "read")],
     6: [("FF7", "06", True)],
-    9: [("FF1", "\u219209", "read")],
+    9: [("FF1", "\u219209", "read"), ("FF6", "\u219209", "read")],
     10: [("FF7", "0A", True)],
+    12: [("FF7", "0C", True)],
 }
-# The external chart's three highest types; our extraction stops at 0x0C, so they are placeholders.
-ALIASES = {13: "external chart +0x358", 14: "external chart +0x2D0", 15: "external chart +0x358"}
+# The driver's own index table ALIASES three entries (pointer table at driver image 0x3ADCC, docs/82
+# section 1.2): 13 and 15 render form 09's triangle, 14 renders form 08's ramped triangle. They are
+# drawn from the alias target with an alias label, not as placeholders.
+ALIAS_DRAW = {13: (0x09, "ALIAS of 09 (driver pointer table)"),
+              14: (0x08, "ALIAS of 08 (driver pointer table)"),
+              15: (0x09, "ALIAS of 09 (driver pointer table)")}
 
 
 def parse_forms(path):
@@ -124,17 +139,23 @@ def main():
         cy = 96 + (slot // cols) * cell_h
         panel = (cx + 6, cy, cx + cell_w - 14, cy + cell_h - 14)
         d.rounded_rectangle(panel, radius=6, fill=PANEL, outline=GRID)
-        if slot not in forms:
+        alias_note = None
+        draw_slot = slot
+        if slot not in forms and slot in ALIAS_DRAW:
+            draw_slot, alias_note = ALIAS_DRAW[slot]
+        if draw_slot not in forms:
             d.text((panel[0] + 12, panel[1] + 10), "type %02X" % slot, font=F_TYPE, fill=PLACEHOLDER)
-            why = ALIASES.get(slot, "not in this repository's extraction")
-            d.text((panel[0] + 12, panel[1] + 34), "PLACEHOLDER - %s" % why, font=F_TINY, fill=PLACEHOLDER)
-            d.text((panel[0] + 12, panel[1] + 52),
-                   "docs/32 section 9: reconcile 13 vs 16 before any driver links to an index.",
-                   font=F_TINY, fill=DIM)
+            d.text((panel[0] + 12, panel[1] + 34), "PLACEHOLDER - not in this repository's extraction",
+                   font=F_TINY, fill=PLACEHOLDER)
             continue
 
-        source, count, loop, values = forms[slot]
-        d.text((panel[0] + 12, panel[1] + 8), "type %02X   (%s)" % (slot, source), font=F_TYPE, fill=INK)
+        source, count, loop, values = forms[draw_slot]
+        title = "type %02X   (%s)" % (slot, source)
+        if alias_note:
+            title = "type %02X   = type %02X" % (slot, draw_slot)
+        d.text((panel[0] + 12, panel[1] + 8), title, font=F_TYPE, fill=INK)
+        if alias_note:
+            d.text((panel[0] + 12, panel[1] + 30), alias_note, font=F_TINY, fill=(120, 150, 220))
         badge_x = panel[0] + 12
         for label, index, measured in BADGES.get(slot, []):
             badge_x += badge(d, badge_x, panel[1] + 26, label, index, measured) + 6
@@ -156,15 +177,17 @@ def main():
         d.text((panel[2] - 210, panel[1] + 8), "amp 0..%d, %d steps, loop at %d" % (hi, count, loop),
                font=F_TINY, fill=DIM)
 
-    d.text((20, height - 46), "FF8 shares this table with FF7 (external chart). The FF1/FF2/FF3 NES badges are "
-                              "MAPPINGS read from those engines' own data (docs/36/37/38), not measurements; "
-                              "FF1 has no vibrato at all, and FF2's data never uses a looping volume envelope.",
+    d.text((20, height - 46), "FF8 shares shapes 1-12 with FF7 byte for byte (docs/64 section 8.4); its exclusive "
+                              "0/13/14/15 are not drawn here. The FF1/FF2/FF3 NES badges are MAPPINGS read from those "
+                              "engines' own data (docs/36/37/38/43); FF1 has no vibrato at all.",
            font=F_SUB, fill=DIM)
-    d.text((20, height - 26), "Sources: docs/24 section 13 (FF4, Mesen 2 MCP), docs/10 section 10.4 and "
-                              "lfo_forms.h's header (FF7's census), docs/32 section 9 (the base-set proposal).",
+    d.text((20, height - 26), "Sources: docs/82 (the measured LFO oracle: the pointer-table aliases, FF5's measured "
+                              "square, FF7's full census), docs/24 section 13 (FF4, Mesen 2 MCP), docs/10 section 10.4 "
+                              "(FF7's census), docs/32 section 9 (the base-set proposal).",
            font=F_SUB, fill=DIM)
     img.save(OUT)
-    print("wrote %s (%d shapes drawn, %d placeholders)" % (OUT, len(forms), 16 - len(forms)))
+    drawn = sum(1 for slot in range(16) if slot in forms or slot in ALIAS_DRAW)
+    print("wrote %s (%d panels drawn, %d of them alias panels)" % (OUT, drawn, len(ALIAS_DRAW)))
 
 
 if __name__ == "__main__":

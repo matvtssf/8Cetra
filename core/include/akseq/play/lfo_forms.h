@@ -18,7 +18,7 @@
 // That single rule reproduces every form's intent:
 //
 //   FORM_01  square        control at  2, N = -2   -> loops from 0    (both entries)
-//   FORM_00  staircase     control at  7, N = -2   -> loops from 5    (the last two, at full scale)
+//   FORM_00  staircase     control at  8, N = -2   -> loops from 6    (the last two, at full scale)
 //   FORM_09  triangle      control at 16, N = -16  -> loops from 0    (the whole cycle)
 //   FORM_08  triangle      control at 64, N = -16  -> loops from 48   (the LAST sub-cycle only)
 //   FORM_06  sine          control at 160, N = -39 -> loops from 121  (the LAST sub-cycle only)
@@ -33,8 +33,10 @@
 // is not established, and is listed as unknown in docs/10.
 //
 // NOT CARRIED: index 0x0C is a 256-entry pseudo-random noise form. It is the only non-deterministic
-// one and it is NOT USED by any FF7 song - the observed vibrato shapes are 6, 1, 5, 0 and 0x0A, and
-// tremolo 6, 0, 5, 0x0A. It is reported as absent rather than approximated with something plausible.
+// one. CARRIED AS OF 2026-10-18 - this comment used to say it was unused by any FF7 song, but the
+// full census (docs/10 section 10.4, re-run uncapped) counts shape 12 (= 0x0C) at FIVE sites, beside
+// vibrato 6 (x1065), 1, 3, 5, 0 and 0x0A. The deterministic table renders the same pseudo-random
+// sequence every time, which is what the driver's own data does too.
 
 #ifndef AKSEQ_PLAY_LFO_FORMS_H
 #define AKSEQ_PLAY_LFO_FORMS_H
@@ -62,8 +64,8 @@ struct LfoForm {
 };
 
 inline constexpr std::int16_t LFO_FORM_00[] = {
-    -0x1FFF, 0x3FFF, -0x3FFF, 0x5FFF, -0x5FFF, 0x7FFF, -0x7FFF, 0x0000,
-    0x0000, -0x0002,
+    0x1FFF, -0x1FFF, 0x3FFF, -0x3FFF, 0x5FFF, -0x5FFF, 0x7FFF, -0x7FFF,
+    0x0000, 0x0000, -0x0002,
 };
 
 inline constexpr std::int16_t LFO_FORM_01[] = {
@@ -196,7 +198,7 @@ inline constexpr std::int16_t LFO_FORM_0C[] = {
 
 
 // One object per form, so the aliases in the index table below are the SAME object.
-inline constexpr LfoForm kForm00{LFO_FORM_00, 10, 5};
+inline constexpr LfoForm kForm00{LFO_FORM_00, 11, 6};
 inline constexpr LfoForm kForm01{LFO_FORM_01, 5, 0};
 inline constexpr LfoForm kForm02{LFO_FORM_02, 10, 5};
 inline constexpr LfoForm kForm03{LFO_FORM_03, 6, 1};
@@ -236,7 +238,8 @@ inline constexpr int kLfoFormCount = 16;
   }
 }
 
-// Whether a form is one this build carries. 0x0C is the noise form and is not carried.
+// Whether a form is one this build carries. All 13 tables are carried; the noise form 0x0C renders
+// its (deterministic) 256-entry sequence.
 [[nodiscard]] inline bool lfoFormAvailable(unsigned index) noexcept {
   return lfoForm(index) != nullptr;
 }

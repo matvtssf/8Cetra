@@ -55,8 +55,9 @@ int main() {
     check(lfoForm(0x0E) == lfoForm(0x08), "0x0E aliases 0x08");
     check(lfoForm(0x0F) == lfoForm(0x09), "0x0F aliases 0x09");
     check(lfoForm(0x0D) != lfoForm(0x08), "and 0x0D is not 0x08");
-    // Every shape index that occurs in the FF7 set must be carried: vibrato 6, 1, 5, 0, 0x0A.
-    for (unsigned i : {6u, 1u, 5u, 0u, 0xAu}) {
+    // Every shape index that occurs in the FF7 set must be carried: vibrato 6, 1, 3, 5, 0, 0x0A and
+    // 0x0C (the full uncapped census, docs/10 section 10.4 - 0x0C is the noise form at five sites).
+    for (unsigned i : {6u, 1u, 3u, 5u, 0u, 0xAu, 0xCu}) {
       check(lfoFormAvailable(i), "shape " + std::to_string(i) + " used by FF7 is available");
     }
   }

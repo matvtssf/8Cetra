@@ -100,8 +100,9 @@ def draw_forms(forms, path):
                               "the loop runs from the marked step. The SIGN comes from how a driver applies "
                               "the form, which is why", font=F_SUB, fill=DIM)
     d.text((20, height - 28), "FF4's unipolar vibrato is converted to shape 2 for FF7 rather than to shape 0 "
-                              "(docs/24 section 13, docs/32). FF7 songs' own observed shapes are 6, 1, 5, 0 "
-                              "and 0x0A for vibrato, and 6, 0, 5, 0x0A for tremolo.", font=F_SUB, fill=DIM)
+                              "(docs/24 section 13, docs/32), on a LOOP-AWARE rate code (docs/82: shape 2's "
+                              "2-entry loop is part of the rate law). FF7 songs' own observed shapes are 6, 1, "
+                              "3, 5, 0, 0x0A and 0x0C for vibrato, and 6, 0, 5, 0x0A for tremolo.", font=F_SUB, fill=DIM)
     img.save(path)
     return path, len(forms)
 
@@ -166,8 +167,9 @@ def draw_ff4(path):
            font=F_TINY, fill=ACCENT2)
     d.text((box[0] + 10, box[3] - 38), "rate law  f = 107 / (operand2 >> 1) Hz   (r = 50 -> 4.29 Hz, "
                                        "period 14 frames)", font=F_TINY, fill=INK)
-    d.text((box[0] + 10, box[3] - 20), "delay = operand1 + 1 frames (60.10/s)      cadence: one LFO step "
-                                       "every 2 driver ticks", font=F_TINY, fill=INK)
+    d.text((box[0] + 10, box[3] - 20), "delay = operand1 + 1 SEQUENCE TICKS (not frames - docs/32's "
+                                       "2026-10-16 correction)   cadence: one LFO step every 2 driver ticks",
+           font=F_TINY, fill=INK)
 
     # ---- tremolo and pan, schematic ----------------------------------------------------------------
     ty = 516
@@ -223,7 +225,16 @@ def main():
         written.append(draw_forms(forms, os.path.join(OUT, "ff7-lfo-forms.png")))
     else:
         print("no LFO forms parsed - check the header's layout")
-    written.append((draw_ff4(os.path.join(OUT, "ff4-modulators.png")), None))
+    # The FF4 panel needs the Mesen capture, which lives in gitignored scratch/ and moves with the
+    # rig. Missing capture: SKIP with that named reason rather than crashing - the existing PNG
+    # stays (note: its delay text predates docs/32's ticks correction until a re-capture regenerates
+    # it; docs/82 carries the correct law meanwhile).
+    capture = os.path.join(ROOT, "scratch", "mesen_rydia.tsv")
+    if os.path.exists(capture):
+        written.append((draw_ff4(os.path.join(OUT, "ff4-modulators.png")), None))
+    else:
+        print("SKIP ff4-modulators.png: scratch/mesen_rydia.tsv is absent (the Mesen capture is "
+              "gitignored scratch material); the existing PNG is kept as-is")
     for item in written:
         print("wrote %s (%s)" % (item[0], item[1] if item[1] is not None else "ff4"))
 
