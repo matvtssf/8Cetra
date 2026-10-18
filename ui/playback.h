@@ -211,6 +211,13 @@ class Playback {
   // The rate the engine is rendering at. Equal to `audioOutputDesc().sampleRate` except when that is 0
   // ("the ASIO driver's own"), which is resolved to a concrete number here.
   [[nodiscard]] unsigned audioSampleRate() const { return audioRate_; }
+  // THE RENDER QUALITY THE PREFERENCE ASKS FOR, as the Player's own enum. One place translates the
+  // device setting into the synthesis setting, so playback, auditions and export cannot disagree about
+  // which rendering path the user chose.
+  [[nodiscard]] akseq::play::RenderQuality renderQuality() const {
+    return audioDesc_.quality == akseq::audio::AudioQuality::High ? akseq::play::RenderQuality::High
+                                                                  : akseq::play::RenderQuality::Faithful;
+  }
   // The one-line description of the running stream, for the pane and the transport.
   [[nodiscard]] std::string describeAudioStream() const;
 

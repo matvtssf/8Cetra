@@ -4790,6 +4790,13 @@ void MainWindow::onExportWav(double lengthSeconds, double fadeSeconds) {
   state.gain = gain_;
   state.pan = pan_;
   state.reverbBypassed = reverbBypassed_;
+  // ...AND THE QUALITY, so the file sounds like the monitor. The export is the artefact that outlives
+  // the session, which makes it the most important consumer of the High quality path.
+  state.quality = playback_.renderQuality();
+  // The reverb level travels with it too: the export is rendered by a Player of its own, so anything
+  // the monitor applies through PlayerOptions has to be handed over here or the file is a different
+  // mix from what the user heard.
+  state.reverbWetPercent = playback_.reverbWetPercent();
 
   QString error;
   reportIoResult(this, statusBar(),

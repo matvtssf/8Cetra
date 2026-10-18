@@ -28,9 +28,12 @@
 #define AKSEQ_CHIP_SPU_REVERB_H
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+#include "akseq/chip/spu_sinc.h"
 
 namespace akseq::chip::spu {
 
@@ -176,6 +179,14 @@ inline constexpr std::size_t kReverbPresetCount = sizeof(kReverbPresets) / sizeo
 // THE DOWNSAMPLE FILTER IS A GUESS and is marked as one in docs/08: Corlett's own eight coefficients,
 // which he states are his approximation because he could not derive the SPU's bandlimiting. Everything
 // downstream of it is his algorithm, which is why this is a port and not a reconstruction.
+//
+// THE WET OUTPUT IS A ZERO-ORDER HOLD BY DEFAULT, and that is both what the hardware does and the
+// likely cause of the harshness a listener hears on the tail. The unit produces one stereo value per
+// 22050 Hz step; the hardware emits each value for two 44100 Hz samples, which images the tail at
+// 22050-f for every component f - a bright, metallic ring that is *not* part of the room, and at full
+// wet it is mixed into every note. `setHighQuality(true)` (the High render quality) replaces the hold
+// with the windowed-sinc reconstruction in spu_sinc.h, evaluated at the exact fractional step
+// position; the hardware behaviour remains the default so faithful renders stay bit-identical.
 class SpuReverb {
  public:
   // `sampleRate` is the host rate; the reverb itself always runs at 22050.
@@ -241,9 +252,30 @@ class SpuReverb {
       stepAccumulator_ -= 1.0;
       step();
     }
+    if (highQuality_) {
+      interpolateWet(outLeft, outRight);
+      return;
+    }
     *outLeft = outLeft_ * static_cast<float>(wet_ * wetPercent_);
     *outRight = outRight_ * static_cast<float>(wet_ * wetPercent_);
   }
+
+  // THE HIGH-QUALITY WET PATH: replace the zero-order hold with a windowed-sinc reconstruction.
+  //
+  // The step that produced `outLeft_`/`outRight_` happened at the START of this output sample, so the
+  // current output time is `stepAccumulator_` of the way from the PREVIOUS step to this one. A
+  // one-step delay is therefore unavoidable (the interpolation needs samples on both sides), and it
+  // is 45 microseconds - far below any audible latency.
+  //
+  // The 16-tap kernel (kReverbSincTaps) is evaluated at the fractional step position, which removes
+  // the images the hold leaves: at 22050 Hz a hold puts an image of every component f at 22050-f, i.e.
+  // right across the audible band for a bright tail. The kernel is centred eight steps behind the
+  // newest value, which is where the 0.36 ms of latency comes from.
+  void setHighQuality(bool on) noexcept {
+    highQuality_ = on;
+    resetWetHistory();
+  }
+  [[nodiscard]] bool highQuality() const noexcept { return highQuality_; }
 
   void reset() noexcept {
     std::fill(buffer_.begin(), buffer_.end(), 0);
@@ -371,8 +403,42 @@ class SpuReverb {
     const std::int32_t wetR = (get(mixDestA1) + get(mixDestB1)) / 3;
     outLeft_ = static_cast<float>(wetL) / 32768.0f;
     outRight_ = static_cast<float>(wetR) / 32768.0f;
+    // Keep the wet history the high-quality reconstruction reads, in the same units it reconstructs
+    // (16-bit samples, exactly what the algorithm produced).
+    wetHistoryL_[wetWrite_] = static_cast<std::int16_t>(std::clamp(wetL, -32768, 32767));
+    wetHistoryR_[wetWrite_] = static_cast<std::int16_t>(std::clamp(wetR, -32768, 32767));
+    wetWrite_ = (wetWrite_ + 1) % kReverbSincTaps;
 
     addr_ = (addr_ + 2) & 0x3FFFF;
+  }
+
+  // THE WET RECONSTRUCTION. The kernel is centred on the sample eight steps behind the newest (see
+  // the tap-count note in spu_sinc.h), and the fractional position is `stepAccumulator_`: the time
+  // from the previous step to the one just taken.
+  void interpolateWet(float* outLeft, float* outRight) noexcept {
+    std::array<std::int16_t, kReverbSincTaps> windowL{};
+    std::array<std::int16_t, kReverbSincTaps> windowR{};
+    for (unsigned t = 0; t < kReverbSincTaps; ++t) {
+      // Oldest first: `wetWrite_` is the slot the next step will overwrite, i.e. the oldest of the
+      // sixteen retained steps.
+      const std::size_t slot = (wetWrite_ + t) % kReverbSincTaps;
+      windowL[t] = wetHistoryL_[slot];
+      windowR[t] = wetHistoryR_[slot];
+    }
+    const double fraction = std::clamp(stepAccumulator_, 0.0, 1.0);
+    const unsigned phase =
+        static_cast<unsigned>(fraction * static_cast<double>(kReverbSincPhases)) & (kReverbSincPhases - 1);
+    const SincTable<kReverbSincPhases, kReverbSincTaps, kReverbSincHalf>& bank = reverbSincBank();
+    const std::int32_t left = bank.apply(phase, windowL.data());
+    const std::int32_t right = bank.apply(phase, windowR.data());
+    *outLeft = static_cast<float>(left) / 32768.0f * static_cast<float>(wet_ * wetPercent_);
+    *outRight = static_cast<float>(right) / 32768.0f * static_cast<float>(wet_ * wetPercent_);
+  }
+
+  void resetWetHistory() noexcept {
+    wetHistoryL_.fill(0);
+    wetHistoryR_.fill(0);
+    wetWrite_ = 0;
   }
 
   const ReverbPreset* preset_ = nullptr;
@@ -389,6 +455,14 @@ class SpuReverb {
   // The user's scale on top of `wet_`. 1.0 is the shipped behaviour; see setWetPercent.
   double wetPercent_ = 1.0;
   bool enabled_ = false;
+
+  // THE HIGH-QUALITY WET PATH. Off by default, so a faithful render is bit-identical to what the
+  // hardware does (a two-sample hold per 22050 Hz step). When on, the last sixteen wet values are
+  // kept and a windowed-sinc kernel reconstructs the output at the exact fractional step position.
+  bool highQuality_ = false;
+  std::array<std::int16_t, kReverbSincTaps> wetHistoryL_{};
+  std::array<std::int16_t, kReverbSincTaps> wetHistoryR_{};
+  std::size_t wetWrite_ = 0;
 };
 }  // namespace akseq::chip::spu
 

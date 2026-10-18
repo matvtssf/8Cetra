@@ -53,11 +53,24 @@
 #include "akseq/chip/spu_noise.h"
 #include "akseq/chip/spu_pitch.h"
 #include "akseq/chip/spu_rate.h"
+#include "akseq/chip/spu_sinc.h"
 
 namespace akseq::chip::spu {
 
 inline constexpr std::size_t kVoiceCount = 24;
 inline constexpr std::size_t kRamBytes = 1024u * 1024u;
+
+// HOW A VOICE RECONSTRUCTS ITS SIGNAL BETWEEN DECODED SAMPLES.
+//
+// `Hardware` is the SPU's own 4-point Gaussian (spu_gauss.h): bit-faithful, and the reason a high
+// note has the gritty edge the original games have. It is the default, so every existing render and
+// test is unchanged.
+//
+// `Sinc` is the reconstruction filter of spu_sinc.h: a 48-tap Blackman-windowed sinc, about 70 dB
+// down in its stopband. It needs the samples BEFORE and AFTER the current position, which the voice
+// keeps by holding the previous block's tail and decoding the next block one step ahead; a voice in
+// this mode therefore costs one extra block decode per block. Requested by RenderQuality::High.
+enum class Interpolation { Hardware = 0, Sinc = 1 };
 
 // SPU RAM is not on the CPU bus; a caller loads sample data through this interface. The default
 // implementation is a plain vector, which keeps every test fixture-free and deterministic.
@@ -127,6 +140,28 @@ struct Voice {
   std::array<std::int16_t, 3> blockTail{};  // last 3 decoded samples, becomes preHistory next block
   bool hasBlockTail = false;
 
+  // --- WIDE RECONSTRUCTION WINDOW, for Interpolation::Sinc only -------------------------------
+  //
+  // The 48-tap sinc reads 24 samples before and 23 after the position. Three samples of history
+  // (the Gaussian's window) are nowhere near enough, so a Sinc voice keeps more:
+  //
+  //   prior24_  the previous block's last 24 decoded samples (zeros before the first block, which
+  //             is what the interpolation window should say at a note's start — the same rule that
+  //             makes preHistory start at zero rather than at a stale note's tail)
+  //   ahead24_  the FIRST 24 samples of the NEXT block, decoded one step early so the kernel has
+  //             samples on the future side without delaying the voice
+  //
+  // The lookahead is the only extra cost, and only for a voice in this mode: one block decode per
+  // 28 output samples. It changes no state of the voice itself — the decode uses a COPY of the
+  // filter history and the repeat address is read, never advanced.
+  std::array<std::int16_t, kSincHalfTaps> prior24_{};
+  std::array<std::int16_t, kSincHalfTaps> ahead24_{};
+  bool hasAhead = false;
+  // THE STEP THAT MOVED THIS VOICE HERE, kept for the sinc bank's band choice: the kernel depends on
+  // how fast the source is being read, not on where the read position happens to be. Set by
+  // advanceTick (the register, or the register after pitch modulation).
+  std::uint16_t lastStep_ = kPitchUnity;
+
   // The voice's post-envelope value at the most recent rendered tick. This is what PMON feeds to the
   // voice above: the hardware's VxOUTX, amplitude rather than a filtered sample. render() maintains
   // it; mixFrame() is a const snapshot and deliberately leaves it alone.
@@ -148,8 +183,10 @@ struct Voice {
   // Advance to the next block, honouring the loop flags of the block that just finished.
   void nextBlock() noexcept;
 
-  // Decode the block at currentBlock into `block`, advancing the filter history.
-  void decodeCurrentBlock(const Ram& ram) noexcept;
+  // Decode the block at currentBlock into `block`, advancing the filter history. `withLookahead`
+  // also decodes the NEXT block into `ahead24_` (see the wide window above); only the Sinc mode asks
+  // for that, because it is the only consumer of the future side of the kernel.
+  void decodeCurrentBlock(const Ram& ram, bool withLookahead = false) noexcept;
 
   // The decoded sample at the current position, int16, with NO interpolation — what M6 played. Kept
   // because tests and diagnostics want the raw decoded stream; the audio path uses interpolated().
@@ -172,20 +209,68 @@ struct Voice {
     return gaussInterpolate(a, b, c, d, pitchCounter.interpolationIndex());
   }
 
+  // THE DECODED SAMPLE AT A SIGNED OFFSET from the current position, for the wide reconstruction
+  // window. Offsets run from -24 (the previous block's tail) to +51 (23 samples into the next
+  // block); beyond that the window is clamped, so a voice that has not decoded a neighbour yet
+  // reconstructs against its own edge rather than against uninitialised memory.
+  [[nodiscard]] std::int16_t sampleForOffset(int offset) const noexcept {
+    if (offset < 0) {
+      const int index = static_cast<int>(kSincHalfTaps) + offset;
+      if (index < 0) return prior24_.empty() ? 0 : prior24_[0];
+      return prior24_[static_cast<std::size_t>(index)];
+    }
+    if (offset < static_cast<int>(kSamplesPerBlock)) {
+      return block.samples[static_cast<std::size_t>(offset)];
+    }
+    const int ahead = offset - static_cast<int>(kSamplesPerBlock);
+    if (hasAhead && ahead < static_cast<int>(kSincHalfTaps)) {
+      return ahead24_[static_cast<std::size_t>(ahead)];
+    }
+    // No lookahead (the last block of a one-shot, or a voice whose next block would end it): the
+    // last decoded sample is the best statement of the future the voice has.
+    return block.samples[kSamplesPerBlock - 1];
+  }
+
+  // THE HIGH-QUALITY RECONSTRUCTION (spu_sinc.h): a 49-tap windowed sinc over the wide window.
+  //
+  // The fractional position comes from the pitch counter's 12-bit fraction, quantised to the table's
+  // 256 phases (one 1/256-sample step, which at 20 kHz is under a degree of phase error). The window
+  // array is half-before/half-after the current sample, matching the kernel's tap order, and the
+  // BAND is chosen from the step in force: at 2x and above, the kernel is stretched so the source is
+  // low-passed at Nyquist/ratio before it is read faster. That stretch is what prevents the fold the
+  // hardware leaves on a high note (see spu_sinc.h).
+  [[nodiscard]] std::int32_t interpolatedSinc() const noexcept {
+    std::array<std::int16_t, kSincTaps> window{};
+    const int base = static_cast<int>(sampleIndex) - static_cast<int>(kSincHalfTaps);
+    for (unsigned tap = 0; tap < kSincTaps; ++tap) {
+      window[tap] = sampleForOffset(base + static_cast<int>(tap));
+    }
+    const unsigned phase = (pitchCounter.fraction12() * kSincPhases) >> 12;
+    return sincBank().apply(SincBank::bandForStep(lastStep_), phase, window.data());
+  }
+
   // Advance the pitch counter by one output sample, decoding further blocks as it crosses them.
   // Leaves the voice positioned on the sample that the *next* output sample will read.
-  void advancePitch(const Ram& ram) noexcept { advanceTick(ram, pitch, 1); }
+  void advancePitch(const Ram& ram) noexcept { advanceTick(ram, pitch, 1, Interpolation::Hardware); }
 
   // One tick of an internal clock `oversample` times faster than the output clock, stepping by
-  // `step` (the register, or the register after pitch modulation).
-  void advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample) noexcept;
+  // `step` (the register, or the register after pitch modulation). The interpolation mode decides
+  // whether the next block is decoded early (Sinc needs the future side of its kernel) and whether
+  // the previous block's tail is retained at full width.
+  void advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample,
+                   Interpolation interpolation) noexcept;
 
   // Envelope * source sample, clamped to int16. Returns 0 when the voice is off or the envelope
   // level is 0, matching the hardware's "no contribution" case exactly. `noiseSample` is the chip's
   // noise generator output (spu_noise.h), used instead of the ADPCM sample when `noise` is set.
   [[nodiscard]] std::int32_t rendered(std::int32_t noiseSample) const noexcept {
+    return rendered(noiseSample, Interpolation::Hardware);
+  }
+  [[nodiscard]] std::int32_t rendered(std::int32_t noiseSample, Interpolation interpolation) const noexcept {
     if (!on || envelope.level == 0) return 0;
-    return applyVolume(noise ? noiseSample : interpolated(), envelope.level);
+    if (noise) return applyVolume(noiseSample, envelope.level);
+    return applyVolume(interpolation == Interpolation::Sinc ? interpolatedSinc() : interpolated(),
+                       envelope.level);
   }
 
   // A voice contributes nothing unless it is on and its envelope is non-zero — the mixer's silent
@@ -208,6 +293,9 @@ struct ChipState {
   // --- output configuration (spu_rate.h explains why the chip has a clock of its own) ---
   unsigned outputRate = kDefaultOutputRate;
   unsigned oversample = kDefaultOversample;
+  // HOW EVERY VOICE RECONSTRUCTS BETWEEN DECODED SAMPLES. Hardware by default, so every existing
+  // render is bit-identical; the Player sets Sinc when the user asks for High render quality.
+  Interpolation interpolation = Interpolation::Hardware;
 
   // --- chip-wide units the voices share ---
   NoiseGenerator noise{};
@@ -284,6 +372,12 @@ struct ChipState {
 // The hardware-clamped chain described at the top of this file.
 [[nodiscard]] std::int32_t mixVoiceLeft(const Voice& voice, std::int32_t noiseSample = 0) noexcept;
 [[nodiscard]] std::int32_t mixVoiceRight(const Voice& voice, std::int32_t noiseSample = 0) noexcept;
+// The same two, with the reconstruction mode spelled out: a High-quality render mixes the sinc
+// signal the voices actually produced, while the two-argument forms above keep meaning "hardware".
+[[nodiscard]] std::int32_t mixVoiceLeft(const Voice& voice, std::int32_t noiseSample,
+                                        Interpolation interpolation) noexcept;
+[[nodiscard]] std::int32_t mixVoiceRight(const Voice& voice, std::int32_t noiseSample,
+                                         Interpolation interpolation) noexcept;
 
 // Mix all 24 voices into one stereo frame with the documented saturating chain. A snapshot: it reads
 // where the voices are and does not move them, so it does not update `lastVolume` and therefore does
@@ -304,6 +398,10 @@ struct ChipState {
 // summed only over the voices whose EON bit is set (`Voice::reverbSend`), with the main volume applied
 // so that an all-voices-send bus is sample-for-sample the dry output. That equality is what keeps the
 // reverb's input exactly what it was before the send became per-voice. Pass nullptr to skip the work.
+//
+// The reconstruction mode is `state.interpolation`: Hardware reproduces the chip, Sinc is the High
+// render quality (spu_sinc.h) and makes each voice decode one block ahead so its kernel has samples
+// on both sides of the read position.
 void render(ChipState& state, std::int16_t* out, std::size_t frames,
             std::int16_t* reverbSend = nullptr) noexcept;
 

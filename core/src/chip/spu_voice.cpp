@@ -60,7 +60,7 @@ void tickVoices(ChipState& state, unsigned oversample, unsigned internalRate) no
     if (voice.pitchModulation && index > 0) {
       step = modulatedStep(voice.pitch, state.voices[index - 1].lastVolume);
     }
-    voice.advanceTick(state.ram, step, oversample);
+    voice.advanceTick(state.ram, step, oversample, state.interpolation);
   }
 
   const unsigned nativeTicks = state.nativeClock.tick(internalRate);
@@ -126,6 +126,11 @@ void Voice::keyOn(const Ram& ram) noexcept {
   preHistory = {0, 0, 0};
   blockTail = {0, 0, 0};
   hasBlockTail = false;
+  // ...and the wide window's own history, for the same reason: a new note must not reconstruct
+  // against the previous note's tail on either side of its first sample.
+  prior24_.fill(0);
+  ahead24_.fill(0);
+  hasAhead = false;
   lastVolume = 0;
   // key on clears ENDX and the mute latch, but NOT the repeat address.
   //
@@ -158,12 +163,13 @@ void Voice::nextBlock() noexcept {
 // counter's whole part is `counter >> 12`, so 0x4000 >> 12 == 4. Four block boundaries at most.
 inline constexpr std::uint32_t kMaxAdvancePerSample = 4;
 
-void Voice::advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample) noexcept {
+void Voice::advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample,
+                        Interpolation interpolation) noexcept {
   // Invariant on entry: the voice sits inside `currentBlock` with `sampleIndex` in [0, 27], or has
   // no decoded block yet. A legal step moves the counter by at most 0x4000 whole samples per output
   // tick, so at most four block boundaries can be crossed in one call.
   if (!hasSamples) {
-    decodeCurrentBlock(ram);
+    decodeCurrentBlock(ram, interpolation == Interpolation::Sinc);
     sampleIndex = 0;
   }
 
@@ -176,6 +182,9 @@ void Voice::advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample)
   // should never fire - but a bound here turns any future surprise into a bounded glitch rather than
   // a freeze, and that is a much better failure to debug.
   if (moved > kMaxAdvancePerSample) moved = kMaxAdvancePerSample;
+  // The kernel's band follows the step actually used (the register, or the modulated value), which is
+  // what decides how fast the source is read and therefore how far the anti-alias cutoff must fall.
+  lastStep_ = step;
 
   while (moved > 0) {
     const std::uint32_t toEnd = static_cast<std::uint32_t>(kSamplesPerBlock - 1 - sampleIndex);
@@ -189,18 +198,32 @@ void Voice::advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample)
     // Crossed the end of the block: the loop flags of the block that just finished are applied
     // before the next one is decoded.
     nextBlock();
-    decodeCurrentBlock(ram);
+    decodeCurrentBlock(ram, interpolation == Interpolation::Sinc);
     sampleIndex = 0;
     if (moved > 0) --moved;  // the advance already counted the first sample of the new block
   }
 }
 
-void Voice::decodeCurrentBlock(const Ram& ram) noexcept {
+void Voice::decodeCurrentBlock(const Ram& ram, bool withLookahead) noexcept {
   // The interpolator reads three samples BEHIND the block's first sample, so the tail of the block
   // being left has to be visible. Keeping it is what stops a hard step at every block boundary: at
   // unity pitch a 16-byte block lasts 28 output samples, so without this the leading three samples
   // of every block would interpolate against zero — 1575 discontinuities a second.
   preHistory = hasBlockTail ? blockTail : std::array<std::int16_t, 3>{0, 0, 0};
+
+  // THE WIDE WINDOW'S OWN HISTORY, for the sinc kernel: the previous block's last 24 samples. Taken
+  // BEFORE `block` is overwritten, and zero before the first block for the same reason preHistory
+  // is zeroed at key on — the kernel must reconstruct a note's first samples as silence behind it,
+  // not as the previous note's tail.
+  //
+  // `hasBlockTail`, NOT `hasSamples`: the caller reaches here from `advanceTick` after `nextBlock()`
+  // has already cleared `hasSamples` to say "the decoded block is stale". Using `hasSamples` here
+  // zeroed the history at EVERY block boundary — a discontinuity every 28 samples that the sinc
+  // kernel then smeared into the output. test_spu_quality's lookahead check caught it.
+  for (unsigned i = 0; i < kSincHalfTaps; ++i) {
+    const std::size_t from = kSamplesPerBlock - kSincHalfTaps + i;
+    prior24_[i] = hasBlockTail ? block.samples[from] : static_cast<std::int16_t>(0);
+  }
 
   const std::size_t base = (static_cast<std::size_t>(currentBlock) * kBlockBytes) % ram.size();
   std::array<std::uint8_t, kBlockBytes> raw{};
@@ -213,6 +236,25 @@ void Voice::decodeCurrentBlock(const Ram& ram) noexcept {
                block.samples[kSamplesPerBlock - 1]};
   hasBlockTail = true;
   hasSamples = true;
+
+  // THE ONE-BLOCK LOOKAHEAD, for the sinc kernel's future-side taps. Decoded with a COPY of the
+  // filter history, so this is a pure read of where the voice is about to go: no history, no loop
+  // state, no block counter changes. The next address is computed from the flags directly -
+  // `applyLoopFlags` would also latch a repeat address, which must only happen when the block is
+  // actually consumed.
+  hasAhead = false;
+  if (!withLookahead) return;
+  const std::uint32_t next = block.loopEnd ? loop.repeatAddress : currentBlock + 1;
+  const std::size_t nextBase = (static_cast<std::size_t>(next) * kBlockBytes) % ram.size();
+  std::array<std::uint8_t, kBlockBytes> nextRaw{};
+  for (std::size_t i = 0; i < kBlockBytes; ++i) {
+    nextRaw[i] = ram.bytes[(nextBase + i) % ram.size()];
+  }
+  History aheadHistory = history;  // the state the next block's decoder would start from
+  Block ahead{};
+  decodeBlock(nextRaw.data(), ahead, aheadHistory);
+  for (unsigned i = 0; i < kSincHalfTaps; ++i) ahead24_[i] = ahead.samples[i];
+  hasAhead = true;
 }
 
 std::int32_t mixVoiceLeft(const Voice& voice, std::int32_t noiseSample) noexcept {
@@ -225,13 +267,25 @@ std::int32_t mixVoiceRight(const Voice& voice, std::int32_t noiseSample) noexcep
   return applyVolume(voice.rendered(noiseSample), voice.volumeRight.level);
 }
 
+std::int32_t mixVoiceLeft(const Voice& voice, std::int32_t noiseSample,
+                          Interpolation interpolation) noexcept {
+  if (!voice.audible()) return 0;
+  return applyVolume(voice.rendered(noiseSample, interpolation), voice.volumeLeft.level);
+}
+
+std::int32_t mixVoiceRight(const Voice& voice, std::int32_t noiseSample,
+                           Interpolation interpolation) noexcept {
+  if (!voice.audible()) return 0;
+  return applyVolume(voice.rendered(noiseSample, interpolation), voice.volumeRight.level);
+}
+
 Frame mixFrame(const ChipState& state) noexcept {
   const std::int32_t noiseSample = state.noise.sample();
   std::int32_t left = 0;
   std::int32_t right = 0;
   for (const Voice& voice : state.voices) {
-    left += mixVoiceLeft(voice, noiseSample);
-    right += mixVoiceRight(voice, noiseSample);
+    left += mixVoiceLeft(voice, noiseSample, state.interpolation);
+    right += mixVoiceRight(voice, noiseSample, state.interpolation);
   }
   return mixChain(left, right, state);
 }
@@ -263,7 +317,7 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames,
       std::int32_t sendLeft = 0;
       std::int32_t sendRight = 0;
       for (Voice& voice : state.voices) {
-        voice.lastVolume = voice.rendered(noiseSample);
+        voice.lastVolume = voice.rendered(noiseSample, state.interpolation);
         if (!voice.audible()) continue;
         const std::int32_t vl = applyVolume(voice.lastVolume, voice.volumeLeft.level);
         const std::int32_t vr = applyVolume(voice.lastVolume, voice.volumeRight.level);

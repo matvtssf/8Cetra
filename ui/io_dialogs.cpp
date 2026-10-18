@@ -533,6 +533,10 @@ bool exportWav(QWidget* parent, const akseq::codec::akao::Sequence& seq,
   options.playbackSeconds = playbackSeconds;
   options.fadeSeconds = fadeSeconds;
   options.reverbWetPercent = state.reverbWetPercent;
+  // THE FILE GETS THE QUALITY THE USER CHOSE. An export is the artefact that outlives the session, so
+  // this is the surface where High quality matters most: the same interpolation and reverb
+  // reconstruction the monitor path uses, rendered to disk.
+  options.quality = state.quality;
 
   const std::vector<std::int16_t> pcm = renderForExportImpl(seq, options, state);
   if (pcm.empty() || !akseq::play::writeWav(songPathString(path), pcm, kSampleRate)) {

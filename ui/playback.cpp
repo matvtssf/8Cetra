@@ -302,6 +302,7 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
 
   akseq::play::PlayerOptions options;
   options.sampleRate = audioRate_;
+  options.quality = renderQuality();
   options.bank = bank;
   // The drum kits (0xEC) live in the sequence overlay rather than in the sample bank, so the auditioner
   // gets the same image the song's own Player did.
@@ -475,6 +476,7 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
 
   akseq::play::PlayerOptions options;
   options.sampleRate = audioRate_;
+  options.quality = renderQuality();
   options.bank = bank;
   options.image = image;
   options.loop = false;
@@ -567,6 +569,7 @@ void Playback::stopAudition() {
     }
     akseq::play::PlayerOptions options;
     options.sampleRate = auditionSampleRate_;
+    options.quality = renderQuality();
     options.bank = auditionBank_;
     options.image = auditionImage_;
     options.loop = false;
@@ -930,6 +933,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
 
   akseq::play::PlayerOptions options;
   options.sampleRate = audioRate_;
+  // THE MONITOR PATH GETS THE USER'S QUALITY CHOICE. This is the Player the transport renders with,
+  // so High quality is heard here first; the auditioners and the WAV export ask the same function.
+  options.quality = renderQuality();
   options.bank = bank_;
   // The drum kits (0xEC) live in the sequence overlay rather than the sample bank, so the Player needs
   // the image it was decoded from as well.

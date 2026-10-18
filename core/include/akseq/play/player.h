@@ -53,8 +53,27 @@ namespace akseq::play {
 
 using codec::akao::Sequence;
 
+// HOW FAITHFULLY A RENDER REPRODUCES THE HARDWARE.
+//
+// `Faithful` is the default and is what every existing test and file pins: the SPU's own 4-point
+// Gaussian interpolation, its two-sample hold of the reverb's 22050 Hz output, and the chip's own
+// saturation. It IS the sound of the original games, aliasing and all — that is the point of it.
+//
+// `High` is the quality a modern renderer can reach from the same data: a 48-tap windowed-sinc
+// reconstruction for every voice (spu_sinc.h), the same kernel rebuilding the reverb's wet output at
+// the exact fractional step position instead of holding it, and 4x oversampling with the sharp
+// decimation filter that already exists. It is measurably cleaner — `test_spu_quality` compares both
+// against an analytic signal and prints the figure — and it can render for ever without the accumulated
+// hiss of a hardware-faithful pass. What it does NOT do is invent detail: the source is still 4-bit
+// ADPCM at 44.1 kHz, and a High render is that data heard through a proper filter.
+enum class RenderQuality { Faithful = 0, High = 1 };
+
 struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
+  // WHICH OF THE TWO RENDERING PATHS THIS PLAYER USES. Faithful by default, so a caller that does not
+  // ask keeps the byte-identical hardware behaviour; the app sets High from the Preferences quality
+  // setting, for playback, auditions and WAV export alike.
+  RenderQuality quality = RenderQuality::Faithful;
   double defaultBpm = 120.0;    // used until (and unless) a Tempo event gives a plausible value
   double masterGain = 1.0;      // applied to the SPU main volume, for a level trim
   // How loud the SPU reverb is, as a percentage of what the driver's own 0xEA depth asks for. 100 is

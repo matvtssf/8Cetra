@@ -162,9 +162,20 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // output frame. Left unset, every ADSR segment runs 48000/44100 = 8.81% fast: an attack that reaches
   // the ceiling in 8192 frames at 44100 takes 8917 at 48000 (8916.5 expected).
   //
-  // `oversample` is deliberately NOT set here. It is configuration for a caller that wants the quality
-  // trade (`kDefaultOversample` is 2), and hard-coding it in the Player would take that switch away.
+  // `oversample` is deliberately NOT left to the chip's default here any more, and the reason is the
+  // quality switch rather than a change of mind about hard-coding: `RenderQuality::Faithful` keeps the
+  // 2x the shipped renders already use (so every pinned render stays byte-identical), while `High`
+  // asks for the 4x the decimator's 127-tap filter set was designed for. The interpolation upgrade is
+  // the larger part of the improvement; the extra oversampling keeps the chip's own 16-bit saturation
+  // from folding back into the band on loud passages.
   chip_.outputRate = options.sampleRate;
+  chip_.oversample = options.quality == RenderQuality::High ? 4u : 2u;
+  chip_.interpolation = options.quality == RenderQuality::High ? chip::spu::Interpolation::Sinc
+                                                              : chip::spu::Interpolation::Hardware;
+  // Build the sinc bank on the calling thread, before any audio callback can reach it: the table is a
+  // ~98 KB windowed sinc computed once, and paying for it inside the first render would be an audible
+  // gap at the start of the first High-quality song.
+  if (options.quality == RenderQuality::High) (void)chip::spu::sincBank();
   // The reverb send scratch bus is allocated ONCE, here, so the render path only ever writes into it.
   // See the member's comment for why it is not an inline array.
   reverbSendBus_.assign(kReverbSendChunkFrames * 2, 0);
@@ -474,6 +485,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     reverb_.configure(preset, static_cast<double>(sampleRate_));
     // The user's wet level, on top of whatever the sequence's own 0xEA asks for.
     reverb_.setWetPercent(options.reverbWetPercent);
+    // THE HIGH-QUALITY WET PATH, when the caller asked for a High render. The hardware's two-sample
+    // hold of this 22050 Hz output is what puts an image of every tail component at 22050-f, and at
+    // full wet that image is mixed into the music; the sinc reconstruction removes it. Faithful keeps
+    // the hold, which is the byte-identical hardware behaviour.
+    reverb_.setHighQuality(options.quality == RenderQuality::High);
   }
   // Loop range, in ticks.
   //

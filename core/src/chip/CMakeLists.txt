@@ -47,6 +47,7 @@ set(AKSEQ_CHIP_TESTS
   test_spu_pitch
   test_spu_mixer
   test_spu_determinism
+  test_spu_quality
 )
 
 foreach(test_name IN LISTS AKSEQ_CHIP_TESTS)

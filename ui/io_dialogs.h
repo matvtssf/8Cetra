@@ -134,6 +134,11 @@ struct ExportRenderState {
   int modulationScale = 100;    // percent, 0 disables modulation
   bool reverbBypassed = false;
   int reverbWetPercent = 100;   // what the driver's own 0xEA depth is scaled to
+  // THE RENDER QUALITY, so an exported file sounds like what the user was listening to. Faithful is
+  // the default (the hardware-faithful render every pinned test uses); the caller passes the
+  // preference's own choice, which is what makes a High-quality export the point of having the
+  // switch at all - the exported file is the artefact that outlives the session.
+  akseq::play::RenderQuality quality = akseq::play::RenderQuality::Faithful;
 };
 
 // Render the song to a canonical RIFF/WAVE file.
