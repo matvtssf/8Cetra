@@ -3,7 +3,7 @@
 **Status: research only. No product code was changed by this round.** The user's request was *"don't
 fix this, only research the driver and use the PSF MCP to confirm if possible"*, so this document is
 the whole deliverable: the driver arithmetic, the oracle measurement, the corpus census, the model
-options and the corrections to the existing FF8 docs.
+options and the corrections to the existing FF8 docs. **§79.14 adds the FF9 (VERSION_3_2) counterpart, measured on its own driver (research only).**
 
 **Evidence tags.** `[D]` = read from the driver disassembly (addresses are VMAs in the flattened
 FF8 base image `FF8PSF/ff8.psflib`, text VMA `0x80010000`, file offset = VMA − `0x80010000` + `0x800`;
@@ -758,7 +758,7 @@ justified for FF8 (and later FF9), matches playback FF7 already has, and is not 
 | **FF6** (SNES AKAO v4) | per-song sample set; per-program tuning + ADSR tables built from the song's own data; **no drum table at all** | **No.** `C6`/`C7` Pan, `D4`/`D5` EchoOn/Off per group, `F2` EchoVolume | docs/49 §7, §10, §10A, §12; docs/50 |
 | **FF7** (PS1 v1/v3) | bank articulation (0x40 B): start, loop, 8 ADSR fields, 12 base pitches. **No volume, pan or reverb field.** Drum kits are different: `0xEC` points at 5-byte records in the **sequence** (art id, relative unity, attenuation u16 0..127*128, pan 7-bit) | **Drums only: volume + pan.** The Player already applies both from the sequence (`player.cpp` drum branch: `attenuation`, `pan = rec.pan`); reverb on/off is per-track `C2`/`C3`, depth `EA` global. The bank has no place for them and needs none | `core/src/play/player.cpp:293-306, 2252-2276`; docs/08 §8-item-1; docs/12 §7 |
 | **FF8** (PS1 v3_1) | multisample region (8 B): art, key range, 4 envelope fields, **volume** (+7). Drum record (8 B): art, relUnity, 4 envelope fields, **attenuation**, **pan + reverb-on** (+7) | **Drums only: volume + pan + reverb.** Melodic instruments carry a default **volume** only (no pan/reverb). Both are currently dropped by the conversion | this document §79.2-79.5; docs/62 §4.2, §5.2; docs/68 §68.7.4 |
-| **FF9** (PS1 v3_2) | not measured this round - the user said hold off on FF9 work | **[U]** likely a similar drum-record shape (docs/72); do not assume | - |
+| **FF9** (PS1 v3_2) | **the same two record types as FF8, byte-compatible**: melodic key-split region (8 B): art, keyLow, keyHigh, 4 envelope fields, **volume** (+7); drum record (8 B): art, relUnity, 4 envelope fields, **attenuation** (+6), **pan + reverb-on** (+7) | **Drums: volume + pan + reverb, from the record — measured at FF9's own addresses.** Pan/reverb are drum-only exactly as in FF8, but the melodic region's **+7 volume IS consumed** (through the same attenuation sink, `track+0x12E`). **1013/1013** drum key-ons in four songs have the record's `+6` at the voice programmer, both channel volumes reproduced by the measured formula, and EON = record bit 7; **1607** melodic notes consume the region volume, 118 of them non-127. FF9 driver: drum setup `0x8005E170`, attenuation multiply `0x80057640`/`0x800577EC`, per-tick chain `0x80057D80`/`0x80057F34`, pan law `0x8006F540` (byte-identical values to FF8's), EON rebuild `0x80058E3C`→`0x800575EC` | **§79.14** (this document, measured); docs/72 §2-4 |
 
 **What this means for the model (design, still no code):**
 
@@ -786,3 +786,520 @@ justified for FF8 (and later FF9), matches playback FF7 already has, and is not 
 * **FF7 needs nothing imported.** Its `0xEC` kit defaults are already applied at playback from the
   sequence; the only gap is that the editor does not expose kit records as editable instruments, which is
   the `DrumKit` item already designed in docs/12 §2.
+
+## 79.14 FF9 (VERSION_3_2): measured
+
+**Status: research only. No FF9 product code was changed by this section and no FF9 output driver exists.**
+The FF9 input round (docs/69-76) measured the drum and region record *layouts* and left their default fields
+unmapped (docs/72 §11 item 1). This section closes that gap the way §79.2-79.6 closed it for FF8: FF9 driver
+disassembly at the FF9 VMAs, plus register and driver-argument oracle traces on four documents.
+
+**The answer.** FF9's driver consumes the drum record's `+6` attenuation, `+7` pan and `+7` bit-7 reverb-on
+exactly as FF8's does, through FF9's own addresses; and the **melodic key-split region's `+7` volume is
+consumed too**, through the same attenuation sink the drum record's `+6` uses. The drum record is
+**byte-compatible** between the two games (same 8 bytes, same meaning) and the two-level defaults layer FF8
+needs is the same layer for FF9. Measured totals: **1013/1013** drum key-ons with the record's attenuation as
+the programmer argument, both channel volumes reproduced, and EON = record bit 7; **1607** melodic notes with
+the region's volume at the same argument (118 of them non-127); **711/711** driver EON masks and **707/707**
+KON masks match the SPU writes.
+
+**Tags and addresses.** `[D]` = FF9 driver disassembly; `[M]` = measured with the PSF-SPU-Player oracle;
+`[R]` = FF9 bank data; `[U]` = not established (§79.14.10). Every VMA is in the document's own text image,
+base `0x80010000`, image offset = VMA − `0x80010000` (docs/69). These are **not** the FF8 VMAs of §79.2-79.6
+and must not be compared with them.
+
+### 79.14.1 Method, fixtures, and one new rule about FF9 document images
+
+**Driver side [D].** Static MIPS disassembly of the document's own image with a new FF9 loader
+(`scratch/ff9drums/ff9img.py`, capstone) plus a linear constant-propagation scan for hardware-register
+writers (`scratch/ff9drums/dataflow_scan.py`), used to find the SPU mask writers and the volume path; the
+bank parser is `scratch/ff9drums/ff9bank.py` (docs/72 §2-4's layouts, re-checked against the driver).
+
+**Oracle side [M].** The two tracers §79.3 used, unchanged:
+`tools/psf_trace.ps1` (wrapping `psf_spu_trace.exe`: every SPU write incl. `SSA`, `PITCH`, `ADSR1/2`,
+`VOLL/VOLR`, `KEYON_LO/HI`, `EON_LO/HI`, at frame resolution) and `ff8_pc_trace.exe` (driver-argument trace:
+a watch list of function entry VMAs, logging `a0..a3` and `ra` after each `MARK` frame). **`ff8_pc_trace.exe`
+is generic despite its name** — it runs an FF9 `VERSION_3_2` PSF with FF9 VMAs in the watch list; §79.7.4's statement that
+it is FF8-specific is corrected by §79.14.9.
+
+**Join.** For each drum note: (1) the drum-setup call `0x8005E170(track, trackMask, key)` gives the track
+pointer and key; (2) the next voice-programmer call for that track (`0x800577EC(voice,block,atten)` full, or
+`0x80057898(voice,block)`→`0x80057640(voice,volL,volR,atten)` flush, `block = track+0x118`) gives the voice
+and the attenuation argument; (3) the next SPU key-on on that voice whose `SSA` maps to the record's art id
+is that note (`SSA register = (collection.spuDest + art.sampleOffset) >> 3`; verified: 15 of the 16 distinct
+`SSA` write values in 131 map to an art — the sixteenth is the boot-time `0x1000`-byte initialisation write).
+Drum and melodic art ids are **disjoint sets** in all four songs (e.g. 131:
+drum arts {16,17,19,22,29,30}, region arts {0..15,20,21,23,24,26,27,28}), so the SSA alone identifies a drum
+note. `VOL_L/VOL_R` are the last complete register pair at or before the key-on, EON is the first EON mask
+write at or after it.
+
+**Fixtures (30 s each, `-RequireAkao`, `akaoDetected=1 driverType=2`).** Full-song counts are the FF9 input
+round's own import report (`psfinfo --ff9-import`, re-run for this section):
+
+| trace tag | document | tracks / notes | region / drum notes | kit records (used) | region volume values | drum key-ons in 30 s |
+|---|---|---|---|---|---|---|
+| `131` | **131 Zidane's Theme** | 28 / 6316 | 3517 / 2815 | 78 (6) | 127 | **384** |
+| `409` | **409 You're Not Alone** | 18 / 3965 | 1499 / 2466 | 86 (9) | 127 | **255** |
+| `205` | **205 Hunter's Chance** | 32 / 6776 | 5163 / 1866 | 84 (13) | **110**, 127 | **338** |
+| `105` | **105 Vivi's Theme** | 22 / 1611 | 1232 / 379 | 85 (10) | **90**, 127 | **36** |
+
+**One new rule: an FF9 document image is pruned to what that document's playback touches.** Three independent
+observations, all new this round:
+
+1. **Unused code is zero (nop) fill.** The A1 direct-art handler at `0x8005F370`-`0x8005F414` is complete code
+   in **416 Final Battle** — the only document in the corpus that uses `A1` (28 events, docs/71 §6) — and
+   `0x00000000` for all 164 bytes in **131** and **409**, which never use `A1`. It is not a driver difference:
+   both are the same `VERSION_3_2` image layout.
+2. **Table entries the playback does not read are zero.** The pan-law copy (§79.14.6) has non-zero entries
+   only where that document's pans reach: 205 carries all 28 pan indices this trace measures (52 non-zero
+   entries in total), 131 all except index 191, whose law value is 0 by definition (51 non-zero entries).
+3. **The union of the 108 documents is complete and consistent.** The union of the 108 pan-law copies fills
+   **190/256** entries with **no conflict**, and every one of the 190 equals FF8's static table at
+   `0x80051854` (§79.14.6).
+
+This is the same class of artefact docs/69 §5 found for the decode tables, but it applies to the **whole
+image**, not just those tables. Practical consequence for any future FF9 reader: **read a shared table from
+the union of documents (or from FF8's static copy), never from a single document's image**; and a path that
+is `nop` in one document is not evidence about the driver — read it from a document that executes it (which
+is how the A1 path was found).
+
+### 79.14.2 What the driver reads: the drum record is key-indexed from `player+0x34` [D]
+
+The song loader **`0x8005963C`** sets, at song start: `player+0x30 = seq + 0x30 + instrRel` (or NULL),
+`player+0x34 = seq + 0x34 + drumRel` (or NULL), `player+0x38 = 0`, where `player = *(u32*)0x80080A10` and the
+offsets are docs/72's sequence-header offsets. `FE 04 DrumOn` **`0x80060534`** then only arms drum mode when
+that pointer is non-NULL:
+
+```
+0x80060534:  if (player+0x34 != 0)
+                 track+0x34 = (track+0x34 & 0xE6FFEFF7) | 8      ; bit 3 = drum mode, clears key-split 0x1000
+```
+
+The drum voice-setup is **`0x8005E170(track, trackMask, key)`**, called from the track event processor
+`0x8005E3FC` exactly when `track+0x34 & 8` is set (the same function is the FF8 round's `0x8001B820`
+counterpart):
+
+```
+record = *(u32*)0x80080A10 + 0x34 + key*8          ; player+0x34 = drum set, key = pitchClass + 12*octave
+art    = artTable(0x8007F970) + record[0]*16       ; after collection-relative remap 0x8005DD54
+track+0x9A  = art id
+track+0x12A = (record[2] << 8) | (art.adsr1 & 0x80FF)         ; ADSR1: attack
+track+0x12C = compose(record[3], record[4], record[5], art)   ; ADSR2: sustainRate/mode/releaseRate
+pitch(0x8005DFE0)(art, record[1], track+0x108, &track+0x84)   ; record+1 = relative unity key
+track+0x12E = record[6]                                       ; ATTENUATION SINK
+track+0xBE  = (((record[7] & 0x7F) + 0x40) & 0xFF) << 8       ; PAN, the AA encoding
+if (record[7] & 0x80) player+0x40 |= trackMask                ; REVERB-ON TRACK MASK
+else                  player+0x40 &= ~trackMask
+*(u32*)(0x80083158 + 8) |= 0x100                              ; reverb-state dirty flag
+```
+
+So **all three defaults are consumed at note-on, at FF9's own addresses**: attenuation into `track+0x12E`,
+pan into `track+0xBE`, reverb-on into `player+0x40`. The record's bytes are the FF8 meanings byte for byte
+(`+0` art, `+1` relative unity key, `+2` attack, `+3` sustain rate, `+4` sustain mode, `+5` release rate,
+`+6` attenuation, `+7` pan7 | reverb bit).
+
+**FF9 track struct** (stride `0x134`; the event processor's track pointers in the trace are consecutive
+`0x134` blocks from `0x8007BD48`): the voice-parameter block is `track+0x118`, and its fields are
+
+| field | meaning | field | meaning |
+|---|---|---|---|
+| `+0x00` / `+0x18` | stream pointer / region-list pointer (FE 14) | `+0x118` | voice index (u32) = block base |
+| `+0x34` | flags: bit 3 drum mode, bit 12 key-split mode | `+0x11C` | dirty flags for the flush |
+| `+0x7A` | expression (s16; A8 `0x8005F0F0` stores operand<<23 at `+0x78`) | `+0x120` / `+0x124` | SSA / loop byte address |
+| `+0xB2` | volume (u16; A3 `0x8005F044` stores operand<<8) | `+0x128` | pitch |
+| `+0xBE` | pan state, `((pan+0x40)&0xFF)<<8` (AA `0x8005F264`) | `+0x12A` / `+0x12C` | ADSR1 / ADSR2 |
+| `+0x9A` | art id | `+0x12E` | **attenuation** (drum `+6` / region `+7`) |
+| `+0x114` | pan-LFO offset | `+0x130` / `+0x132` | volume after pan+master (s16) |
+
+**Melodic path (what a key-split note does).** `FE 14 ProgramChangeKeySplit` **`0x8005F4A0`** sets
+`track+0x18 = instrSetBase + slotPtr + 0x20` (the region list), clears the drum bit 3, sets bit 12 and resets
+the region-search cache `track+0x10A = 0xFF`. The note then calls the region resolver **`0x8005DD7C(track,
+key)`**, which scans the list (ascending from the cached position while `key > keyHigh`, descending while
+`key < keyLow`), sets the art and the SSA/loop from the art, composes ADSR1/ADSR2 from the region's bytes 3-6
+— and then, at `0x8005DFBC`:
+
+```
+lbu v0, 7(region)        ; region record +7 = volume
+sh  v0, 0x12E(track)     ; into the SAME attenuation sink the drum record's +6 uses
+```
+
+That is the direct answer to docs/72 §11 item 1's "region volume mapped?": **yes**, the region's `+7` is the
+melodic player's default volume, applied through the same multiply as the drum record's attenuation. The
+region record's other bytes are all consumed for other purposes (`0` art, `1`/`2` keyLow/keyHigh, `3` attack,
+`4` sustainRate, `5` sustainMode, `6` releaseRate, `7` volume), so **the melodic path carries no pan and no
+reverb default** — the region has no spare field and the resolver writes no pan/reverb state. The `A1`
+direct-art handler (read from 416's unpruned copy) explicitly writes `track+0x12E = 0`, i.e. a direct-art
+note is unscaled (attenuation 0 = ×1).
+
+### 79.14.3 The arithmetic, and the FF8↔FF9 address comparison [D]
+
+**Per-tick volume chain (`0x80057D80` then `0x80057F34`):**
+
+```
+E  = (s16)track+0x7A                 ; expression (A8 stores operand<<23 at +0x78)
+V  = track+0xB2 >> 8                 ; volume byte (A3 stores operand<<8)
+A  = (s16)track+0x112                ; per-tick tremolo/LFO offset
+M  = player+0x52 & 0x7F              ; master scale
+panIdx = (((track+0xBE >> 8) + (s16)track+0x114 + (s16)player+0x5E - 0x40) & 0xFF)
+G  = (((E*V) >> 7) + A) * M >> 7
+track+0x130 = (G * panLaw[panIdx])        >> 15
+track+0x132 = (G * panLaw[panIdx ^ 0xFF]) >> 15
+```
+
+**Attenuation multiply (`0x80057640(voice, volL, volR, atten)`** — called from the dirty-flush
+`0x80057898`, which passes `track+0x12E` — **and inside the full programmer `0x800577EC(voice, block,
+atten)`, called with `atten = u16(track+0x12E)`):**
+
+```
+if (atten != 0) { volL = (volL*atten) >> 7; volR = (volR*atten) >> 7; }   ; 0 = x1
+SPU VOLL = volL & 0x7FFF at 0x1F801C00 + voice*16 ; SPU VOLR at +2
+```
+
+`0x800577EC` also writes `PITCH` (+4), `SSA` (+6, `block+8>>3`), `ADSR1` (+8), `ADSR2` (+0xA), `LSAX`
+(+0xE, `block+0xC>>3`). This is the same `(vol*atten)>>7, & 0x7FFF, 0 = ×1` arithmetic as FF8's
+`0x80014FFC`/`0x80014E50`.
+
+**EON path.** When `*(u32*)(0x80083158 + 8) & 0x100` is set, the per-tick epilogue **`0x80058E3C`** calls the
+track-mask expander **`0x80059140`→`0x80058F34`** three times — with the mask pairs at `player+0x3C`
+(NON), `player+0x40` (**EON**) and `player+0x44` (PMON) — then writes EON **`0x800575EC`**→`0x1F801D98/D9A`,
+NON **`0x80057608`**→`0x1F801D94/D96`, PMON **`0x80057624`**→`0x1F801D90/D92`, and finally KON
+**`0x800575B4`**→`0x1F801D88/D8A` (KOFF is `0x800575D0`). The expander walks the track array
+(`0x8007BD48`, stride `0x134`), reads `track+0x118` (the voice index) and ORs `1 << voice` into the mask,
+masked by the valid-voice set at `0x80083174` and `player+4`/`player+8`. **So the drum record's bit 7 becomes
+the voice's EON bit through `player+0x40`, the same player offset FF8 uses.**
+
+The sound-system init **`0x8005681C`** (called from `0x80056B68`, the tick/timer init, at boot) also pins two
+constants the FF8 round could not: the word at `player+0x50` is set to `0x007F0000` (so `player+0x52 =
+0x7F`, the master scale) and the word at `player+0x5C` to `0x00400000` (so `player+0x5E = 0x40`, the pan
+bias in the formula above — which is why the net pan index is exactly `pan7 + 0x40`). It also zeroes the
+three track-mask fields at `player+0x3C/+0x40/+0x44`.
+
+| role | FF8 (from §79.2-79.6) | FF9 (this section) | relation |
+|---|---|---|---|
+| drum voice-setup | `0x8001B820` | **`0x8005E170`** | different code, **same record bytes and same sinks** |
+| melodic voice-setup | `0x8001B42C` | region resolver **`0x8005DD7C`** + art/ADSR compose in place | different shape (no separate setup function) |
+| pitch calculator | `0x8001B690` | **`0x8005DFE0`** (table `0x8006F410`) | same role |
+| volume + attenuation multiply | `0x80014FFC` / `0x80014E50` | **`0x80057640`** / inside **`0x800577EC`** | same math |
+| per-tick volume/pan chain | `0x80015668`-`0x80015A44` | **`0x80057D80`**, **`0x80057F34`** | same formula shape |
+| pan law table | `0x80051854` | **`0x8006F540`** | **same 256 values** |
+| attenuation / region-volume sink | `track+0x10A` | **`track+0x12E`** | different offset, same role |
+| pan state | `track+0x8C` | **`track+0xBE`** | different offset, same AA encoding |
+| volume byte / expression | `track+0x80` / `track+0x46` | **`track+0xB2`** / **`track+0x7A`** | different offsets |
+| master scale | `player+0x52 & 0x7F` | `player+0x52 & 0x7F` | **same offset** (writer found: `0x8005681C`) |
+| pan bias | (none) | `player+0x5E = 0x40` | FF9 extra term; net index equal to FF8's |
+| reverb-on track mask | `player+0x40` | `player+0x40` | **same offset** |
+| reverb dirty flag | `*(u32*)(0x80077288+8) \|= 0x100` | `*(u32*)(0x80083158+8) \|= 0x100` | same bit |
+| track-mask → voice-mask expander | `0x80016C28`/`0x80016A1C` | **`0x80059140`/`0x80058F34`** | same role |
+| EON / KON / KOFF writers | `0x80014DFC` / `0x80014DC4` / (seq) | **`0x800575EC`** / **`0x800575B4`** / **`0x800575D0`** | different code |
+| NON / PMON writers | `0x80014E18` / `0x80014E34` | **`0x80057608`** / **`0x80057624`** | different code |
+| `AA Pan` handler | `0x8001C968` | **`0x8005F264`** | same encoding |
+| `C2 ReverbOn` | (docs/63) | **`0x8005FEB4`** (ORs `player+0x40`) | same effect |
+| `FE 04 DrumOn` | (docs/63) | **`0x80060534`** | arms `track+0x34` bit 3 iff `player+0x34 != 0` |
+| `FE 14` key-split | (docs/63) | **`0x8005F4A0`** | sets `track+0x18` region list |
+| note/event processor | `0x8001C1A8`-class | **`0x8005E3FC`** | different code |
+| track struct | (docs/64/78 layout) | stride **`0x134`**, block **`+0x118`** | different offsets |
+
+### 79.14.4 Measured match table (four songs) [M]
+
+"Atten arg" = the attenuation argument handed to `0x800577EC`/`0x80057640` equals the record's `+6`;
+"VOL chain H1" = both observed channel volumes are reproduced exactly by the §79.14.3 chain with the
+record's attenuation and pan (one integer pregain); "H0" = the same test with attenuation ignored (a free
+pregain, no attenuation factor); "EON" = the voice's EON bit in the first EON write at/after the key-on
+equals record bit 7; "EON chain"/"KON chain" = the driver's mask equals the SPU write.
+
+| song (30 s trace) | drum key-ons | kit records hit | Atten arg | both-channel notes | VOL chain H1 | H0 | EON vs bit 7 | EON chain | KON chain |
+|---|---|---|---|---|---|---|---|---|---|
+| **131 Zidane's Theme** (`131`) | 384 | 4 of 6 used | **384/384** | 36 | **384/384** | 383/384 | **384/384** | **193/193** | **192/192** |
+| **409 You're Not Alone** (`409`) | 255 | 2 of 9 used | **255/255** | 255 | **255/255** | 219/255 | **255/255** | **147/147** | **146/146** |
+| **205 Hunter's Chance** (`205`) | 338 | 12 of 13 used | **338/338** | 338 | **338/338** | 325/338 | **338/338** | **255/256** \* | **254/255** \* |
+| **105 Vivi's Theme** (`105`) | 36 | 5 of 10 used | **36/36** | 36 | **36/36** | 34/36 | **36/36** | **115/115** | **114/114** |
+| **totals** | **1013** | - | **1013/1013** | 665 | **1013/1013** | 961/1013 | **1013/1013** | **710/711** \* | **706/707** \* |
+
+\* As multisets the 205 chains are exact (**256/256** EON masks, **255/255** KON masks; totals **711/711**
+and **707/707**): one consecutive pair (EON `0x1F640`, KON `0x39000`) is placed one write later by the
+register tracer than by the argument tracer around a frame boundary, so the in-order count is 255/256 and
+254/255 for that song. The SPU trace's boot writes (one EON `0x0`, one KEYON `0xFFFFFF` per document) are
+excluded from the multisets.
+
+**What the H0 column means.** With a hard-panned note the silent channel is reproduced by any pregain, so a
+free pregain can absorb a constant factor there; the H0 column therefore only drops below H1 where a note's
+pair constrains the factor. The decisive attenuation evidence is the cross-record test in §79.14.6, not the
+H0 column alone.
+
+### 79.14.5 Per-record detail [M]
+
+One row per kit record that was hit in the 30 s traces (a `-` pan index means a hard-panned record: one
+channel is 0, so no ratio is measurable; centre records give the symmetric pair 127/128).
+
+| song | key | art | atten `+6` | panRev `+7` | reverb bit 7 | hits | both-nonzero | H1 | H0 | inferred pan index |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 131 | 36 | 19 | 48 | `0xC0` | on | 35 | 35 | 35 | 35 | 127, 128 |
+| 131 | 38 | 29 | 80 | `0x80` | on | 174 | 0 | 174 | 174 | - |
+| 131 | 50 | 30 | 80 | `0xFF` | on | 174 | 0 | 174 | 174 | - |
+| 131 | 59 | 22 | 127 | `0xAE` | on | 1 | 1 | 1 | 0 | 110 |
+| 409 | 42 | 2 | 75 | `0xD0` | on | 146 | 146 | 146 | 146 | 144 |
+| 409 | 69 | 4 | 110 | `0x9D` | on | 109 | 109 | 109 | 73 | 93 |
+| 205 | 36 | 17 | 90 | `0x40` | **off** | 60 | 60 | 60 | 60 | 127, 128 |
+| 205 | 38 | 16 | 110 | `0xC0` | on | 28 | 28 | 28 | 28 | 127, 128 |
+| 205 | 41 | 11 | 114 | `0x98` | on | 14 | 14 | 14 | 7 | 88 |
+| 205 | 43 | 11 | 108 | `0xAB` | on | 5 | 5 | 5 | 5 | 107 |
+| 205 | 44 | 9 | 45 | `0xCA` | on | 90 | 90 | 90 | 90 | 138 |
+| 205 | 45 | 11 | 108 | `0xC0` | on | 28 | 28 | 28 | 28 | 127, 128 |
+| 205 | 46 | 12 | 45 | `0xCA` | on | 7 | 7 | 7 | 7 | 138 |
+| 205 | 47 | 11 | 108 | `0xDA` | on | 5 | 5 | 5 | 5 | 154 |
+| 205 | 48 | 11 | 120 | `0xEE` | on | 15 | 15 | 15 | 9 | 174 |
+| 205 | 49 | 10 | 105 | `0xC0` | on | 16 | 16 | 16 | 16 | 127, 128 |
+| 205 | 80 | 14 | 60 | `0xEE` | on | 50 | 50 | 50 | 50 | 174 |
+| 205 | 81 | 14 | 60 | `0xEE` | on | 20 | 20 | 20 | 20 | 174 |
+| 105 | 27 | 20 | 45 | `0xD0` | on | 16 | 16 | 16 | 16 | 144 |
+| 105 | 29 | 20 | 33 | `0xD0` | on | 8 | 8 | 8 | 7 | 144 |
+| 105 | 36 | 32 | 105 | `0xC0` | on | 8 | 8 | 8 | 8 | 127, 128 |
+| 105 | 80 | 19 | 80 | `0xA8` | on | 2 | 2 | 2 | 2 | 104 |
+| 105 | 81 | 19 | 95 | `0xA8` | on | 2 | 2 | 2 | 1 | 104 |
+
+The reverb-off case is **205 key 36** (panRev `0x40`): EON = 0 on all 60 of its hits, while the other 205
+records' voices have EON = 1 — the same discriminating case FF8's 110 Force Your Way provided. 131's kit is
+all reverb-on, so it cannot provide it; that is why 205 was added as a fixture. Two records can share an art
+(205 keys 41/43/45/47 all art 11, and 205 keys 80/81 art 14): the join is by art **and** the drum-setup call
+order, and the per-record attenuation values differ (`114/108/108/108`, `60/60`), which the measured
+arguments follow exactly.
+
+**Corpus census of the FF9 kit records [C]** (`scratch/ff9drums/probe_census.py`, all 108 documents):
+**67 documents** carry at least one *used* drum record (**367 used records**, 1-22 per kit; docs/72 §4 counts
+**73** documents with a non-zero kit pointer, so 6 have a pointer but play no drum notes). Attenuation
+`+6` spans **33..127** (49 distinct values; **no used record has attenuation 0**). Pan `+7` low 7 bits:
+**138 centre** (`0x40`), **229 off-centre**, 67 distinct values. Reverb bit: **353 on (96.2%)**, 14 off. So,
+as in FF8, the defaults are not an edge case: 62 % of the corpus's used drum records are panned off-centre and
+4 % have reverb off.
+
+### 79.14.6 The pan law, the pan index, and the pregain tests [D] [M] [R]
+
+**The pan law.** The table is 256 signed 16-bit values at **`0x8006F540`**, indexed by `panIdx` in the
+§79.14.3 chain. Its key values are FF8's exactly: `64 → 24576`, `65 → 24462`, `96 → 20940`, `128 → 17418`,
+`160 → 8570`, `190 → 276`, `191 → 0` (equal-power over the usable range `64..190`). Measured:
+
+* the per-document copies are pruned (§79.14.1: 51 non-zero entries in 131, 52 in 205, 52 in 105, 133 in
+  409) and **every non-zero entry equals FF8's static table at `0x80051854`** (0 disagreements);
+* the **union over all 108 documents fills 190/256 entries with no conflict and all 190 equal FF8's
+  values** — the two games use the same law;
+* every pan index this section's measurement reaches is present in that document's own copy (205: 28/28;
+  131: all except 191, which is 0 by definition).
+
+**The pan index is measured, not assumed.** From the L/R ratio of every both-channel note the index pair can
+be recovered independently of the record byte; all 21 record/pan pairs in the four songs give exactly
+`panIdx = pan7 + 0x40` — 205 keys 41/43/44/46/47/48/80/81 → 88/107/138/138/154/174/174/174; 409 keys 42/69 →
+144/93; 105 keys 27/29/80/81 → 144/144/104/104; 131 key 59 → 110; centre records → the symmetric pair
+127/128. The formula's extra `+ s16(player+0x5E) − 0x40` term is therefore `0`, and `0x8005681C` initialises
+`player+0x5E` to `0x40` — the net index is FF8's `pan7 + 0x40`. Separately, that same init gives
+`player+0x52 = 0x7F`, which is the writer FF8's §79.9 open question 1 could not pin; for FF9 the master
+scale is pinned `[D]`.
+
+**Attenuation is a real factor, not a free constant.** Two tests:
+
+1. **Per-note H1/H0** (§79.14.4): H0 (ignore attenuation) reproduces 961/1013 note pairs, H1 all 1013.
+2. **Cross-record pregain coincidence** (FF8 §79.3.4's test, restricted to notes with both channels
+   non-zero so the pregain is constrained): count the pairs of hits from *different* records that one
+   integer pregain explains.
+
+| song | pairs | H1 pairs | H0 pairs | example |
+|---|---|---|---|---|
+| 409 | 15,914 | **2,628** | **0** | keys 42 (atten 75) and 69 (atten 110) share pregain 3,150 |
+| 205 | 48,650 | **9,383** | 1,584 | keys 36/38 (atten 90/110) etc. share pregains |
+| 105 | 452 | **2** | **0** | |
+| 131 | 35 | 0 | 0 | not discriminating (only one off-centre record and one centre record, different track states) |
+| **totals** | **65,051** | **12,013** | **1,584** | |
+
+The 409 case is the clean one: its two drum tracks share pregain 3150 exactly under the recorded
+attenuations and never under H0. (131 cannot test it: its drum records are hard-panned except a single
+centre record, and the centre record's track volume changes between hits.)
+
+### 79.14.7 The melodic region volume is consumed [D] [M]
+
+`0x8005DD7C` writes `region+7 → track+0x12E` (§79.14.2), and the two programmers apply `track+0x12E` as the
+attenuation scale (§79.14.3). The measurement: for every melodic note (a `0x8005DD7C(track,key)` call) take
+the attenuation argument of the next programmer call for that track, and compare it with the volume of the
+region the key resolves to. Songs with non-127 region volumes are the discriminating fixtures: **26 of the
+108 documents** have at least one (`scratch/ff9drums/probe_census.py`; 205 and 105 are used here):
+
+| song | melodic notes (30 s) | region volume values | observed attenuation args | tracks consistent with one slot | discriminating notes | violations |
+|---|---|---|---|---|---|---|
+| 131 | 451 | 127 | 127 × 451 | 7/7 | 0 | **0** |
+| 409 | 185 | 127 | 127 × 185 | 7/7 | 0 | **0** |
+| **205** | 735 | **110**, 127 | 127 × 717, **110 × 18** | 24/24 | 581/581 | **0** |
+| **105** | 236 | **90**, 127 | 127 × 136, **90 × 100** | 11/11 | 125/125 | **0** |
+| **totals** | **1607** | - | - | **49/49** | **706/706** | **0** |
+
+"Discriminating note" = a note whose key maps to different region volumes under different instrument-slot
+choices, i.e. the observation actually tests the mapping; every such observation falls in the candidate set
+and 0 observations fall outside it. Concretely:
+
+* **205**: the only non-127 regions are slot 4's (keys 0-73, art 18, volume 110); the 18 notes that measured
+  110 are keys 68 and 73 on tracks `0x8007C480`/`0x8007C5B4`, inside that range, and the same tracks' other
+  keys measure 127 through their other slots' regions. Two tracks resolve to a **unique** slot and all 18 of
+  their notes match it.
+* **105**: slots 0/8/9 carry the volume-90 regions over keys 0-60; the 100 notes that measured 90 are keys
+  50/52/55/57/58, and the 136 notes that measured 127 are outside those regions' slot assignments. These are
+  the exact region statements docs/72 §3 records; the driver matches them.
+
+**Consequence for the model.** FF9 needs the *same two-level defaults layer* as FF8: a default volume on the
+melodic region (0..127, unity 127, applied as `(vol*value)>>7` with 0 = ×1) and a drum-record layer (key →
+articulation, relUnity, volume/attenuation, pan in `AA` units, reverb-on). No FF9-specific third level and no
+per-sample defaults. The scales are FF8's: attenuation 0..127 with 0 = unity (census: values 33..127 across
+the 367 used records), pan `0x00`/`0x40`/`0x7F` = hard left/centre/hard right, reverb one bit.
+
+**One trap for the model:** a region volume of `0` means ×1, not silence (the programmers' `if (atten != 0)`
+branch skips the scale), and **5 of the 26 documents with non-127 region volumes actually carry a volume-0
+region** (`204a Song of Memories`, `206 Qu's Marsh`, `304 Mountain Pass`, `418 Hidden Lips`, `531 Doga and
+Une`) — a model that mapped 0 to silence would mute those instruments.
+
+### 79.14.8 What did not confirm / limitations
+
+* **The absolute pregain `G` is not observable**, exactly as in FF8 §79.6.4: it is a track state
+  (`(E*V>>7) + tremolo` × master) that the register trace only sees as a product. The attenuation factor is
+  established by `[D]` (the multiply), by `[M]`'s argument equality on every drum note, and by the
+  cross-record coincidence test — not by reading the factor directly.
+* **131 cannot test the numerical attenuation factor** (its drum records are hard-panned; only 36 of its
+  notes have both channels non-zero and none share a pregain under either hypothesis). 409 and 205 carry that
+  test.
+* **205's EON/KON chains** are exact as multisets but 1 write out of order between the two tracers
+  (255/256 in order), explained in §79.14.4 — not a driver difference.
+* **The pitch law was not re-derived.** The drum setup passes `record+1` to the shared pitch calculator
+  `0x8005DFE0` with the art record and `track+0x108`, which matches FF8's pitch rule's *inputs*, but this
+  section did not measure `PITCH` values against docs/68 §68.7.4's cent-level law.
+* **No used drum record anywhere in the corpus has attenuation 0** (census: 67 kits, 367 records, values
+  33..127), so the "0 = ×1" branch is `[D]` only — no retail data exercises it.
+* **The 24-voice dynamic allocator is still not decoded** (docs/70 §6); the drum setup's voice index comes
+  from the trace, not from the allocator's rules.
+* **The per-document images are pruned** (§79.14.1); every static claim here was read from a document that
+  executes the path in question, and shared tables were reconstructed from the union.
+* **No A1 (direct-art) document was traced.** 416's handler writes `track+0x12E = 0` `[D]`; the audio effect
+  of that default was not measured.
+
+### 79.14.9 Corrections to the existing docs
+
+1. **docs/79 §79.12's FF9 row** said "not measured this round — the user said hold off on FF9 work" and
+   `[U] likely a similar drum-record shape; do not assume`. It is replaced by the measured summary, which
+   points here.
+2. **docs/79 §79.7.4's FF9 note** said `ff8_pc_trace.exe` is "specific to the FF8 base image". It is generic:
+   an FF9 PSF with FF9 VMAs in the watch list traces fine, and the FF9 measurement above uses it.
+   item 1 (as appended by the implementation round) was written before this measurement and now points here.
+3. **docs/69 §5's "runtime state tables" rule generalises to the whole FF9 document image.** It is not only
+   the decode tables: unexecuted code is nop-filled and unread data (including shared tables) is zero
+   (§79.14.1). A future FF9 reader must not treat "zero in one document" as "not part of the format" and
+   must not read a shared table from a single image.
+4. **docs/72 §11 item 1 is answered**: region volume, drum attenuation and pan/reverb are now measured (this
+   section); docs/72's §2/§3/§4 layouts are confirmed by the driver (`+6` attenuation, `+7` pan|reverb for
+   drums; `+7` volume for regions; `+1`/`+2` key range for regions).
+5. **docs/72 §4's "no transpose" rule** is confirmed at the driver (`key = pitchClass + 12*octave`, used
+   directly as the drum-table index); no clamp was observed because no corpus note exceeds its table.
+6. **The answer to docs/79's model question is unchanged for FF9**: defaults live on the record
+   (region / drum kit key), never on the shared sample; FF9 needs the same two-level layer as FF8.
+
+### 79.14.10 Open questions `[U]`
+
+1. **`[U]` The exact FF9 pitch law.** `record+1` reaches `0x8005DFE0` with the art record, and the semitone
+   table is at `0x8006F410`; the FF8 round verified the cent-level result. Would be settled by measuring
+   `PITCH` writes against docs/68 §68.7.4's rule on the same four fixtures (same join as §79.14.1).
+2. **`[U]` Whether `player+0x5E` (the pan bias, initialised `0x40`) can vary per song** (e.g. a headphone
+   pan setting). Would be settled by a document whose measured pan index offset differs from 64.
+3. **`[U]` The EON rebuild cadence in FF9.** Unlike FF8's every-tick rebuild, FF9's runs only when
+   `*(u32*)(0x80083158+8) & 0x100` is set (the same dirty bit the drum path sets). Whether a voice handoff
+   can leave EON stale without a dirty flag depends on the undecoded allocator. Would be settled by decoding
+   the allocator or by a trace that observes a voice handoff without an intervening dirty flag.
+4. **`[U]` The region resolver's behaviour for a key in a gap** between regions (the code scans by `keyHigh`
+   ascending / `keyLow` descending, and the corpus has no such key). Would be settled by a synthetic
+   sequence with a gap key — not present in retail, so this is a format-edge question, not a corpus one.
+
+### 79.14.11 Reproduction and artefacts
+
+Everything is under `scratch/ff9drums/` (scratch only, not committed; fixtures are never committed).
+
+**Register traces** (30 s, `-RequireAkao`; `akaoDetected=1 driverType=2` on all four):
+
+```
+$env:Path="C:\msys64\mingw32\bin;C:\msys64\usr\bin;$env:Path"
+$env:AKSEQ_SPU_CACHE="$PWD\scratch\verify\psf-cache"
+$env:PSF_SPU_MCP_STATUS="$env:AKSEQ_SPU_CACHE\mcp-live.json"
+pwsh -NoProfile -File tools\psf_trace.ps1 `
+  -Psf "FF9PSF\131 Zidane's Theme.psf" `
+  -Out "scratch\ff9drums\traces\131-30.jsonl" -Seconds 30 -RequireAkao
+# same for "FF9PSF\409 You're Not Alone!.psf", "FF9PSF\205 Hunter's Chance.psf",
+#           "FF9PSF\105 Vivi's Theme.psf"
+```
+
+**Driver-argument traces** (external tool, read-only checkout; the watch file is one VMA per line):
+
+```
+C:\AI_Work\PSF-SPU-Player\source\build\mingw32-release\ff8_pc_trace.exe `
+  "FF9PSF\131 Zidane's Theme.psf" - 30 `
+  scratch\ff9drums\watch-drums.txt scratch\ff9drums\pc\131-args.txt
+```
+
+`scratch/ff9drums/watch-drums.txt` = `8005E170`, `8005E3FC`, `80057640`, `800577EC`, `800575B4`,
+`800575EC`, `80057898`, `8005F4A0`, `8005DD7C`, `80060534`, `8005F264`, `8005F044`, `8005F0F0`,
+`8005DFE0`, `8005EE8C`, `8005FEB4`, `8005F370`, `80058F34`.
+
+**Measurement:**
+
+```
+python scratch\ff9drums\run_measure.py "FF9PSF\131 Zidane's Theme.psf" `
+  scratch\ff9drums\pc\131-args.txt scratch\ff9drums\traces\131-30.jsonl `
+  --json scratch\ff9drums\131-measure.json
+```
+
+**Driver disassembly and image checks:**
+
+```
+python scratch\ff9drums\ff9img.py dis "FF9PSF\131 Zidane's Theme.psf" 0x8005E170 0x8005E3C0
+python scratch\ff9drums\ff9img.py spu "FF9PSF\131 Zidane's Theme.psf"     # SPU-register writers
+python scratch\ff9drums\dataflow_scan.py "FF9PSF\131 Zidane's Theme.psf" # constant-propagated stores
+python scratch\ff9drums\ff9bank.py                                       # kit/region tables of 9 fixtures
+python scratch\ff9drums\probe11.py                                       # pan-law union vs FF8's table
+python scratch\ff9drums\probe_prune.py                                    # image-pruning evidence
+```
+
+**Scripts:**
+
+| file | what it does |
+|---|---|
+| `ff9img.py` | PSF1/PS-X EXE loader (image = text at `0x80010000`), capstone disassembler, SPU-register scan |
+| `dataflow_scan.py` | linear constant-propagation store scan (finds the mask writers and the table readers) |
+| `ff9bank.py` | docs/72 §2-4 parser: drum kit, 16-slot region lists, arts, SSA mapping |
+| `measure_ff9.py` | PC/SPU trace parsers, voice/register indexes, per-track programmer attribution |
+| `run_measure.py` | the §79.14.4-79.14.7 measurement (join, H1/H0, pan index, chains, melodic volume) |
+| `probe_census.py` | the `[C]` census: non-127 region-volume documents and the 67 kits' 367 used records |
+| `probe11.py`, `probe_prune.py`, `probe15.py`, `probe_chain.py` | pan-law union, pruning evidence, table-writer search, chain mismatch diagnosis |
+
+**Artefacts referenced above:**
+
+```
+scratch/ff9drums/traces/{131,409,205,105}-30.jsonl      8.9-9.9 MB each  (register traces)
+scratch/ff9drums/pc/{131,409,205,105}-args.txt           0.21-0.50 MB    (argument traces)
+scratch/ff9drums/{131,409,205,105}-measure.json/.txt     measurement output + report
+scratch/ff9drums/watch-drums.txt                         the watch list above
+```
+
+### 79.14.12 Bottom line
+
+* **FF9 `VERSION_3_2` consumes the drum record's `+6` attenuation, `+7` pan (low 7 bits) and `+7` bit-7
+  reverb-on**, and the driver writes them into the same three sinks FF8 uses: attenuation into the
+  region-volume/attenuation slot (`track+0x12E`), pan into the `AA`-encoded track pan state
+  (`track+0xBE`), reverb into the player's reverb-on track mask (`player+0x40`), expanded to the voice's EON
+  bit and written to `0x1F801D98/D9A` at the end of the tick. `[D]` `[M]`
+* **The drum record is byte-compatible with FF8's** and is key-indexed from `player+0x34 + key*8`, with
+  `player+0x34` loaded from `seq+0x34+drumRel` at song start; `FE 04 DrumOn` arms drum mode only when that
+  pointer is non-NULL. `[D]`
+* **The melodic key-split region's `+7` volume is consumed** through the same attenuation sink — FF9 has
+  FF8's two-level defaults layer (region volume + drum-record volume/pan/reverb), not a different shape. `[D]`
+  `[M]` **1607** melodic notes, 118 of them non-127, 0 violations.
+* **Measured totals:** **1013/1013** drum key-ons for the attenuation argument and for both channel volumes
+  under the measured formula; **1013/1013** for EON = record bit 7; **711/711** EON masks and **707/707** KON
+  masks equal to the SPU writes; **12,013** cross-record pregain coincidences under H1 vs **1,584** under H0.
+* **FF9's pan law is FF8's table** (190/190 union entries equal `0x80051854`'s values) and the pan index is
+  `pan7 + 0x40` (the extra `player+0x5E = 0x40` term is initialised by `0x8005681C`, which also pins the
+  master `player+0x52 = 0x7F`). The per-document table copies are pruned runtime state, not a different law.
+* **The FF9 document image is pruned to the memory the document's playback touches** (unexecuted code is
+  nop-filled, unread table entries are zero); read shared tables from the union of documents.
+* Nothing was changed in `core/`, `ui/`, `tests/`, `tools/` or the locale files by this section; it is a
+  research section plus the §79.12 row and the docs index row.
+
