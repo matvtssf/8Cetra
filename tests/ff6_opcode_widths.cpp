@@ -909,6 +909,8 @@ int main() {
       // cartridge END block does (16 one-shots, plus crash and conga, which the hardware loops).
       std::size_t drumsChecked = 0;
       std::size_t drumsMismatched = 0;
+      std::size_t drumsEncodedMismatched = 0;
+      std::string firstDrumEncodedMismatch;
       std::string firstDrumMismatch;
       for (const DrumRow& drum : kDrums) {
         if (drum.index >= akseq::codec::snes::kFf6LibrarySampleCount) continue;
@@ -931,6 +933,29 @@ int main() {
         }
         Check(want == got, std::string("drum ") + drum.name + " " + (got ? "loops" : "is a one-shot") +
                                ", the cartridge's END block " + (want ? "loops" : "plays it once"));
+        // AND THE ENCODED BYTES, not only the articulation's addresses: a one-shot row must end with
+        // the PS1's End+Mute flag (0x01) and a looped one with End+Repeat (0x03). This is the flag the
+        // real voice follows (`tests/ff6_loops.cpp` [4c] renders the kick through it), so a builder that
+        // set `spuLoop` right but encoded a repeat would fail here rather than only in a render.
+        const std::size_t firstBlock =
+            (bank->articulations[drum.index].spuStart - bank->spuDest) / 16u;
+        std::uint8_t lastFlag = 0;
+        for (std::size_t b = firstBlock; b < bank->samples.size() / 16u; ++b) {
+          lastFlag = bank->samples[b * 16u + 1u];
+          if ((lastFlag & 0x01u) != 0u) break;
+        }
+        const std::uint8_t wantFlag = want ? 0x03u : 0x01u;
+        if (lastFlag != wantFlag) {
+          ++drumsEncodedMismatched;
+          if (firstDrumEncodedMismatch.empty()) {
+            char text[16];
+            std::snprintf(text, sizeof text, "%s ends 0x%02X", drum.name, lastFlag);
+            firstDrumEncodedMismatch = text;
+          }
+        }
+        Check(lastFlag == wantFlag,
+              std::string("drum ") + drum.name + "'s encoded row ends with " +
+                  (want ? "End+Repeat (0x03)" : "End+Mute (0x01)") + ", the flag the voice follows");
       }
       Check(drumsChecked == sizeof(kDrums) / sizeof(kDrums[0]),
             "all 18 FF6 drum rows were checked against the cartridge (" +
@@ -939,6 +964,11 @@ int main() {
             "every FF6 drum's bank loop state equals the cartridge's END|LOOP flag (" +
                 std::to_string(drumsMismatched) + " mismatch(es)" +
                 (firstDrumMismatch.empty() ? std::string() : ", first: " + firstDrumMismatch) + ")");
+      Check(drumsEncodedMismatched == 0,
+            "every FF6 drum's ENCODED row ends with the flag its loop state requires (" +
+                std::to_string(drumsEncodedMismatched) + " mismatch(es)" +
+                (firstDrumEncodedMismatch.empty() ? std::string()
+                                                  : ", first: " + firstDrumEncodedMismatch) + ")");
 
       // 14c. THE KICK ITSELF, the row the user reported, pinned by content hash rather than position.
       {

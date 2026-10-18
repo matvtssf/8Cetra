@@ -2323,12 +2323,13 @@ whose `hasLoop` is 1. The other 15 one-shots were already one-shots.
 
 **THE GATES, AND THEY WERE SEEN TO FAIL FIRST.** `tests/ff6_opcode_widths.cpp` section 14 now checks, on the
 built bank and on the ROM: (a) no row loops when its END block has LOOP=0; (b) every one of the 18 drum rows
-loops exactly when the cartridge does, pinned by content hash; (c) the kick specifically is a one-shot. On the
-pre-fix tree it reported **6 failures** (`the bank loops NO row whose BRR END block has LOOP=0 (1 row(s), first:
-kick)`, `drum kick loops, the cartridge's END block plays it once`, ...); after the fix, **111 checks, 0
-failures**. `tests/ff6_loops.cpp` [4c] renders the kick through the real SPU voice: pre-fix **8 failures**
-(stored 56000 Hz, END+REPEAT, `on=1`, late energy 2.18e12), after the fix **29 checks, 0 failures** (`on=0
-endx=1`, late energy exactly 0).
+loops exactly when the cartridge does, pinned by content hash; (c) each drum's ENCODED row ends with the flag
+its state requires (End+Mute 0x01 for a one-shot, End+Repeat 0x03 for a loop), which is the flag the real voice
+follows; (d) the kick specifically is a one-shot. On the pre-fix tree it reported **6 failures** (`the bank
+loops NO row whose BRR END block has LOOP=0 (1 row(s), first: kick)`, `drum kick loops, the cartridge's END
+block plays it once`, ...); after the fix, **130 checks, 0 failures**. `tests/ff6_loops.cpp` [4c] renders the
+kick through the real SPU voice: pre-fix **8 failures** (stored 56000 Hz, END+REPEAT, `on=1`, late energy
+2.18e12), after the fix **29 checks, 0 failures** (`on=0 endx=1`, late energy exactly 0).
 
 **A LATENT TEST DEFECT FOUND WHILE DOING THIS, and fixed.** `tests/ff6_loops.cpp`'s flute voice check seeded
 `Voice::startBlock`/`repeatAddress` with `spuStart - spuDest`, but the upload lands the section AT `spuDest` and
