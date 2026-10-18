@@ -997,6 +997,23 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
   int directArt = -1;
   int outputProgram = -1;
 
+  // THE NOTE THE NEXT TIE CONTINUES, WHICH IS NOT ALWAYS `result.events.back()`.
+  //
+  // A tie does not always arrive immediately after its note. FF8 streams interleave parameter changes with
+  // the ties of a held note - the ordinary shape is `Note, Tie, ExpressionFade, Tie, ExpressionFade, Tie, ...`
+  // - and the old rule ("extend only when the LAST EMITTED event is the note") therefore dropped every tie
+  // after the first interleaved control. Measured on 901 The Landing (Alternate), track 3: the first note's
+  // written span is Note(96) + TieLen(72) + the ten ties and the final Tie(48) that follow = 2136 ticks,
+  // and the real driver holds that note from 0.09 s to 43.8 s; the old conversion emitted duration 168
+  // ticks (3.5 s), which is the user's "the first note is supposed to be much much longer". 70 of the 86
+  // FF8 documents contain ties separated from their note by control events, so this is not one song.
+  //
+  // A new Note replaces the index, a Rest clears it (a release ends the note a tie would continue), and
+  // control events leave it alone. Ties are folded into the note rather than emitted as events: that is
+  // the image-less model's own shape (a note owns its whole written span), and the exporter already
+  // rewrites a note that owns events inside its span into a note byte plus tie bytes.
+  std::size_t lastNoteEvent = static_cast<std::size_t>(-1);
+
   std::vector<LoopFrame> loops;
   std::unordered_map<std::uint32_t, int> backwardVisits;
   std::unordered_map<std::uint32_t, std::int32_t> addrTick;
@@ -1129,6 +1146,7 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             noteEvent.operandBytes = 0;
             pushEvent(result, noteEvent);
             result.notes++;
+            lastNoteEvent = result.events.size() - 1;
             if (isDrum) result.percussion = true;
           }
         } else if (!emit) {
@@ -1138,11 +1156,20 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
         break;
       }
       case Kind::Tie: {
-        if (emit && !result.events.empty()) {
-          Event& last = result.events.back();
-          if (last.category == Category::Note) {
-            last.duration += d.delta;
-            last.deltaTime += d.delta;
+        // A TIE CONTINUES THE NOTE BEFORE IT EVEN WHEN CONTROL EVENTS WERE EMITTED IN BETWEEN (see
+        // `lastNoteEvent`). It always extends BOTH fields:
+        //   * `duration` is what the Player schedules the note-off from;
+        //   * `deltaTime` is the written span this image-less model gives the note, and the exporter reads
+        //     it as the note's span (`spanOfOwnTime`) when it rewrites the note byte and inserts the tie
+        //     bytes for any control that lands inside the span.
+        // Adding the tie to the last emitted event instead would be wrong the moment a control event
+        // follows the note: it would move that control later in the tick timeline while still cutting the
+        // note. Measured: 901's first note was 168 ticks instead of 2136.
+        if (emit && lastNoteEvent < result.events.size()) {
+          Event& note = result.events[lastNoteEvent];
+          if (note.category == Category::Note) {
+            note.duration += d.delta;
+            note.deltaTime += d.delta;
           }
         }
         if (!emit) result.ties++;
@@ -1151,6 +1178,8 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
         break;
       }
       case Kind::Rest: {
+        // A REST RELEASES THE VOICE, so a tie after it must not resurrect the previous note.
+        lastNoteEvent = static_cast<std::size_t>(-1);
         if (!emit) result.rests++;
         if (emit) result.rests++;
         tick += d.delta;

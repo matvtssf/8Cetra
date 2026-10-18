@@ -125,7 +125,7 @@ Two things happen, in order:
 
 | FF8 | Converted to |
 |---|---|
-| notes `0x00..0x83`, ties `0x84..0x8E`, rests `0x8F..0x99` | FF7 note/tie/rest model; written span minus the driver's two-tick cut, full span under a tie or `CC` slur |
+| notes `0x00..0x83`, ties `0x84..0x8E`, rests `0x8F..0x99` | FF7 note model; **ties are folded into the note's `duration` and written span, and continue to do so when control events sit between the ties** (the ordinary FF8 shape `Note, Tie, ExpressionFade, Tie, ...`), written span minus the driver's two-tick cut when no tie follows, full span under a tie or `CC` slur |
 | `0xF0..0xFD` explicit-length note/tie/rest | same, with the explicit length |
 | `FE 00` tempo (u16, `BPM = t/218.4533`) | `0xE8` with the operand rescaled to the FF7 divisor (`t × 214.998204/218.4533`; 18569 → 18275) |
 | `FE 02` reverb depth | `0xEA` |
@@ -202,7 +202,8 @@ set: 86/86 import, every one with notes, no `0xF4`/`0xF8`/`0xEC`/`0xED`, ≤24 t
 the host's own mapping. 908 Choir Chant additionally proves drum-only songs sound (16 drum notes, RMS
 ≈1590). The consolidation section imports 303/412 with the toggle on and asserts the channel count, the
 source-track accounting, no overlapping notes inside a channel and the handoff resets; 203 is the negative
-case (needs 31 channels, falls back to 24). 181 checks, 0 failures. The oracle, drum-pitch, loop-inflation and export-plan regressions are sections [6]..[10].
+case (needs 31 channels, falls back to 24). 188 checks, 0 failures. The oracle, drum-pitch, loop-inflation,
+export-plan and interleaved-tie regressions are sections [6]..[11].
 
 Merged audio was compared with the unmerged render: 303's first 20 s correlates 1.0000 (the extra merged
 parts are later in the song) and the whole render's RMS is unchanged (2787.8 vs 2786.6), so consolidation
@@ -410,6 +411,19 @@ file with id 1 keyed 211 notes in 15 s with 13 voices in ENVX. The id is now 1 (
    stream) and were anchored to the source game's overlay VMA. Fixed in `exportSong` / `exportPsfTo` /
    `psfExportHost`.
 8. **Sequence id 0** (above).
+9. **A tie separated from its note by a control event was dropped, cutting long notes short.** The fold
+   rule extended a note only while the *immediately preceding emitted event* was the note. FF8's ordinary
+   held-note shape interleaves the ties with parameter changes - `Note, Tie, ExpressionFade, Tie,
+   ExpressionFade, Tie, ...` - so every tie after the first interleaved control was orphaned. Measured on
+   the user's report, 901 The Landing (Alternate): the raw stream of track 3 is `Note(96) + TieLen(72) +
+   ([ExpressionFade, Tie(192)] x 5) + Tie(192) x 5 + Volume + Tie(48)` = **2136 ticks**, and the real driver
+   (PSF-SPU-Player tracer, SSA `0x0B000`) keys that pad at 0.09 s and re-uses the voice at **43.8 s**; the
+   conversion emitted **168 ticks (3.5 s)**. Corpus-wide, 70 of the 86 documents contain ties separated from
+   their note by control events (14,666 orphaned ties), so this is a class, not one song. The walk now keeps
+   the index of the last emitted Note (`lastNoteEvent`, replaced by a new note, cleared by a rest) and
+   extends its `duration` and `deltaTime` across control events; the image-less model's exporter already
+   turns a note that owns events inside its span into a note byte plus tie bytes. Tested by [11], which
+   asserts the pad is 2136 ticks and has no later note before that.
 
 ## 68.11 Oracle caveats and open items
 

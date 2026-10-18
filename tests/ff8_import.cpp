@@ -46,6 +46,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
 using akseq::codec::akao::Ff8Import;
 using akseq::codec::akao::importFf8;
 using akseq::codec::akao::looksLikeFf8Image;
@@ -851,6 +852,66 @@ int main() {  std::printf("ff8_import: FF8 (VERSION_3_1) -> FF7 model + synthesi
       }
     } else {
       std::printf("  SKIP: FF7PSF/101 The Prelude.minipsf is not present\n");
+    }
+  }
+
+  // --- [11] A TIE EXTENDS ITS NOTE ACROSS CONTROL EVENTS THAT SIT BETWEEN THEM ------------------------
+  //
+  // The user's report: "longer notes that appear to have manual volume settings applied cuts the note
+  // prematurely ... an example is the FF8 demo song 'The Landing' (called 'The Landing (Alternate)'). The
+  // first note is supposed to be much much longer." The raw stream of 901 track 3 is
+  //   Note(96) + TieLen(72) + ([ExpressionFade, Tie(192)] x 5) + Tie(192) x 5 + Volume(0xA3) + Tie(48)
+  // so the first note's written span is 2136 ticks. FF8 interleaves the fades with the ties (that is the
+  // "manual volume settings" the user heard), and the old rule extended only when the LAST EMITTED event
+  // was the note, so every tie after the first fade was dropped: the pad played 168 ticks (3.5 s).
+  // Measured against the real driver with the PSF-SPU-Player tracer: it keys the pad (SSA 0x0B000, the
+  // shared id5 strings sample) at 0.09 s and re-uses the voice at 43.8 s, i.e. ~44 s of note. 70 of the 86
+  // FF8 documents contain ties separated from their note by control events.
+  {
+    const fs::path file = fixtureDir / "FF8 901 The Landing (Alternate).minipsf";
+    if (fs::exists(file)) {
+      std::printf("[11] 901 The Landing (Alternate): ties extend the note across interleaved controls\n");
+      Loaded song = loadSong(file);
+      check(song.ok, "901 imports: " + song.detail);
+      if (song.ok && song.import.sequence.tracks.size() > 3) {
+        const auto& track = song.import.sequence.tracks[3];
+        const Event* first = nullptr;
+        for (const auto& e : track.events) {
+          if (e.category == Category::Note) {
+            first = &e;
+            break;
+          }
+        }
+        check(first != nullptr, "901 track 3 has a note");
+        if (first != nullptr) {
+          check(first->tick == 0, "901's pad starts at tick 0");
+          check(first->duration == 2136,
+                "901's pad keeps the whole written span: 2136 ticks, not the 168 the adjacent-tie rule "
+                "left (duration " + std::to_string(first->duration) + ")");
+          check(first->deltaTime == 2136,
+                "the image-less model gives the pad its whole span so the exporter can carry it (deltaTime " +
+                    std::to_string(first->deltaTime) + ")");
+          int controlsInside = 0;
+          for (const auto& e : track.events) {
+            if (e.category == Category::Control && e.tick > 0 && e.tick < first->duration) {
+              ++controlsInside;
+            }
+          }
+          check(controlsInside >= 5,
+                "the stream really interleaves control events inside the pad's span (" +
+                    std::to_string(controlsInside) + ")");
+          // AND NO LATER NOTE ON THE TRACK STARTS INSIDE THE PAD'S SPAN, so the assertion above is the
+          // note's duration and not a different note's.
+          for (const auto& e : track.events) {
+            if (e.category == Category::Note && &e != first) {
+              check(e.tick >= 2136, "the next note on the pad's track starts after the pad ends");
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      std::printf("  SKIP: FF8PSF/FF8 901 The Landing (Alternate).minipsf is not present\n");
     }
   }
 
