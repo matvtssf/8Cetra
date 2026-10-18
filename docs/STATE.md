@@ -104,7 +104,11 @@ suggests the row's game's target — a user move is the only thing treated as an
 lets a dynamic target keep every FF8/FF9 part (the Player runs 24 voices in `LowestPriority`, clamps in
 `OneToOne`), and the importers take the target's ceiling and merge only for static targets; FF8/FF9 export uses
 the loaded document (or the psflib beside it) as the driver base. A manual FF7 target on a kept-track song
-warns (`status.target.tracksNotHeld`) instead of losing tracks silently.
+warns (`status.target.tracksNotHeld`) instead of losing tracks silently. The mapping modal is the
+**translation controller** (the user, 2026-10-18: "whether you want to use FF5 on FF7, or later on it'll be
+used to downgrade FF9 to FF5"): it opens only for a cross-system load, so FF8→FF8 and FF9→FF9 no longer ask
+(nothing to translate); cross-system loads to FF7 still open it, and translations to a V3 writer wait for
+that target's instrument catalogue (the user's "later on"). `--selftest-ui` records the decision.
 
 Verified on the packaged build: FF9 default is `source=ff9 target=ff9 session=ff9 allocation=lowest player=lowest
 PASS` with a staggered hardware mask, and `--export-psf` with **no flags** writes a self-contained FF9 PSF that

@@ -6822,23 +6822,37 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     say("instruments standard: %s", instruments_->instrumentMapSummary().toStdString().c_str());
     say("instruments output driver: %s", std::string(runningDriver().id).c_str());
     // THE OUTPUT-TARGET RULE, AS A DURABLE CHECK (the user's rule, docs/86). A loaded song targets its own
-    // game's writer when one exists and the LOWEST target (ff7) otherwise, and the session's player must be
-    // running that target's allocation policy. Printed for every fixture so a script can assert the rule on
-    // FF7/FF8/FF9/FF4/FF5/FF6/NES without reading a screenshot, and marked PASS/FAIL so a regression is a
-    // failing line rather than a changed one nobody reads.
+    // game's writer when one exists and the LOWEST target (ff7) otherwise. An explicit choice
+    // (Song List/`--output-driver`) legitimately differs from that rule for one load, so the check compares
+    // the session against the target that was APPLIED (`psfOutputDriverId_`, set by `applyOutputTarget`)
+    // and prints the automatic rule alongside it — a bare rule comparison marked the override FAIL, which
+    // was the check being wrong, not the product: "loaded FF9, forced FF7 output" must PASS with
+    // rule=ff9 target=ff7.
     {
-      const std::string target = outputTargetForLoadedSong(driverId_);
+      const std::string rule = outputTargetForLoadedSong(driverId_);
+      const std::string applied = psfOutputDriverId_;
       const akseq::config::MusicSystemDriver& session = runningDriver();
       const std::string sessionId(session.id);
       const bool dynamic =
           session.allocation == akseq::config::ChannelAllocation::LowestPriority;
-      const bool matches = target == sessionId &&
+      const bool matches = applied == sessionId &&
                            playback_.channelAllocation() == session.allocation;
-      say("output target: source=%s target=%s session=%s allocation=%s player=%s %s",
-          driverId_.c_str(), target.c_str(), sessionId.c_str(), dynamic ? "lowest" : "onetoone",
+      say("output target: source=%s rule=%s target=%s session=%s allocation=%s player=%s %s",
+          driverId_.c_str(), rule.c_str(), applied.c_str(), sessionId.c_str(),
+          dynamic ? "lowest" : "onetoone",
           playback_.channelAllocation() == akseq::config::ChannelAllocation::LowestPriority ? "lowest"
                                                                                             : "onetoone",
           matches ? "PASS" : "FAIL: the loaded song's target is not the driver in force");
+      // AND WHETHER THE TRANSLATION CONTROLLER OPENED. The mapping modal maps one music system's
+      // instruments onto another's, so a same-system load (FF8 -> FF8, FF9 -> FF9) must skip it while a
+      // cross-system one (-> FF7) asks. Printed because a headless run suppresses modals, so "nothing
+      // blocked" proves nothing; this is the decision `openSong` actually made (the user's "it shouldn't
+      // need to right?", docs/86 §2.1).
+      if (driverId_ == "ff8" || driverId_ == "ff9") {
+        say("mapping modal: %s", lastMappingModalDecision_.c_str());
+      } else {
+        say("mapping modal: not applicable (a %s source has no instrument-translation step)", driverId_.c_str());
+      }
     }
     onRailChanged(5);  // Samples, same panel read the other way
     say("samples model: %s", instruments_->summary().toStdString().c_str());
@@ -11346,9 +11360,16 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // FF8/FF9 target is a dynamic allocator with no per-track voice, so the import passes the 32-track model
   // ceiling and NOTHING is merged, aliased away or dropped — the user's "keeping the tracks". A Song List
   // choice or `--output-driver` that the user made explicitly wins here (pendingOutputDriverId_).
-  const std::string outputTarget =
-      outputTargetForLoadedSong(isFf8 ? "ff8" : isFf9 ? "ff9" : "ff7");
+  //
+  // THE MAPPING MODAL BELOW IS THE TRANSLATION CONTROLLER (the user, 2026-10-18): it takes one music
+  // system's instruments and maps them onto another's (FF5 -> FF7 today; FF9 -> FF5 once that target
+  // exists). It is needed exactly when the source and the target are DIFFERENT systems — a song imported by
+  // the FF8 driver into the FF8 writer is already home. `sourceMatchesTarget` is that fact, and it is what
+  // decides whether the modal opens; the target's allocation policy only decides the import's track shape.
+  const std::string sourceSystemId = isFf8 ? "ff8" : isFf9 ? "ff9" : "ff7";
+  const std::string outputTarget = outputTargetForLoadedSong(sourceSystemId);
   const bool dynamicOutputTarget = outputTargetUsesDynamicAllocation(outputTarget);
+  const bool sourceMatchesTarget = sourceSystemId == outputTarget;
   std::shared_ptr<const akseq::play::AkaoBank> importedBank;
   std::string importedBankLabel;
   if (isFf8) {
@@ -11479,17 +11500,42 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     // THE ARRANGE PATH, exercised headlessly. Same helper the modal uses. The demo mapping is empty, so
     // every row takes the fallback: the converted sequence's program numbers are rewritten to FF7 program
     // numbers and no bank override is installed, because arranged music plays the FF7 host bank's samples.
+    //
+    // AND THE MODAL IS THE TRANSLATION CONTROLLER, SO IT OPENS ONLY WHEN A TRANSLATION IS NEEDED. The user's
+    // question, 2026-10-18: "why is the mapping modal popping up when an input driver imports music for an
+    // output driver that matches? it shouldn't need to right?" — right: an FF8 song targeting the FF8 writer
+    // is already in its own system, so there is nothing to translate and the modal is skipped. It still
+    // opens for a genuinely cross-system load (FF8 -> FF7 today; FF8 -> FF9/FF5 once those targets have
+    // their own instrument catalogues, the user's "later on it'll be used to downgrade FF9 to FF5"). Today
+    // the modal's output column can only name FF7 PROJECT programs (`lockedFf7ProjectBank`), so a
+    // translation TO a V3 writer has no target catalogue yet and is skipped rather than shown with a
+    // column that would be a lie; `sourceMatchesTarget` is the translation test, so it becomes sufficient
+    // on its own the day those catalogues exist.
+    arrangedOnHostBank_ = false;
+    lastMappingModalDecision_ =
+        sourceMatchesTarget
+            ? "skipped: FF8 -> FF8 needs no translation (PASS)"
+            : (dynamicOutputTarget
+                   ? "skipped: translation to a V3 writer has no target instrument catalogue yet"
+                   : (suppressModals_ ? "would show for an FF7 target (suppressed in this headless run)"
+                                      : "shown: cross-system translation to FF7 needs instrument mapping"));
     if (qEnvironmentVariableIsSet("AKSEQ_FF8_ARRANGE_DEMO")) {
+      lastMappingModalDecision_ = "demo path: the arrange answer was applied headlessly";
       akseq::ui::InstrumentMappingResult demo;
       demo.accepted = true;
       demo.replaceSoundbank = false;
       applyMappingAnswer(demo);
     } else if (qEnvironmentVariableIsSet("AKSEQ_FF8_NO_MERGE_DEMO")) {
+      lastMappingModalDecision_ = "demo path: the keep-original/no-merge answer was applied headlessly";
       akseq::ui::InstrumentMappingResult demo;
       demo.accepted = true;
       demo.replaceSoundbank = true;
       demo.mergeEmptyParts = false;
       applyMappingAnswer(demo);
+    } else if (sourceMatchesTarget || dynamicOutputTarget) {
+      // NOTHING TO TRANSLATE (a same-system load) or nothing to translate ONTO yet (a V3 writer has no
+      // instrument catalogue). Either way the imported FF8 bank is kept — the same state the modal's
+      // default "Convert Original" answer produces, minus the dialog.
     } else if (!suppressModals_) {
       std::vector<int> rows;
       std::map<int, std::string> names;
@@ -11648,17 +11694,35 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       }
     };
     // Headless exercises of the same helper, matching the FF8 demo switches.
+    //
+    // THE MODAL'S RULE HERE IS THE FF8 BRANCH'S: it is the TRANSLATION CONTROLLER between music systems, so
+    // an FF9 song that targets the FF9 writer needs no translation and the modal is skipped — the user's
+    // "it shouldn't need to" (docs/86). A cross-system load to FF7 still opens it; a translation to a V3
+    // writer is skipped until that target has its own instrument catalogue (the user's "later on").
+    lastMappingModalDecision_ =
+        sourceMatchesTarget
+            ? "skipped: FF9 -> FF9 needs no translation (PASS)"
+            : (dynamicOutputTarget
+                   ? "skipped: translation to a V3 writer has no target instrument catalogue yet"
+                   : (suppressModals_ ? "would show for an FF7 target (suppressed in this headless run)"
+                                      : "shown: cross-system translation to FF7 needs instrument mapping"));
     if (qEnvironmentVariableIsSet("AKSEQ_FF9_ARRANGE_DEMO")) {
+      lastMappingModalDecision_ = "demo path: the arrange answer was applied headlessly";
       akseq::ui::InstrumentMappingResult demo;
       demo.accepted = true;
       demo.replaceSoundbank = false;
       applyMappingAnswer(demo);
     } else if (qEnvironmentVariableIsSet("AKSEQ_FF9_NO_MERGE_DEMO")) {
+      lastMappingModalDecision_ = "demo path: the keep-original/no-merge answer was applied headlessly";
       akseq::ui::InstrumentMappingResult demo;
       demo.accepted = true;
       demo.replaceSoundbank = true;
       demo.mergeEmptyParts = false;
       applyMappingAnswer(demo);
+    } else if (sourceMatchesTarget || dynamicOutputTarget) {
+      // NOTHING TO TRANSLATE (a same-system load) or nothing to translate ONTO yet (a V3 writer has no
+      // instrument catalogue). Either way the imported FF9 bank is kept — the same state the modal's
+      // default "Convert Original" answer produces, minus the dialog.
     } else if (!suppressModals_) {
       std::vector<int> rows;
       std::map<int, std::string> names;

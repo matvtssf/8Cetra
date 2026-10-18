@@ -73,6 +73,35 @@ as a suggestion.
 
 ## 3. Keeping the tracks
 
+### 3.0 The mapping modal is the translation controller — so a matching load skips it
+
+The user's follow-up after trying the build: *"why is the mapping modal popping up when an input driver
+imports music for an output driver that matches? it shouldn't need to right?"* — and then the clarification:
+*"well the modal is a translation controller, whether you want to use FF5 on FF7, or later on it'll be used
+to downgrade FF9 to FF5 if we want, etc."*
+
+That is the rule now: the modal maps one **music system's** instruments onto another's, so it opens exactly
+when a translation is needed. `sourceMatchesTarget` (source system id == resolved output target id) is the
+test:
+
+* **FF8 → FF8 / FF9 → FF9:** the song is already in its own system. The import keeps its own bank, the
+  writer writes it back; there is nothing to translate, and the modal is **skipped**.
+* **FF8/FF9 → FF7** (or any static target that needs FF7 programs): a cross-system translation, so the
+  modal **opens** as before.
+* **FF8 → FF9, FF9 → FF5** and other cross-system targets: translation *is* needed, but today the modal's
+  output column can only name FF7 **project** programs (`lockedFf7ProjectBank`), so there is no target
+  instrument catalogue yet and the load is skipped rather than shown with a column that would be a lie.
+  This is the user's "later on": when those targets gain their own catalogues, the modal is the thing that
+  does the work and the condition is already `sourceMatchesTarget`. FF5 → FF7 continues to use the SNES
+  mapping modal, which is the same translation-controller idea for a different source.
+
+`--selftest-ui` records the decision as a durable line (the mapping modal is suppressed in headless runs, so
+"nothing blocked" would prove nothing): `mapping modal: skipped: FF8 -> FF8 needs no translation (PASS)` for
+a same-system load, `... shown: cross-system translation to FF7 needs instrument mapping` for a forced FF7
+target, and `not applicable` for a native FF7 source.
+
+## 3.1 Keeping the tracks
+
 Three coordinated changes, because "keep the tracks" is meaningless without somewhere to put them:
 
 1. **The model's ceiling is 32, not 24** (`akao_seq.h`): `kMaxTracks` stays 24 as the VERSION_1_0 format limit
@@ -115,6 +144,7 @@ app still never ships or embeds Square's driver: every byte of the base comes fr
 | 32 source tracks survive | `"FF9PSF/416 Final Battle.psf" --play --report` | `songTracks=27` (the five empty source parts carry nothing), `mask=0x0000FF` dynamic (was clamped to 24) |
 | FF4/FF5/FF6/NES use the lowest target | FF5 `.spc`, FF4 ROM `--snes-song 5`, FF1 NES | `info tab content: ... driver=ff5 currentDriver=ff7`, `driver=ff4 ... currentDriver=ff7`, `driver=ff1 ... currentDriver=ff7` |
 | Explicit override still wins | `--output-driver ff7` on FF9 105; `--output-driver ff9` on the FF7 Prelude | first restores `mask=0x000F80`; second plays dynamically and exports FF9 with `--driver-base` |
+| The translation controller only opens when needed | `--selftest-ui` on FF8 102 / FF9 105, then the same songs with `--output-driver ff7` | FF8: `mapping modal: skipped: FF8 -> FF8 needs no translation (PASS)`; FF9: `... FF9 -> FF9 needs no translation (PASS)`; forced FF7 target: `... shown: cross-system translation to FF7 needs instrument mapping`; a native FF7 source: `not applicable`; and `output target: source=ff9 rule=ff9 target=ff7 session=ff7 ... PASS` records the override honestly |
 | Song List offers FF9 and suggests by song | `--shot-dialog songlist` | looked at [songlist-ff9-target.png](images/songlist-ff9-target.png): DRIVER MODE `FINAL FANTASY IX`, AKAO `VERSION_3_2`, TARGET DRIVER `FINAL FANTASY IX`, "PLAYABLE. 24 HARDWARE CHANNELS; AKAO VERSION_3_2." |
 | Tests | `ctest --test-dir build-ui` | every test listed by `ctest -N` green, `gate_` included |
 | New unit checks | `player_dynamic_alloc` 244 checks (was 205), `plugin_registry` 54 (was 42), `ff8_import` 283, `ff9_import` 2424 | 0 failures |

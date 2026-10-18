@@ -1237,6 +1237,16 @@ class MainWindow : public QMainWindow {
   // Set once from main() when any check flag is present: the song-list modal must not block a
   // headless run (see `setSuppressModals`).
   bool suppressModals_ = false;
+  // WHY THE FF8/FF9 MAPPING MODAL WAS OR WAS NOT SHOWN ON THE LAST LOAD, as one printable line.
+  //
+  // THE USER'S QUESTION, 2026-10-18: "why is the mapping modal popping up when an input driver imports
+  // music for an output driver that matches? it shouldn't need to right?" They are right, and the reason is
+  // that the modal maps the source's instruments onto the FF7 project's programs — a DOWNGRADE affordance.
+  // Now that an FF8/FF9 song auto-targets its own writer (docs/86), a matching source/target has nothing to
+  // map and the modal is skipped; it still appears when the target IS the FF7 driver. This member records
+  // the decision `openSong` made so `--selftest-ui` can assert it without a screenshot (a headless run
+  // suppresses modals anyway, so "it didn't block" proves nothing on its own).
+  std::string lastMappingModalDecision_ = "none";
   // THE MODAL'S "Replace Soundbank" CHOICE. It used to be set by the dialog and then thrown away, so the
   // button did nothing an "Apply Mapping" did not. It now selects the bank the import plays through.
   bool replaceSnesBank_ = false;
