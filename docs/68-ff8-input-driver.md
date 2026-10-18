@@ -223,7 +223,11 @@ did not disturb the parts that were already playing.
    region for a note.
 4. **Not mapped (counted):** region volume (`track+0x10A`), drum attenuation and pan/reverb byte, `FE 1C`
    key-adjust windows, `FE 19` per-note expression fade, `FE 12` volume fade, secondary volume/pan offsets,
-   and the reserved/unknown commands.
+   and the reserved/unknown commands. **The drum record's attenuation/pan/reverb bytes are no longer a
+   mystery, only unimplemented:** the driver semantics are established and measured in
+   [docs/79](79-ff8-drum-instrument-pan-reverb.md) (per-record defaults, the equal-power pan law at
+   `0x80051854`, the EON reverb bit and the attenuation multiply), so this item is now a mapping/Player
+   job rather than a research one.
 5. **No name-based mapping suggestions.** The modal's output column starts at "no suggestion (leave
    unchanged)" because FF8 has no instrument names without a catalogue; the user picks each FF7
    instrument by hand. Arrange still applies a sensible fallback for untouched rows.
