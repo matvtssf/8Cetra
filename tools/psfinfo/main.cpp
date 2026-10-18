@@ -1295,6 +1295,9 @@ void usage() {
       "                                   FF8 bank; prints peak/RMS and writes the WAV. Exits 1 if silent.\n"
       "  psfinfo --ff9-import <file>       FF9 (VERSION_3_2) import report: tracks/notes/programs/samples\n"
       "                                    --ff9-no-merge disables FF9 track consolidation\n"
+      "  psfinfo --ff9-sample-map <file>   the import's source-sample identity table as TSV: the real FF9\n"
+      "                                   driver's SSA/LSA addresses next to the synthesized bank's own, so a\n"
+      "                                   PSF-SPU-Player register trace can be matched to samples\n"
       "  psfinfo --ff9-render <file> [out.wav] [seconds] [rateHz]\n"
       "                                   render an FF9 song through the real Player and the synthesized\n"
       "                                   FF9 bank; prints peak/RMS and writes the WAV. Exits 1 if silent.\n"
@@ -4837,9 +4840,9 @@ int main(int argc, char** argv) {
     return 1;
 #endif
   }
-  // FF9 (AKAO VERSION_3_2) INPUT DRIVER: the same two modes, with the FF9 importer. Detection is
+  // FF9 (AKAO VERSION_3_2) INPUT DRIVER: the same modes, with the FF9 importer. Detection is
   // structural (docs/69 §8) - there is no string marker in an FF9 image.
-  if (arg1 == "--ff9-import" || arg1 == "--ff9-render") {
+  if (arg1 == "--ff9-import" || arg1 == "--ff9-render" || arg1 == "--ff9-sample-map") {
     if (argc < 3) {
       std::printf("error: %s needs a .psf/.minipsf file [out.wav] [seconds] [rateHz]\n", arg1.c_str());
       return 2;
@@ -4899,6 +4902,101 @@ int main(int argc, char** argv) {
       const auto& art = song.bank.articulations[i];
       std::printf("  program %zu: art %d, spuStart 0x%X, spuLoop 0x%X, unity %d, tune %d cents\n", i,
                   song.programArtIds[i], art.spuStart, art.spuLoop, art.unityKey, art.fineTuneCents);
+    }
+    if (arg1 == "--ff9-sample-map") {
+      // THE FF9 AUDIT'S INPUT, the `--ff8-sample-map` twin: machine-readable TSV on stdout.
+      // `spuStart`/`spuLoop` are the REAL FF9 driver's SSA/LSA BYTE addresses (collection destination +
+      // art offset), which is exactly what the trace's register values are in units of 8;
+      // `bankStart`/`bankLoop` are where the same bytes landed in the synthesized FF7-style section.
+      // `collection` is always 0: FF9 has one collection per song (docs/72 §6). Programs, the drum kit
+      // and the converted timeline (tempo/notes with the track state that affects pitch) follow, so a
+      // trace can be compared against the exact bank record and note the conversion will use.
+      std::printf("#samples\tcollection\tcollectionSpuDest\tsourceOffset\tsourceLength\t"
+                  "sourceLoopOffset\tspuStart\tspuLoop\tbankStart\tbankLoop\tart\tunityKey\t"
+                  "pitchRaw\tadsr1\tadsr2\ttraceSsaReg\ttraceLsaReg\taliasArts\tartLoops\r\n");
+      for (const auto& s : song.samples) {
+        std::string aliases;
+        for (std::size_t a = 0; a < s.arts.size(); ++a) {
+          if (a != 0) aliases += ',';
+          aliases += std::to_string(s.arts[a]);
+        }
+        std::string artLoops;
+        for (std::size_t a = 0; a < s.artLoops.size(); ++a) {
+          if (a != 0) artLoops += ',';
+          artLoops += std::to_string(s.artLoops[a].first) + ":0x" +
+                      [&] {
+                        char buf[16];
+                        std::snprintf(buf, sizeof(buf), "%X",
+                                      static_cast<unsigned>(s.artLoops[a].second));
+                        return std::string(buf);
+                      }();
+        }
+        std::printf("sample\t%d\t0x%X\t0x%X\t%u\t0x%X\t0x%X\t0x%X\t0x%X\t0x%X\t%d\t%d\t%d\t0x%X\t0x%X\t"
+                    "0x%X\t0x%X\t%s\t%s\r\n",
+                    s.collection, s.collectionSpuDest, s.sourceOffset, s.sourceLength,
+                    s.sourceLoopOffset, s.spuStart, s.spuLoop, s.bankStart, s.bankLoop, s.art,
+                    s.unityKey, s.pitchMultiplierRaw, static_cast<unsigned>(s.adsr1),
+                    static_cast<unsigned>(s.adsr2), static_cast<unsigned>(s.spuStart / 8),
+                    static_cast<unsigned>(s.spuLoop / 8), aliases.c_str(), artLoops.c_str());
+      }
+      std::printf("#programs\tprogram\tart\trow\tadsr1\tadsr2\tf0\tf1\tf2\tf3\tf4\tf5\tf6\tf7\r\n");
+      for (std::size_t p = 0; p < song.bank.articulations.size(); ++p) {
+        const auto& art = song.bank.articulations[p];
+        const int artId = p < song.programArtIds.size() ? song.programArtIds[p] : -1;
+        const int row = p < song.programRow.size() ? song.programRow[p] : -1;
+        const auto& f = art.adsrFields;
+        // The inverse of `fieldsFromRegister`, the same packing the FF7 record uses (akao_bank.cpp).
+        const std::uint16_t adsr1 = static_cast<std::uint16_t>(
+            ((f[5] & 4u) ? 0x8000u : 0u) | (static_cast<std::uint16_t>(f[0] & 0x7Fu) << 8) |
+            (static_cast<std::uint16_t>(f[1] & 0x0Fu) << 4) | static_cast<std::uint16_t>(f[2] & 0x0Fu));
+        const std::uint16_t adsr2 = static_cast<std::uint16_t>(
+            ((f[6] & 4u) ? 0x8000u : 0u) | ((f[6] & 2u) ? 0x4000u : 0u) |
+            (static_cast<std::uint16_t>(f[3] & 0x7Fu) << 6) | ((f[7] & 4u) ? 0x20u : 0u) |
+            static_cast<std::uint16_t>(f[4] & 0x1Fu));
+        std::printf("program\t%zu\t%d\t%d\t0x%X\t0x%X", p, artId, row,
+                    static_cast<unsigned>(adsr1), static_cast<unsigned>(adsr2));
+        for (std::uint8_t field : art.adsrFields) std::printf("\t%u", static_cast<unsigned>(field));
+        std::printf("\r\n");
+      }
+      // THE DRUM KIT: the audio-side records the oracle needs to explain drum pitch (key index, art,
+      // relative unity key, attenuation/pan). FF9's kit index is the note's absolute key (no transpose).
+      std::printf("#drums\tkey\tart\trelUnity\tattack\tsustainRate\tsustainMode\treleaseRate\t"
+                  "attenuation\tpanReverb\r\n");
+      for (std::size_t k = 0; k < song.drums.size(); ++k) {
+        const akao::Ff9DrumVoice& d = song.drums[k];
+        std::printf("drum\t%zu\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\r\n", k, d.art, d.relUnity,
+                    d.attack, d.sustainRate, d.sustainMode, d.releaseRate, d.attenuation, d.panReverb);
+      }
+      std::printf("#notes\troad\ttrack\ttick\tkey\tduration\tprogram\tart\ttuning\ttranspose\r\n");
+      for (std::size_t t = 0; t < song.sequence.tracks.size(); ++t) {
+        const auto& track = song.sequence.tracks[t];
+        int currentProgram = -1;
+        int currentTuning = 0;
+        int currentTranspose = 0;
+        for (const auto& e : track.events) {
+          if (e.opcode == 0xE8 && e.operandBytes >= 2) {
+            const std::uint16_t period =
+                static_cast<std::uint16_t>(e.raw[0] | (static_cast<std::uint16_t>(e.raw[1]) << 8));
+            std::printf("tempo\t%d\t%u\r\n", static_cast<int>(e.tick), static_cast<unsigned>(period));
+          }
+          if (e.opcode == 0xA1 && e.operandBytes >= 1) currentProgram = e.operand;
+          if (e.opcode == 0xD8 && e.operandBytes >= 1) {
+            currentTuning = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+          }
+          if (e.opcode == 0xC0 && e.operandBytes >= 1) {
+            currentTranspose = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+          }
+          if (e.category == akao::Category::Note) {
+            const int artId =
+                currentProgram >= 0 && currentProgram < static_cast<int>(song.programArtIds.size())
+                    ? song.programArtIds[static_cast<std::size_t>(currentProgram)]
+                    : -1;
+            std::printf("note\t%zu\t%d\t%d\t%d\t%d\t%d\t%d\t%d\r\n", t, static_cast<int>(e.tick), e.key,
+                        e.duration, currentProgram, artId, currentTuning, currentTranspose);
+          }
+        }
+      }
+      return 0;
     }
     if (arg1 == "--ff9-import") return song.sequence.tracks.empty() ? 1 : 0;
 #ifndef AKSEQ_NO_CHIP
