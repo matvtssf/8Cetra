@@ -644,11 +644,19 @@ void rebuildTagSection(Psf& psf) {
   // theoretical trap -- it cost a measured round trip on the FF5 export, where the overrides were applied to
   // `tags` and the exported file kept the host container's `title`, `length` and `fade` exactly as before.
   //
+  // NO SEPARATOR NEWLINE AFTER `[TAG]`. The signature is five bytes and the tag text starts immediately:
+  // the Corlett spec and every real FF7 fixture write `[TAG]utf8=1` with the first tag on the SAME line as
+  // the signature. This function wrote `"[TAG]\n"`, which puts an EMPTY first line inside the tag section --
+  // a line with no `name=value` that strict parsers may treat as invalid, and a form no fixture or player
+  // produces. `parseTagText` skips such a line (it looks for an `=`), so the in-app round trip hid it; the
+  // bytes were still non-canonical. Measured before the fix: an exported converted FF9 file's tag section
+  // began `[TAG]\nutf8=1\n`, against `FF7PSF/101 The Prelude.minipsf`'s `[TAG]utf8=1\n`.
+  //
   // `utf8` IS WRITTEN ONCE, FROM `declaresUtf8`, NOT FROM THE ITEM LIST. The tag parser merges repeated names
   // into one value joined by newlines (that is how a multi-line comment survives), and every FF7 fixture
   // carries `utf8=1` twice -- so re-emitting the item list verbatim produced a `utf8` tag whose value was
   // "1\n1" beside a second `utf8=1` line. Measured in the exported file's own tag dump.
-  std::string tagText = "[TAG]\n";
+  std::string tagText = "[TAG]";
   if (psf.tags.declaresUtf8) tagText += "utf8=1\n";
   for (const auto& item : psf.tags.items) {
     if (nameEquals(item.first, "utf8")) continue;

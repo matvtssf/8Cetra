@@ -976,6 +976,26 @@ target_compile_definitions(v3_encode PRIVATE
 add_test(NAME v3_encode COMMAND v3_encode)
 set_tests_properties(v3_encode PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF7 PSF EXPORT'S OWN GATE. The user's report - "FF7 PSF exports are not working (the PSF stream is
+# corrupted and doesn't play music)" - was a file that made register writes but reported akaoDetected=0 to
+# the PSF-SPU-Player, because the players only scan track 1's first 128 bytes for the initial-state trio
+# (FD time signature, FE measure, E8 tempo) and a lane-consolidated FF8/FF9 conversion had moved the tempo
+# to a later track. This converts those exact documents (FF9 412/415/416, FF8 303/402/412 Overture), runs
+# the REAL export functions (`layoutImageLessSequence` then `encode`), wraps the result in a real PSF1
+# container, parses it back (CRC included) and asserts from the exported program that track 1 passes the
+# players' rule - plus the controls (FF9 105/131/205/409/119, FF8 102) are not rewritten.
+#
+# It does not need the external PSF-SPU-Player checkout: the detector's early-format rule is replicated in
+# the test, byte for byte. Fixture-backed, so it exits 3 (CTest SKIP) without FF8PSF/ or FF9PSF/.
+add_executable(ff7_export ff7_export.cpp)
+target_link_libraries(ff7_export PRIVATE akseq_core)
+target_compile_options(ff7_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff7_export PRIVATE
+    "AKSEQ_FF8_DIR=\"${CMAKE_SOURCE_DIR}/FF8PSF\""
+    "AKSEQ_FF9_DIR=\"${CMAKE_SOURCE_DIR}/FF9PSF\"")
+add_test(NAME ff7_export COMMAND ff7_export)
+set_tests_properties(ff7_export PROPERTIES SKIP_RETURN_CODE 3)
+
 
 # THE DRIVER PLUGIN CONTRACT (docs/83 Section 2). Built-in input/output drivers register through the
 # same public API a third-party plugin uses; this test asserts registry contents, detection order,

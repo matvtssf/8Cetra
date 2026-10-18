@@ -317,71 +317,21 @@ int EncodeReport::eventCoveragePercent() const noexcept {
 
 namespace {
 
-// WHY AN EXPORTED SEQUENCE NEEDS AN INITIAL-STATE BLOCK, MEASURED RATHER THAN ASSUMED.
+// THE INITIAL-STATE CLUSTER ON TRACK 1.
 //
-// A converted sequence is played by the real PS1 AKAO driver, and that driver does not trust the
-// sequence to be well-formed: it looks for the song's initial state - Tempo (0xE8), TimeSignature
-// (0xFD, timebase then beats) and Measure (0xFE) - near the top of the first track, and until it
-// finds a consistent trio it does not play the sequence at all. The independent PSF player's own
-// detector (`psf2_provider_audacious.cc`, audacious_akao_initial_state_from_track) applies the same
-// rule, and it is the rule that made every NES export report `akao_detected=false`:
+// The block that used to live here only INJECTED FD + FE when track 1 carried neither, and never
+// looked for the tempo on another track. That is exactly the lane-consolidated FF8/FF9 failure: the
+// converted model can hold the tick-0 trio split across tracks, and the PSF player's early-format
+// detector only scans track 1's first 128 bytes. The complete rule - move the tick-0 trio to the
+// front of track 1, inject only what is genuinely missing, and leave an already-detectable sequence
+// byte-identical - is `normaliseInitialStateBlock` at the end of the layout helpers below, where the
+// walk can see all three events wherever they are.
 //
-//   kickfix.minipsf   early track @0x1D001E: missing meter,measure   -> rejected
-//   ff4_rb2.minipsf   early track @0x1D0024: tempo/meter/measure      -> DETECTED
-//   normal_export     early track @0x1D0040: tempo/meter/measure      -> DETECTED
-//
-// (Measured with scratch/nes/akao_detect_replica.py, a byte-faithful port of that detector, run on
-// the RAM image the PSF itself supplies.) The NES landing emits the Tempo (nes_to_akao.cpp:349) but
-// no TimeSignature and no Measure, because the repo's model had no event for them: this app's own
-// `song_edit.cpp` says so plainly - "the sequence declares no 0xFD TimeSignature event".
-//
-// So the block is laid down here, at the one place that gives an image-less sequence its byte
-// layout, and only when the model does not already carry one (a decoded fixture that already has
-// its own is untouched). Consecutive bytes keep the trio inside the driver's 64-byte consistency
-// window, and 48 ticks per beat is this repo's own PPQN (`kPpqn`), which is what the reference
-// exports carry. 4/4 is the reference's own meter; a source that states another time signature
-// keeps its own 0xFD event and this block is not added at all.
-void ensureInitialStateBlock(Sequence& seq) {
-  if (seq.tracks.empty()) return;
-  Track& first = seq.tracks.front();
-  for (const Event& event : first.events) {
-    if (event.opcode == 0xFD || event.opcode == 0xFE) return;
-  }
-
-  const auto makeEvent = [](std::uint8_t opcode, const char* mnemonic, Category category,
-                            std::uint8_t a, std::uint8_t b, std::uint8_t operands) {
-    Event event;
-    event.opcode = opcode;
-    event.mnemonic = mnemonic;
-    event.category = category;
-    event.operandBytes = operands;
-    event.raw[0] = a;
-    event.raw[1] = b;
-    return event;
-  };
-
-  std::vector<Event> block;
-  block.reserve(2);
-  block.push_back(makeEvent(0xFD, "TimeSignature", Category::Meter,
-                            static_cast<std::uint8_t>(kPpqn), 4u, 2u));
-  // TWO OPERANDS, NOT ONE — and getting this wrong ate the FIRST EVENT OF THE FIRST TRACK.
-  //
-  // `0xFE Measure` carries two operand bytes (`kOpTable`: `/* 0xFE */ {"Measure", Category::Meter, 2}`,
-  // and the format doc's own width table). This block was written with ONE, so the encoder laid the
-  // next event one byte too early: the event's opcode byte landed where the decoder reads the
-  // measure's high operand. The track still looked right — a measure number instead of a byte at one
-  // address — and the damage was invisible in every count the export reported, because the model
-  // still had the event; only the BYTES lost it. Measured on the FF1 NES import (2026-10-11) with
-  // `psfinfo --disasm out.psf`: track 1's `0xD0 LegatoOn` was read back as `Measure measure 53249`,
-  // and 53249 is 0xD001 — the measure's own `01` with the swallowed `D0` beside it. Tracks 2 and 3
-  // were unaffected (the block goes on the FIRST track only), which is what made it look like a
-  // per-track export defect rather than this line.
-  //
-  // The check that catches it is `testLayoutImageLessSequence`'s opcode-stream comparison: it is the
-  // event COUNT and the opcode at each index, not the note count, that fail.
-  block.push_back(makeEvent(0xFE, "Measure", Category::Meter, 1u, 0u, 2u));
-  first.events.insert(first.events.begin(), block.begin(), block.end());
-}
+// The historical measurement that put the first version of the block here is kept in that function's
+// comment: `kickfix.minipsf` was rejected for missing meter/measure, `ff4_rb2.minipsf` and
+// `normal_export` were DETECTED once the trio sat consecutively, and the FF1 NES import's
+// `0xFE Measure` must carry TWO operand bytes (a one-operand version swallowed the next event's
+// opcode - `psfinfo --disasm` read `0xD0 LegatoOn` back as `Measure measure 53249` = 0xD001).
 
 }  // namespace
 
@@ -939,10 +889,331 @@ bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
   return true;
 }
 
+// =============================================================================
+// THE INITIAL-STATE CLUSTER THE REAL DRIVER AND THE PSF PLAYERS REQUIRE
+// =============================================================================
+//
+// An exported sequence is played by the real PS1 AKAO driver, and that driver does not trust the
+// sequence to be well-formed: it looks for the song's initial state - Tempo (0xE8), TimeSignature
+// (0xFD, timebase then beats) and Measure (0xFE) - near the top of the first track, and until it
+// finds a consistent trio it does not play the sequence at all. The independent PSF player's own
+// detector (`psf2_provider_audacious.cc`, `audacious_akao_initial_state_from_track`) applies the
+// same rule as a scan of TRACK 1'S FIRST 128 BYTES: the E8, FD and FE opcodes must all be found
+// there, with the three addresses inside one 64-byte window. When one is missing the file reports
+// `akaoDetected=0`/`driverType=0` and external players present it as an unrecognised, corrupt
+// stream - the user's "the PSF stream is corrupted and doesn't play music".
+//
+// WHY TRACK 1 CAN LOSE THE TRIO (measured 2026-10-18 on the current build). Lane-consolidated
+// FF8/FF9 conversions copy a source track's events - including its tick-0 globals - onto a lane,
+// and a source track that states the tempo can be consolidated onto a LATER track while the first
+// output track ends up with the default FD/FE block instead:
+//
+//   FF9 412 merged   track 1: fd 30 04 fe 01 00 ...   the only tempo: +0x404C/+0x4063 on track 23
+//   FF9 415 merged   track 1: fd 30 04 fe 01 00 ...   detected=0 before this fix
+//   FF9 416 merged   track 1: fd 30 04 fe 01 00 ...   its first E8 is on track 2 at +0xD7C
+//   FF8 303 merged   track 1: fd 30 04 fe 01 00 ...   tempo E8 tick 0 at +0x3438 on a later track
+//
+// All four reported akaoDetected=0 driverType=0 through the PSF-SPU-Player oracle before this fix,
+// while the non-consolidated FF9 controls (105/131/205/409/119) kept the trio on track 1 and
+// detected=1. Moving the tick-0 trio to the FRONT of track 1 turns 412/415/416 and FF8 303 into
+// detected=1 driverType=1 (docs/76 section 12 and docs/68 section 68.9 carry the measured tables).
+//
+// THE RULES, so playback semantics do not change:
+//   * only TICK-0 global events move. A later E8 is a tempo change and stays where it is; the front
+//     cluster then takes the model's own first tempo value as its initial tempo.
+//   * the trio is laid down consecutively as FD, FE, E8, which keeps all three addresses inside the
+//     detector's 64-byte window whatever their operand bytes are.
+//   * nothing is added or moved when track 1 already carries a trio the detector would accept, so an
+//     already-good sequence stays byte-identical (the NES export's `FD 30 04 | FE 01 00 | ... | E8`
+//     inside its first 13 bytes is the measured example, and so are the FF9/FF8 non-merged controls).
+//   * a missing FD/FE is filled with the format's own defaults: `FD 30 04` is 48 ticks per beat
+//     (this repo's kPpqn) in 4/4 and `FE 01 00` is measure 1 - the values the reference conversions
+//     already carry, and `0xFE Measure` carries TWO operand bytes (a one-operand version swallowed
+//     the next event's opcode once: `psfinfo --disasm` read `0xD0 LegatoOn` back as `Measure 53249`
+//     = 0xD001 on the FF1 NES import).
+//   * a missing E8 is filled with the model's first tempo; a model with no tempo at all gets
+//     `0x4444` (80 BPM), the fallback period both importers already use for their status length, so
+//     the two figures cannot disagree.
+//
+// This runs from `layoutImageLessSequence` - the one path that gives an image-less model its byte
+// layout, used by every FF8/FF9/SNES/NES export - and NOT for a decoded FF7 model that carries its
+// own bytes: that one is re-encoded byte-exactly through `encodePreservingSource`, where moving an
+// event would collide with the overlay, and a real FF7 sequence already contains the trio.
+constexpr std::uint8_t kOpTempo = 0xE8;
+constexpr std::uint8_t kOpTimeSignature = 0xFD;
+constexpr std::uint8_t kOpMeasure = 0xFE;
+constexpr std::uint16_t kFallbackTempoPeriod = 0x4444;  // 80 BPM, the importers' own fallback
+constexpr std::uint32_t kInitialStateScanBytes = 128;   // detector: track start .. start + 128
+constexpr std::uint32_t kInitialStateWindowBytes = 64;  // detector: pairwise address distance
+constexpr std::uint8_t kDefaultBeatsPerMeasure = 4;
+
+// WOULD THE DETECTOR ACCEPT THIS TRACK ALREADY? It is a byte scan, so this simulates the layout's
+// byte positions for the leading run of tick-0, non-timing events: those are laid down one after
+// another with no filler between them. The walk stops at the first later-tick event (timing filler
+// goes in front of it) or note/tie/rest (the re-grid's cursor moves every following tick-0 event),
+// beyond which the byte position is no longer knowable from the model alone - the conservative
+// answer there is "not yet normalised", which changes bytes only for a file that would fail.
+bool initialClusterPresent(const Track& track) {
+  std::uint32_t position = 0;
+  std::uint32_t timeSignatureAt = 0;
+  std::uint32_t measureAt = 0;
+  std::uint32_t tempoAt = 0;
+  bool haveTimeSignature = false;
+  bool haveMeasure = false;
+  bool haveTempo = false;
+  for (const Event& event : track.events) {
+    if (event.tick != 0) break;
+    if (event.category == Category::Note || event.category == Category::Tie ||
+        event.category == Category::Rest) {
+      break;
+    }
+    if (!haveTimeSignature && event.opcode == kOpTimeSignature) {
+      if (event.operandBytes >= 2 && event.raw[0] >= 12 && event.raw[0] <= 192 &&
+          192 % event.raw[0] == 0 && event.raw[1] >= 1 && event.raw[1] <= 16) {
+        timeSignatureAt = position;
+        haveTimeSignature = true;
+      }
+    } else if (!haveMeasure && event.opcode == kOpMeasure) {
+      measureAt = position;
+      haveMeasure = true;
+    } else if (!haveTempo && event.opcode == kOpTempo) {
+      if (event.operandBytes >= 2 && (event.raw[0] != 0 || event.raw[1] != 0)) {
+        tempoAt = position;
+        haveTempo = true;
+      }
+    }
+    position += 1u + event.operandBytes;
+    if (haveTimeSignature && haveMeasure && haveTempo) break;
+  }
+  if (!haveTimeSignature || !haveMeasure || !haveTempo) return false;
+  const std::uint32_t last = std::max(tempoAt, std::max(timeSignatureAt, measureAt));
+  const std::uint32_t first = std::min(tempoAt, std::min(timeSignatureAt, measureAt));
+  // `last + 2` because the widest of the three carries two operand bytes and the detector requires
+  // them inside its scan (`address + 2 < limit`); the pairwise rule is the 64-byte window.
+  return last + 2u < kInitialStateScanBytes && last - first <= kInitialStateWindowBytes;
+}
+
+struct InitialStateCandidate {
+  bool found = false;
+  std::size_t track = 0;
+  std::size_t index = 0;
+  Event event{};
+};
+
+// The first USABLE tick-0 event of `opcode` anywhere in the model. Usable means the detector's own
+// validity test (`tempo != 0`, timebase dividing 192, 1..16 beats), so an invalid event cannot be
+// moved into the block and silently keep the file unrecognised.
+InitialStateCandidate findInitialStateEvent(const Sequence& seq, std::uint8_t opcode) {
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    const std::vector<Event>& events = seq.tracks[t].events;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      const Event& event = events[i];
+      if (event.tick != 0 || event.opcode != opcode) continue;
+      if (opcode == kOpTimeSignature) {
+        if (event.operandBytes < 2 || event.raw[0] < 12 || event.raw[0] > 192 ||
+            192 % event.raw[0] != 0 || event.raw[1] < 1 || event.raw[1] > 16) {
+          continue;
+        }
+      } else if (opcode == kOpTempo) {
+        if (event.operandBytes < 2 || (event.raw[0] == 0 && event.raw[1] == 0)) continue;
+      }
+      return InitialStateCandidate{true, t, i, event};
+    }
+  }
+  return {};
+}
+
+// A tick-0 event with explicit operands, for the cases where the model has no usable one at all.
+Event makeInitialStateEvent(std::uint8_t opcode, const char* mnemonic, Category category,
+                            std::uint8_t first, std::uint8_t second) {
+  Event event;
+  event.opcode = opcode;
+  event.mnemonic = mnemonic;
+  event.category = category;
+  event.operandBytes = 2;
+  event.raw[0] = first;
+  event.raw[1] = second;
+  event.operand = static_cast<std::int32_t>(first) | (static_cast<std::int32_t>(second) << 8);
+  event.tick = 0;
+  return event;
+}
+
+// THE ONE PLACE THE EXPORTED SEQUENCE IS NORMALISED FOR ITS DRIVER.
+//
+// Idempotent: a sequence that already carries a detectable trio is returned untouched, byte for
+// byte, so a re-layout (and every already-good export) is a no-op.
+void normaliseInitialStateBlock(Sequence& seq) {
+  if (seq.tracks.empty()) return;
+  if (initialClusterPresent(seq.tracks.front())) return;
+
+  const InitialStateCandidate timeSignature = findInitialStateEvent(seq, kOpTimeSignature);
+  const InitialStateCandidate measure = findInitialStateEvent(seq, kOpMeasure);
+  const InitialStateCandidate tempo = findInitialStateEvent(seq, kOpTempo);
+
+  std::vector<Event> block;
+  block.reserve(3);
+  // Per slot: the source event when one was moved (or copied), and whether the source can lose it.
+  std::vector<std::size_t> sourceTrack(3, 0);
+  std::vector<std::size_t> sourceIndex(3, 0);
+  std::vector<bool> sourceUsable(3, false);
+  std::vector<bool> removable(3, false);
+  std::string movedFrom;
+  std::string keptInPlace;
+  std::string injected;
+
+  const auto takeFromModel = [&](std::size_t slot, const InitialStateCandidate& candidate,
+                                 const char* label) {
+    sourceUsable[slot] = true;
+    sourceTrack[slot] = candidate.track;
+    sourceIndex[slot] = candidate.index;
+    // NEVER LEAVE A TRACK EMPTY. A lane that held only the tick-0 trio would otherwise become a
+    // track with no events; it keeps its event and the block gets the tick-0 copy instead.
+    removable[slot] = seq.tracks[candidate.track].events.size() > 1;
+    if (removable[slot]) {
+      if (!movedFrom.empty()) movedFrom += ", ";
+      movedFrom += std::string(label) + " from track " + std::to_string(candidate.track + 1);
+    } else {
+      if (!keptInPlace.empty()) keptInPlace += ", ";
+      keptInPlace += std::string(label) + " (its track's only event)";
+    }
+  };
+
+  if (timeSignature.found) {
+    block.push_back(timeSignature.event);
+    takeFromModel(0, timeSignature, "FD TimeSignature");
+  } else {
+    block.push_back(makeInitialStateEvent(kOpTimeSignature, "TimeSignature", Category::Meter,
+                                          static_cast<std::uint8_t>(kPpqn),
+                                          kDefaultBeatsPerMeasure));
+    injected += "FD 30 04 (48 ticks/beat, 4/4)";
+  }
+
+  if (measure.found) {
+    block.push_back(measure.event);
+    takeFromModel(1, measure, "FE Measure");
+  } else {
+    block.push_back(
+        makeInitialStateEvent(kOpMeasure, "Measure", Category::Meter, 1u, 0u));
+    if (!injected.empty()) injected += ", ";
+    injected += "FE 01 00 (measure 1)";
+  }
+
+  if (tempo.found) {
+    block.push_back(tempo.event);
+    takeFromModel(2, tempo, "E8 Tempo");
+  } else {
+    // NO TICK-0 TEMPO IN THE MODEL. Use the model's first tempo value even when it is stated later -
+    // that value is what the model says the song runs at, and without any tick-0 E8 the stream would
+    // otherwise start at the driver's own default. A model with no tempo at all gets 0x4444.
+    Event event{};
+    bool haveValue = false;
+    for (const Track& track : seq.tracks) {
+      for (const Event& candidate : track.events) {
+        if (candidate.opcode != kOpTempo || candidate.operandBytes < 2) continue;
+        if (candidate.raw[0] == 0 && candidate.raw[1] == 0) continue;
+        event = candidate;
+        event.tick = 0;
+        haveValue = true;
+        break;
+      }
+      if (haveValue) break;
+    }
+    if (haveValue) {
+      injected += "E8 with the model's first tempo (" +
+                  std::to_string(event.raw[0] | (event.raw[1] << 8)) + ")";
+    } else {
+      event = makeInitialStateEvent(kOpTempo, "Tempo", Category::Tempo,
+                                    static_cast<std::uint8_t>(kFallbackTempoPeriod & 0xFF),
+                                    static_cast<std::uint8_t>(kFallbackTempoPeriod >> 8));
+      if (!injected.empty()) injected += ", ";
+      injected += "E8 44 44 (80 BPM fallback: the model has no tempo event)";
+    }
+    block.push_back(std::move(event));
+  }
+
+  struct Removal {
+    std::size_t track = 0;
+    std::size_t index = 0;
+    std::size_t blockPosition = 0;
+  };
+  std::vector<Removal> removals;
+  for (std::size_t slot = 0; slot < 3; ++slot) {
+    if (!sourceUsable[slot] || !removable[slot]) continue;
+    removals.push_back(Removal{sourceTrack[slot], sourceIndex[slot], slot});
+  }
+
+  // REMAP EVERY INDEX BEFORE ANYTHING MOVES. An image-less model keeps Loop/Jump destinations and
+  // Track::loopPoint/loopEnd as INDEXES into the event list (`layoutImageLessSequence` converts them
+  // to byte offsets at the very end), so an insertion at the front and a removal later in a track
+  // both have to be carried into that bookkeeping or a loop would land inside another event.
+  std::vector<std::vector<std::uint32_t>> oldToNew(seq.tracks.size());
+  std::vector<std::vector<bool>> removed(seq.tracks.size());
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    const std::vector<Event>& events = seq.tracks[t].events;
+    oldToNew[t].resize(events.size(), 0);
+    removed[t].assign(events.size(), false);
+    std::uint32_t kept = 0;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      bool isRemoved = false;
+      for (const Removal& removal : removals) {
+        if (removal.track != t || removal.index != i) continue;
+        oldToNew[t][i] = static_cast<std::uint32_t>(removal.blockPosition);
+        removed[t][i] = true;
+        isRemoved = true;
+        break;
+      }
+      if (isRemoved) continue;
+      // Track 1 gains the block at the front, so every kept event moves along by its size.
+      oldToNew[t][i] =
+          kept + (t == 0 ? static_cast<std::uint32_t>(block.size()) : std::uint32_t{0});
+      ++kept;
+    }
+  }
+
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    const bool changed =
+        t == 0 || std::any_of(removed[t].begin(), removed[t].end(), [](bool value) { return value; });
+    if (!changed) continue;
+    Track& track = seq.tracks[t];
+    std::vector<Event> rebuilt;
+    rebuilt.reserve(track.events.size() + (t == 0 ? block.size() : 0));
+    if (t == 0) rebuilt = block;
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      if (removed[t][i]) continue;
+      rebuilt.push_back(track.events[i]);
+    }
+    for (Event& event : rebuilt) {
+      if (event.category != Category::Loop && event.category != Category::Jump) continue;
+      if (static_cast<std::size_t>(event.target) >= oldToNew[t].size()) continue;
+      event.target = oldToNew[t][event.target];
+    }
+    if (track.loopPoint != 0 && static_cast<std::size_t>(track.loopPoint) < oldToNew[t].size()) {
+      track.loopPoint = oldToNew[t][track.loopPoint];
+    }
+    if (track.loopEnd != 0 && static_cast<std::size_t>(track.loopEnd) < oldToNew[t].size()) {
+      track.loopEnd = oldToNew[t][track.loopEnd];
+    }
+    track.events = std::move(rebuilt);
+  }
+
+  // REPORT WHAT WAS REWRITTEN. The export log carries `Sequence::diagnostics`, so the fix is visible
+  // per file instead of being inferred from the bytes.
+  std::string detail =
+      "initial-state cluster normalised for the PSF players' early-format detector (track 1's first "
+      "128 bytes, 64-byte window): ";
+  if (!movedFrom.empty()) detail += "moved " + movedFrom;
+  if (!movedFrom.empty() && (!injected.empty() || !keptInPlace.empty())) detail += "; ";
+  if (!injected.empty()) detail += "inserted " + injected;
+  if (!injected.empty() && !keptInPlace.empty()) detail += "; ";
+  if (!keptInPlace.empty()) detail += "kept " + keptInPlace;
+  if (movedFrom.empty() && injected.empty() && keptInPlace.empty()) detail += "no event needed to move";
+  seq.diagnostics.push_back(detail);
+}
+
 }  // namespace
 
 void layoutImageLessSequence(Sequence& seq) {
-  ensureInitialStateBlock(seq);
+  normaliseInitialStateBlock(seq);
 
   // THE TRACK BITMASK IS THE TRACK COUNT, and an imported NES model never sets it. `encode` writes
   // `seq.trackBits` into the header at 0x10 (akao_encode.cpp:187) and every consumer DERIVES the track

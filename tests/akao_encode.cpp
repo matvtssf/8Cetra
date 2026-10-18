@@ -332,12 +332,14 @@ void testLayoutImageLessSequence() {
   // NOTHING MAY BE SWALLOWED BY THE INITIAL-STATE BLOCK
   // ---------------------------------------------------------------------------------------------
   //
-  // The block this layout prepends is `FD TimeSignature` (2 operands) and `FE Measure` (2 operands).
-  // The Measure was written with ONE operand, so the encoder laid the model's own first event one byte
-  // too early and the decoder read that event's opcode as the measure's high operand. The track still
-  // looked plausible, every count the export printed was unchanged (the MODEL still had the event), and
-  // the only observable was the BYTES. Measured on the FF1 NES import: its `0xD0 LegatoOn` came back as
-  // `Measure measure 53249` = 0xD001, the measure's `01` with the swallowed `D0` beside it.
+  // The block this layout prepends is `FD TimeSignature` and `FE Measure` (2 operands each) and, since
+  // the FF7-export detection fix, `E8 Tempo` (2 operands) - the trio the PSF players scan track 1's
+  // first 128 bytes for. `FE Measure` was once written with ONE operand, so the encoder laid the
+  // model's own first event one byte too early and the decoder read that event's opcode as the
+  // measure's high operand. The track still looked plausible, every count the export printed was
+  // unchanged (the MODEL still had the event), and the only observable was the BYTES. Measured on the
+  // FF1 NES import: its `0xD0 LegatoOn` came back as `Measure measure 53249` = 0xD001, the measure's
+  // `01` with the swallowed `D0` beside it.
   //
   // So the check is the OPCODE STREAM, not the note count: the decoded track must have the model's
   // event count and the same opcode at every index. A deliberately broken Measure (operandBytes 1)
@@ -362,20 +364,225 @@ void testLayoutImageLessSequence() {
     }
 
     // AND THE ROOT CAUSE ITSELF, IN THE BYTES. `dataStart` is 0x14 + 2 bytes per pointer, so with two
-    // tracks the block starts at 0x18: FD 30 04 | FE 01 00 | <the model's first event>. The high
-    // operand byte of the Measure is the one that used to be missing, so it is asserted directly -
-    // a future edit that widens or narrows 0xFE fails here by address, not by impression.
+    // tracks the block starts at 0x18: FD 30 04 | FE 01 00 | E8 44 44 | <the model's first event>.
+    // This model carries no tempo anywhere, so the E8 is the 80 BPM fallback both importers use; the
+    // two operand bytes of the Measure are the ones that used to be missing, so both are asserted
+    // directly - a future edit that widens or narrows 0xFE or 0xE8 fails here by address, not by
+    // impression.
     const std::size_t block = 0x14 + 2 * bare.tracks.size();
-    const bool blockIsWideEnough = encoded.value.size() >= block + 7;
+    const std::size_t blockBytes = 3 + 3 + 3;  // FD 30 04, FE 01 00, E8 44 44
+    const bool blockIsWideEnough = encoded.value.size() >= block + blockBytes + 1;
     if (!blockIsWideEnough || encoded.value[block] != 0xFD || encoded.value[block + 3] != 0xFE ||
         encoded.value[block + 4] != 0x01 || encoded.value[block + 5] != 0x00 ||
-        encoded.value[block + 6] != wanted[2].opcode) {
-      fail("the inserted Measure writes its two operands",
-           blockIsWideEnough ? "bytes at the block are not FD 30 04 FE 01 00 <first event>"
+        encoded.value[block + 6] != 0xE8 || encoded.value[block + 7] != 0x44 ||
+        encoded.value[block + 8] != 0x44 ||
+        encoded.value[block + blockBytes] != wanted[3].opcode) {
+      fail("the initial-state block writes its operands",
+           blockIsWideEnough ? "bytes at the block are not FD 30 04 FE 01 00 E8 44 44 <first event>"
                              : "the encoded sequence is shorter than the block");
     } else {
-      pass("the inserted Measure writes both operands, so the first event keeps its byte");
+      pass("the initial-state block writes every operand, so the first event keeps its byte");
     }
+  }
+}
+
+// THE MODEL AN IMPORT HANDS THE EXPORT: events with opcodes and operands, and no byte image at all.
+// This is what "converted from FF8/FF9/SNES/NES" means, and what `layoutImageLessSequence` exists for.
+akao::Sequence withoutImage(akao::Sequence seq) {
+  seq.size = 0;
+  seq.length = 0;
+  seq.offset = 0;
+  seq.trackBits = 0;
+  for (akao::Track& track : seq.tracks) {
+    track.offset = 0;
+    track.loopPoint = 0;
+    track.loopEnd = 0;
+    for (akao::Event& event : track.events) event.offset = 0;
+  }
+  return seq;
+}
+
+// THE PSF-SPU-PLAYER'S OWN EARLY-FORMAT DETECTION RULE, reduced to the bytes and run on the ORACLE's
+// source (`source/src/providers/psf2_provider_audacious.cc`, `audacious_akao_initial_state_from_track`):
+// track 1 begins at `0x16 + relative` where `relative` is the 16-bit pointer at 0x14; the first 128
+// bytes of that track must hold an 0xE8 with a nonzero period, an 0xFD whose operands are a legal
+// timebase/beat pair, and an 0xFE, with the three addresses inside one 64-byte window. A file that
+// fails this reports `akaoDetected=0`/`driverType=0` and external players call it a corrupt stream.
+//
+// This is the check the FF7-export fix exists for, so it is asserted on the encoder's own bytes rather
+// than through the external characterisation of the failure.
+bool detectorFindsEarlyHeader(std::span<const std::uint8_t> bytes) {
+  if (bytes.size() < 0x16) return false;
+  const std::uint32_t relative =
+      static_cast<std::uint32_t>(bytes[0x14]) | (static_cast<std::uint32_t>(bytes[0x15]) << 8);
+  const std::uint32_t start = 0x16u + relative;
+  if (start + 4u >= bytes.size()) return false;
+  std::uint32_t limit = start + 128u;
+  if (limit > bytes.size()) limit = static_cast<std::uint32_t>(bytes.size());
+  std::uint32_t tempoAt = 0;
+  std::uint32_t meterAt = 0;
+  std::uint32_t measureAt = 0;
+  for (std::uint32_t at = start; at < limit; ++at) {
+    if (tempoAt == 0 && at + 2u < limit && bytes[at] == 0xE8) {
+      const std::uint32_t value = static_cast<std::uint32_t>(bytes[at + 1u]) |
+                                  (static_cast<std::uint32_t>(bytes[at + 2u]) << 8);
+      if (value != 0) tempoAt = at;
+    } else if (meterAt == 0 && at + 2u < limit && bytes[at] == 0xFD) {
+      const unsigned timebase = bytes[at + 1u];
+      const unsigned beats = bytes[at + 2u];
+      if (timebase >= 12u && timebase <= 192u && 192u % timebase == 0u && beats >= 1u && beats <= 16u) {
+        meterAt = at;
+      }
+    } else if (measureAt == 0 && at + 1u < limit && bytes[at] == 0xFE) {
+      measureAt = at;
+    }
+  }
+  if (tempoAt == 0 || meterAt == 0 || measureAt == 0) return false;
+  const std::uint32_t last = std::max(tempoAt, std::max(meterAt, measureAt));
+  const std::uint32_t first = std::min(tempoAt, std::min(meterAt, measureAt));
+  return last - first <= 64u;
+}
+
+// THE INITIAL-STATE CLUSTER, WHICH IS THE DIFFERENCE BETWEEN A FILE THAT PLAYS AND ONE THAT DOES NOT.
+//
+// Lane-consolidated FF8/FF9 conversions move a source track's events - its tick-0 globals included -
+// onto a lane track. The tempo therefore can land on a later track while the first output track gets
+// only the default FD/FE block, and the players' detector scans TRACK 1'S FIRST 128 BYTES:
+// measured on FF9 412/415/416 and FF8 303 they reported akaoDetected=0 driverType=0 before this fix,
+// while the non-consolidated controls kept the trio on track 1 and reported detected=1.
+//
+// The check is made on the SERIALISED BYTES with the detector's own rule, so removing the
+// normalisation fails here (the trio stays on track 2, track 1 has none) - not on a model property
+// that the export never wrote.
+void testInitialStateClusterNormalisation() {
+  say("\n[initial state] the exported sequence must start track 1 with FD + FE + E8\n");
+
+  // Track 1: ordinary setup events. Track 2: the tick-0 globals - exactly the lane-consolidation
+  // shape. The operands are distinctive (`FD 30 04` is 48 ticks/beat in 4/4; `FE 05 00` is measure 5;
+  // `E8 34 12` is period 0x1234) so a moved event is distinguishable from an injected default.
+  TrackBytes t1{{0xA3, 0x64, 0xAA, 0x54, 0xA0}};
+  TrackBytes t2{{0xFD, 0x30, 0x04, 0xFE, 0x05, 0x00, 0xE8, 0x34, 0x12, 0xA0}};
+  const std::vector<std::uint8_t> image = buildSequence(1, 4, kTimestamp, {t1, t2});
+  auto decoded = akao::decode(image, 0x800110C0);
+  if (!decoded.ok()) {
+    fail("the split-trio fixture decodes", std::string(akseq::base::codeName(decoded.error.code)) + ": " +
+                                           decoded.error.detail);
+    return;
+  }
+  akao::Sequence model = withoutImage(std::move(decoded.value));
+  akao::layoutImageLessSequence(model);
+
+  auto encoded = akao::encode(model);
+  if (!encoded.ok()) {
+    fail("the split-trio model lays out and encodes",
+         std::string(akseq::base::codeName(encoded.error.code)) + ": " + encoded.error.detail);
+    return;
+  }
+  pass("the split-trio model lays out and encodes (" + std::to_string(encoded.value.size()) + " bytes)");
+
+  // THE BYTES THE DETECTOR SCANS, at the address it computes from the track pointer table.
+  const std::size_t track1 = 0x14 + 2 * model.tracks.size();
+  const bool prefixOk = encoded.value.size() >= track1 + 10 &&
+                        encoded.value[track1 + 0] == 0xFD && encoded.value[track1 + 1] == 0x30 &&
+                        encoded.value[track1 + 2] == 0x04 && encoded.value[track1 + 3] == 0xFE &&
+                        encoded.value[track1 + 4] == 0x05 && encoded.value[track1 + 5] == 0x00 &&
+                        encoded.value[track1 + 6] == 0xE8 && encoded.value[track1 + 7] == 0x34 &&
+                        encoded.value[track1 + 8] == 0x12;
+  if (!prefixOk) {
+    fail("the tick-0 trio is moved from track 2 to the FRONT of track 1",
+         "expected FD 30 04 FE 05 00 E8 34 12 at track 1's first byte");
+  } else {
+    pass("the tick-0 trio is moved from track 2 to the FRONT of track 1, operands intact");
+  }
+  if (!detectorFindsEarlyHeader(encoded.value)) {
+    fail("the serialised sequence passes the PSF players' early-format detector",
+         "the detector would report akaoDetected=0 for these bytes");
+  } else {
+    pass("the serialised sequence passes the PSF players' early-format detector");
+  }
+
+  // MOVED, NOT COPIED: track 2 still has its End but no longer carries the globals, so the song's
+  // tempo/meter map has not gained a second tick-0 statement.
+  auto roundTrip = akao::decode(encoded.value, 0x800110C0);
+  if (!roundTrip.ok()) {
+    fail("the normalised bytes decode again", roundTrip.error.detail);
+    return;
+  }
+  const auto countGlobals = [](const akao::Track& track) {
+    std::size_t count = 0;
+    for (const akao::Event& event : track.events) {
+      if (event.opcode == 0xFD || event.opcode == 0xFE || event.opcode == 0xE8) ++count;
+    }
+    return count;
+  };
+  if (roundTrip.value.tracks.size() < 2 || countGlobals(roundTrip.value.tracks[1]) != 0) {
+    fail("the moved events leave their old track",
+         "track 2 still carries " +
+             std::to_string(roundTrip.value.tracks.size() < 2
+                                ? std::size_t{99}
+                                : countGlobals(roundTrip.value.tracks[1])) +
+             " global event(s)");
+  } else {
+    pass("the moved events leave their old track (no duplicate tick-0 tempo/meter statement)");
+  }
+
+  // IDEMPOTENT: the normalised model is itself an already-good model, so a second layout may not
+  // move or add anything. Byte-identical output is the assertion.
+  akao::Sequence again = model;
+  akao::layoutImageLessSequence(again);
+  auto reencoded = akao::encode(again);
+  if (!reencoded.ok() || reencoded.value != encoded.value) {
+    fail("the normalisation is idempotent",
+         reencoded.ok() ? "a second layout changed the exported bytes" : reencoded.error.detail);
+  } else {
+    pass("the normalisation is idempotent (second layout is byte-identical)");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // AN ALREADY-GOOD SEQUENCE MUST STAY BYTE-IDENTICAL
+  // ---------------------------------------------------------------------------------------------
+  //
+  // The NES export is the measured real case: its three events already sit inside track 1's first 13
+  // bytes (`FD 30 04 FE 01 00 ... E8` at +0x0D). Nothing may be injected in front of them - adding a
+  // second FD/FE would be a silent change to a file that already reports detected=1.
+  TrackBytes good{{0xFD, 0x30, 0x04, 0xFE, 0x01, 0x00, 0xE8, 0x34, 0x12, 0xA3, 0x64, 0xA0}};
+  const std::vector<std::uint8_t> goodImage = buildSequence(2, 0, kTimestamp, {good});
+  auto goodDecoded = akao::decode(goodImage, 0x800110C0);
+  if (!goodDecoded.ok()) {
+    fail("the already-good fixture decodes", goodDecoded.error.detail);
+    return;
+  }
+  akao::Sequence goodModel = withoutImage(std::move(goodDecoded.value));
+  akao::layoutImageLessSequence(goodModel);
+  const auto goodNotes = goodModel.diagnostics.size();
+  auto goodEncoded = akao::encode(goodModel);
+  if (!goodEncoded.ok()) {
+    fail("the already-good model encodes", goodEncoded.error.detail);
+    return;
+  }
+  // The trio is at track 1's first byte and NOTHING was added: the first byte after it is still the
+  // model's own `A3 Volume`.
+  const std::size_t goodTrack1 = 0x14 + 2 * goodModel.tracks.size();
+  const bool unchanged = goodEncoded.value.size() >= goodTrack1 + 12 &&
+                         goodEncoded.value[goodTrack1 + 0] == 0xFD &&
+                         goodEncoded.value[goodTrack1 + 3] == 0xFE &&
+                         goodEncoded.value[goodTrack1 + 6] == 0xE8 &&
+                         goodEncoded.value[goodTrack1 + 7] == 0x34 &&
+                         goodEncoded.value[goodTrack1 + 8] == 0x12 &&
+                         goodEncoded.value[goodTrack1 + 9] == 0xA3;
+  if (!unchanged) {
+    fail("an already-good sequence is left byte-identical",
+         "expected FD 30 04 FE 01 00 E8 34 12 A3 at track 1's first byte");
+  } else if (goodModel.diagnostics.size() != goodNotes) {
+    fail("an already-good sequence is left byte-identical",
+         "the layout still reported an initial-state normalisation");
+  } else {
+    pass("an already-good sequence is left byte-identical (nothing injected, nothing moved)");
+  }
+  if (!detectorFindsEarlyHeader(goodEncoded.value)) {
+    fail("the already-good bytes pass the players' detector", "the detector rejected them");
+  } else {
+    pass("the already-good bytes pass the players' detector");
   }
 }
 
@@ -1151,6 +1358,7 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
   testSyntheticRoundTrip();
   testLayoutImageLessSequence();
+  testInitialStateClusterNormalisation();
   testGateCanFail();
   testEncoderRejectsBadModels();
   testDecoderRejectsItsOwnGarbage();

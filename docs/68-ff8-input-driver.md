@@ -408,6 +408,75 @@ plays the host bank's own samples with the sequence's program numbers rewritten 
 is the re-runnable check behind the table (driver type, SSA inside the carried bank and equal to a record
 start, nonzero PITCH/ADSR writes and voices reaching ENVX).
 
+**The initial-state cluster: the lane-consolidated documents were unrecognised by every player.** The
+user's follow-up report *"it seems FF7 PSF exports are not working (the PSF stream is corrupted and doesn't
+play music)"* was a second defect in this path, and it was **identification, not playback**: the failing
+files still made register writes and keyed notes, but every PSF player reported `akaoDetected=0`.
+
+The rule [D] is the PSF-SPU-Player's early-format detector
+(`audacious_akao_initial_state_from_track`, `source/src/providers/psf2_provider_audacious.cc`): it scans
+**track 1's first 128 bytes** for an `0xE8` tempo (nonzero period), a valid `0xFD` time signature and an
+`0xFE` measure, and requires the three addresses within one 64-byte window. FF8's track consolidation copies
+a source track's events - its tick-0 globals included - onto a lane track, so the tempo can land on a LATER
+track while track 1 keeps only the default FD/FE block. Measured before the fix: FF8 `303 Movin'` exported
+with track 1 = `fd 30 04 fe 01 00 ...` and its tick-0 `E8` at sequence `+0x3438` on a later track; the file
+reported `akaoDetected=0`/`driverType=0` while keying the same 38 notes in 4 s that it keys after the fix.
+The documents whose source tracks exceed 24 (`102, 108, 110, 203, 206, 214, 303, 313, 317, 402, 406, 407,
+409, 412 Overture`) are the ones that consolidate or drop; `104a`/`105`-style documents keep every track and
+never showed the defect.
+
+**The fix is shared with FF9 and lives in the encoder** (`normaliseInitialStateBlock`,
+`core/src/codec/akao/akao_encode.cpp`, called from `layoutImageLessSequence`): usable tick-0 `FD`/`FE`/`E8`
+events are moved to the FRONT of track 1 in the order FD, FE, E8; a genuinely missing one is injected
+(`FD 30 04`, `FE 01 00`, `E8` with the model's first tempo / `0x4444` fallback); only tick-0 globals move; a
+sequence that already carries a detectable trio is returned byte-identical. docs/76 §12 records the same rule
+with the FF9 evidence and the regression tests.
+
+Measured through the PSF-SPU-Player, 4 s each, converted + arranged exports (`tools\psf_trace.ps1
+-RequireAkao`; files/traces under `scratch/ff7export/matrix/`):
+
+| export | `detected`/`driver` | key-ons / 4 s | voices ENVX>0 | renderFailed |
+|---|---|---|---|---|
+| 102 converted (control, already passed) | **1 / 1** | 70 | 6 | 0 |
+| 303 converted (was 0 / 0 before) | **1 / 1** | 38 | 4 | 0 |
+| 402 converted | 1 / 1 | 69 | 4 | 0 |
+| 412 Overture converted | 1 / 1 | 19 | 2 | 0 |
+| 108 converted | 1 / 1 | 2 | 0 | 0 |
+| 110 converted | 1 / 1 | 260 | 10 | 0 |
+| 203 converted | 1 / 1 | 133 | 19 | 0 |
+| 206 converted | 1 / 1 | 71 | 3 | 0 |
+| 313 converted | 1 / 1 | 42 | 11 | 0 |
+| 317 converted | 1 / 1 | 37 | 15 | 0 |
+| 406 converted | 1 / 1 | 44 | 2 | 0 |
+| 407 converted | 1 / 1 | 97 | 5 | 0 |
+| 409 The Extreme converted | 1 / 1 | 59 | 3 | 0 |
+| 214 Premonition converted | 1 / 1 | 190 | 7 | 0 |
+| 121 Roses and Wine converted (low-track control) | 1 / 1 | 22 | 3 | 0 |
+
+Every arranged twin of these documents was exported and traced the same way and reported `detected=1`,
+`driverType=1`, `renderFailed=0`; the arranged files carry the host bank unchanged (the rule above), so the
+sequence bytes are the only difference from the converted twin (each arranged file is ~721 KB - the host
+bank - against ~548-579 KB for the spliced converted one). One build-level caveat, stated because it is
+visible rather than because it belongs to this fix: on the shared working build some of the largest
+documents (214 Premonition, 407 The Legendary Beast, 409 The Extreme) can crash the **shell process** while
+exporting, at shutdown rather than in the sequence. Repeated runs produce a complete, valid, playing file
+(the traces above are those files), and a probe that runs the same core steps (`layoutImageLessSequence` ->
+`encode` -> bank splice -> `makeSelfContained` -> `serialize`) completes cleanly for the same documents.
+The shipped pre-round `dist\8Cetra\8Cetra.exe` also crashes on 214 and 407, so the crash is a separate
+shell-layer defect (reported to the Lead), not this encoder normalisation. 108's 2 key-ons / 0 ENVX in its
+first 4 s is the song's own quiet opening, not silence of the file: `psfinfo --ff8-render` of the SOURCE also
+peaks at 0 over its first 8 s, while a 20 s render peaks at 5316 (source) and 1452 (converted export).
+
+**The exported container's tag section is the spec-canonical form.** `psf::rebuildTagSection`
+(`core/src/psf/psf_file.cpp`) wrote `"[TAG]\n"` before the tag text: an empty first tag line between the
+5-byte signature and the first tag, which neither the Corlett spec nor any real fixture produces (strict
+parsers may read the remainder as invalid). It now writes `"[TAG]"` immediately followed by the tag lines -
+`utf8=1` once from the parsed declaration, then the tags - which is the fixture's own form. Measured on an
+exported converted file before the fix: `[TAG]\nutf8=1\n...`; after: `[TAG]utf8=1\n...`, byte-identical to
+`FF7PSF/101 The Prelude.minipsf`'s signature head. Files with no tag edit still re-emit their original tag
+bytes (`serialize` preserves `tagSection`), so this changes only rebuilt sections. The round trip is asserted
+by `tests/ff7_export.cpp` (serialise -> parse, tags equal, CRC valid) and the existing `gate_psf_robustness`.
+
 **A converted song needs a non-zero sequence id.** The FF8 importer set `seq.id = 0` to avoid the Player's
 id-82 One-Winged-Angel special case, but the real FF7 driver treats sequence id 0 as "no sequence": a
 converted 102 exported with id 0 ran the driver and keyed only the register-reset voices, while the same

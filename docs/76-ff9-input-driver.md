@@ -416,6 +416,78 @@ modal left unmapped keep the host bank's own program of that number, masked to t
 128-record space); playback uses the host bank object (no override); export splices **nothing** and flags
 the arranged-on-host-bank condition (`arrangedOnHostBank_`). No hard-coded sample changes anywhere.
 
+### The initial-state cluster: the lane-consolidated exports were unrecognised by every player
+
+A second defect in the same export path is the rest of the user's report — *"it seems FF7 PSF exports are not
+working (the PSF stream is corrupted and doesn't play music)"*. The files that failed were the
+**lane-consolidated** documents, and they failed on IDENTIFICATION, not on playback: the PSF-SPU-Player
+still made register writes and keyed notes (87 key-ons in 4 s on 412, exactly the count after the fix), but
+reported `akaoDetected=0`/`driverType=0`, which is what an external player shows as a corrupt stream.
+
+The rule applied [D]: `audacious_akao_initial_state_from_track`
+(`PSF-SPU-Player/source/src/providers/psf2_provider_audacious.cc`) scans **track 1's first 128 bytes** for
+the song's initial state — an `0xE8` tempo with a nonzero period, a valid `0xFD` time signature and an
+`0xFE` measure — and requires the three addresses inside one 64-byte window. Lane consolidation copies a
+source track's events (its tick-0 globals included) onto a lane track, so the tempo stated on a source track
+that lands on a later lane leaves track 1 with only the default FD/FE block. Measured on the exported bytes
+before the fix: 412 track 1 is `fd 30 04 fe 01 00 a3 64 ...` and the only E8 is at sequence `+0x404C` on
+track 23 (the tick-0 tempo, period 28810); 415 and 416 are the same shape, 416's first E8 on track 2.
+
+**The fix** is `normaliseInitialStateBlock` (`core/src/codec/akao/akao_encode.cpp`), called from
+`layoutImageLessSequence` — the one function that gives an image-less (converted/arranged) model its byte
+layout. It moves usable **tick-0** `FD`/`FE`/`E8` events from wherever they are to the FRONT of track 1, in
+the order FD, FE, E8 (consecutive, so the trio sits inside the 64-byte window); injects `FD 30 04` and
+`FE 01 00` only when the model genuinely lacks a usable tick-0 one, and `E8` with the model's first tempo
+period (or `0x4444` = 80 BPM when the model has no tempo at all); only tick-0 globals move, so a later tempo
+change stays where it is; Loop/Jump/`loopPoint` index bookkeeping is remapped; and a sequence that already
+carries a detectable trio is returned **byte-identical** (the NES export's `FD 30 04 | FE 01 00 | ... | E8`
+inside its first 13 bytes is the measured example, as are the FF9/FF8 non-consolidated controls). A decoded
+FF7 model that carries its own bytes is not touched at all: it re-encodes byte-exactly through
+`encodePreservingSource`, and a real FF7 sequence already contains the trio.
+
+Measured through the PSF-SPU-Player oracle, 4 s each, converted and arranged export
+(`tools\psf_trace.ps1 -RequireAkao`; files/traces under `scratch/ff7export/matrix/`):
+
+| export | before fix `detected`/`driver` | after fix `detected`/`driver` | key-ons / 4 s | voices ENVX>0 | renderFailed |
+|---|---|---|---|---|---|
+| 412 converted | 0 / 0 | **1 / 1**, tempo 28810 | 87 | 10 | 0 |
+| 415 converted | 0 / 0 | **1 / 1** | 14 | 8 | 0 |
+| 416 converted | 0 / 0 | **1 / 1** | 99 | 9 | 0 |
+| 412 arranged | not run before | **1 / 1** | 87 | 10 | 0 |
+| 415 arranged | not run before | **1 / 1** | 14 | 8 | 0 |
+| 416 arranged | not run before | **1 / 1** | 99 | 9 | 0 |
+| 105 converted (control) | **1 / 1** | 1 / 1 (not rewritten) | 21 | 5 | 0 |
+| 131 converted (control) | not run before | 1 / 1 | 109 | 8 | 0 |
+| 205 converted (control) | not run before | 1 / 1 | 175 | 13 | 0 |
+| 409 converted (control) | not run before | 1 / 1 | 115 | 8 | 0 |
+| 119 converted (control) | not run before | 1 / 1 | 59 | 6 | 0 |
+
+Every one of those documents' **arranged** twin was exported and traced the same way and reports the same
+`detected=1`/`driverType=1`/`renderFailed=0` (the arranged file is the same sequence with the baked program
+numbers rewritten and the host bank untouched, so its key-on/ENVX figures equal the converted ones). One
+build-level caveat, stated because it is visible rather than because it belongs to this fix: on the shared
+working build some of the largest documents (`205` here, `214`/`407`/`409 The Extreme` under FF8) can crash
+the **shell process** while exporting, at shutdown rather than in the sequence: repeated runs produce a
+complete, valid, playing file (the traces above are those files), and a probe that runs the same core steps
+(`layoutImageLessSequence` → `encode` → bank splice → `makeSelfContained` → `serialize`) completes cleanly for
+the same documents. The shipped pre-round binary also crashes on FF8 214/407, so the crash is a separate
+shell-layer defect (reported to the Lead), not the encoder normalisation.
+
+The controls' key-on counts are unchanged by the fix because nothing about their playback was changed: the
+normalisation is a no-op when track 1 already carries the trio (asserted per control in the test below).
+The two arrangements of each lane-consolidated document are the same layout with the baked `A1` numbers
+rewritten (`arrangeFf9SequenceOnFf7`), so they take the same path and are traced as twins.
+
+**Regression checks that fail if the normalisation is removed.** `tests/ff7_export.cpp` (new,
+fixture-gated on `FF9PSF/`/`FF8PSF/`, exits 3 without them) imports 412/415/416 and the controls, runs the
+real export functions, wraps the bytes in a real PSF1 container, parses it back (CRC included) and asserts
+from the exported program that track 1 passes a byte-faithful replica of the detector's rule — it does not
+need the external PSF-SPU-Player checkout. `tests/akao_encode.cpp`'s `testInitialStateClusterNormalisation`
+builds a model whose trio is on track 2 and asserts the serialised bytes move it to track 1's first bytes,
+that the events are moved rather than copied, that a second layout is byte-identical, and that an
+already-good sequence is left untouched. Measured: `ff7_export` 146 checks, 0 failures; `gate_g2_akao_roundtrip`
+45/45.
+
 ## 13. Oracle caveats and open items
 
 * **The audit clock is not the model clock.** The provider's traced wall time runs at **0.9611x** the
@@ -435,10 +507,11 @@ the arranged-on-host-bank condition (`arrangedOnHostBank_`). No hard-coded sampl
 * **The tie corpus count (78/108) came from a temporary instrumented build**, not from product code: the
   fix folds ties into their note, so the orphaned-tie count is not observable in the converted model
   afterwards. The measured example (307) and the regression check are the durable evidence.
-* **The converted export is proven on one song (105) end to end**, plus the id=0 counter-example. All 108
-  documents pass the structural export plan in [3]/[14] (max 48 programs, every record inside the spliced
-  section), but not every document was traced; the Lead can extend the export-trace table by re-running
-  §8's export block per song.
+* **The converted export is proven end to end on the lane-consolidated documents (§12) and their arranged
+  twins**, plus the 105/409/119 controls traced there, and the id=0 counter-example. All 108 documents pass
+  the structural export plan in [3]/[14] (max 48 programs, every record inside the spliced section), but
+  not every document was traced; the Lead can extend the export-trace table by re-running §8's export block
+  per song.
 * **Mix fidelity is not claimed.** Region volume and drum attenuation/pan/reverb-on are baked into the
   converted stream (docs/79 §79.7.2 option A, docs/81), so a converted song's mix carries them; sample
   identity does not imply bit-exact mix fidelity and this audit makes no claim about it.
