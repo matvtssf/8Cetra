@@ -32,6 +32,7 @@
 #include <QByteArray>
 #include <QCheckBox>  // the mapper's "noise" checkbox on the source's noise row
 #include <QComboBox>
+#include <QAbstractItemView>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -240,6 +241,165 @@ const std::vector<std::uint8_t> kNoImage{};
 // THE WIDEST VALUE THE BOX CAN SHOW, so the column is measured from the font rather than guessed. "-48" is
 // the worst case and every row gets the same width, which is what makes the steppers line up in a column.
 [[nodiscard]] QString transposeSampleText() { return QString::number(-kMaxTranspose); }
+
+// ONE DROPDOWN'S SEARCH ROW. The mapping modal's dropdowns list the whole palette (90-odd entries
+// against FF7), which is exactly the list you scroll when you know the first three letters. This
+// controller puts a QLineEdit INTO the combo's popup container, above the list, and drives the
+// combo's QSortFilterProxyModel from it: typing narrows the open list; the field clears each time the
+// popup opens, so every open starts from the whole palette. Keys while the popup is open: typing
+// filters, Up/Down move the highlight into the list, Enter accepts the highlighted row, Escape clears
+// the field first and closes the popup only once it is already empty.
+//
+// The search row is added to Qt's own popup container layout (a QVBoxLayout over the view). If a Qt
+// release ever changes that structure the casts below fail and the controller installs nothing - the
+// combo stays a plain, whole-list combo rather than a broken one.
+class ComboFilterController : public QObject {
+ public:
+  ComboFilterController(QComboBox* combo, QSortFilterProxyModel* proxy)
+      : QObject(combo), combo_(combo), proxy_(proxy) {
+    auto* container = qobject_cast<QFrame*>(combo->view()->parentWidget());
+    // QT'S OWN CONTAINER LAYOUT IS A BARE QBoxLayout (TopToBottom), not a QVBoxLayout - casting to
+    // the derived class failed and silently skipped the whole install (measured: layout class string
+    // "QBoxLayout", qobject_cast<QVBoxLayout*> null). The base class is what the structure promises.
+    auto* layout =
+        container != nullptr ? qobject_cast<QBoxLayout*>(container->layout()) : nullptr;
+    if (container == nullptr || layout == nullptr) return;
+    container_ = container;
+    search_ = new QLineEdit(container);
+    search_->setObjectName(QStringLiteral("mapFilterBox"));
+    search_->setPlaceholderText(
+        QString::fromStdString(akseq::loc::tr("map.filter.placeholder")));
+    search_->setClearButtonEnabled(true);
+    layout->insertWidget(0, search_);
+    connect(search_, &QLineEdit::textChanged, this, [this](const QString& text) {
+      proxy_->setFilterFixedString(text);
+      resizePopup();
+    });
+    container_->installEventFilter(this);
+    search_->installEventFilter(this);
+    // THE SELF-PHOTOGRAPH HOOK, the AKSEQ_NAMES_TRACE idiom: with AKSEQ_MAP_POPUP_SHOT set, the
+    // first installed combo opens its popup and types the variable's value into the search row; with
+    // AKSEQ_MAP_POPUP_SHOT_PATH also set, it then grabs the popup - the app's own widget grab, which
+    // works wherever the dialog shots work - and saves it there. Both inert unless the variables are
+    // set; one combo per process, whichever installs first.
+    static bool selfShotTaken = false;
+    if (!selfShotTaken && qEnvironmentVariableIsSet("AKSEQ_MAP_POPUP_SHOT")) {
+      selfShotTaken = true;
+      const QString needle = qEnvironmentVariable("AKSEQ_MAP_POPUP_SHOT");
+      const QString shotPath = qEnvironmentVariable("AKSEQ_MAP_POPUP_SHOT_PATH");
+      // THE SCHEDULE FITS THE SHOT FLOW: the dialog is built ~900 ms in and the app's own grab-and-
+      // quit lands ~1800 ms in, so the popup opens 300 ms after construction, the text lands at
+      // 500 ms, and the grab at 750 ms - all before the quit.
+      QTimer::singleShot(300, this, [this]() {
+        std::fprintf(stderr, "combo shot: showPopup\n");
+        combo_->showPopup();
+        std::fflush(stderr);
+      });
+      QTimer::singleShot(500, this, [this, needle]() {
+        std::fprintf(stderr, "combo shot: setText\n");
+        std::fflush(stderr);
+        search_->setText(needle);
+      });
+      if (!shotPath.isEmpty()) {
+        QTimer::singleShot(750, this, [this, shotPath]() {
+          std::fprintf(stderr, "combo shot: grab\n");
+          std::fflush(stderr);
+          const QPixmap shot = combo_->view()->window()->grab();
+          shot.save(shotPath);
+          std::fprintf(stderr, "combo filter self-shot -> %s\n", shotPath.toUtf8().constData());
+          std::fflush(stderr);
+        });
+      }
+    }
+  }
+
+ protected:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (search_ == nullptr) return QObject::eventFilter(watched, event);
+    if (event->type() == QEvent::Show && watched == container_) {
+      // EVERY OPEN STARTS WHOLE: a filter left over from the last open must not hide rows the user
+      // has forgotten about.
+      if (!search_->text().isEmpty()) {
+        search_->clear();
+        proxy_->setFilterFixedString(QString());
+      }
+      resizePopup();
+      QTimer::singleShot(0, search_, [search = search_]() { search->setFocus(); });
+      return false;
+    }
+    if (event->type() == QEvent::KeyPress && watched == search_) {
+      auto* key = static_cast<QKeyEvent*>(event);
+      switch (key->key()) {
+        case Qt::Key_Down:
+        case Qt::Key_Up:
+          moveHighlight(key->key() == Qt::Key_Down ? 1 : -1);
+          return true;
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+          accept();
+          return true;
+        case Qt::Key_Escape:
+          if (!search_->text().isEmpty()) {
+            search_->clear();
+            proxy_->setFilterFixedString(QString());
+            resizePopup();
+            return true;  // the first Escape unmasks the list; the next one closes the popup
+          }
+          return false;
+        default:
+          break;
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+ private:
+  // THE POPUP RESIZES WITH ITS LIST. The unfiltered height is the cap: the first Show finds the view
+  // already sized by the combo's own maximum-visible-rows rule, and a filtered popup never grows past
+  // that - it only shrinks. A top-level resize keeps its top-left corner, which is where the combo
+  // pinned it.
+  void resizePopup() {
+    QAbstractItemView* view = combo_->view();
+    int rowHeight = view->sizeHintForRow(0);
+    if (rowHeight <= 0) {
+      // A LIST THAT JUST OPENED UNDER A FILTER MAY NOT HAVE REALIZED A ROW YET; the font's line
+    // height is what a row spends anyway.
+      rowHeight = view->fontMetrics().height() + 8;
+    }
+    if (unfilteredHeight_ <= 0) unfilteredHeight_ = view->height();
+    const int height =
+        qMin(proxy_->rowCount() * rowHeight + 2 * view->frameWidth(), unfilteredHeight_);
+    view->setFixedHeight(height);
+    container_->adjustSize();
+  }
+
+  void moveHighlight(int delta) {
+    QAbstractItemView* view = combo_->view();
+    const QModelIndex current = view->currentIndex();
+    const int row = qBound(0, (current.isValid() ? current.row() : -1) + delta,
+                           proxy_->rowCount() - 1);
+    if (row >= 0) view->setCurrentIndex(proxy_->index(row, 0));
+  }
+
+  void accept() {
+    const QModelIndex current = combo_->view()->currentIndex();
+    if (current.isValid()) combo_->setCurrentIndex(current.row());
+    combo_->hidePopup();
+  }
+
+  QComboBox* combo_ = nullptr;
+  QSortFilterProxyModel* proxy_ = nullptr;
+  QFrame* container_ = nullptr;
+  QLineEdit* search_ = nullptr;
+  int unfilteredHeight_ = 0;
+};
+
+// INSTALLED ONE PER MAPPING ROW - see ComboFilterController. Heap-built and parented to the combo, so
+// it lives and dies with the popup it manages; a combo whose popup structure does not match Qt's
+// current one simply keeps the whole list, because the install is skipped rather than half-done.
+void installComboFilter(QComboBox* combo, QSortFilterProxyModel* proxy) {
+  new ComboFilterController(combo, proxy);
+}
 
 // THE VERTICAL STEPPER IS OURS, not Qt's spin buttons: the value box carries no buttons of its own and these
 // two arrows drive it, one ABOVE the other. `modulation_dialog`'s pair does the same job, and the reason is
@@ -875,26 +1035,6 @@ InstrumentMappingDialog::InstrumentMappingDialog(
 
   col->addWidget(headerFrame);
 
-  // THE INSTRUMENT FILTER. One bar, pinned between the header and the scroll so it never scrolls
-  // away, narrowing EVERY row's dropdown at once: each combo looks at its own list through a
-  // QSortFilterProxyModel (wrapped below, one per row), and this box sets the filter text on all of
-  // them. The readback and the preview are DATA-KEYED - every item carries its program number under
-  // Qt::UserRole, which is the role `currentData()` reads - so a narrowed list cannot split a row
-  // from the value it selects.
-  auto* filterBox = new QLineEdit(this);
-  filterBox->setObjectName(QStringLiteral("mapFilterBox"));
-  filterBox->setPlaceholderText(
-      QString::fromStdString(akseq::loc::tr("map.filter.placeholder")));
-  filterBox->setClearButtonEnabled(true);
-  connect(filterBox, &QLineEdit::textChanged, this, [this](const QString& text) {
-    for (auto& entry : combos_) {
-      if (entry.second == nullptr) continue;
-      auto* proxy = qobject_cast<QSortFilterProxyModel*>(entry.second->model());
-      if (proxy != nullptr) proxy->setFilterFixedString(text);
-    }
-  });
-  col->addWidget(filterBox);
-
   auto* scroll = new QScrollArea(this);
   scroll->setWidgetResizable(true);
   scroll->setFrameShape(QFrame::NoFrame);
@@ -1056,14 +1196,15 @@ InstrumentMappingDialog::InstrumentMappingDialog(
           locText(modelSize_ == 0 ? "map.noModel" : "map.noSuggestion.desc"));
     }
     combo->setCurrentIndex(bestIdx);
-    // THE FILTER VIEW: the row's list, seen through a proxy the modal's filter bar drives. The list is
-    // REBUILT into a model this dialog owns rather than wrapping the combo's own model: setModel deletes
-    // the combo's default model, so a proxy whose source was THAT model pointed at freed rows and every
-    // dropdown rendered blank (measured: currentText() empty on all rows). Each carried-over item keeps
-    // its text, its per-item tooltip, and its program number under Qt::UserRole - the role `currentData()`
-    // reads - so the readback and the preview stay DATA-KEYED no matter how the filter narrows the list
-    // (the placeholder row carries -1, which both readers already treat as "no suggestion"). The selected
-    // row is re-set after the swap; with the filter empty, source and proxy rows are identical.
+    // THE FILTER VIEW: the row's list, seen through a proxy that the popup's own search field
+    // (installComboFilter, below) drives. The list is REBUILT into a model this dialog owns rather
+    // than wrapping the combo's own model: setModel deletes the combo's default model, so a proxy
+    // whose source was THAT model pointed at freed rows and every dropdown rendered blank (measured:
+    // currentText() empty on all rows). Each carried-over item keeps its text, its per-item tooltip,
+    // and its program number under Qt::UserRole - the role `currentData()` reads - so the readback
+    // and the preview stay DATA-KEYED no matter how a search narrows the list (the placeholder row
+    // carries -1, which both readers already treat as "no suggestion"). The selected row is re-set
+    // after the swap; with the filter empty, source and proxy rows are identical.
     auto* source = new QStandardItemModel(combo);
     for (int i = 0; i < combo->count(); ++i) {
       auto* item = new QStandardItem(combo->itemText(i));
@@ -1078,6 +1219,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const int selectedRow = combo->currentIndex();
     combo->setModel(proxy);
     combo->setCurrentIndex(selectedRow);
+    installComboFilter(combo, proxy);
     combos_[snesId] = combo;
     rowLabels_[snesId] = label;
     // THE ROW'S RESULT, IN WORDS, under the same trace switch the input resolution uses above. Added
