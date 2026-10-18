@@ -966,6 +966,9 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   options.playbackSeconds = playbackSeconds;
   options.fadeSeconds = fadeSeconds;
   options.reverbWetPercent = reverbWet_;
+  // THE OUTPUT DRIVER'S ALLOCATION POLICY (docs/83 §3): FF8/FF9 are lowest-priority dynamic channels,
+  // FF7 is one-to-one. The shell sets this from the session driver before calling load.
+  options.allocation = allocation_;
 
   player_ = std::make_unique<akseq::play::Player>(seq, options);
   renderTarget_.self = this;
@@ -1258,6 +1261,20 @@ std::uint16_t Playback::voiceVolLevel(std::size_t voice) const {
 
 std::uint16_t Playback::voiceFullLevel(std::size_t voice) const {
   return player_ == nullptr ? 0 : player_->voiceFullLevel(voice);
+}
+
+akseq::play::Player::VoiceStatus Playback::voiceStatus(std::size_t voice) const {
+  // Forwarded like the levels: the Player publishes the allocator's state once per render, so a cache
+  // here would only be a second, staler answer to the same question (docs/83 §4).
+  return player_ == nullptr ? akseq::play::Player::VoiceStatus{} : player_->voiceStatus(voice);
+}
+
+std::uint8_t Playback::voiceOfTrack(std::size_t track) const {
+  return player_ == nullptr ? 0xFF : player_->voiceOfTrack(track);
+}
+
+std::uint32_t Playback::dynamicDrops() const {
+  return player_ == nullptr ? 0u : player_->dynamicDrops();
 }
 
 double Playback::displaySeconds() const {

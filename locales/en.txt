@@ -849,6 +849,8 @@ transport.channels.hint = the 24 SPU voices: lit means the voice is sounding. Th
 transport.channels.adsr.hint = 24 hardware channel meters: ADSR envelope level
 transport.channels.vol.hint = 24 hardware channel meters: channel volume value
 transport.channels.full.hint = 24 hardware channel meters: actual output audio amplitude
+transport.channels.dyn.hint = 24 hardware channel meters, dynamic mode: the number under a channel is the TRACK it is playing. Accent marks a channel serving a track other than its own position (the dynamic assignment).
+transport.channels.dyn.drops = notes dropped by the dynamic allocator: %1
 
 insert.position = Position (measure:beat:tick)
 insert.position.hint = Where to insert, as measure:beat:tick. Example: 3:2:048 is bar 3, beat 2, tick 48.

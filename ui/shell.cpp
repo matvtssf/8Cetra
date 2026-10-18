@@ -1076,6 +1076,7 @@ class SpuChannelStrip : public QWidget {
 
   SpuChannelStrip(const Theme& theme, QWidget* parent) : QWidget(parent), theme_(theme) {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    tracks_.fill(0xFF);
     retranslate();
   }
 
@@ -1175,6 +1176,29 @@ class SpuChannelStrip : public QWidget {
     setLevels(mask, levels, nullptr, nullptr, count);
   }
 
+  // WHAT THE ALLOCATOR IS DOING (docs/83 §4). `tracks` is one entry per hardware voice: the track the
+  // voice currently serves, 0xFF for none. In dynamic mode the number under a cell becomes the TRACK it
+  // is playing (the cell position stays the hardware voice, which is what the strip exists to show), and
+  // a cell serving a track other than its own index is marked, so the user can watch the assignment
+  // stagger across notes while released voices keep ringing.
+  void setEngagement(const std::uint8_t* tracks, int count, std::uint32_t drops, bool dynamic) {
+    bool changed = dynamic != dynamic_ || drops != drops_;
+    dynamic_ = dynamic;
+    drops_ = drops;
+    for (std::size_t i = 0; i < kChannels; ++i) {
+      const std::uint8_t track =
+          (tracks != nullptr && static_cast<int>(i) < count) ? tracks[i] : 0xFF;
+      if (track != tracks_[i]) {
+        tracks_[i] = track;
+        changed = true;
+      }
+    }
+    if (changed) {
+      refreshEngagementTip();
+      update();
+    }
+  }
+
   // How many channels are lit, for the report and the headless check.
   [[nodiscard]] int litCount() const {
     int n = 0;
@@ -1184,9 +1208,34 @@ class SpuChannelStrip : public QWidget {
     return n;
   }
 
+  // In dynamic mode the tooltip becomes a mapping summary: which hardware voice is serving which track,
+  // and how many notes the allocator had to drop (docs/83 Section 4). Rebuilt only when something changes,
+  // because it is called from the render-polled path.
+  void refreshEngagementTip() {
+    if (!dynamic_) {
+      retranslate();
+      return;
+    }
+    QString tip = uiText("transport.channels.dyn.hint");
+    int engaged = 0;
+    QStringList mapping;
+    for (std::size_t i = 0; i < kChannels; ++i) {
+      if (tracks_[i] == 0xFF) continue;
+      ++engaged;
+      if (mapping.size() < 12) {
+        mapping << QStringLiteral("%1>T%2").arg(static_cast<int>(i) + 1).arg(static_cast<int>(tracks_[i]) + 1);
+      }
+    }
+    if (!mapping.isEmpty()) tip += QLatin1Char('\n') + mapping.join(QLatin1Char(' '));
+    if (engaged > mapping.size()) tip += QStringLiteral(" ...");
+    if (drops_ > 0) {
+      tip += QLatin1Char('\n') + uiText("transport.channels.dyn.drops").arg(QString::number(drops_));
+    }
+    setToolTip(tip);
+  }
+
   // How many meters show a non-zero level.
-  [[nodiscard]] int movingCount() const {
-    const auto& levels = activeLevels();
+  [[nodiscard]] int movingCount() const {    const auto& levels = activeLevels();
     int n = 0;
     for (std::size_t i = 0; i < kChannels; ++i) {
       if (levels[i] > 0) ++n;
@@ -1195,8 +1244,7 @@ class SpuChannelStrip : public QWidget {
   }
 
  protected:
-  [[nodiscard]] const std::array<std::uint16_t, 24>& activeLevels() const {
-    return (mode_ == VuMode::Adsr) ? adsrLevels_
+  [[nodiscard]] const std::array<std::uint16_t, 24>& activeLevels() const {    return (mode_ == VuMode::Adsr) ? adsrLevels_
            : (mode_ == VuMode::ChannelVolume) ? volLevels_
            : fullLevels_;
   }
@@ -1245,11 +1293,25 @@ class SpuChannelStrip : public QWidget {
         p.drawRoundedRect(bar, metrics::kRadiusSmall, metrics::kRadiusSmall);
       }
 
-      // Subtle channel number underneath
+      // THE NUMBER UNDER A CELL. OneToOne: the hardware channel. Dynamic: the TRACK that voice is
+      // serving (the cell position already says the hardware channel, and the track is what the user is
+      // choosing between). A relocated voice gets an accent stripe and an accent label, so the stagger
+      // across notes is visible at a glance instead of being merely implied by the meter moving.
       const QRectF numRect(cell.left() - 2.0, cell.bottom() + 1.0, cell.width() + 4.0, numH);
       p.setFont(numFont);
-      p.setPen(theme_.textFaint);
-      p.drawText(numRect, Qt::AlignCenter, QString::number(i + 1));
+      const std::uint8_t served = tracks_[i];
+      if (dynamic_ && served != 0xFF) {
+        const bool relocated = served != static_cast<std::uint8_t>(i);
+        if (relocated) {
+          p.fillRect(QRectF(cell.left(), cell.top() + 1.0, 2.0, cell.height() - 2.0),
+                     theme_.accentHover);
+        }
+        p.setPen(relocated ? theme_.accent : theme_.textDim);
+        p.drawText(numRect, Qt::AlignCenter, QString::number(served + 1));
+      } else {
+        p.setPen(theme_.textFaint);
+        p.drawText(numRect, Qt::AlignCenter, QString::number(i + 1));
+      }
     }
   }
 
@@ -1269,6 +1331,12 @@ class SpuChannelStrip : public QWidget {
   std::array<std::uint16_t, kChannels> adsrLevels_{};
   std::array<std::uint16_t, kChannels> volLevels_{};
   std::array<std::uint16_t, kChannels> fullLevels_{};
+  // DYNAMIC ENGAGEMENT (docs/83 Section 4). `tracks_[v]` is the track voice v is serving (0xFF none);
+  // `dynamic_` says the Player is running a lowest-priority policy; `drops_` is the allocator's refusal
+  // counter. All three arrive through setEngagement() and are display-only copies of the Player's state.
+  std::array<std::uint8_t, kChannels> tracks_{};
+  bool dynamic_ = false;
+  std::uint32_t drops_ = 0;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -2582,6 +2650,15 @@ void MainWindow::buildUi() {
         full[v] = playback_.voiceFullLevel(v);
       }
       transport_->setSoundingLevels(playback_.soundingVoices(), adsr, vol, full, 24);
+      // WHICH TRACK EACH DYNAMIC CHANNEL IS PLAYING (docs/83 Section 4). Read from the Player's own
+      // published allocator state, not from the sequence: a display derived from a different source than
+      // the audio is a meter that lies. In OneToOne mode the array is the fixed mapping and the strip
+      // keeps its channel numbers unchanged.
+      std::uint8_t engagedTracks[24] = {};
+      for (std::size_t v = 0; v < 24; ++v) engagedTracks[v] = playback_.voiceStatus(v).track;
+      const bool dynamicAllocation =
+          playback_.channelAllocation() == akseq::config::ChannelAllocation::LowestPriority;
+      transport_->setChannelEngagement(engagedTracks, 24, playback_.dynamicDrops(), dynamicAllocation);
     }
     // THE BAR/BEAT READOUT AND THE LOOP BAND, fed from the sequence's own metre and the Player's own loop.
     //
@@ -5795,6 +5872,13 @@ void TransportBar::setSoundingVoices(std::uint32_t mask) {
   if (channels_ != nullptr) channels_->setLevels(mask, nullptr, 0);
 }
 
+void TransportBar::setChannelEngagement(const std::uint8_t* tracks, int count, std::uint32_t drops,
+                                        bool dynamic) {
+  // Forwarded like the levels: the strip owns the painting, the transport owns nothing. Kept as a method
+  // rather than exposing the strip so a headless check has one entry point and one place to read back.
+  if (channels_ != nullptr) channels_->setEngagement(tracks, count, drops, dynamic);
+}
+
 QRect TransportBar::paneRect(const QString& objectName) const {
   // Mapped to the WINDOW: a pane inside its parent but past the window's right edge is clipped just the same,
   // and a parent-relative rectangle would call that a pass.
@@ -6177,6 +6261,22 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // boundary the deleted placeholder hint used to describe, now stated where it actually applies instead of
   // on a control that could not do anything.
   currentDriverId_ = picked;
+  // THE OUTPUT DRIVER'S CHANNEL-ALLOCATION POLICY follows the session driver (docs/83 Section 3): FF8 and
+  // FF9 allocate the lowest-priority dynamic channel, FF7 is one-to-one. The Player reads the policy at
+  // construction, so a change while a song is open reloads its Player (same bank, same window).
+  if (const akseq::config::MusicSystemDriver* sessionDriver =
+          akseq::config::driverById(currentDriverId_)) {
+    playback_.setChannelAllocation(sessionDriver->allocation);
+    if (hasSong()) {
+      const auto keepBank = playback_.bankWasOverridden()
+                                ? playback_.sharedBank()
+                                : std::shared_ptr<const akseq::play::AkaoBank>();
+      std::string ignored;
+      playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+      applyMixer();
+      applyMuteSolo();
+    }
+  }
   refreshSongPanel();
   // AND THE OUTPUT CATALOGUE MOVES WITH IT. `refreshSongPanel` fills the Song Info pane and never touches
   // `instrumentModel_`, so before this call the mapping modal's OUTPUT suggestions were still scored against

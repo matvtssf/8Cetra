@@ -1304,6 +1304,10 @@ void usage() {
       "  psfinfo --ff9-library <dir>      the FF9 sound-library census: arts, samples, unique sample\n"
       "                                   payloads/bytes after content dedupe (docs/75), one TSV line per\n"
       "                                   document plus the corpus totals on stderr.\n"
+      "  psfinfo --ff9-extract-base <song.psf> <out.bin> [bytes]\n"
+      "                                   write the FF9 driver text (default 0xF0000) from a real FF9\n"
+      "                                   document, so the FF9 output driver can compose a self-contained\n"
+      "                                   PSF from the user's own data (docs/83 section 6).\n"
   "                                   muteMaskHex solos: bit N set MUTES track N, and tracks are\n"
   "                                   1-based, so 3FFD silences every track except the first (e.g.\n"
   "                                   Tifa's Theme's program-46 flute) and FFFFFFFE silences all but\n"
@@ -4842,6 +4846,52 @@ int main(int argc, char** argv) {
   }
   // FF9 (AKAO VERSION_3_2) INPUT DRIVER: the same modes, with the FF9 importer. Detection is
   // structural (docs/69 §8) - there is no string marker in an FF9 image.
+  // FF9 DRIVER-BASE EXTRACTION — the user's own data stays the driver. docs/83 §6: the FF9 output
+  // driver composes a self-contained image by prefixing the song's data blocks with the driver text from
+  // a real FF9 document (text 0..0xF0000, docs/69 §4). This command writes that prefix; it does not ship,
+  // copy or re-encode any game data by itself.
+  if (arg1 == "--ff9-extract-base") {
+    if (argc < 4) {
+      std::printf("error: --ff9-extract-base needs <song.psf> <out.bin> [bytes, default 0xF0000]\n");
+      return 2;
+    }
+    auto chain = loadChain(fs::path(argv[2]));
+    if (!chain.ok()) {
+      std::printf("error: chain: %s\n", akseq::base::codeName(chain.error.code));
+      return 1;
+    }
+    auto program = flatten(chain.value);
+    if (!program.ok()) {
+      std::printf("error: flatten: %s\n", program.error.detail.c_str());
+      return 1;
+    }
+    if (!akao::looksLikeFf9Image(program.value.image)) {
+      std::printf("error: this is not an FF9 image; extract the base from a document whose psflib "
+                  "resolved\n");
+      return 1;
+    }
+    std::size_t bytes = 0xF0000;
+    if (argc >= 5) {
+      bytes = static_cast<std::size_t>(std::strtoull(argv[4], nullptr, 0));
+    }
+    if (bytes > program.value.image.size()) bytes = program.value.image.size();
+    std::ofstream out(fs::path(argv[3]), std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::printf("error: cannot write %s\n", argv[3]);
+      return 1;
+    }
+    out.write(reinterpret_cast<const char*>(program.value.image.data()),
+              static_cast<std::streamsize>(bytes));
+    if (!out) {
+      std::printf("error: write failed for %s\n", argv[3]);
+      return 1;
+    }
+    std::printf("ff9 base  : %s -> %s, %zu byte(s) (driver + boot patch; the exporter appends the "
+                "song's own data blocks at 0xF0000/0x110000)\n",
+                argv[2], argv[3], bytes);
+    return 0;
+  }
+
   if (arg1 == "--ff9-import" || arg1 == "--ff9-render" || arg1 == "--ff9-sample-map") {
     if (argc < 3) {
       std::printf("error: %s needs a .psf/.minipsf file [out.wav] [seconds] [rateHz]\n", arg1.c_str());

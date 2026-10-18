@@ -19,6 +19,7 @@
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 
@@ -145,6 +146,18 @@ class Playback {
   [[nodiscard]] std::uint16_t voiceLevel(std::size_t voice) const;
   [[nodiscard]] std::uint16_t voiceVolLevel(std::size_t voice) const;
   [[nodiscard]] std::uint16_t voiceFullLevel(std::size_t voice) const;
+  // THE SESSION'S CHANNEL-ALLOCATION POLICY (docs/83 §3). Set by the shell from the session driver before
+  // a load; the Player then allocates voices with that policy. OneToOne is the default so every existing
+  // caller is unchanged. Changing it needs a reload to take effect, which `MainWindow` does by loading the
+  // current song again.
+  void setChannelAllocation(akseq::config::ChannelAllocation allocation) { allocation_ = allocation; }
+  [[nodiscard]] akseq::config::ChannelAllocation channelAllocation() const { return allocation_; }
+  // DYNAMIC-ENGAGEMENT STATE for the VU meters, forwarded from the Player: per-voice status (engaged,
+  // live level, the track it serves, steals), the voice a track currently holds, and the notes the
+  // allocator had to drop. Lock-free reads of the audio thread's published state, like the mask above.
+  [[nodiscard]] akseq::play::Player::VoiceStatus voiceStatus(std::size_t voice) const;
+  [[nodiscard]] std::uint8_t voiceOfTrack(std::size_t track) const;
+  [[nodiscard]] std::uint32_t dynamicDrops() const;
   // THE ELAPSED TIME THE PLAYHEAD IS SHOWING — the seconds counterpart of `displayTick`.
   //
   // `currentSeconds()` below reads the player's raw frame cursor, which KEEPS ADVANCING through the ring-out
@@ -506,6 +519,8 @@ class Playback {
   bool reverbBypassed_ = false;
   bool reverbSoloed_ = false;
   int reverbWet_ = 100;
+  // The session driver's channel-allocation policy, applied to the Player on the next load (docs/83 §3).
+  akseq::config::ChannelAllocation allocation_ = akseq::config::ChannelAllocation::OneToOne;
   std::uint64_t mutedMask_ = 0;
   std::string status_ = "audio not started";
   std::string bankName_ = "preview";

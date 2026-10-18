@@ -113,6 +113,10 @@ class TransportBar : public QWidget {
   // WHICH OF THE 24 HARDWARE CHANNELS ARE SOUNDING, one bit per SPU voice. The transport forwards it to the
   // visualizer; the mask comes from the Player's render, so it reports the VOICES rather than the tracks.
   void setSoundingVoices(std::uint32_t mask);
+  // Which track each hardware voice is serving in dynamic-allocation mode, plus the drop counter; 0xFF
+  // means "not serving a track". In OneToOne mode the shell still passes the fixed mapping. The channel
+  // strip uses it to label cells with the TRACK being played and mark relocated voices (docs/83 Section 4).
+  void setChannelEngagement(const std::uint8_t* tracks, int count, std::uint32_t drops, bool dynamic);
   // The same, with each voice's envelope level, so the meters show loudness rather than only on/off.
   void setSoundingLevels(std::uint32_t mask, const std::uint16_t* adsrLevels,
                          const std::uint16_t* volLevels, const std::uint16_t* fullLevels,
