@@ -735,3 +735,54 @@ scratch/ff8/drums/maps-psf/*-sample-map.tsv              86 documents (census in
   two different default sets. The melodic path has **no** such defaults.
 * Nothing was changed in `core/`, `ui/`, `tests/`, `tools/` or the locale files; this is a research
   document plus the docs index row.
+
+---
+
+## 79.12 Cross-driver: where "instrument defaults" actually live (asked after the round)
+
+**The question.** Does the FF8 drum finding mean instruments in general can carry default pan/reverb
+settings, and do FF4/5/6/7 need the same model support even though their instruments are mostly one sample
+each?
+
+**The answer.** Per-record defaults are real, but they are not one uniform feature: every driver has a
+different subset, and **pan and reverb only ever appear on drum-instrument records**. FF4/5/6 have none at
+the instrument level (their pan/echo are per-track sequence state); FF7 has them for drum kits only
+(volume + pan, no reverb, and the kit lives in the sequence); FF8 has them for drum kits
+(volume + pan + reverb) **plus** a default volume in melodic multisample regions. So model work is
+justified for FF8 (and later FF9), matches playback FF7 already has, and is not needed for FF4/5/6.
+
+| driver | what the instrument/sample data carries | pan / reverb at instrument level? | evidence |
+|---|---|---|---|
+| **FF4** (SNES AKAO v1) | per-song manifest program -> sample id (`0x40+k`); per-sample length/BRR, loop table, **1-byte tuning**; **no ADSR table** (v1 hard-codes `FF`/`E0`) | **No.** `F3 PanFade` is the per-track pan; `EA`/`EB` EchoOn/Off are per-track; echo is a per-voice EON send but driven by sequence state | docs/24 §4.0; docs/31 §0-1 |
+| **FF5** (SNES AKAO v3) | per-song 10 samples; 8-entry tuning + ADSR tables (identical in every song, sequence-driven) | **No.** `$D4 Pan`, `$E2`/`$E3` EchoOn/Off, `$F5` EchoVolume are per-track commands | docs/44 §5.2, §6 |
+| **FF6** (SNES AKAO v4) | per-song sample set; per-program tuning + ADSR tables built from the song's own data; **no drum table at all** | **No.** `C6`/`C7` Pan, `D4`/`D5` EchoOn/Off per group, `F2` EchoVolume | docs/49 §7, §10, §10A, §12; docs/50 |
+| **FF7** (PS1 v1/v3) | bank articulation (0x40 B): start, loop, 8 ADSR fields, 12 base pitches. **No volume, pan or reverb field.** Drum kits are different: `0xEC` points at 5-byte records in the **sequence** (art id, relative unity, attenuation u16 0..127*128, pan 7-bit) | **Drums only: volume + pan.** The Player already applies both from the sequence (`player.cpp` drum branch: `attenuation`, `pan = rec.pan`); reverb on/off is per-track `C2`/`C3`, depth `EA` global. The bank has no place for them and needs none | `core/src/play/player.cpp:293-306, 2252-2276`; docs/08 §8-item-1; docs/12 §7 |
+| **FF8** (PS1 v3_1) | multisample region (8 B): art, key range, 4 envelope fields, **volume** (+7). Drum record (8 B): art, relUnity, 4 envelope fields, **attenuation**, **pan + reverb-on** (+7) | **Drums only: volume + pan + reverb.** Melodic instruments carry a default **volume** only (no pan/reverb). Both are currently dropped by the conversion | this document §79.2-79.5; docs/62 §4.2, §5.2; docs/68 §68.7.4 |
+| **FF9** (PS1 v3_2) | not measured this round - the user said hold off on FF9 work | **[U]** likely a similar drum-record shape (docs/72); do not assume | - |
+
+**What this means for the model (design, still no code):**
+
+* **Do not put the defaults on "Sample"/articulation identity.** One articulation is named by several
+  records with different defaults (15 FF8 corpus cases; FF7 kits likewise reference shared articulation
+  indexes at different volumes/pans). The defaults belong to the thing that *selects* the sound:
+  the **region** (key-split zone) for a melodic volume, the **drum record** (kit key) for a drum's
+  volume/pan/reverb.
+* The minimum useful layer is therefore two fields where we already have a record, not a new global
+  concept:
+  1. a **default volume** on the articulation/program (0..127, unity 127) - needed for FF8 melodic region
+     volume (*currently unmapped*, docs/68 §68.7.4) and for FF8 drum attenuation (*currently baked away*);
+  2. a **drum-record layer** - key -> (articulation, relUnity, volume/attenuation, pan, reverb-on) - which
+     is almost exactly the shape `Player::DrumRecord` already has for FF7's `0xEC` kits
+     (`articulation`, `relUnityKey`, `attenuation`, `pan`); FF8 adds the reverb bit. The scales differ
+     (FF7 attenuation 0..127*128 with 0 = unity; FF8 0..127 with `>>7`, 0 = unity) and must be normalized
+     to one model field - open question 6 in §79.9.
+* **In-app playback can be exact** (option B in §79.7.2). **FF7 export cannot carry pan/reverb as
+  instrument data** - the 0x40-byte record has no such field - so an exported arrangement can only bake
+  per-note pan/volume as track events, and per-record reverb-on becomes a track-level `C2`/`C3` (a
+  documented scope loss when one drum track mixes reverb-on and reverb-off records).
+* **FF4/5/6 need nothing at the instrument level.** What their instrument data does carry (loop, tuning,
+  ADSR) is already modelled; their pan and echo are per-track sequence state we already convert, with the
+  known per-voice EON -> PSX-global-reverb scope loss recorded in docs/31 and docs/32.
+* **FF7 needs nothing imported.** Its `0xEC` kit defaults are already applied at playback from the
+  sequence; the only gap is that the editor does not expose kit records as editable instruments, which is
+  the `DrumKit` item already designed in docs/12 §2.
