@@ -80,11 +80,25 @@ restarts at `entry(control_index + N/2)`. 0x8000 = full scale.
 | 0F | — | — | **alias of 09** (entry 15 = entry 9) [D] |
 
 Corrections this settles against the previous transcription in `core/include/akseq/play/lfo_forms.h`:
-the old per-form **assignment** was wrong for 01, 07, 09 and 0B (the old "form 01" data lives inside
-form 00's region; the real form 01 is the plain bipolar square; forms 07/09/0B start at the driver's
-pointer, not where the old transcription's prefix-match landed). The 13-vs-16 chart question of
-docs/32 §9 is **closed**: there are 13 tables and three pointer aliases. **Corpus usage**: FF7 songs
-use shapes 6 (×1065), 1, 5, 3, 0, 0x0A, 0x0C(0) — docs/10 §10.4 census.
+**the shipped tables were essentially right** — every form's values and loop segment match the
+driver's pointer-table regions (an earlier draft of this document claimed the assignment was wrong
+for 01/07/09/0B; that claim came from a first-occurrence search artifact in the verification script
+and is retracted here). The only data delta: form 00's ramp is missing its leading +8191 entry (the
+driver's form 00 is `8191, −8191, 16383, −16383, 24575, −24575, 32767, −32767`, loop from entry 6;
+ours starts at −8191 and loops from 5 — the loop pair {32767, −32767} is the same, so only the
+fade-in's first step differs). The 13-vs-16 chart question of docs/32 §9 is **closed**: 13 tables
+plus three pointer aliases (0x0D/0x0F → 0x09, 0x0E → 0x08), confirmed from the binary. **Corpus
+usage**: FF7 songs use shapes 6 (×1065), 1, 5, 3, 0, 0x0A — docs/10 §10.4 census.
+
+**Two clocks, measured.** The pitch *write* cadence and the LFO *step* cadence are not the same
+clock: writes arrive at 181-sample intervals (243.86 Hz), but form 06's audible cycle is 6378
+samples = 144.6 ms (6.92 Hz) — 39 table entries at 163.5 samples/entry (269.7 Hz) — while form 09's
+cycle is exactly 16 × 181 samples. The measured steady value sequence *is* the table's loop through
+the integer depth law, sampled by the write clock, with a beat pattern where the two clocks disagree
+(`[M]` ff7_form.jsonl: value-change intervals of 181/122/59 samples). The practical consequence for
+a model that steps one entry per tick: form 09 and friends reproduce exactly at 243.86 Hz, form 06
+renders 9.6 % slow. The implementation carries a measured per-form effective loop (form 06 → 35.2
+write-steps) rather than resolving the driver's internal clocking, which stays open in §8.
 
 **Why vibrato "fades in" (the depth ramp).** The ramp is **table data, not a setting**: forms
 00/02/04/06/08/0A begin with 6–117 entries whose amplitude grows from zero to full, so at rate 1 the
@@ -189,16 +203,25 @@ expires, then starts from entry 0.)
 
 ## 2. FF8 (VERSION_3_1) and FF9 (VERSION_3_2) — confirmation measurements
 
-*(section being filled from the confirmation fixtures; the driver-map evidence in docs/64 is
-already quoted in §1.3/§1.7 — the same depth law and the same clock family were verified there at
-disassembly level, and docs/63 §63.8/63.10 measured the FF8 effects clock at exactly 240.000 Hz
-(RCnt2 reload 0x44E8) with vibrato pitch writes at 240 Hz.)*
+The user's working assumption — "FF8 and FF9 follow FF7's LFO system" — is **confirmed on every
+axis we can measure**, with one numeric difference that matters:
 
-FF8 forms per docs/64 §8.4: shapes 1–12 byte-identical to FF7's, 0/13/14/15 differ; retail usage
-6 (×146), 0 (×45), 1, 8, 14. FF9: same vocabulary; only `E6` of the rate fades occurs (9 events,
-one song) — semantics still [U] (docs/70 §6).
+| axis | FF7 | FF8 / FF9 | evidence |
+|---|---|---|---|
+| opcode vocabulary | `B4/B5/B6`, `B8/B9/BA`, `BC/BD/BE`, `DD/DE/DF` | identical (docs/77 §2) | [D] |
+| wave tables | 13 tables + 3 aliases | shapes 1–12 byte-identical; 0/13/14/15 are FF8-specific (docs/64 §8.4) | [D] |
+| depth law | §1.3's integer law | **the same law**, read from the FF8 driver at `0x8001CE14`/`0x8001D164`: `depth16 = ((d&0x7F) × ((pitch×15)>>8))>>7`, bit `0x8000` coarse mode, offset `(depth16×v)>>16` (docs/64 §6.4) — and that law reproduces FF7's registers to the unit (§1.3) | [D]+[M-FF7] |
+| effects/LFO clock | **243.858 Hz** (`0x43D1`) | **240.000 Hz** (`0x44E8`): measured write cadence 184 samples = 239.67 Hz in both the FF8 and FF9 rate fixtures (`[M]` scratch/lfo/ff8_rate.jsonl, ff9_rate.jsonl; matches docs/63 §63.8.2's RCnt2 arithmetic exactly) | [M] |
+| sequencer tick | tempo/257.99 | tempo × 240/65536 (docs/63 §63.8.1, driver-measured) | [M-FF8] |
+| pan LFO | no delay operand | same (docs/64: `BC` has no delay field) | [D] |
+| rate fades | — | `DD/DE/DF` are DEPTH fades (closed, docs/64 §6.6); FF9's `E4/E5/E6` remain [U] | [D] |
 
-Confirmation results from `scratch/lfo/ff8_*` / `ff9_*`: **[pending this round]**
+So: a conversion written against FF7's laws is correct for FF8/FF9 **except the clock constant**
+(243.858 → 240.000; a 1.6 % rate error if ignored) and the three FF8-only form tables. Fixture
+caveat recorded honestly: the confirmation traces were taken by patching the songs' own `B4/B5`
+operands inside dense mixes, so the per-form waveform match for FF8's exclusive forms 0/13/14/15 is
+**[U]** (docs/64's starting-value transcription stands unconfirmed by us); isolating them needs a
+solo-voice fixture or the driver's decompressed image.
 
 ---
 

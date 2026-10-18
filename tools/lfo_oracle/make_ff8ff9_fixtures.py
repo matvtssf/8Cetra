@@ -44,7 +44,7 @@ def load_image(path: str):
     reserved = blob[16:16 + res_len]
     prog = blob[16 + res_len:16 + res_len + prog_len]
     tail = blob[16 + res_len + prog_len:]
-    return blob, reserved, zlib.decompress(prog), tail, crc
+    return blob, reserved, zlib.decompress(prog), tail, crc, prog
 
 
 def vibrato_events(img: bytes, seq_off: int, seq_size: int) -> list[int]:
@@ -90,19 +90,31 @@ def main() -> int:
     outdir = os.path.join(repo, "scratch", "lfo")
     os.makedirs(outdir, exist_ok=True)
 
-    blob, reserved, img, tail, crc_field = load_image(song)
-    cands = {"compressed": zlib.crc32(img) & 0xFFFFFFFF,
-             "reserved+compressed": zlib.crc32(reserved + img) & 0xFFFFFFFF}
-    if "reserved+compressed" in cands.values() and cands["reserved+compressed"] == crc_field:
-        crc_kind = "reserved+compressed"
-    elif cands["compressed"] == crc_field:
-        crc_kind = "compressed"
-    else:
-        # 102 Balamb Garden's packer covers the UNCOMPRESSED image.
-        crc_kind = "reserved+image"
-        if zlib.crc32(reserved + zlib.compress(img, 9)) != crc_field and cands["compressed"] != crc_field:
-            pass  # written below from the uncompressed-image CRC
+    blob, reserved, img, tail, crc_field, orig_prog = load_image(song)
+    # The PSF CRC field covers the compressed section AS PACKED. Detect against the
+    # original stream (a fresh zlib.compress gives different bytes and a different
+    # CRC); at write time the CRC of OUR stream goes in.
+    crc_kind = "compressed" if zlib.crc32(orig_prog) & 0xFFFFFFFF == crc_field else "unknown"
+    if crc_kind == "unknown":
+        raise SystemExit(f"{song}: CRC field {crc_field:#x} does not cover the original "
+                         "compressed section; not writing fixtures")
     print(f"crc kind: {crc_kind}")
+
+    # The provider resolves the song's psflib from the song's own directory even
+    # without an explicit _lib tag (measured: FF8 fixtures fail until ff8.psflib
+    # sits beside them). Stage it.
+    import glob as _glob
+    song_dir = os.path.dirname(song)
+    libs = _glob.glob(os.path.join(song_dir, "*.psflib"))
+    for lib in libs:
+        dst = os.path.join(outdir, os.path.basename(lib))
+        if not os.path.exists(dst):
+            try:
+                os.link(lib, dst)
+            except OSError:
+                with open(lib, "rb") as a, open(dst, "wb") as b2:
+                    b2.write(a.read())
+            print(f"staged library {dst}")
 
     t_addr = struct.unpack_from("<I", img, 0x18)[0]
     seq_off = 0x800 + (seq_vma - t_addr)
