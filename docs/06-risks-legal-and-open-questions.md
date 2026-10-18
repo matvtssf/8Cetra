@@ -77,7 +77,7 @@ being explicit that it is genuinely absent from this format.
 |---|---|---|---|
 | **OQ-1** | **Which UI toolkit?** Flutter+FFI or JUCE. Deferred to M8 by design (D6), decided on the measured criteria in §3.8 — with the Japanese IME test run first | M8 | User + measurement |
 | ~~**OQ-2**~~ | ~~Windows first, and is cross-platform required?~~ **Resolved (D11)**: Windows first; the engine stays portable so other platforms can be contributed | — | User |
-| **OQ-3** | **Open source — but under which licence?** Settled as open source (D12); the specific licence is still open. All current dependencies are permissive (zlib, MIT, ISC), so MIT and zlib are both compatible | Before first public release | User |
+| ~~**OQ-3**~~ | ~~**Open source — but under which licence?**~~ **Resolved (user, 2026-10-18): the MIT Licence** — see the root `LICENSE` and the README's Licence section. All dependencies are compatible: zlib (zlib licence), the reference implementations (MIT/ISC), and Qt under the LGPL v3 as an unmodified, dynamically linked library | — | User |
 | **OQ-4** | **Is SPC ever an export destination?** If import-only, Phase 3 is dramatically cheaper. Determines whether we ever need to write back into an unknown SNES driver | Phase 3 scope | User |
 | **OQ-5** | **Bundled Japanese font, or system-font fallback?** Bundling is large (~10MB+ per weight) unless subsetted; fallback depends on the host OS having a suitable face | M9 | User + measurement |
 | **OQ-6** | **Which reference player is authoritative for gate G4?** | M7 | Derived at M7 |

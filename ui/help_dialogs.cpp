@@ -91,7 +91,7 @@ AboutDialog::AboutDialog(const Theme& theme, QWidget* parent)
   setWindowTitle(locText("about.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumSize(440, 260);
+  setMinimumSize(560, 580);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
@@ -131,9 +131,37 @@ AboutDialog::AboutDialog(const Theme& theme, QWidget* parent)
   buildLabel->setObjectName(QStringLiteral("dialogNote"));
   cardLayout->addWidget(buildLabel);
 
-  auto* creditsLabel = new QLabel(locText("about.credits"), card);
-  creditsLabel->setObjectName(QStringLiteral("dialogNote"));
-  cardLayout->addWidget(creditsLabel);
+  cardLayout->addSpacing(6);
+
+  // Acknowledgements section
+  auto* ackHeading = new QLabel(locText("about.ack.heading"), card);
+  QFont headingFont = ackHeading->font();
+  headingFont.setBold(true);
+  ackHeading->setFont(headingFont);
+  cardLayout->addWidget(ackHeading);
+
+  const char* ackEntries[] = {"about.ack.sources", "about.ack.oracles"};
+  for (const char* k : ackEntries) {
+    auto* label = new QLabel(locText(k), card);
+    label->setWordWrap(true);
+    cardLayout->addWidget(label);
+  }
+
+  cardLayout->addSpacing(6);
+
+  // Licence section
+  auto* licenceHeading = new QLabel(locText("about.license.heading"), card);
+  licenceHeading->setFont(headingFont);
+  cardLayout->addWidget(licenceHeading);
+
+  auto* licenceLabel = new QLabel(locText("about.license.body"), card);
+  licenceLabel->setWordWrap(true);
+  cardLayout->addWidget(licenceLabel);
+
+  auto* disclaimerLabel = new QLabel(locText("about.disclaimer"), card);
+  disclaimerLabel->setObjectName(QStringLiteral("dialogNote"));
+  disclaimerLabel->setWordWrap(true);
+  cardLayout->addWidget(disclaimerLabel);
 
   cardLayout->addStretch(1);
   column->addWidget(card, 1);

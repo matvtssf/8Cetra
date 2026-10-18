@@ -1,13 +1,15 @@
 **English** | [日本語](README.ja.md)
 
-# Akao Sequencer
+# 8Cetra
 
-A music editor for Final Fantasy VII's original PlayStation soundtrack.
+A sequencer and sound-driver tool for Squaresoft console music: PlayStation AKAO/PSF (FF7–FF9),
+Super Famicom AKAO (FF4–FF6), and NES drivers (FF1–FF3). The **8 is an octave mark**, not a
+version. AKAO is the format it reads.
 
-It opens your own PSF/MiniPSF files and their `.psflib` sample library, decodes the AKAO
-sequence into an editable score, shows that score as a two-pane piano-roll sequencer, plays it
-back through an emulated PlayStation SPU using the original sample bank, and exports the edited
-result as a valid PSF — or as a WAV.
+It opens your own PSF/MiniPSF files and their `.psflib` sample library — or an SNES ROM, an SPC
+snapshot, or an NES ROM — decodes the music into an editable score, shows that score as a
+two-pane piano-roll sequencer, plays it back through an emulated sound chip using the original
+samples, and exports the edited result as a valid PSF — or as a WAV.
 
 The defining constraint is **fidelity**: editing happens on a model that re-encodes to the
 original bytes exactly, so an untouched song round-trips byte-for-byte.
@@ -15,12 +17,14 @@ original bytes exactly, so an untouched song round-trips byte-for-byte.
 ## What works
 
 This is a working desktop application, not a prototype. Verified against all 90 FF7 songs
-(96,411 notes, 245,107 events, 0 unmodelled):
+(96,411 notes, 245,107 events, 0 unmodelled), with the SNES, NES and FF8/FF9 imports covered by
+their own gate suites:
 
 | | |
 |---|---|
-| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO VERSION_1_0 decode, byte-exact round-trip |
-| **Play** | Emulated SPU with the real sample bank, per-song tempo map, counted loops, the file's own `length` and `fade` |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO decode (PSX VERSION_1_0/3_1/3_2, SNES V1/V3/V4, NES FF1–FF3), byte-exact round-trip |
+| **Import** | FF4–FF6 from an SNES ROM or `.spc`, FF1–FF3 from an NES ROM, FF8/FF9 from their PSF sets (early — see below) |
+| **Play** | Emulated SPU with the real sample bank, per-song tempo map, counted loops, vibrato, tremolo, per-track echo and the sequence's own reverb preset, the file's own `length` and `fade` |
 | **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
 | **Export** | PSF, byte-diffable against the original; WAV, through the same path that playback uses |
 | **Interface** | Two-pane arrangement and notation view, transport ribbon, seek ruler, scrollbars, folder picker |
@@ -31,14 +35,13 @@ This is a working desktop application, not a prototype. Verified against all 90 
 
 Stated plainly, because a README that oversells is worse than none:
 
-- **Vibrato and reverb are not emulated.** 88 of the 90 songs use vibrato (`0xB4`, 1,463 events)
-  and there are 1,911 events across the three reverb opcodes (`0xC2`, `0xC3`, `0xEA`), and neither
-  affects the audio. This is the largest fidelity gap. Characterising them properly needs the
-  original driver's behaviour, which is a reverse-engineering problem — see
-  `docs/08-playback-fidelity.md`.
+- **FF8 and FF9 import is new and rough.** Their songs decode and play through the same
+  re-synthesiser with one static channel per track, but loop markers, songs with more than
+  24 tracks, and some per-region dynamics are not there yet — see `docs/68` and `docs/76`.
 - **Japanese text input (IME) is not wired up.** The Japanese interface renders correctly; you
   cannot type Japanese into the tempo field.
-- **FF8 and FF9 AKAO are out of scope.** SNES (FF4 SPC/ROM) and NES (FF1, FF2, FF3 ROM) imports are now supported. Custom sample banks remain out of scope.
+- **Custom sample banks remain out of scope.** The app edits sequences; it does not re-lay-out
+  a game's sample bank.
 
 ## You must supply your own fixtures
 
@@ -61,6 +64,10 @@ The directory name matters for the tests: they look in `FF7PSF/`, and a test tha
 fixtures **skips loudly** rather than passing. The app starts in `FF7PSF/` too, then remembers
 whichever folder you last opened. If your files live elsewhere, launch the app and use
 **Folder...** in the sidebar, or pass the folder on the command line.
+
+Other games' files are opened the same way — SNES ROMs (`.smc`), `.spc` snapshots, NES ROMs, and
+the FF8/FF9 PSF sets — from the **Folder...** picker or the command line. None of that data is
+distributed here either.
 
 Tests that need fixtures **skip loudly** when they are absent, and a skipped test is never
 reported as a pass.
@@ -230,13 +237,39 @@ the rule that a skipped test is never a pass.
 
 ## Licence
 
-Not yet chosen — see `OQ-3` in [docs/06-risks-legal-and-open-questions.md](docs/06-risks-legal-and-open-questions.md).
-All candidate dependencies are permissively licensed (zlib, MIT, ISC). A `LICENSE` file will be
-added before the first public release.
+8Cetra is released under the [MIT Licence](LICENSE).
+
+The application links **Qt 6**, which The Qt Company licenses under the GNU LGPL v3 (among other
+options). It is used here as an unmodified, dynamically linked library — the Qt DLLs ship beside
+the executable, so they can be replaced with a compatible build — and Qt's source is available
+from <https://download.qt.io/>. **zlib** (Jean-loup Gailly and Mark Adler) handles PSF
+compression under its own permissive licence. Third-party notices ship with the package in its
+`third-party/` folder.
 
 ## Acknowledgements
 
-The PSF format was documented by Neill Corlett. AKAO decoding knowledge comes from
-[VGMTrans](https://github.com/vgmtrans/vgmtrans) (zlib). The `_lib` chain algorithm follows the
-PSF specification; [psflib](https://github.com/kode54/psflib) (MIT) is a useful independent
+**Formats and hardware.** The PSF format was created and documented by
+[Neill Corlett](https://github.com/neillcorlett). The PlayStation hardware reference is
+[psx-spx](https://problemkaputt.de/psx-spx.htm) by nocash; the NES hardware reference is the
+[NESdev wiki](https://www.nesdev.org/wiki/APU).
+
+**AKAO.** Decoding knowledge comes from [VGMTrans](https://github.com/vgmtrans/vgmtrans) (zlib),
+the primary machine-readable reference, and from the Qhimm community's FF7 sound documentation.
+The `_lib` chain algorithm follows the PSF specification;
+[psflib](https://github.com/kode54/psflib) (MIT) by Christopher Snowhill is a useful independent
 reference for it. See `docs/02-formats-psf-akao.md` §2.7 for the full list and licence status.
+
+**Verification.** Playback was measured against BRR890's
+[PSF SPU Player](https://github.com/brr890/PSF-SPU-Player) (GPL-2.0-or-later), who also donated
+the AKAO MML compiler that settled our MML dialect. SNES and NES behaviour was measured with the
+[Mesen 2](https://github.com/SourMesen/Mesen2) emulator (GPLv3). NES research builds on
+[Disch's FF1 disassembly](https://github.com/Entroper/FF1Disassembly), GilGalad75's driver
+rebuild, and [Quantam's FF2/FF3 specifications](https://github.com/TheRealQuantam/RetroDocs).
+
+**Dependencies.** [Qt 6](https://www.qt.io/) (LGPLv3) and [zlib](https://zlib.net/). UI
+smoothness techniques were studied from [SoundCraft](https://github.com/storytold/soundcraft)
+(MIT/Apache-2.0).
+
+8Cetra is a fan-made tool, not affiliated with or endorsed by Square Enix. Final Fantasy is a
+trademark of Square Enix Holdings Co., Ltd. No game music, samples or other copyrighted data are
+included here — you supply your own files.
