@@ -25,8 +25,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <utility>
+#if defined(_WIN32)
+#include <process.h>
+#include <windows.h>
+#else
+#include <thread>
+#endif
 
 namespace akseq::driver {
 namespace {
@@ -301,9 +308,10 @@ SnesReadiness snesReadiness(const OutputRequest& request) {
 }
 
 // One encode body for the three SNES drivers: they differ only in the id/version they carry and in the
-// encoder they dispatch to (the ids are the registry's API, docs/83 §2 rule 2).
-base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std::string_view driverId,
-                                             OutputForm form) {
+// encoder they dispatch to (the ids are the registry's API, docs/83 §2 rule 2). Runs on the deep-stack worker
+// `encodeSnesSnapshot` provides (see below).
+base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, std::string_view driverId,
+                                                  OutputForm form) {
   OutputResult result;
   const SnesReadiness readiness = snesReadiness(request);
   if (!readiness.ok) {
@@ -374,7 +382,7 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
   // the SOURCE game's used samples into it (below).
   std::span<const std::uint8_t> baseForWriter = request.driverBase;
 
-  // ---- A CROSS-SNES EXPORT CARRIES THE SOURCE GAME'S USED SAMPLES, AS THEIR ORIGINAL BRR BYTES -------------
+  // ---- THE SOURCE GAME'S USED SAMPLES, AS THEIR ORIGINAL BRR BYTES, CARRIED INTO THE TARGET SNAPSHOT ------
   //
   // The user's conversion rule of 2026-10-19: SNES -> a DIFFERENT SNES keeps the SOURCE game's sample set, so
   // the exported `.spc` must be the TARGET driver's snapshot carrying the source samples, not the target's own
@@ -383,23 +391,41 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
   // operands it emits address those directory entries. A transplant that cannot be done is REFUSED here rather
   // than falling back to the target's samples, because that fallback is the defect being fixed.
   //
-  // THE TRIGGER IS THE CALLER'S, as the shell contract states: a different SNES source driver, both ends on the
-  // SNES trio, and a source image to read. Same-game export (source == target) and the PS1 -> SNES path leave
-  // `sourceSampleImage` empty and are untouched, so their output is byte-identical to before.
+  // TWO TRIGGERS, both the caller's, as the shell contract states:
+  //
+  //   * CROSS-SNES: a different SNES source driver, both ends on the SNES trio, and a source image to read.
+  //   * SAME-GAME FROM A CARTRIDGE: source driver == target, a source image supplied, and it is a ROM. A ROM
+  //     import has NO snapshot of its own song, so the base the writer gets (the supplied reference snapshot or
+  //     a `--driver-base` file) belongs to a DIFFERENT song of the same game -- its sample bank is the wrong
+  //     song's. That is the user's bug-3 identity half: "if the samples aren't modified, they shouldn't even be
+  //     CHANGING the samples ... Only unique new samples should be used". The SAME-GAME `.spc` route (a song
+  //     opened from its own snapshot, no source image) keeps the base bank byte for byte -- the
+  //     `ff4_spc_export` / `ff4_free_space` / `ff4_sample_bytes` contract -- because there the base IS the
+  //     song's document.
   const auto isSnesDriverId = [](std::string_view id) {
     return id == "ff4" || id == "ff5" || id == "ff6";
   };
   const std::string sourceGame = request.sourceGameId.empty() ? request.sourceDriverId : request.sourceGameId;
+  // WHICH KIND OF IMAGE: the caller's label, or its own size when the label is empty (a `.spc` is 65,920 bytes,
+  // every cartridge this family runs on is >= 1 MiB, so the two cannot be confused).
+  const bool sourceImageIsRom =
+      request.sourceSampleKind == "rom" ||
+      (request.sourceSampleKind.empty() && request.sourceSampleImage.size() >= 0x100000u);
+  const bool crossSnesExport = !request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
+                               isSnesDriverId(request.sourceDriverId) &&
+                               request.sourceDriverId != driverId;
+  const bool sameGameRomExport = !request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
+                                 request.sourceDriverId == driverId && sourceImageIsRom;
   std::vector<std::uint8_t> transplantedBase;  // outlives `baseForWriter` only inside this call
-  if (!request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
-      isSnesDriverId(request.sourceDriverId) && request.sourceDriverId != driverId) {
+  if (crossSnesExport || sameGameRomExport) {
     play::SnesTransplantOptions transplantOptions;
     transplantOptions.targetDriverId = driverId;
     transplantOptions.sourceGameId = sourceGame;
     transplantOptions.sourceImage = request.sourceSampleImage;
     transplantOptions.sourceImageKind = request.sourceSampleKind;
     // THE SOURCE BANK IS THE CALLER'S `bank` ON THIS PATH (the shell keeps the SOURCE game's bank for an
-    // SNES -> SNES conversion), and it is what joins the model's programs to the source image's BRR records.
+    // SNES -> SNES conversion and for a ROM import), and it is what joins the model's programs to the source
+    // image's BRR records.
     transplantOptions.sourceBank = request.bank;
     transplantOptions.programMap = request.programMap;
     play::SnesTransplantResult transplanted =
@@ -430,12 +456,72 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
   for (const std::string& line : exported.value.diagnostics) {
     result.report.diagnostics.push_back(line);
   }
+  // Honest wording about the samples: a transplanted export did NOT keep the base's bank, it replaced the
+  // target's own song bank with the SOURCE game's used samples; the plain path did keep it.
+  const bool transplantedNow = crossSnesExport || sameGameRomExport;
   result.report.diagnostics.push_back(
       std::string(driverId) + " snapshot: " + std::to_string(exported.value.tracksWritten) +
       " track(s), " + std::to_string(exported.value.notesWritten) + " note(s), " +
       std::to_string(result.bytes.size()) + " byte(s), built on the " +
-      std::to_string(request.driverBase.size()) + "-byte unedited snapshot (driver and samples kept)");
+      std::to_string(request.driverBase.size()) + "-byte unedited snapshot (" +
+      (transplantedNow ? "driver kept; samples transplanted from the source game's image"
+                       : "driver and samples kept") +
+      ")");
   return {.value = std::move(result), .error = {}};
+}
+
+// THE SNES ENCODE CHAIN NEEDS ITS OWN STACK, AND THIS IS WHY.
+//
+// `codec::snes::SpcSnapshot` is 65,920 bytes and `SpcFile` is 64 KiB of ARAM plus the DSP registers, and both
+// travel BY VALUE (`base::Result<T>` holds `T` inline). The FF4 writer's base probe keeps several of them live
+// at once, and the cross-SNES sample transplant adds two more parse results on top. MEASURED 2026-10-19: a
+// same-game FF4 ROM export through `Ff4OutputDriver::encode` overflowed the default 1 MiB main-thread stack in
+// a RELEASE test binary and the process died with 0xC00000FD; the SAME call on a 16 MiB stack is clean. The Qt
+// main thread offers no larger guarantee (same default), so the fix cannot be "call it from a shallower frame":
+// the SNES writers get a stack sized for their own value types.
+//
+// THE WORK IS A PURE FUNCTION of the arguments, so moving it to a worker with no shared state changes nothing
+// observable: same inputs, same bytes, same diagnostics. If the thread cannot be created the body runs inline
+// (the old behaviour) rather than failing the export for a reason the user cannot act on.
+struct SnesEncodeJob {
+  const OutputRequest* request = nullptr;
+  std::string_view driverId;
+  OutputForm form = OutputForm::SpcSnapshot;
+  base::Result<OutputResult> result;
+};
+
+#if defined(_WIN32)
+struct SnesEncodeTrampoline {
+  static unsigned __stdcall run(void* raw) {
+    auto* work = static_cast<SnesEncodeJob*>(raw);
+    work->result = encodeSnesSnapshotBody(*work->request, work->driverId, work->form);
+    return 0u;
+  }
+};
+#endif
+
+base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std::string_view driverId,
+                                              OutputForm form) {
+  SnesEncodeJob job;
+  job.request = &request;
+  job.driverId = driverId;
+  job.form = form;
+#if defined(_WIN32)
+  // RESERVED, NOT COMMITTED: 16 MiB of address space for one export, committed only as the frames are used.
+  constexpr unsigned kSnesEncodeStackBytes = 16u * 1024u * 1024u;
+  const std::uintptr_t handle =
+      _beginthreadex(nullptr, kSnesEncodeStackBytes, &SnesEncodeTrampoline::run, &job, 0, nullptr);
+  if (handle == 0) return encodeSnesSnapshotBody(request, driverId, form);
+  WaitForSingleObject(reinterpret_cast<HANDLE>(handle), INFINITE);
+  CloseHandle(reinterpret_cast<HANDLE>(handle));
+#else
+  // POSIX threads get 8 MiB by default, which is the headroom this chain needs.
+  std::thread worker([&job] {
+    job.result = encodeSnesSnapshotBody(*job.request, job.driverId, job.form);
+  });
+  worker.join();
+#endif
+  return std::move(job.result);
 }
 
 class Ff4OutputDriver final : public OutputDriver {

@@ -1135,7 +1135,8 @@ target_compile_options(snes_sample_transplant PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /
 target_compile_definitions(snes_sample_transplant PRIVATE
     "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
     "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
-    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\""
+    "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 add_test(NAME snes_sample_transplant COMMAND snes_sample_transplant)
 
 # THE FF5 (AKAO SNES V3) .spc OUTPUT ENCODER (docs/87 Section 6, the round brief's acceptance list).

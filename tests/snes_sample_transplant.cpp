@@ -35,6 +35,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -668,6 +669,247 @@ std::size_t verifyTransplantedBytes(const akseq::play::SnesTransplantResult& tra
   return matched;
 }
 
+// A SAME-GAME ROM EXPORT. The user's bug-3 identity half: a song imported from its cartridge has NO snapshot
+// of its own, so the base the writer gets is the supplied reference snapshot of a DIFFERENT song of the same
+// game -- and its sample bank is the wrong song's. The used samples must therefore be transplanted even though
+// source and target are the same game, and the model's program operands must be re-addressed to the
+// transplanted directory slots (for FF4 that is what removes the "operand below 0x40 selects a resident boot
+// sample" warning: 0x40+slot is the only legal spelling). Everything the writer must NOT touch -- the driver
+// image, tables, zero page and the S-DSP registers -- still compares byte-identical to the base.
+void testSameGameRomExport(const char* game, const char* label, std::span<const std::uint8_t> rom,
+                           std::span<const std::uint8_t> base, const Sequence& model,
+                           const akseq::play::AkaoBank& bank) {
+  const std::string direction = std::string(label) + " same-game ROM export";
+  akseq::driver::OutputRequest request;
+  request.sequence = &model;
+  request.bank = &bank;
+  request.sourceDriverId = game;
+  request.driverBase = base;
+  request.sourceSampleImage = rom;
+  request.sourceSampleKind = "rom";
+  request.sourceGameId = game;
+  request.title = direction;
+  const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById(game);
+  check(writer != nullptr, direction + ": the " + game + " output driver is not registered");
+  if (writer == nullptr) return;
+
+  // THE TRANSPLANT REPRODUCED FIRST (deterministic: no bake runs for a same-game export), so the directory
+  // slots and payload offsets the assertions need are known -- and so a transplant failure is reported before
+  // the encoder is asked to use a base it never produced.
+  akseq::play::SnesTransplantOptions options;
+  options.targetDriverId = game;
+  options.sourceGameId = game;
+  options.sourceImage = rom;
+  options.sourceImageKind = "rom";
+  options.sourceBank = &bank;
+  const auto transplant = akseq::play::transplantSnesSamples(base, model, options);
+  check(transplant.ok(), direction + ": the transplant behind the driver failed: " + transplant.error);
+  if (!transplant.ok()) return;
+  check(!transplant.samples.empty(), direction + ": the transplant carried no sample");
+  auto encoded = writer->encode(request);
+  check(encoded.ok(), direction + ": the driver encode was refused: " + encoded.error.detail +
+                          "\ndiagnostics:\n" + joinDiagnostics(encoded.value.report.diagnostics));
+  if (!encoded.ok()) return;
+  check(encoded.value.bytes.size() == snes::kSpcSnapshotSize,
+        direction + ": the export is not a full 65,920-byte .spc snapshot");
+  check(contains(encoded.value.report.diagnostics, "same-game ROM sample transplant"),
+        direction + ": the report does not name the same-game ROM sample transplant");
+  check(!contains(encoded.value.report.diagnostics, "below 0x40"),
+        direction + ": the export still writes ProgramChange operands below 0x40 (a resident boot sample "
+                    "would be selected instead of the transplanted instrument)");
+
+  auto exported = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+  check(exported.ok(), direction + ": the export is not a valid .spc");
+  if (!exported.ok()) return;
+  const std::size_t matched = verifyTransplantedBytes(transplant, exported.value, rom, direction);
+  check(matched == transplant.samples.size(),
+        direction + ": not every used sample's ORIGINAL cartridge bytes are at its exported slot");
+
+  // THE UNUSED ASSIGNABLE SLOTS ARE CLEARED, so no program the song never writes can reach the base song's
+  // sample (that would be the Prelude's strings playing an FF4 battle track).
+  int firstSlot = 0;
+  int slotCount = 0;
+  check(akseq::play::snesTargetDirectoryWindow(game, &firstSlot, &slotCount),
+        direction + ": the driver has no known directory window");
+  std::map<int, bool> usedSlots;
+  for (const akseq::play::SnesTransplantSample& sample : transplant.samples) usedSlots[sample.targetSlot] = true;
+  int unusedChecked = 0;
+  for (int slot = firstSlot; slot < firstSlot + slotCount; ++slot) {
+    if (usedSlots.count(slot) != 0) continue;
+    check(readDirEntry(exported.value, slot).start == 0,
+          direction + ": unused target slot " + dec(static_cast<std::size_t>(slot)) +
+              " still addresses a sample after the export");
+    ++unusedChecked;
+  }
+  for (const akseq::play::SnesTransplantSample& sample : transplant.samples) {
+    check(sample.targetSlot >= firstSlot && sample.targetSlot < firstSlot + slotCount,
+          direction + ": a transplanted sample sits outside the driver's addressable window");
+  }
+
+  // THE DRIVER IMAGE, TABLES, ZERO PAGE AND DSP ARE UNTOUCHED. The song's own region (the base's, which the
+  // writer replaces) is excluded: FF4's header is at $2000, FF5's at $1C00, FF6's at $1C24.
+  auto baseParsed = snes::SpcSnapshot::fromBytes(base);
+  check(baseParsed.ok(), direction + ": the base snapshot is not valid");
+  if (baseParsed.ok()) {
+    const auto baseAram = baseParsed.value.aram();
+    const auto exportedAram = exported.value.aram();
+    // FF4's own song header is at $2000; FF5's V3 header and FF6's V4 header (36 bytes before its $1C24 track
+    // region) both start at $1C00. Everything BELOW those addresses is the driver image, tables and zero page
+    // -- except the S-DSP DIRECTORY PAGE, which the transplant is DEFINED to rewrite (it is the mechanism), so
+    // it is excluded from the comparison.
+    const std::uint32_t songRegionStart =
+        std::string_view(game) == "ff4" ? 0x2000u : 0x1C00u;
+    const std::uint32_t directoryBase = directoryPage(baseParsed.value);
+    bool driverSame = true;
+    for (std::uint32_t address = 0; address < songRegionStart; ++address) {
+      if (address >= directoryBase && address < directoryBase + 0x400u) continue;
+      if (baseAram[address] != exportedAram[address]) {
+        driverSame = false;
+        break;
+      }
+    }
+    check(driverSame, direction + ": the driver image / tables / zero page were modified by the export");
+    check(std::memcmp(baseParsed.value.dsp().data(), exported.value.dsp().data(), 128) == 0,
+          direction + ": the S-DSP registers were modified by the export");
+  }
+
+  // THE EXPORT RE-IMPORTS THROUGH THE TARGET DRIVER'S OWN DECODER.
+  akseq::base::Result<Sequence> reread =
+      std::string_view(game) == "ff4" ? snes::decodeSpcToFf7(encoded.value.bytes, snes::SnesConvertOptions{})
+                                      : snes::decodeFf6SpcToFf7(exported.value, snes::Ff6ConvertOptions{});
+  check(reread.ok(), direction + ": the exported snapshot does not re-import through the " + game +
+                         " decoder: " + reread.error.detail);
+  const std::size_t rereadNotes = reread.ok() ? countNoteEvents(reread.value) : 0;
+  check(rereadNotes > 0, direction + ": the re-imported snapshot has no notes");
+  std::printf("%s: %zu sample(s) from the cartridge byte-identical at their slots, %d unused slot(s) cleared, "
+              "%zu re-imported note(s)\n",
+              direction.c_str(), matched, unusedChecked, rereadNotes);
+}
+
+// =============================================================================
+// 5b. THE REAL APP PATH'S OWN OUTPUT FILES (the Lead's evidence artifacts)
+// =============================================================================
+//
+// These are the two `.spc` files the REAL application produced through its export path (build-lead
+// akseq-qt.exe): an FF6 Prelude exported by the ff4 writer and an FF4 Final Battle exported by the ff6 writer.
+// Decoding them is the end-to-end proof that needs no inference: the file on disk is read back by the TARGET
+// driver's own decoder, its notes are compared with the baked model the app encoded, its S-DSP directory is
+// listed, and every directory sample's bytes are searched for in the SOURCE cartridge.
+//
+// The files are scratch artifacts of one verification round, not fixtures, so an absent file prints a skip
+// line instead of failing; when present the assertions are hard.
+std::multiset<std::int64_t> noteMultiset(const Sequence& sequence, bool withTick) {
+  std::multiset<std::int64_t> out;
+  const std::size_t tracks = std::min<std::size_t>(sequence.tracks.size(), 8);
+  for (std::size_t t = 0; t < tracks; ++t) {
+    for (const Event& event : sequence.tracks[t].events) {
+      if (event.category != Category::Note) continue;
+      std::int64_t key = static_cast<std::int64_t>(t) * 1000000000 +
+                         (withTick ? static_cast<std::int64_t>(event.tick) * 1000 : 0) + (event.key + 1);
+      out.insert(key);
+    }
+  }
+  return out;
+}
+
+struct EvidenceCase {
+  const char* path;
+  const char* label;
+  const char* targetDriver;  // "ff4"/"ff6"
+  const Sequence* expected;  // the baked model the app encoded
+  std::span<const std::uint8_t> sourceRom;
+  std::span<const std::uint8_t> targetRom;  // the TARGET game's cartridge: its samples must NOT be in the file
+};
+
+void probeExportedSnapshot(const EvidenceCase& c) {
+  std::vector<std::uint8_t> bytes;
+  if (!readFile(c.path, &bytes)) {
+    std::printf("app-path evidence: %s is not present (skipped: scratch artifact)\n", c.path);
+    return;
+  }
+  check(bytes.size() == snes::kSpcSnapshotSize, std::string(c.label) + ": evidence file is not a full .spc");
+  auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+  check(snapshot.ok(), std::string(c.label) + ": evidence file is not a valid .spc");
+  if (!snapshot.ok()) return;
+  akseq::base::Result<Sequence> decoded =
+      std::string_view(c.targetDriver) == "ff4"
+          ? snes::decodeSpcToFf7(bytes, snes::SnesConvertOptions{})
+          : snes::decodeFf6SpcToFf7(snapshot.value, snes::Ff6ConvertOptions{});
+  check(decoded.ok(), std::string(c.label) + ": the target decoder refused the evidence file: " +
+                          decoded.error.detail);
+  if (!decoded.ok()) return;
+
+  // ---- NOTES / KEYS / TICKS AGAINST THE BAKED MODEL -------------------------------------------------
+  const std::multiset<std::int64_t> expectedKeys = noteMultiset(*c.expected, false);
+  const std::multiset<std::int64_t> expectedTicks = noteMultiset(*c.expected, true);
+  const std::multiset<std::int64_t> decodedKeys = noteMultiset(decoded.value, false);
+  const std::multiset<std::int64_t> decodedTicks = noteMultiset(decoded.value, true);
+  auto countMatched = [](const std::multiset<std::int64_t>& decodedSet,
+                         const std::multiset<std::int64_t>& expectedSet) {
+    std::multiset<std::int64_t> pool = expectedSet;
+    std::size_t matched = 0;
+    for (const std::int64_t value : decodedSet) {
+      const auto it = pool.find(value);
+      if (it == pool.end()) continue;
+      pool.erase(it);
+      ++matched;
+    }
+    return matched;
+  };
+  const std::size_t keysMatched = countMatched(decodedKeys, expectedKeys);
+  const std::size_t ticksMatched = countMatched(decodedTicks, expectedTicks);
+  check(!decodedKeys.empty(), std::string(c.label) + ": the evidence file decodes to no notes");
+  check(keysMatched == decodedKeys.size(),
+        std::string(c.label) + ": " + dec(decodedKeys.size() - keysMatched) +
+            " re-decoded note(s) have no (track, key) match in the baked model");
+
+  // ---- THE S-DSP DIRECTORY SLOTS THE FILE USES, AND WHOSE BYTES THEY POINT AT -----------------------
+  auto baseParsed = snes::SpcSnapshot::fromBytes(snes::suppliedSnesExportBase(c.targetDriver));
+  check(baseParsed.ok(), std::string(c.label) + ": the supplied target base is not a valid .spc");
+  if (!baseParsed.ok()) return;
+  const std::uint32_t page = static_cast<std::uint32_t>(snapshot.value.dsp()[0x5Du]) << 8;
+  int firstSlot = 0;
+  int slotCount = 0;
+  check(akseq::play::snesTargetDirectoryWindow(c.targetDriver, &firstSlot, &slotCount),
+        std::string(c.label) + ": the target driver has no known directory window");
+  int slotsUsed = 0;
+  int sourceCartridgeHits = 0;
+  int targetCartridgeHits = 0;
+  std::string slotList;
+  for (int slot = firstSlot; slot < firstSlot + slotCount; ++slot) {
+    const std::size_t at = static_cast<std::size_t>(page) + 4u * static_cast<std::size_t>(slot);
+    const std::uint32_t start = static_cast<std::uint32_t>(snapshot.value.aram()[at] |
+                                                           (snapshot.value.aram()[at + 1u] << 8));
+    if (start == 0) continue;
+    const std::uint32_t loop = static_cast<std::uint32_t>(snapshot.value.aram()[at + 2u] |
+                                                          (snapshot.value.aram()[at + 3u] << 8));
+    const std::vector<std::uint8_t> payload = walkBrr(snapshot.value.aram(), start);
+    if (payload.empty()) continue;
+    ++slotsUsed;
+    const bool inSource =
+        std::search(c.sourceRom.begin(), c.sourceRom.end(), payload.begin(), payload.end()) != c.sourceRom.end();
+    if (inSource) ++sourceCartridgeHits;
+    if (!c.targetRom.empty() &&
+        std::search(c.targetRom.begin(), c.targetRom.end(), payload.begin(), payload.end()) != c.targetRom.end()) {
+      ++targetCartridgeHits;
+    }
+    slotList += " #" + dec(static_cast<std::size_t>(slot)) + "@$" + dec(start) + "(loop $" + dec(loop) +
+                "," + dec(payload.size()) + "B," + (inSource ? "source-cartridge" : "NOT-IN-SOURCE") + ")";
+  }
+  check(slotsUsed > 0, std::string(c.label) + ": the exported file addresses no sample slot");
+  check(sourceCartridgeHits == slotsUsed,
+        std::string(c.label) + ": " + dec(static_cast<std::size_t>(slotsUsed - sourceCartridgeHits)) +
+            " directory sample(s) are not the SOURCE cartridge's ORIGINAL bytes");
+  check(targetCartridgeHits == 0,
+        std::string(c.label) + ": " + dec(static_cast<std::size_t>(targetCartridgeHits)) +
+            " directory sample(s) are the TARGET game's own sample bytes, so the target library was shipped");
+  std::printf("app-path evidence %s: baked %zu note(s) -> decoded %zu note(s) in %zu track(s); "
+              "(track,key) matched %zu, (track,tick,key) matched %zu; %d DIR slot(s) used, %d hold the SOURCE "
+              "cartridge's bytes verbatim, %d are the TARGET cartridge's;%s\n",
+              c.label, expectedKeys.size(), decodedKeys.size(), decoded.value.tracks.size(), keysMatched,
+              ticksMatched, slotsUsed, sourceCartridgeHits, targetCartridgeHits, slotList.c_str());
+}
+
 // =============================================================================
 // 5. END TO END ON THE REAL CARTRIDGES (fixture-gated)
 // =============================================================================
@@ -1070,6 +1312,94 @@ void testRealCartridges() {
           }
         }
       }
+    }
+  }
+
+  // ---- SAME-GAME ROM EXPORT: THE BASE SNAPSHOT IS ANOTHER SONG'S ------------------------------------
+  //
+  // The user's bug-3 identity half, on the FF4 and FF6 cartridges: the imported song's used samples must be
+  // the CARTRIDGE's, not the supplied reference snapshot's (which belongs to a different song of the same
+  // game). This is also what removes FF4's "ProgramChange operand(s) below 0x40" warning on a Final Battle
+  // re-export, because the operands become 0x40+slot.
+  {
+    // FF4 "The Final Battle" is catalog index 7 (docs/24 section 4.1).
+    snes::SnesConvertOptions convert;
+    convert.replaceSoundbank = true;
+    const auto model = snes::decodeSnesSongToFf7(ff4Rom, 7, convert);
+    check(model.ok(), "the FF4 Final Battle did not decode for the same-game export: " + model.error.detail);
+    std::string bankDetail;
+    std::shared_ptr<const akseq::play::AkaoBank> bank =
+        akseq::play::buildFf4BankForImport(ff4Rom, {}, &bankDetail);
+    check(bank != nullptr, "the FF4 bank builder refused the cartridge: " + bankDetail);
+    if (model.ok() && bank != nullptr) {
+      testSameGameRomExport("ff4", "FF4 Final Battle", ff4Rom, snes::suppliedSnesExportBase("ff4"),
+                            model.value, *bank);
+    }
+  }
+  {
+    int gau = -1;
+    for (std::size_t i = 0; i < snes::kFf6RomSongCount; ++i) {
+      if (std::strcmp(snes::kFf6RomSongs[i].title, "118 Gau") == 0) {
+        gau = static_cast<int>(i);
+        break;
+      }
+    }
+    check(gau >= 0, "the FF6 ROM table has no '118 Gau' row");
+    if (gau >= 0) {
+      snes::Ff6ConvertOptions convert;
+      convert.replaceSoundbank = true;
+      const auto model = snes::decodeFf6RomSongToFf7(ff6Rom, static_cast<std::size_t>(gau), convert);
+      check(model.ok(), "the FF6 Gau did not decode for the same-game export: " + model.error.detail);
+      std::string bankDetail;
+      std::shared_ptr<const akseq::play::AkaoBank> bank =
+          akseq::play::akaoSnesBankForImport("ff6", ff6Rom, {}, "118 Gau", &bankDetail);
+      check(bank != nullptr, "the FF6 bank builder refused the cartridge: " + bankDetail);
+      if (model.ok() && bank != nullptr) {
+        testSameGameRomExport("ff6", "FF6 118 Gau", ff6Rom, snes::suppliedSnesExportBase("ff6"),
+                              model.value, *bank);
+      }
+    }
+  }
+
+  // ---- THE REAL APP PATH'S TWO .spc ARTIFACTS -------------------------------------------------------
+  //
+  // Read back the files the real application's export path wrote (scratch artifacts of this verification
+  // round). The expected model is the SAME bake the app ran, rebuilt from the same inputs, so the note
+  // comparison is against what the app encoded rather than against a hand-written count.
+  {
+    snes::Ff6ConvertOptions convert;
+    convert.replaceSoundbank = true;
+    const auto model = snes::decodeFf6RomSongToFf7(ff6Rom, 0 /* "316 The Prelude" */, convert);
+    std::string bankDetail;
+    std::shared_ptr<const akseq::play::AkaoBank> bank =
+        akseq::play::akaoSnesBankForImport("ff6", ff6Rom, {}, "316 The Prelude", &bankDetail);
+    check(model.ok() && bank != nullptr,
+          "the ff6 -> ff4 app-path case could not be rebuilt: " + model.error.detail + bankDetail);
+    if (model.ok() && bank != nullptr) {
+      akseq::play::TargetBakeResult baked = akseq::play::bakeForTargetDriver(model.value, bank, "ff4", "ff6");
+      check(baked.report.baked, "the ff6 -> ff4 app-path model was not baked");
+      const Sequence& expected = baked.report.baked ? baked.sequence : model.value;
+      const std::string path = std::string(AKSEQ_SOURCE_DIR) + "/scratch/conv/ev2-ff6-ff4.spc";
+      probeExportedSnapshot({path.c_str(), "ev2-ff6-ff4.spc (FF6 Prelude, ff4 writer)", "ff4", &expected, ff6Rom,
+                             ff4Rom});
+    }
+  }
+  {
+    snes::SnesConvertOptions convert;
+    convert.replaceSoundbank = true;
+    const auto model = snes::decodeSnesSongToFf7(ff4Rom, 7 /* "The Final Battle" */, convert);
+    std::string bankDetail;
+    std::shared_ptr<const akseq::play::AkaoBank> bank =
+        akseq::play::buildFf4BankForImport(ff4Rom, {}, &bankDetail);
+    check(model.ok() && bank != nullptr,
+          "the ff4 -> ff6 app-path case could not be rebuilt: " + model.error.detail + bankDetail);
+    if (model.ok() && bank != nullptr) {
+      akseq::play::TargetBakeResult baked = akseq::play::bakeForTargetDriver(model.value, bank, "ff6", "ff4");
+      check(baked.report.baked, "the ff4 -> ff6 app-path model was not baked");
+      const Sequence& expected = baked.report.baked ? baked.sequence : model.value;
+      const std::string path = std::string(AKSEQ_SOURCE_DIR) + "/scratch/conv/ev2-ff4-ff6.spc";
+      probeExportedSnapshot({path.c_str(), "ev2-ff4-ff6.spc (FF4 Final Battle, ff6 writer)", "ff6", &expected,
+                             ff4Rom, ff6Rom});
     }
   }
 }

@@ -766,7 +766,13 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
   result.bytesReclaimed = reclaimed;
 
   {
-    std::string line = "cross-SNES sample transplant: " + dec(planned.size()) + " source sample(s), " +
+    // THE LABEL SAYS WHICH CASE RAN. "same-game ROM" is the bug-3 identity half: the base snapshot is a
+    // DIFFERENT song of the same game, so its bank must be replaced by the song's own used samples. A
+    // cross-SNES export replaces a different game's bank. A reader of the export report must be able to tell
+    // the two apart without guessing from the file name.
+    const bool sameGame = options.sourceGameId == options.targetDriverId;
+    std::string line = (sameGame ? "same-game ROM sample transplant: " : "cross-SNES sample transplant: ") +
+                       dec(planned.size()) + " source sample(s), " +
                        dec(result.bytesCopied) + " byte(s) of ORIGINAL BRR copied verbatim (" +
                        (imageKind == ImageKind::Rom ? "cartridge" : "snapshot") +
                        " -> " + facts.label + " base at ARAM " + aramText(layout->bankStart) + ".." +
@@ -774,6 +780,9 @@ SnesTransplantResult transplantSnesSamples(std::span<const std::uint8_t> targetB
                        " program(s) re-addressed, " + dec(zeroed) + " unused target slot(s) cleared, " +
                        dec(reclaimed) + " byte(s) of the target's own song bank replaced by the copies; "
                        "no sample was decoded or re-encoded";
+    if (sameGame) {
+      line += " (the base snapshot belongs to another song of this game, so its bank was not this song's)";
+    }
     result.diagnostics.push_back(std::move(line));
   }
   if (remapped > 0) {
