@@ -117,6 +117,11 @@ struct OutputRequest {
   // The bank to carry, when the target has one. Null for the FF7 host-image path, whose samples are
   // already in the host image.
   const play::AkaoBank* bank = nullptr;
+  // THE DRIVER THE MODEL CAME FROM, when it is not the target's. The SNES writers cannot execute a foreign
+  // driver's drum-mode markers, slurs or legato commands; the model must be baked for the target before it is
+  // written (`bakeForTargetDriver`). The shell sets this from the loaded document's driver so every export
+  // path gets the same conversion playback uses. Empty means "unknown/same": no bake.
+  std::string sourceDriverId;
   // FF7: the caller's host image to patch, and the address `hostImage[0]` carries.
   std::span<const std::uint8_t> hostImage{};
   std::uint32_t hostVma = 0;

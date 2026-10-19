@@ -1105,6 +1105,14 @@ target_compile_definitions(ff4_spc_export PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURC
 add_test(NAME ff4_spc_export COMMAND ff4_spc_export)
 set_tests_properties(ff4_spc_export PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF4 "OUT OF MEMORY" EXPORT REGRESSION (user report, 2026-10-19). A long/edited song must re-export by
+# placing its track streams in the base snapshot's free ARAM spans instead of refusing, with every sample and
+# the driver image byte-identical. Fixture-free: the supplied base is compiled in and the song is synthesised.
+add_executable(ff4_free_space ff4_free_space.cpp)
+target_link_libraries(ff4_free_space PRIVATE akseq_core)
+target_compile_options(ff4_free_space PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff4_free_space COMMAND ff4_free_space)
+
 # THE FF5 (AKAO SNES V3) .spc OUTPUT ENCODER (docs/87 Section 6, the round brief's acceptance list).
 # Four real snapshots (Ahead on our Way, The Battle, The Silent Beyond, A New Origin) are decoded with the
 # project's own importer, exported back into the SAME snapshot through exportSnesSpc("ff5", ...), and the

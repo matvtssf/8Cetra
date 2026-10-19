@@ -5872,6 +5872,9 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   akseq::driver::OutputRequest request;
   request.sequence = &exportSequence();
   request.bank = playback_.sharedBank().get();
+  // THE DOCUMENT'S OWN DRIVER: the SNES writers bake a foreign model for the target before writing it, the
+  // same conversion playback applies, so a converted FF7 song's drums/slurs/legato are not dropped on export.
+  request.sourceDriverId = driverId_;
   request.driverBase = baseBytes;
   request.title = tagTitle.toStdString();
   // THE MODEL'S PROGRAM SPACE VS THE SNAPSHOT'S SAMPLE SLOTS (docs/87 §6). The converters keep the game's

@@ -19,6 +19,8 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/target_bake.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -317,10 +319,57 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
     return {.value = std::move(result), .error = base.error};
   }
 
+  // BAKE A FOREIGN MODEL FOR THIS DRIVER BEFORE WRITING IT. The user, 2026-10-19: converting FF7 999 to
+  // FF5/FF6 and exporting lost the drums, because the writer received the unbaked model and the SNES
+  // encoders drop the drum-mode markers they cannot express. Playback already bakes (`Playback::load`); the
+  // exporter must run the SAME rule set or the sequencer and the file disagree. The bank passed to the bake
+  // is the one the caller is using; when that bank carries no percussion rows for the target (the FF7
+  // project bank after a plain conversion), a target bank is built from the supplied snapshot and the bake
+  // is retried with it, so the drum hits land on the game's own kit rows.
+  codec::akao::Sequence bakedStorage;
+  const codec::akao::Sequence* toWrite = request.sequence;
+  const auto nonOwning = [](const play::AkaoBank* bank) {
+    return std::shared_ptr<const play::AkaoBank>(bank, [](const play::AkaoBank*) {});
+  };
+  if (!request.sourceDriverId.empty() && request.sourceDriverId != driverId) {
+    play::TargetBakeResult baked =
+        play::bakeForTargetDriver(*request.sequence, nonOwning(request.bank), driverId,
+                                request.sourceDriverId);
+    std::shared_ptr<const play::AkaoBank> fallbackBank;
+    if (baked.report.baked && baked.report.drumHitsBaked == 0 &&
+        baked.report.drumHitsUnmapped > 0) {
+      fallbackBank = play::buildSnesAutoBankForImport({}, request.driverBase);
+      if (fallbackBank != nullptr && !fallbackBank->empty()) {
+        play::TargetBakeResult retried =
+            play::bakeForTargetDriver(*request.sequence, fallbackBank, driverId, request.sourceDriverId);
+        if (retried.report.baked && retried.report.drumHitsBaked > baked.report.drumHitsBaked) {
+          baked = std::move(retried);
+        }
+      }
+    }
+    if (baked.report.baked) {
+      char bakeLine[320];
+      std::snprintf(bakeLine, sizeof(bakeLine),
+                    "%s output: baked the model for this driver - %d drum hit(s) as notes (%d unmapped), "
+                    "%d slur(s)->pitch, %d legato dropped, %d ADSR field(s) folded, %d tremolo->volume, "
+                    "%d event(s) dropped",
+                    std::string(driverId).c_str(), baked.report.drumHitsBaked,
+                    baked.report.drumHitsUnmapped, baked.report.slursToPitchShift,
+                    baked.report.legatoDropped, baked.report.adsrEventsBaked,
+                    baked.report.tremoloBakedToVolume, baked.report.droppedEvents);
+      result.report.diagnostics.push_back(bakeLine);
+      for (const std::string& line : baked.report.diagnostics) {
+        result.report.diagnostics.push_back("bake: " + line);
+      }
+      bakedStorage = std::move(baked.sequence);
+      toWrite = &bakedStorage;
+    }
+  }
+
   codec::snes::SpcExportOptions options;
   options.title = request.title;
   options.programMap = request.programMap;
-  auto exported = codec::snes::exportSnesSpc(driverId, *request.sequence, request.driverBase, options);
+  auto exported = codec::snes::exportSnesSpc(driverId, *toWrite, request.driverBase, options);
   if (!exported.ok()) {
     result.report.diagnostics.push_back(std::string(driverId) + " output: " + exported.error.detail);
     return {.value = std::move(result), .error = exported.error};

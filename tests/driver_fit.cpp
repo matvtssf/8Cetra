@@ -54,6 +54,7 @@
 #include "akseq/codec/snes/snes_export_base.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/config/instrument_model.h"
+#include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/target_bake.h"
 #include "akseq/psf/psf_file.h"
@@ -515,6 +516,48 @@ int main() {
                         static_cast<unsigned>(decodedSeq.snesEcho.volume),
                         (fraction >= 0.95 && decodedSeq.snesEcho.present) ? "PASS" : "FAIL");
           }
+        }
+      }
+    }
+
+    // ---- 4. THE SHIPPED EXPORT PATH BAKES TOO. `Playback::load` bakes for playback; the user's 2026-10-19
+    // report was that EXPORTING a converted FF7 999 song lost the drums, because the writer received the
+    // unbaked model. The SNES output drivers now bake a foreign model themselves. This drives that real path
+    // (registry -> OutputDriver::encode -> encoder) with the unbaked 999 source and asserts the drums were
+    // converted on the way into the .spc.
+    {
+      const akseq::driver::OutputDriver* outputDriver =
+          akseq::driver::outputDriverById(driverCase.id);
+      check(outputDriver != nullptr, std::string(driverCase.id) + ": no registered output driver");
+      const auto base = codec::snes::suppliedSnesExportBase(driverCase.id);
+      if (outputDriver != nullptr && !base.empty()) {
+        akseq::driver::OutputRequest request;
+        request.sequence = &source;  // UNBAKED, exactly what the shell's export writes
+        request.bank = nullptr;      // no target bank bound: the writer must find its own kit rows
+        request.driverBase = base;
+        request.sourceDriverId = "ff7";
+        request.title = "FF7 999 Unused";
+        auto written = outputDriver->encode(request);
+        check(written.ok(), std::string(driverCase.id) + ": the output driver refused the unbaked model" +
+                                (written.ok() ? std::string() : ": " + written.error.detail));
+        if (written.ok()) {
+          bool bakedLine = false;
+          bool drumsLine = false;
+          for (const std::string& line : written.value.report.diagnostics) {
+            if (line.find("baked the model for this driver") != std::string::npos) bakedLine = true;
+            if (line.find("drum hit(s) as notes") != std::string::npos &&
+                line.find("0 drum hit(s)") == std::string::npos) {
+              drumsLine = true;
+            }
+          }
+          check(bakedLine, std::string(driverCase.id) +
+                               ": the exported file was written from the UNBAKED model (no bake report)");
+          check(drumsLine, std::string(driverCase.id) +
+                               ": the exported file lost the drum-mode hits (0 baked in the writer report)");
+          check(written.value.bytes.size() == codec::snes::kSpcSnapshotSize,
+                std::string(driverCase.id) + ": the driver's encoded file is not a full snapshot size");
+          std::printf("driver fit export %s: writer baked the model and wrote %zu byte(s) with the drums%s\n",
+                      driverCase.id, written.value.bytes.size(), drumsLine ? "" : " MISSING");
         }
       }
     }

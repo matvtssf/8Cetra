@@ -396,6 +396,10 @@ struct BaseFacts {
   std::uint16_t oldEnd = 0;     // one past the base song's last executed byte
   std::uint16_t limit = 0;      // first address the writer must not touch (a sample start)
   std::string limitSource;
+  // ARAM SPANS THAT HOLD NO DRIVER, SONG OR SAMPLE BYTE, where a track stream may be placed when the base's
+  // own song region is too small for the exported model. Each pair is [start, end). Computed by walking the
+  // base's own sample directory, so the writer can move the SONG without ever moving a sample.
+  std::vector<std::pair<std::uint16_t, std::uint16_t>> freeRanges;
   std::vector<Ff4PresetProgram> presets;
   // The base's own $DC / $DD commands per track, in walk order. Used to recover the ORIGINAL FF4 operand
   // when the model came from this base (the converter's folds are then inverted exactly); a model whose
@@ -524,6 +528,63 @@ Result<BaseFacts> readBaseFacts(const SpcSnapshot& base, std::vector<std::string
   }
   facts.limit = sampleStart;
   facts.limitSource = limitSource;
+
+  // THE FREE SPANS. The user, 2026-10-19: a re-export of an imported song said "out of memory" although
+  // only the sequence changed - the base's own song region (4080 bytes for the supplied FF4 snapshot) was
+  // smaller than the edited model, and the writer would not spill past it because the next byte is a sample.
+  // The base's own song bytes are dead once the export replaces them, and the ARAM between the sample bank
+  // and the echo ring is unused, so both are usable for track streams. What is NOT usable is any byte a
+  // sample occupies: the sample intervals are walked from the base's own DSP directory (each BRR block is
+  // 9 bytes, the END flag is header bit 0), and the driver image / tables / zero page below the first sample
+  // stay off limits, as does the echo ring at DSP $6D.
+  {
+    const std::uint32_t echoBase =
+        static_cast<std::uint32_t>(facts.spc.dsp[0x6Du]) << 8;  // 0 when the register is 0
+    const std::uint32_t stop = echoBase > sampleStart && echoBase < 0x10000u ? echoBase : 0xFFFFu;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> busy;
+    busy.emplace_back(0u, sampleStart);  // driver image, tables, zero page and the base's own song bytes
+    if (stop < 0xFFFFu) busy.emplace_back(stop, 0xFFFFu);
+    const std::uint32_t page = static_cast<std::uint32_t>(facts.spc.dsp[0x5Du]) << 8;
+    std::vector<std::uint32_t> sampleStarts;
+    for (int slot = 0; slot < 80; ++slot) {
+      const std::uint32_t at = page + 4u * static_cast<std::uint32_t>(slot);
+      if (at + 3u >= facts.spc.aram.size()) break;
+      const std::uint16_t start =
+          static_cast<std::uint16_t>(facts.spc.aram[at] | (facts.spc.aram[at + 1u] << 8));
+      if (start == 0 || start == 0xFFFFu || start < sampleStart || start >= stop) continue;
+      sampleStarts.push_back(start);
+    }
+    std::sort(sampleStarts.begin(), sampleStarts.end());
+    sampleStarts.erase(std::unique(sampleStarts.begin(), sampleStarts.end()), sampleStarts.end());
+    for (const std::uint32_t start : sampleStarts) {
+      // WALK THE BRR to its END block: the directory gives a start, never an end, and a guess at the end is
+      // exactly how a writer would clip a sample's tail.
+      std::uint32_t pos = start;
+      while (pos + 9u <= facts.spc.aram.size() && pos < stop) {
+        const std::uint8_t header = facts.spc.aram[pos];
+        pos += 9u;
+        if ((header & 0x01u) != 0u) break;  // END
+      }
+      if (pos > stop) pos = stop;
+      if (pos > start) busy.emplace_back(start, pos);
+    }
+    std::sort(busy.begin(), busy.end());
+    std::uint32_t cursor = sampleStart;
+    for (const auto& [start, end] : busy) {
+      if (start > cursor) {
+        const std::uint32_t gapEnd = std::min<uint32_t>(start, 0xFFFFu);
+        if (gapEnd > cursor + 32u) {
+          facts.freeRanges.emplace_back(static_cast<std::uint16_t>(cursor),
+                                        static_cast<std::uint16_t>(gapEnd));
+        }
+      }
+      cursor = std::max(cursor, end);
+    }
+    if (cursor < stop && stop - cursor > 32u) {
+      facts.freeRanges.emplace_back(static_cast<std::uint16_t>(cursor),
+                                    static_cast<std::uint16_t>(stop));
+    }
+  }
 
   facts.presets = readFf4PresetPrograms(std::span<const std::uint8_t>(facts.spc.aram));
   if (facts.presets.empty()) {
@@ -2061,29 +2122,86 @@ base::Result<SpcExportResult> exportFf4Spc(const codec::akao::Sequence& sequence
         "it the literal stream did not fit the base's own song region (the converter unrolls those loops "
         "while it walks, so a dense song's model can be larger than the bytes it came from)");
   }
-  if (needed > capacity) {
-    return failCode<SpcExportResult>(
-        Code::EventLimit,
-        "the encoded song needs " + std::to_string(needed) + " byte(s) even after loop recompression, but "
-        "the base's song region " + aramText(facts.songBase) + ".." +
-            aramText(static_cast<std::uint16_t>(facts.limit - 1)) + " holds " +
-            std::to_string(capacity) + " byte(s); the next byte at " + aramText(facts.limit) +
-            " is the first sample, so the export would overwrite the sample bank. Shorten the song or "
-            "export into a snapshot whose song region has room.");
+  // WHERE THE TRACK STREAMS GO. The base's own song region first, exactly as before. When the model needs
+  // more than that region holds, the free ARAM spans computed from the base's own sample directory are used:
+  // the user's rule (2026-10-19) is that an edited/imported song must re-export without "out of memory" and
+  // WITHOUT the samples being touched, so the writer spills into the unused ARAM between the sample bank and
+  // the echo ring rather than failing. Every sample byte stays where it was; only the eight pointers change.
+  std::vector<std::uint16_t> trackAddress(static_cast<std::size_t>(writeTracks), 0);
+  bool placedInFreeSpace = false;
+  if (needed <= capacity) {
+    std::uint32_t cursor = facts.songBase;
+    for (int track = 0; track < writeTracks; ++track) {
+      trackAddress[static_cast<std::size_t>(track)] = static_cast<std::uint16_t>(cursor);
+      cursor += static_cast<std::uint32_t>(encoded[static_cast<std::size_t>(track)].size());
+    }
+  } else {
+    // FIRST THE BASE'S OWN SONG REGION (what an unedited song still uses), THEN THE FREE SPANS for the rest:
+    // the common case is a song that outgrew 4080 bytes by a little, not by the whole address space.
+    std::uint32_t songCursor = facts.songBase;
+    std::vector<std::uint16_t> cursors;
+    cursors.reserve(facts.freeRanges.size());
+    std::uint32_t freeTotal = 0;
+    for (const auto& [start, end] : facts.freeRanges) {
+      cursors.push_back(start);
+      freeTotal += static_cast<std::uint32_t>(end) - static_cast<std::uint32_t>(start);
+    }
+    bool allPlaced = true;
+    for (int track = 0; track < writeTracks && allPlaced; ++track) {
+      const std::size_t size = encoded[static_cast<std::size_t>(track)].size();
+      if (songCursor + size <= facts.limit) {
+        trackAddress[static_cast<std::size_t>(track)] = static_cast<std::uint16_t>(songCursor);
+        songCursor += static_cast<std::uint32_t>(size);
+        continue;
+      }
+      bool placed = false;
+      for (std::size_t span = 0; span < facts.freeRanges.size(); ++span) {
+        const std::uint16_t spanEnd = facts.freeRanges[span].second;
+        const std::uint32_t available =
+            static_cast<std::uint32_t>(spanEnd) - static_cast<std::uint32_t>(cursors[span]);
+        if (available >= size) {
+          trackAddress[static_cast<std::size_t>(track)] = cursors[span];
+          cursors[span] = static_cast<std::uint16_t>(cursors[span] + size);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) allPlaced = false;
+    }
+    if (!allPlaced) {
+      return failCode<SpcExportResult>(
+          Code::EventLimit,
+          "the encoded song needs " + std::to_string(needed) + " byte(s) even after loop recompression, but "
+          "the base's song region " + aramText(facts.songBase) + ".." +
+              aramText(static_cast<std::uint16_t>(facts.limit - 1)) + " holds " +
+              std::to_string(capacity) + " byte(s), and the free ARAM spans between the sample bank and the "
+              "echo ring (" + std::to_string(freeTotal) + " byte(s) usable) cannot hold the remaining track "
+              "stream(s) either. Shorten the song or export into a snapshot whose song region has room; no "
+              "sample would have been overwritten by this export.");
+    }
+    placedInFreeSpace = true;
+    std::string placedLine =
+        "the song region " + aramText(facts.songBase) + ".." +
+        aramText(static_cast<std::uint16_t>(facts.limit - 1)) + " holds " + std::to_string(capacity) +
+        " byte(s) but the model needs " + std::to_string(needed) +
+        "; the track streams were placed in the base snapshot's FREE ARAM SPANS instead, so every sample and "
+        "the driver image stay byte-identical (the songs pointers at " + aramText(kFf4SongHeaderAddress) +
+        " are the only bytes changed)";
+    result.diagnostics.push_back(std::move(placedLine));
   }
 
   SpcSnapshot out = base;
-  std::uint16_t cursor = facts.songBase;
   for (int track = 0; track < writeTracks; ++track) {
     const std::vector<std::uint8_t>& bytes = encoded[static_cast<std::size_t>(track)];
-    if (!out.writeAramBlock(cursor, std::span<const std::uint8_t>(bytes.data(), bytes.size()))) {
+    const std::uint16_t at = trackAddress[static_cast<std::size_t>(track)];
+    if (!out.writeAramBlock(at, std::span<const std::uint8_t>(bytes.data(), bytes.size()))) {
       return failCode<SpcExportResult>(Code::EventLimit,
-                                       "internal: the track stream at " + aramText(cursor) +
+                                       "internal: the track stream at " + aramText(at) +
                                            " did not fit in ARAM");
     }
-    out.writeAramWord(static_cast<std::uint16_t>(kFf4SongHeaderAddress + 2 * track), cursor);
-    cursor = static_cast<std::uint16_t>(cursor + bytes.size());
+    out.writeAramWord(static_cast<std::uint16_t>(kFf4SongHeaderAddress + 2 * track), at);
   }
+  (void)placedInFreeSpace;
   for (int slot = writeTracks; slot < static_cast<int>(kFf4TrackCount); ++slot) {
     out.writeAramWord(static_cast<std::uint16_t>(kFf4SongHeaderAddress + 2 * slot), 0);
   }
