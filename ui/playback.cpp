@@ -766,6 +766,17 @@ int Playback::debugRenderSandboxPeak(int frames) {
   return peak;
 }
 
+std::string Playback::debugSandboxEffectsSummary() {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
+  return sandboxPlayer_->effectsDebugSummary();
+}
+
+std::string Playback::debugLiveEffectsSummary() const {
+  if (player_ == nullptr) return "(no player)";
+  return player_->effectsDebugSummary();
+}
+
 void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   // TRY-LOCK, NOT LOCK: this is the device thread (see `audio_output.h`). Losing the race to the UI thread

@@ -983,6 +983,18 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] std::string outputTargetForLoadedSong(const std::string& sourceDriverId) const;
   // Does the target's allocation policy need the dynamic (lowest-priority) player? FF8/FF9 yes, FF7 no.
   [[nodiscard]] bool outputTargetUsesDynamicAllocation(const std::string& driverId) const;
+  // DOES A SNES IMPORT NEED THE INSTRUMENT-MAPPING MODAL? The user, 2026-10-18: "why is the map modal popping
+  // up when an input and output driver match? it doesn't do that for FF7, it shouldn't do that for
+  // FF4/5/6/8/9." The modal is the TRANSLATION CONTROLLER (docs/86 §3.0): it maps one music system's
+  // instruments onto ANOTHER's, so a song already in its target's own system has nothing to translate. This
+  // is the same `sourceMatchesTarget` predicate the FF8/FF9 path uses, exposed for the SNES modal. A forced
+  // cross-system target (`--output-driver ff7`, or the Song List's target combo) still asks.
+  [[nodiscard]] bool snesImportNeedsInstrumentMapping(std::string_view sourceDriverId) const;
+  // WHAT THE LAST SNES IMPORT DECIDED, for `--report` and the check surfaces: either
+  // "skipped: FF5 -> FF5 needs no translation (PASS)" or
+  // "shown: cross-system translation to ff7 needs instrument mapping". Printed so a headless run can prove
+  // the modal question was not asked (a suppressed modal produces no visible difference otherwise).
+  [[nodiscard]] std::string snesMappingDecisionForCheck() const;
   void applyOutputTarget(const std::string& driverId);
   // Why the metre field reads what it does, for the report: blank has two causes and they need different fixes.
   QString meterFieldDebug_;
@@ -1268,6 +1280,11 @@ class MainWindow : public QMainWindow {
   std::vector<akseq::codec::snes::SnesSongEntry> snesSongs_;
   int activeSnesSongIndex_ = -1;
   std::map<int, int> rememberedSnesMapping_;
+  // THE MAPPING-MODAL DECISION OF THE LAST SNES IMPORT (docs/86's translation-controller rule, extended to
+  // FF4/FF5/FF6 by the user's 2026-10-18 report). Recorded rather than inferred: a modal that is correctly
+  // NOT shown and a modal that was forgotten to be shown look identical from the outside, so the headless
+  // surfaces print this line.
+  std::string snesMappingDecision_;
   // FF4'S OWN INSTRUMENT NAMES, BY SAMPLE ID, for the arrangement's track rows.
   //
   // The two vocabularies are keyed differently and that is the whole bug this member exists for:

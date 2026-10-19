@@ -91,6 +91,13 @@ class SnesEcho {
   [[nodiscard]] std::array<std::int8_t, kSnesEchoFirTaps> fir() const noexcept { return fir_; }
   [[nodiscard]] int feedback() const noexcept { return feedback_; }
   [[nodiscard]] int volume() const noexcept { return volume_; }
+  // DID THE EFFECT EVER LEAVE SILENCE? `enabled()` says the delay line is written and the wet return is
+  // mixed; these counters say whether a non-zero wet sample was ever produced. The difference matters to a
+  // check: `present` + `enabled` can both be true while the routing mask feeds nothing or the output volume
+  // is 0, which is a wired-but-inaudible echo. The Song List preview check reads these (the user's
+  // "preview sandbox ... is not playing the echo" report); nothing in the render path branches on them.
+  [[nodiscard]] std::uint64_t processedSteps() const noexcept { return processedSteps_; }
+  [[nodiscard]] std::uint64_t audibleSteps() const noexcept { return audibleSteps_; }
 
  private:
   // One 32 kHz step: FIR over the last eight echo-buffer reads, wet output, feedback write.
@@ -121,6 +128,10 @@ class SnesEcho {
   // The model's FLG bit 5 (echo writes enabled), captured by `configure`.
   bool present_ = false;
   bool enabled_ = false;
+
+  // Telemetry for the check seam above (not read by the render path).
+  std::uint64_t processedSteps_ = 0;
+  std::uint64_t audibleSteps_ = 0;
 
   // Host rate -> 32 kHz: one step per accumulated unit, and the box average of the host samples that
   // arrived since the previous step.

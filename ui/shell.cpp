@@ -6819,6 +6819,23 @@ bool MainWindow::outputTargetUsesDynamicAllocation(const std::string& driverId) 
   return driver != nullptr && driver->allocation() == akseq::config::ChannelAllocation::LowestPriority;
 }
 
+// DOES A SNES IMPORT NEED THE MAP MODAL? (docs/86's translation-controller rule, which the user extended to
+// the SNES family on 2026-10-18: "it shouldn't do that for FF4/5/6/8/9".) The modal maps ONE music system's
+// instruments onto ANOTHER's, so a song already in its target's own system has nothing to translate.
+//
+// THE PREDICATE IS THE SAME ONE THE FF8/FF9 PATHS USE — `sourceMatchesTarget` — resolved through the
+// registry's output-target rule, which is why it is expressed as a comparison of the resolved target with
+// the source id rather than as a list of games. A game with no writer (FF1-3) resolves to the lowest target
+// (ff7), which is NOT its own id, so those still ask; FF4/FF5/FF6/FF7/FF8/FF9 resolve to themselves and do
+// not. A forced cross-system choice (`--output-driver ff7`, the Song List target combo) makes the two
+// differ, so the modal still opens exactly when there is a translation to do.
+bool MainWindow::snesImportNeedsInstrumentMapping(std::string_view sourceDriverId) const {
+  const std::string source(sourceDriverId);
+  return outputTargetForLoadedSong(source) != source;
+}
+
+std::string MainWindow::snesMappingDecisionForCheck() const { return snesMappingDecision_; }
+
 // PUSH THE SELECTED OUTPUT TARGET'S HARDWARE BUDGET INTO THE DISPLAYS THAT READ IT (docs/87 §3).
 //
 // The user's rule is that the surfaces "say what the selected OUTPUT target can take": the VU strip tints the
@@ -8351,6 +8368,9 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     const int peak = playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2);
     const bool playing = playback_.isSandboxPlaying();
     const int started = playback_.sandboxPlayCount() - playsBefore;
+    // THE EFFECT ACCOUNT, read from the sandbox Player itself while it still exists. For a PS1 song this
+    // should report `psxReverb[...]`; a SNES song must never reach this branch (it has its own below).
+    const std::string effects = playback_.debugSandboxEffectsSummary();
     stopSongListPreview();
 
     char line[512];
@@ -8366,6 +8386,79 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                                            "so it plays at the wrong speed"
                                          : "FAIL: the preview started but rendered silence")));
     out.push_back(line);
+    out.push_back(std::string("songlist preview ") + testCase.driver + ": effects " + effects);
+  }
+
+  // ---- 4. THE SNES SANDBOX ---------------------------------------------------------------------------
+  //
+  // The Song List's fourth preview branch (SNES ROM mode) and the one the user's 2026-10-18 report is about:
+  // "the preview sandbox for the song info is not playing the echo". The preview Player is built by the
+  // shell from the imported model, so this prints BOTH the audio (peak) and the Player's own effect account:
+  // is an S-DSP echo present, enabled, and did it produce a non-zero wet sample? A preview that starts but
+  // reports absent / disabled / audible=0 is the reported defect made measurable, and the check is
+  // non-vacuous - the old silent preview fails the peak half, and a wired-but-dry echo fails the audible one.
+  {
+    struct SnesCase {
+      const char* driver;
+      const char* rom;
+    };
+    const SnesCase snesCases[] = {
+        {"ff4", "FF4SNES/Final Fantasy IV (Japan).sfc"},
+        {"ff5", "FF5SNES/Final Fantasy V (Japan).sfc"},
+        {"ff6", "FF6SNES/Final Fantasy VI (Japan).sfc"},
+    };
+    for (const SnesCase& testCase : snesCases) {
+      if (!std::filesystem::exists(testCase.rom)) {
+        out.push_back(std::string("songlist preview ") + testCase.driver +
+                      ": not measured (no ROM fixture beside the source tree)");
+        continue;
+      }
+      QString error;
+      if (!openSnesRomForCheck(std::filesystem::path(testCase.rom), &error)) {
+        out.push_back(std::string("songlist preview ") + testCase.driver + ": FAIL: could not open " +
+                      testCase.rom + " (" + error.toStdString() + ")");
+        continue;
+      }
+      // The row a user clicks: the first row the preview actually starts. Some listed rows are not song
+      // headers (FF4's first row is not), so try a few and report which one played.
+      int playedRow = -1;
+      int peak = 0;
+      int started = 0;
+      std::string effects;
+      for (int row = 0; row < 8 && row < static_cast<int>(snesSongs_.size()); ++row) {
+        const int playsBefore = playback_.sandboxPlayCount();
+        previewPlaySong(row);
+        const int delta = playback_.sandboxPlayCount() - playsBefore;
+        if (delta == 0) continue;
+        // TWO SECONDS: long enough for an 80 ms EDL echo to return and be counted, and for the dry voices
+        // to be audible.
+        peak = playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2);
+        effects = playback_.debugSandboxEffectsSummary();
+        started = delta;
+        playedRow = row;
+        break;
+      }
+      if (playedRow < 0) {
+        out.push_back(std::string("songlist preview ") + testCase.driver +
+                      ": FAIL: no row of the ROM reached the preview player");
+        continue;
+      }
+      stopSongListPreview();
+      // THE ASSERTION, in two halves: audio was produced, and the S-DSP echo was present, enabled and
+      // audibly returning. `audible=0` is the wired-but-dry state this check exists to catch.
+      const bool echoPresent = effects.find("snesEcho[present,enabled") != std::string::npos;
+      const bool echoAudible = effects.find("audible=0") == std::string::npos;
+      const bool pass = peak > 0 && echoPresent && echoAudible;
+      char line[768];
+      std::snprintf(line, sizeof(line), "songlist preview %s: row=%d started=%d peak=%d effects %s -> %s",
+                    testCase.driver, playedRow, started, peak, effects.c_str(),
+                    pass ? "PASS: the SNES preview plays the song's S-DSP echo"
+                         : (!echoPresent ? "FAIL: the SNES preview's model carries no S-DSP echo"
+                                         : (!echoAudible
+                                                ? "FAIL: the echo is wired but never produced a wet sample"
+                                                : "FAIL: the preview rendered silence")));
+      out.push_back(line);
+    }
   }
   return out;
 }
@@ -9571,15 +9664,44 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     mappingSource = akseq::codec::snes::buildFf5MappingSource(*spcForMap, song);
   }
 
-  // THE ASK IS RECORDED HERE TOO, and its absence is what made the FF5 modal invisible to the gate.
+  // ---- DOES THIS IMPORT NEED THE TRANSLATION CONTROLLER AT ALL? -------------------------------------
   //
-  // `snesMappingAsks_` was incremented ONLY inside the FF4 path's modal block, so `--selftest-snes-modal`
-  // reported "asks per completed import: 0 0" for an FF5 ROM -- a FAIL saying the modal was never shown,
-  // when in fact this branch asks on every import. The counter is a statement about "was the user asked",
-  // which is a fact about the IMPORT and not about which game it was, so it belongs where the decision is
-  // made rather than inside one game's copy of it.
-  ++snesMappingAsks_;
-  snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
+  // THE USER, 2026-10-18: "why is the map modal popping up when an input and output driver match? it
+  // doesn't do that for FF7, it shouldn't do that for FF4/5/6/8/9." The modal is the TRANSLATION
+  // CONTROLLER (docs/86 §3.0): it exists to map ONE music system's instruments onto ANOTHER's, so a song
+  // already in its target's own system has nothing to translate. FF8/FF9 have taken this decision since
+  // docs/86; the SNES modal did not, and asked on every FF4/FF5/FF6 import even though the song's own
+  // writer is now its target. `snesImportNeedsInstrumentMapping` is the same `sourceMatchesTarget`
+  // predicate, resolved through the registry rule (own writer when one exists, else the lowest target).
+  //
+  // WHEN SKIPPED, THE IMPORT KEEPS THE SONG'S OWN PROGRAM NUMBERS AND BANK — that IS "no translation", and
+  // it is also what makes an exported .spc address the right sample slots (docs/87 §6). A forced
+  // cross-system target (`--output-driver ff7`, the Song List combo) still asks, because then there IS
+  // something to translate.
+  //
+  // THE ASK COUNTER LIVES HERE, at the decision, because "was the user asked" is a fact about the import
+  // and not about one game's copy of the modal (`--selftest-snes-modal` reads it).
+  const std::string snesOutputTarget = outputTargetForLoadedSong("ff5");
+  const bool needsInstrumentMapping = snesImportNeedsInstrumentMapping("ff5");
+  snesMappingDecision_ = needsInstrumentMapping
+                             ? "shown: cross-system translation to " + snesOutputTarget +
+                                   " needs instrument mapping"
+                             : "skipped: FF5 -> FF5 needs no translation (PASS)";
+  if (!needsInstrumentMapping) {
+    // NO TRANSLATION: the song's own numbers ARE the target's. Clear whatever a previous import
+    // remembered, or a stale cross-system choice would be applied to a song that is already home.
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+  } else {
+    // A CROSS-SYSTEM IMPORT IS ASKED EVERY TIME, and a mapping remembered from the previous song must not
+    // answer for this one: one decision per import, exactly as the FF4/FF6 branches reset it.
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    ++snesMappingAsks_;
+    snesMappingLeaked_ = 0;
+  }
 
   // THE NAMES THE USER HAS TYPED, BRIDGED FROM SAMPLES TO PROGRAMS.
   //
@@ -9721,8 +9843,12 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // FF7 bank with the FF5 sequence's converted ADSR -- the user's "ADSR is not landing" and, on a song whose
   // instruments carry the melody, "a smashed stained-glass window". `fromRom` is the route, and the modal
   // (which opens after this block) still overrules it with the user's own answer.
+  //
+  // AND A SAME-SYSTEM SONG ALWAYS PLAYS ITS OWN BANK (`!needsInstrumentMapping`): "no translation" means
+  // the song keeps its own samples as well as its own program numbers. Without this, an FF5 song whose
+  // target is the FF5 writer could still play the FF7 bank, which is the cross-wire docs/53 records.
   if (bankChoice.bank != nullptr && !bankChoice.bank->empty() &&
-      (bankChoice.autoBuilt || fromRom)) {
+      (bankChoice.autoBuilt || fromRom || !needsInstrumentMapping)) {
     replaceSnesBank_ = true;
     // THE ROWS NAME THE SAMPLE THEIR AUDITION PLAYS, which is the user's "just list the samples like they are
     // in the samples/instruments": `Sample 07` beside program 121 rather than an invented instrument name.
@@ -9740,7 +9866,10 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // path honours it; this one did not, so a scripted FF5 import opened a BLOCKING dialog and the run
   // appeared to hang with no import. That is the reported symptom, and it is a defect in the check path
   // rather than in the modal itself: a user's click leaves `snesAutoMap_` false and still gets asked.
-  if (!suppressModals_ && !snesAutoMap_ && !mappingSource.sourcePrograms.empty()) {
+  //
+  // AND A SAME-SYSTEM IMPORT IS NOT ASKED AT ALL (`needsInstrumentMapping`): the user's rule, above.
+  if (!suppressModals_ && !snesAutoMap_ && needsInstrumentMapping &&
+      !mappingSource.sourcePrograms.empty()) {
     std::vector<int> ids(mappingSource.sourcePrograms.begin(), mappingSource.sourcePrograms.end());
     // THE SOURCE COLUMN AUDITIONS THE FF5 SAMPLES THEMSELVES. Built from the snapshot's own ARAM, which
     // is where the bank module reads them from — see its note on why the ROM base does not apply to the
@@ -9980,6 +10109,9 @@ std::vector<std::string> MainWindow::spcImportReport() const {
   // THE CONVERTER'S OWN DIAGNOSTICS, carried through, so a script sees the same drops and folds the
   // conversion counted rather than only its note totals.
   for (const std::string& d : seq_.diagnostics) out.push_back("spc-diag: " + d);
+  // AND WHETHER THE MAPPING MODAL WAS ASKED. A same-system import (FF5 -> ff5) must NOT ask — the user's
+  // 2026-10-18 report — and a suppressed modal leaves no other trace, so the decision is printed.
+  out.push_back("spc-mapping: " + snesMappingDecision_);
   return out;
 }
 
@@ -10661,7 +10793,28 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       }
     }
 
-    if (!ids.empty() && !snesAutoMap_) {
+    // ---- DOES THIS IMPORT NEED THE TRANSLATION CONTROLLER? ------------------------------------------
+    //
+    // THE USER, 2026-10-18: "why is the map modal popping up when an input and output driver match? it
+    // doesn't do that for FF7, it shouldn't do that for FF4/5/6/8/9." An FF6 song's own writer is now its
+    // output target (docs/87), so FF6 -> FF6 has nothing to translate; a forced cross-system target still
+    // asks. Same predicate as FF8/FF9 and the FF5 branch above.
+    const std::string snesOutputTarget = outputTargetForLoadedSong(driverId_);
+    const bool needsInstrumentMapping = snesImportNeedsInstrumentMapping(driverId_);
+    snesMappingDecision_ = needsInstrumentMapping
+                               ? "shown: cross-system translation to " + snesOutputTarget +
+                                     " needs instrument mapping"
+                               : "skipped: FF6 -> FF6 needs no translation (PASS)";
+    if (!needsInstrumentMapping) {
+      rememberedSnesMapping_.clear();
+      rememberedSnesTranspose_.clear();
+      rememberedSnesReverb_ = -1;
+      // NO TRANSLATION MEANS THE SONG KEEPS ITS OWN SAMPLES TOO: FF6's program operand is SRCN, so with
+      // the song's own bank the numbers address exactly the samples they name.
+      if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) replaceSnesBank_ = true;
+    }
+
+    if (needsInstrumentMapping && !ids.empty() && !snesAutoMap_) {
       ++snesMappingAsks_;
       snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
       if (!snesMappingProbe_) {
@@ -10833,7 +10986,22 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   rememberedSnesTranspose_.clear();
   rememberedSnesReverb_ = -1;
 
-  // Make sure we have the FF7 SPU bank in flattened_ for playback
+  // ---- DOES THIS IMPORT NEED THE TRANSLATION CONTROLLER? (the user's rule, as on FF5/FF6) -------------
+  //
+  // "why is the map modal popping up when an input and output driver match? it doesn't do that for FF7, it
+  // shouldn't do that for FF4/5/6/8/9." The FF4 writer is now the FF4 song's own output target, so
+  // FF4 -> FF4 has nothing to translate; a forced cross-system target still asks.
+  const std::string snesOutputTarget = outputTargetForLoadedSong(driverId_);
+  const bool needsInstrumentMapping = snesImportNeedsInstrumentMapping(driverId_);
+  snesMappingDecision_ = needsInstrumentMapping
+                             ? "shown: cross-system translation to " + snesOutputTarget +
+                                   " needs instrument mapping"
+                             : "skipped: FF4 -> FF4 needs no translation (PASS)";
+  if (!needsInstrumentMapping && bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+    // No translation means the song keeps its own samples and its own program numbers; the converter's
+    // `replaceSoundbank` is what carries that through (docs/27's sample-id program rule).
+    replaceSnesBank_ = true;
+  }
   if (flattened_.empty()) {
     std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
     if (!std::filesystem::exists(defaultPsf)) {
@@ -10936,8 +11104,9 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     }
   }
 
-  // If mapping not established yet for this session, prompt modal
-  if (rememberedSnesMapping_.empty() && !snesEntry.sampleIds.empty()) {
+  // If mapping not established yet for this session, prompt modal - but ONLY when the song and its target
+  // are different systems (the translation-controller rule above).
+  if (needsInstrumentMapping && rememberedSnesMapping_.empty() && !snesEntry.sampleIds.empty()) {
     if (snesAutoMap_) {
       // ---- THE SCORER'S OWN ANSWER, WITHOUT A MODAL -------------------------------------------------
       // This is what a click on "Apply Mapping" produces when the user accepts every suggestion, and it
@@ -11182,6 +11351,9 @@ std::vector<std::string> MainWindow::snesImportReport() const {
   std::snprintf(buf, sizeof(buf), "snes import: rom song %d '%s' -> %zu track(s), %zu note(s), ppqn %d",
                 entry.index, entry.title.c_str(), seq_.tracks.size(), notes, seq_.ppqn);
   out.push_back(buf);
+  // WHETHER THE MAPPING MODAL WAS ASKED, so "it shouldn't pop up when the input and output driver match"
+  // is measurable headlessly (a suppressed modal leaves no other trace).
+  out.push_back("snes-mapping: " + snesMappingDecision_);
 
   // ---- THE TEMPO THE IMPORT ACTUALLY WROTE --------------------------------------------------------
   //
@@ -11546,87 +11718,120 @@ std::vector<std::string> MainWindow::nesImportSelfTest() {
   return out;
 }
 
-std::vector<std::string> MainWindow::snesMappingLatchReport() {  std::vector<std::string> out;
+std::vector<std::string> MainWindow::snesMappingLatchReport() {
+  std::vector<std::string> out;
   if (snesSongs_.empty()) {
     out.push_back("mapping latch check: FAIL - no ROM is open, so nothing could be measured");
     return out;
   }
-  // THE "WOULD THIS SONG ASK?" TEST NOW COMES FROM THE DRIVER, which is what removed the FF5 skip.
-  //
-  // This check used to test `snesSongs_[i].sampleIds.empty()` -- the FF4 per-song SAMPLE MANIFEST. FF5 songs
-  // have no such field, so every one was skipped, `considered` stayed 0, and the check reported "FAIL -
-  // fewer than two ROM songs completed an import". An FF5 skip was then bolted on to stop that false FAIL,
-  // which left the FF5 mapping path covered by NO GATE AT ALL.
-  //
-  // The question is "which rows would this song ask the user to map", and only the DRIVER knows where its
-  // rows come from: FF4's are the song's manifest, FF5's are the programs the sequence selects. So the
-  // driver answers it, and the check no longer has to know which game it is looking at.
+  // WHICH SONGS WOULD ASK? Read from the driver, because only it knows where its rows come from (FF4's are
+  // the song's sample manifest, FF5/FF6's are the programs the sequence selects).
   const akseq::codec::snes::SnesImportDriver* importDriver =
       akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
-
-  snesMappingProbe_ = true;
-  rememberedSnesMapping_.clear();
-  rememberedSnesTranspose_.clear();
-  rememberedSnesReverb_ = -1;
-  std::vector<int> asksPerImport;
-  std::vector<int> leakedAtAsk;
-  QString lastError;
-  std::size_t considered = 0;
-  for (std::size_t i = 0; i < snesSongs_.size() && asksPerImport.size() < 2; ++i) {
-    // A SONG WITH NO ROWS WOULD NOT ASK, so it is not evidence either way. Asked of the driver when one
-    // claimed this ROM, and of the FF4 manifest otherwise so a driverless image still behaves as before.
+  std::vector<int> rowsSongs;
+  for (std::size_t i = 0; i < snesSongs_.size() && rowsSongs.size() < 8; ++i) {
     const std::vector<int> rows =
         (importDriver != nullptr && importDriver->mappingRows != nullptr)
             ? importDriver->mappingRows(romBytes_, static_cast<int>(i))
             : snesSongs_[i].sampleIds;
-    if (rows.empty()) continue;
-    ++considered;
+    if (!rows.empty()) rowsSongs.push_back(static_cast<int>(i));
+  }
+  if (rowsSongs.size() < 2) {
+    out.push_back("mapping latch check: FAIL - fewer than two ROM songs have mapping rows");
+    return out;
+  }
+
+  snesMappingProbe_ = true;
+  QString lastError;
+
+  // ---- [1] THE RULE THE USER ASKED FOR: a same-system import must NOT raise the modal ------------------
+  //
+  // "why is the map modal popping up when an input and output driver match? it doesn't do that for FF7, it
+  // shouldn't do that for FF4/5/6/8/9." The modal is the translation controller; an FF4/FF5/FF6 song's own
+  // writer is now its output target, so there is nothing to translate. Asking ZERO times is the assertion.
+  std::vector<int> sameSystemAsks;
+  std::vector<std::string> sameSystemDecisions;
+  std::vector<int> importedSongs;
+  for (const int song : rowsSongs) {
+    if (importedSongs.size() >= 2) break;
     const int asksBefore = snesMappingAsks_;
     QString error;
-    if (!openSnesSong(static_cast<int>(i), &error)) {
-      // A song that does not decode is skipped rather than counted: this check is about the ASK, and a
-      // decode failure happens after it. The error is kept for the report so a short run is not silent.
+    if (!openSnesSong(song, &error)) {
+      // A SONG THAT DOES NOT DECODE IS NOT EVIDENCE EITHER WAY (one FF4 image's first listed row is not a
+      // song header). Keep looking; the report names it so a short run is not silent.
       lastError = error;
       continue;
     }
-    asksPerImport.push_back(snesMappingAsks_ - asksBefore);
-    leakedAtAsk.push_back(snesMappingLeaked_);
-    if (asksPerImport.size() == 1) {
-      // WHAT PRESSING "Apply Mapping" LEAVES BEHIND. Without this the old latch has nothing to latch on and
-      // the check would pass on the broken build - the whole defect is that this state suppressed the
-      // dialog, so the probe has to create it exactly as the dialog does.
-      for (const int id : snesSongs_[i].sampleIds) rememberedSnesMapping_[id] = 7;
+    importedSongs.push_back(song);
+    sameSystemAsks.push_back(snesMappingAsks_ - asksBefore);
+    sameSystemDecisions.push_back(snesMappingDecision_);
+  }
+
+  // ---- [2] A FORCED CROSS-SYSTEM TARGET STILL ASKS, once per import, with no leak ---------------------
+  //
+  // That is what remains of the old latch rule and it still has content: there IS a translation to do, so
+  // the question is asked every import, and a mapping remembered from the previous song must be cleared by
+  // the import that follows it (a decision about one song's instruments is not a session preference).
+  std::vector<int> crossAsks;
+  std::vector<int> crossLeaked;
+  for (std::size_t k = 0; k < importedSongs.size(); ++k) {
+    pendingOutputDriverId_ = "ff7";
+    const int asksBefore = snesMappingAsks_;
+    QString error;
+    if (!openSnesSong(importedSongs[k], &error)) {
+      pendingOutputDriverId_.clear();
+      lastError = error;
+      continue;
+    }
+    pendingOutputDriverId_.clear();
+    crossAsks.push_back(snesMappingAsks_ - asksBefore);
+    crossLeaked.push_back(snesMappingLeaked_);
+    if (crossAsks.size() == 1) {
+      // WHAT PRESSING "Apply Mapping" LEAVES BEHIND, planted exactly as the dialog leaves it, so the old
+      // latch has something to latch on and the check would fail if that state suppressed the next ask.
+      rememberedSnesMapping_[7] = 7;
       rememberedSnesTranspose_[1] = 12;
     }
   }
   snesMappingProbe_ = false;
 
-  std::string line = "mapping latch check: considered " + std::to_string(considered) +
-                     " song(s); asks per completed import:";
-  for (const int asks : asksPerImport) line += " " + std::to_string(asks);
-  line += "; mapping present at each ask:";
-  for (const int leaked : leakedAtAsk) line += " " + std::to_string(leaked);
+  std::string line = "mapping latch check: same-system asks per import:";
+  for (const int asks : sameSystemAsks) line += " " + std::to_string(asks);
+  line += "; cross-system asks per import:";
+  for (const int asks : crossAsks) line += " " + std::to_string(asks);
+  line += "; mapping present at each cross-system ask:";
+  for (const int leaked : crossLeaked) line += " " + std::to_string(leaked);
   out.push_back(line);
+  for (const std::string& decision : sameSystemDecisions) {
+    out.push_back("mapping latch check: same-system decision: " + decision);
+  }
   if (!lastError.isEmpty()) {
     out.push_back("mapping latch check: (a song was skipped: " + lastError.toStdString() + ")");
   }
-  if (asksPerImport.size() < 2) {
-    out.push_back("mapping latch check: FAIL - fewer than two ROM songs completed an import");
+  if (sameSystemAsks.size() < 2 || crossAsks.size() < 2) {
+    out.push_back("mapping latch check: FAIL - fewer than two imports completed in each phase");
     return out;
   }
-  for (const int asks : asksPerImport) {
-    if (asks != 1) {
-      out.push_back("mapping latch check: FAIL - the modal was not asked for EVERY import (the latch is "
-                    "back)");
+  for (const int asks : sameSystemAsks) {
+    if (asks != 0) {
+      out.push_back("mapping latch check: FAIL - the modal was asked for a SAME-SYSTEM import (the input "
+                    "and output driver match, so there is nothing to translate)");
       return out;
     }
   }
-  if (leakedAtAsk[1] != 0) {
+  for (const int asks : crossAsks) {
+    if (asks != 1) {
+      out.push_back("mapping latch check: FAIL - a cross-system import asked " + std::to_string(asks) +
+                    " time(s), expected exactly 1");
+      return out;
+    }
+  }
+  if (crossLeaked.size() > 1 && crossLeaked[1] != 0) {
     out.push_back("mapping latch check: FAIL - the previous song's mapping leaked into the next import");
     return out;
   }
-  out.push_back("mapping latch check: PASS - both imports asked, and the second one started with an "
-                "empty mapping");
+  out.push_back("mapping latch check: PASS - same-system imports did not ask, cross-system imports asked "
+                "once each, and the second cross-system import started with an empty mapping");
 
   // ---- AND THE TARGET CATALOGUE MUST BE THE DRIVER'S MANIFEST, NOT THE SONG FOLDER'S --------------
   //

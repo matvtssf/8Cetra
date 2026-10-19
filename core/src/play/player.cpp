@@ -1282,6 +1282,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 // These are the ONLY source of the transport's channel display (docs/83 §4): no second model, no
 // UI-side allocation. In OneToOne mode they report the fixed mapping, so the meters behave exactly as
 // they did before this feature existed; in LowestPriority mode the allocator publishes `voiceTrack_`.
+std::string Player::effectsDebugSummary() const {
+  // BOTH EFFECT FAMILIES, because "the preview has no echo" means different things depending on which one
+  // the song should be running. A PS1 song has no S-DSP state (the reverb is the effect); a SNES song has
+  // the S-DSP echo and the PS1 reverb is inert.
+  std::string out = "snesEcho[";
+  if (snesEcho_.present()) {
+    out += snesEcho_.enabled() ? "present,enabled" : "present,disabled";
+    out += ",steps=" + std::to_string(snesEcho_.processedSteps());
+    out += ",audible=" + std::to_string(snesEcho_.audibleSteps());
+    out += ",volume=" + std::to_string(snesEcho_.volume());
+  } else {
+    out += "absent";
+  }
+  out += "] psxReverb[";
+  out += reverb_.enabled() ? "enabled" : "disabled";
+  out += ",songOn=" + std::to_string(songReverbEnabled_ ? 1 : 0);
+  out += "]";
+  return out;
+}
+
 Player::VoiceStatus Player::voiceStatus(std::size_t voice) const noexcept {
   VoiceStatus status;
   if (voice >= chip::spu::kVoiceCount) return status;

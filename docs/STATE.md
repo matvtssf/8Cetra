@@ -161,6 +161,18 @@ Not in this round, named: `.spc` IMPORT for FF4/FF6 (their output therefore need
 chosen at export); emulator playback verification (structural/re-import only); FF6's 33/71 corpus fit;
 the xid6 trailer; cross-system (FF7→SNES) sample-slot fidelity.
 
+**Corrections after the user's review (2026-10-18; docs/87 §7).** (1) The mapping modal no longer opens for
+a same-system import on ANY driver: FF8/FF9 already skipped (docs/86's translation controller), and the SNES
+modal now uses the same predicate (`snesImportNeedsInstrumentMapping`), so FF4→ff4, FF5→ff5 and FF6→ff6 ask
+zero times — headless lines `spc-mapping:`/`snes-mapping: skipped: FF5 -> FF5 needs no translation (PASS)` —
+while a forced cross-system target still asks exactly once (`--selftest-snes-modal` rewritten and passing on
+the FF4 and FF6 ROMs). (2) The FF5 preview sandbox's echo was wired but SILENT and is fixed: the synthesised
+FF5 snapshot wrote EDL/EVOL/EON/EFB but left the FIR registers zeroed, so the echo unit ran every step and
+reported `audible=0`; the identity FIR is now written, `--selftest-songlist-preview` asserts every SNES
+preview's echo is present, enabled AND audible (FF4/FF5/FF6 all `audible≈58-61k` of 64k steps) and covers all
+four preview branches, and the FF5 ROM route's echo provenance is retagged so an export keeps the user's own
+snapshot DSP block instead of a synthesised filter. Full ctest 110/110, selftest bar 10/10.
+
 ## Verification bar
 
 AGENTS.md §7 is the contract: zero warnings in `ui/`, every ctest listed by `ctest -N` green (every `gate_`

@@ -220,6 +220,23 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
     spc[kDsp + 0x3C] = song.echoVolume;                                     // EVOL_R
     spc[kDsp + 0x4D] = song.echoOn;                                         // EON, the routing mask
     spc[kDsp + 0x0D] = 100;                                                 // EFB, 100/127 in all 68
+    // ---- THE FIR TAPS, WHICH THIS BLOCK USED TO LEAVE AT ZERO AND THEREBY SILENCE THE ECHO ----------
+    //
+    // MEASURED 2026-10-18, from the user's own report ("the preview sandbox for the song info is not
+    // playing the echo"): an FF5 ROM song's preview ran the S-DSP echo unit for 63,999 steps with the state
+    // present and enabled, and produced **audible=0** wet samples. The reason is here: the synthesised
+    // snapshot wrote EDL/EVOL/EON/EFB and left the eight FIR registers zeroed, and an all-zero FIR filter
+    // multiplies the echo buffer by zero — a wired, enabled, completely silent echo.
+    //
+    // FIR SET 0 (the identity set, `7F 00 00 00 00 00 00 00`) is the right fill: docs/44 §5.2.1 records it
+    // as the selection in 56 of 56 songs, and `convertFf5SongToFf7` already carries the same identity
+    // fallback for the converted path. The per-song table does not carry a FIR column, so a song whose
+    // snapshot selected another set is a known limit of the ROM route (its own `.spc` carries the exact
+    // filter, and that route reads it). A zeroed filter was never a defensible default.
+    spc[kDsp + 0x0F] = 0x7F;  // FIR0 = identity tap
+    for (std::size_t tap = 1; tap < 8; ++tap) {
+      spc[kDsp + 0x0F + tap * 0x10] = 0x00;  // FIR1..FIR7 = 0
+    }
   }
 
   base::Result<std::vector<std::uint8_t>> out;
@@ -265,7 +282,19 @@ base::Result<akseq::codec::akao::Sequence> decodeFf5RomSongToFf7(
   // them.
   auto spc = buildFf5SpcFromRom(rom, kFf5RomSongs[songIndex]);
   if (!spc.ok()) return failed<akseq::codec::akao::Sequence>(spc.error.code, spc.error.detail);
-  return decodeFf5SpcToFf7(*spc, options);
+  auto converted = decodeFf5SpcToFf7(*spc, options);
+  if (!converted.ok()) return converted;
+  // THE PROVENANCE OF THIS ECHO STATE IS NOT A CAPTURE, and the export path depends on saying so.
+  // `decodeFf5SpcToFf7` reads a snapshot's DSP block and tags the state "FF5 snapshot DSP registers", which
+  // is true for a real `.spc` — but THIS image was synthesised from the per-song table, so its FIR is the
+  // identity fallback rather than this song's filter. The output encoders TRUST a snapshot-derived source
+  // and write it into the exported file; for a ROM import that would replace the user's own snapshot's
+  // measured echo with a default. The retag makes the writer keep the base DSP block instead (docs/87 §6,
+  // the echo trust rule). Playback still uses the values below — they are the measured per-song echo.
+  converted.value.snesEcho.source =
+      "FF5 ROM-import echo state from the per-song cartridge table (synthesised snapshot, identity FIR; "
+      "docs/44 5.2.1)";
+  return converted;
 }
 
 }  // namespace akseq::codec::snes

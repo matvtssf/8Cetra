@@ -170,6 +170,11 @@ void SnesEcho::step(std::int32_t voiceLeft, std::int32_t voiceRight) noexcept {
   wetLeft_ = static_cast<std::int16_t>(std::clamp((echoLeft * volume_) >> 7, -32768, 32767));
   wetRight_ = static_cast<std::int16_t>(std::clamp((echoRight * volume_) >> 7, -32768, 32767));
 
+  // Telemetry: a step that produced a non-zero wet return while the unit is enabled. Recorded even when
+  // enabled (`processedSteps`) so "the unit is running but routed to silence" is distinguishable.
+  ++processedSteps_;
+  if (enabled_ && (wetLeft_ != 0 || wetRight_ != 0)) ++audibleSteps_;
+
   if (enabled_) {
     // `echo_input = EchoVoices + ((sum * EFB) SAR 7)`, then `AND FFFEh` before it is written. The add is
     // clamped rather than wrapped: the hardware page documents the mask but not the wrap, and a wrapping

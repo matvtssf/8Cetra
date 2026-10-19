@@ -350,6 +350,12 @@ class Player {
   }
   // The policy this Player is running, so a caller can say which mode the meters reflect.
   [[nodiscard]] config::ChannelAllocation allocationPolicy() const noexcept { return allocationPolicy_; }
+  // A CHECK SEAM: which effects this Player is running and whether they produced output. The Song List
+  // preview sandbox is a Player the SHELL constructs, so "the preview plays no echo" can be a fact about the
+  // model (state absent), about the render (present but never audible - no routing send, or zero volume) or
+  // about the shell (a Player built without the model's state). The preview check reads this to tell them
+  // apart; nothing in the render path branches on it.
+  [[nodiscard]] std::string effectsDebugSummary() const;
 
   // WHICH CHIP VOICE A TRACK'S OVERLAY LAYER TOOK, or kNoOverlayVoice when it has none. The index is
   // allocated at runtime, so a caller - a test, or a future indicator - cannot know it in advance.

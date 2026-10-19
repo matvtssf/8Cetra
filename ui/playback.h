@@ -359,6 +359,13 @@ class Playback {
   // in the song list ... are not previewing music" - is a silence report, so the check that verifies the
   // fix has to measure sound, not a flag.
   [[nodiscard]] int debugRenderSandboxPeak(int frames);
+  // A CHECK HOOK: what the sandbox preview's Player says about its effects ("snesEcho[...] psxReverb[...]"),
+  // or "(no sandbox player)". The preview Player is constructed by the shell, so this is how a check tells
+  // "the model carries no echo" apart from "the echo is present but never audible" - the user's "the preview
+  // sandbox ... is not playing the echo" report needs those separated before a fix is chosen.
+  [[nodiscard]] std::string debugSandboxEffectsSummary();
+  // The same for the loaded song's Player, so a preview can be compared with the transport that plays it.
+  [[nodiscard]] std::string debugLiveEffectsSummary() const;
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     return player_ ? player_->liveGainOfTrack(track) : -1;
   }

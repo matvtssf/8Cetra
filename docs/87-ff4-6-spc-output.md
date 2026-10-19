@@ -211,3 +211,62 @@ was then driven directly, not the build tree:
 Earlier in the same round, `build-ui` itself (the binary the development tree runs) measured: full ctest
 **110/110 passed, 0 failed**, **zero warnings**, `tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**.
 The tree state is otherwise unchanged from commit `4904c9b`.
+
+## 7. Corrections after the user's review (2026-10-18, same day)
+
+### 7.1 A same-system import must not open the mapping modal — FF4/FF5/FF6 included
+
+The user, after the round: *"why is the map modal popping up when an input and output driver match? it
+doesn't do that for FF7, it shouldn't do that for FF4/5/6/8/9."*
+
+**FF8/FF9 already did this** (`docs/86` §3.0's translation controller: `sourceMatchesTarget` ⇒ skip; measured
+in this build: `mapping modal: skipped: FF8 -> FF8 needs no translation (PASS)` and the same for FF9). The
+SNES modal is a DIFFERENT dialog and asked unconditionally; it now takes the same decision through ONE
+predicate, `MainWindow::snesImportNeedsInstrumentMapping(source)`, which asks the registry's own rule
+(`outputTargetForLoadedSong(source) != source`). All three import paths use it, and when it is skipped the
+import keeps the song's own program numbers AND its own bank — that IS "no translation", and it is what makes
+the exported `.spc` address the right sample slots.
+
+Measured headlessly (`--report` prints the decision; `--selftest-snes-modal` asserts it):
+
+| Input | Target | Decision | Where |
+|---|---|---|---|
+| FF5 `.spc` | ff5 (own writer) | `spc-mapping: skipped: FF5 -> FF5 needs no translation (PASS)` | `--spc FF5SNES/101… --report` |
+| FF4 ROM | ff4 | `snes-mapping: skipped: FF4 -> FF4 needs no translation (PASS)` | `--rom FF4… --snes-song 1 --report` |
+| FF6 ROM | ff6 | `snes-mapping: skipped: FF6 -> FF6 needs no translation (PASS)` | `--rom FF6… --snes-song 0 --report` |
+| FF4 ROM, forced `--output-driver ff7` | ff7 | `shown: cross-system translation to ff7 needs instrument mapping` | same, plus the flag |
+| FF8 PSF / FF9 PSF | ff8/ff9 | `skipped: FF8/FF9 -> … needs no translation (PASS)` | `--selftest-ui` |
+
+`--selftest-snes-modal` was rewritten to the new rule and passes on both the FF4 and FF6 ROMs: **same-system
+imports asked 0 times, forced cross-system imports asked exactly once per import, with an empty mapping at
+each ask** (`mapping latch check: same-system asks per import: 0 0; cross-system asks per import: 1 1; … PASS`).
+
+### 7.2 The FF5 preview sandbox's echo was wired but silent
+
+The user: *"the preview sandbox for the song info is not playing the echo."* The Song List's preview branches
+are Players the shell builds, so a check now prints BOTH the audio peak and the Player's own effect account
+(`Player::effectsDebugSummary`): is an S-DSP echo present/enabled, and did it ever produce a NON-ZERO wet
+sample (`SnesEcho::audibleSteps`)? Measured before the fix:
+
+```
+songlist preview ff4: peak=19355 effects snesEcho[present,enabled,steps=63999,audible=61403,volume=70] PASS
+songlist preview ff5: peak= 5581 effects snesEcho[present,enabled,steps=63999,audible=0,volume=50]  FAIL
+songlist preview ff6: peak= 5534 effects snesEcho[present,enabled,steps=63999,audible=61330,volume=50] PASS
+```
+
+**Cause, measured:** the FF5 ROM import synthesises its snapshot with `buildFf5SpcFromRom`, which wrote
+EDL/EVOL/EON/EFB but left the eight **FIR registers zeroed** — and an all-zero FIR multiplies the echo buffer
+by zero, so the unit ran for every step and returned silence. The fix writes the identity FIR
+(`7F 00 …`, the set docs/44 §5.2.1 selects in 56 of 56 songs; the same fallback the converted path already
+carries). After it: `ff5 … audible=58005 … PASS: the SNES preview plays the song's S-DSP echo`, and all four
+preview branches pass (`--selftest-songlist-preview`). FF7/FF8/FF9 previews report
+`snesEcho[absent] psxReverb[enabled,songOn=1]` — their effect is the PS1 reverb, which is what the rename
+calls Echo.
+
+The same change retags the FF5 ROM route's `SnesEchoState.source` (it was borrowing the *"FF5 snapshot DSP
+registers"* provenance of a real `.spc`): the output encoder's echo-trust rule would otherwise have written a
+synthesised identity FIR over the user's own snapshot's measured filter during an export. A ROM import now
+keeps the base snapshot's DSP block on export, as §6.4 (6) requires.
+
+**Verification after both corrections:** full ctest still **110/110 passed**, `tools/selftests_all.ps1`
+**10 run, 0 failed, 0 skipped** (the extended preview check included), and the two headless report lines above.
