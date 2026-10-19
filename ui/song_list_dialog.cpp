@@ -483,9 +483,17 @@ void SongListDialog::onRowChanged(int row) {
   }
 
   if (mode_ == Mode::Rom) {
-    // FF4/FF5/FF6 have no output writer yet, so the lowest target (ff7) is the default — the same rule as
-    // the NES row above and the shell's helper (docs/86).
-    suggestOutputDriver("ff7");
+    // THE SONG'S OWN WRITER IS THE DEFAULT TARGET, and this row used to be wrong about it. FF4/FF5/FF6 had
+    // no output writer when it was written, so it hard-coded the lowest target (ff7) with a comment that
+    // said so; the SPC round then gave those drivers their own writers, and the combo kept suggesting FF7
+    // for FF4 music -- the user's "I still opened FF4 music and it default targets to FF7 ... it needs to
+    // default target to its own output equivalent". `outputTargetForSource` IS the registry rule the shell
+    // applies on load, so the suggestion and the session target cannot disagree. A game with no writer
+    // (the NES rows) still resolves to the lowest target, which is what that branch above asks for.
+    const std::string romTarget =
+        romDriverId_.empty() ? std::string("ff7")
+                             : std::string(akseq::driver::outputTargetForSource(romDriverId_)->id());
+    suggestOutputDriver(romTarget);
     lastParsedRow_ = row;
     // Everything a ROM song can say is already in the entry the codec read; no parse is needed.
     if (row >= static_cast<int>(romSongs_.size())) return;
