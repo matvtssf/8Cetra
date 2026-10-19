@@ -139,7 +139,7 @@ cross-converting echo between SNES games.
   with the driver-base row and OK disabled until a base; `--shot-dialog export:ff7` shows the unchanged PSF
   modal.
 
-![The Export modal on an FF4 target: SPC tab, SPC sentence, driver-base row](images/export-spc-modal.png)
+![The Export modal on an FF4 target, from the packaged binary: SPC tab and sentence, and the "Driver base (.spc)" row pre-filled with the base supplied by 8Cetra so OK is already enabled](images/export-spc-modal.png)
 
 ![The same modal on a PS1 writer: PSF tab and sentence unchanged](images/export-psf-modal.png)
 
