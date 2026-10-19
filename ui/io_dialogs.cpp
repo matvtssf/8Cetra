@@ -1470,7 +1470,13 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // `spu_reverb.h` table, plus the "none" entry the Songs tab's own Reverb modal offers, so the two places a
   // user can set this cannot name a preset differently. Only built when the caller asks for it: -1 means the
   // FF4 mapping modal gains nothing, which is the user's "ONLY FOR FF123".
-  if (reverbChoice_ >= 0) {
+  //
+  // NOT IN TARGET-BANK MODE. When the OUTPUT column is a SNES driver's own bank (FF4/FF5/FF6), the echo is that
+  // driver's hardwired S-DSP setting (`codec::snes::reverbToEcho`: FF4 EDL 5/EFB 0x46, FF5/FF6 EDL 5/EFB 0x64,
+  // EVOL 0x19, identity FIR) and `Playback::load` applies it in place of the PS1 reverb. Offering a PS1 reverb
+  // preset here would claim the FF4 path uses "Hall", which is exactly the driver-fidelity confusion this round
+  // removed from the Export modal. The row is therefore hidden rather than repurposed.
+  if (reverbChoice_ >= 0 && !targetBankOutput_) {
     auto* reverbRow = new QHBoxLayout();
     reverbRow->setContentsMargins(12, 0, 12, 6);
     auto* reverbLabel = new QLabel(QString::fromStdString(akseq::loc::tr("map.reverb")), this);
