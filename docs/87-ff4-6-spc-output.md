@@ -155,12 +155,12 @@ round brief named, and prints the table).
 
 ### 6.3 The UI, looked at
 
-`shots/round87/ff7-song-ff5-target.png` — an FF7 song with the FF5 target: `ARAM SNES/SFC 487K / 64K
+`docs/images/ff5-target-hardware-limits.png` — an FF7 song with the FF5 target: `ARAM SNES/SFC 487K / 64K
 (761%)` with the used figure and percentage red and the limit normal, and VU strips 9–24 red while 1–8
-stay grey. `shots/round87/export-limit.png` — the warning modal: "Cannot export this song as it is", the
+stay grey. `docs/images/snes-export-limit-modal.png` — the warning modal: "Cannot export this song as it is", the
 8-channel/16-track sentence, the over-budget 487K/64K sentence, and the default-off consolidate option.
 `shots/ui-limits-*.png` (ui-limits workstream) add the real `.spc` load path, the Songs-tab card and the
-yellow near-limit state. The Echo rename is looked at in `shots/final_en/reverb.png` / `final_ja/reverb.png`
+yellow near-limit state. The Echo rename is looked at in `docs/images/echo-preset-en.png` / `echo-preset-ja.png`
 ("Echo preset" / "エコー プリセット").
 
 ### 6.4 Honest limits
@@ -193,3 +193,21 @@ yellow near-limit state. The Echo rename is looked at in `shots/final_en/reverb.
    `OutputRequest::programMap`. A cross-system export (FF7 song → FF5 writer) has no such map and warns.
 9. **Echo FIR order**: `SnesEchoState::fir[0]` is register `$0F` (`docs/31` §2 prints "coeff 7..0"); the
    shared reader fills it in register order and the tests pin it.
+
+### 6.5 The packaged binary
+
+`tools/package_dist.ps1 -BuildDir build-ui` rebuilt, re-ran the bar against the archive contents and
+packaged **`dist/8Cetra-4904c9b-win64.zip`** (15.2 MB, SHA-256
+`A4196CD3404DAB5D392A1AB02BAF0A026CB6C6623EDD93CF8EF943F714C19903`). The **shipped** `dist/8Cetra/8Cetra.exe`
+was then driven directly, not the build tree:
+
+* `--spc "FF5SNES/101 Ahead on our Way.spc" --export-psf <out>.spc` → exit 0, a **65,920-byte** file,
+  report `driver=ff5 form=spc` / `converted=1346 dropped=2` / "8 track(s), 1600 note(s), built on the
+  66,156-byte unedited snapshot (driver and samples kept)" — i.e. the feature the user asked for works in
+  the binary the package ships.
+* `--selftest-ui` → exit 0, `ui self-test: PASS` (the effect-rack check this round repaired).
+* The packager's own bar: `--locale en|ja --ui-strings` 65 of 65 both, `--selftest-ui` PASS.
+
+Earlier in the same round, `build-ui` itself (the binary the development tree runs) measured: full ctest
+**110/110 passed, 0 failed**, **zero warnings**, `tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**.
+The tree state is otherwise unchanged from commit `4904c9b`.
