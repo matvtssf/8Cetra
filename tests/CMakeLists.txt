@@ -1113,6 +1113,15 @@ target_link_libraries(ff4_free_space PRIVATE akseq_core)
 target_compile_options(ff4_free_space PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME ff4_free_space COMMAND ff4_free_space)
 
+# THE IMPORTED-SNES ARAM FIGURE: the source BRR bytes, not the encoded PSX copies (user report, 2026-10-19).
+# Fixture-gated on the FF4 ROM; exits 3 without it.
+add_executable(ff4_sample_bytes ff4_sample_bytes.cpp)
+target_link_libraries(ff4_sample_bytes PRIVATE akseq_core)
+target_compile_options(ff4_sample_bytes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff4_sample_bytes PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME ff4_sample_bytes COMMAND ff4_sample_bytes)
+set_tests_properties(ff4_sample_bytes PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 (AKAO SNES V3) .spc OUTPUT ENCODER (docs/87 Section 6, the round brief's acceptance list).
 # Four real snapshots (Ahead on our Way, The Battle, The Silent Beyond, A New Origin) are decoded with the
 # project's own importer, exported back into the SAME snapshot through exportSnesSpc("ff5", ...), and the

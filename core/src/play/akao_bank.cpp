@@ -2021,6 +2021,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     articulation.unityKey = row.unityKey - articulationShift.semitones;
     articulation.fineTuneCents = row.fineTuneCents + row.loopPitchCorrectionCents + articulationShift.cents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
+    articulation.sourceBrrBytes = static_cast<std::uint32_t>(row.brrBytes);
     row.spuLoop = articulation.spuLoop;
 
     result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(),
@@ -2652,6 +2653,7 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     art.unityKey = tuningUnityKey[static_cast<std::size_t>(i)] - rateShift.semitones;
     art.fineTuneCents = tuningFineCents[static_cast<std::size_t>(i)] + rateShift.cents;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
+    art.sourceBrrBytes = snes::kFf5LibrarySamples[i].lengthBytes;
     if (isLooped) {
       ++looped;
     }
@@ -3120,6 +3122,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     AkaoArticulation art;
     art.spuStart = artStart;
     art.spuLoop = artLoop;
+    art.sourceBrrBytes = s.lengthBytes;
     // FF6'S OWN DEFAULT ENVELOPE, READ FROM THE ROM -- NOT FF4's, AND NOT A GUESS AT THE RUNTIME TABLE.
     //
     // `$DC ProgChange` (ARAM $1502) reads `!$1A80+y`/`!$1A81+y` with `y = 2*program` and writes those straight

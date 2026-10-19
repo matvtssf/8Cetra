@@ -57,6 +57,11 @@ struct AkaoArticulation {
   std::array<std::uint8_t, 8> adsrFields{};
   int unityKey = 72;           // the key that plays the sample at its natural rate
   int fineTuneCents = 0;       // residual tuning, in cents
+  // THE BYTES THIS SAMPLE OCCUPIES IN ITS SOURCE IMAGE: the BRR size a Super Famicom bank row was read from
+  // (0 for samples that did not come from a cartridge/snapshot, e.g. synthesized banks). The player never reads
+  // it; the ARAM meter does, and that is the user's rule of 2026-10-19 - an imported SNES song's memory figure
+  // is the space its ORIGINAL BRR samples take, not the (larger) 44.1 kHz PSX-ADPCM copies this build plays.
+  std::uint32_t sourceBrrBytes = 0;
   // THE RATE THIS ARTICULATION'S SAMPLE BYTES ARE STORED AT, in Hz. 44100 (the SPU's own) for every bank
   // read out of a PSF image and for FF4's and FF5's builds, which resample to it.
   //

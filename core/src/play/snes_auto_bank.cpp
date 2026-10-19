@@ -456,6 +456,7 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
 
     AkaoArticulation art;
     art.spuStart = cursor;
+    art.sourceBrrBytes = record.lengthBytes;
     art.spuLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
     // THE AKAO FAMILY'S NEUTRAL ENVELOPE. FF4's note-on pair is ADSR1 $FF / ADSR2 $E0 and FF6's cartridge carries
     // the same pair as its per-program default (ROM 0x05203A) -- so this is the family's default, not one game's

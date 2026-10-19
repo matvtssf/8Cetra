@@ -15613,6 +15613,10 @@ void MainWindow::aramFillSamples(AramFigures& out) const {
   struct UsedSample {
     const akseq::play::AkaoSampleCollection* collection = nullptr;
     std::uint32_t start = 0;
+    // THE SAMPLE'S ORIGINAL BRR SIZE when the bank came from a cartridge or a snapshot. The user's rule
+    // (2026-10-19): an imported SNES song's figure is the space its own BRR samples occupy, not the larger
+    // 44.1 kHz PSX-ADPCM copies this build plays them through. Zero for banks with no source image.
+    std::uint32_t brrBytes = 0;
   };
   std::vector<UsedSample> usedSamples;
   for (const std::int32_t program : programs) {
@@ -15626,14 +15630,23 @@ void MainWindow::aramFillSamples(AramFigures& out) const {
     }
     const auto* collection = bank->collectionForArticulation(art);
     const std::uint32_t start = bank->articulations[art].spuStart;
+    const std::uint32_t brrBytes = bank->articulations[art].sourceBrrBytes;
     const bool seen = std::any_of(usedSamples.begin(), usedSamples.end(), [&](const UsedSample& s) {
       return s.collection == collection && s.start == start;
     });
-    if (!seen) usedSamples.push_back(UsedSample{collection, start});
+    if (!seen) usedSamples.push_back(UsedSample{collection, start, brrBytes});
   }
   out.songArticulations = static_cast<int>(usedSamples.size());
 
   for (const UsedSample& used : usedSamples) {
+    // THE SONG'S OWN BRR BYTES WIN WHEN THE BANK CARRIES THEM. The encoded PSX copies are larger than the
+    // BRR they came from (FF4's 22-sample library re-encodes to 150,208 bytes against a 4,080-byte song
+    // region), and quoting those made an FF4 import read "96 KiB used of 64 KiB" although the song's own
+    // samples fit comfortably. The bank row records what the source image held, so the meter can quote it.
+    if (used.brrBytes > 0) {
+      out.samples += static_cast<long long>(used.brrBytes);
+      continue;
+    }
     // THE EXTENT IS THE GAP TO THE NEXT DISTINCT SAMPLE ADDRESS IN THE SAME SECTION, or the section's own end
     // for the last one — the bank lays samples out contiguously, so there is no length field to read.
     std::uint32_t end = bank->spuDest + static_cast<std::uint32_t>(bank->sampleSize);
