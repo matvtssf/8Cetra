@@ -41,6 +41,8 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_import_driver.h"
 #include "akseq/codec/snes/akao_snes_v1.h"       // decodeSpcToFf7, SnesConvertOptions, the .spc layout
+#include "akseq/codec/snes/akao_snes_v3_convert.h"  // decodeFf5SpcToFf7
+#include "akseq/codec/snes/akao_snes_v3_rom.h"      // kFf5RomSongs (the FF5 ROM title table)
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // Ff6ConvertOptions
 #include "akseq/codec/snes/akao_snes_v4_rom.h"      // decodeFf6RomSongToFf7
 #include "akseq/codec/snes/ff6_spc_encode.h"        // decodeFf6SpcToFf7
@@ -54,6 +56,9 @@
 
 #ifndef AKSEQ_FF4_DIR
 #error "AKSEQ_FF4_DIR is not defined: build this test through CMake (tests/CMakeLists.txt)"
+#endif
+#ifndef AKSEQ_FF5_DIR
+#error "AKSEQ_FF5_DIR is not defined: build this test through CMake (tests/CMakeLists.txt)"
 #endif
 #ifndef AKSEQ_FF6_DIR
 #error "AKSEQ_FF6_DIR is not defined: build this test through CMake (tests/CMakeLists.txt)"
@@ -385,6 +390,52 @@ void testMechanismSnapshotRoute() {
 }
 
 // =============================================================================
+// 1b. MECHANISM: THE SAME ROUTE WITH FF5 AS THE TARGET DRIVER
+// =============================================================================
+//
+// FF5's base snapshot keeps its song samples in directory slots 32..41 (docs/44 section 6), so an FF6 source
+// slot number in that range is kept IDENTITY-remapped rather than reassigned -- the user's "at the source
+// sample-slot numbers when possible". This is the mechanism half of the FF5 target; the real-cartridge half is
+// in `testRealCartridges`.
+void testFf5TargetMechanism() {
+  const auto targetBytes = snes::suppliedSnesExportBase("ff5");
+  const auto sourceBytes = snes::suppliedSnesExportBase("ff6");
+  auto target = snes::SpcSnapshot::fromBytes(targetBytes);
+  auto source = snes::SpcSnapshot::fromBytes(sourceBytes);
+  check(target.ok() && source.ok(), "a supplied FF5/FF6 export base is not a valid .spc");
+  if (!target.ok() || !source.ok()) return;
+  const std::vector<int> programs{32, 33, 34};
+  const Sequence song = makeSequence(programs);
+  akseq::play::SnesTransplantOptions options;
+  options.targetDriverId = "ff5";
+  options.sourceGameId = "ff6";
+  options.sourceImage = sourceBytes;
+  options.sourceImageKind = "spc";
+  const auto transplant = akseq::play::transplantSnesSamples(targetBytes, song, options);
+  check(transplant.ok(), "the ff6 snapshot -> ff5 base transplant was refused: " + transplant.error);
+  if (!transplant.ok()) return;
+  check(transplant.remappedSlots == 0, "FF5 target slots 32..41 should have kept their source slot numbers");
+  auto out = snes::SpcSnapshot::fromBytes(transplant.baseSpc);
+  check(out.ok(), "the FF5-target transplanted base is not a valid .spc");
+  if (!out.ok()) return;
+  const auto sourceAram = source.value.aram();
+  const auto outAram = out.value.aram();
+  for (const int program : programs) {
+    const DirEntry sourceEntry = readDirEntry(source.value, program);
+    const std::vector<std::uint8_t> expected = walkBrr(sourceAram, sourceEntry.start);
+    const auto mapped = transplant.programMap.find(program);
+    check(mapped != transplant.programMap.end(), "an FF5-target program has no target slot");
+    if (mapped == transplant.programMap.end()) continue;
+    check(mapped->second == program, "an FF5-target program did not keep its source slot number");
+    const DirEntry entry = readDirEntry(out.value, mapped->second);
+    const std::vector<std::uint8_t> actual = walkBrr(outAram, entry.start);
+    check(actual == expected, "an FF5-target slot does not hold the source sample's original BRR payload");
+  }
+  std::printf("mechanism (ff5 target): %zu sample(s) copied to the source slot numbers\n",
+              transplant.samples.size());
+}
+
+// =============================================================================
 // 2. THE BANK ROUTE: A SOURCE BANK THAT CARRIES ITS ROWS' IMAGE OFFSETS (FF4 -> FF6)
 // =============================================================================
 void testBankRouteAndSlotRemap() {
@@ -567,23 +618,67 @@ void testSameGameExportUntouched() {
 }
 
 // =============================================================================
+// HELPERS FOR THE REAL-CARTRIDGE CASES
+// =============================================================================
+std::size_t countNoteEvents(const Sequence& sequence) {
+  std::size_t notes = 0;
+  for (const auto& track : sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.category == Category::Note) ++notes;
+    }
+  }
+  return notes;
+}
+
+// THE ACCEPTANCE ASSERTION, one place: every sample the transplant carried must sit at the exported
+// snapshot's directory entry for its target slot, byte for byte equal to the SOURCE image's payload. Returns
+// how many matched (the caller asserts that is all of them).
+std::size_t verifyTransplantedBytes(const akseq::play::SnesTransplantResult& transplant,
+                                    const snes::SpcSnapshot& exported,
+                                    std::span<const std::uint8_t> sourceImage,
+                                    const std::string& direction) {
+  const auto aram = exported.aram();
+  std::size_t matched = 0;
+  for (const akseq::play::SnesTransplantSample& sample : transplant.samples) {
+    if (static_cast<std::size_t>(sample.sourceOffset) + sample.bytes > sourceImage.size()) {
+      check(false, direction + ": the transplant's source range lies outside the source image");
+      continue;
+    }
+    const std::span<const std::uint8_t> expected(sourceImage.data() + sample.sourceOffset, sample.bytes);
+    const DirEntry entry = readDirEntry(exported, sample.targetSlot);
+    const bool same = static_cast<std::size_t>(entry.start) + sample.bytes <= aram.size() &&
+                      std::memcmp(aram.data() + entry.start, expected.data(), sample.bytes) == 0;
+    check(same, direction + ": exported slot " + dec(static_cast<std::size_t>(sample.targetSlot)) +
+                    " does not hold the SOURCE game's ORIGINAL BRR bytes for program " +
+                    dec(static_cast<std::size_t>(sample.program)));
+    if (same) ++matched;
+  }
+  return matched;
+}
+
+// =============================================================================
 // 5. END TO END ON THE REAL CARTRIDGES (fixture-gated)
 // =============================================================================
-//
 // FF6 -> FF4: decode a real FF6 ROM song with the SOURCE slot numbering (`replaceSoundbank`), build the real
 // FF6 bank, hand the model + bank + cartridge to the REGISTRY driver exactly as the shell does, and assert the
 // exported snapshot carries each used sample's ORIGINAL ROM BYTES at the directory entry the song addresses,
 // then re-imports through the FF4 decoder. ff4 -> ff6 is the same in reverse.
 void testRealCartridges() {
   std::vector<std::uint8_t> ff4Rom;
+  std::vector<std::uint8_t> ff5Rom;
   std::vector<std::uint8_t> ff6Rom;
   const bool haveFf4 =
       readFile(std::string(AKSEQ_FF4_DIR) + "/Final Fantasy IV (Japan).sfc", &ff4Rom);
+  const bool haveFf5 =
+      readFile(std::string(AKSEQ_FF5_DIR) + "/Final Fantasy V (Japan).sfc", &ff5Rom);
   const bool haveFf6 =
       readFile(std::string(AKSEQ_FF6_DIR) + "/Final Fantasy VI (Japan).sfc", &ff6Rom);
   if (!haveFf4 || !haveFf6) {
     std::printf("fixture section SKIPPED: the FF4/FF6 cartridges are not in the tree (fixtures are gitignored)\n");
     return;
+  }
+  if (!haveFf5) {
+    std::printf("fixture section: the FF5 cases are skipped (the FF5 cartridge is absent)\n");
   }
 
   // ---- FF6 -> FF4 ------------------------------------------------------------------------------------
@@ -795,6 +890,176 @@ void testRealCartridges() {
     std::printf("end to end ff4 -> ff6: %zu sample(s) matched byte-for-byte, %zu re-imported note(s)\n",
                 matched, rereadNotes);
   }
+
+  // ---- FF6 -> FF5 ------------------------------------------------------------------------------------
+  if (!haveFf5) {
+    // already reported above
+  } else {
+    int songIndex = -1;
+    for (std::size_t i = 0; i < snes::kFf6RomSongCount; ++i) {
+      if (std::strcmp(snes::kFf6RomSongs[i].title, "118 Gau") == 0) {
+        songIndex = static_cast<int>(i);
+        break;
+      }
+    }
+    check(songIndex >= 0, "the FF6 ROM table has no '118 Gau' row");
+    if (songIndex >= 0) {
+      snes::Ff6ConvertOptions convert;
+      convert.replaceSoundbank = true;
+      const auto model = snes::decodeFf6RomSongToFf7(ff6Rom, static_cast<std::size_t>(songIndex), convert);
+      check(model.ok(), "the FF6 source song did not decode for the FF5 target: " + model.error.detail);
+      std::string bankDetail;
+      std::shared_ptr<const akseq::play::AkaoBank> bank =
+          akseq::play::akaoSnesBankForImport("ff6", ff6Rom, {}, "118 Gau", &bankDetail);
+      check(bank != nullptr, "the FF6 bank builder refused the cartridge: " + bankDetail);
+      if (model.ok() && bank != nullptr) {
+        akseq::driver::OutputRequest request;
+        request.sequence = &model.value;
+        request.bank = bank.get();
+        request.sourceDriverId = "ff6";
+        request.driverBase = snes::suppliedSnesExportBase("ff5");
+        request.sourceSampleImage = ff6Rom;
+        request.sourceSampleKind = "rom";
+        request.sourceGameId = "ff6";
+        request.title = "ff6 -> ff5 cross-SNES transplant";
+        const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById("ff5");
+        check(writer != nullptr, "the ff5 output driver is not registered");
+        if (writer != nullptr) {
+          auto encoded = writer->encode(request);
+          check(encoded.ok(), "the ff6 -> ff5 driver encode was refused: " + encoded.error.detail +
+                                  "\ndiagnostics:\n" + joinDiagnostics(encoded.value.report.diagnostics));
+          if (encoded.ok()) {
+            check(encoded.value.bytes.size() == snes::kSpcSnapshotSize,
+                  "the ff6 -> ff5 export is not a full .spc snapshot");
+            check(contains(encoded.value.report.diagnostics, "cross-SNES sample transplant"),
+                  "the ff6 -> ff5 report does not mention the transplant");
+            akseq::play::TargetBakeResult baked =
+                akseq::play::bakeForTargetDriver(model.value, bank, "ff5", "ff6");
+            akseq::play::SnesTransplantOptions options;
+            options.targetDriverId = "ff5";
+            options.sourceGameId = "ff6";
+            options.sourceImage = ff6Rom;
+            options.sourceImageKind = "rom";
+            options.sourceBank = bank.get();
+            const auto transplant = akseq::play::transplantSnesSamples(
+                request.driverBase, baked.report.baked ? baked.sequence : model.value, options);
+            check(transplant.ok(), "the ff6 -> ff5 transplant behind the driver failed: " + transplant.error);
+            auto exportedSnapshot = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+            check(exportedSnapshot.ok(), "the ff6 -> ff5 export is not a valid .spc");
+            if (transplant.ok() && exportedSnapshot.ok()) {
+              const std::size_t matched =
+                  verifyTransplantedBytes(transplant, exportedSnapshot.value, ff6Rom, "ff6 -> ff5");
+              check(matched == transplant.samples.size(),
+                    "not every transplanted sample survived the ff6 -> ff5 driver encode");
+              const auto reread = snes::decodeFf5SpcToFf7(encoded.value.bytes);
+              check(reread.ok(), "the exported ff6 -> ff5 snapshot does not re-import through the FF5 "
+                                 "decoder: " + reread.error.detail);
+              std::size_t rereadNotes = 0;
+              if (reread.ok()) rereadNotes = countNoteEvents(reread.value);
+              check(rereadNotes > 0, "the re-imported ff6 -> ff5 snapshot has no notes");
+              std::printf("end to end ff6 -> ff5: %zu sample(s) matched byte-for-byte, %zu slot(s) remapped, "
+                          "%zu re-imported note(s)\n",
+                          matched, transplant.remappedSlots, rereadNotes);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- FF5 -> FF6 ------------------------------------------------------------------------------------
+  if (!haveFf5) {
+    // already reported above
+  } else {
+    // THE FF5 SOURCE IS THE SUPPLIED FF5 BASE (Ahead on our Way) DECODED WITH ITS SOURCE SLOT NUMBERS, and
+    // the FF5 bank comes from the cartridge: `akaoSnesBankForImport` needs the snapshot's title to find the
+    // per-song slot table, and the snapshot's own ID666 title omits the catalogue number the ROM table has.
+    const auto ff5BaseBytes = snes::suppliedSnesExportBase("ff5");
+    auto ff5Base = snes::SpcSnapshot::fromBytes(ff5BaseBytes);
+    check(ff5Base.ok(), "the supplied FF5 base is not a valid .spc");
+    if (ff5Base.ok()) {
+      const std::string snapshotTitle = ff5Base.value.title();
+      std::string matchedTitle;
+      for (const snes::Ff5RomSong& row : snes::kFf5RomSongs) {
+        const std::string_view tableTitle = row.title;
+        if (tableTitle == snapshotTitle) {
+          matchedTitle = std::string(tableTitle);
+          break;
+        }
+        if (tableTitle.size() > snapshotTitle.size() &&
+            tableTitle.substr(tableTitle.size() - snapshotTitle.size()) == snapshotTitle &&
+            tableTitle[tableTitle.size() - snapshotTitle.size() - 1] == ' ') {
+          matchedTitle = std::string(tableTitle);
+          break;
+        }
+      }
+      check(!matchedTitle.empty(), "the FF5 ROM song table has no row titled '" + snapshotTitle + "'");
+      if (!matchedTitle.empty()) {
+        std::string bankDetail;
+        std::shared_ptr<const akseq::play::AkaoBank> bank = akseq::play::akaoSnesBankForImport(
+            "ff5", ff5Rom, ff5BaseBytes, matchedTitle.c_str(), &bankDetail);
+        check(bank != nullptr, "the FF5 bank builder refused the cartridge/snapshot: " + bankDetail);
+        if (bank != nullptr) {
+          const auto model = snes::decodeFf5SpcToFf7(ff5BaseBytes);
+          check(model.ok(), "the FF5 source song did not decode: " + model.error.detail);
+          if (model.ok()) {
+            akseq::driver::OutputRequest request;
+            request.sequence = &model.value;
+            request.bank = bank.get();
+            request.sourceDriverId = "ff5";
+            request.driverBase = snes::suppliedSnesExportBase("ff6");
+            request.sourceSampleImage = ff5Rom;
+            request.sourceSampleKind = "rom";
+            request.sourceGameId = "ff5";
+            request.title = "ff5 -> ff6 cross-SNES transplant";
+            const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById("ff6");
+            check(writer != nullptr, "the ff6 output driver is not registered");
+            if (writer != nullptr) {
+              auto encoded = writer->encode(request);
+              check(encoded.ok(), "the ff5 -> ff6 driver encode was refused: " + encoded.error.detail +
+                                      "\ndiagnostics:\n" +
+                                      joinDiagnostics(encoded.value.report.diagnostics));
+              if (encoded.ok()) {
+                check(encoded.value.bytes.size() == snes::kSpcSnapshotSize,
+                      "the ff5 -> ff6 export is not a full .spc snapshot");
+                check(contains(encoded.value.report.diagnostics, "cross-SNES sample transplant"),
+                      "the ff5 -> ff6 report does not mention the transplant");
+                akseq::play::TargetBakeResult baked =
+                    akseq::play::bakeForTargetDriver(model.value, bank, "ff6", "ff5");
+                akseq::play::SnesTransplantOptions options;
+                options.targetDriverId = "ff6";
+                options.sourceGameId = "ff5";
+                options.sourceImage = ff5Rom;
+                options.sourceImageKind = "rom";
+                options.sourceBank = bank.get();
+                const auto transplant = akseq::play::transplantSnesSamples(
+                    request.driverBase, baked.report.baked ? baked.sequence : model.value, options);
+                check(transplant.ok(), "the ff5 -> ff6 transplant behind the driver failed: " +
+                                           transplant.error);
+                auto exportedSnapshot = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+                check(exportedSnapshot.ok(), "the ff5 -> ff6 export is not a valid .spc");
+                if (transplant.ok() && exportedSnapshot.ok()) {
+                  const std::size_t matched = verifyTransplantedBytes(transplant, exportedSnapshot.value,
+                                                                      ff5Rom, "ff5 -> ff6");
+                  check(matched == transplant.samples.size(),
+                        "not every transplanted sample survived the ff5 -> ff6 driver encode");
+                  const auto reread = snes::decodeFf6SpcToFf7(exportedSnapshot.value, snes::Ff6ConvertOptions{});
+                  check(reread.ok(), "the exported ff5 -> ff6 snapshot does not re-import through the FF6 "
+                                     "decoder: " + reread.error.detail);
+                  std::size_t rereadNotes = 0;
+                  if (reread.ok()) rereadNotes = countNoteEvents(reread.value);
+                  check(rereadNotes > 0, "the re-imported ff5 -> ff6 snapshot has no notes");
+                  std::printf("end to end ff5 -> ff6: %zu sample(s) matched byte-for-byte, %zu re-imported "
+                              "note(s)\n",
+                              matched, rereadNotes);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -802,6 +1067,7 @@ void testRealCartridges() {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the checks that already ran
   testMechanismSnapshotRoute();
+  testFf5TargetMechanism();
   testBankRouteAndSlotRemap();
   testRefusals();
   testSameGameExportUntouched();

@@ -1134,6 +1134,7 @@ target_link_libraries(snes_sample_transplant PRIVATE akseq_core)
 target_compile_options(snes_sample_transplant PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(snes_sample_transplant PRIVATE
     "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+    "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
     "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 add_test(NAME snes_sample_transplant COMMAND snes_sample_transplant)
 
