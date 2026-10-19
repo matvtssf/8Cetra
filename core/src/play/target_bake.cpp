@@ -501,6 +501,85 @@ DrumBakeResult bakeDrumModeAsSequence(codec::akao::Sequence& baked, const AkaoBa
   return result;
 }
 
+// =====================================================================================================
+// FF4's GAIN ENVELOPES, AS THE TARGET DRIVER'S ADSR COMMANDS (the reverse of the FF4-target bake)
+// =====================================================================================================
+//
+// MEASURED SYMPTOM THIS FIXES (2026-10-19): an FF4 song baked for FF6 reported "adsr=0 releaseKept=0", i.e.
+// nothing was carried, so the exported V4 file used V4's own per-instrument table and did not sound like the
+// FF4 instrument. FF4's sequence has no ADSR command at all -- the shape lives in the hardware GAIN envelope
+// and the `$DC` level program -- so the only faithful source of truth for the target is the SOURCE BANK's
+// articulation, which the FF4 bank builder already calibrates as the measured GAIN -> PSX-ADSR approximation
+// (`ff4InstrumentAdsrFields` + `kPsxSustainRateForGainRate`, docs/45). This rule copies that approximation
+// into the target driver's own ADSR field commands:
+//
+//     0xAD attack rate                  <- adsrFields[0]
+//     0xAE decay rate                   <- adsrFields[1]
+//     0xAF sustain level                <- adsrFields[2]
+//     0xB1 sustain rate                 <- adsrFields[3]
+//
+// THE ONE-OPERAND FORMS RATHER THAN 0xB0: V3's converter packs decay+sustain into `0xB0` with the sustain
+// LEVEL as the second operand, while V4's encoder reads `0xB0`'s second operand as the sustain RATE -- the two
+// targets disagree about the same model command. The single-field forms (`0xAE`, `0xAF`) have ONE meaning in
+// both encoders, so that is what this rule writes.
+//
+// THE COMMANDS GO IMMEDIATELY AFTER EACH ProgramChange. That position is load-bearing: V3's `$EA` and V4's
+// `$DC` handlers REGENERATE the target's own per-instrument envelope when they run, so an ADSR command placed
+// BEFORE the program change would be overwritten by the table; placed after it, it overrides the table with
+// FF4's shape. The command is written at the program change's tick, which is also where the note that uses
+// the instrument starts.
+//
+// WHAT IT DOES NOT INVENT: FF4's GAIN RELEASE has no V3/V4 operand (the S-DSP's release is the hardwired
+// KOFF), so no release event is written and the report says so. The bank is not modified.
+int bakeFf4EnvelopesAsAdsr(codec::akao::Sequence& baked, const AkaoBank* bank, TargetBakeReport& report) {
+  if (bank == nullptr || bank->articulations.empty()) {
+    report.diagnostics.push_back(
+        "GAIN -> ADSR bake: no source bank was supplied, so FF4's GAIN-derived instrument envelopes cannot be "
+        "written into the target's ADSR commands; the exported file will use the target driver's own "
+        "per-instrument table");
+    return 0;
+  }
+  int commandsWritten = 0;
+  int instrumentsWritten = 0;
+  for (codec::akao::Track& track : baked.tracks) {
+    std::vector<codec::akao::Event> rebuilt;
+    rebuilt.reserve(track.events.size() + 8);
+    for (codec::akao::Event& event : track.events) {
+      const bool isProgramChange = event.opcode == 0xA1;
+      const int tick = event.tick;
+      const int program = isProgramChange ? static_cast<int>(event.raw[0]) : -1;
+      rebuilt.push_back(std::move(event));
+      if (!isProgramChange) continue;
+      const std::size_t articulation = bank->articulationForProgram(program);
+      if (articulation >= bank->articulations.size()) continue;
+      const std::array<std::uint8_t, 8>& fields = bank->articulations[articulation].adsrFields;
+      const auto emit = [&rebuilt, &commandsWritten, tick](std::uint8_t opcode, const char* mnemonic,
+                                                           std::uint8_t a, std::uint8_t b,
+                                                           std::uint8_t operandBytes) {
+        codec::akao::Event command;
+        command.opcode = opcode;
+        command.category = codec::akao::Category::Control;
+        command.mnemonic = mnemonic;
+        command.tick = tick;
+        command.operandBytes = operandBytes;
+        command.raw[0] = a;
+        command.raw[1] = b;
+        rebuilt.push_back(std::move(command));
+        ++commandsWritten;
+      };
+      emit(0xAD, "AdsrAttackRate", fields[0], 0, 1);
+      emit(0xAE, "AdsrDecayRate", fields[1], 0, 1);
+      emit(0xAF, "AdsrSustainLevel", fields[2], 0, 1);
+      emit(0xB1, "AdsrSustainRate", fields[3], 0, 1);
+      ++instrumentsWritten;
+    }
+    track.events = std::move(rebuilt);
+  }
+  report.gainToAdsrEvents += commandsWritten;
+  report.gainToAdsrInstruments += instrumentsWritten;
+  return commandsWritten;
+}
+
 }  // namespace detail
 
 // =====================================================================================================

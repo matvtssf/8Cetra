@@ -1240,6 +1240,23 @@ target_compile_options(target_bake PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-
 add_test(NAME target_bake COMMAND target_bake)
 set_tests_properties(target_bake PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE ENVELOPE DIRECTION CONVERSIONS (the user's 2026-10-19 requirement: "convert the ADSR to GAIN when
+# converting from FF5 or higher to FF4. Also remember to convert from GAIN to ADSR when converting from FF4 to
+# other drivers"). The ADSR -> GAIN direction is the FF4-target bake, asserted to be NAMED. The GAIN -> ADSR
+# direction is the new one: an FF4 source's bank-carried GAIN envelope is written as the FF5/FF6 target's own
+# ADSR field commands after every program change, verified against the source bank with a MUTATION CONTROL (a
+# changed bank field changes exactly that command), and re-imported from the exported .spc through the target
+# decoder. Fixture-gated on the three cartridges; exits 3 (CTest SKIP) without them.
+add_executable(target_bake_gain_to_adsr target_bake_gain_to_adsr.cpp)
+target_link_libraries(target_bake_gain_to_adsr PRIVATE akseq_core)
+target_compile_options(target_bake_gain_to_adsr PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(target_bake_gain_to_adsr PRIVATE
+    "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+    "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME target_bake_gain_to_adsr COMMAND target_bake_gain_to_adsr)
+set_tests_properties(target_bake_gain_to_adsr PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE HEX VIEWER'S DATA MODEL (core/include/akseq/hexdoc/hex_document.h). FIXTURE-FREE: every
 # input (a hand-built AKAO image, a serialized PSF, a synthetic .spc/iNES/SNES image) is built in
 # the test, so a machine with no FF7PSF/FF5SNES still runs it. It is a GATE on the user's request

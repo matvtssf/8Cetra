@@ -137,6 +137,22 @@ struct PercussionRow {
                                                     const AkaoBank* bank,
                                                     TargetBakeReport& report);
 
+// --- FF4's GAIN envelopes, as the target driver's ADSR commands --------------------------------------
+//
+// THE REVERSE OF THE FF4-TARGET BAKE. FF4's instruments carry a GAIN envelope and its sequence has NO ADSR
+// command at all, so an FF4 source model reaches an FF5/FF6 writer with no envelope information: V3/V4 would
+// apply their own per-instrument tables and the exported file would not sound like the FF4 instrument. This
+// rule rewrites the SOURCE BANK's measured GAIN->PSX-ADSR approximation (each articulation's `adsrFields`,
+// which the FF4 bank builder calibrates from docs/45) into the target's own ADSR field commands -- attack,
+// decay+sustain and sustain-rate -- immediately after every ProgramChange, so the target's command handlers
+// override its table with FF4's shape. The release has no V3/V4 operand (the S-DSP's release is the fixed
+// KOFF), so it is not invented; the report names that and counts what was written.
+//
+// Called by the FF5/FF6 rule files when `sourceDriverId == "ff4"`. Returns the number of commands written and
+// fills `report.gainToAdsrEvents` / `report.gainToAdsrInstruments`. A null bank writes nothing and says so.
+[[nodiscard]] int bakeFf4EnvelopesAsAdsr(codec::akao::Sequence& baked, const AkaoBank* bank,
+                                         TargetBakeReport& report);
+
 // --- diagnostics --------------------------------------------------------------------------------------
 [[nodiscard]] std::string eventClassName(std::uint8_t opcode);
 // report.droppedEvents += count and one diagnostic line naming the class and its count.

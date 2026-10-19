@@ -291,6 +291,29 @@ TargetBakeResult bakeFf6Sequence(const codec::akao::Sequence& sequence,
                          0xFE,  // Measure
                      });
 
+  // 3b. FF4's GAIN ENVELOPES AS V4 ADSR COMMANDS (the reverse of the FF4-target GAIN bake).
+  //
+  // The user, 2026-10-19: "remember to convert from GAIN to ADSR when converting from FF4 to other drivers".
+  // FF4's sequence has no ADSR command at all (the shape is the hardware GAIN envelope), so before this rule
+  // an FF4 song baked for FF6 reported "adsr=0 releaseKept=0" and the exported file used V4's own
+  // per-instrument table. The SOURCE BANK's articulation carries the measured GAIN -> PSX-ADSR approximation;
+  // the shared rule writes it as explicit V4 ADSR field commands right after each $DC program change, so the
+  // handler's table is overridden before the note starts.
+  // PLACED BEFORE STEP 4 so the inserted events get their offsets renumbered with everything else.
+  if (sourceDriverId == "ff4") {
+    const int adsrCommands = bakeFf4EnvelopesAsAdsr(baked, targetBank, report);
+    if (adsrCommands > 0) {
+      report.diagnostics.push_back(
+          "GAIN -> ADSR bake: " + std::to_string(report.gainToAdsrInstruments) +
+          " FF4 instrument envelope(s) -- the bank's measured GAIN->ADSR approximation -- written as " +
+          std::to_string(adsrCommands) +
+          " explicit V4 ADSR field command(s) ($DD/$DE/$DF/$E0 forms) after each $DC program change, so the "
+          "exported FF6 file reproduces FF4's GAIN-derived shape instead of V4's per-program $1A80 table; "
+          "FF4's GAIN release has no V4 operand (the S-DSP's release is the hardwired KOFF) and is not "
+          "invented");
+    }
+  }
+
   // 4. RENUMBER the offsets, branch targets and loop brackets: the rules above inserted and removed
   //    events, and the Player resolves destinations by offset.
   for (Track& track : baked.tracks) renumberTrack(track);

@@ -92,6 +92,15 @@ struct TargetBakeReport {
   // remain expressible.
   int adsrEventsBaked = 0;
   int adsrReleaseKept = 0;
+  // THE OTHER DIRECTION: FF4's GAIN-derived per-instrument envelope written into an FF5/FF6 target's OWN ADSR
+  // commands (attack, decay+sustain and sustain-rate after each program change), so an FF4 source exported to
+  // V3/V4 reproduces FF4's instrument shape instead of letting the target driver's own per-instrument table
+  // decide. `gainToAdsrEvents` counts the commands written, `gainToAdsrInstruments` the instrument selections
+  // given one. FF4's GAIN RELEASE has no V3/V4 operand (the S-DSP's release is the hardwired KOFF), so it is
+  // named in the diagnostics rather than invented. The reverse direction is `adsrEventsBaked` above; the
+  // report names both by name ("ADSR -> GAIN" / "GAIN -> ADSR").
+  int gainToAdsrEvents = 0;
+  int gainToAdsrInstruments = 0;
 
   // Voice/articulation quirks the target lacks: a slur (0xCC/0xCD class) rewritten as the pitch shift it
   // produces, a legato command dropped, a tremolo command baked as volume events.

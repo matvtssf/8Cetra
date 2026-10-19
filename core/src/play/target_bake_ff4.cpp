@@ -507,6 +507,14 @@ TargetBakeResult bakeFf4Sequence(const codec::akao::Sequence& sequence,
              std::to_string(report.adsrReleaseKept) + " release event(s) kept), ";
   summary += std::to_string(report.droppedEvents) + " event(s) dropped";
   report.diagnostics.push_back(std::move(summary));
+  // NAME THE DIRECTION. The other direction of the same rule ("GAIN -> ADSR", FF5/FF6 targets) reports its own
+  // line; a reader comparing two exports must be able to tell which conversion produced which envelope.
+  report.diagnostics.push_back(
+      "ADSR -> GAIN bake: " + std::to_string(report.adsrEventsBaked) +
+      " per-note ADSR field event(s) folded into the bank's GAIN envelopes (" +
+      std::to_string(report.adsrReleaseKept) +
+      " release override(s) kept as $DD GainRelease, the one envelope field an FF4 sequence may carry), so the "
+      "exported FF4 file inherits FF4's measured GAIN shape rather than a PlayStation ADSR");
   if (result.bank == nullptr) {
     report.diagnostics.push_back(
         "the bake's returned bank is null: the caller supplied no bank, so the FF4 GAIN envelope rewrite "

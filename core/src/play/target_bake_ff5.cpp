@@ -320,6 +320,27 @@ TargetBakeResult bakeFf5Sequence(const Sequence& sequence, std::shared_ptr<const
   report.drumHitsBaked = drums.hitsBaked;
   report.drumHitsUnmapped = drums.hitsUnmapped;
 
+  // ---- 6. FF4's GAIN ENVELOPES AS V3 ADSR COMMANDS (the reverse of the FF4-target bake) -------------
+  //
+  // The user, 2026-10-19: "remember to convert from GAIN to ADSR when converting from FF4 to other drivers".
+  // FF4's sequence carries NO ADSR command -- the shape lives in the hardware GAIN envelope -- so without this
+  // rule an FF4 song baked for FF5 reaches the encoder with no envelope information and the exported file uses
+  // V3's own per-slot `$1AC0` table. The SOURCE BANK's articulation is the measured GAIN -> PSX-ADSR
+  // approximation, and the shared rule writes it as explicit V3 ADSR field commands right after each `$EA`
+  // program change (so they override what the handler loaded).
+  if (sourceDriverId == "ff4") {
+    const int adsrCommands = bakeFf4EnvelopesAsAdsr(baked, result.bank.get(), report);
+    if (adsrCommands > 0) {
+      report.diagnostics.push_back(
+          "GAIN -> ADSR bake: " + std::to_string(report.gainToAdsrInstruments) +
+          " FF4 instrument envelope(s) -- the bank's measured GAIN->ADSR approximation -- written as " +
+          std::to_string(adsrCommands) +
+          " explicit V3 ADSR field command(s) after each $EA program change, so the exported FF5 file "
+          "reproduces FF4's GAIN-derived shape instead of V3's per-slot $1AC0 table; FF4's GAIN release has "
+          "no V3 operand (the S-DSP's release is the hardwired KOFF) and is not invented");
+    }
+  }
+
   // ---- 1 + 3. KEPT BY V3 ---------------------------------------------------------------------------
   const AdsrAccounting adsrAfter = countAdsr(baked);
   const KeptEffectCounts kept = countKeptEffects(baked);
