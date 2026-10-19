@@ -374,8 +374,7 @@ int main(int argc, char** argv) {
   //    LFO free-runs from the arm event, the later notes do. That is the per-note-vs-free-run question
   //    docs/82 section 1.4 answers for FF7 by measurement and docs/50 leaves open for FF6.
   auto exportSpecial = [&](const Sequence& model, const std::string& name, int patchDelay,
-                           int patchDepth, int patchRate, const char* kind) {
-    auto exported = akseq::codec::snes::exportSnesSpc(driver, model, baseBytes, {});
+                           int patchDepth, int patchRate, const char* kind) {    auto exported = akseq::codec::snes::exportSnesSpc(driver, model, baseBytes, {});
     if (!exported.ok()) {
       std::printf("FAIL %s: %s\n", name.c_str(), exported.error.detail.c_str());
       ++failures;
@@ -439,6 +438,68 @@ int main(int argc, char** argv) {
     model.tracks.front().endTick = tick;
     exportSpecial(model, "ff6_shortnotes_d96.spc", 96, 18, 47,
                   "six 12-tick notes, 96-tick delay: per-note restart vs free-run");
+  }
+
+  // TWO LONG SINGLE NOTES, 768 ticks each (192 + three ties). A rest-free sustained note is what makes
+  // the LFO measurable without a wall-clock assumption: the note's length in TICKS is known by
+  // construction, so cycles per tick = cycles / 768 regardless of how fast the emulator runs. Two
+  // rates (23 and 8) also test that the increment law is linear between them.
+  for (const int rate : {23, 8}) {
+    Sequence model = oneNoteModel(programSlot, 0, 1, 20);
+    auto& events = model.tracks.front().events;
+    events.erase(std::remove_if(events.begin(), events.end(),
+                                [](const Event& e) {
+                                  return e.category == Category::Note || e.category == Category::Rest ||
+                                         e.category == Category::End;
+                                }),
+                 events.end());
+    events.push_back(note(0, 60, 192));
+    for (int i = 1; i <= 3; ++i) {
+      Event tie;
+      tie.opcode = 0xA8;  // tie, duration index 0 = 192 ticks
+      tie.category = Category::Tie;
+      tie.tick = 192 * i;
+      tie.deltaTime = 192;
+      tie.operandBytes = 0;
+      events.push_back(tie);
+    }
+    events.push_back(control(0xA0, 0, 0, 0, 768));
+    model.tracks.front().endTick = 768;
+    exportSpecial(model, "ff6_longnote_r" + std::to_string(rate) + "_x18.spc", 0, 18, rate,
+                  "768-tick single note: cycles per tick, no wall-clock assumption");
+  }
+
+  // THE CLEANEST CASE: ONE 192-tick note and nothing else (then End). No rest, no tie, so the pitch
+  // segment is the note and only the note; cycles per tick = cycles / 192 with no ambiguity about
+  // where the note starts or stops. The no-vibrato twin is its control.
+  {
+    Sequence model = oneNoteModel(programSlot, 0, 1, 20);
+    auto& events = model.tracks.front().events;
+    events.erase(std::remove_if(events.begin(), events.end(),
+                                [](const Event& e) {
+                                  return e.category == Category::Note || e.category == Category::Rest ||
+                                         e.category == Category::End;
+                                }),
+                 events.end());
+    events.push_back(note(0, 60, 192));
+    events.push_back(control(0xA0, 0, 0, 0, 192));
+    model.tracks.front().endTick = 192;
+    exportSpecial(model, "ff6_singlenote_r23_x18.spc", 0, 18, 23,
+                  "one 192-tick note: cycles per tick with no ambiguity");
+  }
+  {
+    Sequence model = oneNoteModel(programSlot, 0, 1, 20);
+    auto& events = model.tracks.front().events;
+    events.erase(std::remove_if(events.begin(), events.end(),
+                                [](const Event& e) {
+                                  return e.category == Category::Note || e.category == Category::Rest ||
+                                         e.category == Category::End;
+                                }),
+                 events.end());
+    events.push_back(note(0, 60, 192));
+    events.push_back(control(0xA0, 0, 0, 0, 192));
+    model.tracks.front().endTick = 192;
+    exportSpecial(model, "ff6_singlenote_novib.spc", -1, -1, -1, "one note, no vibrato: control");
   }
 
   std::printf("wrote %d fixture(s) to %s (%d failure(s))\n", written, outDir.c_str(), failures);

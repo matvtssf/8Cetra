@@ -28,22 +28,36 @@ class Mesen:
     def __init__(self, port: int) -> None:
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
         self.buf = b""
+        self.next_id = 0
 
     def rpc(self, method: str, **params):
-        req = {"id": 1, "method": method}
+        self.next_id += 1
+        want = self.next_id
+        req = {"id": want, "method": method}
         req.update(params)
         self.sock.sendall((json.dumps(req) + "\n").encode())
-        while b"\n" not in self.buf:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise SystemExit(3)
-            self.buf += chunk
-        line, self.buf = self.buf.split(b"\n", 1)
-        return json.loads(line.decode())
+        while True:
+            while b"\n" not in self.buf:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise SystemExit(3)
+                self.buf += chunk
+            line, self.buf = self.buf.split(b"\n", 1)
+            try:
+                msg = json.loads(line.decode())
+            except json.JSONDecodeError:
+                continue
+            # The fork may push unsolicited events; a response is the one carrying OUR id (measured
+            # 2026-10-19: a mixed stream made a naive reader return an event and index off the end).
+            if msg.get("id") == want:
+                return msg
 
     def dsp_registers(self) -> list[int]:
         res = self.rpc("read_memory", address=0, size=128, memory_type=23)
-        value = res.get("result", {}).get("value", [])
+        result = res.get("result", {})
+        # The fork answers `data`; some builds have answered `value`. Accept both rather than bind to
+        # one (measured 2026-10-19 on the F: rig: `data`).
+        value = result.get("data", result.get("value", []))
         return value if isinstance(value, list) else []
 
     def frame_count(self) -> int:
@@ -73,11 +87,14 @@ def main() -> int:
         while time.perf_counter() - start < args.seconds:
             t = time.perf_counter() - start
             regs = m.dsp_registers()
+            if len(regs) < 128:
+                time.sleep(0.005)
+                continue
             frame = m.frame_count()
             rec = {"t": round(t, 4), "frame": frame}
             for v in range(8):
                 rec[f"p{v}"] = regs[v * 16 + 2] | (regs[v * 16 + 3] << 8)
-                rec[f"e{v}"] = regs[v * 16 + 9]
+                rec[f"e{v}"] = regs[v * 16 + 8]   # ENVX (regs +9 is OUTX)
             rec["kon"] = regs[0x4C]
             fh.write(json.dumps(rec) + "\n")
             n += 1

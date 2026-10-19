@@ -255,34 +255,56 @@ increment, triangle; the absolute step constant has moved twice (124.07 → 1910
 3.366× timer conflict is open — **the Mesen fixture settles it.** Tremolo `CB` same shape; `$CD/$CE`
 is a pan *slide*, not an LFO; no other pan LFO exists.
 
-### 3.1 The one-note SPC sweep rig (built 2026-10-19; measurement pending)
+### 3.1 The one-note SPC sweep rig (built 2026-10-19; first trace taken)
 
 The output drivers now make the cartridge's own driver playable with an arbitrary one-note song, so
 the laws above can be measured instead of inferred. `tools/lfo_oracle/snes_lfo_sweeps.cpp` builds
 the fixtures:
 
 ```powershell
-# 82 fixtures: 4 delays x 5 rates x 4 depths, plus a no-vibrato control and a six-short-note probe
+# 86 fixtures: 4 delays x 5 rates x 4 depths, plus controls, long notes and single notes
 build-ui\tools\snes_lfo_sweeps.exe --base "FF6SNES/316 The Prelude.spc" --out scratch/lfo/ff6-sweeps
 ```
 
 Each fixture is the exporter's output on the user's **unmodified** snapshot (driver, tables, sample
 bank and DSP intact) with two patches: the `$C9` operands are overwritten to the exact grid values
 (the exporter's inverse law is the thing under test, so it must not choose them), and the driver's
-**live track cursors** are rewound onto the new song. That second patch is necessary because every
-FF6 snapshot in the tree is captured mid-song — measured on `ff6-316.spc`: all eight voices sound
-and the cursor table at direct page `$02..$10` points 13–25 bytes into each track — and the exporter
-deliberately leaves live state alone, so an exported file resumes the base song's position. Whether
-a given SPC player rewinds that state was **not testable here** (no emulator); the fixtures do not
-depend on it. `scratch/lfo/ff6-sweeps/README.md` carries the listening and measurement guide.
+live track cursors are pointed at the new song. `scratch/lfo/ff6-sweeps/README.md` carries the
+listening and measurement guide.
 
-**What the fixtures settle, once traced:** the step constant `S` from `f = increment × S / 131072`
-across several `(rate, depth)` pairs; the tick/tempo law from the 384-tick key-on spacing; the delay
-unit from key-on → first pitch deviation; the depth scale from peak-to-peak cents; the waveform
-(phase-accumulator triangle vs our emitted square); and per-note-vs-free-run delay from the
-six-short-note file. **None of this has been measured yet**: the trusted Mesen MCP build is absent
-from this machine and AGENTS.md forbids downloading one, so every FF6 number in §3 remains inferred
-and no core constant was changed in this round.
+**FIRST MEASUREMENT, 2026-10-19, Mesen 2 MCP at `F:\InfinityTester` (headless, no MOTW).**
+Tracing the DSP PITCH register of `ff6_singlenote_r23_x18.spc` — `$C9 delay 0, depth 18, rate 23` —
+after the song starts:
+
+* **waveform: a triangle**, smooth 1608 → 1620 → 1608 pitch units, not a two-level square;
+* **period 0.163 s → 6.14 Hz** (median of 26 peak intervals; troughs agree at 0.1631 s);
+* **depth ≈ 12 pitch units peak-to-peak ≈ 12.9 cents** at that pitch (1614).
+
+Two things this settles and one it does not. **Settled: the waveform.** The driver produces a
+triangle, while our FF6 import emits FF7 shape 0 — a **square**. That is a certain audible mismatch
+and the likely "not proper vibrato". **Settled: the law's shape.** The old two-song measurements
+(4.94 Hz at rate 23/depth 18; 7.51 Hz at rate 35/depth 18) and this one have the same
+increment ratio (1.52 vs 1.50), so f is linear in the increment as coded. **Not settled: the
+absolute step constant.** This rig gives 1.24× the old rig's frequency for both points (4.94 → 6.14;
+7.51 → 9.3 expected), which is either the headless fork running ~1.24× faster than real time or the
+old rig running ~0.81× — no independent emulated-time reference was captured before the instance's
+bounded lifetime expired, so **no constant is changed**. The existing 1910 Hz matches the old rig;
+this rig implies ~2360 Hz; the truth is one of them, not a number to guess between.
+
+**The measured fix this implies, and why it is not applied here.** The import must emit a triangle:
+FF7 shape 9 (16-entry loop) with `code = round(243.858 / (f × 16))`. That changes what the *exporter*
+must invert — its `lfoOperandsFor` assumes a 2-entry loop — and `ff6_spc_encode.cpp` is exactly the
+SPC-driver file this round's conflict guard forbids editing while another agent's work is fresh. The
+import and export changes must land together or exports will be 8× off; the specification is recorded
+here for that single change.
+
+**Measurement mechanics worth keeping.** The driver had already loaded the base song when the
+snapshot was taken, and it reloads its cursor table from the header at its own song loop: the live
+direct-page words `$02..$10` were observed holding the *base* positions, then switching to the
+fixture's values at the loop, after which voice 0 played the fixture's note. Traces before that
+switch are the base song's tail reading the rewritten bytes — they must be discarded. KON is not
+readable as an event (it is a write-trigger register); ENVX at voice+8 is the envelope observable,
+though this fork returned values above 0x7F at times and it was not relied on.
 
 Tremolo `CB` and the FF6 pan behaviour are not exercised by these fixtures yet; the generator is
 structured so a `$CB` variant is a second `exportSpecial` call.
