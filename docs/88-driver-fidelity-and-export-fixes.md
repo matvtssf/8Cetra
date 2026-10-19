@@ -441,3 +441,73 @@ bake); the automatic (headless) target-bank binding remains off after it stalled
 gesture - the binding runs through the user-facing Change dialog and a visible load, which are the paths the
 checks drive; a full BRR transcode of an imported sample into the exported ARAM remains the staged exporter
 half; and no emulator is launched, so the claims are measured audio, structural and re-import based.
+
+## 10. The 2026-10-19 report on the 999 demo and the Final Battle re-export
+
+Three bugs were reported from the shipped build (build-ui at `2bbb1b7`). Two of them were the same defect
+wearing different hats: **the export path did not apply the codec the sequencer applies**, and **the FF4 writer
+refused a song that only needed its sequence moved**.
+
+### 10.1 Drums disappeared converting FF7 999 to FF5/FF6
+
+Playback bakes a foreign model for the selected SNES driver (`Playback::load` -> `bakeForTargetDriver`), but the
+export path handed the writer the *unbaked* editing model. The FF5/FF6 encoders cannot express drum-mode
+markers, slurs or legato, so they dropped the drums on the way into the `.spc` even though playback had them.
+`OutputRequest` now carries `sourceDriverId`, and `encodeSnesSnapshot` bakes a foreign model for the target
+before writing - the same rules, retried against a target bank built from the supplied snapshot when the
+caller's bank carries no percussion rows. The shell sets the field from the loaded document's driver.
+
+Measured through the shipped export path on 999 Unused (10 tracks, 1259 events):
+
+```
+ff5 output: baked the model for this driver - 125 drum hit(s) as notes (36 unmapped), 0 slur(s)->pitch,
+            0 legato dropped, 0 ADSR field(s) folded, 0 tremolo->volume, 59 event(s) dropped
+FF5 output: 8 track(s) / 515 note(s) / 1130 event(s) written into 1422 byte(s) ...
+ff4 and ff6 report the same 125 baked hits; all three write 65,920-byte snapshots
+```
+
+`driver_fit` gates the writer path (registry -> `OutputDriver::encode`): the bake report must be present, the
+drum hits must be non-zero, and the file must be a full snapshot. The 36 hits beyond each bank's named
+percussion rows stay counted unmapped - the source FF7 kit has up to twelve records, the supplied game banks
+expose 9-10.
+
+### 10.2 The FF4 re-export said "out of memory" although only the sequence changed
+
+The FF4 writer required the whole track stream to fit the base's own game-song region - **4,080 bytes** in the
+supplied snapshot - and refused otherwise, because the next byte is the first sample. A song imported from the
+Final Battle ROM needs ~3,059 bytes unedited but can cross 4,080 after a few edits, and the refusal read as
+"out of memory" even though no sample had to change.
+
+The writer now fills the base's own song region first and spills remaining track streams into the base
+snapshot's **free ARAM spans**: it reads the base's own DSP directory, walks each sample's BRR blocks to the
+END flag, and uses only the spans no sample occupies (between samples, and between the sample bank and the echo
+ring). Samples, driver image, tables, zero page and DSP registers stay byte-identical; only the eight track
+pointers at `$2000` and the dead base-song bytes change. A song that genuinely cannot fit anywhere still fails,
+and the message names both the song region and the free total.
+
+New fixture-free test `tests/ff4_free_space.cpp` builds a song larger than 4,080 bytes and asserts: it exports
+(with the free-ARAM diagnostic), 1,440 notes re-decode, **all 13 directory samples compare byte-for-byte equal
+to the base**, the driver area below the song region is unchanged, and the DSP block is unchanged. This is the
+user's rule - an edit must change the sequence, never the samples.
+
+```
+ff4 free space: PASS - long song written into the base song region and free ARAM with 13 sample(s)
+                byte-identical, 1440 note(s) re-decoded
+```
+
+### 10.3 What is still open from this report
+
+* **Bug 2 (FF7 -> FF4 "Convert" does an arrangement)** is reproducible only in the interactive flow and its
+  wording admits two readings (tracks merged/folded vs instruments remapped onto FF4's bank). It needs one
+  sentence from the user naming which observable is wrong before the button behaviour is changed.
+* **The 96 KiB/64 KiB reading on an FF4 import** is not the SPC writer adding samples: the writers copy the
+  base snapshot's sample bank untouched (now gated by `ff4_free_space`). The reading is the *import's playback
+  bank*: the FF4 import re-encodes the whole 22-sample library as 44.1 kHz PSX ADPCM (150,208 bytes) and the
+  ARAM pane counts the used subset of that inflated bank. The pane should instead quote the song's original
+  **BRR** byte count from the source image; that plumb (source-image BRR sizes per used sample) is the next
+  change, and it is measured, not guessed.
+* The full-tree link and `dist` repackage for this commit were blocked by an unrelated, in-flight hex-viewer
+  feature that another agent has in the shared working tree (`core/include/akseq/hexdoc/`, `ui/hex_view.h`,
+  locale/theme/shell edits not part of this commit). This fix was verified in a clean detached worktree at
+  `852732c` instead; packaging resumes once that feature lands.
+
