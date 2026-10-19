@@ -21,6 +21,7 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // kFf7DefaultVibrato*: the arrange quad's home
 
 #include "akseq/chip/spu_reverb.h"
+#include "akseq/chip/snes_echo.h"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,42 @@
 
 namespace akseq::codec::snes {
 namespace {
+
+// THE SONG'S OWN ECHO ROUTING, from the per-track `0xC2` events the converter emits for the source's
+// `$EA`/`$D4` echo-on commands. That is the FF7-shaped model's per-track send and the S-DSP's EON bit in
+// this project's vocabulary; it is used as the routing mask when no snapshot's instantaneous EON exists.
+std::uint8_t echoRoutingMaskFromTracks(const akseq::codec::akao::Sequence& seq) {
+  std::uint8_t mask = 0;
+  for (std::size_t track = 0; track < seq.tracks.size() && track < 8; ++track) {
+    for (const akseq::codec::akao::Event& event : seq.tracks[track].events) {
+      if (event.opcode == 0xC2) {
+        mask = static_cast<std::uint8_t>(mask | (1u << track));
+        break;
+      }
+    }
+  }
+  return mask;
+}
+
+// THE FF4 HOUSE ECHO SETTING, for the ROM import path, which carries NO `.spc` snapshot and therefore no
+// register block to read. Every number here is a MEASUREMENT from docs/31 section 5.2, and the state's
+// `source` says so: EDL 5 = 80 ms in 67 of 67 snapshots, EFB $46 (70) in 61, EVOL $23 (35) in 62, and the
+// identity FIR `7F 00 ...` in 65 (the two exceptions, Golbez and The Big Whale, use the driver's set 1 and
+// are not reproducible without their snapshot). The song's own `0xD4` volume command still reaches the
+// Player as an `0xEA` depth cue, which overrides the volume; `0xD5`'s EFB/FIR have no FF7-shaped command,
+// so this fallback is what a ROM import and its export carry.
+akseq::codec::akao::SnesEchoState snesEchoDefaultsForFf4(const akseq::codec::akao::Sequence& seq) {
+  akseq::codec::akao::SnesEchoState state;
+  state.present = true;
+  state.delay = 5;                                    // EDL 5, 80 ms
+  state.feedback = 0x46;                              // EFB 70
+  state.volume = 0x23;                                // EVOL 35
+  state.fir = {0x7F, 0, 0, 0, 0, 0, 0, 0};            // the identity set, docs/31 section 5.1
+  state.routingMask = echoRoutingMaskFromTracks(seq);
+  state.enabled = true;                               // FLG bit 5 clear in all 67 snapshots
+  state.source = "FF4 ROM-import defaults (docs/31 5.2); no .spc snapshot on this path";
+  return state;
+}
 
 // LFO CONSTANTS, DECLARED AHEAD OF THEIR FIRST USE (build fix, 2026-10-18): the 0xD8 tremolo handler above
 // uses the FF4 rate law and the FF7 step clock; their explanatory block sits with the vibrato conversion
@@ -2580,6 +2617,13 @@ Result<Sequence> decodeSpcToFf7(std::span<const std::uint8_t> spcBytes,
                   snapshotDelayMs, static_cast<unsigned>(edl), options.echoDelayMs);
     seq.diagnostics.push_back(line);
   }
+  // THE S-DSP ECHO STATE, FROM THE SNAPSHOT'S OWN REGISTER BLOCK (docs/31 sections 1 and 5.2): EON $4D,
+  // EDL $7D, EFB $0D, EVOL $2C/$3C, FIR $0F..$7F and FLG $6C, through the one shared reader so FF4 and
+  // FF5 cannot disagree about a register address. This is the whole song-level echo configuration the
+  // hardware held at capture time. A snapshot's EON is ONE INSTANT (docs/31 section 2.4), so when it is
+  // empty the mask falls back to the union of the per-track EA commands the song itself carries.
+  seq.snesEcho = chip::snesEchoStateFromDsp(spc.value.dsp, "FF4 snapshot DSP registers (docs/31)");
+  if (seq.snesEcho.routingMask == 0) seq.snesEcho.routingMask = echoRoutingMaskFromTracks(seq);
   return ok(std::move(seq));
 }
 
@@ -2806,6 +2850,11 @@ base::Result<akseq::codec::akao::Sequence> decodeSnesSongToFf7(
                             std::to_string(entry->sampleIds.size()) +
                             " manifest entries; the ROM copy of a song carries the u16 length the "
                             "SPC copy does not)");
+  // THE ECHO STATE FOR THE ROM PATH, which has no DSP snapshot to read: the measured FF4 house setting
+  // (see `snesEchoDefaultsForFf4`) with the routing union from the song's own echo commands. Honest
+  // rather than absent: the model must carry an S-DSP echo for the Player to play one, and the values are
+  // the documented measurements with the limitation stated in `source`.
+  seq.snesEcho = snesEchoDefaultsForFf4(seq);
   return ok(std::move(seq));
 }
 

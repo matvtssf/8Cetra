@@ -46,9 +46,29 @@
 
 #include <QFrame>
 
+#include <cstdint>
+
 class QLabel;
 
 namespace akseq::ui {
+
+// HOW A USED/LIMIT PAIR READS AGAINST THE SELECTED OUTPUT TARGET (docs/87 §3).
+//
+// The user's rule, 2026-10-18: the ARAM figures are shown as `used / limit (percent)` where the limit is the
+// output target's own sample memory, and "499K / 64K (780%)" has the 499K and the 780% red, while "anywhere
+// between 60 to 64K would be yellow". That is two thresholds on the SAME ratio, so they live in ONE function:
+// the ribbon's pane, its bar's rim and the Songs tab's card all classify the figures here rather than each
+// comparing used and limit their own way (which is how the same numbers grow two colours).
+//
+// `NearLimit` is the top 6.25% of the budget, which is the user's "between 60 to 64K" for a 64 KiB limit and
+// scales with whatever limit the target declares (a 512 KiB target is yellow from 480 KiB).
+enum class AramBudgetState : std::uint8_t {
+  Normal = 0,
+  NearLimit = 1,
+  OverLimit = 2,
+};
+
+[[nodiscard]] AramBudgetState aramBudgetState(long long usedBytes, long long limitBytes) noexcept;
 
 class AramMeter : public QWidget {
  public:
@@ -102,6 +122,9 @@ class AramPane : public QFrame {
 
   [[nodiscard]] AramMeter* meter() const { return meter_; }
   [[nodiscard]] QString readoutText() const;
+  // WHICH BUDGET STATE THE FIGURES ARE IN, from the last `setUsage` — the same predicate the colours are
+  // painted from, exposed so `--report` can print the state a screenshot shows instead of re-deriving it.
+  [[nodiscard]] AramBudgetState budgetState() const { return budgetState_; }
   // HOW MANY BREAKDOWN CELLS FIT, decided from the pane's own width rather than from its contents. The pane is
   // a fixed 208 px in the ribbon; at the default 800 px window the row cannot hold that next to a two-row
   // channel strip, and the pane's right edge (and the readout the user asked about) is what gets clipped. The
@@ -141,6 +164,11 @@ class AramPane : public QFrame {
   // REMEMBERED VALUES, so a language change can re-word the pane without a fresh load.
   long long usedBytes_ = 0;
   long long limitBytes_ = 0;
+  // THE PLAIN FIGURES, kept beside the label because the label may be RICH TEXT when the figures are
+  // coloured (`499K` red, `64K` normal, `780%` red). A report that read `QLabel::text()` would print the
+  // markup; this is the sentence the user actually reads.
+  QString readoutPlain_;
+  AramBudgetState budgetState_ = AramBudgetState::Normal;
   long long samplesBytes_ = 0;
   long long opcodeBytes_ = 0;
   long long driverRuntimeBytes_ = 0;

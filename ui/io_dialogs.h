@@ -170,6 +170,11 @@ struct ExportRenderState {
 [[nodiscard]] QString choosePsfSavePath(QWidget* parent, const QString& sourcePath,
                                         const QString& suggestedName);
 
+// ASK WHERE AN SPC EXPORT GOES (docs/87). The FF4/FF5/FF6 output drivers write a complete `.spc` snapshot,
+// not a PSF, so it has its own title, filter and default extension. Answers the same check override as the
+// PSF picker, so `--export-psf-dialog` can drive the button's path for this format too.
+[[nodiscard]] QString chooseSpcSavePath(QWidget* parent, const QString& suggestedName);
+
 // A CHECK RUN'S ANSWER TO THE SAVE PICKER, for every export that uses one. Empty is the normal state and
 // restores the real dialog; `--export-psf-dialog` sets it so the button's OWN path can be driven by a
 // script. It exists because a check that cannot take the user's path verifies a different program.

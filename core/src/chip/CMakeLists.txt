@@ -15,6 +15,9 @@ add_library(akseq_chip STATIC
   spu_adsr.cpp
   spu_voice.cpp
   psx_reverb.cpp
+  # THE SNES S-DSP ECHO (docs/87 Section 4): the effect FF4/FF5/FF6 songs carry, played in place of the
+  # PS1 reverb when `Sequence::snesEcho` is present. Header + source, arithmetic from the hardware docs.
+  snes_echo.cpp
 )
 
 # Source layout does not mirror the include layout: headers are core/include/akseq/chip/ and sources

@@ -3,13 +3,14 @@
 #include "akseq/config/driver.h"
 #include "akseq/driver/registry.h"
 #include "akseq/loc/loc.h"
+#include "aram_pane.h"
 #include "dialog_chrome.h"
-
-#include "akseq/loc/loc.h"
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
@@ -22,12 +23,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 
 namespace akseq::ui {
 
 namespace {
 
 QString text(const char* key) { return QString::fromStdString(akseq::loc::tr(key)); }
+
+// The same bridge WITH SUBSTITUTIONS, so the sentences below read like the words on screen at the point of
+// use and the named placeholders stay visible (docs/07 §7.3).
+QString text(const char* key, std::initializer_list<akseq::loc::Substitution> values) {
+  return QString::fromStdString(akseq::loc::tr(key, values));
+}
+
+// "487K" / "64K" - the same KiB convention the ARAM pane and the Songs card print (`aram_pane.cpp`'s `asK`),
+// so the modal cannot quote a different unit next to a pane that says `487K`.
+QString asK(long long bytes) {
+  if (bytes < 0) bytes = 0;
+  if (bytes < 1024) return QStringLiteral("%1 B").arg(bytes);
+  return QStringLiteral("%1K").arg((bytes + 512) / 1024);
+}
 
 QSpinBox* makeSeconds(QWidget* parent, double value, int maxSeconds) {
   auto* s = new QSpinBox(parent);
@@ -40,6 +56,155 @@ QSpinBox* makeSeconds(QWidget* parent, double value, int maxSeconds) {
 }
 
 }  // namespace
+
+// =============================================================================================
+// THE HARDWARE-LIMIT MODAL (docs/87 Section 3)
+// =============================================================================================
+//
+// The user: "If a song exports that is within memory limits, it should still work, but open a modal that warns
+// that it cannot export more than 8 channels and it should only take the first 8 tracks. There can be an option
+// that asks the user if they want to consolidate the tracks as best it can."
+//
+// So this is a WARNING, not a refusal: the answer `FirstTracks` exports the song. What makes it actionable is
+// the consolidation checkbox, and it is off by default because the user asked for an option — silently merging
+// their tracks would be a different song.
+bool ExportLimitDialog::warnsFor(int channelBudget, int trackCount, long long estimatedAramBytes,
+                                 long long aramLimitBytes) {
+  // MORE TRACKS THAN THE TARGET CAN SOUND is the modal's main case. It is deliberately limited to a target
+  // with FEWER than the PlayStation's 24 voices (the SNES S-DSP's 8, the SPC export's ceiling): the user's
+  // request is about "more than 8 channels", and the FF7 host-image writer already REFUSES a kept-track model
+  // above 24 through the encoder's own check — warning that it would "take the first 24" and then failing
+  // would be two different answers to one question.
+  if (channelBudget > 0 && channelBudget < 24 && trackCount > channelBudget) return true;
+  // AND THE MEMORY HALF, with the same predicate the ARAM readout colours itself by — so the modal opens
+  // exactly when a surface would already be showing red rather than inventing a second threshold.
+  return aramBudgetState(estimatedAramBytes, aramLimitBytes) == AramBudgetState::OverLimit;
+}
+
+ExportLimitDialog::ExportLimitDialog(const Theme& theme, int channelBudget, int trackCount,
+                                     long long estimatedAramBytes, long long aramLimitBytes, QWidget* parent)
+    : QDialog(parent),
+      theme_(theme),
+      channelBudget_(channelBudget),
+      trackCount_(trackCount),
+      estimatedAramBytes_(estimatedAramBytes),
+      aramLimitBytes_(aramLimitBytes) {
+  setWindowTitle(text(kTitleKey));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setModal(true);
+  setMinimumWidth(560);
+  setStyleSheet(theme.dialogStyleSheet());
+
+  auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 18, 18, 18);
+  column->setSpacing(12);
+
+  // ---- header: the title and the close button, the same strip every modal here uses ----
+  auto* headerFrame = new QFrame(this);
+  headerFrame->setObjectName(QStringLiteral("dialogHeaderStrip"));
+  auto* headerLayout = new QVBoxLayout(headerFrame);
+  headerLayout->setContentsMargins(14, 12, 14, 12);
+  headerLayout->setSpacing(4);
+  auto* titleRow = new QHBoxLayout();
+  titleRow->setContentsMargins(0, 0, 0, 0);
+  auto* headerTitle = new QLabel(text(kTitleKey), headerFrame);
+  headerTitle->setObjectName(QStringLiteral("openCardTitle"));
+  titleRow->addWidget(headerTitle);
+  titleRow->addStretch(1);
+  titleRow->addWidget(makeModalCloseButton(this));
+  headerLayout->addLayout(titleRow);
+  column->addWidget(headerFrame);
+
+  // ---- what cannot be written ----
+  auto* card = new QFrame(this);
+  card->setObjectName(QStringLiteral("dialogCard"));
+  auto* cardLayout = new QVBoxLayout(card);
+  cardLayout->setContentsMargins(16, 14, 16, 14);
+  cardLayout->setSpacing(10);
+
+  // THE CHANNEL SENTENCE IS THE RED ONE: it is a hard architectural limit, not a number that could fit with a
+  // different arrangement. The Theme's `danger` is the same red the VU strip paints channels 9-24 with.
+  auto* channelNote = new QLabel(
+      text(kChannelsKey, {{"budget", std::to_string(channelBudget)},
+                          {"tracks", std::to_string(trackCount)}}),
+      card);
+  channelNote->setWordWrap(true);
+  channelNote->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(theme_.danger.name()));
+  cardLayout->addWidget(channelNote);
+
+  // THE MEMORY SENTENCE, when the song is over (red) or near (yellow) the target's budget. It is classified
+  // with the SAME `aramBudgetState` the ARAM readout uses, so the modal and the meter cannot disagree about
+  // whether this song is over.
+  const AramBudgetState memoryState = aramBudgetState(estimatedAramBytes_, aramLimitBytes_);
+  if (aramLimitBytes_ > 0 && memoryState != AramBudgetState::Normal) {
+    auto* memoryNote = new QLabel(text(kMemoryKey, {{"used", asK(estimatedAramBytes_).toStdString()},
+                                                   {"limit", asK(aramLimitBytes_).toStdString()}}),
+                                  card);
+    memoryNote->setWordWrap(true);
+    memoryNote->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;")
+                                  .arg((memoryState == AramBudgetState::OverLimit ? theme_.danger
+                                                                                  : theme_.caution)
+                                           .name()));
+    cardLayout->addWidget(memoryNote);
+  }
+
+  // THE CONSOLIDATION OPTION. Hidden when there is nothing to consolidate (a memory-only warning on a song
+  // whose tracks already fit), because a checkbox that cannot change the output is a control that lies.
+  if (trackCount_ > channelBudget_ && channelBudget_ > 0) {
+    consolidate_ = new QCheckBox(text(kConsolidateKey), card);
+    consolidate_->setObjectName(QStringLiteral("exportLimitConsolidate"));
+    consolidate_->setChecked(false);  // DEFAULT OFF: the user asked for an option, not for merged tracks
+    cardLayout->addWidget(consolidate_);
+    auto* hint = new QLabel(text(kConsolidateHintKey, {{"budget", std::to_string(channelBudget)}}), card);
+    hint->setWordWrap(true);
+    hint->setObjectName(QStringLiteral("openCardDesc"));
+    cardLayout->addWidget(hint);
+  }
+
+  // WHAT IS NOT LOST: playback keeps every track; only the file being written is limited.
+  auto* note = new QLabel(text(kNoteKey), card);
+  note->setWordWrap(true);
+  note->setObjectName(QStringLiteral("openCardDesc"));
+  cardLayout->addWidget(note);
+
+  column->addWidget(card);
+
+  // ---- the answer ----
+  auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+  auto* okBtn = buttons->button(QDialogButtonBox::Ok);
+  okBtn->setText(text("dialog.ok"));
+  okBtn->setObjectName(QStringLiteral("primaryButton"));
+  okBtn->setDefault(true);
+  buttons->button(QDialogButtonBox::Cancel)->setText(text("dialog.cancel"));
+  connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+    // The two export answers differ ONLY by the checkbox, so a ticked box is the consolidation request; an
+    // unticked one is the user's "just take the first tracks", which is the sentence the modal led with.
+    decision_ = (consolidate_ != nullptr && consolidate_->isChecked()) ? ExportLimitDecision::Consolidate
+                                                                       : ExportLimitDecision::FirstTracks;
+    accept();
+  });
+  connect(buttons, &QDialogButtonBox::rejected, this, [this]() {
+    decision_ = ExportLimitDecision::Cancel;
+    reject();
+  });
+  column->addWidget(buttons);
+}
+
+bool ExportLimitDialog::consolidateChecked() const {
+  return consolidate_ != nullptr && consolidate_->isChecked();
+}
+
+QString ExportLimitDialog::summary() const {
+  const char* decision = decision_ == ExportLimitDecision::Cancel
+                             ? "cancel"
+                             : decision_ == ExportLimitDecision::Consolidate ? "consolidate" : "first-tracks";
+  return QStringLiteral("export limit  tracks %1 / channels %2  aram %3 / %4  answer %5")
+      .arg(trackCount_)
+      .arg(channelBudget_)
+      .arg(estimatedAramBytes_)
+      .arg(aramLimitBytes_)
+      .arg(QString::fromLatin1(decision));
+}
 
 double ExportDialog::defaultFadeFor(double lengthSeconds) {
   // A FADE IS ONLY MEANINGFUL ON SOMETHING THAT LOOPS. A song with a declared length that ends on its own is

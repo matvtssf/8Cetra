@@ -3,6 +3,7 @@
 #include "akseq/config/driver.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/loc/loc.h"
+#include "aram_pane.h"
 
 #include <QComboBox>
 #include <QFont>
@@ -49,7 +50,7 @@ void markLabel(QLabel* label, std::string_view key) {
 
 // Helper to construct a modern card frame with a distinct header strip.
 QFrame* createCardFrame(QWidget* parent, const QString& titleText, std::string_view titleKey,
-                        QWidget** headerRightWidget = nullptr) {
+                        QWidget** headerRightWidget = nullptr, QLabel** titleOut = nullptr) {
   auto* card = new QFrame(parent);
   card->setObjectName(QStringLiteral("songCard"));
 
@@ -68,6 +69,7 @@ QFrame* createCardFrame(QWidget* parent, const QString& titleText, std::string_v
   if (!titleKey.empty()) {
     markLabel(title, titleKey);
   }
+  if (titleOut != nullptr) *titleOut = title;
   headerLayout->addWidget(title);
   headerLayout->addStretch(1);
 
@@ -159,7 +161,9 @@ class SongPanel::AramMeter : public QWidget {
       fillBox.setWidth(fraction * (box.width() - 2.0));
       QPainterPath fillPath;
       fillPath.addRoundedRect(fillBox, radius - 1.0, radius - 1.0);
-      painter.fillPath(fillPath, over ? theme_.warning : positive(theme_));
+      // `danger` is the Theme's hardware-limit red (the VU strip's 9-24 and the ARAM readout use it too), not
+      // the mixing `warning`: an over-budget export target and an audio-device warning are different facts.
+      painter.fillPath(fillPath, over ? theme_.danger : positive(theme_));
     }
 
     // Border
@@ -393,7 +397,7 @@ void SongPanel::build() {
   aramStatusBadge_->setObjectName(QStringLiteral("songBadgeGreen"));
   QWidget* aramBadgePtr = aramStatusBadge_;
   aramCard_ = createCardFrame(contentWidget_, QStringLiteral("SPU SAMPLE MEMORY (ARAM)"),
-                              "song.section.memory", &aramBadgePtr);
+                              "song.section.memory", &aramBadgePtr, &aramCardTitle_);
   // The heading's own hint: the badge next to it is the fit sentence, and "which memory" is the question a
   // bare "WITHIN BUDGET" cannot answer.
   aramCard_->setToolTip(QStringLiteral(
@@ -476,8 +480,9 @@ void SongPanel::build() {
                                   "until something measures it — not a number invented to fill the cell."),
                    &aramDriverVal_);
   addBreakdownCell(breakdownLayout, QStringLiteral("ECHO BUFFER"),
-                   QStringLiteral("The reverb delay line, derived from the preset's own delay fields. Zero "
-                                  "while reverb is not implemented."),
+                   QStringLiteral("The echo delay line's memory, derived from the delay field of the echo in "
+                                  "force (the preset's own delay fields on a PlayStation target, the S-DSP's "
+                                  "EDL on a Super Famicom one). Zero while nothing has measured it."),
                    &aramEchoVal_);
 
   // NO EXPLANATORY SENTENCE UNDER THE CELLS. There used to be one — a hardcoded English paragraph
@@ -591,7 +596,7 @@ void SongPanel::build() {
   auto* dspBadge = new QLabel(QStringLiteral("HARDWARE DSP"), contentWidget_);
   dspBadge->setObjectName(QStringLiteral("songBadgeDim"));
   QWidget* dspBadgePtr = dspBadge;
-  reverbCard_ = createCardFrame(contentWidget_, QStringLiteral("DSP REVERB & ECHO"),
+  reverbCard_ = createCardFrame(contentWidget_, QStringLiteral("DSP ECHO"),
                                 "song.reverb", &dspBadgePtr);
 
   auto* reverbBody = new QWidget(reverbCard_);
@@ -605,8 +610,8 @@ void SongPanel::build() {
   reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("reverb.hint")));
   connect(reverbButton_, &QPushButton::clicked, this, &SongPanel::reverbRequested);
 
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Reverb Preset"), "song.reverb",
-                   reverbButton_, QStringLiteral("SPU delay line configuration"));
+  addCardDetailRow(reverbBodyLayout, QStringLiteral("Echo Preset"), "song.reverb",
+                   reverbButton_, QStringLiteral("Delay line configuration"));
 
   reverbDelayVal_ = new QLabel(reverbBody);
   reverbDelayVal_->setObjectName(QStringLiteral("songMonoValue"));
@@ -783,6 +788,9 @@ void SongPanel::refresh() {
     updateCurrentDriverRow();
     aramStatusBadge_->setText(QString());
     aramBudgetVal_->setText(QStringLiteral("0 / 0 KiB"));
+    // THE CARD'S TITLE FOLLOWS THE BUDGET'S CHIP (docs/87 §3); with no song there is no budget, so the generic
+    // SAMPLE MEMORY wording avoids naming a machine nothing is loaded for.
+    if (aramCardTitle_ != nullptr) aramCardTitle_->setText(QStringLiteral("SAMPLE MEMORY (ARAM)"));
     meter_->setReading(QString(), 0, 0);
     aramBankVal_->setText(QStringLiteral("0 KiB"));
     aramOpcodesVal_->setText(QStringLiteral("0 KiB"));
@@ -887,19 +895,51 @@ void SongPanel::refresh() {
           : QStringLiteral("—"));
 
   // 4. Memory (ARAM)
-  const bool overBudget = facts_.aramTotalBytes > 0 && facts_.aramUsedBytes > facts_.aramTotalBytes;
+  //
+  // THE COLOURS ARE THE USER'S RULE (docs/87 §3): "the font colour for the used RAM and percentage out of what's
+  // available should also be red. For example, 499K / 64K (780%) would have the 499K and the 780% be red. ...
+  // anywhere between 60 to 64K would be yellow." So the USED figure and the PERCENTAGE are coloured and the
+  // LIMIT is left alone, exactly as the ribbon's pane does — and both surfaces classify through the SAME
+  // `aramBudgetState`, from the same `MainWindow::aramFigures()` numbers, so they cannot disagree.
+  const AramBudgetState budgetState = aramBudgetState(facts_.aramUsedBytes, facts_.aramTotalBytes);
+  const bool overBudget = budgetState == AramBudgetState::OverLimit;
   aramStatusBadge_->setText(QString::fromStdString(
       akseq::loc::tr(overBudget ? "song.badge.overBudget" : "song.badge.withinBudget")));
   aramStatusBadge_->setObjectName(overBudget ? QStringLiteral("songBadgeAmber") : QStringLiteral("songBadgeGreen"));
-  aramStatusBadge_->setStyleSheet(QStringLiteral("color: %1;")
-                                      .arg(overBudget ? caution(theme_).name() : positive(theme_).name()));
+  // OVER BUDGET IS RED, not the mixing amber: it is the same hardware-limit state the readout and the VU
+  // strip's unreachable channels paint with `danger`.
+  aramStatusBadge_->setStyleSheet(
+      QStringLiteral("color: %1;")
+          .arg(overBudget ? theme_.danger.name()
+                          : (budgetState == AramBudgetState::NearLimit ? theme_.caution.name()
+                                                                       : positive(theme_).name())));
 
   const long long cap = facts_.aramTotalBytes > 0 ? facts_.aramTotalBytes : 1;
   const int pct = static_cast<int>((static_cast<double>(facts_.aramUsedBytes) / static_cast<double>(cap)) * 100.0);
-  aramBudgetVal_->setText(QStringLiteral("%1 KiB / %2 KiB (%3%)")
-                              .arg(kib(facts_.aramUsedBytes))
-                              .arg(kib(facts_.aramTotalBytes))
-                              .arg(pct));
+  const QString usedText = QStringLiteral("%1 KiB").arg(kib(facts_.aramUsedBytes));
+  const QString limitText = QStringLiteral("%1 KiB").arg(kib(facts_.aramTotalBytes));
+  if (budgetState == AramBudgetState::Normal) {
+    aramBudgetVal_->setText(
+        QStringLiteral("%1 / %2 (%3%)").arg(usedText, limitText).arg(pct));
+  } else {
+    // RICH TEXT so the limit keeps its normal colour: colouring the whole label would make the TARGET look
+    // wrong, when it is the song that exceeds it.
+    const QColor colour =
+        budgetState == AramBudgetState::OverLimit ? theme_.danger : theme_.caution;
+    aramBudgetVal_->setText(
+        QStringLiteral("<span style=\"color:%1;\">%2</span> / %3 (<span style=\"color:%1;\">%4%</span>)")
+            .arg(colour.name(), usedText, limitText)
+            .arg(pct));
+  }
+  // THE CARD'S TITLE NAMES THE CHIP THE BUDGET BELONGS TO. It used to say SPU for every session, so a Super
+  // Famicom target's 64 KiB read as a PlayStation total that had somehow shrunk. The chip word comes from the
+  // registry (`driverChipLabel`, via SongFacts) — the same source the budget owner is named from.
+  if (aramCardTitle_ != nullptr) {
+    aramCardTitle_->setText(
+        facts_.aramChipLabel.isEmpty()
+            ? QStringLiteral("SAMPLE MEMORY (ARAM)")
+            : QStringLiteral("%1 SAMPLE MEMORY (ARAM)").arg(facts_.aramChipLabel));
+  }
   // THE BUDGET'S OWNER, beside the total it belongs to. The value is the driver's title, filled by the shell
   // from the driver `aramFigures` took the limit from — never typed here, so the name and the number cannot
   // describe two different machines.
@@ -911,9 +951,9 @@ void SongPanel::refresh() {
         facts_.aramBudgetOwner.isEmpty()
             ? QString()
             : QStringLiteral("The limit above is this driver's own sample RAM — the driver the sequencer is "
-                             "running, which is the hardware the music is played through. It is 512 KiB while "
-                             "Final Fantasy VII is the only current output driver, and it becomes the Super "
-                             "Famicom's 64 KiB when a SNES output driver is in force."));
+                             "running, which is the hardware the music is played through and exported to. It "
+                             "is 512 KiB for a PlayStation target and the Super Famicom's 64 KiB for an "
+                             "FF4/FF5/FF6 target."));
   }
 
   meter_->setReading(QString(), facts_.aramUsedBytes, facts_.aramTotalBytes);

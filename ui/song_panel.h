@@ -65,6 +65,9 @@ struct SongFacts {
   // THE DRIVER WHOSE MAXIMUM `aramTotalBytes` IS, by its own title ("FINAL FANTASY VII"), filled from the same
   // driver `aramFigures` took the limit from so the name and the number cannot describe two machines.
   QString aramBudgetOwner;
+  // THE CHIP THAT LIMIT BELONGS TO, from the registry's own `driverChipLabel` ("PSX" / "SNES/SFC"). The card's
+  // title names it, so a 64 KiB budget is visibly the S-DSP's rather than a PlayStation figure that shrank.
+  QString aramChipLabel;
   int reverbType = 0;
   bool reverbDerived = false;
   double reverbDerivedDelayMs = 80.0;
@@ -153,6 +156,10 @@ class SongPanel : public QWidget {
 
   // SPU Sample Memory (ARAM) Card
   QFrame* aramCard_ = nullptr;
+  // The card's title, re-worded from the budget's own chip so a Super Famicom target's 64 KiB card says
+  // S-DSP rather than SPU (the PlayStation's part). The source is the same `driverChipLabel` the ARAM row
+  // names, carried on SongFacts — never a second rule about which machine a total implies.
+  QLabel* aramCardTitle_ = nullptr;
   QLabel* aramStatusBadge_ = nullptr;
   QLabel* aramBudgetVal_ = nullptr;
   // The driver whose budget `aramBudgetVal_` is, in the row beside it — a dim parenthetical, so the 512 KiB

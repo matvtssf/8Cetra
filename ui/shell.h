@@ -28,6 +28,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/akao/akao_source_instruments.h"  // the FF8/FF9 import's own instrument set
+#include "akseq/codec/akao/akao_track_consolidate.h"  // `ConsolidateReport`: the export modal's merge report
 #include "akseq/codec/nes/nes_rom.h"  // NesRomProbe / decodeNesRomSong — the NES ROM import path
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/instrument_model.h"
@@ -122,6 +123,14 @@ class TransportBar : public QWidget {
                          const std::uint16_t* volLevels, const std::uint16_t* fullLevels,
                          int count);
   void setSoundingLevels(std::uint32_t mask, const std::uint16_t* levels, int count);
+  // THE SELECTED OUTPUT TARGET'S CHANNEL BUDGET (docs/87 §3). The user's rule: "we should tint the VU meters
+  // at the top ... the channel numbers from 9 to 24 should be red" when the target can sound fewer than 24,
+  // while the song still plays. `24` is the PlayStation SPU's count; a Super Famicom target reports 8 and the
+  // strip then paints channels beyond it red — the numbers and the trough edges - without changing a level.
+  //
+  // FED FROM `applyOutputTarget`, the one write that puts an output target in force, so the strip cannot
+  // describe a different machine from the one the session is exporting to.
+  void setChannelBudget(int channels);
   // How many meters show a non-zero level. soundingChannelCount counts LIT channels; the two disagreeing is
   // exactly how a stale feed looks, so both are reported.
   [[nodiscard]] int movingChannelCount() const;
@@ -142,6 +151,9 @@ class TransportBar : public QWidget {
   // "does the ribbon fit" is a question only these two numbers can answer.
   [[nodiscard]] int aramPaneWidth() const;
   [[nodiscard]] int aramPaneNaturalWidth() const;
+  // THE ARAM READOUT'S BUDGET STATE, as the pane classified it: 0 normal, 1 near the limit (yellow), 2 over
+  // it (red). Printed by `--report` so the colours a screenshot shows can be checked from a script too.
+  [[nodiscard]] int aramBudgetStateForCheck() const;
   // How many of the 24 channels are lit. Exposed so --report can show it without indChild, which needs a
   // Q_OBJECT the strip does not have.
   [[nodiscard]] int soundingChannelCount() const;
@@ -767,6 +779,13 @@ class MainWindow : public QMainWindow {
   // writer does, so a consolidation cannot be chosen and then ignored.
   [[nodiscard]] const akseq::codec::akao::Sequence& exportSequence() const;
   [[nodiscard]] bool outputTargetConsolidationRequested() const;
+  // WHAT THE HARDWARE-LIMIT MODAL SAID, and the merge report behind a consolidated export. The report names
+  // every source track whose notes could not all be placed (docs/87 §3); the summary is the modal's own
+  // sentence as `--report` evidence. Empty/last-export-absent before the first export.
+  [[nodiscard]] const akseq::codec::akao::ConsolidateReport& lastConsolidationReport() const {
+    return consolidationReport_;
+  }
+  [[nodiscard]] QString lastExportLimitSummary() const { return lastExportLimitSummary_; }
   // The user's own driver-base document, remembered across exports: an FF9 `.psf` (its 0xF0000 prefix is
   // the driver + boot patch), an FF8 `.psflib`, or a `.spc` snapshot for the SNES writers. Never shipped or
   // copied into a build.
@@ -783,6 +802,10 @@ class MainWindow : public QMainWindow {
   // decision flag that says it was chosen.
   akseq::codec::akao::Sequence consolidatedExportSeq_;
   bool consolidationRequested_ = false;
+  // The merge report behind that model, and the modal's own summary line, kept for `--report` so the promise
+  // "notes that cannot be placed are reported" is a printed fact rather than a claim.
+  akseq::codec::akao::ConsolidateReport consolidationReport_;
+  QString lastExportLimitSummary_;
   // THE BUTTON'S OWN PATH: resolve the host, ask where it goes, then run `exportPsfTo`. Factored out of
   // the button's slot so the check below can drive the same path with the save picker pre-answered.
   bool exportPsfInteractive(QString* error);
@@ -867,6 +890,13 @@ class MainWindow : public QMainWindow {
   void refreshMeterField();
   // The audio RAM budget, from the sequence's own size and the parsed bank.
   void refreshAramPane();
+  // PUSH THE SESSION'S OUTPUT TARGET INTO THE DISPLAYS THAT READ ITS HARDWARE BUDGET (docs/87 §3): the VU
+  // strip's channel budget and the ARAM pane's limit/colours. Called from `applyOutputTarget` — the one
+  // write that puts a target in force — and from the two other places that change the driver in force
+  // (`onDriverChange`, and `setOutputDriverForCheck`'s plugin branch), so the surfaces cannot be left
+  // describing the previous target after a change. Deliberately the ONLY feeder: a second source of truth
+  // here is how the strip and the ARAM budget come to disagree about which machine is selected.
+  void pushOutputTargetToDisplays();
   void resetReverbPlaybackState();
   // THE LIMIT IS THE CURRENT OUTPUT DRIVER'S MAXIMUM, AND THE USED FIGURE IS THE LOADED SONG'S OWN COST.
   //

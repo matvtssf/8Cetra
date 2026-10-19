@@ -1146,6 +1146,22 @@ class SpuChannelStrip : public QWidget {
     update();
   }
 
+  // HOW MANY HARDWARE CHANNELS THE SELECTED OUTPUT TARGET CAN SOUND (docs/87 §3).
+  //
+  // The user's rule, 2026-10-18: "how do you bring a song that's 24 hardware channels down to 8? ... our
+  // sequencer should still allow these channels to be used. HOWEVER, we should tint the VU meters at the top
+  // ... the channel numbers from 9 to 24 should be red". So this is a DISPLAY fact only: playback keeps every
+  // channel it had, and a cell beyond the budget is drawn with the Theme's `danger` colour on its number and
+  // its trough edge. 24 is the SPU's own voice count and leaves every cell untouched; a Super Famicom target
+  // reports 8.
+  void setChannelBudget(int channels) {
+    const int wanted = std::clamp(channels, 0, static_cast<int>(kChannels));
+    if (wanted == channelBudget_) return;
+    channelBudget_ = wanted;
+    refreshEngagementTip();
+    update();
+  }
+
   [[nodiscard]] int columns() const { return columns_ == 0 ? 24 : columns_; }
 
   void setLevels(std::uint32_t mask, const std::uint16_t* adsr, const std::uint16_t* vol,
@@ -1274,9 +1290,13 @@ class SpuChannelStrip : public QWidget {
       const int row = static_cast<int>(i) / columns_;
       const QRectF cell(1.0 + col * (kCellW + kCellGap), 1.0 + row * rowStride, kCellW, cellH);
       const bool lit = (mask_ & (std::uint32_t{1} << i)) != 0;
+      // BEYOND THE SELECTED OUTPUT TARGET'S CHANNELS (docs/87 §3). Channels are 1-based on screen: with an
+      // 8-channel target, cells 8..23 are the red 9-24 the user asked for. The LEVEL still draws normally —
+      // "it should play back in our editor" — so only the trough edge and the number are tinted.
+      const bool beyondTarget = static_cast<int>(i) >= channelBudget_;
 
       // THE TROUGH, always drawn, so an unlit channel reads as "silent" rather than as a gap.
-      p.setPen(QPen(lit ? theme_.accentHover : theme_.border, 1));
+      p.setPen(QPen(beyondTarget ? theme_.danger : (lit ? theme_.accentHover : theme_.border), 1));
       p.setBrush(theme_.windowBg);
       p.drawRoundedRect(cell, metrics::kRadiusSmall, metrics::kRadiusSmall);
 
@@ -1303,6 +1323,10 @@ class SpuChannelStrip : public QWidget {
       // serving (the cell position already says the hardware channel, and the track is what the user is
       // choosing between). A relocated voice gets an accent stripe and an accent label, so the stagger
       // across notes is visible at a glance instead of being merely implied by the meter moving.
+      //
+      // RED WINS OVER EVERY OTHER NUMBER COLOUR at a cell the selected target cannot sound: the user's
+      // "channel numbers from 9 to 24 should be red" is a statement about the CELL, and a dynamic relocation
+      // accent is about the assignment. The stripe stays accent so the dynamic display is not lost.
       const QRectF numRect(cell.left() - 2.0, cell.bottom() + 1.0, cell.width() + 4.0, numH);
       p.setFont(numFont);
       const std::uint8_t served = tracks_[i];
@@ -1312,10 +1336,10 @@ class SpuChannelStrip : public QWidget {
           p.fillRect(QRectF(cell.left(), cell.top() + 1.0, 2.0, cell.height() - 2.0),
                      theme_.accentHover);
         }
-        p.setPen(relocated ? theme_.accent : theme_.textDim);
+        p.setPen(beyondTarget ? theme_.danger : (relocated ? theme_.accent : theme_.textDim));
         p.drawText(numRect, Qt::AlignCenter, QString::number(served + 1));
       } else {
-        p.setPen(theme_.textFaint);
+        p.setPen(beyondTarget ? theme_.danger : theme_.textFaint);
         p.drawText(numRect, Qt::AlignCenter, QString::number(i + 1));
       }
     }
@@ -1343,6 +1367,10 @@ class SpuChannelStrip : public QWidget {
   std::array<std::uint8_t, kChannels> tracks_{};
   bool dynamic_ = false;
   std::uint32_t drops_ = 0;
+  // THE SELECTED OUTPUT TARGET'S HARDWARE CHANNEL COUNT (docs/87 §3), fed by `TransportBar::setChannelBudget`
+  // from `MainWindow::applyOutputTarget`. 24 = the SPU's own count = every cell normal; a lower value makes
+  // the cells past it red without touching their levels.
+  int channelBudget_ = static_cast<int>(kChannels);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -4123,6 +4151,47 @@ std::vector<std::string> MainWindow::transportReport() const {
   if (!lastSoundingNote_.empty()) out.push_back(lastSoundingNote_);
   // The new-song state, so "did the dialog actually build a song" is a number rather than an impression.
   if (isNewSong_) out.push_back("newsong: " + newSongSummary().toStdString());
+
+  // THE HARDWARE-LIMIT DISPLAYS (docs/87 §3), as the shipped window holds them. The screenshot is the
+  // evidence about COLOUR; this is the evidence about what the colour was computed from — the selected output
+  // target's channel count and ARAM budget, the figures the pane classified, and the state it landed in. The
+  // user's rule ("channel numbers 9 to 24 red", "499K / 64K (780%) ... red", "60 to 64K yellow") is checkable
+  // from these two together, and not from either one alone.
+  {
+    const akseq::config::MusicSystemDriver& target = runningDriver();
+    const AramFigures figures = aramFigures();
+    const int state = transport_ == nullptr ? 0 : transport_->aramBudgetStateForCheck();
+    const std::string readout =
+        transport_ == nullptr ? std::string() : transport_->aramPaneReadout().toStdString();
+    char limit[768];
+    std::snprintf(limit, sizeof(limit),
+                  "hardware limits: output target '%s' (chip %s, %d channel(s), %lld KiB ARAM); song %zu "
+                  "track(s); VU channels 1-%d normal, %d-%d RED; ARAM figure %lld/%lld KiB; pane \"%s\"; "
+                  "state=%s",
+                  std::string(target.id).c_str(), std::string(akseq::config::driverChipLabel(target)).c_str(),
+                  target.budget.channels,
+                  static_cast<long long>(target.budget.aramBytes) / 1024, seq_.tracks.size(),
+                  std::min<int>(target.budget.channels, 24),
+                  std::min<int>(target.budget.channels + 1, 24), 24, figures.used / 1024,
+                  figures.limit / 1024, readout.c_str(),
+                  state == 2 ? "OVER-LIMIT-RED" : state == 1 ? "NEAR-LIMIT-YELLOW" : "NORMAL");
+    out.push_back(limit);
+    // AND WHAT THE EXPORT MODAL SAID, if an export has run this session (docs/87 §3). The merge report's own
+    // per-track drop lines travel in `snesImportReport`; this is the modal's answer.
+    if (!lastExportLimitSummary_.isEmpty()) {
+      out.push_back("export limit: " + lastExportLimitSummary_.toStdString());
+      for (const akseq::codec::akao::TrackConsolidation& source :
+           consolidationReport_.perSourceTrack) {
+        if (source.notesDropped == 0) continue;
+        char dropped[256];
+        std::snprintf(dropped, sizeof(dropped),
+                      "consolidate: track %d kept %d of %d note(s), dropped %d (destination %d)",
+                      source.track + 1, source.notesKept, source.noteEvents, source.notesDropped,
+                      source.destination + 1);
+        out.push_back(dropped);
+      }
+    }
+  }
   return out;
 }
 
@@ -4631,6 +4700,10 @@ void MainWindow::refreshSongPanel() {
     if (const akseq::config::MusicSystemDriver* owner = akseq::config::driverById(figures.outputDriverId);
         owner != nullptr) {
       facts.aramBudgetOwner = QString::fromStdString(std::string(akseq::loc::tr(owner->title)));
+      // AND WHICH CHIP, from the registry's ONE chip-label rule: the Songs card's title names it, so a 64 KiB
+      // budget reads as the Super Famicom's rather than as a PlayStation total that shrank (docs/87 §3).
+      facts.aramChipLabel =
+          QString::fromLatin1(akseq::config::driverChipLabel(*owner));
     }
   }
 
@@ -4971,6 +5044,72 @@ void MainWindow::onExportDialog() {
   }
   lastExportSummary_ = dialog.summary();
 
+  // =============================================================================================
+  // THE HARDWARE-LIMIT WARNING (docs/87 §3; the user's own words are on `ExportLimitDialog`)
+  // =============================================================================================
+  //
+  // The user: "If a song exports that is within memory limits, it should still work, but open a modal that
+  // warns that it cannot export more than 8 channels and it should only take the first 8 tracks. There can be
+  // an option that asks the user if they want to consolidate the tracks as best it can."
+  //
+  // So this runs AFTER the format/driver choice (the target is what the limit belongs to) and BEFORE anything
+  // is written. The chosen writer's catalogue row supplies the two hardware numbers, and the ARAM estimate is
+  // the SAME `aramFigures()` the ribbon and the Songs card show — the modal must not quote a different memory
+  // number from the surfaces above it.
+  //
+  // SET-AND-CONSUME, like the export's tag overrides: clearing it here means a previous export's consolidated
+  // model can never leak into this one, and `exportSequence()` is the single read the writer does.
+  consolidatedExportSeq_ = akseq::codec::akao::Sequence{};
+  consolidationRequested_ = false;
+  consolidationReport_ = akseq::codec::akao::ConsolidateReport{};
+  lastExportLimitSummary_.clear();
+  if (dialog.format() == ExportFormat::Psf) {
+    const std::string chosenDriver = dialog.outputDriverId().isEmpty()
+                                         ? currentDriverId_
+                                         : dialog.outputDriverId().toStdString();
+    const akseq::config::MusicSystemDriver* target = akseq::config::driverById(chosenDriver);
+    const int channelBudget = target != nullptr ? target->budget.channels : 0;
+    const long long aramLimit = target != nullptr ? static_cast<long long>(target->budget.aramBytes) : 0;
+    const AramFigures figures = aramFigures();
+    const int trackCount = static_cast<int>(seq_.tracks.size());
+    if (ExportLimitDialog::warnsFor(channelBudget, trackCount, figures.used, aramLimit)) {
+      ExportLimitDialog limitDialog(theme_, channelBudget, trackCount, figures.used, aramLimit, this);
+      lastExportLimitSummary_ = limitDialog.summary();  // the state it opened on; updated again after exec
+      if (limitDialog.exec() != QDialog::Accepted ||
+          limitDialog.decision() == ExportLimitDecision::Cancel) {
+        lastExportLimitSummary_ = limitDialog.summary();
+        statusBar()->showMessage(
+            uiText("status.export.cancelled", {{"what", uiText("io.psf.export").toStdString()}}), 4000);
+        return;
+      }
+      lastExportLimitSummary_ = limitDialog.summary();
+      if (limitDialog.decision() == ExportLimitDecision::Consolidate && channelBudget > 0) {
+        consolidationReport_ = akseq::codec::akao::ConsolidateReport{};
+        consolidatedExportSeq_ =
+            akseq::codec::akao::consolidateTracks(seq_, channelBudget, &consolidationReport_);
+        consolidationRequested_ = true;
+        // THE LOSS IS SAID WHERE THE USER IS LOOKING, with the merge's own counts, and the full per-source
+        // report travels with the export (`lastConsolidationReport()`), so "notes that cannot be placed are
+        // reported" is a fact rather than the checkbox's promise.
+        statusBar()->showMessage(
+            uiText("status.export.limit.consolidated",
+                   {{"tracks", std::to_string(consolidationReport_.sourceTracks)},
+                    {"budget", std::to_string(channelBudget)},
+                    {"kept", std::to_string(consolidationReport_.notesKept)},
+                    {"dropped", std::to_string(consolidationReport_.notesDropped)}}),
+            9000);
+      } else {
+        // "Just take the first tracks": the writer truncates to the target's channel count and counts what it
+        // leaves out (`SpcExportOptions::maxTracks`), so the model here stays the unedited one.
+        statusBar()->showMessage(
+            uiText("status.export.limit.first",
+                   {{"budget", std::to_string(channelBudget)},
+                    {"tracks", std::to_string(trackCount)}}),
+            7000);
+      }
+    }
+  }
+
   // ONE ENTRY POINT, THREE EXISTING EXPORTERS. Whichever tab was chosen decides which of the project's own
   // export functions runs — nothing new is written here, and each keeps the guards it already had.
   switch (dialog.format()) {
@@ -5054,7 +5193,11 @@ bool MainWindow::exportPsfInteractive(QString* error) {
         snesTarget ? pluginStem + QStringLiteral("_edited.spc")
                    : pluginStem + (selfContained ? QStringLiteral("_export.psf")
                                                  : QStringLiteral("_export.minipsf"));
-    const QString pluginPath = akseq::ui::choosePsfSavePath(this, QString(), suggested);
+    // THE PICKER FOLLOWS THE FORMAT. A `.spc` output is a complete snapshot, so it gets the SPC title,
+    // filter and default extension; the PSF picker would offer *.psf/*.minipsf and misname the file.
+    const QString pluginPath = snesTarget
+                                   ? akseq::ui::chooseSpcSavePath(this, suggested)
+                                   : akseq::ui::choosePsfSavePath(this, QString(), suggested);
     if (pluginPath.isEmpty()) return false;
     return exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), pluginPath, error);
   }
@@ -6322,6 +6465,12 @@ void TransportBar::setSoundingLevels(std::uint32_t mask, const std::uint16_t* le
   setSoundingLevels(mask, levels, nullptr, nullptr, count);
 }
 
+// THE SELECTED OUTPUT TARGET'S HARDWARE CHANNEL COUNT, forwarded to the strip (docs/87 §3). The strip owns the
+// painting rule; the transport owns nothing about it, so there is no second copy of the number.
+void TransportBar::setChannelBudget(int channels) {
+  if (channels_ != nullptr) channels_->setChannelBudget(channels);
+}
+
 void TransportBar::setAramUsage(long long usedBytes, long long limitBytes, long long samplesBytes,
                                      long long opcodeBytes, long long driverRuntimeBytes, long long echoBytes,
                                      const QString& driverName) {
@@ -6353,6 +6502,9 @@ bool TransportBar::aramPaneDriverCellVisible() const {
 int TransportBar::aramPaneWidth() const { return aramPane_ == nullptr ? 0 : aramPane_->ownWidth(); }
 int TransportBar::aramPaneNaturalWidth() const {
   return aramPane_ == nullptr ? 0 : aramPane_->naturalWidth();
+}
+int TransportBar::aramBudgetStateForCheck() const {
+  return aramPane_ == nullptr ? 0 : static_cast<int>(aramPane_->budgetState());
 }
 
 int TransportBar::movingChannelCount() const {
@@ -6645,6 +6797,23 @@ bool MainWindow::outputTargetUsesDynamicAllocation(const std::string& driverId) 
   return driver != nullptr && driver->allocation() == akseq::config::ChannelAllocation::LowestPriority;
 }
 
+// PUSH THE SELECTED OUTPUT TARGET'S HARDWARE BUDGET INTO THE DISPLAYS THAT READ IT (docs/87 §3).
+//
+// The user's rule is that the surfaces "say what the selected OUTPUT target can take": the VU strip tints the
+// channels past the target's voice count red, and the ARAM readout measures against the target's own sample
+// memory. Both are fed HERE and nowhere else, from `runningDriver()` — the driver the session has in force,
+// which `applyOutputTarget` (and `onDriverChange` for a manual change) is the only writer of. A second place
+// that resolved a target would be a second answer, which is the defect this one feeder exists to prevent.
+void MainWindow::pushOutputTargetToDisplays() {
+  if (transport_ == nullptr) return;
+  const akseq::config::MusicSystemDriver& driver = runningDriver();
+  transport_->setChannelBudget(driver.budget.channels);
+  // The ARAM pane's limit IS this driver's maximum, so the figures are recomputed rather than adjusted: the
+  // used figure can change with a different bank/chip as well as the limit (a SNES target's samples are not a
+  // PlayStation target's), and the pane's colour rule reads the pair.
+  refreshAramPane();
+}
+
 void MainWindow::applyOutputTarget(const std::string& driverId) {
   pendingOutputDriverId_.clear();
   const akseq::config::MusicSystemDriver* known = akseq::config::driverById(driverId);
@@ -6663,6 +6832,9 @@ void MainWindow::applyOutputTarget(const std::string& driverId) {
   // `onDriverChange` makes). It is harmless before a song is loaded: `refreshFromModel` re-applies it with
   // the loaded song's own context at the end of every load.
   if (instruments_ != nullptr) instruments_->setOutputDriverId(driverId);
+  // AND THE HARDWARE-LIMIT DISPLAYS FOLLOW THE TARGET (docs/87 §3): channels past a SNES target's 8 turn red
+  // in the VU strip and the ARAM readout measures against its 64 KiB, from this one write.
+  pushOutputTargetToDisplays();
 }
 
 void MainWindow::openDriverChangeDialog() {
@@ -6702,6 +6874,9 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
     // THE FF9 DRIVER ALONE GIVES 0xFE 10/11/1D/1E THEIR RESERVED-CURSOR MEANING (docs/82); FF7 and FF8
     // keep the measure-marker reading. This is a property of the OUTPUT driver the user chose.
     playback_.setReservedVoiceCursor(pluginKnown->akaoVersion == akseq::config::AkaoVersion::V3_2);
+    // The check seam changes the session's target too, so the hardware-limit displays follow it here exactly
+    // as they do after a load (`applyOutputTarget`) and after the Change modal (`onDriverChange`).
+    pushOutputTargetToDisplays();
     return currentDriverId_;
   }
   // THE SAME WRITE THE ACCEPTED DIALOG PERFORMS. A check that set `currentDriverId_` itself would pass even
@@ -6759,6 +6934,10 @@ void MainWindow::onDriverChange(const QString& driverId) {
     }
   }
   refreshSongPanel();
+  // AND THE HARDWARE-LIMIT DISPLAYS, which are a property of the driver now in force: the VU strip's channel
+  // budget and the ARAM limit/colours. Without this a change to a SNES target left the ribbon describing the
+  // PlayStation it came from — the strip still showed 24 normal channels and 512 KiB beside a 64 KiB target.
+  pushOutputTargetToDisplays();
   // AND THE OUTPUT CATALOGUE MOVES WITH IT. `refreshSongPanel` fills the Song Info pane and never touches
   // `instrumentModel_`, so before this call the mapping modal's OUTPUT suggestions were still scored against
   // the catalogue of the driver the session was in BEFORE the change: the user's "output suggestions don't
@@ -8209,6 +8388,19 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     auto* dialog = new DriverChangeDialog(theme_, this);
     dialog->setDriverId(currentDriverId_);
     return dialog;
+  }
+  // THE EXPORT HARDWARE-LIMIT MODAL (docs/87 §3). Built from the SESSION's live target and figures, with a
+  // track count one above the budget when the loaded song already fits — the photograph then shows the state
+  // the modal exists for (both sentences and the consolidation option) instead of a dialog with them hidden.
+  if (which == QLatin1String("export-limit")) {
+    const akseq::config::MusicSystemDriver& target = runningDriver();
+    const AramFigures figures = aramFigures();
+    int trackCount = static_cast<int>(seq_.tracks.size());
+    if (target.budget.channels > 0) {
+      trackCount = std::max(trackCount, target.budget.channels + 8);
+    }
+    return new ExportLimitDialog(theme_, target.budget.channels, trackCount, figures.used,
+                                 static_cast<long long>(target.budget.aramBytes), this);
   }
   if (which == QLatin1String("songlist")) {
     // NES MODE when the session's ROM is one of the three NES games: its rows are the ROM-order names
@@ -11146,6 +11338,30 @@ std::vector<std::string> MainWindow::snesImportReport() const {
                     transport_->aramPaneDriverCellVisible() ? "shown" : "hidden",
                     transport_->aramPaneWidth(), transport_->aramPaneNaturalWidth(), this->width());
       out.push_back(buf);
+      // THE COLOUR STATE THE PANE CLASSIFIED THE FIGURES INTO (docs/87 §3): 0 normal, 1 near the limit
+      // (yellow), 2 over it (red). A screenshot shows the colour; this says which state the colour came
+      // from, so "the used figure and the percentage are red" is checkable from a script as well as an eye.
+      const int state = transport_->aramBudgetStateForCheck();
+      std::snprintf(buf, sizeof(buf),
+                    "snes-aram readout state: %s; channel budget %d of 24 from target '%s'%s",
+                    state == 2 ? "OVER-LIMIT-RED" : state == 1 ? "NEAR-LIMIT-YELLOW" : "NORMAL",
+                    budget.budget.channels, budgetId.c_str(),
+                    transport_->aramPaneReadout().isEmpty() ? " (no readout)" : "");
+      out.push_back(buf);
+    }
+    // WHAT THE HARDWARE-LIMIT MODAL SAID on the last Export, if it was shown (docs/87 §3). Set by
+    // `onExportDialog`; the merge report itself is `lastConsolidationReport()` and the writer reads
+    // `exportSequence()`.
+    if (!lastExportLimitSummary_.isEmpty()) {
+      out.push_back("export limit: " + lastExportLimitSummary_.toStdString());
+      for (const akseq::codec::akao::TrackConsolidation& source : consolidationReport_.perSourceTrack) {
+        if (source.notesDropped == 0) continue;
+        std::snprintf(buf, sizeof(buf),
+                      "consolidate: track %d kept %d of %d note(s), dropped %d (destination %d)",
+                      source.track + 1, source.notesKept, source.noteEvents, source.notesDropped,
+                      source.destination + 1);
+        out.push_back(buf);
+      }
     }
   }
   // WHAT THE SEQUENCE ACTUALLY ASKS EACH TRACK FOR, first ProgramChange per track. With the FF4 bank
@@ -13725,15 +13941,18 @@ void MainWindow::layoutPlayheadOverlay() {
 // ---------------------------------------------------------------------------------------------
 // The ARAM figures, computed once
 // ---------------------------------------------------------------------------------------------
-// THE LIMIT IS THE CURRENT OUTPUT DRIVER'S MAXIMUM. That is what this number IS: not where the music came
-// from, not the machine that first held the samples — the memory of the driver that is PLAYING the song.
+// THE LIMIT IS THE SELECTED OUTPUT TARGET'S MAXIMUM. That is what this number IS: not where the music came
+// from, not the machine that first held the samples — the sample memory of the output target the session is
+// going to write for, which is the machine the music is played through and exported to.
 //
 // THE USER'S RULE, 2026-10-13, after a round of mine took the source driver's budget instead: *"The purpose of
 // the ARAM output is to show the maximum of the current driver. Because FF7 is the only current OUTPUT driver,
-// 512K must be used. In the future when we have SNES output drivers, THEN we will use 64K."* So `runningDriver()`
-// — the driver the Song Info pane names and whose Change modal sets it — is the ONLY authority here, and the
-// day a Super Famicom driver becomes `Current` this pane will read 64K because `runningDriver()` will say so.
-// It is not a switch to add now.
+// 512K must be used. In the future when we have SNES output drivers, THEN we will use 64K."* The SNES writers
+// exist now (`config/driver.h`'s ff4/ff5/ff6 rows declare 64 KiB and 8 channels), so the "future" clause is
+// live: `runningDriver()` resolves the applied output target — `applyOutputTarget` is the only write that puts
+// one in force, and it falls back to the first playable driver when none has been applied — so a Super
+// Famicom session reads 64K with no switch anywhere. The target's id travels WITH the limit (`outputDriverId`)
+// so the pane's chip label and this number cannot describe two different machines.
 //
 // This is the same rule the user gave a round earlier and I broke: *"that modal should be showing the memory
 // usage for the output driver that's currently being used, and that's FF7, so that should be whatever/512K. At
@@ -13765,7 +13984,10 @@ void MainWindow::layoutPlayheadOverlay() {
 // would have to be labelled an approximation).
 MainWindow::AramFigures MainWindow::aramFigures() const {
   AramFigures figures;
-  // 1. THE LIMIT IS THE CURRENT OUTPUT DRIVER'S MAXIMUM — see the block comment above.
+  // 1. THE LIMIT IS THE SELECTED OUTPUT TARGET'S MAXIMUM, with the running driver as the fallback — see the
+  //    block comment above. `runningDriver()` answers the driver `applyOutputTarget`/`onDriverChange` put in
+  //    force and refuses a `Future` row, so the resolved target and the fallback are one answer here; the id
+  //    travels with the number so the chip label cannot be read from a second, differently-resolved driver.
   const akseq::config::MusicSystemDriver& driver = runningDriver();
   figures.outputDriverId = driver.id;
   figures.limit = static_cast<long long>(driver.budget.aramBytes);

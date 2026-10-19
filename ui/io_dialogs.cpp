@@ -2065,6 +2065,21 @@ QString choosePsfSavePath(QWidget* parent, const QString& sourcePath, const QStr
   return chosen;
 }
 
+// THE SPC EXPORT'S OWN PICKER (docs/87). The FF4/FF5/FF6 writers return a complete `.spc` snapshot, not a
+// PSF container, so the PSF picker would misname the file (and a `.psf` extension on snapshot bytes is a
+// file every player would misread). Same instance-dialog helper and same check override as the PSF picker,
+// so `--export-psf-dialog` drives this path too.
+QString chooseSpcSavePath(QWidget* parent, const QString& suggestedName) {
+  if (!psfSavePathOverride().isEmpty()) return psfSavePathOverride();
+  QString chosen;
+  const QString filter = fileFilter(locText("io.filter.spc"), QStringLiteral("*.spc"));
+  if (!chooseSaveFile(parent, locText("io.title.exportSpc"), filter, QStringLiteral("spc"), suggestedName,
+                      chosen)) {
+    return {};
+  }
+  return chosen;
+}
+
 bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequence& edited,
                      const std::vector<std::uint8_t>& flattened,
                      const std::vector<akseq::edit::Shift>& shifts, const QString& outPath,

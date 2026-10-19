@@ -160,11 +160,11 @@ mml.nosong = MML を表示するには曲を開いてください。AKAO はバ�
 mml.edit = 編集
 mml.apply = 適用
 mml.cancel = 取消
-action.reverb = リバーブ OFF
-status.reverb.off = リバーブをバイパスしました
-status.reverb.on = リバーブを有効にしました
-status.reverb.solo = リバーブソロ: 入 (ドライ音をミュート)
-status.reverb.unsolo = リバーブソロ: 切 (通常再生に戻る)
+action.reverb = エコー OFF
+status.reverb.off = エコーをバイパスしました
+status.reverb.on = エコーを有効にしました
+status.reverb.solo = エコーソロ: 入 (ドライ音をミュート)
+status.reverb.unsolo = エコーソロ: 切 (通常再生に戻る)
 
 # --- 楽器 / サンプルモデル (docs/12) ------------------------------------------------------------
 app.tab.samples = サンプル
@@ -248,7 +248,7 @@ instrument.map.column.sample = サンプル
 instrument.map.column.relunity = 基準鍵
 instrument.map.column.volume = 音量
 instrument.map.column.pan = パン
-instrument.map.column.reverb = リバーブ
+instrument.map.column.reverb = エコー
 instrument.map.column.attack = アタック
 instrument.map.column.sustainrate = サステインレート
 instrument.map.column.sustainmode = サステインモード
@@ -267,9 +267,9 @@ instrument.map.tip.attack = アタックレート。bit 7 は指数アタック�
 instrument.map.tip.sustainrate = サステインレート
 instrument.map.tip.sustainmode = サステインモード。ドライバーの値は 0/3/5/7 の4つ
 instrument.map.tip.release = リリースレート
-instrument.map.tip.reverb = このレコードのリバーブ ON/OFF。「継承」はトラックの送りを変更しません
-#. リバーブスイッチ自身に表示する状態の語 (マッピングモーダルの ON/OFF デザイン)。3つ目は旋律リージョンの
-#. 「-1」= 上書きしない、つまりトラックのリバーブ送りをそのまま使う状態です。
+instrument.map.tip.reverb = このレコードのエコー ON/OFF。「継承」はトラックの送りを変更しません
+#. エコースイッチ自身に表示する状態の語 (マッピングモーダルの ON/OFF デザイン)。3つ目は旋律リージョンの
+#. 「-1」= 上書きしない、つまりトラックのエコー送りをそのまま使う状態です。
 instrument.switch.on = ON
 instrument.switch.off = OFF
 instrument.switch.inherit = 継承
@@ -308,7 +308,7 @@ instrument.application.noEncoder = このビルドには {driver} の出力エ�
 #. エフェクト自体を表現できないドライバー。
 instrument.effect.volume = 音量
 instrument.effect.pan = パン
-instrument.effect.reverb = リバーブ
+instrument.effect.reverb = エコー
 instrument.effect.attack = アタック
 instrument.effect.sustainrate = サステインレート
 instrument.effect.sustainmode = サステインモード
@@ -438,7 +438,7 @@ transport.stop.hint = 停止 (Esc)
 transport.reverb.hint = エフェクト バイパス (R) - 左クリック: バイパス, 右クリック: ソロ
 transport.reverb.bypassed.hint = エフェクト バイパス中 (R) - 左クリック: 有効化, 右クリック: ソロ
 transport.tempo.hint = テンポ (BPM) - 入力してEnter
-transport.reverb = リバーブ
+transport.reverb = エコー
 
 status.export.complete = {what} 完了
 status.export.cancelled = {what} 中止
@@ -575,7 +575,7 @@ modulation.tooltip.increase = {setting} を上げる
 modulation.hint = Escape で閉じます。変更はすぐに適用されます。
 modulation.shape.unsupported = このビルドでは対応していない波形
 
-help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   R リバーブ   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
+help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   R エコー   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
 
 
 app.tab.songlist.hint = 曲一覧 - コレクション内の曲のブラウズと試聴
@@ -630,7 +630,7 @@ transport.snap.hint = 編集をグリッドにスナップ (N)
 transport.bars.hint = 小節.拍（曲の拍子による）
 transport.progress.hint = 曲中の位置。網掛けはループ区間
 transport.stop.marker.hint = 停止 (Esc)
-transport.effects.solo.hint = リバーブ ソロ (R) - 右クリックで通常再生に戻る
+transport.effects.solo.hint = エコー ソロ (R) - 右クリックで通常再生に戻る
 transport.vu.adsr = ADSR
 transport.vu.adsr.hint = ADSR エンベロープレベル
 transport.vu.vol = 音量
@@ -672,7 +672,7 @@ about.version = バージョン {version}
 about.build = プレビュー前 開発ビルド
 about.ack.heading = 謝辞
 about.ack.sources = PSF フォーマットは Neill Corlett によって作成・文書化されました。AKAO の知識は VGMTrans プロジェクト（zlib ライセンス）、Qhimm コミュニティのドキュメント、そして Christopher Snowhill (kode54) による psflib（MIT）に負っています。
-about.ack.code = SPU のリバーブ DSP は Neill Corlett 氏の PeOPS リバーブの移植で、その8つのダウンサンプリング係数も同氏のものです（本プロジェクトはそのプレイヤーのライセンスを確認できていません）。ノイズ生成器の LFSR と波形テーブルは pcsx-r が導出し DuckStation が搭載しているものです。VGMTrans の AKAO ソースは zlib のもとで本プロジェクトの参照ツールに転記しています。NES デコーダは、Disch 氏の FF1 完全逆アセンブリと Quantam 氏の FF2/FF3 仕様から、ドライバ自身のルックアップテーブルをそのままコピーして含んでいます。
+about.ack.code = SPU のエコー DSP は Neill Corlett 氏の PeOPS リバーブ実装の移植で、その8つのダウンサンプリング係数も同氏のものです（本プロジェクトはそのプレイヤーのライセンスを確認できていません）。ノイズ生成器の LFSR と波形テーブルは pcsx-r が導出し DuckStation が搭載しているものです。VGMTrans の AKAO ソースは zlib のもとで本プロジェクトの参照ツールに転記しています。NES デコーダは、Disch 氏の FF1 完全逆アセンブリと Quantam 氏の FF2/FF3 仕様から、ドライバ自身のルックアップテーブルをそのままコピーして含んでいます。SNES S-DSP のエコー部は、nocash 氏の fullsnes と SNESdev wiki の S-DSP レジスタ資料に公開されている演算に基づいて実装したもので、エミュレータのコードは含みません。曲ごとのエコー設定の測定には、Sour 氏の Mesen 2（GPLv3）を測定専用のオラクルとして使用しました。
 about.ack.oracles = 再生とハードウェアの挙動は、BRR890 氏の PSF SPU Player（GPL-2.0-or-later）、Sour 氏の Mesen 2 エミュレータ（GPLv3）、DuckStation と vgmstream、nocash 氏の psx-spx および NESdev wiki のハードウェア資料との比較で検証しました。NES の研究は Disch 氏の FF1 完全逆アセンブリ、GilGalad75 氏のドライバ再構築、Quantam 氏の FF2/FF3 仕様に基づいています。UI の滑らかな操作の手法は SoundCraft（MIT/Apache-2.0）を参考にしました。
 about.license.heading = ライセンス
 about.license.body = 8Cetra は MIT ライセンスで公開されています。The Qt Company が GNU LGPL v3 で提供する Qt 6 上で動作し、Jean-loup Gailly と Mark Adler の zlib を使用しています。
@@ -722,6 +722,14 @@ export.includeSf2 = SF2 サンプルバンクも書き出す
 export.length.hint = レンダリングする長さ。曲の長さから自動入力されます。
 export.fadeout.hint = 終端のフェード時間。曲の長さから自動入力されます。音声をレンダリングする WAV のみで使われます。
 export.nothing = 書き出せません: 先に曲を読み込んでください
+export.limit.title = この曲はこのままではエクスポートできません
+export.limit.channels = この出力ドライバのハードウェアチャンネルは{budget}で、この曲には{tracks}トラックあります。書き出せるのは{budget}チャンネルまでなので、最初の{budget}トラックだけがエクスポートされます。
+export.limit.memory = 曲がこのドライバのメモリ上限を超えています: 推定{used} / {limit}。
+export.limit.consolidate = 可能な限りトラックを統合する（時間的に重ならないパートをマージ。配置できないノートは報告されます）
+export.limit.consolidate.hint = 各トラックは同時に1音しか鳴らせないため、ノートが重ならない場合のみパートを統合します。配置できないノートは破棄され、集計されます。オフ: 最初の{budget}トラックのみ書き出します。
+export.limit.note = 再生には影響しません。書き出すファイルの制限です。
+status.export.limit.consolidated = {tracks}トラックを{budget}チャンネルに統合しました: {kept}ノート保持, {dropped}破棄
+status.export.limit.first = 最初の{budget}トラック（全{tracks}トラック中）を書き出しました（対象ドライバは{budget}チャンネル）
 status.save.placeholder = 保存は未実装です。曲を書き出すには「書き出し」を使ってください
 status.open.list = 曲を開くには、レールの「曲」タブを使うか、コマンドラインでファイルを渡してください
 
@@ -736,7 +744,7 @@ aram.opcodes.hint = オペコード: {opcodes}
 aram.driver.hint = ドライバー実行部 (推定): {driver}
 aram.used.hint = 使用: {used} / {limit} — サンプル + オペコード + ドライバー実行部 + エコー
 aram.echo.hint = エコー: {echo}
-aram.reverb.hint = リバーブ: {reverb}
+aram.reverb.hint = エコー: {reverb}
 
 # 枠なしウィンドウボタン (ui/shell.cpp, WindowButtons)。
 window.close = 閉じる
@@ -758,6 +766,7 @@ io.title.exportManifest = 楽器マニフェストの書き出し
 io.title.exportMidi = MIDI の書き出し
 io.title.exportPsf = PSF の書き出し
 io.title.exportSf2 = SoundFont 2 の書き出し
+io.title.exportSpc = SPC をエクスポート
 io.title.exportWav = WAV の書き出し
 io.title.importMidi = MIDI の読み込み
 io.title.driverBase = ドライバーベース文書を選択（お持ちの FF9 PSF または ff8.psflib）
@@ -783,7 +792,7 @@ status.summary.nosong = 曲なし
 # 日本語モードで文が半分英語になる。
 undo.label.key = キー {before} -> {after}（トラック {track}、{shifts} シフト）
 undo.label.loopcount = トラック {track} のリピート回数: x{before} -> x{after}
-undo.label.reverb = リバーブ プリセット {before} -> {after}
+undo.label.reverb = エコー プリセット {before} -> {after}
 undo.label.mml = MML 編集
 undo.label.selected = 音符を選択: トラック {track} イベント {event}
 #. W（ライト）ボタンのバッジ。M / S と並ぶ 1 文字だが、描画側のリテラルではなくカタログで解決する。
@@ -803,13 +812,13 @@ rack.tempo = テンポ
 modulation.state.closed = 対応するオフイベントで終了
 modulation.state.stillOn = トラック終端でも継続
 
-# --- リバーブ プリセット (ui/reverb_dialog.cpp、Songs タブのリバーブ行から開く) ---
+# --- エコー プリセット (ui/reverb_dialog.cpp、Songs タブのエコー行から開く) ---
 #
 # プリセットはシーケンス ヘッダー内の 1 フィールド (Sequence::reverbType) なので、トラック単位ではなく
 # 楽曲全体に適用されます。7 つの PSX プリセットは FF7 ドライバーが持つレジスタ設定で、そのうち到達可能な
 # 6 つを変換側の表から列挙しているため、ここに出る数値と変換が照合する数値は食い違いません。
-song.reverb = リバーブ
-reverb.title = リバーブ プリセット
+song.reverb = エコー
+reverb.title = エコー プリセット
 reverb.note.song = プリセットは楽曲ヘッダー内の 1 つの値なので、トラック単位ではなく楽曲全体に適用されます。
 reverb.note.derived = FF4 のエコー遅延 {delay} ms から選択されました。FF4 のエコー フィードバックと 8 タップ FIR に相当するものは PlayStation 側にありません。減衰はプリセット自身のコーム係数が決め、SPU にユーザー フィルターはありません。
 reverb.col.preset = プリセット
@@ -818,8 +827,8 @@ reverb.col.extent = 広がり
 reverb.col.aram = バッファ
 reverb.unit.ms = ms
 reverb.current = (現在)
-reverb.hint = 楽曲のリバーブ プリセットを選択
-status.reverb.done = リバーブ プリセット {preset} (タイプ {type})
+reverb.hint = 楽曲のエコー プリセットを選択
+status.reverb.done = エコー プリセット {preset} (タイプ {type})
 
 # ---- The Song tab's compact sections and the empty state (the Song Info overhaul) ----
 song.section.hardware = ハードウェア
@@ -856,8 +865,8 @@ songlist.unsaved.cancel = キャンセル
 songlist.output.title = ターゲットドライバ
 songlist.output.prompt = 取り込む曲の出力音楽システムドライバを選択してください：
 songlist.echo = エコー
-map.reverb = リバーブ
-map.reverb.hint = この取り込みがシーケンスヘッダーに書き込むリバーブプリセットです。すべてのトラックがリバーブに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。
+map.reverb = エコー
+map.reverb.hint = この取り込みがシーケンスヘッダーに書き込むエコープリセットです。すべてのトラックがエコーに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。
 map.reverb.none = なし（バイパス）
 keyboard.nodevice = 試聴出力が利用できません（{why}）。
 driver.change.hint = ドライバーの移行はまだ実装されていません。別のドライバーへ変更するには曲を別のオペコード体系に書き換える必要があるため、このボタンはプレースホルダーです。
@@ -926,7 +935,7 @@ preferences.buffer.frames = {frames} サンプル
 preferences.quality = 品質
 preferences.quality.normal = 標準
 preferences.quality.high = 高
-preferences.quality.hint = 「標準」は元のハードウェアを再現します。SPU自身の4点補間と保持されたリバーブテールを使うため、それに伴うエイリアシングも含みます（共有モードで動作し、他のアプリも同時に再生できます）。「高」はハードウェアを超える描画を行います。全ボイスに49タップの窓関数付きsinc補間、高音が帯域内へ折り返さないためのピッチ依存アンチエイリアス、保持ではなく再構成されたリバーブテール、さらに4倍オーバーサンプリングを使用します。排他モードをデバイスの最小周期で要求し、拒否された場合は共有モードに戻ってその旨を表示します。最悪ケース（24ボイス）で約5倍のCPUを使用し、選択時はWAV書き出しにも適用されます。
+preferences.quality.hint = 「標準」は元のハードウェアを再現します。SPU自身の4点補間と保持されたエコーテールを使うため、それに伴うエイリアシングも含みます（共有モードで動作し、他のアプリも同時に再生できます）。「高」はハードウェアを超える描画を行います。全ボイスに49タップの窓関数付きsinc補間、高音が帯域内へ折り返さないためのピッチ依存アンチエイリアス、保持ではなく再構成されたエコーテール、さらに4倍オーバーサンプリングを使用します。排他モードをデバイスの最小周期で要求し、拒否された場合は共有モードに戻ってその旨を表示します。最悪ケース（24ボイス）で約5倍のCPUを使用し、選択時はWAV書き出しにも適用されます。
 preferences.midi.in = MIDI入力
 preferences.midi.out = MIDI出力
 preferences.midi.none = なし
@@ -948,8 +957,8 @@ preferences.vst.notImplemented = 未接続 - このビルドではVSTブリッ�
 preferences.language = 言語
 preferences.language.en = 英語
 preferences.language.ja = 日本語
-preferences.reverb = リバーブのウェット量
-preferences.interface.hint = 言語はすぐに反映されます。リバーブのウェット量は、曲のリバーブ命令が要求する深さに対する割合です。100がプレイヤーの既定値です。
+preferences.reverb = エコーのウェット量
+preferences.interface.hint = 言語はすぐに反映されます。エコーのウェット量は、曲のエコー命令が要求する深さに対する割合です。100がプレイヤーの既定値です。
 preferences.reset = 既定に戻す
 preferences.apply = 適用
 

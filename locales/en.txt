@@ -197,11 +197,11 @@ mml.nosong = Open a song to see its MML. AKAO is a binary format with no MML tex
 mml.edit = Edit
 mml.apply = Apply
 mml.cancel = Cancel
-action.reverb = Reverb off
-status.reverb.off = reverb bypassed - the song's own reverb events are ignored
-status.reverb.on = reverb on - the song's reverb events apply again
-status.reverb.solo = reverb solo - dryness shut off (wet only)
-status.reverb.unsolo = reverb unsolo - normal playback restored
+action.reverb = Echo off
+status.reverb.off = echo bypassed - the song's own echo events are ignored
+status.reverb.on = echo on - the song's echo events apply again
+status.reverb.solo = echo solo - dryness shut off (wet only)
+status.reverb.unsolo = echo unsolo - normal playback restored
 
 # --- the instrument / sample model (docs/12) ---------------------------------------------------
 app.tab.samples = SAMPLES
@@ -290,7 +290,7 @@ instrument.map.column.sample = SAMPLE
 instrument.map.column.relunity = REL UNITY
 instrument.map.column.volume = VOLUME
 instrument.map.column.pan = PAN
-instrument.map.column.reverb = REVERB
+instrument.map.column.reverb = ECHO
 instrument.map.column.attack = ATTACK
 instrument.map.column.sustainrate = SUSTAIN RATE
 instrument.map.column.sustainmode = SUSTAIN MODE
@@ -309,9 +309,9 @@ instrument.map.tip.attack = attack rate; bit 7 is the exponential-attack flag
 instrument.map.tip.sustainrate = sustain rate
 instrument.map.tip.sustainmode = sustain mode; the driver has four values, 0/3/5/7
 instrument.map.tip.release = release rate
-instrument.map.tip.reverb = reverb on/off for this record; inherit leaves the track's send alone
-#. The reverb switch's own state words, shown ON the switch (it is the mapping modal's on/off design). The
-#. third state is a melodic region's "-1": no override, so the track's reverb send is kept.
+instrument.map.tip.reverb = echo on/off for this record; inherit leaves the track's send alone
+#. The echo switch's own state words, shown ON the switch (it is the mapping modal's on/off design). The
+#. third state is a melodic region's "-1": no override, so the track's echo send is kept.
 instrument.switch.on = ON
 instrument.switch.off = OFF
 instrument.switch.inherit = INHERIT
@@ -350,7 +350,7 @@ instrument.application.noEncoder = this build has no {driver} output encoder - i
 #. into the sequence as an event, and the drivers that cannot express the effect at all.
 instrument.effect.volume = VOLUME
 instrument.effect.pan = PAN
-instrument.effect.reverb = REVERB
+instrument.effect.reverb = ECHO
 instrument.effect.attack = ATTACK
 instrument.effect.sustainrate = SUSTAIN RATE
 instrument.effect.sustainmode = SUSTAIN MODE
@@ -544,7 +544,7 @@ transport.stop.hint = Stop (Esc)
 transport.reverb.hint = Effects bypass (R) - Left click: Bypass, Right click: Solo
 transport.reverb.bypassed.hint = Effects bypassed (R) - Left click: Re-engage, Right click: Solo
 transport.tempo.hint = Tempo in BPM - edit and press Enter
-transport.reverb = Reverb
+transport.reverb = Echo
 
 #. Status lines.
 status.export.complete = {what} complete
@@ -718,7 +718,7 @@ modulation.shape.unsupported = shape not carried by this build
 #. The F1 help overlay's contents. The Win32 shell painted a full-screen GDI panel; this says the same
 #. thing in the status line, because the bindings are what the user needs and the panel was just how GDI
 #. had to deliver them.
-help.bindings = Space play/pause   Esc stop   N snap   M mute   S solo   L loop   R reverb   F2 language   F4 modulation   Ins/Del note   Ctrl+Z/Y undo/redo   +/- transpose   Home/End start/end   arrows scroll
+help.bindings = Space play/pause   Esc stop   N snap   M mute   S solo   L loop   R echo   F2 language   F4 modulation   Ins/Del note   Ctrl+Z/Y undo/redo   +/- transpose   Home/End start/end   arrows scroll
 
 
 #. Rail tooltips. The label is the tab's name; the hint says what the tab is for.
@@ -785,7 +785,7 @@ transport.snap.hint = Snap edits to the grid (N)
 transport.bars.hint = bar.beat, from the song's own time signature
 transport.progress.hint = position in the song; the shaded band is the loop region
 transport.stop.marker.hint = Stop (Esc)
-transport.effects.solo.hint = Reverb Solo (R) - Right click: Normal playback
+transport.effects.solo.hint = Echo Solo (R) - Right click: Normal playback
 transport.vu.adsr = ADSR
 transport.vu.adsr.hint = ADSR envelope level
 transport.vu.vol = VOL
@@ -831,7 +831,7 @@ about.ack.sources = The PSF format was created and documented by Neill Corlett. 
 #. What was DERIVED. These are ports and transcriptions that are still in our source today, so they are
 #. separated from the reading list above rather than mixed into it. Keep this in step with the
 #. provenance comments in core/: if a file header here and a file header there disagree, that is a defect.
-about.ack.code = The SPU reverb DSP is a port of Neill Corlett's PeOPS reverb: the algorithm and its eight downsampling coefficients are his, from a player whose licence this project has not been able to identify. The noise generator's LFSR and waveform table are the ones pcsx-r derived and DuckStation ships. The VGMTrans AKAO sources were transcribed into our own reference tools under zlib. The NES decoders carry verbatim copies of the game drivers' own lookup tables from Disch's FF1 disassembly and Quantam's FF2/FF3 specifications.
+about.ack.code = The SPU echo DSP is a port of Neill Corlett's PeOPS reverb implementation: the algorithm and its eight downsampling coefficients are his, from a player whose licence this project has not been able to identify. The noise generator's LFSR and waveform table are the ones pcsx-r derived and DuckStation ships. The VGMTrans AKAO sources were transcribed into our own reference tools under zlib. The NES decoders carry verbatim copies of the game drivers' own lookup tables from Disch's FF1 disassembly and Quantam's FF2/FF3 specifications. The SNES S-DSP echo unit is implemented from the arithmetic published in nocash's fullsnes and the SNESdev wiki's S-DSP register reference, not ported from an emulator: no emulator code is included. The per-song echo settings were measured with Mesen 2 by Sour (GPLv3), which this project uses only as a measurement oracle.
 about.ack.oracles = Playback and hardware behaviour was measured against BRR890's PSF SPU Player (GPL-2.0-or-later), the Mesen 2 emulator by Sour (GPLv3), DuckStation and vgmstream, and the hardware references by nocash (psx-spx) and the NESdev wiki. NES research builds on Disch's FF1 disassembly, GilGalad75's driver rebuild, and Quantam's FF2/FF3 specifications. UI smoothness techniques were studied from SoundCraft (MIT/Apache-2.0).
 about.license.heading = Licence
 about.license.body = 8Cetra is released under the MIT licence. It runs on Qt 6, licensed by The Qt Company under the GNU LGPL v3, and uses zlib by Jean-loup Gailly and Mark Adler.
@@ -881,6 +881,14 @@ export.includeSf2 = Also write the SF2 sample bank
 export.length.hint = How much of the song to render. Prefilled from the song's own length.
 export.fadeout.hint = How long to fade the end. Prefilled from the song's length; only WAV renders audio, so only WAV uses it.
 export.nothing = nothing to export: load a song first
+export.limit.title = Cannot export this song as it is
+export.limit.channels = This output driver has {budget} hardware channels, and this song has {tracks} tracks. No more than {budget} channels can be written: only the first {budget} tracks are exported.
+export.limit.memory = The song is over this driver's memory budget: about {used} estimated for {limit}.
+export.limit.consolidate = Consolidate the tracks as best it can (merge parts that never overlap in time; notes that cannot be placed are reported)
+export.limit.consolidate.hint = Each destination track can sound one note at a time, so two parts are merged only where their notes never overlap. Anything that cannot be placed is dropped and counted. Off: export the first {budget} tracks only.
+export.limit.note = Playback is unaffected; this is a limit of the file being written.
+status.export.limit.consolidated = consolidated {tracks} tracks into {budget} channels: {kept} note(s) kept, {dropped} dropped
+status.export.limit.first = exported the first {budget} of {tracks} tracks (the target has {budget} channels)
 status.save.placeholder = Save is not implemented yet; use Export to write the song out
 status.open.list = To open a song, use the Songs tab on the rail, or pass a file on the command line
 
@@ -897,7 +905,7 @@ aram.opcodes.hint = Opcodes: {opcodes}
 aram.driver.hint = Driver runtime (estimated): {driver}
 aram.used.hint = Used: {used} of {limit} — samples + opcodes + driver runtime + echo
 aram.echo.hint = Echo: {echo}
-aram.reverb.hint = Reverb: {reverb}
+aram.reverb.hint = Echo: {reverb}
 
 # The borderless window buttons (ui/shell.cpp, WindowButtons).
 window.close = Close
@@ -919,6 +927,7 @@ io.title.exportManifest = Export instrument manifest
 io.title.exportMidi = Export MIDI
 io.title.exportPsf = Export PSF
 io.title.exportSf2 = Export SoundFont 2
+io.title.exportSpc = Export SPC
 io.title.exportWav = Export WAV
 io.title.importMidi = Import MIDI
 io.title.driverBase = Choose the driver base document (your own FF9 PSF or ff8.psflib)
@@ -962,24 +971,24 @@ rack.tempo = Tempo
 #. The undo label for a region's repeat count. A catalog sentence because it is substituted into
 #. `status.undid` / `status.redid`; an English literal here reads as half-English in Japanese (docs/21).
 undo.label.loopcount = repeat count on track {track}: x{before} -> x{after}
-#. The song's reverb preset, changed from the Songs tab. `Sequence::reverbType` is one halfword in the header,
+#. The song's echo preset, changed from the Songs tab. `Sequence::reverbType` is one halfword in the header,
 #. so the undo entry names the type number before and after.
-undo.label.reverb = reverb preset {before} -> {after}
+undo.label.reverb = echo preset {before} -> {after}
 undo.label.selected = note selected: track {track} event {event}
 
 # The two ends of a modulation span, appended to status.modulation.applied.
 modulation.state.closed = closed by a matching off event
 modulation.state.stillOn = still on at the track's end
 
-# --- the reverb preset (ui/reverb_dialog.cpp, reached from the Songs tab's Reverb row) ---
+# --- the echo preset (ui/reverb_dialog.cpp, reached from the Songs tab's Echo row) ---
 #
 # The preset is ONE field in the sequence HEADER (`Sequence::reverbType`), so it applies to the whole song and
 # not to a track. The seven PSX presets are register sets the FF7 driver carries; the six reachable ones are
 # listed by the converter's own table, so the numbers here and the numbers it matches on cannot drift.
 #. The Songs-tab row caption, beside Tracks / Hardware channels / ARAM.
-song.reverb = Reverb
+song.reverb = Echo
 #. Dialog title.
-reverb.title = Reverb preset
+reverb.title = Echo preset
 #. Said in the dialog because it is reached from the Songs tab, which is where song-wide facts live.
 reverb.note.song = The preset is one halfword in the song's own header, so it applies to the whole song rather than to one track.
 #. Provenance for an FF4 import, where the preset is DERIVED from the S-DSP echo delay rather than authored.
@@ -996,9 +1005,9 @@ reverb.unit.ms = ms
 #. Marks the row that is the song's current preset.
 reverb.current = (current)
 #. Tooltip on the "..." button beside the Songs tab's Reverb row.
-reverb.hint = Choose the song's reverb preset
+reverb.hint = Choose the song's echo preset
 #. Undo label and status line after a preset change. {preset} is the driver's own preset name.
-status.reverb.done = reverb preset {preset} (type {type})
+status.reverb.done = echo preset {preset} (type {type})
 
 # ---- The Song tab's compact sections and the empty state (the Song Info overhaul) ----
 song.section.hardware = HARDWARE
@@ -1035,8 +1044,8 @@ songlist.unsaved.cancel = Cancel
 songlist.output.title = TARGET DRIVER
 songlist.output.prompt = Select the output music system driver for the imported song:
 songlist.echo = ECHO
-map.reverb = REVERB
-map.reverb.hint = The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.
+map.reverb = ECHO
+map.reverb.hint = The echo preset this import writes into the sequence header. Every track is switched into the echo, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.
 map.reverb.none = None (Bypassed)
 # AUDIT UI-11: used by the retired Win32 shell's failure paths. They were absent from both catalogs, so a
 # missing backend or a refused driver change rendered as the literal key (⟦keyboard.nodevice⟧) -- exactly
@@ -1111,7 +1120,7 @@ preferences.buffer.frames = {frames} samples
 preferences.quality = Quality
 preferences.quality.normal = Normal
 preferences.quality.high = High
-preferences.quality.hint = Normal reproduces the original hardware: the SPU's own 4-point interpolation and its held reverb tail, with all the aliasing that implies, in shared mode so other applications keep playing. High renders beyond the hardware - a 49-tap windowed-sinc interpolation for every voice, pitch-aware anti-aliasing so a high note does not fold back into the band, a reconstructed reverb tail instead of the hardware's hold, and 4x oversampling - and asks for exclusive mode at the device's lowest period, falling back to shared mode, saying so, when the endpoint refuses. It costs about five times the CPU in the worst case (24 voices) and is what a WAV export uses when selected.
+preferences.quality.hint = Normal reproduces the original hardware: the SPU's own 4-point interpolation and its held echo tail, with all the aliasing that implies, in shared mode so other applications keep playing. High renders beyond the hardware - a 49-tap windowed-sinc interpolation for every voice, pitch-aware anti-aliasing so a high note does not fold back into the band, a reconstructed echo tail instead of the hardware's hold, and 4x oversampling - and asks for exclusive mode at the device's lowest period, falling back to shared mode, saying so, when the endpoint refuses. It costs about five times the CPU in the worst case (24 voices) and is what a WAV export uses when selected.
 preferences.midi.in = MIDI input
 preferences.midi.out = MIDI output
 preferences.midi.none = None
@@ -1133,8 +1142,8 @@ preferences.vst.notImplemented = Not connected - the VST bridge is not implement
 preferences.language = Language
 preferences.language.en = English
 preferences.language.ja = Japanese
-preferences.reverb = Reverb wet level
-preferences.interface.hint = The language applies immediately. The reverb wet level is a percentage of the depth the song's own reverb command asks for; 100 is what the player does by default.
+preferences.reverb = Echo wet level
+preferences.interface.hint = The language applies immediately. The echo wet level is a percentage of the depth the song's own echo command asks for; 100 is what the player does by default.
 preferences.reset = Restore defaults
 preferences.apply = Apply
 

@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include "akseq/chip/snes_echo.h"
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/akao/akao_seq.h"
@@ -1209,6 +1210,15 @@ class Player {
   // the preset is per-song data, so rebuilding for a song with a different type must not leave the
   // previous room in place. Off until a 0xC2 turns it on, which is what the songs do.
   chip::spu::SpuReverb reverb_;
+  // THE S-DSP ECHO, for a song whose model carries one (`Sequence::snesEcho`, i.e. every FF4/FF5/FF6
+  // import). When it is PRESENT it replaces the PS1 reverb above entirely: the same per-voice send bus
+  // feeds it (that bus is EON in the SNES drivers' terms), the dry signal is unchanged, and the PS1
+  // presets are not touched at all. `present` is false for every PlayStation source, which is what keeps
+  // every existing song's render byte-identical.
+  chip::SnesEcho snesEcho_;
+  // Whether the song's own echo is switched on (the snapshot's FLG write-enable, gated by the model's
+  // `present`). The per-chunk bypass/solo and the per-track 0xC2/0xC3 sends are applied beside it.
+  bool snesEchoModelEnabled_ = false;
   // NON (1F801D94h/96h) and PMON (1F801D90h/92h) as the driver set them: one bit per voice. Kept here
   // rather than read back off the chip because a rewind and a seek REBUILD them from the cues up to the
   // target frame, and "which voices were switched on" is not recoverable from the register alone.

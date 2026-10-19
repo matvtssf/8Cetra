@@ -3,6 +3,7 @@
 
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/chip/psx_reverb.h"
+#include "akseq/chip/snes_echo.h"
 
 #include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod: the FF7 player's own tempo conversion
 // THE ADSR RATE TABLES ARE FF5'S, ON PURPOSE RATHER THAN DUPLICATED. `docs/46`'s SNES->PSX envelope
@@ -24,6 +25,22 @@ using akseq::codec::akao::Category;
 using akseq::codec::akao::Event;
 using akseq::codec::akao::Sequence;
 using akseq::codec::akao::Track;
+
+// THE SONG'S OWN ECHO ROUTING, from the per-track `0xC2` events this converter emits for the source's
+// `$D4`/`$D5` echo on/off commands. That is the S-DSP's EON bit in the FF7-shaped model's vocabulary; it
+// is the routing mask the model carries when no snapshot's instantaneous EON is at hand.
+std::uint8_t echoRoutingMaskFromTracks(const Sequence& seq) {
+  std::uint8_t mask = 0;
+  for (std::size_t track = 0; track < seq.tracks.size() && track < 8; ++track) {
+    for (const Event& event : seq.tracks[track].events) {
+      if (event.opcode == 0xC2) {
+        mask = static_cast<std::uint8_t>(mask | (1u << track));
+        break;
+      }
+    }
+  }
+  return mask;
+}
 
 template <class T>
 base::Result<T> fail(base::Code code, std::string detail) {
@@ -1741,6 +1758,36 @@ std::size_t adsrSlotEvents = 0;
   for (const auto& [what, count] : tally.counts) {
     seq.diagnostics.push_back(std::to_string(count) + " x " + what);
   }
+  // THE S-DSP ECHO STATE, FROM WHAT THIS PATH MEASURED. The FF6 import is ROM-side: `Ff6Song` is decoded
+  // from the cartridge's own song data and carries no `.spc` register block, so the snapshot's EON/EFB/FIR
+  // cannot be read here. What IS real is the caller's measured echo state in `options` (the shell's
+  // per-song echo volume and delay) and the per-track `$D4`/`$D5` routing, which the emitter above has
+  // already turned into one `0xC2` per echoed track. The rest are the MEASURED CORPUS figures from
+  // docs/50 sections 9.2-9.3, named as such in `source`: EDL is $05 (80 ms) in every trace, EVOL is $19
+  // (25) in most songs, EFB is $64 (100) in the majority of the measured templates. THE FIR IS THE ONE
+  // VALUE THAT IS A FALLBACK rather than a song measurement -- FF6 animates its filter, with 105..325
+  // distinct tap vectors per song (docs/50 section 9.3) -- so the identity set stands in and the source
+  // string says exactly that. A caller that wants the cartridge's filter needs a `.spc` snapshot of the
+  // song, which this path does not have.
+  {
+    akseq::codec::akao::SnesEchoState echo;
+    echo.present = true;
+    const double delayMs = options.echoDelayMs > 0.0 ? options.echoDelayMs : 80.0;
+    echo.delay = static_cast<std::uint8_t>(std::clamp<long>(std::lround(delayMs / 16.0), 0L, 15L));
+    echo.feedback = 0x64;
+    echo.volume = options.reverbDepth >= 0
+                      ? static_cast<std::uint8_t>(
+                            std::clamp((options.reverbDepth * 127 + 5120) / 10240, 0, 127))
+                      : static_cast<std::uint8_t>(0x19);
+    echo.fir = {0x7F, 0, 0, 0, 0, 0, 0, 0};
+    echo.routingMask = echoRoutingMaskFromTracks(seq);
+    echo.enabled = true;
+    echo.source =
+        "FF6 converter: EDL/EVOL from the import's measured echo state; EFB corpus default, FIR identity "
+        "because FF6 animates its filter and a ROM import has no .spc snapshot (docs/50 9.2-9.3)";
+    seq.snesEcho = echo;
+  }
+
   base::Result<Sequence> result;
   result.value = std::move(seq);
   return result;

@@ -40,6 +40,15 @@ QString asK(long long bytes) {
 
 }  // namespace
 
+// THE ONE BUDGET-RATIO RULE (docs/87 §3; the user's words are on the declaration). `used * 16 >= limit * 15`
+// is the same comparison as `used / limit >= 0.9375` without a division, so it is exact for the integers the
+// hardware declares (a 64 KiB limit is yellow from 61440 bytes, which is the "60 to 64K" the user named).
+AramBudgetState aramBudgetState(long long usedBytes, long long limitBytes) noexcept {
+  if (limitBytes <= 0 || usedBytes <= 0) return AramBudgetState::Normal;
+  if (usedBytes > limitBytes) return AramBudgetState::OverLimit;
+  return usedBytes * 16 >= limitBytes * 15 ? AramBudgetState::NearLimit : AramBudgetState::Normal;
+}
+
 AramMeter::AramMeter(const Theme& theme, QWidget* parent) : QWidget(parent), theme_(theme) {
   setMinimumHeight(18);
   setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -138,14 +147,27 @@ void AramPane::setUsage(long long usedBytes, long long limitBytes, long long sam
   if (meter_ != nullptr) {
     meter_->setUsage(usedBytes, limitBytes, samplesBytes, opcodeBytes, driverRuntimeBytes, echoBytes);
   }
+  // THE READOUT'S COLOURS (docs/87 §3; the user's example is `499K / 64K (780%)` with the 499K and the
+  // 780% red, and `64K` left normal). So the USED figure and the PERCENTAGE are the two halves that turn
+  // `danger` (over) or `caution` (the top 6.25% of the budget); the LIMIT is the target's own hardware and
+  // never changes colour, which is why this is rich text inside one label instead of a stylesheet on the
+  // whole label. `readoutPlain_` is what the report prints, so the markup never leaks into a check.
+  budgetState_ = aramBudgetState(usedBytes_, limitBytes_);
+  const int pct = limitBytes_ > 0
+                      ? static_cast<int>(std::clamp(std::round(100.0 * usedBytes_ / limitBytes_), 0.0, 999.0))
+                      : 0;
+  readoutPlain_ = QStringLiteral("%1 / %2 (%3%)").arg(asK(usedBytes_)).arg(asK(limitBytes_)).arg(pct);
   if (readout_ != nullptr) {
-    const int pct = limitBytes_ > 0
-                        ? static_cast<int>(std::clamp(std::round(100.0 * usedBytes_ / limitBytes_), 0.0, 999.0))
-                        : 0;
-    readout_->setText(QStringLiteral("%1 / %2 (%3%)")
-                          .arg(asK(usedBytes_))
-                          .arg(asK(limitBytes_))
-                          .arg(pct));
+    if (budgetState_ == AramBudgetState::Normal) {
+      readout_->setText(readoutPlain_);
+    } else {
+      const QColor colour = budgetState_ == AramBudgetState::OverLimit ? theme_.danger : theme_.caution;
+      // ONE place the state becomes a colour, so the ribbon and the Songs card cannot pick different ones.
+      readout_->setText(QStringLiteral("<span style=\"color:%1;\">%2</span> / %3 (<span "
+                                       "style=\"color:%1;\">%4%</span>)")
+                            .arg(colour.name(), asK(usedBytes_), asK(limitBytes_))
+                            .arg(pct));
+    }
   }
   applyBreakdown();
 }
@@ -237,7 +259,11 @@ void AramPane::setDriverLabel(const QString& driverName) {
 }
 
 
-QString AramPane::readoutText() const { return readout_ == nullptr ? QString() : readout_->text(); }
+QString AramPane::readoutText() const {
+  // THE PLAIN SENTENCE, not `QLabel::text()`: the label may carry rich text when the figures are coloured,
+  // and a report that printed the markup would be evidence about the wrong thing.
+  return readoutPlain_;
+}
 bool AramPane::driverCellVisible() const { return driverCellShown_; }
 
 void AramMeter::paintEvent(QPaintEvent* event) {
@@ -297,10 +323,11 @@ void AramMeter::paintEvent(QPaintEvent* event) {
   }
 
   // OVER BUDGET is stated in colour on the rim, because a full bar and an over-budget bar look identical
-  // otherwise and they mean very different things. `warning` is the theme's own alarm colour — the palette has
-  // no separate "danger", and inventing a literal here would break the one-Theme rule.
+  // otherwise and they mean very different things. `danger` is the Theme's own hardware-limit red — the same
+  // colour the VU strip's out-of-reach channel numbers use (docs/87 §3), so "over the target's limit" is one
+  // idea everywhere.
   const bool over = limitBytes_ > 0 && usedBytes_ > limitBytes_;
-  p.setPen(QPen(over ? theme_.warning : theme_.border, over ? 2 : 1));
+  p.setPen(QPen(over ? theme_.danger : theme_.border, over ? 2 : 1));
   p.setBrush(Qt::NoBrush);
   p.drawRoundedRect(r, metrics::kRadiusSmall, metrics::kRadiusSmall);
 }

@@ -193,7 +193,9 @@ QString ReverbDialog::summary() const {
   for (const akseq::chip::PsxReverbPreset& preset : akseq::chip::psxPresets()) {
     if (static_cast<int>(preset.type) == chosen) name = preset.name;
   }
-  return QStringLiteral("reverb preset %1 (type %2), was type %3, of %4 reachable")
+  // The word the user sees is "Echo" now (2026-10-18: "All UI elements that mention 'Reverb' should
+  // turn into 'Echo'"); the type number is still the header's `reverbType` field.
+  return QStringLiteral("echo preset %1 (type %2), was type %3, of %4 reachable")
       .arg(QString::fromUtf8(name))
       .arg(chosen)
       .arg(currentType_)

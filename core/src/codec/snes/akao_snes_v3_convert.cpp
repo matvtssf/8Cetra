@@ -26,6 +26,7 @@
 // the first caller, not the owner. They are included rather than copied so the drivers cannot drift to
 // different preset tables; `akao_snes_v1.h` re-exports them as aliases for the FF4-side spelling.
 #include "akseq/chip/psx_reverb.h"
+#include "akseq/chip/snes_echo.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 // THE ARRANGE PATH'S FF7 VIBRATO DEFAULTS (`kFf7DefaultVibratoDelay`/`Rate`/`Shape`/`Depth`) are shared
 // with FF6 and live in the v4 header; include it rather than duplicate the measured constants (build fix,
@@ -644,6 +645,22 @@ using akseq::codec::akao::Category;
 using akseq::codec::akao::Event;
 using akseq::codec::akao::Sequence;
 using akseq::codec::akao::Track;
+
+// THE SONG'S OWN ECHO ROUTING, from the per-track `0xC2` events this converter emits for the source's
+// `$E2`/`$E3` echo on/off commands. That is the S-DSP's EON bit in the FF7-shaped model's vocabulary; it
+// is the routing mask the model carries when no snapshot's instantaneous EON is at hand.
+std::uint8_t echoRoutingMaskFromTracks(const Sequence& seq) {
+  std::uint8_t mask = 0;
+  for (std::size_t track = 0; track < seq.tracks.size() && track < 8; ++track) {
+    for (const Event& event : seq.tracks[track].events) {
+      if (event.opcode == 0xC2) {
+        mask = static_cast<std::uint8_t>(mask | (1u << track));
+        break;
+      }
+    }
+  }
+  return mask;
+}
 
 // Every drop, fold and clamp, counted rather than silent.
 struct Tally {
@@ -2181,6 +2198,32 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   }
   for (const std::string& d : song.diagnostics) seq.diagnostics.push_back("decoder: " + d);
 
+  // THE S-DSP ECHO STATE, from what THIS path measured. `convertFf5SongToFf7` receives the decoded song,
+  // not the `.spc` bytes -- the shipped import runs decode -> mapping modal -> convert -- so there is no
+  // register block to read. The caller's own measurements in `options` are used where present (the shell
+  // reads them with `ff5EchoStateFromSpc` and passes delay and depth), and the corpus figures fill the
+  // rest. WHICH IS WHICH is stated in `source`: FF5 seals EDL at 5 = 80 ms in all 57 templates, EFB is
+  // $64 (100) in 43 of 57, EVOL is $19 (25) in 25 of 57, and FIR set 0 (identity) is selected in 56 of 56
+  // (docs/44 section 5.2.1); FLG bit 5 is clear in all 68 snapshots, so the echo is enabled.
+  {
+    akseq::codec::akao::SnesEchoState echo;
+    echo.present = true;
+    const double delayMs = options.echoDelayMs > 0.0 ? options.echoDelayMs : 80.0;
+    echo.delay = static_cast<std::uint8_t>(std::clamp<long>(std::lround(delayMs / 16.0), 0L, 15L));
+    echo.feedback = 0x64;
+    echo.volume = options.reverbDepth >= 0
+                      ? static_cast<std::uint8_t>(
+                            std::clamp((options.reverbDepth * 127 + 5120) / 10240, 0, 127))
+                      : static_cast<std::uint8_t>(0x19);
+    echo.fir = {0x7F, 0, 0, 0, 0, 0, 0, 0};
+    echo.routingMask = echoRoutingMaskFromTracks(seq);
+    echo.enabled = true;
+    echo.source =
+        "FF5 converter: EDL/EVOL from the import's measured echo state; EFB/FIR corpus defaults "
+        "(docs/44 5.2.1), because this path has no .spc register block";
+    seq.snesEcho = echo;
+  }
+
   return ok(std::move(seq));
 }
 
@@ -2205,7 +2248,19 @@ base::Result<Sequence> decodeFf5SpcToFf7(std::span<const std::uint8_t> spcBytes,
     effective.echoDelayMs = echo.echoDelayMs;
     effective.reverbDepth = echo.reverbDepth;
   }
-  return convertFf5SongToFf7(decoded.value, effective);
+  base::Result<Sequence> converted = convertFf5SongToFf7(decoded.value, effective);
+  if (!converted.ok()) return converted;
+  // THE SONG'S OWN S-DSP ECHO STATE, from the snapshot's 128-byte register block at 0x10100. This path
+  // HAS the snapshot, so unlike `convertFf5SongToFf7` it does not need the corpus fallbacks: EON $4D,
+  // EVOL $2C/$3C (the louder signed half is the song's amount, the same rule `ff5EchoStateFromSpc` uses),
+  // EDL $7D, EFB $0D, FIR $0F..$7F and FLG $6C are read through the one shared reader. When EON is empty
+  // the routing falls back to the union of the song's own `$E2` commands.
+  converted.value.snesEcho = chip::snesEchoStateFromDsp(
+      spcBytes.subspan(kSpcDspOffset, kSpcDspSize), "FF5 snapshot DSP registers (docs/44 5.2)");
+  if (converted.value.snesEcho.routingMask == 0) {
+    converted.value.snesEcho.routingMask = echoRoutingMaskFromTracks(converted.value);
+  }
+  return converted;
 }
 
 Ff5EchoState ff5EchoStateFromSpc(std::span<const std::uint8_t> spcBytes) {

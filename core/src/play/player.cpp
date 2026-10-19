@@ -527,6 +527,17 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     // the hold, which is the byte-identical hardware behaviour.
     reverb_.setHighQuality(options.quality == RenderQuality::High);
   }
+  // AND THE S-DSP ECHO, WHEN THE MODEL CARRIES ONE. FF4/FF5/FF6 imports fill `Sequence::snesEcho` from
+  // the snapshot's own registers (docs/31, docs/44 section 5.2, docs/50); every PlayStation source
+  // leaves it absent, so for those songs this block configures an inert unit and the PS1 reverb above is
+  // the only effect - the render path is byte-identical to before this feature existed.
+  //
+  // THE WHOLE ECHO DECISION IS THE MODEL FIELD. There is no shell flag and no per-game switch: presence
+  // alone selects the S-DSP unit, so a PS1 song cannot reach it and a SNES import cannot forget it.
+  snesEchoModelEnabled_ = sequence.snesEcho.present && sequence.snesEcho.enabled;
+  snesEcho_.configure(sequence.snesEcho, static_cast<double>(sampleRate_));
+  // The Preferences "Echo wet level" is the same user scale the PS1 path applies to its depth.
+  snesEcho_.setWetPercent(options.reverbWetPercent);
   // Loop range, in ticks.
   //
   // `loopPoint` and `loopEnd` are BYTE offsets within the sequence. The previous code assigned the
@@ -1578,9 +1589,22 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
         }
         songReverbEnabled_ = std::any_of(reverbOnOfTrack_.begin(), reverbOnOfTrack_.end(),
                                          [](bool on) { return on; });
-        reverb_.setEnabled(songReverbEnabled_);
+        // The SNES echo's wet return is decided per RENDER CHUNK, not here (bypass/solo are read there
+        // and the 0xC2 detail above is the only per-track fact it needs), so this line belongs to the PS1
+        // path only. Writing it unconditionally would be harmless for the S-DSP unit - the chunk overrides
+        // it - but keeping it here makes the PS1 render byte-identical to before `snesEcho` existed.
+        if (!snesEcho_.present()) reverb_.setEnabled(songReverbEnabled_);
       }
-      if (cue.b >= 0) reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
+      if (cue.b >= 0) {
+        // THE DEPTH CUE IS THE SONG'S OWN ECHO VOLUME in SNES terms: the FF4/FF5/FF6 converters write
+        // `$D4`/`$F5`/`$F2 EchoVolume` here as EVOL scaled onto PSX's full-wet range. The S-DSP unit
+        // inverts that scale; the PS1 path keeps using it as a wet depth.
+        if (snesEcho_.present()) {
+          snesEcho_.setVolumeFromDepth(static_cast<std::uint16_t>(cue.b));
+        } else {
+          reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
+        }
+      }
       break;
     // This switch is PARTIAL BY DESIGN: only the modulation cues reach this function, and the others
     // are handled in apply(). The default is therefore required here, and it is what stops C4062 from
@@ -3462,23 +3486,23 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // press from the UI thread lands on the next chunk rather than the next render call.
     const bool soloed = reverbSoloed_.load(std::memory_order_relaxed);
     const bool bypassed = reverbBypassed_.load(std::memory_order_relaxed);
-    if (soloed) {
-      reverb_.setEnabled(true);
-    } else if (bypassed) {
-      reverb_.setEnabled(false);
-    } else {
-      reverb_.setEnabled(songReverbEnabled_);
-    }
-    // THE REVERB INPUT IS THE SEND BUS, NOT THE DRY MIX. This is the per-voice EON the report was
-    // about: a voice whose track sent `0xC3` contributes nothing here while the voices that still send
-    // keep their tail, which is what the file already says and what the hardware does. With every voice
-    // sending, the bus equals the dry mix sample for sample (see `chip::spu::render`), so songs that
-    // never turn echo off sound exactly as they did before.
+    // THE INPUT OF BOTH EFFECTS IS THE SEND BUS, NOT THE DRY MIX. On the PS1 side this is the per-voice
+    // EON the report was about: a voice whose track sent `0xC3` contributes nothing here while the voices
+    // that still send keep their tail. On the S-DSP side the same bus IS the hardware's EON: the SNES
+    // converters emit a track's `$EA`/`$EB` as `0xC2`/`0xC3`, so a track's echo send is its own bit. With
+    // every voice sending, the bus equals the dry mix sample for sample (see `chip::spu::render`).
     //
-    // The effect itself is still global - it is one network on the summed send - and the dry signal is
-    // added back per frame and clamped, because the wet can push a loud passage past full scale and
-    // wrapping there would be audible as a click rather than as clipping.
-    if (reverb_.enabled()) {
+    // Each effect is one global network on that summed send, and the dry signal is added back per frame
+    // and clamped, because the wet can push a loud passage past full scale and wrapping there would be
+    // audible as a click rather than as clipping.
+    if (snesEcho_.present()) {
+      // THE S-DSP ECHO REPLACES THE PS1 REVERB ENTIRELY for a song whose model carries one. The PS1 unit
+      // above is inert for such a song (`reverbType` still indexes the table, but nothing processes it),
+      // and the enabling rule is the PS1 path's: solo forces it on, bypass forces it off, otherwise the
+      // song's own per-track sends decide. The SNES gain is the model's EVOL, so a track's `0xC2` only
+      // routes it - it does not turn the whole effect on for the song.
+      const bool echoOn = snesEchoModelEnabled_ && (soloed || (!bypassed && songReverbEnabled_));
+      snesEcho_.setEnabled(echoOn);
       std::int16_t* out = interleaved + done * 2;
       const std::int16_t* send = reverbSendBus_.data();
       for (std::size_t f = 0; f < chunk; ++f) {
@@ -3486,8 +3510,8 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         const float dryR = static_cast<float>(out[f * 2 + 1]) / 32768.0f;
         float wetL = 0.0f;
         float wetR = 0.0f;
-        reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
-                        static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
+        snesEcho_.process(static_cast<float>(send[f * 2]) / 32768.0f,
+                          static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
         const float mixL = soloed ? wetL : (dryL + wetL);
         const float mixR = soloed ? wetR : (dryR + wetR);
         out[f * 2] = static_cast<std::int16_t>(std::clamp(
@@ -3496,14 +3520,40 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
             static_cast<int>(mixR * 32768.0f), -32768, 32767));
       }
     } else {
-      // Still advance the reverb's input history even when it is off, so that switching it on mid-song
-      // does not start with a step change - and so the downsampler's window is warm.
-      float wetL = 0.0f;
-      float wetR = 0.0f;
-      const std::int16_t* send = reverbSendBus_.data();
-      for (std::size_t f = 0; f < chunk; ++f) {
-        reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
-                        static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
+      if (soloed) {
+        reverb_.setEnabled(true);
+      } else if (bypassed) {
+        reverb_.setEnabled(false);
+      } else {
+        reverb_.setEnabled(songReverbEnabled_);
+      }
+      if (reverb_.enabled()) {
+        std::int16_t* out = interleaved + done * 2;
+        const std::int16_t* send = reverbSendBus_.data();
+        for (std::size_t f = 0; f < chunk; ++f) {
+          const float dryL = static_cast<float>(out[f * 2]) / 32768.0f;
+          const float dryR = static_cast<float>(out[f * 2 + 1]) / 32768.0f;
+          float wetL = 0.0f;
+          float wetR = 0.0f;
+          reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
+                          static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
+          const float mixL = soloed ? wetL : (dryL + wetL);
+          const float mixR = soloed ? wetR : (dryR + wetR);
+          out[f * 2] = static_cast<std::int16_t>(std::clamp(
+              static_cast<int>(mixL * 32768.0f), -32768, 32767));
+          out[f * 2 + 1] = static_cast<std::int16_t>(std::clamp(
+              static_cast<int>(mixR * 32768.0f), -32768, 32767));
+        }
+      } else {
+        // Still advance the reverb's input history even when it is off, so that switching it on mid-song
+        // does not start with a step change - and so the downsampler's window is warm.
+        float wetL = 0.0f;
+        float wetR = 0.0f;
+        const std::int16_t* send = reverbSendBus_.data();
+        for (std::size_t f = 0; f < chunk; ++f) {
+          reverb_.process(static_cast<float>(send[f * 2]) / 32768.0f,
+                          static_cast<float>(send[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
+        }
       }
     }
     done += chunk;

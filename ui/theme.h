@@ -118,6 +118,21 @@ struct Theme {
   QColor muted;         // a muted track
   QColor soloed;        // a soloed track
 
+  // -------------------------------------------------------------------------------------------
+  // THE HARDWARE-LIMIT COLOURS (docs/87 §3). A song may be written for more than the SELECTED OUTPUT
+  // TARGET can hold — 24 tracks against the S-NES's 8 voices, 487 KiB of samples against its 64 KiB of
+  // ARAM — and the user's rule is that playback is unaffected while the surfaces say which numbers the
+  // target cannot take: "we should tint the VU meters at the top, and the ARAM meter past hardware
+  // limitations … the channel numbers from 9 to 24 should be red … anywhere between 60 to 64K would be
+  // yellow."
+  //
+  // TWO FIELDS, ONE DEFINITION EACH, because four surfaces report the same two states: the VU strip's
+  // channels 9-24, the transport's ARAM readout, the ARAM bar's rim, and the Songs tab's card. Painting
+  // any of them with a literal is how "red" becomes two different reds, which is exactly the one-Theme
+  // rule this header exists to keep.
+  QColor danger;   // over the selected output target's hardware limit: RED
+  QColor caution;  // close to a limit (the top 6.25% of the budget): YELLOW
+
   // controls
   QColor controlBg;
   QColor controlBgHover;

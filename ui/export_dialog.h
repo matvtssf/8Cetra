@@ -43,6 +43,66 @@ enum class ExportFormat {
   Wav,
 };
 
+// WHAT THE HARDWARE-LIMIT MODAL DECIDED (docs/87 §3).
+//
+// The user's rule, verbatim: a song with more than the target's channels "should still work, but open a modal
+// that warns that it cannot export more than 8 channels and it should only take the first 8 tracks. There can
+// be an option that asks the user if they want to consolidate the tracks as best it can." So the modal has
+// exactly three answers and the caller must not export on `Cancel`:
+//
+//   * `Cancel`      — write nothing;
+//   * `FirstTracks` — write, and let the writer take the first N tracks (the S-DSP writer drops and counts the
+//                     rest; the FF7-shaped model is untouched, so playback is unaffected);
+//   * `Consolidate` — the core's `consolidateTracks` merges the parts first and the writer writes the merged
+//                     sequence.
+enum class ExportLimitDecision {
+  Cancel,
+  FirstTracks,
+  Consolidate,
+};
+
+// THE MODAL ITSELF. Shown from the Export path AFTER the format/driver is known and BEFORE anything is
+// written. It states the two limits the writer cannot honour (channel count, sample memory) and offers the
+// consolidation option, which is a checkbox and is OFF by default — the user asked for the option, not for a
+// default change of what gets written.
+class ExportLimitDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  // `channelBudget` is the chosen output target's hardware channel count; `trackCount` is the song's track
+  // count; `estimatedAramBytes` / `aramLimitBytes` are the figures `MainWindow::aramFigures()` produced, so the
+  // modal can never quote a different memory number than the ARAM pane above it.
+  ExportLimitDialog(const Theme& theme, int channelBudget, int trackCount, long long estimatedAramBytes,
+                    long long aramLimitBytes, QWidget* parent = nullptr);
+
+  [[nodiscard]] ExportLimitDecision decision() const { return decision_; }
+  // True when the user ticked "consolidate": meaningful only with `Consolidate`.
+  [[nodiscard]] bool consolidateChecked() const;
+  // Whether a caller must show this modal at all: more tracks than the target's channels, or an ARAM estimate
+  // beyond its budget. Static so the decision is testable and the shell does not restate the thresholds.
+  [[nodiscard]] static bool warnsFor(int channelBudget, int trackCount, long long estimatedAramBytes,
+                                     long long aramLimitBytes);
+  // One line for `--report` and the headless check: what the modal would say and what it returned.
+  [[nodiscard]] QString summary() const;
+
+  // The catalogue keys, named here so the shell's headless photograph and the modal cannot disagree.
+  static constexpr const char* kTitleKey = "export.limit.title";
+  static constexpr const char* kChannelsKey = "export.limit.channels";
+  static constexpr const char* kMemoryKey = "export.limit.memory";
+  static constexpr const char* kConsolidateKey = "export.limit.consolidate";
+  static constexpr const char* kConsolidateHintKey = "export.limit.consolidate.hint";
+  static constexpr const char* kNoteKey = "export.limit.note";
+
+ private:
+  Theme theme_;
+  ExportLimitDecision decision_ = ExportLimitDecision::Cancel;
+  QCheckBox* consolidate_ = nullptr;
+  int channelBudget_ = 24;
+  int trackCount_ = 0;
+  long long estimatedAramBytes_ = 0;
+  long long aramLimitBytes_ = 0;
+};
+
 class ExportDialog : public QDialog {
   Q_OBJECT
 

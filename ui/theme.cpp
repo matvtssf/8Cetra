@@ -96,6 +96,15 @@ Theme Theme::dark() {
   t.muted = QColor(190, 92, 92);
   t.soloed = QColor(226, 176, 96);
 
+  // THE HARDWARE-LIMIT PAIR (docs/87 §3; the header carries the user's words). Chosen to stay legible on
+  // the near-black surfaces and to be distinguishable from each other at 7px, where the VU strip's channel
+  // numbers are drawn: a saturated red reads as "the target cannot sound this", an amber-yellow reads as
+  // "close to the budget" without meaning the same thing. They are deliberately NOT `warning` (the audio
+  // health alarm's salmon) and NOT `soloed` (the mute/solo amber): a warning about the audio device and a
+  // warning about the export target are different facts, and sharing a colour would make them look like one.
+  t.danger = QColor(232, 66, 66);
+  t.caution = QColor(240, 198, 70);
+
   t.controlBg = QColor(42, 49, 63);
   t.controlBgHover = QColor(56, 66, 84);
   t.controlBgPressed = QColor(34, 40, 52);
