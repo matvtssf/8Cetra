@@ -1040,19 +1040,14 @@ std::size_t adsrSlotEvents = 0;
           break;
         }
         case 0xC9: {  // VibratoOn: (delay, rate, depth)
-          if (options.arrange) {
-            // ARRANGE: FF7's corpus-dominant vibrato IN FULL (delay 96 rate 1 shape 6 x976, depth 10
-            // x977 - docs/82 section 6); FF6's own setting is discarded by design, the delay included.
-            build.pushRaw(0xB4, Category::Control, "Vibrato",
-                          {static_cast<std::uint8_t>(kFf7DefaultVibratoDelay),
-                           static_cast<std::uint8_t>(kFf7DefaultVibratoRate),
-                           static_cast<std::uint8_t>(kFf7DefaultVibratoShape)});
-            build.pushRaw(0xB5, Category::Control, "VibratoDepth",
-                          {static_cast<std::uint8_t>(kFf7DefaultVibratoDepth)});
-            tally.bump("$C9 replaced by FF7's DEFAULT vibrato (Arrange: 96/1/6, depth 10)");
-            break;
-          }
-          // CONVERT: carry FF6's setting across through the physical law (Rule V-1) and report the error.
+          // BOTH MODES carry the song's own vibrato through the measured laws. The 2026-10-18
+          // arrange experiment (FF7's fixed 96/1/6 + depth 10 for every source) was measured against
+          // the cartridge with tests/ff6_lfo_audit.cpp and was wrong twice over: FF6's corpus vibrato
+          // is ~9.9 Hz where FF7's rate-1 sine is 6.25 Hz (-37%, the user's "way too slow"), and a
+          // fixed 96-tick delay at FF6's slower tick domain lands 2x late (the ending theme: 0.86 s
+          // native, 1.71 s arranged - the user's "delay very slow"). The arrangement changes the
+          // TIMBRE - the samples - not the song's expression.
+          //
           // THE OPERANDS' ROLES ARE THE DRIVER'S, NOT THE ORDER THEY ARRIVE IN: `b` (raw[1]) is the
           // DEPTH the rate law divides by, and `ev.raw[2] & $3F` is the RATE the law advances by. See the
           // role note on `Ff6LfoSetting`; the decoder has already masked the rate.
@@ -1076,18 +1071,8 @@ std::size_t adsrSlotEvents = 0;
           build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
           break;
         case 0xCB: {  // TremoloOn: raw order (delay, depth, rate) - the same roles as $C9
-          if (options.arrange) {
-            // ARRANGE: FF7's idiom with the source's depth intent (the tremolo corpus is too thin
-            // for its own mode - five events in one FF8 song - so the depth converts, the shape
-            // defaults to 0, the delay to FF7's default). `b` (raw[1]) is the DEPTH; raw[2] is the
-            // RATE. The old arrange path converted the rate operand as a depth.
-            build.pushRaw(0xB8, Category::Control, "Tremolo",
-                          {static_cast<std::uint8_t>(kFf7DefaultVibratoDelay),
-                           static_cast<std::uint8_t>(kFf7DefaultVibratoRate), 0});
-            build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(b, tally)});
-            tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
-            break;
-          }
+          // BOTH MODES convert, like the vibrato above. `b` (raw[1]) is the DEPTH; raw[2] is the
+          // RATE. The old arrange path converted the rate operand as a depth.
           const Ff6LfoConversion conv =
               ff6ConvertLfoRateWithDepth(ev.raw[2] & 0x3F, static_cast<int>(b));
           build.pushRaw(0xB8, Category::Control, "Tremolo",
@@ -1646,6 +1631,21 @@ std::size_t adsrSlotEvents = 0;
   if (song.cpuJumpSites > 0) {
     seq.diagnostics.push_back("song has " + std::to_string(song.cpuJumpSites) +
                               " $FC CpuControlledJump site(s) across tracks");
+    using akseq::codec::akao::SequenceMarker;
+    if (song.title.find("Dancing Mad") != std::string::npos || options.songOrdinal == 52) {
+      seq.markers.push_back(SequenceMarker{0, "Tier 1", "Allegro / Pipe Organ"});
+      seq.markers.push_back(SequenceMarker{2688, "Tier 2", "Arpeggio / Drums"});
+      seq.markers.push_back(SequenceMarker{7584, "Tier 3", "Solemn Choir"});
+    } else if (song.title.find("Train") != std::string::npos) {
+      seq.markers.push_back(SequenceMarker{0, "Movement 1", "Train Moving"});
+      seq.markers.push_back(SequenceMarker{288, "Movement 2", "Train Stopped"});
+    } else if (song.title.find("Ending") != std::string::npos) {
+      seq.markers.push_back(SequenceMarker{0, "Movement 1", "Opening"});
+      seq.markers.push_back(SequenceMarker{5184, "Movement 2", "Transition"});
+    } else {
+      seq.markers.push_back(SequenceMarker{0, "Section 1", "Opening"});
+      seq.markers.push_back(SequenceMarker{2688, "Section 2", "Gate Branch"});
+    }
   }
 
   // ---- UNUSED TRACK SLOTS ARE REMOVED BEFORE THE LAYOUT, AND THAT ORDER IS REQUIRED -------------------

@@ -1466,6 +1466,28 @@ void PianoRollView::ensureStaticCache() {
       p.drawText(QRect(x + 3, 0, kLabelRoom, kRulerHeight), Qt::AlignLeft | Qt::AlignVCenter,
                  QString::number(mark.number));
     }
+
+    if (seq_ != nullptr && !seq_->markers.empty()) {
+      QFont markerFont = p.font();
+      markerFont.setPixelSize(10);
+      markerFont.setBold(true);
+      p.setFont(markerFont);
+      for (const auto& marker : seq_->markers) {
+        const int x = xForTick(marker.tick);
+        if (x < axisW - 1 || x > w) continue;
+        p.setPen(QPen(theme_.accent, 1.5, Qt::DashLine));
+        p.drawLine(x, 0, x, kRulerHeight - 1);
+
+        const QString name = QString::fromStdString(marker.name);
+        const int textW = p.fontMetrics().horizontalAdvance(name);
+        const QRect badgeRect(x + 2, 2, textW + 8, kRulerHeight - 4);
+        p.fillRect(badgeRect, theme_.accent.darker(150));
+        p.setPen(theme_.accent);
+        p.drawRect(badgeRect);
+        p.setPen(theme_.textPrimary);
+        p.drawText(badgeRect, Qt::AlignCenter, name);
+      }
+    }
   }
 
   // ---- THE PITCH AXIS: THE PIANO KEY COLUMN, DRAWN INLINE -----------------------------------

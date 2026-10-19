@@ -84,10 +84,6 @@ struct SongFacts {
   // `Sequence::diagnostics`, which nothing user-visible read, and the truncation was invisible in the
   // running app.
   QString importNote;
-
-  // MULTI-TIER / DYNAMIC BRANCHING SECTIONS (e.g. Dancing Mad Tiers 1-3, FF9 Final Battle Phase 1-2)
-  QStringList sections;
-  int currentSection = 0;
 };
 
 class SongPanel : public QWidget {
@@ -106,7 +102,6 @@ class SongPanel : public QWidget {
   // space, decide what is selectable, and apply the result - three jobs it does not do anywhere else.
   void driverChangeRequested();
   void reverbRequested();
-  void sectionSelected(int index);
 
  private:
   class AramMeter;
@@ -184,8 +179,6 @@ class SongPanel : public QWidget {
   QLabel* loopRangeVal_ = nullptr;
   QLabel* polyphonyVal_ = nullptr;
   QLabel* docStateVal_ = nullptr;
-  QWidget* sectionRow_ = nullptr;
-  QComboBox* sectionCombo_ = nullptr;
 };
 
 }  // namespace akseq::ui

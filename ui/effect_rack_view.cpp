@@ -92,6 +92,7 @@ class LaneCanvas : public QWidget {
 
   [[nodiscard]] int laneCount() const {
     if (page_ == 1) return tempo_.empty() ? 0 : 1;
+    if (page_ == 3) return (seq_ != nullptr && !seq_->markers.empty()) ? static_cast<int>(seq_->markers.size()) : 0;
     return static_cast<int>(lanes_.size());
   }
   [[nodiscard]] QString pageValues() const {
@@ -107,6 +108,14 @@ class LaneCanvas : public QWidget {
       }
       return parts.join(QStringLiteral("   "));
     }
+    if (page_ == 3) {
+      if (seq_ == nullptr || seq_->markers.empty()) return QStringLiteral("No markers");
+      QStringList parts;
+      for (const auto& m : seq_->markers) {
+        parts << QStringLiteral("%1 (t%2)").arg(QString::fromStdString(m.name)).arg(m.tick);
+      }
+      return parts.join(QStringLiteral("   "));
+    }
     if (lanes_.empty()) {
       return QString::fromStdString(akseq::loc::tr(
           "effect.rack.noLane",
@@ -115,7 +124,11 @@ class LaneCanvas : public QWidget {
     return valuesText(lanes_.front());
   }
   [[nodiscard]] double lastPaintMs() const { return lastPaintMs_; }
-  [[nodiscard]] bool isEmptyPage() const { return page_ == 1 ? tempo_.empty() : lanes_.empty(); }
+  [[nodiscard]] bool isEmptyPage() const {
+    if (page_ == 1) return tempo_.empty();
+    if (page_ == 3) return seq_ == nullptr || seq_->markers.empty();
+    return lanes_.empty();
+  }
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -130,6 +143,8 @@ class LaneCanvas : public QWidget {
   void paintTempoBand(QPainter& p);
   // Dedicated full-height tempo page for the Tempo tab.
   void paintFullTempoPage(QPainter& p, const QRect& band);
+  // Dedicated markers page for the Markers tab.
+  void paintMarkersPage(QPainter& p);
 
   int page_ = 0;
   const akseq::codec::akao::Sequence* seq_ = nullptr;
@@ -203,8 +218,8 @@ void LaneCanvas::rebuild() {
   if (track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) return;
 
   const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), nullptr);
-  if (page_ == 1) {
-    // TEMPO TAB: uses tempo_ and measureTicks_, which are already populated above.
+  if (page_ == 1 || page_ == 3) {
+    // TEMPO / MARKERS TAB: uses tempo_ / markers and measureTicks_, already populated.
     return;
   }
   if (page_ == 0) {
@@ -707,6 +722,13 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
     return;
   }
 
+  // PAGE 3: DEDICATED FULL-HEIGHT MARKERS TAB
+  if (page_ == 3) {
+    paintMarkersPage(p);
+    lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+    return;
+  }
+
   if (track_ < 0) {
     p.setPen(theme_.textFaint);
     p.drawText(rect(), Qt::AlignCenter,
@@ -980,6 +1002,85 @@ void LaneCanvas::paintFullTempoPage(QPainter& p, const QRect& band) {
   p.restore();
 }
 
+void LaneCanvas::paintMarkersPage(QPainter& p) {
+  const int viewW = width();
+  const int bandW = std::max(1, viewW - originX_);
+
+  // Header strip
+  p.setPen(theme_.textDim);
+  p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
+             Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("Markers"));
+
+  const int markerCount = (seq_ != nullptr) ? static_cast<int>(seq_->markers.size()) : 0;
+  p.setPen(theme_.textPrimary);
+  p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
+             Qt::AlignLeft | Qt::AlignVCenter,
+             markerCount > 0 ? QStringLiteral("%1 timeline marker(s)").arg(markerCount)
+                             : QStringLiteral("No timeline markers in this sequence"));
+
+  p.setPen(theme_.border);
+  p.drawLine(originX_ - 1, 0, originX_ - 1, height());
+
+  const QRect band(originX_, kHeaderHeight, bandW, std::max(60, height() - kHeaderHeight - kPlotPad));
+  p.fillRect(band, theme_.windowBg);
+  p.setPen(theme_.border);
+  p.drawLine(band.left(), band.top(), band.right(), band.top());
+
+  // Vertical measure grid lines:
+  for (std::int32_t measureTick : measureTicks_) {
+    const int x = xForTick(measureTick);
+    if (x < band.left() + 1 || x > band.right()) continue;
+    p.setPen(theme_.gridLine);
+    p.drawLine(x, band.top() + 1, x, band.bottom());
+  }
+
+  if (seq_ == nullptr || seq_->markers.empty()) {
+    p.setPen(theme_.textFaint);
+    p.drawText(band, Qt::AlignCenter, QStringLiteral("No timeline markers in this sequence"));
+    return;
+  }
+
+  p.save();
+  p.setClipRect(band.adjusted(1, 1, -1, -1));
+
+  int rowY = band.top() + 16;
+  const int badgeH = 22;
+  QFont markerFont = p.font();
+  markerFont.setPixelSize(10);
+  p.setFont(markerFont);
+
+  for (const auto& marker : seq_->markers) {
+    const int x = xForTick(marker.tick);
+    if (x >= band.left() && x <= band.right()) {
+      p.setPen(QPen(theme_.accent, 1.5, Qt::DashLine));
+      p.drawLine(x, band.top(), x, band.bottom());
+    }
+
+    const QString name = QString::fromStdString(marker.name);
+    const QString desc = QString::fromStdString(marker.description);
+    const QString label = desc.isEmpty()
+                              ? QStringLiteral("%1 (tick %2)").arg(name).arg(marker.tick)
+                              : QStringLiteral("%1: %2 (tick %3)").arg(name).arg(desc).arg(marker.tick);
+
+    const int textW = p.fontMetrics().horizontalAdvance(label);
+    const int badgeX = std::max(band.left() + 4, x);
+    const QRect badgeRect(badgeX, rowY, textW + 12, badgeH);
+
+    p.fillRect(badgeRect, theme_.accent.darker(160));
+    p.setPen(theme_.accent);
+    p.drawRect(badgeRect);
+    p.setPen(theme_.textPrimary);
+    p.drawText(badgeRect, Qt::AlignCenter, label);
+
+    rowY += badgeH + 8;
+    if (rowY + badgeH > band.bottom() - 8) {
+      rowY = band.top() + 16;
+    }
+  }
+
+  p.restore();
+}
+
 // -------------------------------------------------------------------------------------------------
 // RackTabBar — tabs with each effect's distinctive colour (Main + per-effect tabs).
 // -------------------------------------------------------------------------------------------------
@@ -1038,8 +1139,10 @@ class RackTabBar : public QTabBar {
         col = theme_.accent;
       } else if (i == 1) {
         col = theme_.accentHover;
-      } else if (i - 2 < static_cast<int>(kinds_.size())) {
-        col = theme_.effectColour(kinds_[i - 2], Theme::EffectSegmentType::Set);
+      } else if (i == 2) {
+        col = theme_.effectVibrato;
+      } else if (i - 3 < static_cast<int>(kinds_.size())) {
+        col = theme_.effectColour(kinds_[i - 3], Theme::EffectSegmentType::Set);
       } else {
         col = theme_.effectUnknown;
       }
@@ -1233,7 +1336,17 @@ void EffectRackView::rebuildTabs() {
   stack_->addWidget(tempoPage);
   pages_.push_back(tempoPage);
 
-  // AND ONE TAB PER INSERTED EFFECT, beside Main and Tempo, in the order the shell gave.
+  // PAGE 2 IS "Markers": dedicated timeline markers tab.
+  tabs_->addTab(QStringLiteral("Markers"));
+  auto* markerPage = new LaneCanvas(3, stack_);
+  markerPage->setTheme(theme_);
+  markerPage->setModel(seq_, track_);
+  markerPage->setVerticalZoom(verticalZoom_);
+  markerPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
+  stack_->addWidget(markerPage);
+  pages_.push_back(markerPage);
+
+  // AND ONE TAB PER INSERTED EFFECT, beside Main, Tempo and Markers, in the order the shell gave.
   for (const EffectKind kind : kinds_) {
     tabs_->addTab(QString::fromLatin1(akseq::edit::effectKindName(kind)));
     auto* page = new LaneCanvas(2, stack_);

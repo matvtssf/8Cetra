@@ -1214,8 +1214,6 @@ class MainWindow : public QMainWindow {
   std::vector<std::uint8_t> romBytes_;
   std::vector<akseq::codec::snes::SnesSongEntry> snesSongs_;
   int activeSnesSongIndex_ = -1;
-  int currentSection_ = 0;
-  void onSectionSelected(int index);
   std::map<int, int> rememberedSnesMapping_;
   // FF4'S OWN INSTRUMENT NAMES, BY SAMPLE ID, for the arrangement's track rows.
   //

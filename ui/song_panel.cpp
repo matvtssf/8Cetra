@@ -654,17 +654,6 @@ void SongPanel::build() {
   docStateVal_->setObjectName(QStringLiteral("songMonoValue"));
   addCardDetailRow(loopBodyLayout, QStringLiteral("Document State"), "", docStateVal_);
 
-  sectionCombo_ = new QComboBox(loopBody);
-  sectionCombo_->setObjectName(QStringLiteral("songSectionCombo"));
-  sectionRow_ = addCardDetailRow(loopBodyLayout, QStringLiteral("Section / Phase"), "", sectionCombo_,
-                                 QStringLiteral("Dynamic branch or tier for songs with multiple battle phases"));
-  if (sectionRow_ != nullptr) sectionRow_->setVisible(false);
-  connect(sectionCombo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
-    if (idx >= 0 && idx < facts_.sections.size() && idx != facts_.currentSection) {
-      emit sectionSelected(idx);
-    }
-  });
-
   loopCard_->layout()->addWidget(loopBody);
   rightCol->addWidget(loopCard_);
   rightCol->addStretch(1);
@@ -986,20 +975,6 @@ void SongPanel::refresh() {
           : QString::number(facts_.channelsUsed));
 
   docStateVal_->setText(facts_.dirty ? QStringLiteral("Modified (Unsaved)") : QStringLiteral("Clean (Saved)"));
-
-  if (sectionCombo_ != nullptr && sectionRow_ != nullptr) {
-    const bool hasSections = facts_.sections.size() > 1;
-    sectionRow_->setVisible(hasSections);
-    sectionCombo_->blockSignals(true);
-    sectionCombo_->clear();
-    for (const QString& sec : facts_.sections) {
-      sectionCombo_->addItem(sec);
-    }
-    if (facts_.currentSection >= 0 && facts_.currentSection < sectionCombo_->count()) {
-      sectionCombo_->setCurrentIndex(facts_.currentSection);
-    }
-    sectionCombo_->blockSignals(false);
-  }
 }
 
 void SongPanel::retranslate() {

@@ -772,6 +772,28 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     }
   }
 
+  if (seq_ != nullptr && !seq_->markers.empty()) {
+    QFont markerFont = p.font();
+    markerFont.setPixelSize(10);
+    markerFont.setBold(true);
+    p.setFont(markerFont);
+    for (const auto& marker : seq_->markers) {
+      const int x = scale_->xForTick(marker.tick);
+      if (x < labelWidth_ - 1 || x > viewW) continue;
+      p.setPen(QPen(theme_.accent, 1.5, Qt::DashLine));
+      p.drawLine(x, 0, x, kRulerHeight - 1);
+
+      const QString name = QString::fromStdString(marker.name);
+      const int textW = p.fontMetrics().horizontalAdvance(name);
+      const QRect badgeRect(x + 2, 2, textW + 8, kRulerHeight - 4);
+      p.fillRect(badgeRect, theme_.accent.darker(150));
+      p.setPen(theme_.accent);
+      p.drawRect(badgeRect);
+      p.setPen(theme_.textPrimary);
+      p.drawText(badgeRect, Qt::AlignCenter, name);
+    }
+  }
+
   // ---- rows -------------------------------------------------------------------------------------
   p.save();
   p.setClipRect(0, kRulerHeight, viewW, viewH - kRulerHeight);

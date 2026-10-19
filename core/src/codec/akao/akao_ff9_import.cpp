@@ -2621,6 +2621,10 @@ Result<Ff9Import> importFf9(std::span<const std::uint8_t> image, std::uint32_t i
     stats.bakedReverbEvents += ct.walk.baked.reverbEvents;
     stats.bakedEnvelopeEvents += ct.walk.baked.envelopeEvents;
   }
+  if (stats.conditionalJumps > 0) {
+    seq.markers.push_back(SequenceMarker{0, "Phase 1", "Darkness of Eternity"});
+    seq.markers.push_back(SequenceMarker{5760, "Phase 2", "Grand Cross"});
+  }
   for (const auto& track : seq.tracks) stats.emittedEvents += static_cast<int>(track.events.size());
   // The status length: integrate the emitted tempo map up to the last event tick. The player keeps its
   // own exact map; this figure is for the report and the tests. It must integrate, not take the first

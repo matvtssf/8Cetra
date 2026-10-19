@@ -168,6 +168,12 @@ enum class SourceDriver : std::uint8_t {
   Nes = 1,   // Final Fantasy 1/2/3 on the NES: `opcode` is the 2A03 stream byte (docs/36-38)
 };
 
+struct SequenceMarker {
+  std::int32_t tick = 0;
+  std::string name;
+  std::string description;
+};
+
 struct Sequence {
   std::uint32_t offset = 0;   // index of "AKAO" within the image
   std::uint32_t vma = 0;      // absolute address of that index
@@ -183,6 +189,7 @@ struct Sequence {
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;
+  std::vector<SequenceMarker> markers;
 };
 
 // Every index in the image at which a plausible VERSION_1_0 header begins.
