@@ -197,20 +197,30 @@ yellow near-limit state. The Echo rename is looked at in `docs/images/echo-prese
 ### 6.5 The packaged binary
 
 `tools/package_dist.ps1 -BuildDir build-ui` rebuilt, re-ran the bar against the archive contents and
-packaged **`dist/8Cetra-4904c9b-win64.zip`** (15.2 MB, SHA-256
-`A4196CD3404DAB5D392A1AB02BAF0A026CB6C6623EDD93CF8EF943F714C19903`). The **shipped** `dist/8Cetra/8Cetra.exe`
-was then driven directly, not the build tree:
+packaged **`dist/8Cetra-1b6414e-win64.zip`** (SHA-256
+`90C1C0124E0E113AA9706F52091961880BCEA51B6FA467B2488B40CDA74079E1`); the package built when this round
+first landed was `dist/8Cetra-4904c9b-win64.zip` (SHA-256
+`A4196CD3404DAB5D392A1AB02BAF0A026CB6C6623EDD93CF8EF943F714C19903`). On the second packaging the user's
+own `build-ui\ui\akseq-qt.exe` was running, so its link was held (LNK1104, correctly not "fixed" by killing
+it); the package was taken from the **`build-lead`** tree instead — the script rebuilds that tree from the
+current sources, fingerprints them before and after, refuses a tree whose Qt kit differs, and records the
+provenance sidecar, so the artifact is verified rather than copied.
+
+The **shipped** `dist/8Cetra/8Cetra.exe` was then driven directly, not the build tree:
 
 * `--spc "FF5SNES/101 Ahead on our Way.spc" --export-psf <out>.spc` → exit 0, a **65,920-byte** file,
-  report `driver=ff5 form=spc` / `converted=1346 dropped=2` / "8 track(s), 1600 note(s), built on the
-  66,156-byte unedited snapshot (driver and samples kept)" — i.e. the feature the user asked for works in
-  the binary the package ships.
-* `--selftest-ui` → exit 0, `ui self-test: PASS` (the effect-rack check this round repaired).
+  report `driver=ff5 form=spc` / "8 track(s), 1600 note(s), built on the 66,156-byte unedited snapshot
+  (driver and samples kept)".
+* `--selftest-songlist-preview` → exit 0; FF4/FF5/FF6 each report
+  `snesEcho[present,enabled,steps=63999,audible≈58–61k] … PASS: the SNES preview plays the song's S-DSP
+  echo` (§7.2's fix), and FF7/FF8/FF9 report `snesEcho[absent] psxReverb[enabled,songOn=1]`.
+* `--rom FF4… --snes-song 1 --report` → `snes-mapping: skipped: FF4 -> FF4 needs no translation (PASS)`
+  (§7.1's fix); `--rom FF6… --selftest-snes-modal` → `mapping latch check: PASS`.
 * The packager's own bar: `--locale en|ja --ui-strings` 65 of 65 both, `--selftest-ui` PASS.
 
 Earlier in the same round, `build-ui` itself (the binary the development tree runs) measured: full ctest
-**110/110 passed, 0 failed**, **zero warnings**, `tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**.
-The tree state is otherwise unchanged from commit `4904c9b`.
+**110/110 passed, 0 failed**, **zero warnings**, `tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**;
+the corrections in §7 were re-verified on `build-lead` with the same counts before packaging.
 
 ## 7. Corrections after the user's review (2026-10-18, same day)
 
