@@ -24,15 +24,24 @@ target_link_libraries(ff4import PRIVATE akseq_core)
 add_executable(ff6census ff6census/main.cpp)
 target_link_libraries(ff6census PRIVATE akseq_core)
 
+# snes_lfo_sweeps - one-note LFO fixtures for the FF4/FF5/FF6 output drivers. Exports a synthetic
+# one-note song with a vibrato through the real driver onto the user's own unmodified .spc snapshot,
+# patches the driver-opcode operands to an exact grid (the exporter's own inverse law is what is under
+# test, so it must not choose them), and verifies the written bytes before saving. docs/82 section 3.
+add_executable(snes_lfo_sweeps lfo_oracle/snes_lfo_sweeps.cpp)
+target_link_libraries(snes_lfo_sweeps PRIVATE akseq_core)
+
 
 if(MSVC)
   target_compile_options(psfinfo PRIVATE /W4 /permissive-)
   target_compile_options(ff4import PRIVATE /W4 /permissive-)
   target_compile_options(ff5tempo PRIVATE /W4 /permissive-)
   target_compile_options(ff6census PRIVATE /W4 /permissive-)
+  target_compile_options(snes_lfo_sweeps PRIVATE /W4 /permissive-)
 else()
   target_compile_options(psfinfo PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ff4import PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ff5tempo PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ff6census PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(snes_lfo_sweeps PRIVATE -Wall -Wextra -Wpedantic)
 endif()

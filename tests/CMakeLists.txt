@@ -391,6 +391,14 @@ add_test(NAME ff6_vibrato_law COMMAND ff6_vibrato_law)
 set_tests_properties(ff6_vibrato_law PROPERTIES SKIP_RETURN_CODE 3)
 add_test(NAME ff6_lfo_audit COMMAND ff6_lfo_audit)
 set_tests_properties(ff6_lfo_audit PROPERTIES SKIP_RETURN_CODE 3)
+# THE LFO SWEEP FIXTURES' OWN GATE (docs/82 section 3.1). Runs the generator against the FF6 base
+# snapshot: every fixture must export onto the unmodified base, carry the exact $C9 operands its name
+# claims, and have its driver cursors rewound onto the new song. Needs the fixture, so a missing base
+# is SKIP (3), never a pass.
+add_test(NAME snes_lfo_sweeps COMMAND snes_lfo_sweeps
+         --base "${CMAKE_SOURCE_DIR}/FF6SNES/316 The Prelude.spc"
+         --out "${CMAKE_BINARY_DIR}/lfo_sweeps")
+set_tests_properties(snes_lfo_sweeps PROPERTIES SKIP_RETURN_CODE 3)
 
 # BUG #6: a pan/volume effect must be stamped at the tick the cartridge writes it, BEFORE a note at that tick.
 # The converter used to order same-tick items by ROM address, which put a `$C7 PanFade` after the note it

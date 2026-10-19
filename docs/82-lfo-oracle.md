@@ -255,6 +255,47 @@ increment, triangle; the absolute step constant has moved twice (124.07 → 1910
 3.366× timer conflict is open — **the Mesen fixture settles it.** Tremolo `CB` same shape; `$CD/$CE`
 is a pan *slide*, not an LFO; no other pan LFO exists.
 
+### 3.1 The one-note SPC sweep rig (built 2026-10-19; measurement pending)
+
+The output drivers now make the cartridge's own driver playable with an arbitrary one-note song, so
+the laws above can be measured instead of inferred. `tools/lfo_oracle/snes_lfo_sweeps.cpp` builds
+the fixtures:
+
+```powershell
+# 82 fixtures: 4 delays x 5 rates x 4 depths, plus a no-vibrato control and a six-short-note probe
+build-ui\tools\snes_lfo_sweeps.exe --base "FF6SNES/316 The Prelude.spc" --out scratch/lfo/ff6-sweeps
+```
+
+Each fixture is the exporter's output on the user's **unmodified** snapshot (driver, tables, sample
+bank and DSP intact) with two patches: the `$C9` operands are overwritten to the exact grid values
+(the exporter's inverse law is the thing under test, so it must not choose them), and the driver's
+**live track cursors** are rewound onto the new song. That second patch is necessary because every
+FF6 snapshot in the tree is captured mid-song — measured on `ff6-316.spc`: all eight voices sound
+and the cursor table at direct page `$02..$10` points 13–25 bytes into each track — and the exporter
+deliberately leaves live state alone, so an exported file resumes the base song's position. Whether
+a given SPC player rewinds that state was **not testable here** (no emulator); the fixtures do not
+depend on it. `scratch/lfo/ff6-sweeps/README.md` carries the listening and measurement guide.
+
+**What the fixtures settle, once traced:** the step constant `S` from `f = increment × S / 131072`
+across several `(rate, depth)` pairs; the tick/tempo law from the 384-tick key-on spacing; the delay
+unit from key-on → first pitch deviation; the depth scale from peak-to-peak cents; the waveform
+(phase-accumulator triangle vs our emitted square); and per-note-vs-free-run delay from the
+six-short-note file. **None of this has been measured yet**: the trusted Mesen MCP build is absent
+from this machine and AGENTS.md forbids downloading one, so every FF6 number in §3 remains inferred
+and no core constant was changed in this round.
+
+Tremolo `CB` and the FF6 pan behaviour are not exercised by these fixtures yet; the generator is
+structured so a `$CB` variant is a second `exportSpecial` call.
+
+**Reading a sweep (the equations, so the first trace that lands is immediately usable).** From a
+headless trace of one fixture: the 384-tick key-on spacing gives the tick rate; key-on → first pitch
+deviation gives the delay in seconds; 1/autocorrelation gives the LFO frequency; `1200·log2(max/min)`
+gives the depth in cents p-p; and the step constant is `S = f × 131072 / increment` with
+`increment = max(4, ((rate+1)×256/depth) & ~3)`. Several `(rate, depth)` pairs agreeing on one `S`
+is the constant that has moved twice in code (124.07 → 1910). The six-short-note file settles
+per-note restart by whether any note after the first wobbles. `scratch/lfo/ff6-sweeps/README.md`
+carries the same instructions for whoever runs the emulator.
+
 ## 4. FF1/FF2/FF3 (NES) — current state of evidence
 
 docs/43 (with its own hardware trace): FF1 has **no** vibrato (tremolo only, via envelope zigzags
