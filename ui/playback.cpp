@@ -3,6 +3,7 @@
 #include "akseq/audio/audio_output.h"
 #include "akseq/base/debug_env.h"  // debugEnv: the gated ring-out check
 #include "akseq/chip/spu_adsr.h"
+#include "akseq/codec/akao/akao_track_consolidate.h"  // fold a >8-track song onto the S-DSP's eight voices
 #include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/edit/effect_lanes.h"
@@ -1114,6 +1115,35 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
       const akseq::codec::snes::ReverbToEchoResult converted =
           akseq::codec::snes::reverbToEcho(prepared, playbackTargetDriverId_);
       if (converted.echo.present) prepared.snesEcho = converted.echo;
+    }
+    // ---- THE DRIVER'S HARDWARE VOICE COUNT, KEPT BY FOLDING RATHER THAN SILENCING ------------------
+    //
+    // The user, 2026-10-18: "the VU meters should be 1:1 for tracks to VU hardware meters ... the
+    // sequencer is acting like a PlayStation driver rather than a Super Nintendo driver ... It needs to
+    // sound like those games!" The S-DSP sounds eight voices, so a converted 16-track song cannot keep 16
+    // one-to-one channels; silencing tracks 9+ made most FF7 songs inaudible (their music can sit entirely
+    // on high tracks: 103 Mako Reactor keys notes on 10/13/14/15 in its opening, 101 The Prelude on 11-13).
+    // The honest way to keep the music AND the driver's eight voices is the same merge the export modal
+    // offers: consolidateTracks folds the parts that cannot have their own voice onto channels whose notes
+    // are silent where they sound, drops only notes that fit nowhere, and counts both. The EDITOR model
+    // stays untouched - this is the playback copy - and the VU strip shows the eight hardware channels.
+    foldReport_.clear();
+    const unsigned voiceWidth = hardwareVoices_ > 0 ? hardwareVoices_ : 8u;
+    if (prepared.tracks.size() > static_cast<std::size_t>(voiceWidth)) {
+      akseq::codec::akao::ConsolidateReport fold;
+      prepared = akseq::codec::akao::consolidateTracks(prepared, static_cast<int>(voiceWidth), &fold);
+      char line[320];
+      std::snprintf(line, sizeof(line),
+                    "%d track(s) folded onto %d hardware voice(s) to sound like this driver: %d note(s) "
+                    "kept, %d dropped, %d control write(s) dropped",
+                    fold.sourceTracks, fold.outputTracks, fold.notesKept, fold.notesDropped,
+                    fold.controlEventsDropped);
+      foldReport_ = line;
+      for (const std::string& diagnostic : fold.diagnostics) {
+        if (foldReport_.size() > 900) break;
+        foldReport_ += "; ";
+        foldReport_ += diagnostic;
+      }
     }
     playbackSequence_ =
         std::make_shared<const akseq::codec::akao::Sequence>(std::move(prepared));

@@ -201,3 +201,22 @@ rather than an 8-voice clamp.
 AGENTS.md §7 is the contract: zero warnings in `ui/`, every ctest listed by `ctest -N` green (every `gate_`
 green), every `--selftest-*` exits 0, `--ui-strings` resolves in `en` and `ja`, one build tree, no stray
 processes. A skipped gate is not a passing gate.
+
+**Second pass on the driver-fidelity report (2026-10-18, same evening; docs/88 §9).** Strict 8-voice SNES
+playback now keeps the music: songs with more tracks than the target's voices are folded onto eight channels
+for PLAYBACK with `consolidateTracks` (editor tracks untouched, 9-24 red), so the sequencer sounds like the
+driver instead of going silent (measured 104 Anxious Heart: 15->8, 276 notes kept/10 dropped; preview and loaded
+playback report `voices=8` + target echo audible). The crash this exposed was a real heap-use-after-free found
+by an ASan build: `InstrumentPanel` kept a raw `AkaoBank*` across a bank-changing `Playback::load`; both load
+sites now re-point it immediately. A manual driver change during a preview rebuilds the sandbox in place
+(ff7 reverb -> ff5's own echo, asserted by a new selftest line). SNES imports with a different SNES target skip
+the legacy FF7 modal and offer the TARGET-BANK modal after the import (FF6 music + ff4 target: mapped FF4 bank,
+bake `adsr=113 releaseKept=15 slurToPitch=16 legatoDropped=42`; FF7 + ff4 target-bank PASS). The Export modal's
+SPC-injection UI is removed (no driver-base row, no OK gate; one Save As, supplied base used silently).
+`FF7 999 Unused` was measured as the conversion fixture: exported to all three writers at 65,920 bytes, the
+ff4 bake reporting `drums=125` once the target bank is bound. Bar after the pass: zero-warning build, ctest
+115/115, selftests 10/10, ui-strings en+ja. Named limits: automatic headless target-bank binding removed after
+it stalled (interactive Change/load offer remains); imported-sample BRR transcode into the exported ARAM is
+still staged; no emulator launched.
+
+## Verification bar

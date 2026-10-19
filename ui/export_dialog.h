@@ -139,23 +139,9 @@ class ExportDialog : public QDialog {
   // clicking, so this drives the control itself. An unknown id changes nothing.
   [[nodiscard]] QString selectOutputDriverForCheck(const QString& driverId);
 
-  // THE DRIVER BASE AN SPC WRITER FOLLOWS, ASKED FOR INSIDE THIS MODAL.
-  //
-  // The user, 2026-10-18: "your exports for SPCs are open dialogue boxes, not save as dialogue boxes." The
-  // FF4/FF5/FF6 writers follow the user's own UNEDITED `.spc` snapshot, and asking for it with an OPEN file
-  // picker after Export made the export look like it was trying to open a file. So the base is chosen HERE,
-  // in a "Driver base (.spc)" row, and OK is refused while a SNES writer has no usable base: the only file
-  // dialog after pressing Export is then the Save As picker.
-  //
-  // `snapshotDriverId` / `snapshotLabel` describe the loaded document when its own game is the target (the
-  // .spc's file name, or the song's own label for a synthesised ROM snapshot); `chosenPath` is a base
-  // remembered from an earlier export or given with `--driver-base`; `startDir` is where Browse opens.
-  void setDriverBaseSeed(const QString& snapshotDriverId, const QString& snapshotLabel,
-                         const QString& chosenPath, const QString& startDir);
-  // The base the user chose in this modal, or empty when the loaded snapshot supplies it.
-  [[nodiscard]] QString driverBasePath() const { return driverBasePath_; }
-  // CHECK SEAM: whether OK currently allows an export. The base row gates a SNES writer's export, so a check
-  // can prove "no open picker can follow Export" without driving a modal.
+  // CHECK SEAM: whether OK currently allows an export. 8Cetra supplies the driver base for every SPC
+  // writer silently (the user: "Remove the SPC injection stuff in the export modal"), so there is no
+  // base row and no gate; this stays for the checks that assert exactly that.
   [[nodiscard]] bool exportAllowedForCheck() const;
 
   // One line for `--report` and the headless check: what this dialog would export.
@@ -174,11 +160,6 @@ class ExportDialog : public QDialog {
   [[nodiscard]] bool selectedDriverIsSnes() const;
   // The header sentence and the first tab's title, re-applied when the selected writer changes.
   void syncFormatLabels();
-  // True when the driver-base row's requirement is met: a chosen path, or the loaded document's own snapshot
-  // when its game is the selected target.
-  [[nodiscard]] bool hasUsableDriverBase() const;
-  // Show/hide the row for the selected writer, fill it, and gate OK on it.
-  void refreshDriverBaseRow();
 
   Theme theme_;
   QTabWidget* tabs_ = nullptr;
@@ -188,17 +169,7 @@ class ExportDialog : public QDialog {
   QLineEdit* comment_ = nullptr;
   QLabel* system_ = nullptr;
   QComboBox* outputDriver_ = nullptr;
-  // THE DRIVER BASE ROW (SPC writers only): the label, the row (read-only path + Browse), and the red
-  // "required" sentence shown while a SNES writer has no base.
-  QLabel* driverBaseLabel_ = nullptr;
-  QWidget* driverBaseRow_ = nullptr;
-  QLineEdit* driverBaseEdit_ = nullptr;
-  QLabel* driverBaseRequired_ = nullptr;
-  QPushButton* okButton_ = nullptr;
-  QString driverBasePath_;
-  QString snapshotDriverId_;
-  QString snapshotLabel_;
-  QString driverBaseStartDir_;
+  QPushButton* okButton_ = nullptr;  // the OK button the (removed) base row used to gate
   QCheckBox* includeSf2_ = nullptr;
   QSpinBox* length_ = nullptr;
   QSpinBox* fade_ = nullptr;

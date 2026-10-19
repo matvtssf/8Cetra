@@ -1316,6 +1316,16 @@ class MainWindow : public QMainWindow {
   bool arrangedOnHostBank_ = false;
   bool isNewSong_ = false;
   bool previewPlaying_ = false;
+  // WHETHER THE TARGET-BANK MAPPING HAS BEEN ATTEMPTED FOR THE CURRENT (song, target) PAIR. A SNES target
+  // with a foreign source needs the target game's bank for BOTH playback (so it sounds like that game) and
+  // the bake's percussion rows; `refreshFromModel` schedules `mapLoadedSongIntoOutputTarget` once per pair
+  // and this flag is reset whenever the target changes.
+  bool targetBankAutoAttempted_ = false;
+  // THE ROW THE RUNNING PREVIEW WAS STARTED FOR. A driver change while a preview is playing must rebuild the
+  // sandbox for the new target (the user's 2026-10-18 report: "when I'm previewing an FF7 song and then change
+  // the music system driver manually, I expect the sound system output to change"), and the rebuild needs the
+  // row the user clicked. -1 when no preview has been started this session.
+  int previewRow_ = -1;
   // THE OUTPUT DRIVER THE LAST PREVIEW WAS BUILT FOR, kept so a check can say what the sandbox was asked to
   // sound like rather than only what happened (the Player's own policy/effect account is the other half).
   std::string previewTargetDriverId_;

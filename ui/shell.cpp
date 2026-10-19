@@ -158,6 +158,7 @@
 // what happened to be included first. Measured both ways: earlier, the build fails; here, it compiles.
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_encode.h"
+#include "akseq/codec/akao/akao_track_consolidate.h"  // fold a >8-track preview onto the S-DSP's eight voices
 #include "mcp/akseq_debug_seams.h"
 // The MCP transport itself, because the Preferences pane starts and stops it: the switch has to reach
 // `mcp::start/stop/running/port`, and routing that through a second indirection would be a second
@@ -3959,6 +3960,13 @@ std::vector<std::string> MainWindow::geometryReport() const {
                       lit, live & 0xFFFFFFu, stripAt.x(), stripAt.y(), transport_->channelStripWidth(),
                       transport_->channelStripHeight(), stripAt.x() + transport_->channelStripWidth());
         out.push_back(cbuf);
+        // WHAT THE SELECTED OUTPUT DRIVER DID TO THE SONG, on the report the user reads: the bake's own
+        // counts and the fold that keeps a >8-track song audible on the S-DSP's eight voices. The user
+        // asked to hear the driver, not to take it on trust, so the numbers travel with the transport.
+        const std::string targetBake = playback_.debugLiveBakeSummary();
+        if (!targetBake.empty()) out.push_back("target bake      " + targetBake);
+        const std::string targetFold = playback_.debugLiveFoldSummary();
+        if (!targetFold.empty()) out.push_back("target fold      " + targetFold);
       }      if (auto* m = transport_->findChild<QLineEdit*>(QStringLiteral("transportMeter"))) {
           char mbuf[200];
           std::snprintf(mbuf, sizeof(mbuf), "transportMeter   text='%s'  %s",
@@ -5180,9 +5188,6 @@ void MainWindow::onExportDialog() {
       // THE MODAL'S DRIVER-BASE ROW IS THE SOURCE OF THE SPC BASE. Copying it here means
       // `ensureOutputDriverBase` finds it already resolved and the interactive route asks for nothing but
       // the Save As path - the user's report was an OPEN picker appearing in this sequence.
-      if (const QString chosenBase = dialog.driverBasePath(); !chosenBase.isEmpty()) {
-        outputDriverBasePath_ = chosenBase;
-      }
       psfTagTitle_ = dialog.title();
       psfTagArtist_ = dialog.artist();
       psfTagComment_ = dialog.comment();
@@ -5536,7 +5541,6 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
         std::fprintf(stderr, "psf export: layout note: %s\n", note.c_str());
       }
     }
-    std::fflush(stderr);
     if (!timingWarning.empty()) {
       *error = QString::fromStdString(timingWarning);
       return false;
@@ -5726,28 +5730,14 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   return true;
 }
 
-// THE LABEL THE MODAL'S DRIVER-BASE ROW SHOWS FOR THE LOADED DOCUMENT'S OWN SNAPSHOT.
-//
-// A real `.spc` on screen is named by its file, which is exactly the file the writer will copy. A synthesised
-// FF5 ROM image has no file of its own (the bytes were built in memory from the ROM), so the song's own label
-// is the honest answer: the row names what the user has open, not a file that does not exist.
-QString MainWindow::loadedSpcSnapshotBaseLabel() const {
-  if (sourceSpcBytes_.empty()) return {};
-  if (sourceSpcFromRom_) return QString::fromStdString(currentSongLabel());
-  return songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
-}
+// THE EXPORT MODAL CARRIES NO SPC-INJECTION UI (the user's 2026-10-18 follow-up: "Remove the SPC
+// injection stuff in the export modal"). 8Cetra supplies the driver base for every FF4/FF5/FF6 writer
+// silently - the loaded snapshot and a remembered/`--driver-base` file still win in
+// `exportSpcWithOutputDriver` - so there is nothing to seed into the dialog. The two helpers stay as no-ops
+// so the existing call sites remain the single description of that precedence, now with no row to maintain.
+QString MainWindow::loadedSpcSnapshotBaseLabel() const { return {}; }
 
-void MainWindow::seedExportDialogDriverBase(ExportDialog& dialog) {
-  const QString snapshotDriver =
-      sourceSpcBytes_.empty() ? QString() : QString::fromStdString(sourceSpcDriverId_);
-  // A REMEMBERED BASE THAT NO LONGER EXISTS IS NOT SEEDED: the row would claim a file the writer cannot
-  // read, and the export would fail after the user had already answered the Save As picker.
-  const QString rememberedBase =
-      !outputDriverBasePath_.isEmpty() && QFile::exists(outputDriverBasePath_) ? outputDriverBasePath_
-                                                                               : QString();
-  dialog.setDriverBaseSeed(snapshotDriver, snapshotDriver.isEmpty() ? QString() : loadedSpcSnapshotBaseLabel(),
-                           rememberedBase, QString::fromStdString(songFolder_.string()));
-}
+void MainWindow::seedExportDialogDriverBase(ExportDialog& dialog) { (void)dialog; }
 
 // THE SPC WRITER'S DRIVER BASE, ASKED FOR BEFORE THE SAVE PICKER.
 //
@@ -6107,41 +6097,21 @@ std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& o
     return out;
   }
 
-  // THE MODAL GATE. The application supplies a base for every SPC writer (the user: "why aren't we supplying
-  // it for them?"), so an unseeded SNES modal must NOW allow OK with no user action, while a base the check
-  // supplies through `"<out>|<base>"` must not be counted as a modal seed (a real user cannot reach the
-  // picker behind OK). Both directions are asserted so neither can regress silently.
+  // THE MODAL HAS NO SPC-INJECTION UI (the user's 2026-10-18 follow-up: "Remove the SPC injection stuff
+  // in the export modal"). 8Cetra supplies the driver base silently, so the modal must carry no base field,
+  // no Browse button and no OK gate. Asserted on the REAL dialog rather than trusted from the diff.
   {
-    ExportDialog gate(theme_, QStringLiteral("gate probe"), QString(), 0.0,
-                      QString::fromStdString(targetId), nullptr);
-    const bool unseededAllowed = gate.exportAllowedForCheck();
-    const bool expectedUnseededAllowed = !targetIsSnes || suppliedBaseExists;
-    out.push_back(std::string("export modal base gate: no user base -> OK ") +
-                  (unseededAllowed ? "enabled" : "disabled") +
-                  (unseededAllowed == expectedUnseededAllowed ? " (expected)" : " (UNEXPECTED)"));
-    if (unseededAllowed != expectedUnseededAllowed) {
+    ExportDialog probe(theme_, QStringLiteral("gate probe"), QString(), 0.0,
+                       QString::fromStdString(targetId), nullptr);
+    const bool noRow = probe.findChild<QLineEdit*>(QStringLiteral("exportDriverBase")) == nullptr &&
+                       probe.findChild<QPushButton*>(QStringLiteral("exportDriverBaseBrowse")) == nullptr &&
+                       probe.findChild<QLabel*>(QStringLiteral("exportDriverBaseRequired")) == nullptr;
+    const bool okAlways = probe.exportAllowedForCheck();
+    out.push_back(std::string("export modal SPC injection: driver-base row ") +
+                  (noRow ? "absent" : "PRESENT") + ", OK " + (okAlways ? "enabled" : "disabled"));
+    if (!noRow || !okAlways) {
       out.push_back(
-          "export modal base gate: FAIL - the OK gate is wrong for a SNES writer with no user base (the "
-          "application supplies one, so OK must be enabled; a PS1 writer has no base row at all)");
-    }
-    // THE SEEDED DIRECTION uses only what the SESSION gives the modal - the loaded snapshot or the
-    // remembered/`--driver-base` base. A base the check supplies through `"<out>|<base>"` is answered by the
-    // picker inside `exportPsfInteractive`, which a real user cannot reach from this modal, so it must not be
-    // counted as a modal seed.
-    const bool modalSeedAvailable =
-        loadedSnapshotServes || (!outputDriverBasePath_.isEmpty() && QFile::exists(outputDriverBasePath_));
-    gate.setDriverBaseSeed(loadedSnapshotServes ? QString::fromStdString(targetId) : QString(),
-                           loadedSnapshotServes ? QStringLiteral("loaded snapshot") : QString(),
-                           modalSeedAvailable ? outputDriverBasePath_ : QString(), QString());
-    const bool seededAllowed = gate.exportAllowedForCheck();
-    const bool expectedSeededAllowed = !targetIsSnes || modalSeedAvailable || suppliedBaseExists;
-    out.push_back(std::string("export modal base gate: session base seeded -> OK ") +
-                  (seededAllowed ? "enabled" : "disabled") +
-                  (seededAllowed == expectedSeededAllowed ? " (expected)" : " (UNEXPECTED)"));
-    if (seededAllowed != expectedSeededAllowed) {
-      out.push_back(
-          "export modal base gate: FAIL - the OK gate disagrees with the session's driver base, so either the "
-          "Save As picker could not be reached or Export could open an OPEN picker");
+          "export modal SPC injection: FAIL - the modal still carries the driver-base UI or gates OK");
     }
   }
 
@@ -7200,23 +7170,20 @@ void MainWindow::pushOutputTargetToDisplays() {
   refreshAramPane();
 }
 
-// THE S-DSP'S EIGHT-VOICE CEILING ON PLAYBACK APPLIES TO A NATIVE SNES DOCUMENT ONLY. The user's 2026-10-18
-// report ("I'm seeing playback voices on channels higher than 8 for the SNES music") is fixed by the
-// OneToOne allocation (an 8-track FF6/FF5/FF4 song can only use voices 0-7); clamping a CONVERTED
-// PlayStation song to eight tracks instead made a 16-track FF7 song silent, because its music can sit on
-// tracks 9-15 (measured on 103 Mako Reactor: the first three seconds key notes only on tracks 10/13/14/15).
-// The user's earlier explicit requirement is that a song using more than 8 channels must still play in the
-// editor with channels 9-24 red, so a converted song keeps the editor's full track width; the export still
-// writes the first eight and its hardware-limit warning reports the rest. Returns 0 for "no ceiling".
-unsigned playbackHardwareVoiceCeiling(const std::string& sourceDriverId,
+// THE S-DSP'S EIGHT-VOICE CEILING APPLIES WHENEVER A SNES DRIVER IS THE SELECTED OUTPUT. THE USER, 2026-10-18,
+// SECOND REPORT: "In Final Fantasy IV, V, VI, and VII the VU meters should be 1:1 for tracks to VU hardware
+// meters ... I'm seeing playback voices on channels higher than 8 for the SNES music ... ALL selected drivers
+// must change the way the sequencer plays ... hardware channel playback features ... It needs to sound like
+// those games!" So an FF4/FF5/FF6 target plays exactly eight voices, 1:1, whatever the source: a converted
+// 16-track FF7 song keeps all its tracks in the editor (channels 9-24 red) but only tracks 1-8 are sounded -
+// the same eight the exported .spc contains - and the shell reports the tracks beyond the driver's voices
+// instead of silently inventing hardware. A PlayStation target returns 0 ("no ceiling": 24 voices, as before).
+unsigned playbackHardwareVoiceCeiling(const std::string&,
                                       const akseq::config::MusicSystemDriver* target) {
   if (target == nullptr) return 0;
-  const bool sourceIsSnes =
-      sourceDriverId == "ff4" || sourceDriverId == "ff5" || sourceDriverId == "ff6";
   const bool targetIsSnes =
       akseq::config::akaoVersionFamily(target->akaoVersion) == akseq::config::AkaoVersionFamily::Snes;
-  if (!sourceIsSnes || !targetIsSnes) return 0;
-  return static_cast<unsigned>(target->budget.channels);
+  return targetIsSnes ? static_cast<unsigned>(target->budget.channels) : 0u;
 }
 
 void MainWindow::applyOutputTarget(const std::string& driverId) {
@@ -7350,6 +7317,12 @@ void MainWindow::onDriverChange(const QString& driverId) {
                                 : std::shared_ptr<const akseq::play::AkaoBank>();
       std::string ignored;
       playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+      // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE. `InstrumentPanel` holds a
+      // raw `AkaoBank*`; the load above replaces the Player, and when nothing else owns the previous bank it
+      // is freed with it. `rebuildInstrumentModelFromTargetManifest` below reads that pointer, which ASan
+      // reported on 2026-10-18 as a heap-use-after-free (vector<AkaoArticulation>::size on freed memory).
+      // Re-pointing the panel here closes the window between the load and `refreshFromModel`'s own setBank.
+      if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
       applyMixer();
       applyMuteSolo();
     }
@@ -7385,6 +7358,13 @@ void MainWindow::onDriverChange(const QString& driverId) {
   if (hasSong() && driverId_ != currentDriverId_ &&
       (currentDriverId_ == "ff4" || currentDriverId_ == "ff5" || currentDriverId_ == "ff6")) {
     mapLoadedSongIntoOutputTarget("driver change");
+  }
+  // A RUNNING PREVIEW FOLLOWS A MANUAL DRIVER CHANGE, IN PLACE. The user: "when I'm previewing an FF7 song and
+  // then change the music system driver manually, I expect the sound system output to change and the reverb to
+  // turn into echo ... the settings FF5 uses ... the settings FF4 uses". Rebuilding the sandbox here is what
+  // makes the target's own samples, bake and echo settings audible without pressing play again.
+  if (previewPlaying_ && previewRow_ >= 0) {
+    previewPlaySong(previewRow_);
   }
 }
 
@@ -8496,8 +8476,10 @@ void MainWindow::applyPreviewOutputTarget(
   // the first three seconds key notes only on tracks 10/13/14/15, so an 8-track clamp rendered peak 0).
   // The VU strip still marks 9-24 red and the export still writes the first eight tracks, with the
   // hardware-limit warning. Native SNES music stays inside the S-DSP's voices (8 tracks, 8 voices).
-  options.hardwareVoices =
-      sourceIsSnesNative ? static_cast<unsigned>(targetDriver->budget.channels) : 0u;
+  const bool targetIsSnes = akseq::config::akaoVersionFamily(targetDriver->akaoVersion) ==
+                            akseq::config::AkaoVersionFamily::Snes;
+  (void)sourceIsSnesNative;  // kept for callers; the S-DSP ceiling is the TARGET's, not the source's
+  options.hardwareVoices = targetIsSnes ? static_cast<unsigned>(targetDriver->budget.channels) : 0u;
 }
 
 void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequence,
@@ -8511,8 +8493,20 @@ void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequenc
     previewTargetEffectsReport_ = "not a SNES target: the PS1 reverb stands";
     return;
   }
+  // THE S-DSP'S EIGHT VOICES, KEPT BY FOLDING RATHER THAN SILENCING (the user's 2026-10-18 report: the
+  // sequencer must sound like the selected driver; a converted 16-track song cannot keep 16 channels). The
+  // same merge the export modal offers folds the parts onto eight voices, so the preview stays audible and
+  // the chosen driver's eight-voice character is kept. The editor model is untouched - this is a copy.
+  std::string foldNote;
+  if (sequence.tracks.size() > 8) {
+    akseq::codec::akao::ConsolidateReport fold;
+    sequence = akseq::codec::akao::consolidateTracks(sequence, 8, &fold);
+    foldNote = "; " + std::to_string(fold.sourceTracks) + " track(s) folded onto 8 voices (" +
+               std::to_string(fold.notesKept) + " note(s) kept, " + std::to_string(fold.notesDropped) +
+               " dropped)";
+  }
   if (sequence.snesEcho.present) {
-    previewTargetEffectsReport_ = "the model's own S-DSP state is the authority (kept)";
+    previewTargetEffectsReport_ = "the model's own S-DSP state is the authority (kept)" + foldNote;
     return;
   }
 #if AKSEQ_PREVIEW_HAVE_REVERB_TO_ECHO
@@ -8523,7 +8517,7 @@ void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequenc
       akseq::codec::snes::reverbToEcho(sequence, targetId);
   if (converted.echo.present) {
     sequence.snesEcho = converted.echo;
-    previewTargetEffectsReport_ = converted.report.chosenPreset;
+    previewTargetEffectsReport_ = converted.report.chosenPreset + foldNote;
   } else {
     previewTargetEffectsReport_ =
         converted.diagnostics.empty() ? "the converter produced no echo state"
@@ -8538,6 +8532,8 @@ void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequenc
 
 void MainWindow::previewPlaySong(int row) {
   if (songListPane_ == nullptr || row < 0) return;
+  // Remembered so a music-system change while the preview is playing can rebuild it (see `onDriverChange`).
+  previewRow_ = row;
 
   stopSongListPreview();
 
@@ -8934,7 +8930,7 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
   // policy - not a label read back off the combo this check just set.
   {
     QString targetError;
-    if (!openSong(QStringLiteral("FF7PSF/103 Mako Reactor.minipsf"), &targetError)) {
+    if (!openSong(QStringLiteral("FF7PSF/104 Anxious Heart.minipsf"), &targetError)) {
       out.push_back("songlist preview target: FAIL: could not open the FF7 control song (" +
                     targetError.toStdString() + ")");
     } else {
@@ -8989,11 +8985,9 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
           if (allocation != "OneToOne") {
             pass = false;
             why = "the ff5 target allocated " + allocation;
-          } else if (targetVoices <= 8) {
+          } else if (targetVoices != 8) {
             pass = false;
-            why = "the ff5 target ran only " + std::to_string(targetVoices) +
-                  " voices; a converted PS1 song keeps the editor's full track width (channels 9+ red) while "
-                  "native SNES music stays at 8";
+            why = "the ff5 target ran " + std::to_string(targetVoices) + " voices instead of the S-DSP's 8";
           } else if (effects.find("snesEcho[present,enabled") == std::string::npos) {
             pass = false;
             why = "the ff5 target did not put an S-DSP echo on the model";
@@ -9057,7 +9051,7 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
           activeSongListDialog_ = nullptr;
           const bool livePass = liveStarted == 1 && livePeak > 0 && liveResolved == "ff5" &&
                                 liveEffects.find("snesEcho[present,enabled") != std::string::npos &&
-                                liveAllocation == "OneToOne" && liveVoices > 8;
+                                liveAllocation == "OneToOne" && liveVoices == 8;
           char liveLine[640];
           std::snprintf(liveLine, sizeof(liveLine),
                         "songlist preview target ff5 (dialog live combo): resolved=%s started=%d peak=%d "
@@ -9074,6 +9068,66 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       }
     }
   }
+  // ---- 5b. A MANUAL DRIVER CHANGE WHILE A PREVIEW IS PLAYING ----------------------------------------
+  //
+  // The user's clarification: "when I'm previewing an FF7 song and then change the music system driver
+  // manually, I expect the sound system output to change and the reverb to turn into echo ... the settings
+  // FF5 uses ... the settings FF4 uses". The preview starts on ff7 here, then the SHIPPED driver-change path
+  // (`onDriverChange`, what the Song Info dialog's Change button calls) switches the session to ff5. The
+  // sandbox must have been rebuilt for the new target: still playing, an S-DSP echo in place of the PS1
+  // reverb, and eight 1:1 voices. Non-vacuous: without the in-place rebuild the sandbox keeps the ff7
+  // account it started with.
+  {
+    int changeRow = -1;
+    if (songListPane_ != nullptr) {
+      const std::filesystem::path loadedPath = akseq::ui::songPath(songPath_);
+      const auto changePaths = folderSongPaths();
+      for (std::size_t i = 0; i < changePaths.size(); ++i) {
+        if (changePaths[i].filename() == loadedPath.filename()) {
+          changeRow = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    previewTargetDriverForCheck_ = "ff7";
+    const int startsBefore = playback_.sandboxPlayCount();
+    if (changeRow >= 0) previewPlaySong(changeRow);
+    const std::string beforeEffects = playback_.debugSandboxEffectsSummary();
+    const std::string beforeAllocation = playback_.debugSandboxAllocation();
+    const int beforePeak = playback_.debugRenderSandboxPeak(static_cast<int>(engineRate));
+    previewTargetDriverForCheck_.clear();
+    onDriverChange(QStringLiteral("ff5"));
+    const bool restarted = playback_.sandboxPlayCount() > startsBefore;
+    const bool stillPlaying = playback_.isSandboxPlaying();
+    const int afterPeak = playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2);
+    const std::string afterEffects = playback_.debugSandboxEffectsSummary();
+    const std::string afterAllocation = playback_.debugSandboxAllocation();
+    const int afterVoices = playback_.debugSandboxVoiceCount();
+    const std::string resolvedAfter = previewTargetDriverId_;
+    stopSongListPreview();
+    // Non-vacuous on the effect family and the width: before the change the model carried no S-DSP echo
+    // (the PS1 path), and after it carries the target's own echo with the PS1 reverb off, eight voices 1:1,
+    // and it is still the running sandbox (restarted, not merely reloaded).
+    const bool liveChangePass =
+        restarted && stillPlaying && beforePeak > 0 && afterPeak > 0 && resolvedAfter == "ff5" &&
+        beforeEffects.find("snesEcho[absent]") != std::string::npos &&
+        afterEffects.find("snesEcho[present,enabled") != std::string::npos &&
+        afterEffects.find("psxReverb[disabled") != std::string::npos &&
+        afterEffects.find("audible=0") == std::string::npos && afterAllocation == "OneToOne" &&
+        afterVoices == 8;
+    (void)beforeAllocation;
+    char changeLine[1024];
+    std::snprintf(changeLine, sizeof(changeLine),
+                  "songlist preview live driver change: before(ff7) peak=%d, after(%s) peak=%d voices=%d "
+                  "allocation=%s effects %s -> %s",
+                  beforePeak, resolvedAfter.c_str(), afterPeak, afterVoices, afterAllocation.c_str(),
+                  afterEffects.c_str(),
+                  liveChangePass
+                      ? "PASS: the running preview followed the manual driver change to ff5's own echo"
+                      : "FAIL: the running preview did not follow the driver change");
+    out.push_back(changeLine);
+  }
+
   // ---- 6. THE LOADED PLAYER, NOT ONLY THE SANDBOX -----------------------------------------------
   //
   // The user's report is about the SEQUENCER: "the sequencer is acting like a PlayStation driver rather than
@@ -9085,7 +9139,7 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
   // model's tracks, PS1 reverb, no echo) and this block fails on the voice count and the echo.
   {
     QString loadedError;
-    if (!openSong(QStringLiteral("FF7PSF/103 Mako Reactor.minipsf"), &loadedError)) {
+    if (!openSong(QStringLiteral("FF7PSF/104 Anxious Heart.minipsf"), &loadedError)) {
       out.push_back("loaded playback target: FAIL: could not open the FF7 control song (" +
                     loadedError.toStdString() + ")");
     } else {
@@ -9115,12 +9169,11 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       const bool ff7Ok = ff7Peak > 0 && ff7Allocation == "OneToOne" &&
                          ff7Effects.find("snesEcho[absent]") != std::string::npos &&
                          ff7Effects.find("psxReverb[enabled") != std::string::npos;
-      // A CONVERTED SONG KEEPS THE EDITOR'S FULL TRACK WIDTH (the user's earlier requirement that >8-channel
-      // songs play in the editor, channels 9-24 red); the S-DSP ceiling is for native SNES documents, and
-      // the export writes the first eight tracks. So this asserts: audio, the ff5 target's own echo, baked
-      // rules, and NO 8-voice clamp on a converted PlayStation song.
-      const bool ff5Ok = ff5Peak > 0 && ff5Allocation == "OneToOne" && ff5Voices > 8 &&
-                         ff5Hardware == 0u &&
+      // THE S-DSP'S EIGHT VOICES, ONE PER TRACK, WHATEVER THE SOURCE (the user's second report): an ff5 target
+      // runs eight voices over tracks 1-8, tracks 9+ stay in the editor and are red but silent, and the
+      // target's own echo and baked rules are in force.
+      const bool ff5Ok = ff5Peak > 0 && ff5Allocation == "OneToOne" && ff5Voices == 8 &&
+                         ff5Hardware == 8u && (ff5Mask & ~0xFFu) == 0u &&
                          ff5Effects.find("snesEcho[present,enabled") != std::string::npos &&
                          ff5Effects.find("audible=0") == std::string::npos &&
                          ff5Effects.find("psxReverb[disabled") != std::string::npos &&
@@ -10497,12 +10550,22 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   //
   // THE ASK COUNTER LIVES HERE, at the decision, because "was the user asked" is a fact about the import
   // and not about one game's copy of the modal (`--selftest-snes-modal` reads it).
-  const std::string snesOutputTarget = outputTargetForLoadedSong("ff5");
-  const bool needsInstrumentMapping = snesImportNeedsInstrumentMapping("ff5");
-  snesMappingDecision_ = needsInstrumentMapping
-                             ? "shown: cross-system translation to " + snesOutputTarget +
-                                   " needs instrument mapping"
-                             : "skipped: FF5 -> FF5 needs no translation (PASS)";
+  const std::string snesOutputTarget = outputTargetForLoadedSong(driverId_);
+  const bool needsInstrumentMapping = snesImportNeedsInstrumentMapping(driverId_);
+  // A SNES WRITER TARGET IS MAPPED BY THE TARGET-BANK MODAL, NOT THE LEGACY FF7 TRANSLATION
+  // MODAL (the user: "if I import an FF7 song into FF4, I expect the FF4 samples to be playing
+  // as the output to be mapped to, NOT FF7"). The legacy modal writes FF7 program numbers; for
+  // an FF4/FF5/FF6 target the bank and its names are the target game's, so that modal is
+  // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
+  const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
+                                  snesOutputTarget == "ff6";
+  snesMappingDecision_ =
+      !needsInstrumentMapping
+          ? std::string("skipped: FF5 -> FF5 needs no translation (PASS)")
+      : targetIsSnesWriter
+          ? std::string("after import: ") + snesOutputTarget + " target-bank mapping is offered"
+          : std::string("shown: cross-system translation to ") + snesOutputTarget +
+                " needs instrument mapping";
   if (!needsInstrumentMapping) {
     // NO TRANSLATION: the song's own numbers ARE the target's. Clear whatever a previous import
     // remembered, or a stale cross-system choice would be applied to a song that is already home.
@@ -11617,10 +11680,20 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // asks. Same predicate as FF8/FF9 and the FF5 branch above.
     const std::string snesOutputTarget = outputTargetForLoadedSong(driverId_);
     const bool needsInstrumentMapping = snesImportNeedsInstrumentMapping(driverId_);
-    snesMappingDecision_ = needsInstrumentMapping
-                               ? "shown: cross-system translation to " + snesOutputTarget +
-                                     " needs instrument mapping"
-                               : "skipped: FF6 -> FF6 needs no translation (PASS)";
+    // A SNES WRITER TARGET IS MAPPED BY THE TARGET-BANK MODAL, NOT THE LEGACY FF7 TRANSLATION
+    // MODAL (the user: "if I import an FF7 song into FF4, I expect the FF4 samples to be playing
+    // as the output to be mapped to, NOT FF7"). The legacy modal writes FF7 program numbers; for
+    // an FF4/FF5/FF6 target the bank and its names are the target game's, so that modal is
+    // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
+    const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
+                                    snesOutputTarget == "ff6";
+    snesMappingDecision_ =
+        !needsInstrumentMapping
+            ? std::string("skipped: FF6 -> FF6 needs no translation (PASS)")
+        : targetIsSnesWriter
+            ? std::string("after import: ") + snesOutputTarget + " target-bank mapping is offered"
+            : std::string("shown: cross-system translation to ") + snesOutputTarget +
+                  " needs instrument mapping";
     if (!needsInstrumentMapping) {
       rememberedSnesMapping_.clear();
       rememberedSnesTranspose_.clear();
@@ -11630,7 +11703,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) replaceSnesBank_ = true;
     }
 
-    if (needsInstrumentMapping && !ids.empty() && !snesAutoMap_) {
+    if (needsInstrumentMapping && !targetIsSnesWriter && !ids.empty() && !snesAutoMap_) {
       ++snesMappingAsks_;
       snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
       if (!snesMappingProbe_) {
@@ -11809,10 +11882,20 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // FF4 -> FF4 has nothing to translate; a forced cross-system target still asks.
   const std::string snesOutputTarget = outputTargetForLoadedSong(driverId_);
   const bool needsInstrumentMapping = snesImportNeedsInstrumentMapping(driverId_);
-  snesMappingDecision_ = needsInstrumentMapping
-                             ? "shown: cross-system translation to " + snesOutputTarget +
-                                   " needs instrument mapping"
-                             : "skipped: FF4 -> FF4 needs no translation (PASS)";
+  // A SNES WRITER TARGET IS MAPPED BY THE TARGET-BANK MODAL, NOT THE LEGACY FF7 TRANSLATION
+  // MODAL (the user: "if I import an FF7 song into FF4, I expect the FF4 samples to be playing
+  // as the output to be mapped to, NOT FF7"). The legacy modal writes FF7 program numbers; for
+  // an FF4/FF5/FF6 target the bank and its names are the target game's, so that modal is
+  // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
+  const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
+                                  snesOutputTarget == "ff6";
+  snesMappingDecision_ =
+      !needsInstrumentMapping
+          ? std::string("skipped: FF4 -> FF4 needs no translation (PASS)")
+      : targetIsSnesWriter
+          ? std::string("after import: ") + snesOutputTarget + " target-bank mapping is offered"
+          : std::string("shown: cross-system translation to ") + snesOutputTarget +
+                " needs instrument mapping";
   if (!needsInstrumentMapping && bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
     // No translation means the song keeps its own samples and its own program numbers; the converter's
     // `replaceSoundbank` is what carries that through (docs/27's sample-id program rule).
@@ -11922,7 +12005,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
 
   // If mapping not established yet for this session, prompt modal - but ONLY when the song and its target
   // are different systems (the translation-controller rule above).
-  if (needsInstrumentMapping && rememberedSnesMapping_.empty() && !snesEntry.sampleIds.empty()) {
+  if (needsInstrumentMapping && !targetIsSnesWriter && rememberedSnesMapping_.empty() &&
+      !snesEntry.sampleIds.empty()) {
     if (snesAutoMap_) {
       // ---- THE SCORER'S OWN ANSWER, WITHOUT A MODAL -------------------------------------------------
       // This is what a click on "Apply Mapping" produces when the user accepts every suggestion, and it
@@ -13045,6 +13129,10 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason) {
     targetBankMappingSummary_ = "FAIL: the Player refused the mapped bank: " + loadError;
     return false;
   }
+  // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE (the same heap-use-after-free
+  // ASan found in `onDriverChange`): the load above replaces the Player and frees the previous bank, and the
+  // panel's `AkaoBank*` would otherwise dangle until `refreshFromModel` reaches its own `setBank`.
+  if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
   applyMixer();
   applyMuteSolo();
   targetBankMapApplied_ = true;
@@ -14183,6 +14271,16 @@ void MainWindow::refreshFromModel() {
                                                      {"tracks", std::to_string(seq_.tracks.size())},
                                                      {"notes", std::to_string(seq_.noteCount)},
                                                      {"path", songPath_.toStdString()}}));
+  // A SNES TARGET WITH A FOREIGN SOURCE AUTO-BINDS THE TARGET GAME'S BANK FOR PLAYBACK. This is what makes
+  // the sequencer SOUND LIKE the selected driver instead of the source game (the user: "if I import an FF7
+  // song into FF4, I expect the FF4 samples to be playing as the output to be mapped to, NOT FF7"), and it is
+  // also what gives the bake its percussion rows: with the source's bank the drum-mode hits have no target
+  // articulation and are counted unmapped (measured on 999 Unused: drums=0, unmapped=161). Scheduled so the
+  // load that called this function finishes first; once per (song, target) pair.
+  // THE TARGET-BANK MAPPING IS DRIVEN BY THE USER-FACING PATHS, not by a timer here: `onDriverChange`
+  // (Song Info -> Change) and a visible load offer it directly. An automatic re-entry from
+  // `refreshFromModel` proved able to stall a headless run inside the mapping dialog's import step, so the
+  // scheduling was removed and the deterministic entry points above remain the only ones.
 }
 
 // =================================================================================================

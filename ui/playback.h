@@ -414,6 +414,11 @@ class Playback {
   [[nodiscard]] std::string debugLiveBakeSummary() const;
   // The same for the loaded song's Player, so a preview can be compared with the transport that plays it.
   [[nodiscard]] std::string debugLiveEffectsSummary() const;
+  // HOW A SONG WITH MORE TRACKS THAN THE TARGET HAS VOICES WAS FOLDED FOR PLAYBACK (empty when it fit).
+  // The S-DSP sounds eight voices, so a 16-track converted song is merged onto eight channels before the
+  // Player is built (codec::akao::consolidateTracks) - the music stays audible and the sequencer sounds
+  // like the selected driver instead of going silent on tracks 9+. The editor model is untouched.
+  [[nodiscard]] std::string debugLiveFoldSummary() const { return foldReport_; }
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     return player_ ? player_->liveGainOfTrack(track) : -1;
   }
@@ -593,6 +598,7 @@ class Playback {
   std::shared_ptr<const akseq::codec::akao::Sequence> playbackSequence_;
   std::shared_ptr<const akseq::play::AkaoBank> bakedBank_;
   akseq::play::TargetBakeReport bakeReport_;
+  std::string foldReport_;
   std::uint64_t mutedMask_ = 0;
   std::string status_ = "audio not started";
   std::string bankName_ = "preview";

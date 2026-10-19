@@ -293,3 +293,97 @@ user's ROM where a ROM is available; a converted PlayStation song keeps its edit
 S-DSP's eight (the voice-ceiling scoping of §7.1, with the export writing eight and reporting the rest); and no
 emulator playback is launched (SmartScreen rule), so the claims are structural, measured audio, and re-import
 based.
+
+## 9. The "do it properly" re-run (2026-10-18, later the same evening)
+
+The user re-sent the fidelity report and asked for it point by point. What changed in this second pass:
+
+### 9.1 Eight voices, for real, and the music kept (Point 1)
+
+The previous pass scoped the S-DSP voice ceiling to native SNES documents and left a converted song at the
+editor's width; the user's re-report says the selected driver must govern playback ("I'm seeing playback
+voices on channels higher than 8 for the SNES music"). A different approach keeps BOTH requirements: when a
+song has more tracks than the target's voices, the PLAYBACK copy is folded onto the driver's channels with the
+same merge the export modal offers (`codec::akao::consolidateTracks`), so the music stays audible and the
+sequencer runs one voice per channel. The editor model is untouched (tracks 9+ still shown and red).
+
+Measured: `--selftest-songlist-preview` on 104 Anxious Heart under an ff5 target: 15 tracks folded onto 8
+voices (276 notes kept, 10 dropped), peak 10328, `voices=8`, `echo audible=61381`, `psxReverb[disabled]`;
+loaded playback reports the same via the new report lines `target bake` / `target fold` (visible in `--report`).
+
+![Native FF6 song: only channels 1-8 can sound; 9-24 red](images/vu-ff6-native-target.png)
+
+![Converted 16-track FF7 song under an ff5 target: music kept on eight voices, 9-24 marked red](images/vu-ff7-under-ff5-target.png)
+
+**The crash this exposed, and its real cause.** The first clamp crashed both checks. Bisecting by stage found
+`refreshFromModel` → `InstrumentPanel::setBank`, and an AddressSanitizer build gave the exact defect: a
+**heap-use-after-free**. `InstrumentPanel` keeps a raw `AkaoBank*`; a bank-changing `Playback::load` destroys
+the old Player, and with it the previous bank, and `onDriverChange` then read the panel's dangling pointer
+(`vector<AkaoArticulation>::size()` on freed memory). Both load sites now re-point the panel's bank immediately
+after the load (`instruments_->setBank(playback_.bank(), instrumentNames_)`); ASan re-ran clean and the checks
+pass.
+
+### 9.2 A driver change during a preview changes the preview (Point 2)
+
+The user: *"when I'm previewing an FF7 song and then change the music system driver manually, I expect the sound
+system output to change and the reverb to turn into echo ... the settings FF5 uses ... FF4 uses."*
+`onDriverChange` now rebuilds a running sandbox for the new target (`previewRow_` remembers the row), so the
+target's own echo and bank are heard without pressing play again. A new check line asserts it in place:
+
+```
+songlist preview live driver change: before(ff7) peak=6879, after(ff5) peak=10328 voices=8
+allocation=OneToOne effects snesEcho[present,enabled,steps=63999,audible=61381,volume=127]
+psxReverb[disabled,songOn=1] -> PASS: the running preview followed the manual driver change to ff5's own echo
+```
+
+### 9.3 The mapping modal maps into the TARGET driver's samples (Point 3)
+
+A SNES import whose resolved target is a different SNES writer now skips the legacy FF7 translation modal and
+opens the TARGET-BANK modal after the import (`target-bank mapping`), where the OUTPUT column is that driver's
+own bank. Measured: FF7 song + ff4 target `target-bank mapping: PASS` with FINAL FANTASY IV's articulation
+names (no FF7 names) and one "Import from input"; FF6 music + ff4 target produced a mapped FF4 bank and the
+bake reported the expected conversions in one line:
+
+```
+target bake target=ff4 source=ff6 baked=yes drums=0 drumUnmapped=0 adsr=113 releaseKept=15
+slurToPitch=16 legatoDropped=42 tremoloToVolume=0 dropped=2 tracks=8
+```
+
+and `bank="mapped target sample bank"` (the FF4 bank), instead of the FF7 bank the user reported.
+
+![The mapping modal with an ff4 target: FINAL FANTASY IV's own samples in the OUTPUT column](images/map-target-bank.png)
+
+### 9.4 No SPC-injection UI in the Export modal (Point 4)
+
+The user: *"Remove the SPC injection stuff in the export modal."* The "Driver base (.spc)" row, its Browse
+button, the red required sentence and the OK gate are gone. 8Cetra supplies the base silently (a loaded
+snapshot and `--driver-base` still win), so Export leads to exactly one Save As picker. Measured on the real
+dialog and the button path: `export modal SPC injection: driver-base row absent, OK enabled`, `export pickers
+answered, in order: save`, `driver=ff5 form=spc written=...` (65,920 bytes); the modal screenshot shows the SPC
+tab, SPC sentence and no base row.
+
+![The Export modal after removing the SPC-injection UI: SPC tab and no base row](images/export-spc-modal.png)
+
+### 9.5 Testing FF4/FF5/FF6 outputs with the 999 Unused song (Point 5)
+
+The user named *FF7 999 Unused* as the conversion fixture: few samples, few channels. Measured:
+
+* 999 exported to each writer with the supplied base: **ff4 / ff5 / ff6 all write 65,920-byte `.spc` files**
+  (`driver=ff4|ff5|ff6 form=spc`), the ff5 file re-imports through the FF5 path.
+* The bake report under an ff4 target shows the drum bake working once the target bank is bound:
+  `drums=125 drumUnmapped=36 dropped=59` (with the source's FF7 bank it was `drums=0 drumUnmapped=161`, which
+  is exactly why binding the target bank matters).
+* FF6 music -> ff4 target: `adsr=113 releaseKept=15 slurToPitch=16 legatoDropped=42` - the ADSR-to-GAIN fold,
+  the release-only rule, slurs to pitch shifts and legato dropped, naming the transformations the user asked
+  for.
+
+### 9.6 Verification
+
+On the merged tree: full build at `-j2` **zero warnings** for every target; `ctest` **115/115 passed**;
+`tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**; `--ui-strings` resolves in `en` and `ja`.
+
+Still named, not hidden: the automatic (headless) target-bank binding was removed after it stalled in the
+mapping dialog's import step - the binding runs through the user-facing Change dialog and a visible load, which
+are the paths the checks drive; a full BRR transcode of an imported sample into the exported ARAM remains the
+staged exporter half; and no emulator is launched, so the claims are measured audio, structural and re-import
+based.
