@@ -45,8 +45,11 @@
 // path has no `.spc`, so its state is the measured FF4 CORPUS DEFAULTS ("FF4 ROM-import defaults ...",
 // and the FF5/FF6 converters' equivalents): writing those over the base would replace the user's own
 // measured registers with defaults, so the BASE'S BLOCK IS KEPT and the diagnostic says why. An unrecognised
-// provenance and `present == false` keep the base's block too. Every branch is asserted in
-// tests/ff4_spc_export.cpp, including a real ROM-imported Prelude exported onto the Prelude snapshot.
+// provenance keeps the base's block too. `present == false` is the PS1-SOURCE case: a PlayStation model
+// carries no S-DSP state, and its own reverb (`0xC2`/`0xEA`) is converted to FF4's hardcoded echo by
+// `reverbToEcho` (docs/87 section 4) -- writing the converted registers, or keeping the base's block when
+// the song never used reverb. Every branch is asserted in tests/ff4_spc_export.cpp, tests/reverb_to_echo.cpp,
+// including a real ROM-imported Prelude exported onto the Prelude snapshot.
 //
 // THE BAKE (the user's point 2, and the reason this file is long). FF4 V1 has NO ADSR command:
 //
@@ -143,6 +146,7 @@
 
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3.h"  // probeFf5Spc: the shared probe's separate FF4 fact
+#include "akseq/codec/snes/reverb_to_echo.h"  // PS1 reverb -> FF4's hardcoded echo (docs/87 section 4)
 #include "akseq/play/akao_bank.h"           // the measured PSX release/decay times the bake fits against
 
 #include <algorithm>
@@ -1697,6 +1701,15 @@ void TrackEncoder::encode(const akao::Track& track) {
         ++index;
         break;
       case 0xEA: {  // the PSX reverb depth -> FF4's EchoVolume, the inverse of the full-scale mapping
+        // THE OPERAND'S UNITS ARE THE DECODER'S, and the doc conflict is recorded rather than hidden.
+        // The model's depth is the 16-bit 0..10240 full-wet value the PS1 side writes; FF4's `$D4`
+        // EchoVolume takes ONE operand, and this writer's 0..127 reading of it is the one
+        // `akao_snes_v1.cpp` case 0xD4 inverts (volume -> `depth = lround(volume * 10240 / 127)`), so
+        // the inverse is `volume = lround(depth * 127 / 10240)`. docs/31 5.1 and its measured Prelude
+        // (D4 operand 0x46 = 70, EVOL register 0x23 = 35) instead read the operand as 0..255 halved by
+        // the driver; the decoder wins here for round-trip consistency, exactly as `reverb_to_echo.h`
+        // records. This is also the scaled operand the static converted echo's EVOL is computed with,
+        // so an exported song's first command and its DSP block agree.
         const int depth = static_cast<int>(event.raw[0]) | (static_cast<int>(event.raw[1]) << 8);
         const double scaled =
             static_cast<double>(depth) * 127.0 / static_cast<double>(chip::kPsxReverbDepthFullWet);
@@ -1929,7 +1942,9 @@ void TrackEncoder::encode(const akao::Track& track) {
 //     over the base would replace exact measured registers with defaults, so the BASE'S BLOCK IS KEPT and
 //     the reason is reported (both branches are asserted in tests/ff4_spc_export.cpp);
 //   * anything else is not a provenance this writer can vouch for: the base's block is kept and said so;
-//   * `present == false`: the base's block is kept (nothing to write).
+//   * `present == false`: a PlayStation source (or a model carrying nothing). Its own `0xC2`/`0xEA`
+//     reverb is converted to FF4's hardcoded echo with `reverbToEcho` when the song used reverb; a dry
+//     song keeps the base's block (a dry PS1 song must not acquire an echo).
 enum class EchoProvenance { None, Exact, Defaults, Unknown };
 
 [[nodiscard]] bool sourceStartsWith(const std::string& source, const char* prefix) {
@@ -2124,10 +2139,26 @@ base::Result<SpcExportResult> exportFf4Spc(const codec::akao::Sequence& sequence
             "') is not a snapshot-derived one this writer trusts; the base snapshot's DSP block is kept "
             "rather than writing an unverified state");
         break;
-      case EchoProvenance::None:
-        result.diagnostics.push_back(
-            "echo: the model carries no S-DSP echo state, so the base snapshot's DSP block is kept");
+      case EchoProvenance::None: {
+        // THE PS1 REVERB -> FF4'S HARDCODED ECHO (the user's 2026-10-18 request; docs/87 section 4).
+        // A PlayStation source carries no S-DSP state at all -- `SnesEchoState::present` is false for
+        // every PS1 source (`akao_seq.h`) -- but its `0xC2`/`0xEA` reverb events are real, and the base
+        // snapshot's DSP block is some OTHER song's FF4 echo rather than this song's. `reverbToEcho`
+        // converts the PS1 amount and routing into FF4's measured house echo (EDL 5, EFB 0x46, identity
+        // FIR set 0, EVOL from the loudest 0xEA depth; docs/31 sections 2.3, 5.1 and 5.2) and returns no
+        // state for a dry song, in which case the base's block is kept exactly as before.
+        const ReverbToEchoResult converted = reverbToEcho(sequence, "ff4");
+        if (!converted.report.songUsedReverb) {
+          result.diagnostics.push_back(
+              "echo: the model carries no S-DSP echo state and no PS1 reverb event, so the base "
+              "snapshot's DSP block is kept (a dry song must not acquire an echo)");
+          break;
+        }
+        writeSnesEcho(out, converted.echo);
+        result.diagnostics.insert(result.diagnostics.end(), converted.diagnostics.begin(),
+                                  converted.diagnostics.end());
         break;
+      }
     }
   }
 

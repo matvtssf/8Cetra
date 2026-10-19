@@ -89,6 +89,15 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/snes/ff4_spc_encode.cpp
   src/codec/snes/ff5_spc_encode.cpp
   src/codec/snes/ff6_spc_encode.cpp
+  # THE DRIVER BASE THE APPLICATION SUPPLIES ITSELF (2026-10-18, the user's "why aren't we supplying it for
+  # them?"). The embedded full snapshots are generated headers; this source is the one translation unit that
+  # pays their ~1.2 MB of byte initialisers, and `suppliedSnesExportBase` is the whole public surface.
+  src/codec/snes/snes_export_base.cpp
+  # THE PS1 REVERB -> THE TARGET'S HARDCODED S-DSP ECHO CONVERSION (2026-10-18, the user's "just like
+  # there's a conversion from Echo to Reverb, so must there be a Reverb to Echo conversion"). The three
+  # encoders call it when the model is a PlayStation source; see `reverb_to_echo.h` for the rules and the
+  # doc conflicts it records.
+  src/codec/snes/reverb_to_echo.cpp
   src/codec/nes/nes_ff1.cpp
   src/codec/nes/nes_ff2.cpp
   src/codec/nes/nes_ff3.cpp
@@ -102,9 +111,31 @@ src/codec/snes/ff5_rom_songs_data.cpp
 if(NOT AKSEQ_NO_CHIP)
   list(APPEND AKSEQ_CORE_SOURCES src/play/player.cpp src/play/akao_bank.cpp src/play/loop_alignment.cpp
        src/play/snes_auto_bank.cpp)
+  # THE TARGET-DRIVER BAKE (2026-10-18): the loaded model is always the FF7-shaped editing model; choosing
+  # FF4/FF5/FF6 as the output driver bakes the model + bank into that driver's own expectations
+  # (play/target_bake.h). `target_bake.cpp` is the dispatcher and the rules shared by the three SNES
+  # writers; each driver's own file fills in that driver's rules. The FF5/FF6 files are owned by their own
+  # writers and are picked up automatically when they exist, so no agent has to race another on this list -
+  # and the dispatcher only calls them when CMake saw them (AKSEQ_BAKE_HAVE_*).
+  list(APPEND AKSEQ_CORE_SOURCES src/play/target_bake.cpp src/play/target_bake_ff4.cpp)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/play/target_bake_ff5.cpp")
+    list(APPEND AKSEQ_CORE_SOURCES src/play/target_bake_ff5.cpp)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/play/target_bake_ff6.cpp")
+    list(APPEND AKSEQ_CORE_SOURCES src/play/target_bake_ff6.cpp)
+  endif()
 endif()
 
 add_library(akseq_core STATIC ${AKSEQ_CORE_SOURCES})
+
+# The dispatcher's call sites for the two rule files another writer owns are compiled only when the file is
+# in the source list above, so a checkout that has this writer's files but not theirs still links.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/play/target_bake_ff5.cpp")
+  target_compile_definitions(akseq_core PRIVATE AKSEQ_BAKE_HAVE_FF5=1)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/play/target_bake_ff6.cpp")
+  target_compile_definitions(akseq_core PRIVATE AKSEQ_BAKE_HAVE_FF6=1)
+endif()
 
 # THE LOCALE TABLE IS GENERATED, AND IT MUST NOT BE ABLE TO GO STALE.
 #

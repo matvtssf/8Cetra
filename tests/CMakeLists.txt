@@ -1043,11 +1043,13 @@ add_test(NAME player_dynamic_alloc COMMAND player_dynamic_alloc)
 # the user's unedited snapshot with the song's bytes replaced, so this gate decodes a real ROM song,
 # exports it into the matching real snapshot, reads the exported bytes back with the ARAM reader added
 # for that purpose, and compares notes/tempo plus the byte-identity of every region the writer must not
-# touch. Fixture-backed: exits 3 (CTest SKIP) when FF6SNES/ is absent.
+# touch. It also carries the FF7 -> FF6 conversion regression (a looped FF7 song exported onto a real
+# FF6 snapshot; the model's `0xEE` jump loop is what the V4 stream carries as `$F6`). Fixture-backed:
+# exits 3 (CTest SKIP) when FF6SNES/ is absent, and the FF7 section is skipped when FF7PSF/ is.
 add_executable(ff6_spc_export ff6_spc_export.cpp)
 target_link_libraries(ff6_spc_export PRIVATE akseq_core)
 target_compile_options(ff6_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-target_compile_definitions(ff6_spc_export PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"" "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+target_compile_definitions(ff6_spc_export PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"" "AKSEQ_FF7_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\"" "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 add_test(NAME ff6_spc_export COMMAND ff6_spc_export)
 set_tests_properties(ff6_spc_export PROPERTIES SKIP_RETURN_CODE 3)
 
@@ -1107,6 +1109,24 @@ target_compile_definitions(ff5_spc_export PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURC
 add_test(NAME ff5_spc_export COMMAND ff5_spc_export)
 set_tests_properties(ff5_spc_export PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE PS1 REVERB -> FF4/FF5/FF6 HARDCODED ECHO CONVERSION (the user, 2026-10-18: "just like there's a
+# conversion from Echo to Reverb, so must there be a Reverb to Echo conversion (for each game)").
+# Section [1] is fixture-free and pins the routing/volume/maximum-depth/fallback rules and each target's
+# measured hardcoded registers (docs/31, docs/44 5.2.1, docs/50 9.2-9.3); section [2] exports a synthetic
+# PS1-shaped model onto real FF4/FF5/FF6 user snapshots and asserts the CONVERTED DSP block is written
+# (not the base's unrelated registers), that the report names the conversion, and that the in-stream
+# EchoVolume command carries the converted volume ($D4/$F5/$F2 read back as 0xEA depth 10240). The export
+# half exits 3 (CTest SKIP) when no fixture set is visible - a skipped gate is never a passing gate.
+add_executable(reverb_to_echo reverb_to_echo.cpp)
+target_link_libraries(reverb_to_echo PRIVATE akseq_core)
+target_compile_options(reverb_to_echo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(reverb_to_echo PRIVATE
+    "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+    "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME reverb_to_echo COMMAND reverb_to_echo)
+set_tests_properties(reverb_to_echo PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE THREE SNES OUTPUT DRIVERS THROUGH THEIR OWN INTERFACE (docs/87 Section 6) - the Lead's integration
 # gate. The per-driver tests above exercise each encoder; this one drives `driver::outputDriverById(id)
 # ->encode()` EXACTLY as the shell does (registry lookup, OutputRequest with the user's unedited .spc as
@@ -1121,3 +1141,52 @@ target_compile_options(spc_output_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permi
 target_compile_definitions(spc_output_driver PRIVATE "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 add_test(NAME spc_output_driver COMMAND spc_output_driver)
 set_tests_properties(spc_output_driver PROPERTIES SKIP_RETURN_CODE 3)
+
+# "IMPORT FROM INPUT" (docs/87 mapping round): one source sample copied into a target bank as a new
+# articulation - the bank-rewriting API behind the mapping modal's new dropdown choice. Fixture-free: both
+# banks are synthesized with the project's own encoder, so it proves the section/address/program-map/loop
+# rewrites, the extent rule and the refusals on any machine.
+add_executable(akao_bank_import akao_bank_import.cpp)
+target_link_libraries(akao_bank_import PRIVATE akseq_core)
+target_compile_options(akao_bank_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME akao_bank_import COMMAND akao_bank_import)
+
+
+# THE TARGET-DRIVER BAKE, FF6 (core/include/akseq/play/target_bake.h; the user's 2026-10-18 driver-fidelity
+# report). Fixture-free: the model and the target bank are synthesized, so the test pins FF6's rules
+# (ADSR/slur/tremolo KEPT unlike FF4/FF5, legato dropped and named, drum-mode hits baked as
+# ProgramChange + note on the bank's percussion rows, V4-inexpressible classes dropped and counted),
+# the no-mutation/determinism invariants and the non-SNES/same-game bail-outs on any machine. The other
+# two drivers own their own files and tests; this target is FF6's and nothing else's.
+add_executable(target_bake_ff6 target_bake_ff6.cpp)
+target_link_libraries(target_bake_ff6 PRIVATE akseq_core)
+target_compile_options(target_bake_ff6 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME target_bake_ff6 COMMAND target_bake_ff6)
+
+# THE TARGET-DRIVER BAKE, FF5 (core/include/akseq/play/target_bake.h; the user's 2026-10-18 driver-fidelity
+# report). FRESH-FREE: the FF7-shaped model and the target bank are synthesized, so the test runs on every
+# machine and cannot silently skip. It pins FF5's rules: ADSR per-note overrides KEPT (and, when the FF4 rule
+# file is linked, the FF4 bake FOLDS them - the asserted difference that makes "sound like the selected
+# driver" real), slur spans rewritten as the PitchSlide + held-note figure (0xCC/0xCD gone), legato dropped
+# and named, tremolo KEPT (V3 has $D9/$DA), drum-mode hits baked as ProgramChange + Note pairs on the target
+# bank's percussion rows with the melodic program restored after the kit, every V3-inexpressible class
+# dropped/counted/named, no input mutation, determinism, and the non-SNES/unknown/same-game bail-outs. This
+# is its own target on purpose: the FF4/FF6 rules each own a file and a test, so the three workstreams never
+# edit one test file concurrently.
+add_executable(target_bake_ff5 target_bake_ff5.cpp)
+target_link_libraries(target_bake_ff5 PRIVATE akseq_core)
+target_compile_options(target_bake_ff5 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME target_bake_ff5 COMMAND target_bake_ff5)
+# THE TARGET-DRIVER BAKE: the shared rules and the FF4 rules (2026-10-18, the user's "ALL selected drivers
+# must change the way the sequencer plays"). Fixture-FREE: a synthetic FF7-shaped model carrying ADSR
+# overrides, a slur span, a legato pair, a tremolo span and a drum kit is baked for ff4, and the checks are
+# the contract's report fields plus the baked sequence/bank itself (classes gone, target replacements
+# present, kit program restored, input untouched, deterministic). The target still carries
+# SKIP_RETURN_CODE 3 per the round's convention for rule tests; it never returns it - there is nothing to
+# skip without fixtures.
+add_executable(target_bake target_bake.cpp)
+target_link_libraries(target_bake PRIVATE akseq_core)
+target_link_libraries(target_bake PRIVATE akseq_chip_test_support)
+target_compile_options(target_bake PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME target_bake COMMAND target_bake)
+set_tests_properties(target_bake PROPERTIES SKIP_RETURN_CODE 3)

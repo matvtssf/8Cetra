@@ -32,6 +32,7 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // the docs/46 ADSR tables, inverted here
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/reverb_to_echo.h"  // PS1 reverb -> FF6's hardcoded echo (docs/87 section 4)
 
 #include <algorithm>
 #include <array>
@@ -39,7 +40,9 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace akseq::codec::snes {
@@ -384,7 +387,10 @@ base::Result<akao::Sequence> decodeFf6SpcToFf7(const SpcSnapshot& snapshot,
 //     drum table; the program IS the sample).
 //   * 0xEA ReverbDepth is AMBIGUOUS in the model: it is what BOTH an FF6 `$F2 EchoVolume` site and the
 //     importer's PSX reverb-depth prologue become. The prologue is the tick-0 0xEA at the head of track
-//     0 and is dropped as the PSX artifact it is; every other site is inverted back to `$F2`.
+//     0 and is dropped as the PSX artifact it is; every other site is inverted back to `$F2`. A
+//     PS1-SOURCE model (no `snesEcho` state) has no prologue, so its tick-0 0xEA is the song's own
+//     reverb depth and is written as `$F2` like every other site (the user's 2026-10-18 reverb-to-echo
+//     request; docs/87 section 4).
 //
 // THE MODEL'S ADDRESSES ARE ONLY USED FOR BRANCH TARGETS. `Event::target` is an offset the FF7 decoder
 // computes, and the layout below maps it to the V4 byte the same model event becomes -- which is why the
@@ -538,13 +544,20 @@ class RollHash {
   std::vector<std::uint64_t> powers_;
 };
 
-std::vector<RepeatGroup> findRepeatGroups(const std::vector<Event>& events) {
+std::vector<RepeatGroup> findRepeatGroups(const std::vector<Event>& events,
+                                          const std::set<std::uint32_t>& branchTargets) {
   const std::size_t count = events.size();
   std::vector<RepeatGroup> groups(count);
   if (count < kMinRepeatSaving) return groups;
+  // THE FIRST INDEX OF EVERY MODEL OFFSET, in walk order: that is exactly which occurrence a label
+  // would record (`labels.emplace` keeps the first), so it is also what decides whether a compressed
+  // pass would HIDE a branch destination. A group may not swallow the first occurrence of any target.
+  std::unordered_map<std::uint32_t, std::size_t> firstIndex;
+  firstIndex.reserve(count * 2);
   std::vector<std::uint64_t> features(count);
   std::vector<std::uint64_t> gaps(count);
   for (std::size_t i = 0; i < count; ++i) {
+    firstIndex.emplace(events[i].offset, i);
     features[i] = eventFeature(events[i]);
     gaps[i] = i == 0 ? 0
                      : static_cast<std::uint64_t>(static_cast<std::int64_t>(events[i].tick) -
@@ -583,6 +596,26 @@ std::vector<RepeatGroup> findRepeatGroups(const std::vector<Event>& events) {
     return true;
   };
 
+  // A GROUP MAY NOT SWALLOW A BRANCH DESTINATION. The FF7-shaped model's own loop is an unconditional
+  // `0xEE Jump` whose `target` is a byte offset into the sequence; when the encoder re-compresses a run
+  // of identical events into `$E2`/`$E3` it writes the run ONCE and skips the other copies, so an event
+  // targeted inside a skipped copy would have no emitted byte to point at. MEASURED on every looped FF7
+  // song exported to FF6: "101 The Prelude" track 2 jumps back to the 17th of eighteen identical lead-in
+  // rests, the rest run was "repeat-compressed", and the export refused the whole song with
+  // "a branch destination (model event offset 396) does not correspond to an encoded event". The fix is
+  // not to resolve the destination somewhere approximate -- that would land the loop on the wrong tick --
+  // but to leave that run uncompressed, which costs the few bytes the run repeats and keeps the
+  // destination exact.
+  const auto groupHidesTarget = [&](std::size_t start, std::size_t end) {
+    if (branchTargets.empty()) return false;
+    for (const std::uint32_t target : branchTargets) {
+      const auto found = firstIndex.find(target);
+      if (found == firstIndex.end()) continue;
+      if (found->second >= start + 1 && found->second < end) return true;
+    }
+    return false;
+  };
+
   std::size_t i = 0;
   while (i + 1 < count) {
     const std::size_t maxLength = std::min<std::size_t>(kMaxRepeatPeriod, (count - i) / 2);
@@ -597,7 +630,8 @@ std::vector<RepeatGroup> findRepeatGroups(const std::vector<Event>& events) {
       }
       const long long saving =
           static_cast<long long>(repeats - 1) * static_cast<long long>(length);
-      if (saving > bestSaving && bodyIsSafe(i, length)) {
+      if (saving > bestSaving && !groupHidesTarget(i, i + length * repeats) &&
+          bodyIsSafe(i, length)) {
         bestSaving = saving;
         bestLength = length;
         bestRepeats = repeats;
@@ -730,14 +764,29 @@ struct TrackEncoding {
   int notes = 0;
   int dropped = 0;
   int derivedOctaveEvents = 0;
+  // WHAT LOOP/JUMP MACHINERY WAS WRITTEN, so the export report can say how an FF7-shaped source's loops
+  // were carried into V4 (the user's FF7->FF6 conversion request needs that named, not silent).
+  int countedLoopsWritten = 0;   // `$E2` count + `$E3`
+  int backEdgesWritten = 0;      // `$F6` from a `0xC8..0xCA` pair (FF6's own loop)
+  int jumpsWritten = 0;          // `$F6` from a model `0xEE Jump` (FF7's loop)
+  int loopBreaksWritten = 0;     // `$F5` from `0xF0`/`0xF1`
 };
 
 // Every counted loss is a class name and a count, so the report can name what was given up rather than
 // only how much (docs/84 section 3).
 using DropTally = std::map<std::string, int>;
 
+// The one degradation path: a branch destination the emitted stream has no byte for. It is named once
+// so every caller reports the same class, and it is a LAST RESORT -- the layout resolves destinations
+// through the model first (see `layoutSong`), and this only covers a target that names no walked event
+// at all (e.g. an offset inside an instruction, or one only present in a skipped copy).
+constexpr const char* kDegradedBranchText =
+    "an unrepresentable branch destination (the model target names no emitted event): the branch was "
+    "dropped and the track falls through, so the loop it carried is not written";
+
 TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOptions& options,
-                          std::uint8_t baseRoutingMask, DropTally& drops) {
+                          std::uint8_t baseRoutingMask, bool dropHeadReverbDepth,
+                          const std::set<std::uint32_t>* degradedBranchTargets, DropTally& drops) {
   TrackEncoding out;
   const std::vector<Event>& events = track.events;
   std::vector<char> consumed(events.size(), 0);
@@ -745,6 +794,9 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
   auto drop = [&](std::string what) {
     ++drops[std::move(what)];
     ++out.dropped;
+  };
+  const auto branchIsDegraded = [&](std::uint32_t target) {
+    return degradedBranchTargets != nullptr && degradedBranchTargets->count(target) != 0;
   };
 
   // PAIR THE LOOPS FIRST: an FF6-style infinite loop (`0xC8` .. `0xCA`) emits NO opener byte -- the
@@ -771,8 +823,18 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
   }
   std::vector<char> loopDropped(events.size(), 0);
 
+  // THE BRANCH TARGETS THIS TRACK NAMES, collected before the repeat groups are found: a group must not
+  // skip past an event one of them points at (see findRepeatGroups).
+  std::set<std::uint32_t> branchTargets;
+  for (const Event& event : events) {
+    if (event.opcode == 0xEE || event.opcode == 0xEF || event.opcode == 0xF0 ||
+        event.opcode == 0xF1) {
+      branchTargets.insert(event.target);
+    }
+  }
+
   // THE IMPORTER'S UNROLLED COUNTED LOOPS, re-compressed to `$E2`/`$E3` below (see findRepeatGroups).
-  const std::vector<RepeatGroup> repeatGroups = findRepeatGroups(events);
+  const std::vector<RepeatGroup> repeatGroups = findRepeatGroups(events, branchTargets);
   std::size_t loopBodyEnd = 0;   // one past the first copy of the body
   std::size_t loopGroupEnd = 0;  // one past the last copy
   bool loopOpen = false;
@@ -790,8 +852,11 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
   // fade to say where the fade starts; when that value is the level already in force, writing it again
   // is a driver no-op, so it is skipped (the fade starts from the same place either way).
   int lastExpression = -1;
-  // Track 0's head carries the importer's PSX reverb-depth prologue; see the 0xEA case.
-  bool reverbDepthAtHead = trackIndex == 0;
+  // Track 0's head carries the importer's PSX reverb-depth prologue; see the 0xEA case. `dropHeadReverbDepth`
+  // is false for a PS1-SOURCE model (no S-DSP state of its own), where a tick-0 0xEA is the song's own
+  // reverb depth and MUST be written as FF6's `$F2 EchoVolume` rather than dropped as the importer's
+  // artifact (the user's 2026-10-18 reverb-to-echo request; docs/87 section 4).
+  bool reverbDepthAtHead = dropHeadReverbDepth && trackIndex == 0;
 
   auto emit = [&](std::initializer_list<std::uint8_t> data) {
     EmitItem item;
@@ -1157,6 +1222,7 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
             drop("a counted loop longer than the V4 count operand can express was clamped");
           }
           emit({0xE2, static_cast<std::uint8_t>(v4Count)});
+          ++out.countedLoopsWritten;
         }
         // A LoopAgain closer emits nothing here: the $F6 back-edge at the closer is the loop.
         break;
@@ -1176,7 +1242,14 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
           break;
         }
         if (loopDropped[static_cast<std::size_t>(opener[i])] != 0) break;
-        emitDestination({0xF6, 0, 0}, events[static_cast<std::size_t>(opener[i])].offset);
+        const std::uint32_t target = events[static_cast<std::size_t>(opener[i])].offset;
+        if (branchIsDegraded(target)) {
+          drop(kDegradedBranchText);
+          ended = true;  // the loop is not written: the track falls through and stops
+          break;
+        }
+        emitDestination({0xF6, 0, 0}, target);
+        ++out.backEdgesWritten;
         ended = true;  // the driver keeps taking the back-edge: the bytes after it are unreachable
         break;
       }
@@ -1240,7 +1313,10 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
       case 0xEA: {  // ReverbDepth: PSX reverb depth AND FF6's $F2 echo volume both become this
         // THE IMPORTER'S OWN PROLOGUE IS THE PSX ARTIFACT, AND IT IS THE FIRST 0xEA AT TRACK 0 TICK 0
         // (the meter pair precedes it, so "first event" would miss it). A later 0xEA -- the one an FF6
-        // `$F2 EchoVolume` becomes -- is inverted back to `$F2` below.
+        // `$F2 EchoVolume` becomes -- is inverted back to `$F2` below. A PS1-SOURCE model has no such
+        // prologue (`dropHeadReverbDepth` is false), so its tick-0 0xEA is the song's own reverb depth
+        // and is written as `$F2` like any other: that is where a PS1 -> FF6 export carries the
+        // converted wet level into the stream (docs/87 section 4).
         if (reverbDepthAtHead && e.tick == 0) {
           reverbDepthAtHead = false;
           drop("the PSX reverb-depth prologue (0xEA at track 0 tick 0): the S-DSP's echo state is the "
@@ -1249,8 +1325,14 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         }
         reverbDepthAtHead = false;
         const std::uint16_t depth = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
-        const unsigned volume = static_cast<unsigned>(depth) * 127u / chip::kPsxReverbDepthFullWet;
-        emit({0xF2, static_cast<std::uint8_t>(std::min(volume, 127u))});
+        // THE INVERSE OF THE CONVERTER'S `operand * 10240 / 127` (`akao_snes_v4_convert.cpp` case 0xF2),
+        // ROUNDED. The old truncating division lost one EVOL step on most operands (FF6 `$F2` operand 50
+        // -> depth 4031 -> 4031 * 127 / 10240 = 49), and it disagreed with the converted static EVOL that
+        // `reverbToEcho` computes with the same rounding (docs/87 section 4).
+        const long scaled = std::lround(static_cast<double>(depth) * 127.0 /
+                                        static_cast<double>(chip::kPsxReverbDepthFullWet));
+        const unsigned volume = static_cast<unsigned>(std::clamp(scaled, 0L, 127L));
+        emit({0xF2, static_cast<std::uint8_t>(volume)});
         break;
       }
       case 0xEB:
@@ -1260,16 +1342,26 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         drop("DrumOn/DrumOff: FF6 has no drum mode (docs/49 section 10A: the program IS the sample)");
         break;
       case 0xEE:  // Jump -> the same Goto command FF6 uses, destination resolved after layout
+        if (branchIsDegraded(e.target)) {
+          drop(kDegradedBranchText);
+          break;
+        }
         emitDestination({0xF6, 0, 0}, e.target);
+        ++out.jumpsWritten;
         break;
       case 0xEF:  // CpuConditionalJump
         drop("CpuConditionalJump (0xEF): $FC is NEVER emitted -- its destination is a bit the game CPU "
              "writes, not the file (docs/51)");
         break;
       case 0xF0: case 0xF1: {  // LoopBranch / LoopBreak -> $F5 (count, u16 destination)
+        if (branchIsDegraded(e.target)) {
+          drop(kDegradedBranchText);
+          break;
+        }
         const int count = e.raw[0] == 0 ? 255 : static_cast<int>(e.raw[0]);
         if (e.raw[0] == 0) drop("a loop branch/break with count 0 (256 passes) was clamped to 255");
         emitDestination({0xF5, static_cast<std::uint8_t>(count), 0, 0}, e.target);
+        ++out.loopBreaksWritten;
         break;
       }
       case 0xF2:
@@ -1316,32 +1408,94 @@ struct EncodedSong {
   std::uint32_t span = 0;
 };
 
-// THE THREE-PASS LAYOUT: translate, place, then patch the destinations that name a model event. The
+// THE LAYOUT: translate, RESOLVE, place, then patch the destinations that name a model event. The
 // displacement arithmetic is the driver's own: every pointer in a V4 song is `D + offset` in the 16-bit
 // space the sequence-init routine relocates (`apu = (value - D) + ARAM base`, docs/49 section 3), so a
 // destination and a track pointer are written by the same rule.
+//
+// THE RESOLVE STEP IS ITS OWN PASS because a model's branch target is a BYTE OFFSET and the V4 byte it
+// lands on is known only after every event's translation is known. A target that names no walked event
+// cannot be written -- and refusing the whole song for that is the wrong outcome: the FF7-shaped model's
+// loop is an unconditional `0xEE Jump` whose target is an offset, so ONE such target refused EVERY looped
+// FF7 song on the way to FF6 ("101 The Prelude": "a branch destination (model event offset 396) does not
+// correspond to an encoded event"). The degradation is narrow and named: only that branch is dropped,
+// its track falls through, and the report says so. The second translation runs only when such a target
+// exists; when it does not -- every FF6-native song -- the first pass IS the layout.
 base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite,
                                      const SpcExportOptions& options, std::uint16_t trackRegionAddr,
-                                     std::uint8_t baseRoutingMask, DropTally& drops) {
-  EncodedSong out;
-  std::uint32_t offset = 0;
-  for (int t = 0; t < tracksToWrite; ++t) {
-    out.trackBase.push_back(offset);
-    out.tracks.push_back(encodeTrack(sequence.tracks[static_cast<std::size_t>(t)], t, options,
-                                      baseRoutingMask, drops));
-    for (const EmitItem& item : out.tracks.back().items) offset += item.length;
-  }
-  out.span = offset;
+                                     std::uint8_t baseRoutingMask, bool dropHeadReverbDepth,
+                                     DropTally& drops) {
+  const auto translateAll = [&](const std::set<std::uint32_t>* degraded, DropTally& tally) {
+    EncodedSong encoded;
+    std::uint32_t offset = 0;
+    for (int t = 0; t < tracksToWrite; ++t) {
+      encoded.trackBase.push_back(offset);
+      encoded.tracks.push_back(encodeTrack(sequence.tracks[static_cast<std::size_t>(t)], t, options,
+                                           baseRoutingMask, dropHeadReverbDepth, degraded, tally));
+      for (const EmitItem& item : encoded.tracks.back().items) offset += item.length;
+    }
+    encoded.span = offset;
+    return encoded;
+  };
+  const auto collectLabels = [&](const EncodedSong& encoded) {
+    std::map<std::uint32_t, std::uint32_t> labels;
+    for (int t = 0; t < tracksToWrite; ++t) {
+      for (const auto& [modelOffset, local] : encoded.tracks[static_cast<std::size_t>(t)].labels) {
+        labels.emplace(modelOffset, encoded.trackBase[static_cast<std::size_t>(t)] + local);
+      }
+    }
+    return labels;
+  };
+  // EVERY DESTINATION THE MODEL ASKS FOR. The `0xEE`/`0xF0`/`0xF1` jumps carry their target directly;
+  // an FF6-style `0xC8..0xCA` loop's `$F6` destination is its opener's model offset, which has to be
+  // resolved the same way (and is unresolvable only if that offset were never walked).
+  const auto collectDestinations = [&]() {
+    std::set<std::uint32_t> targets;
+    for (int t = 0; t < tracksToWrite; ++t) {
+      const std::vector<Event>& events = sequence.tracks[static_cast<std::size_t>(t)].events;
+      std::vector<std::size_t> loopStack;
+      for (std::size_t j = 0; j < events.size(); ++j) {
+        const Event& event = events[j];
+        if (event.opcode == 0xEE || event.opcode == 0xEF || event.opcode == 0xF0 ||
+            event.opcode == 0xF1) {
+          targets.insert(event.target);
+        } else if (event.opcode == 0xC8) {
+          loopStack.push_back(j);
+        } else if ((event.opcode == 0xC9 || event.opcode == 0xCA) && !loopStack.empty()) {
+          const std::size_t opened = loopStack.back();
+          loopStack.pop_back();
+          if (event.opcode == 0xCA) targets.insert(events[opened].offset);
+        }
+      }
+    }
+    return targets;
+  };
 
-  // Global model-offset -> region-offset map. `emplace` keeps the first mapping, which is what a label
-  // needs: a branch targets the position a model event occupied, and an event that emitted no bytes
-  // (the LoopStart marker) is still a position.
-  std::map<std::uint32_t, std::uint32_t> labels;
-  for (int t = 0; t < tracksToWrite; ++t) {
-    for (const auto& [modelOffset, local] : out.tracks[static_cast<std::size_t>(t)].labels) {
-      labels.emplace(modelOffset, out.trackBase[static_cast<std::size_t>(t)] + local);
+  // PASS 1: translate, then find which destinations have no emitted event to point at.
+  DropTally firstDrops;
+  EncodedSong first = translateAll(nullptr, firstDrops);
+  const std::map<std::uint32_t, std::uint32_t> firstLabels = collectLabels(first);
+  std::set<std::uint32_t> degraded;
+  {
+    const std::set<std::uint32_t> destinations = collectDestinations();
+    for (const std::uint32_t target : destinations) {
+      if (firstLabels.find(target) == firstLabels.end()) degraded.insert(target);
     }
   }
+
+  EncodedSong out;
+  std::map<std::uint32_t, std::uint32_t> labels;
+  if (degraded.empty()) {
+    out = std::move(first);
+    labels = firstLabels;
+    drops = std::move(firstDrops);
+  } else {
+    // PASS 2: the same translation, except that the branches whose destination has no byte fall
+    // through and are counted under their named class.
+    out = translateAll(&degraded, drops);
+    labels = collectLabels(out);
+  }
+
   for (int t = 0; t < tracksToWrite; ++t) {
     for (EmitItem& item : out.tracks[static_cast<std::size_t>(t)].items) {
       if (!item.hasDestination) continue;
@@ -1433,10 +1587,38 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
                      std::clamp(options.maxTracks, 1, kFf6TrackCount), kFf6TrackCount});
   const int droppedTracks = static_cast<int>(sequence.tracks.size()) - tracksToWrite;
 
+  // 2b. THE PS1 REVERB -> FF6'S HARDCODED ECHO (the user's 2026-10-18 request; docs/87 section 4).
+  //     A model with no S-DSP state of its own is a PlayStation source: its `0xC2`/`0xEA` reverb is
+  //     converted to FF6's measured house echo (EDL 5 = 80 ms, EFB 0x64, static identity FIR, EVOL from
+  //     the loudest 0xEA depth; docs/50 sections 9.2-9.3). It is computed BEFORE the layout because the
+  //     converted EON mask is the INITIAL routing state the stream encoder compares `$D4`/`$D5` against,
+  //     so the static register and the in-stream commands cannot disagree. A song that never used reverb
+  //     returns no state here and keeps the base's DSP block (a dry PS1 song must not acquire an echo).
+  akseq::codec::akao::SnesEchoState convertedEcho;
+  std::vector<std::string> convertedEchoDiagnostics;
+  bool echoConverted = false;
+  std::uint8_t streamRoutingMask = base.dspReg(0x4D);
+  if (options.writeEchoState && !sequence.snesEcho.present) {
+    const ReverbToEchoResult converted = reverbToEcho(sequence, "ff6");
+    if (converted.report.songUsedReverb) {
+      echoConverted = true;
+      convertedEcho = converted.echo;
+      convertedEchoDiagnostics = converted.diagnostics;
+      streamRoutingMask = converted.echo.routingMask;
+    } else {
+      convertedEchoDiagnostics.push_back(
+          "echo: the model carries no S-DSP echo state and no PS1 reverb event, so the base "
+          "snapshot's DSP block is kept (a dry song must not acquire an echo)");
+    }
+  }
+  // A model that carries an S-DSP state (an FF6 snapshot capture or the ROM path's corpus defaults) is
+  // NOT a PS1 source, and only THAT model's importer head carries the synthetic 0xEA prologue.
+  const bool dropHeadReverbDepth = sequence.snesEcho.present;
+
   // 3. THE BYTECODE, and a check of it against the driver's own operand table before a byte is placed.
   DropTally drops;
-  auto layout = layoutSong(sequence, tracksToWrite, options, probe.trackRegionAddr,
-                            base.dspReg(0x4D), drops);
+  auto layout = layoutSong(sequence, tracksToWrite, options, probe.trackRegionAddr, streamRoutingMask,
+                            dropHeadReverbDepth, drops);
   if (!layout.ok()) {
     return failed<SpcExportResult>(layout.error.code, layout.error.detail);
   }
@@ -1504,17 +1686,21 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   //
   //    ROUTING (EON) IS THE ONE ECHO QUANTITY THE MODEL CARRIES: FF6's `$D4`/`$D5` are per-voice send
   //    bits, which the importer turns into `0xC2`/`0xC3`, so each written track's first echo cue sets
-  //    that voice's bit and a track with no cue keeps the base snapshot's bit. The stream's own
-  //    `$D4`/`$D5` commands then re-set the same bits at play time -- the static register is what a
-  //    listener hears before the first command lands.
+  //    that voice's bit and a track with no cue keeps the initial routing. The stream's own `$D4`/`$D5`
+  //    commands then re-set the same bits at play time -- the static register is what a listener hears
+  //    before the first command lands. For a PS1 source the initial routing is the CONVERTED EON mask
+  //    (step 2b), so the static register and the stream's comparisons use the same state.
   //
   //    THE CHIP-GLOBAL PARAMETERS (EDL/EFB/EVOL/FIR/FLG) ARE NOT IN THE MODEL'S TRACK CUES. They come
   //    from `sequence.snesEcho` when its PROVENANCE IS EXACT -- a snapshot-derived state, whose source
-  //    does not begin "FF6 converter:" -- and otherwise the BASE SNAPSHOT'S DSP BLOCK IS KEPT, because
-  //    the ROM path's converter fills the model with corpus defaults (EFB default, identity FIR) that
-  //    are not this song's. The echo-locales/Lead decision of 2026-10-18 is implemented literally here:
-  //    "do not overwrite a snapshot's FIR with identity"; when no exact state exists, the user's
-  //    snapshot IS the only exact echo this song has, and the report says so.
+  //    does not begin "FF6 converter:" -- and otherwise:
+  //      * a model with NO S-DSP state is a PS1 source, and its own reverb is converted to FF6's
+  //        measured hardcoded echo by `reverbToEcho` (step 2b; docs/87 section 4);
+  //      * a state reconstructed from corpus defaults (the ROM path's converter) keeps the BASE
+  //        SNAPSHOT'S DSP BLOCK, because those EFB/FIR defaults are not this song's. The echo-locales/
+  //        Lead decision of 2026-10-18 is implemented literally here: "do not overwrite a snapshot's
+  //        FIR with identity"; when no exact state exists, the user's snapshot IS the only exact echo
+  //        this song has, and the report says so.
   const bool echoPresent = sequence.snesEcho.present;
   const bool echoIsExact =
       echoPresent && sequence.snesEcho.source.rfind("FF6 converter:", 0) != 0;
@@ -1536,6 +1722,26 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
                        : static_cast<std::uint8_t>(flg | 0x20u);
     out.setDsp(0x6C, flg);
     echoFromModel = true;
+  }
+  bool echoFromConversion = false;
+  if (options.writeEchoState && echoConverted) {
+    // THE PS1 REVERB -> FF6'S HARDCODED ECHO, computed in step 2b. The states are FF6's own measured
+    // house echo: EDL 5, EFB 0x64, identity FIR (FF6 animates its filter, so a static identity is the
+    // honest fallback and the conversion's diagnostics say so), EVOL from the model's loudest depth.
+    const codec::akao::SnesEchoState& echo = convertedEcho;
+    out.setDsp(0x4D, echo.routingMask);                                       // EON
+    out.setDsp(0x2C, static_cast<std::uint8_t>(echo.volume & 0x7F));          // EVOL left
+    out.setDsp(0x3C, static_cast<std::uint8_t>(echo.volume & 0x7F));          // EVOL right
+    out.setDsp(0x7D, static_cast<std::uint8_t>(echo.delay & 0x0F));           // EDL, 16 ms units
+    out.setDsp(0x0D, static_cast<std::uint8_t>(echo.feedback & 0x7F));        // EFB
+    for (std::size_t tap = 0; tap < echo.fir.size(); ++tap) {
+      out.setDsp(static_cast<std::uint8_t>(0x0F + 0x10 * tap), echo.fir[tap]);  // FIR $0F..$7F
+    }
+    std::uint8_t flg = out.dspReg(0x6C);
+    flg = echo.enabled ? static_cast<std::uint8_t>(flg & ~0x20u)
+                       : static_cast<std::uint8_t>(flg | 0x20u);
+    out.setDsp(0x6C, flg);
+    echoFromConversion = true;
   }
 
   // 9. THE WRITER CHECKS ITS OWN OUTPUT WITH ITS OWN READER before returning it. A snapshot the probe
@@ -1593,19 +1799,75 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   result.diagnostics.push_back(
       "the V4 stream never contains $FC CpuControlledJump: its destination is a bit the game CPU "
       "writes, not the file (docs/51)");
+  // WHAT LOOP/JUMP MACHINERY WAS WRITTEN, named so an FF7->FF6 conversion says how it carried the
+  // source's loops rather than leaving the user to guess (the user's 2026-10-18 conversion request).
+  {
+    int countedLoops = 0;
+    int backEdges = 0;
+    int jumps = 0;
+    int loopBreaks = 0;
+    for (const TrackEncoding& track : layout.value.tracks) {
+      countedLoops += track.countedLoopsWritten;
+      backEdges += track.backEdgesWritten;
+      jumps += track.jumpsWritten;
+      loopBreaks += track.loopBreaksWritten;
+    }
+    if (countedLoops > 0) {
+      result.diagnostics.push_back(std::to_string(countedLoops) +
+                                   " x a counted loop written as $E2 count + $E3 (the body plays the "
+                                   "model's passes; state neutralised at the body's head)");
+    }
+    if (backEdges > 0) {
+      result.diagnostics.push_back(std::to_string(backEdges) +
+                                   " x an FF6-style LoopStart/LoopAgain pair written as an $F6 "
+                                   "back-edge to the loop start");
+    }
+    if (jumps > 0) {
+      result.diagnostics.push_back(std::to_string(jumps) +
+                                   " x an unconditional Jump (0xEE) written as $F6 Goto -- the "
+                                   "FF7-shaped model's own loop");
+    }
+    if (loopBreaks > 0) {
+      result.diagnostics.push_back(std::to_string(loopBreaks) +
+                                   " x a loop branch/break written as $F5 (count + destination)");
+    }
+    if (countedLoops + backEdges + jumps + loopBreaks == 0) {
+      result.diagnostics.push_back(
+          "the model names no loop or branch: the written tracks play once and end with $EB");
+    }
+  }
   if (echoFromModel) {
     result.diagnostics.push_back(
         "DSP echo: EON/EVOL/EDL/EFB/FIR/FLG written from sequence.snesEcho (source: " +
         sequence.snesEcho.source + ")");
+  } else if (echoFromConversion) {
+    for (const std::string& line : convertedEchoDiagnostics) result.diagnostics.push_back(line);
+    result.diagnostics.push_back(
+        "DSP echo: EON/EVOL/EDL/EFB/FIR/FLG written from the PS1 REVERB CONVERSION (EON " +
+        std::to_string(static_cast<unsigned>(convertedEcho.routingMask)) + ", EVOL " +
+        std::to_string(static_cast<unsigned>(convertedEcho.volume)) + ", EDL " +
+        std::to_string(static_cast<unsigned>(convertedEcho.delay)) + " x 16 ms, EFB " +
+        std::to_string(static_cast<unsigned>(convertedEcho.feedback)) +
+        ", eight FIR taps, FLG bit 5 " + (convertedEcho.enabled ? std::string("cleared")
+                                                              : std::string("set")) +
+        "); the model is a PlayStation source (no S-DSP state of its own), so FF6's measured hardcoded "
+        "echo replaces the base snapshot's unrelated registers (docs/50 sections 9.2-9.3, docs/87 "
+        "section 4)");
   } else if (echoPresent && options.writeEchoState) {
     result.diagnostics.push_back(
         "echo: the model's state is corpus defaults (source: " + sequence.snesEcho.source +
         "); the base snapshot's DSP block is kept, which is the only exact echo available for this "
         "song -- a snapshot's FIR is never overwritten with the identity filter");
+  } else if (echoPresent) {
+    result.diagnostics.push_back(
+        "echo: options.writeEchoState is false, so the base snapshot's DSP block (including its echo "
+        "registers) is kept untouched");
+  } else if (options.writeEchoState) {
+    for (const std::string& line : convertedEchoDiagnostics) result.diagnostics.push_back(line);
   } else {
     result.diagnostics.push_back(
-        "DSP echo: the model carries no usable SnesEchoState; the base snapshot's DSP block is kept, "
-        "which is the only exact echo available for this song (the unedited-driver rule)");
+        "DSP echo: the model carries no usable SnesEchoState and writeEchoState is false; the base "
+        "snapshot's DSP block is kept unchanged");
   }
 
   base::Result<SpcExportResult> done;

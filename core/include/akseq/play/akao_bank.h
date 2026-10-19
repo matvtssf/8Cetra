@@ -533,6 +533,61 @@ struct Ff4Bank {
     std::string* detail = nullptr);
 
 // =============================================================================
+// "IMPORT FROM INPUT": ONE SOURCE SAMPLE BROUGHT INTO A TARGET BANK
+// =============================================================================
+//
+// THE USER'S REQUEST, 2026-10-18: the mapping modal "should map into the TARGET driver's own samples", and
+// "if samples don't exist then we need to add to the drop down list 'Import from input' which grabs that one
+// sample and imports it into the driver". This is the bank half of that choice: the modal picks a source
+// articulation (from the INPUT column's bank, which is often the FF7 project bank) and this function copies
+// that ONE sample into the target game's bank as a new articulation, so the row's mapping has something real
+// to point at.
+//
+// WHAT THE COPY IS. The source sample is SPU-ADPCM; it is decoded with the project's own decoder
+// (`decodeSpuAdpcm`), its loop is read from the block flags the way the hardware reads it (loop-start bit on
+// the block that owns it, repeat bit on the end block) and it is re-encoded with the same encoder every SNES
+// bank builder uses (`encodeSpuAdpcm`). NO RESAMPLING IS DONE, and that is deliberate: every bank builder in
+// this project folds the rate a sample was stored at into `unityKey`/`fineTuneCents`
+// (`rateTuningShift`), so the decoded stream is already 44100-Hz-semantics audio and re-encoding it at the
+// chip's rate preserves the pitch exactly. The articulation's envelope fields and tuning are carried from
+// the source, so the imported instrument sounds the way it did where it came from.
+//
+// WHAT IT CHANGES IN `target`:
+//   * appends the encoded blocks to the primary sample section (`samples`), 16-byte aligned, and keeps
+//     `spuStart = spuDest + <byte offset in samples>` — the same cursor rule the SNES builders use
+//     (`buildFf4Bank/Ff5Bank/Ff6Bank` write `spuStart = cursor` and start the section at `spuDest`);
+//   * appends one `AkaoArticulation` (tuning/envelope copied) and one name;
+//   * extends `programMap` so `articulationForProgram(program)` is the new articulation and returns that
+//     program (`program` may be passed by the caller; -1 picks the first free number at or above the old
+//     articulation count, deterministically).
+//
+// THE HONEST LIMIT: a bank read out of a PSF image carries `collections` whose samples live at fixed SPU
+// addresses inside the image; growing one of those in memory would not reach the player, because `upload`
+// copies whole sections at their recorded destinations. Such a bank is REFUSED with a named error rather
+// than accepting a sample that would never be heard. The banks this is for — `buildFf4BankForImport`,
+// `buildFf5BankForImport`, `buildFf6BankForImport` — are builder banks with the primary section only.
+struct ImportedArticulation {
+  std::size_t articulation = 0;  // index of the appended articulation
+  int program = -1;              // the program number mapped onto it
+  std::uint32_t spuStart = 0;    // absolute SPU byte address
+  std::uint32_t spuLoop = 0;
+  std::size_t bytes = 0;         // encoded bytes appended
+  std::size_t samples = 0;       // decoded PCM samples (28 per 16-byte block)
+  bool looped = false;
+  double snrDb = 0.0;            // round trip through the encoder, measured by the decoder
+  std::string error;             // empty on success; otherwise why nothing was added
+  [[nodiscard]] bool ok() const noexcept { return error.empty(); }
+};
+
+// Copy `sourceArticulation` from `source` into `target` as a new articulation named `name`. `source` may be
+// a PSF-image bank (the FF7 project bank is the ordinary INPUT column), even though a PSF-image bank cannot
+// be a TARGET. `target` is mutated only on success. See the block comment above for exactly what changes.
+[[nodiscard]] ImportedArticulation importArticulationFromBank(AkaoBank& target, const AkaoBank& source,
+                                                              std::size_t sourceArticulation,
+                                                              const std::string& name,
+                                                              int program = -1);
+
+// =============================================================================
 // PUTTING A DIFFERENT BANK INTO A PSF IMAGE
 // =============================================================================
 //

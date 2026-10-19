@@ -1,0 +1,558 @@
+// Akao Sequencer — the target-driver bake: the dispatcher and the rules SHARED by FF4/FF5/FF6.
+//
+// `target_bake.h` is the contract. This file owns three things:
+//
+//   1. THE DISPATCH. `bakeForTargetDriver` validates the target against the driver registry, decides
+//      whether a bake is needed at all (a song whose document came from the target's own driver is already
+//      native), and hands the model to the target's rule file.
+//   2. THE SHARED RULES. Slur spans -> pitch shifts, legato -> dropped, drum mode -> program-change+note
+//      pairs, and the dropped-class accounting. These are implemented once here because the three SNES
+//      drivers must not disagree about the same user-facing rule ("slurs converted to pitch shifts",
+//      "drums baked as sequences", docs/87 and the user's report in target_bake.h).
+//   3. THE RESULT SKELETON. Every rule starts from `beginBakedResult` and returns `unbakedResult` when no
+//      bake is needed/wanted, so the "unchanged copy + a named reason" shape cannot drift between files.
+//
+// THE DRIVERS' OWN FILES keep only what is genuinely theirs: which commands their driver carries, their
+// ADSR/GAIN story, how their instrument envelopes are written, and their own dropped-class table.
+#include "target_bake_internal.h"
+
+#include "akseq/config/driver.h"
+#include "akseq/config/instrument_model.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace akseq::play {
+namespace {
+
+// The shared slur rule's ramp length: a quick transition followed by the hold. Six ticks at PPQN 48 is a
+// 1/32-note at 4/4, i.e. an audible but musical portamento step; using the whole note would be a
+// glissando, which is not what a slur is.
+constexpr int kSlurRampTicks = 6;
+
+// The FF7 model's delta-time ladder (docs/02, `deltaTimeTable()`); the slur split below writes ties that
+// use these lengths so the baked model is still a legal FF7-shaped sequence.
+constexpr std::array<int, 11> kFf7Lengths{192, 96, 48, 32, 24, 16, 12, 8, 6, 4, 3};
+
+// The opcode of a model Tie for the length index `note.opcode % 11` (class 12, docs/02 / akakao_seq.cpp).
+std::uint8_t tieOpcodeFor(const codec::akao::Event& note) noexcept {
+  return static_cast<std::uint8_t>(12 * 11 + (note.opcode % 11));
+}
+
+// The note opcode for `key`/`lengthIndex`, the same packing the decoder reads (`class*11 + lengthIndex`).
+std::uint8_t noteOpcodeFor(int key, int lengthIndex) noexcept {
+  return static_cast<std::uint8_t>(((key % 12) + 12) % 12 * 11 + lengthIndex);
+}
+
+// Exact decomposition of `ticks` into the model's delta-time ladder, largest first, or false when the
+// count cannot be written at all (1, 2 and 5 ticks are the only gaps below 193).
+bool decomposeFf7Lengths(int ticks, std::vector<int>* parts) {
+  parts->clear();
+  if (ticks < 0) return false;
+  if (ticks == 0) return true;
+  std::vector<int> count(static_cast<std::size_t>(ticks) + 1u, -1);
+  std::vector<int> pick(static_cast<std::size_t>(ticks) + 1u, -1);
+  count[0] = 0;
+  for (int t = 1; t <= ticks; ++t) {
+    for (const int length : kFf7Lengths) {
+      if (length > t) continue;
+      const int previous = count[static_cast<std::size_t>(t - length)];
+      if (previous < 0) continue;
+      const int candidate = previous + 1;
+      if (count[static_cast<std::size_t>(t)] < 0 || candidate < count[static_cast<std::size_t>(t)]) {
+        count[static_cast<std::size_t>(t)] = candidate;
+        pick[static_cast<std::size_t>(t)] = length;
+      }
+    }
+  }
+  if (count[static_cast<std::size_t>(ticks)] < 0) return false;
+  for (int t = ticks; t > 0;) {
+    const int length = pick[static_cast<std::size_t>(t)];
+    if (length <= 0) return false;
+    parts->push_back(length);
+    t -= length;
+  }
+  std::sort(parts->begin(), parts->end(), [](int a, int b) { return a > b; });
+  return true;
+}
+
+}  // namespace
+
+
+namespace detail {
+
+// --- results the rules start from --------------------------------------------------------------------
+
+TargetBakeResult unbakedResult(const codec::akao::Sequence& sequence,
+                               std::shared_ptr<const AkaoBank> bank, std::string_view targetDriverId,
+                               std::string reason) {
+  TargetBakeResult result;
+  result.sequence = sequence;  // the caller keeps the unbaked model; this is the unchanged copy
+  result.bank = std::move(bank);
+  result.report.targetDriverId = std::string(targetDriverId);
+  result.report.baked = false;
+  if (!reason.empty()) result.report.diagnostics.push_back(std::move(reason));
+  return result;
+}
+
+TargetBakeResult beginBakedResult(const codec::akao::Sequence& sequence,
+                                  std::shared_ptr<const AkaoBank> bank,
+                                  std::string_view targetDriverId) {
+  TargetBakeResult result;
+  result.sequence = sequence;
+  result.bank = std::move(bank);
+  result.report.targetDriverId = std::string(targetDriverId);
+  result.report.baked = true;
+  return result;
+}
+
+// --- target-identity helpers -------------------------------------------------------------------------
+
+bool isSnesWriterDriverId(std::string_view id) noexcept {
+  return id == "ff4" || id == "ff5" || id == "ff6";
+}
+
+std::string bakeDriverLabel(std::string_view id) {
+  if (id == "ff4") return "AKAO SNES V1";
+  if (id == "ff5") return "AKAO SNES V3";
+  if (id == "ff6") return "AKAO SNES V4";
+  return "unknown SNES driver";
+}
+
+bool sourceDriverMatchesTarget(std::string_view sourceDriverId,
+                               std::string_view targetDriverId) noexcept {
+  return !sourceDriverId.empty() && sourceDriverId == targetDriverId;
+}
+
+// --- diagnostics --------------------------------------------------------------------------------------
+
+std::string eventClassName(std::uint8_t opcode) {
+  switch (opcode) {
+    case 0xA2: return "NextNoteLength";
+    case 0xAD: return "AdsrAttackRate";
+    case 0xAE: return "AdsrDecayRate";
+    case 0xAF: return "AdsrSustainLevel";
+    case 0xB0: return "AdsrDecayAndSustain";
+    case 0xB1: return "AdsrSustainRate";
+    case 0xB2: return "AdsrReleaseRate";
+    case 0xB3: return "AdsrReset";
+    case 0xB7: return "AdsrAttackMode";
+    case 0xB8: return "Tremolo";
+    case 0xB9: return "TremoloDepth";
+    case 0xBA: return "TremoloOff";
+    case 0xBB: return "AdsrSustainMode";
+    case 0xBF: return "AdsrReleaseMode";
+    case 0xC0: return "TransposeAbsolute";
+    case 0xC1: return "TransposeRelative";
+    case 0xCC: return "SlurOn";
+    case 0xCD: return "SlurOff";
+    case 0xD0: return "LegatoOn";
+    case 0xD1: return "LegatoOff";
+    case 0xD8: return "FineTuningAbsolute";
+    case 0xD9: return "FineTuningRelative";
+    case 0xDC: return "FixNoteLength";
+    case 0xEC: return "DrumOn";
+    case 0xED: return "DrumOff";
+    case 0xEE: return "Jump";
+    case 0xEF: return "CpuConditionalJump";
+    case 0xF0: return "LoopBranch";
+    case 0xF1: return "LoopBreak";
+    case 0xF2: return "ProgramChangeNoAttack";
+    case 0xF3: return "UnknownF3";
+    case 0xF4: return "OverlayVoiceOn";
+    case 0xF5: return "OverlayVoiceOff";
+    case 0xF6: return "OverlayVolumeBalance";
+    case 0xF7: return "OverlayVolumeBalanceFade";
+    case 0xF8: return "AlternateVoiceOn";
+    case 0xF9: return "AlternateVoiceOff";
+    case 0xFD: return "TimeSignature";
+    case 0xFE: return "Measure";
+    default: break;
+  }
+  char name[16];
+  std::snprintf(name, sizeof(name), "opcode 0x%02X", static_cast<unsigned>(opcode));
+  return name;
+}
+
+void countDroppedClass(TargetBakeReport& report, std::uint8_t opcode, int count) {
+  if (count <= 0) return;
+  report.droppedEvents += count;
+  report.diagnostics.push_back(std::to_string(count) + " " + eventClassName(opcode) +
+                               " event(s) dropped: the target driver has no command that can carry them");
+}
+
+int dropEventsByOpcode(codec::akao::Sequence& baked, TargetBakeReport& report,
+                       std::initializer_list<std::uint8_t> opcodes) {
+  const std::set<int> removed(opcodes.begin(), opcodes.end());
+  std::map<int, int> counts;
+  int total = 0;
+  for (codec::akao::Track& track : baked.tracks) {
+    std::vector<codec::akao::Event> kept;
+    kept.reserve(track.events.size());
+    for (codec::akao::Event& event : track.events) {
+      const int opcode = static_cast<int>(event.opcode);
+      if (removed.count(opcode) != 0) {
+        ++counts[opcode];
+        ++total;
+        continue;
+      }
+      kept.push_back(std::move(event));
+    }
+    track.events = std::move(kept);
+  }
+  for (const auto& entry : counts) {
+    countDroppedClass(report, static_cast<std::uint8_t>(entry.first), entry.second);
+  }
+  return total;
+}
+
+// --- slur spans -> the pitch shifts they produce ------------------------------------------------------
+// --- slur spans -> the pitch shifts they produce ------------------------------------------------------
+
+int rewriteSlurSpansAsPitchShifts(codec::akao::Sequence& baked, SlurBake mode) {
+  int spans = 0;
+  const auto lengthIndexFor = [](int ticks) {
+    const std::span<const std::uint16_t> table = codec::akao::deltaTimeTable();
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      if (static_cast<int>(table[i]) == ticks) return static_cast<int>(i);
+    }
+    return -1;
+  };
+  for (codec::akao::Track& track : baked.tracks) {
+    bool slurActive = false;
+    int previousSoundingKey = -1;
+    std::vector<codec::akao::Event> rewritten;
+    rewritten.reserve(track.events.size());
+    for (codec::akao::Event& event : track.events) {
+      if (event.opcode == 0xCC) {
+        slurActive = true;
+        ++spans;
+        continue;  // the command itself is dropped: the pitch shift carries its effect
+      }
+      if (event.opcode == 0xCD) {
+        slurActive = false;
+        continue;
+      }
+      if (event.category != codec::akao::Category::Note) {
+        rewritten.push_back(std::move(event));
+        continue;
+      }
+      const int intendedKey = event.key;
+      const bool retune = slurActive && previousSoundingKey >= 0 && intendedKey >= 0 &&
+                          intendedKey != previousSoundingKey;
+      if (!retune) {
+        previousSoundingKey = intendedKey;
+        rewritten.push_back(std::move(event));
+        continue;
+      }
+      const int semitones = std::clamp(intendedKey - previousSoundingKey, -128, 127);
+      const int total = std::max(event.deltaTime, 1);
+
+      if (mode == SlurBake::KeepNotePitchSlide) {
+        // V1 cannot hold a note past its key-off, so the retune is written the way the FF4 converter
+        // writes a covered note: Note(<head>) ; A4 at the head's end ; ties for the rest. The head
+        // attacks at the PREVIOUS sounding pitch, the A4 ramps it to the intended one, and the ties hold
+        // the target pitch for the remainder of the note. That shape is exactly what the V1 encoder reads
+        // as a `$D6` arm (delay = head-1, length = ramp, semitones = delta) before the note.
+        bool wrote = false;
+        for (const int head : {3, 4, 6, 8}) {
+          if (head >= total) continue;
+          const int headIndex = lengthIndexFor(head);
+          if (headIndex < 0) continue;
+          const int remaining = total - head;
+          for (int ramp = std::min(kSlurRampTicks, remaining); ramp >= 1; --ramp) {
+            std::vector<int> hold;
+            if (!decomposeFf7Lengths(remaining - ramp, &hold)) continue;
+            codec::akao::Event slideEvent;
+            slideEvent.opcode = 0xA4;  // PitchSlide: the pitch offset the slur produces
+            slideEvent.category = codec::akao::Category::Control;
+            slideEvent.mnemonic = "PitchSlide";
+            slideEvent.tick = event.tick + head;
+            slideEvent.operandBytes = 2;
+            slideEvent.raw[0] = static_cast<std::uint8_t>(ramp);
+            slideEvent.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
+            slideEvent.operand = ramp;
+            slideEvent.signedOperand = semitones;
+            rewritten.push_back(std::move(slideEvent));
+
+            codec::akao::Event headNote = event;
+            headNote.opcode = noteOpcodeFor(previousSoundingKey, headIndex);
+            headNote.key = previousSoundingKey;
+            headNote.deltaTime = head;
+            headNote.duration = std::max(head - 2, 0);
+            rewritten.push_back(std::move(headNote));
+
+            int tieTick = event.tick + head;
+            for (const int part : hold) {
+              const int tieIndex = lengthIndexFor(part);
+              if (tieIndex < 0) break;
+              codec::akao::Event tie;
+              tie.opcode = static_cast<std::uint8_t>(12 * 11 + tieIndex);
+              tie.category = codec::akao::Category::Tie;
+              tie.mnemonic = "Tie";
+              tie.tick = tieTick;
+              tie.deltaTime = part;
+              tie.duration = std::max(part - 2, 0);
+              tie.key = -1;
+              rewritten.push_back(std::move(tie));
+              tieTick += part;
+            }
+            wrote = true;
+            break;
+          }
+          if (wrote) break;
+        }
+        if (!wrote) {
+          // A note too short for a head+ramp+hold split (3/4 ticks): the slur cannot be shaped here, so
+          // the note is re-articulated at its intended pitch. The span is still counted; this is the
+          // documented residual of the rule.
+          rewritten.push_back(std::move(event));
+        }
+      } else {
+        // V3/V4: the held note suppresses the key-off, so a Tie keeps the voice while the pitch slides.
+        // The tie keeps the written length, so the timeline is untouched.
+        codec::akao::Event slideEvent;
+        slideEvent.opcode = 0xA4;
+        slideEvent.category = codec::akao::Category::Control;
+        slideEvent.mnemonic = "PitchSlide";
+        slideEvent.tick = event.tick;
+        slideEvent.operandBytes = 2;
+        const int ramp = std::clamp(std::min(total, kSlurRampTicks), 1, 255);
+        slideEvent.raw[0] = static_cast<std::uint8_t>(ramp);
+        slideEvent.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(semitones));
+        slideEvent.operand = ramp;
+        slideEvent.signedOperand = semitones;
+        rewritten.push_back(std::move(slideEvent));
+
+        codec::akao::Event tie;
+        tie.opcode = tieOpcodeFor(event);
+        tie.category = codec::akao::Category::Tie;
+        tie.mnemonic = "Tie";
+        tie.tick = event.tick;
+        tie.deltaTime = event.deltaTime;
+        tie.duration = std::max(event.deltaTime - 2, 0);
+        tie.key = -1;
+        rewritten.push_back(std::move(tie));
+      }
+      previousSoundingKey = intendedKey;
+    }
+    track.events = std::move(rewritten);
+  }
+  return spans;
+}
+
+int dropLegatoCommands(codec::akao::Sequence& baked) {
+  std::set<int> removed{0xD0, 0xD1};
+  int total = 0;
+  for (codec::akao::Track& track : baked.tracks) {
+    std::vector<codec::akao::Event> kept;
+    kept.reserve(track.events.size());
+    for (codec::akao::Event& event : track.events) {
+      if (removed.count(static_cast<int>(event.opcode)) != 0) {
+        ++total;
+        continue;
+      }
+      kept.push_back(std::move(event));
+    }
+    track.events = std::move(kept);
+  }
+  return total;
+}
+
+// --- drums -------------------------------------------------------------------------------------------
+
+int programForArticulation(const AkaoBank& bank, std::size_t articulation) {
+  for (std::size_t program = 0; program < bank.programMap.size(); ++program) {
+    if (bank.programMap[program] == static_cast<std::int32_t>(articulation)) {
+      return static_cast<int>(program);
+    }
+  }
+  return -1;
+}
+
+std::vector<PercussionRow> percussionRows(const AkaoBank& bank) {
+  std::vector<PercussionRow> rows;
+  for (std::size_t articulation = 0; articulation < bank.articulations.size(); ++articulation) {
+    const std::string name = bank.nameForArticulation(articulation);
+    if (name.empty()) continue;
+    // NAME-FAMILY CLASSIFICATION ONLY: there is no GM patch here to force the answer, and a target bank
+    // built from a cartridge carries the game's own words for its drums (FF4's rsnare/kick/phh/..., FF5's
+    // library names). `-1` is the "no patch number" value the classifier documents.
+    if (config::inferInstrumentKindFromName(name, -1, config::InstrumentKind::Melodic) !=
+        config::InstrumentKind::Drum) {
+      continue;
+    }
+    PercussionRow row;
+    row.articulation = articulation;
+    row.name = name;
+    row.program = programForArticulation(bank, articulation);
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+DrumBakeResult bakeDrumModeAsSequence(codec::akao::Sequence& baked, const AkaoBank* bank,
+                                      TargetBakeReport& report) {
+  DrumBakeResult result;
+  const std::vector<PercussionRow> rows = bank != nullptr ? percussionRows(*bank)
+                                                          : std::vector<PercussionRow>{};
+  // A bank with NO program map at all is the hand-built case: its articulation index is the only program
+  // number available, so the bake falls back to it. A bank that HAS a map but no entry for a percussion
+  // row cannot select that row with any program, and using the index anyway would silently select a
+  // different sample, so that case is unmapped and named instead.
+  const bool bankHasNoProgramMap = bank == nullptr || bank->programMap.empty();
+  for (codec::akao::Track& track : baked.tracks) {
+    bool drumMode = false;
+    int melodicProgram = -1;  // the program the track played before the kit, restored after it
+    std::vector<codec::akao::Event> rewritten;
+    rewritten.reserve(track.events.size());
+    const auto emitProgramChange = [&rewritten](int tick, int program) {
+      codec::akao::Event programChange;
+      programChange.opcode = 0xA1;
+      programChange.category = codec::akao::Category::Control;
+      programChange.mnemonic = "ProgramChange";
+      programChange.tick = tick;
+      programChange.operandBytes = 1;
+      programChange.raw[0] = static_cast<std::uint8_t>(program);
+      programChange.operand = program;
+      rewritten.push_back(std::move(programChange));
+    };
+    // The drum mode changes what a NOTE means; it does not change the track's instrument for non-drum
+    // events. When the region closes (0xED) - or when a PITCHED note appears inside an unclosed region -
+    // the melodic program the track was playing before it is restored, so later notes cannot inherit the
+    // last percussion program.
+    const auto leaveDrumMode = [&](int tick) {
+      if (!drumMode) return;
+      drumMode = false;
+      if (melodicProgram >= 0 && melodicProgram <= 255) emitProgramChange(tick, melodicProgram);
+    };
+    for (codec::akao::Event& event : track.events) {
+      if (event.opcode == 0xEC) {
+        drumMode = true;
+        continue;  // the mode command itself is dropped: the hits become ordinary notes
+      }
+      if (event.opcode == 0xED) {
+        leaveDrumMode(event.tick);
+        continue;
+      }
+      if (event.opcode == 0xA1) {
+        melodicProgram = event.raw[0];
+        rewritten.push_back(std::move(event));
+        continue;
+      }
+      if (!drumMode || event.category != codec::akao::Category::Note) {
+        rewritten.push_back(std::move(event));
+        continue;
+      }
+      // The model's drum keys are 24..35 (`akao_seq.cpp`: `drum ? kDrumOctave*12 + op/11`), so the record
+      // index is the key's offset from that octave. A key outside that range is a PITCHED note, i.e. the
+      // source forgot 0xED: the region ends there and the note is kept as an ordinary melodic note.
+      const int record = event.key - 24;
+      if (record < 0 || record > 11) {
+        leaveDrumMode(event.tick);
+        rewritten.push_back(std::move(event));
+        continue;
+      }
+      if (static_cast<std::size_t>(record) >= rows.size()) {
+        ++result.hitsUnmapped;
+        continue;  // no target percussion row for this kit record
+      }
+      const PercussionRow& row = rows[static_cast<std::size_t>(record)];
+      int program = row.program;
+      if (program < 0 && bankHasNoProgramMap) program = static_cast<int>(row.articulation);
+      if (program < 0 || program > 255) {
+        ++result.hitsUnmapped;
+        continue;
+      }
+      // ProgramChange to the percussion row, then the hit as an ordinary note at the sample's own pitch.
+      // The model's drum key is NOT a pitch (it selects a kit record), so the articulation's unity key is
+      // the right note number.
+      emitProgramChange(event.tick, program);
+      const std::size_t articulation = row.articulation;
+      int unityKey = event.key;
+      if (bank != nullptr && articulation < bank->articulations.size()) {
+        unityKey = bank->articulations[articulation].unityKey;
+      }
+      const int lengthIndex = event.opcode % 11;
+      event.opcode = noteOpcodeFor(unityKey, lengthIndex);
+      event.key = unityKey;
+      rewritten.push_back(std::move(event));
+      ++result.hitsBaked;
+    }
+    track.events = std::move(rewritten);
+  }
+  if (result.hitsUnmapped > 0) {
+    report.droppedEvents += result.hitsUnmapped;
+    report.diagnostics.push_back(
+        std::to_string(result.hitsUnmapped) +
+        " drum hit(s) dropped: the target bank has no percussion articulation for the hit's kit record. "
+        "The source kit's per-key map is not in the Sequence (only the 0xEC map offset and the notes), so "
+        "the target kit is chosen positionally and this hit has no target row" +
+        std::string(bank == nullptr ? " (there is no target bank at all)" : ""));
+  }
+  return result;
+}
+
+}  // namespace detail
+
+// =====================================================================================================
+// THE DISPATCH
+// =====================================================================================================
+TargetBakeResult bakeForTargetDriver(const codec::akao::Sequence& sequence,
+                                     std::shared_ptr<const AkaoBank> bank,
+                                     std::string_view targetDriverId,
+                                     std::string_view sourceDriverId) {
+  // 1. THE TARGET MUST BE A DRIVER THIS BUILD KNOWS, AND A SUPER NINTENDO AKAO WRITER. A PlayStation
+  //    target's bake is not this module's job (the model already IS its shape), and an unknown id must be
+  //    named rather than guessed at.
+  const config::MusicSystemDriver* target = config::driverById(targetDriverId);
+  if (target == nullptr) {
+    return detail::unbakedResult(sequence, std::move(bank), targetDriverId,
+                                 "no driver '" + std::string(targetDriverId) +
+                                     "' is registered; the model is used unchanged");
+  }
+  if (config::akaoVersionFamily(target->akaoVersion) != config::AkaoVersionFamily::Snes ||
+      !detail::isSnesWriterDriverId(targetDriverId)) {
+    return detail::unbakedResult(
+        sequence, std::move(bank), targetDriverId,
+        "the '" + std::string(targetDriverId) +
+            "' driver is not a Super Nintendo AKAO writer this bake owns (only ff4/ff5/ff6 need their "
+            "model baked); the model is used unchanged");
+  }
+  // 2. A SONG WHOSE OWN DRIVER IS THE TARGET IS ALREADY NATIVE: the import's model, bank and snapshot
+  //    already sound like that driver, so a bake would only risk changing them.
+  if (detail::sourceDriverMatchesTarget(sourceDriverId, targetDriverId)) {
+    return detail::unbakedResult(sequence, std::move(bank), targetDriverId,
+                                 "the song's own driver is already " + detail::bakeDriverLabel(targetDriverId) +
+                                     ", so its model is native to the target and needs no bake");
+  }
+  // 3. THE TARGET'S OWN RULE FILE.
+  if (targetDriverId == "ff4") {
+    return detail::bakeFf4Sequence(sequence, std::move(bank), sourceDriverId);
+  }
+#if defined(AKSEQ_BAKE_HAVE_FF5)
+  if (targetDriverId == "ff5") {
+    return detail::bakeFf5Sequence(sequence, std::move(bank), sourceDriverId);
+  }
+#endif
+#if defined(AKSEQ_BAKE_HAVE_FF6)
+  if (targetDriverId == "ff6") {
+    return detail::bakeFf6Sequence(sequence, std::move(bank), sourceDriverId);
+  }
+#endif
+  // The driver is a SNES writer but its rule file is not linked into this build (the FF5/FF6 rule files
+  // land independently of this one; CMake defines AKSEQ_BAKE_HAVE_* when they are present).
+  return detail::unbakedResult(sequence, std::move(bank), targetDriverId,
+                               "the " + detail::bakeDriverLabel(targetDriverId) +
+                                   " bake rules are not linked into this build; the model is used unchanged");
+}
+
+}  // namespace akseq::play

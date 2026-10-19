@@ -91,6 +91,14 @@ struct PlayerOptions {
   // it just finds the lowest channel priority"), FF7 is `OneToOne`. The default keeps every existing
   // caller byte-identical.
   config::ChannelAllocation allocation = config::ChannelAllocation::OneToOne;
+  // HOW MANY HARDWARE VOICES THE SELECTED DRIVER ACTUALLY HAS. 0 means the chip's full voice count (24).
+  // THE USER'S 2026-10-18 REPORT: "In Final Fantasy IV, V, VI, and VII the VU meters should be 1:1 for
+  // tracks to VU hardware meters. They're not. I'm seeing playback voices on channels higher than 8 for the
+  // SNES music." The S-DSP has eight voices and the V1/V3/V4 drivers own one voice per track, so a SNES
+  // target is played at eight — a 16-track converted FF7 song sounds its first eight tracks, exactly what the
+  // exported `.spc` would contain (tracks 9-24 stay in the editor and stay red on the strip). A PlayStation
+  // target leaves this 0 and keeps all 24.
+  unsigned hardwareVoices = 0;
   // THE FF9 RESERVED-VOICE CURSOR (docs/82 §82.2.8), off by default so no FF7 session can see it. FF9's
   // allocator scans for a voice from a cursor (`FE 10 N` sets it, `FE 11` clears it) that ordinary tracks
   // may not scan below; the tracks a sequence marks with `FE 1D` (and un-marks with `FE 1E`) may scan from
@@ -1018,6 +1026,13 @@ class Player {
   std::atomic<std::uint64_t> modTraceSeq_{0};
   std::atomic<bool> modTraceOn_{false};
   std::size_t tracks_ = 0;
+  // THE OUTPUT TARGET'S OWN VOICE COUNT, not the SPU's 24. `tracks_` is already clamped to it for a
+  // OneToOne target; the SECOND voices must be clamped to the same number. The user's report (2026-10-18):
+  // "For Final Fantasy IV, V, VI, and VII the VU meters should be 1:1 for tracks to VU hardware meters ...
+  // I'm seeing playback voices on channels higher than 8 for the SNES music." A converted FF7 song under an
+  // FF4/FF5/FF6 target was still allocating its 0xF8 alternate voices and 0xF4 overlay layers from the
+  // PlayStation engine's 9th-24th voices, which an S-DSP does not have.
+  std::size_t hardwareVoiceCeiling_ = chip::spu::kVoiceCount;
   std::vector<std::uint8_t> programOfTrack_;
   std::vector<bool> noAttackOfTrack_;
   // What each track's first program change selects. Read-only, and deliberately not what the render

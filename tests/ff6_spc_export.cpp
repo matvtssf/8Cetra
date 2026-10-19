@@ -56,6 +56,7 @@
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/psf/psf_file.h"
 
 namespace {
 
@@ -124,6 +125,28 @@ std::vector<NoteKey> noteKeyList(const Track& track) {
 std::string describe(const NoteKey& k) {
   return "tick " + std::to_string(k.tick) + " delta " + std::to_string(k.deltaTime) + " key " +
          std::to_string(k.key) + " op 0x" + std::to_string(static_cast<int>(k.opcode));
+}
+
+// A real FF7 PSF, through the same container reader and decoder the shell uses, into the FF7-shaped
+// model every output driver consumes. Used by section 9 (the FF7 -> FF6 conversion regression).
+bool loadFf7Song(const std::string& path, Sequence* out, std::string* detail) {
+  auto chain = akseq::psf::loadChain(path);
+  if (!chain.ok()) {
+    *detail = "chain: " + chain.error.detail;
+    return false;
+  }
+  auto flat = akseq::psf::flatten(chain.value);
+  if (!flat.ok()) {
+    *detail = "flatten: " + flat.error.detail;
+    return false;
+  }
+  auto decoded = akseq::codec::akao::decode(flat.value.image, flat.value.loadVma);
+  if (!decoded.ok()) {
+    *detail = "decode: " + decoded.error.detail;
+    return false;
+  }
+  *out = std::move(decoded.value);
+  return true;
 }
 
 }  // namespace
@@ -636,6 +659,221 @@ int main() {
       const Ff6AramProbe cutProbe = probeFf6SpcAram(SpcSnapshot::fromBytes(cut.value.spc).value.aram());
       Check(cutProbe.isFf6 && cutProbe.tracksPresent == 2,
             "the cut export's header names exactly two tracks");
+    }
+  }
+
+  // ---- 9. FF7 -> FF6: A LOOPED FF7 SONG EXPORTS ONTO A REAL FF6 SNAPSHOT ------------------------
+  //
+  // THE REGRESSION THIS EXISTS FOR (the user's 2026-10-18 conversion request). An FF7 song's loop is an
+  // unconditional `0xEE Jump` whose operand is a BYTE OFFSET; the writer's repeat-group pass skips the
+  // later copies of identical event runs, so a jump back into such a run had no emitted byte to point at
+  // and the WHOLE export refused with "a branch destination (model event offset 396) does not correspond
+  // to an encoded event". Every looped FF7 song failed that way, while FF5 accepted the same songs by
+  // dropping their jump classes -- so the user could convert FF7 music to FF4/FF5 but not to FF6. The
+  // fix (layoutSong) resolves every destination through the model and forbids the repeat pass from
+  // hiding one; only a genuinely unrepresentable branch degrades, and it is NAMED. This section exports
+  // two real looped FF7 songs onto a real FF6 snapshot, requires the file, re-imports it with the ARAM
+  // reader, and requires the report to say how the loop was carried.
+  std::printf("== 9. FF7 -> FF6: a looped FF7 song exports and re-imports ==\n");
+  {
+    // THE DEGRADATION CONTRACT, fixture-free: a branch whose destination names no model event must NOT
+    // refuse the export. It falls through, is counted under its named class, and the file is written --
+    // a full refusal is the outcome the user's conversion request rules out. (A model event offset is
+    // the sequence's own byte offset, so 0x7FFF here cannot match a walked event.)
+    {
+      Sequence synthetic;
+      synthetic.tracks.resize(1);
+      Track& track = synthetic.tracks[0];
+      Event note;
+      note.offset = 0;
+      note.opcode = 0x00;  // a note: pitch class 0, length index 0
+      note.category = Category::Note;
+      note.tick = 0;
+      note.deltaTime = 192;
+      note.duration = 190;
+      note.key = 60;
+      track.events.push_back(note);
+      Event jump;
+      jump.offset = 3;
+      jump.opcode = 0xEE;  // unconditional Jump to a destination that is not an event
+      jump.category = akseq::codec::akao::Category::Jump;
+      jump.operandBytes = 2;
+      jump.raw = {0xFF, 0x7F};
+      jump.target = 0x7FFF;
+      jump.tick = 192;
+      track.events.push_back(jump);
+      Event end;
+      end.offset = 6;
+      end.opcode = 0xA0;
+      end.category = Category::End;
+      end.tick = 192;
+      track.events.push_back(end);
+      SpcExportOptions syntheticOptions = options;
+      syntheticOptions.title = "degraded-branch";
+      auto degradedExport = exportFf6Spc(synthetic, base, syntheticOptions);
+      Check(degradedExport.ok(),
+            "a branch with an unrepresentable destination DEGRADES instead of refusing the export: " +
+                (degradedExport.ok() ? std::string("ok") : degradedExport.error.detail));
+      if (degradedExport.ok()) {
+        bool named = false;
+        for (const std::string& line : degradedExport.value.diagnostics) {
+          if (line.find("unrepresentable branch destination") != std::string::npos) named = true;
+        }
+        Check(named, "the degraded branch is named in the report");
+        Check(degradedExport.value.tracksWritten == 1 &&
+                  degradedExport.value.notesWritten == 1,
+              "the rest of the track still exports (" +
+                  std::to_string(degradedExport.value.tracksWritten) + " track(s), " +
+                  std::to_string(degradedExport.value.notesWritten) + " note(s))");
+        const auto parsed = SpcSnapshot::fromBytes(degradedExport.value.spc);
+        Check(parsed.ok() && probeFf6SpcAram(parsed.value.aram()).isFf6,
+              "the degraded export is still a valid FF6 snapshot");
+        if (parsed.ok()) {
+          const auto rereadSynthetic = decodeFf6SpcToFf7(parsed.value);
+          Check(rereadSynthetic.ok(), "the degraded export re-imports");
+        }
+      }
+    }
+    const Ff6AramProbe baseProbe = probeFf6SpcAram(base.aram());
+    struct Ff7Case {
+      const char* file;
+      const char* label;
+    };
+    const Ff7Case cases[] = {{"101 The Prelude.minipsf", "101 The Prelude"},
+                             {"103 Mako Reactor.minipsf", "103 Mako Reactor"}};
+    bool anyFixture = false;
+    for (const Ff7Case& ff7Case : cases) {
+      const std::string path = std::string(AKSEQ_FF7_DIR) + "/" + ff7Case.file;
+      if (readFile(path).empty()) {
+        std::printf("  SKIP  %s not present\n", path.c_str());
+        continue;
+      }
+      anyFixture = true;
+      Sequence ff7Model;
+      std::string detail;
+      Check(loadFf7Song(path, &ff7Model, &detail),
+            std::string(ff7Case.label) + ": the FF7 song imports (" + detail + ")");
+      if (ff7Model.tracks.empty()) continue;
+      // The model must actually carry the construct this regression is about, or the case proves
+      // nothing about it.
+      std::size_t jumpEvents = 0;
+      std::size_t countedLoopEvents = 0;
+      for (const Track& track : ff7Model.tracks) {
+        for (const Event& e : track.events) {
+          if (e.opcode == 0xEE) ++jumpEvents;
+          if (e.opcode == 0xC8 || e.opcode == 0xC9) ++countedLoopEvents;
+        }
+      }
+      Check(jumpEvents > 0, std::string(ff7Case.label) +
+                                ": the model carries the unconditional Jump loop this regression is "
+                                "about (" + std::to_string(jumpEvents) + " jump(s))");
+      SpcExportOptions conversion = options;
+      conversion.title = ff7Case.label;
+      auto exported = exportFf6Spc(ff7Model, base, conversion);
+      Check(exported.ok(),
+            std::string(ff7Case.label) +
+                ": a LOOPED FF7 song EXPORTS to FF6 (before the fix this was a total refusal: " +
+                (exported.ok() ? std::string("ok") : exported.error.detail) + ")");
+      if (!exported.ok()) continue;
+      Check(exported.value.tracksWritten > 0 && exported.value.tracksWritten <= 8,
+            std::string(ff7Case.label) + ": the S-DSP's eight voices bound the written tracks (" +
+                std::to_string(exported.value.tracksWritten) + ")");
+      Check(exported.value.notesWritten > 0,
+            std::string(ff7Case.label) + ": notes are written (" +
+                std::to_string(exported.value.notesWritten) + ")");
+      // THE BRANCH/LOOP CONVERSION MUST BE REPORTED, and this song must not have needed the
+      // degraded fall-through.
+      bool namedJumpLoop = false;
+      bool namedDegraded = false;
+      for (const std::string& line : exported.value.diagnostics) {
+        if (line.find("unconditional Jump (0xEE) written as $F6 Goto") != std::string::npos) {
+          namedJumpLoop = true;
+        }
+        if (line.find("unrepresentable branch destination") != std::string::npos) {
+          namedDegraded = true;
+        }
+      }
+      Check(namedJumpLoop, std::string(ff7Case.label) +
+                               ": the report names the 0xEE Jump -> $F6 Goto loop conversion");
+      Check(!namedDegraded, std::string(ff7Case.label) +
+                                ": no branch needed the degraded fall-through on this song");
+      if (countedLoopEvents > 0) {
+        std::printf("  %s: model had %zu counted-loop event(s)\n", ff7Case.label,
+                    countedLoopEvents);
+      }
+      // RE-IMPORT: the exported snapshot, read back with the project's own FF6 ARAM reader.
+      auto outSnapshot = SpcSnapshot::fromBytes(exported.value.spc);
+      Check(outSnapshot.ok(), std::string(ff7Case.label) + ": the exported snapshot parses");
+      if (!outSnapshot.ok()) continue;
+      const Ff6AramProbe outProbe = probeFf6SpcAram(outSnapshot.value.aram());
+      Check(outProbe.isFf6, std::string(ff7Case.label) + ": the exported file probes as FF6: " +
+                                outProbe.reason);
+      Check(outProbe.tracksPresent == exported.value.tracksWritten,
+            std::string(ff7Case.label) + ": the header names exactly the written tracks (" +
+                std::to_string(outProbe.tracksPresent) + ")");
+      auto reread = decodeFf6SpcToFf7(outSnapshot.value);
+      Check(reread.ok(), std::string(ff7Case.label) + ": the exported FF7 song RE-IMPORTS (" +
+                             (reread.ok() ? std::string("ok") : reread.error.detail) + ")");
+      if (reread.ok()) {
+        Check(reread.value.tracks.size() == static_cast<std::size_t>(exported.value.tracksWritten),
+              std::string(ff7Case.label) + ": the re-imported model has the written track count (" +
+                  std::to_string(reread.value.tracks.size()) + ")");
+        Check(reread.value.noteCount > 0, std::string(ff7Case.label) +
+                                              ": the re-imported model has notes (" +
+                                              std::to_string(reread.value.noteCount) + ")");
+        // THE LOOP MUST STILL BE A LOOP AFTER THE TRIP: every written track whose FF7 model carried a
+        // loop (a jump or an FF6-style bracket) must re-import with its loop flag set. A conversion that
+        // wrote the notes but dropped the back-edge would pass the note checks above and fail this.
+        std::size_t modelLoopedTracks = 0;
+        for (std::size_t t = 0; t < static_cast<std::size_t>(exported.value.tracksWritten) &&
+                                t < ff7Model.tracks.size();
+             ++t) {
+          bool loops = false;
+          for (const Event& e : ff7Model.tracks[t].events) {
+            if (e.opcode == 0xEE || e.opcode == 0xCA || e.opcode == 0xC8) loops = true;
+          }
+          if (loops) ++modelLoopedTracks;
+        }
+        std::size_t rereadLoopedTracks = 0;
+        for (const Track& track : reread.value.tracks) {
+          if (track.loops) ++rereadLoopedTracks;
+        }
+        Check(rereadLoopedTracks == modelLoopedTracks,
+              std::string(ff7Case.label) + ": every model loop survives as a re-imported loop (" +
+                  std::to_string(rereadLoopedTracks) + " of " + std::to_string(modelLoopedTracks) +
+                  " written track(s))");
+        std::printf("  %s: loops %zu of %zu written track(s) re-imported as looping\n",
+                    ff7Case.label, rereadLoopedTracks, modelLoopedTracks);
+      }
+      // THE UNEDITED DRIVER: the driver image and everything else below the song header, and the
+      // sample/fill data above both song regions, are the base's byte for byte.
+      std::size_t belowHeaderDiff = 0;
+      for (std::uint32_t a = 0; a < baseProbe.headerAram; ++a) {
+        if (base.aram()[a] != outSnapshot.value.aram()[a]) ++belowHeaderDiff;
+      }
+      Check(belowHeaderDiff == 0,
+            std::string(ff7Case.label) +
+                ": the driver image and runtime tables below the song are the base's (" +
+                std::to_string(belowHeaderDiff) + " differing byte(s))");
+      const std::uint32_t baseRegionEnd = baseProbe.trackRegionAram + baseProbe.span;
+      const std::uint32_t outRegionEnd = outProbe.trackRegionAram + outProbe.span;
+      const std::uint32_t firstFree = std::max(baseRegionEnd, outRegionEnd);
+      std::size_t aboveDiff = 0;
+      for (std::uint32_t a = firstFree; a < 0x10000; a = static_cast<std::uint32_t>(a + 1)) {
+        if (base.aram()[a] != outSnapshot.value.aram()[a]) ++aboveDiff;
+      }
+      Check(aboveDiff == 0, std::string(ff7Case.label) +
+                                ": the sample data above both song regions is the base's (" +
+                                std::to_string(aboveDiff) + " differing byte(s))");
+      std::printf("  %s: %d track(s), %d note(s), %d V4 event(s), %d dropped, re-imported %zu "
+                  "track(s)/%zu note(s)\n",
+                  ff7Case.label, exported.value.tracksWritten, exported.value.notesWritten,
+                  exported.value.eventsWritten, exported.value.droppedEvents,
+                  reread.ok() ? reread.value.tracks.size() : 0,
+                  reread.ok() ? reread.value.noteCount : 0);
+    }
+    if (!anyFixture) {
+      std::printf("  SKIP  no FF7PSF fixture to convert from\n");
     }
   }
 

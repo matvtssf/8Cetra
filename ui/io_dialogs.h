@@ -52,6 +52,7 @@
 
 class QWidget;
 class QComboBox;
+class QLabel;
 class QScrollArea;
 class QShowEvent;
 class QSpinBox;
@@ -180,6 +181,26 @@ struct ExportRenderState {
 // script. It exists because a check that cannot take the user's path verifies a different program.
 void setSavePathOverrideForCheck(QString path);
 
+// ASK FOR THE UNEDITED SNAPSHOT AN SPC WRITER FOLLOWS (docs/87 Section 1) - the dialog only.
+//
+// The FF4/FF5/FF6 writers copy the driver, tables and sample bank out of the user's own `.spc`; that file is
+// the export's DRIVER BASE. It is asked for BEFORE the save picker, because the user's report was the
+// opposite order: "when I export to SPC, it doesn't save a file it then reopens another file dialogue box
+// and then tries to open a file" - a save dialog followed by an OPEN dialog. `startDir` is the song's own
+// folder, so a snapshot loaded from there is one click away. An empty string means the user cancelled.
+[[nodiscard]] QString chooseSpcDriverBasePath(QWidget* parent, const QString& startDir);
+
+// A CHECK RUN'S ANSWER TO THAT PICKER - the base-picker twin of `setSavePathOverrideForCheck`, so a check
+// can drive the interactive route with BOTH pickers answered and see which one the route asked first.
+void setDriverBaseOverrideForCheck(QString path);
+
+// WHICH PICKERS THE INTERACTIVE EXPORT ASKED, IN THE ORDER IT ASKED THEM ("base" / "save"). This is the
+// evidence for the fix rather than a claim about it: a build that asks for the save path first records
+// `save, base` - the sequence the user reported - and a check fails on that order instead of passing on
+// "a file was written".
+[[nodiscard]] std::vector<std::string> exportPickerOrderForCheck();
+void clearExportPickerOrderForCheck();
+
 // The same export, to a path the caller already has, with no file dialog.
 //
 // The dialog is the only difference: this is what a headless check (and the export button, once the
@@ -281,6 +302,16 @@ struct InstrumentMappingResult {
   // checkbox can turn it off.
   bool mergeEmptyParts = true;
   std::map<int, int> mapping;
+  // TARGET-BANK LISTING MODE (the user's 2026-10-18 report). When this is true the OUTPUT column listed the
+  // SELECTED OUTPUT DRIVER's own samples and `mapping` values are TARGET ARTICULATION INDEXES (not FF7
+  // programs); `targetBank` is that bank including every sample imported through "Import from input", so the
+  // caller can play through it and/or build its program map. False for the legacy FF7-catalogue mapping,
+  // where `mapping` values are FF7 programs and `targetBank` is null.
+  bool targetBankMapping = false;
+  std::shared_ptr<const akseq::play::AkaoBank> targetBank;
+  // HOW MANY samples the user brought in through "Import from input" in this answer, so the import report can
+  // say what the mapping did rather than only that it happened.
+  int importedSamples = 0;
   // CONVERT OR ARRANGE, for a source that has its own LFO to give up.
   //
   // The user's description of the two buttons: Convert "translates over the music from the FF6 music system
@@ -365,7 +396,19 @@ class InstrumentMappingDialog : public QDialog {
       // parts sharing a channel must not overlap in time, and every handoff resets the channel's sticky
       // volume/pan/pitch/ADSR/LFO/noise/slur/portamento state. Defaulted off so no other import changes.
       bool offerMergeTracks = false,
-      bool mergeTracksDefault = true);
+      bool mergeTracksDefault = true,
+      // TARGET-BANK LISTING MODE (the user's 2026-10-18 report: "all music that's imported maps to FF7
+      // samples only for the FF4 5 and 6 drivers ... I expect the FF4 samples to be playing as the output to
+      // be mapped to"). When true, and `ImportPreviewBanks::targetBank` is set, the OUTPUT column lists THAT
+      // bank's articulations (by their own names) instead of the FF7 catalogue, the header names the target
+      // driver, and every row's list ends with "Import from input" - a source sample copied into the target
+      // bank as a new articulation, after which the row can point at it. Mapping values are then target
+      // ARTICULATION INDEXES (see `InstrumentMappingResult`). Defaulted false, so every existing caller keeps
+      // the FF7-catalogue behaviour unchanged.
+      bool targetBankOutput = false,
+      // The target driver's catalogue TITLE (e.g. `driver.title.ff4`) for the column heading. Empty leaves
+      // the heading as it was. This is a catalogue key, not literal text, so it is translated like the rest.
+      const std::string& targetDriverTitle = std::string());
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -388,6 +431,22 @@ class InstrumentMappingDialog : public QDialog {
   // buttons run, so "the mapping result carries the dropdown's choice" is checked on the code path a user
   // takes rather than on a second derivation that could agree with a broken widget.
   [[nodiscard]] std::map<int, int> mappingForCheck();
+
+  // ---- TARGET-BANK LISTING MODE, readable from a check (the user's 2026-10-18 report) -----------------
+  //
+  // These are the evidence surface for `--selftest-snes-modal` and `--shot-dialog map`: what the OUTPUT
+  // column actually listed, whether the "Import from input" choice is there, and what one import did to the
+  // bank and to the row. They read the WIDGETS and the bank the modal owns, not a re-derivation.
+  [[nodiscard]] bool targetBankMode() const noexcept { return targetBankOutput_; }
+  // The number of articulation(s) in the modal's target bank RIGHT NOW (after any imports).
+  [[nodiscard]] int targetBankArticulationCount() const;
+  // One line per row: its input label, its selected output option and the mapping value the accept pass
+  // would store. Then the bank's own list summary. Non-empty even when there are no rows (says so).
+  [[nodiscard]] std::vector<std::string> targetBankListingForCheck() const;
+  // PERFORM the "Import from input" choice on `snesId` through the SAME handler the dropdown runs, then report
+  // the row's resulting mapping value and the bank's articulation count. Returns printable lines; a failure
+  // says why rather than silently doing nothing.
+  [[nodiscard]] std::vector<std::string> importFromInputForCheck(int snesId);
 
   // THE TRANSPOSE THE USER SET FOR A ROW, in semitones; 0 for a row that does not exist. Read back rather
   // than inferred, so a caller - or a check - can ask the dialog what it is about to return.
@@ -510,6 +569,29 @@ class InstrumentMappingDialog : public QDialog {
   // for the source. A model built for the source carries the source's shape and names, which must not be
   // used to label the output column.
   bool modelDescribesTarget_ = false;
+  // ---- TARGET-BANK LISTING MODE (see the constructor's two new parameters) ------------------------------
+  //
+  // When on, the OUTPUT column lists the SELECTED OUTPUT DRIVER's own bank instead of the FF7 catalogue, its
+  // heading names that driver, and each row's list ends with "Import from input". `editableTargetBank_` is the
+  // modal's OWN copy of that bank: the import choice mutates it, `targetBank_` then points at it so the OUTPUT
+  // preview after an import auditions the sample that was just brought in, and `result().targetBank` hands it
+  // back to the caller for playback.
+  bool targetBankOutput_ = false;
+  std::string targetDriverTitle_;
+  std::shared_ptr<akseq::play::AkaoBank> editableTargetBank_;
+  int importedSampleCount_ = 0;
+  // The last import's failure, when there was one: shown in the row's tooltip and reported by the check rather
+  // than leaving the dropdown on a choice that did nothing.
+  std::string lastImportError_;
+  // APPEND ONE TARGET-BANK ARTICULATION to every row's list (before the "Import from input" item, which stays
+  // last) and select it on the row that asked for the import.
+  void appendTargetBankOption(int articulation, const QString& label);
+  // Run the "Import from input" choice for one row: copy that row's INPUT articulation into the target bank,
+  // then point the row at the new articulation. The same body the dropdown's activated handler runs.
+  void performImportFromInput(int snesId);
+  // The value under Qt::UserRole for the per-row "Import from input" item. Negative values are this dialog's
+  // sentinels and -1 is already the "no suggestion" placeholder, so this one is -2.
+  static constexpr int kImportFromInput = -2;
   // THE LAST OUTPUT PRESS, so the check can render the SAME program and key through both banks and compare.
   int lastOutputProgram_ = -1;
   int lastOutputKey_ = 0;

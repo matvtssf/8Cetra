@@ -538,8 +538,8 @@ class SquarePlayButton : public QToolButton {
 }
 
 [[nodiscard]] bool chooseOpenFile(QWidget* parent, const QString& title, const QString& filter,
-                                  QString& chosenPath) {
-  chosenPath = QFileDialog::getOpenFileName(parent, title, QString(), filter);
+                                  QString& chosenPath, const QString& startDir = QString()) {
+  chosenPath = QFileDialog::getOpenFileName(parent, title, startDir, filter);
   return !chosenPath.isEmpty();
 }
 
@@ -921,10 +921,13 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::map<int, int>& inputPrograms,
     int reverbChoice,
     bool offerMergeTracks,
-    bool mergeTracksDefault)
+    bool mergeTracksDefault,
+    bool targetBankOutput,
+    const std::string& targetDriverTitle)
     : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
       noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms),
-      reverbChoice_(reverbChoice) {
+      reverbChoice_(reverbChoice), targetBankOutput_(targetBankOutput),
+      targetDriverTitle_(targetDriverTitle) {
   result_.mergeEmptyParts = mergeTracksDefault;
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
@@ -947,6 +950,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     targetBank_ = banks_.sourceBank;
     targetIsSource_ = targetBank_ != nullptr;
   }
+  // TARGET-BANK LISTING MODE NEEDS A TARGET BANK. A caller that asked for it but supplied none would show an
+  // empty OUTPUT column, which is worse than the FF7 catalogue; the mode is therefore honoured only when
+  // there is a bank to list, and the caller's report says when it fell back (never silently).
+  targetBankOutput_ = targetBankOutput_ && targetBank_ != nullptr;
 
   // EVERY INPUT ROW'S RESOLUTION, PRINTED AT CONSTRUCTION under the project's trace switch. No click needed:
   // "which bank does the INPUT button use, and what does it resolve to" is answerable the moment the modal
@@ -1064,13 +1071,14 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   grid->setColumnStretch(5, 1);
 
   // THE COLUMN HEADINGS, from the catalog and marked so the runtime language switch re-words them.
-  const auto addColumnHeader = [&](int column, const char* key, int span) {
+  const auto addColumnHeader = [&](int column, const char* key, int span) -> QLabel* {
     auto* header = new QLabel(locText(key), scrollWidget);
     header->setObjectName(QStringLiteral("mapColumnHeader"));
     // LEFT, explicitly: a heading that drifted to the centre of its column would stop reading as the top of
     // the column it names, which is the whole job of a heading.
     header->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     grid->addWidget(header, 0, column, 1, span);
+    return header;
   };
   // THE THREE COLUMN HEADINGS sit over the three decisions. OUTPUT spans the dropdown AND its audition
   // button, because they are one column to the user; leaving INPUT out was what made the header read as two
@@ -1080,29 +1088,56 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // the list it names unlabelled. Left-aligned with the names beneath it, like the other two.
   addColumnHeader(0, "map.column.input", 1);
   addColumnHeader(2, "map.column.transpose", 1);
-  addColumnHeader(3, "map.column.output", 2);
+  QLabel* outputHeader = addColumnHeader(3, "map.column.output", 2);
+  // WHICH BANK THE RIGHT-HAND COLUMN IS MAPPING INTO (the user's report: the modal mapped into FF7 samples
+  // for every driver, so the bank in force was not visible anywhere). One label, from the driver's own
+  // catalogue title, appended to the column heading it belongs to.
+  if (targetBankOutput_ && !targetDriverTitle_.empty()) {
+    outputHeader->setText(locText("map.column.output") + QStringLiteral(" · ") +
+                          QString::fromStdString(akseq::loc::tr(targetDriverTitle_)));
+    outputHeader->setToolTip(QString::fromStdString(akseq::loc::tr(targetDriverTitle_)));
+  }
 
-  // Collect all FF7 instruments for dropdown. ROW 0 IS NOT AN INSTRUMENT: it is the "no suggestion"
+  // Collect all TARGET instruments for dropdown. ROW 0 IS NOT AN INSTRUMENT: it is the "no suggestion"
   // placeholder, and its program value is -1. The modal used to leave every row it could not match on
   // the FIRST instrument in this list, which reads as a deliberate choice and is not: with the
   // placeholder, "nothing matched" is a state the user can see and can leave alone.
+  //
+  // WHAT THE COLUMN LISTS IS THE USER'S POINT (2026-10-18): a song imported while FF4/FF5/FF6 is the output
+  // driver must map into THAT DRIVER's samples, not the FF7 catalogue. In target-bank mode the items are the
+  // target bank's own articulations, by their own names, and their value is the ARTICULATION INDEX (the shell
+  // turns the mapping into the bank's program map). The last item, in every list, is the user's "Import from
+  // input": one source sample copied into that target bank as a new articulation.
   QStringList ff7Options;
   std::vector<int> ff7ProgValues;
   ff7Options.push_back(QString::fromStdString(akseq::loc::tr("map.noSuggestion")));
   ff7ProgValues.push_back(-1);
-  for (const auto& inst : ff7Model.instruments) {
-    QString label = QStringLiteral("%1: %2").arg(inst.program).arg(QString::fromStdString(inst.name));
-    if (inst.generalMidiPatch >= 0) {
-      label += QStringLiteral(" (GM %1)").arg(inst.generalMidiPatch);
+  if (targetBankOutput_) {
+    for (std::size_t art = 0; art < targetBank_->articulationCount(); ++art) {
+      std::string name = targetBank_->nameForArticulation(art);
+      if (name.empty()) name = akseq::loc::tr("map.unnamedInstrument", {{"id", std::to_string(art)}});
+      ff7Options.push_back(QStringLiteral("%1: %2")
+                               .arg(static_cast<int>(art))
+                               .arg(QString::fromStdString(name)));
+      ff7ProgValues.push_back(static_cast<int>(art));
     }
-    ff7Options.push_back(label);
-    ff7ProgValues.push_back(inst.program);
-  }
-  if (ff7ProgValues.size() == 1) {
-    for (int p = 0; p < 128; ++p) {
-      ff7Options.push_back(QString::fromStdString(
-          akseq::loc::tr("map.program", {{"number", std::to_string(p)}})));
-      ff7ProgValues.push_back(p);
+    ff7Options.push_back(QString::fromStdString(akseq::loc::tr("map.importFromInput")));
+    ff7ProgValues.push_back(kImportFromInput);
+  } else {
+    for (const auto& inst : ff7Model.instruments) {
+      QString label = QStringLiteral("%1: %2").arg(inst.program).arg(QString::fromStdString(inst.name));
+      if (inst.generalMidiPatch >= 0) {
+        label += QStringLiteral(" (GM %1)").arg(inst.generalMidiPatch);
+      }
+      ff7Options.push_back(label);
+      ff7ProgValues.push_back(inst.program);
+    }
+    if (ff7ProgValues.size() == 1) {
+      for (int p = 0; p < 128; ++p) {
+        ff7Options.push_back(QString::fromStdString(
+            akseq::loc::tr("map.program", {{"number", std::to_string(p)}})));
+        ff7ProgValues.push_back(p);
+      }
     }
   }
   // THE MEMBER GETS THE SAME LIST THE DROPDOWNS CARRY, and this assignment is the whole reason the OUTPUT
@@ -1231,6 +1266,16 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     combo->setModel(proxy);
     combo->setCurrentIndex(selectedRow);
     installComboFilter(combo, proxy);
+    // "IMPORT FROM INPUT" IS AN ACTION, NOT A VALUE. The item exists so a row whose sample the target bank
+    // does not have can bring that ONE source sample in (the user's request); choosing it must not leave the
+    // dropdown on a sentinel, so the handler copies the sample in and re-points the row at the NEW
+    // articulation. Connected on `activated` (a user's choice), never on programmatic selection.
+    if (targetBankOutput_) {
+      connect(combo, qOverload<int>(&QComboBox::activated), this, [this, snesId](int) {
+        const std::optional<int> chosen = chosenProgramFor(snesId);
+        if (chosen.has_value() && *chosen == kImportFromInput) performImportFromInput(snesId);
+      });
+    }
     combos_[snesId] = combo;
     rowLabels_[snesId] = label;
     // THE ROW'S RESULT, IN WORDS, under the same trace switch the input resolution uses above. Added
@@ -1580,6 +1625,11 @@ void InstrumentMappingDialog::collectResult() {
       result_.keepNoiseFlag = false;
     }
   }
+  // THE TARGET-BANK MODE IS PART OF THE SAME ANSWER: which kind of value `mapping` carries, and the bank the
+  // imported samples live in. Set here so BOTH accept buttons and the gated check read one result.
+  result_.targetBankMapping = targetBankOutput_;
+  result_.targetBank = targetBankOutput_ ? targetBank_ : nullptr;
+  result_.importedSamples = importedSampleCount_;
 }
 
 // THE ANSWER THE ACCEPT BUTTONS WOULD RETURN, for the gated demo. It runs `collectResult` - the buttons' own
@@ -1587,6 +1637,150 @@ void InstrumentMappingDialog::collectResult() {
 std::map<int, int> InstrumentMappingDialog::mappingForCheck() {
   collectResult();
   return result_.mapping;
+}
+
+// =====================================================================================================
+// "IMPORT FROM INPUT" AND THE TARGET-BANK LISTING (the user's 2026-10-18 report)
+// =====================================================================================================
+
+int InstrumentMappingDialog::targetBankArticulationCount() const {
+  return targetBank_ == nullptr ? 0 : static_cast<int>(targetBank_->articulationCount());
+}
+
+// KEEP "IMPORT FROM INPUT" LAST. An imported instrument is appended to every row's list just before that item
+// by inserting at `rowCount() - 1`; every row shares the same order, so a later import still comes before the
+// choice that creates it.
+void InstrumentMappingDialog::appendTargetBankOption(int articulation, const QString& label) {
+  for (auto& entry : combos_) {
+    QComboBox* combo = entry.second;
+    if (combo == nullptr) continue;
+    auto* proxy = qobject_cast<QSortFilterProxyModel*>(combo->model());
+    auto* source = proxy != nullptr ? qobject_cast<QStandardItemModel*>(proxy->sourceModel()) : nullptr;
+    if (source == nullptr) continue;
+    auto* item = new QStandardItem(label);
+    item->setData(articulation, Qt::UserRole);
+    const int row = std::max(0, source->rowCount() - 1);
+    source->insertRow(row, item);
+  }
+}
+
+void InstrumentMappingDialog::performImportFromInput(int snesId) {
+  lastImportError_.clear();
+  const auto comboIt = combos_.find(snesId);
+  if (comboIt == combos_.end() || comboIt->second == nullptr) return;
+  QComboBox* combo = comboIt->second;
+
+  // WHICH SOURCE SAMPLE. The row's INPUT articulation, resolved the way `startPreview` resolves the input
+  // column: the row id may be the source bank's program directly (FF4/FF5/FF6) or a caller-supplied program
+  // (the NES mapper's voice rows).
+  int program = snesId;
+  if (const auto wanted = inputPrograms_.find(snesId); wanted != inputPrograms_.end()) program = wanted->second;
+  const std::shared_ptr<const akseq::play::AkaoBank>& sourceBank = banks_.sourceBank;
+  if (sourceBank == nullptr || sourceBank->empty()) {
+    lastImportError_ = "the INPUT column has no bank, so there is no sample to import";
+    combo->setCurrentIndex(0);
+    return;
+  }
+  const std::size_t sourceArticulation = sourceBank->articulationForProgram(program);
+  QString name = QString::fromStdString(sourceBank->nameForArticulation(sourceArticulation));
+  if (name.isEmpty()) {
+    const auto label = rowLabels_.find(snesId);
+    name = label != rowLabels_.end() ? label->second : QStringLiteral("#%1").arg(snesId);
+  }
+
+  // THE MODAL'S OWN COPY OF THE TARGET BANK, made on the first import. The caller's shared bank is never
+  // mutated: it may be the one the session is playing through, and an import is an edit to the OUTPUT set
+  // that only this modal's answer should carry.
+  if (!editableTargetBank_) {
+    if (targetBank_ == nullptr) {
+      lastImportError_ = "no target bank is loaded";
+      combo->setCurrentIndex(0);
+      return;
+    }
+    editableTargetBank_ = std::make_shared<akseq::play::AkaoBank>(*targetBank_);
+  }
+  const akseq::play::ImportedArticulation imported = akseq::play::importArticulationFromBank(
+      *editableTargetBank_, *sourceBank, sourceArticulation, name.toStdString());
+  if (!imported.ok()) {
+    lastImportError_ = imported.error;
+    combo->setCurrentIndex(0);
+    return;
+  }
+  ++importedSampleCount_;
+  // THE OUTPUT PREVIEW AFTER AN IMPORT MUST PLAY THE NEW SAMPLE: the modal's target bank becomes the copy
+  // that holds it (the member is a shared_ptr<const>, and the editable copy keeps ownership).
+  targetBank_ = editableTargetBank_;
+  const QString label = QStringLiteral("%1: %2")
+                            .arg(static_cast<int>(imported.articulation))
+                            .arg(name);
+  appendTargetBankOption(static_cast<int>(imported.articulation), label);
+  // POINT THIS ROW AT IT, through the data role, so the accept pass stores the new articulation.
+  for (int i = 0; i < combo->count(); ++i) {
+    if (combo->itemData(i, Qt::UserRole).toInt() == static_cast<int>(imported.articulation)) {
+      combo->setCurrentIndex(i);
+      break;
+    }
+  }
+}
+
+std::vector<std::string> InstrumentMappingDialog::targetBankListingForCheck() const {
+  std::vector<std::string> out;
+  char buf[768];
+  std::snprintf(buf, sizeof(buf),
+                "target-bank: mode=%d driver='%s' articulation(s)=%d rows=%zu imported=%d",
+                targetBankOutput_ ? 1 : 0, targetDriverTitle_.c_str(), targetBankArticulationCount(),
+                combos_.size(), importedSampleCount_);
+  out.push_back(buf);
+  if (!targetBankOutput_) {
+    out.push_back("target-bank: NOT in target-bank mode (the OUTPUT column is the FF7 catalogue)");
+    return out;
+  }
+  if (!combos_.empty() && combos_.begin()->second != nullptr) {
+    QComboBox* combo = combos_.begin()->second;
+    // EVERY ITEM, because the check asserts WHICH bank the column lists - "a known FF4 name is present and a
+    // FF7-only name is not" is a property of the whole list, and the first few entries cannot show it.
+    std::string labels;
+    for (int i = 0; i < combo->count(); ++i) {
+      if (!labels.empty()) labels += " | ";
+      labels += combo->itemText(i).toStdString();
+    }
+    std::string listLine = "target-bank output list: " + std::to_string(combo->count()) + " item(s); first: " +
+                           labels;
+    out.push_back(std::move(listLine));
+    const bool hasImport = combo->count() > 0 &&
+                           combo->itemData(combo->count() - 1, Qt::UserRole).toInt() == kImportFromInput;
+    out.push_back(std::string("target-bank import choice: ") +
+                  (hasImport ? "present (last item)" : "MISSING"));
+  }
+  for (const auto& entry : combos_) {
+    const int snesId = entry.first;
+    const std::optional<int> chosen = chosenProgramFor(snesId);
+    const auto label = rowLabels_.find(snesId);
+    std::snprintf(buf, sizeof(buf), "target-bank row %d: input='%s' output='%s' value=%d", snesId,
+                  label != rowLabels_.end() ? label->second.toStdString().c_str() : "?",
+                  entry.second == nullptr ? "?" : entry.second->currentText().toStdString().c_str(),
+                  chosen.has_value() ? *chosen : -999);
+    out.push_back(buf);
+  }
+  return out;
+}
+
+std::vector<std::string> InstrumentMappingDialog::importFromInputForCheck(int snesId) {
+  std::vector<std::string> out;
+  const int before = targetBankArticulationCount();
+  performImportFromInput(snesId);
+  const int after = targetBankArticulationCount();
+  char buf[768];
+  std::snprintf(buf, sizeof(buf),
+                "target-bank import: row=%d articulation(s) %d -> %d, imported=%d%s", snesId, before, after,
+                importedSampleCount_, lastImportError_.empty() ? "" : " FAILED");
+  out.push_back(buf);
+  if (!lastImportError_.empty()) out.push_back("target-bank import error: " + lastImportError_);
+  const std::optional<int> chosen = chosenProgramFor(snesId);
+  std::snprintf(buf, sizeof(buf), "target-bank import: row value now %d (bank articulation count %d)",
+                chosen.has_value() ? *chosen : -999, after);
+  out.push_back(buf);
+  return out;
 }
 
 // WHERE THE AUDITION PLAYS, AND WHEN THE GATED CHECK RUNS.
@@ -2044,12 +2238,32 @@ QString& psfSavePathOverride() {
   static QString path;
   return path;
 }
+// THE SPC WRITER'S DRIVER-BASE PICKER, answered by a check run exactly like the save picker above it.
+QString& spcDriverBaseOverride() {
+  static QString path;
+  return path;
+}
+// WHICH PICKERS WERE ANSWERED, IN THE ORDER THEY WERE ANSWERED. Appended where the override is CONSUMED,
+// so it records the interactive route's real order - never an order a test asserts from outside it.
+std::vector<std::string>& exportPickerOrder() {
+  static std::vector<std::string> order;
+  return order;
+}
 }  // namespace
 
 void setSavePathOverrideForCheck(QString path) { psfSavePathOverride() = std::move(path); }
 
+void setDriverBaseOverrideForCheck(QString path) { spcDriverBaseOverride() = std::move(path); }
+
+std::vector<std::string> exportPickerOrderForCheck() { return exportPickerOrder(); }
+
+void clearExportPickerOrderForCheck() { exportPickerOrder().clear(); }
+
 QString choosePsfSavePath(QWidget* parent, const QString& sourcePath, const QString& suggestedName) {
-  if (!psfSavePathOverride().isEmpty()) return psfSavePathOverride();
+  if (!psfSavePathOverride().isEmpty()) {
+    exportPickerOrder().push_back("save");
+    return psfSavePathOverride();
+  }
   const QFileInfo info(sourcePath);
   const QString suggested = info.absolutePath() + QLatin1Char('/') + suggestedName;
   // AUDIT UI-09: use the same catalogued title/filter and the same instance dialog helper as every other
@@ -2070,11 +2284,33 @@ QString choosePsfSavePath(QWidget* parent, const QString& sourcePath, const QStr
 // file every player would misread). Same instance-dialog helper and same check override as the PSF picker,
 // so `--export-psf-dialog` drives this path too.
 QString chooseSpcSavePath(QWidget* parent, const QString& suggestedName) {
-  if (!psfSavePathOverride().isEmpty()) return psfSavePathOverride();
+  if (!psfSavePathOverride().isEmpty()) {
+    exportPickerOrder().push_back("save");
+    return psfSavePathOverride();
+  }
   QString chosen;
   const QString filter = fileFilter(locText("io.filter.spc"), QStringLiteral("*.spc"));
   if (!chooseSaveFile(parent, locText("io.title.exportSpc"), filter, QStringLiteral("spc"), suggestedName,
                       chosen)) {
+    return {};
+  }
+  return chosen;
+}
+
+// THE DRIVER BASE THE SPC WRITERS FOLLOW (docs/87 §1), asked for BEFORE the save picker.
+//
+// This is the dialog the user saw AFTER the save dialog - "it doesn't save a file it then reopens another
+// file dialogue box and then tries to open a file" - and it is an OPEN picker, so the order matters: base
+// first, then where to write. The title is the catalogue's `io.title.driverBase` (the same sentence the
+// writer's own fallback used) and the filter is the SPC snapshot one, because a driver base IS a `.spc`.
+QString chooseSpcDriverBasePath(QWidget* parent, const QString& startDir) {
+  if (!spcDriverBaseOverride().isEmpty()) {
+    exportPickerOrder().push_back("base");
+    return spcDriverBaseOverride();
+  }
+  QString chosen;
+  const QString filter = fileFilter(locText("io.filter.spc"), QStringLiteral("*.spc"));
+  if (!chooseOpenFile(parent, locText("io.title.driverBase"), filter, chosen, startDir)) {
     return {};
   }
   return chosen;

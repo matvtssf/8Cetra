@@ -4,7 +4,17 @@
 #include "akseq/base/debug_env.h"  // debugEnv: the gated ring-out check
 #include "akseq/chip/spu_adsr.h"
 #include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
+#include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
 #include "akseq/edit/effect_lanes.h"
+
+// THE TARGET BAKE'S RULE FILES (`target_bake.cpp` + `target_bake_ff{4,5,6}.cpp`) belong to the FF4/FF5/FF6
+// encoder workstream and are being written against `target_bake.h`, which is already in the tree. The
+// header's TYPES are used by this file either way; only the CALL is gated, so the tree never references a
+// declared-but-unimplemented symbol. Switch this to 1 when the rule files and their CMake entry land.
+#define AKSEQ_PLAYBACK_TARGET_BAKE_LINKED 1
+#if AKSEQ_PLAYBACK_TARGET_BAKE_LINKED
+#include "akseq/play/target_bake.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -772,6 +782,79 @@ std::string Playback::debugSandboxEffectsSummary() {
   return sandboxPlayer_->effectsDebugSummary();
 }
 
+std::string Playback::debugSandboxAllocation() {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return "(no sandbox player)";
+  return sandboxPlayer_->allocationPolicy() == akseq::config::ChannelAllocation::LowestPriority
+             ? "LowestPriority"
+             : "OneToOne";
+}
+
+int Playback::debugSandboxVoiceCount() {
+  std::lock_guard<std::mutex> lock(sandboxMutex_);
+  if (sandboxPlayer_ == nullptr) return 0;
+  return static_cast<int>(sandboxPlayer_->voiceCount());
+}
+
+std::string Playback::debugLiveAllocation() const {
+  if (player_ == nullptr) return "(no player)";
+  return player_->allocationPolicy() == akseq::config::ChannelAllocation::LowestPriority
+             ? "LowestPriority"
+             : "OneToOne";
+}
+
+int Playback::debugLiveVoiceCount() const {
+  if (player_ == nullptr) return 0;
+  return static_cast<int>(player_->voiceCount());
+}
+
+int Playback::debugRenderLivePeak(int frames) {
+  if (frames <= 0 || player_ == nullptr) return 0;
+  // SAFETY, and it is the whole reason this hook exists as a separate call: the device callback renders
+  // this Player ONLY while `playing_` is true (or while a ring-out tail is being heard), so refuse to
+  // render here in those states - a check must never race the audio thread. An idle loaded Player (the
+  // state a headless check measures after a load or a target change) is safe to render on this thread.
+  if (playing_.load(std::memory_order_relaxed) || tailActive_.load(std::memory_order_relaxed)) return -1;
+  std::vector<std::int16_t> buffer(static_cast<std::size_t>(frames) * 2, 0);
+  player_->render(buffer.data(), static_cast<std::size_t>(frames));
+  int peak = 0;
+  for (const std::int16_t sample : buffer) {
+    peak = std::max(peak, std::abs(static_cast<int>(sample)));
+  }
+  return peak;
+}
+
+std::string Playback::debugLiveBakeSummary() const {
+  std::string out = "target=" + playbackTargetDriverId_ + " source=" + playbackSourceDriverId_ +
+                    " baked=" + (bakeReport_.baked ? "yes" : "no");
+  if (bakeReport_.baked) {
+    out += " drums=" + std::to_string(bakeReport_.drumHitsBaked) +
+           " drumUnmapped=" + std::to_string(bakeReport_.drumHitsUnmapped) +
+           " adsr=" + std::to_string(bakeReport_.adsrEventsBaked) +
+           " releaseKept=" + std::to_string(bakeReport_.adsrReleaseKept) +
+           " slurToPitch=" + std::to_string(bakeReport_.slursToPitchShift) +
+           " legatoDropped=" + std::to_string(bakeReport_.legatoDropped) +
+           " tremoloToVolume=" + std::to_string(bakeReport_.tremoloBakedToVolume) +
+           " dropped=" + std::to_string(bakeReport_.droppedEvents) +
+           " tracks=" + std::to_string(bakedTracks());
+  }
+  return out;
+}
+
+int Playback::bakedTracks() const {
+  return playbackSequence_ == nullptr ? 0
+                                      : static_cast<int>(playbackSequence_->tracks.size());
+}
+
+std::size_t Playback::bakedBankArticulations() const {
+  return bakedBank_ == nullptr ? 0u : bakedBank_->articulationCount();
+}
+
+void Playback::setPlaybackTarget(std::string targetDriverId, std::string sourceDriverId) {
+  playbackTargetDriverId_ = std::move(targetDriverId);
+  playbackSourceDriverId_ = std::move(sourceDriverId);
+}
+
 std::string Playback::debugLiveEffectsSummary() const {
   if (player_ == nullptr) return "(no player)";
   return player_->effectsDebugSummary();
@@ -981,10 +1064,70 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // FF7 is one-to-one. The shell sets this from the session driver before calling load.
   options.allocation = allocation_;
   options.reservedVoiceCursor = reservedVoiceCursor_;
+  options.hardwareVoices = hardwareVoices_;
 
-  player_ = std::make_unique<akseq::play::Player>(seq, options);
+  // ---- THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report) ------
+  //
+  // LOAD IS THE FUNNEL EVERY PATH GOES THROUGH (open, a reverb reload, an output-target change), so the
+  // target's own conversion is applied HERE, on a COPY: the shell's editing model is never mutated, and
+  // every load path gets the same treatment without touching each one.
+  //
+  // Three facts come from the target, and only for an ff4/ff5/ff6 target:
+  //   * the BAKE (`bakeForTargetDriver`): drums as sequences, ADSR folded into the instrument envelope,
+  //     slur/legato/tremolo per that driver's own command set (docs/87 Section 5; another workstream's
+  //     rules). A same-game model and a non-SNES target answer `baked=false`;
+  //   * the ECHO: `reverbToEcho` for a foreign source (FF7/FF8/FF9/NES); a real FF4/FF5/FF6 capture keeps
+  //     its own snapshot registers, which are the authority. The PS1 reverb never runs for these targets -
+  //     the Player's echo path replaces it whenever `snesEcho.present`;
+  //   * the VOICE COUNT, already forwarded above as `hardwareVoices_` (8 for the S-DSP).
+  // ff7/ff8/ff9 take none of this: `playbackSequence_` stays null and the Player is built from the caller's
+  // sequence exactly as before, which is what keeps those paths byte-identical.
+  playbackSequence_.reset();
+  bakedBank_.reset();
+  bakeReport_ = akseq::play::TargetBakeReport{};
+  const bool snesPlaybackTarget = playbackTargetDriverId_ == "ff4" ||
+                                  playbackTargetDriverId_ == "ff5" ||
+                                  playbackTargetDriverId_ == "ff6";
+  std::shared_ptr<const akseq::play::AkaoBank> playerBank = bank_;
+  if (snesPlaybackTarget) {
+#if AKSEQ_PLAYBACK_TARGET_BAKE_LINKED
+    // THE BAKE, ON THE COPY. `bakeForTargetDriver` itself skips a same-game pair, but the gate is also
+    // checked here so the rule files are not even entered for a native SNES document.
+    if (playbackSourceDriverId_ != playbackTargetDriverId_) {
+      akseq::play::TargetBakeResult baked = akseq::play::bakeForTargetDriver(
+          seq, bank_, playbackTargetDriverId_, playbackSourceDriverId_);
+      if (baked.report.baked) {
+        bakeReport_ = baked.report;
+        playbackSequence_ =
+            std::make_shared<const akseq::codec::akao::Sequence>(std::move(baked.sequence));
+        if (baked.bank != nullptr && !baked.bank->empty()) {
+          bakedBank_ = baked.bank;
+          playerBank = baked.bank;
+        }
+      }
+    }
+#endif
+    akseq::codec::akao::Sequence prepared = playbackSequence_ != nullptr ? *playbackSequence_ : seq;
+    // ECHO: the bake never touches `snesEcho` (`target_bake.h` states that as the contract) - the header's
+    // own echo settings are this module's job, and they must be the TARGET's, never the PS1 reverb's.
+    if (!prepared.snesEcho.present) {
+      const akseq::codec::snes::ReverbToEchoResult converted =
+          akseq::codec::snes::reverbToEcho(prepared, playbackTargetDriverId_);
+      if (converted.echo.present) prepared.snesEcho = converted.echo;
+    }
+    playbackSequence_ =
+        std::make_shared<const akseq::codec::akao::Sequence>(std::move(prepared));
+    options.bank = playerBank;
+  }
+
+  player_ = std::make_unique<akseq::play::Player>(
+      playbackSequence_ != nullptr ? *playbackSequence_ : seq, options);
   renderTarget_.self = this;
   renderTarget_.player = player_.get();
+  // THE BANK THE PLAYER ACTUALLY HOLDS. A bake may return a modified bank (FF4's GAIN envelopes are
+  // written into a copy, target_bake.h); the transport and a later reload must describe and hand back THAT
+  // bank, not the caller's pre-bake pointer.
+  if (snesPlaybackTarget && playerBank != nullptr) bank_ = playerBank;
   // NAMED FOR WHAT IS ACTUALLY PLAYING. `Player::bankName()` answers "FF7 sample bank" whenever it holds
   // any bank, and it cannot know about an override, so the replacement names itself here instead of
   // letting the transport claim the FF7 bank is playing when it is not.

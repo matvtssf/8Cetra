@@ -22,6 +22,7 @@
 #include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/play/target_bake.h"  // TargetBakeReport: what the loaded Player's bake did
 
 #include <cstdint>
 #include <future>
@@ -155,7 +156,28 @@ class Playback {
   // Set from the OUTPUT driver, never from song content: true for FF9, false for FF7 and FF8 (FF8 does not
   // use the mechanism; its identically numbered ops have no retail use). Needs a reload to take effect.
   void setReservedVoiceCursor(bool on) { reservedVoiceCursor_ = on; }
+  // THE SELECTED DRIVER'S OWN HARDWARE VOICE COUNT (8 for the S-DSP, 24 for the PlayStation SPU; 0 means
+  // the chip's full count). Set from the output driver's budget.channels before a load, exactly like the
+  // allocation policy, and forwarded to PlayerOptions::hardwareVoices (the user's 1:1/8-voice report).
+  void setHardwareVoices(unsigned voices) { hardwareVoices_ = voices; }
+  [[nodiscard]] unsigned hardwareVoices() const { return hardwareVoices_; }
   [[nodiscard]] akseq::config::ChannelAllocation channelAllocation() const { return allocation_; }
+  // THE SELECTED OUTPUT DRIVER'S PLAYBACK COPY (the user's 2026-10-18 driver-fidelity report).
+  //
+  // The shell sets BOTH ids from the output target before a load: what the session is TARGETING and what
+  // the document CAME FROM. `load` uses them to prepare the Player: a SNES writer bakes the model
+  // (`bakeForTargetDriver`, another workstream's rules) and gives it the target's own S-DSP echo
+  // (`codec::snes::reverbToEcho` for a foreign source; a same-game snapshot's echo is the authority) and
+  // the target's hardware voice count. The EDITING model is never mutated; the prepared copy is kept in
+  // `playbackSequence_` so the transport/VU and the headless checks read what is actually playing.
+  void setPlaybackTarget(std::string targetDriverId, std::string sourceDriverId);
+  [[nodiscard]] std::string playbackTargetDriver() const { return playbackTargetDriverId_; }
+  [[nodiscard]] std::string playbackSourceDriver() const { return playbackSourceDriverId_; }
+  // The prepared sequence's track count (0 when the Player was built from the caller's sequence unchanged)
+  // and the bank's articulation count. Read by a check so "the bake ran" is a number rather than an
+  // inference from two models happening to be equal.
+  [[nodiscard]] int bakedTracks() const;
+  [[nodiscard]] std::size_t bakedBankArticulations() const;
   // DYNAMIC-ENGAGEMENT STATE for the VU meters, forwarded from the Player: per-voice status (engaged,
   // live level, the track it serves, steals), the voice a track currently holds, and the notes the
   // allocator had to drop. Lock-free reads of the audio thread's published state, like the mask above.
@@ -364,6 +386,32 @@ class Playback {
   // "the model carries no echo" apart from "the echo is present but never audible" - the user's "the preview
   // sandbox ... is not playing the echo" report needs those separated before a fix is chosen.
   [[nodiscard]] std::string debugSandboxEffectsSummary();
+  // A CHECK HOOK: the CHANNEL-ALLOCATION POLICY the currently-playing sandbox preview's Player was built
+  // with ("OneToOne" / "LowestPriority"), or "(no sandbox player)". The preview Player is constructed by
+  // the shell from the SELECTED output driver, so this is how a check proves the selection reached the
+  // Player's allocator instead of being a label on a combo box: the output driver IS its allocation policy
+  // (docs/83 §3), and FF8/FF9 targets must preview with the dynamic, staggered voice assignment.
+  [[nodiscard]] std::string debugSandboxAllocation();
+  // A CHECK HOOK: how many tracks the sandbox Player runs (the one-to-one signal clipped to the target's
+  // hardware voice count), so "SNES music is eight voices, not twenty-four" is a number.
+  [[nodiscard]] int debugSandboxVoiceCount();
+  // The same three for the LOADED song's Player, plus a bounded render so the effect account can be read
+  // after the music has actually been through the mixer (the user's driver-fidelity report is about loaded
+  // playback as much as about the preview):
+  //   * `debugLiveAllocation` - the Player's own policy, "OneToOne"/"LowestPriority";
+  //   * `debugLiveVoiceCount` - the tracks the Player runs after the target's hardware-voice clamp;
+  //   * `debugRenderLivePeak` - render `frames` on THIS thread and return the peak, or -1 when the transport
+  //     is playing/ringing (the device thread owns the Player then, and a check must never race it).
+  [[nodiscard]] std::string debugLiveAllocation() const;
+  [[nodiscard]] int debugLiveVoiceCount() const;
+  // The hardware voice count the loaded Player was built with (the target's budget.channels; 8 for a SNES
+  // target). Read separately from the Player's track count so "one voice per track OVER EIGHT VOICES" can
+  // be asserted as two independent numbers.
+  [[nodiscard]] unsigned debugLiveHardwareVoices() const noexcept { return hardwareVoices_; }
+  [[nodiscard]] int debugRenderLivePeak(int frames);
+  // WHAT THE TARGET BAKE DID for the loaded Player ("bake=off target=ff7 source=ff7", or the report's counts
+  // and the prepared track count). Read by a check so an unbaked reload cannot masquerade as a baked one.
+  [[nodiscard]] std::string debugLiveBakeSummary() const;
   // The same for the loaded song's Player, so a preview can be compared with the transport that plays it.
   [[nodiscard]] std::string debugLiveEffectsSummary() const;
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
@@ -533,6 +581,18 @@ class Playback {
   // The session driver's channel-allocation policy, applied to the Player on the next load (docs/83 §3).
   akseq::config::ChannelAllocation allocation_ = akseq::config::ChannelAllocation::OneToOne;
   bool reservedVoiceCursor_ = false;
+  unsigned hardwareVoices_ = 0;
+  // THE TARGET THE SESSION IS PREPARING PLAYBACK FOR, and the provenance of the loaded document. Written
+  // by the shell from the output-target resolution, READ IN `load` (the one funnel every load path goes
+  // through), never by the editor.
+  std::string playbackTargetDriverId_ = "ff7";
+  std::string playbackSourceDriverId_ = "ff7";
+  // THE PREPARED COPY HANDED TO THE PLAYER, when the target needed one (a SNES writer). Null for
+  // ff7/ff8/ff9, whose Player is built from the caller's sequence exactly as before - that is what keeps
+  // the PS1 paths byte-identical.
+  std::shared_ptr<const akseq::codec::akao::Sequence> playbackSequence_;
+  std::shared_ptr<const akseq::play::AkaoBank> bakedBank_;
+  akseq::play::TargetBakeReport bakeReport_;
   std::uint64_t mutedMask_ = 0;
   std::string status_ = "audio not started";
   std::string bankName_ = "preview";

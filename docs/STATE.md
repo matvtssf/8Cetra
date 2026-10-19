@@ -173,6 +173,20 @@ preview's echo is present, enabled AND audible (FF4/FF5/FF6 all `audible≈58-61
 four preview branches, and the FF5 ROM route's echo provenance is retagged so an export keeps the user's own
 snapshot DSP block instead of a synthesised filter. Full ctest 110/110, selftest bar 10/10.
 
+**The driver-fidelity round (2026-10-18, second review; docs/88).** The user's report that the sequencer was
+"acting like a PlayStation driver rather than a Super Nintendo driver" had a concrete cause: the FF4/FF5/FF6
+rows in `config/driver.h` carried `ChannelAllocation::LowestPriority`, so SNES music was allocated across the
+PSX engine's 24 voices. They are now `OneToOne`; `PlayerOptions::hardwareVoices` (8 from the driver's own
+budget) caps one-to-one playback, so a converted 16-track FF7 song under a SNES target sounds the same eight
+tracks its `.spc` would carry (`--selftest-ui`: `allocation=lowest player=lowest` → `allocation=onetoone
+player=onetoone`). Reverb→echo conversion per game landed earlier in the round (`reverbToEcho`, 154 checks);
+the VU leaking-pixel defect is fixed and measured at 3,648 → 0 off-cell pixels; the preview now follows the
+selected driver; the Export modal says SPC and SPC export opens one Save As dialog; a ROM's own writer is its
+default target (commit `cf9b870`); and FF7→FF6 looped songs export (88/90 FF7 corpus). In flight for the
+remaining driver-fidelity asks: `bakeForTargetDriver` per-driver rules (drums as sequences, FF4 ADSR→GAIN,
+slur→pitch, legato dropped, tremolo→volume), mapping the modal into the target bank with "Import from input",
+loaded-playback echo, and embedded supplied bases so the user is never asked for a `.spc`.
+
 ## Verification bar
 
 AGENTS.md §7 is the contract: zero warnings in `ui/`, every ctest listed by `ctest -N` green (every `gate_`

@@ -340,8 +340,15 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // entry from a placeholder (see `supportedEntriesAreHonest`). Nothing about the STATUS gates the import:
     // the ROM path sets `driverId_ = "ff4"` on its own, which is exactly why the wrong status could sit here
     // unnoticed for so long.
+    // THE ALLOCATION IS `OneToOne`, NOT `LowestPriority`, AND THIS WAS THE USER'S 2026-10-18 REPORT:
+    // "In Final Fantasy IV, V, VI, and VII the VU meters should be 1:1 for tracks to VU hardware meters.
+    // They're not. I'm seeing playback voices on channels higher than 8 for the SNES music." The SPC700 has
+    // eight voices and the V1/V3/V4 drivers map track N onto voice N — there is no priority allocator on this
+    // family (that is FF8's/FF9's mechanism, docs/78/82). `LowestPriority` here made the Player hand the eight
+    // tracks to any of the PlayStation engine's 24 voices, which is exactly what the user heard and saw. The
+    // row is data the Player reads, so the value must say what the hardware does.
     {"ff4", "driver.title.ff4", AkaoVersion::SnesV1, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
 
     // FF5 IS `Current` NOW, and the entry's own numbers were already right.
     //
@@ -368,7 +375,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // "SNES AKAO V1/V3/V4" at each site -- which is exactly how an FF5 ROM came to read "SNES AKAO V1".
     // The user, 2026-10-14: "The akao version field needs to be updated for FF1/2/3/4/5/6/7."
     {"ff5", "driver.title.ff5", AkaoVersion::SnesV3, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
 
     // FF6 IS `Current` NOW, and the entry's numbers were already right for the same reason FF5's are:
     // eight SPC700 voices, 64 KiB of ARAM, and eight tracks because the V4 header is eight pointers.
@@ -384,7 +391,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // section 1). FF6 and FF5 keep their own enumerators, so a comparison across the two families is not
     // silently meaningful -- `akaoVersionFamily` is the predicate that says which family a value is in.
     {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
-     ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
 };
 
 // The driver this build implements. Named once, so the fallback cannot differ between the New Song

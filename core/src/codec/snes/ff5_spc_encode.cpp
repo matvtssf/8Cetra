@@ -12,7 +12,9 @@
 //   * the song's tempo state at `dp $7C/$7D` (`kFf5TempoDp`) so an EDITED tempo is honoured;
 //   * the S-DSP echo registers the model carries (`SnesEchoState`), when `writeEchoState` AND that state
 //     is an exact snapshot capture (a state reconstructed from corpus defaults keeps the base's own
-//     block — see `echoStateIsSnapshotDerived`);
+//     block — see `echoStateIsSnapshotDerived`); a model with NO S-DSP state is a PlayStation source, and
+//     its own reverb is converted to FF5's measured hardcoded echo instead (`reverbToEcho`, docs/87
+//     section 4: EDL 5, EFB 0x64, identity FIR set 0, EVOL from its 0xEA depth);
 //   * the ID666 title from `options.title` (and game title from `options.gameTitle`).
 //
 // THE ENCODER IS THE INVERSE OF `akao_snes_v3_convert.cpp` (FF5 -> FF7), which is itself an inversion of
@@ -76,6 +78,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"  // probeFf5Spc, FF5 tables/classes/constants
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // the documented lengths and the tempo law
 #include "akseq/codec/snes/akao_snes_v3_rom.h"  // kFf5RomSongs: the fixed ARAM song base
+#include "akseq/codec/snes/reverb_to_echo.h"  // PS1 reverb -> FF5's hardcoded echo (docs/87 section 4)
 
 #include <algorithm>
 #include <array>
@@ -570,6 +573,13 @@ struct Ff5Encoder {
   }
 
   // The S-DSP's EVOL byte back from the player-range reverb depth the converter wrote (a * 10240 / 127).
+  //
+  // THE UNITS ARE THE DECODER'S, and the doc conflict is recorded. FF5's `$F5` EchoVolume takes ONE
+  // operand; docs/44 section 5.2 and docs/77 section 1 say the driver HALVES it (operand >> 1), i.e.
+  // a 0..255 operand, while the decoder (`akao_snes_v3_convert.cpp` case 0xF5) reads the operand as a
+  // 0..127 EVOL (`depth = operand * 10240 / 127`). The decoder wins here, as `reverb_to_echo.h` records,
+  // so this search returns the operand whose decoder-depth is the model's depth; for a PS1-sourced
+  // depth it is the same `lround(depth * 127 / 10240)` the converted static EVOL uses.
   [[nodiscard]] static std::uint8_t invertEchoVolume(int depth) {
     int best = 0;
     int bestError = std::numeric_limits<int>::max();
@@ -1733,6 +1743,37 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
     out.setDsp(0x6C, static_cast<std::uint8_t>(echo.enabled ? (flg & ~0x20u) : (flg | 0x20u)));
   }
 
+  // 6b. THE PS1 REVERB -> FF5'S HARDCODED ECHO (the user's 2026-10-18 request; docs/87 section 4).
+  //     A model with `snesEcho.present == false` is a PlayStation source: its `0xC2`/`0xEA` reverb is
+  //     converted to FF5's measured house echo (EDL 5 = 80 ms, EFB 0x64, identity FIR set 0, EVOL from
+  //     the loudest 0xEA depth; docs/44 section 5.2.1). A song that never used reverb returns no state
+  //     and keeps the base's DSP block exactly as before, because a dry PS1 song must not acquire echo.
+  akseq::codec::akao::SnesEchoState convertedEcho;
+  std::vector<std::string> convertedEchoDiagnostics;
+  bool echoConverted = false;
+  if (!echo.present && options.writeEchoState) {
+    const ReverbToEchoResult converted = reverbToEcho(sequence, "ff5");
+    if (converted.report.songUsedReverb) {
+      echoConverted = true;
+      convertedEcho = converted.echo;
+      convertedEchoDiagnostics = converted.diagnostics;
+      out.setDsp(0x4D, converted.echo.routingMask);  // EON: which voices feed the echo unit
+      out.setDsp(0x2C, converted.echo.volume);       // EVOL left
+      out.setDsp(0x3C, converted.echo.volume);       // EVOL right (the drivers write L == R)
+      out.setDsp(0x7D, static_cast<std::uint8_t>(converted.echo.delay & 0x0F));  // EDL, 16 ms units
+      out.setDsp(0x0D, static_cast<std::uint8_t>(converted.echo.feedback & 0x7F));  // EFB
+      for (int tap = 0; tap < 8; ++tap) {
+        out.setDsp(static_cast<std::uint8_t>(0x0F + 0x10 * tap),
+                   converted.echo.fir[static_cast<std::size_t>(tap)]);
+      }
+      // FLG bit 5 disables echo WRITES, so an enabled state clears it; the other FLG bits are the
+      // base's (soft reset, mute, noise clock).
+      const std::uint8_t flg = out.dspReg(0x6C);
+      out.setDsp(0x6C, static_cast<std::uint8_t>(converted.echo.enabled ? (flg & ~0x20u)
+                                                                       : (flg | 0x20u)));
+    }
+  }
+
   // 7. THE CONTAINER FIELDS THE CALLER OWNS.
   if (!options.title.empty()) out.setTitle(options.title);
   std::vector<std::uint8_t> bytes = out.toBytes();
@@ -1815,6 +1856,15 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
         hex4(echo.routingMask) + ", EVOL " + dec(echo.volume) + ", EDL " + dec(echo.delay) +
         " x 16 ms, EFB " + dec(echo.feedback) + ", eight FIR taps, FLG bit 5 " +
         (echo.enabled ? "cleared" : "set") + "); source: " + echo.source);
+  } else if (echoConverted) {
+    for (const std::string& line : convertedEchoDiagnostics) result.diagnostics.push_back(line);
+    result.diagnostics.push_back(
+        "FF5 output: S-DSP echo registers written from the PS1 REVERB CONVERSION (EON " +
+        hex4(convertedEcho.routingMask) + ", EVOL " + dec(convertedEcho.volume) + ", EDL " +
+        dec(convertedEcho.delay) + " x 16 ms, EFB " + dec(convertedEcho.feedback) +
+        ", eight FIR taps, FLG bit 5 " + (convertedEcho.enabled ? "cleared" : "set") +
+        "); the model is a PlayStation source (no S-DSP state of its own), so FF5's measured hardcoded "
+        "echo replaces the base snapshot's unrelated registers (docs/44 section 5.2.1, docs/87 section 4)");
   } else if (echo.present && options.writeEchoState) {
     result.diagnostics.push_back(
         "FF5 output: echo: the model's SnesEchoState is NOT a snapshot capture (source: \"" +

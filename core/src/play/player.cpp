@@ -191,10 +191,24 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // `OneToOne` (FF7) keeps the old clamp to the voice count: that driver sounds one static channel per
   // track, so track 25 has no channel to own. The user's instruction is exactly this distinction —
   // "we need to ensure that we use the dynamic channel priority ... keeping the tracks".
+  //
+  // AND THE DRIVER'S OWN VOICE COUNT CAPS THE ONE-TO-ONE CASE (the user's 2026-10-18 report: an SNES target
+  // must sound like the S-DSP's eight voices, not the PlayStation's 24). A converted 16-track FF7 song played
+  // with an FF4/FF5/FF6 target therefore sounds its first eight tracks — the same eight the exported `.spc`
+  // would carry — and the strip's red 9-24 cells say which ones are not sounded.
+  const std::size_t hardwareVoiceCeiling =
+      options.hardwareVoices > 0
+          ? std::min<std::size_t>(static_cast<std::size_t>(options.hardwareVoices), chip::spu::kVoiceCount)
+          : chip::spu::kVoiceCount;
+  // KEPT FOR THE SECOND-VOICE PATHS. `trackCeiling` below clamps the TRACKS; the 0xF4 overlay layer and
+  // the 0xF8 alternate voice are allocated by their own mechanisms in `apply`/the render and must be
+  // clamped to the same ceiling, or a converted FF7 song under an FF4/FF5/FF6 target still keys the
+  // PlayStation engine's voices 8..23 that the S-DSP does not have.
+  hardwareVoiceCeiling_ = hardwareVoiceCeiling;
   const std::size_t trackCeiling =
       allocationPolicy_ == config::ChannelAllocation::LowestPriority
           ? static_cast<std::size_t>(codec::akao::kMaxModelTracks)
-          : chip::spu::kVoiceCount;
+          : hardwareVoiceCeiling;
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), trackCeiling);
   tracks_ = trackCount;
   modulation_.assign(trackCount, Modulation{});
@@ -299,7 +313,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         break;
       }
     }
-    if (hasAlt && nextAltVoice < chip::spu::kVoiceCount) {
+    if (hasAlt && nextAltVoice < hardwareVoiceCeiling_) {
       alternateVoiceOfTrack_[t] = static_cast<std::uint8_t>(nextAltVoice++);
     }
   }
@@ -1881,6 +1895,10 @@ std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
 // ---- THE OVERLAY LAYER (0xF4): allocation, and the balance gain --------------------------------------
 
 bool Player::voiceIsFree(std::size_t voice) const noexcept {
+  // A VOICE THE OUTPUT TARGET DOES NOT HAVE IS NEVER FREE. This is the one gate that keeps the 0xF4
+  // overlay layer out of the PlayStation engine's voices 8..23 when the session's target is an S-DSP
+  // (user's 2026-10-18 report: playback voices above 8 for FF4/FF5/FF6-targeted songs).
+  if (voice >= hardwareVoiceCeiling_) return false;
   // A PRIMARY ONLY OCCUPIES ITS VOICE ONCE IT HAS BEEN CLAIMED - see the header. Counting every track's
   // static index here is what put the layers at 15..19 instead of the measured 5..9.
   for (std::size_t i = 0; i < voiceOfTrack_.size() && i < primaryAssigned_.size(); ++i) {
@@ -1941,7 +1959,7 @@ bool Player::allocateDynamicVoice(std::size_t track) noexcept {
   // FE 10 cursor and can neither allocate from nor steal the reserved block below it (docs/82 §82.2.8).
   const std::size_t start = dynamicScanStart(track);
   std::size_t chosen = chip::spu::kVoiceCount;
-  for (std::size_t v = start; v < chip::spu::kVoiceCount; ++v) {
+  for (std::size_t v = start; v < hardwareVoiceCeiling_; ++v) {
     if (voiceIsSecondary(v)) continue;
     if (((dynamicHeld_ >> v) & 1u) != 0u) continue;  // the driver's 0x7FFF stamp for this pass
     if (chip_.voices[v].envelope.level == 0) {
@@ -1956,7 +1974,7 @@ bool Player::allocateDynamicVoice(std::size_t track) noexcept {
   bool stolen = false;
   if (chosen >= chip::spu::kVoiceCount) {
     std::int32_t best = 0x7FFF;
-    for (std::size_t v = start; v < chip::spu::kVoiceCount; ++v) {
+    for (std::size_t v = start; v < hardwareVoiceCeiling_; ++v) {
       if (voiceIsSecondary(v)) continue;
       if (((dynamicHeld_ >> v) & 1u) != 0u) continue;
       const std::int32_t priority = chip_.voices[v].envelope.level;
@@ -2346,7 +2364,7 @@ void Player::apply(const Cue& cue) noexcept {
   // so claiming there would reserve 0..14 and reproduce the very arrangement that was measured wrong.
   // IN ONETOONE MODE ONLY: a LowestPriority session allocates every onset through the measured rule below.
   if (!dynamic && cue.kind == CueKind::NoteOn && !primaryAssigned_[cue.track]) {
-    for (std::size_t v = 0; v < chip::spu::kVoiceCount; ++v) {
+    for (std::size_t v = 0; v < hardwareVoiceCeiling_; ++v) {
       if (voiceIsFree(v)) {
         voiceOfTrack_[cue.track] = static_cast<std::uint8_t>(v);
         break;
@@ -2469,10 +2487,10 @@ void Player::apply(const Cue& cue) noexcept {
         // shows, and it is the correct hardware answer rather than a fallback.
         const std::size_t preferred = static_cast<std::size_t>(voiceOfTrack_[cue.track]) + 1;
         int chosen = -1;
-        if (preferred < chip::spu::kVoiceCount && voiceIsFree(preferred)) {
+        if (preferred < hardwareVoiceCeiling_ && voiceIsFree(preferred)) {
           chosen = static_cast<int>(preferred);
         } else {
-          for (std::size_t v = 0; v < chip::spu::kVoiceCount; ++v) {
+          for (std::size_t v = 0; v < hardwareVoiceCeiling_; ++v) {
             if (voiceIsFree(v)) {
               chosen = static_cast<int>(v);
               break;
@@ -3411,9 +3429,9 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       pendingLayerKey_[t] = -1;
       if (!overlayOnOfTrack_[t]) continue;
       std::size_t layer = overlayVoiceOfTrack_[t];
-      if (layer == kNoOverlayVoice || layer >= chip::spu::kVoiceCount) {
+      if (layer == kNoOverlayVoice || layer >= hardwareVoiceCeiling_) {
         layer = chip::spu::kVoiceCount;
-        for (std::size_t v = 0; v < chip::spu::kVoiceCount; ++v) {
+        for (std::size_t v = 0; v < hardwareVoiceCeiling_; ++v) {
           if (voiceIsFree(v)) {
             layer = v;
             break;

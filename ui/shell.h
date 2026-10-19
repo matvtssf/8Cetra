@@ -70,6 +70,9 @@ namespace akseq::ui {
 // The NES mapper's construction site returns this by pointer; `io_dialogs.h` carries its definition.
 class InstrumentMappingDialog;
 class SongListDialog;
+// The export modal is built by `onExportDialog` and by the `--shot-dialog export` branch; its definition is in
+// `export_dialog.h`.
+class ExportDialog;
 
 // WHERE THE SETTINGS FILE LIVES, in the order it should be looked for. Exposed because `main()` has to read the
 // persisted language BEFORE it constructs the window: every label in the window is resolved at construction, so
@@ -774,6 +777,22 @@ class MainWindow : public QMainWindow {
   // The base is, in order: the loaded document's own snapshot when its game is the target, then the
   // remembered/chosen base (`--driver-base` or the Export dialog's file pick), then a file picker.
   bool exportSpcWithOutputDriver(const QString& driverId, const QString& outPath, QString* error);
+  // THE SPC WRITER'S BASE, RESOLVED BEFORE THE SAVE PICKER (the user's reported two-dialog flow). True when a
+  // usable base already exists - the loaded document's own `.spc` when its game is the target, or a base the
+  // user/`--driver-base` chose earlier - and in that case NO dialog is shown. Otherwise asks for the base
+  // FIRST (`io.title.driverBase`, the unedited snapshot the writer follows), remembers it in
+  // `outputDriverBasePath_`, and returns true. False means the user cancelled the base picker: `error` stays
+  // EMPTY then, per the io cancel convention, so the caller reports a cancel and never a failed export.
+  // This is what makes the interactive route Export -> (maybe base) -> ONE save picker -> file written.
+  bool ensureOutputDriverBase(const QString& driverId, QString* error);
+  // THE EXPORT MODAL'S DRIVER-BASE ROW IS SEEDED BEFORE THE MODAL IS SHOWN (the user: "your exports for SPCs
+  // are open dialogue boxes, not save as dialogue boxes"). The loaded document's own `.spc` - when its game is
+  // the target - or a remembered/`--driver-base` base is put in the row, so pressing OK goes straight to the
+  // Save As picker. The row's Browse button is the only OPEN picker, and it is the user's own click.
+  void seedExportDialogDriverBase(ExportDialog& dialog);
+  // The row's display label for the loaded snapshot: the `.spc` file name, or the song's own label for a
+  // synthesised ROM snapshot. Empty when the load supplied no snapshot.
+  [[nodiscard]] QString loadedSpcSnapshotBaseLabel() const;
   // THE SEQUENCE THE EXPORT WRITES. The export warning modal (the user's "consolidate the tracks as best
   // it can") may replace the model with a consolidated one before a SNES export; this is the one read the
   // writer does, so a consolidation cannot be chosen and then ignored.
@@ -815,6 +834,11 @@ class MainWindow : public QMainWindow {
   // exactly how the dialog path kept a defect the headless path did not have ("the sequence at 0x0 is not
   // inside the song's own overlay"): the two used to be different bodies. This one answers the save
   // picker with `outPath` and runs `exportPsfInteractive`, so the user's path is checkable.
+  //
+  // A `|` in `outPath` answers a SECOND picker, the SPC driver-base one, with the text after it
+  // (`"<out.spc>|<base.spc>"`): both check overrides are then set, so the interactive route runs end to end
+  // and the lines it prints record WHICH PICKER IT ASKED FIRST. That order is the evidence for the fix - the
+  // reported defect was a save picker followed by an OPEN picker.
   [[nodiscard]] std::vector<std::string> psfExportViaDialogForCheck(const QString& outPath);
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
@@ -1142,6 +1166,26 @@ class MainWindow : public QMainWindow {
   void refreshSongListPane();
   void previewPlaySong(int row);
   void stopSongListPreview();
+  // WHICH OUTPUT DRIVER THE PREVIEW IS A PREVIEW OF (docs/83 §3, docs/86).
+  //
+  // THE USER: "When previewing a song and I change the output driver, it doesn't actually sound like the
+  // other output drivers are changing." The preview Player is built by `previewPlaySong`, so the selected
+  // target has to reach THREE properties of that Player: the S-DSP echo in place of the PS1 reverb for an
+  // FF4/FF5/FF6 target, `LowestPriority` channel allocation for an FF8/FF9 target (and FF9's reserved-voice
+  // cursor), and the PS1 reverb for the PS1 targets. This resolves the target: the Song List dialog's LIVE
+  // combo first (so moving the combo and pressing play needs no reopen), then the headless check's seam
+  // value, then the session target. It never writes `pendingOutputDriverId_` - that member is the
+  // instruction for the next LOAD and must not be consumed by a preview.
+  [[nodiscard]] std::string previewOutputDriverFor(int row) const;
+  // The two target-dependent writes. `applyPreviewOutputTarget` mirrors EXACTLY what `applyOutputTarget`
+  // does for a loaded song (allocation + FF9 reserved cursor, and the S-DSP voice ceiling only when the
+  // preview document is a native SNES song); `applyPreviewTargetEffects` swaps the effect vocabulary - the
+  // SNES targets run the S-DSP echo, built by `reverbToEcho` for a model that has only a PS1 reverb preset,
+  // while a model that already carries a snapshot's S-DSP state keeps it.
+  void applyPreviewOutputTarget(akseq::play::PlayerOptions& options,
+                                const akseq::config::MusicSystemDriver* targetDriver,
+                                bool sourceIsSnesNative = false) const;
+  void applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequence, const std::string& targetId);
   // THE EMPTY-STATE PAGE. With no song loaded every tab hides, so the body would be a bare stack widget
   // otherwise; this page says what is missing and where the way in is. It is the stack's page 5.
   QWidget* emptyPage_ = nullptr;
@@ -1272,6 +1316,17 @@ class MainWindow : public QMainWindow {
   bool arrangedOnHostBank_ = false;
   bool isNewSong_ = false;
   bool previewPlaying_ = false;
+  // THE OUTPUT DRIVER THE LAST PREVIEW WAS BUILT FOR, kept so a check can say what the sandbox was asked to
+  // sound like rather than only what happened (the Player's own policy/effect account is the other half).
+  std::string previewTargetDriverId_;
+  // HEADLESS CHECK SEAM: the Song List dialog's output-driver combo cannot be clicked from a script, and a
+  // check that set the target by a path the shipped lambda does not take would prove nothing (AGENTS §5).
+  // The SHIPPED read is the `activeSongListDialog_` branch of `previewOutputDriverFor`; this member only
+  // stands in for the combo while a check drives the same `previewPlaySong` through the Songs-tab click.
+  std::string previewTargetDriverForCheck_;
+  // WHAT THE EFFECT HALF OF THE TARGET DID, for the headless check: the chosen preset when an S-DSP echo
+  // was built for the preview, else the converter's reason. Empty when the target is not an SNES one.
+  std::string previewTargetEffectsReport_;
   bool draggingPlayhead_ = false;
 
   // SNES ROM support
@@ -1351,6 +1406,56 @@ class MainWindow : public QMainWindow {
   bool snesMappingProbe_ = false;
   int snesMappingAsks_ = 0;
   int snesMappingLeaked_ = 0;
+
+  // =================================================================================================
+  // MAPPING INTO THE SELECTED OUTPUT DRIVER'S OWN SAMPLES (the user's 2026-10-18 report)
+  // =================================================================================================
+  //
+  // "all music that's imported maps to FF7 samples only for the FF4 5 and 6 drivers. What I'm expecting for
+  // that, if I import an FF7 song into FF4, I expect the FF4 samples to be playing as the output to be
+  // mapped to, NOT FF7. If samples don't exist then we need to add to the drop down list 'Import from
+  // input'..."
+  //
+  // So when a session song's output target is a SNES writer whose game differs from the song's source, the
+  // modal is offered with THAT driver's bank as its OUTPUT column, and the accepted mapping is turned into a
+  // playback bank whose program map points each source program at the chosen target articulation. The bank
+  // and the mapping are kept for the export seam too; the SPC writers still follow the user's unedited
+  // snapshot (a named limit - see `targetBankMappingReport_`).
+  struct SnesTargetBankChoice {
+    std::shared_ptr<const akseq::play::AkaoBank> bank;  // the target game's bank, null when it could not be built
+    akseq::config::InstrumentModel model;              // one instrument per articulation (program == index)
+    std::string titleKey;                              // the driver's catalogue title key ("driver.title.ff4")
+    std::string detail;                                // why it was or was not built, for the report
+    bool built = false;
+  };
+  // Build the target game's bank for the mapping modal. FF4 comes from its ROM; FF5/FF6 use the supplied
+  // export base when this build has it, otherwise their cartridge. A game whose data is absent is a NAMED
+  // fallback (empty bank + detail), never a silent FF7 listing.
+  [[nodiscard]] SnesTargetBankChoice targetBankForMapping(const std::string& targetDriverId) const;
+  // Offer the mapping modal for the LOADED song against the OUTPUT TARGET's own bank, then put the accepted
+  // mapping in force for playback: the bank's program map points each mapped source program at its chosen
+  // target articulation, and the Player is reloaded with it. Returns true when a mapping was applied. When
+  // modals are suppressed (a headless check) the modal is CONSTRUCTED, its suggestions (plus one "Import from
+  // input" on the first row) are applied, and the evidence is stored in `targetBankModalListing_` /
+  // `targetBankImportLines_` - so the check drives the real path instead of a hand-built dialog.
+  bool mapLoadedSongIntoOutputTarget(const char* reason);
+  // Build the TARGET-BANK modal for the loaded song against `choice`, shared by the mapping path and the
+  // `--shot-dialog map` photograph so the two cannot show different dialogs. Null when nothing can be built.
+  std::unique_ptr<class InstrumentMappingDialog> buildTargetBankMappingDialog(
+      const SnesTargetBankChoice& choice);
+  // The programs the loaded sequence changes to, which are the modal's rows for an FF7-source song.
+  [[nodiscard]] std::vector<int> programsUsedBySequence() const;
+  // One line per fact about the last target-bank mapping attempt, for `snesMappingLatchReport`/`--report`.
+  std::vector<std::string> targetBankMappingReport() const;
+  // The bank the last accepted mapping built (program map -> target articulations), or null.
+  std::shared_ptr<const akseq::play::AkaoBank> targetBankPlaybackOverride_;
+  std::map<int, int> mappedTargetArticulations_;  // source program -> target articulation index
+  std::string targetBankMappingSummary_;
+  std::string targetBankFallbackDetail_;
+  bool targetBankModalOffered_ = false;
+  bool targetBankMapApplied_ = false;
+  std::vector<std::string> targetBankModalListing_;
+  std::vector<std::string> targetBankImportLines_;
 
   void openRom(const std::filesystem::path& romPath);
   // WHY THE LAST `openRom` REFUSED, in the shell's own words, or empty if it did not.

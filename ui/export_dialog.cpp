@@ -1,13 +1,16 @@
 #include "export_dialog.h"
 
 #include "akseq/config/driver.h"
+#include "akseq/codec/snes/snes_export_base.h"  // the reference snapshot the app supplies itself
 #include "akseq/driver/registry.h"
 #include "akseq/loc/loc.h"
 #include "aram_pane.h"
 #include "dialog_chrome.h"
+#include "io_dialogs.h"
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -53,6 +56,18 @@ QSpinBox* makeSeconds(QWidget* parent, double value, int maxSeconds) {
   s->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   s->setFixedWidth(110);
   return s;
+}
+
+// THE FORMAT THE CHOSEN WRITER ACTUALLY PRODUCES (docs/87 §1, the user's report: "The export modal needs
+// to show 'SPC' instead of 'PSF' when exporting in FF4 5 or 6 drivers"). The FF4/FF5/FF6 output drivers
+// return a complete SPC700 snapshot (`OutputForm::SpcSnapshot`), not a PSF container, so the modal must
+// call the format SPC. The predicate is the registry's own family test, not a list of ids, so the next
+// SNES writer is labelled correctly without a second edit here.
+bool driverWritesSpc(const QString& driverId) {
+  if (driverId.isEmpty()) return false;
+  const akseq::driver::OutputDriver* driver = akseq::driver::outputDriverById(driverId.toStdString());
+  return driver != nullptr &&
+         akseq::config::akaoVersionFamily(driver->version()) == akseq::config::AkaoVersionFamily::Snes;
 }
 
 }  // namespace
@@ -249,10 +264,12 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
 
   headerLayout->addLayout(titleRow);
 
-  auto* note = new QLabel(text("export.note"), headerFrame);
-  note->setWordWrap(true);
-  note->setObjectName(QStringLiteral("openCardDesc"));
-  headerLayout->addWidget(note);
+  // THE HEADER SENTENCE NAMES THE FORMAT, so it is retitled with the tab (the SPC writer needs no PSF
+  // source file; see `syncFormatLabels`). Held as a member because it changes with the output driver.
+  note_ = new QLabel(text("export.note"), headerFrame);
+  note_->setWordWrap(true);
+  note_->setObjectName(QStringLiteral("openCardDesc"));
+  headerLayout->addWidget(note_);
 
   column->addWidget(headerFrame);
 
@@ -313,6 +330,41 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   }
   form->addRow(text("export.meta.outputDriver"), outputDriver_);
 
+  // ---- THE SPC DRIVER BASE, CHOSEN HERE SO PRESSING EXPORT NEVER OPENS AN OPEN PICKER ----
+  //
+  // The user, 2026-10-18: "your exports for SPCs are open dialogue boxes, not save as dialogue boxes."
+  // The FF4/FF5/FF6 writers follow the user's own unedited `.spc`, and asking for it after the Export modal
+  // closed put an OPEN picker in the export sequence. So it lives in this row: a readable path plus Browse,
+  // seeded by the shell from the loaded snapshot or a remembered base. `refreshDriverBaseRow` gates OK on it
+  // for a SNES writer, which is what guarantees the only file dialog AFTER Export is the Save As one.
+  driverBaseRow_ = new QWidget(formCard);
+  auto* driverBaseLayout = new QHBoxLayout(driverBaseRow_);
+  driverBaseLayout->setContentsMargins(0, 0, 0, 0);
+  driverBaseLayout->setSpacing(8);
+  driverBaseEdit_ = new QLineEdit(driverBaseRow_);
+  driverBaseEdit_->setObjectName(QStringLiteral("exportDriverBase"));
+  driverBaseEdit_->setReadOnly(true);
+  driverBaseLayout->addWidget(driverBaseEdit_, 1);
+  auto* driverBaseBrowse = new QPushButton(text("export.driverBase.browse"), driverBaseRow_);
+  driverBaseBrowse->setObjectName(QStringLiteral("exportDriverBaseBrowse"));
+  driverBaseLayout->addWidget(driverBaseBrowse);
+  driverBaseLabel_ = new QLabel(text("export.meta.driverBase"), formCard);
+  form->addRow(driverBaseLabel_, driverBaseRow_);
+  connect(driverBaseBrowse, &QPushButton::clicked, this, [this]() {
+    // BROWSE IS THE ONLY OPEN PICKER, and it is the user's own click inside the modal - not something the
+    // export does to them after they pressed Export. A cancelled picker leaves the row as it was.
+    const QString chosen = akseq::ui::chooseSpcDriverBasePath(this, driverBaseStartDir_);
+    if (chosen.isEmpty()) return;
+    driverBasePath_ = chosen;
+    refreshDriverBaseRow();
+  });
+
+  // THE FORMAT TAB FOLLOWS THE WRITER. Retitled HERE because the combo that decides it is created here:
+  // the dialog is seeded from the driver it was constructed with, and a change of writer re-labels the tab
+  // and the header sentence at once (the user's report, quoted on `driverWritesSpc`).
+  connect(outputDriver_, &QComboBox::currentIndexChanged, this, [this](int) { syncFormatLabels(); });
+  syncFormatLabels();
+
   length_ = makeSeconds(formCard, lengthSeconds, 3600);
   form->addRow(text("export.length"), length_);
   fade_ = makeSeconds(formCard, defaultFadeFor(lengthSeconds), 600);
@@ -323,10 +375,22 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   form->addRow(QString(), includeSf2_);
 
   formCardLayout->addLayout(form);
+
+  // WHAT IS MISSING, SAID WHERE THE CHOICE IS. A disabled OK with no explanation would be a dead end; this
+  // sentence is only shown while an SPC writer has no usable driver base (the user's report called the base
+  // request an "open dialogue box", so its requirement is stated in the modal instead of after Export).
+  driverBaseRequired_ = new QLabel(text("export.driverBase.required"), formCard);
+  driverBaseRequired_->setWordWrap(true);
+  driverBaseRequired_->setObjectName(QStringLiteral("exportDriverBaseRequired"));
+  driverBaseRequired_->setStyleSheet(
+      QStringLiteral("color: %1; font-weight: 600;").arg(theme_.danger.name()));
+  formCardLayout->addWidget(driverBaseRequired_);
+
   column->addWidget(formCard);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
   auto* okBtn = buttons->button(QDialogButtonBox::Ok);
+  okButton_ = okBtn;
   okBtn->setText(text("dialog.ok"));
   okBtn->setObjectName(QStringLiteral("primaryButton"));
   okBtn->setDefault(true);
@@ -346,6 +410,8 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
     // Fadeout applies to rendered audio only: a PSF is a container and a MIDI is notes, so neither has a tail to
     // fade. Disabled rather than hidden, because the value is still worth SEEING — it is what a WAV would use.
     fade_->setEnabled(format() == ExportFormat::Wav);
+    // The driver base is a PSF-tab concept too: hidden with the driver combo, and the OK gate lifted with it.
+    refreshDriverBaseRow();
   };
   connect(tabs_, &QTabWidget::currentChanged, this, [syncSf2](int) { syncSf2(); });
   syncSf2();
@@ -354,6 +420,90 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
 QString ExportDialog::outputDriverId() const {
   const QVariant current = outputDriver_ == nullptr ? QVariant() : outputDriver_->currentData(Qt::UserRole);
   return current.toString();
+}
+
+bool ExportDialog::selectedDriverIsSnes() const { return driverWritesSpc(outputDriverId()); }
+
+void ExportDialog::syncFormatLabels() {
+  // ONE DERIVATION, TWO SURFACES. The tab title is the user's own words ("show 'SPC' instead of 'PSF'"),
+  // and the header sentence would otherwise still promise that "PSF patches the edited song back into its
+  // original container and needs a source file" while a `.spc` snapshot is what is about to be written.
+  const bool spc = selectedDriverIsSnes();
+  if (tabs_ != nullptr && tabs_->count() > 0) {
+    tabs_->setTabText(0, text(spc ? "export.tab.spc" : "export.tab.psf"));
+  }
+  if (note_ != nullptr) note_->setText(text(spc ? "export.note.spc" : "export.note"));
+  // The driver-base row belongs to the same decision: which writer, and therefore whether a base is needed.
+  refreshDriverBaseRow();
+}
+
+bool ExportDialog::hasUsableDriverBase() const {
+  if (!driverBasePath_.isEmpty()) {
+    // A path that no longer exists is not usable: the writer would fail after the Save As picker, and the
+    // guarantee this row exists for is that Export never leads to an OPEN dialog to repair it.
+    return QFileInfo::exists(driverBasePath_);
+  }
+  // The loaded document's own `.spc` is the unedited snapshot the writer needs, so when its game is the
+  // selected target the user has already provided the base and must not be asked for it again.
+  if (!snapshotDriverId_.isEmpty() && outputDriverId() == snapshotDriverId_) return true;
+  // AND 8CETRA SUPPLIES ONE for every FF4/FF5/FF6 writer (the user: "why aren't we supplying it for them?"),
+  // so this is normally the answer and the user is asked for nothing.
+  return !akseq::codec::snes::suppliedSnesExportBase(outputDriverId().toStdString()).empty();
+}
+
+void ExportDialog::refreshDriverBaseRow() {
+  if (driverBaseLabel_ == nullptr || driverBaseRow_ == nullptr) return;
+  const bool show = format() == ExportFormat::Psf && selectedDriverIsSnes();
+  driverBaseLabel_->setVisible(show);
+  driverBaseRow_->setVisible(show);
+  if (driverBaseEdit_ != nullptr) {
+    const QString driverId = outputDriverId();
+    const bool snapshotSupplies = !snapshotDriverId_.isEmpty() && driverId == snapshotDriverId_;
+    const bool supplied = !akseq::codec::snes::suppliedSnesExportBase(driverId.toStdString()).empty();
+    // PRECEDENCE IN THE ROW MATCHES THE WRITER: an explicit path (Browse, a remembered/`--driver-base` base or
+    // the loaded song's own file) wins, then the loaded snapshot, then the application's supplied image.
+    const QString shown = !driverBasePath_.isEmpty()
+                              ? driverBasePath_
+                              : (snapshotSupplies ? snapshotLabel_
+                                                  : (supplied ? text("export.driverBase.supplied")
+                                                              : QString()));
+    driverBaseEdit_->setText(shown);
+    driverBaseEdit_->setCursorPosition(0);  // show the start of the path, not its tail
+    driverBaseEdit_->setToolTip(shown);
+  }
+  // THE GATE is now the pathological case: the application supplies a base for every SPC writer, so a SNES
+  // export is blocked only when no base exists at all (a build whose generated SNES data is missing). Keep
+  // the red sentence for that case rather than silently letting Export open an OPEN picker afterwards.
+  const bool blocked = show && !hasUsableDriverBase();
+  if (driverBaseRequired_ != nullptr) driverBaseRequired_->setVisible(blocked);
+  if (okButton_ != nullptr) okButton_->setEnabled(!blocked);
+}
+
+void ExportDialog::setDriverBaseSeed(const QString& snapshotDriverId, const QString& snapshotLabel,
+                                     const QString& chosenPath, const QString& startDir) {
+  snapshotDriverId_ = snapshotDriverId;
+  snapshotLabel_ = snapshotLabel;
+  driverBasePath_ = chosenPath;
+  driverBaseStartDir_ = startDir;
+  refreshDriverBaseRow();
+}
+
+bool ExportDialog::exportAllowedForCheck() const {
+  return okButton_ == nullptr || okButton_->isEnabled();
+}
+
+QString ExportDialog::formatTabText() const {
+  return tabs_ == nullptr || tabs_->count() == 0 ? QString() : tabs_->tabText(0);
+}
+
+QString ExportDialog::selectOutputDriverForCheck(const QString& driverId) {
+  // THE REAL CONTROL, not a re-implementation: `setCurrentIndex` emits the same `currentIndexChanged` a
+  // user's selection emits, so this exercises the connection that keeps the tab title in step.
+  if (outputDriver_ != nullptr) {
+    const int wanted = outputDriver_->findData(driverId);
+    if (wanted >= 0 && wanted != outputDriver_->currentIndex()) outputDriver_->setCurrentIndex(wanted);
+  }
+  return formatTabText();
 }
 
 ExportFormat ExportDialog::format() const {
@@ -391,6 +541,8 @@ QString ExportDialog::summary() const {
   const char* which = "psf";
   if (format() == ExportFormat::MidiSf2) which = "mid/sf2";
   if (format() == ExportFormat::Wav) which = "wav";
+  // THE FORMAT TOKEN FOLLOWS THE WRITER, like the tab title: the SNES writers produce a `.spc` snapshot.
+  if (format() == ExportFormat::Psf && selectedDriverIsSnes()) which = "spc";
   return QStringLiteral("export %1  \"%2\"  artist \"%3\"  length %4s  fade %5s  sf2=%6")
       .arg(QString::fromLatin1(which))
       .arg(title())

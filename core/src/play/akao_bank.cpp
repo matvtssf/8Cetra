@@ -3334,6 +3334,152 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
 }
 
 // =============================================================================
+// "IMPORT FROM INPUT": ONE SOURCE SAMPLE BROUGHT INTO A TARGET BANK
+// =============================================================================
+
+ImportedArticulation importArticulationFromBank(AkaoBank& target, const AkaoBank& source,
+                                                std::size_t sourceArticulation, const std::string& name,
+                                                int program) {
+  ImportedArticulation result;
+  if (sourceArticulation >= source.articulations.size()) {
+    result.error = "the input bank has no articulation " + std::to_string(sourceArticulation);
+    return result;
+  }
+  // A BANK FOUND IN A PSF IMAGE IS PLAYED FROM ITS RECORDED SECTIONS, so growing its in-memory copy would
+  // never reach the player (`upload` copies whole sections at their destinations). Refused by name instead
+  // of accepting a sample that would not be heard.
+  if (!target.collections.empty()) {
+    result.error =
+        "the target bank was read from an image and its sample sections are at fixed SPU addresses; an "
+        "imported sample cannot be placed in it";
+    return result;
+  }
+  const AkaoArticulation& sourceArt = source.articulations[sourceArticulation];
+  if (sourceArt.spuStart == 0) {
+    result.error = "the input articulation names no sample (percussion and noise voices have none)";
+    return result;
+  }
+  // WHY THE SOURCE'S OWN COLLECTION: an FF7 project bank (the ordinary INPUT column) holds its samples in a
+  // `collections` section with an SPU destination, not at address zero of a flat buffer.
+  const AkaoSampleCollection* collection = source.collectionForArticulation(sourceArticulation);
+  const std::vector<std::uint8_t>& section = collection != nullptr ? collection->samples : source.samples;
+  const std::uint32_t sectionDest = collection != nullptr ? collection->spuDest : source.spuDest;
+  if (sourceArt.spuStart < sectionDest) {
+    result.error = "the input articulation's sample address is below its own section's destination";
+    return result;
+  }
+  const std::size_t begin = sourceArt.spuStart - sectionDest;
+  if (begin >= section.size()) {
+    result.error = "the input articulation's sample address lies outside its section";
+    return result;
+  }
+  // THE SAMPLE ENDS WHERE THE NEXT ARTICULATION IN THE SAME SECTION BEGINS, or at the section's end. The
+  // bank lays samples out contiguously, so there is no length field to read; the same rule the ARAM meter
+  // and `replaceBankInImage` already use.
+  std::size_t end = section.size();
+  for (std::size_t i = 0; i < source.articulations.size(); ++i) {
+    if (i == sourceArticulation) continue;
+    if (source.collectionForArticulation(i) != collection) continue;
+    const std::uint32_t other = source.articulations[i].spuStart;
+    if (other > sourceArt.spuStart && (other - sectionDest) < end) end = other - sectionDest;
+  }
+  if (end <= begin) {
+    result.error = "the input articulation has no sample bytes before the next one";
+    return result;
+  }
+
+  // THE END AND LOOP BLOCK FLAGS, read the way the hardware reads them: END is bit 0 of a block's flag byte,
+  // LOOP-START bit 2 on the block that owns the loop point, and the REPEAT flag on the END block is what
+  // makes a stream looped. The stream is truncated at its END block so the next sample's bytes cannot be
+  // decoded as this one's.
+  const std::size_t available = end - begin;
+  const std::size_t wholeBlocks = available / 16;
+  std::size_t streamBytes = wholeBlocks * 16;
+  std::size_t loopStartBlock = static_cast<std::size_t>(-1);
+  bool finalRepeat = false;
+  bool ended = false;
+  for (std::size_t block = 0; block < wholeBlocks; ++block) {
+    const std::uint8_t flags = section[begin + block * 16 + 1];
+    if (loopStartBlock == static_cast<std::size_t>(-1) && (flags & 0x04) != 0) loopStartBlock = block;
+    if ((flags & 0x01) != 0) {
+      streamBytes = (block + 1) * 16;
+      finalRepeat = (flags & 0x02) != 0;
+      ended = true;
+      break;
+    }
+  }
+  if (streamBytes == 0) {
+    result.error = "the input articulation's sample is too short to hold one SPU-ADPCM block";
+    return result;
+  }
+  const bool looped = ended && finalRepeat && loopStartBlock != static_cast<std::size_t>(-1);
+
+  // DECODE -> RE-ENCODE. No resampling: every bank builder folds the rate its sample was stored at into
+  // `unityKey`/`fineTuneCents`, so the decoded stream is already 44100-Hz-semantics audio and the encoder's
+  // output plays at the same rate the source did.
+  const std::span<const std::uint8_t> blocks(section.data() + begin, streamBytes);
+  const std::vector<std::int16_t> pcm = decodeSpuAdpcm(blocks);
+  const std::int64_t loopSample =
+      looped ? static_cast<std::int64_t>(loopStartBlock) * 28 : std::int64_t{-1};
+  const AdpcmStream encoded = encodeSpuAdpcm(pcm, loopSample);
+  if (encoded.blocks.empty()) {
+    result.error = "the input sample could not be re-encoded as SPU-ADPCM";
+    return result;
+  }
+  // MEASURED, NOT ASSERTED: the encoder's own round trip, decoded back through the real decoder.
+  {
+    const std::vector<std::int16_t> roundTrip = decodeSpuAdpcm(encoded.blocks);
+    double signal = 0.0;
+    double noise = 0.0;
+    const std::size_t count = std::min(pcm.size(), roundTrip.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      const double value = static_cast<double>(pcm[i]);
+      const double error = value - static_cast<double>(roundTrip[i]);
+      signal += value * value;
+      noise += error * error;
+    }
+    result.snrDb = noise > 0.0 ? 10.0 * std::log10(signal / noise) : 100.0;
+  }
+
+  // APPEND AS A NEW SECTION ROW. The cursor rule is the SNES builders': `spuStart` is the section
+  // destination plus the byte offset in `samples`, and blocks are 16-byte aligned.
+  while (target.samples.size() % 16 != 0) target.samples.push_back(0);
+  const std::uint32_t spuStart = target.spuDest + static_cast<std::uint32_t>(target.samples.size());
+  target.samples.insert(target.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+  target.sampleSize = static_cast<std::uint32_t>(target.samples.size());
+
+  AkaoArticulation imported = sourceArt;
+  imported.spuStart = spuStart;
+  imported.spuLoop =
+      looped ? spuStart + static_cast<std::uint32_t>(encoded.loopBlock) * 16u : spuStart;
+  // The stream is re-encoded at the chip's own rate semantics; the tuning fields already express the
+  // source's rate offset (see the header).
+  imported.storedRateHz = 44100;
+
+  result.articulation = target.articulations.size();
+  target.articulations.push_back(imported);
+  target.articulationNames.push_back(name);
+
+  // A PROGRAM FOR IT, so the sequence can name it. -1 picks the first number at or above the old articulation
+  // count, which is deterministic and never collides with the builder's own program map.
+  int chosen = program;
+  if (chosen < 0) chosen = static_cast<int>(result.articulation);
+  if (chosen < 0) chosen = 0;
+  if (target.programMap.size() <= static_cast<std::size_t>(chosen)) {
+    target.programMap.resize(static_cast<std::size_t>(chosen) + 1, -1);
+  }
+  target.programMap[static_cast<std::size_t>(chosen)] = static_cast<std::int32_t>(result.articulation);
+
+  result.program = chosen;
+  result.spuStart = imported.spuStart;
+  result.spuLoop = imported.spuLoop;
+  result.bytes = encoded.blocks.size();
+  result.samples = pcm.size();
+  result.looped = looped;
+  return result;
+}
+
+// =============================================================================
 // REPLACING THE BANK INSIDE A PSF IMAGE - see the header for what and why
 // =============================================================================
 
