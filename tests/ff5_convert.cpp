@@ -1060,25 +1060,26 @@ int main() {
                   "replace-soundbank: every emitted rate code is the loop-aware code for its source "
                   "rate (docs/82 section 1.1)" + detail);
           } else {
-            // ARRANGE: FF7's corpus-dominant vibrato in full, regardless of the source's setting.
-            bool quadOk = !emittedRates.empty() && emittedRates.size() == emittedShapes.size() &&
-                          emittedRates.size() == emittedDelays.size();
-            for (const int code : emittedRates) {
-              if (code != 1) quadOk = false;
-            }
+            // ARRANGE (2026-10-18 contract, docs/82 section 3): the song's own vibrato through the
+            // measured laws, identical to replace mode - the arrangement changes the timbre only.
+            // The one-day experiment that emitted FF7's fixed 96/1/6 + depth 10 here measured 37%
+            // slow and 2x late on FF6's ending theme (tests/ff6_lfo_audit.cpp) and was reverted.
+            bool shapesOk = !emittedShapes.empty();
             for (const int shape : emittedShapes) {
-              if (shape != 6) quadOk = false;
+              if (shape != 1) shapesOk = false;
             }
-            for (const int delay : emittedDelays) {
-              if (delay != 96) quadOk = false;
+            check(shapesOk, "mapped/arrange: the cartridge's square is shape 1");
+            bool ratesOk = emittedRates.size() == expectedReplaceRates.size();
+            std::size_t firstMismatch = emittedRates.size();
+            for (std::size_t i = 0; i < emittedRates.size() && i < expectedReplaceRates.size(); ++i) {
+              if (emittedRates[i] != expectedReplaceRates[i]) {
+                ratesOk = false;
+                if (firstMismatch == emittedRates.size()) firstMismatch = i;
+              }
             }
-            check(quadOk,
-                  "mapped/arrange: FF7's corpus-default vibrato in full - delay 96, rate 1, shape 6");
-            bool depthDefault = !emittedDepths.empty();
-            for (const int d : emittedDepths) {
-              if (d != 10) depthDefault = false;
-            }
-            check(depthDefault, "mapped/arrange: the corpus-default depth 10");
+            check(ratesOk,
+                  "mapped/arrange: every emitted rate code is the same loop-aware code replace mode "
+                  "emits (docs/82 section 1.1)");
           }
         }
 

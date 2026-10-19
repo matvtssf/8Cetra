@@ -846,17 +846,17 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         ++tally.programChanges;
 
         if (event.hasVibrato) {
-          const bool isReplaceMode = options.programMap.empty();
           int code = 1;
           std::uint8_t shape = 1u;
-          if (isReplaceMode) {
-            // REPLACE SOUNDBANKS: Faithful conversion to closest settings in the music system.
+          {
+            // BOTH MODES carry the song's own vibrato through the measured laws. The 2026-10-18
+            // arrange experiment (FF7's fixed 96/1/6 + depth 10) was reverted the same day - the
+            // FF6 audit measured the fixed delay landing 2x late in slower tick domains (docs/82).
             // Shape 1 (bipolar square, LFO_FORM_01) matches the original 2-level square vibrato.
             // THE LOOP IS PART OF THE RATE LAW (docs/82 section 1.1, measured): one table entry per
             // `rate` effects clocks at 243.858 Hz, and shape 1 loops over TWO entries, so the
-            // audible rate is 243.858/(code x 2). The old 6.25/code grid assumed shape 6's 39-entry
-            // loop and rendered the wobble ~19x too fast. NES's 5.008 Hz and 7.511 Hz land on codes
-            // 24 (5.08 Hz, +1.4%) and 16 (7.62 Hz, +1.5%) - the old grid's -13..+30% disappears.
+            // audible rate is 243.858/(code x 2). NES's 5.008 Hz and 7.511 Hz land on codes
+            // 24 (5.08 Hz, +1.4%) and 16 (7.62 Hz, +1.5%).
             shape = 1u;
             if (event.vibrato.rateHz > 0.0) {
               constexpr double kFf7LfoStepHz = 243.858;
@@ -870,13 +870,6 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
                   std::fabs(audible - event.vibrato.rateHz) / event.vibrato.rateHz * 100.0;
               tally.vibratoRateErrorPercent = std::max(tally.vibratoRateErrorPercent, error);
             }
-          } else {
-            // APPLY SETTINGS / MAPPED: the song should HEAR like FF7, so the vibrato is FF7's
-            // corpus-dominant setting IN FULL - delay 96 rate 1 shape 6, depth 10 (x976/1077
-            // events, docs/82 section 6). The per-note depth law below is a REPLACE-mode fidelity
-            // feature; arranged playback uses the default depth.
-            shape = 6u;
-            code = 1u;
           }
           const int delay = std::clamp(event.vibrato.delayTicks, 0, 255);
           track.events.push_back(controlEvent(kOpVibrato, "Vibrato", tick, delay, 3,

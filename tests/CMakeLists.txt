@@ -381,11 +381,16 @@ set_tests_properties(ff6_loop_player PROPERTIES SKIP_RETURN_CODE 3)
 
 # BUG #4: the FF6 vibrato law, calibrated against the cartridge on two songs -- the rate scale (kFf6LfoStepHz
 # was 15.4x too low) and the depth mapping (every common depth went to a flat FF7 20, three times too shallow).
+add_executable(ff6_lfo_audit ff6_lfo_audit.cpp)
+target_link_libraries(ff6_lfo_audit PRIVATE akseq_core)
+target_compile_options(ff6_lfo_audit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_executable(ff6_vibrato_law ff6_vibrato_law.cpp)
 target_link_libraries(ff6_vibrato_law PRIVATE akseq_core)
 target_compile_options(ff6_vibrato_law PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME ff6_vibrato_law COMMAND ff6_vibrato_law)
 set_tests_properties(ff6_vibrato_law PROPERTIES SKIP_RETURN_CODE 3)
+add_test(NAME ff6_lfo_audit COMMAND ff6_lfo_audit)
+set_tests_properties(ff6_lfo_audit PROPERTIES SKIP_RETURN_CODE 3)
 
 # BUG #6: a pan/volume effect must be stamped at the tick the cartridge writes it, BEFORE a note at that tick.
 # The converter used to order same-tick items by ROM address, which put a `$C7 PanFade` after the note it
@@ -1012,7 +1017,7 @@ set_tests_properties(plugin_registry PROPERTIES SKIP_RETURN_CODE 3)
 # relative "FF6SNES/..." path into a fixture. Give them the directory CMake actually knows instead, so the
 # tests do not depend on the process CWD at all.
 foreach(ff6test ff6_channel_pointers ff6_loop_break ff6_loop_structure ff6_loop_player ff6_vibrato_law
-                  ff6_effect_order ff6_slot_adsr)
+                  ff6_effect_order ff6_slot_adsr ff6_lfo_audit)
   target_compile_definitions(${ff6test} PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 endforeach()
 

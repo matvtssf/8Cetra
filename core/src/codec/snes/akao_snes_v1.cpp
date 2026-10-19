@@ -1119,27 +1119,19 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
               "the FF4 vibrato delay is one byte (operand1 + 1) and FF7's 0xB4 operand is one byte");
       }
 
-      if (options_.replaceSoundbank) {
-        // REPLACE SOUNDBANKS: Faithful conversion to closest settings in the music system.
-        // For FF4: utilize Shape 2 (unipolar vibrato) and match FF4's original speed setting (code 2 for r=50).
+      // BOTH MODES carry the song's own vibrato through the measured laws (shape 2 + the loop-aware
+      // code). The 2026-10-18 arrange experiment (FF7's fixed 96/1/6 + depth 10) was reverted the
+      // same day: FF7's rate-1 sine is 6.25 Hz where FF4's own vibrato is 4.29 Hz, and a fixed
+      // 96-tick delay assumes FF7's tick domain - the same two mistakes the FF6 audit measured
+      // (tests/ff6_lfo_audit.cpp). The arrangement changes the TIMBRE, not the song's expression.
+      {
         const std::uint8_t code = ff7VibratoCodeForFf4Rate(args[1], /*preferMusical=*/false);
         const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), code, kFf7VibratoShapeUnipolar};
         pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
         push1(0xB5, Category::Control, "VibratoDepth", args[2]);
         tally(folded_, 0xD8,
-              "FF4's unipolar vibrato becomes FF7 shape 2 (unipolar vibrato matching FF4's original speed setting)");
-      } else {
-        // APPLY SETTINGS / MAPPED: the song should HEAR like FF7, so the vibrato is FF7's
-        // corpus-dominant setting IN FULL - delay 96 rate 1 shape 6, depth 10 (x976/1077 events,
-        // docs/82 section 6) - not the source's values in an FF7 dialect.
-        const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(kFf7DefaultVibratoDelay),
-                                              static_cast<std::uint8_t>(kFf7DefaultVibratoRate),
-                                              static_cast<std::uint8_t>(kFf7DefaultVibratoShape)};
-        pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
-        push1(0xB5, Category::Control, "VibratoDepth",
-              static_cast<std::uint8_t>(kFf7DefaultVibratoDepth));
-        tally(folded_, 0xD8,
-              "FF4's vibrato arranged to FF7's corpus default (96/1/6, depth 10; docs/82 section 6)");
+              "FF4's unipolar vibrato becomes FF7 shape 2 on the loop-aware rate code (docs/82); the "
+              "delay is operand1 + 1 ticks");
       }
       if (args[1] != 0) {
         tally(clamped_, 0xD8,

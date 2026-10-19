@@ -1367,43 +1367,57 @@ int main() {
     }
     AKSEQ_CHECK(allFromLaw);
 
-    // MAPPED / ARRANGE MODE: FF7's corpus-dominant vibrato in full, the arrange contract of docs/82
-    // section 6 - delay 96, rate 1, shape 6, depth 10 - regardless of the source's own setting.
+    // MAPPED / ARRANGE MODE: since the 2026-10-18 audit (tests/ff6_lfo_audit.cpp, docs/82 section 3),
+    // arrange carries the SONG'S OWN vibrato - shape 2 with the loop-aware rate code, the source's
+    // delay and depth - and changes only the timbre. The one-day experiment that emitted FF7's fixed
+    // 96/1/6 + depth 10 here rendered FF4's 4.29 Hz vibrato at 6.25 Hz and its delay in FF7's tick
+    // domain; reverted. What this section pins is that mapped and replace modes now agree on the LFO.
     snes::SnesConvertOptions mopts{};
     mopts.replaceSoundbank = false;
     std::size_t mappedVib = 0;
     std::size_t wrongMappedShape = 0;
-    std::size_t wrongMappedRate = 0;
-    std::size_t wrongMappedDelay = 0;
+    std::size_t wrongMappedRateOrDelay = 0;
     std::size_t mappedDepthEvents = 0;
-    std::size_t wrongMappedDepth = 0;
     for (const auto& entry : snes::listSnesSongs(rom)) {
+      const auto faithful = snes::decodeSnesSongToFf7(rom, entry.index, vopts);
       const auto converted = snes::decodeSnesSongToFf7(rom, entry.index, mopts);
-      if (!converted.ok()) continue;
-      for (const auto& track : converted.value.tracks) {
-        for (const auto& event : track.events) {
+      if (!converted.ok() || !faithful.ok()) continue;
+      // (tick, delay, rate) of every replace-mode 0xB4, keyed by track and tick.
+      std::map<std::size_t, std::map<std::int32_t, std::pair<int, int>>> faithfulLfo;
+      for (std::size_t t = 0; t < faithful.value.tracks.size(); ++t) {
+        for (const auto& event : faithful.value.tracks[t].events) {
+          if (event.opcode == 0xB4) {
+            faithfulLfo[t][event.tick] = {event.raw[0], event.raw[1]};
+          }
+        }
+      }
+      for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+        for (const auto& event : converted.value.tracks[t].events) {
           if (event.opcode == 0xB5) {
             ++mappedDepthEvents;
-            if (event.raw[0] != 10) ++wrongMappedDepth;
             continue;
           }
           if (event.opcode != 0xB4) continue;
           ++mappedVib;
-          if (event.raw[2] != 6) ++wrongMappedShape;
-          if (event.raw[1] != 1) ++wrongMappedRate;
-          if (event.raw[0] != 96) ++wrongMappedDelay;
+          if (event.raw[2] != 2) ++wrongMappedShape;
+          const auto it = faithfulLfo.find(t);
+          if (it != faithfulLfo.end()) {
+            const auto at = it->second.find(event.tick);
+            if (at != it->second.end() &&
+                (event.raw[0] != at->second.first || event.raw[1] != at->second.second)) {
+              ++wrongMappedRateOrDelay;
+            }
+          }
         }
       }
     }
-    std::printf("  Mapped mode: 0xB4 events: %zu; shape != 6: %zu; rate != 1: %zu; delay != 96: %zu; "
-                "0xB5 events: %zu (depth != 10: %zu)\n",
-                mappedVib, wrongMappedShape, wrongMappedRate, wrongMappedDelay, mappedDepthEvents,
-                wrongMappedDepth);
+    std::printf("  Mapped mode: 0xB4 events: %zu; shape != 2: %zu; rate/delay != faithful: %zu; "
+                "0xB5 events: %zu\n",
+                mappedVib, wrongMappedShape, wrongMappedRateOrDelay, mappedDepthEvents);
     AKSEQ_CHECK(mappedVib > 0);
     AKSEQ_CHECK(wrongMappedShape == 0);
-    AKSEQ_CHECK(wrongMappedRate == 0);
-    AKSEQ_CHECK(wrongMappedDelay == 0);
-    AKSEQ_CHECK(mappedDepthEvents == mappedVib && wrongMappedDepth == 0);
+    AKSEQ_CHECK(wrongMappedRateOrDelay == 0);
+    AKSEQ_CHECK(mappedDepthEvents == mappedVib);
   }
 
   // =============================================================================================

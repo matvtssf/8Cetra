@@ -278,24 +278,27 @@ the ±3.3 vs ±6.8 c dispute was a one-sided-vs-p-p confusion, both right.
 
 ## 6. Arrangement defaults (the "if I open an FF5 song with FF7 samples" table)
 
-**SHIPPED (commit 8a1d952):** in ARRANGE/mapped mode every converter (FF4, FF5, FF6, NES) emits
-FF7's corpus-dominant vibrato **in full** — `0xB4 delay 96 rate 1 shape 6` + `0xB5 depth 10`
-(x976/1077 and x977/1075 of FF7's own events, docs/10 §10.4) — so an FF5 song arranged with FF7's
-samples hears FF7's vibrato style, not its own settings in an FF7 dialect. REPLACE mode stays
-faithful: the source's measured waveform, delay, rate and depth through the measured laws.
+**SHIPPED CONTRACT (2026-10-18, after the FF6 audit — this supersedes the one-day corpus-quad
+experiment):** in ARRANGE mode the converters carry the **song's own vibrato through the measured
+laws** — the same rate, depth and delay bytes convert mode emits — and the arrangement changes the
+**timbre only** (the samples). The interim experiment that emitted FF7's corpus quad (`96/1/6`,
+depth 10) for every source was measured against the cartridge with `tests/ff6_lfo_audit.cpp` and
+was wrong twice over: FF7's rate-1 sine is 6.25 Hz where FF6's corpus vibrato is ~9.9 Hz (−37%,
+"way too slow"), and a fixed 96-tick delay lands 2× late in FF6's slower tick domain (the ending
+theme: 0.86 s native, 1.71 s arranged — "the delay is very slow"). FF7's corpus quad remains the
+documented FF7-native default and the fallback when a source carries no vibrato values.
 
-| arranged with | vibrato default | tremolo default | pan LFO default |
-|---|---|---|---|
-| FF7/FF8/FF9 (PS1) | **96/1/6, depth 10 — shipped as the arrange quad** | shape 06, rate 1–2, depth 60 | shape 06, rate 12, depth 64 |
-| FF4 | replace: `D8` staircase (now shape 2 + loop-aware code 28 at r=50) | `D7` | `D9` |
-| FF5 | replace: `D7` measured square → shape 1, rate 20 → code 23 | `D9` | `DB` |
-| FF6 | replace: `C9` triangle → shape 0 family, rate law with kFf6LfoStepHz | `CB` | — (slide) |
-| NES | replace: ±1 period square → shape 1, codes 16/24 (±1.5%) | FF1 zigzag | — |
+| arranged with | vibrato (both modes now) | evidence |
+|---|---|---|
+| FF6 → FF7 | the `$C9` values through the measured laws: the ending theme renders 10.16 Hz vs the cartridge's 9.91, delay 0.86 s exact | [M] `tests/ff6_lfo_audit.cpp`, 62 songs, worst rate error 3 %, worst delay error 0 % |
+| FF4 → FF7 | `$D8` → shape 2 + loop-aware code (r=50 → 4.35 Hz, +1.3 %), delay = operand+1 ticks | [M docs/32] + the loop law |
+| FF5 → FF7 | `$D7` → shape 1, rate 20 → code 23 (5.30 Hz, +0.2 %), delay raw ticks | [M docs/58] |
+| NES → FF7 | pitch envelope → shape 1, 5.008/7.511 Hz → codes 24/16 (±1.5 %), per-note depth | [M docs/43] |
 
-Source-side common settings, for reference and future per-target defaults: FF4 r = 50, x = 20;
-FF5 rate 20 (128 of 134 events), depth 195; FF6 rate 47, depth 18 (254 of 300); NES env 7 (⅔ of
-uses). These are *defaults*, overridable per song; the source's own values win whenever the target
-can express them within its measured law.
+Source-side common settings, for reference (the "defaults" the user asked to know): FF4 r = 50,
+x = 20; FF5 rate 20 (128 of 134 events), depth 195; FF6 rate 47, depth 18 (254 of 300); FF7 96/1/6
+depth 10; NES env 7 (⅔ of uses). They are what each game's own songs most often say — and the
+conversion carries them, per song, through the measured laws above.
 
 ## 7. Fixtures and how to regenerate everything
 

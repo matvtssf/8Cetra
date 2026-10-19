@@ -1175,26 +1175,16 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
         tally.bump("$D7 with depth 0 emitted as VibratoOff (the driver's own disable)");
         break;
       }
-      // TWO MODES, per the arrangement contract (docs/82 section 6): REPLACE keeps the cartridge's
-      // measured waveform - docs/58's register trace shows a BIPOLAR two-level square
-      // (-5.02/+5.01 cents about the note), which is FF7's form 01 exactly - with the loop-aware
-      // rate and the measured delay/depth conversions. ARRANGE plays FF7's corpus-dominant vibrato
-      // IN FULL (the user: "arrange it with FF7's samples, I want to hear FF7's vibrato style -
-      // a sinewave lfo"): delay 96 rate 1 shape 6, depth 10 - x976/1077 of FF7's own events.
-      if (options.useSampleIdsAsPrograms) {
-        build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, ff7Rate, 1u});
-        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff7Depth});
-        tally.bump("vibrato converted through the measured delay/rate/depth laws (docs/58); shape 1 "
-                   "(bipolar square) is the cartridge's measured waveform");
-      } else {
-        build.pushRaw(0xB4, Category::Control, "Vibrato",
-                      {static_cast<std::uint8_t>(kFf7DefaultVibratoDelay),
-                       static_cast<std::uint8_t>(kFf7DefaultVibratoRate),
-                       static_cast<std::uint8_t>(kFf7DefaultVibratoShape)});
-        build.pushRaw(0xB5, Category::Control, "VibratoDepth",
-                      {static_cast<std::uint8_t>(kFf7DefaultVibratoDepth)});
-        tally.bump("vibrato arranged to FF7's corpus default (96/1/6, depth 10; docs/82 section 6)");
-      }
+      // BOTH MODES carry the song's own vibrato through the measured laws (docs/58). The 2026-10-18
+      // arrange experiment (FF7's fixed 96/1/6 + depth 10) was reverted the same day: FF7's rate-1
+      // sine is 6.25 Hz where FF5's standard is 5.29 Hz, and a fixed 96-tick delay assumes FF7's
+      // tick domain - the same two mistakes the FF6 audit measured (tests/ff6_lfo_audit.cpp). The
+      // arrangement changes the TIMBRE, not the song's expression. Shape 1 (bipolar square) is the
+      // cartridge's measured waveform (docs/58's register trace: -5.02/+5.01 cents about the note).
+      build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, ff7Rate, 1u});
+      build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff7Depth});
+      tally.bump("vibrato converted through the measured delay/rate/depth laws (docs/58); shape 1 "
+                 "(bipolar square) is the cartridge's measured waveform");
       break;
     }
     case 0xD8: build.pushRaw(0xB6, Category::Control, "VibratoOff", {}); break;
