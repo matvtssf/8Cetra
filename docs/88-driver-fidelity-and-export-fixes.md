@@ -526,3 +526,27 @@ Before the change the same import read `96 KiB used of 64 KiB` with `songsamples
 the playback bank's 44.1 kHz PSX-ADPCM copies of the 150,208-byte library. It now quotes the song's original
 BRR bytes (`AkaoArticulation::sourceBrrBytes`, populated by all four SNES bank builders); the writer was
 already copying the base snapshot's sample bank untouched, and `ff4_free_space` gates that.
+
+
+### 10.5 Bug 2: clicking Convert now CONVERTS - it no longer folds the song into an arrangement
+
+The user, 2026-10-19: "going from FF7 to FF4 does an arrangement when I click convert." The cause was the
+playback copy, not the button: `Playback::load` folded any song with more than eight tracks onto the S-DSP's
+eight voices with `consolidateTracks`, which merges notes onto other channels and drops the ones that fit
+nowhere. That kept more music audible but it is audibly an arrangement, and it contradicted the rule from the
+same report: extra tracks "stay editable but do not sound and are red on the VU".
+
+The fold is gone from both the loaded playback and the preview sandbox. The song is played exactly as written;
+`OneToOne` allocation sounds tracks 1-8, leaves 9+ silent, and the VU strip shows them red. Folding remains
+available only where the user asks for it: the export modal's explicit "consolidate the tracks" option.
+Measured on 104 Anxious Heart (15 tracks) under an ff5 target:
+
+```
+spuChannels  lit=5/24 mask=0x00001F        (every sounding voice inside tracks 1-8; tracks 9-15 silent)
+target bake  target=ff5 source=ff7 baked=yes ... tracks=15
+(no "target fold" line: nothing was merged or dropped)
+--selftest-songlist-preview: PASS, preview peak 6992, voices=8, echo audible
+```
+
+So Convert converts: the sequence is transposed to the target driver's vocabulary, the extra tracks remain in
+the document and are marked red, and nothing is rearranged.

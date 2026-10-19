@@ -1116,35 +1116,19 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
           akseq::codec::snes::reverbToEcho(prepared, playbackTargetDriverId_);
       if (converted.echo.present) prepared.snesEcho = converted.echo;
     }
-    // ---- THE DRIVER'S HARDWARE VOICE COUNT, KEPT BY FOLDING RATHER THAN SILENCING ------------------
+    // ---- THE DRIVER'S HARDWARE VOICE COUNT: EIGHT VOICES, AND THE EXTRA TRACKS STAY SILENT --------------
     //
-    // The user, 2026-10-18: "the VU meters should be 1:1 for tracks to VU hardware meters ... the
-    // sequencer is acting like a PlayStation driver rather than a Super Nintendo driver ... It needs to
-    // sound like those games!" The S-DSP sounds eight voices, so a converted 16-track song cannot keep 16
-    // one-to-one channels; silencing tracks 9+ made most FF7 songs inaudible (their music can sit entirely
-    // on high tracks: 103 Mako Reactor keys notes on 10/13/14/15 in its opening, 101 The Prelude on 11-13).
-    // The honest way to keep the music AND the driver's eight voices is the same merge the export modal
-    // offers: consolidateTracks folds the parts that cannot have their own voice onto channels whose notes
-    // are silent where they sound, drops only notes that fit nowhere, and counts both. The EDITOR model
-    // stays untouched - this is the playback copy - and the VU strip shows the eight hardware channels.
+    // The selected output driver governs playback (the user, 2026-10-18: "the VU meters should be 1:1 for
+    // tracks to VU hardware meters ... it needs to sound like those games!"), and the rule that matters for a
+    // CONVERTED song is the one stated with the later report: tracks beyond the driver's eight voices "stay
+    // editable but do not sound and are red on the VU" (2026-10-19, the "clicking Convert does an arrangement"
+    // bug). An earlier version FOLDED the extra parts onto the eight voices with `consolidateTracks`, which
+    // kept more of the music audible but rearranged it - notes merged onto other channels and some dropped -
+    // and that is audibly an arrangement, not a conversion. It is no longer done here: the model is played as
+    // written, the player's `OneToOne` allocation sounds tracks 1-8 and leaves 9+ silent, and the VU strip
+    // shows those channels red. Folding is still available where the user asks for it explicitly: the export
+    // modal's "consolidate the tracks" option (`consolidationRequested_`).
     foldReport_.clear();
-    const unsigned voiceWidth = hardwareVoices_ > 0 ? hardwareVoices_ : 8u;
-    if (prepared.tracks.size() > static_cast<std::size_t>(voiceWidth)) {
-      akseq::codec::akao::ConsolidateReport fold;
-      prepared = akseq::codec::akao::consolidateTracks(prepared, static_cast<int>(voiceWidth), &fold);
-      char line[320];
-      std::snprintf(line, sizeof(line),
-                    "%d track(s) folded onto %d hardware voice(s) to sound like this driver: %d note(s) "
-                    "kept, %d dropped, %d control write(s) dropped",
-                    fold.sourceTracks, fold.outputTracks, fold.notesKept, fold.notesDropped,
-                    fold.controlEventsDropped);
-      foldReport_ = line;
-      for (const std::string& diagnostic : fold.diagnostics) {
-        if (foldReport_.size() > 900) break;
-        foldReport_ += "; ";
-        foldReport_ += diagnostic;
-      }
-    }
     playbackSequence_ =
         std::make_shared<const akseq::codec::akao::Sequence>(std::move(prepared));
     options.bank = playerBank;

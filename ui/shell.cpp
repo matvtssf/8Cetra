@@ -8498,18 +8498,13 @@ void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequenc
     previewTargetEffectsReport_ = "not a SNES target: the PS1 reverb stands";
     return;
   }
-  // THE S-DSP'S EIGHT VOICES, KEPT BY FOLDING RATHER THAN SILENCING (the user's 2026-10-18 report: the
-  // sequencer must sound like the selected driver; a converted 16-track song cannot keep 16 channels). The
-  // same merge the export modal offers folds the parts onto eight voices, so the preview stays audible and
-  // the chosen driver's eight-voice character is kept. The editor model is untouched - this is a copy.
-  std::string foldNote;
-  if (sequence.tracks.size() > 8) {
-    akseq::codec::akao::ConsolidateReport fold;
-    sequence = akseq::codec::akao::consolidateTracks(sequence, 8, &fold);
-    foldNote = "; " + std::to_string(fold.sourceTracks) + " track(s) folded onto 8 voices (" +
-               std::to_string(fold.notesKept) + " note(s) kept, " + std::to_string(fold.notesDropped) +
-               " dropped)";
-  }
+  // THE S-DSP'S EIGHT VOICES, WITHOUT ARRANGING THE SONG. The user's 2026-10-19 bug report: clicking Convert
+  // on an FF7->FF4 mapping must CONVERT, not perform an arrangement. The preview used to fold a >8-track song
+  // onto eight voices with `consolidateTracks`, which merges notes onto other channels and drops the ones that
+  // fit nowhere - audible as an arrangement. The preview now plays the model as written: the sandbox player's
+  // `OneToOne` allocation sounds tracks 1-8 and leaves 9+ silent, exactly as the loaded playback and the VU
+  // strip (channels 9-24 red) already treat them. Folding remains an explicit export-modal option.
+  const std::string foldNote;
   if (sequence.snesEcho.present) {
     previewTargetEffectsReport_ = "the model's own S-DSP state is the authority (kept)" + foldNote;
     return;
