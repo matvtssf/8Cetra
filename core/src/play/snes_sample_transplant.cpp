@@ -213,14 +213,25 @@ void scanUsage(const Sequence& sequence, int maxTracks, UsageScan* out) {
 enum class ImageKind : std::uint8_t { None, Rom, Snapshot };
 
 ImageKind decideImageKind(std::string_view given, std::span<const std::uint8_t> image) {
-  if (given == "rom") return ImageKind::Rom;
-  if (given == "spc") return ImageKind::Snapshot;
+  const auto shapeSaysSnapshot = [&image]() {
+    if (image.empty() || image.size() < snes::kSpcMinSize) return false;
+    return snes::SpcSnapshot::fromBytes(image).ok();
+  };
+  if (given == "rom") {
+    // A CALLER THAT SAID "rom" BUT HANDED A SNAPSHOT IS CORRECTED, NOT REFUSED: the two images cannot be
+    // confused by size (every cartridge this family runs on is >= 1 MiB, every `.spc` is 65,920 bytes), so the
+    // shape is the stronger fact. The transplant's own report names which reader ran.
+    if (image.size() < 0x100000u && shapeSaysSnapshot()) return ImageKind::Snapshot;
+    return ImageKind::Rom;
+  }
+  if (given == "spc") {
+    if (image.size() >= 0x100000u && !shapeSaysSnapshot()) return ImageKind::Rom;
+    return ImageKind::Snapshot;
+  }
   if (!given.empty()) return ImageKind::None;
   // EMPTY ASKS THE IMAGE: a full `.spc` container validates structurally; a cartridge is >= 1 MiB and is
   // what the ROM extractor itself requires (`extractSnesBrrBankFromRom`).
-  if (!image.empty() && image.size() >= snes::kSpcMinSize) {
-    if (snes::SpcSnapshot::fromBytes(image).ok()) return ImageKind::Snapshot;
-  }
+  if (shapeSaysSnapshot()) return ImageKind::Snapshot;
   if (image.size() >= 0x100000u) return ImageKind::Rom;
   return ImageKind::None;
 }

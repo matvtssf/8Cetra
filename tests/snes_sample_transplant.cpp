@@ -387,6 +387,18 @@ void testMechanismSnapshotRoute() {
 
   std::printf("mechanism (snapshot route): %zu sample(s), %zu byte(s), %zu reclaimed, %zu slot(s) remapped\n",
               compared, transplant.bytesCopied, transplant.bytesReclaimed, transplant.remappedSlots);
+
+  // A MISLABELLED IMAGE IS CORRECTED BY ITS SHAPE. A snapshot handed as "rom" still reads as the snapshot it
+  // is (a `.spc` is 65,920 bytes and a cartridge is >= 1 MiB, so the two cannot be confused), which keeps a
+  // caller's bookkeeping mistake from silently disabling the transplant.
+  {
+    akseq::play::SnesTransplantOptions mislabelled = options;
+    mislabelled.sourceImageKind = "rom";
+    const auto again = akseq::play::transplantSnesSamples(targetBytes, song, mislabelled);
+    check(again.ok(), "a snapshot labelled 'rom' was refused instead of being read as a snapshot: " + again.error);
+    check(again.samples.size() == transplant.samples.size(),
+          "the mislabelled image carried a different sample set");
+  }
 }
 
 // =============================================================================
