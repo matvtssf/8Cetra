@@ -663,7 +663,14 @@ song with byte/slot counts; cross-SNES sample space is the target snapshot's own
 cannot fit is refused with needed/available bytes (never a silent target-library substitution); an FF4
 source opened from a `.spc` snapshot decodes with raw `0x40+k` operands and is refused by name (use the ROM
 decode path); a PS1 -> SNES export without the target cartridge maps onto the supplied reference snapshot's
-own DIR slots, so the full target library needs the target cartridge/snapshot in the session; and the Open
-card still supports FF5 `.spc` snapshots only, so exported FF4/FF6 files are verified by their driver
-decoders rather than by re-opening them in the app.
+own DIR slots (measured: the supplied FF4 base's loaded set is its resident samples 0..6, so the FF7 song's
+7 translated programs address those and the file plays FF4 samples - the full target library needs the
+target cartridge/snapshot in the session); the transport's ARAM figure on a PS1 -> SNES target is that
+target-budget estimate and can read over 64 KiB (measured 67/64 on the FF6 target) even though the export
+keeps the base snapshot's unedited bank and the file is 65,920 bytes - it is the meter's docs/87 section 3
+rule, not an export fit failure; the FF4 -> ff5/ff6 GAIN -> ADSR commands are asserted through the core
+target decoders (`decodeFf5SpcToFf7` / `decodeFf6SpcToFf7`, 33 / 56 ADSR field commands in the test's
+files), because the shipped CLI has no V4-sequence reader; and the Open card still supports FF5 `.spc`
+snapshots only, so exported FF4/FF6 files are verified by their driver decoders rather than by re-opening
+them in the app.
 
