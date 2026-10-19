@@ -195,6 +195,32 @@ Note names use the same octave convention as the piano roll (`key / 12 - 1`, MID
 model must not name the same note an octave apart. This was a defect found during the screenshot review —
 §7.2.
 
+### 2.6 The explanation page is localized
+
+The user's follow-up: *"please don't forget the jp locale for the explanations page."* Everything the page
+SAYS now goes through the project's locale catalog (`akseq::loc`): every title, every detail paragraph, every
+field name and its prose values, every region name — **558 `hexdoc.*` keys** with a real Japanese translation,
+English reproduced character for character. The English output is unchanged, measured two ways: the 322
+pre-localization assertions still pass, and a pre-change baseline hash of every explanation across 24 documents
+(synthetic AKAO/PSF/SPC/iNES/SNES plus the real FF7 Prelude image, an FF5 and an FF4 `.spc`) differs by zero
+lines after the change.
+
+Identifiers stay identifiers in both languages: opcode mnemonics (`ProgramChange`, `LoopEnd`…), S-DSP register
+names and ids (`KON`, `EON`, `SRCN`…), hex spellings, note names (`E4`), format signatures and code identifiers
+quoted in explanations. A Japanese sample for the synthetic sequence's first note byte:
+
+```
+0x8001011A: トラック1、ティック0: 音符 E-1（16分音符、12 ティック）
+音符バイトは 音階クラス * 11 + 音長インデックス です。このバイト 0x30 = クラス 4、インデックス 4 なので、
+デルタタイム表から 16分音符、12 ティック が得られます。 … (フィールド: カテゴリ = 音符, キー = 4, …)
+```
+
+The documents are built with the locale in force when they are built, and the shell's language-change path
+already ends in `hex_->retranslate(); refreshHexView();`, so switching the UI to Japanese re-words the page in
+place. A new fixture-free test section (section [7] of `tests/hex_document.cpp`) asserts it: Japanese title,
+detail and field names, the identifiers preserved, no English "Track" left behind, and English restored when
+the locale switches back.
+
 ## 3. Wiring, in one paragraph
 
 `buildUi` builds the splitter and connects `HexPane::byteSelected` to `onHexByteSelected` and
@@ -220,18 +246,21 @@ tree. The packaged binary is the artefact every claim below was re-checked again
 
 ### 4.2 The fixture-free unit test
 
-`build-lead\tests\hex_document.exe` → **`checks: 322 passed, 0 failed`**, six sections (AKAO image, PSF, SPC,
-iNES, SNES cartridge, degenerate inputs), exit 0. Three of the assertions were added by this round's review
-pass: a note byte's detail must state the pitch-and-length rule (not the generic fallback), the same byte must
-spell the note's octave the way the piano roll does, and a negative octave must use one hyphen (`E-1`, not
-`E--1`).
+`build-lead\tests\hex_document.exe` → **`checks: 346 passed, 0 failed`**, seven sections (AKAO image, PSF, SPC,
+iNES, SNES cartridge, degenerate inputs, Japanese explanation page), exit 0. Three assertions were added by the
+layout/format review pass: a note byte's detail must state the pitch-and-length rule (not the generic
+fallback), the same byte must spell the note's octave the way the piano roll does, and a negative octave must
+use one hyphen (`E-1`, not `E--1`). Twenty-four more are the localization section: Japanese title, detail, field
+names and fallback sentences, identifiers left alone, and English restored after the locale switches back.
 
 ### 4.3 The suite
 
-`ctest --test-dir build-lead --output-on-failure -j 4` → **120/120 passed**, including `hex_document` and
-`hex_view` (the app's `--selftest-hex`, 1.86 s). `--selftest-ui` is green as part of the same suite.
+`ctest --test-dir build-ui --output-on-failure -j 4` → **120/120 passed**, including `hex_document` and
+`hex_view` (the app's `--selftest-hex`). `--selftest-ui` is green as part of the same suite; `loc_catalog`
+→ **9800 checks passed, 0 failed** (the 558 new `hexdoc.*` keys are in both catalogs with matching placeholders,
+and the generated table matches both files).
 
-`tools\selftests_all.ps1 -BuildDir build-lead` → **11 run, 0 failed, 0 skipped** — the eleven flags include
+`tools\selftests_all.ps1 -BuildDir build-ui` → **11 run, 0 failed, 0 skipped** — the eleven flags include
 the new `selftest-hex` row with its FF7PSF + FF5SNES fixtures — and the two `--ui-strings` runs resolve
 73/73 strings in `en` and `ja` and differ (so the one-locale bug cannot pass).
 

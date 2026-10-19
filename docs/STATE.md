@@ -235,3 +235,40 @@ no emulator launched.
 
 **2026-10-19 report (999 demo + Final Battle re-export; docs/88 §10, commit 852732c).** Two fixes. (1) The SNES export path did not bake a foreign model for the target (playback did), so a converted FF7 999 export lost its drums; OutputRequest::sourceDriverId + baking in ncodeSnesSnapshot (with a target bank built from the supplied snapshot when the caller's bank has no percussion rows) makes ff4/ff5/ff6 exports report aked the model ... 125 drum hit(s) as notes and write them into the 65,920-byte .spc; driver_fit gates the writer path. (2) The FF4 writer refused songs larger than the supplied base's 4,080-byte song region (out of memory after a few edits); it now fills that region and spills track streams into free ARAM spans computed from the base's own DSP directory and BRR END flags, leaving every sample/driver byte identical - new fixture-free test f4_free_space proves a long song exports with 13 samples byte-identical and 1,440 notes re-decoding. Open: bug 2 (FF7->FF4 Convert performing an arrangement) needs the observable named by the user; the ARAM pane's 96KiB reading on an FF4 import is the PSX-ADPCM playback bank, not the writer, and should quote the song's original BRR bytes next. Full-tree packaging was blocked by another agent's in-flight hex-viewer files in the shared tree; this commit was verified in a clean worktree at HEAD.
 
+## The MML tab's hex viewer (2026-10-19, docs/89)
+
+The user's request: a hex viewer "to see the details of an SPC or PSF", in the MML tab, showing "real time
+changes", and explaining any byte in the SPC/PSF/ROM when clicked. Landed as `core/hexdoc` (regions, per-byte
+notes and per-track timelines for the AKAO program image, PSF container, SPC snapshot incl. FF5/FF4 ARAM events
+and all 128 S-DSP registers, iNES and SNES ROMs) plus `ui/hex_view` (`HexPane`: source selector, follow
+playhead, custom-painted grid, explanation page). The shell offers each loaded document's own bytes (sequence
+image only when the model IS that image's sequence; the PSF/SPC/ROM bytes kept by the load paths; an FF5 ROM's
+synthesised snapshot and its cartridge). Layout is the user's steer: **MML text left column, hex viewer right
+column, explanation below the grid** ("put the hex viewer on the RIGHT now the bottom ... it makes no sense to
+put two thin views of text vertically, it leaves too much open space on the right side"). Real time = rebuild on
+load and on every edit (`refreshModelViewsForEdit`), live spans from `spansAtTick` at the transport poll,
+forward-only follow; a click on an event byte also seeks there. The explanation page is localized in `en` and
+`ja` through **558 `hexdoc.*` catalog keys** (the user's "please don't forget the jp locale for the explanations
+page"), with English output byte-identical (verified by hash across 24 documents) and identifiers — mnemonics,
+register names, hex, note names — left as identifiers.
+
+Measured: zero-warning build; `hex_document` **346/346** checks (incl. a Japanese section); `loc_catalog`
+**9800/9800**; ctest **120/120**; `selftests_all` **11/11** (the new `selftest-hex` row included);
+`--ui-strings` 73/73 in `en` and `ja`; ASan `--selftest-hex` exit 0, no report; packaged
+`dist\8Cetra\8Cetra.exe --selftest-hex` PASS and its en/ja screenshots reviewed.
+
+Defects fixed on the way: (1) a **pre-existing heap-use-after-free** (docs/89 §7.1): `InstrumentPanel` keeps a
+raw `AkaoBank*`, and the edit paths (`applyModelChange`, undo, redo) rebuilt the Player without re-pointing it,
+so the next load read freed memory — ASan found it while diagnosing an apparent crash in `--selftest-hex`;
+`syncInstrumentPanelBank()` now runs after every Player rebuild, the rule the load paths and `onDriverChange`
+already followed. (2) The MML text and hex documents were stale after transpose/undo/redo (those paths skip
+`refreshFromModel`), making "real time changes" a claim; `refreshModelViewsForEdit` refreshes exactly the two
+model views. (3) A note byte's explanation showed the generic fallback instead of the note rule, and spelled
+notes an octave above the piano roll's own `key/12 - 1`; both fixed and pinned by checks.
+
+Limits: FF4 `.spc` note bytes carry no ARAM address in that decoder (commands/tables only); SNES/NES ROMs get
+container/header explanations, not per-note ones; a converted song offers no sequence-image source; the PSF
+program is zlib-compressed (the sequence image is the decoded view); live spans exist only for the sequence
+image; the pane does not edit.
+
+

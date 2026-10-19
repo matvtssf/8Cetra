@@ -28,6 +28,7 @@
 #include "akseq/codec/nes/nes_rom.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/hexdoc/hex_document.h"
+#include "akseq/loc/loc.h"  // setLocale(Locale): the explanation page is localized (docs/07)
 #include "akseq/psf/psf_file.h"
 
 namespace {
@@ -1052,6 +1053,89 @@ void testDegenerateInputs() {
         "an out-of-range address lookup does not crash", "crash", "a value");
 }
 
+// =============================================================================
+// 7. The explanation page in Japanese (the user's "please don't forget the jp locale")
+// =============================================================================
+
+void testJapaneseExplanations() {
+  std::printf("\n[7] the explanation page is localized in Japanese\n");
+  const std::vector<std::uint8_t> image = makeAkaoImage();
+  const akseq::codec::akao::Result<akseq::codec::akao::Sequence> decoded =
+      akseq::codec::akao::decode(image, kAkaoImageVma);
+  CHECK(decoded.ok(), "the hand-built AKAO image decodes",
+        decoded.ok() ? "ok" : std::string(akseq::base::codeName(decoded.error.code)), "Ok");
+  if (!decoded.ok()) return;
+
+  // THE DOCUMENT IS BUILT UNDER THE LOCALE IT WILL BE READ IN. The shell rebuilds the hex sources
+  // after a language change (`refreshHexView`), which is exactly this: build once per locale, then
+  // explain. The English document stays byte-identical — the earlier sections and the 322-check
+  // gate prove that — so here the SAME input must come out Japanese.
+  akseq::loc::setLocale(akseq::loc::Locale::Japanese);
+  const akseq::hexdoc::HexDocument japanese =
+      akseq::hexdoc::HexDocument::sequenceImage(decoded.value, image, "synthetic.minipsf", "ja");
+  const akseq::hexdoc::ByteExplanation note = japanese.explain(kAkaoSequenceOffset + 0x1A);
+  CHECK_CONTAINS(note.title, "トラック1", "the ja title names the track in Japanese");
+  CHECK_CONTAINS(note.title, "ティック0", "the ja title names the tick in Japanese");
+  CHECK_CONTAINS(note.title, "音符 E-1",
+                 "the ja title says 音符 and keeps the note name as an identifier");
+  CHECK(note.title.find("Track") == std::string::npos,
+        "the ja title contains no English 'Track'", note.title, "Japanese title text only");
+  CHECK_CONTAINS(note.detail, "音階クラス", "the ja note rule is translated");
+  CHECK(fieldOf(note, "キー") == "4",
+        "the KEY field name is Japanese while its value is the identifier",
+        fieldOf(note, "キー"), "4");
+  CHECK(fieldOf(note, "カテゴリ") == "音符", "the CATEGORY field value is localized",
+        fieldOf(note, "カテゴリ"), "音符");
+  CHECK(fieldOf(note, "ティック") == "0", "the TICK field name is Japanese",
+        fieldOf(note, "ティック"), "0");
+
+  // A REGION FALLBACK is localized too: a byte outside the sequence explains the region it is in.
+  const akseq::hexdoc::ByteExplanation regionByte = japanese.explain(0x10);
+  CHECK_CONTAINS(regionByte.title, "プログラムイメージ", "the ja region fallback is translated");
+  CHECK(regionByte.title.find("program image") == std::string::npos,
+        "no English region name is left in ja", regionByte.title, "Japanese only");
+  CHECK_CONTAINS(regionByte.detail, "フォーマット構造",
+                 "the ja region detail is translated as well");
+
+  // A header field title is Japanese but keeps the hex identifier.
+  const akseq::hexdoc::ByteExplanation header = japanese.explain(kAkaoSequenceOffset + 0x04);
+  CHECK_CONTAINS(header.title, "シーケンス ID", "the ja header field title is translated");
+  CHECK_CONTAINS(header.title, "0x07", "hex spellings stay identifiers in ja");
+
+  // An opcode mnemonic is an IDENTIFIER and stays as written.
+  const akseq::hexdoc::ByteExplanation command = japanese.explain(kAkaoSequenceOffset + 0x2A);
+  CHECK_CONTAINS(command.title, "ProgramChange", "the mnemonic stays an identifier in ja");
+  CHECK_CONTAINS(command.title, "トラック2", "the ja command title names the track");
+  CHECK_CONTAINS(command.detail, "オペランド", "the ja command detail is translated");
+
+  // The click fallbacks are translated at CALL time, not baked into the document.
+  const akseq::hexdoc::ByteExplanation outside = japanese.explain(image.size());
+  CHECK_CONTAINS(outside.title, "範囲外", "the ja out-of-range title is translated");
+
+  // The SPC/DSP side is Japanese too: the register NAME stays an identifier while the sentence
+  // about it is translated.
+  const std::vector<std::uint8_t> spc = makeSpcFile();
+  const akseq::hexdoc::HexDocument spcJapanese =
+      akseq::hexdoc::HexDocument::spcContainer(spc, "synthetic.spc");
+  const akseq::hexdoc::ByteExplanation eon = spcJapanese.explain(0x10100 + 0x4D);
+  CHECK_CONTAINS(eon.title, "S-DSP レジスタ", "the ja DSP register title is translated");
+  CHECK_CONTAINS(eon.title, "EON", "the register name stays an identifier in ja");
+  CHECK_CONTAINS(eon.detail, "エコー有効マスク", "the ja DSP register detail is translated");
+
+  // BACK TO ENGLISH: the same input must produce the English wording again, so a language change
+  // (which rebuilds the views) round-trips instead of leaving stale Japanese on screen.
+  akseq::loc::setLocale(akseq::loc::Locale::English);
+  const akseq::hexdoc::HexDocument english =
+      akseq::hexdoc::HexDocument::sequenceImage(decoded.value, image, "synthetic.minipsf", "en");
+  const akseq::hexdoc::ByteExplanation englishNote = english.explain(kAkaoSequenceOffset + 0x1A);
+  CHECK_CONTAINS(englishNote.title, "Track 1, tick 0: note E-1",
+                 "the English title comes back after restoring the locale");
+  CHECK(fieldOf(englishNote, "Key") == "4", "the English field name comes back",
+        fieldOf(englishNote, "Key"), "4");
+  CHECK_CONTAINS(english.explain(image.size()).title, "outside",
+                 "the English out-of-range fallback comes back");
+}
+
 }  // namespace
 
 int main() {
@@ -1074,6 +1158,9 @@ int main() {
   failuresBefore = g_failures;
   testDegenerateInputs();
   std::printf("%s [6] degenerate inputs\n", g_failures == failuresBefore ? "PASS" : "FAIL");
+  failuresBefore = g_failures;
+  testJapaneseExplanations();
+  std::printf("%s [7] Japanese explanations\n", g_failures == failuresBefore ? "PASS" : "FAIL");
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

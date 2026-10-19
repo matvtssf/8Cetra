@@ -1002,3 +1002,586 @@ preferences.apply = 適用
 audio.alert.driver = オーディオ出力が動作していません: {detail}
 audio.alert.fallback = 選択したオーディオドライバーを起動できませんでした: {detail}
 audio.alert.jitter = 音切れ: 直近1秒で {count} 回。再生が途切れています。このシステムは {rate} Hz の {buffer} サンプルバッファに追従できません — 環境設定でバッファサイズを増やすか、サンプルレートまたは品質を下げてください。
+
+# --- hex viewer: byte explanations (docs/89) -----------------------------------------------
+#
+# バイト説明ペインが表示する文面（タイトル、詳細、フィールド名、リージョン名）。
+# オペコードのニーモニック（ProgramChange など）、レジスタ名（MVOLL、DIR など）、
+# 16 進表記（0x1C14）、音名（E4）、DSP レジスタ ID、ファイルシグネチャは識別子として
+# 両言語でそのまま表示する。
+hexdoc.emptyValue = （空）
+hexdoc.sizeBytes = {count} バイト
+hexdoc.noteText = {note}（{length}）
+hexdoc.length.withTicks = {name}、{ticks} ティック
+hexdoc.length.ticksOnly = {ticks} ティック
+hexdoc.length.whole = 全音符
+hexdoc.length.half = 2分音符
+hexdoc.length.quarter = 4分音符
+hexdoc.length.eighth = 8分音符
+hexdoc.length.16th = 16分音符
+hexdoc.length.32nd = 32分音符
+hexdoc.length.64th = 64分音符
+hexdoc.length.quarterTriplet = 4分3連符
+hexdoc.length.eighthTriplet = 8分3連符
+hexdoc.length.16thTriplet = 16分3連符
+hexdoc.length.32ndTriplet = 32分3連符
+hexdoc.yes = はい
+hexdoc.no = いいえ
+hexdoc.value.signature = シグネチャ
+hexdoc.value.unused0000 = 未使用（0x0000）
+hexdoc.value.aram = ARAM {address}
+hexdoc.value.ticks = {ticks} ティック
+hexdoc.category.note = 音符
+hexdoc.category.tie = タイ
+hexdoc.category.rest = 休符
+hexdoc.category.control = 制御
+hexdoc.category.loop = ループ
+hexdoc.category.jump = 分岐
+hexdoc.category.end = 終端
+hexdoc.category.tempo = テンポ
+hexdoc.category.meter = 拍子
+hexdoc.category.unknown = 不明
+hexdoc.ff5class.note = 音符
+hexdoc.ff5class.tie = タイ
+hexdoc.ff5class.rest = 休符
+hexdoc.state.ended = （End で終了）
+hexdoc.state.loops = （ループ: デコード済みのバイトに戻りました）
+hexdoc.state.unresolved = （未解決: 終端のないまま終わりました）
+hexdoc.state.shortEnded = （終了）
+hexdoc.state.shortLoops = （ループ）
+hexdoc.state.shortUnresolved = （未解決）
+hexdoc.opt.psf1 = PSF1（PlayStation）
+hexdoc.opt.notPsf1 = PSF1 ではありません
+hexdoc.opt.zlib = zlib
+hexdoc.opt.uncompressed = 非圧縮
+hexdoc.opt.vertical = 垂直
+hexdoc.opt.horizontal = 水平
+hexdoc.opt.nes20 = NES 2.0 ヘッダー（flags7 のビット 2-3 = 10）
+hexdoc.opt.ines10 = iNES 1.0 ヘッダー
+hexdoc.pointer.low = 下位
+hexdoc.pointer.high = 上位
+
+# --- hex viewer: field names ---------------------------------------------------------------
+hexdoc.field.a = A
+hexdoc.field.address = アドレス
+hexdoc.field.aramAddress = ARAM アドレス
+hexdoc.field.aramStart = ARAM 開始
+hexdoc.field.bankFileOffset = バンクのファイルオフセット
+hexdoc.field.battery = 電池
+hexdoc.field.bytes = バイト数
+hexdoc.field.cartridgeType = カートリッジ種別
+hexdoc.field.category = カテゴリ
+hexdoc.field.checksum = チェックサム
+hexdoc.field.chrBanks = CHR バンク数（8 KiB）
+hexdoc.field.class = クラス
+hexdoc.field.command = コマンド
+hexdoc.field.complement = 補数
+hexdoc.field.compression = 圧縮
+hexdoc.field.crc32 = CRC-32
+hexdoc.field.decompressedSize = 展開後サイズ
+hexdoc.field.developerId = 開発者 ID
+hexdoc.field.duration = 長さ
+hexdoc.field.engine = エンジン
+hexdoc.field.field = フィールド
+hexdoc.field.firTap = FIR タップ
+hexdoc.field.gameTitle = ゲームタイトル
+hexdoc.field.headerFlavour = ヘッダー形式
+hexdoc.field.hex = 16進
+hexdoc.field.index = インデックス
+hexdoc.field.irqVector = IRQ/BRK ベクタ
+hexdoc.field.key = キー
+hexdoc.field.length = 音長
+hexdoc.field.liveCursor = ライブカーソル
+hexdoc.field.loopAram = ループ（ARAM）
+hexdoc.field.mapMode = マップモード
+hexdoc.field.mapper = マッパー
+hexdoc.field.mapperHigh = マッパー上位ニブル
+hexdoc.field.mapperLow = マッパー下位ニブル
+hexdoc.field.mirroring = ミラーリング
+hexdoc.field.opcode = オペコード
+hexdoc.field.operand = オペランド
+hexdoc.field.operandBytes = オペランドバイト数
+hexdoc.field.operandIndex = オペランド番号
+hexdoc.field.operands = オペランド数
+hexdoc.field.pc = PC
+hexdoc.field.pointer = ポインタ
+hexdoc.field.prgBanks = PRG バンク数（16 KiB）
+hexdoc.field.programSize = プログラムサイズ
+hexdoc.field.psw = PSW
+hexdoc.field.region = 地域
+hexdoc.field.register = レジスタ
+hexdoc.field.reservedSize = 予約サイズ
+hexdoc.field.resetVector = RESET ベクタ
+hexdoc.field.resident = 常駐
+hexdoc.field.reverbType = リバーブ種別
+hexdoc.field.romSize = ROM サイズ
+hexdoc.field.romWord = ROM ワード
+hexdoc.field.sequenceId = シーケンス ID
+hexdoc.field.sequenceOffset = シーケンスオフセット
+hexdoc.field.signature = シグネチャ
+hexdoc.field.signedOperand = 符号付きオペランド
+hexdoc.field.size = サイズ
+hexdoc.field.soundingTicks = 発音ティック数
+hexdoc.field.sp = SP
+hexdoc.field.sramSize = SRAM サイズ
+hexdoc.field.startAram = 開始（ARAM）
+hexdoc.field.storedOffset = 格納値
+hexdoc.field.storedSize = 格納サイズ
+hexdoc.field.streamStartsAt = ストリーム開始位置
+hexdoc.field.tagFormat = タグ形式
+hexdoc.field.tags = タグ数
+hexdoc.field.targetAddress = ターゲット（アドレス）
+hexdoc.field.targetSequence = ターゲット（シーケンス）
+hexdoc.field.tick = ティック
+hexdoc.field.ticks = ティック数
+hexdoc.field.timestamp = タイムスタンプ
+hexdoc.field.title = タイトル
+hexdoc.field.track = トラック
+hexdoc.field.trackBits = トラックビット
+hexdoc.field.tracks = トラック数
+hexdoc.field.trainer = トレーナー
+hexdoc.field.value = 値
+hexdoc.field.version = バージョン
+hexdoc.field.voice = ボイス
+hexdoc.field.x = X
+hexdoc.field.y = Y
+
+# --- hex viewer: the click answer's fallbacks -----------------------------------------------
+hexdoc.explain.noAnnotation = このバイトには注釈がありません
+hexdoc.explain.noMeaning = このバイトにデコードされた意味はありません。フォーマット上、特定のフィールドは割り当てられていません。
+hexdoc.explain.noRegion.detail = このバイトを覆うノートもリージョンもありません。このドキュメントが示すどの範囲にも属さないため、ここでフォーマットについて言えることはありません。
+hexdoc.explain.outOfRange.title = オフセット {offset} はこのドキュメント（{size}）の範囲外です
+hexdoc.explain.outOfRange.detail = そのオフセットにバイトはないため、フォーマットについて説明できることはありません。末尾より先のクリックは不明なデータではなく、ビューの不具合です。
+
+# --- hex viewer: AKAO titles, rules and opcode details --------------------------------------
+hexdoc.title.note = トラック{track}、ティック{tick}: 音符 {note}
+hexdoc.title.tie = トラック{track}、ティック{tick}: タイ {length}
+hexdoc.title.rest = トラック{track}、ティック{tick}: 休符 {length}
+hexdoc.title.event = トラック{track}、ティック{tick}: {mnemonic}
+hexdoc.title.branch = {base} → シーケンス {target}（アドレス {address}）
+hexdoc.title.branchCount = {base} 回数 {count}
+hexdoc.title.eventOperand = {base} {operand}
+hexdoc.title.eventOperandSigned = {base} {operand}（符号付き {signed}）
+hexdoc.title.operand = トラック{track}、ティック{tick}: {mnemonic} オペランド {index}/{count} = {value}（{hex}）
+hexdoc.title.pointer = トラック{track} ポインタ {half} バイト: {value} -> シーケンス {destination} のストリーム
+hexdoc.title.unreached = デコーダーが到達しなかったバイト: 宣言されたシーケンス内の {count} バイト
+hexdoc.branch.rule = 末尾の 2 オペランドバイトは、命令の先頭ではなく命令の直後のバイトから測った符号付き 16 ビットオフセットです。{after} からオフセット {offset} を足すと、シーケンス相対のターゲット {target}（PSX アドレス {address}）になります。
+hexdoc.branch.unconditional = 0xEE は無条件です。デコーダーは常にこの分岐をたどります。
+hexdoc.branch.conditional = 0xEF は CPU 条件分岐で、このデコーダーは「不成立」としてたどります。以下に示す到達先は、最初のパスでは通らない側です。
+hexdoc.branch.loopBranch = 0xF0 LoopBranch は、囲んでいるループの最後のパスで分岐します。
+hexdoc.branch.loopBreak = 0xF1 LoopBreak は、囲んでいるループからの条件付きの早期脱出です。
+hexdoc.operand.loopCount = 0xF0/0xF1 の最初のオペランドはパス回数のバイト（0 は 256 を意味します）で、到達先の一部ではありません。続く 2 バイトが符号付き 16 ビットオフセットです。
+hexdoc.operand.width1 = オペコード表では、このコマンドのオペランドは 1 バイトです。
+hexdoc.operand.width2 = オペコード表では、このコマンドのオペランドは 2 バイトで、デコーダーはこれを 1 つのリトルエンディアン 16 ビット値として読みます。
+hexdoc.operand.width3 = オペコード表では、このコマンドのオペランドは 3 バイトで、先頭の 1 バイトのフィールドに 16 ビット値が続きます。
+hexdoc.operand.detail = '{mnemonic}' の {count} 個中 {index} 番目のオペランドです。{width}
+hexdoc.note.rule = 音符バイトは 音階クラス * 11 + 音長インデックス です。このバイト {opcode} = クラス {class}、インデックス {index} なので、デルタタイム表から {length} が得られます。
+hexdoc.note.overridden = 実際に書かれたデルタは {length} です。以前の 0xA2 NextNoteLength または 0xDC FixedDuration が、このバイトが表す音長を上書きしています。
+hexdoc.note.sounding = ドライバーは発音区間から 2 ティックを差し引くため、この音符は {duration} ティック鳴ります。キー {key} は オクターブ * 12 + 音階クラス です。
+hexdoc.note.tie = タイのバイトは同じ 11 個の音長に対するクラス 12（0x84..0x8E）です。発音を持たず、直前の音符を自身のデルタだけ延長します。
+hexdoc.note.rest = 休符のバイトは同じ 11 個の音長に対するクラス 13（0x8F..0x99）です。トラックのクロックはデルタだけ進み、発音はありません。
+hexdoc.pointer.detail = エントリは {slot} にあり、値は {stored} です。ポインタは 2 バイトのスロットの終端からの相対値なので、ストリームは スロット {slot} + 2 + {stored} = シーケンス {destination}、イメージオフセット {imageOffset}、アドレス {address} から始まります。
+hexdoc.detail.unreached = これらのバイトはシーケンスの宣言長の内側にありますが、デコードされたイベント、ヘッダーフィールド、トラックポインタのどれも所有していません。条件分岐のもう一方の経路か、未使用のアラインメントがここにあります。フォーマット自体が、このビルドで断言できる意味を割り当てていません。
+hexdoc.detail.end = トラックの終端です。ドライバーはこのバイトでストリームの読み取りを止めるため、これ以降のバイトはこのトラックに属しません。
+hexdoc.detail.programChange = ProgramChange: オペランド 1 バイトが、このトラックのボイスが使う音色（プログラム）を選択します。以降の音符は、次に変更されるまでそのプログラムで鳴ります。
+hexdoc.detail.nextNoteLength = NextNoteLength: オペランドが 次の 音符・タイ・休符 のデルタを上書きします。そのイベント自身の音長インデックスは 1 回だけ無視されます。
+hexdoc.detail.volume = Volume: オペランド 1 バイトは、ドライバーの 0..127 の範囲でのトラック音量です。0 は無音であり、「未設定」ではありません。
+hexdoc.detail.pitchSlide = PitchSlide: 最初のオペランドは半音単位のスライド量、2 番目はティック単位の長さです。ドライバーは現在の音符のピッチをその分だけ滑らせます。
+hexdoc.detail.octave = Octave: オペランドのビット 0..3 が、音符バイトに掛けるオクターブレジスタを置き換えます（キー = オクターブ * 12 + 音階クラス）。
+hexdoc.detail.octaveUp = OctaveUp: トラックのオクターブレジスタを 1 上げます。
+hexdoc.detail.octaveDown = OctaveDown: トラックのオクターブレジスタを 1 下げます。
+hexdoc.detail.expression = Expression: オペランド 1 バイトは 0..127 の副音量で、トラック音量の上に適用されます。
+hexdoc.detail.pan = Pan: オペランド 1 バイト。0x40 が中央で、それより大きい値はドライバーのパン表でボイスを右へ動かします。
+hexdoc.detail.resetAdsr = ResetAdsr: 選択中の音色自身のエンベロープを再読み込みし、それ以前に書かれたトラックごとの ADSR コマンドを破棄します。
+hexdoc.detail.reverbOn = ReverbOn: このトラックを PS1 SPU のリバーブユニットに送ります。
+hexdoc.detail.reverbOff = ReverbOff: このトラックをリバーブユニットから外します。
+hexdoc.detail.loopStart = LoopStart: 回数付きループを開きます。デコーダーはループ位置を記録し、ループ本体へ進みます。
+hexdoc.detail.loopUntil = LoopUntil: 対応する LoopStart が開いた回数付きループを閉じます。オペランドはパス回数で、0 は 256 回として読まれます（無限回数はありません）。
+hexdoc.detail.loopAgain = LoopAgain: 囲んでいる LoopStart へ無条件に戻ります。そのためデコーダーの単一経路の走査は、デコード済みのバイトに到達したところで止まります。
+hexdoc.detail.slurOn = SlurOn: 次の音符は切り離されず、直前の音符に重なって鳴ります。
+hexdoc.detail.slurOff = SlurOff: スラーの連続を終えます。
+hexdoc.detail.legatoOn = LegatoOn: 音符はドライバーのリリース間隔で短縮されません。
+hexdoc.detail.legatoOff = LegatoOff: レガートの連続を終えます。
+hexdoc.detail.tempo = Tempo: 2 バイトのオペランドは、プレイヤーが BPM に変換する 16 ビットの周期です。曲全体が 1 つのテンポを共有するため、このイベントはボイスではなくシーケンサーの状態です。
+hexdoc.detail.reverbDepth = ReverbDepth: このトラックのリバーブのウェット深さを設定します。
+hexdoc.detail.drumOn = DrumOn: このトラックをドラムモードに切り替えます。音符バイトの音階クラスが、音高のキーではなくキットのレコードを選びます。
+hexdoc.detail.drumOff = DrumOff: トラックを音高付きの音符に戻します。
+hexdoc.detail.programChangeNoAttack = ProgramChangeNoAttack: ボイスのエンベロープを再アタックせずにプログラムを選択します。
+hexdoc.detail.timeSignature = TimeSignature: 拍子を表す 2 つのオペランドです。記譜ビューはこれを拍子マーカーとして読みます。
+hexdoc.detail.measure = Measure: 小節の区切りを示します。記譜ビューはこれをまたいで進みます。
+hexdoc.detail.tie = タイ: このバイトは新しい音符を始めず、直前の音符を延長します。タイは自身の音長を持ち、このドライバーはそれで長い音符を保持します。
+hexdoc.detail.rest = 休符: エンコードされた音長だけトラックのクロックを進め、何も鳴らしません。
+hexdoc.detail.control = 制御コマンド '{mnemonic}': デコーダーのオペコード表では {operands} バイトのオペランドを持ちます。オペランドの音楽的な意味は、そのコマンドが示すドライバーコマンドに属します（docs/02 の 2.13 節に VERSION_1_0 の一覧があります）。
+hexdoc.detail.loop = ループコマンド '{mnemonic}': それ自体に音高や長さを持たない制御フローのマーカーです。デコーダーはループ位置を記録し、回数付きループでは本体を 1 回走査します。
+hexdoc.detail.jump = 分岐コマンド '{mnemonic}': 制御フローの移動です。到達先はオペランドバイトの詳細で計算されます。
+hexdoc.detail.endShort = トラックの終端です。ドライバーはここでこのストリームの読み取りを止めます。
+hexdoc.detail.tempoCommand = テンポコマンド '{mnemonic}': ボイスのパラメータではなくシーケンサーの状態で、曲全体が 1 つのテンポを共有します。
+hexdoc.detail.meter = 拍子コマンド '{mnemonic}': 音に影響しない記譜用のマーカーです。
+hexdoc.detail.unknown = 認識はされているが、このビルドでは意味が確立していない AKAO オペコードです。デコーダーはニーモニックとオペランド幅を保ち、走査の同期を維持します。
+hexdoc.detail.event = AKAO イベントです。
+
+# --- hex viewer: regions and details --------------------------------------------------------
+hexdoc.region.programImage = プログラムイメージ
+hexdoc.region.programImage.detail = シーケンスをデコードした元のフラット化プログラムイメージです。内部の AKAO シーケンス（{offset} から始まる部分）だけがフォーマット構造を持つため、それ以外のバイトには注釈がありません。
+hexdoc.region.akaoHeader = AKAO シーケンスヘッダー
+hexdoc.region.akaoHeader.detail = VERSION_1_0 ヘッダーです。"AKAO" シグネチャ、ID、サイズ、リバーブ種別、BCD タイムスタンプ、24 ビットのトラックマスクを持ちます。トラックポインタテーブルが +0x14 に続きます。
+hexdoc.region.pointerTable = トラックポインタテーブル
+hexdoc.region.pointerTable.detail = トラックごとに 2 バイトのエントリを持ちます。値はテーブル先頭ではなく、自分のスロットの終端から測ります。ストリーム開始 = スロット + 2 + 格納値（シーケンス相対）です。
+hexdoc.region.trackStream = トラック{track} ストリーム
+hexdoc.region.trackStream.detail = デコードされたトラック {track}: {events} 個のイベント、ティック {tick}{state} で終わります。この範囲のうち、どのイベントも所有しないバイトは未知ではなく未到達です。
+hexdoc.region.unreached = 未到達バイト
+hexdoc.region.unreached.detail = デコーダーが到達しなかったバイトです。条件分岐のみが到達する先か、未使用の隙間です。デコーダーは 0xEF/0xF0/0xF1 の片方の経路だけをたどるため、もう一方の経路だけから到達できるバイトはデコードされたモデルに現れません。アラインメントの詰め物も同じに見えます。
+hexdoc.header.signature = AKAO シグネチャ バイト {index}/4: '{letter}'（{hex}）
+hexdoc.header.signature.detail = 4 バイトの "AKAO" が VERSION_1_0 シーケンスヘッダーを示します。`findSequences` はプログラムイメージ内でこのバイト列を探すため、ここがシーケンスの先頭です。
+hexdoc.header.id = シーケンス ID バイト {index}/2: {hex}（ID {id}）
+hexdoc.header.id.detail = ドライバーが読む 16 ビットの識別子で、デコーダーは Sequence::id として公開します。このビルドの再生には影響しません。
+hexdoc.header.size = 宣言サイズ バイト {index}/2: {hex}（長さ {length}）
+hexdoc.header.size.detail = サイズフィールドは最初の 16 バイトを除いたシーケンス長を数えるため、ストリームはヘッダー先頭から 0x10 + サイズ バイトを占めます。デコーダーは宣言された長さ全体がイメージ内に収まることを検証します。
+hexdoc.header.reverb = リバーブ種別 バイト {index}/2: {hex}（種別 {type}）
+hexdoc.header.reverb.detail = PS1 SPU のリバーブプリセットの 1 つを選びます。プレイヤーは数値をプリセット表に変換します。FF7 の曲では小さい値（0..9）を使います。
+hexdoc.header.timestamp = タイムスタンプ バイト {index}/6: {hex}
+hexdoc.header.timestamp.detail = ヘッダーは 6 バイトの BCD 日付（年、月、日、時、分、秒）を持ち、年は 1900 からのオフセットです。"{stamp}" とデコードされます。
+hexdoc.header.trackBits = トラック割り当てビット バイト {index}/4: {hex}
+hexdoc.header.trackBits.detail = 存在するトラックのビットマスクで、ビット v はトラック v の存在を意味します。VERSION_1_0 で意味を持つのは 24 ビットだけで、ヘッダー後のポインタテーブルには立っているビットごとに 2 バイトのエントリがあります。このシーケンスは {bits}（{bitsHex}）、つまり {tracks} トラックです。
+hexdoc.seq.empty = AKAO イメージがありません: プログラムイメージが空のため、注釈するシーケンスがありません。
+hexdoc.seq.pastEnd = AKAO イメージがありません: デコードされたシーケンスの開始位置 {offset} が {size} のイメージ末尾を超えています。
+
+# --- hex viewer: PSF container --------------------------------------------------------------
+hexdoc.psf.tooSmall = PSF ではありません: ファイルは {size} で、16 バイトの PSF コンテナヘッダーより小さいため、フィールドを読めません。
+hexdoc.psf.inconsistent = 矛盾した PSF: 解析済みヘッダーは {expected} バイト（ヘッダー {header} + 予約 {reserved} + プログラム {program}）を示しますが、バッファは {size} です。解析モデルとバイト列が食い違うファイルには注釈を付けません。
+hexdoc.psf.subtitle = PSF1 コンテナ: 予約 {reserved} バイト、格納プログラム {program} バイト（展開後 {decompressed}）、タグ {tags} 個、合計 {size}。
+hexdoc.region.psfHeader = PSF コンテナヘッダー
+hexdoc.region.psfHeader.detail = 16 バイトの PSF1 ヘッダーです。シグネチャ、バージョン、予約サイズ、格納プログラムサイズ、そして格納（圧縮）されたプログラムバイトの CRC-32 を持ちます。
+hexdoc.region.psfReserved = 予約バイト（R）
+hexdoc.region.psfReserved.detail = コンテナがそのまま読み取って保存する {reserved} バイトです。PSF1 フォーマットのフィールドは内部に定義されていないため、意味を与えずデータとして表示します。
+hexdoc.region.psfProgram = プログラムペイロード（{header}）
+hexdoc.region.psfProgram.detail = 格納されたプログラム: {size}。通常は zlib ストリームで、展開後の内容は PS-X EXE イメージです。タグセクションがこれに続きます。
+hexdoc.region.psfTagSection = タグセクション（[TAG]）
+hexdoc.region.psfTagSection.detail = タグセクションです。5 バイトの "[TAG]" シグネチャに key = value 行が続きます。プレイヤーはここから title/artist/length/fade を読みます。
+hexdoc.region.psfTrailing = プログラム後のバイト列
+hexdoc.region.psfTrailing.detail = プログラムの後ろにあり、"[TAG]" で始まらないバイト列です。タグセクションがないものと思われます。そのまま保存され、解釈はされません。
+hexdoc.region.tag = タグ: {key}
+hexdoc.psf.signature = PSF シグネチャ バイト {index}/3: '{letter}'（{hex}）
+hexdoc.psf.signature.detail = PSF1 ファイルの先頭 3 バイトは "PSF" でなければならず、`parse` はそれ以外を拒否します。4 文字目のシグネチャの代わりにバージョンバイトが続きます。
+hexdoc.psf.version = バージョン バイト: {hex}（{flavour}）
+hexdoc.psf.version.detail = 0x01 はこのプロジェクトが読む PlayStation PSF1 コンテナです。PSF2 や他の機種向けの変種は別のバージョンを使い、対象外です。
+hexdoc.psf.reservedSize = 予約サイズ バイト {index}/4: {hex}（R = {reserved}）
+hexdoc.psf.reservedSize.detail = リトルエンディアンの u32 で、16 バイトのヘッダーに続く予約バイトの数です。コンテナはそのまま読み取って保存し、従来の内容は文書化されていません。
+hexdoc.psf.programSize = プログラムサイズ バイト {index}/4: {hex}（N = {program}）
+hexdoc.psf.programSize.detail = リトルエンディアンの u32 で、圧縮後の格納プログラム長です。仕様では 2033664 バイトが上限で、`parse` はそれより大きいものを拒否します。
+hexdoc.psf.crc = CRC-32 バイト {index}/4: {hex}（{crc}）
+hexdoc.psf.crc.detail = リトルエンディアンの u32 CRC-32 で、展開後のバイトではなく格納されたプログラムバイトに掛かります。`parse` は再計算し、不一致を拒否します。
+hexdoc.psf.reservedNote = 予約領域: 16 バイトヘッダー後の {size}
+hexdoc.psf.reservedNote.detail = ヘッダーの予約サイズフィールドが示す R バイトです。PSF の規約では書き手がそのままコピーし、このビルドは解釈しません。
+hexdoc.psf.bytesShort = N バイト
+hexdoc.psf.programNote = 格納プログラム: {size}、{compression}
+hexdoc.psf.zlib = zlib ストリーム（ヘッダー {first}）: 展開後 {size}、フラット化された PS-X EXE イメージです。
+hexdoc.psf.uncompressed = 非圧縮で格納: 先頭 2 バイト {first} は zlib ヘッダー（0x78 0x..）ではないため、{size} をそのままプログラムとして扱います。
+hexdoc.psf.payloadShort = （ペイロードが短すぎます）
+hexdoc.psf.tagSignature = [TAG] タグセクションのシグネチャ
+hexdoc.psf.tagSignature.detail = タグセクションを開く 5 バイトです。標準では最初のタグテキストが同じ行に続き（シグネチャの後に改行はありません）、このファイルには {tags} 個のタグがあります。
+hexdoc.psf.tag.line = タグ "{key}" = "{value}"
+hexdoc.psf.tag.regionDetail = PSF タグ "{key}" = "{value}"。
+hexdoc.psf.tag.unparsed = 解析できないタグ行
+hexdoc.psf.tag.unparsed.detail = タグセクション内の '=' のない空でない行です。PSF のタグパーサーは name = value 行だけを保存するため、このテキストは保存されますがタグではありません。
+hexdoc.psf.tag.generic = コンテナのプレーンテキストのタグセクションにある PSF タグ行です: name = value。プレイヤーはエミュレートされた状態ではなくメタデータとして読みます。
+hexdoc.psf.tag.title = このファイルについてプレイリストが表示する曲タイトルです。
+hexdoc.psf.tag.artist = プレイリストに表示されるトラックのアーティスト／作曲者クレジットです。
+hexdoc.psf.tag.length = フェード前の再生長で、時間値（"ss"、"mm:ss"、または小数秒付き）として書かれます。
+hexdoc.psf.tag.fade = `length` の後に加えるフェードアウト時間で、同じ時間表記を使います。
+hexdoc.psf.tag.utf8 = PSF の吸い出しで、タグテキストが CP932 ではなく UTF-8 であることを示す非標準のフラグです。FF7 の 90 個のフィクスチャすべてに存在します。
+hexdoc.psf.tag.lib = プレイヤーが追加で読み込むべきライブラリファイル（ドライバー／サンプルバンク）を指定します。自己完結の書き出しには _lib がありません。
+
+# --- hex viewer: SPC snapshot ----------------------------------------------------------------
+hexdoc.spc.tooSmall = .spc ではありません: ファイルは {size} で、0x100 バイトの SPC ヘッダーより小さいため、64 KiB の ARAM ブロックと DSP レジスタファイルは存在できません。バイトは表示しません。
+hexdoc.spc.badSignature = SPC スナップショットではありません: 27 バイトのシグネチャ "SNES-SPC700 Sound File Data" がオフセット 0 にないため、`loadSpc` は BadSignature として拒否します。
+hexdoc.spc.short = 短い .spc です: ファイルは {size} ですが、完全なスナップショットは 0x10200 バイト（64 KiB ARAM と 128 DSP レジスタ）です。loadSpc は {code}（{detail}）で拒否しました。存在するヘッダーバイトだけに注釈を付けます。
+hexdoc.spc.subtitle = SPC スナップショット: {size} = 0x100 ヘッダー + 64 KiB ARAM + 128 S-DSP レジスタ。名前付きで注釈しています。
+hexdoc.region.spcHeader = SPC スナップショットヘッダー
+hexdoc.region.spcHeader.detail = .spc コンテナの 0x100 バイトヘッダーです。27 バイトのシグネチャ、ID666 タグフィールド、ダンプ時点の SPC700 のレジスタ状態を持ちます。ARAM はファイルオフセット 0x100 から始まります。
+hexdoc.spc.signature = SPC シグネチャ: "SNES-SPC700 Sound File Data"
+hexdoc.spc.signature.detail = `loadSpc` がそのまま比較する 27 バイトです。.spc は SPC700 の状態のスナップショットなので、このファイルは音楽フォーマットではなく本体のメモリそのものです。
+hexdoc.region.id666Markers = ID666 マーカーバイト
+hexdoc.region.id666Markers.detail = 2 バイトの 0x1A が、シグネチャと ID666 タグ形式バージョンを区切ります。
+hexdoc.spc.marker2 = ID666 マーカーバイト: {first} {second}
+hexdoc.spc.marker2.detail = 標準的なダンプではここに 0x1A 0x1A が入ります。スナップショット形式はこのヘッダー内のフィールド区切りとして 0x1A を使います。
+hexdoc.region.id666Version = ID666 タグ形式バージョン
+hexdoc.region.id666Version.detail = ID666 タグ形式を示す 4 文字の ASCII と、それと CPU 状態の間にあるマーカー／バージョンバイトです。
+hexdoc.spc.tagFormat = ID666 タグ形式: "{format}"
+hexdoc.spc.tagFormat.detail = 4 バイトの ASCII です。"0.30" が一般的な形で（docs/44 の 2.1 節は 68 個のフィクスチャすべてで "0.30" を測っています）、ヘッダーがどの任意の ID666 タグフィールドを持つと主張するかを示します。
+hexdoc.spc.marker3 = ID666 マーカーバイト: {first} {second} {third}
+hexdoc.spc.marker3.detail = 標準的なダンプではここに 0x1A 0x1A 0x1A が入り、バージョンマイナーバイトの直前に位置します。
+hexdoc.spc.versionMinor = バージョンマイナー バイト: {hex}
+hexdoc.spc.versionMinor.detail = docs/44 の 2.1 節: このバイトは 68 個のフィクスチャすべてで 0x1E で、バージョンマイナーバイトです。ID666 の有無を示すフラグと説明されることがありますが、そうではありません。
+hexdoc.region.cpu = SPC700 CPU レジスタ
+hexdoc.region.cpu.detail = ダンプ時点の SPC700 のレジスタ状態です: PC、A、X、Y、PSW、SP。`loadSpc` は PC を 0x25 から読み、それがフォーマットの実際に使うオフセットです。
+hexdoc.spc.pc = 初期プログラムカウンタ: {value}
+hexdoc.spc.pc.detail = 0x25 のリトルエンディアン u16 で、スナップショットを読み込んだときに SPC700 が実行を始める位置です。`loadSpc` はまさにこのオフセットを読みます（公開されている 0x26 のレイアウトは 1 バイト遅れており、どのフィクスチャでも別の値を読みます）。
+hexdoc.spc.regA = レジスタ A: {value}
+hexdoc.spc.regA.detail = ダンプ時点の SPC700 のアキュムレータです。
+hexdoc.spc.regX = レジスタ X: {value}
+hexdoc.spc.regX.detail = ダンプ時点の SPC700 の X インデックスレジスタです。
+hexdoc.spc.regY = レジスタ Y: {value}
+hexdoc.spc.regY.detail = ダンプ時点の SPC700 の Y インデックスレジスタです。
+hexdoc.spc.psw = プログラムステータスワード: {value}
+hexdoc.spc.psw.detail = ダンプ時点の SPC700 のフラグ（N V P B H I Z C）です。
+hexdoc.spc.sp = スタックポインタ: {value}
+hexdoc.spc.sp.detail = ダンプ時点の SPC700 のスタックポインタです。実際のスタックは 0xFF 付近を指します。
+hexdoc.region.id666Title = ID666 曲タイトル
+hexdoc.region.id666Title.detail = 32 バイトの ID666 曲タイトルフィールドで、`loadSpc` はこれを SpcFile::title に読みます。
+hexdoc.spc.songTitle = ID666 曲タイトル: "{title}"
+hexdoc.spc.songTitle.detail = ファイルオフセット 0x2E の 32 バイト（NUL 埋め）です。エミュレータが書いたメタデータで、本体の状態ではありません。
+hexdoc.region.id666GameTitle = ID666 ゲームタイトル
+hexdoc.region.id666GameTitle.detail = 32 バイトの ID666 ゲームタイトルフィールドで、慣例的にファイルオフセット 0x4E にあります。
+hexdoc.spc.gameTitle = ID666 ゲームタイトル: "{title}"
+hexdoc.spc.gameTitle.detail = スナップショットのタグが記録したカートリッジのタイトルです。実際の FF4 フィクスチャではここにゲーム名が入っています。
+hexdoc.region.id666Extended = ID666 拡張タグフィールド
+hexdoc.region.id666Extended.detail = 0x100 バイトヘッダーの残りで、任意の ID666 フィールド（ダンパー、コメント、ダンプ日、曲の長さ、フェード長、アーティストなど）です。タグテキストなので、ここではエミュレートされた状態として解釈しません。
+hexdoc.region.aram = ARAM（64 KiB オーディオ RAM）
+hexdoc.region.aram.detail = SPC700 の 64 KiB オーディオ RAM です。ファイルオフセットは 0x100 + ARAM アドレスなので、ファイルオフセット 0x1D14 は ARAM $1C14 です。ドライバー、曲データ、サンプルはすべて、ハードウェアが使ったアドレスにここで存在します。
+hexdoc.spc.aramStart = ARAM $0000: 64 KiB オーディオ RAM の先頭
+hexdoc.spc.aramStart.detail = ARAM アドレスは $0000..$FFFF で、ファイルオフセット 0x100 + アドレスに格納されます。$00..$FF の SPC700 ゼロページはドライバーの状態を持ち、ドライバー自身のコードは通常 $0200 以降に読み込まれます。
+hexdoc.region.dsp = S-DSP レジスタ
+hexdoc.region.dsp.detail = S-DSP の 128 個のハードウェアレジスタです。16 バイトのボイスブロック 8 個に加え、全体の音量／エコー／ノイズ／ディレクトリのレジスタが 0x10 間隔で交互に並びます。このスナップショットで DSP が実行に使っているレジスタです。
+hexdoc.dsp.title.unused = S-DSP レジスタ {register}: 未使用（{value}）
+hexdoc.dsp.title.voice = S-DSP レジスタ {register}（ボイス {voice}）: {name} = {value}
+hexdoc.dsp.title.fir = S-DSP レジスタ {register}（FIR タップ {tap}）: {name} = {value}
+hexdoc.dsp.title.global = S-DSP レジスタ {register}: {name} = {value}
+hexdoc.dsp.detail.padding = このアドレスは S-DSP レジスタマップに機能を持ちません。ハードウェアは最後に書かれた値を保持するだけで、何も読み取らないため、このバイトは詰め物です。
+hexdoc.dsp.detail.volL = ボイス音量の左チャンネルです。符号付き 8 ビットの乗数で、正の値だけを使います。
+hexdoc.dsp.detail.volR = ボイス音量の右チャンネルです。
+hexdoc.dsp.detail.pitchL = ボイスのピッチレートの下位バイトです。レートは 14 ビットの組（PITCH L、PITCH H）で、0x1000 が 1 倍、つまりサンプルが記録時のレートで再生されます。
+hexdoc.dsp.detail.pitchH = ボイスのピッチレートの上位バイト（ビット 0..5）です。ビット 6..7 は未使用です。
+hexdoc.dsp.detail.srcn = サンプルソース番号です。このボイスが読むサンプルディレクトリ（DIR）のインデックスです。
+hexdoc.dsp.detail.adsr1 = ADSR エンベロープ 1 です。ビット 7 = 減衰有効、ビット 4..6 = アタックレート、ビット 3 = アタックモード（リニア／指数）、ビット 0..2 = 減衰レート。
+hexdoc.dsp.detail.adsr2 = ADSR エンベロープ 2 です。ビット 5..7 = サステインレベル、ビット 0..4 = サステインレート。
+hexdoc.dsp.detail.gain = 直接ゲインで、ADSR1 の減衰ビットがクリアのときに使います。ビット 0..4 = レート、ビット 5 = モード、ビット 6..7 は未使用です。
+hexdoc.dsp.detail.envx = 現在のエンベロープ値 0..127 で、ハードウェアが各サンプルで書き込みます。
+hexdoc.dsp.detail.outx = 現在のボイス出力（符号付き 8 ビット）で、ハードウェアが書き込みます（読み取り専用）。
+hexdoc.dsp.detail.fir = エコー FIR フィルタ係数（符号付き 8 ビット）です。8 個のタップがエコーのフィードバック経路をフィルタし、FIR タップは全ボイスで共有されます。
+hexdoc.dsp.detail.mvoll = メイン出力音量の左チャンネル、0..127 です。
+hexdoc.dsp.detail.mvolr = メイン出力音量の右チャンネル、0..127 です。
+hexdoc.dsp.detail.evoll = エコー出力音量の左チャンネル、0..127 です。
+hexdoc.dsp.detail.evolr = エコー出力音量の右チャンネル、0..127 です。
+hexdoc.dsp.detail.kon = キーオンフラグです。ビット v を立てるとボイス v が発音を始め、DSP は 1 サンプル後に書かれたビットをクリアします。
+hexdoc.dsp.detail.koff = キーオフフラグです。ビット v を立てるとボイス v がリリースされ、1 サンプル後にクリアされます。
+hexdoc.dsp.detail.flg = DSP フラグです。ビット 0..4 = ノイズクロック、ビット 5 = エコー書き込み禁止、ビット 6 = ミュート、ビット 7 = ソフトリセット。
+hexdoc.dsp.detail.endx = サンプル終端フラグです。ボイス v のサンプルが終わるとビット v が立ちます（読み取り専用）。
+hexdoc.dsp.detail.efb = エコーフィードバック音量 0..127 です。エコー入力は EFB/128 倍されます。
+hexdoc.dsp.detail.pmon = ピッチモジュレーションマスクです。ビット v を立てるとボイス v のピッチがボイス v+1 を変調します。
+hexdoc.dsp.detail.non = ノイズマスクです。ビット v を立てるとボイス v の波形がノイズ生成器に置き換わります。
+hexdoc.dsp.detail.eon = エコー有効マスクです。ビット v を立てるとボイス v の出力がエコーユニットに送られます。FF5 の 37 種類のマスクはここに現れます。
+hexdoc.dsp.detail.dir = サンプルディレクトリのページです。4 バイトのディレクトリエントリは ARAM（DIR << 8）から始まります。
+hexdoc.dsp.detail.esa = エコーバッファの開始ページです。エコーのリングバッファは ARAM（ESA << 8）から始まります。
+hexdoc.dsp.detail.edl = エコー遅延です。ビット 0..3 がバッファ長を 0x800 バイト（16 ms）単位で与え、ビット 4..7 は未使用です。
+hexdoc.dsp.detail.unusedGlobal = 未使用のグローバルレジスタです。
+hexdoc.dsp.detail.unused = S-DSP レジスタマップの未使用レジスタです。
+hexdoc.region.trailing = 末尾のバイト列
+hexdoc.region.trailing.detail = 標準的な 0x10200 バイトのスナップショット（0x100 ヘッダー + 64 KiB ARAM + 128 DSP レジスタ）より後ろのバイトです。.spc フォーマットはこれらを定義していません。
+
+# --- hex viewer: FF5 (AKAO SNES V3) song -----------------------------------------------------
+hexdoc.region.ff5Cursors = ゼロページのトラックカーソル
+hexdoc.region.ff5Cursors.detail = dp $0C+2t の 8 個の u16 は、ドライバーのライブなトラックカーソルです。スナップショットを取った時点で各トラックがどこまで進んでいたかを示し、必ずしも開始位置ではありません。
+hexdoc.spc.ff5.cursor = トラック{track} ライブカーソル: {cursor}
+hexdoc.spc.ff5.cursor.detail = dp $0C + 2t はドライバー自身のインタプリタが読みます（ARAM $05A7 の MOV A,$0C+X / MOVW $2C,YA）。トラックが次に実行するバイトを指すため、再生中のスナップショットではパスの途中の値が入ります。曲の真の開始位置は、リロケーションヘッダーが復元できたときにそこから得られます。
+hexdoc.region.ff5Relocation = 曲のリロケーションヘッダー
+hexdoc.region.ff5Relocation.detail = ゲームが曲データの前にコピーするヘッダーです。データベース、8 個のトラック開始、曲の終端を 16 ビットの ROM アドレスで持ちます。使われるのは語間の差分だけなので、リロケートに ROM は不要です。
+hexdoc.spc.ff5.songBase = 曲データベース（ROM アドレス）: {address}
+hexdoc.spc.ff5.songBase.detail = 曲データをコピーした元の 16 ビット ROM アドレスです。このヘッダーの他の語はこれを基準にしています。
+hexdoc.spc.ff5.trackStartUsed = トラック{track} 開始: ROM {romWord} -> ARAM {aram}
+hexdoc.spc.ff5.trackStartUsed.detail = ゲームは ROM の語をベース語との差分だけリロケートするため、トラックは ARAM {aram} から始まります。このビルドはそこからデコードします。
+hexdoc.spc.ff5.trackStartUnused = トラック{track} 開始: ROM {romWord}（未使用）
+hexdoc.spc.ff5.trackStartUnused.detail = 開始がゼロ（または終端マーカー）のときは、このトラックスロットが未使用であることを意味します。
+hexdoc.spc.ff5.songEnd = 曲の終端（ROM アドレス）: {address}
+hexdoc.spc.ff5.songEnd.detail = リロケーションヘッダーの最後の語で、曲データの終端を 16 ビット ROM アドレスで表し、トラック開始と同様にリロケートされます。
+hexdoc.region.ff5SongData = 曲データ（AKAO SNES V3 シーケンス）
+hexdoc.region.ff5SongData.detail = 曲自身の ARAM 範囲です。ドライバーが解釈するシーケンスバイトで、{begin} {origin} から {end} までです。デコードされたイベントが所有しない隙間は、単なるデータではなく未到達バイトです。
+hexdoc.spc.origin.trueStart = （リロケーションヘッダー後のトラック 0 の真の開始位置）
+hexdoc.spc.origin.liveCursor = （最も低いライブトラックカーソル）
+hexdoc.spc.title.note = トラック{track} @ ティック{tick}: {class} {note}（{ticks} ティック）
+hexdoc.spc.title.class = トラック{track} @ ティック{tick}: {class}（{ticks} ティック）
+hexdoc.spc.title.command = トラック{track} @ ティック{tick}: {mnemonic}
+hexdoc.spc.title.commandOperands = トラック{track} @ ティック{tick}: {mnemonic} {operands}
+hexdoc.spc.title.operand = トラック{track} @ ティック{tick}: {mnemonic} オペランド {index}/{count} = {value}
+hexdoc.spc.ff5.noteDetail = FF5 の音符バイトです。noteIndex = opcode / 15、durationIndex = opcode % 15 がドライバーの 15 バイトの音長テーブル（ARAM $192F）を指し、トラックのクロックはその長さだけ進みます。キー {key} = オクターブ * 12 + noteIndex + トランスポーズ。
+hexdoc.spc.ff5.classCaveat = このクラスの名前は docs/44 の 3.2 節が未解決のまま残している唯一の疑問です。このビルドは kFf5Index12IsTie に従い '{class}' と呼びます。
+hexdoc.spc.ff5.commandDetail = AKAO SNES V3 のコマンドバイト（0xD2..0xFF）です。オペランド数はこのスナップショット内で特定したドライバー自身のコマンド長テーブルから決まり、各オペランドの意味はコマンドごとの仕様です。
+hexdoc.spc.operandDetail.command = 上のコマンドのオペランド 1 バイトです。デコーダーはドライバーのコマンド長テーブルが記録する幅だけを消費します。
+hexdoc.spc.operandDetail.event = 上のイベントのオペランド 1 バイトです。デコーダーはドライバーのコマンド長テーブルが記録する幅だけを消費します。
+hexdoc.spc.ff5.trackDetail = デコードされた FF5 トラック {track}: コマンド {commands} 個、音符バイト {notes} 個、ティック {tick}{state} で終わります。この範囲のうち、どのイベントも所有しないバイトは未知ではなく未到達です。
+hexdoc.region.ff5NoteLengths = ドライバーの音長テーブル
+hexdoc.spc.noteLengths.detail = ARAM {address} にある 15 個の 1 バイト音長で、opcode % 15 で索引されます（PPQN 48）。{source}
+hexdoc.spc.tableSource.driver = ドライバー自身のバイトから読み取りました。
+hexdoc.spc.tableSource.document = 文書化されたフォールバックです。ドライバーのコピーは見つかりませんでした。
+hexdoc.spc.noteLengthItem = 音長インデックス {index} = {ticks} ティック
+hexdoc.spc.noteLengthItem.detail = durationIndex {index} の音符バイトは、トラックのクロックを {ticks} ティック進めます。
+hexdoc.region.ff5CommandLengths = ドライバーのコマンド長テーブル
+hexdoc.spc.commandLengths.detail = ARAM {address} にあるコマンド 0xD2..0xFF の 46 個のオペランド幅です（インデックス = opcode - 0xD2）。
+hexdoc.spc.commandWidthItem = コマンド {opcode} のオペランド幅: {width}
+hexdoc.spc.commandWidth.detail = コマンド {opcode} の後にドライバーが消費するオペランドバイト数です。幅を誤るとトラックの残りが同期を失うため、デコーダーはハードコードされたコピーではなくこのテーブルで走査します。
+hexdoc.region.ff5Handlers = ドライバーのコマンドハンドラテーブル
+hexdoc.region.ff5Handlers.detail = 46 個の分割 16 ビットハンドラアドレスです（下位バイトが base+2i、上位が base+2i+1）。すべてがドライバーのコード範囲 $0200..$18FF に入らなければなりません。ここでドライバーのディスパッチが本当にそのドライバーのものだと証明されます。
+hexdoc.spc.handlerTable = コマンドハンドラテーブル: ARAM {address} から 46 エントリ
+hexdoc.spc.handlerTable.detail = コマンド 0xD2..0xFF ごとに 1 つの 16 ビットコードアドレスです。デコーダーはこのテーブルを読み、オペランド幅テーブルが同じドライバーイメージのものだと証明します。
+hexdoc.region.ff5SampleDirectory = S-DSP サンプルディレクトリ
+hexdoc.spc.sampleDirectory.detail = ARAM {address} の 4 バイトのディレクトリエントリです（DSP の DIR レジスタ $5D）。各エントリは u16 の BRR 開始と u16 のループアドレスで、長さではありません。長さは 9 バイトの BRR ブロックを END フラグまでたどって測ります（docs/44 のトラップ 6）。
+hexdoc.spc.sampleEmpty = サンプルディレクトリエントリ {index}: 空（{start}）
+hexdoc.spc.sampleEmpty.detail = サンプルのないディレクトリスロットです。開始語は 0xFFFF（または 0）です。
+hexdoc.spc.sampleEntry = サンプルディレクトリエントリ {index}: 開始 {start}、ループ {loop}
+hexdoc.spc.sampleEntry.detail = BRR サンプル {start}..{end}（実測 {length}）。2 番目の語はループアドレスです。連続したサンプルでは各エントリの終端が次のエントリの開始になるため、長さとして読むと連鎖がゴミのように見えます。
+hexdoc.region.sample = サンプル{index} の BRR データ
+hexdoc.region.sample.detail = BRR サンプルデータ: ARAM {start} の {size} バイトで、END フラグを持つブロックで終わります。
+hexdoc.region.ff5Echo = S-DSP エコーバッファ
+hexdoc.spc.echo.detail = エコーユニットのリングバッファです。ESA $6D = {esa} が開始を ARAM {start} に置き、EDL $7D = {edl} が {units} x 0x800 バイト = {size} を与えます（0x800 あたり 16 ms）。
+hexdoc.spc.echoStart = エコーバッファ開始: ARAM {start}
+hexdoc.spc.echoStart.detail = ハードウェアのエコー遅延線はここから始まり、長さは EDL * 0x800 バイトです。このメモリは音声であり、コードやシーケンスデータではありません。
+hexdoc.region.ff5Unreached = 未到達の曲バイト
+hexdoc.region.ff5Unreached.detail = デコーダーが到達しなかったバイトです。条件分岐のみが到達する先か、曲データ内の未使用の隙間です。走査は $FA/$F9 の片方の経路だけをたどるため、もう一方の経路の到達先はデコードされたモデルに現れません。
+hexdoc.spc.ff5.subtitle = FF5（AKAO SNES V3）スナップショットをデコードしました: {tracks} トラック、{notes} 音符。ドライバーテーブルは {lengths}/{commands}、サンプルディレクトリは {samples} エントリ。ARAM のイベントはそれぞれのアドレスで注釈しています。
+hexdoc.spc.ff5.liveCursors = トラック開始にはスナップショットのライブカーソルを使いました。リロケーションヘッダーは復元できませんでした。
+hexdoc.spc.ff5.refused = FF5（AKAO SNES V3）スナップショットですが、曲のデコードが {code}（{detail}）で拒否されました。汎用の .spc コンテナだけに注釈を付けます。
+
+# --- hex viewer: FF4 (AKAO SNES V1) song -----------------------------------------------------
+hexdoc.region.ff4Pointers = 曲のトラックポインタテーブル
+hexdoc.region.ff4Pointers.detail = FF4 の曲ヘッダーです。ARAM $2000 に 8 個のリトルエンディアン u16 トラックポインタがあり、0x0000 はトラック未使用を意味します。FF5 はこのレイアウトを使いません。
+hexdoc.spc.ff4.pointer = トラック{track} ポインタ: {pointer}
+hexdoc.spc.ff4.pointerUnused.detail = ポインタがゼロのときは、ドライバーがこのトラックを開始しないことを意味します。
+hexdoc.spc.ff4.pointerUsed.detail = トラックのストリームは ARAM {address} から始まり、デコーダーはここから走査します。
+hexdoc.region.ff4SongData = 曲データ（AKAO SNES V1 シーケンス）
+hexdoc.region.ff4SongData.detail = デコードされたモデルがまたがる曲自身の ARAM 範囲です。コマンドはそれぞれのアドレスで注釈されますが、FF4 デコーダーは各音符のアドレスを持たないため、音符バイトは個別に注釈されません。
+hexdoc.spc.ff4.commandDetail = AKAO SNES V1 のコマンド／イベントバイトです。オペランド幅はスナップショット内で特定した FF4 ドライバー自身のコマンド長テーブルから決まります。
+hexdoc.spc.ff4.trackDetail = デコードされた FF4 トラック {track}: イベント {events} 個、ティック {tick}{state} で終わります。このデコーダーでは音符バイトのアドレスが分からないため、ここでは注釈しません。
+hexdoc.spc.ff4.noteLengths.detail = ARAM {address} にある 15 個のリトルエンディアン u16 音長で、音符バイトの durationIndex で索引されます（PPQN 48）。
+hexdoc.spc.ff4.commandLengths.detail = FF4 ドライバー自身のコマンド空間の 48 個のオペランド幅です。コマンド 0xD2 から始まります（インデックス = コマンド - 0xD2）。
+hexdoc.spc.ff4.commandWidth.detail = そのコマンドの後にドライバーが消費するオペランドバイト数です。幅を誤るとトラックの残りが同期を失います。
+hexdoc.region.ff4Tuning = ドライバーのチューニングテーブル
+hexdoc.region.ff4Tuning.detail = ARAM {address} にある 8 個のリトルエンディアン u16 チューニング語で、FF4 ドライバーのピッチ処理が使います。
+hexdoc.spc.tuningTable = チューニングテーブル: ARAM {address} から 8 x u16
+hexdoc.spc.tuningTable.detail = ドライバー自身のピッチチューニング語です。その意味は音符ごとの演算であり、サンプル自身のチューニングではありません。
+hexdoc.region.ff4Unreached = 未到達の曲バイト
+hexdoc.region.ff4Unreached.detail = デコーダーが到達しなかったバイトです。分岐のみが到達する先、音符バイト（FF4 モデルがアドレスを持たないもの）、または未使用の隙間です。
+hexdoc.spc.ff4.subtitle = FF4（AKAO SNES V1）スナップショットをデコードしました: {tracks} トラック、{commands} 種類のコマンド。ARAM $2000 の 8 個のトラックポインタとドライバーのコマンドをそれぞれのアドレスで注釈しています。FF4 デコーダーは COMMANDS のアドレスだけを記録するため、音符バイトは注釈されません。これはそのモデルの正直な限界であり、このビューの限界ではありません。
+hexdoc.spc.ff4.refused = FF4（AKAO SNES V1）スナップショットですが、曲のデコードが {code}（{detail}）で拒否されました。汎用の .spc コンテナだけに注釈を付けます。
+hexdoc.spc.generic = 汎用の .spc コンテナ注釈のみです: 内部のドライバーは FF5（AKAO V3）とも FF4（AKAO V1）とも認識できませんでした。{reason}
+hexdoc.spc.generic.reason = V3 ドライバーイメージが一致せず、ARAM $2000 に 8 ポインタのトラックヘッダーも見つかりませんでした。
+
+# --- hex viewer: iNES and SNES cartridge ROMs ------------------------------------------------
+hexdoc.nes.tooSmall = iNES イメージではありません: ファイルは {size} で、16 バイトの iNES ヘッダーより小さいです。
+hexdoc.nes.badSignature = iNES イメージではありません: オフセット 0 に "NES" + 0x1A のシグネチャがないため、ヘッダーフィールドは推測になってしまいます。
+hexdoc.nes.subtitle = iNES イメージ: PRG {prg} x 16 KiB、CHR {chr} x 8 KiB、マッパー {mapper}{trainer}。エンジンバンク {bank}（{game}）。{detail}
+hexdoc.nes.trainerSuffix = 、512 バイトのトレーナー
+hexdoc.region.inesHeader = iNES ヘッダー
+hexdoc.region.inesHeader.detail = 16 バイトの iNES コンテナヘッダーです。シグネチャ、PRG/CHR バンク数、フラグ、マッパー番号を持ちます。カートリッジイメージの説明であり、内部の音楽の説明ではありません。
+hexdoc.nes.signature = iNES シグネチャ: "NES" + 0x1A
+hexdoc.nes.signature.detail = どの iNES イメージでもバイト 0..3 にあります。"NES" に MS-DOS の EOF（0x1A）が続くのがコンテナ自身のマジックで、カートリッジにどのゲームが入っているかは示しません。
+hexdoc.nes.terminator = iNES シグネチャ終端: 0x1A
+hexdoc.nes.terminator.detail = 4 番目のシグネチャバイトで、フォーマットが借りた DOS のファイル終端文字です。
+hexdoc.nes.prgSize = PRG-ROM サイズ: {banks} x 16 KiB バンク（{size}）
+hexdoc.nes.prgSize.detail = プログラム（CPU）ROM です。ここでは 16 KiB 単位で、音楽ドライバーのコードとテーブルはそのどこかに入っています。プローブの `engineBankFileOffset` が特定したバンクを示します。
+hexdoc.nes.chrSize = CHR-ROM サイズ: {banks} x 8 KiB バンク（{size}）
+hexdoc.nes.chrSize.detail = キャラクター（PPU）ROM です。0 は CHR-RAM 8 KiB を意味し、CHR-ROM を持たないカートリッジが代わりに使います。
+hexdoc.nes.flags6 = フラグ 6: {value} = ミラーリング {mirroring}{battery}{trainer}{fourScreen}、マッパー下位ニブル {mapperLow}
+hexdoc.nes.flags6.battery = 、電池バックアップ RAM
+hexdoc.nes.flags6.trainer = 、トレーナーあり
+hexdoc.nes.flags6.fourScreen = 、4 画面
+hexdoc.nes.flags6.detail = ビット 0 = ミラーリング（0 水平、1 垂直）、ビット 1 = 電池バックアップの PRG RAM、ビット 2 = PRG データの前に 512 バイトのトレーナー、ビット 3 = 4 画面ネームテーブル配置、ビット 4..7 = マッパー番号の下位ニブル。
+hexdoc.nes.flags7 = フラグ 7: {value}、マッパー上位ニブル {mapperHigh}、{flavour}
+hexdoc.nes.flags7.detail = ビット 4..7 = マッパー番号の上位ニブル（マッパー = 上位 << 4 | 下位）。ビット 2..3 は NES 2.0 イメージでは 0b10 です。iNES 1.0 ではこれらのビットはゼロであるべきです。ビット 0..1 はコンソール種別のビットで、通常の iNES イメージは無視します。
+hexdoc.nes.remaining = iNES ヘッダーバイト {index}: {hex}
+hexdoc.nes.remaining.detail = 通常の iNES 1.0 ヘッダーでは予約（通常は 0）です。NES 2.0 はこれらのバイトを再定義し（マッパーサブ番号、PRG/CHR RAM シフト、コンソール種別）、このビルドは 1.0 のフィールドだけを読みます。
+hexdoc.region.trainer = トレーナー（512 バイト）
+hexdoc.region.trainer.detail = ローダーがプログラムの前に実行する 512 バイトのブロックです。ゲーム固有で、iNES ヘッダーの flags6 のビット 2 が存在を告げていました。
+hexdoc.nes.trainerNote = トレーナー: PRG ROM の前の 512 バイト
+hexdoc.nes.trainerNote.detail = ダンプされたカートリッジには 512 バイトのトレーナーを持つものがありました。その存在はヘッダーのフラグで、PRG バンクはその後に始まります。
+hexdoc.region.prg = PRG-ROM（{banks} x 16 KiB）
+hexdoc.region.prg.detail = 6502 のプログラム ROM です。音楽ドライバーのコードとポインタテーブルがこれらのバンク内にあり、ROM バイト自体には音符ごとの意味を注釈しません。
+hexdoc.region.chr = CHR-ROM（{banks} x 8 KiB）
+hexdoc.region.chr.detail = キャラクター（PPU）ROM で、グラフィックのタイルであり音楽データではありません。
+hexdoc.nes.chrNote = CHR-ROM: 8 KiB のバンク {banks} 個（{size}）
+hexdoc.nes.chrNote.detail = PPU のパターンデータはここから始まります。
+hexdoc.region.engineBank = エンジンバンク（{game}）
+hexdoc.region.engineBank.detail = このビルドがゲーム自身の音楽エンジンを特定した 16 KiB のバンクです。エンジンのデコーダーはこのバンク内の固定アドレスで曲テーブルを読み、`decodeNesRomSong` がここから曲を編集モデルへ変換します。
+hexdoc.nes.engineNote = エンジンバンク: {offset} の {game} ドライバー
+hexdoc.nes.engineNote.detail = ファイル名やヘッダーテキストではなく、テーブルのシグネチャで特定しました: {detail}
+hexdoc.snes.empty = 入力が空です: 注釈するカートリッジバイトがありません。
+hexdoc.region.cartridge = カートリッジイメージ
+hexdoc.region.cartridge.detail = 読み込まれたカートリッジイメージです。このビルドは ROM の音楽を編集モデルへ変換し、音楽の音符ごとの ROM アドレスは保持しません。そのためここではコンテナヘッダーだけを注釈し、個々の音符や曲は注釈しません。
+hexdoc.region.copier = コピアヘッダー（{bytes} バイト）
+hexdoc.region.copier.detail = 一部のコピア／吸い出しツールが先頭に付ける 512 バイトのヘッダーです（ファイルサイズが 0x8000 * N + 512 であることで検出）。カートリッジデータではなく、以下の内部オフセットはすべてカートリッジ、つまりこのバイト列の後ろを基準にしています。
+hexdoc.snes.copierNote = コピアヘッダー: カートリッジの前の 512 バイト
+hexdoc.snes.copierNote.detail = ファイルが 32 KiB カートリッジバンクの整数倍より 512 バイト長く、それがコピアヘッダーの特徴です。SNES 内部ヘッダーはしたがって 0x7FC0 + 0x200 にあります。
+hexdoc.snes.honestMusic = 曲ごとの注釈はありません: このビルドは ROM の音楽を編集モデルへ変換し、音楽の音符ごとの ROM アドレスは保持しません。
+hexdoc.snes.subtitle.headerless = 有効な SNES 内部ヘッダーが見つかりませんでした: マップモードとチェックサム／補数の検証が 0x7FC0（LoROM）と 0xFFC0（HiROM）の両方で失敗したため、{size} 全体をカートリッジデータとして表示します。{honest}
+hexdoc.snes.subtitle.rom = {layout} カートリッジ（ファイルオフセット {offset}）: タイトル "{title}"、マップモード {mapMode}、{romSize}、チェックサム {checksum}。注釈するのはカートリッジヘッダーだけで、{honest}
+hexdoc.snes.subtitle.romCopier = {layout} カートリッジ（ファイルオフセット {offset}、{copierBytes} バイトのコピアヘッダーの後）: タイトル "{title}"、マップモード {mapMode}、{romSize}、チェックサム {checksum}。注釈するのはカートリッジヘッダーだけで、{honest}
+hexdoc.snes.hirom = SNES HiROM
+hexdoc.snes.lorom = SNES LoROM
+hexdoc.snes.layout.hirom = HiROM
+hexdoc.snes.layout.lorom = LoROM
+hexdoc.region.snesHeader = SNES 内部ヘッダー（{layout}）
+hexdoc.region.snesHeader.detail = カートリッジ自身の 0x40 バイトヘッダーです。ゲームタイトル、マップモード、メモリサイズ、地域、チェックサム、割り込みベクタを持ちます。その有効性がヘッダーの存在を証明します: マップモードのバイトはハードウェアが定義する値で、チェックサム + 補数 = 0xFFFF です。
+hexdoc.snes.gameTitle = ゲームタイトル: "{title}"
+hexdoc.snes.gameTitle.detail = 内部ヘッダー先頭の 21 バイトの ASCII で、実際のカートリッジのタイトルがスペースで埋められています。エミュレータや ROM 管理ツールがイメージのラベルに使います。
+hexdoc.snes.mapMode = マップモード: {hex}（{layout} 配置）
+hexdoc.snes.mapMode.detail = ビット 0-3 が ROM を LoROM/HiROM のアドレスマップに置き、オプションビットを有効にします。有効なヘッダーが使う値は 0x20/0x21/0x22/0x23/0x25/0x30/0x35 です。このビルドはこれを使ってヘッダーを {offset} で見つけました。
+hexdoc.snes.cartType = カートリッジ種別: {type}
+hexdoc.snes.cartType.detail = カートリッジが持つ追加チップ（もしあれば）です。通常の ROM、SRAM、またはコプロセッサです。
+hexdoc.snes.romSize = ROM サイズ: {size}
+hexdoc.snes.romSize.detail = カートリッジの ROM サイズを表す 2 のべき乗コードです。KiB 単位のサイズは 2^code です（例: 0x0B = 2 MiB）。
+hexdoc.snes.sramSize = SRAM サイズ: {size}
+hexdoc.snes.sramSize.detail = 電池バックアップのセーブ RAM サイズを 2 のべき乗コードで表します。0 はカートリッジに SRAM がないことを意味します。
+hexdoc.snes.region = 地域: {region}
+hexdoc.snes.region.detail = 地域バイトは市場を示し、最下位ビットでカートリッジが想定するテレビ方式（60 Hz NTSC または 50 Hz PAL）を示します。
+hexdoc.snes.developer = 開発者 ID: {hex}
+hexdoc.snes.developer.detail = 任天堂が割り当てたカートリッジ製造元の ID バイトです。
+hexdoc.snes.version = マスク ROM バージョン: {version}
+hexdoc.snes.version.detail = マスク ROM のリビジョン番号です。0 が最初のリリースです。
+hexdoc.snes.complementLow = チェックサム補数（下位バイト）: {hex}
+hexdoc.snes.complementHigh = チェックサム補数（上位バイト）: {hex}
+hexdoc.snes.complementLow.detail = チェックサムの 16 ビットの 1 の補数で、ヘッダー + 0x1C にリトルエンディアンで格納されます。2 つの語の和は 0xFFFF でなければなりません。
+hexdoc.snes.complementHigh.detail = ヘッダー + 0x1C の 16 ビット補数の上位バイトです。
+hexdoc.snes.checksumLow = チェックサム（下位バイト）: {hex}
+hexdoc.snes.checksumHigh = チェックサム（上位バイト）: {hex}
+hexdoc.snes.checksumLow.detail = カートリッジのチェックサムで、ヘッダー + 0x1E にリトルエンディアンで格納されます。ここではチェックサム {checksum} + 補数 {complement} = 0xFFFF で、これがこの領域をヘッダーと特定しました。
+hexdoc.snes.checksumHigh.detail = ヘッダー + 0x1E の 16 ビットチェックサムの上位バイトです。
+hexdoc.region.vectors = 割り込みベクタ
+hexdoc.region.vectors.detail = ネイティブモードとエミュレーションモードの 6502 ベクタ（COP、BRK、ABORT、NMI、IRQ）です。ローダーにとって重要なのは +0x3C..+0x3F のリセットと IRQ/BRK の 2 つです。
+hexdoc.snes.reset = エミュレーション RESET ベクタ: {address}
+hexdoc.snes.reset.detail = リセット後に 65816 が実行を始める 16 ビットアドレス（エミュレーションモード）で、ヘッダー + 0x3C にリトルエンディアンで格納されます。
+hexdoc.snes.resetHigh = エミュレーション RESET ベクタ（上位バイト）: {hex}
+hexdoc.snes.resetHigh.detail = ヘッダー + 0x3C のリセットベクタの上位バイトです。
+hexdoc.snes.irq = エミュレーション IRQ/BRK ベクタ: {address}
+hexdoc.snes.irq.detail = IRQ/BRK ハンドラの 16 ビットアドレスで、ヘッダー + 0x3E にリトルエンディアンで格納されます。
+hexdoc.snes.irqHigh = エミュレーション IRQ/BRK ベクタ（上位バイト）: {hex}
+hexdoc.snes.irqHigh.detail = ヘッダー + 0x3E の IRQ/BRK ベクタの上位バイトです。
+hexdoc.snes.romSize.mib = {mib} MiB（コード {code}）
+hexdoc.snes.romSize.kib = {kib} KiB（コード {code}）
+hexdoc.snes.romSize.unknown = サイズコード {code}（文書化された 0x07..0x0D の範囲外）
+hexdoc.snes.sram.none = なし（コード 0x00）
+hexdoc.snes.sram.kib = {kib} KiB（コード {code}）
+hexdoc.snes.sram.unknown = SRAM サイズコード {code}（文書化された範囲外）
+hexdoc.snes.region.line = {name}（コード {code}）、{timing}
+hexdoc.snes.region.unknown = 不明な地域コード
+hexdoc.snes.region.japan = 日本
+hexdoc.snes.region.usa = アメリカ／北米
+hexdoc.snes.region.europe = ヨーロッパ
+hexdoc.snes.region.sweden = スウェーデン
+hexdoc.snes.region.finland = フィンランド
+hexdoc.snes.region.denmark = デンマーク
+hexdoc.snes.region.france = フランス
+hexdoc.snes.region.netherlands = オランダ
+hexdoc.snes.region.norway = ノルウェー
+hexdoc.snes.region.poland = ポーランド
+hexdoc.snes.region.germany = ドイツ
+hexdoc.snes.region.italy = イタリア
+hexdoc.snes.region.china = 中国
+hexdoc.snes.region.indonesia = インドネシア
+hexdoc.snes.region.korea = 韓国
+hexdoc.snes.region.international = インターナショナル
+hexdoc.snes.timing.ntsc = 60 Hz NTSC
+hexdoc.snes.timing.pal = 50 Hz PAL
+hexdoc.cart.romOnly = ROM のみ（0x00）
+hexdoc.cart.romSram = ROM + SRAM（0x02）
+hexdoc.cart.romSramCoprocessor = ROM + SRAM + コプロセッサ（0x03）
+hexdoc.cart.romRamCoprocessor = ROM + RAM + コプロセッサ（0x05）
+hexdoc.cart.unknown = カートリッジ種別 {code}（一般的な組み合わせではありません）

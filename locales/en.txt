@@ -1190,3 +1190,587 @@ audio.alert.driver = Audio output is not running: {detail}
 audio.alert.fallback = The selected audio driver could not start: {detail}
 #. Shown when the device is running but starving: {count} dropouts in the last second, {buffer} samples, {rate} Hz.
 audio.alert.jitter = Audio dropouts: {count} in the last second, so playback stutters. This system cannot keep up with a {buffer}-sample buffer at {rate} Hz — raise the buffer size, or lower the sample rate or quality, in Preferences.
+
+# --- hex viewer: byte explanations (docs/89) -----------------------------------------------
+#
+# The text the explanation pane shows for a clicked byte: titles, details, field names and
+# region names. Identifiers stay as-is in both languages — opcode mnemonics (ProgramChange),
+# register names (MVOLL, DIR), hex spellings (0x1C14), note names (E4), DSP register ids and
+# file signatures. English here is the CURRENT wording character for character, so the
+# fixture-free tests that assert exact English fragments keep passing.
+hexdoc.emptyValue = (empty)
+hexdoc.sizeBytes = {count} byte(s)
+hexdoc.noteText = {note} ({length})
+hexdoc.length.withTicks = {name}, {ticks} ticks
+hexdoc.length.ticksOnly = {ticks} ticks
+hexdoc.length.whole = whole
+hexdoc.length.half = half
+hexdoc.length.quarter = quarter
+hexdoc.length.eighth = eighth
+hexdoc.length.16th = 16th
+hexdoc.length.32nd = 32nd
+hexdoc.length.64th = 64th
+hexdoc.length.quarterTriplet = quarter triplet
+hexdoc.length.eighthTriplet = eighth triplet
+hexdoc.length.16thTriplet = 16th triplet
+hexdoc.length.32ndTriplet = 32nd triplet
+hexdoc.yes = yes
+hexdoc.no = no
+hexdoc.value.signature = signature
+hexdoc.value.unused0000 = unused (0x0000)
+hexdoc.value.aram = ARAM {address}
+hexdoc.value.ticks = {ticks} ticks
+hexdoc.category.note = Note
+hexdoc.category.tie = Tie
+hexdoc.category.rest = Rest
+hexdoc.category.control = Control
+hexdoc.category.loop = Loop
+hexdoc.category.jump = Jump
+hexdoc.category.end = End
+hexdoc.category.tempo = Tempo
+hexdoc.category.meter = Meter
+hexdoc.category.unknown = Unknown
+hexdoc.ff5class.note = note
+hexdoc.ff5class.tie = tie
+hexdoc.ff5class.rest = rest
+hexdoc.state.ended = (terminated at End)
+hexdoc.state.loops = (loops: the walk returned to a decoded byte)
+hexdoc.state.unresolved = (unresolved: the walk left no terminator)
+hexdoc.state.shortEnded = (ended)
+hexdoc.state.shortLoops = (loops)
+hexdoc.state.shortUnresolved = (unresolved)
+hexdoc.opt.psf1 = PSF1, PlayStation
+hexdoc.opt.notPsf1 = not PSF1
+hexdoc.opt.zlib = zlib
+hexdoc.opt.uncompressed = uncompressed
+hexdoc.opt.vertical = vertical
+hexdoc.opt.horizontal = horizontal
+hexdoc.opt.nes20 = NES 2.0 header (flags7 bits 2-3 = 10)
+hexdoc.opt.ines10 = iNES 1.0 header
+hexdoc.pointer.low = low
+hexdoc.pointer.high = high
+
+# --- hex viewer: field names ---------------------------------------------------------------
+hexdoc.field.a = A
+hexdoc.field.address = Address
+hexdoc.field.aramAddress = ARAM address
+hexdoc.field.aramStart = ARAM start
+hexdoc.field.bankFileOffset = Bank file offset
+hexdoc.field.battery = Battery
+hexdoc.field.bytes = Bytes
+hexdoc.field.cartridgeType = Cartridge type
+hexdoc.field.category = Category
+hexdoc.field.checksum = Checksum
+hexdoc.field.chrBanks = CHR banks (8 KiB)
+hexdoc.field.class = Class
+hexdoc.field.command = Command
+hexdoc.field.complement = Complement
+hexdoc.field.compression = Compression
+hexdoc.field.crc32 = CRC-32
+hexdoc.field.decompressedSize = Decompressed size
+hexdoc.field.developerId = Developer id
+hexdoc.field.duration = Duration
+hexdoc.field.engine = Engine
+hexdoc.field.field = Field
+hexdoc.field.firTap = FIR tap
+hexdoc.field.gameTitle = Game title
+hexdoc.field.headerFlavour = Header flavour
+hexdoc.field.hex = Hex
+hexdoc.field.index = Index
+hexdoc.field.irqVector = IRQ/BRK vector
+hexdoc.field.key = Key
+hexdoc.field.length = Length
+hexdoc.field.liveCursor = Live cursor
+hexdoc.field.loopAram = Loop (ARAM)
+hexdoc.field.mapMode = Map mode
+hexdoc.field.mapper = Mapper
+hexdoc.field.mapperHigh = Mapper high nibble
+hexdoc.field.mapperLow = Mapper low nibble
+hexdoc.field.mirroring = Mirroring
+hexdoc.field.opcode = Opcode
+hexdoc.field.operand = Operand
+hexdoc.field.operandBytes = Operand bytes
+hexdoc.field.operandIndex = Operand index
+hexdoc.field.operands = Operands
+hexdoc.field.pc = PC
+hexdoc.field.pointer = Pointer
+hexdoc.field.prgBanks = PRG banks (16 KiB)
+hexdoc.field.programSize = Program size
+hexdoc.field.psw = PSW
+hexdoc.field.region = Region
+hexdoc.field.register = Register
+hexdoc.field.reservedSize = Reserved size
+hexdoc.field.resetVector = RESET vector
+hexdoc.field.resident = Resident
+hexdoc.field.reverbType = Reverb type
+hexdoc.field.romSize = ROM size
+hexdoc.field.romWord = ROM word
+hexdoc.field.sequenceId = Sequence id
+hexdoc.field.sequenceOffset = Sequence offset
+hexdoc.field.signature = Signature
+hexdoc.field.signedOperand = Signed operand
+hexdoc.field.size = Size
+hexdoc.field.soundingTicks = Sounding ticks
+hexdoc.field.sp = SP
+hexdoc.field.sramSize = SRAM size
+hexdoc.field.startAram = Start (ARAM)
+hexdoc.field.storedOffset = Stored offset
+hexdoc.field.storedSize = Stored size
+hexdoc.field.streamStartsAt = Stream starts at
+hexdoc.field.tagFormat = Tag format
+hexdoc.field.tags = Tags
+hexdoc.field.targetAddress = Target (address)
+hexdoc.field.targetSequence = Target (sequence)
+hexdoc.field.tick = Tick
+hexdoc.field.ticks = Ticks
+hexdoc.field.timestamp = Timestamp
+hexdoc.field.title = Title
+hexdoc.field.track = Track
+hexdoc.field.trackBits = Track bits
+hexdoc.field.tracks = Tracks
+hexdoc.field.trainer = Trainer
+hexdoc.field.value = Value
+hexdoc.field.version = Version
+hexdoc.field.voice = Voice
+hexdoc.field.x = X
+hexdoc.field.y = Y
+
+# --- hex viewer: the click answer's fallbacks -----------------------------------------------
+hexdoc.explain.noAnnotation = no annotation for this byte
+hexdoc.explain.noMeaning = No decoded meaning for this byte; the format does not assign it a field.
+hexdoc.explain.noRegion.detail = No note and no region covers this byte: it lies outside every span this document describes, so the format has nothing to say about it here.
+hexdoc.explain.outOfRange.title = Offset {offset} is outside this {size} document
+hexdoc.explain.outOfRange.detail = The document has no byte at that offset, so there is nothing in the format to explain. A click past the end is a view bug rather than unknown data.
+
+# --- hex viewer: AKAO titles, rules and opcode details --------------------------------------
+hexdoc.title.note = Track {track}, tick {tick}: note {note}
+hexdoc.title.tie = Track {track}, tick {tick}: tie {length}
+hexdoc.title.rest = Track {track}, tick {tick}: rest {length}
+hexdoc.title.event = Track {track}, tick {tick}: {mnemonic}
+hexdoc.title.branch = {base} to sequence {target} (address {address})
+hexdoc.title.branchCount = {base} count {count}
+hexdoc.title.eventOperand = {base} {operand}
+hexdoc.title.eventOperandSigned = {base} {operand} (signed {signed})
+hexdoc.title.operand = Track {track}, tick {tick}: {mnemonic} operand {index}/{count} = {value} ({hex})
+hexdoc.title.pointer = Track {track} pointer {half} byte: {value} -> stream at sequence {destination}
+hexdoc.title.unreached = Not reached by the decoder: {count} byte(s) inside the declared sequence
+hexdoc.branch.rule = The two trailing operand bytes are a SIGNED 16-bit offset measured from the byte AFTER the instruction, not from the instruction's first byte: after {after} the offset {offset} gives sequence-relative target {target} (PSX address {address}).
+hexdoc.branch.unconditional = 0xEE is unconditional: the decoder always follows it.
+hexdoc.branch.conditional = 0xEF is the CPU-conditional branch this decoder follows as NOT taken; the destination below is the arm it does not walk on the first pass.
+hexdoc.branch.loopBranch = 0xF0 LoopBranch is taken on the LAST pass of the enclosing loop.
+hexdoc.branch.loopBreak = 0xF1 LoopBreak is a conditional early exit from the enclosing loop.
+hexdoc.operand.loopCount = The FIRST operand of a 0xF0/0xF1 is a pass count byte (0 means 256), not part of the destination. The next two bytes carry the signed 16-bit offset.
+hexdoc.operand.width1 = The opcode table gives this command one operand byte.
+hexdoc.operand.width2 = The opcode table gives this command two operand bytes, which the decoder reads together as one little-endian 16-bit value.
+hexdoc.operand.width3 = The opcode table gives this command three operand bytes: a leading byte field followed by a 16-bit value.
+hexdoc.operand.detail = Operand {index} of {count} for '{mnemonic}'. {width}
+hexdoc.note.rule = A note byte is pitch class * 11 + length index: this byte {opcode} = class {class}, index {index}, so the delta-time table gives {length}.
+hexdoc.note.overridden = The written delta is {length} instead: an earlier 0xA2 NextNoteLength or 0xDC FixedDuration overrode the length this byte encodes.
+hexdoc.note.sounding = The driver cuts two ticks off the sounding span, so the note sounds {duration} ticks. Key {key} is octave * 12 + pitch class.
+hexdoc.note.tie = A tie byte is class 12 (0x84..0x8E) over the same eleven lengths; it has no attack and extends the previous note by its own delta.
+hexdoc.note.rest = A rest byte is class 13 (0x8F..0x99) over the same eleven lengths; the track clock advances by its delta and no voice sounds.
+hexdoc.pointer.detail = The entry is at {slot} and its value is {stored}. The pointer is relative to the END of the two-byte slot, so the stream starts at slot {slot} + 2 + {stored} = sequence {destination}, image offset {imageOffset}, address {address}.
+hexdoc.detail.unreached = These bytes are inside the sequence's declared length but no decoded event, header field or track pointer claims them. Either a conditional branch's other arm or unused alignment lives here; the format itself assigns them no meaning that this build can assert.
+hexdoc.detail.end = End of track: the driver stops reading this stream at this byte, so nothing after it in the stream belongs to this track.
+hexdoc.detail.programChange = ProgramChange: one operand byte selects the instrument (program) this track's voice uses. Every note after it sounds with that program until the next change.
+hexdoc.detail.nextNoteLength = NextNoteLength: the operand overrides the delta of the NEXT note, tie or rest; that event's own encoded length index is ignored once.
+hexdoc.detail.volume = Volume: one operand, the track's volume in the driver's 0..127 range. 0 is silence, not 'unset'.
+hexdoc.detail.pitchSlide = PitchSlide: the first operand is the slide in semitones and the second its length in ticks; the driver glides the current note's pitch by that amount.
+hexdoc.detail.octave = Octave: bits 0..3 of the operand replace the octave register that note bytes are multiplied by (key = octave * 12 + pitch class).
+hexdoc.detail.octaveUp = OctaveUp: increments the track's octave register by one.
+hexdoc.detail.octaveDown = OctaveDown: decrements the track's octave register by one.
+hexdoc.detail.expression = Expression: one operand, a secondary volume in the 0..127 range, applied on top of the track volume.
+hexdoc.detail.pan = Pan: one operand; 0x40 is centre and larger values move the voice right in the driver's panning table.
+hexdoc.detail.resetAdsr = ResetAdsr: reloads the selected instrument's own envelope, discarding any per-track ADSR commands written before it.
+hexdoc.detail.reverbOn = ReverbOn: routes this track into the PS1 SPU reverb unit.
+hexdoc.detail.reverbOff = ReverbOff: removes this track from the reverb unit.
+hexdoc.detail.loopStart = LoopStart: opens a counted loop; the decoder records the loop point and continues into the loop body.
+hexdoc.detail.loopUntil = LoopUntil: closes the counted loop opened by the matching LoopStart. Its operand is the pass count, and the format reads 0 as 256 passes (there is no infinite count).
+hexdoc.detail.loopAgain = LoopAgain: jumps back to the enclosing LoopStart unconditionally, so the decoder's single-path walk stops there having reached a byte it has already decoded.
+hexdoc.detail.slurOn = SlurOn: the next note is not detached, so it sounds over the previous note.
+hexdoc.detail.slurOff = SlurOff: ends the slur run.
+hexdoc.detail.legatoOn = LegatoOn: notes are not shortened by the driver's release gap.
+hexdoc.detail.legatoOff = LegatoOff: ends the legato run.
+hexdoc.detail.tempo = Tempo: the two operand bytes are the 16-bit period the player converts into BPM; the whole song shares one tempo, so this event is sequencer state rather than a voice.
+hexdoc.detail.reverbDepth = ReverbDepth: sets the reverb's wet depth for this track.
+hexdoc.detail.drumOn = DrumOn: switches this track into drum mode, where the note byte's pitch class selects a kit record instead of a pitched key.
+hexdoc.detail.drumOff = DrumOff: returns the track to pitched notes.
+hexdoc.detail.programChangeNoAttack = ProgramChangeNoAttack: selects a program without re-attacking the voice's envelope.
+hexdoc.detail.timeSignature = TimeSignature: two operands describing the metre; the notation views read it as a metre marker.
+hexdoc.detail.measure = Measure: marks a measure boundary; the notation views step over it.
+hexdoc.detail.tie = Tie: this byte extends the previous note instead of starting a new one. The tie carries its own length, which is how this driver holds long notes.
+hexdoc.detail.rest = Rest: advances the track's clock by the encoded length and sounds nothing.
+hexdoc.detail.control = Control command '{mnemonic}': the decoder's opcode table gives it {operands} operand byte(s). Its operand's musical meaning belongs to the driver command it names (docs/02 section 2.13 lists the VERSION_1_0 set).
+hexdoc.detail.loop = Loop command '{mnemonic}': a control-flow marker with no pitch or duration of its own. The decoder records the loop point and, for a counted loop, walks the body once.
+hexdoc.detail.jump = Branch command '{mnemonic}': a control-flow transfer. The destination is computed in the detail of its operand bytes.
+hexdoc.detail.endShort = End of track: the driver stops reading this stream here.
+hexdoc.detail.tempoCommand = Tempo command '{mnemonic}': sequencer state rather than a voice parameter; the whole song shares one tempo.
+hexdoc.detail.meter = Metre command '{mnemonic}': a notation marker with no effect on the sound.
+hexdoc.detail.unknown = A recognised AKAO opcode whose meaning this build has not established; the decoder keeps its mnemonic and operand width so the walk stays in step.
+hexdoc.detail.event = AKAO event.
+
+# --- hex viewer: regions and details --------------------------------------------------------
+hexdoc.region.programImage = program image
+hexdoc.region.programImage.detail = The flattened program image the sequence was decoded from. Only the AKAO sequence inside it (starting at {offset}) has format structure, so these bytes carry no annotation.
+hexdoc.region.akaoHeader = AKAO sequence header
+hexdoc.region.akaoHeader.detail = The VERSION_1_0 header: "AKAO" signature, id, size, reverb type, BCD timestamp and the 24-bit track mask. The track pointer table follows at +0x14.
+hexdoc.region.pointerTable = track pointer table
+hexdoc.region.pointerTable.detail = One 2-byte entry per track. THE VALUE IS MEASURED FROM THE END OF ITS OWN SLOT, not from the table start: stream start = slot + 2 + stored value (sequence-relative).
+hexdoc.region.trackStream = track {track} stream
+hexdoc.region.trackStream.detail = Decoded track {track}: {events} event(s), ends at tick {tick} {state}. Bytes of this span that no event claims are unreached, not unknown.
+hexdoc.region.unreached = unreached bytes
+hexdoc.region.unreached.detail = Not reached by the decoder: a conditional-branch-only destination or an unused gap. The decoder follows one arm of 0xEF/0xF0/0xF1, so bytes reachable only through the other arm never appear in the decoded model; alignment padding looks the same.
+hexdoc.header.signature = AKAO signature byte {index}/4: '{letter}' ({hex})
+hexdoc.header.signature.detail = The four bytes "AKAO" identify a VERSION_1_0 sequence header. `findSequences` scans the program image for exactly these bytes, so this is where the sequence begins.
+hexdoc.header.id = Sequence id byte {index}/2: {hex} (id {id})
+hexdoc.header.id.detail = A 16-bit identifier the driver reads; the decoder exposes it as Sequence::id. It does not affect playback in this build.
+hexdoc.header.size = Declared size byte {index}/2: {hex} (length {length})
+hexdoc.header.size.detail = The size field counts the sequence WITHOUT its first 16 bytes, so the stream occupies 0x10 + size bytes from the header's first byte. The decoder validates that the whole declared length fits inside the image.
+hexdoc.header.reverb = Reverb type byte {index}/2: {hex} (type {type})
+hexdoc.header.reverb.detail = Selects one of the PS1 SPU's reverb presets; the player maps the number to its preset table. FF7 songs use small values (0..9).
+hexdoc.header.timestamp = Timestamp byte {index}/6: {hex}
+hexdoc.header.timestamp.detail = The header carries a 6-byte BCD date: year, month, day, hour, minute, second, with the year offset from 1900. It decodes to "{stamp}".
+hexdoc.header.trackBits = Track allocation bits byte {index}/4: {hex}
+hexdoc.header.trackBits.detail = A bitmask of present tracks: bit v means track v exists. Only 24 bits are meaningful in VERSION_1_0, and the pointer table after the header has one 2-byte entry per set bit. This sequence has {bits} ({bitsHex}), i.e. {tracks} track(s).
+hexdoc.seq.empty = No AKAO image: the program image is empty, so there is no sequence to annotate.
+hexdoc.seq.pastEnd = No AKAO image: the decoded sequence starts at image offset {offset}, past the end of the {size} image.
+
+# --- hex viewer: PSF container --------------------------------------------------------------
+hexdoc.psf.tooSmall = Not a PSF: the file is {size}, smaller than the 16-byte PSF container header, so no field can be read.
+hexdoc.psf.inconsistent = Inconsistent PSF: the parsed header describes {expected} bytes ({header} header + {reserved} reserved + {program} program) but the buffer is {size}; not annotating a file whose parsed model and bytes disagree.
+hexdoc.psf.subtitle = PSF1 container: {reserved} reserved byte(s), {program} stored program byte(s) decompressing to {decompressed}, {tags} tag(s), {size}.
+hexdoc.region.psfHeader = PSF container header
+hexdoc.region.psfHeader.detail = The 16-byte PSF1 header: signature, version, reserved size, stored program size and the CRC-32 of the STORED (compressed) program bytes.
+hexdoc.region.psfReserved = reserved bytes (R)
+hexdoc.region.psfReserved.detail = {reserved} bytes read and preserved verbatim by the container. No field of the PSF1 format is defined inside them, so they are shown as data rather than given a meaning.
+hexdoc.region.psfProgram = program payload ({header})
+hexdoc.region.psfProgram.detail = The stored program: {size}. The payload is normally a zlib stream whose decompressed content is a PS-X EXE image; the tag section follows it.
+hexdoc.region.psfTagSection = tag section ([TAG])
+hexdoc.region.psfTagSection.detail = The tag section: the five-byte "[TAG]" signature followed by key = value lines. The player reads title/artist/length/fade from here.
+hexdoc.region.psfTrailing = bytes after the program
+hexdoc.region.psfTrailing.detail = Trailing bytes after the program that do NOT begin with "[TAG]": presumably an absent tag section. They are preserved verbatim, not interpreted.
+hexdoc.region.tag = tag: {key}
+hexdoc.psf.signature = PSF signature byte {index}/3: '{letter}' ({hex})
+hexdoc.psf.signature.detail = The first three bytes of a PSF1 file must be "PSF"; `parse` refuses anything else. They are followed by a version byte rather than a fourth signature character.
+hexdoc.psf.version = Version byte: {hex} ({flavour})
+hexdoc.psf.version.detail = 0x01 means the PlayStation PSF1 container this project reads; PSF2 and the other console variants use different versions and are out of scope.
+hexdoc.psf.reservedSize = Reserved size byte {index}/4: {hex} (R = {reserved})
+hexdoc.psf.reservedSize.detail = Little-endian u32: how many reserved bytes follow the 16-byte header. The container reads and preserves them verbatim; their conventional contents are undocumented.
+hexdoc.psf.programSize = Program size byte {index}/4: {hex} (N = {program})
+hexdoc.psf.programSize.detail = Little-endian u32: the STORED program length, i.e. after compression. The spec caps it at 2033664 bytes; `parse` refuses anything larger.
+hexdoc.psf.crc = CRC-32 byte {index}/4: {hex} ({crc})
+hexdoc.psf.crc.detail = Little-endian u32 CRC-32 over the STORED program bytes, not the decompressed ones; `parse` recomputes it and refuses a mismatch.
+hexdoc.psf.reservedNote = Reserved area: {size} after the 16-byte header
+hexdoc.psf.reservedNote.detail = R bytes from the header's reserved-size field. The PSF contract is that a writer copies them unchanged; this build does not interpret them.
+hexdoc.psf.bytesShort = N bytes
+hexdoc.psf.programNote = Stored program: {size}, {compression}
+hexdoc.psf.zlib = zlib stream (header {first}): decompresses to {size}, the flattened PS-X EXE image.
+hexdoc.psf.uncompressed = stored uncompressed: the first two bytes {first} are not a zlib header (0x78 0x..), so the {size} are taken as the program itself.
+hexdoc.psf.payloadShort = (payload too short)
+hexdoc.psf.tagSignature = [TAG] tag-section signature
+hexdoc.psf.tagSignature.detail = Five bytes that open the tag section. Canonically the first tag text follows on the same line (no newline after the signature), and this file has {tags} tag(s).
+hexdoc.psf.tag.line = tag "{key}" = "{value}"
+hexdoc.psf.tag.regionDetail = PSF tag "{key}" = "{value}".
+hexdoc.psf.tag.unparsed = unparsed tag line
+hexdoc.psf.tag.unparsed.detail = A non-empty line in the tag section with no '='; the PSF tag parser stores only name = value lines, so this text is preserved but not a tag.
+hexdoc.psf.tag.generic = A PSF tag line in the container's plain-text tag section: name = value. The player reads it as metadata, not as emulated state.
+hexdoc.psf.tag.title = The song title the playlist shows for this file.
+hexdoc.psf.tag.artist = The track's artist/composer credit, shown in the playlist.
+hexdoc.psf.tag.length = Playback length before the fade, as a time value ("ss", "mm:ss" or with fractional seconds).
+hexdoc.psf.tag.fade = Fade-out time added after `length`, in the same time syntax.
+hexdoc.psf.tag.utf8 = Non-standard flag used by PSF rips to declare that the tag text is UTF-8 rather than CP932; present in all 90 FF7 fixtures.
+hexdoc.psf.tag.lib = Names a library file the player must ALSO load (the driver/sample bank); a self-contained export carries no _lib.
+
+# --- hex viewer: SPC snapshot ----------------------------------------------------------------
+hexdoc.spc.tooSmall = Not a .spc: the file is {size}, smaller than the 0x100-byte SPC header; the 64 KiB ARAM block and DSP register file cannot be there, so no bytes are shown.
+hexdoc.spc.badSignature = Not an SPC snapshot: the 27-byte signature "SNES-SPC700 Sound File Data" is missing at offset 0, which `loadSpc` refuses as BadSignature.
+hexdoc.spc.short = Short .spc: the file is {size}, but a complete snapshot is 0x10200 bytes (64 KiB ARAM plus 128 DSP registers); loadSpc refused it with {code} ({detail}). Only the header bytes present are annotated.
+hexdoc.spc.subtitle = SPC snapshot: {size} = 0x100 header + 64 KiB ARAM + 128 S-DSP registers, annotated by name.
+hexdoc.region.spcHeader = SPC snapshot header
+hexdoc.region.spcHeader.detail = The .spc container's 0x100-byte header: the 27-byte signature, the ID666 tag fields and the SPC700's register state at dump time. ARAM begins at file offset 0x100.
+hexdoc.spc.signature = SPC signature: "SNES-SPC700 Sound File Data"
+hexdoc.spc.signature.detail = The 27 bytes `loadSpc` compares exactly. A .spc is a snapshot of the SPC700's state, so the file is the console's own memory rather than a music format.
+hexdoc.region.id666Markers = ID666 marker bytes
+hexdoc.region.id666Markers.detail = Two 0x1A bytes separate the signature from the ID666 tag-format version.
+hexdoc.spc.marker2 = ID666 marker byte: {first} {second}
+hexdoc.spc.marker2.detail = Canonical dumps carry 0x1A 0x1A here; the snapshot format uses 0x1A as a field separator in this header.
+hexdoc.region.id666Version = ID666 tag-format version
+hexdoc.region.id666Version.detail = The four ASCII characters naming the ID666 tag format, and the marker/version bytes between it and the CPU state.
+hexdoc.spc.tagFormat = ID666 tag format: "{format}"
+hexdoc.spc.tagFormat.detail = Four ASCII bytes; "0.30" is the common form (docs/44 section 2.1 measured "0.30" in all 68 fixtures). It names which optional ID666 tag fields the header claims to carry.
+hexdoc.spc.marker3 = ID666 marker bytes: {first} {second} {third}
+hexdoc.spc.marker3.detail = Canonical dumps carry 0x1A 0x1A 0x1A here, immediately before the version-minor byte.
+hexdoc.spc.versionMinor = Version minor byte: {hex}
+hexdoc.spc.versionMinor.detail = docs/44 section 2.1: this byte is 0x1E in all 68 fixtures and is the version-minor byte, NOT the ID666-presence flag it is sometimes described as.
+hexdoc.region.cpu = SPC700 CPU registers
+hexdoc.region.cpu.detail = The SPC700's register state at the moment of the dump: PC, A, X, Y, PSW and SP. `loadSpc` reads PC from 0x25, which is the offset the format actually uses.
+hexdoc.spc.pc = Initial program counter: {value}
+hexdoc.spc.pc.detail = Little-endian u16 at 0x25: where the SPC700 begins executing when the snapshot is loaded. `loadSpc` reads exactly this offset (the published 0x26 layout is one byte late and reads a different value in every fixture).
+hexdoc.spc.regA = Register A: {value}
+hexdoc.spc.regA.detail = The SPC700 accumulator at dump time.
+hexdoc.spc.regX = Register X: {value}
+hexdoc.spc.regX.detail = The SPC700 X index register at dump time.
+hexdoc.spc.regY = Register Y: {value}
+hexdoc.spc.regY.detail = The SPC700 Y index register at dump time.
+hexdoc.spc.psw = Program status word: {value}
+hexdoc.spc.psw.detail = The SPC700's flags (N V P B H I Z C) at dump time.
+hexdoc.spc.sp = Stack pointer: {value}
+hexdoc.spc.sp.detail = The SPC700 stack pointer at dump time; a real stack reads near 0xFF.
+hexdoc.region.id666Title = ID666 song title
+hexdoc.region.id666Title.detail = The 32-byte ID666 song-title field; `loadSpc` reads it into SpcFile::title.
+hexdoc.spc.songTitle = ID666 song title: "{title}"
+hexdoc.spc.songTitle.detail = 32 NUL-padded bytes at file offset 0x2E. This is metadata the emulator wrote, not console state.
+hexdoc.region.id666GameTitle = ID666 game title
+hexdoc.region.id666GameTitle.detail = The 32-byte ID666 game-title field, conventionally at file offset 0x4E.
+hexdoc.spc.gameTitle = ID666 game title: "{title}"
+hexdoc.spc.gameTitle.detail = The cartridge's title as the snapshot's tag recorded it; a real FF4 fixture carries the game name here.
+hexdoc.region.id666Extended = ID666 extended tag fields
+hexdoc.region.id666Extended.detail = The rest of the 0x100-byte header: the optional ID666 fields (dumper, comments, date dumped, song length, fade length, artist ...). They are tag text, so they are not interpreted as emulated state here.
+hexdoc.region.aram = ARAM (64 KiB audio RAM)
+hexdoc.region.aram.detail = The SPC700's 64 KiB of audio RAM. THE FILE OFFSET IS 0x100 + THE ARAM ADDRESS, so file offset 0x1D14 is ARAM $1C14; the driver, the song data and the samples all live here at the addresses the hardware used.
+hexdoc.spc.aramStart = ARAM $0000: start of the 64 KiB audio RAM
+hexdoc.spc.aramStart.detail = ARAM addresses run $0000..$FFFF and are stored at file offset 0x100 + address. The SPC700 zero page at $00..$FF holds the driver's state; its own code usually loads from $0200 upward.
+hexdoc.region.dsp = S-DSP registers
+hexdoc.region.dsp.detail = The S-DSP's 128 hardware registers: 8 voice blocks of 16 bytes plus the global volume/echo/noise/directory registers interleaved at stride 0x10. These are the registers the DSP is executing with in this snapshot.
+hexdoc.dsp.title.unused = S-DSP register {register}: unused ({value})
+hexdoc.dsp.title.voice = S-DSP register {register} (voice {voice}): {name} = {value}
+hexdoc.dsp.title.fir = S-DSP register {register} (FIR tap {tap}): {name} = {value}
+hexdoc.dsp.title.global = S-DSP register {register}: {name} = {value}
+hexdoc.dsp.detail.padding = This address has no function in the S-DSP register map; the hardware keeps the last value written there and nothing reads it, so the byte is padding.
+hexdoc.dsp.detail.volL = Voice volume, left channel: a signed 8-bit multiplier, positive only.
+hexdoc.dsp.detail.volR = Voice volume, right channel.
+hexdoc.dsp.detail.pitchL = Voice pitch rate, low byte. The rate is the 14-bit pair (PITCH L, PITCH H); 0x1000 is unity, i.e. the sample plays at its recorded rate.
+hexdoc.dsp.detail.pitchH = Voice pitch rate, high byte (bits 0..5); bits 6..7 are unused.
+hexdoc.dsp.detail.srcn = Sample source number: the index into the sample directory (DIR) this voice reads.
+hexdoc.dsp.detail.adsr1 = ADSR envelope 1: bit 7 = decay enabled, bits 4..6 = attack rate, bit 3 = attack mode (linear/exponential), bits 0..2 = decay rate.
+hexdoc.dsp.detail.adsr2 = ADSR envelope 2: bits 5..7 = sustain level, bits 0..4 = sustain rate.
+hexdoc.dsp.detail.gain = Direct gain, used when ADSR1's decay bit is clear: bits 0..4 = rate, bit 5 = mode, bits 6..7 unused.
+hexdoc.dsp.detail.envx = Current envelope value 0..127, written by the hardware each sample.
+hexdoc.dsp.detail.outx = Current voice output, signed 8-bit, written by the hardware (read-only).
+hexdoc.dsp.detail.fir = Echo FIR filter coefficient (signed 8-bit). The eight taps filter the echo feedback path; FIR taps are shared by every voice.
+hexdoc.dsp.detail.mvoll = Main output volume, left channel, 0..127.
+hexdoc.dsp.detail.mvolr = Main output volume, right channel, 0..127.
+hexdoc.dsp.detail.evoll = Echo output volume, left channel, 0..127.
+hexdoc.dsp.detail.evolr = Echo output volume, right channel, 0..127.
+hexdoc.dsp.detail.kon = Key-on flags: setting bit v starts voice v; the DSP clears the written bits after one sample.
+hexdoc.dsp.detail.koff = Key-off flags: setting bit v releases voice v; cleared after one sample.
+hexdoc.dsp.detail.flg = DSP flags: bits 0..4 noise clock, bit 5 echo write disable, bit 6 mute, bit 7 soft reset.
+hexdoc.dsp.detail.endx = End-of-sample flags: bit v is set when voice v's sample has ended (read-only).
+hexdoc.dsp.detail.efb = Echo feedback volume 0..127; the echo input is multiplied by EFB/128.
+hexdoc.dsp.detail.pmon = Pitch modulation mask: bit v makes voice v's pitch modulate voice v+1.
+hexdoc.dsp.detail.non = Noise mask: bit v replaces voice v's waveform with the noise generator.
+hexdoc.dsp.detail.eon = Echo enable mask: bit v routes voice v's output into the echo unit. FF5's 37 distinct masks live here.
+hexdoc.dsp.detail.dir = Sample directory page: the 4-byte directory entries begin at ARAM (DIR << 8).
+hexdoc.dsp.detail.esa = Echo buffer start page: the echo ring buffer begins at ARAM (ESA << 8).
+hexdoc.dsp.detail.edl = Echo delay: bits 0..3 give the buffer length in 0x800-byte (16 ms) units; bits 4..7 are unused.
+hexdoc.dsp.detail.unusedGlobal = Unused global register.
+hexdoc.dsp.detail.unused = Unused register in the S-DSP register map.
+hexdoc.region.trailing = trailing bytes
+hexdoc.region.trailing.detail = Bytes past the canonical 0x10200-byte snapshot (0x100 header + 64 KiB ARAM + 128 DSP registers). The .spc format does not define them.
+
+# --- hex viewer: FF5 (AKAO SNES V3) song -----------------------------------------------------
+hexdoc.region.ff5Cursors = zero-page track cursors
+hexdoc.region.ff5Cursors.detail = The eight u16 at dp $0C+2t are the driver's LIVE track cursors — where each track had got to when the snapshot was taken, not necessarily its start.
+hexdoc.spc.ff5.cursor = Track {track} live cursor: {cursor}
+hexdoc.spc.ff5.cursor.detail = dp $0C + 2t is read by the driver's own interpreter (MOV A,$0C+X / MOVW $2C,YA at ARAM $05A7). It points at the byte the track would execute next, so a snapshot of a playing song shows a mid-pass value here; the song's true start comes from the relocation header when one was recovered.
+hexdoc.region.ff5Relocation = song relocation header
+hexdoc.region.ff5Relocation.detail = The header the game copies ahead of the song data: a data base, eight track starts and the song end as 16-bit ROM addresses. Only DIFFERENCES between the words are used, so the ROM is not needed to relocate them.
+hexdoc.spc.ff5.songBase = Song data base (ROM address): {address}
+hexdoc.spc.ff5.songBase.detail = The 16-bit ROM address the song's data was copied from; the other words in this header are relative to it.
+hexdoc.spc.ff5.trackStartUsed = Track {track} start: ROM {romWord} -> ARAM {aram}
+hexdoc.spc.ff5.trackStartUsed.detail = The game relocates the ROM word by the difference from the base word, so the track begins at ARAM {aram}, which is what this build decodes from.
+hexdoc.spc.ff5.trackStartUnused = Track {track} start: ROM {romWord} (unused)
+hexdoc.spc.ff5.trackStartUnused.detail = A zero start (or the end marker) means this track slot is unused.
+hexdoc.spc.ff5.songEnd = Song end (ROM address): {address}
+hexdoc.spc.ff5.songEnd.detail = The last word of the relocation header: the song data's end as a 16-bit ROM address, relocated like the track starts.
+hexdoc.region.ff5SongData = song data (AKAO SNES V3 sequence)
+hexdoc.region.ff5SongData.detail = The song's own ARAM range: the sequence bytes the driver interprets, from {begin} {origin} to {end}. Gaps that no decoded event claims are unreached bytes, not plain data.
+hexdoc.spc.origin.trueStart = (track 0's true start, after the relocation header)
+hexdoc.spc.origin.liveCursor = (the lowest live track cursor)
+hexdoc.spc.title.note = Track {track} @ tick {tick}: {class} {note} ({ticks} ticks)
+hexdoc.spc.title.class = Track {track} @ tick {tick}: {class} ({ticks} ticks)
+hexdoc.spc.title.command = Track {track} @ tick {tick}: {mnemonic}
+hexdoc.spc.title.commandOperands = Track {track} @ tick {tick}: {mnemonic} {operands}
+hexdoc.spc.title.operand = Track {track} @ tick {tick}: {mnemonic} operand {index}/{count} = {value}
+hexdoc.spc.ff5.noteDetail = An FF5 note byte: noteIndex = opcode / 15, durationIndex = opcode % 15 indexes the driver's 15-byte duration table (ARAM $192F), and the track clock advances by that length. Key {key} = octave * 12 + noteIndex + transpose.
+hexdoc.spc.ff5.classCaveat = The class's NAME is the one open question docs/44 section 3.2 leaves flagged; this build calls it '{class}' per kFf5Index12IsTie.
+hexdoc.spc.ff5.commandDetail = An AKAO SNES V3 command byte (0xD2..0xFF). Its operand count comes from the driver's own command-length table, located in this snapshot; the meaning of each operand is the command's business.
+hexdoc.spc.operandDetail.command = One operand byte of the command above it; the decoder consumes exactly the width the driver's command-length table records.
+hexdoc.spc.operandDetail.event = One operand byte of the event above it; the decoder consumes exactly the width the driver's command-length table records.
+hexdoc.spc.ff5.trackDetail = Decoded FF5 track {track}: {commands} command(s), {notes} note byte(s), ends at tick {tick} {state}. Bytes of this span that no event claims are unreached, not unknown.
+hexdoc.region.ff5NoteLengths = driver note-length table
+hexdoc.spc.noteLengths.detail = The 15 one-byte note lengths at ARAM {address}, indexed by opcode % 15 (PPQN 48). {source}
+hexdoc.spc.tableSource.driver = Read from the driver's own bytes.
+hexdoc.spc.tableSource.document = The documented fallback: the driver's copy was not located.
+hexdoc.spc.noteLengthItem = Note-length index {index} = {ticks} ticks
+hexdoc.spc.noteLengthItem.detail = A note byte with durationIndex {index} advances the track clock by {ticks} ticks.
+hexdoc.region.ff5CommandLengths = driver command-length table
+hexdoc.spc.commandLengths.detail = The 46 operand widths for commands 0xD2..0xFF at ARAM {address} (index = opcode - 0xD2).
+hexdoc.spc.commandWidthItem = Command {opcode} operand width: {width}
+hexdoc.spc.commandWidth.detail = How many operand bytes the driver consumes after command {opcode}. A wrong width desynchronises the rest of the track, so the decoder walks by this table rather than by a hardcoded copy.
+hexdoc.region.ff5Handlers = driver command handler table
+hexdoc.region.ff5Handlers.detail = The 46 split 16-bit handler addresses (low bytes at base+2i, high at base+2i+1); every one must land in the driver's code range $0200..$18FF. This is where the driver's dispatch is proved to be the driver's.
+hexdoc.spc.handlerTable = Command handler table: 46 entries from ARAM {address}
+hexdoc.spc.handlerTable.detail = One 16-bit code address per command 0xD2..0xFF. The decoder reads this table to prove the operand-width table belongs to the same driver image.
+hexdoc.region.ff5SampleDirectory = S-DSP sample directory
+hexdoc.spc.sampleDirectory.detail = The 4-byte directory entries at ARAM {address} (DSP DIR register $5D). Each entry is a u16 BRR start and a u16 LOOP ADDRESS — not a length; the length is measured by walking 9-byte BRR blocks to the END flag (docs/44 trap 6).
+hexdoc.spc.sampleEmpty = Sample directory entry {index}: empty ({start})
+hexdoc.spc.sampleEmpty.detail = A directory slot with no sample: the start word is 0xFFFF (or 0).
+hexdoc.spc.sampleEntry = Sample directory entry {index}: start {start}, loop {loop}
+hexdoc.spc.sampleEntry.detail = BRR sample {start}..{end} ({length} measured). The second word is the loop ADDRESS: for contiguous samples each entry's end is the next entry's start, which is why the chaining looks like garbage when read as lengths.
+hexdoc.region.sample = sample {index} BRR data
+hexdoc.region.sample.detail = BRR sample data: {size} bytes at ARAM {start}, ending at the block that carries the END flag.
+hexdoc.region.ff5Echo = S-DSP echo buffer
+hexdoc.spc.echo.detail = The echo unit's ring buffer: ESA $6D = {esa} puts its start at ARAM {start}, and EDL $7D = {edl} gives {units} x 0x800 bytes = {size} (16 ms per 0x800).
+hexdoc.spc.echoStart = Echo buffer start: ARAM {start}
+hexdoc.spc.echoStart.detail = The hardware's echo delay line begins here; its length is EDL * 0x800 bytes. This memory is audio, not code or sequence data.
+hexdoc.region.ff5Unreached = unreached song bytes
+hexdoc.region.ff5Unreached.detail = Not reached by the decoder: a conditional-branch-only destination or an unused gap in the song data. The walk follows one arm of $FA/$F9, so the other arm's destination never appears in the decoded model.
+hexdoc.spc.ff5.subtitle = FF5 (AKAO SNES V3) snapshot decoded: {tracks} track(s), {notes} note(s); driver tables at {lengths}/{commands}, {samples} sample-directory entries — ARAM events annotated at their own addresses.
+hexdoc.spc.ff5.liveCursors = The snapshot's live cursors were used as track starts: no relocation header could be recovered.
+hexdoc.spc.ff5.refused = FF5 (AKAO SNES V3) snapshot, but the song decode was refused with {code} ({detail}); only the generic .spc container is annotated.
+
+# --- hex viewer: FF4 (AKAO SNES V1) song -----------------------------------------------------
+hexdoc.region.ff4Pointers = song track pointer table
+hexdoc.region.ff4Pointers.detail = FF4's song header: eight little-endian u16 track pointers at ARAM $2000; 0x0000 means the track is unused. FF5 does NOT use this layout.
+hexdoc.spc.ff4.pointer = Track {track} pointer: {pointer}
+hexdoc.spc.ff4.pointerUnused.detail = A zero pointer means the driver never starts this track.
+hexdoc.spc.ff4.pointerUsed.detail = The track's stream begins at ARAM {address}; the decoder walks from here.
+hexdoc.region.ff4SongData = song data (AKAO SNES V1 sequence)
+hexdoc.region.ff4SongData.detail = The song's own ARAM range as the decoded model spans it. Commands are annotated at their own addresses; the FF4 decoder does not carry an address for each NOTE, which is why note bytes are not annotated individually.
+hexdoc.spc.ff4.commandDetail = An AKAO SNES V1 command/event byte. Its operand width comes from the FF4 driver's own command-length table, located in the snapshot.
+hexdoc.spc.ff4.trackDetail = Decoded FF4 track {track}: {events} event(s), ends at tick {tick} {state}. Note bytes are not addressable in this decoder, so they are not annotated here.
+hexdoc.spc.ff4.noteLengths.detail = The 15 little-endian u16 note lengths at ARAM {address}, indexed by the note byte's duration index (PPQN 48).
+hexdoc.spc.ff4.commandLengths.detail = The 48 operand widths for the FF4 driver's own command space, which starts at command 0xD2 (index = command - 0xD2).
+hexdoc.spc.ff4.commandWidth.detail = How many operand bytes the driver consumes after that command; a wrong width desynchronises the rest of the track.
+hexdoc.region.ff4Tuning = driver tuning table
+hexdoc.region.ff4Tuning.detail = Eight little-endian u16 tuning words at ARAM {address} used by the FF4 driver's pitch path.
+hexdoc.spc.tuningTable = Tuning table: 8 x u16 from ARAM {address}
+hexdoc.spc.tuningTable.detail = The driver's own pitch tuning words; their meaning is per-note arithmetic, not a sample's own tuning.
+hexdoc.region.ff4Unreached = unreached song bytes
+hexdoc.region.ff4Unreached.detail = Not reached by the decoder: a branch-only destination, a note byte (whose address the FF4 model does not carry) or an unused gap.
+hexdoc.spc.ff4.subtitle = FF4 (AKAO SNES V1) snapshot decoded: {tracks} track(s), {commands} distinct command(s); the eight track pointers at ARAM $2000 and the driver's commands are annotated at their own addresses. The FF4 decoder records addresses for COMMANDS only, so per-note bytes are not annotated — an honest limit of that model, not of this view.
+hexdoc.spc.ff4.refused = FF4 (AKAO SNES V1) snapshot, but the song decode was refused with {code} ({detail}); only the generic .spc container is annotated.
+hexdoc.spc.generic = Generic .spc container annotations only: the driver inside was not recognised as FF5 (AKAO V3) or FF4 (AKAO V1). {reason}
+hexdoc.spc.generic.reason = The V3 driver image did not match and no eight-pointer track header was found at ARAM $2000.
+
+# --- hex viewer: iNES and SNES cartridge ROMs ------------------------------------------------
+hexdoc.nes.tooSmall = Not an iNES image: the file is {size}, smaller than the 16-byte iNES header.
+hexdoc.nes.badSignature = Not an iNES image: the "NES" + 0x1A signature is missing at offset 0, so the header fields would be invented.
+hexdoc.nes.subtitle = iNES image: {prg} PRG x 16 KiB, {chr} CHR x 8 KiB, mapper {mapper}{trainer}; engine bank {bank} ({game}). {detail}
+hexdoc.nes.trainerSuffix = , 512-byte trainer
+hexdoc.region.inesHeader = iNES header
+hexdoc.region.inesHeader.detail = The 16-byte iNES container header: signature, PRG/CHR bank counts, flags and mapper number. This describes the cartridge image, not the music inside it.
+hexdoc.nes.signature = iNES signature: "NES" + 0x1A
+hexdoc.nes.signature.detail = Bytes 0..3 of every iNES image. "NES" followed by MS-DOS EOF (0x1A) is the container's own magic; it says nothing about which game the cartridge holds.
+hexdoc.nes.terminator = iNES signature terminator: 0x1A
+hexdoc.nes.terminator.detail = The fourth signature byte, the DOS end-of-file character the format borrowed.
+hexdoc.nes.prgSize = PRG-ROM size: {banks} x 16 KiB banks ({size})
+hexdoc.nes.prgSize.detail = The program (CPU) ROM: 16 KiB units here, and the music driver's code and tables live somewhere inside it — the probe's `engineBankFileOffset` names the bank it identified.
+hexdoc.nes.chrSize = CHR-ROM size: {banks} x 8 KiB banks ({size})
+hexdoc.nes.chrSize.detail = The character (PPU) ROM. 0 means 8 KiB of CHR-RAM, which a cartridge without CHR-ROM uses instead.
+hexdoc.nes.flags6 = Flags 6: {value} = mirroring {mirroring}{battery}{trainer}{fourScreen}, mapper low nibble {mapperLow}
+hexdoc.nes.flags6.battery = , battery-backed RAM
+hexdoc.nes.flags6.trainer = , trainer present
+hexdoc.nes.flags6.fourScreen = , four-screen
+hexdoc.nes.flags6.detail = Bit 0 = mirroring (0 horizontal, 1 vertical), bit 1 = battery-backed PRG RAM, bit 2 = a 512-byte trainer precedes the PRG data, bit 3 = four-screen nametable layout, bits 4..7 = the low nibble of the mapper number.
+hexdoc.nes.flags7 = Flags 7: {value}; mapper high nibble {mapperHigh}, {flavour}
+hexdoc.nes.flags7.detail = Bits 4..7 = the high nibble of the mapper number (mapper = high << 4 | low). Bits 2..3 are 0b10 in an NES 2.0 image; in iNES 1.0 those bits are expected to be zero. Bits 0..1 are console-type bits a plain iNES image ignores.
+hexdoc.nes.remaining = iNES header byte {index}: {hex}
+hexdoc.nes.remaining.detail = Reserved in a plain iNES 1.0 header (normally 0). NES 2.0 reassigns these bytes (mapper sub-number, PRG/CHR RAM shifts, console type), and this build reads only the 1.0 fields.
+hexdoc.region.trainer = trainer (512 bytes)
+hexdoc.region.trainer.detail = A 512-byte block the loader runs before the program. It is game-specific; the iNES header's flags6 bit 2 announced it.
+hexdoc.nes.trainerNote = Trainer: 512 bytes before the PRG ROM
+hexdoc.nes.trainerNote.detail = Some dumped cartridges carried a 512-byte trainer; its presence is a header flag, and the PRG banks therefore start after it.
+hexdoc.region.prg = PRG-ROM ({banks} x 16 KiB)
+hexdoc.region.prg.detail = The 6502 program ROM. The music driver's code and pointer tables are inside these banks; no per-note meaning is annotated for the ROM bytes themselves.
+hexdoc.region.chr = CHR-ROM ({banks} x 8 KiB)
+hexdoc.region.chr.detail = The character (PPU) ROM: graphics tiles, not music data.
+hexdoc.nes.chrNote = CHR-ROM: {banks} bank(s) of 8 KiB ({size})
+hexdoc.nes.chrNote.detail = The PPU's pattern data begins here.
+hexdoc.region.engineBank = engine bank ({game})
+hexdoc.region.engineBank.detail = The 16 KiB bank in which this build identified the game's own music engine. The engine's decoders read their song tables at fixed addresses inside this bank; `decodeNesRomSong` is what turns a song from here into the editing model.
+hexdoc.nes.engineNote = Engine bank: {game} driver at {offset}
+hexdoc.nes.engineNote.detail = Probed by table signature, not by file name or header text: {detail}
+hexdoc.snes.empty = Empty input: there are no cartridge bytes to annotate.
+hexdoc.region.cartridge = cartridge image
+hexdoc.region.cartridge.detail = The cartridge image as loaded. This build converts a ROM's music into its editing model and does not retain the music's per-note ROM addresses, so only the container header is annotated here — not individual notes or songs.
+hexdoc.region.copier = copier header ({bytes} bytes)
+hexdoc.region.copier.detail = A 512-byte header some copier/ripping tools prepend (detected by the file size being 0x8000 * N + 512). It is not cartridge data; every internal offset below is relative to the cartridge, i.e. after these bytes.
+hexdoc.snes.copierNote = Copier header: 512 bytes before the cartridge
+hexdoc.snes.copierNote.detail = The file is 512 bytes longer than a whole number of 32 KiB cartridge banks, which is the copier header's signature; the SNES internal header is therefore at 0x7FC0 + 0x200.
+hexdoc.snes.honestMusic = No per-song annotations: this build converts a ROM's music into its editing model and does not retain the music's ROM addresses per note.
+hexdoc.snes.subtitle.headerless = No valid SNES internal header found: the map-mode and checksum/complement tests failed at both 0x7FC0 (LoROM) and 0xFFC0 (HiROM), so the whole {size} are shown as cartridge data. {honest}
+hexdoc.snes.subtitle.rom = {layout} cartridge at file offset {offset}: title "{title}", map mode {mapMode}, {romSize}, checksum {checksum}. Only the cartridge header is annotated; {honest}
+hexdoc.snes.subtitle.romCopier = {layout} cartridge at file offset {offset} (after a {copierBytes}-byte copier header): title "{title}", map mode {mapMode}, {romSize}, checksum {checksum}. Only the cartridge header is annotated; {honest}
+hexdoc.snes.hirom = SNES HiROM
+hexdoc.snes.lorom = SNES LoROM
+hexdoc.snes.layout.hirom = HiROM
+hexdoc.snes.layout.lorom = LoROM
+hexdoc.region.snesHeader = SNES internal header ({layout})
+hexdoc.region.snesHeader.detail = The cartridge's own 0x40-byte header: game title, map mode, memory sizes, region, checksum and the interrupt vectors. Its validity is what proves the header is here: the map-mode byte is one the hardware defines and checksum + complement = 0xFFFF.
+hexdoc.snes.gameTitle = Game title: "{title}"
+hexdoc.snes.gameTitle.detail = 21 ASCII bytes at the start of the internal header; a real cartridge's title, padded with spaces. Used by emulators and ROM managers to label the image.
+hexdoc.snes.mapMode = Map mode: {hex} ({layout} layout)
+hexdoc.snes.mapMode.detail = Bits 0-3 put the ROM in the LoROM/HiROM address map and enable the option bits; the values 0x20/0x21/0x22/0x23/0x25/0x30/0x35 are the ones a valid header uses. This build found the header at {offset} using it.
+hexdoc.snes.cartType = Cartridge type: {type}
+hexdoc.snes.cartType.detail = Which extra chips (if any) the cartridge carries: plain ROM, SRAM, or a co-processor.
+hexdoc.snes.romSize = ROM size: {size}
+hexdoc.snes.romSize.detail = A power-of-two code for the cartridge's ROM size: the size in KiB is 2^code (0x0B = 2 MiB, for example).
+hexdoc.snes.sramSize = SRAM size: {size}
+hexdoc.snes.sramSize.detail = The battery-backed save-RAM size, as a power-of-two code; 0 means the cartridge has none.
+hexdoc.snes.region = Region: {region}
+hexdoc.snes.region.detail = The region byte names the market and, through its low bit, the TV timing the cartridge expects (60 Hz NTSC or 50 Hz PAL).
+hexdoc.snes.developer = Developer id: {hex}
+hexdoc.snes.developer.detail = The cartridge manufacturer's ID byte, assigned by Nintendo.
+hexdoc.snes.version = Mask ROM version: {version}
+hexdoc.snes.version.detail = The revision number of the mask ROM; 0 is the first release.
+hexdoc.snes.complementLow = Checksum complement (low byte): {hex}
+hexdoc.snes.complementHigh = Checksum complement (high byte): {hex}
+hexdoc.snes.complementLow.detail = The 16-bit one's complement of the checksum, stored little-endian at header + 0x1C. The two words must add to 0xFFFF.
+hexdoc.snes.complementHigh.detail = High byte of the 16-bit complement at header + 0x1C.
+hexdoc.snes.checksumLow = Checksum (low byte): {hex}
+hexdoc.snes.checksumHigh = Checksum (high byte): {hex}
+hexdoc.snes.checksumLow.detail = The cartridge checksum, little-endian at header + 0x1E. Here checksum {checksum} + complement {complement} = 0xFFFF, which is what identified this window as a header.
+hexdoc.snes.checksumHigh.detail = High byte of the 16-bit checksum at header + 0x1E.
+hexdoc.region.vectors = interrupt vectors
+hexdoc.region.vectors.detail = The native and emulation-mode 6502 vectors (COP, BRK, ABORT, NMI, IRQ). The reset and IRQ/BRK entries at +0x3C..+0x3F are the two that matter to a loader.
+hexdoc.snes.reset = Emulation RESET vector: {address}
+hexdoc.snes.reset.detail = The 16-bit address the 65816 starts executing at out of reset (emulation mode), stored little-endian at header + 0x3C.
+hexdoc.snes.resetHigh = Emulation RESET vector (high byte): {hex}
+hexdoc.snes.resetHigh.detail = High byte of the reset vector at header + 0x3C.
+hexdoc.snes.irq = Emulation IRQ/BRK vector: {address}
+hexdoc.snes.irq.detail = The 16-bit address of the IRQ/BRK handler, stored little-endian at header + 0x3E.
+hexdoc.snes.irqHigh = Emulation IRQ/BRK vector (high byte): {hex}
+hexdoc.snes.irqHigh.detail = High byte of the IRQ/BRK vector at header + 0x3E.
+hexdoc.snes.romSize.mib = {mib} MiB (code {code})
+hexdoc.snes.romSize.kib = {kib} KiB (code {code})
+hexdoc.snes.romSize.unknown = size code {code} (outside the documented 0x07..0x0D range)
+hexdoc.snes.sram.none = none (code 0x00)
+hexdoc.snes.sram.kib = {kib} KiB (code {code})
+hexdoc.snes.sram.unknown = SRAM size code {code} (outside the documented range)
+hexdoc.snes.region.line = {name} (code {code}), {timing}
+hexdoc.snes.region.unknown = unknown region code
+hexdoc.snes.region.japan = Japan
+hexdoc.snes.region.usa = USA/North America
+hexdoc.snes.region.europe = Europe
+hexdoc.snes.region.sweden = Sweden
+hexdoc.snes.region.finland = Finland
+hexdoc.snes.region.denmark = Denmark
+hexdoc.snes.region.france = France
+hexdoc.snes.region.netherlands = Netherlands
+hexdoc.snes.region.norway = Norway
+hexdoc.snes.region.poland = Poland
+hexdoc.snes.region.germany = Germany
+hexdoc.snes.region.italy = Italy
+hexdoc.snes.region.china = China
+hexdoc.snes.region.indonesia = Indonesia
+hexdoc.snes.region.korea = South Korea
+hexdoc.snes.region.international = international
+hexdoc.snes.timing.ntsc = 60 Hz NTSC
+hexdoc.snes.timing.pal = 50 Hz PAL
+hexdoc.cart.romOnly = ROM only (0x00)
+hexdoc.cart.romSram = ROM + SRAM (0x02)
+hexdoc.cart.romSramCoprocessor = ROM + SRAM + co-processor (0x03)
+hexdoc.cart.romRamCoprocessor = ROM + RAM + co-processor (0x05)
+hexdoc.cart.unknown = cartridge type {code} (not in the common set)
