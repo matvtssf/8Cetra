@@ -550,3 +550,120 @@ target bake  target=ff5 source=ff7 baked=yes ... tracks=15
 
 So Convert converts: the sequence is transposed to the target driver's vocabulary, the extra tracks remain in
 the document and are marked red, and nothing is rearranged.
+
+## 11. The 2026-10-19 conversion rules: source samples preserved, target bank for PS1, and the same-game ROM export
+
+The user's clarification of what a conversion must do, verbatim:
+
+> "Load an FF6 song and switch the output driver to FF4. EXPECTED: FF6 music playing with FF6 SAMPLES through
+> the FF4 driver (FF4 GAIN envelopes, ADSR folded, slur->pitch, legato dropped, tremolo->volume, drums as
+> program+note), and export of an FF4-driver .spc carrying the FF6 samples the song uses."
+> "Load an FF4 song and switch the output driver to FF6. EXPECTED: FF4 music with FF4 SAMPLES through the FF6
+> driver, and an FF6-driver .spc carrying the FF4 samples."
+> "FF7 -> FF4: clicking Convert must CONVERT, not perform an arrangement (no track folding/merging; tracks
+> beyond the driver's 8 voices stay editable, silent and red)."
+> "remember to convert the ADSR to GAIN when converting from FF5 or higher to FF4. Also remember to convert
+> from GAIN to ADSR when converting from FF4 to other drivers."
+
+And the export rule it belongs to: "The SPC should only be encoding samples that are being used IN THE SONG
+and not in the library. ... if the samples aren't modified, they shouldn't even be CHANGING the samples,
+they should be using the same BRR samples before imported into the sequencer. Only unique new samples should
+be used. we shouldn't have to decode BRR and re-encode to BRR."
+
+### 11.1 Two conversion rules, one statement each
+
+* **SNES -> a different SNES** (FF4 <-> FF5 <-> FF6): the SOURCE game's sample set is preserved. The import
+  keeps the source bank (`replaceSnesBank_` for a SNES-writer target), the target-bank mapping modal is
+  NOT offered (`isSnesWriterId` / `snesToSnes`, `ui/shell.cpp`), and `Playback::load` bakes the source model
+  for the target driver with that source bank. The export carries the USED source samples' original BRR
+  payloads into the target driver's snapshot (`play::snesSampleTransplant`, core), with the target's own
+  DIR-slot edits and program re-addressing.
+* **PS1 -> SNES** (FF7/8/9 -> ff4/5/6): the TARGET game's samples play (the user's earlier rule: "if I
+  import an FF7 song into FF4, I expect the FF4 samples to be playing"). `Playback::load`, when no mapping
+  answer is in force, builds the target game's bank from `codec::snes::suppliedSnesExportBase()` and bakes
+  against it, so the percussion bake works and the transport names the target game instead of the PS1
+  image's FF7 bank. The export translates the model's programs to the target snapshot's DIR slots
+  (`AkaoArticulation::sourceDirSlot`), so the file addresses real samples instead of writing FF7 program
+  numbers (the measured "ProgramChange operand(s) below 0x40 ... resident boot sample" defect).
+
+### 11.2 Measured, on `build-lead\ui\akseq-qt.exe` (VS Release)
+
+MCP `akseq_status.bank` / `akseq_snapshot` and the `--report` bake line, one run each:
+
+| session | `akseq_status.bank` | bake line |
+|---|---|---|
+| FF6 Prelude (V4), ff4 target | `FF6 sample bank` | `target bake target=ff4 source=ff6 ... drums=0 adsr=113 releaseKept=15 slurToPitch=16 legatoDropped=42 tracks=8` |
+| FF4 Final Battle (V1), ff6 target | `FF4 sample bank (22 articulations)` | `target bake target=ff6 source=ff4 ... dropped=18 tracks=8` |
+| FF7 999 Unused, ff4 target | `FF4 sample bank (target)` | `target bake target=ff4 source=ff7 ... drums=69 drumUnmapped=92 tracks=10` |
+| FF7 999 Unused, ff5 target | `FF5 sample bank (target)` | `target bake target=ff5 source=ff7 ... drums=125 drumUnmapped=36 tracks=10` |
+
+The sounding programs in `akseq_snapshot` are the source bank's (FF6: program 34 -> articulation 34; FF4:
+programs 5/0/8/13/15/4 as the FF4 bank's own sample ids), and the FF4-target FF7 song's bake converts the
+drums to ProgramChange+Note pairs (69 hits onto the supplied base's percussion rows; 92 hits beyond them are
+counted, not silent).
+
+Exports (each a 65,920-byte target-driver `.spc`):
+
+```
+FF6 Prelude -> ff4: cross-SNES sample transplant: 5 source sample(s), 21060 byte(s) of ORIGINAL BRR copied
+  verbatim (cartridge -> FF4 base at ARAM $3000..$CFFF), 5 program(s) re-addressed, 11 unused target slot(s)
+  cleared ... no sample was decoded or re-encoded; 8 tracks / 657 notes.
+FF4 Final Battle -> ff6: 7 source sample(s), 25317 byte(s) verbatim, 7 re-addressed; 8 tracks / 1054 notes
+  written into 3573 of 9250 available byte(s); decoded back: 1897 -> 1897 notes, key 1897/1897,
+  tick 1897/1897, all 7 slots hold the FF4 cartridge's original bytes.
+FF6 Prelude -> ff4 decoded back: 657 -> 657 notes, key 657/657, tick 634/657, all 5 slots hold the FF6
+  cartridge's original bytes, 0 hold the FF4 cartridge's.
+FF4 Final Battle -> ff4 (same game): same-game ROM sample transplant: 7 source sample(s), 25317 byte(s)
+  verbatim, slots 1,5,6,9,14,15,16 -> 64..70, NO "below 0x40" warning (was 227), 1897 notes.
+FF6 Prelude -> ff6 (same game): 5 samples / 21060 bytes verbatim, decoded 657 -> 657 notes.
+FF7 999 -> ff4/ff5/ff6: PS1 -> SNES program map: 7 program(s) translated to the target snapshot's
+  sample-directory slots; no "below 0x40" diagnostic; ff5 file re-imports through the app's own --spc path
+  as 8 tracks / 515 notes (68+68+179+50+56+69+1+24).
+```
+
+The same-game ROM transplant exists because the writers follow 8Cetra's supplied reference snapshot of the
+target game, which is a DIFFERENT SONG's snapshot: before it, the FF4 Final Battle export carried the
+reference base's bank (1 of its 7 samples present; 6 slots played the Prelude's samples). The snapshot route
+(a same-game `.spc` import) still copies the loaded document byte-for-byte, which is why
+`ff4_free_space`/`ff4_sample_bytes` stay green.
+
+### 11.3 Both envelope directions
+
+* **ADSR -> GAIN** (FF5/FF6 -> FF4): `target_bake_ff4.cpp` folds per-note ADSR field events into the bank's
+  measured GAIN envelopes and keeps only the release (`$DD GainRelease`). Measured on FF6 Prelude -> ff4:
+  `ADSR -> GAIN bake: 113 per-note ADSR field event(s) folded into the bank's GAIN envelopes (15 release
+  override(s) kept ...)`.
+* **GAIN -> ADSR** (FF4 -> FF5/FF6): `target_bake_ff5.cpp` / `target_bake_ff6.cpp` write the source bank
+  articulation's measured GAIN->PSX-ADSR fields as the target's own ADSR commands after each program change
+  (`$DD/$DE/$DF/$E0` on V4), because V3's `$EA` / V4's `$DC` regenerate the driver's table at the program
+  change; the FF4 GAIN release has no V3/V4 operand and is named rather than invented. Measured on FF4
+  Final Battle -> ff6: `GAIN -> ADSR bake: 227 FF4 instrument envelope(s) ... written as 908 explicit V4
+  ADSR field command(s) after each $DC program change`; FF4 Prelude -> ff6: 10 envelopes / 40 commands. The
+  file still fits the FF6 writer's song region (3573/9250 bytes on the Final Battle), and it re-imports with
+  the ADSR commands present (tests/target_bake_gain_to_adsr).
+
+### 11.4 Verification and the commits
+
+| part | commit |
+|---|---|
+| UI rules (source bank preserved; PS1 target bank; export request fields) | `7011685` |
+| same-game ROM export plumbing | `64f44ed` |
+| core: same-game ROM transplant + deep-stack fix | `8782816` |
+| core: PS1 -> SNES export program map (`sourceDirSlot`) | `bc0768e` |
+| core: GAIN -> ADSR for an FF4 source | `89ca113` |
+
+Core acceptance: `tests/snes_sample_transplant` **398 checks** (all four cross-SNES pairs through the driver
+registry; same-game ROM exports; PS1 -> SNES for all three writers; app-path `.spc` files decoded),
+`tests/target_bake_gain_to_adsr` **34 checks** with mutation control, and the related 12-test set green.
+UI/suite acceptance on the final commit: zero warnings in `ui/`, full `ctest` and every `gate_` green,
+`tools/selftests_all.ps1` all rows PASS, `--ui-strings` resolves in `en` and `ja`.
+
+Still named, not hidden: the FF4 target addresses 16 song sample slots and refuses a >16-distinct-sample
+song with byte/slot counts; cross-SNES sample space is the target snapshot's own bank region and a set that
+cannot fit is refused with needed/available bytes (never a silent target-library substitution); an FF4
+source opened from a `.spc` snapshot decodes with raw `0x40+k` operands and is refused by name (use the ROM
+decode path); a PS1 -> SNES export without the target cartridge maps onto the supplied reference snapshot's
+own DIR slots, so the full target library needs the target cartridge/snapshot in the session; and the Open
+card still supports FF5 `.spc` snapshots only, so exported FF4/FF6 files are verified by their driver
+decoders rather than by re-opening them in the app.
+
