@@ -5964,7 +5964,51 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   }
   const std::string targetId = driverId.toStdString();
   const bool sameSystem = driverId_ == targetId;
-  if (!sameSystem) {
+  // ---- RULE 1: A SNES -> SNES EXPORT CARRIES THE SOURCE GAME'S USED SAMPLES -------------------------
+  //
+  // The user, 2026-10-19: "if the samples aren't modified, they shouldn't even be CHANGING the samples,
+  // they should be using the same BRR samples before imported into the sequencer. Only unique new samples
+  // should be used. we shouldn't have to decode BRR and re-encode to BRR." For a DIFFERENT SNES target the
+  // writer transplants the USED source samples' original BRR payloads into the target driver's snapshot (no
+  // decode/re-encode, no whole-library dump) and REFUSES by name when it cannot, instead of silently falling
+  // back to the target game's samples. It reads the image the source bank was built from: the cartridge for
+  // a ROM import, the loaded snapshot for a `.spc` import. A PS1 -> SNES export leaves all three fields
+  // empty: there the mapping modal's target bank is the rule and the writer keeps its existing behaviour.
+  const bool sourceIsSnesWriter = driverId_ == "ff4" || driverId_ == "ff5" || driverId_ == "ff6";
+  const bool targetIsSnesWriter = targetId == "ff4" || targetId == "ff5" || targetId == "ff6";
+  if (sourceIsSnesWriter && targetIsSnesWriter && !sameSystem) {
+    if (!romBytes_.empty()) {
+      request.sourceSampleImage = std::span<const std::uint8_t>(romBytes_.data(), romBytes_.size());
+      request.sourceSampleKind = "rom";
+    } else if (!sourceSpcBytes_.empty()) {
+      request.sourceSampleImage = std::span<const std::uint8_t>(sourceSpcBytes_.data(), sourceSpcBytes_.size());
+      request.sourceSampleKind = "spc";
+    } else {
+      // NO SOURCE IMAGE, NO TRANSPLANT. Say it and stop: shipping the target game's samples in place of the
+      // source's is the exact silent substitution this rule exists to prevent.
+      if (error != nullptr) {
+        *error = QStringLiteral("SPC export: the %1 song's own sample image is not loaded, so the %2 "
+                                "driver's snapshot cannot carry its samples (open the source ROM/snapshot "
+                                "in this session and export again)")
+                     .arg(QString::fromStdString(driverId_), driverId);
+      }
+      return false;
+    }
+    request.sourceGameId = driverId_;
+    char transplantLine[320];
+    std::snprintf(transplantLine, sizeof(transplantLine),
+                  "spc export: cross-SNES sample transplant: source %s (%s image, %zu byte(s)) -> target %s; "
+                  "the writer copies only the USED samples' original BRR bytes and refuses rather than "
+                  "substituting the target library",
+                  driverId_.c_str(), request.sourceSampleKind.c_str(), request.sourceSampleImage.size(),
+                  targetId.c_str());
+    psfExportDetail_.push_back(transplantLine);
+  }
+  if (!sameSystem && !(sourceIsSnesWriter && targetIsSnesWriter)) {
+    // A PS1 -> SNES export writes the model's (mapped) programs into the TARGET snapshot's own slots, so the
+    // cross-bank mismatch really is possible there. A SNES -> SNES export does NOT: the writer transplants the
+    // used source samples and re-addresses every program (the "cross-SNES sample transplant" line above), so
+    // the old warning would describe the defect the transplant removes.
     psfExportDetail_.push_back(
         "spc export: this song came from '" + driverId_ + "' and is being written by the '" + targetId +
         "' driver; the snapshot's sample slots may not match another bank's instruments (docs/87 §6)");
@@ -7273,6 +7317,30 @@ unsigned playbackHardwareVoiceCeiling(const std::string&,
   return targetIsSnes ? static_cast<unsigned>(target->budget.channels) : 0u;
 }
 
+// THE TWO DIFFERENT CONVERSION RULES, AS ONE PREDICATE EACH (the user's clarification, 2026-10-19).
+//
+//   * SNES -> a DIFFERENT SNES target (FF4 <-> FF5 <-> FF6) PRESERVES THE SOURCE GAME'S SAMPLE SET. The
+//     music was authored against that game's instruments; the target driver changes HOW it is played (FF4
+//     GAIN envelopes, slur->pitch, drums as program+note) but not WHICH samples it plays. So the import
+//     keeps the source bank, playback bakes the source model for the target, and the export transplants the
+//     used source samples' own BRR bytes into the target driver's snapshot - it does not substitute the
+//     target library.
+//   * PS1 -> SNES (FF7/8/9 -> ff4/5/6) uses the TARGET game's bank through the mapping modal, because the
+//     PlayStation source has no SNES samples of its own (the user's earlier rule: "if I import an FF7 song
+//     into FF4, I expect the FF4 samples to be playing").
+//
+// `isSnesWriterId` is the game family, keyed by the output-driver registry's ids, not by source format:
+// these are exactly the three ids that own an SPC writer (docs/87 §2).
+bool isSnesWriterId(const std::string& id) {
+  return id == "ff4" || id == "ff5" || id == "ff6";
+}
+
+// BOTH SIDES OF A CONVERSION ARE SNES GAMES, so rule 1 applies: keep the source bank, bake the sequence.
+// A same-game pair is included (nothing to do, but the caller keeps the source bank either way).
+bool snesToSnes(const std::string& sourceDriverId, const std::string& targetDriverId) {
+  return isSnesWriterId(sourceDriverId) && isSnesWriterId(targetDriverId);
+}
+
 void MainWindow::applyOutputTarget(const std::string& driverId) {
   pendingOutputDriverId_.clear();
   targetBankAutoAttempted_ = false;
@@ -7444,8 +7512,15 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // whose game differs from the song's source offers the mapping modal with THAT driver's bank as its OUTPUT
   // column, and the accepted mapping becomes the playback bank. A same-system change (an FF4 song to FF4, or
   // an FF7 song to FF7) has nothing to map and is not asked - the translation-controller rule.
-  if (hasSong() && driverId_ != currentDriverId_ &&
-      (currentDriverId_ == "ff4" || currentDriverId_ == "ff5" || currentDriverId_ == "ff6")) {
+  //
+  // BUT A SNES SOURCE KEEPS ITS OWN SAMPLES (the user's 2026-10-19 clarification): switching an FF6 song to
+  // the FF4 driver must play FF6's samples through the FF4 driver, not replace the bank with FF4's library.
+  // That conversion is the target bake, which `Playback::load` applies on the reload above; the mapping modal
+  // exists for a PS1 source, which has no SNES sample set of its own. Measured before this gate: an FF6 song
+  // + ff4 target loaded with "bank in use: FF7 sample bank" and then had its bank replaced by the FF4 one -
+  // both the wrong samples, and neither the source the user specified.
+  if (hasSong() && driverId_ != currentDriverId_ && isSnesWriterId(currentDriverId_) &&
+      !isSnesWriterId(driverId_)) {
     mapLoadedSongIntoOutputTarget("driver change");
   }
   // A RUNNING PREVIEW FOLLOWS A MANUAL DRIVER CHANGE, IN PLACE. The user: "when I'm previewing an FF7 song and
@@ -10652,14 +10727,30 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
   const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
                                   snesOutputTarget == "ff6";
+  // RULE 1: a SNES source with a SNES target keeps the SOURCE game's sample set (the user's 2026-10-19
+  // clarification). Measured before this: an FF5 `.spc` opened under an ff4 target left `replaceSnesBank_`
+  // false, so playback reported "bank in use: FF7 sample bank" and the ff4 target-bank modal was offered -
+  // exactly the "the app still treats FF7 as the bank in use" symptom.
+  const bool preserveSourceBank = snesToSnes(driverId_, snesOutputTarget);
   snesMappingDecision_ =
       !needsInstrumentMapping
           ? std::string("skipped: FF5 -> FF5 needs no translation (PASS)")
       : targetIsSnesWriter
-          ? std::string("after import: ") + snesOutputTarget + " target-bank mapping is offered"
+          ? std::string("skipped: SNES -> SNES keeps the source game's sample bank (") + driverId_ +
+                " -> " + snesOutputTarget + ")"
           : std::string("shown: cross-system translation to ") + snesOutputTarget +
                 " needs instrument mapping";
-  if (!needsInstrumentMapping) {
+  if (preserveSourceBank) {
+    // NO TRANSLATION TARGET-BANK REMAP FOR A SNES -> SNES CONVERSION. The source bank is the material the
+    // target driver must play; `Playback::load` bakes the sequence for the target and the exporter
+    // transplants the used source samples into the target's snapshot. Clearing the remembered mapping is
+    // deliberate (it is a decision about one song's instruments, and this song is not being mapped). The
+    // bank itself is built below, once, like every other route.
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    replaceSnesBank_ = true;
+  } else if (!needsInstrumentMapping) {
     // NO TRANSLATION: the song's own numbers ARE the target's. Clear whatever a previous import
     // remembered, or a stale cross-system choice would be applied to a song that is already home.
     rememberedSnesMapping_.clear();
@@ -10819,8 +10910,10 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // AND A SAME-SYSTEM SONG ALWAYS PLAYS ITS OWN BANK (`!needsInstrumentMapping`): "no translation" means
   // the song keeps its own samples as well as its own program numbers. Without this, an FF5 song whose
   // target is the FF5 writer could still play the FF7 bank, which is the cross-wire docs/53 records.
+  // AND A SNES -> SNES CONVERSION DOES TOO (`preserveSourceBank`): the source game's samples are the
+  // material the target driver plays (rule 1, the user's 2026-10-19 clarification).
   if (bankChoice.bank != nullptr && !bankChoice.bank->empty() &&
-      (bankChoice.autoBuilt || fromRom || !needsInstrumentMapping)) {
+      (bankChoice.autoBuilt || fromRom || !needsInstrumentMapping || preserveSourceBank)) {
     replaceSnesBank_ = true;
     // THE ROWS NAME THE SAMPLE THEIR AUDITION PLAYS, which is the user's "just list the samples like they are
     // in the samples/instruments": `Sample 07` beside program 121 rather than an invented instrument name.
@@ -10840,7 +10933,10 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // rather than in the modal itself: a user's click leaves `snesAutoMap_` false and still gets asked.
   //
   // AND A SAME-SYSTEM IMPORT IS NOT ASKED AT ALL (`needsInstrumentMapping`): the user's rule, above.
-  if (!suppressModals_ && !snesAutoMap_ && needsInstrumentMapping &&
+  // AND A SNES -> SNES CONVERSION IS NOT MAPPED AT ALL: the target bank is not the material - the source
+  // bank is (rule 1), so there is no translation to ask about and the legacy FF7 modal would be the wrong
+  // question with the wrong OUTPUT column.
+  if (!suppressModals_ && !snesAutoMap_ && needsInstrumentMapping && !preserveSourceBank &&
       !mappingSource.sourcePrograms.empty()) {
     std::vector<int> ids(mappingSource.sourcePrograms.begin(), mappingSource.sourcePrograms.end());
     // THE SOURCE COLUMN AUDITIONS THE FF5 SAMPLES THEMSELVES. Built from the snapshot's own ARAM, which
@@ -11789,14 +11885,29 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
     const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
                                     snesOutputTarget == "ff6";
+    // RULE 1: a SNES source with a SNES target keeps the SOURCE game's sample set (the user's 2026-10-19
+    // clarification). Measured before this: an FF6 song imported under an ff4 target reported "bank in use:
+    // FF7 sample bank", and the target-bank modal offered to substitute the FF4 library - neither of which
+    // is the source the user specified.
+    const bool preserveSourceBank = snesToSnes(driverId_, snesOutputTarget);
     snesMappingDecision_ =
         !needsInstrumentMapping
             ? std::string("skipped: FF6 -> FF6 needs no translation (PASS)")
         : targetIsSnesWriter
-            ? std::string("after import: ") + snesOutputTarget + " target-bank mapping is offered"
+            ? std::string("skipped: SNES -> SNES keeps the source game's sample bank (") + driverId_ +
+                  " -> " + snesOutputTarget + ")"
             : std::string("shown: cross-system translation to ") + snesOutputTarget +
                   " needs instrument mapping";
-    if (!needsInstrumentMapping) {
+    if (preserveSourceBank) {
+      // NO TARGET-BANK MAPPING FOR A SNES -> SNES CONVERSION. The FF6 bank is what the target driver must
+      // play; `Playback::load` bakes the sequence to the target's vocabulary and the exporter transplants the
+      // used FF6 BRR samples into the target's snapshot. `replaceSoundbank` is what makes the converter keep
+      // this game's own sample numbers in the sequence, which is exactly what those transplanted slots mean.
+      rememberedSnesMapping_.clear();
+      rememberedSnesTranspose_.clear();
+      rememberedSnesReverb_ = -1;
+      if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) replaceSnesBank_ = true;
+    } else if (!needsInstrumentMapping) {
       rememberedSnesMapping_.clear();
       rememberedSnesTranspose_.clear();
       rememberedSnesReverb_ = -1;
@@ -11991,14 +12102,29 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
   const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
                                   snesOutputTarget == "ff6";
+  // RULE 1: a SNES source with a SNES target keeps the SOURCE game's sample set (the user's 2026-10-19
+  // clarification). Measured before this: the FF4 Final Battle imported under an ff6 target reported "bank
+  // in use: FF7 sample bank" instead of the FF4 bank the music was written for, and the target-bank modal
+  // offered the FF6 library - neither the source set nor the FF4 conversion the user asked for.
+  const bool preserveSourceBank = snesToSnes(driverId_, snesOutputTarget);
   snesMappingDecision_ =
       !needsInstrumentMapping
           ? std::string("skipped: FF4 -> FF4 needs no translation (PASS)")
       : targetIsSnesWriter
-          ? std::string("after import: ") + snesOutputTarget + " target-bank mapping is offered"
+          ? std::string("skipped: SNES -> SNES keeps the source game's sample bank (") + driverId_ +
+                " -> " + snesOutputTarget + ")"
           : std::string("shown: cross-system translation to ") + snesOutputTarget +
                 " needs instrument mapping";
-  if (!needsInstrumentMapping && bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+  if (preserveSourceBank) {
+    // NO TARGET-BANK MAPPING FOR A SNES -> SNES CONVERSION. The FF4 bank is what the target driver must
+    // play; `Playback::load` bakes the sequence to the target's vocabulary and the exporter transplants the
+    // used FF4 BRR samples into the target's snapshot. `replaceSoundbank` makes the converter keep the game's
+    // own sample numbers in the sequence, which is what those transplanted slots mean.
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+    rememberedSnesReverb_ = -1;
+    if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) replaceSnesBank_ = true;
+  } else if (!needsInstrumentMapping && bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
     // No translation means the song keeps its own samples and its own program numbers; the converter's
     // `replaceSoundbank` is what carries that through (docs/27's sample-id program rule).
     replaceSnesBank_ = true;
@@ -12578,10 +12704,11 @@ std::vector<std::string> MainWindow::snesImportReport() const {
       }
       programs += " t" + std::to_string(t) + "=" + (first < 0 ? "?" : std::to_string(first));
     }
+    const std::string loadedBank = playback_.hasPlayer() ? playback_.bankName() : std::string("no bank");
     out.push_back("snes import: first program per track:" + programs +
                   (replaceSnesBank_
-                       ? (" (the " + std::string(driverId_ == "ff5" ? "FF5" : "FF4") +
-                          " bank is loaded, so these must be that game's own sample ids)")
+                       ? (" (the loaded bank is '" + loadedBank +
+                          "', so these must be that game's own sample ids)")
                        : " (the FF7 bank is loaded, so these are FF7 programs)"));
   }
   // ---- THE REVERB CUES, WHICH THE USER SAID WERE NOT TURNING ON ------------------------------------
@@ -13850,11 +13977,14 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // that; the mapping modal is offered here with the TARGET game's bank. Deferred when the window is not yet
   // on screen (a command-line load): a modal before the first paint would appear over nothing, so the Song
   // Info Change dialog and the next open are the interactive entry points for that load.
+  //
+  // A SNES SOURCE KEEPS ITS OWN SAMPLES (the user's 2026-10-19 clarification), so this offer is for a PS1
+  // source only: an FF6 song loaded under an ff4 target must keep the FF6 bank and be baked for the FF4
+  // driver, not have its bank replaced with FF4's library. `snesToSnes` is that rule.
   if (isVisible()) {
     const std::string loadedSource = driverId_;
     const std::string loadedTarget = currentDriverId_;
-    if (loadedTarget != loadedSource &&
-        (loadedTarget == "ff4" || loadedTarget == "ff5" || loadedTarget == "ff6")) {
+    if (loadedTarget != loadedSource && isSnesWriterId(loadedTarget) && !snesToSnes(loadedSource, loadedTarget)) {
       mapLoadedSongIntoOutputTarget("load");
     }
   }

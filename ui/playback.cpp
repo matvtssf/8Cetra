@@ -6,6 +6,7 @@
 #include "akseq/codec/akao/akao_track_consolidate.h"  // fold a >8-track song onto the S-DSP's eight voices
 #include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
 #include "akseq/codec/snes/reverb_to_echo.h"  // a foreign source's echo for an FF4/FF5/FF6 target
+#include "akseq/codec/snes/snes_export_base.h"  // the supplied target-game snapshot (PS1 -> SNES playback)
 #include "akseq/edit/effect_lanes.h"
 
 // THE TARGET BAKE'S RULE FILES (`target_bake.cpp` + `target_bake_ff{4,5,6}.cpp`) belong to the FF4/FF5/FF6
@@ -25,6 +26,18 @@
 namespace akseq::ui {
 
 namespace {
+ 
+// THE TARGET GAME'S BANK, NAMED FOR WHAT IT IS. `Player::bankName()` answers "FF7 sample bank" for ANY
+// non-null bank (player.h), because a plain `AkaoBank` cannot name its own game. That is fine for the PS1
+// path and wrong for a converted song: the user's "the app still treats FF7 as the bank in use" is that
+// string. When playback for a PS1 source runs through the target game's own sample set (derived from the
+// supplied reference snapshot, see `Playback::load`), the transport says so instead.
+std::string targetGameBankLabel(const std::string& driverId) {
+  if (driverId == "ff4") return "FF4 sample bank (target)";
+  if (driverId == "ff5") return "FF5 sample bank (target)";
+  if (driverId == "ff6") return "FF6 sample bank (target)";
+  return "target sample bank";
+}
 
 // THE RENDER RATE IS NOW A SETTING, AND ONE NUMBER STILL DRIVES BOTH SIDES.
 //
@@ -1090,13 +1103,48 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
                                   playbackTargetDriverId_ == "ff5" ||
                                   playbackTargetDriverId_ == "ff6";
   std::shared_ptr<const akseq::play::AkaoBank> playerBank = bank_;
+  // WHETHER THE PLAYER ENDS UP HOLDING A TARGET GAME'S BANK DERIVED FOR A PS1 SOURCE (see the block below).
+  // Declared out here because the transport's bank label is written after the Player is built.
+  bool derivedTargetBankUsed = false;
   if (snesPlaybackTarget) {
 #if AKSEQ_PLAYBACK_TARGET_BAKE_LINKED
+    // ---- THE BANK THE BAKE READS, WHICH IS NOT ALWAYS THE CALLER'S (the user's 2026-10-19 rules) ------
+    //
+    // Two conversion rules, two banks:
+    //
+    //   * SNES -> SNES (FF4/FF5/FF6 to a different one): the SOURCE game's sample set is preserved. The
+    //     caller hands that bank in (the import keeps it), the bake reads it for the target driver's
+    //     percussion rows and envelope folds, and the Player sounds it.
+    //   * PS1 -> SNES (FF7/8/9 to ff4/5/6): the TARGET game's samples are what play (the user: "if I import
+    //     an FF7 song into FF4, I expect the FF4 samples to be playing"). Until the mapping modal has run
+    //     (`replaced` false), the caller's bank is the FF7 bank found in the PS1 image - which has no
+    //     percussion rows, so the bake reports `drums=0 drumUnmapped=N` and the transport claims the FF7
+    //     bank is playing. Measured on FF7 999 Unused under an ff5 target before this: exactly that line.
+    //     Build the target game's bank from 8Cetra's supplied reference snapshot and use it for both the
+    //     bake and the Player; the mapping modal still overrides it with the user's own answer.
+    const bool sourceIsSnesWriter = playbackSourceDriverId_ == "ff4" ||
+                                    playbackSourceDriverId_ == "ff5" ||
+                                    playbackSourceDriverId_ == "ff6";
+    std::shared_ptr<const akseq::play::AkaoBank> bakeBank = bank_;
+    std::shared_ptr<const akseq::play::AkaoBank> derivedTargetBank;
+    if (!sourceIsSnesWriter && !replaced) {
+      const std::span<const std::uint8_t> supplied =
+          akseq::codec::snes::suppliedSnesExportBase(playbackTargetDriverId_);
+      if (!supplied.empty()) {
+        derivedTargetBank = akseq::play::buildSnesAutoBankForImport({}, supplied);
+        if (derivedTargetBank != nullptr && derivedTargetBank->empty()) derivedTargetBank.reset();
+        if (derivedTargetBank != nullptr) {
+          bakeBank = derivedTargetBank;
+          playerBank = derivedTargetBank;
+          derivedTargetBankUsed = true;
+        }
+      }
+    }
     // THE BAKE, ON THE COPY. `bakeForTargetDriver` itself skips a same-game pair, but the gate is also
     // checked here so the rule files are not even entered for a native SNES document.
     if (playbackSourceDriverId_ != playbackTargetDriverId_) {
       akseq::play::TargetBakeResult baked = akseq::play::bakeForTargetDriver(
-          seq, bank_, playbackTargetDriverId_, playbackSourceDriverId_);
+          seq, bakeBank, playbackTargetDriverId_, playbackSourceDriverId_);
       if (baked.report.baked) {
         bakeReport_ = baked.report;
         playbackSequence_ =
@@ -1104,6 +1152,11 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
         if (baked.bank != nullptr && !baked.bank->empty()) {
           bakedBank_ = baked.bank;
           playerBank = baked.bank;
+        } else if (derivedTargetBankUsed) {
+          playerBank = derivedTargetBank;
+        } else {
+          // FF5/FF6 bakes keep the caller's bank; the Player must still read the one the bake used.
+          playerBank = bakeBank;
         }
       }
     }
@@ -1179,6 +1232,12 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
         bankName_ = name;
       }
     }
+  } else if (derivedTargetBankUsed) {
+    // A PS1 SOURCE PLAYING THROUGH THE TARGET GAME'S OWN SAMPLES: name the target, not the PlayStation
+    // image the bank was derived from. This branch is the user's "the app still treats FF7 as the bank in
+    // use" fix made visible on the transport.
+    bankName_ = targetGameBankLabel(playbackTargetDriverId_);
+    lastOverrideLabel_.clear();
   } else {
     bankName_ = player_->bankName();
     lastOverrideLabel_.clear();
