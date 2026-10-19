@@ -7188,6 +7188,7 @@ unsigned playbackHardwareVoiceCeiling(const std::string&,
 
 void MainWindow::applyOutputTarget(const std::string& driverId) {
   pendingOutputDriverId_.clear();
+  targetBankAutoAttempted_ = false;
   const akseq::config::MusicSystemDriver* known = akseq::config::driverById(driverId);
   if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
   currentDriverId_ = driverId;
@@ -7274,6 +7275,7 @@ std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
 void MainWindow::onDriverChange(const QString& driverId) {
   const std::string picked = driverId.toStdString();
   if (picked.empty() || picked == currentDriverId_) return;
+  targetBankAutoAttempted_ = false;
   const akseq::config::MusicSystemDriver* known = akseq::config::driverById(picked);
   if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
   // EVERY ENTRY THE DIALOG CAN OFFER IS PLAYABLE (`driver_change_dialog.h` offers only `Current` rows), so
@@ -13040,7 +13042,8 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
       /*targetDriverTitle=*/choice.titleKey);
 }
 
-bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason) {
+bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput) {
+  targetBankAutoAttempted_ = true;
   targetBankModalOffered_ = false;
   targetBankMapApplied_ = false;
   targetBankModalListing_.clear();
@@ -13084,7 +13087,9 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason) {
     // prove the path; this does.
     targetBankModalListing_ = dialog->targetBankListingForCheck();
     const std::vector<int> rows = programsUsedBySequence();
-    if (!rows.empty()) targetBankImportLines_ = dialog->importFromInputForCheck(rows.front());
+    if (importSampleFromInput && !rows.empty()) {
+      targetBankImportLines_ = dialog->importFromInputForCheck(rows.front());
+    }
     mapping = dialog->mappingForCheck();
     resultBank = dialog->result().targetBank;
   } else {
@@ -14271,16 +14276,8 @@ void MainWindow::refreshFromModel() {
                                                      {"tracks", std::to_string(seq_.tracks.size())},
                                                      {"notes", std::to_string(seq_.noteCount)},
                                                      {"path", songPath_.toStdString()}}));
-  // A SNES TARGET WITH A FOREIGN SOURCE AUTO-BINDS THE TARGET GAME'S BANK FOR PLAYBACK. This is what makes
-  // the sequencer SOUND LIKE the selected driver instead of the source game (the user: "if I import an FF7
-  // song into FF4, I expect the FF4 samples to be playing as the output to be mapped to, NOT FF7"), and it is
-  // also what gives the bake its percussion rows: with the source's bank the drum-mode hits have no target
-  // articulation and are counted unmapped (measured on 999 Unused: drums=0, unmapped=161). Scheduled so the
-  // load that called this function finishes first; once per (song, target) pair.
-  // THE TARGET-BANK MAPPING IS DRIVEN BY THE USER-FACING PATHS, not by a timer here: `onDriverChange`
-  // (Song Info -> Change) and a visible load offer it directly. An automatic re-entry from
-  // `refreshFromModel` proved able to stall a headless run inside the mapping dialog's import step, so the
-  // scheduling was removed and the deterministic entry points above remain the only ones.
+  // (The target-bank binding is driven by the user-facing Change dialog and a visible load; an automatic
+  // re-entry from here stalled a headless run on 2026-10-18, so it is deliberately not scheduled here.)
 }
 
 // =================================================================================================

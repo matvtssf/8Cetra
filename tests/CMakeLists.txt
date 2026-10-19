@@ -1053,6 +1053,20 @@ target_compile_definitions(ff6_spc_export PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURC
 add_test(NAME ff6_spc_export COMMAND ff6_spc_export)
 set_tests_properties(ff6_spc_export PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE DRIVER-FIT GATE for FF4/FF5/FF6 PLAYBACK BAKING (docs/88 section 9). The user named FF7 999 Unused as the
+# conversion fixture and asked that a chosen SNES driver sound like that game: drums baked as sequences, slurs
+# as pitch shifts, legato dropped, tremolo as volume where the driver has no LFO, and FF4's ADSR folded to GAIN
+# with only the release override left. The bake's per-rule tests check the rules; this gate checks the END
+# PRODUCT with that song: after `bakeForTargetDriver` each target's model contains NONE of the opcodes its rule
+# file documents as unconvertible, the conversions above are present when the source contained their input, the
+# bake is deterministic, and the editing model is not mutated. It exits 3 (SKIP) without FF7PSF/999 Unused.
+add_executable(driver_fit driver_fit.cpp)
+target_link_libraries(driver_fit PRIVATE akseq_core)
+target_compile_options(driver_fit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(driver_fit PRIVATE "AKSEQ_FF7_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\"" "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME driver_fit COMMAND driver_fit)
+set_tests_properties(driver_fit PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE TRACK CONSOLIDATION (docs/87 Section 3): the export modal's "consolidate the tracks as best it can"
 # option for a target with fewer channels than the song has tracks. Fixture-free by design — the test builds
 # tracks with known sounding spans, so it can assert the EXACT surviving ticks and keys, the per-source-track

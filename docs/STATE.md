@@ -214,9 +214,14 @@ the legacy FF7 modal and offer the TARGET-BANK modal after the import (FF6 music
 bake `adsr=113 releaseKept=15 slurToPitch=16 legatoDropped=42`; FF7 + ff4 target-bank PASS). The Export modal's
 SPC-injection UI is removed (no driver-base row, no OK gate; one Save As, supplied base used silently).
 `FF7 999 Unused` was measured as the conversion fixture: exported to all three writers at 65,920 bytes, the
-ff4 bake reporting `drums=125` once the target bank is bound. Bar after the pass: zero-warning build, ctest
-115/115, selftests 10/10, ui-strings en+ja. Named limits: automatic headless target-bank binding removed after
-it stalled (interactive Change/load offer remains); imported-sample BRR transcode into the exported ARAM is
+ff4 bake reporting `drums=125` once the target bank is bound. The outstanding driver-fit gate now exists:
+`tests/driver_fit.cpp` bakes 999 Unused for ff4/ff5/ff6 and fails if a baked model retains any opcode that
+target's rule file cannot express; it also reports the measured drum gap that remains - FF5/FF6 supplied banks
+carry zero percussion rows (18/19 articulations, 0 drums), so 161 hits are counted unmapped there while FF4
+bakes 125. Bar after the pass: zero-warning build, ctest 116/116 (includes driver_fit), selftests 10/10,
+ui-strings en+ja. Named limits: FF5/FF6 need a per-game percussion map before drum-mode hits can be audible
+under those two targets; automatic headless target-bank binding remains off after it stalled even without the
+import gesture (interactive Change/load offer remains); imported-sample BRR transcode into the exported ARAM is
 still staged; no emulator launched.
 
 ## Verification bar

@@ -382,8 +382,19 @@ The user named *FF7 999 Unused* as the conversion fixture: few samples, few chan
 On the merged tree: full build at `-j2` **zero warnings** for every target; `ctest` **115/115 passed**;
 `tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**; `--ui-strings` resolves in `en` and `ja`.
 
-Still named, not hidden: the automatic (headless) target-bank binding was removed after it stalled in the
-mapping dialog's import step - the binding runs through the user-facing Change dialog and a visible load, which
+The driver-fit gate that was still outstanding is now a test: `tests/driver_fit.cpp` (CTest `driver_fit`,
+`docs/88` section 9.7) bakes **FF7 999 Unused** for all three targets and fails if the baked model retains an
+opcode that target's rule file documents as unconvertible. Measured on the fixture: 10 tracks, 1259 events,
+2 drum-mode markers; FF4's bake writes `drums 125 baked / 36 unmapped` (its bank has 10 percussion rows),
+while FF5 and FF6 report `0 baked / 161 unmapped` because **their supplied banks contain no percussion rows**
+(18 and 19 articulations, 0 classified as drums) - the hits are counted and named, never silently dropped, and
+no drum-mode marker survives in any of the three baked models. Suite: **116/116 tests passed** including the new
+gate; bar otherwise unchanged (zero-warning build, selftests 10/10, ui-strings en+ja).
+
+Still named, not hidden: the FF5/FF6 drum case above needs a per-game percussion map before those two targets
+can turn drum-mode hits into audible program+note pairs (FF4 already can, and FF6 *music* needs no drum bake -
+its own driver has no drum mode); the automatic (headless) target-bank binding remains off after it stalled even
+without the import gesture - the binding runs through the user-facing Change dialog and a visible load, which
 are the paths the checks drive; a full BRR transcode of an imported sample into the exported ARAM remains the
 staged exporter half; and no emulator is launched, so the claims are measured audio, structural and re-import
 based.

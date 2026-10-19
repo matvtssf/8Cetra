@@ -1448,7 +1448,10 @@ class MainWindow : public QMainWindow {
   // modals are suppressed (a headless check) the modal is CONSTRUCTED, its suggestions (plus one "Import from
   // input" on the first row) are applied, and the evidence is stored in `targetBankModalListing_` /
   // `targetBankImportLines_` - so the check drives the real path instead of a hand-built dialog.
-  bool mapLoadedSongIntoOutputTarget(const char* reason);
+  // `importSampleFromInput` is false for an AUTOMATIC (non-user) binding: the modal's suggestion pass is
+  // used to choose the rows, but the imported-sample action is a user gesture and its transcode stalled a
+  // headless auto-bind (2026-10-18), so the automatic path skips it and maps onto the target bank's own rows.
+  bool mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput = true);
   // Build the TARGET-BANK modal for the loaded song against `choice`, shared by the mapping path and the
   // `--shot-dialog map` photograph so the two cannot show different dialogs. Null when nothing can be built.
   std::unique_ptr<class InstrumentMappingDialog> buildTargetBankMappingDialog(
