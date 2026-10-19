@@ -5976,7 +5976,15 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   // empty: there the mapping modal's target bank is the rule and the writer keeps its existing behaviour.
   const bool sourceIsSnesWriter = driverId_ == "ff4" || driverId_ == "ff5" || driverId_ == "ff6";
   const bool targetIsSnesWriter = targetId == "ff4" || targetId == "ff5" || targetId == "ff6";
-  if (sourceIsSnesWriter && targetIsSnesWriter && !sameSystem) {
+  // SAME-GAME BUT FROM A CARTRIDGE (the user's "importing from FF4 and then exporting back out to FF4"):
+  // the writer's base is 8Cetra's supplied reference snapshot of ANOTHER song of that game, so its sample
+  // bank is not this song's (measured before this: of the Final Battle's 7 used samples only 1 was present,
+  // and 6 slots played the reference base's samples). The used source samples are therefore transplanted
+  // from the cartridge into the target game's snapshot too. A same-game `.spc`/snapshot import needs no
+  // transplant: there the loaded snapshot IS the song's own document and the writer copies it untouched,
+  // which is the byte-identity contract the ff4/ff5 free-space and sample-byte gates keep.
+  const bool sameGameRomSource = sameSystem && sourceIsSnesWriter && !romBytes_.empty();
+  if ((sourceIsSnesWriter && targetIsSnesWriter && !sameSystem) || sameGameRomSource) {
     if (!romBytes_.empty()) {
       request.sourceSampleImage = std::span<const std::uint8_t>(romBytes_.data(), romBytes_.size());
       request.sourceSampleKind = "rom";
@@ -5997,11 +6005,11 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
     request.sourceGameId = driverId_;
     char transplantLine[320];
     std::snprintf(transplantLine, sizeof(transplantLine),
-                  "spc export: cross-SNES sample transplant: source %s (%s image, %zu byte(s)) -> target %s; "
+                  "spc export: %s sample transplant: source %s (%s image, %zu byte(s)) -> target %s; "
                   "the writer copies only the USED samples' original BRR bytes and refuses rather than "
                   "substituting the target library",
-                  driverId_.c_str(), request.sourceSampleKind.c_str(), request.sourceSampleImage.size(),
-                  targetId.c_str());
+                  sameSystem ? "same-game ROM" : "cross-SNES", driverId_.c_str(),
+                  request.sourceSampleKind.c_str(), request.sourceSampleImage.size(), targetId.c_str());
     psfExportDetail_.push_back(transplantLine);
   }
   if (!sameSystem && !(sourceIsSnesWriter && targetIsSnesWriter)) {
