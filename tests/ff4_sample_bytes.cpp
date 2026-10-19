@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -27,19 +28,14 @@
 namespace {
 
 bool readFile(const std::string& path, std::vector<std::uint8_t>* out) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  if (file == nullptr) return false;
-  std::fseek(file, 0, SEEK_END);
-  const long size = std::ftell(file);
-  if (size <= 0) {
-    std::fclose(file);
-    return false;
-  }
-  std::fseek(file, 0, SEEK_SET);
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  in.seekg(0, std::ios::end);
+  const std::streamoff size = in.tellg();
+  if (size <= 0) return false;
+  in.seekg(0, std::ios::beg);
   out->assign(static_cast<std::size_t>(size), 0);
-  const bool ok = std::fread(out->data(), 1, out->size(), file) == out->size();
-  std::fclose(file);
-  return ok;
+  return static_cast<bool>(in.read(reinterpret_cast<char*>(out->data()), size));
 }
 
 }  // namespace

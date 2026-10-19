@@ -1117,22 +1117,24 @@ void testExportLimits(const std::string& basePath) {
     }
   }
 
-  // A song too large for the base's own song region: refused WITH THE BYTE COUNTS, never written over the
-  // sample bank (the region ends at the first sample, $3000 for this snapshot). The notes deliberately vary
-  // in pitch with a pseudo-random sequence so the counted-loop recompression cannot fold the run away -
-  // this checks the refusal, not the folding.
+  // A song too large for the base's own song region AND for the free ARAM spans beyond it: refused WITH THE
+  // BYTE COUNTS, never written over the sample bank (the region ends at the first sample, $3000 for this
+  // snapshot). The notes deliberately vary in pitch with a pseudo-random sequence so the counted-loop
+  // recompression cannot fold the run away. The song is sized to exceed the COMBINED capacity deliberately:
+  // a song that only overflows the 4,080-byte region now spills into free ARAM instead of being refused
+  // (tests/ff4_free_space.cpp covers that acceptance), so this checks the remaining refusal.
   akao::Sequence huge;
   huge.ppqn = 48;
   huge.tracks.resize(8);
   for (int track = 0; track < 8; ++track) {
     akao::Track& built = huge.tracks[static_cast<std::size_t>(track)];
     std::uint32_t state = 0x1234u + static_cast<std::uint32_t>(track) * 977u;
-    for (int note = 0; note < 540; ++note) {
+    for (int note = 0; note < 4000; ++note) {
       state = state * 1664525u + 1013904223u;
       const int key = 30 + static_cast<int>((state >> 16) % 90u);
       addNote(built, note * 48, key, 48);
     }
-    built.events.push_back(makeEnd(540 * 48));
+    built.events.push_back(makeEnd(4000 * 48));
   }
   const auto tooBig =
       snes::exportSnesSpc("ff4", huge, std::span<const std::uint8_t>(baseBytes.data(), baseBytes.size()),
@@ -1140,6 +1142,7 @@ void testExportLimits(const std::string& basePath) {
   AKSEQ_CHECK(!tooBig.ok());
   AKSEQ_CHECK(tooBig.error.code == akseq::base::Code::EventLimit);
   AKSEQ_CHECK(tooBig.error.detail.find("byte(s)") != std::string::npos);
+  AKSEQ_CHECK(tooBig.error.detail.find("free ARAM") != std::string::npos);
   AKSEQ_CHECK(tooBig.error.detail.find("sample") != std::string::npos);
   std::printf("  too-large song refused with byte counts: %s\n", tooBig.error.detail.c_str());
 }

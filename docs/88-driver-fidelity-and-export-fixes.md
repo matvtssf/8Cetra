@@ -511,3 +511,18 @@ ff4 free space: PASS - long song written into the base song region and free ARAM
   locale/theme/shell edits not part of this commit). This fix was verified in a clean detached worktree at
   `852732c` instead; packaging resumes once that feature lands.
 
+
+### 10.4 The imported-song ARAM figure now reads in the unit the user asked for
+
+Verified on the clean-HEAD build, FF4 Final Battle imported from the cartridge:
+
+```
+snes import: bank in use: FF4 sample bank (22 articulations), 22 articulation(s)
+snes-aram: 39 KiB used of 64 KiB limit (songSamples 25 + opcodes 5 + driver 0 + echo 10)
+snes-aram samples: this song uses 25317 byte(s) across 7 articulation(s) from 7 program(s)
+```
+
+Before the change the same import read `96 KiB used of 64 KiB` with `songsamples 82`, because the meter counted
+the playback bank's 44.1 kHz PSX-ADPCM copies of the 150,208-byte library. It now quotes the song's original
+BRR bytes (`AkaoArticulation::sourceBrrBytes`, populated by all four SNES bank builders); the writer was
+already copying the base snapshot's sample bank untouched, and `ff4_free_space` gates that.
