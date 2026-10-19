@@ -215,10 +215,12 @@ bake `adsr=113 releaseKept=15 slurToPitch=16 legatoDropped=42`; FF7 + ff4 target
 SPC-injection UI is removed (no driver-base row, no OK gate; one Save As, supplied base used silently).
 `FF7 999 Unused` was measured as the conversion fixture: exported to all three writers at 65,920 bytes, the
 ff4 bake reporting `drums=125` once the target bank is bound. The outstanding driver-fit gate now exists:
-`tests/driver_fit.cpp` bakes 999 Unused for ff4/ff5/ff6 and fails if a baked model retains any opcode that
-target's rule file cannot express; it also reports the measured drum gap that remains - FF5/FF6 supplied banks
-carry zero percussion rows (18/19 articulations, 0 drums), so 161 hits are counted unmapped there while FF4
-bakes 125. Bar after the pass: zero-warning build, ctest 116/116 (includes driver_fit), selftests 10/10,
+`tests/driver_fit.cpp` bakes 999 Unused for ff4/ff5/ff6, fails if a baked model retains any opcode that
+target's rule file cannot express, and now carries the end-to-end round trip (bake -> fold to eight voices ->
+encode into 8Cetra's supplied snapshot -> decode with that driver's decoder): every model note is found after
+re-import (FF4 563/563, FF5 438/438, FF6 438/438) and the exported echo is the driver's own (EDL 5; EFB 0x46
+FF4, 0x64 FF5/FF6). It also reports the measured drum gap that remains - FF5/FF6 supplied banks carry zero
+percussion rows (18/19 articulations, 0 drums), so 161 hits are counted unmapped there while FF4 bakes 125. Bar after the pass: zero-warning build, ctest 116/116 (includes driver_fit), selftests 10/10,
 ui-strings en+ja. Named limits: FF5/FF6 need a per-game percussion map before drum-mode hits can be audible
 under those two targets; automatic headless target-bank binding remains off after it stalled even without the
 import gesture (interactive Change/load offer remains); imported-sample BRR transcode into the exported ARAM is

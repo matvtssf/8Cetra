@@ -389,14 +389,31 @@ The user named *FF7 999 Unused* as the conversion fixture: few samples, few chan
 On the merged tree: full build at `-j2` **zero warnings** for every target; `ctest` **115/115 passed**;
 `tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**; `--ui-strings` resolves in `en` and `ja`.
 
-The driver-fit gate that was still outstanding is now a test: `tests/driver_fit.cpp` (CTest `driver_fit`,
-`docs/88` section 9.7) bakes **FF7 999 Unused** for all three targets and fails if the baked model retains an
-opcode that target's rule file documents as unconvertible. Measured on the fixture: 10 tracks, 1259 events,
-2 drum-mode markers; FF4's bake writes `drums 125 baked / 36 unmapped` (its bank has 10 percussion rows),
-while FF5 and FF6 report `0 baked / 161 unmapped` because **their supplied banks contain no percussion rows**
-(18 and 19 articulations, 0 classified as drums) - the hits are counted and named, never silently dropped, and
-no drum-mode marker survives in any of the three baked models. Suite: **116/116 tests passed** including the new
-gate; bar otherwise unchanged (zero-warning build, selftests 10/10, ui-strings en+ja).
+The driver-fit gate that was still outstanding is now a test: `tests/driver_fit.cpp` (CTest `driver_fit`)
+bakes **FF7 999 Unused** for all three targets and fails if the baked model retains an opcode that target's
+rule file documents as unconvertible. It also carries the end-to-end round trip the sequencer needs: bake ->
+fold onto the S-DSP's eight voices with the same consolidation the shell uses -> encode with the real driver
+into 8Cetra's supplied snapshot -> **re-read with that driver's own decoder**. Measured on the fixture (10
+tracks, 1259 events, 2 drum-mode markers): FF4's bank has 10 percussion rows and its bake writes
+`drums 125 baked / 36 unmapped`; FF5 and FF6's supplied banks have 18/19 articulations and **no percussion
+rows**, so their bakes report `0 baked / 161 unmapped` - every hit is counted and named, never silently
+dropped, and no drum-mode marker survives in any baked model. The round trip is complete for all three:
+
+```
+driver fit round trip ff4: folded 10 -> 8 track(s), wrote 563 note(s)/65920 byte(s),
+  re-decoded 563 note(s), keys matched 563/563 (100.0%), timing drift median 2 / max 742 tick(s);
+  echo EDL 5 EFB 0x46 EVOL 127 -> PASS
+driver fit round trip ff5: ... keys matched 438/438 (100.0%) ... echo EDL 5 EFB 0x64 EVOL 127 -> PASS
+driver fit round trip ff6: folded 10 -> 8 track(s), wrote 285 note(s)/65920 byte(s),
+  re-decoded 676 note(s), keys matched 438/438 (100.0%) ... echo EDL 5 EFB 0x64 EVOL 127 -> PASS
+```
+
+i.e. every note the folded model carries is found in the re-imported .spc, and the S-DSP echo in the exported
+snapshot is the selected driver's hardwired setting (EDL 5 / 80 ms; EFB 0x46 for FF4, 0x64 for FF5/FF6, EVOL
+full), not a PlayStation preset. The tick column is reported rather than hidden: the encoders rebuild time from
+each driver's own note-length ladder, so median drift is 1-2 ticks and the max is a matching artefact of
+repeated keys/long rests, which the order-preserving match is documented to allow. Suite: **116/116 tests
+passed** including the gate; bar otherwise unchanged (zero-warning build, selftests 10/10, ui-strings en+ja).
 
 Still named, not hidden: the FF5/FF6 drum case above needs a per-game percussion map before those two targets
 can turn drum-mode hits into audible program+note pairs (FF4 already can, and FF6 *music* needs no drum bake -

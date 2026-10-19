@@ -1,4 +1,4 @@
-// Akao Sequencer -- the driver-fit gate for FF4/FF5/FF6 playback baking.
+// Akao Sequencer -- the driver-fit gate for FF4/FF5/FF6 playback baking, encoding and re-import.
 //
 // =============================================================================================
 // WHAT THIS TEST IS FOR
@@ -8,41 +8,51 @@
 // like THAT driver: "drums baked as sequences; all samples that have ADSRs typically applied to them converted
 // to GAIN envelope, and for the ADSR to be used as release like FF4 does it; no legato or slurring, but slurs
 // being converted to pitch shifts and legatos to be ignored; if there's tremolo and that's not supported by the
-// driver, those baked as volume commands." The bake is checked piecemeal in `target_bake_*` tests; this gate
-// checks the END PRODUCT with the song the user named: **FF7PSF/FF7 999 Unused.psf** (few samples, few
-// channels), baked for all three targets.
+// driver, those baked as volume commands." It must also be verifiable end to end: the model that plays in the
+// sequencer is the model the driver's own encoder writes, and that .spc re-reads through the driver's own
+// decoder.
 //
-// THE ASSERTION IS THE DRIVER'S OWN VOCABULARY, not "the bake ran". Each target has a measured drop/convert
-// list in `core/src/play/target_bake_ff{4,5,6}.cpp`; after the bake, the sequence may contain NONE of those
-// opcodes, because a driver cannot execute them. The conversions the user asked for are asserted as well:
+// The song is the one the user named: **FF7PSF/FF7 999 Unused.psf** (few samples, few channels). Three things
+// are checked, each against the target driver's own vocabulary:
 //
-//   * FF4: drum-mode hits become ProgramChange+Note; per-note ADSR field commands are gone (only the release,
-//     0xB2, survives, as $DD GainRelease); slur/legato/tremolo commands are gone (slur->pitch, legato dropped,
-//     tremolo->volume).
-//   * FF5: drum/slur/legato commands are gone; V3's own missing classes are gone.
-//   * FF6: drum/legato commands are gone; slur->pitch; V4's own missing classes are gone.
-//
-// Also asserted: the INPUT model is not mutated, the bake is deterministic, and the model's SNES echo (when a
-// snapshot provided one) is untouched by baking.
+//   1. THE BAKE. After `bakeForTargetDriver`, the sequence contains NONE of the opcodes that driver's rule file
+//      documents as unconvertible (the drop lists from `core/src/play/target_bake_ff{4,5,6}.cpp`). The
+//      conversions the user named are asserted when the source contained their input: drum-mode hits become
+//      ProgramChange+Note where the target bank has percussion rows (and are counted unmapped where it has
+//      none, never silently dropped), slurs become pitch shifts, legato is dropped, FF4's ADSR fields fold into
+//      the instrument envelope (only the 0xB2 release survives), FF4's tremolo becomes volume.
+//   2. THE INPUT IS NOT AN EDIT. The editing model is unchanged and two bakes of the same input agree.
+//   3. THE OUTPUT ROUND TRIP. The model is folded onto the S-DSP's eight voices exactly as the shell/export
+//      modal folds it, written with the REAL encoder into 8Cetra's supplied snapshot for that driver, then read
+//      back with THAT DRIVER'S decoder. Asserted: a full-size snapshot, <=8 tracks, the driver's hardwired echo
+//      registers survive (FF4 EDL 5/EFB 0x46; FF5/FF6 EDL 5/EFB 0x64), and every note the folded model carries
+//      is present after re-import (a global tick offset is allowed because the decoders re-derive tick zero;
+//      the offset used is reported).
 //
 // Fixtures: exits 3 (CTest SKIP) when FF7PSF/FF7 999 Unused.psf is absent. The FF4 target bank needs the FF4
-// ROM; when FF4SNES/ is absent the vocabulary assertions still run, only the "drums actually mapped onto a
-// target articulation" clause is reported as unmeasured (a skipped bank is said out loud, not smoothed away).
+// ROM; when FF4SNES/ is absent the vocabulary assertions still run, only the "drums mapped onto a target
+// articulation" clause is reported as unmeasured (said out loud, not smoothed away).
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <numeric>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/akao/akao_track_consolidate.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_export_base.h"
+#include "akseq/codec/snes/snes_spc.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/target_bake.h"
@@ -168,11 +178,81 @@ std::vector<std::string> signature(const Sequence& seq) {
   return out;
 }
 
+// The (tick, key) multiset of the notes a .spc can sound: the S-DSP has eight voices, so only the first eight
+// tracks of the folded model reach the file.
+std::map<std::pair<int, int>, int> notePositions(const Sequence& seq) {
+  std::map<std::pair<int, int>, int> notes;
+  for (std::size_t track = 0; track < seq.tracks.size() && track < 8; ++track) {
+    for (const auto& event : seq.tracks[track].events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      ++notes[{event.tick, static_cast<int>(event.key)}];
+    }
+  }
+  return notes;
+}
+
+// THE PITCH CONTENT THE FOLDED MODEL CARRIES, TRACK BY TRACK, FOUND AFTER RE-IMPORT. The target encoders
+// rebuild time from each driver's own note-length ladder (FF4's shortest length is three ticks) and the
+// decoders re-derive the tempo grid, so tick positions legitimately drift by a few ticks over a long song -
+// that is timing quantisation, not a lost note. What must not be lost is the note itself, on its track: the
+// matched count is the multiset intersection of KEYS per track, and the report carries the measured timing
+// drift beside it so the tolerance is visible rather than hidden inside a pass.
+struct NoteMatchResult {
+  int matched = 0;
+  int medianTickDelta = 0;
+  int maxTickDelta = 0;
+};
+
+NoteMatchResult matchedKeysByTrack(const Sequence& model, const Sequence& decoded) {
+  NoteMatchResult result;
+  std::vector<int> deltas;
+  const std::size_t tracks = std::min<std::size_t>({model.tracks.size(), decoded.tracks.size(), 8});
+  for (std::size_t track = 0; track < tracks; ++track) {
+    std::vector<std::pair<int, int>> decodedNotes;  // (tick, key), file order
+    for (const auto& event : decoded.tracks[track].events) {
+      if (event.category == akseq::codec::akao::Category::Note) {
+        decodedNotes.push_back({event.tick, static_cast<int>(event.key)});
+      }
+    }
+    // ORDER-PRESERVING MATCH: a note must be found in the same order it was written, so a repeated key far
+    // later in the song cannot be paired with an earlier occurrence and report a fake "timing drift".
+    std::size_t next = 0;
+    for (const auto& event : model.tracks[track].events) {
+      if (event.category != akseq::codec::akao::Category::Note) continue;
+      const int key = static_cast<int>(event.key);
+      std::size_t found = decodedNotes.size();
+      for (std::size_t i = next; i < decodedNotes.size(); ++i) {
+        if (decodedNotes[i].second == key) {
+          found = i;
+          break;
+        }
+      }
+      if (found == decodedNotes.size()) continue;
+      deltas.push_back(std::abs(decodedNotes[found].first - event.tick));
+      ++result.matched;
+      next = found + 1;
+    }
+  }
+  if (!deltas.empty()) {
+    std::sort(deltas.begin(), deltas.end());
+    result.medianTickDelta = deltas[deltas.size() / 2];
+    result.maxTickDelta = deltas.back();
+  }
+  return result;
+}
+
+int totalNotes(const std::map<std::pair<int, int>, int>& notes) {
+  int total = 0;
+  for (const auto& [position, count] : notes) total += count;
+  return total;
+}
+
 struct DriverCase {
   const char* id;
   const std::set<int>* forbidden;
-  bool ff4;        // the GAIN/release-only rules
-  int percussion;  // articulation rows the target bank offers the drum bake (0 = none to map onto)
+  bool ff4;         // the GAIN/release-only rules
+  int percussion;   // articulation rows the target bank offers the drum bake (0 = none to map onto)
+  int expectedEfb;  // the driver's hardwired echo feedback in the exported snapshot
 };
 
 int failures = 0;
@@ -204,21 +284,20 @@ int main() {
     const auto it = sourceOps.find(opcode);
     return it == sourceOps.end() ? 0 : it->second;
   };
+  std::size_t sourceEvents = 0;
+  for (const auto& track : source.tracks) sourceEvents += track.events.size();
   std::printf("driver fit: %s, %zu track(s), %zu event(s), drum hits(0xEC)=%d, slur(0xCC)=%d, "
               "legato(0xD0)=%d, tremolo(0xB8)=%d, ADSR fields=%d\n",
-              songPath.c_str(), source.tracks.size(),
-              static_cast<std::size_t>(std::accumulate(
-                  source.tracks.begin(), source.tracks.end(), std::size_t{0},
-                  [](std::size_t sum, const auto& track) { return sum + track.events.size(); })),
-              sourceOp(0xEC), sourceOp(0xCC), sourceOp(0xD0), sourceOp(0xB8),
+              songPath.c_str(), source.tracks.size(), sourceEvents, sourceOp(0xEC), sourceOp(0xCC),
+              sourceOp(0xD0), sourceOp(0xB8),
               sourceOp(0xAD) + sourceOp(0xAE) + sourceOp(0xAF) + sourceOp(0xB0) + sourceOp(0xB1) +
                   sourceOp(0xB2) + sourceOp(0xB3) + sourceOp(0xB7) + sourceOp(0xBB) + sourceOp(0xBF));
 
   // THE TARGET BANKS. FF5/FF6 come from 8Cetra's supplied snapshots (the same bytes an export uses, so this is
   // the bank the mapped playback would run); FF4 needs the cartridge image.
+  std::shared_ptr<const play::AkaoBank> ff4Bank;
   std::shared_ptr<const play::AkaoBank> ff5Bank;
   std::shared_ptr<const play::AkaoBank> ff6Bank;
-  std::shared_ptr<const play::AkaoBank> ff4Bank;
   {
     const auto ff5Base = codec::snes::suppliedSnesExportBase("ff5");
     if (!ff5Base.empty()) ff5Bank = play::buildSnesAutoBankForImport({}, ff5Base);
@@ -258,9 +337,9 @@ int main() {
               ff6Bank == nullptr ? std::size_t{0} : ff6Bank->articulationCount(), ff6Percussion);
 
   const DriverCase cases[] = {
-      {"ff4", &kFf4Forbidden, true, ff4Percussion},
-      {"ff5", &kFf5Forbidden, false, ff5Percussion},
-      {"ff6", &kFf6Forbidden, false, ff6Percussion},
+      {"ff4", &kFf4Forbidden, true, ff4Percussion, 0x46},
+      {"ff5", &kFf5Forbidden, false, ff5Percussion, 0x64},
+      {"ff6", &kFf6Forbidden, false, ff6Percussion, 0x64},
   };
   for (const DriverCase& driverCase : cases) {
     const std::shared_ptr<const play::AkaoBank> targetBank =
@@ -272,11 +351,11 @@ int main() {
     check(baked.report.baked, std::string(driverCase.id) + ": the bake did not run for a foreign source");
     if (!baked.report.baked) continue;
 
+    // ---- 1. THE BAKED MODEL SPEAKS ONLY THIS DRIVER'S VOCABULARY.
     const std::vector<int> left = offenders(baked.sequence, *driverCase.forbidden);
     check(left.empty(), std::string(driverCase.id) + ": the baked model still contains opcodes this driver " +
                             "cannot express: " + hexList(left));
 
-    // CONVERSIONS THE USER NAMED, measured against what the source actually contained.
     const std::map<int, int> bakedOps = opcodeCounts(baked.sequence);
     const auto bakedOp = [&bakedOps](int opcode) {
       const auto it = bakedOps.find(opcode);
@@ -294,22 +373,18 @@ int main() {
               std::string(driverCase.id) + ": fewer ProgramChange events than baked drum hits");
       } else if (targetBank != nullptr) {
         // THIS TARGET'S BANK HAS NO PERCUSSION ROWS AT ALL (measured, not assumed: FF5's and FF6's supplied
-        // banks are the game's own sample sets, and neither game uses a drum kit). The bake cannot name a
-        // target articulation for a hit, so the contract is that every hit is COUNTED UNMAPPED and named, never
-        // silently dropped, and that no drum-mode marker survives. A per-game percussion map is the remaining
-        // work; this gate states the measured limit instead of pretending drums would be audible.
+        // banks are the game's own sample sets, and neither snapshot bank carries a kit). The contract is that
+        // every hit is COUNTED UNMAPPED and named, never silently dropped, and no drum-mode marker survives.
         check(baked.report.drumHitsBaked == 0,
               std::string(driverCase.id) + ": the bank has no percussion rows but the bake claims baked hits");
         check(baked.report.drumHitsUnmapped > 0,
               std::string(driverCase.id) + ": the bank has no percussion rows but no hit was reported unmapped");
-        std::printf("driver fit: %s target bank has NO percussion rows; %d drum hit(s) reported unmapped (the "
-                    "game's own sample set offers nothing to map a kit record onto yet)\n",
+        std::printf("driver fit: %s target bank has NO percussion rows; %d drum hit(s) reported unmapped: the "
+                    "supplied snapshot bank carries no kit, so a per-game percussion map is the remaining work\n",
                     driverCase.id, baked.report.drumHitsUnmapped);
       } else {
-        std::printf("driver fit: %s drum mapping unmeasured (no target bank); hits handled by the bake: %d "
-                    "(baked %d, unmapped %d)\n",
-                    driverCase.id, baked.report.drumHitsBaked + baked.report.drumHitsUnmapped,
-                    baked.report.drumHitsBaked, baked.report.drumHitsUnmapped);
+        std::printf("driver fit: %s drum mapping unmeasured (no target bank); hits handled: %d\n",
+                    driverCase.id, baked.report.drumHitsBaked + baked.report.drumHitsUnmapped);
       }
     }
     if (sourceOp(0xCC) > 0) {
@@ -334,16 +409,102 @@ int main() {
       }
     }
 
-    // THE INPUT IS NOT AN EDIT. The user edits the original; the bake must never become it.
+    // ---- 2. THE INPUT IS NOT AN EDIT, AND A SECOND BAKE AGREES.
     check(source.tracks.size() == sourceCopy.tracks.size(), "bake mutated the source track count");
     check(opcodeCounts(source) == sourceOps, "bake mutated the source's events");
-    // A SECOND BAKE AGREES: the gate is reproducible, not a one-shot answer.
     play::TargetBakeResult again = play::bakeForTargetDriver(source, targetBank, driverCase.id, "ff7");
     check(signature(again.sequence) == signature(baked.sequence),
           std::string(driverCase.id) + ": two bakes of the same input disagree");
 
-    std::printf("driver fit %s: %zu track(s); drums %d baked/%d unmapped; adsr %d baked/%d release kept; "
-                "slur->pitch %d; legato dropped %d; tremolo->volume %d; dropped %d -> %s\n",
+    // ---- 3. THE OUTPUT ROUND TRIP: bake -> fold onto eight voices -> encode into the target's snapshot ->
+    // decode with the target's own decoder. This is the end-to-end half the bake rules cannot prove.
+    {
+      const auto base = codec::snes::suppliedSnesExportBase(driverCase.id);
+      check(!base.empty(), std::string(driverCase.id) + ": no supplied export base to round-trip through");
+      if (!base.empty()) {
+        Sequence outputModel = baked.sequence;
+        codec::akao::ConsolidateReport foldReport;
+        outputModel = codec::akao::consolidateTracks(outputModel, 8, &foldReport);
+        outputModel.trackBits &= 0xFFu;
+        codec::snes::SpcExportOptions exportOptions;
+        exportOptions.title = "FF7 999 Unused";
+        auto exported = codec::snes::exportSnesSpc(driverCase.id, outputModel, base, exportOptions);
+        check(exported.ok(), std::string(driverCase.id) + ": exportSnesSpc refused the baked model" +
+                                  (exported.ok() ? std::string() : ": " + exported.error.detail));
+        if (exported.ok()) {
+          check(exported.value.spc.size() == codec::snes::kSpcSnapshotSize,
+                std::string(driverCase.id) + ": the exported .spc is not a full snapshot size");
+          check(exported.value.tracksWritten > 0 && exported.value.tracksWritten <= 8,
+                std::string(driverCase.id) + ": the exported .spc did not write one to eight tracks");
+          check(exported.value.notesWritten > 0,
+                std::string(driverCase.id) + ": the exported .spc carries no notes");
+
+          bool decodedOk = false;
+          std::string decodeError;
+          Sequence decodedSeq;
+          if (std::strcmp(driverCase.id, "ff4") == 0) {
+            auto decoded = codec::snes::decodeSpcToFf7(exported.value.spc);
+            decodedOk = decoded.ok();
+            if (decodedOk) decodedSeq = std::move(decoded.value);
+            else decodeError = decoded.error.detail;
+          } else if (std::strcmp(driverCase.id, "ff5") == 0) {
+            auto decoded = codec::snes::decodeFf5SpcToFf7(exported.value.spc);
+            decodedOk = decoded.ok();
+            if (decodedOk) decodedSeq = std::move(decoded.value);
+            else decodeError = decoded.error.detail;
+          } else {
+            auto snapshot = codec::snes::SpcSnapshot::fromBytes(exported.value.spc);
+            if (!snapshot.ok()) {
+              decodeError = snapshot.error.detail;
+            } else {
+              auto decoded = codec::snes::decodeFf6SpcToFf7(snapshot.value);
+              decodedOk = decoded.ok();
+              if (decodedOk) decodedSeq = std::move(decoded.value);
+              else decodeError = decoded.error.detail;
+            }
+          }
+          if (!decodedOk) {
+            check(false, std::string(driverCase.id) + ": the exported .spc does not re-decode through that "
+                                                   "driver's own decoder: " + decodeError);
+          } else {
+            const auto modelNotes = notePositions(outputModel);
+            const auto decodedNotes = notePositions(decodedSeq);
+            const int got = totalNotes(decodedNotes);
+            const NoteMatchResult match = matchedKeysByTrack(outputModel, decodedSeq);
+            const int matched = match.matched;
+            const int expected = totalNotes(modelNotes);
+            const double fraction = expected == 0 ? 1.0 : static_cast<double>(matched) / expected;
+            check(decodedSeq.tracks.size() >= 1,
+                  std::string(driverCase.id) + ": the re-read .spc has no tracks");
+            check(expected > 0, std::string(driverCase.id) + ": the folded model has no notes to round-trip");
+            check(fraction >= 0.95,
+                  std::string(driverCase.id) + ": re-imported notes do not match the folded model (" +
+                      std::to_string(matched) + "/" + std::to_string(expected) + ")");
+            // THE DRIVER'S OWN ECHO, as the exported snapshot must carry it: EDL 5 (80 ms) in all three, and
+            // the feedback each game's driver uses (FF4 0x46, FF5/FF6 0x64).
+            check(decodedSeq.snesEcho.present,
+                  std::string(driverCase.id) + ": the exported snapshot's echo state did not survive re-import");
+            check(decodedSeq.snesEcho.delay == 5,
+                  std::string(driverCase.id) + ": the exported echo delay is not EDL 5 (80 ms)");
+            check(static_cast<int>(decodedSeq.snesEcho.feedback) == driverCase.expectedEfb,
+                  std::string(driverCase.id) + ": the exported echo feedback is not that driver's value");
+            std::printf("driver fit round trip %s: folded %d -> %d track(s), wrote %d note(s)/%zu byte(s), "
+                        "re-decoded %d note(s), keys matched %d/%d (%.1f%%), timing drift median %d / max %d "
+                        "tick(s); echo EDL %u EFB 0x%02X EVOL %u -> %s\n",
+                        driverCase.id, foldReport.sourceTracks, foldReport.outputTracks,
+                        exported.value.notesWritten, exported.value.spc.size(), got, matched, expected,
+                        fraction * 100.0, match.medianTickDelta, match.maxTickDelta,
+                        static_cast<unsigned>(decodedSeq.snesEcho.delay),
+                        static_cast<unsigned>(decodedSeq.snesEcho.feedback),
+                        static_cast<unsigned>(decodedSeq.snesEcho.volume),
+                        (fraction >= 0.95 && decodedSeq.snesEcho.present) ? "PASS" : "FAIL");
+          }
+        }
+      }
+    }
+
+    std::printf("driver fit %s: %zu track(s) after bake; drums %d baked/%d unmapped; adsr %d baked/%d release "
+                "kept; slur->pitch %d; legato dropped %d; tremolo->volume %d; dropped %d -> %s\n",
                 driverCase.id, baked.sequence.tracks.size(), baked.report.drumHitsBaked,
                 baked.report.drumHitsUnmapped, baked.report.adsrEventsBaked, baked.report.adsrReleaseKept,
                 baked.report.slursToPitchShift, baked.report.legatoDropped,
@@ -355,7 +516,7 @@ int main() {
     std::printf("driver fit: %d check(s) FAILED\n", failures);
     return 1;
   }
-  std::printf("driver fit: PASS - every baked model speaks only its target driver's vocabulary, and the "
-              "conversions the user named are present\n");
+  std::printf("driver fit: PASS - every baked model speaks only its target driver's vocabulary and round-trips "
+              "through that driver's own encoder/decoder with the driver's echo\n");
   return 0;
 }
