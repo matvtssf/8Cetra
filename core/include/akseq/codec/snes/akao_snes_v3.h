@@ -520,6 +520,15 @@ struct Ff5Probe {
   int minimumDistinctPointerGap = 0;
   int distinctPointersInSongArea = 0;
   int duplicatePointers = 0;
+  // HOW MUCH OF THE V3 DRIVER IMAGE IS ABSENT, over ARAM $0200-$18FF against the generated
+  // `kFf5DriverImage` (docs/44 §1: the driver image is byte-identical there in all 68 snapshots).
+  // MEASURED, and the reason this field exists: the zero-page array test above is NOT FF5-exclusive —
+  // an FF4 snapshot carries an eight-pointer dp array shaped exactly the same way, so `isFf5` used to
+  // be TRUE for FF4 snapshots and the `.spc` open route decoded one as FF5 (measured: 256 invented
+  // notes on `01 The Prelude.spc`, empty tracks 3-7). The driver image is the discriminator: FF5
+  // snapshots measure 0 of 5888 bytes differing; FF4 snapshots measured 5,815 and 5,809 on two
+  // fixtures. -1 means not measured (the caller gave no ARAM).
+  int driverImageBytesDiffering = -1;
   std::string reason;
 };
 

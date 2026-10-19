@@ -171,9 +171,12 @@ struct SpcExportResult {
 // export dialog, the report line and the docs can be compared without a translation table.
 [[nodiscard]] std::string droppedTracksLine(int dropped);
 [[nodiscard]] std::string droppedEventsLine(int dropped);
-// "target has no per-voice pan (docs/77 Section 3.8): N pan event(s) dropped" — SNES AKAO has no pan
-// command, so EVERY conversion into this family loses pan; the sentence is shared so it cannot be
-// reported three ways.
-[[nodiscard]] std::string noPanLine(int events);
+
+// NO "no pan" HELPER: AN EARLIER VERSION OF THIS HEADER HAD ONE AND IT WAS WRONG. It claimed "SNES AKAO
+// has no per-voice pan command (docs/77 Section 3.8)", but docs/77 Section 1's own PAN ROW gives FF4
+// `$F3` pan/pan-fade, FF5 `$D4` pan and FF6 `$C6` pan, and all three decoders map them to the model's
+// 0xAA/0xAB. All three encoders therefore CARRY pan (and say so in their reports); a dropped-pan sentence
+// would have been a false loss claim. The FF4 encoder caught this against its decoder before it shipped
+// (its file header records the contradiction), which is why the helper is gone rather than reworded.
 
 }  // namespace akseq::codec::snes

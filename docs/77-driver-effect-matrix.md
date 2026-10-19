@@ -267,9 +267,12 @@ corpus's `FE` counts are in `docs/71` §4.
 
 ## 4. What this build does with each family (import/export status)
 
-Every conversion in this build targets the **FF7 model**; there is no driver-to-driver export except the
-FF7 PSF writer. The per-family rules therefore live in the source driver's importer, and this table is the
-index, not a second copy of them:
+Every *import* in this build targets the **FF7 model**. The *output* drivers write from that model back
+into their own containers: FF7's PSF host-image writer, FF8's V3_1 MiniPSF overlay, FF9's V3_2
+self-contained PSF (`docs/83`/`docs/85`), and — as of the 2026-10-18 SPC round — FF4's V1, FF5's V3 and
+FF6's V4 bytecode inside a `.spc` snapshot built on the user's own unedited snapshot (`docs/87`). The
+per-family rules therefore live in the source driver's importer and in the target driver's encoder, and
+this table is the index, not a second copy of them:
 
 | Source → target | Rules / evidence | Effect families that are mapped, approximated or dropped are listed in |
 |---|---|---|
@@ -280,14 +283,18 @@ index, not a second copy of them:
 | FF7 (PS1) native | this repository's `akao_seq.cpp` / `akao_encode.cpp` | the FF7 PSF round-trip tests |
 | FF8 (PS1 v3_1) → FF7 | `docs/68`, `docs/74` | `docs/68` §6 (known limitations) |
 | FF9 (PS1 v3_2) → FF7 | `docs/76`, `docs/71` | `docs/76` §7 (known limitations) |
+| FF7-model → FF4/FF5/FF6 (SNES) | `docs/87` (the writers), this document's per-driver rows for the target's vocabulary | the encoder's own export report: dropped events are counted and named, and FF4's `ADSR`→`GAIN`/`$DD` bake is documented in `docs/87` §5 |
 
 Two conversion facts worth stating once:
 
 * **A conversion never invents an effect the target lacks.** FF8's `FE 04/05` drum mode, FF9's `E4`–`E6`
   rate fades and every SNES echo command are counted and reported, not approximated silently
-  (`Ff8ImportStats`/`Ff9ImportStats` and the SNES diagnostics).
-* **The reverse direction does not exist for the console drivers.** An FF7 song can be exported to a
-  PS1 PSF (FF7's own writer); no FF4/FF5/FF6/FF9 output driver exists in this build.
+  (`Ff8ImportStats`/`Ff9ImportStats` and the SNES diagnostics). The same rule binds the new writers: an
+  FF4 export cannot carry a slur or a note-level ADSR command, and says which events it baked or dropped.
+* **The SNES writers follow the user's own unedited driver.** They emit no game code: the exported `.spc`
+  is the caller's snapshot with the song's ARAM replaced, so the driver, its tables and the sample bank
+  come from the user's own file (`docs/87` §1). A base that does not carry the target driver is refused by
+  name.
 
 ## 5. Raw command vocabularies (for drivers whose space is not FF7-shaped)
 

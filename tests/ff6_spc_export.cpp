@@ -1,0 +1,644 @@
+// Akao Sequencer -- the FF6 (AKAO SNES V4) .spc reader and output-encoder gate.
+//
+// =============================================================================================
+// WHAT THIS TEST IS FOR
+// =============================================================================================
+//
+// The user's rule for the SNES output drivers (`docs/87` section 1) is "the exported file follows the
+// unedited driver": a snapshot is copied wholesale and only the song's own bytes, its pointers and the
+// S-DSP echo registers are rewritten. That rule is only checkable if the exported BYTES can be read
+// back and compared with the model they were encoded from, so this test is built as a round trip
+// through the production entry points:
+//
+//     FF6SNES/Final Fantasy VI (Japan).sfc --decodeFf6RomSongToFf7-->  model R
+//     FF6SNES/ff6-<tag>.spc                --SpcSnapshot/ARAM reader--> model Snap
+//     R + the snapshot as base             --exportFf6Spc-----------> exported .spc
+//     exported .spc                        --decodeFf6SpcToFf7----->  model X
+//
+// and then asserts:
+//
+//   1. R and Snap agree (the two containers hold the same song bytes; if they do not, the difference
+//      is REPORTED rather than smoothed into the gate);
+//   2. X reproduces R: same track count, same note/tie/rest count, same per-event key and tick, and
+//      the same tempo within 1 % -- the round-trip clause of `docs/87` section 6;
+//   3. the exported file is still the same driver and the same snapshot: the ARAM outside the song's
+//      own region (driver image, zero page, sample directory, sample bank), the SPC700 registers and
+//      the DSP block are byte-identical to the base, and the base still probes as FF6;
+//   4. the DSP echo registers follow `sequence.snesEcho` when the model carries one, and the title is
+//      written to the ID666 field.
+//
+// THE FIXTURE MAPPING, stated rather than implied. `ff6_rom_songs_generated.h` lists the 77 ROM songs
+// in its own order, and the fixture set names its snapshots with the song's catalogue tag:
+//
+//     generated index 0  "316 The Prelude"      -> FF6SNES/ff6-316.spc
+//     generated index 2  "201 Terra"            -> FF6SNES/ff6-201.spc
+//     generated index 18 "101b Opening Theme (part 2)" -> FF6SNES/ff6-101b.spc
+//
+// i.e. `ff6-<the title's first whitespace-free token, less any trailing '.'>`; the one title whose
+// token would be "3.15" has no `ff6-3.15.spc`, so that song is not used here. The test ASSERTS the
+// mapping it used by checking the snapshot's own V4 header against the ROM's for the same song, so a
+// reordered generated table or a renamed fixture fails loudly instead of testing the wrong song.
+//
+// IT NEEDS THE FIXTURES, so it exits 3 (CTest SKIP) when `FF6SNES/Final Fantasy VI (Japan).sfc` or the
+// snapshot is absent -- the same convention every fixture-backed test here uses. It also needs one
+// FF5SNES snapshot for the "this is not FF6" check and skips that section, saying so, when absent.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/akao_snes_v4_convert.h"
+#include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/ff6_spc_encode.h"
+#include "akseq/codec/snes/snes_spc.h"
+
+namespace {
+
+using akseq::codec::snes::kFf6RomSongCount;
+using akseq::codec::snes::kFf6RomSongs;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::printf("  FAIL  %s\n", what.c_str());
+  }
+}
+
+std::vector<std::uint8_t> readFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+}
+
+// The fixture mapping documented above, in one place. `generatedIndex` is the index into
+// `kFf6RomSongs`; the snapshot name is the title's first token.
+std::string snapshotNameFor(std::size_t generatedIndex) {
+  if (generatedIndex >= kFf6RomSongCount) return {};
+  std::string title = kFf6RomSongs[generatedIndex].title;
+  const std::size_t space = title.find(' ');
+  if (space != std::string::npos) title.resize(space);
+  return "ff6-" + title + ".spc";
+}
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+
+// One note/rest/tie event's identity, for the round-trip comparison. `deltaTime` is the WRITTEN span
+// and is what the FF6 encoder reproduces; `duration` carries the driver's two-tick cut and is derived
+// from it, so comparing it too is a check that the cut stayed in step.
+struct NoteKey {
+  std::int32_t tick = 0;
+  std::int32_t deltaTime = 0;
+  std::int32_t key = -1;
+  std::uint8_t opcode = 0;
+  bool operator==(const NoteKey& other) const {
+    return tick == other.tick && deltaTime == other.deltaTime && key == other.key &&
+           opcode == other.opcode;
+  }
+};
+
+std::vector<NoteKey> noteKeyList(const Track& track) {
+  std::vector<NoteKey> out;
+  for (const Event& e : track.events) {
+    if (e.category != Category::Note && e.category != Category::Tie &&
+        e.category != Category::Rest) {
+      continue;
+    }
+    out.push_back(NoteKey{e.tick, e.deltaTime, e.key, e.opcode});
+  }
+  return out;
+}
+
+std::string describe(const NoteKey& k) {
+  return "tick " + std::to_string(k.tick) + " delta " + std::to_string(k.deltaTime) + " key " +
+         std::to_string(k.key) + " op 0x" + std::to_string(static_cast<int>(k.opcode));
+}
+
+}  // namespace
+
+int main() {
+  using namespace akseq;
+  using namespace akseq::codec::snes;
+
+  const std::string ff6Dir = AKSEQ_FF6_DIR;
+  const std::string romPath = ff6Dir + "/Final Fantasy VI (Japan).sfc";
+  const std::vector<std::uint8_t> rom = readFile(romPath);
+  if (rom.empty()) {
+    std::printf("ff6_spc_export: SKIP - %s not present\n", romPath.c_str());
+    return 3;
+  }
+
+  // The song this gate round-trips. Index 0 is `316 The Prelude`, the song docs/49 uses for its
+  // worked examples and the one the measured ARAM anchors above were re-taken on; its snapshot exists
+  // in both naming schemes.
+  constexpr std::size_t kSongIndex = 0;
+  const std::string snapshotPath = ff6Dir + "/" + snapshotNameFor(kSongIndex);
+  const std::vector<std::uint8_t> snapshotBytes = readFile(snapshotPath);
+  if (snapshotBytes.empty()) {
+    std::printf("ff6_spc_export: SKIP - %s not present\n", snapshotPath.c_str());
+    return 3;
+  }
+  auto baseParsed = SpcSnapshot::fromBytes(snapshotBytes);
+  if (!baseParsed.ok()) {
+    Check(false, "the base snapshot parses: " + baseParsed.error.detail);
+    std::printf("ff6_spc_export: %d check(s), %d failure(s)\n", g_checks, g_failures);
+    return 1;
+  }
+  const SpcSnapshot& base = baseParsed.value;
+
+  // ---- 1. THE PROBE, on a real FF6 snapshot ----------------------------------------------------
+  //
+  // Every value here is an independent measurement from docs/49: the driver ladder at ARAM $17D1
+  // (so base $0200), the header at $1C00, the track region at $1C24, and 316's own header values.
+  std::printf("== 1. probe: a real FF6 snapshot ==\n");
+  {
+    const Ff6AramProbe probe = probeFf6SpcAram(base.aram());
+    Check(probe.isFf6, "probeFf6SpcAram accepts a real FF6 snapshot: " + probe.reason);
+    Check(probe.driverAramBase == 0x0200,
+          "the V4 driver is found at ARAM $0200 (found $" + std::to_string(probe.driverAramBase) + ")");
+    Check(probe.headerAram == 0x1C00 && probe.trackRegionAram == 0x1C24,
+          "the song header is at $1C00 and the track region at $1C24");
+    Check(probe.trackRegionAddr == 0x5CC6 && probe.endAddr == 0x641E && probe.span == 1880,
+          "316 The Prelude's V4 header reads D=$5CC6 E=$641E span=1880 (got D=$" +
+              std::to_string(probe.trackRegionAddr) + " E=$" + std::to_string(probe.endAddr) +
+              " span=" + std::to_string(probe.span) + ")");
+    Check(probe.tracksPresent == 8, "all eight track pointers are non-NULL");
+    // The second pointer set is MEASURED, not read as a semantic (docs/49 section 14.5as). For this
+    // song the two sets are identical, which is true of 75 of the 77 songs.
+    Check(probe.altPointers == probe.trackPointers,
+          "the header's second pointer set equals the first for this song (docs/49 section 14.5as)");
+  }
+
+  // ---- 2. THE PROBE REJECTS A DIFFERENT SNES DRIVER --------------------------------------------
+  //
+  // The user's rule is "do not accept a V3 or V1 snapshot": an export must not patch an FF6 song into
+  // an FF5 driver's image. The FF5 fixture set is present in this checkout; if it is not, the check
+  // is skipped and SAID so rather than passing silently.
+  std::printf("== 2. probe: a foreign (FF5) snapshot is refused ==\n");
+  {
+    const std::string ff5Dir = std::string(AKSEQ_SOURCE_DIR) + "/FF5SNES";
+    const std::vector<std::uint8_t> ff5Bytes = readFile(ff5Dir + "/101 Ahead on our Way.spc");
+    if (ff5Bytes.empty()) {
+      std::printf("  SKIP  no FF5SNES fixture to refuse\n");
+    } else {
+      auto ff5 = SpcSnapshot::fromBytes(ff5Bytes);
+      Check(ff5.ok(), "the FF5 fixture parses as a .spc");
+      if (ff5.ok()) {
+        const Ff6AramProbe probe = probeFf6SpcAram(ff5.value.aram());
+        Check(!probe.isFf6, "probeFf6SpcAram REFUSES an FF5 (V3) snapshot");
+        Check(!probe.reason.empty(), "the refusal names the test that failed: " + probe.reason);
+        auto decoded = decodeFf6SpcToFf7(ff5.value);
+        Check(!decoded.ok(), "decodeFf6SpcToFf7 refuses an FF5 snapshot rather than decoding noise");
+      }
+    }
+  }
+
+  // ---- 3. THE READER DECODES THE SNAPSHOT, AND AGREES WITH THE ROM DECODE ----------------------
+  //
+  // The strongest available statement that the ARAM reader is honest: its model and the ROM path's
+  // model must be the same music. The snapshot's song bytes and the ROM's are the same bytes
+  // (docs/49 section 3), so any difference is a defect in the reader - or a real difference between
+  // the two captures, which must be REPORTED rather than absorbed by loosening the gate.
+  std::printf("== 3. reader: the snapshot decodes to the same model as the ROM ==\n");
+  Sequence seqRom;
+  Sequence seqSnap;
+  {
+    auto romSeq = decodeFf6RomSongToFf7(rom, kSongIndex);
+    Check(romSeq.ok(), "the ROM song decodes: " + (romSeq.ok() ? std::string("ok") : romSeq.error.detail));
+    auto snapSeq = decodeFf6SpcToFf7(base);
+    Check(snapSeq.ok(),
+          "the snapshot's ARAM decodes: " + (snapSeq.ok() ? std::string("ok") : snapSeq.error.detail));
+    if (romSeq.ok() && snapSeq.ok()) {
+      seqRom = std::move(romSeq.value);
+      seqSnap = std::move(snapSeq.value);
+      Check(seqRom.tracks.size() == seqSnap.tracks.size(),
+            "the two decodes have the same track count (" + std::to_string(seqRom.tracks.size()) +
+                " vs " + std::to_string(seqSnap.tracks.size()) + ")");
+      Check(seqRom.noteCount == seqSnap.noteCount,
+            "the two decodes have the same note count (" + std::to_string(seqRom.noteCount) +
+                " vs " + std::to_string(seqSnap.noteCount) + ")");
+      std::size_t compared = 0;
+      std::size_t different = 0;
+      const std::size_t tracks = std::min(seqRom.tracks.size(), seqSnap.tracks.size());
+      for (std::size_t t = 0; t < tracks; ++t) {
+        const std::vector<NoteKey> a = noteKeyList(seqRom.tracks[t]);
+        const std::vector<NoteKey> b = noteKeyList(seqSnap.tracks[t]);
+        if (a.size() != b.size()) {
+          Check(false, "track " + std::to_string(t) + " note-event counts differ (" +
+                           std::to_string(a.size()) + " vs " + std::to_string(b.size()) + ")");
+        }
+        const std::size_t n = std::min(a.size(), b.size());
+        for (std::size_t i = 0; i < n; ++i) {
+          ++compared;
+          if (a[i] == b[i]) continue;
+          ++different;
+          if (different <= 5) {
+            Check(false, "track " + std::to_string(t) + " event " + std::to_string(i) +
+                             ": ROM " + describe(a[i]) + " vs snapshot " + describe(b[i]));
+          }
+        }
+      }
+      Check(different == 0, "every note/rest/tie event agrees between the ROM and snapshot decodes (" +
+                                std::to_string(compared) + " compared, " +
+                                std::to_string(different) + " different)");
+      // A reader that returned an empty sequence would pass a naive "no differences" check.
+      Check(compared > 0, "the comparison actually had events to compare");
+      std::printf("  ROM: %zu track(s), %zu note(s); snapshot: %zu track(s), %zu note(s); "
+                  "%zu event(s) compared\n",
+                  seqRom.tracks.size(), seqRom.noteCount, seqSnap.tracks.size(),
+                  seqSnap.noteCount, compared);
+    }
+  }
+
+  // ---- 4. THE EXPORT --------------------------------------------------------------------------
+  //
+  // Through `exportSnesSpc("ff6", ...)`, the dispatch the output-driver contract names, so the test
+  // exercises the entry point the application uses rather than the driver only.
+  std::printf("== 4. export: the model into the user's snapshot ==\n");
+  SpcExportOptions options;
+  options.title = "ff6-spc-export gate";
+  options.maxTracks = 8;
+  SpcExportResult exportResult;
+  std::vector<std::uint8_t> exportedBytes;
+  {
+    auto exported = exportSnesSpc("ff6", seqRom, snapshotBytes, options);
+    Check(exported.ok(),
+          "exportSnesSpc(\"ff6\") exports: " + (exported.ok() ? std::string("ok") : exported.error.detail));
+    if (exported.ok()) {
+      exportResult = std::move(exported.value);
+      exportedBytes = exportResult.spc;
+      Check(exportedBytes.size() == kSpcSnapshotSize,
+            "the exported file is exactly 0x10200 bytes (got " + std::to_string(exportedBytes.size()) + ")");
+      Check(exportResult.tracksWritten == static_cast<int>(seqRom.tracks.size()),
+            "every model track is written (" + std::to_string(exportResult.tracksWritten) + " of " +
+                std::to_string(seqRom.tracks.size()) + ")");
+      Check(exportResult.droppedTracks == 0, "no track is dropped");
+      Check(exportResult.notesWritten > 0,
+            "the note count is reported (" + std::to_string(exportResult.notesWritten) + " note(s), " +
+                std::to_string(exportResult.eventsWritten) + " V4 event(s))");
+      // THE DROP REPORT MUST NAME THE CLASSES, not just a count. The FF6 import model necessarily
+      // carries the meter pair and the PSX reverb-depth prologue, so at least three drops are expected
+      // and each has a name; a report that only printed "3 event(s) dropped" would be the silence
+      // docs/84 section 3 forbids.
+      Check(exportResult.droppedEvents > 0,
+            "the losses are counted (" + std::to_string(exportResult.droppedEvents) + " event(s))");
+      bool namedMeter = false;
+      bool namedReverbDepth = false;
+      bool namedFc = false;
+      bool namedProgram = false;
+      bool namedLfo = false;
+      for (const std::string& line : exportResult.diagnostics) {
+        if (line.find("meter event") != std::string::npos) namedMeter = true;
+        if (line.find("reverb-depth prologue") != std::string::npos) namedReverbDepth = true;
+        if (line.find("$FC") != std::string::npos) namedFc = true;
+        if (line.find("program") != std::string::npos) namedProgram = true;
+        if (line.find("x ") != std::string::npos) namedLfo = true;
+      }
+      Check(namedMeter, "the report names the meter events it cannot carry");
+      Check(namedReverbDepth, "the report names the PSX reverb-depth prologue it drops");
+      Check(namedFc, "the report states the $FC rule (docs/51)");
+      Check(namedLfo, "the report carries per-class counts");
+      (void)namedProgram;
+      // The full report, so the log says what was given up rather than only that something was.
+      for (const std::string& line : exportResult.diagnostics) {
+        std::printf("  report: %s\n", line.c_str());
+      }
+    }
+  }
+  if (exportedBytes.empty()) {
+    std::printf("ff6_spc_export: %d check(s), %d failure(s) (export failed; later sections skipped)\n",
+                g_checks, g_failures);
+    return 1;
+  }
+
+  // ---- 5. THE EXPORTED FILE IS STILL THE SAME DRIVER AND THE SAME SNAPSHOT ---------------------
+  //
+  // The user's rule (docs/87 section 1): the file is the snapshot with the SONG's bytes replaced. So
+  // every region that is not the song's must be byte-identical, and the exported file must still pass
+  // the FF6 probe. This is the "follow the unedited driver" clause turned into an assertion.
+  std::printf("== 5. the exported file keeps the base's driver, samples and registers ==\n");
+  SpcSnapshot exportedSnapshot;
+  Ff6AramProbe exportedProbe;
+  {
+    auto parsed = SpcSnapshot::fromBytes(exportedBytes);
+    Check(parsed.ok(), "the exported bytes parse as a .spc");
+    if (!parsed.ok()) return 1;
+    exportedSnapshot = std::move(parsed.value);
+    exportedProbe = probeFf6SpcAram(exportedSnapshot.aram());
+    const Ff6AramProbe baseProbe = probeFf6SpcAram(base.aram());
+    Check(exportedProbe.isFf6, "the exported file still probes as FF6: " + exportedProbe.reason);
+    Check(exportedProbe.driverAramBase == baseProbe.driverAramBase,
+          "the driver image is still where the base had it ($" +
+              std::to_string(exportedProbe.driverAramBase) + ")");
+    Check(exportedProbe.headerAram == baseProbe.headerAram &&
+              exportedProbe.trackRegionAram == baseProbe.trackRegionAram,
+          "the song keeps the base's V4 layout (header $1C00, track region $1C24)");
+    Check(exportedProbe.trackRegionAddr == baseProbe.trackRegionAddr,
+          "the header's D is the base's own (the driver's relocation pairs with it)");
+    Check(exportedProbe.tracksPresent == exportResult.tracksWritten,
+          "the header names exactly the tracks that were written (" +
+              std::to_string(exportedProbe.tracksPresent) + ")");
+    Check(exportedProbe.span > 0, "the rewritten region has a span");
+
+    // THE ARAM COMPARISON. The song's own region (and, inside the header, the pointers and E) may
+    // differ; NOTHING ELSE may. The comparison is taken from the probes rather than from constants, so
+    // it cannot silently cover the wrong bytes.
+    const std::span<const std::uint8_t> aramBase = base.aram();
+    const std::span<const std::uint8_t> aramOut = exportedSnapshot.aram();
+    std::size_t differingBelowHeader = 0;
+    for (std::uint32_t a = 0; a < baseProbe.headerAram; ++a) {
+      if (aramBase[a] != aramOut[a]) ++differingBelowHeader;
+    }
+    Check(differingBelowHeader == 0,
+          "everything below the song header (driver image, tables, zero page, sample directory) is "
+          "byte-identical (" + std::to_string(differingBelowHeader) + " differing byte(s))");
+    const std::uint32_t baseRegionEnd = baseProbe.trackRegionAram + baseProbe.span;
+    const std::uint32_t outRegionEnd = exportedProbe.trackRegionAram + exportedProbe.span;
+    const std::uint32_t firstFree = std::max(baseRegionEnd, outRegionEnd);
+    std::size_t differingAboveRegion = 0;
+    std::uint32_t aboveBytes = 0;
+    for (std::uint32_t a = firstFree; a < 0x10000; ++a) {
+      ++aboveBytes;
+      if (aramBase[a] != aramOut[a]) ++differingAboveRegion;
+    }
+    Check(aboveBytes > 0, "there is sample/fill data above the song region to compare");
+    Check(differingAboveRegion == 0,
+          "everything above both song regions (the sample bank and the fill) is byte-identical (" +
+              std::to_string(differingAboveRegion) + " of " + std::to_string(aboveBytes) +
+              " differing byte(s))");
+    // THE ECHO TRUST DECISION (the Lead/echo-locales rule, 2026-10-18). `seqRom` came from the ROM path,
+    // whose converter fills `snesEcho` with CORPUS DEFAULTS -- its `source` begins "FF6 converter:", the
+    // provenance tag the exporter keys on. In that case the writer must KEEP the base snapshot's DSP
+    // block: the base's EFB and FIR are this song's measured registers, while the model's are a default
+    // and an identity filter, and "do not overwrite a snapshot's FIR with identity" is the rule. So the
+    // WHOLE DSP block must be the base's, byte for byte. (An EXACT, snapshot-derived state is exercised
+    // in section 7.)
+    Check(seqRom.snesEcho.present && seqRom.snesEcho.source.rfind("FF6 converter:", 0) == 0,
+          "the ROM path's echo state is provenance-tagged as the converter's defaults");
+    std::size_t differingDsp = 0;
+    std::size_t firstDifferingDsp = 0;
+    for (std::size_t r = 0; r < exportedSnapshot.dsp().size(); ++r) {
+      if (base.dsp()[r] != exportedSnapshot.dsp()[r]) {
+        ++differingDsp;
+        if (firstDifferingDsp == 0 && r != 0) firstDifferingDsp = r;
+      }
+    }
+    Check(differingDsp == 0,
+          "the model's echo state is corpus defaults, so the base's whole S-DSP block is kept (" +
+              std::to_string(differingDsp) + " differing register(s), first $" +
+              std::to_string(firstDifferingDsp) + ")");
+    bool namedKept = false;
+    for (const std::string& line : exportResult.diagnostics) {
+      if (line.find("corpus defaults") != std::string::npos &&
+          line.find("base snapshot's DSP block is kept") != std::string::npos) {
+        namedKept = true;
+      }
+    }
+    Check(namedKept, "the report says the model's echo is corpus defaults and the base's block was kept");
+    // The container header: PC and the SPC700 registers; the ID666 title is the writer's.
+    bool headerPreserved = true;
+    for (std::size_t b = 0; b < 0x2E && headerPreserved; ++b) {
+      if (snapshotBytes[b] != exportedBytes[b]) headerPreserved = false;
+    }
+    for (std::size_t b = 0x4E; b < 0x100 && headerPreserved; ++b) {
+      if (snapshotBytes[b] != exportedBytes[b]) headerPreserved = false;
+    }
+    Check(headerPreserved, "the container header is the base's except the ID666 title field");
+    Check(exportedSnapshot.title() == options.title,
+          "the ID666 title is the caller's (\"" + exportedSnapshot.title() + "\")");
+  }
+
+  // ---- 6. THE ROUND TRIP: THE EXPORTED BYTES DECODE BACK TO THE SAME MUSIC ----------------------
+  //
+  // The clause docs/87 section 6 calls the round-trip gate: read the exported file back with the ARAM
+  // reader and compare it with the model it was encoded from. Every note/rest/tie event must agree on
+  // key, tick, written span and opcode -- the encoder emits one V4 byte per model event, so this is an
+  // equality rather than a counted difference -- and the tempo must agree within 1 %.
+  std::printf("== 6. round trip: the exported bytes decode to the same model ==\n");
+  {
+    auto reread = decodeFf6SpcToFf7(exportedSnapshot);
+    Check(reread.ok(), "the exported snapshot decodes: " +
+                           (reread.ok() ? std::string("ok") : reread.error.detail));
+    if (reread.ok()) {
+      const Sequence& seqOut = reread.value;
+      Check(seqOut.tracks.size() == seqRom.tracks.size(),
+            "same track count (" + std::to_string(seqOut.tracks.size()) + " vs " +
+                std::to_string(seqRom.tracks.size()) + ")");
+      Check(seqOut.noteCount == seqRom.noteCount,
+            "same note count (" + std::to_string(seqOut.noteCount) + " vs " +
+                std::to_string(seqRom.noteCount) + ")");
+      std::size_t compared = 0;
+      std::size_t different = 0;
+      const std::size_t tracks = std::min(seqOut.tracks.size(), seqRom.tracks.size());
+      for (std::size_t t = 0; t < tracks; ++t) {
+        const std::vector<NoteKey> before = noteKeyList(seqRom.tracks[t]);
+        const std::vector<NoteKey> after = noteKeyList(seqOut.tracks[t]);
+        if (before.size() != after.size()) {
+          Check(false, "track " + std::to_string(t) + " note-event counts differ (" +
+                           std::to_string(before.size()) + " vs " + std::to_string(after.size()) + ")");
+        }
+        const std::size_t n = std::min(before.size(), after.size());
+        for (std::size_t i = 0; i < n; ++i) {
+          ++compared;
+          if (before[i] == after[i]) continue;
+          ++different;
+          if (different <= 5) {
+            Check(false, "track " + std::to_string(t) + " event " + std::to_string(i) + ": model " +
+                             describe(before[i]) + " vs re-decoded " + describe(after[i]));
+          }
+        }
+      }
+      Check(different == 0,
+            "every note/rest/tie event round-trips on key, tick, written span and opcode (" +
+                std::to_string(compared) + " compared, " + std::to_string(different) + " different)");
+      Check(compared > 0, "the comparison actually had events to compare");
+
+      // THE TEMPO, within 1 %: the model's 0xE8 events carry the period the player uses, and the
+      // encoder inverts the same law the importer used, so every site must land back on its period.
+      std::vector<std::uint16_t> tempoBefore;
+      std::vector<std::uint16_t> tempoAfter;
+      for (const Track& track : seqRom.tracks) {
+        for (const Event& e : track.events) {
+          if (e.opcode == 0xE8) {
+            tempoBefore.push_back(static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8)));
+          }
+        }
+      }
+      for (const Track& track : seqOut.tracks) {
+        for (const Event& e : track.events) {
+          if (e.opcode == 0xE8) {
+            tempoAfter.push_back(static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8)));
+          }
+        }
+      }
+      Check(!tempoBefore.empty(), "the model carries a tempo event to compare");
+      Check(tempoBefore.size() == tempoAfter.size(),
+            "the same number of tempo events came back (" + std::to_string(tempoAfter.size()) +
+                " vs " + std::to_string(tempoBefore.size()) + ")");
+      std::size_t tempoOff = 0;
+      const std::size_t tempoCount = std::min(tempoBefore.size(), tempoAfter.size());
+      for (std::size_t i = 0; i < tempoCount; ++i) {
+        const double a = static_cast<double>(tempoBefore[i]);
+        const double b = static_cast<double>(tempoAfter[i]);
+        const double tolerance = std::max(1.0, a * 0.01);
+        if (std::abs(a - b) > tolerance) ++tempoOff;
+      }
+      Check(tempoOff == 0,
+            "every tempo event agrees within 1 % of its period (" + std::to_string(tempoOff) +
+                " outside)");
+      if (!tempoBefore.empty()) {
+        std::printf("  tempo period: model %u -> exported %u\n",
+                    static_cast<unsigned>(tempoBefore.front()),
+                    static_cast<unsigned>(tempoAfter.empty() ? 0 : tempoAfter.front()));
+      }
+    }
+  }
+
+  // ---- 7. THE ECHO REGISTERS FOLLOW `sequence.snesEcho` WHEN ITS PROVENANCE IS EXACT -------------
+  //
+  // Section 5 covered the DEFAULTS path (the ROM converter's state is kept out of the exported DSP
+  // block). This section carries an EXACT, snapshot-provenanced state -- the shape `decodeFf6SpcToFf7`
+  // fills from a real `.spc` -- to prove the writer path works and to pin the register map: EON $4D,
+  // EVOL $2C/$3C, EDL $7D, EFB $0D, FIR $0F..$7F, FLG bit 5.
+  std::printf("== 7. echo: an EXACT SnesEchoState is written to the S-DSP block ==\n");
+  {
+    Sequence echoModel = seqRom;
+    echoModel.snesEcho.present = true;
+    echoModel.snesEcho.delay = 5;
+    echoModel.snesEcho.feedback = 70;
+    echoModel.snesEcho.volume = 25;
+    echoModel.snesEcho.fir = {0x7F, 0x20, 0x10, 0xF0, 0x00, 0x00, 0xE0, 0x80};
+    echoModel.snesEcho.routingMask = 0x55;
+    echoModel.snesEcho.enabled = true;
+    echoModel.snesEcho.source = "FF6 snapshot DSP registers (ff6_spc_export test)";
+    auto exported = exportFf6Spc(echoModel, base, options);
+    Check(exported.ok(),
+          "the export with a SnesEchoState succeeds: " +
+              (exported.ok() ? std::string("ok") : exported.error.detail));
+    if (exported.ok()) {
+      auto parsed = SpcSnapshot::fromBytes(exported.value.spc);
+      Check(parsed.ok(), "the echo export parses");
+      if (parsed.ok()) {
+        const SpcSnapshot& echoOut = parsed.value;
+        Check(echoOut.dspReg(0x7D) == 5, "EDL ($7D) is the state's delay");
+        Check(echoOut.dspReg(0x0D) == 70, "EFB ($0D) is the state's feedback");
+        Check(echoOut.dspReg(0x2C) == 25 && echoOut.dspReg(0x3C) == 25,
+              "EVOL ($2C/$3C) is the state's volume on both sides");
+        bool firOk = true;
+        for (std::size_t tap = 0; tap < echoModel.snesEcho.fir.size(); ++tap) {
+          if (echoOut.dspReg(static_cast<std::uint8_t>(0x0F + 0x10 * tap)) !=
+              echoModel.snesEcho.fir[tap]) {
+            firOk = false;
+          }
+        }
+        Check(firOk, "the FIR taps ($0F..$7F) are the state's coefficient vector");
+        Check((echoOut.dspReg(0x6C) & 0x20) == 0,
+              "FLG bit 5 is CLEAR when the state says echo enabled (the bit is 'writes disabled')");
+        Check(echoOut.dspReg(0x4D) == echoModel.snesEcho.routingMask,
+              "EON ($4D) is the exact state's routing mask ($55)");
+        // The base's non-echo DSP registers are untouched (ESA $6D, DIR $5D).
+        Check(echoOut.dspReg(0x6D) == base.dspReg(0x6D) && echoOut.dspReg(0x5D) == base.dspReg(0x5D),
+              "the echo buffer's page (ESA $6D) and the directory page (DIR $5D) stay the base's");
+        // And DISABLED sets the hardware's disable bit.
+        echoModel.snesEcho.enabled = false;
+        auto disabled = exportFf6Spc(echoModel, base, options);
+        Check(disabled.ok(), "the export with echo disabled succeeds");
+        if (disabled.ok()) {
+          auto parsedDisabled = SpcSnapshot::fromBytes(disabled.value.spc);
+          Check(parsedDisabled.ok() &&
+                    (parsedDisabled.value.dspReg(0x6C) & 0x20) != 0,
+                "FLG bit 5 is SET when the state says echo disabled");
+        }
+        // THE DEFAULTS PATH, directly: the same values with the converter's provenance tag must be
+        // IGNORED -- the base's block is kept instead of overwriting its FIR with an identity filter.
+        echoModel.snesEcho.enabled = true;
+        echoModel.snesEcho.source = "FF6 converter: corpus defaults (test)";
+        auto defaultsExport = exportFf6Spc(echoModel, base, options);
+        Check(defaultsExport.ok(), "the export with a defaults-provenanced state succeeds");
+        if (defaultsExport.ok()) {
+          auto parsedDefaults = SpcSnapshot::fromBytes(defaultsExport.value.spc);
+          Check(parsedDefaults.ok(), "the defaults export parses");
+          if (parsedDefaults.ok()) {
+            const SpcSnapshot& defaultsOut = parsedDefaults.value;
+            bool sameDsp = true;
+            for (std::size_t r = 0; r < base.dsp().size(); ++r) {
+              if (base.dsp()[r] != defaultsOut.dsp()[r]) sameDsp = false;
+            }
+            Check(sameDsp,
+                  "a defaults-provenanced SnesEchoState leaves the base's whole S-DSP block alone");
+            Check(defaultsOut.dspReg(0x0D) == base.dspReg(0x0D) &&
+                      defaultsOut.dspReg(0x4D) == base.dspReg(0x4D),
+                  "the base's EFB ($46) and EON survive the defaults state");
+          }
+        }
+      }
+    }
+  }
+
+  // ---- 8. THE REFUSALS: CAPACITY AND THE TRACK CUT --------------------------------------------
+  std::printf("== 8. refusals: the song region's capacity, and the eight-channel cut ==\n");
+  {
+    const Ff6AramProbe baseProbe = probeFf6SpcAram(base.aram());
+    // A base with almost no room: keep the layout and the driver but claim a tiny track region (a valid
+    // V4 header whose span covers the eight pointers' small offsets), then fill everything after it so
+    // the capacity scan sees data that is not the song's (a listener's sample upload, in a real file).
+    // The point is the REFUSAL path: the writer must name its byte counts and write nothing.
+    SpcSnapshot tight = base;
+    const std::uint16_t header = baseProbe.headerAram;
+    const std::uint16_t d = baseProbe.trackRegionAddr;
+    tight.writeAramWord(static_cast<std::uint16_t>(header + 2),
+                        static_cast<std::uint16_t>(d + 0x10));  // E = D + 16
+    for (int t = 0; t < 8; ++t) {
+      const auto pointer = static_cast<std::uint16_t>(d + 2 * t);
+      tight.writeAramWord(static_cast<std::uint16_t>(header + 4 + 2 * t), pointer);
+      tight.writeAramWord(static_cast<std::uint16_t>(header + 20 + 2 * t), pointer);
+    }
+    const std::uint32_t tinyEnd = baseProbe.trackRegionAram + 0x10;
+    for (std::uint32_t a = tinyEnd + 2; a < 0x10000; ++a) {
+      tight.writeAram(static_cast<std::uint16_t>(a), 0x00);
+    }
+    const Ff6AramProbe tightProbe = probeFf6SpcAram(tight.aram());
+    Check(tightProbe.isFf6, "the artificially small base still probes as FF6");
+    const std::uint16_t tightCapacity = ff6SpcSongRegionCapacity(tight, tightProbe);
+    Check(tightCapacity == static_cast<std::uint16_t>(0x10 + 2),
+          "the capacity scan stops at the first non-$FF byte after the inter-song gap (got " +
+              std::to_string(tightCapacity) + ", expected 18)");
+    auto refused = exportFf6Spc(seqRom, tight, options);
+    Check(!refused.ok(), "a song larger than the base's region is REFUSED rather than overwriting data");
+    if (!refused.ok()) {
+      const std::string& detail = refused.error.detail;
+      Check(refused.error.code == akseq::base::Code::EventLimit, "the refusal is an EventLimit");
+      Check(detail.find("needs") != std::string::npos && detail.find("byte(s)") != std::string::npos,
+            "the refusal names the byte counts: " + detail);
+    }
+    // THE EIGHT-CHANNEL CUT: the caller's maxTracks is honoured and the rest are reported.
+    SpcExportOptions twoTracks = options;
+    twoTracks.maxTracks = 2;
+    auto cut = exportFf6Spc(seqRom, base, twoTracks);
+    Check(cut.ok(), "an export limited to two tracks succeeds");
+    if (cut.ok()) {
+      Check(cut.value.tracksWritten == 2, "only the first two tracks are written");
+      Check(cut.value.droppedTracks == static_cast<int>(seqRom.tracks.size()) - 2,
+            "the remaining tracks are counted as dropped (" +
+                std::to_string(cut.value.droppedTracks) + ")");
+      const Ff6AramProbe cutProbe = probeFf6SpcAram(SpcSnapshot::fromBytes(cut.value.spc).value.aram());
+      Check(cutProbe.isFf6 && cutProbe.tracksPresent == 2,
+            "the cut export's header names exactly two tracks");
+    }
+  }
+
+  std::printf("ff6_spc_export: %d check(s), %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

@@ -41,7 +41,7 @@ The mechanism is the same one `docs/83` §6 established for FF8/FF9, restated fo
 | Caller supplies | the user's PSF/psflib driver base | the user's `.spc` snapshot of the same game |
 | The writer emits | the song's data blocks | the song's ARAM bytes + the pointers that name them |
 | The driver comes from | the user's base, untouched | the user's base, byte for byte |
-| Container written | PSF (`_lib`) / self-contained | a `.spc` snapshot (`0x10200` bytes) |
+| Container written | PSF (`_lib`) / self-contained | a `.spc` snapshot: the 0x10180-byte header+ARAM+DSP container (real dumps carry an ID666/xid6 trailer beyond it; the exporter does not invent one) |
 
 This is why the request's phrase is "they follow the unedited driver": the edited file keeps the same PC,
 the same SPC700 registers, the same driver image, the same tables, the same sample bank and directory, and
@@ -98,35 +98,98 @@ the FF4/FF5/FF6 importers from the snapshot registers they already read, and:
   Japanese catalogue says エコー, not リバーブ), and the About screen credits the open documentation the
   S-DSP echo arithmetic is taken from.
 
-## 5. What "baked in" means for FF4 (the user's point 2)
+## 5. What "baked in" means for FF4 (the user's point 2) — what was built
 
 FF4 has no ADSR command and no slur/legato command (`docs/77` §1: FF4's ADSR row is "no ADSR command — ADSR1/2
 are fixed per instrument, volume comes from GAIN + the `$DC` level program"; slur is "—"). An FF7-shaped
-model can carry `0xAD`–`0xB2` ADSR commands and `0xCC`/`0xCD` slur spans, so the FF4 encoder must **bake**:
+model can carry `0xAD`–`0xB2` ADSR commands and `0xCC`/`0xCD` slur spans, so the FF4 encoder **bakes**:
 
-* **release** → `$DD` GainRelease (the one ADSR field FF4 exposes per note);
-* **attack/decay/sustain** → the target instrument's own ADSR1/2 plus its GAIN byte; where the model's
-  envelope differs from the base instrument's, the encoder clones/fits the instrument table entry the
-  sequence selects (`$DB` program change) and records what could not be represented;
-* **slur/legato** → V1 cannot hold a voice across a note boundary (`docs/24`: "V1 has no slur or legato
-  command"), so a slur span becomes re-articulation (or a tie where the span is exactly contiguous) and the
-  loss is counted in the report.
+* **release (`0xB2`)** → `$DD` GainRelease at the GAIN rate whose MEASURED -60 dB time in `docs/45` §2 is
+  closest in ratio to the model release's measured PSX time; the test computes the same rate independently
+  from the embedded table and a mutation control proves a wrong operand is rejected;
+* **decay (`0xAE`/`0xB0`)** → the same measured fit plus the driver's instant-to-GAIN `$DC` program
+  (`docs/45` §4.2) so the decay applies while the note is held;
+* **sustain (`0xB1`)** → the inverse of the converter's own fit, only where the base cannot supply the rate;
+* **attack (`0xAD`)** and intermediate sustain levels/modes are COUNTED and named per track — no silent
+  drop, and no invented precision (the bake's diagnostic prints the measured table it fitted against);
+* **an unedited model restores the base's own `$DD`/`$DC`/`$F3` operands at the same tick**, which is why
+  its command-aligned fidelity is 95.8% (Prelude) / 85.2% (Final Battle);
+* **slur/legato** cannot survive V1 (`docs/24`: "V1 has no slur or legato command"), so a slur span is
+  re-articulated or carried as a tie where the span is contiguous, and the loss is named.
 
 FF5 keeps ties as its slur mechanism (`docs/44` §4 — the index-12 held note suppresses key-off) and FF6 has
-a real `$E4` slur (`docs/55`), so those two carry slur spans losslessly; the encoder's report says which.
+a real `$E4` slur (`docs/55`), so those two carry slur spans; each encoder's report says which classes it
+converted, folded and dropped.
 
-## 6. Verification
+Two document conflicts the FF4 work measured and resolved in the code's favour, recorded so they are not
+re-derived: `docs/77` §3.8's "SNES has no pan" is false for the AKAO drivers (FF4 `$F3`, FF5 `$D4`, FF6
+`$C6` are all written and carried — the earlier shared `noPanLine()` helper was removed); and `docs/45` §2's
+GAIN table disagrees with `docs/24` §12 at the fastest rates (the bake uses docs/45, whose measurement the
+round brief named, and prints the table).
 
-The bar is AGENTS.md §7, plus this round's own gates:
+## 6. Verification — what this round measured
 
-1. **Round trip through the project's own importer.** Import a real fixture → edit/encode → export → read
-   the exported `.spc` back with the same driver's importer and compare tracks, notes (key/tick/duration),
-   tempo and note count. Fixtures absent → the test exits 3 (CTest SKIP_RETURN_CODE), as every
-   fixture-backed test here does.
-2. **The exported file is still the same driver.** The base's probe (`probeFf5Spc().isFf5`, FF4's
-   `$2000` header shape, FF6's V4 ladder) must still hold on the exported bytes; PC, register block,
-   driver image and sample area must be byte-identical to the base.
-3. **What the user looks at.** `--screenshot` captures with `--exit-after` of the red channel strip, the
-   red/yellow ARAM readout and the export modal, looked at — not inferred from a passing test.
-4. **Honest limits.** Emulator playback is not launched from this round (AGENTS.md §7: a SmartScreen
-   prompt needs a human); the file's *structural* validity and re-importability are what is claimed.
+### 6.1 The gates
+
+| Gate | What it asserts | Result |
+|---|---|---|
+| `tests/ff4_spc_export.cpp` | round trip on Prelude + Final Battle through the project's importer (track/note/span/tempo/loops/programs/echo cues identical); base driver/sample-bank/DSP/PC byte-identity; edited model; the ADSR→GAIN bake + mutation control; echo-provenance branches; 8-voice + overrun refusals; a 5-song sweep; honest fidelity numbers | **220 checks, 0 failures** |
+| `tests/ff5_spc_export.cpp` | 6 real snapshots (101, 104, 107, 116, 218, 221): tracks/notes/key/tick/duration/opcode identical on re-import; tempo exact; every ARAM byte outside the song region identical; edited transpose/tempo/echo/maxTracks/cross-base; determinism; named refusals | **455 checks, 0 failures**; opt-in corpus run: **67/67 songs note-identical, 0 refused** |
+| `tests/ff6_spc_export.cpp` | the ARAM snapshot reader/probe (V4 ladder + header anchors, FF5 refused); ROM-vs-snapshot model equality (998 events, 0 differences); export + exact note/tempo re-import; byte-identity of driver/zero page/sample dir/sample bank/DSP; echo trust both ways; capacity refusal + 8-channel cut | **73 checks, 0 failures**; corpus: **38 of 71 songs fit their snapshot region**, 33 refused with byte counts named |
+| `tests/spc_output_driver.cpp` (integration) | all three ids through `driver::outputDriverById()->encode()` exactly as the shell calls them: registered, base required, `OutputForm::SpcSnapshot`, container size, title, base PC survives, output re-imports to the same tracks/notes | **46 checks, 0 failures** (FF4 8t/873n, FF5 8t/1600n, FF6 8t/657n) |
+| Full suite | `ctest --test-dir build-lead -j 8` | **109/109 passed, 0 failed** |
+
+### 6.2 The shipped path, measured end to end
+
+* **FF5 song → `.spc` with no flags.** `--spc "FF5SNES/101 Ahead on our Way.spc" --export-psf <out>.spc`:
+  exit 0, **65,920-byte** file, report `driver=ff5 form=spc`, `events: converted=1346 dropped=2`, base
+  "the loaded snapshot (66,156 bytes)". Re-opening the exported file gives **8 tracks / 1,600 notes**, the
+  same counts as the source (the per-note equality is the FF5 gate's assertion, not inferred from totals).
+* **A 13-track FF7 song → the FF5 writer with `--driver-base`.** Exit 0, 65,920-byte file, report
+  "8 track(s), 238 note(s)", **"5 track(s) dropped: the SNES S-DSP has eight voices and this song has
+  more"** plus 12 events dropped by named class — the user's "only take the first 8 tracks", with the loss
+  counted rather than silent. A cross-system diagnostic names that the snapshot's sample slots may not
+  match another bank's instruments.
+* **An explicit base is honoured**: `--spc <FF5 song> --output-driver ff4 --driver-base "FF4SNES/01 The
+  Prelude.spc"` reaches the FF4 writer (the pre-encoder refusal was replaced by the real message chain).
+
+### 6.3 The UI, looked at
+
+`shots/round87/ff7-song-ff5-target.png` — an FF7 song with the FF5 target: `ARAM SNES/SFC 487K / 64K
+(761%)` with the used figure and percentage red and the limit normal, and VU strips 9–24 red while 1–8
+stay grey. `shots/round87/export-limit.png` — the warning modal: "Cannot export this song as it is", the
+8-channel/16-track sentence, the over-budget 487K/64K sentence, and the default-off consolidate option.
+`shots/ui-limits-*.png` (ui-limits workstream) add the real `.spc` load path, the Songs-tab card and the
+yellow near-limit state. The Echo rename is looked at in `shots/final_en/reverb.png` / `final_ja/reverb.png`
+("Echo preset" / "エコー プリセット").
+
+### 6.4 Honest limits
+
+1. **Structural validity and re-importability only — no emulator playback was launched** (AGENTS.md §7: a
+   SmartScreen prompt needs a human). The claim is that the exported file is a valid snapshot of the same
+   driver whose song re-imports exactly; whether an emulator resumes it identically is not claimed.
+2. **The base must be the user's own snapshot of the same game**, and `wantsDriverBase()` enforces it. The
+   `.spc` open route exists for FF5 only; FF4 and FF6 snapshots are still refused by the Open card (FF4 by
+   name, to avoid decoding without a song table; FF6 because there is no snapshot import path). An FF4/FF6
+   song opened from its ROM therefore needs its own `.spc` chosen in the export dialog (`--driver-base`
+   headlessly). Enabling FF4/FF6 `.spc` import is the obvious next reachability step and is not done here.
+3. **Raw byte fidelity is low and reported, not gated.** The encoders reconstruct from the converted model,
+   so prologue/ordering differ (FF5: e.g. 1,714 of 1,746 bytes differ; FF4 command-aligned 95.8%/85.2%,
+   positional 4.7%/5.8%). What is asserted is exact note/tempo re-import and byte-identity of every region
+   the writer must not touch.
+4. **FF6 corpus fit is 38 of 71** (songs with an `ff6-*.spc` fixture); 33 refuse with the byte counts named,
+   30 of them because the importer unrolls counted loops into bodies that are not replay-safe (slur/legato
+   state, `$F5` breaks, differing passes). Nothing is silently truncated; a refusal names bytes.
+5. **FF5 loops are re-compressed** (the importer's unrolling is inverted) where the repeated passes are byte-
+   equal; a loop whose boundary crosses an FF7 slur span is left linear and said so.
+6. **The SNES echo trust rule**: a model whose `SnesEchoState.source` is a SNAPSHOT capture is written into
+   the exported DSP block; a model whose state is corpus defaults (the FF4/FF6 ROM paths and FF5's shipped
+   converter) makes the writer KEEP the base snapshot's whole DSP block and say why — a default EFB/FIR
+   never overwrites the user's measured echo. The FIR is the weakest parameter on non-snapshot paths.
+7. **The exported file is the 0x10180-byte container**; a base file's extended ID666 (xid6) trailer is not
+   carried.
+8. **Program space**: the converters keep the game's own program numbers when no mapping was applied; a
+   model imported through the mapping modal carries FF7 numbers and the shell passes the inverse map via
+   `OutputRequest::programMap`. A cross-system export (FF7 song → FF5 writer) has no such map and warns.
+9. **Echo FIR order**: `SnesEchoState::fir[0]` is register `$0F` (`docs/31` §2 prints "coeff 7..0"); the
+   shared reader fills it in register order and the tests pin it.

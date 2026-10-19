@@ -75,7 +75,10 @@ const char* effectKindName(EffectKind kind) {
     case EffectKind::TremoloDepth:
       return "Tremolo";
     case EffectKind::ReverbDepth:
-      return "Reverb";
+      // THE EFFECT'S NAME ON SCREEN IS "ECHO" (the user, 2026-10-18: "All UI elements that mention
+      // Reverb should turn into Echo"). The enum keeps its historical name because the model and the wire
+      // format call the PS1 opcode family reverb; only the LABEL the rack shows changes.
+      return "Echo";
     case EffectKind::PanLfo:
       return "Pan LFO";
     case EffectKind::Velocity:

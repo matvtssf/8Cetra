@@ -1,0 +1,545 @@
+// Akao Sequencer — the SNES S-DSP ECHO unit (the effect FF4/FF5/FF6 songs carry).
+//
+// The user, 2026-10-18: "All UI elements that mention 'Reverb' should turn into 'Echo' (with jp locale).
+// We will have to start supporting SNES echo too in place of reverb." The rename is a locale change; this
+// file is the evidence that the EFFECT behind it is the hardware's, not a renamed PS1 preset.
+//
+// WHAT IS CHECKED, AND WHY EACH CHECK IS FALSIFIABLE:
+//
+//   [1] configure()/inert: an absent state must make the unit silent, because presence is the ONE thing
+//       that selects the S-DSP path (the model field, no shell switch).
+//   [2] the DELAY LENGTH: an impulse must come out exactly EDL*512 samples later at the DSP's 32 kHz.
+//       A wrong EDL unit (2048, or 16 ms read as 16 samples) moves the peak, and a bypassed processor
+//       would put energy at sample 0.
+//   [3] the FIR TAP ORDER: FIR[0] multiplies the OLDEST echo sample and FIR[7] the newest, so the
+//       documented 0x7F-at-tap-0 "identity" filter peaks seven samples AFTER the delay, while 0x7F at
+//       tap 7 peaks ON it. Reversing the coefficients passes a shape test that only checks magnitude,
+//       and fails here.
+//   [4] the FIR SHAPE: an impulse through a ramp of coefficients must produce eight consecutive
+//       echoes whose amplitudes follow the coefficients ratio, not a single scaled copy.
+//   [5] the FEEDBACK: each repeat must be quieter by (127/128)*(EFB/128), the documented feedback law.
+//   [6] STABILITY AT EFB=127: the loop gain is below one, so both an impulse and a constant full-scale
+//       input must stay bounded and decay, never NaN/Inf or unclamped growth.
+//   [7] EVOL=0 silences the wet path, and FLG's write-enable false does too - with an EVOL=127 control
+//       beside each, so neither check can pass because the processor was bypassed.
+//   [8] 44.1 kHz HOST RATE: the 32 kHz unit is stepped fractionally, so the same EDL must appear at
+//       2560 * 44100/32000 = 3528 host samples.
+//   [9] PLAYER-LEVEL: a synthetic Sequence with `snesEcho.present` must render DIFFERENTLY from the same
+//       song without it (echo tail after the note-off, decaying), while an EVOL=0 or FLG-disabled model
+//       must render byte-identically to no effect at all. That last pair is the negative control for
+//       "the processor was bypassed / the wrong thing was switched on".
+//
+// The arithmetic and its sources are documented in `core/include/akseq/chip/snes_echo.h`. Fixture-free:
+// the sequence in [9] is hand-built, and every other check is a synthetic impulse.
+
+#include "akseq/chip/snes_echo.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/play/player.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+namespace {
+
+using akseq::chip::SnesEcho;
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::SnesEchoState;
+using akseq::codec::akao::Track;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+// A whole file as bytes, for the fixture-backed half of check [10]. An absent fixture is reported
+// explicitly there; the rest of this test is synthetic and never depends on one.
+std::vector<std::uint8_t> readFixture(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                   std::istreambuf_iterator<char>());
+}
+
+constexpr double kDspRate = akseq::chip::kSnesEchoRate;
+constexpr std::size_t kEdlSamples = akseq::chip::kSnesEchoSamplesPerEdl;
+
+SnesEchoState echoState(int edl, int feedback, int volume,
+                        std::array<std::uint8_t, 8> fir, bool enabled = true) {
+  SnesEchoState state;
+  state.present = true;
+  state.delay = static_cast<std::uint8_t>(edl);
+  state.feedback = static_cast<std::uint8_t>(feedback);
+  state.volume = static_cast<std::uint8_t>(volume);
+  state.fir = fir;
+  state.routingMask = 0xFF;  // every voice sends; the Player-level check uses a real 0xC2
+  state.enabled = enabled;
+  state.source = "snes_echo test";
+  return state;
+}
+
+// The all-zero filter with one tap: `0x7F` is unity in the S-DSP's 1.7 fixed point, so a test that
+// isolates one tap sees a clean delayed copy rather than a coloured one.
+std::array<std::uint8_t, 8> oneTap(std::size_t index) {
+  std::array<std::uint8_t, 8> fir{};
+  fir[index] = 0x7F;
+  return fir;
+}
+
+// Feed one impulse and collect the WET return (the unit's output only, no dry signal).
+std::vector<float> impulseResponse(SnesEcho& echo, float amplitude, std::size_t frames) {
+  std::vector<float> wet(frames, 0.0f);
+  for (std::size_t f = 0; f < frames; ++f) {
+    const float in = f == 0 ? amplitude : 0.0f;
+    float left = 0.0f;
+    float right = 0.0f;
+    echo.process(in, in, &left, &right);
+    wet[f] = left;
+  }
+  return wet;
+}
+
+std::size_t firstNonZero(const std::vector<float>& values, float threshold = 1.0e-6f) {
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (std::fabs(values[i]) > threshold) return i;
+  }
+  return values.size();
+}
+
+float peakAbs(const std::vector<float>& values, std::size_t begin, std::size_t end) {
+  float peak = 0.0f;
+  for (std::size_t i = begin; i < end && i < values.size(); ++i) {
+    peak = std::max(peak, std::fabs(values[i]));
+  }
+  return peak;
+}
+
+// The energy of a window, so a decay can be asserted on audio rather than on one sample.
+double windowRms(const std::vector<float>& values, std::size_t begin, std::size_t end) {
+  double sum = 0.0;
+  std::size_t n = 0;
+  for (std::size_t i = begin; i < end && i < values.size(); ++i) {
+    sum += static_cast<double>(values[i]) * static_cast<double>(values[i]);
+    ++n;
+  }
+  return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
+}
+
+double pcmRms(const std::vector<std::int16_t>& pcm, std::size_t frameBegin, std::size_t frameEnd) {
+  const std::size_t samples = pcm.size() / 2;
+  const std::size_t end = std::min(frameEnd, samples);
+  double sum = 0.0;
+  std::size_t n = 0;
+  for (std::size_t frame = frameBegin; frame < end; ++frame) {
+    for (std::size_t side = 0; side < 2; ++side) {
+      const double v = static_cast<double>(pcm[frame * 2 + side]) / 32768.0;
+      sum += v * v;
+      ++n;
+    }
+  }
+  return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
+}
+
+// ---- the Player-level sequence ----------------------------------------------------------------
+// One track that turns its own echo send on (`0xC2` is the SNES converters' spelling of `$EA`) and plays
+// four short notes. 48 ticks per quarter, one tick per 1/96 s at the default 120 BPM: the song's last
+// note-off lands at tick 96 = 1.0 s, so a 2 s render leaves a second to hear the echo alone.
+Event control(std::uint32_t offset, std::uint8_t opcode, std::int32_t tick) {
+  Event event;
+  event.offset = offset;
+  event.opcode = opcode;
+  event.operandBytes = 0;
+  event.category = Category::Control;
+  event.mnemonic = "Control";
+  event.tick = tick;
+  return event;
+}
+
+Sequence echoSequence(const SnesEchoState& state) {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 8192;
+  seq.size = 8192 - 0x10;
+  // No PSX preset: the echo path must stand on `snesEcho` alone, and the dry reference has no reverb.
+  seq.reverbType = 0;
+  seq.snesEcho = state;
+  Track track;
+  track.offset = 0x20;
+  std::uint32_t offset = 0x20;
+  track.events.push_back(control(offset++, 0xC2, 0));  // echo send on for this track
+  for (int i = 0; i < 4; ++i) {
+    Event note;
+    note.offset = offset++;
+    note.opcode = 0x0B;
+    note.category = Category::Note;
+    note.mnemonic = "Note";
+    note.tick = i * 24;
+    note.duration = 24;
+    note.deltaTime = 24;
+    note.key = 60 + i * 2;
+    track.events.push_back(note);
+  }
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+  return seq;
+}
+
+std::vector<std::int16_t> renderPcm(const Sequence& seq, std::size_t frames) {
+  akseq::play::PlayerOptions options;
+  options.sampleRate = static_cast<unsigned>(kDspRate);  // the S-DSP's own rate keeps the echo steps exact
+  options.playbackSeconds = 0.0;
+  options.fadeSeconds = 0.0;
+  akseq::play::Player player(seq, options);
+  std::vector<std::int16_t> pcm(frames * 2, 0);
+  player.render(pcm.data(), frames);
+  return pcm;
+}
+
+std::size_t differingSamples(const std::vector<std::int16_t>& a, const std::vector<std::int16_t>& b) {
+  std::size_t n = 0;
+  for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+    if (a[i] != b[i]) ++n;
+  }
+  return n;
+}
+
+int peakPcm(const std::vector<std::int16_t>& pcm) {
+  int peak = 0;
+  for (const std::int16_t v : pcm) peak = std::max(peak, std::abs(static_cast<int>(v)));
+  return peak;
+}
+
+}  // namespace
+
+int main() {
+  std::printf("snes_echo: the S-DSP echo unit, its impulse response and its Player integration\n");
+
+  std::printf("[1] an absent state is inert\n");
+  {
+    SnesEcho echo;
+    SnesEchoState state = echoState(5, 70, 127, oneTap(7));
+    state.present = false;
+    check(!echo.configure(state, kDspRate), "configure() reports that the unit is not present");
+    check(!echo.present(), "present() is false");
+    float left = 0.5f;
+    float right = 0.5f;
+    echo.process(0.5f, 0.5f, &left, &right);
+    check(left == 0.0f && right == 0.0f, "an absent unit returns silence");
+  }
+
+  std::printf("[2] the impulse arrives exactly EDL*512 samples later\n");
+  {
+    // FIR[7] is the newest echo sample, so this filter passes the delayed copy with no tap latency and
+    // the first non-zero wet sample IS the delay line's length.
+    SnesEcho echo;
+    check(echo.configure(echoState(5, 0, 127, oneTap(7)), kDspRate), "configure() accepts a present state");
+    check(echo.delaySamples() == 5 * kEdlSamples, "delaySamples() is EDL*512");
+    const std::size_t frames = echo.delaySamples() + 64;
+    const std::vector<float> wet = impulseResponse(echo, 0.5f, frames);
+    const std::size_t first = firstNonZero(wet);
+    check(first == 5 * kEdlSamples, "the first non-zero wet sample is 2560 (EDL=5 at 32 kHz), got " +
+                                        std::to_string(first));
+    check(peakAbs(wet, 0, 5 * kEdlSamples) == 0.0f, "nothing comes out before the delay line has filled");
+    // Unity tap: 0.5 * 127/128 (FIR) * 127/128 (EVOL), so a little under 0.5 - not 0 (bypassed) and not
+    // 2x (a SAR-6-only reading of the coefficient normalisation).
+    const float peak = peakAbs(wet, 5 * kEdlSamples, frames);
+    check(peak > 0.4f && peak < 0.53f, "the delayed copy is near unity, got " + std::to_string(peak));
+  }
+
+  std::printf("[3] the FIR tap order: FIR[0] is the OLDEST sample, FIR[7] the newest\n");
+  {
+    SnesEcho echo;
+    check(echo.configure(echoState(5, 0, 127, oneTap(0)), kDspRate), "configure() for a tap-0 filter");
+    const std::size_t frames = echo.delaySamples() + 64;
+    const std::vector<float> wet = impulseResponse(echo, 0.5f, frames);
+    // The identity preset is `7F 00 ...`: FIR[0] multiplies the value read seven steps ago, so the peak
+    // sits at delay + 7. A reversed coefficient order would put it at delay + 0.
+    check(firstNonZero(wet) == 5 * kEdlSamples + 7,
+          "tap 0 (oldest) peaks seven samples after the delay, got " +
+              std::to_string(firstNonZero(wet)));
+    check(peakAbs(wet, 5 * kEdlSamples, 5 * kEdlSamples + 7) == 0.0f,
+          "the samples between the delay and the tap's own position are silent");
+  }
+
+  std::printf("[4] the eight taps shape eight consecutive echoes\n");
+  {
+    // Coeffs 8,16,...,64. Output sample delay+j follows FIR[7-j], so the echo train must DECREASE in
+    // exactly that ratio - a single scaled copy would not produce eight distinct samples at all.
+    const std::array<std::uint8_t, 8> fir = {8, 16, 24, 32, 40, 48, 56, 64};
+    SnesEcho echo;
+    check(echo.configure(echoState(5, 0, 127, fir), kDspRate), "configure() for the ramp filter");
+    const std::size_t delay = echo.delaySamples();
+    const std::vector<float> wet = impulseResponse(echo, 0.5f, delay + 32);
+    const float first = peakAbs(wet, delay, delay + 1);
+    const float last = peakAbs(wet, delay + 7, delay + 8);
+    check(first > 0.0f && last > 0.0f, "both ends of the filter respond");
+    check(first > last * 6.0f && first < last * 10.0f,
+          "the echo train is 64/8 = 8x from first to last, got " + std::to_string(first / last));
+    bool monotone = true;
+    for (std::size_t j = 1; j < 8; ++j) {
+      if (std::fabs(wet[delay + j]) > std::fabs(wet[delay + j - 1]) + 1.0e-6f) monotone = false;
+    }
+    check(monotone, "the eight echoes decrease with the coefficient they belong to");
+    check(firstNonZero(wet) == delay && firstNonZero(wet) > 0,
+          "the echo train starts at the delay line's own length");
+  }
+
+  std::printf("[5] feedback: each repeat is (127/128)*(EFB/128) of the one before\n");
+  {
+    const int efb = 64;
+    SnesEcho echo;
+    check(echo.configure(echoState(2, efb, 127, oneTap(7)), kDspRate), "configure() with feedback");
+    const std::size_t delay = echo.delaySamples();  // 1024 samples
+    const std::vector<float> wet = impulseResponse(echo, 0.5f, delay * 5);
+    const double expected = (127.0 / 128.0) * (static_cast<double>(efb) / 128.0);
+    const float p1 = peakAbs(wet, delay, delay * 2);
+    const float p2 = peakAbs(wet, delay * 2, delay * 3);
+    const float p3 = peakAbs(wet, delay * 3, delay * 4);
+    check(p1 > 0.0f && p2 > 0.0f && p3 > 0.0f, "at least three repeats are present");
+    const double ratio = static_cast<double>(p2) / static_cast<double>(p1);
+    check(std::fabs(ratio - expected) < 0.01,
+          "the decay ratio is the documented feedback law, expected 0.496, got " + std::to_string(ratio));
+    check(p3 < p2 && p2 < p1, "the repeats decay monotonically");
+  }
+
+  std::printf("[6] EFB=127 is stable, on an impulse and on a sustained input\n");
+  {
+    SnesEcho echo;
+    check(echo.configure(echoState(2, 127, 127, oneTap(7)), kDspRate), "configure() at maximum feedback");
+    const std::size_t delay = echo.delaySamples();
+    const std::vector<float> wet = impulseResponse(echo, 0.9f, delay * 12);
+    bool finite = true;
+    bool bounded = true;
+    for (const float v : wet) {
+      if (!std::isfinite(v)) finite = false;
+      if (std::fabs(v) > 1.0f) bounded = false;
+    }
+    check(finite, "every impulse-response sample is finite at EFB=127");
+    check(bounded, "every impulse-response sample stays within full scale at EFB=127");
+    const float early = peakAbs(wet, delay, delay * 2);
+    const float late = peakAbs(wet, delay * 10, delay * 12);
+    // At EFB=127 the loop gain is (127/128)^2 = 0.9846, so the tail decays SLOWLY - about 15% over ten
+    // repeats, which is the hardware behaviour rather than a fault. What must hold is that it decays at
+    // all and stays bounded; a wrapping (rather than clamped) feedback adder grows instead.
+    check(late > 0.0f && late < early * 0.95f, "the tail decays rather than growing (early " +
+                                                  std::to_string(early) + ", late " +
+                                                  std::to_string(late) + ")");
+
+    // A sustained full-scale send is the case a wrapping feedback adder can turn into an oscillator:
+    // run two seconds of it, then release, and require both boundedness and a real decay.
+    SnesEcho sustained;
+    check(sustained.configure(echoState(2, 127, 127, oneTap(7)), kDspRate), "configure() for the stress run");
+    const std::size_t stressFrames = static_cast<std::size_t>(kDspRate) * 2;
+    std::vector<float> out(stressFrames, 0.0f);
+    for (std::size_t f = 0; f < stressFrames; ++f) {
+      float left = 0.0f;
+      float right = 0.0f;
+      sustained.process(0.9f, -0.9f, &left, &right);
+      out[f] = left;
+    }
+    bool stressBounded = true;
+    for (const float v : out) {
+      if (!std::isfinite(v) || std::fabs(v) > 1.0f) stressBounded = false;
+    }
+    check(stressBounded, "a sustained full-scale send stays bounded at EFB=127");
+    const double driven = windowRms(out, stressFrames / 2, stressFrames);
+    check(driven > 0.01, "the stress run actually produced echo energy, got " + std::to_string(driven));
+    // TWO SECONDS OF SILENCE after the drive, then compare its first half-second with its last: at the
+    // EFB=127 loop gain the decay is slow but a genuine one (0.9846 per 80 ms pass), so the two windows
+    // differ by about 0.45x. A holding oscillator would show equal RMS and a wrapping adder would grow.
+    const std::size_t releaseFrames = static_cast<std::size_t>(kDspRate) * 2;
+    std::vector<float> release(releaseFrames, 0.0f);
+    for (std::size_t f = 0; f < releaseFrames; ++f) {
+      float left = 0.0f;
+      float right = 0.0f;
+      sustained.process(0.0f, 0.0f, &left, &right);
+      release[f] = left;
+    }
+    bool releaseFinite = true;
+    for (const float v : release) {
+      if (!std::isfinite(v) || std::fabs(v) > 1.0f) releaseFinite = false;
+    }
+    check(releaseFinite, "the release after a sustained full-scale drive stays finite and bounded");
+    const double firstRelease = windowRms(release, 0, 16000);                            // 0..0.5 s
+    const double lastRelease = windowRms(release, releaseFrames - 16000, releaseFrames);  // 1.5..2 s
+    check(lastRelease < firstRelease * 0.95,
+          "the sustained echo decays once the input stops (" + std::to_string(lastRelease) +
+              " below " + std::to_string(firstRelease) + ")");
+  }
+
+  std::printf("[7] EVOL=0 and FLG-disabled silence the wet path; the controls do not\n");
+  {
+    SnesEcho zeroVolume;
+    check(zeroVolume.configure(echoState(5, 70, 0, oneTap(7)), kDspRate), "configure() with EVOL=0");
+    const std::vector<float> silent =
+        impulseResponse(zeroVolume, 0.5f, zeroVolume.delaySamples() + 64);
+    check(firstNonZero(silent) == silent.size(), "EVOL=0 produces no wet output at all");
+
+    SnesEcho control;
+    check(control.configure(echoState(5, 70, 127, oneTap(7)), kDspRate), "configure() as the EVOL=127 control");
+    const std::vector<float> audible = impulseResponse(control, 0.5f, control.delaySamples() + 64);
+    check(firstNonZero(audible) == control.delaySamples(),
+          "the EVOL=127 control DOES produce the echo, so the silence above is real");
+
+    SnesEcho disabled;
+    check(disabled.configure(echoState(5, 70, 127, oneTap(7), /*enabled=*/false), kDspRate),
+          "configure() with the FLG write-enable clear");
+    const std::vector<float> muted = impulseResponse(disabled, 0.5f, disabled.delaySamples() + 64);
+    check(firstNonZero(muted) == muted.size(), "a disabled echo writes nothing and returns silence");
+  }
+
+  std::printf("[8] the 32 kHz unit is stepped at the host rate\n");
+  {
+    SnesEcho echo;
+    check(echo.configure(echoState(5, 0, 127, oneTap(7)), 44100.0), "configure() at 44.1 kHz");
+    check(echo.delaySamples() == 5 * kEdlSamples, "the DSP-side delay is still 2560 samples");
+    const std::size_t expected = static_cast<std::size_t>(5.0 * kEdlSamples * 44100.0 / kDspRate + 0.5);
+    const std::vector<float> wet = impulseResponse(echo, 0.5f, expected + 100);
+    const std::size_t first = firstNonZero(wet);
+    check(first + 3 >= expected && first <= expected + 3,
+          "80 ms of DSP delay appears at " + std::to_string(expected) +
+              " host samples, got " + std::to_string(first));
+  }
+
+  std::printf("[9] Player: the model field ALONE switches the S-DSP echo on\n");
+  {
+    const std::size_t frames = static_cast<std::size_t>(kDspRate) * 2;  // 2 s: music to 1 s, tail after
+    const std::size_t half = frames / 2;
+
+    SnesEchoState state = echoState(5, 90, 127, oneTap(7));
+    const std::vector<std::int16_t> dry = renderPcm(echoSequence(SnesEchoState{}), frames);
+    const std::vector<std::int16_t> echo = renderPcm(echoSequence(state), frames);
+    check(peakPcm(dry) > 1000, "the dry reference is audible (peak " + std::to_string(peakPcm(dry)) + ")");
+    check(peakPcm(echo) > 1000, "the echo render is audible (peak " + std::to_string(peakPcm(echo)) + ")");
+    const std::size_t differ = differingSamples(dry, echo);
+    check(differ > 1000, "the echo render differs from the same song without the model (differing samples " +
+                             std::to_string(differ) + ")");
+
+    // The echo must outlast the notes and decay. Windows are output frames at 32 kHz.
+    const double echoEarly = pcmRms(echo, half + 1000, half + 3000);        // 1.03..1.09 s
+    const double echoLate = pcmRms(echo, half + 6000, half + 8000);         // 1.19..1.25 s
+    const auto diffWindowRms = [&](std::size_t begin, std::size_t end) {
+      double sum = 0.0;
+      std::size_t n = 0;
+      for (std::size_t frame = begin; frame < end && frame * 2 + 1 < echo.size(); ++frame) {
+        const double l = (static_cast<double>(echo[frame * 2]) - dry[frame * 2]) / 32768.0;
+        const double r = (static_cast<double>(echo[frame * 2 + 1]) - dry[frame * 2 + 1]) / 32768.0;
+        sum += l * l + r * r;
+        n += 2;
+      }
+      return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
+    };
+    std::printf("  [9] measured: peak dry=%d echo=%d; music-window rms dry=%.5f echo=%.5f diff=%.5f; "
+                "late-window rms dry=%.5f echo=%.5f diff=%.5f; echo decay first=%.5f second=%.5f; differ=%zu\n",
+                peakPcm(dry), peakPcm(echo), pcmRms(dry, 6400, 12800), pcmRms(echo, 6400, 12800),
+                diffWindowRms(6400, 12800), pcmRms(dry, half + 1000, half + 3000), echoEarly,
+                diffWindowRms(half + 1000, half + 3000), echoEarly, echoLate, differ);
+    // THE ECHO ADDS ENERGY OVERALL, but a single window is allowed to phase-cancel: the wet is a delayed
+    // copy, so against a decaying periodic release it can be ~147 degrees out of phase (MEASURED: wet RMS
+    // 0.085 in this window against dry 0.080 produced a total of 0.047). The invariant that cannot be
+    // faked by interference is the whole-render energy and the PEAK: the render was 11,531 against the
+    // dry 6,045, i.e. 1.9x. That is the "the effect is actually switched on" check.
+    const double dryTotal = pcmRms(dry, 0, frames);
+    const double echoTotal = pcmRms(echo, 0, frames);
+    check(peakPcm(echo) > peakPcm(dry) * 13 / 10,
+          "the echo raises the render's peak (" + std::to_string(peakPcm(echo)) + " against " +
+              std::to_string(peakPcm(dry)) + ")");
+    check(echoTotal > dryTotal * 1.1,
+          "the echo raises the whole render's energy (" + std::to_string(echoTotal) + " against " +
+              std::to_string(dryTotal) + ")");
+    check(echoLate < echoEarly, "the echo tail decays (" + std::to_string(echoLate) + " below " +
+                                    std::to_string(echoEarly) + ")");
+    check(echoLate > 0.0005, "the tail is still measurable a quarter of a second later, got " +
+                                 std::to_string(echoLate));
+
+    // THE NEGATIVE CONTROLS: a model that is present but silent (EVOL=0) and one whose FLG write-enable
+    // is clear must render EXACTLY the dry reference. If the Player had switched the effect on by
+    // guessing - or forgot to honour the volume/enable fields - these differ.
+    SnesEchoState zeroVolume = state;
+    zeroVolume.volume = 0;
+    const std::vector<std::int16_t> silent = renderPcm(echoSequence(zeroVolume), frames);
+    check(differingSamples(dry, silent) == 0, "EVOL=0 renders byte-identically to no effect");
+    SnesEchoState disabled = state;
+    disabled.enabled = false;
+    const std::vector<std::int16_t> flgOff = renderPcm(echoSequence(disabled), frames);
+    check(differingSamples(dry, flgOff) == 0, "an FLG-disabled model renders byte-identically to no effect");
+  }
+
+  std::printf("[10] the importers carry a real snapshot's registers into Sequence::snesEcho\n");
+  {
+    // THE SNAPSHOT PATH IS THE ONE THAT CAN BE EXACT, and this is where it is measured: a real `.spc`
+    // decoded through the real importer must land the file's own DSP registers on the model. The
+    // expected values are read HERE from the file's raw DSP block (`.spc` = header, 64 KiB ARAM, then
+    // the 128 registers at 0x10100), not from the constants the implementation uses.
+    const auto checkSnapshot = [](const char* driver, const std::vector<std::uint8_t>& spc,
+                                  const akseq::codec::akao::SnesEchoState& echo) {
+      if (spc.size() < static_cast<std::size_t>(0x10100) + 0x80) {
+        std::printf("  %s fixture unavailable: the snapshot half of [10] is skipped, the rest of this "
+                    "test never skips\n", driver);
+        return;
+      }
+      const std::uint8_t* dsp = spc.data() + 0x10100;
+      check(echo.present, std::string(driver) + " sets snesEcho.present");
+      check(echo.delay == (dsp[0x7D] & 0x0Fu), std::string(driver) + " delay is the snapshot's EDL ($7D)");
+      check(echo.feedback == dsp[0x0D], std::string(driver) + " feedback is the snapshot's EFB ($0D)");
+      check(echo.volume == std::max(dsp[0x2C] & 0x7F, dsp[0x3C] & 0x7F),
+            std::string(driver) + " volume is the snapshot's EVOL ($2C/$3C)");
+      bool firMatches = true;
+      for (std::size_t tap = 0; tap < 8; ++tap) {
+        if (echo.fir[tap] != dsp[0x0F + tap * 0x10]) firMatches = false;
+      }
+      check(firMatches, std::string(driver) + " FIR taps are $0F..$7F");
+      check(echo.routingMask == dsp[0x4D], std::string(driver) + " routing mask is EON ($4D)");
+      check(echo.enabled == ((dsp[0x6C] & 0x20u) == 0u),
+            std::string(driver) + " enabled is FLG bit 5 clear");
+      check(!echo.source.empty(), std::string(driver) + " source string is set");
+    };
+    const auto ff4 = readFixture(std::string(AKSEQ_FF4_DIR) + "/01 The Prelude.spc");
+    if (ff4.size() >= static_cast<std::size_t>(0x10100) + 0x80) {
+      const auto decoded = akseq::codec::snes::decodeSpcToFf7(
+          ff4, akseq::codec::snes::SnesConvertOptions{});
+      check(decoded.ok(), "FF4 decodeSpcToFf7 accepts a real .spc snapshot");
+      if (decoded.ok()) checkSnapshot("FF4", ff4, decoded.value.snesEcho);
+      if (decoded.ok()) {
+        check(decoded.value.snesEcho.delay == 5 && decoded.value.snesEcho.feedback == 85 &&
+                  decoded.value.snesEcho.volume == 35,
+              "the FF4 corpus fixture decodes to EDL 5 / EFB 85 / EVOL 35 (the docs/31 measurements)");
+      }
+    } else {
+      std::printf("  FF4 fixture unavailable: the snapshot half of [10] is skipped, the rest of this "
+                  "test never skips\n");
+    }
+    const auto ff5 = readFixture(std::string(AKSEQ_FF5_DIR) + "/101 Ahead on our Way.spc");
+    if (ff5.size() >= static_cast<std::size_t>(0x10100) + 0x80) {
+      const auto decoded = akseq::codec::snes::decodeFf5SpcToFf7(
+          ff5, akseq::codec::snes::Ff5ConvertOptions{});
+      check(decoded.ok(), "FF5 decodeFf5SpcToFf7 accepts a real .spc snapshot");
+      if (decoded.ok()) checkSnapshot("FF5", ff5, decoded.value.snesEcho);
+      if (decoded.ok()) {
+        check(decoded.value.snesEcho.delay == 5,
+              "the FF5 corpus fixture decodes to EDL 5 = 80 ms (docs/44 section 5.2.1)");
+      }
+    } else {
+      std::printf("  FF5 fixture unavailable: the snapshot half of [10] is skipped, the rest of this "
+                  "test never skips\n");
+    }
+  }
+
+  std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

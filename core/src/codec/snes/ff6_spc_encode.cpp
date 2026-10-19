@@ -28,6 +28,7 @@
 #include "akseq/codec/snes/ff6_spc_encode.h"
 
 #include "akseq/chip/psx_reverb.h"
+#include "akseq/chip/snes_echo.h"  // the one snapshot-DSP echo reader, shared with the FF4/FF5 importers
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // the docs/46 ADSR tables, inverted here
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
@@ -328,20 +329,1289 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
 
 base::Result<akao::Sequence> decodeFf6SpcToFf7(const SpcSnapshot& snapshot,
                                                const Ff6ConvertOptions& options) {
-  return decodeFf6AramSongToFf7(snapshot.aram(), options);
+  auto converted = decodeFf6AramSongToFf7(snapshot.aram(), options);
+  if (!converted.ok()) return converted;
+  // THE SONG'S OWN S-DSP ECHO REGISTERS, from the 128-byte block this container has and the bare-ARAM
+  // entry point does not. This is the EXACT provenance the exporter trusts (its source does not begin
+  // "FF6 converter:"), so exporting a snapshot-imported song writes that song's measured echo rather
+  // than the ROM path's corpus defaults. The shared reader in `chip/snes_echo.h` is the one place the
+  // register addresses live, so this cannot disagree with the FF4/FF5 importers.
+  converted.value.snesEcho = chip::snesEchoStateFromDsp(
+      snapshot.dsp(), "FF6 snapshot DSP registers (docs/50 sections 9.2-9.3)");
+  return converted;
 }
 
-// --- the encoder (skeleton; the bytecode writer follows in the next increment) ------------------
+// --- the encoder -------------------------------------------------------------------------------
+//
+// THE INVERSE OF THE IMPORTER, IN ONE PLACE. `akao_snes_v4_convert.cpp` turns a V4 stream into the
+// FF7-shaped model and counts every loss; this turns the model back. The pairs, each established from
+// the driver's own bytes rather than from the opcode names (docs/49 section 4, docs/77 section 5.6):
+//
+//   model (FF7)                        V4 command
+//   Note / Tie / Rest (deltaTime)      $00-$A7 / $A8-$B5 / $B6-$C3 -- ONE byte per sounding span
+//   0xA5/A6/A7 Octave                  NOT emitted: the model's note keys are ABSOLUTE, and $D6 is
+//                                      derived from them (the octave events were the importer's
+//                                      notation, not the source's commands)
+//   0xC0/C1 Transpose                  $D9 / $DA (the note's pitch index is made relative to it)
+//   0xA1 ProgramChange                 $DC (model program -> sample slot through `options.programMap`)
+//   0xA8 Expression -> $C4             0xA9 ExpressionFade -> $C5
+//   0xAA Pan -> $C6                    0xAB PanFade -> $C7            0xA4 PitchSlide -> $C8
+//   0xB4/B5 Vibrato + depth -> $C9     (delay, DEPTH, RATE -- the driver's operand roles, measured in
+//                                      docs/49 section 14.3 and docs/50 section 2.1)
+//   0xB6 -> $CA                        0xB8/B9 Tremolo + depth -> $CB   0xBA -> $CC
+//   0xAD/0xAE/0xAF/0xB0/0xB1 Adsr      $DD / $DE / $DF / $E0 through the docs/46 tables INVERTED;
+//                                      0xB3 ResetAdsr -> $E1
+//   0xD8 Tuning -> $DB                 (inverse of the driver's register-addend law)
+//   0xA3 Volume (master) -> $F4        0xEA ReverbDepth -> $F2 EchoVolume (see the note below)
+//   0xC2/C3 Reverb on/off -> $D4/$D5   (per-voice EON routing, Rule E-1)
+//   0xC6/C7 PitchMod -> $D2/$D3        0xC4/C5 Noise -> $D0/$D1       0xAC NoiseClock -> $CF
+//   0xCC/CD Slur -> $E4/$E5 (REAL in V4, docs/55)   0xD0/D1 Legato -> $E6/$E7
+//   0xE8 Tempo -> $F0                  0xE9 TempoFade -> $F1 (the period inverted through the same law)
+//   0xC8/0xC9 counted loop -> $E2/$E3  (V4's `$E2 n` plays the body n+1 times, so a model loop's pass
+//                                      count becomes the operand minus one)
+//   0xC8/0xCA infinite loop -> $F6      (the back-edge is FF6's own loop; the operand is the model
+//                                      event the loop returns to, resolved after layout)
+//   0xF0/0xF1 loop branch/break -> $F5 (count + resolved destination)
+//   0xEE Jump -> $F6                   0xA0 End / end of the event list -> $EB
+//
+// WHAT IS NOT EMITTED, each counted in the result's diagnostics:
+//   * $FC CpuControlledJump -- NEVER (docs/51: its destination is a bit the GAME CPU writes into
+//     dp $DD; emitting one would invent a decision the file does not contain). The model's
+//     `0xEF CpuConditionalJump` is dropped for the same reason.
+//   * the PlayStation-side commands the S-DSP has no counterpart for: release rate (FF6's release is
+//     the hardware's fixed exponential fall), envelope shape modes (the hardware's phases are the
+//     shape), FX depth fades, overlay/alternate voices, and drum mode (docs/49 section 10A: FF6 has no
+//     drum table; the program IS the sample).
+//   * 0xEA ReverbDepth is AMBIGUOUS in the model: it is what BOTH an FF6 `$F2 EchoVolume` site and the
+//     importer's PSX reverb-depth prologue become. The prologue is the tick-0 0xEA at the head of track
+//     0 and is dropped as the PSX artifact it is; every other site is inverted back to `$F2`.
+//
+// THE MODEL'S ADDRESSES ARE ONLY USED FOR BRANCH TARGETS. `Event::target` is an offset the FF7 decoder
+// computes, and the layout below maps it to the V4 byte the same model event becomes -- which is why the
+// layout is three passes (translate to items, lay them out, patch the destinations). The FF6 import path
+// never needs it: its loops are `$C8`/`$CA` and carry no destination.
+
+namespace {
+
+using codec::akao::Event;
+using codec::akao::Sequence;
+using codec::akao::Track;
+
+// The ladder's longest entry; no single V4 note byte can carry more ticks.
+constexpr int kFf6MaxLadderTicks = 192;
+constexpr std::uint8_t kV4EndOpcode = 0xEB;
+
+// THE LADDER THE ENCODER QUANTISES INTO, read from `ff6DocumentedConvertNoteLengths()` -- the same
+// fourteen values in the same INDEX order the importer splits from. Using the importer's exposure
+// rather than a second copy is what keeps "split" and "merge" the exact inverse of each other.
+bool ladderIndexForTicks(int ticks, int* index) noexcept {
+  const auto ladder = ff6DocumentedConvertNoteLengths();
+  for (std::size_t i = 0; i < ladder.size(); ++i) {
+    if (ladder[i] == ticks) {
+      if (index != nullptr) *index = static_cast<int>(i);
+      return true;
+    }
+  }
+  return false;
+}
+
+int nearestLadderIndex(int ticks) noexcept {
+  const auto ladder = ff6DocumentedConvertNoteLengths();
+  int best = 0;
+  int bestDiff = 0x7FFFFFFF;
+  for (std::size_t i = 0; i < ladder.size(); ++i) {
+    const int diff = std::abs(static_cast<int>(ladder[i]) - ticks);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = static_cast<int>(i);
+    }
+  }
+  return best;
+}
+
+// IS THIS TICKS COUNT ONE OF FF7'S ELEVEN LENGTHS? The importer can emit a single event only for those;
+// an FF6 length FF7 lacks (64, 72, 36) is always split in two, and that is what makes the split exactly
+// invertible below.
+bool isFf7Length(int ticks) noexcept {
+  const auto table = codec::akao::deltaTimeTable();
+  for (const std::uint16_t value : table) {
+    if (static_cast<int>(value) == ticks) return true;
+  }
+  return false;
+}
+
+// An FF6 ladder value FF7's table cannot hold: the only lengths `ff6SplitNoteLength` splits into two
+// events, and therefore the only totals the encoder may merge two model events back into.
+bool isFf6SplitLength(int ticks) noexcept {
+  int index = 0;
+  return ladderIndexForTicks(ticks, &index) && !isFf7Length(ticks);
+}
+
+// THE IMPORTER'S PER-SLOT ENVELOPE BLOCK, RECOGNISED SO IT CAN BE LEFT OUT. For every `$DC` the FF6
+// converter also emits the cartridge's per-program envelope from its generated slot table as the exact
+// eight-event run 0xAD,0xAE,0xAF,0xB1,0xB2,0xB7,0xBB,0xBF at the same tick. Three of those opcodes
+// (0xB2 release rate, 0xB7/0xBB/0xBF modes) are NOTHING the V4 driver's own commands ever produce, so
+// an eight-event run in that exact order immediately after a ProgramChange cannot be a source sequence;
+// it is the importer's oracle data. The snapshot ALREADY carries that envelope source -- ARAM `$1A80`,
+// which the driver loads at key-on (docs/49 section 14.5af) -- and the base IS the same song's capture,
+// so re-emitting the block would overwrite the song's own envelopes with an oracle copy and cost eight
+// bytes per program change (measured: it was what made 64 of 71 FF6 songs overflow their own snapshot).
+bool isSlotEnvelopeBlock(const std::vector<Event>& events, std::size_t at) noexcept {
+  static constexpr std::array<std::uint8_t, 8> kBlock{0xAD, 0xAE, 0xAF, 0xB1,
+                                                      0xB2, 0xB7, 0xBB, 0xBF};
+  if (at == 0 || at + kBlock.size() > events.size()) return false;
+  if (events[at - 1].opcode != 0xA1 || events[at - 1].tick != events[at].tick) return false;
+  for (std::size_t k = 0; k < kBlock.size(); ++k) {
+    if (events[at + k].opcode != kBlock[k] || events[at + k].tick != events[at].tick) return false;
+  }
+  return true;
+}
+
+// --- the counted-loop recompression -----------------------------------------------------------
+//
+// THE IMPORTER UNROLLS FF6'S `$E2`/`$E3` COUNTED LOOPS: its walk replays the body `count + 1` times, so
+// the FF7-shaped model holds that many copies of every note and command, and the loop's existence
+// survives only as track metadata. A writer that emits the unrolled copies literally produces a stream
+// many times the source's size -- MEASURED over the 71 corpus songs whose snapshot exists: 51 of the 59
+// region refusals had a counted loop, and e.g. `201 Terra` needed 3,584 bytes against its own 1,552.
+//
+// SO THE REPEATS ARE FOUND AND WRITTEN BACK AS `$E2` COUNT / `$E3`, which is the exact inverse: the
+// re-import unrolls the body the same number of times and returns the same events. A run of k identical
+// consecutive copies of a block becomes `$E2 (k - 1)` + the block once + `$E3`.
+//
+// WHAT "IDENTICAL" MEANS, and why it is safe: every event's opcode, operands, category and written
+// duration must match, and every event after the block's first must sit at the same tick offset from its
+// predecessor. The block's first event is compared WITHOUT its gap from the previous event, because the
+// gap before a loop body is not part of the body. A false positive -- two genuinely different passes of
+// an ostinato that happen to be byte-identical -- is harmless: the music and the re-imported model are
+// the same either way.
+//
+// The search is a rolling-hash O(n x period) scan (period is bounded by `kMaxRepeatPeriod`), not a
+// substring search over bytes: the events are already the model and a match is on whole events.
+constexpr std::size_t kMaxRepeatPeriod = 1024;
+// Below this many events saved the `$E2`/`$E3` pair (2 bytes) is not worth the reinterpretation.
+constexpr long long kMinRepeatSaving = 3;
+
+struct RepeatGroup {
+  std::size_t length = 0;   // events in the body
+  std::size_t repeats = 0;  // copies the model holds
+};
+
+std::uint64_t mixHash(std::uint64_t hash, std::uint64_t value) noexcept {
+  return hash * 1099511628211ull + value + 0x9E3779B97F4A7C15ull;
+}
+
+std::uint64_t eventFeature(const Event& event) noexcept {
+  std::uint64_t hash = 1469598103934665603ull;
+  hash = mixHash(hash, event.opcode);
+  hash = mixHash(hash, event.operandBytes);
+  for (std::size_t k = 0; k < event.operandBytes && k < event.raw.size(); ++k) {
+    hash = mixHash(hash, event.raw[k]);
+  }
+  hash = mixHash(hash, static_cast<std::uint64_t>(event.category));
+  hash = mixHash(hash, static_cast<std::uint64_t>(event.deltaTime + 1000));
+  // THE ABSOLUTE KEY IS PART OF THE IDENTITY, and leaving it out was a real defect caught by the round
+  // trip: two passes whose note BYTES are identical but whose OCTAVE register differs (the same opcodes
+  // sounding an octave apart) hashed equal, so the passes were "recompressed" into one counted loop and
+  // the octave difference was lost -- measured as notes 24 keys flat on every replay. The opcode carries
+  // the pitch CLASS; only `key` carries the octave, so it has to be in the hash.
+  hash = mixHash(hash, static_cast<std::uint64_t>(event.key + 1000));
+  return hash;
+}
+
+class RollHash {
+ public:
+  explicit RollHash(const std::vector<std::uint64_t>& values) : prefix_(values.size() + 1, 0) {
+    powers_.resize(values.size() + 1, 1);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      prefix_[i + 1] = prefix_[i] * 1099511628211ull + values[i];
+      powers_[i + 1] = powers_[i] * 1099511628211ull;
+    }
+  }
+  // Hash of values[from, to).
+  [[nodiscard]] std::uint64_t range(std::size_t from, std::size_t to) const noexcept {
+    return prefix_[to] - prefix_[from] * powers_[to - from];
+  }
+
+ private:
+  std::vector<std::uint64_t> prefix_;
+  std::vector<std::uint64_t> powers_;
+};
+
+std::vector<RepeatGroup> findRepeatGroups(const std::vector<Event>& events) {
+  const std::size_t count = events.size();
+  std::vector<RepeatGroup> groups(count);
+  if (count < kMinRepeatSaving) return groups;
+  std::vector<std::uint64_t> features(count);
+  std::vector<std::uint64_t> gaps(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    features[i] = eventFeature(events[i]);
+    gaps[i] = i == 0 ? 0
+                     : static_cast<std::uint64_t>(static_cast<std::int64_t>(events[i].tick) -
+                                                  static_cast<std::int64_t>(events[i - 1].tick));
+  }
+  const RollHash featureHash(features);
+  const RollHash gapHash(gaps);
+
+  const auto blocksEqual = [&](std::size_t a, std::size_t b, std::size_t length) {
+    if (length == 0 || a + length > count || b + length > count) return false;
+    if (features[a] != features[b]) return false;  // the block's first event has no gap
+    if (length == 1) return true;
+    return featureHash.range(a + 1, a + length) == featureHash.range(b + 1, b + length) &&
+           gapHash.range(a + 1, a + length) == gapHash.range(b + 1, b + length);
+  };
+  // A body must not contain control flow or song structure: replaying those inside a counted loop is
+  // not what the unrolled model said (and `$E2`/`$E3`/`$F6`/end markers are never part of a pass).
+  // SLUR/LEGATO STATE IS EXCLUDED TOO, for a driver reason rather than a bookkeeping one: `$E5`/`$E7`
+  // are no-ops on the cartridge (docs/49 section 8.2), only a REST clears those flags, so a body that
+  // changes them cannot start every pass from the same state. A body with no slur/legato events leaves
+  // the flags exactly where the first pass found them.
+  const auto bodyIsSafe = [&](std::size_t start, std::size_t length) {
+    for (std::size_t j = start; j < start + length; ++j) {
+      const std::uint8_t opcode = events[j].opcode;
+      const auto category = events[j].category;
+      if (opcode == 0xA0 || opcode == 0xC8 || opcode == 0xC9 || opcode == 0xCA ||
+          opcode == 0xEE || opcode == 0xEF || opcode == 0xF0 || opcode == 0xF1 ||
+          opcode == 0xCC || opcode == 0xCD || opcode == 0xD0 || opcode == 0xD1) {
+        return false;
+      }
+      if (category == codec::akao::Category::Meter || category == codec::akao::Category::End ||
+          category == codec::akao::Category::Loop || category == codec::akao::Category::Jump) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  std::size_t i = 0;
+  while (i + 1 < count) {
+    const std::size_t maxLength = std::min<std::size_t>(kMaxRepeatPeriod, (count - i) / 2);
+    std::size_t bestLength = 0;
+    std::size_t bestRepeats = 0;
+    long long bestSaving = 0;
+    for (std::size_t length = 1; length <= maxLength; ++length) {
+      if (!blocksEqual(i, i + length, length)) continue;
+      std::size_t repeats = 2;
+      while (i + (repeats + 1) * length <= count && blocksEqual(i, i + repeats * length, length)) {
+        ++repeats;
+      }
+      const long long saving =
+          static_cast<long long>(repeats - 1) * static_cast<long long>(length);
+      if (saving > bestSaving && bodyIsSafe(i, length)) {
+        bestSaving = saving;
+        bestLength = length;
+        bestRepeats = repeats;
+      }
+    }
+    if (bestRepeats >= 2 && bestSaving >= kMinRepeatSaving) {
+      groups[i] = RepeatGroup{bestLength, bestRepeats};
+      i += bestLength * bestRepeats;
+    } else {
+      ++i;
+    }
+  }
+  return groups;
+}
+
+template <typename Table>
+int nearestTableIndex(const Table& table, int value) noexcept {
+  int best = 0;
+  int bestDiff = 0x7FFFFFFF;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    const int diff = std::abs(static_cast<int>(table[i]) - value);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = static_cast<int>(i);
+    }
+  }
+  return best;
+}
+
+// THE INVERSE OF `ff6PeriodForTempoOperand`, searched rather than algebraically inverted: the shipped
+// forward function rounds, so the exact inverse of the FUNCTION is the operand whose period is
+// nearest the model's. 255 candidates, evaluated once per tempo site.
+int tempoOperandForPeriod(std::uint16_t period) noexcept {
+  int best = 1;
+  int bestDiff = 0x7FFFFFFF;
+  for (int operand = 1; operand <= 255; ++operand) {
+    const int candidate = static_cast<int>(ff6PeriodForTempoOperand(operand));
+    const int diff = std::abs(candidate - static_cast<int>(period));
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = operand;
+    }
+  }
+  return best;
+}
+
+std::uint8_t encodeAdsrAttack(int model) noexcept {
+  return static_cast<std::uint8_t>(nearestTableIndex(kFf5AttackRateToFf7, model));
+}
+std::uint8_t encodeAdsrDecay(int model) noexcept {
+  return static_cast<std::uint8_t>(nearestTableIndex(kFf5DecayRateToFf7, model));
+}
+std::uint8_t encodeAdsrSustainRate(int model) noexcept {
+  return static_cast<std::uint8_t>(nearestTableIndex(kFf5SustainRateToFf7, model));
+}
+// The importer's law is `PS1_SL = SNES_SL * 2 + 1` (docs/46 section 5.2), so this inverts it and
+// CLAMPS: a model value outside the odd 1..15 grid is a quantisation, and every caller counts it in
+// the result's diagnostics through the class name.
+std::uint8_t encodeAdsrSustainLevel(int model) noexcept {
+  const int level = static_cast<int>(std::lround((static_cast<double>(model) - 1.0) / 2.0));
+  return static_cast<std::uint8_t>(std::clamp(level, 0, 7));
+}
+
+// THE TUNING OPERAND, inverted from `ff6TuningCentsAtUnity`: FF6 adds `n/65536` of the pitch register,
+// so the model's 1/16-semitone units become `65536 * (2^(cents/1200) - 1)`. FF6's operand is written
+// as the LOW byte of a zero-extended 16-bit cell, so a NEGATIVE model value cannot be expressed and is
+// clamped to 0 (counted by the caller).
+std::uint8_t encodeTuning(int modelUnits) noexcept {
+  const double cents = static_cast<double>(modelUnits) * kFf7TuningCentsPerUnit;
+  const double ratio = std::pow(2.0, cents / 1200.0) - 1.0;
+  long operand = std::lround(65536.0 * ratio);
+  if (operand < 0) operand = 0;
+  if (operand > 255) operand = 255;
+  return static_cast<std::uint8_t>(operand);
+}
+
+// The importer's `ff6DepthToFf7` numerator (18 x 27, docs/50 section 2.2's measured anchor), inverted.
+constexpr double kFf6DepthToFf7Numerator = 18.0 * 27.0;
+constexpr int kFf6LfoDepthMax = 255;
+constexpr int kFf6LfoRateMax = 63;
+
+struct V4LfoOperands {
+  std::uint8_t delay = 0;
+  std::uint8_t depth = 255;
+  std::uint8_t rate = 0;
+};
+
+// `on` is the model's Vibrato/Tremolo event (0xB4/0xB8): {delay, rate code, form}. `modelDepth` comes
+// from the paired 0xB5/0xB9 event when the converter emitted one.
+V4LfoOperands lfoOperandsFor(const Event& on, int modelDepth) noexcept {
+  V4LfoOperands out;
+  // The importer's delay conversion is `lround(delay / 36.8664 * 36.8664)` -- the identity at FF6's own
+  // tick rate -- so the operand travels back unchanged (Rule V-3 in reverse).
+  out.delay = on.raw[0];
+  int rateCode = on.raw[1] == 0 ? 1 : static_cast<int>(on.raw[1]);
+  if (rateCode > 255) rateCode = 255;
+  // `ff6ConvertLfoRateWithDepth`'s target law, inverted: the model code names a target frequency, the
+  // target frequency names the driver's phase increment, and the increment names the FF6 rate.
+  const double targetHz = kFf7LfoHzAtRate1 * 39.0 / (static_cast<double>(rateCode) * 2.0);
+  const double increment = targetHz * kFf6LfoPhaseWord / kFf6LfoStepHz;
+  int depth = kFf6LfoDepthMax;
+  if (modelDepth > 0) {
+    depth = static_cast<int>(std::lround(kFf6DepthToFf7Numerator / static_cast<double>(modelDepth)));
+    depth = std::clamp(depth, 1, kFf6LfoDepthMax);
+  }
+  const int rate = static_cast<int>(std::lround(increment * depth / 256.0)) - 1;
+  out.rate = static_cast<std::uint8_t>(std::clamp(rate, 0, kFf6LfoRateMax));
+  out.depth = static_cast<std::uint8_t>(depth);
+  return out;
+}
+
+// --- the translated stream ---------------------------------------------------------------------
+
+// One emitted V4 item: a byte plus its operands, and (for the few commands that carry one) the model
+// event whose stream position becomes that command's destination.
+struct EmitItem {
+  std::array<std::uint8_t, 4> bytes{};
+  std::uint8_t length = 0;
+  bool hasDestination = false;
+  std::uint32_t destinationModelOffset = 0;
+  std::uint8_t destinationAt = 0;
+};
+
+struct TrackEncoding {
+  std::vector<EmitItem> items;
+  // model event byte offset -> local byte offset. EVERY model event gets a label, including the ones
+  // that emit no bytes (a LoopStart's marker, a dropped command), so a branch that targets one still
+  // resolves to the place the replaced stream reaches.
+  std::map<std::uint32_t, std::uint32_t> labels;
+  int notes = 0;
+  int dropped = 0;
+  int derivedOctaveEvents = 0;
+};
+
+// Every counted loss is a class name and a count, so the report can name what was given up rather than
+// only how much (docs/84 section 3).
+using DropTally = std::map<std::string, int>;
+
+TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOptions& options,
+                          std::uint8_t baseRoutingMask, DropTally& drops) {
+  TrackEncoding out;
+  const std::vector<Event>& events = track.events;
+  std::vector<char> consumed(events.size(), 0);
+
+  auto drop = [&](std::string what) {
+    ++drops[std::move(what)];
+    ++out.dropped;
+  };
+
+  // PAIR THE LOOPS FIRST: an FF6-style infinite loop (`0xC8` .. `0xCA`) emits NO opener byte -- the
+  // `$F6` back-edge at the closer is the loop -- while a counted one (`0xC8` .. `0xC9`) emits `$E2` /
+  // `$E3`. Which shape a pair is decides what the opener emits, so the pairing is done before the
+  // translation walk.
+  std::vector<int> closer(events.size(), -1);
+  std::vector<int> opener(events.size(), -1);
+  std::vector<int> loopDepthAt(events.size(), 0);
+  {
+    std::vector<std::size_t> stack;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      if (events[i].opcode == 0xC8) {
+        stack.push_back(i);
+        loopDepthAt[i] = static_cast<int>(stack.size());
+      } else if (events[i].opcode == 0xC9 || events[i].opcode == 0xCA) {
+        if (stack.empty()) continue;
+        const std::size_t opened = stack.back();
+        stack.pop_back();
+        closer[opened] = static_cast<int>(i);
+        opener[i] = static_cast<int>(opened);
+      }
+    }
+  }
+  std::vector<char> loopDropped(events.size(), 0);
+
+  // THE IMPORTER'S UNROLLED COUNTED LOOPS, re-compressed to `$E2`/`$E3` below (see findRepeatGroups).
+  const std::vector<RepeatGroup> repeatGroups = findRepeatGroups(events);
+  std::size_t loopBodyEnd = 0;   // one past the first copy of the body
+  std::size_t loopGroupEnd = 0;  // one past the last copy
+  bool loopOpen = false;
+
+  std::uint32_t localBytes = 0;
+  bool ended = false;
+  int octave = -1;  // invalid: the first note of a track always writes $D6
+  int transpose = 0;
+  // The base snapshot's EON is the routing in force when the driver starts this track; a `$D4`/`$D5`
+  // that asks for the state it is already in is a no-op and is not written (a few bytes per song, which
+  // matters because most snapshots' free space is only the two-byte inter-song gap). Track `t` owns
+  // voice bit `t` in the export's EON composition, which is the same mapping the echo report uses.
+  bool echoOn = ((baseRoutingMask >> trackIndex) & 1u) != 0;
+  // The expression level last WRITTEN in this track. The importer emits a `0xA8` anchor before a volume
+  // fade to say where the fade starts; when that value is the level already in force, writing it again
+  // is a driver no-op, so it is skipped (the fade starts from the same place either way).
+  int lastExpression = -1;
+  // Track 0's head carries the importer's PSX reverb-depth prologue; see the 0xEA case.
+  bool reverbDepthAtHead = trackIndex == 0;
+
+  auto emit = [&](std::initializer_list<std::uint8_t> data) {
+    EmitItem item;
+    item.length = static_cast<std::uint8_t>(data.size());
+    std::size_t at = 0;
+    for (std::uint8_t value : data) {
+      if (at < item.bytes.size()) item.bytes[at] = value;
+      ++at;
+    }
+    localBytes += item.length;
+    out.items.push_back(item);
+  };
+  auto emitDestination = [&](std::initializer_list<std::uint8_t> data, std::uint32_t target) {
+    emit(data);
+    EmitItem& item = out.items.back();
+    item.hasDestination = true;
+    item.destinationModelOffset = target;
+    item.destinationAt = static_cast<std::uint8_t>(item.length - 2);  // the u16 before the last byte
+  };
+
+  // A TICK-0 TEMPO GOES FIRST. The importer decides whether to add a synthetic head tempo by testing
+  // whether track 0's FIRST V4 event is a `$F0` at tick 0; a writer that puts another tick-0 command in
+  // front of it makes the re-import add a second tempo event the model never had. Moving the tick-0
+  // `$F0` to the front changes no execution semantics -- every tick-0 command runs before the first
+  // tick -- and it keeps the round trip an equality.
+  if (trackIndex == 0) {
+    for (std::size_t j = 0; j < events.size(); ++j) {
+      if (events[j].opcode == 0xE8 && events[j].tick == 0) {
+        const std::uint16_t period =
+            static_cast<std::uint16_t>(events[j].raw[0] | (events[j].raw[1] << 8));
+        emit({0xF0, static_cast<std::uint8_t>(tempoOperandForPeriod(period))});
+        // The label is recorded at the hoisted position because that is where the event now lives;
+        // `emplace` in the walk below cannot overwrite it.
+        out.labels.emplace(events[j].offset, 0);
+        consumed[j] = 1;
+        break;
+      }
+    }
+  }
+
+  for (std::size_t i = 0; i < events.size() && !ended; ++i) {
+    // THE COUNTED-LOOP BRACKET AROUND THE FIRST COPY. The body's first copy is translated normally;
+    // every later copy is skipped, because the re-import replays the body from the `$E2` count.
+    if (loopOpen) {
+      if (i == loopGroupEnd) {
+        emit({0xE3});
+        loopOpen = false;
+      } else if (i >= loopBodyEnd) {
+        continue;  // a duplicated pass
+      }
+    }
+    const Event& e = events[i];
+    out.labels.emplace(e.offset, localBytes);
+    if (consumed[i]) continue;
+
+    if (repeatGroups[i].repeats >= 2) {
+      const std::size_t modelRepeats = repeatGroups[i].repeats;
+      if (modelRepeats - 1 > 255) {
+        drop("a counted loop with more than 256 passes was clamped to the V4 operand's range");
+      }
+      const std::uint8_t count = static_cast<std::uint8_t>(std::min<std::size_t>(modelRepeats - 1, 255));
+      emit({0xE2, count});
+      // NORMALISE THE STICKY NOTE STATE AT THE BODY'S HEAD, so every replay starts where the first pass
+      // did. The encoder derives `$D6`/`$D7`/`$D8` from the ABSOLUTE note keys, and a relative octave
+      // step replayed from a different starting octave would put the whole second pass an octave or two
+      // out -- which the round trip caught (216 notes 24 keys flat). An absolute `$D6` at the head makes
+      // the body's relative steps deterministic; an absolute `$D9` does the same for a body that
+      // carries transpose commands. Bodies without those events need neither byte.
+      bool bodyHasNotes = false;
+      bool bodyHasTranspose = false;
+      for (std::size_t j = i; j < i + repeatGroups[i].length; ++j) {
+        if (events[j].category == codec::akao::Category::Note) bodyHasNotes = true;
+        if (events[j].opcode == 0xC0 || events[j].opcode == 0xC1) bodyHasTranspose = true;
+      }
+      if (bodyHasNotes && octave >= 0) {
+        emit({0xD6, static_cast<std::uint8_t>(octave)});
+      }
+      if (bodyHasTranspose) {
+        emit({0xD9, static_cast<std::uint8_t>(transpose & 0xFF)});
+      }
+      loopOpen = true;
+      loopBodyEnd = i + repeatGroups[i].length;
+      loopGroupEnd = i + repeatGroups[i].length * modelRepeats;
+    }
+
+    // ---- a note, a tie or a rest -------------------------------------------------------------
+    if (e.category == codec::akao::Category::Note ||
+        e.category == codec::akao::Category::Tie ||
+        e.category == codec::akao::Category::Rest) {
+      // ONE V4 BYTE PER SOURCE NOTE, EVEN WHEN THE IMPORTER SPLIT IT IN TWO.
+      //
+      // `ff6SplitNoteLength` turns one FF6 note byte into one or two model events, because FF7's length
+      // table lacks FF6's 64, 72 and 36 ticks: 64 becomes 48+16, 72 becomes 48+24, 36 becomes 32+4. An
+      // encoder that wrote each model event as its own V4 byte would turn ONE source byte into TWO and
+      // was measured to overflow the snapshot of 64 of the 71 corpus songs whose snapshot exists (the
+      // export region is only the old span plus a two-byte gap). So the pair is merged back, but ONLY
+      // when the pair is exactly `ff6SplitNoteLength`'s decomposition of an FF6-only length -- which is
+      // what makes the merge the exact inverse: the re-import splits the recovered byte the same way and
+      // returns the same two model events. A note + tie that are two SOURCE bytes (e.g. 96 + 96) sums to
+      // an FF7 length and is left as two bytes, because merging it would change the model the gate reads
+      // back.
+      int ticks = e.deltaTime > 0 ? e.deltaTime : 1;
+      int lengthIndex = 0;
+      bool merged = false;
+      if (i + 1 < events.size() && consumed[i + 1] == 0 && e.deltaTime > 0) {
+        const Event& next = events[i + 1];
+        const bool compatible = e.category == codec::akao::Category::Note
+                                    ? next.category == codec::akao::Category::Tie
+                                    : next.category == e.category;
+        const int candidate = ticks + next.deltaTime;
+        if (compatible && next.tick == e.tick + ticks && next.deltaTime > 0 &&
+            candidate <= kFf6MaxLadderTicks && isFf6SplitLength(candidate)) {
+          const Ff6LengthSplit split = ff6SplitNoteLength(candidate);
+          if (split.parts == 2 && split.ticks[0] == ticks && split.ticks[1] == next.deltaTime) {
+            ladderIndexForTicks(candidate, &lengthIndex);
+            consumed[i + 1] = 1;
+            ticks = candidate;
+            merged = true;
+          }
+        }
+      }
+      if (!merged && !ladderIndexForTicks(ticks, &lengthIndex)) {
+        lengthIndex = nearestLadderIndex(ticks);
+        drop("a note/rest/tie duration the FF6 ladder cannot express was quantised to the nearest "
+             "ladder value");
+      }
+
+      if (e.category == codec::akao::Category::Rest) {
+        emit({static_cast<std::uint8_t>(0xB6 + lengthIndex)});
+      } else if (e.category == codec::akao::Category::Tie) {
+        emit({static_cast<std::uint8_t>(0xA8 + lengthIndex)});
+      } else {
+        // THE PITCH INDEX IS RELATIVE TO THE ACTIVE TRANSPOSE, because the model's key ALREADY has it
+        // applied (the importer emitted the note opcode from the transposed key AND the 0xC0 command).
+        // Encoding the key absolute while also re-emitting the transpose would apply it twice.
+        int effectiveKey = e.key - transpose;
+        if (effectiveKey < 0) {
+          drop("a note key below the bottom of the key range (after transpose) was clamped to octave 0");
+          effectiveKey = 0;
+        }
+        if (effectiveKey > 191) {
+          drop("a note key above FF7's 191 ceiling was clamped");
+          effectiveKey = 191;
+        }
+        const int noteOctave = effectiveKey / 12;
+        const int noteIndex = effectiveKey % 12;
+        if (noteOctave != octave) {
+          // THE CHEAPEST FORM OF THE SAME STATE. `$D7`/`$D8` step the octave by one and take NO operand;
+          // `$D6` sets it absolutely and costs a byte more. The source stream is full of `$D7`/`$D8` (316
+          // The Prelude: 197 + 199 of them against 17 absolute sets), and writing an absolute set for
+          // every step was what made the encoder's stream 239 bytes longer than the song it came from --
+          // enough that most snapshots (whose free space is the two-byte inter-song gap) refused it.
+          if (octave >= 0 && noteOctave == octave + 1) {
+            emit({0xD7});
+          } else if (octave >= 0 && noteOctave == octave - 1) {
+            emit({0xD8});
+          } else {
+            emit({0xD6, static_cast<std::uint8_t>(noteOctave)});
+          }
+          octave = noteOctave;
+        }
+        const std::uint8_t opcode =
+            static_cast<std::uint8_t>(noteIndex * kFf6NoteDivisor + lengthIndex);
+        // The class is checked against the driver's own boundaries rather than assumed from the
+        // arithmetic: `ff6ClassifyNoteOpcode` is the one place the `$00/$A8/$B6` split lives.
+        if (ff6ClassifyNoteOpcode(opcode) != Ff6NoteClass::Note) {
+          drop("an emitted note byte did not classify as a note (internal inconsistency)");
+        }
+        emit({opcode});
+        ++out.notes;
+      }
+      continue;
+    }
+
+    // ---- the track's end, and the meter the V4 driver does not have --------------------------
+    if (e.opcode == 0xA0) {
+      emit({kV4EndOpcode});
+      ended = true;
+      continue;
+    }
+    if (e.category == codec::akao::Category::Meter) {
+      drop("a meter event (0xFD/0xFE): the V4 driver has no time-signature command and the music is "
+           "unchanged");
+      continue;
+    }
+
+    switch (e.opcode) {
+      case 0xA1: {  // ProgramChange: the operand IS the sample slot (FF6 writes it straight into SRCN)
+        int program = e.raw[0];
+        const auto mapped = options.programMap.find(program);
+        if (mapped != options.programMap.end()) {
+          program = mapped->second;
+        } else if (!options.programMap.empty()) {
+          // An EMPTY map is the documented identity case (`snes_spc.h`); a non-empty one that does not
+          // name this program is a conversion the caller has not mapped, and saying so matters because
+          // the operand is a sample index, not a program number in some other space.
+          drop("a program change with no programMap entry: the model's program number was kept as the "
+               "FF6 sample slot");
+        }
+        program = std::clamp(program, 0, 255);
+        emit({0xDC, static_cast<std::uint8_t>(program)});
+        break;
+      }
+      case 0xA2:  // NextNoteLength
+        drop("NextNoteLength (0xA2): FF6's notes carry their own length and $E8 is its own command");
+        break;
+      case 0xA3:  // master Volume: the driver stores it verbatim in a chip-global cell
+        emit({0xF4, static_cast<std::uint8_t>(std::clamp(e.raw[0] * 2, 0, 255))});
+        break;
+      case 0xA4:  // PitchSlide (length, signed semitones)
+        emit({0xC8, e.raw[0], e.raw[1]});
+        break;
+      case 0xA5: case 0xA6: case 0xA7:
+        // OCTAVE EVENTS ARE DERIVED, NOT COMMANDS: the importer wrote them from the ABSOLUTE note key
+        // (`ensureOctave`), so re-emitting them would fight the $D6 the note path computes.
+        ++out.derivedOctaveEvents;
+        break;
+      case 0xA8: {  // Expression -> $C4 Volume
+        const int value = static_cast<int>(e.raw[0] & 0x7F);
+        if (value != lastExpression) {
+          emit({0xC4, static_cast<std::uint8_t>(value)});
+          lastExpression = value;
+        }
+        break;
+      }
+      case 0xA9:  // ExpressionFade -> $C5 VolumeFade (length, target)
+        emit({0xC5, e.raw[0], static_cast<std::uint8_t>(e.raw[1] & 0x7F)});
+        lastExpression = -1;  // the level is wherever the fade leaves it
+        break;
+      case 0xAA:  // Pan
+        emit({0xC6, static_cast<std::uint8_t>(e.raw[0] & 0x7F)});
+        break;
+      case 0xAB:  // PanFade
+        emit({0xC7, e.raw[0], static_cast<std::uint8_t>(e.raw[1] & 0x7F)});
+        break;
+      case 0xAC:  // NoiseClock; FF6's $CF masks to five bits
+        emit({0xCF, static_cast<std::uint8_t>(e.raw[0] & 0x1F)});
+        break;
+      case 0xAD: {  // AdsrAttackRate (4-bit source field) -- OR the importer's per-slot block
+        if (isSlotEnvelopeBlock(events, i)) {
+          // The eight events are the converter's oracle envelope, not the song's own command stream;
+          // the base snapshot's ARAM `$1A80` table is the driver's real envelope source and is copied
+          // byte for byte. Skipping the block keeps the export inside the snapshot's own region AND
+          // keeps the song's measured envelopes (see the helper's comment).
+          for (std::size_t k = 0; k < 8; ++k) consumed[i + k] = 1;
+          ++out.dropped;  // the class is counted once; the other seven are part of the same block
+          ++drops["the importer's per-slot envelope block (0xAD/0xAE/0xAF/0xB1/0xB2/0xB7/0xBB/0xBF "
+                  "after a ProgramChange): the snapshot's own ARAM $1A80 envelope table is the "
+                  "driver's real source and is copied with the base"];
+          break;
+        }
+        emit({0xDD, encodeAdsrAttack(e.raw[0])});
+        break;
+      }
+      case 0xAE:  // AdsrDecayRate (3-bit source field)
+        emit({0xDE, encodeAdsrDecay(e.raw[0])});
+        break;
+      case 0xAF:  // AdsrSustainLevel (3-bit source field)
+        emit({0xDF, encodeAdsrSustainLevel(e.raw[0])});
+        break;
+      case 0xB0:  // AdsrDecaySustain (two fields): split into the two one-field V4 commands
+        emit({0xDE, encodeAdsrDecay(e.raw[0])});
+        emit({0xE0, encodeAdsrSustainRate(e.raw[1])});
+        break;
+      case 0xB1:  // AdsrSustainRate (5-bit source field)
+        emit({0xE0, encodeAdsrSustainRate(e.raw[0])});
+        break;
+      case 0xB2:  // AdsrReleaseRate
+        drop("AdsrReleaseRate (0xB2): the S-DSP's release is one fixed exponential fall and V4 has no "
+             "release operand");
+        break;
+      case 0xB3:  // ResetAdsr -> the driver's own default reload
+        emit({0xE1});
+        break;
+      case 0xB4: {  // Vibrato on: the paired depth event follows it at the same tick
+        int modelDepth = 255;
+        if (i + 1 < events.size() && events[i + 1].opcode == 0xB5 &&
+            events[i + 1].tick == e.tick && consumed[i + 1] == 0) {
+          modelDepth = events[i + 1].raw[0];
+          consumed[i + 1] = 1;
+        }
+        const V4LfoOperands lfo = lfoOperandsFor(e, modelDepth);
+        emit({0xC9, lfo.delay, lfo.depth, lfo.rate});
+        break;
+      }
+      case 0xB5:  // a depth with no vibrato to attach to
+        drop("VibratoDepth (0xB5) with no Vibrato to attach to");
+        break;
+      case 0xB6:
+        emit({0xCA});
+        break;
+      case 0xB7: case 0xBB: case 0xBF:
+        // ENVELOPE SHAPE MODES. The S-DSP's ADSR phases have the shape the hardware gives them; there
+        // is no register to write, so nothing is lost.
+        break;
+      case 0xB8: {  // Tremolo on: the same paired-depth shape as the vibrato
+        int modelDepth = 255;
+        if (i + 1 < events.size() && events[i + 1].opcode == 0xB9 &&
+            events[i + 1].tick == e.tick && consumed[i + 1] == 0) {
+          modelDepth = events[i + 1].raw[0];
+          consumed[i + 1] = 1;
+        }
+        const V4LfoOperands lfo = lfoOperandsFor(e, modelDepth);
+        emit({0xCB, lfo.delay, lfo.depth, lfo.rate});
+        break;
+      }
+      case 0xB9:
+        drop("TremoloDepth (0xB9) with no Tremolo to attach to");
+        break;
+      case 0xBA:
+        emit({0xCC});
+        break;
+      case 0xBC: case 0xBD: case 0xBE:
+        drop("PanLfo/PanLfoDepth/PanLfoOff: FF6 has no pan LFO (docs/50 section 9.1)");
+        break;
+      case 0xC0:  // Transpose absolute
+        emit({0xD9, e.raw[0]});
+        transpose = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        break;
+      case 0xC1:  // Transpose relative
+        emit({0xDA, e.raw[0]});
+        transpose += static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        break;
+      case 0xC2:  // ReverbOn: this track's EON send bit
+        if (!echoOn) {
+          echoOn = true;
+          emit({0xD4});
+        }
+        break;
+      case 0xC3:  // ReverbOff
+        if (echoOn) {
+          echoOn = false;
+          emit({0xD5});
+        }
+        break;
+      case 0xC4:
+        emit({0xD0});
+        break;
+      case 0xC5:
+        emit({0xD1});
+        break;
+      case 0xC6:
+        emit({0xD2});
+        break;
+      case 0xC7:
+        emit({0xD3});
+        break;
+      case 0xC8: {  // LoopStart
+        if (closer[i] < 0) {
+          drop("a LoopStart with no matching LoopUntil/LoopAgain was dropped");
+          break;
+        }
+        if (loopDepthAt[i] > kFf6LoopLevelMax) {
+          loopDropped[i] = 1;
+          drop("a loop nested deeper than the four levels the V4 driver supports was dropped");
+          break;
+        }
+        const Event& close = events[static_cast<std::size_t>(closer[i])];
+        if (close.opcode == 0xC9) {
+          const int modelCount = close.raw[0] == 0 ? 256 : static_cast<int>(close.raw[0]);
+          const int v4Count = std::clamp(modelCount - 1, 0, 255);
+          if (modelCount - 1 > 255) {
+            drop("a counted loop longer than the V4 count operand can express was clamped");
+          }
+          emit({0xE2, static_cast<std::uint8_t>(v4Count)});
+        }
+        // A LoopAgain closer emits nothing here: the $F6 back-edge at the closer is the loop.
+        break;
+      }
+      case 0xC9: {  // LoopUntil
+        if (opener[i] < 0) {
+          drop("a LoopUntil with no LoopStart was dropped");
+          break;
+        }
+        if (loopDropped[static_cast<std::size_t>(opener[i])] != 0) break;
+        emit({0xE3});
+        break;
+      }
+      case 0xCA: {  // LoopAgain: the song's loop, FF6's $F6 back-edge
+        if (opener[i] < 0) {
+          drop("a LoopAgain with no LoopStart was dropped");
+          break;
+        }
+        if (loopDropped[static_cast<std::size_t>(opener[i])] != 0) break;
+        emitDestination({0xF6, 0, 0}, events[static_cast<std::size_t>(opener[i])].offset);
+        ended = true;  // the driver keeps taking the back-edge: the bytes after it are unreachable
+        break;
+      }
+      case 0xCB:
+        drop("ResetVoiceEffects (0xCB): the V4 driver has no such command");
+        break;
+      case 0xCC:  // SlurOn -- REAL in V4 (docs/55), unlike FF4
+        emit({0xE4});
+        break;
+      case 0xCD:  // SlurOff: a four-byte `ret` stub in the driver, but the composer writes it where a
+                  // figure ENDS and the importer honours it there (docs/49 section 14.3), so it is
+                  // re-emitted at the same place rather than invented or dropped.
+        emit({0xE5});
+        break;
+      case 0xCE: case 0xCF:
+        drop("NoiseOnDelay/NoiseDelayToggle: FF6 has no delayed noise variant");
+        break;
+      case 0xD0:
+        emit({0xE6});
+        break;
+      case 0xD1:
+        emit({0xE7});
+        break;
+      case 0xD2: case 0xD3:
+        drop("PitchModOnDelay/PitchModDelayToggle: FF6 has no delayed pitch-modulation variant");
+        break;
+      case 0xD4: case 0xD5:
+        drop("PitchSideChain: the S-DSP has no pitch-to-volume side chain");
+        break;
+      case 0xD6: case 0xD7:
+        drop("PitchToVolume: the S-DSP has no pitch-to-volume side chain");
+        break;
+      case 0xD8:  // Tuning
+        emit({0xDB, encodeTuning(static_cast<int>(static_cast<std::int8_t>(e.raw[0])))});
+        break;
+      case 0xD9:  // TuningRel: V4's $DB is an absolute addend, so a relative one has no honest operand
+        drop("TuningRel (0xD9): FF6's $DB is an absolute register addend");
+        break;
+      case 0xDA: case 0xDB:
+        drop("PortamentoOn/Off: FF6's portamento is the $C8 per-note ramp");
+        break;
+      case 0xDC:
+        drop("FixedDuration (0xDC): no V4 command");
+        break;
+      case 0xDD: case 0xDE: case 0xDF:
+        drop("a depth fade (0xDD-0xDF): no V4 command");
+        break;
+      case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xE4: case 0xE5: case 0xE6: case 0xE7:
+        drop("an FF7 opcode with no established V4 meaning (0xE0-0xE7)");
+        break;
+      case 0xE8: {  // Tempo
+        const std::uint16_t period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+        emit({0xF0, static_cast<std::uint8_t>(tempoOperandForPeriod(period))});
+        break;
+      }
+      case 0xE9: {  // TempoFade (length, period)
+        const std::uint16_t period = static_cast<std::uint16_t>(e.raw[1] | (e.raw[2] << 8));
+        emit({0xF1, e.raw[0], static_cast<std::uint8_t>(tempoOperandForPeriod(period))});
+        break;
+      }
+      case 0xEA: {  // ReverbDepth: PSX reverb depth AND FF6's $F2 echo volume both become this
+        // THE IMPORTER'S OWN PROLOGUE IS THE PSX ARTIFACT, AND IT IS THE FIRST 0xEA AT TRACK 0 TICK 0
+        // (the meter pair precedes it, so "first event" would miss it). A later 0xEA -- the one an FF6
+        // `$F2 EchoVolume` becomes -- is inverted back to `$F2` below.
+        if (reverbDepthAtHead && e.tick == 0) {
+          reverbDepthAtHead = false;
+          drop("the PSX reverb-depth prologue (0xEA at track 0 tick 0): the S-DSP's echo state is the "
+               "snapshot's own and is not derived from a PS1 preset");
+          break;
+        }
+        reverbDepthAtHead = false;
+        const std::uint16_t depth = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+        const unsigned volume = static_cast<unsigned>(depth) * 127u / chip::kPsxReverbDepthFullWet;
+        emit({0xF2, static_cast<std::uint8_t>(std::min(volume, 127u))});
+        break;
+      }
+      case 0xEB:
+        drop("ReverbDepthFade (0xEB): FF6's $F7/$F8 ramp the echo feedback/FIR, not the depth");
+        break;
+      case 0xEC: case 0xED:
+        drop("DrumOn/DrumOff: FF6 has no drum mode (docs/49 section 10A: the program IS the sample)");
+        break;
+      case 0xEE:  // Jump -> the same Goto command FF6 uses, destination resolved after layout
+        emitDestination({0xF6, 0, 0}, e.target);
+        break;
+      case 0xEF:  // CpuConditionalJump
+        drop("CpuConditionalJump (0xEF): $FC is NEVER emitted -- its destination is a bit the game CPU "
+             "writes, not the file (docs/51)");
+        break;
+      case 0xF0: case 0xF1: {  // LoopBranch / LoopBreak -> $F5 (count, u16 destination)
+        const int count = e.raw[0] == 0 ? 255 : static_cast<int>(e.raw[0]);
+        if (e.raw[0] == 0) drop("a loop branch/break with count 0 (256 passes) was clamped to 255");
+        emitDestination({0xF5, static_cast<std::uint8_t>(count), 0, 0}, e.target);
+        break;
+      }
+      case 0xF2:
+        drop("ProgramChangeNoAttack (0xF2): the V4 driver has no attack-suppressed program change");
+        break;
+      case 0xF3:
+        drop("opcode 0xF3: VGMTrans leaves it unimplemented");
+        break;
+      case 0xF4: case 0xF5: case 0xF6: case 0xF7: case 0xF8: case 0xF9:
+        drop("an overlay/alternate-voice command (0xF4-0xF9): the V4 driver has no such feature");
+        break;
+      case 0xFA: case 0xFB: case 0xFC: case 0xFF:
+        drop("an FF7 opcode VGMTrans leaves unimplemented (0xFA-0xFC, 0xFF)");
+        break;
+      case 0xFD: case 0xFE:
+        drop("a meter event: the V4 driver has no time-signature command");
+        break;
+      default:
+        drop("an unhandled model event");
+        break;
+    }
+  }
+
+  // A group that ends the event list still needs its closer before the track's end.
+  if (loopOpen) {
+    emit({0xE3});
+    loopOpen = false;
+  }
+
+  if (!ended) {
+    // A TRACK THE MODEL DOES NOT SAY WHERE TO STOP GETS THE FORMAT'S OWN END. A stream that ran off
+    // its last byte would be read as the next track's first command -- the class of defect docs/49
+    // section 14.5t records for the import side.
+    emit({kV4EndOpcode});
+  }
+  return out;
+}
+
+// --- the layout -------------------------------------------------------------------------------
+
+struct EncodedSong {
+  std::vector<TrackEncoding> tracks;
+  std::vector<std::uint32_t> trackBase;
+  std::uint32_t span = 0;
+};
+
+// THE THREE-PASS LAYOUT: translate, place, then patch the destinations that name a model event. The
+// displacement arithmetic is the driver's own: every pointer in a V4 song is `D + offset` in the 16-bit
+// space the sequence-init routine relocates (`apu = (value - D) + ARAM base`, docs/49 section 3), so a
+// destination and a track pointer are written by the same rule.
+base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite,
+                                     const SpcExportOptions& options, std::uint16_t trackRegionAddr,
+                                     std::uint8_t baseRoutingMask, DropTally& drops) {
+  EncodedSong out;
+  std::uint32_t offset = 0;
+  for (int t = 0; t < tracksToWrite; ++t) {
+    out.trackBase.push_back(offset);
+    out.tracks.push_back(encodeTrack(sequence.tracks[static_cast<std::size_t>(t)], t, options,
+                                      baseRoutingMask, drops));
+    for (const EmitItem& item : out.tracks.back().items) offset += item.length;
+  }
+  out.span = offset;
+
+  // Global model-offset -> region-offset map. `emplace` keeps the first mapping, which is what a label
+  // needs: a branch targets the position a model event occupied, and an event that emitted no bytes
+  // (the LoopStart marker) is still a position.
+  std::map<std::uint32_t, std::uint32_t> labels;
+  for (int t = 0; t < tracksToWrite; ++t) {
+    for (const auto& [modelOffset, local] : out.tracks[static_cast<std::size_t>(t)].labels) {
+      labels.emplace(modelOffset, out.trackBase[static_cast<std::size_t>(t)] + local);
+    }
+  }
+  for (int t = 0; t < tracksToWrite; ++t) {
+    for (EmitItem& item : out.tracks[static_cast<std::size_t>(t)].items) {
+      if (!item.hasDestination) continue;
+      const auto target = labels.find(item.destinationModelOffset);
+      if (target == labels.end()) {
+        return failed<EncodedSong>(
+            base::Code::TrackOutOfRange,
+            "a branch destination (model event offset " +
+                std::to_string(item.destinationModelOffset) +
+                ") does not correspond to an encoded event, so the V4 stream cannot express it");
+      }
+      const std::uint32_t pointer =
+          (static_cast<std::uint32_t>(trackRegionAddr) + target->second) & 0xFFFFu;
+      item.bytes[item.destinationAt] = static_cast<std::uint8_t>(pointer & 0xFF);
+      item.bytes[item.destinationAt + 1] = static_cast<std::uint8_t>((pointer >> 8) & 0xFF);
+    }
+  }
+  base::Result<EncodedSong> result;
+  result.value = std::move(out);
+  return result;
+}
+
+// A WRITER MUST BE CHECKED AGAINST THE FORMAT'S OWN TABLES BEFORE ITS BYTES ARE TRUSTED. Two checks,
+// both cheap and both for defect classes this project has actually paid for (docs/49 sections 12 and
+// 14.5t):
+//   * every command's operand count equals the driver's 60-entry table. A width error does not stay in
+//     its own command: the reader consumes operands by the table, so the next byte is read as an
+//     opcode and the whole track desynchronises.
+//   * no byte is $FC. docs/51: its destination is the game's decision, never the file's.
+base::Result<bool> validateEncodedSong(const EncodedSong& song) {
+  const auto commandLengths = ff6DocumentedCommandLengths();
+  for (std::size_t t = 0; t < song.tracks.size(); ++t) {
+    for (const EmitItem& item : song.tracks[t].items) {
+      if (item.length == 0) {
+        return failed<bool>(base::Code::CorruptHeader, "the encoder emitted an empty item");
+      }
+      const std::uint8_t opcode = item.bytes[0];
+      if (opcode == 0xFC) {
+        return failed<bool>(base::Code::UnsupportedValue,
+                            "the encoder emitted $FC, whose destination the game CPU decides "
+                            "(docs/51) -- this is a defect in the encoder, not in the song");
+      }
+      if (opcode < kFf6FirstCommand) continue;  // a note/tie/rest: no operand table entry
+      const std::size_t index = static_cast<std::size_t>(opcode - kFf6FirstCommand);
+      if (index >= commandLengths.size()) {
+        return failed<bool>(base::Code::UnknownOpcode,
+                            "the encoder emitted opcode 0x" + hex16(opcode) +
+                                ", which the V4 command space ($C4-$FF) does not contain");
+      }
+      if (item.length != 1u + commandLengths[index]) {
+        return failed<bool>(base::Code::CorruptHeader,
+                            "track " + std::to_string(t) + ": command 0x" + hex16(opcode) +
+                                " was emitted with " + std::to_string(item.length - 1) +
+                                " operand byte(s); the driver's own table says " +
+                                std::to_string(commandLengths[index]));
+      }
+    }
+  }
+  return {true, {}};
+}
+
+}  // namespace
+
+// --- the encoder entry point -------------------------------------------------------------------
 
 base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence,
                                            const SpcSnapshot& base,
                                            const SpcExportOptions& options) {
-  (void)sequence;
-  (void)base;
-  (void)options;
-  return {SpcExportResult{},
-          base::Error{base::Code::UnsupportedValue,
-                      "the FF6 SPC encoder is not implemented yet (skeleton in ff6_spc_encode.cpp)"}};
+  // 1. THE BASE IS THE USER'S OWN UNEDITED FF6 SNAPSHOT, and it must be FF6's driver rather than
+  //    another V4 game's: the probe checks the driver's three static tables and the song location the
+  //    driver's init routine hard-codes (see `probeFf6SpcAram`).
+  const Ff6AramProbe probe = probeFf6SpcAram(base.aram());
+  if (!probe.isFf6) {
+    return failed<SpcExportResult>(
+        base::Code::BadSignature,
+        "the FF6 output driver follows the user's own unedited FF6 snapshot, and this base is not "
+        "one: " +
+            probe.reason);
+  }
+  if (sequence.tracks.empty()) {
+    return failed<SpcExportResult>(base::Code::NoSequence,
+                                   "the model has no tracks, so there is nothing to encode");
+  }
+
+  // 2. THE TRACKS THE S-DSP CAN SOUND. Eight voices, one track each; the caller's export modal has
+  //    already warned about the rest (docs/87 section 3), and this is where the cut is made.
+  const int tracksToWrite =
+      std::min<int>({static_cast<int>(sequence.tracks.size()),
+                     std::clamp(options.maxTracks, 1, kFf6TrackCount), kFf6TrackCount});
+  const int droppedTracks = static_cast<int>(sequence.tracks.size()) - tracksToWrite;
+
+  // 3. THE BYTECODE, and a check of it against the driver's own operand table before a byte is placed.
+  DropTally drops;
+  auto layout = layoutSong(sequence, tracksToWrite, options, probe.trackRegionAddr,
+                            base.dspReg(0x4D), drops);
+  if (!layout.ok()) {
+    return failed<SpcExportResult>(layout.error.code, layout.error.detail);
+  }
+  auto valid = validateEncodedSong(layout.value);
+  if (!valid.ok()) {
+    return failed<SpcExportResult>(valid.error.code, valid.error.detail);
+  }
+
+  // 4. CAPACITY. The base's song region plus the `$FF` fill after it is the only room the writer may
+  //    use; beyond it are the snapshot's uploaded samples. The byte counts are in the error, because
+  //    "does not fit" without them is not a report a user can act on.
+  const std::uint16_t capacity = ff6SpcSongRegionCapacity(base, probe);
+  if (layout.value.span > capacity) {
+    return failed<SpcExportResult>(
+        base::Code::EventLimit,
+        "the encoded song needs " + std::to_string(layout.value.span) +
+            " byte(s) of track region; the base snapshot's song region has " +
+            std::to_string(capacity) + " byte(s) (its own span " + std::to_string(probe.span) +
+            " plus the free `$FF` fill before the snapshot's sample data). Nothing was written.");
+  }
+
+  // 5. COPY THE BASE WHOLESALE, then replace only what the song owns. Every field of this object is
+  //    the base's: PC, the SPC700 registers, the 64 KiB of ARAM, the 128 S-DSP registers and every
+  //    container byte -- driver image, tables, sample directory, sample bank and zero page included.
+  SpcSnapshot out = base;
+
+  std::vector<std::uint8_t> region(layout.value.span, 0);
+  for (std::size_t t = 0; t < layout.value.tracks.size(); ++t) {
+    std::size_t at = layout.value.trackBase[t];
+    for (const EmitItem& item : layout.value.tracks[t].items) {
+      std::memcpy(region.data() + at, item.bytes.data(), item.length);
+      at += item.length;
+    }
+  }
+  if (!out.writeAramBlock(probe.trackRegionAram, region)) {
+    return failed<SpcExportResult>(base::Code::CorruptHeader,
+                                   "the encoded track region does not fit in ARAM");
+  }
+
+  // 6. THE V4 HEADER: D (unchanged -- it is the base's own track-region address, and the driver's
+  //    relocation immediate is what pairs with it), E (D + the new span), the eight track pointers, and
+  //    the header's SECOND pointer set. That set's meaning is NOT established (docs/49 section 14.5as
+  //    measured it and refuted "the per-track loop point"), so it is MIRRORED rather than invented --
+  //    which is what 75 of the 77 songs do.
+  const std::uint16_t header = probe.headerAram;
+  const std::uint16_t d = probe.trackRegionAddr;
+  const std::uint16_t e = static_cast<std::uint16_t>((static_cast<std::uint32_t>(d) + layout.value.span) & 0xFFFFu);
+  out.writeAramWord(header, d);
+  out.writeAramWord(static_cast<std::uint16_t>(header + 2), e);
+  for (int t = 0; t < kFf6TrackCount; ++t) {
+    std::uint16_t pointer = e;  // a pointer equal to E is this format's NULL: an unused track
+    if (t < tracksToWrite) {
+      pointer = static_cast<std::uint16_t>(
+          (static_cast<std::uint32_t>(d) + layout.value.trackBase[static_cast<std::size_t>(t)]) & 0xFFFFu);
+    }
+    out.writeAramWord(static_cast<std::uint16_t>(header + 4 + 2 * t), pointer);
+    out.writeAramWord(static_cast<std::uint16_t>(header + 20 + 2 * t), pointer);
+  }
+
+  // 7. THE CONTAINER FIELDS THE WRITER OWNS: the ID666 song title and the game field, when the caller
+  //    supplied them. Everything else in the 256-byte header is the base's.
+  if (!options.title.empty()) out.setTitle(options.title);
+
+  // 8. THE S-DSP ECHO REGISTERS.
+  //
+  //    ROUTING (EON) IS THE ONE ECHO QUANTITY THE MODEL CARRIES: FF6's `$D4`/`$D5` are per-voice send
+  //    bits, which the importer turns into `0xC2`/`0xC3`, so each written track's first echo cue sets
+  //    that voice's bit and a track with no cue keeps the base snapshot's bit. The stream's own
+  //    `$D4`/`$D5` commands then re-set the same bits at play time -- the static register is what a
+  //    listener hears before the first command lands.
+  //
+  //    THE CHIP-GLOBAL PARAMETERS (EDL/EFB/EVOL/FIR/FLG) ARE NOT IN THE MODEL'S TRACK CUES. They come
+  //    from `sequence.snesEcho` when its PROVENANCE IS EXACT -- a snapshot-derived state, whose source
+  //    does not begin "FF6 converter:" -- and otherwise the BASE SNAPSHOT'S DSP BLOCK IS KEPT, because
+  //    the ROM path's converter fills the model with corpus defaults (EFB default, identity FIR) that
+  //    are not this song's. The echo-locales/Lead decision of 2026-10-18 is implemented literally here:
+  //    "do not overwrite a snapshot's FIR with identity"; when no exact state exists, the user's
+  //    snapshot IS the only exact echo this song has, and the report says so.
+  const bool echoPresent = sequence.snesEcho.present;
+  const bool echoIsExact =
+      echoPresent && sequence.snesEcho.source.rfind("FF6 converter:", 0) != 0;
+  bool echoFromModel = false;
+  if (options.writeEchoState && echoIsExact) {
+    const codec::akao::SnesEchoState& echo = sequence.snesEcho;
+    out.setDsp(0x4D, echo.routingMask);                                       // EON
+    out.setDsp(0x2C, static_cast<std::uint8_t>(echo.volume & 0x7F));          // EVOL left
+    out.setDsp(0x3C, static_cast<std::uint8_t>(echo.volume & 0x7F));          // EVOL right
+    out.setDsp(0x7D, static_cast<std::uint8_t>(echo.delay & 0x0F));           // EDL, 16 ms units
+    out.setDsp(0x0D, static_cast<std::uint8_t>(echo.feedback & 0x7F));        // EFB
+    for (std::size_t tap = 0; tap < echo.fir.size(); ++tap) {
+      out.setDsp(static_cast<std::uint8_t>(0x0F + 0x10 * tap), echo.fir[tap]);  // FIR $0F..$7F
+    }
+    // FLG ($6C) bit 5 is the hardware's "echo write DISABLED" bit, so ENABLED clears it. The other
+    // FLG bits (soft reset, mute, noise clock) are the base's and are preserved.
+    std::uint8_t flg = out.dspReg(0x6C);
+    flg = echo.enabled ? static_cast<std::uint8_t>(flg & ~0x20u)
+                       : static_cast<std::uint8_t>(flg | 0x20u);
+    out.setDsp(0x6C, flg);
+    echoFromModel = true;
+  }
+
+  // 9. THE WRITER CHECKS ITS OWN OUTPUT WITH ITS OWN READER before returning it. A snapshot the probe
+  //    refuses is one the round-trip gate, the future .spc import and an emulator would all have to
+  //    argue with; failing here names the defect at its source.
+  {
+    const Ff6AramProbe written = probeFf6SpcAram(out.aram());
+    if (!written.isFf6) {
+      return failed<SpcExportResult>(
+          base::Code::CorruptHeader,
+          "the encoder produced a snapshot its own reader refuses (" + written.reason +
+              "); this is a defect in the writer and the file was not returned");
+    }
+  }
+
+  // 10. THE RESULT: the bytes, the counts, and every loss by class.
+  SpcExportResult result;
+  result.spc = out.toBytes();
+  if (!options.gameTitle.empty()) {
+    // The ID666 game field at 0x4E, 32 bytes, NUL padded -- the same convention `setTitle` uses for the
+    // song field. The container writer is the only code that owns header bytes besides `SpcSnapshot`.
+    constexpr std::size_t kGameFieldOffset = 0x4E;
+    constexpr std::size_t kGameFieldSize = 32;
+    std::memset(result.spc.data() + kGameFieldOffset, 0, kGameFieldSize);
+    const std::size_t count = std::min(options.gameTitle.size(), kGameFieldSize - 1);
+    std::memcpy(result.spc.data() + kGameFieldOffset, options.gameTitle.data(), count);
+  }
+
+  int notesWritten = 0;
+  int eventsWritten = 0;
+  int droppedEvents = 0;
+  for (const TrackEncoding& track : layout.value.tracks) {
+    notesWritten += track.notes;
+    eventsWritten += static_cast<int>(track.items.size());
+    droppedEvents += track.dropped;
+  }
+  result.tracksWritten = tracksToWrite;
+  result.notesWritten = notesWritten;
+  result.eventsWritten = eventsWritten;
+  result.droppedTracks = droppedTracks;
+  result.droppedEvents = droppedEvents;
+
+  if (droppedTracks > 0) result.diagnostics.push_back(droppedTracksLine(droppedTracks));
+  if (droppedEvents > 0) result.diagnostics.push_back(droppedEventsLine(droppedEvents));
+  for (const auto& [what, count] : drops) {
+    result.diagnostics.push_back(std::to_string(count) + " x " + what);
+  }
+  result.diagnostics.push_back(
+      "FF6 output: " + std::to_string(tracksToWrite) + " track(s), " +
+      std::to_string(notesWritten) + " note(s), " + std::to_string(eventsWritten) +
+      " V4 event(s) written into the base snapshot's song region at ARAM $1C24 (" +
+      std::to_string(layout.value.span) + " of " + std::to_string(capacity) +
+      " available byte(s)); the driver image, tables, sample bank, directory, zero page, PC and SPC700 "
+      "registers are the base's, byte for byte");
+  result.diagnostics.push_back(
+      "the V4 stream never contains $FC CpuControlledJump: its destination is a bit the game CPU "
+      "writes, not the file (docs/51)");
+  if (echoFromModel) {
+    result.diagnostics.push_back(
+        "DSP echo: EON/EVOL/EDL/EFB/FIR/FLG written from sequence.snesEcho (source: " +
+        sequence.snesEcho.source + ")");
+  } else if (echoPresent && options.writeEchoState) {
+    result.diagnostics.push_back(
+        "echo: the model's state is corpus defaults (source: " + sequence.snesEcho.source +
+        "); the base snapshot's DSP block is kept, which is the only exact echo available for this "
+        "song -- a snapshot's FIR is never overwritten with the identity filter");
+  } else {
+    result.diagnostics.push_back(
+        "DSP echo: the model carries no usable SnesEchoState; the base snapshot's DSP block is kept, "
+        "which is the only exact echo available for this song (the unedited-driver rule)");
+  }
+
+  base::Result<SpcExportResult> done;
+  done.value = std::move(result);
+  return done;
 }
 
 }  // namespace akseq::codec::snes
+

@@ -118,6 +118,49 @@ export/re-import preserves 26 tracks / 901 notes; FF9 416 keeps its 27 non-empty
 plugin_registry 54, ff8_import 283, ff9_import 2424 — all green; `selftests_all` 10/10; `--ui-strings` 65/65 in
 `en` and `ja`; zero warnings. `docs/86` has the commands, screenshots and the honest limits.
 
+## The FF4/FF5/FF6 SPC output round (2026-10-18, after the output-target correction)
+
+The user's request: enable FF4/FF5/FF6 as output drivers whose exported `.spc` files **follow the unedited
+driver**; bake FF4's missing ADSR/slur features into GAIN; keep the editor able to use 24 channels while
+DISPLAYING the SNES limits (red VU 9–24, red/yellow ARAM past 60 of 64 KiB); rename Reverb to Echo in both
+locales; support SNES echo in place of reverb with source credits; and warn+offer consolidation on export
+of a >8-track song. `docs/87` is the design and verification record.
+
+Landed and verified:
+
+- **Output drivers**: `ff4` (SNES V1), `ff5` (V3), `ff6` (V4) registered through the plugin contract, each
+  writing a complete `.spc` whose driver, tables, sample bank and PC/register state come from the user's own
+  unedited snapshot (`codec::snes::exportSnesSpc`, `SpcSnapshot`); the shell resolves the base from the loaded
+  snapshot, `--driver-base`, or a picker, and writes `.spc` bytes directly (no PSF wrapping). The encoders
+  invert `docs/24`/`docs/44`/`docs/49` with `docs/77` as the effect chart; FF4 bakes release→`$DD` and
+  decay→the measured `$DC`/GAIN engagement (docs/45), counting what cannot be represented.
+- **Gates**: `ff4_spc_export` 220 checks, `ff5_spc_export` 455 (opt-in corpus 67/67 songs note-identical),
+  `ff6_spc_export` 73 (38 of 71 fixture songs fit their snapshot region; 33 refuse with byte counts),
+  `spc_output_driver` 46 (the three drivers through their registry interface), `snes_echo` 67,
+  `track_consolidate` 42. Full suite **109/109** in `build-lead`; each encoder owner's tree also 107/107.
+- **Shipped-path measurement**: an FF5 song exported with no flags writes a 65,920-byte `.spc` and re-opens
+  as the same 8 tracks / 1,600 notes; a 13-track FF7 song aimed at the FF5 writer with an explicit base
+  writes 8 tracks and reports "5 track(s) dropped"; the console's own echo, DSP block, driver bytes and
+  sample bank are byte-identical to the base (asserted per driver).
+- **UI**: VU channels 9–24 red under an 8-channel target, ARAM `used / 64 KiB` with the used figure and
+  percentage red over the budget and yellow from 60 KiB, the export warning modal with a default-off
+  consolidate option, and the "Reverb"→"Echo" rename in `en` and `ja` (loc_catalog 5,726/0; `--ui-strings`
+  65/65 in both). Screenshots looked at: `shots/round87/*.png`, `shots/ui-limits-*.png`, `shots/final_*`.
+- **Echo**: the Player runs an S-DSP echo (8-tap FIR, EDL/EFB/EVOL/FLG, per-voice EON from the existing send
+  bus) instead of the PS1 reverb whenever the model carries `Sequence::snesEcho`; PS1 playback is pinned
+  byte-identical by the existing reverb tests. Exported DSP blocks are written only from snapshot-derived
+  state — corpus defaults keep the base's measured block and say so. About credits nocash fullsnes + the
+  SNESdev S-DSP register documentation and Mesen 2 as the measurement oracle; no code was transcribed.
+- **Pre-existing defects fixed on the way**: `probeFf5Spc` claimed FF4 snapshots as FF5 (the `.spc` open
+  route decoded an FF4 file into 256 invented notes — now discriminated by the V3 driver image, measured
+  0/5888 vs ~5,800/5888); the shared `noPanLine()` helper's claim that SNES AKAO has no pan was false (all
+  three drivers carry pan); `--selftest-ui` had been failing on the effect rack since the markers tab landed
+  (count 2→3 fixed).
+
+Not in this round, named: `.spc` IMPORT for FF4/FF6 (their output therefore needs the user's snapshot
+chosen at export); emulator playback verification (structural/re-import only); FF6's 33/71 corpus fit;
+the xid6 trailer; cross-system (FF7→SNES) sample-slot fidelity.
+
 ## Verification bar
 
 AGENTS.md §7 is the contract: zero warnings in `ui/`, every ctest listed by `ctest -N` green (every `gate_`

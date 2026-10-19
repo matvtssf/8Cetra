@@ -319,6 +319,7 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
 
   codec::snes::SpcExportOptions options;
   options.title = request.title;
+  options.programMap = request.programMap;
   auto exported = codec::snes::exportSnesSpc(driverId, *request.sequence, request.driverBase, options);
   if (!exported.ok()) {
     result.report.diagnostics.push_back(std::string(driverId) + " output: " + exported.error.detail);

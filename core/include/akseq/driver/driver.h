@@ -28,6 +28,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -125,6 +126,13 @@ struct OutputRequest {
   // (docs/87 §1). A driver that needs it says so through `wantsDriverBase()` and refuses encoding without
   // it.
   std::span<const std::uint8_t> driverBase{};
+  // OPTIONAL: THE TARGET'S PROGRAM NUMBER FOR EACH PROGRAM IN THE MODEL. The SNES writers address the
+  // base snapshot's OWN sample slots (FF4/FF5's sample-directory id, FF6's SRCN), while an import that
+  // went through the mapping modal carries FF7 program numbers. The shell fills this with the reverse of
+  // the mapping it applied, so a mapped import exports to the slots the song actually plays. EMPTY IS THE
+  // NORMAL CASE and means "the model's numbers already are the target's", which is what the converters do
+  // when no mapping was applied (their documented default). Drivers other than the SNES trio ignore it.
+  std::map<int, int> programMap;
   // The song title, already resolved by the caller. Used only for the tag it writes (never for logic).
   std::string title;
 };

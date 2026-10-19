@@ -1004,7 +1004,7 @@ reverb.col.aram = Buffer
 reverb.unit.ms = ms
 #. Marks the row that is the song's current preset.
 reverb.current = (current)
-#. Tooltip on the "..." button beside the Songs tab's Reverb row.
+#. Tooltip on the "..." button beside the Songs tab's Echo row.
 reverb.hint = Choose the song's echo preset
 #. Undo label and status line after a preset change. {preset} is the driver's own preset name.
 status.reverb.done = echo preset {preset} (type {type})

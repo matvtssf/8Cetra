@@ -4163,17 +4163,23 @@ std::vector<std::string> MainWindow::transportReport() const {
     const int state = transport_ == nullptr ? 0 : transport_->aramBudgetStateForCheck();
     const std::string readout =
         transport_ == nullptr ? std::string() : transport_->aramPaneReadout().toStdString();
-    char limit[768];
+    char vu[96];
+    if (target.budget.channels >= 24) {
+      std::snprintf(vu, sizeof(vu), "VU channels 1-24 normal, none RED");
+    } else if (target.budget.channels <= 0) {
+      std::snprintf(vu, sizeof(vu), "VU channels 1-24 RED (the target declares no channels)");
+    } else {
+      std::snprintf(vu, sizeof(vu), "VU channels 1-%d normal, %d-24 RED", target.budget.channels,
+                    target.budget.channels + 1);
+    }
+    char limit[832];
     std::snprintf(limit, sizeof(limit),
                   "hardware limits: output target '%s' (chip %s, %d channel(s), %lld KiB ARAM); song %zu "
-                  "track(s); VU channels 1-%d normal, %d-%d RED; ARAM figure %lld/%lld KiB; pane \"%s\"; "
-                  "state=%s",
+                  "track(s); %s; ARAM figure %lld/%lld KiB; pane \"%s\"; state=%s",
                   std::string(target.id).c_str(), std::string(akseq::config::driverChipLabel(target)).c_str(),
                   target.budget.channels,
-                  static_cast<long long>(target.budget.aramBytes) / 1024, seq_.tracks.size(),
-                  std::min<int>(target.budget.channels, 24),
-                  std::min<int>(target.budget.channels + 1, 24), 24, figures.used / 1024,
-                  figures.limit / 1024, readout.c_str(),
+                  static_cast<long long>(target.budget.aramBytes) / 1024, seq_.tracks.size(), vu,
+                  figures.used / 1024, figures.limit / 1024, readout.c_str(),
                   state == 2 ? "OVER-LIMIT-RED" : state == 1 ? "NEAR-LIMIT-YELLOW" : "NORMAL");
     out.push_back(limit);
     // AND WHAT THE EXPORT MODAL SAID, if an export has run this session (docs/87 §3). The merge report's own
@@ -5738,6 +5744,22 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   request.bank = playback_.sharedBank().get();
   request.driverBase = baseBytes;
   request.title = tagTitle.toStdString();
+  // THE MODEL'S PROGRAM SPACE VS THE SNAPSHOT'S SAMPLE SLOTS (docs/87 §6). The converters keep the game's
+  // own program numbers when no mapping was applied — the normal import — but an import that went through
+  // the mapping modal carries FF7 program numbers while the SPC writer addresses the base's own sample
+  // slots. `rememberedSnesMapping_` is the modal's forward answer (source slot -> FF7 program), so the
+  // writer gets its INVERSE. A cross-system export (an FF7 song written with the FF5 driver) has no such
+  // mapping and says so: the snapshot's slots then receive numbers chosen against another bank.
+  for (const auto& [sourceSlot, mappedProgram] : rememberedSnesMapping_) {
+    request.programMap[mappedProgram] = sourceSlot;
+  }
+  const std::string targetId = driverId.toStdString();
+  const bool sameSystem = driverId_ == targetId;
+  if (!sameSystem) {
+    psfExportDetail_.push_back(
+        "spc export: this song came from '" + driverId_ + "' and is being written by the '" + targetId +
+        "' driver; the snapshot's sample slots may not match another bank's instruments (docs/87 §6)");
+  }
   if (!driver->canEncode(request)) {
     if (error != nullptr) {
       *error = QStringLiteral("%1: this song cannot be written by the %2 driver")
@@ -14502,14 +14524,19 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track))) {
     if (entry.inUse) ++inserted;
   }
-  const int expected = 2 + static_cast<int>(inserted);
+  // THREE FIXED TABS, NOT TWO. This check was written when the rack had "Main" and "Tempo"; the markers
+  // round (commit ed10b3a) added a "Markers" tab between Tempo and the per-effect tabs, and the count was
+  // never updated — so `--selftest-ui` had been reporting FAIL on a correct rack ever since. The count is
+  // taken from the rack's own contract (`rebuildTabs`: Main, Tempo, Markers, then one per inserted effect)
+  // and the failure message names all three so the next added tab cannot be mistaken for this one.
+  const int expected = 3 + static_cast<int>(inserted);
   char line[256];
   std::snprintf(line, sizeof(line), "effect rack: track=%d tabs=%d expected=%d mainTab='%s' mainLanes=%d",
                 track + 1, rack_->tabCount(), expected, rack_->tabText(0).toStdString().c_str(),
                 rack_->laneCount());
   out.push_back(line);
   out.push_back(std::string("effect rack: ") + (rack_->tabCount() == expected ? "PASS" : "FAIL") +
-                ": one tab per inserted effect beside Main and Tempo");
+                ": one tab per inserted effect beside Main, Tempo and Markers");
   for (int i = 0; i < rack_->tabCount(); ++i) {
     const QString tab = rack_->tabText(i);
     const QString values = rack_->pageValues(i);

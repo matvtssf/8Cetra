@@ -152,13 +152,6 @@ std::string droppedEventsLine(int dropped) {
          "above).";
 }
 
-std::string noPanLine(int events) {
-  if (events <= 0) return {};
-  return std::to_string(events) +
-         " pan event(s) dropped: SNES AKAO has no per-voice pan command (docs/77 Section 3.8); the "
-         "S-DSP mixes both voices to both channels.";
-}
-
 // --- the dispatch ------------------------------------------------------------------------------------
 
 base::Result<SpcExportResult> exportSnesSpc(std::string_view driverId,

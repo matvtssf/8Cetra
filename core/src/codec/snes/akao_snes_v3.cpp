@@ -13,6 +13,11 @@
 
 #include "akseq/codec/snes/akao_snes_v3.h"
 
+// THE DRIVER IMAGE, for the one discriminator the zero-page shape cannot supply (see Ff5Probe's
+// `driverImageBytesDiffering`): an FF4 snapshot has an eight-pointer dp array too, so "FF5-shaped
+// pointers" is not identity. This is the same generated image `probeFf5Rom` matches byte for byte.
+#include "akseq/codec/snes/akao_snes_v3_rom.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -849,14 +854,37 @@ Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept {
   //     13-151 for real arrays against 1, 2, 3, 4 for that rejected cluster. It is measured on
   //     DISTINCT pointers because a duplicate is an inactive track, not a shift. Distinct-gap 8 still
   //     excludes the 1-4 cluster with a clear margin, and admits 127 Musica Machina's genuine 13.
+  // THE DRIVER IMAGE, and why the shape test above is not enough. MEASURED 2026-10-18: an FF4 snapshot
+  // also carries an eight-pointer dp array (the V1 driver keeps one), so `zeroPageShaped` alone answered
+  // TRUE for FF4 snapshots — and the app's `.spc` route accepted `FF4SNES/01 The Prelude.spc` as FF5 and
+  // decoded 256 invented notes from it. The V3 driver image is byte-identical in ARAM $0200-$18FF across
+  // the FF5 corpus (0 of 5888 differing in all 68 fixtures) and differs from FF4's by ~5,800 of 5888, so
+  // it is the identity test the pointer shape cannot be. The tolerance is the same kind the ROM probe
+  // uses: a few bytes may be a per-dump quirk, half the image may not.
+  constexpr int kDriverImageTolerance = 64;
+  if (spc.aram.size() >= kFf5DriverImage.size()) {
+    int differing = 0;
+    for (std::size_t i = 0x0200; i < 0x1900 && i < kFf5DriverImage.size(); ++i) {
+      if (spc.aram[i] != kFf5DriverImage[i]) ++differing;
+    }
+    p.driverImageBytesDiffering = differing;
+  }
+  const bool driverImageMatches =
+      p.driverImageBytesDiffering >= 0 && p.driverImageBytesDiffering <= kDriverImageTolerance;
   const bool zeroPageShaped =
       p.distinctPointersInSongArea >= 2 && p.minimumDistinctPointerGap >= 8;
-  p.isFf5 = zeroPageShaped;
+  p.isFf5 = zeroPageShaped && driverImageMatches;
   if (p.isFf5) {
-    p.reason = "zero-page track array present and well spaced";
+    p.reason = "zero-page track array present and well spaced, and the V3 driver image is present";
     if (p.looksLikeFf4Header) {
       p.reason += "; $2000 also looks pointer-shaped, which in FF5 is shared sample data";
     }
+  } else if (zeroPageShaped && !driverImageMatches) {
+    // THE CASE THIS FIX EXISTS FOR: the pointers alone would have said FF5, but the driver is not V3.
+    // Naming it stops the refusal from reading as "this is FF4" when the bytes may be neither game.
+    p.reason = "zero-page track array shaped like FF5, but the V3 driver image is absent (" +
+               std::to_string(p.driverImageBytesDiffering) + " of 5888 byte(s) differ from FF5's)";
+    if (p.looksLikeFf4Header) p.reason += "; ARAM $2000 has FF4's header shape";
   } else if (p.looksLikeFf4Header) {
     p.reason = "FF4-shaped header at $2000 and no FF5 zero-page array";
   } else {

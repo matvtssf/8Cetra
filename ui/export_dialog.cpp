@@ -132,19 +132,17 @@ ExportLimitDialog::ExportLimitDialog(const Theme& theme, int channelBudget, int 
   channelNote->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(theme_.danger.name()));
   cardLayout->addWidget(channelNote);
 
-  // THE MEMORY SENTENCE, when the song is over (red) or near (yellow) the target's budget. It is classified
-  // with the SAME `aramBudgetState` the ARAM readout uses, so the modal and the meter cannot disagree about
-  // whether this song is over.
+  // THE MEMORY SENTENCE, when the song is OVER the target's budget. Classified with the SAME
+  // `aramBudgetState` the ARAM readout uses, so the modal and the meter cannot disagree about whether this
+  // song is over; only `OverLimit` is shown because the sentence says "over", and a near-limit song (the
+  // readout's yellow state) is within the budget and needs no warning.
   const AramBudgetState memoryState = aramBudgetState(estimatedAramBytes_, aramLimitBytes_);
-  if (aramLimitBytes_ > 0 && memoryState != AramBudgetState::Normal) {
+  if (aramLimitBytes_ > 0 && memoryState == AramBudgetState::OverLimit) {
     auto* memoryNote = new QLabel(text(kMemoryKey, {{"used", asK(estimatedAramBytes_).toStdString()},
                                                    {"limit", asK(aramLimitBytes_).toStdString()}}),
                                   card);
     memoryNote->setWordWrap(true);
-    memoryNote->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;")
-                                  .arg((memoryState == AramBudgetState::OverLimit ? theme_.danger
-                                                                                  : theme_.caution)
-                                           .name()));
+    memoryNote->setStyleSheet(QStringLiteral("color: %1; font-weight: 600;").arg(theme_.danger.name()));
     cardLayout->addWidget(memoryNote);
   }
 

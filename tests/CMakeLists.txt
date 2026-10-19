@@ -1038,3 +1038,86 @@ add_executable(player_dynamic_alloc player_dynamic_alloc.cpp)
 target_link_libraries(player_dynamic_alloc PRIVATE akseq_core)
 target_compile_options(player_dynamic_alloc PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME player_dynamic_alloc COMMAND player_dynamic_alloc)
+
+# THE FF6 SPC OUTPUT DRIVER AND ITS SNAPSHOT READER (docs/87 Section 1/6). The exported `.spc` must be
+# the user's unedited snapshot with the song's bytes replaced, so this gate decodes a real ROM song,
+# exports it into the matching real snapshot, reads the exported bytes back with the ARAM reader added
+# for that purpose, and compares notes/tempo plus the byte-identity of every region the writer must not
+# touch. Fixture-backed: exits 3 (CTest SKIP) when FF6SNES/ is absent.
+add_executable(ff6_spc_export ff6_spc_export.cpp)
+target_link_libraries(ff6_spc_export PRIVATE akseq_core)
+target_compile_options(ff6_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff6_spc_export PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"" "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+add_test(NAME ff6_spc_export COMMAND ff6_spc_export)
+set_tests_properties(ff6_spc_export PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE TRACK CONSOLIDATION (docs/87 Section 3): the export modal's "consolidate the tracks as best it can"
+# option for a target with fewer channels than the song has tracks. Fixture-free by design — the test builds
+# tracks with known sounding spans, so it can assert the EXACT surviving ticks and keys, the per-source-track
+# drop counts, the destination's-writer-wins control rule, the copied ties and determinism.
+add_executable(track_consolidate track_consolidate.cpp)
+target_link_libraries(track_consolidate PRIVATE akseq_core)
+target_compile_options(track_consolidate PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME track_consolidate COMMAND track_consolidate)
+
+# THE SNES S-DSP ECHO UNIT (docs/87 Section 4). The user, 2026-10-18: "All UI elements that mention
+# 'Reverb' should turn into 'Echo' ... We will have to start supporting SNES echo too in place of
+# reverb." This pins the hardware arithmetic on synthetic impulses (delay = EDL*512 at 32 kHz, FIR tap
+# order and shape, the EFB/128 decay law, stability at EFB=127, EVOL=0 and FLG silence) and then the
+# Player integration: a Sequence that carries `snesEcho` must render an audible, decaying echo tail, and
+# a present-but-silent model (EVOL=0, or FLG write-enable clear) must be byte-identical to no effect.
+# Fixture-free, so it can never silently skip.
+add_executable(snes_echo snes_echo.cpp)
+target_link_libraries(snes_echo PRIVATE akseq_core)
+target_compile_options(snes_echo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_echo PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"" "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME snes_echo COMMAND snes_echo)
+
+# THE FF4 (AKAO SNES V1) .spc OUTPUT ENCODER. The round-trip gate of docs/87 Section 6: a real FF4
+# snapshot is decoded with the project's own importer, its model is exported back into the SAME snapshot
+# through exportSnesSpc("ff4", ...), and the exported bytes are re-decoded and compared on track count,
+# note count, every note's (tick, key, audible span) and the tempo. It also pins the ADSR -> GAIN bake
+# against the MEASURED S-DSP GAIN table in docs/45 Section 2 (with a mutation control that fails if the
+# bake is absent or wrong), the driver/sample-bank preservation, the S-DSP echo registers, and the
+# by-name refusal of a different SNES driver. Needs FF4SNES/, so it exits 3 and CTest reports SKIP
+# without it - a skipped test is not a passing test (docs/04 Section 4.5).
+add_executable(ff4_spc_export ff4_spc_export.cpp)
+target_link_libraries(ff4_spc_export PRIVATE akseq_core)
+target_link_libraries(ff4_spc_export PRIVATE akseq_chip_test_support)
+target_compile_options(ff4_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff4_spc_export PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME ff4_spc_export COMMAND ff4_spc_export)
+set_tests_properties(ff4_spc_export PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE FF5 (AKAO SNES V3) .spc OUTPUT ENCODER (docs/87 Section 6, the round brief's acceptance list).
+# Four real snapshots (Ahead on our Way, The Battle, The Silent Beyond, A New Origin) are decoded with the
+# project's own importer, exported back into the SAME snapshot through exportSnesSpc("ff5", ...), and the
+# exported bytes are re-decoded and compared on non-empty track count, total note count, every note's
+# key/tick/duration and the head tempo (1%). The file must still probe as FF5 and be exactly one .spc, and
+# every ARAM byte outside the song's own region (driver image, tables, sample bank, DSP registers, PC) must
+# be byte-identical to the base - the "follow the unedited driver" rule. It also checks that an EDITED
+# model carries (a transposed track, an edited tempo including the snapshot's dp $7D, an edited
+# SnesEchoState and writeEchoState=false), that maxTracks drops by count, that export is deterministic, and
+# the by-name refusals. Notes are asserted > 0 on both sides, so an encoder that writes nothing cannot pass.
+# Needs FF5SNES/, so it exits 3 and CTest reports SKIP without it - a skipped test is not a passing test.
+add_executable(ff5_spc_export ff5_spc_export.cpp)
+target_link_libraries(ff5_spc_export PRIVATE akseq_core)
+target_compile_options(ff5_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_spc_export PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_spc_export COMMAND ff5_spc_export)
+set_tests_properties(ff5_spc_export PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE THREE SNES OUTPUT DRIVERS THROUGH THEIR OWN INTERFACE (docs/87 Section 6) - the Lead's integration
+# gate. The per-driver tests above exercise each encoder; this one drives `driver::outputDriverById(id)
+# ->encode()` EXACTLY as the shell does (registry lookup, OutputRequest with the user's unedited .spc as
+# the base, OutputForm::SpcSnapshot) and re-imports each driver's output through the same decoder the app
+# uses. It asserts what no single-driver test can: all three ids are registered, all three demand a driver
+# base, all three write the container the shell expects, the base's PC survives (the file follows the
+# unedited driver), and no base is refused. Fixture-backed on all three sets, so it exits 3 and SKIPs when
+# they are absent (a skipped gate is not a passing gate).
+add_executable(spc_output_driver spc_output_driver.cpp)
+target_link_libraries(spc_output_driver PRIVATE akseq_core)
+target_compile_options(spc_output_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(spc_output_driver PRIVATE "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+add_test(NAME spc_output_driver COMMAND spc_output_driver)
+set_tests_properties(spc_output_driver PROPERTIES SKIP_RETURN_CODE 3)
