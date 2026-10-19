@@ -1735,6 +1735,10 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     std::uint32_t loopBytes = 0;
     std::uint8_t tuning = 0;
     std::size_t brrLength = 0;
+    // WHERE THE BRR PAYLOAD IS IN THE ROM: the record's own offset plus its two-byte length delimiter.
+    // Carried so the articulation can name its source image location (`sourceBrrOffset`), which the
+    // cross-SNES SPC export needs to copy the cartridge's bytes verbatim into another driver's snapshot.
+    std::size_t brrAt = 0;
   };
   std::vector<Instrument> instruments;
 
@@ -1754,6 +1758,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     Instrument instrument;
     instrument.id = id;
     instrument.brrLength = length;
+    instrument.brrAt = static_cast<std::size_t>(at) + 2u;
     instrument.brr = decodeBrr(std::span<const std::uint8_t>(data + at + 2u, length));
     // ---- THE LOOP TABLE IS 4-BYTE ENTRIES INDEXED BY SAMPLE ID, AND THE OFFSET IS THE u16 AT +2 ----
     //
@@ -2022,6 +2027,11 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     articulation.fineTuneCents = row.fineTuneCents + row.loopPitchCorrectionCents + articulationShift.cents;
     articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
     articulation.sourceBrrBytes = static_cast<std::uint32_t>(row.brrBytes);
+    // THE CARTRIDGE LOCATION OF THOSE BYTES, for the cross-SNES SPC export (see the field's comment in
+    // akako_bank.h): the ROM payload offset and the loop table's BRR byte offset. Both are facts this builder
+    // read; the export copies `lengthBytes` from `offset` verbatim rather than decoding and re-encoding.
+    articulation.sourceBrrOffset = static_cast<std::uint32_t>(instrument.brrAt);
+    articulation.sourceBrrLoop = instrument.loopBytes;
     row.spuLoop = articulation.spuLoop;
 
     result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(),
@@ -2654,6 +2664,11 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
     art.fineTuneCents = tuningFineCents[static_cast<std::size_t>(i)] + rateShift.cents;
     art.storedRateHz = static_cast<std::uint32_t>(std::lround(storedRate));
     art.sourceBrrBytes = snes::kFf5LibrarySamples[i].lengthBytes;
+    // THE CARTRIDGE LOCATION OF THOSE BYTES (see `AkaoArticulation::sourceBrrOffset`): the library row's own
+    // ROM address and BRR loop offset. `romAddress == 0` means the sample exists only in ARAM, so the
+    // articulation keeps offset 0 and the cross-SNES export names the row instead of copying from offset 0.
+    art.sourceBrrOffset = snes::kFf5LibrarySamples[i].romAddress;
+    art.sourceBrrLoop = snes::kFf5LibrarySamples[i].loopOffset;
     if (isLooped) {
       ++looped;
     }
@@ -3123,6 +3138,11 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     art.spuStart = artStart;
     art.spuLoop = artLoop;
     art.sourceBrrBytes = s.lengthBytes;
+    // THE CARTRIDGE LOCATION OF THOSE BYTES (see `AkaoArticulation::sourceBrrOffset`): the library row's unique
+    // ROM content match and its recorded BRR loop offset. Without these the cross-SNES export would have to
+    // search the ROM for the bytes, and a search is a guess where the generator already recorded the answer.
+    art.sourceBrrOffset = s.romAddress;
+    art.sourceBrrLoop = s.loopOffset;
     // FF6'S OWN DEFAULT ENVELOPE, READ FROM THE ROM -- NOT FF4's, AND NOT A GUESS AT THE RUNTIME TABLE.
     //
     // `$DC ProgChange` (ARAM $1502) reads `!$1A80+y`/`!$1A81+y` with `y = 2*program` and writes those straight

@@ -1122,6 +1122,21 @@ target_compile_definitions(ff4_sample_bytes PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOU
 add_test(NAME ff4_sample_bytes COMMAND ff4_sample_bytes)
 set_tests_properties(ff4_sample_bytes PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE CROSS-SNES SAMPLE TRANSPLANT (the 2026-10-19 conversion rule: a song converted between FF4/FF5/FF6 keeps
+# the SOURCE game's sample set, and an unmodified sample keeps its ORIGINAL BRR bytes - no decode/re-encode).
+# The fixture-free half proves the mechanism on the compiled-in supplied bases (FF6 snapshot -> FF4 base, the
+# bank route -> FF6 base, budget/slot refusals, and the untouched same-game export); the real-cartridge half
+# exports an FF6 song to FF4 and an FF4 song to FF6 through the driver REGISTRY and compares every used sample
+# against the source image's bytes, then re-imports through the target driver's decoder. The cartridge half
+# prints a skip line when FF4SNES/ or FF6SNES/ is absent; the rest still runs, so this is not SKIP-gated.
+add_executable(snes_sample_transplant snes_sample_transplant.cpp)
+target_link_libraries(snes_sample_transplant PRIVATE akseq_core)
+target_compile_options(snes_sample_transplant PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_sample_transplant PRIVATE
+    "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME snes_sample_transplant COMMAND snes_sample_transplant)
+
 # THE FF5 (AKAO SNES V3) .spc OUTPUT ENCODER (docs/87 Section 6, the round brief's acceptance list).
 # Four real snapshots (Ahead on our Way, The Battle, The Silent Beyond, A New Origin) are decoded with the
 # project's own importer, exported back into the SAME snapshot through exportSnesSpc("ff5", ...), and the

@@ -62,6 +62,17 @@ struct AkaoArticulation {
   // it; the ARAM meter does, and that is the user's rule of 2026-10-19 - an imported SNES song's memory figure
   // is the space its ORIGINAL BRR samples take, not the (larger) 44.1 kHz PSX-ADPCM copies this build plays.
   std::uint32_t sourceBrrBytes = 0;
+  // WHERE THOSE BYTES ARE, for the cross-SNES SPC export. `sourceBrrOffset` is the offset of the BRR PAYLOAD
+  // (the length delimiter excluded) in the image the bank was built from - a cartridge for the per-game
+  // builders, or the `.spc` file for `buildSnesAutoBankForImport` - and `sourceBrrLoop` is the BRR byte offset
+  // of the loop start inside that payload. The export copies the payload VERBATIM into the target snapshot
+  // (`play::snes_sample_transplant`): the user's 2026-10-19 rule is that an unmodified sample must keep its
+  // ORIGINAL BRR bytes, with no decode/re-encode, and a source game's bank must reach a different game's
+  // driver that way. 0 in `sourceBrrOffset` means "this articulation does not carry an image location"
+  // (a hand-built row, or FF5's rows whose sample is absent from the cartridge); the transplant names such a
+  // row rather than copying bytes from offset 0.
+  std::uint32_t sourceBrrOffset = 0;
+  std::uint32_t sourceBrrLoop = 0;
   // THE RATE THIS ARTICULATION'S SAMPLE BYTES ARE STORED AT, in Hz. 44100 (the SPU's own) for every bank
   // read out of a PSF image and for FF4's and FF5's builds, which resample to it.
   //

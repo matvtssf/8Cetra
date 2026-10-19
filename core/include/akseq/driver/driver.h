@@ -131,6 +131,25 @@ struct OutputRequest {
   // (docs/87 §1). A driver that needs it says so through `wantsDriverBase()` and refuses encoding without
   // it.
   std::span<const std::uint8_t> driverBase{};
+  // OPTIONAL: THE SOURCE GAME'S OWN SAMPLE IMAGE, for a cross-SNES export (source driver ff4/ff5/ff6, target
+  // a DIFFERENT one of the three). The user's conversion rule of 2026-10-19: a song converted between the SNES
+  // games must KEEP THE SOURCE GAME'S SAMPLE SET, and an unmodified sample must keep its ORIGINAL BRR bytes.
+  // So the exported snapshot is the TARGET driver's snapshot with the USED source samples transplanted: this
+  // span carries the image whose packed BRR records hold them -- the loaded SOURCE `.spc` bytes when the song
+  // came from a snapshot, otherwise the source cartridge's bytes -- and `play::transplantSnesSamples` copies
+  // the used payloads verbatim into the target base snapshot and re-points its S-DSP directory at them.
+  // EMPTY IS THE ORDINARY CASE: same-game export (source == target, byte-identical to before) and the
+  // PS1 -> SNES path (the target game's own bank, which is the user's rule for those sources).
+  std::span<const std::uint8_t> sourceSampleImage{};
+  // WHAT THOSE BYTES ARE: "rom" or "spc". Empty lets the exporter decide from the image's own shape, and an
+  // image it cannot classify is refused by name rather than searched. Only read when `sourceSampleImage` is
+  // non-empty.
+  std::string sourceSampleKind;
+  // THE SOURCE GAME whose sample-slot numbering the model's program numbers address: "ff4", "ff5" or "ff6".
+  // Normally the same as `sourceDriverId`; kept separate because the TRANSPLANT is about which game's sample
+  // slots the model names, not which driver wrote it, and the two could differ for a re-imported document.
+  // Empty means the source driver id is used.
+  std::string sourceGameId;
   // OPTIONAL: THE TARGET'S PROGRAM NUMBER FOR EACH PROGRAM IN THE MODEL. The SNES writers address the
   // base snapshot's OWN sample slots (FF4/FF5's sample-directory id, FF6's SRCN), while an import that
   // went through the mapping modal carries FF7 program numbers. The shell fills this with the reverse of

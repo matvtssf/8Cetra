@@ -457,6 +457,12 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     AkaoArticulation art;
     art.spuStart = cursor;
     art.sourceBrrBytes = record.lengthBytes;
+    // THE IMAGE LOCATION OF THOSE BYTES, for the cross-SNES SPC export: on the cartridge route `record.offset`
+    // is the payload's ROM offset; on the `.spc` route it is the payload's offset in the snapshot FILE (the
+    // extractor adds the 0x100-byte container header), which is exactly the image a caller holds for a `.spc`
+    // open. `record.loopOffset` is the recorded BRR loop offset, meaningful only where `loopIsRecorded` is set.
+    art.sourceBrrOffset = record.offset;
+    art.sourceBrrLoop = record.loopIsRecorded != 0 ? record.loopOffset : 0;
     art.spuLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
     // THE AKAO FAMILY'S NEUTRAL ENVELOPE. FF4's note-on pair is ADSR1 $FF / ADSR2 $E0 and FF6's cartridge carries
     // the same pair as its per-program default (ROM 0x05203A) -- so this is the family's default, not one game's

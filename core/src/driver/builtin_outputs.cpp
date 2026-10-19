@@ -20,6 +20,7 @@
 #include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/snes_sample_transplant.h"
 #include "akseq/play/target_bake.h"
 
 #include <cstddef>
@@ -369,7 +370,55 @@ base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std:
   codec::snes::SpcExportOptions options;
   options.title = request.title;
   options.programMap = request.programMap;
-  auto exported = codec::snes::exportSnesSpc(driverId, *toWrite, request.driverBase, options);
+  // THE BASE THE WRITER GETS: the caller's own snapshot, byte for byte, unless a CROSS-SNES export has to carry
+  // the SOURCE game's used samples into it (below).
+  std::span<const std::uint8_t> baseForWriter = request.driverBase;
+
+  // ---- A CROSS-SNES EXPORT CARRIES THE SOURCE GAME'S USED SAMPLES, AS THEIR ORIGINAL BRR BYTES -------------
+  //
+  // The user's conversion rule of 2026-10-19: SNES -> a DIFFERENT SNES keeps the SOURCE game's sample set, so
+  // the exported `.spc` must be the TARGET driver's snapshot carrying the source samples, not the target's own
+  // library. `play::transplantSnesSamples` copies the used payloads verbatim (no BRR decode/re-encode),
+  // re-points the target's S-DSP directory at them, and hands back the program map the writer must use so the
+  // operands it emits address those directory entries. A transplant that cannot be done is REFUSED here rather
+  // than falling back to the target's samples, because that fallback is the defect being fixed.
+  //
+  // THE TRIGGER IS THE CALLER'S, as the shell contract states: a different SNES source driver, both ends on the
+  // SNES trio, and a source image to read. Same-game export (source == target) and the PS1 -> SNES path leave
+  // `sourceSampleImage` empty and are untouched, so their output is byte-identical to before.
+  const auto isSnesDriverId = [](std::string_view id) {
+    return id == "ff4" || id == "ff5" || id == "ff6";
+  };
+  const std::string sourceGame = request.sourceGameId.empty() ? request.sourceDriverId : request.sourceGameId;
+  std::vector<std::uint8_t> transplantedBase;  // outlives `baseForWriter` only inside this call
+  if (!request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
+      isSnesDriverId(request.sourceDriverId) && request.sourceDriverId != driverId) {
+    play::SnesTransplantOptions transplantOptions;
+    transplantOptions.targetDriverId = driverId;
+    transplantOptions.sourceGameId = sourceGame;
+    transplantOptions.sourceImage = request.sourceSampleImage;
+    transplantOptions.sourceImageKind = request.sourceSampleKind;
+    // THE SOURCE BANK IS THE CALLER'S `bank` ON THIS PATH (the shell keeps the SOURCE game's bank for an
+    // SNES -> SNES conversion), and it is what joins the model's programs to the source image's BRR records.
+    transplantOptions.sourceBank = request.bank;
+    transplantOptions.programMap = request.programMap;
+    play::SnesTransplantResult transplanted =
+        play::transplantSnesSamples(request.driverBase, *toWrite, transplantOptions);
+    if (!transplanted.ok()) {
+      const std::string reason = std::string(driverId) + " output: " + transplanted.error;
+      result.report.diagnostics.push_back(reason);
+      return {.value = std::move(result),
+              .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    transplantedBase = std::move(transplanted.baseSpc);
+    for (const std::string& line : transplanted.diagnostics) {
+      result.report.diagnostics.push_back(line);
+    }
+    options.programMap = transplanted.programMap;
+    baseForWriter = std::span<const std::uint8_t>(transplantedBase);
+  }
+
+  auto exported = codec::snes::exportSnesSpc(driverId, *toWrite, baseForWriter, options);
   if (!exported.ok()) {
     result.report.diagnostics.push_back(std::string(driverId) + " output: " + exported.error.detail);
     return {.value = std::move(result), .error = exported.error};
