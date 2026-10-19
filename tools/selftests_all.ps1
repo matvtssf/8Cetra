@@ -17,6 +17,9 @@
 #   selftest-ui            needs nothing
 #   selftest-songlist-preview  no argument, but it opens one song from each of the FF7/FF8/FF9
 #                              fixture folders, so all three folders must exist
+#   selftest-hex           no argument; it loads the FF7 PSF fixture itself and picks one FF5 `.spc` from
+#                              the FF5SNES folder, both compiled into the app as its fixture directories,
+#                              so both folders must exist (docs/89)
 #
 # MEASURED 2026-10-13, all seven exit 0 with these fixtures. If a fixture is genuinely missing on this
 # machine the run says SKIP for that flag and the table shows it, so a missing fixture can never be
@@ -66,7 +69,12 @@ $cases = @(
   @{ flag = "selftest-reverb-bank";  args = @("--rom", $ff6, "--snes-song", "0", "--replace-bank");     needs = "a REPLACED bank" },
   @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" },
   @{ flag = "selftest-songlist-preview"; args = @();                                                    needs = "the FF7/FF8/FF9 fixture folders";
-     needsPaths = @("FF7PSF", "FF8PSF", "FF9PSF") }
+     needsPaths = @("FF7PSF", "FF8PSF", "FF9PSF") },
+  # THE HEX VIEWER (docs/89). Its two halves are the FF7 PSF fixture (loaded by the check itself) and one FF5
+  # `.spc` chosen from FF5SNES — both directories are compiled into the app (`AKSEQ_FIXTURE_DIR` /
+  # `AKSEQ_SPC_FIXTURE_DIR`), so the FOLDERS are what it needs.
+  @{ flag = "selftest-hex";          args = @();                                                        needs = "the FF7 PSF + FF5 SPC folders";
+     needsPaths = @("FF7PSF", "FF5SNES") }
 )
 
 $rows = @()

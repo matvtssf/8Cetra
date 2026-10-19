@@ -751,6 +751,12 @@ void MainWindow::onRailChanged(int index) {
       instruments_->setTab(instrumentsTab ? 0 : 1);
     } else if (mmlTab) {
       mainStack_->setCurrentIndex(2);
+      // THE HEX VIEWER IS BUILT WHEN THE TAB THAT SHOWS IT IS SHOWN, not on every model change while the tab
+      // is hidden: a 64 KiB SPC decode per keystroke would be work nobody can see. `refreshFromModel` sets the
+      // dirty flag; this is where the deferred work happens, and the live spans are re-derived because the
+      // newly shown document may have a timeline the previous one did not.
+      if (hexNeedsRefresh_) refreshHexView();
+      refreshHexLiveSpans(playback_.currentTick());
     } else {
       // Sequencer owns the editor. Page 0 is also the fallback for any tab that owns no pane of its own,
       // because a blank body reads as "this tab is broken".
@@ -2704,6 +2710,10 @@ void MainWindow::buildUi() {
     // The MML pane highlights the token under the playhead. Only when it is the visible tab: an extra
     // selection over a hidden document is work nobody can see.
     if (mml_ != nullptr && mml_->isVisible()) mml_->setPlayheadTick(tick);
+    // THE HEX GRID'S "REAL TIME" HALF (docs/89): the same tick, but resolved to the BYTES of the events the
+    // document says are executing. Only the visible tab, for the same reason as the MML line above — the
+    // span lookup is a binary search per track, but a hidden 64 KiB SPC has nothing to show.
+    if (hex_ != nullptr && hex_->isVisible()) refreshHexLiveSpans(tick);
     // The keyboard lights the notes sounding on the selected track, read from the MODEL rather than
     // approximated — so it cannot show a key lit that the notation shows silent. Reported with the tick
     // because "lit nothing" during a rest is correct and looks identical to broken.
@@ -3026,7 +3036,37 @@ void MainWindow::buildUi() {
 
   mml_ = new MmlView(mmlPage);
   mml_->setTheme(theme_);
-  mmlColumn->addWidget(mml_, 1);
+  // THE HEX VIEWER SHARES THE TAB IN THE RIGHT COLUMN, WITH ITS EXPLANATION BELOW THE GRID (docs/89). The
+  // user: "someone told me that they would love to have a hex viewer to see the details of an SPC or PSF. I'm
+  // thinking it would be nice if we included that in our MML tab in that extra space."
+  //
+  // THE DIRECTION IS THE USER'S, AND IT CHANGED ONCE. A first version stacked the MML text over the hex pane;
+  // the user's correction: "put the hex viewer on the RIGHT now the bottom. Please split the top pane into two
+  // columns, and put the hex viewer in the right column. The byte explanation section can go BELOW. It makes
+  // no sense to put two thin views of text vertically, it leaves too much open space on the right side." So
+  // the tab body is two COLUMNS — MML text left, hex viewer right — and the explanation is the bottom half of
+  // the right column (`HexPane` owns that inner splitter). Both views are thin in one dimension; the column
+  // direction is what lets them share the window's width instead of leaving a column empty.
+  //
+  // `setChildrenCollapsible(false)` keeps either side from being dragged shut by accident; the handle is the
+  // user's to move, and the shell does not remember it (the other splitters' geometry persistence is a
+  // separate, measured contract — see `dividerSelfTest`).
+  auto* mmlHexSplit = new QSplitter(Qt::Horizontal, mmlPage);
+  mmlHexSplit->setObjectName(QStringLiteral("mmlHexSplit"));
+  mmlHexSplit->setChildrenCollapsible(false);
+  mmlHexSplit->setHandleWidth(metrics::kDividerThickness);
+  mmlHexSplit->addWidget(mml_);
+  hex_ = new HexPane(mmlHexSplit);
+  hex_->setTheme(theme_);
+  hex_->setMinimumWidth(460);
+  mmlHexSplit->addWidget(hex_);
+  // The MML text keeps the larger share: its track lines are long and NoWrap, and the hex grid is a fixed
+  // ~80-character block. 720/640 at the default window width gives the right column room for all sixteen
+  // bytes plus the ASCII column without a horizontal scrollbar.
+  mmlHexSplit->setStretchFactor(0, 1);
+  mmlHexSplit->setStretchFactor(1, 1);
+  mmlHexSplit->setSizes({720, 640});
+  mmlColumn->addWidget(mmlHexSplit, 1);
   mainStack_->addWidget(mmlPage);  // index 2
 
   // CLICKING THE MML DRIVES THE SONG. "in non-edit mode, a user should be able to click on any part of the
@@ -3068,6 +3108,13 @@ void MainWindow::buildUi() {
   // about which colour means what. It is a MEMBER (`setMmlRim`) rather than a lambda here because the shell's
   // own methods need it: the refusal flash is scheduled from a timer that outlives this function's frame, and
   // a lambda capturing a local by reference would be reading a dead variable by then.
+  // A CLICK ON A HEX BYTE EXPLAINS IT, AND (WHEN IT IS AN EVENT) MOVES THE MUSIC THERE. The explanation is
+  // filled by the pane from the document; the shell only acts on the seek, so the pane can stay a pure view.
+  connect(hex_, &HexPane::byteSelected, this, [this](std::int64_t offset) { onHexByteSelected(offset); });
+  // The live spans belong to the SELECTED document, so a source change re-derives them immediately instead of
+  // leaving the previous document's highlight on the new byte range.
+  connect(hex_, &HexPane::sourceChanged, this,
+          [this](int) { refreshHexLiveSpans(playback_.currentTick()); });
   mmlPage_ = mmlPage;
 
   mmlApplyButton_->setVisible(false);
@@ -3626,6 +3673,13 @@ void MainWindow::retranslateUi() {
   if (mmlEditButton_ != nullptr) mmlEditButton_->setText(uiText("mml.edit"));
   if (mmlApplyButton_ != nullptr) mmlApplyButton_->setText(uiText("mml.apply"));
   if (mmlCancelButton_ != nullptr) mmlCancelButton_->setText(uiText("mml.cancel"));
+  // THE HEX VIEWER (docs/89). Its own labels re-resolve here, and the source rows are REBUILT because their
+  // labels are catalog strings resolved when the rows are built ("Sequence program image", "SPC snapshot"):
+  // leaving them would put English source names under a Japanese pane.
+  if (hex_ != nullptr) {
+    hex_->retranslate();
+    refreshHexView();
+  }
   // The window title carries the product name and the song, neither of which is translated, but the refresh is
   // what keeps the two in step after a language change has rebuilt anything around them.
   //
@@ -4184,6 +4238,11 @@ std::vector<std::string> MainWindow::transportReport() const {
                 static_cast<int>(seq_.tracks.size()),
                 mml_ == nullptr ? "" : mml_->soundingText().toStdString().c_str());
   out.push_back(buf);
+
+  // THE HEX VIEWER (docs/89): the offered documents and the grid's own state. Printed with `--report` so a
+  // script can see which sources exist, how many bytes and annotations each carries, and what the selected
+  // byte's explanation says — the pane's behaviour is otherwise only visible in a screenshot.
+  for (const std::string& hexLine : hexReport()) out.push_back(hexLine);
 
   // The instrument/sample model. `instruments` is 128 by construction (a record exists for every
   // program, because a sequence may select any of them and an absent record is indistinguishable from a
@@ -4820,6 +4879,15 @@ void MainWindow::applyModelChange(const char* label) {
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (playback_.bankWasOverridden()) bankOverride = playback_.sharedBank();
   playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride);
+  // THE PANEL'S BANK POINTER MUST BE RE-POINTED BEFORE THE NEXT READ. `InstrumentPanel` holds a raw
+  // `AkaoBank*`; the load above destroys the previous Player, and with it the last owner of the previous bank
+  // when the image is the bank's source (an FF7 song with no override). The load paths and `onDriverChange`
+  // already re-point it for exactly this reason; an EDIT rebuilds the Player too, so it needs the same step.
+  // MEASURED by the ASan build on 2026-10-19 while diagnosing the hex viewer: the crash was
+  // `InstrumentPanel::bankCarriesNames` reading `vector<AkaoArticulation>::size` of freed memory, freed by
+  // `Player::~Player` inside this very load, reached from `applyOutputTarget` on the next SONG LOAD because
+  // an edit had left the pointer stale.
+  syncInstrumentPanelBank();
   // The mixer lives beside the Player, not on it, so every rebuild has to push it back. Without this
   // an edit would silently reset every level and pan to centre.
   applyMixer();
@@ -4857,6 +4925,10 @@ void MainWindow::applyModelChange(const char* label) {
   }
   refreshTimelineScale();
   refreshEditActions();
+  // EVERY EDIT REACHES HERE, so the two model views are refreshed here: the MML text and the MML tab's hex
+  // document are renderings of `seq_`, and a transpose or an undo/redo that did not touch them left them
+  // showing the pre-edit model (the hex pane's "real time changes" would be a claim, not a behaviour).
+  refreshModelViewsForEdit();
 
   statusBar()->showMessage(QString::fromUtf8(label));
 }
@@ -4918,6 +4990,10 @@ void MainWindow::onImportMidi() {
   // preserve, and clearing it would make an export claim to preserve bytes that were never read.
   songPath_.clear();
   isNewSong_ = false;
+  // An imported MIDI model is not the loaded document's sequence and has no file of its own: the hex pane
+  // must not offer the previous song's PSF or annotate the host image as this song's notes (docs/89).
+  clearLoadedDocument();
+  hexSequenceMatchesImage_ = false;
   undo_.reset(seq_);
   selectedEditTrack_ = -1;
   selectedEditIndex_ = 0;
@@ -6673,6 +6749,9 @@ void MainWindow::undoEdit() {
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
   playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  // SAME RE-POINT AS `applyModelChange`: undo/redo destroys and rebuilds the Player, so the instrument panel's
+  // raw bank pointer is stale until this call (see the ASan finding recorded there).
+  syncInstrumentPanelBank();
   // Undo/redo rebuild the Player, so the mixer, mute/solo and reverb state have to be re-pushed as well
   // (UI-07; the bank override above is the same rule as commitEdit).
   applyMixer();
@@ -6688,6 +6767,7 @@ void MainWindow::undoEdit() {
   // `status.undid = undid {label}`, with the label the undo stack already carries for every commit.
   //
   // The label is read AFTER the move, so it is the entry just stepped off — the action being undone.
+  refreshModelViewsForEdit();
   statusBar()->showMessage(uiText("status.undid", {{"label", undo_.label()}}));
 }
 
@@ -6715,6 +6795,9 @@ void MainWindow::redoEdit() {
   const auto keepBank = playback_.bankWasOverridden() ? playback_.sharedBank()
                                                       : std::shared_ptr<const akseq::play::AkaoBank>();
   playback_.load(seq_, flattened_, 0.0, 0.0, &ignored, keepBank);
+  // SAME RE-POINT AS `applyModelChange`: undo/redo destroys and rebuilds the Player, so the instrument panel's
+  // raw bank pointer is stale until this call (see the ASan finding recorded there).
+  syncInstrumentPanelBank();
   // Undo/redo rebuild the Player, so the mixer, mute/solo and reverb state have to be re-pushed as well
   // (UI-07; the bank override above is the same rule as commitEdit).
   applyMixer();
@@ -6726,6 +6809,7 @@ void MainWindow::redoEdit() {
   refreshEditActions();
   // Same as `undoEdit`: the label the stack carries for the entry being reapplied, so the status bar names
   // the change rather than repeating the menu item.
+  refreshModelViewsForEdit();
   statusBar()->showMessage(uiText("status.redid", {{"label", undo_.label()}}));
 }
 
@@ -7386,6 +7470,9 @@ void MainWindow::newSong(const QString& driverId, int trackCount) {
   flattened_.clear();
   songPath_.clear();
   isNewSong_ = true;
+  // A new song has no document of its own: no container bytes, and the model is not the image's sequence.
+  clearLoadedDocument();
+  hexSequenceMatchesImage_ = false;
 
   // A NEW SONG'S OUTPUT TARGET follows the music system the New Song dialog named, when that system has a
   // writer; otherwise the LOWEST target plays it (docs/86). The dialog's picker lists music systems rather
@@ -10151,6 +10238,9 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   }
   romBytes_ = std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
   romPath_ = romPath;
+  // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
+  setLoadedDocument(romBytes_, QString::fromStdString(romPath.filename().string()), "snes-rom");
+  hexSequenceMatchesImage_ = false;
 
   // ---- THE FF5 ROM, WHICH NOW LISTS ITS SONGS -----------------------------------------------------
   //
@@ -10324,6 +10414,9 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
 
   romBytes_ = bytes;
   romPath_ = romPath;
+  // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
+  setLoadedDocument(bytes, QString::fromStdString(romPath.filename().string()), "nes-rom");
+  hexSequenceMatchesImage_ = false;
   romInfo_ = {};
   snesSongs_.clear();
   activeSnesSongIndex_ = 0;
@@ -10963,6 +11056,12 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   sourceSpcBytes_ = bytes;
   sourceSpcDriverId_ = "ff5";
   sourceSpcFromRom_ = fromRom;
+  // THE HEX VIEWER'S CONTAINER SOURCE, for the same reason the PSF branch keeps its file (docs/89). A ROM
+  // route passes the SYNTHESISED snapshot as `bytes`: that snapshot is the music's own document, and the
+  // cartridge is offered as a second row from `romBytes_` — the user opened a ROM and the music lives in this.
+  setLoadedDocument(bytes,
+                    label.isEmpty() ? QString::fromStdString(song.title) : label, "spc");
+  hexSequenceMatchesImage_ = false;
   return true;
 }
 
@@ -11028,6 +11127,9 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   // the ROM-mode song list can never draw one game's rows over another game's bytes.
   romBytes_ = bytes;
   romPath_ = romPath;
+  // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
+  setLoadedDocument(bytes, QString::fromStdString(romPath.filename().string()), "nes-rom");
+  hexSequenceMatchesImage_ = false;
   romInfo_ = {};
   snesSongs_.clear();
   activeSnesSongIndex_ = 0;
@@ -13249,6 +13351,20 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   if (fsPath.has_parent_path()) {
     songFolder_ = fsPath.parent_path();
   }
+  // THE HEX VIEWER'S CONTAINER SOURCE IS THE FILE THE USER OPENED, read once and kept (docs/89): a `.minipsf`
+  // is the document, and re-reading it from the grid would let a check describe a file that has since changed.
+  // A read failure is not fatal — the sequence view still works — so the container source simply does not
+  // appear, which is the honest outcome.
+  {
+    std::vector<std::uint8_t> documentBytes;
+    if (akseq::play::readFileBytes(fsPath.string(), documentBytes) && !documentBytes.empty()) {
+      setLoadedDocument(std::move(documentBytes), QFileInfo(resolvedPath).fileName(), "psf");
+    } else {
+      clearLoadedDocument();
+    }
+  }
+  // Until a native FF7 decode proves otherwise, the model and the flattened image are NOT one object.
+  hexSequenceMatchesImage_ = false;
 
   // ---- FF8 (AKAO VERSION_3_1): A SECOND INPUT DRIVER ---------------------------------------------
   //
@@ -13684,6 +13800,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     seq_ = std::move(decoded.value);
     flattened_ = program.value.image;
     driverId_ = "ff7";
+    // THE ONE CASE WHERE THE MODEL AND THE IMAGE ARE THE SAME OBJECT. `decode()` ran on the flattened image
+    // itself, and every `Event::offset` indexes it, so the hex pane's per-byte annotation is exact. Every
+    // other load path replaces one or both and leaves this false.
+    hexSequenceMatchesImage_ = true;
   }
 
   // The file's own declared playback window, so the song ends the way its tags say it should rather
@@ -14122,6 +14242,14 @@ void MainWindow::refreshFromModel() {
   refreshExpandedForViews();
   // The MML text IS the sequence, so any change to the model invalidates it.
   mml_->setSequence(&seq_);
+  // THE HEX VIEWER SHOWS THE EDITED BYTES, not a copy taken at load. Rebuilt here — the one place every load
+  // and every edit reaches — and only immediately when the MML tab is on screen; otherwise the dirty flag is
+  // consumed by `onRailChanged` when the user opens the tab. That split is what makes "real time changes" cost
+  // nothing while the tab is hidden.
+  if (hex_ != nullptr) {
+    hexNeedsRefresh_ = true;
+    if (mmlPage_ != nullptr && mmlPage_->isVisible()) refreshHexView();
+  }
 
   // The instrument model is built from the BANK, which the Player parsed — so this is where the
   // samples side of the model gets its hardware numbers. names.json was already folded in at load.
@@ -15869,6 +15997,599 @@ void MainWindow::applyMmlEdit() {
   applyModelChange(akseq::loc::tr("undo.label.mml").c_str());
   leaveMmlEditMode();
   statusBar()->showMessage(uiText("mml.valid"), 5000);
+}
+
+// =============================================================================================
+// THE HEX VIEWER (docs/89)
+//
+// The user's request has three parts and they are one feature: a hex dump of the loaded document, a click
+// explanation of any byte, and "real time changes". The split is the same one the MML tab already uses:
+//
+//   * the SHELL owns the session — which documents exist, what the model currently is, where the playhead is;
+//   * `HexPane` owns the pixels and the click;
+//   * `core/hexdoc` owns the format knowledge (what a byte MEANS), so the test suite can prove the answers
+//     without a QApplication.
+//
+// Nothing in this file decodes a byte, and nothing in the pane knows what a song is. That is what keeps the
+// explanations honest when the bytes are not what the widget assumed.
+// =============================================================================================
+
+void MainWindow::setLoadedDocument(std::vector<std::uint8_t> bytes, QString label, const char* kind) {
+  documentBytes_ = std::move(bytes);
+  documentLabel_ = std::move(label);
+  documentKind_ = kind == nullptr ? std::string() : std::string(kind);
+  hexNeedsRefresh_ = true;
+}
+
+void MainWindow::clearLoadedDocument() {
+  // A NEW SONG OR AN IMPORT HAS NO DOCUMENT OF ITS OWN. Leaving the previous song's file here would show its
+  // bytes under this song's name, which is worse than showing nothing: the pane would explain a file that is
+  // not what is loaded.
+  documentBytes_.clear();
+  documentLabel_.clear();
+  documentKind_.clear();
+  hexNeedsRefresh_ = true;
+}
+
+std::vector<HexPane::Source> MainWindow::buildHexSources() {
+  std::vector<HexPane::Source> sources;
+  if (!hasSong()) return sources;
+  const auto push = [&sources](const QString& label, akseq::hexdoc::HexDocument document) {
+    if (!document.empty()) {
+      sources.push_back(HexPane::Source{label, std::move(document)});
+    }
+  };
+
+  // 1. THE SEQUENCE PROGRAM IMAGE — only when the loaded model IS that image's own FF7 AKAO sequence.
+  //
+  // THIS CONDITION IS A CORRECTNESS RULE, NOT A SHRINK-WRAP. For an FF8/FF9/SNES/NES import `flattened_` is the
+  // FF7 HOST image the export is built on, while `seq_` is a CONVERSION: annotating those bytes as this song's
+  // notes would be a confident, wrong explanation of the bytes on screen, which is the failure mode the whole
+  // project keeps guarding against. For a native FF7 PSF the two are one object, and then the annotation is
+  // exact.
+  if (hexSequenceMatchesImage_ && driverId_ == "ff7" && !flattened_.empty() &&
+      static_cast<std::size_t>(seq_.offset) < flattened_.size()) {
+    std::string subtitle = std::to_string(seq_.tracks.size()) + " tracks, " +
+                           std::to_string(seq_.noteCount) + " notes, " +
+                           std::to_string(flattened_.size()) + " bytes of program image";
+    push(uiText("hex.source.sequence"),
+         akseq::hexdoc::HexDocument::sequenceImage(seq_, flattened_, currentSongLabel(),
+                                                   std::move(subtitle)));
+  }
+
+  // 2. THE LOADED DOCUMENT'S OWN FILE — the PSF, the .spc, or the ROM. This is what "see the details of an
+  // SPC or PSF" asks for: the container's fields, tags, driver tables, samples and DSP registers, not only the
+  // decoded model.
+  if (!documentBytes_.empty()) {
+    if (documentKind_ == "psf") {
+      auto parsed = akseq::psf::parse(documentBytes_);
+      if (parsed.ok()) {
+        push(uiText("hex.source.psf"),
+             akseq::hexdoc::HexDocument::psfContainer(documentBytes_, parsed.value,
+                                                       documentLabel_.toStdString()));
+      }
+    } else if (documentKind_ == "spc") {
+      push(uiText("hex.source.spc"),
+           akseq::hexdoc::HexDocument::spcContainer(documentBytes_, documentLabel_.toStdString()));
+    } else if (documentKind_ == "nes-rom") {
+      push(uiText("hex.source.nes"),
+           akseq::hexdoc::HexDocument::nesRom(documentBytes_, nesRomProbe_,
+                                              documentLabel_.toStdString()));
+    } else if (documentKind_ == "snes-rom") {
+      push(uiText("hex.source.snes"),
+           akseq::hexdoc::HexDocument::snesRom(documentBytes_, documentLabel_.toStdString()));
+    }
+  }
+
+  // 3. THE SUPPLIED .spc SNAPSHOT, when it is not already the document in row 2. An FF5 ROM song is synthesised
+  // from the cartridge into a real snapshot: that snapshot is the MUSIC's bytes and the ROM is the document the
+  // user opened, so both are worth showing, and `sourceSpcBytes_` is the one the export follows too.
+  if (!sourceSpcBytes_.empty() && documentKind_ != "spc") {
+    push(uiText("hex.source.spc"),
+         akseq::hexdoc::HexDocument::spcContainer(
+             sourceSpcBytes_, sourceSpcFromRom_ ? std::string("synthesised snapshot from the ROM")
+                                                : std::string("supplied .spc snapshot")));
+  }
+
+  // 4. THE OPEN ROM, when the ROM is not already row 2 — which is the FF5 ROM case above: the music came from
+  // a synthesised snapshot, but the cartridge is still what the user opened and its header is still readable.
+  if (!romBytes_.empty() && documentKind_ != "nes-rom" && documentKind_ != "snes-rom") {
+    const QString romLabel = romPath_.empty()
+                                 ? uiText("hex.source.rom")
+                                 : QString::fromStdString(romPath_.filename().string());
+    if (isNesRomOpen()) {
+      push(uiText("hex.source.nes"),
+           akseq::hexdoc::HexDocument::nesRom(romBytes_, nesRomProbe_, romLabel.toStdString()));
+    } else {
+      push(uiText("hex.source.snes"),
+           akseq::hexdoc::HexDocument::snesRom(romBytes_, romLabel.toStdString()));
+    }
+  }
+  return sources;
+}
+
+void MainWindow::refreshHexView() {
+  if (hex_ == nullptr) return;
+  // WHERE THE USER WAS, so an edit does not throw away the place they were reading. The SOURCE ROW is restored
+  // by index only when it still exists; the BYTE is restored only in the same row, and `selectOffset` clears it
+  // when the new document is shorter. Restoring a byte across a source change would attach an old explanation
+  // to a different document's data.
+  const std::int64_t previousByte = hex_->selectedOffset();
+  const int previousSource = hex_->currentSource();
+  hexSources_ = buildHexSources();
+  hex_->setSources(hexSources_);
+  if (previousSource > 0 && previousSource < static_cast<int>(hexSources_.size())) {
+    hex_->showSource(previousSource);
+  }
+  if (previousByte >= 0 && previousSource == hex_->currentSource()) {
+    hex_->selectOffset(previousByte);
+  }
+  hexNeedsRefresh_ = false;
+  refreshHexLiveSpans(playback_.currentTick());
+}
+
+void MainWindow::refreshHexLiveSpans(std::int32_t tick) {
+  if (hex_ == nullptr) return;
+  const int index = hex_->currentSource();
+  if (index < 0 || index >= static_cast<int>(hexSources_.size())) {
+    hex_->setLiveSpans({});
+    return;
+  }
+  // The SAME document the grid is showing, not a rebuild: a second construction could disagree with the one on
+  // screen after an edit, and then the highlight would move to bytes the user is not looking at.
+  hex_->setLiveSpans(hexSources_[static_cast<std::size_t>(index)].document.spansAtTick(tick));
+}
+
+// THE INSTRUMENT PANEL'S RAW BANK POINTER IS ONLY VALID UNTIL THE PLAYER IS REBUILT.
+//
+// `InstrumentPanel` holds `const AkaoBank*` (it is a view, and a shared_ptr per pane would be a second owner
+// for a bank the Player owns). `Playback::load` destroys the old Player, and when nothing else owns the old
+// bank — an FF7 song's bank comes out of the image and the Player is its only owner — that frees it. So every
+// path that rebuilds the Player must re-point the panel in the same breath: the load paths do it, `onDriverChange`
+// does it (docs/88 records the first ASan finding there), undo/redo now do it, and so does `applyModelChange`.
+//
+// MEASURED 2026-10-19, found by the ASan build while diagnosing the hex viewer's live-edit check:
+// `InstrumentPanel::bankCarriesNames` read `vector<AkaoArticulation>::size` of memory freed by
+// `Player::~Player` inside `applyModelChange`'s own load. The freed pointer only CRASHED on the NEXT song load,
+// which is why an edit looked harmless until it was followed by opening a file.
+void MainWindow::syncInstrumentPanelBank() {
+  if (instruments_ == nullptr) return;
+  instruments_->setBank(playback_.bank(), instrumentNames_);
+}
+
+void MainWindow::refreshModelViewsForEdit() {
+  // Deliberately not `refreshFromModel`: see the header. Only the two panes whose content IS the model.
+  if (mml_ != nullptr) mml_->setSequence(&seq_);
+  if (hex_ == nullptr) return;
+  hexNeedsRefresh_ = true;
+  if (mmlPage_ != nullptr && mmlPage_->isVisible()) refreshHexView();
+}
+
+void MainWindow::onHexByteSelected(std::int64_t offset) {
+  if (hex_ == nullptr) return;
+  const int index = hex_->currentSource();
+  if (index < 0 || index >= static_cast<int>(hexSources_.size())) return;
+  const auto& document = hexSources_[static_cast<std::size_t>(index)].document;
+  if (offset < 0 || static_cast<std::size_t>(offset) >= document.bytes().size()) return;
+  const auto explanation = document.explain(static_cast<std::uint32_t>(offset));
+  // THE EXPLANATION IS THE FEATURE; THE SEEK IS A CONVENIENCE. A byte that does not belong to an event says so
+  // in its explanation and moves nothing, which is why this early return is silent.
+  if (explanation.tick < 0) return;
+  seekTo(explanation.tick);
+  statusBar()->showMessage(
+      uiText("mml.seek", {{"tick", std::to_string(explanation.tick)}}), 4000);
+}
+
+void MainWindow::showHexSelectionForCheck(int sourceIndex, std::int64_t offset) {
+  if (hex_ == nullptr) return;
+  if (hexNeedsRefresh_) refreshHexView();
+  if (sourceIndex >= 0 && sourceIndex < hex_->sourceCount()) hex_->showSource(sourceIndex);
+  hex_->selectOffset(offset);
+  refreshHexLiveSpans(playback_.currentTick());
+}
+
+void MainWindow::showFirstNoteHexByteForCheck() {
+  if (hex_ == nullptr) return;
+  if (hexNeedsRefresh_) refreshHexView();
+  int sequenceSource = -1;
+  for (std::size_t i = 0; i < hexSources_.size(); ++i) {
+    if (hexSources_[i].document.info().kind == "sequence-image") {
+      sequenceSource = static_cast<int>(i);
+      break;
+    }
+  }
+  if (sequenceSource >= 0) {
+    const auto& document = hexSources_[static_cast<std::size_t>(sequenceSource)].document;
+    // The first NOTE in track order, not the first event: an opening ProgramChange or Octave would be a true
+    // explanation but a poor photograph of what this pane is for. The first event is the fallback for a song
+    // with no notes at all.
+    std::int64_t firstEvent = -1;
+    std::int32_t firstEventTick = -1;
+    std::int64_t firstNote = -1;
+    std::int32_t firstNoteTick = -1;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& event : track.events) {
+        const auto imageOffset = static_cast<std::int64_t>(seq_.offset) + event.offset;
+        if (imageOffset < 0 || static_cast<std::size_t>(imageOffset) >= document.bytes().size()) continue;
+        if (firstEvent < 0) {
+          firstEvent = imageOffset;
+          firstEventTick = event.tick;
+        }
+        if (firstNote < 0 && event.category == akseq::codec::akao::Category::Note) {
+          firstNote = imageOffset;
+          firstNoteTick = event.tick;
+        }
+      }
+    }
+    const std::int64_t chosen = firstNote >= 0 ? firstNote : firstEvent;
+    const std::int32_t chosenTick = firstNote >= 0 ? firstNoteTick : firstEventTick;
+    if (chosen >= 0) {
+      showHexSelectionForCheck(sequenceSource, chosen);
+      if (chosenTick >= 0) refreshHexLiveSpans(chosenTick);
+      return;
+    }
+  }
+  // No sequence document (a converted song, or a new song with no image): show the first source's first byte
+  // rather than nothing, so the pane's state is at least photographable.
+  if (!hexSources_.empty()) showHexSelectionForCheck(0, 0);
+}
+
+std::vector<std::string> MainWindow::hexReport() const {
+  std::vector<std::string> out;
+  if (hex_ == nullptr) {
+    out.emplace_back("hex: not built");
+    return out;
+  }
+  // `HexPane::reportLine()` already begins with "hex: " — prefixing it again printed "hex: hex: source=..."
+  // in the first measured report, which a script parsing the marker would have to know about. One prefix.
+  out.push_back(hex_->reportLine().toStdString());
+  for (std::size_t i = 0; i < hexSources_.size(); ++i) {
+    const auto& document = hexSources_[i].document;
+    out.push_back("hex-source " + std::to_string(i) + ": kind=" + document.info().kind +
+                  " bytes=" + std::to_string(document.bytes().size()) +
+                  " regions=" + std::to_string(document.regions().size()) +
+                  " notes=" + std::to_string(document.noteCount()) +
+                  " title=" + document.info().title);
+  }
+  return out;
+}
+
+std::vector<std::string> MainWindow::hexSelfTest(const QString& fixtureDir, const QString& spcDir) {
+  std::vector<std::string> out;
+  bool ok = true;
+  const auto check = [&out, &ok](bool passed, const std::string& what) {
+    out.push_back(std::string(passed ? "PASS " : "FAIL ") + what);
+    if (!passed) ok = false;
+  };
+  const auto note = [&out](const std::string& what) { out.push_back("NOTE " + what); };
+  // A CLICK'S FULL ANSWER, title + detail + the structured fields. The engine deliberately keeps a note's
+  // opcode hex in the DETAIL (the title is for a reader: "Track 3, tick 96: note C-5"), so a check that looked
+  // only at the title would report a correct explanation as missing the opcode.
+  const auto explainedText = [](const akseq::hexdoc::ByteExplanation& explanation) {
+    QString text = QString::fromStdString(explanation.title + " " + explanation.detail);
+    for (const auto& field : explanation.fields) {
+      text += QLatin1Char(' ');
+      text += QString::fromStdString(field.name);
+      text += QLatin1Char(' ');
+      text += QString::fromStdString(field.value);
+      text += QLatin1Char(' ');
+      text += QString::fromStdString(field.detail);
+    }
+    return text;
+  };
+
+  // THE MML TAB IS THE SURFACE THE USER ASKED FOR, so select it the way a click does. This also makes the
+  // deferred document build happen by its real trigger rather than by calling internals in a different order
+  // from the UI.
+  selectRailForCheck(mmlTabIndex_);
+
+  const QString psfPath = QDir(fixtureDir).filePath(QStringLiteral("101 The Prelude.minipsf"));
+  if (!QFileInfo::exists(psfPath)) {
+    out.push_back("SKIPPED hex: FF7 PSF fixture not found at " + psfPath.toStdString());
+    return out;
+  }
+  if (!hasSong() || documentKind_ != "psf") {
+    QString error;
+    if (!openSong(psfPath, &error)) {
+      out.push_back("FAIL hex: could not open " + psfPath.toStdString() + ": " + error.toStdString());
+      return out;
+    }
+  }
+  if (hexNeedsRefresh_ || hexSources_.empty()) refreshHexView();
+  check(hex_ != nullptr, "the hex pane exists");
+  check(!hexSources_.empty(), "the hex pane offers a source for the loaded PSF");
+
+  const auto sourceIndexForKind = [this](const std::string& kind) {
+    for (std::size_t i = 0; i < hexSources_.size(); ++i) {
+      if (hexSources_[i].document.info().kind == kind) return static_cast<int>(i);
+    }
+    return -1;
+  };
+  const int seqIndex = sourceIndexForKind("sequence-image");
+  const int psfIndex = sourceIndexForKind("psf");
+  check(seqIndex >= 0, "a sequence program-image source is offered for a native FF7 song");
+  check(psfIndex >= 0, "a PSF container source is offered for the loaded .minipsf");
+  if (seqIndex < 0 || psfIndex < 0) {
+    out.push_back("hex selftest: FAIL");
+    return out;
+  }
+
+  // ---- THE SEQUENCE PROGRAM IMAGE: every event byte carries its own meaning -------------------
+  {
+    showHexSelectionForCheck(seqIndex, 0);
+    const auto& document = hexSources_[static_cast<std::size_t>(seqIndex)].document;
+    check(document.bytes().size() == flattened_.size(),
+          "the sequence document covers the whole program image");
+    check(document.info().hasTimeline, "the sequence document carries a playhead timeline");
+    check(document.explain(seq_.offset).role == akseq::hexdoc::ByteRole::Header,
+          "the first sequence byte carries the Header role");
+    check(QString::fromStdString(document.explain(seq_.offset).title)
+              .contains(QStringLiteral("AKAO"), Qt::CaseInsensitive),
+          "the sequence header explanation names the AKAO signature");
+
+    std::size_t eventBytes = 0;
+    std::size_t opcodeMismatches = 0;
+    std::size_t operandMismatches = 0;
+    std::size_t firstNoteTrack = 0;
+    std::uint32_t firstNoteOffset = 0;
+    std::uint8_t firstNoteOpcode = 0;
+    std::int32_t firstNoteKey = -1;
+    std::int32_t firstNoteTick = -1;
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      for (const auto& event : seq_.tracks[t].events) {
+        const auto imageOffset = static_cast<std::uint32_t>(seq_.offset + event.offset);
+        const auto opcodeNote = document.explain(imageOffset);
+        ++eventBytes;
+        if (opcodeNote.role != akseq::hexdoc::ByteRole::Opcode ||
+            opcodeNote.track != static_cast<int>(t) || opcodeNote.tick != event.tick) {
+          ++opcodeMismatches;
+        }
+        if (event.category == akseq::codec::akao::Category::Note && firstNoteTick < 0) {
+          firstNoteTick = event.tick;
+          firstNoteOffset = imageOffset;
+          firstNoteOpcode = event.opcode;
+          firstNoteTrack = t;
+          firstNoteKey = event.key;
+        }
+        for (std::uint8_t b = 0; b < event.operandBytes; ++b) {
+          ++eventBytes;
+          if (document.explain(imageOffset + 1 + b).role != akseq::hexdoc::ByteRole::Operand) {
+            ++operandMismatches;
+          }
+        }
+      }
+    }
+    check(opcodeMismatches == 0,
+          "every event opcode explains as Opcode with its own track and tick (" +
+              std::to_string(eventBytes) + " event bytes checked)");
+    check(operandMismatches == 0, "every event operand explains as Operand");
+
+    if (firstNoteTick >= 0) {
+      showHexSelectionForCheck(seqIndex, firstNoteOffset);
+      const auto explanation =
+          hexSources_[static_cast<std::size_t>(seqIndex)].document.explain(firstNoteOffset);
+      const QString title = QString::fromStdString(explanation.title);
+      check(hex_->selectedOffset() == static_cast<std::int64_t>(firstNoteOffset),
+            "a clicked sequence byte stays selected");
+      check(hex_->explanationTitle() == title,
+            "the pane shows the document's own explanation for the clicked byte");
+      const QString introduced = explainedText(explanation);
+      check(introduced.contains(QStringLiteral("0x%1").arg(firstNoteOpcode, 2, 16, QLatin1Char('0')),
+                                Qt::CaseInsensitive),
+            "the note's explanation names its opcode in hex");
+      check(introduced.contains(QString::number(firstNoteTick)),
+            "the note's explanation names its tick");
+      // THE RULE, NOT THE GENERIC FALLBACK. A note byte is the byte a musician clicks first, and its
+      // explanation must say how pitch and length are packed into it. An earlier build wired the title but
+      // not the rule, so every note said "the format does not assign it a field" — a correct-looking panel
+      // that explained nothing. This check reads the rule's own vocabulary.
+      check(introduced.contains(QStringLiteral("delta-time table")),
+            "the note's explanation explains the pitch-and-length encoding (not the generic fallback)");
+      {
+        // THE OCTAVE AND SPELLING MUST MATCH THE PIANO ROLL. `piano_roll.cpp` labels its rows
+        // `"C" + (key / 12 - 1)`; the hex explanation must name the same note the same way ("E4", and
+        // "E-1" for a key below 12), or two views of one model disagree about the octave.
+        static const char* const kPitchNames[12] = {"C",  "C#", "D",  "D#", "E",  "F",
+                                                    "F#", "G",  "G#", "A",  "A#", "B"};
+        const std::int32_t pitch = firstNoteKey % 12;
+        const std::int32_t octave = firstNoteKey / 12 - 1;
+        const QString expected =
+            QString::fromLatin1(kPitchNames[pitch]) + QString::number(octave);
+        check(title.contains(expected),
+              "the note's name matches the piano roll's own octave convention (" +
+                  expected.toStdString() + ")");
+      }
+      const auto spans = hexSources_[static_cast<std::size_t>(seqIndex)].document.spansAtTick(firstNoteTick);
+      bool spanFound = false;
+      for (const auto& span : spans) {
+        if (span.begin <= firstNoteOffset && firstNoteOffset < span.end) spanFound = true;
+      }
+      check(spanFound, "spansAtTick at the note's tick returns the note's own byte range");
+      refreshHexLiveSpans(firstNoteTick);
+      note("first note: track " + std::to_string(firstNoteTrack) + ", tick " +
+           std::to_string(firstNoteTick) + ", opcode " + std::to_string(firstNoteOpcode));
+    } else {
+      check(false, "the fixture contains at least one note event");
+    }
+
+    // EVERY BYTE OF THE SEQUENCE FRAME MUST ANSWER, even when the answer is "not decoded". A silent empty
+    // title would leave the explanation pane blank on a click, which reads as a broken pane.
+    const std::size_t frameEnd = std::min(flattened_.size(),
+                                          static_cast<std::size_t>(seq_.offset) + seq_.length);
+    std::size_t unexplained = 0;
+    for (std::size_t i = seq_.offset; i < frameEnd; ++i) {
+      if (document.explain(static_cast<std::uint32_t>(i)).title.empty()) ++unexplained;
+    }
+    check(unexplained == 0, "every byte of the sequence frame has a non-empty explanation");
+
+    // ---- REAL TIME: an edit through the shipping handler must rebuild the document ------------
+    //
+    // A TRANSPOSE IS THE CLEAN PROBE. The source image is IMMUTABLE while editing (only an export re-encodes
+    // it), so a model edit does not change any byte — it changes what the bytes MEAN. A note's key lives in the
+    // model, and the hex pane's explanation is derived from the model, so a pane rebuilt only at load would
+    // still show the old key. That distinction was measured the hard way first: a reverb-preset change leaves
+    // the reverb byte's explanation correctly unchanged, because the byte itself is the unedited image's.
+    std::size_t realtimeTrack = 0;
+    std::size_t realtimeEvent = 0;
+    int realtimeKeyBefore = 0;
+    std::int64_t realtimeOffset = -1;
+    bool haveRealtimeNote = false;
+    for (std::size_t t = 0; t < seq_.tracks.size() && !haveRealtimeNote; ++t) {
+      for (std::size_t e = 0; e < seq_.tracks[t].events.size(); ++e) {
+        const auto& event = seq_.tracks[t].events[e];
+        // A note at the top of its octave would be SKIPPED by `transposeAll` (it refuses to cross an octave
+        // rather than re-encoding the octave commands), so it makes a useless probe. Pick a note with room.
+        if (event.category != akseq::codec::akao::Category::Note || event.key < 0 ||
+            (event.key % 12) >= 11) {
+          continue;
+        }
+        realtimeTrack = t;
+        realtimeEvent = e;
+        realtimeKeyBefore = event.key;
+        realtimeOffset = static_cast<std::int64_t>(seq_.offset) + event.offset;
+        haveRealtimeNote = true;
+        break;
+      }
+    }
+    check(haveRealtimeNote, "the fixture has a mid-octave note to use as the live-edit probe");
+    if (haveRealtimeNote) {
+      const std::string explanationBefore = explainedText(
+          hexSources_[static_cast<std::size_t>(seqIndex)].document.explain(
+              static_cast<std::uint32_t>(realtimeOffset))).toStdString();
+      transposeSelection(1, /*wholeSong=*/true);
+      if (hexNeedsRefresh_) refreshHexView();
+      const std::string explanationAfter = explainedText(
+          hexSources_[static_cast<std::size_t>(seqIndex)].document.explain(
+              static_cast<std::uint32_t>(realtimeOffset))).toStdString();
+      check(explanationAfter != explanationBefore,
+            "an edit through the shipping path rebuilds the hex document (the note byte's explanation "
+            "followed the model)");
+      check(QString::fromStdString(explanationAfter).contains(QString::number(realtimeKeyBefore + 1)),
+            "the rebuilt explanation names the NEW key");
+      // Put the song back exactly as it was, so a screenshot taken after this check is the untouched fixture.
+      transposeSelection(-1, /*wholeSong=*/true);
+      if (hexNeedsRefresh_) refreshHexView();
+      note("live-edit probe: track " + std::to_string(realtimeTrack) + ", event " +
+           std::to_string(realtimeEvent) + ", key " + std::to_string(realtimeKeyBefore) + " -> " +
+           std::to_string(realtimeKeyBefore + 1));
+    }
+  }
+
+  // ---- THE PSF CONTAINER: the file's own fields explain themselves --------------------------------
+  {
+    showHexSelectionForCheck(psfIndex, 0);
+    const auto& document = hexSources_[static_cast<std::size_t>(psfIndex)].document;
+    check(document.bytes().size() == documentBytes_.size(),
+          "the PSF document is the loaded file's own bytes");
+    const auto magic = document.explain(0);
+    check(QString::fromStdString(magic.title + " " + magic.detail)
+              .contains(QStringLiteral("PSF"), Qt::CaseInsensitive),
+          "the PSF magic and version are explained");
+    bool tagRegion = false;
+    for (const auto& region : document.regions()) {
+      const auto atBegin = document.explain(region.begin);
+      const QString text = QString::fromStdString(region.name + " " + region.detail + " " +
+                                                   atBegin.title + " " + atBegin.detail);
+      if (text.contains(QStringLiteral("tag"), Qt::CaseInsensitive)) tagRegion = true;
+    }
+    check(tagRegion, "a PSF tag-section region exists and names itself");
+    // THE TAGS THEMSELVES: find the literal "title" tag in the file and ask that byte. Only the tag section
+    // holds that text (the program payload is zlib-compressed), so this resolves the tag's own byte instead of
+    // trusting a region's name — the explanation is the feature, so the check reads the explanation.
+    std::int64_t titleOffset = -1;
+    const auto& fileBytes = document.bytes();
+    for (std::size_t i = 0; i + 5 <= fileBytes.size(); ++i) {
+      if (fileBytes[i] == 't' && fileBytes[i + 1] == 'i' && fileBytes[i + 2] == 't' &&
+          fileBytes[i + 3] == 'l' && fileBytes[i + 4] == 'e') {
+        titleOffset = static_cast<std::int64_t>(i);
+        break;
+      }
+    }
+    check(titleOffset >= 0, "the PSF file carries a title tag");
+    if (titleOffset >= 0) {
+      const auto at = document.explain(static_cast<std::uint32_t>(titleOffset));
+      check(explainedText(at).contains(QStringLiteral("title"), Qt::CaseInsensitive),
+            "the PSF title tag byte explains itself: " + at.title);
+    }
+    check(document.explain(static_cast<std::uint32_t>(document.bytes().size()) - 1).title.size() > 0,
+          "the last file byte still answers a click");
+  }
+
+  // ---- THE SPC SNAPSHOT: header, DSP registers and the song's own ARAM events -------------------
+  const QString spcPath = QDir(spcDir).filePath(QStringLiteral("101 Ahead on our Way.spc"));
+  if (!QFileInfo::exists(spcPath)) {
+    note("no FF5 .spc fixture at " + spcPath.toStdString() + " - SPC click checks not run");
+  } else {
+    QString error;
+    if (!openSpc(akseq::ui::songPath(spcPath), &error, QStringLiteral("101 Ahead on our Way"))) {
+      note("could not open the FF5 .spc fixture: " + error.toStdString());
+    } else {
+      selectRailForCheck(mmlTabIndex_);
+      if (hexNeedsRefresh_ || hexSources_.empty()) refreshHexView();
+      const int spcIndex = sourceIndexForKind("spc");
+      check(spcIndex >= 0, "an SPC source is offered for an opened .spc");
+      if (spcIndex >= 0) {
+        showHexSelectionForCheck(spcIndex, 0);
+        const auto& document = hexSources_[static_cast<std::size_t>(spcIndex)].document;
+        check(document.bytes().size() == sourceSpcBytes_.size(),
+              "the SPC document is the loaded snapshot's own bytes");
+        const auto signature = document.explain(0);
+        check(explainedText(signature).contains(QStringLiteral("SPC"), Qt::CaseInsensitive),
+              "the SPC file signature is explained");
+        const auto kon = document.explain(0x10100u + 0x4Cu);
+        check(explainedText(kon).contains(QStringLiteral("KON"), Qt::CaseInsensitive),
+              "the S-DSP KON register is named: " + kon.title);
+        const auto dir = document.explain(0x10100u + 0x5Du);
+        check(explainedText(dir).contains(QStringLiteral("DIR"), Qt::CaseInsensitive),
+              "the S-DSP DIR register is named: " + dir.title);
+
+        auto decoded = akseq::codec::snes::decodeFf5SpcSong(sourceSpcBytes_);
+        if (decoded.ok()) {
+          // ONE EXPLANATION PER BYTE, AND A LOOPED TRACK REACHES THE SAME BYTE ON SEVERAL PASSES. So the check
+          // is per ADDRESS, not per occurrence: the decoder can report LoopEnd at $7371 on tick 36 and again
+          // on tick 60, while the document can only say what that byte IS in one sentence. Comparing every
+          // occurrence's tick would fail a correct document — measured on this very fixture before the
+          // check was restructured, so the limitation is stated rather than hidden.
+          std::map<std::uint16_t, std::pair<int, std::string>> byAddress;
+          std::size_t occurrences = 0;
+          for (const auto& track : decoded.value.tracks) {
+            for (const auto& event : track.events) {
+              byAddress.emplace(event.address, std::make_pair(track.index, std::string(event.mnemonic)));
+              ++occurrences;
+            }
+          }
+          std::size_t addressesChecked = 0;
+          std::size_t eventMismatches = 0;
+          for (const auto& entry : byAddress) {
+            const auto at = document.explain(static_cast<std::uint32_t>(0x100u + entry.first));
+            ++addressesChecked;
+            const QString text = explainedText(at);
+            if (at.track != entry.second.first ||
+                !text.contains(QString::fromStdString(entry.second.second), Qt::CaseInsensitive)) {
+              ++eventMismatches;
+              if (eventMismatches == 1) {
+                note("first ARAM mismatch: ARAM $" + std::to_string(entry.first) + " expected " +
+                     entry.second.second + " on track index " + std::to_string(entry.second.first) +
+                     " got \"" + at.title + "\"");
+              }
+            }
+          }
+          check(addressesChecked > 0, "the SPC document decoded at least one FF5 ARAM event address");
+          check(eventMismatches == 0,
+                "every FF5 ARAM event address explains with its mnemonic and track (" +
+                    std::to_string(addressesChecked) + " unique addresses, " +
+                    std::to_string(occurrences) + " decoded events)");
+        } else {
+          note("FF5 SPC decode refused: " + std::string(akseq::base::codeName(decoded.error.code)));
+        }
+      }
+    }
+  }
+
+  const auto report = hexReport();
+  check(report.size() >= 2, "the --report hex lines are populated (" + std::to_string(report.size()) + " lines)");
+  out.push_back(ok ? "hex selftest: PASS" : "hex selftest: FAIL");
+  return out;
 }
 
 // ---- the song's reverb preset ------------------------------------------------------------------

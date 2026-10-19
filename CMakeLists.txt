@@ -135,6 +135,10 @@ set(AKSEQ_UI_SOURCES
   knob.cpp
   mml_view.h
   mml_view.cpp
+  # THE HEX VIEWER (docs/89): the MML tab's second pane. A view of the loaded document and the explanation of
+  # the byte under a click; the shell supplies the documents, core/hexdoc supplies their meaning.
+  hex_view.h
+  hex_view.cpp
   modulation_dialog.h
   modulation_dialog.cpp
   sample_view_pane.h
@@ -301,6 +305,13 @@ set_tests_properties(gate_m2_golden_digest PROPERTIES SKIP_RETURN_CODE 3)
 if(TARGET akseq-qt)
   add_test(NAME gate_ui COMMAND $<TARGET_FILE:akseq-qt> --selftest-ui --exit-after 20000)
   set_tests_properties(gate_ui PROPERTIES TIMEOUT 60)
+  # THE HEX VIEWER'S CHECK (docs/89). It loads the FF7 PSF fixture and the FF5 .spc fixture through the shipping
+  # load paths, then asserts the MML tab's hex pane end to end: the source list, every event byte's annotation,
+  # the click explanation the pane reads back, the PSF/SPC/S-DSP field explanations, the playhead spans, and a
+  # model edit rebuilding the document. SKIP_RETURN_CODE 3 is the same contract the core gates use: a machine
+  # without the user-supplied fixtures reports SKIPPED, never a pass.
+  add_test(NAME hex_view COMMAND $<TARGET_FILE:akseq-qt> --selftest-hex --exit-after 40000)
+  set_tests_properties(hex_view PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 3)
 endif()
 
 # AUDIT 04 T-10: ctest's default timeout is 1500 s per test. The long decoders/renders get an explicit

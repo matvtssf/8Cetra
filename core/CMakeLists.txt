@@ -48,6 +48,10 @@ set(AKSEQ_CORE_SOURCES
   src/edit/volume_lane.cpp
   src/edit/effect_lanes.cpp
   src/mml/mml.cpp
+  # THE HEX VIEWER'S DATA MODEL (akseq/hexdoc/hex_document.h): bytes plus the meaning of every byte
+  # for the MML tab's hex pane. Format knowledge lives here rather than in the widget, so a test
+  # can assert what a click says without a QApplication; the widget only paints `regions`/`notes`.
+  src/hexdoc/hex_document.cpp
   src/loc/loc.cpp
   src/text/encoding.cpp
   src/config/settings.cpp

@@ -963,6 +963,34 @@ status.summary.nosong = no song
 # here renders as a half-English sentence in Japanese mode.
 undo.label.key = key {before} -> {after} on track {track} ({shifts} shifts)
 undo.label.mml = MML edit
+
+# --- the hex viewer (docs/89) ------------------------------------------------------------------
+#. The MML tab's second pane: a hex dump of the loaded document with a click explanation.
+#. The source selector's label. Rows name the documents ("Sequence program image", "SPC snapshot" ...).
+hex.source = Source
+#. The source rows. Each names one document the grid can show; the order is the pane's row order.
+hex.source.sequence = Sequence program image
+hex.source.psf = PSF container
+hex.source.spc = SPC snapshot
+hex.source.nes = NES ROM
+hex.source.snes = SNES ROM
+hex.source.rom = ROM image
+hex.source.hint = Which bytes the grid shows: the sequence program image the MML text was generated from, the loaded PSF/SPC container file, or the open ROM.
+#. The toggle that makes the grid highlight and scroll to the bytes of the events playing now.
+hex.follow = Follow playhead
+hex.follow.hint = Highlight the bytes of the events that are sounding right now and scroll forward to them while the song plays.
+#. The explanation panel's heading.
+hex.explanation = Byte explanation
+hex.explanation.empty = Click any byte to see what it is: an opcode, an operand, a note, a header field, a driver table or a sample.
+#. Shown when the selected source has no bytes for the current song.
+hex.noDocument = This source has no data for the loaded song.
+#. The grid's status line. {offset} and {total} are byte counts, {address} is the hex address of the selection.
+#. Kept COMPACT on purpose: the status label shares one row with the source selector and the follow toggle, and
+#. the full sentence was clipped in Japanese at the right column's width (measured in the docs/89 screenshot).
+hex.status = {offset} / {total} - {address}
+#. Shown once when the byte under the click carries no decoded meaning of its own.
+hex.noMeaning = No decoded meaning is attached to this byte; it is part of the region named above.
+hex.outOfRange = The click is past the end of this document.
 #. The W (write) button's badge, beside the arrangement row's M and S. A single letter, catalogued so the
 #. badge is resolved the same way its two siblings are rather than as a painter's literal.
 arrangement.write.badge = W

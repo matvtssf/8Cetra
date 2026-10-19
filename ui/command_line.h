@@ -37,6 +37,12 @@ struct CommandLineOptions {
   QCommandLineOption transportOption{QStringLiteral("uninitialised")};
   QCommandLineOption mmlClickOption{QStringLiteral("uninitialised")};
   QCommandLineOption spanOption{QStringLiteral("uninitialised")};
+  // THE HEX VIEWER (docs/89): its self-test, and the two ways to put a real byte under the selection before a
+  // screenshot. Separate from `--screenshot` because the photograph is taken by a timer and the selection has
+  // to exist before it fires.
+  QCommandLineOption hexTestOption{QStringLiteral("uninitialised")};
+  QCommandLineOption hexShowOption{QStringLiteral("uninitialised")};
+  QCommandLineOption hexNoteOption{QStringLiteral("uninitialised")};
   QCommandLineOption shotOption{QStringLiteral("uninitialised")};
   QCommandLineOption shotDelayOption{QStringLiteral("uninitialised")};
   QCommandLineOption shotDialogOption{QStringLiteral("uninitialised")};

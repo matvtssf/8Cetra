@@ -16,6 +16,7 @@
 #include "instrument_panel.h"
 #include "insert_dialogs.h"  // `InsertPosition`, shared by the Insert handlers and the dialogs
 #include "mml_view.h"
+#include "hex_view.h"  // `HexPane`: the hex viewer that shares the MML tab (docs/89)
 #include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
 #include "song_list_pane.h"
 #include "song_panel.h"
@@ -721,6 +722,31 @@ class MainWindow : public QMainWindow {
   // Proves the MML pane's click mapping without a mouse: a document position must resolve to a tick or to a
   // `#track` header. A click that seeks to the wrong tick is otherwise invisible until someone hears it.
   [[nodiscard]] std::vector<std::string> mmlClickReport() const;
+
+  // ---- THE HEX VIEWER'S CHECKS (docs/89) -------------------------------------------------------
+  //
+  // The user's request: a hex viewer "to see the details of an SPC or PSF", in the MML tab, with "real time
+  // changes" and click explanations. Every half of that is checkable without a mouse, and it has to be: a hex
+  // grid that paints the WRONG byte's explanation looks exactly like one that paints the right one, so the
+  // check reads the pane back through the same accessors the UI fills.
+  //
+  // `hexSelfTest` loads the FF7 PSF fixture (and the FF5 `.spc` fixture when present) through the SHIPPING
+  // load paths, then asserts: the source list the pane offers, that a click on a known event byte names that
+  // event's opcode (by hex), that the PSF container's magic/title explain themselves, that the SPC's header
+  // and S-DSP registers explain themselves and that its FF5 ARAM events resolve at their ARAM addresses,
+  // that the sequence document accounts for every event byte, that a model edit rebuilds the document (the
+  // "real time" half), and that the live spans at an event's tick are exactly that event's bytes.
+  // Any FAIL line makes the flag exit non-zero; a missing fixture reports SKIPPED (exit 3, never a pass).
+  [[nodiscard]] std::vector<std::string> hexSelfTest(const QString& fixtureDir, const QString& spcPath);
+  // One line per offered source plus the grid's own state, printed by `--report`.
+  [[nodiscard]] std::vector<std::string> hexReport() const;
+  // The check/screenshot seam: choose a source row and a byte exactly as a user's click would, in the same
+  // order the UI does it (source first, then the byte).
+  void showHexSelectionForCheck(int sourceIndex, std::int64_t offset);
+  // The screenshot convenience: select the first note's opcode byte in the sequence document (or byte 0 of the
+  // first offered source when the loaded song has no sequence source), so a photograph of the tab always has a
+  // real explanation in the pane and a real highlighted byte in the grid.
+  void showFirstNoteHexByteForCheck();
   // Drives play → pause → stop against the real transport and asserts what each must do. The user reported
   // "stop replays the song, pause doesn't work", and BOTH were true: pause wrote a flag nothing read, so it
   // stopped nothing. This is the check that would have caught it.
@@ -1153,6 +1179,65 @@ class MainWindow : public QMainWindow {
   void enterMmlEditMode();
   void leaveMmlEditMode();
   void applyMmlEdit();
+
+  // ---- THE HEX VIEWER (docs/89) -----------------------------------------------------------------
+  //
+  // THE SHELL OWNS THE SOURCES, THE PANE OWNS THE PIXELS. The pane cannot know which documents the session
+  // has (it has no sequence, no loaded file and no ROM); the shell owns all three, so it builds the
+  // `HexDocument` list from its own state and hands it over. The documents are kept HERE too, because the
+  // live playhead spans and the checks must read the SAME document the grid is showing rather than a second
+  // rebuild that could disagree with it.
+  //
+  // REBUILT, NOT MUTATED. `refreshHexView` runs from `refreshFromModel` (every load and every edit) and
+  // rebuilds the document from the current model, which is what makes the grid show the EDITED bytes — the
+  // user's "show real time changes". The loaded container's own bytes do not change while editing, so they
+  // are kept in `documentBytes_` and only re-described when the load changes them.
+  HexPane* hex_ = nullptr;
+  // The documents currently offered, in selector order, and the same documents' stable ids (the pane's rows
+  // carry their labels; the check needs to know which row is which kind).
+  std::vector<HexPane::Source> hexSources_;
+  // THE LOADED DOCUMENT'S OWN BYTES, for the container source: the PSF file, the `.spc`, a ROM. Empty for a
+  // new song and for an imported model that has no document of its own (an honest empty list rather than a
+  // previous song's file).
+  std::vector<std::uint8_t> documentBytes_;
+  QString documentLabel_;
+  // "psf", "spc", "nes-rom", "snes-rom". Says how `documentBytes_` is described; empty means none.
+  std::string documentKind_;
+  // TRUE ONLY WHILE `seq_` IS THE SEQUENCE DECODED FROM `flattened_` ITSELF. For a native FF7 PSF the two are
+  // one object; a converted import (FF8/FF9/SNES/NES/MIDI) replaces the model while `flattened_` stays the FF7
+  // host image, and annotating those bytes as this song's notes would explain the WRONG bytes confidently.
+  // The flag is the one fact the hex pane's sequence source is gated on.
+  bool hexSequenceMatchesImage_ = false;
+  // Set by `refreshFromModel`, consumed when the MML tab is actually shown: a hidden pane does not need a
+  // 64 KiB SPC decoded on every keystroke, and building it lazily is what keeps editing responsive.
+  bool hexNeedsRefresh_ = false;
+  // Build the selector's rows from the shell's state: the sequence program image (when the loaded model IS
+  // that image's own FF7 sequence), the loaded container, the supplied `.spc` snapshot and the open ROM.
+  [[nodiscard]] std::vector<HexPane::Source> buildHexSources();
+  // Rebuild the pane's rows from the model, preserving the selected row and byte where they still exist.
+  void refreshHexView();
+  // The transport poll's per-tick half: the byte ranges of the events the CURRENT document says are sounding.
+  void refreshHexLiveSpans(std::int32_t tick);
+  // Remember the loaded document (or clear it) so the container source describes THIS song's file.
+  void setLoadedDocument(std::vector<std::uint8_t> bytes, QString label, const char* kind);
+  void clearLoadedDocument();
+  // A click on a hex byte: when the byte belongs to a decoded event, seek there and say so. Same gesture
+  // family as the MML pane's click-to-seek, so a user who learned one pane can use the other.
+  void onHexByteSelected(std::int64_t offset);
+  // THE TWO PANES WHOSE ENTIRE CONTENT IS A RENDERING OF `seq_` — the MML text and the hex document — are
+  // refreshed after an edit WITHOUT running `refreshFromModel`. That function is for a LOAD: it resets the
+  // playhead and rebuilds the session-level readouts, which `applyModelChange`, undo and redo deliberately
+  // preserve (they restore the transport position instead). Calling it from an edit would jump the playhead to
+  // zero on every keystroke; calling this instead is what makes an edit visible in the text and the hex view.
+  void refreshModelViewsForEdit();
+  // THE INSTRUMENT PANEL'S BANK POINTER RESTS ON THE PLAYER'S. The pane holds a raw `const AkaoBank*` (one
+  // owner — the Player — is the right rule for a bank that is a sample set, not a shared document), and
+  // `Playback::load` frees the previous Player's bank when the image is its source. So EVERY path that
+  // rebuilds the Player must re-point the pane immediately: the load paths do, `onDriverChange` does (docs/88
+  // records that first ASan finding), and the edit paths — `applyModelChange`, undo, redo — now do too. The
+  // 2026-10-19 ASan run found the edit-path omission as a heap-use-after-free that only crashed on the NEXT
+  // song load, which is why it read as "the hex viewer crashed the SPC fixture" during this round.
+  void syncInstrumentPanelBank();
   InstrumentPanel* instruments_ = nullptr;
   // The Songs tab's own body — inventory §1.12.4, the 27-element detail panel. It is a page of its own
   // because the tab named Songs was showing the EDITOR, which is the Sequencer's pane: the report was

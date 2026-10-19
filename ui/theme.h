@@ -119,6 +119,32 @@ struct Theme {
   QColor soloed;        // a soloed track
 
   // -------------------------------------------------------------------------------------------
+  // THE HEX VIEWER'S ROLE COLOURS (docs/89). One colour per `hexdoc::ByteRole`, so the grid's byte colours
+  // and the explanation pane cannot disagree about what a colour MEANS: an opcode byte is `hexOpcode` there
+  // and here. Kept in the Theme rather than in the paint code because the project's rule is one palette with
+  // no colour literals outside theme.cpp — the same rule the effect lanes and the VU limits follow.
+  //
+  // The choices are about legibility at the grid's 9.5pt fixed face on `paneBg`, and about separating the
+  // three things a reader is looking for: CODE (blue/purple), MUSIC (warm yellow opcodes with green operands),
+  // and DATA (desaturated greys/teals that stay quiet under the other two).
+  QColor hexOffset;     // the offset/address column
+  QColor hexAscii;      // the ASCII column
+  QColor hexHeader;     // a sequence/container header field, or a pointer table
+  QColor hexContainer;  // PSF container header, tags and payload
+  QColor hexOpcode;     // an event's opcode byte (including a note/tie/rest byte)
+  QColor hexOperand;    // an event's operand byte
+  QColor hexUnmapped;   // inside a decoded frame but not reached by the decoder
+  QColor hexRam;        // SPC ARAM with no better classification
+  QColor hexDriver;     // driver code and driver tables
+  QColor hexSample;     // sample data and the sample directory
+  QColor hexDsp;        // the S-DSP register block
+  QColor hexRom;        // a ROM's own header
+  QColor hexRomData;    // ordinary ROM payload
+  QColor hexLive;       // background of the bytes sounding at the playhead (carries alpha)
+  QColor hexSelection;  // background of the clicked byte (carries alpha)
+  QColor hexPanelBg;    // the explanation panel's background
+
+  // -------------------------------------------------------------------------------------------
   // THE HARDWARE-LIMIT COLOURS (docs/87 §3). A song may be written for more than the SELECTED OUTPUT
   // TARGET can hold — 24 tracks against the S-NES's 8 voices, 487 KiB of samples against its 64 KiB of
   // ARAM — and the user's rule is that playback is unaffected while the surfaces say which numbers the

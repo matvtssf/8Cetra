@@ -222,9 +222,15 @@ int main(int argc, char** argv) {
       window.statusBar()->showMessage(QString::fromStdString(
           akseq::loc::tr("status.load.failed", {{"detail", error.toStdString()}})));
     }
-  } else if (!parser.isSet(opts.nesRomOption) && window.restoreRestartSession()) {
+  } else if (!parser.isSet(opts.nesRomOption) && !parser.isSet(opts.spcOption) &&
+             !parser.isSet(opts.romOption) && !parser.isSet(opts.newSongOption) &&
+             window.restoreRestartSession()) {
     // Restored previous session state after soft restart
-  } else {
+  } else if (!parser.isSet(opts.nesRomOption) && !parser.isSet(opts.spcOption) &&
+             !parser.isSet(opts.romOption) && !parser.isSet(opts.newSongOption)) {
+    // ONLY WHEN NOTHING WAS ASKED FOR. This branch used to fire for `--spc` and `--nes-rom` too, so the
+    // status bar said "No song argument. Pass a .minipsf path." over a song those flags had just loaded —
+    // visible in the packaged `--spc` screenshot of the hex viewer (docs/89 §4.6).
     window.statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("status.nosong")));
   }
 
@@ -396,6 +402,65 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });
+  }
+
+  // THE HEX VIEWER'S OWN CHECK (docs/89). The fixture directories are compile-time, the same user-supplied
+  // ones the core gates use; a machine without them reports SKIPPED and exits 3, which CTest treats as a skip
+  // and never as a pass.
+  if (parser.isSet(opts.hexTestOption)) {
+    QTimer::singleShot(1000, [&window, &quitCleanly]() {
+      bool ok = true;
+      bool skipped = false;
+#ifdef AKSEQ_FIXTURE_DIR
+      const QString fixtureDir = QStringLiteral(AKSEQ_FIXTURE_DIR);
+#else
+      const QString fixtureDir = QStringLiteral("FF7PSF");
+#endif
+#ifdef AKSEQ_SPC_FIXTURE_DIR
+      const QString spcDir = QStringLiteral(AKSEQ_SPC_FIXTURE_DIR);
+#else
+      const QString spcDir;
+#endif
+      for (const std::string& line : window.hexSelfTest(fixtureDir, spcDir)) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        if (line.find("SKIPPED") != std::string::npos) skipped = true;
+        std::printf("%s\n", line.c_str());
+        // Flushed per line: if a later step crashes, the transcript must end at the step that crashed
+        // rather than disappear with the buffer. Measured the hard way — the first run of this check exited
+        // 0xC0000005 with an EMPTY stdout, which named nothing.
+        std::fflush(stdout);
+      }
+      std::fflush(stdout);
+      quitCleanly(ok ? (skipped ? 3 : 0) : 1);
+    });
+  }
+  // The photograph seams: select a real byte first, then let `--screenshot` fire. `--hex-show` names the row and
+  // offset explicitly; `--hex-note` finds the first note, so the picture needs no knowledge of the fixture.
+  if (parser.isSet(opts.hexShowOption)) {
+    const QString spec = parser.value(opts.hexShowOption);
+    const int colon = spec.indexOf(QLatin1Char(':'));
+    bool parsed = false;
+    int source = 0;
+    qint64 offset = 0;
+    if (colon > 0) {
+      source = spec.left(colon).toInt(&parsed);
+      offset = spec.mid(colon + 1).toLongLong(&parsed);
+      if (source < 0 || offset < 0) parsed = false;
+    } else {
+      offset = spec.toLongLong(&parsed);
+    }
+    if (parsed) {
+      QTimer::singleShot(950, [&window, source, offset]() {
+        window.showHexSelectionForCheck(source, offset);
+      });
+    } else {
+      std::fprintf(stderr,
+                   "warning: --hex-show wants <sourceIndex>:<byteOffset>; '%s' was ignored\n",
+                   spec.toStdString().c_str());
+    }
+  }
+  if (parser.isSet(opts.hexNoteOption)) {
+    QTimer::singleShot(950, [&window]() { window.showFirstNoteHexByteForCheck(); });
   }
 
   if (parser.isSet(opts.transportOption)) {

@@ -1221,3 +1221,14 @@ target_link_libraries(target_bake PRIVATE akseq_chip_test_support)
 target_compile_options(target_bake PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME target_bake COMMAND target_bake)
 set_tests_properties(target_bake PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE HEX VIEWER'S DATA MODEL (core/include/akseq/hexdoc/hex_document.h). FIXTURE-FREE: every
+# input (a hand-built AKAO image, a serialized PSF, a synthetic .spc/iNES/SNES image) is built in
+# the test, so a machine with no FF7PSF/FF5SNES still runs it. It is a GATE on the user's request
+# that a clicked hex number is explained: every byte of every document must resolve to a non-empty
+# explanation, a decoded event's opcode must name its track and tick, and a note's key/duration
+# must be the decoder's. No Qt, no colour, no filesystem fixtures.
+add_executable(hex_document hex_document.cpp)
+target_link_libraries(hex_document PRIVATE akseq_core)
+target_compile_options(hex_document PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME hex_document COMMAND hex_document)

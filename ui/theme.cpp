@@ -105,6 +105,27 @@ Theme Theme::dark() {
   t.danger = QColor(232, 66, 66);
   t.caution = QColor(240, 198, 70);
 
+  // THE HEX VIEWER (docs/89). The three families the header describes: code is cool and bright, music is warm
+  // and the loudest thing on the grid (an opcode is what a musician came to read), data is desaturated so it
+  // recedes. The two highlights are translucent so the byte underneath stays readable — a live span that hid
+  // its own bytes would be a picture of where the playhead is and not of what it is playing.
+  t.hexOffset = t.textDim;
+  t.hexAscii = QColor(132, 143, 164);
+  t.hexHeader = QColor(120, 168, 232);
+  t.hexContainer = QColor(186, 158, 220);
+  t.hexOpcode = QColor(238, 222, 128);
+  t.hexOperand = QColor(150, 214, 178);
+  t.hexUnmapped = QColor(96, 102, 118);
+  t.hexRam = QColor(122, 132, 150);
+  t.hexDriver = QColor(206, 150, 232);
+  t.hexSample = QColor(110, 206, 206);
+  t.hexDsp = QColor(235, 160, 110);
+  t.hexRom = QColor(232, 196, 126);
+  t.hexRomData = QColor(132, 142, 162);
+  t.hexLive = QColor(255, 176, 84, 80);
+  t.hexSelection = QColor(88, 148, 232, 120);
+  t.hexPanelBg = t.panelAltBg;
+
   t.controlBg = QColor(42, 49, 63);
   t.controlBgHover = QColor(56, 66, 84);
   t.controlBgPressed = QColor(34, 40, 52);

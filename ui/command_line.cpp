@@ -192,6 +192,26 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("mml-spans"),
       QStringLiteral("Print the MML span histogram, then exit."));
   parser.addOption(opts.spanOption);
+  // THE HEX VIEWER'S SOLO CHECK (docs/89). It loads the FF7 PSF fixture and the FF5 `.spc` fixture through the
+  // SHIPPING load paths, then asserts the source list, the click explanations (sequence events, PSF header and
+  // tags, SPC header, S-DSP registers, FF5 ARAM events), the playhead spans and a live model edit. A missing
+  // fixture reports SKIPPED and exits 3 — a skip is never a pass, exactly like the core gates.
+  opts.hexTestOption = QCommandLineOption(
+      QStringLiteral("selftest-hex"),
+      QStringLiteral("Drive the MML tab's hex viewer (sources, click explanations, PSF/SPC/ROM fields, live "
+                     "playhead spans, a model edit), then exit. Exit 3 when the fixtures are absent."));
+  parser.addOption(opts.hexTestOption);
+  // THE SCREENSHOT SEAM. The photograph is taken by a timer, so the selection has to exist before it fires;
+  // this is the smallest switch that makes the pane photographable in a real state.
+  opts.hexShowOption = QCommandLineOption(
+      QStringLiteral("hex-show"),
+      QStringLiteral("Select a byte for a hex-viewer screenshot: <sourceIndex>:<byteOffset>, e.g. 0:2244."),
+      QStringLiteral("spec"));
+  parser.addOption(opts.hexShowOption);
+  opts.hexNoteOption = QCommandLineOption(
+      QStringLiteral("hex-note"),
+      QStringLiteral("Select the first note's opcode byte in the hex viewer (for a screenshot)."));
+  parser.addOption(opts.hexNoteOption);
   // The app screenshots ITSELF and exits.
   //
   // WHY IN-APP RATHER THAN A SCRIPT. Every earlier attempt to capture the window used a helper: spawn the

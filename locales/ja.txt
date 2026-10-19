@@ -802,6 +802,34 @@ undo.label.key = キー {before} -> {after}（トラック {track}、{shifts} �
 undo.label.loopcount = トラック {track} のリピート回数: x{before} -> x{after}
 undo.label.reverb = エコー プリセット {before} -> {after}
 undo.label.mml = MML 編集
+
+# --- ヘックスビューア (docs/89) ------------------------------------------------------------------
+#. MML タブの2ペイン目: 読み込んだドキュメントの16進ダンプと、クリックしたバイトの説明。
+#. ソースセレクタのラベル。行にはドキュメント名（「シーケンス・プログラムイメージ」「SPC スナップショット」など）が並びます。
+hex.source = ソース
+#. ソースの行。グリッドに表示できるドキュメント名で、並び順がそのまま行の順序です。
+hex.source.sequence = シーケンス・プログラムイメージ
+hex.source.psf = PSF コンテナ
+hex.source.spc = SPC スナップショット
+hex.source.nes = NES ROM
+hex.source.snes = SNES ROM
+hex.source.rom = ROM イメージ
+hex.source.hint = グリッドに表示するバイト列を選びます: MML テキストの元になったシーケンス・プログラムイメージ、読み込んだ PSF/SPC コンテナファイル、開いている ROM のいずれかです。
+#. 再生中のイベントのバイトを強調し、そこまでスクロールするトグル。
+hex.follow = 再生位置に追従
+hex.follow.hint = 現在鳴っているイベントのバイトを強調し、曲の再生中は前方へスクロールします。
+#. 説明パネルの見出し。
+hex.explanation = バイトの説明
+hex.explanation.empty = バイトをクリックすると、その内容（オペコード、オペランド、音符、ヘッダーフィールド、ドライバーテーブル、サンプルなど）が表示されます。
+#. 選択したソースに現在の曲のバイトがないときに表示されます。
+hex.noDocument = このソースには読み込んだ曲のデータがありません。
+#. グリッドのステータス行。{offset} と {total} はバイト数、{address} は選択位置の16進アドレスです。
+#. ソース選択と追従トグルと同じ行に並ぶため意図的に短くしています（日本語の長い文は右カラム幅で
+#. 切れていた — docs/89 のスクリーンショットで測定）。
+hex.status = {offset} / {total} - {address}
+#. クリックしたバイト自体に意味がないときに一度だけ表示されます。
+hex.noMeaning = このバイトには固有の意味が記録されていません。上に表示されたリージョンの一部です。
+hex.outOfRange = クリック位置はこのドキュメントの末尾を超えています。
 undo.label.selected = 音符を選択: トラック {track} イベント {event}
 #. W（ライト）ボタンのバッジ。M / S と並ぶ 1 文字だが、描画側のリテラルではなくカタログで解決する。
 arrangement.write.badge = W

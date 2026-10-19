@@ -48,6 +48,14 @@ endif()
 target_include_directories(akseq-qt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(akseq-qt PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
 
+# THE FIXTURE DIRECTORIES, for `--selftest-hex` (docs/89). They are the SAME user-supplied directories the core
+# gates compile in (never committed): FF7PSF for the PSF half and FF5SNES for the .spc half. Compiled in rather
+# than passed on the command line so the check names one fixture and cannot quietly run against another; a
+# missing directory makes the check report SKIPPED (exit 3), exactly like the gates.
+target_compile_definitions(akseq-qt PRIVATE
+  "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXTURE_DIR}\""
+  "AKSEQ_SPC_FIXTURE_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+
 if(MSVC)
   # AUDIT 04 B-06: /WX makes AGENTS.md section 7's "zero warnings in ui/" a build rule instead of a promise.
   # The clean build is warning-free today; a new warning now fails the build at the point it is introduced.
