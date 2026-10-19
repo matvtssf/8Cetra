@@ -51,7 +51,13 @@
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_rate.h"
+#include "akseq/codec/snes/ff5_rom_songs_generated.h"
+#include "akseq/codec/snes/ff5_slot_map_generated.h"
+#include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/ff6_slot_map_generated.h"
 #include "akseq/codec/snes/snes_brr_bank.h"
+#include "akseq/codec/snes/snes_sample_names_generated.h"
+#include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/loop_alignment.h"
 
 #include <algorithm>
@@ -59,7 +65,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <span>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -154,6 +162,86 @@ std::string sampleName(std::size_t index) {
   return std::string(buffer);
 }
 
+// THE GAME'S OWN NAME FOR EACH SAMPLE IN A SNAPSHOT, keyed by ARAM start address.
+//
+// A snapshot's DSP directory tells the hardware WHICH BYTES play for each slot, but not what the sample IS.
+// The tree already knows that, per game: `kFf5SlotMap` / `kFf6SlotMap` join a song's slot to a row of the
+// reference sample library, and the libraries' names are embedded beside this file. Using them means a bank
+// built from a supplied snapshot says "kick"/"rsnare"/"crash" instead of "Sample 07", which is what lets the
+// drum bake see the game's own percussion rows (it classifies rows by NAME) and lets the mapping modal offer
+// the game's vocabulary in its OUTPUT column.
+//
+// AN UNKNOWN SNAPSHOT IS NOT A GUESS: an empty map is returned and every row keeps its "Sample NN"
+// placeholder, exactly the behaviour before this existed.
+std::map<std::uint32_t, std::string> snapshotSampleNames(std::span<const std::uint8_t> spc) {
+  namespace snes = akseq::codec::snes;
+  std::map<std::uint32_t, std::string> names;
+  if (spc.size() < snes::kSpcSnapshotSize) return names;
+  auto snapshot = snes::SpcSnapshot::fromBytes(spc);
+  if (!snapshot.ok()) return names;
+  const std::string title = snapshot.value.title();
+  if (title.empty()) return names;
+  // THE SNAPSHOT'S ID666 TITLE IS THE SONG TITLE WITHOUT THE CATALOGUE NUMBER the ROM table carries
+  // (measured: FF6's snapshot says "Ending Theme (part 1)", the table says "315a Ending Theme (part 1)";
+  // FF5's snapshots and table already agree). Match exactly first, then by suffix after a separating space,
+  // so the join does not depend on a metadata prefix the game itself does not write.
+  const auto titleMatches = [&title](std::string_view tableTitle) {
+    if (tableTitle.empty()) return false;
+    if (tableTitle == title) return true;
+    if (tableTitle.size() > title.size() &&
+        tableTitle.substr(tableTitle.size() - title.size()) == title &&
+        tableTitle[tableTitle.size() - title.size() - 1] == ' ') {
+      return true;
+    }
+    return false;
+  };
+
+  // WHICH SONG THE SNAPSHOT HOLDS, by the title the game itself wrote into ID666.
+  int ff5Song = -1;
+  for (std::size_t i = 0; i < snes::kFf5RomSongsData.size(); ++i) {
+    if (titleMatches(snes::kFf5RomSongsData[i].title)) {
+      ff5Song = static_cast<int>(i);
+      break;
+    }
+  }
+  int ff6Song = -1;
+  if (ff5Song < 0) {
+    for (std::size_t i = 0; i < 77; ++i) {
+      if (titleMatches(snes::kFf6RomSongs[i].title)) {
+        ff6Song = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (ff5Song < 0 && ff6Song < 0) return names;
+
+  const auto aram = snapshot.value.aram();
+  const auto dsp = snapshot.value.dsp();
+  const std::uint32_t directoryBase = static_cast<std::uint32_t>(dsp[0x5Du]) << 8;
+  if (directoryBase + 0x400u > aram.size()) return names;
+  // FF5's driver addresses 42 slots; FF6's spans 48. The slot map is the join to the library row.
+  const int slots = ff5Song >= 0 ? 42 : 48;
+  for (int slot = 0; slot < slots; ++slot) {
+    const std::size_t entry = static_cast<std::size_t>(directoryBase) + 4u * static_cast<std::size_t>(slot);
+    const std::uint16_t start = static_cast<std::uint16_t>(
+        aram[entry] | (static_cast<std::uint16_t>(aram[entry + 1]) << 8));
+    if (start == 0) continue;
+    std::string_view name;
+    if (ff5Song >= 0) {
+      if (static_cast<std::size_t>(ff5Song) >= snes::kFf5SlotMapRows) continue;
+      const int row = snes::kFf5SlotMap[static_cast<std::size_t>(ff5Song)][static_cast<std::size_t>(slot)];
+      if (row >= 0) name = snes::ff5LibraryName(row);
+    } else {
+      const std::int16_t row = snes::ff6LibraryRowFor(ff6Song, slot);
+      // The FF6 slot map stores the manifest's 1-based index; the embedded names are 0-based positions.
+      if (row >= 1) name = snes::ff6LibraryName(static_cast<int>(row) - 1);
+    }
+    if (name.empty()) continue;
+    names.emplace(static_cast<std::uint32_t>(start), std::string(name));
+  }
+  return names;
+}
+
 }  // namespace
 
 std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::uint8_t> rom,
@@ -197,6 +285,10 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
   std::size_t excludedShort = 0;
   std::size_t excludedUnusable = 0;
 
+  // THE NAMES THE GAME ITSELF USES FOR THIS SNAPSHOT'S SAMPLES (empty when the snapshot is not a known
+  // FF5/FF6 song; every row then keeps the positional placeholder).
+  const std::map<std::uint32_t, std::string> namesByStart =
+      spc.empty() ? std::map<std::uint32_t, std::string>{} : snapshotSampleNames(spc);
   for (const snes::SnesBrrSample& record : extracted.samples) {
     if (record.offset + record.lengthBytes > image.size()) {
       ++excludedUnusable;
@@ -385,7 +477,16 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
       ++oneShotRows;
     }
     bank.articulations.push_back(art);
-    bank.articulationNames.push_back(sampleName(bank.articulations.size() - 1));
+    std::string articulationName = sampleName(bank.articulations.size() - 1);
+    if (!namesByStart.empty()) {
+      // A `.spc` sample's payload offset is its ARAM address plus the container header.
+      constexpr std::uint32_t kSpcHeaderBytes = 0x100u;
+      if (record.offset >= kSpcHeaderBytes) {
+        const auto named = namesByStart.find(record.offset - kSpcHeaderBytes);
+        if (named != namesByStart.end()) articulationName = named->second;
+      }
+    }
+    bank.articulationNames.push_back(std::move(articulationName));
     bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());
   }

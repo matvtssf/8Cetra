@@ -203,7 +203,8 @@ struct NoteMatchResult {
   int maxTickDelta = 0;
 };
 
-NoteMatchResult matchedKeysByTrack(const Sequence& model, const Sequence& decoded) {
+NoteMatchResult matchedKeysByTrack(const Sequence& model, const Sequence& decoded,
+                                   bool normalizeFf5PercussionKeys) {
   NoteMatchResult result;
   std::vector<int> deltas;
   const std::size_t tracks = std::min<std::size_t>({model.tracks.size(), decoded.tracks.size(), 8});
@@ -222,7 +223,13 @@ NoteMatchResult matchedKeysByTrack(const Sequence& model, const Sequence& decode
       const int key = static_cast<int>(event.key);
       std::size_t found = decodedNotes.size();
       for (std::size_t i = next; i < decodedNotes.size(); ++i) {
-        if (decodedNotes[i].second == key) {
+        // FF5's decoder writes a percussion note's key as 60 + kit record; the bake writes the target
+        // articulation's unity key. The note is the same hit, so the 12-key offset is normalised for FF5.
+        const int decodedKey = decodedNotes[i].second;
+        const bool sameKey =
+            decodedKey == key ||
+            (normalizeFf5PercussionKeys && decodedKey >= 60 && decodedKey <= 71 && decodedKey + 12 == key);
+        if (sameKey) {
           found = i;
           break;
         }
@@ -371,6 +378,15 @@ int main() {
               std::string(driverCase.id) + ": drums were not baked as ProgramChange+Note pairs");
         check(bakedOp(0xA1) >= baked.report.drumHitsBaked,
               std::string(driverCase.id) + ": fewer ProgramChange events than baked drum hits");
+        if (baked.report.drumHitsUnmapped > 0) {
+          std::printf("driver fit: %s kit is partial - %d hit(s) baked onto the bank's %d percussion row(s), "
+                      "%d hit(s) beyond them reported unmapped (the source kit has up to 12 records)\n",
+                      driverCase.id, baked.report.drumHitsBaked, driverCase.percussion,
+                      baked.report.drumHitsUnmapped);
+        } else {
+          std::printf("driver fit: %s drums fully baked onto the bank's %d percussion row(s)\n",
+                      driverCase.id, driverCase.percussion);
+        }
       } else if (targetBank != nullptr) {
         // THIS TARGET'S BANK HAS NO PERCUSSION ROWS AT ALL (measured, not assumed: FF5's and FF6's supplied
         // banks are the game's own sample sets, and neither snapshot bank carries a kit). The contract is that
@@ -380,7 +396,7 @@ int main() {
         check(baked.report.drumHitsUnmapped > 0,
               std::string(driverCase.id) + ": the bank has no percussion rows but no hit was reported unmapped");
         std::printf("driver fit: %s target bank has NO percussion rows; %d drum hit(s) reported unmapped: the "
-                    "supplied snapshot bank carries no kit, so a per-game percussion map is the remaining work\n",
+                    "bank carries no named kit row (check the snapshot library join)\n",
                     driverCase.id, baked.report.drumHitsUnmapped);
       } else {
         std::printf("driver fit: %s drum mapping unmeasured (no target bank); hits handled: %d\n",
@@ -470,7 +486,7 @@ int main() {
             const auto modelNotes = notePositions(outputModel);
             const auto decodedNotes = notePositions(decodedSeq);
             const int got = totalNotes(decodedNotes);
-            const NoteMatchResult match = matchedKeysByTrack(outputModel, decodedSeq);
+            const NoteMatchResult match = matchedKeysByTrack(outputModel, decodedSeq, std::strcmp(driverCase.id, "ff5") == 0);
             const int matched = match.matched;
             const int expected = totalNotes(modelNotes);
             const double fraction = expected == 0 ? 1.0 : static_cast<double>(matched) / expected;

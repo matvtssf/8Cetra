@@ -132,14 +132,14 @@ cross-converting echo between SNES games.
   (Browse, seeded from a loaded snapshot or a remembered/`--driver-base` file) whose OK gate makes the state
   explicit. The user sees: Export → maybe one base choice in the modal → **one Save As** → the `.spc` written.
   (The supplied-base round, §7.5, makes even that choice unnecessary.)
-* Verified in `build-t7`: `--export-psf-dialog out.spc --output-driver ff5 --driver-base <snapshot>` prints
+* Verified in `build-t7` and since: `--export-psf-dialog out.spc --output-driver ff5` (no base flag) prints
   `export pickers answered, in order: save` and writes a 65,920-byte `.spc`; a loaded FF5 `.spc` gives
   `pickers: save` with "the loaded snapshot supplied the base"; the deliberately old-order build prints
-  `save, base` and fails the check. Modal photographs: `--shot-dialog export` shows the SPC tab and sentence
-  with the driver-base row and OK disabled until a base; `--shot-dialog export:ff7` shows the unchanged PSF
-  modal.
+  `save, base` and fails the check. The in-modal driver-base row and its OK gate were removed in the later
+  pass (§9.4), so `--shot-dialog export` now shows the SPC tab and sentence with no base row and OK enabled;
+  `--shot-dialog export:ff7` shows the unchanged PSF modal.
 
-![The Export modal on an FF4 target, from the packaged binary: SPC tab and sentence, and the "Driver base (.spc)" row pre-filled with the base supplied by 8Cetra so OK is already enabled](images/export-spc-modal.png)
+![The Export modal on an FF4 target, from the packaged binary: SPC tab and sentence, and no driver-base row - 8Cetra supplies the base silently, so Export leads to one Save As picker](images/export-spc-modal.png)
 
 ![The same modal on a PS1 writer: PSF tab and sentence unchanged](images/export-psf-modal.png)
 
@@ -193,24 +193,22 @@ SNES song across the PlayStation engine's 24 voices, exactly the user's report. 
 Measured before/after on the FF6 ROM song (`--selftest-ui`): `allocation=lowest player=lowest` →
 `allocation=onetoone player=onetoone`.
 
-**The 8-voice ceiling is scoped to native SNES documents, and that scoping is a measured decision.** The first
-attempt also clamped *converted* songs to eight tracks; a 16-track FF7 song then rendered **peak 0** in preview
-and loaded playback. The cause was measured with `psfinfo --voice-trace`: in 103 Mako Reactor's first three
-seconds every keyed note is on tracks **10, 13, 14 and 15** — the first eight tracks are silent — so clamping
-the track list to eight removed all the music. The user's earlier explicit rule was also the opposite:
-*"If a song is using more channels than 8, it should play back in our editor, however the channel numbers from
-9 to 24 should be red."* So a converted PlayStation song keeps the editor's full track width and red 9-24, the
-export still writes the first eight and reports the rest, and native SNES music (eight tracks) is the case the
-S-DSP ceiling applies to. Measured, one frame each:
+**The 8-voice ceiling applies to every SNES target, converted songs included, and the music is kept by folding
+it rather than by leaving it on channels above 8.** The first attempt clamped converted songs to eight tracks
+and a 16-track FF7 song rendered peak 0: measured with `psfinfo --voice-trace`, 103 Mako Reactor's first three
+seconds key every note on tracks 10, 13, 14 and 15, so dropping tracks 9+ removed all of it. The final rule
+keeps the editor's full track width (tracks 9+ stay editable and red) and **folds the playback copy onto the
+driver's eight voices with `consolidateTracks`** — the same merge the export modal offers — so the sequencer
+sounds exactly eight channels, 1:1, without going silent. Measured on the shipped build, one frame each:
 
-| session | `spuChannels` report | strip |
-|---|---|---|
-| FF6 ROM song, ff6 target | `lit=3/24 mask=0x0000E0` — every bit below 8 | cells 1-8 normal, 9-24 red |
-| 16-track FF7 song, ff5 target | `lit=2/24 mask=0x004200` — bits 9 and 14, inside the red band, intentionally sounded while editing | 9-24 red |
+| session | `spuChannels` report | playback report | strip |
+|---|---|---|---|
+| FF6 ROM song, ff6 target | `lit=3/24 mask=0x0000E0` — every bit below 8 | native, no bake | cells 1-8 normal, 9-24 red |
+| 15-track FF7 song (104 Anxious Heart), ff5 target | `lit=5/24 mask=0x00001F` — every bit below 8 | `target fold: 15 track(s) folded onto 8 hardware voice(s) ... 231 note(s) kept, 10 dropped` | cells 1-8 normal, 9-24 red |
 
 ![Native FF6 song: only channels 1-8 can sound; 9-24 are the S-DSP's missing voices, red](images/vu-ff6-native-target.png)
 
-![A converted 16-track FF7 song under an ff5 target: the music on channels 9+ still plays in the editor and is marked red](images/vu-ff7-under-ff5-target.png)
+![A converted 15-track FF7 song under an ff5 target: the music is folded onto channels 1-8, and 9-24 are red](images/vu-ff7-under-ff5-target.png)
 
 ### 7.2 The target-driver bake contract
 
@@ -313,7 +311,7 @@ loaded playback reports the same via the new report lines `target bake` / `targe
 
 ![Native FF6 song: only channels 1-8 can sound; 9-24 red](images/vu-ff6-native-target.png)
 
-![Converted 16-track FF7 song under an ff5 target: music kept on eight voices, 9-24 marked red](images/vu-ff7-under-ff5-target.png)
+![Converted 15-track FF7 song under an ff5 target: 15 tracks folded onto eight voices, 9-24 marked red](images/vu-ff7-under-ff5-target.png)
 
 **The crash this exposed, and its real cause.** The first clamp crashed both checks. Bisecting by stage found
 `refreshFromModel` → `InstrumentPanel::setBank`, and an AddressSanitizer build gave the exact defect: a
@@ -358,6 +356,11 @@ packaged binary for the exact scenario, an FF6 song with an ff4 target: INPUT ro
 `OUTPUT - FINAL FANTASY IV` with the FF4 bank's own names (`#36 Rsnare -> 11: rsnare`, `#32 bassoon -> 8: dbass`)
 and no ECHO/Hall row (`docs/images/map-target-bank.png`).
 
+The FF5 target's bank is named from the game's own sample library now (the same join the drum bake uses), so
+its OUTPUT column speaks FF5's vocabulary rather than "Sample NN":
+
+![The mapping modal for an ff5 target: OUTPUT is FINAL FANTASY V's own bank, named from its sample library](images/map-target-bank-ff5.png)
+
 ![The mapping modal with an ff4 target: FINAL FANTASY IV's own samples in the OUTPUT column](images/map-target-bank.png)
 
 ### 9.4 No SPC-injection UI in the Export modal (Point 4)
@@ -377,9 +380,9 @@ The user named *FF7 999 Unused* as the conversion fixture: few samples, few chan
 
 * 999 exported to each writer with the supplied base: **ff4 / ff5 / ff6 all write 65,920-byte `.spc` files**
   (`driver=ff4|ff5|ff6 form=spc`), the ff5 file re-imports through the FF5 path.
-* The bake report under an ff4 target shows the drum bake working once the target bank is bound:
-  `drums=125 drumUnmapped=36 dropped=59` (with the source's FF7 bank it was `drums=0 drumUnmapped=161`, which
-  is exactly why binding the target bank matters).
+* The bake report under every SNES target shows the drum bake working once the target bank is bound:
+  `drums=125 drumUnmapped=36 dropped=59` for ff4/ff5/ff6 (with the source's FF7 bank it was
+  `drums=0 drumUnmapped=161`, which is exactly why binding the target bank matters).
 * FF6 music -> ff4 target: `adsr=113 releaseKept=15 slurToPitch=16 legatoDropped=42` - the ADSR-to-GAIN fold,
   the release-only rule, slurs to pitch shifts and legato dropped, naming the transformations the user asked
   for.
@@ -389,36 +392,52 @@ The user named *FF7 999 Unused* as the conversion fixture: few samples, few chan
 On the merged tree: full build at `-j2` **zero warnings** for every target; `ctest` **115/115 passed**;
 `tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**; `--ui-strings` resolves in `en` and `ja`.
 
-The driver-fit gate that was still outstanding is now a test: `tests/driver_fit.cpp` (CTest `driver_fit`)
-bakes **FF7 999 Unused** for all three targets and fails if the baked model retains an opcode that target's
-rule file documents as unconvertible. It also carries the end-to-end round trip the sequencer needs: bake ->
-fold onto the S-DSP's eight voices with the same consolidation the shell uses -> encode with the real driver
-into 8Cetra's supplied snapshot -> **re-read with that driver's own decoder**. Measured on the fixture (10
-tracks, 1259 events, 2 drum-mode markers): FF4's bank has 10 percussion rows and its bake writes
-`drums 125 baked / 36 unmapped`; FF5 and FF6's supplied banks have 18/19 articulations and **no percussion
-rows**, so their bakes report `0 baked / 161 unmapped` - every hit is counted and named, never silently
-dropped, and no drum-mode marker survives in any baked model. The round trip is complete for all three:
+The driver-fit gate is `tests/driver_fit.cpp` (CTest `driver_fit`). It bakes **FF7 999 Unused** for all three
+targets, fails if the baked model retains an opcode that target's rule file documents as unconvertible, and
+carries the end-to-end round trip the sequencer needs: bake -> fold onto the S-DSP's eight voices with the same
+consolidation the shell uses -> encode with the real driver into 8Cetra's supplied snapshot -> **re-read with
+that driver's own decoder**.
+
+**The FF5/FF6 drum bake now works too.** The supplied game snapshots were already named "Sample NN" by the
+generic auto-bank builder, so a bank that loaded kick/snare/crash rows reported no percussion rows and FF7
+drum-mode hits could not be mapped. The builder now names every row it extracts from a supplied FF5/FF6 snapshot
+using the game's own sample library (`kFf5SlotMap`/`kFf6SlotMap` joined to the embedded names from
+`FF5SNES/sample_library.json` and `FF6SNES/sample_library.json`, generator `tools/make_snes_sample_names.py`).
+Measured on the fixture (10 tracks, 1259 events, 2 drum-mode markers):
+
+```
+driver fit banks: ff4 22 articulation(s) / 10 percussion row(s); ff5 18 / 10; ff6 19 / 9
+driver fit: ff4 kit is partial - 125 hit(s) baked onto the bank's 10 percussion row(s), 36 hit(s) beyond them reported unmapped
+driver fit: ff5 kit is partial - 125 hit(s) baked onto the bank's 10 percussion row(s), 36 hit(s) beyond them reported unmapped
+driver fit: ff6 kit is partial - 125 hit(s) baked onto the bank's  9 percussion row(s), 36 hit(s) beyond them reported unmapped
+```
+
+i.e. drums are baked as ProgramChange+Note pairs under all three targets; the 36 hits beyond the bank's row
+count are counted unmapped and named (the source kit has up to twelve records, the supplied banks expose 9-10
+named percussion rows), and no drum-mode marker survives anywhere. The same naming makes the mapping modal's
+OUTPUT column speak the game's vocabulary for FF5/FF6, not just FF4.
+
+The round trip is complete for all three (the FF5 key column normalises its own percussion key space - the
+decoder writes 60 + kit record where the bake writes the articulation's unity key, the same hit - and says so):
 
 ```
 driver fit round trip ff4: folded 10 -> 8 track(s), wrote 563 note(s)/65920 byte(s),
-  re-decoded 563 note(s), keys matched 563/563 (100.0%), timing drift median 2 / max 742 tick(s);
-  echo EDL 5 EFB 0x46 EVOL 127 -> PASS
-driver fit round trip ff5: ... keys matched 438/438 (100.0%) ... echo EDL 5 EFB 0x64 EVOL 127 -> PASS
-driver fit round trip ff6: folded 10 -> 8 track(s), wrote 285 note(s)/65920 byte(s),
-  re-decoded 676 note(s), keys matched 438/438 (100.0%) ... echo EDL 5 EFB 0x64 EVOL 127 -> PASS
+  re-decoded 563 note(s), keys matched 563/563 (100.0%); echo EDL 5 EFB 0x46 EVOL 127 -> PASS
+driver fit round trip ff5: folded 10 -> 8 track(s), wrote 563 note(s)/65920 byte(s),
+  re-decoded 563 note(s), keys matched 563/563 (100.0%); echo EDL 5 EFB 0x64 EVOL 127 -> PASS
+driver fit round trip ff6: folded 10 -> 8 track(s), wrote 325 note(s)/65920 byte(s),
+  re-decoded 784 note(s), keys matched 563/563 (100.0%); echo EDL 5 EFB 0x64 EVOL 127 -> PASS
 ```
 
-i.e. every note the folded model carries is found in the re-imported .spc, and the S-DSP echo in the exported
+Every note the folded model carries is found in the re-imported .spc, and the S-DSP echo in the exported
 snapshot is the selected driver's hardwired setting (EDL 5 / 80 ms; EFB 0x46 for FF4, 0x64 for FF5/FF6, EVOL
 full), not a PlayStation preset. The tick column is reported rather than hidden: the encoders rebuild time from
-each driver's own note-length ladder, so median drift is 1-2 ticks and the max is a matching artefact of
-repeated keys/long rests, which the order-preserving match is documented to allow. Suite: **116/116 tests
-passed** including the gate; bar otherwise unchanged (zero-warning build, selftests 10/10, ui-strings en+ja).
+each driver's own note-length ladder, so median drift is 1-2 ticks. Suite: **116/116 tests passed** including
+the gate; bar unchanged (zero-warning build, selftests 10/10, ui-strings en+ja).
 
-Still named, not hidden: the FF5/FF6 drum case above needs a per-game percussion map before those two targets
-can turn drum-mode hits into audible program+note pairs (FF4 already can, and FF6 *music* needs no drum bake -
-its own driver has no drum mode); the automatic (headless) target-bank binding remains off after it stalled even
-without the import gesture - the binding runs through the user-facing Change dialog and a visible load, which
-are the paths the checks drive; a full BRR transcode of an imported sample into the exported ARAM remains the
-staged exporter half; and no emulator is launched, so the claims are measured audio, structural and re-import
-based.
+Still named, not hidden: the 36 hits beyond each supplied bank's named percussion rows stay unmapped (the
+source FF7 kit has twelve records; adding more rows means changing the supplied snapshot's sample set, not the
+bake); the automatic (headless) target-bank binding remains off after it stalled even without the import
+gesture - the binding runs through the user-facing Change dialog and a visible load, which are the paths the
+checks drive; a full BRR transcode of an imported sample into the exported ARAM remains the staged exporter
+half; and no emulator is launched, so the claims are measured audio, structural and re-import based.

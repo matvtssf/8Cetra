@@ -218,12 +218,17 @@ ff4 bake reporting `drums=125` once the target bank is bound. The outstanding dr
 `tests/driver_fit.cpp` bakes 999 Unused for ff4/ff5/ff6, fails if a baked model retains any opcode that
 target's rule file cannot express, and now carries the end-to-end round trip (bake -> fold to eight voices ->
 encode into 8Cetra's supplied snapshot -> decode with that driver's decoder): every model note is found after
-re-import (FF4 563/563, FF5 438/438, FF6 438/438) and the exported echo is the driver's own (EDL 5; EFB 0x46
-FF4, 0x64 FF5/FF6). It also reports the measured drum gap that remains - FF5/FF6 supplied banks carry zero
-percussion rows (18/19 articulations, 0 drums), so 161 hits are counted unmapped there while FF4 bakes 125. Bar after the pass: zero-warning build, ctest 116/116 (includes driver_fit), selftests 10/10,
-ui-strings en+ja. Named limits: FF5/FF6 need a per-game percussion map before drum-mode hits can be audible
-under those two targets; automatic headless target-bank binding remains off after it stalled even without the
-import gesture (interactive Change/load offer remains); imported-sample BRR transcode into the exported ARAM is
-still staged; no emulator launched.
+re-import (all three 563/563 notes) and the exported echo is the driver's own (EDL 5; EFB 0x46 FF4, 0x64
+FF5/FF6). The FF5/FF6 drum gap is closed as far as the supplied snapshots allow: the auto bank builder now
+names each row it extracts from a supplied FF5/FF6 snapshot from the game's own sample library
+(`tools/make_snes_sample_names.py` embeds the tracked manifests; `kFf5SlotMap`/`kFf6SlotMap` do the join), so
+FF5's supplied bank exposes 10 named percussion rows and FF6's 9, and the bake writes `drums=125` for all three
+targets; the 36 hits beyond those rows (the source kit has 12 records) are counted unmapped by name. The same
+naming makes the mapping modal's OUTPUT column speak the game's vocabulary for FF5/FF6. Bar after the pass:
+zero-warning build, ctest 116/116 (includes driver_fit), selftests 10/10, ui-strings en+ja. Named limits: the
+36 hits beyond each supplied bank's percussion rows stay unmapped without changing the supplied sample set;
+automatic headless target-bank binding remains off after it stalled even without the import gesture
+(interactive Change/load offer remains); imported-sample BRR transcode into the exported ARAM is still staged;
+no emulator launched.
 
 ## Verification bar
