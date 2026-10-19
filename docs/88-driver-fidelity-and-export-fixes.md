@@ -351,6 +351,13 @@ slurToPitch=16 legatoDropped=42 tremoloToVolume=0 dropped=2 tracks=8
 
 and `bank="mapped target sample bank"` (the FF4 bank), instead of the FF7 bank the user reported.
 
+The modal's legacy "ECHO" preset row was still present in target-bank mode, showing "4: Hall" under the FINAL
+FANTASY IV output column; for a SNES target the echo is the driver's hardwired S-DSP setting, so the row is now
+hidden there (it still appears for PS1 targets, whose reverb the preset does describe). Re-photographed on the
+packaged binary for the exact scenario, an FF6 song with an ff4 target: INPUT rows, TRANSPOSE and
+`OUTPUT - FINAL FANTASY IV` with the FF4 bank's own names (`#36 Rsnare -> 11: rsnare`, `#32 bassoon -> 8: dbass`)
+and no ECHO/Hall row (`docs/images/map-target-bank.png`).
+
 ![The mapping modal with an ff4 target: FINAL FANTASY IV's own samples in the OUTPUT column](images/map-target-bank.png)
 
 ### 9.4 No SPC-injection UI in the Export modal (Point 4)
