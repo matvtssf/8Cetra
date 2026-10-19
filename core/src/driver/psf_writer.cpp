@@ -135,6 +135,14 @@ base::Result<PsfWriteResult> writePsf(const PsfWriteRequest& request) {
       container = std::move(made.value);
       break;
     }
+
+    case OutputForm::SpcSnapshot:
+      // A `.spc` is not a PSF container and must never be wrapped in one: the SPC writer path is the
+      // shell's own file write (`exportSpcWithOutputDriver`), because the bytes already ARE the file. The
+      // refusal here keeps a caller from silently writing a PSF with .spc bytes inside it, which would
+      // look like a valid file right up to the first emulator refusing it.
+      return fail(Code::UnsupportedValue,
+                  "writePsf: an SpcSnapshot output is written by the SPC export path, not as a PSF");
   }
 
   applyTags(container, request.tags);

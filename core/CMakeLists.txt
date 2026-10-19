@@ -33,6 +33,10 @@ set(AKSEQ_CORE_SOURCES
   # target driver's own commands. The FF8/FF9 importers call it per note; the decoded-sequence path is
   # `bakeInstrumentModel`. See config/instrument_standard.h for the driver table it obeys.
   src/codec/akao/akao_instrument_bake.cpp
+  # BRINGING A MANY-TRACK SONG DOWN TO A TARGET'S CHANNEL COUNT (docs/87 Section 3): the export modal's
+  # "consolidate the tracks as best it can" option. A pure model transform with a per-source-track report,
+  # so what an 8-voice target cannot hold is counted and named rather than silently truncated.
+  src/codec/akao/akao_track_consolidate.cpp
   src/emu/mips.cpp
   src/emu/machine.cpp
   src/view/piano_roll.cpp
@@ -77,6 +81,14 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # AKAO-era cartridge shares, so a V4 image that is not FF6 (Chrono Trigger here) can still import its
   # own samples instead of playing the FF7 bank. See `snes_brr_bank.h`.
   src/codec/snes/snes_brr_bank.cpp
+  # THE SNES OUTPUT WRITERS (the FF4/FF5/FF6 output drivers, 2026-10-18). `snes_spc.cpp` is the .spc
+  # container and the dispatch; the three `*_spc_encode.cpp` files are each driver's encoder, kept apart so
+  # each can be reviewed against its own reference document (docs/24, docs/44, docs/49) and so one
+  # driver's defects cannot hide inside another's file.
+  src/codec/snes/snes_spc.cpp
+  src/codec/snes/ff4_spc_encode.cpp
+  src/codec/snes/ff5_spc_encode.cpp
+  src/codec/snes/ff6_spc_encode.cpp
   src/codec/nes/nes_ff1.cpp
   src/codec/nes/nes_ff2.cpp
   src/codec/nes/nes_ff3.cpp

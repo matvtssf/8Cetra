@@ -165,21 +165,54 @@ int main() {
     check(!ff9Out->canEncode(noRequest), "ff9 output refuses a request with no sequence");
   }
 
+  // THE SNES OUTPUT DRIVERS (docs/87). Their row is different from the V3.x pair on purpose: the S-DSP
+  // has eight voices mapped one per track (the V1/V3/V4 drivers are not dynamic allocators), and the
+  // driver base is the user's own unedited `.spc` rather than a PSF/psflib.
+  const OutputDriver* ff4Out = akseq::driver::outputDriverById("ff4");
+  const OutputDriver* ff5Out = akseq::driver::outputDriverById("ff5");
+  const OutputDriver* ff6Out = akseq::driver::outputDriverById("ff6");
+  check(ff4Out != nullptr, "ff4 output driver is discoverable by id");
+  check(ff5Out != nullptr, "ff5 output driver is discoverable by id");
+  check(ff6Out != nullptr, "ff6 output driver is discoverable by id");
+  if (ff4Out != nullptr && ff5Out != nullptr && ff6Out != nullptr) {
+    check(ff4Out->version() == AkaoVersion::SnesV1, "ff4 output reports SNES AKAO V1");
+    check(ff5Out->version() == AkaoVersion::SnesV3, "ff5 output reports SNES AKAO V3");
+    check(ff6Out->version() == AkaoVersion::SnesV4, "ff6 output reports SNES AKAO V4");
+    check(ff4Out->allocation() == ChannelAllocation::OneToOne,
+          "ff4 output publishes the one-track-one-voice policy the S-DSP has");
+    check(ff5Out->allocation() == ChannelAllocation::OneToOne,
+          "ff5 output publishes the one-track-one-voice policy the S-DSP has");
+    check(ff6Out->allocation() == ChannelAllocation::OneToOne,
+          "ff6 output publishes the one-track-one-voice policy the S-DSP has");
+    check(ff4Out->wantsDriverBase() && ff5Out->wantsDriverBase() && ff6Out->wantsDriverBase(),
+          "the SNES writers need the user's unedited .spc as the driver base (docs/87 Section 1)");
+    akseq::driver::OutputRequest noRequest;
+    check(!ff4Out->canEncode(noRequest) && !ff5Out->canEncode(noRequest) &&
+              !ff6Out->canEncode(noRequest),
+          "the SNES writers refuse a request with no sequence and no driver base");
+  }
+
   // ---- [6] THE OUTPUT TARGET FOLLOWS THE GAME (the user's rule, 2026-10-18) ---------------------
   //
   // "Every game's driver set should target its corresponding output target if it exists. If FF8 is
   // loaded, FF8's output needs to be targeted... there's no FF1 to 6 output driver ... it should use the
   // lowest target by default, so that would be FF7." The fallback is the FIRST registered output driver,
   // so the table order is part of the contract and is asserted rather than assumed.
+  //
+  // FF4/FF5/FF6 USED TO BE IN THE FALLBACK LOOP and are not any more: this round gave them their own
+  // writers, so the same rule that routes FF8 to FF8 now routes them to themselves. FF1/FF2/FF3 still
+  // have no writer and keep proving the fallback.
   {
     check(!outputs.empty() && outputs.front() == ff7Out,
           "the lowest output target (the fallback) is ff7, registered first");
     check(akseq::driver::outputTargetForSource("ff7") == ff7Out, "an FF7 song targets the FF7 output");
     check(akseq::driver::outputTargetForSource("ff8") == ff8Out, "an FF8 song targets the FF8 output");
     check(akseq::driver::outputTargetForSource("ff9") == ff9Out, "an FF9 song targets the FF9 output");
-    // Games with an input driver but no writer: the lowest target, not null and not their own id.
-    for (const std::string_view source :
-         {"ff4", "ff5", "ff6", "ff1", "ff2", "ff3", "gb", "unknown"}) {
+    check(akseq::driver::outputTargetForSource("ff4") == ff4Out, "an FF4 song targets the FF4 output");
+    check(akseq::driver::outputTargetForSource("ff5") == ff5Out, "an FF5 song targets the FF5 output");
+    check(akseq::driver::outputTargetForSource("ff6") == ff6Out, "an FF6 song targets the FF6 output");
+    // Games with an input driver but still no writer: the lowest target, not null and not their own id.
+    for (const std::string_view source : {"ff1", "ff2", "ff3", "gb", "unknown"}) {
       check(akseq::driver::outputTargetForSource(source) == ff7Out,
             std::string("a song from '") + std::string(source) +
                 "' (no output driver of its own) targets the lowest target, ff7");

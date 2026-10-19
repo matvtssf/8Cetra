@@ -757,9 +757,32 @@ class MainWindow : public QMainWindow {
   // `driver::writePsf` build the container. Used for every output driver that is not FF7's host-image
   // writer; `driverId` is resolved through `driver::outputDriverById`.
   bool exportPsfWithOutputDriver(const QString& driverId, const QString& outPath, QString* error);
+  // THE SPC-WRITER PATH (docs/87): the FF4/FF5/FF6 output drivers return a complete `.spc` file built on
+  // the user's own unedited snapshot, so this writes the bytes as they are — no PSF container, no `_lib`.
+  // The base is, in order: the loaded document's own snapshot when its game is the target, then the
+  // remembered/chosen base (`--driver-base` or the Export dialog's file pick), then a file picker.
+  bool exportSpcWithOutputDriver(const QString& driverId, const QString& outPath, QString* error);
+  // THE SEQUENCE THE EXPORT WRITES. The export warning modal (the user's "consolidate the tracks as best
+  // it can") may replace the model with a consolidated one before a SNES export; this is the one read the
+  // writer does, so a consolidation cannot be chosen and then ignored.
+  [[nodiscard]] const akseq::codec::akao::Sequence& exportSequence() const;
+  [[nodiscard]] bool outputTargetConsolidationRequested() const;
   // The user's own driver-base document, remembered across exports: an FF9 `.psf` (its 0xF0000 prefix is
-  // the driver + boot patch) or an FF8 `.psflib`. Never shipped or copied into a build.
+  // the driver + boot patch), an FF8 `.psflib`, or a `.spc` snapshot for the SNES writers. Never shipped or
+  // copied into a build.
   QString outputDriverBasePath_;
+  // THE LOADED SNAPSHOT AS THE DRIVER BASE (docs/87 §1). When the document on screen is a real `.spc`, its
+  // bytes ARE the unedited driver the exported file must follow — the loaded song has already supplied
+  // what the writer needs, exactly as an FF9 document supplies its 0xF0000 prefix. `sourceSpcDriverId_`
+  // says which game's snapshot it is; `sourceSpcFromRom_` records a synthesised FF5 image so the export can
+  // say honestly that its player provenance is not a real dump.
+  std::vector<std::uint8_t> sourceSpcBytes_;
+  std::string sourceSpcDriverId_;
+  bool sourceSpcFromRom_ = false;
+  // The consolidated model the Export modal may put in force for one write (empty until then), and the
+  // decision flag that says it was chosen.
+  akseq::codec::akao::Sequence consolidatedExportSeq_;
+  bool consolidationRequested_ = false;
   // THE BUTTON'S OWN PATH: resolve the host, ask where it goes, then run `exportPsfTo`. Factored out of
   // the button's slot so the check below can drive the same path with the save picker pre-answered.
   bool exportPsfInteractive(QString* error);

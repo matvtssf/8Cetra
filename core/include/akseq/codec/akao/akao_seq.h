@@ -174,6 +174,35 @@ struct SequenceMarker {
   std::string description;
 };
 
+// THE S-DSP ECHO STATE, when a song came from a Super Famicom AKAO driver (FF4/FF5/FF6).
+//
+// The PS1 model's reverb is ONE preset index (`Sequence::reverbType`), because that is all its header
+// carries. The SNES S-DSP's echo is a different object with eight parameters plus a per-voice routing
+// mask, and this build now has to do two things with it: PLAY it in place of the PS1 reverb (the user,
+// 2026-10-18: "We will have to start supporting SNES echo too in place of reverb") and WRITE it into an
+// exported `.spc` so the file's echo follows the song. Neither is possible from a preset number, so the
+// parameters travel on the model, filled by the importers that already read them out of the snapshot
+// (docs/31, docs/44 Section 5.2, docs/50) and left `present = false` by every other source.
+//
+// The units are the S-DSP's own, not seconds or decibels, because both consumers want the register value:
+//   * EDL `delay`: 16 ms units, 0..15 (the driver's own `$F5`/`$D4`-class operand carries this);
+//   * EFB `feedback`: 0..127, the feedback volume;
+//   * EVOL `volume`: 0..127, the echo's output volume (both channels; FF4/FF5/FF6 write L == R);
+//   * FIR: the eight signed coefficients, as the hardware's `$0F`..`$7F` FIR registers store them;
+//   * EON `routingMask`: bit v set means voice v's output is fed to the echo;
+//   * `enabled`: the FLG echo-enable bit, as measured at the time the state was captured.
+struct SnesEchoState {
+  bool present = false;
+  std::uint8_t delay = 0;       // EDL, 16 ms units (0..15)
+  std::uint8_t feedback = 0;    // EFB, 0..127
+  std::uint8_t volume = 0;      // EVOL, 0..127
+  std::array<std::uint8_t, 8> fir{};
+  std::uint8_t routingMask = 0;  // EON: bit v = voice v sends to the echo
+  bool enabled = false;          // FLG bit 5 (echo write disabled when clear)
+  // Where the state came from, for the report ("Ff5Song echo registers"). Untranslated diagnostic text.
+  std::string source;
+};
+
 struct Sequence {
   std::uint32_t offset = 0;   // index of "AKAO" within the image
   std::uint32_t vma = 0;      // absolute address of that index
@@ -186,6 +215,9 @@ struct Sequence {
   std::int32_t ppqn = kPpqn;
   // Which driver's bytes the events came from. AKAO by default, so every existing path is unchanged.
   SourceDriver driver = SourceDriver::Akao;
+  // The S-DSP echo state when this model came from (or is destined for) the SNES family; `present` is
+  // false for every PlayStation source, so nothing existing changes. See `SnesEchoState` above.
+  SnesEchoState snesEcho;
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;

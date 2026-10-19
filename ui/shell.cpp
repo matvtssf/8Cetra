@@ -43,6 +43,9 @@
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
+// THE SPC OUTPUT WRITERS (docs/87). The FF4/FF5/FF6 output drivers return a whole `.spc` file, so the
+// shell needs the snapshot value type to validate a base before it hands it over.
+#include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
 // THE IN-APP MCP SERVER'S SEAM (docs/47) is included at the END of this file's include block, and the
@@ -58,6 +61,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileSystemWatcher>
+#include <QFile>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QEventLoop>
@@ -5040,9 +5044,17 @@ bool MainWindow::exportPsfInteractive(QString* error) {
         akseq::driver::outputDriverById(psfOutputDriverId_);
     const bool selfContained =
         pluginDriver != nullptr && pluginDriver->version() == akseq::config::AkaoVersion::V3_2;
-    const QString pluginPath = akseq::ui::choosePsfSavePath(
-        this, QString(), pluginStem + (selfContained ? QStringLiteral("_export.psf")
-                                                     : QStringLiteral("_export.minipsf")));
+    // THE SNES FAMILY SAVES A `.spc` (docs/87): it is the file format, not a PSF with its own extension,
+    // so the suggested name says so and the Save picker starts on that filter.
+    const bool snesTarget =
+        pluginDriver != nullptr &&
+        akseq::config::akaoVersionFamily(pluginDriver->version()) ==
+            akseq::config::AkaoVersionFamily::Snes;
+    const QString suggested =
+        snesTarget ? pluginStem + QStringLiteral("_edited.spc")
+                   : pluginStem + (selfContained ? QStringLiteral("_export.psf")
+                                                 : QStringLiteral("_export.minipsf"));
+    const QString pluginPath = akseq::ui::choosePsfSavePath(this, QString(), suggested);
     if (pluginPath.isEmpty()) return false;
     return exportPsfWithOutputDriver(QString::fromStdString(psfOutputDriverId_), pluginPath, error);
   }
@@ -5333,6 +5345,14 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     return false;
   }
 
+  // THE SNES FAMILY WRITES A `.spc`, NOT A PSF (docs/87 §1). Its output form is a complete snapshot file,
+  // so the bytes ARE the file: routing here keeps `driver::writePsf` from ever wrapping SPC bytes in a PSF
+  // header (which would produce a file that looks valid and that no emulator will read).
+  if (akseq::config::akaoVersionFamily(driver->version()) ==
+      akseq::config::AkaoVersionFamily::Snes) {
+    return exportSpcWithOutputDriver(driverId, outPath, error);
+  }
+
   // WHICH DOCUMENT SUPPLIES THE DRIVER BASE — AND THE LOADED SONG CAN SUPPLY IT.
   //
   // This is what makes FF9 output reachable from the UI. An FF9 document IS its own 0xF0000-byte driver
@@ -5492,6 +5512,162 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
   return true;
 }
 
+// THE SPC EXPORT (docs/87 §1). The FF4/FF5/FF6 output drivers return a complete `.spc` file whose driver,
+// tables, sample bank and PC/register state come from the user's own UNEDITED snapshot — the app never
+// emits a game's driver. This function resolves that base, runs the driver and writes the bytes verbatim;
+// no PSF container is involved and no `_lib` exists.
+bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QString& outPath,
+                                           QString* error) {
+  psfExportDetail_.clear();
+  const akseq::driver::OutputDriver* driver =
+      akseq::driver::outputDriverById(driverId.toStdString());
+  if (driver == nullptr) {
+    if (error != nullptr) *error = QStringLiteral("no such output driver: %1").arg(driverId);
+    return false;
+  }
+
+  // ---- THE DRIVER BASE, IN THE SAME PRECEDENCE THE PSF WRITERS USE ---------------------------------
+  //
+  // 1. the loaded document, when its own game is the target: a `.spc` on screen already IS the unedited
+  //    driver, exactly as an FF9 document is its own prefix (docs/86 §4);
+  // 2. the remembered/chosen base (`--driver-base`, or a file the user picked on an earlier export);
+  // 3. ask — a writer that exists but cannot be reached is the defect docs/86 records for FF9 output.
+  std::vector<std::uint8_t> baseBytes;
+  QString baseLabel;
+  bool baseFromLoadedSnapshot = false;
+  if (!sourceSpcBytes_.empty() && sourceSpcDriverId_ == driverId.toStdString()) {
+    baseBytes = sourceSpcBytes_;
+    baseLabel = sourceSpcFromRom_ ? QStringLiteral("synthesised snapshot from the ROM")
+                                  : QStringLiteral("the loaded snapshot");
+    baseFromLoadedSnapshot = true;
+  } else if (!outputDriverBasePath_.isEmpty() && QFile::exists(outputDriverBasePath_)) {
+    QFile baseFile(outputDriverBasePath_);
+    if (baseFile.open(QIODevice::ReadOnly)) {
+      const QByteArray raw = baseFile.readAll();
+      baseBytes.assign(raw.begin(), raw.end());
+      baseLabel = QFileInfo(outputDriverBasePath_).fileName();
+    }
+  }
+  if (baseBytes.empty()) {
+    const QString chosen = QFileDialog::getOpenFileName(
+        this, uiText("io.title.driverBase"), QString::fromStdString(songFolder_.string()),
+        QStringLiteral("SPC (*.spc);;") + uiText("io.filter.allFiles"));
+    if (chosen.isEmpty()) {
+      if (error != nullptr) {
+        *error = QStringLiteral(
+            "no .spc driver-base snapshot was chosen; the %1 writer follows the user's own unedited "
+            "snapshot")
+                     .arg(driverId);
+      }
+      return false;
+    }
+    QFile baseFile(chosen);
+    if (!baseFile.open(QIODevice::ReadOnly)) {
+      if (error != nullptr) *error = QStringLiteral("cannot read %1").arg(chosen);
+      return false;
+    }
+    const QByteArray raw = baseFile.readAll();
+    baseBytes.assign(raw.begin(), raw.end());
+    baseLabel = QFileInfo(chosen).fileName();
+    outputDriverBasePath_ = chosen;
+  }
+  // THE CONTAINER IS VALIDATED HERE, before the driver, so a wrong file fails with the container's own
+  // sentence ("not an SPC snapshot") rather than deep inside an encoder. The game-specific check is the
+  // driver's (each encoder probes its own driver in ARAM).
+  auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(baseBytes);
+  if (!snapshot.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("driver base: %1").arg(QString::fromStdString(snapshot.error.detail));
+    }
+    return false;
+  }
+
+  // THE TITLE THE DIALOG ASKED FOR, stripped of the song-list's "[source] " prefix the PSF path strips
+  // for the same reason (the container carries the song, not the file it came from).
+  QString tagTitle = psfTagTitle_.isEmpty() ? QString::fromStdString(currentSongLabel()) : psfTagTitle_;
+  if (tagTitle.startsWith(QLatin1Char('['))) {
+    const int close = tagTitle.indexOf(QStringLiteral("] "));
+    if (close > 0) tagTitle = tagTitle.mid(close + 2);
+  }
+
+  akseq::driver::OutputRequest request;
+  request.sequence = &exportSequence();
+  request.bank = playback_.sharedBank().get();
+  request.driverBase = baseBytes;
+  request.title = tagTitle.toStdString();
+  if (!driver->canEncode(request)) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1: this song cannot be written by the %2 driver")
+                   .arg(uiText("io.psf.export"), driverId);
+    }
+    return false;
+  }
+
+  auto encoded = driver->encode(request);
+  for (const std::string& line : encoded.value.report.diagnostics) psfExportDetail_.push_back(line);
+  if (!encoded.ok()) {
+    psfExportDetail_.push_back(std::string("spc export: FAIL - ") + encoded.error.detail);
+    if (error != nullptr) *error = QString::fromStdString(encoded.error.detail);
+    return false;
+  }
+  if (encoded.value.form != akseq::driver::OutputForm::SpcSnapshot) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1: the writer returned a %2 output, not an SPC snapshot")
+                   .arg(driverId)
+                   .arg(static_cast<int>(encoded.value.form));
+    }
+    return false;
+  }
+
+  QFile out(outPath);
+  if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (error != nullptr) *error = QStringLiteral("cannot write %1").arg(outPath);
+    return false;
+  }
+  out.write(reinterpret_cast<const char*>(encoded.value.bytes.data()),
+            static_cast<qint64>(encoded.value.bytes.size()));
+  out.close();
+  if (out.error() != QFileDevice::NoError) {
+    if (error != nullptr) *error = QStringLiteral("write failed for %1").arg(outPath);
+    return false;
+  }
+
+  // THE REPORT IS PART OF THE EXPORT (docs/84 §3): what the driver dropped, which base it followed, and
+  // what came out. `--report` prints these lines, so a script sees the same facts the dialog does.
+  psfExportDetail_.push_back(
+      QStringLiteral("driver=%1 form=spc written=%2")
+          .arg(driverId, QString::fromStdString(akseq::ui::songPath(outPath).string()))
+          .toStdString());
+  const akseq::driver::OutputReport& report = encoded.value.report;
+  psfExportDetail_.push_back(
+      QStringLiteral("events: identity=%1 relocated=%2 converted=%3 approximated=%4 dropped=%5")
+          .arg(report.identity)
+          .arg(report.relocated)
+          .arg(report.converted)
+          .arg(report.approximated)
+          .arg(report.dropped)
+          .toStdString());
+  psfExportDetail_.push_back(
+      QStringLiteral("spc export: base %1 (%2 byte(s))%3")
+          .arg(baseLabel)
+          .arg(static_cast<int>(baseBytes.size()))
+          .arg(baseFromLoadedSnapshot && sourceSpcFromRom_
+                   ? QStringLiteral(" - synthesised, not a real dump: it may not resume in an emulator")
+                   : QString())
+          .toStdString());
+  return true;
+}
+
+// THE SEQUENCE THE EXPORT WRITES. The warning modal's consolidation choice must reach the writer through
+// ONE read, or a user could choose "consolidate" and export the unconsolidated model (the appearance and
+// the behaviour disagreeing, which AGENTS.md §5 calls out as the defect class to avoid).
+const akseq::codec::akao::Sequence& MainWindow::exportSequence() const {
+  if (consolidationRequested_ && !consolidatedExportSeq_.tracks.empty()) return consolidatedExportSeq_;
+  return seq_;
+}
+
+bool MainWindow::outputTargetConsolidationRequested() const { return consolidationRequested_; }
+
 std::vector<std::string> MainWindow::psfExportForCheck(const QString& outPath) {
   std::vector<std::string> out;
   if (!hasSong()) {
@@ -5509,7 +5685,9 @@ std::vector<std::string> MainWindow::psfExportForCheck(const QString& outPath) {
     // "(none)" about a base the writer in fact used (docs/86).
     out.push_back("psf export: driver " + psfOutputDriverId_ + " base " +
                   (outputDriverBasePath_.isEmpty()
-                       ? std::string("(none)")
+                       ? (sourceSpcBytes_.empty()
+                              ? std::string("(none)")
+                              : sourceSpcDriverId_ + " loaded snapshot")
                        : QFileInfo(outputDriverBasePath_).fileName().toStdString()));
     out.push_back(std::string("psf export: ") + (ok ? "OK" : ("FAIL - " + error.toStdString())));
     for (const std::string& line : psfExportDetail_) out.push_back(line);
@@ -9522,9 +9700,9 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
 
   seq_ = std::move(converted.value);
 
-  // THE OUTPUT TARGET FOR A SUPER FAMICOM SONG. FF5 (and FF4 through the ROM path) has no output writer of
-  // its own yet — the user's "requires more work" — so the LOWEST target, ff7, is in force, exactly as the
-  // rule says. An explicit choice made in the Song List or on the command line still wins for this load.
+  // THE OUTPUT TARGET FOR A SUPER FAMICOM SONG. FF5 now has its own output writer (docs/87), so the
+  // registry's rule routes this song to ff5 — the same rule that sends an FF8 song to ff8. An explicit
+  // choice made in the Song List or on the command line still wins for this load.
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   std::string playError;
@@ -9555,6 +9733,14 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   refreshEditActions();
   resetReverbPlaybackState();
   refreshFromModel();
+
+  // THE LOADED SNAPSHOT IS THE DRIVER BASE THE SPC EXPORT FOLLOWS (docs/87 §1). `bytes` is exactly what
+  // the caller handed us: the real `.spc` open route, or the FF5 ROM route's synthesised image (which
+  // `sourceSpcFromRom_` marks as not a real dump, so the export can say so instead of implying it resumes
+  // in an emulator). Nothing is copied into a build; it is the user's own document.
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = "ff5";
+  sourceSpcFromRom_ = fromRom;
   return true;
 }
 

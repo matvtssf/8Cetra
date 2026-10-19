@@ -98,13 +98,16 @@ class InputDriver {
 //
 // The forms are separate because the containers are: FF7's export patches a host image that the caller
 // already owns; FF8's is a per-song overlay for a MiniPSF whose driver lives in the user's psflib;
-// FF9's public set is self-contained, so the encoder composes a full text image. The container-level
-// bytes (PSF header, compression, tags) belong to the caller (core/psf + edit::exportSong), not to a
-// driver, which is what keeps a driver testable with plain byte vectors.
+// FF9's public set is self-contained, so the encoder composes a full text image; FF4/FF5/FF6 write a
+// complete .spc snapshot built around the user's own unedited snapshot. The container-level bytes (PSF
+// header, compression, tags; the .spc header) belong to the caller (core/psf + edit::exportSong; the
+// shell's file write), not to a driver, which is what keeps a driver testable with plain byte vectors.
 enum class OutputForm : std::uint8_t {
   SequenceBlock = 0,  // a V1_0 sequence block to patch into the caller's host image (FF7)
   Overlay = 1,        // a per-song overlay for a MiniPSF; `libraryName` names the required `_lib` (FF8)
   TextImage = 2,      // a full text image the caller wraps in a PSF header (FF9)
+  SpcSnapshot = 3,    // a complete .spc file (header + 64 KiB ARAM + DSP registers), built on the
+                      // user's own unedited snapshot; the caller writes the bytes as-is (FF4/FF5/FF6)
 };
 
 struct OutputRequest {
@@ -117,8 +120,10 @@ struct OutputRequest {
   std::span<const std::uint8_t> hostImage{};
   std::uint32_t hostVma = 0;
   // FF8/FF9: the user's own container flattened the same way the importers flatten it. This is the
-  // driver base (FF9's boot patch + driver code, or an FF8 psflib). A driver that needs it says so
-  // through `wantsDriverBase()` and refuses encoding without it.
+  // driver base (FF9's boot patch + driver code, or an FF8 psflib). FF4/FF5/FF6: the user's own unedited
+  // `.spc` snapshot of the same game, whose driver, tables and sample bank the exported snapshot keeps
+  // (docs/87 §1). A driver that needs it says so through `wantsDriverBase()` and refuses encoding without
+  // it.
   std::span<const std::uint8_t> driverBase{};
   // The song title, already resolved by the caller. Used only for the tag it writes (never for logic).
   std::string title;

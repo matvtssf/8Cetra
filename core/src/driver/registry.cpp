@@ -109,9 +109,12 @@ const InputDriver* detectInputDriver(const InputBytes& bytes) noexcept {
 // THE OUTPUT TARGET FOR A SONG (docs/86). The input and output registries share the id space on purpose:
 // "ff8" names FF8's music system whichever direction the bytes are going, so a song imported by the ff8
 // input driver targets the ff8 output driver by construction. Games with an input path but no writer
-// (FF4/FF5/FF6, FF1/FF2/FF3) fall through to the lowest target, which is the first registered output
-// driver: `builtinOutputDrivers()` returns FF7 first and the registry preserves registration order, so
-// the fallback cannot drift from the catalogue without the ordering changing too.
+// (FF1/FF2/FF3) fall through to the lowest target, which is the first registered output driver:
+// `builtinOutputDrivers()` returns FF7 first and the registry preserves registration order, so the
+// fallback cannot drift from the catalogue without the ordering changing too.
+//
+// FF4/FF5/FF6 USED TO BE NAMED IN THAT PARAGRAPH and are not any more: the SPC-output round gave them
+// their own writers (docs/87), so the rule now routes each of them to itself exactly as it does FF8/FF9.
 const OutputDriver* outputTargetForSource(std::string_view sourceDriverId) noexcept {
   registerBuiltinDrivers();
   const auto outputs = registry().outputs;

@@ -1,22 +1,24 @@
 // Akao Sequencer — the built-in OUTPUT drivers.
 //
 // v1 ships the FF7 writer (VERSION_1_0) plus the FF8 (VERSION_3_1) and FF9 (VERSION_3_2) writers added by
-// the V3.x encoder round (docs/83 Sections 5-6). The FF7 writer is a genuine adapter of the existing,
-// byte-exact encoder: it produces the sequence block the caller patches into its host image, which is what
+// the V3.x encoder round (docs/83 Sections 5-6), and the FF4/FF5/FF6 writers (AKAO SNES V1/V3/V4) added
+// by the SPC-output round (docs/87). The FF7 writer is a genuine adapter of the existing, byte-exact
+// encoder: it produces the sequence block the caller patches into its host image, which is what
 // `edit::exportSong` already did internally. The V3 writers are pure data writers: they call
 // `codec::akao::mapEffects` (the FF7-model -> V3.x effect map) and then `codec::akao::encodeV3Song` (the
-// shared FF8/FF9 sequence + collection writer), and hand back bytes only. They never emit Square's driver
-// binary: FF8's output is a per-song overlay for a MiniPSF whose `_lib` is `ff8.psflib`, and FF9's is the
-// text tail the caller prefixes with the user's own 0xF0000-byte driver base (docs/83 Section 6).
+// shared FF8/FF9 sequence + collection writer), and hand back bytes only. The SNES writers go through
+// `codec::snes::exportSnesSpc`, which copies the user's own unedited `.spc` and replaces only the song's
+// bytes — the same rule as FF8/FF9: never emit Square's driver, always build on the user's container.
 //
 // THE IDS ARE STABLE (docs/83 Section 2 rule 2) and are what the export dialog and the settings file
-// persist: "ff7", "ff8", "ff9".
+// persist: "ff7", "ff8", "ff9", "ff4", "ff5", "ff6".
 #include "akseq/driver/registry.h"
 
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_effect_map.h"
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_v3_encode.h"
+#include "akseq/codec/snes/snes_spc.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -258,14 +260,157 @@ class Ff9OutputDriver final : public OutputDriver {
   }
 };
 
+// =============================================================================
+// FF4 / FF5 / FF6 (AKAO SNES V1 / V3 / V4) — a complete .spc built on the user's own unedited driver
+// =============================================================================
+//
+// THE USER'S RULE (2026-10-18): "enable FF4 5 and 6 as output drivers, when SPCs are exported when those
+// drivers are used, they follow the unedited driver." So these writers are the SNES family's version of
+// FF8/FF9's data-only export: the caller supplies the user's own `.spc` snapshot of the same game
+// (`OutputRequest::driverBase`), and the encoder in `codec::snes::exportSnesSpc` copies that snapshot's
+// driver, tables, sample bank and PC/register state and replaces only the song's own ARAM bytes, its
+// track pointers and the S-DSP echo registers. The app never emits, embeds or redistributes the driver.
+//
+// THE THREE IDS ARE STABLE like every other driver id ("ff4", "ff5", "ff6"), the versions are the SNES
+// enum family (`SnesV1`/`SnesV3`/`SnesV4`, docs/44 §1), and the allocation is `OneToOne`: the S-DSP has
+// eight voices and the V1/V3/V4 drivers map track N onto voice N (docs/77 §3.8) — the lowest-priority
+// allocator is FF8/FF9's, not this family's.
+struct SnesReadiness {
+  bool ok = false;
+  std::string reason;
+};
+
+SnesReadiness snesReadiness(const OutputRequest& request) {
+  if (request.sequence == nullptr) {
+    return {false, "no sequence was supplied"};
+  }
+  if (request.sequence->driver != codec::akao::SourceDriver::Akao) {
+    return {false,
+            "the model carries non-AKAO source opcodes; convert the song before exporting it to a SNES "
+            "driver"};
+  }
+  if (request.driverBase.empty()) {
+    return {false,
+            "the target follows the user's own unedited .spc snapshot: no driver base was supplied (the "
+            "loaded document, or a file the user chose, is the driver)"};
+  }
+  return {true, {}};
+}
+
+// One encode body for the three SNES drivers: they differ only in the id/version they carry and in the
+// encoder they dispatch to (the ids are the registry's API, docs/83 §2 rule 2).
+base::Result<OutputResult> encodeSnesSnapshot(const OutputRequest& request, std::string_view driverId,
+                                             OutputForm form) {
+  OutputResult result;
+  const SnesReadiness readiness = snesReadiness(request);
+  if (!readiness.ok) {
+    result.report.diagnostics.push_back(std::string(driverId) + " output: " + readiness.reason);
+    return {.value = std::move(result),
+            .error = {.code = base::Code::UnsupportedValue, .detail = readiness.reason}};
+  }
+  // The cheap structural check belongs here so the export dialog's failure is a message rather than a
+  // mid-write surprise (docs/84 §3 `canEncode`). The game-specific probe runs inside the encoder, which
+  // is the only code that knows what each driver's ARAM looks like.
+  auto base = codec::snes::SpcSnapshot::fromBytes(request.driverBase);
+  if (!base.ok()) {
+    result.report.diagnostics.push_back(std::string(driverId) + " output: " + base.error.detail);
+    return {.value = std::move(result), .error = base.error};
+  }
+
+  codec::snes::SpcExportOptions options;
+  options.title = request.title;
+  auto exported = codec::snes::exportSnesSpc(driverId, *request.sequence, request.driverBase, options);
+  if (!exported.ok()) {
+    result.report.diagnostics.push_back(std::string(driverId) + " output: " + exported.error.detail);
+    return {.value = std::move(result), .error = exported.error};
+  }
+  result.form = form;
+  result.bytes = std::move(exported.value.spc);
+  result.report.converted += exported.value.eventsWritten;
+  result.report.dropped += exported.value.droppedEvents;
+  for (const std::string& line : exported.value.diagnostics) {
+    result.report.diagnostics.push_back(line);
+  }
+  result.report.diagnostics.push_back(
+      std::string(driverId) + " snapshot: " + std::to_string(exported.value.tracksWritten) +
+      " track(s), " + std::to_string(exported.value.notesWritten) + " note(s), " +
+      std::to_string(result.bytes.size()) + " byte(s), built on the " +
+      std::to_string(request.driverBase.size()) + "-byte unedited snapshot (driver and samples kept)");
+  return {.value = std::move(result), .error = {}};
+}
+
+class Ff4OutputDriver final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "ff4"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SnesV1;
+  }
+  // The S-DSP sounds eight voices, one per track (docs/77 §3.8): this is not the FF8/FF9 allocator.
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return snesReadiness(request).ok && !request.driverBase.empty();
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    return encodeSnesSnapshot(request, id(), OutputForm::SpcSnapshot);
+  }
+};
+
+class Ff5OutputDriver final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "ff5"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SnesV3;
+  }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return snesReadiness(request).ok && !request.driverBase.empty();
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    return encodeSnesSnapshot(request, id(), OutputForm::SpcSnapshot);
+  }
+};
+
+class Ff6OutputDriver final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "ff6"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SnesV4;
+  }
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    return snesReadiness(request).ok && !request.driverBase.empty();
+  }
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    return encodeSnesSnapshot(request, id(), OutputForm::SpcSnapshot);
+  }
+};
+
 const Ff7OutputDriver kFf7Output;
 const Ff8OutputDriver kFf8Output;
 const Ff9OutputDriver kFf9Output;
+const Ff4OutputDriver kFf4Output;
+const Ff5OutputDriver kFf5Output;
+const Ff6OutputDriver kFf6Output;
 
 }  // namespace
 
 std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
-  static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output, &kFf9Output};
+  // ORDER IS THE CATALOGUE ORDER and the fallback rule (`docs/86`): the first entry is the LOWEST target,
+  // so FF1-FF3 (which have no writer) keep resolving to ff7 no matter how the list grows. FF4/FF5/FF6
+  // now have their own writers, so an FF4/FF5/FF6 song targets its own game rather than the fallback —
+  // which is the same rule the user gave for FF8/FF9 ("every game's driver set should target its
+  // corresponding output target if it exists").
+  static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output, &kFf9Output,
+                                                 &kFf4Output, &kFf5Output, &kFf6Output};
   return kOutputs;
 }
 
