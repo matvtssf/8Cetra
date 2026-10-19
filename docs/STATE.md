@@ -253,9 +253,17 @@ page"), with English output byte-identical (verified by hash across 24 documents
 register names, hex, note names — left as identifiers.
 
 Measured: zero-warning build; `hex_document` **346/346** checks (incl. a Japanese section); `loc_catalog`
-**9800/9800**; ctest **120/120**; `selftests_all` **11/11** (the new `selftest-hex` row included);
-`--ui-strings` 73/73 in `en` and `ja`; ASan `--selftest-hex` exit 0, no report; packaged
-`dist\8Cetra\8Cetra.exe --selftest-hex` PASS and its en/ja screenshots reviewed.
+**9800/9800**; ctest **121/121**; `selftests_all` **11/11** (the new `selftest-hex` row included);
+`--ui-strings` 73/73 in `en` and `ja`; ASan `--selftest-hex` exit 0, no report. The final suite/screenshot/
+package evidence was taken from a **clean worktree at the feature commit** because the shared main tree carried
+another workstream's in-flight edits (and an earlier rebuild hit `LNK1104` on the user's running app); the
+package is `dist\8Cetra-540f304-win64.zip` (sha 32C39BF7…), promoted into `dist\8Cetra`, and the promoted
+`8Cetra.exe --selftest-hex` exits 0 with PASS, with a packaged Japanese-explanation screenshot reviewed.
+
+A separate finding, NOT fixed here: with `mcpActive=1` in the cwd-local `akseq-settings.txt`, akseq-qt finishes
+its work and then exits `0xC0000409` at shutdown (an in-app-MCP shutdown issue; an older package reproduces it);
+verification runs used a clean working directory. Recorded in docs/89 §4.1 / §7.3 for the MCP workstream.
+
 
 Defects fixed on the way: (1) a **pre-existing heap-use-after-free** (docs/89 §7.1): `InstrumentPanel` keeps a
 raw `AkaoBank*`, and the edit paths (`applyModelChange`, undo, redo) rebuilt the Player without re-pointing it,

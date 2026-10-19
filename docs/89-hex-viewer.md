@@ -235,34 +235,48 @@ sequence model, and the hex documents are rebuilt from the result.
 
 ### 4.1 Build
 
-`cmake --build build-ui --target akseq-qt` and then the full `cmake --build build-ui`: **0 warnings,
-0 errors** (the ui target builds with `/W4 /permissive- /WX`, so a warning is a build failure; core builds
-with `/W4 /permissive- /we4062`). The FINAL measurement of this round was made on `build-lead`, because the
-user's running 8Cetra window held `build-ui\ui\akseq-qt.exe`'s link for the whole session (Windows refuses to
-overwrite a running image — `LNK1104`, reported rather than worked around by killing the user's app); `build-ui`
-had already been built and measured green at that state of the sources before the layout steer, and `build-lead`
-is configured identically (Release/Ninja, the same Qt kit and fixture directory) and was built from the same
-tree. The packaged binary is the artefact every claim below was re-checked against (§4.7).
+**0 warnings, 0 errors** — the ui target builds with `/W4 /permissive- /WX` (a warning is a build failure) and
+core with `/W4 /permissive- /we4062`.
+
+The FINAL build/test/screenshot/package evidence of this round was taken from a **clean git worktree checked out
+at the commit that landed this feature** (`git worktree add … 540f304`, Release/Ninja, the same Qt kit and the
+main tree's fixture directories linked in). That was deliberate rather than convenient: the shared main
+checkout was carrying another workstream's in-flight edits (`ui/shell.cpp`, `ui/playback.cpp`, a new
+`snes_sample_transplant` test) from about the middle of this round, and an earlier attempt to rebuild
+`build-ui` hit `LNK1104` because the user's running 8Cetra window held its executable (reported, never worked
+around by killing the app). A clean worktree at this commit is the only tree whose build proves THIS change
+rather than a mixture — the same technique docs/88 §10 records for the previous round. The packaged binary
+(§4.7) is the artefact every claim below was re-checked against.
+
+One environment finding, recorded because it made the first packaged run look broken while the product was not:
+the **cwd-local `akseq-settings.txt` had `mcpActive=1`**, and with that setting every akseq-qt binary in this
+checkout — including one built before this feature — completes its work and then exits `0xC0000409` at
+shutdown, regardless of the working tree. Runs from a clean working directory (no settings file) exit 0. It is
+an in-app-MCP shutdown issue (docs/47's server), not a hex-viewer one, and it is reported here rather than
+silently worked around: the verification commands in §6 therefore run with `--exit-after` from a directory
+without that settings file.
 
 ### 4.2 The fixture-free unit test
 
-`build-lead\tests\hex_document.exe` → **`checks: 346 passed, 0 failed`**, seven sections (AKAO image, PSF, SPC,
-iNES, SNES cartridge, degenerate inputs, Japanese explanation page), exit 0. Three assertions were added by the
-layout/format review pass: a note byte's detail must state the pitch-and-length rule (not the generic
-fallback), the same byte must spell the note's octave the way the piano roll does, and a negative octave must
-use one hyphen (`E-1`, not `E--1`). Twenty-four more are the localization section: Japanese title, detail, field
-names and fallback sentences, identifiers left alone, and English restored after the locale switches back.
+`.\build\tests\hex_document.exe` (clean worktree) → **`checks: 346 passed, 0 failed`**, seven sections (AKAO
+image, PSF, SPC, iNES, SNES cartridge, degenerate inputs, Japanese explanation page), exit 0. Three assertions
+were added by the layout/format review pass: a note byte's detail must state the pitch-and-length rule (not the
+generic fallback), the same byte must spell the note's octave the way the piano roll does, and a negative
+octave must use one hyphen (`E-1`, not `E--1`). Twenty-four more are the localization section: Japanese title,
+detail, field names and fallback sentences, identifiers left alone, and English restored after the locale
+switches back.
 
 ### 4.3 The suite
 
-`ctest --test-dir build-ui --output-on-failure -j 4` → **120/120 passed**, including `hex_document` and
-`hex_view` (the app's `--selftest-hex`). `--selftest-ui` is green as part of the same suite; `loc_catalog`
-→ **9800 checks passed, 0 failed** (the 558 new `hexdoc.*` keys are in both catalogs with matching placeholders,
-and the generated table matches both files).
+`ctest --test-dir build --output-on-failure -j 4` (clean worktree) → **121/121 passed**, including
+`hex_document` and `hex_view` (the app's `--selftest-hex`). The count is 121 rather than 120 because the other
+workstream's `snes_sample_transplant` test is in the same commit. `--selftest-ui` is green in the same suite;
+`loc_catalog` → **9800 checks passed, 0 failed** (the 558 new `hexdoc.*` keys are in both catalogs with
+matching placeholders, and the generated table matches both files).
 
-`tools\selftests_all.ps1 -BuildDir build-ui` → **11 run, 0 failed, 0 skipped** — the eleven flags include
-the new `selftest-hex` row with its FF7PSF + FF5SNES fixtures — and the two `--ui-strings` runs resolve
-73/73 strings in `en` and `ja` and differ (so the one-locale bug cannot pass).
+`tools\selftests_all.ps1 -BuildDir build` → **11 run, 0 failed, 0 skipped** — the eleven flags include the new
+`selftest-hex` row with its FF7PSF + FF5SNES fixtures — and the two `--ui-strings` runs resolve 73/73 strings in
+`en` and `ja` and differ (so the one-locale bug cannot pass).
 
 ### 4.4 `--selftest-hex`, the end-to-end check
 
@@ -318,19 +332,24 @@ label now reads `{offset} / {total} - {address}` in both locales, measured to fi
 ### 4.7 The packaged binary
 
 The packaged `dist\8Cetra\8Cetra.exe` is the artefact checked, because a fix verified only in a build tree has
-been wrong in this project before (AGENTS.md §5). Measured on it:
+been wrong in this project before (AGENTS.md §5). It was built from the clean worktree at the feature commit
+(`tools\package_dist.ps1 -BuildDir build`), then promoted into the main tree's `dist\`. Measured on the promoted
+binary:
 
-* `dist\8Cetra\8Cetra.exe --selftest-hex --exit-after 40000` → **`hex selftest: PASS`**, exit 0 (the same
-  transcript as §4.4, including the octave, note-rule and FF5-ARAM assertions);
-* a capture from the packaged exe (`shots/hex-dist-sequence.png`) shows the two-column MML tab, a selected
-  note byte, and its explanation — the screenshot was looked at, not only counted (800 KB of real frame);
+* `dist\8Cetra\8Cetra.exe --selftest-hex --exit-after 40000` (run from a clean working directory) →
+  **`hex selftest: PASS`**, exit 0 (the same transcript as §4.4, including the octave, note-rule and FF5-ARAM
+  assertions);
+* a capture from the packaged exe with `--locale ja --hex-note` (`shots/hex-ja-dist.png`, reviewed) shows the
+  two-column MML tab, a selected note byte, and a **fully Japanese explanation page** — title, rule, field
+  names and values;
 * `tools\package_dist.ps1`'s own gates passed on the package: launch + screenshot, `--selftest-edit`,
   `--selftest-ui`, and `--ui-strings` 73/73 in `en` and `ja`;
-* the zip is `dist\8Cetra-<commit>-win64.zip` with its SHA-256 beside it.
+* the zip is `dist\8Cetra-540f304-win64.zip`, SHA-256
+  `32C39BF7F23538D8A0DE9ED177410E668A9B40FFB10D104FB2D919A60C2D25F0`, with its `.sha256` beside it; 25 files,
+  36.4 MB unpacked.
 
-The package was built with `-BuildDir build-lead` for this session because the user's running application held
-`build-ui`'s exe (see §4.1); `build-lead` is configured identically and both trees were built from the same
-sources. The `run-cetra.cmd` recipe still builds `build-ui`, so the next build there produces the same binary.
+The binary is unchanged by any later documentation-only commit. `run-cetra.cmd` still builds `build-ui` from the
+same sources, so the next build there produces the same application.
 
 ## 5. Honest limits
 
@@ -355,14 +374,20 @@ sources. The `run-cetra.cmd` recipe still builds `build-ui`, so the next build t
 ```
 . .\tools\devshell.ps1
 cmake --build build-ui                                   # zero warnings
-ctest --test-dir build-ui --output-on-failure -j 4        # 120/120
+ctest --test-dir build-ui --output-on-failure -j 4        # the whole suite, hex_document and hex_view included
 pwsh -NoProfile -File tools\selftests_all.ps1 -BuildDir build-ui
-build-ui\ui\akseq-qt.exe --selftest-hex --exit-after 40000build-ui\ui\akseq-qt.exe "FF7PSF\101 The Prelude.minipsf" --rail 5 --hex-note `
+build-ui\ui\akseq-qt.exe --selftest-hex --exit-after 40000
+build-ui\ui\akseq-qt.exe "FF7PSF\101 The Prelude.minipsf" --rail 5 --hex-note `
     --screenshot shots\hex-en-sequence.png --exit-after 6500
 build-ui\ui\akseq-qt.exe --spc "FF5SNES\101 Ahead on our Way.spc" --rail 5 --hex-show 0:7627 `
     --screenshot shots\hex-en-spc.png --exit-after 6500
+build-ui\ui\akseq-qt.exe --locale ja "FF7PSF\101 The Prelude.minipsf" --rail 5 --hex-note `
+    --screenshot shots\hex-ja-sequence.png --exit-after 6500
 build-ui\ui\akseq-qt.exe --report --exit-after 6000         # hex: / hex-source lines
 ```
+
+The verification runs of §4 were made from a directory with no `akseq-settings.txt` (§4.1's `mcpActive`
+finding); `--exit-after` makes every check self-terminating.
 
 ## 7. Defects found on the way (and fixed)
 
@@ -403,3 +428,13 @@ follow. `build-asan\ui\akseq-qt.exe --selftest-hex` now exits 0 with no report (
 * **A note byte's explanation showed the generic fallback** ("No decoded meaning for this byte") while its
   title named the note: the builder had the note rule function but never called it for `Category::Note`. The
   `--selftest-hex` check now requires the rule's own vocabulary, so the regression is visible.
+
+### 7.3 Found while verifying, NOT fixed here (out of scope, reported)
+
+With `mcpActive=1` in the cwd-local `akseq-settings.txt`, every akseq-qt binary in this checkout finishes its
+work and then exits `0xC0000409` (STATUS_STACK_BUFFER_OVERRUN — a fail-fast) at shutdown; the same binary run
+from a directory without that file exits 0, and a package built at an older commit (dab7fc5) reproduces it, so
+it is not a hex-viewer or this-round regression. It is an in-app-MCP server shutdown issue (the server is
+docs/47's), and it is left to that workstream: this round neither touched `ui/mcp/` nor disabled the feature,
+and its own verification runs were made from a clean working directory (§4.1). Recorded so the next round finds
+it with the measurement instead of re-discovering it.
