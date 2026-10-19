@@ -289,6 +289,27 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
   // FF5/FF6 song; every row then keeps the positional placeholder).
   const std::map<std::uint32_t, std::string> namesByStart =
       spc.empty() ? std::map<std::uint32_t, std::string>{} : snapshotSampleNames(spc);
+  // THE SNAPSHOT'S OWN DIRECTORY SLOTS, keyed by the ARAM address each entry starts at. The PS1 -> SNES SPC
+  // export needs an articulation's SLOT rather than its address: the exported file keeps the supplied
+  // snapshot's bank, so the sequence's program-change operands must name these DIR entries
+  // (`AkaoArticulation::sourceDirSlot`). The cartridge route has no directory, so it stays unknown there.
+  std::map<std::uint32_t, std::uint16_t> dirSlotByStart;
+  if (!spc.empty()) {
+    const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+    if (parsed.ok()) {
+      const auto aram = parsed.value.aram();
+      const auto dsp = parsed.value.dsp();
+      const std::uint32_t page = static_cast<std::uint32_t>(dsp[0x5Du]) << 8;
+      if (page + 4u * 256u <= aram.size()) {
+        for (std::uint32_t slot = 0; slot < 256u; ++slot) {
+          const std::size_t at = static_cast<std::size_t>(page) + 4u * static_cast<std::size_t>(slot);
+          const std::uint32_t start = static_cast<std::uint32_t>(aram[at] | (aram[at + 1u] << 8));
+          if (start == 0u || start == 0xFFFFu) continue;
+          dirSlotByStart.emplace(start, static_cast<std::uint16_t>(slot));
+        }
+      }
+    }
+  }
   for (const snes::SnesBrrSample& record : extracted.samples) {
     if (record.offset + record.lengthBytes > image.size()) {
       ++excludedUnusable;
@@ -463,6 +484,14 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
     // open. `record.loopOffset` is the recorded BRR loop offset, meaningful only where `loopIsRecorded` is set.
     art.sourceBrrOffset = record.offset;
     art.sourceBrrLoop = record.loopIsRecorded != 0 ? record.loopOffset : 0;
+    // THE SNAPSHOT'S DIRECTORY SLOT, for the PS1 -> SNES SPC export's program map (see the field's comment).
+    // Known only on the `.spc` route: `record.offset` there is the payload's file offset, and the ARAM address
+    // the snapshot's own loader used is that minus the 0x100-byte container header.
+    constexpr std::uint32_t kContainerHeaderBytes = 0x100u;
+    if (!dirSlotByStart.empty() && record.offset >= kContainerHeaderBytes) {
+      const auto found = dirSlotByStart.find(record.offset - kContainerHeaderBytes);
+      if (found != dirSlotByStart.end()) art.sourceDirSlot = found->second;
+    }
     art.spuLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
     // THE AKAO FAMILY'S NEUTRAL ENVELOPE. FF4's note-on pair is ADSR1 $FF / ADSR2 $E0 and FF6's cartridge carries
     // the same pair as its per-program default (ROM 0x05203A) -- so this is the family's default, not one game's

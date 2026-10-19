@@ -28,6 +28,8 @@
 #include <cstdio>
 #include <string>
 #include <utility>
+#include <algorithm>
+#include <vector>
 #if defined(_WIN32)
 #include <process.h>
 #include <windows.h>
@@ -382,6 +384,77 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   // the SOURCE game's used samples into it (below).
   std::span<const std::uint8_t> baseForWriter = request.driverBase;
 
+  // ---- PS1 -> SNES: THE FILE'S PROGRAM OPERANDS MUST NAME THE TARGET SNAPSHOT'S OWN SAMPLE SLOTS -----------
+  //
+  // The user's conversion rule for PlayStation sources: "if I import an FF7 song into FF4, I expect the FF4
+  // samples to be playing" -- the TARGET game's bank, through the mapping modal. Playback already resolves that
+  // bank (`Playback::load` + `AkaoBank::articulationForProgram`), but the exported `.spc` keeps the SUPPLIED
+  // TARGET SNAPSHOT's sample bank while the SNES writers copy the MODEL's program number into the driver's
+  // operand byte. An FF7 program number is not a DIR slot, so the file addressed resident boot samples -- the
+  // user's "the exported SPC is jumbled" half of bug 3. Here the model's programs are translated to the slots of
+  // the target snapshot's own directory through the same bank the Player sounds:
+  //     program -> AkaoBank::articulationForProgram(program) -> AkaoArticulation::sourceDirSlot
+  // `sourceDirSlot` is 0xFFFF for a bank built from a cartridge alone (no snapshot directory was ever read), and
+  // such a program is NAMED in the diagnostics rather than guessed at -- the writer then falls back to the
+  // model's own operand for it, and the export report says how many that was.
+  //
+  // FOR FF4 the operand IS the DIR index (0x40..0x4F for the song window), which is what makes the "operand(s)
+  // below 0x40 select a resident boot sample" warning disappear; for FF5/FF6 the operand is the SRCN/slot, the
+  // same number `sourceDirSlot` records.
+  const auto isSnesDriverId = [](std::string_view id) {
+    return id == "ff4" || id == "ff5" || id == "ff6";
+  };
+  const bool ps1ToSnesExport =
+      request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
+      !isSnesDriverId(request.sourceDriverId) && request.bank != nullptr &&
+      !request.bank->articulations.empty();
+  if (ps1ToSnesExport) {
+    constexpr int kMaxSpcTracks = 8;  // the S-DSP's voices, the same bound the writers use
+    std::vector<int> programs;
+    const std::size_t tracks = std::min<std::size_t>(toWrite->tracks.size(),
+                                                     static_cast<std::size_t>(kMaxSpcTracks));
+    for (std::size_t track = 0; track < tracks; ++track) {
+      for (const codec::akao::Event& event : toWrite->tracks[track].events) {
+        if (event.opcode == 0xA1) programs.push_back(static_cast<int>(event.raw[0]));
+      }
+    }
+    std::sort(programs.begin(), programs.end());
+    programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
+    std::map<int, int> mappedPrograms = request.programMap;  // the caller's own entries win
+    std::size_t translated = 0;
+    std::string unknownPrograms;
+    std::size_t unknownCount = 0;
+    for (const int program : programs) {
+      if (mappedPrograms.count(program) != 0) continue;
+      const std::size_t articulation = request.bank->articulationForProgram(program);
+      if (articulation >= request.bank->articulations.size()) {
+        unknownPrograms += " " + std::to_string(program);
+        ++unknownCount;
+        continue;
+      }
+      const std::uint16_t slot = request.bank->articulations[articulation].sourceDirSlot;
+      if (slot == 0xFFFFu) {
+        unknownPrograms += " " + std::to_string(program);
+        ++unknownCount;
+        continue;
+      }
+      mappedPrograms[program] = static_cast<int>(slot);
+      ++translated;
+    }
+    options.programMap = mappedPrograms;
+    if (!programs.empty()) {
+      std::string line = std::string(driverId) + " output: PS1 -> SNES program map: " +
+                         std::to_string(translated) +
+                         " program(s) translated to the target snapshot's sample-directory slots";
+      if (unknownCount > 0) {
+        line += "; " + std::to_string(unknownCount) +
+                " left unmapped (their articulation was not built from a snapshot, so no slot is recorded; "
+                "the model's own operand is written for them):" + unknownPrograms;
+      }
+      result.report.diagnostics.push_back(std::move(line));
+    }
+  }
+
   // ---- THE SOURCE GAME'S USED SAMPLES, AS THEIR ORIGINAL BRR BYTES, CARRIED INTO THE TARGET SNAPSHOT ------
   //
   // The user's conversion rule of 2026-10-19: SNES -> a DIFFERENT SNES keeps the SOURCE game's sample set, so
@@ -402,9 +475,6 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   //     opened from its own snapshot, no source image) keeps the base bank byte for byte -- the
   //     `ff4_spc_export` / `ff4_free_space` / `ff4_sample_bytes` contract -- because there the base IS the
   //     song's document.
-  const auto isSnesDriverId = [](std::string_view id) {
-    return id == "ff4" || id == "ff5" || id == "ff6";
-  };
   const std::string sourceGame = request.sourceGameId.empty() ? request.sourceDriverId : request.sourceGameId;
   // WHICH KIND OF IMAGE: the caller's label, or its own size when the label is empty (a `.spc` is 65,920 bytes,
   // every cartridge this family runs on is >= 1 MiB, so the two cannot be confused).

@@ -1836,6 +1836,22 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
               [](const Instrument& a, const Instrument& b) { return a.aramAt < b.aramAt; });
   }
 
+  // THE DIRECTORY SLOT THE SNAPSHOT LOADED A SAMPLE INTO, for the PS1 -> SNES SPC export's program map: the
+  // S-DSP DIR entry whose `start` equals the ARAM address the content search found. It is the same rule the
+  // auto bank uses for its snapshot route, applied to a bank the cartridge alone cannot supply.
+  const auto dirSlotForAramAddress = [&spc](std::size_t address) -> std::uint16_t {
+    if (spc.empty() || address == 0) return 0xFFFF;
+    if (spc.size() < 0x10100u + 0x80u) return 0xFFFF;
+    const std::uint32_t page = static_cast<std::uint32_t>(spc[0x10100u + 0x5Du]) << 8;
+    if (static_cast<std::size_t>(page) + 4u * 256u > 0x10000u) return 0xFFFF;
+    for (std::uint32_t slot = 0; slot < 256u; ++slot) {
+      const std::size_t at = 0x100u + static_cast<std::size_t>(page) + 4u * static_cast<std::size_t>(slot);
+      const std::uint16_t start = static_cast<std::uint16_t>(spc[at] | (spc[at + 1u] << 8));
+      if (start == 0u || start == 0xFFFFu) continue;
+      if (static_cast<std::size_t>(start) == address) return static_cast<std::uint16_t>(slot);
+    }
+    return 0xFFFF;
+  };
 
   constexpr std::uint32_t kSpuDest = 0x1000u;
   std::uint32_t cursor = kSpuDest;  // absolute SPU byte address of the next block
@@ -2032,6 +2048,11 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     // read; the export copies `lengthBytes` from `offset` verbatim rather than decoding and re-encoding.
     articulation.sourceBrrOffset = static_cast<std::uint32_t>(instrument.brrAt);
     articulation.sourceBrrLoop = instrument.loopBytes;
+    // THE SNAPSHOT'S DIRECTORY SLOT for this sample, when there is a snapshot: the PS1 -> SNES SPC export keeps
+    // the supplied snapshot's bank, so the sequence's program operands must name its DIR entries (the FF4 driver
+    // spelling is the DIR index itself, i.e. 0x40+k for the song window). A cartridge-only bank has no directory,
+    // so the slot stays unknown and the export names the program rather than guessing.
+    articulation.sourceDirSlot = dirSlotForAramAddress(instrument.aramAt);
     row.spuLoop = articulation.spuLoop;
 
     result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(),
@@ -2758,6 +2779,12 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
           }
         }
         bank.programMap[slot] = static_cast<std::int32_t>(chosen);
+        // THE SLOT THIS ARTICULATION IS THE SONG'S LOADED COPY OF, for the PS1 -> SNES export's program map:
+        // FF5's `$EA` operand IS the slot, so `programMap[slot]` already names the DIR entry. First slot wins
+        // when two slots hold the same sample (the tuning copy pushed above keeps its own slot).
+        if (bank.articulations[static_cast<std::size_t>(chosen)].sourceDirSlot == 0xFFFF) {
+          bank.articulations[static_cast<std::size_t>(chosen)].sourceDirSlot = slot;
+        }
         break;
       }
     }
@@ -3270,6 +3297,13 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     const std::int32_t articulation = articulationForRow[position];
     if (articulation < 0) continue;
     bank.programMap[static_cast<std::size_t>(program)] = articulation;
+    // THE SLOT THIS ARTICULATION IS LOADED INTO (program IS the SRCN), for the PS1 -> SNES export's program
+    // map: the exported file keeps the supplied snapshot's bank, so the sequence's operands must name these
+    // DIR entries. First program wins when two slots hold the same row.
+    if (bank.articulations[static_cast<std::size_t>(articulation)].sourceDirSlot == 0xFFFF) {
+      bank.articulations[static_cast<std::size_t>(articulation)].sourceDirSlot =
+          static_cast<std::uint16_t>(program);
+    }
     ++mapped;
   }
   if (mapped == 0) {

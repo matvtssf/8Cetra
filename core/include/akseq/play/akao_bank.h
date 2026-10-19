@@ -73,6 +73,14 @@ struct AkaoArticulation {
   // row rather than copying bytes from offset 0.
   std::uint32_t sourceBrrOffset = 0;
   std::uint32_t sourceBrrLoop = 0;
+  // THE TARGET SNAPSHOT'S SAMPLE-DIRECTORY SLOT THIS ARTICULATION WAS BUILT FROM, when the bank was built from
+  // a `.spc` snapshot: the S-DSP DIR entry whose `start` points at these bytes (the snapshot's own loader copied
+  // them there). 0xFFFF = unknown -- a bank built from a cartridge alone has no snapshot directory, so no slot
+  // can be read; that is named rather than guessed. The PS1 -> SNES SPC export needs it: the exported file keeps
+  // the supplied snapshot's bank, so the sequence's program-change operands must name those DIR entries
+  // (`MainWindow::exportSpcWithOutputDriver` -> `encodeSnesSnapshot` builds the program map from this). It is NOT
+  // read by the Player: playback resolves articulations through `programMap`/`articulationForProgram`.
+  std::uint16_t sourceDirSlot = 0xFFFF;
   // THE RATE THIS ARTICULATION'S SAMPLE BYTES ARE STORED AT, in Hz. 44100 (the SPU's own) for every bank
   // read out of a PSF image and for FF4's and FF5's builds, which resample to it.
   //
