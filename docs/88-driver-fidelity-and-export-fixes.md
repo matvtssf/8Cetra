@@ -189,11 +189,28 @@ The user's follow-up, verbatim, is the round's specification:
 
 The rows for `ff4`, `ff5` and `ff6` in `core/include/akseq/config/driver.h` carried
 `ChannelAllocation::LowestPriority` — the FF8/FF9 dynamic allocator — so the Player spread an eight-track
-SNES song across the PlayStation engine's 24 voices, exactly the user's report. They are now `OneToOne`, and
-`PlayerOptions::hardwareVoices` (set from the driver's `budget.channels`: 8 for the S-DSP, 24 for the
-PlayStation) caps one-to-one playback, so a converted 16-track FF7 song under an FF4/FF5/FF6 target sounds
-its first eight tracks — the same eight its exported `.spc` would carry. Measured before/after on the FF6 ROM
-song (`--selftest-ui`): `allocation=lowest player=lowest` → `allocation=onetoone player=onetoone`.
+SNES song across the PlayStation engine's 24 voices, exactly the user's report. They are now `OneToOne`.
+Measured before/after on the FF6 ROM song (`--selftest-ui`): `allocation=lowest player=lowest` →
+`allocation=onetoone player=onetoone`.
+
+**The 8-voice ceiling is scoped to native SNES documents, and that scoping is a measured decision.** The first
+attempt also clamped *converted* songs to eight tracks; a 16-track FF7 song then rendered **peak 0** in preview
+and loaded playback. The cause was measured with `psfinfo --voice-trace`: in 103 Mako Reactor's first three
+seconds every keyed note is on tracks **10, 13, 14 and 15** — the first eight tracks are silent — so clamping
+the track list to eight removed all the music. The user's earlier explicit rule was also the opposite:
+*"If a song is using more channels than 8, it should play back in our editor, however the channel numbers from
+9 to 24 should be red."* So a converted PlayStation song keeps the editor's full track width and red 9-24, the
+export still writes the first eight and reports the rest, and native SNES music (eight tracks) is the case the
+S-DSP ceiling applies to. Measured, one frame each:
+
+| session | `spuChannels` report | strip |
+|---|---|---|
+| FF6 ROM song, ff6 target | `lit=3/24 mask=0x0000E0` — every bit below 8 | cells 1-8 normal, 9-24 red |
+| 16-track FF7 song, ff5 target | `lit=2/24 mask=0x004200` — bits 9 and 14, inside the red band, intentionally sounded while editing | 9-24 red |
+
+![Native FF6 song: only channels 1-8 can sound; 9-24 are the S-DSP's missing voices, red](images/vu-ff6-native-target.png)
+
+![A converted 16-track FF7 song under an ff5 target: the music on channels 9+ still plays in the editor and is marked red](images/vu-ff7-under-ff5-target.png)
 
 ### 7.2 The target-driver bake contract
 
@@ -201,24 +218,41 @@ song (`--selftest-ui`): `allocation=lowest player=lowest` → `allocation=onetoo
 sourceDriverId)`: a copy of the FF7-shaped editing model (plus a bank copy where envelopes are rewritten) in
 which the selected driver's own rules hold, with a `TargetBakeReport` counting every conversion and naming
 every loss. The model is never mutated; echo is not the bake's job (that is `reverbToEcho`, §2). Per-driver
-rule files (`target_bake_ff4.cpp`, `_ff5.cpp`, `_ff6.cpp`) implement: drums as sequences, FF4's
-ADSR→GAIN/release-only rule, slur→pitch shift where the driver has no slur, legato dropped, tremolo→volume
-where unsupported, and the per-command drop lists taken from the measured command tables.
+rule files (`target_bake_ff4.cpp`, `_ff5.cpp`, `_ff6.cpp`) implement: drums as program-change + note pairs,
+FF4's ADSR→GAIN/release-only rule, slur→pitch shift where the driver has no slur, legato dropped, tremolo→
+volume where unsupported, and the per-command drop lists taken from the measured command tables.
+
+It is wired into loaded playback and preview through `Playback::load`, which builds its Player from the baked
+copy (the editing model stays unbaked) and runs the target's echo. Measured, same FF7 document switched to
+ff5: `loaded playback target ff5: peak=5073 allocation=OneToOne voices=16 hardware=0
+effects snesEcho[present,enabled,steps=15999,audible=13410,volume=127] psxReverb[disabled,songOn=1]
+bake[target=ff5 source=ff7 baked=yes drums=0 drumUnmapped=0 adsr=0 releaseKept=0 slurToPitch=18
+legatoDropped=0 tremoloToVolume=0 dropped=92 tracks=16] PASS`. The bake tests are `target_bake` 66 checks,
+`target_bake_ff5` 62, `target_bake_ff6` 56.
 
 ### 7.3 Mapping into the target driver's bank
 
-The mapping modal's OUTPUT column is being made target-aware: for an FF4/FF5/FF6 target it lists that game's
-own bank (`buildFf4BankForImport` / `buildFf5BankForImport` / `buildFf6BankForImport`) instead of the FF7
-catalogue, and each row gains **Import from input** (`map.importFromInput`), which imports that source sample
-into the target bank as a new instrument (`importArticulationFromBank`). The entry point is being added for
-the user's scenario (an FF7 song whose output target is changed to FF4), not only for SNES-file imports.
+The mapping modal's OUTPUT column is target-aware: for an FF4/FF5/FF6 target it lists that game's own bank
+(`buildFf4BankForImport` / `buildFf5BankForImport` / `buildFf6BankForImport`) instead of the FF7 catalogue,
+and each row gains **Import from input** (`map.importFromInput`), which imports that source sample into the
+target bank as a new instrument (`play::importArticulationFromBank`, 36-check fixture-free test). It is
+reachable from the Song Info Change dialog and the load path for an FF7 song, not only for SNES-file imports;
+the accepted answer becomes a playback bank whose program map points each source program at the chosen target
+articulation. Measured on the real dialog, FF7 song with an ff4 target: OUTPUT · FINAL FANTASY IV, 22
+articulations named from the cartridge (strings, guit, piano, harp, flute, rsnare, kick, …), the row for input
+`#21 triS` pointed at the new articulation after one "Import from input"
+(`program 21 -> articulation 22 (resolves to 22 of 23)`), and the check ended `target-bank mapping: PASS`.
+
+![The instrument mapping modal with an ff4 target: the OUTPUT column is FINAL FANTASY IV's own bank](images/map-target-bank.png)
 
 ### 7.4 The sequencer runs the target's echo
 
 With a SNES target, loaded playback and preview run the target's S-DSP echo (same-game snapshot echo, or
 `reverbToEcho` for a foreign source) and never the PlayStation reverb, with the target's own hardcoded echo
-registers (§2). The playback Player is built from the baked sequence/bank for the selected target; the
-editing model stays unbaked.
+registers (§2). Measured in the preview check (`--selftest-songlist-preview`, same FF7 document under three
+targets): ff7 target `snesEcho[absent] psxReverb[enabled]`; ff5 target `allocation=OneToOne,
+snesEcho[present,enabled,steps=63999,audible=61332,volume=127], psxReverb[disabled], peak=10535`; ff8 target
+`allocation=LowestPriority, psxReverb[enabled]`. The live Song List combo case resolves the same way.
 
 ### 7.5 8Cetra supplies the driver base
 
@@ -228,19 +262,34 @@ export fell back to asking for a snapshot. A generator (`tools/make_snes_export_
 unedited base snapshot for each of FF4/FF5/FF6 from the reference fixtures (largest usable song region) into
 committed generated headers; `suppliedSnesExportBase(driverId)` returns it, and the export precedence becomes
 loaded snapshot > chosen/`--driver-base` file > supplied base. Export then always has a base and never opens a
-picker for one; the modal row shows "the driver base supplied by 8Cetra" and Browse is an override.
+picker for one; the modal row shows "the driver base supplied by 8Cetra" and Browse is an override. Measured
+from a working directory containing **no fixture folders at all** (so nothing but the embedded base could
+supply the driver), an FF7 song exported to each writer:
+
+```
+ff4: driver=ff4 form=spc written=...spc  (65,920 bytes)
+     spc export: base supplied by 8Cetra (ff4) (65920 byte(s)) - the application's own reference image; a
+     loaded snapshot, a chosen file or --driver-base overrides it
+ff5: driver=ff5 form=spc written=...spc  (65,920 bytes)   same base line for ff5
+ff6: driver=ff6 form=spc written=...spc  (65,920 bytes)   same base line for ff6
+```
 
 ## 8. Verification
 
-The state after §1–§6 on the shared tree: full `ctest` **111/111 passed** (the new `reverb_to_echo` test is
-one of them; `ff6_spc_export` is 110 checks), `tools/selftests_all.ps1` **10/10**, `--ui-strings` 72/72 in
-`en` and `ja`, zero warnings in `ui/`. §7 is verified increment by increment as it lands; its measurements are
-recorded here when each piece is green.
+The merged tree, verified with a low-parallelism build to spare the machine (2026-10-18): zero warnings in
+`ui/` and `core/`; `ctest --test-dir build-lead -j 2` **115/115 passed, 0 failed** (`reverb_to_echo`,
+`target_bake`, `target_bake_ff5`, `target_bake_ff6` and `akao_bank_import` are among the new gates);
+`tools/selftests_all.ps1` **10 run, 0 failed, 0 skipped**, including `--selftest-songlist-preview` (target echo,
+bake and 1:1 width) and `--selftest-snes-modal` (target-bank mapping PASS in a PSF run, mapping latch PASS in a
+ROM run; each half reports the other as "not measured" rather than failing on an absent fixture);
+`--ui-strings` **73/73** in `en` and `ja`.
 
 Honest limits, named rather than smoothed over: the PS1 SPU renders ADSR only, so an FF4 GAIN envelope is an
 approximation built from the measured rate tables (docs/45) and every approximated instrument is named; an
 imported "Import from input" sample can be played, but writing it into an exported SNES `.spc` additionally
 needs BRR encoding and ARAM placement, which is staged behind a named limit at the exporter; a target game's
 sample bank needs that game's data — supplied by the embedded bases for playback/exports, supplied from the
-user's ROM where a ROM is available; and no emulator playback is launched (SmartScreen rule), so the claims
-are structural, measured audio, and re-import based.
+user's ROM where a ROM is available; a converted PlayStation song keeps its editor track width instead of the
+S-DSP's eight (the voice-ceiling scoping of §7.1, with the export writing eight and reporting the rest); and no
+emulator playback is launched (SmartScreen rule), so the claims are structural, measured audio, and re-import
+based.
