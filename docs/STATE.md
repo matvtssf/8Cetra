@@ -173,19 +173,28 @@ preview's echo is present, enabled AND audible (FF4/FF5/FF6 all `audible≈58-61
 four preview branches, and the FF5 ROM route's echo provenance is retagged so an export keeps the user's own
 snapshot DSP block instead of a synthesised filter. Full ctest 110/110, selftest bar 10/10.
 
-**The driver-fidelity round (2026-10-18, second review; docs/88).** The user's report that the sequencer was
-"acting like a PlayStation driver rather than a Super Nintendo driver" had a concrete cause: the FF4/FF5/FF6
-rows in `config/driver.h` carried `ChannelAllocation::LowestPriority`, so SNES music was allocated across the
-PSX engine's 24 voices. They are now `OneToOne`; `PlayerOptions::hardwareVoices` (8 from the driver's own
-budget) caps one-to-one playback, so a converted 16-track FF7 song under a SNES target sounds the same eight
-tracks its `.spc` would carry (`--selftest-ui`: `allocation=lowest player=lowest` → `allocation=onetoone
-player=onetoone`). Reverb→echo conversion per game landed earlier in the round (`reverbToEcho`, 154 checks);
-the VU leaking-pixel defect is fixed and measured at 3,648 → 0 off-cell pixels; the preview now follows the
-selected driver; the Export modal says SPC and SPC export opens one Save As dialog; a ROM's own writer is its
-default target (commit `cf9b870`); and FF7→FF6 looped songs export (88/90 FF7 corpus). In flight for the
-remaining driver-fidelity asks: `bakeForTargetDriver` per-driver rules (drums as sequences, FF4 ADSR→GAIN,
-slur→pitch, legato dropped, tremolo→volume), mapping the modal into the target bank with "Import from input",
-loaded-playback echo, and embedded supplied bases so the user is never asked for a `.spc`.
+**The driver-fidelity round (2026-10-18, second review; docs/88, commit `a43f566`).** The user's report that the
+sequencer was "acting like a PlayStation driver rather than a Super Nintendo driver" had a concrete cause: the
+FF4/FF5/FF6 rows in `config/driver.h` carried `ChannelAllocation::LowestPriority`, so SNES music was allocated
+across the PSX engine's 24 voices. They are now `OneToOne` (`--selftest-ui`: `allocation=lowest player=lowest`
+→ `allocation=onetoone player=onetoone`). The S-DSP's 8-voice ceiling is scoped to native SNES documents after
+a measured correction: clamping a converted 16-track FF7 song to eight tracks silenced it (103 Mako Reactor
+keys notes only on tracks 10/13/14/15 in its opening), and the user's earlier rule was that >8-channel songs
+still play in the editor with 9-24 red — measured masks: native FF6 `0x0000E0`, converted FF7 under ff5
+`0x004200` inside the red band. Landed in the same round: `reverbToEcho` per game (154 checks), the
+`bakeForTargetDriver` contract with FF4/FF5/FF6 rules (drums as sequences, FF4 ADSR→GAIN/release, slur→pitch,
+legato dropped, tremolo→volume; 66/62/56 checks) wired into loaded playback and preview
+(`bake[...baked=yes slurToPitch=18...]`, target echo audible, peak 5073), the target-bank mapping modal with
+"Import from input" (FF4 bank listed, 22→23 articulations, program map resolves), supplied export bases so the
+user is never asked for a `.spc` (FF7 → ff4/ff5/ff6 each writes 65,920 bytes with no base flag, report names
+"base supplied by 8Cetra"), the VU leaking-pixel fix (3,648 → 0 off-cell px), the Export modal's SPC label and
+one-Save-As flow, a ROM's own writer as its default target (`cf9b870`), and FF7→FF6 looped songs (88/90 FF7
+corpus). The FF4 tremolo bake also had a runaway loop (index reset each pass grew the event vector without
+bound — the likely cause of the machine's page-file blow-ups); fixed and covered by the 66-check FF4 bake test.
+Verified: zero-warning build, ctest **115/115**, selftests **10/10**, `--ui-strings` 73/73 en+ja. Evidence and
+screenshots in docs/88 §7. Still named as limits: the imported-sample BRR/ARAM half of "Import from input", a
+target bank needs the target game's data (supplied bases cover it), and converted songs keep editor width
+rather than an 8-voice clamp.
 
 ## Verification bar
 
