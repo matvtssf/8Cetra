@@ -214,7 +214,12 @@ void checkDiffOutsideSong(const std::string& song, std::span<const std::uint8_t>
   // Allowed differences, each one a field the contract says the encoder owns:
   //   dp $0C..$1B  the eight track cursors (kFf5TrackPointerDp);
   //   dp $7C/$7D   the tempo state (`kFf5TempoDp` and its fraction);
-  //   $1C00..      the song's relocation header and its streams (up to the header's own end word).
+  //   $1C00..      the song's relocation header and its streams (up to the header's own end word);
+  //   dp $04/$C1/$EB  THE SONG-START FLAGS (the FF4 round's PC-redirect rule, applied to V3): the export
+  //                enters the driver's own start-song body at ARAM $0DA8, and that body's load branch is
+  //                selected by `dp $04` bit 3 (restart-without-reload), `dp $C1` (command 3 = resume) and
+  //                `dp $EB != dp $EC` (different song id). The writer forces those three to a start-new-song
+  //                state and reports every forced byte; no other zero-page byte may differ.
   const std::uint16_t romBase = static_cast<std::uint16_t>(outAram[0x1C00] | (outAram[0x1C01] << 8));
   const std::uint16_t endWord =
       static_cast<std::uint16_t>(outAram[0x1C12] | (outAram[0x1C13] << 8));
@@ -227,12 +232,14 @@ void checkDiffOutsideSong(const std::string& song, std::span<const std::uint8_t>
     if (baseAram[address] == outAram[address]) continue;
     const bool allowed =
         (address >= 0x0Cu && address < 0x1Cu) || (address >= 0x7Cu && address <= 0x7Du) ||
+        address == 0x04u || address == 0xC1u || address == 0xEBu ||
         (address >= 0x1C00u && address < songEnd);
     if (!allowed) offending.push_back(static_cast<int>(address));
   }
   check(offending.empty(),
-        song + ": every ARAM byte outside the song, its cursors and its tempo state is byte-identical "
-               "to the base snapshot (" + std::to_string(offending.size()) + " differing byte(s))");
+        song + ": every ARAM byte outside the song, its cursors, its tempo state and the three "
+               "song-start flags is byte-identical to the base snapshot (" +
+            std::to_string(offending.size()) + " differing byte(s))");
   if (!offending.empty()) {
     std::printf("        first differing address(es):");
     for (std::size_t i = 0; i < offending.size() && i < 12; ++i) {
@@ -369,6 +376,21 @@ bool runSong(const std::string& path) {
             std::to_string(countNotes(roundTripped)) + ")");
   for (int track = 0; track < tracks; ++track) checkNoteListsEqual(song, track, model, roundTripped);
 
+  // THE LOOP: V3's own bytes, not FF4's. A looping model track must come back looping (the decoder's
+  // `Track::loops`/`loopPoint`), and its written stream must contain V3's `$F0 0` (LoopStart count 0 =
+  // for ever) with a later `$F1` (LoopEnd) - FF4's `$E0`/`$F0` would be different commands here.
+  int loopsBefore = 0;
+  int loopsAfter = 0;
+  for (int track = 0; track < static_cast<int>(model.tracks.size()); ++track) {
+    if (model.tracks[static_cast<std::size_t>(track)].loops) ++loopsBefore;
+  }
+  for (int track = 0; track < static_cast<int>(roundTripped.tracks.size()); ++track) {
+    if (roundTripped.tracks[static_cast<std::size_t>(track)].loops) ++loopsAfter;
+  }
+  check(loopsBefore == loopsAfter,
+        song + ": the exported file loops the same tracks the model does (" + std::to_string(loopsBefore) +
+            " vs " + std::to_string(loopsAfter) + ")");
+
   // Tempo: same BPM within 1%. The period is proportional to BPM through the same law, so a period ratio
   // is a BPM ratio, but the BPM itself is compared through the player's law so the claim is the one the
   // acceptance list makes.
@@ -396,7 +418,46 @@ bool runSong(const std::string& path) {
   }
   check(samplesSame, song + ": the sample bank (" + hexAddress(sample) +
                          "..$D200) is byte-identical");
-  check(loaded.value.pc == outLoaded.value.pc, song + ": PC is untouched");
+  // THE SONG START (the FF4 round's PC-redirect rule, applied to V3). The base's captured PC is mid-song
+  // (the DSP-mirror refresh loop, $02A1 in most snapshots); the exported container's PC must be the
+  // driver's own start-song body, located by the writer from its own bytes, so the driver starts the
+  // exported song at tick 0. The address is asserted rather than read from the writer: this is a measured
+  // fact about the FF5 driver image (`scratch/ff5/driver/ff5_driver.asm`), not an implementation default.
+  check(outLoaded.value.pc == 0x0DA8u,
+        song + ": the exported SPC700 PC is the driver's start-song body ($0DA8, got $" +
+            hexAddress(outLoaded.value.pc) + ")");
+  check(outLoaded.value.pc != loaded.value.pc,
+        song + ": the exported PC is not the base snapshot's mid-song PC ($" +
+            hexAddress(loaded.value.pc) + ")");
+  bool namedStart = false;
+  bool namedLoopOpcodes = false;
+  for (const std::string& line : result.diagnostics) {
+    if (line.find("FF5 song start") != std::string::npos &&
+        line.find("$0DA8") != std::string::npos) {
+      namedStart = true;
+    }
+    if (line.find("$F0") != std::string::npos && line.find("$F1") != std::string::npos) {
+      namedLoopOpcodes = true;
+    }
+  }
+  check(namedStart, song + ": the report names the start loader and the PC it wrote (ARAM $0DA8)");
+  check(namedLoopOpcodes,
+        song + ": the report names V3's own loop opcodes ($F0 LoopStart / $F1 LoopEnd), not FF4's");
+  // The start body has to be reachable in the EXPORTED file, not just in the base: the same finder the
+  // writer uses is re-run on the exported ARAM, so a writer that redirected without copying the driver
+  // (or a base that lacked it) fails here.
+  bool startBodyPresent = false;
+  {
+    static constexpr std::array<std::uint8_t, 16> kStart = {
+        0xE8, 0xFF, 0x8D, 0x5C, 0x3F, 0x55, 0x06, 0x8F, 0x00, 0xF1, 0x8F, 0x40, 0xFA, 0x8F, 0x01, 0xF1};
+    for (std::size_t at = 0x0200; at + kStart.size() <= 0x1900; ++at) {
+      if (std::equal(kStart.begin(), kStart.end(), outAram.begin() + static_cast<std::ptrdiff_t>(at))) {
+        startBodyPresent = true;
+        break;
+      }
+    }
+  }
+  check(startBodyPresent, song + ": the exported ARAM still carries the start body at $0DA8");
   bool dspSame = true;
   for (int reg = 0; reg < 0x80; ++reg) {
     if (loaded.value.dsp[static_cast<std::size_t>(reg)] !=

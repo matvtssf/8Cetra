@@ -407,11 +407,54 @@ model, so the exported sequence is what the sequencer plays. The `.sf2` holds 16
 boot samples + the **9 converted samples at slots 0x40..0x48**, so the manifest/DIR half is read too. The
 same-game control (ROM Prelude → FF4) decodes note-identical 1,640/1,640 to the cartridge snapshot.
 
-### 7.7 What round 2 does NOT claim
+### 7.7 FF5 and FF6 parity: the same start-state and loop defects, measured and fixed
 
-* **FF5/FF6 parity for the `.spc` start state and the loop** is being done in the same shape as 7.3/7.4
-  (their base snapshots are mid-song too). Until that lands, treat the FF4 export as the verified one.
-* **Absolute per-articulation tuning is settled for FF4** (§7.4): Kref = 69, hybrid tuning-byte/resample,
+The same mid-song resume applies to FF5 and FF6, and their writers were fixed in the same shape (different
+driver entries, different loop bytes). Both loaders were located by their own bytes and are entered with the
+same rules; both writers refuse rather than guess when the base lacks them.
+
+* **FF5 V3** resumes at ARAM **`$0DA8`** (the start-song command body; its header-load loop is at `+$9F` =
+  `$0E47`). The writer also forces the three start flags the body expects — `dp $04` bit 3 clear,
+  `dp $C1` 3 → 1, `dp $EB != dp $EC` — and reports each. Loops are V3's own vocabulary: a synthetic
+  `$F0 0` before the loop-point event and `$F1` at the track end (not FF4's `$E0`/`$F0`/no-`$F1`), or a live
+  backward `0xEE` Jump translated the same way. **Mesen:** before, PC `$02A1` gave 0/8 voices and no KON in
+  5 s; after, PC `$0DA8` kept 8/8 live `dp $0C+2t` pointers inside their own spans for frames 393–8017,
+  voices peaked 4/8 (ENVX `0x6F`, KON at frame 2,935) with SRCN {10,12,13,14,15,16} on the transcode slots,
+  and the pointers wrapped back to the loop point at the `$F0/$F1` pair.
+* **FF6 V4** resumes at ARAM **`$0A3F`** (the song-reload half of the start routine; its sequence-init half
+  is `$0AC3 = +$84`). The writer forces `dp $C4` in {`$10`,`$20`} and `dp $C6 != dp $C7` (reported), and
+  leaves the stream echo routing at 0 because the loader clears the EON shadow (each track's own `$D4`
+  re-establishes it; Mesen final EON = FF). FF6 already had the `$F6` Goto back-edge translation; it is
+  verified here. **Mesen:** before, PC `$0291` left 1/8 pointers in span at the first sample and 0/8 after,
+  silent with ARAM `$1000-$1FFF` churned by 3,748 bytes; after, PC `$0A3F` kept 8/8 in span for frames
+  352–6817, voices peak 2/8 (ENVX `0x17`) with SRCN {12,14} on the transcode slots, wrapping at the `$F6`
+  back-edge.
+* **VGMTrans decodes both files**: FF5 export 8 tracks / **551 notes** / 117.19 BPM / 5,758 ticks; FF6 export
+  8 tracks / **552 notes** (the +1 is the counted-loop-exempt track, 51 vs 50 — identical to the pre-fix
+  export, so no regression) / 5,782 ticks. The same-game controls also resume correctly: FF5 snapshot→writer
+  8 tracks/1,600 notes with 8/8 voices on the base library's SRCN 32–40, FF6 ROM→writer 8 tracks/520 notes
+  with 8/8 voices. `tests/spc_output_driver.cpp` asserts each writer's loader address (FF4 `$1530`,
+  FF5 `$0DA8`, FF6 `$0A3F`), and ff5/ff6 export tests assert the loader body in ARAM and the allowed
+  zero-page start flags.
+
+### 7.8 What round 2 does NOT claim
+
+* **FF5/FF6 parity is landed for the `.spc` start state and the loop** (§7.7): loaders at `$0DA8`/`$0A3F`,
+  V3 `$F0/$F1` and V4 `$F6` loops, Mesen pointer tables and VGMTrans counts in that section.
+* **FF5's cartridge-import sample transplant still refuses in the shell path** (independent of the PC fix,
+  which is verified through the snapshot→writer control): "the target base snapshot cannot take a
+  transplanted bank: its sample directory names no BRR stream in the range it trusts". Named, not worked
+  around.
+* **The VGMTrans MIDI of a CONSOLIDATED export measures 647 notes against the sequencer's 599**, while the
+  non-consolidated export measures exactly 551. The file is right by our own decoder (599/599 per track) and
+  the loop is in the right place (`$E0 0` before the event at tick 770, `$F0` at 5,760, no `$F1`); the
+  difference is VGMTrans's loop handling of these streams past the model's end (its extra notes all sit at
+  ticks 5,808–6,334). Two real defects found on the way were fixed: the writer emitted an unreachable `$F1`
+  after the closing `$F0` (removed — a real looping FF4 track never reaches `$F1`), and a merged source
+  event's byte offset could be mistaken for the destination's loop point (now cleared, so consolidated
+  tracks write `$E0 0` at tick 770 rather than tick 0). The residual 48-note difference in VGMTrans's MIDI
+  is stated rather than hidden; the non-consolidated export is the artifact that measures clean in VGMTrans.
+  **Absolute per-articulation tuning is settled for FF4** (§7.4): Kref = 69, hybrid tuning-byte/resample,
   sounding error ≤4 cents per slot in Mesen. **FF5/FF6 absolute pitch is not done**: their drivers read
   their own per-slot tuning words from the snapshot and the writers do not write them, so the transcode
   leaves FF5/FF6 at the 32 kHz natural-rate behaviour and says so ("FF5/FF6 natural-rate key NOT

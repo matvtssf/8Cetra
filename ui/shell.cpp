@@ -14108,14 +14108,6 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
           out.push_back("convert consolidate: FAIL - export: " + exportError.toStdString());
           ok = false;
         } else {
-          // THE WRITER'S OWN LOOP LINES, quoted so the consolidated loop points can be compared with the
-          // model's (a wrong $E0 position is silently a different loop, and VGMTrans shows it as repeated
-          // notes after the loop end).
-          for (const std::string& detail : psfExportDetail_) {
-            if (detail.find("playback loop") != std::string::npos) {
-              out.push_back("convert consolidate: " + detail);
-            }
-          }
           std::vector<std::uint8_t> bytes;
           if (!akseq::play::readFileBytes(spcPath.string(), bytes) ||
               bytes.size() != akseq::codec::snes::kSpcSnapshotSize) {
@@ -20188,3 +20180,4 @@ DebugSeam* makeShellDebugSeam(void* mainWindow) {
 }
 
 }  // namespace akseq::mcp
+

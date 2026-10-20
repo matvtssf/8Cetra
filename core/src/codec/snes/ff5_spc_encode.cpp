@@ -2,7 +2,10 @@
 //
 // THE RULE (docs/87 section 1, snes_spc.h): the exported file is THE USER'S OWN UNEDITED SNAPSHOT with
 // the song's own bytes replaced. The base's driver image, lookup tables, sample bank, sample directory,
-// zero page and PC/register block are copied byte for byte; this file writes
+// zero page and SPC700 register block are copied byte for byte, EXCEPT the container's PC (offsets
+// 0x25/0x26) and the three zero-page start-path flags this writer forces so that the driver's own
+// start-song body runs from tick 0 instead of resuming the base song's mid-song state (see the song-start
+// block below: ARAM $0DA8, `dp $04` bit 3, `dp $C1`, `dp $EB/$EC`); this file writes
 //
 //   * the song's sequence bytes into the base's own song region (ARAM $1C14 — every one of the 67 FF5
 //     songs in `kFf5RomSongs[]` names ARAM `$1C00` as its base, so the data always starts at `$1C14`);
@@ -44,6 +47,13 @@
 //                         an annotation and is not re-emitted (re-emitting the source count would play
 //                         the already-unrolled music twice; FF5 cannot write "loop exactly once"
 //                         because `$F0 0` means for ever).
+//                         THE LOOP OPCODES ARE NOT FF4'S. V3 (FF5) spells them `$F0 n` LoopStart
+//                         (n = extra passes - 1; 0 = for ever), `$F1` LoopEnd, `$F9 count,u16` LoopBreak
+//                         and `$F2` End (docs/44 section 4.4/4.5 and the handler table at ARAM $182B).
+//                         FF4 (V1) spells the same three ideas `$E0`, `$F0`, `$F1`. Writing FF4's bytes
+//                         into an FF5 stream would be a different command (FF5 `$E0` is pitch-mod on),
+//                         which is why this file names its own opcodes and the Mesen proof below
+//                         checks playback, not just the bytes.
 //   tempo                 `ff5PeriodForTempoOperand` is inverted by searching the 1..255 operand space
 //                         for the operand whose period equals the model's (exact for every unedited
 //                         model; nearest otherwise, with the approximation named).
@@ -150,9 +160,142 @@ constexpr std::uint8_t kRestClassMinOpcode =
   return std::string(buffer);
 }
 
+// A failed `base::Result<T>` for the finder below, in the same shape the FF4 writer's `failCode` uses.
+template <class T>
+[[nodiscard]] base::Result<T> failCode(base::Code code, std::string detail) {
+  base::Result<T> failed{};
+  failed.error.code = code;
+  failed.error.detail = std::move(detail);
+  return failed;
+}
+
+// =====================================================================================================
+// THE SONG START: THE DRIVER'S OWN "START SONG" COMMAND BODY, LOCATED BY ITS OWN BYTES
+// =====================================================================================================
+//
+// THE DEFECT THIS FIXES (the FF5 half of the user's scenario-1 report; the FF4 half is the block comment
+// in `ff4_spc_encode.cpp`). A `.spc` restores ARAM, the DSP registers and the SPC700's PC/stack, and then
+// the driver resumes whatever the captured program counter was doing. The supplied FF5 base snapshot was
+// captured MID-SONG: its PC (`$02A1`, 61 of the 68 FF5 snapshots in this tree) is the closing `DBNZ` of
+// the DSP-mirror refresh loop, so the driver carries on from the BASE song's runtime track cursors
+// (`dp $0C + 2t`), its active-voice mask (`dp $B9`) and its per-track state. Replacing the song bytes and
+// those cursors without resetting the state makes each track read from a mid-command offset of a
+// different song's stream - the same class of defect the FF4 round measured (6 of 8 pointers outside
+// their own span, two tracks ended). The Mesen before/after table is in the round record.
+//
+// THE FIX IS THE DRIVER'S OWN CODE, NOT A NEW ROUTINE. FF5's command dispatcher (`$0D68`) jumps to
+// ARAM `$0DA8` when the main CPU sends a start-song command (`X == 1` or `X == 3` in A; see
+// `scratch/ff5/driver/ff5_driver.asm`, generated from the byte-identical driver region of all 68
+// snapshots). That body is FF5's equivalent of the FF4 `$1530` loader and it does exactly what a start
+// needs, in this order:
+//
+//   $0DA8  `MOV A,#$FF / MOV Y,#$5C / CALL $0655`   key every voice off (KOFF)
+//   $0DAF  `MOV $F1,#$00 / MOV $FA,#$40 / MOV $F1,#$01`  stop the timers, aim timer 0, start it
+//   $0DB8  wait for timer 0's output (`$FD`) once, then restore timer 0's target (`$FA = $24`)
+//   $0DC7  `CALL $12DB`   the CPU-parameter dispatcher; with no main CPU it reads port `$F5` (0 after a
+//                         `.spc` restore) and returns immediately
+//   $0DCA  `CMP $C1,#$03` if this were a RESUME command it copies the paused state; a START skips it
+//   $0DD4  clear the masks, the fades, the loop levels, the echo shadows and the tempo state
+//   $0E37  the LOAD branch: `BBC $04.3,$0E3D` (the "restart without reloading" bit selects the other half)
+//   $0E3D  `CMP $EB,$EC`  a different song id is what forces the reload
+//   $0E47  copy the eight header words at `$1C02..` into `dp $0C..$1B`, compute the relocation base
+//          `dp $06/$07 = $1C14 - headerBase`, then for each pointer != the header's end word:
+//          set that track's bit in the active mask `$B9`, relocate the pointer, and call `$0EBA` to clear
+//          that track's loop/GAIN/tie/LFO state (`MOV $5C+X,A`, `$0120+X`, `$FB80+X`, ... `$3C+X = 1`).
+//   $0E8A  write the song's start parameters (volume/pan ramps) through `$1014`
+//   $0EB2  `MOV X,#$FF / MOV SP,X / MOV A,$FD / JMP $028C`  reset the stack and enter the music loop.
+//
+// So the only container field this writer has to change is the SPC700 PC: the loader does not `RET` to a
+// captured continuation (it sets `SP = $FF` itself and jumps to the main loop), which is why - unlike
+// FF4 - there is no stack-continuation requirement here. SP, the other captured registers and the stack
+// are left untouched.
+//
+// THE LOADER CANNOT BE ENTERED BLIND, and this writer refuses rather than guesses. The two byte blocks
+// below are the start body's opening and the header-load loop; the load loop is at `$0E47`, exactly
+// `$0E47 - $0DA8 = 0x9F` bytes after the entry (measured on ARAM `$0200..$18FF` of every FF5 snapshot:
+// the driver image is byte-identical across the corpus, docs/44 section 2.5). The finder requires BOTH
+// blocks at that exact distance, so a snapshot that is not this driver is named instead of redirected.
+constexpr std::uint16_t kFf5SongStartLoadOffset = 0x0E47u - 0x0DA8u;  // 0x9F
+constexpr std::array<std::uint8_t, 16> kFf5SongStartPattern = {
+    0xE8, 0xFF, 0x8D, 0x5C, 0x3F, 0x55, 0x06, 0x8F, 0x00, 0xF1, 0x8F, 0x40, 0xFA, 0x8F, 0x01, 0xF1};
+constexpr std::array<std::uint8_t, 16> kFf5SongLoadPattern = {
+    0xCD, 0x10, 0xF5, 0x01, 0x1C, 0xD4, 0x0B, 0x1D, 0xD0, 0xF8, 0xE5, 0x00, 0x1C, 0xC4, 0x06, 0xE5};
+
+struct Ff5SongStart {
+  std::uint16_t entry = 0;   // ARAM $0DA8: the start-song command body
+  std::uint16_t loader = 0;  // ARAM $0E47: the header-load loop the body reaches
+};
+
+[[nodiscard]] base::Result<Ff5SongStart> findFf5SongStartLoader(
+    std::span<const std::uint8_t> aram) {
+  for (std::size_t at = 0x0200; at + kFf5SongStartLoadOffset + kFf5SongLoadPattern.size() <= 0x1900;
+       ++at) {
+    if (!std::equal(kFf5SongStartPattern.begin(), kFf5SongStartPattern.end(), aram.begin() + at)) {
+      continue;
+    }
+    const std::size_t load = at + kFf5SongStartLoadOffset;
+    if (std::equal(kFf5SongLoadPattern.begin(), kFf5SongLoadPattern.end(), aram.begin() + load)) {
+      return {Ff5SongStart{static_cast<std::uint16_t>(at), static_cast<std::uint16_t>(load)}, {}};
+    }
+  }
+  return failCode<Ff5SongStart>(
+      base::Code::UnsupportedVersion,
+      "the base snapshot does not carry the FF5 driver's start-song command body (the 16-byte block at "
+      "ARAM $0DA8 that keys the voices off, arms timer 0 and clears the per-track state, followed at "
+      "+$9F by the header-load loop that reads the eight pointers at $1C02 into dp $0C..$1B). A `.spc` "
+      "resumes the APU at its stored PC, which in a captured snapshot is mid-song, so without this block "
+      "the export cannot make the driver start the exported song and this writer will not guess.");
+}
+
+// THE ZERO-PAGE FLAGS THE START BODY READS, MADE DETERMINISTIC. The body branches on three pieces of
+// state that a captured snapshot carries from the BASE song; the writer forces each to the value a
+// start-new-song command would have:
+//   * `dp $C1`  the command byte. `$0DCA` treats 3 as RESUME: it copies the paused state and then makes
+//               `$EB == $EC`, which would send `$0E3D` down the "same song, no reload" path. A start is
+//               command 1, so a base carrying 3 is changed to 1 (and reported).
+//   * `dp $04`  bit 3 selects "restart without reloading" at `$0E37`. A start clears it.
+//   * `dp $EB/$EC`  the song ids. `$EC` is set from `dp $C2` by the body; `$EB` is the snapshot's own
+//               song id. The reload happens only when they differ, so an equal pair is split (the ids are
+//               only compared, and the loader has no other use for them).
+// The rest of the zero page is left as the snapshot carried it: the body clears the per-track state it
+// owns and the start parameters it reads (`dp $C2..$C4`) are the base song's own start command, which is
+// a real start's values rather than an invented default.
+struct Ff5StartStatePatch {
+  bool patched = false;
+  std::string detail;
+};
+
+[[nodiscard]] Ff5StartStatePatch forceFf5StartPath(SpcSnapshot& out) {
+  Ff5StartStatePatch patch;
+  const auto append = [&patch](const std::string& item) {
+    if (!patch.detail.empty()) patch.detail += "; ";
+    patch.detail += item;
+    patch.patched = true;
+  };
+  const std::uint8_t command = out.readAram(0xC1);
+  if (command == 0x03) {
+    out.writeAram(0xC1, 0x01);
+    append("dp $C1 (the command byte, $03 = resume) was set to $01 (start) so $0DCA takes the start path");
+  }
+  const std::uint8_t flags = out.readAram(0x04);
+  if ((flags & 0x08u) != 0) {
+    out.writeAram(0x04, static_cast<std::uint8_t>(flags & ~0x08u));
+    append("dp $04 bit 3 (the restart-without-reload flag) was cleared so $0E37 takes the load branch");
+  }
+  const std::uint8_t id = out.readAram(0xEB);
+  const std::uint8_t current = out.readAram(0xEC);
+  if (id == current) {
+    const std::uint8_t different = static_cast<std::uint8_t>(current ^ 0x01u);
+    out.writeAram(0xEB, different);
+    append("dp $EB (song id) was set to $" + hex4(different) +
+           " because it equalled dp $EC ($" + hex4(current) +
+           "), which would skip the load; the pair is only compared");
+  }
+  return patch;
+}
+
 // Whether a model's `SnesEchoState` is an EXACT capture of the user's snapshot's DSP block, or a set of
 // corpus defaults reconstructed because the import path had no `.spc` register block.
-//
 // THE RULE (docs/87 section 4; the Lead's 2026-10-18 coordination decision). "Follow the unedited driver"
 // means the user's base snapshot is the authority on echo. The FF4/FF5/FF6 importers fill the state from
 // the snapshot's own DSP block and say so in `source` ("... snapshot DSP registers ..."); those are exact
@@ -302,6 +445,10 @@ struct Ff5Encoder {
   // therefore still needs the End — confusing the two let a track run on into the next track's bytes
   // (measured on `224 Fanfare 2`).
   bool tailStopsAtInfiniteWrap = false;
+  // The model's PLAYBACK LOOP translated to V3's `$F0 0`/`$F1` (see findFf5PlaybackLoop), counted so the
+  // export report names what was written and which opcodes carried it.
+  int forEverLoopsWritten_ = 0;
+  std::vector<std::string> loopReports_;
 
   // --- the low-level writers ------------------------------------------------------------------------
 
@@ -680,8 +827,18 @@ struct PlannedEvent {
   Event event;
   bool loopStart = false;  // synthetic `$F0` opening a re-compressed counted loop
   bool loopClose = false;  // synthetic `$F1` closing it
+  bool forEverStart = false;  // synthetic `$F0 0` at THE MODEL'S PLAYBACK LOOP POINT (infinite loop)
   int loopPasses = 0;      // loopStart: the FF5 operand (passes - 1); loopClose: the total pass count
   int loopPassTicks = 0;   // ticks of one pass, so the encoder's clock can advance over the repeats
+};
+
+// THE MODEL'S PLAYBACK LOOP, AS FF5 EXPRESSES IT (see `findFf5PlaybackLoop` below). `$F0 0` is V3's
+// infinite LoopStart; the track ends with `$F1` LoopEnd, which the driver takes as the back-edge.
+struct PlaybackLoop {
+  bool write = false;
+  std::size_t plannedIndex = 0;  // the planned event that starts the loop body
+  int startTick = 0;
+  std::string form;  // "live backward $EE Jump" or "baked loopPoint $xxxx"
 };
 
 // The loop structure of one model track, computed once before a byte is written.
@@ -925,9 +1082,11 @@ struct LoopPlan {
     return split.parts == 2 && split.ticks[0] == d1 && split.ticks[1] == d2;
   }
 
-  // The plan for one track: unrolled passes folded back into the driver's loop, then split lengths merged
-  // back into one ladder value. Both reductions are reported in the export report.
-  void planTrack(const Track& track, std::vector<PlannedEvent>& planned, Track& plannedTrack) {
+  // The plan for one track: unrolled passes folded back into the driver's loop, split lengths merged back
+  // into one ladder value, and the model's PLAYBACK LOOP injected as `$F0 0` + the track's `$F1` close.
+  // Both reductions are reported in the export report.
+  void planTrack(const Track& track, std::vector<PlannedEvent>& planned, Track& plannedTrack,
+                 PlaybackLoop* playbackLoop) {
     const LoopPlan plan = analyzeLoopPlan(track);
     std::vector<PlannedEvent> raw;
     raw.reserve(track.events.size());
@@ -951,6 +1110,12 @@ struct LoopPlan {
                   "unrolls it again to the same notes)",
                   static_cast<std::size_t>(compressed));
     }
+    // THE MODEL'S PLAYBACK LOOP. This is the half the FF5 bake leaves behind: it removes the model's
+    // unconditional `0xEE Jump` but keeps the decoder's own loop record (`Track::loops` +
+    // `Track::loopPoint`, the jump target's source byte offset), and the FF7-shaped PS1 model's own
+    // tracks carry a live `0xEE` only when no bake ran. Both forms are translated the way the driver
+    // spells a for-ever loop: `$F0 0` before the loop point's event, `$F1` at the track's end.
+    findFf5PlaybackLoop(track, planned, playbackLoop);
     if (planned.empty()) {
       plannedTrack.events.clear();
       return;
@@ -958,6 +1123,106 @@ struct LoopPlan {
     plannedTrack.events.clear();
     plannedTrack.events.reserve(planned.size());
     for (const PlannedEvent& item : planned) plannedTrack.events.push_back(item.event);
+  }
+
+  // THE MODEL'S PLAYBACK LOOP -> FF5 `$F0 0` / `$F1` (the same object FF4 writes as `$E0`/`$F0`; V3's
+  // bytes are different, see the file header). Two forms reach a writer:
+  //   * a LIVE backward `0xEE Jump` in the model (an unbaked FF7-shaped track);
+  //   * the BAKED form: the FF5 target bake removes the `0xEE` event but keeps `Track::loops` and
+  //     `Track::loopPoint` (the jump target's byte offset), which is what the PS1 -> FF5 convert path
+  //     hands over. `loopPoint` names the first event at/after the loop point.
+  // The rules are the FF4 writer's, and they are refused rather than guessed the same way:
+  //   * only ONE backward jump per track is translatable - V3's `$F0 0` is infinite, and the model's
+  //     counted loops are already unrolled and folded above, so a second back-edge would need a nesting
+  //     decision the model does not carry; it is left to the existing drop accounting;
+  //   * the target must be an event of the SAME track (V3 jumps are ARAM addresses inside one stream);
+  //   * a track that already carries V3's own loop markers (`0xC8`/`0xC9`/`0xCA` from an FF5 snapshot
+  //     import) is not touched: its own branch writes those, and a second opener would nest a loop.
+  void findFf5PlaybackLoop(const Track& track, std::vector<PlannedEvent>& planned,
+                           PlaybackLoop* out) const {
+    *out = PlaybackLoop{};
+    const std::vector<Event>& events = track.events;
+    for (const Event& event : events) {
+      if (event.category == Category::Loop &&
+          (event.opcode == 0xC8 || event.opcode == 0xC9 || event.opcode == 0xCA)) {
+        return;  // already FF5-shaped: written by the counted/for-ever branches
+      }
+    }
+    int candidates = 0;
+    std::uint32_t targetOffset = 0;
+    int targetTick = 0;
+    std::uint32_t sourceOffset = 0;
+    std::uint32_t jumpOffset = 0;
+    bool haveJump = false;
+    for (std::size_t jump = 0; jump < events.size(); ++jump) {
+      const Event& event = events[jump];
+      if (event.opcode != 0xEE || event.category != Category::Jump) continue;
+      std::size_t target = events.size();
+      for (std::size_t index = 0; index < jump; ++index) {
+        if (events[index].offset == event.target) {
+          target = index;
+          break;
+        }
+      }
+      if (target == events.size()) continue;           // not an event of this track
+      if (events[target].tick > event.tick) continue;  // a forward branch, not the loop
+      ++candidates;
+      if (candidates == 1) {
+        targetOffset = events[target].offset;
+        targetTick = events[target].tick;
+        jumpOffset = event.offset;
+        sourceOffset = event.offset;
+        haveJump = true;
+      }
+    }
+    bool write = false;
+    std::size_t startIndex = planned.size();
+    if (candidates == 1 && haveJump) {
+      for (std::size_t index = 0; index < planned.size(); ++index) {
+        if (planned[index].event.offset >= targetOffset) {
+          startIndex = index;
+          break;
+        }
+      }
+      write = startIndex < planned.size();
+      if (write) {
+        out->form = "live backward $EE Jump at source byte offset " +
+                    hex4(static_cast<std::uint32_t>(sourceOffset));
+      }
+    } else if (candidates == 0 && track.loops) {
+      const std::uint32_t loopPoint = static_cast<std::uint32_t>(track.loopPoint);
+      if (loopPoint > 0) {
+        for (std::size_t index = 0; index < planned.size(); ++index) {
+          if (planned[index].event.offset >= loopPoint) {
+            startIndex = index;
+            break;
+          }
+        }
+        write = startIndex < planned.size();
+        if (write) {
+          out->form = "baked loop point at source byte offset " +
+                      hex4(static_cast<std::uint32_t>(loopPoint));
+        }
+      }
+    }
+    if (!write) return;
+    PlannedEvent marker;
+    marker.event = planned[startIndex].event;
+    marker.forEverStart = true;
+    planned.insert(planned.begin() + static_cast<std::ptrdiff_t>(startIndex), marker);
+    ++startIndex;
+    // The live jump itself is the closing edge: it must not be written as well (V3's `$F1` replaces it).
+    if (candidates == 1 && haveJump) {
+      for (std::size_t index = startIndex; index < planned.size(); ++index) {
+        if (planned[index].event.offset == jumpOffset) {
+          planned.erase(planned.begin() + static_cast<std::ptrdiff_t>(index));
+          break;
+        }
+      }
+    }
+    out->write = true;
+    out->plannedIndex = startIndex;
+    out->startTick = targetTick;
   }
 
   // --- one track --------------------------------------------------------------------------------------
@@ -968,10 +1233,19 @@ struct LoopPlan {
     // written once and the repeated passes the importer unrolled are not written again.
     Track plannedTrack;
     std::vector<PlannedEvent> planned;
-    planTrack(original, planned, plannedTrack);
+    PlaybackLoop playbackLoop;
+    planTrack(original, planned, plannedTrack, &playbackLoop);
     std::vector<char> synthetic(planned.size(), 0);
     for (std::size_t i = 0; i < planned.size(); ++i) {
       if (planned[i].loopStart || planned[i].loopClose) synthetic[i] = 1;
+    }
+    if (playbackLoop.write) {
+      ++forEverLoopsWritten_;
+      loopReports_.push_back(
+          "the model's playback loop (" + playbackLoop.form + ") was written as FF5 $F0 0 (LoopStart, "
+          "count 0 = for ever) immediately before the event at tick " +
+          dec(playbackLoop.startTick) + " and $F1 (LoopEnd) at the end of the track - V3's loop opcodes "
+          "are $F0/$F1/$F9 (docs/44 section 4.4), not FF4's $E0/$F0/$F1");
     }
 
     TrackState state;
@@ -1008,6 +1282,15 @@ struct LoopPlan {
     std::vector<OpenLoop> compressedLoops;
 
     for (std::size_t i = 0; i < planned.size(); ++i) {
+      // THE MODEL'S PLAYBACK LOOP: `$F0 0` (V3 LoopStart, count 0 = for ever) goes immediately before the
+      // loop-point event's bytes. Any silence that precedes it belongs to the intro and is written first,
+      // so it is not replayed on every pass.
+      if (planned[i].forEverStart) {
+        advanceTo(buffer, state, planned[i].event.tick);
+        command(buffer, 0xF0, {0});
+        state.octaveStated = false;
+        continue;
+      }
       if (planned[i].loopStart) {
         command(buffer, 0xF0, {static_cast<std::uint8_t>(planned[i].loopPasses)});
         // The body below is played by the driver, so its FIRST pitch note must state its octave rather
@@ -1116,6 +1399,13 @@ struct LoopPlan {
 
     // The track terminator. An End after the driver's for-ever wrap is unreachable, so it is omitted
     // there; a COUNTED loop's close falls through and still needs it.
+    //
+    // THE MODEL'S PLAYBACK LOOP closes here with V3's own back-edge: `$F1` (LoopEnd) on the outermost
+    // infinite `$F0 0` makes the driver jump back to the loop point, which is what the model's loop does.
+    if (!tailStopsAtInfiniteWrap && playbackLoop.write) {
+      command(buffer, 0xF1, {});
+      tailStopsAtInfiniteWrap = true;
+    }
     if (!tailStopsAtInfiniteWrap) command(buffer, 0xF2, {});
     tailStopsAtInfiniteWrap = false;
 
@@ -1551,6 +1841,15 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
       documented.size() == durations.size() &&
       std::equal(documented.begin(), documented.end(), durations.begin());
 
+  // 2b. THE SONG-START LOADER (see the block comment above `findFf5SongStartLoader`). A `.spc` resumes
+  //     the APU at its stored PC, and the base snapshots are captured mid-song; the writer therefore
+  //     redirects the container's PC into the driver's own start-song command body. The routine is
+  //     located from its own bytes and the export REFUSES if it is absent rather than redirecting into
+  //     whatever a different snapshot happens to contain at $0DA8.
+  const base::Result<Ff5SongStart> songStart =
+      findFf5SongStartLoader(std::span<const std::uint8_t>(spc.aram));
+  if (!songStart.ok()) return {SpcExportResult{}, songStart.error};
+
   int tracksWritten = 0;
   const int trackCount = static_cast<int>(sequence.tracks.size());
   const int writable = std::min(trackCount, std::min(maxTracks, kFf5TrackCount));
@@ -1720,6 +2019,32 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
     out.writeAram(static_cast<std::uint16_t>(kFf5TempoDp - 1u), 0x00);
   }
 
+  // 5b. THE SONG START: point the restored SPC700 at the driver's own start-song command body (see the
+  //     block comment above findFf5SongStartLoader). The base's captured PC is where the dumper caught the
+  //     driver in the BASE song's DSP-mirror refresh loop; entering the start body instead makes it key
+  //     every voice off, arm timer 0, read the eight exported pointers at $1C02 into dp $0C..$1B, set the
+  //     active mask from the header, clear the per-track loop/GAIN/tie/LFO state, write the start
+  //     parameters and enter the music loop. Only the container's PC and the three start-path flag bytes
+  //     change; SP, the other captured registers, the stack, the driver image and every sample byte are
+  //     the base's (the loader sets SP = $FF itself, so - unlike FF4 - no captured continuation is needed).
+  out.setPc(songStart.value.entry);
+  const Ff5StartStatePatch startPatch = forceFf5StartPath(out);
+  std::vector<std::string> startDiagnostics;
+  {
+    std::string startLine =
+        "FF5 song start: the driver's own start-song command body is at ARAM " +
+        hex4(songStart.value.entry) + " (its header-load loop is at " + hex4(songStart.value.loader) +
+        "). The exported container's SPC700 PC (SPC header offsets 0x25/0x26) is set to it, was " +
+        hex4(spc.pc) + ", so the driver resets its mid-song state and starts the exported song from tick "
+        "0 instead of resuming the base snapshot's runtime track cursors (dp $0C+2t), active mask (dp "
+        "$B9) and per-track state. The body sets SP = $FF and jumps to the music loop, so no captured "
+        "caller is needed; SP, the registers and the stack are left untouched.";
+    if (startPatch.patched) {
+      startLine += " Start-path flags forced: " + startPatch.detail + ".";
+    }
+    startDiagnostics.push_back(std::move(startLine));
+  }
+
   // 6. THE ECHO REGISTERS. `SnesEchoState` is the S-DSP's own vocabulary (docs/87 section 4). It is
   //    written ONLY when it is an exact capture of a snapshot's DSP block (`echoStateIsSnapshotDerived`);
   //    a state reconstructed from corpus defaults (the ROM-import converters) is NOT written over the
@@ -1797,6 +2122,39 @@ base::Result<SpcExportResult> Ff5Encoder::run() {
     droppedEvents += count;
   }
   result.droppedEvents = static_cast<int>(droppedEvents);
+
+  for (std::string& line : startDiagnostics) result.diagnostics.push_back(std::move(line));
+  // THE LOOP THE EXPORT ACTUALLY CARRIES, named with V3's own opcodes. A reviewer must not have to
+  // assume the model's loop survived the target bake; the file says which loop was written and that the
+  // bytes are FF5's ($F0/$F1), not FF4's ($E0/$F0).
+  for (const std::string& line : loopReports_) result.diagnostics.push_back(line);
+  {
+    // THE MODEL'S OWN LOOP EVENTS, named with V3's opcodes: `$F0 n` LoopStart / `$F1` LoopEnd / `$F9`
+    // LoopBreak / `$F2` End, which are NOT FF4's `$E0/$F0/$F1` (docs/44 section 4.4, the handler table
+    // at ARAM $182B). A counted loop the importer unrolled is folded back to `$F0 <count>` + `$F1`; an
+    // infinite one is written as `$F0 0` + `$F1`; a `$F9`/`$FA` combination is carried as its own
+    // command. The line is always emitted so the report says which loop vocabulary the file uses even
+    // when the model has no loop at all.
+    int modelLoopEvents = 0;
+    for (const Track& track : sequence.tracks) {
+      for (const Event& event : track.events) {
+        if (event.category == Category::Loop) ++modelLoopEvents;
+      }
+    }
+    std::string loopLine =
+        "FF5 loop/branch vocabulary: V3 writes loops as $F0 <count> LoopStart / $F1 LoopEnd / $F9 "
+        "count,u16 LoopBreak and ends a track with $F2; FF4's $E0/$F0/$F1 are different V3 commands, so "
+        "this file never uses them";
+    if (modelLoopEvents > 0) {
+      loopLine += ". The model carries " + dec(modelLoopEvents) +
+                  " loop event(s): a counted bracket the importer unrolled is folded to $F0 <count> + "
+                  "$F1 during planning (reported above when folded), and an infinite bracket is written "
+                  "as $F0 0 + $F1; the exported .spc's playback loop is the driver's own back-edge";
+    } else {
+      loopLine += ". The model names no loop event, so the written tracks play once and end with $F2";
+    }
+    result.diagnostics.push_back(std::move(loopLine));
+  }
 
   result.diagnostics.push_back(
       "FF5 output: the base snapshot's driver (probe: " + probe.reason +

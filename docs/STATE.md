@@ -362,3 +362,23 @@ on the fixed export: 8 tracks / 551 notes / 1,325 events / 5,758 ticks / 117.19 
 note-identical. Named limits: FF5/FF6 start-state/loop parity in progress; absolute per-articulation tuning
 needs a transcode seam; model echo needs the driver's zero-page shadows; the FF4 bake's "jump dropped"
 diagnostic is pessimistic now the loop is restored; "preview notes on the timeline" was not reproduced.
+
+**Round 2 addendum (same night): FF5/FF6 parity + absolute pitch + the consolidated-export loop.** FF5 and FF6
+exported `.spc` files had the same mid-song-resume defect as FF4, and their writers now enter their own
+drivers' start-song entries: FF5 **ARAM $0DA8** (header-load loop at +$9F) with the three start-path
+zero-page flags forced, FF6 **ARAM $0A3F** (sequence-init at +$84) with dp $C4/dp $C6 start flags forced and
+the echo routing left to each track's $D4. FF5 also gained a real V3 loop translation (`$F0 0` + `$F1`, or a
+live backward 0xEE) and FF6's V4 `$F6` back-edge was verified. Mesen before/after: FF5 silent with 0/8 voices
+mid-state -> 8/8 live pointers inside their spans for ~11 s, voices 4/8, SRCN 10-16 on the transcode slots,
+loop wrap; FF6 1/8 then 0/8 pointers and churning ARAM -> 8/8 inside spans, voices 2/8, SRCN 12/14, wrap via
+$F6. VGMTrans decodes both: FF5 8/551 notes, FF6 8/552 (counted-loop +1, same as pre-fix). FF4 absolute pitch
+was measured and fixed too: driver natural-rate key Kref = 69 (two-note octave measurement 2,435/4,870),
+nine used slots' source unities 50.01/39.21/67.09/74.08/39.19/60/72/72/72, hybrid per-slot tuning byte +
+resample, bytes written into $FF00+operand, Mesen sounding-pitch error <=4 cents on all nine slots
+(artifact scratch/exp_conv_pitch3.spc sha256 E66622CC...37B2C6). Two consolidated-export loop defects found and
+fixed: unreachable `$F1` after the closing `$F0` removed, and merged events' byte offsets cleared so the writer
+writes `$E0 0` at tick 770 (not tick 0). Named limit: VGMTrans's MIDI of the consolidated export still
+measures 647 notes against the sequencer's 599 (extra notes at ticks 5,808-6,334; file correct by our decoder,
+non-consolidated export measures 551/551). Final gates on the canonical build: ctest **127/127**,
+selftests_all **12/12** (incl. ui-strings en+ja), dist package rebuilt and `dist\8Cetra\8Cetra.exe
+--selftest-convert` PASS.

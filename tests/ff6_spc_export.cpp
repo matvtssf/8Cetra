@@ -81,6 +81,13 @@ std::vector<std::uint8_t> readFile(const std::string& path) {
                                    std::istreambuf_iterator<char>());
 }
 
+// Two uppercase hex digits, for messages about single zero-page bytes.
+std::string hexByte(std::uint8_t value) {
+  char buffer[4];
+  std::snprintf(buffer, sizeof(buffer), "%02X", static_cast<unsigned>(value));
+  return std::string(buffer);
+}
+
 // The fixture mapping documented above, in one place. `generatedIndex` is the index into
 // `kFf6RomSongs`; the snapshot name is the title's first token.
 std::string snapshotNameFor(std::size_t generatedIndex) {
@@ -381,12 +388,37 @@ int main() {
     const std::span<const std::uint8_t> aramBase = base.aram();
     const std::span<const std::uint8_t> aramOut = exportedSnapshot.aram();
     std::size_t differingBelowHeader = 0;
+    std::vector<std::uint32_t> differingZeroPage;
     for (std::uint32_t a = 0; a < baseProbe.headerAram; ++a) {
-      if (aramBase[a] != aramOut[a]) ++differingBelowHeader;
+      if (aramBase[a] == aramOut[a]) continue;
+      // THE SONG-START FLAGS (the FF4 round's PC-redirect rule, applied to V4). The export redirects the
+      // container's PC into the driver's own song-reload routine at ARAM $0A3F, and that routine's reload
+      // path is selected by two pieces of the base song's zero page: `dp $C4` (which of the header's two
+      // pointer sets is copied; $10/$20 is the writer's own mirrored set) and `dp $C6 != dp $C7` (the
+      // requested/current song ids: equal takes the warm-restart path). Those three bytes may be forced,
+      // and the assertions below say exactly what they must read; every other byte below the header must
+      // still be the base's.
+      if (a == 0xC4u || a == 0xC6u || a == 0xC7u) {
+        differingZeroPage.push_back(a);
+        continue;
+      }
+      ++differingBelowHeader;
     }
     Check(differingBelowHeader == 0,
           "everything below the song header (driver image, tables, zero page, sample directory) is "
-          "byte-identical (" + std::to_string(differingBelowHeader) + " differing byte(s))");
+          "byte-identical apart from the two song-start flags (" +
+              std::to_string(differingBelowHeader) + " differing byte(s))");
+    Check(aramOut[0xC4] == 0x10 || aramOut[0xC4] == 0x20,
+          "dp $C4 names one of the V4 header's two pointer sets ($10 or $20, got $" +
+              hexByte(aramOut[0xC4]) + ")");
+    Check(aramOut[0xC6] != aramOut[0xC7],
+          "dp $C6 and dp $C7 differ (the reload path is taken, got $" + hexByte(aramOut[0xC6]) +
+              " vs $" + hexByte(aramOut[0xC7]) + ")");
+    for (const std::uint32_t forced : differingZeroPage) {
+      std::printf("  note  the start path forced dp $%02X (base $%02X -> export $%02X)\n",
+                  static_cast<unsigned>(forced), static_cast<unsigned>(aramBase[forced]),
+                  static_cast<unsigned>(aramOut[forced]));
+    }
     const std::uint32_t baseRegionEnd = baseProbe.trackRegionAram + baseProbe.span;
     const std::uint32_t outRegionEnd = exportedProbe.trackRegionAram + exportedProbe.span;
     const std::uint32_t firstFree = std::max(baseRegionEnd, outRegionEnd);
@@ -431,14 +463,38 @@ int main() {
     }
     Check(namedKept, "the report says the model's echo is corpus defaults and the base's block was kept");
     // The container header: PC and the SPC700 registers; the ID666 title is the writer's.
+    //
+    // THE PC IS THE START-SONG LOADER, deliberately not the base's. A `.spc` resumes the APU at the PC
+    // the file stores, and the base snapshot's PC is mid-song (the register-refresh loop), which is why
+    // the export redirects it into the driver's own song-reload routine at ARAM $0A3F (the same rule the
+    // FF4 writer applies with its $1530 loader). The address is asserted here as a measured fact about
+    // the FF6 driver image, not read back from the writer.
+    Check(exportedSnapshot.pc() == 0x0A3Fu,
+          "the exported SPC700 PC is the driver's song-reload routine ($0A3F, got $" +
+              hexByte(static_cast<std::uint8_t>(exportedSnapshot.pc() >> 8)) +
+              hexByte(static_cast<std::uint8_t>(exportedSnapshot.pc() & 0xFF)) + ")");
+    Check(exportedSnapshot.pc() != base.pc(),
+          "the exported PC is not the base snapshot's mid-song PC ($" +
+              hexByte(static_cast<std::uint8_t>(base.pc() >> 8)) +
+              hexByte(static_cast<std::uint8_t>(base.pc() & 0xFF)) + ")");
     bool headerPreserved = true;
     for (std::size_t b = 0; b < 0x2E && headerPreserved; ++b) {
+      if (b == 0x25 || b == 0x26) continue;  // the redirected PC (offset 0x25/0x26)
       if (snapshotBytes[b] != exportedBytes[b]) headerPreserved = false;
     }
     for (std::size_t b = 0x4E; b < 0x100 && headerPreserved; ++b) {
       if (snapshotBytes[b] != exportedBytes[b]) headerPreserved = false;
     }
-    Check(headerPreserved, "the container header is the base's except the ID666 title field");
+    Check(headerPreserved,
+          "the container header is the base's except the redirected PC and the ID666 title field");
+    bool namedStart = false;
+    for (const std::string& line : exportResult.diagnostics) {
+      if (line.find("FF6 song start") != std::string::npos &&
+          line.find("0A3F") != std::string::npos) {
+        namedStart = true;
+      }
+    }
+    Check(namedStart, "the report names the song-reload routine and the PC it wrote (ARAM $0A3F)");
     Check(exportedSnapshot.title() == options.title,
           "the ID666 title is the caller's (\"" + exportedSnapshot.title() + "\")");
   }

@@ -98,6 +98,124 @@ std::string hex16(std::uint32_t value) {
   return std::string(buf);
 }
 
+// =====================================================================================================
+// THE SONG START: THE DRIVER'S OWN SONG-RELOAD ROUTINE, LOCATED BY ITS OWN BYTES
+// =====================================================================================================
+//
+// THE DEFECT THIS FIXES (the FF6 half of the user's scenario-1 report; the FF4 half is the block comment
+// in `ff4_spc_encode.cpp`, the FF5 half in `ff5_spc_encode.cpp`). A `.spc` restores ARAM, the DSP
+// registers and the SPC700's PC/stack, and then the driver resumes whatever the captured program counter
+// was doing. The supplied FF6 base snapshot was captured MID-SONG: its PC (`$0291`, 135 of the 166 FF6
+// snapshots in this tree) is the closing `DBNZ` of the register-refresh loop, so the driver carries on
+// from the BASE song's runtime track cursors (`dp $02 + 2t`), its active mask (`dp $52`) and its
+// per-track state. Replacing the song bytes without resetting that state makes each track read from a
+// mid-command offset of a different song's stream - FF7 999 Unused's converted export measured 3 of 8
+// track pointers still on the base song's values (Mesen table in the round record).
+//
+// THE FIX IS THE DRIVER'S OWN CODE, NOT A NEW ROUTINE. FF6's command receiver (`$09E1`, called by the
+// main loop at `$0272`) dispatches the start-song commands to handlers `$0A1E`/`$0A26` (the two pointer
+// sets of the V4 header); the handler body reaches ARAM `$0A3F`, which is the song-RELOAD half of the
+// driver's own start path (`scratch/ff6/C_driver.md` section 2.3, and the disassembly of the base
+// snapshot; the sequence-init routine `$0AC3` follows it). The body does exactly what a start needs:
+//
+//   $0A3F  clears the fade counters `dp $83/$84`, the echo-shadow copy flags `$86/$85` and `$D9/$DD`
+//   $0A48  / $0A4C  compare the requested and current song ids (`dp $C6` vs `dp $C7`): different -> reload
+//   $0A92  clear the active mask `dp $52`, the NON/PMON shadows (`$53,$55,$57`), the gate bits and the
+//          tempo/fade accumulators, and set the driver's per-song defaults (`$46 = 1`, `$47 = $FF`,
+//          `$51 = $FF`)
+//   $0AB6  copy the sixteen header bytes at `$1C03 + dp $C4` down into `dp $02..$11` (`dp $C4 = $10`
+//          selects the header's FIRST eight pointer words at `$1C04`, `$20` selects the second set at
+//          `$1C14`; the writer makes both sets identical, so either is the exported song)
+//   $0AC3  `dp $00/$01 = $1C24 - header.D` (the ARAM relocation delta), `dp $98 = header.E`
+//   $0AE2  per track: a pointer equal to E is NULL; otherwise set that voice's bit in the active mask
+//          (`OR $52,$8F`), relocate the pointer (`ADDW YA,$00`) and call `$0B12` to clear the track's
+//          loop level, vibrato/tremolo/pan-LFO state, tuning and duration (`MOV $25+X,#1`).
+//   $0B05  `MOV SP,#$FF / MOV A,$FD / JMP $0272`  reset the stack and enter the main loop.
+//
+// So the only container field this writer changes for the start is the SPC700 PC: the reload routine does
+// not `RET` to a captured continuation (it resets `SP` and jumps to the main loop), so - unlike FF4 -
+// there is no stack-continuation requirement. SP, the other captured registers and the stack are the
+// base's.
+//
+// WHY `$0A3F` AND NOT THE COMMAND HANDLER AT `$0A1E`: the handler's first half (`$0A29-$0A3C`) keys
+// every voice off and writes zero to the DSP's EON/EFB/EVOL registers - session housekeeping for a command
+// arriving while music plays, and it would overwrite the S-DSP echo block this writer just wrote from the
+// song's own model. Entering at the reload half keeps the file's own DSP registers and still performs the
+// full state reset that makes the exported song start at tick 0 (measured in Mesen after the fix).
+//
+// THE ROUTINE CANNOT BE ENTERED BLIND. The two byte blocks below are the reload body's opening and the
+// sequence-init routine that follows it; `$0AC3 - $0A3F = 0x84`. The finder requires BOTH at that exact
+// distance, so a snapshot that is not this driver is named instead of redirected.
+constexpr std::uint16_t kFf6SongLoadOffset = 0x0AC3u - 0x0A3Fu;  // 0x84
+constexpr std::array<std::uint8_t, 16> kFf6SongStartPattern = {
+    0xE8, 0x00, 0xFD, 0xDA, 0x83, 0xB2, 0x86, 0x72, 0x85, 0xDA, 0xD9, 0xC4, 0xDD, 0x69, 0xC7, 0xC6};
+constexpr std::array<std::uint8_t, 16> kFf6SongLoadPattern = {
+    0xE5, 0x00, 0x1C, 0xC4, 0x00, 0xE5, 0x01, 0x1C, 0xC4, 0x01, 0xE8, 0x24, 0x8D, 0x1C, 0x9A, 0x00};
+
+struct Ff6SongStart {
+  std::uint16_t entry = 0;   // ARAM $0A3F: the song-reload body
+  std::uint16_t loader = 0;  // ARAM $0AC3: the sequence-init routine it falls into
+};
+
+[[nodiscard]] base::Result<Ff6SongStart> findFf6SongStartLoader(
+    std::span<const std::uint8_t> aram) {
+  for (std::size_t at = 0x0200; at + kFf6SongLoadOffset + kFf6SongLoadPattern.size() <= 0x1A00;
+       ++at) {
+    if (!std::equal(kFf6SongStartPattern.begin(), kFf6SongStartPattern.end(), aram.begin() + at)) {
+      continue;
+    }
+    const std::size_t load = at + kFf6SongLoadOffset;
+    if (std::equal(kFf6SongLoadPattern.begin(), kFf6SongLoadPattern.end(), aram.begin() + load)) {
+      return {Ff6SongStart{static_cast<std::uint16_t>(at), static_cast<std::uint16_t>(load)}, {}};
+    }
+  }
+  return failed<Ff6SongStart>(
+      base::Code::UnsupportedVersion,
+      "the base snapshot does not carry the FF6 driver's song-reload routine (the 16-byte block at ARAM "
+      "$0A3F that clears the active mask and copies the header's eight pointers into dp $02..$11, "
+      "followed at +$84 by the sequence-init routine whose immediate is `e8 24 8d 1c`). A `.spc` resumes "
+      "the APU at its stored PC, which in a captured snapshot is mid-song, so without this block the "
+      "export cannot make the driver start the exported song and this writer will not guess.");
+}
+
+// THE ZERO-PAGE FLAGS THE RELOAD ROUTINE READS, MADE DETERMINISTIC. Two pieces of the base song's state
+// would otherwise decide whether (and from where) the export loads:
+//   * `dp $C4` is the offset of the header's pointer block inside the uploaded 0x24-byte V4 header:
+//     `$10` selects the first set (`$1C04..$1C13`), `$20` the second (`$1C14..$1C23`). This writer
+//     mirrors both sets, so a base carrying either is fine; any other value is set to `$10` and reported.
+//   * `dp $C6` vs `dp $C7` are the requested and current song ids. The reload half only reloads when they
+//     DIFFER; an equal pair is split (they are only compared) so the export always starts from its own
+//     header. This is the same class of guard the FF5 writer applies to `dp $EB/$EC`.
+struct Ff6StartStatePatch {
+  bool patched = false;
+  std::string detail;
+};
+
+[[nodiscard]] Ff6StartStatePatch forceFf6StartPath(SpcSnapshot& out) {
+  Ff6StartStatePatch patch;
+  const auto append = [&patch](const std::string& item) {
+    if (!patch.detail.empty()) patch.detail += "; ";
+    patch.detail += item;
+    patch.patched = true;
+  };
+  const std::uint8_t pointerSet = out.readAram(0xC4);
+  if (pointerSet != 0x10 && pointerSet != 0x20) {
+    out.writeAram(0xC4, 0x10);
+    append("dp $C4 (V4 header pointer-set offset) was $" + hex16(pointerSet) +
+           ", not $10/$20; it was set to $10 (the first pointer set, which this writer mirrors)");
+  }
+  const std::uint8_t current = out.readAram(0xC6);
+  const std::uint8_t requested = out.readAram(0xC7);
+  if (current == requested) {
+    const std::uint8_t different = static_cast<std::uint8_t>(requested ^ 0x01u);
+    out.writeAram(0xC6, different);
+    append("dp $C6 (song id) was set to $" + hex16(different) +
+           " because it equalled dp $C7 ($" + hex16(requested) +
+           "), which would take the driver's warm-restart path instead of the reload");
+  }
+  return patch;
+}
+
 // THE DRIVER'S THREE STATIC TABLES, checked against the documented values. A ladder that is present
 // but whose command-length/pitch tables are NOT at the addresses the ladder implies is not the driver
 // this build knows how to read: the ladder's position fixes the driver's base, and every table's
@@ -1630,6 +1748,16 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
                                    "the model has no tracks, so there is nothing to encode");
   }
 
+  // 1b. THE SONG-START ROUTINE (see the block comment above `findFf6SongStartLoader`). A `.spc` resumes
+  //     the APU at its stored PC and the supplied snapshots are captured mid-song, so the writer
+  //     redirects the container's PC into the driver's own song-reload routine. It is located from its
+  //     own bytes and the export REFUSES if it is absent rather than redirecting into whatever a
+  //     different snapshot happens to contain at $0A3F.
+  const base::Result<Ff6SongStart> songStart = findFf6SongStartLoader(base.aram());
+  if (!songStart.ok()) {
+    return failed<SpcExportResult>(songStart.error.code, songStart.error.detail);
+  }
+
   // 2. THE TRACKS THE S-DSP CAN SOUND. Eight voices, one track each; the caller's export modal has
   //    already warned about the rest (docs/87 section 3), and this is where the cut is made.
   const int tracksToWrite =
@@ -1647,14 +1775,20 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   akseq::codec::akao::SnesEchoState convertedEcho;
   std::vector<std::string> convertedEchoDiagnostics;
   bool echoConverted = false;
-  std::uint8_t streamRoutingMask = base.dspReg(0x4D);
+  // THE STREAM'S INITIAL ROUTING IS 0, NOT THE BASE'S DSP VALUE. The song-start routine this writer now
+  // redirects the driver into (`$0A3F` -> `$0AC3`) clears the EON/NON/PMON shadows (`dp $53/$55/$57`)
+  // and copies them into the mirror cells, so every track starts with routing 0 and the stream's own
+  // `$D4`/`$D5` cues must re-establish it. Passing the base's/converted mask here would suppress each
+  // track's first `$D4` (the encoder assumes the bit is already set) and the exported file would play
+  // dry. The static DSP registers below are still written from the model - they are what a listener hears
+  // before the first command lands - and the stream's cues then agree with them.
+  std::uint8_t streamRoutingMask = 0;
   if (options.writeEchoState && !sequence.snesEcho.present) {
     const ReverbToEchoResult converted = reverbToEcho(sequence, "ff6");
     if (converted.report.songUsedReverb) {
       echoConverted = true;
       convertedEcho = converted.echo;
       convertedEchoDiagnostics = converted.diagnostics;
-      streamRoutingMask = converted.echo.routingMask;
     } else {
       convertedEchoDiagnostics.push_back(
           "echo: the model carries no S-DSP echo state and no PS1 reverb event, so the base "
@@ -1726,6 +1860,30 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
     }
     out.writeAramWord(static_cast<std::uint16_t>(header + 4 + 2 * t), pointer);
     out.writeAramWord(static_cast<std::uint16_t>(header + 20 + 2 * t), pointer);
+  }
+
+  // 6b. THE SONG START: point the restored SPC700 at the driver's own song-reload routine (see the block
+  //     comment above findFf6SongStartLoader). The base's captured PC is where the dumper caught the
+  //     driver in the BASE song's register-refresh loop; entering the reload half instead makes it clear
+  //     the base song's active mask, copy the exported header's pointers at $1C04 into dp $02..$11,
+  //     relocate them to ARAM $1C24, set each present voice's active bit and clear the per-track
+  //     loop/LFO/tuning state before entering the main loop. Only the container's PC and the two start
+  //     flags change; SP, the other captured registers, the stack and every driver/sample byte stay the
+  //     base's (the reload routine resets SP itself, so - unlike FF4 - no captured caller is needed).
+  out.setPc(songStart.value.entry);
+  const Ff6StartStatePatch startPatch = forceFf6StartPath(out);
+  std::vector<std::string> startDiagnostics;
+  {
+    std::string startLine =
+        "FF6 song start: the driver's own song-reload routine is at ARAM $" + hex16(songStart.value.entry) +
+        " (its sequence-init half is at $" + hex16(songStart.value.loader) + "). The exported container's "
+        "SPC700 PC (SPC header offsets 0x25/0x26) is set to it, was $" + hex16(base.pc()) +
+        ", so the driver clears its mid-song state and starts the exported song from tick 0 instead of "
+        "resuming the base snapshot's runtime track cursors (dp $02+2t), active mask (dp $52) and "
+        "per-track state. The routine sets SP = $FF and jumps to the main loop, so no captured caller is "
+        "needed; SP, the registers and the stack are left untouched.";
+    if (startPatch.patched) startLine += " Start-path flags forced: " + startPatch.detail + ".";
+    startDiagnostics.push_back(std::move(startLine));
   }
 
   // 7. THE CONTAINER FIELDS THE WRITER OWNS: the ID666 song title and the game field, when the caller
@@ -1836,6 +1994,7 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
 
   if (droppedTracks > 0) result.diagnostics.push_back(droppedTracksLine(droppedTracks));
   if (droppedEvents > 0) result.diagnostics.push_back(droppedEventsLine(droppedEvents));
+  for (std::string& line : startDiagnostics) result.diagnostics.push_back(std::move(line));
   for (const auto& [what, count] : drops) {
     result.diagnostics.push_back(std::to_string(count) + " x " + what);
   }
@@ -1852,8 +2011,9 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
       std::to_string(notesWritten) + " note(s), " + std::to_string(eventsWritten) +
       " V4 event(s) written into the base snapshot's song region at ARAM $1C24 (" +
       std::to_string(layout.value.span) + " of " + std::to_string(capacity) +
-      " available byte(s)); the driver image, tables, sample bank, directory, zero page, PC and SPC700 "
-      "registers are the base's, byte for byte");
+      " available byte(s)); the driver image, tables, sample bank and directory are the base's, byte "
+      "for byte, and the container's SPC700 PC is redirected to the driver's own song-reload routine "
+      "(SP and the other captured registers are the base's)");
   result.diagnostics.push_back(
       "the V4 stream never contains $FC CpuControlledJump: its destination is a bit the game CPU "
       "writes, not the file (docs/51)");
@@ -1892,6 +2052,17 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
     if (countedLoops + backEdges + jumps + loopBreaks == 0) {
       result.diagnostics.push_back(
           "the model names no loop or branch: the written tracks play once and end with $EB");
+    } else {
+      // NAME THE V4 OPCODES THE LOOPS USED. V4 (FF6) spells its control flow `$E2 n` LoopStart,
+      // `$E3` LoopEnd, `$F6 u16` Goto, `$F5 count,u16` LoopBreak and `$EB` End (docs/49 section 4);
+      // FF4 (V1) spells the same three ideas `$E0`, `$F0`, `$F1`. An FF6 stream therefore loops with
+      // `$F6`/`$E2`/`$E3`/`$F5` bytes and never with FF4's, and the in-track back-edge is the object a
+      // .spc player hears wrap (Mesen: the exported file's eight pointers return to the loop point).
+      result.diagnostics.push_back(
+          "FF6 loop/branch opcodes written: $E2/$E3 (counted LoopStart/LoopEnd), $F6 (Goto - the "
+          "in-track back-edge that carries the model's loop), $F5 (LoopBreak); V4's loop vocabulary is "
+          "these, not FF4's $E0/$F0/$F1. The start routine this writer redirects to runs each loop "
+          "from the exported header, so the loop is heard from the file's own bytes");
     }
   }
   if (echoFromModel) {

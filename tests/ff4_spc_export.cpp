@@ -6,7 +6,7 @@
 // against something independent of the encoder:
 //
 //   1. THE DRIVER SURVIVES. Every ARAM byte outside the song region is identical to the base's; the
-//      SPC700 PC/registers and the DSP block are the base's (except the echo registers when the model
+//      SPC700 registers and the DSP block are the base's (except the echo registers when the model
 //      carries SNES echo state); the base's sample bank is untouched; the exported file still probes as an
 //      FF4 header through the shared probe (`probeFf5Spc(...).looksLikeFf4Header`, akakao_snes_v3.h).
 //   2. THE SONG ROUND-TRIPS THROUGH THE PROJECT'S OWN IMPORTER. `decodeSpcToFf7(spc)` -> exportSnesSpc ->
@@ -504,12 +504,19 @@ void testRoundTrip(const std::string& path) {
   }
   AKSEQ_CHECK_EQ(sampleMismatches, std::size_t{0});
 
-  // The header's PC and SPC700 register block are the base's.
-  std::size_t headerMismatches = 0;
-  for (std::size_t offset = 0x25; offset < 0x2E; ++offset) {
-    if (spc[offset] != baseBytes[offset]) ++headerMismatches;
+  // THE SPC700 PC IS THE ONE CONTAINER FIELD THE EXPORT OWNS. A `.spc` resumes the APU at this PC, and
+  // the base's captured PC is mid-song (the RTS of the driver's DSP-write routine), so without this the
+  // driver would keep playing the base song's runtime positions instead of starting the exported song.
+  // The writer points it at the driver's own track-init loader at ARAM $1530 (present in every FF4
+  // snapshot here; it reads the eight pointers at $2000 into dp $02..$11). The OTHER captured registers
+  // (A/X/Y/P/SP) and the stack are the base's - the loader's RET returns through the base's own stack
+  // top, which the writer checks is inside the driver image instead of rewriting it.
+  AKSEQ_CHECK_EQ(static_cast<int>(spc[0x25] | (spc[0x26] << 8)), 0x1530);
+  std::size_t registerMismatches = 0;
+  for (std::size_t offset = 0x27; offset < 0x2E; ++offset) {
+    if (spc[offset] != baseBytes[offset]) ++registerMismatches;
   }
-  AKSEQ_CHECK_EQ(headerMismatches, std::size_t{0});
+  AKSEQ_CHECK_EQ(registerMismatches, std::size_t{0});
 
   // The DSP block is the base's (the model carries no SNES echo state on this path).
   std::size_t dspMismatches = 0;

@@ -113,16 +113,22 @@ void roundTrip(const std::string& driverId, const Sequence& model, const fs::pat
   check(snapshot.ok(), driverId + " output parses as a .spc");
   if (!snapshot.ok()) return;
   check(snapshot.value.title() == "round-trip", driverId + " writes the requested ID666 title");
-  // WHERE THE FILE RESUMES. A `.spc` restores the APU's PC/registers, and the supplied base snapshot was
+  // WHERE THE FILE RESUMES. A `.spc` restores the APU's PC/registers, and every supplied base snapshot was
   // captured MID-SONG, so following its PC would resume the base song's runtime track positions rather than
-  // starting the exported one (docs/90 §7.3). The FF4 writer enters the driver's own start-song loader at
-  // ARAM $1530, which reads the exported eight pointers at $2000; the loader's RET returns through the
-  // base's captured stack top, so the registers and stack stay the base's. FF5/FF6 parity is a separate
-  // workstream: until it lands those writers still follow the base's PC.
+  // starting the exported one (docs/90 §7.3/§7.7). Each writer enters its own driver's start-song entry,
+  // which reads the exported eight pointers at `$2000` (FF4) or the driver's own track array and returns
+  // through the base's captured stack top, so the other registers and the stack stay the base's:
+  //   FF4 V1  $1530  track-init half of the start-song path (docs/90 §7.3)
+  //   FF5 V3  $0DA8  the driver's start-song command body (measured in Mesen, ff56 parity round)
+  //   FF6 V4  $0A3F  the song-reload half of the start routine; its sequence init is at +$84
   const auto baseSnapshot = akseq::codec::snes::SpcSnapshot::fromBytes(baseBytes);
-  if (driverId == "ff4") {
-    check(snapshot.value.pc() == 0x1530,
-          driverId + " resumes at the driver's start-song loader ($1530), not the base's mid-song PC");
+  const std::uint16_t expectedPc = driverId == "ff4" ? 0x1530
+                                   : driverId == "ff5" ? 0x0DA8
+                                   : driverId == "ff6" ? 0x0A3F
+                                                       : baseSnapshot.value.pc();
+  if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
+    check(snapshot.value.pc() == expectedPc,
+          driverId + " resumes at its driver's start-song entry, not the base's mid-song PC");
   } else {
     check(snapshot.value.pc() == baseSnapshot.value.pc(),
           driverId + " keeps the base's PC (follows the unedited driver)");

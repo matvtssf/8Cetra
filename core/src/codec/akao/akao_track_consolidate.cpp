@@ -436,7 +436,15 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       combined.push_back(Orderable{event, program, -1, static_cast<int>(i)});
     }
     for (const PlacedEvent& placed : destination.incoming) {
-      combined.push_back(Orderable{placed.event, placed.program, placed.sourceEntry, -1});
+      // A MERGED EVENT'S BYTE OFFSET NAMES ITS OWN SOURCE TRACK, NOT THIS ONE. It is cleared so that a
+      // consumer which identifies the track's loop start by `event.offset >= Track::loopPoint` (the FF4
+      // writer's image-based fallback) can never mistake a merged event for the destination's own loop
+      // point. Measured without this: the consolidated 999 export wrote `$E0 0` before a merged event at
+      // tick 0 on tracks 1-2, so those tracks looped from the start instead of tick 770 and VGMTrans read
+      // the loop tail twice (647 notes against the sequencer's 599).
+      Event mergedEvent = placed.event;
+      mergedEvent.offset = 0;
+      combined.push_back(Orderable{mergedEvent, placed.program, placed.sourceEntry, -1});
     }
 
     // STABLE by tick: the destination's own events keep their order, and the merged events keep the order

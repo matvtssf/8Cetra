@@ -1824,6 +1824,21 @@ void TrackEncoder::encode(const akao::Track& track) {
     // END terminates the V1 track (F1). A model can carry variants; the category decides.
     if (event.category == akao::Category::End || event.opcode == 0xA0) {
       advanceTo(event.tick);
+      if (loopTranslation_ && loopStartEmitted_ && !terminated_) {
+        // THE MODEL'S OWN End AFTER ITS PLAYBACK LOOP IS UNREACHABLE ON FF4. `$F0` returns to the `$E0 0`,
+        // so nothing after it executes: a real looping FF4 track has no `$F1` (docs/24 Section 2.1), and
+        // VGMTrans decodes bytes placed after `$F0` as if they were a continuation - measured on the
+        // CONSOLIDATED 999 export: `F0 F1` at the end of all eight tracks made VGMTrans read 647 notes
+        // against the sequencer's 599, with 48 phantom notes at ticks 5808..6334. The non-consolidated
+        // export, whose jump carried the closing edge in place, already wrote `$F0` alone and decoded
+        // 599/599; this branch makes the consolidated path write the same stream.
+        emitCommand(0xF0);
+        terminated_ = true;
+        report("the model's own End follows its playback loop; it is unreachable after FF4 $F0 and is not "
+               "written (no $F1 after a loop, docs/24 Section 2.1)");
+        ++index;
+        break;
+      }
       if (loopStartEmitted_ && !terminated_) {
         // A model that ends before its own loop jump never reaches the `$F0`; close the `$E0` pair so
         // the written stream stays balanced, and say so.
