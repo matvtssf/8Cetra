@@ -59,6 +59,7 @@
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/base/sha256.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
 #include "akseq/play/loop_alignment.h"  // rateTuningShift: the stored-rate fold the bank applies
 
 namespace {
@@ -417,8 +418,8 @@ void retailSnapshots() {
   const auto bank = akseq::play::buildSnesSpcSlotBankForImport(spcBytes, &bankDetail);
   Check(bank != nullptr, "the slot-keyed bank builds from the snapshot: " + bankDetail);
   if (bank != nullptr) {
-    Check(bank->articulationCount() == 17,
-          "17 articulations for the 17 samples in the snapshot's packed chain (slots 0..39)");
+    Check(bank->articulationCount() == 18,
+          "18 articulations: the 17 chain samples plus the driver-resident PWM pulse at slot 16");
     Check(bank->programMap.size() >= 40, "the program map covers SRC slots 0..39");
     // PROGRAM == SLOT is asserted on the DIRECTION OF THE MAP (sourceDirSlot), not on the display name:
     // the name is the user's -- it is "Sample 32" before the naming pass and whatever they type after it.
@@ -429,6 +430,55 @@ void retailSnapshots() {
                  bank->articulations[index].sourceDirSlot == slot;
     }
     Check(slotsMap, "PROGRAM == SLOT: programs 32..36 resolve to the articulations of DIR slots 32..36");
+    // THE RESIDENT PWM INSTRUMENT (slot 16). Measured: every CT snapshot's DIR slot 16 points at a 45-byte
+    // pulse at ARAM $1DC2, which the chain rule would drop (it is outside the packed chain). Mesen on 313
+    // World Revolution showed voice 4 playing SRCN 16 while that payload was rewritten -- so program 16
+    // must resolve to a real row, and the Player must get its animated duty frames.
+    Check(bank->pwmPulse.has_value(), "the CT slot bank carries the PWM instrument's synthesis frames");
+    if (bank->pwmPulse.has_value()) {
+      const akseq::play::AkaoBank::PwmPulse& pwm = *bank->pwmPulse;
+      const std::size_t pwmIndex = bank->articulationForProgram(16);
+      Check(pwmIndex < bank->articulationCount() &&
+                bank->articulations[pwmIndex].sourceDirSlot == 16,
+            "PROGRAM 16 resolves to the DIR slot 16 row (instrument 16)");
+      if (pwmIndex < bank->articulationCount()) {
+        const akseq::play::AkaoArticulation& art = bank->articulations[pwmIndex];
+        Check(art.sourceBrrBytes == 45 && art.sourceBrrLoop == 9,
+              "the PWM row carries the captured 45-byte pulse, loop at byte 9");
+        Check(pwm.frames.size() == 33, "33 duty frames (0.50..0.99) for the Player's LFO");
+        bool sameLength = !pwm.frames.empty();
+        for (const auto& frame : pwm.frames) sameLength = sameLength && frame.size() == 80;
+        Check(sameLength, "every duty frame is five PSX blocks, so the loop address never moves");
+        Check(pwm.startAddress == art.spuStart && pwm.loopAddress == art.spuStart + 16,
+              "the animated loop starts after the silent attack block (one 16-byte block)");
+        Check(pwm.frames.front() != pwm.frames.back(), "duty 0.50 and 0.99 frames are different data");
+        const std::size_t offset = art.spuStart - bank->spuDest;
+        Check(offset + 80 <= bank->samples.size() &&
+                  std::equal(pwm.frames.front().begin(), pwm.frames.front().end(),
+                             bank->samples.begin() + static_cast<std::ptrdiff_t>(offset)),
+              "the row's sample bytes are the first frame (exports keep the captured duty)");
+      }
+    }
+
+    // THE PLAYER'S PWM SYNTHESIS IS EXERCISED, not just the bank data: render the converted song for a few
+    // thousand frames with this bank. The pulse frames are written into SPU RAM at every 64-frame step, so a
+    // broken copy (wrong block address, wrong frame length) would either crash or come out silent.
+    if (const auto convertedPwm = snes::decodeFf6SpcToFf7(snapshot.value); convertedPwm.ok()) {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = 44100;
+      options.bank = bank;
+      options.loop = true;
+      akseq::play::Player player(convertedPwm.value, options);
+      std::vector<std::int16_t> audio(4096 * 2, 0);
+      player.render(audio.data(), 4096);
+      int peak = 0;
+      for (const std::int16_t sample : audio) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+      Check(peak > 0, "the Player renders the CT song with the PWM row's animated frames (peak " +
+                          std::to_string(peak) + ")");
+    } else {
+      Check(false, "the snapshot converts for the Player PWM render check");
+    }
+
     // THE LOOP THE SNAPSHOT RECORDS MUST BE THE LOOP THE BANK PLAYS. Mesen 2 on this file confirms the
     // DIR page is what the S-DSP is running (the probe's `dir-live` line matches it byte for byte), so the
     // DIR's `(start, loop)` pairs are the oracle. The bank works in PSX-ADPCM bytes: 16 bytes per 28
@@ -468,10 +518,10 @@ void retailSnapshots() {
       }
       if (art.sourceDirSlot == 32) slot32LoopSeconds = bankSeconds;
     }
-    // The DIR's interior loops are slots 1,2,3,4,6,7,8 (slot 5 loops AT its start) and 32,33,34,35,38 --
-    // 12 of the 17 loaded samples. Mesen's probe prints the same pairs from the live APU.
-    Check(recordedLoops == 12,
-          "12 of the 17 loaded samples have an interior DIR loop (Mesen's DIR: slots 1-4,6-8,32-35,38); "
+    // The DIR's interior loops are slots 1,2,3,4,6,7,8 (slot 5 loops AT its start), 32,33,34,35,38, and
+    // the resident PWM slot 16 (loop at byte 9) -- 13 of the 18 rows. Mesen prints the same pairs from the APU.
+    Check(recordedLoops == 13,
+          "13 of the 18 rows have an interior DIR loop (slots 1-4,6-8,32-35,38 and the PWM slot 16); "
           "got " + std::to_string(recordedLoops));
     Check(loopMismatches == 0,
           "every recorded DIR loop starts the bank at the same TIME as the snapshot's directory does "

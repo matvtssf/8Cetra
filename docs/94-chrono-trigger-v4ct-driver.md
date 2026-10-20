@@ -238,12 +238,74 @@ sample names please"*. The CT copy is the same naming workflow, with its own man
   decoder and bank the open path uses, and keeps the loaded row selected. Screenshot:
   `docs/images/ct-spc-folder-list.png` (92 songs, `102 Chrono Trigger` active).
 
+## 6. The PWM instrument (measured 2026-10-19/20, supported in the Player)
+
+The user: *"Chrono Trigger supports a PWM setting in some of its music ... it basically modifies and updates
+ARAM in real time. We need to support that.. in our player (and ONLY our player) we can synthesize a PWM, but
+when it comes to exportation ... stick with the pulse sample on SNES exportation for now. PSX will use a
+sample for now."*
+
+### 6.1 What the driver does (measured, not assumed)
+
+* **The sample is driver-resident.** In all 92 snapshots, DIR slot 16 points at a 45-byte BRR stream in the
+  driver's own variable area: ARAM `$1DC2` (or `$1DAA` in `314 Last Battle`, whose driver image sits `$18`
+  lower). The chain extractor drops it -- it is not part of the song's packed chain -- which is one way a
+  song using instrument 16 could lose its sample.
+* **It is a pulse wave.** Decoded: block 0 is silent; the loop starts at byte 9 and spans 64 samples whose
+  high run is a number of full-scale ($7<<12 = 28672$) samples and whose low run is zero. That is a
+  pulse-width-modulated square wave, and the high-run length IS the duty.
+* **The duty changes in real time.** The 92 snapshots contain 43 distinct payloads: the driver rewrites the
+  loop while the music plays, and the capture caught different moments. The clearest evidence is one song
+  captured twice: `102 Chrono Trigger` has duty 0.77, `102 Chrono Trigger (Looped)` duty 0.48.
+* **Mesen 2 confirms it live.** On `313 World Revolution` (headless Mesen 2 MCP, `tools/mesen_launch.ps1`,
+  one socket per instance): voice 4 sounds **SRCN 16** from frame ~1789, and the resident payload at
+  `$1DC2` changes every ~13 emulated frames while it plays. Reading the loop nibbles of every captured
+  payload gives a duty series oscillating between **0.516 and 0.984** with a dominant lag-4 recurrence --
+  a software PWM LFO at roughly **1.15 Hz** at 60.0988 Hz. The other voices keep playing the ordinary
+  chain samples (SRCN 32..40), so this is one instrument, not the whole bank.
+
+### 6.2 What the build does with it
+
+* **The import includes it.** `buildSnesSpcSlotBankForImport` recognises the resident entry (CT variant only:
+  start in the driver page, `loop == start + 9`, END|LOOP on the last block) and appends it as DIR slot 16
+  with `PROGRAM 16` mapped to that row. Songs using instrument 16 therefore play a real pulse row instead of
+  falling through the program map. The row keeps the **captured** BRR payload as its source, so an SFC SPC
+  export transplants exactly the bytes the snapshot held -- one duty frame -- and a PSX target uses the same
+  static sample. That is the user's export rule for this round, stated in the code and here; no PWM is
+  synthesised into any exported file.
+* **The Player synthesises the duty.** The bank carries 33 precomputed PSX-ADPCM frames of the pulse
+  (duty 0.50..0.99, all five blocks long, loop at block 1). `Player::applyPwmFrame` runs at every
+  64-frame modulation step and copies the frame selected by a 1.15 Hz sine LFO into sound RAM at the
+  row's loop address. Only the loop blocks are rewritten, so the voice keeps its phase, pitch, envelope and
+  pan: nothing retriggers and the sample's attack block is untouched. This is the "synthesize a PWM in our
+  player" half of the request, and it exists in exactly one place -- the Player.
+* **Where the law is an approximation.** The measured duty series is aliased by the MCP polling (13 frames
+  per update is the observed cadence, not necessarily the driver's), so the build reproduces the measured
+  range and rate with a sine LFO rather than claiming the driver's exact table. The comment in
+  `snes_auto_bank.cpp` and the bank field say "measured range/rate, sinusoidal"; a future round with a
+  denser trace can replace the shape without touching the bank layout.
+
+### 6.3 Evidence and checks
+
+* `tests/ct_snes.cpp` (91 checks): 18 rows for 102's chain + PWM row; `PROGRAM 16` resolves to DIR slot 16;
+  the row is 45 BRR bytes with loop at byte 9; 33 frames, each exactly 5 PSX blocks; loop address is
+  `spuStart + 16` (one silent attack block); the row's sample bytes are the first frame; the converted song
+  is rendered through a real `Player` for 4096 frames and produces sound (the frame-writing path runs).
+* `--report` on `313 World Revolution.spc`: `slot bank: 20 articulation(s) ... 1 PWM row(s): instrument 16's
+  driver-resident pulse is row 16 with 33 synthesis frame(s) for the Player (exports keep the captured
+  pulse)`.
+* Mesen 2 was only launched headless from the trusted `F:\InfinityTester` path; `tools/mesen_ct_probe.py`
+  prints the DIR/payload/SRCN evidence and `tools/ct_spc_corpus_probe.py` the corpus-level ARAM deltas.
+
 ## 7. Where this deliberately stops
 
-* **The instrument definition is the user's, as they asked.** The bank names rows `Sample <slot>` and
-  carries the game's tuning; what it does NOT invent is the palette vocabulary (per-slot names, GM
-  patches, drum table). The CT driver's percussion table is at ARAM `$F120` (found while locating the
-  tuning table) and is recorded here as the next input for that definition.
+* **The instrument definition is the user's, as they asked.** The bank names rows from
+  `CTSNES/sample_library.json` where the user has named them, and `Sample <slot>` / `PWM pulse
+  (instrument 16)` otherwise; it carries the game's tuning but NOT a palette vocabulary (per-slot names,
+  GM patches, drum table). The CT driver's percussion table is at ARAM `$F120` (found while locating the
+  tuning table) and is recorded here as the next input for that definition. The PWM row is not in the
+  naming manifest yet (its content differs per capture, so it needs a slot-keyed row rather than the
+  content-hash join the other 87 rows use); it shows the default name.
 * **Percussion tracks are flagged, not re-keyed.** A track whose `$FB`/`$FC` state ends "on" is
   `VoiceKind::Percussion`; until the percussion table is mapped, its notes are kept as written.
 * **The LFO laws are assumed shared.** Vibrato/tremolo for CT go through the V4 laws measured on FF6's

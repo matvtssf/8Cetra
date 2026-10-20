@@ -507,3 +507,17 @@ normally; a CT set needs the real `ct.psflib` beside the songs.
     313 World Revolution: voice 4 plays SRCN 16 while the resident payload changes every ~13 frames, duty
     0.516..0.984 -- the software PWM LFO. The import/player support for it is the next increment; exports
     keep the captured pulse sample (a static snapshot of one duty frame).
+2026-10-20 Chrono Trigger PWM (player synthesis, imports/exports keep the captured pulse).
+  * Measured: every CT snapshot's DIR slot 16 points at a 45-byte driver-resident pulse at ARAM 1DC2
+    (1DAA in 314); the payload's 64-sample loop is a variable-duty square wave. 43 distinct captures
+    across 92 files (102 normal duty 0.77 vs Looped 0.48). Mesen 2 on 313 World Revolution: voice 4
+    plays SRCN 16 while the payload is rewritten every ~13 frames, duty 0.516..0.984 (~1.15 Hz LFO).
+  * Import: buildSnesSpcSlotBankForImport appends the resident row as DIR slot 16 and maps PROGRAM 16
+    to it, so songs using instrument 16 play a real row. The row keeps the captured BRR payload, so
+    SNES/PSX exports keep the static pulse sample (the user's instruction for this round).
+  * Player-only synthesis: the bank carries 33 PSX-ADPCM duty frames (0.50..0.99, five blocks each,
+    loop at block 1); Player::applyPwmFrame writes the frame selected by a 1.15 Hz sine LFO into SPU RAM
+    every 64-frame modulation step, so the voice keeps its phase/pitch/envelope. The measured law is
+    reproduced in range and rate; the exact driver table is the next refinement.
+  * ct_snes now 91 checks (18 rows incl. PWM, program 16 resolution, 33 equal-length frames, loop at
+    spuStart+16, row bytes == frame 0, real Player render of 4096 frames produces sound).

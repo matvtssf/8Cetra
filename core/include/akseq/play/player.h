@@ -922,6 +922,9 @@ class Player {
   void applyModulationCue(const Cue& cue) noexcept;
   // Vibrato and tremolo, applied once per modulation step rather than once per chunk.
   void applyModulation(std::uint64_t frame) noexcept;
+  // Write the PWM frame for the step starting at `elapsedFrames` into sound RAM. Real-time safe: one
+  // precomputed frame copied into SPU RAM, no allocation, no lock.
+  void applyPwmFrame(std::uint64_t elapsedFrames) noexcept;
   void refreshModulationArmed() noexcept;
   void applyRewind() noexcept;
   // Re-enter the loop: silence the voices, restore the per-track state as of the loop point, and
@@ -1144,6 +1147,9 @@ class Player {
   // The fade used the first one, so it moved whenever the song wrapped, and the exported audio
   // depended on the render chunk size - a difference at exactly the second the fade begins.
   std::uint64_t elapsedFrames_ = 0;
+  // CHRONO TRIGGER'S PWM PULSE, when the loaded bank is a CT snapshot's (see AkaoBank::PwmPulse).
+  // The Player is the ONLY place the duty is animated; a bank copied for export keeps the captured frame.
+  std::optional<akseq::play::AkaoBank::PwmPulse> pwmPulse_;
   // Modulation, per track: 0xB4/0xB5/0xB6 vibrato and 0xB8/0xB9/0xBA tremolo.
   //
   // THE UNITS ARE AN INFERENCE, and the only part of this file that is. The opcodes' operands are

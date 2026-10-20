@@ -49,6 +49,8 @@
 
 #include "akseq/play/akao_bank.h"
 
+#include <cmath>
+
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_rate.h"
 #include "akseq/codec/snes/ff5_rom_songs_generated.h"
@@ -742,17 +744,111 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     }
     bank.articulationNames.push_back(std::move(slotName));
   }
+
+  // ---- THE RESIDENT PWM PULSE (CT's instrument 16) ----------------------------------------------
+  //
+  // WHY IT IS NOT IN THE CHAIN ABOVE. CT's driver keeps instrument 16's sample in its OWN variable area,
+  // not in the song's packed chain: every snapshot's DIR slot 16 points at ARAM $1DC2 (or $1DAA in 314, whose
+  // driver image sits $18 lower), a 45-byte BRR stream that decodes to a pulse -- a silent attack block and a
+  // 64-sample loop whose high run is the duty. The chain rule therefore drops it, which would leave a song
+  // using program 16 with NO sample (the user's "assigning correctly" report also covers this). Mesen on
+  // 313 World Revolution showed voice 4 playing SRCN 16 while the driver rewrote that payload every ~13
+  // frames, duty 0.516..0.984 -- the PWM LFO (docs/94 section 6).
+  //
+  // THE ROW IS THE CAPTURED PULSE, and it is a normal row: export copies its source BRR bytes verbatim, so a
+  // SNES/PSX export keeps the captured duty. The PLAYER animates it from the precomputed frames below -- the
+  // one place a PWM is synthesised, as the user specified.
+  bool pwmRow = false;
+  std::size_t pwmFrames = 0;
+  if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
+    const auto dsp = parsed.value.dsp();
+    const std::uint32_t dirPage = static_cast<std::uint32_t>(dsp[0x5DU]) << 8;
+    const std::uint32_t at = dirPage + 16u * 4u;
+    if (at + 4u <= aram.size()) {
+      const std::uint32_t pwmStart = static_cast<std::uint32_t>(aram[at] | (aram[at + 1u] << 8));
+      const std::uint32_t pwmLoop = static_cast<std::uint32_t>(aram[at + 2u] | (aram[at + 3u] << 8));
+      std::uint32_t walkAt = pwmStart;
+      std::uint32_t walkBytes = 0;
+      std::uint8_t walkLast = 0;
+      while (walkAt + 9u <= aram.size() && walkBytes < 0x400u) {
+        walkLast = aram[walkAt];
+        walkAt += 9u;
+        walkBytes += 9u;
+        if (walkLast & 1u) break;
+      }
+      const bool residentPwm = pwmStart >= 0x1000u && pwmStart + walkBytes <= 0x10000u &&
+                               walkBytes % 9u == 0 && (walkLast & 3u) == 3u && pwmLoop == pwmStart + 9u;
+      if (residentPwm) {
+        constexpr std::size_t kPwmRate = 56000;    // 2 ms loop = 112 samples, exactly four blocks
+        constexpr std::size_t kPwmAttack = 28;     // one silent PSX block, mirroring the source's block 0
+        constexpr std::size_t kPwmLoopSamples = 112;
+        constexpr std::size_t kPwmFrameCount = 33;
+        constexpr std::int16_t kPwmAmplitude = 18000;
+        std::vector<std::int16_t> pwmPcm(kPwmAttack + kPwmLoopSamples, 0);
+        std::vector<std::vector<std::uint8_t>> frames;
+        bool framesOk = true;
+        std::size_t pwmBlockCount = 0;
+        for (std::size_t f = 0; f < kPwmFrameCount && framesOk; ++f) {
+          const double duty = 0.5 + 0.49 * static_cast<double>(f) /
+                                        static_cast<double>(kPwmFrameCount - 1);
+          const std::size_t high = static_cast<std::size_t>(
+              std::llround(static_cast<double>(kPwmLoopSamples) * duty));
+          for (std::size_t i = 0; i < kPwmLoopSamples; ++i) {
+            pwmPcm[kPwmAttack + i] = i < high ? kPwmAmplitude : 0;
+          }
+          const AdpcmStream encoded = encodeSpuAdpcm(pwmPcm, static_cast<std::int64_t>(kPwmAttack));
+          if (!encoded.looped || encoded.loopBlock != 1u || encoded.blocks.empty() ||
+              encoded.blocks.size() % 16u != 0u ||
+              (pwmBlockCount != 0u && encoded.blocks.size() != pwmBlockCount)) {
+            framesOk = false;
+            break;
+          }
+          pwmBlockCount = encoded.blocks.size();
+          frames.push_back(encoded.blocks);
+        }
+        if (framesOk && frames.size() >= 2u && pwmBlockCount == 5u * 16u) {
+          AkaoArticulation art;
+          art.spuStart = cursor;
+          art.spuLoop = cursor + 16u;          // block 1: the loop, not the silent attack block
+          art.sourceBrrBytes = walkBytes;
+          art.sourceBrrOffset = pwmStart + 0x100u;  // the .spc file offset (container header included)
+          art.sourceBrrLoop = 9u;
+          art.sourceDirSlot = 16u;
+          const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+          art.adsrFields = neutral;
+          art.adsr = adsrFromFields(neutral.data());
+          const RateTuningShift shift = rateTuningShift(static_cast<double>(kPwmRate));
+          art.unityKey = 72 - shift.semitones;
+          art.fineTuneCents = shift.cents;
+          art.storedRateHz = kPwmRate;
+          bank.samples.insert(bank.samples.end(), frames.front().begin(), frames.front().end());
+          bank.articulations.push_back(art);
+          bank.articulationNames.emplace_back("PWM pulse (instrument 16)");
+          pwmRow = true;
+          pwmFrames = frames.size();
+          bank.pwmPulse = AkaoBank::PwmPulse{cursor, cursor + 16u, 16u, 1.15, std::move(frames)};
+          cursor += static_cast<std::uint32_t>(pwmBlockCount);
+        }
+      }
+    }
+  }
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   // PROGRAM == SLOT. The sequence's `$DC` operand IS the S-DSP slot, and the snapshot's directory says
   // which sample that slot held when the song played, so this map is a READING rather than a guess.
   for (std::size_t i = 0; i < pieces.size(); ++i) {
     programMap[static_cast<std::size_t>(pieces[i].slot)] = static_cast<std::int32_t>(i);
   }
+  // THE PWM ROW IS REACHED BY PROGRAM 16 (instrument 16's operand): its index is the bank's last row when
+  // it was added, and the map is grown to cover the slot if this song's chain stopped below it.
+  if (pwmRow) {
+    if (programMap.size() <= 16u) programMap.resize(17u, -1);
+    programMap[16] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
+  }
   bank.programMap = std::move(programMap);
   bank.programMapIsPerSong = false;
 
   if (detail != nullptr) {
-    char line[768];
+    char line[1024];
     std::snprintf(line, sizeof line,
                   "slot bank: %zu articulation(s) for SRCN slot(s) %d..%d, built from the snapshot's own "
                   "DSP sample directory; PROGRAM == SLOT, so the sequence's $DC operand addresses exactly "
@@ -760,10 +856,13 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                   "snapshot's table at ARAM $%04X under the AKAO SNES law (unity key 69 - 12*log2(scale)), "
                   "%zu row(s) left at the bank's default because the table has no entry; the loop points "
                   "are the directory's own; %zu row(s) use the user's CT sample names from "
-                  "CTSNES/sample_library.json; the ADSR envelope is still the AKAO family default $FF/$E0 "
-                  "(per-program envelopes are runtime state)",
+                  "CTSNES/sample_library.json; %zu PWM row(s): instrument 16's driver-resident pulse is row "
+                  "%d with %zu synthesis frame(s) for the Player (exports keep the captured pulse); the "
+                  "ADSR envelope is still the AKAO family default $FF/$E0 (per-program envelopes are "
+                  "runtime state)",
                   bank.articulations.size(), pieces.front().slot, pieces.back().slot, tuned,
-                  static_cast<unsigned>(tuningAt), untuned, namedRows);
+                  static_cast<unsigned>(tuningAt), untuned, namedRows,
+                  static_cast<std::size_t>(pwmRow ? 1 : 0), pwmRow ? 16 : -1, pwmFrames);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

@@ -364,6 +364,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   bank_ = options.bank;
   if (bank_ && !bank_->empty()) {
     bank_->upload(chip_.ram);  // the real FF7 samples replace the preview waveforms wholesale
+  if (bank_ != nullptr) pwmPulse_ = bank_->pwmPulse;
   }
 
   const std::int32_t mainLevel = static_cast<std::int32_t>(
@@ -1867,6 +1868,29 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     }
   }
 }
+
+// THE PWM DUTY LFO, WRITTEN INTO SOUND RAM. The measured law (docs/94 section 6): the CT driver rewrites
+// the pulse's 64-sample loop every ~13 emulated frames, with duty sweeping 0.516..0.984 -- a ~1.15 Hz LFO.
+// The bank precomputed 33 frames from duty 0.50 to 0.99; this picks one per step and copies the four loop
+// blocks (the attack block stays silent). Writing only the loop means the voice keeps its phase, pitch and
+// envelope: the sample's start block is unchanged, so nothing retriggers.
+void Player::applyPwmFrame(std::uint64_t elapsedFrames) noexcept {
+  if (!pwmPulse_.has_value() || pwmPulse_->frames.empty()) return;
+  const AkaoBank::PwmPulse& pwm = *pwmPulse_;
+  const std::vector<std::vector<std::uint8_t>>& frames = pwm.frames;
+  const double seconds = static_cast<double>(elapsedFrames) / static_cast<double>(sampleRate_);
+  const double phase = 2.0 * 3.14159265358979323846 * pwm.lfoHz * seconds;
+  const double duty = 0.5 + 0.49 * (0.5 + 0.5 * std::sin(phase));
+  const double span = 0.99 - 0.50;
+  const double normalised = (std::clamp(duty, 0.50, 0.99) - 0.50) / span;
+  const std::size_t index = static_cast<std::size_t>(
+      std::llround(normalised * static_cast<double>(frames.size() - 1)));
+  const std::vector<std::uint8_t>& frame = frames[index];
+  const std::size_t loopBytes = frame.size() > pwm.attackBytes ? frame.size() - pwm.attackBytes : 0;
+  if (loopBytes == 0) return;
+  chip_.ram.writeBlock(pwm.loopAddress / 16u, frame.data() + pwm.attackBytes, loopBytes);
+}
+
 
 std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
   // CORE-17: a direct articulation is a caller-supplied index into the bank (or the six-entry preview
@@ -3491,7 +3515,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     chunk = std::min<std::size_t>(chunk, kReverbSendChunkFrames);
     // Modulation is applied once per step, and a step of a whole cue-length chunk would be slower
     // than the vibrato it is meant to produce - a 5 Hz wave sampled every 250 ms is not a wave.
-    if (modulationArmed_.load(std::memory_order_relaxed)) {
+    if (modulationArmed_.load(std::memory_order_relaxed) || pwmPulse_.has_value()) {
       // The step boundary is ABSOLUTE - a multiple of kModulationStep in elapsed frames, not 64
       // frames from wherever this call happened to start. Relative steps made the LFO's sample
       // points depend on how the caller chopped the render, so the exported file differed from what
@@ -3601,6 +3625,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // at a point that depends on where the call happened to stop.
     if (const std::uint64_t at = elapsedFrames_ + done; at % kModulationStep == 0) {
       applyModulation(at);
+      if (pwmPulse_.has_value()) applyPwmFrame(at);
       // THE TRAJECTORY, recorded after the step so the registers are the ones it produced. Only while the
       // GUI side has asked for it: `recordModulation` re-checks the flag, so an ordinary run pays one atomic
       // load per step and nothing else.

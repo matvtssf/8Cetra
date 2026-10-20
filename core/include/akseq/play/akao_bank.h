@@ -213,6 +213,31 @@ struct AkaoBank {
   // names like they do in FF7". Parallel to `articulations`; a name may be empty.
   std::vector<std::string> articulationNames;
 
+  // CHRONO TRIGGER'S PWM INSTRUMENT (instrument 16), when this bank is a CT snapshot's.
+  //
+  // THE MECHANISM, MEASURED 2026-10-20 with Mesen 2 on the user's rips (docs/94 section 6). CT's driver keeps
+  // a 45-byte BRR sample at ARAM $1DC2 in EVERY snapshot (DIR slot 16; $1DAA in the one rip whose driver image
+  // sits $18 lower). Decoded it is a pulse: a silent attack block and a 64-sample loop whose high run is a
+  // variable number of full-scale samples -- i.e. a pulse-width-modulated square wave. The driver REWRITES that
+  // loop while the music plays: 43 distinct payloads across the 92 files, and "102 Chrono Trigger" captures
+  // duty 0.77 where "102 Chrono Trigger (Looped)" captures 0.48. On "313 World Revolution" Mesen shows voice 4
+  // playing SRCN 16 while the payload changes every ~13 emulated frames, duty sweeping 0.516..0.984.
+  //
+  // THE PLAYER SYNTHESISES IT; EXPORTS DO NOT. A snapshot/PSX export keeps the CAPTURED pulse (one duty frame)
+  // as an ordinary sample -- the user's instruction for this round ("stick with the pulse sample on SNES
+  // exportation for now. PSX will use a sample for now"). Only the Player animates the duty, by writing these
+  // precomputed frames into SPU RAM at a fixed step. `frames` are whole PSX-ADPCM block runs (the same block
+  // count as the row), `startAddress` is the row's spuStart, `loopAddress` its spuLoop (block 1: the attack
+  // block is not part of the animation).
+  struct PwmPulse {
+    std::uint32_t startAddress = 0;
+    std::uint32_t loopAddress = 0;
+    std::size_t attackBytes = 0;   // 16 for CT: one silent block before the loop
+    double lfoHz = 1.15;           // measured: ~13 frames per step, ~52-frame period at 60.0988 Hz
+    std::vector<std::vector<std::uint8_t>> frames;  // duty 0.50 .. 0.99, equal length
+  };
+  std::optional<PwmPulse> pwmPulse;
+
   // WHETHER `programMap` DESCRIBES ONE SONG OR THE WHOLE BANK -- and the interface needs to know, because it
   // decides what the instrument list is.
   //
