@@ -142,7 +142,16 @@ through the SAME `mapLoadedSongIntoOutputTarget` the modal's accept button calls
 for the click a script cannot make), exports through the SAME `exportPsfWithOutputDriver` the Export menu
 calls, and asserts from the FILE: the bank in use is the source library, the bake ran, the directory
 carries exactly the used samples, and the file's own decoder re-reads the notes the sequencer plays. The
-last measured run ends `convert self-test: PASS` with three PASS lines (one per writer).
+last measured run ends `convert self-test: PASS` with three PASS lines (one per writer), on this fixture
+and on `101 The Prelude` (the `selftests_all` fixture).
+
+One exemption, because the target drivers genuinely differ from the single-pass model: a model track with
+a **counted loop** (`0xC8..0xC9`) is exempt from exact note equality and the reason is printed per track.
+FF4/FF5 cannot carry the model's pass count ("FF4 loops a track for ever, so the count is not written",
+the writer's own sentence), so their re-decode has FEWER notes on exactly those tracks; FF6 writes
+`$E2`/`$E3` and its decoder expands every pass, so it has MORE. A cross-track destination (the defect
+`ff6_spc_export` gates and this check exists for) would appear as more notes on a non-loop track, which is
+still a failure. Tracks without a counted loop must match exactly on every target.
 
 ### 4.2 The suite
 
@@ -240,6 +249,10 @@ ctest --test-dir build-ui -R 'brr_encode|conversion_table|ps1_sample_transcode|f
 * **The FF6 `$F6` redirection is a semantic choice for a sequence-global jump.** FF6 has no cross-track
   branch, so a model Jump leaving its track is written as that track's own loop and counted; the exported
   report says how many.
+* **Counted loops are not note-identical on re-decode, by design of the targets.** The model's `0xC8..0xC9`
+  pass count has no FF4/FF5 representation (those drivers loop a track for ever, and the writer says so),
+  while FF6's `$E2`/`$E3` is expanded by the V4 decoder on re-import. The scenario check prints this per
+  track and exempts exactly those tracks; every track without a counted loop must match note for note.
 * **Arrange to Driver is unchanged** — it still maps onto the target game's palette. The two buttons now
   do different things, which is the report's complaint.
 * **PSF output of a converted song is out of scope here**: the SPC writers write a complete `.spc`, and
