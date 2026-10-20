@@ -223,10 +223,34 @@ claims a unit it does not have (the pane carries the numbers and the badge). Scr
 `tests/effect_nodes.cpp` grew to 95 checks (arm operands and synced depth/range, region to 0xB6, slide landing,
 interrupted 0xDD cut with interpolated 50, Measured law pin, ff6 bakes vibrato).
 
-## 9. Remaining increment (planned)
+**Increment 5 — Pitch (this commit).** `EffectNodeKind` gains PitchSlide (`0xA4`: length + signed semitones),
+PitchReset (a DERIVED read-only node at a note-on that clears the accumulated slide offset — docs/21 §17.1),
+PortamentoArm (`0xDA`, speed 0 means 0x100) and PortamentoOff (`0xDB`). `extractPitch` accumulates the operand
+as a DELTA (the bug docs/21 records: reading it as an absolute target drew every later slide wrong), cuts an
+interrupted slide into a read-only CUT exactly like the other ramps, and emits the reset node when a note-on
+actually clears a non-zero offset. A derived node has no event to export, so `effectNodeExportOutcome` answers
+`DerivedOnly` for it; the event-backed gestures export native on PS1 and are converted by every SNES writer
+(docs/77 §1) — NES drops.
 
-5. **Pitch** — extract slide/portamento/tune/transpose/octave one-shots and state, `0xA4` truncation, tests,
-   keys, screenshot.
+**THE PITCH-TAB DECISION the brief asks for (§3 deliverable):** only the PITCH GESTURES are typed nodes on the
+lane: the one-shot `0xA4` slides and the `0xDA`/`0xDB` portamento state. Octave (`0xA5`–`0xA7`), transpose
+(`0xC0`/`0xC1`) and fine tuning (`0xD8`/`0xD9`) are ANNOTATIONS, not lane nodes, because their units are not
+semitone excursions of this bipolar ±12 lane: octave is a count, tuning is a playback multiplier `amount/128`
+(NOT cents, docs/77 §1), and transpose is a constant offset. Drawing them on the slide lane would put marks at
+y-positions that do not mean what the lane means; they are named here and left for a later annotation band. The
+Pitch page's y mapping is the existing PitchWheel lane's own bipolar ±12 scale, so a slide glyph sits ON its
+line. Screenshot: 102a Opening ~ Bombing Mission track 11 (256 slide nodes and 127 derived resets after loop
+expansion) — the selected slide's pane reads name+direction, `t=958 value=0`, source `A4 PitchSlide at byte
+12DA`, the DELTA explanation, `law: inferred (docs/77 §1; docs/21 §17.1)` and the native export sentence.
+
+## 9. Round complete
+
+All five increments are verified and pushed: Volume extension (`3d3955f`), Pan/Panbrello (`17d2124`), Tremolo
+(`fc5cc95`), Vibrato (`1bff0b6`) and Pitch (this commit). The Volume split from docs/91 was extended, not
+redone; every modulation tab now shares one node vocabulary, one glyph vocabulary, one pane registry and one
+mini-scope implementation, and `tests/effect_nodes.cpp` grew from 52 to 114 checks across the five increments
+(hand-built sequences: every ramp landing and every interrupted-ramp CUT, arm settings, regions, derived reset,
+en+ja keys, law statuses, export outcomes, tab guards).
 
 Verification for every increment: zero-warning build, full `ctest` (read `ctest -N`, not a stale count), all
 `--selftest-*` exit 0, `--ui-strings` en+ja, a screenshot LOOKED AT, and explicit-path commits.

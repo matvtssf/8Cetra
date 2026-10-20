@@ -57,6 +57,20 @@ Event control(std::uint8_t opcode, std::int32_t tick, std::uint32_t offset, int 
   return e;
 }
 
+Event noteEvent(std::int32_t tick, std::int32_t delta, std::uint32_t offset) {
+  Event e;
+  e.offset = offset;
+  e.opcode = 0x60;
+  e.operandBytes = 0;
+  e.category = Category::Note;
+  e.mnemonic = "Note";
+  e.tick = tick;
+  e.deltaTime = delta;
+  e.duration = delta - 2;
+  e.key = 60;
+  return e;
+}
+
 Sequence emptyTrack() {
   Sequence seq;
   seq.ppqn = 48;
@@ -266,10 +280,48 @@ int main() {
           "the interrupting 0xB5 cuts the slide at 200 with the interpolated value 50");
   }
 
+  // ---- Pitch: a one-shot slide, its note-on reset, and portamento state ----------------------------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xDA, 0, 0x20, 1, 0, 0));     // portamento on, speed 0 => 0x100
+    seq.tracks[0].events.push_back(control(0xA4, 100, 0x21, 2, 48, 12)); // slide +12 over 48 ticks
+    seq.tracks[0].events.push_back(noteEvent(200, 24, 0x22));            // a note-on clears the offset
+    seq.tracks[0].events.push_back(control(0xDB, 300, 0x23, 0, 0, 0));   // portamento off
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::PitchWheel);
+    check(nodes.size() == 5, "portamento, slide start, slide landing, note reset and portamento off make five nodes");
+    const EffectNode* arm = findNode(nodes, EffectNodeKind::PortamentoArm, 0);
+    check(arm != nullptr && arm->settings.rate == 0x100,
+          "0xDA speed 0 means 0x100, which is what the node carries");
+    const EffectNode* start = findNode(nodes, EffectNodeKind::PitchSlide, 100);
+    check(start != nullptr && start->value == 0 && start->target == 12 && start->lengthTicks == 48,
+          "the 0xA4 slide carries the offset in force, the target and the length");
+    if (start != nullptr) check(start->shape == NodeShape::RampUp, "and its direction is derived (up)");
+    const EffectNode* landing = findNode(nodes, EffectNodeKind::PitchSlide, 148, true);
+    check(landing != nullptr && landing->value == 12 && !landing->readOnly,
+          "the slide lands on +12 at tick 148 (it was not interrupted)");
+    const EffectNode* reset = findNode(nodes, EffectNodeKind::PitchReset, 200);
+    check(reset != nullptr && reset->readOnly && reset->shape == NodeShape::Default,
+          "the note-on produces a READ-ONLY derived reset node at its own tick");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PitchReset, LevelTargetFamily::PlayStation) ==
+              LevelExportOutcome::DerivedOnly,
+          "a derived reset has no event of its own to export");
+  }
+  {
+    // An interrupted slide: 0xA4 at tick 0 targeting +5 over 240, cut by another 0xA4 at 100.
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xA4, 0, 0x30, 2, 240, 5));
+    seq.tracks[0].events.push_back(control(0xA4, 100, 0x31, 2, 48, 2));
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::PitchWheel);
+    const EffectNode* cut = findNode(nodes, EffectNodeKind::PitchSlide, 100, true);
+    check(cut != nullptr && cut->shape == NodeShape::Cut && cut->readOnly,
+          "the interrupting slide cuts the one in flight, read-only");
+    if (cut != nullptr) check(cut->value == 2 && cut->target == 5, "with the interpolated offset and the aim kept");
+  }
+
   // ---- The registry: keys (not words), law status, opcodes ----------------------------------------------
   {
     const auto infos = akseq::edit::effectNodeInfos();
-    check(infos.size() == 13, "five Pan, four Tremolo and four Vibrato registry rows");
+    check(infos.size() == 17, "five Pan, four Tremolo, four Vibrato and four Pitch registry rows");
     bool allNamesResolve = true;
     bool allExplainsResolve = true;
     for (const auto& info : infos) {
@@ -277,7 +329,8 @@ int main() {
       const std::string explain = akseq::loc::tr(info.explainKey);
       if (name.empty() || name == info.nameKey) allNamesResolve = false;
       if (explain.empty() || explain == info.explainKey) allExplainsResolve = false;
-      check(info.opcode != 0, "every row names the canonical opcode it reads");
+      // A DERIVED row (the note-on reset) has no opcode of its own by definition; every event-backed row must.
+      check(info.opcode != 0 || info.readOnly, "every event-backed row names the canonical opcode it reads");
       check(info.citation[0] != '\0', "every row carries its docs citation");
     }
     check(allNamesResolve, "every kind's name key resolves in the catalogue");
@@ -304,6 +357,9 @@ int main() {
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::VibratoArm, LevelTargetFamily::SnesV4) ==
               LevelExportOutcome::Baked,
           "ff6 $C9/$CA converts the vibrato, so it is baked rather than dropped");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PitchSlide, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Baked,
+          "ff4 converts the one-shot slide to its own $D6 gesture");
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanSet, LevelTargetFamily::PlayStation) ==
               LevelExportOutcome::Native,
           "a pan set is a native PS1 event");
@@ -330,6 +386,7 @@ int main() {
           "the Tremolo tab has a typed-node model too");
     check(akseq::edit::tabHasEffectNodes(EffectKind::VibratoDepth),
           "and the Vibrato tab has one");
+    check(akseq::edit::tabHasEffectNodes(EffectKind::PitchWheel), "and the Pitch tab has one");
     Sequence trem;
     trem.tracks.resize(1);
     trem.tracks[0].events.push_back(control(0xB9, 0, 0x30, 1, 10, 0));

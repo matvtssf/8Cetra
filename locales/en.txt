@@ -1151,6 +1151,15 @@ effect.node.vibratoSlide.name = Vibrato depth fade
 effect.node.vibratoSlide.explain = 0xDD: a depth ramp. Start handle = length, landing = target; an interrupted slide is cut and read-only.
 effect.node.vibratoOff.name = Vibrato off
 effect.node.vibratoOff.explain = 0xB6: switches the vibrato off; the region ends here.
+effect.node.pitchSlide.name = Pitch slide
+effect.node.pitchSlide.explain = 0xA4: a one-shot pitch glide (length + signed semitones). The operand is a DELTA added to the offset in force; a note-on clears that offset.
+effect.node.pitchReset.name = Slide reset (note-on)
+effect.node.pitchReset.explain = Read-only derived point: a note-on cleared the accumulated slide offset, so the pitch the slide reached is no longer in force.
+effect.node.portamentoArm.name = Portamento on
+effect.node.portamentoArm.explain = 0xDA: portamento on with a speed (0 means 0x100); the note's pitch glides from the previous note.
+effect.node.portamentoOff.name = Portamento off
+effect.node.portamentoOff.explain = 0xDB: portamento off; the next note starts at its own pitch.
+effect.page.portamentoSpeed = speed {speed} (0 = 0x100)
 effect.page.depthRange = range {range}
 effect.page.depthRangeWide = +/-700 cents (bit 7)
 effect.page.depthRangeNarrow = +/-50 cents

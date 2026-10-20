@@ -918,10 +918,18 @@ void LaneCanvas::paintLevelGlyph(QPainter& p, const akseq::edit::LevelNode& node
 // -------------------------------------------------------------------------------------------------
 
 int LaneCanvas::yForEffectNode(int value, const QRect& band) const {
-  // Identical to paintLane's scalar mapping (0..127, bottom to top), stated once so a glyph sits ON the line.
+  // Same mapping as paintLane for this tab: 0..127 bottom-to-top for the pan/depth lanes, and the bipolar
+  // +/-12 semitone layout for the Pitch page (the existing PitchWheel lane's own scale), stated once so a
+  // glyph always sits ON the line it describes.
   const int plotTop = band.top() + kPlotPad;
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
+  if (kind_ == EffectKind::PitchWheel) {
+    constexpr double kPitchWheelMax = 12.0;
+    const int midY = (plotTop + plotBottom) / 2;
+    const double norm = std::clamp(static_cast<double>(value) / kPitchWheelMax, -1.0, 1.0);
+    return midY - static_cast<int>(std::lround(norm * (plotH / 2.0)));
+  }
   const double f = std::clamp(static_cast<double>(value) / kValueMax, 0.0, 1.0);
   return plotBottom - static_cast<int>(std::lround(f * plotH));
 }
@@ -1245,7 +1253,9 @@ QString LaneCanvas::selectedEffectNodeText() const {
                                          {"length", std::to_string(node.lengthTicks)}});
     }
   }
-  if (node.shape == NodeShape::Arm) {
+  if (node.shape == NodeShape::Arm && node.kind == akseq::edit::EffectNodeKind::PortamentoArm) {
+    lines << tr("effect.page.portamentoSpeed", {{"speed", std::to_string(node.settings.rate)}});
+  } else if (node.shape == NodeShape::Arm) {
     const auto field = [](int value) {
       return value < 0 ? QStringLiteral("-") : QString::number(value);
     };

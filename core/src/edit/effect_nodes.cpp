@@ -69,6 +69,20 @@ constexpr EffectNodeInfo kInfos[] = {
      "VibratoDepthFade", false},
     {EffectNodeKind::VibratoOff, EffectNodeSink::Vibrato, "effect.node.vibratoOff.name",
      "effect.node.vibratoOff.explain", NodeLaw::Inferred, "docs/32 §2.2", 0xB6, "VibratoOff", false},
+    {EffectNodeKind::PitchSlide, EffectNodeSink::Pitch, "effect.node.pitchSlide.name",
+     "effect.node.pitchSlide.explain", NodeLaw::Inferred,
+     "docs/77 §1 (0xA4 length, signed semitones); docs/21 §17.1: the operand is a DELTA, and a note-on clears "
+     "the offset", 0xA4, "PitchSlide", false},
+    {EffectNodeKind::PitchReset, EffectNodeSink::Pitch, "effect.node.pitchReset.name",
+     "effect.node.pitchReset.explain", NodeLaw::Inferred,
+     "docs/21 §17.1 (a note-on clears the accumulated slide offset); derived - no operand of its own", 0x00,
+     "", true},
+    {EffectNodeKind::PortamentoArm, EffectNodeSink::Pitch, "effect.node.portamentoArm.name",
+     "effect.node.portamentoArm.explain", NodeLaw::Inferred,
+     "docs/77 §1 (0xDA portamento speed; speed 0 means 0x100)", 0xDA, "PortamentoOn", false},
+    {EffectNodeKind::PortamentoOff, EffectNodeSink::Pitch, "effect.node.portamentoOff.name",
+     "effect.node.portamentoOff.explain", NodeLaw::Inferred, "docs/77 §1 (0xDB)", 0xDB, "PortamentoOff",
+     false},
 };
 
 }  // namespace
@@ -98,7 +112,7 @@ bool tabHasEffectNodes(EffectKind kind) noexcept {
   // The modulation tabs grow one increment at a time (docs/93 §7/§8). A tab with no model yet must not be
   // drawn with an empty glyph layer as though the song had no nodes.
   return kind == EffectKind::Pan || kind == EffectKind::TremoloDepth ||
-         kind == EffectKind::VibratoDepth;
+         kind == EffectKind::VibratoDepth || kind == EffectKind::PitchWheel;
 }
 
 namespace {
@@ -559,6 +573,133 @@ void extractVibrato(const Sequence& sequence, std::uint8_t track, std::vector<Ef
   }
 }
 
+// The pitch sink. The typed nodes are the PITCH GESTURES: 0xA4 one-shot slides (with the accumulated offset and
+// its note-on reset) and 0xDA/0xDB portamento state. Octave/transpose/tuning are STATE CHANGES whose units are
+// not semitone excursions on this lane (octave is a count, tuning is a playback multiplier, transpose is a
+// constant), so they are recorded as lane annotations in docs/93 §3 rather than drawn as if they were slides.
+void extractPitch(const Sequence& sequence, std::uint8_t track, std::vector<EffectNode>& nodes) {
+  int pitchOffset = 0;
+
+  struct PendingSlide {
+    bool active = false;
+    std::int32_t startTick = 0;
+    int from = 0;
+    std::int32_t landTick = 0;
+    int target = 0;
+    std::int32_t length = 0;
+    std::uint32_t offset = kNoOffset;
+  };
+  PendingSlide slide;
+
+  const auto emitLanding = [&]() {
+    EffectNode land;
+    land.kind = EffectNodeKind::PitchSlide;
+    land.sink = EffectNodeSink::Pitch;
+    land.shape = rampShape(slide.from, slide.target);
+    land.tick = slide.landTick;
+    land.value = slide.target;
+    land.target = slide.target;
+    land.lengthTicks = slide.length;
+    land.rampEnd = true;
+    land.offset = slide.offset;
+    nodes.push_back(land);
+  };
+  const auto settleAt = [&](std::int32_t tick) {
+    if (!slide.active) return;
+    if (tick >= slide.landTick) {
+      emitLanding();
+      slide.active = false;
+      return;
+    }
+    EffectNode cut;
+    cut.kind = EffectNodeKind::PitchSlide;
+    cut.sink = EffectNodeSink::Pitch;
+    cut.shape = NodeShape::Cut;
+    cut.tick = tick;
+    cut.value = valueAt(slide.startTick, slide.from, slide.landTick, slide.target, tick);
+    cut.target = slide.target;
+    cut.lengthTicks = slide.length;
+    cut.rampEnd = true;
+    cut.readOnly = true;
+    nodes.push_back(cut);
+    slide.active = false;
+  };
+
+  std::int32_t lastTick = 0;
+  for (const Event& e : sequence.tracks[track].events) {
+    lastTick = std::max(lastTick, e.tick);
+    if (e.category == akseq::codec::akao::Category::Note) {
+      // A NOTE-ON CLEARS THE ACCUMULATED OFFSET (docs/21 §17.1): close an in-flight slide and, when an offset was
+      // actually in force, mark the reset as a READ-ONLY derived node so the lane cannot claim a pitch it lost.
+      settleAt(e.tick);
+      if (pitchOffset != 0) {
+        EffectNode reset;
+        reset.kind = EffectNodeKind::PitchReset;
+        reset.sink = EffectNodeSink::Pitch;
+        reset.shape = NodeShape::Default;
+        reset.tick = e.tick;
+        reset.value = 0;
+        reset.readOnly = true;
+        nodes.push_back(reset);
+        pitchOffset = 0;
+      }
+      continue;
+    }
+    switch (e.opcode) {
+      case 0xA4: {  // PitchSlide: length, signed semitones (a DELTA, not a target)
+        settleAt(e.tick);
+        const std::int32_t length = e.raw[0] == 0 ? 256 : static_cast<std::int32_t>(e.raw[0]);
+        const int target = pitchOffset + static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
+        EffectNode start;
+        start.kind = EffectNodeKind::PitchSlide;
+        start.sink = EffectNodeSink::Pitch;
+        start.shape = rampShape(pitchOffset, target);
+        start.tick = e.tick;
+        start.value = pitchOffset;
+        start.target = target;
+        start.lengthTicks = length;
+        start.offset = e.offset;
+        nodes.push_back(start);
+        slide.active = true;
+        slide.startTick = e.tick;
+        slide.from = pitchOffset;
+        slide.landTick = e.tick + length;
+        slide.target = target;
+        slide.length = length;
+        slide.offset = e.offset;
+        pitchOffset = target;
+        break;
+      }
+      case 0xDA: {  // Portamento on, speed (0 means 0x100)
+        EffectNode arm;
+        arm.kind = EffectNodeKind::PortamentoArm;
+        arm.sink = EffectNodeSink::Pitch;
+        arm.shape = NodeShape::Arm;
+        arm.tick = e.tick;
+        arm.value = pitchOffset;
+        arm.offset = e.offset;
+        arm.settings.rate = e.raw[0] == 0 ? 0x100 : static_cast<int>(e.raw[0]);
+        nodes.push_back(arm);
+        break;
+      }
+      case 0xDB: {  // Portamento off
+        EffectNode off;
+        off.kind = EffectNodeKind::PortamentoOff;
+        off.sink = EffectNodeSink::Pitch;
+        off.shape = NodeShape::Off;
+        off.tick = e.tick;
+        off.offset = e.offset;
+        nodes.push_back(off);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (slide.active) emitLanding();
+  (void)lastTick;
+}
+
 }  // namespace
 
 std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track, EffectKind tabKind) {
@@ -567,12 +708,15 @@ std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track
   if (tabKind == EffectKind::Pan) extractPan(sequence, track, nodes);
   if (tabKind == EffectKind::TremoloDepth) extractTremolo(sequence, track, nodes);
   if (tabKind == EffectKind::VibratoDepth) extractVibrato(sequence, track, nodes);
+  if (tabKind == EffectKind::PitchWheel) extractPitch(sequence, track, nodes);
   std::stable_sort(nodes.begin(), nodes.end(),
                    [](const EffectNode& a, const EffectNode& b) { return a.tick < b.tick; });
   return nodes;
 }
 
 LevelExportOutcome effectNodeExportOutcome(EffectNodeKind kind, LevelTargetFamily family) noexcept {
+  // A DERIVED node (a note-on reset) is arithmetic over events that DO export; it has no event of its own.
+  if (kind == EffectNodeKind::PitchReset) return LevelExportOutcome::DerivedOnly;
   if (family == LevelTargetFamily::Nes) return LevelExportOutcome::Dropped;
   const EffectNodeInfo& info = effectNodeInfo(kind);
   const bool panLfo = info.sink == EffectNodeSink::PanLfo;

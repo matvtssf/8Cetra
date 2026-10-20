@@ -75,6 +75,10 @@ enum class EffectNodeKind : std::uint8_t {
   VibratoDepth,  // 0xB5 VibratoDepth: the depth plus bit 7's wide/narrow cents range
   VibratoSlide,  // 0xDD VibratoDepthFade: length + target; rampEnd distinguishes start from landing/cut
   VibratoOff,    // 0xB6 Vibrato off
+  PitchSlide,    // 0xA4 PitchSlide: delay/length + signed semitones; the one-shot pitch glide
+  PitchReset,    // derived: a note-on clears the accumulated slide offset (read-only)
+  PortamentoArm, // 0xDA portamento on, speed (0 means 0x100)
+  PortamentoOff, // 0xDB portamento off
   Count
 };
 

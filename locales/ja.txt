@@ -966,6 +966,15 @@ effect.node.vibratoSlide.name = ビブラート深さフェード
 effect.node.vibratoSlide.explain = 0xDD: 深さのランプ。開始=長さ、着地=目標値。中断されたスライドはカットされ読み取り専用です。
 effect.node.vibratoOff.name = ビブラートオフ
 effect.node.vibratoOff.explain = 0xB6: ビブラートをオフにします。範囲はここで終わります。
+effect.node.pitchSlide.name = ピッチスライド
+effect.node.pitchSlide.explain = 0xA4: 一度きりのピッチ滑り (長さ + 符号付き半音)。オペランドは有効なオフセットへの差分で、ノートオンでオフセットはクリアされます。
+effect.node.pitchReset.name = スライドリセット (ノートオン)
+effect.node.pitchReset.explain = 読み取り専用の派生ポイント: ノートオンが累積スライドオフセットをクリアしたため、スライドで到達したピッチはもう有効ではありません。
+effect.node.portamentoArm.name = ポルタメントオン
+effect.node.portamentoArm.explain = 0xDA: 速度付きでポルタメントをオン (0は0x100)。前のノートからピッチが滑ります。
+effect.node.portamentoOff.name = ポルタメントオフ
+effect.node.portamentoOff.explain = 0xDB: ポルタメントをオフ。次のノートは自身のピッチで始まります。
+effect.page.portamentoSpeed = 速度 {speed} (0 = 0x100)
 effect.page.depthRange = 範囲 {range}
 effect.page.depthRangeWide = ±700セント (bit 7)
 effect.page.depthRangeNarrow = ±50セント
