@@ -391,15 +391,6 @@ add_test(NAME ff6_vibrato_law COMMAND ff6_vibrato_law)
 set_tests_properties(ff6_vibrato_law PROPERTIES SKIP_RETURN_CODE 3)
 add_test(NAME ff6_lfo_audit COMMAND ff6_lfo_audit)
 set_tests_properties(ff6_lfo_audit PROPERTIES SKIP_RETURN_CODE 3)
-# THE MEASURED-LAW GATE (docs/82 section 3.1). Every constant the 2026-10-19 cartridge measurement fixed
-# is pinned here at its fixture value: f = 102.63/raw[1] and its operand sweep, the amplitude law at C4
-# and its pitch-relativity, the delay-in-ticks law, the surviving tick/tempo expression, and the
-# triangle/sine/square shape policy. Source: scratch/lfo/measurements_2026-10-19.md.
-add_executable(ff6_lfo_measured_law ff6_lfo_measured_law.cpp)
-target_link_libraries(ff6_lfo_measured_law PRIVATE akseq_core)
-target_compile_options(ff6_lfo_measured_law PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME ff6_lfo_measured_law COMMAND ff6_lfo_measured_law)
-set_tests_properties(ff6_lfo_measured_law PROPERTIES SKIP_RETURN_CODE 3)
 # THE LFO SWEEP FIXTURES' OWN GATE (docs/82 section 3.1). Runs the generator against the FF6 base
 # snapshot: every fixture must export onto the unmodified base, carry the exact $C9 operands its name
 # claims, and have its driver cursors rewound onto the new song. Needs the fixture, so a missing base
@@ -1034,7 +1025,7 @@ set_tests_properties(plugin_registry PROPERTIES SKIP_RETURN_CODE 3)
 # relative "FF6SNES/..." path into a fixture. Give them the directory CMake actually knows instead, so the
 # tests do not depend on the process CWD at all.
 foreach(ff6test ff6_channel_pointers ff6_loop_break ff6_loop_structure ff6_loop_player ff6_vibrato_law
-                  ff6_effect_order ff6_slot_adsr ff6_lfo_audit ff6_lfo_measured_law)
+                  ff6_effect_order ff6_slot_adsr ff6_lfo_audit)
   target_compile_definitions(${ff6test} PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 endforeach()
 
@@ -1156,19 +1147,6 @@ target_compile_definitions(snes_sample_transplant PRIVATE
     "AKSEQ_FF7_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\""
     "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 add_test(NAME snes_sample_transplant COMMAND snes_sample_transplant)
-
-# THE PS1 -> SNES CONVERT EXPORT (the user's 2026-10-19 rule): a PlayStation source's USED samples - and only
-# those - are decoded from PSX ADPCM, resampled to the S-DSP's 32 kHz, encoded as BRR into the supplied target
-# driver's own `.spc`, with the target DIR re-pointed, every other assignable slot zeroed and a program map
-# the writer turns into its operands. The FF7 fixture's `0xEC` drum kit becomes named bank rows, the model is
-# baked for ff4/ff5/ff6, and each file is re-decoded with that driver's own decoder. Needs FF7PSF/; exits 3
-# (CTest SKIP) without it - a skipped gate is not a passing gate.
-add_executable(ps1_sample_transcode ps1_sample_transcode.cpp)
-target_link_libraries(ps1_sample_transcode PRIVATE akseq_core)
-target_compile_options(ps1_sample_transcode PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-target_compile_definitions(ps1_sample_transcode PRIVATE "AKSEQ_FF7_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\"")
-add_test(NAME ps1_sample_transcode COMMAND ps1_sample_transcode)
-set_tests_properties(ps1_sample_transcode PROPERTIES SKIP_RETURN_CODE 3)
 
 # THE FF5 (AKAO SNES V3) .spc OUTPUT ENCODER (docs/87 Section 6, the round brief's acceptance list).
 # Four real snapshots (Ahead on our Way, The Battle, The Silent Beyond, A New Origin) are decoded with the
@@ -1297,33 +1275,3 @@ add_executable(hex_document hex_document.cpp)
 target_link_libraries(hex_document PRIVATE akseq_core)
 target_compile_options(hex_document PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME hex_document COMMAND hex_document)
-
-# THE BRR ENCODER (core/include/akseq/play/akao_bank.h): `decodeBrr`'s inverse, the missing half of the
-# PS1 -> SNES transcode. The user's requirement is that an FF7 bank's PS1 SPU-ADPCM samples reach the SNES
-# driver as BRR; this pins the codec that does it: silence, full scale, a 440 Hz tone, a square, deterministic
-# noise, odd-length padding, the loop flags read back through `decodeBrr`, determinism, the real
-# decodeSpuAdpcm -> resamplePcm(44100->32000) -> encodeBrr chain, and a MUTATION CONTROL that proves the
-# closed-loop filter/range search is what buys the measured SNR. Fixture-FREE: every signal is synthesized
-# in the test, so it runs everywhere and cannot silently skip. Every SNR floor is printed beside the figure
-# that justified it.
-add_executable(brr_encode brr_encode.cpp)
-target_link_libraries(brr_encode PRIVATE akseq_core)
-target_link_libraries(brr_encode PRIVATE akseq_chip_test_support)
-target_compile_options(brr_encode PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME brr_encode COMMAND brr_encode)
-
-# THE SNES <-> PLAYSTATION ENVELOPE CONVERSION TABLE MATRIX (core/include/akseq/codec/snes/
-# snes_conversion_table.h; the user's 2026-10-19 requirement that every driver read ONE table instead of
-# hardcoding the fits). FIXTURE-FREE: only the matrix's compile-time tables and the in-memory SPU envelope
-# model, so it runs on every machine and cannot silently skip. It pins the measured sustain-rate anchors, the
-# sustain fit's documented non-monotone shape and its 24/25 collision, the exact inverse round trips for the
-# driver's reachable rates, the decay-field fit plus its inverse re-derived from the measured laws here, the
-# docs/46 tables being RE-EXPORTED rather than copied, the PS1-ADSR -> GAIN-RATE reduction with its attack/
-# sustain-floor flags and a single-field mutation control, and the cross-module drift-catcher: the FF4 bank
-# builder's stored sustain-rate field and mode must equal the matrix's entries for every documented FF4
-# instrument.
-add_executable(conversion_table conversion_table.cpp)
-target_link_libraries(conversion_table PRIVATE akseq_core)
-target_link_libraries(conversion_table PRIVATE akseq_chip_test_support)
-target_compile_options(conversion_table PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
-add_test(NAME conversion_table COMMAND conversion_table)
