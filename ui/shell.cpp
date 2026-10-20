@@ -9659,11 +9659,17 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     struct SnesCase {
       const char* driver;
       const char* rom;
+      int startRow;        // the first row to try (FF4's row 0 is not a song header; CT's row 0 is junk)
+      bool expectSlotBank;  // the bank must be the recorded per-song slot map, not the address-order auto one
     };
     const SnesCase snesCases[] = {
-        {"ff4", "FF4SNES/Final Fantasy IV (Japan).sfc"},
-        {"ff5", "FF5SNES/Final Fantasy V (Japan).sfc"},
-        {"ff6", "FF6SNES/Final Fantasy VI (Japan).sfc"},
+        {"ff4", "FF4SNES/Final Fantasy IV (Japan).sfc", 0, false},
+        {"ff5", "FF5SNES/Final Fantasy V (Japan).sfc", 0, false},
+        {"ff6", "FF6SNES/Final Fantasy VI (Japan).sfc", 0, false},
+        // THE CARTRIDGE ROUTE THIS ROUND FIXED: a CT ROM song's preview must build the same recorded slot
+        // bank the open path does (the user's "the samples don't import" was the auto bank's address-order
+        // program map). Row 0 is a false-positive V4 header, so start at row 1.
+        {"ct", "CTSNES/Chrono Trigger (USA).sfc", 1, true},
     };
     for (const SnesCase& testCase : snesCases) {
       if (!std::filesystem::exists(testCase.rom)) {
@@ -9684,7 +9690,8 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       int nativeVoices = 0;
       int started = 0;
       std::string effects;
-      for (int row = 0; row < 8 && row < static_cast<int>(snesSongs_.size()); ++row) {
+      const int lastRow = std::min(8, static_cast<int>(snesSongs_.size()));
+      for (int row = testCase.startRow; row < lastRow; ++row) {
         const int playsBefore = playback_.sandboxPlayCount();
         previewPlaySong(row);
         const int delta = playback_.sandboxPlayCount() - playsBefore;
@@ -9703,23 +9710,45 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                       ": FAIL: no row of the ROM reached the preview player");
         continue;
       }
+      // THE BANK THE PREVIEW JUST BUILT. The preview branch calls `snesBankForImport` with the row's index;
+      // asking the same function the same question is what a check in this file can see, and for CT the
+      // answer must be the recorded slot bank (a null/bool-only check cannot tell the auto bank's
+      // address-order map from the game's own).
+      SnesBankChoice previewChoice =
+          snesBankForImport(testCase.driver, romBytes_, {}, nullptr, snesSongs_[static_cast<std::size_t>(playedRow)].index);
+      const bool slotBankOk = !testCase.expectSlotBank || previewChoice.romSlotBuilt;
+      std::string slotBankNote;
+      if (testCase.expectSlotBank) {
+        slotBankNote = previewChoice.romSlotBuilt
+                           ? std::string(" bank=recorded-slot-map")
+                           : std::string(" bank=AUTO(WRONG: ") + previewChoice.detail + ")";
+      }
       stopSongListPreview();
       // THE ASSERTION, in two halves: audio was produced, and the S-DSP echo was present, enabled and
       // audibly returning. `audible=0` is the wired-but-dry state this check exists to catch.
       const bool echoPresent = effects.find("snesEcho[present,enabled") != std::string::npos;
       const bool echoAudible = effects.find("audible=0") == std::string::npos;
       // THE S-DSP'S OWN EIGHT VOICES: a native SNES document must stay inside them (the user's "1:1 for
-      // tracks to VU hardware meters", and the reason the 8-track clamp exists at all).
-      const bool nativeWidth = nativeVoices == 8;
-      const bool pass = peak > 0 && echoPresent && echoAudible && nativeWidth;
+      // tracks to VU hardware meters", and the reason the 8-track clamp exists at all). A song may use FEWER
+      // than eight (CT's "Memories of Green" has seven), so the bound is what is asserted, not equality with
+      // the FF fixtures' eight.
+      const bool nativeWidth = nativeVoices > 0 && nativeVoices <= 8;
+      const bool pass = peak > 0 && echoPresent && echoAudible && nativeWidth && slotBankOk;
       char line[768];
-      std::snprintf(line, sizeof(line), "songlist preview %s: row=%d started=%d peak=%d effects %s -> %s",
-                    testCase.driver, playedRow, started, peak, effects.c_str(),
+      std::snprintf(line, sizeof(line), "songlist preview %s: row=%d started=%d peak=%d voices=%d effects %s%s -> %s",
+                    testCase.driver, playedRow, started, peak, nativeVoices, effects.c_str(),
+                    slotBankNote.c_str(),
                     pass ? "PASS: the SNES preview plays the song's S-DSP echo"
                          : (!echoPresent ? "FAIL: the SNES preview's model carries no S-DSP echo"
                                          : (!echoAudible
                                                 ? "FAIL: the echo is wired but never produced a wet sample"
-                                                : "FAIL: the preview rendered silence")));
+                                                : (!slotBankOk
+                                                       ? "FAIL: a CT ROM preview used the address-order "
+                                                         "auto bank instead of the recorded slot map"
+                                                       : (!nativeWidth
+                                                              ? "FAIL: the preview used more than the S-DSP's "
+                                                                "eight voices"
+                                                              : "FAIL: the preview rendered silence")))));
       out.push_back(line);
     }
   }
