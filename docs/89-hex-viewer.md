@@ -318,7 +318,7 @@ same run reported a heap-use-after-free; the ASan run is what found it, and it i
 
 ### 4.6 Looked at, not only measured
 
-Screenshots (in the gitignored `shots/`, reviewed one by one, in the FINAL two-column layout the user asked
+Screenshots (in the gitignored `scratch/shots/`, reviewed one by one, in the FINAL two-column layout the user asked
 for): the sequence source with a note selected and its explanation in one frame (`hex-en-sequence.png`), the
 same while playing so the live spans and the follow scroll are visible (`hex-en-live.png`), the PSF container
 at its `title` tag (`hex-en-psf.png`), the FF5 `.spc` at an ARAM event (`hex-en-spc.png`), the Japanese UI
@@ -339,7 +339,7 @@ binary:
 * `dist\8Cetra\8Cetra.exe --selftest-hex --exit-after 40000` (run from a clean working directory) →
   **`hex selftest: PASS`**, exit 0 (the same transcript as §4.4, including the octave, note-rule and FF5-ARAM
   assertions);
-* a capture from the packaged exe with `--locale ja --hex-note` (`shots/hex-ja-dist.png`, reviewed) shows the
+* a capture from the packaged exe with `--locale ja --hex-note` (`scratch/shots/hex-ja-dist.png`, reviewed) shows the
   two-column MML tab, a selected note byte, and a **fully Japanese explanation page** — title, rule, field
   names and values;
 * `tools\package_dist.ps1`'s own gates passed on the package: launch + screenshot, `--selftest-edit`,

@@ -35,7 +35,7 @@ around trough/bar/stripe, the trough drawn as a **filled** 1-logical-px border (
 boundary again) with integer inner and outer rects, the bar an integer rect inside the cell with the level
 mapping unchanged, the number clipped to its own integer label rect.
 
-**Proof** (`shots/vu-pixels/leakmap.py` rebuilds the cell+label rects from the widget's constants and counts
+**Proof** (`scratch/shots/vu-pixels/leakmap.py` rebuilds the cell+label rects from the widget's constants and counts
 pixels outside them that differ from the pane surface; label rects are excluded so text cannot mask it):
 
 | capture | before | after |

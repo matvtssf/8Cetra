@@ -863,17 +863,17 @@ from the repository root.
   numberedKeys=88` — every key painted its sample colour and the numbers sit 6px above the key's bottom edge
   (2px inset + 3px band + 1 clear row), which is the bottom-alignment claim measured rather than asserted.
 * **Screenshots, looked at** (`--rail 3` is the Instruments tab), from `akseq-qt.exe`:
-  * `shots/instrument-strips.png` and `-ja.png` — an FF8 song's real instruments as **horizontal strips**:
+  * `scratch/shots/instrument-strips.png` and `-ja.png` — an FF8 song's real instruments as **horizontal strips**:
     SAMPLE first (`016` in the sample's own colour), LOW KEY / HIGH KEY text fields, the six knobs with
     readable values, the REVERB switch showing `INHERIT` for a melodic region, the ENVELOPE preview beside
     them (a real curve with 28,977 generator points), the keyboard above with bottom-aligned coloured
     numbers, and the destination modal's button in the map heading. The Japanese run shows every new word
     translated (`サンプル`, `最低鍵`, `エンベロープ`, `継承`, `エフェクトの格納先...`), so the retranslate
     path is real.
-  * `shots/instrument-ff7.png` — an FF7 instrument with no map: the hint sentence
+  * `scratch/shots/instrument-ff7.png` — an FF7 instrument with no map: the hint sentence
     "no key map: the assigned samples cover the whole keyboard. ADD REGION starts one." and the
     whole-keyboard sample colour (`#0`) on every key.
-  * `shots/instdest.png` — the **EFFECT DESTINATIONS modal** (`--shot-dialog instdest`), the real dialog: the
+  * `scratch/shots/instdest.png` — the **EFFECT DESTINATIONS modal** (`--shot-dialog instdest`), the real dialog: the
     OUTPUT DRIVER line, the TARGET DRIVER picker and all eight EFFECT/STORAGE/CARRIER rows plus the
     APPLICATION sentence, with the Close button.
   **The strips' first render was defective and is recorded here rather than quietly fixed**: the knob values
@@ -887,11 +887,11 @@ from the repository root.
   check only the visible panes, and the preview's x is compared against the strips' x.
 * **Second pass, same day** (the user's follow-up: MIDI PRG#/NOTE on the header lines, no knob background
   fill, more border contrast, the step buttons, wider strips / larger envelope, centred header captions, and
-  the FF4 GAIN explanation). Evidence: `shots/instrument-strips4.png` and `-ja.png` (FF8) — the two-line
+  the FF4 GAIN explanation). Evidence: `scratch/shots/instrument-strips4.png` and `-ja.png` (FF8) — the two-line
   header (NAME + MIDI PRG#, SOURCE + NOTE), knobs without the raised disc so the row colour shows through,
   the strip column ending after REVERB, the 300px envelope preview with its curve and the blank space below,
   the step triangles painted by `ValueSpin` with the digits visible beside them, and the Japanese run showing
-  `MIDI プログラム#` / `ノート` translated; `shots/instrument-ff73.png` (FF7, no map); `shots/instdest-ff4.png`
+  `MIDI プログラム#` / `ノート` translated; `scratch/shots/instrument-ff73.png` (FF7, no map); `scratch/shots/instdest-ff4.png`
   — the FF4 destination table with ATTACK/SUSTAIN RATE/SUSTAIN MODE explaining the GAIN envelope and `$DC`
   software volume programs, RELEASE saying `$DD GainRelease (switches the voice to GAIN decay)`. `verify_checks`
   still reports OVERALL PASS, `selftest-ui` FAIL=0, `ui-strings` 65/65 both locales, and the pane's readback

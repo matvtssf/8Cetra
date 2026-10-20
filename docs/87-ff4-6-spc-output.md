@@ -159,7 +159,7 @@ round brief named, and prints the table).
 (761%)` with the used figure and percentage red and the limit normal, and VU strips 9–24 red while 1–8
 stay grey. `docs/images/snes-export-limit-modal.png` — the warning modal: "Cannot export this song as it is", the
 8-channel/16-track sentence, the over-budget 487K/64K sentence, and the default-off consolidate option.
-`shots/ui-limits-*.png` (ui-limits workstream) add the real `.spc` load path, the Songs-tab card and the
+`scratch/shots/ui-limits-*.png` (ui-limits workstream) add the real `.spc` load path, the Songs-tab card and the
 yellow near-limit state. The Echo rename is looked at in `docs/images/echo-preset-en.png` / `echo-preset-ja.png`
 ("Echo preset" / "エコー プリセット").
 

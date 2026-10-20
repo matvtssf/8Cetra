@@ -145,7 +145,7 @@ Landed and verified:
 - **UI**: VU channels 9–24 red under an 8-channel target, ARAM `used / 64 KiB` with the used figure and
   percentage red over the budget and yellow from 60 KiB, the export warning modal with a default-off
   consolidate option, and the "Reverb"→"Echo" rename in `en` and `ja` (loc_catalog 5,726/0; `--ui-strings`
-  65/65 in both). Screenshots looked at: `docs/images/ff5-target-hardware-limits.png`, `docs/images/snes-export-limit-modal.png`, `docs/images/echo-preset-en.png` / `echo-preset-ja.png` (the per-workstream captures live in the gitignored `shots/`).
+  65/65 in both). Screenshots looked at: `docs/images/ff5-target-hardware-limits.png`, `docs/images/snes-export-limit-modal.png`, `docs/images/echo-preset-en.png` / `echo-preset-ja.png` (the per-workstream captures live in the gitignored `scratch/shots/`).
 - **Echo**: the Player runs an S-DSP echo (8-tap FIR, EDL/EFB/EVOL/FLG, per-voice EON from the existing send
   bus) instead of the PS1 reverb whenever the model carries `Sequence::snesEcho`; PS1 playback is pinned
   byte-identical by the existing reverb tests. Exported DSP blocks are written only from snapshot-derived

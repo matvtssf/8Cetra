@@ -58,10 +58,10 @@ fills every positive gap with explicit rests in ≤256-tick chunks. Post-fix: ex
 
 ## 3. VU-meter evidence (screenshots, looked at)
 
-* `shots/vu-ff9-dynamic.png` — session output driver **ff9**, `--play`: five voices engaged, and the numbers
+* `scratch/shots/vu-ff9-dynamic.png` — session output driver **ff9**, `--play`: five voices engaged, and the numbers
   under the lit cells read **10, 11, 3, 6, 5** — the TRACKS being served, not the hardware channels. The
   assignment is visibly staggered rather than 1:1.
-* `shots/vu-ff7-statica.png` — same song, default **ff7** session driver: the lit cells are labelled **7, 8, 9**,
+* `scratch/shots/vu-ff7-statica.png` — same song, default **ff7** session driver: the lit cells are labelled **7, 8, 9**,
   i.e. their hardware channel numbers, unchanged from before this round.
 
 (`--report` with `--play` prints `spuChannels lit=5/24 mask=0x00001F` in ff9 mode and `mask=0x000F80` in ff7

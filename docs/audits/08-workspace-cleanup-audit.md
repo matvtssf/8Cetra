@@ -475,6 +475,36 @@ as ours; `packages/**/lib` was one directory level deeper than the audit's one-l
 therefore deleted in the run as well (57.9 MiB). **Remaining: Tier 2 (harness `tmp/`, ≈11.0 GiB), Tier 3
 (legacy prune, ≈0.36 GiB) and Tier 4 (scratch evidence, 5.7 GiB) are not executed.**
 
+### 2026-10-19 20:20 — post-Tier-1 follow-ups (shots, tools caches, ACL-recovery folders)
+
+Owner follow-up: "the shots folder can probably be moved to the scratch folder… what is up with the tests
+folder? and the tools?" Actions taken after answering that question with evidence:
+
+- **`shots/` moved to `scratch/shots/`** — 142 files / 14.25 MiB (all untracked/ignored evidence; 0 tracked),
+  with the pre-existing `scratch/shots/map.png` renamed to `map-2026-10-16.png`. Twelve references in five
+  current docs (`81`, `85`, `87`, `88`, `89`) and one in `docs/STATE.md` were updated from `shots/…` to
+  `scratch/shots/…`; every cited screenshot path was verified to resolve at the new location. The root
+  `shots/` folder is gone. Historical docs (`docs/archive/`, `docs/audits/00-07` and the evidence fragments)
+  keep their original `shots/` paths as dated snapshots.
+- **`tools/` generated artifacts pruned** — 2.48 MiB removed: 123 `__pycache__/*.pyc` files (1.80 MiB),
+  `tools/ff5/diagnostics/ff5_dump.exe` (672 KiB) and `tools/ff5/diagnostics/_logs/` (5 logs, 29 KiB). All
+  were gitignored build/measurement output; **zero ignored files remain under `tools/`**. The 170 tracked
+  tool sources (170 files after the prune) were left untouched, as were the 3 untracked scripts belonging
+  to the concurrent session.
+- **`tests/` left untouched by design** — it is 122 tracked source files (118 `.cpp`), and `ctest -N` in
+  `build-ui` lists **127 registered tests including 9 `gate_` tests**; the 3 `.cpp` files that look
+  unregistered (`spu_gauss`, `spu_rate`, `spu_hardware`) are registered through a `foreach` loop at
+  `tests/CMakeLists.txt:609`. There are no orphan test sources. `tests/` is product verification source,
+  not scratch.
+- **ACL-recovery artifact folders archived and removed from the workspace root** —
+  `C:\AI_Work\Akao_Sequencer-acl-recovery` and `C:\AI_Work\dsh-acl-recovery` (three files each: original
+  DACL backup JSON, the generated restore `.ps1`, and the JSONL repair audit trail; 112 KB total) were
+  copied to `scratch/_cleanup_quarantine/acl-recovery-2026-10-19/` and the top-level folders removed.
+
+After the follow-ups: `C:\AI_Work` has **15 top-level entries** (was 17 after Tier 1, 21 before); the repo
+is 7.006 GiB / 24,340 files with `tests/` 3.27 MiB, `tools/` 2.14 MiB, `scratch/shots/` 14.28 MiB and no
+root `shots/`.
+
 ---
 
 ## 13. Uncertainties
