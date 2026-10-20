@@ -1121,6 +1121,52 @@ effect.rack.off = OFF
 effect.rack.noTempo = no tempo events
 effect.rack.noLane = no {lane} lane on this track
 effect.rack.noValues = no values
+
+# --- the Volume tab's TYPED LEVEL NODES (docs/91) ------------------------------------------------
+#. The Volume tab draws one effective line (volume x expression / 127) and marks every breakpoint with
+#. the KIND of event that produced it. These are the node kinds; the left pane explains the selected
+#. node with name / explanation / edit rule, and the page header counts them.
+level.node.volumeSet.name = Channel volume set
+level.node.volumeSet.explain = 0xA3: the track's own level. It multiplies expression, so this set never lowers the sound on its own - the effective level is volume x expression / 127.
+level.node.volumeSet.edit = Its 0xA3 operand is the setting an edit writes.
+level.node.expressionSet.name = Expression set
+level.node.expressionSet.explain = 0xA8: the multiplier on top of channel volume. The effective level is volume x expression / 127.
+level.node.expressionSet.edit = Its 0xA8 operand is the setting an edit writes.
+level.node.expressionRamp.name = Expression fade
+level.node.expressionRamp.explain = 0xA9 ExpressionFade: the ONLY native ramp in the format. The start handle holds the length, the landing handle holds the target; the direction is derived from start and target. There is no volume-ramp opcode, so an imported volume swell is this node.
+level.node.expressionRamp.edit = The start handle is the length; the landing handle is the target.
+level.node.defaultLevel.name = Driver start state
+level.node.defaultLevel.explain = AKAO starts every track at volume 127 x expression 127. This is the driver's default, not an event in the song.
+level.node.defaultLevel.edit = Read-only: nothing was written for this point, so there is no operand to change.
+level.node.fadeCut.name = Fade cut
+level.node.fadeCut.explain = A later level event interrupted this fade, so it never reached its target. The height drawn is the interpolated level in force at the cut, which is what the audio plays.
+level.node.fadeCut.edit = Read-only: it is arithmetic on a cancelled fade, not a setting.
+#. The Volume page's left pane (ui/effect_rack_view.cpp): legend/readback for the typed nodes.
+level.page.title = LEVEL NODES
+level.page.click = Click a node on the lane to see what kind it is.
+level.page.none = no level events on this track
+level.page.header = {nodes} nodes: {volume} volume set(s), {expression} expression set(s), {ramps} ramp(s), {derived} derived
+level.page.selected = selected node
+level.page.tick = t={tick}   level={level}
+level.page.operands = volume {volume} x expression {expression}
+level.page.direction = direction: {direction}
+level.page.direction.up = fade up
+level.page.direction.down = fade down
+level.page.direction.flat = flat (target equals start)
+level.page.ramp = aimed at {target} over {length} ticks
+level.page.cutRun = ran {elapsed} of {length} ticks
+level.page.source = from 0x{opcode} {name} at byte 0x{offset}
+level.page.derivedSource = derived point: no source event
+level.page.program = level program: {count} consecutive ramps
+level.page.export.native = export: a native event for {driver}
+level.page.export.baked = export: {driver} converts it to its own level command
+level.page.export.bakedOrDropped = export: {driver} writes it only when the fade is at its own tick, and drops it (counted) otherwise
+level.page.export.dropped = export: {driver} cannot write it - dropped
+level.page.export.derived = export: no event of its own; the events it derives from export normally
+level.page.provenance.snes = Super Famicom import: volume fades are stored as expression fades (0xA9). The model keeps no per-event source command.
+level.page.provenance.nes = NES import: channel levels were converted to expression fades (0xA8/0xA9).
+level.page.legend = kinds on this lane
+level.page.footer = {count} node(s)
 tool.pencil = Pencil
 tool.pencil.desc = Draw new notes on the grid
 tool.select = Select

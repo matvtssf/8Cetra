@@ -47,9 +47,14 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
     point.fadeStart = false;
     point.fadeEnd = atTick >= fadeEndTick;
     point.expressionOffset = point.fadeEnd ? fadeOffset : 0xFFFFFFFFu;
+    // The target the 0xA9 named, whether the fade landed or was cut. A cut point's `expression` is the
+    // INTERPOLATED level (what the lane must draw); this is what it was aiming at (level_nodes.h shows it).
+    point.fadeTarget = fadeToValue;
+    point.fadeLengthTicks = fadeEndTick - fadeStartTick;
     points.push_back(point);
     current.expression = point.expression;
     current.expressionOffset = point.expressionOffset;
+    current.fadeTarget = -1;
     fading = false;
   };
 
@@ -69,6 +74,7 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
         current.tick = e.tick;
         current.fadeStart = false;
         current.fadeEnd = false;
+        current.fadeTarget = -1;  // a set is not part of any fade
         points.push_back(current);
         break;
       case 0xA8:  // Expression
@@ -77,6 +83,7 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
         current.tick = e.tick;
         current.fadeStart = false;
         current.fadeEnd = false;
+        current.fadeTarget = -1;  // a set is not part of any fade
         points.push_back(current);
         break;
       case 0xA9: {  // ExpressionFade: length then target, exactly as the player reads them
@@ -92,6 +99,8 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
         from.expressionOffset = e.offset;
         from.fadeStart = true;
         from.fadeEnd = false;
+        from.fadeTarget = target;
+        from.fadeLengthTicks = length;
         points.push_back(from);
 
         fadeStartTick = e.tick;
@@ -104,6 +113,7 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
         current.expression = target;
         current.expressionOffset = e.offset;
         current.tick = fadeEndTick;
+        current.fadeTarget = -1;  // only the fade's own points carry the target; the state after it is a level
         break;
       }
       default:

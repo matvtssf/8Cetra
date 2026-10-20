@@ -46,6 +46,10 @@ set(AKSEQ_CORE_SOURCES
   src/edit/loop_regions.cpp
   src/edit/slur_spans.cpp
   src/edit/volume_lane.cpp
+  # THE TYPED BREAKDOWN OF THE VOLUME LANE (docs/91): channel-volume sets, expression sets, expression
+  # ramps, and the derived default/cut knots, plus the registry of what each kind is. Pure model, so the Qt
+  # Volume page and the tests classify a node the same way.
+  src/edit/level_nodes.cpp
   src/edit/effect_lanes.cpp
   src/mml/mml.cpp
   # THE HEX VIEWER'S DATA MODEL (akseq/hexdoc/hex_document.h): bytes plus the meaning of every byte

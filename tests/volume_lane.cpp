@@ -160,6 +160,13 @@ int main() {
     if (points.size() == 5) {
       check(points[3].tick == 96 && points[3].expression == 50, "the fade starts from the level in force");
       check(points[4].tick == 192 && points[4].expression == 0, "and lands at the target 96 ticks later");
+      // THE FADE'S OWN NUMBERS travel on its points, not only in the 0xA9's bytes: the typed-node view
+      // shows the target and length, and an interrupted fade's cut point needs them most (its expression
+      // is the interpolated level, not the target).
+      check(points[3].fadeTarget == 0 && points[3].fadeLengthTicks == 96,
+            "the fade's start records the target (0) and the length (96) it was given");
+      check(points[4].fadeTarget == 0 && points[4].fadeLengthTicks == 96,
+            "and so does its landing");
     }
   }
 
@@ -206,6 +213,11 @@ int main() {
                 std::to_string(points[3].expression) + ")");
       check(!points[3].fadeEnd && points[3].expressionOffset == 0xFFFFFFFFu,
             "and carries no edit handle, because no operand is behind it");
+      check(points[3].fadeTarget == 20 && points[3].fadeLengthTicks == 192,
+            "but it still records what the cancelled fade was AIMING at (20 over 192 ticks)");
+      check(points[2].fadeTarget == 20 && points[2].fadeLengthTicks == 192,
+            "and so does the fade's start, which is the point the user would edit to change it");
+      check(points[4].fadeTarget == -1, "the interrupting event is not part of any fade");
       check(points[4].tick == 96 && points[4].expression == 50 && !points[4].fadeStart,
             "the interrupting event's own value lands at the same tick");
       // THE PROPERTY THE USER SEES: no point may ramp the wrong way across an interruption. Every step

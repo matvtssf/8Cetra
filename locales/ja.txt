@@ -936,6 +936,52 @@ effect.rack.off = オフ
 effect.rack.noTempo = テンポイベントなし
 effect.rack.noLane = このトラックに {lane} レーンはありません
 effect.rack.noValues = 値なし
+
+# --- Volume タブの型付きレベルノード (docs/91) --------------------------------------------------------
+#. Volume タブは実効値の線 (音量 x エクスプレッション / 127) を描き、各ブレークポイントを生成した
+#. イベントの「種類」で印を付けます。左ペインは選択ノードの名前・説明・編集規則を出し、ヘッダーは
+#. 種類ごとの数を表示します。
+level.node.volumeSet.name = チャンネル音量セット
+level.node.volumeSet.explain = 0xA3: トラック自身の音量です。エクスプレッションに掛かるため、これ単独では音は下がりません。実効値は 音量 x エクスプレッション / 127 です。
+level.node.volumeSet.edit = 編集で書き込むのは 0xA3 のオペランドです。
+level.node.expressionSet.name = エクスプレッションセット
+level.node.expressionSet.explain = 0xA8: チャンネル音量に掛かる乗数です。実効値は 音量 x エクスプレッション / 127 です。
+level.node.expressionSet.edit = 編集で書き込むのは 0xA8 のオペランドです。
+level.node.expressionRamp.name = エクスプレッション フェード
+level.node.expressionRamp.explain = 0xA9 ExpressionFade: この形式で唯一のネイティブなランプです。開始ハンドルが長さ、着地ハンドルがターゲットを持ち、向きは開始値とターゲットから決まります。音量ランプの命令は存在しないため、取り込んだ音量スウェルもこのノードになります。
+level.node.expressionRamp.edit = 開始ハンドルが長さ、着地ハンドルがターゲットです。
+level.node.defaultLevel.name = ドライバ初期状態
+level.node.defaultLevel.explain = AKAO はどのトラックも 音量127 x エクスプレッション127 で開始します。曲のイベントではなくドライバの既定値です。
+level.node.defaultLevel.edit = 読み取り専用: この点には何も書かれていないため、変更できるオペランドがありません。
+level.node.fadeCut.name = フェード中断点
+level.node.fadeCut.explain = 後続のレベルイベントがこのフェードを中断したため、ターゲットには到達していません。描かれる高さは中断時点で有効な補間値で、実際に鳴る値です。
+level.node.fadeCut.edit = 読み取り専用: キャンセルされたフェードの計算値で、設定ではありません。
+#. Volume ページの左ペイン (ui/effect_rack_view.cpp) の見出しと読み出し。
+level.page.title = レベルノード
+level.page.click = レーン上のノードをクリックすると種類が表示されます。
+level.page.none = このトラックにはレベルイベントがありません
+level.page.header = {nodes} ノード: 音量セット {volume}、エクスプレッションセット {expression}、ランプ {ramps}、派生 {derived}
+level.page.selected = 選択中のノード
+level.page.tick = t={tick}   レベル={level}
+level.page.operands = 音量 {volume} x エクスプレッション {expression}
+level.page.direction = 向き: {direction}
+level.page.direction.up = フェードアップ
+level.page.direction.down = フェードダウン
+level.page.direction.flat = フラット (ターゲットが開始値と同じ)
+level.page.ramp = ターゲット {target}、長さ {length} ティック
+level.page.cutRun = {length} ティックのうち {elapsed} ティックで中断
+level.page.source = 0x{opcode} {name} (バイト 0x{offset})
+level.page.derivedSource = 派生点: 元のイベントはありません
+level.page.program = レベルプログラム: 連続する {count} 本のランプ
+level.page.export.native = エクスポート: {driver} ではネイティブイベント
+level.page.export.baked = エクスポート: {driver} が独自のレベル命令に変換します
+level.page.export.bakedOrDropped = エクスポート: {driver} はフェードがその時点にある場合のみ書き、それ以外は破棄して計上します
+level.page.export.dropped = エクスポート: {driver} では書き出せず破棄されます
+level.page.export.derived = エクスポート: 自身のイベントは無く、派生元のイベントは通常どおり書き出されます
+level.page.provenance.snes = スーパーファミコン取り込み: 音量フェードはエクスプレッションフェード (0xA9) として保存されています。モデルはイベントごとの元命令を保持していません。
+level.page.provenance.nes = NES 取り込み: チャンネルレベルはエクスプレッションフェード (0xA8/0xA9) に変換されています。
+level.page.legend = このレーンの種類
+level.page.footer = {count} ノード
 tool.pencil = ペンシル
 tool.pencil.desc = グリッド上に新しいノートを描画・作成します
 tool.select = 選択

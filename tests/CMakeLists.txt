@@ -191,6 +191,15 @@ add_executable(volume_lane volume_lane.cpp)
 target_link_libraries(volume_lane PRIVATE akseq_core)
 target_compile_options(volume_lane PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME volume_lane COMMAND volume_lane)
+
+# THE TYPED BREAKDOWN OF THE VOLUME LANE (docs/91): which canonical event each volume-lane point came from,
+# the shape vocabulary (set / ramp up / down / flat / default / cut), the read-only rules, the consecutive-ramp
+# level-program grouping that keeps an FF4 import readable, the export outcome per target generation, and the
+# locale registry the left pane resolves in en and ja.
+add_executable(level_nodes level_nodes.cpp)
+target_link_libraries(level_nodes PRIVATE akseq_core)
+target_compile_options(level_nodes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME level_nodes COMMAND level_nodes)
 # One render() call across a counted loop's end (CORE-05). TIMEOUT turns the old code's non-returning
 # wrap into a failure instead of a hung suite.
 add_executable(loop_render loop_render.cpp)

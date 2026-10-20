@@ -55,6 +55,19 @@ struct VolumePoint {
   std::uint32_t expressionOffset = 0xFFFFFFFFu;
   bool fadeStart = false;
   bool fadeEnd = false;
+  // THE TARGET A FADE WAS AIMING AT, in the format's 0..127 units, for the points of a fade: its start,
+  // its landing, and the CUT point of an interrupted fade. -1 for a point that is not part of a fade.
+  //
+  // WHY THE CUT NEEDS IT. A cut point's `expression` is the INTERPOLATED level in force at the cut, which
+  // is what the lane must draw; the target the cancelled 0xA9 named is a different number and is otherwise
+  // unrecoverable from the lane. The level-node view (level_nodes.h) shows it, and reports the direction of
+  // the fade the user actually wrote rather than the direction of the fragment that survived.
+  int fadeTarget = -1;
+  // THE LENGTH THE FADE WAS GIVEN, in ticks (the 0xA9's first operand, with a raw 0 meaning 256, exactly as
+  // the player reads it). 0 for a point that is not part of a fade. A CUT point needs this as well as the
+  // target: the fragment the lane drew ran only part of the way, and "aimed at 20 over 192 ticks, cut after
+  // 96" is the honest sentence - neither number is recoverable from the interpolated cut value itself.
+  std::int32_t fadeLengthTicks = 0;
 };
 
 // The breakpoints, in tick order, beginning with the driver's starting state at tick 0.
