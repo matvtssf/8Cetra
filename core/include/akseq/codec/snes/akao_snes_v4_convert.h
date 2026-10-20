@@ -127,47 +127,47 @@ inline constexpr double kFf6TicksPerQuarter = 48.0;
 //
 //     f = increment x kFf6LfoStepHz / kFf6LfoPhaseWord
 //
-// THE SCALE WAS RE-MEASURED, BECAUSE THE OLD ANCHOR WAS WRONG BY 15.5x. It read "increment 512 gives
-// 0.4847 Hz", from sampling the phase accumulator in a scratch probe; the user then reported "the vibrato is
-// not playing correctly, it's either really slow or not very deep", and re-measuring the SAME cell -- ARAM
-// `$F8C0 + voice`, wraps per second, with the pitch beside it -- on two real songs gives:
+// THE SCALE WAS RESOLVED 2026-10-19, AND THE OLD MEASUREMENTS WERE SLOW BY 0.81x.
 //
-//     `118 Gau`    track 0: increment 341 -> 4.94 Hz   (148 wraps in 14.98 s)
-//     `111 Shadow` track 0: increment 512 -> 7.51 Hz   (225 wraps in 14.98 s)
+// The two historical points (`118 Gau` 4.94 Hz at increment 341, `111 Shadow` 7.51 Hz at 512) agreed on the
+// law's SHAPE but not its scale, and the "3.366x timer conflict" was recorded as open. A direct cartridge
+// measurement on the Mesen 2 MCP rig (F: drive, headless) with a purpose-built one-note .spc now fixes both:
 //
-// The RATIO of those frequencies is 1.52 against the ratio of the increments, 512/341 = 1.50, so the model's
-// SHAPE is right and only its absolute scale was wrong: 7.51 Hz at 512 implies k = 1922.6, 4.94 Hz at 341
-// implies 1898.6, and 1910 is their mean (1.3 % apart). The old 124.0736 was 15.4x smaller, which put every
-// FF6 vibrato far below the cartridge's: Gau's cello came out at 0.33 Hz against the cartridge's 4.94 Hz.
-// `scratch/lead/ff6_lfo_phase.py` is the instrument; it also reports the depth, which is a SEPARATE open
-// problem (the FF6 depth -> cents relation is still unestablished -- see `ff6DepthToFf7`).
+//   `ff6_singlenote_r23_x18.spc`, `$C9` delay 0 / depth 18 / rate 23 -> increment 340:
+//       the DSP PITCH register is a TRIANGLE, period 0.163 s = **6.14 Hz**;
+//   the base song's own phrase (48 ticks, decoded by `tools/lfo_oracle/ff6_spc_dump`) repeats every
+//       1.310 s in the same rig, against 48 / 36.8664 = 1.302 s predicted by the driver's timer -- 0.6%,
+//       so the emulator runs at real time and the 6.14 Hz is cartridge truth, not a rig artefact.
 //
-// `kFf6LfoPhaseWord` is `2 x 65536`: the phase word is 16 bits and the driver's triangle negates the output
-// at each half period, so one full cycle is two wraps. `kFf6LfoStepHz` is then fixed by the measurement at
-// **124.0736 Hz** for increment 512 (`0.4847 x 131072 / 512`).
+// 6.14 Hz at increment 340 is **0.018 Hz per increment**. The old 4.94/7.51 are exactly 0.807/0.814 of the
+// same law, i.e. ONE constant scale error in that rig (0.81x slow), not a different law -- which is why the
+// increment ratios matched (1.52 vs 1.50).
 //
-// THE ONE THING NOT EXPLAINED, stated rather than hidden: the driver's OWN timer init (ARAM `$0F8D`) writes
-// `#$27` to `$FA` with `$F1 = 06` then `07` -- T0 enabled and started -- and `8000/(256-$27)` = **36.8664
-// Hz**. That timer is real and confirmed, and IF the step ran once per timer interrupt the law would be
-// `f = increment x 36.8664 / 131072`, which reproduces docs/50's single anchor EXACTLY (increment 256 ->
-// 0.1440 Hz) and gives **0.1440 Hz** for increment 512. The cartridge gives **0.4847 Hz**. So the timer and
-// the live measurement DISAGREE by 3.366x, and this constant is calibrated on the measurement because that
-// is the thing the user hears. Which of the two is authoritative is R-1's open half: every reading of the
-// step routine checked so far advances the phase by the full increment once per event (`movw ya,$98` /
-// `mov a,!$f7c0+x` / `movw ya,$98` / `addw ya,$c0`), so the event rate itself is what differs.
-inline constexpr double kFf6LfoStepHz = 1910.0;        // measured: 4.94 Hz at increment 341, 7.51 Hz at 512
+//     f = increment * 0.018 Hz
+//       = increment * (36.8664 * 64) / 131072      (what this file's two constants encode)
+//
+// The timer conflict is therefore resolved in magnitude: 2359.45 / 36.8664 = 64.0. Whether the driver
+// advances the 131072 phase word 64 times per timer tick, or advances a 2048-entry phase word once per
+// tick, is a decomposition the measurement does not separate -- the PRODUCT is measured. The documented
+// single anchor (depth 255, rate 0 -> 0.144 Hz) is SUPERSEDED: it belongs to the 0.81x-slow scale.
+//
+// `kFf6LfoPhaseWord` stays `2 x 65536` because the phase word the driver accumulates is 16 bits and its
+// triangle negates the output at each half period; the step rate then carries the measured product.
+inline constexpr double kFf6LfoStepHz = 2359.45;       // measured 2026-10-19: increment 340 -> 6.14 Hz,
+                                                       // with the rig's real-time proven by a 48-tick phrase
 inline constexpr double kFf6LfoPhaseWord = 131072.0;   // 2 x 65536: one cycle is two half-period wraps
 
 // The simple form's slope AT THE DEPTH docs/50's single anchor used. Kept ONLY so the historical derivation
 // and `ff6ConvertLfoRate` (the depth-255 special case the tests pin) stay reproducible -- it is NOT the
 // general law, and it is named so a reader cannot mistake it for one.
-inline constexpr double kFf6LfoHzPerRateStep = 0.144;
-inline constexpr double kFf6LfoDocumentedAnchorHz = 0.144;  // depth 255, rate 0 -- ONE point
+inline constexpr double kFf6LfoHzPerRateStep = 0.018;  // 2026-10-19: supersedes 0.144 (0.81x-slow scale)
+inline constexpr double kFf6LfoDocumentedAnchorHz = 0.144;  // SUPERSEDED anchor, kept for history
 inline constexpr double kFf6LfoIncrementPerRateStep = 256.0;
 
 // FF6's TIMER, and its relation to the LFO. `8000/(256-$27)` = 36.8664 Hz is the SPC700 timer interrupt and
-// the driver really does start it (`$0F8D`, above); the DELAY counters run on it. The LFO's phase
-// accumulator does NOT: see `kFf6LfoStepHz`, which is measured, and R-1 for the unexplained 3.366x.
+// the driver really does start it (`$0F8D`, above); the DELAY counters run on it. The LFO's phase advances
+// 64x per timer tick at the 131072 phase word (2359.45 / 36.8664 = 64.0), which is the measured PRODUCT;
+// see `kFf6LfoStepHz`. The old "3.366x conflict" was a 0.81x-slow measurement rig, now closed.
 inline constexpr double kFf6LfoTickHz = kFf6Timer0Hz;
 
 // FF7's side of the same contract, from the player's own law: `kAkaoVibratoRate1Hz / code`, so a LARGER

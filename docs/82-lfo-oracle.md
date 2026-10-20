@@ -280,16 +280,15 @@ after the song starts:
 * **period 0.163 s → 6.14 Hz** (median of 26 peak intervals; troughs agree at 0.1631 s);
 * **depth ≈ 12 pitch units peak-to-peak ≈ 12.9 cents** at that pitch (1614).
 
-Two things this settles and one it does not. **Settled: the waveform.** The driver produces a
-triangle, while our FF6 import emits FF7 shape 0 — a **square**. That is a certain audible mismatch
-and the likely "not proper vibrato". **Settled: the law's shape.** The old two-song measurements
-(4.94 Hz at rate 23/depth 18; 7.51 Hz at rate 35/depth 18) and this one have the same
-increment ratio (1.52 vs 1.50), so f is linear in the increment as coded. **Not settled: the
-absolute step constant.** This rig gives 1.24× the old rig's frequency for both points (4.94 → 6.14;
-7.51 → 9.3 expected), which is either the headless fork running ~1.24× faster than real time or the
-old rig running ~0.81× — no independent emulated-time reference was captured before the instance's
-bounded lifetime expired, so **no constant is changed**. The existing 1910 Hz matches the old rig;
-this rig implies ~2360 Hz; the truth is one of them, not a number to guess between.
+**The absolute constant is now measured too, and fixed in code.** The base song's own phrase is
+48 ticks (decoded with `tools/lfo_oracle/ff6_spc_dump`), and in the same rig it repeats every
+**1.310 s** against the **1.302 s** the driver's 36.8664 Hz timer predicts — a 0.6 % agreement that
+proves the headless fork runs at real time. So 6.14 Hz at increment 340 is cartridge truth:
+**0.018 Hz per increment**, i.e. `kFf6LfoStepHz = 2359.45` at the 131072 phase word (64 × the timer,
+which is what the old "3.366× conflict" was hiding). The old 4.94/7.51 pair is exactly **0.81×** that
+law — one slow rig, not a different law. The constant is updated (`akao_snes_v4_convert.h`), and the
+ending theme now converts to 12.19 Hz against the law's 12.24 (it rendered 10.16 before); across the
+62-song corpus the worst conversion error is now 7 %, all of it FF7's integer rate grid.
 
 **The measured fix this implies, and why it is not applied here.** The import must emit a triangle:
 FF7 shape 9 (16-entry loop) with `code = round(243.858 / (f × 16))`. That changes what the *exporter*

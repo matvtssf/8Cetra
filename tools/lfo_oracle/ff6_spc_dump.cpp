@@ -1,0 +1,55 @@
+// ff6_spc_dump — the decoded events of an FF6 .spc, with ticks and durations.
+//
+// Built for the FF6 LFO round: the emulator's wall-clock speed is unknown (the headless fork may run
+// faster than 60 fps), so the only trustworthy time base is the song's own note lengths. This prints
+// what the sequence says (ticks) so a DSP trace's wall times can be divided by them.
+//
+// Usage: ff6_spc_dump <song.spc> [track] [count]
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "akseq/codec/snes/ff6_spc_encode.h"
+#include "akseq/codec/snes/snes_spc.h"
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::printf("usage: ff6_spc_dump <song.spc> [track=0] [count=40]\n");
+    return 2;
+  }
+  std::ifstream in(argv[1], std::ios::binary);
+  if (!in) {
+    std::printf("cannot read %s\n", argv[1]);
+    return 3;
+  }
+  const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+  auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(bytes);
+  if (!snapshot.ok()) {
+    std::printf("not an SPC: %s\n", snapshot.error.detail.c_str());
+    return 2;
+  }
+  auto model = akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value);
+  if (!model.ok()) {
+    std::printf("decode failed: %s\n", model.error.detail.c_str());
+    return 2;
+  }
+  const int track = argc > 2 ? std::atoi(argv[2]) : 0;
+  const int count = argc > 3 ? std::atoi(argv[3]) : 40;
+  if (track < 0 || static_cast<std::size_t>(track) >= model.value.tracks.size()) {
+    std::printf("track %d out of range (%zu tracks)\n", track, model.value.tracks.size());
+    return 2;
+  }
+  const auto& events = model.value.tracks[static_cast<std::size_t>(track)].events;
+  std::printf("track %d: %zu event(s)\n", track, events.size());
+  int shown = 0;
+  for (const auto& e : events) {
+    if (shown++ >= count) break;
+    std::printf("  tick %6d  op %02X %-16s delta %4d dur %4d key %3d\n", e.tick, e.opcode,
+                e.mnemonic, e.deltaTime, e.duration, e.key);
+  }
+  return 0;
+}

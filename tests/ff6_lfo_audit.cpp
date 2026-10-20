@@ -32,7 +32,7 @@ namespace {
 
 int g_failures = 0;
 
-constexpr double kFf6LfoStepHz = 1910.0;        // akao_snes_v4_convert.h, measured on two songs
+constexpr double kFf6LfoStepHz = 2359.45;       // akao_snes_v4_convert.h, measured 2026-10-19
 constexpr double kFf6PhaseWord = 131072.0;
 constexpr double kFf7StepHz = 6.25 * 39.0;      // the player's rate law, times shape 6's loop
 constexpr double kPlayerBpmPerPeriod = 0.0046511627906976744;  // kBpmPerPeriod

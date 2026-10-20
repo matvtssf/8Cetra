@@ -5,17 +5,24 @@
 // driver's own LFO phase accumulator at ARAM `$F8C0 + voice` for the RATE, and the voice's DSP pitch register
 // for the DEPTH:
 //
-//     `118 Gau`    track 0: FF6 (depth 18, rate 23) -> 4.94 Hz, ~71 cents peak to peak
-//     `111 Shadow` track 0: FF6 (depth 18, rate 35) -> 7.51 Hz
+//     `118 Gau`    track 0: FF6 (depth 18, rate 23) -> 4.94 Hz, ~71 cents peak to peak   [OLD RIG]
+//     `111 Shadow` track 0: FF6 (depth 18, rate 35) -> 7.51 Hz                           [OLD RIG]
+//
+// THOSE TWO NUMBERS WERE 0.81x SLOW, and 2026-10-19's direct measurement supersedes them (docs/82 3.1).
+// A one-note .spc on the same driver renders increment 340 (rate 23, depth 18) as a 6.14 Hz triangle;
+// the same rig's 48-tick phrase lasts 1.310 s against 1.302 s predicted by the driver's 36.8664 Hz
+// timer, proving the rig runs at real time. The old pair is exactly 0.81x of that law (4.94/6.12,
+// 7.51/9.22), i.e. one scale error in the old rig, not a different law. The resolved law is
+//      f = increment * kFf6LfoStepHz / kFf6LfoPhaseWord  =  increment * 2359.45 / 131072
+// = 0.018 Hz per increment.
 //
 // and our side before this round:
 //
 //     rate 0.33 Hz  -- because `kFf6LfoStepHz` came from an anchor that was 15.4x too low
 //     depth 21 cents -- because every FF6 depth in the common band mapped to a flat FF7 depth of 20
 //
-// THE RATE SCALE. `f = increment * kFf6LfoStepHz / kFf6LfoPhaseWord`, and the increment law was already right:
-// 512/341 = 1.50 against the frequencies' 7.51/4.94 = 1.52. So only k moved, to 1910 = the mean of the two
-// implied values (1922.6 at 512, 1898.6 at 341, 1.3 % apart).
+// THE RATE SCALE, AS OF 2026-10-19: 0.018 Hz per increment. Both the old pair and the new point agree on
+// the law's shape (512/341 = 1.50 against 9.22/6.12 = 1.51); the old scale was 0.81x too small.
 //
 // THE DEPTH SCALE. `player.cpp` gives the narrow branch `65.1 * (raw & 0x7F) / 128` cents PEAK, i.e. 1.017
 // cents peak to peak per unit, and a render agrees (FF7 depth 20 -> 21 cents measured). FF6 depth 18 wants
@@ -58,9 +65,9 @@ int main() {
   // ---- the rate, against the cartridge's two fixtures --------------------------------------------
   const auto gau = akseq::codec::snes::ff6ConvertLfoRateWithDepth(23, 18);
   const auto shadow = akseq::codec::snes::ff6ConvertLfoRateWithDepth(35, 18);
-  near(gau.sourceHz, 4.94, 0.10, "118 Gau (rate 23, depth 18) is the cartridge's 4.94 Hz");
-  near(shadow.sourceHz, 7.51, 0.10, "111 Shadow (rate 35, depth 18) is the cartridge's 7.51 Hz");
-  near(shadow.sourceHz / gau.sourceHz, 1.52, 0.03,
+  near(gau.sourceHz, 6.14, 0.10, "118 Gau (rate 23, depth 18) is the cartridge's 6.14 Hz (2026-10-19)");
+  near(shadow.sourceHz, 9.22, 0.10, "111 Shadow (rate 35, depth 18) is the cartridge's 9.22 Hz (same law)");
+  near(shadow.sourceHz / gau.sourceHz, 1.51, 0.03,
        "and the two scale like their increments, 512/341, which is what says the increment law was right");
 
   // THE TARGET IS FF7's GRID, WHICH IS LOOP-AWARE (docs/82 section 1.1, measured; commit 59eabf4). FF7's LFO
@@ -68,9 +75,9 @@ int main() {
   // loopEntries x code / 243.858 Hz - the loop length is part of the rate law. The FF6 convert path emits
   // SHAPE 0, whose loop is TWO entries (kForm00: {+full, -full}), so the audible rate of a code is
   // (kFf7LfoHzAtRate1 x 39) / (code x 2). The old `6.25/code` grid assumed shape 6's 39-entry loop; it
-  // rendered FF6's vibrato ~19x too fast and is exactly the defect this law replaced. 4.94 Hz cannot be
-  // exact on the integer grid - code 25 = 4.875 Hz, code 24 = 5.078 Hz - so the test derives the expected
-  // code from the law rather than copying the conversion's output.
+  // rendered FF6's vibrato ~19x too fast and is exactly the defect this law replaced. The resolved
+  // 6.12 Hz cannot be exact on the integer grid - code 20 = 6.094 Hz, code 19 = 6.414 Hz - so the test
+  // derives the expected code from the law rather than copying the conversion's output.
   const akseq::play::LfoForm* shape0 = akseq::play::lfoForm(0);
   const int shape0Loop = shape0 != nullptr ? static_cast<int>(shape0->count - 3 - shape0->loopStart) : 2;
   const akseq::play::LfoForm* shape6 = akseq::play::lfoForm(6);
@@ -109,7 +116,7 @@ int main() {
     return 3;
   }
   const std::vector<std::uint8_t> rom((std::istreambuf_iterator<char>(in)), {});
-  const std::pair<int, double> fixtures[2] = {{5, 4.94}, {3, 7.51}};
+  const std::pair<int, double> fixtures[2] = {{5, 6.14}, {3, 9.22}};
   for (const auto& want : fixtures) {
     const auto seq = akseq::codec::snes::decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(want.first));
     check(seq.ok(), "song " + std::to_string(want.first) + " decodes");
@@ -135,10 +142,10 @@ int main() {
     check(rateCode == expectedCode && shape == 0,
           "the emitted rate code is the loop-aware shape 0 code " + std::to_string(expectedCode) +
               " for the cartridge's " + std::to_string(want.second) + " Hz");
-    // The nearest-grid residual: 7.51 Hz sits between code 17 (7.169) and code 16 (7.617), so 16 is the
-    // nearest and 1.4 % high; 15 would be 8.125 (8.2 % high). The residual is FF7's integer grid, not the
+    // The nearest-grid residual: 9.22 Hz sits between code 14 (8.705) and code 13 (9.375), so 13 is the
+    // nearest and 1.7 % high; 12 would be 10.156 (10.2 % high). The residual is FF7's integer grid, not the
     // source law, and it is bounded here rather than hidden.
-    near(ff7StepHz / (static_cast<double>(rateCode) * shape0Loop), want.second, 0.15,
+    near(ff7StepHz / (static_cast<double>(rateCode) * shape0Loop), want.second, 0.20,
          "and the code's audible rate is the cartridge's frequency on the shape 0 loop law (nearest grid "
          "point)");
     // THE DEPTH TARGET COMES FROM THE USER'S OWN A/B FILE (`cello_comparison_vibrato.wav`, take 1 ours, take 2
