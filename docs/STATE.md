@@ -436,10 +436,10 @@ patches, the percussion table at ARAM $F120) - the bank names rows `Sample <slot
 conversion diagnostics); no CT `.spc` writer (an FF6-base export refuses by name). The `CTPSX/*.psf` set is a
 separate, unrelated fixture problem: its files reference a `ct.psflib` that is not in the folder.
 
-**Package (same night):** `dist\8Cetra-5bafe0e-win64.zip` (sha256 `4C5912B0...32FC`) was built and
-verified from a CLEAN WORKTREE at commit `5bafe0e` (the shared main tree carried another workstream's
-in-flight files), then promoted into `dist\8Cetra`. The promoted `dist\8Cetra\8Cetra.exe --spc
+**Package (same night):** `dist\8Cetra-80aac26-win64.zip` (sha256 `E144C629...09D`), a HEAD that
+contains the CT commits, promoted into `dist\8Cetra`. The promoted `dist\8Cetra\8Cetra.exe --spc
 "CTSNES\102 Chrono Trigger.spc"` re-run reports 8 tracks / 820 notes / 130.21 BPM / the 17-row slot bank
-tuned from $1F00, and the package's own `--selftest-ui` + `--ui-strings` (en/ja 73/73) pass. Final gates on
-the tree: ctest **131/131** (ct_snes included), selftests **12/12**, zero-warning `ui/` (two pre-existing
-warnings remain outside it: `akao_track_consolidate.cpp` C4804, `tests/nes_ff3_diag.cpp` C4456).
+tuned from $1F00 / the CT $FA line; the package's own `--selftest-ui` + `--ui-strings` (en/ja 73/73) pass.
+Final gates on the tree: ctest **131/131** (ct_snes included), selftests **12/12**, zero-warning `ui/`
+(two pre-existing warnings remain outside it: `akao_track_consolidate.cpp` C4804,
+`tests/nes_ff3_diag.cpp` C4456).

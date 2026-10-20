@@ -160,13 +160,14 @@ meters. The tests are `tests/ct_snes.cpp`:
   ARAM refused.
 * **fixture-gated**: the numbers above, the slot bank and tuning, the ROM equivalence, and the corpus.
 
-The packaged build the user runs was rebuilt from a CLEAN WORKTREE at the feature commit, because the
-shared main tree carried another workstream's in-flight files: `dist\8Cetra-5bafe0e-win64.zip`
-(sha256 `4C5912B0…32FC`), promoted into `dist\8Cetra`. The promoted `dist\8Cetra\8Cetra.exe --spc
-"CTSNES\102 Chrono Trigger.spc"` was re-run on the promoted copy and reports the same 8 tracks / 820
-notes / slot bank; the package's own checks passed (`--selftest-ui`, `--ui-strings` en and ja 73/73).
-The clean build's only warnings are two pre-existing ones in files this round did not touch
-(`akao_track_consolidate.cpp` C4804, `tests/nes_ff3_diag.cpp` C4456); `ui/` is warning-free.
+The packaged build the user runs was rebuilt from a CLEAN WORKTREE at the feature commit (because the
+shared main tree carried another workstream's in-flight files) and later re-promoted at a HEAD that
+contains the CT commits: `dist\8Cetra-80aac26-win64.zip` (sha256 `E144C629…09D`), promoted into
+`dist\8Cetra`. The promoted `dist\8Cetra\8Cetra.exe --spc "CTSNES\102 Chrono Trigger.spc"` was re-run on
+the promoted copy and reports the same 8 tracks / 820 notes / slot bank / CT `$FA` line; the package's
+own checks passed (`--selftest-ui`, `--ui-strings` en and ja 73/73). The clean build's only warnings are
+two pre-existing ones in files this round did not touch (`akao_track_consolidate.cpp` C4804,
+`tests/nes_ff3_diag.cpp` C4456); `ui/` is warning-free.
 
 ## 5. Where this deliberately stops
 
