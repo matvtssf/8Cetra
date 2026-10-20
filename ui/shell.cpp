@@ -41,6 +41,9 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
+// THE V4 PROBE: needed to tell Chrono Trigger's cartridge from FF6's while both are listed by the "ff6"
+// driver (the probe answers by CONTENT -- the driver's own tables -- never by the cartridge's name).
+#include "akseq/codec/snes/akao_snes_v4_rom.h"
 // THE IMPORT-DRIVER REGISTRY. Adding a game means adding a registry entry, not another branch here.
 #include "akseq/codec/snes/akao_snes_import_driver.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
@@ -8647,16 +8650,42 @@ namespace {
 struct SnesBankChoice {
   std::shared_ptr<const akseq::play::AkaoBank> bank;
   bool autoBuilt = false;
+  // THE CT ROM ROUTE'S RECORDED SLOT MAP DROVE THIS BANK, rather than the address-order auto bank. It is
+  // both facts at once (it is a fallback from the per-game builders, so `autoBuilt` is true), and the label
+  // and the diagnostic read differently because this bank's program map is a READING, not a guess.
+  bool romSlotBuilt = false;
   std::string detail;
 };
 
+// `romSongIndex` IS THE ROM SONG THE BANK IS FOR, when there is one -- a position in the image's own song
+// list, the same index the decode and the Song List use. It is needed by Chrono Trigger's cartridge route:
+// its `$DC ProgramChange` operand is an SRCN slot, and the per-song slot table that says which sample each
+// slot held is runtime state the ROM does not carry, so the bank has to come from the per-song table the
+// snapshots proved (`play::buildSnesRomSlotBankForImport`). Without the index every CT ROM song falls back to
+// the address-order auto bank, which is the reported wrong-instrument defect.
 [[nodiscard]] SnesBankChoice snesBankForImport(std::string_view driverId,
                                                std::span<const std::uint8_t> rom,
                                                std::span<const std::uint8_t> spc,
-                                               const char* songTitle) {
+                                               const char* songTitle, int romSongIndex = -1) {
   SnesBankChoice choice;
   choice.bank = akseq::play::akaoSnesBankForImport(driverId, rom, spc, songTitle, &choice.detail);
   if (choice.bank != nullptr && !choice.bank->empty()) return choice;
+  // THE CT CARTRIDGE'S RECORDED SLOT BANK, before the generic fallback: the per-game builders refuse a
+  // foreign V4 image by name, and for CT the snapshots supply what the cartridge cannot (which slot holds
+  // which sample, where each loops, its tuning). A builder that returns null has said WHY in `slotDetail`
+  // -- an unmatched header, a different dump, or a non-CT image -- and the auto bank below then runs with
+  // that reason stated rather than hidden.
+  std::string slotDetail;
+  if (romSongIndex >= 0 && !rom.empty()) {
+    auto slotBank = akseq::play::buildSnesRomSlotBankForImport(rom, romSongIndex, &slotDetail);
+    if (slotBank != nullptr && !slotBank->empty()) {
+      choice.bank = std::move(slotBank);
+      choice.autoBuilt = true;
+      choice.romSlotBuilt = true;
+      choice.detail = std::move(slotDetail);
+      return choice;
+    }
+  }
   std::string autoDetail;
   auto autoBank = akseq::play::buildSnesAutoBankForImport(rom, spc, &autoDetail);
   if (autoBank != nullptr && !autoBank->empty()) {
@@ -8666,6 +8695,7 @@ struct SnesBankChoice {
     // fallback ran, and the sentence a user needs is what they GOT. It says both facts ("no instrument
     // manifest", "no program map") itself.
     choice.detail = std::move(autoDetail);
+    if (!slotDetail.empty()) choice.detail = slotDetail + "; " + choice.detail;
     return choice;
   }
   if (!autoDetail.empty()) {
@@ -8995,7 +9025,8 @@ void MainWindow::previewPlaySong(int row) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
-    SnesBankChoice bankChoice = snesBankForImport(driverId_, romBytes_, {}, snesEntry.title.c_str());
+    SnesBankChoice bankChoice = snesBankForImport(driverId_, romBytes_, {}, snesEntry.title.c_str(),
+                                                  snesEntry.index);
     std::shared_ptr<const akseq::play::AkaoBank> bank = bankChoice.bank;
     if (bank == nullptr || bank->empty()) {
       bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
@@ -10069,7 +10100,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       // for a different V4 image the per-game builder refuses and `snesBankForImport` builds one from the
       // image's OWN packed records. WITHOUT THIS the photograph of a foreign game's modal showed an input
       // column borrowing the FF7 bank -- a picture of the defect, presented as evidence of the feature.
-      SnesBankChoice shotChoice = snesBankForImport("ff6", romBytes_, {}, previewTitle.c_str());
+      SnesBankChoice shotChoice = snesBankForImport("ff6", romBytes_, {}, previewTitle.c_str(), idx);
       // THE NAMES COME FROM THE DRIVER, which owns the program -> library-row -> name join. Resolving
       // them here is what the FF5 sibling's comment records having cost five separate faults.
       if (ff6Driver->nameForRow != nullptr) {
@@ -12204,7 +12235,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // BUILT BEFORE THE MODAL AND USED FOR THE LOAD, so the row the user auditions and the row the import plays
     // are the same recording. Two builds would be two chances to disagree, which this file has already been
     // burned by on the FF4 path.
-    SnesBankChoice bankChoice = snesBankForImport("ff6", romBytes_, {}, snesEntry.title.c_str());
+    SnesBankChoice bankChoice = snesBankForImport("ff6", romBytes_, {}, snesEntry.title.c_str(),
+                                                  snesEntry.index);
     const bool autoBank = bankChoice.autoBuilt && bankChoice.bank != nullptr && !bankChoice.bank->empty();
     if (autoBank) {
       // A FOREIGN IMAGE PLAYS ITS OWN SAMPLES BY DEFAULT. There is no curated FF7 mapping for it, so leaving
@@ -12358,9 +12390,17 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     opts.arrange = snesArrange_;
     opts.replaceSoundbank = replaceSnesBank_;
     const QString snesTitle = QString::fromStdString(snesEntry.title);
-    const bool isMultiTier = snesTitle.contains("DANCING MAD", Qt::CaseInsensitive) ||
-                             snesTitle.contains("PHANTOM TRAIN", Qt::CaseInsensitive) ||
-                             snesTitle.contains("ENDING THEME", Qt::CaseInsensitive);
+    // THE MULTI-TIER `$FC` HEURISTIC IS FF6'S, NOT THE V4 FAMILY'S. It selects FF6's `cpuJumpBranch` by
+    // matching FF6's own song names ("DANCING MAD", "PHANTOM TRAIN", "ENDING THEME"), which FF6's generated
+    // table supplies. A Chrono Trigger song now has a real title too (from its matched snapshot), and one of
+    // CT's names containing that vocabulary would silently select an FF6 control-flow rule; the variant gate
+    // keeps the heuristic to the cartridge whose driver it was measured on.
+    const bool ctRomImage = akseq::codec::snes::probeFf6Rom(romBytes_).variant ==
+                            akseq::codec::snes::Ff6Variant::ChronoTrigger;
+    const bool isMultiTier =
+        !ctRomImage && (snesTitle.contains("DANCING MAD", Qt::CaseInsensitive) ||
+                        snesTitle.contains("PHANTOM TRAIN", Qt::CaseInsensitive) ||
+                        snesTitle.contains("ENDING THEME", Qt::CaseInsensitive));
     opts.cpuJumpBranch = isMultiTier ? 3 : 0;
 
     if (importDriver->decodeRomSong == nullptr) {
@@ -12393,9 +12433,14 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     }
     // THE LABEL NAMES WHAT IS ACTUALLY PLAYING. "FF6 sample bank" is right for FF6's cartridge; a foreign
     // image's own records are a different thing and say so, because a wrong name on the transport is the
-    // defect the FF5 label was added to fix.
+    // defect the FF5 label was added to fix. Chrono Trigger's recorded slot bank is a THIRD thing again: its
+    // rows are the game's own per-song slots (not an address-order list), so it says so.
     std::string ff6BankLabel = "FF6 sample bank";
-    if (autoBank && bankOverride != nullptr) {
+    if (bankChoice.romSlotBuilt && bankOverride != nullptr) {
+      ff6BankLabel = "Chrono Trigger slot bank (" +
+                     std::to_string(bankOverride->articulationCount()) + " articulation" +
+                     (bankOverride->articulationCount() == 1 ? "" : "s") + ", the game's own sample slots)";
+    } else if (autoBank && bankOverride != nullptr) {
       ff6BankLabel = "game sample bank (auto, " + std::to_string(bankOverride->articulationCount()) +
                      " articulation" + (bankOverride->articulationCount() == 1 ? "" : "s") + ")";
     }
