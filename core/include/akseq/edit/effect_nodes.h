@@ -1,0 +1,145 @@
+// Akao Sequencer — TYPED NODES for the effect rack's modulation tabs (docs/93).
+//
+// docs/91 did this for the Volume tab: one node per lane point, typed by CANONICAL opcode, with a core
+// registry of locale KEYS (never words), so the Qt view and the tests cannot disagree about what a node is.
+// This header is the same idea for the modulation family, grouped by DRIVER SINK rather than by opcode:
+//
+//   Pan     0xAA set / 0xAB ramp
+//   PanLfo  0xBC arm / 0xBD depth / 0xBE off      (panbrello)
+//   Tremolo 0xB8 arm / 0xB9 depth / 0xDE slide / 0xBA off
+//   Vibrato 0xB4 arm / 0xB5 depth / 0xDD slide / 0xB6 off
+//   Pitch   0xA4 slide / 0xDA-0xDB portamento / 0xD8-0xD9 tune / 0xC0-0xC1 transpose / 0xA5-0xA7 octave
+//
+// ONE SHAPE VOCABULARY: `NodeShape` lives in node_shape.h and is shared with the Volume page (LevelNodeShape
+// is an alias of it). The glyph painter, the legend and the left pane are shared, so this is a second
+// CONSUMER of one taxonomy rather than a second taxonomy (the rule in docs/93 §2).
+//
+// LAW STATUS. Every kind carries the status of its numbers, from docs/32 §2.1 (FF4) and §2.2 (PS1):
+// MEASURED where a measurement exists (FF7 vibrato rate 6.53/code and depth; FF4 vibrato rate 214/r), INFERRED
+// where the law is a code reading or a documented wrong-as-coded path (FF7 tremolo/pan-LFO rate treated as
+// literal Hz by the Player, FF4 pan-LFO rate [U]), and UNMEASURED where nothing establishes the law. The pane
+// prints the badge and a citation; the UI never hides an approximation behind a confident-looking curve.
+//
+// INTERRUPTED RAMPS. A finite ramp records its start and landing; an event of the SAME sink arriving before
+// the landing tick truncates it into a read-only CUT node at the interrupting tick, with the interpolated
+// value and the aim preserved. `effect_lanes.cpp` records the same cut in the drawn lane (`EffectPoint::cut`),
+// so the node list and the curve are the same story. A destination that never happened is never drawn.
+//
+// Core-only: this header includes the codec's Sequence and knows nothing about Qt, locales as values, or the
+// running driver. The UI resolves the keys and maps the driver family onto an export family.
+
+#ifndef AKSEQ_EDIT_EFFECT_NODES_H
+#define AKSEQ_EDIT_EFFECT_NODES_H
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/level_nodes.h"  // LevelTargetFamily / LevelExportOutcome: the shared export sentence
+#include "akseq/edit/node_shape.h"
+
+namespace akseq::edit {
+
+using akseq::codec::akao::Sequence;
+
+// WHICH DRIVER SINK a node writes to. The user's "do the same thing" is grouping by sink, not by opcode.
+enum class EffectNodeSink : std::uint8_t {
+  Pan,       // 0xAA / 0xAB
+  PanLfo,    // 0xBC / 0xBD / 0xBE
+  Tremolo,   // 0xB8 / 0xB9 / 0xDE / 0xBA
+  Vibrato,   // 0xB4 / 0xB5 / 0xDD / 0xB6
+  Pitch,     // 0xA4, 0xDA/DB, 0xD8/9, 0xC0/1, 0xA5-7
+};
+
+// HOW SOLID THE NUMBERS ON A KIND ARE (docs/93 §3; docs/32 §2.1/§2.2 are the register). The pane prints this
+// next to the kind so a user can tell a measured law from a guess the interface is showing honestly.
+enum class NodeLaw : std::uint8_t {
+  Measured,    // a measurement exists for this number
+  Inferred,    // a code reading / documented inference; may be wrong, and the pane says why
+  Unmeasured,  // nothing establishes the law; drawn neutral
+};
+
+enum class EffectNodeKind : std::uint8_t {
+  PanSet,        // 0xAA Pan
+  PanRamp,       // 0xAB PanFade; rampEnd distinguishes the start from its landing/cut node
+  PanLfoArm,     // 0xBC PanLfo: switches the modulator on (rate, form)
+  PanLfoDepth,   // 0xBD PanLfoDepth: a Step inside the armed region
+  PanLfoOff,     // 0xBE PanLfoOff
+  Count
+};
+
+// The settings an ARM node carries. -1 means "this event does not carry that field" - e.g. the PS1 pan LFO
+// has no delay operand at all, so a pane must not print a delay of 0 as though the song chose one.
+struct EffectNodeSettings {
+  int delay = -1;
+  int rate = -1;
+  int form = -1;   // the driver's LFO table index (0..15), NOT a frequency
+  int depth = -1;  // 0..127 in the model's units
+};
+
+// ONE TYPED NODE on a modulation tab.
+struct EffectNode {
+  EffectNodeKind kind = EffectNodeKind::PanSet;
+  EffectNodeSink sink = EffectNodeSink::Pan;
+  NodeShape shape = NodeShape::Set;
+  std::int32_t tick = 0;
+  // The lane unit this node belongs to: pan 0..127 (64 centre), a depth value 0..127, a pitch slide's
+  // semitone amount. The UI maps it through the same y function the lane uses.
+  int value = 0;
+  // A ramp/slide's aim and length; 0 for a set/arm/off node.
+  int target = 0;
+  std::int32_t lengthTicks = 0;
+  // TRUE on the second node of a ramp (the landing, or the read-only CUT where it was interrupted).
+  bool rampEnd = false;
+  // The byte offset of the source event, or 0xFFFFFFFF for a derived node (a cut, or a tick-0 default).
+  // For a ramp start it names the ramp; for its landing it names the same event (editing there edits the
+  // target) - the same convention docs/91 uses for level nodes.
+  std::uint32_t offset = 0xFFFFFFFFu;
+  bool readOnly = false;
+  // ARM nodes only: the region the modulator runs over, closed by its Off or by the end of the track.
+  // regionEndTick == -1 means "no region" (not an arm node).
+  std::int32_t regionEndTick = -1;
+  bool regionStillOn = false;
+  EffectNodeSettings settings;
+};
+
+// ONE REGISTRY ROW PER KIND. It holds locale KEYS (en and ja live in the catalogues), the law status, the
+// citation (an untranslated docs reference, like the format identifiers elsewhere), and the canonical opcode
+// the kind reads. The UI renders the words; nobody re-types them in a paint function.
+struct EffectNodeInfo {
+  EffectNodeKind kind = EffectNodeKind::PanSet;
+  EffectNodeSink sink = EffectNodeSink::Pan;
+  const char* nameKey = "";
+  const char* explainKey = "";
+  NodeLaw law = NodeLaw::Measured;
+  const char* citation = "";
+  std::uint8_t opcode = 0;
+  const char* opcodeName = "";
+  bool readOnly = false;
+};
+
+[[nodiscard]] std::span<const EffectNodeInfo> effectNodeInfos() noexcept;
+// Never null; out-of-range yields the PanSet row (honest and read-only-looking rather than a blank pane).
+[[nodiscard]] const EffectNodeInfo& effectNodeInfo(EffectNodeKind kind) noexcept;
+// The localized badge key for a law status ("effect.node.law.measured" etc.).
+[[nodiscard]] const char* nodeLawKey(NodeLaw law) noexcept;
+
+// THE CLASSIFICATION for one tab. `tabKind` is the rack's EffectKind (Pan now; TremoloDepth, VibratoDepth
+// and PitchWheel are added by the increments that follow, docs/93 §7). The nodes are tick-ordered; a ramp is
+// TWO nodes (start + landing/cut), so a caller drawing them gets the handles the user needs.
+[[nodiscard]] std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track,
+                                                  EffectKind tabKind);
+
+// What the canonical event behind `kind` becomes when the session exports to `family`. Reuses the docs/91
+// outcome enum and the same export sentence keys, because the question is the same one.
+[[nodiscard]] LevelExportOutcome effectNodeExportOutcome(EffectNodeKind kind,
+                                                         LevelTargetFamily family) noexcept;
+
+// True for a tab kind that has typed nodes (the callers' guard against drawing the layer on an unrelated tab).
+[[nodiscard]] bool tabHasEffectNodes(EffectKind kind) noexcept;
+
+}  // namespace akseq::edit
+
+#endif  // AKSEQ_EDIT_EFFECT_NODES_H

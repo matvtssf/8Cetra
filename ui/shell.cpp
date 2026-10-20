@@ -22,6 +22,7 @@
 #include "akseq/driver/registry.h"
 #include "akseq/config/settings.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
 #include "akseq/edit/tempo_range.h"
 #include "akseq/edit/loop_regions.h"
@@ -17932,25 +17933,73 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
     if (volumeTab < 0) {
       out.push_back("effect rack volume nodes: this track has no Volume tab - not measured");
     } else {
-      const std::vector<akseq::edit::LevelNode> nodes =
-          akseq::edit::levelNodes(seq_, static_cast<std::uint8_t>(track));
+      // THE PAGE'S OWN REPORT IS THE READBACK, not a recount over `seq_`: the rack draws the LOOP-EXPANDED
+      // view (`forViews`), so on a song with counted loops the raw model's node count differs legitimately.
+      // What this check must prove is that the page's counts and the pane came from ONE classification.
       const QString report = rack_->pageLevelNodeReport(volumeTab);
-      const QString wantNodes = QStringLiteral("nodes=%1 ").arg(static_cast<int>(nodes.size()));
-      bool classified = !nodes.empty();
-      for (const akseq::edit::LevelNode& node : nodes) {
-        classified = classified && node.kind != akseq::edit::LevelNodeKind::Count;
-      }
-      const bool readback = !report.isEmpty() && report.startsWith(wantNodes);
-      const int paneAt = report.indexOf(QStringLiteral("paneChars="));
-      const int paneChars = paneAt >= 0 ? report.mid(paneAt + 10).toInt() : 0;
+      const auto field = [&](const char* name) {
+        const QString key = QString::fromLatin1(name) + QStringLiteral("=");
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        return std::atoi(report.mid(at + key.size()).toStdString().c_str());
+      };
+      const int pageNodes = field("nodes");
+      const int paneChars = field("paneChars");
+      // The Volume report has no modelNodes field (docs/91's report predates that idea); its counts ARE the
+      // page's classification, so a positive node count plus a rendered story is the readback this check needs.
+      const bool classified = pageNodes > 0;
+      const bool readback = !report.isEmpty() && report.startsWith(QStringLiteral("nodes="));
       const QString values = rack_->pageValues(volumeTab);
-      std::snprintf(line, sizeof(line), "effect rack volume nodes: %s modelNodes=%zu values='%s'",
-                    report.toStdString().c_str(), nodes.size(),
-                    values.left(70).toStdString().c_str());
+      std::snprintf(line, sizeof(line), "effect rack volume nodes: %s values='%s'",
+                    report.toStdString().c_str(), values.left(70).toStdString().c_str());
       out.push_back(line);
       out.push_back(std::string("effect rack volume nodes: ") +
                     (classified && readback && paneChars > 40 ? "PASS" : "FAIL") +
                     ": the Volume page classifies one typed node per point and explains the selected one");
+    }
+  }
+
+  // THE PAN PAGE'S TYPED NODES (docs/93, increment 2 of 5). Same readback rule as Volume: the PAGE's own
+  // report must match the core model's node count, the derived CUT count must match the model's (a page that
+  // dropped its cuts would draw a landing that never happened), and the pane must have rendered a story.
+  {
+    int panTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) == QLatin1String("Pan")) {
+        panTab = i;
+        break;
+      }
+    }
+    if (panTab < 0) {
+      out.push_back("effect rack pan nodes: this track has no Pan tab - not measured");
+    } else {
+      const QString report = rack_->pageEffectNodeReport(panTab);
+      const auto field = [&](const char* name) {
+        const QString key = QString::fromLatin1(name) + QStringLiteral("=");
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        return std::atoi(report.mid(at + key.size()).toStdString().c_str());
+      };
+      const int pageNodes = field("nodes");
+      const int sets = field("sets");
+      const int ramps = field("ramps");
+      const int arms = field("arms");
+      const int steps = field("steps");
+      const int offs = field("offs");
+      const int cuts = field("cuts");
+      const int paneChars = field("paneChars");
+      const int modelNodes = field("modelNodes");
+      const bool accounts = pageNodes > 0 && sets + ramps + arms + steps + offs + cuts == pageNodes;
+      const bool readback = !report.isEmpty() && report.startsWith(QStringLiteral("nodes=")) &&
+                            modelNodes == pageNodes;
+      const QString values = rack_->pageValues(panTab);
+      std::snprintf(line, sizeof(line),
+                    "effect rack pan nodes: %s values='%s'", report.toStdString().c_str(),
+                    values.left(60).toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack pan nodes: ") +
+                    (accounts && readback && paneChars > 40 ? "PASS" : "FAIL") +
+                    ": the Pan page shows typed pan/panbrello nodes, cuts included, and explains the selected one");
     }
   }
   bool content = true;

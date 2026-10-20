@@ -82,6 +82,9 @@ class EffectRackView : public QWidget {
   // THE VOLUME PAGE'S TYPED NODES, as a machine-readable readback for the UI self-test (empty on other
   // pages): a widget readback, so a page that lost its nodes cannot pass by recomputing them elsewhere.
   [[nodiscard]] QString pageLevelNodeReport(int index) const;
+  // THE MODULATION PAGES' TYPED NODES as text (docs/93), for the headless check: node counts, selected index
+  // and the rendered pane length, read back from the page's own list.
+  [[nodiscard]] QString pageEffectNodeReport(int index) const;
   // THE TEMPO PAGE'S DRIVER RANGE (docs/92): the BPM span the RUNNING driver's tempo field can encode,
   // minimum to maximum. The user asked the Tempo tab to show it; the shell resolves it from
   // `runningDriver()` and pushes it here, so the tab describes the machine a session would export to.

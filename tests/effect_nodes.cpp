@@ -1,0 +1,251 @@
+// Akao Sequencer - the modulation tabs' typed nodes (docs/93).
+//
+// Fixture-free: synthetic sequences in, typed nodes out. The point of these checks is that every glyph a tab
+// draws is backed by an event the model actually stores, that a RAMP is two handles (start + landing) and
+// never a landing that did not happen, that an interrupted ramp becomes a READ-ONLY CUT at the interrupting
+// tick, and that the registry's keys resolve in both catalogues (so core holds keys, not words).
+//
+// Pan is the first modulation sink (docs/93 §7 increment 2). Tremolo, Vibrato and Pitch extend the same
+// EffectNode model in the increments that follow; their tests are added with them.
+
+#include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/effect_nodes.h"
+#include "akseq/edit/node_shape.h"
+#include "akseq/loc/loc.h"
+
+#include <cstdio>
+#include <string>
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+using akseq::edit::EffectKind;
+using akseq::edit::EffectNode;
+using akseq::edit::EffectNodeKind;
+using akseq::edit::EffectNodeSink;
+using akseq::edit::LevelExportOutcome;
+using akseq::edit::LevelTargetFamily;
+using akseq::edit::NodeLaw;
+using akseq::edit::NodeShape;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+Event control(std::uint8_t opcode, std::int32_t tick, std::uint32_t offset, int operands, int first,
+              int second) {
+  Event e;
+  e.offset = offset;
+  e.opcode = opcode;
+  e.operandBytes = static_cast<std::uint8_t>(operands);
+  e.category = Category::Control;
+  e.tick = tick;
+  e.operand = operands == 1 ? first : 0;
+  e.raw[0] = static_cast<std::uint8_t>(first);
+  e.raw[1] = static_cast<std::uint8_t>(second);
+  return e;
+}
+
+Sequence emptyTrack() {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  Track track;
+  track.endTick = 1024;
+  seq.tracks.push_back(track);
+  return seq;
+}
+
+std::vector<EffectNode> panNodes(const Sequence& seq) {
+  return akseq::edit::effectNodes(seq, 0, EffectKind::Pan);
+}
+
+const EffectNode* findNode(const std::vector<EffectNode>& nodes, EffectNodeKind kind, std::int32_t tick,
+                           bool rampEnd = false) {
+  for (const EffectNode& node : nodes) {
+    if (node.kind == kind && node.tick == tick && node.rampEnd == rampEnd) return &node;
+  }
+  return nullptr;
+}
+
+int countKind(const std::vector<EffectNode>& nodes, EffectNodeKind kind) {
+  int count = 0;
+  for (const EffectNode& node : nodes) count += node.kind == kind ? 1 : 0;
+  return count;
+}
+
+}  // namespace
+
+int main() {
+  std::printf("modulation nodes: the typed breakdown of pan/panbrello (docs/93)\n");
+
+  // ---- Pan set and a completed pan ramp: two handles on the ramp, and no invented landing ----------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xAA, 0, 0x20, 1, 20, 0));    // pan left
+    seq.tracks[0].events.push_back(control(0xAB, 48, 0x21, 2, 48, 100));  // ramp to 100 over 48 ticks
+    const auto nodes = panNodes(seq);
+    check(nodes.size() == 3, "a set and a ramp make three nodes: the set, the start and the landing");
+
+    const EffectNode* set = findNode(nodes, EffectNodeKind::PanSet, 0);
+    check(set != nullptr, "the 0xAA is a PanSet node at its own tick");
+    if (set != nullptr) {
+      check(set->shape == NodeShape::Set, "and its shape is Set");
+      check(set->value == 20 && set->offset == 0x20, "carrying the value and the source offset");
+      check(!set->readOnly, "a set is a setting, not a derived point");
+    }
+
+    const EffectNode* start = findNode(nodes, EffectNodeKind::PanRamp, 48);
+    check(start != nullptr, "the 0xAB is a PanRamp start node at its own tick");
+    if (start != nullptr) {
+      check(start->value == 20 && start->target == 100 && start->lengthTicks == 48,
+            "the start carries the level in force, the target and the length");
+      check(start->shape == NodeShape::RampUp, "the direction is DERIVED from start vs target (up)");
+      check(!start->rampEnd && !start->readOnly, "the start handle is not the landing and is editable-in-principle");
+    }
+
+    const EffectNode* landing = findNode(nodes, EffectNodeKind::PanRamp, 96, true);
+    check(landing != nullptr, "the ramp lands at tick+length and that node exists");
+    if (landing != nullptr) {
+      check(landing->value == 100 && landing->target == 100, "the landing is the target that arrived");
+      check(landing->shape == NodeShape::RampUp && !landing->readOnly, "a landed ramp is real, so not read-only");
+    }
+  }
+
+  // ---- An interrupted pan ramp: a CUT, not a destination -----------------------------------------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xAA, 0, 0x20, 1, 64, 0));      // centre
+    seq.tracks[0].events.push_back(control(0xAB, 0, 0x21, 2, 240, 120));   // ramp to 120 over 240 ticks
+    seq.tracks[0].events.push_back(control(0xAA, 100, 0x22, 1, 10, 0));    // interrupted at tick 100
+    const auto nodes = panNodes(seq);
+    check(countKind(nodes, EffectNodeKind::PanRamp) == 2,
+          "the interrupted ramp leaves a start and a CUT - and NO landing at tick 240");
+    const EffectNode* cut = findNode(nodes, EffectNodeKind::PanRamp, 100, true);
+    check(cut != nullptr, "the cut node sits at the interrupting event's tick");
+    if (cut != nullptr) {
+      check(cut->shape == NodeShape::Cut, "its shape is Cut");
+      check(cut->readOnly, "and it is READ-ONLY: there is no operand behind a cancelled fade");
+      // 64 + (120-64) * 100/240 = 87.33 -> 87.
+      check(cut->value == 87, "its height is the interpolated value the audio was inside at the cut");
+      check(cut->target == 120, "and it keeps the aim, so the pane can say what the fade never reached");
+    }
+    const EffectNode* interrupted = findNode(nodes, EffectNodeKind::PanSet, 100);
+    check(interrupted != nullptr && interrupted->value == 10,
+          "the interrupting 0xAA is its own PanSet node at the same tick");
+
+    // THE LANE ITSELF carries the same cut, so the node list and the drawn curve tell one story.
+    const auto lanes = akseq::edit::effectLanes(seq, 0);
+    bool laneCut = false;
+    for (const auto& lane : lanes) {
+      if (lane.kind != EffectKind::Pan) continue;
+      for (const auto& pt : lane.points) {
+        if (pt.cut && pt.tick == 100 && pt.value == 87) laneCut = true;
+      }
+    }
+    check(laneCut, "effect_lanes' Pan lane marks the same point as a cut (no destination that never happened)");
+  }
+
+  // ---- Panbrello: arm -> depth step -> off, with the settings and the region ---------------------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xAA, 0, 0x20, 1, 64, 0));      // centre
+    seq.tracks[0].events.push_back(control(0xBC, 96, 0x21, 2, 10, 6));     // PanLfo rate 10, form 6
+    seq.tracks[0].events.push_back(control(0xBD, 192, 0x22, 1, 40, 0));    // depth 40
+    seq.tracks[0].events.push_back(control(0xBE, 480, 0x23, 0, 0, 0));     // off
+    const auto nodes = panNodes(seq);
+    check(nodes.size() == 4, "set, arm, depth step and off are four nodes");
+
+    const EffectNode* arm = findNode(nodes, EffectNodeKind::PanLfoArm, 96);
+    check(arm != nullptr, "the 0xBC is a PanLfoArm node");
+    if (arm != nullptr) {
+      check(arm->shape == NodeShape::Arm, "its shape is Arm: it switches a modulator on and it runs");
+      check(arm->settings.rate == 10 && arm->settings.form == 6, "carrying the rate and the LFO form");
+      check(arm->settings.delay == -1, "the PS1 pan LFO has NO delay operand, so the settings say -1, not 0");
+      check(arm->regionEndTick == 480 && !arm->regionStillOn,
+            "the arm's region runs to the 0xBE off command");
+    }
+    const EffectNode* depth = findNode(nodes, EffectNodeKind::PanLfoDepth, 192);
+    check(depth != nullptr && depth->shape == NodeShape::Step && depth->value == 40,
+          "0xBD is a Step inside the region carrying the depth");
+
+    // A REGION STILL ON AT THE END OF THE TRACK: the arm is not closed by an off, so the pane must be able to
+    // say so rather than pretend it ended.
+    Sequence open = emptyTrack();
+    open.tracks[0].events.push_back(control(0xBC, 48, 0x30, 2, 6, 1));
+    const auto openNodes = panNodes(open);
+    const EffectNode* openArm = findNode(openNodes, EffectNodeKind::PanLfoArm, 48);
+    check(openArm != nullptr && openArm->regionStillOn,
+          "an arm with no off command reports a region that is still on");
+  }
+
+  // ---- The registry: keys (not words), law status, opcodes ----------------------------------------------
+  {
+    const auto infos = akseq::edit::effectNodeInfos();
+    check(infos.size() == 5, "five Pan-kind registry rows");
+    bool allNamesResolve = true;
+    bool allExplainsResolve = true;
+    for (const auto& info : infos) {
+      const std::string name = akseq::loc::tr(info.nameKey);
+      const std::string explain = akseq::loc::tr(info.explainKey);
+      if (name.empty() || name == info.nameKey) allNamesResolve = false;
+      if (explain.empty() || explain == info.explainKey) allExplainsResolve = false;
+      check(info.opcode != 0, "every row names the canonical opcode it reads");
+      check(info.citation[0] != '\0', "every row carries its docs citation");
+    }
+    check(allNamesResolve, "every kind's name key resolves in the catalogue");
+    check(allExplainsResolve, "every kind's explanation key resolves in the catalogue");
+
+    // The two PAN kinds are position facts ([C]/[M] opcode semantics); the pan LFO's rate is the documented
+    // wrong-as-coded path, so the registry must not call it measured.
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::PanSet).law == NodeLaw::Measured,
+          "the pan set's value law is measured (0..127, 64 centre)");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::PanLfoArm).law == NodeLaw::Inferred,
+          "the pan LFO arm's rate law is INFERRED, not measured");
+    check(std::string(akseq::edit::nodeLawKey(NodeLaw::Inferred)) == "effect.node.law.inferred",
+          "the law badge key is the shared one the pane resolves");
+  }
+
+  // ---- Export outcomes: native on PS1, converted on SNES, dropped where the target has no pan LFO -------
+  {
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanSet, LevelTargetFamily::PlayStation) ==
+              LevelExportOutcome::Native,
+          "a pan set is a native PS1 event");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanRamp, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Baked,
+          "ff4 converts a pan fade to its own $F3");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanLfoArm, LevelTargetFamily::SnesV4) ==
+              LevelExportOutcome::Dropped,
+          "ff6 has NO pan LFO, so a panbrello arm is dropped there (docs/77 section 1)");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanLfoDepth, LevelTargetFamily::SnesV3) ==
+              LevelExportOutcome::Baked,
+          "ff5 converts the pan LFO to $DB/$DC");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanSet, LevelTargetFamily::Nes) ==
+              LevelExportOutcome::Dropped,
+          "no NES writer in this build: pan is dropped");
+  }
+
+  // ---- Tab guard ----------------------------------------------------------------------------------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xAA, 0, 0x20, 1, 64, 0));
+    check(akseq::edit::tabHasEffectNodes(EffectKind::Pan), "the Pan tab has a typed-node model");
+    check(!akseq::edit::tabHasEffectNodes(EffectKind::Volume),
+          "the Volume tab's nodes come from docs/91's model, not this one");
+    check(akseq::edit::effectNodes(seq, 0, EffectKind::Volume).empty(),
+          "asking this model for the Volume tab returns nothing rather than a second classification");
+  }
+
+  std::printf("checks: %d passed, %d failed\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

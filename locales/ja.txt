@@ -937,6 +937,33 @@ effect.rack.noTempo = テンポイベントなし
 effect.rack.noLane = このトラックに {lane} レーンはありません
 effect.rack.noValues = 値なし
 effect.rack.tempoRange = ドライバー {min}-{max} BPM
+effect.node.law.measured = 実測
+effect.node.law.inferred = 推定
+effect.node.law.unmeasured = 未実測
+effect.node.panSet.name = パン設定
+effect.node.panSet.explain = 0xAA、トラックのパン位置: 0=左、64=中央、127=右。Player は左右の大きい側の振幅でパンします。FF4 由来は定和の法則なので、変換後の位置は実機より控えめです。
+effect.node.panRamp.name = パンフェード
+effect.node.panRamp.explain = 0xAB、パンのランプ (長さ0は256 tick)。開始=長さ、着地=目標値。中断されたランプはカットされ読み取り専用です。
+effect.node.panLfoArm.name = パンLFO (パンブレロ)
+effect.node.panLfoArm.explain = 0xBC、レートとLFOフォーム付きでパンLFOをオンにします。PS1にディレイはありません。レートの法則は推定です: Player は生の値をHzとして読み、docs/32 はそれを誤りと記しています。
+effect.node.panLfoDepth.name = パンLFO深さ
+effect.node.panLfoDepth.explain = 0xBD、パンの揺れ幅 (アーム中のステップ)。アームなしでは何も揺らしません。
+effect.node.panLfoOff.name = パンLFOオフ
+effect.node.panLfoOff.explain = 0xBE、パンLFOをオフにします。レーンは有効なパン位置に戻ります。
+effect.page.title = 型付きノード
+effect.page.click = レーン上のノードをクリックするとここに説明が出ます
+effect.page.selected = 選択中のノード
+effect.page.values = t={tick}  値={value}
+effect.page.ramp = 目標 {target}、{length} tick
+effect.page.cutRun = {length} tick 中 {elapsed} tick で中断
+effect.page.arm = 範囲 t{start}-{end}
+effect.page.armOpen = 範囲 t{start}-トラック末尾
+effect.page.settings = ディレイ {delay}  レート {rate}  フォーム {form}  深さ {depth}
+effect.page.source = {opcode} {name} の {offset} バイト目
+effect.page.derivedSource = 派生ポイント: 元イベントなし
+effect.page.legend = 四角=設定 / 三角=ランプ / 丸=アーム / 菱形=ステップ / バツ=中断
+effect.page.nodeCount = {count} ノード: {kinds}
+effect.page.law = 法則: {law} ({citation})
 
 # --- Volume タブの型付きレベルノード (docs/91) --------------------------------------------------------
 #. Volume タブは実効値の線 (音量 x エクスプレッション / 127) を描き、各ブレークポイントを生成した

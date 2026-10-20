@@ -153,6 +153,12 @@ struct EffectPoint {
   // True for the second point of a fade - the one at the far end - because editing THAT means editing
   // the fade's target rather than its length.
   bool fadeEnd = false;
+  // TRUE WHEN A FADE WAS INTERRUPTED BEFORE IT LANDED (docs/93 section 4). The point is then a CUT, not a
+  // destination: its tick is the interrupting event's tick, its value is the interpolated value the audio was
+  // inside at that tick, and there is no operand of its own to edit. This is the lane-model half of the
+  // volume lane's in-flight-fade rule, applied to the modulation lanes; without it a pan ramp or a depth
+  // slide that a later event cancelled was still drawn landing late.
+  bool cut = false;
   // True for a combined Volume point, whose two operands (0xA3 and 0xA8) both exist and must be written
   // back together.
   bool combined = false;

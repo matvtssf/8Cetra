@@ -1,0 +1,278 @@
+#include "akseq/edit/effect_nodes.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+
+namespace akseq::edit {
+
+using akseq::codec::akao::Event;
+
+namespace {
+
+constexpr std::uint32_t kNoOffset = 0xFFFFFFFFu;
+
+// Linear interpolation between a ramp's start and its target at a tick inside it. The same arithmetic the
+// volume lane's cut uses: a point the interface draws is a value the audio was in at that tick.
+int valueAt(std::int32_t startTick, int from, std::int32_t landTick, int to, std::int32_t tick) {
+  if (landTick <= startTick) return to;
+  const double fraction =
+      std::clamp(static_cast<double>(tick - startTick) / static_cast<double>(landTick - startTick), 0.0, 1.0);
+  return from + static_cast<int>(std::lround((to - from) * fraction));
+}
+
+NodeShape rampShape(int from, int target) noexcept {
+  if (target > from) return NodeShape::RampUp;
+  if (target < from) return NodeShape::RampDown;
+  return NodeShape::RampFlat;
+}
+
+constexpr EffectNodeInfo kInfos[] = {
+    {EffectNodeKind::PanSet, EffectNodeSink::Pan, "effect.node.panSet.name", "effect.node.panSet.explain",
+     NodeLaw::Measured, "docs/77 §1", 0xAA, "Pan", false},
+    {EffectNodeKind::PanRamp, EffectNodeSink::Pan, "effect.node.panRamp.name",
+     "effect.node.panRamp.explain", NodeLaw::Inferred,
+     "docs/77 §1, docs/24 §13.9",
+     0xAB, "PanFade", false},
+    {EffectNodeKind::PanLfoArm, EffectNodeSink::PanLfo, "effect.node.panLfoArm.name",
+     "effect.node.panLfoArm.explain", NodeLaw::Inferred,
+     "docs/32 §2.2 (rate [C]/[U])", 0xBC,
+     "PanLfo", false},
+    {EffectNodeKind::PanLfoDepth, EffectNodeSink::PanLfo, "effect.node.panLfoDepth.name",
+     "effect.node.panLfoDepth.explain", NodeLaw::Inferred,
+     "docs/32 §2.2 (depth [C]/[U])", 0xBD, "PanLfoDepth", false},
+    {EffectNodeKind::PanLfoOff, EffectNodeSink::PanLfo, "effect.node.panLfoOff.name",
+     "effect.node.panLfoOff.explain", NodeLaw::Inferred,
+     "docs/32 §2.2 (off [C])", 0xBE,
+     "PanLfoOff", false},
+};
+
+}  // namespace
+
+std::span<const EffectNodeInfo> effectNodeInfos() noexcept { return kInfos; }
+
+const EffectNodeInfo& effectNodeInfo(EffectNodeKind kind) noexcept {
+  for (const EffectNodeInfo& info : kInfos) {
+    if (info.kind == kind) return info;
+  }
+  return kInfos[0];
+}
+
+const char* nodeLawKey(NodeLaw law) noexcept {
+  switch (law) {
+    case NodeLaw::Measured:
+      return "effect.node.law.measured";
+    case NodeLaw::Inferred:
+      return "effect.node.law.inferred";
+    case NodeLaw::Unmeasured:
+      break;
+  }
+  return "effect.node.law.unmeasured";
+}
+
+bool tabHasEffectNodes(EffectKind kind) noexcept {
+  // The modulation tabs grow one increment at a time (docs/93 §7); Pan is first. A tab with no model yet
+  // must not be drawn with an empty glyph layer as though the song had no nodes.
+  return kind == EffectKind::Pan;
+}
+
+namespace {
+
+// The pan sinks' extraction. `nodes` is filled in event order; the caller sorts by tick afterwards because a
+// ramp's LANDING is appended after the walk (its landing tick is in the future, so it cannot be emitted
+// before the events that follow it).
+void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<EffectNode>& nodes) {
+  int panValue = 64;  // the driver's own centre default
+  bool lfoArmed = false;
+  int lfoDepth = 0;
+  std::size_t openArm = static_cast<std::size_t>(-1);
+
+  struct PendingPanFade {
+    bool active = false;
+    std::int32_t startTick = 0;
+    int from = 0;
+    std::int32_t landTick = 0;
+    int target = 0;
+    std::int32_t length = 0;
+    std::uint32_t offset = kNoOffset;
+  };
+  PendingPanFade panFade;
+
+  // The landing node of the ramp in flight. Emitted when the walk reaches or passes its landing tick; a cut
+  // replaces it when the ramp is interrupted before then. The node is APPENDED here rather than at the end of
+  // the walk for every ramp, so a ramp followed by another pan event gets exactly ONE closing node - landed or
+  // cut - and the counts in the pane cannot disagree with the lane.
+  const auto emitPanLanding = [&]() {
+    EffectNode land;
+    land.kind = EffectNodeKind::PanRamp;
+    land.sink = EffectNodeSink::Pan;
+    land.shape = rampShape(panFade.from, panFade.target);
+    land.tick = panFade.landTick;
+    land.value = panFade.target;
+    land.target = panFade.target;
+    land.lengthTicks = panFade.length;
+    land.rampEnd = true;
+    land.offset = panFade.offset;
+    nodes.push_back(land);
+  };
+  const auto cutPanFadeAt = [&](std::int32_t tick) {
+    if (!panFade.active) return;
+    if (tick >= panFade.landTick) {
+      // It landed BEFORE the event that arrives now: the landing is real, so draw it and close the ramp.
+      emitPanLanding();
+      panFade.active = false;
+      return;
+    }
+    // A LANE POINT THAT NEVER HAPPENED IS NOT DRAWN: the ramp is cut where the interrupting event arrives,
+    // read-only, with the value the audio was inside at that tick. The target is kept so the pane can say
+    // what it was aiming at.
+    EffectNode cut;
+    cut.kind = EffectNodeKind::PanRamp;
+    cut.sink = EffectNodeSink::Pan;
+    cut.shape = NodeShape::Cut;
+    cut.tick = tick;
+    cut.value = valueAt(panFade.startTick, panFade.from, panFade.landTick, panFade.target, tick);
+    cut.target = panFade.target;
+    cut.lengthTicks = panFade.length;
+    cut.rampEnd = true;
+    cut.readOnly = true;  // arithmetic on a cancelled fade - there is no operand behind this point
+    nodes.push_back(cut);
+    panFade.active = false;
+  };
+
+  std::int32_t lastTick = 0;
+  for (const Event& e : sequence.tracks[track].events) {
+    lastTick = std::max(lastTick, e.tick);
+    switch (e.opcode) {
+      case 0xAA: {  // Pan set
+        cutPanFadeAt(e.tick);
+        panValue = static_cast<int>(e.operand) & 0x7F;
+        EffectNode node;
+        node.kind = EffectNodeKind::PanSet;
+        node.sink = EffectNodeSink::Pan;
+        node.shape = NodeShape::Set;
+        node.tick = e.tick;
+        node.value = panValue;
+        node.target = panValue;
+        node.offset = e.offset;
+        nodes.push_back(node);
+        break;
+      }
+      case 0xAB: {  // Pan fade: length, target
+        cutPanFadeAt(e.tick);
+        const std::int32_t length =
+            e.raw[0] == 0 ? 256 : static_cast<std::int32_t>(e.raw[0]);
+        const int target = static_cast<int>(e.raw[1]) & 0x7F;
+        EffectNode start;
+        start.kind = EffectNodeKind::PanRamp;
+        start.sink = EffectNodeSink::Pan;
+        start.shape = rampShape(panValue, target);
+        start.tick = e.tick;
+        start.value = panValue;
+        start.target = target;
+        start.lengthTicks = length;
+        start.offset = e.offset;
+        nodes.push_back(start);
+        panFade.active = true;
+        panFade.startTick = e.tick;
+        panFade.from = panValue;
+        panFade.landTick = e.tick + length;
+        panFade.target = target;
+        panFade.length = length;
+        panFade.offset = e.offset;
+        panValue = target;
+        break;
+      }
+      case 0xBC: {  // Pan LFO: switches the modulator ON (rate, form)
+        EffectNode arm;
+        arm.kind = EffectNodeKind::PanLfoArm;
+        arm.sink = EffectNodeSink::PanLfo;
+        arm.shape = NodeShape::Arm;
+        arm.tick = e.tick;
+        arm.value = panValue;  // the centre the wobble sits around when it starts
+        arm.offset = e.offset;
+        arm.settings.rate = static_cast<int>(e.raw[0]);
+        arm.settings.form = static_cast<int>(e.raw[1]) & 0x0F;
+        arm.settings.depth = lfoDepth;
+        nodes.push_back(arm);
+        openArm = nodes.size() - 1;
+        lfoArmed = true;
+        break;
+      }
+      case 0xBD: {  // Pan LFO depth: a Step inside the armed region
+        EffectNode depth;
+        depth.kind = EffectNodeKind::PanLfoDepth;
+        depth.sink = EffectNodeSink::PanLfo;
+        depth.shape = NodeShape::Step;
+        depth.tick = e.tick;
+        depth.value = static_cast<int>(e.operand) & 0x7F;
+        depth.offset = e.offset;
+        depth.settings.depth = depth.value;
+        nodes.push_back(depth);
+        lfoDepth = depth.value;
+        break;
+      }
+      case 0xBE: {  // Pan LFO off
+        EffectNode off;
+        off.kind = EffectNodeKind::PanLfoOff;
+        off.sink = EffectNodeSink::PanLfo;
+        off.shape = NodeShape::Off;
+        off.tick = e.tick;
+        off.offset = e.offset;
+        nodes.push_back(off);
+        if (openArm != static_cast<std::size_t>(-1)) {
+          nodes[openArm].regionEndTick = e.tick;
+          nodes[openArm].regionStillOn = false;
+          openArm = static_cast<std::size_t>(-1);
+        }
+        lfoArmed = false;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  (void)lfoArmed;
+
+  // The last ramp of the track: the walk ended before its landing tick, so it closes through the same helper
+  // the interrupting cases use (a landed ramp gets its landing node, never a cut).
+  if (panFade.active) {
+    emitPanLanding();
+  }
+  if (openArm != static_cast<std::size_t>(-1)) {
+    nodes[openArm].regionEndTick = std::max(lastTick, nodes[openArm].tick);
+    nodes[openArm].regionStillOn = true;
+  }
+}
+
+}  // namespace
+
+std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track, EffectKind tabKind) {
+  std::vector<EffectNode> nodes;
+  if (track >= sequence.tracks.size() || !tabHasEffectNodes(tabKind)) return nodes;
+  if (tabKind == EffectKind::Pan) extractPan(sequence, track, nodes);
+  std::stable_sort(nodes.begin(), nodes.end(),
+                   [](const EffectNode& a, const EffectNode& b) { return a.tick < b.tick; });
+  return nodes;
+}
+
+LevelExportOutcome effectNodeExportOutcome(EffectNodeKind kind, LevelTargetFamily family) noexcept {
+  if (family == LevelTargetFamily::Nes) return LevelExportOutcome::Dropped;
+  const EffectNodeInfo& info = effectNodeInfo(kind);
+  const bool panLfo = info.sink == EffectNodeSink::PanLfo;
+  switch (family) {
+    case LevelTargetFamily::PlayStation:
+      return LevelExportOutcome::Native;
+    case LevelTargetFamily::SnesV1:  // ff4: $F3 pan set/fade, $D9/$E9 pan LFO (its delay is dropped)
+      return LevelExportOutcome::Baked;
+    case LevelTargetFamily::SnesV3:  // ff5: $D4/$D5 pan, $DB/$DC pan LFO
+      return LevelExportOutcome::Baked;
+    case LevelTargetFamily::SnesV4:  // ff6: $C6/$C7 pan set/fade; NO pan LFO (docs/77 section 1)
+      return panLfo ? LevelExportOutcome::Dropped : LevelExportOutcome::Baked;
+    case LevelTargetFamily::Nes:
+      return LevelExportOutcome::Dropped;
+  }
+  return LevelExportOutcome::Native;
+}
+
+}  // namespace akseq::edit

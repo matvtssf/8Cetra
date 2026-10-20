@@ -1,7 +1,10 @@
 #include "effect_rack_view.h"
 #include "cakewalk_zoom_widget.h"
 
+#include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
+#include "akseq/edit/node_shape.h"
+#include "akseq/play/lfo_forms.h"
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/song_edit.h"  // bpmForPeriod — the tempo band reads the same conversion the player does
 #include "akseq/loc/loc.h"
@@ -110,6 +113,9 @@ class LaneCanvas : public QWidget {
   // widget READBACK: the counts come from the same node list the glyphs are drawn from, so a page that lost
   // its nodes cannot pass by recomputing them somewhere else.
   [[nodiscard]] QString levelNodeReport() const;
+  // THE MODULATION PAGES' TYPED NODES AS TEXT (docs/93), same readback rule: the counts come from
+  // `effectNodes_`, the list the glyphs are painted from.
+  [[nodiscard]] QString effectNodeReport() const;
   void setVerticalZoom(double factor) {
     verticalZoom_ = factor;
     update();
@@ -193,6 +199,20 @@ class LaneCanvas : public QWidget {
   void selectLevelNodeAt(const QPoint& pos);
   [[nodiscard]] QString nodeSummaryText() const;
   [[nodiscard]] QString selectedLevelNodeText() const;
+  // ---- THE MODULATION PAGES' TYPED NODES (docs/93, Pan first) ------------------------------------
+  // The same layer docs/91 built for Volume, generalised: glyphs on the SAME curve the lane draws, a left
+  // pane whose sentences are catalogue keys, and the pan LFO's REGION drawn as a mini-scope from the driver's
+  // own form table instead of a flat band.
+  [[nodiscard]] int yForEffectNode(int value, const QRect& band) const;
+  [[nodiscard]] int panValueAt(std::int32_t tick) const;
+  [[nodiscard]] int panLfoDepthAt(std::int32_t tick) const;
+  void paintPanLfoScope(QPainter& p, const QRect& band);
+  void paintEffectNodes(QPainter& p, const QRect& band);
+  void paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& node, int x, int y, bool selected);
+  void paintEffectPane(QPainter& p);
+  void selectEffectNodeAt(const QPoint& pos);
+  [[nodiscard]] QString nodeSummaryText2() const;
+  [[nodiscard]] QString selectedEffectNodeText() const;
   // The tempo map band at the bottom of the Main page, shared by every paint path that has a song.
   void paintTempoBand(QPainter& p);
   // Dedicated full-height tempo page for the Tempo tab.
@@ -227,6 +247,10 @@ class LaneCanvas : public QWidget {
   // `rebuild()`, so the glyphs and the curve can never describe different point lists.
   std::vector<akseq::edit::LevelNode> levelNodes_;
   int selectedLevelNode_ = -1;
+  // The modulation pages' typed nodes, one per canonical event (+ one landing/cut per ramp). Empty on the
+  // Volume page and on every tab whose typed model does not exist yet.
+  std::vector<akseq::edit::EffectNode> effectNodes_;
+  int selectedEffectNode_ = -1;
   akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
   QString levelTargetDriver_ = QStringLiteral("ff7");
 };
@@ -302,6 +326,20 @@ void LaneCanvas::rebuild() {
       break;
     }
   }
+  if (akseq::edit::tabHasEffectNodes(kind_)) {
+    // THE TYPED BREAKDOWN for this modulation tab, from core, so a glyph is always a node the model knows.
+    // The default selection is the first node a user can inspect (not a derived cut), so the pane is never
+    // empty; a lane of only derived points falls back to 0. The same select gesture the Volume page has.
+    effectNodes_ = akseq::edit::effectNodes(*seq_, static_cast<std::uint8_t>(track_), kind_);
+    setToolTip(QString::fromStdString(akseq::loc::tr("effect.page.click")));
+    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+      if (!effectNodes_[i].readOnly) {
+        selectedEffectNode_ = static_cast<int>(i);
+        break;
+      }
+    }
+    if (selectedEffectNode_ < 0 && !effectNodes_.empty()) selectedEffectNode_ = 0;
+  }
   if (kind_ == EffectKind::Volume) {
     // THE VOLUME PAGE'S TYPED BREAKDOWN. One node per lane point, from the same model, so the glyph layer and
     // the curve are paired by index (tests/level_nodes.cpp asserts that pairing). The default selection is the
@@ -324,6 +362,9 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
   // THE VOLUME PAGE'S STRIP SAYS WHAT IS ON THE LANE, not a bare tick:value list: the tab's whole point is
   // that the breakpoints are different KINDS, so the header counts them (the left pane explains one).
   if (lane.kind == EffectKind::Volume && !levelNodes_.empty()) return nodeSummaryText();
+  // A modulation page with typed nodes counts the KINDS on the strip, like the Volume page: the tab's point is
+  // that the breakpoints are different things, so a bare tick:value list would throw that away.
+  if (akseq::edit::tabHasEffectNodes(lane.kind) && !effectNodes_.empty()) return nodeSummaryText2();
   // THE EFFECT'S VALUES, which is half of what the user asked a per-effect tab to show: "when the user goes
   // into that tab, they will see the tab values as well as the lane envelope".
   //
@@ -736,7 +777,8 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   // ON THE VOLUME PAGE THE TYPED GLYPH LAYER REPLACES THESE DOTS (docs/91): the lane paints the same points,
   // and two marks for one breakpoint would read as two nodes - the typed square/circle/triangle is the one that
   // carries the KIND. Main keeps its dots because no glyph layer is drawn there.
-  const bool typedLevelNodes = page_ != 0 && lane.kind == EffectKind::Volume;
+  const bool typedLevelNodes = page_ != 0 && (lane.kind == EffectKind::Volume ||
+                                              akseq::edit::tabHasEffectNodes(lane.kind));
   for (std::size_t i = 0; i < lane.points.size() && !typedLevelNodes; ++i) {
     const auto& pt = lane.points[i];
     const int x = xForTick(pt.tick);
@@ -867,6 +909,444 @@ void LaneCanvas::paintLevelGlyph(QPainter& p, const akseq::edit::LevelNode& node
     p.drawEllipse(QPointF(x, y), 7.0, 7.0);
   }
   p.restore();
+}
+
+
+// -------------------------------------------------------------------------------------------------
+// THE MODULATION PAGES' TYPED NODES (docs/93). Pan first: the same layer docs/91 built for Volume, driven by
+// core's EffectNode list, so the glyph, the pane story and the model cannot disagree about what a node is.
+// -------------------------------------------------------------------------------------------------
+
+int LaneCanvas::yForEffectNode(int value, const QRect& band) const {
+  // Identical to paintLane's scalar mapping (0..127, bottom to top), stated once so a glyph sits ON the line.
+  const int plotTop = band.top() + kPlotPad;
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
+  const double f = std::clamp(static_cast<double>(value) / kValueMax, 0.0, 1.0);
+  return plotBottom - static_cast<int>(std::lround(f * plotH));
+}
+
+int LaneCanvas::panValueAt(std::int32_t tick) const {
+  // The PAN lane's value in force at a tick (the centre a panbrello wobbles about). A fade interpolates; a
+  // set holds. This is the same reading the lane's own drawing uses, so the scope cannot drift off the line.
+  if (lanes_.empty() || lanes_.front().points.empty()) return 64;
+  const EffectLane& lane = lanes_.front();
+  int value = lane.points.front().value;
+  for (std::size_t i = 0; i < lane.points.size(); ++i) {
+    const EffectPoint& pt = lane.points[i];
+    if (pt.tick > tick) break;
+    if (pt.fadeStart && i + 1 < lane.points.size() && pt.tick < tick) {
+      const EffectPoint& next = lane.points[i + 1];
+      if (tick < next.tick) {
+        const double fraction = static_cast<double>(tick - pt.tick) /
+                                static_cast<double>(std::max<std::int32_t>(1, next.tick - pt.tick));
+        return pt.value + static_cast<int>(std::lround((next.value - pt.value) * fraction));
+      }
+    }
+    value = pt.value;
+  }
+  return value;
+}
+
+int LaneCanvas::panLfoDepthAt(std::int32_t tick) const {
+  int depth = 0;
+  for (const auto& node : effectNodes_) {
+    if (node.tick > tick) break;
+    if (node.kind == akseq::edit::EffectNodeKind::PanLfoDepth) depth = node.value;
+    if (node.kind == akseq::edit::EffectNodeKind::PanLfoArm && node.settings.depth >= 0 &&
+        node.settings.depth > depth) {
+      depth = node.settings.depth;
+    }
+  }
+  return depth;
+}
+
+void LaneCanvas::paintPanLfoScope(QPainter& p, const QRect& band) {
+  // THE LFO SHAPE, FROM THE DRIVER'S OWN TABLE (the user: "The envelopes also need to show the pan LFO shape in
+  // the envelope"). For every armed region, the pan lane's centre line is offset by the form's own amplitudes
+  // (-1..1) scaled by the depth in force, so the drawn width IS the excursion the model states. The horizontal
+  // scale is readable-on-purpose; the pane prints the rate operand and its law status rather than pretending a
+  // pixel width is a frequency.
+  using akseq::edit::EffectNodeKind;
+  if (seq_ == nullptr || lanes_.empty()) return;
+  if (lanes_.front().kind != EffectKind::Pan) return;
+  p.save();
+  p.setClipRect(band.adjusted(1, 1, -1, -1));
+  const QColor colour = theme_.effectColour(EffectKind::PanLfo, Theme::EffectSegmentType::Set);
+  for (const auto& node : effectNodes_) {
+    if (node.kind != EffectNodeKind::PanLfoArm) continue;
+    if (node.regionEndTick <= node.tick) continue;
+    const int xStart = std::max(band.left() + 1, xForTick(node.tick));
+    const int xEnd = std::min(band.right() - 1, xForTick(node.regionEndTick));
+    if (xEnd - xStart < 4) continue;
+
+    const akseq::play::LfoForm* form =
+        akseq::play::lfoForm(static_cast<unsigned>(node.settings.form));
+    const bool usable = form != nullptr && form->count > 3 && form->values != nullptr;
+    const std::size_t loopLength =
+        usable ? (form->count - 3 - form->loopStart) : 0;
+
+    if (!usable) {
+      // A SHAPE THIS BUILD DOES NOT CARRY IS DRAWN AS A NEUTRAL BAND AND SAID SO IN THE PANE, never as a sine.
+      QColor neutral = theme_.textFaint;
+      neutral.setAlpha(140);
+      p.setPen(QPen(neutral, 1.0, Qt::DashLine));
+      const int mid = (band.top() + band.bottom()) / 2;
+      p.drawLine(xStart, mid - 6, xEnd, mid - 6);
+      p.drawLine(xStart, mid + 6, xEnd, mid + 6);
+      continue;
+    }
+
+    // A readable horizontal scale: one form step every 9 px. The row's own step cadence is in the rate operand
+    // and the law, not in this drawing (docs/93 §5: a mini scope, not a frequency claim).
+    //
+    // THE WAVE, NOT A SWAPPING BAND. The first version drew base+depth and base-depth as two edges, which for a
+    // SQUARE form (shape 1) swap every step and criss-cross - a flat-looking hatched band, not the shape. The
+    // signal itself is what the user asked to see, so the scope draws base + form*depth as ONE path and fills
+    // faintly down to the centre line; a square form reads square, a sine reads sine, a staircase reads steps.
+    constexpr double kPixelsPerStep = 9.0;
+    QVector<QPointF> wave;
+    QVector<QPointF> centre;
+    for (int x = xStart; x <= xEnd; x += 2) {
+      const auto tick = static_cast<std::int32_t>(
+          std::llround((static_cast<double>(x + scrollX_ - originX_)) / std::max(1e-9, pixelsPerTick_)));
+      const int base = panValueAt(tick);
+      const int depth = panLfoDepthAt(tick);
+      const long step = static_cast<long>((x - xStart) / kPixelsPerStep);
+      const std::size_t index =
+          form->loopStart + static_cast<std::size_t>(step % static_cast<long>(loopLength));
+      const double norm =
+          std::clamp(static_cast<double>(form->values[index]) / 32767.0, -1.0, 1.0);
+      const int offset = static_cast<int>(std::lround(norm * depth));
+      wave.push_back(QPointF(x, yForEffectNode(std::clamp(base + offset, 0, 127), band)));
+      centre.push_back(QPointF(x, yForEffectNode(base, band)));
+    }
+    if (wave.size() < 2) continue;
+    QPolygonF area;
+    for (const QPointF& point : wave) area << point;
+    for (auto it = centre.crbegin(); it != centre.crend(); ++it) area << *it;
+    QColor fill = colour;
+    fill.setAlpha(34);
+    p.setPen(Qt::NoPen);
+    p.setBrush(fill);
+    p.drawPolygon(area);
+    p.setPen(QPen(colour, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.drawPolyline(QPolygonF(wave));
+  }
+  p.restore();
+}
+
+void LaneCanvas::paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& node, int x, int y,
+                                  bool selected) {
+  using akseq::edit::EffectNodeSink;
+  using akseq::edit::NodeShape;
+  const bool panLfo = node.sink == EffectNodeSink::PanLfo;
+  const EffectKind colourKind = panLfo ? EffectKind::PanLfo : EffectKind::Pan;
+  Theme::EffectSegmentType segment = Theme::EffectSegmentType::Set;
+  if (node.shape == NodeShape::RampUp) segment = Theme::EffectSegmentType::FadeIn;
+  if (node.shape == NodeShape::RampDown) segment = Theme::EffectSegmentType::FadeOut;
+  QColor colour = theme_.effectColour(colourKind, segment);
+  if (node.readOnly) colour = theme_.levelDerived;
+  p.save();
+  p.setRenderHint(QPainter::Antialiasing, true);
+  // ONE SHAPE VOCABULARY (docs/93 §2): square = set, triangle = ramp start (direction derived), diamond = a
+  // ramp's landing/step, circle = an arm, hollow square+slash = off, X = a cut, triangle-right = one-shot.
+  switch (node.shape) {
+    case NodeShape::Set:
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      p.drawRect(QRectF(x - 3.0, y - 3.0, 6.0, 6.0));
+      break;
+    case NodeShape::RampUp:
+    case NodeShape::RampDown: {
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      if (node.rampEnd) {
+        QPolygonF diamond;
+        diamond << QPointF(x, y - 4.1) << QPointF(x + 4.1, y) << QPointF(x, y + 4.1)
+                << QPointF(x - 4.1, y);
+        p.drawPolygon(diamond);
+      } else {
+        const double dy = node.shape == NodeShape::RampUp ? -1.0 : 1.0;
+        QPolygonF triangle;
+        triangle << QPointF(x, y + dy * 4.8) << QPointF(x - 4.1, y - dy * 3.0)
+                 << QPointF(x + 4.1, y - dy * 3.0);
+        p.drawPolygon(triangle);
+      }
+      break;
+    }
+    case NodeShape::RampFlat:
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      p.drawRect(QRectF(x - 3.4, y - 1.4, 6.8, 2.8));
+      break;
+    case NodeShape::Arm:
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      p.drawEllipse(QPointF(x, y), 3.4, 3.4);
+      break;
+    case NodeShape::Step: {
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      QPolygonF diamond;
+      diamond << QPointF(x, y - 3.4) << QPointF(x + 3.4, y) << QPointF(x, y + 3.4)
+              << QPointF(x - 3.4, y);
+      p.drawPolygon(diamond);
+      break;
+    }
+    case NodeShape::OneShot: {
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      QPolygonF triangle;
+      triangle << QPointF(x + 4.6, y) << QPointF(x - 3.4, y - 3.8) << QPointF(x - 3.4, y + 3.8);
+      p.drawPolygon(triangle);
+      break;
+    }
+    case NodeShape::Off:
+      p.setPen(QPen(colour, 1.3));
+      p.setBrush(Qt::NoBrush);
+      p.drawRect(QRectF(x - 2.8, y - 2.8, 5.6, 5.6));
+      p.drawLine(QPointF(x - 3.6, y + 3.6), QPointF(x + 3.6, y - 3.6));
+      break;
+    case NodeShape::Default:
+      p.setPen(QPen(colour, 1.3));
+      p.setBrush(Qt::NoBrush);
+      p.drawEllipse(QPointF(x, y), 3.0, 3.0);
+      break;
+    case NodeShape::Cut:
+      p.setPen(QPen(colour, 1.4, Qt::SolidLine, Qt::RoundCap));
+      p.drawLine(QPointF(x - 3.0, y - 3.0), QPointF(x + 3.0, y + 3.0));
+      p.drawLine(QPointF(x - 3.0, y + 3.0), QPointF(x + 3.0, y - 3.0));
+      break;
+  }
+  if (selected) {
+    p.setPen(QPen(theme_.textPrimary, 1.4));
+    p.setBrush(Qt::NoBrush);
+    p.drawEllipse(QPointF(x, y), 7.0, 7.0);
+  }
+  p.restore();
+}
+
+void LaneCanvas::paintEffectNodes(QPainter& p, const QRect& band) {
+  if (effectNodes_.empty()) return;
+  p.save();
+  p.setClipRect(band.adjusted(1, 1, -1, -1));
+  // Minimum glyph spacing so a dense pan ramp does not turn into a solid bar; the selected node and the ramp
+  // handles always draw, because those are the ones the pane can describe.
+  int lastDrawnX = std::numeric_limits<int>::min();
+  std::int32_t lastTick = std::numeric_limits<std::int32_t>::min();
+  int sameTickShift = 0;
+  for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+    const auto& node = effectNodes_[i];
+    if (node.tick == lastTick) {
+      // Two nodes on the SAME tick (a 0xAA set and the 0xBC arm that starts at tick 0, say) must not hide each
+      // other; a small horizontal stagger makes both visible. The hit test still uses the true tick position,
+      // so a click within a few pixels selects the nearest one.
+      sameTickShift = std::min(sameTickShift + 8, 24);
+    } else {
+      sameTickShift = 0;
+      lastTick = node.tick;
+    }
+    const int x = xForTick(node.tick) + sameTickShift;
+    if (x < band.left() || x > band.right()) continue;
+    const bool selected = static_cast<int>(i) == selectedEffectNode_;
+    if (!selected && !node.rampEnd && x - lastDrawnX < 3) continue;
+    const int y = yForEffectNode(node.value, band);
+    paintEffectGlyph(p, node, x, y, selected);
+    if (x > lastDrawnX) lastDrawnX = x;
+  }
+  p.restore();
+}
+
+QString LaneCanvas::nodeSummaryText2() const {
+  // The strip counts KINDS: "9 nodes: Pan set x3, Pan fade x2, ..." - the tab's whole point is that the
+  // breakpoints are different things, so a bare tick:value list would throw the typing away.
+  QStringList parts;
+  for (const auto& info : akseq::edit::effectNodeInfos()) {
+    int count = 0;
+    for (const auto& node : effectNodes_) count += node.kind == info.kind ? 1 : 0;
+    if (count == 0) continue;
+    parts << QStringLiteral("%1 x%2")
+                 .arg(QString::fromStdString(akseq::loc::tr(info.nameKey)))
+                 .arg(count);
+  }
+  if (parts.isEmpty()) return QString::fromStdString(akseq::loc::tr("effect.rack.noValues"));
+  return QString::fromStdString(akseq::loc::tr(
+      "effect.page.nodeCount",
+      {{"count", std::to_string(effectNodes_.size())}, {"kinds", parts.join(QStringLiteral(", ")).toStdString()}}));
+}
+
+QString LaneCanvas::selectedEffectNodeText() const {
+  using akseq::edit::EffectNodeKind;
+  using akseq::edit::NodeShape;
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) {
+    return QString::fromStdString(akseq::loc::tr("effect.page.click"));
+  }
+  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  const auto& info = akseq::edit::effectNodeInfo(node.kind);
+  const auto tr = [](const char* key, std::initializer_list<akseq::loc::Substitution> values = {}) {
+    return QString::fromStdString(akseq::loc::tr(key, values));
+  };
+  QStringList lines;
+  QString name = tr(info.nameKey);
+  if (node.shape == NodeShape::RampUp) name += QStringLiteral(" (") + tr("level.page.direction.up") + QStringLiteral(")");
+  if (node.shape == NodeShape::RampDown) name += QStringLiteral(" (") + tr("level.page.direction.down") + QStringLiteral(")");
+  lines << name;
+  lines << tr("effect.page.values", {{"tick", std::to_string(node.tick)},
+                                     {"value", std::to_string(node.value)}});
+  if (node.kind == EffectNodeKind::PanRamp) {
+    lines << tr("effect.page.ramp", {{"target", std::to_string(node.target)},
+                                     {"length", std::to_string(node.lengthTicks)}});
+    if (node.shape == NodeShape::Cut) {
+      // WHEN a cancelled ramp stopped, measured from the start it belongs to (found backwards in the node
+      // list, which is tick-ordered). The aim above stays visible - that is the point of a cut node.
+      std::int32_t startTick = node.tick;
+      for (int i = selectedEffectNode_ - 1; i >= 0; --i) {
+        const auto& other = effectNodes_[static_cast<std::size_t>(i)];
+        if (other.kind == EffectNodeKind::PanRamp && !other.rampEnd && other.target == node.target) {
+          startTick = other.tick;
+          break;
+        }
+      }
+      lines << tr("effect.page.cutRun", {{"elapsed", std::to_string(std::max(0, node.tick - startTick))},
+                                         {"length", std::to_string(node.lengthTicks)}});
+    }
+  }
+  if (node.shape == NodeShape::Arm) {
+    const auto field = [](int value) {
+      return value < 0 ? QStringLiteral("-") : QString::number(value);
+    };
+    lines << tr("effect.page.settings", {{"delay", field(node.settings.delay).toStdString()},
+                                         {"rate", field(node.settings.rate).toStdString()},
+                                         {"form", field(node.settings.form).toStdString()},
+                                         {"depth", field(node.settings.depth).toStdString()}});
+    if (node.regionEndTick >= 0) {
+      lines << tr(node.regionStillOn ? "effect.page.armOpen" : "effect.page.arm",
+                  {{"start", std::to_string(node.tick)},
+                   {"end", std::to_string(node.regionEndTick)}});
+    }
+  }
+  if (node.offset != 0xFFFFFFFFu && info.opcode != 0) {
+    lines << tr("effect.page.source",
+                {{"opcode", QStringLiteral("%1").arg(info.opcode, 2, 16, QLatin1Char('0')).toUpper().toStdString()},
+                 {"name", std::string(info.opcodeName)},
+                 {"offset", QStringLiteral("%1").arg(node.offset, 0, 16).toUpper().toStdString()}});
+  } else {
+    lines << tr("effect.page.derivedSource");
+  }
+  lines << tr(info.explainKey);
+  // THE LAW BADGE: measured / inferred / unmeasured with its docs citation, so a drawn shape cannot present a
+  // guess as a measurement (docs/93 §3).
+  lines << tr("effect.page.law", {{"law", akseq::loc::tr(akseq::edit::nodeLawKey(info.law))},
+                                  {"citation", std::string(info.citation)}});
+  // WHAT THIS BECOMES FOR THE RUNNING WRITER: the same sentence the Volume page uses, because it is the same
+  // question (docs/91 §4). A dropped kind says so instead of drawing a destination that would not export.
+  const akseq::edit::LevelExportOutcome outcome =
+      akseq::edit::effectNodeExportOutcome(node.kind, levelTargetFamily_);
+  const char* exportKey = "level.page.export.native";
+  switch (outcome) {
+    case akseq::edit::LevelExportOutcome::Baked:
+      exportKey = "level.page.export.baked";
+      break;
+    case akseq::edit::LevelExportOutcome::BakedOrDropped:
+      exportKey = "level.page.export.bakedOrDropped";
+      break;
+    case akseq::edit::LevelExportOutcome::Dropped:
+      exportKey = "level.page.export.dropped";
+      break;
+    case akseq::edit::LevelExportOutcome::DerivedOnly:
+      exportKey = "level.page.export.derived";
+      break;
+    case akseq::edit::LevelExportOutcome::Native:
+      break;
+  }
+  lines << tr(exportKey, {{"driver", levelTargetDriver_.toStdString()}});
+  if (seq_ != nullptr && akseq::edit::sequenceCameFromSnesDriver(*seq_)) {
+    lines << tr("level.page.provenance.snes");
+  }
+  return lines.join(QStringLiteral("\n"));
+}
+
+void LaneCanvas::paintEffectPane(QPainter& p) {
+  if (effectNodes_.empty()) return;
+  const int paneW = originX_ - metrics::kPad * 2 - 30;
+  if (paneW <= 40) return;
+  const int top = kHeaderHeight + 2;
+  const int bottom = height() - metrics::kPad;
+  if (bottom <= top) return;
+  p.save();
+  p.setClipRect(QRect(0, top, originX_, bottom - top));
+  int y = top;
+  p.setFont(theme_.uiFont(-3, true));
+  p.setPen(theme_.textDim);
+  p.drawText(QRect(metrics::kPad, y, paneW, 12), Qt::AlignLeft | Qt::AlignVCenter,
+             QString::fromStdString(akseq::loc::tr("effect.page.title")));
+  y += 13;
+  p.setFont(theme_.uiFont(-3));
+  p.setPen(theme_.textFaint);
+  if (seq_ != nullptr && akseq::edit::sequenceCameFromSnesDriver(*seq_)) {
+    p.drawText(QRect(metrics::kPad, y, paneW, 22), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
+               QString::fromStdString(akseq::loc::tr("level.page.provenance.snes")));
+    y += 22;
+  }
+  p.setPen(theme_.border);
+  p.drawLine(metrics::kPad, y, metrics::kPad + paneW, y);
+  y += 4;
+  p.setPen(theme_.textPrimary);
+  p.drawText(QRect(metrics::kPad, y, paneW, bottom - y), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
+             selectedEffectNodeText());
+  p.restore();
+}
+
+void LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
+  if (effectNodes_.empty()) return;
+  const QRect band = levelBandRect();
+  if (!band.contains(pos)) return;
+  int best = -1;
+  int bestDistance = std::numeric_limits<int>::max();
+  for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+    const auto& node = effectNodes_[i];
+    const int x = xForTick(node.tick);
+    const int y = yForEffectNode(node.value, band);
+    const int distance = std::abs(pos.x() - x) + std::abs(pos.y() - y) / 2;
+    if (distance < bestDistance && std::abs(pos.x() - x) <= 8 && std::abs(pos.y() - y) <= 14) {
+      bestDistance = distance;
+      best = static_cast<int>(i);
+    }
+  }
+  if (best >= 0) {
+    selectedEffectNode_ = best;
+    update();
+  }
+}
+
+QString LaneCanvas::effectNodeReport() const {
+  if (!akseq::edit::tabHasEffectNodes(kind_)) return QString();
+  int sets = 0, ramps = 0, arms = 0, steps = 0, offs = 0, cuts = 0;
+  for (const auto& node : effectNodes_) {
+    if (node.shape == akseq::edit::NodeShape::Set) ++sets;
+    else if (node.shape == akseq::edit::NodeShape::Cut) ++cuts;
+    else if (node.kind == akseq::edit::EffectNodeKind::PanRamp) ++ramps;
+    else if (node.shape == akseq::edit::NodeShape::Arm) ++arms;
+    else if (node.shape == akseq::edit::NodeShape::Step) ++steps;
+    else if (node.shape == akseq::edit::NodeShape::Off) ++offs;
+  }
+  // Built in pieces rather than with `%10`: Qt parses a two-digit placeholder, but a reader counting %1..%10
+  // should not have to trust that; the string is a TEST READBACK and must be unambiguous.
+  QString report = QStringLiteral("nodes=%1 sets=%2 ramps=%3 arms=%4 steps=%5 offs=%6 cuts=%7 selected=%8 "
+                                  "paneChars=%9")
+                       .arg(effectNodes_.size())
+                       .arg(sets)
+                       .arg(ramps)
+                       .arg(arms)
+                       .arg(steps)
+                       .arg(offs)
+                       .arg(cuts)
+                       .arg(selectedEffectNode_)
+                       .arg(selectedEffectNodeText().size());
+  report += QStringLiteral(" modelNodes=%1").arg(effectNodes_.size());
+  return report;
 }
 
 void LaneCanvas::paintLevelNodes(QPainter& p, const QRect& band) {
@@ -1138,6 +1618,12 @@ void LaneCanvas::mousePressEvent(QMouseEvent* event) {
     selectLevelNodeAt(event->position().toPoint());
     return;
   }
+  // THE MODULATION PAGES' SAME GESTURE: click a typed node and the left pane explains it (docs/93).
+  if (page_ != 0 && akseq::edit::tabHasEffectNodes(kind_)) {
+    selectEffectNodeAt(event->position().toPoint());
+    update();
+    return;
+  }
   QWidget::mousePressEvent(event);
 }
 
@@ -1259,13 +1745,23 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
                  Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
     }
     paintLane(p, lane, band);
-    if (page_ != 0 && lane.kind == EffectKind::Volume) paintLevelNodes(p, band);
+    if (page_ != 0 && lane.kind == EffectKind::Volume) {
+      paintLevelNodes(p, band);
+    } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(lane.kind)) {
+      // The LFO REGION first (it is a band behind the curve), then the typed glyphs on top of the curve.
+      paintPanLfoScope(p, band);
+      paintEffectNodes(p, band);
+    }
     y += bandH + kLaneGap;
   }
 
   // THE VOLUME PAGE'S LEFT PANE: the kinds on this lane and the selected node's story, in the label column
   // a per-effect page leaves free. Drawn before the column's own edge so the border sits on top of it.
-  if (page_ != 0 && kind_ == EffectKind::Volume) paintLevelPane(p);
+  if (page_ != 0 && kind_ == EffectKind::Volume) {
+    paintLevelPane(p);
+  } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(kind_)) {
+    paintEffectPane(p);
+  }
 
   // The label column's right edge, drawn last so no lane paints over it.
   p.setPen(theme_.border);
@@ -1799,6 +2295,11 @@ void EffectRackView::setDriverTempoRange(double minBpm, double maxBpm) {
 QString EffectRackView::pageLevelNodeReport(int index) const {
   if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[index] == nullptr) return QString();
   return pages_[index]->levelNodeReport();
+}
+
+QString EffectRackView::pageEffectNodeReport(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[index] == nullptr) return QString();
+  return pages_[index]->effectNodeReport();
 }
 
 void EffectRackView::setEffectNameFamily(akseq::edit::EffectNameFamily family) {

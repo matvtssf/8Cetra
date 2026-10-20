@@ -54,6 +54,9 @@ set(AKSEQ_CORE_SOURCES
   # encode, for the Tempo tab's range line. Small and pure, so a test can pin every row against the
   # codec law it summarizes.
   src/edit/tempo_range.cpp
+  # THE MODULATION TABS' TYPED NODES (docs/93): the canonical node model for Pan/Panbrello,
+  # Tremolo, Vibrato and Pitch, shared by the Qt view and the tests.
+  src/edit/effect_nodes.cpp
   src/edit/effect_lanes.cpp
   src/mml/mml.cpp
   # THE HEX VIEWER'S DATA MODEL (akseq/hexdoc/hex_document.h): bytes plus the meaning of every byte

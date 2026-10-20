@@ -153,12 +153,50 @@ by hand.
   correction; the Vibrato pane names that as an approximation for SNES-family sources.
 * Imported-song fidelity is a later pass; nodes describe the MODEL, which is the source of truth this round.
 
-## 7. Increment plan (each verified, committed, pushed)
+## 7. Increments landed so far
 
-1. **Volume** — the docs/91 split already exists; EXTEND it by adopting the shared `NodeShape` vocabulary
-   (alias + glyph switch default). Volume behaviour and its 131 checks unchanged.
-2. **Pan/Panbrello** — new core `effect_nodes` model (Pan set/ramp/arm/depth/off + truncation), generic typed
-   glyph/pane layer in `LaneCanvas`, pan LFO mini-scope, tests, en+ja keys, screenshot.
+**Increment 1 — Volume extension (commit `3d3955f`).** docs/91's Volume split already existed; this round moved
+its shape vocabulary into `core/include/akseq/edit/node_shape.h` and made `LevelNodeShape` an alias of `NodeShape`,
+so the Volume page's glyphs, registry and 131 checks are unchanged while the modulation tabs share one taxonomy
+instead of growing a second. The volume glyph switch gained an explicit default for the modulation-only shapes.
+
+**Increment 2 — Pan / Panbrello (this commit).**
+* **Core**: `core/include/akseq/edit/effect_nodes.h` + `core/src/edit/effect_nodes.cpp` — `EffectNodeSink`
+  (Pan, PanLfo, Tremolo, Vibrato, Pitch), `NodeLaw` (Measured/Inferred/Unmeasured), `EffectNodeKind` (PanSet,
+  PanRamp, PanLfoArm, PanLfoDepth, PanLfoOff), `EffectNodeSettings` (delay/rate/form/depth with -1 = "the
+  command does not carry it"), an `EffectNode` carrying shape/tick/value/target/length/offset/readOnly/region,
+  a registry of locale KEYS + law status + citation + canonical opcode, `effectNodes()`, and
+  `effectNodeExportOutcome()` (PS1 native; ff4/ff5 bake pan and pan LFO; **ff6 drops pan LFO**, docs/77 §1;
+  NES drops). `effect_lanes.h` gained `EffectPoint::cut` and `effect_lanes.cpp` now TRUNCATES an interrupted pan
+  ramp into a read-only CUT at the interrupting tick (mirroring `volume_lane`), so the lane never draws a pan
+  position the audio never reached. `tests/effect_nodes.cpp` (52 checks) pins the kinds, ticks, ramp pairs, the
+  interrupted-ramp cut (value 87 on 64→120 over 240 at tick 100, read-only), the panbrello arm/depth/off region,
+  the settings (-1 delay for PS1's `0xBC`), the registry keys in en+ja, the law statuses (pan set measured; pan
+  LFO rate INFERRED, because the Player reads it as literal Hz and docs/32 §2.2 says that is wrong) and the
+  export outcomes.
+* **View**: generic typed-node layer in `LaneCanvas` (glyphs on the same curve as the lane, generic dots
+  suppressed), a left pane whose every sentence is a catalogue key (kind, tick/value, target/length, settings,
+  region, source opcode+byte or "derived", explanation, LAW BADGE with citation, export sentence for the running
+  writer), click-to-select, and the pan LFO drawn as a MINI-SCOPE from `lfo_forms.h`: the signal path
+  `base + form·depth` filled to the centre line, not a flat depth bar and not a swapping band (the first
+  attempt criss-crossed on square forms). The strip counts the kinds. `EffectRackView::pageEffectNodeReport()`
+  gives the headless check a widget readback; `--selftest-ui` prints and PASSes "effect rack pan nodes" with
+  counts that account for every node (`sets+ramps+arms+steps+offs+cuts == nodes`), a rendered pane, and
+  `modelNodes` agreeing.
+* **Screenshots looked at**: 104 Anxious Heart track 9 (PanLfo rate 12, form 1, depth 5) — the square wave
+  scope is visible about the centre line, the arm/step glyphs and the pane's law/export sentences fit; 103 Mako
+  Reactor track 12 — 234 typed pan-ramp nodes (starts as triangles, landings as diamonds) along the pan lane,
+  with the strip reading "Pan set x2, Pan fade x232".
+* **A real bug found while wiring the page**: a ramp followed by an event at/after its landing tick never had
+  its LANDING node emitted (only interrupted ramps got a cut, completed middle ramps vanished), so the node
+  list said 119 while the lane had landings. `emitPanLanding` now closes a ramp exactly once — landed or cut —
+  and the page/selftest counts agree. The same rule is reused for the remaining sinks.
+* **Note**: the fixture corpus has no expanded-view pan ramp interrupted before its landing tick, so the CUT
+  glyph itself is exercised by the hand-built core test (and by the same shared glyph code every tab uses),
+  not by a screenshot; that is stated rather than implied.
+
+## 8. Remaining increments (planned)
+
 3. **Tremolo** — extract arm/depth/slide/off, truncation for `0xDE`, tests, keys, screenshot.
 4. **Vibrato** — extract arm/depth/slide/off, truncation for `0xDD`, measured/inferred badges, tests, keys,
    screenshot.

@@ -1,6 +1,7 @@
 #include "akseq/edit/effect_lanes.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <utility>
 
@@ -21,8 +22,10 @@ std::int32_t fadeLength(const Event& e) {
 }
 
 // Pushes the point a fade starts from and the one it lands on, so a lane can draw the ramp as one line.
-void fadePoints(std::vector<EffectPoint>& points, const Event& e, std::int32_t fromTick, int fromValue,
-                int target) {
+// Returns the index of the landing point, so a caller that tracks an in-flight fade can turn it into a CUT
+// when a later event interrupts it (docs/93 section 4).
+std::size_t fadePoints(std::vector<EffectPoint>& points, const Event& e, std::int32_t fromTick, int fromValue,
+                       int target) {
   // The pair is "where it starts" and "where it lands". Only the second is a value a user sets by
   // dragging up and down; the first is not a setting at all, it is the level already in force - so it is
   // marked read-only by carrying no source operand of its own. The SPAN between them is the fade's
@@ -42,6 +45,7 @@ void fadePoints(std::vector<EffectPoint>& points, const Event& e, std::int32_t f
   end.rawValue = target;
   end.fadeEnd = true;
   points.push_back(end);
+  return points.size() - 1;
 }
 
 void addPoint(std::vector<EffectPoint>& points, const Event& e, std::int32_t tick, int value, int raw) {
@@ -226,9 +230,43 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   bool panLfoArmed = false;
   int panLfoDepth = 0;
 
+  // THE IN-FLIGHT PAN FADE (docs/93 section 4). A pan ramp that a later pan event interrupts is not a
+  // destination: it is cut at the interrupting tick, with the value the lane was inside, and marked read-only.
+  // This is the modulation half of the rule `volume_lane` already applies to 0xA9, and it is what stops the
+  // interface drawing a pan position the audio never reached.
+  struct InFlightFade {
+    bool active = false;
+    std::size_t landingIndex = 0;
+    std::int32_t startTick = 0;
+    int from = 0;
+    std::int32_t landTick = 0;
+    int target = 0;
+  };
+  InFlightFade panFade;
+  const auto cutFadeAt = [](InFlightFade& fade, std::vector<EffectPoint>& points, std::int32_t tick) {
+    if (!fade.active || tick >= fade.landTick) {
+      fade.active = false;
+      return;
+    }
+    EffectPoint& landing = points[fade.landingIndex];
+    const double fraction = fade.landTick > fade.startTick
+                                ? std::clamp(static_cast<double>(tick - fade.startTick) /
+                                                 static_cast<double>(fade.landTick - fade.startTick),
+                                             0.0, 1.0)
+                                : 1.0;
+    landing.tick = tick;
+    landing.value = fade.from + static_cast<int>(std::lround((fade.target - fade.from) * fraction));
+    landing.cut = true;
+    landing.fadeEnd = true;
+    landing.offset = 0xFFFFFFFFu;  // no operand of its own: it is arithmetic on the cancelled fade
+    landing.rawValue = landing.value;
+    fade.active = false;
+  };
+
   for (const Event& e : sequence.tracks[track].events) {
     switch (e.opcode) {
       case 0xAA:  // Pan
+        cutFadeAt(panFade, pan.points, e.tick);
         panValue = static_cast<int>(e.operand) & 0x7F;
         {
           addPoint(pan.points, e, e.tick, panValue, panValue);
@@ -237,7 +275,14 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         havePan = true;
         break;
       case 0xAB:  // PanFade
-        fadePoints(pan.points, e, e.tick, panValue, static_cast<int>(e.raw[1]) & 0x7F);
+        cutFadeAt(panFade, pan.points, e.tick);
+        panFade.landingIndex =
+            fadePoints(pan.points, e, e.tick, panValue, static_cast<int>(e.raw[1]) & 0x7F);
+        panFade.active = true;
+        panFade.startTick = e.tick;
+        panFade.from = panValue;
+        panFade.landTick = e.tick + fadeLength(e);
+        panFade.target = static_cast<int>(e.raw[1]) & 0x7F;
         panValue = static_cast<int>(e.raw[1]) & 0x7F;
         // Both ends of the ramp carry the band: a fade and a wobble at once is a real combination, and
         // a band that vanished for the duration of a fade would be a lie about the audio.

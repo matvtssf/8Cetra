@@ -1122,6 +1122,33 @@ effect.rack.noTempo = no tempo events
 effect.rack.noLane = no {lane} lane on this track
 effect.rack.noValues = no values
 effect.rack.tempoRange = driver {min}-{max} BPM
+effect.node.law.measured = measured
+effect.node.law.inferred = inferred
+effect.node.law.unmeasured = unmeasured
+effect.node.panSet.name = Pan set
+effect.node.panSet.explain = 0xAA, the track's pan position: 0 left, 64 centre, 127 right. The Player pans by max-side amplitude; an FF4 source used constant-sum, so a converted position is less extreme than hardware.
+effect.node.panRamp.name = Pan fade
+effect.node.panRamp.explain = 0xAB, a pan ramp (length 0 means 256 ticks): start handle = length, landing = target. An interrupted ramp is cut and read-only.
+effect.node.panLfoArm.name = Pan LFO (panbrello)
+effect.node.panLfoArm.explain = 0xBC, switches the pan LFO on with a rate and an LFO form; PS1 has no delay operand. The rate law is inferred: the Player reads it as literal Hz and docs/32 flags that.
+effect.node.panLfoDepth.name = Pan LFO depth
+effect.node.panLfoDepth.explain = 0xBD, the width of the pan wobble (a Step inside the armed region). A depth with no arm wobbles nothing.
+effect.node.panLfoOff.name = Pan LFO off
+effect.node.panLfoOff.explain = 0xBE, switches the pan LFO off; the lane returns to the pan position in force.
+effect.page.title = TYPED NODES
+effect.page.click = click a node on the lane to explain it here
+effect.page.selected = selected node
+effect.page.values = t={tick}  value={value}
+effect.page.ramp = aimed at {target} over {length} ticks
+effect.page.cutRun = cancelled after {elapsed} of {length} ticks
+effect.page.arm = region t{start}-{end}
+effect.page.armOpen = region t{start}-end of track
+effect.page.settings = delay {delay}  rate {rate}  form {form}  depth {depth}
+effect.page.source = from {opcode} {name} at byte {offset}
+effect.page.derivedSource = derived point: no source event
+effect.page.legend = square set / triangle ramp / circle arm / diamond step / cross cut
+effect.page.nodeCount = {count} nodes: {kinds}
+effect.page.law = law: {law} ({citation})
 
 # --- the Volume tab's TYPED LEVEL NODES (docs/91) ------------------------------------------------
 #. The Volume tab draws one effective line (volume x expression / 127) and marks every breakpoint with
