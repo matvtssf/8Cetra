@@ -86,7 +86,8 @@ QFrame* createCardFrame(QWidget* parent, const QString& titleText, std::string_v
 // blank field, which is worse than no row: the "Import Note" row below is hidden whenever there is nothing
 // to say, and that needs the row widget rather than only the value label.
 QWidget* addCardDetailRow(QVBoxLayout* layout, const QString& labelText, std::string_view labelKey,
-                          QWidget* valueWidget, const QString& hintText = QString()) {
+                          QWidget* valueWidget, const QString& hintText = QString(),
+                          QLabel** labelOut = nullptr) {
   auto* row = new QWidget();
   auto* rowLayout = new QHBoxLayout(row);
   rowLayout->setContentsMargins(0, 7, 0, 7);
@@ -101,6 +102,7 @@ QWidget* addCardDetailRow(QVBoxLayout* layout, const QString& labelText, std::st
   if (!labelKey.empty()) {
     markLabel(label, labelKey);
   }
+  if (labelOut != nullptr) *labelOut = label;
   labelCol->addWidget(label);
 
   if (!hintText.isEmpty()) {
@@ -593,11 +595,18 @@ void SongPanel::build() {
   // ---------------------------------------------------------------------------------------------
   // Card C: DSP Reverb & Echo (Right Column)
   // ---------------------------------------------------------------------------------------------
+  // THE CARD'S WORD FOLLOWS THE RUNNING HARDWARE, so the title is NOT given a catalog key here: a keyed
+  // label is re-resolved by `retranslate()` from the format's word, which would overwrite the session's
+  // (Reverb on PS1, Echo on SNES). `setEffectName`/`applyEffectNameLabels` own this label instead.
   auto* dspBadge = new QLabel(QStringLiteral("HARDWARE DSP"), contentWidget_);
   dspBadge->setObjectName(QStringLiteral("songBadgeDim"));
   QWidget* dspBadgePtr = dspBadge;
-  reverbCard_ = createCardFrame(contentWidget_, QStringLiteral("DSP ECHO"),
-                                "song.reverb", &dspBadgePtr);
+  reverbCardTitle_ = nullptr;
+  reverbCard_ = createCardFrame(contentWidget_, QStringLiteral("DSP REVERB"), "",
+                                &dspBadgePtr, &reverbCardTitle_);
+  // NAMED FOR THE HEADLESS READBACK (`effectCardReport`), and because a card whose title is re-worded from
+  // the running driver is exactly the kind of label a check has to be able to find.
+  if (reverbCardTitle_ != nullptr) reverbCardTitle_->setObjectName(QStringLiteral("songReverbCardTitle"));
 
   auto* reverbBody = new QWidget(reverbCard_);
   auto* reverbBodyLayout = new QVBoxLayout(reverbBody);
@@ -607,28 +616,32 @@ void SongPanel::build() {
   reverbButton_ = new QPushButton(reverbBody);
   reverbButton_->setObjectName(QStringLiteral("songReverbButton"));
   reverbButton_->setCursor(Qt::PointingHandCursor);
-  reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("reverb.hint")));
   connect(reverbButton_, &QPushButton::clicked, this, &SongPanel::reverbRequested);
 
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Echo Preset"), "song.reverb",
-                   reverbButton_, QStringLiteral("Delay line configuration"));
+  addCardDetailRow(reverbBodyLayout, QStringLiteral("Reverb Preset"), "", reverbButton_,
+                   QStringLiteral("Delay line configuration"), &reverbPresetLabel_);
+  if (reverbPresetLabel_ != nullptr) {
+    reverbPresetLabel_->setObjectName(QStringLiteral("songReverbPresetLabel"));
+  }
 
   reverbDelayVal_ = new QLabel(reverbBody);
   reverbDelayVal_->setObjectName(QStringLiteral("songMonoValue"));
   reverbDelayVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Echo Delay Line"), "", reverbDelayVal_);
+  addCardDetailRow(reverbBodyLayout, QStringLiteral("Reverb Delay Line"), "", reverbDelayVal_, QString(),
+                   &reverbDelayLabel_);
 
   reverbBufferVal_ = new QLabel(reverbBody);
   reverbBufferVal_->setObjectName(QStringLiteral("songMonoValue"));
   reverbBufferVal_->setTextInteractionFlags(Qt::TextSelectableByMouse);
   addCardDetailRow(reverbBodyLayout, QStringLiteral("Delay Line Buffer Size"), "", reverbBufferVal_);
 
-  auto* dspModeVal = new QLabel(QStringLiteral("Global SPU Hardware Echo"), reverbBody);
-  dspModeVal->setObjectName(QStringLiteral("songMonoValue"));
-  addCardDetailRow(reverbBodyLayout, QStringLiteral("Processing Mode"), "", dspModeVal);
+  reverbModeLabel_ = new QLabel(reverbBody);
+  reverbModeLabel_->setObjectName(QStringLiteral("songMonoValue"));
+  addCardDetailRow(reverbBodyLayout, QStringLiteral("Processing Mode"), "", reverbModeLabel_);
 
   reverbCard_->layout()->addWidget(reverbBody);
   rightCol->addWidget(reverbCard_);
+  applyEffectNameLabels();
 
   // ---------------------------------------------------------------------------------------------
   // Card D: Playback & Loop Structure (Right Column)
@@ -1017,15 +1030,53 @@ void SongPanel::refresh() {
   docStateVal_->setText(facts_.dirty ? QStringLiteral("Modified (Unsaved)") : QStringLiteral("Clean (Saved)"));
 }
 
+void SongPanel::setEffectName(const QString& name, bool superFamicom) {
+  effectName_ = name;
+  effectIsSnes_ = superFamicom;
+  applyEffectNameLabels();
+}
+
+QString SongPanel::effectCardReport() const {
+  return QStringLiteral("title='%1' preset='%2' delay='%3' mode='%4'")
+      .arg(reverbCardTitle_ != nullptr ? reverbCardTitle_->text() : QStringLiteral("?"))
+      .arg(reverbPresetLabel_ != nullptr ? reverbPresetLabel_->text() : QStringLiteral("?"))
+      .arg(reverbDelayLabel_ != nullptr ? reverbDelayLabel_->text() : QStringLiteral("?"))
+      .arg(reverbModeLabel_ != nullptr ? reverbModeLabel_->text() : QStringLiteral("?"));
+}
+
+void SongPanel::applyEffectNameLabels() {
+  // "DSP REVERB"/"DSP ECHO" - the badge beside it says HARDWARE DSP, and the name follows the machine the
+  // session is playing through. `toUpper` is a no-op on the Japanese word, which is correct: it has no case.
+  if (reverbCardTitle_ != nullptr) {
+    reverbCardTitle_->setText(QStringLiteral("DSP %1").arg(effectName_.toUpper()));
+  }
+  if (reverbPresetLabel_ != nullptr) {
+    reverbPresetLabel_->setText(QStringLiteral("%1 Preset").arg(effectName_));
+  }
+  if (reverbDelayLabel_ != nullptr) {
+    reverbDelayLabel_->setText(QStringLiteral("%1 Delay Line").arg(effectName_));
+  }
+  if (reverbModeLabel_ != nullptr) {
+    // NOT THE SAME UNIT with two words: the PlayStation SPU's effect is a global reverb network; the
+    // Super Famicom's is the S-DSP's echo delay line. The row's sentence says which machine is doing it.
+    reverbModeLabel_->setText(effectIsSnes_ ? QStringLiteral("S-DSP Hardware %1").arg(effectName_)
+                                            : QStringLiteral("Global SPU Hardware %1").arg(effectName_));
+  }
+  if (reverbButton_ != nullptr) {
+    reverbButton_->setToolTip(QString::fromStdString(
+        akseq::loc::tr("reverb.hint", {{"effect", effectName_.toStdString()}})));
+  }
+}
+
 void SongPanel::retranslate() {
   for (QLabel* label : findChildren<QLabel*>()) {
     const QVariant key = label->property("locKey");
     if (!key.isValid()) continue;
     label->setText(QString::fromStdString(akseq::loc::tr(key.toString().toStdString())));
   }
-  if (reverbButton_ != nullptr) {
-    reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("reverb.hint")));
-  }
+  // AFTER the catalog walk, so the hardware's word is not overwritten by the format's: the card title and the
+  // rows that carry the effect's name are owned by `applyEffectNameLabels`, not by a locale key.
+  applyEffectNameLabels();
   refresh();
 }
 

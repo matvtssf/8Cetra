@@ -26,6 +26,12 @@ The user's request, verbatim (2026-10-18):
 > cannot export more than 8 channels and it should only take the first 8 tracks. There can be an option
 > that asks the user if they want to consolidate the tracks as best it can.
 
+**CORRECTION, 2026-10-19 — the blanket word change in item 4 was wrong, and §4.1 records the fix.** The user
+clarified the next day: *"When the sequencer is in PSX mode, the effect name is 'Reverb'. When the sequencer
+is in SNES mode, the effect name is 'Echo'."* This round had renamed every "Reverb" to "Echo" in both
+locales, which made every PlayStation song name an effect the PS1 SPU does not have. The name is now a
+property of the RUNNING driver's hardware family, not of the model. The rest of this document stands.
+
 ---
 
 ## 1. The one rule: follow the user's unedited driver
@@ -94,9 +100,34 @@ the FF4/FF5/FF6 importers from the snapshot registers they already read, and:
   send is exactly the `EON` bit;
 * the **exporters** write the state into the exported file's `$4D`/`$2C`/`$3C`/`$7D`/`$EF`/FIR/`FLG`
   registers;
-* every user-visible **"Reverb"** label in both locales becomes **"Echo"** (the key names stay; the
-  Japanese catalogue says エコー, not リバーブ), and the About screen credits the open documentation the
-  S-DSP echo arithmetic is taken from.
+* every user-visible **"Reverb"** label in both locales became **"Echo"** in this round — **that blanket
+  change was corrected on 2026-10-19; see §4.1**, because the word belongs to the running hardware;
+* the About screen credits the open documentation the S-DSP echo arithmetic is taken from.
+
+### 4.1 The WORD follows the hardware — the blanket rename corrected (2026-10-19)
+
+This round renamed **every** user-visible "Reverb" to "Echo" in both locales (keys kept, values changed).
+That is wrong in a PlayStation session, and the user reported it the next day: *"When the sequencer is in
+PSX mode, the effect name is 'Reverb'. When the sequencer is in SNES mode, the effect name is 'Echo'. It
+renamed all our reverb name to 'echo' ugh."*
+
+The reason is structural: the editor has ONE `EffectKind::ReverbDepth` slot because the FF7-shaped model is
+its home format, but the two console families put DIFFERENT hardware objects in that slot — the PS1 SPU's
+reverb network and the S-DSP's echo delay line. So the name is a property of the RUNNING driver
+(`akaoVersionFamily`), never of the model:
+
+* `effectKindName(kind, EffectNameFamily)` answers **"Reverb"** for the PlayStation family and **"Echo"** for
+  the Super Famicom family; the one-argument form is the model's home format (Reverb).
+* The effect rack (tabs, lane labels, page headers), the View menu's effect item, the Songs tab's effect
+  card, Preferences' wet-level row, the preset dialog title and the instrument strip's REVERB/ECHO column
+  all take the word from the running driver.
+* The locale keys are unchanged (they are persisted identifiers, not values); the values carry `{effect}`,
+  filled from the new `effect.name.psx`/`effect.name.snes` keys (plus `.upper` for the column captions).
+* `--selftest-ui` compares EVERY rack tab and the View menu item against the session family's name, and runs
+  in both modes: `--output-driver ff4` reports `session hardware=SNES effect name='Echo'`, the default
+  reports `PSX`/`'Reverb'`.
+* The About credits say "SPU **reverb** DSP … PeOPS reverb implementation" for the PS1 unit and "S-DSP
+  **echo** unit" for the SNES one, which is what each of them is.
 
 ## 5. What "baked in" means for FF4 (the user's point 2) — what was built
 

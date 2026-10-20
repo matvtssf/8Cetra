@@ -223,19 +223,24 @@ void AramPane::applyBreakdown() {
     // The tooltip exists whichever arrangement is drawn, so a hidden cell's number is still reachable.
     driverCol_->setToolTip(text("aram.driver.hint", {{"driver", asK(driverRuntimeBytes_).toStdString()}}));
   }
+  // WHICH MACHINE'S EFFECT THIS IS. The pane is the only surface that already knew its chip (`driverName_`
+  // is "PSX" or "SNES/SFC"), so the word in the sum's sentence comes from here rather than from a second
+  // derivation. The user's rule (2026-10-19): Reverb in PSX mode, Echo in SNES mode.
+  const bool isPsx = driverName_ == QLatin1String("PSX");
+  const QString effectWord = text(isPsx ? "effect.name.psx" : "effect.name.snes");
   if (meter_ != nullptr) {
     // THE READOUT'S OWN HINT: every part of the sum is named, so a reader who adds the four columns up and
     // finds them short of the total knows which part to blame rather than assuming the arithmetic is wrong.
     const QString hint = text("aram.used.hint",
                               {{"used", asK(usedBytes_).toStdString()},
-                               {"limit", asK(limitBytes_).toStdString()}});
+                               {"limit", asK(limitBytes_).toStdString()},
+                               {"effect", effectWord.toStdString()}});
     meter_->setToolTip(hint);
     // THE TITLE CARRIES IT TOO, because the pane is 208 px and the title is what a reader hovers first. It is
     // the same sentence as the bar's, from the same call, so the two cannot describe different sums.
     if (title_ != nullptr) title_->setToolTip(hint);
   }
   if (echoCol_ != nullptr) {
-    const bool isPsx = driverName_ == QLatin1String("PSX");
     echoCol_->setToolTip(text(isPsx ? "aram.reverb.hint" : "aram.echo.hint",
                               {{isPsx ? "reverb" : "echo", asK(echoBytes_).toStdString()}}));
   }

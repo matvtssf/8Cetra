@@ -74,12 +74,13 @@ QLabel* sectionLabel(QWidget* parent, const QString& text) {
 
 PreferencesDialog::PreferencesDialog(const Theme& theme, const PreferencesState& current,
                                      const QString& liveStatus, const QString& mcpStatus,
-                                     QWidget* parent)
+                                     const QString& effectName, QWidget* parent)
     : QDialog(parent),
       theme_(theme),
       state_(current),
       initial_(current),
       liveStatus_(liveStatus),
+      effectName_(effectName),
       mcpStatus_(mcpStatus) {
   setWindowTitle(locText("preferences.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
@@ -413,11 +414,12 @@ void PreferencesDialog::buildInterfaceTab(QWidget* page) {
   reverb->setValue(state_.reverbWet);
   reverb->setSuffix(QStringLiteral(" %"));
   reverb->setObjectName(QStringLiteral("preferencesReverbWet"));
-  form->addRow(locText("preferences.reverb"), reverb);
+  form->addRow(locText("preferences.reverb", {{"effect", effectName_.toStdString()}}), reverb);
 
   layout->addLayout(form);
 
-  auto* note = new QLabel(locText("preferences.interface.hint"), page);
+  auto* note = new QLabel(locText("preferences.interface.hint", {{"effect", effectName_.toStdString()}}),
+                          page);
   note->setObjectName(QStringLiteral("dialogNote"));
   note->setWordWrap(true);
   layout->addWidget(note);

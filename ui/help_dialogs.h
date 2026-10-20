@@ -60,9 +60,11 @@ class PreferencesDialog : public QDialog {
   // `current` is the state the application is in now; `liveStatus` is the running stream's own
   // description (or why it is silent), shown as the Status line so the pane and the transport cannot
   // disagree about what is open. `mcpStatus` is the server's own answer from the session — "running on
-  // port 3456", "stopped", or the reason it could not start.
+  // port 3456", "stopped", or the reason it could not start. `effectName` is the song-level effect's word
+  // in the running driver's hardware ("Reverb" on a PS target, "Echo" on a Super Famicom one): the wet-level
+  // preference scales that effect, so the row must name the one the session actually plays.
   PreferencesDialog(const Theme& theme, const PreferencesState& current, const QString& liveStatus,
-                    const QString& mcpStatus, QWidget* parent = nullptr);
+                    const QString& mcpStatus, const QString& effectName, QWidget* parent = nullptr);
 
   // What the user chose. Only meaningful after `exec()` returned Accepted.
   [[nodiscard]] const PreferencesState& state() const { return state_; }
@@ -106,6 +108,8 @@ class PreferencesDialog : public QDialog {
   PreferencesState initial_;
   bool audioChanged_ = false;
   QString liveStatus_;
+  // The running driver's word for the song-level effect, used by the wet-level row and its note.
+  QString effectName_;
 
   void* driverCombo_ = nullptr;
   void* deviceCombo_ = nullptr;

@@ -49,10 +49,10 @@ QTableWidgetItem* cell(const QString& text, bool bold) {
 
 }  // namespace
 
-ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFromFf4Echo, double ff4EchoDelayMs,
-                           QWidget* parent)
+ReverbDialog::ReverbDialog(const Theme& theme, const QString& effectName, int currentType,
+                           bool derivedFromFf4Echo, double ff4EchoDelayMs, QWidget* parent)
     : QDialog(parent), theme_(theme), currentType_(currentType) {
-  setWindowTitle(text("reverb.title"));
+  setWindowTitle(text("reverb.title", {{"effect", effectName.toStdString()}}));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
   setMinimumWidth(620);
@@ -72,7 +72,8 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
   auto* titleRow = new QHBoxLayout();
   titleRow->setContentsMargins(0, 0, 0, 0);
 
-  auto* title = new QLabel(text("reverb.title"), headerFrame);
+  auto* title =
+      new QLabel(text("reverb.title", {{"effect", effectName.toStdString()}}), headerFrame);
   title->setObjectName(QStringLiteral("openCardTitle"));
   titleRow->addWidget(title);
   titleRow->addStretch(1);

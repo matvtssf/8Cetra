@@ -160,11 +160,19 @@ mml.nosong = MML を表示するには曲を開いてください。AKAO はバ�
 mml.edit = 編集
 mml.apply = 適用
 mml.cancel = 取消
-action.reverb = エコー OFF
-status.reverb.off = エコーをバイパスしました
-status.reverb.on = エコーを有効にしました
-status.reverb.solo = エコーソロ: 入 (ドライ音をミュート)
-status.reverb.unsolo = エコーソロ: 切 (通常再生に戻る)
+#. 曲単位エフェクトの名前は、セッションが再生しているハードウェアの語彙に従います。
+#. PlayStation の SPU はリバーブ、SNES の S-DSP はエコーで、エディタ上は同じ 1 スロットです。
+#. ユーザーの規則 (2026-10-19): PSX モードでは Reverb、SNES モードでは Echo。
+#. `.upper` は列見出し用の大文字形です（日本語では大文字小文字の区別がないため同値）。
+effect.name.psx = リバーブ
+effect.name.snes = エコー
+effect.name.psx.upper = リバーブ
+effect.name.snes.upper = エコー
+action.reverb = {effect} OFF
+status.reverb.off = {effect}をバイパスしました - 曲自身の{effect}イベントは無視されます
+status.reverb.on = {effect}を有効にしました - 曲自身の{effect}イベントが再び適用されます
+status.reverb.solo = {effect}ソロ: 入 (ドライ音をミュート)
+status.reverb.unsolo = {effect}ソロ: 切 (通常再生に戻る)
 
 # --- 楽器 / サンプルモデル (docs/12) ------------------------------------------------------------
 app.tab.samples = サンプル
@@ -248,7 +256,7 @@ instrument.map.column.sample = サンプル
 instrument.map.column.relunity = 基準鍵
 instrument.map.column.volume = 音量
 instrument.map.column.pan = パン
-instrument.map.column.reverb = エコー
+instrument.map.column.reverb = {effect}
 instrument.map.column.attack = アタック
 instrument.map.column.sustainrate = サステインレート
 instrument.map.column.sustainmode = サステインモード
@@ -267,7 +275,7 @@ instrument.map.tip.attack = アタックレート。bit 7 は指数アタック�
 instrument.map.tip.sustainrate = サステインレート
 instrument.map.tip.sustainmode = サステインモード。ドライバーの値は 0/3/5/7 の4つ
 instrument.map.tip.release = リリースレート
-instrument.map.tip.reverb = このレコードのエコー ON/OFF。「継承」はトラックの送りを変更しません
+instrument.map.tip.reverb = このレコードの{effect} ON/OFF。「継承」はトラックの送りを変更しません
 #. エコースイッチ自身に表示する状態の語 (マッピングモーダルの ON/OFF デザイン)。3つ目は旋律リージョンの
 #. 「-1」= 上書きしない、つまりトラックのエコー送りをそのまま使う状態です。
 instrument.switch.on = ON
@@ -308,7 +316,7 @@ instrument.application.noEncoder = このビルドには {driver} の出力エ�
 #. エフェクト自体を表現できないドライバー。
 instrument.effect.volume = 音量
 instrument.effect.pan = パン
-instrument.effect.reverb = エコー
+instrument.effect.reverb = {effect}
 instrument.effect.attack = アタック
 instrument.effect.sustainrate = サステインレート
 instrument.effect.sustainmode = サステインモード
@@ -438,7 +446,7 @@ transport.stop.hint = 停止 (Esc)
 transport.reverb.hint = エフェクト バイパス (R) - 左クリック: バイパス, 右クリック: ソロ
 transport.reverb.bypassed.hint = エフェクト バイパス中 (R) - 左クリック: 有効化, 右クリック: ソロ
 transport.tempo.hint = テンポ (BPM) - 入力してEnter
-transport.reverb = エコー
+transport.reverb = {effect}
 
 status.export.complete = {what} 完了
 status.export.cancelled = {what} 中止
@@ -579,7 +587,7 @@ modulation.tooltip.increase = {setting} を上げる
 modulation.hint = Escape で閉じます。変更はすぐに適用されます。
 modulation.shape.unsupported = このビルドでは対応していない波形
 
-help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   R エコー   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
+help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   R {effect}   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
 
 
 app.tab.songlist.hint = 曲一覧 - コレクション内の曲のブラウズと試聴
@@ -634,7 +642,7 @@ transport.snap.hint = 編集をグリッドにスナップ (N)
 transport.bars.hint = 小節.拍（曲の拍子による）
 transport.progress.hint = 曲中の位置。網掛けはループ区間
 transport.stop.marker.hint = 停止 (Esc)
-transport.effects.solo.hint = エコー ソロ (R) - 右クリックで通常再生に戻る
+transport.effects.solo.hint = {effect}ソロ (R) - 右クリックで通常再生に戻る
 transport.vu.adsr = ADSR
 transport.vu.adsr.hint = ADSR エンベロープレベル
 transport.vu.vol = 音量
@@ -676,7 +684,7 @@ about.version = バージョン {version}
 about.build = プレビュー前 開発ビルド
 about.ack.heading = 謝辞
 about.ack.sources = PSF フォーマットは Neill Corlett によって作成・文書化されました。AKAO の知識は VGMTrans プロジェクト（zlib ライセンス）、Qhimm コミュニティのドキュメント、そして Christopher Snowhill (kode54) による psflib（MIT）に負っています。
-about.ack.code = SPU のエコー DSP は Neill Corlett 氏の PeOPS リバーブ実装の移植で、その8つのダウンサンプリング係数も同氏のものです（本プロジェクトはそのプレイヤーのライセンスを確認できていません）。ノイズ生成器の LFSR と波形テーブルは pcsx-r が導出し DuckStation が搭載しているものです。VGMTrans の AKAO ソースは zlib のもとで本プロジェクトの参照ツールに転記しています。NES デコーダは、Disch 氏の FF1 完全逆アセンブリと Quantam 氏の FF2/FF3 仕様から、ドライバ自身のルックアップテーブルをそのままコピーして含んでいます。SNES S-DSP のエコー部は、nocash 氏の fullsnes と SNESdev wiki の S-DSP レジスタ資料に公開されている演算に基づいて実装したもので、エミュレータのコードは含みません。曲ごとのエコー設定の測定には、Sour 氏の Mesen 2（GPLv3）を測定専用のオラクルとして使用しました。
+about.ack.code = SPU のリバーブ DSP は Neill Corlett 氏の PeOPS リバーブ実装の移植で、その8つのダウンサンプリング係数も同氏のものです（本プロジェクトはそのプレイヤーのライセンスを確認できていません）。ノイズ生成器の LFSR と波形テーブルは pcsx-r が導出し DuckStation が搭載しているものです。VGMTrans の AKAO ソースは zlib のもとで本プロジェクトの参照ツールに転記しています。NES デコーダは、Disch 氏の FF1 完全逆アセンブリと Quantam 氏の FF2/FF3 仕様から、ドライバ自身のルックアップテーブルをそのままコピーして含んでいます。SNES S-DSP のエコー部は、nocash 氏の fullsnes と SNESdev wiki の S-DSP レジスタ資料に公開されている演算に基づいて実装したもので、エミュレータのコードは含みません。曲ごとのエコー設定の測定には、Sour 氏の Mesen 2（GPLv3）を測定専用のオラクルとして使用しました。
 about.ack.oracles = 再生とハードウェアの挙動は、BRR890 氏の PSF SPU Player（GPL-2.0-or-later）、Sour 氏の Mesen 2 エミュレータ（GPLv3）、DuckStation と vgmstream、nocash 氏の psx-spx および NESdev wiki のハードウェア資料との比較で検証しました。NES の研究は Disch 氏の FF1 完全逆アセンブリ、GilGalad75 氏のドライバ再構築、Quantam 氏の FF2/FF3 仕様に基づいています。UI の滑らかな操作の手法は SoundCraft（MIT/Apache-2.0）を参考にしました。
 about.license.heading = ライセンス
 about.license.body = 8Cetra は MIT ライセンスで公開されています。The Qt Company が GNU LGPL v3 で提供する Qt 6 上で動作し、Jean-loup Gailly と Mark Adler の zlib を使用しています。
@@ -747,14 +755,14 @@ status.open.list = 曲を開くには、レールの「曲」タブを使うか�
 # --- または QObject::tr() によってキー文字列がそのまま表示されていた箇所のために追加した。
 
 # ARAM ペイン (ui/aram_pane.cpp)。ARAM はハードウェア自身の名称。
-aram.breakdown = サンプル {samples}   オペコード {opcodes}   エコー {echo}
+aram.breakdown = サンプル {samples}   オペコード {opcodes}   {effect} {echo}
 aram.title = ARAM  {driver}
 aram.samples.hint = この曲が使うサンプル: {samples} ({articulations} 個); 読み込まれたバンクは {library} ({bankArticulations} 個); サンプルを選ばないプログラム: {unmapped}
 aram.opcodes.hint = オペコード: {opcodes}
 aram.driver.hint = ドライバー実行部 (推定): {driver}
-aram.used.hint = 使用: {used} / {limit} — サンプル + オペコード + ドライバー実行部 + エコー
+aram.used.hint = 使用: {used} / {limit} — サンプル + オペコード + ドライバー実行部 + {effect}
 aram.echo.hint = エコー: {echo}
-aram.reverb.hint = エコー: {reverb}
+aram.reverb.hint = リバーブ: {reverb}
 
 # 枠なしウィンドウボタン (ui/shell.cpp, WindowButtons)。
 window.close = 閉じる
@@ -802,7 +810,7 @@ status.summary.nosong = 曲なし
 # 日本語モードで文が半分英語になる。
 undo.label.key = キー {before} -> {after}（トラック {track}、{shifts} シフト）
 undo.label.loopcount = トラック {track} のリピート回数: x{before} -> x{after}
-undo.label.reverb = エコー プリセット {before} -> {after}
+undo.label.reverb = {effect} プリセット {before} -> {after}
 undo.label.mml = MML 編集
 
 # --- ヘックスビューア (docs/89) ------------------------------------------------------------------
@@ -855,8 +863,8 @@ modulation.state.stillOn = トラック終端でも継続
 # プリセットはシーケンス ヘッダー内の 1 フィールド (Sequence::reverbType) なので、トラック単位ではなく
 # 楽曲全体に適用されます。7 つの PSX プリセットは FF7 ドライバーが持つレジスタ設定で、そのうち到達可能な
 # 6 つを変換側の表から列挙しているため、ここに出る数値と変換が照合する数値は食い違いません。
-song.reverb = エコー
-reverb.title = エコー プリセット
+song.reverb = {effect}
+reverb.title = {effect} プリセット
 reverb.note.song = プリセットは楽曲ヘッダー内の 1 つの値なので、トラック単位ではなく楽曲全体に適用されます。
 reverb.note.derived = FF4 のエコー遅延 {delay} ms から選択されました。FF4 のエコー フィードバックと 8 タップ FIR に相当するものは PlayStation 側にありません。減衰はプリセット自身のコーム係数が決め、SPU にユーザー フィルターはありません。
 reverb.col.preset = プリセット
@@ -865,8 +873,8 @@ reverb.col.extent = 広がり
 reverb.col.aram = バッファ
 reverb.unit.ms = ms
 reverb.current = (現在)
-reverb.hint = 楽曲のエコー プリセットを選択
-status.reverb.done = エコー プリセット {preset} (タイプ {type})
+reverb.hint = 楽曲の{effect}プリセットを選択
+status.reverb.done = {effect} プリセット {preset} (タイプ {type})
 
 # ---- The Song tab's compact sections and the empty state (the Song Info overhaul) ----
 song.section.hardware = ハードウェア
@@ -903,8 +911,8 @@ songlist.unsaved.cancel = キャンセル
 songlist.output.title = ターゲットドライバ
 songlist.output.prompt = 取り込む曲の出力音楽システムドライバを選択してください：
 songlist.echo = エコー
-map.reverb = エコー
-map.reverb.hint = この取り込みがシーケンスヘッダーに書き込むエコープリセットです。すべてのトラックがエコーに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。
+map.reverb = リバーブ
+map.reverb.hint = この取り込みがシーケンスヘッダーに書き込むリバーブプリセットです。すべてのトラックがリバーブに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。
 map.reverb.none = なし（バイパス）
 keyboard.nodevice = 試聴出力が利用できません（{why}）。
 driver.change.hint = ドライバーの移行はまだ実装されていません。別のドライバーへ変更するには曲を別のオペコード体系に書き換える必要があるため、このボタンはプレースホルダーです。
@@ -995,8 +1003,8 @@ preferences.vst.notImplemented = 未接続 - このビルドではVSTブリッ�
 preferences.language = 言語
 preferences.language.en = 英語
 preferences.language.ja = 日本語
-preferences.reverb = エコーのウェット量
-preferences.interface.hint = 言語はすぐに反映されます。エコーのウェット量は、曲のエコー命令が要求する深さに対する割合です。100がプレイヤーの既定値です。
+preferences.reverb = {effect} のウェット量
+preferences.interface.hint = 言語はすぐに反映されます。{effect} のウェット量は、曲の{effect}命令が要求する深さに対する割合です。100がプレイヤーの既定値です。
 preferences.reset = 既定に戻す
 preferences.apply = 適用
 

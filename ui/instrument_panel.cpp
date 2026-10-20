@@ -1688,7 +1688,11 @@ void InstrumentPanel::buildStripHeader(QVBoxLayout* column, akseq::config::Instr
   row->setContentsMargins(6, 0, 6, 0);
   row->setSpacing(kStripSpacing);
   const auto caption = [&](const char* key, int width) {
-    auto* label = new QLabel(QString::fromStdString(akseq::loc::tr(key)), header);
+    // The effect column's word follows the running hardware (REVERB on PS1, ECHO on SNES); every other
+    // caption has no {effect} placeholder, so passing the substitution is harmless for them.
+    auto* label = new QLabel(QString::fromStdString(
+                                 akseq::loc::tr(key, {{"effect", effectNameUpper_.toStdString()}})),
+                             header);
     label->setObjectName(QStringLiteral("formLabel"));
     // THE LONG CAPTIONS WRAP: "SUSTAIN RATE" and "SUSTAIN MODE" do not fit a 58px knob column, and an
     // elided caption ("SUSTAIN RA…") reads as a different field. Two lines at the header's 26px height.
@@ -1871,7 +1875,8 @@ QWidget* InstrumentPanel::buildStrip(int row, akseq::config::InstrumentKind kind
   reverb->setObjectName(QStringLiteral("stripSwitch"));
   reverb->setLayoutDirection(Qt::RightToLeft);
   reverb->setFixedWidth(kStripSwitchWidth);
-  reverb->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.map.tip.reverb")));
+  reverb->setToolTip(QString::fromStdString(
+      akseq::loc::tr("instrument.map.tip.reverb", {{"effect", effectNameUpper_.toStdString()}})));
   const int reverbValue = drum ? (instrument->drumRecords[static_cast<std::size_t>(row)].reverb != 0 ? 1 : 0)
                                : instrument->regions[static_cast<std::size_t>(row)].reverb;
   const auto applySwitchWords = [reverb](int value) {
@@ -2155,6 +2160,14 @@ QString InstrumentPanel::applicationName() const {
   return QStringLiteral("noEncoder");
 }
 
+void InstrumentPanel::setEffectName(const QString& upperName) {
+  if (effectNameUpper_ == upperName) return;
+  effectNameUpper_ = upperName;
+  // The strips resolve EVERY column caption and tooltip at build time, so a re-word means a rebuild — the
+  // same mechanism `retranslate()` uses for a language change (`rebuildKeyMapStrips`).
+  if (keyMapBody_ != nullptr) rebuildKeyMapStrips();
+}
+
 void InstrumentPanel::setOutputDriverId(const std::string& driverId) {
   const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(driverId);
   // AN UNKNOWN ID IS A REAL STATE (an old settings file naming a removed driver): the pane falls back to
@@ -2259,8 +2272,10 @@ QString InstrumentPanel::instrumentMapSummary() const {
     const akseq::config::EffectMethod& method = plan[static_cast<std::size_t>(i)].method;
     out += QStringLiteral("  dest[%1] effect=%2 storage=%3 carrier=%4\n")
                .arg(i)
-               .arg(QString::fromStdString(akseq::loc::tr(akseq::config::instrumentEffectNameKey(
-                   static_cast<akseq::config::InstrumentEffect>(i)))))
+               .arg(QString::fromStdString(akseq::loc::tr(
+                   akseq::config::instrumentEffectNameKey(
+                       static_cast<akseq::config::InstrumentEffect>(i)),
+                   {{"effect", effectNameUpper_.toStdString()}})))
                .arg(QString::fromStdString(
                    akseq::loc::tr(akseq::config::effectStorageNameKey(method.storage))))
                .arg(method.carrier.empty() ? QStringLiteral("-")

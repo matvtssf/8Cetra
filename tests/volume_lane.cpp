@@ -688,6 +688,37 @@ int main() {
     }
   }
 
+  // --- the effect's NAME follows the HARDWARE, not the format ----------------------------------------
+  //
+  // One editor slot (`EffectKind::ReverbDepth`) covers two different hardware objects: the PlayStation SPU's
+  // REVERB and the S-DSP's ECHO. The user's rule, 2026-10-19: "When the sequencer is in PSX mode, the effect
+  // name is 'Reverb'. When the sequencer is in SNES mode, the effect name is 'Echo'." The previous round had
+  // renamed the word unconditionally to Echo; this pins both answers and the default.
+  {
+    using akseq::edit::EffectKind;
+    using akseq::edit::EffectNameFamily;
+    check(std::string(akseq::edit::effectKindName(EffectKind::ReverbDepth,
+                                                  EffectNameFamily::PlayStation)) == "Reverb",
+          "in PSX mode the effect is named Reverb");
+    check(std::string(akseq::edit::effectKindName(EffectKind::ReverbDepth,
+                                                  EffectNameFamily::SuperFamicom)) == "Echo",
+          "in SNES mode the same slot is named Echo");
+    check(std::string(akseq::edit::effectKindName(EffectKind::ReverbDepth)) == "Reverb",
+          "the single-argument form uses the model's home format, which is Reverb");
+
+    // Only that ONE slot differs; renaming the rest per hardware would make the model's vocabulary drift.
+    bool sameElsewhere = true;
+    for (int k = 0; k < static_cast<int>(EffectKind::Count); ++k) {
+      const auto kind = static_cast<EffectKind>(k);
+      if (kind == EffectKind::ReverbDepth) continue;
+      if (std::string(akseq::edit::effectKindName(kind, EffectNameFamily::PlayStation)) !=
+          std::string(akseq::edit::effectKindName(kind, EffectNameFamily::SuperFamicom))) {
+        sameElsewhere = false;
+      }
+    }
+    check(sameElsewhere, "every other effect is named the same in both hardware families");
+  }
+
   // --- velocity APPLIED TO PLAYBACK -----------------------------------------------------------------
   //
   // The extension is only worth having if it changes the audio, so this measures it. The structural check

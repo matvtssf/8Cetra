@@ -253,12 +253,27 @@ QString InstrumentDestinationsDialog::applicationWordFromLabel() const {
 void InstrumentDestinationsDialog::rebuildDestTable() {
   if (table_ == nullptr) return;
   const auto plan = akseq::config::planInstrumentEffects(targetProfile(), kind_);
+  // THE EFFECT'S WORD FOLLOWS THE DRIVER WHOSE STORAGE THIS TABLE DESCRIBES — the selected TARGET, because
+  // the row says where THAT driver keeps the effect, and a Super Famicom target keeps an ECHO where a
+  // PlayStation target keeps a REVERB (the user's rule, 2026-10-19). The target is re-selected here rather
+  // than only at construction because `rebuildDestTable` runs on every picker change.
+  const akseq::config::MusicSystemDriver* targetDriver =
+      akseq::config::driverById(targetDriverId().toStdString());
+  const bool targetSnes =
+      targetDriver != nullptr &&
+      akseq::config::akaoVersionFamily(targetDriver->akaoVersion) ==
+          akseq::config::AkaoVersionFamily::Snes;
   table_->setRowCount(akseq::config::kInstrumentEffectCount);
   for (int i = 0; i < akseq::config::kInstrumentEffectCount; ++i) {
     const akseq::config::InstrumentEffectPlan& row = plan[static_cast<std::size_t>(i)];
     const akseq::config::EffectMethod& method = row.method;
-    auto* effectItem = new QTableWidgetItem(
-        QString::fromStdString(akseq::loc::tr(akseq::config::instrumentEffectNameKey(row.effect))));
+    QString effectWord;
+    if (row.effect == akseq::config::InstrumentEffect::Reverb) {
+      effectWord = locText(targetSnes ? "effect.name.snes.upper" : "effect.name.psx.upper");
+    } else {
+      effectWord = locText(akseq::config::instrumentEffectNameKey(row.effect));
+    }
+    auto* effectItem = new QTableWidgetItem(effectWord);
     auto* storageItem = new QTableWidgetItem(
         QString::fromStdString(akseq::loc::tr(akseq::config::effectStorageNameKey(method.storage))));
     // THE CARRIER IS THE FORMAT'S OWN TEXT, wrapped in the storage word's sentence: the command/field

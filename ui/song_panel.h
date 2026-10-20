@@ -96,7 +96,16 @@ class SongPanel : public QWidget {
   explicit SongPanel(const Theme& theme, QWidget* parent = nullptr);
   void setTheme(const Theme& theme);
   void setFacts(const SongFacts& facts);
+  // THE SONG-LEVEL EFFECT'S NAME, from the RUNNING driver's hardware: "Reverb" on a PlayStation target,
+  // "Echo" on a Super Famicom one (the user's rule, 2026-10-19). `superFamicom` also decides the processing
+  // row's own sentence, because the S-DSP and the PS1 SPU are different units, not two words for one.
+  void setEffectName(const QString& name, bool superFamicom);
   void retranslate();
+  // THE CARD'S OWN READBACK, for the headless check: the four labels that carry the hardware's word, as
+  // rendered. A screenshot of the Songs tab can miss the right-hand card entirely (the pane scrolls and the
+  // card sits below the fold at this window size), so "the card says Reverb on a PS1 target" has to be
+  // readable from stdout as well as by eye.
+  [[nodiscard]] QString effectCardReport() const;
   [[nodiscard]] QString summary() const;
 
  signals:
@@ -112,6 +121,10 @@ class SongPanel : public QWidget {
   void build();
   void applyStyle();
   void refresh();
+  // Re-word the four labels that carry the song-level effect's name (card title, preset row, delay-line row,
+  // processing-mode row) and the preset button's tooltip. Separate from `setEffectName` because `retranslate`
+  // must re-apply them after the locale-keyed labels are re-resolved.
+  void applyEffectNameLabels();
   // The "Current Driver System" row's value and the Change button's word. Separate from `refresh()` because
   // `refresh()` has an unloaded branch that returns early, and the driver is a SESSION fact that exists
   // whether or not a song is open.
@@ -176,6 +189,16 @@ class SongPanel : public QWidget {
 
   // DSP Reverb & Echo Card
   QFrame* reverbCard_ = nullptr;
+  // The word the card uses for the effect, and the three labels that carry it (title, preset row, delay-line
+  // row, processing-mode row). Kept as pointers because the name changes with the SESSION's driver while the
+  // panel lives on, and `retranslate()` re-words the locale-keyed ones — which would otherwise restore the
+  // format's word over the hardware's.
+  QString effectName_ = QStringLiteral("Reverb");
+  bool effectIsSnes_ = false;
+  QLabel* reverbCardTitle_ = nullptr;
+  QLabel* reverbPresetLabel_ = nullptr;
+  QLabel* reverbDelayLabel_ = nullptr;
+  QLabel* reverbModeLabel_ = nullptr;
   QPushButton* reverbButton_ = nullptr;
   QLabel* reverbDelayVal_ = nullptr;
   QLabel* reverbBufferVal_ = nullptr;

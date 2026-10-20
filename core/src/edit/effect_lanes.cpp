@@ -64,7 +64,7 @@ void markBand(EffectPoint& point, int depth, bool lfoInForce) {
 
 }  // namespace
 
-const char* effectKindName(EffectKind kind) {
+const char* effectKindName(EffectKind kind, EffectNameFamily family) {
   switch (kind) {
     case EffectKind::Volume:
       return "Volume";
@@ -75,10 +75,13 @@ const char* effectKindName(EffectKind kind) {
     case EffectKind::TremoloDepth:
       return "Tremolo";
     case EffectKind::ReverbDepth:
-      // THE EFFECT'S NAME ON SCREEN IS "ECHO" (the user, 2026-10-18: "All UI elements that mention
-      // Reverb should turn into Echo"). The enum keeps its historical name because the model and the wire
-      // format call the PS1 opcode family reverb; only the LABEL the rack shows changes.
-      return "Echo";
+      // THE TWO HARDWARE EFFECTS SHARE ONE ENUM MEMBER, so the word follows the machine the session is
+      // playing through. The user's rule, 2026-10-19: "When the sequencer is in PSX mode, the effect name
+      // is 'Reverb'. When the sequencer is in SNES mode, the effect name is 'Echo'." The previous round
+      // renamed this unconditionally to Echo, which made every PlayStation song name an effect the SPU
+      // does not have. The enum keeps its historical name because the model and the wire format call the
+      // PS1 opcode family reverb; only the LABEL changes.
+      return family == EffectNameFamily::SuperFamicom ? "Echo" : "Reverb";
     case EffectKind::PanLfo:
       return "Pan LFO";
     case EffectKind::Velocity:
@@ -106,6 +109,12 @@ const char* effectKindName(EffectKind kind) {
       break;
   }
   return "Effect";
+}
+
+// The model's home-format vocabulary. A caller that can reach the running driver should use the two-argument
+// form instead; this one exists so a format-level report (a lane dump, a test) still has an answer.
+const char* effectKindName(EffectKind kind) {
+  return effectKindName(kind, EffectNameFamily::PlayStation);
 }
 
 // ---------------------------------------------------------------------------

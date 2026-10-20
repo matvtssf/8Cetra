@@ -189,6 +189,10 @@ class TransportBar : public QWidget {
   // resolved once in the constructor, so a runtime language switch left the ribbon's tooltips in the language
   // the window was created with while the menus beside them changed.
   void retranslate();
+  // THE EFFECT'S WORD IN THE RUNNING DRIVER'S HARDWARE ("Reverb" on a PlayStation target, "Echo" on a Super
+  // Famicom one). The ribbon's reverb button is icon-only, but its solo hint names the effect, so the word
+  // lives here rather than being resolved in `retranslate` from the format's catalog value.
+  void setEffectName(const QString& name);
 
  signals:
   void playPauseRequested();
@@ -283,6 +287,9 @@ class TransportBar : public QWidget {
   bool paused_ = false;
   bool reverbBypassed_ = false;
   bool reverbSoloed_ = false;
+  // The running driver's word for the song-level effect, pushed by the shell (`setEffectName`). Kept so a
+  // language change re-words the solo hint with the same hardware word rather than the format's.
+  QString effectName_ = QStringLiteral("Reverb");
   double lastSeconds_ = 0.0;
   double lastTotalSeconds_ = 0.0;
   long long lastTickValue_ = 0;
@@ -1034,6 +1041,21 @@ class MainWindow : public QMainWindow {
   // driver in another is exactly how an FF4 import came to show a SNES voice count beside a PlayStation ARAM
   // total.
   [[nodiscard]] const akseq::config::MusicSystemDriver& runningDriver() const;
+  // THE EFFECT'S NAME FOLLOWS THE HARDWARE, NOT THE FORMAT. The editor's one `EffectKind::ReverbDepth` slot
+  // covers two different hardware objects: the PlayStation SPU's REVERB and the S-DSP's ECHO. The user's rule
+  // (2026-10-19): "When the sequencer is in PSX mode, the effect name is 'Reverb'. When the sequencer is in
+  // SNES mode, the effect name is 'Echo'." The family is the RUNNING DRIVER's, so an FF7 song played through
+  // an ff4 output target is in SNES mode and names an echo. `effectNameFamily()` is the core's enum;
+  // `effectName()` is the localized word; `effectNameUpper()` is the same word for the uppercase column
+  // captions (the instrument strip and destination table).
+  [[nodiscard]] akseq::edit::EffectNameFamily effectNameFamily() const;
+  [[nodiscard]] QString effectName() const;
+  [[nodiscard]] QString effectNameUpper() const;
+  // Push the current effect name into every widget that owns its own words (rack tabs/lanes, the Songs card,
+  // the transport's hints, the instrument panel) and the View menu's item. Called whenever the output target
+  // changes (`pushOutputTargetToDisplays`) and after a language change (`retranslateUi`), so the name cannot
+  // be right in one language or one mode and stale in the other.
+  void applyEffectNamesToUi();
   // THE SONG INFO PANE'S "Current Driver System" CHANGE BUTTON: build the modal, and if it is accepted put
   // the chosen driver in force. The pane asks and this writes, the same split every other pane action uses.
   void openDriverChangeDialog();

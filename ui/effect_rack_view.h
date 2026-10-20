@@ -69,6 +69,11 @@ class EffectRackView : public QWidget {
   void setTimeline(int originX, double pixelsPerTick, int scrollX);
   // The effects shown in the per-effect tabs, in tab order starting at page 1. Empty => only "Main".
   void setTabs(const std::vector<akseq::edit::EffectKind>& kinds);
+  // WHICH HARDWARE'S VOCABULARY THE EFFECT NAMES ARE IN. The running driver decides: the PS1 SPU has a
+  // REVERB, the S-DSP has an ECHO (the user, 2026-10-19). Pushed by the shell from `runningDriver()`, so the
+  // tab strip and the lanes cannot name the effect differently from the machine that is playing it.
+  void setEffectNameFamily(akseq::edit::EffectNameFamily family);
+  [[nodiscard]] akseq::edit::EffectNameFamily effectNameFamily() const noexcept { return effectNameFamily_; }
   // VERTICAL zoom for THIS pane: the height of an effect lane band. Not shared, and not shareable — the three
   // panes' vertical axes are channels, semitones and effect lanes respectively.
   void setVerticalZoom(double factor);
@@ -122,6 +127,9 @@ class EffectRackView : public QWidget {
   double pixelsPerTick_ = 0.0;
   int scrollX_ = 0;
   std::vector<akseq::edit::EffectKind> kinds_;
+  // The hardware family the effect NAMES follow (Reverb on PS1, Echo on SNES). Default is the model's home
+  // format, so a rack that was never told still names the format's own effect rather than guessing SNES.
+  akseq::edit::EffectNameFamily effectNameFamily_ = akseq::edit::EffectNameFamily::PlayStation;
   QTabBar* tabs_ = nullptr;
   QStackedWidget* stack_ = nullptr;
   // Page 0 is Main; page i+1 is kinds_[i]. Kept as a list because reaching the pages through Qt's child

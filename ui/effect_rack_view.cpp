@@ -79,6 +79,15 @@ class LaneCanvas : public QWidget {
     kind_ = kind;
     rebuild();
   }
+  // Which hardware's vocabulary names the effect (Reverb on PS1, Echo on SNES). Text only: the lane's model
+  // is the same field either way, which is exactly why the label has to be told which machine it is on.
+  void setEffectNameFamily(akseq::edit::EffectNameFamily family) {
+    family_ = family;
+    update();
+  }
+  [[nodiscard]] QString effectName(EffectKind kind) const {
+    return QString::fromLatin1(akseq::edit::effectKindName(kind, family_));
+  }
   void setVerticalZoom(double factor) {
     verticalZoom_ = factor;
     update();
@@ -119,7 +128,7 @@ class LaneCanvas : public QWidget {
     if (lanes_.empty()) {
       return QString::fromStdString(akseq::loc::tr(
           "effect.rack.noLane",
-          {{"lane", std::string(akseq::edit::effectKindName(kind_))}}));
+          {{"lane", effectName(kind_).toStdString()}}));
     }
     return valuesText(lanes_.front());
   }
@@ -150,6 +159,7 @@ class LaneCanvas : public QWidget {
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   int track_ = -1;
   EffectKind kind_ = EffectKind::Volume;
+  akseq::edit::EffectNameFamily family_ = akseq::edit::EffectNameFamily::PlayStation;
   std::vector<EffectLane> lanes_;
   // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events and
   // drawn as the Main page's bottom band; unused on the per-effect pages.
@@ -259,7 +269,7 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
           .arg(span.depth);
     }
     return QStringLiteral("no %1 span on this track")
-        .arg(QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
+        .arg(effectName(lane.kind));
   }
 
   if (lane.kind == EffectKind::PitchWheel) {
@@ -365,7 +375,7 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     p.setPen(ink);
     p.drawText(QRect(metrics::kPad, band.top(), originX_ - metrics::kPad * 2, band.height()),
                Qt::AlignLeft | Qt::AlignVCenter,
-               QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
+               effectName(lane.kind));
     p.setPen(theme_.textFaint);
     const auto pointCount = lane.points.size();
     const QString pointCountLabel = QString::fromStdString(
@@ -755,7 +765,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
             ? QString::fromStdString(
                   akseq::loc::tr("lanes.none", {{"track", std::to_string(track_ + 1)}}))
             : QString::fromStdString(akseq::loc::tr("rack.no.values",
-                                                    {{"effect", akseq::edit::effectKindName(kind_)}}));
+                                                    {{"effect", effectName(kind_).toStdString()}}));
     // THE MESSAGE DOES NOT OWN THE WHOLE PAGE on Main: the tempo map below still draws, because a track
     // that touches no effects is still a track in a song that has a tempo. The message is centred in the
     // room above the band rather than across the whole widget.
@@ -793,7 +803,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
       p.setPen(theme_.textDim);
       p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
                  Qt::AlignLeft | Qt::AlignVCenter,
-                 QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
+                 effectName(lane.kind));
       p.setPen(theme_.textPrimary);
       p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
                  Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
@@ -1310,6 +1320,15 @@ void EffectRackView::setTabs(const std::vector<EffectKind>& kinds) {
   rebuildTabs();
 }
 
+void EffectRackView::setEffectNameFamily(akseq::edit::EffectNameFamily family) {
+  if (effectNameFamily_ == family) return;
+  effectNameFamily_ = family;
+  // The tab strip AND the pages carry the name, so they change together: a tab reading "Reverb" over a page
+  // headed "Echo" is exactly the split this function exists to prevent. `rebuildTabs` recreates both from
+  // the stored family and keeps the current page.
+  rebuildTabs();
+}
+
 void EffectRackView::rebuildTabs() {
   const int keep = currentTab();
 
@@ -1327,6 +1346,7 @@ void EffectRackView::rebuildTabs() {
   tabs_->addTab(QString::fromStdString(akseq::loc::tr("fx.tab.main")));
   auto* main = new LaneCanvas(0, stack_);
   main->setTheme(theme_);
+  main->setEffectNameFamily(effectNameFamily_);
   main->setModel(seq_, track_);
   main->setVerticalZoom(verticalZoom_);
   main->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1337,6 +1357,7 @@ void EffectRackView::rebuildTabs() {
   tabs_->addTab(QString::fromStdString(akseq::loc::tr("rack.tempo")));
   auto* tempoPage = new LaneCanvas(1, stack_);
   tempoPage->setTheme(theme_);
+  tempoPage->setEffectNameFamily(effectNameFamily_);
   tempoPage->setModel(seq_, track_);
   tempoPage->setVerticalZoom(verticalZoom_);
   tempoPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1347,6 +1368,7 @@ void EffectRackView::rebuildTabs() {
   tabs_->addTab(QStringLiteral("Markers"));
   auto* markerPage = new LaneCanvas(3, stack_);
   markerPage->setTheme(theme_);
+  markerPage->setEffectNameFamily(effectNameFamily_);
   markerPage->setModel(seq_, track_);
   markerPage->setVerticalZoom(verticalZoom_);
   markerPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1355,9 +1377,10 @@ void EffectRackView::rebuildTabs() {
 
   // AND ONE TAB PER INSERTED EFFECT, beside Main, Tempo and Markers, in the order the shell gave.
   for (const EffectKind kind : kinds_) {
-    tabs_->addTab(QString::fromLatin1(akseq::edit::effectKindName(kind)));
+    tabs_->addTab(QString::fromLatin1(akseq::edit::effectKindName(kind, effectNameFamily_)));
     auto* page = new LaneCanvas(2, stack_);
     page->setTheme(theme_);
+    page->setEffectNameFamily(effectNameFamily_);
     page->setKind(kind);
     page->setModel(seq_, track_);
     page->setVerticalZoom(verticalZoom_);

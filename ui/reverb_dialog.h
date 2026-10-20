@@ -44,8 +44,11 @@ class ReverbDialog : public QDialog {
   // no reverb at all). `derivedFromFf4Echo` says the preset was chosen by the FF4 converter rather than carried
   // by the song, and `ff4EchoDelayMs` is the delay it was chosen from - both are needed for the provenance line
   // and neither can be recovered from the type alone.
-  ReverbDialog(const Theme& theme, int currentType, bool derivedFromFf4Echo, double ff4EchoDelayMs,
-               QWidget* parent = nullptr);
+  // `effectName` is the word for this effect in the RUNNING driver's hardware: "Reverb" on a PlayStation
+  // target, "Echo" on a Super Famicom one (the user's rule, 2026-10-19). Passed in rather than resolved
+  // here, because the dialog does not know the session's driver and two derivations could disagree.
+  ReverbDialog(const Theme& theme, const QString& effectName, int currentType, bool derivedFromFf4Echo,
+               double ff4EchoDelayMs, QWidget* parent = nullptr);
 
   // The type the user has selected: the preset the caller should write into the header.
   [[nodiscard]] int chosenType() const;

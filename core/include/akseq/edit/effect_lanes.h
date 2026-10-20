@@ -37,7 +37,11 @@ enum class EffectKind : std::uint8_t {
   Pan,            // 0xAA / 0xAB, 0 = left, 64 = centre, 127 = right
   VibratoDepth,   // 0xB5 / 0xDD
   TremoloDepth,   // 0xB9 / 0xDE
-  ReverbDepth,    // 0xEA / 0xEB, 16-bit
+  // 0xEA / 0xEB, 16-bit. This one slot carries TWO different hardware objects, one per console family:
+  // the PlayStation SPU's REVERB unit and the Super Famicom S-DSP's ECHO unit. The editor's model keeps
+  // the FF7-shaped field (and the Player runs whichever unit the loaded song's model calls for), but the
+  // NAME the UI shows follows the machine the session is playing through - see EffectNameFamily below.
+  ReverbDepth,
   // 0xBC PanLfo / 0xBD PanLfoDepth / 0xBE PanLfoOff. NOT a lane of its own: it modulates PAN, so it is
   // drawn as a band around the pan lane's centre line. Present in this enum because the effect RACK has
   // to list it and the user has to be able to switch it off - see effectRack below.
@@ -95,7 +99,30 @@ enum class EffectKind : std::uint8_t {
          kind == EffectKind::PitchMod || kind == EffectKind::Noise;
 }
 
-// The effect's name, for a lane label. Never null.
+// WHICH MACHINE'S VOCABULARY THE EFFECT NAMES ARE READ IN.
+//
+// One EffectKind covers two hardware effects that are not the same object:
+//   * the PlayStation SPU has a REVERB unit: a combination/all-pass network configured by a per-song
+//     preset (docs/31);
+//   * the Super Famicom's S-DSP has an ECHO unit: a delay line with an 8-tap FIR and feedback
+//     (core/chip/snes_echo.h).
+// The rack, the Songs tab and every other surface that names the effect must say whichever one the
+// SESSION is playing through. The user, 2026-10-19: "When the sequencer is in PSX mode, the effect name
+// is 'Reverb'. When the sequencer is in SNES mode, the effect name is 'Echo'." The previous round had
+// renamed the word unconditionally to "Echo", which read as a lie on every PlayStation song.
+//
+// The family is the RUNNING DRIVER's (`akaoVersionFamily`), not the song's origin: an FF7 song played
+// through an ff4 output target is in SNES mode and its effect is an echo. Callers convert from
+// `akseq::config::AkaoVersionFamily`.
+enum class EffectNameFamily : std::uint8_t {
+  PlayStation,   // PS1 SPU: the effect is a REVERB
+  SuperFamicom   // S-DSP: the effect is an ECHO
+};
+
+// The effect's name, for a lane label. Never null. The single-argument form uses the PlayStation
+// vocabulary, which is the model's own home format; a caller that knows the session's hardware must use
+// the two-argument form so a SNES session says Echo and a PSX session says Reverb.
+[[nodiscard]] const char* effectKindName(EffectKind kind, EffectNameFamily family);
 [[nodiscard]] const char* effectKindName(EffectKind kind);
 
 // Defined at the foot of this header, beside the "this is not AKAO" note it deserves. Declared here

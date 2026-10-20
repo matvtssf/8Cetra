@@ -82,6 +82,11 @@ class InstrumentPanel : public QWidget {
   // TARGET, and `summary()` reports it. An id the registry does not know is a real state and falls back to
   // the default driver rather than inventing a title.
   void setOutputDriverId(const std::string& driverId);
+  // THE SONG-LEVEL EFFECT'S WORD IN UPPER CASE, for the key map's REVERB/ECHO column caption and tooltip:
+  // "REVERB" under a PlayStation output target and "ECHO" under a Super Famicom one (the user's rule,
+  // 2026-10-19). Uppercase because the strip captions are; the shell passes it already upper-cased so a
+  // Japanese session gets its own word rather than an English one passed through `toUpper`.
+  void setEffectName(const QString& upperName);
   // 0 = Instruments (by program), 1 = Samples (by articulation id).
   void setTab(int tab);
   void setTheme(const Theme& theme);
@@ -323,6 +328,8 @@ class InstrumentPanel : public QWidget {
   // without the shell having to call setOutputDriverId again for a language switch.
   std::string runningDriverId_ = std::string(akseq::config::kDefaultDriverId);
   std::string runningDriverTitleKey_;
+  // The running driver's word for the song-level effect, upper-cased for the strip captions.
+  QString effectNameUpper_ = QStringLiteral("REVERB");
   // TRUE WHEN THE MODEL CAME FROM `setSourceModel` RATHER THAN A BANK. The FF8/FF9 import's synthesized
   // bank carries articulationNames, so `bankCarriesNames()` would otherwise make the list describe the
   // BANK's programs instead of the source model's instruments. Samples' names may still come from the

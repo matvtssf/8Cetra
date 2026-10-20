@@ -1853,7 +1853,10 @@ void TransportBar::updateReverbStyle() {
   if (reverbButton_ == nullptr) return;
   if (reverbSoloed_) {
     reverbButton_->setVisualState(TransportButton::VisualState::ActiveAlt);
-    reverbButton_->setToolTip(uiText("transport.effects.solo.hint"));
+    // THE ONE PLACE THE RIBBON NAMES THE EFFECT. "Echo Solo" on a PlayStation song was the previous round's
+    // rename; the word here follows the running driver's hardware (`setEffectName`).
+    reverbButton_->setToolTip(
+        uiText("transport.effects.solo.hint", {{"effect", effectName_.toStdString()}}));
   } else if (reverbBypassed_) {
     reverbButton_->setVisualState(TransportButton::VisualState::Active);
     reverbButton_->setToolTip(uiText("transport.reverb.bypassed.hint"));
@@ -1861,6 +1864,12 @@ void TransportBar::updateReverbStyle() {
     reverbButton_->setVisualState(TransportButton::VisualState::Normal);
     reverbButton_->setToolTip(uiText("transport.reverb.hint"));
   }
+}
+
+void TransportBar::setEffectName(const QString& name) {
+  if (effectName_ == name) return;
+  effectName_ = name;
+  updateReverbStyle();
 }
 
 bool TransportBar::eventFilter(QObject* watched, QEvent* event) {
@@ -2128,11 +2137,11 @@ void MainWindow::buildUi() {
       playback_.setReverbSoloed(false);
       reverbBypassed_ = false;
       playback_.setReverbBypassed(false);
-      statusBar()->showMessage(uiText("status.reverb.unsolo"), 5000);
+      statusBar()->showMessage(uiText("status.reverb.unsolo", {{"effect", effectName().toStdString()}}), 5000);
     } else {
       reverbBypassed_ = !reverbBypassed_;
       playback_.setReverbBypassed(reverbBypassed_);
-      statusBar()->showMessage(uiText(reverbBypassed_ ? "status.reverb.off" : "status.reverb.on"), 5000);
+      statusBar()->showMessage(uiText(reverbBypassed_ ? "status.reverb.off" : "status.reverb.on", {{"effect", effectName().toStdString()}}), 5000);
     }
     transport_->setReverbState(reverbBypassed_, reverbSoloed_);
     if (reverbAction_ != nullptr) reverbAction_->setChecked(reverbBypassed_);
@@ -2142,9 +2151,9 @@ void MainWindow::buildUi() {
     if (reverbSoloed_) {
       reverbBypassed_ = false;
       playback_.setReverbBypassed(false);
-      statusBar()->showMessage(uiText("status.reverb.solo"), 5000);
+      statusBar()->showMessage(uiText("status.reverb.solo", {{"effect", effectName().toStdString()}}), 5000);
     } else {
-      statusBar()->showMessage(uiText("status.reverb.unsolo"), 5000);
+      statusBar()->showMessage(uiText("status.reverb.unsolo", {{"effect", effectName().toStdString()}}), 5000);
     }
     playback_.setReverbSoloed(reverbSoloed_);
     transport_->setReverbState(reverbBypassed_, reverbSoloed_);
@@ -3439,7 +3448,7 @@ void MainWindow::buildUi() {
     playback_.setReverbBypassed(reverbBypassed_);
     transport_->setReverbState(reverbBypassed_, reverbSoloed_);
     statusBar()->showMessage(
-        uiText(reverbBypassed_ ? "status.reverb.off" : "status.reverb.on"), 5000);
+        uiText(reverbBypassed_ ? "status.reverb.off" : "status.reverb.on", {{"effect", effectName().toStdString()}}), 5000);
   });
 
   viewMenu->addSeparator();
@@ -3573,6 +3582,10 @@ void MainWindow::buildUi() {
   resetReverbPlaybackState();
   onRailChanged(railIndex_);  // Sequencer tab is default
 
+  // AND THE EFFECT'S NAME, from the driver already in force from the settings file: a session that starts in
+  // SNES mode must not open with a PlayStation word in its View menu before a song is even loaded.
+  applyEffectNamesToUi();
+
   // Live UI theme file watcher setup
   themeWatcher_ = new QFileSystemWatcher(this);
   connect(themeWatcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString&) {
@@ -3646,6 +3659,11 @@ void MainWindow::retranslateUi() {
     const QByteArray raw = key.toString().toUtf8();
     action->setText(uiText(raw.constData()));
   }
+  // AND THE EFFECT'S NAME AFTER THE WALK, because its word is not a catalog value but a function of the
+  // running driver (Reverb on PS1, Echo on SNES). The walk above has just re-resolved the View menu's item to
+  // the catalog's format word; this puts the session's hardware word back. The widgets are told here too, so
+  // the panes' own `retranslate()` calls below use the current name rather than a stale one.
+  applyEffectNamesToUi();
   // The menu titles have just changed width — "File" is not "ファイル" — and the title strip's two margins
   // are computed by its layout from the buttons' width alone, so nothing needs recomputing. The comment is
   // left here because the first attempt DID measure the menu width at this point and pushed the title off
@@ -4440,7 +4458,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
       return;
     case Qt::Key_Question:
       // `uiText`, not `tr`: pressing ? prints the bindings summary into the status bar.
-      statusBar()->showMessage(uiText("help.bindings"), 15000);
+      statusBar()->showMessage(uiText("help.bindings", {{"effect", effectName().toStdString()}}), 15000);
       event->accept();
       return;
     case Qt::Key_Home:
@@ -4543,7 +4561,7 @@ void MainWindow::openPreferencesDialog() {
   // to it." A second dialog for the menu would be a second place for the settings to be written from.
   PreferencesDialog dialog(theme_, preferencesState(),
                            QString::fromStdString(playback_.describeAudioStream()),
-                           QString::fromStdString(mcpStatus_), this);
+                           QString::fromStdString(mcpStatus_), effectName(), this);
   if (dialog.exec() != QDialog::Accepted) return;
   applyPreferences(dialog.state());
 }
@@ -7324,6 +7342,10 @@ std::string MainWindow::snesMappingDecisionForCheck() const { return snesMapping
 // which `applyOutputTarget` (and `onDriverChange` for a manual change) is the only writer of. A second place
 // that resolved a target would be a second answer, which is the defect this one feeder exists to prevent.
 void MainWindow::pushOutputTargetToDisplays() {
+  // THE EFFECT'S NAME FIRST, and independently of the transport: the word follows the machine making the
+  // sound (Reverb on PS1, Echo on SNES), so it is refreshed on every target change and NOT only when the
+  // ribbon happens to exist.
+  applyEffectNamesToUi();
   if (transport_ == nullptr) return;
   const akseq::config::MusicSystemDriver& driver = runningDriver();
   transport_->setChannelBudget(driver.budget.channels);
@@ -7877,6 +7899,15 @@ std::vector<std::string> MainWindow::uiSelfTest() {
                   : "FAIL: the Info navigation does not show SongPanel");
     if (hasSong()) {
       say("info tab content: %s", songPanel_->summary().toStdString().c_str());
+      // THE EFFECT'S NAME ON THE CARD, read back from the rendered labels. The card sits below the fold at
+      // this window size, so a screenshot alone cannot prove it: the check names the hardware the session is
+      // playing through, and the sentence the card would have to render for that machine (Reverb on PS1,
+      // Echo on SNES - the user's rule, 2026-10-19).
+      const QString card = songPanel_->effectCardReport();
+      const bool cardNamesHardware = card.contains(effectName(), Qt::CaseInsensitive);
+      say("songs tab effect card: %s -> %s", card.toStdString().c_str(),
+          cardNamesHardware ? "PASS: the card names the running hardware's effect"
+                            : "FAIL: the card does not carry the running hardware's word");
     }
   }
 
@@ -8038,7 +8069,12 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
   for (const char* key : keys) {
-    const std::string text = akseq::loc::tr(key);
+    // THE EFFECT'S NAME IS A SUBSTITUTION, not a catalog value: several of these sentences carry `{effect}`
+    // because the word follows the running hardware (Reverb on PS1, Echo on SNES). Passing it for every key
+    // is harmless — a key without the placeholder ignores it — and it keeps this report showing the sentence
+    // the session would actually render instead of a literal `{effect}`.
+    const std::string text =
+        akseq::loc::tr(key, {{"effect", effectName().toStdString()}});
     const bool unresolved = text == key;
     if (unresolved) ++failed;
     std::snprintf(buf, sizeof(buf), "  %-22s -> %s%s", key, text.c_str(),
@@ -9516,7 +9552,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     // user never sees.
     return new PreferencesDialog(theme_, preferencesState(),
                                  QString::fromStdString(playback_.describeAudioStream()),
-                                 QString::fromStdString(mcpStatus_), this);
+                                 QString::fromStdString(mcpStatus_), effectName(), this);
   }
   if (which == QLatin1String("about") || which == QLatin1String("about-expanded")) {
     // `about-expanded` is the same dialog with the story opened. The acknowledgements and the licence
@@ -9595,7 +9631,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     return new InsertMeterDialog(theme_, tpb, num, num, den, InsertPosition{}, this);
   }
   if (which == QLatin1String("reverb")) {
-    return new ReverbDialog(theme_, static_cast<int>(seq_.reverbType), false, 0.0, this);
+    return new ReverbDialog(theme_, effectName(), static_cast<int>(seq_.reverbType), false, 0.0, this);
   }
   // THE EXPORT MODAL ITSELF. The label the user reported ("The export modal needs to show 'SPC' instead of
   // 'PSF' when exporting in FF4 5 or 6 drivers") can only be proven by looking at the real modal, so this
@@ -14072,6 +14108,14 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
           out.push_back("convert consolidate: FAIL - export: " + exportError.toStdString());
           ok = false;
         } else {
+          // THE WRITER'S OWN LOOP LINES, quoted so the consolidated loop points can be compared with the
+          // model's (a wrong $E0 position is silently a different loop, and VGMTrans shows it as repeated
+          // notes after the loop end).
+          for (const std::string& detail : psfExportDetail_) {
+            if (detail.find("playback loop") != std::string::npos) {
+              out.push_back("convert consolidate: " + detail);
+            }
+          }
           std::vector<std::uint8_t> bytes;
           if (!akseq::play::readFileBytes(spcPath.string(), bytes) ||
               bytes.size() != akseq::codec::snes::kSpcSnapshotSize) {
@@ -14089,6 +14133,63 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
             out.push_back("convert consolidate: the exported spc re-decodes to " +
                           std::to_string(decodedNotes) + " note(s); the consolidated model plays " +
                           std::to_string(playedNotes) + " note(s)");
+            // PER-TRACK SHAPE, so a disagreement can be located instead of only totalled: note count and the
+            // last event's tick, for the played model and the re-decode.
+            const auto trackShape = [](const akseq::codec::akao::Sequence& sequence, std::size_t track) {
+              if (track >= sequence.tracks.size()) return std::pair<int, std::int32_t>{0, -1};
+              int notes = 0;
+              std::int32_t lastTick = -1;
+              for (const auto& event : sequence.tracks[track].events) {
+                if (event.category == akseq::codec::akao::Category::Note) ++notes;
+                lastTick = std::max(lastTick, event.tick);
+              }
+              return std::pair<int, std::int32_t>{notes, lastTick};
+            };
+            for (std::size_t t = 0; static_cast<int>(t) < budget; ++t) {
+              const auto [playedCount, playedLast] = trackShape(played, t);
+              const auto [decodedCount, decodedLast] =
+                  decodedSequence.ok() ? trackShape(decodedSequence.value, t) : std::pair<int, std::int32_t>{-1, -1};
+              out.push_back("convert consolidate: track " + std::to_string(t + 1) + " played " +
+                            std::to_string(playedCount) + " note(s) last tick " +
+                            std::to_string(playedLast) + "; re-decoded " + std::to_string(decodedCount) +
+                            " note(s) last tick " + std::to_string(decodedLast));
+              if (!decodedSequence.ok()) continue;
+              // THE ACTUAL EVENT SEQUENCES, compared (tick, category, key): the counts above agree even when
+              // the bytes are not the same sequence, so the first differences are printed rather than only a
+              // total. A clean run prints nothing.
+              const auto noteTimeline = [](const akseq::codec::akao::Sequence& sequence, std::size_t track) {
+                std::vector<std::pair<std::int32_t, int>> notes;
+                if (track >= sequence.tracks.size()) return notes;
+                for (const auto& event : sequence.tracks[track].events) {
+                  if (event.category != akseq::codec::akao::Category::Note) continue;
+                  notes.emplace_back(event.tick, event.key);
+                }
+                return notes;
+              };
+              const std::vector<std::pair<std::int32_t, int>> playedNotesForTrack =
+                  noteTimeline(played, t);
+              const std::vector<std::pair<std::int32_t, int>> decodedNotesForTrack =
+                  noteTimeline(decodedSequence.value, t);
+              const std::size_t common =
+                  std::min(playedNotesForTrack.size(), decodedNotesForTrack.size());
+              std::size_t noteMismatches = 0;
+              std::size_t firstMismatch = 0;
+              for (std::size_t i = 0; i < common; ++i) {
+                if (playedNotesForTrack[i] != decodedNotesForTrack[i]) {
+                  if (noteMismatches == 0) firstMismatch = i;
+                  ++noteMismatches;
+                }
+              }
+              if (noteMismatches != 0) {
+                out.push_back("convert consolidate: track " + std::to_string(t + 1) + " note timeline " +
+                              std::to_string(noteMismatches) + " of " + std::to_string(common) +
+                              " differ; first at note " + std::to_string(firstMismatch) + " played tick " +
+                              std::to_string(playedNotesForTrack[firstMismatch].first) + " key " +
+                              std::to_string(playedNotesForTrack[firstMismatch].second) + " vs re-decoded tick " +
+                              std::to_string(decodedNotesForTrack[firstMismatch].first) + " key " +
+                              std::to_string(decodedNotesForTrack[firstMismatch].second));
+              }
+            }
             // THE SAME COUNTED-LOOP EXEMPTION AS THE PER-TARGET LOOP ABOVE. FF4 loops a track for ever, so a
             // model `0xC8..0xC9` pass count is not written and the re-decode carries FEWER notes on exactly
             // those tracks; every other track must match exactly, so a real sequence defect (MORE notes, or
@@ -16706,6 +16807,46 @@ const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
   return akseq::config::drivers().front();  // the registry's static_assert guarantees at least one
 }
 
+// THE EFFECT'S NAME FOLLOWS THE HARDWARE, NOT THE FORMAT. The editor keeps ONE `ReverbDepth` slot for the
+// song-level effect because the FF7-shaped model is the editor's home format, but the two console families it
+// plays through have DIFFERENT hardware objects in that slot: the PlayStation SPU's reverb unit and the S-DSP's
+// echo unit. The user, 2026-10-19: "When the sequencer is in PSX mode, the effect name is 'Reverb'. When the
+// sequencer is in SNES mode, the effect name is 'Echo'." -- and the previous round had renamed it
+// unconditionally to Echo, which named an effect the PS1 does not have on every PlayStation song.
+//
+// The family is the RUNNING DRIVER's, so an FF7 song played through an ff4 output target is in SNES mode: that
+// is the machine making the sound, and the word has to describe it.
+akseq::edit::EffectNameFamily MainWindow::effectNameFamily() const {
+  return akseq::config::akaoVersionFamily(runningDriver().akaoVersion) ==
+                 akseq::config::AkaoVersionFamily::Snes
+             ? akseq::edit::EffectNameFamily::SuperFamicom
+             : akseq::edit::EffectNameFamily::PlayStation;
+}
+
+QString MainWindow::effectName() const {
+  return uiText(effectNameFamily() == akseq::edit::EffectNameFamily::SuperFamicom ? "effect.name.snes"
+                                                                                   : "effect.name.psx");
+}
+
+QString MainWindow::effectNameUpper() const {
+  return uiText(effectNameFamily() == akseq::edit::EffectNameFamily::SuperFamicom
+                    ? "effect.name.snes.upper"
+                    : "effect.name.psx.upper");
+}
+
+void MainWindow::applyEffectNamesToUi() {
+  const QString name = effectName();
+  const QString upper = effectNameUpper();
+  // The rack's labels are format identifiers and are NOT translated (L-10), so it takes the family and names
+  // them from the core; every other surface takes the localized word.
+  if (rack_ != nullptr) rack_->setEffectNameFamily(effectNameFamily());
+  const bool snesFamily = effectNameFamily() == akseq::edit::EffectNameFamily::SuperFamicom;
+  if (songPanel_ != nullptr) songPanel_->setEffectName(name, snesFamily);
+  if (instruments_ != nullptr) instruments_->setEffectName(upper);
+  if (transport_ != nullptr) transport_->setEffectName(name);
+  if (reverbAction_ != nullptr) reverbAction_->setText(name);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The region writes the arrangement asks for
 // ---------------------------------------------------------------------------------------------
@@ -17512,7 +17653,8 @@ void MainWindow::onReverbPresetChange() {
     statusBar()->showMessage(uiText("status.nothing.loaded"), 6000);
     return;
   }
-  ReverbDialog dialog(theme_, static_cast<int>(seq_.reverbType), driverId_ == "ff4", 0.0, this);
+  ReverbDialog dialog(theme_, effectName(), static_cast<int>(seq_.reverbType), driverId_ == "ff4", 0.0,
+                      this);
   lastReverbSummary_ = dialog.summary();
   // A CANCEL IS A REAL ANSWER and changes nothing, so there is nothing to report: the dialog closes and the
   // song is exactly as it was. Only an actual change gets a status line and an undo entry.
@@ -17528,12 +17670,14 @@ void MainWindow::applyReverbPreset(int chosen) {
   const int before = static_cast<int>(seq_.reverbType);
   if (chosen == before) return;
   seq_.reverbType = static_cast<std::uint16_t>(chosen);
-  applyModelChange(uiText("undo.label.reverb", {{"before", std::to_string(before)},
+  applyModelChange(uiText("undo.label.reverb", {{"effect", effectName().toStdString()},
+                                                {"before", std::to_string(before)},
                                                 {"after", std::to_string(chosen)}})
                        .toStdString()
                        .c_str());
   refreshFromModel();
-  statusBar()->showMessage(uiText("status.reverb.done", {{"preset", std::to_string(chosen)},
+  statusBar()->showMessage(uiText("status.reverb.done", {{"effect", effectName().toStdString()},
+                                                          {"preset", std::to_string(chosen)},
                                                           {"type", std::to_string(chosen)}}),
                            6000);
 }
@@ -17697,6 +17841,28 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   }
   out.push_back(std::string("effect rack: ") + (named ? "PASS" : "FAIL") +
                 ": every tab is named for an inserted effect");
+  // THE NAME FOLLOWS THE HARDWARE. Every per-effect tab is compared against the core's name for the SESSION's
+  // family (PS1 -> "Reverb", SNES -> "Echo"), not merely checked non-empty: a tab strip that called a
+  // PlayStation song's effect "Echo" passed the check above, and that is exactly how the previous rename
+  // shipped. `effectNameFamily()` comes from `runningDriver()`, the same source the rack was told.
+  std::vector<akseq::edit::EffectKind> expectedKinds;
+  for (const auto& entry : akseq::edit::effectRack(seq_, static_cast<std::uint8_t>(track))) {
+    if (entry.inUse) expectedKinds.push_back(entry.kind);
+  }
+  bool namesMatch = rack_->tabCount() == 3 + static_cast<int>(expectedKinds.size());
+  for (std::size_t j = 0; namesMatch && j < expectedKinds.size(); ++j) {
+    const QString wanted = QString::fromLatin1(
+        akseq::edit::effectKindName(expectedKinds[j], effectNameFamily()));
+    if (rack_->tabText(3 + static_cast<int>(j)) != wanted) namesMatch = false;
+  }
+  std::snprintf(line, sizeof(line), "effect rack: session hardware=%s effect name='%s' view-menu='%s'",
+                effectNameFamily() == akseq::edit::EffectNameFamily::SuperFamicom ? "SNES" : "PSX",
+                effectName().toStdString().c_str(),
+                reverbAction_ != nullptr ? reverbAction_->text().toStdString().c_str() : "?");
+  out.push_back(line);
+  const bool menuNamed = reverbAction_ == nullptr || reverbAction_->text() == effectName();
+  out.push_back(std::string("effect rack: ") + (namesMatch && menuNamed ? "PASS" : "FAIL") +
+                ": every tab and the View menu use the running hardware's name (Reverb on PSX, Echo on SNES)");
   bool content = true;
   for (int i = 0; i < rack_->tabCount(); ++i) {
     if (rack_->pageLaneCount(i) <= 0 && rack_->pageValues(i).isEmpty()) content = false;
@@ -17972,7 +18138,7 @@ std::vector<std::string> MainWindow::preferencesSelfTest() {
 
   const PreferencesState current = preferencesState();
   PreferencesDialog dialog(theme_, current, QString::fromStdString(playback_.describeAudioStream()),
-                           QString::fromStdString(mcpStatus_), this);
+                           QString::fromStdString(mcpStatus_), effectName(), this);
 
   {
     // THE PANE OPENS ON THE SESSION'S DRIVER, SO SELECT WASAPI BEFORE MEASURING THE WASAPI LIST. The dialog
