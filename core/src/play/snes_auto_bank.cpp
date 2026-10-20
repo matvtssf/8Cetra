@@ -247,6 +247,259 @@ std::map<std::uint32_t, std::string> snapshotSampleNames(std::span<const std::ui
   return names;
 }
 
+// =============================================================================
+// ONE BRR SAMPLE, TRANSCODED INTO THE FORM THE PSX BANK PLAYS
+// =============================================================================
+//
+// BOTH THE `.spc` ROUTE AND THE CARTRIDGE ROUTE USE THIS, and that is the point. They disagree about exactly
+// one input -- where the loop start comes from -- and once that decision exists the rest is one pipeline: solve
+// the loop onto the 28-sample grid if the geometry allows it (the rate is the dependent variable), otherwise
+// resample to 44100 Hz and pay the block snap in cents; then encode with `encodeSpuAdpcm`. The CT ROM slot bank
+// and the CT `.spc` slot bank must produce IDENTICAL rows for a matched song (`tests/ct_snes.cpp` pins that),
+// and a second copy of these decisions would be a second answer.
+//
+// WHAT IT DOES NOT DO: decode (the caller hands the decoded stream in, so it can count short records) and name
+// or tune the row (those are per-route facts). `exactPlan` tells the caller which route the loop took, because
+// the import report counts the two.
+enum class SnesTranscodeStatus {
+  ok,
+  unusable,  // nothing encodable (an empty resample): the caller skips this sample
+  fatal,     // a solved loop contradicts itself: the caller must refuse the whole bank rather than play a click
+};
+
+struct SnesTranscodedSample {
+  SnesTranscodeStatus status = SnesTranscodeStatus::unusable;
+  std::vector<std::uint8_t> blocks;  // SPU-ADPCM, 16 bytes per block
+  std::size_t loopBlock = 0;         // the block carrying the loop start (0 for a one-shot)
+  bool looped = false;
+  bool exactPlan = false;            // the loop was solved exactly rather than snapped to the 28-sample grid
+  double storedRateHz = kAutoCartridgeRate;
+  int loopPitchCorrectionCents = 0;
+  std::string error;                 // the reason, when status == fatal
+};
+
+SnesTranscodedSample transcodeSnesBrrSample(const BrrStream& decoded, bool isLooped,
+                                            std::size_t sourceLoop, bool keepLoopStart) {
+  SnesTranscodedSample out;
+  out.looped = isLooped;
+  const std::span<const std::int16_t> source(decoded.pcm);
+  std::size_t startSample = sourceLoop;
+  std::vector<std::int16_t> extended;
+  const std::int16_t* encodeData = source.data();
+  std::size_t encodeCount = source.size();
+  double storedRate = kAutoCartridgeRate;
+  std::size_t loopBlock = 0;
+  int loopPitchCorrectionCents = 0;
+  bool planned = false;
+  ExactLoopPlan usedPlan;
+  if (isLooped && sourceLoop < source.size()) {
+    const std::size_t body = source.size() - sourceLoop;
+    // THE PERIOD IS MEASURED, so the solver's splice menu is whole periods of the material rather than only
+    // copy boundaries (see `planExactLoop`: on a long body the copy-only menu needs an 8x extension).
+    const std::size_t period = measureLoopPeriodSource(source.subspan(sourceLoop));
+    // RECORDED LOOPS KEEP THEIR START (see planExactLoop's `keepLoopStart`): the snapshot directory is the
+    // game's own loop, and the solver's later-period alternatives would delay CT's 3-block SFX loops from
+    // 1.5 ms to ~10.5 ms -- the user's "none of the imported samples are looping correctly". The cartridge
+    // route's generated slot map records the same fact per slot.
+    const ExactLoopPlan plan = planExactLoop(source.size(), sourceLoop,
+                                             static_cast<double>(period), kAutoCartridgeRate,
+                                             kAutoLoopRateMin, kAutoLoopRateMax, kAutoLoopMaxCopies,
+                                             keepLoopStart);
+    if (plan.solved) {
+      planned = true;
+      usedPlan = plan;
+      storedRate = plan.rate;
+      // THE WHOLE SOURCE, then `copies` whole bodies appended. `startSource` indexes THIS array, so it must
+      // be built exactly as the plan assumed (docs/49 section 16.2 records the subagent that resampled from
+      // the start onward instead and lost the flute's attack).
+      extended.reserve(source.size() + plan.copies * body);
+      extended.assign(source.begin(), source.end());
+      for (std::size_t copy = 0; copy < plan.copies; ++copy) {
+        extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
+                        source.end());
+      }
+      startSample = plan.startSource;
+      encodeData = extended.data();
+      encodeCount = extended.size();
+      if (plan.startOutput % kPsxSamplesPerBlock != 0 || plan.outputSamples % kPsxSamplesPerBlock != 0) {
+        out.status = SnesTranscodeStatus::fatal;
+        out.error = "a solved loop does not land on the 28-sample grid (an internal contradiction), so no "
+                    "bank was built rather than one with a click";
+        return out;
+      }
+    }
+  }
+
+  std::vector<std::int16_t> resampled;
+  if (isLooped && planned) {
+    const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
+    resampled = resamplePcm(encodeSource, kAutoCartridgeRate, storedRate,
+                            static_cast<std::int64_t>(startSample), true);
+    // THE PLAN'S GUARANTEE, CHECKED RATHER THAN ASSUMED (the same acceptance criteria as the per-game
+    // builders): the resampler's rounding and the encoder's blocking are the two places exactness is lost.
+    //
+    // THE ONE EXCEPTION IS THE RESAMPLER'S OWN `ceil`, and it is handled rather than refused: `resamplePcm`
+    // computes `ceil(length * toRate/fromRate)` in FLOATING POINT, so a length the plan establishes is an
+    // exact whole number can come out one sample over and be padded to a whole extra block. Left alone that
+    // block would LENGTHEN the loop by 28 samples past the grid the rate was solved for -- the exactness the
+    // plan exists for, lost to a rounding mode. So an overhang of at most one block is trimmed back to the
+    // plan's length (the trimmed samples are the loop's own continuation, computed, not silence), and any
+    // other mismatch still refuses the bank.
+    if (resampled.size() < usedPlan.outputSamples ||
+        resampled.size() - usedPlan.outputSamples > chip::spu::kSamplesPerBlock) {
+      out.status = SnesTranscodeStatus::fatal;
+      out.error = "a solved loop's encoded length does not match the plan (" +
+                  std::to_string(resampled.size()) + " vs " + std::to_string(usedPlan.outputSamples) +
+                  "), so no bank was built rather than one whose loop is not the one solved for";
+      return out;
+    }
+    resampled.resize(usedPlan.outputSamples);
+    loopBlock = usedPlan.startOutput / chip::spu::kSamplesPerBlock;
+  } else if (isLooped) {
+    // ---- THE FALLBACK: RESAMPLE TO 44100 AND SNAP THE LOOP TO A BLOCK, PAYING IN CENTS ----------------
+    //
+    // This is the pipeline the per-game builders used before the exact solve, kept because refusing the
+    // whole bank over one awkward loop would cost the user every sample in the game. The measured price is
+    // reported: `loopPitchCorrectionCents` is the length error the snap introduced, cancelled on the
+    // articulation the way the FF4 builder does it (`row.loopPitchCorrectionCents`'s comment).
+    const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
+    storedRate = kAutoSourceRate;
+    resampled = resamplePcm(encodeSource, kAutoCartridgeRate, storedRate,
+                            static_cast<std::int64_t>(sourceLoop), true);
+    if (resampled.empty()) {
+      out.status = SnesTranscodeStatus::unusable;
+      return out;
+    }
+    const double ratio = storedRate / kAutoCartridgeRate;
+    const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
+    const std::size_t outLoop = static_cast<std::size_t>(std::llround(
+        static_cast<double>(sourceLoop) * ratio));
+    loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
+    if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
+    const std::size_t ideal = static_cast<std::size_t>(std::llround(
+        static_cast<double>(encodeCount - sourceLoop) * ratio));
+    const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
+    if (ideal > 0 && actual > 0) {
+      loopPitchCorrectionCents =
+          -static_cast<int>(std::llround(1200.0 * std::log2(
+              static_cast<double>(ideal) / static_cast<double>(actual))));
+    }
+  } else {
+    resampled.assign(source.begin(), source.end());
+    resampled.resize(
+        ((resampled.size() + chip::spu::kSamplesPerBlock - 1) / chip::spu::kSamplesPerBlock) *
+            chip::spu::kSamplesPerBlock,
+        0);
+    storedRate = kAutoCartridgeRate;
+  }
+  if (resampled.empty()) {
+    out.status = SnesTranscodeStatus::unusable;
+    return out;
+  }
+
+  const AdpcmStream encoded = encodeSpuAdpcm(
+      resampled, isLooped ? static_cast<std::int64_t>(loopBlock * chip::spu::kSamplesPerBlock) : -1);
+  if (encoded.blocks.empty()) {
+    out.status = SnesTranscodeStatus::unusable;
+    return out;
+  }
+  if (isLooped && encoded.loopBlock != loopBlock) {
+    out.status = SnesTranscodeStatus::fatal;
+    out.error = "the encoder moved a loop start off the block the plan put it on, so no bank was built "
+                "rather than one whose loop address and data disagree";
+    return out;
+  }
+  out.status = SnesTranscodeStatus::ok;
+  out.blocks = encoded.blocks;
+  out.loopBlock = loopBlock;
+  out.exactPlan = planned;
+  out.storedRateHz = storedRate;
+  out.loopPitchCorrectionCents = loopPitchCorrectionCents;
+  return out;
+}
+
+// =============================================================================
+// CHRONO TRIGGER'S RESIDENT PWM PULSE ROW (instrument 16)
+// =============================================================================
+//
+// WHY IT IS NOT PART OF THE SAMPLE CHAIN. CT's driver keeps instrument 16's sample in its OWN variable area,
+// not in the song's packed chain: every snapshot's DIR slot 16 points at ARAM $1DC2 (or $1DAA in the one rip
+// whose driver image sits $18 lower), a 45-byte BRR stream that decodes to a pulse -- a silent attack block and
+// a 64-sample loop whose high run is the duty. The chain rule therefore drops it, which would leave a song
+// using program 16 with NO sample. Mesen on 313 World Revolution showed voice 4 playing SRCN 16 while the
+// driver rewrote that payload every ~13 frames, duty 0.516..0.984 -- the PWM LFO (docs/94 section 6).
+//
+// THE ROW IS THE CAPTURED PULSE, and it is a normal row: export copies its source BRR bytes verbatim, so a
+// SNES/PSX export keeps the captured duty. The PLAYER animates it from the precomputed frames below -- the
+// one place a PWM is synthesised, as the user specified.
+//
+// ONE CONSTRUCTION, TWO ROUTES. The `.spc` slot bank calls this after reading slot 16 from the snapshot's DIR
+// (so it knows the captured pulse's file offset); the ROM slot bank calls it from its generated plan (which
+// proves the same resident pulse is behind slot 16) but has no snapshot offset to name. The frames, the row's
+// tuning, envelope, name and stored bytes are identical either way, which is what makes a matched CT song's
+// ROM bank and `.spc` bank agree row for row.
+constexpr std::size_t kCtPwmRateHz = 56000;    // 2 ms loop = 112 samples, exactly four PSX blocks
+constexpr std::size_t kCtPwmAttackSamples = 28;  // one silent PSX block, mirroring the source's block 0
+constexpr std::size_t kCtPwmLoopSamples = 112;
+constexpr std::size_t kCtPwmFrameCount = 33;
+constexpr std::size_t kCtPwmSourceBrrBytes = 45;  // the driver-resident pulse: one attack + four loop blocks
+constexpr std::int16_t kCtPwmAmplitude = 18000;
+
+struct CtPwmPulseRow {
+  bool appended = false;
+  std::size_t frames = 0;
+};
+
+CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::uint32_t sourceBrrOffset,
+                                  std::uint32_t sourceBrrBytes) {
+  CtPwmPulseRow out;
+  std::vector<std::int16_t> pwmPcm(kCtPwmAttackSamples + kCtPwmLoopSamples, 0);
+  std::vector<std::vector<std::uint8_t>> frames;
+  bool framesOk = true;
+  std::size_t pwmBlockCount = 0;
+  for (std::size_t f = 0; f < kCtPwmFrameCount && framesOk; ++f) {
+    const double duty = 0.5 + 0.49 * static_cast<double>(f) /
+                                  static_cast<double>(kCtPwmFrameCount - 1);
+    const std::size_t high = static_cast<std::size_t>(
+        std::llround(static_cast<double>(kCtPwmLoopSamples) * duty));
+    for (std::size_t i = 0; i < kCtPwmLoopSamples; ++i) {
+      pwmPcm[kCtPwmAttackSamples + i] = i < high ? kCtPwmAmplitude : 0;
+    }
+    const AdpcmStream encoded = encodeSpuAdpcm(pwmPcm, static_cast<std::int64_t>(kCtPwmAttackSamples));
+    if (!encoded.looped || encoded.loopBlock != 1u || encoded.blocks.empty() ||
+        encoded.blocks.size() % 16u != 0u ||
+        (pwmBlockCount != 0u && encoded.blocks.size() != pwmBlockCount)) {
+      framesOk = false;
+      break;
+    }
+    pwmBlockCount = encoded.blocks.size();
+    frames.push_back(encoded.blocks);
+  }
+  if (!framesOk || frames.size() < 2u || pwmBlockCount != 5u * 16u) return out;
+  AkaoArticulation art;
+  art.spuStart = cursor;
+  art.spuLoop = cursor + 16u;  // block 1: the loop, not the silent attack block
+  art.sourceBrrBytes = sourceBrrBytes;
+  art.sourceBrrOffset = sourceBrrOffset;
+  art.sourceBrrLoop = 9u;
+  art.sourceDirSlot = 16u;
+  const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+  art.adsrFields = neutral;
+  art.adsr = adsrFromFields(neutral.data());
+  const RateTuningShift shift = rateTuningShift(static_cast<double>(kCtPwmRateHz));
+  art.unityKey = 72 - shift.semitones;
+  art.fineTuneCents = shift.cents;
+  art.storedRateHz = static_cast<std::uint32_t>(kCtPwmRateHz);
+  bank.samples.insert(bank.samples.end(), frames.front().begin(), frames.front().end());
+  bank.articulations.push_back(art);
+  bank.articulationNames.emplace_back("PWM pulse (instrument 16)");
+  out.appended = true;
+  out.frames = frames.size();
+  bank.pwmPulse = AkaoBank::PwmPulse{cursor, cursor + 16u, 16u, 1.15, std::move(frames)};
+  cursor += static_cast<std::uint32_t>(pwmBlockCount);
+  return out;
+}
+
 }  // namespace
 
 std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::uint8_t> rom,
@@ -370,144 +623,32 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
       }
     }
 
-    // ---- THE ENCODE. THE SAME TWO ROUTES THE PER-GAME BUILDERS USE, in the same order ------------------
+    // ---- THE TRANSCODE ----------------------------------------------------------------------------------
     //
-    // Loop solved exactly (both ends on the 28-sample grid, the rate as the dependent variable) when the
-    // geometry allows it; otherwise the older snapped-and-corrected route, which is a fallback rather than a
-    // preference: it trades a phase snap for up to a few tens of cents of pitch correction. A one-shot is
-    // encoded at the cartridge's own rate and the rate offset goes into `unityKey`/`fineTuneCents`, which is
-    // FF6's and FF5's measured rule and needs no resampling at all.
-    std::size_t startSample = sourceLoop;
-    std::vector<std::int16_t> extended;
-    const std::int16_t* encodeData = source.data();
-    std::size_t encodeCount = source.size();
-    double storedRate = kAutoCartridgeRate;
-    std::size_t loopBlock = 0;
-    int loopPitchCorrectionCents = 0;
-    bool planned = false;
-    ExactLoopPlan usedPlan;
-    if (isLooped && sourceLoop < source.size()) {
-      const std::size_t body = source.size() - sourceLoop;
-      // THE PERIOD IS MEASURED, so the solver's splice menu is whole periods of the material rather than only
-      // copy boundaries (see `planExactLoop`: on a long body the copy-only menu needs an 8x extension).
-      const std::size_t period = measureLoopPeriodSource(source.subspan(sourceLoop));
-      // RECORDED LOOPS KEEP THEIR START (see planExactLoop's `keepLoopStart`): the snapshot directory is the
-      // game's own loop, and the solver's later-period alternatives would delay CT's 3-block SFX loops from
-      // 1.5 ms to ~10.5 ms -- the user's "none of the imported samples are looping correctly".
-      const bool keepLoopStart = record.loopIsRecorded != 0;
-      const ExactLoopPlan plan = planExactLoop(source.size(), sourceLoop,
-                                               static_cast<double>(period), kAutoCartridgeRate,
-                                               kAutoLoopRateMin, kAutoLoopRateMax, kAutoLoopMaxCopies,
-                                               keepLoopStart);
-      if (plan.solved) {
-        planned = true;
-        usedPlan = plan;
-        ++exactSolved;
-        storedRate = plan.rate;
-        // THE WHOLE SOURCE, then `copies` whole bodies appended. `startSource` indexes THIS array, so it must
-        // be built exactly as the plan assumed (docs/49 section 16.2 records the subagent that resampled from
-        // the start onward instead and lost the flute's attack).
-        extended.reserve(source.size() + plan.copies * body);
-        extended.assign(source.begin(), source.end());
-        for (std::size_t copy = 0; copy < plan.copies; ++copy) {
-          extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
-                          source.end());
-        }
-        startSample = plan.startSource;
-        encodeData = extended.data();
-        encodeCount = extended.size();
-        if (plan.startOutput % kPsxSamplesPerBlock != 0 || plan.outputSamples % kPsxSamplesPerBlock != 0) {
-          if (detail != nullptr) {
-            *detail = "auto bank: a solved loop does not land on the 28-sample grid (an internal contradiction), "
-                      "so no bank was built rather than one with a click";
-          }
-          return nullptr;
-        }
-      }
-    }
-
-    std::vector<std::int16_t> resampled;
-    if (isLooped && planned) {
-      const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
-      resampled = resamplePcm(encodeSource, kAutoCartridgeRate, storedRate,
-                              static_cast<std::int64_t>(startSample), true);
-      // THE PLAN'S GUARANTEE, CHECKED RATHER THAN ASSUMED (the same acceptance criteria as the per-game
-      // builders): the resampler's rounding and the encoder's blocking are the two places exactness is lost.
-      //
-      // THE ONE EXCEPTION IS THE RESAMPLER'S OWN `ceil`, and it is handled rather than refused: `resamplePcm`
-      // computes `ceil(length * toRate/fromRate)` in FLOATING POINT, so a length the plan establishes is an
-      // exact whole number can come out one sample over and be padded to a whole extra block. Left alone that
-      // block would LENGTHEN the loop by 28 samples past the grid the rate was solved for -- the exactness the
-      // plan exists for, lost to a rounding mode. So an overhang of at most one block is trimmed back to the
-      // plan's length (the trimmed samples are the loop's own continuation, computed, not silence), and any
-      // other mismatch still refuses the bank.
-      if (resampled.size() < usedPlan.outputSamples ||
-          resampled.size() - usedPlan.outputSamples > chip::spu::kSamplesPerBlock) {
-        if (detail != nullptr) {
-          *detail = "auto bank: a solved loop's encoded length does not match the plan (" +
-                    std::to_string(resampled.size()) + " vs " + std::to_string(usedPlan.outputSamples) +
-                    "), so no bank was built rather than one whose loop is not the one solved for";
-        }
-        return nullptr;
-      }
-      resampled.resize(usedPlan.outputSamples);
-      loopBlock = usedPlan.startOutput / chip::spu::kSamplesPerBlock;
-    } else if (isLooped) {
-      // ---- THE FALLBACK: RESAMPLE TO 44100 AND SNAP THE LOOP TO A BLOCK, PAYING IN CENTS --------------
-      //
-      // This is the pipeline the per-game builders used before the exact solve, kept because refusing the
-      // whole bank over one awkward loop would cost the user every sample in the game. The measured price is
-      // reported: `loopPitchCorrectionCents` is the length error the snap introduced, cancelled on the
-      // articulation the way the FF4 builder does it (`row.loopPitchCorrectionCents`'s comment).
-      const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
-      storedRate = kAutoSourceRate;
-      resampled = resamplePcm(encodeSource, kAutoCartridgeRate, storedRate,
-                              static_cast<std::int64_t>(sourceLoop), true);
-      if (resampled.empty()) {
-        ++excludedUnusable;
-        continue;
-      }
-      const double ratio = storedRate / kAutoCartridgeRate;
-      const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
-      const std::size_t outLoop = static_cast<std::size_t>(std::llround(
-          static_cast<double>(sourceLoop) * ratio));
-      loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
-      if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
-      const std::size_t ideal = static_cast<std::size_t>(std::llround(
-          static_cast<double>(encodeCount - sourceLoop) * ratio));
-      const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
-      if (ideal > 0 && actual > 0) {
-        loopPitchCorrectionCents =
-            -static_cast<int>(std::llround(1200.0 * std::log2(
-                static_cast<double>(ideal) / static_cast<double>(actual))));
-      }
-      ++fallbackSolved;
-    } else {
-      resampled.assign(source.begin(), source.end());
-      resampled.resize(
-          ((resampled.size() + chip::spu::kSamplesPerBlock - 1) / chip::spu::kSamplesPerBlock) *
-              chip::spu::kSamplesPerBlock,
-          0);
-      storedRate = kAutoCartridgeRate;
-    }
-    if (resampled.empty()) {
-      ++excludedUnusable;
-      continue;
-    }
-
-    const AdpcmStream encoded = encodeSpuAdpcm(
-        resampled, isLooped ? static_cast<std::int64_t>(loopBlock * chip::spu::kSamplesPerBlock) : -1);
-    if (encoded.blocks.empty()) {
-      ++excludedUnusable;
-      continue;
-    }
-    if (isLooped && encoded.loopBlock != loopBlock) {
-      if (detail != nullptr) {
-        *detail = "auto bank: the encoder moved a loop start off the block the plan put it on, so no bank was "
-                  "built rather than one whose loop address and data disagree";
-      }
+    // ONE PIPELINE FOR BOTH ROUTES: the loop decision above is the only input that differs, and
+    // `transcodeSnesBrrSample` owns the loop solve/resample/encode from there on (see its comment). The
+    // eponymous function is also what the CT ROM slot bank calls, which is what makes a matched song's ROM
+    // bank and `.spc` bank the same rows.
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, record.loopIsRecorded != 0);
+    if (transcoded.status == SnesTranscodeStatus::fatal) {
+      if (detail != nullptr) *detail = "auto bank: " + transcoded.error;
       return nullptr;
     }
+    if (transcoded.status == SnesTranscodeStatus::unusable) {
+      ++excludedUnusable;
+      continue;
+    }
+    if (isLooped) {
+      if (transcoded.exactPlan) {
+        ++exactSolved;
+      } else {
+        ++fallbackSolved;
+      }
+    }
+    const std::size_t loopBlock = transcoded.loopBlock;
+    const double storedRate = transcoded.storedRateHz;
+    const int loopPitchCorrectionCents = transcoded.loopPitchCorrectionCents;
 
     AkaoArticulation art;
     art.spuStart = cursor;
@@ -564,8 +705,8 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
       }
     }
     bank.articulationNames.push_back(std::move(articulationName));
-    bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
-    cursor += static_cast<std::uint32_t>(encoded.blocks.size());
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
   }
 
   if (bank.articulations.empty() || bank.samples.empty()) {
@@ -758,6 +899,11 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // THE ROW IS THE CAPTURED PULSE, and it is a normal row: export copies its source BRR bytes verbatim, so a
   // SNES/PSX export keeps the captured duty. The PLAYER animates it from the precomputed frames below -- the
   // one place a PWM is synthesised, as the user specified.
+  // ---- THE RESIDENT PWM PULSE (CT's instrument 16) ----------------------------------------------
+  //
+  // The detection is the snapshot's job (this route HAS the DIR and the driver's variable area); the row
+  // construction is `appendCtPwmPulseRow`'s -- the same function the ROM slot bank calls, so the two routes
+  // cannot produce different rows for the same song.
   bool pwmRow = false;
   std::size_t pwmFrames = 0;
   if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
@@ -779,56 +925,10 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       const bool residentPwm = pwmStart >= 0x1000u && pwmStart + walkBytes <= 0x10000u &&
                                walkBytes % 9u == 0 && (walkLast & 3u) == 3u && pwmLoop == pwmStart + 9u;
       if (residentPwm) {
-        constexpr std::size_t kPwmRate = 56000;    // 2 ms loop = 112 samples, exactly four blocks
-        constexpr std::size_t kPwmAttack = 28;     // one silent PSX block, mirroring the source's block 0
-        constexpr std::size_t kPwmLoopSamples = 112;
-        constexpr std::size_t kPwmFrameCount = 33;
-        constexpr std::int16_t kPwmAmplitude = 18000;
-        std::vector<std::int16_t> pwmPcm(kPwmAttack + kPwmLoopSamples, 0);
-        std::vector<std::vector<std::uint8_t>> frames;
-        bool framesOk = true;
-        std::size_t pwmBlockCount = 0;
-        for (std::size_t f = 0; f < kPwmFrameCount && framesOk; ++f) {
-          const double duty = 0.5 + 0.49 * static_cast<double>(f) /
-                                        static_cast<double>(kPwmFrameCount - 1);
-          const std::size_t high = static_cast<std::size_t>(
-              std::llround(static_cast<double>(kPwmLoopSamples) * duty));
-          for (std::size_t i = 0; i < kPwmLoopSamples; ++i) {
-            pwmPcm[kPwmAttack + i] = i < high ? kPwmAmplitude : 0;
-          }
-          const AdpcmStream encoded = encodeSpuAdpcm(pwmPcm, static_cast<std::int64_t>(kPwmAttack));
-          if (!encoded.looped || encoded.loopBlock != 1u || encoded.blocks.empty() ||
-              encoded.blocks.size() % 16u != 0u ||
-              (pwmBlockCount != 0u && encoded.blocks.size() != pwmBlockCount)) {
-            framesOk = false;
-            break;
-          }
-          pwmBlockCount = encoded.blocks.size();
-          frames.push_back(encoded.blocks);
-        }
-        if (framesOk && frames.size() >= 2u && pwmBlockCount == 5u * 16u) {
-          AkaoArticulation art;
-          art.spuStart = cursor;
-          art.spuLoop = cursor + 16u;          // block 1: the loop, not the silent attack block
-          art.sourceBrrBytes = walkBytes;
-          art.sourceBrrOffset = pwmStart + 0x100u;  // the .spc file offset (container header included)
-          art.sourceBrrLoop = 9u;
-          art.sourceDirSlot = 16u;
-          const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
-          art.adsrFields = neutral;
-          art.adsr = adsrFromFields(neutral.data());
-          const RateTuningShift shift = rateTuningShift(static_cast<double>(kPwmRate));
-          art.unityKey = 72 - shift.semitones;
-          art.fineTuneCents = shift.cents;
-          art.storedRateHz = kPwmRate;
-          bank.samples.insert(bank.samples.end(), frames.front().begin(), frames.front().end());
-          bank.articulations.push_back(art);
-          bank.articulationNames.emplace_back("PWM pulse (instrument 16)");
-          pwmRow = true;
-          pwmFrames = frames.size();
-          bank.pwmPulse = AkaoBank::PwmPulse{cursor, cursor + 16u, 16u, 1.15, std::move(frames)};
-          cursor += static_cast<std::uint32_t>(pwmBlockCount);
-        }
+        // The row itself is built by the shared helper; only the source offset is this route's to name.
+        const CtPwmPulseRow row = appendCtPwmPulseRow(bank, cursor, pwmStart + 0x100u, walkBytes);
+        pwmRow = row.appended;
+        pwmFrames = row.frames;
       }
     }
   }
