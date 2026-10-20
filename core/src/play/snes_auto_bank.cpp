@@ -641,8 +641,10 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                pieces.end());
 
   const auto probe = snes::probeFf6SpcAram(parsed.value.aram());
-  const bool ct = probe.variant == snes::Ff6Variant::ChronoTrigger;
-  const std::uint32_t tuningAt = ct ? probe.tuningTableAram : 0;
+  // THE GAME'S OWN PER-SLOT TUNING, when the probe located the driver's table: FF6's at $1A00 and
+  // Chrono Trigger's at $1F00 are both read by the same finder (the loader shapes differ only in their
+  // destinations), so the same law applies to both variants.
+  const std::uint32_t tuningAt = probe.tuningTableAram;
   const std::span<const std::uint8_t> aram = parsed.value.aram();
 
   AkaoBank bank;

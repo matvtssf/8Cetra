@@ -90,15 +90,14 @@ struct Ff6AramProbe {
   // sequence-init immediate reads song base $2024 (header $2000), measured in all 92 rips.
   std::uint16_t headerAram = 0;
   std::uint16_t trackRegionAram = 0;
-  // WHERE THE DRIVER'S PER-SLOT TUNING TABLE IS, for a CT snapshot (0 when not located / for FF6).
+  // WHERE THE DRIVER'S PER-SLOT TUNING TABLE IS (0 when the instrument loader could not be located).
   //
   // A V4 driver loads one two-byte tuning word per sample slot and multiplies the note's pitch by
   // `1 + word/65536`; the bank's unity key follows from that word (`snesTuningKeyForWord`, base key 69).
-  // FF6's table is at ARAM `$1A00` and the project reads it from the cartridge's snapshot corpus
-  // (`ff6_tuning_generated.h`); CT's is at ARAM `$1F00`, reached from its instrument loader at ARAM
-  // `$1AD2` (all 92 CT `.spc` rips in this tree put the loader there or $18 lower and the table at
-  // $1F00). The address is READ from the loader's immediate rather than hard-coded, because the `$18`
-  // shift in one rip shows the driver image can move.
+  // FF6's table is at ARAM `$1A00` and the project already knows its contents from the cartridge's
+  // snapshot corpus (`ff6_tuning_generated.h`); CT's is at ARAM `$1F00`. Both are read from the same
+  // instrument-loader shape (they differ only in destination pages), and the address is READ from the
+  // loader's immediate rather than hard-coded, because one CT rip's driver image sits `$18` lower.
   std::uint16_t tuningTableAram = 0;
   // The header's own fields: D (the track region address), E (the end address), and the eight pointers.
   std::uint16_t trackRegionAddr = 0;

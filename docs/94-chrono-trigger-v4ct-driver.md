@@ -98,6 +98,13 @@ gives a pitch scale `1 + low/256 + high/65536`, hence `unityKey = 69 - 12*log2(s
 in cents. The slot bank applies it per row, then folds the row's stored-rate offset exactly as the FF6
 bank does.
 
+THE SAME FINDER SERVES FF6'S SNAPSHOTS, because the two loaders differ only in their destination pages
+(FF6's word/ADSR pages are ARAM `$1A00`/`$1A80`; CT's are `$1F00`/`$1F80`). So the `.spc` route's V4
+branch also opens a bare FF6 snapshot, with `PROGRAM == SLOT` and its own tuning: `316 The Prelude.spc`
+opens as 8 tracks / 13-articulation slot bank with **13/13 rows tuned from ARAM `$1A00`**, which is the
+same per-slot table `ff6_tuning_generated.h` records for the cartridge. That is a by-product of the CT
+work rather than its target, and it is reported by the same `spc-bank:` line.
+
 ## 3. Implementation
 
 * `Ff6Variant { FinalFantasy6, ChronoTrigger }` is carried by `Ff6DecodeOptions` and recorded on

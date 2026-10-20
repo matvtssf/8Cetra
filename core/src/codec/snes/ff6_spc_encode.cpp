@@ -279,23 +279,22 @@ constexpr std::uint8_t kCtSongInitFollow1 = 0x00;
 constexpr std::uint8_t kCtSongRegionLow = 0x24;  // the immediate's `#$24` is the track region's low byte
 
 // CHRONO TRIGGER'S INSTRUMENT LOADER, which names the per-slot tuning table. The driver copies each
-// slot's two-byte tuning word and two-byte ADSR pair out of ARAM into its per-voice cells; the loader's
-// shape is stable across all 92 rips (only the destination pages differ), and its source immediates are
-// what this searches for:
+// slot's two-byte tuning word and two-byte ADSR pair out of ARAM into its per-voice cells. CT's loader is
+// at ARAM $1AD2 in 91 rips and $1ABA in one; FF6's is at $1505 and puts its word/ADSR pages at $1A00/
+// $1A80 (the table `ff6_tuning_generated.h` was generated from). THE TWO SHAPES SHARE THE READ OFFSETS
+// that matter here -- only the destination immediates differ -- so one finder serves both variants:
 //
 //   1c fd          asl a / mov y,a          (slot -> table index*2)
 //   f6 00 XX       mov a,$XX00+y            (the TUNING table page)
-//   d5 80 YY       mov $YY80+x,a
+//   d5 .. YY       mov $YY..+x,a
 //   f6 01 XX       mov a,$XX01+y
-//   d5 81 YY       mov $YY81+x,a
+//   d5 .. YY       mov $YY..+x,a
 //   f6 80 ZZ       mov a,$ZZ80+y            (the ADSR table page)
-//   d5 40 WW       mov $WW40+x,a
+//   d5 .. WW       mov $WW..+x,a
 //   f6 81 ZZ       mov a,$ZZ81+y
-//   d5 41 WW       mov $WW41+x,a
-//   6f             ret
+//   d5 .. WW       mov $WW..+x,a
 //
-// so the tuning table is `readU16(at+3)`. MEASURED over the corpus: found at ARAM $1AD2 in 91 files and
-// $1ABA in one, and the table it names is $1F00 (the ADSR page $1F80) in every one.
+// so the tuning table is `readU16(at+3)` and the ADSR table `readU16(at+15)` in both variants.
 constexpr std::array<std::uint8_t, 4> kCtInstrLoaderPrefix{0x1C, 0xFD, 0xF6, 0x00};
 
 struct CtInstrTables {
@@ -303,16 +302,16 @@ struct CtInstrTables {
   std::uint16_t adsr = 0;
 };
 
-[[nodiscard]] CtInstrTables findCtInstrumentTables(std::span<const std::uint8_t> aram) noexcept {
+[[nodiscard]] CtInstrTables findV4InstrumentTables(std::span<const std::uint8_t> aram) noexcept {
   CtInstrTables tables;
-  if (aram.size() < 27) return tables;
-  for (std::size_t at = 0; at + 27 <= aram.size(); ++at) {
+  if (aram.size() < 24) return tables;
+  for (std::size_t at = 0; at + 24 <= aram.size(); ++at) {
     if (!bytesEqual(aram, at, kCtInstrLoaderPrefix)) continue;
-    if (aram[at + 5] != 0xD5 || aram[at + 6] != 0x80 || aram[at + 8] != 0xF6 ||
-        aram[at + 9] != 0x01 || aram[at + 11] != 0xD5 || aram[at + 12] != 0x81 ||
-        aram[at + 14] != 0xF6 || aram[at + 15] != 0x80 || aram[at + 17] != 0xD5 ||
-        aram[at + 18] != 0x40 || aram[at + 20] != 0xF6 || aram[at + 21] != 0x81 ||
-        aram[at + 23] != 0xD5 || aram[at + 24] != 0x41 || aram[at + 26] != 0x6F) {
+    // The COMMON shape: the two ASL/mov pairs and the two `mov a,page+y` pairs. The destination bytes and
+    // the final continuation differ between the variants and are deliberately not tested.
+    if (aram[at + 5] != 0xD5 || aram[at + 8] != 0xF6 || aram[at + 9] != 0x01 ||
+        aram[at + 11] != 0xD5 || aram[at + 14] != 0xF6 || aram[at + 15] != 0x80 ||
+        aram[at + 20] != 0xF6 || aram[at + 21] != 0x81) {
       continue;
     }
     tables.tuning = readU16(aram, at + 3);
@@ -447,11 +446,9 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
   //    `#$24`/`#$1c` at a FIXED address (ARAM $0ACD). Chrono Trigger's says `#$24`/`#$yy` and the corpus
   //    puts the routine at $0C96 or $0C99, so its immediate is SEARCHED for by its own bytes.
   //
-  // AND, FOR CT, THE PER-SLOT TUNING TABLE, from the same driver's instrument loader. The bank builder
-  // uses it to give each slot its pitch instead of the bank's default unity key.
-  if (probe.variant == Ff6Variant::ChronoTrigger) {
-    probe.tuningTableAram = findCtInstrumentTables(aram).tuning;
-  }
+  // AND THE PER-SLOT TUNING TABLE, from the same driver's instrument loader (FF6: $1A00, CT: $1F00). The
+  // bank builder uses it to give each slot its pitch instead of the bank's default unity key.
+  probe.tuningTableAram = findV4InstrumentTables(aram).tuning;
   if (probe.variant == Ff6Variant::FinalFantasy6) {
     if (kSongInitImmediateAram + kSongInitImmediate.size() > aram.size() ||
         !bytesEqual(aram, kSongInitImmediateAram, kSongInitImmediate)) {
