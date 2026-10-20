@@ -436,6 +436,43 @@ std::int32_t clamp16i(std::int32_t value) noexcept {
   return value;
 }
 
+// A BRR block: nine bytes, one header and eight data bytes carrying sixteen four-bit samples.
+constexpr std::size_t kBrrBlockBytes = 9;
+constexpr std::size_t kBrrSamplesPerBlock = 16;
+
+// THE S-DSP'S PREDICTOR, IN ONE PLACE BECAUSE THE ENCODER MUST MINIMIZE THIS EXACT ARITHMETIC.
+//
+// `decodeBrr` below and `encodeBrr` below it call this same function, so the encoder's model of the decoder
+// is the decoder rather than a restatement of it - the class of defect where an encoder optimizes one
+// rounding and the hardware performs another cannot exist here. The formula is the S-DSP's own, quoted
+// from the reference decode (docs/44 section 12 and tools/snes_sample_extract.py): the shifts are on the
+// TWO separate products and the rounding is arithmetic (`>>` of a negative), which is why this is written
+// as the decoder wrote it rather than as a division.
+[[nodiscard]] inline std::int32_t brrPredict(std::int32_t old, std::int32_t older,
+                                             int filter) noexcept {
+  switch (filter) {
+    case 0:
+      return 0;
+    case 1:
+      return old + ((-old) >> 4);
+    case 2:
+      return (old << 1) + ((-((old << 1) + old)) >> 5) - older + (older >> 4);
+    default:
+      return (old << 1) + ((-((old << 1) + (old << 2) + (old << 3))) >> 6) - older +
+             (((older << 1) + older) >> 4);
+  }
+}
+
+// The nibble nearest `residual` at this range's step, ties away from zero, clamped into the four-bit
+// two's-complement range [-8, 7]. Same rule as `quantizeNibble` for the PSX encoder, and the clamp is why
+// the encoder searches the range at all: too coarse a step saturates, too fine a step cannot reach.
+[[nodiscard]] inline std::int32_t quantizeBrrNibble(std::int32_t residual, std::int32_t step) noexcept {
+  std::int32_t n = residual >= 0 ? (residual + step / 2) / step : -((-residual + step / 2) / step);
+  if (n > 7) n = 7;
+  if (n < -8) n = -8;
+  return n;
+}
+
 }  // namespace
 
 BrrStream decodeBrr(std::span<const std::uint8_t> brr) noexcept {
@@ -467,24 +504,9 @@ BrrStream decodeBrr(std::span<const std::uint8_t> brr) noexcept {
         // `(nibble >> 1) << 12`, which is the same substitution written in the sample domain.
         const std::int32_t sample = shift <= 12 ? (nibble << shift) : ((nibble >> 1) << 12);
 
-        std::int32_t value = 0;
-        switch (filter) {
-          case 0:
-            value = sample;
-            break;
-          case 1:
-            value = sample + p1 + ((-p1) >> 4);
-            break;
-          case 2:
-            value = sample + (p1 << 1) + ((-((p1 << 1) + p1)) >> 5) - p2 + (p2 >> 4);
-            break;
-          default:
-            value = sample + (p1 << 1) + ((-((p1 << 1) + (p1 << 2) + (p1 << 3))) >> 6) - p2 +
-                    (((p2 << 1) + p2) >> 4);
-            break;
-        }
+        // THE PREDICTOR IS SHARED WITH THE ENCODER (see `brrPredict`): one expression, two users.
+        const std::int32_t value = clamp16i(sample + brrPredict(p1, p2, filter));
 
-        value = clamp16i(value);
         p2 = p1;
         p1 = value;
         out.pcm.push_back(static_cast<std::int16_t>(value));
@@ -498,6 +520,146 @@ BrrStream decodeBrr(std::span<const std::uint8_t> brr) noexcept {
       break;
     }
   }
+  return out;
+}
+
+// =============================================================================
+// PCM -> BRR (the inverse of `decodeBrr` above)
+// =============================================================================
+//
+// THE SEARCH, AND WHY IT IS CLOSED-LOOP. Per block, for every one of the four filters and thirteen ranges,
+// the samples are quantized greedily against the DECODED history - each sample's prediction comes from the
+// previous samples as this candidate decodes them, clamped to 16 bits, never from the source - and the
+// pair kept is the one whose decoded block has the lowest squared error against the source. That is the
+// same exhaustive construction `encodeSpuAdpcm` uses above; the difference is the block layout and the
+// predictor, and both are the S-DSP's here, so the number minimized is the error the SNES decoder will
+// produce. Greedy within the block is deliberate (see the header's WHAT THIS DOES NOT DO).
+BrrEncodeResult encodeBrr(std::span<const std::int16_t> pcm, std::int64_t loopStartSample, bool looped) {
+  BrrEncodeResult out;
+  out.sourceSamples = pcm.size();
+
+  const std::size_t blockCount = (pcm.size() + kBrrSamplesPerBlock - 1) / kBrrSamplesPerBlock;
+  out.blocks.assign(blockCount * kBrrBlockBytes, 0);
+  out.encodedSamples = blockCount * kBrrSamplesPerBlock;
+  if (blockCount == 0) {
+    // No block exists to carry End or Loop, so a "looped" empty stream would be a claim the format cannot
+    // express. Reported as a one-shot of zero length, which is what the bytes are.
+    return out;
+  }
+
+  // THE LOOP POINT, CLAMPED INTO THE INPUT AND ROUNDED DOWN. Both steps are required by the format: a
+  // repeat address is a block address (16 samples here), and a point at or past the end would address a
+  // block that does not exist. The clamped request is kept because `loopLengthErrorCents` must measure the
+  // SNAP, not an out-of-range request.
+  std::int64_t requestedLoop = 0;
+  if (looped) {
+    requestedLoop = loopStartSample < 0 ? 0 : loopStartSample;
+    if (requestedLoop > static_cast<std::int64_t>(pcm.size()) - 1) {
+      requestedLoop = static_cast<std::int64_t>(pcm.size()) - 1;
+    }
+    const std::size_t loopBlock = static_cast<std::size_t>(requestedLoop) / kBrrSamplesPerBlock;
+    out.looped = true;
+    out.loopBlock = std::min(loopBlock, blockCount - 1);
+    out.loopSample = out.loopBlock * kBrrSamplesPerBlock;
+  }
+
+  std::int32_t old = 0;
+  std::int32_t older = 0;
+
+  for (std::size_t b = 0; b < blockCount; ++b) {
+    std::array<std::int32_t, kBrrSamplesPerBlock> target{};
+    for (std::size_t i = 0; i < kBrrSamplesPerBlock; ++i) {
+      const std::size_t at = b * kBrrSamplesPerBlock + i;
+      target[i] = at < pcm.size() ? static_cast<std::int32_t>(pcm[at]) : 0;
+    }
+
+    double bestError = -1.0;
+    int bestFilter = 0;
+    int bestShift = 0;
+    std::array<std::int32_t, kBrrSamplesPerBlock> bestNibbles{};
+    std::int32_t bestOld = 0;
+    std::int32_t bestOlder = 0;
+
+    for (int filter = 0; filter <= 3; ++filter) {
+      for (int shift = 0; shift <= 12; ++shift) {
+        const std::int32_t step = 1 << shift;
+        std::int32_t o = old;
+        std::int32_t oo = older;
+        double error = 0.0;
+        std::array<std::int32_t, kBrrSamplesPerBlock> nibbles{};
+
+        for (std::size_t i = 0; i < kBrrSamplesPerBlock; ++i) {
+          const std::int32_t prediction = brrPredict(o, oo, filter);
+          const std::int32_t n = quantizeBrrNibble(target[i] - prediction, step);
+          const std::int32_t decoded = clamp16i(prediction + n * step);
+          const double diff = static_cast<double>(decoded - target[i]);
+          error += diff * diff;
+          nibbles[i] = n;
+          oo = o;
+          o = decoded;
+        }
+
+        if (bestError < 0.0 || error < bestError) {
+          bestError = error;
+          bestFilter = filter;
+          bestShift = shift;
+          bestNibbles = nibbles;
+          bestOld = o;
+          bestOlder = oo;
+        }
+      }
+    }
+
+    std::uint8_t* const block = out.blocks.data() + b * kBrrBlockBytes;
+    std::uint8_t flags = 0;
+    if (out.looped && b == out.loopBlock) flags |= 0x02u;  // Loop (the loop-start block)
+    if (b + 1 == blockCount) {
+      // THE LAST BLOCK ALWAYS ENDS THE STREAM. A looped one carries Loop|End (0x03) so the hardware wraps
+      // to the loop address; a one-shot carries End (0x01) with no Loop bit anywhere.
+      flags = static_cast<std::uint8_t>(flags | (out.looped ? 0x03u : 0x01u));
+    }
+    block[0] = static_cast<std::uint8_t>((static_cast<unsigned>(bestShift) << 4) |
+                                         (static_cast<unsigned>(bestFilter) << 2) | flags);
+
+    // HIGH NIBBLE FIRST, matching `decodeBrr` and the reference decoder.
+    for (std::size_t i = 0; i < kBrrSamplesPerBlock; i += 2) {
+      block[1 + i / 2] = static_cast<std::uint8_t>(
+          ((static_cast<unsigned>(bestNibbles[i]) & 0x0Fu) << 4) |
+          (static_cast<unsigned>(bestNibbles[i + 1]) & 0x0Fu));
+    }
+
+    old = bestOld;
+    older = bestOlder;
+  }
+
+  // THE MEASUREMENT. Decode the produced bytes with the real decoder and compare against the input
+  // zero-padded to the encoded length - the same rule the PSX encoder's callers measure by, and the only
+  // claim about this encoder that is about the decoder rather than about itself.
+  const BrrStream roundTrip = decodeBrr(out.blocks);
+  double signal = 0.0;
+  double noise = 0.0;
+  const std::size_t count = std::min(out.encodedSamples, roundTrip.pcm.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    const double reference =
+        i < pcm.size() ? static_cast<double>(pcm[i]) : 0.0;  // the encoder's own zero pad
+    const double error = static_cast<double>(roundTrip.pcm[i]) - reference;
+    signal += reference * reference;
+    noise += error * error;
+  }
+  out.snrDb = noise > 0.0 ? 10.0 * std::log10(signal / noise) : 100.0;
+
+  // THE SNAP'S PITCH CONSEQUENCE, measured over the loop bodies. Both lengths are in the ENCODED domain,
+  // so the zero pad at the end cancels and the only difference left is where the loop start landed: a
+  // loop shortened by the snap plays its material faster, which is a positive-cent error.
+  if (out.looped) {
+    const std::size_t encodedLoop = out.encodedSamples - out.loopSample;
+    const std::size_t idealLoop = out.encodedSamples - static_cast<std::size_t>(requestedLoop);
+    if (encodedLoop > 0 && idealLoop > 0) {
+      out.loopLengthErrorCents =
+          1200.0 * std::log2(static_cast<double>(idealLoop) / static_cast<double>(encodedLoop));
+    }
+  }
+
   return out;
 }
 

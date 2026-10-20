@@ -150,6 +150,19 @@ struct OutputRequest {
   // slots the model names, not which driver wrote it, and the two could differ for a re-imported document.
   // Empty means the source driver id is used.
   std::string sourceGameId;
+  // PS1 -> SNES CONVERT: encode the USED SOURCE samples as BRR into the target snapshot.
+  //
+  // The user's rule for a PlayStation source (2026-10-19): FF7/8/9 -> FF4/5/6 must play and export the
+  // SOURCE song's own samples, converted from the PS1 ADPCM to BRR - the exported `.spc` carries ONLY the
+  // samples the song uses, never the target game's library, and every emitted ProgramChange operand must
+  // address a slot the encoder wrote. When this is set the SNES writers run
+  // `play::transcodePs1SamplesToBrr` on the BAKED model: the used source articulations are decoded
+  // (`decodeSpuAdpcm`), resampled to 32 kHz, encoded BRR (`encodeBrr`), placed in the target base
+  // snapshot's free ARAM, the target S-DSP directory is re-pointed at them, every other assignable slot is
+  // zeroed, and the writer's program map becomes the transcoder's (see `ps1_sample_transcode.h`). A
+  // transcode that cannot be done FAILS the export with its reason; there is no target-library fallback and
+  // the old "translate model programs onto the target snapshot's own DIR slots" path is not taken.
+  bool transcodeSourceSamples = false;
   // OPTIONAL: THE TARGET'S PROGRAM NUMBER FOR EACH PROGRAM IN THE MODEL. The SNES writers address the
   // base snapshot's OWN sample slots (FF4/FF5's sample-directory id, FF6's SRCN), while an import that
   // went through the mapping modal carries FF7 program numbers. The shell fills this with the reverse of

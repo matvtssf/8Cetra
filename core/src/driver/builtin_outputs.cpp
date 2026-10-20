@@ -20,6 +20,7 @@
 #include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/ps1_sample_transcode.h"
 #include "akseq/play/snes_sample_transplant.h"
 #include "akseq/play/target_bake.h"
 
@@ -339,6 +340,10 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   // is retried with it, so the drum hits land on the game's own kit rows.
   codec::akao::Sequence bakedStorage;
   const codec::akao::Sequence* toWrite = request.sequence;
+  // THE BAKE'S OWN BANK, when it produced one: the FF4 GAIN bake returns a COPY whose articulation records
+  // differ from the input bank's. The PS1 -> SNES transcode must read the same articulations playback/export
+  // just baked, so this is hoisted out of the bake block rather than re-derived from `request.bank`.
+  std::shared_ptr<const play::AkaoBank> bakedBank;
   const auto nonOwning = [](const play::AkaoBank* bank) {
     return std::shared_ptr<const play::AkaoBank>(bank, [](const play::AkaoBank*) {});
   };
@@ -374,6 +379,7 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
       }
       bakedStorage = std::move(baked.sequence);
       toWrite = &bakedStorage;
+      if (baked.bank != nullptr) bakedBank = baked.bank;
     }
   }
 
@@ -404,10 +410,64 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   const auto isSnesDriverId = [](std::string_view id) {
     return id == "ff4" || id == "ff5" || id == "ff6";
   };
+
+  // ---- PS1 -> SNES CONVERT: THE USED SOURCE SAMPLES, ENCODED AS BRR INTO THE TARGET SNAPSHOT --------------
+  //
+  // THE USER'S CONVERSION RULE (2026-10-19): an FF7 song converted to FF4 must play/export "with FF7 SAMPLES
+  // through the FF4 driver" - "the only samples exported to SPC should be the ones used in the song and ONLY
+  // them". So when the caller sets `transcodeSourceSamples`, the exported snapshot carries the USED PS1
+  // samples decoded/resampled/encoded as BRR; it does NOT keep the target game's library, and the legacy
+  // block below (which maps model programs onto the TARGET SNAPSHOT's own DIR slots) must not run.
+  // `play::transcodePs1SamplesToBrr` writes the payloads into free ARAM, re-points the target S-DSP
+  // directory at them, zeroes every other assignable slot, and returns the program map the writer must use.
+  // A transcode that cannot be done FAILS the export with its reason; falling back to the target's samples
+  // is exactly the defect this route exists to prevent.
+  std::vector<std::uint8_t> transcodedBase;  // outlives `baseForWriter` only inside this call
+  bool transcodedNow = false;
+  if (request.transcodeSourceSamples && isSnesDriverId(driverId) &&
+      !isSnesDriverId(request.sourceDriverId)) {
+    // THE BANK THE BAKE PRODUCED IS AUTHORITATIVE when there is one: the FF4 GAIN bake returns a copy whose
+    // articulation records differ from the input bank's while sharing its sample addresses, so the
+    // transcoder must read the BAKED articulations (their spuStart/spuLoop/envelope are what the exported
+    // song plays).
+    const play::AkaoBank* transcodeBank = bakedBank ? bakedBank.get() : request.bank;
+    if (transcodeBank == nullptr || transcodeBank->articulations.empty()) {
+      const std::string reason = std::string(driverId) +
+                                 " output: PS1 -> SNES Convert was requested but no source sample bank was "
+                                 "supplied, so the used PS1 samples cannot be encoded; refusing rather than "
+                                 "writing the target game's samples";
+      result.report.diagnostics.push_back(reason);
+      return {.value = std::move(result),
+              .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    play::Ps1TranscodeOptions transcodeOptions;
+    transcodeOptions.targetDriverId = driverId;
+    transcodeOptions.targetBaseSpc = request.driverBase;
+    transcodeOptions.sourceBank = transcodeBank;
+    transcodeOptions.sequence = toWrite;  // the BAKED model: its ProgramChange operands are what is written
+    transcodeOptions.programMap = request.programMap;
+    constexpr int kMaxSpcTracks = 8;  // the S-DSP's voices, the same bound the writers use
+    transcodeOptions.maxTracks = kMaxSpcTracks;
+    play::Ps1TranscodeResult transcoded = play::transcodePs1SamplesToBrr(transcodeOptions);
+    if (!transcoded.ok()) {
+      const std::string reason = std::string(driverId) + " output: " + transcoded.error;
+      result.report.diagnostics.push_back(reason);
+      return {.value = std::move(result),
+              .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    transcodedBase = std::move(transcoded.baseSpc);
+    for (const std::string& line : transcoded.diagnostics) {
+      result.report.diagnostics.push_back(line);
+    }
+    options.programMap = transcoded.programMap;
+    baseForWriter = std::span<const std::uint8_t>(transcodedBase);
+    transcodedNow = true;
+  }
+
   const bool ps1ToSnesExport =
-      request.sourceSampleImage.empty() && isSnesDriverId(driverId) &&
-      !isSnesDriverId(request.sourceDriverId) && request.bank != nullptr &&
-      !request.bank->articulations.empty();
+      !request.transcodeSourceSamples && request.sourceSampleImage.empty() &&
+      isSnesDriverId(driverId) && !isSnesDriverId(request.sourceDriverId) &&
+      request.bank != nullptr && !request.bank->articulations.empty();
   if (ps1ToSnesExport) {
     constexpr int kMaxSpcTracks = 8;  // the S-DSP's voices, the same bound the writers use
     std::vector<int> programs;
@@ -527,16 +587,20 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
     result.report.diagnostics.push_back(line);
   }
   // Honest wording about the samples: a transplanted export did NOT keep the base's bank, it replaced the
-  // target's own song bank with the SOURCE game's used samples; the plain path did keep it.
+  // target's own song bank with the SOURCE game's used samples; the PS1 -> SNES Convert route replaced it
+  // with the used PS1 samples encoded as BRR; the plain path did keep it.
   const bool transplantedNow = crossSnesExport || sameGameRomExport;
+  const char* samplesLine =
+      transplantedNow
+          ? "driver kept; samples transplanted from the source game's image"
+          : transcodedNow
+                ? "driver kept; used PS1 samples decoded, resampled and encoded as BRR into the snapshot"
+                : "driver and samples kept";
   result.report.diagnostics.push_back(
       std::string(driverId) + " snapshot: " + std::to_string(exported.value.tracksWritten) +
       " track(s), " + std::to_string(exported.value.notesWritten) + " note(s), " +
       std::to_string(result.bytes.size()) + " byte(s), built on the " +
-      std::to_string(request.driverBase.size()) + "-byte unedited snapshot (" +
-      (transplantedNow ? "driver kept; samples transplanted from the source game's image"
-                       : "driver and samples kept") +
-      ")");
+      std::to_string(request.driverBase.size()) + "-byte unedited snapshot (" + samplesLine + ")");
   return {.value = std::move(result), .error = {}};
 }
 

@@ -40,6 +40,7 @@
 #include "target_bake_internal.h"
 
 #include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod (the model's period -> BPM law)
+#include "akseq/codec/snes/snes_conversion_table.h"  // THE GAIN <-> PSX ADSR conversion matrix
 #include "akseq/play/player.h"              // lfoRateHzForCode: the model's tremolo rate law
 
 #include <algorithm>
@@ -47,7 +48,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -59,73 +59,23 @@ namespace {
 
 // FF4's `$DD GainRelease` indexes the driver's release table at $18C0 = 0xA0..0xB7: rates 0..23. A rate
 // above 23 has no way into an FF4 sequence, so every derived rate is clamped here (and the clamp is
-// reported with the instrument).
-constexpr int kMaxFf4GainRate = 23;
+// reported with the instrument). THE CEILING IS THE CONVERSION MATRIX'S, so the bake and the FF4 bank
+// builder clamp to the same number rather than to two literals.
 // docs/45 Section 4.2: the driver's instant-to-GAIN level program (the shortest one). The bake does not
 // have to write it (the model's own $DC/volume events are the sequence's business), but it names the
 // mechanism in the diagnostics.
-// The GAIN -> PlayStation sustain-rate fit the FF4 bank builder uses (`ff4InstrumentAdsrFields`): the
-// values are the converter's fitted table (akao_snes_v1.cpp's private `kPsxSustainRateForGainRate`), and
-// the four anchors the bank builder documents (rate 3 -> 73, 10 -> 60, 13 -> 56, 17 -> 54) are exactly
-// this table's entries. Copied here because the bake needs the inverse direction too and that fit is not
-// exposed; if the converter's fit changes, this table and `ff4InstrumentAdsrFields` move together.
-constexpr std::array<std::uint8_t, 32> kPsxSustainRateForGainRate = {
-    127, 79, 76, 73, 75, 68, 69, 71, 64, 66, 60, 62, 63, 56, 58, 59,
-    52,  54, 55, 48, 49, 51, 44, 46, 40, 40, 43, 36, 37, 39, 34, 29};
+//
+// THE TWO INVERSE FITS AND THE PS1 -> GAIN REDUCTION ALL COME FROM `snes_conversion_table.h`. This file
+// used to carry its own 32-entry copy of the GAIN-rate -> sustain-rate fit and a private measured-time
+// decay-field inverse; that copy is exactly the hardcoding the user's 2026-10-19 requirement removes,
+// because adjusting the matrix then would not have moved this driver. There is NO fit below: only the
+// per-instrument envelope shape the bake writes.
 
 // The model's own LFO clock is the FF7 player's; tremolo baking only needs the resulting Hz.
 constexpr int kTremoloVolumeEventCap = 4096;
 
-int clampGainRate(int rate) { return std::clamp(rate, 0, kMaxFf4GainRate); }
-
-// The measured-time inverse of `psxDecayFieldForGainRate`: the GAIN rate whose measured time to -60 dB is
-// nearest, proportionally, to the PSX decay field's measured time. Both sides are the project's measured
-// laws (`akao_bank.h`), so this is the same fit the converter made, read backwards.
-int gainRateForDecayField(int decayField) {
-  const double psxMs = ff4DecayToSilenceMs(0, static_cast<unsigned>(std::clamp(decayField, 0, 15)));
-  if (!(psxMs > 0.0)) return 0;
-  int best = 1;
-  double bestError = std::numeric_limits<double>::infinity();
-  for (int rate = 1; rate <= kMaxFf4GainRate; ++rate) {
-    const double error = std::fabs(std::log(ff4GainDecayToSilenceMs(static_cast<unsigned>(rate)) / psxMs));
-    if (error < bestError) {
-      bestError = error;
-      best = rate;
-    }
-  }
-  return best;
-}
-
-// The inverse of the GAIN -> PSX sustain-rate fit above: exact when the value is one of the table's, and
-// nearest otherwise. The table's rate 24/25 collision (both 40) picks the lower rate, as the forward fit
-// cannot distinguish them.
-int gainRateForSustainRate(int sustainRate) {
-  const int wanted = sustainRate & 0x7F;
-  for (int rate = 0; rate < static_cast<int>(kPsxSustainRateForGainRate.size()); ++rate) {
-    if (kPsxSustainRateForGainRate[static_cast<std::size_t>(rate)] == wanted) return clampGainRate(rate);
-  }
-  int best = 0;
-  int bestDiff = 0x7FFFFFFF;
-  for (int rate = 0; rate < static_cast<int>(kPsxSustainRateForGainRate.size()); ++rate) {
-    const int diff =
-        std::abs(static_cast<int>(kPsxSustainRateForGainRate[static_cast<std::size_t>(rate)]) - wanted);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      best = rate;
-    }
-  }
-  return clampGainRate(best);
-}
-
-// The GAIN rate an 8-field AKAO envelope corresponds to, in the project's FF4 encoding: a 100%-sustain
-// hold is rate 0 (FF4's infinite hold); otherwise the sustain stage's rate is the bank's own encoding of
-// the GAIN rate, and a missing sustain stage falls back to the decay stage's measured time.
-int envelopeGainRate(const std::array<std::uint8_t, 8>& fields) {
-  const int sustainLevel = fields[2] & 0x0F;
-  const int sustainRate = fields[3] & 0x7F;
-  if (sustainLevel == 0x0F && sustainRate == 0x7F) return 0;  // hold: no decay at all
-  if (sustainRate != 0x7F) return gainRateForSustainRate(sustainRate);
-  return gainRateForDecayField(fields[1] & 0x0F);
+int clampGainRate(int rate) {
+  return std::clamp(rate, 0, codec::snes::kFf4MaxGainRate);
 }
 
 // ---- per-instrument folded ADSR overrides ------------------------------------------------------------
@@ -140,26 +90,30 @@ struct FoldedAdsr {
 };
 
 // The GAIN rate an articulation's folded model envelope asks for, or -1 when the overrides carry no
-// decay/sustain shape (only an attack, which FF4 cannot vary anyway).
+// decay/sustain shape (only an attack, which FF4 cannot vary anyway). The two inverses are the conversion
+// matrix's, so a model override and a bank field are read by the same code the FF4 export uses.
 int foldedGainRate(const FoldedAdsr& folded) {
   if (folded.holdMode) return 0;
-  if (folded.hasLevel && folded.sustainLevel == 0x0F && folded.hasRate && folded.sustainRate == 0x7F) {
-    return 0;
+  if (folded.hasLevel && folded.sustainLevel == codec::snes::kPsxSustainLevelFull && folded.hasRate &&
+      folded.sustainRate == codec::snes::kPsxSustainRateHold) {
+    return 0;  // 100% sustain + "never ticks": the S-DSP GAIN hold
   }
-  if (folded.hasRate && folded.sustainRate != 0x7F) return gainRateForSustainRate(folded.sustainRate);
-  if (folded.hasDecay) return gainRateForDecayField(folded.decayField);
-  if (folded.hasLevel && folded.sustainLevel == 0x0F) return 0;
+  if (folded.hasRate && folded.sustainRate != codec::snes::kPsxSustainRateHold) {
+    return static_cast<int>(codec::snes::gainRateForPsxSustainRate(folded.sustainRate));
+  }
+  if (folded.hasDecay) return codec::snes::gainRateForPsxDecayField(folded.decayField);
+  if (folded.hasLevel && folded.sustainLevel == codec::snes::kPsxSustainLevelFull) return 0;
   return -1;
 }
 
-// The FF4 target envelope for a GAIN rate: the FF4 bank's own shape (`ff4InstrumentAdsrFields`), with the
-// sustain-segment rate derived from the GAIN rate and the FF4 quick-cut release. Attack is FF4's instant
-// one by construction.
+// The FF4 target envelope for a GAIN rate: the FF4 bank's own shape (`ff4AdsrFields`), with the sustain
+// segment's RATE AND MODE derived from the GAIN rate with the conversion matrix (the FF4 bank builder writes
+// the same pair from the same table). Attack and the quick-cut release are FF4's fixed ones by construction.
 std::array<std::uint8_t, 8> ff4GainEnvelopeFields(int gainRate) {
   std::array<std::uint8_t, 8> fields = ff4AdsrFields();
-  const int rate = clampGainRate(gainRate);
-  fields[3] = kPsxSustainRateForGainRate[static_cast<std::size_t>(rate)];
-  fields[6] = rate == 0 ? 0x01 : 0x06;  // hold vs exponential decrease (ff4InstrumentAdsrFields's modes)
+  const unsigned rate = static_cast<unsigned>(clampGainRate(gainRate));
+  fields[3] = codec::snes::psxSustainRateForGainRate(rate);
+  fields[6] = codec::snes::psxSustainModeForGainRate(rate);
   return fields;
 }
 
@@ -174,7 +128,12 @@ std::shared_ptr<const AkaoBank> bakeBankEnvelopes(const AkaoBank& source,
   for (std::size_t articulation = 0; articulation < baked->articulations.size(); ++articulation) {
     AkaoArticulation& row = baked->articulations[articulation];
     const std::array<std::uint8_t, 8> before = row.adsrFields;
-    int gainRate = envelopeGainRate(before);
+    // THE PS1 -> GAIN REDUCTION IS THE MATRIX'S (`gainRateForPsxAdsr`), not an ad-hoc read of the two
+    // fields: the fit is the same one the FF4 bank builder writes in the other direction, and the reduction
+    // returns what it folded (a non-instant attack, a sustain floor below 100%) so the diagnostic below can
+    // report the cost instead of asserting parity for every source.
+    const codec::snes::PsxAdsrGainRate derived = codec::snes::gainRateForPsxAdsr(before);
+    int gainRate = derived.gainRate;
     const auto found = folded.find(articulation);
     if (found != folded.end()) {
       const int foldedRate = foldedGainRate(found->second);
@@ -186,12 +145,22 @@ std::shared_ptr<const AkaoBank> bakeBankEnvelopes(const AkaoBank& source,
     row.adsrFields = after;
     row.adsr = adsrFromFields(after.data());
     ++approximated;
-    report.diagnostics.push_back(
+    std::string description =
         "instrument '" + baked->nameForArticulation(articulation) +
         "': GAIN envelope approximated as ADSR from docs/45 rates (GAIN rate " + std::to_string(gainRate) +
         " -> sustain rate " + std::to_string(static_cast<int>(after[3])) +
         "); the attack is folded to FF4's instant attack and the envelope decays to silence, not to a "
-        "sustain floor");
+        "sustain floor";
+    if (derived.droppedAttack) {
+      description += "; the source attack (rate " + std::to_string(static_cast<int>(before[0])) +
+                     ", mode " + std::to_string(static_cast<int>(before[5])) + ") cannot be carried";
+    }
+    if (derived.sustainLevelFolded) {
+      description += "; the source sustain level " +
+                     std::to_string(static_cast<int>(before[2] & 0x0F)) +
+                     " is folded into the decay-to-silence shape";
+    }
+    report.diagnostics.push_back(std::move(description));
   }
   // The collections' own articulation lists are the same rows by absolute id (docs/12 / AkaoBank::find).
   for (AkaoSampleCollection& collection : baked->collections) {

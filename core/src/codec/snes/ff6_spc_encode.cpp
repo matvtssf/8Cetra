@@ -1426,6 +1426,10 @@ struct EncodedSong {
   std::vector<TrackEncoding> tracks;
   std::vector<std::uint32_t> trackBase;
   std::uint32_t span = 0;
+  // A MODEL JUMP WHOSE DESTINATION LEAVES ITS OWN TRACK, redirected to the track's own start: the only
+  // in-track back-edge FF6 can express (see the patching loop in `layoutSong`). Counted so the export
+  // report names the conversion instead of leaving it to be discovered by ear.
+  std::uint32_t crossTrackJumpsRedirected = 0;
 };
 
 // THE LAYOUT: translate, RESOLVE, place, then patch the destinations that name a model event. The
@@ -1517,6 +1521,10 @@ base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite
   }
 
   for (int t = 0; t < tracksToWrite; ++t) {
+    // THE TRACK'S OWN BYTE RANGE, for the cross-track check below.
+    std::uint32_t trackLength = 0;
+    for (const EmitItem& item : out.tracks[static_cast<std::size_t>(t)].items) trackLength += item.length;
+    const std::uint32_t trackBase = out.trackBase[static_cast<std::size_t>(t)];
     for (EmitItem& item : out.tracks[static_cast<std::size_t>(t)].items) {
       if (!item.hasDestination) continue;
       const auto target = labels.find(item.destinationModelOffset);
@@ -1527,8 +1535,30 @@ base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite
                 std::to_string(item.destinationModelOffset) +
                 ") does not correspond to an encoded event, so the V4 stream cannot express it");
       }
-      const std::uint32_t pointer =
-          (static_cast<std::uint32_t>(trackRegionAddr) + target->second) & 0xFFFFu;
+      // A MODEL JUMP THAT LEAVES ITS OWN TRACK BECOMES THIS TRACK'S OWN LOOP POINT.
+      //
+      // MEASURED DEFECT THIS FIXES (2026-10-19, FF7 999 Unused -> ff6): the FF7-shaped model's loop is an
+      // `0xEE Jump` whose `target` is an ABSOLUTE offset in the SOURCE sequence image. For 999 Unused all
+      // eight tracks jump to the SONG-START region (targets 11..44, while the eight track starts are 40,
+      // 201, 344, ...), so the label table - keyed by model event offset across ALL tracks - resolved them
+      // to events in track 0. The written `$F6` therefore pointed into ANOTHER TRACK's bytes: the V4 driver
+      // (and this project's own `decodeFf6SpcToFf7`) then reads the neighbour's stream until it happens to
+      // re-reach a visited address, which measured as 633 re-decoded notes against the 551 the sequencer
+      // plays, with per-track counts wrong on tracks 5-8 (e.g. track 7: 1 played, 69 re-decoded).
+      //
+      // FF6 addresses each track separately and its only loop is an in-track `$F6`/`$F5` back-edge, so a
+      // sequence-global jump has exactly one expressible counterpart: the track's own start. That is also
+      // what the FF7 driver's song-global loop means for one channel - play this track again from its
+      // beginning. Cross-track branches are still written when the model genuinely names an event in ANOTHER
+      // track's stream (nothing here invents one), and every redirect is counted in the report.
+      const std::uint32_t destinationLocal = target->second;
+      std::uint32_t pointer = 0;
+      if (destinationLocal < trackBase || destinationLocal >= trackBase + trackLength) {
+        pointer = (static_cast<std::uint32_t>(trackRegionAddr) + trackBase) & 0xFFFFu;
+        ++out.crossTrackJumpsRedirected;
+      } else {
+        pointer = (static_cast<std::uint32_t>(trackRegionAddr) + destinationLocal) & 0xFFFFu;
+      }
       item.bytes[item.destinationAt] = static_cast<std::uint8_t>(pointer & 0xFF);
       item.bytes[item.destinationAt + 1] = static_cast<std::uint8_t>((pointer >> 8) & 0xFF);
     }
@@ -1808,6 +1838,14 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   if (droppedEvents > 0) result.diagnostics.push_back(droppedEventsLine(droppedEvents));
   for (const auto& [what, count] : drops) {
     result.diagnostics.push_back(std::to_string(count) + " x " + what);
+  }
+  if (layout.value.crossTrackJumpsRedirected > 0) {
+    result.diagnostics.push_back(
+        std::to_string(layout.value.crossTrackJumpsRedirected) +
+        " model Jump(s) whose destination leaves their own track were written as that track's own $F6 "
+        "loop: FF6 addresses each track separately, and a destination in another track's bytes makes the "
+        "driver read the neighbour's stream (measured 2026-10-19: 633 re-decoded notes against the 551 "
+        "the sequencer plays)");
   }
   result.diagnostics.push_back(
       "FF6 output: " + std::to_string(tracksToWrite) + " track(s), " +

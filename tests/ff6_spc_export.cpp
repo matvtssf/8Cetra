@@ -844,6 +844,60 @@ int main() {
                   " written track(s))");
         std::printf("  %s: loops %zu of %zu written track(s) re-imported as looping\n",
                     ff7Case.label, rereadLoopedTracks, modelLoopedTracks);
+        // THE LOOP'S DESTINATION MUST STAY INSIDE ITS OWN TRACK. MEASURED DEFECT THIS GATES (2026-10-19):
+        // the FF7-shaped model's loop is an `0xEE Jump` whose target is an ABSOLUTE offset in the SOURCE
+        // sequence image. For a song whose tracks all loop to the song start (FF7 999 Unused: targets
+        // 11..44 while the track starts are 40, 201, 344, ...), the writer's global label table resolved
+        // the target to an event in TRACK 0, so every written `$F6` pointed into ANOTHER track's bytes. The
+        // V4 driver then reads the neighbour's stream until it happens to re-reach a visited address: the
+        // re-import measured 633 notes against the 551 the sequencer plays, with per-track counts wrong on
+        // tracks 5-8 (track 7: 1 played, 69 re-decoded). The fix writes such a jump as the track's OWN
+        // `$F6` loop. The observable is a per-track NOTE COUNT: with the destination inside the track the
+        // re-import returns the same notes per track; a cross-track jump adds another track's notes.
+        const auto notesOnTrack = [](const akseq::codec::akao::Sequence& sequence, std::size_t track) {
+          if (track >= sequence.tracks.size()) return std::size_t{0};
+          std::size_t notes = 0;
+          for (const Event& e : sequence.tracks[track].events) {
+            if (e.category == Category::Note) ++notes;
+          }
+          return notes;
+        };
+        const std::size_t comparedTracks =
+            std::min({reread.value.tracks.size(), ff7Model.tracks.size(),
+                      static_cast<std::size_t>(exported.value.tracksWritten)});
+        // COUNTED LOOPS ARE EXEMPT FROM THE EXACT COUNT. A model `0xC8..0xC9` pair is written as one V4
+        // `$E2`/`$E3` bracket with a pass count, and the decoder expands every pass (`$E2 n` plays the body
+        // n+1 times), so a counted-loop track legitimately re-decodes with MORE notes than the single-pass
+        // model it came from. The cross-track defect this gates is specific to `0xEE`/`$F6` destinations,
+        // whose correct target is an in-track byte; an exact count is the right observable there.
+        const auto trackHasCountedLoop = [](const akseq::codec::akao::Sequence& sequence, std::size_t track) {
+          if (track >= sequence.tracks.size()) return false;
+          for (const Event& e : sequence.tracks[track].events) {
+            if (e.opcode == 0xC8 || e.opcode == 0xC9) return true;
+          }
+          return false;
+        };
+        std::size_t tracksWithExactNotes = 0;
+        std::size_t tracksCompared = 0;
+        std::string countMismatch;
+        for (std::size_t t = 0; t < comparedTracks; ++t) {
+          if (trackHasCountedLoop(ff7Model, t)) continue;
+          ++tracksCompared;
+          const std::size_t model = notesOnTrack(ff7Model, t);
+          const std::size_t back = notesOnTrack(reread.value, t);
+          if (model == back) {
+            ++tracksWithExactNotes;
+          } else if (countMismatch.empty()) {
+            countMismatch = "track " + std::to_string(t + 1) + ": " + std::to_string(model) +
+                            " model note(s), " + std::to_string(back) + " re-decoded";
+          }
+        }
+        Check(tracksWithExactNotes == tracksCompared,
+              std::string(ff7Case.label) +
+                  ": every written track without a counted loop re-decodes with the model's own note "
+                  "count - the loop stays in its own track (" + std::to_string(tracksWithExactNotes) +
+                  " of " + std::to_string(tracksCompared) + ")" +
+                  (countMismatch.empty() ? "" : "; first mismatch: " + countMismatch));
       }
       // THE UNEDITED DRIVER: the driver image and everything else below the song header, and the
       // sample/fill data above both song regions, are the base's byte for byte.

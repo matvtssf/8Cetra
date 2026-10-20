@@ -147,6 +147,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3.h"  // probeFf5Spc: the shared probe's separate FF4 fact
 #include "akseq/codec/snes/reverb_to_echo.h"  // PS1 reverb -> FF4's hardcoded echo (docs/87 section 4)
+#include "akseq/codec/snes/snes_conversion_table.h"  // THE GAIN <-> PSX ADSR conversion matrix
 #include "akseq/play/akao_bank.h"           // the measured PSX release/decay times the bake fits against
 
 #include <algorithm>
@@ -207,7 +208,8 @@ constexpr std::array<double, 32> kGainMeasuredMs = {
 
 // The driver's `$DD` handler indexes the release table at ARAM $18C0, which is `0xA0 .. 0xB7`: rates 0..23.
 // A rate above 23 has no way into the file, so every fit is clamped to this ceiling and a clamp is named.
-constexpr int kMaxGainRate = 23;
+// The ceiling is a fact of the conversion matrix (which also owns the fits that clamp to it), not this file's.
+constexpr int kMaxGainRate = kFf4MaxGainRate;
 
 constexpr int kPsxRateMask = 0x7F;  // the player masks a sustain/release operand with 0x7F
 constexpr int kPsxFieldMask = 0x0F; // and a decay field / sustain level with 0x0F
@@ -247,29 +249,10 @@ std::uint8_t fitGainRateForDecayField(int decayField) {
   return fitGainRateForTimeMs(psxMs);
 }
 
-// 0xB1 sustain rate -> GAIN rate. There is no public function for the PSX sustain segment's time, so this
-// is the inverse of the converter's OWN forward fit (`kPsxSustainRateForGainRate`, private to
-// akakao_snes_v1.cpp). The pairs are copied from that table with the caveat that this is the one duplicated
-// constant in this file; it is used only when the base cannot supply the original `$DD` rate. The forward
-// fit maps rates 24 and 25 both to 40, so the inverse cannot tell those two apart and picks 24.
-constexpr std::array<std::uint8_t, 32> kPsxSustainRateForGainRate = {
-    127, 79, 76, 73, 75, 68, 69, 71, 64, 66, 60, 62, 63, 56, 58, 59,
-    52,  54, 55, 48, 49, 51, 44, 46, 40, 40, 43, 36, 37, 39, 34, 29};
-
-std::uint8_t fitGainRateForSustainRate(int psxSustainRate) {
-  const int wanted = psxSustainRate & kPsxRateMask;
-  int best = 0;
-  int bestDiff = 0x7FFFFFFF;
-  for (int rate = 0; rate < static_cast<int>(kPsxSustainRateForGainRate.size()); ++rate) {
-    const int diff = std::abs(static_cast<int>(kPsxSustainRateForGainRate[static_cast<std::size_t>(rate)]) -
-                              wanted);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      best = rate;
-    }
-  }
-  return static_cast<std::uint8_t>(std::min(best, kMaxGainRate));
-}
+// 0xB1 sustain rate -> GAIN rate. The inverse of the conversion matrix's own GAIN-rate -> PSX sustain-rate
+// fit, read from `snes_conversion_table.h` (this file used to carry a 32-entry copy of that table). It is
+// used only when the base cannot supply the original `$DD` rate. The forward fit maps rates 24 and 25 both
+// to 40, so the inverse cannot tell those two apart; the matrix documents that collision and its clamp.
 
 // =====================================================================================================
 // THE BASE'S `$DC` PRESET TABLE, AND THE CONVERTER'S EXPANSION OF IT
@@ -1251,7 +1234,9 @@ void TrackEncoder::emitBake(const std::vector<akao::Event>& events, std::size_t*
         }
       }
       if (rate < 0) {
-        rate = sustainRate == kPsxRateMask ? 0 : static_cast<int>(fitGainRateForSustainRate(sustainRate));
+        rate = sustainRate == kPsxRateMask
+                   ? 0
+                   : static_cast<int>(gainRateForPsxSustainRate(sustainRate));
         ++ctx_.ddFitted;
       }
       advanceTo(event.tick);
@@ -1345,7 +1330,7 @@ void TrackEncoder::emitBake(const std::vector<akao::Event>& events, std::size_t*
       break;
     case GainStage::Sustain:
       if (sustainRate_ >= 0) {
-        rate = static_cast<int>(fitGainRateForSustainRate(sustainRate_));
+        rate = static_cast<int>(gainRateForPsxSustainRate(sustainRate_));
         why = "from the model's 0xB1 sustain rate (inverse of the converter's own GAIN-to-sustain fit)";
       }
       break;

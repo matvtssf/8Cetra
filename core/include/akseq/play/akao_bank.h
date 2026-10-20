@@ -311,6 +311,60 @@ struct BrrStream {
 // substitution: `(nibble >> 1) << 12`.
 [[nodiscard]] BrrStream decodeBrr(std::span<const std::uint8_t> brr) noexcept;
 
+// =============================================================================
+// THE OTHER DIRECTION: PCM -> BRR, the half a PS1 -> SNES transcode needs
+// =============================================================================
+//
+// `encodeBrr` is the INVERSE of `decodeBrr` above, and it is NOT the PSX encoder: `encodeSpuAdpcm` writes
+// 16-byte PSX blocks (shift and filter in byte 0, 28 samples, flags in byte 1), while this writes the
+// S-DSP's 9-byte blocks (range in bits 7-4 of byte 0, filter in bits 3-2, the two flags in bits 1-0,
+// then 16 four-bit samples, high nibble first). A PS1 -> SNES export needs exactly this direction: the
+// source bank is SPU ADPCM and the target hardware reads BRR.
+//
+// WHY A SEARCH RATHER THAN A FORMULA: a BRR block carries ONE range (0..12) and ONE filter (0..3) for all
+// sixteen samples, and the decoder's predictor is recursive on its own CLAMPED output, so the pair that
+// minimizes the error a listener hears is not computable in closed form. Per block this searches all
+// 4 x 13 pairs, quantizes each sample to the nearest nibble against that pair's predictor output, and
+// keeps the pair with the lowest squared error MEASURED THROUGH THE DECODER'S ARITHMETIC: the predictor is
+// `brrPredict` in the .cpp, the same function `decodeBrr` calls, so the error minimized here is the error
+// the decoder will actually produce. (The same construction as `encodeSpuAdpcm`'s search; the two differ
+// only in block layout and in which decoder they model.)
+//
+// THE ROUND TRIP IS THE MEASUREMENT: `snrDb` is computed by running the produced blocks back through
+// `decodeBrr` and comparing against the zero-padded input. A change that made the encoder look better
+// against the source while decoding worse could not pass the test that reads it. Silence round-trips
+// exactly and reports the 100 dB convention the other measurements in this file use; an EMPTY input is
+// the only case with no measurement (there is nothing to decode) and reports 0.
+//
+// THE LOOP IS SNAPPED AND REPORTED, not silently moved. A repeat address is a block address, so a
+// requested loop start is clamped into the sample and rounded DOWN to 16 samples; `loopLengthErrorCents`
+// is the pitch consequence of that snap (1200*log2(ideal/actual) over the loop bodies, both measured in
+// the ENCODED domain so end padding cannot masquerade as loop error). WHAT THIS DOES NOT DO: no
+// resampling (the caller runs `resamplePcm` first - the target plays 32 kHz), no loop-seam warm-up copy
+// (that is a bank-builder decision; see the FF4 builder's measurement of the predictor history entering
+// the loop), and no lookahead across block boundaries - the search is greedy per block, which is what
+// "closed-loop" means here.
+struct BrrEncodeResult {
+  std::vector<std::uint8_t> blocks;   // 9 bytes per block; 16 samples per block
+  std::size_t sourceSamples = 0;      // PCM samples handed in
+  std::size_t encodedSamples = 0;     // blocks.size()/9*16 - the input zero-padded to whole blocks
+  std::size_t loopBlock = 0;          // block index carrying the loop-start flag (0 for a one-shot)
+  std::size_t loopSample = 0;         // snapped loop start in samples (loopBlock*16)
+  bool looped = false;
+  double snrDb = 0.0;                 // measured by decoding the result with decodeBrr
+  double loopLengthErrorCents = 0.0;  // pitch consequence of the 16-sample snap; 0 for a one-shot
+};
+
+// Encode 32000 Hz PCM to BRR. `pcm` is zero-padded to a whole 16-sample block. For a looped stream the
+// final block carries Loop|End (flags 0x03) and the block at `loopBlock` carries Loop (0x02); a one-shot's
+// final block carries End (0x01) and no Loop bit anywhere. `loopStartSample` is clamped into the input and
+// rounded DOWN to a block boundary; a negative value means "the start" when `looped` (and is ignored for a
+// one-shot). An empty input produces no blocks and reports `looped == false`, because no block exists to
+// carry either flag.
+[[nodiscard]] BrrEncodeResult encodeBrr(std::span<const std::int16_t> pcm,
+                                        std::int64_t loopStartSample = -1,
+                                        bool looped = false);
+
 // The result of encoding one PCM buffer, with the per-block decisions kept so a caller can report
 // which filters the search chose instead of guessing.
 struct AdpcmBlockInfo {

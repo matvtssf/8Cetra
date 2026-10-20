@@ -19,6 +19,7 @@
 
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"  // kFf7DefaultVibrato*: the arrange quad's home
+#include "akseq/codec/snes/snes_conversion_table.h"  // THE GAIN <-> PSX ADSR conversion matrix
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/snes_echo.h"
@@ -636,8 +637,6 @@ constexpr int kAramAddressLimit = 0x10000;
 std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> rom,
                                                  std::span<const std::uint8_t> aram, std::uint8_t operand);
 std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept;
-std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept;
-std::uint8_t psxSustainRateForGainRate(std::uint8_t gainRate) noexcept;
 std::uint8_t ff7VibratoCodeForFf4Rate(std::uint8_t ff4Rate, bool preferMusical = false) noexcept;
 
 // FF7 vibrato shapes:
@@ -1284,25 +1283,30 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
             "carry no 0xA4 and return to their own pitch");
       break;
     case 0xDD: {
-      const std::uint8_t gainRate = args[0] & 0x1Fu;
-      // In FF4, the GAIN envelope is the musical envelope that shapes the note while held.
-      // Sony's architecture maps long musical decay to the Sustain Rate (SR) with 7-bit resolution
-      // and exponential decreasing mode, while bypassing the short 4-bit Decay segment (SL = 15).
-      const std::array<std::uint8_t, 2> envelope{0x0Fu, 0x0Fu};  // decay 15, sustain level 15 (100%)
+      const std::uint8_t gainRate = static_cast<std::uint8_t>(args[0] & 0x1Fu);
+      // In FF4, the GAIN envelope is the musical envelope that shapes the note while held. Sony's
+      // architecture maps long musical decay to the Sustain Rate (SR) with 7-bit resolution and exponential
+      // decreasing mode, while bypassing the short 4-bit Decay segment (SL = 15). The shape and every operand
+      // below come from the conversion matrix (`snes_conversion_table.h`) rather than from this handler, so an
+      // adjustment to the fit moves the import, the export and the PS1 -> FF4 bake together.
+      const std::array<std::uint8_t, 2> envelope{kPsxGainSustainBypassDecayField,
+                                                 kPsxSustainLevelFull};
       pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
       if (gainRate == 0) {
-        // Gain rate 0 holds at full volume forever while active.
-        push1(0xBB, Category::Control, "SustainMode", 0x01);       // hold mode
-        push1(0xB1, Category::Control, "AdsrSustainRate", 0x7F);   // 127 = never ticks
+        // Gain rate 0 holds at full volume forever while active: the S-DSP's GAIN hold, carried by the PSX
+        // sustain segment's own hold mode and the "never ticks" rate.
+        push1(0xBB, Category::Control, "SustainMode", kPsxSustainModeHold);
+        push1(0xB1, Category::Control, "AdsrSustainRate",
+              static_cast<std::uint8_t>(kPsxSustainRateHold));
       } else {
         // Gain rate > 0 decays exponentially towards silence during sustain.
         const std::uint8_t sr = psxSustainRateForGainRate(gainRate);
-        push1(0xBB, Category::Control, "SustainMode", 0x06);       // bit 2 = exp, bit 1 = decreasing
+        push1(0xBB, Category::Control, "SustainMode", psxSustainModeForGainRate(gainRate));
         push1(0xB1, Category::Control, "AdsrSustainRate", sr);
       }
       // Release in ADSR must NEVER ring out: note-offs must quick-cut (field 4 = 4.7 ms)
       // so short notes in staccato tracks (like The Porno Magazine) cut off cleanly.
-      push1(0xB2, Category::Control, "AdsrReleaseRate", 0x04);
+      push1(0xB2, Category::Control, "AdsrReleaseRate", kPsxQuickCutReleaseRate);
       tally(folded_, 0xDD,
             "GAIN rate shapes the note sustain decay via SPU Sustain Rate; release is a quick-cut upon note-off");
       break;
@@ -1876,58 +1880,15 @@ std::uint8_t psxReleaseRateForGainRate(std::uint8_t /*gainRate*/) noexcept {
   return 0x04;
 }
 
-// SPU Sustain Rate (7-bit, 0..127) for SNES GAIN rates (0..31) in Exponential Decreasing mode.
-// Sony's SPU Sustain Rate (SR) is the direct architectural counterpart of the S-DSP's GAIN decay.
-// Rate 3 (strings) = SR 73 (32.22 s, matching the 32.5 s measured on hardware). Rate 0 = SR 127 (hold forever).
-constexpr std::array<std::uint8_t, 32> kPsxSustainRateForGainRate = {
-    127,  79,  76,  73,  75,  68,  69,  71,
-     64,  66,  60,  62,  63,  56,  58,  59,
-     52,  54,  55,  48,  49,  51,  44,  46,
-     40,  40,  43,  36,  37,  39,  34,  29,
-};
-
-std::uint8_t psxSustainRateForGainRate(std::uint8_t gainRate) noexcept {
-  const unsigned rate =
-      std::min<unsigned>(gainRate, static_cast<unsigned>(kPsxSustainRateForGainRate.size()) - 1u);
-  return kPsxSustainRateForGainRate[rate];
-}
-
-// The PSX DECAY field (0..15, the low nibble 0xB0 carries) for a GAIN rate - FITTED, NOT CALIBRATED.
-//
-// WHAT WAS WRONG. This used to be a straight span: `15 - gainRate*15/23`, anchored on listening evidence
-// ("rate 23 is a ~60 ms crash, rate 0 a ~4 s pad") because docs/27 section 5.1 had no measured law. Both
-// ends of that anchor are refuted by the hardware: the measured GAIN law is 71.6 s at rate 3, 7.07 s at 13,
-// 4.42 s at 15 and 2.44 s at 17 (docs/24 section 12), while the span gave rate 17 a PSX decay field of 4 -
-// 5.0 ms, off by a factor of ~490 - and rate 23 field 0 (0.2 ms against a measured 0.66 s).
-//
-// THE FIT. `ff4GainDecayToSilenceMs` is the measured S-DSP law (a 256-period time constant over the DSP's
-// own period table), and `ff4DecayToSilenceMs` is the measured PSX decay of each field 0..15 with sustain
-// level 0 - the same thing the emitted `0xB0 {field, 0}` asks for. For each GAIN rate the field chosen is
-// the argmin of |PSX field time - GAIN law time|, computed once and written out here as a table so the
-// converter carries no dependence on the playback layer. THE TABLE IS PINNED BY MEASUREMENT, not by this
-// comment: tests/akao_bank_collections.cpp re-runs the sweep, prints both columns and asserts this is the
-// argmin, so a change to the SPU model or to the GAIN law fails loudly.
-//
-// THE MEASURED FIELD TIMES (sustain level 0, scaled to -60 dB; scratch/nonmodal_decay_probe.cpp):
-//   0 = 0.2 ms, 1 = 0.6, 2 = 1.2, 3 = 2.4, 4 = 5.0, 5 = 9.9, 6 = 19.8, 7 = 39.2,
-//   8 = 76.9, 9 = 148, 10 = 275, 11 = 513, 12 = 1026, 13 = 2053, 14 = 4106, 15 = 8211 ms.
-//
-// THE LIMIT THIS EXPOSES, stated rather than hidden: the PSX decay field's slowest value is 8.2 s to
-// -60 dB, so FF4's strings (71.6 s) cannot be expressed by it at all - every GAIN rate up to 13 gets field
-// 15, the slowest there is. That is still 2x the old choice for the strings (field 14, 4.1 s) and up to
-// ~2500x slower than it for the fast rates (rate 23: 0.2 ms -> 513 ms), but the remaining gap is a limit of
-// the DECAY field, not of this fit: covering it needs the note's second envelope stage (the PSX Sustain
-// segment with its decreasing direction, whose 5-bit rate reaches far slower), which is a change to what
-// the converter emits per note and was not attempted here.
-constexpr std::array<std::uint8_t, 32> kPsxDecayFieldForGainRate = {
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 14, 14,
-    14, 13, 13, 13, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9,  8,  7};
-
-std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept {
-  const unsigned rate =
-      std::min<unsigned>(gainRate, static_cast<unsigned>(kPsxDecayFieldForGainRate.size()) - 1u);
-  return kPsxDecayFieldForGainRate[rate];
-}
+// THE GAIN <-> PSX ADSR FITS LIVE IN ONE PLACE. `snes_conversion_table.h` owns the measured GAIN-rate ->
+// PSX sustain-rate fit (`kPsxSustainRateForGainRate` / `psxSustainRateForGainRate`) AND the GAIN-rate ->
+// PSX decay-field fit (`kPsxDecayFieldForGainRate` / `psxDecayFieldForFf4GainRate`), with the derivation,
+// the measured field times and the limits of both recorded there. This file used to carry both tables; the
+// FF4 encoder and the PS1 -> FF4 bake carried a third and a fourth copy of the sustain fit, and the copies
+// were allowed to disagree. Do not add a fit here: adjust the matrix, and every driver moves at once (the
+// user's 2026-10-19 requirement). The private names `psxSustainRateForGainRate` / `psxDecayRateForGainRate`
+// that this file used are gone; the public facade `psxDecayFieldForGainRate` (below, beside the other
+// documented tables) forwards to the matrix.
 
 // =============================================================================
 // THE VIBRATO SHAPE AND RATE, BOTH MEASURED (docs/24 sections 12-13, docs/32)
@@ -2411,9 +2372,12 @@ double ff4TempoToBpm(int tempoByte) noexcept {
 }
 
 // The public face of the fitted table, so a check can assert the mapping rather than only its effect on one
-// converted song. The fit itself lives above beside the law it was fitted to.
+// converted song. THE FIT ITSELF LIVES IN THE CONVERSION MATRIX (`snes_conversion_table.h`), which owns the
+// table and its derivation; this is the codec's stable spelling of it. The matrix gives its own accessor a
+// distinct name (`psxDecayFieldForFf4GainRate`) because the declaration below/above is akakao_snes_v1.h's and a
+// second spelling of the same signature would be a redeclaration, not a convenience.
 unsigned psxDecayFieldForGainRate(unsigned gainRate) noexcept {
-  return psxDecayRateForGainRate(static_cast<std::uint8_t>(std::min<unsigned>(gainRate, 255u)));
+  return psxDecayFieldForFf4GainRate(gainRate);
 }
 
 double ff7BpmForPeriod(std::uint16_t period) noexcept {
