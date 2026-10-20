@@ -178,6 +178,12 @@ class Playback {
   // inference from two models happening to be equal.
   [[nodiscard]] int bakedTracks() const;
   [[nodiscard]] std::size_t bakedBankArticulations() const;
+  // THE PREPARED (BAKED) SEQUENCE the Player is actually playing, or null when the Player was built from the
+  // caller's sequence unchanged. The export check compares the file's re-decode against THIS, not against the
+  // editing model, so "the exported sequence plays like the sequencer" is measured on the same events.
+  [[nodiscard]] const akseq::codec::akao::Sequence* playbackSequence() const {
+    return playbackSequence_.get();
+  }
   // DYNAMIC-ENGAGEMENT STATE for the VU meters, forwarded from the Player: per-voice status (engaged,
   // live level, the track it serves, steals), the voice a track currently holds, and the notes the
   // allocator had to drop. Lock-free reads of the audio thread's published state, like the mask above.
@@ -292,6 +298,11 @@ class Playback {
   // "FF4 sample bank". The distinction only exists inside `load`, so it is reported from there rather than
   // guessed by a caller that cannot see which branch ran.
   [[nodiscard]] bool bankWasOverridden() const { return bankOverridden_; }
+  // WHAT THE OUTPUT TARGET'S BAKE DID on the last load: the counts and the target driver's own conversion
+  // lines (`target_bake.h`). The transport already shows the line for a human; this exposes the same report
+  // so `--report` and the headless convert check assert what the loaded Player is actually doing rather than
+  // re-deriving it.
+  [[nodiscard]] const akseq::play::TargetBakeReport& bakeReport() const { return bakeReport_; }
   // The label the CURRENT replaced bank was loaded with. A reverb change reloads the same
   // bank without a label, and without this the transport stops naming the game whose samples
   // are playing -- measured: an FF5 bank was reported as the FF4 one. Cleared when a load

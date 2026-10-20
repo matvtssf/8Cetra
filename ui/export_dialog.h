@@ -139,6 +139,11 @@ class ExportDialog : public QDialog {
   // clicking, so this drives the control itself. An unknown id changes nothing.
   [[nodiscard]] QString selectOutputDriverForCheck(const QString& driverId);
 
+  // THE TEXT THE "MUSIC SYSTEM" ROW CURRENTLY SHOWS. It must name the writer the dialog would dispatch to
+  // (an FF7 song converted under FF4 shows the FF4 system), so the headless check asserts the row rather
+  // than inferring it from the combo.
+  [[nodiscard]] QString systemTextForCheck() const;
+
   // CHECK SEAM: whether OK currently allows an export. 8Cetra supplies the driver base for every SPC
   // writer silently (the user: "Remove the SPC injection stuff in the export modal"), so there is no
   // base row and no gate; this stays for the checks that assert exactly that.

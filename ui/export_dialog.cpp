@@ -393,6 +393,18 @@ void ExportDialog::syncFormatLabels() {
     tabs_->setTabText(0, text(spc ? "export.tab.spc" : "export.tab.psf"));
   }
   if (note_ != nullptr) note_->setText(text(spc ? "export.note.spc" : "export.note"));
+  // THE MUSIC-SYSTEM ROW NAMES THE DRIVER THAT WILL WRITE, not the loaded document's source. The user's
+  // 2026-10-19 report: with an FF7 song converted under the FF4 driver the modal said "Music system: FF7"
+  // while the file about to be written was an FF4-driver `.spc`. The row is derived from the SAME combo the
+  // export dispatches on (not from a second copy of the session id), so the two cannot disagree, and it
+  // follows a change of writer because this function is what that combo's signal calls.
+  if (system_ != nullptr) {
+    if (const akseq::config::MusicSystemDriver* row =
+            akseq::config::driverById(outputDriverId().toStdString());
+        row != nullptr) {
+      system_->setText(QString::fromStdString(akseq::loc::tr(row->title)));
+    }
+  }
 }
 
 bool ExportDialog::exportAllowedForCheck() const {
@@ -403,6 +415,10 @@ bool ExportDialog::exportAllowedForCheck() const {
 
 QString ExportDialog::formatTabText() const {
   return tabs_ == nullptr || tabs_->count() == 0 ? QString() : tabs_->tabText(0);
+}
+
+QString ExportDialog::systemTextForCheck() const {
+  return system_ == nullptr ? QString() : system_->text();
 }
 
 QString ExportDialog::selectOutputDriverForCheck(const QString& driverId) {

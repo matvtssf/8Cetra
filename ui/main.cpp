@@ -120,6 +120,8 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-dividers")) ||
                         parser.isSet(QStringLiteral("selftest-nes-import")) ||
                         parser.isSet(QStringLiteral("selftest-songlist-preview")) ||
+                        parser.isSet(QStringLiteral("selftest-convert")) ||
+                        parser.isSet(QStringLiteral("convert-original")) ||
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||
@@ -239,6 +241,18 @@ int main(int argc, char** argv) {
   if (!args.isEmpty() && !checkRun) {
     QTimer::singleShot(200, &window,
                        [&window]() { window.showSongListDialog(akseq::ui::SongListDialog::Mode::Folder); });
+  }
+
+  // CONVERT ORIGINAL AT LOAD, WITHOUT THE MODAL. Runs after the song is loaded and the target is in force
+  // (`--output-driver`), so the app can then be queried live through `--mcp-port`: `akseq_status` names the
+  // bank the converted session is playing and `akseq_snapshot` carries the bake line. A failure is printed
+  // and the run exits non-zero only when `--exit-after`/MCP is not keeping it alive to be inspected.
+  if (parser.isSet(opts.convertOriginalOption)) {
+    std::vector<std::string> report;
+    const bool converted = window.applyConvertOriginalForCheck(&report);
+    std::printf("convert-original: %s\n", converted ? "applied" : "FAILED");
+    for (const std::string& line : report) std::printf("  %s\n", line.c_str());
+    std::fflush(stdout);
   }
 
   // AN EXPLICIT WINDOW WIDTH, for checks that depend on how much room there is.
@@ -663,6 +677,24 @@ int main(int argc, char** argv) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("%s\n", line.c_str());
       }
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE USER'S SCENARIO 1. Runs after the song is loaded; it drives the three SNES writers itself, so it
+  // needs no `--output-driver`. Any FAIL line makes the run exit non-zero.
+  if (parser.isSet(opts.convertTestOption)) {
+    const QString outDir = parser.value(opts.convertTestOption).isEmpty()
+                               ? QStringLiteral("scratch/selftest-convert")
+                               : parser.value(opts.convertTestOption);
+    QTimer::singleShot(900, [&window, &app, outDir, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.convertSelfTest(outDir)) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("convert self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

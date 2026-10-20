@@ -44,6 +44,31 @@ python tools\akseq_mcp_client.py --port 8791 --call akseq_cue_log --args '{"sinc
 
 The server is **off** unless `--mcp-port N` (or `AKSEQ_MCP_PORT`) is given: no socket, no thread, no cost.
 
+### 0.1.1 The other MCP servers this workspace uses, and where they live
+
+Two servers are used together with `akseq-mcp`; both are LOCAL and must not be confused with each other.
+
+| server | endpoint | what it answers |
+|---|---|---|
+| 8Cetra (`akseq-mcp`, this document) | `http://127.0.0.1:<port>/mcp`, opt-in per run | live sequencer state: `akseq_status`, `akseq_snapshot`, cue/SPU logs, UI geometry |
+| Mesen 2 MCP | `127.0.0.1:12345`, newline-delimited JSON over one socket | the S-DSP of a headless emulator: `get_state`, `read_memory` (`SpcRam` = 21, `SpcDspRegisters` = 23) |
+
+**Mesen 2 MCP's trusted build, as of the user's 2026-10-19 relocation:**
+
+```
+F:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe   (headless fork, MCP on port 12345)
+DOTNET_ROOT = F:\InfinityTester\SNES Version\.dotnet
+```
+
+`C:\InfinityTester` was the former location and no longer exists. Start it through
+`pwsh -File tools\mesen_launch.ps1 -Rom "<file>" -TimeoutSeconds <s> -NoAudio`, which is headless by
+construction, refuses a Mark-of-the-Web binary, and stops only the process it started. It loads a **`.spc`**
+directly (docs/48), which is how a written SPC is verified against real hardware rather than against our own
+decoder: `python tools\spc_playback_probe.py --spc <file>` connects to the running emulator and asserts that
+the file's directory and sample payloads are the ones the driver reads, and that voices sound. The two
+server-specific traps recorded in docs/48 apply: never call Mesen's `load_rom` (it wedges the fork), and
+discard roughly the first second of a trace (a `.spc` restores the APU while the SNES CPU keeps running).
+
 
 ---
 

@@ -21,6 +21,12 @@ struct CommandLineOptions {
   QCommandLineOption nesSongOption{QStringLiteral("uninitialised")};
   QCommandLineOption exportPsfOption{QStringLiteral("uninitialised")};
   QCommandLineOption exportPsfDialogOption{QStringLiteral("uninitialised")};
+  // THE USER'S SCENARIO 1 (2026-10-19): an FF7 song opened under the FF4/FF5/FF6 driver, Convert Original
+  // accepted, exported to .spc. A flag: the check writes its files to `scratch/selftest-convert`.
+  QCommandLineOption convertTestOption{QStringLiteral("uninitialised")};
+  // APPLY "CONVERT ORIGINAL" WITHOUT THE MODAL, after the song loads and the target is in force. The MCP /
+  // headless seam: with `--mcp-port` the converted session stays alive to be queried (bank, bake, snapshot).
+  QCommandLineOption convertOriginalOption{QStringLiteral("uninitialised")};
   QCommandLineOption nesNotesOption{QStringLiteral("uninitialised")};
   QCommandLineOption mcpPortOption{QStringLiteral("uninitialised")};
   QCommandLineOption reverbBankOption{QStringLiteral("uninitialised")};

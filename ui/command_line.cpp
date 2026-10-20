@@ -70,6 +70,23 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
                      "this path), print what went into it, then exit."),
       QStringLiteral("path"));
   parser.addOption(opts.exportPsfDialogOption);
+  // THE USER'S SCENARIO 1 AS A CHECK: an FF7 song opened under each SNES writer, Convert Original accepted
+  // through the same function the modal's accept button calls, and the resulting .spc exported and re-decoded.
+  // A flag rather than a path: `selftests_all.ps1` appends bare flags, and a check that cannot be listed
+  // there is a check that quietly stops running. Files go to `scratch/selftest-convert` under the cwd.
+  opts.convertTestOption = QCommandLineOption(
+      QStringLiteral("selftest-convert"),
+      QStringLiteral("Convert the loaded PlayStation song to ff4/ff5/ff6 through Convert Original, export "
+                     "each .spc and re-decode it; writes them to scratch/selftest-convert."));
+  parser.addOption(opts.convertTestOption);
+  // APPLY CONVERT ORIGINAL AT LOAD, WITHOUT THE MODAL. Paired with `--output-driver` and `--mcp-port` this is
+  // how the converted session is queried live (the 8Cetra MCP's akseq_status/snapshot read the bank and bake
+  // the session is actually playing).
+  opts.convertOriginalOption = QCommandLineOption(
+      QStringLiteral("convert-original"),
+      QStringLiteral("Apply the mapping modal's Convert Original to the loaded song for the target in force "
+                     "(source samples kept, baked for the driver), then continue running."));
+  parser.addOption(opts.convertOriginalOption);
   // WHAT THE IMPORT ACTUALLY PRODUCED, as data rather than as a picture. The comparison the NES work
   // is judged by is a REGISTER-CALL comparison: the driver's calls on the hardware (captured from
   // Mesen's APU writes) against the events this importer made of them. A CSV of every landed event is

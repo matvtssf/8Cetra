@@ -70,6 +70,11 @@ $cases = @(
   @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" },
   @{ flag = "selftest-songlist-preview"; args = @();                                                    needs = "the FF7/FF8/FF9 fixture folders";
      needsPaths = @("FF7PSF", "FF8PSF", "FF9PSF") },
+  # THE PS1 -> SNES CONVERT (the user's 2026-10-19 scenario 1). The FF7 fixture is opened under ff4/ff5/ff6
+  # by the check itself, Convert Original is answered through the same function the modal's accept button
+  # calls, and each exported `.spc` is re-decoded: bank, sample manifest and sequence are asserted. It writes
+  # one file per writer to `scratch/selftest-convert`.
+  @{ flag = "selftest-convert";      args = @($psf);                                                    needs = "a song" },
   # THE HEX VIEWER (docs/89). Its two halves are the FF7 PSF fixture (loaded by the check itself) and one FF5
   # `.spc` chosen from FF5SNES — both directories are compiled into the app (`AKSEQ_FIXTURE_DIR` /
   # `AKSEQ_SPC_FIXTURE_DIR`), so the FOLDERS are what it needs.

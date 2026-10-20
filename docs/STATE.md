@@ -280,3 +280,47 @@ program is zlib-compressed (the sequence image is the decoded view); live spans 
 image; the pane does not edit.
 
 
+
+## The Convert path: FF7 samples through FF4/FF5/FF6, and the SPC sample manifest (2026-10-19, docs/90)
+
+The user's scenario 1, reported from the shipped build: an FF7 song opened in FF4's driver "opens up in the
+sequencer … but when playing, all I can hear are FF4 samples", the Export modal says "Music system: FF7"
+while in FF4 mode, and the exported .spc plays "FF4 samples, with a jumble incorrect sequence stream";
+the same for FF5 and FF6. Six measured causes, all fixed:
+
+1. **Convert Original was read and ignored on PS1→SNES** — the mapping accept path always applied the
+   target-bank mapping, so the button did exactly what Arrange to Driver did. Convert now keeps the SOURCE
+   bank, and Arrange still maps onto the target game's palette.
+2. **No PS1→BRR transcode existed.** play::encodeBrr (new: 9-byte S-DSP blocks, closed-loop predictor
+   search; measured sine SNR 55.71 dB, real PSX pipeline 55.45 dB) plus play::transcodePs1SamplesToBrr
+   now decode the used samples from PSX ADPCM, resample 44.1→32 kHz and write BRR into the target
+   snapshot's free ARAM and directory; every other slot in the target's window is zeroed. The used set for
+   999 Unused: 9 programs → 9 samples, 42,528 PSX bytes → 30,465 BRR bytes (FF4 slots 64..72, 7 zeroed;
+   FF5/FF6 8..16, 25/26 zeroed).
+3. **The export's program operands were not the converted manifest's** (128 below  x40 — resident boot
+   samples, the user's "jumble"). The transcode returns model-program → target-slot and the writers emit
+   it; the re-decode is exact on all three writers (551 → 551 notes).
+4. **The Export modal's Music-system row named the source document.** It now derives from the same combo
+   the export dispatches on and retitles with the writer ("Final Fantasy IV" in FF4 mode).
+5. **The FF6 writer emitted cross-track $F6 loop destinations** (pre-existing, found by the round-trip
+   check): a sequence-global  xEE Jump target was resolved through the global label table into another
+   track's bytes, measured 633 re-decoded notes against the 551 played (track 7: 1 vs 69). FF6 can only
+   express an in-track back-edge, so such a jump is written as the track's own loop and counted in the
+   report. 	ests/ff6_spc_export now gates the per-track note counts of non-counted-loop tracks.
+6. **The GAIN/ADSR conversion tables were duplicated three times.** They are one matrix header now
+   (core/include/akseq/codec/snes/snes_conversion_table.h, consumed by all three drivers and the FF4
+   bake); the refactor caught a 14-entry transcription bug in the moved decay table and full-table pins
+   now guard it.
+
+Playback: the source bank is augmented with the song's twelve drum-kit records as named rows
+(play::buildSongDrumBank; bake drums=161 drumUnmapped=0 on 999), then akedForTargetDriver applies the
+target's rules — FF4 GAIN envelopes through the matrix — and the Player plays FF7's samples through the
+FF4/FF5/FF6 driver. Evidence: --selftest-convert PASS on ff4/ff5/ff6 (bank, exact used-sample manifest,
+sequence re-decoded = sequencer); ctest **127/127** (incl. rr_encode, conversion_table,
+ps1_sample_transcode); 8Cetra MCP ank="converted ff7 sample bank (ff4 driver)" with the convert report
+live; Mesen 2 headless loading the exported .spc with the directory byte-identical and voices sounding on
+the exported slots (ff4 slots 64-66, ff5 slot 11). Named limits: FF4's 16-slot window refuses larger
+sample sets by count; the FF5 decoder reads the converted drum program one octave low (writer heuristic,
+named in the transcode test); the supplied FF6 base snapshot was captured mid-song, so a sustained
+emulator voice watch resumes that frozen state (docs/48 §2b) even though the file's directory and all nine
+payload starts verify in-emulator; and Arrange to Driver is unchanged.

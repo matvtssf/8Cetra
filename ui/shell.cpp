@@ -51,6 +51,13 @@
 // shell needs the snapshot value type to validate a base before it hands it over.
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/codec/snes/snes_export_base.h"  // the reference snapshot the app supplies itself
+#include "akseq/codec/snes/ff6_spc_encode.h"    // decodeFf6SpcToFf7: the convert check re-decodes its own file
+// THE PS1 -> SNES "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule). The source bank is augmented with
+// the song's drum-kit records as named percussion articulations so the shared drum bake can turn 0xEC hits
+// into program+note pairs on the FF7 samples instead of dropping them; the export then encodes the USED
+// source samples as BRR into the target driver's snapshot. See `MainWindow::convertLoadedSongToTarget`.
+#include "akseq/play/song_drum_bank.h"
+#include "akseq/play/snes_sample_transplant.h"  // snesTargetDirectoryWindow: the convert check's DIR window
 
 // THE SELECTED OUTPUT DRIVER'S EFFECT CONVERSION, for the Song List preview (docs/87 §4).
 //
@@ -4019,6 +4026,9 @@ std::vector<std::string> MainWindow::geometryReport() const {
         // asked to hear the driver, not to take it on trust, so the numbers travel with the transport.
         const std::string targetBake = playback_.debugLiveBakeSummary();
         if (!targetBake.empty()) out.push_back("target bake      " + targetBake);
+        for (const std::string& convertLine : convertReport()) {
+          out.push_back("  " + convertLine);
+        }
         const std::string targetFold = playback_.debugLiveFoldSummary();
         if (!targetFold.empty()) out.push_back("target fold      " + targetFold);
       }      if (auto* m = transport_->findChild<QLineEdit*>(QStringLiteral("transportMeter"))) {
@@ -5953,29 +5963,35 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   request.sourceDriverId = driverId_;
   request.driverBase = baseBytes;
   request.title = tagTitle.toStdString();
-  // THE MODEL'S PROGRAM SPACE VS THE SNAPSHOT'S SAMPLE SLOTS (docs/87 §6). The converters keep the game's
-  // own program numbers when no mapping was applied — the normal import — but an import that went through
-  // the mapping modal carries FF7 program numbers while the SPC writer addresses the base's own sample
-  // slots. `rememberedSnesMapping_` is the modal's forward answer (source slot -> FF7 program), so the
-  // writer gets its INVERSE. A cross-system export (an FF7 song written with the FF5 driver) has no such
-  // mapping and says so: the snapshot's slots then receive numbers chosen against another bank.
-  for (const auto& [sourceSlot, mappedProgram] : rememberedSnesMapping_) {
-    request.programMap[mappedProgram] = sourceSlot;
-  }
   const std::string targetId = driverId.toStdString();
   const bool sameSystem = driverId_ == targetId;
-  // ---- RULE 1: A SNES -> SNES EXPORT CARRIES THE SOURCE GAME'S USED SAMPLES -------------------------
-  //
-  // The user, 2026-10-19: "if the samples aren't modified, they shouldn't even be CHANGING the samples,
-  // they should be using the same BRR samples before imported into the sequencer. Only unique new samples
-  // should be used. we shouldn't have to decode BRR and re-encode to BRR." For a DIFFERENT SNES target the
-  // writer transplants the USED source samples' original BRR payloads into the target driver's snapshot (no
-  // decode/re-encode, no whole-library dump) and REFUSES by name when it cannot, instead of silently falling
-  // back to the target game's samples. It reads the image the source bank was built from: the cartridge for
-  // a ROM import, the loaded snapshot for a `.spc` import. A PS1 -> SNES export leaves all three fields
-  // empty: there the mapping modal's target bank is the rule and the writer keeps its existing behaviour.
   const bool sourceIsSnesWriter = driverId_ == "ff4" || driverId_ == "ff5" || driverId_ == "ff6";
   const bool targetIsSnesWriter = targetId == "ff4" || targetId == "ff5" || targetId == "ff6";
+  // A CONVERTED PS1 SESSION WRITES ITS OWN SAMPLE MANIFEST. "Convert Original" keeps the source bank, so the
+  // export must carry the USED source samples - decoded from PSX-ADPCM, resampled and encoded as BRR - into
+  // the target snapshot's directory (the transcode in `encodeSnesSnapshot`). It must NOT translate the
+  // model's programs onto the target snapshot's own library, which is what `rememberedSnesMapping_` does and
+  // what produced the "jumbled" file the user reported: 128 operands below 0x40 selected resident boot
+  // samples instead of the song's instruments.
+  const bool convertingSourceSamples =
+      sourceConvertActive_ && !sourceIsSnesWriter && targetIsSnesWriter && !sameSystem;
+  if (convertingSourceSamples) {
+    request.transcodeSourceSamples = true;
+    psfExportDetail_.push_back(
+        "spc export: CONVERT - only the USED " + driverId_ + " samples are decoded, resampled to 32 kHz and "
+        "encoded as BRR into the " + targetId + " snapshot's own directory; the target game's sample library "
+        "is not written");
+  } else {
+    // THE MODEL'S PROGRAM SPACE VS THE SNAPSHOT'S SAMPLE SLOTS (docs/87 §6). The converters keep the game's
+    // own program numbers when no mapping was applied — the normal import — but an import that went through
+    // the mapping modal carries FF7 program numbers while the SPC writer addresses the base's own sample
+    // slots. `rememberedSnesMapping_` is the modal's forward answer (source slot -> FF7 program), so the
+    // writer gets its INVERSE. A cross-system export (an FF7 song written with the FF5 driver) has no such
+    // mapping and says so: the snapshot's slots then receive numbers chosen against another bank.
+    for (const auto& [sourceSlot, mappedProgram] : rememberedSnesMapping_) {
+      request.programMap[mappedProgram] = sourceSlot;
+    }
+  }
   // SAME-GAME BUT FROM A CARTRIDGE (the user's "importing from FF4 and then exporting back out to FF4"):
   // the writer's base is 8Cetra's supplied reference snapshot of ANOTHER song of that game, so its sample
   // bank is not this song's (measured before this: of the Final Battle's 7 used samples only 1 was present,
@@ -6012,11 +6028,12 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
                   request.sourceSampleKind.c_str(), request.sourceSampleImage.size(), targetId.c_str());
     psfExportDetail_.push_back(transplantLine);
   }
-  if (!sameSystem && !(sourceIsSnesWriter && targetIsSnesWriter)) {
+  if (!sameSystem && !(sourceIsSnesWriter && targetIsSnesWriter) && !convertingSourceSamples) {
     // A PS1 -> SNES export writes the model's (mapped) programs into the TARGET snapshot's own slots, so the
     // cross-bank mismatch really is possible there. A SNES -> SNES export does NOT: the writer transplants the
     // used source samples and re-addresses every program (the "cross-SNES sample transplant" line above), so
-    // the old warning would describe the defect the transplant removes.
+    // the old warning would describe the defect the transplant removes. A CONVERTED export is the third case:
+    // it writes its own sample bank and its own program map, so the warning does not describe it either.
     psfExportDetail_.push_back(
         "spc export: this song came from '" + driverId_ + "' and is being written by the '" + targetId +
         "' driver; the snapshot's sample slots may not match another bank's instruments (docs/87 §6)");
@@ -6179,6 +6196,18 @@ std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& o
       out.push_back(
           "export modal format: FAIL - the tab does not name what the writer produces (summary: " +
           probe.summary().toStdString() + ")");
+    }
+    // THE MUSIC-SYSTEM ROW MUST NAME THE WRITER, NOT THE SOURCE DOCUMENT (the user's 2026-10-19 report:
+    // an FF7 song converted under the FF4 driver showed "Music system: FF7" while the file written was an
+    // FF4-driver SPC). Read back through the real dialog so the sentence the user sees is asserted.
+    const akseq::config::MusicSystemDriver* targetRow = akseq::config::driverById(targetId);
+    const QString expectedSystem =
+        targetRow != nullptr ? QString::fromStdString(akseq::loc::tr(targetRow->title)) : QString();
+    const QString systemText = probe.systemTextForCheck();
+    out.push_back("export modal music system: \"" + systemText.toStdString() + "\", expected \"" +
+                  expectedSystem.toStdString() + "\"");
+    if (!expectedSystem.isEmpty() && systemText != expectedSystem) {
+      out.push_back("export modal music system: FAIL - the row does not name the output driver's system");
     }
     // THE DYNAMIC HALF. The user changes the Output driver while the modal is open, so the tab must retitle
     // on that change and not only at construction. The probe drives the REAL combo (`currentIndexChanged`),
@@ -7352,6 +7381,14 @@ bool snesToSnes(const std::string& sourceDriverId, const std::string& targetDriv
 void MainWindow::applyOutputTarget(const std::string& driverId) {
   pendingOutputDriverId_.clear();
   targetBankAutoAttempted_ = false;
+  // A NEW LOAD OR TARGET INVALIDATES A CONVERTED SESSION BANK. The converted state describes the source
+  // samples baked for ONE target on ONE document; carrying it across a load or a target change would let the
+  // export transcode a bank that no longer belongs to the song on screen.
+  sourceConvertActive_ = false;
+  convertedSourceBank_.reset();
+  convertedTargetDriverId_.clear();
+  convertedBankSummary_.clear();
+  convertedBankDrumRows_ = 0;
   const akseq::config::MusicSystemDriver* known = akseq::config::driverById(driverId);
   if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
   currentDriverId_ = driverId;
@@ -7439,6 +7476,13 @@ void MainWindow::onDriverChange(const QString& driverId) {
   const std::string picked = driverId.toStdString();
   if (picked.empty() || picked == currentDriverId_) return;
   targetBankAutoAttempted_ = false;
+  // THE CONVERTED BANK BELONGS TO THE TARGET IT WAS BAKED FOR. Cleared here; a Convert accepted from the
+  // mapping offer at the end of this function re-establishes it for the new target.
+  sourceConvertActive_ = false;
+  convertedSourceBank_.reset();
+  convertedTargetDriverId_.clear();
+  convertedBankSummary_.clear();
+  convertedBankDrumRows_ = 0;
   const akseq::config::MusicSystemDriver* known = akseq::config::driverById(picked);
   if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
   // EVERY ENTRY THE DIALOG CAN OFFER IS PLAYABLE (`driver_change_dialog.h` offers only `Current` rows), so
@@ -13277,7 +13321,8 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
       /*targetDriverTitle=*/choice.titleKey);
 }
 
-bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput) {
+bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput,
+                                               bool convertOriginalAnswer) {
   targetBankAutoAttempted_ = true;
   targetBankModalOffered_ = false;
   targetBankMapApplied_ = false;
@@ -13299,6 +13344,14 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
     targetBankMappingSummary_ =
         "not offered: source '" + source + "' and target '" + target + "' need no target-bank mapping";
     return false;
+  }
+  // THE "CONVERT ORIGINAL" ANSWER DOES NOT NEED THE TARGET'S BANK AT ALL, so it does not need the modal's
+  // mapping rows either. This flag is the headless seam standing in for the accept button (a script cannot
+  // click); in the interactive path the same branch is reached from `answer.replaceSoundbank` below.
+  if (convertOriginalAnswer) {
+    targetBankMappingSummary_ =
+        "Convert Original answered (check seam): the source samples are kept; no target-bank mapping is used";
+    return convertLoadedSongToTarget(reason);
   }
   const SnesTargetBankChoice choice = targetBankForMapping(target);
   targetBankFallbackDetail_ = choice.detail;
@@ -13334,6 +13387,18 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
       return false;
     }
     const akseq::ui::InstrumentMappingResult answer = dialog->result();
+    // "CONVERT ORIGINAL" CARRIES THE SOURCE'S OWN SAMPLES. The modal's own tooltip says so ("Transcode and use
+    // native input samples on current driver"), and the user's 2026-10-19 report is that the button behaved
+    // exactly like "Arrange to Driver": the `replaceSoundbank` answer was read here and then only used to
+    // pick a bank, never to CONVERT, so a PlayStation source still played the target game's library. This is
+    // the branch that makes the two buttons different: Convert keeps the source bank and bakes it for the
+    // target; Arrange maps onto the target game's palette below.
+    if (answer.replaceSoundbank) {
+      targetBankMappingSummary_ =
+          "Convert Original accepted: the source samples are kept and baked for the target (no target-bank "
+          "mapping)";
+      return convertLoadedSongToTarget(reason);
+    }
     mapping = answer.mapping;
     resultBank = answer.targetBank;
   }
@@ -13388,6 +13453,392 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   targetBankMappingSummary_ = summary;
   refreshFromModel();
   return true;
+}
+
+// =====================================================================================================
+// THE PS1 -> SNES "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule, quoted on the header)
+// =====================================================================================================
+//
+// The modal's Convert Original button means "transcode and use native input samples on current driver"
+// (its own tooltip), and the user's report is that it behaved like Apply: the accepted answer replaced the
+// playback bank with the TARGET game's library, so an FF7 song "in FF4's driver" played FF4's samples. The
+// rule now implemented is:
+//
+//   * KEEP THE SOURCE'S SAMPLES. The bank the document carries (the FF7 bank, whose PSX-ADPCM payloads this
+//     player already plays) is the bank the converted session uses - the entire target library is replaced
+//     by it, exactly as the user asked. Nothing is mapped onto the target game's palette; that is what the
+//     OTHER button ("Arrange to Driver") still does.
+//   * BAKE THE TARGET DRIVER'S OWN ENVELOPES. `Playback::load` already applies `bakeForTargetDriver` for an
+//     ff4/ff5/ff6 target; with the source bank in hand the FF4 rule derives each instrument's GAIN envelope
+//     from the PlayStation ADSR fields through the shared conversion table matrix
+//     (`codec::snes::conversion`; docs/45 §5.1, docs/46). That is the user's "ADPCM converted to GAIN using
+//     our table as a reference ... all drivers should be using the conversion table matrix".
+//   * THE DRUM KIT NEEDS ROWS. The shared drum bake turns 0xEC drum-mode hits into program+note pairs on
+//     the bank's percussion articulations, and the FF7 bank has none (its kits live in the sequence
+//     overlay). `buildSongDrumBank` appends the song's twelve kit records as named percussion rows, so 999
+//     Unused's 125 hits are baked rather than counted unmapped.
+//   * THE EXPORT ENCODES THE USED SAMPLES AS BRR (see `exportPsfWithOutputDriver`): only the samples the
+//     song actually sounds are converted and written into the target snapshot, never the target library.
+bool MainWindow::convertLoadedSongToTarget(const char* reason) {
+  const auto fail = [this, reason](const std::string& why) {
+    convertedBankSummary_ =
+        "FAIL (" + std::string(reason == nullptr ? "convert" : reason) + "): " + why;
+    sourceConvertActive_ = false;
+    convertedSourceBank_.reset();
+    convertedTargetDriverId_.clear();
+    convertedBankDrumRows_ = 0;
+    targetBankMappingSummary_ = convertedBankSummary_;
+    return false;
+  };
+  if (!hasSong()) return fail("no song is loaded");
+  const std::string source = driverId_;
+  const std::string target = currentDriverId_;
+  if (!isSnesWriterId(target)) {
+    return fail("the target '" + target + "' is not a SNES writer, so there is nothing to convert for");
+  }
+  if (isSnesWriterId(source)) {
+    // A SNES DOCUMENT ALREADY CARRIES ITS OWN SAMPLES and is handled by the source-preserving rule without
+    // this path; asking it to "convert original" has no meaning and must not silently take this branch.
+    return fail("the source is already a SNES document ('" + source + "'); its own bank is kept without a "
+                "PS1 -> BRR transcode");
+  }
+  // THE SOURCE BANK, NOT `playback_.sharedBank()`. For a PS1 -> SNES load the playback bank is the TARGET
+  // game's derived bank (docs/88 §11.1) - which is precisely the bank Convert must not use - so the source
+  // bank is the one captured at load, or found in the document's own image.
+  std::shared_ptr<const akseq::play::AkaoBank> sourceBank = loadedSourceBank_;
+  if (sourceBank == nullptr && !flattened_.empty()) {
+    if (auto found = akseq::play::AkaoBank::find(flattened_)) {
+      sourceBank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+    }
+  }
+  if (sourceBank == nullptr || sourceBank->empty()) {
+    return fail("the source document carries no sample bank, so there is no library to convert");
+  }
+
+  const akseq::play::SongDrumBankResult drumBank =
+      akseq::play::buildSongDrumBank(*sourceBank, seq_, flattened_);
+  if (!drumBank.ok()) {
+    return fail("the song's drum kit could not be expressed as percussion rows: " + drumBank.error);
+  }
+
+  // THE TARGET DRIVER'S PLAYBACK RULES, then the load: `Playback::load` is the one funnel that applies the
+  // target bake (GAIN envelopes for FF4 through the conversion matrix), the target's S-DSP echo, and the
+  // eight-voice ceiling. Same two ids `applyOutputTarget`/`onDriverChange` set, so a manual Convert and an
+  // automatic target cannot disagree about what the session is playing.
+  playback_.setPlaybackTarget(target, source);
+  if (const akseq::config::MusicSystemDriver* targetDriver = akseq::config::driverById(target);
+      targetDriver != nullptr) {
+    playback_.setChannelAllocation(targetDriver->allocation);
+    playback_.setReservedVoiceCursor(targetDriver->akaoVersion == akseq::config::AkaoVersion::V3_2);
+    playback_.setHardwareVoices(playbackHardwareVoiceCeiling(target, targetDriver));
+  }
+  std::string loadError;
+  const std::string label = "converted " + source + " sample bank (" + target + " driver)";
+  if (!playback_.load(seq_, flattened_, loadedPlaybackSeconds_, loadedFadeSeconds_, &loadError,
+                      drumBank.bank, label)) {
+    return fail("the Player refused the converted source bank: " + loadError);
+  }
+  // THE PANEL'S RAW BANK POINTER MUST BE REFRESHED BEFORE THE OLD BANK IS GONE (the heap-use-after-free ASan
+  // found on 2026-10-18): the load above replaces the Player and frees the previous bank.
+  if (instruments_ != nullptr) instruments_->setBank(playback_.bank(), instrumentNames_);
+  applyMixer();
+  applyMuteSolo();
+  convertedSourceBank_ = playback_.sharedBank();
+  convertedTargetDriverId_ = target;
+  convertedBankDrumRows_ = drumBank.appendedArticulations;
+  sourceConvertActive_ = true;
+  // THIS IS NOT THE TARGET-BANK MAPPING PATH: the mapping's bank/map are not in force and the export must
+  // not translate programs through `rememberedSnesMapping_` (the transcode writes its own map).
+  targetBankMapApplied_ = false;
+  targetBankPlaybackOverride_.reset();
+  mappedTargetArticulations_.clear();
+  targetBankModalOffered_ = false;
+
+  const akseq::play::TargetBakeReport& bake = playback_.bakeReport();
+  char summary[1100];
+  std::snprintf(
+      summary, sizeof(summary),
+      "converted (%s): %s -> %s; the SOURCE bank is playing (%zu articulation(s), %d drum row(s), %d "
+      "kit(s)%s) and the target game's library is NOT used. Target bake baked=%s drums=%d unmapped=%d "
+      "ADSR->GAIN folded=%d releaseKept=%d slurToPitch=%d legatoDropped=%d tremoloToVolume=%d dropped=%d. "
+      "The export writes only the USED source samples, converted to BRR, into the target snapshot",
+      reason == nullptr ? "convert" : reason, source.c_str(), target.c_str(),
+      convertedSourceBank_ != nullptr ? convertedSourceBank_->articulationCount() : 0, drumBank.appendedArticulations,
+      drumBank.kitsFound, drumBank.firstKitOnly ? ", first kit only" : "", bake.baked ? "yes" : "no",
+      bake.drumHitsBaked, bake.drumHitsUnmapped, bake.adsrEventsBaked, bake.adsrReleaseKept,
+      bake.slursToPitchShift, bake.legatoDropped, bake.tremoloBakedToVolume, bake.droppedEvents);
+  convertedBankSummary_ = summary;
+  targetBankMappingSummary_ = summary;
+  refreshFromModel();
+  return true;
+}
+
+std::vector<std::string> MainWindow::convertReport() const {
+  std::vector<std::string> out;
+  if (convertedBankSummary_.empty() && !sourceConvertActive_) {
+    out.push_back("convert: not attempted this session");
+    return out;
+  }
+  out.push_back("convert: " + convertedBankSummary_);
+  if (sourceConvertActive_) {
+    out.push_back("convert: playing '" + std::string(driverId_) + "' samples through the '" +
+                  convertedTargetDriverId_ + "' driver; the target game's sample library is not in the bank");
+    out.push_back("convert: source bank " + std::to_string(convertedBankDrumRows_) +
+                  " drum row(s) appended for the shared drum bake");
+    for (const std::string& line : playback_.bakeReport().diagnostics) {
+      out.push_back("convert bake: " + line);
+    }
+  }
+  return out;
+}
+
+// THE USER'S SCENARIO 1, DRIVEN THROUGH THE SHIPPED PATHS. For each SNES writer: put it in force the way the
+// Song Info dialog's accepted answer does, ask for Convert Original through `mapLoadedSongIntoOutputTarget`
+// with the check flag standing in for the click a script cannot make, then export through
+// `exportPsfWithOutputDriver` - the same two functions the button and the Export menu call. The result is
+// asserted from the FILE: the target driver's directory must address exactly the used samples, and the
+// file's own decoder must re-read the notes the sequencer is playing. Any "FAIL" line means scenario 1 is
+// not fixed, and the lines say which half (bank, samples, sequence) disagreed.
+bool MainWindow::applyConvertOriginalForCheck(std::vector<std::string>* report) {
+  if (report != nullptr) report->clear();
+  if (!hasSong()) {
+    if (report != nullptr) report->push_back("convert: FAIL - no song is loaded");
+    return false;
+  }
+  // THE SAME FUNCTION THE MODAL'S ACCEPT BRANCH CALLS, with the check flag standing in for the click; the
+  // target is whatever `--output-driver`/the session put in force.
+  const bool converted = mapLoadedSongIntoOutputTarget("--convert-original", false,
+                                                       /*convertOriginalAnswer=*/true);
+  if (report != nullptr) *report = convertReport();
+  return converted && sourceConvertActive_;
+}
+
+std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
+  std::vector<std::string> out;
+  if (!hasSong()) {
+    out.push_back("convert: FAIL - no song is loaded");
+    return out;
+  }
+  if (isSnesWriterId(driverId_)) {
+    out.push_back("convert: FAIL - the check needs a PlayStation source document, and '" + driverId_ +
+                  "' is a SNES one");
+    return out;
+  }
+  std::error_code dirError;
+  const std::filesystem::path dir = akseq::ui::songPath(outDir);
+  std::filesystem::create_directories(dir, dirError);
+  if (!std::filesystem::is_directory(dir, dirError)) {
+    out.push_back("convert: FAIL - cannot create the output directory " + dir.string());
+    return out;
+  }
+  bool ok = true;
+  const QString stem = QFileInfo(songPath_).completeBaseName();
+  // THE SEQUENCER'S OWN NOTE COUNTS for the eight tracks the S-DSP can sound (the writer's maxTracks). Read
+  // from the source model so a comparison is against what the user sees, not against our own export.
+  const auto countTrackNotes = [](const akseq::codec::akao::Sequence& sequence, std::size_t track) {
+    if (track >= sequence.tracks.size()) return 0;
+    int notes = 0;
+    for (const auto& event : sequence.tracks[track].events) {
+      if (event.category == akseq::codec::akao::Category::Note) ++notes;
+    }
+    return notes;
+  };
+  const auto countNotes = [&countTrackNotes](const akseq::codec::akao::Sequence& sequence,
+                                             std::size_t maxTracks) {
+    int notes = 0;
+    for (std::size_t t = 0; t < std::min(maxTracks, sequence.tracks.size()); ++t) {
+      notes += countTrackNotes(sequence, t);
+    }
+    return notes;
+  };
+  const int modelNotes = countNotes(seq_, 8);
+  out.push_back("convert: source '" + driverId_ + "', " + std::to_string(seq_.tracks.size()) + " track(s), " +
+                std::to_string(modelNotes) + " model note(s) in the first eight");
+
+  const char* targets[] = {"ff4", "ff5", "ff6"};
+  for (const char* target : targets) {
+    const std::string applied = setOutputDriverForCheck(QString::fromLatin1(target));
+    if (applied != target) {
+      out.push_back(std::string("convert ") + target + ": FAIL - the driver could not be put in force");
+      ok = false;
+      continue;
+    }
+    const bool converted = mapLoadedSongIntoOutputTarget("selftest-convert", false,
+                                                         /*convertOriginalAnswer=*/true);
+    out.push_back(std::string("convert ") + target + ": Convert Original applied=" +
+                  (converted ? "1" : "0") + " sourceConvertActive=" + (sourceConvertActive_ ? "1" : "0"));
+    for (const std::string& line : convertReport()) out.push_back("  " + line);
+    if (!converted || !sourceConvertActive_) {
+      out.push_back(std::string("convert ") + target +
+                    ": FAIL - Convert Original did not put the source bank in force");
+      ok = false;
+      continue;
+    }
+    // THE BANK MUST BE THE SOURCE LIBRARY, not the target game's. Compared on the sample geometry (each
+    // articulation's SPU address/loop/rate), which is what "playing FF7's samples" means to the Player, and
+    // the appended drum rows may only come AFTER the source rows.
+    const akseq::play::AkaoBank* playingBank = playback_.bank();
+    bool sourceBankInUse = playingBank != nullptr && loadedSourceBank_ != nullptr;
+    if (sourceBankInUse) {
+      const std::size_t sourceCount = loadedSourceBank_->articulationCount();
+      sourceBankInUse = playingBank->articulationCount() >= sourceCount;
+      for (std::size_t i = 0; sourceBankInUse && i < sourceCount; ++i) {
+        const akseq::play::AkaoArticulation& playing = playingBank->articulations[i];
+        const akseq::play::AkaoArticulation& source = loadedSourceBank_->articulations[i];
+        if (playing.spuStart != source.spuStart || playing.spuLoop != source.spuLoop ||
+            playing.storedRateHz != source.storedRateHz) {
+          sourceBankInUse = false;
+        }
+      }
+    }
+    out.push_back(std::string("convert ") + target + ": bank in use articulation(s)=" +
+                  std::to_string(playingBank != nullptr ? playingBank->articulationCount() : 0) +
+                  " source articulation(s)=" +
+                  std::to_string(loadedSourceBank_ != nullptr ? loadedSourceBank_->articulationCount() : 0) +
+                  " sourceSamplesInUse=" + (sourceBankInUse ? "yes" : "NO"));
+    if (!sourceBankInUse) {
+      out.push_back(std::string("convert ") + target +
+                    ": FAIL - the bank in use is not the source sample library");
+      ok = false;
+      continue;
+    }
+    // THE BAKE MUST HAVE HAPPENED FOR THE TARGET: the FF4 GAIN/ADSR folding and the drum bake are the
+    // "playing in FF4 driver mode" half; a bake=no line here means the target rules never ran.
+    const akseq::play::TargetBakeReport& bake = playback_.bakeReport();
+    out.push_back(std::string("convert ") + target + ": bake baked=" + (bake.baked ? "yes" : "no") +
+                  " drums=" + std::to_string(bake.drumHitsBaked) + " drumUnmapped=" +
+                  std::to_string(bake.drumHitsUnmapped) + " adsrFolded=" +
+                  std::to_string(bake.adsrEventsBaked) + " releaseKept=" +
+                  std::to_string(bake.adsrReleaseKept));
+    if (!bake.baked) {
+      out.push_back(std::string("convert ") + target + ": FAIL - the target bake did not run");
+      ok = false;
+      continue;
+    }
+
+    // THE EXPORT, THROUGH THE SAME FUNCTION THE EXPORT MENU CALLS.
+    const std::filesystem::path spcPath = dir / (stem.toStdString() + "_" + target + ".spc");
+    QString exportError;
+    if (!exportPsfWithOutputDriver(QString::fromLatin1(target),
+                                   QString::fromStdString(spcPath.string()), &exportError)) {
+      out.push_back(std::string("convert ") + target + ": FAIL - export: " + exportError.toStdString());
+      ok = false;
+      continue;
+    }
+    std::vector<std::uint8_t> bytes;
+    if (!akseq::play::readFileBytes(spcPath.string(), bytes) ||
+        bytes.size() != akseq::codec::snes::kSpcSnapshotSize) {
+      out.push_back(std::string("convert ") + target + ": FAIL - the written file is not a complete .spc");
+      ok = false;
+      continue;
+    }
+    auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(bytes);
+    if (!snapshot.ok()) {
+      out.push_back(std::string("convert ") + target + ": FAIL - the written snapshot does not parse");
+      ok = false;
+      continue;
+    }
+    const akseq::codec::snes::SpcSnapshot& spc = snapshot.value;
+
+    // THE DIRECTORY MUST ADDRESS EXACTLY THE USED SAMPLES. "Only the samples used in the song and ONLY them"
+    // is asserted as a count: the target's own assignable window, each entry with a non-zero start address,
+    // against the distinct articulations the eight written tracks select.
+    int firstSlot = 0;
+    int slotCount = 0;
+    int assigned = 0;
+    if (akseq::play::snesTargetDirectoryWindow(target, &firstSlot, &slotCount)) {
+      const std::size_t dirBase = static_cast<std::size_t>(spc.dspReg(0x5D)) << 8;
+      for (int k = 0; k < slotCount; ++k) {
+        const std::size_t at = dirBase + 4u * static_cast<std::size_t>(firstSlot + k);
+        if (at + 4u > spc.aram().size()) continue;
+        const std::uint16_t start = static_cast<std::uint16_t>(spc.aram()[at] |
+                                                               (spc.aram()[at + 1] << 8));
+        if (start != 0) ++assigned;
+      }
+    }
+    const akseq::codec::akao::Sequence* playingSequence = playback_.playbackSequence();
+    const akseq::codec::akao::Sequence& baked = playingSequence != nullptr ? *playingSequence : seq_;
+    std::set<std::size_t> usedArticulations;
+    for (std::size_t t = 0; t < std::min<std::size_t>(8, baked.tracks.size()); ++t) {
+      for (const auto& event : baked.tracks[t].events) {
+        if (event.opcode != 0xA1) continue;
+        usedArticulations.insert(playingBank->articulationForProgram(event.raw[0]));
+      }
+    }
+    out.push_back(std::string("convert ") + target + ": exported spc DIR slots used=" +
+                  std::to_string(assigned) + " expected distinct sample(s)=" +
+                  std::to_string(usedArticulations.size()) + " window=" + std::to_string(firstSlot) +
+                  ".." + std::to_string(firstSlot + slotCount - 1));
+    if (assigned != static_cast<int>(usedArticulations.size())) {
+      out.push_back(std::string("convert ") + target +
+                    ": FAIL - the exported directory does not carry exactly the used samples");
+      ok = false;
+      continue;
+    }
+
+    // THE SEQUENCE MUST RE-DECODE AS THE BAKED MODEL PLAYS IT. Each driver's own decoder reads the file back
+    // and the eight written tracks must agree track for track and note for note.
+    akseq::codec::akao::Sequence decodedSequence;
+    bool decoded = false;
+    std::string decodeError;
+    if (target == std::string("ff4")) {
+      auto sequence = akseq::codec::snes::decodeSpcToFf7(bytes);
+      if (sequence.ok()) {
+        decodedSequence = std::move(sequence.value);
+        decoded = true;
+      } else {
+        decodeError = sequence.error.detail;
+      }
+    } else if (target == std::string("ff5")) {
+      auto sequence = akseq::codec::snes::decodeFf5SpcToFf7(bytes);
+      if (sequence.ok()) {
+        decodedSequence = std::move(sequence.value);
+        decoded = true;
+      } else {
+        decodeError = sequence.error.detail;
+      }
+    } else {
+      auto sequence = akseq::codec::snes::decodeFf6SpcToFf7(spc);
+      if (sequence.ok()) {
+        decodedSequence = std::move(sequence.value);
+        decoded = true;
+      } else {
+        decodeError = sequence.error.detail;
+      }
+    }
+    const int decodedTracks = static_cast<int>(decodedSequence.tracks.size());
+    const int decodedNotes = countNotes(decodedSequence, 8);
+    const int bakedNotes = countNotes(baked, 8);
+    out.push_back(std::string("convert ") + target + ": exported spc re-decodes to " +
+                  std::to_string(decodedTracks) + " track(s) / " + std::to_string(decodedNotes) +
+                  " note(s); the sequencer plays " + std::to_string(bakedNotes) + " note(s) in eight");
+    if (!decoded) {
+      out.push_back(std::string("convert ") + target + ": FAIL - the file does not decode: " + decodeError);
+      ok = false;
+      continue;
+    }
+    if (decodedNotes != bakedNotes) {
+      out.push_back(std::string("convert ") + target +
+                    ": FAIL - the exported sequence is not the sequence the sequencer plays");
+      // THE PER-TRACK SPLIT: a count difference on one track is a different defect from one spread over
+      // eight, and the writer's own dropped-track/consolidation behaviour is visible here.
+      for (std::size_t t = 0; t < 8; ++t) {
+        const int sequenced = countTrackNotes(baked, t);
+        const int reDecoded = countTrackNotes(decodedSequence, t);
+        if (sequenced == 0 && reDecoded == 0) continue;
+        out.push_back(std::string("convert ") + target + ": track " + std::to_string(t + 1) +
+                      " notes sequencer=" + std::to_string(sequenced) +
+                      " re-decoded=" + std::to_string(reDecoded) +
+                      (sequenced == reDecoded ? " (same)" : " <-- DIFFERS"));
+      }
+      ok = false;
+      continue;
+    }
+    out.push_back(std::string("convert ") + target + ": PASS (source samples, exact used-sample "
+                  "manifest, sequence re-decodes as played)");
+  }
+  out.push_back(ok ? "convert: PASS" : "convert: FAIL");
+  return out;
 }
 
 std::vector<std::string> MainWindow::targetBankMappingReport() const {
@@ -13550,6 +14001,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
     const std::size_t programs = bank->articulationCount();
     importedBank = std::move(bank);
+    // THE SOURCE BANK, KEPT FOR THE CONVERT PATH: a later "Convert Original" must keep the FF8 bank, and by
+    // then `playback_.sharedBank()` may be the target game's derived bank (docs/88 §11.1).
+    loadedSourceBank_ = importedBank;
     importedBankLabel = "FF8 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
                         std::to_string(programs) + " programs)";
     // THE SONG'S REAL INSTRUMENTS, kept for the instrument tab. Moved out of the import result because
@@ -13772,6 +14226,8 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
     const std::size_t programs = bank->articulationCount();
     importedBank = std::move(bank);
+    // THE SOURCE BANK, KEPT FOR THE CONVERT PATH (the FF8 branch's twin).
+    loadedSourceBank_ = importedBank;
     importedBankLabel = "FF9 sample bank (" + std::to_string(seq_.tracks.size()) + " channels, " +
                         std::to_string(programs) + " programs)";
     // THE SONG'S REAL INSTRUMENTS, for the instrument tab (the FF8 branch's twin).
@@ -13935,6 +14391,14 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     seq_ = std::move(decoded.value);
     flattened_ = program.value.image;
     driverId_ = "ff7";
+    // THE SOURCE BANK, KEPT FOR THE CONVERT PATH. `Playback::load` also finds it, but for a SNES target that
+    // same load substitutes the TARGET game's bank for playback, so the shell has to hold the document's own
+    // bank for the Convert Original branch before any target-bank mapping can replace it.
+    if (auto sourceBank = akseq::play::AkaoBank::find(flattened_)) {
+      loadedSourceBank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*sourceBank));
+    } else {
+      loadedSourceBank_.reset();
+    }
     // THE ONE CASE WHERE THE MODEL AND THE IMAGE ARE THE SAME OBJECT. `decode()` ran on the flattened image
     // itself, and every `Event::offset` indexes it, so the hex pane's per-byte annotation is exact. Every
     // other load path replaces one or both and leaves this false.
@@ -13953,6 +14417,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       if (auto s = akseq::psf::parseTagSeconds(*v)) fadeSeconds = *s;
     }
   }
+  // KEPT FOR RELOADS: a target change or a Convert rebuilds the Player, and passing 0/0 there would silently
+  // replace the document's declared window with "loop the whole control flow".
+  loadedPlaybackSeconds_ = playbackSeconds;
+  loadedFadeSeconds_ = fadeSeconds;
 
   // PUT THE RESOLVED OUTPUT TARGET IN FORCE BEFORE THE PLAYER IS BUILT. The allocation policy (FF8/FF9's
   // dynamic channels) and FF9's reserved-voice cursor are read when the Player is constructed, so this must

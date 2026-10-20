@@ -866,6 +866,18 @@ class MainWindow : public QMainWindow {
   // and the lines it prints record WHICH PICKER IT ASKED FIRST. That order is the evidence for the fix - the
   // reported defect was a save picker followed by an OPEN picker.
   [[nodiscard]] std::vector<std::string> psfExportViaDialogForCheck(const QString& outPath);
+  // THE USER'S SCENARIO 1 AS A CHECK (2026-10-19): an FF7 song opened under the FF4/FF5/FF6 driver, the
+  // mapping modal's "Convert Original" answer applied through the SAME function the accept button calls,
+  // then an SPC export through the SAME function the Export menu calls. For each SNES writer it prints the
+  // bank actually playing (the FF7 library, its articulations and appended drum rows), the target bake
+  // report, and what the written `.spc` re-decodes to with that driver's own decoder - so "the sound is
+  // FF7's through the FF4 driver" and "the sequence plays back exactly as the sequencer" are measured, not
+  // claimed. `outDir` must exist. Any line containing "FAIL" means the scenario is not fixed.
+  [[nodiscard]] std::vector<std::string> convertSelfTest(const QString& outDir);
+  // APPLY "CONVERT ORIGINAL" FOR THE SESSION'S TARGET WITHOUT THE MODAL, for `--convert-original` (the
+  // headless/MCP seam): runs the same `convertLoadedSongToTarget` the modal's accept branch runs, then reports
+  // the converted bank, its bake and its export expectations. Returns true when the source bank is in force.
+  bool applyConvertOriginalForCheck(std::vector<std::string>* report);
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;
@@ -1536,7 +1548,42 @@ class MainWindow : public QMainWindow {
   // `importSampleFromInput` is false for an AUTOMATIC (non-user) binding: the modal's suggestion pass is
   // used to choose the rows, but the imported-sample action is a user gesture and its transcode stalled a
   // headless auto-bind (2026-10-18), so the automatic path skips it and maps onto the target bank's own rows.
-  bool mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput = true);
+  bool mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput = true,
+                                     bool convertOriginalAnswer = false);
+  // ---- THE PS1 -> SNES "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule) -------------------------
+  //
+  // "When opening an FF7 song in FF4's driver ... EXPECTED: the song should open up in the sequencer, and
+  // replace the entire FF4 sample library with the FF7 sample library converted to BRR. The music should be
+  // playing in FF4 driver mode meaning all sounds should have ADPCM converted to GAIN using our table as a
+  // reference."
+  //
+  // The modal's Convert Original button (and only it - Arrange to Driver still maps onto the target game's
+  // palette) means: KEEP THE SOURCE'S OWN SAMPLES. The source bank is augmented with the song's drum-kit
+  // records as named percussion articulations (the shared drum bake needs rows to map a kit record onto,
+  // and the FF7 bank has none), then loaded as the playback bank so `Playback::load` bakes the target
+  // driver's own rules onto it: the FF4 GAIN envelopes are derived from the PlayStation ADSR fields through
+  // the shared conversion table matrix (`codec::snes::conversion`), not from a hardcoded copy. The export
+  // then encodes the USED source samples as BRR into the target snapshot (`OutputRequest::
+  // transcodeSourceSamples`); nothing of the target game's sample library is played or written.
+  //
+  // Returns true when the converted bank is in force. `reason` names the caller for the summary line.
+  bool convertLoadedSongToTarget(const char* reason);
+  // The FF7/FF8/FF9 bank the LOADED document carries, captured at load time (before any target-bank mapping
+  // replaced the playback bank). Null for a song with no source sample set of its own.
+  std::shared_ptr<const akseq::play::AkaoBank> loadedSourceBank_;
+  // The converted source bank in force, the writer it was baked for, the one printable summary, and how
+  // many drum rows were appended. Reset by every load and by a driver change that leaves the pair.
+  std::shared_ptr<const akseq::play::AkaoBank> convertedSourceBank_;
+  std::string convertedTargetDriverId_;
+  std::string convertedBankSummary_;
+  int convertedBankDrumRows_ = 0;
+  bool sourceConvertActive_ = false;
+  // The playback window the document declared, kept so a reload (target change / Convert) preserves the
+  // song's own end rather than silently looping the whole control flow.
+  double loadedPlaybackSeconds_ = 0.0;
+  double loadedFadeSeconds_ = 0.0;
+  // The facts about the converted state, one line each, for `--report` and `convertSelfTest`.
+  [[nodiscard]] std::vector<std::string> convertReport() const;
   // Build the TARGET-BANK modal for the loaded song against `choice`, shared by the mapping path and the
   // `--shot-dialog map` photograph so the two cannot show different dialogs. Null when nothing can be built.
   std::unique_ptr<class InstrumentMappingDialog> buildTargetBankMappingDialog(
