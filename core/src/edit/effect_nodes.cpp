@@ -57,6 +57,18 @@ constexpr EffectNodeInfo kInfos[] = {
     {EffectNodeKind::TremoloOff, EffectNodeSink::Tremolo, "effect.node.tremoloOff.name",
      "effect.node.tremoloOff.explain", NodeLaw::Inferred, "docs/32 §2.2", 0xBA, "TremoloOff",
      false},
+    {EffectNodeKind::VibratoArm, EffectNodeSink::Vibrato, "effect.node.vibratoArm.name",
+     "effect.node.vibratoArm.explain", NodeLaw::Measured,
+     "docs/32 §2.2/§3", 0xB4,
+     "Vibrato", false},
+    {EffectNodeKind::VibratoDepth, EffectNodeSink::Vibrato, "effect.node.vibratoDepth.name",
+     "effect.node.vibratoDepth.explain", NodeLaw::Measured, "docs/32 §2.2/§3", 0xB5,
+     "VibratoDepth", false},
+    {EffectNodeKind::VibratoSlide, EffectNodeSink::Vibrato, "effect.node.vibratoSlide.name",
+     "effect.node.vibratoSlide.explain", NodeLaw::Inferred, "docs/77 §1 (0xDD length, depth)", 0xDD,
+     "VibratoDepthFade", false},
+    {EffectNodeKind::VibratoOff, EffectNodeSink::Vibrato, "effect.node.vibratoOff.name",
+     "effect.node.vibratoOff.explain", NodeLaw::Inferred, "docs/32 §2.2", 0xB6, "VibratoOff", false},
 };
 
 }  // namespace
@@ -85,7 +97,8 @@ const char* nodeLawKey(NodeLaw law) noexcept {
 bool tabHasEffectNodes(EffectKind kind) noexcept {
   // The modulation tabs grow one increment at a time (docs/93 §7/§8). A tab with no model yet must not be
   // drawn with an empty glyph layer as though the song had no nodes.
-  return kind == EffectKind::Pan || kind == EffectKind::TremoloDepth;
+  return kind == EffectKind::Pan || kind == EffectKind::TremoloDepth ||
+         kind == EffectKind::VibratoDepth;
 }
 
 namespace {
@@ -402,6 +415,150 @@ void extractTremolo(const Sequence& sequence, std::uint8_t track, std::vector<Ef
   }
 }
 
+// The vibrato sink: the same arm/depth/slide/off shape as tremolo (0xB4/0xB5/0xDD/0xB6), with one extra fact
+// the driver stores in the depth byte: bit 7 selects the WIDE cents range instead of the narrow one. The law is
+// genuinely MEASURED here (docs/32 §2.2/§3: rate 6.53/code, depth ~10 c p-p at depth 10), unlike tremolo.
+void extractVibrato(const Sequence& sequence, std::uint8_t track, std::vector<EffectNode>& nodes) {
+  int depthValue = 0;
+  std::size_t openArm = static_cast<std::size_t>(-1);
+
+  struct PendingSlide {
+    bool active = false;
+    std::int32_t startTick = 0;
+    int from = 0;
+    std::int32_t landTick = 0;
+    int target = 0;
+    std::int32_t length = 0;
+    std::uint32_t offset = kNoOffset;
+  };
+  PendingSlide slide;
+
+  const auto emitSlideLanding = [&]() {
+    EffectNode land;
+    land.kind = EffectNodeKind::VibratoSlide;
+    land.sink = EffectNodeSink::Vibrato;
+    land.shape = rampShape(slide.from, slide.target);
+    land.tick = slide.landTick;
+    land.value = slide.target;
+    land.target = slide.target;
+    land.lengthTicks = slide.length;
+    land.rampEnd = true;
+    land.offset = slide.offset;
+    nodes.push_back(land);
+  };
+  const auto settleSlideAt = [&](std::int32_t tick) {
+    if (!slide.active) return;
+    if (tick >= slide.landTick) {
+      emitSlideLanding();
+      slide.active = false;
+      return;
+    }
+    EffectNode cut;
+    cut.kind = EffectNodeKind::VibratoSlide;
+    cut.sink = EffectNodeSink::Vibrato;
+    cut.shape = NodeShape::Cut;
+    cut.tick = tick;
+    cut.value = valueAt(slide.startTick, slide.from, slide.landTick, slide.target, tick);
+    cut.target = slide.target;
+    cut.lengthTicks = slide.length;
+    cut.rampEnd = true;
+    cut.readOnly = true;
+    nodes.push_back(cut);
+    slide.active = false;
+  };
+
+  std::int32_t lastTick = 0;
+  for (const Event& e : sequence.tracks[track].events) {
+    lastTick = std::max(lastTick, e.tick);
+    switch (e.opcode) {
+      case 0xB4: {  // Vibrato arm: delay, rate, form
+        EffectNode arm;
+        arm.kind = EffectNodeKind::VibratoArm;
+        arm.sink = EffectNodeSink::Vibrato;
+        arm.shape = NodeShape::Arm;
+        arm.tick = e.tick;
+        arm.value = depthValue;
+        arm.offset = e.offset;
+        arm.settings.delay = static_cast<int>(e.raw[0]);
+        arm.settings.rate = static_cast<int>(e.raw[1]);
+        arm.settings.form = static_cast<int>(e.raw[2]) & 0x0F;
+        arm.settings.depth = depthValue;
+        nodes.push_back(arm);
+        openArm = nodes.size() - 1;
+        break;
+      }
+      case 0xB5: {  // VibratoDepth: depth + bit 7's cents range
+        settleSlideAt(e.tick);
+        const int raw = static_cast<int>(e.operand);
+        depthValue = raw & 0x7F;
+        EffectNode depth;
+        depth.kind = EffectNodeKind::VibratoDepth;
+        depth.sink = EffectNodeSink::Vibrato;
+        depth.shape = NodeShape::Set;
+        depth.tick = e.tick;
+        depth.value = depthValue;
+        depth.offset = e.offset;
+        depth.settings.depth = depthValue;
+        depth.settings.depthRange = (raw & 0x80) != 0 ? 1 : 0;
+        nodes.push_back(depth);
+        if (openArm != static_cast<std::size_t>(-1)) {
+          nodes[openArm].settings.depth = depthValue;
+          nodes[openArm].settings.depthRange = depth.settings.depthRange;
+          nodes[openArm].value = depthValue;
+        }
+        break;
+      }
+      case 0xDD: {  // VibratoDepthFade: length, target
+        settleSlideAt(e.tick);
+        const std::int32_t length = e.raw[0] == 0 ? 256 : static_cast<std::int32_t>(e.raw[0]);
+        const int target = static_cast<int>(e.raw[1]) & 0x7F;
+        EffectNode start;
+        start.kind = EffectNodeKind::VibratoSlide;
+        start.sink = EffectNodeSink::Vibrato;
+        start.shape = rampShape(depthValue, target);
+        start.tick = e.tick;
+        start.value = depthValue;
+        start.target = target;
+        start.lengthTicks = length;
+        start.offset = e.offset;
+        nodes.push_back(start);
+        slide.active = true;
+        slide.startTick = e.tick;
+        slide.from = depthValue;
+        slide.landTick = e.tick + length;
+        slide.target = target;
+        slide.length = length;
+        slide.offset = e.offset;
+        depthValue = target;
+        break;
+      }
+      case 0xB6: {  // Vibrato off
+        settleSlideAt(e.tick);
+        EffectNode off;
+        off.kind = EffectNodeKind::VibratoOff;
+        off.sink = EffectNodeSink::Vibrato;
+        off.shape = NodeShape::Off;
+        off.tick = e.tick;
+        off.offset = e.offset;
+        nodes.push_back(off);
+        if (openArm != static_cast<std::size_t>(-1)) {
+          nodes[openArm].regionEndTick = e.tick;
+          nodes[openArm].regionStillOn = false;
+          openArm = static_cast<std::size_t>(-1);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (slide.active) emitSlideLanding();
+  if (openArm != static_cast<std::size_t>(-1)) {
+    nodes[openArm].regionEndTick = std::max(lastTick, nodes[openArm].tick);
+    nodes[openArm].regionStillOn = true;
+  }
+}
+
 }  // namespace
 
 std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track, EffectKind tabKind) {
@@ -409,6 +566,7 @@ std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track
   if (track >= sequence.tracks.size() || !tabHasEffectNodes(tabKind)) return nodes;
   if (tabKind == EffectKind::Pan) extractPan(sequence, track, nodes);
   if (tabKind == EffectKind::TremoloDepth) extractTremolo(sequence, track, nodes);
+  if (tabKind == EffectKind::VibratoDepth) extractVibrato(sequence, track, nodes);
   std::stable_sort(nodes.begin(), nodes.end(),
                    [](const EffectNode& a, const EffectNode& b) { return a.tick < b.tick; });
   return nodes;

@@ -1143,6 +1143,17 @@ effect.node.tremoloSlide.name = Tremolo depth fade
 effect.node.tremoloSlide.explain = 0xDE, a depth ramp: start handle = length, landing = target. An interrupted slide is cut and read-only.
 effect.node.tremoloOff.name = Tremolo off
 effect.node.tremoloOff.explain = 0xBA, switches the tremolo off; the region ends here.
+effect.node.vibratoArm.name = Vibrato LFO
+effect.node.vibratoArm.explain = 0xB4: vibrato on (delay, rate, LFO form). The rate and depth laws are MEASURED here: f = 6.53/code, ~10 cents p-p at depth 10.
+effect.node.vibratoDepth.name = Vibrato depth
+effect.node.vibratoDepth.explain = 0xB5: the pitch wobble's depth; bit 7 selects the wide (+/-700 cents) range instead of the narrow (+/-50 cents) one.
+effect.node.vibratoSlide.name = Vibrato depth fade
+effect.node.vibratoSlide.explain = 0xDD: a depth ramp. Start handle = length, landing = target; an interrupted slide is cut and read-only.
+effect.node.vibratoOff.name = Vibrato off
+effect.node.vibratoOff.explain = 0xB6: switches the vibrato off; the region ends here.
+effect.page.depthRange = range {range}
+effect.page.depthRangeWide = +/-700 cents (bit 7)
+effect.page.depthRangeNarrow = +/-50 cents
 effect.page.title = TYPED NODES
 effect.page.click = click a node on the lane to explain it here
 effect.page.selected = selected node

@@ -228,10 +228,48 @@ int main() {
     if (cut != nullptr) check(cut->value == 50 && cut->target == 120, "with the interpolated value and the aim kept");
   }
 
+  // ---- Vibrato: arm -> depth (with the cents-range bit) -> slide -> off ----------------------------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xB4, 96, 0x20, 3, 2, 1, 6));   // arm: delay 2, rate 1, form 6
+    seq.tracks[0].events.push_back(control(0xB5, 96, 0x21, 1, 0x8A, 0));    // depth 10, bit 7 = wide cents
+    seq.tracks[0].events.push_back(control(0xDD, 200, 0x22, 2, 48, 40));    // slide to depth 40 over 48 ticks
+    seq.tracks[0].events.push_back(control(0xB6, 480, 0x23, 0, 0, 0));      // off
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::VibratoDepth);
+    check(nodes.size() == 5, "arm, depth, slide start, slide landing and off are five nodes");
+    const EffectNode* arm = findNode(nodes, EffectNodeKind::VibratoArm, 96);
+    check(arm != nullptr, "the 0xB4 is a VibratoArm node");
+    if (arm != nullptr) {
+      check(arm->settings.delay == 2 && arm->settings.rate == 1 && arm->settings.form == 6,
+            "carrying delay, rate and LFO form");
+      check(arm->settings.depth == 10 && arm->settings.depthRange == 1,
+            "its depth and the WIDE cents range (0xB5 bit 7) are synced onto the arm in force");
+      check(arm->regionEndTick == 480 && !arm->regionStillOn, "the region runs to the 0xB6 off");
+      check(akseq::edit::effectNodeInfo(EffectNodeKind::VibratoArm).law == NodeLaw::Measured,
+            "the vibrato rate/depth laws are MEASURED (docs/32 section 2.2/3), unlike tremolo's");
+    }
+    const EffectNode* depth = findNode(nodes, EffectNodeKind::VibratoDepth, 96);
+    check(depth != nullptr && depth->settings.depthRange == 1, "the 0xB5 node carries the wide-range bit");
+    const EffectNode* landing = findNode(nodes, EffectNodeKind::VibratoSlide, 248, true);
+    check(landing != nullptr && landing->value == 40 && !landing->readOnly,
+          "the depth slide lands on its target at its own tick");
+  }
+  {
+    // Interrupted 0xDD: a disabled vibrato must not be drawn landing where it never did.
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xDD, 100, 0x30, 2, 240, 120));
+    seq.tracks[0].events.push_back(control(0xB5, 200, 0x31, 1, 10, 0));
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::VibratoDepth);
+    check(countKind(nodes, EffectNodeKind::VibratoSlide) == 2, "start + cut, no landing at tick 340");
+    const EffectNode* cut = findNode(nodes, EffectNodeKind::VibratoSlide, 200, true);
+    check(cut != nullptr && cut->shape == NodeShape::Cut && cut->readOnly && cut->value == 50,
+          "the interrupting 0xB5 cuts the slide at 200 with the interpolated value 50");
+  }
+
   // ---- The registry: keys (not words), law status, opcodes ----------------------------------------------
   {
     const auto infos = akseq::edit::effectNodeInfos();
-    check(infos.size() == 9, "five Pan-kind and four Tremolo-kind registry rows");
+    check(infos.size() == 13, "five Pan, four Tremolo and four Vibrato registry rows");
     bool allNamesResolve = true;
     bool allExplainsResolve = true;
     for (const auto& info : infos) {
@@ -263,6 +301,9 @@ int main() {
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::TremoloSlide, LevelTargetFamily::SnesV1) ==
               LevelExportOutcome::Baked,
           "ff4 converts the depth slide with the rest of the tremolo");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::VibratoArm, LevelTargetFamily::SnesV4) ==
+              LevelExportOutcome::Baked,
+          "ff6 $C9/$CA converts the vibrato, so it is baked rather than dropped");
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanSet, LevelTargetFamily::PlayStation) ==
               LevelExportOutcome::Native,
           "a pan set is a native PS1 event");
@@ -287,6 +328,8 @@ int main() {
     check(akseq::edit::tabHasEffectNodes(EffectKind::Pan), "the Pan tab has a typed-node model");
     check(akseq::edit::tabHasEffectNodes(EffectKind::TremoloDepth),
           "the Tremolo tab has a typed-node model too");
+    check(akseq::edit::tabHasEffectNodes(EffectKind::VibratoDepth),
+          "and the Vibrato tab has one");
     Sequence trem;
     trem.tracks.resize(1);
     trem.tracks[0].events.push_back(control(0xB9, 0, 0x30, 1, 10, 0));

@@ -958,6 +958,17 @@ effect.node.tremoloSlide.name = トレモロ深さフェード
 effect.node.tremoloSlide.explain = 0xDE、深さのランプ: 開始=長さ、着地=目標値。中断されたスライドはカットされ読み取り専用です。
 effect.node.tremoloOff.name = トレモロオフ
 effect.node.tremoloOff.explain = 0xBA、トレモロをオフにします。範囲はここで終わります。
+effect.node.vibratoArm.name = ビブラートLFO
+effect.node.vibratoArm.explain = 0xB4: ビブラートオン (ディレイ・レート・LFOフォーム)。レートと深さの法則は実測: f = 6.53/code、深さ10で約10セント p-p。
+effect.node.vibratoDepth.name = ビブラート深さ
+effect.node.vibratoDepth.explain = 0xB5: ピッチの揺れ幅。bit 7 で広い範囲 (±700セント) を選び、それ以外は狭い範囲 (±50セント)。
+effect.node.vibratoSlide.name = ビブラート深さフェード
+effect.node.vibratoSlide.explain = 0xDD: 深さのランプ。開始=長さ、着地=目標値。中断されたスライドはカットされ読み取り専用です。
+effect.node.vibratoOff.name = ビブラートオフ
+effect.node.vibratoOff.explain = 0xB6: ビブラートをオフにします。範囲はここで終わります。
+effect.page.depthRange = 範囲 {range}
+effect.page.depthRangeWide = ±700セント (bit 7)
+effect.page.depthRangeNarrow = ±50セント
 effect.page.title = 型付きノード
 effect.page.click = レーン上のノードをクリックするとここに説明が出ます
 effect.page.selected = 選択中のノード

@@ -71,6 +71,10 @@ enum class EffectNodeKind : std::uint8_t {
   TremoloDepth,  // 0xB9 TremoloDepth: a Set of the depth in force
   TremoloSlide,  // 0xDE TremoloDepthFade: length + target; rampEnd distinguishes start from landing/cut
   TremoloOff,    // 0xBA Tremolo off
+  VibratoArm,    // 0xB4 Vibrato arm: delay, rate, form
+  VibratoDepth,  // 0xB5 VibratoDepth: the depth plus bit 7's wide/narrow cents range
+  VibratoSlide,  // 0xDD VibratoDepthFade: length + target; rampEnd distinguishes start from landing/cut
+  VibratoOff,    // 0xB6 Vibrato off
   Count
 };
 
@@ -81,6 +85,7 @@ struct EffectNodeSettings {
   int rate = -1;
   int form = -1;   // the driver's LFO table index (0..15), NOT a frequency
   int depth = -1;  // 0..127 in the model's units
+  int depthRange = -1;  // 0xB5 bit 7: 0 = the narrow cents range, 1 = the wide one; -1 when no such field
 };
 
 // ONE TYPED NODE on a modulation tab.

@@ -957,6 +957,7 @@ int LaneCanvas::lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) 
     if (node.tick > tick) break;
     if (sink == EffectNodeSink::PanLfo && node.kind == EffectNodeKind::PanLfoDepth) depth = node.value;
     if (sink == EffectNodeSink::Tremolo && node.kind == EffectNodeKind::TremoloDepth) depth = node.value;
+    if (sink == EffectNodeSink::Vibrato && node.kind == EffectNodeKind::VibratoDepth) depth = node.value;
     if (node.shape == akseq::edit::NodeShape::Arm && node.sink == sink && node.settings.depth > depth) {
       depth = node.settings.depth;
     }
@@ -1033,7 +1034,11 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
         // TREMOLO / VIBRATO: the lane draws the DEPTH PARAMETER, not the modulated level, so a value-unit band
         // would be a category error. Draw the shape at a readable amplitude scaled by depth and keep the
         // numbers (delay/rate/form/depth and the law badge) in the pane.
-        const int amplitudePx = static_cast<int>(std::lround((depth / 127.0) * (plotH * 0.35)));
+        // A readable scale, not the unit mapping: depths in the corpus are often 8-15, which a linear 0..127
+        // mapping would shrink to a few pixels. The square root keeps small depths visible; the pane carries
+        // the actual number and the law badge, so the drawing never claims a unit it does not have.
+        const double normalised = std::sqrt(std::clamp(depth / 127.0, 0.0, 1.0));
+        const int amplitudePx = static_cast<int>(std::lround(normalised * (plotH * 0.30)));
         waveY = centreY - static_cast<int>(std::lround(norm * amplitudePx));
         waveY = std::clamp(waveY, band.top() + 2, band.bottom() - 2);
       }
@@ -1244,10 +1249,21 @@ QString LaneCanvas::selectedEffectNodeText() const {
     const auto field = [](int value) {
       return value < 0 ? QStringLiteral("-") : QString::number(value);
     };
-    lines << tr("effect.page.settings", {{"delay", field(node.settings.delay).toStdString()},
-                                         {"rate", field(node.settings.rate).toStdString()},
-                                         {"form", field(node.settings.form).toStdString()},
-                                         {"depth", field(node.settings.depth).toStdString()}});
+    QString settings = tr("effect.page.settings",
+                          {{"delay", field(node.settings.delay).toStdString()},
+                           {"rate", field(node.settings.rate).toStdString()},
+                           {"form", field(node.settings.form).toStdString()},
+                           {"depth", field(node.settings.depth).toStdString()}});
+    if (node.settings.depthRange >= 0) {
+      // 0xB5's bit 7 is a real setting; it shares the settings line because the short ribbon pane cannot afford
+      // a line of its own for it.
+      settings += QStringLiteral("  ") +
+                  tr("effect.page.depthRange",
+                     {{"range", tr(node.settings.depthRange != 0 ? "effect.page.depthRangeWide"
+                                                                : "effect.page.depthRangeNarrow")
+                                   .toStdString()}});
+    }
+    lines << settings;
     if (node.regionEndTick >= 0) {
       lines << tr(node.regionStillOn ? "effect.page.armOpen" : "effect.page.arm",
                   {{"start", std::to_string(node.tick)},

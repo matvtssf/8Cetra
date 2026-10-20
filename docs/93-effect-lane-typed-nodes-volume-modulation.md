@@ -210,10 +210,21 @@ explanation/law/export. `tests/effect_nodes.cpp` grew to 75 checks (arm settings
 at 248, an interrupted slide cut at 200 with interpolated 50, ff6 converts tremolo rather than dropping it,
 tab-guard dispatch).
 
-## 9. Remaining increments (planned)
+**Increment 4 — Vibrato (this commit).** `EffectNodeKind` gains VibratoArm (`0xB4`: delay, rate, form),
+VibratoDepth (`0xB5`: the depth PLUS bit 7's wide/narrow cents range, carried in `EffectNodeSettings::depthRange`
+and shown on the same settings line to save a ribbon line), VibratoSlide (`0xDD`, cut when interrupted) and
+VibratoOff (`0xB6`). The extraction mirrors tremolo but its registry rows are `NodeLaw::Measured` for the arm
+and depth — docs/32 §2.2/§3 has measured this family (rate `6.53 ± 0.02`/code, depth ~10 c p-p at depth 10) —
+which is the first tab where the law badge reads MEASURED. The scope's readable amplitude scale became a square
+root of depth/127 so the corpus's typical depths (8–15) are visible instead of a few pixels; the drawing never
+claims a unit it does not have (the pane carries the numbers and the badge). Screenshot: 214 J-E-N-O-V-A track
+4 (three arms at delay 96/rate 1/form 6/depth 10, narrow cents range) — the pane fits name, merged settings
+(with range), source, explanation, `law: measured (docs/32 §2.2/§3)` and the export sentence.
+`tests/effect_nodes.cpp` grew to 95 checks (arm operands and synced depth/range, region to 0xB6, slide landing,
+interrupted 0xDD cut with interpolated 50, Measured law pin, ff6 bakes vibrato).
 
-4. **Vibrato** — extract arm/depth/slide/off, truncation for `0xDD`, measured badges (docs/32 §2.2 has measured
-   rate/depth), tests, keys, screenshot.
+## 9. Remaining increment (planned)
+
 5. **Pitch** — extract slide/portamento/tune/transpose/octave one-shots and state, `0xA4` truncation, tests,
    keys, screenshot.
 
