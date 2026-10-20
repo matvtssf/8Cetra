@@ -14,7 +14,7 @@ that if the format is "just the default PlayStation format", it opens up a lot o
 | Corpus | Docs | Format family | Same as FF5 PSX? |
 |---|---|---|---|
 | FF5 PSX (`FFAPSX/FF5`) | 56 songs + `ff5.psflib` | **Sony PSY-Q `libsnd`: `pQES` SEQ v1 + `pBAV` VAB v7**, 480 ticks/quarter, one shared 35-program VAB across all songs | — |
-| FF1 Origins PSX (`FF12PSF/1xx`) | 34 docs | **Sony `pQES` SEQ + `pBAV` VAB**, but the PSF is a whole game image and the playing song is a VAB+SEQ pair loaded in RAM (no per-song overlay) | Yes: same libsnd family as FF5 |
+| FF1 Origins PSX (`FF12PSF/1xx` + 901/902) | 36 docs | **Sony `pQES` SEQ + `pBAV` VAB**, but the PSF is a whole game image and the playing song is a VAB+SEQ pair loaded in RAM (no per-song overlay) | Yes: same libsnd family as FF5 |
 | FF6 PSX (`FFAPSX/FF6`) | 85 songs + `ff6.psflib` | **Undocumented TOSE "SNTp" engine**: overlay descriptor + `SNTp` instrument bank + 32-bit-word sequence language | **No** |
 | Chrono Trigger PSX (`CTPSX`) | 75 songs (real `ct.psflib` found) | **The same TOSE "SNTp" engine as FF6 PSX** — same container, bank and sequence layout, and the same sequence-parsing code | **No** |
 | FF2 Origins PSX (`FF12PSF/2xx`) | 27 docs | **AKAO VERSION_3_2** (FF9 generation) at the FF9 VMAs; it already loads through the FF9 importer as FF9 | No — it is AKAO, not Sony/TOSE |
