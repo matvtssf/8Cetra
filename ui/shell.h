@@ -1066,6 +1066,10 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] std::string setOutputDriverForCheck(const QString& driverId);
   // CHECK SEAM: the user's own driver-base document for a non-FF7 PSF export.
   void setOutputDriverBaseForCheck(const QString& path);
+  // CHECK SEAM: the mapping modal's consolidation answer for a HEADLESS Convert Original (the modal reads
+  // a checkbox; a script cannot). 0 means leave the track list alone. The same budget the accepted modal
+  // would return is applied through `applyTrackConsolidation`, so a headless run measures the real path.
+  void setSnesConsolidateForCheck(int budget);
   // The write itself, separated from the modal so the check and the click share one body: a check that set
   // `currentDriverId_` on its own could pass while the path a user takes did nothing.
   void onDriverChange(const QString& driverId);

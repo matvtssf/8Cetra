@@ -82,6 +82,13 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
   // APPLY CONVERT ORIGINAL AT LOAD, WITHOUT THE MODAL. Paired with `--output-driver` and `--mcp-port` this is
   // how the converted session is queried live (the 8Cetra MCP's akseq_status/snapshot read the bank and bake
   // the session is actually playing).
+  opts.consolidateToOption = QCommandLineOption(
+      QStringLiteral("consolidate-to"),
+      QStringLiteral("Consolidate the song to N target channels before a headless Convert Original "
+                   "and export - the mapping modal's consolidation answer, without the modal."),
+      QStringLiteral("tracks"));
+  parser.addOption(opts.consolidateToOption);
+
   opts.convertOriginalOption = QCommandLineOption(
       QStringLiteral("convert-original"),
       QStringLiteral("Apply the mapping modal's Convert Original to the loaded song for the target in force "

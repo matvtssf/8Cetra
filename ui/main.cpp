@@ -100,6 +100,13 @@ int main(int argc, char** argv) {
     window.setOutputDriverBaseForCheck(parser.value(opts.driverBaseOption));
   }
 
+  // THE MAPPING MODAL'S CONSOLIDATION ANSWER, headless: `--consolidate-to N` applies the same budget
+  // the accepted modal returns, before a `--convert-original` and the export, so a script can measure
+  // the consolidated path (and its writer loops) without clicking.
+  if (parser.isSet(opts.consolidateToOption)) {
+    window.setSnesConsolidateForCheck(parser.value(opts.consolidateToOption).toInt());
+  }
+
   // THE SONG-LIST MODAL IS SUPPRESSED FOR EVERY CHECK RUN — and the decision is made BEFORE any load,
   // not after: `--rom` opens a ROM (and would open the picker over it) further down, so the flag has to
   // already be set there or a headless run blocks on a modal no one will ever click. Any of the
@@ -122,6 +129,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-songlist-preview")) ||
                         parser.isSet(QStringLiteral("selftest-convert")) ||
                         parser.isSet(QStringLiteral("convert-original")) ||
+                        parser.isSet(opts.consolidateToOption) ||
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||

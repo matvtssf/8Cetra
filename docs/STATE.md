@@ -382,3 +382,17 @@ measures 647 notes against the sequencer's 599 (extra notes at ticks 5,808-6,334
 non-consolidated export measures 551/551). Final gates on the canonical build: ctest **127/127**,
 selftests_all **12/12** (incl. ui-strings en+ja), dist package rebuilt and `dist\8Cetra\8Cetra.exe
 --selftest-convert` PASS.
+
+**Round 2 follow-up (same night, consolidated-export loop):** the consolidated VGMTrans mismatch was chased to
+its cause with an instrumented VGMTrans build (event trace) and writer diagnostics: a merged source note could
+sit at a tick where the destination already has an own tie/rest event, so the FF4 writer (which walks events in
+time order) overshot its clock (measured closing `$F0` at tick 6336 instead of 5760). Fixes: merged notes may no
+longer start on an own note/tie/rest tick (999: 6 colliding notes dropped, model 593, re-decode 593/593); the
+consolidated End tick is clamped to a looping destination's own end; merged-event byte offsets are cleared so
+they cannot be read as the loop point. Residual: VGMTrans's consolidated MIDI still reports extra loop-tail
+notes (636 vs 593) because a note inside an own REST span still over-advances the writer; the proper fix is to
+split the rest around the merged note in the consolidation model (named limit). Added `--consolidate-to N`, the
+headless form of the mapping modal's consolidation answer, so `--convert-original --export-psf --report` can
+produce and check a consolidated file without clicking; the non-consolidated export is unchanged (sha256
+E66622CC…37B2C6, VGMTrans 8 tracks / 551 notes). ctest 128/128 green during this round; packaging blocked
+temporarily by another workstream's in-flight ui/effect_rack_view.cpp.

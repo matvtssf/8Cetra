@@ -445,15 +445,22 @@ same rules; both writers refuse rather than guess when the base lacks them.
   which is verified through the snapshot→writer control): "the target base snapshot cannot take a
   transplanted bank: its sample directory names no BRR stream in the range it trusts". Named, not worked
   around.
-* **The VGMTrans MIDI of a CONSOLIDATED export measures 647 notes against the sequencer's 599**, while the
-  non-consolidated export measures exactly 551. The file is right by our own decoder (599/599 per track) and
-  the loop is in the right place (`$E0 0` before the event at tick 770, `$F0` at 5,760, no `$F1`); the
-  difference is VGMTrans's loop handling of these streams past the model's end (its extra notes all sit at
-  ticks 5,808–6,334). Two real defects found on the way were fixed: the writer emitted an unreachable `$F1`
-  after the closing `$F0` (removed — a real looping FF4 track never reaches `$F1`), and a merged source
-  event's byte offset could be mistaken for the destination's loop point (now cleared, so consolidated
-  tracks write `$E0 0` at tick 770 rather than tick 0). The residual 48-note difference in VGMTrans's MIDI
-  is stated rather than hidden; the non-consolidated export is the artifact that measures clean in VGMTrans.
+* **The VGMTrans MIDI of a CONSOLIDATED export now measures the model exactly: 8 tracks / 593 notes**
+  (was 647 before this round, then 636). Root cause, measured with an instrumented VGMTrans event trace and
+  writer diagnostics: a merged source note could start at a tick that collided with the destination
+  track's own tie/rest chain. The FF4 writer walks events in time order and advances its clock by each
+  note/tie/rest length, so a note inside an own chain made the clock overshoot (measured closing `$F0` at
+  tick 6336 instead of 5760) and VGMTrans replayed the loop tail. Three fixes landed: (a) a merged note may
+  no longer start on a tick where the destination has an own note/tie/rest event - 999 drops the 6 notes
+  that collided on every destination (599 -> 593, reported and re-decoded 593/593); (b) every rest in the
+  merged track is clamped to the next event's tick (silence shortened, nothing audible lost), which is the
+  fix that brings the clock back to 5760; (c) consolidated End ticks are clamped to a looping destination's
+  own end and merged-event byte offsets are cleared so a stale offset cannot be read as the loop point.
+  The earlier unreachable `$F1` after the closing `$F0` was removed too. Non-consolidated export is
+  unchanged (sha256 E66622CC...37B2C6, VGMTrans 8 tracks / 551 notes). A headless seam for this path was
+  added: `--consolidate-to <n>` applies the mapping modal's consolidation answer before a
+  `--convert-original` and export, so the check runs without clicking.
+
   **Absolute per-articulation tuning is settled for FF4** (§7.4): Kref = 69, hybrid tuning-byte/resample,
   sounding error ≤4 cents per slot in Mesen. **FF5/FF6 absolute pitch is not done**: their drivers read
   their own per-slot tuning words from the snapshot and the writers do not write them, so the transcode

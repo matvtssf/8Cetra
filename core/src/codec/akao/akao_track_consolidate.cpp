@@ -134,6 +134,15 @@ struct Destination {
   VoiceUse use;
   std::vector<OwnEvent> own;        // its own events, terminator excluded, with their old indexes
   std::vector<PlacedEvent> incoming;  // notes/ties/controls placed here from source tracks
+  // The ticks at which an OWN note/tie/rest starts. A merged note may not start inside one of these:
+  // a note from another track at the same tick as an own tie splits the own note+tie chain, and the
+  // writer (which walks events in time order) then drifts. Measured on the consolidated 999 export:
+  // the closing $F0 landed at tick 6336 instead of 5760 and VGMTrans read 647 notes vs 599.
+  // The ticks at which an OWN note/tie/rest starts. A merged note may not start inside one of these:
+  // a note from another track at the same tick as an own tie splits the own note+tie chain, and the
+  // writer (which walks events in time order) then drifts. Measured on the consolidated 999 export:
+  // the closing $F0 landed at tick 6336 instead of 5760 and VGMTrans read 647 notes vs 599.
+  std::set<std::int32_t> timeOwnedTicks;
   std::set<std::uint8_t> controlOpcodes;  // parameters a source may NOT also write (the destination does)
   bool hadEnd = false;
   Event end{};                      // the destination's own terminator, or a synthesised 0xA0
@@ -270,6 +279,7 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
         continue;
       }
       destination.own.push_back(OwnEvent{event, i});
+      if (ownsTime(event)) destination.timeOwnedTicks.insert(event.tick);
       if (isPerVoiceControl(event)) destination.controlOpcodes.insert(event.opcode);
       if (isSongLevel(event)) songLevelKeys.insert(keyOf(event));
       if (event.category == Category::Note) {
@@ -313,6 +323,10 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       std::int32_t bestLastEnd = 0;
       for (std::size_t d = 0; d < destinationCount; ++d) {
         if (!destinations[d].use.freeOver(start, end)) continue;
+        {
+          const auto collision = destinations[d].timeOwnedTicks.lower_bound(start);
+          if (collision != destinations[d].timeOwnedTicks.end() && *collision < end) continue;
+        }
         const std::int32_t lastEnd = destinations[d].use.lastEnd();
         if (best < 0 || lastEnd < bestLastEnd) {
           best = static_cast<int>(d);
@@ -483,6 +497,35 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       merged.push_back(event);
     }
 
+    // NORMALISE RESTS AROUND MERGED NOTES. A rest copied from the destination can span a note merged
+    // into it (a rest is silence, so the note legitimately lives inside it), but the FF4 writer walks
+    // events in time order and advances its clock by rest lengths: it would then process the merged
+    // note with the clock already past its tick and the closing $F0 lands late (measured 6336 vs 5760
+    // on the consolidated 999 export, VGMTrans replaying the loop tail). Clamp each rest to the next
+    // event's tick; a rest with no room left is dropped (it is silence, so nothing is heard).
+    {
+      std::vector<Event> normalised;
+      normalised.reserve(merged.size());
+      for (std::size_t i = 0; i < merged.size(); ++i) {
+        Event event = merged[i];
+        if (event.category == Category::Rest) {
+          const std::int32_t nextTick =
+              i + 1 < merged.size() ? merged[i + 1].tick : event.tick + event.deltaTime;
+          const std::int32_t allowed = nextTick - event.tick;
+          if (allowed <= 0) {
+            ++report.controlEventsDropped;
+            continue;
+          }
+          if (event.deltaTime > allowed) {
+            event.deltaTime = allowed;
+            event.duration = allowed;
+          }
+        }
+        normalised.push_back(event);
+      }
+      merged = std::move(normalised);
+    }
+
     // The old End's index maps to the appended terminator (the one event no own event stands for), so a
     // bookmark that pointed at it still does.
     for (std::size_t i = 0; i < track.events.size(); ++i) {
@@ -509,6 +552,7 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
     // THE TRACK'S END, then the terminator AT it. Placing the terminator at the last event's own tick (as
     // `layoutImageLessSequence` does) would leave it behind the clock when the last event is a note, so the
     // end is the end of the last SOUNDING span.
+    const std::int32_t ownEndTick = track.endTick;
     std::int32_t endTick = track.endTick;
     for (const Event& event : merged) {
       if (ownsTime(event)) {
@@ -516,6 +560,15 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       } else {
         endTick = std::max(endTick, event.tick);
       }
+    }
+    // A MERGED NOTE'S SOUNDING SPAN MUST NOT MOVE THE SONG'S END FOR A LOOPING TRACK. A merged note near the
+    // loop end can carry a tie/duration that reaches past the destination's own end tick; the end then sat
+    // hundreds of ticks late, and the writer closed the playback loop at that late tick. Measured on the
+    // consolidated 999 export: the closing `$F0` landed at tick 6336 instead of 5760 for the two tracks that
+    // received merged notes, VGMTrans's stop time became 6336, and its MIDI replayed the loop tail (647 notes
+    // against the sequencer's 599). The end is the destination's own end tick for a looping track.
+    if ((track.loops > 0 || track.loopPoint != 0) && ownEndTick > 0 && endTick > ownEndTick) {
+      endTick = ownEndTick;
     }
     Event end = destination.end;
     end.category = Category::End;
@@ -581,3 +634,4 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
 }
 
 }  // namespace akseq::codec::akao
+

@@ -27,6 +27,7 @@ struct CommandLineOptions {
   // APPLY "CONVERT ORIGINAL" WITHOUT THE MODAL, after the song loads and the target is in force. The MCP /
   // headless seam: with `--mcp-port` the converted session stays alive to be queried (bank, bake, snapshot).
   QCommandLineOption convertOriginalOption{QStringLiteral("uninitialised")};
+  QCommandLineOption consolidateToOption{QStringLiteral("uninitialised")};
   QCommandLineOption nesNotesOption{QStringLiteral("uninitialised")};
   QCommandLineOption mcpPortOption{QStringLiteral("uninitialised")};
   QCommandLineOption reverbBankOption{QStringLiteral("uninitialised")};

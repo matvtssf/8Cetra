@@ -7455,6 +7455,12 @@ void MainWindow::setOutputDriverBaseForCheck(const QString& path) {
   outputDriverBasePath_ = path;
 }
 
+
+// THE MAPPING MODAL'S CONSOLIDATION ANSWER, headless: the same budget the accepted modal returns, applied
+// through the same `applyTrackConsolidation` the accept path calls.
+void MainWindow::setSnesConsolidateForCheck(int budget) {
+  snesConsolidateBudgetForCheck_ = std::max(0, budget);
+}
 std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
   const std::string wanted = driverId.toStdString();
   // THE CHECK SEAM'S CHOICE MUST WIN OVER THE SOURCE-DRIVEN AUTO-TARGET for the load that follows it,
