@@ -1,7 +1,7 @@
 # 45 — SNES FF4 S-DSP GAIN Envelopes & Instrument Calibration Reference
 
 **Status: Complete Hardware Verification & Specification.**
-Every number, slope, crossing time, and register interaction in this document was measured directly on SNES hardware emulation using the trusted headless Mesen 2 MCP fork (`C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe`, port 12345). No values are estimated or assumed.
+Every number, slope, crossing time, and register interaction in this document was measured directly on SNES hardware emulation using the trusted headless Mesen 2 MCP fork (`F:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe`, port 12345). No values are estimated or assumed.
 
 ---
 

@@ -1489,7 +1489,7 @@ spurious `+6.9 / -3.5` cents swing in the very segment that the accumulator show
 Two headless sessions closed the two items this chart had listed as open rather than guessed. Both used
 `scratch/mod_sampler2.py` (the task-4 rig extended with every modulator's full per-voice block, the delay
 counters and the driver's modulation OUTPUT registers), the trusted
-`C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe` after a `Zone.Identifier` re-check,
+`F:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe` after a `Zone.Identifier` re-check,
 `--testRunner --timeout=N --doNotSaveSettings --novideo --noaudio` with the SPC path **quoted**, and a
 **single-file folder per session** (`scratch/mod_spc/rydia/`, `scratch/mod_spc/cry/`).
 `MainWindowHandle` was 0 in every session and each exited on its own; no process was killed.

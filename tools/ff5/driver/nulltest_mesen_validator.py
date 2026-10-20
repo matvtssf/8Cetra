@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 ROOT = str(Path(__file__).resolve().parents[3])
 DRIVER = os.path.join(ROOT, "scratch", "ff5", "driver")
-MESEN = r"C:\InfinityTester\SNES Version\mesen-mcp\Core\SNES\Spc.Instructions.cpp"
+MESEN = r"F:\InfinityTester\SNES Version\mesen-mcp\Core\SNES\Spc.Instructions.cpp"
 
 
 def main() -> None:

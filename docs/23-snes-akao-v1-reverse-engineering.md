@@ -122,7 +122,7 @@ When the note duration ends and enters release:
 ## 3. Toolchain & Harness Integration
 
 1. **Mesen 2 MCP (`http://127.0.0.1:12345`)**:
-   - Location: `C:\InfinityTester\SNES Version\mesen-mcp` & `C:\BPS_Engine\harness\mesen_mcp.py`.
+   - Location: `F:\InfinityTester\SNES Version\mesen-mcp` (trusted headless build: `bin\win-x64\Release\Mesen.exe`; `DOTNET_ROOT` = `F:\InfinityTester\SNES Version\.dotnet`) & `C:\BPS_Engine\harness\mesen_mcp.py`.
    - Protocol: JSON over TCP.
    - Methods: `load_rom`, `step_frame`, `read_memory` (types: `SpcRam`=21, `SpcDspRegisters`=23).
    - Telemetry: Read APU ports `$2140-$2143` and DSP registers during game playback to verify driver timing, KON/KOFF, and volume envelopes.

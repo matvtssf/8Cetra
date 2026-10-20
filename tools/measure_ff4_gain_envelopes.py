@@ -52,8 +52,8 @@ except ImportError:
         def write(self, memory_type, address, value):
             return self.cmd("write_memory", address=address, value=value, memory_type=memory_type)
 
-MESEN_EXE = os.environ.get('AKSEQ_MESEN_EXE', r'C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe')
-DOTNET_ROOT = os.environ.get('AKSEQ_MESEN_DOTNET', r'C:\InfinityTester\SNES Version\.dotnet')
+MESEN_EXE = os.environ.get('AKSEQ_MESEN_EXE', r'F:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe')
+DOTNET_ROOT = os.environ.get('AKSEQ_MESEN_DOTNET', r'F:\InfinityTester\SNES Version\.dotnet')
 PORT = 12345
 ISO_DIR = os.path.join(str(Path(__file__).resolve().parent.parent), 'scratch', 'mesen_single')
 NTSC_FRAME_S = 1.0 / 60.0988

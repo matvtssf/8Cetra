@@ -13,8 +13,11 @@
 #   * bounds every wait, so it cannot hang.
 #
 # THE BINARY AND WHY IT IS THE ONLY ONE
-#   C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe   (fork 2.1.1, built 2026-07-12)
-#   DOTNET_ROOT must be C:\InfinityTester\SNES Version\.dotnet
+#   F:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe   (fork 2.1.1, built 2026-07-12)
+#   DOTNET_ROOT must be F:\InfinityTester\SNES Version\.dotnet
+# F:\InfinityTester is the current, trusted location (the user, 2026-10-19: "Mesen 2 MCP is located in
+# F:\InfinityTester"). C:\InfinityTester was the former location and no longer exists on this machine,
+# so the defaults below point at F: and nothing else.
 # The MCP server is C++ and started unconditionally in Emulator::Initialize, so it comes up in headless
 # mode too. Port 127.0.0.1:12345, newline-delimited JSON, one request per connection.
 #
@@ -64,8 +67,8 @@ param(
     [int]$Seconds = 0,
     [string]$Shot,
     [string]$Aram,
-    [string]$MesenExe = 'C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe',
-    [string]$DotnetRoot = 'C:\InfinityTester\SNES Version\.dotnet',
+    [string]$MesenExe = 'F:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe',
+    [string]$DotnetRoot = 'F:\InfinityTester\SNES Version\.dotnet',
     [int]$Port = 12345,
     [switch]$NoAudio
 )

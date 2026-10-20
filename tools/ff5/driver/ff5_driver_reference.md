@@ -867,7 +867,7 @@ Stated rather than smoothed over.
 
 * The FF5 driver binary in any `FF5SNES/*.spc`, ARAM `$0200`–`$18FF` — every table and instruction
   address above. Its ROM twin is at file offset `0x4044F` + address.
-* `C:\InfinityTester\SNES Version\mesen-mcp\Core\SNES\Spc.Instructions.cpp` — the independent SPC700
+* `F:\InfinityTester\SNES Version\mesen-mcp\Core\SNES\Spc.Instructions.cpp` — the independent SPC700
   core used to re-derive all 256 instruction lengths (GPL: read for verification, no code copied).
 * VGMTrans `AkaoSnesSeq.cpp` / `AkaoSnesScanner.cpp` (zlib) — a *hypothesis* at the start of this
   work, and an **exact** match at `$1887` for the length table and for `NOTE_DUR_TABLE_RS1` at

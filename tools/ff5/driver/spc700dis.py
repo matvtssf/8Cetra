@@ -6,7 +6,7 @@ Written for the FF5 AKAO V3 driver disassembly (scratch/ff5/driver/).
 The opcode table below is written out by hand from the SPC700 instruction
 matrix.  It is NOT trusted on its own: `validate_against_mesen()` parses the
 independent Mesen2 SPC700 core
-(C:\\InfinityTester\\SNES Version\\mesen-mcp\\Core\\SNES\\Spc.Instructions.cpp)
+(F:\\InfinityTester\\SNES Version\\mesen-mcp\\Core\\SNES\\Spc.Instructions.cpp)
 and compares, opcode by opcode, (a) that the opcode exists there, and (b) that
 the instruction LENGTH derived from the addressing-mode call in Mesen matches
 the length this table claims.  Mesen's code is GPL and is only read here; no
@@ -529,7 +529,7 @@ def validate_against_mesen(path: str, verbose: bool = False) -> Dict[str, object
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1 and sys.argv[1] == "--table":
-        mp = (r"C:\InfinityTester\SNES Version\mesen-mcp\Core\SNES"
+        mp = (r"F:\InfinityTester\SNES Version\mesen-mcp\Core\SNES"
               r"\Spc.Instructions.cpp")
         r = validate_against_mesen(mp)
         ml = r["mesen"]
@@ -545,7 +545,7 @@ if __name__ == "__main__":
                   f"{m:>5} {ml[op]:>6}" + ("   <-- MISMATCH" if m != ml[op] else ""))
         print(f"mismatches: {bad}")
     elif len(sys.argv) > 1 and sys.argv[1] == "--four":
-        mp = (r"C:\InfinityTester\SNES Version\mesen-mcp\Core\SNES"
+        mp = (r"F:\InfinityTester\SNES Version\mesen-mcp\Core\SNES"
               r"\Spc.Instructions.cpp")
         r = validate_against_mesen(mp)
         ml = r["mesen"]
@@ -554,7 +554,7 @@ if __name__ == "__main__":
                   f"mesen={ml[op] + 1}  agree={length_of(op) == ml[op] + 1}")
     elif len(sys.argv) > 1 and sys.argv[1] == "--validate":
         mp = (sys.argv[2] if len(sys.argv) > 2 else
-              r"C:\InfinityTester\SNES Version\mesen-mcp\Core\SNES"
+              r"F:\InfinityTester\SNES Version\mesen-mcp\Core\SNES"
               r"\Spc.Instructions.cpp")
         r = validate_against_mesen(mp)
         print(f"mesen cross-check: checked={r['checked']} "

@@ -3077,7 +3077,7 @@ The driver task's own listing is `scratch/ff5/driver/ff5_driver.asm` (2,695 inst
 ### 7.5 The Mesen 2 MCP interface, and the two silent traps in it
 
 The emulator used for live confirmation is the **Mesen2 MCP-enabled fork** at
-`C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe`. It starts a native MCP server
+`F:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe`. It starts a native MCP server
 on TCP `127.0.0.1:12345` unconditionally at process start (`Core/Shared/Emulator.cpp` line ~98:
 `_mcpServer.reset(new McpServer(this, 12345)); _mcpServer->Start();`). It accepts a `.spc` directly —
 `BaseCartridge.cpp` detects the `SNES-SPC700 Sound File Data` magic and calls `LoadSpc()` — which is far
