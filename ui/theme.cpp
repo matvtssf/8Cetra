@@ -219,6 +219,13 @@ Theme Theme::dark() {
   t.effectNoiseFadeIn = QColor(222, 232, 245);
   t.effectNoiseFadeOut = QColor(82, 92, 108);
 
+  // THE VOLUME PAGE'S TYPED NODES (docs/91): the volume sink uses the Volume lane's own green, the
+  // expression sink a cool blue that reads against it without being mistaken for the lane line, and the
+  // derived knots the faint text tone (no event behind them).
+  t.levelVolume = t.effectVolume;
+  t.levelExpression = QColor(130, 192, 255);
+  t.levelDerived = t.textFaint;
+
   // Unknown fallback shares Volume's palette.
   t.effectUnknown = t.effectVolume;
   t.effectUnknownFadeIn = t.effectVolumeFadeIn;

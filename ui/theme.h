@@ -245,6 +245,13 @@ struct Theme {
   QColor effectNoise;
   QColor effectNoiseFadeIn;
   QColor effectNoiseFadeOut;
+  // THE VOLUME PAGE'S TYPED NODE COLOURS (docs/91). A volume sink node shares the Volume lane's green
+  // because it IS that lane's own level; the expression sink needs its own hue on the same curve (the
+  // curve is volume x expression, so both write it); a derived knot is the faint text colour because no
+  // event is behind it. No colour literals in the paint code: these three names are the whole palette.
+  QColor levelVolume;
+  QColor levelExpression;
+  QColor levelDerived;
   QColor effectUnknown;  // the fallback for a kind this build does not know
   QColor effectUnknownFadeIn;
   QColor effectUnknownFadeOut;

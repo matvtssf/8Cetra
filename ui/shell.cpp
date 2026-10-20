@@ -22,6 +22,7 @@
 #include "akseq/driver/registry.h"
 #include "akseq/config/settings.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/level_nodes.h"
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
@@ -7363,6 +7364,27 @@ void MainWindow::pushOutputTargetToDisplays() {
 // 16-track FF7 song keeps all its tracks in the editor (channels 9-24 red) but only tracks 1-8 are sounded -
 // the same eight the exported .spc contains - and the shell reports the tracks beyond the driver's voices
 // instead of silently inventing hardware. A PlayStation target returns 0 ("no ceiling": 24 voices, as before).
+// WHICH EXPORT GENERATION A RUNNING DRIVER IS, for the Volume page's per-node "what does this become"
+// sentence (docs/91 section 4). The families are split by generation because ff4 merges 0xA3/0xA8 into one
+// `$F2` and can drop an out-of-tick fade, while ff5/ff6 have one command per event kind.
+akseq::edit::LevelTargetFamily levelTargetFamilyForDriver(
+    const akseq::config::MusicSystemDriver& driver) {
+  switch (driver.akaoVersion) {
+    case akseq::config::AkaoVersion::SnesV1:
+      return akseq::edit::LevelTargetFamily::SnesV1;
+    case akseq::config::AkaoVersion::SnesV3:
+      return akseq::edit::LevelTargetFamily::SnesV3;
+    case akseq::config::AkaoVersion::SnesV4:
+      return akseq::edit::LevelTargetFamily::SnesV4;
+    case akseq::config::AkaoVersion::Nes2A03:
+      return akseq::edit::LevelTargetFamily::Nes;
+    default:
+      // VERSION_1_0 / 1_2 / 2 / 3_0 / 3_1 / 3_2 and Unknown: the model's home format, where the three
+      // level events are native.
+      return akseq::edit::LevelTargetFamily::PlayStation;
+  }
+}
+
 unsigned playbackHardwareVoiceCeiling(const std::string&,
                                       const akseq::config::MusicSystemDriver* target) {
   if (target == nullptr) return 0;
@@ -16837,7 +16859,15 @@ void MainWindow::applyEffectNamesToUi() {
   const QString upper = effectNameUpper();
   // The rack's labels are format identifiers and are NOT translated (L-10), so it takes the family and names
   // them from the core; every other surface takes the localized word.
-  if (rack_ != nullptr) rack_->setEffectNameFamily(effectNameFamily());
+  if (rack_ != nullptr) {
+    rack_->setEffectNameFamily(effectNameFamily());
+    // AND THE VOLUME PAGE'S EXPORT TARGET: the same running driver, mapped to the per-generation outcome the
+    // node pane explains. `driver.title` is a catalogue key, so the sentence is localized without a second
+    // word list.
+    const akseq::config::MusicSystemDriver& driver = runningDriver();
+    rack_->setLevelTarget(levelTargetFamilyForDriver(driver),
+                          QString::fromStdString(akseq::loc::tr(driver.title)));
+  }
   const bool snesFamily = effectNameFamily() == akseq::edit::EffectNameFamily::SuperFamicom;
   if (songPanel_ != nullptr) songPanel_->setEffectName(name, snesFamily);
   if (instruments_ != nullptr) instruments_->setEffectName(upper);
@@ -17861,6 +17891,44 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   const bool menuNamed = reverbAction_ == nullptr || reverbAction_->text() == effectName();
   out.push_back(std::string("effect rack: ") + (namesMatch && menuNamed ? "PASS" : "FAIL") +
                 ": every tab and the View menu use the running hardware's name (Reverb on PSX, Echo on SNES)");
+
+  // THE VOLUME PAGE'S TYPED NODES (docs/91). Read the PAGE's own report, not the model: the point of this
+  // round is that the tab SEPARATES the kinds, and a page can carry the right label over an unclassified
+  // lane (the model-passed/pixels-failed shape docs/11 section 13.3 records). The node count must equal the
+  // model's point count for this track, every point must classify, and the left pane must have rendered a
+  // story for the selected node - a glyph with no explanation is half of what the user asked for.
+  {
+    int volumeTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) == QLatin1String("Volume")) {
+        volumeTab = i;
+        break;
+      }
+    }
+    if (volumeTab < 0) {
+      out.push_back("effect rack volume nodes: this track has no Volume tab - not measured");
+    } else {
+      const std::vector<akseq::edit::LevelNode> nodes =
+          akseq::edit::levelNodes(seq_, static_cast<std::uint8_t>(track));
+      const QString report = rack_->pageLevelNodeReport(volumeTab);
+      const QString wantNodes = QStringLiteral("nodes=%1 ").arg(static_cast<int>(nodes.size()));
+      bool classified = !nodes.empty();
+      for (const akseq::edit::LevelNode& node : nodes) {
+        classified = classified && node.kind != akseq::edit::LevelNodeKind::Count;
+      }
+      const bool readback = !report.isEmpty() && report.startsWith(wantNodes);
+      const int paneAt = report.indexOf(QStringLiteral("paneChars="));
+      const int paneChars = paneAt >= 0 ? report.mid(paneAt + 10).toInt() : 0;
+      const QString values = rack_->pageValues(volumeTab);
+      std::snprintf(line, sizeof(line), "effect rack volume nodes: %s modelNodes=%zu values='%s'",
+                    report.toStdString().c_str(), nodes.size(),
+                    values.left(70).toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack volume nodes: ") +
+                    (classified && readback && paneChars > 40 ? "PASS" : "FAIL") +
+                    ": the Volume page classifies one typed node per point and explains the selected one");
+    }
+  }
   bool content = true;
   for (int i = 0; i < rack_->tabCount(); ++i) {
     if (rack_->pageLaneCount(i) <= 0 && rack_->pageValues(i).isEmpty()) content = false;

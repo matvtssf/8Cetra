@@ -1,6 +1,7 @@
 #include "effect_rack_view.h"
 #include "cakewalk_zoom_widget.h"
 
+#include "akseq/edit/level_nodes.h"
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/song_edit.h"  // bpmForPeriod — the tempo band reads the same conversion the player does
 #include "akseq/loc/loc.h"
@@ -8,9 +9,11 @@
 
 #include <QElapsedTimer>
 #include <QFontMetrics>
+#include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPolygonF>
 #include <QStringList>
 #include <QStyleOptionTab>
 #include <QHBoxLayout>
@@ -21,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace akseq::ui {
 
@@ -88,6 +92,17 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] QString effectName(EffectKind kind) const {
     return QString::fromLatin1(akseq::edit::effectKindName(kind, family_));
   }
+  // THE VOLUME PAGE'S OUTPUT TARGET, for the left pane's "what this event becomes" sentence: the running
+  // driver's AKAO version selects the export outcome (docs/91 §4), and its title is the word in the sentence.
+  void setLevelTarget(akseq::edit::LevelTargetFamily family, const QString& driverLabel) {
+    levelTargetFamily_ = family;
+    levelTargetDriver_ = driverLabel;
+    update();
+  }
+  // THE VOLUME PAGE'S TYPED NODES AS TEXT, for the headless check. Empty for every other page. The report is a
+  // widget READBACK: the counts come from the same node list the glyphs are drawn from, so a page that lost
+  // its nodes cannot pass by recomputing them somewhere else.
+  [[nodiscard]] QString levelNodeReport() const;
   void setVerticalZoom(double factor) {
     verticalZoom_ = factor;
     update();
@@ -141,6 +156,10 @@ class LaneCanvas : public QWidget {
 
  protected:
   void paintEvent(QPaintEvent* event) override;
+  // THE VOLUME PAGE'S ONE GESTURE: click a typed node, and the left pane explains it. A hit test rather than
+  // a drag: this view has never offered editing, and the left-pane story is the user's ask ("information on
+  // the left pane explaining what kind of node it is").
+  void mousePressEvent(QMouseEvent* event) override;
 
  private:
   void rebuild();
@@ -148,6 +167,17 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] int xForTick(std::int32_t tick) const;
   [[nodiscard]] QString valuesText(const EffectLane& lane) const;
   void paintLane(QPainter& p, const EffectLane& lane, const QRect& band);
+  // THE TYPED LEVEL NODES (docs/91). `levelNodes_` is rebuilt with this page's lane and pairs with its points
+  // by index; the glyph layer draws on the SAME effective curve the lane already draws, and the left pane
+  // explains the selected node from the core registry.
+  [[nodiscard]] QRect levelBandRect() const;
+  [[nodiscard]] int yForLevel(int effective, const QRect& band) const;
+  void paintLevelNodes(QPainter& p, const QRect& band);
+  void paintLevelPane(QPainter& p);
+  void paintLevelGlyph(QPainter& p, const akseq::edit::LevelNode& node, int x, int y, bool selected);
+  void selectLevelNodeAt(const QPoint& pos);
+  [[nodiscard]] QString nodeSummaryText() const;
+  [[nodiscard]] QString selectedLevelNodeText() const;
   // The tempo map band at the bottom of the Main page, shared by every paint path that has a song.
   void paintTempoBand(QPainter& p);
   // Dedicated full-height tempo page for the Tempo tab.
@@ -175,6 +205,12 @@ class LaneCanvas : public QWidget {
   int scrollX_ = 0;
   double lastPaintMs_ = 0.0;
   double verticalZoom_ = 1.0;
+  // The typed level nodes, one per point of this page's Volume lane (empty on every other page). Rebuilt in
+  // `rebuild()`, so the glyphs and the curve can never describe different point lists.
+  std::vector<akseq::edit::LevelNode> levelNodes_;
+  int selectedLevelNode_ = -1;
+  akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
+  QString levelTargetDriver_ = QStringLiteral("ff7");
 };
 
 QColor LaneCanvas::laneColour(EffectKind kind) const {
@@ -188,6 +224,8 @@ int LaneCanvas::xForTick(std::int32_t tick) const {
 
 void LaneCanvas::rebuild() {
   lanes_.clear();
+  levelNodes_.clear();
+  selectedLevelNode_ = -1;
   tempo_.clear();
   measureTicks_.clear();
   if (seq_ == nullptr) return;
@@ -246,9 +284,28 @@ void LaneCanvas::rebuild() {
       break;
     }
   }
+  if (kind_ == EffectKind::Volume) {
+    // THE VOLUME PAGE'S TYPED BREAKDOWN. One node per lane point, from the same model, so the glyph layer and
+    // the curve are paired by index (tests/level_nodes.cpp asserts that pairing). The default selection is the
+    // first node a user can edit, so the left pane is never empty; a read-only-only lane falls back to 0.
+    levelNodes_ = akseq::edit::levelNodes(*seq_, static_cast<std::uint8_t>(track_));
+    // The select gesture is discoverable here, because the pane is an explanation and a user must know the
+    // lane answers a click. Other pages keep no tooltip.
+    setToolTip(QString::fromStdString(akseq::loc::tr("level.page.click")));
+    for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+      if (!levelNodes_[i].readOnly) {
+        selectedLevelNode_ = static_cast<int>(i);
+        break;
+      }
+    }
+    if (selectedLevelNode_ < 0 && !levelNodes_.empty()) selectedLevelNode_ = 0;
+  }
 }
 
 QString LaneCanvas::valuesText(const EffectLane& lane) const {
+  // THE VOLUME PAGE'S STRIP SAYS WHAT IS ON THE LANE, not a bare tick:value list: the tab's whole point is
+  // that the breakpoints are different KINDS, so the header counts them (the left pane explains one).
+  if (lane.kind == EffectKind::Volume && !levelNodes_.empty()) return nodeSummaryText();
   // THE EFFECT'S VALUES, which is half of what the user asked a per-effect tab to show: "when the user goes
   // into that tab, they will see the tab values as well as the lane envelope".
   //
@@ -657,7 +714,12 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   }
 
   // Breakpoint dots: distinct action colors and crisp node indicators.
-  for (std::size_t i = 0; i < lane.points.size(); ++i) {
+  //
+  // ON THE VOLUME PAGE THE TYPED GLYPH LAYER REPLACES THESE DOTS (docs/91): the lane paints the same points,
+  // and two marks for one breakpoint would read as two nodes - the typed square/circle/triangle is the one that
+  // carries the KIND. Main keeps its dots because no glyph layer is drawn there.
+  const bool typedLevelNodes = page_ != 0 && lane.kind == EffectKind::Volume;
+  for (std::size_t i = 0; i < lane.points.size() && !typedLevelNodes; ++i) {
     const auto& pt = lane.points[i];
     const int x = xForTick(pt.tick);
     if (x < 0) continue;
@@ -689,6 +751,368 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   }
 
   p.restore();
+}
+
+QRect LaneCanvas::levelBandRect() const {
+  // The SAME rectangle paintEvent gives a per-effect band (page != 0): every glyph must sit on the curve's
+  // own geometry, so the geometry is stated once here and read by the glyphs, the pane and the hit test.
+  return QRect(originX_, kHeaderHeight, std::max(1, width() - originX_),
+               std::max(60, height() - kHeaderHeight - kPlotPad));
+}
+
+int LaneCanvas::yForLevel(int effective, const QRect& band) const {
+  // The scalar lane's y, identical to paintLane's non-switch mapping: the bottom of the plot is 0, the top is
+  // 127. Antialiasing and rounding are the same lround, so a glyph's y and the line through it cannot differ.
+  const int plotTop = band.top() + kPlotPad;
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
+  const double f = std::clamp(static_cast<double>(effective) / kValueMax, 0.0, 1.0);
+  return plotBottom - static_cast<int>(std::lround(f * plotH));
+}
+
+void LaneCanvas::paintLevelGlyph(QPainter& p, const akseq::edit::LevelNode& node, int x, int y,
+                                 bool selected) {
+  using akseq::edit::LevelNodeKind;
+  using akseq::edit::LevelNodeShape;
+  const bool isVolumeSink = node.kind == LevelNodeKind::VolumeSet;
+  const bool isExpressionSink = node.kind == LevelNodeKind::ExpressionSet ||
+                                node.kind == LevelNodeKind::ExpressionRamp;
+  QColor colour = isVolumeSink ? theme_.levelVolume
+                 : isExpressionSink ? theme_.levelExpression
+                                    : theme_.levelDerived;
+  p.save();
+  p.setRenderHint(QPainter::Antialiasing, true);
+  // THE SHAPE STATES THE KIND. Square = channel volume set; circle = expression set; triangle = a ramp's
+  // start (pointing up/down/flat by its derived direction); diamond = a ramp's landing; hollow ring = the
+  // driver's start state; X = an interrupted fade's cut. A selected node gets the theme's brightest ring, so
+  // "the left pane is describing THIS one" is a mark on the lane, not only a label beside it.
+  switch (node.shape) {
+    case LevelNodeShape::Set:
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      if (isVolumeSink) {
+        p.drawRect(QRectF(x - 3.0, y - 3.0, 6.0, 6.0));
+      } else {
+        p.drawEllipse(QPointF(x, y), 3.4, 3.4);
+      }
+      break;
+    case LevelNodeShape::RampUp:
+    case LevelNodeShape::RampDown: {
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      if (node.rampEnd) {
+        // THE LANDING IS A DIAMOND: the same ramp as the triangle, but the handle that edits the TARGET.
+        QPolygonF diamond;
+        diamond << QPointF(x, y - 4.1) << QPointF(x + 4.1, y) << QPointF(x, y + 4.1)
+                << QPointF(x - 4.1, y);
+        p.drawPolygon(diamond);
+      } else {
+        // THE START IS A TRIANGLE; its orientation is the DIRECTION derived from start vs target.
+        const double dy = node.shape == LevelNodeShape::RampUp ? -1.0 : 1.0;
+        QPolygonF triangle;
+        triangle << QPointF(x, y + dy * 4.8) << QPointF(x - 4.1, y - dy * 3.0)
+                 << QPointF(x + 4.1, y - dy * 3.0);
+        p.drawPolygon(triangle);
+      }
+      break;
+    }
+    case LevelNodeShape::RampFlat: {
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(colour);
+      p.drawRect(QRectF(x - 3.4, y - 1.4, 6.8, 2.8));
+      break;
+    }
+    case LevelNodeShape::Default: {
+      p.setPen(QPen(colour, 1.3));
+      p.setBrush(Qt::NoBrush);
+      p.drawEllipse(QPointF(x, y), 3.0, 3.0);
+      break;
+    }
+    case LevelNodeShape::Cut: {
+      p.setPen(QPen(colour, 1.4, Qt::SolidLine, Qt::RoundCap));
+      p.drawLine(QPointF(x - 3.0, y - 3.0), QPointF(x + 3.0, y + 3.0));
+      p.drawLine(QPointF(x - 3.0, y + 3.0), QPointF(x + 3.0, y - 3.0));
+      break;
+    }
+  }
+  if (selected) {
+    p.setPen(QPen(theme_.textPrimary, 1.4));
+    p.setBrush(Qt::NoBrush);
+    p.drawEllipse(QPointF(x, y), 7.0, 7.0);
+  }
+  p.restore();
+}
+
+void LaneCanvas::paintLevelNodes(QPainter& p, const QRect& band) {
+  if (levelNodes_.empty()) return;
+  p.save();
+  p.setClipRect(band.adjusted(1, 1, -1, -1));
+  // THE GLYPH LAYER SITS ON THE EFFECTIVE CURVE. `levelNodes_[i]` describes `lanes_.front().points[i]`, and
+  // the y comes from the same mapping, so a node is always ON its own line (a node floating off the curve is
+  // the "model passed, pixels failed" defect this project has paid for).
+  int previousProgram = 0;
+  int lastDrawnX = std::numeric_limits<int>::min();
+  for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+    const akseq::edit::LevelNode& node = levelNodes_[i];
+    const bool inProgram = node.program != 0;
+    const bool programStart = inProgram && node.program != previousProgram;
+    previousProgram = node.program;
+    // A LEVEL PROGRAM COLLAPSES TO ONE GLYPH. FF4's $DC envelope is dozens of back-to-back 0xA9s; the curve
+    // still shows every step, but one glyph per event would bury it. The count badge says how many.
+    if (inProgram && !programStart && static_cast<int>(i) != selectedLevelNode_) continue;
+    const int x = xForTick(node.tick);
+    if (x < band.left() - 8 || x > band.right() + 8) continue;
+    // DENSE LANES KEEP A MINIMUM GLYPH SPACING, except the selected node: two glyphs painted on the same pixel
+    // would read as one event. Three px apart is still one node per 10 ticks at the usual zoom.
+    if (std::abs(x - lastDrawnX) < 3 && static_cast<int>(i) != selectedLevelNode_) continue;
+    lastDrawnX = x;
+    const int y = yForLevel(node.effective, band);
+    paintLevelGlyph(p, node, x, y, static_cast<int>(i) == selectedLevelNode_);
+    if (programStart) {
+      p.setPen(theme_.levelExpression);
+      p.setFont(theme_.uiFont(-3));
+      p.drawText(QPointF(x + 5.0, y - 5.0), QStringLiteral("x%1").arg(node.programLength));
+    }
+  }
+  p.restore();
+}
+
+QString LaneCanvas::nodeSummaryText() const {
+  using akseq::edit::LevelNodeKind;
+  int volumeSets = 0;
+  int expressionSets = 0;
+  int ramps = 0;
+  int derived = 0;
+  int programs = 0;
+  for (const akseq::edit::LevelNode& node : levelNodes_) {
+    switch (node.kind) {
+      case LevelNodeKind::VolumeSet:
+        ++volumeSets;
+        break;
+      case LevelNodeKind::ExpressionSet:
+        ++expressionSets;
+        break;
+      case LevelNodeKind::ExpressionRamp:
+        if (!node.rampEnd) ++ramps;
+        break;
+      case LevelNodeKind::DefaultLevel:
+      case LevelNodeKind::FadeCut:
+        ++derived;
+        break;
+      case LevelNodeKind::Count:
+        break;
+    }
+    programs = std::max(programs, node.program);
+  }
+  QString text = QString::fromStdString(akseq::loc::tr(
+      "level.page.header", {{"nodes", std::to_string(levelNodes_.size())},
+                            {"volume", std::to_string(volumeSets)},
+                            {"expression", std::to_string(expressionSets)},
+                            {"ramps", std::to_string(ramps)},
+                            {"derived", std::to_string(derived)}}));
+  if (programs > 0) {
+    text += QStringLiteral("; ") + QString::fromStdString(akseq::loc::tr(
+        "level.page.program", {{"count", std::to_string(programs)}}));
+  }
+  return text;
+}
+
+QString LaneCanvas::selectedLevelNodeText() const {
+  using akseq::edit::LevelNodeKind;
+  using akseq::edit::LevelNodeShape;
+  if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) {
+    return QString::fromStdString(akseq::loc::tr("level.page.click"));
+  }
+  const akseq::edit::LevelNode& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+  const akseq::edit::LevelNodeInfo& info = akseq::edit::levelNodeInfo(node.kind);
+  const auto tr = [](const char* key, std::initializer_list<akseq::loc::Substitution> values = {}) {
+    return QString::fromStdString(akseq::loc::tr(key, values));
+  };
+  QStringList lines;
+  // THE KIND, WITH THE DERIVED DIRECTION for a fade: "Expression fade (fade down)" is the user's own example
+  // ("fade up volume ramp or fade up expression ramp"), and the direction is derived from the node's two values
+  // rather than being written into the kind.
+  QString name = tr(info.nameKey);
+  if (node.kind == LevelNodeKind::ExpressionRamp && !node.rampEnd) {
+    const char* directionKey = node.shape == LevelNodeShape::RampUp      ? "level.page.direction.up"
+                               : node.shape == LevelNodeShape::RampDown ? "level.page.direction.down"
+                                                                        : "level.page.direction.flat";
+    name += QStringLiteral(" (") + tr(directionKey) + QStringLiteral(")");
+  }
+  lines << name;
+  lines << tr("level.page.values", {{"tick", std::to_string(node.tick)},
+                                    {"level", std::to_string(node.effective)},
+                                    {"volume", std::to_string(node.volume)},
+                                    {"expression", std::to_string(node.expression)}});
+  if (node.kind == LevelNodeKind::ExpressionRamp || node.kind == LevelNodeKind::FadeCut) {
+    lines << tr("level.page.ramp", {{"target", std::to_string(node.targetExpression)},
+                                    {"length", std::to_string(node.lengthTicks)}});
+    if (node.kind == LevelNodeKind::FadeCut) {
+      // How far the fragment got, from the ramp start it belongs to; the length above is what it was GIVEN.
+      int startTick = node.tick;
+      for (int i = selectedLevelNode_ - 1; i >= 0; --i) {
+        if (levelNodes_[static_cast<std::size_t>(i)].kind == LevelNodeKind::ExpressionRamp &&
+            !levelNodes_[static_cast<std::size_t>(i)].rampEnd) {
+          startTick = levelNodes_[static_cast<std::size_t>(i)].tick;
+          break;
+        }
+      }
+      lines << tr("level.page.cutRun", {{"elapsed", std::to_string(std::max(0, node.tick - startTick))},
+                                        {"length", std::to_string(node.lengthTicks)}});
+    }
+  }
+  if (node.program != 0) {
+    lines << tr("level.page.program", {{"count", std::to_string(node.programLength)}});
+  }
+  // WHERE IT CAME FROM: the canonical opcode and byte, or the honest "derived".
+  if (node.offset != 0xFFFFFFFFu && info.opcode != 0) {
+    lines << tr("level.page.source", {{"opcode", QStringLiteral("%1").arg(info.opcode, 2, 16, QLatin1Char('0')).toUpper().toStdString()},
+                                      {"name", std::string(info.opcodeName)},
+                                      {"offset", QStringLiteral("%1").arg(node.offset, 0, 16).toUpper().toStdString()}});
+  } else {
+    lines << tr("level.page.derivedSource");
+  }
+  lines << tr(info.explainKey);
+  // WHAT IT BECOMES FOR THE RUNNING WRITER (docs/91 §4): a native PS1 event, a converted SNES command, ff4's
+  // write-or-drop fade rule, or "no event of its own" for a derived knot.
+  const akseq::edit::LevelExportOutcome outcome =
+      akseq::edit::levelExportOutcome(node.kind, levelTargetFamily_);
+  const char* exportKey = "level.page.export.native";
+  switch (outcome) {
+    case akseq::edit::LevelExportOutcome::Native:
+      exportKey = "level.page.export.native";
+      break;
+    case akseq::edit::LevelExportOutcome::Baked:
+      exportKey = "level.page.export.baked";
+      break;
+    case akseq::edit::LevelExportOutcome::BakedOrDropped:
+      exportKey = "level.page.export.bakedOrDropped";
+      break;
+    case akseq::edit::LevelExportOutcome::Dropped:
+      exportKey = "level.page.export.dropped";
+      break;
+    case akseq::edit::LevelExportOutcome::DerivedOnly:
+      exportKey = "level.page.export.derived";
+      break;
+  }
+  lines << tr(exportKey, {{"driver", levelTargetDriver_.toStdString()}});
+  return lines.join(QStringLiteral("\n"));
+}
+
+void LaneCanvas::paintLevelPane(QPainter& p) {
+  if (levelNodes_.empty()) return;
+  // LEAVE THE RIGHT-HAND GUIDE NUMBERS THEIR COLUMN: paintLane writes 127/64/0 right-aligned in this same
+  // gutter, so the pane's text stops short of them instead of running underneath.
+  const int paneW = originX_ - metrics::kPad * 2 - 30;
+  if (paneW <= 40) return;
+  const int top = kHeaderHeight + 2;
+  const int bottom = height() - metrics::kPad;
+  if (bottom <= top) return;
+  p.save();
+  p.setClipRect(QRect(0, top, originX_, bottom - top));
+  int y = top;
+  p.setFont(theme_.uiFont(-3, true));
+  p.setPen(theme_.textDim);
+  p.drawText(QRect(metrics::kPad, y, paneW, 12), Qt::AlignLeft | Qt::AlignVCenter,
+             QString::fromStdString(akseq::loc::tr("level.page.title")));
+  y += 13;
+  // THE PROVENANCE THIS MODEL ACTUALLY KEEPS (docs/91 §3): a Super Famicom/NES origin, never a per-event source
+  // command. Lane-level, so it belongs above the selected node's story; absent for an AKAO song.
+  p.setFont(theme_.uiFont(-3));
+  p.setPen(theme_.textFaint);
+  if (seq_ != nullptr && akseq::edit::sequenceCameFromSnesDriver(*seq_)) {
+    p.drawText(QRect(metrics::kPad, y, paneW, 22), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
+               QString::fromStdString(akseq::loc::tr("level.page.provenance.snes")));
+    y += 22;
+  } else if (seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::Nes) {
+    p.drawText(QRect(metrics::kPad, y, paneW, 18), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
+               QString::fromStdString(akseq::loc::tr("level.page.provenance.nes")));
+    y += 18;
+  }
+  p.setPen(theme_.border);
+  p.drawLine(metrics::kPad, y, metrics::kPad + paneW, y);
+  y += 4;
+  // THE STORY. Small font because the ribbon's rack pane is short; every sentence is a catalogue key, so en and
+  // ja say the same thing. The page header carries the counts, so the pane starts with the selected node.
+  p.setPen(theme_.textPrimary);
+  p.setFont(theme_.uiFont(-3));
+  p.drawText(QRect(metrics::kPad, y, paneW, bottom - y), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
+             selectedLevelNodeText());
+  p.restore();
+}
+
+QString LaneCanvas::levelNodeReport() const {
+  if (kind_ != EffectKind::Volume || levelNodes_.empty()) return QString();
+  using akseq::edit::LevelNodeKind;
+  int volumeSets = 0;
+  int expressionSets = 0;
+  int ramps = 0;
+  int derived = 0;
+  int programs = 0;
+  for (const akseq::edit::LevelNode& node : levelNodes_) {
+    switch (node.kind) {
+      case LevelNodeKind::VolumeSet:
+        ++volumeSets;
+        break;
+      case LevelNodeKind::ExpressionSet:
+        ++expressionSets;
+        break;
+      case LevelNodeKind::ExpressionRamp:
+        if (!node.rampEnd) ++ramps;
+        break;
+      case LevelNodeKind::DefaultLevel:
+      case LevelNodeKind::FadeCut:
+        ++derived;
+        break;
+      case LevelNodeKind::Count:
+        break;
+    }
+    programs = std::max(programs, node.program);
+  }
+  return QStringLiteral(
+             "nodes=%1 volumeSets=%2 expressionSets=%3 ramps=%4 derived=%5 programs=%6 selected=%7 "
+             "paneChars=%8")
+      .arg(static_cast<int>(levelNodes_.size()))
+      .arg(volumeSets)
+      .arg(expressionSets)
+      .arg(ramps)
+      .arg(derived)
+      .arg(programs)
+      .arg(selectedLevelNode_)
+      // The left pane's RENDERED text length: a page that draws glyphs but no explanation would pass every
+      // count above, so the readback includes the pane's own story (it resolves the selected node each call).
+      .arg(selectedLevelNodeText().size());
+}
+
+void LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
+  if (kind_ != EffectKind::Volume || levelNodes_.empty()) return;
+  const QRect band = levelBandRect();
+  if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return;
+  int best = -1;
+  long long bestDistance = 18LL * 18LL;  // a node is a small mark; 18 px is "on it" on both axes
+  for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+    const int x = xForTick(levelNodes_[i].tick);
+    const int y = yForLevel(levelNodes_[i].effective, band);
+    const long long dx = x - pos.x();
+    const long long dy = y - pos.y();
+    const long long distance = dx * dx + dy * dy;
+    if (distance <= bestDistance) {
+      bestDistance = distance;
+      best = static_cast<int>(i);
+    }
+  }
+  if (best >= 0 && best != selectedLevelNode_) {
+    selectedLevelNode_ = best;
+    update();
+  }
+}
+
+void LaneCanvas::mousePressEvent(QMouseEvent* event) {
+  if (page_ != 0 && kind_ == EffectKind::Volume) {
+    selectLevelNodeAt(event->position().toPoint());
+    return;
+  }
+  QWidget::mousePressEvent(event);
 }
 
 void LaneCanvas::paintEvent(QPaintEvent* event) {
@@ -809,8 +1233,13 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
                  Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
     }
     paintLane(p, lane, band);
+    if (page_ != 0 && lane.kind == EffectKind::Volume) paintLevelNodes(p, band);
     y += bandH + kLaneGap;
   }
+
+  // THE VOLUME PAGE'S LEFT PANE: the kinds on this lane and the selected node's story, in the label column
+  // a per-effect page leaves free. Drawn before the column's own edge so the border sits on top of it.
+  if (page_ != 0 && kind_ == EffectKind::Volume) paintLevelPane(p);
 
   // The label column's right edge, drawn last so no lane paints over it.
   p.setPen(theme_.border);
@@ -1320,6 +1749,22 @@ void EffectRackView::setTabs(const std::vector<EffectKind>& kinds) {
   rebuildTabs();
 }
 
+void EffectRackView::setLevelTarget(akseq::edit::LevelTargetFamily family,
+                                    const QString& driverLabel) {
+  if (levelTargetFamily_ == family && levelTargetDriver_ == driverLabel) return;
+  levelTargetFamily_ = family;
+  levelTargetDriver_ = driverLabel;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setLevelTarget(family, driverLabel);
+  }
+  update();
+}
+
+QString EffectRackView::pageLevelNodeReport(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[index] == nullptr) return QString();
+  return pages_[index]->levelNodeReport();
+}
+
 void EffectRackView::setEffectNameFamily(akseq::edit::EffectNameFamily family) {
   if (effectNameFamily_ == family) return;
   effectNameFamily_ = family;
@@ -1347,6 +1792,7 @@ void EffectRackView::rebuildTabs() {
   auto* main = new LaneCanvas(0, stack_);
   main->setTheme(theme_);
   main->setEffectNameFamily(effectNameFamily_);
+  main->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   main->setModel(seq_, track_);
   main->setVerticalZoom(verticalZoom_);
   main->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1358,6 +1804,7 @@ void EffectRackView::rebuildTabs() {
   auto* tempoPage = new LaneCanvas(1, stack_);
   tempoPage->setTheme(theme_);
   tempoPage->setEffectNameFamily(effectNameFamily_);
+  tempoPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   tempoPage->setModel(seq_, track_);
   tempoPage->setVerticalZoom(verticalZoom_);
   tempoPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1369,6 +1816,7 @@ void EffectRackView::rebuildTabs() {
   auto* markerPage = new LaneCanvas(3, stack_);
   markerPage->setTheme(theme_);
   markerPage->setEffectNameFamily(effectNameFamily_);
+  markerPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
   markerPage->setModel(seq_, track_);
   markerPage->setVerticalZoom(verticalZoom_);
   markerPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1381,6 +1829,7 @@ void EffectRackView::rebuildTabs() {
     auto* page = new LaneCanvas(2, stack_);
     page->setTheme(theme_);
     page->setEffectNameFamily(effectNameFamily_);
+    page->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
     page->setKind(kind);
     page->setModel(seq_, track_);
     page->setVerticalZoom(verticalZoom_);

@@ -1,7 +1,7 @@
 # 91 — The Volume tab's typed level nodes
 
-**Status:** design of record for the Effect-Lane round of 2026-10-19, implemented in two increments (core +
-view). The user's request, verbatim:
+**Status:** design of record for the Effect-Lane round of 2026-10-19, implemented in two verified increments
+(core model/registry/tests, then the Qt view). The user's request, verbatim:
 
 > "There's a volume tab, each node should have a shaped node for the different kinds of volume settings in
 > that tab, and we can have information on the left pane explaining what kind of node it is (fade up volume
@@ -115,41 +115,75 @@ This is `LevelExportOutcome {Native, Baked, BakedOrDropped, Dropped, DerivedOnly
 `level_nodes.h`. The NES row exists because the enum should be honest for a driver this build cannot write
 yet, not because the session can select one.
 
-## 5. What the tab now does (increment 1)
+## 5. What the tab now does (the view, increment 2)
 
 * The **effective curve stays exactly as it was** — same breakpoints, same segments, same `0..127` scale —
   because it is the audio's number. Typed nodes are drawn ON it: one glyph per event, shaped and coloured by
-  kind, with the effective y from the same `(volume x expression)/127` the line uses.
-* A **left pane**, in the page's label column, explains the selected node:
-  kind name + direction, tick/effective level, operands, target/length ("aimed at 20 over 192 ticks, ran 96" ),
-  source event (`from 0xA9 ExpressionFade at byte 0x22`), the edit rule, and the export sentence for the
-  running driver. A compact header line counts the kinds on the lane. Nothing is prose in the widget: every
-  sentence is a catalogue key (en + ja) resolved from the core registry.
-* **Click** a node to select it; the selected glyph gets a ring. The default selection is the first editable
-  node, so the pane is never empty and the hint ("click a node…") is never the only thing shown.
+  kind, with the effective y from the same `(volume x expression)/127` the line uses. The generic breakpoint
+  dots are SUPPRESSED on this page, because the typed glyph replaces them (two marks for one breakpoint
+  would read as two nodes).
+* THE SHAPES: filled square = `VolumeSet` (the Volume lane's own green); filled circle = `ExpressionSet`
+  (a cool blue that reads against the curve); triangle = a ramp's start, pointing up or down by the DERIVED
+  direction; diamond = the same ramp's landing handle; hollow ring = `DefaultLevel`; X = `FadeCut`. A read-only
+  node is drawn hollow/faint; a selected node gets a bright ring.
+* A **left pane**, in the page's label column, explains the selected node: kind name + derived direction
+  ("Expression fade (fade down)"), `t=... level=... vol ... x expr ...`, target/length ("aimed at 20 over
+  192 ticks", and for a cut "ran 96 of 192 ticks"), the level program when the node belongs to one, the
+  source event (`from 0xA9 ExpressionFade at byte 0x22` / "derived point: no source event"), the kind's
+  explanation, and the export sentence for the RUNNING writer. Nothing is prose in the widget: every
+  sentence is a catalogue key (en + ja) resolved from the core registry. The kind COUNTS are in the page's
+  top strip (`18 nodes: 3 volume set(s), ...`), not repeated in the pane — the ribbon's rack page is short
+  and the pane's lines are budgeted for the story.
+* **Click** a node to select it; the pane re-words to that node. The default selection is the first editable
+  node, so the pane is never empty; a tooltip states the gesture.
 * **Level programs:** a run of >= 3 back-to-back ramps (FF4's `$DC` level program, FF5/FF6 swells) is grouped
-  in core (`LevelNode::program`/`programLength`) so the view draws one glyph and a count instead of dozens;
-  the curve still uses every node. Threshold 3 is deliberate: a two-ramp swell is an ordinary musical move
-  whose two handles should stay visible.
+  in core (`LevelNode::program`/`programLength`) so the view draws one glyph and an `xN` count instead of
+  dozens; the curve still uses every node. Threshold 3 is deliberate: a two-ramp swell is an ordinary
+  musical move whose two handles should stay visible. A dense lane also enforces a minimum 3 px glyph
+  spacing (the selected node always draws), which bounds the glyph count at the smallest zoom.
 * **Tremolo** stays its own lane; it is not a level node and is not drawn into this curve (it may later reuse
   the panbrello band idiom for its excursion — the design here does not invent nodes for it).
 
-**Editing is not implemented in this increment.** The model carries the edit handles and the registry states
-each kind's rule (`0xA3`/`0xA8` operand; ramp length at the start handle, target at the landing), but the
-Volume page has never had a drag gesture and adding one is a separate verified increment: a set node edits
-its operand, a ramp edits target and length, and a "volume ramp" is never inserted because the format cannot
-author one (the velocity extension set the precedent: app extensions are render-only side tables, never new
-sequence bytes).
+**Editing and event selection are NOT implemented in this increment.** The model carries the edit handles,
+the registry states each kind's rule (`0xA3`/`0xA8` operand; ramp length at the start handle, target at the
+landing), and a selected node knows its source byte offset — but the Volume page has never had a drag gesture,
+so adding one is a separate verified increment: a set node edits its operand, a ramp edits target and length,
+and a "volume ramp" is never inserted because the format cannot author one (the velocity extension set the
+precedent: app extensions are render-only side tables, never new sequence bytes). Handing the selected
+node's operand byte to the hex viewer's explanation is recorded as a follow-up; the offset is already in the
+node, so that wiring is small, but it is a different surface's increment.
 
-## 6. Sub-lanes (increment 2, if feasible)
+## 6. Sub-lanes (not implemented; the next increment)
 
 The honest full separation is three stacked sub-lanes on one time axis — **Channel Volume**, **Expression**
-(with its ramps) and **Effective level** (read-only) — so a 0xA3 never looks like an 0xA8. Increment 1 keeps
-one curve and types the nodes; increment 2 splits the bands. The same `levelNodes()` data drives both: the
+(with its ramps) and **Effective level** (read-only) — so a 0xA3 never looks like an 0xA8. This round keeps
+one curve and types the nodes; splitting the bands is the next increment. The same `levelNodes()` data drives both: the
 sink field (`ChannelVolume` / `Expression` / `Derived`) says which band a node belongs to, so the split needs
 no new model, only layout.
 
-## 7. Validation
+## 7. Increment 2's view, verified by looking
+
+Screenshots taken with the canonical `build-ui/ui/akseq-qt.exe` and inspected (not trusted from a green
+test):
+
+* `214 J-E-N-O-V-A` track 4, Volume tab, PSX mode: 18 nodes — 3 volume sets (green squares), 6 expression
+  sets (blue circles), 4 ramps (triangles + diamonds), the tick-0 ring; the pane reads the selected
+  `Channel volume set` with `t=0 level=127 vol 127 x expr 127`, `from 0xA3 Volume at byte 0x12E2`, its
+  explanation, and `export: a native event for FINAL FANTASY VII`.
+* the same song with `--output-driver ff4` (SNES mode): the same nodes, and the pane's export sentence
+  becomes `FINAL FANTASY IV converts it to its own level command`.
+* FF4 ROM import (`--rom "FF4SNES/Final Fantasy IV (Japan).sfc" --snes-song 1`, track 1): six nodes and the
+  lane-level provenance line "SNES import: volume fades are stored as expression fades (0xA9); no per-event
+  source is kept" — the honest v1 statement, on screen.
+* FF5 snapshot `FF5SNES/102 A Presentiment.spc` track 3 (the node-spam case): 54 nodes with a level program
+  of consecutive ramps; the header says `level program: 1 consecutive ramps`, the program's interior glyphs
+  collapse to one mark, and the page stays readable rather than showing dozens of markers.
+
+The click gesture is a hit test in `LaneCanvas::mousePressEvent`; the headless check exercises the default
+selection and the rendered pane (`paneChars`), not a synthetic mouse click — stated because that is the
+honest boundary of what was measured.
+
+## 8. Validation
 
 * `tests/level_nodes.cpp`: 131 checks — default node; the same-tick 0xA3+0xA8 pair as two nodes; ramp
   direction/target/length and both handles; the interrupted-fade cut (kind, read-only, interpolated value,

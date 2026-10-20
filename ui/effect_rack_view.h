@@ -36,6 +36,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/level_nodes.h"
 
 #include <QString>
 #include <QWidget>
@@ -74,6 +75,13 @@ class EffectRackView : public QWidget {
   // tab strip and the lanes cannot name the effect differently from the machine that is playing it.
   void setEffectNameFamily(akseq::edit::EffectNameFamily family);
   [[nodiscard]] akseq::edit::EffectNameFamily effectNameFamily() const noexcept { return effectNameFamily_; }
+  // THE VOLUME PAGE'S EXPORT TARGET (docs/91 section 4): the running driver's AKAO version picks the
+  // per-generation outcome, and its title is the word in the left pane's "export: ..." sentence.
+  // Pushed by the shell from `runningDriver()` on load and on a driver change, like the effect name.
+  void setLevelTarget(akseq::edit::LevelTargetFamily family, const QString& driverLabel);
+  // THE VOLUME PAGE'S TYPED NODES, as a machine-readable readback for the UI self-test (empty on other
+  // pages): a widget readback, so a page that lost its nodes cannot pass by recomputing them elsewhere.
+  [[nodiscard]] QString pageLevelNodeReport(int index) const;
   // VERTICAL zoom for THIS pane: the height of an effect lane band. Not shared, and not shareable — the three
   // panes' vertical axes are channels, semitones and effect lanes respectively.
   void setVerticalZoom(double factor);
@@ -130,6 +138,9 @@ class EffectRackView : public QWidget {
   // The hardware family the effect NAMES follow (Reverb on PS1, Echo on SNES). Default is the model's home
   // format, so a rack that was never told still names the format's own effect rather than guessing SNES.
   akseq::edit::EffectNameFamily effectNameFamily_ = akseq::edit::EffectNameFamily::PlayStation;
+  // The output target the Volume page explains its nodes against; default is the model's home format.
+  akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
+  QString levelTargetDriver_ = QStringLiteral("ff7");
   QTabBar* tabs_ = nullptr;
   QStackedWidget* stack_ = nullptr;
   // Page 0 is Main; page i+1 is kinds_[i]. Kept as a list because reaching the pages through Qt's child
