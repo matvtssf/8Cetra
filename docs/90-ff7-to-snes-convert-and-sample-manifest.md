@@ -258,4 +258,154 @@ ctest --test-dir build-ui -R 'brr_encode|conversion_table|ps1_sample_transcode|f
 * **PSF output of a converted song is out of scope here**: the SPC writers write a complete `.spc`, and
   the PSF container path was not part of scenario 1.
 * **The provided `--driver-base`/loaded snapshot still supplies the DRIVER**, never the samples: a
-  converted export keeps that snapshot's driver image, tables, PC and DSP echo byte for byte.
+  converted export keeps that snapshot's driver image, tables and DSP echo byte for byte. (Round 2: the
+  container's **SPC700 PC is now owned by the writer** — $1530 on FF4, the driver's own start-song loader,
+  because a `.spc` resumes the APU at that PC; see §7. Everything else in the container header and the
+  driver image is still the base's.)
+
+---
+
+## 7. Round 2 (same day): scenario 1 through the actual player, and the three defects the first round missed
+
+The user's follow-up, verbatim in substance: *"still some major issues with scenario 1 … even a tiny song
+doesn't work."* Their procedure was: open `FF7 999 Unused` (or `Tango of Tears`) from the folder selector →
+preview → open in the FF4 driver mode → mapping modal → Convert Original → listen → export to SPC. Round 1
+had made the file's bytes self-consistent but had verified them with our own decoder and a directory check;
+the user was judging the file by *playing it*. Three defects were invisible to those checks, and the
+mapping/export UI had two reported gaps.
+
+### 7.1 The mapping modal now offers consolidation, and auditions the source bank
+
+The user: *"if any song over 8 tracks is opened, it should be giving an option on the mapping modal to try
+and consolidate any tracks it can to 8 tracks then truncate the rest. That option is missing."* The modal
+now takes the target driver's channel budget and shows **"Consolidate tracks to 8 channels (merge parts
+that never overlap; anything else is truncated)"**, checked by default, exactly when the loaded song has
+more tracks than the target can sound. Both accept buttons carry the answer
+(`InstrumentMappingResult::consolidateToTracks`); `MainWindow::applyTrackConsolidation` runs the same
+`consolidateTracks` merge the export warning uses, on the editing model, **before** the bank is baked or the
+Player reloaded, so playback and export describe one track list. On 999 Unused: 10 → 8 tracks, 599 notes
+kept, and the exported `.spc` re-decodes to exactly 599; the option disappears when the song fits.
+
+The user: *"While it DOES show the correct imported samples in the list, when you play them they are
+absolutely not the FF7 samples."* The input column's audition was using `playback_.sharedBank()`, which for
+a PS1→SNES session is the **target-derived** bank (the FF4 library), so the buttons played the wrong
+samples. It now uses `loadedSourceBank_` — the document's own FF7 bank. The gated
+`AKSEQ_MAP_PREVIEW_DEMO` run reads, for example, `row 52 #52 piano … bank=source arts=99 program=52 art=52
+peak=5899` for every input row and `bank=target arts=22` for every output row; `--selftest-convert`
+asserts the identity ("input audition bank is the source bank: yes (99 articulation(s), source 99)") and
+the screenshot is `scratch/r2_shots/map.png`.
+
+The user: *"the export window 'Final Fantasy IV' has a drop down. Why is Music System and Output driver
+listed? that is an artifact I don't want there. The export of this song will be whatever driver is currently
+loaded."* The Output-driver combo is **removed**; the dialog's writer is the session's target, the only
+remaining row is Music system ("FINAL FANTASY IV"), and the headless check asserts both
+(`export modal driver control: absent; writer id "ff4", expected "ff4"`;
+`export modal music system: "FINAL FANTASY IV"`). Screenshot: `scratch/r2_shots/export.png`.
+
+### 7.2 Drums: every kit row played at its sample's natural rate
+
+The user: *"Track 5 is alternating between 'Tom high' and 'rsnare' when it should be 'ohh' and 'chh'."*
+The FF7 source Player plays a kit drum at `pitchFor(relUnityKey)`, not at the articulation's own unity key
+(`player.cpp:2647`); the bake emitted the articulation's unity key instead, so all twelve appended rows
+sounded at their sample's natural rate — which turns a hi-hat figure into pitched tones that read as other
+drums. The kit record's `relUnityKey` (0 → 60) now travels on the appended articulation
+(`AkaoArticulation::drumUnityKey`) and the bake emits it; `--selftest-convert` cross-checks every baked
+drum note against the kit record's key (999: p128=72, p134=71, p138=61; zero mismatches). This is a
+PLAYBACK and export fix; both read the same baked sequence.
+
+### 7.3 The exported `.spc` resumed the base snapshot's mid-song APU state
+
+This is the "jumbled wrong sequence" and, with the flat sample slots, most of "corrupted samples". A `.spc`
+restores ARAM, the DSP registers **and the SPC700's PC/stack**; the supplied FF4 base (`01 The Prelude.spc`)
+was captured mid-song, its PC is the `RTS` at the end of the driver's DSP-write routine (`$10ED`), so the
+driver resumed the base song's runtime track positions — the eight words at `dp $02..$11` — while the bytes
+under them had been replaced by the new song. Measured in headless Mesen on the old export: at the first
+sample after connect the live pointers were `$2046 $21C0 $21FD $222F $227B $22A2 $22E3 $245E`; only 2 of 8
+were inside their own track's new span, and after 2.5 s two tracks had ended (`dp = 0000`). That is what a
+listener hears as a jumble.
+
+The driver's own start-song loader lives in the snapshot at ARAM `$1530` (the 16-byte block
+`8D 01 CB 8D CD 00 F5 00 20 D4 02 F5 01 20 D4 03`, present in 69/69 FF4 fixtures; its tail CALLs
+`$1012/$0F5B/$103F` and RETs): it reads the eight pointers at `$2000` into `dp $02..$11`, sets the track
+flags, clears the per-track modulator/GAIN blocks, resets the tempo counters and keys every voice off. The
+writer now sets the container's SPC700 PC (SPC header bytes 0x25/0x26) to `$1530`, leaving SP/A/X/Y/P and
+the stack untouched so the loader's RET returns through the base's own captured continuation. It REFUSES,
+with the reason named, if the loader block is absent, `SP > $EF`, or the base's stack top is outside the
+driver image `$0800..$18FF`. It is not tuned to the supplied base: the same export on `04 Theme of Love.spc`
+(PC `$0C8B`, stack top `$0F13`, SP `$C7`) also starts the loader and returns through that snapshot's own
+continuation.
+
+Mesen after the fix (`scratch/exp_conv_fixed.spc`, sha256 `8C5957C5…380BE`): PC `$1530`; live `dp $02..$11`
+at the first sample `$202D $20BD $216E $228C $236D $24AA $2590 $25C4`, and after an 8 s watch (4,361
+emulated frames, past the 5,760-tick loop) `$2053 $20E3 $21A5 $22B4 $23AF $24DA $2598 $25CC` — **all eight
+inside their own new track spans, no track ended**; all eight voices sounded and all nine converted directory
+slots 64..72 were observed in SRCN; live `$2000..$20FF` stayed byte-identical to the file (the docs/48 §2b
+guard). Voice 6's first sound at frame 3,655 (~tick 5,725) matches its decoded first note tick 5,664.
+
+### 7.4 The per-slot tuning byte, and the loop the writer dropped
+
+* **Tuning.** The FF4 ProgramChange handler (`$0F13`) is `MOV !$02C1+X,A ; MOV Y,A ; MOV A,!$FF00+Y ;
+  MOV !$0300+X,A ; RET`; the byte at `$FF00+operand` is a pitch scale applied to the semitone period table
+  at `$1877` (`$0A87..$0A9A`). The base's rows for slots 0x40..0x48 belonged to the BASE song's instruments
+  (`02 01 E3 E3 01 E3 E3 FF FF`), so the same note came out up to ~2.2 semitones different per converted
+  slot. The writer now writes the driver's unity scale `0x00` to `$FF00+operand` for every `$DB` operand it
+  actually writes (when `programMap` fills the 0x40..0x4F window, i.e. the transcode or the cross-SNES
+  transplant), and touches no other entry. Mesen before/after on one slot: voice 5's pitch register
+  `$10DE` (4,318) with the inherited `$E3` → `$1306` (4,870) with `0x00` = +208.3 cents, matching the
+  project's own `ff4Tuning` law (1200·log2(256/227) = 208.1). Absolute per-articulation pitch (the PSX
+  articulation's own unity key/fine tune) still needs a transcode seam — named in §7.7.
+* **Loop.** VGMTrans measured the old export as ending `F1` on every track: the model's playback loop
+  (999: loop start tick 770, end 5,760) was lost, "10 Jump event(s) dropped". The FF4 writer now translates
+  the model's single backward `0xEE` Jump into FF4's own form — `$E0 0` immediately before the target
+  event's bytes and `$F0` in place of the jump — and, when the target bake already removed the 0xEE (the
+  Convert path), uses `Track::loops`/`loopPoint` (emit `$E0 0` at the loop point, `$F0` at the end, no
+  `$F1`). Tracks that already carry FF4's own `0xC8/0xC9` are untouched, so the same-game round trip is
+  unchanged. Report: all 8 written tracks "playback loop … $E0 0 at tick 768 … $F0 at end tick 5760";
+  VGMTrans's first pass is 5,758 ticks.
+
+### 7.5 Consolidated export: merged notes now carry their own instrument
+
+VGMTrans on the first consolidated export: 8 tracks / 599 notes (exactly the consolidated model, pitch
+multiset preserved), but the 48 notes merged from tracks 9/10 into tracks 0/1 had **no `$DB` program
+change** — a PSX track keeps its instrument as a `0xA1` command on its own stream, and `consolidateTracks`
+treated it as a conflicting voice parameter and dropped it, so the piano notes played with the destination's
+flute/strings program. `consolidateTracks` now reads each track's program timeline and inserts a program
+change before a merged note whose program differs from the voice's current one, restoring the destination's
+program before its own next note; the count is reported (`programChangesInserted`) and tested in
+`tests/track_consolidate.cpp [6]`. VGMTrans on the new file: track 0 states program 69 at tick 0 and 67 at
+tick 4,032 (the piano slot), track 1 66 then 67; still 8 tracks / 599 notes.
+
+### 7.6 Independent sequence verification (the user's VGMTrans check)
+
+VGMTrans v1.3 was built from the vendored checkout (its four empty `lib/` submodules were fetched:
+fmt 12.1.0, spdlog v1.15.3, zlib v1.3.1, libchdr master; the win-x64 preset's `/DNOMINMAX` is required on
+MSVC). Checker: `tools/vgmtrans_check.py` (`convert`, `midi`, `compare`; stdlib only).
+`vgmtrans-cli "scratch\exp_conv_fixed.spc" -o scratch\r2_vgm\fixed` writes `FF7 999 Unused.mid/.sf2/.dls`
+— the song title, not the source path (the ID666 tag needed the same fix: a headless load's label is the
+full path, so the exported file used to carry `C:/AI_Work/Akao_Sequencer/FF7PS`; the tag now falls back to
+the song's stem). MIDI: format 1, division 48, **8 tracks / 551 notes / 1,325 events / 5,758 ticks /
+117.19 BPM**, per-track note counts 68, 68, 179, 50, 92, 69, 1, 24 — identical to the sequencer's baked
+model, so the exported sequence is what the sequencer plays. The `.sf2` holds 16 samples: the 7 resident
+boot samples + the **9 converted samples at slots 0x40..0x48**, so the manifest/DIR half is read too. The
+same-game control (ROM Prelude → FF4) decodes note-identical 1,640/1,640 to the cartridge snapshot.
+
+### 7.7 What round 2 does NOT claim
+
+* **FF5/FF6 parity for the `.spc` start state and the loop** is being done in the same shape as 7.3/7.4
+  (their base snapshots are mid-song too). Until that lands, treat the FF4 export as the verified one.
+* **Absolute per-articulation tuning.** §7.4 fixes the per-slot *relative* detune (all nine slots unity),
+  but the PSX articulation's own `unityKey`/`fineTuneCents` are not yet piped from
+  `ps1_sample_transcode.h` into the writer, so the transcode's assumption "32 kHz natural rate is the
+  driver's note-tuning reference" is only as good as the driver's own key→rate law; the Mesen measurement
+  to settle it is in progress.
+* **Echo from the model is written into the DSP block but the running driver re-writes FLG/EVOL/EFB/EON
+  every frame from its zero-page shadows** (`dp $40/$41, $79, $7E/$81, $8A`); the converted echo is
+  therefore not audible as written until the writer also writes those shadows.
+* **The FF4 bake still counts the 0xEE events as "dropped"** even though the writer now restores the loop
+  from `Track::loops/loopPoint`, so the export report's "10 Jump event(s) dropped" line is pessimistic.
+* **Loop tick 768 vs 770**: the FF4 3-tick command ladder cannot express the last 1–2 ticks; the writer
+  reports the per-track silent gaps.
+* **"It doesn't show preview notes on the timeline"** was not reproduced: the converted arrangement renders
+  the note blocks and the piano roll in the screenshot (`scratch/r2_convert_ff4.png`). If the user still
+  sees it, the exact click path/screenshot is needed.
+

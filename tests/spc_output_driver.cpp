@@ -113,10 +113,20 @@ void roundTrip(const std::string& driverId, const Sequence& model, const fs::pat
   check(snapshot.ok(), driverId + " output parses as a .spc");
   if (!snapshot.ok()) return;
   check(snapshot.value.title() == "round-trip", driverId + " writes the requested ID666 title");
-  // THE BASE'S PC AND REGISTER STATE SURVIVE: the whole point of following the unedited driver is that
-  // the file resumes where the user's own dump does.
-  check(snapshot.value.pc() == akseq::codec::snes::SpcSnapshot::fromBytes(baseBytes).value.pc(),
-        driverId + " keeps the base's PC (follows the unedited driver)");
+  // WHERE THE FILE RESUMES. A `.spc` restores the APU's PC/registers, and the supplied base snapshot was
+  // captured MID-SONG, so following its PC would resume the base song's runtime track positions rather than
+  // starting the exported one (docs/90 §7.3). The FF4 writer enters the driver's own start-song loader at
+  // ARAM $1530, which reads the exported eight pointers at $2000; the loader's RET returns through the
+  // base's captured stack top, so the registers and stack stay the base's. FF5/FF6 parity is a separate
+  // workstream: until it lands those writers still follow the base's PC.
+  const auto baseSnapshot = akseq::codec::snes::SpcSnapshot::fromBytes(baseBytes);
+  if (driverId == "ff4") {
+    check(snapshot.value.pc() == 0x1530,
+          driverId + " resumes at the driver's start-song loader ($1530), not the base's mid-song PC");
+  } else {
+    check(snapshot.value.pc() == baseSnapshot.value.pc(),
+          driverId + " keeps the base's PC (follows the unedited driver)");
+  }
 
   // AND IT RE-IMPORTS TO THE MODEL IT CAME FROM.
   auto reread = decode(written.value.bytes);

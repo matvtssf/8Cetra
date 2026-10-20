@@ -324,3 +324,41 @@ sample sets by count; the FF5 decoder reads the converted drum program one octav
 named in the transcode test); the supplied FF6 base snapshot was captured mid-song, so a sustained
 emulator voice watch resumes that frozen state (docs/48 §2b) even though the file's directory and all nine
 payload starts verify in-emulator; and Arrange to Driver is unchanged.
+
+**Round 2 (2026-10-19, after the user played the exported .spc).** The user's second scenario-1 report ("even
+a tiny song doesn't work"; mapping modal has no consolidation option and its previews play the wrong samples;
+Track 5 drum samples wrong; export "corrupted samples and jumbled sequence"; why is Output driver listed in
+the Export modal) produced six fixes, each verified against `build-ui\akseq-qt.exe` and, for the exported
+container, in headless Mesen 2 and VGMTrans v1.3:
+
+1. **Mapping-modal consolidation** (the reported missing option): a checked "Consolidate tracks to 8
+   channels" checkbox appears when the song exceeds the target driver's channel budget; both accept
+   buttons return the budget and `applyTrackConsolidation` runs the same merge the export warning uses on
+   the editing model BEFORE the bank bake/Player load. 999 Unused: 10 -> 8 tracks, 599 notes, export
+   re-decodes 599.
+2. **Mapping-modal input audition** now plays `loadedSourceBank_` (the FF7 document's own bank), not
+   `playback_.sharedBank()` (the target-derived bank): demo lines `bank=source arts=99` for every input row.
+3. **Export modal**: the Output-driver combo is gone; the writer is the session's loaded driver and only the
+   Music-system row remains (`export modal driver control: absent; writer id "ff4"`).
+4. **Drum pitch**: the bake now emits the kit record's `relUnityKey` (carried on the appended row), which is
+   what the native Player uses, instead of the articulation's unity key; selftest cross-checks every baked
+   drum note against the record key (0 mismatches).
+5. **Exported .spc playback (the big one)**: a `.spc` resumes the APU at the captured PC, so the writer's
+   replaced bytes were being executed from the base song's mid-song track positions. The FF4 writer now
+   points the container's SPC700 PC at the driver's own start-song loader ($1530, located by its bytes and
+   guarded by SP/stack checks), which reads the exported $2000 pointers; Mesen: 8/8 live track pointers stay
+   inside their own new spans through an 8 s watch (before: 2/8, two tracks ended). It also writes the
+   per-slot tuning byte `0x00` at $FF00+operand for the written programs (Mesen +208.3 cents correction on
+   voice 5), and translates the model's playback loop to `$E0 0`/`$F0` (the loop was previously dropped).
+6. **Consolidated export program carry**: `consolidateTracks` inserts the source track's program change
+   before a merged note and restores the destination's program after; VGMTrans then sees the 48 piano notes
+   with their own `$DB` (track 0: program 69 then 67 at tick 4032). The ID666 title also stopped being the
+   source path (`FF7 999 Unused`).
+
+Evidence: ctest **127/127**; `--selftest-convert` PASS (ff4/ff5/ff6 551->551, consolidation 10->8 and
+599->599, checkbox/preview-bank lines); VGMTrans v1.3 (built from the vendored tree; `tools/vgmtrans_check.py`)
+on the fixed export: 8 tracks / 551 notes / 1,325 events / 5,758 ticks / 117.19 BPM, per track 68,68,179,50,
+92,69,1,24, and 16 SF2 samples (7 resident + 9 converted at slots 0x40..0x48); same-game control 1,640/1,640
+note-identical. Named limits: FF5/FF6 start-state/loop parity in progress; absolute per-articulation tuning
+needs a transcode seam; model echo needs the driver's zero-page shadows; the FF4 bake's "jump dropped"
+diagnostic is pessimistic now the loop is restored; "preview notes on the timeline" was not reproduced.
