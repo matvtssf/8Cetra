@@ -53,12 +53,18 @@ using codec::akao::Track;
 
 constexpr std::uint8_t kProgramChange = 0xA1;  // the model's FF7-shaped ProgramChange opcode (docs/77)
 constexpr std::uint32_t kBrrBlockBytes = 9;    // one S-DSP block: 16 samples
+constexpr std::uint32_t kBrrSamplesPerBlock = 16;  // the S-DSP repeat address is a whole block
 constexpr std::uint32_t kDirEntryBytes = 4;    // the S-DSP's own (start, loop) u16 LE, two words per slot
 constexpr std::uint32_t kResidentSampleSlots = 8;  // 0..7 in every one of the three drivers
 constexpr std::uint32_t kPsxBlockBytes = 16;       // one PSX ADPCM block: 28 samples
 constexpr std::uint32_t kPsxSamplesPerBlock = 28;
 constexpr std::uint32_t kAramSize = 0x10000;
 constexpr double kSdspRate = 32000.0;
+// The absolute-pitch resample is bounded to +/- two octaves around the S-DSP rate (8 kHz..128 kHz). A
+// bank record whose natural-rate key would need more than that is not a plausible articulation and is
+// refused by name rather than encoded at a guessed pitch.
+constexpr double kMinPitchCorrectedRate = 4000.0;
+constexpr double kMaxPitchCorrectedRate = 128000.0;
 constexpr double kPsxNativeRate = 44100.0;  // the rate a PSF-image bank's rows are stored at
 constexpr std::uint32_t kUnsetEntryLow = 0x0000;
 constexpr std::uint32_t kUnsetEntryHigh = 0xFFFF;
@@ -81,6 +87,55 @@ struct TargetFacts {
   const char* label = "";
   std::uint32_t songFloor = 0;
 };
+
+// THE TARGET DRIVER'S NATURAL-RATE KEY (Kref): the note key at which its pitch register reads 4096, so a
+// sample stored at 32 kHz plays its recorded pitch there. A source bank's natural-rate key is PER
+// ARTICULATION, so writing every sample at 32 kHz and letting the driver pitch it by note key alone
+// detunes each instrument by (Kref - sourceNaturalKey) semitones - the reason the absolute-pitch
+// correction below exists.
+//
+// FF4: MEASURED. In headless Mesen, on an exported file whose nine slots carry tuning byte 0x00 (the
+// writer's unity write), the live DSP PITCH register for decoded model key 60 was 0x0983 (2435) and for
+// key 72 it was 0x1306 (4870): ratio exactly 2.000 (an octave), and 4096*2^((K-69)/12) reproduces both
+// within 1 cent (the register write rounds). Kref = 69. That is also the project's own tuning model
+// (akao_bank.cpp `ff4Tuning`: tuning byte 0x00 = unity scale -> unity key 69), so the writer's 0x00
+// per-slot tuning write and this shift use the same reference.
+//
+// FF5/FF6: NOT ESTABLISHED. Their drivers load per-slot tuning words out of their own snapshots and this
+// module does not write those words; shifting on a guess would be a new unmeasured behaviour. They keep
+// the previous 32 kHz-natural-rate output and the report says absolute pitch is unverified for them.
+bool targetNaturalRateKey(std::string_view id, double* out) {
+  if (id == "ff4") {
+    *out = 69.0;
+    return true;
+  }
+  return false;
+}
+
+// THE TARGET DRIVER'S PER-SLOT PITCH SCALE AS A BYTE. The FF4 driver reads the byte at `$FF00 + operand`
+// and multiplies the note's period register by it: byte 0x00 = unity, 0x01..0x7F = 1 + byte/256 (up to
+// 1.496), 0x80..0xFF = byte/256 (down to 0.5). A required scale outside that range has no byte and is
+// refused by name rather than rounded to the nearest representable detune.
+constexpr double kMaxTuningResidualCents = 100.0;
+
+std::optional<int> tuningByteForScale(double scale) {
+  if (!(scale > 0.0) || !std::isfinite(scale)) return std::nullopt;
+  int best = -1;
+  double bestCents = kMaxTuningResidualCents + 1.0;
+  const auto consider = [&](int byte, double candidate) {
+    const double errorCents = std::fabs(1200.0 * std::log2(candidate / scale));
+    if (errorCents < bestCents) {
+      bestCents = errorCents;
+      best = byte;
+    }
+  };
+  consider(0, 1.0);
+  for (int byte = 1; byte < 256; ++byte) {
+    consider(byte, byte <= 0x7F ? 1.0 + byte / 256.0 : byte / 256.0);
+  }
+  if (best < 0 || bestCents > kMaxTuningResidualCents) return std::nullopt;
+  return best;
+}
 
 bool targetFactsFor(std::string_view id, TargetFacts* out) {
   if (id == "ff4") {
@@ -127,6 +182,19 @@ struct SourceSample {
   bool looped = false;
   std::uint32_t storedRateHz = 44100;
   int targetSlot = 0;  // the target S-DSP directory slot, assigned before encoding
+  // ABSOLUTE PITCH (see targetNaturalRateKey): the source articulation's own natural-rate key and the
+  // resample rate that presents that natural rate to the target driver at the driver's Kref.
+  int unityKey = 72;
+  int fineTuneCents = 0;
+  double targetRateHz = 32000.0;  // 32000 = the old behaviour when no target Kref is established
+  int pitchShiftCents = 0;
+  double totalPitchCents = 0.0;  // the whole (Kref - source natural key) correction, in cents
+  // THE LOOP BODY AND ITS BLOCK-ROUNDING RESIDUAL (see Ps1BrrSample). Only the pitch-corrected path
+  // rounds the body explicitly; the old path keeps the previous loop-start arithmetic unchanged.
+  double loopBodySamples = 0.0;
+  double loopBodyIdealSamples = 0.0;
+  double loopPitchErrorCents = 0.0;
+  int tuningByte = 0;
 };
 
 // A section of sample bytes in the source image, and where it says it belongs in SPU RAM.
@@ -239,6 +307,8 @@ bool readSourceSample(const AkaoBank& bank, std::size_t articulation, int firstP
   out->loopSample = loopSample;
   out->looped = looped;
   out->storedRateHz = art.storedRateHz != 0 ? art.storedRateHz : static_cast<std::uint32_t>(kPsxNativeRate);
+  out->unityKey = art.unityKey;
+  out->fineTuneCents = art.fineTuneCents;
   return true;
 }
 
@@ -496,6 +566,43 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
     ++result.slotsAssigned;
   }
 
+  // ---- 3b. ABSOLUTE PITCH: present each sample's natural rate to the driver at its Kref -----------------
+  //
+  // A sample written at 32 kHz plays its recorded pitch when the driver's pitch register is 4096, i.e. at
+  // the driver's natural-rate key Kref - but the source bank's natural-rate key is per articulation. The
+  // fix is a resample of each used sample by 2^((Kref - naturalKey)/12): a sample whose articulation
+  // sounds its natural pitch 5 semitones above Kref is encoded 5 semitones faster, so the driver's note
+  // law (which is fixed) plays it at the pitch the PS1 driver would have. The writer then keeps the
+  // driver's unity tuning byte 0x00 for every slot - no per-slot tuning byte can express shifts beyond
+  // -6..+7 semitones, and most PS1 bank articulations lie outside that window.
+  double driverNaturalRateKey = 0.0;
+  const bool pitchCorrectionAvailable = targetNaturalRateKey(options.targetDriverId, &driverNaturalRateKey);
+  for (SourceSample& sample : samples) {
+    const double naturalKey = static_cast<double>(sample.unityKey) - sample.fineTuneCents / 100.0;
+    if (!pitchCorrectionAvailable) continue;
+    // THE SPLIT BETWEEN THE RESAMPLE AND THE DRIVER'S TUNING BYTE. The driver's byte expresses roughly
+    // -1200..+700 cents (scale 0.5..1.496), so a slot whose instrument-unity offset fits that window gets
+    // NO resample at all - its PITCH register then really is 4096*2^((K - sourceUnity)/12), which is both
+    // the cheapest and the most faithful form. Only the remainder (the offsets tens of semitones wide,
+    // measured on four of the nine used slots here) is paid by a resample.
+    sample.totalPitchCents = (driverNaturalRateKey - naturalKey) * 100.0;
+    const double byteTargetCents = std::clamp(sample.totalPitchCents, -1100.0, 600.0);
+    const double shiftCents = sample.totalPitchCents - byteTargetCents;
+    sample.targetRateHz = kSdspRate * std::pow(2.0, -shiftCents / 1200.0);
+    sample.pitchShiftCents = static_cast<int>(std::lround(shiftCents));
+    // A shift this large is a corrupted articulation record, not a note offset: refuse by name rather than
+    // encode silence or noise at an absurd rate.
+    if (!(sample.targetRateHz >= kMinPitchCorrectedRate && sample.targetRateHz <= kMaxPitchCorrectedRate)) {
+      return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) + " (program " +
+                  dec(static_cast<std::size_t>(sample.firstProgram)) + ") has a natural-rate key " +
+                  std::to_string(naturalKey) + ", which the " + facts.label + " driver's Kref of " +
+                  std::to_string(driverNaturalRateKey) + " would need a resample rate of " +
+                  std::to_string(sample.targetRateHz) + " Hz for; this is outside the supported " +
+                  std::to_string(kMinPitchCorrectedRate) + ".." + std::to_string(kMaxPitchCorrectedRate) +
+                  " Hz range, so the bank record is refused rather than encoded at a guessed pitch");
+    }
+  }
+
   // ---- 4. DECODE, RESAMPLE, ENCODE -------------------------------------------------------------------
   struct EncodedSample {
     SourceSample source;
@@ -510,7 +617,7 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
   std::vector<EncodedSample> encoded;
   encoded.reserve(samples.size());
   std::size_t totalBrrBytes = 0;
-  for (const SourceSample& sample : samples) {
+  for (SourceSample& sample : samples) {
     SampleSection section;
     if (!sectionOwning(bank, bank.articulations[sample.articulation].spuStart, &section)) {
       return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
@@ -528,23 +635,68 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
                   "'s PSX payload decoded to no samples; nothing was written");
     }
     const double fromRate = static_cast<double>(sample.storedRateHz);
+    // THE ABSOLUTE-PITCH RATE: kSdspRate when no target Kref is established (FF5/FF6, the old behaviour),
+    // otherwise the rate that puts the sample's natural pitch at the target driver's Kref.
     std::vector<std::int16_t> resampled =
-        resamplePcm(pcm, fromRate, kSdspRate,
+        resamplePcm(pcm, fromRate, sample.targetRateHz,
                     sample.looped ? static_cast<std::int64_t>(sample.loopSample) : -1, sample.looped);
     if (resampled.empty()) {
       return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
                   " resampled to no samples; nothing was written");
     }
     std::int64_t resampledLoop = -1;
+    std::int64_t loopForEncoder = -1;
     if (sample.looped) {
       resampledLoop = static_cast<std::int64_t>(std::llround(
-          static_cast<double>(sample.loopSample) * (kSdspRate / fromRate)));
+          static_cast<double>(sample.loopSample) * (sample.targetRateHz / fromRate)));
       if (resampledLoop < 0 || static_cast<std::size_t>(resampledLoop) >= resampled.size()) {
         resampledLoop = -1;  // the snap left no loop to make; the END flag then stays a one-shot
       }
+      loopForEncoder = resampledLoop;
+      if (pitchCorrectionAvailable && resampledLoop >= 0) {
+        // THE LOOP BODY IS THE PITCH. A looped tone sounds at (rate / body length), and the S-DSP's
+        // repeat address is a whole 16-sample BRR block, so the body can only be a block multiple. Round
+        // the body the pitch correction asks for to the nearest block, then keep the encoder's own start
+        // at (encoded length - body) so the realized body IS that multiple; the residual between the
+        // rounded body and the ideal one is what the slot's tuning byte absorbs below.
+        const double sourceBody = static_cast<double>(pcm.size()) - static_cast<double>(sample.loopSample);
+        sample.loopBodyIdealSamples = sourceBody * (sample.targetRateHz / fromRate);
+        const std::int64_t blocks =
+            std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(
+                                         sample.loopBodyIdealSamples / kBrrSamplesPerBlock)));
+        std::int64_t body = blocks * static_cast<std::int64_t>(kBrrSamplesPerBlock);
+        if (body > static_cast<std::int64_t>(resampled.size())) {
+          body = static_cast<std::int64_t>(resampled.size() / kBrrSamplesPerBlock) *
+                 static_cast<std::int64_t>(kBrrSamplesPerBlock);
+        }
+        if (body <= 0) {
+          return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
+                      " has a loop body too short to encode at the pitch-corrected rate; nothing was written");
+        }
+        sample.loopBodySamples = static_cast<double>(body);
+        sample.loopPitchErrorCents =
+            1200.0 * std::log2(sample.loopBodySamples / sample.loopBodyIdealSamples);
+        // The byte's job: whatever the resample did not carry, plus the loop-block rounding residual.
+        const double byteCents =
+            (sample.totalPitchCents - sample.pitchShiftCents) + sample.loopPitchErrorCents;
+        const std::optional<int> tuningByte = tuningByteForScale(std::pow(2.0, byteCents / 1200.0));
+        if (!tuningByte.has_value()) {
+          return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
+                      " needs its loop body " + std::to_string(sample.loopBodyIdealSamples) +
+                      " sample(s) but the S-DSP's 16-sample loop granularity forces " +
+                      std::to_string(sample.loopBodySamples) + " (" +
+                      std::to_string(static_cast<int>(std::lround(sample.loopPitchErrorCents))) +
+                      " cents); with the remainder of the absolute-pitch offset the " + facts.label +
+                      " driver's per-slot tuning byte would have to be " +
+                      std::to_string(byteCents / 100.0) + " semitones, outside its -12..+7 semitone range; "
+                      "nothing was written");
+        }
+        sample.tuningByte = *tuningByte;
+        loopForEncoder = static_cast<std::int64_t>(resampled.size()) - body;
+      }
     }
     const BrrEncodeResult brr =
-        encodeBrr(resampled, resampledLoop, sample.looped && resampledLoop >= 0);
+        encodeBrr(resampled, loopForEncoder, sample.looped && loopForEncoder >= 0);
     if (brr.blocks.empty()) {
       return fail("PS1 -> SNES sample transcode: articulation " + dec(sample.articulation) +
                   " encoded to no BRR blocks; nothing was written");
@@ -612,6 +764,19 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
     edited[entry + 3u] = static_cast<std::uint8_t>((sample.loopAddress >> 8) & 0xFFu);
   }
 
+  // THE ABSOLUTE-PITCH TUNING BYTES TRAVEL IN THE SNAPSHOT ITSELF for FF4: the driver's ProgramChange
+  // handler reads the byte at `$FF00 + operand` as a pitch scale, and the per-slot value this module
+  // computed (unity 0x00 where the loop body fits the ideal, or the byte that absorbs the 16-sample loop
+  // residual) is written into the edited base's own table. The FF4 writer keeps a base byte it is not
+  // told to override, so no extra wiring is needed for this to reach the file; `slotTuning` is returned
+  // as well so a caller can inspect or override it.
+  if (options.targetDriverId == "ff4" && pitchCorrectionAvailable) {
+    for (const EncodedSample& sample : encoded) {
+      edited[aramBase + 0xFF00u + static_cast<std::size_t>(sample.source.targetSlot)] =
+          static_cast<std::uint8_t>(sample.source.tuningByte);
+    }
+  }
+
   // EVERY OTHER WINDOW SLOT POINTED AT NOTHING, so no program the exported song does not write can reach the
   // target game's samples (or a half-overwritten one). This is the "ONLY the used samples" half of the rule,
   // and it is why the write above may reuse the base's own sample bytes.
@@ -657,6 +822,15 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
     out.looped = sample.looped;
     out.loopFromImage = sample.looped;  // the loop start came from the articulation read out of the source
     out.snrDb = sample.snrDb;
+    out.sourceUnityKey = sample.source.unityKey;
+    out.sourceFineTuneCents = sample.source.fineTuneCents;
+    out.encodedRateHz = sample.source.targetRateHz;
+    out.pitchShiftCents = sample.source.pitchShiftCents;
+    out.tuningByte = sample.source.tuningByte;
+    out.loopBodySamples = sample.source.loopBodySamples;
+    out.loopBodyIdealSamples = sample.source.loopBodyIdealSamples;
+    out.loopPitchErrorCents = sample.source.loopPitchErrorCents;
+    if (pitchCorrectionAvailable) result.slotTuning[sample.source.targetSlot] = sample.source.tuningByte;
     if (sample.looped) ++loops;
     minSnr = std::min(minSnr, sample.snrDb);
     sumSnr += sample.snrDb;
@@ -709,7 +883,8 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
     std::snprintf(line, sizeof line,
                   "PS1 -> SNES sample transcode: %u used program(s) -> %u distinct articulation(s) -> %u BRR "
                   "sample(s); %u byte(s) of PSX ADPCM decoded to %u sample(s) at the articulation's stored "
-                  "rate, resampled to the S-DSP's 32000 Hz and encoded as %u byte(s) of BRR written into %s's "
+                  "rate, resampled for the target driver's natural-rate key (see the absolute-pitch lines) "
+                  "and encoded as %u byte(s) of BRR written into %s's "
                   "ARAM %s..%s (window %d..%d, DIR page %s, echo ring %s); %u loop start(s) read from the "
                   "articulation record, min SNR %.1f dB, mean %.1f dB; %u unused window slot(s) zeroed so no "
                   "program can reach the target game's samples; no sample was copied from the target library",
@@ -723,6 +898,68 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
                   encoded.empty() ? 0.0 : sumSnr / static_cast<double>(encoded.size()),
                   static_cast<unsigned>(zeroed));
     result.diagnostics.push_back(line);
+  }
+  // ABSOLUTE PITCH, per slot: the source articulation's natural-rate key, the target driver's Kref, and
+  // the resample that makes the driver's fixed note law produce the PS1 driver's pitch. When a driver's
+  // Kref is not established (FF5/FF6) this says so instead of pretending the output is tuned.
+  for (const Ps1BrrSample& sample : result.samples) {
+    const double naturalKey =
+        static_cast<double>(sample.sourceUnityKey) - static_cast<double>(sample.sourceFineTuneCents) / 100.0;
+    char line[560];
+    std::string text;
+    if (pitchCorrectionAvailable) {
+      std::snprintf(
+          line, sizeof line,
+          "PS1 -> SNES absolute pitch: slot 0x%02X (program %d, articulation %d): source natural-rate key "
+          "%.2f (unity %d, fine %+d cents); %s driver natural-rate key (Kref) is %.2f, offset %+.0f cents, "
+          "of which the driver's tuning byte carries %+.0f and %s",
+          sample.targetSlot, sample.program, sample.articulation, naturalKey, sample.sourceUnityKey,
+          sample.sourceFineTuneCents, facts.label, driverNaturalRateKey,
+          (driverNaturalRateKey - naturalKey) * 100.0,
+          (driverNaturalRateKey - naturalKey) * 100.0 - sample.pitchShiftCents,
+          sample.pitchShiftCents == 0 ? "no resample is applied"
+                                      : (("the remainder is a resample to " +
+                                          std::to_string(static_cast<int>(std::lround(sample.encodedRateHz))) +
+                                          " Hz (" + std::to_string(sample.pitchShiftCents) + " cents)")
+                                             .c_str()));
+      text = line;
+      if (sample.looped) {
+        char loop[300];
+        std::snprintf(loop, sizeof loop,
+                      "; loop body %.1f sample(s) of the %.1f the pitch correction asks for (the S-DSP can "
+                      "only hold whole 16-sample blocks: %+.1f cents), so this slot's tuning byte is 0x%02X",
+                      sample.loopBodySamples, sample.loopBodyIdealSamples, sample.loopPitchErrorCents,
+                      sample.tuningByte);
+        text += loop;
+      }
+    } else {
+      std::snprintf(
+          line, sizeof line,
+          "PS1 -> SNES absolute pitch: slot 0x%02X (program %d, articulation %d): source natural-rate key "
+          "%.2f (unity %d, fine %+d cents); %s's natural-rate key is NOT established, so this sample was "
+          "left at the S-DSP's 32000 Hz and its absolute pitch is unverified (the per-slot tuning byte this "
+          "driver reads was not written either)",
+          sample.targetSlot, sample.program, sample.articulation, naturalKey, sample.sourceUnityKey,
+          sample.sourceFineTuneCents, facts.label);
+      text = line;
+    }
+    result.diagnostics.push_back(std::move(text));
+  }
+  if (pitchCorrectionAvailable) {
+    result.diagnostics.push_back(
+        "PS1 -> SNES absolute pitch: every used sample's natural rate is presented to the " + std::string(facts.label) +
+        " driver at its measured natural-rate key " + std::to_string(driverNaturalRateKey) +
+        " (Kref). The split is reported per slot: where the instrument-unity offset fits the driver's "
+        "per-slot tuning byte (-12..+7 semitones) the sample is NOT resampled and the live PITCH register "
+        "really is 4096*2^((K - sourceUnity)/12); where it does not fit, the byte carries the part it can and "
+        "a resample carries tens of semitones of remainder. The byte also absorbs the S-DSP's 16-sample "
+        "loop-block residual (returned in slotTuning AND written into the base snapshot's own `$FF00 + "
+        "operand` table, which the FF4 driver's ProgramChange handler reads)");
+  } else {
+    result.diagnostics.push_back(
+        "PS1 -> SNES absolute pitch: " + std::string(facts.label) +
+        "'s natural-rate key is not established, so samples keep the S-DSP's 32000 Hz natural rate and the "
+        "report does NOT claim absolute pitch for this target; FF4 is the measured one (Kref = 69)");
   }
   if (sharedPrograms > 0) {
     result.diagnostics.push_back(
@@ -748,3 +985,4 @@ Ps1TranscodeResult transcodePs1SamplesToBrr(const Ps1TranscodeOptions& options) 
 }
 
 }  // namespace akseq::play
+

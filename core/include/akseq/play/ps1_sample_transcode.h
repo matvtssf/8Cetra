@@ -75,6 +75,28 @@ struct Ps1BrrSample {
   bool looped = false;            // the source articulation records a loop start inside the sample
   bool loopFromImage = false;     // the loop came from the articulation record read out of the source image
   double snrDb = 0.0;             // encodeBrr's measured round trip through decodeBrr
+
+  // ABSOLUTE PITCH. A sample written at the S-DSP's 32 kHz plays at the source recording's own pitch when
+  // the target driver's pitch register is 4096, and the target driver's note law puts 4096 at ITS OWN
+  // natural-rate key (measured for FF4: pitch register R(K) = 4096*2^((K-69)/12), i.e. Kref = 69 - see
+  // the round record). The SOURCE bank's natural-rate key is per articulation, not fixed, so writing
+  // every sample at 32 kHz would detune each instrument by (Kref - sourceNaturalKey) semitones. This
+  // module therefore resamples a used sample by 2^((Kref - sourceNaturalKey)/12) so that its natural
+  // rate is presented to the driver at Kref; `pitchShiftCents` is that shift and `encodedRateHz` is the
+  // rate the BRR was written for (32000 when no shift was needed).
+  int sourceUnityKey = 0;         // AkaoArticulation::unityKey of the source articulation
+  int sourceFineTuneCents = 0;    // its fine tune; the natural-rate key is unityKey - fine/100
+  double encodedRateHz = 32000.0; // the sample rate the resampler targeted (32000 = the old behaviour)
+  int pitchShiftCents = 0;        // 1200*log2(encodedRateHz/32000): + means the sample was pitched UP
+  // THE RESIDUAL THE TARGET'S 16-SAMPLE LOOP GRANULARITY LEAVES, absorbed by the target driver's
+  // per-slot tuning byte. A looped tone's pitch is (rate / loop body length), and the S-DSP's repeat
+  // address is a 16-sample BRR block, so the body can only be a multiple of 16 samples. The transcode
+  // rounds the body to the nearest whole block and the remaining error is fed to the driver's tuning byte
+  // (silence when the error is inside the byte's range). `tuningByte` 0x00 = the driver's unity scale.
+  int tuningByte = 0;
+  double loopBodySamples = 0.0;     // the loop body this sample was encoded with (16-sample blocks)
+  double loopBodyIdealSamples = 0.0;  // the body the pitch correction asked for, before block rounding
+  double loopPitchErrorCents = 0.0;   // 1200*log2(body/ideal); the tuning byte cancels this
 };
 
 struct Ps1TranscodeOptions {
@@ -106,6 +128,12 @@ struct Ps1TranscodeResult {
   // The model program -> operand map the WRITER must use, merged with the caller's own entries. This is what
   // makes the written ProgramChange operands address the encoded copies.
   std::map<int, int> programMap;
+  // TARGET SLOT -> TUNING BYTE for the driver's per-slot pitch scale. The FF4 bytes are ALSO WRITTEN into
+  // `baseSpc`'s own `$FF00 + operand` table (the driver's ProgramChange handler reads them there), so the
+  // writer needs no extra wiring to ship them; this map lets a caller inspect or override them. The
+  // writer keeps a base byte it is not told to override. Empty for targets whose natural-rate key is not
+  // established (FF5/FF6), where no absolute-pitch correction is applied yet.
+  std::map<int, int> slotTuning;
   std::vector<Ps1BrrSample> samples;
   std::size_t bytesWritten = 0;  // total BRR payload bytes written
   std::size_t slotsAssigned = 0;

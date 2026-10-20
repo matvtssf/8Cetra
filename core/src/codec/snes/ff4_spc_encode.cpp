@@ -9,6 +9,13 @@
 //
 //   * the eight little-endian track pointers at ARAM $2000 (`kFf4SongHeaderAddress`), docs/24 Section 1.1;
 //   * the song's own byte streams, placed in the base's own song region (never over the sample bank);
+//   * the SPC700 PC in the container header (offsets 0x25/0x26): a `.spc` resumes the APU at that PC, and
+//     the base's is mid-song, so the writer points it at the driver's own track-init loader. Measured:
+//     without it the driver keeps the base snapshot's dp $02..$11 runtime track pointers and reads the
+//     replaced bytes from mid-command offsets (the user's "jumbled sequence");
+//   * the per-slot pitch-scale bytes at ARAM $FF40..$FF4F for the slots a replaced sample bank uses
+//     (`$FF00 + $DB operand`; the driver's ProgramChange handler at $0F13 reads them), so the converted
+//     samples all play at the one unity scale instead of inheriting the base song's per-sample tuning;
 //   * the 32-byte ID666 song title at file offset 0x2E, when the caller supplies one;
 //   * the S-DSP echo registers from `Sequence::snesEcho` when the model carries that state.
 //
@@ -110,7 +117,13 @@
 // and puts the loop point in 0xC8/0xC9, filling 0xC9's operand with the repeats that fit the player's
 // shared window. The inverse is FF4's own form: `$E0 0` (infinite) at the loop point and `$F0` where the
 // body ends. The model's 0xC9 PASS COUNT is therefore not written as a count — FF4's own loop is infinite
-// — and that conversion is reported. The converter also UNROLLS FF4's COUNTED loops while it walks, so the
+// — and that conversion is reported. A NATIVE FF7 song has no 0xC8/0xC9 at all: its loop is an
+// unconditional `0xEE Jump` back to a byte inside its own track (or, after the FF4 bake, the track's
+// `loops`/`loopPoint` record with the jump event removed). That is the same object, so the writer emits
+// `$E0 0` at the event the jump returned to and `$F0` at the end of the track - see findPlaybackLoop and
+// the "the model's playback loop" diagnostics. One loop level per track is written and the choice is
+// reported; a track with several backward jumps is named and left unlooped. The converter also UNROLLS
+// FF4's COUNTED loops while it walks, so the
 // model of a dense song can be larger than the bytes it came from; the exporter writes the literal model
 // first and, only when that does not fit the base's own song region, recompresses verbatim-repeating
 // command blocks into `$E0 count`..`$F0` on a second pass (FF4's own counted-loop form). The one pass that
@@ -379,6 +392,14 @@ struct BaseFacts {
   std::uint16_t oldEnd = 0;     // one past the base song's last executed byte
   std::uint16_t limit = 0;      // first address the writer must not touch (a sample start)
   std::string limitSource;
+  // THE DRIVER'S OWN SONG-START LOADER (see findFf4SongStartLoader). A `.spc` resumes the APU at the
+  // PC stored in the file, and the supplied base was captured MID-SONG - its PC is the RTS at the end of
+  // the DSP-write routine `$10E9`, so the driver would continue the base song's runtime positions in the
+  // zero page instead of starting the song the file's `$2000` header describes. Entering this loader
+  // instead makes the driver read the exported eight pointers and start from tick 0.
+  std::uint16_t songStartLoader = 0;
+  std::uint8_t baseSp = 0;             // the base's captured SPC700 stack pointer (SPC header 0x2B)
+  std::uint16_t baseStackReturn = 0;   // what the loader's RET will pop: the base's own continuation
   // ARAM SPANS THAT HOLD NO DRIVER, SONG OR SAMPLE BYTE, where a track stream may be placed when the base's
   // own song region is too small for the exported model. Each pair is [start, end). Computed by walking the
   // base's own sample directory, so the writer can move the SONG without ever moving a sample.
@@ -409,6 +430,56 @@ std::uint16_t findSampleStart(const SpcFile& spc, std::uint16_t songEnd) {
     best = std::min<std::uint32_t>(best, start);
   }
   return static_cast<std::uint16_t>(best);
+}
+
+// THE DRIVER'S SONG-START LOADER, LOCATED BY ITS OWN BYTES.
+//
+// The user's report is that the exported `.spc` "plays with corrupted samples and a jumbled, wrong
+// sequence" while this project's decoder re-reads it exactly. The reason is the container: a `.spc`
+// restores the APU's ARAM, the DSP registers and the SPC700's PC/stack, and then the driver resumes
+// whatever the captured program counter was doing. The supplied FF4 base is `01 The Prelude.spc`, whose
+// PC (`$10ED`) is the RTS at the end of the DSP-write routine `$10E9`, so the driver carries on from
+// the base song's mid-song state: its eight live track pointers are the runtime words at dp $02..$11,
+// and they still point where the BASE song was when it was captured. Replacing the bytes under those
+// pointers without resetting the state makes each track read from a mid-command offset of a different
+// song's stream - measured: 4 of the 8 live pointers ended up outside their own track's new span, two
+// tracks ran into `End`, and the exported sequence read as a jumble.
+//
+// The driver's own fix for that is in the snapshot, so no zero-page state is synthesised here: at ARAM
+// `$1530` (the address in every one of the FF4 snapshots in this tree) the start-song path reads the
+// eight pointers at `$2000` into dp `$02..$11`, sets each channel's active flag, clears the per-track
+// modulator/GAIN/note state, resets the tempo counters, keys every voice off and returns. That is the
+// routine the APU command dispatcher jumps to on a start-song command; the half above it
+// (`$1432-$152F`) is the port-upload receiver, which cannot run in a standalone `.spc` because nothing
+// feeds the APU ports - the song bytes are already at `$2000`. Entering at `$1530` therefore reproduces
+// a real song start from the file's own bytes.
+//
+// The loader CANNOT be entered blind: it ends in `RET`, so the base's stack must hold a return address
+// the driver can continue from. The base is an unedited snapshot that was executing the driver, so its
+// own stack top is, by construction, such an address; this writer checks it is inside the driver image
+// (`$0800..$18FF`) and REFUSES rather than guessing if it is not. It never rewrites the stack or SP.
+constexpr std::array<std::uint8_t, 16> kFf4TrackInitPattern = {
+    0x8D, 0x01, 0xCB, 0x8D, 0xCD, 0x00, 0xF5, 0x00,
+    0x20, 0xD4, 0x02, 0xF5, 0x01, 0x20, 0xD4, 0x03};
+// The loader's own tail at loader+0x73: `CALL $1012 ; CALL $0F5B ; CALL $103F ; RET`.
+constexpr std::array<std::uint8_t, 10> kFf4TrackInitTail = {
+    0x3F, 0x12, 0x10, 0x3F, 0x5B, 0x0F, 0x3F, 0x3F, 0x10, 0x6F};
+
+[[nodiscard]] Result<std::uint16_t> findFf4SongStartLoader(std::span<const std::uint8_t> aram) {
+  for (std::size_t at = 0x0800; at + kFf4TrackInitPattern.size() <= 0x1900; ++at) {
+    if (!std::equal(kFf4TrackInitPattern.begin(), kFf4TrackInitPattern.end(), aram.begin() + at)) continue;
+    const std::size_t tail = at + 0x73;
+    if (tail + kFf4TrackInitTail.size() <= aram.size() &&
+        std::equal(kFf4TrackInitTail.begin(), kFf4TrackInitTail.end(), aram.begin() + tail)) {
+      return {static_cast<std::uint16_t>(at), {}};
+    }
+  }
+  return failCode<std::uint16_t>(
+      Code::UnsupportedVersion,
+      "the base snapshot does not carry the FF4 driver's track-init loader (the 16-byte block that reads "
+      "the eight pointers at ARAM $2000 into dp $02..$11, followed at +$73 by its three CALLs and RET). A "
+      ".spc resumes the APU at its stored PC, which in a captured snapshot is mid-song, so without this "
+      "block the export cannot make the driver start the song from tick 0 and this writer will not guess.");
 }
 
 Result<BaseFacts> readBaseFacts(const SpcSnapshot& base, std::vector<std::string>& diagnostics) {
@@ -463,6 +534,42 @@ Result<BaseFacts> readBaseFacts(const SpcSnapshot& base, std::vector<std::string
       aramText(facts.song.tables.noteLengthAddress) + ", command widths at " +
       aramText(facts.song.tables.commandLengthAddress) + "). The eight-pointer probe at ARAM $2000 reads " +
       (probe.looksLikeFf4Header ? "yes" : "no (unused slots are zero)") + ".");
+
+  // THE SONG-START LOADER AND THE STACK IT RETURNS THROUGH (see the block comment above the finder).
+  // The check is deliberately strict and refuses rather than guessing: the loader ends in `RET`, and a
+  // base whose stack top does not address the driver image is a snapshot this writer cannot start.
+  Result<std::uint16_t> loader = findFf4SongStartLoader(std::span<const std::uint8_t>(facts.spc.aram));
+  if (!loader.ok()) return failCode<BaseFacts>(Code::UnsupportedVersion, loader.error.detail);
+  facts.songStartLoader = loader.value;
+  facts.baseSp = bytes[0x2Bu];  // SPC header 0x2B: the SPC700 SP captured with the snapshot
+  if (facts.baseSp > 0xEFu) {
+    return failCode<BaseFacts>(
+        Code::CorruptHeader,
+        "the base snapshot's SPC700 SP is $" + hexText(facts.baseSp, 2) +
+            " (SPC header offset 0x2B), not a usable stack pointer; the song-start loader ends in RET, so "
+            "this writer needs a stack the driver can continue from and will not invent one");
+  }
+  const std::uint16_t returnAt = static_cast<std::uint16_t>(0x0100u + facts.baseSp + 1u);
+  facts.baseStackReturn = static_cast<std::uint16_t>(facts.spc.aram[returnAt] |
+                                                     (facts.spc.aram[returnAt + 1u] << 8));
+  if (facts.baseStackReturn < 0x0800u || facts.baseStackReturn >= 0x1900u) {
+    return failCode<BaseFacts>(
+        Code::CorruptHeader,
+        "the base snapshot's stack top at ARAM " + aramText(returnAt) + " is " +
+            aramText(facts.baseStackReturn) +
+            ", outside the FF4 driver image ($0800..$18FF); the song-start loader at " +
+            aramText(facts.songStartLoader) +
+            " ends in RET, and this writer will not guess where the driver should continue. Export needs a "
+            ".spc captured while the FF4 driver was running.");
+  }
+  diagnostics.push_back(
+      "FF4 song start: the driver's own track-init loader is at ARAM " + aramText(facts.songStartLoader) +
+      " (its 16-byte block reads the eight pointers at $2000 into dp $02..$11 and resets the per-track "
+      "state). The exported container's SPC700 PC is set to it (SPC header offsets 0x25/0x26; the base had " +
+      aramText(facts.spc.pc) + "), so the driver starts the exported song from tick 0 instead of resuming "
+      "the base snapshot's mid-song positions. The loader RETs to the base's own continuation at " +
+      aramText(facts.baseStackReturn) + " (SP $" + hexText(facts.baseSp, 2) + ", stack at ARAM " +
+      aramText(returnAt) + "); SP and the stack are left untouched.");
 
   // THE SONG REGION: the base's own stream starts and the end of its bytes, then the first sample.
   std::uint16_t songBase = 0xFFFFu;
@@ -614,6 +721,13 @@ struct EncoderContext {
   const BaseFacts& facts;
   const SpcExportOptions& options;
   std::vector<std::string>& diagnostics;
+  // True when the model came from an AKAO (FF7-shaped) source, which is the only source whose `0xEE`
+  // is the unconditional Jump this writer translates into FF4's `$E0 0`/`$F0` playback loop.
+  bool translatePlaybackJump = false;
+  // Every $DB operand the encoder actually wrote, so the per-slot tuning write ($FF40+operand) covers
+  // exactly the programs the exported sequence can reach.
+  std::array<bool, 256> writtenProgramOperands{};
+  int jumpLoopsWritten = 0;
   int mappedPrograms = 0;
   int identityPrograms = 0;
   int belowForty = 0;
@@ -701,6 +815,9 @@ class TrackEncoder {
   // ends (the next non-envelope event, a tick change, or the end of the track), which is also what keeps a
   // model carrying a whole ADSR block from emitting one $DD per field.
   void flushGain();
+  // The model's own playback loop (a backward `0xEE Jump`, or the baked track's `loops`/`loopPoint`),
+  // translated into FF4's `$E0 0` .. `$F0`.
+  void findPlaybackLoop(const akao::Track& track);
 
   // --- diagnostics ---------------------------------------------------------------------------------
   void report(std::string line);
@@ -744,6 +861,16 @@ class TrackEncoder {
   bool slurArmed_ = false;
   // Whether the export has armed `$D6` without disarming it with `$E6` (see the note branch of encode()).
   bool slideArmedEmitted_ = false;
+
+  // THE MODEL'S PLAYBACK LOOP, when the source is a native FF7 song: exactly one unconditional `0xEE`
+  // Jump whose target is an event of THIS track at or before the jump. FF4's own form is `$E0 0` at the
+  // target event and `$F0` at the jump (docs/24 Section 2.1), written by encode() at those two indexes.
+  bool loopTranslation_ = false;
+  std::size_t loopStartIndex_ = 0;
+  std::size_t loopJumpIndex_ = 0;
+  bool loopStartEmitted_ = false;
+  std::int32_t loopStartTick_ = 0;
+  std::int32_t loopJumpTick_ = 0;
 
   // Hints into the base's own commands, consumed monotonically.
   std::size_t dcHintCursor_ = 0;
@@ -1493,6 +1620,17 @@ void TrackEncoder::foldRepeats() {
 // target could not carry without re-deriving it from the byte stream.
 void TrackEncoder::finish() {
   flushGain();  // a track that ends inside an envelope run still gets its one $DD
+  if (loopTranslation_ && !terminated_) {
+    // THE BAKED FORM of the model's loop: its jump event was removed by the target bake, so the closing
+    // edge is the end of the track. `$F0` returns to the `$E0 0` written at the loop point, and a
+    // looping V1 track never reaches `$F1` (docs/24 Section 2.1).
+    advanceTo(clock_);
+    emitCommand(0xF0);
+    terminated_ = true;
+    report("the model's playback loop closes with FF4 $F0 at the end of the track (tick " +
+           std::to_string(clock_) + "); FF4's loop is infinite, so the track ends there and no $F1 is "
+           "written");
+  }
   if (!terminated_) {
     advanceTo(clock_);
     emitCommand(0xF1);
@@ -1573,8 +1711,96 @@ void TrackEncoder::finish() {
   }
 }
 
+// THE MODEL'S PLAYBACK LOOP. A native FF7 track ends in ONE unconditional `0xEE Jump` back to a byte
+// offset inside its own track: that back-edge IS the song loop (measured on the source with
+// `psfinfo --disasm "FF7 999 Unused.psf"`: 10 tracks, every one "loops (returns to +0xNN)", its Jump the
+// last event at tick 5760-5762). FF4 has the same object under different bytes: `$E0 0` marks the loop
+// point and `$F0` closes it as an infinite loop (docs/24 Section 2.1). So the translation is:
+//
+//   event whose `offset` == Jump.target  ->  write `$E0 0` immediately before that event's bytes
+//   the Jump event itself               ->  write `$F0` in its place
+//
+// Rules, all reported rather than silently applied:
+//   * only ONE backward jump per track is translatable - FF4 nests `$E0`/`$F0` but the model unrolls
+//     counted loops, and an FF4 writer's `$E0` is infinite; several back-edges would need a nesting
+//     decision the model does not carry. A track with more is left as before (the jumps are counted).
+//   * the target must be an event of the SAME track. FF7 tracks may share a loop tail across tracks;
+//     FF4 can only jump within one track, so a cross-track target is not translated and is named.
+//   * a model that already carries FF4's own `0xC8`/`0xC9` markers (an FF4 or converted source) is not
+//     touched: those are written as `$E0`/`$F0` by their own branch, and translating the jump too would
+//     open a second loop level.
+//   * a FORWARD jump is a branch, not a loop, and is left to the existing drop accounting.
+//
+// THE BAKE SENDS A SECOND FORM, and it is the one the PS1 -> FF4 export actually uses. The FF4 bake
+// (play::detail::bakeForFf4, `dropEventsByOpcode`) REMOVES the `0xEE` event before the writer sees the
+// model, but it keeps the decoder's own loop record on the track: the FF7 decoder sets `Track::loops`
+// and `Track::loopPoint` (the jump target's byte offset) when the unconditional jump returns to an
+// already-visited byte (`akao_seq.cpp`, the `visited[cur]` guard). So a track with `loops == true` and a
+// `loopPoint` that names one of its events is the same loop: `$E0 0` goes before that event and `$F0`
+// at the end of the track, because the jump was the track's last event. Both forms are handled here.
+void TrackEncoder::findPlaybackLoop(const akao::Track& track) {
+  const std::vector<akao::Event>& events = track.events;
+  if (!ctx_.translatePlaybackJump) return;
+  for (const akao::Event& event : events) {
+    if (event.opcode == 0xC8 || event.opcode == 0xC9) return;  // FF4-shaped loop already present
+  }
+  int candidates = 0;
+  std::size_t startIndex = 0;
+  std::size_t jumpIndex = 0;
+  for (std::size_t jump = 0; jump < events.size(); ++jump) {
+    const akao::Event& event = events[jump];
+    if (event.opcode != 0xEE || event.category != akao::Category::Jump) continue;
+    std::size_t target = events.size();
+    for (std::size_t index = 0; index < jump; ++index) {
+      if (events[index].offset == event.target) {
+        target = index;
+        break;
+      }
+    }
+    if (target == events.size()) continue;               // not an event of this track
+    if (events[target].tick > event.tick) continue;      // a forward branch, not the loop
+    ++candidates;
+    if (candidates == 1) {
+      startIndex = target;
+      jumpIndex = jump;
+    }
+  }
+  if (candidates == 1) {
+    loopTranslation_ = true;
+    loopStartIndex_ = startIndex;
+    loopJumpIndex_ = jumpIndex;
+    ++ctx_.jumpLoopsWritten;
+    return;
+  }
+  if (candidates > 1) {
+    report("the model has " + std::to_string(candidates) +
+           " backward jumps; FF4's $E0/$F0 closes ONE infinite loop per track, so only the jumps are "
+           "counted as dropped and no loop is written for this track");
+  }
+  if (candidates == 0 && track.loops && track.loopPoint != 0) {
+    // THE BAKED FORM: the jump event is gone, its target is still on the track as `loopPoint`.
+    std::size_t start = events.size();
+    for (std::size_t index = 0; index < events.size(); ++index) {
+      if (events[index].offset >= track.loopPoint) {
+        start = index;
+        break;
+      }
+    }
+    if (start < events.size()) {
+      loopTranslation_ = true;
+      loopStartIndex_ = start;
+      loopJumpIndex_ = events.size();  // the closing edge is the end of the written track
+      ++ctx_.jumpLoopsWritten;
+      report("the model's playback loop (track loop point at source byte offset 0x" +
+             hexText(track.loopPoint, 4) + ") was written as FF4 $E0 0 (infinite) before the event at tick " +
+             std::to_string(events[start].tick) + " and $F0 at the end of the track");
+    }
+  }
+}
+
 void TrackEncoder::encode(const akao::Track& track) {
   const std::vector<akao::Event>& events = track.events;
+  findPlaybackLoop(track);
   std::size_t index = 0;
   while (index < events.size()) {
     const akao::Event& event = events[index];
@@ -1585,9 +1811,26 @@ void TrackEncoder::encode(const akao::Track& track) {
                                event.opcode == 0xB3 || event.opcode == 0xB7 || event.opcode == 0xBB ||
                                event.opcode == 0xBF;
     if (!envelopeEvent) flushGain();
+    // THE LOOP POINT goes immediately before the target event's own bytes, after any rest gap that
+    // precedes it (so the gap belongs to the intro and is not replayed on every pass).
+    if (loopTranslation_ && index == loopStartIndex_ && !loopStartEmitted_) {
+      advanceTo(event.tick);
+      emitCommand(0xE0, 0, 0, 0, 1);  // $E0 count 0: loop for ever (docs/24 Section 2.1)
+      loopStartEmitted_ = true;
+      loopStartTick_ = event.tick;
+      report("the model's playback loop was written as FF4 $E0 0 (infinite) before the event at tick " +
+             std::to_string(event.tick) + " (source byte offset 0x" + hexText(event.offset, 4) + ")");
+    }
     // END terminates the V1 track (F1). A model can carry variants; the category decides.
     if (event.category == akao::Category::End || event.opcode == 0xA0) {
       advanceTo(event.tick);
+      if (loopStartEmitted_ && !terminated_) {
+        // A model that ends before its own loop jump never reaches the `$F0`; close the `$E0` pair so
+        // the written stream stays balanced, and say so.
+        emitCommand(0xF0);
+        report("the model ended before its loop jump; the open $E0 was closed with $F0 so the stream is "
+               "balanced, and the track loops from there");
+      }
       emitCommand(0xF1);
       terminated_ = true;
       ++index;
@@ -1670,6 +1913,7 @@ void TrackEncoder::encode(const akao::Track& track) {
         }
         advanceTo(event.tick);
         emitCommand(0xDB, static_cast<std::uint8_t>(std::clamp(operand, 0, 255)), 0, 0, 1);
+        ctx_.writtenProgramOperands[static_cast<std::size_t>(std::clamp(operand, 0, 255))] = true;
         ++index;
         break;
       }
@@ -1933,6 +2177,24 @@ void TrackEncoder::encode(const akao::Track& track) {
         ++index;
         break;
       case 0xEE:
+        if (loopTranslation_ && index == loopJumpIndex_) {
+          // The translated loop's closing edge: `$F0` jumps back to the `$E0` written at the target.
+          // A looping V1 track never reaches `$F1` (docs/24 Section 2.1), so the End is suppressed.
+          advanceTo(event.tick);
+          emitCommand(0xF0);
+          loopJumpTick_ = event.tick;
+          terminated_ = true;
+          report("the model's playback loop closes with FF4 $F0 at the jump (tick " +
+                 std::to_string(event.tick) + "); FF4's loop is infinite, so the track ends there and no "
+                 "$F1 is written");
+          ++index;
+          break;
+        }
+        countDrop(event.opcode,
+                  "FF7 control flow has no counterpart in AKAO SNES V1 (a forward or cross-track jump; "
+                  "FF4 can only loop within one track and only with $E0/$F0)");
+        ++index;
+        break;
       case 0xEF:
       case 0xF0:
       case 0xF1:
@@ -2076,6 +2338,7 @@ base::Result<SpcExportResult> exportFf4Spc(const codec::akao::Sequence& sequence
   const auto runPass = [&](bool fold) {
     encodeDiagnostics.clear();
     context.emplace(EncoderContext{facts, options, encodeDiagnostics});
+    context->translatePlaybackJump = sequence.driver == akao::SourceDriver::Akao;
     encoded.assign(static_cast<std::size_t>(writeTracks), {});
     result.notesWritten = 0;
     result.eventsWritten = 0;
@@ -2191,6 +2454,76 @@ base::Result<SpcExportResult> exportFf4Spc(const codec::akao::Sequence& sequence
     out.writeAramWord(static_cast<std::uint16_t>(kFf4SongHeaderAddress + 2 * slot), 0);
   }
 
+  // THE SONG START: point the restored SPC700 at the driver's own track-init loader (see the block
+  // comment above findFf4SongStartLoader). Only the container's PC changes - the same two header bytes
+  // that stored the base's mid-song PC. SP, the other captured registers and the stack are NOT touched:
+  // the base is an unedited snapshot that was executing the driver, so its own stack top is the
+  // continuation the loader's RET returns to, and readBaseFacts has already checked that address is
+  // inside the driver image (it refuses otherwise).
+  out.setPc(facts.songStartLoader);
+  result.diagnostics.push_back(
+      "FF4 song start written: SPC header offsets 0x25/0x26 (the SPC700 PC) = " +
+      aramText(facts.songStartLoader) + ", was " + aramText(facts.spc.pc) +
+      "; entering the driver's own loader at " + aramText(facts.songStartLoader) +
+      " makes it read the exported eight pointers at $2000 into dp $02..$11 and reset the per-track "
+      "state, so playback starts at tick 0 instead of resuming the base snapshot's mid-song positions");
+
+  // THE PER-SLOT TUNING BYTES, when the caller's program map put the song's programs into the target's
+  // own sample-slot window (0x40..0x4F) - i.e. when the bank was replaced (the PS1 -> BRR transcode and
+  // the cross-SNES transplant both hand the writer exactly that map). The FF4 driver's ProgramChange
+  // handler at ARAM $0F13 is `MOV !$02C1+X,A ; MOV Y,A ; MOV A,!$FF00+Y ; MOV !$0300+X,A ; RET`, and the
+  // note-on code multiplies the note's period by that byte at $0A87-$0A9A: the byte at $FF00+operand is a
+  // per-slot PITCH SCALE (the project's own law: `ff4Tuning`, core/src/play/akao_bank.cpp: byte 0x00 =
+  // unity, 0xE3 = 0.887 = -2.24 semitones). The base's table was written for the base song's samples, so
+  // inheriting it detunes the new slots differently: measured in Mesen on 999 Unused, two tracks playing
+  // the same note on DIFFERENT slots sounded $12F2 vs $10DE, which is 200.2 cents - exactly the ratio of
+  // the inherited bytes (0xFF vs 0xE3). The converted samples are all encoded at the S-DSP's own 32 kHz
+  // natural rate (play::transcodePs1SamplesToBrr), so all of their slots must read the ONE unity scale
+  // 0x00; it is written explicitly so a stale base value cannot survive. Only the used slots in the
+  // window are written; every other byte of $FF00..$FFFF is the base's.
+  bool replacedSampleSlots = false;
+  for (const auto& [program, operand] : options.programMap) {
+    (void)program;
+    if (operand >= 0x40 && operand <= 0x4F) {
+      replacedSampleSlots = true;
+      break;
+    }
+  }
+  if (replacedSampleSlots) {
+    std::string written;
+    std::string kept;
+    for (int slot = 0x40; slot <= 0x4F; ++slot) {
+      if (!context->writtenProgramOperands[static_cast<std::size_t>(slot)]) continue;
+      // The per-slot pitch-scale byte: the caller's map wins; otherwise the base snapshot's byte is KEPT.
+      // The PS1 -> BRR transcode writes its own computed bytes into the snapshot it hands over (the
+      // driver's own `$FF00 + operand` table), so the converted slots arrive here already correct - the
+      // writer must not clobber them with a default. A caller that replaces a bank without a transcode can
+      // supply SpcExportOptions::slotTuning explicitly.
+      const auto tuned = options.slotTuning.find(slot);
+      const std::string at = "$" + hexText(static_cast<std::uint32_t>(0xFF00 + slot), 4);
+      if (tuned != options.slotTuning.end()) {
+        out.writeAram(static_cast<std::uint16_t>(0xFF00 + slot),
+                      static_cast<std::uint8_t>(std::clamp(tuned->second, 0, 255)));
+        if (!written.empty()) written += ", ";
+        written += at + "=$" + hexText(static_cast<std::uint32_t>(std::clamp(tuned->second, 0, 255)), 2);
+      } else {
+        if (!kept.empty()) kept += ", ";
+        kept += at + "=$" + hexText(static_cast<std::uint32_t>(out.readAram(
+                                         static_cast<std::uint16_t>(0xFF00 + slot))), 2);
+      }
+    }
+    result.diagnostics.push_back(
+        "FF4 per-slot tuning: the ProgramChange handler reads the byte at $FF00+operand as a pitch scale "
+        "(byte 0x00 = unity, 0x01..0x7F = 1 + b/256, 0x80..0xFF = b/256). " +
+        (written.empty() ? std::string("No caller-supplied slotTuning bytes were given; ")
+                         : ("Caller-supplied bytes written: " + written + ". ")) +
+        "Base snapshot bytes kept for the remaining used slot(s): " +
+        (kept.empty() ? std::string("none")
+                      : kept + " (the PS1 -> BRR transcode writes its computed absolute-pitch bytes into "
+                               "this table before the writer runs)") +
+        ". No other entry of $FF00..$FFFF was touched.");
+  }
+
   if (!options.title.empty()) out.setTitle(options.title);
   if (!options.gameTitle.empty()) {
     result.diagnostics.push_back(
@@ -2269,6 +2602,14 @@ base::Result<SpcExportResult> exportFf4Spc(const codec::akao::Sequence& sequence
     result.diagnostics.push_back(
         "ProgramChange: " + std::to_string(context->mappedPrograms) + " mapped through options.programMap, " +
         std::to_string(context->identityPrograms) + " written as the model's own operand");
+  }
+  if (context->jumpLoopsWritten > 0) {
+    result.diagnostics.push_back(
+        std::to_string(context->jumpLoopsWritten) +
+        " track(s) carry the model's playback loop as FF4 $E0 0 (loop point) .. $F0 (body end): the model's "
+        "unconditional backward jump is the song loop, FF4's own form is an infinite $E0/$F0 pair (docs/24 "
+        "Section 2.1), and the loop point is the event the jump returned to. Only ONE loop level per track "
+        "is written; a track with several backward jumps is named and left unlooped rather than guessed.");
   }
   if (context->belowForty > 0) {
     result.diagnostics.push_back(

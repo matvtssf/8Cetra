@@ -352,8 +352,26 @@ guard). Voice 6's first sound at frame 3,655 (~tick 5,725) matches its decoded f
   actually writes (when `programMap` fills the 0x40..0x4F window, i.e. the transcode or the cross-SNES
   transplant), and touches no other entry. Mesen before/after on one slot: voice 5's pitch register
   `$10DE` (4,318) with the inherited `$E3` → `$1306` (4,870) with `0x00` = +208.3 cents, matching the
-  project's own `ff4Tuning` law (1200·log2(256/227) = 208.1). Absolute per-articulation pitch (the PSX
-  articulation's own unity key/fine tune) still needs a transcode seam — named in §7.7.
+  project's own `ff4Tuning` law (1200·log2(256/227) = 208.1).
+* **Absolute pitch (the "samples don't sound like the source" residue).** Writing unity `0x00` everywhere is
+  only right if the driver's natural-rate key equals each articulation's own unity key, and it does not.
+  Measured in the emulator with two notes an octave apart (keys 60 and 72 on slots at `0x00`): live PITCH
+  registers 2,435 and 4,870, ratio exactly 2.0000, which solves `R = 4096·2^((K−Kref)/12)` at
+  **Kref = 69.00** (−0.1 / −0.4 cents at the two points). The nine used slots' source natural-rate keys are
+  50.01, 39.21, 67.09, 74.08, 39.19, 60.00, 72.00, 72.00, 72.00, so `0x00` alone detuned them by +18.99,
+  +29.79, +1.91, −5.08, +29.81, +9.00, −3.00, −3.00, −3.00 semitones. The byte's representable window is
+  only −12..+7 semitones, so four of the nine cannot be fixed by tuning alone. The transcode now splits each
+  slot: where `(Kref − U)` fits the byte it writes that byte and resamples nothing; where it does not, the
+  byte carries what it can and the BRR is **resampled** by the remainder, with the S-DSP 16-sample
+  loop-block pitch residual folded into the byte too. It writes the bytes into the edited base's own
+  `$FF00+slot` table (and returns them as `Ps1TranscodeResult::slotTuning`; the writer only overrides a
+  base's bytes when a caller supplies `SpcExportOptions::slotTuning`). Measured in Mesen on the fixed
+  export (`scratch/exp_conv_pitch3.spc`, sha256 `E66622CC…37B2C6`): live registers match
+  `4096·2^((K−69)/12)·byteScale` to **≤1.1 cents**, and the SOUNDING pitch (register × measured BRR loop
+  body) matches the source within **≤4 cents on all nine slots** (0x40 +0.4, 0x41 0.0, 0x42 +1.7, 0x43 +0.8,
+  0x44 −2.0, 0x45 +2.3, 0x46 +0.5, 0x47 −0.3, 0x48 −3.7); live `$FF40..$FF48` = `6A 52 52 BC 52 6A D7 D7 D7`.
+  After that file: 8/8 live track pointers inside their spans, PC `$1530`, `$2000..$20FF` stable, 31/31
+  ff4/ff5/ff6/ps1 tests green.
 * **Loop.** VGMTrans measured the old export as ending `F1` on every track: the model's playback loop
   (999: loop start tick 770, end 5,760) was lost, "10 Jump event(s) dropped". The FF4 writer now translates
   the model's single backward `0xEE` Jump into FF4's own form — `$E0 0` immediately before the target
@@ -393,11 +411,15 @@ same-game control (ROM Prelude → FF4) decodes note-identical 1,640/1,640 to th
 
 * **FF5/FF6 parity for the `.spc` start state and the loop** is being done in the same shape as 7.3/7.4
   (their base snapshots are mid-song too). Until that lands, treat the FF4 export as the verified one.
-* **Absolute per-articulation tuning.** §7.4 fixes the per-slot *relative* detune (all nine slots unity),
-  but the PSX articulation's own `unityKey`/`fineTuneCents` are not yet piped from
-  `ps1_sample_transcode.h` into the writer, so the transcode's assumption "32 kHz natural rate is the
-  driver's note-tuning reference" is only as good as the driver's own key→rate law; the Mesen measurement
-  to settle it is in progress.
+* **Absolute per-articulation tuning is settled for FF4** (§7.4): Kref = 69, hybrid tuning-byte/resample,
+  sounding error ≤4 cents per slot in Mesen. **FF5/FF6 absolute pitch is not done**: their drivers read
+  their own per-slot tuning words from the snapshot and the writers do not write them, so the transcode
+  leaves FF5/FF6 at the 32 kHz natural-rate behaviour and says so ("FF5/FF6 natural-rate key NOT
+  established … absolute pitch unverified"). The same three steps (measure Kref, write that driver's tuning
+  word per used slot, fold the loop-block residual) are the follow-up.
+* **Short-loop block granularity is intrinsic**: a loop whose ideal body length is not a whole number of
+  16-sample blocks gets up to ±290 cents of register/byte offset that its actual body length cancels; the
+  sounding pitch is right (measured ≤4 cents) but the raw PITCH register is not the note's nominal rate.
 * **Echo from the model is written into the DSP block but the running driver re-writes FLG/EVOL/EFB/EON
   every frame from its zero-page shadows** (`dp $40/$41, $79, $7E/$81, $8A`); the converted echo is
   therefore not audible as written until the writer also writes those shadows.

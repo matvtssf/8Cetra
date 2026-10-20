@@ -538,6 +538,13 @@ bool checkTranscode(const std::string& id, const play::AkaoBank& bank, const Seq
     for (std::size_t i = 0; i < 4u * static_cast<std::size_t>(window.slotCount); ++i) {
       written[dirStart + i] = true;
     }
+    // THE FF4 ABSOLUTE-PITCH TUNING BYTES are a deliberate change too: the transcode writes the driver's
+    // own `$FF00 + operand` per-slot pitch-scale table for the slots it corrected (Ps1TranscodeResult::
+    // slotTuning), so the file carries them without the writer having to re-derive anything.
+    for (const auto& [slot, byte] : result.slotTuning) {
+      (void)byte;
+      written[snes::kSpcAramOffset + 0xFF00u + static_cast<std::size_t>(slot)] = true;
+    }
     std::size_t changedOutside = 0;
     std::size_t outside = 0;
     for (std::size_t i = 0; i < result.baseSpc.size() && i < base.size(); ++i) {
@@ -575,6 +582,18 @@ bool checkTranscode(const std::string& id, const play::AkaoBank& bank, const Seq
 
   Sequence decodedModel;
   std::string decodeWhy;
+  // THE WRITER KEEPS THE TRANSCODE'S TUNING BYTES: the writer is told only the program map, so the
+  // absolute-pitch table has to survive from the edited base into the exported file unchanged.
+  {
+    std::size_t tuningMismatch = 0;
+    for (const auto& [slot, byte] : result.slotTuning) {
+      const std::size_t at = snes::kSpcAramOffset + 0xFF00u + static_cast<std::size_t>(slot);
+      if (exported.value.spc[at] != static_cast<std::uint8_t>(byte)) ++tuningMismatch;
+    }
+    check(tuningMismatch == 0,
+          id + ": the writer keeps the transcode's per-slot tuning byte(s) ($FF00 + operand) unchanged (" +
+              dec(tuningMismatch) + " changed)");
+  }
   if (!reDecode(id, exported.value.spc, &decodedModel, &decodeWhy)) {
     check(false, id + ": the exported file re-decodes with the driver's own decoder (" + decodeWhy + ")");
     return false;

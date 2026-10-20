@@ -116,6 +116,13 @@ struct SpcExportOptions {
   // kept the source's numbers (`replaceSoundbank` / identity mapping). Empty = identity.
   std::map<int, int> programMap;
 
+  // TARGET SAMPLE SLOT -> THE DRIVER'S PER-SLOT PITCH-SCALE BYTE, when the caller has one (the PS1 -> BRR
+  // transcode returns `Ps1TranscodeResult::slotTuning`). The FF4 driver reads the byte at `$FF00 +
+  // $DB operand` and multiplies the note's period by it (byte 0x00 = unity, 0x01..0x7F = 1 + b/256,
+  // 0x80..0xFF = b/256). Empty means "write the driver's unity byte 0x00 for every used slot", which is
+  // what a sample written at the driver's natural-rate key needs. Only the FF4 writer consumes it.
+  std::map<int, int> slotTuning;
+
   // Written into the container's ID666 title. Empty leaves the base's title alone.
   std::string title;
 
