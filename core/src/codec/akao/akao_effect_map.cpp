@@ -94,6 +94,85 @@ std::uint8_t tuningByteFrom(int value) {
   return static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(value, -128, 127)));
 }
 
+// ---------------------------------------------------------------------------------------------------
+// WRITTEN SPANS THE ONE-BYTE EXPLICIT FORMS CANNOT HOLD. V3.x writes an arbitrarily long held note as a
+// NOTE byte followed by chained explicit-length TIE bytes - one `0xFC <ticks>` per additional chunk
+// (1..256 ticks, byte 0 = 256) - and the FF9 importer's `Kind::Tie` fold turns the chain back into one
+// note. A long REST is the same chain with `0xFD`. That is docs/71 Section 2's explicit-length family;
+// the map used to DROP any written span over 256 ticks, which was a mapping bug, not a format limit.
+//
+// Chunking is deterministic and minimal-event: the first chunk is what the note byte itself can carry -
+// 256 ticks in the explicit-length form, or the LARGEST delta-table value when one needs no more tie
+// events (then the note stays a one-byte opcode); every following chunk is a full 256-tick explicit tie
+// and the final chunk is the remainder. The note's total is exact: sum(chunks) == written.
+// ---------------------------------------------------------------------------------------------------
+constexpr std::int32_t kMaxExplicitSpanTicks = 256;
+constexpr std::size_t kMaxExpansionChunks = 4096;  // a pathological span is refused, never allocated
+
+struct SpanChunk {
+  std::int32_t ticks = 0;
+  bool deltaForm = false;  // first note chunk only: write the one-byte delta-table note opcode
+  int deltaIndex = 0;      // its delta-table index when deltaForm
+};
+
+std::int32_t remainingChunkCount(std::int32_t remaining) noexcept {
+  if (remaining <= 0) return 0;
+  return (remaining + kMaxExplicitSpanTicks - 1) / kMaxExplicitSpanTicks;
+}
+
+// The explicit-length forms' one tick byte; byte 0 means 256 ticks.
+std::uint8_t spanByte(std::int32_t ticks) noexcept {
+  return ticks >= kMaxExplicitSpanTicks ? static_cast<std::uint8_t>(0)
+                                        : static_cast<std::uint8_t>(ticks);
+}
+
+// The chunks of a NOTE whose written span is over 256 ticks (the caller guarantees `written > 256`).
+std::vector<SpanChunk> splitLongNoteSpan(std::int32_t written,
+                                         std::span<const std::uint16_t> table) {
+  std::vector<SpanChunk> chunks;
+  // The first chunk: 256 via the explicit-length note form, or the largest delta-table value when that
+  // costs no extra tie event (the note opcode then stays one byte instead of two).
+  const std::int32_t fewestTies = remainingChunkCount(written - kMaxExplicitSpanTicks);
+  std::int32_t deltaFirst = 0;
+  int deltaIndex = -1;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    const std::int32_t value = static_cast<std::int32_t>(table[i]);
+    if (value <= 0 || value >= written) continue;
+    if (remainingChunkCount(written - value) != fewestTies) continue;
+    if (value > deltaFirst) {
+      deltaFirst = value;
+      deltaIndex = static_cast<int>(i);
+    }
+  }
+  const std::int32_t first = deltaIndex >= 0 ? deltaFirst : kMaxExplicitSpanTicks;
+  chunks.push_back(SpanChunk{first, deltaIndex >= 0, deltaIndex < 0 ? 0 : deltaIndex});
+  std::int32_t remaining = written - first;
+  while (remaining > kMaxExplicitSpanTicks) {
+    chunks.push_back(SpanChunk{kMaxExplicitSpanTicks, false, 0});
+    remaining -= kMaxExplicitSpanTicks;
+  }
+  if (remaining > 0) chunks.push_back(SpanChunk{remaining, false, 0});
+  return chunks;
+}
+
+// The chunks of a long TIE or REST: every chunk is the explicit-length form (the caller guarantees
+// `written > 256`; the format has no pitch to preserve, so there is no compact first chunk).
+std::vector<SpanChunk> splitLongChainSpan(std::int32_t written) {
+  std::vector<SpanChunk> chunks;
+  std::int32_t remaining = written;
+  while (remaining > kMaxExplicitSpanTicks) {
+    chunks.push_back(SpanChunk{kMaxExplicitSpanTicks, false, 0});
+    remaining -= kMaxExplicitSpanTicks;
+  }
+  chunks.push_back(SpanChunk{remaining, false, 0});
+  return chunks;
+}
+
+bool spanFitsExpansion(std::int32_t written) noexcept {
+  return written > 0 &&
+         remainingChunkCount(written) <= static_cast<std::int32_t>(kMaxExpansionChunks);
+}
+
 }  // namespace
 
 std::uint16_t rescaleTempoToV3(std::uint16_t ff7Tempo) noexcept {
@@ -156,6 +235,9 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
   int tempoEvents = 0;
   int tempoSlideEvents = 0;
   int explicitLengthNotes = 0;
+  int longNotesExpanded = 0;
+  int longTiesExpanded = 0;
+  int longRestsExpanded = 0;
 
   const auto noteDuration = [&table](int durationIndex) -> std::int32_t {
     if (durationIndex < 0 || static_cast<std::size_t>(durationIndex) >= table.size()) return 0;
@@ -209,9 +291,47 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
             keep(std::move(event), si);
             out.report.converted++;
             explicitLengthNotes++;
+          } else if (spanFitsExpansion(written)) {
+            // A LONG NOTE IS A NOTE BYTE PLUS CHAINED TIES, not a drop. The target expresses an
+            // arbitrarily long held note this way and the FF9 importer's tie fold turns the chain back
+            // into one note of the whole written span (docs/71 Section 2).
+            const int pitchClass = op / 11;
+            const std::vector<SpanChunk> chunks = splitLongNoteSpan(written, table);
+            std::int32_t at = 0;
+            for (std::size_t c = 0; c < chunks.size(); ++c) {
+              Event chunkEvent = baseEventCopy(sourceEvent);
+              chunkEvent.tick = sourceEvent.tick + at;
+              chunkEvent.deltaTime = chunks[c].ticks;
+              chunkEvent.duration = c == 0 ? written : chunks[c].ticks;
+              chunkEvent.key = c == 0 ? sourceEvent.key : -1;
+              if (c == 0) {
+                chunkEvent.category = Category::Note;
+                if (chunks[c].deltaForm) {
+                  chunkEvent.opcode = static_cast<std::uint8_t>(pitchClass * 11 + chunks[c].deltaIndex);
+                  setRaw(chunkEvent, 0);
+                  chunkEvent.mnemonic = "Note (long, delta-table first chunk)";
+                } else {
+                  chunkEvent.opcode = static_cast<std::uint8_t>(0xF0 + pitchClass);
+                  setRaw(chunkEvent, 1, spanByte(chunks[c].ticks));
+                  chunkEvent.mnemonic = "Note (long, explicit length)";
+                  ++explicitLengthNotes;
+                }
+              } else {
+                chunkEvent.opcode = 0xFC;  // explicit-length Tie: the note byte's continuation
+                setRaw(chunkEvent, 1, spanByte(chunks[c].ticks));
+                chunkEvent.category = Category::Tie;
+                chunkEvent.mnemonic = "Tie (long note continuation)";
+                ++explicitLengthNotes;
+              }
+              keep(std::move(chunkEvent), si);
+              at += chunks[c].ticks;
+            }
+            out.report.converted++;
+            ++longNotesExpanded;
           } else {
-            drops("note with a duration over 256 ticks",
-                  "the V3.x explicit-length note form carries one byte of ticks (1..256)")++;
+            drops("written span over the expansion limit",
+                  "the note is longer than the 256-tick chunks the V3.x tie chain is limited to here "
+                  "(more than 4096 chained events)")++;
           }
         } else if (op <= 0x8E) {
           const int durationIndex = (op - 0x84) % 11;
@@ -236,9 +356,31 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
             keep(std::move(event), si);
             out.report.converted++;
             explicitLengthNotes++;
+          } else if (spanFitsExpansion(written)) {
+            // A LONG TIE IS A CHAIN OF EXPLICIT-LENGTH TIES (docs/71 Section 2): the tie holds the
+            // previous note; splitting it into 0xFC chunks changes nothing about what sounds.
+            const std::vector<SpanChunk> chunks = splitLongChainSpan(written);
+            std::int32_t at = 0;
+            for (const SpanChunk& chunk : chunks) {
+              Event chunkEvent = baseEventCopy(sourceEvent);
+              chunkEvent.tick = sourceEvent.tick + at;
+              chunkEvent.deltaTime = chunk.ticks;
+              chunkEvent.duration = chunk.ticks;
+              chunkEvent.key = -1;
+              chunkEvent.opcode = 0xFC;
+              setRaw(chunkEvent, 1, spanByte(chunk.ticks));
+              chunkEvent.category = Category::Tie;
+              chunkEvent.mnemonic = "Tie (long, explicit length)";
+              keep(std::move(chunkEvent), si);
+              at += chunk.ticks;
+              ++explicitLengthNotes;
+            }
+            out.report.converted++;
+            ++longTiesExpanded;
           } else {
-            drops("tie with a duration over 256 ticks",
-                  "the V3.x explicit-length tie form carries one byte of ticks (1..256)")++;
+            drops("written span over the expansion limit",
+                  "the tie is longer than the 256-tick chunks the V3.x tie chain is limited to here "
+                  "(more than 4096 chained events)")++;
           }
         } else if (op <= 0x99) {
           const int durationIndex = (op - 0x8F) % 11;
@@ -263,9 +405,30 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
             keep(std::move(event), si);
             out.report.converted++;
             explicitLengthNotes++;
+          } else if (spanFitsExpansion(written)) {
+            // A LONG REST IS A CHAIN OF EXPLICIT-LENGTH RESTS (docs/71 Section 2); it already releases
+            // the voice, so splitting it into 0xFD chunks cannot resurrect a note.
+            const std::vector<SpanChunk> chunks = splitLongChainSpan(written);
+            std::int32_t at = 0;
+            for (const SpanChunk& chunk : chunks) {
+              Event chunkEvent = baseEventCopy(sourceEvent);
+              chunkEvent.tick = sourceEvent.tick + at;
+              chunkEvent.deltaTime = chunk.ticks;
+              chunkEvent.duration = chunk.ticks;
+              chunkEvent.opcode = 0xFD;
+              setRaw(chunkEvent, 1, spanByte(chunk.ticks));
+              chunkEvent.category = Category::Rest;
+              chunkEvent.mnemonic = "Rest (long, explicit length)";
+              keep(std::move(chunkEvent), si);
+              at += chunk.ticks;
+              ++explicitLengthNotes;
+            }
+            out.report.converted++;
+            ++longRestsExpanded;
           } else {
-            drops("rest with a duration over 256 ticks",
-                  "the V3.x explicit-length rest form carries one byte of ticks (1..256)")++;
+            drops("written span over the expansion limit",
+                  "the rest is longer than the 256-tick chunks the V3.x rest chain is limited to here "
+                  "(more than 4096 chained events)")++;
           }
         } else {
           // 0x9A..0x9F: undefined by the format; never reached in a correctly aligned stream.
@@ -554,7 +717,11 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
     }
     std::vector<int> bySource(source.tracks[t].events.size(), -1);
     for (std::size_t i = 0; i < mapped[t].size(); ++i) {
-      bySource[sourceIndexOf[t][i]] = perTrack[i];
+      // FIRST RETAINED EVENT WINS. A long-span expansion turns one source event into a note plus a
+      // chain of ties; a branch that targets that source event must land on the NOTE (the start of the
+      // held span), not on its last continuation chunk.
+      int& slot = bySource[sourceIndexOf[t][i]];
+      if (slot < 0) slot = perTrack[i];
     }
     if (!perTrack.empty() && source.tracks[t].offset != 0) {
       trackStartToIdentity.emplace_back(source.tracks[t].offset, perTrack.front());
@@ -675,6 +842,17 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
         std::to_string(explicitLengthNotes) +
         " note/tie/rest event(s) used the V3.x explicit-length forms (0xF0..0xFB/0xFC/0xFD) because "
         "their written duration is not in the 11-entry delta table");
+  }
+  // THE LONG-SPAN EXPANSION IS REPORTED, NOT DROPPED. A source event over the explicit byte's 256 ticks
+  // becomes a note plus a chain of 0xFC ties (or a chain of 0xFD rests), which the target plays as one
+  // held note/rest of the whole written span (akao_ff9_import.cpp's `Kind::Tie` fold).
+  const int longSpans = longNotesExpanded + longTiesExpanded + longRestsExpanded;
+  if (longSpans != 0) {
+    out.report.diagnostics.push_back(
+        "expanded " + std::to_string(longNotesExpanded) + " long note(s), " +
+        std::to_string(longTiesExpanded) + " long tie(s) and " + std::to_string(longRestsExpanded) +
+        " long rest(s) into V3.x explicit-length chains (a note or rest byte plus chained 0xFC tie / "
+        "0xFD rest events) instead of dropping them");
   }
   out.report.diagnostics.push_back("effect map to " + versionName(targetVersion) +
                                    ": identity=" + std::to_string(out.report.identity) +

@@ -164,6 +164,15 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Preview a song from the FF7, FF8 and FF9 fixture folders through the song list's "
                      "own preview, print the measured audio peak and render rate, then exit."));
   parser.addOption(opts.songListPreviewOption);
+  // THE PLAYSTATION NON-AKAO IMPORT, opened the way a Song List click opens it (2026-10-20, docs/100-105).
+  // It checks the session state the import has to establish, not just that the decoder returns a sequence:
+  // the source driver id, a non-empty model, the song's own sample bank, and the default output target
+  // (ff9) resolved from the registry's source-target table.
+  opts.psxImportTestOption = QCommandLineOption(
+      QStringLiteral("selftest-psx"),
+      QStringLiteral("Open one FF5 PSX, FF6 PSX, Chrono Trigger PSX and FF1 Origins document, check the "
+                     "session's imported state (driver, notes, sample bank, default ff9 target), then exit."));
+  parser.addOption(opts.psxImportTestOption);
   opts.playOption = QCommandLineOption(QStringLiteral("play"),
                                 QStringLiteral("Start playback immediately (for a headless check)."));
   parser.addOption(opts.playOption);

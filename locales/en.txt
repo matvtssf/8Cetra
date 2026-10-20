@@ -453,6 +453,12 @@ driver.title.ff6 = FINAL FANTASY VI
 driver.title.ff7 = FINAL FANTASY VII
 driver.title.ff8 = FINAL FANTASY VIII
 driver.title.ff9 = FINAL FANTASY IX
+#. The PlayStation non-AKAO input systems (2026-10-20, docs/100-105): Sony's PSY-Q SEQ+VAB library and
+#. the TOSE "SNTp" engine. They are sources with no writer; their songs convert to the FF9 target.
+driver.title.ff5psx = FINAL FANTASY V (PLAYSTATION)
+driver.title.ff1psx = FINAL FANTASY ORIGINS - FF1
+driver.title.ff6psx = FINAL FANTASY VI (PLAYSTATION)
+driver.title.ctpsx = CHRONO TRIGGER (PLAYSTATION)
 driver.alloc = CHANNEL MAPPING
 #. How the driver decides which hardware voice a track sounds on.
 driver.alloc.onetoone = tracks map to channels one to one

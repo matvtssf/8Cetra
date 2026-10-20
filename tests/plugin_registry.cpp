@@ -23,6 +23,8 @@
 // fixture-backed tests here.
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/codec/psx/sntp_import.h"
+#include "akseq/codec/psx/sony_seq_import.h"
 #include "akseq/driver/registry.h"
 #include "akseq/psf/psf_file.h"
 
@@ -68,7 +70,7 @@ class ShadowDriver final : public InputDriver {
   }
 };
 
-constexpr std::string_view kFixtures[] = {"FF8PSF", "FF9PSF", "FF7PSF"};
+constexpr std::string_view kFixtures[] = {"FF8PSF", "FF9PSF", "FF7PSF", "FFAPSX", "FF12PSF", "CTPSX"};
 
 std::string fixtureFile(std::string_view dir, const char* name) {
   return (fs::path(AKSEQ_SOURCE_DIR) / dir / name).string();
@@ -128,6 +130,31 @@ int main() {
   if (ff9 != nullptr) {
     check(ff9->version() == AkaoVersion::V3_2, "ff9 input reports VERSION_3_2");
     check(ff9->kind() == InputKind::PsfImage, "ff9 input reads PSF images");
+  }
+  // THE PLAYSTATION NON-AKAO INPUT DRIVERS (2026-10-20, docs/100-105). Four ids for two decoders; each
+  // id must be discoverable and must publish its own non-AKAO version, and the plugin layer must not
+  // pretend any of them is an AKAO generation.
+  const InputDriver* ff5psx = akseq::driver::inputDriverById("ff5psx");
+  const InputDriver* ff1psx = akseq::driver::inputDriverById("ff1psx");
+  const InputDriver* ff6psx = akseq::driver::inputDriverById("ff6psx");
+  const InputDriver* ctpsx = akseq::driver::inputDriverById("ctpsx");
+  check(ff5psx != nullptr, "ff5psx input driver is discoverable by id");
+  check(ff1psx != nullptr, "ff1psx input driver is discoverable by id");
+  check(ff6psx != nullptr, "ff6psx input driver is discoverable by id");
+  check(ctpsx != nullptr, "ctpsx input driver is discoverable by id");
+  for (const InputDriver* driver : {ff5psx, ff1psx}) {
+    if (driver != nullptr) check(driver->version() == AkaoVersion::SonySeqVab,
+                                 "the Sony family reports the non-AKAO SONY SEQ+VAB source version");
+  }
+  for (const InputDriver* driver : {ff6psx, ctpsx}) {
+    if (driver != nullptr) check(driver->version() == AkaoVersion::ToseSntp,
+                                 "the TOSE family reports the non-AKAO TOSE SNTp source version");
+  }
+  if (ff5psx != nullptr && ff1psx != nullptr) {
+    check(ff5psx->id() != ff1psx->id(), "the two Sony-family games are separate driver ids");
+  }
+  if (ff6psx != nullptr && ctpsx != nullptr) {
+    check(ff6psx->id() != ctpsx->id(), "the two TOSE-family games are separate driver ids");
   }
   check(akseq::driver::inputDriverById("gb") == nullptr, "an unknown input id returns null");
 
@@ -211,6 +238,14 @@ int main() {
     check(akseq::driver::outputTargetForSource("ff4") == ff4Out, "an FF4 song targets the FF4 output");
     check(akseq::driver::outputTargetForSource("ff5") == ff5Out, "an FF5 song targets the FF5 output");
     check(akseq::driver::outputTargetForSource("ff6") == ff6Out, "an FF6 song targets the FF6 output");
+    // THE SOURCE-ONLY PLAYSTATION SYSTEMS ARE THE EXPLICIT EXCEPTION (docs/104 §6.3): they have no
+    // writer of their own, but the user's default-target instruction is FF9 for all four, so they must
+    // NOT fall through to the lowest target here.
+    for (const std::string_view source : {"ff5psx", "ff1psx", "ff6psx", "ctpsx"}) {
+      check(akseq::driver::outputTargetForSource(source) == ff9Out,
+            std::string("a song from '") + std::string(source) +
+                "' targets the ff9 output, the default conversion target (docs/104 §6.3)");
+    }
     // Games with an input driver but still no writer: the lowest target, not null and not their own id.
     for (const std::string_view source : {"ff1", "ff2", "ff3", "gb", "unknown"}) {
       check(akseq::driver::outputTargetForSource(source) == ff7Out,
@@ -285,6 +320,62 @@ int main() {
               "the ff9 adapter's sequence transcription equals the direct importer's");
         check(viaDriver.value.sourceDriverId == "ff9", "the ff9 adapter names its own driver id");
       }
+    }
+  }
+
+  // ---- THE PLAYSTATION NON-AKAO ADAPTERS, on real fixtures (docs/100-105) ----------------------
+  //
+  // Detection must route each set to its own game id (the two Sony games and the two TOSE games are
+  // separate driver ids over one decoder each), the FF7 decoder must decline the images, and the
+  // adapter's `read` must be the same import the direct call makes.
+  struct PsxCase {
+    const char* dir;
+    const char* file;
+    const InputDriver* driver;
+    const char* id;
+    bool sony;
+  };
+  const PsxCase psxCases[] = {
+      {"FFAPSX", "FF5/101 Ahead on Our Way.psf", ff5psx, "ff5psx", true},
+      {"FFAPSX", "FF6/101a Opening Theme (part 1).psf", ff6psx, "ff6psx", false},
+      {"FF12PSF", "104 The Prelude.psf", ff1psx, "ff1psx", true},
+  };
+  for (const PsxCase& testCase : psxCases) {
+    if (testCase.driver == nullptr) continue;
+    if (!fs::exists(fixtureFile(testCase.dir, testCase.file))) {
+      std::printf("  SKIP: fixture %s/%s absent\n", testCase.dir, testCase.file);
+      continue;
+    }
+    const Loaded song = loadOne(testCase.dir, testCase.file);
+    check(song.ok, std::string(testCase.id) + " fixture flattens" +
+                       (song.ok ? std::string() : ": " + song.detail));
+    if (!song.ok) continue;
+    InputBytes bytes;
+    bytes.image = song.program.image;
+    bytes.loadVma = song.program.loadVma;
+    const InputDriver* detected = akseq::driver::detectInputDriver(bytes);
+    check(detected == testCase.driver,
+          std::string("a ") + testCase.id + " image is detected as its own driver, not ff7");
+    check(ff7 == nullptr || !ff7->canRead(bytes),
+          std::string("the ff7 adapter declines a ") + testCase.id + " image");
+    auto direct = testCase.sony ? akseq::codec::psx::importSonySeq(bytes.image, bytes.loadVma)
+                                : akseq::codec::psx::importSntp(bytes.image, bytes.loadVma);
+    auto viaDriver = testCase.driver->read(bytes, ImportOptions{});
+    check(direct.ok() && viaDriver.ok(),
+          std::string("the ") + testCase.id + " fixture imports successfully (direct and via adapter)");
+    check(direct.ok() == viaDriver.ok(),
+          std::string("the ") + testCase.id + " adapter and the direct importer agree on success");
+    if (direct.ok() && viaDriver.ok()) {
+      check(akseq::codec::akao::toText(direct.value.sequence, false) ==
+                akseq::codec::akao::toText(viaDriver.value.sequence, false),
+            std::string("the ") + testCase.id +
+                " adapter's sequence transcription equals the direct importer's");
+      check(viaDriver.value.bank.articulations.size() ==
+                direct.value.bank.articulations.size(),
+            std::string("the ") + testCase.id +
+                " adapter carries the same articulation count as the direct importer");
+      check(viaDriver.value.sourceDriverId == testCase.id,
+            std::string("the ") + testCase.id + " adapter names its own driver id");
     }
   }
 

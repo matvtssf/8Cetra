@@ -110,6 +110,13 @@ enum class AkaoVersion : std::uint8_t {
   SnesV4 = 19,  // Romancing SaGa 2, Final Fantasy VI, Chrono Trigger and others
   // --- The 2A03 line: three engines, none of them an AKAO version in either series -----------------
   Nes2A03 = 24,  // Final Fantasy / II / III on the NES: 2A03 sources, not output formats
+  // --- The PlayStation NON-AKAO line (implemented 2026-10-20, docs/100-105) ------------------------
+  // These two are INPUT music systems only: neither is a version of AKAO, and neither has an output
+  // driver of its own. A song imported from one is converted into the FF7-shaped model and targets the
+  // FF9 writer by default (see `preferredOutputTargetForSource` below), which is the user's instruction:
+  // "by default we are going to have it convert to the Final Fantasy IX Akao driver."
+  SonySeqVab = 32,  // FF5 PSX / FF Origins FF1: Sony PSY-Q `libsnd` SEQ (pQES) + VAB (pBAV)
+  ToseSntp = 33,    // FF6 PSX / Chrono Trigger PSX: the undocumented TOSE "SNTp" engine
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -138,6 +145,11 @@ enum class AkaoVersionFamily : std::uint8_t {
       return AkaoVersionFamily::Snes;
     case AkaoVersion::Nes2A03:
       return AkaoVersionFamily::Nes;
+    case AkaoVersion::SonySeqVab:
+    case AkaoVersion::ToseSntp:
+      // Not AKAO at all (docs/100-105): their imported songs carry the FF7-shaped model, so the family
+      // predicate answers None and no AKAO capability comparison can accidentally treat them as AKAO.
+      return AkaoVersionFamily::None;
     case AkaoVersion::Unknown:
       break;
   }
@@ -392,6 +404,28 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // silently meaningful -- `akaoVersionFamily` is the predicate that says which family a value is in.
     {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+
+    // THE PLAYSTATION NON-AKAO INPUT SYSTEMS (2026-10-20, docs/100-105). These are SOURCES, not output
+    // formats: there is no Sony-libsnd writer and no TOSE writer, and their imported songs are the
+    // FF7-shaped model from the moment they land. They are `Current` because this build now imports and
+    // plays their retail corpora end to end (FF5PSX 56/56, Origins FF1 36/36, FF6PSX 85/85, CTPSX 75/75
+    // in docs/103/100/101), and `runningDriver()`'s refusal of a non-Current row would otherwise report
+    // the wrong hardware on a loaded song. Their row's allocation/budget describe the SOURCE hardware: a
+    // PlayStation SPU with its 24 voices and 512 KiB, and the source's own track ceiling (Sony SEQ's 16
+    // MIDI channels; the TOSE engine's per-song track count, up to 16 measured).
+    //
+    // THEY HAVE NO WRITER OF THEIR OWN, so the registry's fallback would target ff7. They are the one
+    // exception: `kSourceOutputTargets` above names ff9 for all four, which is the user's default-target
+    // instruction. `akaoVersion` is the non-AKAO enumerator pair, so every AKAO capability comparison
+    // (legato, multisample) answers None by family and no claim leaks.
+    {"ff5psx", "driver.title.ff5psx", AkaoVersion::SonySeqVab, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
+    {"ff1psx", "driver.title.ff1psx", AkaoVersion::SonySeqVab, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
+    {"ff6psx", "driver.title.ff6psx", AkaoVersion::ToseSntp, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
+    {"ctpsx", "driver.title.ctpsx", AkaoVersion::ToseSntp, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
 };
 
 // The driver this build implements. Named once, so the fallback cannot differ between the New Song
@@ -467,6 +501,8 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SnesV3: return "SNES AKAO V3";
     case AkaoVersion::SnesV4: return "SNES AKAO V4";
     case AkaoVersion::Nes2A03: return "NES 2A03";
+    case AkaoVersion::SonySeqVab: return "SONY SEQ+VAB";
+    case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -494,9 +530,44 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SnesV3: return "SNES AKAO V3";
     case AkaoVersion::SnesV4: return "SNES AKAO V4";
     case AkaoVersion::Nes2A03: return "NES 2A03";
+    case AkaoVersion::SonySeqVab: return "SONY SEQ+VAB";
+    case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE SOURCE-ONLY PLAYSTATION SYSTEMS' DEFAULT OUTPUT TARGET (docs/86, docs/104 §6.3)
+// ---------------------------------------------------------------------------------------------
+//
+// A driver with no writer of its own falls back to the LOWEST registered output target (ff7) so that a
+// song always has something to play through. The four PlayStation input systems below are the exception
+// the user asked for in so many words: "By default we are going to have it convert to the Final Fantasy
+// IX Akao driver." The conversion is the point of importing them — FF9's V3_2 vocabulary can carry their
+// notes, gates, loops, tuning and effects — so their default target is ff9, not the fallback.
+//
+// It is a TABLE rather than a chain of `if`s so a future source-only system answers the same question in
+// the same place, and it is data rather than a function call so `outputTargetForSource` can read it
+// without the registry and the catalogue disagreeing. Empty target = "use the registry's fallback".
+struct SourceOutputTarget {
+  std::string_view sourceId;
+  std::string_view targetId;
+};
+
+inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
+    {"ff5psx", "ff9"},  // Sony SEQ+VAB — FF5 PSX
+    {"ff1psx", "ff9"},  // Sony SEQ+VAB — FF Origins FF1
+    {"ff6psx", "ff9"},  // TOSE SNTp — FF6 PSX
+    {"ctpsx", "ff9"},   // TOSE SNTp — Chrono Trigger PSX
+};
+
+[[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(
+    std::string_view sourceId) noexcept {
+  for (const SourceOutputTarget& row : kSourceOutputTargets) {
+    if (row.sourceId == sourceId) return row.targetId;
+  }
+  return {};
 }
 
 // The catalogue key for a status word. Every driver label goes through the catalog, so a Japanese
@@ -611,6 +682,19 @@ namespace detail {
   return !defaultDriver().multisample;
 }
 
+// A SOURCE-ONLY SYSTEM'S PREFERRED TARGET MUST NAME REAL ROWS. A typo here would silently restore the
+// ff7 fallback for an import the user asked to default to FF9 — the kind of wrong that reads as a
+// deliberate conversion afterwards. Both sides are checked, because a row renamed on one side and not
+// the other is exactly how the fallback would go quiet.
+[[nodiscard]] constexpr bool preferredTargetsAreKnown() noexcept {
+  for (const SourceOutputTarget& row : kSourceOutputTargets) {
+    if (row.sourceId.empty() || row.targetId.empty()) return false;
+    if (driverById(row.sourceId) == nullptr) return false;
+    if (driverById(row.targetId) == nullptr) return false;
+  }
+  return true;
+}
+
 }  // namespace detail
 
 using detail::theRunningDriverNeedsBakedHighSamples;
@@ -634,6 +718,9 @@ static_assert(detail::theRunningDriverNeedsBakedHighSamples(),
               "the driver this build plays claims multisample support, so the 2A03 import's high-note "
               "path would stop baking; build the multisample side (docs/60 §5) in the same change");
 static_assert(driverById(kDefaultDriverId) != nullptr, "kDefaultDriverId names no driver in the table");
+static_assert(detail::preferredTargetsAreKnown(),
+              "a source-only driver's preferred output target names no catalogue row; the conversion "
+              "would silently fall back to ff7 (docs/104 \u00a76.3)");
 static_assert(drivers().size() >= 6, "the user asked for FF1, FF2 and FF3 on the list as To-Dos");
 
 }  // namespace akseq::config

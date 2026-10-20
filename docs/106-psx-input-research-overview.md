@@ -1,8 +1,12 @@
 # PlayStation input research — Final Fantasy 1 (Origins), FF5, FF6 and Chrono Trigger PSX
 
-**Research only.** No product code was changed by this project: `core/`, `ui/`, `tests/`, `app/`, the
-CMake files and all fixtures are untouched. Everything here is a measurement, a mapping specification, or
-an evidence trail; implementation is a separate, later job.
+**Research only, and now implemented.** The research round that wrote this document changed no product
+code: `core/`, `ui/`, `tests/`, `app/`, the CMake files and all fixtures were untouched here. Everything
+below is a measurement, a mapping specification, or an evidence trail. **The implementation round landed
+on 2026-10-20**: all four sets are first-class input drivers that convert to the FF9 VERSION_3_2 writer by
+default — see [107-psx-input-drivers-implementation.md](107-psx-input-drivers-implementation.md) for what
+ships, the tests, the real-FF9-driver oracle verification, and the named limits. This document remains the
+research record its implementation cites.
 
 Scope, from the request: research the **input** side of the PlayStation versions of FF1 (Origins), FF5,
 FF6 and Chrono Trigger PSX — every opcode, every effect, what the driver can do — and be ready to convert

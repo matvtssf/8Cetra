@@ -115,12 +115,25 @@ const InputDriver* detectInputDriver(const InputBytes& bytes) noexcept {
 //
 // FF4/FF5/FF6 USED TO BE NAMED IN THAT PARAGRAPH and are not any more: the SPC-output round gave them
 // their own writers (docs/87), so the rule now routes each of them to itself exactly as it does FF8/FF9.
+//
+// THE SOURCE-ONLY PLAYSTATION SYSTEMS ARE THE EXPLICIT EXCEPTION. FF5PSX/FF1PSX/FF6PSX/CTPSX have no
+// writer of their own, so the fallback above would target ff7. The user's instruction is the opposite:
+// "by default we are going to have it convert to the Final Fantasy IX Akao driver." `config`
+// `kSourceOutputTargets` names the answer, and the registry still refuses to answer with a driver that
+// is not registered: a preferred target whose writer is absent falls back to the lowest target rather
+// than returning a pointer nobody can encode with.
 const OutputDriver* outputTargetForSource(std::string_view sourceDriverId) noexcept {
   registerBuiltinDrivers();
   const auto outputs = registry().outputs;
   if (outputs.empty()) return nullptr;
   for (const OutputDriver* driver : outputs) {
     if (driver->id() == sourceDriverId) return driver;
+  }
+  const std::string_view preferred = config::preferredOutputTargetForSource(sourceDriverId);
+  if (!preferred.empty()) {
+    for (const OutputDriver* driver : outputs) {
+      if (driver->id() == preferred) return driver;
+    }
   }
   return outputs.front();
 }

@@ -521,3 +521,32 @@ normally; a CT set needs the real `ct.psflib` beside the songs.
     reproduced in range and rate; the exact driver table is the next refinement.
   * ct_snes now 91 checks (18 rows incl. PWM, program 16 resolution, 33 equal-length frames, loop at
     spuStart+16, row bytes == frame 0, real Player render of 4096 frames produces sound).
+
+2026-10-20 PlayStation non-AKAO input drivers (docs/107): FF5 PSX + FF1 Origins (Sony SEQ+VAB) and FF6 PSX +
+Chrono Trigger PSX (TOSE SNTp) are first-class inputs, converting to the FF9 VERSION_3_2 writer by default.
+  * Drivers ff5psx / ff1psx / ff6psx / ctpsx: structural detection, Current catalogue rows with the
+    non-AKAO versions ("SONY SEQ+VAB", "TOSE SNTp"), plugin adapters, and config::kSourceOutputTargets
+    naming ff9 (the user's default-target instruction). Chatty surfaces: openSong + Song List preview,
+    `--selftest-psx`, `psfinfo --psx-import/--psx-render`, `--driver-base <real FF9 doc>` export.
+  * Decode + conversion measured exact against the research census: FF5 56/56 (150,951 events / 63,795
+    notes / 16,117 bends), FF1 36/36 (113,576 / 46,987 / 501 programs), FF6 85/85 (206,649 / 78,752 / 987
+    records / 73 loops), CT 75/75 with the user's real ct.psflib (141,469 / 84,517 / 762 / 59).
+  * Overlap-lane splitting keeps every note (model tracks: FF5 548, FF1 782, FF6 870, CT 934; widest song
+    32 = the model ceiling; FF1 packs 9 songs deterministically with zero notes lost). Every emitted
+    track is non-overlapping and every articulation is a verbatim PSX-ADPCM copy of the source bytes.
+  * FF9 target: the writer now derives the 0xA5 OCTAVE state from absolute model keys (the old output
+    transposed six octaves) and expands >256-tick spans into NOT + chained FC ties / FD rests instead of
+    dropping them (FF5 101 went 1,578 -> 1,600 notes); the 16-slot instrument set gained Empty (default,
+    byte-compatible), Declared and DerivePerProgram modes; the FF9 importer finally follows the measured
+    V3_2 full-span law (no delta-2 cut, docs/104 §1.4). tests/psx_to_ff9_conversion = 69 checks.
+  * Real-driver verification: tools/check_psx_ff9_oracle.py runs the app's PSF exporter and the PSF-SPU
+    MCP oracle on one document per family — 14/14 checks each: byte-identical FF9 driver prefix, expected
+    key-ons on 12/6/18/10 voices, every SSA/LSAX inside the exported collection at SPU 0x3100, musical
+    pitch (medians 0.50x/0.45x/1.29x/0.75x; before the octave fix: 0.015x), non-silent renders.
+  * Tests: ps1seq_import 171, sntp_import 1,365 (2,515 with CT), psx_to_ff9_conversion 69,
+    plugin_registry 103, driver_registry, v3_encode 172, ff9_import 2,428, akao_effect_map 158 — all green.
+    ctest 134/134 green (the CT/SNES workstream's ct_snes finished in the same tree during this round).
+  * Named limits: FF9 reader caps imported tracks at 24 (14 FF1 songs land at 25-32 target tracks and play
+    on the real driver but re-open truncated); FF6 315a exceeds the V3 block's u16 size and is refused by
+    name; 3,987 FF5 + 141 FF1 sub-semitone bend gestures are counted drops; the CC10 x tone-pan law is
+    unmeasured; CT needs ct.psflib beside its songs. Full record in docs/107 §8.

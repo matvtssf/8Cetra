@@ -720,6 +720,13 @@ class MainWindow : public QMainWindow {
   // slow and flat, which no silence check and no screenshot can see (reported 2026-10-18).
   [[nodiscard]] std::vector<std::string> songListPreviewSelfTest();
 
+  // THE PLAYSTATION NON-AKAO IMPORTS, THROUGH THE REAL OPEN PATH (2026-10-20, docs/100-105). Opens one
+  // FF5 PSX / FF6 PSX / Chrono Trigger PSX / FF1 Origins document with the same `openSong` a Song List
+  // click uses and reports, per family, the source driver id, the model's tracks/notes, whether the
+  // song's own sample bank was installed, and the output target the session resolved (ff9 by default).
+  // A line containing FAIL makes `--selftest-psx` exit non-zero; absent fixtures are reported as SKIP.
+  [[nodiscard]] std::vector<std::string> psxImportSelfTest();
+
   // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider
   // for the track list pane and keep it persistent? all dividers need to be persistent."* Movement is
   // measured rather than assumed - each handle is driven with `QSplitter::moveSplitter` and the pane sizes

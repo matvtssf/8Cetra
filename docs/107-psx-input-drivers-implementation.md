@@ -1,0 +1,391 @@
+# 107 — PlayStation non-AKAO input drivers: implementation
+
+**Status: implemented 2026-10-20.** The research round (docs/100–106) measured four retail PlayStation
+music sets that are **not** AKAO: FF5 PSX and FF Origins FF1 use Sony's official `libsnd` SEQ+VAB
+engine, and FF6 PSX / Chrono Trigger PSX use the undocumented TOSE "SNTp" engine. This document records
+the implementation that turns all four into first-class input drivers of this application, converting
+them into the canonical model and targeting the **FF9 AKAO VERSION_3_2 driver by default** — the user's
+instruction: *"by default we are going to have it convert to the Final Fantasy IX Akao driver."*
+
+The research references are unchanged: **start with [106](106-psx-input-research-overview.md)**; the
+per-family format facts are [100](100-psx-ff5-sony-seq-vab.md) (FF5), [101](101-psx-ff1-ff2-origins.md)
+(FF1), [102](102-psx-ff6-ct-tose-format.md) and [103](103-psx-ff6-ct-corpus-and-validation.md) (FF6/CT),
+the conversion specification [104](104-psx-to-ff9-conversion.md), and the provenance/coverage census
+[105](105-psx-external-references-and-coverage.md).
+
+---
+
+## 1. What ships
+
+| driver id | game | source engine | decoder | `akaoVersion` | default output target |
+|---|---|---|---|---|---|
+| `ff5psx` | FF5 PSX | Sony PSY-Q `libsnd`: `pQES` SEQ v1 + `pBAV` VAB v7 in a PS-X EXE pack | `importSonySeq` | `SonySeqVab` | **ff9** |
+| `ff1psx` | FF Origins FF1 | Sony PSY-Q `libsnd`: complete self-contained VAB + SEQ resident in RAM | `importSonySeq` | `SonySeqVab` | **ff9** |
+| `ff6psx` | FF6 PSX | TOSE "SNTp": overlay descriptor + `SNTp` bank + 32-bit-word streams | `importSntp` | `ToseSntp` | **ff9** |
+| `ctpsx` | Chrono Trigger PSX | the same TOSE SNTp engine, different overlay addresses/payload | `importSntp` | `ToseSntp` | **ff9** |
+
+Both decoders produce the same output contract as FF8/FF9 (`codec::akao::Sequence` + `play::AkaoBank` +
+instrument rows + report), so every existing surface — playback, editing, the instrument tab, export —
+works without a second model. The converted songs are **FF7-shaped AKAO V1_0 events** (the model the
+Player and editor speak), and their default conversion target is the FF9 V3_2 writer through
+`config::kSourceOutputTargets`. There is no writer for either source format, and none is claimed.
+
+The four drivers are registered in the plugin registry (`InputDriver` adapters in
+`core/src/driver/builtin_inputs.cpp`), appear as `Current` rows in the driver catalogue, carry their own
+non-AKAO version labels ("SONY SEQ+VAB", "TOSE SNTp"), and are detected structurally — never by file name.
+
+---
+
+## 2. Where the code is
+
+| file | what it owns |
+|---|---|
+| `core/include/akseq/codec/psx/psx_common.h` + `core/src/codec/psx/psx_common.cpp` | the shared contract: a bounded VMA `Image` view, `findPsxLoopOffset`/`psxSampleLoops` (PSX ADPCM loop flags), `PsxSampleSpec`/`PsxArtSpec`, `buildPsxBank` (verbatim sample copy + articulation composition), `PsxImportStats`, `PsxInstrumentRow`, `PsxImport`, `PsxImportOptions`, `kPsxBankSpuBase` |
+| `core/include/akseq/codec/psx/sony_seq_import.h` + `.cpp` | detection (`looksLikeSonySeqImage`, `sonySeqGameId`), the Sony SEQ v1 + VAB v7 decoder and conversion |
+| `core/include/akseq/codec/psx/sntp_import.h` + `.cpp` | detection (`looksLikeSntpImage`, `sntpGameId`), the TOSE SNTp decoder and conversion |
+| `core/src/driver/builtin_inputs.cpp` | the four `PsxInputDriver` adapters (`ff5psx`, `ff1psx`, `ff6psx`, `ctpsx`) over the two decoders |
+| `core/include/akseq/config/driver.h`, `core/src/config/instrument_standard.cpp`, `core/src/edit/tempo_range.cpp` | catalogue rows, version labels, the `ff9` default-target table, the instrument-effect profiles |
+| `core/src/driver/registry.cpp` | `outputTargetForSource`: a source-only system resolves to its preferred target (ff9) instead of the lowest fallback |
+| `ui/shell.cpp` / `ui/shell.h`, `ui/command_line.*`, `ui/main.cpp` | the open path, the Song List preview path, and the `--selftest-psx` check |
+| `tools/psfinfo/main.cpp` | `--psx-import` and `--psx-render` headless reports |
+| `tests/ps1seq_import.cpp`, `tests/sntp_import.cpp`, `tests/psx_to_ff9_conversion.cpp`, `tests/plugin_registry.cpp`, `tests/driver_registry.cpp` | the tests (see §7) |
+| `tools/check_psx_ff9_oracle.py` | the real-driver verification through the PSF-SPU-Player MCP oracle and the app's PSF exporter |
+
+The loop-flag reader deserves its own note because two engines disagree: PSX ADPCM blocks carry the flags
+in **byte 1** (byte 0 is the shift/filter header), bit 0 END, bit 1 REPEAT, bit 2 LOOP START — the
+project's own decoder convention (`chip/spu_adpcm.h`, confirmed against the SPU oracle). Sony VAG bodies
+mark the **first** LOOP START block, while the SNTp payloads mark every looping block and the audible
+loop is the **last** bit-2 block before END; the SNTp importer therefore computes its own loop address
+and passes `PsxSampleSpec::loopOffset` explicitly.
+
+---
+
+## 3. Sony SEQ+VAB (FF5 PSX, FF Origins FF1)
+
+### 3.1 Detection
+
+* **FF5 PSX** — a PS-X EXE pack with the descriptor `{2, 0x0C, seq_off}`, a `pBAV` VAB at `+0x0C` whose
+  tables and declared size land exactly on a `pQES` SEQ v1 header at `seq_off`.
+* **FF1 Origins** — the RAM-resident pair: a complete VAB (`ps`/`ts`/`vs` and a 256-entry size table whose
+  bodies end at the VAB's `total_size`) followed immediately by a `pQES` header. The locator scans the
+  whole image by VMA, which covers both the 0x80194000 group and the 0x80150000 documents (105/136/902).
+* A sequence header is validated by walking its first delta VLQ and requiring a legal start status
+  (`9x`/`8x`/`Bx`/`Cx`/`Ex`/`FF`) — this is what accepts `136 Ending Theme`, whose stream opens with a
+  multi-byte delta (`85 46`, delta 710).
+* All 92 fixtures (56 FF5 + 36 FF1) are claimed by exactly one game id; the tests pin both predicates over
+  the whole corpora.
+
+### 3.2 Decode
+
+* SEQ v1: big-endian header (version, division 480, 24-bit tempo µs/quarter, rhythm, events at `+0x0F`),
+  delta VLQ, running status including `0xFF` tempo, note-on/note-off (`9x` velocity 0), CC7/10/11/99/6/0,
+  program change, 14-bit LSB-first pitch bend (centre 0x2000), `FF 51` tempo, `FF 2F` end, and the
+  `CC99=20` / `CC6=127` / `CC99=30` loop protocol. Unknown/malformed bytes are hard errors with the byte
+  offset, never silent skips.
+* VAB v7: header, the 128×16 ProgramAtr table, the packed valid-program-order tone table (FF1's and FF5
+  song 103's layout), the 256-entry VAG size table, and the sample bodies: FF5's are the 39 raw VAGs the
+  shared `ff5.psflib` stores at VMA 0x80120000; FF1's are inline after the VAB tables. Bodies are copied
+  **verbatim** — both sides are PSX ADPCM.
+* VAB fields: `[min,max]` key splits, `center` (unity), `shift` (fine tune, 100/128 cents per unit),
+  ADSR1/ADSR2, tone volume/pan, mode bit 2 (reverb-on), and the per-tone `pbmin/pbmax` bend range.
+
+### 3.3 Conversion
+
+* One model track per source channel, **split into overlap lanes** so a track is monophonic (see §6.1).
+* One bank articulation per used tone record, one baked `0xA1` program change per `(tone, ADSR)` used —
+  the VAB program/key split is baked, exactly as the FF8 importer bakes its regions.
+* Volume laws: `A8` = velocity² × tone volume × program mvol × master volume × CC11 (linear product,
+  docs/104 §4.4 `[INFERRED]`), `A3` = CC7², `AA` = squared pan inverted into the Player's linear ramp;
+  tone reverb-on → `C2/C3`.
+* Pitch bend: 14-bit LSB-first, centre 0x2000, per-tone semitone range. Runs are classified and counted:
+  inaudible (source no-op), vibrato (`B4`+`B5`+`B6`), slide (`A4` chains), and dropped sub-semitone
+  gestures (`A4` operands are whole semitones) — `sum(classes) == source bends` is asserted for both
+  corpora.
+* Loops: `0xC8` at the `CC99=20` tick on **every** track, `0xCA` at `CC99=30`, then `0xA0`; songs without
+  a loop end linearly (`109 Requiem`).
+* Tempo: the header tempo and every `FF 51` become `0xE8` events through the FF8 importer's divisor law.
+
+### 3.4 Measured corpus results (tests, and independently re-run through `psfinfo`)
+
+| set | documents | events | notes | programs | CCs | bends | `FF51` | loop marks | tone records |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| FF5 PSX | 56/56 | 150,951 | 63,795 | 492 | 6,528 | 16,117 | 168 | 54 | 936 |
+| FF Origins FF1 | 36/36 | 113,576 | 46,987 | 501 | 16,586 | 2,245 | 234 | 28 pairs | 2,021 |
+
+Both rows are **exactly** docs/100 §2.6 and docs/101 §2 — the implementation reproduces the research
+census, not an approximation of it. The FF5 shared bank is 215,712 bytes (39 VAGs) copied per song; the
+FF1 per-song VABs total 6,414,928 bytes over the corpus. Named, counted approximations (never silent):
+the sub-semitone bend drops, the unmeasured CC10+tone-pan combination law, and `reverbType = 0` because a
+Sony SEQ header carries no PSX reverb preset (the host `rtype` byte is reported, not baked).
+
+---
+
+## 4. TOSE "SNTp" (FF6 PSX, Chrono Trigger PSX)
+
+### 4.1 Detection
+
+* The overlay descriptor `{2, bank_off, seq_off}` in the PSF library text, an `SNTp` bank header whose
+  record table and 8-byte-unit sample table are consistent, and a sequence header at `seq_off` with
+  version `0x22`/`0x23`, ppqn 48 and a valid track table.
+* The game is decided by the overlay base VMA: **0x80150000 → `ff6psx`**, **0x80170000 → `ctpsx`**.
+  `ff6.psflib` is CT driver code with FF6's payload and four patched song-buffer bytes (docs/105 §4), and
+  the real `ct.psflib` is required beside CT songs, as documented.
+
+### 4.2 Decode
+
+* Sequence header, the track-pointer formula `seq + 4 + 4*count + (entry & ~3)`, and the 32-bit words
+  `[time:10][op:8][arg:14]` with both `0x3FF` escapes (full 32-bit Q14 time as the next word).
+* **The audible-onset convention**: a word's time is the wait AFTER its event, so a note sounds for the
+  gap to the next event — the convention docs/103 §6.2 validated 859/859 notes with the SPU oracle. It is
+  the basis of the corpus legato figures below.
+* Notes: key = opcode + the exact `0x88` tuning state (`scale*arg/8192` semitones, split exactly as the
+  driver's `+0x34/+0x36` handlers) + the `0xC0` coarse/fine offset; gate = duration; velocity scaled and
+  baked as `A8` with the measured instrument gain.
+* Every `0x80..0xFF` opcode is handled: stop/no-op/markers, track volume/pan (`A3`/`AA`), loops
+  (`0x90..0x97` starts + `0x85` jump → `C8` + `CA` infinite or `C9` count; `0x7F` infinite), instrument
+  (`0x87` → `A1`), reverb send/config (`0x89/0x8A/0xA2/0xA3` → `C2/C3` + `sequence.reverbType`),
+  tempo (`0xA5` → `E8` global lane), tuning/transpose (`0x88`, `0xC0`), and the counted-dropped classes
+  (packed config, LFOs, silent callback, retrigger, reverb/mix config) reported in `stats.diagnostics`.
+* Bank: the per-song SNTp bank's 16-byte records (sample id, volume, pan, tuning word, ADSR1/2, reverb
+  flag), one art per record, ADSR verbatim; payload from the library's global SNTp bank at 0x801F8000 /
+  0x80180000, with `SSA = 0x202 + table[sid]` (SPU register units; byte 0x1010 + arrow) and the
+  engine-specific loop rule (last bit-2 block before END, per §2).
+* One model track per real source track — the conductor/stop track and note-less setup tracks are dropped
+  and counted — then **split into overlap lanes** (§6.1).
+
+### 4.3 Measured corpus results
+
+| set | documents | events | notes | tracks | bank records | loop songs | legato (overlap/butt/rest) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| FF6 PSX | 85/85 | 206,649 | 78,752 | 877 | 987 | 73 | 5,793 / 46,646 / 25,552 |
+| Chrono Trigger PSX | 75/75 | 141,469 | 84,517 | 798 | 762 | 59 | 11,383 / 39,523 / 32,834 |
+
+Exactly docs/103 §4/§6 (the CT row needs the real `ct.psflib` beside the songs; the committed test prints
+a SKIP note without it and still runs FF6). Conversion totals: FF6 987 arts / 677 samples / 3,144,000
+ADPCM bytes; CT 762 / 539 / 2,846,448. Four-second renders of FF6 106/105/102 through the real Player are
+non-silent (RMS 0.0175/0.0120/0.0069).
+
+---
+
+## 5. Registration, catalogue and default target
+
+* `config::AkaoVersion::SonySeqVab` / `ToseSntp` are **source** versions; `akaoVersionFamily()` answers
+  `None`, so no AKAO capability predicate (multisample, legato, sequence-instrument) can leak. The four
+  rows are `Current`, budget `{24 voices, 512 KiB, 16 tracks}` — the PlayStation hardware.
+* `config::kSourceOutputTargets` maps `ff5psx`/`ff1psx`/`ff6psx`/`ctpsx` → **`ff9`**; a compile-time
+  assertion checks both ends name real catalogue rows, and `driver::outputTargetForSource` falls back to
+  the lowest target only if the preferred writer is not registered. Every other game with no writer
+  (FF1–3) keeps the documented lowest-target fallback.
+* `config::instrumentProfileForDriver` gives each new row a profile: no native instrument-level storage
+  is claimed for an output format that does not exist; every effect is `baked` into the sequence, and the
+  key-split row agrees with `multisample = false` (checked by the profile static asserts).
+* Plugin adapters: each game is its own driver id over the shared decoder; `canRead` asks the structural
+  predicate **and** that the game id equals its own, so the two Sony games (and the two TOSE games) can
+  never claim each other's documents.
+
+---
+
+## 6. Fidelity: overlap lanes and the target writer
+
+### 6.1 Overlap lanes
+
+A source channel can carry simultaneous notes (FF5: 6,590 overlapping note-ons corpus-wide; FF1: 17,465 —
+37% of its notes, up to six voices on one channel), and an AKAO track is monophonic. Keeping a channel on
+one model track therefore loses notes when such a song is encoded: the second note retriggers/replaces
+the first. Measured before the fix: FF5 `109 Requiem` converted 75 source notes to 70, and the headless
+export reported `dropped 22 x note with a duration over 256 ticks` for `101` (the long-note class, §6.2).
+
+Both importers now **split a channel's notes into overlap lanes**: each lane becomes one model track,
+deterministically ordered (channel/track ascending, then lane), and a note goes on the first lane whose
+previous note ends at or before it starts. Channel-level state (program `A1`, volume/pan/expression,
+pitch events, reverb) is replicated onto every lane; global tempo is emitted once; the loop markers
+`C8`/`CA` go on every lane; a channel's lane total above the target's track ceiling is **packed onto
+shared tracks by the same non-overlap rule** (notes, not lane spans, so no note is lost) with the count
+reported. Every emitted lane is asserted non-overlapping, and the converted model's note count now equals
+the source's for all 92 Sony documents and all 160 TOSE documents.
+
+Measured lane counts (all notes kept, zero dropped tracks):
+
+| corpus | channels → lanes → model tracks | widest song | overlap caused |
+|---|---|---|---|
+| FF5 PSX | 491 → 548 lanes → 548 tracks | 20 tracks | 57 extra lanes |
+| FF1 Origins | 455 → 956 lanes → 782 tracks (9 songs packed) | 32 tracks | 501 extra lanes |
+| FF6 PSX | 757 note-bearing tracks → 870 tracks | 25 tracks | 113 extra lanes |
+| CT PSX | 722 → 934 tracks | 22 tracks | 212 extra lanes |
+
+FF9 capacity: the model's 32-track ceiling holds every corpus (FF1 packs only when a channel's lane total
+would overflow, and then only when the widest simultaneous note count allows it — its 9 packed songs fit
+with zero notes lost). A static FF7 target (24 tracks) is the only case that could force a merge, and
+that is reported rather than silently done.
+
+### 6.2 The target writer: octaves and long notes
+
+Two FF9-writer defects were exposed by the PSX chain and fixed in this round (they affect any non-FF7
+source, and are recorded here because the PSX conversion is what measured them):
+
+1. **Octave collapse.** A V3 note byte carries `pitchClass*11 + durationIndex`; the **octave** lives in the
+   driver's `0xA5` OCTAVE state. The FF8/FF9/PSX importers store the absolute key in `Event::key`, and
+   the writer copied the note byte unchanged with no `0xA5`, so every converted song played about six
+   octaves low. The SPU oracle measured PITCH 0x003F for the exported `101` (rate 0.015x) where the
+   source's notes are ordinary. The writer now derives the octave from `Event::key` and emits the state
+   command before the note (rewriting the pitch-class part if it disagrees); the oracle and our FF9
+   reader both measure musical pitches afterwards.
+2. **Long notes dropped.** The V3 explicit-length note form carries one tick byte (1..256), so the mapping
+   dropped every longer note. Long notes, ties and rests are now expanded into `NOT` + chained `0xFC`
+   TIE bytes (`0xFD` for rests), exactly as the driver represents them; `report.dropped` for a converted
+   song no longer contains this class. A 1000-tick note survives as a 1000-tick sounding span.
+
+The writer's Phase-2 16-slot instrument set is present but **opt-in** (`V3InstrumentSetMode`:
+`Empty` default = byte-identical old exports, `Declared` for a caller with source grouping,
+`DerivePerProgram` fallback). The PSX importers' baked `A1`-per-tone design does not need it: their key
+splits are already in the stream. The one source-side plumbing left for a faithful declared set is VAB
+tone key-range metadata in `PsxArtSpec` (named in §8).
+
+### 6.3 End-to-end conversion
+
+`tests/psx_to_ff9_conversion.cpp` (fixture-backed) walks the whole chain on real documents: PSX import →
+`driver::OutputDriver("ff9")` encode with a 0xF0000 driver base → `importFf9` — and asserts the re-import
+contains the source's notes, per track, in order, as the first pass of the exported loop (a converted
+file loops, so the importer unrolls it; the *first pass* is the identity that matters), plus a tempo and a
+non-empty collection.
+
+---
+
+## 7. Verification
+
+### 7.1 Tests (all in `ctest`)
+
+| test | what it pins | result |
+|---|---|---|
+| `ps1seq_import` | synthetic + malformed cases; 56/56 FF5 and 36/36 FF1 corpora with the docs/100/101 census; note-count equality, per-track non-overlap, lane statistics, a real Player render, and a 4-song FF9 chain | 171 checks, 0 failures |
+| `sntp_import` | synthetic + malformed cases; 85/85 FF6 (and 75/75 CT with the real `ct.psflib`) with the docs/103 census; note-count equality, non-overlap, lane statistics, real Player renders and a 4-song FF9 chain | 1,365 checks fixture-only / 2,515 with CT, 0 failures |
+| `psx_to_ff9_conversion` | the import → ff9 writer → importFf9 chain on FF5 101/109, FF6 102, FF1 104: linearised exact per-track key identity plus the looped file (CT when the library is present) | 69 checks, 0 failures |
+| `plugin_registry` | the four ids are registered with their non-AKAO versions, the two games of each family are distinct, `read` equals the direct importer, and detection routes each fixture to its own id | 103 checks, 0 failures |
+| `driver_registry` | ten `Current` rows, the version labels, the source-only systems' **ff9** default target, chip labels | all pass |
+| `v3_encode`, `ff9_import`, `akao_effect_map` | the writer's octave derivation, long-span expansion and instrument-set modes; the FF9 importer's full written span (no `delta-2` cut — docs/104 §1.4 finally implemented) | 172 + 2,428 + 158 checks, 0 failures |
+
+The four FF9-target-side changes carry their own regression evidence: reverting the octave fix, the
+long-note expansion or the no-cut importer law makes exactly the new checks fail (see the commit bodies).
+
+### 7.2 Independent corpus re-measurement
+
+Run by hand through `build-ui\tools\psfinfo.exe --psx-import`, independent of the tests:
+
+```
+FF5 PSX   56/56 docs, 150,951 events, 63,795 notes
+FF6 PSX   85/85 docs, 206,649 events, 78,752 notes
+FF1 Orig  36/36 docs, 113,576 events, 46,987 notes
+CT PSX    75/75 docs, 141,469 events, 84,517 notes   (real ct.psflib staged beside the songs)
+```
+
+### 7.3 The real FF9 driver: PSF-SPU MCP + the app's PSF exporter
+
+`tools/check_psx_ff9_oracle.py <song.psf> <real-FF9-document.psf>` is the round's acceptance instrument.
+It runs the **app's own exporter** headlessly (the same `exportPsfWithOutputDriver` the Export dialog
+calls), then asks the **PSF-SPU-Player MCP server** (the player's own emulator core) to execute the file:
+
+1. **Driver prefix** — the exported text's first 0xF0000 bytes must be **byte-identical** to the chosen
+   real FF9 document's driver text. This is the literal proof that the drivers target the FF9 driver.
+2. **The exporter** — the file is written, no `FAIL` line, and no long-note drop (§6.2).
+3. **Our FF9 reader** — `psfinfo --ff9-render` re-imports the exported file and renders non-silent audio.
+4. **The real driver** — the MCP oracle runs it: notes are keyed (KEYON writes), voices sound, and every
+   SSA/LSAX address lies inside the exported collection at SPU 0x3100. Pitches are checked to be musical
+   (the octave-loss defect measured a median rate of 0.015x — six octaves down; the fixed output's median
+   is near unity) and varied.
+
+The oracle's AKAO auto-detection (`akao_detected`) is a RAM-scan/counter heuristic; on a converted
+document it can fail to classify even while the driver is plainly executing (measured on all four
+converted families while the same driver base detects on the FF7→FF9 export). The tool therefore treats
+it as information and decides on the structural prefix check plus the register evidence. This is recorded
+as a measurement-tool limitation, not worked around by weakening a product check.
+
+Measured after the fixes, one document per family, 8-second oracle window (`--seconds 8`):
+
+| case | exported PSF | our reader render | real driver: keyons / voices | sample+loop addresses | median pitch rate |
+|---|---:|---:|---:|---|---:|
+| FF5 PSX `101` | 191,640 B | RMS 1,895, peak 9,797 | 166 / 12 | all inside [0x620..0x6F74] | 0.50x (20 distinct) |
+| FF6 PSX `102` | 44,085 B | RMS 315, peak 1,988 | 20 / 6 | all inside [0x620..0x172A] | 0.45x (10 distinct) |
+| FF1 Origins `104` | 131,336 B | RMS 1,809, peak 8,538 | 129 / 18 | all inside [0x620..0x4ED8] | 1.29x (11 distinct) |
+| CT PSX `102` | 50,481 B | RMS 1,259, peak 7,199 | 93 / 10 | all inside [0x620..0x1AC4] | 0.75x (13 distinct) |
+
+All four: `14 checks, 0 failures` each, including the byte-identical driver-prefix check. (KEYON writes
+are masks — one write can key several voices — so they are a lower bound on notes, which is why the
+density check is a range.) The FF9 collection spuDest is the measured constant 0x3100 (docs/69, docs/85).
+
+---
+
+## 8. Named limits and open items
+
+* **Pitch-bend shapes** (family A): vibrato and slides are approximated (`B4/B5/B6`, `A4`), and
+  sub-semitone non-periodic gestures cannot be an `A4` operand and are counted in `droppedEvents`.
+  `sum(classes) == source bends` is asserted.
+* **Pan law**: a channel's CC10 is not combined with a tone's own pan (the source combination law is
+  unmeasured, docs/100 §4.3); reported per song.
+* **`reverbType`** is 0 for both families unless the TOSE sequence carries a `0xA3` preset (then clamped
+  0..9); the FF9 target's reverb preset is not derived from the source hardware.
+* **Post-loop events** are kept in the model (they are audible on straight playback and no note is
+  dropped); FF5 corpus: 163 events / 4 notes after `CC99=30`.
+* **SNTp approximated classes**: record pan is not per-note expressible and is named; packed config
+  `0xB0..0xB8`, LFOs `0xD0..0xD5`, reverb/mix `0xA0/A1/A4`, `0x8C` retrigger and `0x8B` are counted and
+  dropped (no silent drops; `unknownCommands == 0` on both corpora). `0x7E` loop count is treated as two
+  passes (the global is game-side, OPEN), and one CT song (201) has a per-song bank table that diverges
+  from the library payload by two ids (reported).
+* **Sequence id**: a Sony SEQ has no id field, so the model gets `id = 1` (the Player reserves 82 and 0
+  means none); the id is not carried into an FF9 export.
+* **FF1** has 37% same-channel overlap notes; the lane split makes them all playable in the target, at the
+  cost of more model tracks in the editor (honest and countable rather than dropped).
+* **FF9 writer**: the 16-slot instrument set is opt-in (§6.2) and no drum kit is written (drums are baked
+  as programs); a faithful *declared* set from a VAB needs the tone key-range metadata in `PsxArtSpec`
+  that does not exist yet.
+* **CT fixture**: the committed tests skip the CT corpus without the user's `ct.psflib`; the real library
+  is evidence under `scratch/psxresearch/externals/`, never committed.
+* **The FF9 reader caps imported tracks at 24** (`akao_ff9_import.cpp`, "the player's 24 voices"). The
+  overlap lanes give 14 of the 36 FF1 documents 25–32 model tracks; those files play correctly on the FF9
+  driver (the writer supports 32 and the oracle confirms the voices), but **re-opening the export through
+  this project's FF9 importer loses the tracks above 24**. Our conversion gate's cases are 12/6/8/19
+  tracks, so it is unaffected; a model-side cap increase is the follow-up, not a writer defect.
+* **One FF6 document cannot fit one V3 sequence block**: `315a Ending Theme (part 1)` converts to
+  410,958 bytes against the format's `u16` block size and the writer refuses it by name (84/85 FF6
+  documents encode; the other 159 PSX documents are within the limit). A real FF9 container would carry
+  that song as multiple sequences; the refusal is honest, not a silent truncation.
+* **Loop-replay residue in the reader's model**: a few very long songs show ±1-octave key differences or a
+  couple of notes short when the *reader* replays a converted loop, because the execution-order walk keeps
+  the octave state across the loop jump where the real driver would re-execute the `A5` bytes inside the
+  body (FF6 205/314a). The exported file itself is correct — the oracle is the arbiter — and the model
+  census is exact. Likewise CT 314/317's sentinel-like time escapes put later copies past the reader's
+  400,000-tick analysis bound (a reader limit on absurd timelines, 10 CT documents).
+* **MCP oracle**: the auto-detect heuristic limitation in §7.3.
+
+---
+
+## 9. How to reproduce
+
+```powershell
+. .\tools\devshell.ps1
+cmake --build build-ui --parallel
+ctest --test-dir build-ui -j 4                       # all tests, including the new ones
+
+# headless import report (any of the four sets)
+.\build-ui\tools\psfinfo.exe --psx-import "FFAPSX\FF5\101 Ahead on Our Way.psf"
+
+# the app's open path, headless (driver, notes, bank, default ff9 target)
+.\build-ui\ui\akseq-qt.exe --selftest-psx
+
+# export to FF9 through the product's export path, then verify on the real driver
+python tools/check_psx_ff9_oracle.py "FFAPSX\FF5\101 Ahead on Our Way.psf" "FF9PSF\105 Vivi's Theme.psf"
+```
+
+The oracle tool needs the PSF-SPU-Player checkout and its MCP server (`AKSEQ_PSF_PLAYER` /
+`AKSEQ_SPU_MCP_SERVER`, see `tools/psf_mcp_client.py`); the rest needs only this repository's fixtures.
+
+---
+
+## 10. Change log
+
+* 2026-10-20 — implemented: shared PSX bank builder + loop flags, Sony SEQ+VAB decoder (FF5/FF1), TOSE
+  SNTp decoder (FF6/CT), four plugin input drivers, catalogue/version/default-target/profiles, shell open
+  + preview + `--selftest-psx`, `psfinfo --psx-import/--psx-render`, overlap-lane splitting, FF9 writer
+  octave + long-note fixes, FF9 importer full-span law (docs/104 §1.4), 16-slot instrument-set writer
+  (opt-in), tests, oracle tool, this document.
+
+Commits: see `git log --oneline -- docs/107-psx-input-drivers-implementation.md`.

@@ -124,6 +124,13 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/nes/nes_hub.cpp
   src/codec/nes/nes_to_akao.cpp
   src/codec/nes/nes_rom.cpp
+  # THE PLAYSTATION NON-AKAO INPUT DRIVERS (2026-10-20). Two unrelated music systems are imported
+  # through one shared support module (bounded image view + synthesized AKAO bank): Sony PSY-Q
+  # `libsnd` SEQ+VAB (FF5 PSX, FF Origins FF1, docs/100/101) and the TOSE "SNTp" engine (FF6 PSX,
+  # Chrono Trigger PSX, docs/102/103). The conversion laws are docs/104.
+  src/codec/psx/psx_common.cpp
+  src/codec/psx/sony_seq_import.cpp
+  src/codec/psx/sntp_import.cpp
   src/play/timeline_expand.cpp
 )
 

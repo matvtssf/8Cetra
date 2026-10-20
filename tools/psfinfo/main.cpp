@@ -20,6 +20,8 @@
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/codec/psx/sntp_import.h"
+#include "akseq/codec/psx/sony_seq_import.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 // Outside the AKSEQ_NO_CHIP guard: this tool builds without the chip, and the modulation-span analysis
 // has no chip dependency.
@@ -1285,6 +1287,12 @@ void usage() {
       "\n"
       "AUDIO\n"
       "  psfinfo --render <file> [out.wav] [maxSeconds] [noloop] [rateHz] [muteMaskHex]\n"
+      "  psfinfo --psx-import <file>       PlayStation non-AKAO import report (FF5 PSX / FF1 Origins Sony\n"
+      "                                   SEQ+VAB; FF6 PSX / Chrono Trigger PSX TOSE SNTp): family, game,\n"
+      "                                   tracks/notes/programs/samples and the conversion diagnostics\n"
+      "  psfinfo --psx-render <file> [out.wav] [seconds] [rateHz]\n"
+      "                                   render a PlayStation non-AKAO song through the real Player and the\n"
+      "                                   song's synthesized bank; prints peak/RMS and writes the WAV.\n"
       "  psfinfo --ff8-import <file>       FF8 (VERSION_3_1) import report: tracks/notes/programs/samples\n"
       "                                    --ff8-no-merge disables FF8 track consolidation\n"
       "  psfinfo --ff8-sample-map <file>   the import's source-sample identity table as TSV: the real FF8\n"
@@ -4841,6 +4849,107 @@ int main(int argc, char** argv) {
     return rms > 1.0 ? 0 : 1;
 #else
     std::printf("error: this build has no chip layer, so --ff8-render cannot run\n");
+    return 1;
+#endif
+  }
+  // THE PLAYSTATION NON-AKAO INPUT DRIVERS (2026-10-20, docs/100-105): Sony PSY-Q SEQ+VAB (FF5 PSX,
+  // FF Origins FF1) and the TOSE "SNTp" engine (FF6 PSX, Chrono Trigger PSX). `--psx-import` is the
+  // headless half of the app's open path for both families; `--psx-render` plays the converted model
+  // through the real Player and the song's own synthesized bank, so "does it make sound" is checkable
+  // without a GUI. Detection is structural; the family and game are named from the bytes.
+  if (arg1 == "--psx-import" || arg1 == "--psx-render") {
+    if (argc < 3) {
+      std::printf("error: %s needs a .psf/.minipsf file [out.wav] [seconds] [rateHz]\n", arg1.c_str());
+      return 2;
+    }
+    auto chain = loadChain(fs::path(argv[2]));
+    if (!chain.ok()) {
+      std::printf("error: chain: %s\n", akseq::base::codeName(chain.error.code));
+      return 1;
+    }
+    auto program = flatten(chain.value);
+    if (!program.ok()) {
+      std::printf("error: flatten: %s\n", program.error.detail.c_str());
+      return 1;
+    }
+    const bool sony = akseq::codec::psx::looksLikeSonySeqImage(program.value.image,
+                                                               program.value.loadVma);
+    const bool sntp = !sony && akseq::codec::psx::looksLikeSntpImage(program.value.image,
+                                                                     program.value.loadVma);
+    if (!sony && !sntp) {
+      std::printf("error: this is neither a Sony SEQ+VAB image nor a TOSE SNTp image (a .psf whose "
+                  "_lib did not resolve is refused)\n");
+      return 1;
+    }
+    akseq::codec::psx::PsxImportOptions psxOptions;
+    auto imported = sony ? akseq::codec::psx::importSonySeq(program.value.image,
+                                                            program.value.loadVma, psxOptions)
+                         : akseq::codec::psx::importSntp(program.value.image,
+                                                         program.value.loadVma, psxOptions);
+    if (!imported.ok()) {
+      std::printf("error: PSX import: %s: %s\n", akseq::base::codeName(imported.error.code),
+                  imported.error.detail.c_str());
+      return 1;
+    }
+    const akseq::codec::psx::PsxImport& song = imported.value;
+    std::printf("family     : %s\n", song.family.c_str());
+    std::printf("game       : %s\n", song.game.c_str());
+    std::printf("sequence   : %zu model tracks, %zu notes, %.2f s at the file's tempo\n",
+                song.sequence.tracks.size(), song.sequence.noteCount, song.stats.sequenceSeconds);
+    std::printf("census     : %d source events, %d notes, %d programs, %d samples, %d sample bytes\n",
+                song.stats.sourceEvents, song.stats.notes, song.stats.programs, song.stats.samples,
+                song.stats.sampleBytes);
+    std::printf("tracks     : %d source, %d kept, %d merged into %d, %d dropped\n",
+                song.stats.sourceTracks, song.stats.keptTracks, song.stats.mergedTracks,
+                song.stats.mergedLanes, song.stats.droppedTracks);
+    std::printf("bank       : spuDest 0x%X, %zu sample bytes, %zu articulations%s\n",
+                song.bank.spuDest, song.bank.samples.size(), song.bank.articulations.size(),
+                song.bank.empty() ? " (EMPTY - would not play)" : "");
+    for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    if (arg1 == "--psx-import") return song.sequence.tracks.empty() ? 1 : 0;
+#ifndef AKSEQ_NO_CHIP
+    if (song.sequence.tracks.empty() || song.bank.empty()) {
+      std::printf("error: nothing to render (no tracks or empty bank)\n");
+      return 1;
+    }
+    const fs::path outPath = argc > 3 ? fs::path(argv[3]) : fs::path();
+    const double seconds = argc > 4 ? std::atof(argv[4]) : 45.0;
+    const unsigned rate = argc > 5 ? static_cast<unsigned>(std::atoi(argv[5])) : 44100u;
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+    std::vector<std::int16_t> stereo(frames * 2, 0);
+    {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = rate;
+      options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      options.playbackSeconds = seconds;
+      options.loop = false;
+      akseq::play::Player player(song.sequence, options);
+      constexpr std::size_t kChunk = 512;
+      std::size_t done = 0;
+      while (done < frames) {
+        const std::size_t n = std::min(kChunk, frames - done);
+        player.render(stereo.data() + done * 2, n);
+        done += n;
+      }
+    }
+    std::int32_t peak = 0;
+    double sum = 0.0;
+    for (auto sample : stereo) {
+      peak = std::max(peak, std::abs(static_cast<std::int32_t>(sample)));
+      sum += static_cast<double>(sample) * static_cast<double>(sample);
+    }
+    const double rms = stereo.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(stereo.size()));
+    std::printf("render     : %.2f s at %u Hz, peak %d, RMS %.1f\n", seconds, rate, peak, rms);
+    if (!outPath.empty()) {
+      if (!akseq::play::writeWav(outPath.string(), stereo, rate)) {
+        std::printf("error: cannot write %s\n", outPath.string().c_str());
+        return 1;
+      }
+      std::printf("wrote      : %s\n", outPath.string().c_str());
+    }
+    return rms > 1.0 ? 0 : 1;
+#else
+    std::printf("error: this build has no chip layer, so --psx-render cannot run\n");
     return 1;
 #endif
   }

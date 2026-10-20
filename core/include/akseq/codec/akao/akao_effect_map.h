@@ -25,6 +25,14 @@
 // effects that still make sound (an overlay voice folded onto its primary); none of the mapping rules in
 // docs/83 Section 5 is in that class today, so it stays zero and the tests assert it.
 //
+// LONG WRITTEN SPANS ARE EXPANDED, NOT LOST (docs/71 Section 2). The V3.x explicit-length note/tie/rest
+// forms carry one tick byte (1..256, where 0 means 256), so a model note, tie or rest whose written span
+// is longer becomes a NOTE/REST byte plus a chain of explicit-length `0xFC` ties (`0xFD` rests) whose
+// ticks sum to the span exactly. The FF9 importer's tie fold turns the chain back into ONE note of the
+// whole written span; the map reports the expansion counts in `diagnostics` and the class is NOT in
+// `dropped`. (This used to be a named drop class - "note with a duration over 256 ticks" - which was a
+// mapping bug: the target can express the span, and the PSX conversions depend on it for held notes.)
+//
 // WHAT CANNOT SURVIVE AT ALL (and is reported rather than hidden):
 //   * `0xEC`/`0xED` drum mode: the V3.x drum kit is a structure outside the sequence and this encoder
 //     writes no kit. Converted sources have their drums baked as programs, so the mode switch itself is

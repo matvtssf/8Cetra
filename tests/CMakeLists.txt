@@ -992,6 +992,43 @@ target_compile_definitions(ff9_import PRIVATE "AKSEQ_FF9_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff9_import COMMAND ff9_import)
 set_tests_properties(ff9_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE PLAYSTATION NON-AKAO INPUT DRIVERS (2026-10-20). Two music systems that are NOT AKAO and that the
+# research round measured end to end (docs/100-105):
+#   * Sony PSY-Q `libsnd` SEQ+VAB — FF5 PSX (FFAPSX/FF5 + ff5.psflib) and FF Origins FF1 (FF12PSF/1xx),
+#     docs/100/101;
+#   * the TOSE "SNTp" engine — FF6 PSX (FFAPSX/FF6 + ff6.psflib) and Chrono Trigger PSX (CTPSX, which
+#     needs the real ct.psflib beside the songs; tests say so rather than shipping a fixture), docs/102/103.
+# Both are fixture-backed and exit 3 (CTest SKIP) without their directories, like ff8_import/ff9_import.
+add_executable(ps1seq_import ps1seq_import.cpp)
+target_link_libraries(ps1seq_import PRIVATE akseq_core)
+target_compile_options(ps1seq_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ps1seq_import PRIVATE
+    "AKSEQ_FF5PSX_DIR=\"${CMAKE_SOURCE_DIR}/FFAPSX/FF5\""
+    "AKSEQ_FF1PSX_DIR=\"${CMAKE_SOURCE_DIR}/FF12PSF\"")
+add_test(NAME ps1seq_import COMMAND ps1seq_import)
+set_tests_properties(ps1seq_import PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(sntp_import sntp_import.cpp)
+target_link_libraries(sntp_import PRIVATE akseq_core)
+target_compile_options(sntp_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(sntp_import PRIVATE
+    "AKSEQ_FF6PSX_DIR=\"${CMAKE_SOURCE_DIR}/FFAPSX/FF6\""
+    "AKSEQ_CTPSX_DIR=\"${CMAKE_SOURCE_DIR}/CTPSX\"")
+add_test(NAME sntp_import COMMAND sntp_import)
+set_tests_properties(sntp_import PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE USER'S DEFAULT CONVERSION TARGET, PROVEN END TO END (docs/104 §6.3): a real FF5 PSX / FF6 PSX /
+# FF1 Origins / CT PSX document imports, the FF9 VERSION_3_2 output driver encodes it, and the project's
+# own FF9 importer reads the result back as a real FF9 document (notes, tempo, collection). This is the
+# chain the app's open-then-export path runs; the writer's own strict layout tests are v3_encode's.
+# Fixture-backed (source sets + FF9PSF absent = SKIP).
+add_executable(psx_to_ff9_conversion psx_to_ff9_conversion.cpp)
+target_link_libraries(psx_to_ff9_conversion PRIVATE akseq_core)
+target_compile_options(psx_to_ff9_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(psx_to_ff9_conversion PRIVATE "AKSEQ_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+add_test(NAME psx_to_ff9_conversion COMMAND psx_to_ff9_conversion)
+set_tests_properties(psx_to_ff9_conversion PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF7-MODEL -> FF8/FF9 EFFECT MAP (docs/83 Section 5, docs/77). Table-driven and FIXTURE-FREE: one
 # track carries one event of every class (identity, relocated, converted, explicit-length, dropped) and
 # the test asserts the reported counts, the target opcodes/operands and the exact tempo rescale. A

@@ -235,8 +235,15 @@ Rules, from `docs/77` and `docs/63`/`docs/71`:
 | `FA`–`FC` unimplemented | dropped | dropped |
 | `FD` time signature | `FE 15` | `FE 15` |
 | `FE` measure | `FE 16` | `FE 16` |
-| long notes / arbitrary durations | `F0`–`FB` explicit-length notes for anything the 11-entry table cannot express | same |
-| ties/rests | `84`–`9E` + `FC`/`FD` explicit forms | same |
+| long notes / arbitrary durations | `F0`–`FB` explicit-length notes for anything the 11-entry table cannot express; a written span **over 256 ticks is expanded into a note byte plus chained `FC` explicit-length ties** (V3's normal long-span encoding), never dropped | same |
+| ties/rests | `84`–`9E` + `FC`/`FD` explicit forms; spans over 256 ticks chain multiple `FC`/`FD` events | same |
+| note the model carries as an ABSOLUTE key (`Event::key`, every non-FF7 importer) | the note byte carries the pitch class only, so the writer derives the octave and emits the `A5` OCTAVE state command before the note when it changes (and rewrites the pitch class if the opcode disagreed) | same |
+
+The last two rows were implemented on 2026-10-20 after the PSX conversion measured both defects on the
+real FF9 driver: without the `A5` derivation every converted song played octaves low (the oracle saw
+PITCH `0x003F`), and the old "duration over 256 ticks" branch silently dropped 22 notes of FF5 PSX `101`.
+`tests/v3_encode.cpp` `[4c]` now pins the exact bytes of a model with absolute keys and 1000/300-tick
+notes, a 700-tick tie and a 1000-tick rest; the map report prints an expansion line instead of a drop.
 
 Report rules: every dropped event increments `dropped` **and** names its class and count in the report;
 "approximated" is only used where the audio can still be produced (e.g. an overlay voice folded onto the
@@ -268,8 +275,16 @@ contiguous SPU image with absolute start/loop addresses and composed ADSR regist
 writer turns it back into `0x10`-byte art records relative to a chosen `spuDest`, emits the sample payload
 at `+0x40+16*nArts`, and honours FF8's `nArts`/`startArt` limits (≤128/≤256; `docs/62` §4, `docs/72` §2).
 The **sequence encoder** writes the header, track-pointer table (`slot + relative`, no `+2` bias, per
-`docs/71` §1), track streams from the mapped events, and the instrument-set/drum offsets (0 when the
-conversion used direct `A1` arts only, which is the normal case for converted sources).
+`docs/71` §1), track streams from the mapped events, and the instrument-set/drum offsets. For FF9 the
+instrument-set offset is always non-zero (the detection predicate requires a set); what sits behind it is
+chosen by `V3EncodeOptions::instrumentSetMode`: `Empty` (the default; sixteen `0xFFFF` slot pointers, so
+an export that used direct `A1` arts stays the same output it always was), `Declared` (the caller's exact
+slots/regions, for a converter that read a source's multisample table), or `DerivePerProgram` (one
+full-range single-region slot per program the sequence names, as a strictly additive fallback — more than
+sixteen programs keep their direct arts and are counted). The FF8 overlay writes no set (`instrRel = 0`),
+as `docs/62`/`docs/85` measured. The PSX importers do not declare a set: their key splits are baked as
+`A1` programs (one articulation per used VAB tone / SNTp record), which is the same audible result on the
+V3 driver; the declared mode exists for a source reader that carries its own region table (`docs/107` §6.2).
 
 **Why this is testable without the game data in the repo:** a round-trip test writes an FF8/FF9 file for a
 synthetic `Sequence`+bank, then reads it back with `importFf8`/`importFf9` (which are in-tree and already

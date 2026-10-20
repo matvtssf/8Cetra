@@ -31,20 +31,34 @@
 //       (`driverBase[0 .. 0xF0000)`, the user's own driver + boot patch) and wraps the result in a PSF
 //       header, which is why this form is a "tail" and not a full image.
 //
-// WHAT THE WRITER DOES NOT WRITE, AND WHY THAT IS THE HONEST ANSWER FOR A CONVERTED SONG: the drum kit
-// offset is ZERO (no V3.x kit is carried) and the instrument set is ZERO for FF8. A converted source
-// (FF4/FF5/FF6/FF1-3 -> FF7 model -> here) uses direct `A1` articulations only - one articulation per
-// program, which is exactly what the canonical model holds - so there is no 16-slot key-split set to
-// write and no V3.x drum kit to carry (the FF8/FF9 importers bake drums as programs, docs/83 Section 9).
-// Both importers treat a zero offset as "no set" (`akao_ff8_import.cpp` `parseHeader`,
-// `akao_ff9_import.cpp` `parseHeader`), so the file is valid.
+// THE INSTRUMENT SET: FF8 KEEPS THE ZERO OFFSET, FF9 WRITES THE 16-SLOT SET THE CALLER ASKS FOR.
 //
-// FF9 IS THE ONE EXCEPTION, AND IT IS NOT COSMETIC: docs/69 Section 8's detection predicate requires a
-// NON-ZERO `instrRel` inside the block (all 108 measured documents have a set), so the V3_2 writer emits
-// a MINIMAL EMPTY instrument set - sixteen `0xFFFF` slot pointers, no region lists, 0x20 bytes at the end
-// of the block - and points `instrRel` at it. Semantically that is still "no instrument set", and it is
-// what makes an exported FF9 PSF re-detectable/re-importable by this project instead of falling through
-// to the FF7 decoder.
+// docs/69 Section 8's FF9 detection predicate requires a NON-ZERO `instrRel` inside the block (all 108
+// measured documents have a set), so V3_2 always writes the sixteen-slot POINTER TABLE and points
+// `instrRel` at it. What sits behind the pointers depends on `V3EncodeOptions::instrumentSetMode`:
+//
+//   * `Empty` (the default, and the pre-Phase-2 behaviour): sixteen `0xFFFF` pointers and no region
+//     lists. A song that uses direct `A1` arts exports byte-identically to before this increment.
+//   * `Declared` (`V3EncodeOptions::instrumentSet`): exactly the source's own slots and 8-byte region
+//     records. This is the Phase-2 writer increment docs/104 Section 4.5.3 describes: a VAB program is
+//     one key-split instrument whose tones carry the key ranges and one articulation each (docs/104
+//     Section 4.5.2), and the converter that read that table can now write it instead of flattening the
+//     program to one sample. A declared-but-empty set is the same empty set as `Empty`, so a caller that
+//     wants direct arts only can say so explicitly.
+//   * `DerivePerProgram`: one slot per PROGRAM THE SEQUENCE ACTUALLY NAMES (`A1`/`FE 0A`), in first-use
+//     order, each a single region covering the full 0..127 key range at that program's articulation and
+//     the articulation's own envelope (the four bytes are derived as the identity of the ADSR
+//     composition, docs/72 Section 7). This is the fallback for a bank that carries no source grouping:
+//     a well-formed instrument set instead of the empty one, strictly additive because the sequence's
+//     direct `A1` art selection is untouched. More than sixteen named programs: the first sixteen become
+//     slots and the rest keep their direct `A1` art; the count is reported in the block's diagnostics
+//     (docs/104 Section 4.5.4). It is NOT the default because it changes an export's bytes and makes a
+//     re-import see one instrument row per program; `Empty` is what keeps existing exports byte-identical.
+//
+// The drum-kit offset stays ZERO (no V3.x kit is carried; the FF8/FF9 importers bake drums as programs,
+// docs/83 Section 9). The FF8 writer keeps `instrRel = 0` as docs/83 Section 6 specifies, so a V3_1
+// overlay is byte-identical to before this increment; a declared/derived set is ignored there with a
+// diagnostic.
 //
 // `minimumBlockBytes` pads the block to the FF9 detection predicate's minimum (`blockSize >= 0x100`,
 // docs/69 Section 8) without changing what any track means.
@@ -106,6 +120,57 @@ enum class V3Form : std::uint8_t {
   Ff9TextTail = 1, // text tail from 0xF0000: sequence at 0, collection at 0x20000
 };
 
+// ---------------------------------------------------------------------------------------------------
+// THE V3_2 INSTRUMENT SET, described by the caller (docs/72 Section 3).
+//
+// WHY THIS IS A CALLER INPUT AND NOT DERIVED FROM `AkaoBank`. A VAB program (docs/100 Section 3.2) is one
+// key-split multisample: its tones carry the `[min,max]` key ranges and each tone is one articulation, so
+// the mapping to FF9's record is direct (docs/104 Section 4.5.2). That grouping lives in the SOURCE
+// reader, not in the FF7-shaped bank, whose programs are flat `(articulation, envelope)` pairs. The
+// converter that can reproduce the split therefore declares it here; a caller that cannot (or does not)
+// gets the automatic derivation the writer documents at the top of this file.
+//
+// REGIONS REFERENCE AN ARTICULATION BY INDEX into `bank.articulations`, not by absolute art id, because
+// the writer is the one that knows the collection's `startArt`: it writes `startArt + index` into the
+// record, exactly as it rewrites every `A1` operand. Indices stay valid even when the caller chooses a
+// different art window for the export.
+//
+// THE FOUR ENVELOPE FIELDS: -1 means "identity for this articulation" - the writer derives the bytes that
+// make the driver's composition (docs/72 Section 7) reproduce the articulation's own ADSR1/ADSR2 exactly,
+// so a region that declares no envelope cannot change how the sample sounds. A caller carrying source
+// region bytes passes 0..127 (attack: 0..255, bit 7 = exponential flag), sustainMode one of 0/3/5/7 and
+// releaseRate 0..31.
+struct V3InstrumentRegionSpec {
+  int articulation = 0;  // index into `bank.articulations`; the record carries `startArt + this`
+  int keyLow = 0;        // 0..127 inclusive
+  int keyHigh = 127;     // 0..127 inclusive, >= keyLow
+  int attack = -1;       // -1 = derive the identity composition from the articulation
+  int sustainRate = -1;
+  int sustainMode = -1;
+  int releaseRate = -1;
+  // The region's volume/attenuation byte (docs/79 Section 79.3.1): 0 = no scaling (unity), nonzero =
+  // raw/128 on top of the track's volume. 0 is therefore the value that cannot change the direct-art sound.
+  int volume = 0;
+};
+
+// ONE INSTRUMENT SLOT: up to 63 region records in the driver's first-match order (a 64th entry would be
+// where the format's all-zero terminator is read, so 63 is the most this writer emits).
+struct V3InstrumentSlotSpec {
+  std::vector<V3InstrumentRegionSpec> regions;
+};
+
+// THE WHOLE SET: at most sixteen slots. Slots with no regions are written as `0xFFFF` ("unused").
+struct V3InstrumentSetSpec {
+  std::vector<V3InstrumentSlotSpec> slots;
+};
+
+// WHAT THE V3_2 WRITER SHOULD PUT IN THE 16-SLOT INSTRUMENT SET (see the file header for each mode).
+enum class V3InstrumentSetMode : std::uint8_t {
+  Empty = 0,           // sixteen 0xFFFF pointers: the pre-Phase-2 bytes, and the default
+  DerivePerProgram = 1,  // one full-range single-region slot per program the sequence names (fallback)
+  Declared = 2,          // exactly `V3EncodeOptions::instrumentSet`
+};
+
 struct V3EncodeOptions {
   config::AkaoVersion version = config::AkaoVersion::V3_1;
   V3Form form = V3Form::Ff8Overlay;
@@ -125,6 +190,13 @@ struct V3EncodeOptions {
   // The sequence block is padded to at least this many bytes. The FF9 detection predicate requires
   // `blockSize >= 0x100` (docs/69 Section 8), so the default keeps a short converted song re-detectable.
   std::uint32_t minimumBlockBytes = 0x104;
+  // V3_2 ONLY: which instrument set the export carries (see `V3InstrumentSetMode`). The default keeps an
+  // export byte-identical to the pre-Phase-2 writer. `Declared` requires `instrumentSet` to be non-null;
+  // `DerivePerProgram` ignores it. When `instrumentSet` is non-null the set is treated as declared no
+  // matter what this says, so a caller cannot forget the mode. IGNORED FOR V3_1, whose overlay keeps the
+  // zero offset.
+  V3InstrumentSetMode instrumentSetMode = V3InstrumentSetMode::Empty;
+  const V3InstrumentSetSpec* instrumentSet = nullptr;
 };
 
 struct V3SequenceBlock {
@@ -132,6 +204,11 @@ struct V3SequenceBlock {
   std::uint32_t blockSize = 0;      // the u16 at +0x06: the block ends at seq + 4 + blockSize
   int tracks = 0;
   int events = 0;
+  // V3_2: what the instrument set carries. `instrumentSlots` counts slots with a non-empty region list
+  // (0 is the old empty set: sixteen pointers worth 0xFFFF, e.g. a sequence with no program changes);
+  // `instrumentRegions` counts the 8-byte region records. 0/0 for FF8, which writes no set.
+  int instrumentSlots = 0;
+  int instrumentRegions = 0;
   std::vector<std::string> diagnostics;
 };
 
@@ -160,9 +237,11 @@ struct V3Encoded {
 // Serialise a target-vocabulary sequence to a V3.x sequence block.
 //
 // `bank` (optional) supplies the program -> art-id rewrite described in the file header; pass null only
-// when the sequence's `A1` operands are already absolute art ids. Fails with `UnsupportedValue` for an
-// opcode that is not V3.x vocabulary, a branch whose destination cannot be resolved, a relative pointer
-// that does not fit its field, or a block that does not fit the u16 size field.
+// when the sequence's `A1` operands are already absolute art ids. A null bank also means the writer cannot
+// derive an instrument set (its regions name articulations), so V3_2 then writes the empty 16 x `0xFFFF`
+// set unless `options.instrumentSet` declares one. Fails with `UnsupportedValue` for an opcode that is not
+// V3.x vocabulary, a branch whose destination cannot be resolved, a relative pointer that does not fit its
+// field, a malformed/oversized instrument set, or a block that does not fit the u16 size field.
 [[nodiscard]] Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence,
                                                        const play::AkaoBank* bank,
                                                        const V3EncodeOptions& options);

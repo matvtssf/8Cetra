@@ -234,7 +234,9 @@ void testEveryClass(bool v3_2) {
   // forms (0xF0..0xFB / 0xFC / 0xFD) for exactly this, and the map must use them (converted).
   explicitEvents.push_back(makeEvent(0x00, 0, {}, 100));
   explicitEvents.push_back(makeEvent(0x84, 0, {}, 50));
-  explicitEvents.push_back(makeEvent(0x8F, 0, {}, 300));  // over 256 ticks: no representation
+  // Over the explicit byte's 256 ticks: V3.x expresses this as a chain of explicit-length rest bytes
+  // (docs/71 Section 2), so the map EXPANDS it instead of dropping it.
+  explicitEvents.push_back(makeEvent(0x8F, 0, {}, 300));
   explicitEvents.push_back(makeEvent(0xA0, 0, {}));
   tracks.push_back(makeTrack(std::move(explicitEvents)));
   const Sequence source = makeSequence(std::move(tracks));
@@ -243,23 +245,26 @@ void testEveryClass(bool v3_2) {
   const MappedSequence mapped = mapEffects(source, target, nullptr);
 
   // 18 identity = 17 in track 1 (3 notes/ties/rests, 13 shared commands, the terminator) + track 2's
-  // terminator; 9 relocated; 6 converted (4 laws + 2 explicit-length); 8 dropped; 0 approximated.
+  // terminator; 9 relocated; 7 converted (4 laws + 2 explicit-length + the expanded long rest);
+  // 7 dropped; 0 approximated.
   check(mapped.report.identity == 18,
         "identity count " + std::to_string(mapped.report.identity) + " (expected 18)");
   check(mapped.report.relocated == 9,
         "relocated count " + std::to_string(mapped.report.relocated) + " (expected 9)");
-  check(mapped.report.converted == 6,
-        "converted count " + std::to_string(mapped.report.converted) + " (expected 6)");
+  check(mapped.report.converted == 7,
+        "converted count " + std::to_string(mapped.report.converted) + " (expected 7)");
   check(mapped.report.approximated == 0,
         "approximated count " + std::to_string(mapped.report.approximated) + " (expected 0)");
-  check(mapped.report.dropped == 8,
-        "dropped count " + std::to_string(mapped.report.dropped) + " (expected 8)");
+  check(mapped.report.dropped == 7,
+        "dropped count " + std::to_string(mapped.report.dropped) + " (expected 7)");
   check(mapped.sequence.tracks.size() == 2, "two mapped tracks");
   check(mapped.sequence.trackBits == 3, "track mask is 0b11");
   std::size_t mappedEvents = 0;
   for (const Track& track : mapped.sequence.tracks) mappedEvents += track.events.size();
-  check(mappedEvents == 33,
-        "mapped event count " + std::to_string(mappedEvents) + " (expected 33 surviving events)");
+  // 33 surviving events before the long-span fix; the 300-tick rest is now two 0xFD chunks instead of
+  // a dropped event, so the count is 35.
+  check(mappedEvents == 35,
+        "mapped event count " + std::to_string(mappedEvents) + " (expected 35 surviving events)");
 
   // Each FE command carries the shape the encoder documents.
   const Event* tempo = findOpcode(mapped, 0xFE, 0x00, true);
@@ -307,6 +312,21 @@ void testEveryClass(bool v3_2) {
   check(explicitTie != nullptr && explicitTie->raw[0] == 50,
         "tie with a 50-tick written duration became FC 32");
 
+  // THE LONG REST IS EXPANDED INTO A REST CHAIN, NOT DROPPED: 300 ticks = a 256-tick chunk (byte 0)
+  // plus a 44-tick remainder, each carrying its own tick so a re-import folds them into one 300-tick
+  // rest (docs/71 Section 2's explicit-length family).
+  std::vector<const Event*> longRests;
+  for (const Event& event : mapped.sequence.tracks[1].events) {
+    if (event.opcode == 0xFD) longRests.push_back(&event);
+  }
+  check(longRests.size() == 2, "a 300-tick rest becomes two explicit-length rest chunks");
+  if (longRests.size() == 2) {
+    check(longRests[0]->raw[0] == 0, "the first rest chunk carries the 256-tick byte (0)");
+    check(longRests[1]->raw[0] == 44, "the second rest chunk carries the 44-tick remainder");
+    check(longRests[0]->tick == 0 && longRests[1]->tick == 256,
+          "the rest chunks carry their own tick (the chain costs no clock drift)");
+  }
+
   // Every dropped class is named, with its count, in the diagnostics.
   check(hasDiagnostic(mapped.report, "dropped 1 x 0xCD slur/legato off"), "0xCD named and counted");
   check(hasDiagnostic(mapped.report, "dropped 2 x 0xD0/0xD1 full-length-note mode"),
@@ -314,9 +334,11 @@ void testEveryClass(bool v3_2) {
   check(hasDiagnostic(mapped.report, "dropped 2 x 0xEC/0xED drum mode"), "drum mode named and counted");
   check(hasDiagnostic(mapped.report, "dropped 1 x 0xF4..0xF7 overlay voice"), "overlay named");
   check(hasDiagnostic(mapped.report, "dropped 1 x 0xF8/0xF9 alternate voice"), "alternate named");
-  check(hasDiagnostic(mapped.report, "dropped 1 x rest with a duration over 256 ticks"),
-        "over-long rest named");
-  check(hasDiagnostic(mapped.report, "identity=18") && hasDiagnostic(mapped.report, "dropped=8"),
+  check(hasDiagnostic(mapped.report, "expanded 0 long note(s), 0 long tie(s) and 1 long rest(s)"),
+        "the long-rest expansion is reported (not dropped)");
+  check(!hasDiagnostic(mapped.report, "over 256 ticks"),
+        "no diagnostic calls a long span unrepresentable any more");
+  check(hasDiagnostic(mapped.report, "identity=18") && hasDiagnostic(mapped.report, "dropped=7"),
         "the report ends with a summary line a UI can print");
   check(hasDiagnostic(mapped.report, "tempo rescaled by the measured divisor pair"),
         "the tempo rescale is stated in the report");

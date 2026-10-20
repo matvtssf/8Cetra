@@ -1,4 +1,5 @@
-// Akao Sequencer — the built-in INPUT drivers (FF7 native, FF8 V3_1, FF9 V3_2).
+// Akao Sequencer — the built-in INPUT drivers (FF7 native, FF8 V3_1, FF9 V3_2, and the two PlayStation
+// non-AKAO systems: Sony PSY-Q SEQ+VAB and the TOSE "SNTp" engine).
 //
 // Each adapter is a thin translation of an existing, already-tested importer into the plugin contract:
 // the point of this file is the INTERFACE, not new decoding. A third-party input driver can be written
@@ -7,6 +8,8 @@
 
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/codec/psx/sntp_import.h"
+#include "akseq/codec/psx/sony_seq_import.h"
 
 namespace akseq::driver {
 namespace {
@@ -114,12 +117,86 @@ const Ff7InputDriver kFf7;
 const Ff8InputDriver kFf8;
 const Ff9InputDriver kFf9;
 
+// ---- THE PLAYSTATION NON-AKAO SYSTEMS (docs/100-105) ---------------------------------------------
+//
+// Four driver ids for two decoders: FF5 PSX and FF Origins FF1 both read Sony's PSY-Q `libsnd`
+// SEQ+VAB pack, and FF6 PSX and Chrono Trigger PSX both read the TOSE "SNTp" engine. The id names the
+// GAME, because that is what the Song List, the output-target rule and the user's imports talk about;
+// the decoder is shared, and the game is decided structurally (the FF5 pack descriptor / the FF1
+// complete-VAB pair; the SNTp overlay address 0x80150000 vs 0x80170000), never by the file name.
+class PsxInputDriver final : public InputDriver {
+ public:
+  using DetectFn = bool (*)(std::span<const std::uint8_t>, std::uint32_t) noexcept;
+  using GameFn = std::string (*)(std::span<const std::uint8_t>, std::uint32_t) noexcept;
+  using ImportFn = base::Result<codec::psx::PsxImport> (*)(
+      std::span<const std::uint8_t>, std::uint32_t, const codec::psx::PsxImportOptions&);
+
+  PsxInputDriver(std::string_view id, std::string_view game, config::AkaoVersion version,
+                 DetectFn detect, GameFn gameOf, ImportFn import)
+      : id_(id), game_(game), version_(version), detect_(detect), gameOf_(gameOf), import_(import) {}
+
+  [[nodiscard]] std::string_view id() const noexcept override { return id_; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override { return version_; }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::PsfImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    if (bytes.kind != InputKind::PsfImage || bytes.image.size() < 0x40) return false;
+    if (!detect_(bytes.image, bytes.loadVma)) return false;
+    // The structural predicate says "some pack of this family"; the game predicate says WHICH game.
+    // An id must not claim its sibling's set, or the Song List would label FF5 PSX as FF1 Origins.
+    return gameOf_(bytes.image, bytes.loadVma) == game_;
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                const ImportOptions& options) const override {
+    codec::psx::PsxImportOptions importOptions;
+    importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
+    importOptions.maxSeconds = options.maxSeconds;
+    // The registry path has no target-driver context; keep every part (the PSX corpora are <=16 tracks,
+    // so the model ceiling is not reached either way).
+    importOptions.maxModelTracks = codec::akao::kMaxModelTracks;
+    auto imported = import_(bytes.image, bytes.loadVma, importOptions);
+    ImportedSong song;
+    if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    song.sequence = std::move(imported.value.sequence);
+    song.bank = std::move(imported.value.bank);
+    song.bankLabel = imported.value.bankLabel;
+    song.sourceDriverId = std::string(id());
+    song.report = imported.value.stats.diagnostics;
+    return {.value = std::move(song), .error = {}};
+  }
+
+ private:
+  std::string_view id_;
+  std::string_view game_;
+  config::AkaoVersion version_;
+  DetectFn detect_;
+  GameFn gameOf_;
+  ImportFn import_;
+};
+
+const PsxInputDriver kFf5Psx("ff5psx", "ff5psx", config::AkaoVersion::SonySeqVab,
+                             &codec::psx::looksLikeSonySeqImage, &codec::psx::sonySeqGameId,
+                             &codec::psx::importSonySeq);
+const PsxInputDriver kFf1Psx("ff1psx", "ff1psx", config::AkaoVersion::SonySeqVab,
+                             &codec::psx::looksLikeSonySeqImage, &codec::psx::sonySeqGameId,
+                             &codec::psx::importSonySeq);
+const PsxInputDriver kFf6Psx("ff6psx", "ff6psx", config::AkaoVersion::ToseSntp,
+                             &codec::psx::looksLikeSntpImage, &codec::psx::sntpGameId,
+                             &codec::psx::importSntp);
+const PsxInputDriver kCtPsx("ctpsx", "ctpsx", config::AkaoVersion::ToseSntp,
+                            &codec::psx::looksLikeSntpImage, &codec::psx::sntpGameId,
+                            &codec::psx::importSntp);
+
 }  // namespace
 
 std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // Order is detection order: structural PSF predicates before the FF7 decoder's general one, so the
   // FF7 predicate is never able to claim an FF8/FF9 image (it would be a wrong import, not a slow one).
-  static const InputDriver* const kInputs[] = {&kFf8, &kFf9, &kFf7};
+  // The two non-AKAO families were measured not to overlap the AKAO predicates (docs/100 §1.3,
+  // docs/102 §3.3), and they are asked after FF8/FF9 because those are the more specific AKAO shapes.
+  static const InputDriver* const kInputs[] = {&kFf8,     &kFf9,    &kFf5Psx, &kFf1Psx,
+                                               &kFf6Psx,  &kCtPsx,  &kFf7};
   return kInputs;
 }
 

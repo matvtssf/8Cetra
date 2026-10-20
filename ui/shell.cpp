@@ -30,6 +30,8 @@
 #include "akseq/loc/loc.h"
 #include "akseq/codec/akao/akao_ff8_import.h"  // the FF8 (VERSION_3_1) input driver
 #include "akseq/codec/akao/akao_ff9_import.h"  // the FF9 (VERSION_3_2) input driver
+#include "akseq/codec/psx/sntp_import.h"       // the TOSE "SNTp" input driver (FF6 PSX, CT PSX)
+#include "akseq/codec/psx/sony_seq_import.h"   // the Sony SEQ+VAB input driver (FF5 PSX, FF1 Origins)
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
 #include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
 #include "akseq/codec/nes/nes_song_names.h"  // the ROM-order song names (docs/41)
@@ -9109,7 +9111,16 @@ void MainWindow::previewPlaySong(int row) {
   // still done by opening the song, which is where the choice belongs.
   const bool isFf8 = akseq::codec::akao::looksLikeFf8Image(program.value.image);
   const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
-  if (isFf8 || isFf9) {
+  // The PlayStation non-AKAO sources preview through the SAME importers the open path runs (2026-10-20,
+  // docs/100-105), for the same reason the FF8/FF9 branch exists: a preview that used the FF7 decoder
+  // would report "no AKAO sequence header" for every FF5/FF6/CT/Origins row.
+  const bool isPsxSony = !isFf8 && !isFf9 &&
+                         akseq::codec::psx::looksLikeSonySeqImage(program.value.image,
+                                                                  program.value.loadVma);
+  const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony &&
+                         akseq::codec::psx::looksLikeSntpImage(program.value.image,
+                                                               program.value.loadVma);
+  if (isFf8 || isFf9 || isPsxSony || isPsxSntp) {
     akseq::codec::akao::Sequence sequence;
     std::shared_ptr<const akseq::play::AkaoBank> bank;
     QString importFailure;
@@ -9118,6 +9129,25 @@ void MainWindow::previewPlaySong(int row) {
       if (!imported.ok()) {
         importFailure = QStringLiteral("FF8 import: %1: %2")
                             .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                 QString::fromStdString(imported.error.detail));
+      } else {
+        sequence = std::move(imported.value.sequence);
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+    } else if (isPsxSony || isPsxSntp) {
+      // No length clamp for these two: their converted timeline is the song's own control flow (the
+      // PSF `length` tag is the player's window, applied by the Player's playbackSeconds, not by a
+      // conversion cap; docs/100 §2.6, docs/102 §4).
+      akseq::codec::psx::PsxImportOptions psxOptions;
+      auto imported = isPsxSony
+                          ? akseq::codec::psx::importSonySeq(program.value.image,
+                                                             program.value.loadVma, psxOptions)
+                          : akseq::codec::psx::importSntp(program.value.image,
+                                                          program.value.loadVma, psxOptions);
+      if (!imported.ok()) {
+        importFailure = QStringLiteral("%1 import: %2: %3")
+                            .arg(QString::fromUtf8(isPsxSony ? "ff5psx/ff1psx" : "ff6psx/ctpsx"),
+                                 QString::fromStdString(akseq::base::codeName(imported.error.code)),
                                  QString::fromStdString(imported.error.detail));
       } else {
         sequence = std::move(imported.value.sequence);
@@ -9243,9 +9273,21 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       {"ff7", "FF7PSF/101 The Prelude.minipsf"},
       {"ff8", "FF8PSF/102 Balamb Garden.psf"},
       {"ff9", "FF9PSF/105 Vivi's Theme.psf"},
+      // THE PLAYSTATION NON-AKAO FAMILIES (2026-10-20, docs/100-105). Their preview runs the same
+      // `openSong`/import path the lib module now routes, so a silent or refused preview is exactly the
+      // defect this list was written for.
+      {"ff5psx", "FFAPSX/FF5/101 Ahead on Our Way.psf"},
+      {"ff6psx", "FFAPSX/FF6/101a Opening Theme (part 1).psf"},
+      {"ff1psx", "FF12PSF/104 The Prelude.psf"},
   };
+  std::vector<DriverCase> allCases(std::begin(cases), std::end(cases));
+  // CT's set needs the real ct.psflib beside the songs (docs/105 §5: the set does not ship it); when it
+  // is there the preview is measured exactly like the other families instead of being skipped silently.
+  if (std::filesystem::exists("CTPSX/ct.psflib")) {
+    allCases.push_back({"ctpsx", "CTPSX/101 Presentiment.psf"});
+  }
 
-  for (const DriverCase& testCase : cases) {
+  for (const DriverCase& testCase : allCases) {
     QString error;
     if (!openSong(QString::fromUtf8(testCase.path), &error)) {
       out.push_back(std::string("songlist preview ") + testCase.driver + ": FAIL: could not open " +
@@ -9680,6 +9722,68 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
                                                 : "FAIL: the preview rendered silence")));
       out.push_back(line);
     }
+  }
+
+  return out;
+}
+
+std::vector<std::string> MainWindow::psxImportSelfTest() {
+  // THE PLAYSTATION NON-AKAO IMPORTS THROUGH THE REAL OPEN PATH (2026-10-20, docs/100-105).
+  //
+  // Why each assertion is here rather than in the core tests: `tests/ps1seq_import` and
+  // `tests/sntp_import` prove the DECODER, and `tests/psx_to_ff9_conversion` proves the conversion
+  // chain, but neither can prove the SHELL wiring — that the row a user clicks reaches the new driver,
+  // that the song's own sample bank becomes the playing bank, and that the session's target resolves to
+  // ff9 (the user's default-target instruction). This check opens one document per family with the same
+  // `openSong` the Song List calls and reports those facts; a line containing FAIL is a failure of the
+  // surface the user actually uses.
+  std::vector<std::string> out;
+
+  struct Case {
+    const char* id;
+    const char* path;
+  };
+  std::vector<Case> cases = {
+      {"ff5psx", "FFAPSX/FF5/101 Ahead on Our Way.psf"},
+      {"ff6psx", "FFAPSX/FF6/101a Opening Theme (part 1).psf"},
+      {"ff1psx", "FF12PSF/104 The Prelude.psf"},
+  };
+  // THE CT SET NEEDS THE REAL ct.psflib BESIDE ITS SONGS (docs/105 §5: the set does not ship it), so the
+  // case is only added when that library is actually there — and the line says SKIP, not PASS.
+  if (std::filesystem::exists("CTPSX/ct.psflib")) {
+    cases.push_back({"ctpsx", "CTPSX/101 Presentiment.psf"});
+  } else {
+    out.push_back("SKIP psx ctpsx: CTPSX/ct.psflib absent (copy the real library beside the songs)");
+  }
+
+  for (const Case& testCase : cases) {
+    if (!std::filesystem::exists(testCase.path)) {
+      out.push_back(std::string("SKIP psx ") + testCase.id + ": fixture " + testCase.path + " absent");
+      continue;
+    }
+    QString error;
+    if (!openSong(QString::fromUtf8(testCase.path), &error)) {
+      out.push_back(std::string("FAIL psx ") + testCase.id + ": open failed: " + error.toStdString());
+      continue;
+    }
+    std::size_t notes = 0;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+      }
+    }
+    const std::string target = outputTargetForLoadedSong(driverId_);
+    const bool bankInstalled = playback_.bank() != nullptr && !playback_.bank()->empty();
+    const bool sourceBankKept = loadedSourceBank_ != nullptr;
+    const bool pass = driverId_ == testCase.id && !seq_.tracks.empty() && notes > 0 &&
+                      bankInstalled && sourceBankKept && target == "ff9";
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "%s psx %s: driver=%s tracks=%zu notes=%zu bank=%s sourceBank=%s target=%s",
+                  pass ? "PASS" : "FAIL", testCase.id, driverId_.c_str(), seq_.tracks.size(), notes,
+                  bankInstalled ? "installed" : "MISSING", sourceBankKept ? "kept" : "MISSING",
+                  target.c_str());
+    out.push_back(line);
   }
 
   return out;
@@ -14710,6 +14814,28 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // (docs/69 §8, docs/74 §4). The predicate is checked after FF8's so the FF8 overlay can never be
   // mistaken for a FF9 document.
   const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
+  // THE PLAYSTATION NON-AKAO SOURCES (2026-10-20, docs/100-105). Sony PSY-Q SEQ+VAB (FF5 PSX, FF
+  // Origins FF1) and the TOSE "SNTp" engine (FF6 PSX, Chrono Trigger PSX) are neither AKAO nor each
+  // other's format, but they land in the same canonical model and convert to the same default target
+  // (ff9). Detection is structural and runs after the AKAO predicates, which cannot claim these images
+  // (they carry no AKAO header; docs/100 §1.3, docs/102 §3.3). The GAME id is decided by the decoder
+  // from the bytes themselves (the FF5 pack descriptor / FF1 complete-VAB pair; the SNTp overlay
+  // address), never by the file name.
+  const bool isPsxSony = !isFf8 && !isFf9 &&
+                         akseq::codec::psx::looksLikeSonySeqImage(program.value.image,
+                                                                  program.value.loadVma);
+  const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony &&
+                         akseq::codec::psx::looksLikeSntpImage(program.value.image,
+                                                               program.value.loadVma);
+  std::string psxSourceId;
+  if (isPsxSony) {
+    psxSourceId = akseq::codec::psx::sonySeqGameId(program.value.image, program.value.loadVma);
+    if (psxSourceId.empty()) psxSourceId = "ff5psx";
+  } else if (isPsxSntp) {
+    psxSourceId = akseq::codec::psx::sntpGameId(program.value.image, program.value.loadVma);
+    if (psxSourceId.empty()) psxSourceId = "ff6psx";
+  }
+  const bool isPsx = isPsxSony || isPsxSntp;
   // THE OUTPUT TARGET IS RESOLVED BEFORE THE IMPORT, because the importer is told how many tracks the
   // target's model may keep (docs/86): a static FF7 target gets the old 24-channel conversion, while an
   // FF8/FF9 target is a dynamic allocator with no per-track voice, so the import passes the 32-track model
@@ -14721,7 +14847,8 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // exists). It is needed exactly when the source and the target are DIFFERENT systems — a song imported by
   // the FF8 driver into the FF8 writer is already home. `sourceMatchesTarget` is that fact, and it is what
   // decides whether the modal opens; the target's allocation policy only decides the import's track shape.
-  const std::string sourceSystemId = isFf8 ? "ff8" : isFf9 ? "ff9" : "ff7";
+  const std::string sourceSystemId =
+      isFf8 ? "ff8" : isFf9 ? "ff9" : isPsx ? psxSourceId : "ff7";
   const std::string outputTarget = outputTargetForLoadedSong(sourceSystemId);
   const bool dynamicOutputTarget = outputTargetUsesDynamicAllocation(outputTarget);
   const bool sourceMatchesTarget = sourceSystemId == outputTarget;
@@ -15124,6 +15251,68 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         applyMappingAnswer(dialog.result());
       }
     }
+  } else if (isPsx) {
+    // ---- THE PLAYSTATION NON-AKAO SOURCES (docs/100-105, implemented 2026-10-20) --------------------
+    //
+    // Sony PSY-Q SEQ+VAB (FF5 PSX, FF Origins FF1) and the TOSE "SNTp" engine (FF6 PSX, Chrono Trigger
+    // PSX) decode into the same canonical FF7-shaped model every other import produces, with their own
+    // samples synthesized into the bank exactly as FF8/FF9 do it. The source image is NOT kept in
+    // `flattened_`: that member is the FF7 host image export paths build on, and these sources are not
+    // FF7 images. A real FF7 host image is found the same way the FF8/FF9 branches find one, for the
+    // paths that still need a host (instrument catalogue fallback, FF7-host export).
+    //
+    // NO MAPPING MODAL, and that is the same rule the FF8/FF9 paths follow: the modal exists to translate
+    // one music system's instruments onto ANOTHER's, and these imports are already converted into the
+    // session's model. Their default TARGET is ff9 (`config::kSourceOutputTargets`), so the conversion is
+    // the import itself; an explicit `--output-driver`/Song List target choice still wins upstream.
+    akseq::codec::psx::PsxImportOptions psxOptions;
+    psxOptions.mergeEmptyTracks = !dynamicOutputTarget;
+    psxOptions.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
+                                                    : akseq::codec::akao::kMaxTracks;
+    auto imported = isPsxSony
+                        ? akseq::codec::psx::importSonySeq(program.value.image,
+                                                           program.value.loadVma, psxOptions)
+                        : akseq::codec::psx::importSntp(program.value.image,
+                                                        program.value.loadVma, psxOptions);
+    if (!imported.ok()) {
+      if (error) {
+        *error = QStringLiteral("%1 import: %2: %3")
+                     .arg(QString::fromStdString(psxSourceId),
+                          QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                          QString::fromStdString(imported.error.detail));
+      }
+      return false;
+    }
+    seq_ = std::move(imported.value.sequence);
+    auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
+    const std::size_t programs = bank->articulationCount();
+    loadedSourceBank_ = bank;
+    importedBank = std::move(bank);
+    importedBankLabel = imported.value.bankLabel + " (" + std::to_string(seq_.tracks.size()) +
+                        " tracks, " + std::to_string(programs) + " programs)";
+    sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+        std::move(imported.value.sourceInstruments));
+    sourceProgramArtIds_ = imported.value.programArtIds;
+    driverId_ = psxSourceId;
+    // A REAL FF7 HOST IMAGE, for the export/instrument-catalogue paths exactly as the FF8/FF9 imports
+    // (same fallback order: beside the song, then the project's FF7 fixture set).
+    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
+        akseq::codec::akao::looksLikeFf9Image(flattened_)) {
+      flattened_.clear();
+      std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
+                                                          : (songFolder_ / "101 The Prelude.minipsf");
+      if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
+        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+      }
+      if (std::filesystem::exists(hostPsf)) {
+        if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+          if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+            flattened_ = std::move(hostFlat.value.image);
+          }
+        }
+      }
+    }
+    arrangedOnHostBank_ = false;
   } else {
     auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
     if (!decoded.ok()) {

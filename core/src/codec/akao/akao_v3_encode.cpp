@@ -2,6 +2,8 @@
 // the contract, the `0xFE` representation and the two container forms.
 #include "akseq/codec/akao/akao_v3_encode.h"
 
+#include "akseq/config/instrument_standard.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -264,10 +266,302 @@ void fillTrackGaps(Track& track) {
   track.endTick = cursor;
 }
 
+// ---------------------------------------------------------------------------------------------------
+// THE MODEL'S NOTES CARRY ABSOLUTE KEYS; A V3 NOTE BYTE CARRIES ONLY A PITCH CLASS. The octave comes
+// from the track's `0xA5` OCTAVE command state, and every non-FF7 importer folds the octave into
+// `Event::key` and emits no `0xA5` (the FF9 importer's `case 0xA5: octave = payload[0] & 0x0F` is what
+// reads it back, docs/71 Section 3; the FF7/FF8/PSX importers do the same). Writing such a model
+// unchanged transposes every note down by its octave - an absolute key 53 would play as pitch class 5 in
+// octave 0 - so this pass derives the state each note needs:
+//
+//   * the note opcode's pitch-class part is rewritten from `Event::key % 12` (a delta-table note keeps
+//     its duration index; an explicit-length note keeps its tick byte);
+//   * when the desired octave differs from the state in force, `A5 <octave>` is inserted immediately
+//     before the note. An explicit `0xA5` in the model still sets the state and is not duplicated when it
+//     already matches; a model note with no absolute key (`Event::key < 0`, e.g. a hand-built FF7 byte
+//     sequence) is left exactly as written.
+//
+// Commands cost no clock in the target vocabulary, so no timing changes: the inserted event carries the
+// note's own tick and a zero delta. The source note's transpose state (0xC0/0xC1) is NOT consulted: the
+// model's `Event::key` excludes transpose by convention, and the transpose commands carry across as
+// identity events, so deriving octave/pitch class from the key alone is what makes both sides agree.
+// ---------------------------------------------------------------------------------------------------
+void applyAbsoluteNoteOctaves(std::vector<Track>& tracks) {
+  for (Track& track : tracks) {
+    std::vector<Event> rewritten;
+    rewritten.reserve(track.events.size() + 16);
+    int octave = 0;  // the V3 driver's per-track state at the start of a stream (the importer assumes 0)
+    for (const Event& event : track.events) {
+      const std::uint8_t op = event.opcode;
+      if (op == 0xA5 && event.operandBytes >= 1) {
+        octave = event.raw[0] & 0x0F;
+        rewritten.push_back(event);
+        continue;
+      }
+      const bool note = op <= 0x83 || (op >= 0xF0 && op <= 0xFB);
+      if (!note || event.key < 0) {
+        rewritten.push_back(event);
+        continue;
+      }
+      const int desiredOctave = event.key / 12;
+      const int desiredPitchClass = event.key % 12;
+      if (desiredOctave != octave) {
+        Event octaveEvent;
+        octaveEvent.opcode = 0xA5;
+        octaveEvent.operandBytes = 1;
+        octaveEvent.raw[0] = static_cast<std::uint8_t>(desiredOctave & 0x0F);
+        octaveEvent.category = Category::Control;
+        octaveEvent.mnemonic = "Octave";
+        octaveEvent.tick = event.tick;
+        octaveEvent.deltaTime = 0;
+        rewritten.push_back(std::move(octaveEvent));
+        octave = desiredOctave;
+      }
+      Event noteEvent = event;
+      if (op <= 0x83) {
+        noteEvent.opcode = static_cast<std::uint8_t>(desiredPitchClass * 11 + op % 11);
+      } else {
+        noteEvent.opcode = static_cast<std::uint8_t>(0xF0 + desiredPitchClass);
+      }
+      rewritten.push_back(std::move(noteEvent));
+    }
+    track.events = std::move(rewritten);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// THE VERSION_3_2 INSTRUMENT SET (docs/72 Section 3). Layout, relative to the set's base (the value at
+// `seq + 0x30` is `base - 0x30`):
+//
+//   +0x00  16 x u16 slot pointers;   0xFFFF = unused slot
+//   +0x20  region lists; a slot whose pointer is p has its records at base + 0x20 + p, each region an
+//          8-byte record [art, keyLow, keyHigh, attack, sustainRate, sustainMode, releaseRate, volume],
+//          terminated by an all-zero 8-byte record.
+//
+// The importer's reader accepts at most 64 records per list and stops at the first all-zero one
+// (`akao_ff9_import.cpp` parseHeader), so the writer caps a slot at 63 regions - the 64th record has to be
+// the terminator it finds.
+// ---------------------------------------------------------------------------------------------------
+constexpr std::size_t kV3InstrumentSlotCount = 16;
+constexpr std::size_t kV3MaxRegionsPerSlot = 63;
+constexpr std::size_t kV3RegionRecordBytes = 8;
+constexpr std::size_t kV3SlotTableBytes = kV3InstrumentSlotCount * 2;
+
+// One region resolved against the bank: `articulation` is an INDEX and becomes `startArt + index` only
+// when the record is serialised, so the window is applied in one place (the same place the A1 rewrite is).
+struct BuiltInstrumentRegion {
+  std::size_t articulation = 0;
+  std::uint8_t keyLow = 0;
+  std::uint8_t keyHigh = 127;
+  std::uint8_t attack = 0;
+  std::uint8_t sustainRate = 0;
+  std::uint8_t sustainMode = 3;
+  std::uint8_t releaseRate = 0;
+  std::uint8_t volume = 0;
+};
+
+struct BuiltInstrumentSet {
+  std::vector<std::vector<BuiltInstrumentRegion>> slots;  // empty inner vector = unused slot
+  int namedPrograms = 0;                                  // programs the sequence names (derivation only)
+  int programsBeyondSlots = 0;                            // >16 named programs: the overflow keeps A1
+  std::vector<std::string> diagnostics;
+};
+
+// The four region bytes whose composition over an articulation's own ADSR1/ADSR2 reproduces those words
+// unchanged (docs/72 Section 7): the inverse stated in config::envelopeFromComposedRegisters. A -1 field
+// in V3InstrumentRegionSpec resolves through this, so "declare no envelope" cannot change the sound.
+std::array<std::uint8_t, 4> identityEnvelopeFor(const play::AkaoArticulation& articulation) noexcept {
+  const std::array<std::uint8_t, 8> fields = envelopeFieldsOf(articulation);
+  const config::InstrumentEnvelope envelope =
+      config::envelopeFromComposedRegisters(adsr1Word(fields), adsr2Word(fields));
+  return {static_cast<std::uint8_t>(envelope.attack), static_cast<std::uint8_t>(envelope.sustainRate),
+          static_cast<std::uint8_t>(envelope.sustainMode),
+          static_cast<std::uint8_t>(envelope.releaseRate)};
+}
+
+bool validInstrumentField(int value, int maximum) noexcept { return value >= 0 && value <= maximum; }
+
+// The programs a converted sequence actually names: 0xA1 ProgramChange, and FE 0A the same with no attack
+// (the writer rewrites both through the bank's program map, so both address a program of the model).
+std::vector<int> namedProgramsOf(const std::vector<Track>& tracks) {
+  std::vector<int> programs;
+  const auto add = [&programs](int program) {
+    if (std::find(programs.begin(), programs.end(), program) == programs.end()) {
+      programs.push_back(program);
+    }
+  };
+  for (const Track& track : tracks) {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xA1 && event.operandBytes >= 1) {
+        add(event.raw[0]);
+      } else if (event.opcode == 0xFE && event.operandBytes >= 2 && event.raw[0] == 0x0A) {
+        add(event.raw[1]);
+      }
+    }
+  }
+  return programs;
+}
+
+Result<BuiltInstrumentSet> buildDeclaredInstrumentSet(const V3InstrumentSetSpec& spec,
+                                                      const play::AkaoBank& bank) {
+  if (spec.slots.size() > kV3InstrumentSlotCount) {
+    return fail<BuiltInstrumentSet>(
+        Code::UnsupportedValue,
+        "the declared instrument set has " + std::to_string(spec.slots.size()) +
+            " slots, but VERSION_3_2 has sixteen");
+  }
+  BuiltInstrumentSet set;
+  set.slots.resize(spec.slots.size());
+  for (std::size_t slot = 0; slot < spec.slots.size(); ++slot) {
+    const V3InstrumentSlotSpec& declared = spec.slots[slot];
+    const std::string where = "instrument slot " + std::to_string(slot);
+    if (declared.regions.size() > kV3MaxRegionsPerSlot) {
+      return fail<BuiltInstrumentSet>(
+          Code::UnsupportedValue,
+          where + " declares " + std::to_string(declared.regions.size()) + " regions; at most " +
+              std::to_string(kV3MaxRegionsPerSlot) +
+              " fit (the 64th record of a list is the format's terminator)");
+    }
+    std::vector<BuiltInstrumentRegion>& regions = set.slots[slot];
+    regions.reserve(declared.regions.size());
+    for (std::size_t index = 0; index < declared.regions.size(); ++index) {
+      const V3InstrumentRegionSpec& region = declared.regions[index];
+      const std::string record = where + " region " + std::to_string(index);
+      if (region.articulation < 0 ||
+          static_cast<std::size_t>(region.articulation) >= bank.articulations.size()) {
+        return fail<BuiltInstrumentSet>(
+            Code::UnsupportedValue,
+            record + " names articulation " + std::to_string(region.articulation) + ", but the bank has " +
+                std::to_string(bank.articulations.size()));
+      }
+      if (!validInstrumentField(region.keyLow, 127) || !validInstrumentField(region.keyHigh, 127) ||
+          region.keyLow > region.keyHigh) {
+        return fail<BuiltInstrumentSet>(
+            Code::UnsupportedValue,
+            record + " has key range " + std::to_string(region.keyLow) + ".." +
+                std::to_string(region.keyHigh) + " (expected 0..127 with low<=high)");
+      }
+      if (region.volume < 0 || region.volume > config::kInstrumentVolumeMax) {
+        return fail<BuiltInstrumentSet>(
+            Code::UnsupportedValue,
+            record + " has volume " + std::to_string(region.volume) + " (expected 0.." +
+                std::to_string(config::kInstrumentVolumeMax) + ")");
+      }
+      const std::array<std::uint8_t, 4> identity =
+          identityEnvelopeFor(bank.articulations[static_cast<std::size_t>(region.articulation)]);
+      const int attack = region.attack < 0 ? identity[0] : region.attack;
+      const int sustainRate = region.sustainRate < 0 ? identity[1] : region.sustainRate;
+      const int sustainMode = region.sustainMode < 0 ? identity[2] : region.sustainMode;
+      const int releaseRate = region.releaseRate < 0 ? identity[3] : region.releaseRate;
+      if (!validInstrumentField(attack, 255) || !validInstrumentField(sustainRate, 127) ||
+          !validInstrumentField(releaseRate, 31) ||
+          (sustainMode != 0 && sustainMode != 3 && sustainMode != 5 && sustainMode != 7)) {
+        return fail<BuiltInstrumentSet>(
+            Code::UnsupportedValue,
+            record + " has an out-of-range envelope (attack 0..255 with bit 7 = exponential, sustainRate "
+                     "0..127, sustainMode 0/3/5/7, releaseRate 0..31)");
+      }
+      BuiltInstrumentRegion built;
+      built.articulation = static_cast<std::size_t>(region.articulation);
+      built.keyLow = static_cast<std::uint8_t>(region.keyLow);
+      built.keyHigh = static_cast<std::uint8_t>(region.keyHigh);
+      built.attack = static_cast<std::uint8_t>(attack);
+      built.sustainRate = static_cast<std::uint8_t>(sustainRate);
+      built.sustainMode = static_cast<std::uint8_t>(sustainMode);
+      built.releaseRate = static_cast<std::uint8_t>(releaseRate);
+      built.volume = static_cast<std::uint8_t>(region.volume);
+      regions.push_back(built);
+    }
+  }
+  return Result<BuiltInstrumentSet>{.value = std::move(set), .error = {}};
+}
+
+// THE FALLBACK, used when the caller declares no set: one slot per program the sequence names, in
+// first-use order, each a single full-range region at that program's articulation. This is a well-formed
+// instrument set (the target's own shape) and it is additive - the direct `A1` selection is untouched - so
+// it is a strict improvement over the old empty set without changing what the song sounds like.
+BuiltInstrumentSet deriveInstrumentSet(const std::vector<Track>& tracks, const play::AkaoBank& bank) {
+  BuiltInstrumentSet set;
+  if (bank.articulations.empty()) return set;
+  const std::vector<int> programs = namedProgramsOf(tracks);
+  set.namedPrograms = static_cast<int>(programs.size());
+  const std::size_t slotCount = std::min(programs.size(), kV3InstrumentSlotCount);
+  set.programsBeyondSlots = static_cast<int>(programs.size() - slotCount);
+  for (std::size_t slot = 0; slot < slotCount; ++slot) {
+    const std::size_t articulation = articulationForProgramLocal(bank, programs[slot]);
+    BuiltInstrumentRegion region;
+    region.articulation = articulation;
+    const std::array<std::uint8_t, 4> identity = identityEnvelopeFor(bank.articulations[articulation]);
+    region.attack = identity[0];
+    region.sustainRate = identity[1];
+    region.sustainMode = identity[2];
+    region.releaseRate = identity[3];
+    region.volume = config::kInstrumentVolumeUnity;  // 0 = no scaling (docs/79 Section 79.3.1)
+    set.slots.push_back(std::vector<BuiltInstrumentRegion>{region});
+  }
+  if (set.programsBeyondSlots > 0) {
+    set.diagnostics.push_back(
+        std::to_string(set.programsBeyondSlots) +
+        " more program(s) than the sixteen instrument slots; they keep their direct A1 art selection "
+        "(docs/104 Section 4.5.4)");
+  }
+  return set;
+}
+
+// The set's bytes: the 16-pointer table plus every non-empty slot's region list, exactly as docs/72
+// Section 3 lays them out. `startArt` is applied here, the one place the writer turns an articulation
+// index into the absolute id a record carries.
+Result<std::vector<std::uint8_t>> serialiseInstrumentSet(const BuiltInstrumentSet& set,
+                                                         const V3EncodeOptions& options,
+                                                         std::size_t articulationCount) {
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(kV3SlotTableBytes + set.slots.size() * 4 * kV3RegionRecordBytes);
+  for (std::size_t slot = 0; slot < kV3InstrumentSlotCount; ++slot) {
+    appendU16(bytes, 0xFFFF);
+  }
+  std::size_t listCursor = 0;  // relative to base + 0x20, which is where the first list starts
+  for (std::size_t slot = 0; slot < set.slots.size(); ++slot) {
+    const std::vector<BuiltInstrumentRegion>& regions = set.slots[slot];
+    if (regions.empty()) continue;  // unused: stays 0xFFFF
+    if (listCursor > 0xFFFFu) {
+      return fail<std::vector<std::uint8_t>>(Code::UnsupportedValue,
+                                             "the instrument set's region lists pass the 16-bit slot pointer");
+    }
+    putU16(bytes, slot * 2, static_cast<std::uint16_t>(listCursor));
+    for (const BuiltInstrumentRegion& region : regions) {
+      if (region.articulation >= articulationCount) {
+        return fail<std::vector<std::uint8_t>>(
+            Code::UnsupportedValue, "an instrument region names an articulation the bank does not hold");
+      }
+      const std::uint64_t art = static_cast<std::uint64_t>(options.startArt) + region.articulation;
+      if (art > 0xFFu) {
+        return fail<std::vector<std::uint8_t>>(
+            Code::UnsupportedValue,
+            "an instrument region's art id " + std::to_string(art) +
+                " does not fit the record's one-byte field (startArt " +
+                std::to_string(options.startArt) + " + articulation " + std::to_string(region.articulation) +
+                ")");
+      }
+      bytes.push_back(static_cast<std::uint8_t>(art));
+      bytes.push_back(region.keyLow);
+      bytes.push_back(region.keyHigh);
+      bytes.push_back(region.attack);
+      bytes.push_back(region.sustainRate);
+      bytes.push_back(region.sustainMode);
+      bytes.push_back(region.releaseRate);
+      bytes.push_back(region.volume);
+    }
+    for (std::size_t i = 0; i < kV3RegionRecordBytes; ++i) bytes.push_back(0);  // terminator
+    listCursor += regions.size() * kV3RegionRecordBytes + kV3RegionRecordBytes;
+  }
+  return Result<std::vector<std::uint8_t>>{.value = std::move(bytes), .error = {}};
+}
+
 }  // namespace
 
 Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::AkaoBank* bank,
-                                         const V3EncodeOptions& options) {  V3SequenceBlock block;
+                                         const V3EncodeOptions& options) {
+  V3SequenceBlock block;
   if (options.version != AkaoVersion::V3_1 && options.version != AkaoVersion::V3_2) {
     return fail<V3SequenceBlock>(Code::UnsupportedValue,
                                  "the V3 sequence writer needs VERSION_3_1 or VERSION_3_2, not " +
@@ -293,6 +587,9 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
   // track's final tick) after filling the clock; appending one here too would leave two terminators and
   // would let a gap-collapsed stream through unchanged.
   std::vector<Track> tracks = sequence.tracks;
+  // ABSOLUTE KEYS BECOME `A5` OCTAVE STATE + PITCH-CLASS NOTE BYTES FIRST, and this includes the note
+  // byte of a long-span expansion (the chained 0xFC ties carry no pitch). See the helper's comment.
+  applyAbsoluteNoteOctaves(tracks);
   for (std::size_t t = 0; t < tracks.size(); ++t) {
     fillTrackGaps(tracks[t]);
     eventCount = eventCount + 1;  // the appended END
@@ -343,18 +640,59 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
       cursor += static_cast<std::uint32_t>(bytes);
     }
   }
-  // THE FF9 INSTRUMENT-SET FIELD CANNOT BE ZERO. The project's own FF9 detection predicate requires a
-  // non-zero `instrRel` whose target lies inside the block (docs/69 Section 8; every one of the 108
-  // documents has a set). A converted song uses direct `A1` arts only, so FF9 gets a MINIMAL EMPTY set:
-  // sixteen 0xFFFF slot pointers and no region lists — semantically "no instrument set", structurally a
-  // valid one. FF8's header has no such requirement and six retail songs carry no set at all, so V3_1
-  // keeps the zero docs/83 Section 6 specifies.
+  // THE FF9 INSTRUMENT SET. The detection predicate requires a non-zero `instrRel` whose target lies
+  // inside the block (docs/69 Section 8; every one of the 108 documents has a set). V3_2 therefore always
+  // writes the sixteen-slot pointer table, and what sits behind it is either the caller's declared set or
+  // the per-program derivation described in `deriveInstrumentSet` (docs/104 Section 4.5.3 Phase 2). The
+  // FF8 header has no such requirement and six retail songs carry no set at all, so V3_1 keeps the zero
+  // docs/83 Section 6 specifies.
   std::uint32_t instrRel = 0;
   std::uint32_t instrOffset = 0;
+  std::vector<std::uint8_t> instrumentSetBytes;
   if (options.version == AkaoVersion::V3_2) {
+    if (options.instrumentSet == nullptr &&
+        options.instrumentSetMode == V3InstrumentSetMode::Declared) {
+      return fail<V3SequenceBlock>(
+          Code::UnsupportedValue,
+          "instrumentSetMode is Declared but no instrument set was supplied to the writer");
+    }
+    const bool declared = options.instrumentSet != nullptr;
+    const bool derive =
+        !declared && options.instrumentSetMode == V3InstrumentSetMode::DerivePerProgram;
+    BuiltInstrumentSet built;
+    if (declared) {
+      if (bank == nullptr) {
+        return fail<V3SequenceBlock>(
+            Code::UnsupportedValue,
+            "an instrument set names bank articulations, but no bank was supplied to the writer");
+      }
+      auto declaredSet = buildDeclaredInstrumentSet(*options.instrumentSet, *bank);
+      if (!declaredSet.ok()) {
+        return fail<V3SequenceBlock>(declaredSet.error.code, declaredSet.error.detail);
+      }
+      built = std::move(declaredSet.value);
+    } else if (derive && bank != nullptr) {
+      built = deriveInstrumentSet(tracks, *bank);
+    }
+    const std::size_t articulationCount = bank != nullptr ? bank->articulations.size() : 0;
+    auto serialised = serialiseInstrumentSet(built, options, articulationCount);
+    if (!serialised.ok()) {
+      return fail<V3SequenceBlock>(serialised.error.code, serialised.error.detail);
+    }
+    instrumentSetBytes = std::move(serialised.value);
+    for (std::size_t slot = 0; slot < built.slots.size(); ++slot) {
+      if (built.slots[slot].empty()) continue;
+      ++block.instrumentSlots;
+      block.instrumentRegions += static_cast<int>(built.slots[slot].size());
+    }
+    for (std::string& line : built.diagnostics) block.diagnostics.push_back(std::move(line));
     instrOffset = cursor;
     instrRel = instrOffset - 0x30;
-    cursor += 0x20;
+    cursor += static_cast<std::uint32_t>(instrumentSetBytes.size());
+  } else if (options.instrumentSet != nullptr ||
+             options.instrumentSetMode != V3InstrumentSetMode::Empty) {
+    block.diagnostics.push_back(
+        "the FF8 overlay carries no instrument set; the V3_2 instrument-set request was ignored");
   }
   const std::uint32_t minimum = std::max(options.minimumBlockBytes, 4u);
   std::uint32_t total = std::max(cursor, minimum);
@@ -409,9 +747,7 @@ Result<V3SequenceBlock> encodeV3Sequence(const Sequence& sequence, const play::A
   putU32(block.bytes, 0x38, 0);
   putU32(block.bytes, 0x3C, 0);
   if (instrOffset != 0) {
-    for (std::uint32_t slot = 0; slot < 16; ++slot) {
-      putU16(block.bytes, instrOffset + slot * 2, 0xFFFF);
-    }
+    std::copy(instrumentSetBytes.begin(), instrumentSetBytes.end(), block.bytes.begin() + instrOffset);
   }
   for (std::size_t t = 0; t < tracks.size(); ++t) {
     const std::uint32_t slot = kV3TrackTableOffset + static_cast<std::uint32_t>(t) * 2;

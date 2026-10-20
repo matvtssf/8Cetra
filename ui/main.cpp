@@ -127,6 +127,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-dividers")) ||
                         parser.isSet(QStringLiteral("selftest-nes-import")) ||
                         parser.isSet(QStringLiteral("selftest-songlist-preview")) ||
+                        parser.isSet(opts.psxImportTestOption) ||
                         parser.isSet(QStringLiteral("selftest-convert")) ||
                         parser.isSet(QStringLiteral("convert-original")) ||
                         parser.isSet(opts.consolidateToOption) ||
@@ -505,6 +506,22 @@ int main(int argc, char** argv) {
     QTimer::singleShot(800, &window, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.songListPreviewSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  if (parser.isSet(opts.psxImportTestOption)) {
+    // THE PLAYSTATION NON-AKAO INPUT DRIVERS THROUGH THE REAL OPEN PATH (2026-10-20, docs/100-105). One
+    // document per family, opened by `openSong` the way a Song List click opens it; the check asserts the
+    // session state an import has to establish (driver id, notes, the song's own sample bank, the default
+    // ff9 output target), not merely that a decoder returned something.
+    QTimer::singleShot(800, &window, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.psxImportSelfTest()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("%s\n", line.c_str());
       }

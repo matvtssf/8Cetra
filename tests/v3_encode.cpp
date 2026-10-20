@@ -16,6 +16,14 @@
 //       keys, programs, tempo and sample payload must survive;
 //   [4] FF9 STRUCTURAL + ROUND TRIP, fixture-free: the text tail is built (sequence at tail 0,
 //       collection at tail 0x20000), prefixed with a zero base, and imported with `importFf9`;
+//  [4b] FF9 INSTRUMENT SET (the Phase-2 writer increment, docs/104 Section 4.5.3): a declared two-slot
+//       key-split set is asserted byte for byte at docs/72 Section 3's offsets, read back through the
+//       FF9 importer's own instrument-set reader, and the per-program fallback is checked to leave the
+//       direct-art sequence bytes identical. The default (no declared set) stays byte-identical to the
+//       pre-Phase-2 empty set;
+//  [4c] LONG SPANS + ABSOLUTE KEYS: a 1000-tick note/rest, a 300-tick note and a 700-tick tie become
+//       NOT+TIE / REST chains through the real map + encoder (no drops), and absolute model keys with no
+//       0xA5 get the octave derived, so the export re-imports with keys 53/60/74 instead of 5/0/2;
 //   [5] NEGATIVE CASES: a NES-source model, a missing bank and a missing/short driver base are refused
 //       before an export is attempted;
 //   [6] FIXTURE-BACKED, exits 3 (CTest SKIP) without the fixture sets: the same round trip on the USER'S
@@ -31,6 +39,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/config/driver.h"
+#include "akseq/config/instrument_standard.h"
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/psf/psf_file.h"
@@ -517,6 +526,429 @@ void testFf9RoundTrip() {
 // ==================================================================================================
 // [5] refusals
 // ==================================================================================================
+// [4b] FF9 instrument set: declared slots/regions, the per-program fallback, and the importer's reader
+// ==================================================================================================
+// THE PHASE-2 WRITER INCREMENT (docs/104 Section 4.5.3). The set lives at `seq + 0x30 + instrRel`:
+// sixteen u16 slot pointers (0xFFFF = unused), then, at `base + 0x20 + pointer`, 8-byte region records
+// `[art, keyLow, keyHigh, attack, sustainRate, sustainMode, releaseRate, volume]` ended by an all-zero
+// record (docs/72 Section 3). These checks assert those bytes at those offsets and then let the FF9
+// importer's OWN reader decode the same table (`Ff9Import::sourceInstruments`, built by
+// `buildSourceInstruments`), so the writer and reader cannot drift apart.
+void testFf9InstrumentSet() {
+  std::printf("[4b] FF9 instrument set: declared slots/regions and the per-program fallback\n");
+  const Sequence song = makeConvertedSong();
+  const AkaoBank bank = makeBank();
+  const std::vector<std::uint8_t> base(0xF0000, 0);
+
+  using akseq::codec::akao::V3EncodeOptions;
+  using akseq::codec::akao::V3Form;
+  using akseq::codec::akao::V3InstrumentRegionSpec;
+  using akseq::codec::akao::V3InstrumentSetMode;
+  using akseq::codec::akao::V3InstrumentSetSpec;
+  using akseq::codec::akao::V3InstrumentSlotSpec;
+
+  V3EncodeOptions options;
+  options.version = AkaoVersion::V3_2;
+  options.form = V3Form::Ff9TextTail;
+  options.sequenceId = 7;
+  options.reverbType = 4;
+  options.collectionId = 0;
+  options.spuDest = 0x3100;
+  options.startArt = 0;
+  options.masterVolume = 127;
+
+  // The identity envelope the writer must derive for a region whose fields are left at -1: the four
+  // bytes whose composition over the articulation's ADSR1/ADSR2 reproduces those words unchanged.
+  const auto identityEnvelope = [&bank](std::size_t articulation) {
+    const std::array<std::uint8_t, 8> fields = bank.articulations[articulation].adsrFields;
+    return akseq::config::envelopeFromComposedRegisters(expectedAdsr1(fields), expectedAdsr2(fields));
+  };
+
+  // A DECLARED TWO-SLOT SET: slot 0 is a key-split instrument (two regions split at key 60, a real
+  // per-region envelope and a volume); slot 1 is one full-range region with the writer-derived identity
+  // envelope.
+  V3InstrumentSetSpec spec;
+  V3InstrumentSlotSpec slot0;
+  V3InstrumentRegionSpec lowRegion;
+  lowRegion.articulation = 0;
+  lowRegion.keyLow = 0;
+  lowRegion.keyHigh = 59;
+  lowRegion.attack = 0x0A;
+  lowRegion.sustainRate = 0x30;
+  lowRegion.sustainMode = 3;
+  lowRegion.releaseRate = 0x05;
+  lowRegion.volume = 100;
+  V3InstrumentRegionSpec highRegion;
+  highRegion.articulation = 1;
+  highRegion.keyLow = 60;
+  highRegion.keyHigh = 127;  // envelope fields stay -1: derived identity
+  slot0.regions.push_back(lowRegion);
+  slot0.regions.push_back(highRegion);
+  spec.slots.push_back(slot0);
+  V3InstrumentSlotSpec slot1;
+  V3InstrumentRegionSpec fullRange;
+  fullRange.articulation = 0;
+  slot1.regions.push_back(fullRange);
+  spec.slots.push_back(slot1);
+
+  options.instrumentSet = &spec;
+  auto encoded = akseq::codec::akao::encodeV3Song(song, bank, options);
+  check(encoded.ok(), "a declared two-slot instrument set encodes" +
+                          std::string(encoded.ok() ? "" : ": " + encoded.error.detail));
+  if (encoded.ok()) {
+    const auto& block = encoded.value.sequence;
+    check(block.instrumentSlots == 2, "the declared set reports two used slots");
+    check(block.instrumentRegions == 3, "the declared set reports three region records");
+    const std::uint16_t blockSize = le16(block.bytes.data() + 0x06);
+    const std::uint32_t instrRel = le32(block.bytes.data() + 0x30);
+    const std::uint32_t instr = 0x30 + instrRel;
+    check(instrRel != 0, "the declared set's instrRel is non-zero (docs/69 Section 8)");
+    check(instr + 0x20 <= 4u + blockSize, "the declared set starts inside the sequence block");
+    // slot0: two records + terminator (24 bytes); slot1: one record + terminator (16 bytes)
+    const std::size_t baseListAt = static_cast<std::size_t>(instr) + 0x20;
+    check(baseListAt + 24 + 16 <= block.bytes.size(), "the declared set's region lists fit the block");
+    if (baseListAt + 24 + 16 <= block.bytes.size()) {
+      const std::uint8_t* slots = block.bytes.data() + instr;
+      check(le16(slots + 0) == 0, "slot 0's region list starts at base+0x20 (pointer 0)");
+      check(le16(slots + 2) == 24, "slot 1's list follows slot 0's two records and terminator (pointer 24)");
+      bool unused = true;
+      for (int slot = 2; slot < 16; ++slot) unused = unused && le16(slots + slot * 2) == 0xFFFF;
+      check(unused, "slots 2..15 are 0xFFFF (unused)");
+      const std::uint8_t* record = block.bytes.data() + baseListAt;
+      check(record[0] == 0 && record[1] == 0 && record[2] == 59,
+            "slot 0 region 0 is [art 0, keys 0..59]");
+      check(record[3] == 0x0A && record[4] == 0x30 && record[5] == 3 && record[6] == 5 &&
+                record[7] == 100,
+            "slot 0 region 0 carries the declared envelope and volume byte for byte");
+      const auto env1 = identityEnvelope(1);
+      check(record[8] == 1 && record[9] == 60 && record[10] == 127,
+            "slot 0 region 1 is [art 1, keys 60..127]");
+      check(record[11] == env1.attack && record[12] == env1.sustainRate &&
+                record[13] == env1.sustainMode && record[14] == env1.releaseRate && record[15] == 0,
+            "the -1 envelope became art 1's composition identity and volume 0 (unity)");
+      bool terminator = true;
+      for (int i = 0; i < 8; ++i) terminator = terminator && record[16 + i] == 0;
+      check(terminator, "slot 0's region list is ended by an all-zero record");
+      const std::uint8_t* second = record + 24;
+      const auto env0 = identityEnvelope(0);
+      check(second[0] == 0 && second[1] == 0 && second[2] == 127 && second[3] == env0.attack &&
+                second[4] == env0.sustainRate && second[5] == env0.sustainMode &&
+                second[6] == env0.releaseRate && second[7] == 0,
+            "slot 1's full-range region carries [art 0, keys 0..127] and art 0's identity envelope");
+      bool secondTerminator = true;
+      for (int i = 0; i < 8; ++i) secondTerminator = secondTerminator && second[8 + i] == 0;
+      check(secondTerminator, "slot 1's region list is ended by an all-zero record");
+    }
+
+    // THE IMPORTER'S OWN READER decodes the table back: slot rows with their regions, arts, key ranges,
+    // envelope bytes and volume.
+    std::vector<std::uint8_t> image = base;
+    image.insert(image.end(), encoded.value.bytes.begin(), encoded.value.bytes.end());
+    auto imported = akseq::codec::akao::importFf9(image, 0x80010000);
+    check(imported.ok(), "the declared-set export imports with importFf9" +
+                             std::string(imported.ok() ? "" : ": " + imported.error.detail));
+    if (imported.ok()) {
+      const auto& source = imported.value.sourceInstruments;
+      check(source.hasInstrumentSet, "the importer's reader sees an instrument set");
+      const auto findSlot = [&source](int slot) -> const akseq::codec::akao::SourceInstrument* {
+        for (const auto& instrument : source.instruments) {
+          if (instrument.row == slot && !instrument.drumKit) return &instrument;
+        }
+        return nullptr;
+      };
+      const auto* row0 = findSlot(0);
+      const auto* row1 = findSlot(1);
+      check(row0 != nullptr, "slot 0 is a row in the importer's source instruments");
+      check(row1 != nullptr, "slot 1 is a row in the importer's source instruments");
+      if (row0 != nullptr) {
+        check(row0->regions.size() == 2, "slot 0 reads back two key-split regions");
+        if (row0->regions.size() == 2) {
+          const auto& first = row0->regions[0];
+          check(first.art == 0 && first.keyLow == 0 && first.keyHigh == 59 && first.attack == 0x0A &&
+                    first.sustainRate == 0x30 && first.sustainMode == 3 && first.releaseRate == 5 &&
+                    first.volume == 100,
+                "slot 0 region 0 round-trips field for field");
+          const auto& second = row0->regions[1];
+          const auto env = identityEnvelope(1);
+          check(second.art == 1 && second.keyLow == 60 && second.keyHigh == 127 &&
+                    second.attack == env.attack && second.sustainRate == env.sustainRate &&
+                    second.sustainMode == env.sustainMode && second.releaseRate == env.releaseRate &&
+                    second.volume == 0,
+                "slot 0 region 1 round-trips with the identity envelope");
+        }
+      }
+      if (row1 != nullptr) {
+        check(row1->regions.size() == 1, "slot 1 reads back one full-range region");
+      }
+      // AND THE NOTES STILL USE THEIR DIRECT A1 ARTS: the set is additive, not a rewrite.
+      check(imported.value.stats.notes == 3, "the declared-set export still converts three notes");
+      check(imported.value.stats.directArtNotes >= 3,
+            "the declared-set export's notes are still direct-articulation notes");
+    }
+  }
+
+  // THE PER-PROGRAM FALLBACK (`DerivePerProgram`): one full-range slot per program the sequence names,
+  // in first-use order, no declared spec.
+  options.instrumentSet = nullptr;
+  options.instrumentSetMode = V3InstrumentSetMode::DerivePerProgram;
+  auto derived = akseq::codec::akao::encodeV3Song(song, bank, options);
+  check(derived.ok(), "the per-program fallback encodes" +
+                          std::string(derived.ok() ? "" : ": " + derived.error.detail));
+  if (derived.ok()) {
+    const auto& block = derived.value.sequence;
+    check(block.instrumentSlots == 2, "the fallback derives one slot per named program (two)");
+    check(block.instrumentRegions == 2, "the fallback's slots each carry one region");
+    const std::uint32_t instr = 0x30 + le32(block.bytes.data() + 0x30);
+    check(instr + 0x20 + 2 * 16 <= block.bytes.size(), "the fallback's regions fit the block");
+    if (instr + 0x20 + 2 * 16 <= block.bytes.size()) {
+      const std::uint8_t* slots = block.bytes.data() + instr;
+      check(le16(slots + 0) == 0 && le16(slots + 2) == 16,
+            "the fallback's slot lists are contiguous (pointers 0 and 16)");
+      const std::uint8_t* records = block.bytes.data() + instr + 0x20;
+      const auto env0 = identityEnvelope(0);
+      const auto env1 = identityEnvelope(1);
+      check(records[0] == 0 && records[1] == 0 && records[2] == 127 && records[3] == env0.attack &&
+                records[4] == env0.sustainRate && records[5] == env0.sustainMode &&
+                records[6] == env0.releaseRate && records[7] == 0,
+            "program 0's fallback region is [art 0, keys 0..127] with art 0's identity envelope");
+      check(records[8] == 0 && records[9] == 0 && records[10] == 0 && records[11] == 0 &&
+                records[12] == 0 && records[13] == 0 && records[14] == 0 && records[15] == 0,
+            "program 0's fallback region is ended by an all-zero record");
+      const std::uint8_t* secondRecord = records + 16;  // slot 1's list starts at pointer 16
+      check(secondRecord[0] == 1 && secondRecord[1] == 0 && secondRecord[2] == 127 &&
+                secondRecord[3] == env1.attack && secondRecord[4] == env1.sustainRate &&
+                secondRecord[5] == env1.sustainMode && secondRecord[6] == env1.releaseRate &&
+                secondRecord[7] == 0,
+            "program 1's fallback region is [art 1, keys 0..127] with art 1's identity envelope");
+    }
+    // THE DIRECT-ART PATH IS UNCHANGED: the header, track table and streams (everything before the set)
+    // are byte-identical to the default `Empty` encoding, so only the set itself is new.
+    V3EncodeOptions emptyOptions = options;
+    emptyOptions.instrumentSetMode = V3InstrumentSetMode::Empty;
+    auto emptyEncoded = akseq::codec::akao::encodeV3Song(song, bank, emptyOptions);
+    check(emptyEncoded.ok(), "the default (empty-set) encoding still succeeds");
+    if (emptyEncoded.ok()) {
+      const std::uint32_t emptyInstr = 0x30 + le32(emptyEncoded.value.sequence.bytes.data() + 0x30);
+      check(emptyInstr == instr, "the fallback adds no bytes before the instrument set");
+      check(std::memcmp(emptyEncoded.value.sequence.bytes.data(), block.bytes.data(), instr) == 0,
+            "the direct-art sequence (header, track table, streams) is byte-identical with and without "
+            "the fallback set");
+      check(emptyEncoded.value.sequence.instrumentSlots == 0,
+            "the default set has no used slots (the pre-Phase-2 bytes)");
+    }
+  }
+
+  // NO REGIONS DECLARED: a declared-but-empty set writes exactly the old bytes - this is how a caller
+  // that wants direct arts only opts out of any derivation.
+  V3EncodeOptions defaultOptions = options;
+  defaultOptions.instrumentSet = nullptr;
+  defaultOptions.instrumentSetMode = V3InstrumentSetMode::Empty;
+  auto defaultEncoded = akseq::codec::akao::encodeV3Song(song, bank, defaultOptions);
+  V3InstrumentSetSpec emptySpec;
+  V3EncodeOptions declaredEmptyOptions = defaultOptions;
+  declaredEmptyOptions.instrumentSet = &emptySpec;
+  auto declaredEmptyEncoded = akseq::codec::akao::encodeV3Song(song, bank, declaredEmptyOptions);
+  check(defaultEncoded.ok() && declaredEmptyEncoded.ok(),
+        "the empty-set encodings both succeed");
+  if (defaultEncoded.ok() && declaredEmptyEncoded.ok()) {
+    check(declaredEmptyEncoded.value.bytes == defaultEncoded.value.bytes,
+          "a declared-but-empty instrument set is byte-identical to the default empty set");
+  }
+
+  // FF8 HAS NO SET: the same declared set is ignored for VERSION_3_1 and `instrRel` stays zero.
+  V3EncodeOptions ff8Options = options;
+  ff8Options.version = AkaoVersion::V3_1;
+  ff8Options.form = V3Form::Ff8Overlay;
+  auto ff8Encoded = akseq::codec::akao::encodeV3Song(song, bank, ff8Options);
+  check(ff8Encoded.ok(), "the FF8 overlay still encodes when a V3_2 set is declared");
+  if (ff8Encoded.ok()) {
+    check(le32(ff8Encoded.value.sequence.bytes.data() + 0x30) == 0,
+          "the FF8 overlay's instrument-set offset stays 0 (docs/83 Section 6)");
+    check(!ff8Encoded.value.sequence.diagnostics.empty(),
+          "the ignored V3_2 instrument set is reported");
+  }
+}
+
+// ==================================================================================================
+// [4c] LONG WRITTEN SPANS + ABSOLUTE MODEL KEYS: the map expands, the writer derives the 0xA5 octave
+// ==================================================================================================
+// TWO DEFECTS, ONE MODEL:
+//   * the FF7 -> V3 map used to DROP a note/tie/rest whose written span exceeded the explicit-length
+//     byte's 256 ticks. V3.x writes a long held note as a NOTE byte plus chained `0xFC` TIE bytes (and a
+//     long rest as `0xFD` chunks) - docs/71 Section 2 - and the FF9 importer's tie fold turns that chain
+//     back into one note of the whole span, so the map must expand, not drop.
+//   * a model note's `Event::key` is ABSOLUTE, while a V3 note byte holds only a pitch class; the octave
+//     is the track's `0xA5` state, and the non-FF7 importers fold the octave into the key and emit no
+//     `0xA5`. Without derivation every key plays an octave (or several) too low - the FF5 PSX export
+//     showed exactly that, and key 53 came back as pitch class 5.
+// The model below exercises both together: keys 53/60/74 with NO `0xA5`, a 1000-tick note (explicit
+// first chunk), a 300-tick note (compact delta-table first chunk), a 1000-tick rest and a 700-tick tie.
+void testLongSpansAndAbsoluteKeys() {
+  std::printf("[4c] long spans expand into tie/rest chains; absolute keys derive the 0xA5 octave\n");
+  const AkaoBank bank = makeBank();
+
+  Sequence song;
+  song.id = 11;
+  song.reverbType = 4;
+  song.ppqn = 48;
+  song.driver = akseq::codec::akao::SourceDriver::Akao;
+  Track track;
+  const auto add = [&track](Event event) { track.events.push_back(std::move(event)); };
+
+  Event programChange = makeEvent(0xA1, 1, {0});
+  programChange.tick = 0;
+  programChange.category = Category::Control;
+  add(programChange);
+
+  const auto addNote = [&add](std::uint8_t opcode, int key, std::int32_t ticks, std::int32_t tick) {
+    Event event = makeEvent(opcode, 0, {}, ticks);
+    event.category = Category::Note;
+    event.key = key;
+    event.tick = tick;
+    event.duration = ticks;
+    add(event);
+  };
+  const auto addRestOrTie = [&add](std::uint8_t opcode, std::int32_t ticks, std::int32_t tick) {
+    Event event = makeEvent(opcode, 0, {}, ticks);
+    event.category = opcode <= 0x8E ? Category::Tie : Category::Rest;
+    event.tick = tick;
+    event.duration = ticks;
+    add(event);
+  };
+
+  addNote(0x37, 53, 1000, 0);     // pitch class 5, octave 4 derived from the key
+  addRestOrTie(0x8F, 1000, 1000);
+  addNote(0x00, 60, 300, 2000);   // pitch class 0, octave 5
+  addRestOrTie(0x84, 700, 2300);  // a 700-tick tie continues the 300-tick note to 1000 ticks
+  addNote(0x16, 74, 300, 3000);   // pitch class 2, octave 6
+  Event end = makeEvent(0xA0, 0, {});
+  end.category = Category::End;
+  end.tick = 3300;
+  add(end);
+  track.endTick = 3300;
+  song.tracks.push_back(std::move(track));
+
+  const akseq::codec::akao::MappedSequence mapped =
+      akseq::codec::akao::mapEffects(song, AkaoVersion::V3_2, &bank);
+  check(mapped.report.dropped == 0,
+        "no long written span is dropped (dropped=" + std::to_string(mapped.report.dropped) + ")");
+  check(mapped.report.converted == 5,
+        "all three long notes, the long tie and the long rest are counted converted (converted=" +
+            std::to_string(mapped.report.converted) + ")");
+  bool expansionNamed = false;
+  bool staleDropLine = false;
+  for (const std::string& line : mapped.report.diagnostics) {
+    if (line.find("expanded 3 long note(s), 1 long tie(s) and 1 long rest(s)") != std::string::npos) {
+      expansionNamed = true;
+    }
+    if (line.find("over 256 ticks") != std::string::npos) staleDropLine = true;
+  }
+  check(expansionNamed, "the report names the long-span expansion counts");
+  check(!staleDropLine, "no diagnostic calls a long written span unrepresentable");
+
+  akseq::codec::akao::V3EncodeOptions options;
+  options.version = AkaoVersion::V3_2;
+  options.form = akseq::codec::akao::V3Form::Ff9TextTail;
+  options.sequenceId = song.id;
+  options.reverbType = song.reverbType;
+  options.collectionId = 0;
+  options.spuDest = 0x3100;
+  options.startArt = 0;
+  options.masterVolume = 127;
+  auto encoded = akseq::codec::akao::encodeV3Song(mapped.sequence, bank, options);
+  check(encoded.ok(), "the expanded, octave-derived sequence encodes" +
+                          std::string(encoded.ok() ? "" : ": " + encoded.error.detail));
+  if (encoded.ok()) {
+    const auto& block = encoded.value.sequence;
+    const std::uint32_t streamAt =
+        0x40u + static_cast<std::uint32_t>(le16(block.bytes.data() + 0x40));
+    // The whole track stream, byte for byte. Each note is preceded by the `A5` octave the absolute key
+    // needs; the 1000-tick note is an explicit-length NOT plus three 0xFC ties, the 300-tick note uses
+    // the compact delta-table first chunk (opcode 0x00 = 192 ticks) plus a 108-tick tie, the rest is a
+    // 0xFD chain and the 700-tick tie is a 0xFC chain. Every explicit byte is 1..256 ticks (0 = 256),
+    // so the stream clock is exactly the model's 3300 ticks and the writer inserts no gap rests.
+    const std::vector<std::uint8_t> expected{
+        0xA1, 0x00,                                      // program change
+        0xA5, 0x04, 0xF5, 0x00,                          // octave 4 + explicit note (class 5, 256)
+        0xFC, 0x00, 0xFC, 0x00, 0xFC, 0xE8,              // ties 256+256+232 -> 1000 total
+        0xFD, 0x00, 0xFD, 0x00, 0xFD, 0x00, 0xFD, 0xE8,  // rest 256+256+256+232 = 1000
+        0xA5, 0x05, 0x00, 0xFC, 0x6C,                    // octave 5 + 192-tick note + 108-tick tie
+        0xFC, 0x00, 0xFC, 0x00, 0xFC, 0xBC,              // the 700-tick tie: 256+256+188
+        0xA5, 0x06, 0x16, 0xFC, 0x6C,                    // octave 6 + 192-tick note + 108-tick tie
+        0xA0};
+    check(streamAt + expected.size() <= block.bytes.size(), "the track stream is inside the block");
+    if (streamAt + expected.size() <= block.bytes.size()) {
+      check(std::memcmp(block.bytes.data() + streamAt, expected.data(), expected.size()) == 0,
+            "the encoded track is the expected NOT+TIE/REST chain with derived A5 octave commands");
+    }
+
+    // RE-IMPORT: the absolute keys and the full written spans must come back exactly.
+    std::vector<std::uint8_t> image(0xF0000, 0);
+    image.insert(image.end(), encoded.value.bytes.begin(), encoded.value.bytes.end());
+    auto imported = akseq::codec::akao::importFf9(image, 0x80010000);
+    check(imported.ok(), "the exported tail re-imports with importFf9" +
+                             std::string(imported.ok() ? "" : ": " + imported.error.detail));
+    if (imported.ok()) {
+      std::vector<int> keys;
+      std::vector<std::int32_t> durations;
+      std::int32_t lastTick = 0;
+      for (const auto& importedTrack : imported.value.sequence.tracks) {
+        for (const auto& event : importedTrack.events) {
+          if (event.category == Category::Note) {
+            keys.push_back(event.key);
+            durations.push_back(event.duration);
+          }
+          lastTick = std::max(lastTick, event.tick + std::max(event.duration, 0));
+        }
+      }
+      std::string keyList;
+      for (const int key : keys) keyList += (keyList.empty() ? "" : "/") + std::to_string(key);
+      check(keys.size() == 3, "three notes survive the round trip (" + std::to_string(keys.size()) + ")");
+      if (keys.size() == 3) {
+        check(keys[0] == 53 && keys[1] == 60 && keys[2] == 74,
+              "the absolute keys 53/60/74 re-import as themselves, not 5/0/2 (got " + keyList + ")");
+        check(durations[0] == 1000 && durations[1] == 1000 && durations[2] == 300,
+              "the long written spans re-import as 1000/1000/300-tick durations");
+      }
+      check(lastTick == 3300, "the re-imported span is the model's 3300 ticks (" +
+                                  std::to_string(lastTick) + ")");
+    }
+  }
+
+  // AN EXPLICIT 0xA5 IS NOT DUPLICATED when it already matches the octave the key needs.
+  Sequence explicitOctave;
+  explicitOctave.id = 12;
+  Track octaveTrack;
+  Event octaveEvent = makeEvent(0xA5, 1, {5});
+  octaveEvent.category = Category::Control;
+  octaveTrack.events.push_back(octaveEvent);
+  Event octaveNote = makeEvent(0x00, 0, {}, 192);
+  octaveNote.category = Category::Note;
+  octaveNote.key = 60;  // octave 5, pitch class 0: exactly the state the A5 above set
+  octaveTrack.events.push_back(octaveNote);
+  Event octaveEnd = makeEvent(0xA0, 0, {});
+  octaveEnd.category = Category::End;
+  octaveTrack.events.push_back(octaveEnd);
+  octaveTrack.endTick = 192;
+  explicitOctave.tracks.push_back(std::move(octaveTrack));
+  const akseq::codec::akao::MappedSequence octaveMapped =
+      akseq::codec::akao::mapEffects(explicitOctave, AkaoVersion::V3_2, &bank);
+  auto octaveEncoded = akseq::codec::akao::encodeV3Song(octaveMapped.sequence, bank, options);
+  check(octaveEncoded.ok(), "a model with an explicit matching 0xA5 encodes");
+  if (octaveEncoded.ok()) {
+    const auto& block = octaveEncoded.value.sequence;
+    const std::uint32_t streamAt =
+        0x40u + static_cast<std::uint32_t>(le16(block.bytes.data() + 0x40));
+    const std::vector<std::uint8_t> expected{0xA5, 0x05, 0x00, 0xA0};
+    check(streamAt + expected.size() <= block.bytes.size(), "the explicit-octave stream is inside the block");
+    if (streamAt + expected.size() <= block.bytes.size()) {
+      check(std::memcmp(block.bytes.data() + streamAt, expected.data(), expected.size()) == 0,
+            "an explicit matching A5 is written once and the note byte needs no second A5");
+    }
+  }
+}
+
+// ==================================================================================================
 void testRefusals() {
   std::printf("[5] the writers refuse what they cannot carry instead of exporting a broken file\n");
   const Sequence song = makeConvertedSong();
@@ -559,6 +991,74 @@ void testRefusals() {
   auto refused = akseq::codec::akao::encodeV3Collection(big, options);
   check(!refused.ok() && refused.error.code == akseq::base::Code::UnsupportedValue,
         "an FF8 collection with more than 128 arts is refused with UnsupportedValue");
+
+  // THE INSTRUMENT-SET WRITER REFUSES A MALFORMED DECLARATION instead of writing a table the driver
+  // would read past or mis-encode. `encodeV3Sequence` is called directly so nothing downstream can mask
+  // the failure.
+  const auto refuseSet = [&](const akseq::codec::akao::V3InstrumentSetSpec& spec,
+                             const std::string& what) {
+    akseq::codec::akao::V3EncodeOptions setOptions;
+    setOptions.version = AkaoVersion::V3_2;
+    setOptions.form = akseq::codec::akao::V3Form::Ff9TextTail;
+    setOptions.instrumentSet = &spec;
+    auto result = akseq::codec::akao::encodeV3Sequence(song, &bank, setOptions);
+    check(!result.ok() && result.error.code == akseq::base::Code::UnsupportedValue,
+          what + " is refused with UnsupportedValue");
+  };
+  using akseq::codec::akao::V3InstrumentRegionSpec;
+  using akseq::codec::akao::V3InstrumentSetSpec;
+  using akseq::codec::akao::V3InstrumentSlotSpec;
+  {
+    V3InstrumentSlotSpec slot;
+    slot.regions.push_back(V3InstrumentRegionSpec{});
+    V3InstrumentSetSpec tooManySlots;
+    tooManySlots.slots.assign(17, slot);
+    refuseSet(tooManySlots, "more than sixteen instrument slots");
+  }
+  {
+    V3InstrumentSlotSpec slot;
+    slot.regions.assign(64, V3InstrumentRegionSpec{});
+    V3InstrumentSetSpec tooManyRegions;
+    tooManyRegions.slots.push_back(slot);
+    refuseSet(tooManyRegions, "a slot with 64 regions");
+  }
+  {
+    V3InstrumentSlotSpec slot;
+    V3InstrumentRegionSpec region;
+    region.articulation = 2;  // the synthetic bank has two articulations
+    slot.regions.push_back(region);
+    V3InstrumentSetSpec badArt;
+    badArt.slots.push_back(slot);
+    refuseSet(badArt, "a region naming an articulation the bank does not hold");
+  }
+  {
+    V3InstrumentSlotSpec slot;
+    V3InstrumentRegionSpec region;
+    region.keyLow = 100;
+    region.keyHigh = 50;
+    slot.regions.push_back(region);
+    V3InstrumentSetSpec badKeys;
+    badKeys.slots.push_back(slot);
+    refuseSet(badKeys, "a region with keyLow > keyHigh");
+  }
+  {
+    V3InstrumentSlotSpec slot;
+    V3InstrumentRegionSpec region;
+    region.sustainMode = 2;  // the driver's mode is 0/3/5/7
+    slot.regions.push_back(region);
+    V3InstrumentSetSpec badMode;
+    badMode.slots.push_back(slot);
+    refuseSet(badMode, "a region with an undefined sustain mode");
+  }
+  {
+    akseq::codec::akao::V3EncodeOptions declaredWithoutSpec;
+    declaredWithoutSpec.version = AkaoVersion::V3_2;
+    declaredWithoutSpec.form = akseq::codec::akao::V3Form::Ff9TextTail;
+    declaredWithoutSpec.instrumentSetMode = akseq::codec::akao::V3InstrumentSetMode::Declared;
+    auto result = akseq::codec::akao::encodeV3Sequence(song, &bank, declaredWithoutSpec);
+    check(!result.ok() && result.error.code == akseq::base::Code::UnsupportedValue,
+          "Declared mode with no instrument set is refused with UnsupportedValue");
+  }
 }
 
 // ==================================================================================================
@@ -663,6 +1163,8 @@ int main() {
   testFf8Structural();
   testFf8RoundTrip();
   testFf9RoundTrip();
+  testFf9InstrumentSet();
+  testLongSpansAndAbsoluteKeys();
   testRefusals();
   int skipped = 0;
   testFixtureBases(skipped);

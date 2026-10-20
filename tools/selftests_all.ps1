@@ -70,6 +70,12 @@ $cases = @(
   @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" },
   @{ flag = "selftest-songlist-preview"; args = @();                                                    needs = "the FF7/FF8/FF9 fixture folders";
      needsPaths = @("FF7PSF", "FF8PSF", "FF9PSF") },
+  # THE PLAYSTATION NON-AKAO IMPORTS THROUGH THE REAL OPEN PATH (2026-10-20, docs/100-105): FF5 PSX,
+  # FF6 PSX and FF1 Origins documents are opened by `openSong` and the session state is asserted (source
+  # driver, notes, the song's own sample bank, the default ff9 target). CTPSX is included only when the
+  # real ct.psflib is beside its songs; the check reports SKIP for it otherwise.
+  @{ flag = "selftest-psx";          args = @();                                                        needs = "the FFAPSX/FF12PSF folders (CT optional)";
+     needsPaths = @("FFAPSX", "FF12PSF") },
   # THE PS1 -> SNES CONVERT (the user's 2026-10-19 scenario 1). The FF7 fixture is opened under ff4/ff5/ff6
   # by the check itself, Convert Original is answered through the same function the modal's accept button
   # calls, and each exported `.spc` is re-decoded: bank, sample manifest and sequence are asserted. It writes

@@ -1032,7 +1032,6 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
   int transpose = 0;
   int tuning = 0;
   bool drumMode = false;
-  bool slur = false;
 
   enum class Mode { None, Slot, Direct };
   Mode mode = Mode::None;
@@ -1089,11 +1088,30 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
     switch (d.kind) {
       case Kind::Note: {
         const std::int32_t written = d.delta;
-        // Written span, minus the driver's two-tick cut unless a tie follows or the track is slurred.
-        std::int32_t sounding = written;
-        const Decoded peek = decodeEvent(song, next);
-        if (peek.kind != Kind::Tie && !slur) sounding = std::max<std::int32_t>(written - 2, 1);
-        if (slur) sounding = written;
+        // THE SOUNDING SPAN IS THE FULL WRITTEN SPAN ON VERSION_3_2 - THERE IS NO `delta - 2` CUT.
+        //
+        // FF7's driver releases a note two ticks before the next event (docs/10 section 10.5: with slur or
+        // legato off, the sounding duration is `delta - 2`), and this walk carried that law over. The real
+        // VERSION_3_2 driver does not cut. Measured this round on a synthetic FF9 document - the user's own
+        // `119 Fanfare` driver text and sample collection with a four-track test sequence at text 0xF0000 -
+        // traced with the PSF-SPU-Player oracle (docs/104 section 1.4): the KEYOFF mask and the next note's
+        // KEYON mask are written in the SAME frame (frame 23534: `KEYOFF=0xB` for the notes that ended and
+        // `KEYON=0x30` for the next two; again at 45063), and the same trace shows a tie extending the note
+        // with no re-attack and a rest delaying the next onset exactly. Re-measured 2026-10-20 with two
+        // extra probes built the same way (a 3-tick-note probe and a plain 48-tick probe): every note's
+        // release is co-timed with the next onset frame in both, so the cut law is refuted, not merely
+        // absent from one document. The `119` trace is byte-identical on re-trace.
+        //
+        // So an abutting note sounds its whole written span and its release lands on the next note onset's
+        // frame. The Player is built for that: its `CueKind` order applies a same-frame NoteOff before the
+        // NoteOn (the comment there records the silent-line defect the opposite order caused), so the model
+        // must carry the full span. The exporter reads `deltaTime` (already the written span) for the note
+        // byte and the tie bytes, so this also makes the sounding duration and the written span agree.
+        //
+        // `0xCC` NEEDS NO SPECIAL CASE ANY MORE: on V3_2 it does not suppress the re-attack (the trace keys
+        // a NEW voice for the slurred note, docs/104 section 1.4), so there is no two-tick cut for it to
+        // suppress. The opcode is still emitted below as a control event, unchanged.
+        const std::int32_t sounding = written;
         const int key = (d.pitchClass + 12 * octave) & 0x7F;
         const int regionKey = (key + transpose) & 0x7F;
         if (emit && noteFits()) {
@@ -1338,7 +1356,6 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             pushEvent(result, e);
           }
         } else if (op == 0xCC) {
-          slur = true;
           if (emit) {
             Event e;
             e.tick = tick;
@@ -1348,7 +1365,6 @@ WalkResult walkTrack(const SongData& song, int trackIndex, bool emit, std::int32
             pushEvent(result, e);
           }
         } else if (op == 0xCD) {
-          slur = false;
           if (emit) {
             Event e;
             e.tick = tick;

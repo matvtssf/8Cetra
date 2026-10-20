@@ -682,8 +682,10 @@ constexpr TraceKeyedSample kTrace119[] = {
     {202, 0xBC44, 0xBD88}, {203, 0xBDD8, 0xBE98}, {204, 0xBF38, 0xC22A}, {206, 0xC3BA, 0xC5B8},
 };
 
-// 307 Ceremony for the Gods, 60 s: 18 distinct samples; its first note's written span is 5758 ticks and the
-// real driver holds that voice for the whole trace (the tide document, docs/76 section 11).
+// 307 Ceremony for the Gods, 60 s: 18 distinct samples; its first note's written span is 5760 ticks and the
+// real driver holds that voice for the whole trace (the tide document, docs/76 section 11). 5760 is also the
+// note's SOUNDING duration, because VERSION_3_2 has no two-tick cut (docs/104 section 1.4, re-measured
+// 2026-10-20); before that law was fixed the walk carried FF7's `delta - 2` and reported 5758.
 constexpr TraceKeyedSample kTrace307[] = {
     {0, 0x620, 0xB42},  {1, 0xC18, 0x1008}, {2, 0x10DE, 0x146E}, {3, 0x1570, 0x1AB6},
     {4, 0x1B28, 0x2154}, {5, 0x221C, 0x27A6}, {6, 0x2826, 0x2C70}, {7, 0x2D30, 0x3162},
@@ -868,6 +870,32 @@ int main() {
                   d1.attenuation == 90 && d1.panReverb == 0x7F,
               "drum record 1 is exposed byte for byte, panReverb included");
       }
+      // THE NOTE-LENGTH LAW, FIXTURE-FREE. VERSION_3_2 has no `delta - 2` cut: an ordinary note sounds its
+      // full written span and the next note keys on at its release frame (docs/104 Section 1.4, measured
+      // with the real driver this round). The synthetic track's two notes are opcode 0x0B = pitch class 1,
+      // duration index 0 = 192 ticks, so a conversion that still applied FF7's cut would report 190.
+      // This is the guard that fails if the cut law ever comes back without needing an FF9PSF fixture.
+      std::vector<std::int32_t> noteDurations;
+      std::vector<std::int32_t> noteWrittenSpans;
+      for (const auto& convertedTrack : song.sequence.tracks) {
+        for (const auto& event : convertedTrack.events) {
+          if (event.category != Category::Note) continue;
+          noteDurations.push_back(event.duration);
+          noteWrittenSpans.push_back(event.deltaTime);
+        }
+      }
+      check(noteDurations.size() == 3,
+            "the synthetic track converts all three notes (slot, direct art, drum: " +
+                std::to_string(noteDurations.size()) + ")");
+      bool fullSpans = !noteDurations.empty();
+      bool spansAgree = !noteDurations.empty();
+      for (const std::int32_t duration : noteDurations) fullSpans = fullSpans && duration == 192;
+      for (std::size_t i = 0; i < noteDurations.size() && i < noteWrittenSpans.size(); ++i) {
+        spansAgree = spansAgree && noteDurations[i] == noteWrittenSpans[i];
+      }
+      check(fullSpans,
+            "every synthetic note sounds its full written 192-tick span (no VERSION_3_2 `delta - 2` cut)");
+      check(spansAgree, "the synthetic notes' sounding duration equals their written span");
     }
   }
 
@@ -1534,7 +1562,8 @@ int main() {
   // FF9's streams interleave parameter changes with the ties of a held note (78 of the 108 documents
   // contain such ties, like FF8's 70 of 86), so every tie after the first interleaved control was orphaned.
   // 307 Ceremony for the Gods opens with it: the raw stream of track 0 is Note(96) + Tie(48) + a run of
-  // interleaved control/tie pairs = a 5758-tick first note (110.7 s at the song's tempo). Measured against
+  // interleaved control/tie pairs = a 5760-tick first note (110.8 s at the song's tempo; the sounding span
+  // is the full written span, because V3_2 has no two-tick cut - docs/104 section 1.4). Measured against
   // the real driver: it keys the pad once at 0.073 s on voice 0 and that voice's ENVX stays > 0 for the
   // whole 60 s trace with no key-off and no re-use. The old rule emitted 190 ticks (3.65 s).
   {
@@ -1558,13 +1587,21 @@ int main() {
         check(first != nullptr, "307 has a note");
         if (first != nullptr && firstTrack != nullptr) {
           check(first->tick == 0, "307's pad starts at tick 0");
-          check(first->duration == 5758,
-                "307's pad keeps the whole written span: 5758 ticks, not the 190 the adjacent-tie rule "
+          // THE SOUNDING DURATION IS THE WHOLE WRITTEN SPAN. The FF7 driver cuts a note two ticks before the
+          // next event; VERSION_3_2 does not (docs/104 section 1.4: the oracle trace writes the KEYOFF mask
+          // and the next KEYON mask in the SAME frame). So `duration` must equal `deltaTime` here - the same
+          // 5760 ticks the exporter writes. If this ever reads 5758 again, the FF7 cut law has come back -
+          // which is exactly what the first version of this check asserted (5758 duration, 5760 deltaTime).
+          check(first->duration == 5760,
+                "307's pad keeps the whole written span: 5760 ticks, not the 190 the adjacent-tie rule "
                 "left (duration " + std::to_string(first->duration) + ")");
           check(first->deltaTime == 5760,
                 "the image-less model gives the pad its whole written span so the exporter can carry it "
-                "(deltaTime " + std::to_string(first->deltaTime) + "; the sounding duration is two ticks "
-                "shorter because the drivers cut the note-off at the next event)");
+                "(deltaTime " + std::to_string(first->deltaTime) + ")");
+          check(first->duration == first->deltaTime,
+                "the sounding duration equals the written span on V3_2 (duration " +
+                    std::to_string(first->duration) + ", deltaTime " +
+                    std::to_string(first->deltaTime) + ")");
           int controlsInside = 0;
           for (const auto& e : firstTrack->events) {
             if (e.category == Category::Control && e.tick > 0 && e.tick < first->duration) {
@@ -1578,7 +1615,7 @@ int main() {
           // note's duration and not a different note's.
           for (const auto& e : firstTrack->events) {
             if (e.category == Category::Note && &e != first) {
-              check(e.tick >= 5758, "the next note on the pad's track starts after the pad ends");
+              check(e.tick >= first->duration, "the next note on the pad's track starts after the pad ends");
               break;
             }
           }

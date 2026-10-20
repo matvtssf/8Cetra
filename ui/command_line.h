@@ -35,6 +35,10 @@ struct CommandLineOptions {
   QCommandLineOption dividersOption{QStringLiteral("uninitialised")};
   QCommandLineOption nesImportOption{QStringLiteral("uninitialised")};
   QCommandLineOption songListPreviewOption{QStringLiteral("uninitialised")};
+  // THE PLAYSTATION NON-AKAO IMPORT ROUND'S headless integration check (2026-10-20, docs/100-105): opens
+  // one document per family through the same `openSong` path a Song List click uses, and asserts the
+  // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).
+  QCommandLineOption psxImportTestOption{QStringLiteral("uninitialised")};
   QCommandLineOption playOption{QStringLiteral("uninitialised")};
   QCommandLineOption reportOption{QStringLiteral("uninitialised")};
   QCommandLineOption editTestOption{QStringLiteral("uninitialised")};

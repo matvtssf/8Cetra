@@ -183,9 +183,93 @@ constexpr DriverInstrumentProfile kFf3 = makeProfile(
     Methods{baked("$E1-$EE fixed level"), unsupported(), unsupported(), unsupported(), unsupported(),
             unsupported(), unsupported(), unsupported()});
 
-// The table, in the registry's own order (ff7, ff8, ff9, ff1, ff2, ff3, ff4, ff5, ff6). Order is data so a
-// caller that lists drivers and their profiles cannot put them in two different orders.
-constexpr DriverInstrumentProfile kProfiles[] = {kFf7, kFf8, kFf9, kFf1, kFf2, kFf3, kFf4, kFf5, kFf6};
+// ---- PLAYSTATION NON-AKAO SOURCES: SONY SEQ+VAB, TOSE "SNTp" (2026-10-20, docs/100-105) --------------
+//
+// These are INPUT formats: this build imports them into the FF7-shaped model and converts to the FF9
+// writer by default, so the instrument-standard row describes what the CONVERSION does. Both source
+// families do have their own instrument-level data (a VAB tone carries volume/pan/ADSR and a program has
+// key-split tones; an SNTp record carries sample/volume/pan/ADSR/reverb-send, one sample per record), but
+// there is no writer for either format in this build — so, exactly like the SNES rows, every effect is
+// BAKED into the sequence as the model's own command and `streamWritable` is false.
+//
+// Key splits are baked as one `0xA1 ProgramChange` per region rather than claimed as native instrument
+// data: that is what the importer does (one bank articulation per used VAB tone / SNTp record), and the
+// registry's `multisample` flag stays false for both systems, which `keySplitAgreesWithMultisampleFlag`
+// checks mechanically.
+constexpr DriverInstrumentProfile kFf5Psx = makeProfile(
+    "ff5psx", false,
+    Methods{baked("0xA3 Volume baked from VAB tone +3"), baked("0xAA Pan baked from VAB tone +4"),
+            baked("0xC2/C3 ReverbOn/Off baked from VAB tone mode bit 2"),
+            baked("0xAD AttackRate baked from VAB tone ADSR1"),
+            baked("0xB1 SustainRate baked from VAB tone ADSR2"),
+            baked("0xBB SustainMode baked from VAB tone ADSR2"),
+            baked("0xB2 ReleaseRate baked from VAB tone ADSR2"),
+            baked("0xA1 ProgramChange per key-split tone")},
+    Methods{baked("0xA3 Volume baked from VAB tone +3"), baked("0xAA Pan baked from VAB tone +4"),
+            baked("0xC2/C3 ReverbOn/Off baked from VAB tone mode bit 2"),
+            baked("0xAD AttackRate baked from VAB tone ADSR1"),
+            baked("0xB1 SustainRate baked from VAB tone ADSR2"),
+            baked("0xBB SustainMode baked from VAB tone ADSR2"),
+            baked("0xB2 ReleaseRate baked from VAB tone ADSR2"),
+            baked("0xA1 ProgramChange per key-split tone")});
+
+constexpr DriverInstrumentProfile kFf1Psx = makeProfile(
+    "ff1psx", false,
+    Methods{baked("0xA3 Volume baked from VAB tone +3"), baked("0xAA Pan baked from VAB tone +4"),
+            baked("0xC2/C3 ReverbOn/Off baked from VAB tone mode bit 2"),
+            baked("0xAD AttackRate baked from VAB tone ADSR1"),
+            baked("0xB1 SustainRate baked from VAB tone ADSR2"),
+            baked("0xBB SustainMode baked from VAB tone ADSR2"),
+            baked("0xB2 ReleaseRate baked from VAB tone ADSR2"),
+            baked("0xA1 ProgramChange per key-split tone")},
+    Methods{baked("0xA3 Volume baked from VAB tone +3"), baked("0xAA Pan baked from VAB tone +4"),
+            baked("0xC2/C3 ReverbOn/Off baked from VAB tone mode bit 2"),
+            baked("0xAD AttackRate baked from VAB tone ADSR1"),
+            baked("0xB1 SustainRate baked from VAB tone ADSR2"),
+            baked("0xBB SustainMode baked from VAB tone ADSR2"),
+            baked("0xB2 ReleaseRate baked from VAB tone ADSR2"),
+            baked("0xA1 ProgramChange per key-split tone")});
+
+constexpr DriverInstrumentProfile kFf6Psx = makeProfile(
+    "ff6psx", false,
+    Methods{baked("0xA3 Volume baked from SNTp record +2"), baked("0xAA Pan baked from SNTp record +3"),
+            baked("0xC2/C3 ReverbOn/Off baked from SNTp record +0xE bit 2"),
+            baked("0xAD AttackRate baked from SNTp record +8 ADSR1"),
+            baked("0xB1 SustainRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xBB SustainMode baked from SNTp record +0x0A ADSR2"),
+            baked("0xB2 ReleaseRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xA1 ProgramChange per SNTp record")},
+    Methods{baked("0xA3 Volume baked from SNTp record +2"), baked("0xAA Pan baked from SNTp record +3"),
+            baked("0xC2/C3 ReverbOn/Off baked from SNTp record +0xE bit 2"),
+            baked("0xAD AttackRate baked from SNTp record +8 ADSR1"),
+            baked("0xB1 SustainRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xBB SustainMode baked from SNTp record +0x0A ADSR2"),
+            baked("0xB2 ReleaseRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xA1 ProgramChange per SNTp record")});
+
+constexpr DriverInstrumentProfile kCtPsx = makeProfile(
+    "ctpsx", false,
+    Methods{baked("0xA3 Volume baked from SNTp record +2"), baked("0xAA Pan baked from SNTp record +3"),
+            baked("0xC2/C3 ReverbOn/Off baked from SNTp record +0xE bit 2"),
+            baked("0xAD AttackRate baked from SNTp record +8 ADSR1"),
+            baked("0xB1 SustainRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xBB SustainMode baked from SNTp record +0x0A ADSR2"),
+            baked("0xB2 ReleaseRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xA1 ProgramChange per SNTp record")},
+    Methods{baked("0xA3 Volume baked from SNTp record +2"), baked("0xAA Pan baked from SNTp record +3"),
+            baked("0xC2/C3 ReverbOn/Off baked from SNTp record +0xE bit 2"),
+            baked("0xAD AttackRate baked from SNTp record +8 ADSR1"),
+            baked("0xB1 SustainRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xBB SustainMode baked from SNTp record +0x0A ADSR2"),
+            baked("0xB2 ReleaseRate baked from SNTp record +0x0A ADSR2"),
+            baked("0xA1 ProgramChange per SNTp record")});
+
+// The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
+// systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
+// cannot put them in two different orders.
+constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,   kFf1,    kFf2,
+                                                 kFf3,    kFf4,     kFf5,   kFf6,    kFf5Psx,
+                                                 kFf1Psx, kFf6Psx,  kCtPsx};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

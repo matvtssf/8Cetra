@@ -94,9 +94,17 @@ own containers and their output re-imported with matching notes/length. 	ests/dr
   no-ops) are **dropped and counted**, not silently approximated.
 * Converted drums export as programs (the V3.x drum kit is a structure outside the sequence); `EC`/`ED` are
   reported as dropped for a native FF7 source.
-* FF9's writer emits a minimal **empty instrument set** because our own `looksLikeFf9Image` predicate rejects
-  `instrRel == 0`; without it an exported FF9 PSF would fall through to the FF7 decoder on re-open. FF8 keeps
-  zero offsets (six retail FF8 songs have no set).
+* FF9's writer emits an instrument set whose contents are chosen by `V3InstrumentSetMode` (docs/83 §6): the
+  **empty set** by default (non-zero `instrRel`, sixteen `0xFFFF` slots — our `looksLikeFf9Image` predicate
+  requires a non-zero offset, so without it an exported FF9 PSF would fall through to the FF7 decoder on
+  re-open), a caller-declared 16-slot set, or a per-program derivation. FF8 keeps zero offsets (six retail FF8
+  songs have no set). **2026-10-20:** the PSX round added the declared/derived modes and verified them through
+  the real FF9 driver; the default stayed byte-compatible (docs/107 §6.2).
+* **2026-10-20, fixed:** the writer used to drop notes/ties/rests whose written span exceeded the explicit
+  form's 256 ticks, and it did not emit the `0xA5` OCTAVE state command for models that carry absolute keys —
+  both were measured on the real FF9 driver through the PSX conversion (22 dropped notes and a six-octave
+  transposition on FF5 PSX `101`). Long spans now expand into chained `FC`/`FD` events and the octave is
+  derived from `Event::key`; `tests/v3_encode.cpp` `[4c]` pins both (docs/83 §5).
 * FF9's driver base was exercised with one real document (105); all 108 share the 0xF0000 geometry per docs/69
   §6, but only one was round-tripped here.
 * The FF8 driver-base validation is marker-based (`looksLikeFf8Image`); a corrupt-but-marked psflib passes the
@@ -105,3 +113,10 @@ own containers and their output re-imported with matching notes/length. 	ests/dr
   so the reserved-voice cursor is exercised by synthetic sequences and by the Player, not by a retail FF9 song.
 * The catalogue rows stay `Future` until this round's binary is packaged and checked; the export seam accepts a
   registered plugin driver independently of the catalogue status so checks are not blocked by it.
+* **The FF9 reader caps imported tracks at 24** (`akao_ff9_import.cpp`), so an exported song with 25–32 model
+  tracks plays correctly on the FF9 driver but loses its extra tracks when re-opened through this project's own
+  FF9 importer. Raised tracks come from the PSX importers' overlap lanes (FF1 up to 32; docs/107 §8) — a
+  model-side limit to revisit, not a writer defect.
+* **One FF6 document cannot fit a single V3 sequence block**: `315a Ending Theme (part 1)` converts to 410,958
+  bytes and the writer refuses it by name (`u16` block size, docs/107 §8); a real FF9 container would need
+  that song split across sequences.

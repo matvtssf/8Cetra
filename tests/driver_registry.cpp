@@ -78,8 +78,17 @@ int main() {
   // corpora for rounds, and this round added the OUTPUT drivers: a converted song can be exported as a
   // VERSION_3_1 MiniPSF (ff8.psflib) or a self-contained VERSION_3_2 PSF, verified by exporting and
   // re-importing the result (docs/85). The status now says what the build does in both directions.
-  Check(currentCount == 6, "six drivers are marked Current: FF7, FF4, FF5, FF6, FF8 and FF9");
+  // TEN NOW (2026-10-20): the four PlayStation non-AKAO input systems were added and are `Current` because
+  // this build imports and plays their retail corpora end to end (docs/100/101/102/103), and because
+  // `runningDriver()` refuses a non-Current row, which would report the wrong hardware for a loaded song.
+  Check(currentCount == 10,
+        "ten drivers are marked Current: FF7, FF4, FF5, FF6, FF8, FF9 and the four PlayStation non-AKAO "
+        "sources (ff5psx, ff1psx, ff6psx, ctpsx)");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
+  Check(driverById("ff5psx")->status == DriverStatus::Current,
+        "ff5psx is Current, because this build really does open FF5 PSX music");
+  Check(driverById("ctpsx")->status == DriverStatus::Current,
+        "ctpsx is Current, because this build really does open Chrono Trigger PSX music");
   Check(driverById("ff4")->status == DriverStatus::Current,
         "FF4 is Current, because this build really does open FF4 music");
   // AND THE STATUS MUST NOT LAG THE CODE EITHER. This assertion used to insist FF5 stay `Future` on the
@@ -146,7 +155,8 @@ int main() {
     // ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not established") fall on the SNES side rather than
     // inventing a third word.
     Check(onlyTheTwo, "every driver's chip label is one of exactly two strings");
-    Check(labelCount == 3, "the three PlayStation drivers take the PSX label");
+    Check(labelCount == 7,
+          "the seven PlayStation-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources)");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the

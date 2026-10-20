@@ -131,6 +131,13 @@ The 2-tick cut the model applies at import is a *model* approximation of the FF7
 law; see §9 open item 1. (Caveat: this is one synthetic document on the retail driver path; the exact
 V3 `0xCC` handler semantics remain undocumented. The audible rule measured is the table above.)
 
+**IMPLEMENTED 2026-10-20.** The implementation round finally acted on this measurement:
+`akao_ff9_import.cpp` no longer applies the `delta − 2` cut — a V3_2 note sounds its full written span
+and abutting notes release on the next onset's frame, as measured above. The measurement was repeated
+with five sharper synthetic probes (plain 48-tick, 3-tick, tie, slur, rest); the 3-tick probe is the
+discriminator (a `−2` cut would release ~847 oracle frames earlier), and reverting the code fails exactly
+the new law checks. See `docs/107` §7.1 for the evidence chain and the test counts.
+
 ---
 
 ## 2. Family A — Sony PSY-Q `SEQ` + `VAB` (FF5 PSX, FF1 Origins)
@@ -1051,3 +1058,32 @@ worked examples, and the writer gap that blocks Phase-2 multisample splits.
   target. Family A's remaining ceiling is the FF9 writer's instrument-set support (product work);
   family B's is verification of the inferred pitch/loop arithmetic and the chord-split lane budget — both
   are implementation-order items, not format blockers.
+
+---
+
+## 10. Implementation status (2026-10-20) — this specification is now shipped
+
+The round `docs/107-psx-input-drivers-implementation.md` implements this document end to end. Where this
+specification and the implementation differ, the implementation's measured notes are authoritative:
+
+* **Both families import, convert and export to the FF9 writer by default.** Drivers `ff5psx`, `ff1psx`,
+  `ff6psx`, `ctpsx`; `config::kSourceOutputTargets` names `ff9`; the four retail corpora open 56/56,
+  36/36, 85/85 and 75/75 with the census figures of docs/100/101/103 reproduced exactly.
+* **§9 open item 1 (the FF7 `delta−2` cut) is resolved**: the FF9 importer uses the full written span,
+  re-measured with five oracle probes; see §1.4's implementation note.
+* **§4.2's overlap lanes and the Phase-2 writer gaps are implemented.** Importers split a monophonic
+  source channel into non-overlapping model tracks (FF5 max 20, FF6 max 25, CT max 22, FF1 up to 32 after
+  deterministic packing) so no note is lost on the V3 target; the FF9 writer gained the 16-slot
+  instrument set (`Empty` default / `Declared` / `DerivePerProgram`), the absolute-key octave derivation
+  and the long-note/tie/rest expansion into chained explicit-length events (the old "over 256 ticks"
+  drop class is gone). The PSX importers do not need a declared set because their key splits are baked as
+  `A1` programs; a faithful VAB region set would need tone key ranges in `PsxArtSpec` (docs/107 §8).
+* **Verified beyond the reader**: every family was exported through the product's own PSF exporter and
+  run on the **real FF9 driver** via the PSF-SPU-Player MCP oracle: the exported text prefix is
+  byte-identical to the user's FF9 document, the driver keys the expected notes, and every sample/loop
+  address the driver writes is inside the converted collection (docs/107 §7.3).
+* **Remaining named limits** (docs/107 §8): sub-semitone bend gestures dropped with counts; the CC10 ×
+  tone-pan combination law unmeasured; FF1's 37% same-channel overlaps widen the model's track count;
+  one FF6 document (315a) exceeds the V3 sequence block's u16 size and is refused by name; the FF9
+  reader's 24-track import cap and its 400,000-tick analysis bound are source-independent model limits;
+  CT needs the user's real `ct.psflib` beside its songs.

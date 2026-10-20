@@ -63,6 +63,12 @@ defect: getting the music to sound is the round's goal, and dynamic allocation i
 
 The delta table is FF7/FF8's 11-entry `u16` table, byte-identical in the FF8 image and in the FF9
 snapshot union: `{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4}` ticks, 48 ticks per beat (`docs/63` §4.1).
+A written span longer than the explicit form's 256 ticks — or a tie/rest — is encoded as the normal
+target form: a note/rest byte (or the largest delta-table value when that costs no extra event) followed
+by **chained `0xFC` / `0xFD` explicit-length events** whose tick bytes sum to the span exactly. That is
+how a long held note travels; it is not a format limit (measured on the corpus's explicit forms below),
+and since 2026-10-20 the FF7→V3 mapper expands long spans this way instead of dropping them (docs/107
+§6.2).
 Measured corpus counts (track streams, forward jumps followed, each track walked to its end): **81,570
 note events**, **54,936 tie events**, **64,339 rest events** (the explicit-length forms `0xF0..0xFD` are a
 large share of those: the corpus relies on them heavily), 97,878 command events, 4,643 `FE` events,
