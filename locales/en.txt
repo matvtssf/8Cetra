@@ -1135,6 +1135,14 @@ effect.node.panLfoDepth.name = Pan LFO depth
 effect.node.panLfoDepth.explain = 0xBD, the width of the pan wobble (a Step inside the armed region). A depth with no arm wobbles nothing.
 effect.node.panLfoOff.name = Pan LFO off
 effect.node.panLfoOff.explain = 0xBE, switches the pan LFO off; the lane returns to the pan position in force.
+effect.node.tremoloArm.name = Tremolo LFO
+effect.node.tremoloArm.explain = 0xB8: tremolo on (delay, rate, LFO form). Rate law inferred (literal Hz; docs/32); an FF4 $D7 is one-sided.
+effect.node.tremoloDepth.name = Tremolo depth
+effect.node.tremoloDepth.explain = 0xB9, how deep the volume wobble is.
+effect.node.tremoloSlide.name = Tremolo depth fade
+effect.node.tremoloSlide.explain = 0xDE, a depth ramp: start handle = length, landing = target. An interrupted slide is cut and read-only.
+effect.node.tremoloOff.name = Tremolo off
+effect.node.tremoloOff.explain = 0xBA, switches the tremolo off; the region ends here.
 effect.page.title = TYPED NODES
 effect.page.click = click a node on the lane to explain it here
 effect.page.selected = selected node

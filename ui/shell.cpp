@@ -18173,6 +18173,48 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     ": the Pan page shows typed pan/panbrello nodes, cuts included, and explains the selected one");
     }
   }
+  // THE TREMOLO PAGE'S TYPED NODES (docs/93, increment 3 of 5). Same readback contract as Pan: the page's own
+  // counts must account for every node and the pane must have rendered a story.
+  {
+    int tremoloTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) == QLatin1String("Tremolo")) {
+        tremoloTab = i;
+        break;
+      }
+    }
+    if (tremoloTab < 0) {
+      out.push_back("effect rack tremolo nodes: this track has no Tremolo tab - not measured");
+    } else {
+      const QString report = rack_->pageEffectNodeReport(tremoloTab);
+      const auto field = [&](const char* name) {
+        const QString key = QString::fromLatin1(name) + QStringLiteral("=");
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        return std::atoi(report.mid(at + key.size()).toStdString().c_str());
+      };
+      const int pageNodes = field("nodes");
+      const int sets = field("sets");
+      const int ramps = field("ramps");
+      const int arms = field("arms");
+      const int steps = field("steps");
+      const int offs = field("offs");
+      const int cuts = field("cuts");
+      const int paneChars = field("paneChars");
+      const int modelNodes = field("modelNodes");
+      const bool accounts = pageNodes > 0 && sets + ramps + arms + steps + offs + cuts == pageNodes;
+      const bool readback = !report.isEmpty() && report.startsWith(QStringLiteral("nodes=")) &&
+                            modelNodes == pageNodes;
+      const QString values = rack_->pageValues(tremoloTab);
+      std::snprintf(line, sizeof(line),
+                    "effect rack tremolo nodes: %s values='%s'", report.toStdString().c_str(),
+                    values.left(60).toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack tremolo nodes: ") +
+                    (accounts && readback && paneChars > 40 ? "PASS" : "FAIL") +
+                    ": the Tremolo page shows typed arm/depth/slide/off nodes and explains the selected one");
+    }
+  }
   bool content = true;
   for (int i = 0; i < rack_->tabCount(); ++i) {
     if (rack_->pageLaneCount(i) <= 0 && rack_->pageValues(i).isEmpty()) content = false;

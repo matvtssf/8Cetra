@@ -45,6 +45,18 @@ constexpr EffectNodeInfo kInfos[] = {
      "effect.node.panLfoOff.explain", NodeLaw::Inferred,
      "docs/32 §2.2 (off [C])", 0xBE,
      "PanLfoOff", false},
+    {EffectNodeKind::TremoloArm, EffectNodeSink::Tremolo, "effect.node.tremoloArm.name",
+     "effect.node.tremoloArm.explain", NodeLaw::Inferred,
+     "docs/32 §2.2, §2.1", 0xB8, "Tremolo", false},
+    {EffectNodeKind::TremoloDepth, EffectNodeSink::Tremolo, "effect.node.tremoloDepth.name",
+     "effect.node.tremoloDepth.explain", NodeLaw::Inferred, "docs/32 §2.2", 0xB9,
+     "TremoloDepth", false},
+    {EffectNodeKind::TremoloSlide, EffectNodeSink::Tremolo, "effect.node.tremoloSlide.name",
+     "effect.node.tremoloSlide.explain", NodeLaw::Inferred, "docs/77 §1", 0xDE,
+     "TremoloDepthFade", false},
+    {EffectNodeKind::TremoloOff, EffectNodeSink::Tremolo, "effect.node.tremoloOff.name",
+     "effect.node.tremoloOff.explain", NodeLaw::Inferred, "docs/32 §2.2", 0xBA, "TremoloOff",
+     false},
 };
 
 }  // namespace
@@ -71,9 +83,9 @@ const char* nodeLawKey(NodeLaw law) noexcept {
 }
 
 bool tabHasEffectNodes(EffectKind kind) noexcept {
-  // The modulation tabs grow one increment at a time (docs/93 §7); Pan is first. A tab with no model yet
-  // must not be drawn with an empty glyph layer as though the song had no nodes.
-  return kind == EffectKind::Pan;
+  // The modulation tabs grow one increment at a time (docs/93 §7/§8). A tab with no model yet must not be
+  // drawn with an empty glyph layer as though the song had no nodes.
+  return kind == EffectKind::Pan || kind == EffectKind::TremoloDepth;
 }
 
 namespace {
@@ -210,6 +222,11 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
         depth.settings.depth = depth.value;
         nodes.push_back(depth);
         lfoDepth = depth.value;
+        if (openArm != static_cast<std::size_t>(-1)) {
+          // The pane must show the depth IN FORCE, not the value at the instant 0xBC happened: a song usually
+          // writes 0xBD on the same tick, so the arm's initial 0 would be a misleading "depth 0".
+          nodes[openArm].settings.depth = lfoDepth;
+        }
         break;
       }
       case 0xBE: {  // Pan LFO off
@@ -245,12 +262,153 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
   }
 }
 
+// The tremolo sink: a depth lane with an arm (delay/rate/form), depth sets, and depth slides. A depth slide is
+// the same promise as a pan fade, so an interrupted one is CUT exactly the same way - the node list and the
+// lane (which shares the cut rule) can never disagree.
+void extractTremolo(const Sequence& sequence, std::uint8_t track, std::vector<EffectNode>& nodes) {
+  int depthValue = 0;
+  std::size_t openArm = static_cast<std::size_t>(-1);
+
+  struct PendingSlide {
+    bool active = false;
+    std::int32_t startTick = 0;
+    int from = 0;
+    std::int32_t landTick = 0;
+    int target = 0;
+    std::int32_t length = 0;
+    std::uint32_t offset = kNoOffset;
+  };
+  PendingSlide slide;
+
+  const auto emitSlideLanding = [&]() {
+    EffectNode land;
+    land.kind = EffectNodeKind::TremoloSlide;
+    land.sink = EffectNodeSink::Tremolo;
+    land.shape = rampShape(slide.from, slide.target);
+    land.tick = slide.landTick;
+    land.value = slide.target;
+    land.target = slide.target;
+    land.lengthTicks = slide.length;
+    land.rampEnd = true;
+    land.offset = slide.offset;
+    nodes.push_back(land);
+  };
+  const auto settleSlideAt = [&](std::int32_t tick) {
+    if (!slide.active) return;
+    if (tick >= slide.landTick) {
+      emitSlideLanding();
+      slide.active = false;
+      return;
+    }
+    EffectNode cut;
+    cut.kind = EffectNodeKind::TremoloSlide;
+    cut.sink = EffectNodeSink::Tremolo;
+    cut.shape = NodeShape::Cut;
+    cut.tick = tick;
+    cut.value = valueAt(slide.startTick, slide.from, slide.landTick, slide.target, tick);
+    cut.target = slide.target;
+    cut.lengthTicks = slide.length;
+    cut.rampEnd = true;
+    cut.readOnly = true;
+    nodes.push_back(cut);
+    slide.active = false;
+  };
+
+  std::int32_t lastTick = 0;
+  for (const Event& e : sequence.tracks[track].events) {
+    lastTick = std::max(lastTick, e.tick);
+    switch (e.opcode) {
+      case 0xB8: {  // Tremolo arm: delay, rate, form
+        EffectNode arm;
+        arm.kind = EffectNodeKind::TremoloArm;
+        arm.sink = EffectNodeSink::Tremolo;
+        arm.shape = NodeShape::Arm;
+        arm.tick = e.tick;
+        arm.value = depthValue;
+        arm.offset = e.offset;
+        arm.settings.delay = static_cast<int>(e.raw[0]);
+        arm.settings.rate = static_cast<int>(e.raw[1]);
+        arm.settings.form = static_cast<int>(e.raw[2]) & 0x0F;
+        arm.settings.depth = depthValue;
+        nodes.push_back(arm);
+        openArm = nodes.size() - 1;
+        break;
+      }
+      case 0xB9: {  // TremoloDepth: a Set
+        settleSlideAt(e.tick);
+        depthValue = static_cast<int>(e.operand) & 0x7F;
+        EffectNode depth;
+        depth.kind = EffectNodeKind::TremoloDepth;
+        depth.sink = EffectNodeSink::Tremolo;
+        depth.shape = NodeShape::Set;
+        depth.tick = e.tick;
+        depth.value = depthValue;
+        depth.offset = e.offset;
+        nodes.push_back(depth);
+        if (openArm != static_cast<std::size_t>(-1)) {
+          nodes[openArm].settings.depth = depthValue;
+          nodes[openArm].value = depthValue;  // the tremolo lane's value IS the depth parameter
+        }
+        break;
+      }
+      case 0xDE: {  // TremoloDepthFade: length, target
+        settleSlideAt(e.tick);
+        const std::int32_t length = e.raw[0] == 0 ? 256 : static_cast<std::int32_t>(e.raw[0]);
+        const int target = static_cast<int>(e.raw[1]) & 0x7F;
+        EffectNode start;
+        start.kind = EffectNodeKind::TremoloSlide;
+        start.sink = EffectNodeSink::Tremolo;
+        start.shape = rampShape(depthValue, target);
+        start.tick = e.tick;
+        start.value = depthValue;
+        start.target = target;
+        start.lengthTicks = length;
+        start.offset = e.offset;
+        nodes.push_back(start);
+        slide.active = true;
+        slide.startTick = e.tick;
+        slide.from = depthValue;
+        slide.landTick = e.tick + length;
+        slide.target = target;
+        slide.length = length;
+        slide.offset = e.offset;
+        depthValue = target;
+        break;
+      }
+      case 0xBA: {  // Tremolo off
+        settleSlideAt(e.tick);
+        EffectNode off;
+        off.kind = EffectNodeKind::TremoloOff;
+        off.sink = EffectNodeSink::Tremolo;
+        off.shape = NodeShape::Off;
+        off.tick = e.tick;
+        off.offset = e.offset;
+        nodes.push_back(off);
+        if (openArm != static_cast<std::size_t>(-1)) {
+          nodes[openArm].regionEndTick = e.tick;
+          nodes[openArm].regionStillOn = false;
+          openArm = static_cast<std::size_t>(-1);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (slide.active) emitSlideLanding();
+  if (openArm != static_cast<std::size_t>(-1)) {
+    nodes[openArm].regionEndTick = std::max(lastTick, nodes[openArm].tick);
+    nodes[openArm].regionStillOn = true;
+  }
+}
+
 }  // namespace
 
 std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track, EffectKind tabKind) {
   std::vector<EffectNode> nodes;
   if (track >= sequence.tracks.size() || !tabHasEffectNodes(tabKind)) return nodes;
   if (tabKind == EffectKind::Pan) extractPan(sequence, track, nodes);
+  if (tabKind == EffectKind::TremoloDepth) extractTremolo(sequence, track, nodes);
   std::stable_sort(nodes.begin(), nodes.end(),
                    [](const EffectNode& a, const EffectNode& b) { return a.tick < b.tick; });
   return nodes;

@@ -67,6 +67,10 @@ enum class EffectNodeKind : std::uint8_t {
   PanLfoArm,     // 0xBC PanLfo: switches the modulator on (rate, form)
   PanLfoDepth,   // 0xBD PanLfoDepth: a Step inside the armed region
   PanLfoOff,     // 0xBE PanLfoOff
+  TremoloArm,    // 0xB8 Tremolo arm: delay, rate, form; the region runs to its Off
+  TremoloDepth,  // 0xB9 TremoloDepth: a Set of the depth in force
+  TremoloSlide,  // 0xDE TremoloDepthFade: length + target; rampEnd distinguishes start from landing/cut
+  TremoloOff,    // 0xBA Tremolo off
   Count
 };
 

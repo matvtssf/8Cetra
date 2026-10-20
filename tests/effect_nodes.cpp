@@ -43,7 +43,7 @@ void check(bool condition, const std::string& what) {
 }
 
 Event control(std::uint8_t opcode, std::int32_t tick, std::uint32_t offset, int operands, int first,
-              int second) {
+              int second, int third = 0) {
   Event e;
   e.offset = offset;
   e.opcode = opcode;
@@ -53,6 +53,7 @@ Event control(std::uint8_t opcode, std::int32_t tick, std::uint32_t offset, int 
   e.operand = operands == 1 ? first : 0;
   e.raw[0] = static_cast<std::uint8_t>(first);
   e.raw[1] = static_cast<std::uint8_t>(second);
+  e.raw[2] = static_cast<std::uint8_t>(third);  // 0xB4/0xB8 arms carry delay, rate AND form
   return e;
 }
 
@@ -189,10 +190,48 @@ int main() {
           "an arm with no off command reports a region that is still on");
   }
 
+  // ---- Tremolo: arm -> depth -> depth slide -> off, with the settings and the slide's landing/cut ------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xB9, 0, 0x20, 1, 20, 0));     // depth 20
+    seq.tracks[0].events.push_back(control(0xB8, 100, 0x21, 3, 5, 3, 2)); // arm: delay 5, rate 3, form 2
+    seq.tracks[0].events.push_back(control(0xDE, 200, 0x22, 2, 48, 80));  // slide to 80 over 48 ticks
+    seq.tracks[0].events.push_back(control(0xBA, 480, 0x23, 0, 0, 0));    // off
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::TremoloDepth);
+    check(nodes.size() == 5, "depth, arm, slide start, slide landing and off are five nodes");
+    const EffectNode* arm = findNode(nodes, EffectNodeKind::TremoloArm, 100);
+    check(arm != nullptr, "the 0xB8 is a TremoloArm node");
+    if (arm != nullptr) {
+      check(arm->shape == NodeShape::Arm, "its shape is Arm");
+      check(arm->settings.delay == 5 && arm->settings.rate == 3 && arm->settings.form == 2,
+            "carrying delay, rate and LFO form - the three operands a 0xB8 really has");
+      check(arm->regionEndTick == 480 && !arm->regionStillOn, "the region runs to the 0xBA off");
+      check(akseq::edit::effectNodeInfo(EffectNodeKind::TremoloArm).law == NodeLaw::Inferred,
+            "the tremolo rate law is INFERRED (docs/32 section 2.2 flags the Player's literal-Hz read)");
+    }
+    const EffectNode* landing = findNode(nodes, EffectNodeKind::TremoloSlide, 248, true);
+    check(landing != nullptr && landing->value == 80 && !landing->readOnly,
+          "a depth slide that was not interrupted lands on its target at its own tick");
+  }
+
+  {
+    // AN INTERRUPTED DEPTH SLIDE IS A CUT, not a depth that arrived late: 0xB9 at tick 200 inside a
+    // 0xDE running from depth 0 to 120 over 240 ticks. 120 * 100/240 = 50.
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xDE, 100, 0x20, 2, 240, 120));
+    seq.tracks[0].events.push_back(control(0xB9, 200, 0x21, 1, 10, 0));
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::TremoloDepth);
+    check(countKind(nodes, EffectNodeKind::TremoloSlide) == 2, "start + cut; NO landing at tick 340");
+    const EffectNode* cut = findNode(nodes, EffectNodeKind::TremoloSlide, 200, true);
+    check(cut != nullptr && cut->shape == NodeShape::Cut && cut->readOnly,
+          "the interrupting 0xB9 cuts the slide and the cut is read-only");
+    if (cut != nullptr) check(cut->value == 50 && cut->target == 120, "with the interpolated value and the aim kept");
+  }
+
   // ---- The registry: keys (not words), law status, opcodes ----------------------------------------------
   {
     const auto infos = akseq::edit::effectNodeInfos();
-    check(infos.size() == 5, "five Pan-kind registry rows");
+    check(infos.size() == 9, "five Pan-kind and four Tremolo-kind registry rows");
     bool allNamesResolve = true;
     bool allExplainsResolve = true;
     for (const auto& info : infos) {
@@ -218,6 +257,12 @@ int main() {
 
   // ---- Export outcomes: native on PS1, converted on SNES, dropped where the target has no pan LFO -------
   {
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::TremoloArm, LevelTargetFamily::SnesV4) ==
+              LevelExportOutcome::Baked,
+          "ff6 has its own tremolo commands ($CB/$CC), so a tremolo arm is converted, not dropped");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::TremoloSlide, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Baked,
+          "ff4 converts the depth slide with the rest of the tremolo");
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanSet, LevelTargetFamily::PlayStation) ==
               LevelExportOutcome::Native,
           "a pan set is a native PS1 event");
@@ -240,6 +285,15 @@ int main() {
     Sequence seq = emptyTrack();
     seq.tracks[0].events.push_back(control(0xAA, 0, 0x20, 1, 64, 0));
     check(akseq::edit::tabHasEffectNodes(EffectKind::Pan), "the Pan tab has a typed-node model");
+    check(akseq::edit::tabHasEffectNodes(EffectKind::TremoloDepth),
+          "the Tremolo tab has a typed-node model too");
+    Sequence trem;
+    trem.tracks.resize(1);
+    trem.tracks[0].events.push_back(control(0xB9, 0, 0x30, 1, 10, 0));
+    check(!akseq::edit::effectNodes(trem, 0, EffectKind::TremoloDepth).empty(),
+          "asking the model for the Tremolo tab returns its typed nodes");
+    check(akseq::edit::effectNodes(seq, 0, EffectKind::TremoloDepth).empty(),
+          "and a Pan-only track yields no tremolo nodes rather than invented ones");
     check(!akseq::edit::tabHasEffectNodes(EffectKind::Volume),
           "the Volume tab's nodes come from docs/91's model, not this one");
     check(akseq::edit::effectNodes(seq, 0, EffectKind::Volume).empty(),

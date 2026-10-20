@@ -204,9 +204,9 @@ class LaneCanvas : public QWidget {
   // pane whose sentences are catalogue keys, and the pan LFO's REGION drawn as a mini-scope from the driver's
   // own form table instead of a flat band.
   [[nodiscard]] int yForEffectNode(int value, const QRect& band) const;
-  [[nodiscard]] int panValueAt(std::int32_t tick) const;
-  [[nodiscard]] int panLfoDepthAt(std::int32_t tick) const;
-  void paintPanLfoScope(QPainter& p, const QRect& band);
+  [[nodiscard]] int laneValueAt(std::int32_t tick) const;
+  [[nodiscard]] int lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) const;
+  void paintLfoScopes(QPainter& p, const QRect& band);
   void paintEffectNodes(QPainter& p, const QRect& band);
   void paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& node, int x, int y, bool selected);
   void paintEffectPane(QPainter& p);
@@ -926,9 +926,10 @@ int LaneCanvas::yForEffectNode(int value, const QRect& band) const {
   return plotBottom - static_cast<int>(std::lround(f * plotH));
 }
 
-int LaneCanvas::panValueAt(std::int32_t tick) const {
-  // The PAN lane's value in force at a tick (the centre a panbrello wobbles about). A fade interpolates; a
-  // set holds. This is the same reading the lane's own drawing uses, so the scope cannot drift off the line.
+int LaneCanvas::laneValueAt(std::int32_t tick) const {
+  // The page lane's value in force at a tick: the centre a panbrello wobbles about, or the depth level a
+  // tremolo/vibrato scope sits on. A fade interpolates; a set holds. This is the same reading the lane's own
+  // drawing uses, so the scope cannot drift off the line.
   if (lanes_.empty() || lanes_.front().points.empty()) return 64;
   const EffectLane& lane = lanes_.front();
   int value = lane.points.front().value;
@@ -948,43 +949,52 @@ int LaneCanvas::panValueAt(std::int32_t tick) const {
   return value;
 }
 
-int LaneCanvas::panLfoDepthAt(std::int32_t tick) const {
+int LaneCanvas::lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) const {
+  using akseq::edit::EffectNodeKind;
+  using akseq::edit::EffectNodeSink;
   int depth = 0;
   for (const auto& node : effectNodes_) {
     if (node.tick > tick) break;
-    if (node.kind == akseq::edit::EffectNodeKind::PanLfoDepth) depth = node.value;
-    if (node.kind == akseq::edit::EffectNodeKind::PanLfoArm && node.settings.depth >= 0 &&
-        node.settings.depth > depth) {
+    if (sink == EffectNodeSink::PanLfo && node.kind == EffectNodeKind::PanLfoDepth) depth = node.value;
+    if (sink == EffectNodeSink::Tremolo && node.kind == EffectNodeKind::TremoloDepth) depth = node.value;
+    if (node.shape == akseq::edit::NodeShape::Arm && node.sink == sink && node.settings.depth > depth) {
       depth = node.settings.depth;
     }
   }
   return depth;
 }
 
-void LaneCanvas::paintPanLfoScope(QPainter& p, const QRect& band) {
+void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
   // THE LFO SHAPE, FROM THE DRIVER'S OWN TABLE (the user: "The envelopes also need to show the pan LFO shape in
-  // the envelope"). For every armed region, the pan lane's centre line is offset by the form's own amplitudes
-  // (-1..1) scaled by the depth in force, so the drawn width IS the excursion the model states. The horizontal
-  // scale is readable-on-purpose; the pane prints the rate operand and its law status rather than pretending a
-  // pixel width is a frequency.
-  using akseq::edit::EffectNodeKind;
+  // the envelope"). For every armed region the page draws the form's own amplitudes as a mini scope: the signal
+  // path base + form*depth filled faintly to the centre line, so a square form reads square, a sine reads sine
+  // and a staircase reads steps. The horizontal scale is readable-on-purpose; the pane prints the rate operand
+  // and its law status rather than pretending a pixel width is a frequency.
+  using akseq::edit::EffectNodeSink;
+  using akseq::edit::NodeShape;
   if (seq_ == nullptr || lanes_.empty()) return;
-  if (lanes_.front().kind != EffectKind::Pan) return;
   p.save();
   p.setClipRect(band.adjusted(1, 1, -1, -1));
-  const QColor colour = theme_.effectColour(EffectKind::PanLfo, Theme::EffectSegmentType::Set);
+  const int plotTop = band.top() + kPlotPad;
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
   for (const auto& node : effectNodes_) {
-    if (node.kind != EffectNodeKind::PanLfoArm) continue;
+    if (node.shape != NodeShape::Arm) continue;
     if (node.regionEndTick <= node.tick) continue;
     const int xStart = std::max(band.left() + 1, xForTick(node.tick));
     const int xEnd = std::min(band.right() - 1, xForTick(node.regionEndTick));
     if (xEnd - xStart < 4) continue;
 
+    const bool isPan = node.sink == EffectNodeSink::PanLfo;
+    const EffectKind colourKind =
+        isPan ? EffectKind::PanLfo
+              : (node.sink == EffectNodeSink::Tremolo ? EffectKind::TremoloDepth
+                                                      : EffectKind::VibratoDepth);
+    const QColor colour = theme_.effectColour(colourKind, Theme::EffectSegmentType::Set);
     const akseq::play::LfoForm* form =
         akseq::play::lfoForm(static_cast<unsigned>(node.settings.form));
     const bool usable = form != nullptr && form->count > 3 && form->values != nullptr;
-    const std::size_t loopLength =
-        usable ? (form->count - 3 - form->loopStart) : 0;
+    const std::size_t loopLength = usable ? (form->count - 3 - form->loopStart) : 0;
 
     if (!usable) {
       // A SHAPE THIS BUILD DOES NOT CARRY IS DRAWN AS A NEUTRAL BAND AND SAID SO IN THE PANE, never as a sine.
@@ -999,27 +1009,36 @@ void LaneCanvas::paintPanLfoScope(QPainter& p, const QRect& band) {
 
     // A readable horizontal scale: one form step every 9 px. The row's own step cadence is in the rate operand
     // and the law, not in this drawing (docs/93 §5: a mini scope, not a frequency claim).
-    //
-    // THE WAVE, NOT A SWAPPING BAND. The first version drew base+depth and base-depth as two edges, which for a
-    // SQUARE form (shape 1) swap every step and criss-cross - a flat-looking hatched band, not the shape. The
-    // signal itself is what the user asked to see, so the scope draws base + form*depth as ONE path and fills
-    // faintly down to the centre line; a square form reads square, a sine reads sine, a staircase reads steps.
     constexpr double kPixelsPerStep = 9.0;
     QVector<QPointF> wave;
     QVector<QPointF> centre;
     for (int x = xStart; x <= xEnd; x += 2) {
       const auto tick = static_cast<std::int32_t>(
           std::llround((static_cast<double>(x + scrollX_ - originX_)) / std::max(1e-9, pixelsPerTick_)));
-      const int base = panValueAt(tick);
-      const int depth = panLfoDepthAt(tick);
+      const int base = laneValueAt(tick);
+      const int depth = lfoDepthAt(tick, node.sink);
       const long step = static_cast<long>((x - xStart) / kPixelsPerStep);
       const std::size_t index =
           form->loopStart + static_cast<std::size_t>(step % static_cast<long>(loopLength));
       const double norm =
           std::clamp(static_cast<double>(form->values[index]) / 32767.0, -1.0, 1.0);
-      const int offset = static_cast<int>(std::lround(norm * depth));
-      wave.push_back(QPointF(x, yForEffectNode(std::clamp(base + offset, 0, 127), band)));
-      centre.push_back(QPointF(x, yForEffectNode(base, band)));
+      const int centreY = yForEffectNode(base, band);
+      int waveY = centreY;
+      if (isPan) {
+        // PAN: the excursion is in PAN UNITS, so the band is the pan position the audio visits. This is the
+        // same unit the pan lane draws and the same one 0xBD's depth operand states.
+        const int offset = static_cast<int>(std::lround(norm * depth));
+        waveY = yForEffectNode(std::clamp(base + offset, 0, 127), band);
+      } else {
+        // TREMOLO / VIBRATO: the lane draws the DEPTH PARAMETER, not the modulated level, so a value-unit band
+        // would be a category error. Draw the shape at a readable amplitude scaled by depth and keep the
+        // numbers (delay/rate/form/depth and the law badge) in the pane.
+        const int amplitudePx = static_cast<int>(std::lround((depth / 127.0) * (plotH * 0.35)));
+        waveY = centreY - static_cast<int>(std::lround(norm * amplitudePx));
+        waveY = std::clamp(waveY, band.top() + 2, band.bottom() - 2);
+      }
+      wave.push_back(QPointF(x, waveY));
+      centre.push_back(QPointF(x, centreY));
     }
     if (wave.size() < 2) continue;
     QPolygonF area;
@@ -1041,8 +1060,12 @@ void LaneCanvas::paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& no
                                   bool selected) {
   using akseq::edit::EffectNodeSink;
   using akseq::edit::NodeShape;
-  const bool panLfo = node.sink == EffectNodeSink::PanLfo;
-  const EffectKind colourKind = panLfo ? EffectKind::PanLfo : EffectKind::Pan;
+  const EffectKind colourKind =
+      node.sink == EffectNodeSink::PanLfo     ? EffectKind::PanLfo
+      : node.sink == EffectNodeSink::Tremolo  ? EffectKind::TremoloDepth
+      : node.sink == EffectNodeSink::Vibrato  ? EffectKind::VibratoDepth
+      : node.sink == EffectNodeSink::Pitch    ? EffectKind::PitchWheel
+                                              : EffectKind::Pan;
   Theme::EffectSegmentType segment = Theme::EffectSegmentType::Set;
   if (node.shape == NodeShape::RampUp) segment = Theme::EffectSegmentType::FadeIn;
   if (node.shape == NodeShape::RampDown) segment = Theme::EffectSegmentType::FadeOut;
@@ -1193,8 +1216,12 @@ QString LaneCanvas::selectedEffectNodeText() const {
   if (node.shape == NodeShape::RampUp) name += QStringLiteral(" (") + tr("level.page.direction.up") + QStringLiteral(")");
   if (node.shape == NodeShape::RampDown) name += QStringLiteral(" (") + tr("level.page.direction.down") + QStringLiteral(")");
   lines << name;
-  lines << tr("effect.page.values", {{"tick", std::to_string(node.tick)},
-                                     {"value", std::to_string(node.value)}});
+  // An ARM node's "value" is only the depth in force when it was switched on; the settings line below already
+  // shows the depth, so repeating it costs a line the short ribbon pane does not have.
+  if (node.shape != NodeShape::Arm) {
+    lines << tr("effect.page.values", {{"tick", std::to_string(node.tick)},
+                                       {"value", std::to_string(node.value)}});
+  }
   if (node.kind == EffectNodeKind::PanRamp) {
     lines << tr("effect.page.ramp", {{"target", std::to_string(node.target)},
                                      {"length", std::to_string(node.lengthTicks)}});
@@ -1749,7 +1776,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
       paintLevelNodes(p, band);
     } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(lane.kind)) {
       // The LFO REGION first (it is a band behind the curve), then the typed glyphs on top of the curve.
-      paintPanLfoScope(p, band);
+      paintLfoScopes(p, band);
       paintEffectNodes(p, band);
     }
     y += bandH + kLaneGap;

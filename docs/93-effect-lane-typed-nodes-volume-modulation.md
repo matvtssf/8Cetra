@@ -195,11 +195,25 @@ instead of growing a second. The volume glyph switch gained an explicit default 
   glyph itself is exercised by the hand-built core test (and by the same shared glyph code every tab uses),
   not by a screenshot; that is stated rather than implied.
 
-## 8. Remaining increments (planned)
+**Increment 3 — Tremolo (this commit).** `EffectNodeKind` gains TremoloArm (`0xB8`: delay, rate, form —
+three real operands), TremoloDepth (`0xB9`), TremoloSlide (`0xDE`: length + target, cut when interrupted, same
+rule as a pan ramp) and TremoloOff (`0xBA`). `extractTremolo` opens a region at the arm and closes it at the off
+(or end of track), syncs the arm's displayed depth to the `0xB9` in force (a song writes both on the same tick,
+so the arm's initial 0 must not read as "depth 0"), and the UI path from increment 2 draws it automatically:
+kind counts in the strip, glyphs on the lane, the pane's settings/region/law/export, and the SAME mini-scope
+generalised to any Arm node (the tremolo/vibrato lane draws a DEPTH PARAMETER, so the scope draws the form at a
+readable depth-scaled amplitude around the lane value instead of pretending the parameter is the modulated
+level; the pane carries the numbers and the INFERRED badge because the Player reads the rate as literal Hz —
+docs/32 §2.2). Screenshot: 301 Cosmo Canyon track 1 (arm delay 24, rate 1, form 6, depth 60, region to end of
+track) — the staircase form is visible about the centre line and the pane fits name/settings/region/source/
+explanation/law/export. `tests/effect_nodes.cpp` grew to 75 checks (arm settings + region, a depth slide landing
+at 248, an interrupted slide cut at 200 with interpolated 50, ff6 converts tremolo rather than dropping it,
+tab-guard dispatch).
 
-3. **Tremolo** — extract arm/depth/slide/off, truncation for `0xDE`, tests, keys, screenshot.
-4. **Vibrato** — extract arm/depth/slide/off, truncation for `0xDD`, measured/inferred badges, tests, keys,
-   screenshot.
+## 9. Remaining increments (planned)
+
+4. **Vibrato** — extract arm/depth/slide/off, truncation for `0xDD`, measured badges (docs/32 §2.2 has measured
+   rate/depth), tests, keys, screenshot.
 5. **Pitch** — extract slide/portamento/tune/transpose/octave one-shots and state, `0xA4` truncation, tests,
    keys, screenshot.
 

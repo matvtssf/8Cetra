@@ -950,6 +950,14 @@ effect.node.panLfoDepth.name = パンLFO深さ
 effect.node.panLfoDepth.explain = 0xBD、パンの揺れ幅 (アーム中のステップ)。アームなしでは何も揺らしません。
 effect.node.panLfoOff.name = パンLFOオフ
 effect.node.panLfoOff.explain = 0xBE、パンLFOをオフにします。レーンは有効なパン位置に戻ります。
+effect.node.tremoloArm.name = トレモロLFO
+effect.node.tremoloArm.explain = 0xB8: トレモロオン (ディレイ・レート・LFOフォーム)。レートの法則は推定 (生のHz; docs/32)。FF4 の $D7 は片側のみ。
+effect.node.tremoloDepth.name = トレモロ深さ
+effect.node.tremoloDepth.explain = 0xB9、音量の揺れの深さ。
+effect.node.tremoloSlide.name = トレモロ深さフェード
+effect.node.tremoloSlide.explain = 0xDE、深さのランプ: 開始=長さ、着地=目標値。中断されたスライドはカットされ読み取り専用です。
+effect.node.tremoloOff.name = トレモロオフ
+effect.node.tremoloOff.explain = 0xBA、トレモロをオフにします。範囲はここで終わります。
 effect.page.title = 型付きノード
 effect.page.click = レーン上のノードをクリックするとここに説明が出ます
 effect.page.selected = 選択中のノード
