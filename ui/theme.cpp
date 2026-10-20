@@ -208,6 +208,17 @@ Theme Theme::dark() {
   t.effectCrossfadeFadeIn = QColor(130, 245, 235);
   t.effectCrossfadeFadeOut = QColor(15, 105, 95);
 
+  // PMOD: lime/chartreuse family - the bright hue no other effect owns, so it cannot be mistaken for Pan's
+  // purple or Sample Offset's pink in the crowded tab strip.
+  t.effectPitchMod = QColor(165, 225, 40);
+  t.effectPitchModFadeIn = QColor(215, 255, 125);
+  t.effectPitchModFadeOut = QColor(80, 115, 10);
+
+  // Noise: neutral grey family. Noise has no pitch, so it has no hue: the desaturation is the label.
+  t.effectNoise = QColor(158, 170, 186);
+  t.effectNoiseFadeIn = QColor(222, 232, 245);
+  t.effectNoiseFadeOut = QColor(82, 92, 108);
+
   // Unknown fallback shares Volume's palette.
   t.effectUnknown = t.effectVolume;
   t.effectUnknownFadeIn = t.effectVolumeFadeIn;
@@ -284,6 +295,14 @@ QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type)
       return type == EffectSegmentType::FadeIn ? effectCrossfadeFadeIn
            : type == EffectSegmentType::FadeOut ? effectCrossfadeFadeOut
            : effectCrossfade;
+    case akseq::edit::EffectKind::PitchMod:
+      return type == EffectSegmentType::FadeIn ? effectPitchModFadeIn
+           : type == EffectSegmentType::FadeOut ? effectPitchModFadeOut
+           : effectPitchMod;
+    case akseq::edit::EffectKind::Noise:
+      return type == EffectSegmentType::FadeIn ? effectNoiseFadeIn
+           : type == EffectSegmentType::FadeOut ? effectNoiseFadeOut
+           : effectNoise;
     default:
       return type == EffectSegmentType::FadeIn ? effectUnknownFadeIn
            : type == EffectSegmentType::FadeOut ? effectUnknownFadeOut

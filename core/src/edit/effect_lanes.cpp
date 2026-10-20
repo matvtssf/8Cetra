@@ -96,6 +96,12 @@ const char* effectKindName(EffectKind kind) {
       return "Sustaining";
     case EffectKind::Crossfade:
       return "Crossfade";
+    case EffectKind::PitchMod:
+      // The user's own shorthand. The full name is fifteen characters and the rack's tab strip is shared
+      // with every other inserted effect; "PMOD" is also how the format's own documentation abbreviates it.
+      return "PMOD";
+    case EffectKind::Noise:
+      return "Noise";
     case EffectKind::Count:
       break;
   }
@@ -179,6 +185,10 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   sustaining.kind = EffectKind::Sustaining;
   EffectLane crossfade;
   crossfade.kind = EffectKind::Crossfade;
+  EffectLane pitchMod;
+  pitchMod.kind = EffectKind::PitchMod;
+  EffectLane noise;
+  noise.kind = EffectKind::Noise;
 
   bool havePan = false;
   bool haveVibrato = false;
@@ -190,6 +200,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   bool havePitchWheel = false;
   bool haveSustaining = false;
   bool haveCrossfade = false;
+  bool havePitchMod = false;
+  bool haveNoise = false;
 
   // The values in force, so a fade knows where it starts.
   int panValue = 64;        // centred, the driver's own default
@@ -340,6 +352,33 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         haveCrossfade = true;
         break;
       }
+      // THE PLAYSTATION HARDWARE SWITCHES. Both are plain two-state commands, so the lane is the same
+      // step shape Slur and Legato already draw - and both carry 0xCE/0xCF / 0xD2/0xD3 delay variants the
+      // player deliberately does NOT act on (their toggle semantics are unestablished), so those are not
+      // turned into lane points here: a point would claim a state change the audio does not perform.
+      case 0xC6:  // PitchModOn
+        addPoint(pitchMod.points, e, e.tick, 1, 1);
+        havePitchMod = true;
+        break;
+      case 0xC7:  // PitchModOff
+        addPoint(pitchMod.points, e, e.tick, 0, 0);
+        havePitchMod = true;
+        break;
+      case 0xC4:  // NoiseOn
+        addPoint(noise.points, e, e.tick, 1, 1);
+        haveNoise = true;
+        break;
+      case 0xC5:  // NoiseOff
+        addPoint(noise.points, e, e.tick, 0, 0);
+        haveNoise = true;
+        break;
+      case 0xAC:
+        // NoiseClock: the generator's RATE, chip-wide. It is not a switch state, so it writes no point -
+        // but a track that sets one is using noise, and the tab must be there to say so. A lane with no
+        // points draws the faded OFF line for the whole track, which is exactly the truth here: the
+        // clock alone leaves the generator silent because no voice was switched to it.
+        haveNoise = true;
+        break;
       default:
         // A NOTE CLEARS THE SLIDE OFFSET — the driver does, and the player matches — so the wheel's
         // accumulated value restarts at the note it belongs to. Only a non-zero value needs a point: a
@@ -406,6 +445,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   if (havePitchWheel) lanes.push_back(std::move(pitchWheel));
   if (haveSustaining) lanes.push_back(std::move(sustaining));
   if (haveCrossfade) lanes.push_back(std::move(crossfade));
+  if (havePitchMod) lanes.push_back(std::move(pitchMod));
+  if (haveNoise) lanes.push_back(std::move(noise));
 
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
@@ -505,7 +546,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
                               EffectKind::Velocity,     EffectKind::SampleOffset,
                               EffectKind::Slur,         EffectKind::Legato,
                               EffectKind::PitchWheel,   EffectKind::Sustaining,
-                              EffectKind::Crossfade};
+                              EffectKind::Crossfade,    EffectKind::PitchMod,
+                              EffectKind::Noise};
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -529,6 +571,10 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool sustainingOn = false;
   bool crossfadeSeen = false;
   bool crossfadeOn = false;
+  bool pitchModSeen = false;
+  bool pitchModOn = false;
+  bool noiseSeen = false;
+  bool noiseOn = false;
   if (track < sequence.tracks.size()) {
     for (const Event& e : sequence.tracks[track].events) {
       switch (e.opcode) {
@@ -639,6 +685,32 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         case 0xF7:
           crossfadeSeen = true;
           break;
+        // THE PLAYSTATION HARDWARE SWITCHES. `inUse` is "the track touches it at all", so an OFF event
+        // alone creates a tab: a track that switched noise off has shown an opinion about noise, and a tab
+        // that only appeared while the effect was on would vanish under the playhead. `on` is the END
+        // state, the same two-question split every other row uses.
+        case 0xC6:
+          pitchModOn = true;
+          pitchModSeen = true;
+          break;
+        case 0xC7:
+          pitchModOn = false;
+          pitchModSeen = true;
+          break;
+        case 0xC4:
+          noiseOn = true;
+          noiseSeen = true;
+          break;
+        case 0xC5:
+          noiseOn = false;
+          noiseSeen = true;
+          break;
+        case 0xAC:
+          // NoiseClock is not a switch, but a track that writes it is using the noise generator, and its
+          // rate is exactly what makes the effect audible. Counting it as "in use" is what gives an
+          // imported sound effect a Noise tab even if its own on command is elsewhere in the stream.
+          noiseSeen = true;
+          break;
         default:
           break;
       }
@@ -707,6 +779,14 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
       case EffectKind::Crossfade:
         row.inUse = crossfadeSeen;
         row.on = crossfadeOn;
+        break;
+      case EffectKind::PitchMod:
+        row.inUse = pitchModSeen;
+        row.on = pitchModOn;
+        break;
+      case EffectKind::Noise:
+        row.inUse = noiseSeen;
+        row.on = noiseOn;
         break;
       case EffectKind::Count:
         break;
@@ -798,6 +878,22 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
       events.push_back(EffectEvent{0xF4, {p1, p2, 0}, 2, "OverlayVoiceOn"});
       break;
     }
+    case EffectKind::PitchMod:
+      // 0xC6 is a bare byte: the SPU sets PMON for the TRACK's voice and the voice BELOW it modulates it.
+      // Which voice that is has already been decided by allocation, so there is no operand to invent here
+      // - and no operand in the format either.
+      events.push_back(EffectEvent{0xC6, {0, 0, 0}, 0, "PitchModOn"});
+      break;
+    case EffectKind::Noise:
+      // BOTH, for the reason reverb's on-event carries a depth: the switch alone can be inaudible. NON
+      // routes the chip's generator into the voice, but the generator's rate is 0xAC's operand, and the
+      // power-on clock (0) steps the LFSR 1.35 times a second - which reads as silence (docs/11 13.10.3).
+      // 50 is a clock the project's own noise measurement rendered audibly, and it is written as a plain
+      // value rather than a derived one because the driver's own field is 6-bit and any of these rates
+      // is a musical choice.
+      events.push_back(EffectEvent{0xC4, {0, 0, 0}, 0, "NoiseOn"});
+      events.push_back(EffectEvent{0xAC, {50, 0, 0}, 1, "NoiseClock"});
+      break;
     case EffectKind::Count:
       break;
   }
@@ -840,6 +936,14 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       break;
     case EffectKind::Crossfade:
       events.push_back(EffectEvent{0xF5, {0, 0, 0}, 0, "OverlayVoiceOff"});
+      break;
+    case EffectKind::PitchMod:
+      events.push_back(EffectEvent{0xC7, {0, 0, 0}, 0, "PitchModOff"});
+      break;
+    case EffectKind::Noise:
+      // The clock register is left alone: it is chip-wide and switching one voice out of noise has no
+      // business changing the rate every other noise voice is running at.
+      events.push_back(EffectEvent{0xC5, {0, 0, 0}, 0, "NoiseOff"});
       break;
     case EffectKind::Volume:
     case EffectKind::Pan:

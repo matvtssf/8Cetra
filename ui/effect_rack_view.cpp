@@ -276,8 +276,11 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
     return parts.join(QStringLiteral("   "));
   }
 
-  if (lane.kind == EffectKind::Slur || lane.kind == EffectKind::Legato ||
-      lane.kind == EffectKind::SampleOffset || lane.kind == EffectKind::Sustaining) {
+  // Every effect that is a two-state switch shows its commands in the effect's own words (ON/OFF), which
+  // is what the per-effect tab is for: the user asked to SEE the switch, not a pair of 1s and 0s. Keyed on
+  // `isSwitchEffect` rather than a hand-written list, so a switch added to the model cannot silently fall
+  // through to the numeric tick:value strip.
+  if (akseq::edit::isSwitchEffect(lane.kind)) {
     QStringList parts;
     for (const auto& pt : lane.points) {
       parts << QStringLiteral("%1:%2")
@@ -289,7 +292,11 @@ QString LaneCanvas::valuesText(const EffectLane& lane) const {
         break;
       }
     }
-    if (parts.isEmpty()) return QString::fromStdString(akseq::loc::tr("effect.rack.noValues"));
+    if (parts.isEmpty()) {
+      // A switch the track touches but has never issued a command for (e.g. only 0xAC NoiseClock): the
+      // lane draws the faded OFF line, and the strip says why there is nothing to list.
+      return QString::fromStdString(akseq::loc::tr("effect.rack.noValues"));
+    }
     return parts.join(QStringLiteral("   "));
   }
 

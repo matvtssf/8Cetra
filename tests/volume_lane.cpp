@@ -561,6 +561,133 @@ int main() {
     }
   }
 
+  // --- PMOD and Noise: the two Playstation hardware switches -----------------------------------------
+  //
+  // Both are ON/OFF effects in the format (0xC6/0xC7 and 0xC4/0xC5), both draw as switch lanes, and the
+  // rack has to list them for a track that touches them. Before this, neither could produce a tab at all:
+  // there was no `EffectKind` for either, so the rack's kind array had nothing to offer. What a tab shows
+  // is the switch lane and its ON/OFF commands, so that is what is pinned here - including the stretch
+  // BEFORE the first command, which the renderer draws as the faded OFF line the user asked for.
+  {
+    using akseq::edit::EffectKind;
+    using akseq::edit::EffectLane;
+    check(akseq::edit::isSwitchEffect(EffectKind::PitchMod),
+          "PMOD is a switch effect, so its lane draws ON/OFF steps rather than a 0..127 curve");
+    check(akseq::edit::isSwitchEffect(EffectKind::Noise),
+          "Noise is a switch effect too, for the same reason");
+
+    Sequence seq = emptyTrack();
+    // Every command is after tick 0, so each lane has an OFF stretch BEFORE its first command: that is
+    // the span the lane painter fills with the faded OFF line. No point is invented for it - the stretch
+    // is implied by the first point being later than tick 0.
+    seq.tracks[0].events.push_back(control(0xC6, 200, 0x40, 0, 0, 0));   // PitchModOn
+    seq.tracks[0].events.push_back(control(0xC7, 640, 0x41, 0, 0, 0));   // PitchModOff
+    seq.tracks[0].events.push_back(control(0xC4, 240, 0x42, 0, 0, 0));   // NoiseOn
+    seq.tracks[0].events.push_back(control(0xAC, 240, 0x43, 1, 50, 0));  // its clock (not a switch state)
+    seq.tracks[0].events.push_back(control(0xC5, 480, 0x44, 0, 0, 0));   // NoiseOff
+
+    const auto lanes = akseq::edit::effectLanes(seq, 0);
+    const auto laneFor = [&](EffectKind kind) -> const EffectLane* {
+      for (const auto& lane : lanes) {
+        if (lane.kind == kind) return &lane;
+      }
+      return nullptr;
+    };
+    const EffectLane* pmod = laneFor(EffectKind::PitchMod);
+    check(pmod != nullptr, "a 0xC6/0xC7 pair produces a PMOD lane");
+    if (pmod != nullptr) {
+      check(pmod->points.size() == 2 && pmod->points[0].tick == 200 && pmod->points[0].value == 1 &&
+                pmod->points[1].tick == 640 && pmod->points[1].value == 0,
+            "the PMOD lane is a step: ON at 0xC6's tick, OFF at 0xC7's");
+    }
+    const EffectLane* noise = laneFor(EffectKind::Noise);
+    check(noise != nullptr, "0xC4/0xC5 produces a Noise lane");
+    if (noise != nullptr) {
+      check(noise->points.size() == 2 && noise->points[0].tick == 240 && noise->points[0].value == 1 &&
+                noise->points[1].tick == 480 && noise->points[1].value == 0,
+            "and its Noise lane: ON at 0xC4's tick, OFF at 0xC5's (0xAC writes no switch point)");
+    }
+
+    const auto rows = akseq::edit::effectRack(seq, 0);
+    bool sawPmodRow = false;
+    bool sawNoiseRow = false;
+    for (const auto& row : rows) {
+      if (row.kind == EffectKind::PitchMod) {
+        sawPmodRow = true;
+        check(row.inUse && !row.on, "the rack says PMOD is in use and ended OFF");
+      } else if (row.kind == EffectKind::Noise) {
+        sawNoiseRow = true;
+        check(row.inUse && !row.on, "the rack says Noise is in use and ended OFF");
+      }
+    }
+    check(sawPmodRow && sawNoiseRow, "the rack lists both PMOD and Noise, so each can make a tab");
+
+    // "on" is the state at the END of the track, a different question from inUse. A track whose last
+    // command is the ON event must be reported on, exactly as a slur left on is.
+    {
+      Sequence endsOn = emptyTrack();
+      endsOn.tracks[0].events.push_back(control(0xC6, 100, 0x60, 0, 0, 0));
+      endsOn.tracks[0].events.push_back(control(0xC4, 120, 0x61, 0, 0, 0));
+      bool pmodOn = false;
+      bool noiseOn = false;
+      for (const auto& row : akseq::edit::effectRack(endsOn, 0)) {
+        if (row.kind == EffectKind::PitchMod) pmodOn = row.on;
+        if (row.kind == EffectKind::Noise) noiseOn = row.on;
+      }
+      check(pmodOn && noiseOn, "and a PMOD or Noise left switched on at the end is reported on");
+    }
+
+    // A CLOCK ALONE IS STILL "USES NOISE". The generator is silent without a voice switched to it, so the
+    // lane has no switch commands - and that is exactly what the faded OFF line across the lane says.
+    {
+      Sequence clockOnly = emptyTrack();
+      clockOnly.tracks[0].events.push_back(control(0xAC, 0, 0x50, 1, 60, 0));
+      bool noiseInUse = false;
+      for (const auto& row : akseq::edit::effectRack(clockOnly, 0)) {
+        if (row.kind == EffectKind::Noise) noiseInUse = row.inUse;
+      }
+      check(noiseInUse, "0xAC NoiseClock alone counts as using Noise, so an imported SFX gets its tab");
+      const auto clockLanes = akseq::edit::effectLanes(clockOnly, 0);
+      const EffectLane* clockLane = nullptr;
+      for (const auto& lane : clockLanes) {
+        if (lane.kind == EffectKind::Noise) clockLane = &lane;
+      }
+      check(clockLane != nullptr && clockLane->points.empty(),
+            "and its lane has no switch commands, which is what the faded OFF line means");
+    }
+
+    // The events the rack writes. PMOD needs one bare byte each way. Noise needs the switch AND a clock:
+    // NON on the power-on clock steps the LFSR 1.35 times a second, which reads as silence
+    // (docs/11 13.10.3), so "add noise" without a rate would be an effect that does nothing.
+    const auto pmodOn = akseq::edit::effectOnEvents(EffectKind::PitchMod);
+    check(pmodOn.size() == 1 && pmodOn[0].opcode == 0xC6 && pmodOn[0].count == 0,
+          "PMOD on emits one bare 0xC6 PitchModOn");
+    const auto pmodOff = akseq::edit::effectOffEvents(EffectKind::PitchMod);
+    check(pmodOff.size() == 1 && pmodOff[0].opcode == 0xC7 && pmodOff[0].count == 0,
+          "and off is one bare 0xC7 PitchModOff");
+    const auto noiseOn = akseq::edit::effectOnEvents(EffectKind::Noise);
+    check(noiseOn.size() == 2 && noiseOn[0].opcode == 0xC4 && noiseOn[0].count == 0 &&
+              noiseOn[1].opcode == 0xAC && noiseOn[1].count == 1,
+          "adding noise writes 0xC4 NoiseOn AND 0xAC NoiseClock, in that order");
+    check(noiseOn.size() == 2 && noiseOn[1].operands[0] != 0,
+          "and the clock operand is a real rate, not the silent power-on 0");
+    const auto noiseOff = akseq::edit::effectOffEvents(EffectKind::Noise);
+    check(noiseOff.size() == 1 && noiseOff[0].opcode == 0xC5,
+          "noise off is one bare 0xC5 NoiseOff (the chip-wide clock is left alone)");
+
+    // A track that never touches either must not gain a tab from this change.
+    {
+      Sequence none = emptyTrack();
+      bool pmodInUse = true;
+      bool noiseInUse = true;
+      for (const auto& row : akseq::edit::effectRack(none, 0)) {
+        if (row.kind == EffectKind::PitchMod) pmodInUse = row.inUse;
+        if (row.kind == EffectKind::Noise) noiseInUse = row.inUse;
+      }
+      check(!pmodInUse && !noiseInUse, "and a track that never touches them gets no PMOD or Noise tab");
+    }
+  }
+
   // --- velocity APPLIED TO PLAYBACK -----------------------------------------------------------------
   //
   // The extension is only worth having if it changes the audio, so this measures it. The structural check

@@ -940,6 +940,18 @@ the single `0xC6` sits on a track where no such voice exists — so the chip dro
 it clearly as not-yet-audible, and treat the voice-routing question as part of the driver research rather
 than the UI work.**
 
+**IMPLEMENTED 2026-10-19 — and the "not yet audible" half was already out of date when this section was
+written.** `EffectKind::PitchMod` now exists (`core/include/akseq/edit/effect_lanes.h`), the rack lists it,
+and 214 J-E-N-O-V-A's track 4 gets a **PMOD** tab whose switch lane is ON at tick 2304 and OFF at 8448 -
+with the faded OFF line from tick 0 to 2304, which is the stretch before the first command. The on/off
+events are the bare `0xC6` / `0xC7`. The same round added `EffectKind::Noise` (`0xC4` / `0xC5`, with
+`0xAC NoiseClock` counting as "this track uses noise"), because the user asked for both tabs and the rack
+is where a sound effect's noise switch belongs - their words: "Noise isn't used a lot in music but it is in
+sound effects". The audible wiring these rows switch was recorded later in docs/11 §13.10: the PLAYER
+already applies the NON/PMON masks, so the rack's switch is a real edit. `[V]` What docs/11 §13.10.4 also
+records is that PMON on J-E-N-O-V-A **does** change the render (peak 15286→15064, RMS 2923.1→2896.0), so
+this section's "necessarily absent" conclusion about that song is superseded by measurement.
+
 ---
 
 # Part III — Portamento: `318 You Can Hear the Cry of the Planet`

@@ -234,6 +234,17 @@ struct Theme {
   QColor effectCrossfade;
   QColor effectCrossfadeFadeIn;
   QColor effectCrossfadeFadeOut;
+  // PMOD: a lime/chartreuse family, the one bright hue no other effect owns - it must not be mistaken for
+  // the purple pan family beside it in the rack, and the tab strip is the crowded surface this distinction
+  // is for.
+  QColor effectPitchMod;
+  QColor effectPitchModFadeIn;
+  QColor effectPitchModFadeOut;
+  // Noise: a DESATURATED grey family, because noise is the one effect that has no pitch and therefore no
+  // hue of its own. The faint OFF line reads clearly against the dark lane.
+  QColor effectNoise;
+  QColor effectNoiseFadeIn;
+  QColor effectNoiseFadeOut;
   QColor effectUnknown;  // the fallback for a kind this build does not know
   QColor effectUnknownFadeIn;
   QColor effectUnknownFadeOut;

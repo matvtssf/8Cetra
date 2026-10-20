@@ -67,13 +67,32 @@ enum class EffectKind : std::uint8_t {
   Sustaining,
   // 0xF4 OverlayVoiceOn / 0xF5 OverlayVoiceOff / 0xF6 / 0xF7: Anxious Heart dual-sample crossfade
   Crossfade,
+  // 0xC6 PitchModOn / 0xC7 PitchModOff: the SPU's PMON bits (1F801D90h/92h), one per VOICE and set for the
+  // TRACK's voice. A PMON voice is pitch-modulated by the voice BELOW it, which is why the PLAYER can only
+  // make it audible when a voice below is sounding - the rack's job is to show and switch the bit, not to
+  // allocate the pair. A SWITCH: the format has an on and an off and nothing in between.
+  //
+  // The tab says "PMOD", the user's own shorthand for it (2026-10-19: "Pitch Modulation (you can call it
+  // PMOD)"), because fifteen full effect names do not fit the tab strip and this one is an identifier in
+  // the format's own vocabulary.
+  PitchMod,
+  // 0xC4 NoiseOn / 0xC5 NoiseOff: the SPU's NON bits (1F801D94h/96h), one per VOICE, set for the TRACK's
+  // voice. Also a SWITCH, but one whose pitch is not a per-voice field: 0xAC NoiseClock writes the
+  // chip-WIDE generator rate (SPUCNT bits 8..13), so a track turning noise on without a clock gets the
+  // power-on rate - 1.35 Hz - which reads as SILENCE. That is why 0xAC counts as "this track uses noise"
+  // for the rack even though the switch lane itself carries only the on/off commands.
+  //
+  // Noise is rare in music and common in sound effects; the rack lists it for the same reason every other
+  // effect is listed, so an imported or authored sound effect can show and toggle it.
+  Noise,
   Count
 };
 
 // Whether an effect is a two-state switch (On/Off) rather than a continuous curve.
 [[nodiscard]] constexpr bool isSwitchEffect(EffectKind kind) noexcept {
   return kind == EffectKind::Slur || kind == EffectKind::Legato ||
-         kind == EffectKind::SampleOffset || kind == EffectKind::Sustaining;
+         kind == EffectKind::SampleOffset || kind == EffectKind::Sustaining ||
+         kind == EffectKind::PitchMod || kind == EffectKind::Noise;
 }
 
 // The effect's name, for a lane label. Never null.
