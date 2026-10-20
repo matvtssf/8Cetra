@@ -396,3 +396,42 @@ headless form of the mapping modal's consolidation answer, so `--convert-origina
 produce and check a consolidated file without clicking; the non-consolidated export is unchanged (sha256
 E66622CC…37B2C6, VGMTrans 8 tracks / 551 notes). ctest 128/128 green during this round; packaging blocked
 temporarily by another workstream's in-flight ui/effect_rack_view.cpp.
+
+
+## Chrono Trigger's modified AKAO SNES V4 driver (2026-10-19, docs/94)
+
+The user's request: *"Chrono Trigger's soundtrack (should be supported ... it must be using a weird modified
+version of the Akao driver from FF6 ... Please get Chrono Trigger opened. If it's a different version of Akao
+driver then we need to add support for it. We'll need to also make an instrument definition for it too but I
+will do that later."*
+
+The diagnosis was right: CT is a rearranged AKAO SNES V4. Measured: driver base ROM 0x0724C5 (SPC: ARAM
+$0200); note ladder/pitch/command tables at driver-relative +$1BB3/+$1B6D/+$13CC (FF6: +$15D1/+$158F/+$16F9);
+the command-length table differs in exactly four opcodes (`$F9` CpuControlledSetValue len 1, `$FA`
+CpuControlledJumpV2 len 3, `$FB` PercussionOn, `$FC` PercussionOff, `$FD` VolumeAlt len 1); tempo is timer
+`$2A` with a +20/256 operand scale (VGMTrans' AKAOSNES_V4_CT reading, and its 130.21 BPM for operand 130);
+the song lives at ARAM $2000/$2024 (immediate `e8 24 8d 20`), not FF6's $1C00/$1C24; the per-slot tuning table
+is at ARAM $1F00, found through the driver's instrument loader; and the snapshot's DIR page is the
+`PROGRAM == SLOT` sample map (17 loaded samples, slots 0..39 for 102).
+
+Landed (commit `d45efa7`): `Ff6Variant` through the decoder, ROM probe and converter (CT table/meanings/tempo,
+percussion state, no FF6 per-song slot table for a CT song); `probeFf6SpcAram` identifies either V4 variant by
+table positions+content and locates the song from each driver's immediate; `play::buildSnesSpcSlotBankForImport`
+(a slot-keyed bank from the snapshot's own directory, with its per-slot tuning under the project's AKAO SNES
+law); `MainWindow::openV4Spc` (the `.spc` route now opens CT and FF6 snapshots with their own samples, and the
+report prints `spc-bank:` plus the variant diagnostic); and the FF6 import-note counter now matches the
+decoder's exact phrase, because CT's `$FA` tally contains "CpuControlledJump" and made a continuing track look
+truncated.
+
+Verified: `--spc "CTSNES\102 Chrono Trigger.spc"` opens 8 tracks / 820 notes / endTick 4656 / 130.21 BPM with
+a 17-articulation slot bank tuned from $1F00; VGMTrans v1.3 on the same file measures the same 8 tracks, the
+same 820 notes (72/120/53/52/324/79/52/68) and 4656 ticks; the ROM path agrees exactly on song index 24 (its
+track region is byte-identical to that snapshot's, 8 tracks / 820 notes / 130.21 BPM). Corpus: 91 of 92 CT
+`.spc` decode; the refusal is `999 Ozzie Laugh.spc`, an SFX dump with an empty song region, named as such.
+New `tests/ct_snes` (70 checks, fixture-free sections + fixture-gated oracle/ROM/corpus), full ctest
+**131/131**, selftests 12/12, ui-strings 73/73 en+ja, zero-warning build, screenshot
+`docs/images/ct-spc-opened.png`. Not done, by the user's own plan: the instrument definition (slot names, GM
+patches, the percussion table at ARAM $F120) - the bank names rows `Sample <slot>` and flags percussion tracks
+`VoiceKind::Percussion` without re-keying them; CT LFOs use the FF6-measured V4 laws (stated in the
+conversion diagnostics); no CT `.spc` writer (an FF6-base export refuses by name). The `CTPSX/*.psf` set is a
+separate, unrelated fixture problem: its files reference a `ct.psflib` that is not in the folder.

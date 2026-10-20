@@ -1350,3 +1350,16 @@ target_link_libraries(conversion_table PRIVATE akseq_core)
 target_link_libraries(conversion_table PRIVATE akseq_chip_test_support)
 target_compile_options(conversion_table PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME conversion_table COMMAND conversion_table)
+
+# CHRONO TRIGGER'S MODIFIED AKAO SNES V4 DRIVER (docs/94). The variant's shared tables, its four changed
+# commands and names, the CT tempo law, and the CT command meanings are fixture-free (a synthetic snapshot
+# is built in memory for both variants, including the FF6 control). The retail CT `.spc` set and cartridge
+# are used when present: 102 Chrono Trigger.spc must decode to the 8 tracks / 820 notes / 4656 ticks that
+# VGMTrans v1.3 measures on the same file, its slot-keyed bank must key PROGRAM == SLOT with the snapshot's
+# own tuning, the ROM song whose region is byte-identical to that snapshot must agree exactly, and every CT
+# `.spc` in the tree must decode. Without the fixtures the test still passes and says what it skipped.
+add_executable(ct_snes ct_snes.cpp)
+target_link_libraries(ct_snes PRIVATE akseq_core)
+target_compile_options(ct_snes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ct_snes PRIVATE "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+add_test(NAME ct_snes COMMAND ct_snes)

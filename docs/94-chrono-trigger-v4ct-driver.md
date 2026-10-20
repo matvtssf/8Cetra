@@ -1,0 +1,169 @@
+# 94 — Chrono Trigger's modified AKAO SNES V4 driver (the "V4-CT" variant)
+
+Snapshot: 2026-10-19. Companion to `docs/49` (FF6/V4), `docs/50` (V4 effects) and `docs/77` (the
+per-driver effect matrix). Files: `core/src/codec/snes/akao_snes_v4.cpp` (+ header/rom/convert),
+`core/src/codec/snes/ff6_spc_encode.cpp`, `core/src/play/snes_auto_bank.cpp`, `ui/shell.cpp`
+(`MainWindow::openV4Spc`), `tests/ct_snes.cpp`.
+
+## 1. The report and the diagnosis
+
+The user, 2026-10-19:
+
+> Chrono Trigger's soundtrack (should be supported, though it must be using a weird modified version of
+> the Akao driver from FF6 because it can't open the samples properly). Please get Chrono Trigger opened.
+> If it's a different version of Akao driver then we need to add support for it. We'll need to also make
+> an instrument definition for it too but I will do that later.
+
+Measured before any change:
+
+* every `CTSNES/*.spc` was refused by the Open modal's `.spc` route with *"does not look like an FF4 or
+  FF5 sound snapshot"* — the route knew FF4 (V1) and FF5 (V3) only;
+* the CT cartridge (`CTSNES/Chrono Trigger (USA).sfc`) listed and decoded its songs, but with FF6's
+  command-length table: CT's driver is a **rearranged AKAO SNES V4**, and on the four opcodes where the
+  two tables differ that walk desynchronises (`$F9`..`$FD`). The CT ROM import could not see this because
+  the table read failed its content check and fell back to FF6's documented table.
+* the samples did not import correctly on the ROM path for the same reason the user named ("we'll need
+  to make an instrument definition"): V4's `$DC` operand is an SRC slot whose sample is built at run
+  time. The **snapshot** route can prove that map, because the song's loaded DIR page is in the file.
+
+## 2. The driver, measured (fixtures: the CT cartridge + 92 CT `.spc` rips)
+
+### 2.1 Static tables, by offset from the driver's ARAM base `$0200`
+
+| table | CT | FF6 | measured at |
+|---|---|---|---|
+| note ladder (14 bytes) | `+$1BB3` (ARAM `$1DB3`) | `+$15D1` (`$17D1`) | CT ROM `0x74078`; 91 SPCs `$1DB3`, one `$1D9B` |
+| pitch table (12×u16) | `+$1B6D` (`$1D6D`) | `+$158F` (`$178F`) | CT ROM `0x74032`; SPC `$1D6D` |
+| command lengths (60 bytes) | `+$13CC` (`$15CC`) | `+$16F9` (`$18F9`) | CT ROM `0x73891`; SPC `$15CC` |
+
+The ladder and pitch table are **byte-identical** to FF6's, which is why the same walk serves both; only
+the command-length table differs. The CT cartridge's driver base is ROM `0x0724C5` (found by the ladder's
+position and proven by the two other tables' content), and the one `.spc` whose tables sit `$18` lower is
+located the same way — the offsets are relative, so a moved image is still read.
+
+### 2.2 The four changed commands
+
+| opcode | FF6 (V4) | CT (V4-CT) | operand bytes |
+|---|---|---|---|
+| `$F9` | IncCpuSharedCounter, len 0 | **CpuControlledSetValue**, len 1 | value for the CPU jump |
+| `$FA` | ZeroCpuSharedCounter, len 0 | **CpuControlledJumpV2**, len 3 | selector (`& $0F`) + u16 destination |
+| `$FB` | IgnoreMasterVolume, len 0 | **PercussionOn**, len 0 | — |
+| `$FC` | CpuControlledJump, len 2 | **PercussionOff**, len 0 | — |
+| `$FD` | End, len 0 | **VolumeAlt**, len 1 | volume, masked to `$7F` |
+
+This table was read from the cartridge (`0x73891`, 60 bytes) and confirmed at ARAM `$15CC` in all 92
+ripped snapshots. VGMTrans' `AKAOSNES_V4_CT` map is the reference implementation's reading of the same
+driver, and its names are used here (`VGMTrans` is zlib-licensed; no code was copied).
+
+The `$FA` jump is **not followed**: like FF6's `$FC`, whether it branches depends on a value the GAME CPU
+writes, and VGMTrans' CT model does not follow it either. The track continues linearly and the command is
+counted in the conversion diagnostics. `$FB`/`$FC` are carried as the track's **final percussion state**:
+a track that ends in percussion mode is marked `VoiceKind::Percussion` in the model. The percussion
+**table** that would re-key its notes is part of the instrument definition the user will write later, so
+that mapping is deliberately not invented (see §6).
+
+### 2.3 Tempo
+
+CT's driver starts timer 0 with `$2A` (FF6: `$27`) **and** scales every `$F0` operand by `+20/256` inside
+the driver (`newTempo += (newTempo * 0x14) >> 8`). Both are applied in `ff6BpmForTempoOperand(operand,
+variant)`:
+
+```
+CT:  BPM = 60000000 / (48 * 125 * 0x2A) * (scaledOperand / 256),  scaledOperand = op + (op*0x14 >> 8)
+```
+
+The two changes nearly cancel, which is why the same operand sounds at the same tempo as on FF6.
+Measured against the oracle: `102 Chrono Trigger.spc`'s first `$F0` operand is 130, scaled to 140, and
+gives **130.21 BPM** — exactly the tempo VGMTrans writes into its MIDI for that file.
+
+### 2.4 Where the song lives
+
+* **CT snapshot:** the driver's sequence-init immediate is `e8 24 8d 20 9a 00 da 00` (A = `#$24`,
+  Y = `#$20` → ARAM `$2024`), at ARAM `$0C96` in 91 rips and `$0C99` in one. The V4 header is at
+  `$2000`, the track region at `$2024`. (FF6: `$1C00`/`$1C24`, immediate at the fixed `$0ACD`.)
+* **CT cartridge:** the same V4 headers the format stores in the ROM; the project's existing generic V4
+  scan finds **95** of them in `Chrono Trigger (USA).sfc`.
+
+### 2.5 The sample map and the per-slot tuning
+
+V4's `$DC` operand is the S-DSP's **SRC slot**. A snapshot holds the directory the hardware read
+(`DIR` = `$1E` → ARAM `$1E00`), so the snapshot route can state `PROGRAM == SLOT` as a reading rather than
+a guess. For `102 Chrono Trigger.spc` that is slots `0..39` (17 loaded samples; the song itself names
+slots 32..36) — and the song's track data is byte-identical to CT ROM song index 24.
+
+The game's **per-slot tuning words** are also in the snapshot: the driver's instrument loader (found by
+its own bytes at ARAM `$1AD2`, `$1ABA` in the shifted rip) copies a two-byte word per slot from ARAM
+`$1F00`. The law is the format's, already implemented for FF5/FF6 (`akaoSnesTuningFromWord`): a word
+gives a pitch scale `1 + low/256 + high/65536`, hence `unityKey = 69 - 12*log2(scale)` with the fraction
+in cents. The slot bank applies it per row, then folds the row's stored-rate offset exactly as the FF6
+bank does.
+
+## 3. Implementation
+
+* `Ff6Variant { FinalFantasy6, ChronoTrigger }` is carried by `Ff6DecodeOptions` and recorded on
+  `Ff6Song`; the decoder selects the variant's table offsets, compares the read tables against the
+  variant's documented copy, and implements the four CT command meanings and the percussion state.
+* `probeFf6Rom` identifies the variant from the tables' **positions and content** (FF6 layout first, CT
+  layout second); `probeFf6SpcAram` does the same in ARAM and locates the song from each driver's own
+  immediate. Neither looks at the cartridge title or the ID666 tag.
+* `convertFf6SongToFf7` reads `song.variant`: CT tempo law, CT command meanings (`$F9`/`$FA` counted,
+  `$FB`/`$FC` percussion state, `$FD` → `0xA8 Expression`), and no FF6 per-song slot table for a CT song
+  (`songOrdinal = -1`).
+* `play::buildSnesSpcSlotBankForImport` reuses the generic auto bank's transcode (BRR decode → loop solve
+  → 44.1 kHz SPU-ADPCM) and re-orders/re-keys its rows by DIR slot, applying the snapshot's tuning words.
+* `MainWindow::openV4Spc` is the `.spc` route's V4 branch (CT and FF6 snapshots): bank first, then the
+  variant-aware decode/convert, then playback; the report gains `spc-bank:` and the converter carries
+  the variant line in `spc-diag:`.
+
+## 4. Verification (2026-10-19)
+
+Build: `build-ui`, zero warnings. Full suite **131/131** (includes the new `ct_snes`, **70 checks**),
+`selftests_all` **12/12**, `--locale en|ja --ui-strings` **73/73**.
+
+The oracle is VGMTrans v1.3 (vendored tree, `scratch/vgmtrans-build`) on the same `.spc`:
+
+| measure | VGMTrans v1.3 | 8Cetra |
+|---|---|---|
+| tracks | 8 | 8 |
+| notes | 820 (72/120/53/52/324/79/52/68) | 820 (same per track) |
+| duration | 4656 ticks | 4656 ticks |
+| tempo | 130.21 BPM | 130.21 BPM |
+
+Shipped-path checks (`build-ui\ui\akseq-qt.exe`):
+
+```
+--spc "CTSNES\102 Chrono Trigger.spc"
+  -> 8 tracks, 820 notes, endTick 4656, loops at tick 1584, 130.21 BPM
+  -> spc-bank: slot bank: 17 articulation(s) for SRCN slot(s) 0..39 ... PROGRAM == SLOT ...
+     per-slot tuning 17 row(s) read from ... ARAM $1F00 ... unity key 69 - 12*log2(scale)
+  -> spc-mapping: skipped: Chrono Trigger (SNES AKAO V4-CT) -> FF6 needs no translation (PASS)
+```
+
+The ROM path agrees exactly: `--rom "CTSNES\Chrono Trigger (USA).sfc" --snes-song 24` reports 8 tracks,
+820 notes, 130.21 BPM (song index 24 is the discovered header whose track region is byte-identical to the
+snapshot's; the mapping was measured across all 95 headers). The corpus check decodes 91 of 92 CT `.spc`
+files; the exception is `999 Ozzie Laugh.spc`, a sound-effect dump whose V4 header describes an **empty**
+track region (D == E) and is refused by name as such.
+
+Screenshot: `docs/images/ct-spc-opened.png` — 8 tracks, 820 notes, 130.21 BPM, loop markers, SNES VU
+meters. The tests are `tests/ct_snes.cpp`:
+* **fixture-free**: the variant's tables/names/differences and the CT tempo law; a synthetic CT snapshot
+  built in ARAM (driver tables, loader, sequence-init, header, a two-track stream exercising
+  `$F9/$FA/$FB/$FC/$FD`) probed and decoded; a synthetic FF6 control that must stay FF6; empty/garbage
+  ARAM refused.
+* **fixture-gated**: the numbers above, the slot bank and tuning, the ROM equivalence, and the corpus.
+
+## 5. Where this deliberately stops
+
+* **The instrument definition is the user's, as they asked.** The bank names rows `Sample <slot>` and
+  carries the game's tuning; what it does NOT invent is the palette vocabulary (per-slot names, GM
+  patches, drum table). The CT driver's percussion table is at ARAM `$F120` (found while locating the
+  tuning table) and is recorded here as the next input for that definition.
+* **Percussion tracks are flagged, not re-keyed.** A track whose `$FB`/`$FC` state ends "on" is
+  `VoiceKind::Percussion`; until the percussion table is mapped, its notes are kept as written.
+* **The LFO laws are assumed shared.** Vibrato/tremolo for CT go through the V4 laws measured on FF6's
+  driver (`docs/82`); no CT specific LFO measurement was made. The conversion says so in its diagnostics.
+* **No CT `.spc` writer.** The FF6 output driver requires FF6's own song-reload routine; a CT snapshot
+  fails that probe by name, so an export of a CT import refuses rather than writing a wrong file.
+* **The CT PSX set is not addressed.** `CTPSX/*.psf` reference `ct.psflib`, which is not in the folder;
+  that is a missing-fixture issue in a different (PlayStation) format, unrelated to this driver.
