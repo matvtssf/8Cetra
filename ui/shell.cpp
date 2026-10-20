@@ -8677,6 +8677,24 @@ struct SnesBankChoice {
 
 }  // namespace
 
+bool MainWindow::isFolderRowCurrent(const std::filesystem::path& path) const {
+  // RELATIVE VS ABSOLUTE IS THE TRAP: the folder listing is built from `songFolder_` as the user opened it
+  // (e.g. "CTSNES"), while `openSpc` received the file path the list handed it. Comparing the raw strings
+  // leaves the active row unfound and the list silently keeps the previous selection -- measured with
+  // `--folder CTSNES --song 2`: the right song loaded while the Songs tab still highlighted row 0. Compare
+  // canonical paths when both resolve, and fall back to file identity when they do not.
+  if (!songFolderFilePath_.isEmpty()) {
+    const std::filesystem::path current(songFolderFilePath_.toStdString());
+    std::error_code leftEc;
+    std::error_code rightEc;
+    const std::filesystem::path left = std::filesystem::weakly_canonical(current, leftEc);
+    const std::filesystem::path right = std::filesystem::weakly_canonical(path, rightEc);
+    if (!leftEc && !rightEc) return left == right;
+    return current.filename() == path.filename();
+  }
+  return QString::fromStdString(path.string()) == songPath_;
+}
+
 void MainWindow::refreshSongListPane() {
   if (songListPane_ == nullptr) return;
   if (!hasSong()) {
@@ -8704,8 +8722,14 @@ void MainWindow::refreshSongListPane() {
   int current = songListPane_->currentRow();
   int active = -1;
   for (std::size_t i = 0; i < paths.size(); ++i) {
-    if (QString::fromStdString(paths[i].string()) == songPath_) active = static_cast<int>(i);
+    if (isFolderRowCurrent(paths[i])) active = static_cast<int>(i);
   }
+  // THE LOADED SONG OWNS THE SELECTION. This used to keep `currentRow()` whenever it was >= 0, so after a
+  // load the Songs tab still showed whatever row was selected before it -- measured with
+  // `--folder CTSNES --song 2`: the correct 8-track/820-note song was loaded while the list's card and
+  // highlight still said row 0. The active row is the loaded one; only a list with no loaded row keeps the
+  // user's selection.
+  if (active >= 0) current = active;
   if (current < 0) current = active;
   songListPane_->setFolderSongs(paths, current, active);
 }
@@ -8803,6 +8827,60 @@ void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequenc
   // target is live and the effect half is not. `__has_include` above means this file switches on by
   // itself when the header is present.
 #endif
+}
+
+// A `.spc` ROW'S PREVIEW: THE OPEN PATH'S OWN DECODER AND BANK, WITHOUT LOADING THE SESSION.
+//
+// The folder list now contains `.spc` files (the FF4/FF5/FF6 and Chrono Trigger soundtracks ship as one
+// snapshot per song), and a row that previews silence would be the "preview does not play" defect this
+// list already paid for on FF8/FF9. The preview therefore runs the SAME two calls the open path runs:
+// `probeFf6SpcAram`/`decodeFf6SpcToFf7` with the slot-keyed bank for V4 (FF6 or Chrono Trigger), or
+// `probeFf5Spc`/`decodeFf5SpcToFf7` for FF5 -- and the same auto/slot bank builder, so what the row sounds
+// like is what opening it plays. FF4's V1 snapshot is refused by name: the open path refuses it too (the
+// user's instruction that FF4 sheet music is not read from an SPC), so the preview must not invent one.
+bool MainWindow::previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
+                               const akseq::config::MusicSystemDriver* targetDriver) {
+  namespace snes = akseq::codec::snes;
+  std::vector<std::uint8_t> bytes;
+  if (!akseq::play::readFileBytes(path.string(), bytes) || bytes.empty()) return false;
+  const auto spc = snes::loadSpc(bytes);
+  if (!spc.ok()) return false;
+  const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+  if (!snapshot.ok()) return false;
+
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  std::string bankDetail;
+  akseq::codec::akao::Sequence sequence;
+  const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(spc.value.aram);
+  if (v4.isFf6) {
+    bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+    auto converted = snes::decodeFf6SpcToFf7(snapshot.value);
+    if (!converted.ok()) return false;
+    sequence = std::move(converted.value);
+  } else {
+    const snes::Ff5Probe ff5 = snes::probeFf5Spc(spc.value);
+    if (!ff5.isFf5) return false;
+    auto converted = snes::decodeFf5SpcToFf7(bytes);
+    if (!converted.ok()) return false;
+    sequence = std::move(converted.value);
+    bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+  }
+
+  akseq::play::PlayerOptions options;
+  options.sampleRate = sampleRate;
+  options.bank = bank;
+  // THE HOST IMAGE, NOT THE SNAPSHOT: this is what the open path hands the Player for a SNES song (the FF7
+  // host in `flattened_`, used by the export overlays); the converted stream addresses the bank directly.
+  options.image = flattened_;
+  options.loop = true;
+  applyPreviewOutputTarget(options, targetDriver);
+  auto player = std::make_unique<akseq::play::Player>(sequence, options);
+  playback_.playSandbox(std::move(player));
+  previewPlaying_ = true;
+  if (transport_ != nullptr) transport_->setHasSong(false);
+  songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+  if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+  return true;
 }
 
 void MainWindow::previewPlaySong(int row) {
@@ -8943,6 +9021,19 @@ void MainWindow::previewPlaySong(int row) {
   const auto paths = folderSongPaths();
   if (row >= static_cast<int>(paths.size())) return;
   const auto& path = paths[static_cast<std::size_t>(row)];
+  // A `.spc` ROW HAS NO AKAO PSF CHAIN: it previews through the snapshot route above. A family this build
+  // cannot open (FF4's V1) reports the ordinary preview error rather than pretending to play.
+  {
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".spc") {
+      if (!previewSpcRow(path, previewSampleRate, previewTargetDriver)) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      }
+      return;
+    }
+  }
   auto chain = akseq::psf::loadChain(path);
   if (!chain.ok()) {
     songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
@@ -10631,6 +10722,9 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
 
 bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
                          const QString& label, bool replaceBank) {
+  // THE FOLDER ROW THIS SONG CAME FROM, for the Song List's selection and the Songs tab. `songPath_` is a
+  // display string for every SNES route, so the file itself is remembered separately (see the field).
+  songFolderFilePath_ = QString::fromStdString(spcPath.string());
   // ---- READ THE SNAPSHOT -------------------------------------------------------------------------
   //
   // A `.spc` is not a ROM and does not go through any ROM path. It is the SPC700's own 64 KiB of ARAM
@@ -11831,10 +11925,12 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(songFolder_, ec)) {
     if (!entry.is_regular_file(ec)) continue;
-    // The fixture set is .minipsf; a bare .psf is the same container, so both are listed — the same rule
-    // the Songs tab's list used.
+    // The fixture set is .minipsf; a bare .psf is the same container, so both are listed. `.spc` is listed
+    // too: it is the SPC700's own snapshot of ONE song, a whole soundtrack folder of them is what FF4/FF5/FF6
+    // and Chrono Trigger ship as, and the list is where a user picks a song by name. Opening one dispatches
+    // to the `.spc` route (`openSong`), so the row behaves like every other row here.
     const auto ext = entry.path().extension().string();
-    if (ext == ".minipsf" || ext == ".psf") found.push_back(entry.path());
+    if (ext == ".minipsf" || ext == ".psf" || ext == ".spc") found.push_back(entry.path());
   }
   std::sort(found.begin(), found.end());
   return found;
@@ -11868,7 +11964,7 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     // session is rather than pretending nothing was loaded.
     int current = -1;
     for (std::size_t i = 0; i < folderPaths.size(); ++i) {
-      if (QString::fromStdString(folderPaths[i].string()) == songPath_) current = static_cast<int>(i);
+      if (isFolderRowCurrent(folderPaths[i])) current = static_cast<int>(i);
     }
     dialog.setFolderSongs(folderPaths, current);
   } else if (mode == SongListDialog::Mode::Nes) {
@@ -14511,6 +14607,20 @@ bool MainWindow::openSong(const QString& path, QString* error) {
                                    ? fileInfo.absoluteFilePath()
                                    : path;
   const std::filesystem::path fsPath = akseq::ui::songPath(resolvedPath);
+
+  // A `.spc` IS NOT A PSF: it has no "AKAO" sequence header, so `loadChain`/`flatten` below would fail and a
+  // folder row for one would report "chain: ..." instead of opening. The extension picks the route, exactly
+  // as the Open modal's SNES card already does; this is the entry the SONG LIST uses.
+  {
+    std::string extension = fsPath.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".spc") {
+      songFolderFilePath_ = QString::fromStdString(fsPath.string());
+      return openSpc(fsPath, error);
+    }
+  }
+  songFolderFilePath_ = QString::fromStdString(fsPath.string());
 
   auto chain = akseq::psf::loadChain(fsPath);
   if (!chain.ok()) {

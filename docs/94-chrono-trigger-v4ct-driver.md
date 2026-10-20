@@ -169,7 +169,76 @@ own checks passed (`--selftest-ui`, `--ui-strings` en and ja 73/73). The clean b
 two pre-existing ones in files this round did not touch (`akao_track_consolidate.cpp` C4804,
 `tests/nes_ff3_diag.cpp` C4456); `ui/` is warning-free.
 
-## 5. Where this deliberately stops
+### 2.6 The samples: what the import plays, and the loop unit defect Mesen found
+
+The import's bank for a snapshot is keyed by the S-DSP directory slot (`PROGRAM == SLOT`), rebuilt from the
+samples the SPC's own directory describes. The cartridge and the snapshots disagree about what "the sample
+set" is, and the union is what the naming workflow below covers:
+
+* **the cartridge's packed bank**: 62 BRR records at ROM `0x7730D..0xA8ACC` (202,563 payload bytes), found by
+  the same structural record scan as every other V4 game (length-prefixed records, END on the last block
+  only, runs of >= 3 records, regions `0x4000` apart);
+* **the snapshots' live directories**: 92 rips, 87 DISTINCT sample streams across them (join on SHA-1 of the
+  payload): the 62 cartridge records byte-for-byte, plus 25 samples only the snapshots load (resident SFX and
+  the driver's own pulse -- section 6). One song's slot bank is its own chain: `102 Chrono Trigger.spc` loads
+  17 samples into DIR slots 0..8 and 32..39.
+
+**THE LOOP DEFECT (fixed 2026-10-19).** `AkaoArticulation` loop addresses are PSX-ADPCM byte addresses, but
+the SOURCE loop start is a BRR **byte** offset (`SnesBrrSample::loopOffset`, the directory's `loop - start`).
+The auto bank was rounding that byte offset to a multiple of 16 and using it as a PCM **sample** index:
+one BRR block is 9 bytes / 16 samples, so slot 32's recorded loop at byte 3573 (block 397 -> sample 6352)
+started at sample 3568, nearly three times too early. MEASURED with Mesen 2 on `102 Chrono Trigger.spc`:
+its live DIR at `$1E00` is byte-identical to the file, slot 32's entry is `(start 6BCF, loop 79C4)`, and the
+hardware voice is heard looping from byte 3573. The second half of the same defect was the loop SOLVER
+preferring a later whole period as the loop start when the recorded one did not land on the PSX 28-sample
+grid: for CT's 3-block resident SFX loops (loop at byte 27 = sample 48) it moved the start to sample 336, so
+the effect repeated several times before looping. `planExactLoop` gained `keepLoopStart` and the auto bank
+passes it for every RECORDED loop, so a snapshot's loop start is now preserved (snapped only when it cannot
+be solved exactly, with the cents correction the fallback reports).
+
+**MESEN 2 MCP EVIDENCE (headless, `tools/mesen_launch.ps1`, `tools/mesen_ct_probe.py`).** Loading the
+snapshot restores the APU; the probe reads it immediately:
+
+```
+dir-live: MATCHES the file (0 of 1024 byte(s) differ)
+payload: 17 of 17 used slot(s)' first 90 byte(s) match the file
+voice: v0 SRCN 32, v1 SRCN 34, v2 SRCN 33, v3 SRCN 33, v4 SRCN 37/39, v5 SRCN 36/35, v6 SRCN 33, v7 SRCN 39/35/38
+```
+
+Those are exactly the DIR slots the bank maps `PROGRAM == SLOT` to (programs 32..39), which is the assignment
+the user reported as wrong; the assignment was not wrong, the loops were. `tests/ct_snes.cpp` now pins both:
+every articulation with a recorded interior loop must start at the DIR's loop TIME (within one PSX block;
+0 mismatches now), 12 of the 17 rows loop (slots 1-4, 6-8, 32-35, 38; slot 5 loops AT its start), and slot
+32 must begin 0.1985 s in.
+
+## 5. The samples, named (the user's 2026-10-19 workflow)
+
+The user asked, after the driver opened: *"ok copy the instrument py script from FF6 so I can input all the
+sample names please"*. The CT copy is the same naming workflow, with its own manifest:
+
+* `tools/make_ct_sample_library.py` writes `CTSNES/sample_library.json`: one row per DISTINCT BRR stream
+  (87 rows = 62 cartridge records in ROM order + 25 snapshot-only samples in content-hash order), the
+  cartridge facts (ROM address, length, loop facts, PCM statistics), and the four metadata columns the FF5
+  and FF6 namers use (`gm_patch`, `gm_bank`, `is_drum`, `drum_note`). `name`/`tags` start EMPTY; re-running
+  the generator CARRIES OVER anything already typed, joined on `sha256`, so regenerating never wipes a
+  naming pass. It also writes audition BRR + 32 kHz mono WAV pairs under `scratch/ct/samples/`.
+* `tools/name_ct_samples.py` is `tools/name_ff6_samples.py` copied for CT over the same `tools/sample_namer.py`
+  window: one audition WAV at a time, the GM patch column, the drum flag, plus the GM Bank and Drum NOTE
+  boxes; `--report`, `--selftest` (16 checks, including a withdrawn window build), and `--prefill`, which
+  writes the names of byte-identical FF6/FF5 samples by content hash (5 CT rows are byte-identical to named
+  FF6 samples today). Every commit rewrites the manifest atomically, so no entry is lost and the window
+  resumes on the first unnamed row.
+* `core/codec/snes/ct_sample_names.{h,cpp}` reads the manifest at RUN TIME and joins it to a loaded sample by
+  the SHA-256 of its BRR payload; `buildSnesSpcSlotBankForImport` names each row from it (only when the image
+  probes as CT, so another game's byte-identical sample cannot borrow CT's palette). A name typed while the
+  app runs therefore appears on the next CT import without a rebuild, on the track list and in the sample
+  list -- the user's "the SPCs should have the names".
+* The 92 CT `.spc` files are also listed by name in the app now: the song-list folder mode accepts `.spc`
+  (one song per file), opens a row through the `.spc` route, previews CT/FF6/FF5 snapshots through the same
+  decoder and bank the open path uses, and keeps the loaded row selected. Screenshot:
+  `docs/images/ct-spc-folder-list.png` (92 songs, `102 Chrono Trigger` active).
+
+## 7. Where this deliberately stops
 
 * **The instrument definition is the user's, as they asked.** The bank names rows `Sample <slot>` and
   carries the game's tuning; what it does NOT invent is the palette vocabulary (per-slot names, GM

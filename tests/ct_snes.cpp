@@ -54,8 +54,10 @@
 #include "akseq/codec/snes/akao_snes_v4.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/codec/snes/ct_sample_names.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/base/sha256.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/loop_alignment.h"  // rateTuningShift: the stored-rate fold the bank applies
 
@@ -418,13 +420,66 @@ void retailSnapshots() {
     Check(bank->articulationCount() == 17,
           "17 articulations for the 17 samples in the snapshot's packed chain (slots 0..39)");
     Check(bank->programMap.size() >= 40, "the program map covers SRC slots 0..39");
+    // PROGRAM == SLOT is asserted on the DIRECTION OF THE MAP (sourceDirSlot), not on the display name:
+    // the name is the user's -- it is "Sample 32" before the naming pass and whatever they type after it.
     bool slotsMap = true;
     for (int slot = 32; slot <= 36; ++slot) {
       const std::size_t index = bank->articulationForProgram(slot);
       slotsMap = slotsMap && index < bank->articulationCount() &&
-                 bank->articulationNames[index] == "Sample " + std::to_string(slot);
+                 bank->articulations[index].sourceDirSlot == slot;
     }
-    Check(slotsMap, "PROGRAM == SLOT: programs 32..36 resolve to the rows named Sample 32..36");
+    Check(slotsMap, "PROGRAM == SLOT: programs 32..36 resolve to the articulations of DIR slots 32..36");
+    // THE LOOP THE SNAPSHOT RECORDS MUST BE THE LOOP THE BANK PLAYS. Mesen 2 on this file confirms the
+    // DIR page is what the S-DSP is running (the probe's `dir-live` line matches it byte for byte), so the
+    // DIR's `(start, loop)` pairs are the oracle. The bank works in PSX-ADPCM bytes: 16 bytes per 28
+    // samples at `storedRateHz`, while the source DIR is BRR: 9 bytes per 16 samples at 32000 Hz. Compare
+    // the loop's TIME, which is the thing a listener hears, and require it within one PSX block.
+    const auto& snapshotDsp = snapshot.value.dsp();
+    const auto snapshotAram = snapshot.value.aram();
+    const std::uint32_t dirPage = static_cast<std::uint32_t>(snapshotDsp[0x5DU]) << 8;
+    int recordedLoops = 0;
+    int loopMismatches = 0;
+    double slot32LoopSeconds = -1.0;
+    for (const auto& art : bank->articulations) {
+      if (art.sourceDirSlot == 0xFFFF || art.sourceBrrBytes == 0) continue;
+      const std::uint32_t start = art.sourceBrrOffset >= 0x100 ? art.sourceBrrOffset - 0x100 : 0;
+      const std::uint32_t at = dirPage + 4u * art.sourceDirSlot;
+      if (at + 4 > snapshotAram.size()) continue;
+      const std::uint32_t dirStart = snapshotAram[at] | (snapshotAram[at + 1] << 8);
+      const std::uint32_t dirLoop = snapshotAram[at + 2] | (snapshotAram[at + 3] << 8);
+      const std::uint32_t end = start + art.sourceBrrBytes;
+      if (dirStart != start) {
+        ++loopMismatches;
+        continue;
+      }
+      const bool interior = dirLoop > start && dirLoop < end;
+      if (!interior) {
+        if (art.spuLoop != art.spuStart) ++loopMismatches;
+        continue;
+      }
+      ++recordedLoops;
+      const std::uint32_t sourceLoopSamples = ((dirLoop - start) / 9u) * 16u;
+      const double sourceSeconds = static_cast<double>(sourceLoopSamples) / 32000.0;
+      const double bankSeconds =
+          static_cast<double>(art.spuLoop - art.spuStart) / 16.0 * 28.0 /
+          static_cast<double>(art.storedRateHz == 0 ? 44100u : art.storedRateHz);
+      if (art.spuLoop <= art.spuStart || std::abs(bankSeconds - sourceSeconds) > 28.0 / 28000.0 + 1e-6) {
+        ++loopMismatches;
+      }
+      if (art.sourceDirSlot == 32) slot32LoopSeconds = bankSeconds;
+    }
+    // The DIR's interior loops are slots 1,2,3,4,6,7,8 (slot 5 loops AT its start) and 32,33,34,35,38 --
+    // 12 of the 17 loaded samples. Mesen's probe prints the same pairs from the live APU.
+    Check(recordedLoops == 12,
+          "12 of the 17 loaded samples have an interior DIR loop (Mesen's DIR: slots 1-4,6-8,32-35,38); "
+          "got " + std::to_string(recordedLoops));
+    Check(loopMismatches == 0,
+          "every recorded DIR loop starts the bank at the same TIME as the snapshot's directory does "
+          "(the byte-vs-sample unit bug this pins: slot 32's loop at BRR byte 3573 must start at sample "
+          "6352, not 3568); " + std::to_string(loopMismatches) + " mismatch(es)");
+    Check(std::abs(slot32LoopSeconds - 6352.0 / 32000.0) < 1e-3,
+          "slot 32's loop begins 0.1985 s into the sample (6352 BRR samples at 32 kHz); got " +
+              std::to_string(slot32LoopSeconds));
     // Slot 32's word is 0x00D3 in the snapshot; under the AKAO SNES law that is -3.35 semitones from
     // the base key 69, i.e. a natural key of 69 + 3.35 -- BEFORE the bank's own stored-rate fold (an
     // exact-solved loop may be stored at 28000/32000/56000 instead of 44100, which moves the key by
@@ -528,6 +583,75 @@ void retailSnapshots() {
         "song region");
 }
 
+// --- D: THE USER'S SAMPLE NAMES (the content-hash join) ---------------------------------------------
+//
+// The naming workflow the user asked for ("copy the instrument py script from FF6 so I can input all the
+// sample names"): tools/make_ct_sample_library.py writes CTSNES/sample_library.json with one row per
+// distinct sample and an empty `name`; tools/name_ct_samples.py fills the names; the app joins a loaded
+// sample to a row by the SHA-256 of its BRR bytes. This section pins the parser and the hash join; the
+// fixture-gated part checks the committed manifest against the audition BRR files.
+void sampleNames() {
+  std::printf("D. the CT sample-name manifest (content-hash join)\n");
+  const std::array<std::uint8_t, 3> payload{0x01, 0x02, 0x03};
+  const std::string digest = akseq::base::Sha256::hexOf(payload);
+  // THE PARSER: an empty name is NOT a name (the app must keep its placeholder), the metadata columns
+  // come through, and a JSON-escaped name decodes.
+  const std::string json =
+      "{\"_note\":\"x\",\"samples\":["
+      "{\"index\":1,\"key\":\"ct_sample_01\",\"name\":\"kick\",\"tags\":[],\"gm_patch\":35,"
+      "\"gm_bank\":0,\"is_drum\":true,\"drum_note\":35,\"sha256\":\"" + digest + "\"},"
+      "{\"index\":2,\"key\":\"ct_sample_02\",\"name\":\"\",\"tags\":[],\"gm_patch\":-1,"
+      "\"gm_bank\":0,\"is_drum\":false,\"drum_note\":-1,\"sha256\":\"00\"},"
+      "{\"index\":3,\"key\":\"ct_sample_03\",\"name\":\"a\\\"b\\u00e9\",\"tags\":[],\"gm_patch\":0,"
+      "\"gm_bank\":0,\"is_drum\":false,\"drum_note\":-1,\"sha256\":\"11\"}]}";
+  const auto names = akseq::codec::snes::parseCtSampleNames(json);
+  Check(names.size() == 2,
+        "the parser returns only NAMED rows (an empty name is neutral); got " +
+            std::to_string(names.size()));
+  const auto kick = names.find(digest);
+  Check(kick != names.end() && kick->second.name == "kick", "the content hash joins to the row's name");
+  Check(kick != names.end() && kick->second.gmPatch == 35 && kick->second.isDrum &&
+            kick->second.drumNote == 35,
+        "the four metadata columns travel with the name");
+  const auto escaped = names.find("11");
+  Check(escaped != names.end() && escaped->second.name == "a\"b\xC3\xA9",
+        "an escaped JSON name decodes (quote and \\u00e9)");
+  Check(names.find("00") == names.end(), "an unnamed row is not returned under its hash");
+
+  // THE FIXTURE MANIFEST: the user's data. It exists once the generator has run; the app reads it at run
+  // time. Parse a copy with the first row NAMED, and check the row's own BRR bytes hash to its sha256 --
+  // which is the exact operation the bank builder performs on a loaded sample.
+  const std::string manifestPath = fixturePath("sample_library.json");
+  if (!std::filesystem::exists(manifestPath)) {
+    std::printf("  SKIP  CTSNES/sample_library.json is absent (run tools/make_ct_sample_library.py)\n");
+    return;
+  }
+  const std::vector<std::uint8_t> manifestBytes = readFile(manifestPath);
+  const std::string manifestText(manifestBytes.begin(), manifestBytes.end());
+  Check(manifestText.find("\"ct_sample_01\"") != std::string::npos,
+        "the manifest is the generator's CT schema (ct_sample_NN keys)");
+  const std::string named = [&] {
+    std::string copy = manifestText;
+    const std::size_t at = copy.find("\"name\": \"\"");
+    if (at != std::string::npos) copy.replace(at, std::strlen("\"name\": \"\""), "\"name\": \"test-name\"");
+    return copy;
+  }();
+  const auto namedRows = akseq::codec::snes::parseCtSampleNames(named);
+  Check(namedRows.size() == 1, "naming one row in a copy yields exactly one named entry");
+  if (namedRows.size() == 1) {
+    const std::string rowSha = namedRows.begin()->first;
+    // The row's BRR audition is the payload the app hashes. Read it, hash it, and compare to the row's
+    // recorded sha256 -- the join the bank builder relies on.
+    const std::string brrPath = std::string(AKSEQ_CTSNES_DIR) + "/../scratch/ct/samples/brr/001.brr";
+    const std::vector<std::uint8_t> brr = readFile(brrPath);
+    Check(!brr.empty(), "row 1's audition BRR exists");
+    if (!brr.empty()) {
+      Check(akseq::base::Sha256::hexOf(brr) == rowSha,
+            "the SHA-256 of row 1's BRR payload is the manifest's row identity");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +666,7 @@ int main() {
         "machine\n",
         AKSEQ_CTSNES_DIR);
   }
+  sampleNames();
   std::printf("ct_snes: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

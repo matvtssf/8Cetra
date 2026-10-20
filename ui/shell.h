@@ -1315,6 +1315,15 @@ class MainWindow : public QMainWindow {
   void refreshSongListPane();
   void previewPlaySong(int row);
   void stopSongListPreview();
+  // A SNES `.spc` row's preview, through the same decoder and bank the OPEN path uses (a list preview that
+  // played something else would violate the one rule previewPlaySong's FF8/FF9 branch records). Returns
+  // false when the snapshot is a family this build cannot play from a bare file (FF4's V1); the caller shows
+  // the usual preview error then.
+  [[nodiscard]] bool previewSpcRow(const std::filesystem::path& path, unsigned sampleRate,
+                                   const akseq::config::MusicSystemDriver* targetDriver);
+  // IS THIS FOLDER-SHEET ROW THE LOADED SONG? A `.spc` row compares the file it came from, everything else
+  // compares the display path, which for a PSF IS the file.
+  [[nodiscard]] bool isFolderRowCurrent(const std::filesystem::path& path) const;
   // WHICH OUTPUT DRIVER THE PREVIEW IS A PREVIEW OF (docs/83 §3, docs/86).
   //
   // THE USER: "When previewing a song and I change the output driver, it doesn't actually sound like the
@@ -1355,6 +1364,12 @@ class MainWindow : public QMainWindow {
   // swaps tabs and the stack swaps panes, which is all the old column did.)
   int mmlTabIndex_ = 4;  // the rail's MML entry (Song List=0, Info=1, Instruments=2, Sequencer=3, MML=4, Samples=5)
   QString songPath_;
+  // THE FOLDER ROW A `.spc` SONG WAS OPENED FROM. `songPath_` is a DISPLAY string for every SNES import
+  // ("[source] title", the shape the FF4/FF5 routes write so the title bar and Song Info show a name), which
+  // cannot be compared with a folder listing entry. The Song List's active-row marker and the Songs tab's
+  // selection read this when it is set, so opening CTSNES/102 Chrono Trigger.spc from the folder list keeps
+  // that row selected instead of silently dropping the marker.
+  QString songFolderFilePath_;
   std::filesystem::path songFolder_;
   int railIndex_ = 3;  // Sequencer tab is default
   int snapMode_ = 0;

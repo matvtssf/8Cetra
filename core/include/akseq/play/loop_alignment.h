@@ -78,11 +78,19 @@ inline constexpr std::size_t kRateNumerator = 896000;
 //                    stores fewer samples (cheaper) and band-limits the material, 56000 is pure upsampling and
 //                    costs 1.75x. Excluding 56000 leaves FF6 rows unsolvable, so it belongs in the band.
 //   maxCopies        how far the extension may go before the solver gives up and reports failure
+//   keepLoopStart    when true, ONLY candidates that preserve `loopStartSource` are considered (k == 0).
+//                    This exists for a RECORDED loop -- a snapshot's directory says where the game loops, so
+//                    a solution that starts the loop a few periods later is not the game's loop, even when
+//                    it is bit-exact and smaller. The auto bank passes true for recorded loops after the CT
+//                    Mesen measurement showed the CT SFX slots' 27-byte (3-block) loops being moved from
+//                    1.5 ms to 10.5 ms by the solver's preference for shorter output; the audible result is
+//                    the SFX repeating several times before it loops.
 //
 // The candidate that minimises output bytes wins, so the solver prefers route A and the smallest extension.
 [[nodiscard]] ExactLoopPlan planExactLoop(std::size_t totalSource, std::size_t loopStartSource,
                                           double periodSource, double sourceRate, double minRate,
-                                          double maxRate, std::size_t maxCopies);
+                                          double maxRate, std::size_t maxCopies,
+                                          bool keepLoopStart = false);
 
 // The start positions that are valid splices for a body of `bodySource` samples whose period is `periodSource`:
 // every whole period, and (always) the copy boundaries. Deduplicated and ascending. Exposed so a test can

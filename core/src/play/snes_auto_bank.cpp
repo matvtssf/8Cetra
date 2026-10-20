@@ -56,7 +56,9 @@
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
 #include "akseq/codec/snes/snes_brr_bank.h"
+#include "akseq/codec/snes/ct_sample_names.h"  // the user's CT names, joined on the BRR content hash
 #include "akseq/codec/snes/ff6_spc_encode.h"  // probeFf6SpcAram: the snapshot's variant + per-slot tuning table
+#include "akseq/codec/snes/akao_snes_v4_rom.h"  // probeFf6Rom: is this image Chrono Trigger's V4-CT?
 #include "akseq/codec/snes/snes_sample_names_generated.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/loop_alignment.h"
@@ -290,6 +292,21 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
   // FF5/FF6 song; every row then keeps the positional placeholder).
   const std::map<std::uint32_t, std::string> namesByStart =
       spc.empty() ? std::map<std::uint32_t, std::string>{} : snapshotSampleNames(spc);
+  // IS THIS IMAGE CHRONO TRIGGER? Only then are the user's CT names applied. The manifest is keyed by the
+  // BRR content hash and would technically match a byte-identical sample in another game, but borrowing
+  // one game's palette for another is exactly the kind of plausible-looking wrong answer this builder is
+  // written to avoid -- so the driver variant gates it, not the hash alone.
+  bool ctImage = false;
+  if (!rom.empty()) {
+    const snes::Ff6RomProbe v4 = snes::probeFf6Rom(rom);
+    ctImage = v4.isFf6Rom && v4.variant == snes::Ff6Variant::ChronoTrigger;
+  } else if (!spc.empty()) {
+    const auto snapshot = snes::SpcSnapshot::fromBytes(spc);
+    if (snapshot.ok()) {
+      const snes::Ff6AramProbe v4 = snes::probeFf6SpcAram(snapshot.value.aram());
+      ctImage = v4.isFf6 && v4.variant == snes::Ff6Variant::ChronoTrigger;
+    }
+  }
   // THE SNAPSHOT'S OWN DIRECTORY SLOTS, keyed by the ARAM address each entry starts at. The PS1 -> SNES SPC
   // export needs an articulation's SLOT rather than its address: the exported file keeps the supplied
   // snapshot's bank, so the sequence's program-change operands must name these DIR entries
@@ -327,10 +344,19 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
 
     // WHERE THE LOOP BEGINS. Recorded when the snapshot's directory said so; otherwise chosen, once, and
     // counted so the report can state how many rows are a decision rather than a reading.
+    //
+    // THE UNITS HERE WERE WRONG, AND IT IS THE USER'S "none of the imported samples are looping correctly"
+    // (2026-10-19). `record.loopOffset` is a BYTE offset into the BRR payload -- the directory's
+    // `(loop - start)` in ARAM bytes -- while `sourceLoop` indexes DECODED PCM SAMPLES: one BRR block is
+    // 9 bytes and 16 samples. The old line rounded the byte offset to 16 BYTES and used it as a SAMPLE
+    // index, so a loop at byte 27 (block 3, sample 48) started at sample 16 -- three times too early, and a
+    // mellodic sample looped from inside its attack. MEASURED against Mesen 2 on `102 Chrono Trigger.spc`:
+    // its DIR says slot 32 loops at byte 3573 (block 397, sample 6352); the bank was told sample 3568.
+    // The conversion is therefore blocks -> samples, 16 per block, and the loop stays block-aligned.
     std::size_t sourceLoop = source.size();
     if (isLooped) {
       if (record.loopIsRecorded != 0 && record.loopOffset < record.lengthBytes) {
-        sourceLoop = (static_cast<std::size_t>(record.loopOffset) / 16u) * 16u;
+        sourceLoop = (static_cast<std::size_t>(record.loopOffset) / 9u) * 16u;
         ++loopStartRecorded;
       } else {
         sourceLoop = chooseUnrecordedLoopStart(source);
@@ -363,9 +389,14 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
       // THE PERIOD IS MEASURED, so the solver's splice menu is whole periods of the material rather than only
       // copy boundaries (see `planExactLoop`: on a long body the copy-only menu needs an 8x extension).
       const std::size_t period = measureLoopPeriodSource(source.subspan(sourceLoop));
+      // RECORDED LOOPS KEEP THEIR START (see planExactLoop's `keepLoopStart`): the snapshot directory is the
+      // game's own loop, and the solver's later-period alternatives would delay CT's 3-block SFX loops from
+      // 1.5 ms to ~10.5 ms -- the user's "none of the imported samples are looping correctly".
+      const bool keepLoopStart = record.loopIsRecorded != 0;
       const ExactLoopPlan plan = planExactLoop(source.size(), sourceLoop,
                                                static_cast<double>(period), kAutoCartridgeRate,
-                                               kAutoLoopRateMin, kAutoLoopRateMax, kAutoLoopMaxCopies);
+                                               kAutoLoopRateMin, kAutoLoopRateMax, kAutoLoopMaxCopies,
+                                               keepLoopStart);
       if (plan.solved) {
         planned = true;
         usedPlan = plan;
@@ -523,6 +554,13 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
         if (named != namesByStart.end()) articulationName = named->second;
       }
     }
+    // THE USER'S CT NAME, joined on the BRR content hash. An unnamed row (the state before the user's
+    // naming pass) is not in the map, so the placeholder above stands -- an empty name never wins.
+    if (ctImage) {
+      if (const std::string ctName = snes::ctSampleNameForBrrText(brr); !ctName.empty()) {
+        articulationName = ctName;
+      }
+    }
     bank.articulationNames.push_back(std::move(articulationName));
     bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());
@@ -653,6 +691,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   std::vector<std::int32_t> programMap(static_cast<std::size_t>(pieces.back().slot) + 1u, -1);
   std::size_t tuned = 0;
   std::size_t untuned = 0;
+  std::size_t namedRows = 0;
   for (const Piece& piece : pieces) {
     AkaoArticulation art = source->articulations[piece.articulation];
     const std::uint32_t loopOffset = art.spuLoop >= art.spuStart ? art.spuLoop - art.spuStart : 0;
@@ -689,7 +728,19 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       ++untuned;
     }
     bank.articulations.push_back(art);
-    bank.articulationNames.push_back("Sample " + std::to_string(piece.slot));
+    // THE USER'S CT NAME, joined on the BRR content hash of the snapshot's own payload for this row. An
+    // unnamed row (the state before the naming pass, or a screenshot bank) keeps the slot placeholder.
+    std::string slotName = "Sample " + std::to_string(piece.slot);
+    if (probe.variant == snes::Ff6Variant::ChronoTrigger && art.sourceBrrBytes != 0 &&
+        static_cast<std::uint64_t>(art.sourceBrrOffset) + art.sourceBrrBytes <= spc.size()) {
+      const std::string ctName = snes::ctSampleNameForBrrText(
+          std::span<const std::uint8_t>(spc).subspan(art.sourceBrrOffset, art.sourceBrrBytes));
+      if (!ctName.empty()) {
+        slotName = ctName;
+        ++namedRows;
+      }
+    }
+    bank.articulationNames.push_back(std::move(slotName));
   }
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   // PROGRAM == SLOT. The sequence's `$DC` operand IS the S-DSP slot, and the snapshot's directory says
@@ -708,10 +759,11 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                   "the sample the game's loader put there; per-slot tuning %zu row(s) read from the "
                   "snapshot's table at ARAM $%04X under the AKAO SNES law (unity key 69 - 12*log2(scale)), "
                   "%zu row(s) left at the bank's default because the table has no entry; the loop points "
-                  "are the directory's own; the ADSR envelope is still the AKAO family default $FF/$E0 "
+                  "are the directory's own; %zu row(s) use the user's CT sample names from "
+                  "CTSNES/sample_library.json; the ADSR envelope is still the AKAO family default $FF/$E0 "
                   "(per-program envelopes are runtime state)",
                   bank.articulations.size(), pieces.front().slot, pieces.back().slot, tuned,
-                  static_cast<unsigned>(tuningAt), untuned);
+                  static_cast<unsigned>(tuningAt), untuned, namedRows);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

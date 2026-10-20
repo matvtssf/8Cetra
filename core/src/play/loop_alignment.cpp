@@ -145,7 +145,8 @@ RateTuningShift rateTuningShift(double rateHz) {
 }
 
 ExactLoopPlan planExactLoop(std::size_t totalSource, std::size_t loopStartSource, double periodSource,
-                            double sourceRate, double minRate, double maxRate, std::size_t maxCopies) {
+                            double sourceRate, double minRate, double maxRate, std::size_t maxCopies,
+                            bool keepLoopStart) {
   ExactLoopPlan best;
   if (totalSource == 0 || loopStartSource >= totalSource || sourceRate <= 0.0) return best;
   const std::size_t body = totalSource - loopStartSource;
@@ -173,6 +174,10 @@ ExactLoopPlan planExactLoop(std::size_t totalSource, std::size_t loopStartSource
     const std::size_t candidates =
         std::min<std::size_t>(static_cast<std::size_t>(periodsAvailable), 20000u);
     for (std::size_t k = 0; k < candidates; ++k) {
+      // A RECORDED LOOP KEEPS ITS RECORDED START. The solver's menu exists because a PSX loop must land on
+      // the 28-sample grid; moving the start to a later whole period is legal for a CHOSEN loop, but when the
+      // game's own directory said where to loop, a later start is a different loop (see the header).
+      if (keepLoopStart && k != 0) continue;
       const std::size_t offset = static_cast<std::size_t>(std::llround(static_cast<double>(k) * period));
       const std::size_t start = loopStartSource + offset;
       if (start >= total) break;  // ascending: no later candidate can fit either

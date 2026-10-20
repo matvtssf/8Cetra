@@ -484,3 +484,26 @@ settled: it is Chrono Trigger's driver code with FF6's sample/instrument payload
 patches — reconstruction matches the real `ct.psflib` image byte-for-byte. (Copies live under
 `scratch/psxresearch/externals/`, which is evidence, not a shipped fixture.) The `FFAPSX/FF6` set plays
 normally; a CT set needs the real `ct.psflib` beside the songs.
+2026-10-20 Chrono Trigger: the sample-naming workflow the user asked for and the loop/assignment evidence.
+  * tools/make_ct_sample_library.py -> CTSNES/sample_library.json: 87 distinct samples (62 cartridge
+    records + 25 snapshot-only), empty names/metadata, user fields carried over on re-run (sha256 join),
+    audition BRR/WAV pairs under scratch/ct/samples/.
+  * tools/name_ct_samples.py: the FF6 namer copied for CT over tools/sample_namer.py; --report,
+    --selftest (16 checks), --prefill (content-identical FF6/FF5 names; 5 CT rows qualified); atomic save
+    after every entry; resumes at the first unnamed row.
+  * core/codec/snes/ct_sample_names.{h,cpp} + buildSnesSpcSlotBankForImport: rows are named at RUN TIME by
+    the SHA-256 of their BRR payload, only when the image probes as CT; a typed name shows on the next CT
+    import without a rebuild. tests/ct_snes.cpp: 82 checks (parser/base64-free join, fixture manifest).
+  * The 92 CTSNES/*.spc are listed by name in the app (folder mode accepts .spc, opens/ previews through
+    the same decoder+bank, keeps the loaded row selected). Screenshot docs/images/ct-spc-folder-list.png.
+  * LOOP DEFECT FIXED: the auto bank used a BRR BYTE loop offset as a PCM SAMPLE index (/16 instead of
+    /9*16), and planExactLoop moved recorded loop starts to a later period. 102 Chrono Trigger.spc slot 32
+    now loops at sample 6352 (byte 3573) and CT's 3-block SFX loops at sample 48, not 336; keepLoopStart
+    added. Mesen 2 MCP evidence: live DIR == file (1040/1040), 17/17 payloads match, voices play SRCN
+    32..39 == the slot bank's PROGRAM==SLOT map. ct_snes pins 12 interior loops and zero mismatches.
+  * PWM research: every snapshot's DIR slot 16 points at the driver-resident 45-byte pulse sample
+    (ARAM 1DC2; 1DAA in 314). It is a pulse loop of 64 samples whose duty the driver rewrites in real
+    time: 43 distinct payloads across the 92 files, and 102 normal (0.77) vs Loop (0.48). Mesen on
+    313 World Revolution: voice 4 plays SRCN 16 while the resident payload changes every ~13 frames, duty
+    0.516..0.984 -- the software PWM LFO. The import/player support for it is the next increment; exports
+    keep the captured pulse sample (a static snapshot of one duty frame).

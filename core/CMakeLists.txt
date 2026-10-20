@@ -91,6 +91,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # The FF6 library's NAMES, read at run time from the manifest the user's namer writes. Kept out of the
   # generated table on purpose -- see the header: the table is facts, the names are the user's.
   src/codec/snes/ff6_sample_names.cpp
+  # THE USER'S CHRONO TRIGGER SAMPLE NAMES (CTSNES/sample_library.json), joined to a loaded
+  # sample by the sha256 of its BRR stream. Written by tools/name_ct_samples.py, read at
+  # run time so a name typed while the app runs shows up on the next import.
+  src/codec/snes/ct_sample_names.cpp
   src/codec/snes/akao_snes_v5_bank.cpp
   # THE SAMPLE BANK OF A GAME THIS BUILD HAS NO LIBRARY FOR. Found by the packed-record structure every
   # AKAO-era cartridge shares, so a V4 image that is not FF6 (Chrono Trigger here) can still import its
