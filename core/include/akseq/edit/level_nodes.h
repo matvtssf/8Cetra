@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/node_shape.h"
 
 namespace akseq::edit {
 
@@ -54,16 +55,14 @@ enum class LevelSink : std::uint8_t {
   Derived         // computed by the lane: no operand behind the node
 };
 
-// THE SHAPE VOCABULARY. Small on purpose: a shape states the KIND, the direction is derived from the two
-// values a ramp actually carries (target vs level in force), not written into the kind.
-enum class LevelNodeShape : std::uint8_t {
-  Set,        // a step: the value holds from this tick onwards
-  RampUp,     // a fade whose target is above the level it starts from
-  RampDown,   // a fade whose target is below the level it starts from
-  RampFlat,   // a fade whose target equals its start (the song wrote a no-op ramp)
-  Default,    // the driver's tick-0 state, read-only
-  Cut,        // an interrupted fade's cut point, read-only
-};
+// THE SHAPE VOCABULARY IS SHARED WITH THE MODULATION TABS (docs/93): it lives in node_shape.h so the
+// Volume page, the Pan/Panbrello page, the Tremolo page, the Vibrato page and the Pitch page are drawn from
+// ONE enum rather than each growing a taxonomy of its own. `LevelNodeShape` is kept as an alias because this
+// header and the docs/91 tests name it; the values it may use here are the six level ones (Set, the three
+// ramp directions, Default, Cut) - the modulation shapes (Arm, OneShot, Off, Step) are never produced for a
+// level node. A shape states the KIND; a ramp's direction is derived from target vs level in force, not
+// written into the kind.
+using LevelNodeShape = NodeShape;
 
 enum class LevelNodeKind : std::uint8_t {
   VolumeSet,       // 0xA3 Volume

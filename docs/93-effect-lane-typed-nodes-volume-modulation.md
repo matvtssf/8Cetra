@@ -1,0 +1,169 @@
+# 93 — Typed nodes for the level and modulation tabs (Volume, Pan/Panbrello, Tremolo, Vibrato, Pitch)
+
+**Status:** design of record for the Effect-Lane round of 2026-10-19 (second half). Interface-only round: the
+Player and the codecs are out of scope; the one core change in scope is the lane MODEL (interrupted fades and
+depth slides must be truncated, so the interface never draws a destination that never happened).
+
+The user's asks, verbatim (one message, three points):
+
+> 1. Volume: "There's a volume tab, each node should have a shaped node for the different kinds of volume
+> settings in that tab, and we can have information on the left pane explaining what kind of node it is (fade
+> up volume ramp or fade up expression ramp or whatever). Currently the volume tab in our project seems to put
+> everything in one tab which is probably not a good thing. I'm thinking the next step ... is to figure out how
+> to effectively separate that."
+> 2. Modulation: "We need to do the same thing with the nodes in Panbrello / Pan ramping as well as the
+> Tremolo ... I'd also like the user to be able to click one of the nodes to see what type of node it is and
+> its settings in the left pane. The envelopes also need to show the pan LFO shape in the envelope. We also
+> need to do the same for the Vibrato tab.. and the pitch tabs."
+> 3. Priority: "right now I'm focused on the interface" — imported-song fidelity is a later pass.
+
+This note is deliberately one document for all five tabs, because the point of the round is that they share
+ONE node vocabulary, ONE glyph vocabulary and ONE left-pane registry. Splitting the note per tab would be the
+second taxonomy the user's own "same thing" wording forbids.
+
+---
+
+## 1. The provenance gate decision: canonical typing (v1), extended
+
+docs/91 made the decision for the Volume tab and it still holds: **typing is canonical, not provenance.**
+
+* A node's kind comes from the opcode the model actually stores, never from a guessed source command.
+* AKAO PS1 has exactly three native level events (`0xA3`, `0xA8`, `0xA9`) and **no volume-ramp opcode**; the
+  same is true of the modulation family: the canonical model has `0xAA/0xAB` pan set/ramp, `0xBC/0xBD/0xBE`
+  pan LFO arm/depth/off, `0xB4/0xB5/0xB6` vibrato, `0xB8/0xB9/0xBA` tremolo, `0xA4`/`0xDA`/`0xDB`/`0xD8`/
+  `0xD9`/`0xC0`/`0xC1`/`0xA5-0xA7` pitch — and every import lands in those bytes.
+* Therefore an imported volume fade is an **ExpressionRamp** (`docs/91`), an imported FF4 pan fade is a
+  **PanRamp** of `0xAB` events, and an FF5 pan LFO is the canonical arm/depth/off trio. The pane states that
+  the model is FF7-shaped and that a baked Super Famicom source means the canonical event is the importer's
+  translation, not the source opcode; it does **not** invent "FF6 $C5" labels.
+* **v2 (a per-event provenance tag)** remains a separate, unclaimed increment: it would need a model
+  extension (an `Event::origin` byte or bake table), every importer changed, and the export bytes proven
+  unchanged. Not this round. What the user asked for by example is satisfied by v1: a "fade up volume ramp"
+  is recognisable because a fade node's DIRECTION is derived and displayed; a "fade up expression ramp" says
+  expression because that is the sink the canonical opcode writes.
+
+## 2. One shape vocabulary, one taxonomy
+
+The vocabulary is `akseq::edit::NodeShape` (`core/include/akseq/edit/node_shape.h`), introduced by this round
+so the Volume tab (docs/91) and the four modulation tabs draw from the same enum. `LevelNodeShape` is now an
+alias, which is why the volume glyph code and its 131 tests did not have to be rewritten:
+
+| shape | meaning | used by |
+|---|---|---|
+| `Set` | a value holds from this tick (pan set, depth set) | Volume, Pan, Tremolo, Vibrato, Pitch |
+| `RampUp` / `RampDown` / `RampFlat` | a finite fade; direction DERIVED from current vs target, never written into the kind | Volume, Pan, depth slides, crossfade |
+| `Default` | the driver's tick-0 state, read-only | Volume |
+| `Cut` | an interrupted fade's cut point: arithmetic, read-only, never a landing | Volume, Pan, Tremolo, Vibrato, Pitch (new this round) |
+| `Arm` | a modulator switched ON and running until its Off; carries delay/rate/form/depth | Pan LFO, Tremolo, Vibrato |
+| `OneShot` | a pitch slide: delay + length + amount; holds no level after landing | Pitch |
+| `Off` | the command that switches a modulator off | Pan LFO, Tremolo, Vibrato, Pitch portamento |
+| `Step` | a settings change inside an armed region (depth/rate update) | Pan LFO, Tremolo, Vibrato |
+
+**Grouping is by DRIVER SINK, not opcode** (the user's "same thing"): `ChannelVolume`(0xA3), `Expression`
+(0xA8/0xA9), `Pan`(0xAA/0xAB), `PanLfo`(0xBC/0xBD/0xBE), `Tremolo`(0xB8/0xB9/0xBA/0xDE), `Vibrato`
+(0xB4/0xB5/0xB6/0xDD), `Pitch`(0xA4, 0xDA/0xDB, 0xD8/0xD9, 0xC0/0xC1, 0xA5–0xA7).
+
+## 3. Per-tab node kinds, source opcodes and LAW STATUS
+
+The status column follows docs/32 §2.1 (FF4) and §2.2 (PS1). Where the law is unmeasured the node says so in
+the pane; the interface never presents a guess as a measurement.
+
+| tab | node kind | source opcode(s) | settings on the node | status / citation |
+|---|---|---|---|---|
+| Volume | (see docs/91) | 0xA3, 0xA8, 0xA9 | volume/expression, target, length, direction | measured, docs/77 §1 |
+| Pan | PanSet | 0xAA | pan 0..127 (64 centre) | [C]/[M] position, docs/77 |
+| Pan | PanRamp | 0xAB (len 0 = 256) | from, target, length, direction | [C], docs/77; law from `docs/24`; **the Player uses a constant-max-side law while FF4's measured law is constant-sum** — converted FF4 pan destinations are less extreme than hardware (known bug, NOT fixed here; stated in the pane) |
+| Pan | PanLfoArm | 0xBC (rate, form) | rate, form, delay none on PS1 | pan LFO `rate_law` **[C]+[U]** (docs/32 §2.2: "WRONG AS CODED"; literal Hz vs divisor); shape table [M for staircase, C for table]; FF4 `$D9` delay dropped by the converter (docs/32 §2.1, [U]) |
+| Pan | PanLfoDepth | 0xBD | depth 0..127 | depth [C]/[U] (docs/32 §2.2) |
+| Pan | PanLfoOff | 0xBE | — | [C] |
+| Tremolo | TremoloArm | 0xB8 (delay, rate, form) | delay, rate, form | rate [C]/[U] — Player treats the operand as literal Hz, docs/32 §2.2 calls that wrong; FF4 `$D7`/`$E7` is a one-sided DOWNWARD dip [M] (converted into the canonical arm) |
+| Tremolo | TremoloDepth | 0xB9 | depth | depth [C]/[U] |
+| Tremolo | TremoloSlide | 0xDE (len, target) | from, target, length | [C]; ramp truncation applies (new) |
+| Tremolo | TremoloOff | 0xBA | — | [C] |
+| Vibrato | VibratoArm | 0xB4 (delay, rate, form) | delay, rate, form | rate **MEASURED f = 6.53 ± 0.02 / code** (docs/32 §2.2/§3); depth **MEASURED** 10 c p-p at depth 10; FF4's unipolar rising staircase is a `shape 2` approximation the converter does not apply (docs/32 §2.1) — stated as an approximation |
+| Vibrato | VibratoDepth | 0xB5 | depth, bit7 = ±700 vs ±50 cents range | depth [M], range bit [C] |
+| Vibrato | VibratoSlide | 0xDD (len, target) | from, target, length | [C]; truncation applies |
+| Vibrato | VibratoOff | 0xB6 | — | [C] |
+| Pitch | PitchSlide | 0xA4 (len, s8 semitones) | delay/length, amount, direction | [C] one-shot; FF4 `$D6`/`$E6` is an ARM re-applied at every key-on (docs/24 §13.11), not a single event |
+| Pitch | PortamentoArm/Off | 0xDA / 0xDB (speed byte; 0 ⇒ 0x100) | speed | [C] |
+| Pitch | Tune | 0xD8 / 0xD9 | playback multiplier `amount/128`, **not cents** | [C], docs/77 |
+| Pitch | Transpose | 0xC0 (absolute s8), 0xC1 (relative s8) | semitones | [C], docs/77 |
+| Pitch | Octave | 0xA5 (absolute 0..15), 0xA6 up, 0xA7 down | octave | [C], measured in corpus [M] counts in docs/77 |
+
+**Volume is not redone.** docs/91 landed its split (typed nodes, pane, programs, export outcomes); this round
+only moves the shape enum to `node_shape.h` so it is one vocabulary, and later increments reuse the same
+glyph painter for the modulation tabs (the volume path keeps its own registry because its export/program
+semantics are level-specific).
+
+## 4. The interrupted-fade rule (the in-scope core change)
+
+`volume_lane.cpp` already cuts an in-flight expression fade at the event that interrupts it: the cut point is
+read-only, its height is the interpolated level in force, and the fade's target is preserved separately. The
+modulation lanes in `effect_lanes.cpp` did NOT do this: `fadePoints()` appended the landing point
+unconditionally, so a pan ramp or depth slide that a later event cancelled was still drawn landing late — a
+destination that never happened. This round mirrors the volume rule:
+
+* every finite ramp (`0xAB` pan, `0xDD`/`0xDE` depth slides, `0xA4` pitch slide; `0xF7` crossfade for
+  consistency) records its start and landing ticks;
+* an event of the SAME sink arriving before the landing tick truncates the ramp: the landing point becomes a
+  CUT at the interrupting tick with the interpolated value, marked `cut` and read-only;
+* the interrupting event then writes its own point as before. A cut node's pane row says the fade was cancelled
+  and what it was aiming at; no edit handle is offered.
+* `EffectPoint` gains one flag, `cut`; existing fields and their meaning are unchanged, so every existing
+  consumer keeps its contract.
+
+The Player is not touched. This is a lane-model correction only, and the new tests construct the interruption
+by hand.
+
+## 5. Layout: typed nodes on the existing envelope, and LFO mini-scopes
+
+* Typed glyphs are drawn ON the existing curve/band of each per-effect tab, from the same lane points, so a
+  node is always on its own line. The generic breakpoint dots are suppressed on a tab that has typed nodes
+  (one point = one mark; the typed glyph carries the kind), exactly as docs/91 did for Volume.
+* The glyph vocabulary is shared (see table); colours come from `Theme` only (`effectVibrato`/`effectTremolo`/
+  `effectPan`-style tokens already exist; a shared "selected" ring uses `textPrimary`).
+* **LFO shapes are drawn as mini-scopes, not flat bands.** Every `Arm` node carries form/rate/depth and the
+  region until its `Off`; the region is drawn by evaluating `akseq::play::lfoForm()` (the driver's own table,
+  `lfo_forms.h`) across the region at a readable scale:
+  * Pan: a BAND about the pan lane's current centre (the existing band becomes the shaped excursion; upper
+    and lower envelope sampled from the form; balance kept inside 0..127);
+  * Tremolo: a band about the lane's level (volume swing), depth-scaled;
+  * Vibrato: a pitch-excursion band.
+  When the form index is absent from the build ("shape missing"), or the law is [U], a NEUTRAL band is drawn
+  and the pane names the reason and the status. No drawn sine is ever substituted for a form.
+* The left column of a per-effect page holds the pane: kind name (+ derived direction for a ramp), tick and
+  value(s), target/length for a ramp, delay/rate/form/depth for an arm, the region's tick span, the source
+  opcode and byte offset (or "derived"), the kind's explanation, the export sentence for the running target,
+  and the **MEASURED / INFERRED / UNMEASURED** badge with its citation. The kind COUNTS stay in the page's top
+  strip (as docs/91 learned: the ribbon page is short).
+* Clicking a node selects it and seeks the playhead to its tick (a readback of "which event is this"); the
+  pane re-words. The rack keeps ONE tab per in-use effect — no tab per sub-kind.
+* Locale keys: `effect.node.<kind>.name` / `.explain` and shared `effect.node.law.*`, `effect.page.*` keys in
+  `locales/en.txt` + `locales/ja.txt`; the core registry holds keys, not words. Colours in `theme.cpp/.h`
+  only. No emoji.
+
+## 6. Honest non-goals (said in the pane, not hidden)
+
+* FF4's pan law is constant-sum while the Player's is constant-max-side; converted destinations are less
+  extreme than hardware. Known, NOT fixed here (the user's own note) — the Pan pane says so when the session
+  target is a SNES family and the sequence came from one.
+* The Player reads tremolo/pan-LFO rate operands as literal Hz; docs/32 §2.2 flags that as wrong. The pane
+  shows the model's number and marks the law INFERRED/UNMEASURED; the Player is not changed.
+* FF4 vibrato is a unipolar rising staircase (shape 2) and the converter still asks for shape 0 without depth
+  correction; the Vibrato pane names that as an approximation for SNES-family sources.
+* Imported-song fidelity is a later pass; nodes describe the MODEL, which is the source of truth this round.
+
+## 7. Increment plan (each verified, committed, pushed)
+
+1. **Volume** — the docs/91 split already exists; EXTEND it by adopting the shared `NodeShape` vocabulary
+   (alias + glyph switch default). Volume behaviour and its 131 checks unchanged.
+2. **Pan/Panbrello** — new core `effect_nodes` model (Pan set/ramp/arm/depth/off + truncation), generic typed
+   glyph/pane layer in `LaneCanvas`, pan LFO mini-scope, tests, en+ja keys, screenshot.
+3. **Tremolo** — extract arm/depth/slide/off, truncation for `0xDE`, tests, keys, screenshot.
+4. **Vibrato** — extract arm/depth/slide/off, truncation for `0xDD`, measured/inferred badges, tests, keys,
+   screenshot.
+5. **Pitch** — extract slide/portamento/tune/transpose/octave one-shots and state, `0xA4` truncation, tests,
+   keys, screenshot.
+
+Verification for every increment: zero-warning build, full `ctest` (read `ctest -N`, not a stale count), all
+`--selftest-*` exit 0, `--ui-strings` en+ja, a screenshot LOOKED AT, and explicit-path commits.

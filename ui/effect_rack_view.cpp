@@ -852,6 +852,14 @@ void LaneCanvas::paintLevelGlyph(QPainter& p, const akseq::edit::LevelNode& node
       p.drawLine(QPointF(x - 3.0, y + 3.0), QPointF(x + 3.0, y - 3.0));
       break;
     }
+    default:
+      // THE MODULATION-ONLY SHAPES (Arm, OneShot, Off, Step) are never produced for a level node; the shared
+      // enum makes the compiler ask. Draw the derived ring rather than inventing a mark for a case that
+      // cannot occur.
+      p.setPen(QPen(colour, 1.2));
+      p.setBrush(Qt::NoBrush);
+      p.drawEllipse(QPointF(x, y), 3.0, 3.0);
+      break;
   }
   if (selected) {
     p.setPen(QPen(theme_.textPrimary, 1.4));
