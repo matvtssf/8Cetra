@@ -662,6 +662,51 @@ struct Ff4Bank {
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(
     std::span<const std::uint8_t> spc, std::string* detail = nullptr);
 
+// THE SLOT-KEYED FORM FOR A CARTRIDGE WHOSE PER-SONG SLOT TABLE THE SNAPSHOTS PROVED: Chrono Trigger.
+//
+// THE DEFECT THIS ANSWERS, measured on this tree. A CT song opened from the cartridge played the WRONG
+// samples: `$DC ProgramChange`'s operand IS the S-DSP's SRCN slot, and the cartridge holds the sample BYTES
+// but not the per-song directory that says which slot each one was loaded into -- that is runtime state the
+// game's loader builds. The generic cartridge bank orders its rows by ROM ADDRESS, so the Player's
+// `program % articulationCount()` resolved program 33 to address-order row 33: a different sample. It also
+// had to CHOOSE the 30 loop starts (a packed record stores the flag, not the point) and had no per-slot tuning
+// and no resident slot-16 PWM row, while the same music through a `.spc` snapshot was correct.
+//
+// WHERE THE TABLE COMES FROM. The CT snapshots in `CTSNES/` are the missing half, and they are an ORACLE,
+// never an import input: 90 of them carry track data byte-identical (89) or pointer-relocated (1) to 82 of
+// the 95 V4 song headers this tree's fixture cartridge carries. For each matched header the canonical
+// snapshot's DSP DIR gives, per slot, the sample's bytes, the loop point and the tuning word, and
+// `tools/make_ct_rom_slot_map.py` bakes that reading into
+// `codec/snes/ct_rom_slot_map_generated.h`. The cartridge supplies the bytes; the snapshot says which slot
+// they were in, where they looped and how they were tuned. Nothing here is guessed and nothing is invented:
+// a header with no matched snapshot has no plan and this builder REFUSES it by name, so the caller keeps the
+// auto bank and says why.
+//
+// WHAT THIS BUILDER DOES, per row of the plan:
+//   * decodes the BRR payload from its recorded ROM offset (the packed record bank for the song's samples,
+//     or the resident block the snapshots proved the ROM also holds),
+//   * keeps the RECORDED loop start (`keepLoopStart`, the same flag the `.spc` slot bank uses) rather than
+//     choosing one, and transcodes through the same `transcodeSnesBrrSample` pipeline, so a matched song's
+//     ROM bank and `.spc` bank are the same rows byte for byte (`tests/ct_snes.cpp` pins that),
+//   * applies the snapshot's per-slot tuning word through `snesTuningKeyForWord`,
+//   * names rows exactly as the `.spc` slot bank does (`Sample <slot>`, or the user's name for that BRR
+//     content hash from `CTSNES/sample_library.json`), and
+//   * appends the driver-resident slot-16 PWM row through the shared `appendCtPwmPulseRow`, with no snapshot
+//     file offset to name because a cartridge has no file (the row's bytes, tuning and frames are identical
+//     to the `.spc` route's; only `sourceBrrOffset` is 0, so an export cannot copy the captured pulse's bytes
+//     from the ROM -- CT has no SPC writer yet).
+//
+// INTEGRITY GATE. The plan records the matched song's track-region span; this builder compares it against the
+// image's own discovered header before trusting the plan's ROM offsets, so a different or patched dump falls
+// back with a named reason instead of reading the wrong bytes as samples.
+//
+// `songIndex` is a position in `codec::snes::ff6SongsForImage(rom)` -- the same list the Song List and the
+// import driver use. Returns null when the image is not CT's V4-CT driver, the index is outside the list, the
+// song has no matched snapshot, or the image's song does not have the span the plan was built for; `detail`
+// always says which.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(
+    std::span<const std::uint8_t> rom, int songIndex, std::string* detail = nullptr);
+
 // THE AKAO SNES PER-SLOT TUNING LAW, exposed for the slot bank and for tests.
 //
 // The driver loads a two-byte word per sample slot and multiplies the note's pitch by

@@ -35,8 +35,15 @@
 //          ROM song index 24 (whose track region is BYTE-IDENTICAL to `102 Chrono Trigger.spc`'s) decodes
 //          to the same 8 tracks / 820 notes / 4656 ticks -- the ROM path and the snapshot path agreeing.
 //        * the whole corpus: every CT `.spc` in the tree decodes.
+//   4. THE CARTRIDGE ROUTE IS THE SNAPSHOT ROUTE. Sections E/F pin the generated per-song slot table
+//      (`ct_rom_slot_map_generated.h`) and the baked titles (`ct_rom_song_titles_generated.h`): their
+//      fixture-free invariants (95 headers, 82 matched, 13 honest placeholders, no invented row), and --
+//      with the fixtures present -- that the ROM slot bank and the `.spc` slot bank for song 24 agree row
+//      for row (payload bytes, recorded loop, tuning word, name, DIR slot, program map, PWM frames), that
+//      every plan row's cartridge payload is the snapshot's DIR payload, and that the import driver lists
+//      the rip's real titles (82) with the positional placeholder kept for the 13 unmatched headers.
 //
-// THE FIXTURES ARE GITIGNORED, so section C reports what it skipped and the test still passes on a
+// THE FIXTURES ARE GITIGNORED, so section C/F report what they skipped and the test still passes on a
 // machine without them -- the fixture-free sections are the part that must hold everywhere.
 #include <algorithm>
 #include <array>
@@ -54,6 +61,9 @@
 #include "akseq/codec/snes/akao_snes_v4.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/codec/snes/akao_snes_import_driver.h"  // the ff6 driver's song list (CT's titles)
+#include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the snapshots' recorded per-song slot plan
+#include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the same snapshots' ID666 titles
 #include "akseq/codec/snes/ct_sample_names.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
@@ -633,6 +643,359 @@ void retailSnapshots() {
         "song region");
 }
 
+// --- E: THE GENERATED ROM TABLE (fixture-free) -------------------------------------------------------
+//
+// The slot map and the title table are generated from fixtures this repository cannot contain (the ROM and
+// the 92 snapshots are gitignored), so their SHAPE and the facts they are allowed to claim are pinned here
+// on every machine: 95 headers, 82 matched, 13 honest placeholders, no row without a real BRR payload.
+// Section F then pins the VALUES against the fixtures.
+void ctRomGeneratedTables() {
+  std::printf("E. generated CT ROM slot map and title table (fixture-free invariants)\n");
+  const std::span<const snes::CtRomSlotSample> rows(snes::kCtRomSlotSamples);
+  Check(snes::kCtRomSongCount == 95, "the slot map covers the cartridge's 95 V4 headers");
+  Check(snes::kCtRomSongTitleCount == 95, "the title table covers the same 95 indices");
+  std::size_t matched = 0;
+  std::size_t unmatched = 0;
+  std::size_t rowTotal = 0;
+  std::size_t badPlan = 0;
+  std::size_t badRow = 0;
+  std::size_t badLoop = 0;
+  std::size_t badTitle = 0;
+  std::size_t omissionSongs = 0;
+  std::size_t shortSongs = 0;
+  std::vector<std::string> titles;
+  for (int song = 0; song < static_cast<int>(snes::kCtRomSongCount); ++song) {
+    const snes::CtRomSongPlan* plan = snes::ctRomSongPlan(song);
+    const char* title = snes::ctRomSongTitle(song);
+    const char* snapshotName = snes::ctRomSongSnapshot(song);
+    if (plan == nullptr) {
+      ++badPlan;
+      continue;
+    }
+    if (plan->matched == 0) {
+      ++unmatched;
+      // AN UNMATCHED HEADER CLAIMS NOTHING: no rows, no span, no title, no snapshot.
+      if (plan->slotCount != 0 || plan->firstSlot != 0 || plan->trackSpan != 0) ++badPlan;
+      if (title != nullptr || snapshotName != nullptr) ++badTitle;
+      continue;
+    }
+    ++matched;
+    if (title == nullptr || snapshotName == nullptr) {
+      ++badTitle;
+    } else {
+      titles.emplace_back(title);
+    }
+    if (plan->slotCount == 0 || plan->trackSpan == 0 || plan->pwm == 0) {
+      ++badPlan;
+      continue;
+    }
+    if (plan->firstSlot > rows.size() || plan->slotCount > rows.size() - plan->firstSlot) {
+      ++badPlan;
+      continue;
+    }
+    int lastSlot = -1;
+    for (std::size_t i = plan->firstSlot; i < plan->firstSlot + plan->slotCount; ++i) {
+      const snes::CtRomSlotSample& row = rows[i];
+      ++rowTotal;
+      // A ROW IS A REAL SAMPLE: at least the import floor of two BRR blocks (32 PCM frames -- one-block
+      // stale chain entries are dropped by the generator because the .spc route drops them too), a
+      // block-aligned payload, a ROM location, and strictly ascending slots within the song.
+      if (row.slot <= lastSlot || row.brrBytes < 18 || row.brrBytes % 9u != 0 || row.romOffset == 0 ||
+          row.slot >= 256) {
+        ++badRow;
+      }
+      lastSlot = row.slot;
+      if (row.looped != 0) {
+        if (row.loopOffsetBytes == snes::kCtRomNoLoop || row.loopOffsetBytes == 0 ||
+            row.loopOffsetBytes >= row.brrBytes || row.loopOffsetBytes % 9u != 0) {
+          ++badLoop;
+        }
+      } else if (row.loopOffsetBytes != snes::kCtRomNoLoop) {
+        // A ONE-SHOT SAYS kCtRomNoLoop rather than carrying a meaningless offset.
+        ++badLoop;
+      }
+    }
+    if (plan->omitted != 0) ++omissionSongs;
+    if (plan->skippedShort != 0) ++shortSongs;
+  }
+  Check(matched == 82, "82 of the 95 headers are real songs matched to a snapshot; got " +
+                           std::to_string(matched));
+  Check(unmatched == 13, "13 headers are placeholders (index 0 and the mis-shaped 83..94); got " +
+                             std::to_string(unmatched));
+  Check(badPlan == 0, "every matched plan has rows, a track span and the PWM flag; every unmatched one "
+                      "claims nothing");
+  Check(badRow == 0, "every plan row is a real block-aligned BRR payload at a ROM offset, slots ascending; " +
+                        std::to_string(badRow) + " bad row(s) of " + std::to_string(rowTotal));
+  Check(badLoop == 0, "every recorded loop is an interior multiple of 9 BRR bytes and every one-shot says "
+                      "so; " + std::to_string(badLoop) + " bad loop(s)");
+  Check(badTitle == 0, "a matched song has a title and a canonical snapshot; an unmatched one has neither");
+  Check(titles.size() == 82, "82 non-empty titles; got " + std::to_string(titles.size()));
+  std::sort(titles.begin(), titles.end());
+  titles.erase(std::unique(titles.begin(), titles.end()), titles.end());
+  Check(titles.size() == 82, "the 82 song titles are unique; got " + std::to_string(titles.size()));
+  Check(omissionSongs == 7,
+        "exactly the 7 documented songs omit one cartridge-absent snapshot-only row; got " +
+            std::to_string(omissionSongs));
+  Check(rowTotal == 1252, "the plan holds 1252 rows (no row below the shared import floor); got " +
+                              std::to_string(rowTotal));
+  Check(shortSongs == 8,
+        "8 songs record the 9 one-block stale DIR entries the .spc route also drops; got " +
+            std::to_string(shortSongs) + " song(s)");
+  // SONG 24 (the reported one): its plan is the recorded 102-Chrono-Trigger directory.
+  const snes::CtRomSongPlan* song24 = snes::ctRomSongPlan(24);
+  Check(song24 != nullptr && song24->matched != 0 && song24->slotCount == 17 &&
+            song24->trackSpan == 2793 && song24->skippedShort == 0,
+        "song 24's plan is the 17 rows of 102 Chrono Trigger.spc over its 2793-byte track region, none "
+        "skipped");
+  if (song24 != nullptr) {
+    bool slot32 = false;
+    for (std::size_t i = song24->firstSlot; i < song24->firstSlot + song24->slotCount && !slot32; ++i) {
+      const snes::CtRomSlotSample& row = rows[i];
+      if (row.slot != 32) continue;
+      slot32 = true;
+      Check(row.loopOffsetBytes == 3573 && row.brrBytes == 3708 && row.tuningWord == 0x00D3,
+            "song 24 slot 32 records the snapshot's loop at BRR byte 3573, a 3708-byte payload and the "
+            "tuning word 0x00D3 (the values section C pins on the .spc route)");
+    }
+    Check(slot32, "song 24's plan contains SRCN slot 32");
+  }
+  Check(std::string(snes::ctRomSongTitle(24)) == "Chrono Trigger", "song 24's baked title is Chrono Trigger");
+  Check(snes::ctRomSongTitle(0) == nullptr && snes::ctRomSongTitle(83) == nullptr &&
+            snes::ctRomSongTitle(94) == nullptr,
+        "the unmatched headers keep an empty title rather than an invented name");
+}
+
+// --- F: THE ROM SLOT BANK AGAINST THE SNAPSHOT'S (fixtures) ------------------------------------------
+//
+// THE DEFECT THIS PINS, measured 2026-10-20: a CT song opened from the cartridge played the WRONG samples
+// because the generic auto bank orders its rows by ROM address, while `$DC`'s operand IS the S-DSP SRCN
+// slot. The snapshot route was already right; this section builds BOTH banks for the song whose track data
+// is byte-identical across the two sources and requires them to agree ROW FOR ROW -- payload bytes, loop
+// point, tuning, name, slot and program map -- so "the ROM bank is the snapshot bank" is a measurement
+// rather than a comment. It also checks the plan's rows against the snapshot's live DIR, and the titles the
+// import driver hands the Song List.
+void ctRomSlotBankParity() {
+  std::printf("F. the CT ROM slot bank against the snapshot's slot bank (fixtures)\n");
+  const std::vector<std::uint8_t> rom = readFile(fixturePath("Chrono Trigger (USA).sfc"));
+  const std::vector<std::uint8_t> spcBytes = readFile(fixturePath("102 Chrono Trigger.spc"));
+  if (rom.empty() || spcBytes.empty()) {
+    std::printf("  SKIP  the cartridge or the 102 snapshot is absent\n");
+    return;
+  }
+  const auto snapshot = snes::SpcSnapshot::fromBytes(spcBytes);
+  Check(snapshot.ok(), "102 Chrono Trigger.spc loads for the parity check");
+  if (!snapshot.ok()) return;
+
+  std::string romDetail;
+  const auto romBank = akseq::play::buildSnesRomSlotBankForImport(rom, 24, &romDetail);
+  Check(romBank != nullptr, "the ROM slot bank builds for song 24: " + romDetail);
+  if (romBank == nullptr) return;
+  std::string spcDetail;
+  const auto spcBank = akseq::play::buildSnesSpcSlotBankForImport(spcBytes, &spcDetail);
+  Check(spcBank != nullptr, "the snapshot slot bank builds: " + spcDetail);
+  if (spcBank == nullptr) return;
+
+  Check(!romBank->programMapIsPerSong,
+        "the ROM bank carries a recorded PROGRAM == SLOT map (not the address-order auto bank's empty map)");
+  Check(romBank->programMap == spcBank->programMap,
+        "both routes' program maps are identical: the $DC operand addresses the same articulation");
+  Check(romBank->articulationCount() == 18 && spcBank->articulationCount() == 18,
+        "both banks have the snapshot's 18 rows (17 chain samples + the PWM pulse); got " +
+            std::to_string(romBank->articulationCount()) + " / " +
+            std::to_string(spcBank->articulationCount()));
+  Check(romBank->samples == spcBank->samples,
+        "the two banks' whole SPU-ADPCM payloads are BYTE-IDENTICAL (" +
+            std::to_string(romBank->samples.size()) + " vs " + std::to_string(spcBank->samples.size()) +
+            " bytes)");
+
+  const std::size_t rows = std::min(romBank->articulationCount(), spcBank->articulationCount());
+  std::size_t nameMatches = 0;
+  std::size_t loopMatches = 0;
+  std::size_t tuneMatches = 0;
+  std::size_t slotMatches = 0;
+  std::size_t rateMatches = 0;
+  std::size_t interiorLoops = 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const akseq::play::AkaoArticulation& romRow = romBank->articulations[i];
+    const akseq::play::AkaoArticulation& spcRow = spcBank->articulations[i];
+    if (romBank->articulationNames[i] == spcBank->articulationNames[i]) ++nameMatches;
+    if (romRow.spuLoop - romRow.spuStart == spcRow.spuLoop - spcRow.spuStart) ++loopMatches;
+    if (romRow.unityKey == spcRow.unityKey && romRow.fineTuneCents == spcRow.fineTuneCents) ++tuneMatches;
+    if (romRow.sourceDirSlot == spcRow.sourceDirSlot) ++slotMatches;
+    if (romRow.storedRateHz == spcRow.storedRateHz) ++rateMatches;
+    if (romRow.sourceDirSlot != 0xFFFF && romRow.spuLoop > romRow.spuStart) ++interiorLoops;
+  }
+  Check(rows == 18 && nameMatches == 18,
+        "every row carries the same name on both routes (Sample <slot>); " + std::to_string(nameMatches) +
+            "/18");
+  Check(rows == 18 && loopMatches == 18,
+        "every row's loop point is the same BRR-byte offset from its start on both routes; " +
+            std::to_string(loopMatches) + "/18");
+  Check(rows == 18 && tuneMatches == 18 && rateMatches == 18,
+        "every row's tuning (unity key + cents) and stored rate are identical; " +
+            std::to_string(tuneMatches) + " tune / " + std::to_string(rateMatches) + " rate matches");
+  Check(rows == 18 && slotMatches == 18,
+        "every row names the same S-DSP DIR slot on both routes; " + std::to_string(slotMatches) + "/18");
+  // THE COUNT THE USER'S DEFINITION OF DONE NAMES: 13 recorded interior loops (12 sample rows + the PWM
+  // row's loop at byte 9) -- none chosen by a seam search.
+  Check(interiorLoops == 13,
+        "13 of the 18 rows carry a recorded interior loop (12 sample rows + the PWM row); got " +
+            std::to_string(interiorLoops));
+  Check(romBank->pwmPulse.has_value() && spcBank->pwmPulse.has_value(),
+        "both banks carry the PWM pulse's synthesis frames");
+  if (romBank->pwmPulse.has_value() && spcBank->pwmPulse.has_value()) {
+    const akseq::play::AkaoBank::PwmPulse& romPwm = *romBank->pwmPulse;
+    const akseq::play::AkaoBank::PwmPulse& spcPwm = *spcBank->pwmPulse;
+    Check(romPwm.frames == spcPwm.frames && romPwm.frames.size() == 33,
+          "the PWM row's 33 duty frames are the same bytes on both routes");
+    Check(romPwm.loopAddress - romPwm.startAddress == spcPwm.loopAddress - spcPwm.startAddress,
+          "the PWM loop starts at the same offset from the row start on both routes");
+  }
+
+  // ---- THE PLAN AGAINST THE SNAPSHOT'S LIVE DIR -----------------------------------------------------
+  // For every plan row: the cartridge payload at `romOffset` must be BYTE-IDENTICAL to the snapshot's
+  // payload for that DIR slot, the recorded loop must be the directory's loop (in BRR bytes), and the baked
+  // tuning word must be the one at the snapshot's table. This is the table the bank is built from.
+  const auto& aram = snapshot.value.aram();
+  const auto& dsp = snapshot.value.dsp();
+  const snes::Ff6AramProbe probe = snes::probeFf6SpcAram(aram);
+  const std::uint32_t dirPage = static_cast<std::uint32_t>(dsp[0x5DU]) << 8;
+  const snes::CtRomSongPlan* plan = snes::ctRomSongPlan(24);
+  Check(plan != nullptr && plan->matched != 0, "song 24 has a generated plan");
+  if (plan != nullptr) {
+    const std::span<const snes::CtRomSlotSample> planRows(snes::kCtRomSlotSamples);
+    std::size_t planBytesOk = 0;
+    std::size_t planLoopsOk = 0;
+    std::size_t planTuningOk = 0;
+    std::size_t planRowsSeen = 0;
+    for (std::size_t i = plan->firstSlot; i < plan->firstSlot + plan->slotCount; ++i) {
+      const snes::CtRomSlotSample& row = planRows[i];
+      ++planRowsSeen;
+      const std::uint32_t at = dirPage + 4u * row.slot;
+      if (at + 4u > aram.size()) continue;
+      const std::uint32_t start = aram[at] | (aram[at + 1] << 8);
+      const std::uint32_t loop = aram[at + 2] | (aram[at + 3] << 8);
+      const std::span<const std::uint8_t> romPayload =
+          std::span<const std::uint8_t>(rom).subspan(row.romOffset, row.brrBytes);
+      const bool bytesEqual = start + row.brrBytes <= aram.size() &&
+                              std::equal(romPayload.begin(), romPayload.end(), aram.begin() + start);
+      if (bytesEqual) ++planBytesOk;
+      const bool interior = loop > start && loop < start + row.brrBytes;
+      const bool loopAgrees = row.looped != 0
+                                  ? interior && loop - start == row.loopOffsetBytes
+                                  : !interior;
+      if (loopAgrees) ++planLoopsOk;
+      std::uint16_t wantedTuning = snes::kCtRomNoTuning;
+      if (probe.tuningTableAram != 0 &&
+          static_cast<std::uint32_t>(probe.tuningTableAram) + 2u * row.slot + 2u <= aram.size()) {
+        const std::uint32_t wordAt = static_cast<std::uint32_t>(probe.tuningTableAram) + 2u * row.slot;
+        wantedTuning = static_cast<std::uint16_t>(aram[wordAt] | (aram[wordAt + 1] << 8));
+      }
+      if (row.tuningWord == wantedTuning) ++planTuningOk;
+    }
+    Check(planRowsSeen == 17, "song 24's plan has 17 rows; got " + std::to_string(planRowsSeen));
+    Check(planBytesOk == planRowsSeen,
+          "every plan row's cartridge payload is byte-identical to the snapshot's DIR payload; " +
+              std::to_string(planBytesOk) + "/" + std::to_string(planRowsSeen));
+    Check(planLoopsOk == planRowsSeen,
+          "every plan row records the DIR's own loop (or says one-shot when the DIR does); " +
+              std::to_string(planLoopsOk) + "/" + std::to_string(planRowsSeen));
+    Check(planTuningOk == planRowsSeen,
+          "every plan row's tuning word is the snapshot table's word for that slot; " +
+              std::to_string(planTuningOk) + "/" + std::to_string(planRowsSeen));
+  }
+
+  // ---- THE TITLES THE IMPORT DRIVER HANDS THE UI ----------------------------------------------------
+  Check(snes::ctRomSongTitle(24) != nullptr &&
+            std::string(snes::ctRomSongTitle(24)) == snapshot.value.title(),
+        "ROM song 24's title is the ID666 title of the snapshot it matches: " +
+            std::string(snes::ctRomSongTitle(24) == nullptr ? "null" : snes::ctRomSongTitle(24)) +
+            " vs '" + snapshot.value.title() + "'");
+  const auto* driver = snes::akaoSnesDriverForRom(rom);
+  Check(driver != nullptr && driver->listSongs != nullptr && std::string_view(driver->id) == "ff6",
+        "the cartridge is served by the ff6 import driver (the CT variant is a V4 image)");
+  if (driver != nullptr && driver->listSongs != nullptr) {
+    const std::vector<snes::SnesImportSong> songs = driver->listSongs(rom);
+    Check(songs.size() == 95, "the driver lists all 95 headers; got " + std::to_string(songs.size()));
+    std::size_t named = 0;
+    std::size_t placeholders = 0;
+    for (const snes::SnesImportSong& song : songs) {
+      if (song.title.rfind("Song ", 0) == 0) {
+        ++placeholders;
+      } else if (!song.title.empty()) {
+        ++named;
+      }
+    }
+    Check(named == 82, "82 songs get the rip's real title instead of 'Song NN (ROM ...)'; got " +
+                           std::to_string(named));
+    Check(placeholders == 13, "the 13 unmatched headers keep the positional placeholder; got " +
+                                  std::to_string(placeholders));
+    if (songs.size() == 95) {
+      Check(songs[24].title == "Chrono Trigger",
+            "the Song List's row 24 reads 'Chrono Trigger'; got '" + songs[24].title + "'");
+      Check(songs[24].title == std::string(snes::ctRomSongTitle(24)),
+            "the driver's title table is the generated one (one source for list, window title and "
+            "--snes-song)");
+    }
+  }
+
+  // ---- A SONG WITH A DOCUMENTED OMISSION STILL PLAYS ITS RECORDED ROWS ------------------------------
+  // Song 1 ("Memories of Green") has one snapshot-only 18-byte row the cartridge does not hold, so its
+  // plan omits it; the bank must still build, and it must say how many rows the cartridge cannot supply.
+  std::string omittedDetail;
+  const auto omittedBank = akseq::play::buildSnesRomSlotBankForImport(rom, 1, &omittedDetail);
+  const snes::CtRomSongPlan* song1 = snes::ctRomSongPlan(1);
+  Check(omittedBank != nullptr && song1 != nullptr,
+        "song 1's bank builds despite its documented omission: " + omittedDetail);
+  if (omittedBank != nullptr && song1 != nullptr) {
+    Check(omittedBank->articulationCount() == song1->slotCount + 1,
+          "song 1 has one articulation per plan row plus the PWM row; got " +
+              std::to_string(omittedBank->articulationCount()));
+    Check(song1->omitted == 1, "song 1's plan records its one omitted snapshot-only row");
+    Check(omittedDetail.find("1 snapshot-only row(s)") != std::string::npos,
+          "the bank's report names the omitted row rather than hiding it");
+  }
+
+  // ---- THE GENERATED TABLE'S OTHER EDGE CASES, EACH AGAINST ITS OWN SNAPSHOT -------------------------
+  // A plan row count is a READING, so every song's plan must equal what the `.spc` route builds from the
+  // same capture, less exactly the rows the cartridge cannot supply: the documented omissions (7 songs,
+  // one row each -- only song 1's 18-byte row is long enough for the `.spc` bank to keep) and the skipped
+  // one-block entries (both routes drop them). These are the songs the generator's report names.
+  const auto compareWithSnapshot = [&](int song, const char* label) {
+    const char* snapshotName = snes::ctRomSongSnapshot(song);
+    const snes::CtRomSongPlan* songPlan = snes::ctRomSongPlan(song);
+    if (snapshotName == nullptr || songPlan == nullptr) {
+      Check(false, std::string(label) + ": the table has no canonical snapshot");
+      return;
+    }
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath(snapshotName));
+    std::string romDet;
+    std::string spcDet;
+    const auto romSide = akseq::play::buildSnesRomSlotBankForImport(rom, song, &romDet);
+    const auto spcSide = akseq::play::buildSnesSpcSlotBankForImport(bytes, &spcDet);
+    Check(romSide != nullptr, std::string(label) + ": the ROM bank builds: " + romDet);
+    Check(spcSide != nullptr, std::string(label) + ": its snapshot's bank builds: " + spcDet);
+    if (romSide == nullptr || spcSide == nullptr) return;
+    const std::size_t expected =
+        spcSide->articulationCount() - static_cast<std::size_t>(songPlan->omitted);
+    Check(romSide->articulationCount() == expected,
+          std::string(label) + ": the ROM bank holds every row the cartridge can supply (one per plan row "
+          "plus PWM, less the omitted snapshot-only rows); got " +
+              std::to_string(romSide->articulationCount()) + ", expected " + std::to_string(expected));
+    if (songPlan->omitted == 0) {
+      Check(romSide->samples == spcSide->samples,
+            std::string(label) + ": its SPU-ADPCM payloads are byte-identical to the snapshot bank's");
+      Check(romSide->programMap == spcSide->programMap,
+            std::string(label) + ": its PROGRAM == SLOT map is the snapshot bank's");
+      Check(romSide->articulationNames == spcSide->articulationNames,
+            std::string(label) + ": its row names are the snapshot bank's");
+    }
+  };
+  compareWithSnapshot(4, "song 4 (one skipped-short row)");
+  compareWithSnapshot(50, "song 50 (pointer-relocated match)");
+  compareWithSnapshot(52, "song 52 (plain-base canonical capture)");
+}
+
 // --- D: THE USER'S SAMPLE NAMES (the content-hash join) ---------------------------------------------
 //
 // The naming workflow the user asked for ("copy the instrument py script from FF6 so I can input all the
@@ -708,13 +1071,16 @@ int main() {
   std::printf("ct_snes: Chrono Trigger's modified AKAO SNES V4 driver\n");
   variantTables();
   syntheticSnapshots();
+  ctRomGeneratedTables();
   if (fixturesPresent()) {
     retailSnapshots();
+    ctRomSlotBankParity();
   } else {
     std::printf(
         "C. retail fixtures SKIPPED: %s/102 Chrono Trigger.spc or the cartridge is absent on this "
         "machine\n",
         AKSEQ_CTSNES_DIR);
+    std::printf("F. CT ROM slot bank parity SKIPPED: the same fixtures are absent\n");
   }
   sampleNames();
   std::printf("ct_snes: %d check(s), %d failure(s)\n", g_checks, g_failures);

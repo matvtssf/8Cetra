@@ -41,6 +41,12 @@ MAPPING = {
         ["tools/make_ff6_slot_map.py"],
     "core/include/akseq/codec/snes/ff6_tuning_generated.h":
         ["tools/make_ff6_tuning.py"],
+    # THE CT ROM TABLES: one generator emits both headers (the slot map and the titles come from the same
+    # snapshot join), so both are stamped with that one source.
+    "core/include/akseq/codec/snes/ct_rom_slot_map_generated.h":
+        ["tools/make_ct_rom_slot_map.py"],
+    "core/include/akseq/codec/snes/ct_rom_song_titles_generated.h":
+        ["tools/make_ct_rom_slot_map.py"],
 }
 
 

@@ -15,6 +15,8 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/ct_rom_slot_map_generated.h"
+#include "akseq/codec/snes/ct_rom_song_titles_generated.h"
 #include "akseq/codec/snes/ff6_sample_names.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
 // For `buildFf5MappingSource`, which answers the FF5 driver's `mappingRows`: the rows are the programs the
@@ -234,12 +236,36 @@ std::vector<SnesImportSong> ff6ListSongs(std::span<const std::uint8_t> rom) {
   bool generatedTable = false;
   const std::vector<Ff6RomSong> songs = ff6SongsForImage(rom, &generatedTable);
   if (songs.empty()) return out;
+  // CHRONO TRIGGER'S TITLES, from the matched snapshots. The V4 cartridge names none of its songs, so a
+  // discovered header has only a POSITION -- but CT's 82 real songs were each matched to a snapshot whose
+  // ID666 title is the game's own, and `tools/make_ct_rom_slot_map.py` bakes those names per ROM header index
+  // (the same index this list uses: both walk the format's own predicate in ROM order). The 13 headers with
+  // no match keep the positional placeholder, because a title is a claim and those are not songs (one is
+  // index 0 and twelve are mis-shaped spans, per the generator's report). The COUNT GUARD matters: a
+  // different dump that found a different number of headers must not be titled with this image's names.
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  const bool ctTitles = probe.isFf6Rom && probe.variant == Ff6Variant::ChronoTrigger &&
+                        songs.size() == kCtRomSongTitleCount;
   out.reserve(songs.size());
   for (std::size_t i = 0; i < songs.size(); ++i) {
     const Ff6RomSong& entry = songs[i];
     SnesImportSong song;
     song.index = static_cast<int>(i);
-    song.title = generatedTable ? std::string(entry.title) : ff6DiscoveredTitle(entry, i);
+    if (generatedTable) {
+      song.title = std::string(entry.title);
+    } else if (ctTitles) {
+      // THE SPAN GATE, not the variant alone: the title table is INDEX-keyed with no checksum of its own, so
+      // the same gate the ROM bank uses (`ctRomSongPlan(i)` matched, and its recorded track span is this
+      // header's) is what proves a discovered header is the song the snapshot named. A patched CT dump whose
+      // headers moved keeps the honest positional placeholder rather than another header's title.
+      const CtRomSongPlan* plan = ctRomSongPlan(static_cast<int>(i));
+      const char* named = plan != nullptr && plan->matched != 0 && plan->trackSpan == entry.span
+                              ? ctRomSongTitle(static_cast<int>(i))
+                              : nullptr;
+      song.title = named != nullptr ? std::string(named) : ff6DiscoveredTitle(entry, i);
+    } else {
+      song.title = ff6DiscoveredTitle(entry, i);
+    }
     song.driverId = "ff6";
     // THE VERIFIED FLAG TRAVELS WITH THE SONG, so a caller can offer a song with a stated caveat rather
     // than hiding it. Four of the 77 end at an `$FC CpuControlledJump` whose destination the game CPU

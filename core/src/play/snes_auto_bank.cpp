@@ -59,6 +59,8 @@
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
 #include "akseq/codec/snes/snes_brr_bank.h"
 #include "akseq/codec/snes/ct_sample_names.h"  // the user's CT names, joined on the BRR content hash
+#include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the snapshots' recorded per-song DIR slot plans
+#include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the matched snapshot's name, for the report line
 #include "akseq/codec/snes/ff6_spc_encode.h"  // probeFf6SpcAram: the snapshot's variant + per-slot tuning table
 #include "akseq/codec/snes/akao_snes_v4_rom.h"  // probeFf6Rom: is this image Chrono Trigger's V4-CT?
 #include "akseq/codec/snes/snes_sample_names_generated.h"
@@ -963,6 +965,237 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                   bank.articulations.size(), pieces.front().slot, pieces.back().slot, tuned,
                   static_cast<unsigned>(tuningAt), untuned, namedRows,
                   static_cast<std::size_t>(pwmRow ? 1 : 0), pwmRow ? 16 : -1, pwmFrames);
+    *detail = line;
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+// =============================================================================================
+// THE CT ROM SLOT BANK: PROGRAM == SRCN SLOT, FROM THE SNAPSHOTS' RECORDED TABLE
+// =============================================================================================
+//
+// See `buildSnesRomSlotBankForImport`'s declaration for the defect and where the table comes from. What this
+// function is NOT: a second transcoder. Every row goes through `transcodeSnesBrrSample`, the same function the
+// `.spc` slot bank's rows go through, with the loop start RECORDED rather than chosen -- so for a matched song
+// the two banks agree row for row, and `tests/ct_snes.cpp` compares them directly.
+std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const std::uint8_t> rom, int songIndex,
+                                                             std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const snes::Ff6RomProbe probe = snes::probeFf6Rom(rom);
+  if (!probe.isFf6Rom || probe.variant != snes::Ff6Variant::ChronoTrigger) {
+    if (detail != nullptr) {
+      *detail = "CT ROM slot bank: this image is not Chrono Trigger's V4-CT driver, so there is no recorded "
+                "per-song slot table for it";
+    }
+    return nullptr;
+  }
+  char buf[256];
+  const snes::CtRomSongPlan* plan = snes::ctRomSongPlan(songIndex);
+  if (plan == nullptr) {
+    if (detail != nullptr) {
+      std::snprintf(buf, sizeof buf,
+                    "CT ROM slot bank: song index %d is outside the %zu V4 headers this image offers", songIndex,
+                    snes::kCtRomSongCount);
+      *detail = buf;
+    }
+    return nullptr;
+  }
+  if (plan->matched == 0) {
+    if (detail != nullptr) {
+      std::snprintf(buf, sizeof buf,
+                    "CT ROM slot bank: no snapshot matched ROM header %d, so the game's slot plan for it is "
+                    "unknown; the auto bank is used and every program will address an address-order row -- the "
+                    "wrong sample for a $DC operand -- rather than a guessed map", songIndex);
+      *detail = buf;
+    }
+    return nullptr;
+  }
+  snes::Ff6RomSong song;
+  if (!snes::ff6RomSongAt(rom, songIndex, &song)) {
+    if (detail != nullptr) *detail = "CT ROM slot bank: the image does not offer the song at this index";
+    return nullptr;
+  }
+  if (song.span != plan->trackSpan) {
+    if (detail != nullptr) {
+      std::snprintf(buf, sizeof buf,
+                    "CT ROM slot bank: the image's song %d has a %u-byte track region but the recorded slot map "
+                    "was built for %u bytes, so this is a different dump and the map's ROM offsets are not its "
+                    "samples; the auto bank is used instead", songIndex, static_cast<unsigned>(song.span),
+                    static_cast<unsigned>(plan->trackSpan));
+      *detail = buf;
+    }
+    return nullptr;
+  }
+  const std::span<const snes::CtRomSlotSample> entries(snes::kCtRomSlotSamples);
+  const std::size_t first = plan->firstSlot;
+  const std::size_t count = plan->slotCount;
+  if (first > entries.size() || count > entries.size() - first || count == 0) {
+    if (detail != nullptr) {
+      *detail = "CT ROM slot bank: the recorded slot plan for this song is empty or out of range, which is a "
+                "generated-table defect rather than an image one";
+    }
+    return nullptr;
+  }
+
+  AkaoBank bank;
+  bank.spuDest = kAutoBankSpuDest;
+  std::uint32_t cursor = bank.spuDest;
+  std::vector<std::int32_t> programMap;
+  std::size_t loopedRows = 0;
+  std::size_t tuned = 0;
+  std::size_t untuned = 0;
+  std::size_t namedRows = 0;
+  std::size_t residentRows = 0;
+  for (std::size_t i = first; i < first + count; ++i) {
+    const snes::CtRomSlotSample& entry = entries[i];
+    if (static_cast<std::uint64_t>(entry.romOffset) + entry.brrBytes > rom.size() || entry.brrBytes == 0) {
+      if (detail != nullptr) {
+        std::snprintf(buf, sizeof buf,
+                      "CT ROM slot bank: slot %u's recorded ROM range (0x%X + %u) is outside this image, so the "
+                      "plan is not this dump's and no bank was built", static_cast<unsigned>(entry.slot),
+                      entry.romOffset, entry.brrBytes);
+        *detail = buf;
+      }
+      return nullptr;
+    }
+    const std::span<const std::uint8_t> brr = rom.subspan(entry.romOffset, entry.brrBytes);
+    const BrrStream decoded = decodeBrr(brr);
+    if (decoded.pcm.size() < kAutoMinPcmSamples) {
+      if (detail != nullptr) {
+        std::snprintf(buf, sizeof buf,
+                      "CT ROM slot bank: slot %u's recorded sample decodes to %zu frames, too short to encode",
+                      static_cast<unsigned>(entry.slot), decoded.pcm.size());
+        *detail = buf;
+      }
+      return nullptr;
+    }
+    // THE LOOP IS THE SNAPSHOT'S RECORDED ONE, IN THE SAME UNITS THE `.spc` ROUTE USES: `loopOffsetBytes` is
+    // a BRR byte offset (9 bytes = 16 samples), and the transcode is handed the decoded-sample index.
+    const bool isLooped = entry.looped != 0;
+    std::size_t sourceLoop = decoded.pcm.size();
+    if (isLooped) {
+      if (entry.loopOffsetBytes >= entry.brrBytes) {
+        if (detail != nullptr) {
+          std::snprintf(buf, sizeof buf,
+                        "CT ROM slot bank: slot %u's recorded loop offset %u is outside its %u-byte payload",
+                        static_cast<unsigned>(entry.slot), static_cast<unsigned>(entry.loopOffsetBytes),
+                        entry.brrBytes);
+          *detail = buf;
+        }
+        return nullptr;
+      }
+      sourceLoop = (static_cast<std::size_t>(entry.loopOffsetBytes) / 9u) * 16u;
+    }
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status == SnesTranscodeStatus::fatal) {
+      if (detail != nullptr) *detail = "CT ROM slot bank: slot " + std::to_string(entry.slot) + "'s " +
+                                       transcoded.error;
+      return nullptr;
+    }
+    if (transcoded.status == SnesTranscodeStatus::unusable) {
+      if (detail != nullptr) {
+        std::snprintf(buf, sizeof buf,
+                      "CT ROM slot bank: slot %u's recorded sample could not be encodable; refusing the bank "
+                      "rather than leaving a program with no sample", static_cast<unsigned>(entry.slot));
+        *detail = buf;
+      }
+      return nullptr;
+    }
+
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.sourceBrrBytes = entry.brrBytes;
+    art.sourceBrrOffset = entry.romOffset;  // the payload's ROM file offset (the export's copy source)
+    art.sourceBrrLoop = isLooped ? entry.loopOffsetBytes : 0;
+    art.sourceDirSlot = entry.slot;
+    art.spuLoop = isLooped
+                      ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock * 16u)
+                      : cursor;
+    const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+    art.adsrFields = neutral;
+    art.adsr = adsrFromFields(neutral.data());
+    // THE TUNING LAW IS THE FORMAT'S, and the rate/loop correction is folded in exactly as the `.spc` slot
+    // bank does it: the snapshot's word names a coarse unity key plus its fraction; `rateTuningShift` is the
+    // rate the sample was stored at and the loop solve's cents are added on top.
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    if (entry.tuningWord != snes::kCtRomNoTuning) {
+      int unity = 72;
+      int cents = 0;
+      snesTuningKeyForWord(entry.tuningWord, unity, cents);
+      art.unityKey = unity - shift.semitones;
+      art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents + cents;
+      ++tuned;
+    } else {
+      art.unityKey = 72 - shift.semitones;
+      art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+      ++untuned;
+    }
+    art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    if (isLooped) {
+      ++loopedRows;
+    }
+    if (entry.slot >= programMap.size()) {
+      programMap.resize(static_cast<std::size_t>(entry.slot) + 1u, -1);
+    }
+    bank.articulations.push_back(art);
+    programMap[entry.slot] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
+    // THE NAME, BY THE SAME RULE THE `.spc` SLOT BANK USES: the slot placeholder, replaced by the user's name
+    // for this exact BRR content when one exists. Same bytes -> same name on both routes.
+    std::string articulationName = "Sample " + std::to_string(entry.slot);
+    if (const std::string ctName = snes::ctSampleNameForBrrText(brr); !ctName.empty()) {
+      articulationName = ctName;
+      ++namedRows;
+    }
+    bank.articulationNames.push_back(std::move(articulationName));
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    if (entry.resident != 0) ++residentRows;
+  }
+
+  // ---- THE RESIDENT PWM PULSE (instrument 16) --------------------------------------------------
+  //
+  // A cartridge has no snapshot file, so there is no captured pulse to name: `sourceBrrOffset` stays 0 and the
+  // export cannot copy the pulse's bytes out of the ROM (CT has no SPC writer yet). The ROW is otherwise the
+  // one `appendCtPwmPulseRow` builds for the `.spc` route -- frames, tuning, envelope, name, stored sample.
+  bool pwmRow = false;
+  std::size_t pwmFrames = 0;
+  if (plan->pwm != 0) {
+    const CtPwmPulseRow row =
+        appendCtPwmPulseRow(bank, cursor, /*sourceBrrOffset=*/0, kCtPwmSourceBrrBytes);
+    pwmRow = row.appended;
+    pwmFrames = row.frames;
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  // PROGRAM == SLOT: the whole point. The sequence's `$DC` operand IS the S-DSP slot and the recorded table
+  // says which sample the game's loader put there, so `articulationForProgram` is a reading, not a fold.
+  if (pwmRow) {
+    if (programMap.size() <= 16u) programMap.resize(17u, -1);
+    programMap[16] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
+  }
+  bank.programMap = std::move(programMap);
+  bank.programMapIsPerSong = false;
+
+  if (detail != nullptr) {
+    char line[1024];
+    const char* snapshot = snes::ctRomSongSnapshot(songIndex);
+    // 13 RECORDED INTERIOR LOOPS for song 24 is 12 sample rows plus the PWM row's own loop at byte 9, so
+    // the count the report states is the total a reader can compare with the `.spc` route's 13.
+    const std::size_t recordedLoops = loopedRows + (pwmRow ? 1u : 0u);
+    std::snprintf(
+        line, sizeof line,
+        "CT ROM slot bank: %zu articulation(s) for SRCN slot(s) %u..%u from the matched snapshot %s -- the "
+        "cartridge holds the sample bytes, the snapshot recorded which slot each was loaded into; PROGRAM == "
+        "SLOT; %zu recorded interior loop(s) kept at the snapshot's own loop points (none chosen); per-slot "
+        "tuning %zu row(s) from the snapshot's ARAM $1F00 under the AKAO SNES law, %zu at the bank default; "
+        "%zu row(s) are resident samples the ROM holds outside its packed record bank; %zu snapshot-only "
+        "row(s) the cartridge does not hold, plus %zu stale one-block entry/entries below the shared import "
+        "floor (both routes drop those); %zu PWM row(s): instrument 16's driver-resident pulse is row 16 "
+        "with %zu synthesis frame(s) for the Player; the ADSR envelope is the AKAO family default $FF/$E0",
+        bank.articulations.size(), static_cast<unsigned>(entries[first].slot),
+        static_cast<unsigned>(entries[first + count - 1u].slot), snapshot != nullptr ? snapshot : "?",
+        recordedLoops, tuned, untuned, residentRows, static_cast<std::size_t>(plan->omitted),
+        static_cast<std::size_t>(plan->skippedShort), static_cast<std::size_t>(pwmRow ? 1 : 0), pwmFrames);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
