@@ -432,11 +432,48 @@ reclaimed, leaving ≈ 4 GiB.**
 
 ## 12. Execution record
 
-**2026-10-19 19:36 — nothing executed.** The cleanup plan in §10 was presented to the owner for approval
-after this report was written; no approval was given in this session (the prompt was dismissed), so **no
-file was deleted, moved or renamed**. The tree is left exactly as audited: `C:\AI_Work` holds 37.2 GiB
-apparent (≈ 28.1 GiB unique) and the repo still has the 16 root `build-*` trees and all 11 worktrees.
-This section is updated if/when the owner approves a tier.
+### 2026-10-19 20:04–20:07 — **Tier 1 approved and executed**
+
+The owner approved **Tier 1 only** ("just do tier 1"). Nothing from Tiers 2–4 was touched. Every deletion
+was resolved and checked to be under `C:\AI_Work\Akao_Sequencer` (or the two explicitly named external
+worktree paths); the worktree fixture **junctions were unlinked before any removal**, so no recursive
+delete could follow them. Preserved first (in `scratch/workspace-audit-2026-10-19/preserved-worktrees/`,
+13 files): both draft patches from `asan-src` and `verify-wt`, `verify-wt`'s two untracked files, and the
+8 `preview-pkg` verification logs.
+
+| Tier-1 item | What was done | Apparent size removed |
+|---|---|---:|
+| 11 git worktrees | Junctions unlinked, then `git worktree remove` (forced only where dirty). `git worktree list` now shows **only main**; `prune --dry-run` is clean. `%TEMP%\akao-base` removed too. | 5.04 GiB apparent / **3.64 GiB physical** |
+| 15 non-canonical build trees | `build-alloc`, `build-asan`, `build-enc`, `build-lead`, `build-t1`…`build-t8` deleted by this run (**3,422.6 MiB / 19,016 files**). `build-brr`, `build-ps1`, `build-tbl` were already absent by execution time (removed outside this cleanup), so only `build-ui` remains. | 3.34 GiB this run |
+| `scratch/verify/psf-cache/` | Deleted (generated PSF renders) | 328.44 MiB |
+| Root clutter | 13 regrown `*.obj`, `FF7 999 Unused_edited.spc`, byte-identical `ff9map.png` deleted; user's new Cakewalk autosave **moved** to `scratch/_cleanup_quarantine/root-clutter-2026-10-19/` (not deleted) | 3.45 MiB |
+| `dist/` extras | `dist/shots/` and the old `dist/VERIFICATION-REPORT.md` deleted (zip rotation left untouched) | 1.60 MiB |
+| `shots/` probe dumps | Uncited probe output in `vu-pixels/`, `round87/`, `round87b/`, `round4/`, `lead-vu/` deleted file-by-file against a docs-citation set; cited files (e.g. `leakmap.py`, `map.png`) kept | 18.37 MiB |
+| Empty dirs | `PSF/`, `test/`, `FFOPSX/` removed (0 bytes; their worktree junctions were already unlinked) | 0 |
+| Harness build outputs + installs | `packages/**/lib`, `vendor/*/lib`, `website/.dist`+`.generated`, `apps/web/dist`, `*.tsbuildinfo`, `coverage/`, `.dsh-build/` deleted after confirming each is gitignored/tracked-free; root `node_modules/` and `.pnpm-store/` removed (regenerable). `.tmp-fix/`, `.agents/` notes, `.git`, tracked source and the 12 modified files untouched. | 1,666 MiB apparent / **≈0.24 GiB physical** (node_modules was mostly hardlinked to the user pnpm store) |
+
+**Measured result (metadata scan, 20:06):**
+
+| Measure | Before Tier 1 | After Tier 1 |
+|---|---:|---:|
+| `C:\AI_Work` total, apparent | 37.21 GiB / 231,018 files | **26.55 GiB / 112,864 files** |
+| `C:\AI_Work` top-level entries | 21 | **17** |
+| `Akao_Sequencer` | 13.64 GiB, 16 root build trees | **7.01 GiB, only `build-ui`** |
+| Git worktrees of the repo | 11 | **0 (main only)** |
+| `deepseek-harness` | 20.59 GiB apparent | 18.96 GiB apparent (only build outputs/node_modules pruned; `tmp/` untouched) |
+| Disk free on C: | 182.43 GiB | **189.62 GiB (+7.19 GiB)** |
+
+Verified after execution: all fixtures intact (`FF7PSF` disc image present, FF8PSF/FF9PSF/FF123NES/FFAPSX/
+FF4-6SNES directories present); main HEAD unchanged at `2ddc618` with the other session's six untracked
+files untouched; harness `git status` unchanged at 19 entries (12 modified tracked files preserved, not
+discarded); no `akseq-qt`/build processes were running; nothing outside `C:\AI_Work` was modified.
+
+Notes and deviations: the summed deletion estimates are ≈7.56 GiB physical vs +7.19 GiB actual free-space
+change (NTFS cluster accounting, the hardlinked `node_modules`, and drift from the concurrent session);
+`build-brr`/`build-ps1`/`build-tbl` (~430 MiB) had already been removed before this run and are not counted
+as ours; `packages/**/lib` was one directory level deeper than the audit's one-level estimate and was
+therefore deleted in the run as well (57.9 MiB). **Remaining: Tier 2 (harness `tmp/`, ≈11.0 GiB), Tier 3
+(legacy prune, ≈0.36 GiB) and Tier 4 (scratch evidence, 5.7 GiB) are not executed.**
 
 ---
 
