@@ -50,6 +50,10 @@ set(AKSEQ_CORE_SOURCES
   # ramps, and the derived default/cut knots, plus the registry of what each kind is. Pure model, so the Qt
   # Volume page and the tests classify a node the same way.
   src/edit/level_nodes.cpp
+  # THE DRIVER'S TEMPO CAPABILITY (docs/92): the BPM range each output family's tempo field can
+  # encode, for the Tempo tab's range line. Small and pure, so a test can pin every row against the
+  # codec law it summarizes.
+  src/edit/tempo_range.cpp
   src/edit/effect_lanes.cpp
   src/mml/mml.cpp
   # THE HEX VIEWER'S DATA MODEL (akseq/hexdoc/hex_document.h): bytes plus the meaning of every byte

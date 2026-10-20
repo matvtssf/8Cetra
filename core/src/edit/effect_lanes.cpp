@@ -216,7 +216,6 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   int panValue = 64;        // centred, the driver's own default
   int vibratoValue = 0;     // no vibrato until a depth arrives
   int tremoloValue = 0;
-  int reverbValue = 0;
   int pitchWheelValue = 0;
   int crossfadeValue = 64;
 
@@ -277,25 +276,31 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         tremoloValue = static_cast<int>(e.raw[1]) & 0x7F;
         haveTremolo = true;
         break;
-      case 0xC2:  // ReverbOn - the depth itself is unchanged; the effect simply becomes audible, which
-        break;    // is why switching it on does not move the lane
-      case 0xC3:  // ReverbOff - the depth goes quiet, so the lane drops to zero and stays there
-        reverbValue = 0;
+      // THE REVERB / ECHO TAB IS A SWITCH (the user, 2026-10-19: "The Echo tab needs to be an ON/OFF (where
+      // anything before the first EON/EOFF would be a faint off line like the other tabs). Reverb would also be
+      // an ON/OFF as far as I understand since I don't believe the PS1 can change the send settings per
+      // channel"). The canonical on/off events are 0xC2/0xC3 - the per-track send, which IS the S-DSP EON bit
+      // in this model's vocabulary (akao_snes_v1.cpp emits them from the source's echo-on/off commands, and
+      // docs/31 §31.2 records that a stock FF7 song carries one per track). So the lane is the same step shape
+      // Slur and Legato draw, and the width of the OFF stretch before the first command is the view's faded
+      // line - no invented points.
+      case 0xC2:  // Per-track send ON / echo-on (EON set)
+        addPoint(reverb.points, e, e.tick, 1, 1);
+        haveReverb = true;
+        break;
+      case 0xC3:  // Per-track send OFF / echo-off (EON clear)
         addPoint(reverb.points, e, e.tick, 0, 0);
         haveReverb = true;
         break;
-      case 0xEA:  // ReverbDepth, 16-bit little-endian
-        reverbValue = static_cast<int>(e.raw[0]) | (static_cast<int>(e.raw[1]) << 8);
-        addPoint(reverb.points, e, e.tick, reverbValue, reverbValue);
+      // THE DEPTH EVENTS ARE NOT DRAWN ANY MORE. 0xEA/0xEB set the reverb depth - a per-track amount the user
+      // is explicit is not a per-channel SEND they can change, and the tab is now the switch. The events still
+      // mean the track TOUCHES the effect, so the tab exists even when the only events are depths; its lane is
+      // then empty and the view draws the faded OFF line across the track (honest: no on/off command was ever
+      // written, so nothing switches it on). The rack row keeps the depth events in `inUse` for the same reason.
+      case 0xEA:
+      case 0xEB:
         haveReverb = true;
         break;
-      case 0xEB: {  // ReverbDepthFade: length, then a 16-bit target
-        const int target = static_cast<int>(e.raw[1]) | (static_cast<int>(e.raw[2]) << 8);
-        fadePoints(reverb.points, e, e.tick, reverbValue, target);
-        reverbValue = target;
-        haveReverb = true;
-        break;
-      }
       case 0xF2:  // ProgramChangeNoAttack (sample offset)
         addPoint(sampleOffset.points, e, e.tick, 1, 1);
         haveSampleOffset = true;

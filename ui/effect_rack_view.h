@@ -82,6 +82,10 @@ class EffectRackView : public QWidget {
   // THE VOLUME PAGE'S TYPED NODES, as a machine-readable readback for the UI self-test (empty on other
   // pages): a widget readback, so a page that lost its nodes cannot pass by recomputing them elsewhere.
   [[nodiscard]] QString pageLevelNodeReport(int index) const;
+  // THE TEMPO PAGE'S DRIVER RANGE (docs/92): the BPM span the RUNNING driver's tempo field can encode,
+  // minimum to maximum. The user asked the Tempo tab to show it; the shell resolves it from
+  // `runningDriver()` and pushes it here, so the tab describes the machine a session would export to.
+  void setDriverTempoRange(double minBpm, double maxBpm);
   // VERTICAL zoom for THIS pane: the height of an effect lane band. Not shared, and not shareable — the three
   // panes' vertical axes are channels, semitones and effect lanes respectively.
   void setVerticalZoom(double factor);
@@ -141,6 +145,9 @@ class EffectRackView : public QWidget {
   // The output target the Volume page explains its nodes against; default is the model's home format.
   akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
   QString levelTargetDriver_ = QStringLiteral("ff7");
+  // The Tempo page's driver range (docs/92); ff7's range until the shell pushes the running driver's.
+  double driverTempoMin_ = 20.0;
+  double driverTempoMax_ = 304.82;
   QTabBar* tabs_ = nullptr;
   QStackedWidget* stack_ = nullptr;
   // Page 0 is Main; page i+1 is kinds_[i]. Kept as a list because reaching the pages through Qt's child

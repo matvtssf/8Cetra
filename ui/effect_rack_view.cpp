@@ -83,6 +83,13 @@ class LaneCanvas : public QWidget {
     kind_ = kind;
     rebuild();
   }
+  // THE TEMPO PAGE'S DRIVER RANGE (docs/92). Text only: the plot's y-scale stays the song's own tempo map so
+  // the map remains readable; the RANGE is the fact the user asked to see beside it.
+  void setDriverTempoRange(double minBpm, double maxBpm) {
+    driverTempoMin_ = minBpm;
+    driverTempoMax_ = maxBpm;
+    update();
+  }
   // Which hardware's vocabulary names the effect (Reverb on PS1, Echo on SNES). Text only: the lane's model
   // is the same field either way, which is exactly why the label has to be told which machine it is on.
   void setEffectNameFamily(akseq::edit::EffectNameFamily family) {
@@ -121,7 +128,15 @@ class LaneCanvas : public QWidget {
   }
   [[nodiscard]] QString pageValues() const {
     if (page_ == 1) {
-      if (tempo_.empty()) return QString::fromStdString(akseq::loc::tr("effect.rack.noTempo"));
+      // THE DRIVER'S OWN RANGE FIRST: the user asked the Tempo tab to show "the minimum tempo the driver can
+      // support, to the maximum tempo". The song's events follow it on the same strip.
+      const QString range = QString::fromStdString(akseq::loc::tr(
+          "effect.rack.tempoRange", {{"min", QString::number(driverTempoMin_, 'f', 1).toStdString()},
+                                     {"max", QString::number(driverTempoMax_, 'f', 1).toStdString()}}));
+      if (tempo_.empty()) {
+        return range + QStringLiteral("   ") +
+               QString::fromStdString(akseq::loc::tr("effect.rack.noTempo"));
+      }
       QStringList parts;
       for (const auto& pt : tempo_) {
         parts << QStringLiteral("%1:%2 BPM").arg(pt.first).arg(QString::number(pt.second, 'f', 1));
@@ -130,7 +145,7 @@ class LaneCanvas : public QWidget {
           break;
         }
       }
-      return parts.join(QStringLiteral("   "));
+      return range + QStringLiteral("   ") + parts.join(QStringLiteral("   "));
     }
     if (page_ == 3) {
       if (seq_ == nullptr || seq_->markers.empty()) return QStringLiteral("No markers");
@@ -197,6 +212,9 @@ class LaneCanvas : public QWidget {
   std::vector<TempoPoint> tempo_;
   double tempoMin_ = 0.0;
   double tempoMax_ = 0.0;
+  // The RUNNING driver's supported BPM span, pushed by the shell (docs/92): shown on the Tempo page's strip.
+  double driverTempoMin_ = 20.0;
+  double driverTempoMax_ = 304.82;
   // The bar grid's ticks, one per measure — shared by every band the page draws.
   std::vector<std::int32_t> measureTicks_;
   Theme theme_ = Theme::dark();
@@ -1760,6 +1778,16 @@ void EffectRackView::setLevelTarget(akseq::edit::LevelTargetFamily family,
   update();
 }
 
+void EffectRackView::setDriverTempoRange(double minBpm, double maxBpm) {
+  if (driverTempoMin_ == minBpm && driverTempoMax_ == maxBpm) return;
+  driverTempoMin_ = minBpm;
+  driverTempoMax_ = maxBpm;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setDriverTempoRange(minBpm, maxBpm);
+  }
+  update();
+}
+
 QString EffectRackView::pageLevelNodeReport(int index) const {
   if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[index] == nullptr) return QString();
   return pages_[index]->levelNodeReport();
@@ -1793,6 +1821,7 @@ void EffectRackView::rebuildTabs() {
   main->setTheme(theme_);
   main->setEffectNameFamily(effectNameFamily_);
   main->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
+  main->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
   main->setModel(seq_, track_);
   main->setVerticalZoom(verticalZoom_);
   main->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1805,6 +1834,7 @@ void EffectRackView::rebuildTabs() {
   tempoPage->setTheme(theme_);
   tempoPage->setEffectNameFamily(effectNameFamily_);
   tempoPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
+  tempoPage->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
   tempoPage->setModel(seq_, track_);
   tempoPage->setVerticalZoom(verticalZoom_);
   tempoPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1817,6 +1847,7 @@ void EffectRackView::rebuildTabs() {
   markerPage->setTheme(theme_);
   markerPage->setEffectNameFamily(effectNameFamily_);
   markerPage->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
+  markerPage->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
   markerPage->setModel(seq_, track_);
   markerPage->setVerticalZoom(verticalZoom_);
   markerPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
@@ -1830,6 +1861,7 @@ void EffectRackView::rebuildTabs() {
     page->setTheme(theme_);
     page->setEffectNameFamily(effectNameFamily_);
     page->setLevelTarget(levelTargetFamily_, levelTargetDriver_);
+    page->setDriverTempoRange(driverTempoMin_, driverTempoMax_);
     page->setKind(kind);
     page->setModel(seq_, track_);
     page->setVerticalZoom(verticalZoom_);

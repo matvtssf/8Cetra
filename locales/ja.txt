@@ -936,6 +936,7 @@ effect.rack.off = オフ
 effect.rack.noTempo = テンポイベントなし
 effect.rack.noLane = このトラックに {lane} レーンはありません
 effect.rack.noValues = 値なし
+effect.rack.tempoRange = ドライバー {min}-{max} BPM
 
 # --- Volume タブの型付きレベルノード (docs/91) --------------------------------------------------------
 #. Volume タブは実効値の線 (音量 x エクスプレッション / 127) を描き、各ブレークポイントを生成した

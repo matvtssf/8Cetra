@@ -37,10 +37,15 @@ enum class EffectKind : std::uint8_t {
   Pan,            // 0xAA / 0xAB, 0 = left, 64 = centre, 127 = right
   VibratoDepth,   // 0xB5 / 0xDD
   TremoloDepth,   // 0xB9 / 0xDE
-  // 0xEA / 0xEB, 16-bit. This one slot carries TWO different hardware objects, one per console family:
-  // the PlayStation SPU's REVERB unit and the Super Famicom S-DSP's ECHO unit. The editor's model keeps
-  // the FF7-shaped field (and the Player runs whichever unit the loaded song's model calls for), but the
-  // NAME the UI shows follows the machine the session is playing through - see EffectNameFamily below.
+  // THE SONG-LEVEL EFFECT IS A SWITCH, and this enum member is its canonical on/off slot. It carries TWO
+  // different hardware objects, one per console family - the PlayStation SPU's REVERB unit and the Super
+  // Famicom S-DSP's ECHO unit - and the NAME the UI shows follows the machine the session is playing
+  // through (see EffectNameFamily below). What the tab draws is the PER-TRACK SEND: canonical 0xC2 (on) /
+  // 0xC3 (off), which is the S-DSP's EON bit in this model's vocabulary and the FF7 driver's per-voice
+  // reverb send. The user, 2026-10-19: "The Echo tab needs to be an ON/OFF (where anything before the first
+  // EON/EOFF would be a faint off line like the other tabs). Reverb would also be an ON/OFF as far as I
+  // understand since I don't believe the PS1 can change the send settings per channel." The 0xEA/0xEB depth
+  // events therefore no longer draw a curve; they only make the rack say the track touches the effect.
   ReverbDepth,
   // 0xBC PanLfo / 0xBD PanLfoDepth / 0xBE PanLfoOff. NOT a lane of its own: it modulates PAN, so it is
   // drawn as a band around the pan lane's centre line. Present in this enum because the effect RACK has
@@ -96,7 +101,8 @@ enum class EffectKind : std::uint8_t {
 [[nodiscard]] constexpr bool isSwitchEffect(EffectKind kind) noexcept {
   return kind == EffectKind::Slur || kind == EffectKind::Legato ||
          kind == EffectKind::SampleOffset || kind == EffectKind::Sustaining ||
-         kind == EffectKind::PitchMod || kind == EffectKind::Noise;
+         kind == EffectKind::PitchMod || kind == EffectKind::Noise ||
+         kind == EffectKind::ReverbDepth;
 }
 
 // WHICH MACHINE'S VOCABULARY THE EFFECT NAMES ARE READ IN.

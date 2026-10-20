@@ -23,6 +23,7 @@
 #include "akseq/config/settings.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/level_nodes.h"
+#include "akseq/edit/tempo_range.h"
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
@@ -16867,6 +16868,10 @@ void MainWindow::applyEffectNamesToUi() {
     const akseq::config::MusicSystemDriver& driver = runningDriver();
     rack_->setLevelTarget(levelTargetFamilyForDriver(driver),
                           QString::fromStdString(akseq::loc::tr(driver.title)));
+    // AND THE TEMPO PAGE'S DRIVER RANGE (docs/92): the BPM span this driver's own tempo field can encode,
+    // which is what the user asked the Tempo tab to show. A driver change re-pushes it here.
+    const akseq::edit::DriverTempoRange tempo = akseq::edit::tempoRangeForDriver(driver);
+    rack_->setDriverTempoRange(tempo.minBpm, tempo.maxBpm);
   }
   const bool snesFamily = effectNameFamily() == akseq::edit::EffectNameFamily::SuperFamicom;
   if (songPanel_ != nullptr) songPanel_->setEffectName(name, snesFamily);
@@ -17891,6 +17896,25 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
   const bool menuNamed = reverbAction_ == nullptr || reverbAction_->text() == effectName();
   out.push_back(std::string("effect rack: ") + (namesMatch && menuNamed ? "PASS" : "FAIL") +
                 ": every tab and the View menu use the running hardware's name (Reverb on PSX, Echo on SNES)");
+
+  // THE TEMPO PAGE'S DRIVER RANGE (docs/92). The range must be ON the page and must follow the RUNNING
+  // driver; a constant, or a range for the wrong family, would pass a "values are non-empty" check.
+  {
+    const akseq::edit::DriverTempoRange want = akseq::edit::tempoRangeForDriver(runningDriver());
+    const QString rangeText = uiText(
+        "effect.rack.tempoRange",
+        {{"min", QString::number(want.minBpm, 'f', 1).toStdString()},
+         {"max", QString::number(want.maxBpm, 'f', 1).toStdString()}});
+    const QString values = rack_->tabCount() > 1 ? rack_->pageValues(1) : QString();
+    const bool shown = !rangeText.isEmpty() && values.startsWith(rangeText);
+    std::snprintf(line, sizeof(line),
+                  "effect rack tempo: driver=%s range=%.1f-%.1f BPM values='%s'",
+                  std::string(runningDriver().id).c_str(), want.minBpm, want.maxBpm,
+                  values.left(70).toStdString().c_str());
+    out.push_back(line);
+    out.push_back(std::string("effect rack tempo: ") + (shown ? "PASS" : "FAIL") +
+                  ": the Tempo page shows the running driver's minimum-to-maximum BPM range");
+  }
 
   // THE VOLUME PAGE'S TYPED NODES (docs/91). Read the PAGE's own report, not the model: the point of this
   // round is that the tab SEPARATES the kinds, and a page can carry the right label over an unclassified

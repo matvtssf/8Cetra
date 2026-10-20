@@ -1121,6 +1121,7 @@ effect.rack.off = OFF
 effect.rack.noTempo = no tempo events
 effect.rack.noLane = no {lane} lane on this track
 effect.rack.noValues = no values
+effect.rack.tempoRange = driver {min}-{max} BPM
 
 # --- the Volume tab's TYPED LEVEL NODES (docs/91) ------------------------------------------------
 #. The Volume tab draws one effective line (volume x expression / 127) and marks every breakpoint with

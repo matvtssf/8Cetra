@@ -289,28 +289,50 @@ int main() {
         check(lane.points.size() == 1 && lane.points[0].value == 10, "the vibrato depth is one point");
       } else if (lane.kind == akseq::edit::EffectKind::ReverbDepth) {
         foundRev = true;
-        // 16-BIT: two operands, little-endian. A one-byte read would give 0x34 and lose the high half.
-        check(lane.points.size() == 1 && lane.points[0].value == 0x1234,
-              "the reverb depth is read as 16 bits, not one byte");
+        // THE REVERB/ECHO TAB IS A SWITCH (docs/92). A depth event says the track TOUCHES the effect, so the
+        // tab exists, but a depth is not an on/off command: the switch lane has no points. The view draws the
+        // faded OFF line across the whole track, which is the honest picture - nothing ever switches it on.
+        check(lane.points.empty(),
+              "a track with only 0xEA/0xEB depths gets the tab but no switch state, so the lane stays empty");
       }
     }
     check(foundPan && foundVib && foundRev, "all three kinds are reported");
   }
 
   {
-    // ReverbOff drops the lane to zero - an effect switched off is a lane that falls, not one that
-    // disappears, because the user needs to see where it stopped.
+    // THE REVERB/ECHO SEND IS A SWITCH, and its commands are the per-track 0xC2 (on) / 0xC3 (off) the SNES
+    // importers emit for EON/EOFF and a stock FF7 song carries once per track. The lane is the same step shape
+    // Slur and Legato use, so the view's existing switch painting - including the faded OFF line before the
+    // first command - applies without a per-effect special case.
+    using akseq::edit::EffectKind;
+    check(akseq::edit::isSwitchEffect(EffectKind::ReverbDepth),
+          "reverb/echo is a switch effect, so its lane is an ON/OFF step and not a 16-bit curve");
     Sequence seq = emptyTrack();
-    seq.tracks[0].events.push_back(control(0xEA, 0, 0x20, 2, 0x00, 0x20));  // depth 0x2000
-    seq.tracks[0].events.push_back(control(0xC3, 48, 0x21, 0, 0, 0));       // ReverbOff
+    seq.tracks[0].events.push_back(control(0xC2, 0, 0x20, 0, 0, 0));    // send on
+    seq.tracks[0].events.push_back(control(0xC3, 48, 0x21, 0, 0, 0));   // send off
     const auto lanes = akseq::edit::effectLanes(seq, 0);
     check(lanes.size() == 1, "only reverb is reported");
     if (lanes.size() == 1) {
-      check(lanes[0].points.size() == 2, "the depth and the switch-off are two points");
+      check(lanes[0].points.size() == 2, "on and off are two points");
       if (lanes[0].points.size() == 2) {
+        check(lanes[0].points[0].tick == 0 && lanes[0].points[0].value == 1,
+              "0xC2 switches the send ON at its tick");
         check(lanes[0].points[1].tick == 48 && lanes[0].points[1].value == 0,
-              "ReverbOff drops it to zero at its own tick");
+              "0xC3 switches it OFF at its tick");
       }
+    }
+
+    // BEFORE THE FIRST COMMAND THE LANE IS OFF: the user's "anything before the first EON/EOFF would be a
+    // faint off line like the other tabs". The model states that as the first point being LATER than tick 0;
+    // the switch painter fills the stretch before it with the faded OFF line.
+    Sequence late = emptyTrack();
+    late.tracks[0].events.push_back(control(0xC2, 96, 0x30, 0, 0, 0));   // first command at tick 96
+    const auto lateLanes = akseq::edit::effectLanes(late, 0);
+    check(lateLanes.size() == 1, "the late send still gets the lane");
+    if (lateLanes.size() == 1) {
+      check(!lateLanes[0].points.empty() && lateLanes[0].points.front().tick == 96 &&
+                lateLanes[0].points.front().value == 1,
+            "its first point is the ON command at tick 96, leaving 0..96 as the faded OFF stretch");
     }
   }
   // --- the points know WHICH EVENT they came from, so an edit can be written back -------------------

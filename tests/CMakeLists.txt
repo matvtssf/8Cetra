@@ -200,6 +200,13 @@ add_executable(level_nodes level_nodes.cpp)
 target_link_libraries(level_nodes PRIVATE akseq_core)
 target_compile_options(level_nodes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME level_nodes COMMAND level_nodes)
+
+# THE OUTPUT DRIVERS' TEMPO CAPABILITY (docs/92): the BPM range each family's tempo field can encode, pinned
+# against the law function it summarizes (ff7 304.82, ff8/ff9 299.98, ff4/ff5 276.72, ff6 255.41; floor 20).
+add_executable(tempo_range tempo_range.cpp)
+target_link_libraries(tempo_range PRIVATE akseq_core)
+target_compile_options(tempo_range PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME tempo_range COMMAND tempo_range)
 # One render() call across a counted loop's end (CORE-05). TIMEOUT turns the old code's non-returning
 # wrap into a failure instead of a hung suite.
 add_executable(loop_render loop_render.cpp)
