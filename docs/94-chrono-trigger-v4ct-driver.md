@@ -306,10 +306,19 @@ Measured checks, beyond the report strings:
   (18 articulations, the game's own sample slots)", VU 1-8),
   `docs/images/ct-rom-songlist.png` (Song List: the rip's real names, row 24 "Chrono Trigger" selected and
   its details panel).
-* **Package**: rebuilt from a clean worktree at the final commit with
-  `tools/package_dist.ps1 -BuildDir build-ui`, promoted into `dist\8Cetra`, and the promoted
-  `dist\8Cetra\8Cetra.exe` re-run on the same ROM report and on the Song List preview path (records in
-  docs/STATE.md).
+* **Package**: rebuilt from a CLEAN WORKTREE at commit `888ee8e` (the commit this documentation belongs
+  to, carrying the four code commits `c565389`, `4e72307`, `5d50cfb`, `f991f97`) with
+  `tools/package_dist.ps1 -BuildDir build-ui`, after that worktree passed the full bar itself:
+  **ctest 134/134**, selftests **13/13**, `--ui-strings` **73/73** en+ja, zero warnings in `ui/` (the only
+  two are the pre-existing `akao_track_consolidate.cpp` C4804 and `tests/nes_ff3_diag.cpp` C4456 outside
+  it), and the package script's own isolation checks. Artifact: `dist\8Cetra-888ee8e-win64.zip` (15.8 MB,
+  25 files, `8Cetra.exe`, sha256 `060FB744CA08C04E68BC1D6096D5E3E0A3600919F707F9A4C1426C5C6D873F1A`),
+  promoted into `dist\8Cetra`. The promoted `dist\8Cetra\8Cetra.exe` was re-run from the repository root:
+  `--rom "CTSNES\Chrono Trigger (USA).sfc" --snes-song 24 --report` prints the same
+  `rom song 24 'Chrono Trigger'` line, the CT slot-bank line and `Sample 0`/`Sample 36` track names;
+  `--selftest-songlist-preview` prints the `ct` row PASS with `bank=recorded-slot-map`; `--selftest-ui`
+  exits 0; `--ui-strings` resolves 73/73 in en and ja; a screenshot from the promoted exe saved OK. The
+  docs commit that records this package changes no source, so the shipped binary is the `888ee8e` build.
 
 ### 2.6 The samples: what the import plays, and the loop unit defect Mesen found
 

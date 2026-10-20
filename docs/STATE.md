@@ -497,10 +497,18 @@ with the pre-round binary; index 0 decodes and reports the unmatched diagnostic)
 (unchanged); the Song List's "Driver mode" row still says FINAL FANTASY VI because CT is served by the
 `ff6` registry entry (pre-existing labelling).
 
-**Package:** rebuilt from a CLEAN WORKTREE at this docs commit with
-`tools/package_dist.ps1 -BuildDir build-ui`, promoted into `dist\8Cetra`; the promoted
-`dist\8Cetra\8Cetra.exe` was re-run on the CT ROM report and the Song List preview path. Zip name,
-sha256 and re-run lines are recorded in docs/94 §4.1 (appended after the package was verified).
+**Package:** rebuilt in a CLEAN WORKTREE at commit `888ee8e` (the commit that carries the four code commits
+`c565389`, `4e72307`, `5d50cfb`, `f991f97` and this documentation) with
+`tools/package_dist.ps1 -BuildDir build-ui`. That worktree's own gates before packaging: ctest **134/134**,
+selftests **13/13**, `--ui-strings` **73/73** en+ja, zero warnings in `ui/` (two pre-existing warnings
+remain outside it: `akao_track_consolidate.cpp` C4804, `tests/nes_ff3_diag.cpp` C4456). Artifact:
+`dist\8Cetra-888ee8e-win64.zip` (15.8 MB, 25 files, `8Cetra.exe`, sha256
+`060FB744CA08C04E68BC1D6096D5E3E0A3600919F707F9A4C1426C5C6D873F1A`), promoted into `dist\8Cetra`.
+The promoted `dist\8Cetra\8Cetra.exe` was re-run from the repository root: the CT ROM report prints
+`rom song 24 'Chrono Trigger'` + the CT slot-bank line + `Sample 0`/`Sample 36`; the Song List preview
+selftest prints the `ct` row PASS with `bank=recorded-slot-map`; `--selftest-ui` exits 0; `--ui-strings`
+resolves 73/73 in en and ja. This docs commit changes no source, so the shipped binary is the `888ee8e`
+build.
 
 ## The PSX input research round (2026-10-19/20; research only, no product code)
 
