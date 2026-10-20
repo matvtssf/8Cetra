@@ -105,6 +105,83 @@ opens as 8 tracks / 13-articulation slot bank with **13/13 rows tuned from ARAM 
 same per-slot table `ff6_tuning_generated.h` records for the cartridge. That is a by-product of the CT
 work rather than its target, and it is reported by the same `spc-bank:` line.
 
+#### 2.5.1 The cartridge route's slot map (2026-10-20)
+
+The `.spc` route above is an ORACLE the cartridge does not contain. A CT song opened from the ROM played
+the WRONG samples for exactly that reason: `$DC`'s operand is the S-DSP SRCN slot, the cartridge holds the
+sample BYTES, and the per-song loader state that says which slot each sample sat in is runtime state. The
+generic auto bank orders its rows by ROM ADDRESS, so `Player::resolveProgram`'s `program % 62` resolved
+program 33 to address-order row 33 -- a different sample. It also had to CHOOSE the 30 loop starts (a
+packed record carries the loop flag, not the point), had no per-slot tuning words and no resident slot-16
+PWM row.
+
+The snapshots supply the missing table, and the two sources are provably the same music:
+
+* **The match.** The ROM's V4 header scan finds **95** headers. **82** are the game's songs (indices
+  1..82); index 0 and 83..94 are mis-shaped false positives (a stray 2977-byte candidate and twelve
+  near-64-KiB span wraparounds), kept as placeholders so an index means the same thing everywhere. Those
+  82 match a snapshot for **90 (song, snapshot) pairs**: 89 carry a byte-identical track region and one
+  -- song 50 with `314 Last Battle.spc` -- differs in exactly eight relocated 2-byte absolute pointers (16
+  changing bytes, each the ROM word plus the constant delta `0x8015`). The two snapshot files that match
+  no ROM song are `999 Ozzie Laugh.spc` (an SFX dump with an empty song region) and
+  `999 Unknown Fanfare.spc`.
+* **The canonical capture.** Several songs have duplicate captures (`102 Chrono Trigger` and
+  `102 Chrono Trigger (Looped)`, `205 Lavos' Theme` and `(Extended)`, `204 People Without Hope` and
+  `(Variant 1/2)`, `216 Underground Sewer` and `(No Water)`, `999 Lavos Stirs` and `(Faster)`). The
+  generator picks one deterministically: prefer an ID666 title without "(Looped)", then a title with NO
+  parentheses (the game's own name, not a ripper's annotation), then a filename without the "999" prefix,
+  then the smallest filename. If every capture is annotated the second step is skipped and the choice is
+  recorded as `annotated-fallback` -- measured for exactly the Blackbird pair, whose real track names are
+  `Blackbird (Inside)`/`(Outside)`.
+* **The plan.** For each canonical capture, its live DIR (register `$5D`) is walked under the same rules
+  the `.spc` import uses (9-byte BRR blocks to the END flag, echo-ring entries rejected, one row per
+  distinct start, the longest packed chain). Each chain row records: the slot, the payload's cartridge
+  byte range (the 62 packed records at ROM `0x7730D..0xA8ACC`, first record `0x7730D`/first payload
+  `0x7730F`, 202,563 payload bytes -- or the byte-identical resident copy elsewhere, the driver's run at
+  `0x740B6`), the loop point as a BRR BYTE offset, and the raw per-slot tuning word from ARAM `$1F00`.
+* **The totals.** **1252** plan rows over the 82 songs: 749 resident (cartridge bytes outside the packed
+  record bank), 868 looped. Exactly **7 rows / 7 songs** are OMITTED because the payload appears nowhere in
+  the cartridge (songs 1/11/17/21/23/39/75 -- the 18-byte `ef288a58...` and 9-byte `475b01d4...` runtime
+  edge samples). **9 rows** in 8 songs are DROPPED by the shared import floor (brrBytes < 18, i.e. one
+  9-byte block = 16 frames < `kAutoMinPcmSamples` 32) -- the `.spc` route drops them too, so keeping them
+  in the plan would break parity.
+* **Tuning and PWM.** All 92 captures name tuning table ARAM `$1F00` (the loader is at `$1AD2` in 91 and
+  at `$1ABA` in the `$18`-shifted 314 rip, whose immediate still names `$1F00`); the plan bakes the word
+  per row. The resident PWM pulse passes the slot-16 test in **92/92** captures (DIR slot 16 -> `$1DC2`, or
+  `$1DAA` in 314).
+* **Tooling.** `tools/make_ct_rom_slot_map.py` regenerates both this table and the titles (2.5.2) from
+  `CTSNES/Chrono Trigger (USA).sfc` + the 92 snapshots, hard-fails on every census drift, and cross-checks
+  every row against `CTSNES/sample_library.json` (sha256 identity, equal payload length, and the library's
+  per-snapshot `slotsBySong` set). Its output is committed as
+  `codec/snes/ct_rom_slot_map_generated.h` (`kCtRomSongPlans[95]` + `kCtRomSlotSamples[1252]`) and stamped
+  by `tools/check_generated_provenance.py`. The 7 whole-row omissions and the 9 floor drops are named in
+  the header prose and in the tool's report, not hidden.
+
+Song 24 is the measured example: 17 rows, SRCN slots 0..39, span 2793, 13 recorded interior loops (12
+sample rows + the PWM row's loop at byte 9), 17/17 rows tuned, 9 resident rows, 1 PWM row -- 18
+articulations, exactly the `.spc` route's 18. `play::buildSnesRomSlotBankForImport(rom, songIndex)` builds
+the bank from the plan (the per-row transcode is the SAME `transcodeSnesBrrSample` the `.spc` slot bank
+calls, with the recorded loop start kept), applies `snesTuningKeyForWord`, names rows like the `.spc` route
+and appends the shared PWM row. `programMap[slot] = row` and `programMapIsPerSong = false`. The plan's
+`trackSpan` is an integrity gate: a different or patched dump falls back to the auto bank with a named
+reason rather than reading the wrong ROM bytes as samples. `ui/shell.cpp` passes the ROM song index at all
+three bank sites (open, Song List preview, mapping-dialog photo), and the report prints the slot-bank line
+instead of the auto bank's "NO program->sample map" sentence; a header with no matched snapshot keeps the
+auto bank and says why.
+
+#### 2.5.2 The song titles (2026-10-20)
+
+The V4 cartridge names no songs (`Ff6RomSong::title` is ""), so `ff6ListSongs` fell back to
+`ff6DiscoveredTitle` -- `Song %02zu (ROM 0x%06X)` -- and the Song List showed 95 positional placeholders.
+A title is a CLAIM, and the snapshots carry the game's own: the canonical capture's ID666 title (bytes
+`0x2E..0x4D` of the `.spc` container). The generator bakes `ct_rom_song_titles_generated.h`
+(`kCtRomSongTitles[95]`, empty for the 13 placeholders, plus the canonical snapshot filename per song), and
+`ff6ListSongs` uses it only when the image probes as CT's V4-CT variant AND the same matched plan + track
+span the bank uses proves the index is that song -- so a patched dump keeps the honest placeholder rather
+than another header's name. Measured: **82 non-empty, unique titles** (the only parentheses left are the
+Blackbird pair); song 24 reads `Chrono Trigger` = `102 Chrono Trigger.spc`'s ID666 title. The 13 unmatched
+headers keep `Song NN (ROM 0x...)` and the generator's report says which they are and why.
+
 ## 3. Implementation
 
 * `Ff6Variant { FinalFantasy6, ChronoTrigger }` is carried by `Ff6DecodeOptions` and recorded on
@@ -122,7 +199,7 @@ work rather than its target, and it is reported by the same `spc-bank:` line.
   variant-aware decode/convert, then playback; the report gains `spc-bank:` and the converter carries
   the variant line in `spc-diag:`.
 
-## 4. Verification (2026-10-19)
+## 4. Verification (2026-10-19; the cartridge route's round added 2026-10-20 in 4.1)
 
 Build: `build-ui`, zero warnings. Full suite **131/131** (includes the new `ct_snes`, **70 checks**),
 `selftests_all` **12/12**, `--locale en|ja --ui-strings` **73/73**.
@@ -168,6 +245,71 @@ the promoted copy and reports the same 8 tracks / 820 notes / slot bank / CT `$F
 own checks passed (`--selftest-ui`, `--ui-strings` en and ja 73/73). The clean build's only warnings are
 two pre-existing ones in files this round did not touch (`akao_track_consolidate.cpp` C4804,
 `tests/nes_ff3_diag.cpp` C4456); `ui/` is warning-free.
+
+### 4.1 The cartridge route: recorded slots, loops, tuning and titles (2026-10-20)
+
+Same gate as above, re-measured on the tree that carries the fix: `build-ui` (Release/Ninja), zero
+warnings in `ui/`; **ctest 134/134** (every `gate_` test green; `ct_snes` is now **158 checks**, was 91);
+`tools/selftests_all.ps1` **13/13**; `--locale en|ja --ui-strings` **73/73** both.
+
+Shipped path, `build-ui\ui\akseq-qt.exe`:
+
+```
+--rom "CTSNES\Chrono Trigger (USA).sfc" --snes-song 24 --report
+  rom: CTSNES\Chrono Trigger (USA).sfc (95 song(s))
+  snes import: rom song 24 'Chrono Trigger' -> 8 track(s), 820 note(s), ppqn 48
+  snes-bank: CT ROM slot bank: 18 articulation(s) for SRCN slot(s) 0..39 from the matched snapshot
+    "102 Chrono Trigger.spc" -- the cartridge holds the sample bytes, the snapshot recorded which slot
+    each was loaded into; PROGRAM == SLOT; 13 recorded interior loop(s) kept at the snapshot's own loop
+    points (none chosen); per-slot tuning 17 row(s) from the snapshot's ARAM $1F00 ...; 9 row(s) are
+    resident samples the ROM holds outside its packed record bank; 0 snapshot-only row(s) the cartridge
+    does not hold, plus 0 stale one-block entry/entries ...; 1 PWM row(s): instrument 16's
+    driver-resident pulse is row 16 with 33 synthesis frame(s) for the Player ...
+  snes import: bank in use: Chrono Trigger slot bank (18 articulations, the game's own sample slots)
+  trackName track 1 name=Sample 0 ... track 6 name=Sample 36 ... track 8 name=Sample 0
+```
+
+The `.spc` open of `102 Chrono Trigger.spc` reports the same 18 articulations, the same slots 0..39, the
+same per-slot tuning and the same track names (`Sample 0`/`Sample 36`); before this round the ROM report
+said `auto bank: 62 articulation(s) ... NO program->sample map` and the tracks read `Sample 01`/`Sample 37`
+(address order), which was the user's wrong-instrument report.
+
+Measured checks, beyond the report strings:
+
+* **Bank parity, row for row** (`tests/ct_snes.cpp` section F, fixtures present):
+  `buildSnesRomSlotBankForImport(rom, 24)` and `buildSnesSpcSlotBankForImport(102 Chrono Trigger.spc)`
+  produce a BYTE-IDENTICAL 40,912-byte SPU-ADPCM blob, identical `programMap` entries, 18/18 equal names,
+  loop offsets (from row start), unity keys, fine-tune cents, stored rates, DIR slots and the 33 PWM duty
+  frames; 13 of the 18 rows carry a recorded interior loop (12 sample rows + the PWM row), none chosen.
+* **Plan vs the snapshot's live DIR**: every song-24 plan row's cartridge payload is byte-identical to the
+  snapshot's DIR payload for its slot (17/17), every loop offset is the DIR's `loop - start` (17/17), every
+  tuning word is the word at `$1F00 + 2*slot` (17/17). Slot 32's plan row: loop byte 3573, 3708-byte
+  payload, tuning word `0x00D3` -- the values section C already pins on the `.spc` route.
+* **Other table edges**: song 1 (a documented cartridge-absent 18-byte row) builds with 12 articulations
+  and its report names the omission; song 4 (a dropped one-block stale entry) builds and matches its
+  snapshot bank's blob; song 50 (the pointer-relocated match, `314 Last Battle.spc`) and song 52 (a
+  plain-base canonical capture, `999 Lavos Stirs.spc`) build and match their captures' banks; song 0 (an
+  unmatched header) keeps `Song 01 (ROM 0x03F83B)` and prints the explicit "no snapshot matched ROM
+  header 0 ... the auto bank is used" diagnostic instead of the auto bank's silent success.
+* **Titles**: 82 non-empty unique titles, 13 positional placeholders; `ff6ListSongs` returns
+  `Chrono Trigger` at index 24 (equal to the snapshot's ID666 title), and the Song List, Song Info,
+  window title and the `snes import: rom song ...` line all read that one list. The only parenthesised
+  titles left are the Blackbird pair (`Blackbird (Inside)`/`(Outside)`), which are the track names.
+* **Song List preview**: `--selftest-songlist-preview` gained a `ct` case --
+  `songlist preview ct: row=1 started=1 peak=13900 voices=7 effects snesEcho[present,enabled,...,
+  audible=61362] bank=recorded-slot-map -> PASS`. The bank half of that line fails if the preview calls
+  `snesBankForImport` without the row's index (the pre-fix wiring): it then reports `bank=AUTO(WRONG)`.
+* **Screenshots** (taken with `--screenshot` / `--shot-dialog` on the shipped exe):
+  `docs/images/ct-rom-opened.png` (ROM song 24 open: title "Chrono Trigger", 8 tracks, Sample 0/36 rows,
+  820 notes, 4656 ticks, ARAM 31K/64K),
+  `docs/images/ct-rom-playing.png` (playing at 130.21 BPM, transport label "Chrono Trigger slot bank
+  (18 articulations, the game's own sample slots)", VU 1-8),
+  `docs/images/ct-rom-songlist.png` (Song List: the rip's real names, row 24 "Chrono Trigger" selected and
+  its details panel).
+* **Package**: rebuilt from a clean worktree at the final commit with
+  `tools/package_dist.ps1 -BuildDir build-ui`, promoted into `dist\8Cetra`, and the promoted
+  `dist\8Cetra\8Cetra.exe` re-run on the same ROM report and on the Song List preview path (records in
+  docs/STATE.md).
 
 ### 2.6 The samples: what the import plays, and the loop unit defect Mesen found
 
@@ -284,13 +426,27 @@ sample for now."*
   range and rate with a sine LFO rather than claiming the driver's exact table. The comment in
   `snes_auto_bank.cpp` and the bank field say "measured range/rate, sinusoidal"; a future round with a
   denser trace can replace the shape without touching the bank layout.
+* **One construction for both routes (2026-10-20).** The 33-frame row moved into
+  `appendCtPwmPulseRow` when the cartridge route gained the recorded slot map, so the `.spc` slot bank and
+  `buildSnesRomSlotBankForImport` cannot produce different PWM rows: the frames, the tuning (`56000` Hz
+  folded into the key/cents), the envelope, the name and the stored first frame are one code path. The
+  only difference is the source location -- the `.spc` route names the captured pulse's file offset so an
+  SFC export can transplant its bytes; a cartridge has no such offset, so the ROM route's row carries
+  `sourceBrrOffset = 0` and `sourceBrrBytes = 45` (the driver-resident pulse's length), which is honest
+  about what an export could copy there. CT has no SPC writer yet (section 7), so nothing does. The ROM
+  bank and the snapshot bank's PWM rows are compared byte for byte in section F of `tests/ct_snes.cpp`.
 
 ### 6.3 Evidence and checks
 
-* `tests/ct_snes.cpp` (91 checks): 18 rows for 102's chain + PWM row; `PROGRAM 16` resolves to DIR slot 16;
+* `tests/ct_snes.cpp` (158 checks): 18 rows for 102's chain + PWM row; `PROGRAM 16` resolves to DIR slot 16;
   the row is 45 BRR bytes with loop at byte 9; 33 frames, each exactly 5 PSX blocks; loop address is
   `spuStart + 16` (one silent attack block); the row's sample bytes are the first frame; the converted song
   is rendered through a real `Player` for 4096 frames and produces sound (the frame-writing path runs).
+* **The cartridge route's PWM row** is the same row through the same builder: section F of the test builds
+  the ROM slot bank for song 24 and the `.spc` slot bank for `102 Chrono Trigger.spc` and compares the
+  whole PWM row -- frames, loop offset from the row start, and the 33 frame bytes -- with equality; the
+  ROM report's line reads `1 PWM row(s): instrument 16's driver-resident pulse is row 16 with 33
+  synthesis frame(s) for the Player`.
 * `--report` on `313 World Revolution.spc`: `slot bank: 20 articulation(s) ... 1 PWM row(s): instrument 16's
   driver-resident pulse is row 16 with 33 synthesis frame(s) for the Player (exports keep the captured
   pulse)`.
@@ -310,6 +466,14 @@ sample for now."*
   `VoiceKind::Percussion`; until the percussion table is mapped, its notes are kept as written.
 * **The LFO laws are assumed shared.** Vibrato/tremolo for CT go through the V4 laws measured on FF6's
   driver (`docs/82`); no CT specific LFO measurement was made. The conversion says so in its diagnostics.
+* **The 13 non-song V4 headers stay listed, and some still fault on open -- a PRE-EXISTING decoder limit,
+  not a title/bank one.** The scan's predicate accepts index 0 (a stray 2977-byte candidate, which decodes
+  as 4 tracks and honestly reports that no snapshot matched it) and indices 83..94 (spans of ~64 KiB from
+  end/region wraparounds: not songs). Opening one of the 83..94 rows still hits the V4 walk's missing bounds
+  guard on a malformed span (heap corruption, exit `0xC0000374`); this was reproduced with the pre-round
+  binary and is unchanged by this work. They are kept rather than filtered because the user asked for
+  honest placeholders, and the fix is the decoder's malformed-span guard -- a separate job from the
+  sample/title tables this round added.
 * **No CT `.spc` writer.** The FF6 output driver requires FF6's own song-reload routine; a CT snapshot
   fails that probe by name, so an export of a CT import refuses rather than writing a wrong file.
 * **The CT PSX set is not addressed.** `CTPSX/*.psf` reference `ct.psflib`, which is not in the folder;

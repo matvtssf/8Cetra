@@ -444,6 +444,64 @@ Final gates on the tree: ctest **131/131** (ct_snes included), selftests **12/12
 (two pre-existing warnings remain outside it: `akao_track_consolidate.cpp` C4804,
 `tests/nes_ff3_diag.cpp` C4456).
 
+## Chrono Trigger's ROM import: recorded samples, recorded loops, real titles (2026-10-20, docs/94)
+
+The user's report: a CT song opened or previewed from `CTSNES/Chrono Trigger (USA).sfc` plays the WRONG
+samples, the loops are seam-search guesses instead of the game's, and the Song List shows
+`Song NN (ROM 0x...)` placeholders. The `.spc` route for the same music is correct and is the oracle
+(`102 Chrono Trigger.spc` and CT ROM song index 24 carry byte-identical track data).
+
+Diagnosis was measured, not assumed: `$DC`'s operand is the S-DSP SRCN slot, the cartridge holds the sample
+BYTES but not the loader state that says which slot each sat in, and the generic auto bank ordered rows by
+ROM address (`program % 62`), so program 33 played address-order row 33; the packed records carry the loop
+flag, not the point, so 30 loop starts had to be CHOSEN; no per-slot tuning words; no resident PWM slot;
+and `ff6ListSongs` fell back to `ff6DiscoveredTitle` because the V4 cartridge names no songs.
+
+Landed as four commits (`c565389`, `4e72307`, `5d50cfb`, `f991f97`; the refactor first so the two routes
+share one transcode):
+* `tools/make_ct_rom_slot_map.py` regenerates, from the cartridge + the 92 snapshots, the per-song plan
+  (`ct_rom_slot_map_generated.h`: 95 plans / **1252** slot rows) and the titles
+  (`ct_rom_song_titles_generated.h`: 82 real, unique titles; 13 honest placeholders). Census: 95 headers,
+  82 songs, 90 pairs (89 byte-identical + song 50/`314 Last Battle.spc` pointer-relocated, delta 0x8015),
+  tuning table `$1F00` in 92/92, PWM resident 92/92, 7 cartridge-absent rows (songs
+  1/11/17/21/23/39/75), 9 stale one-block entries dropped by the shared import floor. Every row is
+  sha256-cross-checked against `CTSNES/sample_library.json` and against each snapshot's `slotsBySong`;
+  both headers are stamped by `tools/check_generated_provenance.py` (`--check` covers 10 headers now).
+* `play::buildSnesRomSlotBankForImport(rom, songIndex)`: PROGRAM == SLOT from the plan, recorded loops kept
+  (`keepLoopStart`), the snapshot's tuning word applied, rows named like the `.spc` route, the shared
+  slot-16 PWM row appended, `trackSpan` as an integrity gate for other dumps. The per-row transcode is the
+  SAME `transcodeSnesBrrSample` the `.spc` slot bank calls -- factored out first, with the reports proven
+  byte-identical -- so a matched song's two banks are the same rows.
+* `ff6ListSongs` titles a CT image from the baked table, gated on the same matched plan + track span.
+* `ui/shell.cpp` passes the ROM song index into `snesBankForImport` at open, Song List preview and the
+  mapping-dialog photo; a matched song gets the slot bank (report: `CT ROM slot bank: 18 articulation(s)
+  for SRCN slot(s) 0..39 ... PROGRAM == SLOT; 13 recorded interior loop(s) ... 1 PWM row(s)`), an unmatched
+  header keeps the auto bank and prints why; the transport label names the bank; the FF6-only multi-tier
+  `$FC` heuristic is gated off CT. The Song List preview selftest gained a CT case that asserts both
+  playback and the recorded-slot bank (`bank=recorded-slot-map`).
+
+Measured on `build-ui` (Release/Ninja): **ctest 134/134** (all `gate_` green; `ct_snes` **158 checks**,
+was 91 -- new sections pin the generated table fixture-free and, with fixtures, compare the ROM bank and
+the `.spc` bank for song 24 row for row: identical 40,912-byte SPU-ADPCM blob, program map, names, loop
+offsets, tuning, stored rates, DIR slots, 33 PWM frames, plus 17/17 plan rows equal to the snapshot's DIR
+payload/loop/tuning; songs 1/4/50/52 edge cases and the 82 real + 13 placeholder titles);
+`tools/selftests_all.ps1` **13/13** (songlist preview now includes CT: `row=1 peak=13900 voices=7
+bank=recorded-slot-map PASS`); `--ui-strings` **73/73** en and ja; zero warnings in `ui/`. Shipped-path
+reports (exact lines in docs/94 §4.1): `rom song 24 'Chrono Trigger'`, the CT slot-bank line, track names
+`Sample 0`/`Sample 36` identical to the `.spc` open, 8 tracks / 820 notes / 4656 ticks / 130.21 BPM.
+Screenshots: `docs/images/ct-rom-opened.png`, `ct-rom-playing.png`, `ct-rom-songlist.png`.
+
+Known limits, stated rather than implied: the 13 non-song V4 headers remain listed as placeholders, and
+opening one of indices 83..94 still hits the V4 decoder's PRE-EXISTING malformed-span fault (reproduced
+with the pre-round binary; index 0 decodes and reports the unmatched diagnostic); no CT `.spc` writer
+(unchanged); the Song List's "Driver mode" row still says FINAL FANTASY VI because CT is served by the
+`ff6` registry entry (pre-existing labelling).
+
+**Package:** rebuilt from a CLEAN WORKTREE at this docs commit with
+`tools/package_dist.ps1 -BuildDir build-ui`, promoted into `dist\8Cetra`; the promoted
+`dist\8Cetra\8Cetra.exe` was re-run on the CT ROM report and the Song List preview path. Zip name,
+sha256 and re-run lines are recorded in docs/94 §4.1 (appended after the package was verified).
+
 ## The PSX input research round (2026-10-19/20; research only, no product code)
 
 The user's request: research the PlayStation **input** side of FF1 (Origins), FF5, FF6 and Chrono Trigger
