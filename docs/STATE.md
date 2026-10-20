@@ -443,3 +443,44 @@ tuned from $1F00 / the CT $FA line; the package's own `--selftest-ui` + `--ui-st
 Final gates on the tree: ctest **131/131** (ct_snes included), selftests **12/12**, zero-warning `ui/`
 (two pre-existing warnings remain outside it: `akao_track_consolidate.cpp` C4804,
 `tests/nes_ff3_diag.cpp` C4456).
+
+## The PSX input research round (2026-10-19/20; research only, no product code)
+
+The user's request: research the PlayStation **input** side of FF1 (Origins), FF5, FF6 and Chrono Trigger
+PSX — all opcodes, all effects, what the driver can do — and be ready to convert to the FF9 AKAO VERSION_3_2
+driver. This round changed **no product code**: it produced six measured reference documents plus an
+overview, all indexed in `docs/README.md` entries 100–106. Start at `docs/106-psx-input-research-overview.md`.
+
+Verdicts. **FF6 PSX and Chrono Trigger PSX are one undocumented TOSE "SNTp" family** (overlay descriptor +
+`SNTp` bank + 32-bit-word sequence; all 128 opcodes decoded, container independently corroborated by the
+public `bin2seq` tool). **FF5 PSX and FF1 Origins are Sony's official PSY-Q `libsnd` SEQ+VAB** (`pQES`/
+`pBAV`; 480 tpqn, full event census, VAB v7 field census and measured effect laws). **FF2 Origins is AKAO
+VERSION_3_2** at the FF9 VMAs and already loads through the FF9 importer (`psfinfo --ff9-import` 27/27,
+refuses FF1 36/36). FF4 PSX is streamed, not sequenced.
+
+The "mostly legato" sound is explained by measurement: no legato command exists in either family; the PSX
+sources are gate length + ADSR release + note overlap. FF5: 68.9% of pairable notes butt-join the next
+onset, 10.3% start while another note sounds. FF6/CT (audible convention): 59.8%/47.2% exact butt joints,
+7.4%/13.6% true overlaps, plus release/reverb tails.
+
+Conversion to FF9: measured on a synthetic V3_2 document, the FF9 driver has **no FF7 two-tick note cut** —
+a note sounds its written span and the next key-on lands on the previous key-off, so both PSX families
+convert structurally. Verdict: family A **HIGH** (89.3% of 150,951 events exact; the 10.7% loss is
+pitch-bend shapes), family B **HIGH** (~99.7%/99.4% of events in mapped classes). Worked examples and the
+phased plan are in docs/104. Named product-side gaps (not fixed here, research-only): the FF9 writer's
+16-slot instrument-set emission is needed for VAB multisample fidelity, and `akao_ff9_import.cpp` applies
+the FF7 two-tick cut that this round did not observe on the FF9 driver — a playback-fidelity item to verify
+separately.
+
+Compatibility answer, now measured: in a 297-set sample of commercial PS1 PSF sets across publishers,
+**269 = 90.6% are Sony SEQ+VAB** (93.1% of parseable sets); the census details are docs/105 §10. The TOSE
+SNTp engine appears in exactly two games (FF6/CT) — zero hits across all 297 sets, and 5 of 6 sampled TOSE
+titles use Sony SEQ+VAB. So a generic SEQ+VAB importer is the highest-leverage non-AKAO PS1 input, but "the
+default PlayStation format" overstates it.
+
+Also resolved: `CTPSX/`'s missing `ct.psflib`. The real library was located and downloaded (joshw and Zophar
+copies identical, sha256 `861ea303…9169c39`, 430,615 B), and the `FFAPSX/FF6/ff6.psflib` provenance is
+settled: it is Chrono Trigger's driver code with FF6's sample/instrument payload and four song-buffer byte
+patches — reconstruction matches the real `ct.psflib` image byte-for-byte. (Copies live under
+`scratch/psxresearch/externals/`, which is evidence, not a shipped fixture.) The `FFAPSX/FF6` set plays
+normally; a CT set needs the real `ct.psflib` beside the songs.
