@@ -923,11 +923,12 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     bool offerMergeTracks,
     bool mergeTracksDefault,
     bool targetBankOutput,
-    const std::string& targetDriverTitle)
+    const std::string& targetDriverTitle,
+    int consolidateBudget)
     : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
       noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms),
       reverbChoice_(reverbChoice), targetBankOutput_(targetBankOutput),
-      targetDriverTitle_(targetDriverTitle) {
+      targetDriverTitle_(targetDriverTitle), consolidateBudget_(consolidateBudget) {
   result_.mergeEmptyParts = mergeTracksDefault;
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
@@ -1537,6 +1538,29 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     col->addLayout(mergeRow);
   }
 
+  // THE SNES-TARGET CONSOLIDATION OPTION (the user's 2026-10-19 scenario-1 report). An FF4/FF5/FF6 target has
+  // the S-DSP's eight voices; a 13-track FF7 song would otherwise export its first eight tracks and truncate
+  // the rest with no way to keep the parts. The user asked for exactly this control on the mapping modal:
+  // "if any song over 8 tracks is opened, it should be giving an option on the mapping modal to try and
+  // consolidate any tracks it can to 8 tracks then truncate the rest." Checked by default for the same
+  // reason the FF8 option is: the alternative is silent truncation. Only a caller that passed a budget sees
+  // it, so the FF7/PSX modals are unchanged. Same widget style as the FF8 option above.
+  if (consolidateBudget_ > 0) {
+    auto* consolidateRow = new QHBoxLayout();
+    consolidateRow->addStretch(1);
+    const std::string budget = std::to_string(consolidateBudget_);
+    consolidateBox_ = new QCheckBox(
+        QString::fromStdString(akseq::loc::tr("map.consolidateTracks", {{"budget", budget}})), this);
+    consolidateBox_->setObjectName(QStringLiteral("mapConsolidateBox"));
+    consolidateBox_->setLayoutDirection(Qt::RightToLeft);
+    consolidateBox_->setStyleSheet(QStringLiteral("QCheckBox { background: transparent; }"));
+    consolidateBox_->setChecked(true);
+    consolidateBox_->setToolTip(
+        QString::fromStdString(akseq::loc::tr("map.consolidateTracks.desc", {{"budget", budget}})));
+    consolidateRow->addWidget(consolidateBox_);
+    col->addLayout(consolidateRow);
+  }
+
   // Bottom action bar
   auto* btnRow = new QHBoxLayout();
 
@@ -1604,6 +1628,10 @@ void InstrumentMappingDialog::collectResult() {
   // THE FF8 CONSOLIDATION CHECKBOX is part of the same answer: it changes what the conversion does to the
   // track list, so it has to be read by BOTH accept buttons exactly like the mapping is.
   if (mergeTracksBox_ != nullptr) result_.mergeEmptyParts = mergeTracksBox_->isChecked();
+  // THE SNES CONSOLIDATION CHECKBOX is read the same way, and returns the CHANNEL BUDGET (0 = do not touch
+  // the track list) so the caller cannot confuse "off" with "consolidate to zero".
+  result_.consolidateToTracks =
+      (consolidateBox_ != nullptr && consolidateBox_->isChecked()) ? consolidateBudget_ : 0;
   for (const auto& [snesId, combo] : combos_) {
     (void)combo;
     // DATA-KEYED, NOT ROW-KEYED: the selected item carries its program under Qt::UserRole, so the

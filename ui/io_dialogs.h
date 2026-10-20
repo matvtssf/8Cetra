@@ -301,6 +301,13 @@ struct InstrumentMappingResult {
   // song with more tracks than channels keeps every part. Default true; only an FF8 caller that offered the
   // checkbox can turn it off.
   bool mergeEmptyParts = true;
+  // THE TARGET CHANNEL BUDGET THE USER ASKED TO CONSOLIDATE DOWN TO, or 0 for "leave the track count alone".
+  // The user's 2026-10-19 report: opening an FF7 song (13 tracks) in an FF4/FF5/FF6 driver must offer the
+  // same consolidation the FF8 path offers - "if any song over 8 tracks is opened, it should be giving an
+  // option on the mapping modal to try and consolidate any tracks it can to 8 tracks then truncate the
+  // rest. That option is missing." Only a caller that passed a budget shows the checkbox; `Tango of Tears`
+  // and `999 Unused` need it because the S-DSP has eight voices.
+  int consolidateToTracks = 0;
   std::map<int, int> mapping;
   // TARGET-BANK LISTING MODE (the user's 2026-10-18 report). When this is true the OUTPUT column listed the
   // SELECTED OUTPUT DRIVER's own samples and `mapping` values are TARGET ARTICULATION INDEXES (not FF7
@@ -408,7 +415,11 @@ class InstrumentMappingDialog : public QDialog {
       bool targetBankOutput = false,
       // The target driver's catalogue TITLE (e.g. `driver.title.ff4`) for the column heading. Empty leaves
       // the heading as it was. This is a catalogue key, not literal text, so it is translated like the rest.
-      const std::string& targetDriverTitle = std::string());
+      const std::string& targetDriverTitle = std::string(),
+      // THE CHANNEL BUDGET FOR A CONSOLIDATION CHECKBOX, or 0 to show none. A SNES output target has eight
+      // voices; a song with more tracks gets the user's requested option here ("consolidate any tracks it
+      // can to 8 tracks then truncate the rest"). Last so every existing call site is unchanged.
+      int consolidateBudget = 0);
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -431,6 +442,24 @@ class InstrumentMappingDialog : public QDialog {
   // buttons run, so "the mapping result carries the dropdown's choice" is checked on the code path a user
   // takes rather than on a second derivation that could agree with a broken widget.
   [[nodiscard]] std::map<int, int> mappingForCheck();
+
+  // THE BANK THE INPUT COLUMN'S AUDITION PLAYS, for the headless check. The user's 2026-10-19 report:
+  // "While it DOES show the correct imported samples in the list, when you play them they are absolutely not
+  // the FF7 samples." For a PS1 -> SNES load the playback bank has already become the target game's derived
+  // bank, so sharing it auditioned the WRONG library; the caller now passes the song's own source bank and
+  // this accessor lets a check assert that identity rather than infer it.
+  [[nodiscard]] const akseq::play::AkaoBank* previewSourceBankForCheck() const {
+    return banks_.sourceBank.get();
+  }
+
+  // WHETHER THE SNES CONSOLIDATION CHECKBOX IS PRESENT. The user asked for it on the mapping modal ("any
+  // song over 8 tracks ... consolidate any tracks it can to 8 tracks then truncate the rest"); a check
+  // asserts it exists exactly when the caller passed a budget.
+  [[nodiscard]] bool hasConsolidationControlForCheck() const { return consolidateBox_ != nullptr; }
+  // Whether it is currently ticked (the default is on).
+  [[nodiscard]] bool consolidationCheckedForCheck() const {
+    return consolidateBox_ != nullptr && consolidateBox_->isChecked();
+  }
 
   // ---- TARGET-BANK LISTING MODE, readable from a check (the user's 2026-10-18 report) -----------------
   //
@@ -557,6 +586,10 @@ class InstrumentMappingDialog : public QDialog {
   ImportPreviewBanks banks_;
   // The FF8 consolidation checkbox, null unless the caller offered it.
   QCheckBox* mergeTracksBox_ = nullptr;
+  // The SNES-target consolidation checkbox (the user's 2026-10-19 scenario-1 report). Null when the caller
+  // did not pass a budget; `consolidateBudget_` is what a checked box returns as `consolidateToTracks`.
+  QCheckBox* consolidateBox_ = nullptr;
+  int consolidateBudget_ = 0;
   // THE TARGET DRIVER'S BANK - resolved in the constructor from the PROJECT's own image, never from the
   // source bank the input column is previewing. The OUTPUT column lists ITS instruments and the OUTPUT
   // button renders through IT, which is what makes the mapping go FF4 -> FF7 rather than FF4 -> FF4.

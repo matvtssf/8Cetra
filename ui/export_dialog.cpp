@@ -233,7 +233,7 @@ double ExportDialog::defaultFadeFor(double lengthSeconds) {
 
 ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const QString& songSystem,
                            double lengthSeconds, const QString& outputDriverId, QWidget* parent)
-    : QDialog(parent), theme_(theme) {
+    : QDialog(parent), theme_(theme), outputDriverId_(outputDriverId) {
   setWindowTitle(text("export.title"));
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
@@ -309,31 +309,11 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   system_->setObjectName(QStringLiteral("openCardBadge"));
   form->addRow(text("export.meta.system"), system_);
 
-  // WHICH ENCODER WRITES THE PSF. Built from the plugin registry (docs/83 §2), not from the config
-  // catalogue: a driver is offered here exactly when this build can encode with it. Hidden on the other
-  // two tabs, where a PSF container is not being written at all.
-  outputDriver_ = new QComboBox(formCard);
-  outputDriver_->setObjectName(QStringLiteral("exportOutputDriver"));
-  for (const akseq::driver::OutputDriver* driver : akseq::driver::outputDrivers()) {
-    const akseq::config::MusicSystemDriver* system = akseq::config::driverById(driver->id());
-    const QString label = system != nullptr
-                              ? QString::fromStdString(akseq::loc::tr(system->title))
-                              : QString::fromStdString(std::string(driver->id()));
-    outputDriver_->addItem(label);
-    outputDriver_->setItemData(outputDriver_->count() - 1,
-                               QString::fromLatin1(driver->id().data(),
-                                                   static_cast<int>(driver->id().size())),
-                               Qt::UserRole);
-  }
-  if (const int wanted = outputDriver_->findData(outputDriverId); wanted >= 0) {
-    outputDriver_->setCurrentIndex(wanted);
-  }
-  form->addRow(text("export.meta.outputDriver"), outputDriver_);
-
-  // THE FORMAT TAB FOLLOWS THE WRITER. Retitled HERE because the combo that decides it is created here:
-  // the dialog is seeded from the driver it was constructed with, and a change of writer re-labels the tab
-  // and the header sentence at once (the user's report, quoted on `driverWritesSpc`).
-  connect(outputDriver_, &QComboBox::currentIndexChanged, this, [this](int) { syncFormatLabels(); });
+  // NO OUTPUT-DRIVER PICKER. The user's 2026-10-19 report: "in the export window 'Final Fantasy IV' has a
+  // drop down. Why is Music System and Output driver listed? that is an artifact I don't want there. The
+  // export of this song will be whatever driver is currently loaded." The Music-system row above names the
+  // loaded driver; the writer is the session's target, fixed for this dialog, so a second control that can
+  // disagree with it is removed rather than hidden. `outputDriverId_` is the id this dialog was built with.
   syncFormatLabels();
 
   length_ = makeSeconds(formCard, lengthSeconds, 3600);
@@ -366,9 +346,6 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   const auto syncSf2 = [this]() {
     const bool midi = format() == ExportFormat::MidiSf2;
     includeSf2_->setVisible(midi);
-    // The output driver is a PSF concept; showing it on the MIDI/WAV tabs would offer a choice that
-    // changes nothing. Hidden rather than disabled, like the SF2 checkbox beside it.
-    if (outputDriver_ != nullptr) outputDriver_->setVisible(format() == ExportFormat::Psf);
     // Fadeout applies to rendered audio only: a PSF is a container and a MIDI is notes, so neither has a tail to
     // fade. Disabled rather than hidden, because the value is still worth SEEING — it is what a WAV would use.
     fade_->setEnabled(format() == ExportFormat::Wav);
@@ -377,10 +354,9 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
   syncSf2();
 }
 
-QString ExportDialog::outputDriverId() const {
-  const QVariant current = outputDriver_ == nullptr ? QVariant() : outputDriver_->currentData(Qt::UserRole);
-  return current.toString();
-}
+QString ExportDialog::outputDriverId() const { return outputDriverId_; }
+
+bool ExportDialog::hasOutputDriverControlForCheck() const { return false; }
 
 bool ExportDialog::selectedDriverIsSnes() const { return driverWritesSpc(outputDriverId()); }
 
@@ -395,12 +371,11 @@ void ExportDialog::syncFormatLabels() {
   if (note_ != nullptr) note_->setText(text(spc ? "export.note.spc" : "export.note"));
   // THE MUSIC-SYSTEM ROW NAMES THE DRIVER THAT WILL WRITE, not the loaded document's source. The user's
   // 2026-10-19 report: with an FF7 song converted under the FF4 driver the modal said "Music system: FF7"
-  // while the file about to be written was an FF4-driver `.spc`. The row is derived from the SAME combo the
-  // export dispatches on (not from a second copy of the session id), so the two cannot disagree, and it
-  // follows a change of writer because this function is what that combo's signal calls.
+  // while the file about to be written was an FF4-driver `.spc`. The row is derived from the writer this
+  // dialog will dispatch to, never from a second copy of the session id.
   if (system_ != nullptr) {
     if (const akseq::config::MusicSystemDriver* row =
-            akseq::config::driverById(outputDriverId().toStdString());
+            akseq::config::driverById(outputDriverId_.toStdString());
         row != nullptr) {
       system_->setText(QString::fromStdString(akseq::loc::tr(row->title)));
     }
@@ -419,16 +394,6 @@ QString ExportDialog::formatTabText() const {
 
 QString ExportDialog::systemTextForCheck() const {
   return system_ == nullptr ? QString() : system_->text();
-}
-
-QString ExportDialog::selectOutputDriverForCheck(const QString& driverId) {
-  // THE REAL CONTROL, not a re-implementation: `setCurrentIndex` emits the same `currentIndexChanged` a
-  // user's selection emits, so this exercises the connection that keeps the tab title in step.
-  if (outputDriver_ != nullptr) {
-    const int wanted = outputDriver_->findData(driverId);
-    if (wanted >= 0 && wanted != outputDriver_->currentIndex()) outputDriver_->setCurrentIndex(wanted);
-  }
-  return formatTabText();
 }
 
 ExportFormat ExportDialog::format() const {

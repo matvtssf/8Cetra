@@ -5574,7 +5574,7 @@ bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QSt
     const double fadeOutSeconds = psfTagFadeSeconds_ >= 0.0 ? psfTagFadeSeconds_ : 0.0;
     // THE LABEL CARRIES THE SONG-LIST PREFIX (`[The Silent Beyond] The Silent Beyond`) because it is the
     // string the Songs panel shows, and that is not what a `title` tag is. Stripped to the name itself.
-    QString tagTitle = psfTagTitle_.isEmpty() ? QString::fromStdString(currentSongLabel()) : psfTagTitle_;
+    QString tagTitle = psfTagTitle_.isEmpty() ? exportTitleFallback() : psfTagTitle_;
     if (tagTitle.startsWith(QLatin1Char('['))) {
       const int close = tagTitle.indexOf(QStringLiteral("] "));
       if (close > 0) tagTitle = tagTitle.mid(close + 2);
@@ -5753,7 +5753,7 @@ bool MainWindow::exportPsfWithOutputDriver(const QString& driverId, const QStrin
     const int whole = static_cast<int>(seconds + 0.5);
     return QStringLiteral("%1:%2").arg(whole / 60).arg(whole % 60, 2, 10, QLatin1Char('0')).toStdString();
   };
-  QString tagTitle = psfTagTitle_.isEmpty() ? QString::fromStdString(currentSongLabel()) : psfTagTitle_;
+  QString tagTitle = psfTagTitle_.isEmpty() ? exportTitleFallback() : psfTagTitle_;
   if (tagTitle.startsWith(QLatin1Char('['))) {
     const int close = tagTitle.indexOf(QStringLiteral("] "));
     if (close > 0) tagTitle = tagTitle.mid(close + 2);
@@ -5949,7 +5949,7 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
 
   // THE TITLE THE DIALOG ASKED FOR, stripped of the song-list's "[source] " prefix the PSF path strips
   // for the same reason (the container carries the song, not the file it came from).
-  QString tagTitle = psfTagTitle_.isEmpty() ? QString::fromStdString(currentSongLabel()) : psfTagTitle_;
+  QString tagTitle = psfTagTitle_.isEmpty() ? exportTitleFallback() : psfTagTitle_;
   if (tagTitle.startsWith(QLatin1Char('['))) {
     const int close = tagTitle.indexOf(QStringLiteral("] "));
     if (close > 0) tagTitle = tagTitle.mid(close + 2);
@@ -6209,28 +6209,23 @@ std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& o
     if (!expectedSystem.isEmpty() && systemText != expectedSystem) {
       out.push_back("export modal music system: FAIL - the row does not name the output driver's system");
     }
-    // THE DYNAMIC HALF. The user changes the Output driver while the modal is open, so the tab must retitle
-    // on that change and not only at construction. The probe drives the REAL combo (`currentIndexChanged`),
-    // which is the same connection the user's click lands on.
-    QString otherId;
-    for (const akseq::driver::OutputDriver* driver : akseq::driver::outputDrivers()) {
-      const bool snes =
-          akseq::config::akaoVersionFamily(driver->version()) == akseq::config::AkaoVersionFamily::Snes;
-      if (snes != targetIsSnes) {
-        otherId = QString::fromLatin1(driver->id().data(), static_cast<int>(driver->id().size()));
-        break;
-      }
+    // THE DRIVER PICKER IS GONE (the user's 2026-10-19 report: "Why is Music System and Output driver
+    // listed? that is an artifact I don't want there. The export of this song will be whatever driver is
+    // currently loaded"). Assert the removal through the real dialog, because a deleted control is otherwise
+    // invisible to a text report: no `exportOutputDriver` child may exist, and the writer id must be the one
+    // the dialog was constructed with (the session target), not a user choice.
+    const bool hasPicker = probe.findChild<QComboBox*>(QStringLiteral("exportOutputDriver")) != nullptr;
+    const bool writerIsSession =
+        probe.outputDriverId() == QString::fromStdString(targetId);
+    out.push_back(std::string("export modal driver control: ") + (hasPicker ? "PRESENT" : "absent") +
+                  "; writer id \"" + probe.outputDriverId().toStdString() + "\", expected \"" + targetId +
+                  "\"");
+    if (hasPicker) {
+      out.push_back("export modal driver control: FAIL - the Export modal still offers a driver picker");
     }
-    if (!otherId.isEmpty()) {
-      const QString otherExpected = targetIsSnes ? QStringLiteral("PSF") : QStringLiteral("SPC");
-      const QString changed = probe.selectOutputDriverForCheck(otherId);
-      out.push_back("export modal format after changing the output driver to \"" +
-                    otherId.toStdString() + "\": tab \"" + changed.toStdString() + "\", expected \"" +
-                    otherExpected.toStdString() + "\"");
-      if (changed != otherExpected) {
-        out.push_back("export modal format: FAIL - the tab did not retitle when the output driver changed");
-      }
-      (void)probe.selectOutputDriverForCheck(QString::fromStdString(targetId));  // leave the probe where it began
+    if (!writerIsSession) {
+      out.push_back("export modal driver control: FAIL - the modal would write with a driver other than "
+                    "the loaded one");
     }
   }
 
@@ -13295,16 +13290,33 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
       kinds[program] = instrument->kind;
     }
   }
-  // THE INPUT PREVIEW BANK IS THE BANK THE SONG PLAYS NOW (the FF7 project bank for a FF7 source). The
-  // TARGET is a mutable copy of the target game's bank: "Import from input" grows that copy, and the modal
-  // hands it back with the answer.
+  // THE INPUT PREVIEW BANK IS THE SONG'S OWN SOURCE BANK, NOT `playback_.sharedBank()`. The user's
+  // 2026-10-19 report: "While it DOES show the correct imported samples in the list, when you play them they
+  // are absolutely not the FF7 samples." For a PS1 -> SNES load `Playback::load` has already replaced the
+  // playback bank with the TARGET game's derived bank (docs/88 §11.1), so sharing it here auditioned FF4's
+  // library from the INPUT column. `loadedSourceBank_` is the document's own bank (the FF7 PSF bank); it is
+  // what Convert Original keeps and what the input column must sound.
   akseq::ui::ImportPreviewBanks preview;
-  preview.sourceBank = playback_.sharedBank();
+  preview.sourceBank = loadedSourceBank_;
+  if (preview.sourceBank == nullptr) {
+    preview.sourceBank = playback_.sharedBank();
+  }
   if (preview.sourceBank == nullptr) {
     preview.sourceBank = lockedFf7ProjectBank(flattened_, playback_, "target-bank mapping");
   }
   preview.targetBank = std::make_shared<akseq::play::AkaoBank>(*choice.bank);
   preview.image = flattened_;
+  // HOW MANY TRACKS THE TARGET CAN SOUND. A SNES writer has the S-DSP's eight voices; when the loaded song
+  // has more tracks the modal shows the consolidation checkbox the user asked for ("any song over 8 tracks
+  // ... consolidate any tracks it can to 8 tracks then truncate the rest"). Only a song over the budget gets
+  // the option, and the budget is the driver's own catalogue number, not a literal 8.
+  int consolidateBudget = 0;
+  if (const akseq::config::MusicSystemDriver* targetDriver =
+          akseq::config::driverById(currentDriverId_);
+      targetDriver != nullptr && targetDriver->budget.channels > 0 &&
+      seq_.tracks.size() > static_cast<std::size_t>(targetDriver->budget.channels)) {
+    consolidateBudget = targetDriver->budget.channels;
+  }
   // THE DEFAULTED ARGUMENTS, NAMED: `std::make_unique` cannot deduce a type from a braced-init-list, and this
   // call passes more than the modal's first eight parameters.
   const std::map<int, int> noPreferredPrograms;
@@ -13318,7 +13330,8 @@ std::unique_ptr<akseq::ui::InstrumentMappingDialog> MainWindow::buildTargetBankM
       /*offerMergeTracks=*/false,
       /*mergeTracksDefault=*/true,
       /*targetBankOutput=*/true,
-      /*targetDriverTitle=*/choice.titleKey);
+      /*targetDriverTitle=*/choice.titleKey,
+      /*consolidateBudget=*/consolidateBudget);
 }
 
 bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSampleFromInput,
@@ -13349,6 +13362,11 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   // mapping rows either. This flag is the headless seam standing in for the accept button (a script cannot
   // click); in the interactive path the same branch is reached from `answer.replaceSoundbank` below.
   if (convertOriginalAnswer) {
+    // The headless seam stands in for the accept button; a script cannot tick the consolidation checkbox, so
+    // the check says what the answer would have been through this member (0 = leave the track list alone).
+    if (snesConsolidateBudgetForCheck_ > 0) {
+      applyTrackConsolidation(snesConsolidateBudgetForCheck_, reason);
+    }
     targetBankMappingSummary_ =
         "Convert Original answered (check seam): the source samples are kept; no target-bank mapping is used";
     return convertLoadedSongToTarget(reason);
@@ -13366,6 +13384,11 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   }
   dialog->setPlayback(&playback_);
   targetBankModalOffered_ = true;
+  // A HEADLESS mapping accept takes its consolidation budget from the check seam for the same reason the
+  // Convert Original branch does: the checkbox is a user gesture.
+  if (suppressModals_ && snesConsolidateBudgetForCheck_ > 0) {
+    applyTrackConsolidation(snesConsolidateBudgetForCheck_, reason);
+  }
 
   std::map<int, int> mapping;
   std::shared_ptr<const akseq::play::AkaoBank> resultBank;
@@ -13387,6 +13410,13 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
       return false;
     }
     const akseq::ui::InstrumentMappingResult answer = dialog->result();
+    // CONSOLIDATION IS APPLIED BEFORE ANY BANK IS BUILT OR THE PLAYER RELOADED, so the conversion the buttons
+    // ask for and the track list the user chose are the same model (the user's "consolidate any tracks it
+    // can to 8 tracks then truncate the rest"). It applies to BOTH buttons: the option is about the target's
+    // eight voices, not about which sample set is used.
+    if (answer.consolidateToTracks > 0) {
+      applyTrackConsolidation(answer.consolidateToTracks, reason);
+    }
     // "CONVERT ORIGINAL" CARRIES THE SOURCE'S OWN SAMPLES. The modal's own tooltip says so ("Transcode and use
     // native input samples on current driver"), and the user's 2026-10-19 report is that the button behaved
     // exactly like "Arrange to Driver": the `replaceSoundbank` answer was read here and then only used to
@@ -13456,8 +13486,46 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
 }
 
 // =====================================================================================================
-// THE PS1 -> SNES "CONVERT ORIGINAL" PATH (the user's 2026-10-19 rule, quoted on the header)
+// THE MAPPING MODAL'S CONSOLIDATION ANSWER (the user's 2026-10-19 scenario-1 report)
 // =====================================================================================================
+//
+// The user, verbatim: "if any song over 8 tracks is opened, it should be giving an option on the mapping
+// modal to try and consolidate any tracks it can to 8 tracks then truncate the rest. That option is
+// missing." The export warning already offers this at EXPORT time; the mapping modal is where the user
+// decides how the target driver will sound the song, so the same `consolidateTracks` merge runs here, on
+// the editing model, before any bank is baked or the Player reloaded - playback and export then agree.
+bool MainWindow::applyTrackConsolidation(int budget, const char* reason) {
+  if (budget <= 0 || seq_.tracks.size() <= static_cast<std::size_t>(budget)) return false;
+  akseq::codec::akao::ConsolidateReport report{};
+  const akseq::codec::akao::Sequence consolidated =
+      akseq::codec::akao::consolidateTracks(seq_, budget, &report);
+  const std::size_t before = seq_.tracks.size();
+  seq_ = consolidated;
+  // THE EDITING MODEL CHANGED, SO THE UNDO BASELINE DOES TOO: the mapping modal's answer is a conversion
+  // step, not a note edit, and an undo that resurrected 13 tracks while the Player holds 8 would desync the
+  // two. (The user can reopen the song to get the original track list back.)
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  statusBar()->showMessage(
+      uiText("status.export.limit.consolidated",
+             {{"tracks", std::to_string(before)},
+              {"budget", std::to_string(budget)},
+              {"kept", std::to_string(report.notesKept)},
+              {"dropped", std::to_string(report.notesDropped)}}),
+      9000);
+  char line[512];
+  std::snprintf(line, sizeof(line),
+                "consolidation (%s): %zu -> %d track(s); %d note(s) kept, %d dropped; the per-source-track "
+                "report is in the export report",
+                reason == nullptr ? "mapping" : reason, before, report.outputTracks, report.notesKept,
+                report.notesDropped);
+  convertedConsolidationSummary_ = line;
+  refreshFromModel();
+  return true;
+}
+
 //
 // The modal's Convert Original button means "transcode and use native input samples on current driver"
 // (its own tooltip), and the user's report is that it behaved like Apply: the accepted answer replaced the
@@ -13546,6 +13614,8 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   convertedSourceBank_ = playback_.sharedBank();
   convertedTargetDriverId_ = target;
   convertedBankDrumRows_ = drumBank.appendedArticulations;
+  convertedDrumRecordKeys_ = drumBank.recordKeys;
+  convertedDrumRecordArticulations_ = drumBank.recordArticulations;
   sourceConvertActive_ = true;
   // THIS IS NOT THE TARGET-BANK MAPPING PATH: the mapping's bank/map are not in force and the export must
   // not translate programs through `rememberedSnesMapping_` (the transcode writes its own map).
@@ -13580,6 +13650,9 @@ std::vector<std::string> MainWindow::convertReport() const {
     return out;
   }
   out.push_back("convert: " + convertedBankSummary_);
+  if (!convertedConsolidationSummary_.empty()) {
+    out.push_back("convert: " + convertedConsolidationSummary_);
+  }
   if (sourceConvertActive_) {
     out.push_back("convert: playing '" + std::string(driverId_) + "' samples through the '" +
                   convertedTargetDriverId_ + "' driver; the target game's sample library is not in the bank");
@@ -13870,8 +13943,164 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
         continue;
       }
     }
+    // THE DRUM ROWS' NOTES, printed for the user's report ("Track 5 is alternating between Tom high and
+    // rsnare when it should be ohh and chh"). The bake turns each kit hit into a ProgramChange 128+record
+    // plus a note whose key is the record's `relUnityKey`; this is what that produced, per program.
+    if (target == std::string("ff4")) {
+      std::map<int, std::set<int>> drumKeys;
+      int currentProgram = -1;
+      int drumKeyMismatches = 0;
+      for (std::size_t t = 0; t < std::min<std::size_t>(8, baked.tracks.size()); ++t) {
+        for (const auto& event : baked.tracks[t].events) {
+          if (event.opcode == 0xA1) currentProgram = event.raw[0];
+          if (event.category != akseq::codec::akao::Category::Note) continue;
+          if (currentProgram >= 0x80) drumKeys[currentProgram].insert(event.key);
+        }
+      }
+      // EVERY BAKED DRUM NOTE MUST CARRY THE KIT RECORD'S OWN KEY. The native Player plays a drum at
+      // `pitchFor(relUnityKey)` (player.cpp:2647); the baked program+note form has no record, so the note is
+      // the only carrier of that pitch. A note at the articulation's natural-rate key instead is the defect
+      // the user heard as "Tom high/rsnare" where ohh/chh was written.
+      for (const auto& [program, keys] : drumKeys) {
+        const int row = program - 0x80;
+        if (row < 0 || row >= 12) continue;
+        for (const int key : keys) {
+          if (key != convertedDrumRecordKeys_[static_cast<std::size_t>(row)]) {
+            ++drumKeyMismatches;
+            out.push_back("convert ff4: drum row " + std::to_string(row) + " note key " +
+                          std::to_string(key) + " != record key " +
+                          std::to_string(convertedDrumRecordKeys_[static_cast<std::size_t>(row)]));
+          }
+        }
+      }
+      std::string drumLine;
+      for (const auto& [program, keys] : drumKeys) {
+        drumLine += " p" + std::to_string(program) + "=";
+        bool first = true;
+        for (const int key : keys) {
+          if (!first) drumLine += ",";
+          drumLine += std::to_string(key);
+          first = false;
+        }
+      }
+      out.push_back("convert ff4: baked drum program(s) -> note key(s):" +
+                    (drumLine.empty() ? std::string(" none") : drumLine));
+      if (drumKeyMismatches > 0) {
+        out.push_back("convert ff4: FAIL - " + std::to_string(drumKeyMismatches) +
+                      " baked drum note(s) do not carry their kit record's key");
+        ok = false;
+      }
+    }
     out.push_back(std::string("convert ") + target + ": PASS (source samples, exact used-sample "
                   "manifest, sequence re-decodes as played)");
+  }
+
+  // ---- THE MAPPING MODAL'S CONSOLIDATION ANSWER (the user's 2026-10-19 procedure) ----------------------
+  //
+  // The user: "if any song over 8 tracks is opened, it should be giving an option on the mapping modal to try
+  // and consolidate any tracks it can to 8 tracks then truncate the rest. That option is missing." This
+  // drives the SAME body the accepted modal answer runs: `snesConsolidateBudgetForCheck_` is what the
+  // checkbox would have returned, then `mapLoadedSongIntoOutputTarget` -> `applyTrackConsolidation` ->
+  // `convertLoadedSongToTarget`, and it exports and re-decodes so the consolidated track list is verified in
+  // the file rather than only in the model.
+  {
+    const std::size_t beforeTracks = seq_.tracks.size();
+    const akseq::config::MusicSystemDriver* ff4Driver = akseq::config::driverById("ff4");
+    const int budget = ff4Driver != nullptr ? ff4Driver->budget.channels : 8;
+    if (static_cast<int>(beforeTracks) > budget) {
+      (void)setOutputDriverForCheck(QStringLiteral("ff4"));
+      // ---- THE MODAL SURFACE THE USER REPORTED MISSING ---------------------------------------------
+      //
+      // Two things are asserted on the REAL dialog `buildTargetBankMappingDialog` builds (the same one the
+      // Song Info change opens): the consolidation checkbox exists and is ticked for a song over the target's
+      // budget, and the INPUT audition bank is the document's own source bank, not the target game's derived
+      // playback bank ("when you play them they are absolutely not the FF7 samples").
+      {
+        const SnesTargetBankChoice modalChoice = targetBankForMapping("ff4");
+        if (!modalChoice.built) {
+          out.push_back("convert consolidate: FAIL - no target bank to build the mapping modal with: " +
+                        modalChoice.detail);
+          ok = false;
+        } else if (auto modal = buildTargetBankMappingDialog(modalChoice); modal != nullptr) {
+          const bool present = modal->hasConsolidationControlForCheck();
+          const bool ticked = modal->consolidationCheckedForCheck();
+          const akseq::play::AkaoBank* previewBank = modal->previewSourceBankForCheck();
+          const bool previewIsSource = previewBank == loadedSourceBank_.get();
+          out.push_back("convert consolidate: mapping modal checkbox " +
+                        std::string(present ? "present" : "ABSENT") +
+                        (ticked ? " (ticked)" : " (unticked)") + " for a " +
+                        std::to_string(beforeTracks) + "-track song");
+          out.push_back("convert preview: input audition bank is the source bank: " +
+                        std::string(previewIsSource ? "yes" : "NO") + " (" +
+                        std::to_string(previewBank != nullptr ? previewBank->articulationCount() : 0) +
+                        " articulation(s), source " +
+                        std::to_string(loadedSourceBank_ != nullptr ? loadedSourceBank_->articulationCount()
+                                                                    : 0) +
+                        ")");
+          if (!present || !ticked) {
+            out.push_back("convert consolidate: FAIL - the mapping modal does not offer the consolidation");
+            ok = false;
+          }
+          if (!previewIsSource) {
+            out.push_back("convert preview: FAIL - the input audition is not the source sample bank");
+            ok = false;
+          }
+        }
+      }
+      snesConsolidateBudgetForCheck_ = budget;
+      const bool converted = mapLoadedSongIntoOutputTarget("selftest-convert-consolidated", false, true);
+      snesConsolidateBudgetForCheck_ = 0;
+      out.push_back("convert consolidate: " + std::to_string(beforeTracks) + " -> " +
+                    std::to_string(seq_.tracks.size()) + " track(s) (budget " + std::to_string(budget) + ")");
+      if (!converted || !sourceConvertActive_ || seq_.tracks.size() > static_cast<std::size_t>(budget)) {
+        out.push_back("convert consolidate: FAIL - the consolidated Convert Original did not take");
+        ok = false;
+      } else {
+        // THE OPTION MUST DISAPPEAR ONCE THE SONG FITS, or the modal would offer a no-op forever.
+        const SnesTargetBankChoice afterChoice = targetBankForMapping("ff4");
+        if (afterChoice.built) {
+          if (auto afterModal = buildTargetBankMappingDialog(afterChoice); afterModal != nullptr &&
+              afterModal->hasConsolidationControlForCheck()) {
+            out.push_back("convert consolidate: FAIL - the option is still offered for a song that fits");
+            ok = false;
+          }
+        }
+        const std::filesystem::path spcPath = dir / (stem.toStdString() + "_consolidated_ff4.spc");
+        QString exportError;
+        if (!exportPsfWithOutputDriver(QStringLiteral("ff4"),
+                                       QString::fromStdString(spcPath.string()), &exportError)) {
+          out.push_back("convert consolidate: FAIL - export: " + exportError.toStdString());
+          ok = false;
+        } else {
+          std::vector<std::uint8_t> bytes;
+          if (!akseq::play::readFileBytes(spcPath.string(), bytes) ||
+              bytes.size() != akseq::codec::snes::kSpcSnapshotSize) {
+            out.push_back("convert consolidate: FAIL - the written file is not a complete .spc");
+            ok = false;
+          } else {
+            auto decodedSequence = akseq::codec::snes::decodeSpcToFf7(bytes);
+            const akseq::codec::akao::Sequence* playingSequence = playback_.playbackSequence();
+            const akseq::codec::akao::Sequence& played =
+                playingSequence != nullptr ? *playingSequence : seq_;
+            const int playedNotes = countNotes(played, static_cast<std::size_t>(budget));
+            const int decodedNotes =
+                decodedSequence.ok() ? countNotes(decodedSequence.value, static_cast<std::size_t>(budget))
+                                     : -1;
+            out.push_back("convert consolidate: the exported spc re-decodes to " +
+                          std::to_string(decodedNotes) + " note(s); the consolidated model plays " +
+                          std::to_string(playedNotes) + " note(s)");
+            if (!decodedSequence.ok() || decodedNotes != playedNotes) {
+              out.push_back(
+                  "convert consolidate: FAIL - the consolidated export does not re-decode as played");
+              ok = false;
+            }
+          }
+        }
+      }
+    } else {
+      out.push_back("convert consolidate: the song already fits the target's " + std::to_string(budget) +
+                    " voice(s), so the option is not offered");
+    }
   }
   out.push_back(ok ? "convert: PASS" : "convert: FAIL");
   return out;

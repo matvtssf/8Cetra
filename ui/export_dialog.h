@@ -128,20 +128,23 @@ class ExportDialog : public QDialog {
   // registry - so it names exactly the encoders this build has. Meaningful only on the PSF tab; the
   // other formats ignore it (MIDI/WAV are not PSF containers).
 
-  // THE FORMAT THE FIRST TAB NAMES RIGHT NOW: "SPC" when the selected output driver is an FF4/FF5/FF6
+  // THE FORMAT THE FIRST TAB NAMES RIGHT NOW: "SPC" when the session's output driver is an FF4/FF5/FF6
   // (SNES S-DSP) writer, "PSF" for a PlayStation writer. Read back by the headless check so the label the
   // user sees is asserted directly instead of being inferred from the code that changes it.
   [[nodiscard]] QString formatTabText() const;
 
-  // CHECK SEAM: select an output driver by id through the REAL combo, i.e. through the same
-  // `currentIndexChanged` connection a user's click runs, and return the format tab text afterwards. The
-  // dynamic half of the retitling ("as the output-driver combo changes") cannot be photographed without
-  // clicking, so this drives the control itself. An unknown id changes nothing.
-  [[nodiscard]] QString selectOutputDriverForCheck(const QString& driverId);
+  // THE EXPORT USES THE DRIVER THE SESSION IS ALREADY IN; THE MODAL HAS NO DRIVER PICKER.
+  //
+  // The user's 2026-10-19 report: "in the export window 'Final Fantasy IV' has a drop down. Why is Music
+  // System and Output driver listed? that is an artifact I don't want there. The export of this song will be
+  // whatever driver is currently loaded." So the PSF tab carries one row - the Music system the loaded
+  // driver belongs to - and no combo: `outputDriverId()` is the id the dialog was constructed with (the
+  // session's target), not a user choice. This accessor exists for the check that asserts the control is
+  // GONE, because a removed widget is otherwise invisible to a text report.
+  [[nodiscard]] bool hasOutputDriverControlForCheck() const;
 
   // THE TEXT THE "MUSIC SYSTEM" ROW CURRENTLY SHOWS. It must name the writer the dialog would dispatch to
-  // (an FF7 song converted under FF4 shows the FF4 system), so the headless check asserts the row rather
-  // than inferring it from the combo.
+  // (an FF7 song converted under FF4 shows the FF4 system).
   [[nodiscard]] QString systemTextForCheck() const;
 
   // CHECK SEAM: whether OK currently allows an export. 8Cetra supplies the driver base for every SPC
@@ -173,7 +176,9 @@ class ExportDialog : public QDialog {
   QLineEdit* artist_ = nullptr;
   QLineEdit* comment_ = nullptr;
   QLabel* system_ = nullptr;
-  QComboBox* outputDriver_ = nullptr;
+  // NO DRIVER COMBO: the export writes with the session's loaded driver (the user's 2026-10-19 report). The
+  // id is kept so the format labels and the summary can still name the writer.
+  QString outputDriverId_;
   QPushButton* okButton_ = nullptr;  // the OK button the (removed) base row used to gate
   QCheckBox* includeSf2_ = nullptr;
   QSpinBox* length_ = nullptr;

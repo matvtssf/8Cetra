@@ -150,6 +150,12 @@ SongDrumBankResult appendKit(const AkaoBank& source, const KitTable& kit, int ki
   // exist because the bake maps `noteKey - 24` straight onto the row index; it copies the nearest used
   // record's articulation so the position is occupied. Both facts are reported.
   std::array<std::size_t, kDrumRecords> sourceArticulation{};
+  // THE KEY EACH ROW'S BAKED NOTES MUST CARRY. The Player plays a drum record at
+  // `pitchFor(relUnityKey, articulation)` (player.cpp:2647), not at the articulation's own unity key, so a
+  // baked drum note that carried `articulation.unityKey` would play every drum at its sample's natural rate -
+  // measured on 999 Unused, where hi-hats came out as tom-high/rsnare. `relUnityKey == 0` means "no record
+  // pitch", for which the Player substitutes 60 (player.cpp:2647's own ternary).
+  std::array<int, kDrumRecords> drumKey{};
   std::size_t usedRecords = 0;
   for (int k = 0; k < kDrumRecords; ++k) {
     if (kit.records[static_cast<std::size_t>(k)].used) ++usedRecords;
@@ -170,6 +176,8 @@ SongDrumBankResult appendKit(const AkaoBank& source, const KitTable& kit, int ki
         return result;
       }
       sourceArticulation[static_cast<std::size_t>(k)] = record.articulation;
+      drumKey[static_cast<std::size_t>(k)] =
+          record.relUnityKey != 0 ? static_cast<int>(record.relUnityKey) : 60;
       continue;
     }
     // Nearest used record, backwards first then forwards, so the choice is deterministic and stated.
@@ -184,6 +192,9 @@ SongDrumBankResult appendKit(const AkaoBank& source, const KitTable& kit, int ki
     }
     sourceArticulation[static_cast<std::size_t>(k)] =
         nearest >= 0 ? sourceArticulation[static_cast<std::size_t>(nearest)] : 0;
+    // The position's key follows the record whose articulation it borrows, so an unused slot that a song
+    // nonetheless hits plays at that neighbour's record pitch rather than at a guessed one.
+    drumKey[static_cast<std::size_t>(k)] = nearest >= 0 ? drumKey[static_cast<std::size_t>(nearest)] : 60;
   }
 
   // ---- APPEND THE TWELVE ROWS, IN KIT RECORD ORDER ----------------------------------------------------
@@ -194,6 +205,7 @@ SongDrumBankResult appendKit(const AkaoBank& source, const KitTable& kit, int ki
     // `upload` still supplies the bytes once and the appended row reads them where they already are;
     // nothing is duplicated in SPU RAM.
     AkaoArticulation row = source.articulations[sourceArticulation[static_cast<std::size_t>(k)]];
+    row.drumUnityKey = drumKey[static_cast<std::size_t>(k)];
     copy.articulations.push_back(std::move(row));
     copy.articulationNames.resize(copy.articulations.size());
     copy.articulationNames.back() = kSongDrumRowNames[k];
@@ -241,6 +253,16 @@ SongDrumBankResult appendKit(const AkaoBank& source, const KitTable& kit, int ki
   result.diagnostics.push_back(
       std::string("song drum bank rows, kit-record order: ") + rowNamesText() +
       "; every one is classified Drum by config::inferInstrumentKindFromName (the bake's row-finding rule)");
+  {
+    std::string rows;
+    for (int k = 0; k < kDrumRecords; ++k) {
+      if (!rows.empty()) rows += ", ";
+      rows += dec(static_cast<std::size_t>(k)) + " " + kSongDrumRowNames[k] + " <- articulation " +
+              dec(sourceArticulation[static_cast<std::size_t>(k)]) + " at record key " +
+              dec(static_cast<std::size_t>(drumKey[static_cast<std::size_t>(k)]));
+    }
+    result.diagnostics.push_back("song drum bank rows (source articulation, kit-record key): " + rows);
+  }
 
   const std::size_t unusedRecords = static_cast<std::size_t>(kDrumRecords) - usedRecords;
   if (unusedRecords > 0) {
@@ -269,6 +291,11 @@ SongDrumBankResult appendKit(const AkaoBank& source, const KitTable& kit, int ki
 
   result.bank = std::make_shared<const AkaoBank>(std::move(copy));
   result.appendedArticulations = static_cast<int>(appended);
+  for (int k = 0; k < kDrumRecords; ++k) {
+    result.recordArticulations[static_cast<std::size_t>(k)] =
+        static_cast<int>(sourceArticulation[static_cast<std::size_t>(k)]);
+    result.recordKeys[static_cast<std::size_t>(k)] = drumKey[static_cast<std::size_t>(k)];
+  }
   result.kitsFound = kitsFound;
   result.firstKitOnly = kitsFound > 1;
   result.error.clear();

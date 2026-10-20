@@ -357,7 +357,53 @@ void determinism() {
                    a.controlEventsDropped == b.controlEventsDropped;
   }
   check(perTrackSame, "the per-source-track report entries agree");
+  check(first.programChangesInserted == second.programChangesInserted,
+        "the inserted program changes agree");
   check(!first.diagnostics.empty(), "the report carries its diagnostics");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// [6] THE MERGED NOTE KEEPS ITS OWN INSTRUMENT (the user's consolidated-export report, 2026-10-19)
+// ---------------------------------------------------------------------------------------------------
+//
+// VGMTrans measured the defect on the real export: 48 piano notes merged onto the flute/strings tracks had
+// been written with NO `$DB` program change, so on the FF4 driver they sounded with the destination's
+// instrument. A merged note must be preceded by the program its OWN track was sounding, and the
+// destination's program must come back before the destination's next note.
+void programsTravel() {
+  std::printf("[6] a merged note carries its source program, and the destination restores its own\n");
+  const std::uint8_t kProgram = 0xA1;
+  const Sequence source = makeSequence({
+      makeTrack({makeControl(kProgram, "ProgramChange", Category::Control, 0, 0),
+                 makeNote(30, 10, 60), makeEnd(40)}),
+      makeTrack({makeNote(0, 100, 61), makeEnd(100)}),
+      makeTrack({makeControl(kProgram, "ProgramChange", Category::Control, 0, 12),
+                 makeNote(0, 10, 70), makeNote(20, 5, 72), makeEnd(30)}),
+  });
+  ConsolidateReport report;
+  const Sequence result = consolidateTracks(source, /*maxTracks=*/2, &report);
+
+  std::vector<std::pair<std::int32_t, int>> programs;
+  std::vector<std::pair<std::int32_t, int>> soundingProgramByNote;
+  int current = -1;
+  for (const Event& event : result.tracks[0].events) {
+    if (event.category == Category::Control && event.opcode == kProgram) {
+      programs.emplace_back(event.tick, event.raw[0]);
+      current = event.raw[0];
+    }
+    if (event.category == Category::Note) soundingProgramByNote.emplace_back(event.tick, current);
+  }
+check(programs == std::vector<std::pair<std::int32_t, int>>{{0, 0}, {0, 12}, {30, 0}},
+        "the stream states A1 0 (destination), A1 12 (merged), then restores A1 0 before the destination's "
+        "next note");
+  check(soundingProgramByNote ==
+            std::vector<std::pair<std::int32_t, int>>{{0, 12}, {20, 12}, {30, 0}},
+        "each note sounds with the program its own track had (12 from the source, 0 for the destination)");
+  check(report.programChangesInserted == 2, "two program changes were inserted (source handoff + restore)");
+  check(report.perSourceTrack[2].programChangesInserted == 1,
+        "only the source track's first note needed its program written; the second inherited it");
+  check(report.perSourceTrack[2].controlEventsCopied >= 1,
+        "the source's program change is counted as carried, not dropped");
 }
 
 }  // namespace
@@ -367,9 +413,12 @@ int main() {
   negativeControl();
   overlapRule();
   controlRule();
+  programsTravel();
   tiesSurvive();
   determinism();
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
+
+

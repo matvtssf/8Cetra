@@ -47,6 +47,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -73,6 +74,12 @@ struct SongDrumBankResult {
   // True when the sequence carries more than one distinct kit: only the first was appended, because the
   // target bake addresses kit records positionally (record = note key - 24) and cannot distinguish kits.
   bool firstKitOnly = false;
+  // THE TWELVE RECORDS' SOURCE ARTICULATIONS AND THE KEYS THEIR BAKED NOTES MUST CARRY, in kit-record order.
+  // `recordKeys[k]` is the record's `relUnityKey` (`0` becomes the Player's 60) - the key the Player would
+  // have played that drum at (player.cpp:2647), and therefore the key the target bake must emit. A check can
+  // compare the baked model against this instead of re-parsing the image.
+  std::array<int, 12> recordArticulations{};
+  std::array<int, 12> recordKeys{};
   std::vector<std::string> diagnostics;
   // EMPTY on success. A song that needs no kit (no 0xEC anywhere) is still a success: the bank is returned
   // unchanged and the diagnostics say so.

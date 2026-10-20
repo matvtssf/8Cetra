@@ -57,6 +57,14 @@ struct AkaoArticulation {
   std::array<std::uint8_t, 8> adsrFields{};
   int unityKey = 72;           // the key that plays the sample at its natural rate
   int fineTuneCents = 0;       // residual tuning, in cents
+  // THE KEY A PERCUSSION ROW'S NOTES MUST CARRY, or -1 for an ordinary articulation. A VERSION_1_0 drum kit
+  // record has its OWN `relUnityKey` (player.cpp:347-352, 2647): the Player plays that drum at
+  // `pitchFor(relUnityKey, articulation)`, NOT at the articulation's unity key. When the drum kit is baked
+  // into ordinary program+note events the note must carry the record's key or the drum sounds at the wrong
+  // pitch - measured 2026-10-19 on FF7 999 Unused, where a track of hi-hats (ohh/chh) was heard as
+  // tom-high/rsnare because every row played at its sample's natural rate instead of the record's. Only
+  // `play::buildSongDrumBank` sets this, on the twelve appended kit rows.
+  std::int32_t drumUnityKey = -1;
   // THE BYTES THIS SAMPLE OCCUPIES IN ITS SOURCE IMAGE: the BRR size a Super Famicom bank row was read from
   // (0 for samples that did not come from a cartridge/snapshot, e.g. synthesized banks). The player never reads
   // it; the ARAM meter does, and that is the user's rule of 2026-10-19 - an imported SNES song's memory figure

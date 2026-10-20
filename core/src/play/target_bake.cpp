@@ -472,14 +472,18 @@ DrumBakeResult bakeDrumModeAsSequence(codec::akao::Sequence& baked, const AkaoBa
         ++result.hitsUnmapped;
         continue;
       }
-      // ProgramChange to the percussion row, then the hit as an ordinary note at the sample's own pitch.
-      // The model's drum key is NOT a pitch (it selects a kit record), so the articulation's unity key is
-      // the right note number.
+      // ProgramChange to the percussion row, then the hit as an ordinary note at the pitch the SOURCE PLAYER
+      // would have used. A drum kit record's `relUnityKey` is what the Player feeds to `pitchFor` for that
+      // drum (player.cpp:2647); the articulation's own unity key is the sample's natural rate, which is a
+      // DIFFERENT pitch. `buildSongDrumBank` carries the record's key on the appended row. Measured
+      // 2026-10-19 on FF7 999 Unused: using the articulation's unity key made a hi-hat figure (ohh/chh)
+      // sound like tom-high/rsnare.
       emitProgramChange(event.tick, program);
       const std::size_t articulation = row.articulation;
       int unityKey = event.key;
       if (bank != nullptr && articulation < bank->articulations.size()) {
-        unityKey = bank->articulations[articulation].unityKey;
+        const AkaoArticulation& drumRow = bank->articulations[articulation];
+        unityKey = drumRow.drumUnityKey >= 0 ? static_cast<int>(drumRow.drumUnityKey) : drumRow.unityKey;
       }
       const int lengthIndex = event.opcode % 11;
       event.opcode = noteOpcodeFor(unityKey, lengthIndex);

@@ -118,14 +118,25 @@ struct OwnEvent {
 
 // ONE DESTINATION TRACK while the merge runs: what it has already been asked to sound, the events its own
 // stream keeps, and which per-voice parameters it already writes (the header's conflict rule).
+struct PlacedEvent {
+  Event event;
+  // THE INSTRUMENT THE NOTE MUST SOUND WITH when it was written on its own (source) track; -1 = leave the
+  // destination's current program alone. Read at rebuild time and turned into a 0xA1 immediately before the
+  // note when it differs from the voice's current program (see the diagnosis on `ConsolidateReport`).
+  int program = -1;
+  // Index into `report.perSourceTrack` for a merged event, so the inserted program change is counted against
+  // the track that needed it; -1 for the destination's own events.
+  int sourceEntry = -1;
+};
+
 struct Destination {
   std::size_t track = 0;
   VoiceUse use;
-  std::vector<OwnEvent> own;     // its own events, terminator excluded, with their old indexes
-  std::vector<Event> incoming;   // notes/ties/controls placed here from source tracks
+  std::vector<OwnEvent> own;        // its own events, terminator excluded, with their old indexes
+  std::vector<PlacedEvent> incoming;  // notes/ties/controls placed here from source tracks
   std::set<std::uint8_t> controlOpcodes;  // parameters a source may NOT also write (the destination does)
   bool hadEnd = false;
-  Event end{};                   // the destination's own terminator, or a synthesised 0xA0
+  Event end{};                      // the destination's own terminator, or a synthesised 0xA0
 };
 
 // A note together with the ties that continue it, in the order the source stream wrote them. `span` is the
@@ -166,6 +177,46 @@ bool isControlFlow(const Event& event) noexcept {
   return event.category == Category::Loop || event.category == Category::Jump;
 }
 
+// THE INSTRUMENT A TRACK IS SOUNDING, as a timeline of its 0xA1 ProgramChange commands. Every decoder and
+// the bake treat one track as one voice, so a program change is a property of that voice; a note merged onto
+// another track must carry the program it had on its own, or it inherits the destination's instrument.
+struct ProgramTimeline {
+  std::vector<std::pair<std::int32_t, int>> changes;
+
+  [[nodiscard]] int at(std::int32_t tick) const {
+    if (changes.empty()) return -1;
+    auto it = std::upper_bound(changes.begin(), changes.end(), tick,
+                               [](std::int32_t value, const std::pair<std::int32_t, int>& change) {
+                                 return value < change.first;
+                               });
+    if (it == changes.begin()) return -1;  // before the track's first program change: nothing to carry
+    return std::prev(it)->second;
+  }
+};
+
+ProgramTimeline programsIn(const Track& track) {
+  ProgramTimeline timeline;
+  for (const Event& event : track.events) {
+    if (event.category == Category::Control && event.opcode == 0xA1) {
+      timeline.changes.emplace_back(event.tick, static_cast<int>(event.raw[0]));
+    }
+  }
+  return timeline;
+}
+
+Event makeProgramChange(std::int32_t tick, int program) {
+  Event change;
+  change.opcode = 0xA1;
+  change.category = Category::Control;
+  change.mnemonic = "ProgramChange";
+  change.tick = tick;
+  change.operandBytes = 1;
+  change.raw[0] = static_cast<std::uint8_t>(program);
+  change.operand = program;
+  change.signedOperand = program;
+  return change;
+}
+
 }  // namespace
 
 Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateReport* out) {
@@ -197,6 +248,7 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
   Sequence result = source;
   const std::size_t destinationCount = static_cast<std::size_t>(maxTracks);
   std::vector<Destination> destinations(destinationCount);
+  std::vector<ProgramTimeline> ownPrograms(destinationCount);
   report.perSourceTrack.reserve(source.tracks.size());
   std::set<EventKey> songLevelKeys;  // de-duplicated across the whole output; copied into destination 0
 
@@ -205,6 +257,7 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
     Destination& destination = destinations[d];
     destination.track = d;
     const Track& track = result.tracks[d];
+    ownPrograms[d] = programsIn(track);
     for (std::size_t i = 0; i < track.events.size(); ++i) {
       const Event& event = track.events[i];
       if (event.category == Category::End) {
@@ -242,6 +295,8 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
     TrackConsolidation entry;
     entry.track = static_cast<int>(s);
     int chosenDestination = -1;
+    const ProgramTimeline sourcePrograms = programsIn(track);
+    const int sourceEntry = static_cast<int>(report.perSourceTrack.size());
 
     for (std::size_t i = 0; i < track.events.size(); ++i) {
       const Event& event = track.events[i];
@@ -270,9 +325,12 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       }
       Destination& destination = destinations[static_cast<std::size_t>(best)];
       destination.use.occupy(start, end);
-      destination.incoming.push_back(group.events.front());
+      // THE NOTE CARRIES THE PROGRAM ITS OWN TRACK WAS SOUNDING. It cannot inherit the destination's: one
+      // voice, one instrument. The first event of the group is the note; its ties need no program.
+      destination.incoming.push_back(
+          PlacedEvent{group.events.front(), sourcePrograms.at(start), sourceEntry});
       for (std::size_t k = 1; k < group.events.size(); ++k) {
-        destination.incoming.push_back(group.events[k]);
+        destination.incoming.push_back(PlacedEvent{group.events[k], -1, sourceEntry});
         ++entry.tiesCopied;
       }
       ++entry.notesKept;
@@ -295,6 +353,11 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       if (isSongLevel(event)) {
         songLevelByTrack[s].push_back(event);
       } else if (isPerVoiceControl(event) || event.category == Category::Unknown) {
+        // PROGRAM CHANGES ARE NOT COPIED AS STREAM EVENTS. A source track's 0xA1 commands describe ITS part;
+        // copied wholesale they would also change the destination's own later notes. The merge instead emits
+        // one 0xA1 immediately before each merged note, from that note's own program timeline (step 4), and
+        // restores the destination's program before its next note. Counted there, against the source track.
+        if (event.opcode == 0xA1) continue;
         controlsByOpcode[s][event.opcode].push_back(event);
       }
     }
@@ -312,7 +375,7 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
     // track that only held the song's tempo therefore still contributes it after being merged away.
     for (const Event& event : songLevelByTrack[s]) {
       if (!songLevelKeys.insert(keyOf(event)).second) continue;  // already stated somewhere in the output
-      destinations[0].incoming.push_back(event);
+      destinations[0].incoming.push_back(PlacedEvent{event, -1, -1});
       ++entry.controlEventsCopied;
       ++report.controlEventsCopied;
     }
@@ -342,7 +405,7 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       std::set<std::int32_t> ticks;  // two writes to one parameter on one tick are one instruction
       for (const Event& event : events) {
         if (!ticks.insert(event.tick).second) continue;
-        destination.incoming.push_back(event);
+        destination.incoming.push_back(PlacedEvent{event, -1, -1});
         ++entry.controlEventsCopied;
         ++report.controlEventsCopied;
       }
@@ -355,18 +418,26 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
     Track& track = result.tracks[d];
 
     // The old event index of every own event, so the image-less model's index-valued loop bookkeeping can
-    // follow the insertions exactly as `normaliseInitialStateBlock`'s own remap does.
+    // follow the insertions exactly as `normaliseInitialStateBlock`'s own remap does. Filled during the walk
+    // BELOW, because the program-change insertions move every later index.
     std::vector<std::uint32_t> oldToNew(track.events.size(), 0);
     struct Orderable {
       Event event;
-      int ownIndex = -1;  // an index into `destination.own`, or -1 for a merged event
+      int program = -1;    // the instrument the note must sound with, or -1 for a non-note
+      int sourceEntry = -1;  // `report.perSourceTrack` entry for a merged event, else -1
+      int ownIndex = -1;     // an index into `destination.own`, or -1 for a merged event
     };
     std::vector<Orderable> combined;
     combined.reserve(destination.own.size() + destination.incoming.size());
     for (std::size_t i = 0; i < destination.own.size(); ++i) {
-      combined.push_back(Orderable{destination.own[i].event, static_cast<int>(i)});
+      const Event& event = destination.own[i].event;
+      const int program =
+          event.category == Category::Note ? ownPrograms[d].at(event.tick) : -1;
+      combined.push_back(Orderable{event, program, -1, static_cast<int>(i)});
     }
-    for (const Event& event : destination.incoming) combined.push_back(Orderable{event, -1});
+    for (const PlacedEvent& placed : destination.incoming) {
+      combined.push_back(Orderable{placed.event, placed.program, placed.sourceEntry, -1});
+    }
 
     // STABLE by tick: the destination's own events keep their order, and the merged events keep the order
     // they were placed in. A stable sort is what makes equal-tick clusters deterministic.
@@ -376,13 +447,32 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
                      });
 
     std::vector<Event> merged;
-    merged.reserve(combined.size() + 1);
-    for (std::size_t i = 0; i < combined.size(); ++i) {
-      if (combined[i].ownIndex >= 0) {
-        oldToNew[destination.own[static_cast<std::size_t>(combined[i].ownIndex)].oldIndex] =
-            static_cast<std::uint32_t>(i);
+    merged.reserve(combined.size() + 4);
+    // THE VOICE'S CURRENT PROGRAM, tracked through the emitted stream so a note can be preceded by the 0xA1
+    // it needs: a merged note carries its own track's instrument, and the destination's own notes restore
+    // the destination's instrument after a merged run.
+    int currentProgram = -1;
+    for (const Orderable& orderable : combined) {
+      const Event& event = orderable.event;
+      if (event.category == Category::Control && event.opcode == 0xA1) {
+        currentProgram = event.raw[0];
+      } else if (event.category == Category::Note && orderable.program >= 0 &&
+                 orderable.program != currentProgram) {
+        merged.push_back(makeProgramChange(event.tick, orderable.program));
+        currentProgram = orderable.program;
+        ++report.programChangesInserted;
+        if (orderable.sourceEntry >= 0 &&
+            static_cast<std::size_t>(orderable.sourceEntry) < report.perSourceTrack.size()) {
+          ++report.perSourceTrack[static_cast<std::size_t>(orderable.sourceEntry)].controlEventsCopied;
+          ++report.perSourceTrack[static_cast<std::size_t>(orderable.sourceEntry)].programChangesInserted;
+          ++report.controlEventsCopied;
+        }
       }
-      merged.push_back(combined[i].event);
+      if (orderable.ownIndex >= 0) {
+        oldToNew[destination.own[static_cast<std::size_t>(orderable.ownIndex)].oldIndex] =
+            static_cast<std::uint32_t>(merged.size());
+      }
+      merged.push_back(event);
     }
 
     // The old End's index maps to the appended terminator (the one event no own event stands for), so a
@@ -455,7 +545,9 @@ Sequence consolidateTracks(const Sequence& source, int maxTracks, ConsolidateRep
       std::to_string(report.tiesCopied) + " tie(s) carried; " +
       std::to_string(report.controlEventsCopied) + " control event(s) copied, " +
       std::to_string(report.controlEventsDropped) +
-      " dropped where the destination already writes that parameter or the marker cannot be transplanted");
+      " dropped where the destination already writes that parameter or the marker cannot be transplanted; " +
+      std::to_string(report.programChangesInserted) +
+      " program change(s) inserted so merged notes keep their own instrument");
   for (std::size_t t = static_cast<std::size_t>(maxTracks); t < report.perSourceTrack.size(); ++t) {
     const TrackConsolidation& entry = report.perSourceTrack[t];
     if (entry.notesDropped == 0) continue;

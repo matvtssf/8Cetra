@@ -94,6 +94,11 @@ struct TrackConsolidation {
   int tiesCopied = 0;         // tie events carried with the placed notes
   int controlEventsCopied = 0;
   int controlEventsDropped = 0;  // conflicting per-voice writes, plus every loop/jump event
+  // PROGRAM CHANGES WRITTEN FOR MERGED NOTES on this source track: a PSX track carries its instrument as a
+  // 0xA1 command on its own stream, and a note moved onto another track's voice would otherwise sound with
+  // the destination's instrument. Each insertion is counted here AND in `controlEventsCopied`, because the
+  // source track's program change was carried - just as an inserted command rather than a copied one.
+  int programChangesInserted = 0;
 };
 
 // THE WHOLE MERGE. `notesKept + notesDropped` equals the source's note count; `perSourceTrack` is one entry
@@ -108,6 +113,8 @@ struct ConsolidateReport {
   int tiesCopied = 0;
   int controlEventsCopied = 0;
   int controlEventsDropped = 0;
+  // PROGRAM CHANGES INSERTED SO MERGED NOTES KEEP THEIR OWN INSTRUMENT (see TrackConsolidation).
+  int programChangesInserted = 0;
   std::vector<TrackConsolidation> perSourceTrack;
   // Printable lines (ASCII, untranslated diagnostics like the importers' reports). Empty is the clean case.
   std::vector<std::string> diagnostics;

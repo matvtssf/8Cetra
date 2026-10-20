@@ -41,6 +41,7 @@
 #include "akseq/loc/loc.h"  // akseq::loc::Locale — the run-time language switch's parameter type
 #include "akseq/play/timeline_expand.h"  // the unrolled music timeline the timed panes draw
 
+#include <QFileInfo>
 #include <QMainWindow>
 
 #include <cstdint>
@@ -613,6 +614,23 @@ class MainWindow : public QMainWindow {
   // `.spc`'s embedded title) and the path remains the fallback for anything without one.
   [[nodiscard]] std::string currentSongLabel() const {
     return songDisplayTitle_.empty() ? songPath_.toStdString() : songDisplayTitle_;
+  }
+  // THE TITLE A PSF/SPC TAG CARRIES WHEN THE USER DID NOT TYPE ONE: the song's NAME, not the path it was
+  // opened from. A headless load has no display title, so `currentSongLabel()` is the whole path and the
+  // exported SPC's ID666 title became "C:/AI_Work/Akao_Sequencer/FF7PS" (measured by VGMTrans, which named
+  // its output files after it). A label that looks like a path is reduced to its stem - the same rule the
+  // Export dialog's default title follows - and a song-list label keeps its "[source] " prefix stripped
+  // later, exactly as before.
+  [[nodiscard]] QString exportTitleFallback() const {
+    QString label = QString::fromStdString(currentSongLabel());
+    if (label.startsWith(QLatin1Char('['))) {
+      const int close = label.indexOf(QStringLiteral("] "));
+      if (close > 0) label = label.mid(close + 2);
+    }
+    if (label.contains(QLatin1Char('/')) || label.contains(QLatin1Char('\\'))) {
+      label = QFileInfo(label).completeBaseName();
+    }
+    return label;
   }
   // Decode and load one song from the open ROM. With `autoMap` true the mapping modal is SKIPPED and the
   // scorer's own suggestions are used instead - which is both what a script needs and a useful
@@ -1568,6 +1586,16 @@ class MainWindow : public QMainWindow {
   //
   // Returns true when the converted bank is in force. `reason` names the caller for the summary line.
   bool convertLoadedSongToTarget(const char* reason);
+  // THE MAPPING MODAL'S CONSOLIDATION ANSWER, applied to the editing model before any bank is built or the
+  // Player reloaded. The user's 2026-10-19 report: an FF7 song with more tracks than the S-DSP's eight voices
+  // must offer "consolidate any tracks it can to 8 tracks then truncate the rest" ON THE MAPPING MODAL, not
+  // only in the export warning. Returns true when the track list changed; the status line uses the same
+  // `status.export.limit.consolidated` sentence the export modal uses, so the two cannot disagree.
+  bool applyTrackConsolidation(int budget, const char* reason);
+  // The consolidation budget a HEADLESS accept (`convertOriginalAnswer`) should use: the interactive modal
+  // reads its checkbox, and a script cannot click, so the check sets this before calling the same function.
+  // 0 = leave the track list alone.
+  int snesConsolidateBudgetForCheck_ = 0;
   // The FF7/FF8/FF9 bank the LOADED document carries, captured at load time (before any target-bank mapping
   // replaced the playback bank). Null for a song with no source sample set of its own.
   std::shared_ptr<const akseq::play::AkaoBank> loadedSourceBank_;
@@ -1578,6 +1606,15 @@ class MainWindow : public QMainWindow {
   std::string convertedBankSummary_;
   int convertedBankDrumRows_ = 0;
   bool sourceConvertActive_ = false;
+  // THE MAPPING MODAL'S CONSOLIDATION LINE, when the answer asked for one ("13 -> 8 track(s); N kept, M
+  // dropped"). Empty when no consolidation happened. Printed by `convertReport`, so the export report and
+  // the modal's answer describe the same track list.
+  std::string convertedConsolidationSummary_;
+  // THE KIT RECORDS THE CONVERTED BANK WAS BUILT FROM (source articulation and record key per row), copied
+  // out of `buildSongDrumBank` so the check can assert the baked drum notes carry the keys the native Player
+  // would have used - the user's "Track 5 alternates Tom high/rsnare when it should be ohh/chh" report.
+  std::array<int, 12> convertedDrumRecordKeys_{};
+  std::array<int, 12> convertedDrumRecordArticulations_{};
   // The playback window the document declared, kept so a reload (target change / Convert) preserves the
   // song's own end rather than silently looping the whole control flow.
   double loadedPlaybackSeconds_ = 0.0;
