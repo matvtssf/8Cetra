@@ -58,6 +58,10 @@ inline constexpr const char* kFf6RomTitle = "FINAL FANTASY 6";
 // image whose driver moved" are different problems with different answers.
 struct Ff6RomProbe {
   bool isFf6Rom = false;
+  // WHICH V4 DRIVER THIS IMAGE CARRIES. FF6 by default; `ChronoTrigger` when the ladder's position and
+  // the driver-relative table checks match CT's REARRANGED driver layout (docs/94). This is a fact about
+  // the bytes, established here once, and the decode and the converter both take it from the song.
+  Ff6Variant variant = Ff6Variant::FinalFantasy6;
   // TRUE WHEN THIS IS THE VERY IMAGE THE GENERATED TABLE DESCRIBES: all 77 of its headers are where the
   // table says, with the table's own window and addresses. Only then are the table's TITLES meaningful.
   bool tableMatches = false;

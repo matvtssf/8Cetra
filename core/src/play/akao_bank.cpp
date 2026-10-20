@@ -1510,6 +1510,13 @@ void accumulateError(std::span<const std::int16_t> reference, std::span<const st
 
 }  // namespace
 
+// THE AKAO SNES TUNING LAW, PUBLIC FORM. The internal one is `akaoSnesTuningFromWord` above and is what the
+// FF5 and FF6 builders call; this exposes the same law to the `.spc` slot banker (a snapshot's per-slot table
+// is the same format) and to tests, so there is one formula rather than two.
+void snesTuningKeyForWord(std::uint16_t tuningWord, int& unityKey, int& fineCents) noexcept {
+  akaoSnesTuningFromWord(tuningWord, unityKey, fineCents);
+}
+
 // AN S-DSP (ADSR1, ADSR2) PAIR TO THIS PROJECT'S EIGHT-FIELD FF7 ENVELOPE DESCRIPTOR.
 //
 // This was a lambda inside the FF5 builder, which is why the FF6 builder could not use it and reached for

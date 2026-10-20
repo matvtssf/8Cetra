@@ -120,6 +120,61 @@ inline constexpr std::uint32_t kFf6RomCommandLengths = kFf6DriverRomBase + kFf6C
 // "not located", so the reads are skipped rather than pointed at an unrelated stretch of the cartridge.
 inline constexpr std::uint32_t kFf6DriverBaseUnknown = 0;
 
+// =============================================================================================
+// THE V4 VARIANTS: FF6'S DRIVER AND CHRONO TRIGGER'S MODIFIED COPY OF IT
+// =============================================================================================
+//
+// Chrono Trigger (SNES, 1995) runs a driver that is a MODIFIED AKAO SNES V4: the same note ladder,
+// the same note/command split (divisor 14, index 12 = tie, index 13 = rest), the same pitch table,
+// and a command-length table that differs from FF6's in exactly four entries -- `$F9`..`$FD`, which
+// are different commands on CT. Its static tables sit at different offsets inside the driver image,
+// and its tempo law uses timer 0 `$2A` with a +20/256 operand scale.
+//
+// MEASURED (2026-10-19, this round; docs/94 records the commands and the fixtures):
+//
+//   CT ROM `Chrono Trigger (USA).sfc`: ladder at 0x74078, driver base 0x0724C5 == ARAM $0200,
+//        pitch table at base+0x1B6D, command lengths at base+0x13CC, and the driver's song-init
+//        immediate reads `e8 24 8d 20` (song base ARAM $2024) at ARAM $0C96/$0C99.
+//   CT `.spc` rips (92 files in `CTSNES/`): the same tables at the same driver-relative offsets; the
+//        driver is at ARAM $0200 and the song at ARAM $2000 (header) / $2024 (track region).
+//
+// WHY THIS IS A VARIANT AND NOT A SECOND DECODER. The walk, the note classes, the loop rules, the
+// slur/legato gates and the converter's 20-rule model are the V4 ones; only three facts differ
+// (table offsets, four command meanings, the timer). A second walk would be a second thing to keep
+// in step, which is exactly the class of defect docs/44 section 5A is about.
+enum class Ff6Variant : std::uint8_t {
+  // Final Fantasy VI's V4 (the reference driver this project's V4 model was measured on).
+  FinalFantasy6 = 0,
+  // Chrono Trigger's modified V4. Same notes, different tables and four different commands.
+  ChronoTrigger = 1,
+};
+
+// The CT driver's static-table offsets, relative to its ARAM load address ($0200). Measured, not
+// transcribed: every CT `.spc` in the tree carries the ladder at ARAM $1DB3, the pitch table at
+// $1D6D and the command-length table at $15CC, i.e. exactly these offsets from $0200.
+inline constexpr std::uint32_t kCtNoteLadderInDriver = 0x1BB3;
+inline constexpr std::uint32_t kCtPitchTableInDriver = 0x1B6D;
+inline constexpr std::uint32_t kCtCommandLengthsInDriver = 0x13CC;
+
+// How much of the driver image a CT decode may read: the last table byte is the ladder's end at
+// $0200+$1BB3+14 = $1DC1, and a CT snapshot's DSP directory begins at $1E00 -- so the driver image
+// window is $0200..$1E00 (0x1C00 bytes). Only used for bounds checks; the ARAM decode does not copy
+// the driver.
+inline constexpr std::uint32_t kCtDriverImageBytes = 0x1E00 - 0x0200;
+
+// THE CT DRIVER'S SONG BASE, from its own sequence-init immediate `e8 24 8d 20` (A = #$24,
+// Y = #$20 -> ARAM $2024). FF6's is $1C24; the difference is why the SPC reader cannot reuse
+// FF6's fixed $1C00 header address for a CT snapshot.
+inline constexpr std::uint16_t kCtSongAramBase = 0x2024;
+
+// Chrono Trigger's SPC700 timer-0 target. FF6's is $27 (36.8664 Hz); CT's driver starts timer 0
+// with $2A (8000/(256-$2A) = 37.3832 Hz) and scales the tempo operand by +20/256 inside the driver
+// (VGMTrans' `EVENT_TEMPO` branch for AKAOSNES_V4_CT). The two together are why a CT tempo operand
+// of 130 is 130.21 BPM rather than 130.21*(39/42): measured against VGMTrans on
+// `CTSNES/102 Chrono Trigger.spc`, whose MIDI says 130.21 BPM.
+inline constexpr double kCtTimer0Hz = 8000.0 / (256.0 - 0x2A);
+inline constexpr int kCtTempoOperandScaleNumerator = 0x14;  // newTempo += (newTempo * 0x14) >> 8
+
 // THE FF6 IMAGE'S OWN ADDRESSES ARE THE DERIVED ONES, and this is where a transcription error would be
 // caught: these are the numbers docs/49 section 2.1 records, written once, so moving a base without moving
 // a table cannot pass unnoticed.
@@ -186,6 +241,28 @@ enum class Ff6NoteClass : std::uint8_t {
 [[nodiscard]] std::span<const std::uint8_t> ff6DocumentedNoteLengths() noexcept;
 [[nodiscard]] std::span<const std::uint8_t> ff6DocumentedCommandLengths() noexcept;
 [[nodiscard]] std::span<const std::uint16_t> ff6DocumentedPitchTable() noexcept;
+
+// THE SAME TABLES FOR A VARIANT. The note ladder and pitch table are shared with FF6 (CT's are
+// byte-identical); ONLY the command-length table differs, in four entries. Measured from the CT
+// cartridge at ROM 0x73891 (driver base 0x724C5 + 0x13CC) and confirmed against all 92 CT `.spc`
+// rips in the tree, where it sits at ARAM $15CC.
+//
+//   FF6  `$F9` len 0, `$FA` len 0, `$FB` len 0, `$FC` len 2, `$FD` len 0
+//   CT   `$F9` len 1, `$FA` len 3, `$FB` len 0, `$FC` len 0, `$FD` len 1
+//
+// The command meanings that go with those widths are CT's own: `$F9` CPU-controlled SET VALUE (one
+// byte), `$FA` CPU-controlled conditional jump v2 (one selector byte + a u16 destination),
+// `$FB`/`$FC` percussion ON/OFF, `$FD` an alternate volume (one byte, masked to $7F). They are
+// registered in `ff6DocumentedCommandLengthsForVariant` and implemented in `ff6CommandNameForVariant`
+// and the decoder's command switch.
+[[nodiscard]] std::span<const std::uint8_t> ff6CtDocumentedCommandLengths() noexcept;
+[[nodiscard]] std::span<const std::uint8_t> ff6DocumentedCommandLengthsForVariant(
+    Ff6Variant variant) noexcept;
+
+// The mnemonic for an opcode under a variant. The four CT commands above carry CT's own names; every
+// other opcode is the FF6 name. Kept as one function so the decoder's diagnostic vocabulary cannot
+// disagree with the table it walked.
+[[nodiscard]] const char* ff6CommandNameForVariant(std::uint8_t opcode, Ff6Variant variant) noexcept;
 
 // --- the decoded FF6 side --------------------------------------------------------------------
 
@@ -356,6 +433,15 @@ struct Ff6Track {
   bool budgetExhausted = false;
   int cpuJumpSites = 0;
   std::vector<std::uint32_t> cpuJumpDestinations;
+
+  // CHRONO TRIGGER'S PERCUSSION MODE, as it stands at the end of the track. CT's `$FB`/`$FC` switch
+  // the driver's percussion interpretation on and off (VGMTrans' AKAOSNES_V4_CT map; FF6 has no such
+  // pair -- its `$FB` is IgnoreMasterVolume and its `$FC` is CpuControlledJump). While it is on, a
+  // note's key selects an entry of the driver's percussion table rather than a pitch on the current
+  // sample, so the notes are EVENTS and their `key` is not a pitch. The model carries that as
+  // `Track::voiceKind = Percussion`; the percussion TABLE itself is the "instrument definition" the
+  // user said they would write later, so this round records the mode and does not invent a mapping.
+  bool percussion = false;
 };
 
 struct Ff6Tables {
@@ -372,6 +458,11 @@ struct Ff6Tables {
 };
 
 struct Ff6Song {
+  // WHICH V4 DRIVER THIS SONG CAME FROM. FF6's by default; the decoder sets it from the variant it
+  // was asked for, and the converter reads it to pick the tempo law and the four CT command
+  // meanings. One field, because it is a property of the song the decode established -- not of an
+  // option the converter happens to be handed.
+  Ff6Variant variant = Ff6Variant::FinalFantasy6;
   // The ROM-side view, so a caller can say which song it holds without also holding the table.
   const Ff6RomSong* entry = nullptr;
   // THE DECODER'S EXECUTION COUNTER, one per song and shared by notes and commands, so a track's items can
@@ -452,7 +543,8 @@ struct Ff6AramImage {
 // driver's ROM copy was not located, and then the copy is skipped and the documented tables are used.
 [[nodiscard]] base::Result<Ff6AramImage> buildFf6AramImage(
     std::span<const std::uint8_t> rom, const Ff6RomSong& song,
-    std::uint32_t driverRomBase = kFf6DriverRomBase);
+    std::uint32_t driverRomBase = kFf6DriverRomBase,
+    Ff6Variant variant = Ff6Variant::FinalFantasy6);
 
 // --- decoding --------------------------------------------------------------------------------
 
@@ -466,6 +558,11 @@ struct Ff6DecodeOptions {
   // 2 = take first $FC gate (branches into Tier 2)
   // 3 = take first and second $FC gate (branches into Tier 3)
   int cpuJumpBranch = 0;
+  // WHICH V4 DRIVER THE BYTES CAME FROM. FF6's by default; a Chrono Trigger song needs this to be
+  // `ChronoTrigger`, which selects CT's command-length table and CT's four command meanings. The
+  // decoder records the variant on the `Ff6Song` it returns, so the converter cannot be handed the
+  // wrong law separately from the song.
+  Ff6Variant variant = Ff6Variant::FinalFantasy6;
 };
 
 // Decode one song from the ROM. The driver's own tables are read from the cartridge's copy when one has

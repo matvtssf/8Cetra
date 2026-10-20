@@ -65,6 +65,45 @@ std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
   return static_cast<std::uint16_t>(bytes[at] | (static_cast<std::uint16_t>(bytes[at + 1]) << 8));
 }
 
+// WHERE THE LADDER IS, or `npos`. One search, so the FF6 layout and the CT layout are derived from the
+// same found position instead of two searches that could disagree.
+[[nodiscard]] std::size_t noteLadderAt(std::span<const std::uint8_t> rom) {
+  if (rom.size() < kNoteLadder.size()) return std::string::npos;
+  const auto found = std::search(rom.begin(), rom.end(), kNoteLadder.begin(), kNoteLadder.end());
+  if (found == rom.end()) return std::string::npos;
+  return static_cast<std::size_t>(found - rom.begin());
+}
+
+// DO THIS IMAGE'S DRIVER TABLES SIT AT THE OFFSETS A VARIANT IMPLIES? The ladder's position fixes the
+// driver's base; each variant's command-length and pitch tables then have a known offset from it. This is
+// what turns "the ladder is here" into "the driver is this one", and it is measured content rather than
+// geometry alone: both tables are compared against their documented bytes.
+[[nodiscard]] bool variantTablesAt(std::span<const std::uint8_t> rom, std::size_t ladder,
+                                   Ff6Variant variant) {
+  namespace ct = akseq::codec::snes;
+  const std::uint32_t ladderInDriver =
+      variant == Ff6Variant::ChronoTrigger ? kCtNoteLadderInDriver : kFf6NoteLadderInDriver;
+  const std::uint32_t commandInDriver =
+      variant == Ff6Variant::ChronoTrigger ? kCtCommandLengthsInDriver : kFf6CommandLengthsInDriver;
+  const std::uint32_t pitchInDriver =
+      variant == Ff6Variant::ChronoTrigger ? kCtPitchTableInDriver : kFf6PitchTableInDriver;
+  if (ladder < ladderInDriver) return false;
+  const std::uint32_t base = static_cast<std::uint32_t>(ladder - ladderInDriver);
+  const std::span<const std::uint8_t> commands =
+      ff6DocumentedCommandLengthsForVariant(variant);
+  const std::span<const std::uint16_t> pitch = ff6DocumentedPitchTable();
+  if (static_cast<std::size_t>(base) + commandInDriver + commands.size() > rom.size()) return false;
+  if (static_cast<std::size_t>(base) + pitchInDriver + 2 * pitch.size() > rom.size()) return false;
+  if (!std::equal(commands.begin(), commands.end(),
+                  rom.begin() + static_cast<std::ptrdiff_t>(base + commandInDriver))) {
+    return false;
+  }
+  for (std::size_t i = 0; i < pitch.size(); ++i) {
+    if (readU16(rom, static_cast<std::size_t>(base) + pitchInDriver + 2 * i) != pitch[i]) return false;
+  }
+  return true;
+}
+
 // ONE CANDIDATE HEADER, tested exactly as the generated table's own provenance note records: the header
 // sits 0x24 bytes BEFORE the track region it describes, the window it is relative to is a bank base, every
 // one of the eight track pointers is either the end address (this format's NULL) or inside the span, and
@@ -127,10 +166,8 @@ std::vector<Ff6RomSong> scanV4Songs(std::span<const std::uint8_t> rom) {
 }  // namespace
 
 std::uint32_t findFf6DriverRomBase(std::span<const std::uint8_t> rom) {
-  if (rom.size() < kNoteLadder.size()) return kFf6DriverBaseUnknown;
-  const auto found = std::search(rom.begin(), rom.end(), kNoteLadder.begin(), kNoteLadder.end());
-  if (found == rom.end()) return kFf6DriverBaseUnknown;
-  const std::size_t at = static_cast<std::size_t>(found - rom.begin());
+  const std::size_t at = noteLadderAt(rom);
+  if (at == std::string::npos) return kFf6DriverBaseUnknown;
   if (at < kFf6NoteLadderInDriver) return kFf6DriverBaseUnknown;
   return static_cast<std::uint32_t>(at - kFf6NoteLadderInDriver);
 }
@@ -187,9 +224,34 @@ Ff6RomProbe probeFf6Rom(std::span<const std::uint8_t> rom) {
   // THE DRIVER'S OWN FINGERPRINT, searched for wherever it is. Finding it is what makes this a V4 image
   // this build can read: the decode needs the driver's static tables, and the ladder's position is how
   // they are located in an image that is not FF6.
-  p.driverRomBase = findFf6DriverRomBase(rom);
-  if (p.driverRomBase == kFf6DriverBaseUnknown) {
+  //
+  // AND WHICH V4 DRIVER IT IS, from the TABLES' POSITIONS AND CONTENT, not from the cartridge's name.
+  // FF6's driver keeps its pitch/command tables at +$158F/+$16F9 from the image base; Chrono Trigger's
+  // rearranged driver keeps them at +$1B6D/+$13CC (measured, docs/94). Testing the documented bytes at
+  // each candidate layout is what makes the answer a measurement: a false positive would need BOTH a
+  // 24-byte pitch table and a 60-byte command table to be where the other driver puts them. When neither
+  // layout matches, the old behaviour is kept -- base derived from FF6's offset, decode falls back to the
+  // documented FF6 tables -- so a foreign V4 cartridge that this build has no variant for still lists and
+  // decodes, with the tables it already fell back to.
+  const std::size_t ladder = noteLadderAt(rom);
+  if (ladder == std::string::npos) {
     p.reason = "the AKAO SNES V4 driver's note ladder is not in this image";
+    return p;
+  }
+  if (variantTablesAt(rom, ladder, Ff6Variant::ChronoTrigger)) {
+    p.variant = Ff6Variant::ChronoTrigger;
+    p.driverRomBase = static_cast<std::uint32_t>(ladder - kCtNoteLadderInDriver);
+  } else if (variantTablesAt(rom, ladder, Ff6Variant::FinalFantasy6)) {
+    p.variant = Ff6Variant::FinalFantasy6;
+    p.driverRomBase = static_cast<std::uint32_t>(ladder - kFf6NoteLadderInDriver);
+  } else if (ladder >= kFf6NoteLadderInDriver) {
+    p.variant = Ff6Variant::FinalFantasy6;
+    p.driverRomBase = static_cast<std::uint32_t>(ladder - kFf6NoteLadderInDriver);
+    p.reason = "the V4 note ladder is present at 0x" + hexAddress(static_cast<std::uint32_t>(ladder)) +
+               ", but neither the FF6 nor the Chrono Trigger driver's static tables are where their "
+               "layouts put them; the decode will use the documented FF6 tables";
+  } else {
+    p.reason = "the V4 note ladder is too near the start of the image to be a driver upload";
     return p;
   }
 
@@ -205,10 +267,13 @@ Ff6RomProbe probeFf6Rom(std::span<const std::uint8_t> rom) {
 
   p.isFf6Rom = true;
   p.tableMatches = ff6ImageIsTheGeneratedTable(rom);
+  const std::string variantName = p.variant == Ff6Variant::ChronoTrigger ? "Chrono Trigger's modified V4"
+                                                                          : "the AKAO SNES V4";
   p.reason = p.tableMatches
                  ? "the generated FF6 song table describes this image: " +
                        std::to_string(kFf6RomSongCount) + " songs at their proven offsets"
-                 : "the AKAO SNES V4 driver is present and " + std::to_string(songs.size()) +
+                 : std::string(variantName) + " driver is present at 0x" +
+                       hexAddress(p.driverRomBase) + " and " + std::to_string(songs.size()) +
                        " song header(s) were found by the format's own predicate";
   return p;
 }
@@ -262,6 +327,8 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
   }
   Ff6DecodeOptions decodeOptions;
   decodeOptions.cpuJumpBranch = options.cpuJumpBranch;
+  // THE VARIANT THE PROBE ESTABLISHED, so the walk uses the right command table and opcode meanings.
+  decodeOptions.variant = probe.variant;
   auto decoded = decodeFf6RomSong(rom, song, decodeOptions, probe.driverRomBase);
   if (!decoded.ok()) {
     return failed<akseq::codec::akao::Sequence>(decoded.error.code, decoded.error.detail);
@@ -276,7 +343,12 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
   // AND THE SONG'S OWN ORDINAL, which keys the per-song tables (`ff6_slot_map_generated.h`): the slot map
   // the bank builder uses AND the cartridge's per-program envelope, which the converter emits at each
   // program change. Without it a program change carried no ADSR at all.
-  effective.songOrdinal = static_cast<int>(songIndex);
+  //
+  // A CT SONG HAS NO ROW IN THAT TABLE. `kFf6SlotMap` is FF6's per-song sample-slot table, measured from
+  // FF6's cartridges; an index into it would name an FF6 song's slots for a Chrono Trigger song. The
+  // converter treats -1 as "no per-song envelope" -- CT's per-program envelopes are runtime state anyway
+  // -- so the variant clears it rather than borrowing FF6's.
+  effective.songOrdinal = probe.variant == Ff6Variant::ChronoTrigger ? -1 : static_cast<int>(songIndex);
   return convertFf6SongToFf7(decoded.value, effective);
 }
 

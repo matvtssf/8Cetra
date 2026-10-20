@@ -10691,6 +10691,25 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   }
   const akseq::codec::snes::SpcFile& spc = loaded.value;
 
+  // ---- A V4 SNAPSHOT: FINAL FANTASY VI'S DRIVER, OR CHRONO TRIGGER'S MODIFIED COPY ------------------
+  //
+  // The user, 2026-10-19: Chrono Trigger "must be using a weird modified version of the Akao driver from
+  // FF6 because it can't open the samples properly. Please get Chrono Trigger opened." The `.spc` route
+  // used to stop here: it knew FF4 and FF5 only, and every CT rip was refused with "does not look like an
+  // FF4 or FF5 sound snapshot". The driver itself is now read (docs/94): CT's driver is a rearranged AKAO
+  // SNES V4 whose note ladder, note/command split and pitch table are the V4 ones, whose command-length
+  // table differs in four entries ($F9..$FD), and whose tempo law is its own. `probeFf6SpcAram` tells the
+  // two V4 variants apart by their tables' positions and content -- never by the ID666 title.
+  //
+  // FF6's own snapshots take the same branch: one V4 reader, two variants, exactly like the decoder.
+  {
+    const akseq::codec::snes::Ff6AramProbe v4 = akseq::codec::snes::probeFf6SpcAram(spc.aram);
+    if (v4.isFf6) {
+      return openV4Spc(bytes, error, label.isEmpty() ? QString::fromStdString(spc.title) : label,
+                       fromRom);
+    }
+  }
+
   // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
   //
   // The extension cannot answer this: `.spc` is a CONTAINER, and the same container holds FF4's music and
@@ -11274,6 +11293,150 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   return true;
 }
 
+// =====================================================================================================
+// THE V4 `.spc` ROUTE: FINAL FANTASY VI'S DRIVER AND CHRONO TRIGGER'S MODIFIED COPY
+// =====================================================================================================
+//
+// WHY THIS EXISTS rather than a branch inside the FF5 code below: the two routes share only the SPC
+// container. FF5's import decodes an FF5 stream with the V3 converter and builds FF5's per-game bank from
+// the cartridge's library; this one decodes a V4 stream with the V4 converter (whose variant the probe
+// chose) and builds a bank from the SNAPSHOT's own DSP directory. Neither step has an FF5 counterpart, and
+// forcing them through the FF5 path is the kind of branch-on-game the shell has already paid for.
+//
+// THE BANK IS BUILT BEFORE THE CONVERSION, and that order is load-bearing: the converter's
+// `replaceSoundbank` decides whether the sequence keeps the source's SRCN numbers, and `$DC`'s operand in
+// V4 IS the S-DSP slot -- so the slot-keyed bank's `PROGRAM == SLOT` map is what makes the sample the
+// sequence asks for the sample that plays. Building the bank afterwards would mean converting against one
+// bank and playing another.
+bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                           bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  const auto loaded = snes::loadSpc(bytes);
+  if (!loaded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("SPC: %1").arg(QString::fromStdString(loaded.error.detail));
+    }
+    return false;
+  }
+  const snes::SpcFile& spc = loaded.value;
+  const snes::Ff6AramProbe probe = snes::probeFf6SpcAram(spc.aram);
+  if (!probe.isFf6) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1 is not an FF6 or Chrono Trigger sound snapshot (%2)")
+                   .arg(label, QString::fromStdString(probe.reason));
+    }
+    return false;
+  }
+  const bool chronoTrigger = probe.variant == snes::Ff6Variant::ChronoTrigger;
+  const std::string variantName =
+      chronoTrigger ? std::string("Chrono Trigger (SNES AKAO V4-CT)") : std::string("Final Fantasy VI (SNES AKAO V4)");
+
+  // ---- THE BANK: THE SNAPSHOT'S OWN SAMPLES, KEYED BY THE SLOT THE SEQUENCE NAMES -------------------
+  //
+  // The slot-keyed builder falls back to the address-ordered auto bank if it cannot tie every sample to a
+  // DIR slot; that fallback still plays the game's samples but loses PROGRAM == SLOT, so it says so in
+  // `snesBankDetail_` rather than being silently equivalent.
+  std::string bankDetail;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildSnesSpcSlotBankForImport(bytes, &bankDetail);
+  bool slotKeyed = bank != nullptr;
+  if (bank == nullptr) {
+    std::string autoDetail;
+    bank = akseq::play::buildSnesAutoBankForImport({}, bytes, &autoDetail);
+    if (bank != nullptr) {
+      bankDetail = autoDetail +
+                   "; NOTE: the slot-keyed map could not be built from this directory, so PROGRAM == SLOT "
+                   "does NOT hold and a program may select a sample that is not the one the sequence means";
+    } else {
+      bankDetail = autoDetail;
+    }
+  }
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+
+  // ---- THE FF7 HOST IMAGE, the same resolution order as the FF5 route --------------------------------
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto chain = akseq::psf::loadChain(defaultPsf);
+      if (chain.ok()) {
+        auto prog = akseq::psf::flatten(chain.value);
+        if (prog.ok()) flattened_ = prog.value.image;
+      }
+    }
+  }
+
+  // ---- THE DECODE AND THE CONVERSION, one call through the variant-aware reader -----------------------
+  const std::string title = label.isEmpty() ? spc.title : label.toStdString();
+  auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+  if (!snapshot.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("SPC: %1").arg(QString::fromStdString(snapshot.error.detail));
+    }
+    return false;
+  }
+  snes::Ff6ConvertOptions options{};
+  // KEEP THE SOURCE'S SRCN NUMBERS. The slot-keyed bank is keyed by them, so this is the same decision as
+  // "Replace Soundbank" and it is made here because this route has no mapping modal: there is nothing to
+  // translate, the song's own samples ARE the answer. The CT/FF6 variant's per-slot tuning is already in
+  // the bank.
+  options.replaceSoundbank = replaceSnesBank_;
+  auto converted = snes::decodeFf6SpcToFf7(snapshot.value, options);
+  if (!converted.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1 decode: %2")
+                   .arg(QString::fromStdString(variantName),
+                        QString::fromStdString(converted.error.detail));
+    }
+    return false;
+  }
+  seq_ = std::move(converted.value);
+
+  // THIS SONG IS ITS OWN MUSIC SYSTEM: no translation modal, and the output target is the V4 family's own
+  // writer when the session offers one. `driverId_` is "ff6" because the registry's V4 row is the one this
+  // build plays through; the VARIANT is carried by the decode diagnostics and the bank label.
+  driverId_ = "ff6";
+  snesMappingDecision_ = std::string("skipped: ") + variantName +
+                         " -> FF6 needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = slotKeyed ? "game sample bank (slot-keyed, " : "game sample bank (auto, ";
+    bankLabel += std::to_string(bank->articulationCount()) + " articulation" +
+                 (bank->articulationCount() == 1 ? "" : "s") + ")";
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  refreshFromModel();
+
+  // THE LOADED SNAPSHOT IS THE DOCUMENT the hex viewer and a future exporter read.
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = "ff6";
+  sourceSpcFromRom_ = fromRom;
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  setLoadedDocument(bytes, label.isEmpty() ? QString::fromStdString(spc.title) : label, "spc");
+  hexSequenceMatchesImage_ = false;
+  return true;
+}
+
 std::vector<std::string> MainWindow::spcImportReport() const {
   std::vector<std::string> out;
   out.push_back("spc-label: " + songPath_.toStdString());
@@ -11296,6 +11459,9 @@ std::vector<std::string> MainWindow::spcImportReport() const {
   // THE CONVERTER'S OWN DIAGNOSTICS, carried through, so a script sees the same drops and folds the
   // conversion counted rather than only its note totals.
   for (const std::string& d : seq_.diagnostics) out.push_back("spc-diag: " + d);
+  // THE BANK, for the V4 route: a script cannot hear the samples, so which bank was built and what it
+  // maps is the only printable evidence that "the samples opened" rather than "the FF7 bank played".
+  if (!snesBankDetail_.empty()) out.push_back("spc-bank: " + snesBankDetail_);
   // AND WHETHER THE MAPPING MODAL WAS ASKED. A same-system import (FF5 -> ff5) must NOT ask — the user's
   // 2026-10-18 report — and a suppressed modal leaves no other trace, so the decision is printed.
   out.push_back("spc-mapping: " + snesMappingDecision_);
@@ -12651,7 +12817,12 @@ std::vector<std::string> MainWindow::snesImportReport() const {
   {
     int truncatedTracks = 0;
     for (const std::string& d : seq_.diagnostics) {
-      if (d.find("CpuControlledJump") != std::string::npos) ++truncatedTracks;
+      // THE DECODER'S OWN SENTENCE, not a word that happens to appear in it. This used to match any line
+      // containing "CpuControlledJump", and Chrono Trigger's `$FA CpuControlledJumpV2` tally contains that
+      // word while meaning the opposite -- the track CONTINUES linearly -- so a CT song reported truncated
+      // gates that do not exist. The FF6 decoder writes "stopped at an $FC CpuControlledJump at ROM ...";
+      // matching that phrase keeps the count measuring what it claims to.
+      if (d.find("stopped at an $FC CpuControlledJump") != std::string::npos) ++truncatedTracks;
     }
     std::snprintf(buf, sizeof(buf),
                   "snes-import-note: %d track(s) stop at a game-controlled gate%s", truncatedTracks,

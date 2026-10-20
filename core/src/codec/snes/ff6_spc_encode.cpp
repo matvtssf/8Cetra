@@ -217,42 +217,172 @@ struct Ff6StartStatePatch {
 }
 
 // THE DRIVER'S THREE STATIC TABLES, checked against the documented values. A ladder that is present
-// but whose command-length/pitch tables are NOT at the addresses the ladder implies is not the driver
+// but whose command-length/pitch tables are NOT at the addresses the ladder implies is not a driver
 // this build knows how to read: the ladder's position fixes the driver's base, and every table's
-// address is `base + (aram - $0200)` (docs/49 section 2.1). The three checks together are what makes
-// "I found the ladder" into "I found the driver".
-bool driverTablesMatch(std::span<const std::uint8_t> aram, std::uint32_t base,
+// address is `base + (aram - $0200)` (docs/49 section 2.1). The checks together are what makes
+// "I found the ladder" into "I found THIS driver".
+//
+// THE OFFSETS DEPEND ON THE VARIANT. FF6's driver keeps its pitch/command tables at +$158F/+$16F9 from
+// the image base; Chrono Trigger's rearranged copy keeps them at +$1B6D/+$13CC (measured, docs/94). So
+// the same ladder can belong to either, and what decides is which layout's documented CONTENT is where
+// that layout says it should be.
+bool driverTablesMatch(std::span<const std::uint8_t> aram, std::uint32_t base, Ff6Variant variant,
                        std::string* reason) {
-  const auto ladder = ff6DocumentedNoteLengths();
-  const auto commandLengths = ff6DocumentedCommandLengths();
+  const auto commandLengths = ff6DocumentedCommandLengthsForVariant(variant);
   const auto pitchTable = ff6DocumentedPitchTable();
-  if (base + kFf6DriverImageBytes > aram.size()) {
+  const bool ct = variant == Ff6Variant::ChronoTrigger;
+  const std::uint32_t ladderInDriver = ct ? kCtNoteLadderInDriver : kFf6NoteLadderInDriver;
+  const std::uint32_t commandInDriver = ct ? kCtCommandLengthsInDriver : kFf6CommandLengthsInDriver;
+  const std::uint32_t pitchInDriver = ct ? kCtPitchTableInDriver : kFf6PitchTableInDriver;
+  const std::uint32_t imageBytes = ct ? kCtDriverImageBytes : kFf6DriverImageBytes;
+  if (base + imageBytes > aram.size()) {
     if (reason != nullptr) *reason = "the ladder is too near the end of ARAM to be the driver image";
     return false;
   }
-  const std::uint32_t commandAt = base + kFf6CommandLengthsInDriver;
+  const std::uint32_t commandAt = base + commandInDriver;
   if (!bytesEqual(aram, commandAt, commandLengths)) {
     if (reason != nullptr) {
-      *reason = "the V4 note ladder is at ARAM $" + hex16(base + kFf6NoteLadderInDriver) +
-                ", but the command-length table is not at $" + hex16(commandAt) +
-                " -- this is not the FF6 (V4) driver";
+      *reason = "the V4 note ladder is at ARAM $" + hex16(base + ladderInDriver) +
+                ", but the " + (ct ? std::string("Chrono Trigger") : std::string("FF6")) +
+                " command-length table is not at $" + hex16(commandAt) +
+                " -- this is not " + (ct ? "the Chrono Trigger (V4-CT) driver" : "the FF6 (V4) driver");
     }
     return false;
   }
-  const std::uint32_t pitchAt = base + kFf6PitchTableInDriver;
+  const std::uint32_t pitchAt = base + pitchInDriver;
   std::array<std::uint8_t, 24> pitchBytes{};
   for (std::size_t i = 0; i < pitchTable.size(); ++i) {
     writeU16(pitchBytes, 2 * i, pitchTable[i]);
   }
   if (!bytesEqual(aram, pitchAt, pitchBytes)) {
     if (reason != nullptr) {
-      *reason = "the V4 note ladder is at ARAM $" + hex16(base + kFf6NoteLadderInDriver) +
-                ", but the pitch table is not at $" + hex16(pitchAt) +
-                " -- this is not the FF6 (V4) driver";
+      *reason = "the V4 note ladder is at ARAM $" + hex16(base + ladderInDriver) +
+                ", but the " + (ct ? std::string("Chrono Trigger") : std::string("FF6")) +
+                " pitch table is not at $" + hex16(pitchAt) +
+                " -- this is not " + (ct ? "the Chrono Trigger (V4-CT) driver" : "the FF6 (V4) driver");
     }
     return false;
   }
-  (void)ladder;
+  return true;
+}
+
+// CHRONO TRIGGER'S SEQUENCE-INIT IMMEDIATE, found by its own bytes. The driver's upload routine sets
+// the song base to `#$24`/`#$YY`; MEASURED over all 92 CT `.spc` rips in this tree the immediate is
+// `e8 24 8d 20 9a 00 da 00` at ARAM $0C96 (91 files) or $0C99 (one file whose driver tables sit $18
+// lower), so the pattern is searched rather than assumed at an address. `0x20` is the YY the corpus
+// carries; the reader takes the byte it finds and validates the header at that page, so a revision
+// that relocates the song is located rather than refused -- and one that carries a different immediate
+// shape fails the header predicate instead of being decoded from guessed bytes.
+constexpr std::array<std::uint8_t, 3> kCtSongInitPrefix{0xE8, 0x24, 0x8D};
+constexpr std::uint8_t kCtSongInitFollow0 = 0x9A;
+constexpr std::uint8_t kCtSongInitFollow1 = 0x00;
+constexpr std::uint8_t kCtSongRegionLow = 0x24;  // the immediate's `#$24` is the track region's low byte
+
+// CHRONO TRIGGER'S INSTRUMENT LOADER, which names the per-slot tuning table. The driver copies each
+// slot's two-byte tuning word and two-byte ADSR pair out of ARAM into its per-voice cells; the loader's
+// shape is stable across all 92 rips (only the destination pages differ), and its source immediates are
+// what this searches for:
+//
+//   1c fd          asl a / mov y,a          (slot -> table index*2)
+//   f6 00 XX       mov a,$XX00+y            (the TUNING table page)
+//   d5 80 YY       mov $YY80+x,a
+//   f6 01 XX       mov a,$XX01+y
+//   d5 81 YY       mov $YY81+x,a
+//   f6 80 ZZ       mov a,$ZZ80+y            (the ADSR table page)
+//   d5 40 WW       mov $WW40+x,a
+//   f6 81 ZZ       mov a,$ZZ81+y
+//   d5 41 WW       mov $WW41+x,a
+//   6f             ret
+//
+// so the tuning table is `readU16(at+3)`. MEASURED over the corpus: found at ARAM $1AD2 in 91 files and
+// $1ABA in one, and the table it names is $1F00 (the ADSR page $1F80) in every one.
+constexpr std::array<std::uint8_t, 4> kCtInstrLoaderPrefix{0x1C, 0xFD, 0xF6, 0x00};
+
+struct CtInstrTables {
+  std::uint16_t tuning = 0;
+  std::uint16_t adsr = 0;
+};
+
+[[nodiscard]] CtInstrTables findCtInstrumentTables(std::span<const std::uint8_t> aram) noexcept {
+  CtInstrTables tables;
+  if (aram.size() < 27) return tables;
+  for (std::size_t at = 0; at + 27 <= aram.size(); ++at) {
+    if (!bytesEqual(aram, at, kCtInstrLoaderPrefix)) continue;
+    if (aram[at + 5] != 0xD5 || aram[at + 6] != 0x80 || aram[at + 8] != 0xF6 ||
+        aram[at + 9] != 0x01 || aram[at + 11] != 0xD5 || aram[at + 12] != 0x81 ||
+        aram[at + 14] != 0xF6 || aram[at + 15] != 0x80 || aram[at + 17] != 0xD5 ||
+        aram[at + 18] != 0x40 || aram[at + 20] != 0xF6 || aram[at + 21] != 0x81 ||
+        aram[at + 23] != 0xD5 || aram[at + 24] != 0x41 || aram[at + 26] != 0x6F) {
+      continue;
+    }
+    tables.tuning = readU16(aram, at + 3);
+    tables.adsr = readU16(aram, at + 15);
+    return tables;
+  }
+  return tables;
+}
+
+// THE COMMON V4 SONG PREDICATE, shared by both variants. The 36-byte header is D (the track region's
+// address), E (the end address), the eight track pointers and the second pointer set. Two stated
+// deviations from the ROM census's rule:
+//   * `span >= 0x10` is the census's scanning bound, not the format's. Here the driver identity has
+//     already been proven, so a legitimately tiny song must not be refused; the bound is one byte.
+//   * a pointer equal to E is NULL and is how an unused track is encoded (docs/49 section 11).
+bool validateV4Song(std::span<const std::uint8_t> aram, std::uint16_t headerAram,
+                    std::uint16_t regionAram, Ff6AramProbe& probe, std::string* reason) {
+  const std::uint32_t header = headerAram;
+  if (header + kV4HeaderBytes > aram.size()) {
+    if (reason != nullptr) *reason = "the song header at ARAM $" + hex16(header) + " runs past the end of ARAM";
+    return false;
+  }
+  probe.trackRegionAddr = readU16(aram, header);
+  probe.endAddr = readU16(aram, header + 2);
+  probe.span = static_cast<std::uint16_t>(
+      (static_cast<std::uint32_t>(probe.endAddr) - probe.trackRegionAddr) & 0xFFFFu);
+  if (probe.span < 1) {
+    if (reason != nullptr) {
+      *reason = "the song header at ARAM $" + hex16(header) + " describes an empty track region (D = $" +
+                hex16(probe.trackRegionAddr) + ", E = $" + hex16(probe.endAddr) + ")";
+    }
+    return false;
+  }
+  if (static_cast<std::uint32_t>(regionAram) + probe.span > kAramBytes) {
+    if (reason != nullptr) {
+      *reason = "the song's track region (ARAM $" + hex16(regionAram) + " + " +
+                std::to_string(probe.span) + " bytes) runs past the end of ARAM";
+    }
+    return false;
+  }
+  const std::uint32_t imageBytes =
+      probe.variant == Ff6Variant::ChronoTrigger ? kCtDriverImageBytes : kFf6DriverImageBytes;
+  if (regionAram < static_cast<std::uint32_t>(probe.driverAramBase) + imageBytes) {
+    if (reason != nullptr) *reason = "the song's track region overlaps the driver image";
+    return false;
+  }
+  probe.tracksPresent = 0;
+  for (int t = 0; t < kFf6TrackCount; ++t) {
+    const std::size_t at = header + 4 + 2 * static_cast<std::size_t>(t);
+    probe.trackPointers[static_cast<std::size_t>(t)] = readU16(aram, at);
+    probe.altPointers[static_cast<std::size_t>(t)] =
+        readU16(aram, header + 20 + 2 * static_cast<std::size_t>(t));
+    const std::uint32_t pointer = probe.trackPointers[static_cast<std::size_t>(t)];
+    if (pointer == probe.endAddr) continue;  // NULL, not invalid (docs/49 section 11)
+    if (((pointer - probe.trackRegionAddr) & 0xFFFFu) >= probe.span) {
+      if (reason != nullptr) {
+        *reason = "track " + std::to_string(t) + "'s pointer ($" + hex16(pointer) +
+                  ") is outside the song's own region (D = $" + hex16(probe.trackRegionAddr) +
+                  ", E = $" + hex16(probe.endAddr) + ")";
+      }
+      return false;
+    }
+    ++probe.tracksPresent;
+  }
+  if (probe.tracksPresent == 0) {
+    if (reason != nullptr) *reason = "every track pointer in the V4 header is NULL";
+    return false;
+  }
+  probe.headerAram = headerAram;
+  probe.trackRegionAram = regionAram;
   return true;
 }
 
@@ -270,7 +400,8 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
   // 1. THE DRIVER'S OWN FINGERPRINT, searched over the whole 64 KiB. This is the same fourteen-byte
   //    non-monotone ladder `findFf6DriverRomBase` searches for in a cartridge, and docs/49 section 2.1
   //    measured that it occurs exactly once in the FF6 image and nowhere in FF4's or FF5's. In a
-  //    snapshot it occurs exactly once, at ARAM $17D1 (re-measured here for 316 The Prelude).
+  //    snapshot it occurs exactly once -- at ARAM $17D1 for FF6, $1DB3 for Chrono Trigger (91 of the 92
+  //    rips; one has it at $1D9B).
   const auto ladder = ff6DocumentedNoteLengths();
   const auto found = std::search(aram.begin(), aram.end(), ladder.begin(), ladder.end());
   if (found == aram.end()) {
@@ -278,96 +409,102 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
     return probe;
   }
   const std::size_t ladderAt = static_cast<std::size_t>(found - aram.begin());
-  if (ladderAt < kFf6NoteLadderInDriver) {
+  probe.driverAramBase = static_cast<std::uint16_t>(ladderAt);
+
+  // 2. WHICH V4 DRIVER: the FF6 layout first (so every existing FF6 snapshot keeps its identity and
+  //    every existing test keeps its behaviour), then Chrono Trigger's rearranged copy.
+  std::string ff6Reason;
+  std::string ctReason;
+  bool foundDriver = false;
+  if (ladderAt >= kFf6NoteLadderInDriver) {
+    const std::uint32_t base = static_cast<std::uint32_t>(ladderAt - kFf6NoteLadderInDriver);
+    if (driverTablesMatch(aram, base, Ff6Variant::FinalFantasy6, &ff6Reason)) {
+      probe.variant = Ff6Variant::FinalFantasy6;
+      probe.driverAramBase = static_cast<std::uint16_t>(base);
+      foundDriver = true;
+    }
+  } else {
+    ff6Reason = "the ladder is too low in ARAM to be an FF6 driver image at $0200";
+  }
+  if (!foundDriver && ladderAt >= kCtNoteLadderInDriver) {
+    const std::uint32_t base = static_cast<std::uint32_t>(ladderAt - kCtNoteLadderInDriver);
+    if (driverTablesMatch(aram, base, Ff6Variant::ChronoTrigger, &ctReason)) {
+      probe.variant = Ff6Variant::ChronoTrigger;
+      probe.driverAramBase = static_cast<std::uint16_t>(base);
+      foundDriver = true;
+    }
+  } else if (!foundDriver) {
+    ctReason = "the ladder is too low in ARAM to be a Chrono Trigger driver image at $0200";
+  }
+  if (!foundDriver) {
     probe.reason = "the V4 note ladder is at ARAM $" + hex16(static_cast<std::uint32_t>(ladderAt)) +
-                   ", too low to be the driver image at $0200";
+                   ", but neither known V4 driver layout matches: FF6: " + ff6Reason +
+                   "; Chrono Trigger: " + ctReason;
     return probe;
   }
-  probe.driverAramBase =
-      static_cast<std::uint16_t>(ladderAt - kFf6NoteLadderInDriver);
 
-  // 2. THE DRIVER, not just its ladder: the command-length and pitch tables must be where the
-  //    ladder's position says they are.
-  {
+  // 3. THE SONG'S ARAM BASE, read from the driver's own sequence-init immediate. FF6's driver says
+  //    `#$24`/`#$1c` at a FIXED address (ARAM $0ACD). Chrono Trigger's says `#$24`/`#$yy` and the corpus
+  //    puts the routine at $0C96 or $0C99, so its immediate is SEARCHED for by its own bytes.
+  //
+  // AND, FOR CT, THE PER-SLOT TUNING TABLE, from the same driver's instrument loader. The bank builder
+  // uses it to give each slot its pitch instead of the bank's default unity key.
+  if (probe.variant == Ff6Variant::ChronoTrigger) {
+    probe.tuningTableAram = findCtInstrumentTables(aram).tuning;
+  }
+  if (probe.variant == Ff6Variant::FinalFantasy6) {
+    if (kSongInitImmediateAram + kSongInitImmediate.size() > aram.size() ||
+        !bytesEqual(aram, kSongInitImmediateAram, kSongInitImmediate)) {
+      probe.reason = "the V4 driver is present at ARAM $" + hex16(probe.driverAramBase) +
+                     ", but its sequence-init routine does not set the song base to $1C24 (ARAM $0ACD "
+                     "is not `e8 24 8d 1c`), so this snapshot's song location is unknown";
+      return probe;
+    }
+    probe.trackRegionAram = static_cast<std::uint16_t>(0x1C24);
+    probe.headerAram = static_cast<std::uint16_t>(probe.trackRegionAram - kV4HeaderBytes);
+  } else {
+    bool located = false;
+    std::string lastReason;
+    for (std::size_t at = 0; at + 8 <= aram.size(); ++at) {
+      if (!bytesEqual(aram, at, kCtSongInitPrefix)) continue;
+      if (aram[at + 4] != kCtSongInitFollow0 || aram[at + 5] != kCtSongInitFollow1) continue;
+      const std::uint16_t region = static_cast<std::uint16_t>(
+          (static_cast<std::uint16_t>(aram[at + 3]) << 8) | kCtSongRegionLow);
+      if (region < kV4HeaderBytes + 0x100) continue;  // a song does not live in the low ARAM
+      const std::uint16_t header = static_cast<std::uint16_t>(region - kV4HeaderBytes);
+      if (validateV4Song(aram, header, region, probe, &lastReason)) {
+        located = true;
+        break;
+      }
+    }
+    if (!located) {
+      probe.reason =
+          std::string("the Chrono Trigger V4-CT driver is present at ARAM $") +
+          hex16(probe.driverAramBase) +
+          ", but no sequence-init immediate (`e8 24 8d 20 9a 00`) leads to a valid V4 song header";
+      if (!lastReason.empty()) probe.reason += ": " + lastReason;
+      return probe;
+    }
+  }
+
+  // 4. THE SONG HEADER, through the predicate both variants share. The FF6 branch has not validated it
+  //    yet; the CT branch has, but validating twice is harmless and keeps one exit path.
+  if (probe.tracksPresent == 0) {
     std::string reason;
-    if (!driverTablesMatch(aram, probe.driverAramBase, &reason)) {
+    if (!validateV4Song(aram, probe.headerAram, probe.trackRegionAram, probe, &reason)) {
       probe.reason = std::move(reason);
       return probe;
     }
   }
 
-  // 3. THE SONG'S ARAM BASE, read from the driver's own sequence-init immediate. FF6's driver says
-  //    `#$24`/`#$1c`; a V4 driver that relocates elsewhere is not one this reader knows the song
-  //    location for, and saying so is better than decoding whichever bytes follow.
-  if (kSongInitImmediateAram + kSongInitImmediate.size() > aram.size() ||
-      !bytesEqual(aram, kSongInitImmediateAram, kSongInitImmediate)) {
-    probe.reason = "the V4 driver is present at ARAM $" + hex16(probe.driverAramBase) +
-                   ", but its sequence-init routine does not set the song base to $1C24 (ARAM $0ACD "
-                   "is not `e8 24 8d 1c`), so this snapshot's song location is unknown";
-    return probe;
-  }
-  probe.trackRegionAram = static_cast<std::uint16_t>(0x1C24);
-  probe.headerAram = static_cast<std::uint16_t>(probe.trackRegionAram - kV4HeaderBytes);
-
-  // 4. THE SONG HEADER. The 36 bytes at $1C00 are the V4 header: D (the track region's address), E (the
-  //    end address), the eight track pointers, and the second pointer set. The predicate below is the
-  //    format's own (docs/49 section 11), with two differences stated:
-  //      * `span >= 0x10` is the ROM CENSUS's rule, not the format's. It exists there to keep a
-  //        whole-image scan from matching chance bytes; here the driver identity has already been
-  //        proven, so a legitimately tiny song (or a freshly exported one) must not be refused. The
-  //        bound used is the smallest a song can be: one byte of track region.
-  //      * a pointer equal to E is NULL and is how an unused track is encoded.
-  const std::uint32_t header = probe.headerAram;
-  if (header + kV4HeaderBytes > aram.size()) {
-    probe.reason = "the song header at ARAM $" + hex16(header) + " runs past the end of ARAM";
-    return probe;
-  }
-  probe.trackRegionAddr = readU16(aram, header);
-  probe.endAddr = readU16(aram, header + 2);
-  probe.span = static_cast<std::uint16_t>(
-      (static_cast<std::uint32_t>(probe.endAddr) - probe.trackRegionAddr) & 0xFFFFu);
-  if (probe.span < 1) {
-    probe.reason = "the song header at ARAM $" + hex16(header) +
-                   " describes an empty track region (D = $" + hex16(probe.trackRegionAddr) +
-                   ", E = $" + hex16(probe.endAddr) + ")";
-    return probe;
-  }
-  if (static_cast<std::uint32_t>(probe.trackRegionAram) + probe.span > kAramBytes) {
-    probe.reason = "the song's track region (ARAM $" + hex16(probe.trackRegionAram) + " + " +
-                   std::to_string(probe.span) + " bytes) runs past the end of ARAM";
-    return probe;
-  }
-  if (probe.trackRegionAram <
-      probe.driverAramBase + static_cast<std::uint32_t>(kFf6DriverImageBytes)) {
-    probe.reason = "the song's track region overlaps the driver image";
-    return probe;
-  }
-
-  probe.tracksPresent = 0;
-  for (int t = 0; t < kFf6TrackCount; ++t) {
-    const std::size_t at = header + 4 + 2 * static_cast<std::size_t>(t);
-    probe.trackPointers[static_cast<std::size_t>(t)] = readU16(aram, at);
-    probe.altPointers[static_cast<std::size_t>(t)] = readU16(aram, header + 20 + 2 * static_cast<std::size_t>(t));
-    const std::uint32_t pointer = probe.trackPointers[static_cast<std::size_t>(t)];
-    if (pointer == probe.endAddr) continue;  // NULL, not invalid (docs/49 section 11)
-    if (((pointer - probe.trackRegionAddr) & 0xFFFFu) >= probe.span) {
-      probe.reason = "track " + std::to_string(t) + "'s pointer ($" + hex16(pointer) +
-                     ") is outside the song's own region (D = $" + hex16(probe.trackRegionAddr) +
-                     ", E = $" + hex16(probe.endAddr) + ")";
-      return probe;
-    }
-    ++probe.tracksPresent;
-  }
-  if (probe.tracksPresent == 0) {
-    probe.reason = "every track pointer in the V4 header is NULL";
-    return probe;
-  }
-
   probe.isFf6 = true;
-  probe.reason = "the V4 driver is at ARAM $" + hex16(probe.driverAramBase) +
-                 " and the song header at $" + hex16(header) + " names " +
-                 std::to_string(probe.tracksPresent) + " track(s), D = $" +
-                 hex16(probe.trackRegionAddr) + ", span " + std::to_string(probe.span);
+  probe.reason =
+      std::string(probe.variant == Ff6Variant::ChronoTrigger
+                      ? "the Chrono Trigger (V4-CT) driver is at ARAM $"
+                      : "the V4 driver is at ARAM $") +
+      hex16(probe.driverAramBase) + " and the song header at $" + hex16(probe.headerAram) +
+      " names " + std::to_string(probe.tracksPresent) + " track(s), D = $" +
+      hex16(probe.trackRegionAddr) + ", span " + std::to_string(probe.span);
   return probe;
 }
 
@@ -394,9 +531,9 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
                                                     const Ff6ConvertOptions& options) {
   const Ff6AramProbe probe = probeFf6SpcAram(aram);
   if (!probe.isFf6) {
-    return failed<akao::Sequence>(base::Code::BadSignature,
-                                  "not an FF6 (AKAO SNES V4) snapshot this build can read: " +
-                                      probe.reason);
+    return failed<akao::Sequence>(
+        base::Code::BadSignature,
+        "not an AKAO SNES V4 snapshot this build can read (FF6 or Chrono Trigger): " + probe.reason);
   }
 
   // THE SYNTHETIC IMAGE THE ROM DECODER WALKS. Its layout must satisfy `buildFf6AramImage`'s
@@ -432,6 +569,8 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
 
   Ff6DecodeOptions decodeOptions;
   decodeOptions.cpuJumpBranch = options.cpuJumpBranch;
+  // THE VARIANT THE PROBE ESTABLISHED: CT's command table and four CT command meanings, or FF6's.
+  decodeOptions.variant = probe.variant;
   auto decoded = decodeFf6RomSong(image, song, decodeOptions, kFf6DriverBaseUnknown);
   if (!decoded.ok()) {
     return failed<akao::Sequence>(decoded.error.code, decoded.error.detail);
@@ -441,11 +580,15 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
     return failed<akao::Sequence>(converted.error.code, converted.error.detail);
   }
   converted.value.diagnostics.push_back(
-      "decoded from a .spc snapshot's ARAM: the V4 driver at $" + hex16(probe.driverAramBase) +
-      ", the song header at $1C00 and the track region at $1C24 (the driver's own sequence-init "
-      "immediate), " + std::to_string(probe.tracksPresent) + " track(s), span " +
-      std::to_string(probe.span) + " byte(s); the driver's static tables were checked against the "
-      "documented copies before the decode ran");
+      std::string(probe.variant == Ff6Variant::ChronoTrigger
+                      ? "decoded from a Chrono Trigger .spc snapshot's ARAM: the V4-CT driver at $"
+                      : "decoded from a .spc snapshot's ARAM: the V4 driver at $") +
+      hex16(probe.driverAramBase) + ", the song header at $" + hex16(probe.headerAram) +
+      " and the track region at $" + hex16(probe.trackRegionAram) +
+      " (the driver's own sequence-init immediate), " + std::to_string(probe.tracksPresent) +
+      " track(s), span " + std::to_string(probe.span) +
+      " byte(s); the driver's static tables were checked against the documented copies before the "
+      "decode ran");
   return converted;
 }
 
@@ -458,8 +601,11 @@ base::Result<akao::Sequence> decodeFf6SpcToFf7(const SpcSnapshot& snapshot,
   // "FF6 converter:"), so exporting a snapshot-imported song writes that song's measured echo rather
   // than the ROM path's corpus defaults. The shared reader in `chip/snes_echo.h` is the one place the
   // register addresses live, so this cannot disagree with the FF4/FF5 importers.
+  const Ff6AramProbe probe = probeFf6SpcAram(snapshot.aram());
   converted.value.snesEcho = chip::snesEchoStateFromDsp(
-      snapshot.dsp(), "FF6 snapshot DSP registers (docs/50 sections 9.2-9.3)");
+      snapshot.dsp(), probe.variant == Ff6Variant::ChronoTrigger
+                          ? "Chrono Trigger snapshot DSP registers (docs/94)"
+                          : "FF6 snapshot DSP registers (docs/50 sections 9.2-9.3)");
   return converted;
 }
 

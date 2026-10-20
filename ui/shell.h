@@ -603,6 +603,14 @@ class MainWindow : public QMainWindow {
   bool openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error, const QString& label = {},
                     bool replaceBank = false, bool fromRom = false);
 
+  // A V4 SNAPSHOT (Final Fantasy VI's driver, or Chrono Trigger's modified copy of it), opened from a
+  // `.spc`. Separate from `openSpcBytes` so the FF5 path keeps its shape: this route does not need the FF5
+  // driver probe, the FF5 mapping source or the FF5 converter, and it builds a SLOT-KEYED sample bank
+  // (`play::buildSnesSpcSlotBankForImport`) so `$DC`'s SRCN operand addresses the sample the game's own
+  // loader put in that slot. The two variants share the reader (`decodeFf6SpcToFf7`), which probes which
+  // one the snapshot holds and applies that variant's command table, opcode meanings and tempo law.
+  bool openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label, bool fromRom);
+
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //
   // The FF4 and NES imports both have a report for exactly this reason (`snesImportReport`,

@@ -25,6 +25,7 @@ using akseq::codec::akao::Category;
 using akseq::codec::akao::Event;
 using akseq::codec::akao::Sequence;
 using akseq::codec::akao::Track;
+using akseq::codec::akao::VoiceKind;
 
 // THE SONG'S OWN ECHO ROUTING, from the per-track `0xC2` events this converter emits for the source's
 // `$D4`/`$D5` echo on/off commands. That is the S-DSP's EON bit in the FF7-shaped model's vocabulary; it
@@ -435,7 +436,20 @@ int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept {
 // --- the tempo law ---------------------------------------------------------------------------
 
 double ff6BpmForTempoOperand(int operand) noexcept {
+  return ff6BpmForTempoOperand(operand, Ff6Variant::FinalFantasy6);
+}
+
+double ff6BpmForTempoOperand(int operand, Ff6Variant variant) noexcept {
   if (operand <= 0) return 0.0;
+  // Chrono Trigger: the operand the driver actually counts with is its in-driver scaled value, and its
+  // timer target is `$2A` instead of FF6's `$27`. See `ff6CtScaledTempoOperand`'s comment for why the two
+  // changes nearly cancel and why both must be applied.
+  if (variant == Ff6Variant::ChronoTrigger) {
+    const double scaled = static_cast<double>(ff6CtScaledTempoOperand(operand));
+    constexpr double kSeqPpqn = 48.0;
+    constexpr double kTimer0Frequency = 0x2A;  // CT's timer target (VGMTrans' TIMER0_FREQUENCY for CT)
+    return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency)) * (scaled / 256.0);
+  }
   // VGMTRANS' LAW, UNMODIFIED, WITH FF6'S TIMER TARGET. This is FF5's expression exactly -- its final
   // line, after that file's long record of what was tried and withdrawn:
   //
@@ -477,7 +491,11 @@ double ff6BpmForTempoOperand(int operand) noexcept {
 }
 
 std::uint16_t ff6PeriodForTempoOperand(int operand) noexcept {
-  const double bpm = ff6BpmForTempoOperand(operand);
+  return ff6PeriodForTempoOperand(operand, Ff6Variant::FinalFantasy6);
+}
+
+std::uint16_t ff6PeriodForTempoOperand(int operand, Ff6Variant variant) noexcept {
+  const double bpm = ff6BpmForTempoOperand(operand, variant);
   if (bpm <= 0.0) return 0;
   // The INVERSE OF THE PLAYER'S OWN LAW, `bpm = period * kBpmPerPeriod`. Not `60000000 / (bpm * 48)`,
   // which `akao_snes_v1.h` records as wrong: it is not the inverse of the formula the player uses and it
@@ -678,6 +696,10 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   }
 
   Sequence seq;
+  // WHICH V4 DRIVER THE SONG CAME FROM. The decode records it on the song, so the converter cannot be
+  // handed one law while the song was walked with another: the CT tempo law and the four CT command
+  // meanings are selected here, once.
+  const Ff6Variant variant = song.variant;
   seq.offset = 0;
   seq.vma = 0;
   seq.ppqn = akseq::codec::akao::kPpqn;
@@ -697,6 +719,12 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
                                   "cartridge laws (frequency = 102.63 / raw[1] Hz; amplitude = 0.7276 x "
                                   "(raw[2] & $3F) units at C4, pitch-relative), re-quantised into FF7's "
                                   "shape-aware rate grid and depth law");
+  seq.diagnostics.push_back(
+      variant == Ff6Variant::ChronoTrigger
+          ? "source driver: Chrono Trigger's modified AKAO SNES V4 (CT command lengths at ARAM $15CC, "
+            "CT meanings for $F9..$FD, timer 0 $2A with the +20/256 tempo scale); the LFO laws are the "
+            "shared V4 ones this project measured on FF6's driver and are NOT re-measured for CT"
+          : "source driver: the AKAO SNES V4 (Final Fantasy VI) reference driver");
   seq.tracks.resize(song.tracks.size());
 
   Tally tally;
@@ -756,12 +784,13 @@ std::size_t adsrSlotEvents = 0;
                                    source.events.front().opcode == 0xF0 && source.events.front().tick == 0;
       const int headTempo = song.tempoOperands.empty() ? 0 : song.tempoOperands.front();
       if (headTempo > 0 && !tempoAtTickZero) {
-        const std::uint16_t period = ff6PeriodForTempoOperand(headTempo);
+        const std::uint16_t period = ff6PeriodForTempoOperand(headTempo, variant);
         build.pushRaw(0xE8, Category::Tempo, "Tempo",
                       {static_cast<std::uint8_t>(period & 0xFF),
                        static_cast<std::uint8_t>(period >> 8)});
         seq.diagnostics.push_back("head tempo: FF6 $F0 operand " + std::to_string(headTempo) + " -> " +
-                                  std::to_string(static_cast<long long>(ff6BpmForTempoOperand(headTempo))) +
+                                  std::to_string(static_cast<long long>(
+                                      ff6BpmForTempoOperand(headTempo, variant))) +
                                   " BPM, FF7 period " + std::to_string(period));
       } else if (headTempo == 0) {
         tally.bump("no $F0 in the stream: the FF7 header carries no tempo and the transport decides");
@@ -1497,9 +1526,10 @@ std::size_t adsrSlotEvents = 0;
           tally.bump("an SFX jump: no song in the 77-song census uses one");
           break;
         case 0xEB: case 0xEC: case 0xED: case 0xEE: case 0xEF:
-        case 0xFD: case 0xFE: case 0xFF:
+        case 0xFE: case 0xFF:
           // A terminator. The walk has already stopped, so reaching here means the terminator sat between
-          // two notes; FF7 has no in-stream end, so it is dropped and counted.
+          // two notes; FF7 has no in-stream end, so it is dropped and counted. ($FD is NOT in this group:
+          // it is FF6's terminator but Chrono Trigger's VolumeAlt, and the variant decides.)
           tally.bump("an in-stream end opcode dropped: FF7 has no equivalent");
           break;
         case 0xF0: {  // Tempo - EVERY site becomes its own 0xE8 at its own tick (R-7)
@@ -1513,7 +1543,7 @@ std::size_t adsrSlotEvents = 0;
           // mid-song change lands on the period the source asks for rather than on a re-scaled one.
           const int operand = a;
           if (operand > 0) {
-            const std::uint16_t period = ff6PeriodForTempoOperand(operand);
+            const std::uint16_t period = ff6PeriodForTempoOperand(operand, variant);
             build.pushRaw(0xE8, Category::Tempo, "Tempo",
                           {static_cast<std::uint8_t>(period & 0xFF),
                            static_cast<std::uint8_t>(period >> 8)});
@@ -1557,7 +1587,7 @@ std::size_t adsrSlotEvents = 0;
           const int fadeLength = a;
           const int newTempo = b;
           if (newTempo > 0) {
-            const std::uint16_t period = ff6PeriodForTempoOperand(newTempo);
+            const std::uint16_t period = ff6PeriodForTempoOperand(newTempo, variant);
             build.pushRaw(0xE9, Category::Tempo, "TempoFade",
                           {static_cast<std::uint8_t>(fadeLength),
                            static_cast<std::uint8_t>(period & 0xFF),
@@ -1624,17 +1654,57 @@ std::size_t adsrSlotEvents = 0;
           tally.bump("$F8 echo FIR fade dropped: FF6's filter indices cannot yet be named, so mapping "
                      "them onto an FF7 reverb type would be a guess (Rule E-2)");
           break;
-        case 0xF9:  // IncCpuSharedCounter
-        case 0xFA:  // ZeroCpuSharedCounter
-          tally.bump("a CPU-shared counter command: it exists so the GAME can change how a track loops "
-                     "(docs/51), and nothing in the sequence can resolve it");
+        case 0xF9:  // FF6: IncCpuSharedCounter. CT: CpuControlledSetValue (one operand).
+          if (variant == Ff6Variant::ChronoTrigger) {
+            tally.bump("a CT $F9 CpuControlledSetValue is dropped: it sets the value the game CPU's "
+                       "conditional jump compares, which is runtime state the sequence cannot carry");
+          } else {
+            tally.bump("a CPU-shared counter command: it exists so the GAME can change how a track loops "
+                       "(docs/51), and nothing in the sequence can resolve it");
+          }
           break;
-        case 0xFB:  // IgnoreMasterVolume
-          tally.bump("$FB ignore master volume dropped");
+        case 0xFA:  // FF6: ZeroCpuSharedCounter. CT: CpuControlledJumpV2 (selector + u16 destination).
+          if (variant == Ff6Variant::ChronoTrigger) {
+            tally.bump("a CT $FA CpuControlledJumpV2 is NOT followed -- whether it branches depends on "
+                       "a value the GAME CPU writes -- so the track continues linearly, which is also "
+                       "what VGMTrans' CT model does");
+          } else {
+            tally.bump("a CPU-shared counter command: it exists so the GAME can change how a track loops "
+                       "(docs/51), and nothing in the sequence can resolve it");
+          }
           break;
-        case 0xFC:  // CpuControlledJump - the walk already stopped here
-          tally.bump("stopped at an $FC whose destination the game CPU writes: this track's music after "
-                     "that point is NOT in the sequence");
+        case 0xFB:  // FF6: IgnoreMasterVolume. CT: PercussionOn.
+          if (variant == Ff6Variant::ChronoTrigger) {
+            tally.bump("a CT $FB PercussionOn: the track's FINAL percussion state marks it as a "
+                       "percussion track, and the percussion table that would re-key its notes is the "
+                       "instrument definition still to be supplied -- so the notes are kept as they are");
+          } else {
+            tally.bump("$FB ignore master volume dropped");
+          }
+          break;
+        case 0xFC:  // FF6: CpuControlledJump (the walk already stopped there). CT: PercussionOff.
+          if (variant == Ff6Variant::ChronoTrigger) {
+            tally.bump("a CT $FC PercussionOff: the track returns to melodic interpretation");
+          } else {
+            tally.bump("stopped at an $FC whose destination the game CPU writes: this track's music after "
+                       "that point is NOT in the sequence");
+          }
+          break;
+        case 0xFD:
+          if (variant == Ff6Variant::ChronoTrigger) {
+            // CT's VolumeAlt: one operand, which the driver masks to $7F. VGMTrans maps it to an
+            // Expression event, and this converter's `$C4` case already writes the model's
+            // `0xA8 Expression` -- so both volume-shaped CT commands land on the same target cell.
+            const int volume = a & 0x7F;
+            build.expression = volume;
+            build.anchoredExpression = true;
+            build.pushRaw(0xA8, Category::Control, "Expression",
+                          {static_cast<std::uint8_t>(volume)});
+            tally.bump("a CT $FD VolumeAlt is emitted as 0xA8 Expression (the driver masks the operand "
+                       "to $7F, and VGMTrans reads it as an expression command)");
+          } else {
+            tally.bump("an in-stream end opcode dropped: FF7 has no equivalent");
+          }
           break;
         default:
           tally.bump("an unmapped command");
@@ -1645,6 +1715,16 @@ std::size_t adsrSlotEvents = 0;
     // A RUN THAT REACHES THE END OF THE TRACK IS CLOSED, so the emitted state never dangles. This costs
     // one byte and buys a sequence a reader can walk without carrying slur state into the next track —
     // the same reason every other opened construct here is closed explicitly.
+    // CHRONO TRIGGER'S PERCUSSION MODE. A track whose `$FB`/`$FC` pair leaves percussion ON at the end
+    // is a drum track: its notes are events, not pitches. The model says so through `VoiceKind`, which
+    // is the same statement the NES kick uses. The percussion TABLE -- which sample each note index
+    // selects -- is the instrument definition the user said they would write later, so this round
+    // records the mode and does not invent the mapping.
+    if (variant == Ff6Variant::ChronoTrigger && source.percussion) {
+      build.ff7->voiceKind = VoiceKind::Percussion;
+      tally.bump("a CT track ends in percussion mode: marked VoiceKind::Percussion; its notes are events "
+                 "whose key is not a pitch until the percussion table (instrument definition) exists");
+    }
     if (build.slurEmitted) {
       build.pushRaw(0xCD, Category::Control, "SlurOff", {});
       build.slurEmitted = false;

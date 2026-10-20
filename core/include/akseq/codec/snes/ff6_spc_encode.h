@@ -39,11 +39,13 @@
 //
 // `probeFf6SpcAram` finds the V4 driver's own note ladder (`findFf6DriverRomBase`'s fingerprint,
 // searched over ARAM - the same 14 bytes docs/49 section 2.1 proves occur exactly once in the FF6
-// image and nowhere in FF4's or FF5's), then CHECKS that the driver's own command-length table and
-// pitch table sit at the three addresses the ladder implies, and that the sequence-init routine's
-// ARAM-base immediate still reads `$1C24`. An FF5 (V3) or FF4 (V1) snapshot fails the ladder search or
-// one of the table checks, and the probe reports which. Nothing here looks at the ID666 title: a
-// renamed dump is still FF6.
+// image and nowhere in FF4's or FF5's), then CHECKS that the driver's command-length and pitch tables
+// sit where the ladder implies under ONE OF THE TWO KNOWN V4 LAYOUTS: FF6's (base + $16F9/$158F) or
+// Chrono Trigger's rearranged copy (base + $13CC/$1B6D, docs/94). FF6's sequence-init immediate must
+// still read `$1C24`; CT's is located by its own pattern (`e8 24 8d 20 9a 00 da 00`, song base
+// $2024, measured in all 92 CT `.spc` rips in this tree). An FF5 (V3) or FF4 (V1) snapshot fails the
+// ladder search or every table check, and the probe reports which. Nothing here looks at the ID666
+// title: a renamed dump is still FF6 or CT.
 #pragma once
 
 #include "akseq/base/error.h"
@@ -73,14 +75,31 @@ namespace akseq::codec::snes {
 // that only has a bool cannot tell a foreign snapshot from an FF6 one whose driver moved.
 struct Ff6AramProbe {
   bool isFf6 = false;
+  // WHICH V4 DRIVER THIS SNAPSHOT'S ARAM HOLDS. FF6's or Chrono Trigger's modified copy; the two are
+  // told apart by the driven tables' POSITIONS AND CONTENT (CT's are at +$1B6D/+$13CC where FF6's are
+  // at +$158F/+$16F9), never by the ID666 title. docs/94 records the measurement.
+  Ff6Variant variant = Ff6Variant::FinalFantasy6;
   // THE V4 DRIVER'S BASE IN ARAM, found by the note-ladder search. The driver executes from ARAM
   // `$0200` in FF6's own snapshots (`kFf6DriverAramBase`); this field is where THIS image's copy was
-  // found, so a caller can print it.
+  // found, so a caller can print it. A CT snapshot's ladder is at $1DB3 (base $0200) in 91 of the 92
+  // rips in the tree and at $1D9B (base $01E8) in one, so the field is genuinely read rather than
+  // assumed.
   std::uint16_t driverAramBase = 0;
   // The song's 36-byte V4 header and its track region. FF6's driver hard-codes `$1C00`/`$1C24`; these
-  // are read from the driver's own init immediate rather than assumed, and reported.
+  // are read from the driver's own init immediate rather than assumed, and reported. A CT snapshot's
+  // sequence-init immediate reads song base $2024 (header $2000), measured in all 92 rips.
   std::uint16_t headerAram = 0;
   std::uint16_t trackRegionAram = 0;
+  // WHERE THE DRIVER'S PER-SLOT TUNING TABLE IS, for a CT snapshot (0 when not located / for FF6).
+  //
+  // A V4 driver loads one two-byte tuning word per sample slot and multiplies the note's pitch by
+  // `1 + word/65536`; the bank's unity key follows from that word (`snesTuningKeyForWord`, base key 69).
+  // FF6's table is at ARAM `$1A00` and the project reads it from the cartridge's snapshot corpus
+  // (`ff6_tuning_generated.h`); CT's is at ARAM `$1F00`, reached from its instrument loader at ARAM
+  // `$1AD2` (all 92 CT `.spc` rips in this tree put the loader there or $18 lower and the table at
+  // $1F00). The address is READ from the loader's immediate rather than hard-coded, because the `$18`
+  // shift in one rip shows the driver image can move.
+  std::uint16_t tuningTableAram = 0;
   // The header's own fields: D (the track region address), E (the end address), and the eight pointers.
   std::uint16_t trackRegionAddr = 0;
   std::uint16_t endAddr = 0;

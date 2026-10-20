@@ -100,6 +100,20 @@ inline constexpr double kFf6DelayTickHz = kFf6Timer0Hz;
 // absolute scale" and it is not re-litigated here.
 inline constexpr double kFf6TicksPerQuarter = 48.0;
 
+// CHRONO TRIGGER'S TEMPO LAW, and why its effective BPM lands where FF6's does at the same operand.
+//
+// CT's driver starts timer 0 with `$2A` (8000/214 = 37.3832 Hz; FF6's is `$27` = 36.8664 Hz) AND scales
+// every `$F0` operand by +20/256 inside the driver (`newTempo += (newTempo * 0x14) >> 8`, VGMTrans'
+// AKAOSNES_V4_CT branch). The two changes very nearly cancel, which is why the same tempo operand sounds
+// at the same tempo on both cartridges, and the conversion must apply BOTH: using FF6's law on a CT
+// operand would be 0.93x too fast, and applying only the timer would be 1.075x too slow.
+//
+// MEASURED against the oracle: `CTSNES/102 Chrono Trigger.spc`'s first `$F0` operand is 130, and
+// VGMTrans' MIDI for that file says 130.21 BPM -- exactly this law.
+[[nodiscard]] inline int ff6CtScaledTempoOperand(int operand) noexcept {
+  return operand + ((operand * kCtTempoOperandScaleNumerator) >> 8);
+}
+
 // --- FF6's LFO: THE LAWS AS MEASURED ON THE CARTRIDGE (2026-10-19) --------------------------------
 //
 // Everything below supersedes the docs/49-50 model this header carried before. That model read the two
@@ -296,8 +310,14 @@ inline constexpr double kFf7TuningCentsPerUnit = 6.25;
 
 // --- the tempo law ---------------------------------------------------------------------------
 
+// FF6's law (VGMTrans' expression at timer $27), kept for every FF6 caller and every existing test.
 [[nodiscard]] double ff6BpmForTempoOperand(int operand) noexcept;
 [[nodiscard]] std::uint16_t ff6PeriodForTempoOperand(int operand) noexcept;
+
+// THE VARIANT'S LAW. FF6 is the functions above; Chrono Trigger applies its timer `$2A` and its in-driver
+// +20/256 operand scale (see `ff6CtScaledTempoOperand` and the constants in `akao_snes_v4.h`).
+[[nodiscard]] double ff6BpmForTempoOperand(int operand, Ff6Variant variant) noexcept;
+[[nodiscard]] std::uint16_t ff6PeriodForTempoOperand(int operand, Ff6Variant variant) noexcept;
 
 // --- options ---------------------------------------------------------------------------------
 

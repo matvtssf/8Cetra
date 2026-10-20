@@ -618,6 +618,34 @@ struct Ff4Bank {
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr);
 
+// THE SLOT-KEYED FORM OF THE SAME BANK, FOR A `.spc` WHOSE SONGS ADDRESS SAMPLES BY SRCN SLOT.
+//
+// Why the auto bank above is not enough for a Chrono Trigger (or FF6) snapshot: `$DC ProgramChange`'s
+// operand IS the S-DSP's sample slot, and the snapshot's DIR page says which sample each slot holds
+// (docs/94 measured CT's 102 to use slots 32..36, with 32..39 loaded in a packed chain). The auto bank
+// orders its articulations by ARAM ADDRESS, so articulation index != slot; `Player` would then sound a
+// different sample than the sequence names. This builder keeps the parent's transcoded bytes and tuning
+// work and adds the one fact the snapshot can prove: PROGRAM == SLOT.
+//
+// It also applies the game's OWN per-slot tuning when it can be read: FF6-class V4 drivers load
+// `tuning[slot]` from a two-byte table and the pitch law is the format's (`snesTuningKeyForWord`,
+// base key 69). Chrono Trigger's table lives at ARAM `$1F00` and is reached through its own loader
+// immediate, which `codec::snes::probeFf6SpcAram` reports (`Ff6AramProbe::tuningTableAram`). When that
+// address is 0 the parent's default unity key is kept and the detail says so.
+//
+// Returns null when the snapshot has no samples with known DIR slots; `detail` always says why.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(
+    std::span<const std::uint8_t> spc, std::string* detail = nullptr);
+
+// THE AKAO SNES PER-SLOT TUNING LAW, exposed for the slot bank and for tests.
+//
+// The driver loads a two-byte word per sample slot and multiplies the note's pitch by
+// `1 + word/65536`; the bank's unity key is `69 - 12*log2(scale)` with the fractional part in cents.
+// This is the same law `buildFf5BankForImport` and `buildFf6BankForImport` apply (`akaoSnesTuningFromWord`),
+// and it is measured on the cartridges (docs/44 section 9.1; docs/49 section 7), so a `.spc` snapshot's
+// own table is read through the same function rather than a second transcription.
+void snesTuningKeyForWord(std::uint16_t tuningWord, int& unityKey, int& fineCents) noexcept;
+
 // =============================================================================
 // "IMPORT FROM INPUT": ONE SOURCE SAMPLE BROUGHT INTO A TARGET BANK
 // =============================================================================

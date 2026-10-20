@@ -56,6 +56,7 @@
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ff6_slot_map_generated.h"
 #include "akseq/codec/snes/snes_brr_bank.h"
+#include "akseq/codec/snes/ff6_spc_encode.h"  // probeFf6SpcAram: the snapshot's variant + per-slot tuning table
 #include "akseq/codec/snes/snes_sample_names_generated.h"
 #include "akseq/codec/snes/snes_spc.h"
 #include "akseq/play/loop_alignment.h"
@@ -562,6 +563,153 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
                   bank.articulations.size(), loopedRows, oneShotRows, extracted.samples.size(), route.c_str(),
                   extracted.firstOffset, extracted.lastEnd, bank.sampleSize, loopStartRecorded,
                   loopStartChosen, exactSolved, fallbackSolved, excludedShort, excludedUnusable);
+    *detail = line;
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+// =============================================================================================
+// THE SLOT-KEYED BANK: PROGRAM == SRCN SLOT, WITH THE SNAPSHOT'S OWN TUNING
+// =============================================================================================
+//
+// See the header for why a `.spc` import needs this form instead of the address-ordered auto bank.
+// It REUSES the auto bank for the expensive half (BRR decode, loop solve, resample, SPU-ADPCM encode)
+// and only REORDERS/re-tunes its articulations, so there is no second transcode pipeline to keep in
+// step. The one new reading is the snapshot's own per-slot tuning table, which the probe locates.
+std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const std::uint8_t> spc,
+                                                             std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "slot bank: not a usable .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  std::string autoDetail;
+  const std::shared_ptr<const AkaoBank> source = buildSnesAutoBankForImport({}, spc, &autoDetail);
+  if (source == nullptr || source->articulations.empty() || source->samples.empty()) {
+    if (detail != nullptr) {
+      *detail = autoDetail.empty() ? "slot bank: the auto bank builder produced no bank" : autoDetail;
+    }
+    return nullptr;
+  }
+
+  // EACH SOURCE ARTICULATION'S BYTE RANGE in the auto bank's sample blob. The builder appends them
+  // contiguously in articulation order, so a range ends where the next one begins.
+  const std::uint32_t base = source->spuDest;
+  std::vector<std::uint32_t> starts(source->articulations.size(), 0);
+  for (std::size_t i = 0; i < source->articulations.size(); ++i) {
+    const std::uint32_t start = source->articulations[i].spuStart;
+    starts[i] = start >= base ? start - base : 0;
+    if (starts[i] > source->sampleSize) starts[i] = source->sampleSize;
+  }
+  const auto endOf = [&](std::size_t i) {
+    const std::uint32_t end = i + 1 < starts.size() ? starts[i + 1] : source->sampleSize;
+    return end > starts[i] ? end : starts[i];
+  };
+
+  struct Piece {
+    int slot = 0;
+    std::size_t articulation = 0;
+    std::uint32_t byteStart = 0;
+    std::uint32_t byteEnd = 0;
+  };
+  std::vector<Piece> pieces;
+  for (std::size_t i = 0; i < source->articulations.size(); ++i) {
+    const std::uint16_t slot = source->articulations[i].sourceDirSlot;
+    if (slot == 0xFFFF) continue;  // no DIR slot: cannot be addressed by an SRCN program
+    Piece piece;
+    piece.slot = slot;
+    piece.articulation = i;
+    piece.byteStart = starts[i];
+    piece.byteEnd = endOf(i);
+    if (piece.byteEnd > piece.byteStart) pieces.push_back(piece);
+  }
+  if (pieces.empty()) {
+    if (detail != nullptr) {
+      *detail = "slot bank: none of the snapshot's " +
+                std::to_string(source->articulations.size()) +
+                " sample(s) could be tied to a DSP directory slot, so a program->sample map cannot be "
+                "built from this image";
+    }
+    return nullptr;
+  }
+  std::sort(pieces.begin(), pieces.end(),
+            [](const Piece& a, const Piece& b) { return a.slot < b.slot; });
+  // THE DIRECTORY CAN NAME ONE START TWICE (an alias/second view); only the first per slot is kept.
+  pieces.erase(std::unique(pieces.begin(), pieces.end(),
+                           [](const Piece& a, const Piece& b) { return a.slot == b.slot; }),
+               pieces.end());
+
+  const auto probe = snes::probeFf6SpcAram(parsed.value.aram());
+  const bool ct = probe.variant == snes::Ff6Variant::ChronoTrigger;
+  const std::uint32_t tuningAt = ct ? probe.tuningTableAram : 0;
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+
+  AkaoBank bank;
+  bank.spuDest = base;
+  std::uint32_t cursor = base;
+  std::vector<std::int32_t> programMap(static_cast<std::size_t>(pieces.back().slot) + 1u, -1);
+  std::size_t tuned = 0;
+  std::size_t untuned = 0;
+  for (const Piece& piece : pieces) {
+    AkaoArticulation art = source->articulations[piece.articulation];
+    const std::uint32_t loopOffset = art.spuLoop >= art.spuStart ? art.spuLoop - art.spuStart : 0;
+    const std::uint32_t bytes = piece.byteEnd - piece.byteStart;
+    art.spuStart = cursor;
+    art.spuLoop = cursor + loopOffset;
+    bank.samples.insert(bank.samples.end(),
+                        source->samples.begin() + static_cast<std::ptrdiff_t>(piece.byteStart),
+                        source->samples.begin() + static_cast<std::ptrdiff_t>(piece.byteEnd));
+    cursor += bytes;
+    // THE GAME'S OWN PER-SLOT TUNING, when the probe found the table. `0xFFFF` is the driver's unity
+    // sentinel (no entry); anything else goes through the format's measured law. `fineTuneCents` is
+    // ADDED to rather than replaced: the auto bank's value already carries the rate-shift cents and
+    // the loop correction, and the tuning word contributes the coarse key plus its own fraction.
+    if (tuningAt != 0 &&
+        static_cast<std::uint32_t>(tuningAt) + 2u * static_cast<std::uint32_t>(piece.slot) + 2u <=
+            aram.size()) {
+      const std::uint32_t at = static_cast<std::uint32_t>(tuningAt) +
+                               2u * static_cast<std::uint32_t>(piece.slot);
+      const std::uint16_t word =
+          static_cast<std::uint16_t>(aram[at] | (static_cast<std::uint16_t>(aram[at + 1]) << 8));
+      if (word != 0xFFFFu) {
+        int unity = 72;
+        int cents = 0;
+        snesTuningKeyForWord(word, unity, cents);
+        const RateTuningShift shift = rateTuningShift(static_cast<double>(art.storedRateHz));
+        art.unityKey = unity - shift.semitones;
+        art.fineTuneCents += cents;
+        ++tuned;
+      } else {
+        ++untuned;
+      }
+    } else {
+      ++untuned;
+    }
+    bank.articulations.push_back(art);
+    bank.articulationNames.push_back("Sample " + std::to_string(piece.slot));
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  // PROGRAM == SLOT. The sequence's `$DC` operand IS the S-DSP slot, and the snapshot's directory says
+  // which sample that slot held when the song played, so this map is a READING rather than a guess.
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    programMap[static_cast<std::size_t>(pieces[i].slot)] = static_cast<std::int32_t>(i);
+  }
+  bank.programMap = std::move(programMap);
+  bank.programMapIsPerSong = false;
+
+  if (detail != nullptr) {
+    char line[768];
+    std::snprintf(line, sizeof line,
+                  "slot bank: %zu articulation(s) for SRCN slot(s) %d..%d, built from the snapshot's own "
+                  "DSP sample directory; PROGRAM == SLOT, so the sequence's $DC operand addresses exactly "
+                  "the sample the game's loader put there; per-slot tuning %zu row(s) read from the "
+                  "snapshot's table at ARAM $%04X under the AKAO SNES law (unity key 69 - 12*log2(scale)), "
+                  "%zu row(s) left at the bank's default because the table has no entry; the loop points "
+                  "are the directory's own; the ADSR envelope is still the AKAO family default $FF/$E0 "
+                  "(per-program envelopes are runtime state)",
+                  bank.articulations.size(), pieces.front().slot, pieces.back().slot, tuned,
+                  static_cast<unsigned>(tuningAt), untuned);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

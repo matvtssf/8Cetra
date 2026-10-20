@@ -54,6 +54,36 @@ constexpr std::array<std::uint8_t, 60> kCommandLengths = {
 constexpr std::array<std::uint16_t, 12> kPitchTable = {0x0879, 0x08FA, 0x0983, 0x0A14, 0x0AAD, 0x0B50,
                                                        0x0BFC, 0x0CB2, 0x0D74, 0x0E41, 0x0F1A, 0x1000};
 
+// =============================================================================================
+// CHRONO TRIGGER'S MODIFIED V4: THE COMMAND-LENGTH TABLE, AND THE FOUR COMMANDS IT CHANGES
+// =============================================================================================
+//
+// WHY THIS TABLE AND NOT A PARAMETERISED COPY OF FF6'S. The two tables are byte-identical for 56 of
+// their 60 entries; the four that differ are four commands that MEAN something else on CT, so the
+// widths are a consequence of the meanings rather than a formatting choice. Carrying the table
+// verbatim is the honest form: it is what the cartridge contains, measured at ROM 0x73891
+// (driver base 0x0724C5 + 0x13CC) and confirmed at ARAM $15CC in all 92 CT `.spc` rips.
+//
+//   index  opcode  FF6 len / FF6 meaning              CT len / CT meaning
+//     53    $F9     0  IncCpuSharedCounter             1  CpuControlledSetValue
+//     54    $FA     0  ZeroCpuSharedCounter            3  CpuControlledJumpV2 (selector + u16 dest)
+//     55    $FB     0  IgnoreMasterVolume              0  PercussionOn
+//     56    $FC     2  CpuControlledJump               0  PercussionOff
+//     57    $FD     0  End                             1  VolumeAlt (operand & $7F)
+constexpr std::array<std::uint8_t, 60> kCtCommandLengths = {
+    1, 2, 1, 2, 2, 3, 0, 3, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1,
+    1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 2, 1, 2, 1, 3, 2, 2,
+    2, 1, 3, 0, 0, 1, 0, 0};
+
+// CT's own names for the four changed opcodes; every other name is FF6's. The decoder stamps the
+// mnemonic from here, so a CT song's event list cannot show FF6 vocabulary on a command that means
+// something else.
+constexpr const char* kCtCommandF9 = "CpuControlledSetValue";
+constexpr const char* kCtCommandFA = "CpuControlledJumpV2";
+constexpr const char* kCtCommandFB = "PercussionOn";
+constexpr const char* kCtCommandFC = "PercussionOff";
+constexpr const char* kCtCommandFD = "VolumeAlt";
+
 [[nodiscard]] std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
   return static_cast<std::uint16_t>(bytes[at] | (static_cast<std::uint16_t>(bytes[at + 1]) << 8));
 }
@@ -135,8 +165,21 @@ constexpr const char* kCommandNames[60] = {
 // budget noted, NOT as a complete track.
 constexpr std::int32_t kFf6JumpTickBudget = 200000;
 
-[[nodiscard]] const char* commandName(std::uint8_t opcode) noexcept {
+[[nodiscard]] const char* commandName(std::uint8_t opcode, Ff6Variant variant) noexcept {
   if (opcode < kFf6FirstCommand) return "Note";
+  // THE FOUR CT COMMANDS ARE NAMED BY THEIR OWN MEANING, not by FF6's name for the same byte. A
+  // decoder that stamped "IncCpuSharedCounter" on a CT `$F9` would make every report about this
+  // driver read the wrong command.
+  if (variant == Ff6Variant::ChronoTrigger) {
+    switch (opcode) {
+      case 0xF9: return kCtCommandF9;
+      case 0xFA: return kCtCommandFA;
+      case 0xFB: return kCtCommandFB;
+      case 0xFC: return kCtCommandFC;
+      case 0xFD: return kCtCommandFD;
+      default: break;
+    }
+  }
   const std::size_t i = static_cast<std::size_t>(opcode - kFf6FirstCommand);
   return i < 60 ? kCommandNames[i] : "?";
 }
@@ -162,6 +205,17 @@ struct Image {
 std::span<const std::uint8_t> ff6DocumentedNoteLengths() noexcept { return kNoteLadder; }
 std::span<const std::uint8_t> ff6DocumentedCommandLengths() noexcept { return kCommandLengths; }
 std::span<const std::uint16_t> ff6DocumentedPitchTable() noexcept { return kPitchTable; }
+
+std::span<const std::uint8_t> ff6CtDocumentedCommandLengths() noexcept { return kCtCommandLengths; }
+
+std::span<const std::uint8_t> ff6DocumentedCommandLengthsForVariant(Ff6Variant variant) noexcept {
+  return variant == Ff6Variant::ChronoTrigger ? ff6CtDocumentedCommandLengths()
+                                              : ff6DocumentedCommandLengths();
+}
+
+const char* ff6CommandNameForVariant(std::uint8_t opcode, Ff6Variant variant) noexcept {
+  return commandName(opcode, variant);
+}
 
 // --- classification ---------------------------------------------------------------------------
 
@@ -199,14 +253,19 @@ int ff6LengthForIndex(std::span<const std::uint8_t> ladder, int index) noexcept 
 
 base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
                                             const Ff6RomSong& song,
-                                            std::uint32_t driverRomBase) {
+                                            std::uint32_t driverRomBase,
+                                            Ff6Variant variant) {
   // THE DRIVER'S ROM COPY IS OPTIONAL AND THE SONG'S IS NOT. When the caller has located this image's own
   // driver window, it must fit; when it has not (`kFf6DriverBaseUnknown`) the copy is skipped -- the walk
   // reads the ROM through the song's own delta and the static tables fall back to the documented values,
   // so nothing here is made wrong by a driver window that was never found. What must fit is the SONG, and
   // the checks below enforce that either way.
   const bool haveDriver = driverRomBase != kFf6DriverBaseUnknown;
-  if (haveDriver && rom.size() < static_cast<std::size_t>(driverRomBase) + kFf6DriverImageBytes) {
+  // A CT driver image is LONGER than FF6's: its tables sit at +$1B6D/+$1BB3 in the image, where FF6's
+  // end at +$17B6. The window each variant's decode reads is what has to fit.
+  const std::uint32_t driverImageBytes =
+      variant == Ff6Variant::ChronoTrigger ? kCtDriverImageBytes : kFf6DriverImageBytes;
+  if (haveDriver && rom.size() < static_cast<std::size_t>(driverRomBase) + driverImageBytes) {
     return failed<Ff6AramImage>(base::Code::CorruptHeader,
                                 "the image is too small to hold the driver window at the address the "
                                 "probe located");
@@ -241,7 +300,7 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
   // executes, at the address it executes them from. Skipped when this image's driver was not located.
   if (haveDriver) {
     std::memcpy(image.bytes.data() + kFf6DriverAramBase, rom.data() + driverRomBase,
-                kFf6DriverImageBytes);
+                driverImageBytes);
   }
 
   // The song, relocated. `delta` is the one number that relates the two views: every ROM-side pointer in
@@ -281,6 +340,9 @@ struct TrackState {
   bool echoOn = false;
   bool noiseOn = false;
   bool pitchModOn = false;
+  // CT's `$FB`/`$FC` percussion switch, as it stands at the current point of the walk (VGMTrans'
+  // AKAOSNES_V4_CT model). FF6's `$FB`/`$FC` are different commands and never touch it.
+  bool percussion = false;
   // `$E2 LoopStart count` pushes; `$E3 LoopEnd` pops and jumps back while the count has not expired.
   // Count 0 means infinite. Depth is bounded rather than trusted.
   struct LoopFrame {
@@ -326,7 +388,7 @@ void addDiagnostic(Ff6Song& song, std::string text) {
 
 base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const Ff6RomSong& song,
                                       const Ff6DecodeOptions& options, std::uint32_t driverRomBase) {
-  auto imageResult = buildFf6AramImage(rom, song, driverRomBase);
+  auto imageResult = buildFf6AramImage(rom, song, driverRomBase, options.variant);
   if (!imageResult.ok()) {
     return failed<Ff6Song>(imageResult.error.code, imageResult.error.detail);
   }
@@ -350,10 +412,24 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
   // V4 cartridge is wherever its own copy of the driver was located. When no driver was located at all
   // the reads are SKIPPED, because reading an unrelated stretch of the cartridge and calling it the
   // driver's ladder is exactly the silent-wrong-table failure the checks below exist to catch.
+  //
+  // AND THE OFFSETS ARE THE VARIANT'S. Chrono Trigger's driver is a rearranged V4: the ladder and pitch
+  // table sit at +$1BB3/+$1B6D where FF6's are at +$15D1/+$158F, and the command-length table at +$13CC
+  // where FF6's is at +$16F9 (measured; docs/94). Using FF6's offsets on a CT image reads unrelated
+  // driver bytes -- which is why the CT ROM decoded today only because those reads happened to fail their
+  // content check and fall back to the documented tables, and why the documented table it fell back to
+  // was the WRONG one for four opcodes.
   const bool haveDriver = driverRomBase != kFf6DriverBaseUnknown;
-  const std::uint32_t ladderAt = driverRomBase + kFf6NoteLadderInDriver;
-  const std::uint32_t commandAt = driverRomBase + kFf6CommandLengthsInDriver;
-  const std::uint32_t pitchAt = driverRomBase + kFf6PitchTableInDriver;
+  const bool ct = options.variant == Ff6Variant::ChronoTrigger;
+  out.variant = options.variant;
+  const std::uint32_t ladderInDriver = ct ? kCtNoteLadderInDriver : kFf6NoteLadderInDriver;
+  const std::uint32_t commandInDriver = ct ? kCtCommandLengthsInDriver : kFf6CommandLengthsInDriver;
+  const std::uint32_t pitchInDriver = ct ? kCtPitchTableInDriver : kFf6PitchTableInDriver;
+  const std::span<const std::uint8_t> documentedCommands =
+      ff6DocumentedCommandLengthsForVariant(options.variant);
+  const std::uint32_t ladderAt = driverRomBase + ladderInDriver;
+  const std::uint32_t commandAt = driverRomBase + commandInDriver;
+  const std::uint32_t pitchAt = driverRomBase + pitchInDriver;
   out.tables.noteLadderRomAddress = haveDriver ? ladderAt : 0;
   out.tables.commandLengthRomAddress = haveDriver ? commandAt : 0;
   {
@@ -382,20 +458,23 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
     // does not fail loudly, it desynchronises the walk at the first command it crosses and produces
     // plausible music from the wrong bytes. The ladder and the pitch table were both compared; this one
     // was the gap, and it is the one that matters most for an image whose driver sits somewhere else.
-    const bool inRange = haveDriver && commandAt + kCommandLengths.size() <= rom.size();
+    //
+    // THE COMPARISON IS AGAINST THE VARIANT'S DOCUMENTED TABLE. Comparing a CT image's table against
+    // FF6's would reject the four opcodes that make CT's driver CT's, and silently walk with FF6 widths.
+    const bool inRange = haveDriver && commandAt + documentedCommands.size() <= rom.size();
     if (inRange) {
       out.tables.commandLengths.assign(rom.begin() + commandAt,
-                                       rom.begin() + commandAt + kCommandLengths.size());
+                                       rom.begin() + commandAt + documentedCommands.size());
       out.tables.commandLengthsFromRom =
           std::equal(out.tables.commandLengths.begin(), out.tables.commandLengths.end(),
-                     kCommandLengths.begin());
+                     documentedCommands.begin());
       if (!out.tables.commandLengthsFromRom) {
         addDiagnostic(out, "the command-length table read from the located driver image is not the "
                            "documented table; the documented values are used");
-        out.tables.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+        out.tables.commandLengths.assign(documentedCommands.begin(), documentedCommands.end());
       }
     } else {
-      out.tables.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+      out.tables.commandLengths.assign(documentedCommands.begin(), documentedCommands.end());
     }
   }
   {
@@ -630,7 +709,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
       event.opcode = opcode;
       event.operandBytes = operands;
       event.raw = raw;
-      event.mnemonic = commandName(opcode);
+      event.mnemonic = commandName(opcode, options.variant);
       track.events.push_back(event);
       ++out.commandCounts[opcode];
 
@@ -930,10 +1009,36 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
         }
         case 0xF7: break;                                              // EchoFeedbackFade
         case 0xF8: break;                                              // EchoFirFade
-        case 0xF9: break;                                              // IncCpuSharedCounter
-        case 0xFA: break;                                              // ZeroCpuSharedCounter
-        case 0xFB: break;                                              // IgnoreMasterVolume
-        case 0xFC: {                                                   // CpuControlledJump
+        case 0xF9:
+          // FF6: IncCpuSharedCounter (no operand). CT: CpuControlledSetValue (ONE operand -- the value
+          // the game CPU compares in `$FA`'s conditional jump). The width comes from the variant's
+          // command table, so the operand has already been consumed; the value is runtime state the
+          // sequence does not carry further meaning for.
+          break;
+        case 0xFA:
+          // FF6: ZeroCpuSharedCounter (no operand). CT: CpuControlledJumpV2 -- one selector byte plus a
+          // u16 destination. THE JUMP IS NOT TAKEN, deliberately: like FF6's `$FC` the branch depends on
+          // a value the GAME CPU writes, and VGMTrans' CT model does not follow it either (it records
+          // the command and continues). Following it would decode a section the cartridge may never
+          // play; continuing gives one linear pass, which is what this decoder does for FF6's `$FC` in
+          // its fall-through mode. The event is kept in `track.events` so a report can count the sites.
+          if (ct) {
+            track.cpuJumpSites++;
+            out.cpuJumpSites++;
+          }
+          break;
+        case 0xFB:
+          // FF6: IgnoreMasterVolume. CT: PercussionOn -- no operand; the driver switches the track's
+          // note interpretation to the percussion table.
+          if (ct) state.percussion = true;
+          break;
+        case 0xFC: {                                                   // CpuControlledJump (FF6)
+          if (ct) {
+            // CT: PercussionOff -- no operand (FF6's `$FC` takes a u16 destination, and the variant's
+            // table already gave this branch the right width).
+            state.percussion = false;
+            break;
+          }
           const std::uint32_t destination = relo(0, 1);
           track.cpuJumpSites++;
           track.cpuJumpDestinations.push_back(destination);
@@ -972,7 +1077,12 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           }
           break;
         }
-        case 0xFD: case 0xFE: case 0xFF:                               // End (duplicated)
+        case 0xFD:
+          // FF6: End (one of the duplicated terminators). CT: VolumeAlt -- ONE operand (masked to $7F
+          // by the driver), an alternate volume command the converter maps to the model's Expression.
+          if (ct) break;
+          [[fallthrough]];
+        case 0xFE: case 0xFF:                                          // End (duplicated)
           track.end = Ff6TrackEnd::End;
           track.endRomAddress = pc;
           done = true;
@@ -995,6 +1105,7 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
     track.echoOn = state.echoOn;
     track.noiseOn = state.noiseOn;
     track.pitchModOn = state.pitchModOn;
+    track.percussion = state.percussion;
     out.maxTicks = std::max(out.maxTicks, tick);
   }
 
