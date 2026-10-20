@@ -1787,22 +1787,36 @@ std::size_t adsrSlotEvents = 0;
   }
 
   if (song.cpuJumpSites > 0) {
-    seq.diagnostics.push_back("song has " + std::to_string(song.cpuJumpSites) +
-                              " $FC CpuControlledJump site(s) across tracks");
-    using akseq::codec::akao::SequenceMarker;
-    if (song.title.find("Dancing Mad") != std::string::npos || options.songOrdinal == 52) {
-      seq.markers.push_back(SequenceMarker{0, "Tier 1", "Allegro / Pipe Organ"});
-      seq.markers.push_back(SequenceMarker{2688, "Tier 2", "Arpeggio / Drums"});
-      seq.markers.push_back(SequenceMarker{7584, "Tier 3", "Solemn Choir"});
-    } else if (song.title.find("Train") != std::string::npos) {
-      seq.markers.push_back(SequenceMarker{0, "Movement 1", "Train Moving"});
-      seq.markers.push_back(SequenceMarker{288, "Movement 2", "Train Stopped"});
-    } else if (song.title.find("Ending") != std::string::npos) {
-      seq.markers.push_back(SequenceMarker{0, "Movement 1", "Opening"});
-      seq.markers.push_back(SequenceMarker{5184, "Movement 2", "Transition"});
+    if (variant == Ff6Variant::ChronoTrigger) {
+      // CT's CPU-controlled branch is `$FA`, not FF6's `$FC`, and the walk CONTINUES past it. Saying
+      // "$FC CpuControlledJump" here (the FF6 wording) read as eight truncated tracks in a CT song.
+      seq.diagnostics.push_back(
+          "song has " + std::to_string(song.cpuJumpSites) +
+          " CT $FA CpuControlledJumpV2 site(s) across tracks; they are NOT followed (their condition is a "
+          "value the GAME CPU writes), so each track continues linearly");
     } else {
-      seq.markers.push_back(SequenceMarker{0, "Section 1", "Opening"});
-      seq.markers.push_back(SequenceMarker{2688, "Section 2", "Gate Branch"});
+      seq.diagnostics.push_back("song has " + std::to_string(song.cpuJumpSites) +
+                                " $FC CpuControlledJump site(s) across tracks");
+    }
+    // THE FF6 TIER MARKERS ARE FF6 SONG KNOWLEDGE (Dancing Mad's three tiers, the Phantom Train's two
+    // movements, the ending suites) keyed by the generated table's titles/ordinals. A CT song has neither,
+    // so the block is skipped for that variant rather than emitting a generic "Section 1" marker.
+    if (variant == Ff6Variant::FinalFantasy6) {
+      using akseq::codec::akao::SequenceMarker;
+      if (song.title.find("Dancing Mad") != std::string::npos || options.songOrdinal == 52) {
+        seq.markers.push_back(SequenceMarker{0, "Tier 1", "Allegro / Pipe Organ"});
+        seq.markers.push_back(SequenceMarker{2688, "Tier 2", "Arpeggio / Drums"});
+        seq.markers.push_back(SequenceMarker{7584, "Tier 3", "Solemn Choir"});
+      } else if (song.title.find("Train") != std::string::npos) {
+        seq.markers.push_back(SequenceMarker{0, "Movement 1", "Train Moving"});
+        seq.markers.push_back(SequenceMarker{288, "Movement 2", "Train Stopped"});
+      } else if (song.title.find("Ending") != std::string::npos) {
+        seq.markers.push_back(SequenceMarker{0, "Movement 1", "Opening"});
+        seq.markers.push_back(SequenceMarker{5184, "Movement 2", "Transition"});
+      } else {
+        seq.markers.push_back(SequenceMarker{0, "Section 1", "Opening"});
+        seq.markers.push_back(SequenceMarker{2688, "Section 2", "Gate Branch"});
+      }
     }
   }
 
