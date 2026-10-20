@@ -33,6 +33,7 @@
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/reverb_to_echo.h"  // PS1 reverb -> FF6's hardcoded echo (docs/87 section 4)
+#include "akseq/play/lfo_forms.h"  // the model's LFO shape table: its LOOP LENGTH is part of the rate law
 
 #include <algorithm>
 #include <array>
@@ -708,38 +709,57 @@ std::uint8_t encodeTuning(int modelUnits) noexcept {
   return static_cast<std::uint8_t>(operand);
 }
 
-// The importer's `ff6DepthToFf7` numerator (18 x 27, docs/50 section 2.2's measured anchor), inverted.
-constexpr double kFf6DepthToFf7Numerator = 18.0 * 27.0;
-constexpr int kFf6LfoDepthMax = 255;
-constexpr int kFf6LfoRateMax = 63;
-
+// --- THE LFO INVERSE: the MEASURED FF6 law, not the model that preceded it ----------------------
+//
+// The direct cartridge measurement (docs/82 section 3, 2026-10-19) recast FF6's `$C9`/`$CB` operands:
+//
+//   raw[1]            = the FREQUENCY knob:  f = kFf6LfoHalfClockHz / raw[1]  (tempo-independent);
+//   raw[2] & $3F      = the AMPLITUDE knob:  p-p = ff6LfoAmplitudeCentsPp(raw2) cents (pitch-relative);
+//   raw[0]            = the delay, in music ticks.
+//
+// A model event is (delay, rate code, shape) plus a paired depth. FF7's rate law is loop-aware -
+// f = kFf7LfoHzAtRate1 * 39 / (rateCode * loopEntriesOfTheShape) - so the shape's OWN loop is read from
+// the player's table here. THE PREVIOUS INVERSE inverted a different law (an increment-based one that
+// measurement refuted) and a different depth anchor; with the corrected importer it would have emitted
+// the wrong frequency by a large factor, which is why the import and export halves landed together.
 struct V4LfoOperands {
   std::uint8_t delay = 0;
-  std::uint8_t depth = 255;
-  std::uint8_t rate = 0;
+  std::uint8_t frequency = 1;  // raw[1]: f = kFf6LfoHalfClockHz / this
+  std::uint8_t amplitude = 0;  // raw[2] & $3F: p-p from ff6LfoAmplitudeCentsPp
 };
 
+// Sentinel for "the model carried no paired depth event" (0xB5/0xB9). Valid model depths are 0..127.
+constexpr int kNoModelDepth = 255;
+
 // `on` is the model's Vibrato/Tremolo event (0xB4/0xB8): {delay, rate code, form}. `modelDepth` comes
-// from the paired 0xB5/0xB9 event when the converter emitted one.
+// from the paired 0xB5/0xB9 event, or kNoModelDepth when absent - which FF7's player renders as no
+// modulation, so the exported amplitude operand is the driver's own zero.
 V4LfoOperands lfoOperandsFor(const Event& on, int modelDepth) noexcept {
   V4LfoOperands out;
-  // The importer's delay conversion is `lround(delay / 36.8664 * 36.8664)` -- the identity at FF6's own
-  // tick rate -- so the operand travels back unchanged (Rule V-3 in reverse).
+  // The importer's delay conversion is `lround(delay / 36.8664 * 36.8664)` -- the identity in the
+  // shared tick domain (measured: 24/48/96 delay -> 26/51/103 frames at 56.1 ticks/s), so the operand
+  // travels back unchanged (Rule V-3 in reverse).
   out.delay = on.raw[0];
   int rateCode = on.raw[1] == 0 ? 1 : static_cast<int>(on.raw[1]);
   if (rateCode > 255) rateCode = 255;
-  // `ff6ConvertLfoRateWithDepth`'s target law, inverted: the model code names a target frequency, the
-  // target frequency names the driver's phase increment, and the increment names the FF6 rate.
-  const double targetHz = kFf7LfoHzAtRate1 * 39.0 / (static_cast<double>(rateCode) * 2.0);
-  const double increment = targetHz * kFf6LfoPhaseWord / kFf6LfoStepHz;
-  int depth = kFf6LfoDepthMax;
-  if (modelDepth > 0) {
-    depth = static_cast<int>(std::lround(kFf6DepthToFf7Numerator / static_cast<double>(modelDepth)));
-    depth = std::clamp(depth, 1, kFf6LfoDepthMax);
+  // The model shape's own loop length, from the player's table. Aliases (0x0D/0x0F -> 9, 0x0E -> 8)
+  // resolve through lfoForm; an index this build does not carry falls back to shape 6's 39 entries.
+  const unsigned shapeIndex = on.raw[2] & 0x0Fu;
+  const akseq::play::LfoForm* shape = akseq::play::lfoForm(shapeIndex);
+  const int loopEntries = (shape != nullptr && shape->count > 3)
+                              ? static_cast<int>(shape->count - 3 - shape->loopStart)
+                              : 39;
+  const double loop = loopEntries > 0 ? static_cast<double>(loopEntries) : 39.0;
+  const double targetHz = kFf7LfoHzAtRate1 * 39.0 / (static_cast<double>(rateCode) * loop);
+  // THE MEASURED FREQUENCY LAW, INVERTED. The operand is a byte and the driver's own sweep lives in
+  // 1..64, so the clamp is the operand's width, not a musical choice.
+  long frequency = std::lround(kFf6LfoHalfClockHz / targetHz);
+  frequency = std::clamp(frequency, 1L, 255L);
+  out.frequency = static_cast<std::uint8_t>(frequency);
+  // THE MEASURED AMPLITUDE LAW, INVERTED through the player's own depth law.
+  if (modelDepth != kNoModelDepth) {
+    out.amplitude = static_cast<std::uint8_t>(ff6LfoAmplitudeForDepth(modelDepth) & 0x3F);
   }
-  const int rate = static_cast<int>(std::lround(increment * depth / 256.0)) - 1;
-  out.rate = static_cast<std::uint8_t>(std::clamp(rate, 0, kFf6LfoRateMax));
-  out.depth = static_cast<std::uint8_t>(depth);
   return out;
 }
 
@@ -1139,7 +1159,7 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
           consumed[i + 1] = 1;
         }
         const V4LfoOperands lfo = lfoOperandsFor(e, modelDepth);
-        emit({0xC9, lfo.delay, lfo.depth, lfo.rate});
+        emit({0xC9, lfo.delay, lfo.frequency, lfo.amplitude});
         break;
       }
       case 0xB5:  // a depth with no vibrato to attach to
@@ -1160,7 +1180,7 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
           consumed[i + 1] = 1;
         }
         const V4LfoOperands lfo = lfoOperandsFor(e, modelDepth);
-        emit({0xCB, lfo.delay, lfo.depth, lfo.rate});
+        emit({0xCB, lfo.delay, lfo.frequency, lfo.amplitude});
         break;
       }
       case 0xB9:

@@ -877,6 +877,157 @@ int main() {
     }
   }
 
+  // ---- 10. THE LFO ROUND TRIP: THE MEASURED LAW IN BOTH DIRECTIONS ------------------------------
+  //
+  // THE DEFECT THIS PINS, AND WHY IT IS COUPLED TO THE IMPORT. The direct measurement (docs/82 3.1,
+  // 2026-10-19) recast FF6's two `$C9` operands: raw[1] is the FREQUENCY knob (f = 102.63/raw1, tempo-
+  // independent) and raw[2] & $3F is the AMPLITUDE knob (pitch-relative cents). FF7's rate law is
+  // loop-aware - f = 243.75 / (code x the shape's loop) - so the exporter must read the model shape's OWN
+  // loop and invert the measured frequency law; it must also invert the measured AMPLITUDE law through the
+  // player's depth law. The previous exporter inverted the obsolete increment law and the old depth anchor.
+  //
+  // THE MODEL THIS SECTION EXPORTS is exactly what the importer emits for the corpus's common FF6 setting
+  // (frequency operand 18 -> 5.70 Hz, amplitude operand 23 -> 18.0 cents, delay 48 -> ramped onset):
+  //   0xB4 {delay 48, rate code 3, shape 8}  -> f = 243.75/(3 x 16) = 5.078 Hz on the triangle's grid,
+  //                                             and form 08 is the ramped triangle (the measured onset)
+  //   0xB5 {depth 15}                        -> the player renders 17.2 cents p-p
+  // The inverse must emit raw[1] = lround(102.63 / 5.078) = 20 and raw[2] = 22 (the amplitude operand whose
+  // measured cents are nearest the model depth's 17.2). The OLD inverse would have emitted a rate operand
+  // two orders of magnitude away, which is why import and export landed together. The RAMP does not travel
+  // through the FF6 operands: the V4 driver produces it itself from the non-zero delay.
+  std::printf("== 10. LFO: the measured frequency and amplitude laws are mutual inverses ==\n");
+  {
+    Sequence lfoModel;
+    lfoModel.ppqn = 48;
+    lfoModel.tracks.resize(1);
+    Track& lfoTrack = lfoModel.tracks[0];
+    auto pushControl = [&](std::uint8_t opcode, std::uint8_t a, std::uint8_t b, std::uint8_t c,
+                           std::uint32_t offset, std::int32_t tick) {
+      Event e;
+      e.offset = offset;
+      e.opcode = opcode;
+      e.category = Category::Control;
+      e.operandBytes = 3;
+      e.raw = {a, b, c};
+      e.tick = tick;
+      lfoTrack.events.push_back(e);
+    };
+    // The event pair the importer emits for FF6 frequency operand 18 / amplitude operand 23 / delay 48:
+    // 0xB4 {delay 48, rate code 3, shape 8 (ramped triangle)}, 0xB5 {depth 15}. (The code is the shape-9
+    // grid point nearest the source frequency - form 08 shares its 16-entry loop; the exporter must invert
+    // THAT loop and the measured amplitude law.)
+    pushControl(0xB4, 48, 3, 8, 0, 0);
+    pushControl(0xB5, 15, 0, 0, 4, 0);
+    Event lfoNote;
+    lfoNote.offset = 6;
+    lfoNote.opcode = 0x00;
+    lfoNote.category = Category::Note;
+    lfoNote.tick = 0;
+    lfoNote.deltaTime = 192;
+    lfoNote.duration = 190;
+    lfoNote.key = 60;
+    lfoTrack.events.push_back(lfoNote);
+    Event lfoEnd;
+    lfoEnd.offset = 9;
+    lfoEnd.opcode = 0xA0;
+    lfoEnd.category = Category::End;
+    lfoEnd.tick = 192;
+    lfoTrack.events.push_back(lfoEnd);
+    lfoTrack.endTick = 192;
+    lfoTrack.reachedEnd = true;
+
+    SpcExportOptions lfoOptions = options;
+    lfoOptions.title = "lfo-roundtrip";
+    auto lfoExport = exportFf6Spc(lfoModel, base, lfoOptions);
+    Check(lfoExport.ok(), "the shape-9 vibrato model exports: " +
+                              (lfoExport.ok() ? std::string("ok") : lfoExport.error.detail));
+    if (lfoExport.ok()) {
+      auto outParsed = SpcSnapshot::fromBytes(lfoExport.value.spc);
+      Check(outParsed.ok(), "the LFO export parses as a .spc");
+      if (outParsed.ok()) {
+        const Ff6AramProbe outProbe = probeFf6SpcAram(outParsed.value.aram());
+        Check(outProbe.isFf6, "the LFO export is still an FF6 snapshot: " + outProbe.reason);
+        // Locate the one `$C9` the encoder wrote, inside the song region only.
+        std::uint32_t c9 = 0;
+        int hits = 0;
+        if (outProbe.isFf6) {
+          const std::uint16_t capacity = ff6SpcSongRegionCapacity(outParsed.value, outProbe);
+          const std::uint32_t begin = outProbe.trackRegionAram;
+          const std::uint32_t end =
+              begin + std::min<std::uint32_t>(capacity, 0x10000u - begin);
+          for (std::uint32_t at = begin; at + 3 < end; ++at) {
+            if (outParsed.value.readAram(static_cast<std::uint16_t>(at)) == 0xC9) {
+              if (hits == 0) c9 = at;
+              ++hits;
+            }
+          }
+        }
+        Check(hits == 1, "the export wrote exactly one $C9 (" + std::to_string(hits) + ")");
+        if (hits == 1) {
+          // FF6 `$C9` order: delay, raw[1] (frequency operand), raw[2] (amplitude operand).
+          const int gotDelay = outParsed.value.readAram(static_cast<std::uint16_t>(c9 + 1));
+          const int gotFrequency = outParsed.value.readAram(static_cast<std::uint16_t>(c9 + 2));
+          const int gotAmplitude = outParsed.value.readAram(static_cast<std::uint16_t>(c9 + 3));
+          std::printf("  exported $C9 = delay %d, frequency operand %d, amplitude operand %d "
+                      "(want 48, 20, 22)\n", gotDelay, gotFrequency, gotAmplitude);
+          Check(gotDelay == 48, "the delay operand survives the round trip (" +
+                                    std::to_string(gotDelay) + ")");
+          // 102.63 / 5.078 Hz = 20.21 -> operand 20. A 2-entry-loop inverse or an increment-based one
+          // would write a completely different number here, which is what this check exists for.
+          Check(gotFrequency == 20, "the frequency operand is the measured inverse, 20 (102.63/5.078 Hz; "
+                                    "got " + std::to_string(gotFrequency) + ")");
+          Check(gotAmplitude == 22, "the amplitude operand is the measured inverse of depth 15, 22 (got " +
+                                        std::to_string(gotAmplitude) + ")");
+          // And the file's own law values confirm it: 102.63/20 = 5.13 Hz (17.9 cents from the model's
+          // 5.078) and amplitude operand 22 = 17.2 cents (within a tenth of a cent of depth 15's 17.2).
+          const double fileHz = akseq::codec::snes::kFf6LfoHalfClockHz / std::max(1, gotFrequency);
+          const double modelHz = 243.75 / (3.0 * 16.0);
+          Check(std::fabs(1200.0 * std::log2(fileHz / modelHz)) < 30.0,
+                "the exported frequency operand re-reads the model's frequency within 30 cents");
+          Check(std::fabs(akseq::codec::snes::ff6LfoAmplitudeCentsPp(gotAmplitude) -
+                          akseq::codec::snes::ff7LfoRenderedCentsPp(15)) < 0.5,
+                "the exported amplitude operand re-reads the model depth's cents p-p within 0.5 cents");
+        }
+        // AND THE OTHER DIRECTION: the exported snapshot, re-imported, must describe the same LFO the
+        // model asked for - same shape, same depth, same delay, and the same rate to within the
+        // shape-9 grid step.
+        auto reread = decodeFf6SpcToFf7(outParsed.value);
+        Check(reread.ok(), "the exported snapshot re-imports: " +
+                               (reread.ok() ? std::string("ok") : reread.error.detail));
+        if (reread.ok()) {
+          int rateCode = -1, shape = -1, depth = -1, delay = -1;
+          for (const Track& track : reread.value.tracks) {
+            for (const Event& e : track.events) {
+              if (e.opcode == 0xB4 && rateCode < 0) {
+                delay = e.raw[0];
+                rateCode = e.raw[1];
+                shape = e.raw[2];
+              }
+              if (e.opcode == 0xB5 && depth < 0) depth = e.raw[0];
+            }
+          }
+          // The re-import sees delay 48 (non-zero), so the measured onset ramp selects form 08 - the same
+          // ramped triangle the model carried. The RAMP is therefore a property of the written operands,
+          // which is why it needs no model event of its own.
+          Check(shape == 8, "the re-imported event is the RAMPLED triangle shape 8 (the delay is non-zero)");
+          Check(rateCode == 3, "the re-imported rate code is the ramped triangle's grid point for the "
+                               "written frequency (3 = 5.078 Hz; got " + std::to_string(rateCode) + ")");
+          Check(depth == 15, "the re-imported depth is the measured amplitude mapping of the written "
+                             "operand 22 (15; got " + std::to_string(depth) + ")");
+          Check(delay == 48, "the re-imported delay is the model's 48 (" + std::to_string(delay) + ")");
+          // The grid check, in cents: the emitted code's frequency must be the nearest point on the
+          // ramped triangle's 16-entry loop to the model's intended 243.75/(3 x 16) Hz.
+          const double intendedHz = 243.75 / (3.0 * 16.0);
+          const double gotHz = 243.75 / (static_cast<double>(rateCode) * 16.0);
+          const double cents = std::fabs(1200.0 * std::log2(gotHz / intendedHz));
+          Check(cents <= 1200.0 * std::log2(3.0 / 2.0) + 1.0,
+                "the re-imported rate code is the nearest 16-entry-loop grid point to the model's frequency (" +
+                    std::to_string(cents) + " cents away, one grid step)");
+        }
+      }
+    }
+  }
+
   std::printf("ff6_spc_export: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

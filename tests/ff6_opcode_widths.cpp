@@ -367,67 +367,90 @@ int main() {
               " event(s) over " + std::to_string(kFf6RomSongCount) + " song(s))");
   }
 
-  // ---- 6. THE LFO RATE LAW, ANCHORED ON THE CARTRIDGE MEASUREMENT --------------------------------
+  // ---- 6. THE LFO FREQUENCY LAW, ANCHORED ON THE CARTRIDGE MEASUREMENT ---------------------------
   //
-  // THE DEFECT THIS PINS. docs/50 §2.1 pinned `f = increment x 36.8664 / 512` on ONE anchor (depth 255,
-  // rate 0 -> 0.144 Hz). MEASURED on the cartridge at 1.000 rows per emulated frame
-  // (`scratch/ff6/lfo_cells.py`, `$F8C0+x` sampled once per frame for 40 s): **increment 512 gives
-  // 0.4847 Hz**, half period 62 frames at 60.0988 fps -- and the `/512` form predicts 36.87 Hz for that
-  // voice, 76x the measurement. The corpus's own ledger showed the consequence: 299 of 300 sites clamped.
+  // THE HISTORY THIS REPLACES, kept because each wrong form was plausible. docs/50 §2.1 pinned
+  // `f = increment x 36.8664 / 512` on ONE anchor; a live capture replaced it with "increment 512 ->
+  // 0.4847 Hz"; two songs then gave 4.94 Hz at increment 341 and 7.51 Hz at 512; and a wall-clock trace
+  // on an unpinned rig produced the 1.24x-larger kFf6LfoStepHz = 2359.45 that this round measured to be
+  // 7.2 % high. THE CAUSE OF ALL OF THOSE was the same: the two `$C9` operands were read as a coupled
+  // rate law, and the wall-clock trace's timing was not the emulator's.
   //
-  // THE LAW NOW: `f = increment x kFf6LfoStepHz / (2 x 65536)`, `kFf6LfoStepHz` fixed by the measurement.
-  // The third check below is the one that fails if the constant ever drifts back to the 36.87 Hz timer.
-  // THE DEFECT THIS PINS, AND ITS OWN CORRECTION. docs/50 §2.1 pinned `f = increment x 36.8664 / 512` on ONE
-  // anchor (depth 255, rate 0 -> 0.144 Hz). A first live measurement (`scratch/ff6/lfo_cells.py`, `$F8C0+x`
-  // sampled once per frame for 40 s) replaced that with "increment 512 gives 0.4847 Hz" -- and THE USER'S EAR
-  // THEN CONTRADICTED IT: "the vibrato is not playing correctly, it's either really slow or not very deep".
-  // Re-measuring the SAME cell on two real songs, wraps per second with the pitch beside it
-  // (`scratch/lead/ff6_lfo_phase.py`), gives 4.94 Hz at increment 341 (`118 Gau`) and 7.51 Hz at 512
-  // (`111 Shadow`) -- a ratio of 1.52 against the increments' 1.50, so the increment law's SHAPE was right
-  // and only the scale was wrong, by 15.4x. `kFf6LfoStepHz` is 2359.45 now: the 2026-10-19 direct
-  // measurement (docs/82 3.1) renders increment 340 as a 6.14 Hz triangle, and the old pair is exactly
-  // 0.81x of that law -- a slow rig, not a different law. The values below are the old rig's times
-  // 1/0.81, i.e. what the same fixtures are under the resolved constant.
+  // THE MEASURED LAW (docs/82 3.1, 2026-10-19, frame-stamped traces): f = kFf6LfoHalfClockHz / raw[1],
+  // with kFf6LfoHalfClockHz = 102.63 Hz. raw[1] is the FREQUENCY operand; the old "increment" is real
+  // (the driver stores it) but is the AMPLITUDE scale and does not enter the frequency at all.
   {
-    const double gaugeHz = 341.0 * akseq::codec::snes::kFf6LfoStepHz / akseq::codec::snes::kFf6LfoPhaseWord;
-    const double shadowHz = 512.0 * akseq::codec::snes::kFf6LfoStepHz / akseq::codec::snes::kFf6LfoPhaseWord;
-    Check(std::fabs(gaugeHz - 6.12) / 6.12 < 0.01,
-          "the LFO law reproduces the re-measured `118 Gau` (increment 341 -> " + std::to_string(gaugeHz) +
-              " Hz against the resolved 6.12, within 1 %)");
-    Check(std::fabs(shadowHz - 9.22) / 9.22 < 0.01,
-          "and its `111 Shadow` (increment 512 -> " + std::to_string(shadowHz) +
-              " Hz against the resolved 9.22, within 1 %)");
-    Check(std::fabs(akseq::codec::snes::kFf6LfoPhaseWord - 131072.0) < 0.5,
-          "the LFO phase word is 2 x 65536, because the driver's triangle negates at each half period");
-    Check(akseq::codec::snes::kFf6LfoStepHz > 2200.0 && akseq::codec::snes::kFf6LfoStepHz < 2500.0,
-          "the LFO step rate is the CARTRIDGE-MEASURED one (2359.45 Hz = 64 x the 36.87 Hz timer at the "
-          "131072 phase word), not the old 0.81x-slow 1910 Hz");
+    const auto at18 = akseq::codec::snes::ff6ConvertLfoRate(18);
+    const auto at8 = akseq::codec::snes::ff6ConvertLfoRate(8);
+    const auto at32 = akseq::codec::snes::ff6ConvertLfoRate(32);
+    Check(std::fabs(at18.sourceHz - 5.70) < 0.02,
+          "the LFO law reproduces the measured frequencyOperand 18 -> " +
+              std::to_string(at18.sourceHz) + " Hz (traces: 5.7048/5.7041/5.6981)");
+    Check(std::fabs(at8.sourceHz * 8.0 - 102.63) < 0.4 && std::fabs(at32.sourceHz * 32.0 - 102.63) < 0.4,
+          "and the same K = f x operand holds at operands 8 and 32 (the 0.29 % sweep spread)");
+    Check(at18.targetRate == 3 && at18.shape == akseq::codec::snes::kFf6LfoShapeTriangle,
+          "the conversion emits the cartridge's triangle (form 09) at its nearest code for 5.70 Hz");
+    Check(akseq::codec::snes::kFf6LfoHalfClockHz > 100.0 &&
+              akseq::codec::snes::kFf6LfoHalfClockHz < 105.0,
+          "the LFO clock is the measured 102.63 Hz, not the dead increment scale (2359.45) or the timer");
   }
 
   // ---- 7. THE CORPUS'S EMITTED LFO RATES SIT INSIDE THE TARGET'S GRID ------------------------------
   {
     std::size_t lfoSites = 0;
     std::size_t clampedSites = 0;
+    std::size_t triangleSites = 0;
+    std::size_t smoothSites = 0;
+    std::size_t rampedSites = 0;
+    std::size_t delayedSites = 0;
     for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
       const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
       if (!decoded.ok()) continue;
       for (const akseq::codec::snes::Ff6Track& track : decoded.value.tracks) {
         for (const akseq::codec::snes::Ff6LfoSetting& lfo : track.vibrato) {
           ++lfoSites;
-          const auto c = akseq::codec::snes::ff6ConvertLfoRateWithDepth(lfo.rate, lfo.depth);
+          if (lfo.delay != 0) ++delayedSites;
+          const auto c = akseq::codec::snes::ff6ConvertLfoRate(lfo.frequencyOperand, lfo.delay != 0);
           if (c.clamped) ++clampedSites;
+          // The ramped and plain variants are the same waveform: triangle 08/09, sine 0A/0B, square 00/01.
+          if (c.shape == akseq::codec::snes::kFf6LfoShapeTriangle ||
+              c.shape == akseq::codec::snes::kFf6LfoShapeTriangleRamp) {
+            ++triangleSites;
+          }
+          if (c.smooth) ++smoothSites;
+          if (c.ramped) ++rampedSites;
         }
       }
     }
     Check(lfoSites > 250,
           "the corpus really carries vibrato sites (" + std::to_string(lfoSites) +
-              "); the clamp check below is vacuous without them");
-    // MEASURED after the fix: 0 of 300; the PRE-fix figure was 299 of 300. The bound is deliberately
-    // loose so this reports a regression to that scale rather than pinning today's number.
+              "); the checks below are vacuous without them");
+    // THE SHAPE POLICY, measured: the corpus's dominant frequency operand is 18 (5.70 Hz), which the
+    // triangle grid can hold within the 250-cent limit, so MOST sites must emit the cartridge's
+    // waveform; only the fast sites (operand 4/2) fall to the square. A conversion that reverts to an
+    // all-square emission moves every site out of these counts.
+    Check(triangleSites * 2 > lfoSites,
+          "most corpus sites emit the cartridge's triangle (" + std::to_string(triangleSites) + " of " +
+              std::to_string(lfoSites) + ")");
+    Check(smoothSites * 10 > lfoSites * 9,
+          "at least 90 % of corpus sites emit a SMOOTH form (triangle or sine; " +
+              std::to_string(smoothSites) + " of " + std::to_string(lfoSites) +
+              "); only the fastest rates fall to the square");
+    Check((lfoSites - smoothSites) * 10 < lfoSites,
+          "and the square fallback stays a minority (" + std::to_string(lfoSites - smoothSites) + " of " +
+              std::to_string(lfoSites) + ")");
+    // THE ONSET RAMP: 337 of the 340 corpus sites have a non-zero delay operand, and every one of them
+    // must emit a ramped form; the three delay-0 sites must not. This is the "ramp up" law's gate.
+    Check(delayedSites == 337,
+          "337 of the corpus's vibrato sites carry a non-zero delay operand (" +
+              std::to_string(delayedSites) + ")");
+    Check(rampedSites == delayedSites,
+          "every delayed site emits a ramped FF7 form and only those do (" + std::to_string(rampedSites) +
+              " ramped of " + std::to_string(delayedSites) + " delayed)");
+    // The corpus's frequency operands are inside the representable grid, so no site should clamp.
     Check(clampedSites * 10 < lfoSites,
-          "the corrected law leaves the corpus's emitted LFO rates inside the target's grid (" +
-              std::to_string(clampedSites) + " of " + std::to_string(lfoSites) +
-              " clamped; the pre-fix figure was 299, so a return to that scale fails here)");
+          "the measured law leaves the corpus's emitted LFO rates inside the target's grid (" +
+              std::to_string(clampedSites) + " of " + std::to_string(lfoSites) + " clamped)");
   }
 
   // ---- 9. FF6'S EXPLICIT ADSR COMMANDS REACH THE SEQUENCE -----------------------------------------

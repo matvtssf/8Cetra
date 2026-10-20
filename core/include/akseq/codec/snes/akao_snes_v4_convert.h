@@ -100,74 +100,59 @@ inline constexpr double kFf6DelayTickHz = kFf6Timer0Hz;
 // absolute scale" and it is not re-litigated here.
 inline constexpr double kFf6TicksPerQuarter = 48.0;
 
-// FF6's LFO rate law. THE DOCUMENTED FORM WAS OVER-GENERALISED FROM A SINGLE ANCHOR; this is the
-// correction, measured from the cartridge at 1.000 rows per emulated frame.
+// --- FF6's LFO: THE LAWS AS MEASURED ON THE CARTRIDGE (2026-10-19) --------------------------------
 //
-// WHAT THE DRIVER DOES, read to the end of the per-tick step (ARAM `$1302..$133B`) and of the rate law it
-// calls (`$133C..$1365`):
+// Everything below supersedes the docs/49-50 model this header carried before. That model read the two
+// `$C9` operands (delay, raw[1], raw[2]) as (delay, depth, rate), collapsed them into
+// `increment = ((rate+1)*256/depth) & ~3`, and converted that increment to Hz with 2359.45. A direct
+// measurement (Mesen 2 MCP rig, frame-timed traces of one-note .spc fixtures on the unmodified FF6
+// driver - 43 traces, fixtures `ff6_o2_<raw1>_o3_<raw2>[...]`; docs/82 section 3) shows the operands
+// DECOUPLE, and names each one by the effect it has:
 //
-//     handler `$12E3`:  operand 2 -> the rate law's DIVISOR (`mov dp,a $98`)
-//                       operand 3 -> `and a,#$3f`, the RATE (0..63)
-//                       -> increment at `$F7C0+x` (low) / `$F7C1+x` (high)
-//     step    `$1302`:  YA = increment; --YA; YA = phase + YA; phase = YA    (phase is `$F7C0+x`)
-//                       ... then the depth law, then the output at `$F8C0+x`
-//     rate law `$133C`: `and a,#$3f` / `inc a` / YA = a<<8 / YA /= depth / (YA>>2)<<2 / min 4
+//   raw[1] (`$C9+2`) = the FREQUENCY KNOB. The driver's per-voice countdown cell `$F6C1` is RELOADED
+//        FROM IT (measured reloads: 18 for raw1=18, 8 for raw1=8) and decremented at a fixed
+//        ~205.3 events/s; each wrap flips the triangle's direction, so
+//              f_LFO = kFf6LfoHalfClockHz / raw[1]        kFf6LfoHalfClockHz = 102.63 Hz
+//        Measured f on the sweep: 25.67 Hz at raw1=4, 12.83 at 8, 8.62 at 12, 5.705 at 18, 4.28 at 24,
+//        3.21 at 32, 2.15 at 48 - i.e. the constant is 102.6-102.7 Hz across four octaves. It is
+//        INDEPENDENT OF raw[2] (5.705 Hz at raw2=8, 18, 23, 47 and 63 alike) and INDEPENDENT OF TEMPO
+//        (5.7048 Hz at tempo operand 46, 5.7041 at 70, 5.6981 at 140 - 0.12 % spread).
 //
-// so `increment = max(4, ((rate + 1) x 256 / max(depth,1)) & ~3)` -- the COUPLED LAW this project already
-// implements, and it is CORRECT.
+//   raw[2] & $3F (`$C9+3`; the driver masks it, confirmed by raw2=127 and 63 giving the SAME amplitude)
+//        = the AMPLITUDE KNOB. The `$F7C0` increment cell really is
+//        max(4, ((raw[2]&$3F)+1)*256/raw[1]), but it sets the AMPLITUDE, not the frequency: the S-DSP
+//        PITCH register is the note's own pitch plus a UNIPOLAR 0..p-p triangle. P-p register units at
+//        C4 (pitch 1608): 0, 0, 1, 2, 6, 12, 17, 23, 34, 46 for raw2 = 0, 1, 2, 4, 8, 16, 23, 32, 47, 63.
+//        The amplitude is PITCH-RELATIVE like FF7's: key 48/60/84 hold 12.9/13.9/14.5 cents at the same
+//        operands while the register units scale with the note (6/13/54). So the conversion can work in
+//        CENTS and is exact across the keyboard; the register-unit form is only the measurement's unit.
 //
-// WHAT WAS WRONG IS THE SCALE FACTOR. docs/50 §2.1 pins `f = increment x 36.8664 / 512` on ONE anchor: at
-// `depth 255, rate 0` the increment is 256 and the doc says 0.144 Hz, and `256 x 36.8664 / 512 = 0.144`.
-// That anchor is consistent with the simple form and does NOT generalise. MEASURED on the cartridge
-// (`scratch/ff6/lfo_cells.py`, `$F8C0+x` sampled once per emulated frame for 40 s): **increment 512 gives
-// 0.485 Hz**, half period 62 frames at 60.0988 fps. The `/512` form predicts **36.87 Hz for that voice --
-// 76x the measurement.**
-//
-// The measured point fixes the scale instead:
-//
-//     f = increment x kFf6LfoStepHz / kFf6LfoPhaseWord
-//
-// THE SCALE WAS RESOLVED 2026-10-19, AND THE OLD MEASUREMENTS WERE SLOW BY 0.81x.
-//
-// The two historical points (`118 Gau` 4.94 Hz at increment 341, `111 Shadow` 7.51 Hz at 512) agreed on the
-// law's SHAPE but not its scale, and the "3.366x timer conflict" was recorded as open. A direct cartridge
-// measurement on the Mesen 2 MCP rig (F: drive, headless) with a purpose-built one-note .spc now fixes both:
-//
-//   `ff6_singlenote_r23_x18.spc`, `$C9` delay 0 / depth 18 / rate 23 -> increment 340:
-//       the DSP PITCH register is a TRIANGLE, period 0.163 s = **6.14 Hz**;
-//   the base song's own phrase (48 ticks, decoded by `tools/lfo_oracle/ff6_spc_dump`) repeats every
-//       1.310 s in the same rig, against 48 / 36.8664 = 1.302 s predicted by the driver's timer -- 0.6%,
-//       so the emulator runs at real time and the 6.14 Hz is cartridge truth, not a rig artefact.
-//
-// 6.14 Hz at increment 340 is **0.018 Hz per increment**. The old 4.94/7.51 are exactly 0.807/0.814 of the
-// same law, i.e. ONE constant scale error in that rig (0.81x slow), not a different law -- which is why the
-// increment ratios matched (1.52 vs 1.50).
-//
-//     f = increment * 0.018 Hz
-//       = increment * (36.8664 * 64) / 131072      (what this file's two constants encode)
-//
-// The timer conflict is therefore resolved in magnitude: 2359.45 / 36.8664 = 64.0. Whether the driver
-// advances the 131072 phase word 64 times per timer tick, or advances a 2048-entry phase word once per
-// tick, is a decomposition the measurement does not separate -- the PRODUCT is measured. The documented
-// single anchor (depth 255, rate 0 -> 0.144 Hz) is SUPERSEDED: it belongs to the 0.81x-slow scale.
-//
-// `kFf6LfoPhaseWord` stays `2 x 65536` because the phase word the driver accumulates is 16 bits and its
-// triangle negates the output at each half period; the step rate then carries the measured product.
-inline constexpr double kFf6LfoStepHz = 2359.45;       // measured 2026-10-19: increment 340 -> 6.14 Hz,
-                                                       // with the rig's real-time proven by a 48-tick phrase
-inline constexpr double kFf6LfoPhaseWord = 131072.0;   // 2 x 65536: one cycle is two half-period wraps
+// SO:      f (Hz)        = kFf6LfoHalfClockHz / raw[1]
+//          p-p (cents)   = kFf6LfoAmpCentsPerStep * (raw[2] & $3F)
+// both independent of the other operand and of tempo. THE OLD "increment -> Hz" DECOMPOSITION IS GONE:
+// the driver still computes that increment, but it is not the frequency of anything.
+inline constexpr double kFf6LfoHalfClockHz = 102.63;  // f = this / raw[1]; event clock = 2x this
+// Amplitude: p-p register units = kFf6LfoAmpUnitsPerStep * (raw[2] & $3F) at the reference pitch (C4,
+// register 1608). The least-squares fit over the operand sweep 8..63 is 0.7276 units/step (max residual
+// 0.33 units). The amplitude is PITCH-RELATIVE, so the conversion uses the RELATIVE excursion and the
+// cents form below is pitch-independent; the register-unit figure is the measurement's own unit.
+inline constexpr double kFf6LfoAmpUnitsPerStep = 0.7276;
+// The pitch register the amplitude law's REGISTER-UNIT form was measured against (C4's flat pitch).
+inline constexpr double kFf6LfoAmpReferencePitch = 1608.0;
 
-// The simple form's slope AT THE DEPTH docs/50's single anchor used. Kept ONLY so the historical derivation
-// and `ff6ConvertLfoRate` (the depth-255 special case the tests pin) stay reproducible -- it is NOT the
-// general law, and it is named so a reader cannot mistake it for one.
-inline constexpr double kFf6LfoHzPerRateStep = 0.018;  // 2026-10-19: supersedes 0.144 (0.81x-slow scale)
-inline constexpr double kFf6LfoDocumentedAnchorHz = 0.144;  // SUPERSEDED anchor, kept for history
-inline constexpr double kFf6LfoIncrementPerRateStep = 256.0;
+// FF6's vibrato p-p in CENTS for an amplitude operand: the register excursion is pitch-relative, so the
+// relative swing is units/P_ref and the cents form needs no note pitch. Used by the depth mapping; the
+// gates compare its output with the measured fixture values.
+[[nodiscard]] inline double ff6LfoAmplitudeCentsPp(int amplitudeOperand) noexcept {
+  const double units = kFf6LfoAmpUnitsPerStep * static_cast<double>(amplitudeOperand & 0x3F);
+  const double relative = units / kFf6LfoAmpReferencePitch;
+  if (relative <= 0.0) return 0.0;
+  return 1200.0 * std::log2((1.0 + relative / 2.0) / (1.0 - relative / 2.0));
+}
 
-// FF6's TIMER, and its relation to the LFO. `8000/(256-$27)` = 36.8664 Hz is the SPC700 timer interrupt and
-// the driver really does start it (`$0F8D`, above); the DELAY counters run on it. The LFO's phase advances
-// 64x per timer tick at the 131072 phase word (2359.45 / 36.8664 = 64.0), which is the measured PRODUCT;
-// see `kFf6LfoStepHz`. The old "3.366x conflict" was a 0.81x-slow measurement rig, now closed.
+// FF6's TIMER. `8000/(256-$27)` = 36.8664 Hz is the SPC700 timer interrupt and the driver really does
+// start it (`$0F8D`); the DELAY counters and the music tick run on it. The LFO does NOT: its event clock
+// is the fixed 205.3 Hz above, which is why the LFO rate is tempo-independent while delays are not.
 inline constexpr double kFf6LfoTickHz = kFf6Timer0Hz;
 
 // FF7's side of the same contract, from the player's own law: `kAkaoVibratoRate1Hz / code`, so a LARGER
@@ -178,6 +163,39 @@ inline constexpr double kFf7LfoHzAtRate1 = 6.25;
 // FF7's rate codes are 8-bit and code 0 is not a usable divisor, so the grid is 1..255.
 inline constexpr int kFf7LfoMinRate = 1;
 inline constexpr int kFf7LfoMaxRate = 255;
+
+// THE SHAPE THE CONVERTER EMITS, AND WHY THERE ARE TWO AXES TO CHOOSE ON.
+//
+// AXIS 1 - THE WAVEFORM. FF6's driver produces a TRIANGLE (measured: a smooth staircase, min = the
+// note's own pitch, max = pitch + p-p, symmetric rise/fall), so the native-shaped target is FF7 form 09
+// (16-entry triangle) and that is preferred. FF7's RATE GRID is the obstacle: a form's loop length is
+// part of its frequency law (one table entry per `rate` effects clocks, docs/82 1.1), so form 09's grid
+// is 243.75/(16*code) Hz - codes 1..4 are 15.23, 7.62, 5.08, 3.81 Hz - and the corpus's dominant FF6
+// frequency, 5.70 Hz, lands 10.9 % slow on code 3. The converter therefore falls to form 0B (the
+// 20-entry sine, grid 12.19/code) when the triangle cannot hold the rate within
+// kFf6LfoSmoothRateLimitCents, and to the square (2-entry loop, fine grid) for the fastest sites
+// (raw1=4 is 25.7 Hz, above every smooth form's top). The residual is reported in
+// `Ff6LfoConversion::errorCents`; the target's grid is the limit.
+//
+// AXIS 2 - THE ONSET RAMP, MEASURED 2026-10-19. When the `$C9` DELAY operand is NON-ZERO (337 of the
+// corpus's 340 vibrato sites; 305 of them delay 48), the cartridge's vibrato does not start at full
+// depth: its first four cycles run at 1/4, 2/4, 3/4 and then full p-p, and the ramp REPLAYS at every
+// note's key-on (measured on both notes of a two-note fixture; `trace_frame_ff6_d24/d48/d96_r23_x18`).
+// With delay 0 there is NO ramp - the first cycle is already full (measured: `ff6_d0_*`). That is
+// EXACTLY what FF7's ramped forms encode: form 08 (triangle) has 48 ramp entries = three 16-entry
+// cycles at 1/4, 2/4, 3/4 of full, then loops at full; form 0A is the same ramp on the 20-entry sine;
+// form 00 is a ramped staircase that then loops as a square. So the converter emits the RAMPED VARIANT
+// when the delay operand is non-zero and the plain variant when it is zero - same loop length, same
+// rate code, only the onset differs.
+inline constexpr int kFf6LfoShapeTriangle = 9;      // FF7 form 09: 16-entry triangle, no ramp
+inline constexpr int kFf6LfoShapeTriangleRamp = 8;  // FF7 form 08: same triangle, 3-cycle 1/4..3/4 ramp
+inline constexpr int kFf6LfoShapeSine = 0x0B;       // FF7 form 0B: 20-entry sine, no ramp
+inline constexpr int kFf6LfoShapeSineRamp = 0x0A;   // FF7 form 0A: same sine, 3-cycle ramp
+inline constexpr int kFf6LfoShapeSquare = 1;        // FF7 form 01: pure square, no ramp
+inline constexpr int kFf6LfoShapeSquareRamp = 0;    // FF7 form 00: ramp then full square loop
+inline constexpr double kFf6LfoSmoothRateLimitCents = 250.0;
+inline constexpr int kFf6LfoShapeTriangleLoop = 16;  // forms 08/09: count - 3 control - loopStart = 16
+inline constexpr int kFf6LfoShapeSineLoop = 20;      // forms 0A/0B: 20
 
 // FF7's CORPUS-DOMINANT vibrato, which ARRANGE uses in full: `delay 96 rate 1 shape 6` x976 of the
 // 1077 FF7 0xB4 events, `depth 10` x977 (docs/10 section 10.4's census; docs/82 section 6). The old
@@ -208,29 +226,50 @@ struct Ff6LengthSplit {
 
 // --- LFO conversion (Rules V-1, V-2, V-3) ----------------------------------------------------
 
-// An LFO setting converted for the target, WITH ITS ERROR. The error is the whole point of Rule V-1:
-// "report the nearest achievable and the error rather than silently clamping".
+// An LFO frequency converted for the target, WITH ITS ERROR. The error is the whole point of Rule V-1:
+// "report the nearest achievable and the error rather than silently clamping". `shape` is the FF7 form
+// the conversion chooses (see the shape block above), and `smooth` is false exactly when that choice had
+// to fall back to the square for rate fidelity.
 struct Ff6LfoConversion {
   bool valid = false;
-  double sourceHz = 0.0;   // FF6's own rate law applied to the source rate
-  int targetRate = 0;      // FF7's rate code, direction inverted
-  double targetHz = 0.0;   // what that code actually gives
+  double sourceHz = 0.0;   // FF6's measured law: kFf6LfoHalfClockHz / raw[1]
+  int targetRate = 0;      // FF7's rate code for the chosen shape, direction inverted
+  double targetHz = 0.0;   // what that code actually gives on that shape's loop
   double errorHz = 0.0;    // targetHz - sourceHz; reported, never hidden
   double errorCents = 0.0; // the error as a ratio in cents, which is how a listener hears it
-  // TRUE WHEN THE SOURCE RATE IS OUTSIDE WHAT THE TARGET CAN EXPRESS. FF6 reaches down to 0.144 Hz and
-  // FF7's slowest code (255) is 0.0245 Hz, so the slow end FIT here - the opposite of the FF6 -> FF4 case
-  // docs/50 section 13 records, where most of FF6's grid was unreachable.
+  int shape = kFf6LfoShapeTriangle;  // FF7 form emitted (8/9 triangle, 0A/0B sine, 0/1 square)
+  bool smooth = true;      // false when no smooth form could hold the rate (square fallback)
+  bool ramped = false;     // true when the delay operand asked for the cartridge's onset ramp
   bool clamped = false;
 };
 
-[[nodiscard]] Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept;
+// The frequency conversion from FF6's raw[1] frequency knob. `ramped` is the MEASURED onset behaviour:
+// pass true when the `$C9` delay operand is non-zero, which makes the cartridge fade the vibrato in over
+// its first four cycles (docs/82 3.1) - the conversion then selects the ramped form (08 / 0A / 00), the
+// same waveform and loop length as the plain form but with the 3-cycle quarter-step ramp.
+[[nodiscard]] Ff6LfoConversion ff6ConvertLfoRate(int frequencyOperand, bool ramped) noexcept;
 
-// THE SAME CONVERSION WITH THE COUPLED LAW, which is what the driver actually computes. `ff6ConvertLfoRate`
-// above is the depth=255 special case kept for the tests that pin the historical derivation; this overload
-// is what the emitter uses, because every real site has a depth.
-[[nodiscard]] Ff6LfoConversion ff6ConvertLfoRateWithDepth(int rate, int depth) noexcept;
+// The no-ramp form of the same call, for callers that only care about the frequency grid (tests, and
+// callers that have no delay operand to inspect). Equivalent to passing `ramped = false`.
+[[nodiscard]] inline Ff6LfoConversion ff6ConvertLfoRate(int frequencyOperand) noexcept {
+  return ff6ConvertLfoRate(frequencyOperand, false);
+}
 
-// Rule V-3: a delay in FF6 ticks becomes a delay in the target's ticks through SECONDS.
+// THE AMPLITUDE MAPPING, measured: FF6's raw[2] & $3F sets a pitch-relative p-p excursion of
+// kFf6LfoAmpCentsPerStep cents per step. FF7's 0xB5 depth is inverted through the player's own integer
+// law (`ff7LfoRenderedCentsPp`), so the two sides are compared in the same unit.
+[[nodiscard]] int ff6LfoDepthForAmplitude(int amplitudeOperand) noexcept;
+[[nodiscard]] int ff6LfoAmplitudeForDepth(int ff7Depth) noexcept;
+
+// The FF7 player's rendered p-p cents for a 0xB5 depth at the reference pitch: the same integer law
+// player.cpp's `applyModulation` applies (positive offsets doubled). Exposed so the gates can compare
+// the conversion against the player instead of against a second copy of the formula.
+[[nodiscard]] double ff7LfoRenderedCentsPp(int ff7Depth) noexcept;
+
+// Rule V-3: a delay in FF6 ticks becomes a delay in the target's ticks through SECONDS. The measurement
+// confirms the delay operand counts MUSIC TICKS (24/48/96 -> 26/51/103 frames, 56.1 ticks/s at tempo 70),
+// and the model's tick domain is the FF6 tick domain, so the converter passes FF6's tick rate and gets
+// the identity - which is what the audit's 0 % delay error has always been.
 [[nodiscard]] int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept;
 
 // --- FF6's `$DB` tuning: an ABSOLUTE 16-BIT ADDEND ON THE PITCH REGISTER ----------------------
@@ -343,6 +382,12 @@ struct Ff6ConvertCensus {
   std::size_t vibratoConverted = 0;
   std::size_t tremoloConverted = 0;
   double worstLfoErrorCents = 0.0;
+  // The measured shape policy's ledger (docs/82 3.1): which FF7 form each converted site emits. The
+  // corpus should be overwhelmingly triangle with a few sine and square sites; a change that turns the
+  // triangle off entirely moves every count into `lfoSquareSites`, which a gate checks.
+  std::size_t lfoTriangleSites = 0;
+  std::size_t lfoSineSites = 0;
+  std::size_t lfoSquareSites = 0;
 
   // Rule S-1's ledger: notes emitted under a slur or legato, which is what the flag actually changes.
   std::size_t notesUnderSlur = 0;

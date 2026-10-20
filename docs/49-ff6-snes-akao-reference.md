@@ -3323,10 +3323,22 @@ the output at `$F8C0+x`. The measurement above is the ground truth it must repro
 
 
 
+> **[M] 2026-10-19: R-1 AND R-2 ARE CLOSED, AND THE MODEL IN THE SECTION ABOVE IS RETIRED.** A
+> frame-stamped measurement of the unmodified driver (docs/82-ff6-lfo-oracle.md §3.1: 43 traces, 113
+> one-note fixtures on `FF6SNES/316 The Prelude.spc`) shows the frequency is `f = 102.63 / raw[1]` Hz,
+> tempo-independent and independent of raw[2]; the amplitude is a pitch-relative p-p of
+> `0.7276 × (raw[2] & $3F)` register units at C4 (≈0.783 cents/step), a triangle, unipolar UP from the
+> note's pitch; the pitch register is rewritten once per music tick. The `$F7C0` increment IS
+> `((raw[2]&$3F)+1)×256/raw[1] & ~3` (measured 128/340/680/768) but it is the AMPLITUDE scale, not a
+> frequency — so "0.485 Hz at increment 512", the 124.07 Hz calibration and the 3.366× timer "conflict"
+> are all artefacts of giving the increment a frequency role and of using WALL-CLOCK timestamps on an
+> unpinned rig. R-2's cents-per-depth law is measured, not a stated bound. The gate is
+> `tests/ff6_lfo_measured_law`.
+
 | # | question | what would close it |
 |---|---|---|
-| R-1 | **The LFO step rate's MECHANISM.** The law is FIXED and calibrated on the measurement (§14.5l-bis: 0.4847 Hz at increment 512; clamps 299/300 -> 0/300), but the driver's own timer init starts T0 at **36.8664 Hz** while the measured step rate is **124.07 Hz** -- a **3.366x** conflict with no established cause (the delay counter can only REDUCE the rate) | a debugger write-watchpoint on the per-tick step, or a trace that reads `$F7C0+x` and the SPC700 timer counter together, so the event rate is observed rather than inferred |
-| R-2 | The cents-per-depth-unit law for the LFO depth (docs/50 §2.2) | the same capture at two known depths; the current conversion states its bound and does not claim a law |
+| ~~R-1~~ | ~~**The LFO step rate's MECHANISM.** ...~~ **CLOSED 2026-10-19 (docs/82 §3.1)**: the LFO event clock is a fixed 205.3 events/s, the countdown `$F6C1` reloads from raw[1], and the frequency is `f = 102.63/raw[1]`; there is no "step rate" to reconcile with the timer because the increment cell is the amplitude scale, not a frequency | measured; gate `tests/ff6_lfo_measured_law` |
+| ~~R-2~~ | ~~The cents-per-depth-unit law for the LFO depth (docs/50 §2.2)~~ **CLOSED 2026-10-19 (docs/82 §3.1)**: p-p = `0.7276 × (raw[2] & $3F)` register units at C4, pitch-relative (12.9/13.9/14.5 cents at keys 48/60/84); raw[2] is masked to six bits; the conversion inverts the player's own depth law | measured; gate `tests/ff6_lfo_measured_law` |
 | R-3 | `$DB`'s note-dependence: FF6's addend is register-proportional, FF7's is a flat interval | a trace at two octaves with the same `$DB` operand |
 | R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. **INIT PATH SEARCHED THIS ROUND AND THE TABLE IS NOT IN THE IMAGE**: the driver image contains NO write to `$1A00`/`$1A80` (`d5 80 1a` / `d5 00 1a` occur ZERO times in `0x050710..0x051EB6`), so the table is filled by a bulk copy or from the CPU; the live bytes DO occur in the ROM at `0x05203A`, but their delta to ARAM is `0x505BA`, NOT `0x050510`, so they fail the `ARAM == ROM + 0x050510` standard and the match is a coincidence, not the source | **the game's own 65816 code**, or a Mesen trace watching which bytes the CPU writes to `$2140`-`$2143` during a song load — the APU-side copy would then be findable. `.spc` remains oracle-only, so a snapshot of `$1A80` cannot be an import input |
 | ~~R-7~~ | ~~Mid-song `$F0` tempo changes are dropped~~ **CLOSED this round** (§14.5f): FF7 `0xE8` Tempo events **77 -> 407**, every non-zero `$F0` emitted at its own tick, encode still 77/77 with 0 width mismatches | — |

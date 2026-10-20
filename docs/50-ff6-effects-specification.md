@@ -181,6 +181,16 @@ from reading the wrong register. The table above is the corrected derivation.)*
 
 ### 2.1a The measured LFO rate law (2026-10-13)
 
+> **[M] 2026-10-19: THIS SECTION'S `increment -> Hz` READING IS SUPERSEDED, AND SO IS THE `.4847 Hz`
+> POINT.** A frame-stamped measurement of the unmodified cartridge driver (docs/82-ff6-lfo-oracle.md
+> §3.1, 43 traces, fixtures on `FF6SNES/316 The Prelude.spc`) shows the frequency is set by `$C9`
+> operand 2 ALONE: **`f = 102.63 / op2` Hz**, independent of operand 3 and of tempo (5.7048/5.7041/5.6981
+> Hz at tempo operands 46/70/140; 25.67/12.83/5.705/2.15 Hz at op2 = 4/8/18/48). The `$F7C0` increment
+> this section reads is real — `max(4, ((raw[2]&$3F)+1)*256/raw[1] & ~3)` — but it is the AMPLITUDE
+> scale, not a frequency. The `/512` form, the "3.366× conflict" and the claim that the step rate is
+> 124.07 Hz are all retired; the wall-clock trace that produced them is the reason they looked coherent.
+> The gate is `tests/ff6_lfo_measured_law`.
+
 **The measurement.** A headless Mesen run of the ROM, sampling ARAM **once per emulated frame, 1.000 rows
 per frame**, for 40 s of wall time — 128,934 rows — reading `$F7C0+x` (the increment the handler stores),
 `$F8C0+x` (the output the pitch law consumes) and `$0151+x` (the control byte the dispatcher tests).
@@ -262,6 +272,15 @@ increment word twice (so the delta and the rate are coupled), and the result is 
 read to the end this round. **What is `[D]` is the coupling** — the depth operand reaches the rate law as
 the divisor, so **depth and rate are not independent**: at a fixed `rate`, increasing `depth` *slows* the
 LFO as well as reducing its excursion by an amount that has not been separated.
+
+> **[M] 2026-10-19: THE AMPLITUDE LAW IS MEASURED NOW, AND THIS SECTION'S OPERAND READING IS
+> CORRECTED.** docs/82 §3.1: the AMPLITUDE knob is `$C9` operand 3, masked to six bits (raw[2]=127 and 63
+> measure the SAME p-p), and it sets a **pitch-relative** p-p excursion of `0.7276 × (raw[2] & $3F)` S-DSP
+> PITCH register units at C4 — 0, 2, 6, 12, 17, 23, 34, 46 units for operands 0, 4, 8, 16, 23, 32, 47, 63,
+> i.e. ≈0.783 cents/step, and 12.9/13.9/14.5 cents at keys 48/60/84. The waveform is a TRIANGLE, unipolar
+> UP from the note's own pitch. Operand 2 is the FREQUENCY knob, so depth and rate are INDEPENDENT — the
+> "coupled" reading above is the same mis-assignment §2.1a records. The converter's mapping is measured
+> (`ff6LfoAmplitudeCentsPp` / `ff6LfoDepthForAmplitude`), not a conservative band.
 
 **[M] And the live trace shows the effect is real.** In *216 uh* every sounding voice's `PITCH` register
 oscillates: voice 0 shows **180 distinct values over 1,020 samples**, voice 1 shows 80 distinct values,

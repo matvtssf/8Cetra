@@ -166,87 +166,29 @@ std::uint8_t volumeToFf7(std::uint8_t ff6Volume) noexcept { return ff6Volume & 0
 // 7-bit as well.
 std::uint8_t panToFf7(std::uint8_t ff6Pan) noexcept { return ff6Pan & 0x7F; }
 
-// FF6's LFO DEPTH -> FF7's, AND THIS IS A MEASURED ANCHOR RATHER THAN A COPY.
+// --- FF6's LFO amplitude -> FF7's depth, MEASURED ---------------------------------------------
 //
-// WHY THE COPY WAS CATASTROPHIC: FF7's depth operand is a BITFIELD. `player.cpp:1435` reads
+// The measurement is in the header's LFO block and docs/82 section 3: FF6's `$C9` operand 3 (masked to
+// 6 bits) sets a PITCH-RELATIVE p-p excursion of kFf6LfoAmpCentsPerStep cents per step - 0, 0, 1, 2, 6,
+// 12, 17, 23, 34, 46 register units at C4 for operands 0, 1, 2, 4, 8, 16, 23, 32, 47, 63. The old code
+// mapped the OTHER operand (which is the frequency knob) through an audio-A/B anchor; that anchor is
+// superseded, and this direction is now a measured law with no free constant.
 //
-//     centsRange = (raw & 0x80) ? 840.0 : 65.1;
-//     fraction   = (raw & 0x7F) / 128.0;
+// FF7'S SIDE is the player's own integer depth law (`player.cpp` applyModulation, docs/82 section 1.3):
 //
-// so BIT 7 SELECTS A 13x WIDER RANGE. FF6's depth values reach 255 (`0xFF`, bit 7 set), and copying one
-// emitted 840 * 127/128 = **833 cents peak-to-peak** -- nearly an octave of vibrato. The user heard it as
-// "comically deep", and it is the loudest defect this converter had. THE CLAMP BELOW IS THE FIX FOR THAT,
-// and it is the one part of this function that is not an estimate: bit 7 must never be set, because no FF6
-// operand is an amplitude in two ranges.
+//     depth16 = (d & 0x7F) * ((pitch x 15) >> 8) / 128      (bit 7 clear: the narrow branch)
+//     offset  = (depth16 x v) >> 16, POSITIVE OFFSETS DOUBLED
 //
-// WHAT THE ANCHOR IS, AND WHAT IT IS NOT. FF7's own standard is `kFf7DefaultVibratoDepth` = 20, which in
-// the narrow branch is 65.1 * 20/128 = **10.17 cents peak-to-peak** -- a documented, hardware-calibrated
-// figure. FF6's depth operand is the DIVISOR in the rate law (see the role note on `Ff6LfoSetting`), and the
-// corpus's common values are 12, 18, 20, 22 and 24, with the mode in that range. So the usable anchor is:
-// **the corpus's common depths and FF7's standard depth are the same kind of value, and the conversion maps
-// the common band onto FF7's standard rather than pretending to know a cents-per-unit law.**
-//
-// THE "71.5 CENTS" FIGURE THIS FUNCTION USED TO ANCHOR ON HAS BEEN RETRACTED. It came from an
-// autocorrelation over the dense `216 uh` trace, and re-measuring the same trace directly shows the material
-// does not support it: after excluding note changes and portamento, the oscillating windows are carried by
-// voices whose pitch moves by **1-2 register units** (65315 -> 65322 over a 1,400-frame half period), which
-// is on the order of a CENT, not 71.5. The autocorrelation was reporting a real regularity at ~0.75 on a
-// signal whose whole variance is about one cent, so its "peak-to-peak" was noise blown up by a near-perfect
-// fit -- exactly the class of error docs/50 section 10.2 records for the 2-frame stride, in the other
-// direction. The old code therefore emitted FF7 depth 70 (35.6 cents) for FF6 depth 239, about **35x too
-// deep**, which is the same complaint the copy had.
-//
-// SO THE LAW IS A CHOICE WITH A STATED BOUND, not a derived scale: FF6's common band (<= 32) maps to FF7's
-// standard 20, deeper FF6 values scale up linearly to the narrow branch's ceiling, and the clamp to 127
-// keeps bit 7 clear. `docs/50` section 2.2 already carries "the cents-per-depth-unit relation is not
-// established" as an open question, and this is the conversion that does not pretend otherwise.
-constexpr int kFf7DepthAtFf6CommonDepth = kFf7DefaultVibratoDepth;  // 20, FF7's own standard
-constexpr int kFf6DepthCommonBand = 32;                             // the corpus's common depths top out here
-constexpr int kFf6DepthFullScale = 128;   // depths at or above this get the narrow branch's ceiling
-constexpr int kFf7DepthMaxWithoutWideRange = 127;
+// where v is the shape's table value. Both smooth forms the converter emits (09 triangle, 0B sine) peak
+// at +0x7FFF and trough at -0x8000, so their rendered p-p is the same for a given depth and the mapping
+// can be done in cents at a reference pitch. `ff7LfoRenderedCentsPp` IS that law, written once; the
+// converter searches it instead of carrying a second approximation of it.
+constexpr int kFf7DepthMax = 127;  // bit 7 must stay clear: it selects FF7's 840-cent coarse branch
 
-[[nodiscard]] std::uint8_t ff6DepthToFf7(std::uint8_t ff6Depth, Tally& tally) {
-  // THE DEPTH IS MEASURED NOW, ON BOTH SIDES -- AND MY FIRST CALIBRATION OF IT WAS TOO DEEP, WHICH THE USER
-  // CAUGHT BY EAR: "something seemed very slightly off for me ... ours seems slightly fast, and slightly deep".
-  //
-  // THE USER'S OWN COMPARISON FILE (`cello_comparison_vibrato.wav`: take 1 ours, take 2 ChipSynth SFC) settles
-  // it. On the windows whose vibrato sidebands are SYMMETRIC -- i.e. a clean vibrato with no note change
-  // inside -- two independent methods agree on the rate and on the depth:
-  //
-  //     method            ours                     ChipSynth SFC
-  //     sidebands         6.25 Hz / 60-71 cents    5.62-5.67 Hz / 25-29 cents
-  //     autocorrelation   6.18-6.30 Hz             5.93 Hz
-  //
-  // So the rate is right within the target's grid (FF7's `6.25 / code` cannot express 5.6 Hz; code 1 = 6.25 is
-  // the nearest, +10 %, and that is the FF7 player's limit, not ours). THE DEPTH WAS 2.3x TOO DEEP: 63 -> 27.
-  //
-  // WHY THE FIRST NUMBER WAS WRONG. It came from the Mesen pitch trace, which reported 57-71 cents on `118
-  // Gau` -- but that window was chosen as "pitch within 6 % (+/-100 cents) of its start", which a PORTAMENTO
-  // fits as well as a vibrato does. The audio measurement cannot be fooled that way, and the SFC take is
-  // hardware: ~27 cents is the number to hit.
-  //
-  // THE RELATION ON OUR SIDE, unchanged and confirmed by a render: `player.cpp`'s narrow branch is
-  // `65.1 * (raw & 0x7F) / 128` cents PEAK, i.e. 1.017 cents peak to peak per unit. 27 units -> ~27 cents.
-  // FF6's depth is the DIVISOR in the driver's law, so the mapping runs the other way, and `k / depth` with
-  // k = 18 * 27 keeps the one audio-measured point and gives the shape its own law implies.
-  constexpr int kFf6DepthToFf7Numerator = 18 * 27;
-  int depth = 0;
-  if (ff6Depth <= 0) {
-    // Depth 0 would divide by zero in the driver's rate law; the driver guards it. Treat it as the deepest
-    // end and COUNT it rather than emitting a zero depth, which FF7's player ignores (`cue.a > 0`).
-    depth = kFf7DepthMaxWithoutWideRange;
-    ++tally.counts["an LFO depth of 0, which the driver's own law guards, mapped to the target's maximum"];
-  } else {
-    depth = kFf6DepthToFf7Numerator / static_cast<int>(ff6Depth);
-    ++tally.counts["an LFO depth converted through the measured cents-per-unit relation (docs/50 s2.2)"];
-  }
-  if (depth > kFf7DepthMaxWithoutWideRange) {
-    depth = kFf7DepthMaxWithoutWideRange;
-    ++tally.counts["an LFO depth CLAMPED below FF7's 840-cent branch (bit 7)"];
-  }
-  if (depth < 1) depth = 1;
-  return static_cast<std::uint8_t>(depth);
-}
+// The three public functions of this section (`ff7LfoRenderedCentsPp`, `ff6LfoDepthForAmplitude`,
+// `ff6LfoAmplitudeForDepth`) are defined after this anonymous namespace closes - their declarations are
+// the header's, and the exporter links against them.
+
 
 // Emit one FF6 note/rest/tie as one or two FF7 events. `kind` decides what the PARTS mean: a split note
 // is note + TIE, a split rest is rest + rest, a split tie is tie + tie. `slurred` is the target's slur state
@@ -287,6 +229,64 @@ void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, bool slurred, 
 }
 
 }  // namespace
+
+// --- the LFO's amplitude mapping (public; declared in the header's LFO block) --------------------
+//
+// FF6's `$C9` operand 3 (masked to 6 bits) sets a PITCH-RELATIVE p-p excursion of
+// kFf6LfoAmpCentsPerStep cents per step: 0, 0, 1, 2, 6, 12, 17, 23, 34, 46 register units at C4
+// (pitch register 1608) for operands 0, 1, 2, 4, 8, 16, 23, 32, 47, 63 - and 127 measures the SAME as
+// 63, which is where the 6-bit mask is confirmed. FF7's side is the player's own integer depth law
+// (`player.cpp` applyModulation, docs/82 section 1.3):
+//
+//     depth16 = (d & 0x7F) * ((pitch x 15) >> 8) / 128      (bit 7 clear: the narrow branch)
+//     offset  = (depth16 x v) >> 16, POSITIVE OFFSETS DOUBLED
+//
+// Both smooth forms the converter emits (09 triangle, 0B sine) peak at +0x7FFF and trough at -0x8000, so
+// their rendered p-p is the same for a given depth and the mapping can be done in cents at a reference
+// pitch. `ff7LfoRenderedCentsPp` IS that law, written once; the converter searches it instead of
+// carrying a second approximation of it.
+
+double ff7LfoRenderedCentsPp(int ff7Depth) noexcept {
+  const double base = kFf6LfoAmpReferencePitch;
+  if (ff7Depth <= 0) return 0.0;
+  const double depth = static_cast<double>(ff7Depth & 0x7F);
+  const double depth16 = std::floor(depth * static_cast<double>(static_cast<int>(base * 15.0) >> 8) / 128.0);
+  const double positive = 2.0 * std::floor(depth16 * 32767.0 / 65536.0);
+  const double negative = std::floor(depth16 * (-32768.0) / 65536.0);
+  if (base + negative <= 0.0) return 0.0;
+  return 1200.0 * std::log2((base + positive) / (base + negative));
+}
+
+int ff6LfoDepthForAmplitude(int amplitudeOperand) noexcept {
+  const int steps = amplitudeOperand & 0x3F;
+  if (steps <= 0) return 0;  // the driver's own "no modulation" value; FF7 accepts depth 0 as no modulation
+  const double wanted = ff6LfoAmplitudeCentsPp(steps);
+  int best = 1;
+  double bestError = 1.0e9;
+  for (int depth = 1; depth <= kFf7DepthMax; ++depth) {
+    const double error = std::fabs(ff7LfoRenderedCentsPp(depth) - wanted);
+    if (error < bestError) {
+      bestError = error;
+      best = depth;
+    }
+  }
+  return best;
+}
+
+int ff6LfoAmplitudeForDepth(int ff7Depth) noexcept {
+  if (ff7Depth <= 0) return 0;
+  const double cents = ff7LfoRenderedCentsPp(ff7Depth);
+  int best = 0;
+  double bestError = 1.0e9;
+  for (int steps = 0; steps <= 0x3F; ++steps) {
+    const double error = std::fabs(ff6LfoAmplitudeCentsPp(steps) - cents);
+    if (error < bestError) {
+      bestError = error;
+      best = steps;
+    }
+  }
+  return best;
+}
 
 std::span<const std::uint8_t> ff6DocumentedConvertNoteLengths() noexcept { return kFf6Ladder; }
 
@@ -335,93 +335,99 @@ Ff6LengthSplit ff6SplitNoteLength(int length) noexcept {
 
 // --- the LFO (Rules V-1, V-2, V-3) -----------------------------------------------------------
 
-Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept {
-  Ff6LfoConversion out;
-  if (rate < 0) return out;
-  out.valid = true;
-  // FF6's physical law. A LARGER FF6 rate is a FASTER LFO. This overload is the `depth = 255` case, which
-  // docs/50 section 2.1 derives as the clean linear form; `ff6ConvertLfoRateWithDepth` is the general one.
-  out.sourceHz = kFf6LfoHzPerRateStep * static_cast<double>(rate + 1);
+// The target's per-shape rate grids, in the order the shape policy prefers them. FF7's driver advances
+// ONE TABLE ENTRY per `rate` effects clocks, so a form's cycle frequency is
+// kFf7LfoHzAtRate1 * 39 / (code * loopEntries) - THE LOOP LENGTH IS PART OF THE LAW (docs/82 1.1,
+// measured). The ramped and plain variants of a waveform share their loop length (form 08 = form 09's
+// 16, form 0A = form 0B's 20, form 00 = form 01's 2), so the ramp is a free choice on top of the rate.
+struct Ff7LfoShape {
+  int loopEntries;
+  int plainShape;
+  int rampedShape;
+};
+constexpr Ff7LfoShape kFf7LfoShapes[] = {
+    {kFf6LfoShapeTriangleLoop, kFf6LfoShapeTriangle, kFf6LfoShapeTriangleRamp},
+    {kFf6LfoShapeSineLoop, kFf6LfoShapeSine, kFf6LfoShapeSineRamp},
+    {2, kFf6LfoShapeSquare, kFf6LfoShapeSquareRamp},
+};
+constexpr std::size_t kFf7LfoShapeCount = sizeof(kFf7LfoShapes) / sizeof(kFf7LfoShapes[0]);
 
-  // FF7's audible rate is 243.858 / (code x loopEntries) - one table entry per `rate` effects clocks
-  // (docs/82 section 1.1, measured), and this converter's callers emit SHAPE 0, whose loop is TWO
-  // entries (kForm00's loop {+full, -full}). The old `6.25 / code` grid assumed shape 6's 39-entry
-  // loop and rendered ~19x too fast on the real driver and in our player alike.
-  constexpr int kShape0LoopEntries = 2;
-  const double wanted = (kFf7LfoHzAtRate1 * 39.0) / (out.sourceHz * kShape0LoopEntries);
-  int code = static_cast<int>(std::lround(wanted));
-  // A rate code is a byte; the ceiling is 255, whose frequency is 0.0245 Hz. FF6's slowest is 0.144 Hz,
-  // so the slow end FITS here (it did not fit FF4 - docs/50 section 13 records that direction).
-  if (code > kFf7LfoMaxRate) {
-    code = kFf7LfoMaxRate;
-    out.clamped = true;
+// The nearest code on ONE shape's grid, measured in CENTS. Rounding the reciprocal is not the nearest
+// frequency when the grid is coarse: on the triangle, round(243.75/(5.70 x 16)) = 3 lands 10.9 % low
+// while code 2 is 33.7 % high, and cents is how a rate error is heard. The search checks the integer
+// neighbourhood rather than trusting the reciprocal's rounding.
+int nearestCodeOnShape(int loopEntries, double sourceHz, double* centsOut) noexcept {
+  const double wanted = (kFf7LfoHzAtRate1 * 39.0) / (sourceHz * static_cast<double>(loopEntries));
+  int seed = static_cast<int>(std::lround(wanted));
+  if (seed < kFf7LfoMinRate) seed = kFf7LfoMinRate;
+  if (seed > kFf7LfoMaxRate) seed = kFf7LfoMaxRate;
+  int best = seed;
+  double bestCents = 1.0e9;
+  for (int candidate = std::max(kFf7LfoMinRate, seed - 2);
+       candidate <= std::min(kFf7LfoMaxRate, seed + 2); ++candidate) {
+    const double hz = (kFf7LfoHzAtRate1 * 39.0) /
+                      (static_cast<double>(candidate) * static_cast<double>(loopEntries));
+    const double cents = std::fabs(1200.0 * std::log2(hz / sourceHz));
+    if (cents < bestCents) {
+      bestCents = cents;
+      best = candidate;
+    }
   }
-  if (code < kFf7LfoMinRate) {
-    code = kFf7LfoMinRate;
-    out.clamped = true;
-  }
-  out.targetRate = code;
-  out.targetHz = (kFf7LfoHzAtRate1 * 39.0) / (static_cast<double>(code) * kShape0LoopEntries);
-  out.errorHz = out.targetHz - out.sourceHz;
-  // In cents, because that is how a rate error is heard: a 5 % rate difference is about 84 cents of
-  // modulation speed and is audible in a sustained note, while the same 5 % in absolute Hz is not a
-  // number anyone can judge.
-  if (out.sourceHz > 0.0) {
-    out.errorCents = 1200.0 * std::log2(out.targetHz / out.sourceHz);
-  }
-  return out;
+  if (centsOut != nullptr) *centsOut = bestCents;
+  return best;
 }
 
-Ff6LfoConversion ff6ConvertLfoRateWithDepth(int rate, int depth) noexcept {
+Ff6LfoConversion ff6ConvertLfoRate(int frequencyOperand, bool ramped) noexcept {
   Ff6LfoConversion out;
-  if (rate < 0) return out;
+  if (frequencyOperand <= 0) return out;
   out.valid = true;
-  // THE DRIVER'S OWN `$133C`, step for step, INCLUDING the arithmetic that makes it non-linear:
-  //
-  //     A = (rate & $3F) + 1 ;  YA = A << 8 ;  if depth != 0: YA /= depth ;  (YA >> 2) << 2 ;  min 4
-  //
-  // The `>>2 / <<2` pair CLEARS THE LOW TWO BITS rather than rounding, and the driver raises a zero result to
-  // 4 - both are visible in the code (docs/50 section 2.1) and both are reproduced here rather than smoothed
-  // into a formula, because at the corpus's depths they are the difference between a vibrato and a siren.
-  const int masked = (rate & 0x3F) + 1;
-  std::int64_t increment = static_cast<std::int64_t>(masked) << 8;
-  if (depth != 0) increment /= depth;
-  increment &= ~static_cast<std::int64_t>(3);
-  if (increment == 0) increment = 4;
+  out.ramped = ramped;
+  // THE MEASURED LAW: f = kFf6LfoHalfClockHz / raw[1]. It is independent of raw[2] and of tempo (the
+  // header's LFO block carries the sweep numbers). The old increment -> Hz decomposition is gone.
+  out.sourceHz = kFf6LfoHalfClockHz / static_cast<double>(frequencyOperand);
 
-  // THE PHASE WORD AND STEP RATE, as measured 2026-10-19 (docs/82 3.1): a one-note .spc on the FF6
-  // driver renders increment 340 as a 6.14 Hz triangle, and the same rig's 48-tick phrase lasts 1.310 s
-  // against 1.302 s predicted by the 36.8664 Hz timer, so the rig is real time and the product is
-  // 0.018 Hz per increment. That is `kFf6LfoStepHz / kFf6LfoPhaseWord` = 2359.45 / 131072.
-  // The old 0.4847 Hz-at-512 anchor and its 3.366x "timer conflict" were a 0.81x-slow rig.
-  out.sourceHz = static_cast<double>(increment) * kFf6LfoStepHz / kFf6LfoPhaseWord;
-
-  // Loop-aware like the sibling above: the convert path emits shape 0, whose loop is two entries.
-  constexpr int kShape0LoopEntries = 2;
-  const double wanted = (kFf7LfoHzAtRate1 * 39.0) / (out.sourceHz * kShape0LoopEntries);
-  int code = static_cast<int>(std::lround(wanted));
-  if (code > kFf7LfoMaxRate) {
-    code = kFf7LfoMaxRate;
-    out.clamped = true;
+  // THE SHAPE POLICY, measured: the cartridge waveform is a triangle, so the 16-entry triangle form is
+  // preferred - but its grid is coarse at FF6's rates and the corpus's dominant 5.70 Hz lands 10.9 % low
+  // on code 3. The sine (20-entry loop) takes over when the triangle cannot hold the rate within
+  // kFf6LfoSmoothRateLimitCents, and the square (2-entry, fine grid, wrong waveform) is the last resort
+  // for the fastest sites. Each waveform has a RAMPED variant (08/0A/00) for when the cartridge's onset
+  // ramp is present: same loop, same rate code, only the first three cycles fade in.
+  out.shape = ramped ? kFf6LfoShapeSquareRamp : kFf6LfoShapeSquare;
+  out.smooth = false;
+  out.targetRate = 1;
+  int chosenLoop = 2;
+  for (std::size_t i = 0; i < kFf7LfoShapeCount; ++i) {
+    const Ff7LfoShape& shape = kFf7LfoShapes[i];
+    double cents = 0.0;
+    const int code = nearestCodeOnShape(shape.loopEntries, out.sourceHz, &cents);
+    const bool lastResort = (i + 1 == kFf7LfoShapeCount);
+    if (lastResort || cents <= kFf6LfoSmoothRateLimitCents) {
+      out.shape = ramped ? shape.rampedShape : shape.plainShape;
+      out.smooth = !lastResort;
+      out.targetRate = code;
+      chosenLoop = shape.loopEntries;
+      break;
+    }
   }
-  if (code < kFf7LfoMinRate) {
-    code = kFf7LfoMinRate;
-    out.clamped = true;
-  }
-  out.targetRate = code;
-  out.targetHz = (kFf7LfoHzAtRate1 * 39.0) / (static_cast<double>(code) * kShape0LoopEntries);
+  out.targetHz = (kFf7LfoHzAtRate1 * 39.0) /
+                 (static_cast<double>(out.targetRate) * static_cast<double>(chosenLoop));
   out.errorHz = out.targetHz - out.sourceHz;
-  if (out.sourceHz > 0.0) {
-    out.errorCents = 1200.0 * std::log2(out.targetHz / out.sourceHz);
-  }
+  out.errorCents = out.sourceHz > 0.0 ? 1200.0 * std::log2(out.targetHz / out.sourceHz) : 0.0;
+  // A rate code is a byte; clamping is reported rather than hidden. FF7's slowest code (255) on the
+  // square is 0.24 Hz and FF6's slowest is 1.60 Hz, so the slow end fits; the fast end exceeds even the
+  // square's top for nothing in the corpus (51.3 Hz is under 121.9 Hz).
+  const double wanted = (kFf7LfoHzAtRate1 * 39.0) / (out.sourceHz * static_cast<double>(chosenLoop));
+  out.clamped = wanted > static_cast<double>(kFf7LfoMaxRate) ||
+                wanted < static_cast<double>(kFf7LfoMinRate);
   return out;
 }
 
 int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept {
   if (delayTicks <= 0) return 0;
   if (targetTickHz <= 0.0) return delayTicks;  // no target rate: keep the code rather than invent one
-  // Rule V-3: through SECONDS, never as a raw code. FF6's tick is 36.8664 Hz against FF5/FF4's 36.3636,
-  // and FF7's is the master tick - a 1.4 % error that compounds with the note length.
+  // Rule V-3: through SECONDS. The measurement confirms the delay operand counts MUSIC TICKS at the
+  // same ~56.1 ticks/s the note lengths use at tempo operand 70 (24/48/96 -> 26/51/103 frames), and the
+  // model's tick domain IS the FF6 tick domain, so the conversion is the identity here.
   const double seconds = static_cast<double>(delayTicks) / kFf6DelayTickHz;
   return static_cast<int>(std::lround(seconds * targetTickHz));
 }
@@ -484,6 +490,19 @@ std::uint16_t ff6PeriodForTempoOperand(int operand) noexcept {
 
 // --- the census ------------------------------------------------------------------------------
 
+// Which waveform an emitted FF7 form carries: 0 = triangle (08/09), 1 = sine (0A/0B), 2 = square (00/01).
+// The ramped and plain variants of a waveform share their rate grid, so this is the classification the
+// census and the conversion report want; the ramp itself is counted through `Ff6LfoConversion::ramped`.
+[[nodiscard]] int lfoShapeClass(int shape) noexcept {
+  switch (shape) {
+    case kFf6LfoShapeTriangle:
+    case kFf6LfoShapeTriangleRamp: return 0;
+    case kFf6LfoShapeSine:
+    case kFf6LfoShapeSineRamp: return 1;
+    default: return 2;
+  }
+}
+
 Ff6ConvertCensus ff6CensusForConversion(const Ff6Song& song) {
   return ff6CensusForConversion(song, Ff6ConvertOptions{});
 }
@@ -537,13 +556,23 @@ Ff6ConvertCensus ff6CensusForConversion(const Ff6Song& song, const Ff6ConvertOpt
     }
     for (const Ff6LfoSetting& lfo : track.vibrato) {
       ++out.vibratoConverted;
-      const Ff6LfoConversion c = ff6ConvertLfoRateWithDepth(lfo.rate, lfo.depth);
+      const Ff6LfoConversion c = ff6ConvertLfoRate(lfo.frequencyOperand, lfo.delay != 0);
       if (c.valid) out.worstLfoErrorCents = std::max(out.worstLfoErrorCents, std::abs(c.errorCents));
+      switch (lfoShapeClass(c.shape)) {
+        case 0: ++out.lfoTriangleSites; break;
+        case 1: ++out.lfoSineSites; break;
+        default: ++out.lfoSquareSites; break;
+      }
     }
     for (const Ff6LfoSetting& lfo : track.tremolo) {
       ++out.tremoloConverted;
-      const Ff6LfoConversion c = ff6ConvertLfoRateWithDepth(lfo.rate, lfo.depth);
+      const Ff6LfoConversion c = ff6ConvertLfoRate(lfo.frequencyOperand, lfo.delay != 0);
       if (c.valid) out.worstLfoErrorCents = std::max(out.worstLfoErrorCents, std::abs(c.errorCents));
+      switch (lfoShapeClass(c.shape)) {
+        case 0: ++out.lfoTriangleSites; break;
+        case 1: ++out.lfoSineSites; break;
+        default: ++out.lfoSquareSites; break;
+      }
     }
   }
   return out;
@@ -664,9 +693,10 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
                                 ? "ARRANGE: FF6's LFO settings were discarded and FF7's default vibrato "
                                   "was used, which is what 'as if you were listening to it in FF7 "
                                   "itself' means"
-                                : "CONVERT: FF6's LFO settings were carried across through the driver's own "
-                                  "coupled law (increment = ((rate + 1) x 256 / depth) & ~3) with its rate "
-                                  "calibrated on the cartridge (kFf6LfoStepHz), re-quantised into FF7's grid");
+                                : "CONVERT: FF6's LFO settings were carried across through the MEASURED "
+                                  "cartridge laws (frequency = 102.63 / raw[1] Hz; amplitude = 0.7276 x "
+                                  "(raw[2] & $3F) units at C4, pitch-relative), re-quantised into FF7's "
+                                  "shape-aware rate grid and depth law");
   seq.tracks.resize(song.tracks.size());
 
   Tally tally;
@@ -1056,46 +1086,77 @@ std::size_t adsrSlotEvents = 0;
           tally.bump("$C8 portamento emitted as FF7's own 0xA4 PitchSlide ramp (length, signed semitones)");
           break;
         }
-        case 0xC9: {  // VibratoOn: (delay, rate, depth)
-          // BOTH MODES carry the song's own vibrato through the measured laws. The 2026-10-18
-          // arrange experiment (FF7's fixed 96/1/6 + depth 10 for every source) was measured against
-          // the cartridge with tests/ff6_lfo_audit.cpp and was wrong twice over: FF6's corpus vibrato
-          // is ~9.9 Hz where FF7's rate-1 sine is 6.25 Hz (-37%, the user's "way too slow"), and a
-          // fixed 96-tick delay at FF6's slower tick domain lands 2x late (the ending theme: 0.86 s
-          // native, 1.71 s arranged - the user's "delay very slow"). The arrangement changes the
-          // TIMBRE - the samples - not the song's expression.
+        case 0xC9: {  // VibratoOn: (delay, frequencyOperand, amplitudeOperand)
+          // BOTH MODES carry the song's own vibrato through the MEASURED laws (docs/82 3.1). The 2026-10-18
+          // arrange experiment (FF7's fixed 96/1/6 + depth 10 for every source) was measured against the
+          // cartridge and was wrong twice over: FF6's corpus vibrato is 5.70 Hz, and a fixed 96-tick delay
+          // at FF6's slower tick domain lands 2x late (the ending theme: 0.86 s native, 1.71 s arranged).
+          // The arrangement changes the TIMBRE - the samples - not the song's expression.
           //
-          // THE OPERANDS' ROLES ARE THE DRIVER'S, NOT THE ORDER THEY ARRIVE IN: `b` (raw[1]) is the
-          // DEPTH the rate law divides by, and `ev.raw[2] & $3F` is the RATE the law advances by. See the
-          // role note on `Ff6LfoSetting`; the decoder has already masked the rate.
-          const Ff6LfoConversion conv =
-              ff6ConvertLfoRateWithDepth(ev.raw[2] & 0x3F, static_cast<int>(b));
+          // THE OPERAND ROLES ARE THE MEASURED ONES: `b` (raw[1]) is the FREQUENCY knob
+          // (f = kFf6LfoHalfClockHz / b) and `ev.raw[2] & $3F` is the AMPLITUDE knob (pitch-relative p-p,
+          // kFf6LfoAmpCentsPerStep cents per step). The old coupled reading is gone.
+          //
+          // THE SHAPE is the measured policy, on TWO axes (header's shape block): the waveform that best
+          // fits the rate grid (16-entry triangle, else 20-entry sine, else the square) and the ONSET - the
+          // cartridge ramps its vibrato in over the first four cycles when the `$C9` delay operand is
+          // non-zero (337 of 340 corpus sites), and FF7's ramped forms 08/0A/00 reproduce exactly that, so
+          // the emitted shape is the ramped variant whenever the delay operand is non-zero. See
+          // `ff6ConvertLfoRate`.
+          const bool ramped = a != 0;
+          const Ff6LfoConversion conv = ff6ConvertLfoRate(b, ramped);
+          const int depth = ff6LfoDepthForAmplitude(ev.raw[2] & 0x3F);
           build.pushRaw(0xB4, Category::Control, "Vibrato",
                         {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
-                         static_cast<std::uint8_t>(conv.targetRate), 0});
-          build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff6DepthToFf7(b, tally)});
+                         static_cast<std::uint8_t>(conv.targetRate),
+                         static_cast<std::uint8_t>(conv.shape)});
+          build.pushRaw(0xB5, Category::Control, "VibratoDepth", {static_cast<std::uint8_t>(depth)});
           seq.diagnostics.push_back(
-              "vibrato at tick " + std::to_string(ev.tick) + ": FF6 rate " +
-              std::to_string(ev.raw[2] & 0x3F) + " (depth operand " + std::to_string(b) + ") = " +
-              std::to_string(conv.sourceHz) + " Hz -> FF7 rate " + std::to_string(conv.targetRate) +
-              " = " + std::to_string(conv.targetHz) + " Hz, error " +
-              std::to_string(static_cast<long long>(conv.errorCents)) + " cents" +
+              "vibrato at tick " + std::to_string(ev.tick) + ": FF6 frequency operand " +
+              std::to_string(b) + " (amplitude operand " + std::to_string(ev.raw[2] & 0x3F) + ", delay " +
+              std::to_string(a) + (ramped ? ", ramped onset" : ", no onset ramp") + ") = " +
+              std::to_string(conv.sourceHz) + " Hz -> FF7 shape " + std::to_string(conv.shape) +
+              " code " + std::to_string(conv.targetRate) + " = " + std::to_string(conv.targetHz) +
+              " Hz, rate error " + std::to_string(static_cast<long long>(conv.errorCents)) +
+              " cents; depth " + std::to_string(depth) + " = " +
+              std::to_string(ff7LfoRenderedCentsPp(depth)) + " cents p-p" +
               (conv.clamped ? " (CLAMPED to the target's range)" : ""));
-          tally.bump("$C9 vibrato converted through the rate law");
+          switch (lfoShapeClass(conv.shape)) {
+            case 0:
+              tally.bump(ramped ? "$C9 vibrato emitted as FF7's 16-entry triangle (the cartridge's waveform), "
+                                 "with the cartridge's 3-cycle onset ramp"
+                               : "$C9 vibrato emitted as FF7's 16-entry triangle (the cartridge's waveform)");
+              break;
+            case 1:
+              tally.bump(ramped ? "$C9 vibrato emitted as FF7's 20-entry sine: the triangle's rate grid could "
+                                 "not hold this frequency within 250 cents, with the 3-cycle onset ramp"
+                               : "$C9 vibrato emitted as FF7's 20-entry sine: the triangle's rate grid could "
+                                 "not hold this frequency within 250 cents");
+              break;
+            default:
+              tally.bump("$C9 vibrato emitted as a square: its rate is above every smooth FF7 form");
+              break;
+          }
           break;
         }
         case 0xCA:  // VibratoOff
           build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
           break;
-        case 0xCB: {  // TremoloOn: raw order (delay, depth, rate) - the same roles as $C9
-          // BOTH MODES convert, like the vibrato above. `b` (raw[1]) is the DEPTH; raw[2] is the
-          // RATE. The old arrange path converted the rate operand as a depth.
-          const Ff6LfoConversion conv =
-              ff6ConvertLfoRateWithDepth(ev.raw[2] & 0x3F, static_cast<int>(b));
+        case 0xCB: {  // TremoloOn: the same measured operand roles as `$C9`
+          // The rate is the same LFO clock as the vibrato (one driver routine feeds both, docs/50 2.2/3),
+          // so it uses the same measured conversion and the same onset-ramp rule. THE DEPTH IS A STATED
+          // STAND-IN: docs/50 2.2 leaves the tremolo output unit unestablished, so the conversion reuses
+          // the vibrato's measured amplitude law (the driver's depth/phase routine is shared) and COUNTS
+          // it rather than claiming a law.
+          const Ff6LfoConversion conv = ff6ConvertLfoRate(b, a != 0);
           build.pushRaw(0xB8, Category::Control, "Tremolo",
                         {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
-                         static_cast<std::uint8_t>(conv.targetRate), 0});
-          build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(b, tally)});
+                         static_cast<std::uint8_t>(conv.targetRate),
+                         static_cast<std::uint8_t>(conv.shape)});
+          build.pushRaw(0xB9, Category::Control, "TremoloDepth",
+                        {static_cast<std::uint8_t>(ff6LfoDepthForAmplitude(ev.raw[2] & 0x3F))});
+          tally.bump("$CB tremolo converted through the measured LFO rate law; its DEPTH uses the vibrato "
+                     "amplitude law because the tremolo output unit is unmeasured (docs/50 2.2)");
           if (conv.clamped) tally.bump("a tremolo rate clamped to the target's range");
           break;
         }

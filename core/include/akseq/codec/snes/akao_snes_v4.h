@@ -273,31 +273,30 @@ enum class Ff6TrackEnd : std::uint8_t {
   BudgetExhausted,  // the event budget ran out; NOT the same as a loop
 };
 
-// One V4 LFO setting (`$C9` vibrato, `$CB` tremolo), exactly as the stream carries it. The rate and the
-// depth are NOT independent — depth is the divisor in the rate law — which is what Rule V-2 is about, so
-// both are carried and neither is pre-converted here.
+// One V4 LFO setting (`$C9` vibrato, `$CB` tremolo), exactly as the stream carries it. THE FIELDS ARE
+// NAMED FOR WHAT A DIRECT CARTRIDGE MEASUREMENT (2026-10-19, docs/82 section 3) SHOWED EACH OPERAND DOES,
+// which is NOT what this header claimed before:
 //
-// THE THREE FIELDS ARE IN THE ROLES THE DRIVER USES, NOT IN THE ORDER THE OPERANDS ARRIVE, and that is a
-// measured correction rather than a preference. The handler at ARAM $12E3 stores operand 2 with
-// `mov dp,a $98`, and the rate law `$133C` reads its DIVISOR from `$98`; it stores operand 3 at `$0151+x`,
-// and `$133C` begins `and a,#$3f` — so THE 6-BIT MASK IS ON OPERAND 3. Over the corpus, operand 3 exceeds
-// 63 at 292 of 300 vibrato sites: a value a 6-bit field cannot hold, so the mask must be doing work, and
-// operand 2 stays in 0..24, which is what a divisor is. Therefore:
+//   * `frequencyOperand` = **operand 2 (`$C9+2`)** - the FREQUENCY knob. The driver reloads its per-voice
+//     countdown `$F6C1` from it and flips the triangle each time the countdown wraps, giving
+//     `f = kFf6LfoHalfClockHz / frequencyOperand` (102.63 / op2 Hz). Frequency is independent of the other
+//     operand and of tempo (sweep: 5.70 Hz at op2=18 for tempo 46/70/140; 12.83 at 8, 3.21 at 32, 2.15 at 48).
+//   * `amplitudeOperand` = **operand 3 (`$C9+3`), masked to 0..63 the way the driver masks it** - the
+//     AMPLITUDE knob. It sets a pitch-relative p-p excursion of kFf6LfoAmpCentsPerStep cents per step
+//     (34 register units ~ 36.6 cents at the corpus mode 47), NOT the rate. raw2=127 measures the same
+//     p-p as raw2=63, which is where the 6-bit mask is confirmed.
+//   * `delay` = operand 1, an 8-bit MUSIC-TICK count (24/48/96 -> 26/51/103 frames at 56.1 ticks/s).
 //
-//   * `rate`  = **operand 3, masked to 0..63 here** — the faster-is-larger parameter in the rate law;
-//   * `depth` = **operand 2** — the DIVISOR in the rate law, so a larger depth means a slower AND shallower
-//     excursion (Rule V-2);
-//   * `delay` = operand 1, an 8-bit tick count.
-//
-// The converter used to feed operand 2 into `f = 0.144 x (rate + 1)` as though it were the rate, and the
-// fingerprint of that is in its own ledger: operand 2 reaches 255 among the DEPTH values (mode 239), and
-// `1200*log2(6.25 / (0.144*256)) = -3072.5` cents is exactly the "worst rate error" the ledger reported.
+// The old reading - operand 2 = "depth", operand 3 = "rate", both coupled through
+// `increment = ((rate+1)*256/depth)` and converted with 2359.45 - was internally consistent but
+// measured wrong on all three counts. docs/82 section 3.1 records the traces; tests/ff6_lfo_measured_law
+// pins each law at a known fixture.
 struct Ff6LfoSetting {
   std::int32_t tick = 0;
   std::uint32_t address = 0;
   std::uint8_t delay = 0;
-  std::uint8_t rate = 0;   // operand 3, ALREADY masked to $3F the way the driver masks it
-  std::uint8_t depth = 0;  // operand 2, the rate law's divisor
+  std::uint8_t frequencyOperand = 0;  // operand 2: f = kFf6LfoHalfClockHz / this
+  std::uint8_t amplitudeOperand = 0;  // operand 3, ALREADY masked to $3F: cents p-p ~= 0.783 * this
 };
 
 struct Ff6Track {
