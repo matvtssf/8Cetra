@@ -265,3 +265,30 @@ A second session was actively building/verifying the PSX SNTp work in this same 
 and tested in its own `build-tabs` tree and did not touch that session's in-flight files. `build-ui` is rebuilt
 and packaged at the end of the round when the lock clears; nothing above depends on `build-ui` for its
 measurements, which are all from `build-tabs`' freshly built binaries.
+
+---
+
+## 7. NDS addendum (2026-10-21, docs/121): one reachability fix, no new tab
+
+The Nintendo DS / Nitro input family (`docs/121`) is the first importer whose per-track pitch content can be
+ONLY the standing state: SSEQ has no pitch-slide gesture opcode, so an imported DS track's pitch lane is
+`0xC0` transpose + `0xD8` tuning events (the DS `0xC4` bend is carried as a whole-semitone transpose plus a
+tuning residual — `docs/121` §6.3). That exposed a defect in the work of `f28e180`: the four standing-pitch
+typed nodes existed but were unreachable and mis-drawn for exactly that shape.
+
+The fix, item **B0**, is the same three-part shape this document used for the pan-LFO-only lane:
+
+* **reachability** — `effectRack` now marks the Pitch page in use for `0xC0`/`0xC1`/`0xD8`/`0xD9`, not only
+  for `0xA4`/`0xDA`;
+* **lane** — `effectLanes` synthesises the `PitchWheel` lane from state commands when the track has no
+  gesture, with a tick-0 anchor, and its points are the nodes' own lane values;
+* **geometry** — a tuning node's operand is a raw byte whose unit is 0.09375 semitones (the FF7 driver's
+  octave-exponent register), so the glyph is mapped through that law instead of being drawn as a semitone
+  value: raw 250 (int8 −6) is −0.56 st, below centre, not at the top of a ±12-semitone page.
+
+No new `EffectKind`, no new `EffectNodeKind`, no new locale keys: two existing explanation strings were
+widened to name both sources (Xenogears SMD and NDS SSEQ), because the pane cannot know which one a `0xC0`
+came from. The ADSR tab needed no change either — it already shows the field edits the DS import writes —
+but the DS import is the first **software envelope** feeding it whose rates run the OPPOSITE way (DS 127 =
+fastest, PS1 field 0 = fastest), which is why `docs/121` §6.3.6 pins the inversion and the field widths as
+tests (`tests/nds_import.cpp`), not a comment.

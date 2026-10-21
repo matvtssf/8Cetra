@@ -573,6 +573,91 @@ int main() {
           "and an SNES target drops the tuning rather than claiming a conversion");
   }
 
+  // ---- The standing pitch state ALONE: the rack row and the synthesised lane (docs/121 §6.4.1) -----------
+  //
+  // The NDS import's pitch content is 0xC0 + 0xD8 and nothing else - no 0xA4 slide, no 0xDA portamento. The four
+  // typed nodes above exist either way, but on this shape they used to be unreachable (no rack row, so no Pitch
+  // tab) and undrawable (no Pitch lane, so the tab said "no values"). This pins both, from the same accumulated
+  // state the nodes carry:
+  //   * rack:  PitchWheel.inUse is true from the standing commands alone;
+  //   * lane:  one PitchWheel lane, a tick-0 anchor when the first command is later, then one HOLD point per
+  //            command in semitones = transpose + tuning raw byte x 0.09375 (the model's own tuning law);
+  //   * nodes: still the RAW operands (raw 250 stays 250; the glyph layer crosses the law, not this model).
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xC0, 10, 0x50, 1, 5, 0));    // transpose +5 at tick 10
+    seq.tracks[0].events.push_back(control(0xD8, 20, 0x51, 1, 40, 0));   // tuning raw 40 = +3.75 st
+    bool pitchInUse = false;
+    bool pitchOn = true;
+    for (const auto& row : akseq::edit::effectRack(seq, 0)) {
+      if (row.kind != EffectKind::PitchWheel) continue;
+      pitchInUse = row.inUse;
+      pitchOn = row.on;
+    }
+    check(pitchInUse, "0xC0/0xD8 alone put the Pitch row in use, so the tab exists for an NDS-shaped track");
+    check(!pitchOn, "but the row's on state stays the gestures' answer: the Pitch page is a curve, not a switch");
+
+    const auto lanes = akseq::edit::effectLanes(seq, 0);
+    const akseq::edit::EffectLane* wheel = nullptr;
+    for (const auto& lane : lanes) {
+      if (lane.kind == EffectKind::PitchWheel) wheel = &lane;
+    }
+    check(wheel != nullptr, "effectLanes builds the PitchWheel lane for the standing state alone");
+    if (wheel != nullptr) {
+      const auto& pts = wheel->points;
+      check(pts.size() == 3, "the lane is a tick-0 anchor plus one HOLD point per state command");
+      if (pts.size() == 3) {
+        check(pts[0].tick == 0 && pts[0].value == 0 && pts[0].offset == 0xFFFFFFFFu,
+              "the anchor is the driver's default (no transpose, tuning unity) and owns no operand");
+        check(pts[1].tick == 10 && pts[1].value == 5 && pts[1].offset == 0x50,
+              "0xC0 contributes one point at its tick, at the transpose in semitones, owning its event");
+        // round(5 + 40 * 0.09375) = round(8.75) = 9. The lane's unit is a semitone, so the tuning's 0.09375-st
+        // steps survive exactly only in the node's raw byte and the glyph/pane; the lane draws the rounded value.
+        check(pts[2].tick == 20 && pts[2].value == 9 && pts[2].offset == 0x51,
+              "0xD8 contributes a point at transpose + raw x 0.09375 semitones (rounded to the lane's unit)");
+      }
+    }
+
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::PitchWheel);
+    const EffectNode* transposeSet = findNode(nodes, EffectNodeKind::TransposeSet, 10);
+    const EffectNode* tuningSet = findNode(nodes, EffectNodeKind::TuningSet, 20);
+    check(transposeSet != nullptr && transposeSet->value == 5,
+          "the TransposeSet node still carries semitones");
+    check(tuningSet != nullptr && tuningSet->value == 40,
+          "and the TuningSet node still carries the RAW byte (40), not the lane's rounded semitone value");
+
+    // THE RAW BYTE ABOVE 127 IS KEPT AS WRITTEN. The model stores the OPERAND; the UI converts int8(raw) x
+    // 0.09375 for the glyph (pinned in tests/pitch_slide_semantics.cpp), so raw 250 is -6 st there and 250 here -
+    // it must never be rewritten to -6 in the event.
+    Sequence high = emptyTrack();
+    high.tracks[0].events.push_back(control(0xD8, 0, 0x70, 1, 250, 0));
+    const auto highNodes = akseq::edit::effectNodes(high, 0, EffectKind::PitchWheel);
+    const EffectNode* highTune = findNode(highNodes, EffectNodeKind::TuningSet, 0);
+    check(highTune != nullptr && highTune->value == 250,
+          "a TuningSet of raw 250 keeps 250: the model stores the byte and only the glyph crosses the law");
+    const auto highLanes = akseq::edit::effectLanes(high, 0);
+    bool highLaneOk = false;
+    for (const auto& lane : highLanes) {
+      if (lane.kind != EffectKind::PitchWheel) continue;
+      // round(int8(250) * 0.09375) = round(-0.5625) = -1, i.e. BELOW centre: the lane uses the same law.
+      highLaneOk = lane.points.size() == 1 && lane.points[0].tick == 0 && lane.points[0].value == -1;
+    }
+    check(highLaneOk, "the lane reads raw 250 as int8 -6 (-0.56 st, -1 on the integer lane), not as +250");
+
+    // A track that DOES write a slide keeps its gesture lane unchanged: the synthesis is only for a track with no
+    // 0xA4/0xDA, otherwise the lane would stack two descriptions of one pitch register.
+    Sequence mixed = emptyTrack();
+    mixed.tracks[0].events.push_back(control(0xA4, 100, 0x60, 2, 48, 12));  // a real slide
+    mixed.tracks[0].events.push_back(control(0xC0, 160, 0x61, 1, 5, 0));    // standing transpose after it
+    const auto mixedLanes = akseq::edit::effectLanes(mixed, 0);
+    const akseq::edit::EffectLane* mixedWheel = nullptr;
+    for (const auto& lane : mixedLanes) {
+      if (lane.kind == EffectKind::PitchWheel) mixedWheel = &lane;
+    }
+    check(mixedWheel != nullptr && mixedWheel->points.size() == 2 && mixedWheel->points.front().tick == 100,
+          "a track with a real 0xA4 keeps its gesture lane and gets no synthetic standing-state points");
+  }
+
   // ---- Tab guard ----------------------------------------------------------------------------------------
   {
     Sequence seq = emptyTrack();

@@ -569,6 +569,20 @@ int main() {
     }
     check(vibrato && reverb && pan && velocity && slur && legato && pitchWheel, "every row is present");
 
+    // THE TAB LIST IS UNCHANGED for a track that writes no standing pitch commands: the B0 fix makes
+    // 0xC0/0xC1/0xD8/0xD9 count as pitch content, and that must add no row here - this fixture's pitch content
+    // is a 0xA4 slide. `inUse` IS the tab list (`ui/shell.cpp`'s refreshEffectRack only asks each row).
+    using akseq::edit::EffectKind;
+    std::vector<EffectKind> tabKinds;
+    for (const auto& row : rows) {
+      if (row.inUse) tabKinds.push_back(row.kind);
+    }
+    const std::vector<EffectKind> expectedTabs = {
+        EffectKind::Pan,        EffectKind::VibratoDepth, EffectKind::ReverbDepth,
+        EffectKind::Slur,       EffectKind::Legato,       EffectKind::PitchWheel};
+    check(tabKinds == expectedTabs,
+          "the tab list is unchanged for a track with only gesture pitch content: six tabs, in rack order");
+
     // The events the rack writes, so the rack does not carry a second copy of the opcode table.
     auto panOff = akseq::edit::effectOffEvents(akseq::edit::EffectKind::Pan);
     check(panOff.empty(),
@@ -626,6 +640,40 @@ int main() {
       const auto pwOff = akseq::edit::effectOffEvents(EffectKind::PitchWheel);
       check(pwOff.size() == 1 && pwOff[0].opcode == 0xDB, "pitch wheel off emits 0xDB PortamentoOff");
     }
+  }
+
+  // --- the STANDING PITCH STATE gets the Pitch tab (docs/121 §6.4.1) --------------------------------
+  //
+  // A track whose only pitch content is the persistent transpose/tuning registers - the NDS import's shape
+  // (SSEQ 0xC3/0xC4 become 0xC0 + 0xD8) - has no 0xA4 slide and no 0xDA portamento. Before this, `effectRack`
+  // set the Pitch row's inUse only from 0xA4/0xDA, so such a track got NO Pitch tab and its four typed nodes
+  // were unreachable. The row must now be in use, `on` must stay false (the Pitch page is a curve, not a
+  // switch), and the tab list must contain exactly that one row rather than inventing others.
+  {
+    using akseq::edit::EffectKind;
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xC0, 24, 0x80, 1, 2, 0));   // transpose +2
+    seq.tracks[0].events.push_back(control(0xD8, 48, 0x81, 1, 16, 0));  // tuning residual +1.5 st (16 x 0.09375)
+    std::vector<EffectKind> tabKinds;
+    bool pitchInUse = false;
+    bool pitchOn = true;
+    for (const auto& row : akseq::edit::effectRack(seq, 0)) {
+      if (row.inUse) tabKinds.push_back(row.kind);
+      if (row.kind == EffectKind::PitchWheel) {
+        pitchInUse = row.inUse;
+        pitchOn = row.on;
+      }
+    }
+    check(pitchInUse, "the rack lists Pitch for a track whose only pitch content is standing transpose/tuning");
+    check(tabKinds.size() == 1 && tabKinds[0] == EffectKind::PitchWheel,
+          "and the tab list is exactly the Pitch tab: the standing state invents no other effect");
+    check(!pitchOn, "the Pitch page is not a switch: no gesture opcode set the row's on state");
+    // THE LANE TO DRAW ON, the second half of the defect: the tab must not open onto "no values".
+    bool wheelLane = false;
+    for (const auto& lane : akseq::edit::effectLanes(seq, 0)) {
+      if (lane.kind == EffectKind::PitchWheel) wheelLane = !lane.points.empty();
+    }
+    check(wheelLane, "and effectLanes gives the standing-state track a PitchWheel lane with points");
   }
 
   // --- ADSR: the sequence's own envelope edits get a tab (2026-10-20) -------------------------------

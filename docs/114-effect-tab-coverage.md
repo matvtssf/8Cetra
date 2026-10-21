@@ -261,10 +261,52 @@ measurements in docs/110 §4.2-§4.3, source opcode map in docs/102 §7.1.
   five AKAO console families; Reverb/Echo send in every family; Slur/Legato only on the PS1 side (the SNES
   gate/slur mechanisms are baked into note spans, which is why no SNES import produces `0xCC`/`0xD0`);
   Sustaining/Crossfade/Sample offset only on FF7 (its own opcodes).
-* **The one carried, per-track, audio-effective family with no tab is fine tuning** (`0xD8`/`0xD9`):
-  FF7, FF8, FF9, FF6/CT and the Sony PSX imports carry it into the model and the Player applies it
-  (`player.cpp:949-956`), but nothing in the rack lists it.
-* **ADSR was the other**, at `HEAD`; it is the concurrent item, not a new recommendation.
+* **The carried-but-invisible fine-tuning family is no longer invisible.** This audit's rank-2 MISS
+  (`0xD8`/`0xD9`) was closed by `f28e180`, which added the four standing-pitch typed nodes
+  (`TransposeSet`/`TransposeAdd`/`TuningSet`/`TuningAdd`); the NDS round's item **B0** (below, §3.6) makes
+  them *reachable* for a track whose only pitch content is that standing state — the shape an NDS import
+  produces for `0xC3`/`0xC4`.
+* **ADSR was the other missing tab**, at the audit's `HEAD`; it landed in the concurrent item.
+
+### 3.6 Nintendo DS / Nitro (2SF + SDAT/SSEQ), added 2026-10-21 (docs/121)
+
+The fifth source family, and the third non-AKAO one. It lands in the same model with the same effect
+vocabulary, so it needs **no new tab and no new typed-node kind**: every DS effect maps onto a family the
+rack already has, and the two that do not (`priority`, `sweep pitch`) are reported rather than modelled.
+The census and the exact conversion formulas are docs/121 §4/§6 and the round's
+`scratch/nds/research/effects/model_opcodes.md`.
+
+| Effect | DS command | Carried as (model opcode) | Rack tab / node |
+|---|---|---|---|
+| Volume | `0xC1` | `0xA3` = 127·(v/127)² | Volume (VolumeSet) |
+| Player volume | `0xC2` | folded into every `0xA3` (the DS multiplies them) | Volume |
+| Expression | `0xD5` | `0xA8` = 127·(e/127)²·(velocity/127) | Volume (ExpressionSet) |
+| Velocity (no AKAO field) | note operand | baked into `0xA8` at the note | Volume (docs/114 §5 precedent) |
+| Pan | `0xC0` | `0xAA` identity | Pan (PanSet) |
+| Transpose | `0xC3` | `0xC0` identity | Pitch (TransposeSet) |
+| Pitch bend + range | `0xC4`/`0xC5` | `0xC0` whole semitones + `0xD8` residual | Pitch (TransposeSet + TuningSet) |
+| Modulation depth/speed/type/delay | `0xCA`–`0xCD`, `0xE0` | `0xB4`+`0xB5` (pitch), `0xB8`+`0xB9` (volume), `0xBC`+`0xBD` (pan) by type | Vibrato / Tremolo / Pan |
+| ADSR rates | `0xD0`–`0xD3` | `0xAD`/`0xAE`/`0xAF`/`0xB2` (**inverted**; decay/sustain 4-bit, release 5-bit) | ADSR |
+| Portamento | `0xCE`/`0xCF` | `0xDA`/`0xDB` (corpus never uses them) | Pitch (PortamentoArm/Off) |
+| Tie | `0xC8` | `0xCC`/`0xCD` (corpus never uses it) | Slur switch |
+| Tempo | `0xE1` u16 BPM | `0xE8` = round(BPM·214.998204) | Tempo |
+| Loop | `0xD4`/`0xFC`, backward `0x94` | `0xC8` + `0xC9`(passes)/`0xCA`; `Track::loopPoint/loopEnd` | Main/timeline |
+| Priority | `0xC6` | reported (2,130 sites) | — |
+| Notewait | `0xC7` | decode rule, reported | — |
+| Portamento control key | `0xC9` | reported (0 sites) | — |
+| Mod range | `0xCD` | reported (52 sites; the model's depth has no range axis) | — |
+| Pan-LFO delay | `0xE0`, type 2 | reported (the model's `0xBC` has no delay operand) | — |
+| Sweep pitch | `0xE3` | reported (law unestablished) | — |
+| Random / variables / if | `0xA0`–`0xA2`, `0xB0`–`0xBD`, `0xD6` | reported (0 in the corpus) | — |
+| Unknown bytes | `0x82`–`0x92`, … | reported and the track stops there | — |
+| Reverb / echo | — | **none: the DS has no reverb unit.** Import is dry (`reverbType 0`, no `0xC2`/`0xEA`); the Reverb/Echo tab's ON/OFF switch stays available and Song Info's DSP Reverb card is the preset avenue | Reverb/Echo |
+
+**The one thing this round had to fix in the rack is reachability, not coverage (B0).** The four
+standing-pitch node kinds added by `f28e180` could not be reached or drawn for a track whose pitch content
+is ONLY the standing state — which is exactly what an NDS import emits for `0xC3`/`0xC4`. B0 adds the four
+opcodes to `effectRack`'s `pitchWheelSeen`, synthesises the Pitch lane from state commands when there is no
+gesture, and converts a tuning node's raw byte through the model's own law before the ±12-semitone glyph
+mapping (`TuningSet`'s operand is 0.09375 semitones per unit, not a semitone value). No new registrations.
 
 ---
 
@@ -277,7 +319,7 @@ number.
 | Rank | Candidate tab | Carried by | Evidence / corpus counts | Verdict |
 |---|---|---|---|---|
 | 1 | **ADSR** (`0xAD`–`0xB3`, `0xB7`/`0xBB`/`0xBF`) | FF4, FF5, FF6, CT, FF7, FF8, FF9 | FF7 354 events (docs/08 §8.3); FF8 182 events in 25 songs (docs/63 §63.5.6); FF6 4,585 events, `$DD` 1,787 / `$DF` 19 / `$E0` 2,779 in 36/3/36 songs (docs/50 §10 line 910); FF5 341 ADSR-family events in 52/67 songs (docs/44 §7.3b, `$EB` 91 / `$EC` 22 / `$ED` 47 / `$EE` 137 / `$EF` 44); FF4 `$DD` release translation (docs/45 §5); CT per-program `$1F80` bake (docs/94 §6F); FF9 inherits (docs/71 §6). Player acts on it (`player.cpp:850-876`). | **Needed now — landing in the concurrent item.** This audit confirms it was the only mandatory gap. |
-| 2 | **Fine tuning / detune** (`0xD8`/`0xD9`) | FF7, FF8, FF9, FF6/CT, Sony PSX | FF7 42 (docs/08 §8.3); FF8 213 in 10 songs (docs/63 §63.4.2); FF6 3 after 1/16-semitone quantisation, from 15 `$DB` commands in 8 songs (docs/50 §15.4); FF9 carried and used (importer at `akako_ff9_import.cpp:855-869`; not in docs/71 §6's never-used list); Sony FF5PSX 910 + FF1PSX 103 (docs/110 §3.5). Player applies it (`player.cpp:949-956`). FF5's own `$E9` tuning is dropped by its converter (11 events, docs/44 §7.3b; `akao_snes_v3_convert.cpp:1286`); SNTp bakes its tuning into keys (`sntp_import.cpp:1433-1437`). | **Nice to have.** A constant/stepped pitch offset, best shown as an annotation band inside the existing Pitch tab rather than a new tab — the option docs/93 §7 Increment 5 already deferred ("octave, transpose and tuning are ANNOTATIONS, not lane nodes... left for a later annotation band"). |
+| 2 | **Fine tuning / detune** (`0xD8`/`0xD9`) | FF7, FF8, FF9, FF6/CT, Sony PSX, NDS | FF7 42 (docs/08 §8.3); FF8 213 in 10 songs (docs/63 §63.4.2); FF6 3 after 1/16-semitone quantisation, from 15 `$DB` commands in 8 songs (docs/50 §15.4); FF9 carried and used (importer at `akako_ff9_import.cpp:855-869`; not in docs/71 §6's never-used list); Sony FF5PSX 910 + FF1PSX 103 (docs/110 §3.5); NDS 17,533 pitch-bend events whose residual is exactly this register (docs/121 §6.3). Player applies it (`player.cpp:949-956`). | **Came true as an annotation, and is now reachable.** `f28e180` added the standing-pitch typed nodes (`TransposeSet`/`TuningSet`), and the NDS round's **B0** makes the Pitch tab appear for a track whose only pitch content is that standing state — the case the NDS import creates. No new tab; see §3.6. |
 | 3 | **Reverb/Echo depth** (`0xEA`/`0xEB`) | FF4/FF5/FF6/CT (EVOL→`0xEA`), FF7, FF8, FF9, SNTp, NES (import constant) | FF7 97 (docs/08 §8.3); FF8 `FE 02` 134 (docs/63 §63.4.4); FF9 `FE 02` 130 (docs/71 §4); SNES EVOL mapped by each converter; SNTp `0xA2` (`sntp_import.cpp:1406-1422`). | **Not needed as a tab.** The tab exists as an ON/OFF switch by the user's explicit 2026-10-19 ruling; docs/92 §4 says a depth display "belongs in the effect's settings, not in a lane the user has asked to be a switch". Optionally a settings readout later. |
 | 4 | **Portamento** (`0xDA`/`0xDB`) | FF7, FF8 (pass-through) | 0 uses in the FF7 and FF8 corpora (absent from docs/08 §8.3; docs/63 §63.4.2 lists 0/0), never used in FF9 (docs/71 §6), no such command on any SNES/NES family. | **Not missing.** The Pitch tab already appears for it, and portamento is already a typed node pair (`core/src/edit/effect_nodes.cpp:713-729`); only the lane curve omits it, and there is no corpus material to draw. |
 | 5 | **Noise clock** (`0xAC`) | FF3, FF4, FF5, FF6/CT, FF7, FF8, FF9, SNTp | The Noise tab already exists whenever `0xAC`/`0xC4` is present; the clock value itself is not drawn. FF7/FF8 corpora never set it (docs/08 §8.3; docs/63 §63.4.1 `0xAC` 0). | **Covered by an existing tab.** A clock-value node in the Noise tab would be a small nice-to-have, not a new tab. |

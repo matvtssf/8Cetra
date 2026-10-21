@@ -269,6 +269,30 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   // connecting with their nodes". Same rule as the pan fade: cut at the interrupting tick with the value the
   // lane was inside, so the lane and the typed nodes describe one curve.
   InFlightFade pitchFade;
+  // THE STANDING PITCH STATE (2026-10-21, docs/121 §6.4.1). Transpose (0xC0 set s8 / 0xC1 add) and tuning
+  // (0xD8 set raw byte / 0xD9 add) are persistent pitch registers, not gestures: a track whose ONLY pitch
+  // content is these - the NDS import's shape - writes no 0xA4/0xDA, so `havePitchWheel` never turns and the
+  // Pitch tab has no lane to draw. The transitions are recorded here in the page's own unit and turned into a
+  // lane after the walk, and only when no gesture lane exists (a track with real slides keeps exactly the
+  // points it always had: the same rule the pan-LFO-only Pan lane follows below).
+  struct StandingPitchTransition {
+    std::int32_t tick = 0;
+    std::uint32_t offset = 0xFFFFFFFFu;
+    int value = 0;  // semitones on the Pitch page's +/-12 scale
+  };
+  std::vector<StandingPitchTransition> standingPitchTransitions;
+  int standingTranspose = 0;  // semitones: 0xC0 sets it absolutely, 0xC1 adds
+  int standingTuning = 0;     // the 0xD8/0xD9 register: 0xD8 sets the raw byte, 0xD9 adds a signed step
+  // The value a command leaves the registers in, on the page's scale. THE MODEL'S OWN TUNING LAW: the raw
+  // byte is SIGNED and spans one octave (2^(raw/128)), which the Player reads as raw x 0.09375 semitones
+  // (player.cpp `case 0xD8`). So int8 -6 is -0.5625 st, not -6 st, and the lane's integer unit rounds it -
+  // the same law the Pitch page's glyph layer applies to a tuning node, so the lane and the glyphs agree.
+  const auto standingPitchLaneValue = [&]() {
+    const int tuningByte = static_cast<std::int8_t>(standingTuning);
+    return std::clamp(static_cast<int>(std::lround(static_cast<double>(standingTranspose) +
+                                                   static_cast<double>(tuningByte) * 0.09375)),
+                      -12, 12);
+  };
   const auto cutFadeAt = [](InFlightFade& fade, std::vector<EffectPoint>& points, std::int32_t tick) {
     if (!fade.active || tick >= fade.landTick) {
       fade.active = false;
@@ -448,6 +472,28 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         havePitchWheel = true;
         break;
       }
+      // THE STANDING PITCH STATE, ON THE SAME PAGE (2026-10-21, docs/121 §6.4.1). 0xC0/0xC1 write the
+      // persistent transpose register and 0xD8/0xD9 the persistent tuning one; the Pitch page's value is their
+      // sum in semitones, on the same +/-12 scale as a slide. Each command is one HOLD point at its own tick -
+      // the state applies from the next note on and stays until the next command - and a tick-0 anchor is
+      // added after the walk when the first command is later. A note-on does NOT clear these registers, so no
+      // note points belong on this lane; the slide lane's note-on reset is a different quantity.
+      case 0xC0:  // Transpose: signed semitones, persistent
+        standingTranspose = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        standingPitchTransitions.push_back({e.tick, e.offset, standingPitchLaneValue()});
+        break;
+      case 0xC1:  // TransposeRel: adds to the transpose in force
+        standingTranspose += static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        standingPitchTransitions.push_back({e.tick, e.offset, standingPitchLaneValue()});
+        break;
+      case 0xD8:  // Tuning: the raw playback-rate byte (0 = unity; the byte spans one octave)
+        standingTuning = static_cast<int>(e.raw[0]);
+        standingPitchTransitions.push_back({e.tick, e.offset, standingPitchLaneValue()});
+        break;
+      case 0xD9:  // TuningRel: a signed step on the raw byte in force
+        standingTuning += static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        standingPitchTransitions.push_back({e.tick, e.offset, standingPitchLaneValue()});
+        break;
       case 0xF8:  // AlternateVoiceOn (Sustaining)
         addPoint(sustaining.points, e, e.tick, 1, 1);
         haveSustaining = true;
@@ -591,6 +637,42 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
       }
     }
     havePan = true;
+  }
+
+  // THE STANDING PITCH STATE WITH NO GESTURE (2026-10-21, docs/121 §6.4.1). A track whose only pitch content
+  // is 0xC0/0xC1/0xD8/0xD9 (the NDS import's shape) has no 0xA4 slide and no 0xDA portamento, so the Pitch
+  // Wheel lane would be missing and the tab would read "no values" while its typed nodes exist. Build the lane
+  // from the transitions the walk recorded - one HOLD point per state command at its tick, at the accumulated
+  // pitch offset - and only when NO gesture lane exists: a track that did write a slide keeps exactly the
+  // points it always had.
+  if (!havePitchWheel && !standingPitchTransitions.empty()) {
+    if (standingPitchTransitions.front().tick > 0) {
+      // The driver's default before the first command: no transpose, tuning unity (raw 0). There is no event
+      // behind this point, so it owns no operand - the same convention the pan-LFO-only Pan lane uses.
+      EffectPoint anchor;
+      anchor.tick = 0;
+      anchor.value = 0;
+      anchor.rawValue = 0;
+      anchor.offset = 0xFFFFFFFFu;
+      pitchWheel.points.push_back(anchor);
+    }
+    for (const StandingPitchTransition& transition : standingPitchTransitions) {
+      EffectPoint point;
+      point.tick = transition.tick;
+      point.value = transition.value;
+      point.rawValue = transition.value;
+      point.offset = transition.offset;
+      // Same tick: the later command is the state in force at that tick (the NDS importer can write a 0xC0 and
+      // its 0xD8 residual together, both live from the same frame), so it replaces the earlier reading instead
+      // of stacking two points a user would read as two pitch positions. The pan-LFO-only lane follows the same
+      // rule for the same reason.
+      if (!pitchWheel.points.empty() && pitchWheel.points.back().tick == point.tick) {
+        pitchWheel.points.back() = point;
+      } else {
+        pitchWheel.points.push_back(point);
+      }
+    }
+    havePitchWheel = true;
   }
 
   if (havePan) lanes.push_back(std::move(pan));
@@ -839,6 +921,18 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
           break;
         case 0xDB:
           pitchWheelOn = false;
+          break;
+        // THE STANDING PITCH STATE IS PITCH CONTENT TOO (2026-10-21, docs/121 §6.4.1). 0xC0/0xC1 write the
+        // persistent transpose register and 0xD8/0xD9 the persistent tuning one. A track whose ONLY pitch
+        // content is these - the NDS import's shape (SSEQ 0xC3/0xC4 become 0xC0 + 0xD8) - has no 0xA4 slide
+        // and no 0xDA portamento, so before this the rack offered no Pitch tab at all and the four typed
+        // nodes could not be reached. `on` is left to the gestures: `isSwitchEffect` excludes the Pitch page,
+        // so there is no switch state for a standing register to report.
+        case 0xC0:
+        case 0xC1:
+        case 0xD8:
+        case 0xD9:
+          pitchWheelSeen = true;
           break;
         case 0xF8:
           sustainingOn = true;

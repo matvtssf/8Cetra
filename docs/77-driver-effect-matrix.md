@@ -432,6 +432,52 @@ records that the matrix cannot: `$E5`/`$E7` are **4-byte `ret` stubs** (SlurOff/
 `$F7`/`$F8` (`EchoFeedbackFade`, `EchoFirFade`) are FF6-specific commands that distinguish FF6's table
 from RS2's and LAL's.
 
+### 5.7 Nintendo DS — SSEQ (Nitro sound), added 2026-10-21 (`docs/121`)
+
+Not an AKAO driver and not a SNES/PS1 vocabulary: the DS ARM7 sound driver's sequence language, measured
+over 724 retail sequences (Chrono Trigger DS, FF3 DS, FF4 DS) and decoded exact against the VGMTrans MIDI
+oracle (note count, pitch, velocity and per-track timing: 724/724). The command-length table and the full
+per-opcode census are `docs/121` §4; this is the vocabulary in the matrix's notation. **PPQN 48; the clock
+advances only on `0x80 WAIT`; a note's operand is its gate, not time.** Counts are one-pass occurrences over
+the three corpora (CT / FF3 / FF4).
+
+| op | meaning | operands | corpus |
+|---|---|---|---|
+| `0x00–0x7F` | note-on: key, velocity | u8 velocity + VL gate (ticks) | 151,877 / 53,192 / 67,160 notes |
+| `0x80` | WAIT (rest) | VL ticks | 263,228 / 56,456 / 93,513 |
+| `0x81` | program change (`bank << 8` plus program; no corpus use of the bank bits) | VL | 1,776 / 573 / 535 |
+| `0x93` | open track (header table form) | u8 track + u24 offset | header-only, 869/498/495 |
+| `0x94` | jump (all corpus uses backward = song loop) | u24 target | 833 / 510 / 473 |
+| `0x95` / `0xFD` | call / return (max nesting 1) | u24 target | 7,961 / 3,502 / 4,905 |
+| `0xA0` / `0xA1` / `0xA2` | random / variable / if | embedded command | 0 |
+| `0xB0–0xBD` | set/add/sub/mul/div/shift/rand variable; compare | u8 var + s16 | 0 |
+| `0xC0` | pan (0..127, 64 centre) | u8 | 82,559 / 579 / 13,665 |
+| `0xC1` | track volume (0..127, amplitude squared) | u8 | 53,969 / 6,894 / 536 |
+| `0xC2` | player (song) volume | u8 | 0 |
+| `0xC3` | transpose | s8 semitones | 0 |
+| `0xC4` / `0xC5` | pitch bend / bend range (semitones) | s8 / u8 | 15,429 / 497 / 1,607; range 61/2/9 |
+| `0xC6` | priority (voice stealing) | u8 | 2,065 / 1 / 64 |
+| `0xC7` | notewait (0 = poly, 1 = mono/notes advance time) | u8 | 1,478 / 557 / 551 (all 0) |
+| `0xC8` | tie (no re-attack) | u8 flag | 0 |
+| `0xC9` | portamento control key | u8 | 0 |
+| `0xCA` / `0xCB` / `0xCC` / `0xCD` | modulation depth / speed / type / range | u8 | 1,999 / 511 / 249 / 52 |
+| `0xCE` / `0xCF` | portamento on / time | u8 | 0 |
+| `0xD0` / `0xD1` / `0xD2` / `0xD3` | ADSR attack / decay / sustain / release (**127 = fastest**) | u8 | FF4 only: 541 / 534 / 534 / 543 |
+| `0xD4` / `0xFC` | loop start (count; 0 = infinite) / loop end | u8 / — | 13 / 13 (4 CT songs) |
+| `0xD5` | expression (volume 2; squared) | u8 | 750 / 0 / 20,672 |
+| `0xD6` | print variable (debug) | u8 | 0 |
+| `0xE0` | modulation delay | s16 | 124 |
+| `0xE1` | tempo, **direct BPM** | u16 | 1,087 / 233 / 353 |
+| `0xE3` | sweep pitch (unit unestablished → reported, not converted) | s16 | 2 (FF3) |
+| `0xFE` | allocate tracks (bit mask) | u16 | 0 |
+| `0xFF` | end of track | — | 645 / 47 / 78 |
+
+There is **no hardware reverb/echo unit and no hardware LFO** on the DS: the `0xCA`–`0xCD` modulation is
+the driver's own software LFO, and the import is dry (the model's reverb switch is a user choice, not a
+source property). The mapping into this project's model, and what is reported instead of modelled
+(priority, notewait, portamento control, sweep pitch, modulation range, pan-LFO delay, variables, unknown
+bytes), is `docs/121` §6 and `docs/114` §3.6.
+
 ## 6. Disputed or unpinned cells (do not read the matrix as settled where this list applies)
 
 The extraction that produced this document surfaced real conflicts between its own sources. They are

@@ -835,7 +835,9 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] bool levelNodeSelected(int index) const;
   [[nodiscard]] bool effectNodeSelected(int index) const;
   // ---- THE MODULATION PAGES' TYPED NODES (docs/93, Pan first) ------------------------------------
-  [[nodiscard]] int yForEffectNode(int value, const QRect& band) const;
+  // `value` is in the page's own lane unit; `effectNodeLaneValue` is the ONE place that crosses a node's raw
+  // operand into it (the standing pitch state's tuning byte, docs/121 §6.4.1).
+  [[nodiscard]] int yForEffectNode(double value, const QRect& band) const;
   [[nodiscard]] int laneValueAt(std::int32_t tick) const;
   [[nodiscard]] int lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) const;
   void paintLfoScopes(QPainter& p, const QRect& band);
@@ -1714,7 +1716,35 @@ void LaneCanvas::paintLevelGlyph(QPainter& p, const akseq::edit::LevelNode& node
 // core's EffectNode list, so the glyph, the pane story and the model cannot disagree about what a node is.
 // -------------------------------------------------------------------------------------------------
 
-int LaneCanvas::yForEffectNode(int value, const QRect& band) const {
+namespace {
+
+// THE PITCH PAGE HAS TWO UNITS ON ONE AXIS (2026-10-21, docs/121 §6.4.1). A Pitch node's `value` is normally in
+// semitones - a slide's offset, a standing transpose - and the page's +/-12 layout is that unit. The tuning
+// nodes are the exception: `TuningSet`/`TuningAdd` carry the driver's raw playback-rate byte, which the model's
+// own law reads as a SIGNED byte spanning one octave (player.cpp `case 0xD8`: semitones = int8(raw) x 0.09375).
+// Normalising the raw byte as if it were semitones put a negative detune at the TOP of the graph: raw 250 is
+// int8 -6 = -0.56 st, and raw 110 is +10.31 st. This is the one statement of that conversion for the glyph
+// layer; the lane half of the same law lives in `effect_lanes.cpp`'s standing-pitch synthesis.
+[[nodiscard]] double effectNodeLaneValue(const akseq::edit::EffectNode& node) {
+  switch (node.kind) {
+    case akseq::edit::EffectNodeKind::TuningSet:
+    case akseq::edit::EffectNodeKind::TuningAdd:
+      // The node keeps the RAW operand (so the pane and the edit round-trip can print/write the byte), and only
+      // this glyph mapping crosses the law. The cast reproduces the driver's register width: an accumulated
+      // value beyond the byte reads as the byte it wraps to, exactly as a hardware add would.
+      return static_cast<double>(static_cast<std::int8_t>(node.value)) * 0.09375;
+    case akseq::edit::EffectNodeKind::TransposeSet:
+    case akseq::edit::EffectNodeKind::TransposeAdd:
+    default:
+      // Everything else on this page is already semitones (a slide's offset, a transpose), and every other
+      // tab's lane values are already in its own unit.
+      return static_cast<double>(node.value);
+  }
+}
+
+}  // namespace
+
+int LaneCanvas::yForEffectNode(double value, const QRect& band) const {
   // Same mapping as paintLane for this tab: 0..127 bottom-to-top for the pan/depth lanes, and the bipolar
   // +/-12 semitone layout for the Pitch page (the existing PitchWheel lane's own scale), stated once so a
   // glyph always sits ON the line it describes.
@@ -1724,10 +1754,10 @@ int LaneCanvas::yForEffectNode(int value, const QRect& band) const {
   if (kind_ == EffectKind::PitchWheel) {
     constexpr double kPitchWheelMax = 12.0;
     const int midY = (plotTop + plotBottom) / 2;
-    const double norm = std::clamp(static_cast<double>(value) / kPitchWheelMax, -1.0, 1.0);
+    const double norm = std::clamp(value / kPitchWheelMax, -1.0, 1.0);
     return midY - static_cast<int>(std::lround(norm * (plotH / 2.0)));
   }
-  const double f = std::clamp(static_cast<double>(value) / kValueMax, 0.0, 1.0);
+  const double f = std::clamp(value / kValueMax, 0.0, 1.0);
   return plotBottom - static_cast<int>(std::lround(f * plotH));
 }
 
@@ -2019,7 +2049,7 @@ void LaneCanvas::paintEffectNodes(QPainter& p, const QRect& band) {
     if (x < band.left() || x > band.right()) continue;
     const bool selected = effectNodeSelected(static_cast<int>(i));
     if (!selected && !node.rampEnd && x - lastDrawnX < 3) continue;
-    const int y = yForEffectNode(node.value, band);
+    const int y = yForEffectNode(effectNodeLaneValue(node), band);
     paintEffectGlyph(p, node, x, y, selected);
     if (x > lastDrawnX) lastDrawnX = x;
   }
@@ -2422,7 +2452,7 @@ bool LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
   for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
     const auto& node = effectNodes_[i];
     const int x = xForTick(node.tick);
-    const int y = yForEffectNode(node.value, band);
+    const int y = yForEffectNode(effectNodeLaneValue(node), band);
     const int distance = std::abs(pos.x() - x) + std::abs(pos.y() - y) / 2;
     if (distance < bestDistance && std::abs(pos.x() - x) <= 8 && std::abs(pos.y() - y) <= 14) {
       bestDistance = distance;

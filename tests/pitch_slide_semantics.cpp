@@ -20,6 +20,7 @@
 #include "akseq/codec/nes/nes_to_akao.h"
 #include "akseq/play/player.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -67,6 +68,19 @@ Event note(std::int32_t tick, std::int32_t span) {
   e.key = 60;
   e.deltaTime = span;
   e.duration = span;
+  return e;
+}
+
+// A one-operand control event, for the standing pitch state (0xC0/0xC1/0xD8/0xD9).
+Event control(std::uint8_t opcode, std::int32_t tick, std::uint32_t offset, int operand) {
+  Event e;
+  e.tick = tick;
+  e.offset = offset;
+  e.opcode = opcode;
+  e.category = Category::Control;
+  e.operandBytes = 1;
+  e.operand = operand;
+  e.raw[0] = static_cast<std::uint8_t>(operand);
   return e;
 }
 
@@ -280,6 +294,100 @@ int main() {
       check(everyGlyphOnTheLane,
             "every Pitch Slide/Reset glyph sits on a lane point (the fill meets its nodes)");
     }
+  }
+
+  // ---- [4] the standing pitch state: the tuning law the Pitch page's lane and glyphs share ----------------
+  //
+  // THE NDS IMPORT'S PITCH CONTENT IS 0xC0 + 0xD8 (docs/121 §6.3): a persistent transpose in whole semitones
+  // plus a tuning residual in raw bytes. `effectLanes` synthesises the Pitch Wheel lane from that standing
+  // state (there is no 0xA4 gesture), and the Pitch page's glyph layer converts each tuning node through the
+  // model's own law before it normalises onto the +/-12 line:
+  //
+  //     semitones = int8(raw) x 0.09375        (the byte spans one octave, 2^(raw/128); player.cpp `case 0xD8`)
+  //
+  // That conversion is what stops a NEGATIVE detune being drawn at the TOP of the graph: raw 250 is int8 -6 =
+  // -0.5625 st, BELOW centre, while raw 110 is +10.3125 st, ABOVE it.
+  //
+  // `LaneCanvas::yForEffectNode` is a private member of the Qt view and is not reachable from a core test, so
+  // this pins the exact values the y function consumes: the lane point's value and the node's raw operand. On
+  // the page's +/-12 scale y = mid - value/12 * (plotH/2), so the SIGN of the value is above/below centre; with
+  // the transpose at zero (this fixture) the lane point is `round(glyph semitones)`, so the stroke the fill
+  // draws and the glyph the pane labels are the same number to the lane's integer unit.
+  {
+    Sequence seq;
+    seq.ppqn = 48;
+    Track track;
+    track.endTick = 64;
+    track.events.push_back(control(0xD8, 10, 0x80, 110));  // +10.3125 st: ABOVE centre
+    track.events.push_back(control(0xD8, 30, 0x81, 250));  // int8 -6 = -0.5625 st: BELOW centre
+    seq.tracks.push_back(track);
+
+    const auto lanes = akseq::edit::effectLanes(seq, 0, nullptr);
+    const akseq::edit::EffectLane* wheel = nullptr;
+    for (const auto& lane : lanes) {
+      if (lane.kind == akseq::edit::EffectKind::PitchWheel) wheel = &lane;
+    }
+    check(wheel != nullptr, "the standing tuning state alone produces a Pitch Wheel lane to draw on");
+    if (wheel != nullptr) {
+      const akseq::edit::EffectPoint* positive = nullptr;
+      const akseq::edit::EffectPoint* negative = nullptr;
+      for (const auto& pt : wheel->points) {
+        if (pt.tick == 10) positive = &pt;
+        if (pt.tick == 30) negative = &pt;
+      }
+      check(positive != nullptr && positive->value == 10,
+            "raw 110 is +10.3125 st, which is 10 on the lane's integer semitone scale");
+      check(positive != nullptr && positive->value > 0,
+            "so a positive tuning draws ABOVE centre (the value's sign is the y direction on the +/-12 scale)");
+      check(negative != nullptr && negative->value == -1,
+            "raw 250 is int8 -6 = -0.5625 st, one lane unit BELOW centre - not the raw byte normalised as "
+            "semitones, which would clamp to the top of the graph");
+      check(negative != nullptr && negative->value < 0,
+            "so a negative detune draws BELOW centre: the glyph cannot sit at the top of the graph");
+
+      // NODE/LANE AGREEMENT: the lane's integer value is the glyph's converted semitones rounded to the lane's
+      // unit, so the filled curve passes through the glyph that names the same event.
+      const auto nodes = akseq::edit::effectNodes(seq, 0, akseq::edit::EffectKind::PitchWheel);
+      const int positiveLane = positive != nullptr ? positive->value : 0;
+      const int negativeLane = negative != nullptr ? negative->value : 0;
+      int tunedNodes = 0;
+      bool everyTuningGlyphOnTheLane = true;
+      for (const auto& node : nodes) {
+        if (node.kind != akseq::edit::EffectNodeKind::TuningSet) continue;
+        ++tunedNodes;
+        const int glyphSemitones = static_cast<int>(
+            std::lround(static_cast<double>(static_cast<std::int8_t>(node.value)) * 0.09375));
+        const int laneValue = node.tick == 10 ? positiveLane : (node.tick == 30 ? negativeLane : 0);
+        everyTuningGlyphOnTheLane = everyTuningGlyphOnTheLane && glyphSemitones == laneValue;
+      }
+      check(tunedNodes == 2 && everyTuningGlyphOnTheLane,
+            "each tuning glyph sits on the lane point at its tick: int8(raw) x 0.09375 rounds to the lane value");
+    }
+
+    // AND A TRANSPOSE NEEDS NO LAW CROSSING: 0xC0's node value is already semitones, so its glyph is at the same
+    // number as the lane point at that tick - the UI helper converts only TuningSet/TuningAdd.
+    Sequence transposed;
+    transposed.ppqn = 48;
+    Track transposeTrack;
+    transposeTrack.endTick = 64;
+    transposeTrack.events.push_back(control(0xC0, 12, 0x90, 5));
+    transposed.tracks.push_back(transposeTrack);
+    const auto transposeLanes = akseq::edit::effectLanes(transposed, 0, nullptr);
+    const auto transposeNodes =
+        akseq::edit::effectNodes(transposed, 0, akseq::edit::EffectKind::PitchWheel);
+    bool transposeLaneOk = false;
+    for (const auto& lane : transposeLanes) {
+      if (lane.kind != akseq::edit::EffectKind::PitchWheel) continue;
+      for (const auto& pt : lane.points) {
+        if (pt.tick != 12) continue;
+        for (const auto& node : transposeNodes) {
+          if (node.kind == akseq::edit::EffectNodeKind::TransposeSet && node.tick == 12) {
+            transposeLaneOk = node.value == 5 && pt.value == node.value;
+          }
+        }
+      }
+    }
+    check(transposeLaneOk, "a TransposeSet is already semitones: lane point and glyph value are the same 5");
   }
 
   std::printf("pitch_slide_semantics: %d checks, %d failures\n", g_checks, g_failures);
