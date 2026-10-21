@@ -1596,9 +1596,9 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
   constexpr double kPeriodicAmplitudeFraction = 0.01;  // 2 cents at a 2-semitone range
   // VIBRATO vs SLUR is a RATE question, not an amplitude one. A streamed vibrato alternates every few
   // model ticks (103 Four Valiant Hearts: one reversal per 12 ticks); a slur or a held bend dithers
-  // every 40..80 ticks. Measuring only "direction changes >= 1" made every slur (up-then-back) and every
-  // held bend a B4 warble: the user's "the vibrato is erroring out during the parts where there's
-  // supposed to be slurs" / "there isn't even a pitch bend parsed" on FF5 PSX.
+  // every 40..80 ticks. Measuring only "direction changes >= 1" made every slur (up-then-back) and
+  // every held bend a B4 warble: the user's "the vibrato is erroring out during the parts where
+  // there's supposed to be slurs" / "there isn't even a pitch bend parsed" on FF5 PSX.
   constexpr int kVibratoMaxHalfPeriodTicks = 30;
   constexpr int kVibratoMinReversals = 4;
   for (auto& [program, events] : programBends) {
@@ -1613,16 +1613,26 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
       for (std::size_t i = 0; i < run.size(); ++i) {
         fractions[i] = (static_cast<double>(run[i]->value) - 8192.0) / 8192.0;
       }
-      // Reversal ticks on the raw stream (zero deltas ignored).
+      // Reversal ticks on the stream with a DEADBAND. The sequences dither the LSB (+-1 wheel unit)
+      // and a held bend can dither by ~100 units; counting those as direction changes made a slow
+      // slur ramp look like a fast vibrato, after which the trend carry invented semitone offsets
+      // the source never played. That was the user's "flute ... freaking out and playing incorrect
+      // notes" in Silent Beyond.
+      constexpr double kWheelDeadband = 0.01;  // 2% of the wheel (~82 units): the streams quantise a
       std::vector<int> reversalTicks;
+      std::vector<std::size_t> reversalIndices;
+      double anchor = fractions[0];
       int previousDirection = 0;
       for (std::size_t i = 1; i < run.size(); ++i) {
-        const double delta = fractions[i] - fractions[i - 1];
-        const int direction = delta > 1e-9 ? 1 : (delta < -1e-9 ? -1 : 0);
-        if (direction != 0 && previousDirection != 0 && direction != previousDirection) {
+        const double delta = fractions[i] - anchor;
+        if (std::abs(delta) < kWheelDeadband) continue;
+        const int direction = delta > 0.0 ? 1 : -1;
+        if (previousDirection != 0 && direction != previousDirection) {
           reversalTicks.push_back(run[i]->tick);
+          reversalIndices.push_back(i);
         }
-        if (direction != 0) previousDirection = direction;
+        previousDirection = direction;
+        anchor = fractions[i];
       }
       info.reversals = static_cast<int>(reversalTicks.size());
       double meanHalfPeriod = 0.0;
@@ -1630,87 +1640,124 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
         meanHalfPeriod = static_cast<double>(reversalTicks.back() - reversalTicks.front()) /
                          static_cast<double>(reversalTicks.size() - 1);
       }
-      // The slow component: a least-squares line through the run. Carrying it separately is what makes
-      // a slur UNDER a vibrato audible; the old code turned the whole ramp+hold gesture into one B4
-      // warble whose depth was the peak-to-peak of the drift.
-      double trendAtFirst = 0.0;
-      double trendSlope = 0.0;
-      if (run.size() >= 2) {
-        const double n = static_cast<double>(run.size());
-        double sumT = 0.0, sumY = 0.0, sumTT = 0.0, sumTY = 0.0;
+      // The oscillation's amplitude is the MEDIAN half-swing between consecutive reversals, not the
+      // run's global peak-to-peak: a run may contain ramps and holds as well as a vibrato, and the
+      // global range then reports the ramps as depth. That armed a +-150-cent warble on Silent
+      // Beyond's flute. A genuine vibrato has every leg of a similar swing; a held bend's
+      // quantisation dither has tiny legs and falls under the threshold.
+      double amplitudeFraction = 0.0;
+      if (reversalIndices.size() >= 2) {
+        std::vector<double> legSwings;
+        legSwings.reserve(reversalIndices.size() - 1);
+        for (std::size_t i = 1; i < reversalIndices.size(); ++i) {
+          legSwings.push_back(
+              std::abs(fractions[reversalIndices[i]] - fractions[reversalIndices[i - 1]]) * 0.5);
+        }
+        std::sort(legSwings.begin(), legSwings.end());
+        amplitudeFraction = legSwings[legSwings.size() / 2];
+      }
+      info.carryFraction = fractions;  // default: the raw staircase, event by event
+      const bool oscillation = info.reversals >= kVibratoMinReversals && meanHalfPeriod > 0.0 &&
+                               meanHalfPeriod <= static_cast<double>(kVibratoMaxHalfPeriodTicks) &&
+                               amplitudeFraction >= kPeriodicAmplitudeFraction;
+      info.periodic = false;
+      if (oscillation) {
+        // The CENTRE of the oscillation as a LOCAL LINEAR fit over about one cycle. This is the
+        // ABSOLUTE bend the source holds at each event. A global least-squares line through a
+        // ramp+hold gesture drifts away from it (and from zero at the start), which made the flute
+        // jump a major third at a note-on and keep climbing while the source sat still.
+        //
+        // The cycle length is the MEDIAN spacing of reversals divided by the mean event spacing,
+        // not the mean spacing: the streams oscillate in bursts (a held note dithers every event,
+        // while a ramp or a centre stretch has no reversals at all) and the mean spacing would make
+        // the window long enough to see the ramp before it starts, which is exactly how the centre
+        // drifted into the future and the flute played wrong notes.
+        double cycleEvents = 8.0;
+        if (info.reversals >= 2 && run.size() >= 3) {
+          std::vector<double> spacings;
+          spacings.reserve(reversalTicks.size() - 1);
+          for (std::size_t i = 1; i < reversalTicks.size(); ++i) {
+            spacings.push_back(static_cast<double>(reversalTicks[i] - reversalTicks[i - 1]));
+          }
+          std::sort(spacings.begin(), spacings.end());
+          const double medianSpacing = spacings[spacings.size() / 2];
+          const double meanEventSpacing =
+              static_cast<double>(run.back()->tick - run.front()->tick) /
+              static_cast<double>(run.size() - 1);
+          if (meanEventSpacing > 0.0) {
+            cycleEvents = 2.0 * medianSpacing / meanEventSpacing;
+          }
+        }
+        std::size_t halfWindow = static_cast<std::size_t>(std::lround(cycleEvents));
+        halfWindow = std::max<std::size_t>(2, std::min<std::size_t>(halfWindow, 16));
         for (std::size_t i = 0; i < run.size(); ++i) {
-          const double t = static_cast<double>(run[i]->tick - run.front()->tick);
-          sumT += t;
-          sumY += fractions[i];
-          sumTT += t * t;
-          sumTY += t * fractions[i];
+          const std::size_t begin = i > halfWindow ? i - halfWindow : 0;
+          const std::size_t last = std::min(run.size() - 1, i + halfWindow);
+          const double centreT = static_cast<double>(run[i]->tick);
+          double sumT = 0.0, sumY = 0.0, sumTT = 0.0, sumTY = 0.0;
+          for (std::size_t j = begin; j <= last; ++j) {
+            const double t = static_cast<double>(run[j]->tick) - centreT;
+            sumT += t;
+            sumY += fractions[j];
+            sumTT += t * t;
+            sumTY += t * fractions[j];
+          }
+          const double n = static_cast<double>(last - begin + 1);
+          const double denom = n * sumTT - sumT * sumT;
+          if (denom > 1e-9) {
+            const double slope = (n * sumTY - sumT * sumY) / denom;
+            info.carryFraction[i] = (sumY - slope * sumT) / n;  // the fit AT the centre event
+          } else {
+            info.carryFraction[i] = sumY / n;
+          }
         }
-        const double denom = n * sumTT - sumT * sumT;
-        if (denom > 1e-9) trendSlope = (n * sumTY - sumT * sumY) / denom;
-        trendAtFirst = (sumY - trendSlope * sumT) / n;
-      }
-      info.carryFraction.resize(run.size());
-      double minimumResidual = 1e9;
-      double maximumResidual = -1e9;
-      for (std::size_t i = 0; i < run.size(); ++i) {
-        const double t = static_cast<double>(run[i]->tick - run.front()->tick);
-        const double trend = trendAtFirst + trendSlope * t;
-        info.carryFraction[i] = trend;
-        const double residual = fractions[i] - trend;
-        minimumResidual = std::min(minimumResidual, residual);
-        maximumResidual = std::max(maximumResidual, residual);
-      }
-      info.amplitudeFraction = (maximumResidual - minimumResidual) * 0.5;
-      info.periodic = info.reversals >= kVibratoMinReversals && meanHalfPeriod > 0.0 &&
-                      meanHalfPeriod <= static_cast<double>(kVibratoMaxHalfPeriodTicks) &&
-                      info.amplitudeFraction >= kPeriodicAmplitudeFraction;
-      if (!info.periodic) {
-        // Slur, ramp, hold or unrecognised movement: carry the raw staircase event by event, so the
-        // gesture is audible even when the model's B4 vocabulary does not describe it.
-        for (std::size_t i = 0; i < run.size(); ++i) info.carryFraction[i] = fractions[i];
-      } else {
-        info.hasTrend = run.size() >= 2 &&
-                        std::abs(trendSlope) * static_cast<double>(run.back()->tick - run.front()->tick) >=
-                            2.0 * info.amplitudeFraction;
-        // The wave form from the run's own RAW levels (the fitted trend would distort a square wave:
-        // the least-squares line through an alternation is not flat when the sample count is odd):
-        // two levels = square, a regular ramp up/down = triangle, many smooth levels = sine.
-        std::vector<long long> levels;
-        levels.reserve(run.size());
-        for (const double value : fractions) levels.push_back(std::llround(value * 1000.0));
-        std::vector<long long> unique = levels;
-        std::sort(unique.begin(), unique.end());
-        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
-        std::vector<long long> stepSizes;
-        for (std::size_t i = 1; i < levels.size(); ++i) {
-          if (levels[i] != levels[i - 1]) stepSizes.push_back(std::llabs(levels[i] - levels[i - 1]));
+        std::vector<double> residual(run.size());
+        for (std::size_t i = 0; i < run.size(); ++i) {
+          residual[i] = fractions[i] - info.carryFraction[i];
         }
-        std::sort(stepSizes.begin(), stepSizes.end());
-        stepSizes.erase(std::unique(stepSizes.begin(), stepSizes.end()), stepSizes.end());
-        if (unique.size() <= 2) {
-          info.shape = 1;  // square: LFO_FORM_01 is +full/-full (loop length 2)
-        } else if (stepSizes.size() <= 2) {
-          info.shape = 9;  // triangle: LFO_FORM_09 (loop length 16)
-        } else {
-          info.shape = 6;  // sine: LFO_FORM_06 (loop length 39)
-        }
-        // The LFO cycle: mean gap between alternating extrema of the raw stream.
-        std::vector<int> extrema;
-        for (std::size_t i = 1; i + 1 < run.size(); ++i) {
-          const double current = fractions[i];
-          const double previous = fractions[i - 1];
-          const double next = fractions[i + 1];
-          const bool peak = current >= previous && current >= next;
-          const bool trough = current <= previous && current <= next;
-          if (peak || trough) extrema.push_back(run[i]->tick);
-        }
-        if (extrema.size() >= 2) {
-          info.halfPeriodTicks = static_cast<double>(extrema.back() - extrema.front()) /
-                                 static_cast<double>(extrema.size() - 1);
-        }
-        if (info.halfPeriodTicks <= 0.0) {
-          info.halfPeriodTicks =
-              std::max(1.0, static_cast<double>(run.back()->tick - run.front()->tick) / 4.0);
+        info.amplitudeFraction = amplitudeFraction;
+        info.periodic = true;
+        {
+          // The wave form from the run's own RAW levels. (Using the residual's levels would need a
+          // perfect centre: a local fit wobbles by a few percent at window edges and splits a
+          // two-level square into many levels. The raw levels are exact for the pure wave forms this
+          // selector exists for; a vibrato on a moving centre may then read as sine, which only
+          // changes the rate law's loop length and stays within a factor of the measured rate.)
+          std::vector<long long> levels;
+          levels.reserve(run.size());
+          for (const double value : fractions) levels.push_back(std::llround(value * 1000.0));
+          std::vector<long long> unique = levels;
+          std::sort(unique.begin(), unique.end());
+          unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+          std::vector<long long> stepSizes;
+          for (std::size_t i = 1; i < levels.size(); ++i) {
+            if (levels[i] != levels[i - 1]) stepSizes.push_back(std::llabs(levels[i] - levels[i - 1]));
+          }
+          std::sort(stepSizes.begin(), stepSizes.end());
+          stepSizes.erase(std::unique(stepSizes.begin(), stepSizes.end()), stepSizes.end());
+          if (unique.size() <= 2) {
+            info.shape = 1;  // square: LFO_FORM_01 is +full/-full (loop length 2)
+          } else if (stepSizes.size() <= 2) {
+            info.shape = 9;  // triangle: LFO_FORM_09 (loop length 16)
+          } else {
+            info.shape = 6;  // sine: LFO_FORM_06 (loop length 39)
+          }
+          std::vector<int> extrema;
+          for (std::size_t i = 1; i + 1 < run.size(); ++i) {
+            const bool peak = residual[i] >= residual[i - 1] && residual[i] >= residual[i + 1];
+            const bool trough = residual[i] <= residual[i - 1] && residual[i] <= residual[i + 1];
+            if (peak || trough) extrema.push_back(run[i]->tick);
+          }
+          if (extrema.size() >= 2) {
+            info.halfPeriodTicks = static_cast<double>(extrema.back() - extrema.front()) /
+                                   static_cast<double>(extrema.size() - 1);
+          }
+          if (info.halfPeriodTicks <= 0.0) {
+            info.halfPeriodTicks =
+                std::max(1.0, static_cast<double>(run.back()->tick - run.front()->tick) / 4.0);
+          }
+          info.hasTrend = std::abs(info.carryFraction.back() - info.carryFraction.front()) >=
+                          2.0 * info.amplitudeFraction;
         }
       }
       runs.push_back(std::move(info));

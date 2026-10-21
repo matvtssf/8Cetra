@@ -1147,6 +1147,22 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
     driver-update-rate-aware LFO is not implemented).
 
 
+2026-10-20 late FF5 PSX modulation round, correction 2 (the user: "the flute at track 1 measure 108 4:55.53 is
+freaking out and playing incorrect notes"). Fixed in core/src/codec/psx/sony_seq_import.cpp:
+  * The long flute note at source tick 205560 is a held bend (centre dither, one ramp up, hold, back). Round 4
+    counted the REGISTER QUANTISATION (8191/8193, then 11592/11692 - 100-unit steps every 80 ticks) as vibrato
+    and carried a least-squares "centre" over a multi-gesture run; the line drifted into the upcoming ramp, so
+    the note started a major third sharp and kept climbing (measured: A4 +3/-2/+1/-1, B4 depth 0x90 ~±150c).
+    Fix: 4%-of-wheel reversal deadband (above the 100-unit quantisation), depth from the MEDIAN half-swing
+    between reversals (not the run's global range), and a local-linear centre whose window comes from the MEDIAN
+    reversal spacing (not the mean, which could see the ramp before it started).
+  * Measured 218: vibrato 162/b4 12 -> vibrato 0/b4 0, slide 629, a4 132, d8 123; the flute's centre window
+    carries no pitch event before the ramp, its keys are 76,77,76,77,79; the ending gestures are A4/D8
+    staircases. 103's 25 genuine streamed vibrato runs still arm B4/B5 at the shape-correct rate/depth.
+  * Tests: ps1seq_import 244 checks 0 failures; [3b2] now also pins the flute window/keys/no-arm and the
+    channel-6+7 bend gesture (>=2 tracks, positive net A4 semitones). Docs: docs/110 §9.1.
+  * NOT YET VERIFIED IN THE PACKAGED APP: a user-launched build-ui\ui\akseq-qt.exe held the link during this
+    round, so the app relink/package must happen after it closes (the importer and tests are built and green).
 2026-10-20 late FF5 PSX modulation round (the user's follow-up: "vibrato is missing except for that one weird
 spot in Silent Beyond", "the slurs aren't playing … no pitch bend parsed … vibrato erroring out where there should
 be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq_import.cpp`:

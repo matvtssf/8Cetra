@@ -1420,6 +1420,66 @@ int main() {
       }
       check(lateA4 + lateD8 > 0, "218's ending slur gestures are carried as A4/D8, not only as B4");
     }
+    // (3) The flute at 4:55.53 (source tick 205560, model tick 20556). The source sits at CENTRE for
+    // the first 0.7 s (bends 8191/8193) and then ramps once, so the model must emit NO pitch movement
+    // in the centre window and the right note keys. The old trend carry ran a semitone staircase there
+    // and the user heard the flute "freaking out and playing incorrect notes".
+    if (silent.ok) {
+      std::size_t fluteTrack = silent.import.sequence.tracks.size();
+      for (std::size_t track = 0; track < silent.import.sequence.tracks.size(); ++track) {
+        for (const Event& event : silent.import.sequence.tracks[track].events) {
+          if (event.category == Category::Note && event.key == 79 && event.tick > 20540 &&
+              event.tick < 20570) {
+            fluteTrack = track;
+          }
+        }
+      }
+
+      check(fluteTrack < silent.import.sequence.tracks.size(), "218 has the flute note key 79 at 4:55.53");
+      if (fluteTrack < silent.import.sequence.tracks.size()) {
+        std::vector<int> keys;
+        bool strayPitch = false;
+        bool strayVibrato = false;
+        for (const Event& event : silent.import.sequence.tracks[fluteTrack].events) {
+          if (event.category == Category::Note && event.tick >= 20400 && event.tick <= 20600) {
+            keys.push_back(event.key);
+          }
+          if (event.tick > 20556 && event.tick < 20636) {
+            if (event.opcode == 0xA4 || event.opcode == 0xD8) strayPitch = true;
+            if (event.opcode == 0xB4) strayVibrato = true;
+          }
+        }
+        const std::vector<int> expectedKeys = {76, 77, 76, 77, 79};
+        check(keys == expectedKeys, "218's flute plays 76,77,76,77,79 into the long note at 4:55.53");
+        check(!strayPitch, "no pitch movement in the flute's centre window before the source's ramp");
+        check(!strayVibrato, "the flute's long note has no vibrato arm (the source only dithers its bend)");
+      }
+    }
+    // (4) The one pitch gesture in the song that the source sends on channels 6 and 7 must reach the
+    // model tracks carrying them: a whole-semitone A4 staircase with a positive net movement, not an
+    // empty lane (the user: "you're also missing the pitch bends on track 7 and track 8").
+    if (silent.ok) {
+      int tracksWithBend = 0;
+      int netSemitones = 0;
+      for (const auto& track : silent.import.sequence.tracks) {
+        int trackSum = 0;
+        bool hasStep = false;
+        for (const Event& event : track.events) {
+          if (event.opcode != 0xA4) continue;
+          if (event.tick < 14760 || event.tick > 14820) continue;
+          hasStep = true;
+          trackSum += static_cast<std::int8_t>(event.raw[1]);
+        }
+        if (hasStep) {
+          ++tracksWithBend;
+          netSemitones += trackSum;
+        }
+      }
+      std::printf("  218 track-6/7 bend gesture: %d track(s), net %d semitones\n", tracksWithBend,
+                  netSemitones);
+      check(tracksWithBend >= 2, "both tracks carrying the source's channel-6/7 gesture have A4 steps");
+      check(netSemitones > 0, "the carried gesture moves the pitch (no canceling A4 steps)");
+    }
   }
 
   // --- [3c] THE MEASURED PITCH, RENDERED -----------------------------------------------------------

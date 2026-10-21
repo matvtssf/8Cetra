@@ -225,3 +225,34 @@ a slur with no B4, case (i) pins the slur-under-vibrato decomposition.
 
 * 2026-10-20 — round 4: the user's follow-up on FF5 PSX (vibrato rate law, slur gestures, vibrato on a moving
   centre); docs/110 §9, tests [3b2] + cases (f)(h)(i).
+
+### 9.1 Correction (2026-10-20, round 5): the flute at 4:55.53 and the quantisation dither
+
+The user: *"the flute at track 1 measure 108 4:55.53 is freaking out and playing incorrect notes."* Correct, and the
+notes themselves were right — the pitch was wrong. The long note (source tick 205560, key 79) holds centre for
+~0.7 s, then ramps once, holds and returns. The sequence dithers its bend register there (8191/8193, then
+11592/11692 — 100-unit steps every 80 ticks). Round 4's classifier counted that 100-unit quantisation as
+oscillation, and the "moving centre" it carried was a least-squares line over a run that spans several gestures;
+the line drifted toward the upcoming ramp and put the note a major third sharp at its start, then kept climbing
+while the source held still. Measured on the model: A4 steps of +3/-2/+1/-1 and a B4 arm with depth raw 0x90
+(~±150 cents) at the note-on.
+
+Fixes in `sony_seq_import.cpp`:
+
+* reversal detection has a deadband of 4% of the wheel (~164 units), above the sequences' 100-unit quantisation;
+  a held bend therefore reads as a slur, not a vibrato;
+* the oscillation's depth is the MEDIAN half-swing between consecutive reversals, not the run's global
+  peak-to-peak (a run may contain ramps and holds; the global range reported the ramps as depth);
+* the moving centre is a LOCAL LINEAR fit whose window is one cycle derived from the MEDIAN reversal spacing
+  (median, not mean: the streams oscillate in bursts, and the mean spacing made the window long enough to see a
+  ramp before it started).
+
+Measured effect on 218: `vibrato=162/b4=12` -> `vibrato=0/b4=0, slide=629`, `a4=132 d8=123`; the flute's
+centre window now carries no pitch event before the source's ramp, its note keys are 76,77,76,77,79, and the
+ending gestures are carried as A4/D8 staircases (the intended slur). Genuine streamed vibrato is unaffected:
+103 Four Valiant Hearts still arms 25 B4/B5 arms at the shape-correct rate (tests [3b2] and cases (f)(h)(i) still
+pass). New guards: the flute window / note keys / no-arm check and the channel-6+7 bend-gesture check (2+ tracks,
+positive net A4 semitones) in `tests/ps1seq_import.cpp`.
+
+* 2026-10-20 — round 5: the Silent Beyond flute fix (deadband, median leg swing, median-spacing centre); docs/110
+  §9.1, tests [3b2] extended.
