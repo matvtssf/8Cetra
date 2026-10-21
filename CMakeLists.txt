@@ -110,6 +110,10 @@ set(AKSEQ_UI_SOURCES
   effect_lanes_view.cpp
   effect_rack_view.h
   effect_rack_view.cpp
+  # THE LFO FORM PICKER (2026-10-20): a button plus a small modal of the driver's own forms, rendered live,
+  # with each form's index in the corner. One painter serves the button, the modal's cells and the check render.
+  lfo_picker.h
+  lfo_picker.cpp
   playhead_overlay.h
   playhead_overlay.cpp
   timeline_scale.h

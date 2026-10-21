@@ -52,6 +52,7 @@ enum class EffectNodeSink : std::uint8_t {
   Vibrato,   // 0xB4 / 0xB5 / 0xDD / 0xB6
   Pitch,     // 0xA4, 0xDA/DB, 0xD8/9, 0xC0/1, 0xA5-7
   Adsr,      // 0xAD-0xB3 field edits, 0xB7/BB/BF modes: the articulation's envelope
+  Crossfade, // 0xF4/0xF5 overlay on/off, 0xF6 balance set, 0xF7 balance fade
 };
 
 // HOW SOLID THE NUMBERS ON A KIND ARE (docs/93 §3; docs/32 §2.1/§2.2 are the register). The pane prints this
@@ -93,6 +94,14 @@ enum class EffectNodeKind : std::uint8_t {
   AdsrAttackMode,      // 0xB7: attack mode selector
   AdsrSustainMode,     // 0xBB: sustain mode selector
   AdsrReleaseMode,     // 0xBF: release mode selector
+  // THE CROSSFADE / OVERLAY LAYER (2026-10-20 follow-up). 0xF4 opens a SECOND chip voice for the track, carrying
+  // TWO PROGRAM NUMBERS - the primary voice's articulation and the overlay voice's: that is "the sample the
+  // repeated notes in the hardware channels are supposed to play". 0xF5 closes the overlay; 0xF6 sets the balance
+  // between the two voices; 0xF7 is a balance FADE (length + target), so its start and landing are one pair.
+  CrossfadeArm,        // 0xF4: primary program + overlay program
+  CrossfadeOff,        // 0xF5: close the overlay voice
+  CrossfadeBalance,    // 0xF6: the balance between the voices, 0..127
+  CrossfadeBalanceFade,// 0xF7: a balance ramp; rampEnd distinguishes the landing/cut
   Count
 };
 

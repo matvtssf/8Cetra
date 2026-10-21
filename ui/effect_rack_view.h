@@ -39,8 +39,11 @@
 #include "akseq/edit/level_nodes.h"
 
 #include <QString>
+#include <QStringList>
 #include <QWidget>
 
+#include <cstdint>
+#include <functional>
 #include <vector>
 
 class QPushButton;
@@ -50,6 +53,32 @@ class QTabBar;
 namespace akseq::ui {
 
 class CakewalkZoomWidget;
+
+// ONE EDIT THE EFFECT RACK IS ASKING THE SHELL TO MAKE (2026-10-20).
+//
+// The rack does not own the model: its pages are built from the shell's loop-EXPANDED sequence, and an index
+// into that view is not an index into the model. So a request names the event(s) by SOURCE BYTE OFFSET and the
+// shell resolves them against the model, applies the core's own edit primitive and commits undo. One request can
+// carry TWO offsets: a combined Volume lane point owns a 0xA3 and an 0xA8 on the same tick, and deleting the point
+// means deleting both events.
+//
+// `operand` is a raw operand index of the event at `offsets[0]`; the text field / drop-down that produced the
+// value already applied the field's mask and range (the view owns the opcode layout, the shell owns the edit).
+struct RackNodeEdit {
+  enum class Action : std::uint8_t {
+    Move,        // move the event to `targetTick` (the shell snaps to a legal note boundary)
+    Delete,      // delete the event(s)
+    SetOperand   // write `value` into operand `operand` of the event at offsets[0]
+  };
+  Action action = Action::Move;
+  int track = -1;
+  std::vector<std::uint32_t> offsets;
+  int operand = 0;
+  int value = 0;
+  std::int32_t targetTick = 0;
+};
+
+using RackNodeEditHandler = std::function<bool(const RackNodeEdit&)>;
 
 // The painting surface, defined in the .cpp beside its painting. This header only holds pointers to it, the
 // way ui/envelope_pane.h holds `Knob`, so the class stays out of the interface and can be changed with the
@@ -65,6 +94,10 @@ class EffectRackView : public QWidget {
   void setTheme(const Theme& theme);
   void setSequence(const akseq::codec::akao::Sequence* seq);
   void setTrack(int track);
+  // EVERY NODE GESTURE GOES THROUGH HERE (drag, right-click delete, editor field). The shell resolves the
+  // offsets against the model, applies the core edit primitive, commits undo and refreshes the views; the
+  // view only reports what the user asked for. Unset means the gestures are disabled (the pages still draw).
+  void setNodeEditHandler(RackNodeEditHandler handler);
   // Geometry the shell owns and pushes into every timed view. The view converts ticks with
   // `originX + (tick - scrollX) * pixelsPerTick` and nothing else.
   void setTimeline(int originX, double pixelsPerTick, int scrollX);
@@ -118,6 +151,46 @@ class EffectRackView : public QWidget {
   // that only compares the stored zoom number would pass with a page that ignores it. 0 for Main/Tempo/Markers
   // (they do not paint a per-effect band) and for any index outside `pages_`.
   [[nodiscard]] int pageBandHeight(int index) const;
+  // ITEM 6 OF THE 2026-10-20 ROUND: a blank header strip above the pages, for the options that will fill it
+  // later. The check reports the widget and its height rather than the menu that does not exist yet.
+  [[nodiscard]] QWidget* headerBar() const noexcept { return headerBar_; }
+  // ITEM 5: the Main page is a SUMMARY of every in-use tab, with the tempo lane as its TOP row. `mainRowCount`
+  // is tempo + one row per in-use tab (a tab whose lane has no points still gets its row); the tempo row is the
+  // first row, not a band pinned to the bottom of the pane.
+  [[nodiscard]] int mainRowCount() const;
+  [[nodiscard]] QString mainRowsReport() const;
+  // THE NODE-EDIT GESTURES, exposed as callables so `--selftest-ui` drives the SAME path a mouse does (a
+  // handler that only works when a check calls it would pass while the drag is unconnected).
+  [[nodiscard]] bool moveSelectedNodeForCheck(std::int32_t tick);
+  [[nodiscard]] bool deleteSelectedNodeForCheck();
+  [[nodiscard]] bool setSelectedFieldForCheck(const char* fieldId, int value);
+  // The loaded bank's program names, pushed from the shell: the crossfade editor's program fields are COMBO
+  // boxes over these, so the user picks the sample the overlay voice plays by NAME, not by number.
+  void setProgramLabels(const QStringList& labels);
+  // The selected node's editable fields as "id=value;id=value..." , read back from the editor widgets that
+  // were built for it. The test uses it to prove the editor is populated and that a write lands on the model.
+  [[nodiscard]] QString selectedNodeEditorReport(int index) const;
+  // THE FORM PICKER (2026-10-20 follow-up): "formPicker=1 entries=16" when the page's editor built the rendered
+  // shape button for the selected node's LFO form, empty when the node carries no form. And a PNG of the grid the
+  // modal shows, written with the SAME paint code, so the round can look at it without driving a mouse.
+  [[nodiscard]] QString formPickerReportForCheck(int index) const;
+  [[nodiscard]] bool writeFormGridForCheck(const QString& path) const;
+  // The MODAL itself, laid out and grabbed: the round's visual check of the picker, not of a look-alike.
+  [[nodiscard]] bool writeFormPickerDialogShotForCheck(const QString& path, int currentForm) const;
+  // Select the page's first node whose kind carries an LFO form (the modal's subject), for the self-test.
+  [[nodiscard]] bool selectFirstFormNodeForCheck(int index);
+  // Select the page's first RAMP start node (FROM/TO/LENGTH/DIRECTION editor), for the self-test.
+  [[nodiscard]] bool selectFirstRampNodeForCheck(int index);
+  // The ON/OFF pages' seams: their lane points are the commands, and their left pane is a diagram. Select the
+  // first point, read the point count back, or reach the ADSR page's first command (its knob bank).
+  [[nodiscard]] bool selectFirstSwitchPointForCheck(int index);
+  [[nodiscard]] QString switchPointReportForCheck(int index) const;
+  // The switch left pane's readback: for PMOD it names the carrier and modulator channels and their samples.
+  [[nodiscard]] QString switchInfoReportForCheck(int index) const;
+  [[nodiscard]] bool selectFirstAdsrNodeForCheck(int index);
+  // Select the crossfade page's overlay-arm node: whose editor carries the two PROGRAM combos (the samples the
+  // primary and overlay voices play) - the check that the Crossfade tab is editable.
+  [[nodiscard]] bool selectFirstCrossfadeNodeForCheck(int index);
   // Select a tab, so the check can walk every page rather than only the one that happens to be showing.
   void selectTab(int index);
   [[nodiscard]] double lastPaintMs() const;
@@ -132,6 +205,8 @@ class EffectRackView : public QWidget {
   // Rebuild the tab bar and the stack from `kinds_`. Called only from the constructor and `setTabs`, so the
   // tab list and the pages can never disagree about which effects are inserted.
   void rebuildTabs();
+  // The page at a tab index, or null. Pages are stored as a list; Qt child search would need Q_OBJECT.
+  [[nodiscard]] LaneCanvas* pageAt(int index) const;
   // Push one model change into every page. A page that missed one would draw a different track, or the same
   // track at a different zoom, from the page beside it.
   void applySequence();
@@ -159,6 +234,12 @@ class EffectRackView : public QWidget {
   double driverTempoMax_ = 304.82;
   QTabBar* tabs_ = nullptr;
   QStackedWidget* stack_ = nullptr;
+  // ITEM 6 (2026-10-20): the blank header strip above the pages. Empty on purpose - the user asked for the bar
+  // to exist now and for its options to be filled in later.
+  QWidget* headerBar_ = nullptr;
+  // Every node gesture on every page is routed through this one handler (see setNodeEditHandler).
+  RackNodeEditHandler editHandler_;
+  QStringList programLabels_;  // the loaded bank's program names, for the crossfade editor
   // Page 0 is Main; page i+1 is kinds_[i]. Kept as a list because reaching the pages through Qt's child
   // search would need a Q_OBJECT on a class that has no signals of its own.
   std::vector<LaneCanvas*> pages_;

@@ -1,5 +1,7 @@
 #include "effect_rack_view.h"
 #include "cakewalk_zoom_widget.h"
+#include "knob.h"
+#include "lfo_picker.h"
 
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -13,13 +15,21 @@
 
 #include <QElapsedTimer>
 #include <QFontMetrics>
+#include <QComboBox>
+#include <QFormLayout>
+#include <QIntValidator>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
+#include <QResizeEvent>
+#include <QSignalBlocker>
 #include <QStringList>
 #include <QStyleOptionTab>
+#include <QTimer>
 #include <QHBoxLayout>
 #include <QPushButton>
 #include <QStackedWidget>
@@ -28,7 +38,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <string>
 
 namespace akseq::ui {
 
@@ -59,6 +71,231 @@ constexpr int kPlotPad = 6;
 // tempo map is: the speed holds, then it changes.
 constexpr int kTempoHeight = 30;
 
+// -------------------------------------------------------------------------------------------------
+// THE NODE EDITOR — item 4 of the 2026-10-20 round.
+//
+// The user: "we need the left pane that has the 'explanation' to lose all explanations, but replace it with
+// drop downs, text fields with labels for each node's parameter that can be edited."
+//
+// So the left column of a per-effect page is an editor, not a story: one labelled control per parameter the
+// selected node actually carries (a number field, or a drop-down where the value is an enumeration such as an
+// LFO form or a mode selector). Read-only nodes show their kind and nothing else. The widgets are real Qt
+// controls, so clicking a field and typing works exactly as it looks, and every commit goes through the same
+// `RackNodeEdit` request a drag does.
+// -------------------------------------------------------------------------------------------------
+
+struct EditorField {
+  std::string id;
+  QString label;
+  int value = 0;
+  int min = 0;
+  int max = 0;
+  bool combo = false;
+  // A FORM field is neither: a button whose modal shows the driver's own rendered modulator shapes (the
+  // 2026-10-20 follow-up). The button paints the current shape and index; the modal lists all sixteen with
+  // their index in the corner.
+  bool formPicker = false;
+  // A READ-ONLY value (the fade's FROM level, its derived landing tick, its rate) is shown as a number the user
+  // can read but not type: it is not an operand of the event. A fade's direction is DERIVED from FROM and TO, so
+  // the editor shows it as a drop-down that writes the TARGET the chosen direction implies.
+  bool readOnly = false;
+  // A KNOB field exists for the ADSR page: the user asked for knobs that "allow the user to modify ADSR
+  // settings", and the project already has one knob control (ui/knob.h). A knob commits like any other field.
+  bool knob = false;
+  QStringList options;            // display text, parallel to optionValues
+  std::vector<int> optionValues;  // the values the drop-down entries stand for
+};
+
+class NodeEditorPanel : public QWidget {
+ public:
+  explicit NodeEditorPanel(QWidget* parent) : QWidget(parent) {
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(4, 2, 4, 2);
+    outer->setSpacing(2);
+    title_ = new QLabel(this);
+    title_->setWordWrap(true);
+    outer->addWidget(title_);
+    form_ = new QFormLayout();
+    form_->setContentsMargins(0, 0, 0, 0);
+    form_->setHorizontalSpacing(6);
+    form_->setVerticalSpacing(2);
+    form_->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form_->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    outer->addLayout(form_);
+    outer->addStretch(1);
+    setAutoFillBackground(false);
+  }
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    setFont(theme_.uiFont(-3));
+    title_->setFont(theme_.uiFont(-3, true));
+    title_->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textDim.name()));
+    update();
+  }
+
+  void setRows(const QString& title, const std::vector<EditorField>& fields,
+               std::function<void(const std::string&, int)> onEdit) {
+    onEdit_ = std::move(onEdit);
+    fields_ = fields;
+    title_->setText(title);
+    while (QLayoutItem* item = form_->takeAt(0)) {
+      if (QWidget* widget = item->widget()) {
+        // HIDE NOW, DELETE LATER. deleteLater() alone leaves the old rows PAINTING until the event loop runs,
+        // and a synchronous rebuild (the shell's edit path) then shows them overlapping the new rows. Hiding is
+        // safe inside a widget's own signal; deleting is not, which is why the deletion stays deferred.
+        widget->hide();
+        widget->deleteLater();
+      }
+      delete item;
+    }
+    edits_.clear();
+    combos_.clear();
+    pickers_.clear();
+    for (const EditorField& field : fields) {
+      auto* label = new QLabel(field.label, this);
+      label->setFont(theme_.uiFont(-3));
+      label->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textPrimary.name()));
+      if (field.knob) {
+        auto* knob = new Knob(theme_, field.max, [this, id = field.id](int value) {
+          if (onEdit_ == nullptr) return;
+          onEdit_(id, value);
+        }, this, 30);
+        knob->setValue(std::clamp(field.value, field.min, field.max));
+        knob->setTheme(theme_);
+        knobs_.push_back(knob);
+        form_->addRow(label, knob);
+      } else if (field.formPicker) {
+        auto* picker = new LfoShapeButton(this);
+        picker->setTheme(theme_);
+        picker->setForm(field.value);
+        const std::string id = field.id;
+        connect(picker, &LfoShapeButton::formChosen, this, [this, id](int form) {
+          if (onEdit_ == nullptr) return;
+          onEdit_(id, form);
+        });
+        pickers_.push_back(picker);
+        edits_.push_back(nullptr);
+        combos_.push_back(nullptr);
+        form_->addRow(label, picker);
+      } else if (field.combo) {
+        auto* combo = new QComboBox(this);
+        combo->setFont(theme_.uiFont(-3));
+        for (int i = 0; i < field.options.size(); ++i) {
+          const int value = i < static_cast<int>(field.optionValues.size()) ? field.optionValues[i] : i;
+          combo->addItem(field.options[i], value);
+        }
+        const auto at = std::find(field.optionValues.begin(), field.optionValues.end(), field.value);
+        if (at != field.optionValues.end()) {
+          combo->setCurrentIndex(static_cast<int>(std::distance(field.optionValues.begin(), at)));
+        }
+        const std::string id = field.id;
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, combo, id]() {
+          if (onEdit_ == nullptr) return;
+          const int value = combo->currentData().toInt();
+          onEdit_(id, value);
+        });
+        combos_.push_back(combo);
+        edits_.push_back(nullptr);
+        form_->addRow(label, combo);
+      } else {
+        auto* edit = new QLineEdit(QString::number(field.value), this);
+        edit->setFont(theme_.uiFont(-3));
+        edit->setValidator(new QIntValidator(field.min, field.max, edit));
+        edit->setMaximumWidth(70);
+        if (field.readOnly) {
+          edit->setReadOnly(true);
+          edit->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textFaint.name()));
+        }
+        const std::string id = field.id;
+        connect(edit, &QLineEdit::editingFinished, this, [this, edit, id, field]() {
+          if (field.readOnly) return;
+          if (onEdit_ == nullptr) return;
+          bool ok = false;
+          int value = edit->text().toInt(&ok);
+          if (!ok) {
+            edit->setText(QString::number(field.value));
+            return;
+          }
+          value = std::clamp(value, field.min, field.max);
+          edit->setText(QString::number(value));
+          if (value == field.value) return;
+          onEdit_(id, value);
+        });
+        combos_.push_back(nullptr);
+        edits_.push_back(edit);
+        form_->addRow(label, edit);
+      }
+    }
+    updateGeometry();
+  }
+
+  void clear() {
+    title_->clear();
+    while (QLayoutItem* item = form_->takeAt(0)) {
+      if (QWidget* widget = item->widget()) {
+        // HIDE NOW, DELETE LATER. deleteLater() alone leaves the old rows PAINTING until the event loop runs,
+        // and a synchronous rebuild (the shell's edit path) then shows them overlapping the new rows. Hiding is
+        // safe inside a widget's own signal; deleting is not, which is why the deletion stays deferred.
+        widget->hide();
+        widget->deleteLater();
+      }
+      delete item;
+    }
+    edits_.clear();
+    combos_.clear();
+    pickers_.clear();
+    knobs_.clear();
+    fields_.clear();
+    onEdit_ = nullptr;
+  }
+
+  [[nodiscard]] int fieldCount() const { return static_cast<int>(fields_.size()); }
+
+  [[nodiscard]] QString report() const {
+    QStringList parts;
+    for (const EditorField& field : fields_) {
+      parts << QStringLiteral("%1=%2").arg(QString::fromStdString(field.id)).arg(field.value);
+    }
+    return parts.join(QStringLiteral(";"));
+  }
+
+  // Set a field programmatically (the self-test seam). Returns false when no such field exists.
+  bool setFieldValue(const std::string& id, int value) {
+    for (EditorField& field : fields_) {
+      if (field.id != id) continue;
+      field.value = std::clamp(value, field.min, field.max);
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] const std::vector<EditorField>& fields() const noexcept { return fields_; }
+  // The FORM picker readback: how many entries the modal would list. Says "none" when this node has no form.
+  [[nodiscard]] QString pickerReport() const {
+    if (pickers_.empty() || pickers_.front() == nullptr) return QStringLiteral("formPicker=0");
+    return QStringLiteral("formPicker=1 entries=%1").arg(pickers_.front()->pickerEntryCountForCheck());
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* /*event*/) override {
+    QPainter p(this);
+    p.fillRect(rect(), theme_.paneBg);
+  }
+
+ private:
+  Theme theme_ = Theme::dark();
+  QLabel* title_ = nullptr;
+  QFormLayout* form_ = nullptr;
+  std::function<void(const std::string&, int)> onEdit_;
+  std::vector<EditorField> fields_;
+  // Parallel to fields_: a numeric field has an edit and no combo, a drop-down the other way round.
+  std::vector<QLineEdit*> edits_;
+  std::vector<QComboBox*> combos_;
+  std::vector<LfoShapeButton*> pickers_;
+  std::vector<Knob*> knobs_;
+};
+
 }  // namespace
 
 // -------------------------------------------------------------------------------------------------
@@ -69,12 +306,263 @@ constexpr int kTempoHeight = 30;
 // whole reason there is one class rather than two: ui/effect_lanes_view.cpp draws the same curve again in
 // the pane below, and three implementations of one line would be three opinions about it.
 // -------------------------------------------------------------------------------------------------
-class LaneCanvas : public QWidget {
+
+// -------------------------------------------------------------------------------------------------
+// SwitchInfoPanel — the left pane of an ON/OFF effect's page.
+//
+// The user, 2026-10-20: "maybe the on/off flags should have information in the left pane, maybe a preview
+// picture of how it works (like sample offset shows a waveform where the sample before the loop point is
+// chopped off) ... all of them can provide a brief explanation of what the effect does." So a switch page's
+// selected node shows: the effect's name, the node's tick and state, ONE sentence about what the command does,
+// and a small drawing of the mechanism. Their nodes are still selectable, draggable and deletable exactly like
+// any other typed node - this panel replaces the field editor for a switch, it does not replace the gestures.
+// -------------------------------------------------------------------------------------------------
+namespace switch_info {
+
+[[nodiscard]] inline const char* keyFor(EffectKind kind) noexcept {
+  switch (kind) {
+    case EffectKind::Slur: return "slur";
+    case EffectKind::Legato: return "legato";
+    case EffectKind::SampleOffset: return "sampleOffset";
+    case EffectKind::Sustaining: return "sustaining";
+    case EffectKind::PitchMod: return "pitchMod";
+    case EffectKind::Noise: return "noise";
+    case EffectKind::ReverbDepth: return "reverbDepth";
+    default: return "unknown";
+  }
+}
+
+}  // namespace switch_info
+
+class SwitchInfoPanel : public QWidget {
  public:
-  LaneCanvas(int page, QWidget* parent) : QWidget(parent), page_(page) {}
+  explicit SwitchInfoPanel(QWidget* parent) : QWidget(parent) { setAttribute(Qt::WA_StyledBackground, false); }
 
   void setTheme(const Theme& theme) {
     theme_ = theme;
+    update();
+  }
+  void setInfo(EffectKind kind, bool on, std::int32_t tick, bool hasSelection) {
+    kind_ = kind;
+    on_ = on;
+    tick_ = tick;
+    hasSelection_ = hasSelection;
+    update();
+  }
+  // THE PITCH-MOD PAIRING NOTE (2026-10-20 follow-up): on the PMOD page the current channel is the CARRIER, and
+  // the hardware modulates it with the PREVIOUS channel. The user: "if track 2 is being modulated, then you
+  // would put Track 1 as the modulator and put the sample name in it too." Tracks are shown 1-BASED (the
+  // sequencer's own numbering), samples by the loaded bank's program name.
+  void setPitchModPair(int carrierTrack, const QString& carrierSample, int modulatorTrack,
+                       const QString& modulatorSample) {
+    carrierTrack_ = carrierTrack;
+    carrierSample_ = carrierSample;
+    modulatorTrack_ = modulatorTrack;
+    modulatorSample_ = modulatorSample;
+    update();
+  }
+  [[nodiscard]] QString report() const {
+    QStringList parts;
+    parts << QStringLiteral("kind=%1").arg(QString::fromLatin1(switch_info::keyFor(kind_)));
+    parts << QStringLiteral("selection=%1").arg(hasSelection_ ? 1 : 0);
+    if (kind_ == EffectKind::PitchMod) {
+      parts << QStringLiteral("carrierTrack=%1 carrierSample='%2' modulatorTrack=%3 modulatorSample='%4'")
+                   .arg(carrierTrack_)
+                   .arg(carrierSample_)
+                   .arg(modulatorTrack_)
+                   .arg(modulatorSample_);
+    }
+    return parts.join(QStringLiteral(" "));
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* /*event*/) override {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const int w = width();
+    p.setFont(theme_.uiFont(-1, true));
+    p.setPen(theme_.textPrimary);
+    const QString title = QString::fromStdString(akseq::loc::tr(
+        std::string("effect.switch.") + switch_info::keyFor(kind_) + ".name"));
+    p.drawText(QRect(4, 0, w - 8, 20), Qt::AlignLeft | Qt::AlignVCenter, title);
+    if (hasSelection_) {
+      const QString state = QString::fromStdString(akseq::loc::tr(on_ ? "instrument.switch.on" : "instrument.switch.off"));
+      p.setPen(on_ ? theme_.accent : theme_.textFaint);
+      p.drawText(QRect(4, 20, w - 8, 18), Qt::AlignLeft | Qt::AlignVCenter,
+                 QStringLiteral("t%1  %2").arg(tick_).arg(state));
+    }
+    int y = 42;
+    if (kind_ == EffectKind::PitchMod) {
+      // Which channel is the carrier and which one modulates it, with the samples each is playing.
+      const auto line = [&](const char* key, int track, const QString& sample) {
+        QString text = QString::fromStdString(akseq::loc::tr(key));
+        text.replace(QStringLiteral("{track}"), QString::number(track));
+        text.replace(QStringLiteral("{sample}"), sample);
+        p.setFont(theme_.uiFont(-3));
+        p.setPen(track == carrierTrack_ ? theme_.textPrimary : theme_.textDim);
+        p.drawText(QRect(4, y, w - 8, 15), Qt::AlignLeft | Qt::AlignVCenter, text);
+        y += 15;
+      };
+      line("effect.switch.pitchMod.carrier", carrierTrack_, carrierSample_);
+      if (modulatorTrack_ > 0) {
+        line("effect.switch.pitchMod.modulator", modulatorTrack_, modulatorSample_);
+      } else {
+        p.setFont(theme_.uiFont(-3));
+        p.setPen(theme_.textFaint);
+        p.drawText(QRect(4, y, w - 8, 15), Qt::AlignLeft | Qt::AlignVCenter,
+                   QString::fromStdString(akseq::loc::tr("effect.switch.pitchMod.noModulator")));
+        y += 15;
+      }
+    }
+    // THE PREVIEW DRAWING. Schematic on purpose: it explains the mechanism, not the song's values.
+    const QRectF picture(4, y, w - 8, 40);
+    paintPreview(p, picture);
+    // THE ONE SENTENCE. Wrapped by hand against the widget's width so the panel needs no child labels.
+    const QString explain = QString::fromStdString(akseq::loc::tr(
+        std::string("effect.switch.") + switch_info::keyFor(kind_) + ".explain"));
+    p.setFont(theme_.uiFont(-3));
+    p.setPen(theme_.textDim);
+    const QFontMetrics metrics(theme_.uiFont(-3));
+    p.drawText(QRect(4, y + 44, w - 8, height() - y - 44), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+               explain);
+    (void)metrics;
+  }
+
+ private:
+  void paintPreview(QPainter& p, const QRectF& area) {
+    p.save();
+    p.setPen(QPen(theme_.border, 1.0));
+    p.setBrush(theme_.controlBg);
+    p.drawRoundedRect(area, 3.0, 3.0);
+    const QRectF plot = area.adjusted(7, 7, -7, -7);
+    const QColor c = theme_.accent;
+    p.setPen(QPen(c, 1.4));
+    p.setBrush(Qt::NoBrush);
+    const double mid = plot.center().y();
+    switch (kind_) {
+      case EffectKind::Slur:
+      case EffectKind::Legato: {
+        // TWO NOTES: the slur ties them (curved arc above); the legato joins them (a straight beam).
+        const double y = mid + 4;
+        p.setBrush(c);
+        p.drawEllipse(QPointF(plot.left() + 8, y), 4.0, 3.0);
+        p.drawEllipse(QPointF(plot.left() + 30, y), 4.0, 3.0);
+        p.setPen(QPen(c, 1.2, Qt::SolidLine));
+        p.drawLine(QPointF(plot.left() + 12, y + 6), QPointF(plot.left() + 18, y + 6));
+        p.drawLine(QPointF(plot.left() + 18, y + 6), QPointF(plot.left() + 24, y + 6));
+        if (kind_ == EffectKind::Slur) {
+          p.setBrush(Qt::NoBrush);
+          p.drawArc(QRectF(plot.left() + 6, mid - 10, 30, 16), 16 * 24, 148 * 24);
+        } else {
+          p.drawLine(QPointF(plot.left() + 12, y - 10), QPointF(plot.left() + 30, y - 10));
+        }
+        break;
+      }
+      case EffectKind::SampleOffset: {
+        // A WAVEFORM whose first part is chopped off by the loop point: the part before it is dashed and the
+        // loop line is drawn where the sample starts playing from.
+        p.setPen(QPen(theme_.textFaint, 1.0, Qt::DashLine));
+        QPainterPath before;
+        for (int i = 0; i <= 8; ++i) {
+          const double x = plot.left() + i * (plot.width() * 0.35) / 8;
+          const double y = mid + ((i % 2) ? -5 : 5);
+          if (i == 0) before.moveTo(x, y); else before.lineTo(x, y);
+        }
+        p.drawPath(before);
+        p.setPen(QPen(c, 1.4));
+        const double loopX = plot.left() + plot.width() * 0.35;
+        p.drawLine(QPointF(loopX, plot.top()), QPointF(loopX, plot.bottom()));
+        QPainterPath after;
+        for (int i = 0; i <= 8; ++i) {
+          const double x = loopX + i * (plot.width() - (loopX - plot.left())) / 8;
+          const double y = mid + ((i % 2) ? -4 : 4);
+          if (i == 0) after.moveTo(x, y); else after.lineTo(x, y);
+        }
+        p.drawPath(after);
+        break;
+      }
+      case EffectKind::Sustaining: {
+        // ONE LONG BAR with a release marker: the note is held instead of decaying.
+        p.setBrush(c);
+        p.drawRoundedRect(QRectF(plot.left() + 6, mid - 6, plot.width() * 0.6, 12), 2.0, 2.0);
+        p.setPen(QPen(theme_.textFaint, 1.0, Qt::DashLine));
+        p.drawLine(QPointF(plot.left() + 6 + plot.width() * 0.6, plot.top()),
+                   QPointF(plot.left() + 6 + plot.width() * 0.6, plot.bottom()));
+        break;
+      }
+      case EffectKind::PitchMod: {
+        // TWO CHANNELS: the carrier (top) and the modulator (bottom), the second driving the first's pitch.
+        const double top = plot.top() + 7;
+        const double bottom = plot.bottom() - 7;
+        QPainterPath carrier;
+        QPainterPath modulator;
+        for (int i = 0; i <= 40; ++i) {
+          const double t = static_cast<double>(i) / 40.0;
+          const double x = plot.left() + t * plot.width();
+          carrier.lineTo(x, top + std::sin(t * 20.0) * 3.0);
+          modulator.lineTo(x, bottom + std::sin(t * 20.0) * 4.0);
+        }
+        p.setPen(QPen(c, 1.3));
+        p.drawPath(carrier);
+        p.setPen(QPen(theme_.effectReverb, 1.2));
+        p.drawPath(modulator);
+        break;
+      }
+      case EffectKind::Noise: {
+        QPainterPath noise;
+        for (int i = 0; i <= 40; ++i) {
+          const double x = plot.left() + plot.width() * i / 40.0;
+          const double y = mid + ((i * 37) % 11 - 5) * 1.3;
+          if (i == 0) noise.moveTo(x, y); else noise.lineTo(x, y);
+        }
+        p.drawPath(noise);
+        break;
+      }
+      case EffectKind::ReverbDepth: {
+        // DECAYING REFLECTIONS: a direct hit followed by smaller echo strokes.
+        p.setBrush(c);
+        p.drawEllipse(QPointF(plot.left() + 10, mid), 3.5, 3.5);
+        for (int i = 1; i <= 3; ++i) {
+          p.setBrush(Qt::NoBrush);
+          p.setPen(QPen(c, 1.2));
+          const double x = plot.left() + 10 + i * plot.width() * 0.2;
+          p.drawEllipse(QPointF(x, mid), 3.5 - i * 0.7, 3.5 - i * 0.7);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    p.restore();
+  }
+
+  Theme theme_ = Theme::dark();
+  EffectKind kind_ = EffectKind::Slur;
+  bool on_ = false;
+  bool hasSelection_ = false;
+  std::int32_t tick_ = 0;
+  int carrierTrack_ = 1;
+  QString carrierSample_;
+  int modulatorTrack_ = 0;
+  QString modulatorSample_;
+};
+
+class LaneCanvas : public QWidget {
+ public:
+  LaneCanvas(int page, QWidget* parent) : QWidget(parent), page_(page) {
+    editor_ = new NodeEditorPanel(this);
+    editor_->setTheme(theme_);
+    editor_->hide();
+    switchInfo_ = new SwitchInfoPanel(this);
+    switchInfo_->setTheme(theme_);
+    switchInfo_->hide();
+    setMouseTracking(true);
+  }
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    if (editor_ != nullptr) editor_->setTheme(theme_);
+    if (switchInfo_ != nullptr) switchInfo_->setTheme(theme_);
     update();
   }
   void setModel(const akseq::codec::akao::Sequence* seq, int track) {
@@ -105,6 +593,13 @@ class LaneCanvas : public QWidget {
   }
   // THE VOLUME PAGE'S OUTPUT TARGET, for the left pane's "what this event becomes" sentence: the running
   // driver's AKAO version selects the export outcome (docs/91 §4), and its title is the word in the sentence.
+  // THE PROGRAM NAMES the editor's program fields show, pushed by the shell from the loaded bank's name table.
+  // A crossfade's operands are PROGRAM NUMBERS, so naming them is how a user picks the sample the overlay voice
+  // plays. An empty name falls back to the number.
+  void setProgramLabels(const QStringList& labels) {
+    programLabels_ = labels;
+    updateEditor();
+  }
   void setLevelTarget(akseq::edit::LevelTargetFamily family, const QString& driverLabel) {
     levelTargetFamily_ = family;
     levelTargetDriver_ = driverLabel;
@@ -125,6 +620,8 @@ class LaneCanvas : public QWidget {
     originX_ = originX;
     pixelsPerTick_ = pixelsPerTick;
     scrollX_ = scrollX;
+    positionEditor();
+    positionSwitchInfo();
     update();
   }
 
@@ -183,48 +680,194 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] int levelBandHeightForCheck() const {
     return page_ == 2 ? effectBandRect().height() : 0;
   }
+  // ---- NODE EDITING (2026-10-20) -----------------------------------------------------------------
+  // The editing state lives here so `EffectRackView` can route a global edit handler into every page without
+  // knowing which page is showing, exactly like the timeline and theme pushes.
+  void setNodeEditHandler(RackNodeEditHandler handler) {
+    editHandler_ = std::move(handler);
+    update();
+  }
+  // The gestures, as callables: mouse gestures and the self-test seam use the SAME functions, so a check
+  // cannot pass through a path the user does not have.
+  [[nodiscard]] bool moveSelectedNode(std::int32_t tick);
+  [[nodiscard]] bool deleteSelectedNode();
+  [[nodiscard]] bool setSelectedField(const std::string& fieldId, int value);
+  [[nodiscard]] QString editorReport() const;
+  [[nodiscard]] int editorFieldCount() const;
+  // The FORM picker readback (the 2026-10-20 follow-up): "formPicker=1 entries=16" when the selected node's
+  // editor built the rendered-shape button, or empty when the node has no form field.
+  [[nodiscard]] QString formPickerReport() const {
+    if (editor_ == nullptr || editor_->fieldCount() <= 0) return QString();
+    return editor_->pickerReport();
+  }
+  // ON/OFF EFFECTS (Slur, Legato, SampleOffset, Sustaining, PitchMod, Noise, Reverb): their lane points are the
+  // full on/off commands, so they are selectable, draggable and deletable like typed nodes, but their left pane is
+  // a diagram + one sentence rather than a form.
+  bool selectFirstSwitchPointForCheck() {
+    if (page_ != 2 || !akseq::edit::isSwitchEffect(kind_) || lanes_.empty()) return false;
+    for (int i = 0; i < static_cast<int>(lanes_.front().points.size()); ++i) {
+      if (lanes_.front().points[static_cast<std::size_t>(i)].offset == 0xFFFFFFFFu) continue;
+      selectedPoint_ = i;
+      updateEditor();
+      update();
+      return true;
+    }
+    return false;
+  }
+  [[nodiscard]] QString switchInfoReport() const {
+    return switchInfo_ != nullptr ? switchInfo_->report() : QString();
+  }
+  [[nodiscard]] QString switchPointReport() const {
+    if (page_ != 2 || !akseq::edit::isSwitchEffect(kind_) || lanes_.empty()) return QString();
+    return QStringLiteral("points=%1 selected=%2")
+        .arg(static_cast<int>(lanes_.front().points.size()))
+        .arg(selectedPoint_);
+  }
+  bool selectFirstCrossfadeNodeForCheck() {
+    if (page_ != 2 || kind_ != EffectKind::Crossfade) return false;
+    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+      if (effectNodes_[i].kind != akseq::edit::EffectNodeKind::CrossfadeArm) continue;
+      selectedEffectNode_ = static_cast<int>(i);
+      updateEditor();
+      update();
+      return true;
+    }
+    return false;
+  }
+  bool selectFirstAdsrNodeForCheck() {
+    if (page_ != 2 || kind_ != EffectKind::Adsr) return false;
+    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+      if (effectNodes_[i].offset == 0xFFFFFFFFu) continue;
+      selectedEffectNode_ = static_cast<int>(i);
+      updateEditor();
+      update();
+      return true;
+    }
+    return false;
+  }
+  // Select the first RAMP start node on this page (the handle whose editor shows FROM/TO/LENGTH/DIRECTION), so a
+  // check can reach the fade editor without a mouse.
+  bool selectFirstRampNodeForCheck() {
+    if (kind_ == EffectKind::Volume) {
+      for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+        const auto& node = levelNodes_[i];
+        if (node.kind == akseq::edit::LevelNodeKind::ExpressionRamp && !node.rampEnd &&
+            !node.readOnly) {
+          selectedLevelNode_ = static_cast<int>(i);
+          updateEditor();
+          update();
+          return true;
+        }
+      }
+      return false;
+    }
+    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+      const auto kind = effectNodes_[i].kind;
+      const bool ramp = kind == akseq::edit::EffectNodeKind::PanRamp ||
+                        kind == akseq::edit::EffectNodeKind::TremoloSlide ||
+                        kind == akseq::edit::EffectNodeKind::VibratoSlide ||
+                        kind == akseq::edit::EffectNodeKind::PitchSlide;
+      if (ramp && !effectNodes_[i].rampEnd && !effectNodes_[i].readOnly) {
+        selectedEffectNode_ = static_cast<int>(i);
+        updateEditor();
+        update();
+        return true;
+      }
+    }
+    return false;
+  }
+  // Select the first node on this page whose kind carries an LFO FORM, so a check can reach the picker without a
+  // mouse. Returns false when the page has no such node.
+  bool selectFirstFormNodeForCheck() {
+    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+      const auto kind = effectNodes_[i].kind;
+      if (kind == akseq::edit::EffectNodeKind::PanLfoArm ||
+          kind == akseq::edit::EffectNodeKind::TremoloArm ||
+          kind == akseq::edit::EffectNodeKind::VibratoArm) {
+        selectedEffectNode_ = static_cast<int>(i);
+        updateEditor();
+        update();
+        return true;
+      }
+    }
+    return false;
+  }
+  // ITEM 5's readback: how many ROWS the Main page stacks (tempo row + one row per in-use tab) and what their
+  // labels are. Read from the page's own lane list, so a missing summary row is a failure rather than a
+  // recomputation that agrees with itself.
+  [[nodiscard]] int mainRowCountForCheck() const {
+    if (page_ != 0) return 0;
+    return static_cast<int>(lanes_.size()) + (tempo_.empty() ? 0 : 1);
+  }
+  [[nodiscard]] QString mainRowsReport() const;
 
  protected:
   void paintEvent(QPaintEvent* event) override;
-  // THE VOLUME PAGE'S ONE GESTURE: click a typed node, and the left pane explains it. A hit test rather than
-  // a drag: this view has never offered editing, and the left-pane story is the user's ask ("information on
-  // the left pane explaining what kind of node it is").
+  // CLICK TO SELECT, DRAG TO MOVE, RIGHT-CLICK TO DELETE. `mousePressEvent` also decides which gesture the
+  // press starts; the move/release pair commits a drag through the same handler the editor fields use.
   void mousePressEvent(QMouseEvent* event) override;
+  void mouseMoveEvent(QMouseEvent* event) override;
+  void mouseReleaseEvent(QMouseEvent* event) override;
+  void resizeEvent(QResizeEvent* event) override;
 
  private:
   void rebuild();
   [[nodiscard]] QColor laneColour(EffectKind kind) const;
   [[nodiscard]] int xForTick(std::int32_t tick) const;
+  [[nodiscard]] std::int32_t tickForX(int x) const;
   [[nodiscard]] QString valuesText(const EffectLane& lane) const;
   void paintLane(QPainter& p, const EffectLane& lane, const QRect& band);
   // THE TYPED LEVEL NODES (docs/91). `levelNodes_` is rebuilt with this page's lane and pairs with its points
-  // by index; the glyph layer draws on the SAME effective curve the lane already draws, and the left pane
-  // explains the selected node from the core registry.
+  // by index; the glyph layer draws on the SAME effective curve the lane already draws.
   [[nodiscard]] QRect effectBandRect() const;
   [[nodiscard]] double ticksPerSecondAt(std::int32_t tick) const;
   [[nodiscard]] int yForLevel(int effective, const QRect& band) const;
   void paintLevelNodes(QPainter& p, const QRect& band);
-  void paintLevelPane(QPainter& p);
   void paintLevelGlyph(QPainter& p, const akseq::edit::LevelNode& node, int x, int y, bool selected);
-  void selectLevelNodeAt(const QPoint& pos);
+  [[nodiscard]] bool selectLevelNodeAt(const QPoint& pos);
   [[nodiscard]] QString nodeSummaryText() const;
-  [[nodiscard]] QString selectedLevelNodeText() const;
+  // An effect-node pair (a ramp's start and landing) is ONE event and therefore ONE selection: both glyphs
+  // carry the ring when either is clicked, which is what the user asked for before deleting one of them.
+  [[nodiscard]] bool levelNodeSelected(int index) const;
+  [[nodiscard]] bool effectNodeSelected(int index) const;
   // ---- THE MODULATION PAGES' TYPED NODES (docs/93, Pan first) ------------------------------------
-  // The same layer docs/91 built for Volume, generalised: glyphs on the SAME curve the lane draws, a left
-  // pane whose sentences are catalogue keys, and the pan LFO's REGION drawn as a mini-scope from the driver's
-  // own form table instead of a flat band.
   [[nodiscard]] int yForEffectNode(int value, const QRect& band) const;
   [[nodiscard]] int laneValueAt(std::int32_t tick) const;
   [[nodiscard]] int lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) const;
   void paintLfoScopes(QPainter& p, const QRect& band);
   void paintEffectNodes(QPainter& p, const QRect& band);
   void paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& node, int x, int y, bool selected);
-  void paintEffectPane(QPainter& p);
-  void selectEffectNodeAt(const QPoint& pos);
+  [[nodiscard]] bool selectEffectNodeAt(const QPoint& pos);
+  // ---- ON/OFF EFFECTS' LEFT PANE (2026-10-20) -------------------------------------------------------
+  [[nodiscard]] bool isSwitchPage() const {
+    return page_ == 2 && akseq::edit::isSwitchEffect(kind_);
+  }
+  [[nodiscard]] bool selectSwitchPointAt(const QPoint& pos);
+  void updateSwitchInfo();
+  void positionSwitchInfo();
+  [[nodiscard]] int adsrLatchValue(akseq::edit::EffectNodeKind kind) const;
+  // The offset of the LAST ADSR command of `kind` at or before the selected node's tick, or 0xFFFFFFFF.
+  [[nodiscard]] std::uint32_t adsrLatchOffset(akseq::edit::EffectNodeKind kind) const;
   [[nodiscard]] QString nodeSummaryText2() const;
-  [[nodiscard]] QString selectedEffectNodeText() const;
-  // The tempo map band at the bottom of the Main page, shared by every paint path that has a song.
-  void paintTempoBand(QPainter& p);
+  // ---- THE LEFT-PANE EDITOR (item 4 of the 2026-10-20 round) --------------------------------------
+  void updateEditor();
+  void positionEditor();
+  [[nodiscard]] std::vector<EditorField> editorFieldsForSelection() const;
+  [[nodiscard]] QString editorTitleForSelection() const;
+  // Build the request for the selected node's field. The view owns the opcode layout and the field masks;
+  // the shell applies it to the model.
+  [[nodiscard]] bool requestFieldEdit(const std::string& fieldId, int value);
+  [[nodiscard]] std::vector<std::uint32_t> selectedNodeOffsets() const;
+  [[nodiscard]] bool selectedNodeIsRampEnd() const;
+  [[nodiscard]] std::int32_t selectedNodeStartTick() const;
+  // The source offset of the selected RAMP event (start/landing pair), or 0xFFFFFFFF. Used to highlight the
+  // CONNECTION between the pair's two glyphs - the user: "the polygon connecting them should highlight too right?"
+  [[nodiscard]] std::uint32_t selectedRampOffset() const;
+  // The event a moved/edited node belongs to, for the selection restore after the shell rebuilds the page.
+  void rememberSelectionForRebuild();
+  [[nodiscard]] bool restoreSelectionAfterRebuild();
+  // The tempo map band at the TOP of the Main page's rows (item 5), and the shared full-page plot.
+  void paintTempoRow(QPainter& p, const QRect& band);
   // Dedicated full-height tempo page for the Tempo tab.
   void paintFullTempoPage(QPainter& p, const QRect& band);
   // Dedicated markers page for the Markers tab.
@@ -236,8 +879,8 @@ class LaneCanvas : public QWidget {
   EffectKind kind_ = EffectKind::Volume;
   akseq::edit::EffectNameFamily family_ = akseq::edit::EffectNameFamily::PlayStation;
   std::vector<EffectLane> lanes_;
-  // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events and
-  // drawn as the Main page's bottom band; unused on the per-effect pages.
+  // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events and drawn
+  // as the Main page's TOP row; unused on the per-effect pages.
   using TempoPoint = std::pair<std::int32_t, double>;
   std::vector<TempoPoint> tempo_;
   double tempoMin_ = 0.0;
@@ -248,6 +891,8 @@ class LaneCanvas : public QWidget {
   // The bar grid's ticks, one per measure — shared by every band the page draws.
   std::vector<std::int32_t> measureTicks_;
   Theme theme_ = Theme::dark();
+  // The loaded bank's program names (index -> name), for the crossfade editor's program fields.
+  QStringList programLabels_;
   int originX_ = 0;
   double pixelsPerTick_ = 1.0;
   int scrollX_ = 0;
@@ -263,6 +908,31 @@ class LaneCanvas : public QWidget {
   int selectedEffectNode_ = -1;
   akseq::edit::LevelTargetFamily levelTargetFamily_ = akseq::edit::LevelTargetFamily::PlayStation;
   QString levelTargetDriver_ = QStringLiteral("ff7");
+  // THE EDIT HANDLER, pushed in by EffectRackView; null means the pages are read-only (no shell edit path).
+  RackNodeEditHandler editHandler_;
+  // The left-pane editor. Owned by this page; shown only when a per-effect node is selected.
+  NodeEditorPanel* editor_ = nullptr;
+  // A switch page's left pane: name + tick/state + one sentence + a schematic of the mechanism.
+  SwitchInfoPanel* switchInfo_ = nullptr;
+  int selectedPoint_ = -1;
+  // A DRAG IN FLIGHT: which node, where the button went down, and the tick the ghost line is at. The commit
+  // happens on release; the model is not touched before then.
+  bool dragging_ = false;
+  int dragNode_ = -1;
+  int dragStartX_ = 0;
+  std::int32_t dragTargetTick_ = 0;
+  bool dragMoved_ = false;
+  // The selection to restore after the shell's synchronous rebuild replays the pages from the model.
+  bool rememberSelection_ = false;
+  bool rememberIsLevel_ = false;
+  bool rememberRampEnd_ = false;
+  bool rememberIsSwitch_ = false;
+  std::uint32_t rememberPointOffset_ = 0xFFFFFFFFu;
+  std::uint32_t rememberOffset_ = 0xFFFFFFFFu;
+  std::int32_t rememberTick_ = 0;
+  // Set while an editor field is committing: the shell rebuilds the page inside the widget's own signal
+  // handler, and the editor must not delete that widget until the signal has returned.
+  bool suppressEditorRefresh_ = false;
 };
 
 QColor LaneCanvas::laneColour(EffectKind kind) const {
@@ -272,6 +942,11 @@ QColor LaneCanvas::laneColour(EffectKind kind) const {
 int LaneCanvas::xForTick(std::int32_t tick) const {
   return originX_ + static_cast<int>(std::lround(static_cast<double>(tick) * pixelsPerTick_)) -
          scrollX_;
+}
+
+std::int32_t LaneCanvas::tickForX(int x) const {
+  return static_cast<std::int32_t>(
+      std::llround(static_cast<double>(x + scrollX_ - originX_) / std::max(1e-9, pixelsPerTick_)));
 }
 
 void LaneCanvas::rebuild() {
@@ -315,16 +990,38 @@ void LaneCanvas::rebuild() {
     for (const auto& mark : gridLayout.measures) measureTicks_.push_back(mark.tick);
   }
 
-  if (track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) return;
+  if (track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) {
+    updateEditor();
+    return;
+  }
 
   const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), nullptr);
   if (page_ == 1 || page_ == 3) {
     // TEMPO / MARKERS TAB: uses tempo_ / markers and measureTicks_, already populated.
+    updateEditor();
     return;
   }
   if (page_ == 0) {
-    // MAIN: every lane the track touches, in the model's own stable order.
-    lanes_ = all;
+    // MAIN IS A SUMMARY OF THE TABS THAT EXIST (item 5, 2026-10-20). The user asked for "a summary of all tabs
+    // that are in use", and that is literally one ROW per in-use EffectKind, in tab order: a tab whose effect
+    // was only switched (no breakpoints) still gets its row here, because a missing row and an empty lane are
+    // different pictures of the same song. The tempo map is the TOP row of these rows, not a band pinned to
+    // the bottom of the pane (see paintEvent).
+    lanes_.clear();
+    const auto rack = akseq::edit::effectRack(*seq_, static_cast<std::uint8_t>(track_), nullptr);
+    for (const auto& row : rack) {
+      if (!row.inUse) continue;
+      EffectLane summary;
+      summary.kind = row.kind;
+      for (const auto& lane : all) {
+        if (lane.kind == row.kind) {
+          summary = lane;
+          break;
+        }
+      }
+      lanes_.push_back(std::move(summary));
+    }
+    updateEditor();
     return;
   }
   // A per-effect page (page_ >= 2). THE LANE IS LOOKED UP RATHER THAN ASSUMED: an effect the rack says is inserted may
@@ -338,34 +1035,36 @@ void LaneCanvas::rebuild() {
   }
   if (akseq::edit::tabHasEffectNodes(kind_)) {
     // THE TYPED BREAKDOWN for this modulation tab, from core, so a glyph is always a node the model knows.
-    // The default selection is the first node a user can inspect (not a derived cut), so the pane is never
-    // empty; a lane of only derived points falls back to 0. The same select gesture the Volume page has.
     effectNodes_ = akseq::edit::effectNodes(*seq_, static_cast<std::uint8_t>(track_), kind_);
     setToolTip(QString::fromStdString(akseq::loc::tr("effect.page.click")));
-    for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
-      if (!effectNodes_[i].readOnly) {
-        selectedEffectNode_ = static_cast<int>(i);
-        break;
+    const bool restored = restoreSelectionAfterRebuild();
+    if (!restored) {
+      for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+        if (!effectNodes_[i].readOnly) {
+          selectedEffectNode_ = static_cast<int>(i);
+          break;
+        }
       }
+      if (selectedEffectNode_ < 0 && !effectNodes_.empty()) selectedEffectNode_ = 0;
     }
-    if (selectedEffectNode_ < 0 && !effectNodes_.empty()) selectedEffectNode_ = 0;
   }
   if (kind_ == EffectKind::Volume) {
     // THE VOLUME PAGE'S TYPED BREAKDOWN. One node per lane point, from the same model, so the glyph layer and
-    // the curve are paired by index (tests/level_nodes.cpp asserts that pairing). The default selection is the
-    // first node a user can edit, so the left pane is never empty; a read-only-only lane falls back to 0.
+    // the curve are paired by index (tests/level_nodes.cpp asserts that pairing).
     levelNodes_ = akseq::edit::levelNodes(*seq_, static_cast<std::uint8_t>(track_));
-    // The select gesture is discoverable here, because the pane is an explanation and a user must know the
-    // lane answers a click. Other pages keep no tooltip.
     setToolTip(QString::fromStdString(akseq::loc::tr("level.page.click")));
-    for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
-      if (!levelNodes_[i].readOnly) {
-        selectedLevelNode_ = static_cast<int>(i);
-        break;
+    const bool restored = restoreSelectionAfterRebuild();
+    if (!restored) {
+      for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+        if (!levelNodes_[i].readOnly) {
+          selectedLevelNode_ = static_cast<int>(i);
+          break;
+        }
       }
+      if (selectedLevelNode_ < 0 && !levelNodes_.empty()) selectedLevelNode_ = 0;
     }
-    if (selectedLevelNode_ < 0 && !levelNodes_.empty()) selectedLevelNode_ = 0;
   }
+  updateEditor();
 }
 
 QString LaneCanvas::valuesText(const EffectLane& lane) const {
@@ -788,6 +1487,43 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   }
   }
 
+  // THE SELECTED RAMP'S CONNECTION. A fade's two glyphs are one event; when either is selected, the segment
+  // between them (and both ends) is drawn in the accent colour, so the pair reads as ONE fade rather than two
+  // unrelated dots. A user asked exactly this: "the polygon connecting them should highlight too right?"
+  const std::uint32_t rampOffset = selectedRampOffset();
+  if (rampOffset != 0xFFFFFFFFu) {
+    const EffectPoint* rampStart = nullptr;
+    const EffectPoint* rampEnd = nullptr;
+    for (const auto& point : lane.points) {
+      if (point.offset != rampOffset) continue;
+      if (point.fadeStart) rampStart = &point;
+      else if (point.fadeEnd) rampEnd = &point;
+    }
+    if (rampStart != nullptr && rampEnd != nullptr) {
+      const int xA = xForTick(rampStart->tick);
+      const int xB = xForTick(rampEnd->tick);
+      const int yA = yForValue(rampStart->value);
+      const int yB = yForValue(rampEnd->value);
+      p.setPen(QPen(theme_.accent, 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+      p.setBrush(Qt::NoBrush);
+      p.drawLine(xA, yA, xB, yB);
+      p.setPen(QPen(theme_.accent, 1.6));
+      p.drawEllipse(QPointF(xA, yA), 5.0, 5.0);
+      p.drawEllipse(QPointF(xB, yB), 5.0, 5.0);
+    }
+  }
+
+  // A SELECTED ON/OFF COMMAND ring, the same accent treatment the typed nodes get: the point is one command,
+  // and the left pane names it.
+  if (isSwitchPage() && selectedPoint_ >= 0 && selectedPoint_ < static_cast<int>(lane.points.size())) {
+    const auto& point = lane.points[static_cast<std::size_t>(selectedPoint_)];
+    const int x = xForTick(point.tick);
+    const int y = yForValue(point.value);
+    p.setPen(QPen(theme_.accent, 1.8));
+    p.setBrush(Qt::NoBrush);
+    p.drawEllipse(QPointF(x, y), 6.0, 6.0);
+  }
+
   // Breakpoint dots: distinct action colors and crisp node indicators.
   //
   // ON THE VOLUME PAGE THE TYPED GLYPH LAYER REPLACES THESE DOTS (docs/91): the lane paints the same points,
@@ -831,20 +1567,18 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
 
 QRect LaneCanvas::effectBandRect() const {
   // The SAME rectangle paintEvent gives a per-effect band (page != 0): every glyph must sit on the curve's
-  // own geometry, so the geometry is stated once here and read by the glyphs, the pane, the LFO scope and
-  // the hit test.
+  // own geometry, so the geometry is stated once here and read by the glyphs, the LFO scope and the hit test.
   //
-  // VERTICAL ZOOM APPLIES TO THESE PAGES TOO (2026-10-20). The user's report on the Pan tab - "it's not
-  // zooming in and out" - was exact: every per-effect page was pinned to the full pane height and ignored
-  // the rack's zoom control, so the control did nothing on any effect tab. The band is FULL HEIGHT AT
-  // ZOOM 1 (the earlier "span envelopes to full pane height" request keeps its default look) and scales
-  // about the pane centre for other zooms: zooming in enlarges the value axis and the top/bottom clip at
-  // the widget edge (a real zoom, like a photograph), zooming out shrinks the band into the middle. The
-  // widget clips whatever leaves its bounds, so no geometry can paint outside the pane.
-  const int available = std::max(60, height() - kHeaderHeight - kPlotPad);
+  // ITEM 4 OF THE 2026-10-20 ROUND REMOVED THE TOP STRIP: the numbers that used to sit above the band ("8
+  // nodes: ...") are gone at the user's request, so the band starts at the top of the pane. The left column
+  // belongs to the node editor (a real widget child), which is why the band starts at originX_.
+  //
+  // VERTICAL ZOOM still applies: the band scales about the pane centre (full height at zoom 1), and the
+  // widget clips whatever leaves its bounds.
+  const int available = std::max(60, height() - kPlotPad);
   const int bandH = std::clamp(static_cast<int>(std::lround(static_cast<double>(available) * verticalZoom_)),
                                kBigLaneHeight / 2, available * 4);
-  const int top = kHeaderHeight + (available - bandH) / 2;
+  const int top = (available - bandH) / 2;
   return QRect(originX_, top, std::max(1, width() - originX_), bandH);
 }
 
@@ -1263,7 +1997,7 @@ void LaneCanvas::paintEffectNodes(QPainter& p, const QRect& band) {
     }
     const int x = xForTick(node.tick) + sameTickShift;
     if (x < band.left() || x > band.right()) continue;
-    const bool selected = static_cast<int>(i) == selectedEffectNode_;
+    const bool selected = effectNodeSelected(static_cast<int>(i));
     if (!selected && !node.rampEnd && x - lastDrawnX < 3) continue;
     const int y = yForEffectNode(node.value, band);
     paintEffectGlyph(p, node, x, y, selected);
@@ -1290,214 +2024,25 @@ QString LaneCanvas::nodeSummaryText2() const {
       {{"count", std::to_string(effectNodes_.size())}, {"kinds", parts.join(QStringLiteral(", ")).toStdString()}}));
 }
 
-QString LaneCanvas::selectedEffectNodeText() const {
-  using akseq::edit::EffectNodeKind;
-  using akseq::edit::NodeShape;
-  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) {
-    return QString::fromStdString(akseq::loc::tr("effect.page.click"));
-  }
-  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
-  const auto& info = akseq::edit::effectNodeInfo(node.kind);
-  const auto tr = [](const char* key, std::initializer_list<akseq::loc::Substitution> values = {}) {
-    return QString::fromStdString(akseq::loc::tr(key, values));
-  };
-  QStringList lines;
-  QString name = tr(info.nameKey);
-  if (node.shape == NodeShape::RampUp) name += QStringLiteral(" (") + tr("level.page.direction.up") + QStringLiteral(")");
-  if (node.shape == NodeShape::RampDown) name += QStringLiteral(" (") + tr("level.page.direction.down") + QStringLiteral(")");
-  lines << name;
-  // An ARM node's "value" is only the depth in force when it was switched on; the settings line below already
-  // shows the depth, so repeating it costs a line the short ribbon pane does not have.
-  if (node.shape != NodeShape::Arm) {
-    if (info.sink == akseq::edit::EffectNodeSink::Adsr &&
-        node.kind == EffectNodeKind::AdsrDecayAndSustain) {
-      // 0xB0 PACKS TWO FIELDS IN ONE EVENT: both numbers are shown, because printing only the decay rate
-      // would hide the sustain level the same command also writes.
-      lines << tr("effect.page.adsrDecaySustain",
-                  {{"tick", std::to_string(node.tick)},
-                   {"decay", std::to_string(node.value)},
-                   {"sustain", std::to_string(node.secondValue)}});
-    } else if (info.sink == akseq::edit::EffectNodeSink::Adsr && info.valueMax > 0) {
-      // THE FIELD'S OWN RANGE, from the registry: a decay rate of 3 and an attack rate of 3 sit at very
-      // different heights and mean different amounts.
-      lines << tr("effect.page.valuesRange",
-                  {{"tick", std::to_string(node.tick)},
-                   {"value", std::to_string(node.value)},
-                   {"max", std::to_string(info.valueMax)}});
-    } else {
-      lines << tr("effect.page.values", {{"tick", std::to_string(node.tick)},
-                                         {"value", std::to_string(node.value)}});
-    }
-  }
-  if (node.kind == EffectNodeKind::PanRamp) {
-    lines << tr("effect.page.ramp", {{"target", std::to_string(node.target)},
-                                     {"length", std::to_string(node.lengthTicks)}});
-    if (node.shape == NodeShape::Cut) {
-      // WHEN a cancelled ramp stopped, measured from the start it belongs to (found backwards in the node
-      // list, which is tick-ordered). The aim above stays visible - that is the point of a cut node.
-      std::int32_t startTick = node.tick;
-      for (int i = selectedEffectNode_ - 1; i >= 0; --i) {
-        const auto& other = effectNodes_[static_cast<std::size_t>(i)];
-        if (other.kind == EffectNodeKind::PanRamp && !other.rampEnd && other.target == node.target) {
-          startTick = other.tick;
-          break;
-        }
-      }
-      lines << tr("effect.page.cutRun", {{"elapsed", std::to_string(std::max(0, node.tick - startTick))},
-                                         {"length", std::to_string(node.lengthTicks)}});
-    }
-  }
-  if (node.shape == NodeShape::Arm && node.kind == akseq::edit::EffectNodeKind::PortamentoArm) {
-    lines << tr("effect.page.portamentoSpeed", {{"speed", std::to_string(node.settings.rate)}});
-  } else if (node.shape == NodeShape::Arm) {
-    const auto field = [](int value) {
-      return value < 0 ? QStringLiteral("-") : QString::number(value);
-    };
-    QString settings = tr("effect.page.settings",
-                          {{"delay", field(node.settings.delay).toStdString()},
-                           {"rate", field(node.settings.rate).toStdString()},
-                           {"form", field(node.settings.form).toStdString()},
-                           {"depth", field(node.settings.depth).toStdString()}});
-    if (node.settings.depthRange >= 0) {
-      // 0xB5's bit 7 is a real setting; it shares the settings line because the short ribbon pane cannot afford
-      // a line of its own for it.
-      settings += QStringLiteral("  ") +
-                  tr("effect.page.depthRange",
-                     {{"range", tr(node.settings.depthRange != 0 ? "effect.page.depthRangeWide"
-                                                                : "effect.page.depthRangeNarrow")
-                                   .toStdString()}});
-    }
-    lines << settings;
-    if (node.regionEndTick >= 0) {
-      lines << tr(node.regionStillOn ? "effect.page.armOpen" : "effect.page.arm",
-                  {{"start", std::to_string(node.tick)},
-                   {"end", std::to_string(node.regionEndTick)}});
-    }
-  }
-  if (node.offset != 0xFFFFFFFFu && info.opcode != 0) {
-    lines << tr("effect.page.source",
-                {{"opcode", QStringLiteral("%1").arg(info.opcode, 2, 16, QLatin1Char('0')).toUpper().toStdString()},
-                 {"name", std::string(info.opcodeName)},
-                 {"offset", QStringLiteral("%1").arg(node.offset, 0, 16).toUpper().toStdString()}});
-  } else {
-    lines << tr("effect.page.derivedSource");
-  }
-  lines << tr(info.explainKey);
-  // THE LAW BADGE: measured / inferred / unmeasured with its docs citation, so a drawn shape cannot present a
-  // guess as a measurement (docs/93 §3).
-  lines << tr("effect.page.law", {{"law", akseq::loc::tr(akseq::edit::nodeLawKey(info.law))},
-                                  {"citation", std::string(info.citation)}});
-  // WHAT THIS BECOMES FOR THE RUNNING WRITER: the same sentence the Volume page uses, because it is the same
-  // question (docs/91 §4). A dropped kind says so instead of drawing a destination that would not export.
-  const akseq::edit::LevelExportOutcome outcome =
-      akseq::edit::effectNodeExportOutcome(node.kind, levelTargetFamily_);
-  const bool adsrSink = info.sink == akseq::edit::EffectNodeSink::Adsr;
-  const char* exportKey = "level.page.export.native";
-  switch (outcome) {
-    case akseq::edit::LevelExportOutcome::Baked:
-      // AN ENVELOPE FIELD IS NOT A "LEVEL COMMAND": the shared sentence from docs/91 would tell an ADSR
-      // pane that ff5 converts the field to a level command, which is the wrong machine. The ADSR sink has
-      // its own three sentences so the pane describes what the writer actually does.
-      exportKey = adsrSink ? "effect.page.export.adsrBaked" : "level.page.export.baked";
-      break;
-    case akseq::edit::LevelExportOutcome::BakedOrDropped:
-      exportKey = adsrSink ? "effect.page.export.adsrBakedOrDropped"
-                           : "level.page.export.bakedOrDropped";
-      break;
-    case akseq::edit::LevelExportOutcome::Dropped:
-      // The writers drop some ADSR kinds by name (ff5/ff6: release rate and the three mode selectors), so
-      // the pane must say the field is dropped rather than describing a conversion that does not happen.
-      exportKey = adsrSink ? "effect.page.export.adsrDropped" : "level.page.export.dropped";
-      break;
-    case akseq::edit::LevelExportOutcome::DerivedOnly:
-      exportKey = "level.page.export.derived";
-      break;
-    case akseq::edit::LevelExportOutcome::Native:
-      exportKey = adsrSink ? "effect.page.export.adsrNative" : "level.page.export.native";
-      break;
-  }
-  lines << tr(exportKey, {{"driver", levelTargetDriver_.toStdString()}});
-  if (seq_ != nullptr && akseq::edit::sequenceCameFromSnesDriver(*seq_)) {
-    lines << tr("level.page.provenance.snes");
-  }
-  return lines.join(QStringLiteral("\n"));
-}
-
-void LaneCanvas::paintEffectPane(QPainter& p) {
-  if (effectNodes_.empty()) return;
-  const int paneW = originX_ - metrics::kPad * 2 - 30;
-  if (paneW <= 40) return;
-  const int top = kHeaderHeight + 2;
-  const int bottom = height() - metrics::kPad;
-  if (bottom <= top) return;
-  p.save();
-  p.setClipRect(QRect(0, top, originX_, bottom - top));
-  int y = top;
-  p.setFont(theme_.uiFont(-3, true));
-  p.setPen(theme_.textDim);
-  p.drawText(QRect(metrics::kPad, y, paneW, 12), Qt::AlignLeft | Qt::AlignVCenter,
-             QString::fromStdString(akseq::loc::tr("effect.page.title")));
-  y += 13;
-  p.setFont(theme_.uiFont(-3));
-  p.setPen(theme_.textFaint);
-  if (kind_ == EffectKind::Adsr) {
-    // The rail's own sentence, before the selected node's story: what the tab IS. It matters here because the
-    // ADSR page deliberately draws no curve, and a reader must not think the line is missing.
-    p.drawText(QRect(metrics::kPad, y, paneW, 34), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
-               QString::fromStdString(akseq::loc::tr("effect.page.adsrRail")));
-    y += 34;
-  }
-  if (seq_ != nullptr && akseq::edit::sequenceCameFromSnesDriver(*seq_)) {
-    p.drawText(QRect(metrics::kPad, y, paneW, 22), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
-               QString::fromStdString(akseq::loc::tr("level.page.provenance.snes")));
-    y += 22;
-  }
-  p.setPen(theme_.border);
-  p.drawLine(metrics::kPad, y, metrics::kPad + paneW, y);
-  y += 4;
-  p.setPen(theme_.textPrimary);
-  p.drawText(QRect(metrics::kPad, y, paneW, bottom - y), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
-             selectedEffectNodeText());
-  p.restore();
-}
-
-void LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
-  if (effectNodes_.empty()) return;
-  const QRect band = effectBandRect();
-  if (!band.contains(pos)) return;
-  int best = -1;
-  int bestDistance = std::numeric_limits<int>::max();
-  for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
-    const auto& node = effectNodes_[i];
-    const int x = xForTick(node.tick);
-    const int y = yForEffectNode(node.value, band);
-    const int distance = std::abs(pos.x() - x) + std::abs(pos.y() - y) / 2;
-    if (distance < bestDistance && std::abs(pos.x() - x) <= 8 && std::abs(pos.y() - y) <= 14) {
-      bestDistance = distance;
-      best = static_cast<int>(i);
-    }
-  }
-  if (best >= 0) {
-    selectedEffectNode_ = best;
-    update();
-  }
-}
-
 QString LaneCanvas::effectNodeReport() const {
   if (!akseq::edit::tabHasEffectNodes(kind_)) return QString();
   int sets = 0, ramps = 0, arms = 0, steps = 0, offs = 0, cuts = 0;
   for (const auto& node : effectNodes_) {
+    // BY SHAPE, not by one kind: a ramp is a ramp whether it is a pan fade, a depth slide, a pitch slide or the
+    // crossfade layer's balance fade. (The accounting check needs every node to land in exactly one bucket.)
     if (node.shape == akseq::edit::NodeShape::Set) ++sets;
     else if (node.shape == akseq::edit::NodeShape::Cut) ++cuts;
-    else if (node.kind == akseq::edit::EffectNodeKind::PanRamp) ++ramps;
     else if (node.shape == akseq::edit::NodeShape::Arm) ++arms;
     else if (node.shape == akseq::edit::NodeShape::Step) ++steps;
     else if (node.shape == akseq::edit::NodeShape::Off) ++offs;
+    else ++ramps;  // RampUp / RampDown / RampFlat
   }
   // Built in pieces rather than with `%10`: Qt parses a two-digit placeholder, but a reader counting %1..%10
-  // should not have to trust that; the string is a TEST READBACK and must be unambiguous.
+  // should not have to trust that; the string is a TEST READBACK and must be unambiguous. `editorFields` is
+  // the item-4 readback: how many controls the left-pane EDITOR built for the selected node (the panes no
+  // longer render explanations, so a character count would measure nothing).
   QString report = QStringLiteral("nodes=%1 sets=%2 ramps=%3 arms=%4 steps=%5 offs=%6 cuts=%7 selected=%8 "
-                                  "paneChars=%9")
+                                  "editorFields=%9")
                        .arg(effectNodes_.size())
                        .arg(sets)
                        .arg(ramps)
@@ -1506,7 +2051,7 @@ QString LaneCanvas::effectNodeReport() const {
                        .arg(offs)
                        .arg(cuts)
                        .arg(selectedEffectNode_)
-                       .arg(selectedEffectNodeText().size());
+                       .arg(editorFieldCount());
   report += QStringLiteral(" modelNodes=%1").arg(effectNodes_.size());
   return report;
 }
@@ -1527,15 +2072,15 @@ void LaneCanvas::paintLevelNodes(QPainter& p, const QRect& band) {
     previousProgram = node.program;
     // A LEVEL PROGRAM COLLAPSES TO ONE GLYPH. FF4's $DC envelope is dozens of back-to-back 0xA9s; the curve
     // still shows every step, but one glyph per event would bury it. The count badge says how many.
-    if (inProgram && !programStart && static_cast<int>(i) != selectedLevelNode_) continue;
+    if (inProgram && !programStart && !levelNodeSelected(static_cast<int>(i))) continue;
     const int x = xForTick(node.tick);
     if (x < band.left() - 8 || x > band.right() + 8) continue;
     // DENSE LANES KEEP A MINIMUM GLYPH SPACING, except the selected node: two glyphs painted on the same pixel
     // would read as one event. Three px apart is still one node per 10 ticks at the usual zoom.
-    if (std::abs(x - lastDrawnX) < 3 && static_cast<int>(i) != selectedLevelNode_) continue;
+    if (std::abs(x - lastDrawnX) < 3 && !levelNodeSelected(static_cast<int>(i))) continue;
     lastDrawnX = x;
     const int y = yForLevel(node.effective, band);
-    paintLevelGlyph(p, node, x, y, static_cast<int>(i) == selectedLevelNode_);
+    paintLevelGlyph(p, node, x, y, levelNodeSelected(static_cast<int>(i)));
     if (programStart) {
       p.setPen(theme_.levelExpression);
       p.setFont(theme_.uiFont(-3));
@@ -1585,130 +2130,6 @@ QString LaneCanvas::nodeSummaryText() const {
   return text;
 }
 
-QString LaneCanvas::selectedLevelNodeText() const {
-  using akseq::edit::LevelNodeKind;
-  using akseq::edit::LevelNodeShape;
-  if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) {
-    return QString::fromStdString(akseq::loc::tr("level.page.click"));
-  }
-  const akseq::edit::LevelNode& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
-  const akseq::edit::LevelNodeInfo& info = akseq::edit::levelNodeInfo(node.kind);
-  const auto tr = [](const char* key, std::initializer_list<akseq::loc::Substitution> values = {}) {
-    return QString::fromStdString(akseq::loc::tr(key, values));
-  };
-  QStringList lines;
-  // THE KIND, WITH THE DERIVED DIRECTION for a fade: "Expression fade (fade down)" is the user's own example
-  // ("fade up volume ramp or fade up expression ramp"), and the direction is derived from the node's two values
-  // rather than being written into the kind.
-  QString name = tr(info.nameKey);
-  if (node.kind == LevelNodeKind::ExpressionRamp && !node.rampEnd) {
-    const char* directionKey = node.shape == LevelNodeShape::RampUp      ? "level.page.direction.up"
-                               : node.shape == LevelNodeShape::RampDown ? "level.page.direction.down"
-                                                                        : "level.page.direction.flat";
-    name += QStringLiteral(" (") + tr(directionKey) + QStringLiteral(")");
-  }
-  lines << name;
-  lines << tr("level.page.values", {{"tick", std::to_string(node.tick)},
-                                    {"level", std::to_string(node.effective)},
-                                    {"volume", std::to_string(node.volume)},
-                                    {"expression", std::to_string(node.expression)}});
-  if (node.kind == LevelNodeKind::ExpressionRamp || node.kind == LevelNodeKind::FadeCut) {
-    lines << tr("level.page.ramp", {{"target", std::to_string(node.targetExpression)},
-                                    {"length", std::to_string(node.lengthTicks)}});
-    if (node.kind == LevelNodeKind::FadeCut) {
-      // How far the fragment got, from the ramp start it belongs to; the length above is what it was GIVEN.
-      int startTick = node.tick;
-      for (int i = selectedLevelNode_ - 1; i >= 0; --i) {
-        if (levelNodes_[static_cast<std::size_t>(i)].kind == LevelNodeKind::ExpressionRamp &&
-            !levelNodes_[static_cast<std::size_t>(i)].rampEnd) {
-          startTick = levelNodes_[static_cast<std::size_t>(i)].tick;
-          break;
-        }
-      }
-      lines << tr("level.page.cutRun", {{"elapsed", std::to_string(std::max(0, node.tick - startTick))},
-                                        {"length", std::to_string(node.lengthTicks)}});
-    }
-  }
-  if (node.program != 0) {
-    lines << tr("level.page.program", {{"count", std::to_string(node.programLength)}});
-  }
-  // WHERE IT CAME FROM: the canonical opcode and byte, or the honest "derived".
-  if (node.offset != 0xFFFFFFFFu && info.opcode != 0) {
-    lines << tr("level.page.source", {{"opcode", QStringLiteral("%1").arg(info.opcode, 2, 16, QLatin1Char('0')).toUpper().toStdString()},
-                                      {"name", std::string(info.opcodeName)},
-                                      {"offset", QStringLiteral("%1").arg(node.offset, 0, 16).toUpper().toStdString()}});
-  } else {
-    lines << tr("level.page.derivedSource");
-  }
-  lines << tr(info.explainKey);
-  // WHAT IT BECOMES FOR THE RUNNING WRITER (docs/91 §4): a native PS1 event, a converted SNES command, ff4's
-  // write-or-drop fade rule, or "no event of its own" for a derived knot.
-  const akseq::edit::LevelExportOutcome outcome =
-      akseq::edit::levelExportOutcome(node.kind, levelTargetFamily_);
-  const char* exportKey = "level.page.export.native";
-  switch (outcome) {
-    case akseq::edit::LevelExportOutcome::Native:
-      exportKey = "level.page.export.native";
-      break;
-    case akseq::edit::LevelExportOutcome::Baked:
-      exportKey = "level.page.export.baked";
-      break;
-    case akseq::edit::LevelExportOutcome::BakedOrDropped:
-      exportKey = "level.page.export.bakedOrDropped";
-      break;
-    case akseq::edit::LevelExportOutcome::Dropped:
-      exportKey = "level.page.export.dropped";
-      break;
-    case akseq::edit::LevelExportOutcome::DerivedOnly:
-      exportKey = "level.page.export.derived";
-      break;
-  }
-  lines << tr(exportKey, {{"driver", levelTargetDriver_.toStdString()}});
-  return lines.join(QStringLiteral("\n"));
-}
-
-void LaneCanvas::paintLevelPane(QPainter& p) {
-  if (levelNodes_.empty()) return;
-  // LEAVE THE RIGHT-HAND GUIDE NUMBERS THEIR COLUMN: paintLane writes 127/64/0 right-aligned in this same
-  // gutter, so the pane's text stops short of them instead of running underneath.
-  const int paneW = originX_ - metrics::kPad * 2 - 30;
-  if (paneW <= 40) return;
-  const int top = kHeaderHeight + 2;
-  const int bottom = height() - metrics::kPad;
-  if (bottom <= top) return;
-  p.save();
-  p.setClipRect(QRect(0, top, originX_, bottom - top));
-  int y = top;
-  p.setFont(theme_.uiFont(-3, true));
-  p.setPen(theme_.textDim);
-  p.drawText(QRect(metrics::kPad, y, paneW, 12), Qt::AlignLeft | Qt::AlignVCenter,
-             QString::fromStdString(akseq::loc::tr("level.page.title")));
-  y += 13;
-  // THE PROVENANCE THIS MODEL ACTUALLY KEEPS (docs/91 §3): a Super Famicom/NES origin, never a per-event source
-  // command. Lane-level, so it belongs above the selected node's story; absent for an AKAO song.
-  p.setFont(theme_.uiFont(-3));
-  p.setPen(theme_.textFaint);
-  if (seq_ != nullptr && akseq::edit::sequenceCameFromSnesDriver(*seq_)) {
-    p.drawText(QRect(metrics::kPad, y, paneW, 22), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
-               QString::fromStdString(akseq::loc::tr("level.page.provenance.snes")));
-    y += 22;
-  } else if (seq_ != nullptr && seq_->driver == akseq::codec::akao::SourceDriver::Nes) {
-    p.drawText(QRect(metrics::kPad, y, paneW, 18), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
-               QString::fromStdString(akseq::loc::tr("level.page.provenance.nes")));
-    y += 18;
-  }
-  p.setPen(theme_.border);
-  p.drawLine(metrics::kPad, y, metrics::kPad + paneW, y);
-  y += 4;
-  // THE STORY. Small font because the ribbon's rack pane is short; every sentence is a catalogue key, so en and
-  // ja say the same thing. The page header carries the counts, so the pane starts with the selected node.
-  p.setPen(theme_.textPrimary);
-  p.setFont(theme_.uiFont(-3));
-  p.drawText(QRect(metrics::kPad, y, paneW, bottom - y), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
-             selectedLevelNodeText());
-  p.restore();
-}
-
 QString LaneCanvas::levelNodeReport() const {
   if (kind_ != EffectKind::Volume || levelNodes_.empty()) return QString();
   using akseq::edit::LevelNodeKind;
@@ -1739,7 +2160,7 @@ QString LaneCanvas::levelNodeReport() const {
   }
   return QStringLiteral(
              "nodes=%1 volumeSets=%2 expressionSets=%3 ramps=%4 derived=%5 programs=%6 selected=%7 "
-             "paneChars=%8")
+             "editorFields=%8")
       .arg(static_cast<int>(levelNodes_.size()))
       .arg(volumeSets)
       .arg(expressionSets)
@@ -1747,15 +2168,188 @@ QString LaneCanvas::levelNodeReport() const {
       .arg(derived)
       .arg(programs)
       .arg(selectedLevelNode_)
-      // The left pane's RENDERED text length: a page that draws glyphs but no explanation would pass every
-      // count above, so the readback includes the pane's own story (it resolves the selected node each call).
-      .arg(selectedLevelNodeText().size());
+      // The item-4 readback: how many controls the left-pane EDITOR built for the selected node. The pane no
+      // longer renders explanations, so a text length would measure nothing.
+      .arg(editorFieldCount());
 }
 
-void LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
-  if (kind_ != EffectKind::Volume || levelNodes_.empty()) return;
+// -------------------------------------------------------------------------------------------------
+// NODE SELECTION AND EDITING (2026-10-20): click selects, drag moves, right-click deletes, and the left
+// column is an editor. A ramp's two glyphs are ONE event and therefore ONE selection - clicking either rings
+// both, which is the user's "highlight them both when clicking them".
+// -------------------------------------------------------------------------------------------------
+
+bool LaneCanvas::levelNodeSelected(int index) const {
+  if (index < 0 || index >= static_cast<int>(levelNodes_.size())) return false;
+  if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return false;
+  if (index == selectedLevelNode_) return true;
+  const akseq::edit::LevelNode& sel = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+  const akseq::edit::LevelNode& node = levelNodes_[static_cast<std::size_t>(index)];
+  return sel.offset != 0xFFFFFFFFu && sel.offset == node.offset;
+}
+
+bool LaneCanvas::effectNodeSelected(int index) const {
+  if (index < 0 || index >= static_cast<int>(effectNodes_.size())) return false;
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return false;
+  if (index == selectedEffectNode_) return true;
+  const auto& sel = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  const auto& node = effectNodes_[static_cast<std::size_t>(index)];
+  return sel.offset != 0xFFFFFFFFu && sel.offset == node.offset;
+}
+
+std::vector<std::uint32_t> LaneCanvas::selectedNodeOffsets() const {
+  std::vector<std::uint32_t> offsets;
+  if (page_ != 2) return offsets;
+  if (isSwitchPage()) {
+    if (!lanes_.empty() && selectedPoint_ >= 0 &&
+        selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
+      const std::uint32_t offset = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].offset;
+      if (offset != 0xFFFFFFFFu) offsets.push_back(offset);
+    }
+    return offsets;
+  }
+  if (kind_ == EffectKind::Volume) {
+    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return offsets;
+    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    if (node.offset != 0xFFFFFFFFu && !node.readOnly) offsets.push_back(node.offset);
+    return offsets;
+  }
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return offsets;
+  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  if (node.offset != 0xFFFFFFFFu && !node.readOnly) offsets.push_back(node.offset);
+  return offsets;
+}
+
+bool LaneCanvas::selectedNodeIsRampEnd() const {
+  if (page_ != 2 || isSwitchPage()) return false;
+  if (kind_ == EffectKind::Volume) {
+    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return false;
+    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    return node.kind == akseq::edit::LevelNodeKind::ExpressionRamp && node.rampEnd;
+  }
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return false;
+  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  return node.rampEnd;
+}
+
+std::int32_t LaneCanvas::selectedNodeStartTick() const {
+  if (page_ != 2) return 0;
+  if (isSwitchPage()) {
+    if (!lanes_.empty() && selectedPoint_ >= 0 &&
+        selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
+      return lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].tick;
+    }
+    return 0;
+  }
+  if (kind_ == EffectKind::Volume) {
+    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return 0;
+    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    for (const auto& other : levelNodes_) {
+      if (other.offset == node.offset && !other.rampEnd) return other.tick;
+    }
+    return node.tick;
+  }
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return 0;
+  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  for (const auto& other : effectNodes_) {
+    if (other.offset == node.offset && !other.rampEnd) return other.tick;
+  }
+  return node.tick;
+}
+
+std::uint32_t LaneCanvas::selectedRampOffset() const {
+  if (page_ != 2) return 0xFFFFFFFFu;
+  if (kind_ == EffectKind::Volume) {
+    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return 0xFFFFFFFFu;
+    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    if (node.kind != akseq::edit::LevelNodeKind::ExpressionRamp) return 0xFFFFFFFFu;
+    return node.offset;
+  }
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return 0xFFFFFFFFu;
+  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  switch (node.kind) {
+    case akseq::edit::EffectNodeKind::PanRamp:
+    case akseq::edit::EffectNodeKind::TremoloSlide:
+    case akseq::edit::EffectNodeKind::VibratoSlide:
+    case akseq::edit::EffectNodeKind::PitchSlide:
+    case akseq::edit::EffectNodeKind::CrossfadeBalanceFade:
+      return node.offset;
+    default:
+      return 0xFFFFFFFFu;
+  }
+}
+
+void LaneCanvas::rememberSelectionForRebuild() {
+  rememberSelection_ = true;
+  rememberTick_ = 0;
+  rememberOffset_ = 0xFFFFFFFFu;
+  rememberIsLevel_ = (kind_ == EffectKind::Volume);
+  rememberIsSwitch_ = isSwitchPage();
+  rememberRampEnd_ = selectedNodeIsRampEnd();
+  rememberPointOffset_ = 0xFFFFFFFFu;
+  if (rememberIsSwitch_ && !lanes_.empty() && selectedPoint_ >= 0 &&
+      selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
+    rememberPointOffset_ = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].offset;
+  }
+  const auto offsets = selectedNodeOffsets();
+  if (!offsets.empty()) rememberOffset_ = offsets.front();
+  // The selection identity is the source event; the tick is a tie-breaker for a save where an event was moved.
+  if (rememberIsLevel_) {
+    if (selectedLevelNode_ >= 0 && selectedLevelNode_ < static_cast<int>(levelNodes_.size())) {
+      rememberTick_ = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)].tick;
+    }
+  } else if (selectedEffectNode_ >= 0 && selectedEffectNode_ < static_cast<int>(effectNodes_.size())) {
+    rememberTick_ = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)].tick;
+  }
+}
+
+bool LaneCanvas::restoreSelectionAfterRebuild() {
+  if (!rememberSelection_) return false;
+  rememberSelection_ = false;
+  if (rememberOffset_ == 0xFFFFFFFFu) return false;
+  if (rememberIsLevel_ != (kind_ == EffectKind::Volume)) return false;
+  if (rememberIsSwitch_ != isSwitchPage()) return false;
+  if (rememberIsSwitch_) {
+    if (lanes_.empty() || rememberPointOffset_ == 0xFFFFFFFFu) return false;
+    for (std::size_t i = 0; i < lanes_.front().points.size(); ++i) {
+      if (lanes_.front().points[i].offset != rememberPointOffset_) continue;
+      selectedPoint_ = static_cast<int>(i);
+      return true;
+    }
+    return false;
+  }
+  // THE SAME HANDLE, not merely the same event: a ramp's two glyphs share one offset, so matching only the offset
+  // would move the selection to the START after the user dragged the LANDING (and the editor would look stale).
+  if (rememberIsLevel_) {
+    for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+      if (levelNodes_[i].offset != rememberOffset_ || levelNodes_[i].rampEnd != rememberRampEnd_) continue;
+      selectedLevelNode_ = static_cast<int>(i);
+      return true;
+    }
+    for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
+      if (levelNodes_[i].offset != rememberOffset_) continue;
+      selectedLevelNode_ = static_cast<int>(i);
+      return true;
+    }
+    return false;
+  }
+  for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+    if (effectNodes_[i].offset != rememberOffset_ || effectNodes_[i].rampEnd != rememberRampEnd_) continue;
+    selectedEffectNode_ = static_cast<int>(i);
+    return true;
+  }
+  for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+    if (effectNodes_[i].offset != rememberOffset_) continue;
+    selectedEffectNode_ = static_cast<int>(i);
+    return true;
+  }
+  return false;
+}
+
+bool LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
+  if (kind_ != EffectKind::Volume || levelNodes_.empty()) return false;
   const QRect band = effectBandRect();
-  if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return;
+  if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return false;
   int best = -1;
   long long bestDistance = 18LL * 18LL;  // a node is a small mark; 18 px is "on it" on both axes
   for (std::size_t i = 0; i < levelNodes_.size(); ++i) {
@@ -1769,24 +2363,923 @@ void LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
       best = static_cast<int>(i);
     }
   }
-  if (best >= 0 && best != selectedLevelNode_) {
-    selectedLevelNode_ = best;
+  if (best < 0) return false;
+  selectedLevelNode_ = best;
+  update();
+  return true;
+}
+
+bool LaneCanvas::selectSwitchPointAt(const QPoint& pos) {
+  if (!isSwitchPage() || lanes_.empty()) return false;
+  const QRect band = effectBandRect();
+  if (!band.contains(pos) && (pos.x() < band.left() - 8 || pos.x() > band.right() + 8)) return false;
+  int best = -1;
+  long long bestDistance = 18LL * 18LL;
+  for (std::size_t i = 0; i < lanes_.front().points.size(); ++i) {
+    const auto& point = lanes_.front().points[i];
+    const int x = xForTick(point.tick);
+    const int y = yForEffectNode(point.value, band);
+    const long long dx = x - pos.x();
+    const long long dy = y - pos.y();
+    const long long distance = dx * dx + dy * dy;
+    if (distance <= bestDistance) {
+      bestDistance = distance;
+      best = static_cast<int>(i);
+    }
+  }
+  if (best < 0) return false;
+  selectedPoint_ = best;
+  update();
+  return true;
+}
+
+bool LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
+  if (effectNodes_.empty()) return false;
+  const QRect band = effectBandRect();
+  if (!band.contains(pos)) return false;
+  int best = -1;
+  int bestDistance = std::numeric_limits<int>::max();
+  for (std::size_t i = 0; i < effectNodes_.size(); ++i) {
+    const auto& node = effectNodes_[i];
+    const int x = xForTick(node.tick);
+    const int y = yForEffectNode(node.value, band);
+    const int distance = std::abs(pos.x() - x) + std::abs(pos.y() - y) / 2;
+    if (distance < bestDistance && std::abs(pos.x() - x) <= 8 && std::abs(pos.y() - y) <= 14) {
+      bestDistance = distance;
+      best = static_cast<int>(i);
+    }
+  }
+  if (best < 0) return false;
+  selectedEffectNode_ = best;
+  update();
+  return true;
+}
+
+// The node's kind as the user should read it: the registry's name, plus "start"/"landing" when the node is one
+// handle of a two-handle ramp (the two glyphs are one event, and the pane edits different numbers for them).
+QString LaneCanvas::editorTitleForSelection() const {
+  const auto suffix = [this](bool rampEnd) {
+    if (!rampEnd) return QString();
+    return QStringLiteral(" ") + QString::fromStdString(akseq::loc::tr("effect.edit.landing"));
+  };
+  if (kind_ == EffectKind::Volume) {
+    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return QString();
+    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    const auto& info = akseq::edit::levelNodeInfo(node.kind);
+    QString name = QString::fromStdString(akseq::loc::tr(info.nameKey));
+    if (node.kind == akseq::edit::LevelNodeKind::ExpressionRamp) name += suffix(node.rampEnd);
+    return name;
+  }
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return QString();
+  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  const auto& info = akseq::edit::effectNodeInfo(node.kind);
+  QString name = QString::fromStdString(akseq::loc::tr(info.nameKey));
+  name += suffix(node.rampEnd);
+  return name;
+}
+
+std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
+  std::vector<EditorField> fields;
+  const auto text = [](const char* key) { return QString::fromStdString(akseq::loc::tr(key)); };
+  const auto addInt = [&](const char* id, const char* labelKey, int value, int min, int max) {
+    EditorField f;
+    f.id = id;
+    f.label = text(labelKey);
+    f.value = value;
+    f.min = min;
+    f.max = max;
+    fields.push_back(std::move(f));
+  };
+  const auto addReadOnly = [&](const char* id, const char* labelKey, int value, int min, int max) {
+    EditorField f;
+    f.id = id;
+    f.label = text(labelKey);
+    f.value = value;
+    f.min = min;
+    f.max = max;
+    f.readOnly = true;
+    fields.push_back(std::move(f));
+  };
+  // A RAMP's fields, in the order a user reads them: where it starts (or ends), where it comes FROM and goes TO,
+  // how long it takes, the direction the pair implies (a drop-down that writes the target), and the resulting rate
+  // per 100 ticks - "length but what determines the speed" answered by showing both numbers that determine it.
+  const auto addRampFields = [&](bool landing, int nodeTick, int from, int to, int length, int targetMin,
+                                 int targetMax) {
+    if (landing) addReadOnly("endTick", "effect.edit.tick", nodeTick, 0, 1000000);
+    addReadOnly("from", "effect.edit.from", from, -128, 127);
+    addInt("target", "effect.edit.to", to, targetMin, targetMax);
+    addInt("length", "effect.edit.length", length, 1, 256);
+    const int direction = to > from ? 1 : (to < from ? -1 : 0);
+    EditorField f;
+    f.id = "direction";
+    f.label = text("effect.edit.direction");
+    f.value = direction;
+    f.combo = true;
+    f.optionValues = {-1, 0, 1};
+    f.options = QStringList{text("level.page.direction.down"), text("level.page.direction.flat"),
+                            text("level.page.direction.up")};
+    fields.push_back(std::move(f));
+    const int rate = length > 0 ? static_cast<int>(std::lround(std::abs(to - from) * 100.0 / length)) : 0;
+    addReadOnly("rate100", "effect.edit.rate100", rate, 0, 1000000);
+  };
+  const auto addProgram = [&](const char* id, const char* labelKey, int value) {
+    EditorField f;
+    f.id = id;
+    f.label = text(labelKey);
+    f.value = value;
+    f.combo = true;
+    for (int program = 0; program < 128; ++program) {
+      f.optionValues.push_back(program);
+      const QString name = program < programLabels_.size() ? programLabels_[program].trimmed() : QString();
+      f.options << (name.isEmpty() ? QString::number(program)
+                                   : QStringLiteral("%1: %2").arg(program).arg(name));
+    }
+    fields.push_back(std::move(f));
+  };
+  const auto addFormPicker = [&](const char* id, const char* labelKey, int value) {
+    EditorField f;
+    f.id = id;
+    f.label = text(labelKey);
+    f.value = value;
+    f.formPicker = true;
+    fields.push_back(std::move(f));
+  };
+  const auto addCombo = [&](const char* id, const char* labelKey, int value,
+                            std::vector<int> values, QStringList labels) {
+    EditorField f;
+    f.id = id;
+    f.label = text(labelKey);
+    f.value = value;
+    f.combo = true;
+    f.optionValues = std::move(values);
+    f.options = std::move(labels);
+    fields.push_back(std::move(f));
+  };
+
+  if (kind_ == EffectKind::Volume) {
+    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return fields;
+    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    if (node.offset == 0xFFFFFFFFu || node.readOnly) return fields;
+    if (!node.rampEnd) addInt("tick", "effect.edit.tick", node.tick, 0, 1000000);
+    switch (node.kind) {
+      case akseq::edit::LevelNodeKind::VolumeSet:
+        addInt("value", "effect.edit.value", node.volume, 0, 127);
+        break;
+      case akseq::edit::LevelNodeKind::ExpressionSet:
+        addInt("value", "effect.edit.value", node.expression, 0, 127);
+        break;
+      case akseq::edit::LevelNodeKind::ExpressionRamp: {
+        const akseq::edit::LevelNode* start = nullptr;
+        for (const auto& other : levelNodes_) {
+          if (other.offset == node.offset && !other.rampEnd) start = &other;
+        }
+        if (start == nullptr) start = &node;
+        addRampFields(node.rampEnd, node.tick, start->effective, node.targetExpression,
+                      node.lengthTicks, 0, 127);
+        break;
+      }
+      case akseq::edit::LevelNodeKind::DefaultLevel:
+      case akseq::edit::LevelNodeKind::FadeCut:
+      case akseq::edit::LevelNodeKind::Count:
+        break;
+    }
+    return fields;
+  }
+
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return fields;
+  const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+  if (node.offset == 0xFFFFFFFFu || node.readOnly) return fields;
+  // THE ADSR PAGE'S KNOBS. The user: "the ADSR tab is far too basic, it should have knobs in the left pane that
+  // allow the user to modify ADSR settings." The five envelope amounts are shown for EVERY ADSR command,
+  // latched from the last command of each field at or before the selected one - selecting any ADSR point
+  // shows the envelope in force there, and turning a knob writes that field's own command (undoably, through
+  // the same request a typed field uses).
+  const auto isAdsrKind = [](akseq::edit::EffectNodeKind kind) {
+    switch (kind) {
+      case akseq::edit::EffectNodeKind::AdsrAttackRate:
+      case akseq::edit::EffectNodeKind::AdsrDecayRate:
+      case akseq::edit::EffectNodeKind::AdsrSustainLevel:
+      case akseq::edit::EffectNodeKind::AdsrDecayAndSustain:
+      case akseq::edit::EffectNodeKind::AdsrSustainRate:
+      case akseq::edit::EffectNodeKind::AdsrReleaseRate:
+      case akseq::edit::EffectNodeKind::AdsrReset:
+      case akseq::edit::EffectNodeKind::AdsrAttackMode:
+      case akseq::edit::EffectNodeKind::AdsrSustainMode:
+      case akseq::edit::EffectNodeKind::AdsrReleaseMode:
+        return true;
+      default:
+        return false;
+    }
+  };
+  if (isAdsrKind(node.kind)) {
+    const auto addKnob = [&](const char* id, const char* labelKey, int value, int max) {
+      EditorField f;
+      f.id = id;
+      f.label = text(labelKey);
+      f.value = value;
+      f.min = 0;
+      f.max = max;
+      f.knob = true;
+      fields.push_back(std::move(f));
+    };
+    addInt("tick", "effect.edit.tick", node.tick, 0, 1000000);
+    addKnob("adsrAttack", "effect.edit.adsrAttack", adsrLatchValue(akseq::edit::EffectNodeKind::AdsrAttackRate), 127);
+    addKnob("adsrDecay", "effect.edit.adsrDecay", adsrLatchValue(akseq::edit::EffectNodeKind::AdsrDecayRate), 15);
+    // 0xB0 packs decay AND sustain level in one command; either latch position answers for its own nibble.
+    int sustainLevel = adsrLatchValue(akseq::edit::EffectNodeKind::AdsrSustainLevel);
+    for (const auto& other : effectNodes_) {
+      if (other.kind == akseq::edit::EffectNodeKind::AdsrDecayAndSustain) sustainLevel = other.secondValue;
+    }
+    addKnob("adsrSustainLevel", "effect.edit.adsrSustainLevel", sustainLevel, 15);
+    addKnob("adsrSustainRate", "effect.edit.adsrSustainRate",
+            adsrLatchValue(akseq::edit::EffectNodeKind::AdsrSustainRate), 127);
+    addKnob("adsrRelease", "effect.edit.adsrRelease", adsrLatchValue(akseq::edit::EffectNodeKind::AdsrReleaseRate),
+            127);
+    if (node.kind == akseq::edit::EffectNodeKind::AdsrAttackMode ||
+        node.kind == akseq::edit::EffectNodeKind::AdsrSustainMode ||
+        node.kind == akseq::edit::EffectNodeKind::AdsrReleaseMode) {
+      addCombo("mode", "effect.edit.mode", node.value, {0, 1, 3, 5, 7},
+               QStringList{QStringLiteral("0"), QStringLiteral("1"), QStringLiteral("3"),
+                           QStringLiteral("5"), QStringLiteral("7")});
+    }
+    return fields;
+  }
+  if (!node.rampEnd) addInt("tick", "effect.edit.tick", node.tick, 0, 1000000);
+  switch (node.kind) {
+    case akseq::edit::EffectNodeKind::PanSet:
+      addInt("value", "effect.edit.value", node.value, 0, 127);
+      break;
+    case akseq::edit::EffectNodeKind::PanRamp: {
+      const akseq::edit::EffectNode* start = nullptr;
+      for (const auto& other : effectNodes_) {
+        if (other.offset == node.offset && !other.rampEnd) start = &other;
+      }
+      if (start == nullptr) start = &node;
+      addRampFields(node.rampEnd, node.tick, start->value, node.target, node.lengthTicks, 0, 127);
+      break;
+    }
+    case akseq::edit::EffectNodeKind::PanLfoArm:
+      addInt("rate", "effect.edit.rate", node.settings.rate, 0, 127);
+      addFormPicker("form", "effect.edit.form", node.settings.form);
+      break;
+    case akseq::edit::EffectNodeKind::PanLfoDepth:
+      addInt("value", "effect.edit.depth", node.value, 0, 127);
+      break;
+    case akseq::edit::EffectNodeKind::TremoloArm:
+    case akseq::edit::EffectNodeKind::VibratoArm:
+      addInt("delay", "effect.edit.delay", node.settings.delay, 0, 255);
+      addInt("rate", "effect.edit.rate", node.settings.rate, 0, 255);
+      addFormPicker("form", "effect.edit.form", node.settings.form);
+      break;
+    case akseq::edit::EffectNodeKind::TremoloDepth:
+      addInt("value", "effect.edit.depth", node.value, 0, 127);
+      break;
+    case akseq::edit::EffectNodeKind::VibratoDepth:
+      addInt("depth", "effect.edit.depth", node.settings.depth, 0, 127);
+      addCombo("range", "effect.edit.range", node.settings.depthRange > 0 ? 1 : 0, {0, 1},
+               QStringList{text("effect.page.depthRangeNarrow"), text("effect.page.depthRangeWide")});
+      break;
+    case akseq::edit::EffectNodeKind::TremoloSlide:
+    case akseq::edit::EffectNodeKind::VibratoSlide: {
+      const akseq::edit::EffectNode* start = nullptr;
+      for (const auto& other : effectNodes_) {
+        if (other.offset == node.offset && !other.rampEnd) start = &other;
+      }
+      if (start == nullptr) start = &node;
+      addRampFields(node.rampEnd, node.tick, start->value, node.target, node.lengthTicks, 0, 127);
+      break;
+    }
+    case akseq::edit::EffectNodeKind::TremoloOff:
+    case akseq::edit::EffectNodeKind::VibratoOff:
+    case akseq::edit::EffectNodeKind::PanLfoOff:
+    case akseq::edit::EffectNodeKind::AdsrReset:
+    case akseq::edit::EffectNodeKind::PortamentoOff:
+      break;
+    case akseq::edit::EffectNodeKind::PitchSlide: {
+      const akseq::edit::EffectNode* start = nullptr;
+      for (const auto& other : effectNodes_) {
+        if (other.offset == node.offset && !other.rampEnd) start = &other;
+      }
+      if (start == nullptr) start = &node;
+      addRampFields(node.rampEnd, node.tick, start->value, node.target, node.lengthTicks, -128, 127);
+      break;
+    }
+    case akseq::edit::EffectNodeKind::PitchReset:
+      break;
+    case akseq::edit::EffectNodeKind::PortamentoArm:
+      addInt("speed", "effect.edit.speed", node.settings.rate, 0, 255);
+      break;
+    case akseq::edit::EffectNodeKind::CrossfadeArm:
+      addProgram("programA", "effect.edit.programPrimary", node.value);
+      addProgram("programB", "effect.edit.programOverlay", node.secondValue);
+      break;
+    case akseq::edit::EffectNodeKind::CrossfadeOff:
+      break;
+    case akseq::edit::EffectNodeKind::CrossfadeBalance:
+      addInt("value", "effect.edit.value", node.value, 0, 127);
+      break;
+    case akseq::edit::EffectNodeKind::CrossfadeBalanceFade: {
+      const akseq::edit::EffectNode* start = nullptr;
+      for (const auto& other : effectNodes_) {
+        if (other.offset == node.offset && !other.rampEnd) start = &other;
+      }
+      if (start == nullptr) start = &node;
+      addRampFields(node.rampEnd, node.tick, start->value, node.target, node.lengthTicks, 0, 127);
+      break;
+    }
+    case akseq::edit::EffectNodeKind::AdsrAttackRate:
+    case akseq::edit::EffectNodeKind::AdsrSustainRate:
+    case akseq::edit::EffectNodeKind::AdsrReleaseRate:
+      addInt("value", "effect.edit.value", node.value, 0, 127);
+      break;
+    case akseq::edit::EffectNodeKind::AdsrDecayRate:
+    case akseq::edit::EffectNodeKind::AdsrSustainLevel:
+      addInt("value", "effect.edit.value", node.value, 0, 15);
+      break;
+    case akseq::edit::EffectNodeKind::AdsrDecayAndSustain:
+      addInt("decay", "effect.edit.decay", node.value, 0, 15);
+      addInt("sustain", "effect.edit.sustain", node.secondValue, 0, 15);
+      break;
+    case akseq::edit::EffectNodeKind::AdsrAttackMode:
+    case akseq::edit::EffectNodeKind::AdsrSustainMode:
+    case akseq::edit::EffectNodeKind::AdsrReleaseMode:
+      addCombo("mode", "effect.edit.mode", node.value, {0, 1, 3, 5, 7},
+               QStringList{QStringLiteral("0"), QStringLiteral("1"), QStringLiteral("3"),
+                           QStringLiteral("5"), QStringLiteral("7")});
+      break;
+    case akseq::edit::EffectNodeKind::Count:
+      break;
+  }
+  return fields;
+}
+
+bool LaneCanvas::requestFieldEdit(const std::string& fieldId, int value) {
+  const auto offsets = selectedNodeOffsets();
+  if (offsets.empty() || editHandler_ == nullptr) return false;
+  RackNodeEdit request;
+  request.track = track_;
+  request.offsets = offsets;
+
+  // THE ADSR KNOBS: each one writes the LAST command of its own field at or before the selected node, not the
+  // selected command (which may be a different field's). That is what makes the knob bank a bank.
+  if (fieldId == "adsrAttack" || fieldId == "adsrDecay" || fieldId == "adsrSustainLevel" ||
+      fieldId == "adsrSustainRate" || fieldId == "adsrRelease") {
+    akseq::edit::EffectNodeKind kind = akseq::edit::EffectNodeKind::AdsrAttackRate;
+    if (fieldId == "adsrDecay") kind = akseq::edit::EffectNodeKind::AdsrDecayRate;
+    else if (fieldId == "adsrSustainLevel") kind = akseq::edit::EffectNodeKind::AdsrSustainLevel;
+    else if (fieldId == "adsrSustainRate") kind = akseq::edit::EffectNodeKind::AdsrSustainRate;
+    else if (fieldId == "adsrRelease") kind = akseq::edit::EffectNodeKind::AdsrReleaseRate;
+    const std::uint32_t target = adsrLatchOffset(kind);
+    if (target == 0xFFFFFFFFu) return false;
+    int operand = 0;
+    int byte = value;
+    if (fieldId == "adsrDecay" || fieldId == "adsrSustainLevel") {
+      byte = value & 0x0F;
+      if (fieldId == "adsrSustainLevel") operand = 1;
+    } else {
+      byte = value & 0x7F;
+    }
+    request.action = RackNodeEdit::Action::SetOperand;
+    request.offsets = {target};
+    request.operand = operand;
+    request.value = byte;
+    rememberSelectionForRebuild();
+    return editHandler_(request);
+  }
+
+  if (fieldId == "tick") {
+    request.action = RackNodeEdit::Action::Move;
+    request.targetTick = std::max<std::int32_t>(0, value);
+    rememberSelectionForRebuild();
+    return editHandler_(request);
+  }
+  // Field -> (operand index, raw byte). The view owns the opcode layout and the masks; the shell only writes
+  // the byte into the event.
+  int operand = 0;
+  int byte = value;
+
+  // A RAMP'S TWO DERIVED CONTROLS. `endTick` types where the fade should LAND (the event stores a length, so the
+  // byte written is the new length). `direction` is derived from FROM and TO, so choosing a direction writes the
+  // target that implies - the magnitude is kept (or a sensible default span when the ramp is flat). This is what
+  // makes "how do I change the type" a drop-down instead of a puzzle.
+  if (fieldId == "endTick" || fieldId == "direction") {
+    const std::int32_t startTick = selectedNodeStartTick();
+    if (fieldId == "endTick") {
+      const int length = std::clamp(static_cast<int>(value - startTick), 1, 256);
+      request.action = RackNodeEdit::Action::SetOperand;
+      request.operand = 0;
+      request.value = length >= 256 ? 0 : length;
+      rememberSelectionForRebuild();
+      return editHandler_(request);
+    }
+    // direction
+    int from = 0;
+    int to = 0;
+    bool pitch = false;
+    if (kind_ == EffectKind::Volume) {
+      const akseq::edit::LevelNode* start = nullptr;
+      if (selectedLevelNode_ >= 0 && selectedLevelNode_ < static_cast<int>(levelNodes_.size())) {
+        const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+        for (const auto& other : levelNodes_) {
+          if (other.offset == node.offset && !other.rampEnd) start = &other;
+        }
+        from = start != nullptr ? start->effective : node.effective;
+        to = node.targetExpression;
+      }
+    } else if (selectedEffectNode_ >= 0 && selectedEffectNode_ < static_cast<int>(effectNodes_.size())) {
+      const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+      const akseq::edit::EffectNode* start = nullptr;
+      for (const auto& other : effectNodes_) {
+        if (other.offset == node.offset && !other.rampEnd) start = &other;
+      }
+      from = start != nullptr ? start->value : node.value;
+      to = node.target;
+      pitch = node.kind == akseq::edit::EffectNodeKind::PitchSlide;
+    } else {
+      return false;
+    }
+    const int span = to != from ? std::abs(to - from) : (pitch ? 12 : 64);
+    int target = from;
+    if (value > 0) target = from + span;
+    if (value < 0) target = from - span;
+    if (pitch) {
+      target = std::clamp(target, -128, 127);
+      const int delta = std::clamp(target - from, -128, 127);
+      request.action = RackNodeEdit::Action::SetOperand;
+      request.operand = 1;
+      request.value = static_cast<std::uint8_t>(static_cast<std::int8_t>(delta));
+      rememberSelectionForRebuild();
+      return editHandler_(request);
+    }
+    target = std::clamp(target, 0, 127);
+    request.action = RackNodeEdit::Action::SetOperand;
+    request.operand = 1;
+    request.value = target & 0x7F;
+    rememberSelectionForRebuild();
+    return editHandler_(request);
+  }
+  if (kind_ == EffectKind::Volume) {
+    if (selectedLevelNode_ < 0 || selectedLevelNode_ >= static_cast<int>(levelNodes_.size())) return false;
+    const auto& node = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)];
+    if (fieldId == "target") {
+      operand = 1;
+      byte = value & 0x7F;
+    } else if (fieldId == "length") {
+      operand = 0;
+      byte = value >= 256 ? 0 : std::clamp(value, 1, 255);
+    } else if (fieldId == "value") {
+      operand = 0;
+      byte = value & 0x7F;
+    } else {
+      return false;
+    }
+    (void)node;
+  } else {
+    if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) return false;
+    const auto& node = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)];
+    const auto lengthByte = [](int v) { return v >= 256 ? 0 : std::clamp(v, 1, 255); };
+    switch (node.kind) {
+      case akseq::edit::EffectNodeKind::PanSet:
+      case akseq::edit::EffectNodeKind::PanLfoDepth:
+      case akseq::edit::EffectNodeKind::TremoloDepth:
+        operand = 0;
+        byte = value & 0x7F;
+        break;
+      case akseq::edit::EffectNodeKind::PanRamp:
+      case akseq::edit::EffectNodeKind::TremoloSlide:
+      case akseq::edit::EffectNodeKind::VibratoSlide:
+        if (fieldId == "target") {
+          operand = 1;
+          byte = value & 0x7F;
+        } else if (fieldId == "length") {
+          operand = 0;
+          byte = lengthByte(value);
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::PanLfoArm:
+        if (fieldId == "rate") {
+          operand = 0;
+          byte = value & 0x7F;
+        } else if (fieldId == "form") {
+          operand = 1;
+          byte = value & 0x0F;
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::TremoloArm:
+      case akseq::edit::EffectNodeKind::VibratoArm:
+        if (fieldId == "delay") {
+          operand = 0;
+          byte = value & 0xFF;
+        } else if (fieldId == "rate") {
+          operand = 1;
+          byte = value & 0xFF;
+        } else if (fieldId == "form") {
+          operand = 2;
+          byte = value & 0x0F;
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::VibratoDepth:
+        if (fieldId == "depth") {
+          operand = 0;
+          byte = (value & 0x7F) | (node.settings.depthRange > 0 ? 0x80 : 0);
+        } else if (fieldId == "range") {
+          operand = 0;
+          byte = (node.settings.depth & 0x7F) | (value > 0 ? 0x80 : 0);
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::PitchSlide:
+        if (fieldId == "length") {
+          operand = 0;
+          byte = lengthByte(value);
+        } else if (fieldId == "target") {
+          const akseq::edit::EffectNode* start = nullptr;
+          for (const auto& other : effectNodes_) {
+            if (other.offset == node.offset && !other.rampEnd) start = &other;
+          }
+          if (start == nullptr) return false;
+          const int delta = value - start->value;
+          if (delta < -128 || delta > 127) return false;
+          operand = 1;
+          byte = static_cast<std::uint8_t>(static_cast<std::int8_t>(delta));
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::CrossfadeArm:
+        if (fieldId == "programA") {
+          operand = 0;
+          byte = value & 0x7F;
+        } else if (fieldId == "programB") {
+          operand = 1;
+          byte = value & 0x7F;
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::CrossfadeBalance:
+        if (fieldId != "value") return false;
+        operand = 0;
+        byte = value & 0x7F;
+        break;
+      case akseq::edit::EffectNodeKind::CrossfadeBalanceFade:
+        if (fieldId == "target") {
+          operand = 1;
+          byte = value & 0x7F;
+        } else if (fieldId == "length") {
+          operand = 0;
+          byte = lengthByte(value);
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::PortamentoArm:
+        operand = 0;
+        byte = value & 0xFF;
+        break;
+      case akseq::edit::EffectNodeKind::AdsrAttackRate:
+      case akseq::edit::EffectNodeKind::AdsrSustainRate:
+      case akseq::edit::EffectNodeKind::AdsrReleaseRate:
+        operand = 0;
+        byte = value & 0x7F;
+        break;
+      case akseq::edit::EffectNodeKind::AdsrDecayRate:
+      case akseq::edit::EffectNodeKind::AdsrSustainLevel:
+        operand = 0;
+        byte = value & 0x0F;
+        break;
+      case akseq::edit::EffectNodeKind::AdsrDecayAndSustain:
+        if (fieldId == "decay") {
+          // 0xB0 stores the decay rate in the LOW byte and the sustain level in the HIGH byte; each field is a
+          // nibble of its own byte, so writing one never touches the other.
+          operand = 0;
+          byte = value & 0x0F;
+        } else if (fieldId == "sustain") {
+          operand = 1;
+          byte = value & 0x0F;
+        } else {
+          return false;
+        }
+        break;
+      case akseq::edit::EffectNodeKind::AdsrAttackMode:
+      case akseq::edit::EffectNodeKind::AdsrSustainMode:
+      case akseq::edit::EffectNodeKind::AdsrReleaseMode:
+        operand = 0;
+        byte = value & 0x0F;
+        break;
+      default:
+        return false;
+    }
+  }
+  request.action = RackNodeEdit::Action::SetOperand;
+  request.operand = operand;
+  request.value = byte;
+  rememberSelectionForRebuild();
+  return editHandler_(request);
+}
+
+void LaneCanvas::updateEditor() {
+  if (editor_ == nullptr) return;
+  if (suppressEditorRefresh_) return;
+  // AN ON/OFF PAGE'S LEFT PANE: a diagram and one sentence instead of a form. Its nodes are still selectable
+  // and deletable (nothing here touches those gestures).
+  if (isSwitchPage()) {
+    editor_->clear();
+    editor_->hide();
+    updateSwitchInfo();
+    return;
+  }
+  if (switchInfo_ != nullptr) switchInfo_->hide();
+  const bool editablePage =
+      page_ == 2 && (kind_ == EffectKind::Volume || akseq::edit::tabHasEffectNodes(kind_));
+  const QString title = editablePage ? editorTitleForSelection() : QString();
+  if (!editablePage || title.isEmpty()) {
+    editor_->clear();
+    editor_->hide();
+    return;
+  }
+  const std::vector<EditorField> fields = editorFieldsForSelection();
+  positionEditor();
+  editor_->setRows(title, fields, [this](const std::string& id, int value) {
+    // The field's commit goes through the SAME request path the self-test seam uses. The shell rebuilds the
+    // page synchronously inside this widget's signal, so the editor must not repopulate until the signal has
+    // returned - `suppressEditorRefresh_` plus one deferred refresh does that.
+    suppressEditorRefresh_ = true;
+    const bool ok = setSelectedField(id, value);
+    QTimer::singleShot(0, this, [this, ok]() {
+      suppressEditorRefresh_ = false;
+      if (!ok) {
+        // A refused edit leaves the model alone; rebuild the editor from the model so the widget shows the
+        // value that is actually in force rather than the one the user typed.
+        updateEditor();
+      }
+    });
+  });
+  editor_->show();
+  editor_->raise();
+}
+
+void LaneCanvas::positionEditor() {
+  if (editor_ == nullptr) return;
+  editor_->setGeometry(1, 1, std::max(60, originX_ - 8), std::max(0, height() - 2));
+}
+
+void LaneCanvas::positionSwitchInfo() {
+  if (switchInfo_ == nullptr) return;
+  switchInfo_->setGeometry(1, 1, std::max(60, originX_ - 8), std::max(0, height() - 2));
+}
+
+int LaneCanvas::adsrLatchValue(akseq::edit::EffectNodeKind kind) const {
+  int value = 0;
+  std::int32_t selectedTick = 0;
+  if (selectedEffectNode_ >= 0 && selectedEffectNode_ < static_cast<int>(effectNodes_.size())) {
+    selectedTick = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)].tick;
+  }
+  for (const auto& node : effectNodes_) {
+    if (node.kind != kind || node.tick > selectedTick) continue;
+    value = node.value;
+  }
+  return value;
+}
+
+std::uint32_t LaneCanvas::adsrLatchOffset(akseq::edit::EffectNodeKind kind) const {
+  if (selectedEffectNode_ < 0 || selectedEffectNode_ >= static_cast<int>(effectNodes_.size())) {
+    return 0xFFFFFFFFu;
+  }
+  const std::int32_t selectedTick = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)].tick;
+  std::uint32_t offset = 0xFFFFFFFFu;
+  std::int32_t bestTick = -1;
+  for (const auto& node : effectNodes_) {
+    if (node.kind != kind || node.tick > selectedTick) continue;
+    if (node.tick >= bestTick) {
+      bestTick = node.tick;
+      offset = node.offset;
+    }
+  }
+  return offset;
+}
+
+void LaneCanvas::updateSwitchInfo() {
+  if (switchInfo_ == nullptr) return;
+  bool on = false;
+  std::int32_t tick = 0;
+  bool hasSelection = false;
+  if (!lanes_.empty() && selectedPoint_ >= 0 &&
+      selectedPoint_ < static_cast<int>(lanes_.front().points.size())) {
+    const auto& point = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)];
+    hasSelection = true;
+    tick = point.tick;
+    on = point.value != 0;
+  }
+  switchInfo_->setInfo(kind_, on, tick, hasSelection);
+  if (kind_ == EffectKind::PitchMod && seq_ != nullptr) {
+    const auto sampleFor = [this](int program) {
+      if (program >= 0 && program < programLabels_.size() && !programLabels_[program].trimmed().isEmpty()) {
+        return programLabels_[program].trimmed();
+      }
+      return QStringLiteral("program %1").arg(program);
+    };
+    const int carrierProgram =
+        akseq::edit::programInForce(*seq_, static_cast<std::uint8_t>(std::max(0, track_)), tick);
+    const int modulatorTrack = track_ - 1;
+    if (modulatorTrack >= 0) {
+      const int modulatorProgram =
+          akseq::edit::programInForce(*seq_, static_cast<std::uint8_t>(modulatorTrack), tick);
+      switchInfo_->setPitchModPair(track_ + 1, sampleFor(carrierProgram), modulatorTrack + 1,
+                                   sampleFor(modulatorProgram));
+    } else {
+      switchInfo_->setPitchModPair(track_ + 1, sampleFor(carrierProgram), 0, QString());
+    }
+  }
+  positionSwitchInfo();
+  switchInfo_->show();
+  switchInfo_->raise();
+}
+
+bool LaneCanvas::setSelectedField(const std::string& fieldId, int value) {
+  return requestFieldEdit(fieldId, value);
+}
+
+bool LaneCanvas::moveSelectedNode(std::int32_t tick) {
+  const auto offsets = selectedNodeOffsets();
+  if (offsets.empty() || editHandler_ == nullptr) return false;
+  RackNodeEdit request;
+  request.track = track_;
+  request.offsets = offsets;
+  if (selectedNodeIsRampEnd()) {
+    // Moving a ramp's LANDING is editing the fade's LENGTH: the start is where the event is, and the landing
+    // is derived from tick + length. A landing cannot move without the start moving, unless the length
+    // changes - so the drag writes the length the new landing implies.
+    const std::int32_t start = selectedNodeStartTick();
+    const int length = std::clamp(static_cast<int>(tick - start), 1, 256);
+    request.action = RackNodeEdit::Action::SetOperand;
+    request.operand = 0;
+    request.value = length >= 256 ? 0 : length;
+  } else {
+    request.action = RackNodeEdit::Action::Move;
+    request.targetTick = std::max<std::int32_t>(0, tick);
+  }
+  rememberSelectionForRebuild();
+  return editHandler_(request);
+}
+
+bool LaneCanvas::deleteSelectedNode() {
+  const auto offsets = selectedNodeOffsets();
+  if (offsets.empty() || editHandler_ == nullptr) return false;
+  RackNodeEdit request;
+  request.track = track_;
+  request.offsets = offsets;
+  request.action = RackNodeEdit::Action::Delete;
+  // The selection cannot be restored: the node is going away. Clear it so the editor shows the next node.
+  rememberSelection_ = false;
+  selectedLevelNode_ = -1;
+  selectedEffectNode_ = -1;
+  const bool ok = editHandler_(request);
+  if (!ok) {
+    // Refused (e.g. a branch targets the bytes): restore the selection so the user can see what was refused.
+    rememberSelection_ = false;
+    updateEditor();
+  }
+  return ok;
+}
+
+QString LaneCanvas::editorReport() const {
+  // NO isVisible() GATE. The self-test reads the report of a page it selected with `selectTab`, but a page in a
+  // QStackedWidget is not "visible" unless it is the CURRENT page, so a visibility gate made the report of a
+  // populated editor come back empty for every page the check was not standing on. The editor's own row list
+  // is the truth: it is cleared when the page has no editable selection.
+  if (editor_ == nullptr || editor_->fieldCount() <= 0) return QString();
+  return editor_->report();
+}
+
+int LaneCanvas::editorFieldCount() const {
+  if (editor_ == nullptr) return 0;
+  return editor_->fieldCount();
+}
+
+QString LaneCanvas::mainRowsReport() const {
+  if (page_ != 0) return QString();
+  QStringList rows;
+  if (!tempo_.empty()) rows << QString::fromStdString(akseq::loc::tr("rack.tempo"));
+  for (const EffectLane& lane : lanes_) rows << effectName(lane.kind);
+  return rows.join(QStringLiteral(","));
+}
+
+void LaneCanvas::mousePressEvent(QMouseEvent* event) {
+  if (page_ == 0 || page_ == 1 || page_ == 3) {
+    QWidget::mousePressEvent(event);
+    return;
+  }
+  const QPoint pos = event->position().toPoint();
+  // ON/OFF EFFECTS: their lane points ARE the commands (Slur/Legato/SampleOffset/Sustaining/PitchMod/Noise/
+  // Reverb). They select, drag and delete exactly like typed nodes; only the left pane differs.
+  if (isSwitchPage()) {
+    const bool hit = selectSwitchPointAt(pos);
+    if (event->button() == Qt::RightButton) {
+      if (hit) {
+        updateEditor();
+        (void)deleteSelectedNode();
+      }
+      return;
+    }
+    if (event->button() != Qt::LeftButton) {
+      QWidget::mousePressEvent(event);
+      return;
+    }
+    if (!hit) {
+      dragging_ = false;
+      QWidget::mousePressEvent(event);
+      return;
+    }
+    updateEditor();
+    dragging_ = true;
+    dragMoved_ = false;
+    dragStartX_ = pos.x();
+    dragTargetTick_ = lanes_.front().points[static_cast<std::size_t>(selectedPoint_)].tick;
+    setCursor(Qt::SizeHorCursor);
+    update();
+    return;
+  }
+  if (event->button() == Qt::RightButton) {
+    // RIGHT-CLICK DELETES (item 2). A ramp's two glyphs are one event, so deleting either deletes both - which
+    // is what selection pairing has already shown the user before the click.
+    bool hit = false;
+    if (kind_ == EffectKind::Volume) {
+      hit = selectLevelNodeAt(pos);
+    } else {
+      hit = selectEffectNodeAt(pos);
+    }
+    if (hit) {
+      updateEditor();
+      (void)deleteSelectedNode();
+    }
+    return;
+  }
+  if (event->button() != Qt::LeftButton) {
+    QWidget::mousePressEvent(event);
+    return;
+  }
+  bool hit = false;
+  if (kind_ == EffectKind::Volume) {
+    hit = selectLevelNodeAt(pos);
+  } else {
+    hit = selectEffectNodeAt(pos);
+  }
+  if (!hit) {
+    dragging_ = false;
+    QWidget::mousePressEvent(event);
+    return;
+  }
+  updateEditor();
+  // A DRAG STARTS HERE. The model is not touched until the button comes up; the ghost line shows where the
+  // node would land while the mouse moves.
+  dragging_ = true;
+  dragMoved_ = false;
+  dragStartX_ = pos.x();
+  if (kind_ == EffectKind::Volume) {
+    dragTargetTick_ = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)].tick;
+  } else {
+    dragTargetTick_ = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)].tick;
+  }
+  setCursor(Qt::SizeHorCursor);
+  update();
+}
+
+void LaneCanvas::mouseMoveEvent(QMouseEvent* event) {
+  if (!dragging_) {
+    QWidget::mouseMoveEvent(event);
+    return;
+  }
+  const QPoint pos = event->position().toPoint();
+  if (std::abs(pos.x() - dragStartX_) > 2) dragMoved_ = true;
+  if (dragMoved_) {
+    dragTargetTick_ = std::max<std::int32_t>(0, tickForX(pos.x()));
     update();
   }
 }
 
-void LaneCanvas::mousePressEvent(QMouseEvent* event) {
-  if (page_ != 0 && kind_ == EffectKind::Volume) {
-    selectLevelNodeAt(event->position().toPoint());
+void LaneCanvas::mouseReleaseEvent(QMouseEvent* event) {
+  if (event->button() != Qt::LeftButton || !dragging_) {
+    QWidget::mouseReleaseEvent(event);
     return;
   }
-  // THE MODULATION PAGES' SAME GESTURE: click a typed node and the left pane explains it (docs/93).
-  if (page_ != 0 && akseq::edit::tabHasEffectNodes(kind_)) {
-    selectEffectNodeAt(event->position().toPoint());
-    update();
-    return;
-  }
-  QWidget::mousePressEvent(event);
+  dragging_ = false;
+  unsetCursor();
+  if (dragMoved_) (void)moveSelectedNode(dragTargetTick_);
+  update();
+}
+
+void LaneCanvas::resizeEvent(QResizeEvent* event) {
+  QWidget::resizeEvent(event);
+  positionEditor();
+  positionSwitchInfo();
 }
 
 void LaneCanvas::paintEvent(QPaintEvent* event) {
@@ -1844,13 +3337,23 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
     return;
   }
 
+  const int viewW = width();
+  // ITEM 5 OF THE 2026-10-20 ROUND: ON MAIN THE TEMPO LANE IS THE **TOP ROW** OF THE ROWS, not a band pinned
+  // to the bottom of the pane. It is drawn first; the effect rows follow, one row per in-use tab (rebuild()
+  // builds that list). With more rows than fit, the lower rows are clipped - the pane has never been a scroll
+  // area, and that is unchanged.
+  int y = 0;
+  if (page_ == 0 && !tempo_.empty()) {
+    const QRect tempoRow(originX_, 0, std::max(1, viewW - originX_), kTempoHeight);
+    paintTempoRow(p, tempoRow);
+    y = kTempoHeight + kLaneGap;
+  }
   if (track_ < 0) {
     p.setPen(theme_.textFaint);
-    p.drawText(rect(), Qt::AlignCenter,
+    p.drawText(QRect(0, y, width(), std::max(0, height() - y)), Qt::AlignCenter,
                QString::fromStdString(akseq::loc::tr("status.track.none")));
-    // A SONG IS LOADED EVEN IF NO TRACK IS CHOSEN, and the tempo map is the song's, so the band still
-    // draws under the "select a track" sentence.
-    if (!tempo_.empty()) paintTempoBand(p);
+    p.setPen(theme_.border);
+    p.drawLine(originX_ - 1, 0, originX_ - 1, height());
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
@@ -1864,111 +3367,102 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
                   akseq::loc::tr("lanes.none", {{"track", std::to_string(track_ + 1)}}))
             : QString::fromStdString(akseq::loc::tr("rack.no.values",
                                                     {{"effect", effectName(kind_).toStdString()}}));
-    // THE MESSAGE DOES NOT OWN THE WHOLE PAGE on Main: the tempo map below still draws, because a track
-    // that touches no effects is still a track in a song that has a tempo. The message is centred in the
-    // room above the band rather than across the whole widget.
-    if (page_ == 0 && !tempo_.empty()) {
-      const QRect above(0, 0, width(), height() - kTempoHeight);
-      p.drawText(above, Qt::AlignCenter, none);
-      paintTempoBand(p);
-    } else {
-      p.drawText(rect(), Qt::AlignCenter, none);
-    }
+    // THE TEMPO ROW KEEPS ITS PLACE ON MAIN even when the track touches no effects: it is the first row, and
+    // the message sits in the room below it (not over it).
+    p.drawText(QRect(0, y, width(), std::max(0, height() - y)), Qt::AlignCenter, none);
+    p.setPen(theme_.border);
+    p.drawLine(originX_ - 1, 0, originX_ - 1, height());
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
-
-  const int viewW = width();
-  // THE TEMPO MAP'S ROOM IS RESERVED FIRST, on the Main page: the lanes stop above it, so the band is
-  // visible however many effects the track has. "Devote some vertical room for the tempo map" — the user's
-  // own ask — is exactly this: the lanes' space ends where the band begins.
-  const int tempoTop = page_ == 0 && !tempo_.empty() ? height() - kTempoHeight : height();
-  int y = (page_ == 0) ? 0 : kHeaderHeight;
   for (const auto& lane : lanes_) {
-    // MAIN stacks lanes at kLaneHeight x the rack's vertical zoom. A PER-EFFECT TAB has ONE band, and
-    // `effectBandRect` is the single statement of its zoom-aware geometry (full pane at zoom 1).
+    // MAIN stacks its summary rows at kLaneHeight x the rack's vertical zoom. A PER-EFFECT TAB has ONE band,
+    // and `effectBandRect` is the single statement of its zoom-aware geometry (full pane at zoom 1).
     const int bandH = std::clamp(static_cast<int>(std::lround(kLaneHeight * verticalZoom_)), 18, 220);
     const int bandW = std::max(1, viewW - originX_);
     const QRect band = page_ == 0 ? QRect(originX_, y, bandW, bandH) : effectBandRect();
-    if (page_ == 0 && y + bandH > tempoTop) break;  // the tempo band owns the bottom of the page
     if (band.top() > height()) break;
 
     paintLane(p, lane, band);
     if (page_ != 0 && lane.kind == EffectKind::Volume) {
       paintLevelNodes(p, band);
     } else if (page_ != 0 && lane.kind == EffectKind::Adsr) {
-      // THE ADSR COMMAND RAIL: no curve (the fields are independent registers), one typed glyph per
-      // command. paintLane has already drawn the band, grid and axis labels.
+      // THE ADSR COMMAND RAIL: no curve (the fields are independent registers), one typed glyph per command.
       paintEffectNodes(p, band);
     } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(lane.kind)) {
       // The LFO REGION first (it is a band behind the curve), then the typed glyphs on top of the curve.
       paintLfoScopes(p, band);
       paintEffectNodes(p, band);
     }
-    // THE VALUE STRIP IS DRAWN LAST, on its own opaque background, on a per-effect page. At a vertical zoom
-    // above 1 the band is taller than the pane and its top slides under the header row; drawn first, the
-    // band painted over the counts, so the strip vanished exactly while the user was adjusting the view.
-    if (page_ != 0) {
-      p.fillRect(QRect(0, 0, width(), kHeaderHeight), theme_.paneBg);
-      p.setPen(theme_.textDim);
-      p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
-                 Qt::AlignLeft | Qt::AlignVCenter, effectName(lane.kind));
-      p.setPen(theme_.textPrimary);
-      p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
-                 Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
-      p.setPen(theme_.border);
-      p.drawLine(0, kHeaderHeight - 1, width(), kHeaderHeight - 1);
+    if (page_ == 0) y += bandH + kLaneGap;
+  }
+
+  // THE DRAG GHOST: a dashed line at the tick the node would land on, plus the number the drag would WRITE: the
+  // new tick for a start/set node, or the new LENGTH for a ramp landing (whose tick is derived from the length).
+  // The value is computed from the same rule the commit uses, so the picture cannot promise a different edit.
+  if (dragging_ && dragMoved_) {
+    const int ghostX = xForTick(dragTargetTick_);
+    if (ghostX >= originX_ && ghostX < width()) {
+      p.setPen(QPen(theme_.accent, 1.4, Qt::DashLine));
+      p.drawLine(ghostX, 0, ghostX, height());
+      QString readout;
+      if (page_ == 2) {
+        bool landing = false;
+        std::int32_t startTick = 0;
+        if (kind_ == EffectKind::Volume && selectedLevelNode_ >= 0 &&
+            selectedLevelNode_ < static_cast<int>(levelNodes_.size())) {
+          landing = levelNodes_[static_cast<std::size_t>(selectedLevelNode_)].rampEnd;
+        } else if (selectedEffectNode_ >= 0 && selectedEffectNode_ < static_cast<int>(effectNodes_.size())) {
+          landing = effectNodes_[static_cast<std::size_t>(selectedEffectNode_)].rampEnd;
+        }
+        startTick = selectedNodeStartTick();
+        if (landing) {
+          const int length = std::clamp(static_cast<int>(dragTargetTick_ - startTick), 1, 256);
+          readout = QStringLiteral("LEN %1").arg(length);
+        } else {
+          readout = QStringLiteral("TICK %1").arg(dragTargetTick_);
+        }
+      }
+      if (!readout.isEmpty()) {
+        p.setFont(theme_.uiFont(-3, true));
+        const QFontMetrics metrics(theme_.uiFont(-3, true));
+        const int textW = metrics.horizontalAdvance(readout) + 8;
+        const int textX = std::clamp(ghostX + 4, originX_ + 2, std::max(originX_ + 2, width() - textW - 2));
+        const QRect box(textX, 2, textW, 14);
+        p.fillRect(box, theme_.windowBg);
+        p.setPen(theme_.accent);
+        p.drawText(box, Qt::AlignCenter, readout);
+        p.setFont(theme_.uiFont(-1));
+      }
     }
-    y += bandH + kLaneGap;
   }
 
-  // THE PER-EFFECT PAGE'S LEFT PANE: the kinds on this lane and the selected node's story, in the label
-  // column a per-effect page leaves free. Drawn before the column's own edge so the border sits on top of it.
-  if (page_ != 0 && kind_ == EffectKind::Volume) {
-    paintLevelPane(p);
-  } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(kind_)) {
-    paintEffectPane(p);
-  }
-
-  // The label column's right edge, drawn last so no lane paints over it.
+  // The label column's right edge, drawn last so no lane paints over it. The left column itself belongs to the
+  // node EDITOR (item 4); nothing is painted there any more - the explanations are gone.
   p.setPen(theme_.border);
   p.drawLine(originX_ - 1, 0, originX_ - 1, height());
-
-  // ---- THE TEMPO MAP, pinned to the Main page's bottom ------------------------------------------
-  //
-  // A STEP PLOT, because that is what a tempo map is: the speed holds at one value, then it changes. The
-  // y scale spans the song's own BPM range — a song at a single tempo draws one centred line at that
-  // tempo rather than a flat line at an arbitrary edge.
-  if (page_ == 0 && !tempo_.empty()) {
-    paintTempoBand(p);
-  }
 
   lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
 }
 
-// The band itself, shared by the normal paint and the no-lanes paint: one drawing of the tempo map,
-// whichever message shares the page with it.
-void LaneCanvas::paintTempoBand(QPainter& p) {
-  const int tempoTop = height() - kTempoHeight;
-  const int viewW = width();
+// The tempo row itself: a STEP plot, whichever page it is drawn on. On Main it is the FIRST ROW of the stack
+// (item 5, 2026-10-20); the Tempo tab still uses the full-height painter below.
+void LaneCanvas::paintTempoRow(QPainter& p, const QRect& band) {
   {
-    const int bandW = std::max(1, viewW - originX_);
-    const QRect band(originX_, tempoTop, bandW, kTempoHeight);
     p.fillRect(band, theme_.windowBg);
     p.setPen(theme_.border);
     p.drawLine(band.left(), band.top(), band.right(), band.top());
 
-    // The label column: the band's name at the top and the range it is drawn at at the bottom, so the
-    // plot is readable without hovering and the two texts do not overlap. "Tempo" from the catalog, like
-    // every band label.
+    // The label column: the row's name at the top and the range it is drawn at at the bottom, so the plot is
+    // readable without hovering and the two texts do not overlap.
     p.setPen(theme_.textDim);
-    p.drawText(QRect(metrics::kPad, tempoTop + 2, std::max(40, originX_ - metrics::kPad * 2),
-                     kTempoHeight - 4),
+    p.drawText(QRect(metrics::kPad, band.top() + 2, std::max(40, originX_ - metrics::kPad * 2),
+                     band.height() - 4),
                Qt::AlignLeft | Qt::AlignTop,
                QString::fromStdString(akseq::loc::tr("rack.tempo")));
     p.setPen(theme_.textFaint);
-    p.drawText(QRect(metrics::kPad, tempoTop + 2, std::max(40, originX_ - metrics::kPad * 2),
-                     kTempoHeight - 4),
+    p.drawText(QRect(metrics::kPad, band.top() + 2, std::max(40, originX_ - metrics::kPad * 2),
+                     band.height() - 4),
                Qt::AlignLeft | Qt::AlignBottom,
                QStringLiteral("%1-%2").arg(static_cast<int>(tempoMin_ + 0.5))
                    .arg(static_cast<int>(tempoMax_ + 0.5)));
@@ -2326,6 +3820,14 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   layout->setContentsMargins(0, 0, 0, 0);
   layout->setSpacing(0);
 
+  // ITEM 6 OF THE 2026-10-20 ROUND: A HEADER BAR FOR THE EFFECT PANE. It is deliberately EMPTY - the user asked
+  // for the bar to exist now ("we do need a header bar for the effect pane.. put one in there and we'll start
+  // filling it with options later"). A real widget, so later options can simply be added to it.
+  headerBar_ = new QWidget(this);
+  headerBar_->setFixedHeight(20);
+  headerBar_->setObjectName(QStringLiteral("effectRackHeader"));
+  layout->addWidget(headerBar_, 0);
+
   stack_ = new QStackedWidget(this);
   layout->addWidget(stack_, 1);
 
@@ -2371,6 +3873,13 @@ void EffectRackView::setTheme(const Theme& theme) {
   }
   if (vZoomWidget_ != nullptr) {
     vZoomWidget_->setTheme(theme_);
+  }
+  if (headerBar_ != nullptr) {
+    // The bar is blank, so its only job is to read as the pane's own chrome: the theme's window tone with a
+    // one-pixel bottom seam. Colours come from the Theme, never a literal here (product convention).
+    headerBar_->setStyleSheet(
+        QStringLiteral("QWidget#effectRackHeader { background: %1; border-bottom: 1px solid %2; }")
+            .arg(theme_.windowBg.name(), theme_.border.name()));
   }
   applyTheme();
 }
@@ -2434,8 +3943,114 @@ void EffectRackView::applyTimeline() {
 }
 
 void EffectRackView::setTabs(const std::vector<EffectKind>& kinds) {
+  // A MODEL EDIT CALLS THIS THROUGH `refreshEffectRack` EVERY TIME, with the same list when the set of
+  // in-use effects did not change. Rebuilding the pages then would destroy the page whose node is selected
+  // while the shell is inside that page's own edit, so a move would always jump the selection back to the
+  // first node. An unchanged list is a no-op; `setSequence` is what replays the model into the pages.
+  if (kinds == kinds_) return;
   kinds_ = kinds;
   rebuildTabs();
+}
+
+void EffectRackView::setProgramLabels(const QStringList& labels) {
+  programLabels_ = labels;
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setProgramLabels(programLabels_);
+  }
+}
+
+void EffectRackView::setNodeEditHandler(RackNodeEditHandler handler) {
+  editHandler_ = std::move(handler);
+  // EVERY page gets it, including the ones a later rebuild creates (rebuildTabs re-pushes it), so a tab opened
+  // after the shell installed the handler is editable without any extra wiring.
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setNodeEditHandler(editHandler_);
+  }
+}
+
+int EffectRackView::mainRowCount() const { return pages_.empty() ? 0 : pages_.front()->mainRowCountForCheck(); }
+
+QString EffectRackView::mainRowsReport() const {
+  return pages_.empty() ? QString() : pages_.front()->mainRowsReport();
+}
+
+bool EffectRackView::moveSelectedNodeForCheck(std::int32_t tick) {
+  LaneCanvas* page = pageAt(currentTab());
+  return page != nullptr && page->moveSelectedNode(tick);
+}
+
+bool EffectRackView::deleteSelectedNodeForCheck() {
+  LaneCanvas* page = pageAt(currentTab());
+  return page != nullptr && page->deleteSelectedNode();
+}
+
+bool EffectRackView::setSelectedFieldForCheck(const char* fieldId, int value) {
+  LaneCanvas* page = pageAt(currentTab());
+  return page != nullptr && fieldId != nullptr && page->setSelectedField(fieldId, value);
+}
+
+QString EffectRackView::selectedNodeEditorReport(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[static_cast<std::size_t>(index)] == nullptr) {
+    return QString();
+  }
+  return pages_[static_cast<std::size_t>(index)]->editorReport();
+}
+
+bool EffectRackView::selectFirstSwitchPointForCheck(int index) {
+  LaneCanvas* page = pageAt(index);
+  return page != nullptr && page->selectFirstSwitchPointForCheck();
+}
+
+QString EffectRackView::switchPointReportForCheck(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[static_cast<std::size_t>(index)] == nullptr) {
+    return QString();
+  }
+  return pages_[static_cast<std::size_t>(index)]->switchPointReport();
+}
+
+bool EffectRackView::selectFirstCrossfadeNodeForCheck(int index) {
+  LaneCanvas* page = pageAt(index);
+  return page != nullptr && page->selectFirstCrossfadeNodeForCheck();
+}
+
+QString EffectRackView::switchInfoReportForCheck(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[static_cast<std::size_t>(index)] == nullptr) {
+    return QString();
+  }
+  return pages_[static_cast<std::size_t>(index)]->switchInfoReport();
+}
+
+bool EffectRackView::selectFirstAdsrNodeForCheck(int index) {
+  LaneCanvas* page = pageAt(index);
+  return page != nullptr && page->selectFirstAdsrNodeForCheck();
+}
+
+bool EffectRackView::selectFirstRampNodeForCheck(int index) {
+  LaneCanvas* page = pageAt(index);
+  return page != nullptr && page->selectFirstRampNodeForCheck();
+}
+
+bool EffectRackView::selectFirstFormNodeForCheck(int index) {
+  LaneCanvas* page = pageAt(index);
+  return page != nullptr && page->selectFirstFormNodeForCheck();
+}
+
+QString EffectRackView::formPickerReportForCheck(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size()) || pages_[static_cast<std::size_t>(index)] == nullptr) {
+    return QString();
+  }
+  return pages_[static_cast<std::size_t>(index)]->formPickerReport();
+}
+
+bool EffectRackView::writeFormPickerDialogShotForCheck(const QString& path, int currentForm) const {
+  return akseq::ui::writeLfoPickerDialogShotForCheck(theme_, currentForm, path);
+}
+
+bool EffectRackView::writeFormGridForCheck(const QString& path) const {
+  // The modal lists rendered shapes; this writes the SAME paint code's grid to a PNG so the round can LOOK at
+  // what the picker shows without driving a mouse. Only called when a check asks for it.
+  const QImage image = renderLfoFormGridForCheck(theme_, QSize(92, 58), 4);
+  return !image.isNull() && image.save(path, "PNG");
 }
 
 void EffectRackView::setLevelTarget(akseq::edit::LevelTargetFamily family,
@@ -2502,6 +4117,7 @@ void EffectRackView::rebuildTabs() {
   main->setVerticalZoom(verticalZoom_);
   main->setTimeline(originX_, pixelsPerTick_, scrollX_);
   stack_->addWidget(main);
+  main->setNodeEditHandler(editHandler_);
   pages_.push_back(main);
 
   // PAGE 1 IS "Tempo": dedicated full-height tempo envelope tab.
@@ -2515,6 +4131,7 @@ void EffectRackView::rebuildTabs() {
   tempoPage->setVerticalZoom(verticalZoom_);
   tempoPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
   stack_->addWidget(tempoPage);
+  tempoPage->setNodeEditHandler(editHandler_);
   pages_.push_back(tempoPage);
 
   // PAGE 2 IS "Markers": dedicated timeline markers tab.
@@ -2528,6 +4145,7 @@ void EffectRackView::rebuildTabs() {
   markerPage->setVerticalZoom(verticalZoom_);
   markerPage->setTimeline(originX_, pixelsPerTick_, scrollX_);
   stack_->addWidget(markerPage);
+  markerPage->setNodeEditHandler(editHandler_);
   pages_.push_back(markerPage);
 
   // AND ONE TAB PER INSERTED EFFECT, beside Main, Tempo and Markers, in the order the shell gave.
@@ -2543,7 +4161,13 @@ void EffectRackView::rebuildTabs() {
     page->setVerticalZoom(verticalZoom_);
     page->setTimeline(originX_, pixelsPerTick_, scrollX_);
     stack_->addWidget(page);
+    page->setNodeEditHandler(editHandler_);
     pages_.push_back(page);
+  }
+
+  // EVERY page gets the current program names (a tab opened later must have them too).
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setProgramLabels(programLabels_);
   }
 
   const int index = std::clamp(keep, 0, std::max(0, tabs_->count() - 1));
@@ -2605,6 +4229,11 @@ int EffectRackView::pageBandHeight(int index) const {
     return 0;
   }
   return pages_[static_cast<std::size_t>(index)]->levelBandHeightForCheck();
+}
+
+LaneCanvas* EffectRackView::pageAt(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size())) return nullptr;
+  return pages_[static_cast<std::size_t>(index)];
 }
 
 void EffectRackView::selectTab(int index) {

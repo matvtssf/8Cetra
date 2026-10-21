@@ -828,6 +828,14 @@ class MainWindow : public QMainWindow {
   void undoEdit();
   void redoEdit();
   void applyModelChange(const char* label);
+  // THE EFFECT RACK'S NODE EDITS (2026-10-20): one call for a move, a delete or an operand write from a rack
+  // page. It resolves the request's source offsets against the MODEL sequence (the rack pages are built from
+  // the loop-expanded view), applies the core's control-event primitive, and commits through
+  // `applyModelChange` so undo and the Player rebuild happen exactly as for every other edit.
+  bool applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit);
+  // The same as above, for a LENGTH-CHANGING edit: the shifts record how every later byte moved, and they have
+  // to travel with the undo state or a later export reads preserved source bytes from the wrong address.
+  void applyModelChange(const char* label, std::vector<akseq::edit::Shift> shifts);
   void refreshEditActions();
   // The import/export operations behind the HUD buttons. Each is one call into `io_dialogs`, which owns
   // the file dialog and the core invocation; these only decide what to pass and what to report.

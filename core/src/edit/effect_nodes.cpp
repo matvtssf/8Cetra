@@ -122,6 +122,22 @@ constexpr EffectNodeInfo kInfos[] = {
     {EffectNodeKind::AdsrReleaseMode, EffectNodeSink::Adsr, "effect.node.adsrReleaseMode.name",
      "effect.node.adsrReleaseMode.explain", NodeLaw::Inferred,
      "docs/77 §2 (0xBF release mode 3/7)", 0xBF, "AdsrReleaseMode", false, 7},
+    // THE CROSSFADE / OVERLAY LAYER. 0xF4's two operands are PROGRAM NUMBERS (primary voice, overlay voice) - the
+    // articulation each set of notes plays - so a user can pick the sample behind the repeated hardware channels.
+    // The event semantics are the Player's own OverlayOn/Balance/Fade cues (player.cpp), a code reading, hence
+    // INFERRED. Values are 0..127 (program numbers / balance); 0xF5 carries none.
+    {EffectNodeKind::CrossfadeArm, EffectNodeSink::Crossfade, "effect.node.crossfadeArm.name",
+     "effect.node.crossfadeArm.explain", NodeLaw::Inferred,
+     "docs/77 §1 (0xF4); player.cpp OverlayOn (two program operands)", 0xF4, "OverlayVoiceOn", false, 127},
+    {EffectNodeKind::CrossfadeOff, EffectNodeSink::Crossfade, "effect.node.crossfadeOff.name",
+     "effect.node.crossfadeOff.explain", NodeLaw::Inferred, "docs/77 §1 (0xF5)", 0xF5, "OverlayVoiceOff",
+     false, 0},
+    {EffectNodeKind::CrossfadeBalance, EffectNodeSink::Crossfade, "effect.node.crossfadeBalance.name",
+     "effect.node.crossfadeBalance.explain", NodeLaw::Inferred, "docs/77 §1 (0xF6)", 0xF6,
+     "OverlayVoiceBalance", false, 127},
+    {EffectNodeKind::CrossfadeBalanceFade, EffectNodeSink::Crossfade,
+     "effect.node.crossfadeBalanceFade.name", "effect.node.crossfadeBalanceFade.explain",
+     NodeLaw::Inferred, "docs/77 §1 (0xF7)", 0xF7, "OverlayVoiceBalanceFade", false, 127},
 };
 
 }  // namespace
@@ -152,7 +168,7 @@ bool tabHasEffectNodes(EffectKind kind) noexcept {
   // drawn with an empty glyph layer as though the song had no nodes.
   return kind == EffectKind::Pan || kind == EffectKind::TremoloDepth ||
          kind == EffectKind::VibratoDepth || kind == EffectKind::PitchWheel ||
-         kind == EffectKind::Adsr;
+         kind == EffectKind::Adsr || kind == EffectKind::Crossfade;
 }
 
 namespace {
@@ -805,6 +821,111 @@ void extractAdsr(const Sequence& sequence, std::uint8_t track, std::vector<Effec
   (void)lastTick;
 }
 
+// The CROSSFADE sink: the overlay voice's two programs and the balance that fades between them. The balance
+// events (0xF6 set, 0xF7 fade) are one lane; the pair rule is the same as every other ramp - a 0xF7 is ONE event
+// with a start node (the balance in force, owning the length) and a landing node (owning the target), and an
+// interrupting balance event cuts the landing instead of drawing a destination that never happened.
+void extractCrossfade(const Sequence& sequence, std::uint8_t track, std::vector<EffectNode>& nodes) {
+  int balance = 64;  // the model's default balance
+  std::int32_t lastTick = 0;
+  struct Fade {
+    bool active = false;
+    std::size_t landingIndex = 0;
+    std::int32_t startTick = 0;
+    int from = 64;
+    std::int32_t landTick = 0;
+    int target = 64;
+  };
+  Fade fade;
+  std::size_t lastArmIndex = static_cast<std::size_t>(-1);
+  const auto pushNode = [&nodes](EffectNodeKind kind, NodeShape shape, std::int32_t tick,
+                                 std::uint32_t offset, int value) -> EffectNode& {
+    EffectNode node;
+    node.kind = kind;
+    node.sink = EffectNodeSink::Crossfade;
+    node.shape = shape;
+    node.tick = tick;
+    node.offset = offset;
+    node.value = value;
+    nodes.push_back(node);
+    return nodes.back();
+  };
+  const auto cutFade = [&](std::int32_t tick) {
+    if (!fade.active) return;
+    fade.active = false;
+    if (tick >= fade.landTick) return;
+    EffectNode& landing = nodes[fade.landingIndex];
+    const double fraction = fade.landTick > fade.startTick
+                                ? std::clamp(static_cast<double>(tick - fade.startTick) /
+                                                 static_cast<double>(fade.landTick - fade.startTick),
+                                             0.0, 1.0)
+                                : 1.0;
+    landing.tick = tick;
+    landing.value = fade.from + static_cast<int>(std::lround((fade.target - fade.from) * fraction));
+    landing.shape = NodeShape::Cut;
+    landing.readOnly = true;
+  };
+  for (const Event& e : sequence.tracks[track].events) {
+    lastTick = std::max(lastTick, e.tick);
+    switch (e.opcode) {
+      case 0xF4: {  // overlay on: primary program, overlay program
+        EffectNode& arm = pushNode(EffectNodeKind::CrossfadeArm, NodeShape::Arm, e.tick, e.offset,
+                                   static_cast<int>(e.raw[0]) & 0x7F);
+        arm.secondValue = static_cast<int>(e.raw[1]) & 0x7F;
+        arm.regionEndTick = e.tick;
+        arm.regionStillOn = true;
+        lastArmIndex = nodes.size() - 1;
+        break;
+      }
+      case 0xF5: {  // overlay off
+        cutFade(e.tick);
+        pushNode(EffectNodeKind::CrossfadeOff, NodeShape::Off, e.tick, e.offset, 0);
+        if (lastArmIndex != static_cast<std::size_t>(-1)) {
+          nodes[lastArmIndex].regionEndTick = e.tick;
+          nodes[lastArmIndex].regionStillOn = false;
+          lastArmIndex = static_cast<std::size_t>(-1);
+        }
+        break;
+      }
+      case 0xF6:  // balance set
+        cutFade(e.tick);
+        balance = static_cast<int>(e.raw[0]) & 0x7F;
+        pushNode(EffectNodeKind::CrossfadeBalance, NodeShape::Set, e.tick, e.offset, balance);
+        break;
+      case 0xF7: {  // balance fade: length, target
+        cutFade(e.tick);
+        const int target = static_cast<int>(e.raw[1]) & 0x7F;
+        const std::int32_t length = e.raw[0] == 0 ? 256 : static_cast<std::int32_t>(e.raw[0]);
+        const NodeShape shape = target > balance ? NodeShape::RampUp
+                                : target < balance ? NodeShape::RampDown
+                                                   : NodeShape::RampFlat;
+        EffectNode& start = pushNode(EffectNodeKind::CrossfadeBalanceFade, shape, e.tick, e.offset, balance);
+        start.target = target;
+        start.lengthTicks = length;
+        EffectNode& landing = pushNode(EffectNodeKind::CrossfadeBalanceFade, NodeShape::Step,
+                                       e.tick + length, e.offset, target);
+        landing.rampEnd = true;
+        landing.target = target;
+        landing.lengthTicks = length;
+        fade.active = true;
+        fade.landingIndex = nodes.size() - 1;
+        fade.startTick = e.tick;
+        fade.from = balance;
+        fade.landTick = e.tick + length;
+        fade.target = target;
+        balance = target;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (lastArmIndex != static_cast<std::size_t>(-1)) {
+    nodes[lastArmIndex].regionEndTick = lastTick;
+    nodes[lastArmIndex].regionStillOn = true;
+  }
+}
+
 }  // namespace
 
 std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track, EffectKind tabKind) {
@@ -815,6 +936,7 @@ std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track
   if (tabKind == EffectKind::VibratoDepth) extractVibrato(sequence, track, nodes);
   if (tabKind == EffectKind::PitchWheel) extractPitch(sequence, track, nodes);
   if (tabKind == EffectKind::Adsr) extractAdsr(sequence, track, nodes);
+  if (tabKind == EffectKind::Crossfade) extractCrossfade(sequence, track, nodes);
   std::stable_sort(nodes.begin(), nodes.end(),
                    [](const EffectNode& a, const EffectNode& b) { return a.tick < b.tick; });
   return nodes;
@@ -825,6 +947,11 @@ LevelExportOutcome effectNodeExportOutcome(EffectNodeKind kind, LevelTargetFamil
   if (kind == EffectNodeKind::PitchReset) return LevelExportOutcome::DerivedOnly;
   if (family == LevelTargetFamily::Nes) return LevelExportOutcome::Dropped;
   const EffectNodeInfo& info = effectNodeInfo(kind);
+  if (info.sink == EffectNodeSink::Crossfade && family != LevelTargetFamily::PlayStation) {
+    // The 0xF4/0xF6/0xF7 overlay layer is the PS1 driver's own: no SNES writer in this build expresses a second
+    // chip voice's program and balance, so those targets drop the events rather than pretending to convert them.
+    return LevelExportOutcome::Dropped;
+  }
   const bool panLfo = info.sink == EffectNodeSink::PanLfo;
   const bool adsr = info.sink == EffectNodeSink::Adsr;
   // NOT EVERY ADSR KIND CONVERTS, EVEN ON THE SNES DRIVERS THAT HAVE THE FAMILY (review 2026-10-20). The

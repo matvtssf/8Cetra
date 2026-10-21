@@ -363,11 +363,54 @@ int main() {
           "the packed command names its own opcode");
   }
 
+  // ---- CROSSFADE: the overlay layer's typed nodes -------------------------------------------------------
+  //
+  // 0xF4 carries TWO program numbers (primary voice, overlay voice) - the samples the repeated notes play - and
+  // 0xF6/0xF7 are the balance set and the balance fade whose start/landing are one event.
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xF4, 0, 0x10, 2, 18, 48));   // primary 18, overlay 48
+    seq.tracks[0].events.push_back(control(0xF6, 48, 0x11, 1, 64, 0));   // balance set to 64
+    seq.tracks[0].events.push_back(control(0xF7, 96, 0x12, 2, 24, 100)); // fade: length 24, target 100
+    seq.tracks[0].events.push_back(control(0xF5, 192, 0x13, 0, 0, 0));   // overlay off
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::Crossfade);
+    check(nodes.size() == 5, "crossfade: arm, balance, fade start, fade landing, off - five nodes");
+    const EffectNode* arm = findNode(nodes, EffectNodeKind::CrossfadeArm, 0);
+    check(arm != nullptr && arm->value == 18 && arm->secondValue == 48 && arm->shape == NodeShape::Arm,
+          "0xF4 is an arm node carrying BOTH programs (primary 18, overlay 48)");
+    check(arm != nullptr && arm->regionEndTick == 192 && !arm->regionStillOn,
+          "the overlay region ends at the 0xF5 that closes it");
+    const EffectNode* balance = findNode(nodes, EffectNodeKind::CrossfadeBalance, 48);
+    check(balance != nullptr && balance->value == 64 && balance->shape == NodeShape::Set,
+          "0xF6 is a balance set node");
+    const EffectNode* start = findNode(nodes, EffectNodeKind::CrossfadeBalanceFade, 96);
+    check(start != nullptr && start->value == 64 && start->target == 100 && start->lengthTicks == 24 &&
+              start->shape == NodeShape::RampUp && !start->rampEnd,
+          "the 0xF7 start node owns the length (24) and the balance in force (64)");
+    const auto landing = std::find_if(nodes.begin(), nodes.end(), [](const EffectNode& node) {
+      return node.kind == EffectNodeKind::CrossfadeBalanceFade && node.rampEnd;
+    });
+    check(landing != nodes.end() && landing->tick == 120 && landing->value == 100 && landing->offset == 0x12,
+          "the landing is the SAME event's second glyph: same offset, tick = start + length, value = target");
+    check(findNode(nodes, EffectNodeKind::CrossfadeOff, 192) != nullptr, "0xF5 is an off node");
+    check(akseq::edit::tabHasEffectNodes(EffectKind::Crossfade),
+          "the Crossfade tab has typed nodes, so its nodes can be edited like any other tab's");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::CrossfadeArm).opcode == 0xF4 &&
+              akseq::edit::effectNodeInfo(EffectNodeKind::CrossfadeArm).valueMax == 127,
+          "the arm row names 0xF4 and a 0..127 program range");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::CrossfadeArm, LevelTargetFamily::PlayStation) ==
+              LevelExportOutcome::Native,
+          "the overlay layer is native on the PlayStation target");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::CrossfadeArm, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Dropped,
+          "no SNES writer in this build expresses a second chip voice, so the overlay row is dropped by name");
+  }
+
   // ---- The registry: keys (not words), law status, opcodes ----------------------------------------------
   {
     const auto infos = akseq::edit::effectNodeInfos();
-    check(infos.size() == 27,
-          "five Pan, four Tremolo, four Vibrato, four Pitch and ten ADSR registry rows");
+    check(infos.size() == 31,
+          "five Pan, four Tremolo, four Vibrato, four Pitch, ten ADSR and four Crossfade registry rows");
     bool allNamesResolve = true;
     bool allExplainsResolve = true;
     for (const auto& info : infos) {

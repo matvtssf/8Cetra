@@ -119,6 +119,7 @@ status.snapmode.measure = measure
 #. reorder half a sentence.
 status.insert.refused = cannot insert: {detail}
 status.delete.refused = cannot delete: {detail}
+status.nodeedit.refused = could not edit the effect node: {detail}
 status.move.refused = cannot move: {detail}
 status.tempo.refused = cannot set the tempo: {detail}
 status.meter.refused = cannot change the meter: {detail}
@@ -1044,6 +1045,9 @@ undo.label.loopcount = repeat count on track {track}: x{before} -> x{after}
 #. so the undo entry names the type number before and after.
 undo.label.reverb = {effect} preset {before} -> {after}
 undo.label.selected = note selected: track {track} event {event}
+undo.label.rackMove = Move effect node
+undo.label.rackDelete = Delete effect node
+undo.label.rackValue = Set effect node value
 
 # The two ends of a modulation span, appended to status.modulation.applied.
 modulation.state.closed = closed by a matching off event
@@ -1212,6 +1216,63 @@ effect.page.values = t={tick}  value={value}
 effect.page.valuesRange = t={tick}  value={value} (0..{max})
 effect.page.adsrDecaySustain = t={tick}  decay {decay}  sustain {sustain} (0..15 each)
 effect.page.adsrRail = ADSR edits: eight envelope fields, one marker per command. No line joins different fields.
+# --- THE NODE EDITOR's field labels (item 4 of the 2026-10-20 round) ------------------------------
+#. The left column of a per-effect page is a form now: one labelled control per parameter the selected
+#. node carries. These are the labels; the values are the model's own numbers (the format identifiers inside
+#. them are not translated, as everywhere else).
+effect.edit.tick = TICK
+effect.edit.value = VALUE
+effect.edit.target = TARGET
+effect.edit.length = LENGTH
+effect.edit.delay = DELAY
+effect.edit.rate = RATE
+effect.edit.form = FORM
+effect.edit.formPickerTitle = LFO form (rendered from the driver table)
+effect.edit.depth = DEPTH
+effect.edit.range = RANGE
+effect.edit.speed = SPEED
+effect.edit.mode = MODE
+effect.edit.decay = DECAY
+effect.edit.sustain = SUSTAIN
+effect.edit.landing = (landing)
+effect.edit.from = FROM
+effect.edit.to = TO
+effect.edit.direction = DIRECTION
+effect.edit.rate100 = RATE / 100t
+effect.edit.programPrimary = PRIMARY PROGRAM
+effect.edit.adsrAttack = Attack rate
+effect.edit.adsrDecay = Decay rate
+effect.edit.adsrSustainLevel = Sustain level
+effect.edit.adsrSustainRate = Sustain rate
+effect.edit.adsrRelease = Release rate
+# --- THE ON/OFF EFFECTS' LEFT-PANE DIAGRAM CAPTIONS (2026-10-20) -----------------------------------
+#. Each is one sentence about what the command does, shown beside a schematic of the mechanism.
+effect.switch.slur.name = Slur
+effect.switch.slur.explain = Ties the next note to the one before it: the second note does not re-attack, the two sound as one held note.
+effect.switch.legato.name = Legato
+effect.switch.legato.explain = Joins the notes smoothly: the next note begins without silence between it and the note before it.
+effect.switch.sampleOffset.name = Sample offset
+effect.switch.sampleOffset.explain = Changes which articulation the track plays, and starts it from the loop point so the attack is skipped: the part of the sample before the loop is chopped off.
+effect.switch.sustaining.name = Sustaining
+effect.switch.sustaining.explain = Holds the note instead of letting it decay, so a repeated note keeps sounding for as long as the key is held.
+effect.switch.pitchMod.name = Pitch modulation
+effect.switch.pitchMod.explain = One channel (the carrier) has its pitch moved by another (the modulator): the carrier is heard, the modulator shapes it.
+effect.switch.pitchMod.carrier = Carrier: Track {track} - {sample}
+effect.switch.pitchMod.modulator = Modulator: Track {track} - {sample}
+effect.switch.pitchMod.noModulator = Modulator: none (this is the first channel)
+effect.switch.noise.name = Noise
+effect.switch.noise.explain = Replaces the pitched waveform with the chip's noise generator, for percussion and sound effects.
+effect.switch.reverbDepth.name = Reverb depth
+effect.switch.reverbDepth.explain = Switches the reverb unit on and sets how deep the track is sent into it; the echoes are the decay of that send.
+effect.edit.programOverlay = OVERLAY PROGRAM
+effect.node.crossfadeArm.name = Crossfade (overlay voice on)
+effect.node.crossfadeArm.explain = Opens a second chip voice for the track. It carries TWO program numbers: the primary voice's articulation and the overlay voice's - the samples the repeated notes play.
+effect.node.crossfadeOff.name = Crossfade off
+effect.node.crossfadeOff.explain = Closes the overlay voice; the primary voice keeps sounding.
+effect.node.crossfadeBalance.name = Crossfade balance
+effect.node.crossfadeBalance.explain = Sets the balance between the primary and overlay voices, 0..127.
+effect.node.crossfadeBalanceFade.name = Crossfade balance fade
+effect.node.crossfadeBalanceFade.explain = Moves the balance from its current value to a target over a length in ticks; the start owns the length, the landing owns the target.
 effect.page.ramp = aimed at {target} over {length} ticks
 effect.page.cutRun = cancelled after {elapsed} of {length} ticks
 effect.page.arm = region t{start}-{end}

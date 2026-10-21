@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace akseq::edit {
@@ -1461,6 +1463,195 @@ Result<NoteChange> setNoteKeyAcrossOctaves(Sequence& seq, std::size_t track, std
   events[moved].key = newKey;
   change.after = events[moved].opcode;
   return Result<NoteChange>{change, Error{}};
+}
+
+// ---------------------------------------------------------------------------
+// The effect rack's control-event edits (2026-10-20)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::size_t indexOfOffset(const Track& track, std::uint32_t offset) {
+  for (std::size_t i = 0; i < track.events.size(); ++i) {
+    if (track.events[i].offset == offset) return i;
+  }
+  return static_cast<std::size_t>(-1);
+}
+
+// The decoder's own convenience fields, so a consumer that reads `operand` after an edit sees what a fresh
+// decode of the same bytes would see (akao_seq.cpp 352-366).
+void refreshOperandConvenience(Event& e) {
+  if (e.operandBytes == 0) {
+    e.operand = 0;
+    e.signedOperand = 0;
+  } else if (e.operandBytes == 1) {
+    e.operand = e.raw[0];
+    e.signedOperand = static_cast<std::int8_t>(e.raw[0]);
+  } else if (e.operandBytes == 2) {
+    const std::uint16_t v = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+    e.operand = v;
+    e.signedOperand = static_cast<std::int16_t>(v);
+  } else {
+    e.operand = e.raw[0];
+    e.signedOperand = static_cast<std::int16_t>(e.raw[1] | (e.raw[2] << 8));
+  }
+}
+
+// Every tick a CONTROL event can legally occupy in this track: tick 0, the start of each timed (note/tie/
+// rest) event, and the track's last tick. A control event sits at a boundary because the clock only moves on
+// a timed byte; there is no mid-note control event in a delta stream without a tie.
+std::vector<std::int32_t> controlBoundaries(const Track& track) {
+  std::vector<std::int32_t> ticks;
+  ticks.push_back(0);
+  for (const Event& e : track.events) {
+    if (isTimedEvent(e)) ticks.push_back(e.tick);
+  }
+  ticks.push_back(std::max<std::int32_t>(track.endTick, 0));
+  std::sort(ticks.begin(), ticks.end());
+  ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
+  return ticks;
+}
+
+Result<ControlEventEdit> controlEditError(Code code, std::string detail) {
+  return Result<ControlEventEdit>{ControlEventEdit{}, Error{code, std::move(detail)}};
+}
+
+}  // namespace
+
+Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track, std::uint32_t offset,
+                                                std::int32_t newTick) {
+  if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "moveControlEvent: no such track");
+  Track& t = seq.tracks[track];
+  const std::size_t index = indexOfOffset(t, offset);
+  if (index == static_cast<std::size_t>(-1)) {
+    return controlEditError(Code::UnsupportedValue, "moveControlEvent: no event at that offset");
+  }
+  if (t.events[index].category != Category::Control) {
+    return controlEditError(Code::UnsupportedValue,
+                            "moveControlEvent: only a control event can be moved this way");
+  }
+
+  ControlEventEdit edit;
+  edit.track = track;
+  edit.offset = offset;
+  edit.tickBefore = t.events[index].tick;
+  edit.requestedTick = newTick;
+  edit.bytes = 1 + t.events[index].operandBytes;
+
+  // SNAP to the nearest boundary. A tie goes to the EARLIER one: when the user aims half-way between two
+  // notes, the node moves less, which is the side that does not surprise.
+  const std::vector<std::int32_t> boundaries = controlBoundaries(t);
+  std::int32_t snapped = boundaries.front();
+  std::int64_t bestDistance = -1;
+  for (const std::int32_t candidate : boundaries) {
+    const std::int64_t distance = std::llabs(static_cast<std::int64_t>(candidate) - newTick);
+    if (bestDistance < 0 || distance < bestDistance ||
+        (distance == bestDistance && candidate < snapped)) {
+      bestDistance = distance;
+      snapped = candidate;
+    }
+  }
+  edit.tickAfter = snapped;
+
+  if (snapped == edit.tickBefore) return Result<ControlEventEdit>{edit, Error{}};
+
+  const Event moved = t.events[index];
+  t.events.erase(t.events.begin() + static_cast<std::ptrdiff_t>(index));
+
+  // BEFORE the first timed event at the target tick (a control written at a note's tick precedes the note, so
+  // it is applied to the voice the note starts), and after any same-tick controls that are already there.
+  std::size_t insertAt = t.events.size();
+  for (std::size_t i = 0; i < t.events.size(); ++i) {
+    if (t.events[i].tick > snapped || (t.events[i].tick == snapped && isTimedEvent(t.events[i]))) {
+      insertAt = i;
+      break;
+    }
+  }
+  Event placed = moved;
+  placed.tick = snapped;
+  t.events.insert(t.events.begin() + static_cast<std::ptrdiff_t>(insertAt), placed);
+  return Result<ControlEventEdit>{edit, Error{}};
+}
+
+Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track, std::uint32_t offset,
+                                            std::vector<Shift>* shifts) {
+  if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "deleteControlEvent: no such track");
+  Track& t = seq.tracks[track];
+  const std::size_t index = indexOfOffset(t, offset);
+  if (index == static_cast<std::size_t>(-1)) {
+    return controlEditError(Code::UnsupportedValue, "deleteControlEvent: no event at that offset");
+  }
+  const Event& victim = t.events[index];
+  if (victim.category != Category::Control) {
+    return controlEditError(Code::UnsupportedValue,
+                            "deleteControlEvent: only a control event can be removed this way");
+  }
+  const int width = 1 + victim.operandBytes;
+
+  // A BRANCH THAT TARGETS THE REMOVED BYTES would point at whatever slid into their place. Refuse and name
+  // it, exactly as deleteNote does, rather than retargeting someone's jump.
+  for (const Track& other : seq.tracks) {
+    for (const Event& e : other.events) {
+      if (e.category != Category::Loop && e.category != Category::Jump) continue;
+      if (e.target >= offset && e.target < offset + static_cast<std::uint32_t>(width)) {
+        return controlEditError(Code::UnsupportedValue,
+                                "deleteControlEvent: an event branches into the bytes being removed (0x" +
+                                    std::to_string(offset) + ")");
+      }
+    }
+  }
+
+  if (!shiftFrom(seq, offset, -width)) {
+    return controlEditError(Code::CorruptHeader, "deleteControlEvent: size underflow");
+  }
+  // `t` is a reference INTO seq.tracks, and shiftFrom only edits fields, never the track vector, so it is
+  // still valid here. The event vector is erased after the shift so the stored offsets are already moved.
+  t.events.erase(t.events.begin() + static_cast<std::ptrdiff_t>(index));
+  if (shifts != nullptr) shifts->push_back(Shift{offset, -width});
+
+  ControlEventEdit edit;
+  edit.track = track;
+  edit.offset = offset;
+  edit.tickBefore = victim.tick;
+  edit.tickAfter = victim.tick;
+  edit.requestedTick = victim.tick;
+  edit.deleted = true;
+  edit.bytes = width;
+  return Result<ControlEventEdit>{edit, Error{}};
+}
+
+Result<ControlEventEdit> setControlEventOperand(Sequence& seq, std::size_t track, std::uint32_t offset,
+                                                int operandIndex, int value) {
+  if (track >= seq.tracks.size()) return controlEditError(Code::TrackOutOfRange, "setControlEventOperand: no such track");
+  Track& t = seq.tracks[track];
+  const std::size_t index = indexOfOffset(t, offset);
+  if (index == static_cast<std::size_t>(-1)) {
+    return controlEditError(Code::UnsupportedValue, "setControlEventOperand: no event at that offset");
+  }
+  Event& e = t.events[index];
+  if (e.category != Category::Control) {
+    return controlEditError(Code::UnsupportedValue,
+                            "setControlEventOperand: only a control event has an operand to set");
+  }
+  if (operandIndex < 0 || operandIndex >= static_cast<int>(e.operandBytes)) {
+    return controlEditError(Code::UnsupportedValue,
+                            "setControlEventOperand: operand " + std::to_string(operandIndex) +
+                                " does not exist on a " + std::to_string(e.operandBytes) + "-byte event");
+  }
+  if (value < 0 || value > 255) {
+    return controlEditError(Code::UnsupportedValue, "setControlEventOperand: value outside one byte");
+  }
+  e.raw[static_cast<std::size_t>(operandIndex)] = static_cast<std::uint8_t>(value);
+  refreshOperandConvenience(e);
+
+  ControlEventEdit edit;
+  edit.track = track;
+  edit.offset = offset;
+  edit.tickBefore = e.tick;
+  edit.tickAfter = e.tick;
+  edit.requestedTick = e.tick;
+  edit.bytes = 1 + e.operandBytes;
+  return Result<ControlEventEdit>{edit, Error{}};
 }
 
 }  // namespace akseq::edit

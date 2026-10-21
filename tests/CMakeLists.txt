@@ -223,6 +223,13 @@ add_executable(effect_nodes effect_nodes.cpp)
 target_link_libraries(effect_nodes PRIVATE akseq_core)
 target_compile_options(effect_nodes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME effect_nodes COMMAND effect_nodes)
+
+# THE EFFECT RACK'S NODE EDITS (2026-10-20): moving a control event to a note boundary, deleting one (a
+# length-changing edit with shifts and a branch-target refusal), and setting one operand byte. Fixture-free.
+add_executable(effect_edit effect_edit.cpp)
+target_link_libraries(effect_edit PRIVATE akseq_core)
+target_compile_options(effect_edit PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME effect_edit COMMAND effect_edit)
 # One render() call across a counted loop's end (CORE-05). TIMEOUT turns the old code's non-returning
 # wrap into a failure instead of a hung suite.
 add_executable(loop_render loop_render.cpp)

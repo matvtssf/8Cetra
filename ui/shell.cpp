@@ -7,6 +7,7 @@
 #include "icons.h"
 #include "insert_dialogs.h"
 #include "instrument_destinations_dialog.h"
+#include "lfo_picker.h"  // kLfoFormCount: the form picker's entry count, asserted by --selftest-ui
 #include "new_song_dialog.h"
 #include "reverb_dialog.h"
 #include "song_list_dialog.h"
@@ -2337,6 +2338,12 @@ void MainWindow::buildUi() {
   // INSERTED. It takes the splitter's third slot, which is where the bare lanes pane used to be.
   rack_ = new EffectRackView(verticalSplit_);
   rack_->setTheme(theme_);
+  // THE RACK'S NODE GESTURES (2026-10-20): drag to move, right-click to delete and the left-pane editor's
+  // fields all arrive here as one request. The rack reports byte OFFSETS from the loop-expanded view it draws;
+  // `applyRackNodeEdit` resolves them against the model and commits undo.
+  rack_->setNodeEditHandler([this](const akseq::ui::RackNodeEdit& edit) {
+    return applyRackNodeEdit(edit);
+  });
   // THE ZOOM CONTROLS GO THROUGH THE ONE AXIS, not through a second scale of the rack's own. A zoom that
   // changed only the rack's drawing would make the three panes disagree about where a bar line is.
   connect(arrangement_, &ArrangementView::horizontalZoomRequested, this, [this](double factor) {
@@ -4902,6 +4909,10 @@ void MainWindow::refreshSongPanel() {
 }
 
 void MainWindow::applyModelChange(const char* label) {
+  applyModelChange(label, {});
+}
+
+void MainWindow::applyModelChange(const char* label, std::vector<akseq::edit::Shift> shifts) {
   // THE ORDER HERE IS THE WHOLE POINT, and it is the Win32 shell's order because each step was a bug
   // there first: note where playback was, snapshot state into undo, rebuild the Player (which stops
   // the device), then restore the position and resume. Rebuilding without restoring is what made
@@ -4909,7 +4920,7 @@ void MainWindow::applyModelChange(const char* label) {
   const bool wasPlaying = playback_.isPlaying();
   const std::int32_t resumeTick = playback_.currentTick();
 
-  undo_.commit(seq_, label);
+  undo_.commit(seq_, std::move(shifts), label);
 
   // `Sequence::noteCount` is filled in at DECODE time and no edit routine maintains it, so after a
   // delete it still reports the pre-edit figure. The core does not recompute anything from it, but the
@@ -4987,6 +4998,61 @@ void MainWindow::applyModelChange(const char* label) {
   refreshModelViewsForEdit();
 
   statusBar()->showMessage(QString::fromUtf8(label));
+}
+
+bool MainWindow::applyRackNodeEdit(const akseq::ui::RackNodeEdit& edit) {
+  using akseq::ui::RackNodeEdit;
+  const auto refuse = [this](const QString& detail) {
+    statusBar()->showMessage(uiText("status.nodeedit.refused", {{"detail", detail.toStdString()}}));
+    return false;
+  };
+  if (edit.offsets.empty()) return refuse(QStringLiteral("no node"));
+  if (edit.track < 0 || edit.track >= static_cast<int>(seq_.tracks.size())) {
+    return refuse(QStringLiteral("no such track"));
+  }
+  const auto track = static_cast<std::size_t>(edit.track);
+  std::vector<akseq::edit::Shift> shifts;
+  bool ok = false;
+  const char* labelKey = "undo.label.rackMove";
+  switch (edit.action) {
+    case RackNodeEdit::Action::Move: {
+      auto result = akseq::edit::moveControlEventToTick(seq_, track, edit.offsets.front(), edit.targetTick);
+      ok = result.ok();
+      if (ok && result.value.tickAfter == result.value.tickBefore) {
+        // The shell's own snap put the event back where it already was. That is a successful gesture with no
+        // model change, and it must not add an undo entry the user cannot explain.
+        return true;
+      }
+      labelKey = "undo.label.rackMove";
+      break;
+    }
+    case RackNodeEdit::Action::Delete: {
+      // DESCENDING OFFSETS: a combined Volume point owns two events, and deleting the lower one first would
+      // move the higher one's byte, so the second offset would no longer name anything.
+      std::vector<std::uint32_t> offsets = edit.offsets;
+      std::sort(offsets.begin(), offsets.end(), [](std::uint32_t a, std::uint32_t b) { return a > b; });
+      for (const std::uint32_t offset : offsets) {
+        auto result = akseq::edit::deleteControlEvent(seq_, track, offset, &shifts);
+        if (!result.ok()) {
+          ok = false;
+          break;
+        }
+        ok = true;
+      }
+      labelKey = "undo.label.rackDelete";
+      break;
+    }
+    case RackNodeEdit::Action::SetOperand: {
+      auto result = akseq::edit::setControlEventOperand(seq_, track, edit.offsets.front(), edit.operand,
+                                                        edit.value);
+      ok = result.ok();
+      labelKey = "undo.label.rackValue";
+      break;
+    }
+  }
+  if (!ok) return refuse(QStringLiteral("the model refused the edit"));
+  applyModelChange(uiText(labelKey).toStdString().c_str(), std::move(shifts));
+  return true;
 }
 
 void MainWindow::refreshEditActions() {
@@ -17866,6 +17932,17 @@ std::vector<std::string> MainWindow::trackNameReport() const {
 // the off event would be a tab that cannot be clicked.
 void MainWindow::refreshEffectRack() {
   if (rack_ == nullptr) return;
+  // THE PROGRAM NAMES the crossfade editor offers: a 0xF4 carries PROGRAM NUMBERS, and picking "the sample the
+  // repeated notes play" is picking one of the loaded bank's articulations by name. Pushed here because this runs
+  // after every load/bank/track change; an unnamed index falls back to its number in the editor.
+  {
+    QStringList names;
+    names.reserve(128);
+    for (int program = 0; program < 128; ++program) {
+      names << QString::fromStdString(instrumentNames_.find(program));
+    }
+    rack_->setProgramLabels(names);
+  }
   const int track = selectedTrack();
   if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) {
     rack_->setTabs({});
@@ -19239,7 +19316,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
         return std::atoi(report.mid(at + key.size()).toStdString().c_str());
       };
       const int pageNodes = field("nodes");
-      const int paneChars = field("paneChars");
+      const int editorFields = field("editorFields");
       // The Volume report has no modelNodes field (docs/91's report predates that idea); its counts ARE the
       // page's classification, so a positive node count plus a rendered story is the readback this check needs.
       const bool classified = pageNodes > 0;
@@ -19249,8 +19326,8 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     report.toStdString().c_str(), values.left(70).toStdString().c_str());
       out.push_back(line);
       out.push_back(std::string("effect rack volume nodes: ") +
-                    (classified && readback && paneChars > 40 ? "PASS" : "FAIL") +
-                    ": the Volume page classifies one typed node per point and explains the selected one");
+                    (classified && readback && editorFields > 0 ? "PASS" : "FAIL") +
+                    ": the Volume page classifies one typed node per point and offers the selected node's editable fields");
     }
   }
 
@@ -19282,7 +19359,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
       const int steps = field("steps");
       const int offs = field("offs");
       const int cuts = field("cuts");
-      const int paneChars = field("paneChars");
+      const int editorFields = field("editorFields");
       const int modelNodes = field("modelNodes");
       const bool accounts = pageNodes > 0 && sets + ramps + arms + steps + offs + cuts == pageNodes;
       const bool readback = !report.isEmpty() && report.startsWith(QStringLiteral("nodes=")) &&
@@ -19293,8 +19370,8 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     values.left(60).toStdString().c_str());
       out.push_back(line);
       out.push_back(std::string("effect rack pan nodes: ") +
-                    (accounts && readback && paneChars > 40 ? "PASS" : "FAIL") +
-                    ": the Pan page shows typed pan/panbrello nodes, cuts included, and explains the selected one");
+                    (accounts && readback && editorFields > 0 ? "PASS" : "FAIL") +
+                    ": the Pan page shows typed pan/panbrello nodes, cuts included, and offers the selected node's editable fields");
     }
   }
   // THE TREMOLO PAGE'S TYPED NODES (docs/93, increment 3 of 5). Same readback contract as Pan: the page's own
@@ -19324,7 +19401,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
       const int steps = field("steps");
       const int offs = field("offs");
       const int cuts = field("cuts");
-      const int paneChars = field("paneChars");
+      const int editorFields = field("editorFields");
       const int modelNodes = field("modelNodes");
       const bool accounts = pageNodes > 0 && sets + ramps + arms + steps + offs + cuts == pageNodes;
       const bool readback = !report.isEmpty() && report.startsWith(QStringLiteral("nodes=")) &&
@@ -19335,8 +19412,8 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     values.left(60).toStdString().c_str());
       out.push_back(line);
       out.push_back(std::string("effect rack tremolo nodes: ") +
-                    (accounts && readback && paneChars > 40 ? "PASS" : "FAIL") +
-                    ": the Tremolo page shows typed arm/depth/slide/off nodes and explains the selected one");
+                    (accounts && readback && editorFields > 0 ? "PASS" : "FAIL") +
+                    ": the Tremolo page shows typed arm/depth/slide/off nodes and offers the selected node's editable fields");
     }
   }
   // THE PAN LFO IS A NODE ON THE PAN TAB, NOT A TAB (the user, 2026-10-20: "we can amalgamate it into the Pan
@@ -19406,7 +19483,7 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
       const int steps = field("steps");
       const int offs = field("offs");
       const int cuts = field("cuts");
-      const int paneChars = field("paneChars");
+      const int editorFields = field("editorFields");
       const int modelNodes = field("modelNodes");
       const bool accounts = pageNodes > 0 && sets + ramps + arms + steps + offs + cuts == pageNodes;
       const bool readback = !report.isEmpty() && report.startsWith(QStringLiteral("nodes=")) &&
@@ -19416,8 +19493,8 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     report.toStdString().c_str(), values.left(60).toStdString().c_str());
       out.push_back(line);
       out.push_back(std::string("effect rack adsr nodes: ") +
-                    (accounts && readback && paneChars > 40 ? "PASS" : "FAIL") +
-                    ": the ADSR page shows one typed node per envelope command and explains the selected one");
+                    (accounts && readback && editorFields > 0 ? "PASS" : "FAIL") +
+                    ": the ADSR page shows one typed node per envelope command and offers the selected node's editable fields");
     }
   }
   // THE RACK'S VERTICAL ZOOM MUST MOVE THE VIEW, NOT JUST THE SETTING. The user's Pan-tab report - "it's not
@@ -19444,6 +19521,553 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                   ": the rack's vertical zoom changes the per-effect page's painted band and restores it");
   } else {
     out.push_back("effect rack zoom: no per-effect tab on this track - not measured");
+  }
+  // ---- ITEM 5: MAIN IS A SUMMARY OF EVERY IN-USE TAB, WITH THE TEMPO LANE AS ITS TOP ROW -----------------
+  {
+    rack_->selectTab(0);
+    const int insertedCount = static_cast<int>(expectedKinds.size());
+    const int rows = rack_->mainRowCount();
+    const QString labels = rack_->mainRowsReport();
+    const QStringList parts = labels.split(QLatin1Char(','));
+    const bool tempoTop = !parts.isEmpty() && parts.front() == QLatin1String("Tempo");
+    bool everyTab = true;
+    for (std::size_t j = 0; j < expectedKinds.size(); ++j) {
+      everyTab = everyTab && parts.contains(rack_->tabText(3 + static_cast<int>(j)));
+    }
+    std::snprintf(line, sizeof(line),
+                  "effect rack main summary: rows=%d insertedTabs=%d tempoTop=%d labels='%s'", rows,
+                  insertedCount, tempoTop ? 1 : 0, labels.toStdString().c_str());
+    out.push_back(line);
+    out.push_back(std::string("effect rack main summary: ") +
+                  (rows == insertedCount + (tempoTop ? 1 : 0) && tempoTop && everyTab ? "PASS" : "FAIL") +
+                  ": Main stacks one row per in-use tab, with Tempo as the first row (not a pinned band)");
+  }
+  // ---- ITEM 6: A BLANK HEADER BAR EXISTS ABOVE THE PAGES ------------------------------------------------
+  {
+    QWidget* bar = rack_->headerBar();
+    const bool present = bar != nullptr;
+    const bool blank = present && bar->findChildren<QWidget*>().isEmpty();
+    const int barHeight = present ? bar->height() : 0;
+    std::snprintf(line, sizeof(line), "effect rack header: present=%d height=%d empty=%d",
+                  present ? 1 : 0, barHeight, blank ? 1 : 0);
+    out.push_back(line);
+    out.push_back(std::string("effect rack header: ") +
+                  (present && barHeight > 0 && blank ? "PASS" : "FAIL") +
+                  ": a blank header bar sits above the pages (its options are a later round)");
+  }
+  // ---- ITEMS 1/2/4: THE NODE GESTURES THROUGH THE SHIPPING HANDLER ---------------------------------------
+  //
+  // Every call below goes through `EffectRackView`'s edit handler - the same one a drag, a right-click and a
+  // typed field use - so this is a wiring check, not a second implementation: a primitive that works when
+  // called directly is not the same claim as a gesture that is connected to the shell.
+  {
+    int editedTab = -1;
+    QString editor;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      rack_->selectTab(i);
+      const QString report = rack_->selectedNodeEditorReport(i);
+      if (!report.isEmpty()) {
+        editedTab = i;
+        editor = report;
+        break;
+      }
+    }
+    if (editedTab < 0) {
+      out.push_back("effect rack node edit: no per-effect node editor on this track - not measured");
+    } else {
+      const auto parseField = [](const QString& report, const char* id) {
+        const QString key = QString::fromLatin1(id) + QLatin1Char('=');
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        const int end = report.indexOf(QLatin1Char(';'), at);
+        return report.mid(at + key.size(),
+                          end < 0 ? -1 : end - (at + key.size())).toInt();
+      };
+      const auto nodeCountOfReport = [](const QString& report) {
+        const int at = report.indexOf(QLatin1String("nodes="));
+        if (at < 0) return -1;
+        const int end = report.indexOf(QLatin1Char(' '), at);
+        return report.mid(at + 6, end < 0 ? -1 : end - (at + 6)).toInt();
+      };
+      std::snprintf(line, sizeof(line), "effect rack node edit: tab=%d editor='%s'", editedTab,
+                    editor.toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack node edit: ") +
+                    (editor.contains(QLatin1Char('=')) ? "PASS" : "FAIL") +
+                    ": the left pane is a labelled field editor, not an explanation");
+
+      // MOVE (item 1): a node with a TICK control is moved 960 ticks from where it is. The shell snaps to a
+      // note boundary, so the check requires the tick to CHANGE and one undo entry to appear.
+      const int startTick = parseField(editor, "tick");
+      if (startTick >= 0) {
+        const std::size_t depthBefore = undo_.undoDepth();
+        const bool moved = rack_->moveSelectedNodeForCheck(startTick + 960);
+        QCoreApplication::processEvents();
+        rack_->selectTab(editedTab);
+        const int tickAfter = parseField(rack_->selectedNodeEditorReport(editedTab), "tick");
+        const bool changed = tickAfter >= 0 && tickAfter != startTick;
+        const bool depthOk = undo_.undoDepth() == depthBefore + (changed ? 1 : 0);
+        std::snprintf(line, sizeof(line),
+                      "effect rack node move: tab=%d tick %d -> %d undoDepth %zu (moved=%d)",
+                      editedTab, startTick, tickAfter, undo_.undoDepth(), moved ? 1 : 0);
+        out.push_back(line);
+        out.push_back(std::string("effect rack node move: ") +
+                      (moved && changed && depthOk ? "PASS" : "FAIL") +
+                      ": dragging the selected node changes its tick and is one undoable edit");
+        if (changed) {
+          undoEdit();
+          QCoreApplication::processEvents();
+          rack_->selectTab(editedTab);
+        }
+      }
+      // FIELD EDIT (item 4): the first non-tick control is written and undone.
+      QString fieldId;
+      int fieldValue = 0;
+      for (const QString& part : editor.split(QLatin1Char(';'))) {
+        const int eq = part.indexOf(QLatin1Char('='));
+        if (eq <= 0) continue;
+        const QString id = part.left(eq);
+        if (id == QLatin1String("tick")) continue;
+        fieldId = id;
+        fieldValue = part.mid(eq + 1).toInt();
+        break;
+      }
+      if (!fieldId.isEmpty()) {
+        const std::size_t depthBefore = undo_.undoDepth();
+        // Stay inside any field's range: a value of 0 or 127 moves one step toward the middle.
+        const int written = (fieldValue >= 127) ? 120 : fieldValue + 1;
+        const bool set = rack_->setSelectedFieldForCheck(fieldId.toLatin1().constData(), written);
+        QCoreApplication::processEvents();
+        rack_->selectTab(editedTab);
+        const int readBack = parseField(rack_->selectedNodeEditorReport(editedTab), fieldId.toLatin1().constData());
+        const bool depthOk = undo_.undoDepth() == depthBefore + (set ? 1 : 0);
+        std::snprintf(line, sizeof(line),
+                      "effect rack node field: tab=%d field='%s' wrote=%d readBack=%d undoDepth=%zu",
+                      editedTab, fieldId.toLatin1().constData(), written, readBack, undo_.undoDepth());
+        out.push_back(line);
+        out.push_back(std::string("effect rack node field: ") +
+                      (set && readBack == written && depthOk ? "PASS" : "FAIL") +
+                      ": a typed field reaches the event and re-reads from the rebuilt node");
+        if (set) {
+          undoEdit();
+          QCoreApplication::processEvents();
+          rack_->selectTab(editedTab);
+        }
+      }
+      // DELETE (item 2): the selected node is removed and its count goes down by one, then undone.
+      {
+        rack_->selectTab(editedTab);
+        // The Volume page reports its nodes through `pageLevelNodeReport`; every other effect page through
+        // `pageEffectNodeReport`. Take the one this tab actually has rather than guessing by text.
+        const auto pageNodeReport = [&]() {
+          const QString effectReport = rack_->pageEffectNodeReport(editedTab);
+          return effectReport.isEmpty() ? rack_->pageLevelNodeReport(editedTab) : effectReport;
+        };
+        const int before = nodeCountOfReport(pageNodeReport());
+        const std::size_t depthBefore = undo_.undoDepth();
+        const bool deleted = rack_->deleteSelectedNodeForCheck();
+        QCoreApplication::processEvents();
+        rack_->selectTab(editedTab);
+        const int after = nodeCountOfReport(pageNodeReport());
+        const bool depthOk = undo_.undoDepth() == depthBefore + (deleted ? 1 : 0);
+        std::snprintf(line, sizeof(line),
+                      "effect rack node delete: tab=%d nodes %d -> %d undoDepth=%zu (deleted=%d)",
+                      editedTab, before, after, undo_.undoDepth(), deleted ? 1 : 0);
+        out.push_back(line);
+        out.push_back(std::string("effect rack node delete: ") +
+                      (deleted && before > 0 && after == before - 1 && depthOk ? "PASS" : "FAIL") +
+                      ": right-click delete removes the node through the same request and is undoable");
+        if (deleted) {
+          undoEdit();
+          QCoreApplication::processEvents();
+          rack_->selectTab(editedTab);
+        }
+      }
+    }
+  }
+  // ---- THE LFO FORM PICKER (the round's follow-up request) ---------------------------------------------
+  //
+  // "for the LFO dropdown, let's make it a button and a small modal of realtime-rendered modulators in a list
+  // can display with their index numbers in their corner". The FORM field is now a button painting the current
+  // form; its modal lists all sixteen forms rendered from the driver's own table. These checks read the button
+  // back, count what the modal would list, and commit a form through the same edit path the modal uses.
+  {
+    int panTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) == QLatin1String("Pan")) {
+        panTab = i;
+        break;
+      }
+    }
+    bool formMeasured = false;
+    if (panTab >= 0 && rack_->selectFirstFormNodeForCheck(panTab)) {
+      rack_->selectTab(panTab);
+      const auto fieldOf = [](const QString& report, const char* id) {
+        const QString key = QString::fromLatin1(id) + QLatin1Char('=');
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        const int end = report.indexOf(QLatin1Char(';'), at);
+        return report.mid(at + key.size(), end < 0 ? -1 : end - (at + key.size())).toInt();
+      };
+      QString editor = rack_->selectedNodeEditorReport(panTab);
+      const int formValue = fieldOf(editor, "form");
+      if (formValue >= 0) {
+        formMeasured = true;
+        const QString picker = rack_->formPickerReportForCheck(panTab);
+        const bool rendered = picker.contains(QLatin1String("entries=16"));
+        std::snprintf(line, sizeof(line), "effect rack lfo picker: tab=%d form=%d report='%s'", panTab,
+                      formValue, picker.toStdString().c_str());
+        out.push_back(line);
+        out.push_back(std::string("effect rack lfo picker: ") + (rendered ? "PASS" : "FAIL") +
+                      ": the FORM field is a rendered-shape button whose modal lists the driver's 16 forms");
+        // The modal's choice goes through the same request the editor fields use.
+        const int nextForm = (formValue + 1) % akseq::ui::kLfoFormCount;
+        const std::size_t depthBefore = undo_.undoDepth();
+        const bool set = rack_->setSelectedFieldForCheck("form", nextForm);
+        QCoreApplication::processEvents();
+        rack_->selectTab(panTab);
+        const int readBack = fieldOf(rack_->selectedNodeEditorReport(panTab), "form");
+        std::snprintf(line, sizeof(line),
+                      "effect rack lfo picker field: form %d -> %d readBack=%d undoDepth=%zu", formValue,
+                      nextForm, readBack, undo_.undoDepth());
+        out.push_back(line);
+        out.push_back(std::string("effect rack lfo picker field: ") +
+                      (set && readBack == nextForm && undo_.undoDepth() == depthBefore + 1 ? "PASS" : "FAIL") +
+                      ": choosing a form writes the arm's form operand and is one undoable edit");
+        if (set) {
+          undoEdit();
+          QCoreApplication::processEvents();
+          rack_->selectTab(panTab);
+        }
+        // The rendered grid itself, only when a check asks for it: the SAME paint code the modal's cells use.
+        if (qEnvironmentVariableIsSet("AKSEQ_LFO_PICKER_SHOT")) {
+          const QString path = qEnvironmentVariable("AKSEQ_LFO_PICKER_SHOT");
+          const bool wrote = rack_->writeFormGridForCheck(path);
+          out.push_back(std::string("effect rack lfo picker grid: ") + (wrote ? "saved " : "FAILED ") +
+                        path.toStdString());
+        }
+        // The MODAL and the BUTTON, for the round's visual check: same dialog class the press opens, and the
+        // real window with the form node selected.
+        if (qEnvironmentVariableIsSet("AKSEQ_LFO_PICKER_MODAL_SHOT")) {
+          const QString path = qEnvironmentVariable("AKSEQ_LFO_PICKER_MODAL_SHOT");
+          const bool wrote = rack_->writeFormPickerDialogShotForCheck(path, formValue);
+          out.push_back(std::string("effect rack lfo picker modal: ") + (wrote ? "saved " : "FAILED ") +
+                        path.toStdString());
+        }
+        if (qEnvironmentVariableIsSet("AKSEQ_LFO_BUTTON_SHOT")) {
+          const QString path = qEnvironmentVariable("AKSEQ_LFO_BUTTON_SHOT");
+          QWidget* page = rack_->stackWidget() != nullptr ? rack_->stackWidget()->currentWidget() : nullptr;
+          const bool wrote = page != nullptr && page->grab().save(path, "PNG");
+          out.push_back(std::string("effect rack lfo picker button: ") + (wrote ? "saved " : "FAILED ") +
+                        path.toStdString());
+        }
+      }
+    }
+    if (!formMeasured) {
+      out.push_back("effect rack lfo picker: no form-carrying node on this song - not measured");
+    }
+  }
+  // ---- THE RAMP / FADE EDITOR (the round's other follow-up: "Tick and Length doesn't seem to have enough info") --
+  //
+  // A fade's editor must state what it fades FROM and TO, how long the span is, which direction that implies (a
+  // drop-down that writes the target), where it lands, and the resulting rate. This reaches such a node and
+  // commits a direction change through the same request a drag or a typed field uses.
+  {
+    int rampTab = -1;
+    bool rampIsLevel = false;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      const QString effectReport = rack_->pageEffectNodeReport(i);
+      const QString levelReport = rack_->pageLevelNodeReport(i);
+      const QString report = effectReport.isEmpty() ? levelReport : effectReport;
+      const int at = report.indexOf(QLatin1String("ramps="));
+      if (at < 0) continue;
+      const int end = report.indexOf(QLatin1Char(' '), at);
+      const int count = report.mid(at + 6, end < 0 ? -1 : end - (at + 6)).toInt();
+      if (count > 0) {
+        rampTab = i;
+        rampIsLevel = effectReport.isEmpty();
+        break;
+      }
+    }
+    bool measured = false;
+    if (rampTab >= 0 && rack_->selectFirstRampNodeForCheck(rampTab)) {
+      measured = true;
+      rack_->selectTab(rampTab);
+      const auto fieldOf = [](const QString& report, const char* id) {
+        const QString key = QString::fromLatin1(id) + QLatin1Char('=');
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        const int end = report.indexOf(QLatin1Char(';'), at);
+        return report.mid(at + key.size(), end < 0 ? -1 : end - (at + key.size())).toInt();
+      };
+      const QString editor = rack_->selectedNodeEditorReport(rampTab);
+      const int from = fieldOf(editor, "from");
+      const int to = fieldOf(editor, "target");
+      const int length = fieldOf(editor, "length");
+      const int direction = fieldOf(editor, "direction");
+      const int rate = fieldOf(editor, "rate100");
+      const bool complete = from >= 0 && to >= 0 && length > 0 && direction >= -1 && rate >= 0;
+      std::snprintf(line, sizeof(line),
+                    "effect rack ramp editor: tab=%d%s editor='%s'", rampTab,
+                    rampIsLevel ? " level" : " effect", editor.toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack ramp editor: ") + (complete ? "PASS" : "FAIL") +
+                    ": a fade shows FROM, TO, LENGTH, DIRECTION and the rate its length implies");
+      // THE DIRECTION DROP-DOWN changes which way the fade travels, writing the target that implies.
+      const int wanted = direction >= 0 ? -1 : 1;
+      const std::size_t depthBefore = undo_.undoDepth();
+      const bool set = rack_->setSelectedFieldForCheck("direction", wanted);
+      QCoreApplication::processEvents();
+      rack_->selectTab(rampTab);
+      const int readBack = fieldOf(rack_->selectedNodeEditorReport(rampTab), "direction");
+      const bool depthOk = undo_.undoDepth() == depthBefore + (set ? 1 : 0);
+      std::snprintf(line, sizeof(line),
+                    "effect rack ramp direction: %d -> %d readBack=%d undoDepth=%zu", direction, wanted,
+                    readBack, undo_.undoDepth());
+      out.push_back(line);
+      out.push_back(std::string("effect rack ramp direction: ") +
+                    (set && readBack == wanted && depthOk ? "PASS" : "FAIL") +
+                    ": the direction drop-down flips the fade by writing its target, undoably");
+      if (set) {
+        undoEdit();
+        QCoreApplication::processEvents();
+        rack_->selectTab(rampTab);
+      }
+      if (qEnvironmentVariableIsSet("AKSEQ_RAMP_EDITOR_SHOT")) {
+        const QString path = qEnvironmentVariable("AKSEQ_RAMP_EDITOR_SHOT");
+        // Select the ramp again: the direction check above ended with an undo, which resets the selection.
+        (void)rack_->selectFirstRampNodeForCheck(rampTab);
+        rack_->selectTab(rampTab);
+        QCoreApplication::processEvents();
+        QWidget* page = rack_->stackWidget() != nullptr ? rack_->stackWidget()->currentWidget() : nullptr;
+        const bool wrote = page != nullptr && page->grab().save(path, "PNG");
+        out.push_back(std::string("effect rack ramp editor shot: ") + (wrote ? "saved " : "FAILED ") +
+                      path.toStdString());
+      }
+    }
+    if (!measured) out.push_back("effect rack ramp editor: no ramped node on this song - not measured");
+  }
+  // ---- ON/OFF EFFECTS: their nodes select, move and delete; their left pane is a diagram + one sentence ------
+  {
+    int switchTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (!rack_->switchPointReportForCheck(i).isEmpty()) {
+        switchTab = i;
+        break;
+      }
+    }
+    bool measured = false;
+    if (switchTab >= 0 && rack_->selectFirstSwitchPointForCheck(switchTab)) {
+      measured = true;
+      rack_->selectTab(switchTab);
+      // THE ASSERTION IS ON THE MODEL, not on a derived point count: deleting a command can change how many
+      // points the lane DERIVES from the remaining events (a Slur's switch-off point can appear), so the honest
+      // evidence is that the track lost exactly one event, that it was one undo entry, and that undo restored it.
+      const int trackIndex = selectedTrack();
+      const auto eventCount = [this](int track) -> long long {
+        if (track < 0 || track >= static_cast<int>(seq_.tracks.size())) return -1;
+        return static_cast<long long>(seq_.tracks[static_cast<std::size_t>(track)].events.size());
+      };
+      out.push_back(std::string("effect rack switch nodes: tab=") + std::to_string(switchTab) + "('" +
+                    rack_->tabText(switchTab).toStdString() + "')");
+      const long long eventsBefore = eventCount(trackIndex);
+      const std::size_t depthBefore = undo_.undoDepth();
+      const bool deleted = rack_->deleteSelectedNodeForCheck();
+      QCoreApplication::processEvents();
+      const long long eventsAfter = eventCount(trackIndex);
+      const bool depthOk = undo_.undoDepth() == depthBefore + (deleted ? 1 : 0);
+      undoEdit();
+      QCoreApplication::processEvents();
+      const long long eventsRestored = eventCount(trackIndex);
+      std::snprintf(line, sizeof(line),
+                    "effect rack switch nodes: events %lld -> %lld -> %lld undoDepth=%zu deleted=%d",
+                    eventsBefore, eventsAfter, eventsRestored, undo_.undoDepth(), deleted ? 1 : 0);
+      out.push_back(line);
+      out.push_back(std::string("effect rack switch nodes: ") +
+                    (deleted && depthOk && eventsAfter == eventsBefore - 1 && eventsRestored == eventsBefore
+                         ? "PASS"
+                         : "FAIL") +
+                    ": an on/off command is selectable and deletable, one undoable edit, and undo restores it");
+      if (qEnvironmentVariableIsSet("AKSEQ_SWITCH_PANEL_SHOT")) {
+        const QString path = qEnvironmentVariable("AKSEQ_SWITCH_PANEL_SHOT");
+        QCoreApplication::processEvents();
+        QWidget* page = rack_->stackWidget() != nullptr ? rack_->stackWidget()->currentWidget() : nullptr;
+        out.push_back(std::string("effect rack switch panel shot: ") +
+                      (page != nullptr && page->grab().save(path, "PNG") ? "saved " : "FAILED ") +
+                      path.toStdString());
+      }
+    }
+    if (!measured) out.push_back("effect rack switch nodes: no on/off page on this track - not measured");
+    // THE PITCH-MOD PAIRING NOTE: the current channel is the carrier, the previous one modulates it, each named
+    // with the sample it plays. This needs the PMOD page specifically, which may not be the first switch page.
+    int pmodTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) == QLatin1String("PMOD")) {
+        pmodTab = i;
+        break;
+      }
+    }
+    if (pmodTab >= 0 && rack_->selectFirstSwitchPointForCheck(pmodTab)) {
+      rack_->selectTab(pmodTab);
+      const QString info = rack_->switchInfoReportForCheck(pmodTab);
+      const bool pairingNamed = info.contains(QLatin1String("carrierSample=")) &&
+                                info.contains(QLatin1String("modulatorTrack=")) &&
+                                info.contains(QLatin1String("modulatorSample="));
+      std::snprintf(line, sizeof(line), "effect rack pmod pairing: tab=%d report='%s'", pmodTab,
+                    info.toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack pmod pairing: ") + (pairingNamed ? "PASS" : "FAIL") +
+                    ": the PMOD pane names the carrier and modulator channels with their samples");
+      if (qEnvironmentVariableIsSet("AKSEQ_PMOD_PANEL_SHOT")) {
+        const QString path = qEnvironmentVariable("AKSEQ_PMOD_PANEL_SHOT");
+        QCoreApplication::processEvents();
+        QWidget* page = rack_->stackWidget() != nullptr ? rack_->stackWidget()->currentWidget() : nullptr;
+        out.push_back(std::string("effect rack pmod panel shot: ") +
+                      (page != nullptr && page->grab().save(path, "PNG") ? "saved " : "FAILED ") +
+                      path.toStdString());
+      }
+    } else {
+      out.push_back("effect rack pmod pairing: no PMOD page on this track - not measured");
+    }
+  }
+  // ---- THE ADSR PAGE'S KNOBS ---------------------------------------------------------------------------
+  {
+    int adsrTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) == QLatin1String("ADSR")) {
+        adsrTab = i;
+        break;
+      }
+    }
+    bool measured = false;
+    if (adsrTab >= 0 && rack_->selectFirstAdsrNodeForCheck(adsrTab)) {
+      measured = true;
+      rack_->selectTab(adsrTab);
+      const auto fieldOf = [](const QString& report, const char* id) {
+        const QString key = QString::fromLatin1(id) + QLatin1Char('=');
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        const int end = report.indexOf(QLatin1Char(';'), at);
+        return report.mid(at + key.size(), end < 0 ? -1 : end - (at + key.size())).toInt();
+      };
+      const QString editor = rack_->selectedNodeEditorReport(adsrTab);
+      const int attack = fieldOf(editor, "adsrAttack");
+      const int decay = fieldOf(editor, "adsrDecay");
+      const bool knobs = attack >= 0 && decay >= 0 && fieldOf(editor, "adsrSustainLevel") >= 0 &&
+                         fieldOf(editor, "adsrSustainRate") >= 0 && fieldOf(editor, "adsrRelease") >= 0;
+      std::snprintf(line, sizeof(line), "effect rack adsr knobs: tab=%d editor='%s'", adsrTab,
+                    editor.toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack adsr knobs: ") + (knobs ? "PASS" : "FAIL") +
+                    ": the ADSR page's left pane is a five-knob envelope bank, not a single value field");
+      if (qEnvironmentVariableIsSet("AKSEQ_ADSR_PANEL_SHOT")) {
+        const QString path = qEnvironmentVariable("AKSEQ_ADSR_PANEL_SHOT");
+        QCoreApplication::processEvents();
+        QWidget* page = rack_->stackWidget() != nullptr ? rack_->stackWidget()->currentWidget() : nullptr;
+        out.push_back(std::string("effect rack adsr panel shot: ") +
+                      (page != nullptr && page->grab().save(path, "PNG") ? "saved " : "FAILED ") +
+                      path.toStdString());
+      }
+      if (knobs) {
+        const int written = attack >= 127 ? 120 : attack + 1;
+        const std::size_t depthBefore = undo_.undoDepth();
+        const bool set = rack_->setSelectedFieldForCheck("adsrAttack", written);
+        QCoreApplication::processEvents();
+        rack_->selectTab(adsrTab);
+        const int readBack = fieldOf(rack_->selectedNodeEditorReport(adsrTab), "adsrAttack");
+        const bool depthOk = undo_.undoDepth() == depthBefore + (set ? 1 : 0);
+        std::snprintf(line, sizeof(line), "effect rack adsr knob write: attack %d -> %d readBack=%d undoDepth=%zu",
+                      attack, written, readBack, undo_.undoDepth());
+        out.push_back(line);
+        out.push_back(std::string("effect rack adsr knob write: ") +
+                      (set && readBack == written && depthOk ? "PASS" : "FAIL") +
+                      ": a knob writes the latched field's own command and is one undoable edit");
+        if (set) {
+          undoEdit();
+          QCoreApplication::processEvents();
+          rack_->selectTab(adsrTab);
+        }
+      }
+    }
+    if (!measured) out.push_back("effect rack adsr knobs: no ADSR page on this track - not measured");
+  }
+  // ---- THE CROSSFADE TAB'S EDITOR (the follow-up: "none of the crossfade nodes have any editable information") --
+  {
+    bool measured = false;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) != QLatin1String("Crossfade")) continue;
+      if (!rack_->selectFirstCrossfadeNodeForCheck(i)) continue;
+      measured = true;
+      rack_->selectTab(i);
+      const QString editor = rack_->selectedNodeEditorReport(i);
+      const auto fieldOf = [](const QString& report, const char* id) {
+        const QString key = QString::fromLatin1(id) + QLatin1Char('=');
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        const int end = report.indexOf(QLatin1Char(';'), at);
+        return report.mid(at + key.size(), end < 0 ? -1 : end - (at + key.size())).toInt();
+      };
+      const int programA = fieldOf(editor, "programA");
+      const int programB = fieldOf(editor, "programB");
+      const bool editable = programA >= 0 && programB >= 0;
+      std::snprintf(line, sizeof(line), "effect rack crossfade: tab=%d editor='%s'", i,
+                    editor.toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack crossfade: ") + (editable ? "PASS" : "FAIL") +
+                    ": the overlay command exposes both program numbers (the samples the voices play)");
+      if (qEnvironmentVariableIsSet("AKSEQ_CROSSFADE_SHOT")) {
+        // Before the program write: that write rebuilds the tab list, and the picture wanted is the Crossfade
+        // page's editor while the overlay command is still the selected node.
+        const QString path = qEnvironmentVariable("AKSEQ_CROSSFADE_SHOT");
+        QCoreApplication::processEvents();
+        (void)rack_->selectFirstCrossfadeNodeForCheck(i);
+        rack_->selectTab(i);
+        QWidget* page = rack_->stackWidget() != nullptr ? rack_->stackWidget()->currentWidget() : nullptr;
+        out.push_back(std::string("effect rack crossfade shot: ") +
+                      (page != nullptr && page->grab().save(path, "PNG") ? "saved " : "FAILED ") +
+                      path.toStdString());
+      }
+      if (editable) {
+        const int written = programB >= 127 ? 120 : programB + 1;
+        const std::size_t depthBefore = undo_.undoDepth();
+        const bool set = rack_->setSelectedFieldForCheck("programB", written);
+        QCoreApplication::processEvents();
+        rack_->selectTab(i);
+        // The page was rebuilt from the model; select the overlay command again so the readback is of the ARM's
+        // editor rather than of whatever the restore left selected.
+        (void)rack_->selectFirstCrossfadeNodeForCheck(i);
+        rack_->selectTab(i);
+        // THE TAB INDEX CAN MOVE when an edit changes the in-use set. Find the Crossfade tab BY NAME again
+        // before reading back; a cached index would read whichever page now sits there.
+        int crossfadeTab = -1;
+        for (int t = 3; t < rack_->tabCount(); ++t) {
+          if (rack_->tabText(t) == QLatin1String("Crossfade")) {
+            crossfadeTab = t;
+            break;
+          }
+        }
+        int readBack = -1;
+        if (crossfadeTab >= 0) {
+          (void)rack_->selectFirstCrossfadeNodeForCheck(crossfadeTab);
+          rack_->selectTab(crossfadeTab);
+          readBack = fieldOf(rack_->selectedNodeEditorReport(crossfadeTab), "programB");
+        }
+        const bool depthOk = undo_.undoDepth() == depthBefore + (set ? 1 : 0);
+        std::snprintf(line, sizeof(line), "effect rack crossfade program: %d -> %d readBack=%d undoDepth=%zu",
+                      programB, written, readBack, undo_.undoDepth());
+        out.push_back(line);
+        out.push_back(std::string("effect rack crossfade program: ") +
+                      (set && readBack == written && depthOk ? "PASS" : "FAIL") +
+                      ": writing the overlay program reaches its operand, undoably");
+        if (set) {
+          undoEdit();
+          QCoreApplication::processEvents();
+          rack_->selectTab(i);
+        }
+      }
+      break;
+    }
+    if (!measured) out.push_back("effect rack crossfade: no Crossfade page on this track - not measured");
   }
   bool content = true;
   for (int i = 0; i < rack_->tabCount(); ++i) {

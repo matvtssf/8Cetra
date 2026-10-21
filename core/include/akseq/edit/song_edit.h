@@ -336,6 +336,50 @@ struct NoteMove {
                                                        std::vector<Shift>* shifts);
 
 // ---------------------------------------------------------------------------
+// Editing ONE effect-control event: the effect rack's node gestures (2026-10-20)
+// ---------------------------------------------------------------------------
+//
+// WHY THIS IS NOT "SET THE TICK". AKAO is a delta stream: the clock advances only at note/tie/rest bytes, so
+// a control event's tick is a NOTE-BOUNDARY tick (the running total when the event sits in the stream), never
+// a free number. Moving one therefore means REORDERING the event to another boundary. This primitive snaps to
+// the nearest boundary (tick 0, the start of any timed event, the track's last tick) and reports where it
+// landed, instead of inventing rests or splitting a note - both of which would change the timeline the user
+// did not ask to change. The boundaries are the model's own, so a moved node lands where the audio can put it.
+struct ControlEventEdit {
+  std::size_t track = 0;
+  std::uint32_t offset = 0;  // the event's offset before the edit
+  int tickBefore = 0;
+  int tickAfter = 0;
+  int requestedTick = 0;
+  bool deleted = false;
+  int bytes = 0;             // the event's width: 1 + its operand count
+};
+
+// Move the control event at `offset` to the nearest note-boundary tick to `newTick`. The event's bytes do not
+// move, so no offset shifts are produced; the event is reordered in the track's event list and its tick is
+// set to the snapped boundary. Refuses a non-control event (a note owns time; moveNoteStart is its gesture).
+[[nodiscard]] Result<ControlEventEdit> moveControlEventToTick(Sequence& seq, std::size_t track,
+                                                              std::uint32_t offset,
+                                                              std::int32_t newTick);
+
+// Delete the control event at `offset`. This is a LENGTH-CHANGING edit: every byte after the event moves down
+// by the event's width, so every later offset, branch destination and loop point is shifted - the same
+// bookkeeping every other length-changing edit does. The shifts are reported for undo and for the export
+// (a preserved source byte must follow the model's own layout). Refused when a branch targets the removed
+// bytes, rather than silently retargeting someone's jump.
+[[nodiscard]] Result<ControlEventEdit> deleteControlEvent(Sequence& seq, std::size_t track,
+                                                          std::uint32_t offset,
+                                                          std::vector<Shift>* shifts);
+
+// Set ONE operand byte of the control event at `offset` (0-based index). The caller owns the field's meaning
+// and range; this writes the byte and keeps the event's `operand`/`signedOperand` convenience fields in step
+// with the decoder's own layout (1 operand: raw[0]; 2: little-endian pair; 3: raw[0] plus le16 at +1).
+// Refused past the event's operand count.
+[[nodiscard]] Result<ControlEventEdit> setControlEventOperand(Sequence& seq, std::size_t track,
+                                                              std::uint32_t offset, int operandIndex,
+                                                              int value);
+
+// ---------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------
 

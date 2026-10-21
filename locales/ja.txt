@@ -90,6 +90,7 @@ status.snapmode.beat = 拍
 status.snapmode.measure = 小節
 status.insert.refused = 挿入できません: {detail}
 status.delete.refused = 削除できません: {detail}
+status.nodeedit.refused = エフェクトノードを編集できません: {detail}
 status.move.refused = 移動できません: {detail}
 status.tempo.refused = テンポを設定できません: {detail}
 status.meter.refused = 拍子を変更できません: {detail}
@@ -859,6 +860,9 @@ hex.status = {offset} / {total} - {address}
 hex.noMeaning = このバイトには固有の意味が記録されていません。上に表示されたリージョンの一部です。
 hex.outOfRange = クリック位置はこのドキュメントの末尾を超えています。
 undo.label.selected = 音符を選択: トラック {track} イベント {event}
+undo.label.rackMove = エフェクトノードを移動
+undo.label.rackDelete = エフェクトノードを削除
+undo.label.rackValue = エフェクトノードの値を設定
 #. W（ライト）ボタンのバッジ。M / S と並ぶ 1 文字だが、描画側のリテラルではなくカタログで解決する。
 arrangement.write.badge = W
 #. W ボタンのステータス表示。オフの間はミキサー操作が曲に書き込まれず、オンのときだけ
@@ -1023,6 +1027,61 @@ effect.page.values = t={tick}  値={value}
 effect.page.valuesRange = t={tick}  値={value} (0..{max})
 effect.page.adsrDecaySustain = t={tick}  ディケイ {decay}  サステイン {sustain} (各 0..15)
 effect.page.adsrRail = ADSR 編集: 8つのエンベロープフィールドを、コマンドごとに1つの印で示します。異なるフィールド間に線は引きません。
+# --- ノードエディタのフィールドラベル (2026-10-20 の第4項) ----------------------------------------
+#. エフェクトタブ左列はフォームになりました: 選択ノードが持つパラメータごとにラベル付きのコントロールが
+#. 並びます。値はモデル自身の数値です (書式の識別子は他の場所と同じく翻訳しません)。
+effect.edit.tick = ティック
+effect.edit.value = 値
+effect.edit.target = 目標
+effect.edit.length = 長さ
+effect.edit.delay = ディレイ
+effect.edit.rate = レート
+effect.edit.form = フォーム
+effect.edit.formPickerTitle = LFOフォーム (ドライバの表から描画)
+effect.edit.depth = 深さ
+effect.edit.range = 範囲
+effect.edit.speed = 速度
+effect.edit.mode = モード
+effect.edit.decay = ディケイ
+effect.edit.sustain = サステイン
+effect.edit.landing = (着地)
+effect.edit.from = 開始値
+effect.edit.to = 目標値
+effect.edit.direction = 向き
+effect.edit.rate100 = レート / 100t
+effect.edit.programPrimary = プライマリ プログラム
+effect.edit.adsrAttack = アタックレート
+effect.edit.adsrDecay = ディケイレート
+effect.edit.adsrSustainLevel = サステインレベル
+effect.edit.adsrSustainRate = サステインレート
+effect.edit.adsrRelease = リリースレート
+# --- ON/OFF エフェクト左ペインの図の説明 (2026-10-20) ------------------------------------------------
+effect.switch.slur.name = スラー
+effect.switch.slur.explain = 次のノートを前のノートに結びます。2音目はアタックし直さず、2音が1つの伸ばした音として鳴ります。
+effect.switch.legato.name = レガート
+effect.switch.legato.explain = ノートを滑らかにつなぎます。次のノートは前のノートとの間に無音を挟まずに始まります。
+effect.switch.sampleOffset.name = サンプルオフセット
+effect.switch.sampleOffset.explain = トラックが鳴らす音色を切り替え、ループポイントから開始するのでアタックを飛ばします。ループより前のサンプル部分は切り落とされます。
+effect.switch.sustaining.name = サスティニング
+effect.switch.sustaining.explain = ノートを減衰させずに保持します。繰り返しノートはキーを押している間ずっと鳴り続けます。
+effect.switch.pitchMod.name = ピッチモジュレーション
+effect.switch.pitchMod.explain = 一方のチャンネル (キャリア) のピッチをもう一方 (モジュレータ) が動かします。聞こえるのはキャリアで、モジュレータがその形を決めます。
+effect.switch.pitchMod.carrier = キャリア: トラック {track} - {sample}
+effect.switch.pitchMod.modulator = モジュレータ: トラック {track} - {sample}
+effect.switch.pitchMod.noModulator = モジュレータ: なし (最初のチャンネルです)
+effect.switch.noise.name = ノイズ
+effect.switch.noise.explain = ピッチのある波形をチップのノイズ発生器に置き換えます。打楽器や効果音に使います。
+effect.switch.reverbDepth.name = リバーブ深度
+effect.switch.reverbDepth.explain = リバーブユニットをオンにし、そのトラックをどれだけ深く送るかを設定します。残響はその送りの減衰です。
+effect.edit.programOverlay = オーバーレイ プログラム
+effect.node.crossfadeArm.name = クロスフェード (オーバーレイ音源オン)
+effect.node.crossfadeArm.explain = トラックに2つ目のチップ音源を開きます。2つのプログラム番号 (プライマリ音源の音色とオーバーレイ音源の音色) を持ち、繰り返されるノートがどのサンプルを鳴らすかを決めます。
+effect.node.crossfadeOff.name = クロスフェード オフ
+effect.node.crossfadeOff.explain = オーバーレイ音源を閉じます。プライマリ音源は鳴り続けます。
+effect.node.crossfadeBalance.name = クロスフェード バランス
+effect.node.crossfadeBalance.explain = プライマリ音源とオーバーレイ音源のバランスを 0..127 で設定します。
+effect.node.crossfadeBalanceFade.name = クロスフェード バランスフェード
+effect.node.crossfadeBalanceFade.explain = バランスを現在値から目標値へ、tick 単位の長さで移動します。開始側が長さを、着地側が目標値を持ちます。
 effect.page.ramp = 目標 {target}、{length} tick
 effect.page.cutRun = {length} tick 中 {elapsed} tick で中断
 effect.page.arm = 範囲 t{start}-{end}
