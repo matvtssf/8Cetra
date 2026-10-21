@@ -66,6 +66,7 @@
 // source samples as BRR into the target driver's snapshot. See `MainWindow::convertLoadedSongToTarget`.
 #include "akseq/play/song_drum_bank.h"
 #include "akseq/play/snes_sample_transplant.h"  // snesTargetDirectoryWindow: the convert check's DIR window
+#include "akseq/play/streamed_sample_animation.h"  // the export trade's report lines (docs/94 6D4)
 
 // THE SELECTED OUTPUT DRIVER'S EFFECT CONVERSION, for the Song List preview (docs/87 §4).
 //
@@ -5565,6 +5566,13 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
                     splice.sampleImageOffset, splice.spuDest, programSpan, maxProgram,
                     bank->articulationCount());
       psfExportDetail_.push_back(buf);
+      // THE USER'S TRADE FOR A PLAYSTATION TARGET (docs/94 section 6D4): there is no in-sample animator
+      // here, so a driver-streamed row is written as its static representative frame -- which is the bank's
+      // own sample bytes, i.e. exactly what the splice above just put in the image. The capture's verdict
+      // travels with the bank, so the report can also say the played samples were measured static.
+      for (std::string& line : akseq::play::streamedSampleExportReport(*bank, /*snesTarget=*/false)) {
+        psfExportDetail_.push_back(line);
+      }
       return true;
     };
   }

@@ -29,32 +29,79 @@
 param(
   [string]$BuildDir = "build-ui",
   [int]$ExitAfterMs = 20000,
+  # WHICH EXE TO RUN. Default is the canonical `akseq-qt.exe` in the build tree. The override exists for
+  # `tools/build_verify_exe.ps1`: a user-launched akseq-qt holds the canonical name (LNK1104), so a build
+  # tree under verification links the SAME objects as `akseq-verify.exe`, and this gate has to be able to
+  # run THAT binary rather than report on the stale one. Nothing here copies an exe into `dist`; packaging
+  # still requires the canonical link to succeed.
+  [string]$Exe = "",
   [switch]$Quiet
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root "$BuildDir\ui\akseq-qt.exe"
+$exe = if ($Exe) { $Exe } else { Join-Path $root "$BuildDir\ui\akseq-qt.exe" }
 if (-not (Test-Path $exe)) { Write-Output "FAIL: no app at $exe"; exit 1 }
 
 $env:QT_QPA_PLATFORM = "offscreen"
 # THE KIT'S DIRECTORY NAME IS NOT STABLE, and this line used to hardcode the wrong one. Qt's online
 # installer puts the kit at `win64_msvc2022_64` on this machine while other packagings use
 # `msvc2022_64`; the old path did not exist, so the offscreen plugin under it was never on PATH and
-# every test below died on the platform plugin (measured: all seven exit 0xC0000409 with no verdict
-# line, which reads as seven product crashes and is not one). Try both, and say so if neither is there
-# rather than silently running windowed.
-$qtBin = $null
-foreach ($candidate in @("C:\Qt\6.12.0\win64_msvc2022_64\bin", "C:\Qt\6.12.0\msvc2022_64\bin")) {
-  if (Test-Path (Join-Path $candidate "qoffscreen.dll")) { $qtBin = $candidate; break }
+# every test below died on the platform plugin. Try both, and say so if neither is there rather than
+# silently running windowed.
+#
+# THE PLUGIN IS IN `plugins\platforms\`, NOT IN `bin\` (measured 2026-10-20: the kit's bin has no
+# qoffscreen.dll while plugins\platforms does). The old check looked in bin, concluded "no offscreen
+# plugin", removed QT_QPA_PLATFORM and ran 15 visible windows; a hand-set QT_QPA_PLATFORM without the
+# plugin path instead makes Qt pop up "could not find or load the platform plugin" and abort with
+# 0xC0000409. So the check is on the real file, and QT_PLUGIN_PATH is exported so the DEPLOYED app
+# (whose own platforms\ holds only qwindows.dll) can find it.
+$qtRoot = $null
+foreach ($candidate in @("C:\Qt\6.12.0\win64_msvc2022_64", "C:\Qt\6.12.0\msvc2022_64")) {
+  if (Test-Path (Join-Path $candidate "plugins\platforms\qoffscreen.dll")) { $qtRoot = $candidate; break }
 }
-if (-not $qtBin) {
+if (-not $qtRoot) {
   Write-Output "note: no Qt kit's offscreen plugin found; running on the default platform (the checks still run)"
-  Remove-Item Env:QT_QPA_PLATFORM
+  Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 } else {
-  $env:Path = "$qtBin;$env:Path"
+  $env:QT_PLUGIN_PATH = Join-Path $qtRoot "plugins"
+  $env:Path = "$(Join-Path $qtRoot 'bin');$env:Path"
 }
 
+# THE APP MUST RUN IN A SETTINGS DIRECTORY WHOSE MCP PORT IS NOT ALREADY TAKEN, and this is measured not
+# theoretical (2026-10-20): the repo-root `akseq-settings.txt` says `mcpActive=1 mcpPort=60380`, and the
+# user's own running 8Cetra holds that port. A second instance started from the repo root then fails the
+# bind and aborts AT EXIT with 0xC0000409 -- after printing a PASS verdict, which is exactly the shape
+# that reads as 15 product crashes. Running every case from a scratch directory with its own settings
+# file (written by the first run, `mcpActive` follows this process's own state) avoids the collision.
+$workRoot = Join-Path $root "scratch\selftests-workdir"
+if (-not (Test-Path $workRoot)) { New-Item -ItemType Directory -Force -Path $workRoot | Out-Null }
+$settings = Join-Path $workRoot "akseq-settings.txt"
+if (-not (Test-Path $settings)) {
+  Set-Content -Path $settings -Encoding utf8 -Value @(
+    "# selftests_all.ps1 run directory: the app's settings live beside the process's CWD.",
+    "locale=en",
+    "mcpActive=0",
+    "audioDriver=wasapi",
+    "audioSampleRate=44100",
+    "audioBits=16",
+    "audioQuality=normal"
+  )
+}
+# ... AND ITS FIXTURE FOLDERS, as junctions to the real ones. SOME CHECKS OPEN SONGS BY A REPOSITORY-RELATIVE
+# PATH (`selftest-songlist-preview` opens `FF7PSF/104 Anxious Heart.minipsf` from the CWD), so moving the
+# process's directory without these turns a PASS into "could not open the FF7 control song". Junctions cost
+# nothing on disk and keep the app's CWD isolated from the shared settings file.
+foreach ($folder in @("FF4SNES", "FF5SNES", "FF6SNES", "FF7PSF", "FF8PSF", "FF9PSF", "FF12PSF", "FFAPSX",
+                      "FF123NES", "CTSNES", "CTPSX")) {
+  $source = Join-Path $root $folder
+  $link = Join-Path $workRoot $folder
+  if ((Test-Path $source) -and -not (Test-Path $link)) {
+    New-Item -ItemType Junction -Path $link -Target $source | Out-Null
+  }
+}
+Push-Location $workRoot
+try {
 $ff6 = Join-Path $root "FF6SNES\Final Fantasy VI (Japan).sfc"
 $psf = Join-Path $root "FF7PSF\101 The Prelude.minipsf"
 $nes = Join-Path $root "FF123NES\Final Fantasy (USA).nes"
@@ -164,5 +211,8 @@ if ($localeReports['en'] -eq $localeReports['ja']) {
 $rows | Format-Table -AutoSize -Wrap
 Write-Output ""
 Write-Output ("selftests: {0} run, {1} failed, {2} skipped (of {3} flag(s))" -f ($rows.Count - $skipped), $failed, $skipped, $rows.Count)
+} finally {
+  Pop-Location
+}
 if ($failed -gt 0) { exit 1 }
 exit 0

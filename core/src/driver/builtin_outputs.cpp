@@ -24,6 +24,7 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/ps1_sample_transcode.h"
 #include "akseq/play/snes_sample_transplant.h"
+#include "akseq/play/streamed_sample_animation.h"
 #include "akseq/play/target_bake.h"
 
 #include <cstddef>
@@ -196,6 +197,11 @@ class Ff8OutputDriver final : public OutputDriver {
             std::to_string(encoded.value.collection.arts) + " art(s), " +
             std::to_string(encoded.value.collection.sampleSize) + " sample byte(s); place it in a " +
             "MiniPSF with _lib=ff8.psflib");
+    // THE USER'S TRADE FOR A PLAYSTATION TARGET: the static representative frame IS the collection's
+    // sample bytes (the bank's own sample), so the encoder above already wrote it; this states it.
+    for (std::string& line : play::streamedSampleExportReport(*request.bank, /*snesTarget=*/false)) {
+      result.report.diagnostics.push_back(std::move(line));
+    }
     return {.value = std::move(result), .error = {}};
   }
 };
@@ -293,6 +299,12 @@ class Ff9OutputDriver final : public OutputDriver {
             " byte(s) of the driver base and wraps the PSF header; " +
             std::to_string(encoded.value.collection.arts) + " art(s), " +
             std::to_string(encoded.value.collection.sampleSize) + " sample byte(s)");
+    // THE USER'S TRADE FOR A PLAYSTATION TARGET (docs/94 section 6D4): no in-sample animator here, so a
+    // driver-streamed row is written as its static representative frame -- which is the bank's own sample
+    // bytes, i.e. exactly what the encoder above just emitted. The capture verdict travels with the bank.
+    for (std::string& line : play::streamedSampleExportReport(*request.bank, /*snesTarget=*/false)) {
+      result.report.diagnostics.push_back(std::move(line));
+    }
     return {.value = std::move(result), .error = {}};
   }
 };
@@ -640,6 +652,15 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
       " track(s), " + std::to_string(exported.value.notesWritten) + " note(s), " +
       std::to_string(result.bytes.size()) + " byte(s), built on the " +
       std::to_string(request.driverBase.size()) + "-byte unedited snapshot (" + samplesLine + ")");
+  // THE USER'S TRADE, SAID IN THE REPORT (docs/94 section 6D4): an SNES target runs the game's own driver,
+  // so a payload the driver rewrites in real time is not written as data here -- the base snapshot's bytes
+  // stay and the driver performs the rewrite. The capture evidence travels with the bank, so the report can
+  // also state that this song's played samples were measured static (which is every song captured so far).
+  if (request.bank != nullptr) {
+    for (std::string& line : play::streamedSampleExportReport(*request.bank, /*snesTarget=*/true)) {
+      result.report.diagnostics.push_back(std::move(line));
+    }
+  }
   return {.value = std::move(result), .error = {}};
 }
 

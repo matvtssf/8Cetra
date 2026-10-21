@@ -67,10 +67,14 @@
 #include "akseq/codec/snes/akao_snes_v4_rom.h"  // probeFf6Rom: is this image Chrono Trigger's V4-CT?
 #include "akseq/codec/snes/snes_sample_names_generated.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/streamed_samples_generated.h"  // the Mesen capture: per-fixture streamed-sample evidence
 #include "akseq/play/loop_alignment.h"
+#include "akseq/play/streamed_sample_animation.h"
+#include "akseq/base/sha256.h"
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1070,6 +1074,31 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
 // It REUSES the auto bank for the expensive half (BRR decode, loop solve, resample, SPU-ADPCM encode)
 // and only REORDERS/re-tunes its articulations, so there is no second transcode pipeline to keep in
 // step. The one new reading is the snapshot's own per-slot tuning table, which the probe locates.
+namespace {
+
+// WHICH CAPTURED FIXTURE THIS SNAPSHOT IS, if any. The join key is the whole `.spc` file's sha256 (the
+// generated table records it per capture): a song whose snapshot was not captured has no row at all --
+// no animation and no capture sentence -- rather than borrowing a neighbour's evidence, the same
+// content-join discipline the CT sample names use. This is what makes "the driver rewrote nothing" a
+// statement about THIS song instead of a property of the corpus.
+const codec::snes::StreamedSampleCaptureRow* capturedStreamedFixture(std::span<const std::uint8_t> spc,
+                                                                    std::size_t* index) {
+  if (spc.empty() || codec::snes::kStreamedSampleCaptureCount == 0) return nullptr;
+  base::Sha256 hash;
+  hash.update(spc);
+  const std::array<std::uint8_t, 32> digest = hash.finish();
+  for (std::size_t i = 0; i < codec::snes::kStreamedSampleCaptureCount; ++i) {
+    const codec::snes::StreamedSampleCaptureRow& row = codec::snes::kStreamedSampleCaptures[i];
+    if (row.spcSha256 != nullptr && std::memcmp(row.spcSha256, digest.data(), digest.size()) == 0) {
+      if (index != nullptr) *index = i;
+      return &row;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const std::uint8_t> spc,
                                                              std::string* detail) {
   namespace snes = akseq::codec::snes;
@@ -1152,6 +1181,15 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   std::size_t untuned = 0;
   std::size_t namedRows = 0;
   std::size_t envelopeRows = 0;
+  // WHAT EACH ROW'S BYTES ARE, for the streamed-sample attach after the rows exist: the PSX run length is
+  // the geometry the animator's frames must fit. Indexed in articulation order (the piece rows are
+  // appended in this order and nothing is added before them).
+  struct StreamedCandidateRow {
+    int slot = 0;
+    std::uint32_t psxBytes = 0;
+  };
+  std::vector<StreamedCandidateRow> streamedCandidateRows;
+  streamedCandidateRows.reserve(pieces.size());
   for (const Piece& piece : pieces) {
     AkaoArticulation art = source->articulations[piece.articulation];
     const std::uint32_t loopOffset = art.spuLoop >= art.spuStart ? art.spuLoop - art.spuStart : 0;
@@ -1162,6 +1200,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                         source->samples.begin() + static_cast<std::ptrdiff_t>(piece.byteStart),
                         source->samples.begin() + static_cast<std::ptrdiff_t>(piece.byteEnd));
     cursor += bytes;
+    streamedCandidateRows.push_back(StreamedCandidateRow{piece.slot, bytes});
     // THE GAME'S OWN PER-SLOT TUNING, when the probe found the table. `0xFFFF` is the driver's unity
     // sentinel (no entry); anything else goes through the format's measured law. `fineTuneCents` is
     // ADDED to rather than replaced: the auto bank's value already carries the rate-shift cents and
@@ -1302,8 +1341,144 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   bank.programMap = std::move(programMap);
   bank.programMapIsPerSong = false;
 
+  // ---- THE STREAMED-SAMPLE CAPTURE: THE MEASURED HALF OF THE USER'S TRADE (docs/94 section 6D4) -----
+  //
+  // The user's ruling for the noise instrument: "we do it like we did the pulse width modulation. It only
+  // PLAYS in our player, and plays in the driver because the driver does it in real time, but then when it
+  // converts to Playstation we use the sample, fair trade?" The capture measured WHICH payloads the
+  // driver actually rewrites (`codec/snes/streamed_samples_generated.h`): across 12 fixtures, 31,773
+  // emulated frames and 9,839 complete state samples, NO PLAYED SAMPLE PAYLOAD IS REWRITTEN -- the only
+  // animated sample-area payload in the corpus is Chrono Trigger's resident PWM pulse (slot 16), which
+  // already has its own measured law (`appendCtPwmPulseRow`), and the APU noise generator, which is not
+  // ARAM data at all but the S-DSP LFSR (`player.cpp`'s noise-clock fix).
+  //
+  // So this attach does two things, both measured:
+  //   * it records the capture's verdict on the bank (`streamedCapture`) so every report and every export
+  //     can STATE the trade for this song instead of leaving the reader to guess;
+  //   * it hands a genuinely streamed SAMPLE row to the generic animator. There are none in this corpus,
+  //     and the generated table's own generator refuses to bake one silently, so this loop is the seam
+  //     for the first capture that finds one -- it is wired now, not guessed later, and it refuses a
+  //     capture that does not fit the row's geometry rather than playing an approximation.
+  std::size_t streamedAttached = 0;
+  std::string streamedNote;
+  std::size_t streamedCaptureIndex = 0;
+  if (const codec::snes::StreamedSampleCaptureRow* capture = capturedStreamedFixture(spc, &streamedCaptureIndex)) {
+    AkaoBank::StreamedSampleCaptureSummary summary;
+    summary.title = capture->title;
+    summary.game = capture->game;
+    summary.framesCovered = capture->framesCovered;
+    summary.samples = capture->samples;
+    summary.playedSlots = capture->playedSlots;
+    summary.staticPlayedSlots = capture->staticPlayedSlots;
+    std::string refusal;
+    for (std::size_t i = 0; i < codec::snes::kStreamedSampleAnimatedRowCount; ++i) {
+      const codec::snes::StreamedSampleAnimatedRow& row = codec::snes::kStreamedSampleAnimatedRows[i];
+      if (row.capture != streamedCaptureIndex) continue;
+      ++summary.animatedDirPayloads;
+      if (row.kind == 0) {
+        // THE RESIDENT PWM PULSE: already modelled frame for frame by PwmPulse; the capture's states are
+        // the evidence and the tests' regression data, not a second animator.
+        summary.residentPwmStates = row.frameCount;
+        summary.residentPwmHz = row.updateHz;
+        continue;
+      }
+      // A STREAMED SAMPLE ROW. Find the articulation the capture joined (slot + payload sha256) and build
+      // the animator's frames from the captured BRR states.
+      const codec::snes::StreamedSamplePlayedRow* played = nullptr;
+      for (std::size_t p = 0; p < codec::snes::kStreamedSamplePlayedRowCount; ++p) {
+        if (codec::snes::kStreamedSamplePlayedRows[p].capture == streamedCaptureIndex &&
+            codec::snes::kStreamedSamplePlayedRows[p].slot == row.slot) {
+          played = &codec::snes::kStreamedSamplePlayedRows[p];
+          break;
+        }
+      }
+      if (played == nullptr) {
+        refusal = "capture row for slot " + std::to_string(row.slot) + " has no played-row join";
+        continue;
+      }
+      std::size_t articulation = 0;
+      bool found = false;
+      for (std::size_t r = 0; r < streamedCandidateRows.size(); ++r) {
+        if (streamedCandidateRows[r].slot != row.slot) continue;
+        articulation = r;
+        found = true;
+        break;
+      }
+      if (!found) {
+        refusal = "slot " + std::to_string(row.slot) + " has no bank row";
+        continue;
+      }
+      const AkaoArticulation& art = bank.articulations[articulation];
+      const std::uint64_t payloadAt = art.sourceBrrOffset;
+      const std::uint64_t payloadBytes = art.sourceBrrBytes;
+      if (payloadBytes == 0 || payloadAt + payloadBytes > spc.size()) {
+        refusal = "slot " + std::to_string(row.slot) + " has no source payload in the snapshot";
+        continue;
+      }
+      const std::span<const std::uint8_t> payload = spc.subspan(static_cast<std::size_t>(payloadAt),
+                                                                 static_cast<std::size_t>(payloadBytes));
+      base::Sha256 payloadHash;
+      payloadHash.update(payload);
+      const std::array<std::uint8_t, 32> payloadDigest = payloadHash.finish();
+      if (std::memcmp(payloadDigest.data(), played->payloadSha256, payloadDigest.size()) != 0) {
+        refusal = "slot " + std::to_string(row.slot) + "'s payload does not match the captured join";
+        continue;
+      }
+      StreamedSampleAnimationRequest request;
+      request.row = art;
+      request.rowPsxBytes = streamedCandidateRows[articulation].psxBytes;
+      request.sourceBrr = payload;
+      request.sourceBrrLoop = art.sourceBrrLoop;
+      request.updateHz = row.updateHz;
+      request.staticFrame = static_cast<std::int32_t>(row.staticFrame);
+      for (std::size_t f = 0; f < row.frameCount; ++f) {
+        const codec::snes::StreamedSampleFrameRef& ref =
+            codec::snes::kStreamedSampleFrames[row.firstFrame + f];
+        if (static_cast<std::size_t>(ref.offset) + ref.bytes > codec::snes::kStreamedSamplePayloadByteCount) {
+          refusal = "captured frame " + std::to_string(f) + " is outside the generated payload blob";
+          break;
+        }
+        request.framesBrr.push_back(
+            std::span<const std::uint8_t>(codec::snes::kStreamedSamplePayloads + ref.offset, ref.bytes));
+      }
+      if (!refusal.empty()) continue;
+      StreamedSampleAnimationResult animation = buildStreamedSampleAnimation(request);
+      if (!animation.ok) {
+        refusal = "slot " + std::to_string(row.slot) + ": " + animation.error;
+        continue;
+      }
+      bank.streamedSamples.push_back(std::move(animation.sample));
+      ++streamedAttached;
+    }
+    bank.streamedCapture = std::move(summary);
+    char note[900];
+    std::snprintf(note, sizeof note,
+                  "; streamed-sample capture: %s -- %u played sample slot(s) measured STATIC over %u "
+                  "emulated frame(s) (%u state samples), so the driver rewrites no sample here and the "
+                  "exported snapshot is the driver's own bytes",
+                  capture->title, static_cast<unsigned>(capture->playedSlots),
+                  static_cast<unsigned>(capture->framesCovered), static_cast<unsigned>(capture->samples));
+    streamedNote = note;
+    if (bank.streamedCapture->residentPwmStates > 0) {
+      std::snprintf(note, sizeof note,
+                    "; the only animated ARAM payload in that snapshot is the resident PWM pulse (slot 16, "
+                    "%zu captured state(s), one write per emulated frame at %.2f Hz), which is the PwmPulse "
+                    "row, not a streamed sample",
+                    bank.streamedCapture->residentPwmStates, bank.streamedCapture->residentPwmHz);
+      streamedNote += note;
+    }
+    if (streamedAttached > 0) {
+      std::snprintf(note, sizeof note,
+                    "; %zu captured streamed sample row(s) attached to the generic animator (player only; "
+                    "exports use the static representative)",
+                    streamedAttached);
+      streamedNote += note;
+    }
+    if (!refusal.empty()) streamedNote += "; a captured streamed row was REFUSED: " + refusal;
+  }
+
   if (detail != nullptr) {
-    char line[1600];
+    char line[2400];
     // THE ENVELOPE SENTENCE, REWRITTEN FOR THE VARIANT. It used to say "the ADSR envelope is still the AKAO
     // family default $FF/$E0 (per-program envelopes are runtime state)" for EVERY snapshot; for Chrono
     // Trigger that was false once the row loop above started reading the cartridge's own page, and it is the
@@ -1334,11 +1509,12 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                   "%d with %zu synthesis frame(s) for the Player (exports keep the captured pulse); %zu "
                   "drum row(s) + %zu silent row from the snapshot's live percussion table at ARAM $F120 "
                   "(PROGRAM 64+drum index, the entry's own key and pan; %zu hole index/indices map there); "
-                  "%s",
+                  "%s%s",
                   bank.articulations.size(), pieces.front().slot, pieces.back().slot, tuned,
                   static_cast<unsigned>(tuningAt), untuned, namedRows,
                   static_cast<std::size_t>(pwmRow ? 1 : 0), pwmRow ? 16 : -1, pwmFrames, drums.rows,
-                  static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes, envelopeNote);
+                  static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes, envelopeNote,
+                  streamedNote.c_str());
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

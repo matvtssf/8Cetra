@@ -742,6 +742,173 @@ candidates that the measurements still allow are (a) the sample's LOOP point/BRR
 streaming), and (b) ChipSynth's channel 5 being a different voice/slot than the app's track 4 in this
 capture. Both are checkable against the sample bytes at `$47EA` and the DSP registers already recorded.
 
+## 6D4. Driver-streamed samples (the "pitched noise" instrument): what the driver actually rewrites, the generic animator, and the export trade (2026-10-20)
+
+The user's ruling for this round, verbatim: *"we do it like we did the pulse width modulation. It only
+PLAYS in our player, and plays in the driver because the driver does it in real time, but then when it
+converts to Playstation we use the sample, fair trade?"* Implementing that trade needed the measured answer
+to one question, per song and per S-DSP DIR slot: **does the game's driver rewrite a sample payload while a
+voice plays it, or is the sample static?** The previous round had two snapshots' worth of evidence
+(section 6D2/6D3) and a hypothesis; this section is the measurement over a corpus and the mechanism built
+from it.
+
+### 6D4.1 The capture (tool, method, windows)
+
+`tools/capture_streamed_sample.py` (new; survey + focus modes, both documented in its docstring) is the
+oracle. A `.spc` restores the APU state and the SPC700 then runs the game's unmodified driver, so a headless
+`mesen-mcp` Mesen (launched only through `tools/mesen_launch.ps1`; MOTW checked, headless `--testRunner`,
+bounded lifetime, own pid only, never `load_rom`) is a hardware oracle for what the cartridge's driver does
+to ARAM. Per observed emulated frame the survey reads the 128-byte S-DSP register file
+(`memory_type 23`), the 512-byte DIR page (2 reads), and the union of every DIR-listed BRR payload span
+(walked in the **snapshot's** ARAM - the echo ring overwrites the headers of stale entries, measured:
+CT slot 34 is 1,449 bytes from the snapshot and 18 bytes walked live); every ~30 frames it reads the whole
+64 KiB ARAM and diffs it, nothing excluded. It records all 8 voices (SRCN/ENVX/PITCH/VOLL/VOLR),
+PMON/NON/EON/FLG/ENDX, the DIR entries, a hash per slot payload with the exact bytes of every distinct
+state, and the frame-delta histogram. A second `--focus` pass replays the same window reading only the
+slots the survey found changing, one sample per emulated frame (mean interval 1.018-1.116 frames), which is
+where frame-exact states and true write rates come from.
+
+**The corpus and the windows.** 12 fixtures, 31,773 emulated frames (528.7 emulated seconds = 8.8 emulated
+minutes), 9,839 complete state samples. The four named test songs are FF6 `Strong Wind` (slots 3 and 4:
+the PMON modulator SRCN 4, pitch 689..2589, and its carrier SRCN 3), FF6 `Slam Shuffle` (slots 1-7,
+incl. SRCN 7 at pitch 12384/24576), FF5 `Musica Machina` (8 played slots), CT `999 Voice of Lavos`
+(slots 1, 4, 6, 32, 33; slot 4 is the 45-byte "79-sample" sound of 6D3). The other eight are the CT/FF6
+ambient sound-effect rips where a streamed noise payload is most plausible: CT Blackbird Outside,
+Earthquake, Rain and Flowing Water, Tsunami, Fall of Zeal, Ocean Waves, Time Vortex; FF6 Rumbling. Windows
+are per fixture in `scratch/stream/REPORT.md` and in the generated table's `framesCovered`; the FF6 and FF5
+songs were still sounding when their 129.7 s window closed (not a proof for the whole track), CT Voice of
+Lavos ends inside its window (630 frames, then trailing silence), and the ambient rips cover ~30 s each.
+
+### 6D4.2 The measured answer, per song
+
+**No played DIR slot's payload was rewritten in any captured window.** The capture classifies every
+animated span; across all 12 fixtures the decisive list ("played by a sounding voice, changed outside the
+echo ring, not a stale DIR record") is **empty**:
+
+| fixture | window | played slots (all STATIC) | the "pitched noise" channel |
+|---|---|---|---|
+| FF6 `Strong Wind` (= `ff6-s03.spc`) | 1..1198 (19.9 s) | 3, 4 | SRCN 4 (voice 2) modulates SRCN 3 (voice 3), PMON=$0A, NON=$00; SRCN 4 never changes |
+| FF6 `Slam Shuffle` (`ff6-205`) | 1..7799 (129.8 s) | 1,2,3,4,5,6,7 | voices 5/6 play SRCN 7 at pitch 12384/24576; slot 7 never changes |
+| FF5 `Musica Machina` | 3..7794 (129.7 s) | 0,3,4,6,32,33,34,35 | all eight static; every animated span is echo-overlap |
+| CT `999 Voice of Lavos` | 1..630 (10.5 s) | 1,4,6,32,33 | slot 4 ($47EA/$4805, 45 B = 80 samples) static for the song |
+| 8 ambient rips | ~30 s each | 13 slots total | all static |
+
+What IS rewritten, and why it is not this feature:
+
+* **Chrono Trigger's resident PWM pulse**, DIR slot 16 at ARAM `$1DC2`/`$1DCB`: the 45-byte payload is
+  rewritten **once per emulated frame** (focus capture: median write interval 1 frame, 59.05 Hz and
+  53.87 Hz on two runs; the rate reported is `60.0988 / mean interval` and the host sample interval is
+  1.018-1.116 frames, so "one write per frame" is the stable statement, not the last digit). 62/63 distinct
+  payload states, 31 duties 33..63 of 64, symmetric triangle of period **19.87 frames = 3.025 Hz** on this
+  capture, which reproduces section 6.1's dense trace (19.716 frames / 3.048 Hz) within the read noise. It
+  is **not played by any voice in any of the 12 fixtures** and already has its own measured law
+  (`AkaoBank::PwmPulse`); the capture's per-frame states are now the regression data for it.
+* the **S-DSP echo ring** (ESA/EDL), which the hardware writes every sample - already modelled by
+  `chip::SnesEcho`, not sample data;
+* **stale DIR entries** aliasing the driver's own variables: FF6-S03 slots 102/122 and FF6-205 slots 74/104
+  point into the zero page/stack/driver data area. FF6-205 slot 74 (`$F864`, loop `$0000`, 27 bytes) is the
+  one that animates: a single byte `$F86C` cycles 8 values, about one write per emulated frame, and **no
+  voice ever selects SRCN 74** - a stale record, not a sample.
+
+**So the noise instrument this round was about is a STATIC sample.** The real-time thing the user heard in
+`999 Voice of Lavos` was not ARAM streaming: it was the APU's noise **generator** (the S-DSP LFSR), whose
+clock was being dropped by the Player's cue builder - fixed in section 6D2. The user's "79-sample sound
+that must be updating" is most consistent with the resident slot-16 pulse (also a 45-byte/80-sample
+payload, rewritten every frame) plus the hardware noise generator, not with slot 4.
+
+### 6D4.3 What was built
+
+* **`AkaoBank::StreamedSample`** (`core/include/akseq/play/akao_bank.h`): the generic form of the PWM
+  pattern. `startAddress`/`loopAddress`/`attackBytes` say where the animator writes and what it must not
+  touch; `updateHz` is the measured rewrite rate; `staticFrame` is the captured state the bank's own sample
+  bytes are (the export trade's representative); `frames` are equal-length PSX-ADPCM runs, written from the
+  row's `spuLoop`. `frameIndexAt()` quantises to the measured rate first (the driver writes at frame
+  boundaries), then plays the captured states in order and repeats - that REPETITION is the approximation,
+  stated rather than hidden: a capture records a finite window of a driver's output, not its generator.
+* **`Player::applyStreamedSampleFrame`** (`core/src/play/player.cpp`), the second case of the PWM animator:
+  copied out of the bank at load like `pwmPulse_`, wakes the render loop at the same modulation step
+  boundary (`!streamedSamples_.empty()` added to the condition that already names `pwmPulse_`), and writes
+  one precomputed loop-region frame per row into SPU RAM with `chip_.ram.writeBlock`. Only the loop bytes
+  are rewritten, so attack, pitch, envelope, pan and phase are untouched and nothing retriggers - the same
+  rule as the pulse.
+* **The capture, baked and gate-checked.** `tools/make_streamed_sample_table.py` reads the capture evidence
+  (`scratch/stream/INDEX.json` + the per-fixture survey/focus JSON) AND the `.spc` files themselves and
+  emits `core/include/akseq/codec/snes/streamed_samples_generated.h`: 12 capture rows (whole-file sha256,
+  window, played counts), 42 played-slot rows (slot, DIR start/loop, payload length + sha256, sounding voices
+  bitmask, verdict), and 1 animated row (the resident pulse: 63 captured 45-byte states, update rate,
+  static representative). Hard checks, each failing loudly with the count that disagreed: exactly the 12
+  expected fixtures, expected title/game/whole-file sha256, every played slot's DIR entry and payload
+  sha256 **recomputed from the file**, every played verdict static and the decisive list empty (a future
+  capture that finds a played streamed slot is new information and the generator refuses to bake it
+  silently), the pulse's 5-block/loop-at-byte-9 structure in every state, its write rate and median
+  interval, and the one state equal to the snapshot's payload. Registered in
+  `tools/check_generated_provenance.py`'s MAPPING; `--check` green.
+* **The bank join and report.** `buildSnesSpcSlotBankForImport` looks the loaded snapshot up by WHOLE-FILE
+  sha256 (`codec::snes::kStreamedSampleCaptures`), populates `AkaoBank::streamedCapture` (title, window,
+  played/static counts, the pulse's captured states), and appends one sentence to the bank detail, verified
+  on the built binary:
+  `streamed-sample capture: Voice of Lavos -- 5 played sample slot(s) measured STATIC over 630 emulated
+  frame(s) (122 state samples), so the driver rewrites no sample here and the exported snapshot is the
+  driver's own bytes; the only animated ARAM payload in that snapshot is the resident PWM pulse (slot 16,
+  63 captured state(s), one write per emulated frame at 53.87 Hz), which is the PwmPulse row, not a
+  streamed sample`.
+  A song whose snapshot was not captured gets NO row (a different CT snapshot cannot inherit this one's
+  verdict) - the join key is the file's own sha256, the same content-join discipline the CT sample names
+  use. The seam that attaches an animated SAMPLE row (`kind == 1`) is wired and refuses a capture that does
+  not fit the row's geometry (`play::buildStreamedSampleAnimation`: every captured state must be a
+  terminated BRR payload of the row's length, the static state must be the snapshot's payload, the loop body
+  must resample to exactly the row's loop block run, and each frame must encode to that run - a mismatch is
+  a named error, not an approximation). There are none in this corpus; the seam exists so the first one that
+  is found needs no new plumbing.
+* **The export trade, stated in every report** (`play::streamedSampleExportReport`, called by the four SNES
+  writers in `driver/builtin_outputs.cpp` and by the FF8/FF9 writers): an SNES target is told the target's
+  unmodified driver performs the rewrite, no animation is written, and the base snapshot's sample bytes stay;
+  a PlayStation target is told the STATIC representative frame (the bank's own sample bytes) is what the file
+  carries, because there is no in-sample animator on PSX. The capture's own verdict is included, so an
+  export report for a captured song says "N played slots measured static" even when there is no animation to
+  trade.
+
+### 6D4.4 Verification
+
+`tests/streamed_samples.cpp` (new, registered as `streamed_samples`) is the gate, in five sections:
+[1] the generated table *is* the measurement (12 captures; all 42 played rows static; exactly one animated
+payload, slot 16 at `$1DC2`/`$1DCB`, 63 distinct 5-block states ending END|LOOP, >=31 distinct duties,
+static representative present); [2] the REAL banks carry no animation and say so (CT Voice of Lavos, FF6
+Strong Wind, FF5 Musica Machina each build with `streamedSamples` empty and a capture summary whose counts
+match the table; the SRCN 4 row's SOURCE bytes hash to the capture's measured static payload - the join
+key proven on the bank; a CT snapshot that was not captured carries no borrowed verdict); [3] the animator
+fed the real captured states and the real row geometry (one PSX frame per captured state, the row's own
+loop address, the bytes before the loop untouched, the decoded high-run spread is a moving pulse width),
+plus three refusals (wrong static frame, truncated state, no PSX run); [4] the Player A/B - a synthetic bank
+plays a short TONAL loop, the same bank with frames taken from the user's own `wave/noise2.wav` is rendered
+through the real `Player`, and the animated render must differ from the static one AND its spectral flatness
+must move toward the reference noise's, with a byte-identical negative control when the animator is absent;
+[5] the export trade both ways - the report lines for each target, and an actual `ff6` export of the real
+Strong Wind fixture with a streamed row attached, whose report carries the SNES trade and whose exported
+snapshot keeps the base's SRCN 4 sample bytes and directory entry verbatim.
+
+### 6D4.5 Honest limits
+
+* **No shipped song attaches an animation.** The capture found none, so the generic animator is exercised by
+  the tests and by the captured resident-pulse states rather than by a real streamed SAMPLE. If a later
+  capture finds one, the generator refuses to bake it until it is wired - deliberately loud rather than
+  silently approximate.
+* **The Player A/B is synthetic for the audio character.** The capture is the evidence that no shipped song
+  streams; the user's reference noise is the character the animator must produce, and the A/B proves the
+  mechanism reaches the chip and changes the timbre. It does not claim any shipped song sounds different
+  because of it (none does today).
+* **The replay is not frame-locked.** A two-run probe with an identical read pattern matched 89 of 261 voice
+  rows at the same `frame_count` (DIR page 261/261): the emulator's sub-frame phase between the SNES frame
+  boundary and the SPC700's writes is not reproduced between runs. Survey frame numbers therefore cannot be
+  joined to focus frame numbers; each run's own per-frame sequence is valid and the rates are computed
+  within one run. The generated table records one run's pulse states; they are evidence, not a bit-exact
+  cycle.
+* **Absence is bounded by the windows**, and a rewrite that writes identical bytes is invisible to any byte
+  diff (and inaudible).
+* **The FF5 (V3) noise clock is still quantised** (`$DD -> 0xAC {a & 0x3F}` in the V3 converter, and the FF5
+  writer maps a flagged operand back to a PSX clock), the same class of defect the CT/Player fix in 6D2
+  addressed but for a different driver; it needs its own measurement of `$DD`'s operand and round trip.
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the

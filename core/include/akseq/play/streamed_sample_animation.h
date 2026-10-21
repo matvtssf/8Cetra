@@ -1,0 +1,72 @@
+// Akao Sequencer -- the generic animator for a SAMPLE the driver rewrites while it plays.
+//
+// WHAT THIS IS AND WHY IT IS NOT THE PWM. `AkaoBank::PwmPulse` is one MEASURED law (Chrono Trigger's
+// resident instrument-16 pulse: a duty triangle, 31 frames). The user's ruling for the noise instrument
+// generalises that shape to any captured stream: *"we do it like we did the pulse width modulation. It
+// only PLAYS in our player, and plays in the driver because the driver does it in real time, but then
+// when it converts to Playstation we use the sample, fair trade?"* So `AkaoBank::StreamedSample` carries
+// a frame set and a measured update rate; this file turns a CAPTURE of the driver's own BRR payload
+// states into the PSX-ADPCM frames that animator writes, and states the export trade in one sentence per
+// target.
+//
+// THE MEASUREMENT IS THE INPUT, NOT THIS FILE. `tools/capture_streamed_sample.py` writes the captured
+// BRR states, `tools/make_streamed_sample_table.py` bakes them into
+// `codec/snes/streamed_samples_generated.h`, and this builder refuses anything that does not add up --
+// a state whose BRR walk does not terminate, a static frame that is not the snapshot's payload, a
+// captured loop that does not land on the row's own PSX loop block, a frame whose PSX run has a
+// different length from the static row's. A capture that cannot be reproduced exactly is not played as
+// if it had been.
+
+#pragma once
+
+#include "akseq/play/akao_bank.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::play {
+
+// One captured streamed-sample row turned into animation frames.
+struct StreamedSampleAnimationRequest {
+  // THE ROW THE BANK ALREADY BUILT (its spuStart/spuLoop are the PSX addresses the Player writes, and
+  // `storedRateHz` is the rate the row was resampled to).
+  AkaoArticulation row;
+  // THE ROW'S WHOLE PSX-ADPCM RUN, in bytes (multiple of 16). The bank builder knows it (the next row's
+  // start), and it is what makes the loop-region geometry checkable.
+  std::uint32_t rowPsxBytes = 0;
+  // THE SNAPSHOT'S BRR PAYLOAD the row was transcoded from, and the BRR byte offset of its loop. The
+  // captured states must be the same length, and `framesBrr[staticFrame]` must equal this payload.
+  std::span<const std::uint8_t> sourceBrr;
+  std::uint32_t sourceBrrLoop = 0;
+  // THE MEASURED WRITE RATE, one write per emulated frame for the one payload this corpus streams.
+  double updateHz = 0.0;
+  // THE CAPTURED STATE THAT IS THE SNAPSHOT'S OWN PAYLOAD -- the static representative the PSX export
+  // trade names. -1 when no captured state matched (the builder refuses rather than guess one).
+  std::int32_t staticFrame = -1;
+  std::vector<std::span<const std::uint8_t>> framesBrr;
+};
+
+struct StreamedSampleAnimationResult {
+  bool ok = false;
+  AkaoBank::StreamedSample sample;
+  std::string error;  // why it was refused, empty when ok
+};
+
+// Build the animator's frames from a capture. The animation writes ONLY the loop region (the bytes
+// before the row's spuLoop are never touched, so the attack, pitch, envelope and phase are untouched --
+// the same rule as the PWM pulse). Every frame is re-encoded at the row's own stored rate, resampled
+// loop-continuously from the captured BRR loop body, and must land on exactly the row's own loop block
+// count; a frame that does not is an error, not an approximation.
+[[nodiscard]] StreamedSampleAnimationResult buildStreamedSampleAnimation(
+    const StreamedSampleAnimationRequest& request);
+
+// THE USER'S TRADE, AS EXPORT-REPORT LINES. For an SNES target the driver does the rewriting itself, so
+// nothing is written as animation and the base snapshot's bytes stay; for a PlayStation target there is
+// no in-sample animator, so the static representative frame the bank already carries IS the trade. The
+// capture's own verdict (every played slot static, for every song captured so far) is stated too, so an
+// export report never leaves the reader guessing which half applied.
+[[nodiscard]] std::vector<std::string> streamedSampleExportReport(const AkaoBank& bank, bool snesTarget);
+
+}  // namespace akseq::play

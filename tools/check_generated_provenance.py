@@ -51,6 +51,11 @@ MAPPING = {
     # shares that join's provenance but not its generator.
     "core/include/akseq/codec/snes/ct_rom_slot_adsr_generated.h":
         ["tools/make_ct_slot_adsr.py"],
+    # THE STREAMED-SAMPLE CAPTURE: one generator bakes the Mesen evidence (scratch/stream/INDEX.json plus
+    # the per-fixture survey/focus JSON written by tools/capture_streamed_sample.py) and the .spc fixtures
+    # into the table the bank builder joins on. Its hard checks are in the generator, not in this gate.
+    "core/include/akseq/codec/snes/streamed_samples_generated.h":
+        ["tools/make_streamed_sample_table.py"],
 }
 
 

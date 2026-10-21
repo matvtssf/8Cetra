@@ -345,6 +345,25 @@ struct AkaoBank {
   // FF7/PSF bank and every SNES snapshot whose payloads the capture found static.
   std::vector<StreamedSample> streamedSamples;
 
+  // WHAT THE MESEN CAPTURE MEASURED FOR THIS BANK'S SONG, when the snapshot is one of the captured
+  // fixtures (`codec/snes/streamed_samples_generated.h`, docs/94 section 6D4). Set by
+  // `buildSnesSpcSlotBankForImport`; empty for every bank whose snapshot was not captured. It exists so an
+  // EXPORT REPORT can state the trade for the song ("N played slots measured static; no animation exists to
+  // write" / "the one animated payload is the resident PWM pulse") instead of silently writing bytes, and so
+  // the app can name what the capture covered. The Player does not read it.
+  struct StreamedSampleCaptureSummary {
+    std::string title;
+    std::string game;
+    std::uint32_t framesCovered = 0;
+    std::uint32_t samples = 0;
+    std::uint16_t playedSlots = 0;
+    std::uint16_t staticPlayedSlots = 0;
+    std::size_t animatedDirPayloads = 0;
+    double residentPwmHz = 0.0;
+    std::size_t residentPwmStates = 0;
+  };
+  std::optional<StreamedSampleCaptureSummary> streamedCapture;
+
   // =============================================================================
   // CHRONO TRIGGER'S PERCUSSION KIT (the driver's `$FB`/`$FC` drum mode)
   // =============================================================================

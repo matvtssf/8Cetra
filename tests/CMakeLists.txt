@@ -511,6 +511,23 @@ if(NOT AKSEQ_NO_CHIP)
       "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
   add_test(NAME snes_auto_bank COMMAND snes_auto_bank)
   set_tests_properties(snes_auto_bank PROPERTIES SKIP_RETURN_CODE 3)
+
+  # DRIVER-STREAMED SAMPLES (docs/94 section 6D4): the user's noise-instrument ruling -- "we do it like we
+  # did the pulse width modulation ... when it converts to Playstation we use the sample, fair trade?" The
+  # measured answer is a generated table (12 Mesen-captured fixtures, every PLAYED slot static, one
+  # genuinely animated payload: CT's resident PWM pulse), and the feature is the generic animator plus the
+  # export trade. The table section is fixture-free; the bank/animation/export sections need the .spc
+  # fixtures; the Player A/B needs the user's reference audio (wave/noise2.wav) and skips without it.
+  add_executable(streamed_samples streamed_samples.cpp)
+  target_link_libraries(streamed_samples PRIVATE akseq_core)
+  target_compile_options(streamed_samples PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(streamed_samples PRIVATE
+      "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\""
+      "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+      "AKSEQ_CT_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\""
+      "AKSEQ_WAVE_DIR=\"${CMAKE_SOURCE_DIR}/wave\"")
+  add_test(NAME streamed_samples COMMAND streamed_samples)
+  set_tests_properties(streamed_samples PROPERTIES SKIP_RETURN_CODE 3)
 endif()
 
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
