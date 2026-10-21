@@ -2901,6 +2901,115 @@ void ctTrumpetRowIsInTune() {
   }
 }
 
+// --- S: THE PAN EFFECT IS A TRIANGLE PAN LFO, CONVERTED NATIVELY --------------------------------
+//
+// THE USER: "1. Ruined World's missing panbrello". The Mesen oracle settled what `$CD` is by reading the
+// driver's own state cells (`scratch/ct/pan_operand_law.md`): countdown reload = (speed+1)&0xFE ticks
+// (the tick IS one sequencer tick), the target operand sets the HALF-DEPTH panM = target&0x7F mirrored by
+// `^0x7F` when bit 7 is set, the sweep starts at centre, and half period = countdown ticks, so
+// `f = tickHz/(2*countdown)` with tickHz from the tempo in force. Measured on hardware: 201 Ruined World's
+// six sites have targets 235/56/127/90/100/90 (panM 20/56/127/90/100/90) at 0.546/0.320/0.114/0.911/
+// 0.911/0.911 Hz; 304 Corridors' two sites are 127/129 (panM 127/126) at 0.2311 Hz. The conversion emits
+// FF7's real pan LFO: 0xBD depth = panM (the model's swing is depth/128, the driver's is panM/128), 0xBC
+// rate on the 16-entry triangle form, and 0xBE for `$CE`.
+void ctPanLfoConversion() {
+  std::printf("S. the pan effect ($CD/$CE): a triangle pan LFO, converted natively\n");
+  // ---- 1. SYNTHETIC: `$CD 24 90` at CT tempo 130 -> panM 90, ~2.17 Hz on the triangle ------------
+  {
+    std::vector<std::uint8_t> track0 = {0xF0, 0x82, 0xCD, 24, 90, 0xCE, 0xEB};
+    const SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &track0);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "a synthetic CT stream with `$CD` decodes: " +
+                              (converted.ok() ? std::string("ok") : converted.error.detail));
+    if (converted.ok()) {
+      const std::vector<std::uint8_t> depths = operandsForOpcode(converted.value, 0xBD);
+      Check(depths.size() == 1 && depths[0] == 90,
+            "the target operand 90 becomes 0xBD PanLfoDepth 90 (the driver's half-depth panM, and the "
+            "model's depth/128 swing matches the driver's panM/128); got " +
+                std::to_string(depths.size()));
+      const std::vector<std::uint8_t> arms = operandsForOpcode(converted.value, 0xBC);
+      Check(arms.size() == 1, "one 0xBC PanLfo arm event; got " + std::to_string(arms.size()));
+      // speed 24 -> countdown 24; CT tempo operand 130 -> 130.21 BPM -> 104.17 ticks/s ->
+      // f = 104.17 / 48 = 2.170 Hz; the triangle's 16-entry grid puts that on rate code 7 (2.176 Hz).
+      Check(!arms.empty() && arms[0] == 7,
+            "the rate code is 7 on the 16-entry triangle grid (2.176 Hz against the measured law's "
+            "2.170 Hz); got " + std::to_string(arms.empty() ? 255 : arms[0]));
+      int armForm = -1;
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xBC && event.operandBytes >= 2) armForm = static_cast<int>(event.raw[1]);
+        }
+      }
+      Check(armForm == 9,
+            "the form is 9 = the plain 16-entry TRIANGLE, the waveform the oracle measured; got " +
+                std::to_string(armForm));
+      Check(countOpcodeAllTracks(converted.value, 0xBE) == 1,
+            "`$CE` becomes one 0xBE PanLfoOff");
+    }
+  }
+  // ---- 2. THE MIRROR BIT: target 235 has bit 7 set -> panM = (235 & $7F) ^ $7F = 20 -------------
+  {
+    std::vector<std::uint8_t> track0 = {0xF0, 0x82, 0xCD, 24, 235, 0xEB};
+    const SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &track0);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "a `$CD` with the mirror bit set decodes");
+    if (converted.ok()) {
+      const std::vector<std::uint8_t> depths = operandsForOpcode(converted.value, 0xBD);
+      Check(depths.size() == 1 && depths[0] == 20,
+            "target 235 sets the mirror bit, so panM = 107 ^ $7F = 20 -- the handler's `eor a,#$7F` at "
+            "ARAM $1413; got " + std::to_string(depths.empty() ? 255 : depths[0]));
+    }
+  }
+  if (!fixturesPresent()) {
+    std::printf("S. the pan fixtures SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  // ---- 3. THE FIXTURES: Ruined World's six sites' depths, Corridors' two -------------------------
+  {
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath("201 Ruined World.spc"));
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    Check(snapshot.ok(), "201 Ruined World.spc is a usable .spc for the pan check");
+    if (snapshot.ok()) {
+      const auto converted = snes::decodeFf6SpcToFf7(snapshot.value);
+      Check(converted.ok(), "201 Ruined World.spc decodes for the pan check");
+      if (converted.ok()) {
+        std::vector<int> depths;
+        for (const std::uint8_t value : operandsForOpcode(converted.value, 0xBD)) {
+          depths.push_back(static_cast<int>(value));
+        }
+        std::sort(depths.begin(), depths.end());
+        const std::vector<int> expected = {20, 56, 90, 90, 100, 127};
+        Check(depths == expected,
+              "Ruined World's six `$CD` sites become the oracle's six half-depths 20/56/127/90/100/90 "
+              "(sorted 20/56/90/90/100/127), so all six panbrellos now exist");
+        Check(countOpcodeAllTracks(converted.value, 0xBC) == 6,
+              "and each site arms a real pan LFO (6 x 0xBC) -- the user's missing panbrello is present, "
+              "and not as a one-way slide");
+      }
+    }
+  }
+  {
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath("304 Corridors of Time.spc"));
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    Check(snapshot.ok(), "304 Corridors of Time.spc is a usable .spc for the pan check");
+    if (snapshot.ok()) {
+      const auto converted = snes::decodeFf6SpcToFf7(snapshot.value);
+      Check(converted.ok(), "304 Corridors of Time.spc decodes for the pan check");
+      if (converted.ok()) {
+        std::vector<int> depths;
+        for (const std::uint8_t value : operandsForOpcode(converted.value, 0xBD)) {
+          depths.push_back(static_cast<int>(value));
+        }
+        std::sort(depths.begin(), depths.end());
+        const std::vector<int> expected = {126, 127};
+        Check(depths == expected,
+              "Corridors' two `$CD` sites become half-depths 127 and 126 (target 127, and target 129 with "
+              "the mirror bit -> 126): the two slow full-width triangles the oracle measured");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2915,6 +3024,7 @@ int main() {
   ctTransposeIsFoldedIntoKeys();
   ctTwoVolumeCellsMultiply();
   ctTrumpetRowIsInTune();
+  ctPanLfoConversion();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

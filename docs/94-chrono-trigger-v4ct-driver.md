@@ -787,21 +787,38 @@ it (`scratch/ct/pan_report.md`, `scratch/ct/pan_timeseries.csv`), and the user w
   one way and stops is a ramp.
 * **THE CONTROL.** `104 Peaceful Days` (no `$CD`) shows NO pan gesture in 25 s: the detector's negative
   control passes.
-* **THE OPERAND LAW, first two points.** The converter now prints every `$CD` site's operands. Ruined
-  World's sites are: t0 speed 40/target 235, t1 speed 68/target 56, t2 speed 192/target 127, t3 speed
-  24/target 90, t4 speed 24/target 100, t5 speed 24/target 90; Corridors' two sites are speed 192, targets
-  127 and 129. Correlating with the trace (OneToOne: voice = track): **speed 24 -> 0.911 Hz and speed 192
-  -> 0.114 Hz, i.e. frequency x speed = 21.9** -- so the rate law is `f = 21.9 / speed` Hz (0.9125 Hz and
-  0.1141 Hz against the measured 0.911 / 0.114). The DEPTH law is being settled from the same traces (the
-  mirror rule `target` vs `$7F - target` predicts a pan span that the measured VOL swings do not yet
-  confirm); until it is measured the sites stay dropped-and-counted rather than being invented.
-* **WHERE THE CONVERSION GOES.** FF7's model has a real pan LFO -- `0xBC PanLfo(raw rate, form)`, `0xBD
-  PanLfoDepth`, `0xBE PanLfoOff` -- and the Player decodes and applies all three, so the oscillating form
-  has a faithful native target with NO per-tick bake. The ramp form has `0xAB PanFade` (length, target).
-  The FF4/FF5/FF6 output writers are the other half of the user's ruling: those drivers have no pan LFO,
-  only a one-way pan slide, so a pan LFO written to them must be BAKED as a chain of the target driver's
-  own pan-slide commands (a few bytes per step, never a per-tick pan write) -- "Panbrello must be baked
-  with pan slides that FF4/5/6snes use if those are the output drivers" (2026-10-20).
+* **THE OPERAND LAW, measured from the driver's own state cells.** The handler is at ARAM `$1998` (found
+  by matching FF6's documented `$CD` handler with its operands wildcarded), its per-tick consumer at
+  `$083F`, and the per-track cells are `$F340` (countdown reload), `$F341` (countdown), `$F3E0/$F3E1` (step,
+  8.8) and `$F4C0/$F4C1` (pan accumulator); `$0171` holds the target operand itself and reads back exactly
+  the six Ruined World targets (235/56/127/90/100/90) and the two Corridors targets (127/129), which also
+  confirms the track order. THE LAW: **countdown = `(speed+1)&$FE` ticks** and THE DRIVER'S PAN-LFO TICK IS
+  ONE SEQUENCER TICK; **half-depth `panM` = `target & $7F`, mirrored by `^$7F` when target bit 7 is set**
+  (the handler's `eor a,#$7F`); the sweep **starts at centre** (the accumulator is cleared at `$19F1`), the
+  pan is `128 + acc/256` (0..255, centre 128) and the extremes are `128 +/- panM` = `64 +/- panM/2` in
+  0..127 units; **half period = countdown ticks**, so `f = tickHz / (2 * countdown)` with the tick rate from
+  the TEMPO IN FORCE. Measured rates confirm it across all sites: 201 at 54 BPM (43.2 ticks/s) gives
+  speed 40/68/192/24 -> 0.546/0.320/0.114/0.911 Hz (measured 0.5464/0.3197/0.1143/0.9106), and 304 at
+  111.61 BPM (89.3 ticks/s) gives its speed-192 sites 0.231 Hz (measured 0.2311). The earlier "21.9/speed"
+  constant was THIS song's tick rate/2, not a universal law -- the implementation reads the tempo at each
+  site. The VOL relation `R = round(V*p/256), L = V - R` was validated on all eight sites.
+* **LFO OR PAN FADE?** A movement is `$CD` iff that track's `$0171` target cell is non-zero. 201 has all
+  six gestures as `$CD` LFOs (including the small +/-10 and +/-28 ones); 304 has `$CD` only on tracks 5/6,
+  so its target-seeking ramps and fast bursts are a different command (the format's pan-fade family) and are
+  NOT converted as LFOs.
+* **WHAT THE BUILD DOES NOW.** `$CD` is converted to FF7's real pan LFO: `0xBD PanLfoDepth` with the operand
+  `panM` (the model's swing is `depth/128`, the driver's is `panM/128`, so they are the same number), then
+  `0xBC PanLfo` with the rate quantised onto the **16-entry plain triangle** form the oracle measured
+  (`kFf6LfoShapeTriangle`) and the shape id; `$CE` becomes `0xBE PanLfoOff`. No per-tick bake. Each site's
+  diagnostics record the countdown, panM, source Hz, the tempo used, the FF7 rate code and the cents error.
+  Verified by `tests/ct_snes.cpp` section S: Ruined World yields the oracle's six half-depths
+  20/56/127/90/100/90 and six arms; Corridors yields 127/126; the synthetic cases pin the rate code (7 at
+  2.17 Hz), the triangle form id 9, the mirror bit (target 235 -> panM 20) and `$CE -> 0xBE`.
+* **THE OTHER HALF OF THE USER'S RULING, still open.** The FF4/FF5/FF6 output writers have no pan LFO, only
+  a one-way pan slide, so a model pan LFO written to those targets must be BAKED as a chain of the target
+  driver's own pan-slide commands (a few bytes per step, never a per-tick pan write) -- "Panbrello must be
+  baked with pan slides that FF4/5/6snes use if those are the output drivers" (2026-10-20). That bake is not
+  implemented yet; the model now carries the effect in the form it needs.
 
 ## 6I. The native `ct` writer's percussion pitch: a measured open delta (2026-10-20)
 

@@ -862,6 +862,32 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   // HOW MANY TRACKS GOT AN IN-STREAM LOOP. Reported through the diagnostics (a `tally` line) so a
   // regression to metadata-only is visible in the conversion's own output rather than only in the probe.
   std::size_t loopsEmitted = 0;
+  // ---- THE TEMPO IN FORCE AT EACH TICK, for the pan LFO's rate ------------------------------------
+  //
+  // THE DRIVER'S PAN-LFO TICK IS ONE SEQUENCER TICK (measured: 201 Ruined World's LFO half-periods are
+  // 110/188/526/66 frames at 54 BPM = 43.2 ticks/s against a measured 43.6 ticks/s tick; 304 Corridors'
+  // 260-frame half-periods at 111.61 BPM = 89.3 ticks/s against a measured 88.8). So a `$CD` site's
+  // frequency in Hz is `tickHz / (2 * countdown)`, and `tickHz` depends on the tempo in force when the
+  // site runs. Mid-song `$F0` changes are rare but real, so this builds a (tick -> operand) map up front
+  // and the `$CD` case reads the last change at or before its own tick rather than assuming the head
+  // tempo.
+  std::vector<std::pair<std::int32_t, int>> tempoChanges;
+  for (const Ff6Track& track : song.tracks) {
+    for (const Ff6Event& event : track.events) {
+      if (event.opcode == 0xF0) tempoChanges.emplace_back(event.tick, static_cast<int>(event.raw[0]));
+    }
+  }
+  std::sort(tempoChanges.begin(), tempoChanges.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  const int headTempoOperand = song.tempoOperands.empty() ? 0 : song.tempoOperands.front();
+  const auto bpmAtTick = [&](std::int32_t tick) {
+    int operand = headTempoOperand;
+    for (const auto& change : tempoChanges) {
+      if (change.first > tick) break;
+      operand = change.second;
+    }
+    return operand > 0 ? ff6BpmForTempoOperand(operand, variant) : 120.0;
+  };
   // HOW MANY IN-STREAM TEMPO EVENTS WERE EMITTED. The source's `$F0` sites are the floor: every one
   // with a non-zero operand must become its own `0xE8`, so a shortfall is the dropped-change defect back.
   std::size_t tempoEventsEmitted = 0;
@@ -1388,33 +1414,55 @@ std::size_t adsrSlotEvents = 0;
         case 0xCC:  // TremoloOff
           build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
           break;
-        case 0xCD:  // the pan effect: (speed, targetPan) -- and it is an LFO, measured
-          // THE USER'S REPORT: "Ruined World's missing panbrello". This was dropped on the FF6 reading that
-          // `$CD` is a ONE-WAY SLIDE ("a slide travels once to a value, an LFO oscillates"), which docs/50
-          // section 4 itself recorded as an unresolved `[?]`. THE MESEN MEASUREMENT SETTLES IT
-          // (`scratch/ct/pan_report.md`, per-emulated-frame DSP trace of `201 Ruined World.spc`):
-          // **`$CD` is a TRIANGLE PAN OSCILLATION ABOUT CENTRE** -- period 66 frames = 0.911 Hz,
-          // half-period 33 driver updates, step 4 VOL units per update, depth 95/82/74 units (pan
-          // +48..-47) for three voices in step, plus a second slow LFO on one voice (period 525 frames =
-          // 0.114 Hz, full left-to-right). `304 Corridors of Time` shows a 0.233 Hz triangle on two voices
-          // AND target-seeking RAMPS on four others, so both gestures exist and the operands decide which.
+        case 0xCD: {  // the pan effect: a TRIANGLE PAN LFO, measured (docs/94 section 6H)
+          // THE USER'S REPORT: "Ruined World's missing panbrello". This used to be dropped on the FF6
+          // reading that `$CD` is a one-way slide, which docs/50 section 4 itself recorded as unresolved.
+          // THE MESEN MEASUREMENT SETTLED IT (`scratch/ct/pan_operand_law.md`, from the driver's own state
+          // cells at ARAM $1998/$083F and per-emulated-frame DSP traces):
+          //   * countdown reload = (speed + 1) & $FE ticks; the tick IS one sequence tick;
+          //   * the handler clears the accumulator, so the sweep starts at CENTRE and the pan is
+          //     `128 + acc/256` (0..255, centre 128);
+          //   * the target operand sets the HALF-DEPTH `panM` = target & $7F, mirrored (`^ $7F`) when bit 7
+          //     is set; the extremes are `128 +/- panM` = `64 +/- panM/2` in 0..127 pan units;
+          //   * half period = countdown ticks, so `f = tickHz / (2 * countdown)`, and `tickHz` is the
+          //     tempo's tick rate -- 201 at 54 BPM gives 0.911 Hz for speed 24 (measured 0.9106), 304 at
+          //     111.61 BPM gives 0.231 Hz for its speed-192 sites (measured 0.2311). The old "21.9/speed"
+          //     constant was THIS song's tick rate/2, not a universal law.
           //
-          // FF7's model HAS a real pan LFO (`0xBC PanLfo(rate, form)`, `0xBD PanLfoDepth`, `0xBE
-          // PanLfoOff`) and the Player decodes and applies it, so the oscillating form has a faithful
-          // target with no per-tick bake. This diagnostic prints each site's operands so the
-          // operand-to-rate law can be settled against the measured rates; the conversion is not invented
-          // here before that law is measured.
+          // THE TARGET IS FF7'S REAL PAN LFO, which the Player already applies: `0xBD` depth (the model's
+          // swing is `depth/128`, and the driver's is `panM/128`, so the operand IS `panM`), then `0xBC`
+          // (rate code on the 16-entry TRIANGLE form -- the measured waveform -- and the form id).
+          const int countdown = (static_cast<int>(a) + 1) & 0xFE;
+          int panM = static_cast<int>(b & 0x7F);
+          if ((b & 0x80) != 0) panM ^= 0x7F;  // the handler's `eor a,#$7F` mirror at ARAM $1413
+          if (countdown <= 0) {
+            tally.bump("$CD pan LFO dropped: its speed operand gives a zero-length driver period");
+            break;
+          }
+          const double tickHz = bpmAtTick(ev.tick) * 48.0 / 60.0;  // the model's PPQN is 48
+          const double sourceHz = tickHz / (2.0 * static_cast<double>(countdown));
+          double cents = 0.0;
+          const int rateCode = nearestCodeOnShape(kFf6LfoShapeTriangleLoop, sourceHz, &cents);
+          const double targetHz = (kFf7LfoHzAtRate1 * 39.0) /
+                                  (static_cast<double>(rateCode) * kFf6LfoShapeTriangleLoop);
+          build.pushRaw(0xBD, Category::Control, "PanLfoDepth", {static_cast<std::uint8_t>(panM)});
+          build.pushRaw(0xBC, Category::Control, "PanLfo",
+                        {static_cast<std::uint8_t>(rateCode), static_cast<std::uint8_t>(kFf6LfoShapeTriangle)});
           seq.diagnostics.push_back(
-              "pan effect at tick " + std::to_string(ev.tick) + ": $CD speed operand " +
-              std::to_string(static_cast<int>(a)) + ", target pan " + std::to_string(static_cast<int>(b)) +
-              " (the measured gesture at these sites is a triangle pan LFO about centre; docs/94 section 6H)");
-          tally.bump("$CD pan effect dropped: the measured gesture is a triangle pan LFO, but the "
-                     "operand-to-rate law is not yet measured; the per-site operands are recorded in the "
-                     "diagnostics");
+              "pan LFO at tick " + std::to_string(ev.tick) + ": $CD speed " + std::to_string(a) +
+              " target " + std::to_string(b) + " -> driver countdown " + std::to_string(countdown) +
+              " ticks, half-depth " + std::to_string(panM) + "/127, " + std::to_string(sourceHz) +
+              " Hz at " + std::to_string(static_cast<long long>(bpmAtTick(ev.tick))) + " BPM -> FF7 0xBD " +
+              std::to_string(panM) + " + 0xBC rate " + std::to_string(rateCode) + " form " +
+              std::to_string(kFf6LfoShapeTriangle) + " (" + std::to_string(targetHz) + " Hz, " +
+              std::to_string(static_cast<long long>(cents)) + " cents error)");
+          tally.bump("$CD pan effect emitted as FF7's real pan LFO (0xBD depth from the target operand, "
+                     "0xBC rate on the measured triangle form) through the driver's own operand law");
           break;
+        }
         case 0xCE:  // the pan effect off
-          tally.bump("$CE pan effect off dropped: FF7's 0xBE PanLfoOff is the target once the operand law "
-                     "is measured");
+          build.pushRaw(0xBE, Category::Control, "PanLfoOff", {});
+          tally.bump("$CE pan effect emitted as FF7's 0xBE PanLfoOff");
           break;
         case 0xCF: {  // NoiseFreq: the S-DSP FLG noise clock, mapped onto the PSX generator's clock
           // THE OPERAND IS 5 BITS. `docs/49` section 4: the handler at ARAM $14CB stores `a & $1F` into the
