@@ -1018,6 +1018,26 @@ per-voice-register comparison against the Mesen capture is limited to the regist
 capture's voice rows and the MCP's register view are different clock domains; noted rather than claimed as a
 match).
 
+
+**THE MESEN REGISTER COMPARISON (the objective's `akseq_spu_log` cross-check).** The captured hardware
+timeline for `999 Voice of Lavos` (`scratch/stream/999_Voice_of_Lavos.focus.json`, frame-stamped) and the
+converted model's own events are comparable after the model's tick clock (10.4186 ms/tick at 119.978 BPM,
+60.0988 emulated frames/s):
+
+| quantity | Mesen capture (hardware) | converted model / Player |
+|---|---|---|
+| FLG.NCK 16 -> 19 | frame 236 (3.93 s) | `0xAC` flagged NCK 19 at tick 384 = 4.00 s = frame 240.4 (4 frames = 66 ms later) |
+| PMON mask | 42 from frame 2, then 10 -> 2 -> 0 at frames 334/335/337 (5.56..5.61 s) | three `0xC6` PitchModOn at tick 0, **no `0xC7`** -- the model keeps all three pairs on to the end of the song |
+| NON (noise on) | 1 from frame 2, clears at frame 337 | one `0xC4` NoiseOn at tick 0, **no `0xC5`** |
+| voice 4 (the noise sample) | SRCN 4, ENVX ramps from 40, pitch register 1217 -> 483 | the bank's slot-4 row (the streamed-noise instrument); the app's earlier measurement read a constant pitch 613 against the cartridge median 483 (6D3) |
+
+The noise clock timing therefore MATCHES the hardware within four emulated frames, and the noise sample's
+identity matches (SRCN 4 / the same payload). The divergence to name: the hardware CLEARS the pitch-modulation
+and noise bits when the modulating voices finish (frames 334..337); the converted model emits only the ON
+commands, so the Player keeps the noise modulation alive for the rest of the song. That is the next
+measurement: model the driver's own clear-on-voice-end rule (or emit the offs) and re-compare this table --
+recorded as an open item, not guessed at here.
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the

@@ -1342,3 +1342,21 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
   shipped-exe verification re-run after this commit.
 
 2026-10-20 Streamed-noise package: 8Cetra-3417ad7-win64.zip sha256 414A3C80..., promoted to dist\\8Cetra; shipped exe re-run on all four fixtures (report shows 1 streamed-noise row each, exit 0), PSX export states the static-representative trade, SNES export keeps base bytes and states the driver-streams trade. Build-ui package isolation checks green (77/77 ui-strings both locales, selftests PASS).
+
+2026-10-20 Streamed-noise close-out: full suite green + the Mesen register comparison
+  * FULL CTEST GREEN: `ctest --test-dir build-crash` -> 138/138 passed (150 s). The earlier 137/138 was a
+    STALE BUILD TREE, not another workstream's regression: `locgen` writes the locale catalog into the build
+    tree, and the build tree's copy predated the other workstream's locale commit, so `loc_catalog` compared
+    source catalogs against a stale generated table (1535 vs 1536). Regenerating it (akseq_loc_catalog) and
+    rebuilding `loc_catalog` makes it pass; after a full build the same tree is green. Named because the
+    first reading was wrong and a stale artifact must not be reported as someone else's defect.
+  * THE MESEN REGISTER COMPARISON (objective item): the captured hardware timeline for 999 Voice of Lavos
+    vs the converted model -- FLG.NCK 16->19 at hardware frame 236 (3.93 s) vs model tick 384 = frame 240.4
+    (4 frames / 66 ms later, MATCH within the capture's own frame quantisation); PMON mask 42 then
+    10/2/0 at frames 334/335/337 and NON 1->0 at 337 vs the model, which emits three 0xC6/one 0xC4 at tick 0
+    and NO offs: the model keeps the noise modulation alive after hardware clears it, NAMED as the next
+    measurement (driver's clear-on-voice-end rule), not guessed.
+  * Re-verified on the shipped package (8Cetra-3417ad7): all four fixtures --report exit 0 and state the
+    streamed-noise row; PSX export states the static-representative trade; SNES export keeps base bytes and
+    states the driver-streams trade; selftests 15 run/0 failed/0 skipped; ui-strings 77/77 both locales;
+    full build-crash ctest 138/138.
