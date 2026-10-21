@@ -70,6 +70,7 @@
 #include "akseq/codec/snes/ct_sample_names.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/snes_export_base.h"  // suppliedSnesExportBase: the CT output base for the pan round trip
 #include "akseq/base/sha256.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
@@ -3010,6 +3011,63 @@ void ctPanLfoConversion() {
   }
 }
 
+// --- T: THE CT WRITER WRITES THE PAN LFO BACK AS THE DRIVER'S OWN `$CD` ---------------------------
+//
+// The model now carries `$CD` as a real pan LFO (section S). The `ct` output target runs the game's own
+// driver, whose pan command IS `$CD`, so the writer must invert the measured law rather than drop the
+// effect: `countdown = round(tickHz/(2*rateHz))`, `speed = countdown` (the handler reloads
+// `(speed+1)&$FE`), `target = depth` (the half-depth is `target & $7F`), and `0xBE` -> `$CE`. Without this
+// the same-game export of `201 Ruined World` reported "12 x PanLfo/PanLfoDepth/PanLfoOff: FF6 has no pan
+// LFO" and the written file would have lost the user's panbrello.
+void ctWriterWritesPanLfoBack() {
+  std::printf("T. the CT writer writes the pan LFO back as the driver's $CD\n");
+  if (!fixturesPresent()) {
+    std::printf("T. the pan export round trip SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  const std::vector<std::uint8_t> base = readFile(fixturePath("201 Ruined World.spc"));
+  Check(!base.empty(), "201 Ruined World.spc is readable as the export base");
+  if (base.empty()) return;
+  const auto snapshot = snes::SpcSnapshot::fromBytes(base);
+  Check(snapshot.ok(), "the base is a usable .spc");
+  if (!snapshot.ok()) return;
+  const auto model = snes::decodeFf6SpcToFf7(snapshot.value);
+  Check(model.ok(), "the base song decodes to the model that is then exported");
+  if (!model.ok()) return;
+  const std::size_t sourceArms = countOpcodeAllTracks(model.value, 0xBC);
+  Check(sourceArms == 6,
+        "the model carries six pan LFOs before export; got " + std::to_string(sourceArms));
+  // THE SAME SONG'S OWN REGION IS TOO SMALL FOR THE PAN COMMANDS: writing the six `$CD` sites instead of
+  // dropping them needs 299 bytes against this base's 282, and the writer refuses by name rather than
+  // truncating (the user's memory rule). So the round trip is taken onto the SUPPLIED CT base (4,784 bytes
+  // of region, still CT's own unmodified driver), which is the case a CT source needs anyway.
+  std::span<const std::uint8_t> exportBase = base;
+  const std::span<const std::uint8_t> supplied = snes::suppliedSnesExportBase("ct");
+  if (!supplied.empty()) exportBase = supplied;
+  Check(!exportBase.empty(), "a CT export base is available (the supplied base when present)");
+  const auto exported = snes::exportSnesSpc("ct", model.value, exportBase, snes::SpcExportOptions{});
+  Check(exported.ok(), "the same-game CT export succeeds on this song: " +
+                           (exported.ok() ? std::string("ok") : exported.error.detail));
+  if (!exported.ok()) return;
+  const auto written = snes::SpcSnapshot::fromBytes(exported.value.spc);
+  Check(written.ok(), "the written file is a readable .spc container");
+  if (!written.ok()) return;
+  const auto reDecoded = snes::decodeFf6SpcToFf7(written.value);
+  Check(reDecoded.ok(), "the written file re-decodes through the V4-CT reader");
+  if (!reDecoded.ok()) return;
+  std::vector<int> depths;
+  for (const std::uint8_t value : operandsForOpcode(reDecoded.value, 0xBD)) {
+    depths.push_back(static_cast<int>(value));
+  }
+  std::sort(depths.begin(), depths.end());
+  const std::vector<int> expected = {20, 56, 90, 90, 100, 127};
+  Check(depths == expected,
+        "the written file carries the six pan LFOs back as $CD (re-decoded 0xBD depths "
+        "20/56/90/90/100/127), so the native export keeps the panbrello instead of dropping it");
+  Check(countOpcodeAllTracks(reDecoded.value, 0xBC) == 6,
+        "and all six are armed again (6 x 0xBC after the round trip)");
+}
+
 }  // namespace
 
 int main() {
@@ -3025,6 +3083,7 @@ int main() {
   ctTwoVolumeCellsMultiply();
   ctTrumpetRowIsInTune();
   ctPanLfoConversion();
+  ctWriterWritesPanLfoBack();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

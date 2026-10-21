@@ -34,6 +34,7 @@
 
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/chip/snes_echo.h"  // the one snapshot-DSP echo reader, shared with the FF4/FF5 importers
+#include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod: the model tempo <-> BPM law (the CT pan inverse)
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // the docs/46 ADSR tables, inverted here
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
@@ -1161,12 +1162,18 @@ constexpr const char* kDegradedBranchText =
     "dropped and the track falls through, so the loop it carried is not written";
 
 TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOptions& options,
-                          Ff6Variant variant, std::uint8_t baseRoutingMask, bool dropHeadReverbDepth,
+                          Ff6Variant variant, double ctTickHz, std::uint8_t baseRoutingMask,
+                          bool dropHeadReverbDepth,
                           const std::set<std::uint32_t>* degradedBranchTargets, DropTally& drops) {
   TrackEncoding out;
   const std::vector<Event>& events = track.events;
   std::vector<char> consumed(events.size(), 0);
   const bool ctVariant = variant == Ff6Variant::ChronoTrigger;
+  // THE CT PAN LFO's PENDING HALF-DEPTH. The model expresses the effect as `0xBD depth` then `0xBC
+  // rate/shape`; the driver's command carries BOTH operands at once (`$CD speed target`), so the depth is
+  // held from the `0xBD` and written with the `0xBC`. `ctTickHz` is the model's tick rate at the head
+  // tempo (one driver pan tick IS one sequencer tick, docs/94 section 6H), needed to invert the rate.
+  int ctPanDepth = 0;
   // CHRONO TRIGGER'S PERCUSSION MODE. The model does not carry `$FB`/`$FC` opcodes: the CT converter
   // re-keys a drum hit as ProgramChange `64 + drumIndex` / note key `60 + drumIndex` (docs/94 §6B), which is
   // a BANK row number, not an S-DSP SRCN slot. Writing that operand as `$DC` would make the driver select
@@ -1579,8 +1586,51 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
       case 0xBA:
         emit({0xCC});
         break;
-      case 0xBC: case 0xBD: case 0xBE:
-        drop("PanLfo/PanLfoDepth/PanLfoOff: FF6 has no pan LFO (docs/50 section 9.1)");
+      case 0xBD:  // PanLfoDepth: the driver's `$CD` carries the depth with its rate, so hold it
+        if (ctVariant) {
+          ctPanDepth = static_cast<int>(e.raw[0] & 0x7F);
+          break;
+        }
+        drop("PanLfoDepth (0xBD): FF6 has no pan LFO (docs/50 section 9.1)");
+        break;
+      case 0xBC: {  // PanLfo(rate, form): write the driver's own `$CD speed target`
+        if (!ctVariant) {
+          drop("PanLfo (0xBC): FF6 has no pan LFO (docs/50 section 9.1)");
+          break;
+        }
+        // THE INVERSE OF THE MEASURED LAW (docs/94 section 6H): the driver's half period is `countdown`
+        // sequencer ticks and the tick is one model tick, so `countdown = round(tickHz / (2 * f))` with `f`
+        // the frequency the model's `0xBC` rate code means on its form's loop length. `speed = countdown`
+        // because the handler computes `countdown = (speed+1) & $FE` and `countdown` is even by
+        // construction; `target = depth` because the handler's half-depth is `target & $7F` (bit 7 clear)
+        // and the source's mirror bit is only an encoding of the same half-depth.
+        const int form = e.operandBytes >= 2 ? static_cast<int>(e.raw[1]) : kFf6LfoShapeTriangle;
+        const int rateCode = static_cast<int>(e.raw[0]);
+        int loopEntries = kFf6LfoShapeTriangleLoop;
+        if (form == kFf6LfoShapeSine || form == kFf6LfoShapeSineRamp) {
+          loopEntries = kFf6LfoShapeSineLoop;
+        } else if (form == kFf6LfoShapeSquare || form == kFf6LfoShapeSquareRamp) {
+          loopEntries = 2;
+        }
+        const double rateHz = (kFf7LfoHzAtRate1 * 39.0) /
+                              (static_cast<double>(std::max(rateCode, 1)) *
+                               static_cast<double>(loopEntries));
+        int countdown = ctTickHz > 0.0
+                            ? static_cast<int>(std::lround(ctTickHz / (2.0 * rateHz)))
+                            : 24;
+        countdown = std::clamp(countdown, 2, 254);
+        countdown &= ~1;  // the handler's reload is even: countdown = (speed+1) & $FE
+        if (countdown < 2) countdown = 2;
+        emit({0xCD, static_cast<std::uint8_t>(countdown),
+              static_cast<std::uint8_t>(ctPanDepth & 0x7F)});
+        break;
+      }
+      case 0xBE:  // PanLfoOff
+        if (ctVariant) {
+          emit({0xCE});
+          break;
+        }
+        drop("PanLfoOff (0xBE): FF6 has no pan LFO (docs/50 section 9.1)");
         break;
       case 0xC0:  // Transpose absolute
         emit({0xD9, e.raw[0]});
@@ -1841,13 +1891,35 @@ base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite
                                      std::uint8_t baseRoutingMask, bool dropHeadReverbDepth,
                                      DropTally& drops) {
   const auto translateAll = [&](const std::set<std::uint32_t>* degraded, DropTally& tally) {
+    // THE MODEL'S TICK RATE AT THE HEAD TEMPO, for the CT pan-LFO inverse: one driver pan tick is one
+    // sequencer tick (docs/94 section 6H), so `$CD`'s countdown is in model ticks. The earliest `0xE8` in
+    // the song is its head tempo; a mid-song tempo change would move the rate, which is named in that
+    // section rather than modelled here (the corpus's `$CD` sites sit at tick 0-32).
+    double ctTickHz = 120.0 * 48.0 / 60.0;
+    {
+      std::int32_t bestTick = 0;
+      std::uint16_t bestPeriod = 0;
+      bool found = false;
+      for (const Track& scanTrack : sequence.tracks) {
+        for (const Event& scanEvent : scanTrack.events) {
+          if (scanEvent.opcode != 0xE8 || scanEvent.operandBytes < 2) continue;
+          if (found && scanEvent.tick >= bestTick) continue;
+          found = true;
+          bestTick = scanEvent.tick;
+          bestPeriod = static_cast<std::uint16_t>(scanEvent.raw[0] | (scanEvent.raw[1] << 8));
+        }
+      }
+      if (found && bestPeriod != 0) {
+        ctTickHz = static_cast<double>(bestPeriod) * akseq::codec::snes::kBpmPerPeriod * 48.0 / 60.0;
+      }
+    }
     EncodedSong encoded;
     std::uint32_t offset = 0;
     for (int t = 0; t < tracksToWrite; ++t) {
       encoded.trackBase.push_back(offset);
       encoded.tracks.push_back(encodeTrack(sequence.tracks[static_cast<std::size_t>(t)], t, options,
-                                           variant, baseRoutingMask, dropHeadReverbDepth, degraded,
-                                           tally));
+                                           variant, ctTickHz, baseRoutingMask, dropHeadReverbDepth,
+                                           degraded, tally));
       for (const EmitItem& item : encoded.tracks.back().items) offset += item.length;
     }
     encoded.span = offset;

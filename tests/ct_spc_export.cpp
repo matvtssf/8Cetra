@@ -639,6 +639,12 @@ int main() {
       const char* file;
       const char* label;
       bool hasPercussion;
+      // A SONG WHOSE OWN REGION IS ONE COMMAND-CLASS TOO SMALL. MEASURED: writing `201 Ruined World`'s six
+      // `$CD` pan commands (instead of dropping them) needs 299 of the base's 282 bytes, so the writer
+      // refuses it BY NAME -- the user's memory rule, never a truncation. The pan round trip is proved on
+      // the supplied CT base in tests/ct_snes.cpp section T; here the named refusal is the expected,
+      // checked outcome.
+      bool mayRefuseForRegion = false;
     };
     // One with drums and PWM (102), one with four $E1 sites and a mid-song tempo (104), one whose slot
     // table carries real per-program envelopes (201), and one of the corpus's longest captures. Every
@@ -647,7 +653,7 @@ int main() {
     const Case cases[] = {
         {"102 Chrono Trigger.spc", "102 Chrono Trigger", true},
         {"104 Peaceful Days.spc", "104 Peaceful Days", false},
-        {"201 Ruined World.spc", "201 Ruined World", false},
+        {"201 Ruined World.spc", "201 Ruined World", false, true},
         {"120 Fanfare 1.spc", "120 Fanfare 1", false},
     };
     bool anyFixture = false;
@@ -677,6 +683,18 @@ int main() {
       }
       // SAME-GAME EXPORT: the loaded snapshot IS the driver base, exactly what the shell passes.
       auto outcome = snes::exportSnesSpc("ct", sourceModel.value, bytes, SpcExportOptions{});
+      if (!outcome.ok() && testCase.mayRefuseForRegion) {
+        // THE NAMED MEMORY REFUSAL IS THE EXPECTED OUTCOME for a song whose own region cannot hold the now
+        // written pan commands; it must name both counts and write nothing.
+        const std::string detail = outcome.error.detail;
+        Check(detail.find("byte(s) of track region") != std::string::npos &&
+                  detail.find("Nothing was written") != std::string::npos,
+              std::string(testCase.label) +
+                  ": refused BY NAME because its own region cannot hold the written pan commands, with "
+                  "both byte counts and no truncation: " +
+                  detail);
+        continue;
+      }
       Check(outcome.ok(), std::string(testCase.label) + ": exports through the ct driver: " +
                               (outcome.ok() ? std::string("ok") : outcome.error.detail));
       if (!outcome.ok()) continue;
