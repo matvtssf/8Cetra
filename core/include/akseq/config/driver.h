@@ -121,6 +121,13 @@ enum class AkaoVersion : std::uint8_t {
   // the two above: it has no output writer of its own and its imported songs target the FF9 writer
   // by default (docs/118).
   SquareSmdWds = 34,
+  // NINTENDO DS / NITRO SOUND (2026-10-21, docs/121): the 2SF container whose `.2sflib` carries the
+  // DS ARM7 firmware image with an SDAT archive inside (SSEQ sequences, SBNK banks, SWAR/SWAV samples).
+  // A source-only system like the four above: the imported songs are the FF7-shaped model from the
+  // moment they land (samples transcoded to PSX ADPCM, exactly like the SNES/NES imports), and they
+  // target the FF9 writer by default. It is not an AKAO version in either series and the enum value
+  // exists so a loaded DS song reports the DS's own hardware rather than the PlayStation's.
+  NdsSdat = 40,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -152,9 +159,10 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::SonySeqVab:
     case AkaoVersion::ToseSntp:
     case AkaoVersion::SquareSmdWds:
-      // Not AKAO at all (docs/100-105, docs/118): their imported songs carry the FF7-shaped model, so
-      // the family predicate answers None and no AKAO capability comparison can accidentally treat them
-      // as AKAO.
+    case AkaoVersion::NdsSdat:
+      // Not AKAO at all (docs/100-105, docs/118, docs/121): their imported songs carry the FF7-shaped
+      // model, so the family predicate answers None and no AKAO capability comparison can accidentally
+      // treat them as AKAO.
       return AkaoVersionFamily::None;
     case AkaoVersion::Unknown:
       break;
@@ -455,6 +463,39 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // 24 voices. The budget is the PlayStation SPU's; maxTracks is the SMD header's own ceiling (25).
     {"xgpsx", "driver.title.xgpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},
+
+    // NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/121). Three rows for one decoder, the Sony/TOSE
+    // precedent: the id names the GAME because that is what the Song List, the default output target and
+    // the user's imports talk about; the decoder is shared and the game is decided structurally (the
+    // SDAT's own SYMB sequence names and size, not the file name). A source-only system: the imported
+    // song is the FF7-shaped model, so it targets the FF9 writer by default (`kSourceOutputTargets`).
+    //
+    // THE NUMBERS. `channels`/`maxTracks` are the DS's own: two ARM7 sound channels' worth of "players",
+    // each player owning up to 16 fixed hardware channels — measured 16 tracks maximum over the three
+    // sets, and the SSEQ track table IS the channel assignment, so the allocation is `OneToOne`. There
+    // is no DS sample-RAM equivalent to report: a DS voice streams from main RAM, and this build
+    // transcodes the used samples into a PlayStation-ADPCM bank that the existing Player uploads into
+    // SPU ARAM. `aramBytes` is therefore the PLAYBACK budget the ARAM pane is a picture of (512 KiB of
+    // PSX SPU RAM, which is what the numbers are), and the source's SDAT sample bytes are reported by
+    // the import's diagnostics instead. Legato/multisample/priority flags are false: none of them is a
+    // DS mechanism (the DS envelope is hardware ADSR per channel, and its "modulation" is a driver-
+    // software LFO, docs/121 §4).
+    {"ctds", "driver.title.ctds", AkaoVersion::NdsSdat, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
+
+    {"ff3ds", "driver.title.ff3ds", AkaoVersion::NdsSdat, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
+
+    {"ff4ds", "driver.title.ff4ds", AkaoVersion::NdsSdat, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
+
+    // THE GENERAL NITRO ROW: a standard SDAT/SSEQ/SBNK archive whose game the build cannot identify from
+    // its SYMB names. The format is fully supported (the decoder is structural), so refusing the file
+    // would be a false refusal — the id is the fallback and the import's diagnostics say the game was not
+    // identified. It exists so `runningDriver()` reports the NDS hardware instead of falling through to
+    // FF7's PlayStation figures, exactly the reason the named rows exist.
+    {"nds", "driver.title.nds", AkaoVersion::NdsSdat, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {16, 512u * 1024u, 16}, false, false, false, false},
 };
 
 // The driver this build implements. Named once, so the fallback cannot differ between the New Song
@@ -550,6 +591,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SonySeqVab: return "SONY SEQ+VAB";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
+    case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -580,6 +622,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::SonySeqVab: return "SONY SEQ+VAB";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
+    case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -609,6 +652,10 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ff6psx", "ff9"},  // TOSE SNTp — FF6 PSX
     {"ctpsx", "ff9"},   // TOSE SNTp — Chrono Trigger PSX
     {"xgpsx", "ff9"},   // Square SMD/WDS — Xenogears
+    {"ctds", "ff9"},    // Nitro 2SF/SDAT — Chrono Trigger DS
+    {"ff3ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy III DS
+    {"ff4ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy IV DS
+    {"nds", "ff9"},     // Nitro 2SF/SDAT — a standard archive whose game is not identified
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

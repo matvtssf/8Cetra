@@ -8,6 +8,7 @@
 
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/codec/nds/nds_import.h"
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
@@ -227,6 +228,63 @@ class XgInputDriver final : public InputDriver {
 
 const XgInputDriver kXg;
 
+// ---- NINTENDO DS / NITRO (2SF + SDAT/SSEQ/SBNK) ---------------------------------------------------
+//
+// The fourth non-AKAO source family (2026-10-21, docs/121). Four ids for ONE decoder, the Sony/TOSE
+// precedent: the id names the GAME because that is what the Song List, the output-target rule and the
+// user's imports talk about, and the game is decided STRUCTURALLY (the archive's own SYMB sequence names,
+// `codec::nds::ndsGameId`), never by a file name. `nds` is the general row for a standard Nitro archive
+// whose game the build cannot identify: the format is fully supported, only the game name is unknown.
+//
+// THE SONG SELECTION comes from the container, not from the image: a `.mini2sf`'s 2-byte overlay is
+// carried through `InputBytes::overlay`/`overlayVma` (psf_file.h). An image with no overlay is a bare
+// library and the import refuses it by name.
+class NdsInputDriver final : public InputDriver {
+ public:
+  NdsInputDriver(std::string_view id, bool generic) : id_(id), generic_(generic) {}
+
+  [[nodiscard]] std::string_view id() const noexcept override { return id_; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::NdsSdat;
+  }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::PsfImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    if (bytes.kind != InputKind::PsfImage || bytes.image.size() < 0x40) return false;
+    if (!codec::nds::looksLikeNdsImage(bytes.image)) return false;
+    if (generic_) return codec::nds::ndsGenericGameId(bytes.image) == "nds";
+    return codec::nds::ndsGameId(bytes.image) == id_;
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                const ImportOptions& options) const override {
+    codec::nds::NdsImportOptions importOptions;
+    importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
+    importOptions.maxSeconds = options.maxSeconds;
+    codec::nds::NdsSongSelection selection;
+    selection.overlayVma = bytes.overlayVma;
+    selection.overlay = bytes.overlay;
+    auto imported = codec::nds::importNds(bytes.image, bytes.loadVma, selection, importOptions);
+    ImportedSong song;
+    if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    song.sequence = std::move(imported.value.sequence);
+    song.bank = std::move(imported.value.bank);
+    song.bankLabel = imported.value.bankLabel;
+    song.sourceDriverId = std::string(id());
+    song.report = imported.value.stats.diagnostics;
+    return {.value = std::move(song), .error = {}};
+  }
+
+ private:
+  std::string_view id_;
+  bool generic_ = false;
+};
+
+const NdsInputDriver kCtDs("ctds", false);
+const NdsInputDriver kFf3Ds("ff3ds", false);
+const NdsInputDriver kFf4Ds("ff4ds", false);
+const NdsInputDriver kNds("nds", true);
+
 }  // namespace
 
 std::span<const InputDriver* const> builtinInputDrivers() noexcept {
@@ -234,8 +292,11 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // FF7 predicate is never able to claim an FF8/FF9 image (it would be a wrong import, not a slow one).
   // The two non-AKAO families were measured not to overlap the AKAO predicates (docs/100 §1.3,
   // docs/102 §3.3), and they are asked after FF8/FF9 because those are the more specific AKAO shapes.
-  static const InputDriver* const kInputs[] = {&kFf8,     &kFf9,    &kFf5Psx, &kFf1Psx,
-                                               &kFf6Psx,  &kCtPsx,  &kXg,     &kFf7};
+  // The NDS rows run before ff7 for the same reason: a 2SF library image is an ARM7/SDAT image, not a
+  // PS-X EXE, but the FF7 predicate is general and must not be reached first.
+  static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kFf5Psx, &kFf1Psx, &kFf6Psx,
+                                               &kCtPsx, &kXg,     &kCtDs,   &kFf3Ds,  &kFf4Ds,
+                                               &kNds,   &kFf7};
   return kInputs;
 }
 

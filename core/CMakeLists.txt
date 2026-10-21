@@ -145,6 +145,14 @@ src/codec/snes/ff5_rom_songs_data.cpp
   # docs/118-smd-wds-fft-engine.md: the SMD sequence bank, the WDS sample banks, and the measured
   # effect laws that convert the source into the FF7-shaped model.
   src/codec/smd/smd_import.cpp
+  # NINTENDO DS / NITRO SOUND (2SF + SDAT/SSEQ/SBNK/SWAR), 2026-10-21, docs/120. Four files, one family:
+  # the SDAT archive (`nds_sdat`), the SSEQ sequence decoder (`nds_seq`), the SBNK/SWAR -> PlayStation
+  # sample transcode (`nds_bank`) and the model mapping that ties them together (`nds_import`). The PSF
+  # container's 2SF half lives in src/psf/psf_file.cpp (version 0x24).
+  src/codec/nds/nds_sdat.cpp
+  src/codec/nds/nds_seq.cpp
+  src/codec/nds/nds_bank.cpp
+  src/codec/nds/nds_import.cpp
   src/play/timeline_expand.cpp
 )
 

@@ -85,14 +85,37 @@ int main() {
   // `Current` for the same reason ff4/ff5/ff6 are: the writer exists and a same-game CT `.spc` exports
   // through it into a file that re-decodes 1:1 (tests/ct_spc_export.cpp). A `Future` row would make the
   // Song List refuse to offer a target the build really writes.
-  Check(currentCount == 12,
-        "eleven drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9 and the four PlayStation "
-        "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx, xgpsx)");
+  // FIFTEEN NOW (2026-10-21, the NDS round): ctds/ff3ds/ff4ds are three rows for ONE Nitro 2SF/SDAT input
+  // decoder (the Sony/TOSE precedent). They are `Current` because this build imports and plays the three
+  // DS sets end to end and exports them to the FF9 target (docs/121), and because `runningDriver()` refuses
+  // a non-Current row, which would report the wrong hardware for a loaded DS song. XG (xgpsx) is the
+  // twelfth, added with docs/118.
+  Check(currentCount == 16,
+        "sixteen drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9, the four PlayStation "
+        "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx), xgpsx, the NDS game rows (ctds, ff3ds, "
+        "ff4ds) and the general nds row");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff5psx")->status == DriverStatus::Current,
         "ff5psx is Current, because this build really does open FF5 PSX music");
   Check(driverById("ctpsx")->status == DriverStatus::Current,
         "ctpsx is Current, because this build really does open Chrono Trigger PSX music");
+  // THE NDS ROWS: the same rule as every other source row, asserted by name and with their hardware facts.
+  Check(driverById("ctds") != nullptr && driverById("ctds")->status == DriverStatus::Current,
+        "ctds is Current, because this build really does open Chrono Trigger DS songs");
+  Check(driverById("ff3ds") != nullptr && driverById("ff3ds")->status == DriverStatus::Current,
+        "ff3ds is Current, because this build really does open Final Fantasy III DS songs");
+  Check(driverById("ff4ds") != nullptr && driverById("ff4ds")->status == DriverStatus::Current,
+        "ff4ds is Current, because this build really does open Final Fantasy IV DS songs");
+  Check(driverById("nds") != nullptr && driverById("nds")->status == DriverStatus::Current,
+        "the general nds row exists for a standard Nitro archive whose game is not identified");
+  Check(driverById("ctds")->akaoVersion == AkaoVersion::NdsSdat,
+        "the NDS rows carry their own version enumerator, not an AKAO one");
+  Check(driverById("ctds")->budget.channels == 16 && driverById("ctds")->budget.maxTracks == 16,
+        "a DS song is 16 fixed hardware channels and the SSEQ track table is that assignment");
+  Check(akseq::config::preferredOutputTargetForSource("ctds") == "ff9" &&
+            akseq::config::preferredOutputTargetForSource("ff3ds") == "ff9" &&
+            akseq::config::preferredOutputTargetForSource("ff4ds") == "ff9",
+        "every NDS source targets the FF9 writer by default");
   Check(driverById("ff4")->status == DriverStatus::Current,
         "FF4 is Current, because this build really does open FF4 music");
   // AND THE STATUS MUST NOT LAG THE CODE EITHER. This assertion used to insist FF5 stay `Future` on the
@@ -155,12 +178,18 @@ int main() {
       if (label != psx && label != snes) onlyTheTwo = false;
       if (label == psx) ++labelCount;
     }
-    // TEN DRIVERS, TWO LABELS: ff7/ff8/ff9 share the PlayStation account, ff4/ff5/ff6 the SNES one, and
-    // ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not established") fall on the SNES side rather than
-    // inventing a third word.
+    // ELEVEN OF FIFTEEN DRIVERS, STILL TWO LABELS: ff7/ff8/ff9 share the PlayStation account, ff4/ff5/ff6/ct
+    // the SNES one, and ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not established") fall on the SNES
+    // side rather than inventing a third word. The three NDS rows sit on the PlayStation side and that is a
+    // measured choice, not a conflation: a DS has NO sound RAM (its samples stream from the game's SDAT in
+    // main memory), while this build transcodes the used samples into PSX ADPCM and the Player uploads that
+    // bank into SPU ARAM - so the bytes the pane draws for a DS song ARE PlayStation bytes, and the label
+    // names the budget being drawn (docs/121 §5.4). A third "NDS" label would have to draw a budget this
+    // build does not have.
     Check(onlyTheTwo, "every driver's chip label is one of exactly two strings");
-    Check(labelCount == 8,
-          "the seven PlayStation-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources)");
+    Check(labelCount == 12,
+          "the twelve PlayStation-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO "
+          "sources + xgpsx + the four NDS rows)");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the

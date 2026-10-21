@@ -465,6 +465,12 @@ driver.title.ff1psx = FINAL FANTASY ORIGINS - FF1
 driver.title.ff6psx = FINAL FANTASY VI (PLAYSTATION)
 driver.title.ctpsx = CHRONO TRIGGER (PLAYSTATION)
 driver.title.xgpsx = XENOGEARS (PLAYSTATION)
+#. The Nintendo DS / Nitro source rows (2026-10-21, docs/121): 2SF containers whose `.2sflib`
+#. carries an SDAT archive. Sources with no writer; their songs convert to the FF9 target.
+driver.title.ctds = CHRONO TRIGGER (NINTENDO DS)
+driver.title.ff3ds = FINAL FANTASY III (NINTENDO DS)
+driver.title.ff4ds = FINAL FANTASY IV (NINTENDO DS)
+driver.title.nds = NINTENDO DS (2SF)
 driver.alloc = CHANNEL MAPPING
 #. How the driver decides which hardware voice a track sounds on.
 driver.alloc.onetoone = tracks map to channels one to one
@@ -1166,11 +1172,11 @@ effect.node.panLfoOff.explain = 0xBE, switches the pan LFO off; the lane returns
 effect.node.panLfoSlide.name = Pan LFO depth slide
 effect.node.panLfoSlide.explain = 0xDF: ramps the pan LFO's depth over a length toward a target. The pan LFO rate law is inferred (docs/118 section 13 U-2); a Xenogears import may write a chain of these to carry the source's depth envelope.
 effect.node.transposeSet.name = Transpose
-effect.node.transposeSet.explain = 0xC0: a persistent pitch offset in semitones, applied from the next note on. Xenogears' pitch bend 0xD0-0xD3 converts to this plus a tuning residual (docs/118 section 7.4).
+effect.node.transposeSet.explain = 0xC0: a persistent pitch offset in semitones, applied from the next note on. A PlayStation pitch bend (Xenogears SMD 0xD0-0xD3, or NDS SSEQ 0xC4) converts to this plus a tuning residual (docs/118 section 7.4, docs/121 section 6.3).
 effect.node.transposeAdd.name = Transpose (relative)
 effect.node.transposeAdd.explain = 0xC1: adds a signed semitone offset to the transpose in force; the resulting total applies from the next note on.
 effect.node.tuningSet.name = Fine tuning
-effect.node.tuningSet.explain = 0xD8: a playback-rate multiplier (raw/128, not cents). The target driver's tuning law differs, and the export sentence names that conversion (docs/118 section 7.4, docs/114 section 6).
+effect.node.tuningSet.explain = 0xD8: a playback-rate multiplier (raw/128, not cents). The target driver's tuning law differs, and the export sentence names that conversion (docs/118 section 7.4, docs/114 section 6). An NDS pitch bend's sub-semitone part is stored here, in steps of 0.09375 semitone (docs/121 section 6.3).
 effect.node.tuningAdd.name = Fine tuning (relative)
 effect.node.tuningAdd.explain = 0xD9: adds a signed step to the tuning multiplier in force; the resulting total applies from the next note on.
 effect.node.tremoloArm.name = Tremolo LFO

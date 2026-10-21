@@ -309,12 +309,52 @@ constexpr DriverInstrumentProfile kXgPsx = makeProfile(
             baked("0xB2 ReleaseRate baked from WDS record ADSR2"),
             baked("0xA1 ProgramChange per (bank, program) pair")});
 
+// NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/120). Three source rows for one decoder, like the
+// Sony/TOSE pair. A DS SBNK *does* carry per-instrument envelope fields and a drum/key-split organisation,
+// but there is no DS writer in this build: the imported song is the FF7-shaped model, played by the PSX
+// engine and exported to FF9. So every effect is BAKED into the sequence as the model's own command and
+// `streamWritable` is false — exactly the SNTp/Sony/XG shape above.
+//
+// TWO DS-SPECIFIC FACTS THE CARRIER TEXT CARRIES, because they are the opposite of the PlayStation's:
+//   * THE ENVELOPE IS INVERTED. A DS `0xD0`..`0xD3` rate is 127 = FASTEST, while the PS1 fields the model
+//     writes are 0 = fastest; a raw copy would invert every envelope (the same class of defect docs/88
+//     records for FF5). The import inverts and quantises (decay/sustain 127 -> 4-bit, release -> 5-bit).
+//   * THERE IS NO HARDWARE REVERB. The DS has no echo/reverb unit at all, so the import emits no send and
+//     the song is dry; the model's reverb switch is the user's later avenue (Song Info's Reverb card) and
+//     the FF9 writer substitutes its header template while still writing no `0xC2` (docs/120 §4.6).
+// The DS "modulation" (0xCA..0xCD) is a driver-software LFO, not a chip LFO; it is carried as the model's
+// B4/B8/BC family, which is also software, so no instrument-standard row is needed for it.
+constexpr DriverInstrumentProfile kCtDs = makeProfile(
+    "ctds", false,
+    Methods{baked("0xA3 Volume baked from SSEQ 0xC1/0xD5 + note velocity"),
+            baked("0xAA Pan baked from SSEQ 0xC0"),
+            unsupportedWith("DS has no hardware reverb/echo: the import is dry (no 0xC2 send)"),
+            baked("0xAD AttackRate baked from SSEQ 0xD0 (inverted: DS 127=fast)"),
+            baked("0xB1 SustainRate baked from the SBNK record"),
+            baked("0xBB SustainMode baked from the SBNK record"),
+            baked("0xB2 ReleaseRate baked from SSEQ 0xD3 (inverted, 5-bit)"),
+            baked("0xA1 ProgramChange per SBNK key-split region")},
+    Methods{baked("0xA3 Volume baked from SSEQ 0xC1/0xD5 + note velocity"),
+            baked("0xAA Pan baked from SSEQ 0xC0 and the drum record"),
+            unsupportedWith("DS has no hardware reverb/echo: the import is dry (no 0xC2 send)"),
+            baked("0xAD AttackRate baked from SSEQ 0xD0 (inverted: DS 127=fast)"),
+            baked("0xB1 SustainRate baked from the SBNK drum record"),
+            baked("0xBB SustainMode baked from the SBNK drum record"),
+            baked("0xB2 ReleaseRate baked from SSEQ 0xD3 (inverted, 5-bit)"),
+            baked("0xA1 ProgramChange per SBNK drum-kit key")});
+
+constexpr DriverInstrumentProfile kFf3Ds = makeProfile("ff3ds", false, kCtDs.melodic, kCtDs.drum);
+constexpr DriverInstrumentProfile kFf4Ds = makeProfile("ff4ds", false, kCtDs.melodic, kCtDs.drum);
+// The general Nitro row: same format and same transcode, only the game is unidentified.
+constexpr DriverInstrumentProfile kNds = makeProfile("nds", false, kCtDs.melodic, kCtDs.drum);
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
-constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,   kFf1,    kFf2,
-                                                 kFf3,    kFf4,     kFf5,   kFf6,    kCt,
-                                                 kFf5Psx, kFf1Psx, kFf6Psx, kCtPsx,  kXgPsx};
+constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
+                                                 kFf3,    kFf4,     kFf5,    kFf6,    kCt,
+                                                 kFf5Psx, kFf1Psx,  kFf6Psx, kCtPsx,  kXgPsx,
+                                                 kCtDs,   kFf3Ds,   kFf4Ds,  kNds};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

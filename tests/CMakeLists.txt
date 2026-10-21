@@ -56,6 +56,17 @@ target_link_libraries(psf_library_optional PRIVATE akseq_core)
 target_compile_options(psf_library_optional PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME psf_library_optional COMMAND psf_library_optional)
 
+# THE PSF-FAMILY 2SF CONTAINER (version 0x24, Nintendo DS): the program prefix, the `_lib` chain
+# placement, the 2SF memory-layout flatten, the carried song overlay, the measured SDAT address, and
+# the refusals (a PSF2 version byte, a 2SF writer, a chain that mixes layouts). Fixture-gated on DS/
+# and exits 3 (SKIP) without it, like ff8_import/ff9_import/ct_snes. docs/121.
+add_executable(psf_2sf psf_2sf.cpp)
+target_link_libraries(psf_2sf PRIVATE akseq_core)
+target_compile_options(psf_2sf PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(psf_2sf PRIVATE "AKSEQ_DS_DIR=\"${CMAKE_SOURCE_DIR}/DS\"")
+add_test(NAME psf_2sf COMMAND psf_2sf)
+set_tests_properties(psf_2sf PROPERTIES SKIP_RETURN_CODE 3)
+
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)
 
@@ -1492,3 +1503,17 @@ target_link_libraries(ct_snes PRIVATE akseq_core)
 target_compile_options(ct_snes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(ct_snes PRIVATE "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
 add_test(NAME ct_snes COMMAND ct_snes)
+
+# NINTENDO DS / NITRO SOUND (2026-10-21, docs/121): the 2SF + SDAT/SSEQ/SBNK/SWAR input family. The
+# corpus measurement: the container's mapping law (the mini2sf u16 IS the INFO/SEQ record index; FF4's
+# empty record slots are exactly its missing indices), the SDAT/SSEQ decode census of all 724 sequences
+# against the research numbers, the SBNK/SWAR census, the effect mapping's traps (ADSR inversion and field
+# widths, the velocity bake, the squared level law, the dry reverb), a real Player render, and an
+# FF9 export -> re-import -> render round trip. Fixture-gated on DS/ and exits 3 (SKIP) without it, like
+# ff8_import/ff9_import/xg_import; the `psf_2sf` gate covers the container half.
+add_executable(nds_import nds_import.cpp)
+target_link_libraries(nds_import PRIVATE akseq_core)
+target_compile_options(nds_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(nds_import PRIVATE "AKSEQ_DS_DIR=\"${CMAKE_SOURCE_DIR}/DS\"")
+add_test(NAME nds_import COMMAND nds_import)
+set_tests_properties(nds_import PROPERTIES SKIP_RETURN_CODE 3)

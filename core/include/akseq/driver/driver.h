@@ -55,6 +55,12 @@ struct InputBytes {
   // Diagnostics only. A driver must NEVER branch on a path: the same bytes must import the same way
   // whether they came from a file, a psflib, or a test buffer.
   std::string path;
+  // 2SF ONLY: the SONG MEMBER'S OWN OVERLAY — the bytes the `.mini2sf` patched into the library image —
+  // and the address they were patched at (`psf::Program::overlayVma` / `overlay`). A 2SF song selection is
+  // two bytes at a per-rip stub address inside a 20 MB image, so the container hands it out rather than
+  // making a driver guess the address. Empty for every other container, and for a PSF1 image.
+  std::uint32_t overlayVma = 0;
+  std::span<const std::uint8_t> overlay{};
 };
 
 struct ImportOptions {

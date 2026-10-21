@@ -20,6 +20,7 @@
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
+#include "akseq/codec/nds/nds_import.h"
 #include "akseq/codec/psx/sntp_import.h"
 #include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
@@ -1299,6 +1300,16 @@ void usage() {
       "  psfinfo --xg-render <file> [out.wav] [seconds] [rateHz]\n"
       "                                   render a Xenogears song through the real Player and its own\n"
       "                                   WDS sample bank; prints peak/RMS and writes the WAV.\n"
+      "  psfinfo --nds-import <file> [record]\n"
+      "                                   Nintendo DS Nitro (2SF/.mini2sf) import report: game, SDAT\n"
+      "                                   census, tracks/notes, bank articulations/samples, effects\n"
+      "                                   carried and what was reported/dropped. <record> overrides the\n"
+      "                                   .mini2sf overlay for a bare .2sflib library.\n"
+      "  psfinfo --nds-tracks <file> [record]\n"
+      "                                   the imported model's per-track event/note/end/loop table.\n"
+      "  psfinfo --nds-render <file> [out.wav] [seconds] [rateHz]\n"
+      "                                   render a DS song through the real Player and the song's own\n"
+      "                                   transcoded PSX-ADPCM bank; prints peak/RMS, writes the WAV.\n"
       "  psfinfo --ff8-import <file>       FF8 (VERSION_3_1) import report: tracks/notes/programs/samples\n"
       "                                    --ff8-no-merge disables FF8 track consolidation\n"
       "  psfinfo --ff8-sample-map <file>   the import's source-sample identity table as TSV: the real FF8\n"
@@ -5075,6 +5086,128 @@ int main(int argc, char** argv) {
     return rms > 1.0 ? 0 : 1;
 #else
     std::printf("error: this build has no chip layer, so --xg-render cannot run\n");
+    return 1;
+#endif
+  }
+  // NINTENDO DS / NITRO (2SF + SDAT/SSEQ/SBNK), 2026-10-21, docs/121. `--nds-import` is the headless half
+  // of the app's open path; `--nds-render` plays the converted model through the song's own transcoded
+  // PlayStation bank, so "does it make sound" is checkable without a GUI. The song selection is the
+  // `.mini2sf`'s own two-byte overlay (carried out of the container by `psf::flatten`); a bare `.2sflib`
+  // library has no selection, and an explicit record number is accepted for corpus checks.
+  if (arg1 == "--nds-import" || arg1 == "--nds-render" || arg1 == "--nds-tracks") {
+    if (argc < 3) {
+      std::printf("error: %s needs a .mini2sf/.2sf file [out.wav] [seconds] [rateHz]\n", arg1.c_str());
+      return 2;
+    }
+    auto chain = loadChain(fs::path(argv[2]));
+    if (!chain.ok()) {
+      std::printf("error: chain: %s\n", akseq::base::codeName(chain.error.code));
+      return 1;
+    }
+    auto program = flatten(chain.value);
+    if (!program.ok()) {
+      std::printf("error: flatten: %s\n", program.error.detail.c_str());
+      return 1;
+    }
+    if (!akseq::codec::nds::looksLikeNdsImage(program.value.image)) {
+      std::printf("error: this is not a Nintendo DS Nitro image (no valid SDAT archive; a .mini2sf "
+                  "whose _lib did not resolve is refused)\n");
+      return 1;
+    }
+    akseq::codec::nds::NdsSongSelection selection;
+    selection.overlayVma = program.value.overlayVma;
+    selection.overlay = program.value.overlay;
+    // The optional record number: --nds-import <file> [record] and --nds-tracks <file> [record].
+    if ((arg1 == "--nds-import" || arg1 == "--nds-tracks") && argc > 3) {
+      const int record = std::atoi(argv[3]);
+      if (record >= 0) selection.sequenceRecord = record;
+    }
+    akseq::codec::nds::NdsImportOptions ndsOptions;
+    auto imported = akseq::codec::nds::importNds(program.value.image, program.value.loadVma, selection,
+                                                 ndsOptions);
+    if (!imported.ok()) {
+      std::printf("error: NDS import: %s: %s\n", akseq::base::codeName(imported.error.code),
+                  imported.error.detail.c_str());
+      return 1;
+    }
+    const akseq::codec::nds::NdsImport& song = imported.value;
+    std::printf("game       : %s\n", song.game.empty() ? "unidentified" : song.game.c_str());
+    std::printf("sequence   : record %d '%s' -> %zu model tracks, %zu notes, %.2f s\n", song.sequenceRecord,
+                song.sequenceName.c_str(), song.sequence.tracks.size(), song.sequence.noteCount,
+                song.stats.sequenceSeconds);
+    std::printf("census     : %d source tracks, %d source events, %d notes, %d ties\n",
+                song.stats.sourceTracks, song.stats.sourceEvents, song.stats.notes, song.stats.ties);
+    std::printf("effects    : vol %d, expr %d, pan %d, transpose/bend %d, modulation %d, adsr %d, "
+                "tie %d, programs %d\n",
+                song.stats.volumeEvents, song.stats.expressionEvents, song.stats.panEvents,
+                song.stats.pitchBendEvents, song.stats.modulationEvents, song.stats.adsrEvents,
+                song.stats.tieEvents, song.stats.programSwitches);
+    std::printf("bank       : %d articulation(s), %d sample(s), %d source bytes -> %d PSX bytes, "
+                "%d PSG, %d drum hit(s)%s\n",
+                song.stats.programs, song.stats.samples, song.stats.sampleBytes,
+                song.stats.encodedSampleBytes, song.stats.psgInstruments, song.stats.drumHits,
+                song.hasBank ? "" : " (EMPTY - would not play)");
+    std::printf("loops      : %d loop pair(s), %d call expansion(s), %d jump(s) inlined\n", song.stats.loops,
+                song.stats.callExpansions, song.stats.jumpsInlined);
+    std::printf("dropped    : %d event(s), %d undefined command(s)\n", song.stats.droppedEvents,
+                song.stats.undefinedCommands);
+    for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    if (arg1 == "--nds-import") return song.sequence.tracks.empty() ? 1 : 0;
+    if (arg1 == "--nds-tracks") {
+      for (std::size_t ti = 0; ti < song.sequence.tracks.size(); ++ti) {
+        const auto& track = song.sequence.tracks[ti];
+        std::size_t notes = 0;
+        for (const auto& event : track.events) {
+          if (event.category == akseq::codec::akao::Category::Note) ++notes;
+        }
+        std::printf("track %2zu : %4zu events, %4zu notes, end %6d, loops %s\n", ti, track.events.size(),
+                    notes, track.endTick, track.loops ? "yes" : "no");
+      }
+      return 0;
+    }
+#ifndef AKSEQ_NO_CHIP
+    if (song.sequence.tracks.empty() || song.bank.articulations.empty()) {
+      std::printf("error: nothing to render (no tracks or empty bank)\n");
+      return 1;
+    }
+    const fs::path outPath = argc > 3 ? fs::path(argv[3]) : fs::path();
+    const double seconds = argc > 4 ? std::atof(argv[4]) : 45.0;
+    const unsigned rate = argc > 5 ? static_cast<unsigned>(std::atoi(argv[5])) : 44100u;
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+    std::vector<std::int16_t> stereo(frames * 2, 0);
+    {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = rate;
+      options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      options.playbackSeconds = seconds;
+      options.loop = false;
+      akseq::play::Player player(song.sequence, options);
+      constexpr std::size_t kChunk = 512;
+      std::size_t done = 0;
+      while (done < frames) {
+        const std::size_t n = std::min(kChunk, frames - done);
+        player.render(stereo.data() + done * 2, n);
+        done += n;
+      }
+    }
+    std::int32_t peak = 0;
+    double sum = 0.0;
+    for (auto sample : stereo) {
+      peak = std::max(peak, std::abs(static_cast<std::int32_t>(sample)));
+      sum += static_cast<double>(sample) * static_cast<double>(sample);
+    }
+    const double rms = stereo.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(stereo.size()));
+    std::printf("render     : %.2f s at %u Hz, peak %d, RMS %.1f\n", seconds, rate, peak, rms);
+    if (!outPath.empty()) {
+      if (!akseq::play::writeWav(outPath.string(), stereo, rate)) {
+        std::printf("error: cannot write %s\n", outPath.string().c_str());
+        return 1;
+      }
+      std::printf("wrote      : %s\n", outPath.string().c_str());
+    }
+    return rms > 1.0 ? 0 : 1;
+#else
+    std::printf("error: this build has no chip layer, so --nds-render cannot run\n");
     return 1;
 #endif
   }
