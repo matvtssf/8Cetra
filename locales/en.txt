@@ -1181,6 +1181,26 @@ effect.node.portamentoArm.name = Portamento on
 effect.node.portamentoArm.explain = 0xDA: portamento on with a speed (0 means 0x100); the note's pitch glides from the previous note.
 effect.node.portamentoOff.name = Portamento off
 effect.node.portamentoOff.explain = 0xDB: portamento off; the next note starts at its own pitch.
+effect.node.adsrAttackRate.name = ADSR attack rate
+effect.node.adsrAttackRate.explain = 0xAD: the sounding articulation's attack rate (0..127), applied field by field by the Player. The absolute envelope also depends on the instrument, so this tab shows the EDITS to it, not a synthesised envelope.
+effect.node.adsrDecayRate.name = ADSR decay rate
+effect.node.adsrDecayRate.explain = 0xAE: the decay rate (0..15). A narrower field than the attack rate, so its height must be read on its own range, not on the attack rate's.
+effect.node.adsrSustainLevel.name = ADSR sustain level
+effect.node.adsrSustainLevel.explain = 0xAF: the sustain level (0..15) the envelope holds at while the note is still held.
+effect.node.adsrDecayAndSustain.name = ADSR decay + sustain level
+effect.node.adsrDecayAndSustain.explain = 0xB0: ONE event carrying two fields - decay rate in the low byte (0..15) and sustain level in the high byte (0..15). Both numbers are shown in the pane.
+effect.node.adsrSustainRate.name = ADSR sustain rate
+effect.node.adsrSustainRate.explain = 0xB1: the sustain rate (0..127): how fast the held level drifts.
+effect.node.adsrReleaseRate.name = ADSR release rate
+effect.node.adsrReleaseRate.explain = 0xB2: the release rate (0..127): the fall after key-off.
+effect.node.adsrReset.name = ADSR reset
+effect.node.adsrReset.explain = 0xB3: puts the articulation's own envelope back, discarding the field edits made so far. It carries no operand, so it is drawn at 0 and has no value to edit.
+effect.node.adsrAttackMode.name = ADSR attack mode
+effect.node.adsrAttackMode.explain = 0xB7: the driver's attack mode selector. The mode numbers are a code reading (docs/77 section 2), so the law badge says inferred.
+effect.node.adsrSustainMode.name = ADSR sustain mode
+effect.node.adsrSustainMode.explain = 0xBB: the driver's sustain mode selector. The mode numbers are a code reading (docs/77 section 2), so the law badge says inferred.
+effect.node.adsrReleaseMode.name = ADSR release mode
+effect.node.adsrReleaseMode.explain = 0xBF: the driver's release mode selector. The mode numbers are a code reading (docs/77 section 2), so the law badge says inferred.
 effect.page.portamentoSpeed = speed {speed} (0 = 0x100)
 effect.page.depthRange = range {range}
 effect.page.depthRangeWide = +/-700 cents (bit 7)
@@ -1189,6 +1209,9 @@ effect.page.title = TYPED NODES
 effect.page.click = click a node on the lane to explain it here
 effect.page.selected = selected node
 effect.page.values = t={tick}  value={value}
+effect.page.valuesRange = t={tick}  value={value} (0..{max})
+effect.page.adsrDecaySustain = t={tick}  decay {decay}  sustain {sustain} (0..15 each)
+effect.page.adsrRail = ADSR edits: eight envelope fields, one marker per command. No line joins different fields.
 effect.page.ramp = aimed at {target} over {length} ticks
 effect.page.cutRun = cancelled after {elapsed} of {length} ticks
 effect.page.arm = region t{start}-{end}
@@ -1242,6 +1265,9 @@ level.page.export.baked = export: {driver} converts it to its own level command
 level.page.export.bakedOrDropped = export: {driver} writes it only when the fade is at its own tick, and drops it (counted) otherwise
 level.page.export.dropped = export: {driver} cannot write it - dropped
 level.page.export.derived = export: no event of its own; the events it derives from export normally
+effect.page.export.adsrNative = export: {driver} writes the field as its own ADSR command
+effect.page.export.adsrBaked = export: {driver} converts the field to its own ADSR command
+effect.page.export.adsrBakedOrDropped = export: {driver} folds the field into the instrument's envelope and keeps only the release - it has no ADSR command
 level.page.provenance.snes = SNES import: volume fades are stored as expression fades (0xA9); no per-event source is kept.
 level.page.provenance.nes = NES import: channel levels were converted to expression fades (0xA8/0xA9).
 level.page.legend = kinds on this lane

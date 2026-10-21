@@ -47,10 +47,11 @@ using akseq::codec::akao::Sequence;
 // WHICH DRIVER SINK a node writes to. The user's "do the same thing" is grouping by sink, not by opcode.
 enum class EffectNodeSink : std::uint8_t {
   Pan,       // 0xAA / 0xAB
-  PanLfo,    // 0xBC / 0xBD / 0xBE
+  PanLfo,    // 0xBC / 0xBD / 0xBE (the pan LFO is drawn on the PAN tab; this sink groups its opcodes)
   Tremolo,   // 0xB8 / 0xB9 / 0xDE / 0xBA
   Vibrato,   // 0xB4 / 0xB5 / 0xDD / 0xB6
   Pitch,     // 0xA4, 0xDA/DB, 0xD8/9, 0xC0/1, 0xA5-7
+  Adsr,      // 0xAD-0xB3 field edits, 0xB7/BB/BF modes: the articulation's envelope
 };
 
 // HOW SOLID THE NUMBERS ON A KIND ARE (docs/93 §3; docs/32 §2.1/§2.2 are the register). The pane prints this
@@ -79,6 +80,19 @@ enum class EffectNodeKind : std::uint8_t {
   PitchReset,    // derived: a note-on clears the accumulated slide offset (read-only)
   PortamentoArm, // 0xDA portamento on, speed (0 means 0x100)
   PortamentoOff, // 0xDB portamento off
+  // THE ADSR COMMAND RAIL (2026-10-20). The sequence's eight envelope fields are independent registers with
+  // different ranges, so each command is its own kind with its own range in the registry (`valueMax`):
+  // rates are 0..127, decay rate / sustain level are 0..15, and the three mode selectors are 0..7.
+  AdsrAttackRate,      // 0xAD: attack rate 0..127
+  AdsrDecayRate,       // 0xAE: decay rate 0..15
+  AdsrSustainLevel,    // 0xAF: sustain level 0..15
+  AdsrDecayAndSustain, // 0xB0: decay rate in the low byte, sustain level in the high byte
+  AdsrSustainRate,     // 0xB1: sustain rate 0..127
+  AdsrReleaseRate,     // 0xB2: release rate 0..127
+  AdsrReset,           // 0xB3: back to the articulation's own envelope (no operand)
+  AdsrAttackMode,      // 0xB7: attack mode selector
+  AdsrSustainMode,     // 0xBB: sustain mode selector
+  AdsrReleaseMode,     // 0xBF: release mode selector
   Count
 };
 
@@ -104,6 +118,10 @@ struct EffectNode {
   // A ramp/slide's aim and length; 0 for a set/arm/off node.
   int target = 0;
   std::int32_t lengthTicks = 0;
+  // A SECOND operand for a command that packs two fields into one event: only 0xB0 AdsrDecayAndSustain uses
+  // it (decay rate in the low byte, sustain level in the high byte). -1 means "this command carries one
+  // field"; the pane must not print a second number that the format did not write.
+  int secondValue = -1;
   // TRUE on the second node of a ramp (the landing, or the read-only CUT where it was interrupted).
   bool rampEnd = false;
   // The byte offset of the source event, or 0xFFFFFFFF for a derived node (a cut, or a tick-0 default).
@@ -131,6 +149,10 @@ struct EffectNodeInfo {
   std::uint8_t opcode = 0;
   const char* opcodeName = "";
   bool readOnly = false;
+  // THE FIELD'S OWN RANGE for a lane node whose value is a raw operand: 127 for the PS1 rate fields, 15 for
+  // decay rate / sustain level, 7 for the mode selectors, 1 for a bare "consumed" selector. The pane prints
+  // "value N (0..max)" so a decay rate of 3 cannot be read as an attack rate of 3.
+  int valueMax = 127;
 };
 
 [[nodiscard]] std::span<const EffectNodeInfo> effectNodeInfos() noexcept;

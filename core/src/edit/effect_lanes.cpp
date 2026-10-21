@@ -86,8 +86,10 @@ const char* effectKindName(EffectKind kind, EffectNameFamily family) {
       // does not have. The enum keeps its historical name because the model and the wire format call the
       // PS1 opcode family reverb; only the LABEL changes.
       return family == EffectNameFamily::SuperFamicom ? "Echo" : "Reverb";
-    case EffectKind::PanLfo:
-      return "Pan LFO";
+    case EffectKind::Adsr:
+      // The rack's tab strip is shared with every other inserted effect and the format calls this family
+      // by its initials; the pane and the lane labels spell the fields out.
+      return "ADSR";
     case EffectKind::Velocity:
       // The name says what it is rather than how it sounds: there is no AKAO effect here to name.
       return "Velocity (Materia)";
@@ -186,6 +188,10 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   tremolo.kind = EffectKind::TremoloDepth;
   EffectLane reverb;
   reverb.kind = EffectKind::ReverbDepth;
+  // THE ADSR COMMAND RAIL (2026-10-20). One point per envelope command; the view draws it as typed nodes
+  // with no connecting curve (isDiscreteEffect), because the eight fields are independent registers.
+  EffectLane adsr;
+  adsr.kind = EffectKind::Adsr;
   EffectLane sampleOffset;
   sampleOffset.kind = EffectKind::SampleOffset;
   EffectLane slur;
@@ -207,6 +213,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   bool haveVibrato = false;
   bool haveTremolo = false;
   bool haveReverb = false;
+  bool haveAdsr = false;
   bool haveSampleOffset = false;
   bool haveSlur = false;
   bool haveLegato = false;
@@ -229,6 +236,18 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   // state and the depth are tracked, and the band is computed from them.
   bool panLfoArmed = false;
   int panLfoDepth = 0;
+  bool panLfoAny = false;  // any 0xBC/0xBD/0xBE at all: the merged Pan tab must exist for that track
+  // A track that uses the PAN LFO without ever writing a pan position still needs a pan lane to carry the
+  // band. The lane's default position is the driver's own centre (64); the transitions below are recorded
+  // while walking and turned into synthetic points ONLY after the walk knows the track never wrote 0xAA/0xAB
+  // (so a track with real pan events keeps exactly the points it had). A point carries no operand (offset
+  // 0xFFFFFFFF) because there is no pan event behind it.
+  struct PanLfoTransition {
+    std::int32_t tick = 0;
+    bool armed = false;
+    int depth = 0;
+  };
+  std::vector<PanLfoTransition> panLfoTransitions;
 
   // THE IN-FLIGHT PAN FADE (docs/93 section 4). A pan ramp that a later pan event interrupts is not a
   // destination: it is cut at the interrupting tick, with the value the lane was inside, and marked read-only.
@@ -294,12 +313,18 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         break;
       case 0xBC:  // PanLfo: rate and shape. ARMING is 0xBC alone - the Player sets its panLfo flag
         panLfoArmed = true;  // here and nowhere else, so a depth arriving on its own wobbles nothing.
+        panLfoAny = true;
+        panLfoTransitions.push_back({e.tick, true, panLfoDepth});
         break;
       case 0xBD:  // PanLfoDepth: the width of the excursion, which only matters once 0xBC has armed it
         panLfoDepth = static_cast<int>(e.operand) & 0x7F;
+        panLfoAny = true;
+        if (panLfoArmed) panLfoTransitions.push_back({e.tick, true, panLfoDepth});
         break;
       case 0xBE:  // PanLfoOff
         panLfoArmed = false;
+        panLfoAny = true;
+        if (!panLfoTransitions.empty()) panLfoTransitions.push_back({e.tick, false, panLfoDepth});
         break;
       case 0xB5:  // VibratoDepth
         vibratoValue = static_cast<int>(e.operand) & 0x7F;
@@ -345,6 +370,31 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
       case 0xEA:
       case 0xEB:
         haveReverb = true;
+        break;
+      // THE ADSR COMMAND RAIL. Every event is one point at its operand's height; the typed nodes in
+      // `effectNodes()` are what say WHICH envelope field it writes. A reset (0xB3) carries no operand and
+      // is drawn at 0 with the reset kind; the packed 0xB0 carries decay rate in raw[0] and sustain level in
+      // raw[1], and the rail shows the decay rate while the leaf node carries both.
+      case 0xAD:  // Attack rate
+      case 0xAE:  // Decay rate
+      case 0xAF:  // Sustain level
+      case 0xB1:  // Sustain rate
+      case 0xB2:  // Release rate
+      case 0xB7:  // Attack mode
+      case 0xBB:  // Sustain mode
+      case 0xBF:  // Release mode
+        addPoint(adsr.points, e, e.tick, static_cast<int>(e.raw[0]) & 0x7F,
+                 static_cast<int>(e.raw[0]));
+        haveAdsr = true;
+        break;
+      case 0xB0:  // Decay rate + sustain level packed
+        addPoint(adsr.points, e, e.tick, static_cast<int>(e.raw[0]) & 0x0F,
+                 static_cast<int>(e.raw[0]));
+        haveAdsr = true;
+        break;
+      case 0xB3:  // Reset ADSR: no operand
+        addPoint(adsr.points, e, e.tick, 0, 0);
+        haveAdsr = true;
         break;
       case 0xF2:  // ProgramChangeNoAttack (sample offset)
         addPoint(sampleOffset.points, e, e.tick, 1, 1);
@@ -494,10 +544,42 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
     if (!velocity.points.empty()) lanes.push_back(std::move(velocity));
   }
 
+  // THE PAN LFO WITH NO PAN COMMANDS (2026-10-20). A track whose only pan-related events are 0xBC/0xBD/0xBE
+  // used to get a (blank) "Pan LFO" tab to show the band on. That tab is gone, so the merged Pan tab has to
+  // carry the band: build a synthetic lane at the driver's centre from the transitions recorded in the walk.
+  // A track that DID write 0xAA/0xAB keeps exactly the points it always had.
+  if (!havePan && panLfoAny) {
+    EffectPoint start;
+    start.tick = 0;
+    start.value = 64;
+    start.rawValue = 64;
+    start.offset = 0xFFFFFFFFu;
+    markBand(start, 0, false);
+    pan.points.push_back(start);
+    for (const PanLfoTransition& transition : panLfoTransitions) {
+      EffectPoint point;
+      point.tick = transition.tick;
+      point.value = 64;
+      point.rawValue = 64;
+      point.offset = 0xFFFFFFFFu;
+      markBand(point, transition.depth, transition.armed);
+      // Same tick: the later event is the state in force at that tick (a song writes 0xBD then 0xBC, the
+      // converted order, both at tick 0), so it replaces the earlier reading instead of stacking two points a
+      // user would read as two pan positions.
+      if (pan.points.back().tick == point.tick) {
+        pan.points.back() = point;
+      } else {
+        pan.points.push_back(point);
+      }
+    }
+    havePan = true;
+  }
+
   if (havePan) lanes.push_back(std::move(pan));
   if (haveVibrato) lanes.push_back(std::move(vibrato));
   if (haveTremolo) lanes.push_back(std::move(tremolo));
   if (haveReverb) lanes.push_back(std::move(reverb));
+  if (haveAdsr) lanes.push_back(std::move(adsr));
   if (haveSampleOffset) lanes.push_back(std::move(sampleOffset));
   if (haveSlur) lanes.push_back(std::move(slur));
   if (haveLegato) lanes.push_back(std::move(legato));
@@ -601,7 +683,7 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   // only what a track already used could never be the place a user reaches to add an effect.
   const EffectKind kinds[] = {EffectKind::Volume,       EffectKind::Pan,
                               EffectKind::VibratoDepth, EffectKind::TremoloDepth,
-                              EffectKind::ReverbDepth,  EffectKind::PanLfo,
+                              EffectKind::ReverbDepth,  EffectKind::Adsr,
                               EffectKind::Velocity,     EffectKind::SampleOffset,
                               EffectKind::Slur,         EffectKind::Legato,
                               EffectKind::PitchWheel,   EffectKind::Sustaining,
@@ -617,6 +699,7 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool reverbSeen = false;
   bool panLfoOn = false;
   bool panLfoSeen = false;
+  bool adsrSeen = false;
   bool volumeUsed = false;
   bool sampleOffsetSeen = false;
   bool sampleOffsetOn = false;
@@ -689,6 +772,21 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         case 0xBE:
           panLfoOn = false;
           panLfoSeen = true;
+          break;
+        // THE SEQUENCE'S OWN ENVELOPE EDITS. Any one of them means this track shapes its own envelope, so
+        // the ADSR tab exists; a reset counts because "put the articulation's envelope back" is a change the
+        // user should be able to see and reach.
+        case 0xAD:
+        case 0xAE:
+        case 0xAF:
+        case 0xB0:
+        case 0xB1:
+        case 0xB2:
+        case 0xB3:
+        case 0xB7:
+        case 0xBB:
+        case 0xBF:
+          adsrSeen = true;
           break;
         case 0xF2:
           sampleOffsetSeen = true;
@@ -792,8 +890,11 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         row.on = volumeUsed;
         break;
       case EffectKind::Pan:
-        row.inUse = panSeen;
-        row.on = panSeen;
+        // THE PAN LFO IS PART OF THE PAN TAB (the user, 2026-10-20: "we can amalgamate it into the Pan
+        // tab"). A track that writes a pan position OR arms the pan LFO is using the pan parameter, so one
+        // tab covers both; there is no second "Pan LFO" tab that could show a blank page.
+        row.inUse = panSeen || panLfoSeen;
+        row.on = panSeen || panLfoOn;
         break;
       case EffectKind::VibratoDepth:
         row.inUse = vibratoSeen;
@@ -807,9 +908,9 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         row.inUse = reverbSeen;
         row.on = reverbOn;
         break;
-      case EffectKind::PanLfo:
-        row.inUse = panLfoSeen;
-        row.on = panLfoOn;
+      case EffectKind::Adsr:
+        row.inUse = adsrSeen;
+        row.on = adsrSeen;
         break;
       case EffectKind::Velocity:
         row.inUse = velocityUsed;
@@ -877,12 +978,6 @@ std::uint8_t programInForce(const Sequence& sequence, std::uint8_t track, std::i
 std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
   std::vector<EffectEvent> events;
   switch (kind) {
-    case EffectKind::PanLfo:
-      // 0xBC carries (rate, shape) and 0xBD the depth. The depth is the one that makes it audible, and
-      // 8 is the value the FF7 set uses where it uses one at all.
-      events.push_back(EffectEvent{0xBC, {5, 1, 0}, 2, "PanLfo"});
-      events.push_back(EffectEvent{0xBD, {8, 0, 0}, 1, "PanLfoDepth"});
-      break;
     case EffectKind::ReverbDepth:
       // 0xC2 switches the effect on at whatever depth is in force; 0xEA gives it one when the track has
       // never set one. Both, in this order, so "add reverb" is audible immediately.
@@ -904,6 +999,11 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
       break;
     case EffectKind::Velocity:
       // Velocity is not an event, so there is nothing to insert: its "add" is a drag in its lane.
+      break;
+    case EffectKind::Adsr:
+      // The envelope fields are absolute and several (attack, decay, sustain, release, three modes): there
+      // is no single "switch the ADSR on" event to insert, and inventing a whole envelope here would be a
+      // musical choice this rack has no business making. Empty rather than a guess.
       break;
     case EffectKind::SampleOffset:
       // 0xF2 IS a program change, so its single operand names the articulation. `program` is what the
@@ -962,9 +1062,6 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
 std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
   std::vector<EffectEvent> events;
   switch (kind) {
-    case EffectKind::PanLfo:
-      events.push_back(EffectEvent{0xBE, {0, 0, 0}, 0, "PanLfoOff"});
-      break;
     case EffectKind::ReverbDepth:
       events.push_back(EffectEvent{0xC3, {0, 0, 0}, 0, "ReverbOff"});
       break;
@@ -1006,9 +1103,10 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
       break;
     case EffectKind::Volume:
     case EffectKind::Pan:
+    case EffectKind::Adsr:
     case EffectKind::Velocity:
-      // An absolute level has no off event; switching it off would mean deleting the automation, which is
-      // a different edit from "stop the effect here". Empty rather than pretending.
+      // An absolute level or envelope parameter has no off event; switching it off would mean deleting the
+      // automation, which is a different edit from "stop the effect here". Empty rather than pretending.
       break;
     case EffectKind::Count:
       break;

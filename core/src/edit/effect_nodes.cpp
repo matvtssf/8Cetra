@@ -83,6 +83,45 @@ constexpr EffectNodeInfo kInfos[] = {
     {EffectNodeKind::PortamentoOff, EffectNodeSink::Pitch, "effect.node.portamentoOff.name",
      "effect.node.portamentoOff.explain", NodeLaw::Inferred, "docs/77 §1 (0xDB)", 0xDB, "PortamentoOff",
      false},
+    // THE ADSR COMMAND RAIL (2026-10-20). The values are the driver's own envelope fields, applied to the
+    // sounding articulation one field at a time by the Player (player.cpp `case CueKind::Adsr`), so the
+    // numbers are MEASURED hardware fields; the three mode selectors are a code reading of the driver's
+    // dispatch table (docs/77 §2 lists them as `$B7` attack mode 1/5, `$BB` sustain mode 1/3/5/7, `$BF`
+    // release mode 3/7) and are marked INFERRED. `valueMax` is the field's own width, so the pane can say
+    // "value 3 (0..15)" and a decay rate cannot be mistaken for an attack rate.
+    {EffectNodeKind::AdsrAttackRate, EffectNodeSink::Adsr, "effect.node.adsrAttackRate.name",
+     "effect.node.adsrAttackRate.explain", NodeLaw::Measured,
+     "docs/77 §2 (0xAD); docs/32 §2.2 (the field is the SPU envelope's attack rate)", 0xAD,
+     "AdsrAttackRate", false, 127},
+    {EffectNodeKind::AdsrDecayRate, EffectNodeSink::Adsr, "effect.node.adsrDecayRate.name",
+     "effect.node.adsrDecayRate.explain", NodeLaw::Measured,
+     "docs/77 §2 (0xAE); docs/32 §2.2 (decay rate field)", 0xAE, "AdsrDecayRate", false, 15},
+    {EffectNodeKind::AdsrSustainLevel, EffectNodeSink::Adsr, "effect.node.adsrSustainLevel.name",
+     "effect.node.adsrSustainLevel.explain", NodeLaw::Measured,
+     "docs/77 §2 (0xAF); docs/32 §2.2 (sustain level field)", 0xAF, "AdsrSustainLevel", false, 15},
+    {EffectNodeKind::AdsrDecayAndSustain, EffectNodeSink::Adsr, "effect.node.adsrDecayAndSustain.name",
+     "effect.node.adsrDecayAndSustain.explain", NodeLaw::Measured,
+     "docs/77 §2 (0xB0 packs decay rate and sustain level); player.cpp `case 0xB0`", 0xB0,
+     "AdsrDecaySustain", false, 15},
+    {EffectNodeKind::AdsrSustainRate, EffectNodeSink::Adsr, "effect.node.adsrSustainRate.name",
+     "effect.node.adsrSustainRate.explain", NodeLaw::Measured,
+     "docs/77 §2 (0xB1); docs/32 §2.2 (sustain rate field)", 0xB1, "AdsrSustainRate", false, 127},
+    {EffectNodeKind::AdsrReleaseRate, EffectNodeSink::Adsr, "effect.node.adsrReleaseRate.name",
+     "effect.node.adsrReleaseRate.explain", NodeLaw::Measured,
+     "docs/77 §2 (0xB2); docs/32 §2.2 (release rate field)", 0xB2, "AdsrReleaseRate", false, 127},
+    {EffectNodeKind::AdsrReset, EffectNodeSink::Adsr, "effect.node.adsrReset.name",
+     "effect.node.adsrReset.explain", NodeLaw::Measured,
+     "docs/77 §2 (0xB3); player.cpp `case 0xB3` restores the articulation's fields", 0xB3, "ResetAdsr",
+     false, 0},
+    {EffectNodeKind::AdsrAttackMode, EffectNodeSink::Adsr, "effect.node.adsrAttackMode.name",
+     "effect.node.adsrAttackMode.explain", NodeLaw::Inferred,
+     "docs/77 §2 (0xB7 attack mode 1/5)", 0xB7, "AdsrAttackMode", false, 7},
+    {EffectNodeKind::AdsrSustainMode, EffectNodeSink::Adsr, "effect.node.adsrSustainMode.name",
+     "effect.node.adsrSustainMode.explain", NodeLaw::Inferred,
+     "docs/77 §2 (0xBB sustain mode 1/3/5/7)", 0xBB, "AdsrSustainMode", false, 7},
+    {EffectNodeKind::AdsrReleaseMode, EffectNodeSink::Adsr, "effect.node.adsrReleaseMode.name",
+     "effect.node.adsrReleaseMode.explain", NodeLaw::Inferred,
+     "docs/77 §2 (0xBF release mode 3/7)", 0xBF, "AdsrReleaseMode", false, 7},
 };
 
 }  // namespace
@@ -112,7 +151,8 @@ bool tabHasEffectNodes(EffectKind kind) noexcept {
   // The modulation tabs grow one increment at a time (docs/93 §7/§8). A tab with no model yet must not be
   // drawn with an empty glyph layer as though the song had no nodes.
   return kind == EffectKind::Pan || kind == EffectKind::TremoloDepth ||
-         kind == EffectKind::VibratoDepth || kind == EffectKind::PitchWheel;
+         kind == EffectKind::VibratoDepth || kind == EffectKind::PitchWheel ||
+         kind == EffectKind::Adsr;
 }
 
 namespace {
@@ -700,6 +740,71 @@ void extractPitch(const Sequence& sequence, std::uint8_t track, std::vector<Effe
   (void)lastTick;
 }
 
+// The ADSR sink: the sequence's own envelope edits. One node per command at the command's tick, carrying the
+// raw operand so the glyph sits at the value the driver writes. There is no ramp and no region: the fields
+// are absolute registers, and 0xB3 (reset) has no operand at all. The kinds are separate so the pane can
+// print each field's own range (a decay rate of 3 is not an attack rate of 3, and a sustain level of 3 is
+// not a rate). The ABSOLUTE envelope is not synthesised here: it is the articulation's fields, which live in
+// the bank, overridden one field at a time by these events - so this tab shows the EDITS and says so.
+void extractAdsr(const Sequence& sequence, std::uint8_t track, std::vector<EffectNode>& nodes) {
+  std::int32_t lastTick = 0;
+  for (const Event& e : sequence.tracks[track].events) {
+    lastTick = std::max(lastTick, e.tick);
+    EffectNode node;
+    node.sink = EffectNodeSink::Adsr;
+    node.shape = NodeShape::Set;
+    node.tick = e.tick;
+    node.offset = e.offset;
+    switch (e.opcode) {
+      case 0xAD:  // Attack rate 0..127
+        node.kind = EffectNodeKind::AdsrAttackRate;
+        node.value = static_cast<int>(e.raw[0]) & 0x7F;
+        break;
+      case 0xAE:  // Decay rate 0..15
+        node.kind = EffectNodeKind::AdsrDecayRate;
+        node.value = static_cast<int>(e.raw[0]) & 0x0F;
+        break;
+      case 0xAF:  // Sustain level 0..15
+        node.kind = EffectNodeKind::AdsrSustainLevel;
+        node.value = static_cast<int>(e.raw[0]) & 0x0F;
+        break;
+      case 0xB0:  // Decay rate low byte, sustain level high byte
+        node.kind = EffectNodeKind::AdsrDecayAndSustain;
+        node.value = static_cast<int>(e.raw[0]) & 0x0F;
+        node.secondValue = static_cast<int>(e.raw[1]) & 0x0F;
+        break;
+      case 0xB1:  // Sustain rate 0..127
+        node.kind = EffectNodeKind::AdsrSustainRate;
+        node.value = static_cast<int>(e.raw[0]) & 0x7F;
+        break;
+      case 0xB2:  // Release rate 0..127
+        node.kind = EffectNodeKind::AdsrReleaseRate;
+        node.value = static_cast<int>(e.raw[0]) & 0x7F;
+        break;
+      case 0xB3:  // Reset to the articulation's fields: no operand
+        node.kind = EffectNodeKind::AdsrReset;
+        node.value = 0;
+        break;
+      case 0xB7:  // Attack mode selector
+        node.kind = EffectNodeKind::AdsrAttackMode;
+        node.value = static_cast<int>(e.raw[0]);
+        break;
+      case 0xBB:  // Sustain mode selector
+        node.kind = EffectNodeKind::AdsrSustainMode;
+        node.value = static_cast<int>(e.raw[0]);
+        break;
+      case 0xBF:  // Release mode selector
+        node.kind = EffectNodeKind::AdsrReleaseMode;
+        node.value = static_cast<int>(e.raw[0]);
+        break;
+      default:
+        continue;
+    }
+    nodes.push_back(node);
+  }
+  (void)lastTick;
+}
+
 }  // namespace
 
 std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track, EffectKind tabKind) {
@@ -709,6 +814,7 @@ std::vector<EffectNode> effectNodes(const Sequence& sequence, std::uint8_t track
   if (tabKind == EffectKind::TremoloDepth) extractTremolo(sequence, track, nodes);
   if (tabKind == EffectKind::VibratoDepth) extractVibrato(sequence, track, nodes);
   if (tabKind == EffectKind::PitchWheel) extractPitch(sequence, track, nodes);
+  if (tabKind == EffectKind::Adsr) extractAdsr(sequence, track, nodes);
   std::stable_sort(nodes.begin(), nodes.end(),
                    [](const EffectNode& a, const EffectNode& b) { return a.tick < b.tick; });
   return nodes;
@@ -720,15 +826,24 @@ LevelExportOutcome effectNodeExportOutcome(EffectNodeKind kind, LevelTargetFamil
   if (family == LevelTargetFamily::Nes) return LevelExportOutcome::Dropped;
   const EffectNodeInfo& info = effectNodeInfo(kind);
   const bool panLfo = info.sink == EffectNodeSink::PanLfo;
+  const bool adsr = info.sink == EffectNodeSink::Adsr;
   switch (family) {
     case LevelTargetFamily::PlayStation:
       return LevelExportOutcome::Native;
     case LevelTargetFamily::SnesV1:  // ff4: $F3 pan set/fade, $D9/$E9 pan LFO (its delay is dropped)
-      return LevelExportOutcome::Baked;
+      // FF4 HAS NO ADSR COMMAND: its bake folds the field events into the instrument bank's GAIN envelopes
+      // (target_bake_ff4.cpp `foldAdsrIntoBank`) and keeps only the release events; 0xB3 ResetAdsr is
+      // dropped and counted. So most fields bake, the reset does not - hence BakedOrDropped.
+      return adsr ? LevelExportOutcome::BakedOrDropped : LevelExportOutcome::Baked;
     case LevelTargetFamily::SnesV3:  // ff5: $D4/$D5 pan, $DB/$DC pan LFO
+      // FF5's $EB attack / $EC decay+sustain / $ED sustain rate / $EE release / $EF reset carry the same
+      // fields, so the writer converts them.
       return LevelExportOutcome::Baked;
     case LevelTargetFamily::SnesV4:  // ff6: $C6/$C7 pan set/fade; NO pan LFO (docs/77 section 1)
-      return panLfo ? LevelExportOutcome::Dropped : LevelExportOutcome::Baked;
+      // FF6's $DD-$E1 are the same ADSR family (docs/77 section 1), so those convert; only the pan LFO is
+      // the V4 family's genuine absence.
+      if (panLfo) return LevelExportOutcome::Dropped;
+      return LevelExportOutcome::Baked;
     case LevelTargetFamily::Nes:
       return LevelExportOutcome::Dropped;
   }

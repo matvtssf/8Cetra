@@ -168,6 +168,13 @@ Theme Theme::dark() {
   t.effectReverbFadeIn = QColor(135, 225, 255);     // bright electric sky blue
   t.effectReverbFadeOut = QColor(15, 70, 145);      // deep dark navy blue
 
+  // ADSR: muted warm ivory. The one low-saturation colour in the rack, because the eight envelope fields are
+  // numbers rather than a modulation the ear hears and the tab draws no curve - it must not compete with the
+  // saturated effect colours beside it.
+  t.effectAdsr = QColor(212, 198, 168);
+  t.effectAdsrFadeIn = QColor(245, 238, 220);
+  t.effectAdsrFadeOut = QColor(128, 118, 100);
+
   // Sample Offset: rose/pink family.
   t.effectSampleOffset = QColor(235, 95, 175);     // vivid hot pink
   t.effectSampleOffsetFadeIn = QColor(255, 185, 230); // bright light pink
@@ -192,11 +199,6 @@ Theme Theme::dark() {
   t.effectVelocity = QColor(245, 195, 40);         // rich gold
   t.effectVelocityFadeIn = QColor(255, 245, 125);   // bright electric lemon
   t.effectVelocityFadeOut = QColor(135, 95, 12);    // deep dark bronze
-
-  // Pan LFO shares Pan's palette.
-  t.effectPanLfo = t.effectPan;
-  t.effectPanLfoFadeIn = t.effectPanFadeIn;
-  t.effectPanLfoFadeOut = t.effectPanFadeOut;
 
   // Sustaining: warm violet/indigo family (channel alternating).
   t.effectSustaining = QColor(165, 105, 245);
@@ -270,6 +272,10 @@ QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type)
       return type == EffectSegmentType::FadeIn ? effectReverbFadeIn
            : type == EffectSegmentType::FadeOut ? effectReverbFadeOut
            : effectReverb;
+    case akseq::edit::EffectKind::Adsr:
+      return type == EffectSegmentType::FadeIn ? effectAdsrFadeIn
+           : type == EffectSegmentType::FadeOut ? effectAdsrFadeOut
+           : effectAdsr;
     case akseq::edit::EffectKind::SampleOffset:
       return type == EffectSegmentType::FadeIn ? effectSampleOffsetFadeIn
            : type == EffectSegmentType::FadeOut ? effectSampleOffsetFadeOut
@@ -290,10 +296,6 @@ QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type)
       return type == EffectSegmentType::FadeIn ? effectVelocityFadeIn
            : type == EffectSegmentType::FadeOut ? effectVelocityFadeOut
            : effectVelocity;
-    case akseq::edit::EffectKind::PanLfo:
-      return type == EffectSegmentType::FadeIn ? effectPanLfoFadeIn
-           : type == EffectSegmentType::FadeOut ? effectPanLfoFadeOut
-           : effectPanLfo;
     case akseq::edit::EffectKind::Sustaining:
       return type == EffectSegmentType::FadeIn ? effectSustainingFadeIn
            : type == EffectSegmentType::FadeOut ? effectSustainingFadeOut

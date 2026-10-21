@@ -112,6 +112,10 @@ class EffectRackView : public QWidget {
   // CONTENT, and a tab strip with the right labels proves nothing about it.
   [[nodiscard]] QString pageValues(int index) const;
   [[nodiscard]] int pageLaneCount(int index) const;
+  // THE BAND HEIGHT a per-effect page actually paints at, read back from the page itself. The rack's vertical
+  // zoom control must change the view - the user's "it's not zooming in and out" on the Pan tab - and a check
+  // that only compares the stored zoom number would pass with a page that ignores it. 0 on Main/Tempo/Markers.
+  [[nodiscard]] int pageBandHeight(int index) const;
   // Select a tab, so the check can walk every page rather than only the one that happens to be showing.
   void selectTab(int index);
   [[nodiscard]] double lastPaintMs() const;

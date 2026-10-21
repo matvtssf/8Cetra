@@ -509,7 +509,7 @@ int main() {
     const auto rows = akseq::edit::effectRack(seq, 0);
     check(rows.size() == static_cast<std::size_t>(akseq::edit::EffectKind::Count),
           "the rack has one row per effect, so an unused effect can still be added");
-    bool vibrato = false, reverb = false, panLfo = false, velocity = false, slur = false, legato = false, pitchWheel = false;
+    bool vibrato = false, reverb = false, pan = false, velocity = false, slur = false, legato = false, pitchWheel = false;
     for (const auto& row : rows) {
       using akseq::edit::EffectKind;
       if (row.kind == EffectKind::VibratoDepth) {
@@ -518,9 +518,12 @@ int main() {
       } else if (row.kind == EffectKind::ReverbDepth) {
         reverb = true;
         check(row.inUse && !row.on, "reverb is in use and OFF: 0xC3 came after 0xC2");
-      } else if (row.kind == EffectKind::PanLfo) {
-        panLfo = true;
-        check(row.inUse && row.on, "the pan LFO is in use and armed by its depth event");
+      } else if (row.kind == EffectKind::Pan) {
+        pan = true;
+        // THE PAN LFO IS PART OF THIS ROW (the user, 2026-10-20): the track writes no 0xAA/0xAB here at all,
+        // only 0xBC/0xBD, and one Pan tab has to cover both. No 0xBE arrives, so the row is still "on".
+        check(row.inUse && row.on,
+              "the Pan row is in use from the pan LFO arms, and still on: no 0xBE switched it off");
       } else if (row.kind == EffectKind::Velocity) {
         velocity = true;
         check(!row.inUse, "and velocity is not in use when no velocity was set");
@@ -535,12 +538,13 @@ int main() {
         check(row.inUse && row.on, "pitch wheel is in use from pitch slide");
       }
     }
-    check(vibrato && reverb && panLfo && velocity && slur && legato && pitchWheel, "every row is present");
+    check(vibrato && reverb && pan && velocity && slur && legato && pitchWheel, "every row is present");
 
     // The events the rack writes, so the rack does not carry a second copy of the opcode table.
-    auto off = akseq::edit::effectOffEvents(akseq::edit::EffectKind::PanLfo);
-    check(off.size() == 1 && off[0].opcode == 0xBE && off[0].count == 0,
-          "switching the pan LFO off is 0xBE PanLfoOff, a bare byte");
+    auto panOff = akseq::edit::effectOffEvents(akseq::edit::EffectKind::Pan);
+    check(panOff.empty(),
+          "the Pan row has no off event: an absolute pan/LFO parameter is not a switch, and the pan LFO's "
+          "0xBE is no longer reachable as a tab of its own");
     auto revOff = akseq::edit::effectOffEvents(akseq::edit::EffectKind::ReverbDepth);
     check(revOff.size() == 1 && revOff[0].opcode == 0xC3, "and reverb's is 0xC3");
     auto revOn = akseq::edit::effectOnEvents(akseq::edit::EffectKind::ReverbDepth);
@@ -593,6 +597,93 @@ int main() {
       const auto pwOff = akseq::edit::effectOffEvents(EffectKind::PitchWheel);
       check(pwOff.size() == 1 && pwOff[0].opcode == 0xDB, "pitch wheel off emits 0xDB PortamentoOff");
     }
+  }
+
+  // --- ADSR: the sequence's own envelope edits get a tab (2026-10-20) -------------------------------
+  //
+  // The user asked for an ADSR tab. The commands are real per-track events (0xAD-0xB2 fields, 0xB3 reset,
+  // 0xB7/0xBB/0xBF modes) that the Player applies field by field, and every SNES input driver's converter
+  // emits them - so the tab has a model to draw. The lane is a DISCRETE rail (no connecting curve): the eight
+  // fields are independent registers with different ranges.
+  {
+    using akseq::edit::EffectKind;
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xAD, 0, 0x60, 1, 65, 0));    // attack rate
+    seq.tracks[0].events.push_back(control(0xB0, 48, 0x61, 2, 3, 12));   // decay rate 3 + sustain level 12
+    seq.tracks[0].events.push_back(control(0xB1, 96, 0x62, 1, 40, 0));   // sustain rate
+    seq.tracks[0].events.push_back(control(0xB2, 144, 0x63, 1, 20, 0));  // release rate
+    seq.tracks[0].events.push_back(control(0xB3, 192, 0x64, 0, 0, 0));   // reset: no operand
+    seq.tracks[0].events.push_back(control(0xB7, 240, 0x65, 1, 1, 0));   // attack mode
+    check(akseq::edit::isDiscreteEffect(EffectKind::Adsr),
+          "the ADSR rail is discrete: no line may join an attack rate to a sustain level");
+    check(!akseq::edit::isSwitchEffect(EffectKind::Adsr),
+          "and it is not a switch: the fields are absolute numbers, not on/off");
+    const auto lanes = akseq::edit::effectLanes(seq, 0);
+    check(lanes.size() == 1 && lanes[0].kind == EffectKind::Adsr, "the ADSR commands make exactly one ADSR lane");
+    if (lanes.size() == 1 && lanes[0].points.size() == 6) {
+      check(lanes[0].points[0].value == 65 && lanes[0].points[0].tick == 0,
+            "the attack rate is a point at its operand");
+      check(lanes[0].points[1].value == 3 && lanes[0].points[1].tick == 48,
+            "the packed 0xB0 is a point at its decay-rate operand (the sustain level is the node's second value)");
+      check(lanes[0].points[2].value == 40 && lanes[0].points[2].tick == 96, "the sustain rate is a point");
+      check(lanes[0].points[3].value == 20 && lanes[0].points[3].tick == 144, "the release rate is a point");
+      check(lanes[0].points[4].value == 0 && lanes[0].points[4].tick == 192, "the reset is a point with no operand");
+      check(lanes[0].points[5].value == 1 && lanes[0].points[5].tick == 240, "and the attack mode is a point");
+    } else {
+      check(false, "the ADSR rail has six points, sorted by tick");
+    }
+    bool adsrInUse = false;
+    bool adsrOn = false;
+    for (const auto& row : akseq::edit::effectRack(seq, 0)) {
+      if (row.kind == EffectKind::Adsr) {
+        adsrInUse = row.inUse;
+        adsrOn = row.on;
+      }
+    }
+    check(adsrInUse && adsrOn, "the rack lists ADSR for a track that edits its envelope");
+    check(akseq::edit::effectOnEvents(EffectKind::Adsr).empty(),
+          "the rack invents no ADSR on-event: a whole envelope is a musical choice, not a switch");
+    check(akseq::edit::effectOffEvents(EffectKind::Adsr).empty(),
+          "and no off-event either: the fields are absolute");
+    {
+      Sequence none = emptyTrack();
+      bool unused = true;
+      for (const auto& row : akseq::edit::effectRack(none, 0)) {
+        if (row.kind == EffectKind::Adsr) unused = !row.inUse;
+      }
+      check(unused, "a track that never edits its envelope gets no ADSR tab");
+    }
+  }
+
+  // --- the PAN LFO without a single pan command: the merged Pan tab must still exist ---------------
+  //
+  // The removed "Pan LFO" tab was the only surface for a track whose sole pan-related events are 0xBC/0xBD/
+  // 0xBE. With the tab amalgamated into Pan, `effectLanes` has to give the Pan tab a lane to draw the band
+  // on: a synthetic point at the driver's centre (64) opens at the LFO events and closes at 0xBE, so the
+  // band still opens and collapses exactly where the modulator does.
+  {
+    using akseq::edit::EffectKind;
+    Sequence lfoOnly = emptyTrack();
+    lfoOnly.tracks[0].events.push_back(control(0xBD, 0, 0x70, 1, 20, 0));   // depth 20 (arming comes next)
+    lfoOnly.tracks[0].events.push_back(control(0xBC, 0, 0x71, 2, 5, 1));    // PanLfo arms it
+    lfoOnly.tracks[0].events.push_back(control(0xBE, 240, 0x72, 0, 0, 0));  // and off again
+    const auto lanes = akseq::edit::effectLanes(lfoOnly, 0);
+    check(lanes.size() == 1 && lanes[0].kind == EffectKind::Pan,
+          "pan-LFO-only events still get the Pan lane, so the amalgamated tab is never blank");
+    if (lanes.size() == 1 && !lanes[0].points.empty()) {
+      check(lanes[0].banded && lanes[0].points[0].bandLow == 44 && lanes[0].points[0].bandHigh == 84,
+            "the synthetic centre point carries the depth-20 band the LFO opens");
+      const auto& last = lanes[0].points.back();
+      check(last.tick == 240 && !last.banded && last.bandLow == 64,
+            "and the 0xBE point collapses it back onto the centre line");
+    } else {
+      check(false, "the pan-LFO-only track yields one banded Pan lane");
+    }
+    bool panInUse = false;
+    for (const auto& row : akseq::edit::effectRack(lfoOnly, 0)) {
+      if (row.kind == EffectKind::Pan) panInUse = row.inUse;
+    }
+    check(panInUse, "and the rack's single Pan row is in use, so exactly one Pan tab is offered");
   }
 
   // --- PMOD and Noise: the two Playstation hardware switches -----------------------------------------

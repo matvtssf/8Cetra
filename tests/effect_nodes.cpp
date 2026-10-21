@@ -318,10 +318,56 @@ int main() {
     if (cut != nullptr) check(cut->value == 2 && cut->target == 5, "with the interpolated offset and the aim kept");
   }
 
+  // ---- ADSR: the sequence's own envelope edits ---------------------------------------------------------
+  //
+  // The ADSR tab's nodes are the commands, not a synthesised envelope: each one names its field, and the
+  // registry carries the field's OWN range so a decay rate of 3 cannot be read as an attack rate of 3.
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xAD, 0, 0x40, 1, 65, 0));    // attack rate
+    seq.tracks[0].events.push_back(control(0xB0, 48, 0x41, 2, 3, 12));   // decay rate + sustain level packed
+    seq.tracks[0].events.push_back(control(0xB1, 96, 0x42, 1, 40, 0));   // sustain rate
+    seq.tracks[0].events.push_back(control(0xB3, 144, 0x43, 0, 0, 0));   // reset: no operand
+    seq.tracks[0].events.push_back(control(0xBB, 192, 0x44, 1, 6, 0));   // sustain mode
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::Adsr);
+    check(nodes.size() == 5, "each ADSR command is one node, in tick order");
+    const EffectNode* attack = findNode(nodes, EffectNodeKind::AdsrAttackRate, 0);
+    check(attack != nullptr && attack->value == 65 && attack->offset == 0x40 &&
+              attack->shape == NodeShape::Set && attack->secondValue == -1,
+          "0xAD is an AdsrAttackRate node carrying its operand and source byte");
+    const EffectNode* packed = findNode(nodes, EffectNodeKind::AdsrDecayAndSustain, 48);
+    check(packed != nullptr && packed->value == 3 && packed->secondValue == 12,
+          "0xB0 carries BOTH fields: decay rate 3 and sustain level 12");
+    const EffectNode* reset = findNode(nodes, EffectNodeKind::AdsrReset, 144);
+    check(reset != nullptr && reset->value == 0 && reset->secondValue == -1,
+          "0xB3 reset carries no operand, so it has no second value to show");
+    const EffectNode* mode = findNode(nodes, EffectNodeKind::AdsrSustainMode, 192);
+    check(mode != nullptr && mode->value == 6, "0xBB is an AdsrSustainMode node at its operand");
+
+    // THE FIELD RANGES the pane prints, from the registry the view reads.
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrAttackRate).valueMax == 127,
+          "the attack rate is a 0..127 field");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrDecayRate).valueMax == 15,
+          "the decay rate is a 0..15 field, not a 0..127 one");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrSustainLevel).valueMax == 15,
+          "the sustain level is 0..15");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrSustainRate).valueMax == 127,
+          "the sustain rate is 0..127");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrSustainMode).valueMax == 7,
+          "the mode selectors are 0..7 fields");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrAttackRate).law == NodeLaw::Measured,
+          "the field values are the driver's own envelope registers, so the law is measured");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrAttackMode).law == NodeLaw::Inferred,
+          "the mode SELECTOR's meaning is a code reading, so its badge is inferred");
+    check(akseq::edit::effectNodeInfo(EffectNodeKind::AdsrDecayAndSustain).opcode == 0xB0,
+          "the packed command names its own opcode");
+  }
+
   // ---- The registry: keys (not words), law status, opcodes ----------------------------------------------
   {
     const auto infos = akseq::edit::effectNodeInfos();
-    check(infos.size() == 17, "five Pan, four Tremolo, four Vibrato and four Pitch registry rows");
+    check(infos.size() == 27,
+          "five Pan, four Tremolo, four Vibrato, four Pitch and ten ADSR registry rows");
     bool allNamesResolve = true;
     bool allExplainsResolve = true;
     for (const auto& info : infos) {
@@ -375,6 +421,24 @@ int main() {
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanSet, LevelTargetFamily::Nes) ==
               LevelExportOutcome::Dropped,
           "no NES writer in this build: pan is dropped");
+    // ADSR: native on every PS1 driver; ff5/ff6 convert the same fields to their own commands; ff4 has no
+    // ADSR command and folds the fields into the instrument envelope, keeping only the release - so most of
+    // it bakes and the reset is dropped, which is exactly BakedOrDropped.
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackRate, LevelTargetFamily::PlayStation) ==
+              LevelExportOutcome::Native,
+          "the PS1 drivers carry 0xAD natively");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackRate, LevelTargetFamily::SnesV4) ==
+              LevelExportOutcome::Baked,
+          "ff6's $DD-$E1 carry the same fields, so they are converted");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrSustainRate, LevelTargetFamily::SnesV3) ==
+              LevelExportOutcome::Baked,
+          "ff5's $EB-$EF carry the same fields");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackRate, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::BakedOrDropped,
+          "ff4 has no ADSR command: its bake folds the field into the bank's GAIN envelope and drops the reset");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReset, LevelTargetFamily::Nes) ==
+              LevelExportOutcome::Dropped,
+          "no NES writer: the envelope edit is dropped");
   }
 
   // ---- Tab guard ----------------------------------------------------------------------------------------
@@ -387,6 +451,14 @@ int main() {
     check(akseq::edit::tabHasEffectNodes(EffectKind::VibratoDepth),
           "and the Vibrato tab has one");
     check(akseq::edit::tabHasEffectNodes(EffectKind::PitchWheel), "and the Pitch tab has one");
+    check(akseq::edit::tabHasEffectNodes(EffectKind::Adsr), "and the ADSR tab has one");
+    Sequence adsrSeq;
+    adsrSeq.tracks.resize(1);
+    adsrSeq.tracks[0].events.push_back(control(0xAD, 0, 0x60, 1, 40, 0));
+    check(!akseq::edit::effectNodes(adsrSeq, 0, EffectKind::Adsr).empty(),
+          "asking the model for the ADSR tab returns its typed nodes");
+    check(akseq::edit::effectNodes(seq, 0, EffectKind::Adsr).empty(),
+          "and a track that never edits its envelope yields no ADSR nodes");
     Sequence trem;
     trem.tracks.resize(1);
     trem.tracks[0].events.push_back(control(0xB9, 0, 0x30, 1, 10, 0));

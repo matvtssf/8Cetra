@@ -35,6 +35,17 @@ using akseq::codec::akao::Sequence;
 enum class EffectKind : std::uint8_t {
   Volume,         // 0xA3 / 0xA8 combined - the level the player multiplies
   Pan,            // 0xAA / 0xAB, 0 = left, 64 = centre, 127 = right
+                  //
+                  // THE PAN LFO IS PART OF THIS TAB, NOT A KIND OF ITS OWN. 0xBC PanLfo / 0xBD
+                  // PanLfoDepth / 0xBE PanLfoOff modulate PAN, and the user's ruling (2026-10-20) is
+                  // one Pan tab: "we can amalgamate it into the Pan tab and then just update the node
+                  // to show Pan LFO". The pan lane is marked banded by those events and the Pan tab's
+                  // typed nodes are PanLfoArm/PanLfoDepth/PanLfoOff, so the tab appears whenever the
+                  // track sets a pan position OR uses the pan LFO (effectRack's Pan row merges the two).
+                  //
+                  // A NOTE ON THE NODE SINK: `EffectNodeSink::PanLfo` still exists in effect_nodes.h.
+                  // It groups the three opcodes by the MODULATOR they write, which is what the pane and
+                  // the export sentence need; it is not a tab.
   VibratoDepth,   // 0xB5 / 0xDD
   TremoloDepth,   // 0xB9 / 0xDE
   // THE SONG-LEVEL EFFECT IS A SWITCH, and this enum member is its canonical on/off slot. It carries TWO
@@ -47,10 +58,22 @@ enum class EffectKind : std::uint8_t {
   // understand since I don't believe the PS1 can change the send settings per channel." The 0xEA/0xEB depth
   // events therefore no longer draw a curve; they only make the rack say the track touches the effect.
   ReverbDepth,
-  // 0xBC PanLfo / 0xBD PanLfoDepth / 0xBE PanLfoOff. NOT a lane of its own: it modulates PAN, so it is
-  // drawn as a band around the pan lane's centre line. Present in this enum because the effect RACK has
-  // to list it and the user has to be able to switch it off - see effectRack below.
-  PanLfo,
+  // THE SEQUENCE'S OWN ENVELOPE EDITS: 0xAD attack rate, 0xAE decay rate, 0xAF sustain level,
+  // 0xB0 decay+sustain packed, 0xB1 sustain rate, 0xB2 release rate, 0xB3 reset to the articulation's
+  // fields, and the three mode selectors 0xB7 attack / 0xBB sustain / 0xBF release. These are real
+  // per-track commands - the Player applies them field by field to the sounding articulation (player.cpp
+  // `case CueKind::Adsr`) - and every SNES input driver's converter already emits them (FF4 v1 $DD-$E1
+  // via the GAIN/ADSR bake, FF5 v3 $EB-$EF, FF6/CT v4's per-program envelope), so a song that changes its
+  // envelope has commands here and nothing in the rack used to say so.
+  //
+  // THE LANE IS A COMMAND RAIL, NOT A CURVE. The eight fields are independent registers with different
+  // ranges (0..127 rates, 0..15 levels, 0..7 modes): joining an attack rate to a sustain level with a line
+  // would draw an interpolation between two different parameters. So this lane draws its points as
+  // discrete typed nodes at their operand heights (see isDiscreteEffect below) and the pane names the
+  // field, its range and the command's byte. The ABSOLUTE envelope is deliberately not synthesised: it
+  // is the articulation's fields, which live in the bank this view does not hold, overridden one field at
+  // a time by these commands.
+  Adsr,
   // A MATERIA EXTENSION, NOT AN AKAO FEATURE.
   //
   // There is no per-note velocity in AKAO: a note is one byte carrying a pitch class and a duration, and
@@ -103,6 +126,14 @@ enum class EffectKind : std::uint8_t {
          kind == EffectKind::SampleOffset || kind == EffectKind::Sustaining ||
          kind == EffectKind::PitchMod || kind == EffectKind::Noise ||
          kind == EffectKind::ReverbDepth;
+}
+
+// Whether a lane carries DISCRETE COMMANDS rather than one continuous parameter, so a line joining two
+// points would be a lie about an interpolation between different fields. Only the ADSR rail is like this:
+// its points are the eight independent envelope registers, and the view draws them as typed nodes with no
+// connecting curve.
+[[nodiscard]] constexpr bool isDiscreteEffect(EffectKind kind) noexcept {
+  return kind == EffectKind::Adsr;
 }
 
 // WHICH MACHINE'S VOCABULARY THE EFFECT NAMES ARE READ IN.

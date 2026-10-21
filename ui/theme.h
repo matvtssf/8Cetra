@@ -209,6 +209,12 @@ struct Theme {
   QColor effectReverb;
   QColor effectReverbFadeIn;
   QColor effectReverbFadeOut;
+  // ADSR: a MUTED WARM-IVORY family. The eight envelope fields are numbers, not a hue the ear hears; the
+  // low-saturation tone keeps the tab readable beside the saturated effect colours and reads as "envelope
+  // paper" rather than as another modulation (the ADSR tab draws no curve, only typed nodes).
+  QColor effectAdsr;
+  QColor effectAdsrFadeIn;
+  QColor effectAdsrFadeOut;
   QColor effectSampleOffset;
   QColor effectSampleOffsetFadeIn;
   QColor effectSampleOffsetFadeOut;
@@ -224,10 +230,8 @@ struct Theme {
   QColor effectVelocity;
   QColor effectVelocityFadeIn;
   QColor effectVelocityFadeOut;
-  // The pan LFO shares the pan colour: they are the same parameter, driven by a table instead of a line.
-  QColor effectPanLfo;
-  QColor effectPanLfoFadeIn;
-  QColor effectPanLfoFadeOut;
+  // THE PAN LFO SHARES PAN'S COLOURS at the call site (its nodes are drawn through EffectKind::Pan); the
+  // separate effectPanLfo tokens are gone with the tab that used to need them.
   QColor effectSustaining;
   QColor effectSustainingFadeIn;
   QColor effectSustainingFadeOut;

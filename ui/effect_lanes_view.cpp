@@ -415,15 +415,19 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       }
     }
 
-    if (lane.points.size() == 1) {
-      const auto& pt = lane.points.front();
-      const int xA = xForTick(pt.tick);
-      const int xEnd = std::max(xA, xForTick(lastTick));
-      const int py = yForValue(pt.value);
-      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.2, Qt::SolidLine,
-                    Qt::RoundCap, Qt::RoundJoin));
-      p.drawLine(xA, py, xEnd, py);
-    } else if (lane.points.size() > 1) {
+    // THE ADSR RAIL IS DISCRETE (isDiscreteEffect): its points are the eight independent envelope registers,
+    // and a line between an attack rate and a sustain level would draw an interpolation between different
+    // parameters. The dots below still mark each command; only the connecting curve is suppressed.
+    if (!akseq::edit::isDiscreteEffect(lane.kind)) {
+      if (lane.points.size() == 1) {
+        const auto& pt = lane.points.front();
+        const int xA = xForTick(pt.tick);
+        const int xEnd = std::max(xA, xForTick(lastTick));
+        const int py = yForValue(pt.value);
+        p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.2, Qt::SolidLine,
+                      Qt::RoundCap, Qt::RoundJoin));
+        p.drawLine(xA, py, xEnd, py);
+      } else if (lane.points.size() > 1) {
       for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
         const auto& ptA = lane.points[i];
         const auto& ptB = lane.points[i + 1];
@@ -471,6 +475,7 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
                       Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawLine(xLast, yLast, xEnd, yLast);
       }
+    }
     }
 
     // Breakpoint dots: distinct action colors and crisp node indicators.

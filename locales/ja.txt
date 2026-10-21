@@ -992,6 +992,26 @@ effect.node.portamentoArm.name = ポルタメントオン
 effect.node.portamentoArm.explain = 0xDA: 速度付きでポルタメントをオン (0は0x100)。前のノートからピッチが滑ります。
 effect.node.portamentoOff.name = ポルタメントオフ
 effect.node.portamentoOff.explain = 0xDB: ポルタメントをオフ。次のノートは自身のピッチで始まります。
+effect.node.adsrAttackRate.name = ADSR アタックレート
+effect.node.adsrAttackRate.explain = 0xAD: 発音中のアーティキュレーションのアタックレート (0..127)。Player がフィールド単位で適用します。絶対的なエンベロープは楽器にも依存するため、このタブはエンベロープそのものではなく「編集」を表示します。
+effect.node.adsrDecayRate.name = ADSR ディケイレート
+effect.node.adsrDecayRate.explain = 0xAE: ディケイレート (0..15)。アタックレートより狭いフィールドなので、高さはこの範囲で読んでください。
+effect.node.adsrSustainLevel.name = ADSR サステインレベル
+effect.node.adsrSustainLevel.explain = 0xAF: ノートを保持している間エンベロープが保つサステインレベル (0..15)。
+effect.node.adsrDecayAndSustain.name = ADSR ディケイ + サステインレベル
+effect.node.adsrDecayAndSustain.explain = 0xB0: 1つのイベントに2つのフィールド - 下位バイトがディケイレート (0..15)、上位バイトがサステインレベル (0..15)。両方の数値をペインに表示します。
+effect.node.adsrSustainRate.name = ADSR サステインレート
+effect.node.adsrSustainRate.explain = 0xB1: サステインレート (0..127): 保持レベルがどれだけ速く変化するか。
+effect.node.adsrReleaseRate.name = ADSR リリースレート
+effect.node.adsrReleaseRate.explain = 0xB2: リリースレート (0..127): キーオフ後の下降。
+effect.node.adsrReset.name = ADSR リセット
+effect.node.adsrReset.explain = 0xB3: アーティキュレーション自身のエンベロープに戻し、それまでのフィールド編集を破棄します。オペランドがないので 0 に描かれ、編集する値はありません。
+effect.node.adsrAttackMode.name = ADSR アタックモード
+effect.node.adsrAttackMode.explain = 0xB7: ドライバのアタックモード選択。モード番号はコードの読み取り (docs/77 第2節) なので、法則バッジは推定です。
+effect.node.adsrSustainMode.name = ADSR サステインモード
+effect.node.adsrSustainMode.explain = 0xBB: ドライバのサステインモード選択。モード番号はコードの読み取り (docs/77 第2節) なので、法則バッジは推定です。
+effect.node.adsrReleaseMode.name = ADSR リリースモード
+effect.node.adsrReleaseMode.explain = 0xBF: ドライバのリリースモード選択。モード番号はコードの読み取り (docs/77 第2節) なので、法則バッジは推定です。
 effect.page.portamentoSpeed = 速度 {speed} (0 = 0x100)
 effect.page.depthRange = 範囲 {range}
 effect.page.depthRangeWide = ±700セント (bit 7)
@@ -1000,6 +1020,9 @@ effect.page.title = 型付きノード
 effect.page.click = レーン上のノードをクリックするとここに説明が出ます
 effect.page.selected = 選択中のノード
 effect.page.values = t={tick}  値={value}
+effect.page.valuesRange = t={tick}  値={value} (0..{max})
+effect.page.adsrDecaySustain = t={tick}  ディケイ {decay}  サステイン {sustain} (各 0..15)
+effect.page.adsrRail = ADSR 編集: 8つのエンベロープフィールドを、コマンドごとに1つの印で示します。異なるフィールド間に線は引きません。
 effect.page.ramp = 目標 {target}、{length} tick
 effect.page.cutRun = {length} tick 中 {elapsed} tick で中断
 effect.page.arm = 範囲 t{start}-{end}
@@ -1053,6 +1076,9 @@ level.page.export.baked = エクスポート: {driver} が独自のレベル命�
 level.page.export.bakedOrDropped = エクスポート: {driver} はフェードがその時点にある場合のみ書き、それ以外は破棄して計上します
 level.page.export.dropped = エクスポート: {driver} では書き出せず破棄されます
 level.page.export.derived = エクスポート: 自身のイベントは無く、派生元のイベントは通常どおり書き出されます
+effect.page.export.adsrNative = エクスポート: {driver} はこのフィールドを独自の ADSR コマンドとして書きます
+effect.page.export.adsrBaked = エクスポート: {driver} はこのフィールドを独自の ADSR コマンドに変換します
+effect.page.export.adsrBakedOrDropped = エクスポート: {driver} はこのフィールドを楽器のエンベロープに畳み込み、リリースだけを残します (ADSR コマンドを持たないため)
 level.page.provenance.snes = SNES 取り込み: 音量フェードはエクスプレッションフェード (0xA9) として保存され、イベントごとの元命令は保持していません。
 level.page.provenance.nes = NES 取り込み: チャンネルレベルはエクスプレッションフェード (0xA8/0xA9) に変換されています。
 level.page.legend = このレーンの種類

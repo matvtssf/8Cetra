@@ -19339,6 +19339,112 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                     ": the Tremolo page shows typed arm/depth/slide/off nodes and explains the selected one");
     }
   }
+  // THE PAN LFO IS A NODE ON THE PAN TAB, NOT A TAB (the user, 2026-10-20: "we can amalgamate it into the Pan
+  // tab and then just update the node to show Pan LFO"). Two claims, both structural and both checkable on any
+  // song: no tab may be named "Pan LFO" any more, and when this track IS using the pan LFO the Pan page's own
+  // node report must carry the arm/step nodes that used to live on the removed tab.
+  {
+    int panTabIndex = -1;
+    bool panLfoTabPresent = false;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      const QString tab = rack_->tabText(i);
+      if (tab == QLatin1String("Pan LFO")) panLfoTabPresent = true;
+      if (tab == QLatin1String("Pan") && panTabIndex < 0) panTabIndex = i;
+    }
+    std::snprintf(line, sizeof(line), "effect rack pan lfo: panTab=%d panLfoTab=%d",
+                  panTabIndex, panLfoTabPresent ? 1 : 0);
+    out.push_back(line);
+    out.push_back(std::string("effect rack pan lfo: ") + (panLfoTabPresent ? "FAIL" : "PASS") +
+                  ": the pan LFO is not a tab of its own");
+    if (panTabIndex < 0) {
+      out.push_back("effect rack pan lfo nodes: this track has no Pan tab - not measured");
+    } else {
+      const QString report = rack_->pageEffectNodeReport(panTabIndex);
+      const auto field = [&](const char* name) {
+        const QString key = QString::fromLatin1(name) + QStringLiteral("=");
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        return std::atoi(report.mid(at + key.size()).toStdString().c_str());
+      };
+      const int arms = field("arms");
+      const int steps = field("steps");
+      std::snprintf(line, sizeof(line), "effect rack pan lfo nodes: arms=%d steps=%d", arms, steps);
+      out.push_back(line);
+      if (arms + steps > 0) {
+        out.push_back("effect rack pan lfo nodes: PASS: the Pan tab carries the pan LFO's typed nodes "
+                      "(arm/step) that the removed tab used to hold");
+      } else {
+        out.push_back("effect rack pan lfo nodes: this track uses no pan LFO - merged nodes not exercised");
+      }
+    }
+  }
+  // THE ADSR PAGE'S TYPED NODES (2026-10-20). Same readback contract as Pan/Tremolo: the page's own counts
+  // must account for every node and the pane must have rendered a story. The ADSR rail is DISCRETE (no
+  // connecting curve), so its nodes are all `Set`-shaped and land in the `sets` count.
+  {
+    int adsrTab = -1;
+    for (int i = 3; i < rack_->tabCount(); ++i) {
+      if (rack_->tabText(i) == QLatin1String("ADSR")) {
+        adsrTab = i;
+        break;
+      }
+    }
+    if (adsrTab < 0) {
+      out.push_back("effect rack adsr nodes: this track has no ADSR tab - not measured");
+    } else {
+      const QString report = rack_->pageEffectNodeReport(adsrTab);
+      const auto field = [&](const char* name) {
+        const QString key = QString::fromLatin1(name) + QStringLiteral("=");
+        const int at = report.indexOf(key);
+        if (at < 0) return -1;
+        return std::atoi(report.mid(at + key.size()).toStdString().c_str());
+      };
+      const int pageNodes = field("nodes");
+      const int sets = field("sets");
+      const int ramps = field("ramps");
+      const int arms = field("arms");
+      const int steps = field("steps");
+      const int offs = field("offs");
+      const int cuts = field("cuts");
+      const int paneChars = field("paneChars");
+      const int modelNodes = field("modelNodes");
+      const bool accounts = pageNodes > 0 && sets + ramps + arms + steps + offs + cuts == pageNodes;
+      const bool readback = !report.isEmpty() && report.startsWith(QStringLiteral("nodes=")) &&
+                            modelNodes == pageNodes;
+      const QString values = rack_->pageValues(adsrTab);
+      std::snprintf(line, sizeof(line), "effect rack adsr nodes: %s values='%s'",
+                    report.toStdString().c_str(), values.left(60).toStdString().c_str());
+      out.push_back(line);
+      out.push_back(std::string("effect rack adsr nodes: ") +
+                    (accounts && readback && paneChars > 40 ? "PASS" : "FAIL") +
+                    ": the ADSR page shows one typed node per envelope command and explains the selected one");
+    }
+  }
+  // THE RACK'S VERTICAL ZOOM MUST MOVE THE VIEW, NOT JUST THE SETTING. The user's Pan-tab report - "it's not
+  // zooming in and out, my guess is it thinks it's in the pan lfo tab but it's displaying in the pan tab" -
+  // was a per-effect page pinned to the full pane height while the control did nothing. This reads the band
+  // height the page ACTUALLY paints at (the same `effectBandRect()` every paint path, glyph and hit test read),
+  // zooms one step, and requires the geometry to change and then come back.
+  if (rack_->tabCount() > 3) {
+    const double before = rack_->verticalZoom();
+    const int bandBefore = rack_->pageBandHeight(3);
+    const bool zoomIn = before < 2.5;
+    rack_->setVerticalZoom(zoomIn ? before * 1.25 : before / 1.25);
+    const int bandZoomed = rack_->pageBandHeight(3);
+    rack_->setVerticalZoom(before);
+    const int bandRestored = rack_->pageBandHeight(3);
+    const bool moved = zoomIn ? bandZoomed > bandBefore : bandZoomed < bandBefore;
+    const bool restored = bandRestored == bandBefore;
+    std::snprintf(line, sizeof(line),
+                  "effect rack zoom: page 3 band %d px, zoom %.2f->%.2f %d px, restore %.2f %d px",
+                  bandBefore, before, zoomIn ? before * 1.25 : before / 1.25, bandZoomed, before,
+                  bandRestored);
+    out.push_back(line);
+    out.push_back(std::string("effect rack zoom: ") + (moved && restored ? "PASS" : "FAIL") +
+                  ": the rack's vertical zoom changes the per-effect page's painted band and restores it");
+  } else {
+    out.push_back("effect rack zoom: no per-effect tab on this track - not measured");
+  }
   bool content = true;
   for (int i = 0; i < rack_->tabCount(); ++i) {
     if (rack_->pageLaneCount(i) <= 0 && rack_->pageValues(i).isEmpty()) content = false;

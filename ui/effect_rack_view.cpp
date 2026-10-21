@@ -5,6 +5,7 @@
 #include "akseq/edit/level_nodes.h"
 #include "akseq/edit/node_shape.h"
 #include "akseq/play/lfo_forms.h"
+#include "akseq/play/player.h"  // lfoRateHzForCode: the Player's own LFO rate law, so the scope zooms with the timeline
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/song_edit.h"  // bpmForPeriod — the tempo band reads the same conversion the player does
 #include "akseq/loc/loc.h"
@@ -174,6 +175,10 @@ class LaneCanvas : public QWidget {
     if (page_ == 3) return seq_ == nullptr || seq_->markers.empty();
     return lanes_.empty();
   }
+  // THE HEIGHT THIS PAGE'S BAND ACTUALLY PAINTS AT, for the rack's self-test: the vertical zoom control has to
+  // move the VIEW, not just the stored number (the user's "it's not zooming in and out" on the Pan tab). This
+  // is the same `effectBandRect()` every paint path reads, so a page that ignored the zoom cannot report one.
+  [[nodiscard]] int levelBandHeightForCheck() const { return effectBandRect().height(); }
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -191,7 +196,8 @@ class LaneCanvas : public QWidget {
   // THE TYPED LEVEL NODES (docs/91). `levelNodes_` is rebuilt with this page's lane and pairs with its points
   // by index; the glyph layer draws on the SAME effective curve the lane already draws, and the left pane
   // explains the selected node from the core registry.
-  [[nodiscard]] QRect levelBandRect() const;
+  [[nodiscard]] QRect effectBandRect() const;
+  [[nodiscard]] double ticksPerSecondAt(std::int32_t tick) const;
   [[nodiscard]] int yForLevel(int effective, const QRect& band) const;
   void paintLevelNodes(QPainter& p, const QRect& band);
   void paintLevelPane(QPainter& p);
@@ -714,15 +720,20 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     }
   }
 
-  if (lane.points.size() == 1) {
-    const auto& pt = lane.points.front();
-    const int xA = xForTick(pt.tick);
-    const int xEnd = std::max(xA, xForTick(lastTick));
-    const int py = yForValue(pt.value);
-    p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.2, Qt::SolidLine,
-                  Qt::RoundCap, Qt::RoundJoin));
-    p.drawLine(xA, py, xEnd, py);
-  } else if (lane.points.size() > 1) {
+  // THE ADSR RAIL HAS NO CONNECTING CURVE (isDiscreteEffect): its points are the eight independent envelope
+  // registers, and a line from an attack rate to a sustain level would draw an interpolation between two
+  // different parameters. The band, grid, axis labels and typed glyphs carry the page; the rail's points
+  // are the glyphs themselves.
+  if (!akseq::edit::isDiscreteEffect(lane.kind)) {
+    if (lane.points.size() == 1) {
+      const auto& pt = lane.points.front();
+      const int xA = xForTick(pt.tick);
+      const int xEnd = std::max(xA, xForTick(lastTick));
+      const int py = yForValue(pt.value);
+      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.2, Qt::SolidLine,
+                    Qt::RoundCap, Qt::RoundJoin));
+      p.drawLine(xA, py, xEnd, py);
+    } else if (lane.points.size() > 1) {
     for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
       const auto& ptA = lane.points[i];
       const auto& ptB = lane.points[i + 1];
@@ -771,6 +782,7 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
       p.drawLine(xLast, yLast, xEnd, yLast);
     }
   }
+  }
 
   // Breakpoint dots: distinct action colors and crisp node indicators.
   //
@@ -813,11 +825,38 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   p.restore();
 }
 
-QRect LaneCanvas::levelBandRect() const {
+QRect LaneCanvas::effectBandRect() const {
   // The SAME rectangle paintEvent gives a per-effect band (page != 0): every glyph must sit on the curve's
-  // own geometry, so the geometry is stated once here and read by the glyphs, the pane and the hit test.
-  return QRect(originX_, kHeaderHeight, std::max(1, width() - originX_),
-               std::max(60, height() - kHeaderHeight - kPlotPad));
+  // own geometry, so the geometry is stated once here and read by the glyphs, the pane, the LFO scope and
+  // the hit test.
+  //
+  // VERTICAL ZOOM APPLIES TO THESE PAGES TOO (2026-10-20). The user's report on the Pan tab - "it's not
+  // zooming in and out" - was exact: every per-effect page was pinned to the full pane height and ignored
+  // the rack's zoom control, so the control did nothing on any effect tab. The band is FULL HEIGHT AT
+  // ZOOM 1 (the earlier "span envelopes to full pane height" request keeps its default look) and scales
+  // about the pane centre for other zooms: zooming in enlarges the value axis and the top/bottom clip at
+  // the widget edge (a real zoom, like a photograph), zooming out shrinks the band into the middle. The
+  // widget clips whatever leaves its bounds, so no geometry can paint outside the pane.
+  const int available = std::max(60, height() - kHeaderHeight - kPlotPad);
+  const int bandH = std::clamp(static_cast<int>(std::lround(static_cast<double>(available) * verticalZoom_)),
+                               kBigLaneHeight / 2, available * 4);
+  const int top = kHeaderHeight + (available - bandH) / 2;
+  return QRect(originX_, top, std::max(1, width() - originX_), bandH);
+}
+
+double LaneCanvas::ticksPerSecondAt(std::int32_t tick) const {
+  // The song's own tempo in force at `tick`, in notation ticks per second: the LFO scope needs it to turn
+  // the driver's rate law (Hz) into an x-distance, so the wobble zooms with the shared timeline instead of
+  // being drawn at a fixed number of pixels per form step (which is what made zoom do nothing on the Pan
+  // tab). `tempo_` holds the song's 0xE8 map and is populated for every page in rebuild(); a song with no
+  // tempo event runs at the driver default the Player uses.
+  const int ppqn = (seq_ != nullptr && seq_->ppqn > 0) ? seq_->ppqn : 48;
+  double bpm = 120.0;
+  for (const TempoPoint& point : tempo_) {
+    if (point.first > tick) break;
+    bpm = point.second;
+  }
+  return bpm / 60.0 * static_cast<double>(ppqn);
 }
 
 int LaneCanvas::yForLevel(int effective, const QRect& band) const {
@@ -975,10 +1014,16 @@ int LaneCanvas::lfoDepthAt(std::int32_t tick, akseq::edit::EffectNodeSink sink) 
 
 void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
   // THE LFO SHAPE, FROM THE DRIVER'S OWN TABLE (the user: "The envelopes also need to show the pan LFO shape in
-  // the envelope"). For every armed region the page draws the form's own amplitudes as a mini scope: the signal
-  // path base + form*depth filled faintly to the centre line, so a square form reads square, a sine reads sine
-  // and a staircase reads steps. The horizontal scale is readable-on-purpose; the pane prints the rate operand
-  // and its law status rather than pretending a pixel width is a frequency.
+  // the envelope"). For every armed region the page draws the form's own amplitudes as a scope.
+  //
+  // THE HORIZONTAL SCALE COMES FROM THE TIMELINE (2026-10-20). This used to draw one form step every 9 pixels,
+  // deliberately independent of the song's scale, and that is exactly the defect the user reported on the Pan
+  // tab: "it's not zooming in and out". A scope drawn in fixed pixels does not respond to the shared timeline
+  // zoom at all, so zooming in left the wobble the same size while the lane and grid around it grew. The
+  // phase is now computed in TICKS from the driver's own rate law (`lfoRateHzForCode`, the same function the
+  // Player uses), so a cycle occupies `ticksPerSecond / rateHz` ticks and stretches/compresses with the
+  // timeline exactly like the lane under it. The pane still prints the rate operand and its law badge: a
+  // pixel width is never presented as a frequency, it is DERIVED from the frequency the Player uses.
   using akseq::edit::EffectNodeSink;
   using akseq::edit::NodeShape;
   if (seq_ == nullptr || lanes_.empty()) return;
@@ -987,6 +1032,9 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
   const int plotTop = band.top() + kPlotPad;
   const int plotBottom = band.bottom() - kPlotPad;
   const int plotH = std::max(1, plotBottom - plotTop);
+  const auto tickAtX = [&](int x) {
+    return static_cast<double>(x + scrollX_ - originX_) / std::max(1e-9, pixelsPerTick_);
+  };
   for (const auto& node : effectNodes_) {
     if (node.shape != NodeShape::Arm) continue;
     if (node.regionEndTick <= node.tick) continue;
@@ -996,7 +1044,7 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
 
     const bool isPan = node.sink == EffectNodeSink::PanLfo;
     const EffectKind colourKind =
-        isPan ? EffectKind::PanLfo
+        isPan ? EffectKind::Pan
               : (node.sink == EffectNodeSink::Tremolo ? EffectKind::TremoloDepth
                                                       : EffectKind::VibratoDepth);
     const QColor colour = theme_.effectColour(colourKind, Theme::EffectSegmentType::Set);
@@ -1015,56 +1063,80 @@ void LaneCanvas::paintLfoScopes(QPainter& p, const QRect& band) {
       p.drawLine(xStart, mid + 6, xEnd, mid + 6);
       continue;
     }
+    if (loopLength == 0) continue;
 
-    // A readable horizontal scale: one form step every 9 px. The row's own step cadence is in the rate operand
-    // and the law, not in this drawing (docs/93 §5: a mini scope, not a frequency claim).
-    constexpr double kPixelsPerStep = 9.0;
-    QVector<QPointF> wave;
-    QVector<QPointF> centre;
-    for (int x = xStart; x <= xEnd; x += 2) {
-      const auto tick = static_cast<std::int32_t>(
-          std::llround((static_cast<double>(x + scrollX_ - originX_)) / std::max(1e-9, pixelsPerTick_)));
-      const int base = laneValueAt(tick);
-      const int depth = lfoDepthAt(tick, node.sink);
-      const long step = static_cast<long>((x - xStart) / kPixelsPerStep);
-      const std::size_t index =
-          form->loopStart + static_cast<std::size_t>(step % static_cast<long>(loopLength));
-      const double norm =
-          std::clamp(static_cast<double>(form->values[index]) / 32767.0, -1.0, 1.0);
-      const int centreY = yForEffectNode(base, band);
-      int waveY = centreY;
+    // The driver's rate law: the form advances `rateHz * loopLength` entries per second, so one entry per
+    // `ticksPerSecond / (rateHz * loopLength)` ticks. `lfoRateHzForCode` is the Player's own function.
+    const int rateCode = std::max(1, node.settings.rate);
+    const double rateHz = akseq::play::lfoRateHzForCode(rateCode, node.settings.form);
+    if (!(rateHz > 0.0)) continue;
+
+    // The amplitude mapping from a normalised form value to a screen y, identical for min and max sampling.
+    const auto yForNorm = [&](double norm, int base, int depth) {
       if (isPan) {
         // PAN: the excursion is in PAN UNITS, so the band is the pan position the audio visits. This is the
         // same unit the pan lane draws and the same one 0xBD's depth operand states.
         const int offset = static_cast<int>(std::lround(norm * depth));
-        waveY = yForEffectNode(std::clamp(base + offset, 0, 127), band);
-      } else {
-        // TREMOLO / VIBRATO: the lane draws the DEPTH PARAMETER, not the modulated level, so a value-unit band
-        // would be a category error. Draw the shape at a readable amplitude scaled by depth and keep the
-        // numbers (delay/rate/form/depth and the law badge) in the pane.
-        // A readable scale, not the unit mapping: depths in the corpus are often 8-15, which a linear 0..127
-        // mapping would shrink to a few pixels. The square root keeps small depths visible; the pane carries
-        // the actual number and the law badge, so the drawing never claims a unit it does not have.
-        const double normalised = std::sqrt(std::clamp(depth / 127.0, 0.0, 1.0));
-        const int amplitudePx = static_cast<int>(std::lround(normalised * (plotH * 0.30)));
-        waveY = centreY - static_cast<int>(std::lround(norm * amplitudePx));
-        waveY = std::clamp(waveY, band.top() + 2, band.bottom() - 2);
+        return yForEffectNode(std::clamp(base + offset, 0, 127), band);
       }
-      wave.push_back(QPointF(x, waveY));
-      centre.push_back(QPointF(x, centreY));
+      // TREMOLO / VIBRATO: the lane draws the DEPTH PARAMETER, not the modulated level, so a value-unit band
+      // would be a category error. Draw the shape at a readable amplitude scaled by depth and keep the
+      // numbers (delay/rate/form/depth and the law badge) in the pane. The square root keeps small depths
+      // visible; the drawing never claims a unit it does not have.
+      const double normalised = std::sqrt(std::clamp(depth / 127.0, 0.0, 1.0));
+      const int amplitudePx = static_cast<int>(std::lround(normalised * (plotH * 0.30)));
+      const int centreY = yForEffectNode(base, band);
+      const int waveY = centreY - static_cast<int>(std::lround(norm * amplitudePx));
+      return std::clamp(waveY, band.top() + 2, band.bottom() - 2);
+    };
+    const auto normAt = [&](double step) {
+      const double bounded = std::clamp(step, 0.0, 4.0e9);
+      return std::clamp(
+          static_cast<double>(form->value(static_cast<std::uint32_t>(bounded))) / 32767.0, -1.0, 1.0);
+    };
+
+    QVector<QPointF> upper;
+    QVector<QPointF> lower;
+    for (int x = xStart; x <= xEnd; ++x) {
+      const double tick0 = tickAtX(x);
+      const double tick1 = tickAtX(x + 1);
+      const double tps = std::max(1.0, ticksPerSecondAt(static_cast<std::int32_t>(tick0)));
+      const double stepsPerTick = rateHz * static_cast<double>(loopLength) / tps;
+      const double step0 = std::max(0.0, (tick0 - static_cast<double>(node.tick)) * stepsPerTick);
+      const double step1 = std::max(0.0, (tick1 - static_cast<double>(node.tick)) * stepsPerTick);
+      // ONE PIXEL MAY COVER MANY FORM ENTRIES when the timeline is zoomed out (a fast LFO in a short
+      // window). Sampling only the pixel's first entry would alias into a slower-looking wobble, which is
+      // how a scope lies about a rate; instead the pixel carries the band the entries inside it span.
+      const double from = std::min(step0, step1);
+      const double to = std::max(step0, step1);
+      double normMin = 1.0;
+      double normMax = -1.0;
+      const int samples = std::clamp(static_cast<int>(std::ceil(to - from)), 2, 24);
+      for (int i = 0; i <= samples; ++i) {
+        const double norm = normAt(from + (to - from) * static_cast<double>(i) / samples);
+        normMin = std::min(normMin, norm);
+        normMax = std::max(normMax, norm);
+      }
+      const int base = laneValueAt(static_cast<std::int32_t>(tick0));
+      const int depth = lfoDepthAt(static_cast<std::int32_t>(tick0), node.sink);
+      upper.push_back(QPointF(x, yForNorm(normMax, base, depth)));
+      lower.push_back(QPointF(x, yForNorm(normMin, base, depth)));
     }
-    if (wave.size() < 2) continue;
+    if (upper.size() < 2) continue;
     QPolygonF area;
-    for (const QPointF& point : wave) area << point;
-    for (auto it = centre.crbegin(); it != centre.crend(); ++it) area << *it;
+    for (const QPointF& point : upper) area << point;
+    for (auto it = lower.crbegin(); it != lower.crend(); ++it) area << *it;
     QColor fill = colour;
     fill.setAlpha(34);
     p.setPen(Qt::NoPen);
     p.setBrush(fill);
     p.drawPolygon(area);
+    // The excursion's edge(s). At a readable zoom the two edges coincide into one drawn line - the shape
+    // itself; zoomed out they open into the band of positions the audio visits.
     p.setPen(QPen(colour, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p.setBrush(Qt::NoBrush);
-    p.drawPolyline(QPolygonF(wave));
+    p.drawPolyline(QPolygonF(upper));
+    p.drawPolyline(QPolygonF(lower));
   }
   p.restore();
 }
@@ -1074,10 +1146,11 @@ void LaneCanvas::paintEffectGlyph(QPainter& p, const akseq::edit::EffectNode& no
   using akseq::edit::EffectNodeSink;
   using akseq::edit::NodeShape;
   const EffectKind colourKind =
-      node.sink == EffectNodeSink::PanLfo     ? EffectKind::PanLfo
+      node.sink == EffectNodeSink::PanLfo     ? EffectKind::Pan  // pan LFO nodes live on the Pan tab
       : node.sink == EffectNodeSink::Tremolo  ? EffectKind::TremoloDepth
       : node.sink == EffectNodeSink::Vibrato  ? EffectKind::VibratoDepth
       : node.sink == EffectNodeSink::Pitch    ? EffectKind::PitchWheel
+      : node.sink == EffectNodeSink::Adsr     ? EffectKind::Adsr
                                               : EffectKind::Pan;
   Theme::EffectSegmentType segment = Theme::EffectSegmentType::Set;
   if (node.shape == NodeShape::RampUp) segment = Theme::EffectSegmentType::FadeIn;
@@ -1232,8 +1305,25 @@ QString LaneCanvas::selectedEffectNodeText() const {
   // An ARM node's "value" is only the depth in force when it was switched on; the settings line below already
   // shows the depth, so repeating it costs a line the short ribbon pane does not have.
   if (node.shape != NodeShape::Arm) {
-    lines << tr("effect.page.values", {{"tick", std::to_string(node.tick)},
-                                       {"value", std::to_string(node.value)}});
+    if (info.sink == akseq::edit::EffectNodeSink::Adsr &&
+        node.kind == EffectNodeKind::AdsrDecayAndSustain) {
+      // 0xB0 PACKS TWO FIELDS IN ONE EVENT: both numbers are shown, because printing only the decay rate
+      // would hide the sustain level the same command also writes.
+      lines << tr("effect.page.adsrDecaySustain",
+                  {{"tick", std::to_string(node.tick)},
+                   {"decay", std::to_string(node.value)},
+                   {"sustain", std::to_string(node.secondValue)}});
+    } else if (info.sink == akseq::edit::EffectNodeSink::Adsr && info.valueMax > 0) {
+      // THE FIELD'S OWN RANGE, from the registry: a decay rate of 3 and an attack rate of 3 sit at very
+      // different heights and mean different amounts.
+      lines << tr("effect.page.valuesRange",
+                  {{"tick", std::to_string(node.tick)},
+                   {"value", std::to_string(node.value)},
+                   {"max", std::to_string(info.valueMax)}});
+    } else {
+      lines << tr("effect.page.values", {{"tick", std::to_string(node.tick)},
+                                         {"value", std::to_string(node.value)}});
+    }
   }
   if (node.kind == EffectNodeKind::PanRamp) {
     lines << tr("effect.page.ramp", {{"target", std::to_string(node.target)},
@@ -1297,13 +1387,18 @@ QString LaneCanvas::selectedEffectNodeText() const {
   // question (docs/91 §4). A dropped kind says so instead of drawing a destination that would not export.
   const akseq::edit::LevelExportOutcome outcome =
       akseq::edit::effectNodeExportOutcome(node.kind, levelTargetFamily_);
+  const bool adsrSink = info.sink == akseq::edit::EffectNodeSink::Adsr;
   const char* exportKey = "level.page.export.native";
   switch (outcome) {
     case akseq::edit::LevelExportOutcome::Baked:
-      exportKey = "level.page.export.baked";
+      // AN ENVELOPE FIELD IS NOT A "LEVEL COMMAND": the shared sentence from docs/91 would tell an ADSR
+      // pane that ff5 converts the field to a level command, which is the wrong machine. The ADSR sink has
+      // its own three sentences so the pane describes what the writer actually does.
+      exportKey = adsrSink ? "effect.page.export.adsrBaked" : "level.page.export.baked";
       break;
     case akseq::edit::LevelExportOutcome::BakedOrDropped:
-      exportKey = "level.page.export.bakedOrDropped";
+      exportKey = adsrSink ? "effect.page.export.adsrBakedOrDropped"
+                           : "level.page.export.bakedOrDropped";
       break;
     case akseq::edit::LevelExportOutcome::Dropped:
       exportKey = "level.page.export.dropped";
@@ -1312,6 +1407,7 @@ QString LaneCanvas::selectedEffectNodeText() const {
       exportKey = "level.page.export.derived";
       break;
     case akseq::edit::LevelExportOutcome::Native:
+      exportKey = adsrSink ? "effect.page.export.adsrNative" : "level.page.export.native";
       break;
   }
   lines << tr(exportKey, {{"driver", levelTargetDriver_.toStdString()}});
@@ -1338,6 +1434,13 @@ void LaneCanvas::paintEffectPane(QPainter& p) {
   y += 13;
   p.setFont(theme_.uiFont(-3));
   p.setPen(theme_.textFaint);
+  if (kind_ == EffectKind::Adsr) {
+    // The rail's own sentence, before the selected node's story: what the tab IS. It matters here because the
+    // ADSR page deliberately draws no curve, and a reader must not think the line is missing.
+    p.drawText(QRect(metrics::kPad, y, paneW, 34), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
+               QString::fromStdString(akseq::loc::tr("effect.page.adsrRail")));
+    y += 34;
+  }
   if (seq_ != nullptr && akseq::edit::sequenceCameFromSnesDriver(*seq_)) {
     p.drawText(QRect(metrics::kPad, y, paneW, 22), Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
                QString::fromStdString(akseq::loc::tr("level.page.provenance.snes")));
@@ -1354,7 +1457,7 @@ void LaneCanvas::paintEffectPane(QPainter& p) {
 
 void LaneCanvas::selectEffectNodeAt(const QPoint& pos) {
   if (effectNodes_.empty()) return;
-  const QRect band = levelBandRect();
+  const QRect band = effectBandRect();
   if (!band.contains(pos)) return;
   int best = -1;
   int bestDistance = std::numeric_limits<int>::max();
@@ -1645,7 +1748,7 @@ QString LaneCanvas::levelNodeReport() const {
 
 void LaneCanvas::selectLevelNodeAt(const QPoint& pos) {
   if (kind_ != EffectKind::Volume || levelNodes_.empty()) return;
-  const QRect band = levelBandRect();
+  const QRect band = effectBandRect();
   if (pos.x() < band.left() - 8 || pos.x() > band.right() + 8) return;
   int best = -1;
   long long bestDistance = 18LL * 18LL;  // a node is a small mark; 18 px is "on it" on both axes
@@ -1776,40 +1879,45 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
   const int tempoTop = page_ == 0 && !tempo_.empty() ? height() - kTempoHeight : height();
   int y = (page_ == 0) ? 0 : kHeaderHeight;
   for (const auto& lane : lanes_) {
-    // On per-effect tabs (page_ != 0), the envelope band spans the entire vertical pane height:
-    const int baseH = page_ == 0 ? kLaneHeight : kBigLaneHeight;
-    const int bandH = page_ == 0
-                          ? std::clamp(static_cast<int>(std::lround(baseH * verticalZoom_)), 18, 220)
-                          : std::max(60, height() - kHeaderHeight - kPlotPad);
+    // MAIN stacks lanes at kLaneHeight x the rack's vertical zoom. A PER-EFFECT TAB has ONE band, and
+    // `effectBandRect` is the single statement of its zoom-aware geometry (full pane at zoom 1).
+    const int bandH = std::clamp(static_cast<int>(std::lround(kLaneHeight * verticalZoom_)), 18, 220);
     const int bandW = std::max(1, viewW - originX_);
-    const QRect band(originX_, y, bandW, bandH);
+    const QRect band = page_ == 0 ? QRect(originX_, y, bandW, bandH) : effectBandRect();
     if (page_ == 0 && y + bandH > tempoTop) break;  // the tempo band owns the bottom of the page
     if (band.top() > height()) break;
 
-    // The per-effect page's value strip, above its band. Drawn before the band so the band's own edge sits
-    // on top of the seam.
-    if (page_ != 0) {
-      p.setPen(theme_.textDim);
-      p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
-                 Qt::AlignLeft | Qt::AlignVCenter,
-                 effectName(lane.kind));
-      p.setPen(theme_.textPrimary);
-      p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
-                 Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
-    }
     paintLane(p, lane, band);
     if (page_ != 0 && lane.kind == EffectKind::Volume) {
       paintLevelNodes(p, band);
+    } else if (page_ != 0 && lane.kind == EffectKind::Adsr) {
+      // THE ADSR COMMAND RAIL: no curve (the fields are independent registers), one typed glyph per
+      // command. paintLane has already drawn the band, grid and axis labels.
+      paintEffectNodes(p, band);
     } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(lane.kind)) {
       // The LFO REGION first (it is a band behind the curve), then the typed glyphs on top of the curve.
       paintLfoScopes(p, band);
       paintEffectNodes(p, band);
     }
+    // THE VALUE STRIP IS DRAWN LAST, on its own opaque background, on a per-effect page. At a vertical zoom
+    // above 1 the band is taller than the pane and its top slides under the header row; drawn first, the
+    // band painted over the counts, so the strip vanished exactly while the user was adjusting the view.
+    if (page_ != 0) {
+      p.fillRect(QRect(0, 0, width(), kHeaderHeight), theme_.paneBg);
+      p.setPen(theme_.textDim);
+      p.drawText(QRect(metrics::kPad, 0, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
+                 Qt::AlignLeft | Qt::AlignVCenter, effectName(lane.kind));
+      p.setPen(theme_.textPrimary);
+      p.drawText(QRect(originX_, 0, bandW - metrics::kPad, kHeaderHeight),
+                 Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
+      p.setPen(theme_.border);
+      p.drawLine(0, kHeaderHeight - 1, width(), kHeaderHeight - 1);
+    }
     y += bandH + kLaneGap;
   }
 
-  // THE VOLUME PAGE'S LEFT PANE: the kinds on this lane and the selected node's story, in the label column
-  // a per-effect page leaves free. Drawn before the column's own edge so the border sits on top of it.
+  // THE PER-EFFECT PAGE'S LEFT PANE: the kinds on this lane and the selected node's story, in the label
+  // column a per-effect page leaves free. Drawn before the column's own edge so the border sits on top of it.
   if (page_ != 0 && kind_ == EffectKind::Volume) {
     paintLevelPane(p);
   } else if (page_ != 0 && akseq::edit::tabHasEffectNodes(kind_)) {
@@ -2483,6 +2591,14 @@ QString EffectRackView::pageValues(int index) const {
 int EffectRackView::pageLaneCount(int index) const {
   if (index < 0 || index >= static_cast<std::size_t>(pages_.size())) return 0;
   return pages_[static_cast<std::size_t>(index)]->laneCount();
+}
+
+int EffectRackView::pageBandHeight(int index) const {
+  if (index < 0 || index >= static_cast<std::size_t>(pages_.size()) ||
+      pages_[static_cast<std::size_t>(index)] == nullptr) {
+    return 0;
+  }
+  return pages_[static_cast<std::size_t>(index)]->levelBandHeightForCheck();
 }
 
 void EffectRackView::selectTab(int index) {
