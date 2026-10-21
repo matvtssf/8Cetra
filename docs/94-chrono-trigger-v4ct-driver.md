@@ -861,9 +861,18 @@ cents, on the song whose percussion track carries `$D9 +1`). The `ct` writer tur
 `$D9` before the `$FB` section, so the WRITTEN file carries the transpose the cartridge has.
 `tests/ct_snes.cpp`'s corpus guard changed accordingly: a `0xC0` is allowed ONLY on a track that plays the
 percussion kit (a melodic `0xC0` is still the double-transpose defect and still fails), and the percussion
-register expectation is the kit pitch shifted by the model's own transpose values. Mesen re-verification of
-the written file's drum register is dispatched to the oracle; until it reports, the export's percussion
-pitch is a fixed-but-not-yet-re-measured delta and the docs say exactly that.
+register expectation is the kit pitch shifted by the model's own transpose values.
+
+**RE-VERIFIED IN MESEN (oracle, `scratch/ct/ct_output_mesen.md`, "Re-run after the percussion transpose
+fix").** The exported file's drum hits now agree with the cartridge EXACTLY: base 91 kit key-ons on SRCN 37
+(kit drum 2, key 67, pan 80) all at pitch register **5738**; the new written file 119 key-ons, all the same
+kit entry, all at **5738** -- **0.000 cents**, where the old artifact was 5416 (**+99.984 cents**). The
+written stream now carries exactly five `$D9`: `D9 01` before each of the three `$FB` sections and `D9 00`
+before each `$FC` reset, i.e. the transpose stated for the kit and cleared for the absolute melodic keys;
+the export's dropped list is 12 events with NO transpose class, the container still boots with all 8 voices
+and identical DIR/payload identity at connect and end (51/51 base, 57/57 written payloads). Kit drums 0/7
+are not exercised in the measured window; the note about the two traces covering different song positions
+(base resumes mid-song, the written file starts at tick 0) is in the oracle's report.
 
 ## 6J. Pitch modulation (`$D2`/`$D3`): the S-DSP pairing law, measured (2026-10-20)
 

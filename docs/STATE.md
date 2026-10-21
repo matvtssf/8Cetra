@@ -1077,3 +1077,24 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
   * Mesen re-verification of the written file's drum register was dispatched to oracle-mesen (export 102
     Chrono Trigger from the current build, trace base vs written); the result is reported when it lands,
     and docs/94 section 6I says exactly that rather than claiming the re-measurement.
+
+2026-10-20 CT round, seventh entry: the percussion transpose is VERIFIED IN MESEN (delta 0.000 cents)
+  * oracle-mesen re-exported 102 Chrono Trigger from the current tree (69a2983) and traced base vs written:
+    the base's 91 kit key-ons on SRCN 37 (kit drum 2, key 67, pan 80) all sit at pitch register 5738; the new
+    written file's 119 key-ons on the same kit entry all sit at 5738 too -- 0.000 cents, where the old
+    artifact measured 5416 (+99.984 cents). The written stream carries exactly five $D9: D9 01 before each
+    of the three $FB sections and D9 00 before each $FC reset (the transpose stated for the kit, cleared for
+    the absolute melodic keys); the export's dropped list has NO transpose class, and the container boots
+    with 8 voices and identical DIR/payload identity at connect and end (51/51 base, 57/57 written).
+  * New artifact: scratch/ct/out/ct_102_r2.spc, 65,920 B, sha256 7e882e88...; report section appended to
+    scratch/ct/ct_output_mesen.md.
+  * STATUS: the code and docs for this are committed (69a2983); the promoted dist package still carries the
+    previous build (086787b) because a user-launched build-ui akseq-qt (pid 41476, 20:18) holds the link --
+    package_dist refuses with LNK1104 as it should, and a managed background waiter will run it when the app
+    closes. Nothing is killed and no stale exe is copied over dist.
+  * FLUTE, recorded for honesty: the "one octave" note is about the SAMPLE's recorded pitch versus the note
+    name (recorded fundamental at unity 883.3 Hz against the tuning word's unity key 69.07): the row's
+    stored pitch is the game's own, our key->register arithmetic mirrors the driver's (base key 69, the same
+    law validated on FF5/FF6), so playback transposition matches the cartridge; the user's reported CLICK was
+    the loop, whose source seam is clean (0.48x) and whose playback now uses the exact-divisor rate. No code
+    change was made for the octave note and none is claimed.
