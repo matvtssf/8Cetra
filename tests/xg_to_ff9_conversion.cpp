@@ -251,6 +251,10 @@ int main() {
                      (exact ? std::string() : "; first mismatch: " + mismatch));
     check(allKeysInRange(song.sequence), std::string(testCase.file) + " notes stay in key range");
     check(tempoEventCount(song.sequence) > 0, std::string(testCase.file) + " carries a tempo");
+    check(source.sequence.reverbType == 3, std::string(testCase.file) + " imports as Studio Large (type 3)");
+    check(song.sequence.reverbType == source.sequence.reverbType,
+          std::string(testCase.file) + " the FF9 writer carries the reverb template (" +
+              std::to_string(song.sequence.reverbType) + ")");
     check(!song.bank.articulations.empty(), std::string(testCase.file) + " converted collection is not empty");
     check(!song.bank.samples.empty(), std::string(testCase.file) + " converted collection carries samples");
     std::printf("  %-32s source %5zu notes / %2zu samples -> FF9 %5zu notes, %2zu arts, %6zu sample bytes "

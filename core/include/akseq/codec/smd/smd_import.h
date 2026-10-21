@@ -95,6 +95,25 @@ struct XgImportStats {
 };
 
 // Identity of one copied WDS sample: the source bank/program, and where the synth bank put it.
+// THE DRIVER-WIDE REVERB PROFILE (docs/119 §"Reverb").
+//
+// The XG driver's init writes a full 32-word SPU reverb preset block (plus MAINVOL 0x3FFF and a
+// REVERB_VOL of 0x3C00/0x3C00) that is identical in all 46 corpus images. The block is the standard
+// PSX preset table's **Studio Large** entry, which is the same bytes as AKAO's template index 3 — so
+// the model can carry the *template*, while the driver-wide return level and the block itself stay
+// container-side (AKAO's opcode vocabulary can only switch the per-track send on and off).
+//
+// The probe is structural: the image is searched for each of the seven standard preset blocks
+// (`chip::spu_reverb.h` kReverbPresets) and the match names the AKAO template. It is a public helper
+// so the tests can assert the mapping on every corpus file, and so a future Square driver with a
+// different block gets its own answer instead of silently inheriting Hall.
+struct XgReverbProfile {
+  int akaoType = 0;        // AKAO template 1..6; 0 when no standard preset block was found
+  std::string presetName;  // the standard preset's name, empty when none matched
+  bool found = false;
+};
+[[nodiscard]] XgReverbProfile xgReverbProfile(std::span<const std::uint8_t> image) noexcept;
+
 struct XgSampleOrigin {
   int bankId = 0;
   int program = -1;

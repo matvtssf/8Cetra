@@ -770,6 +770,14 @@ reverb preset** at `0x1F801DC0..0x1F801DFE` (captured verbatim in `findings.md` 
   the AKAO op vocabulary — it is container configuration (docs/77). The output driver must set
   the target container's reverb configuration; mark it a named limitation.
 
+**Implementation note (docs/119, 2026-10-21):** the 32-word block was identified. It is the standard
+PSX **Studio Large** preset — byte-for-byte the entry AKAO's own driver table carries at index 3 — and
+the PSF-SPU-Player trace confirms the driver's init writes exactly those words. The image also carries
+the whole seven-preset standard table, so the active entry is a measured driver constant rather than
+something a block scan can infer (a scan for the first matching preset wrongly says Room). The
+implementation maps it to `reverbType = 3`, carries `0xBA`/`0xBB` as `C2`/`C3`, and reports the
+driver-wide return level `0x3C00/0x7FFF` as container-side. docs/119 §3.1 has the full mapping table.
+
 ### 7.8 Tempo `0xA0` and tempo slide `0xA2`
 
 **`BPM = 1.2236 · t`**, because `frames_per_tick = C/t` with C ≈ 45,050 samples:

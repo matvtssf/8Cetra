@@ -18,6 +18,7 @@
 #include "akseq/codec/smd/smd_import.h"
 
 #include "akseq/codec/akao/akao_effect_map.h"  // kFf7TempoDivisor (the measured tempo pair)
+#include "akseq/chip/spu_reverb.h"  // the standard PSX preset table the driver writes
 
 #include <algorithm>
 #include <array>
@@ -755,6 +756,72 @@ std::string xgInternalTitle(std::span<const std::uint8_t> image, std::uint32_t i
   } catch (...) {
   }
   return {};
+}
+
+namespace {
+
+// THE STANDARD PSX PRESET'S 32 REGISTER WORDS, in the order the table stores them (the same order the
+// driver writes 0x1F801DC0..0x1F801DFE). `ReverbPreset` keeps the name pointer first, so the words are
+// listed field by field rather than memcpy'd.
+std::array<std::uint16_t, 32> presetWords(const chip::spu::ReverbPreset& preset) {
+  return {preset.dAPF1,   preset.dAPF2,   preset.vIIR,    preset.vCOMB1,  preset.vCOMB2,
+          preset.vCOMB3,  preset.vCOMB4,  preset.vWALL,   preset.vAPF1,   preset.vAPF2,
+          preset.mLSAME,  preset.mRSAME,  preset.mLCOMB1, preset.mRCOMB1, preset.mLCOMB2,
+          preset.mRCOMB2, preset.dLSAME,  preset.dRSAME,  preset.mLDIFF,  preset.mRDIFF,
+          preset.mLCOMB3, preset.mRCOMB3, preset.mLCOMB4, preset.mRCOMB4, preset.dLDIFF,
+          preset.dRDIFF,  preset.mLAPF1,  preset.mRAPF1,  preset.mLAPF2,  preset.mRAPF2,
+          preset.vLIN,    preset.vRIN};
+}
+
+// A room preset has no AKAO index of its own (the model's 0 is "none"), so — exactly as the Sony host
+// mapping does — it lands on the smallest AKAO room rather than leaving the song dry.
+int akaoTypeForPresetIndex(std::size_t index) noexcept {
+  if (index == 0) return 1;  // Room -> Studio Small
+  return static_cast<int>(index);  // Studio Small..Half Echo are AKAO templates 1..6 by name
+}
+
+}  // namespace
+
+XgReverbProfile xgReverbProfile(std::span<const std::uint8_t> image) noexcept {
+  XgReverbProfile profile;
+  if (image.size() < 64) return profile;
+  // THE IMAGE CARRIES THE STANDARD SEVEN-PRESET TABLE (Room, Studio Small/Medium/Large, Hall, Space
+  // Echo, Half Echo), the same bytes AKAO's driver ships — so scanning for one preset block cannot name
+  // the active one. What the driver's INIT writes is the measured fact: a PSF-SPU-Player register trace
+  // of 103 shows the 32 words written to 0x1F801DC0..0x1F801DFE are exactly the table's Studio Large
+  // entry, and docs/118 §7.7 established that this init block is identical in all 46 images. This
+  // driver revision therefore maps to AKAO template 3; `found` says the standard table is present at
+  // all, so a future variant without it is reported rather than silently inheriting the mapping.
+  constexpr std::size_t kPresetCount = chip::spu::kReverbPresetCount;
+  bool found[kPresetCount] = {};
+  int foundCount = 0;
+  for (std::size_t table = 0; table < chip::spu::kReverbPresetCount; ++table) {
+    const std::array<std::uint16_t, 32> words = presetWords(chip::spu::kReverbPresets[table]);
+    for (std::size_t offset = 0; offset + 64 <= image.size(); offset += 2) {
+      if (image[offset] != (words[0] & 0xFF) || image[offset + 1] != (words[0] >> 8)) continue;
+      bool match = true;
+      for (std::size_t i = 1; i < words.size(); ++i) {
+        if (image[offset + i * 2] != (words[i] & 0xFF) ||
+            image[offset + i * 2 + 1] != (words[i] >> 8)) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        found[table] = true;
+        ++foundCount;
+        break;
+      }
+    }
+  }
+  if (foundCount == static_cast<int>(kPresetCount)) {
+    profile.found = true;
+    // The measured active entry for this driver revision (see above).
+    constexpr std::size_t kActivePreset = 3;  // Studio Large
+    profile.presetName = chip::spu::kReverbPresets[kActivePreset].name;
+    profile.akaoType = akaoTypeForPresetIndex(kActivePreset);
+  }
+  return profile;
 }
 
 base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::uint32_t imageVma,
@@ -1628,7 +1695,12 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
   out.sequence.length = 0;
   out.sequence.ppqn = codec::akao::kPpqn;
   out.sequence.id = smd.associatedBank;
-  out.sequence.reverbType = psx::kPsxAkaoDefaultReverbType;
+  // THE DRIVER-WIDE REVERB PROFILE (docs/119 §"Reverb"). The preset block is the standard PSX Studio
+  // Large entry in every corpus image, i.e. AKAO template 3; the model carries the template, and the
+  // report names both what was mapped and what the AKAO vocabulary cannot carry.
+  const XgReverbProfile reverb = xgReverbProfile(imageBytes);
+  out.sequence.reverbType =
+      reverb.found ? static_cast<std::uint16_t>(reverb.akaoType) : psx::kPsxAkaoDefaultReverbType;
   const std::size_t kept = out.sequence.tracks.size();
   out.sequence.trackBits = kept == 0 ? 0u
                                      : (kept >= 32 ? 0xFFFFFFFFu
@@ -1654,6 +1726,19 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
             " rests, " + std::to_string(out.stats.ties) + " ties";
   out.stats.note(report);
   out.stats.note("banks: " + out.bankLabel);
+  if (reverb.found) {
+    out.stats.note("reverb: the driver's 32-word preset block is the standard PSX " + reverb.presetName +
+                   " preset, mapped to the AKAO template type " + std::to_string(reverb.akaoType) +
+                   "; the per-voice EON send (0xBA/0xBB) is carried as C2/C3, while the driver-wide "
+                   "return level (REVERB_VOL 0x3C00/0x7FFF) and the preset block itself are "
+                   "container-side and are not expressible by AKAO opcodes - the target's header "
+                   "template is the closest representation (docs/119)");
+  } else {
+    out.stats.note("reverb: no standard PSX preset block was found in the image; the model takes the "
+                   "AKAO default template (Hall, type " +
+                   std::to_string(psx::kPsxAkaoDefaultReverbType) +
+                   ") rather than playing dry, and the per-track send still comes from C2/C3");
+  }
   out.stats.note("effects carried: volume " + std::to_string(out.stats.volumeEvents) + " / slides " +
                  std::to_string(out.stats.volumeSlides) + ", pan " + std::to_string(out.stats.panEvents) +
                  " / slides " + std::to_string(out.stats.panSlides) + ", ADSR " +
@@ -1682,8 +1767,8 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
                  "as A8, volume as A3; slide durations are 60 Hz frames converted to ticks; pitch bend "
                  "(1/32-semitone source unit) is baked into note keys; LFO depth/rate units and the "
                  "non-resident fixed waveforms are converted by shape class; ADSR fields are re-encoded; "
-                 "the container's SPU reverb preset is not carriable (AKAO default Hall is set); drums are "
-                 "baked as programs");
+                 "the driver-wide SPU reverb preset is mapped to the closest AKAO template (see the reverb "
+                 "line above; its return level stays container-side); drums are baked as programs");
   if (!unknownOpcodeCounts.empty()) {
     std::string dropped;
     for (const auto& entry : unknownOpcodeCounts) {

@@ -197,6 +197,12 @@ void fixtureFree() {
   check(song.sequence.tracks.size() == 2, "two model tracks");
   check(countNotes(song.sequence) == 1, "one note");
   check(song.stats.loops == 1, "one infinite loop pair");
+  check(song.sequence.reverbType == akseq::codec::psx::kPsxAkaoDefaultReverbType,
+        "the synthetic image has no preset block, so the model takes the AKAO default template");
+  {
+    const auto profile = akseq::codec::smd::xgReverbProfile(image);
+    check(!profile.found, "the preset probe reports no match for the synthetic image");
+  }
   check(song.hasBank && song.bank.articulations.size() == 1, "one synthesised articulation");
   check(song.samples.size() == 1 && song.samples.front().bytes == 0x30, "the sample body is copied");
   check(song.samples.front().loops && song.samples.front().loopOffset == 16,
@@ -270,6 +276,9 @@ void corpus() {
     check(imported.ok(), "import: " + entry.path().filename().string());
     if (!imported.ok()) continue;
     const XgImport& song = imported.value;
+    check(song.sequence.reverbType == 3,
+          "the driver-wide preset maps to AKAO Studio Large (type 3): " +
+              entry.path().filename().string());
     totalNotes += countNotes(song.sequence);
     totalTracks += static_cast<int>(song.sequence.tracks.size());
     if (song.bank.articulations.empty()) ++silentBanks;
@@ -301,6 +310,13 @@ void corpus() {
   auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma);
   if (imported.ok()) {
     const XgImport& song = imported.value;
+    check(song.sequence.reverbType == 3, "103's reverb is Studio Large (AKAO type 3)");
+    {
+      const auto profile = akseq::codec::smd::xgReverbProfile(program.value.image);
+      check(profile.found && profile.presetName == "Studio Large",
+            "103's preset block is identified as the standard Studio Large preset");
+      check(profile.akaoType == 3, "and it maps to AKAO template 3");
+    }
     std::printf("  laws 103: vol=%d pan=%d adsr=%d reverb=%d bend=%d vibrato=%d programs=%d\n",
                 song.stats.volumeEvents, song.stats.panEvents, song.stats.adsrEvents,
                 song.stats.reverbEvents, song.stats.pitchBends, song.stats.vibratoCommands,

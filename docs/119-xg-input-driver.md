@@ -58,7 +58,7 @@ velocity byte, and the records are baked as programs (`A1`), including the share
 | pan `0xE8`/`0xE9`, slide `0xEA` | `AA`/`AB` | linear law |
 | pan LFO `0xEB`–`0xEF` | `BC`/`BD`/`BE` | |
 | ADSR overrides `0xC0`–`0xCA` | `AD`–`B3`, `B7`/`BB`/`BF` | re-encoded field commands |
-| reverb send `0xBA`/`0xBB` | `C2`/`C3` | per-track send |
+| reverb send `0xBA`/`0xBB` | `C2`/`C3`, header template 3 | per-voice EON send; the driver-wide preset is mapped to AKAO Studio Large (see §3.1) |
 | slur `0xB0`/`0xB1` | `CC`/`CD` | |
 | portamento `0xD4` | `A4` | duration in ticks, signed semitones |
 | pitch bend `0xD0`–`0xD3` | note keys | 1/32-semitone source unit; residual counted |
@@ -73,6 +73,46 @@ Everything with no model representation is **counted and named in the import rep
 dropped: game-side sequence-manager calls (`0xB8`, `0x9C`–`0x9E`), manual key on/off (`0xB2`/`0xB3`),
 voice assignment (`0xAA`), the two writes with no consumer (`0xA9`, `0xAD`), master volume (`0xA6`/`0xA7`),
 `0xD5`/`0xD6`, `0xFD`/`0xFF`, and ADSR forms outside the field commands (`0xC1`/`0xC6`/`0xC7`).
+
+### 3.1 The reverb profile — measured with PSF-SPU-Player, and how it reaches the output driver
+
+Reverb is a good example of the user's rule "if this driver's reverb is similar to the TOSE reverb
+profiles, note how it works but still adapt to the output driver's reverb abilities", so it was
+measured rather than assumed.
+
+**How the XG driver's reverb works** (all of it measured from the PSF-SPU-Player register trace of
+`103 Bonds of Sea and Fire`, and identical across the 46 corpus images per docs/118 §7.7):
+
+* **Per-voice send:** `0xBA`/`0xBB` are gated writes that set/clear the voice's bit in the SPU EON mask
+  (`0x1F801D98/9A`). The trace shows the mask at `0xFDA0` throughout 103, changing at every key-on, and
+  the model's `C2`/`C3` carry exactly one of these per event.
+* **Driver-wide preset:** the init writes the full 32-word SPU preset block to
+  `0x1F801DC0..0x1F801DFE`; the trace's 32 values are exactly the standard PSX **Studio Large** entry
+  (`dAPF1 0x00E3, dAPF2 0x00A9, vIIR 0x6F60, vCOMB1 0x4FA8 … vLIN/vRIN 0x8000`).
+* **Driver-wide return level:** `REVERB_VOL_L/R = 0x3C00/0x3C00` (`0x1F801D84/86`) — the wet return sits
+  at 0x3C00 of 0x7FFF, i.e. the driver is about 47 % wet return, not full.
+* The image also carries the whole standard seven-preset table (Room, Studio Small/Medium/Large, Hall,
+  Space Echo, Half Echo), so **scanning for a preset block cannot identify the active entry**; the
+  active entry comes from the init trace. The importer's `xgReverbProfile` therefore reports "the
+  standard table is present" structurally and maps this driver revision to the measured Studio Large
+  entry, instead of guessing from the first matching block (the first version of this probe wrongly
+  reported Room for that reason, caught by the corpus test).
+
+**How it adapts to the output driver's abilities:**
+
+| XG reverb fact | model / FF9 target | status |
+|---|---|---|
+| per-voice EON send (0xBA/0xBB) | `C2`/`C3` per track (V3 writer carries them) | **carried** |
+| Studio Large preset | `Sequence::reverbType = 3` → FF9 header's reverb template (the same standard preset set) | **carried, verified**: the conversion test re-imports the FF9 document and asserts the template is still 3 |
+| driver-wide return level 0x3C00 | no AKAO opcode names a return level; the target's reverb type chooses the preset, not the wet mix | **not carriable** — named in the import report |
+| the preset *block* itself | AKAO's vocabulary has no "load this preset block" command; the target's header selects one of its own templates | **not carriable** — the closest template is Studio Large |
+
+This is the same shape as the TOSE profile treatment (`reverbTypeForSntpType` maps the SNTp driver's
+own 0xA3 type onto the AKAO template set; the SNTp reverb *volume* 0xA2 becomes model `0xEA`
+ReverbDepth), with one difference worth stating: a SNTp song can name its own type per document, while
+XG has **one driver-wide preset** — so the XG importer's reverb mapping is a driver-level constant, not
+a per-song field. The importer's report says exactly which preset was mapped and which parts went
+container-side; the FF9 export is not left dry and not given a false claim of carrying the return mix.
 
 ## 4. Output: the default target is FF9, and it is verified
 
@@ -130,13 +170,14 @@ difference. Tests: `effect_nodes` 209 checks, `volume_lane` 169 checks.
 
 | check | result |
 |---|---|
-| `tests/xg_import` | **240 checks, 0 failures.** Fixture-free synthetic SMD+WDS image (detection incl. the template-251 trap, LE header, note byte, loop pair, ADSR words `0x00FF`/`0x5FEA`, tempo law within 0.5 BPM, velocity→`A8`, key 48), the 46-file census (892 tracks, 71,956 notes, per-file equality with the research round's Python oracle, including 901/903/904), the named songs, the law counts on 103, and a 2 s render (peak 3,320 — not silent). |
-| `tests/xg_to_ff9_conversion` | **65 checks, 0 failures.** FF9 chain identity on 103/119/110, looped re-import, and the FF7-target identity for all three. |
+| `tests/xg_import` | **291 checks, 0 failures.** Fixture-free synthetic SMD+WDS image (detection incl. the template-251 trap, LE header, note byte, loop pair, ADSR words `0x00FF`/`0x5FEA`, tempo law within 0.5 BPM, velocity→`A8`, key 48), the 46-file census (892 tracks, 71,956 notes, per-file equality with the research round's Python oracle, including 901/903/904), the named songs, the law counts on 103, and a 2 s render (peak 3,320 — not silent). |
+| `tests/xg_to_ff9_conversion` | **71 checks, 0 failures.** FF9 chain identity on 103/119/110, looped re-import, and the FF7-target identity for all three. |
 | full `ctest --test-dir build-smd` | **142/142 passed.** |
 | 46-file corpus vs the round's census | tracks and notes identical for **46/46** files (the two driver-variant documents only match once the track bound is the bank length — see §2). |
 | app open path, through the MCP seam | opening `XGPSX/103 Bonds of Sea and Fire.psf` reports `tracks=21`, `bpm=83.2053` (= 1.2236 × 0x44), `meter=3/4`, loop `0..5473`. |
-| `--selftest-psx` | new `PASS psx xgpsx: driver=xgpsx tracks=21 notes=1038 bank=installed sourceBank=kept reverb=4/Hall target=ff9 fileDefault=ff9/xgpsx session=ff9 exportDefault=ff9`; all other rows still PASS. |
+| `--selftest-psx` | new `PASS psx xgpsx: driver=xgpsx tracks=21 notes=1038 bank=installed sourceBank=kept reverb=3/Studio Large target=ff9 fileDefault=ff9/xgpsx session=ff9 exportDefault=ff9`; all other rows still PASS. |
 | `--ui-strings` | 77 of 77 resolved PASS (both catalogues). |
+| PSF-SPU-Player oracle, reverb | the 103 trace's 32 preset writes equal the standard Studio Large entry and REVERB_VOL = 0x3C00/0x3C00 — the measurement the template mapping and its report sentence are based on. The image carries all seven standard presets, which is why the mapping uses the measured active entry (see §3.1). |
 | screenshots | `scratch/smdwds/xg-rack-103.png`, `xg-rack-103b.png` — the document open in the shipping app: title, 21 tracks, 1,038 notes, 83.21 BPM, 3/4, the 13 flattened WDS programs, `#loop` markers, piano roll, Tempo/Volume/Pan lanes, Main…Reverb tabs. Looked at, not just captured. |
 
 **Teardown note, said honestly:** the selftest processes print their full PASS report and then exit
@@ -157,8 +198,9 @@ shows the same code. It is not in any path this round touched.
   FF7-native streams, but the importer's baked-key form is what the FF9 chain preserves note-for-note
   (§4), and it needs no new law for the tuning multiplier.
 * **Slide durations** are 60 Hz frames converted to ticks from the tempo map; **ADSR fields** are
-  re-encoded, not copied; the **container's SPU reverb preset** is not carriable (the model's AKAO default
-  Hall is set); **drums** are baked as programs and the kit's per-key identity stays in the report;
+  re-encoded, not copied; **reverb** is mapped to the AKAO Studio Large template (type 3) with the
+  per-track send carried and the driver-wide return level/preset block named as container-side in the
+  report (§3.1); **drums** are baked as programs and the kit's per-key identity stays in the report;
   **bank identity** is flattened (a future slide-table writer mode can restore it).
 * **FF7 target:** the 24-track ceiling and the V1_0 16-bit size field are format limits, not importer
   choices (see §4.1). The FF9 target is the lossless one and the default.
