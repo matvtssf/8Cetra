@@ -2707,6 +2707,86 @@ void ctTransposeIsFoldedIntoKeys() {
   }
 }
 
+// --- Q: A CT TRACK'S TWO VOLUME CELLS MULTIPLY (the "echo'd piano track is too loud" defect) --------
+//
+// THE DEFECT THIS PINS. A CT track has `$C4` (volume) AND `$FD VolumeAlt`, and the hardware multiplies
+// them (VGMTrans: `$C4` -> addVol(vol>>1), `$FD` -> addExpression(vol&$7F) -- two MIDI controls that
+// multiply). The converter wrote BOTH straight into the model's single `0xA8 Expression` cell, so the last
+// writer won. On `105 Memories of Green` the sequenced delay tracks set `$FD 40` at tick 0 (-7.96 dB against
+// the piano) and then inherited the shared notation's `$C4 90`, which overwrote it -- so the delay played at
+// the piano's own level. This is a SEQUENCED DELAY TRACK (the same notation offset in time), NOT the S-DSP
+// echo: the user's "the echo'd piano track is too loud" is this; the S-DSP echo is a separate, documented
+// limitation.
+//
+// THE NEGATIVE CONTROL is the second `$C4` after the `$FD`: with the product the cell stays at the
+// attenuated value; with the old last-writer-wins mapping it jumps back to the `$C4` value and the 0.4x
+// attenuation is lost.
+void ctTwoVolumeCellsMultiply() {
+  std::printf("Q. a CT track's two volume cells multiply ($C4 x $FD)\n");
+  // ---- 1. SYNTHETIC: `$C4 90`, `$FD 40`, then the shared notation's `$C4 90` again ----------------
+  {
+    std::vector<std::uint8_t> track0 = {0xC4, 90, 0xFD, 40, 0x00, 0xC4, 90, 0x0E, 0xEB};
+    const SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &track0);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "a synthetic CT stream with `$C4` and `$FD` decodes: " +
+                              (converted.ok() ? std::string("ok") : converted.error.detail));
+    if (converted.ok()) {
+      const std::vector<std::uint8_t> levels = operandsForOpcode(converted.value, 0xA8);
+      Check(levels.size() >= 3 && levels[0] == 90,
+            "the first `$C4 90` is 90 (the VolumeAlt defaults to 127, so the product is unchanged); got " +
+                std::to_string(levels.empty() ? 255 : levels[0]));
+      Check(levels.size() >= 3 && levels[1] == 28,
+            "`$FD 40` multiplies the track volume: 90 x 40 / 127 = 28, got " +
+                std::to_string(levels.size() > 1 ? levels[1] : 255));
+      Check(levels.size() >= 3 && levels[2] == 28,
+            "NEGATIVE CONTROL: the later `$C4 90` (the shared notation's own volume write) keeps the "
+            "product at 28 -- the old last-writer-wins mapping jumped back to 90 here and lost the 0.4x; "
+            "got " + std::to_string(levels.size() > 2 ? levels[2] : 255));
+    }
+  }
+  if (!fixturesPresent()) {
+    std::printf("Q. the Memories of Green delay-track fixture SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  // ---- 2. THE FIXTURE: the sequenced delay sits at 0.4x the piano's level -----------------------------
+  {
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath("105 Memories of Green.spc"));
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    Check(snapshot.ok(), "105 Memories of Green.spc is a usable .spc for the delay-track check");
+    if (snapshot.ok()) {
+      const auto converted = snes::decodeFf6SpcToFf7(snapshot.value);
+      Check(converted.ok(), "105 Memories of Green.spc decodes for the delay-track check");
+      if (converted.ok()) {
+        // MEASURED on the capture: tracks 0/4, 1/5 and 2/6 are duplicate pairs (the delay carries the same
+        // notation 12 ticks later). Track 0 is the piano, track 4 its sequenced delay.
+        const auto levelAt = [&converted](std::size_t track) -> int {
+          int level = -1;
+          if (track >= converted.value.tracks.size()) return level;
+          for (const auto& event : converted.value.tracks[track].events) {
+            if (event.opcode != 0xA8 || event.tick > 20) continue;
+            level = static_cast<int>(event.raw[0]);
+          }
+          return level;
+        };
+        const int piano = levelAt(0);
+        const int delay = levelAt(4);
+        Check(piano > 0 && delay > 0,
+              "the piano track and its sequenced delay both state a level before tick 20 (piano " +
+                  std::to_string(piano) + ", delay " + std::to_string(delay) + ")");
+        Check(piano != delay,
+              "NEGATIVE CONTROL: the delay track's level DIFFERS from the piano's -- the old mapping made "
+              "them equal (both 90) and the duplicate played as loud as the original");
+        if (piano > 0 && delay > 0) {
+          const double ratio = static_cast<double>(delay) / static_cast<double>(piano);
+          Check(std::abs(ratio - 0.394) < 0.06,
+                "the delay sits at 0.4x the piano's level (the hardware's 40/100); measured " +
+                    std::to_string(ratio) + " on the converted stream");
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2719,6 +2799,7 @@ int main() {
   ctPerProgramEnvelopes();
   ctEnvelopeInBanks();
   ctTransposeIsFoldedIntoKeys();
+  ctTwoVolumeCellsMultiply();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

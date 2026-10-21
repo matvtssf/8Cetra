@@ -77,6 +77,17 @@ struct Build {
   bool sawOctave = false;
   int expression = -1;
   bool anchoredExpression = false;
+  // THE TWO VOLUME CELLS OF A CT TRACK. FF6 (and FF5) have ONE per-track volume code, `$C4`, plus a fade;
+  // Chrono Trigger has that AND a second independent 7-bit level, `$FD VolumeAlt`, and the hardware
+  // MULTIPLIES them (VGMTrans' map: `$C4` -> `addVol(vol >> 1)`, `$FD` -> `addExpression(vol & $7F)` -- two
+  // MIDI controls that multiply). Our model has ONE expression cell, so the conversion writes their
+  // PRODUCT. Without this the two writes fought over one cell and the LAST writer won: on
+  // `105 Memories of Green` the sequenced delay tracks set `$FD 40` (-7.96 dB against the piano) and then
+  // inherited the shared notation's `$C4 90`, which overwrote it -- so the delay played at the piano's own
+  // level, which is the user's *"the echo'd piano track is too loud"* (and the "echo track" there is a
+  // SEQUENCED DELAY track, not the S-DSP echo).
+  int ctVolume = 127;
+  int ctVolumeAlt = 127;
   bool haveSounding = false;
   bool echoed = false;   // has this track asked for echo (Rule E-1's per-track fact)
   // FF7's slur state as THIS track has it, so the `0xCC`/`0xCD` pair is emitted once per run rather than at
@@ -162,6 +173,22 @@ void anchorExpression(Build& build, Tally& tally) {
 // FF6's volume is 7-bit in the driver (`a & $7F`), and FF7's 0xA3 is 7-bit too, so this is a copy rather
 // than a scale - unlike FF5, whose volume goes through an `LSR A` on the way to the register.
 std::uint8_t volumeToFf7(std::uint8_t ff6Volume) noexcept { return ff6Volume & 0x7F; }
+
+// THE PRODUCT OF A V4 TRACK'S TWO 7-BIT VOLUME CELLS, into the model's one expression cell.
+//
+// FF6/FF5 have `$C4` alone; a CT track has `$C4` AND `$FD VolumeAlt`, and the hardware multiplies them
+// (VGMTrans: `$C4` -> `addVol(vol>>1)`, `$FD` -> `addExpression(vol&$7F)`). Both were being written to the
+// single `0xA8 Expression` cell, so whichever came last won -- and on `105 Memories of Green` that is what
+// made the sequenced delay tracks as loud as the piano (their `$FD 40` was overwritten by the shared
+// notation's `$C4 90`). The product is rounded to the nearest unit; `ctVolumeAlt` stays 127 for every
+// FF6/FF5 song, where the product is the `$C4` value unchanged.
+void emitCombinedVolume(Build& build, const char* tallyText, Tally& tally) {
+  const int product = (build.ctVolume * build.ctVolumeAlt + 63) / 127;
+  build.expression = std::clamp(product, 0, 127);
+  build.anchoredExpression = true;
+  build.pushRaw(0xA8, Category::Control, "Expression", {static_cast<std::uint8_t>(build.expression)});
+  tally.bump(tallyText);
+}
 
 // FF6's pan handler does `a << 1` into the accumulator, so the operand is a 7-bit value and FF7's pan is
 // 7-bit as well.
@@ -1204,16 +1231,17 @@ std::size_t adsrSlotEvents = 0;
       const std::uint8_t b = ev.raw[1];
       switch (ev.opcode) {
         case 0xC4:  // Volume
-          // THE TRACK'S VOLUME CELL, AND THE CELL THE FADE BELOW RAMPS. FF6's `$C4` and `$C5` share ONE cell
-          // (the driver's per-track volume), exactly as FF5's `$D2`/`$D3` do -- so they must share one FF7
-          // cell too, and that is why this is `0xA8 Expression` rather than `0xA3 Volume`: the fade opcode
-          // ramps EXPRESSION, so a `$C4` written into the volume cell would leave the fade with nothing to
-          // start from. This is what FF5's converter does with the identical pair, and it is what makes
-          // `anchorExpression` below anchor at the source's own level instead of at full scale.
-          build.expression = static_cast<int>(volumeToFf7(a));
-          build.anchoredExpression = true;
-          build.pushRaw(0xA8, Category::Control, "Expression",
-                        {static_cast<std::uint8_t>(volumeToFf7(a))});
+          // THE TRACK'S VOLUME CELL, AND ONE OF THE TWO CELLS A CT TRACK HAS. FF6's `$C4` and `$C5` share ONE
+          // cell (the driver's per-track volume), exactly as FF5's `$D2`/`$D3` do -- so they must share one
+          // FF7 cell too, and that is why this is `0xA8 Expression` rather than `0xA3 Volume`: the fade
+          // opcode ramps EXPRESSION, so a `$C4` written into the volume cell would leave the fade with
+          // nothing to start from. CT adds the second cell, `$FD VolumeAlt` (see the `$FD` case), which the
+          // hardware multiplies with this one; `emitCombinedVolume` writes the product so neither write can
+          // silently replace the other.
+          build.ctVolume = static_cast<int>(volumeToFf7(a));
+          emitCombinedVolume(build, "$C4 volume emitted as 0xA8 Expression (the product with a CT "
+                                   "VolumeAlt when one is in force)",
+                             tally);
           break;
         case 0xC5:  // VolumeFade: (fadeLength, targetVolume)
           // THE OPERANDS WERE THE WRONG WAY ROUND, AND THAT IS THE USER'S "the volume fade outs ... are
@@ -1229,8 +1257,18 @@ std::size_t adsrSlotEvents = 0;
           // shape -- `$C5 (C0, 14)` (192 ticks to volume 20) became a 20-tick drop to 64.
           if (options.convertSwellsToExpressionFade) {
             anchorExpression(build, tally);
+            // THE TARGET IS THE PRODUCT TOO, for the same reason the absolute writes are (a CT track's
+            // `$FD VolumeAlt` multiplies this cell's value). The fade ramps the model's one cell linearly
+            // from the current product to this one; while a `$FD` is in force the intermediate levels are
+            // therefore the linear ramp, not the exact product curve -- a second-order difference that is
+            // named here rather than modelled with per-tick events.
+            const int targetVolume = static_cast<int>(volumeToFf7(b));
+            const int target =
+                std::clamp((targetVolume * build.ctVolumeAlt + 63) / 127, 0, 127);
             build.pushRaw(0xA9, Category::Control, "ExpressionFade",
-                          {static_cast<std::uint8_t>(a), volumeToFf7(b)});
+                          {static_cast<std::uint8_t>(a), static_cast<std::uint8_t>(target)});
+            build.ctVolume = targetVolume;
+            build.expression = target;
           } else {
             tally.bump("$C5 volume fade dropped (convertSwellsToExpressionFade is off)");
           }
@@ -1986,16 +2024,17 @@ std::size_t adsrSlotEvents = 0;
           break;
         case 0xFD:
           if (variant == Ff6Variant::ChronoTrigger) {
-            // CT's VolumeAlt: one operand, which the driver masks to $7F. VGMTrans maps it to an
-            // Expression event, and this converter's `$C4` case already writes the model's
-            // `0xA8 Expression` -- so both volume-shaped CT commands land on the same target cell.
-            const int volume = a & 0x7F;
-            build.expression = volume;
-            build.anchoredExpression = true;
-            build.pushRaw(0xA8, Category::Control, "Expression",
-                          {static_cast<std::uint8_t>(volume)});
-            tally.bump("a CT $FD VolumeAlt is emitted as 0xA8 Expression (the driver masks the operand "
-                       "to $7F, and VGMTrans reads it as an expression command)");
+            // CT's VolumeAlt: one operand, which the driver masks to $7F. IT IS THE SECOND INDEPENDENT
+            // VOLUME CELL, not an alias of `$C4`: the hardware multiplies the two (VGMTrans maps `$C4` to
+            // `addVol` and `$FD` to `addExpression`), so the model's one expression cell gets their PRODUCT
+            // through the same helper `$C4` uses. Writing `$FD` straight into the cell (the old code) lost
+            // the distinction whenever a `$C4` followed -- which is exactly the sequenced delay tracks of
+            // `105 Memories of Green`, whose `$FD 40` was replaced by the shared notation's `$C4 90` and
+            // played at the piano's own level (the user's "the echo'd piano track is too loud").
+            build.ctVolumeAlt = a & 0x7F;
+            emitCombinedVolume(build, "a CT $FD VolumeAlt multiplies the track volume, emitted as the "
+                                     "product in 0xA8 Expression (the driver masks the operand to $7F)",
+                               tally);
           } else {
             tally.bump("an in-stream end opcode dropped: FF7 has no equivalent");
           }
