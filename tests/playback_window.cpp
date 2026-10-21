@@ -2496,6 +2496,56 @@ int main() {
                 pmonOffDiff);
     check(pmonOffDiff == 0,
           "0xC7 PitchModOff clears the register: the render matches never having modulated");
+
+    // ---- THE PMON PAIRING RULE IN THE DYNAMIC ALLOCATOR (docs/94 section 8) -----------------------
+    //
+    // The chip's PMON law is "voice v is modulated by v-1", so a CARRIER must sit on an ODD voice. In a
+    // OneToOne session the seed (track t -> voice t) gives that for free when the source orders its
+    // tracks modulator-first -- which is what the measured CT songs do -- but a LOWEST-PRIORITY session
+    // hands out whatever voice is free. This sequence is built so the free-voice order puts the carrier
+    // on an EVEN voice without the rule: tracks 0 and 1 key first and take voices 0 and 1, then the
+    // carrier track keys and the lowest free voice is 2. With the rule it must be granted voice 3.
+    {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 4096;
+      seq.size = 4096 - 0x10;
+      for (int t = 0; t < 3; ++t) {
+        Track track;
+        track.offset = static_cast<std::uint32_t>(0x20 + t * 8);
+        if (t == 2) {
+          Event on;
+          on.offset = track.offset;
+          on.opcode = 0xC6;
+          on.category = Category::Control;
+          on.mnemonic = "PitchModOn";
+          on.tick = 0;
+          track.events.push_back(on);
+        }
+        Event note = noteEvent(t, 480, track.offset + 1);
+        note.key = static_cast<std::uint8_t>(60 + t);
+        note.duration = 300;
+        track.events.push_back(note);
+        track.reachedEnd = true;
+        seq.tracks.push_back(std::move(track));
+      }
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      opts.allocation = akseq::config::ChannelAllocation::LowestPriority;
+      akseq::play::Player player(seq, opts);
+      std::vector<std::int16_t> pcm(44100 * 2, 0);
+      player.render(pcm.data(), 44100);
+      const std::uint8_t carrierVoice = player.voiceOfTrack(2);
+      std::printf("      dynamic allocation: carrier track 2 -> voice %u (must be ODD for PMON)\n",
+                  static_cast<unsigned>(carrierVoice));
+      check(carrierVoice < 24 && (carrierVoice % 2u) == 1u,
+            "a pitch-modulated track gets an ODD dynamic voice, so the S-DSP modulates it by the voice "
+            "below it rather than by an unrelated neighbour");
+      check(carrierVoice == 3,
+            "and it is voice 3 here (0 and 1 went to the two earlier tracks, 2 is skipped because PMON "
+            "modulates the voice BELOW the carrier)");
+    }
   }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

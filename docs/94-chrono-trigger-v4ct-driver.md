@@ -840,6 +840,52 @@ track's `$D9` transpose reaches the driver's percussion path while our model's d
 kit row law) carry no transpose. Settling which is one short trace; until then the export's percussion
 pitch is a named open delta and the round's tests do not claim it.
 
+## 6J. Pitch modulation (`$D2`/`$D3`): the S-DSP pairing law, measured (2026-10-20)
+
+The user's chosen song: *"the pitch modulation isn't reproduced"* — `999 Voice of Lavos.spc`. The Mesen
+oracle (`scratch/ct/pm_report.md`) read the hardware's PMON register per emulated frame:
+
+| frames | PMON | bits | pairs (modulatee <- modulator) |
+|---|---|---|---|
+| 29..333 | **42** | 1, 3, 5 | (1 <- 0), (3 <- 2), (5 <- 4) |
+| 334 | 10 | 1, 3 | (1 <- 0), (3 <- 2) |
+| 335..336 | 2 | 1 | (1 <- 0) |
+| 337..end | 0 | — | none |
+
+The law is the S-DSP's own: **bit v means voice v is pitch-modulated by voice v-1**, so CT plays three
+adjacent pairs with the **even voice as the modulator**, and the mask follows each pair's lifetime as the
+driver releases it. `NON` = 1 for voice 0 throughout the PMON window: **the modulator of voice 1 is the
+noise generator**, not a pitched sample (and voices 2/4 use short low samples for the other two pairs). The
+`dp $89` shadow carries the request bits one position higher than the DSP mask; the DSP register is the
+authoritative pairing and is what the table uses. The oracle also established the limit of the check: the
+S-DSP applies PMON *inside* the carrier's sample fetch, so the hardware contribution never appears in the
+carrier's pitch register — the register series that CAN be measured (15.8/17.4/4.9 Hz reversals, glides)
+is the driver's own software pitch writing, i.e. the `$C9` vibrato and portamento the converter already
+emits. Acceptance for the fix is therefore (a) the bitmap and pair order and (b) the software trajectory,
+not a register trace of the hardware modulation itself.
+
+**WHAT THE BUILD DOES.**
+* Census: `$D2`/`$D3` were emitted with NO tally (which is how the class stayed invisible in the corpus
+  audit, and in the report for this song). Both now carry a tally and a per-site diagnostic that STATES the
+  pair — "hardware pair (track 0 modulates track 1)" — and warns when a `$D2` lands on an even or first
+  track, where the S-DSP would modulate it by an unrelated neighbour. `$D4`/`$D5` (echo) gained tallies too.
+* The song's model, measured: exactly **three `$D2` sites, on tracks 1/3/5**, **no `$D3`** (the source driver
+  clears the mask with the pair's voice lifetime, so emitting an off would cut a modulation the cartridge
+  keeps), and **track 0 carries the single `$C4` NoiseOn** — the noise modulator. The Player seeds
+  `OneToOne` voices (track t -> voice t), so the hardware pairs are reproduced as measured.
+* The dynamic allocator (the `LowestPriority` sessions FF8/FF9 use) could hand a carrier ANY free voice,
+  breaking the "voice below" law and modulating it by an unrelated track. It now grants a carrier track
+  only an ODD voice (both on the free scan and the steal scan); if every odd voice is busy the note drops
+  and is counted, which is the honest loss rather than a wrong effect. OneToOne sessions are untouched.
+
+**VERIFIED.** `tests/ct_snes.cpp` section U: the fixture's three `$D2` sites land on tracks 1/3/5, no
+`$D3`, the noise on track 0, all three sites named as hardware pairs with zero warnings (484 checks, 0
+failures). `tests/playback_window.cpp`: a LOWEST-PRIORITY sequence whose free-voice order would put the
+carrier on voice 2 must grant **voice 3** — with the rule disabled the same test reports `voice 2` and fails
+2 checks (negative control run and recorded), and the existing 0xC6 render test still proves the cue
+reaches the chip and changes the audio. The remaining approximation is named, not hidden: two `$C9` sites
+in this song are too fast for any smooth FF7 LFO form and were forced onto the square form.
+
 ## 7. Where this deliberately stops
 
 * **The instrument definition is the user's, as they asked.** The bank names rows from

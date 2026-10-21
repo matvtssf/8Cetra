@@ -1986,7 +1986,21 @@ bool Player::allocateDynamicVoice(std::size_t track) noexcept {
   // FE 10 cursor and can neither allocate from nor steal the reserved block below it (docs/82 §82.2.8).
   const std::size_t start = dynamicScanStart(track);
   std::size_t chosen = chip::spu::kVoiceCount;
+  // ---- THE PMON PAIRING RULE, dynamic path (docs/94 section 8) ------------------------------------
+  //
+  // The S-DSP's PMON bit v means "voice v is pitch-modulated by voice v-1": the modulator is always the
+  // voice BELOW the carrier. CT uses that law literally (measured on `999 Voice of Lavos`: masks
+  // 42 -> 10 -> 2 -> 0 as its three pairs release, i.e. pairs (1<-0), (3<-2), (5<-4), and voice 0 runs in
+  // NON mode as a noise modulator), and the model carries it as `0xC6 PitchModOn` on the CARRIER track.
+  // A OneToOne session seeds track t -> voice t, so a source ordered modulator, carrier keeps the hardware
+  // pairing for free -- but a LOWEST-PRIORITY session hands out whichever voice is free, which can put a
+  // carrier on an even voice and modulate it by an unrelated track. That is not a cosmetic difference: the
+  // chip would apply a modulation the cartridge never asked for. So a carrier track is only granted an
+  // ODD voice, where voice-1 is the seat the driver's own ordering gives the modulator; if every odd
+  // voice is busy the note drops (counted by the existing drop path) rather than producing wrong sound.
+  const bool carrierTrack = track < pitchModOfTrack_.size() && pitchModOfTrack_[track];
   for (std::size_t v = start; v < hardwareVoiceCeiling_; ++v) {
+    if (carrierTrack && (v & 1u) == 0u) continue;  // PMON modulates the voice BELOW the carrier
     if (voiceIsSecondary(v)) continue;
     if (((dynamicHeld_ >> v) & 1u) != 0u) continue;  // the driver's 0x7FFF stamp for this pass
     if (chip_.voices[v].envelope.level == 0) {
@@ -2002,6 +2016,7 @@ bool Player::allocateDynamicVoice(std::size_t track) noexcept {
   if (chosen >= chip::spu::kVoiceCount) {
     std::int32_t best = 0x7FFF;
     for (std::size_t v = start; v < hardwareVoiceCeiling_; ++v) {
+      if (carrierTrack && (v & 1u) == 0u) continue;  // the same pairing rule on the steal path
       if (voiceIsSecondary(v)) continue;
       if (((dynamicHeld_ >> v) & 1u) != 0u) continue;
       const std::int32_t priority = chip_.voices[v].envelope.level;

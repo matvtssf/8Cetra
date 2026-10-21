@@ -1497,18 +1497,49 @@ std::size_t adsrSlotEvents = 0;
           tally.bump("$D1 noise off emitted as FF7's 0xC5 NoiseOff");
           break;
         case 0xD2:  // PitchModOn
+          // THE CENSUS SEES THIS CLASS NOW. It was emitted with no tally, which is how it stayed invisible
+          // in the corpus audit and in the report for the song the user named (`999 Voice of Lavos`). The
+          // measured law (`docs/94` section 8, `scratch/ct/pm_report.md`): the S-DSP's PMON bit v makes
+          // voice v pitch-modulated by voice v-1, and CT uses ADJACENT PAIRS with the EVEN voice as the
+          // modulator -- masks 42 -> 10 -> 2 -> 0 while its three pairs release in order. The Player seeds
+          // OneToOne voices (track t -> voice t), so a source whose tracks are ordered modulator, carrier
+          // keeps the hardware pairing; the diagnostic prints which track asked, so a corpus census can
+          // check that ordering rather than trusting it.
           build.pushRaw(0xC6, Category::Control, "PitchModOn", {});
+          {
+            // THE PAIR CHECK, stated per site so a corpus census can read it rather than trust it: the
+            // source driver orders its tracks modulator-first, and the Player seeds OneToOne voices
+            // (track t -> voice t), so the hardware pair is (t-1 -> t) and it needs t ODD and above 0.
+            const bool hardwarePair = t > 0 && (t % 2) == 1;
+            seq.diagnostics.push_back(
+                "pitch modulation at tick " + std::to_string(ev.tick) + ": $D2 on track " +
+                std::to_string(t) + " -> 0xC6 PitchModOn, " +
+                (hardwarePair
+                     ? "hardware pair (track " + std::to_string(t - 1) + " modulates track " +
+                           std::to_string(t) + "): the S-DSP modulates voice v by voice v-1, and the "
+                           "measured CT law is adjacent pairs with the even voice as the modulator"
+                     : "WARNING: an even (or first) track has no voice below it, so the S-DSP would "
+                       "modulate it by an unrelated track; the source's own pairing is not the hardware's"));
+          }
+          tally.bump("$D2 pitch modulation emitted as FF7's 0xC6 PitchModOn, through the measured S-DSP "
+                     "pairing law (modulator = the voice below)");
           break;
         case 0xD3:  // PitchModOff
           build.pushRaw(0xC7, Category::Control, "PitchModOff", {});
+          seq.diagnostics.push_back("pitch modulation off at tick " + std::to_string(ev.tick) +
+                                    ": $D3 on track " + std::to_string(t) + " -> 0xC7 PitchModOff");
+          tally.bump("$D3 pitch modulation off emitted as FF7's 0xC7 PitchModOff");
           break;
         case 0xD4:  // EchoOn - per VOICE in FF6, global in FF7 (Rule E-1)
           build.echoed = true;
           build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
+          tally.bump("$D4 echo on emitted as FF7's 0xC2 ReverbOn (per-voice in FF6, global in FF7, named "
+                     "in the echo diagnostic)");
           break;
         case 0xD5:  // EchoOff
           build.echoed = false;
           build.pushRaw(0xC3, Category::Control, "ReverbOff", {});
+          tally.bump("$D5 echo off emitted as FF7's 0xC3 ReverbOff");
           break;
         case 0xD6:  // Octave, ABSOLUTE
           ensureOctave(build, a);

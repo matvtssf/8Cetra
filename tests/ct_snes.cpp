@@ -3068,6 +3068,63 @@ void ctWriterWritesPanLfoBack() {
         "and all six are armed again (6 x 0xBC after the round trip)");
 }
 
+// --- U: PITCH MODULATION ($D2) AND THE S-DSP PAIRING LAW, ON THE USER'S SONG ----------------------
+//
+// THE USER'S SONG: `999 Voice of Lavos.spc`, "the pitch modulation isn't reproduced". The Mesen oracle
+// measured the hardware (`scratch/ct/pm_report.md`): the PMON register read 42 -> 10 -> 2 -> 0 over the
+// song, i.e. pairs (1<-0), (3<-2), (5<-4) released one by one, with voice 0 running in NON mode as the
+// modulator of voice 1. The S-DSP's own law is bit v = "voice v modulated by voice v-1", so a faithful
+// conversion needs the three $D2 sites on the CARRIER tracks and those carriers on ODD voices whose
+// partner below is the modulator, which the Player's OneToOne seed (track t -> voice t) gives when the
+// source orders its tracks modulator-first. This section pins that model shape; the Player/chip half is
+// pinned in tests/playback_window.cpp.
+void ctPitchModulationPairing() {
+  std::printf("U. pitch modulation ($D2) and the S-DSP pairing law\n");
+  if (!fixturesPresent()) {
+    std::printf("U. the pitch modulation fixture SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  const std::vector<std::uint8_t> bytes = readFile(fixturePath("999 Voice of Lavos.spc"));
+  const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+  Check(snapshot.ok(), "999 Voice of Lavos.spc is a usable .spc for the pitch modulation check");
+  if (!snapshot.ok()) return;
+  const auto model = snes::decodeFf6SpcToFf7(snapshot.value);
+  Check(model.ok(), "999 Voice of Lavos.spc decodes");
+  if (!model.ok()) return;
+  std::vector<int> carrierTracks;
+  int offCount = 0;
+  int noiseOnTrack = -1;
+  for (std::size_t t = 0; t < model.value.tracks.size(); ++t) {
+    for (const auto& event : model.value.tracks[t].events) {
+      if (event.opcode == 0xC6) carrierTracks.push_back(static_cast<int>(t));
+      if (event.opcode == 0xC7) ++offCount;
+      if (event.opcode == 0xC4 && noiseOnTrack < 0) noiseOnTrack = static_cast<int>(t);
+    }
+  }
+  const std::vector<int> expected = {1, 3, 5};
+  Check(carrierTracks == expected,
+        "the song's three $D2 sites land on the three CARRIER tracks 1/3/5 (the measured hardware pairs "
+        "1<-0, 3<-2, 5<-4), not on an even track; got " + std::to_string(carrierTracks.size()) +
+            " site(s)");
+  Check(offCount == 0,
+        "the source has no $D3: the driver clears the mask with its pair lifetime, so the model needs no "
+        "0xC7 here (one would cut a modulation the cartridge keeps)");
+  Check(noiseOnTrack == 0,
+        "track 0 is the NOISE modulator (one 0xC4 NoiseOn): the measured voice 0 runs NON=1 while it "
+        "modulates voice 1, so the effect must not be modelled as a pitched sample; got track " +
+            std::to_string(noiseOnTrack));
+  int pairsNamed = 0;
+  int warnings = 0;
+  for (const std::string& line : model.value.diagnostics) {
+    if (line.find("pitch modulation at tick") == std::string::npos) continue;
+    if (line.find("hardware pair") != std::string::npos) ++pairsNamed;
+    if (line.find("WARNING") != std::string::npos) ++warnings;
+  }
+  Check(pairsNamed == 3 && warnings == 0,
+        "the conversion names all three sites as hardware pairs and warns about none; got " +
+            std::to_string(pairsNamed) + " pair(s), " + std::to_string(warnings) + " warning(s)");
+}
+
 }  // namespace
 
 int main() {
@@ -3084,6 +3141,7 @@ int main() {
   ctTrumpetRowIsInTune();
   ctPanLfoConversion();
   ctWriterWritesPanLfoBack();
+  ctPitchModulationPairing();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

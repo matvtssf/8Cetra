@@ -1007,3 +1007,32 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
     (`CTSNES/999 Lavos Stirs.spc` came back from a foreign pack in the 17:45 restore, so
     make_ct_rom_slot_map.py's canonical check refuses song 52 -- regenerate only after the capture
     question is settled).
+
+2026-10-20 CT round, fourth entry: pitch modulation (the user's highest-value item) implemented
+  * THE MEASUREMENT (Mesen oracle, scratch/ct/pm_report.md): PMON reads 42 -> 10 -> 2 -> 0 on `999 Voice of
+    Lavos`, i.e. three adjacent S-DSP pairs (1<-0), (3<-2), (5<-4) with the EVEN voice as the modulator,
+    released one by one by the driver; voice 0 runs NON=1 (the noise generator) and is voice 1's modulator;
+    the driver's dp $89 shadow is the request, the DSP's PMON register the authoritative pairing. The oracle
+    also established the check's limit: PMON acts inside the carrier's sample fetch, so it never appears in a
+    pitch register -- the measurable trajectory is the driver's own software pitch (the $C9 vibrato /
+    portamento the converter already emits).
+  * WHAT LANDED: (a) the `$D2`/`$D3` and `$D4`/`$D5` classes now carry census tallies and per-site
+    diagnostics, and each `$D2` site is checked against the hardware pair law -- "hardware pair (track t-1
+    modulates track t)" for an odd t>0, a WARNING otherwise -- because the class had been emitted with NO
+    tally, which is how it stayed invisible in the corpus audit and in this song's report; (b) the Player's
+    dynamic allocator now grants a pitch-modulated (carrier) track only an ODD voice, on the free scan AND
+    the steal scan, so the S-DSP modulates it by the voice below rather than by an unrelated neighbour (if
+    every odd voice is busy the note drops and is counted -- the honest loss); OneToOne sessions (FF7 and
+    the SNES rows, which is what this app plays these songs on) already seed track t -> voice t and keep the
+    measured pairing. The song's model measures exactly three `$D2` sites on tracks 1/3/5, no `$D3` (the
+    driver clears the mask with the pair lifetime), and the single `$C4` NoiseOn on track 0.
+  * VERIFIED: tests/ct_snes.cpp section U (three carriers on 1/3/5, no 0xC7, noise on track 0, all three
+    named as hardware pairs, zero warnings) -- ct_snes 484 checks / 0 failures; tests/playback_window.cpp's
+    dynamic-allocation case (a carrier whose free-voice order would be voice 2 must get voice 3) with a
+    RECORDED NEGATIVE CONTROL: with the rule disabled the same binary reports "carrier track 2 -> voice 2"
+    and fails 2 checks, with it restored voice 3 and 0 failures (121 passed); full ctest 137/137 green.
+  * REMAINING, unchanged and named: the FF4/5/6 pan-slide BAKE for the model pan LFO; the flute's one-octave
+    source-row anomaly; the CT writer's +99.6 c percussion delta (cause settled: runtime track transpose);
+    the corpus audit's other dropped classes ($E8 228/17, in-stream end 114/16, $F7/$F8 94/91, D2/D3 now
+    visible); the fixture drift on `999 Lavos Stirs.spc`; and Phase 2 of the ct output driver (cross-game and
+    the per-song supplied-base tables).
