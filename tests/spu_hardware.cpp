@@ -445,5 +445,33 @@ int main() {
     AKSEQ_CHECK(akseq::chip::snesNckForPsxNoiseClock(36) == 17);  // 689 Hz -> NCK 17 (666.7 Hz)
   }
 
+  // THE GENERATOR'S RATE MUST NOT DEPEND ON THE CHIP'S OVERSAMPLING. Measured before this check existed:
+  // `render()` ticked the generator once per INTERNAL sample, so the Player's normal quality (oversample
+  // 2) ran a 500 Hz S-DSP NCK at 999 steps/s and High quality (4x) at 1999 — an octave (two at 4x) high,
+  // while the pure-generator test above still said 499 because it ticks the generator directly. The rate
+  // law is in OUTPUT samples, so the steps in one second must be the same at every factor.
+  for (unsigned factor : {1u, 2u, 4u}) {
+    ChipState state;
+    state.outputRate = akseq::chip::spu::kSpuNativeRate;
+    state.oversample = factor;
+    state.setSnesNoiseRate(akseq::chip::snesNoiseRateHz(16));  // 500 Hz
+    std::vector<std::int16_t> out(akseq::chip::spu::kSpuNativeRate * 2, 0);
+    akseq::chip::spu::render(state, out.data(), akseq::chip::spu::kSpuNativeRate);
+    std::printf("      noise steps in one second at 500 Hz, oversample %u: %llu\n", factor,
+                static_cast<unsigned long long>(state.noiseSteps()));
+    AKSEQ_CHECK(state.noiseSteps() >= 498 && state.noiseSteps() <= 502);
+  }
+  {
+    ChipState state;
+    state.outputRate = akseq::chip::spu::kSpuNativeRate;
+    state.oversample = 2;
+    state.setNoiseClock(36);  // the PSX register path: 44100 / 64 = 689.06 Hz
+    std::vector<std::int16_t> out(akseq::chip::spu::kSpuNativeRate * 2, 0);
+    akseq::chip::spu::render(state, out.data(), akseq::chip::spu::kSpuNativeRate);
+    std::printf("      noise steps in one second at PSX clock 36, oversample 2: %llu\n",
+                static_cast<unsigned long long>(state.noiseSteps()));
+    AKSEQ_CHECK(state.noiseSteps() >= 682 && state.noiseSteps() <= 696);
+  }
+
   return akseq::chip::test::finish("test_spu_hardware");
 }

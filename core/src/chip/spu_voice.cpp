@@ -343,11 +343,19 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames,
 
       // 2. One internal tick of pitch and envelope.
       tickVoices(state, oversample, internalRate);
-
-      // 3. The noise generator is a chip-wide unit and steps once per SPU output frame, after the
-      //    voices have read it — so every noise voice in one frame reads the same value.
-      state.noise.tick();
     }
+    // 3. THE NOISE GENERATOR STEPS ONCE PER SPU OUTPUT FRAME, NOT ONCE PER INTERNAL SAMPLE, after the
+    //    frame's voices have read it — so every noise voice in one frame reads the same value.
+    //
+    // IT USED TO SIT INSIDE THE OVERSAMPLING LOOP, which multiplied every noise rate by the oversampling
+    // factor. The chip's own rate law (`spu_noise.h`: 44100 * 2^((clock>>2)-15), and the S-DSP's
+    // 32000/divider carried as an exact rate) is defined in OUTPUT samples, so the generator must be
+    // ticked once per output frame no matter how many internal samples that frame is rendered from.
+    // MEASURED with the Player's own settings (normal quality = oversample 2): a 500 Hz S-DSP NCK stepped
+    // 999 times in one second (an octave high) and at High quality (4x) 1999; the same code at the native
+    // rate stepped 499 and looked correct, which is why the existing tests missed it. Fixed here;
+    // `tests/spu_hardware.cpp` now pins 500/1000 steps at every oversampling factor.
+    state.noise.tick();
     out[frame * 2] = state.decimator.left();
     out[frame * 2 + 1] = state.decimator.right();
     if (reverbSend != nullptr) {

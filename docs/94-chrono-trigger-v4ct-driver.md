@@ -713,6 +713,29 @@ PSX clock, and the FF5 writer maps a flagged operand back to a PSX clock rather 
 is the same class of defect for a different driver and needs its own measurement of FF5's `$DD` operand and
 of `$DD`'s round trip; it is recorded here, not fixed blind.
 
+**AND THE RATE WAS MULTIPLIED BY THE CHIP'S OVERSAMPLING (measured and fixed 2026-10-20, after the user's
+follow-up: "track 2's pitch mod isn't being affected by the noise in track 1 until the end for some
+reason").** The flag fix above was necessary and not sufficient: `chip/spu_voice.cpp`'s render loop ticked
+the noise generator INSIDE the oversampling loop (once per internal sample), while the generator's rate law
+(`spu_noise.h`: `44100 * 2^((clock>>2)-15)`, and the S-DSP 32000/divider exact rate) is defined in OUTPUT
+samples. The Player runs `oversample = 2` (normal quality) or `4` (high). MEASURED through the real chip
+path: a 500 Hz S-DSP NCK stepped **999** times in one second at 2x and **1999** at 4x; PSX clock 36 stepped
+1378 instead of 689. The pre-existing check stepped the generator DIRECTLY at the native rate and therefore
+printed the correct 499 all along -- which is why nothing caught it. So even with the flag carried, the app
+played the song's 500 Hz noise at ~1000 Hz and its 1000 Hz at ~2000 Hz: an octave high, on every noise
+voice in every converted SNES song (and every FF7 noise song at 2x/4x).
+
+Fixed by ticking the generator ONCE PER OUTPUT FRAME, after that frame's voices have read it (all voices in
+one output frame read the same value, which is also what the comment above the call always said). VERIFIED:
+`tests/spu_hardware.cpp` now renders one second of the real `chip::spu::render` path at oversample 1, 2 and
+4: **499 / 499 / 499** steps for the 500 Hz NCK (was 499/999/1999), and 689 at oversample 2 for PSX clock
+36; the test reports **70 checks, 0 failures**. The PMON half of the same report was measured too, so the
+remaining question is named rather than guessed: a scratch A/B render of `999 Voice of Lavos` with its
+`0xC6`/`0xC7` cues removed differs from the full model in EVERY 100 ms window of the first 3 seconds (RMS
+difference 933..3389), so the noise-driven pitch modulation reaches the carrier throughout the song in this
+tree; whether the fixed binary still sounds end-only to the user is the next measurement, on the shipped
+package, not an assumption.
+
 ## 6D3. The "noise channel is 3-4 octaves too low": what the Mesen 2 MCP shows (2026-10-20)
 
 The user, from ChipSynth SFC: *"there is an ARAM modified noise sample in some songs that's definitely
