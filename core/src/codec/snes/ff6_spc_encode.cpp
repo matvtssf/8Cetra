@@ -748,6 +748,11 @@ using codec::akao::Track;
 // The ladder's longest entry; no single V4 note byte can carry more ticks.
 constexpr int kFf6MaxLadderTicks = 192;
 constexpr std::uint8_t kV4EndOpcode = 0xEB;
+// CHRONO TRIGGER'S PERCUSSION SWITCHES (`$FB` on, `$FC` off). FF6 gives these opcodes different meanings
+// (`$FB` IgnoreMasterVolume, `$FC` CpuControlledJump), so they are emitted for the CT variant only -- the
+// two drivers' command-length tables differ exactly here (docs/94 §2.2).
+constexpr std::uint8_t kV4PercussionOn = 0xFB;
+constexpr std::uint8_t kV4PercussionOff = 0xFC;
 
 // THE LADDER THE ENCODER QUANTISES INTO, read from `ff6DocumentedConvertNoteLengths()` -- the same
 // fourteen values in the same INDEX order the importer splits from. Using the importer's exposure
@@ -1006,11 +1011,16 @@ int nearestTableIndex(const Table& table, int value) noexcept {
 // THE INVERSE OF `ff6PeriodForTempoOperand`, searched rather than algebraically inverted: the shipped
 // forward function rounds, so the exact inverse of the FUNCTION is the operand whose period is
 // nearest the model's. 255 candidates, evaluated once per tempo site.
-int tempoOperandForPeriod(std::uint16_t period) noexcept {
+//
+// THE VARIANT IS PART OF THE LAW. Chrono Trigger's driver applies its own `+20/256` operand scale and its
+// timer target is `$2A` (FF6's `$27`), so a CT song's period means a different operand than an FF6 song's.
+// Searching with FF6's forward function wrote a CT song 200 ticks of period flat on the first round trip
+// (measured on `104 Peaceful Days`: 18796 -> 18596), which is the exact defect this parameter fixes.
+int tempoOperandForPeriod(std::uint16_t period, Ff6Variant variant) noexcept {
   int best = 1;
   int bestDiff = 0x7FFFFFFF;
   for (int operand = 1; operand <= 255; ++operand) {
-    const int candidate = static_cast<int>(ff6PeriodForTempoOperand(operand));
+    const int candidate = static_cast<int>(ff6PeriodForTempoOperand(operand, variant));
     const int diff = std::abs(candidate - static_cast<int>(period));
     if (diff < bestDiff) {
       bestDiff = diff;
@@ -1131,6 +1141,11 @@ struct TrackEncoding {
   int backEdgesWritten = 0;      // `$F6` from a `0xC8..0xCA` pair (FF6's own loop)
   int jumpsWritten = 0;          // `$F6` from a model `0xEE Jump` (FF7's loop)
   int loopBreaksWritten = 0;     // `$F5` from `0xF0`/`0xF1`
+  // CHRONO TRIGGER'S PERCUSSION: `$FB` sections written and drum notes inside them. The kit itself is the
+  // base snapshot's `$F120` table (same-game export copies it byte for byte); these counts are what the
+  // report names so a silent kit cannot hide.
+  int percussionSections = 0;
+  int drumNotes = 0;
 };
 
 // Every counted loss is a class name and a count, so the report can name what was given up rather than
@@ -1146,11 +1161,19 @@ constexpr const char* kDegradedBranchText =
     "dropped and the track falls through, so the loop it carried is not written";
 
 TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOptions& options,
-                          std::uint8_t baseRoutingMask, bool dropHeadReverbDepth,
+                          Ff6Variant variant, std::uint8_t baseRoutingMask, bool dropHeadReverbDepth,
                           const std::set<std::uint32_t>* degradedBranchTargets, DropTally& drops) {
   TrackEncoding out;
   const std::vector<Event>& events = track.events;
   std::vector<char> consumed(events.size(), 0);
+  const bool ctVariant = variant == Ff6Variant::ChronoTrigger;
+  // CHRONO TRIGGER'S PERCUSSION MODE. The model does not carry `$FB`/`$FC` opcodes: the CT converter
+  // re-keys a drum hit as ProgramChange `64 + drumIndex` / note key `60 + drumIndex` (docs/94 §6B), which is
+  // a BANK row number, not an S-DSP SRCN slot. Writing that operand as `$DC` would make the driver select
+  // the resident slot `index` at a melodic key -- the "blipping" the user reported. The inverse is the
+  // driver's own `$FB`/`$FC` pair: a drum-program change OPENS percussion mode, the following note's pitch
+  // index is the kit index, and the driver applies the `$F120` entry's sample, key and pan itself.
+  bool percussionActive = false;
 
   auto drop = [&](std::string what) {
     ++drops[std::move(what)];
@@ -1248,7 +1271,7 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
       if (events[j].opcode == 0xE8 && events[j].tick == 0) {
         const std::uint16_t period =
             static_cast<std::uint16_t>(events[j].raw[0] | (events[j].raw[1] << 8));
-        emit({0xF0, static_cast<std::uint8_t>(tempoOperandForPeriod(period))});
+        emit({0xF0, static_cast<std::uint8_t>(tempoOperandForPeriod(period, variant))});
         // The label is recorded at the hoisted position because that is where the event now lives;
         // `emplace` in the walk below cannot overwrite it.
         out.labels.emplace(events[j].offset, 0);
@@ -1353,7 +1376,9 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         // THE PITCH INDEX IS RELATIVE TO THE ACTIVE TRANSPOSE, because the model's key ALREADY has it
         // applied (the importer emitted the note opcode from the transposed key AND the 0xC0 command).
         // Encoding the key absolute while also re-emitting the transpose would apply it twice.
-        int effectiveKey = e.key - transpose;
+        // A DRUM NOTE IS THE EXCEPTION: CT's percussion dispatcher ignores the track transpose, so the
+        // model's own `60 + drumIndex` key is already the value the driver indexes the kit with.
+        int effectiveKey = percussionActive ? e.key : e.key - transpose;
         if (effectiveKey < 0) {
           drop("a note key below the bottom of the key range (after transpose) was clamped to octave 0");
           effectiveKey = 0;
@@ -1388,6 +1413,7 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         }
         emit({opcode});
         ++out.notes;
+        if (percussionActive) ++out.drumNotes;
       }
       continue;
     }
@@ -1406,7 +1432,29 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
 
     switch (e.opcode) {
       case 0xA1: {  // ProgramChange: the operand IS the sample slot (FF6 writes it straight into SRCN)
-        int program = e.raw[0];
+        const int rawProgram = e.raw[0];
+        // CHRONO TRIGGER'S KIT PROGRAM IS NOT A SAMPLE SLOT. The CT converter re-keys each percussion note
+        // to `program = 64 + drumIndex` (a BANK row, docs/94 §6B) so playback can give each drum its sample,
+        // key and pan; the DRIVER's operand byte, however, is a 6-bit SRCN slot, so writing 64+index would
+        // select a resident sample at a melodic key. The driver's own percussion mode is the inverse: `$FB`
+        // opens it (the note's pitch index then names the `$F120` entry), `$FC` closes it. The kit table is
+        // the base snapshot's, copied byte for byte, so this writes the driver data the song already has.
+        if (ctVariant && rawProgram >= kFf6CtPercussionProgramBase &&
+            rawProgram < kFf6CtPercussionProgramBase + 12) {
+          if (!percussionActive) {
+            emit({kV4PercussionOn});
+            percussionActive = true;
+            ++out.percussionSections;
+          }
+          break;
+        }
+        // A MELODIC PROGRAM LEAVES PERCUSSION MODE FIRST, so the driver stops treating notes as drum indices
+        // before the new sample slot is in force.
+        if (percussionActive) {
+          emit({kV4PercussionOff});
+          percussionActive = false;
+        }
+        int program = rawProgram;
         const auto mapped = options.programMap.find(program);
         if (mapped != options.programMap.end()) {
           program = mapped->second;
@@ -1459,14 +1507,15 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
       case 0xAD: {  // AdsrAttackRate (4-bit source field) -- OR the importer's per-slot block
         if (isSlotEnvelopeBlock(events, i)) {
           // The eight events are the converter's oracle envelope, not the song's own command stream;
-          // the base snapshot's ARAM `$1A80` table is the driver's real envelope source and is copied
-          // byte for byte. Skipping the block keeps the export inside the snapshot's own region AND
-          // keeps the song's measured envelopes (see the helper's comment).
+          // the base snapshot's per-program table is the driver's real envelope source and is copied
+          // byte for byte (FF6: ARAM `$1A80`; CT: ARAM `$1F80`, docs/94 §2.5). Skipping the block keeps
+          // the export inside the snapshot's own region AND keeps the song's measured envelopes.
           for (std::size_t k = 0; k < 8; ++k) consumed[i + k] = 1;
           ++out.dropped;  // the class is counted once; the other seven are part of the same block
-          ++drops["the importer's per-slot envelope block (0xAD/0xAE/0xAF/0xB1/0xB2/0xB7/0xBB/0xBF "
-                  "after a ProgramChange): the snapshot's own ARAM $1A80 envelope table is the "
-                  "driver's real source and is copied with the base"];
+          ++drops[std::string("the importer's per-slot envelope block (0xAD/0xAE/0xAF/0xB1/0xB2/0xB7/0xBB/"
+                              "0xBF after a ProgramChange): the snapshot's own ARAM ") +
+                  (ctVariant ? "$1F80 (CT per-program)" : "$1A80 (FF6 per-slot)") +
+                  " envelope table is the driver's real source and is copied with the base"];
           break;
         }
         emit({0xDD, encodeAdsrAttack(e.raw[0])});
@@ -1663,12 +1712,12 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         break;
       case 0xE8: {  // Tempo
         const std::uint16_t period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
-        emit({0xF0, static_cast<std::uint8_t>(tempoOperandForPeriod(period))});
+        emit({0xF0, static_cast<std::uint8_t>(tempoOperandForPeriod(period, variant))});
         break;
       }
       case 0xE9: {  // TempoFade (length, period)
         const std::uint16_t period = static_cast<std::uint16_t>(e.raw[1] | (e.raw[2] << 8));
-        emit({0xF1, e.raw[0], static_cast<std::uint8_t>(tempoOperandForPeriod(period))});
+        emit({0xF1, e.raw[0], static_cast<std::uint8_t>(tempoOperandForPeriod(period, variant))});
         break;
       }
       case 0xEA: {  // ReverbDepth: PSX reverb depth AND FF6's $F2 echo volume both become this
@@ -1787,7 +1836,8 @@ struct EncodedSong {
 // its track falls through, and the report says so. The second translation runs only when such a target
 // exists; when it does not -- every FF6-native song -- the first pass IS the layout.
 base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite,
-                                     const SpcExportOptions& options, std::uint16_t trackRegionAddr,
+                                     const SpcExportOptions& options, Ff6Variant variant,
+                                     std::uint16_t trackRegionAddr,
                                      std::uint8_t baseRoutingMask, bool dropHeadReverbDepth,
                                      DropTally& drops) {
   const auto translateAll = [&](const std::set<std::uint32_t>* degraded, DropTally& tally) {
@@ -1796,7 +1846,8 @@ base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite
     for (int t = 0; t < tracksToWrite; ++t) {
       encoded.trackBase.push_back(offset);
       encoded.tracks.push_back(encodeTrack(sequence.tracks[static_cast<std::size_t>(t)], t, options,
-                                           baseRoutingMask, dropHeadReverbDepth, degraded, tally));
+                                           variant, baseRoutingMask, dropHeadReverbDepth, degraded,
+                                           tally));
       for (const EmitItem& item : encoded.tracks.back().items) offset += item.length;
     }
     encoded.span = offset;
@@ -1915,13 +1966,15 @@ base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite
 //   * every command's operand count equals the driver's 60-entry table. A width error does not stay in
 //     its own command: the reader consumes operands by the table, so the next byte is read as an
 //     opcode and the whole track desynchronises.
-//   * no byte is $FC. docs/51: its destination is the game's decision, never the file's.
+//   * FF6-only: no byte is $FC. docs/51: its destination is the game's decision, never the file's.
+//     CHRONO TRIGGER'S $FC IS A DIFFERENT COMMAND -- `PercussionOff`, length 0 -- and the CT percussion
+//     path emits it deliberately, so the check is variant-scoped rather than global.
 base::Result<bool> validateEncodedSong(const EncodedSong& song, Ff6Variant variant) {
   // THE VARIANT'S OWN TABLE: FF6's and CT's 60-byte command-length tables differ on exactly four opcodes
   // ($F9..$FD, docs/94 section 2.2), and the file this writer produces is played by the BASE's driver, so
-  // the base's table is the one the bytes must satisfy. The encoder emits no opcode those four entries
-  // describe ($FC is forbidden below; $F9/$FB/$FD appear only in CT source streams, never in this writer's
-  // output), which is why one encoder serves both variants.
+  // the base's table is the one the bytes must satisfy. The FF6 encoder emits no opcode those four entries
+  // describe; the CT encoder emits $FB/$FC as its own percussion pair, which is why the $FC check below is
+  // variant-scoped.
   const auto commandLengths = ff6DocumentedCommandLengthsForVariant(variant);
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     for (const EmitItem& item : song.tracks[t].items) {
@@ -1929,7 +1982,7 @@ base::Result<bool> validateEncodedSong(const EncodedSong& song, Ff6Variant varia
         return failed<bool>(base::Code::CorruptHeader, "the encoder emitted an empty item");
       }
       const std::uint8_t opcode = item.bytes[0];
-      if (opcode == 0xFC) {
+      if (opcode == 0xFC && variant == Ff6Variant::FinalFantasy6) {
         return failed<bool>(base::Code::UnsupportedValue,
                             "the encoder emitted $FC, whose destination the game CPU decides "
                             "(docs/51) -- this is a defect in the encoder, not in the song");
@@ -1972,6 +2025,22 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
         "the FF6 output driver follows the user's own unedited V4 snapshot (FF6's driver, or Chrono "
         "Trigger's V4-CT), and this base is not one: " +
             probe.reason);
+  }
+  // THE TARGET'S DRIVER MUST BE THE BASE'S DRIVER. `ct` is CT's V4-CT target and requires a CT snapshot;
+  // `ff6` accepts either (writing a CT snapshot through the ff6 id was the documented route before the
+  // `ct` target existed, docs/94 section 6E). Refusing here is the difference between a file that runs the
+  // driver it was written for and one that boots the wrong game's driver and misreads CT's `$F9-$FD`.
+  if (options.requireVariant && probe.variant != options.expectedVariant) {
+    const bool wantsCt = options.expectedVariant == Ff6Variant::ChronoTrigger;
+    return failed<SpcExportResult>(
+        base::Code::BadSignature,
+        std::string("the ") + (wantsCt ? "ct" : "ff6") +
+            " output driver follows the user's own unedited " +
+            (wantsCt ? "Chrono Trigger (V4-CT)" : "FF6 (V4)") + " snapshot, and this base carries " +
+            (ctDriver ? "Chrono Trigger's V4-CT" : "FF6's V4") +
+            " driver instead. The wrong base would boot a different driver and misread the other variant's "
+            "`$F9-$FD` command lengths; no bytes were written. A `ct` export needs a Chrono Trigger .spc "
+            "snapshot as its driver base.");
   }
   if (sequence.tracks.empty()) {
     return failed<SpcExportResult>(base::Code::NoSequence,
@@ -2031,8 +2100,8 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
 
   // 3. THE BYTECODE, and a check of it against the driver's own operand table before a byte is placed.
   DropTally drops;
-  auto layout = layoutSong(sequence, tracksToWrite, options, probe.trackRegionAddr, streamRoutingMask,
-                            dropHeadReverbDepth, drops);
+  auto layout = layoutSong(sequence, tracksToWrite, options, probe.variant, probe.trackRegionAddr,
+                            streamRoutingMask, dropHeadReverbDepth, drops);
   if (!layout.ok()) {
     return failed<SpcExportResult>(layout.error.code, layout.error.detail);
   }
@@ -2050,8 +2119,10 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
         base::Code::EventLimit,
         "the encoded song needs " + std::to_string(layout.value.span) +
             " byte(s) of track region; the base snapshot's song region has " +
-            std::to_string(capacity) + " byte(s) (its own span " + std::to_string(probe.span) +
-            " plus the free `$FF` fill before the snapshot's sample data). Nothing was written.");
+            std::to_string(capacity) +
+            " byte(s) available (its own span " + std::to_string(probe.span) +
+            " plus the free `$FF` fill before the snapshot's sample data). Nothing was written; this is "
+            "the memory budget, and the writer never truncates a song to fit it.");
   }
 
   // 5. COPY THE BASE WHOLESALE, then replace only what the song owns. Every field of this object is
@@ -2225,6 +2296,11 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   result.tracksWritten = tracksToWrite;
   result.notesWritten = notesWritten;
   result.eventsWritten = eventsWritten;
+  // THE SONG-REGION BUDGET, measured on the base: what this song used and what the base can hold. The
+  // export report prints them and the driver's `OutputReport` carries them to the export dialog; a song
+  // that needed more was refused above with both numbers, never truncated.
+  result.regionBytesUsed = static_cast<int>(layout.value.span);
+  result.regionBytesAvailable = static_cast<int>(capacity);
   result.droppedTracks = droppedTracks;
   result.droppedEvents = droppedEvents;
 
@@ -2246,14 +2322,62 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
       std::string(ctDriver ? "CT (V4-CT)" : "FF6") + " output: " + std::to_string(tracksToWrite) +
       " track(s), " + std::to_string(notesWritten) + " note(s), " + std::to_string(eventsWritten) +
       " V4 event(s) written into the base snapshot's song region at ARAM $" +
-      hex16(probe.trackRegionAram) + " (" + std::to_string(layout.value.span) + " of " +
+      hex16(probe.trackRegionAram) + " (used " + std::to_string(layout.value.span) + " of " +
       std::to_string(capacity) +
-      " available byte(s)); the driver image, tables, sample bank and directory are the base's, byte "
-      "for byte, and the container's SPC700 PC is redirected to the driver's own song-reload routine "
-      "(SP and the other captured registers are the base's)");
+      " available byte(s), " +
+      std::to_string(capacity == 0 ? 0 : (100 * static_cast<int>(layout.value.span)) / static_cast<int>(capacity)) +
+      "%); the driver image, tables, sample bank and directory are the base's, byte for byte, and the "
+      "container's SPC700 PC is redirected to the driver's own song-reload routine (SP and the other "
+      "captured registers are the base's)");
+  if (ctDriver) {
+    // CHRONO TRIGGER'S PERCUSSION AND ITS PER-PROGRAM TABLES, NAMED. Same-game CT export keeps the base
+    // snapshot's own `$F120` kit and `$1F00`/`$1F80` pages (the base IS this song's capture), so those IS
+    // what the file runs on; the counts make a silent kit or a lost envelope table visible rather than
+    // something the user has to hear to discover.
+    int percussionSections = 0;
+    int drumNotes = 0;
+    for (const TrackEncoding& track : layout.value.tracks) {
+      percussionSections += track.percussionSections;
+      drumNotes += track.drumNotes;
+    }
+    if (drumNotes > 0) {
+      result.diagnostics.push_back(
+          std::to_string(drumNotes) + " drum note(s) written inside " + std::to_string(percussionSections) +
+          " x $FB/$FC percussion section(s): the model's kit programs (64+drum index) are NOT written as "
+          "$DC (that operand is an S-DSP SRCN slot, not a bank row); the driver's own kit at ARAM $F120 "
+          "supplies each entry's sample, key and pan, and it is the base snapshot's table byte for byte");
+    } else {
+      result.diagnostics.push_back(
+          "the model sounds no CT percussion kit (no program 64+drum index reaches a note), so no $FB/$FC "
+          "section was written; the base's $F120 table is kept unchanged");
+    }
+    char tablesLine[512];
+    std::snprintf(tablesLine, sizeof tablesLine,
+                  "CT per-program tables kept from the base snapshot: tuning page ARAM $%04X, envelope "
+                  "page ARAM $%04X (the driver's own instrument loader names both), and the twelve-entry "
+                  "$F120 kit; the DIR/sample slots the written programs address are the base's directory, "
+                  "unchanged. This is the driver's real data for a same-game export; the writer does not "
+                  "re-emit an approximation of it.",
+                  static_cast<unsigned>(probe.tuningTableAram), static_cast<unsigned>(probe.adsrTableAram));
+    result.diagnostics.push_back(tablesLine);
+    if (options.baseIsSuppliedReference) {
+      // THE ONE CASE THE SENTENCE ABOVE WOULD OVERSTATE: the base is 8Cetra's own supplied reference
+      // snapshot, which is ANOTHER song of the game. Its `$1F00`/`$1F80` pages and `$F120` kit are that
+      // capture's, so a program whose envelope differs would take the base song's pair. Named, not hidden.
+      result.diagnostics.push_back(
+          "CT note: the driver base is 8Cetra's SUPPLIED CT reference snapshot (a different song, the one "
+          "with the largest usable song region). Its per-program pairs and percussion kit are that "
+          "capture's; this export does not rewrite them (the model's own bank rows are the truthful source "
+          "and the per-slot table write is not implemented yet). Open the song from its own CT `.spc` to "
+          "export against its own driver state.");
+    }
+  }
   result.diagnostics.push_back(
-      "the V4 stream never contains $FC CpuControlledJump: its destination is a bit the game CPU "
-      "writes, not the file (docs/51)");
+      ctDriver ? "the CT stream contains no $FC CpuControlledJump (that is FF6's meaning): CT's $FB/$FC are "
+                 "PercussionOn/PercussionOff, which this writer emits around kit notes when the model "
+                 "sounds the percussion kit (docs/94 §2.2/§6B)"
+               : "the V4 stream never contains $FC CpuControlledJump: its destination is a bit the game CPU "
+                 "writes, not the file (docs/51)");
   // WHAT LOOP/JUMP MACHINERY WAS WRITTEN, named so an FF7->FF6 conversion says how it carried the
   // source's loops rather than leaving the user to guess (the user's 2026-10-18 conversion request).
   {

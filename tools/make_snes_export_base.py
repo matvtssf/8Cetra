@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the embedded SPC export bases for the FF4 / FF5 / FF6 output drivers.
+"""Generate the embedded SPC export bases for the FF4 / FF5 / FF6 / CT output drivers.
 
 WHY THIS EXISTS
 ---------------
@@ -17,19 +17,20 @@ One committed header per game, beside the other generated SNES headers:
     core/include/akseq/codec/snes/ff4_export_base_generated.h
     core/include/akseq/codec/snes/ff5_export_base_generated.h
     core/include/akseq/codec/snes/ff6_export_base_generated.h
+    core/include/akseq/codec/snes/ct_export_base_generated.h
 
-Each holds `kFf{4,5,6}ExportBase`, a `std::array<std::uint8_t, 65920>` = the FULL `.spc` image (0x100-byte
-header + 0x10000 ARAM + 0x80 DSP), plus a comment naming the source snapshot, its sha256 and the free song
-region. The application exposes them through `suppliedSnesExportBase()` in
+Each holds `kFf{4,5,6}ExportBase` / `kCtExportBase`, a `std::array<std::uint8_t, 65920>` = the FULL `.spc`
+image (0x100-byte header + 0x10000 ARAM + 0x80 DSP), plus a comment naming the source snapshot, its sha256
+and the free song region. The application exposes them through `suppliedSnesExportBase()` in
 `core/include/akseq/codec/snes/snes_export_base.h`.
 
 WHICH SNAPSHOT IS CHOSEN
 ------------------------
 The encoder writes the new song into the base snapshot's own song region and must never overwrite a
 sample. A larger region lets more/longer songs be written, so for each game this reads every fixture
-snapshot (`FF4SNES/*.spc`, `FF5SNES/*.spc`, `FF6SNES/*.spc` - the user's own files, gitignored) and picks
-the one with the LARGEST usable song region. The region is computed the way each encoder computes it,
-not guessed:
+snapshot (`FF4SNES/*.spc`, `FF5SNES/*.spc`, `FF6SNES/*.spc`, `CTSNES/*.spc` - the user's own files,
+gitignored) and picks the one with the LARGEST usable song region. The region is computed the way each
+encoder computes it, not guessed:
 
   * FF4 (`ff4_spc_encode.cpp::readBaseFacts`): song start = the smallest non-zero of the eight track
     pointers at ARAM $2000; limit = the smallest present S-DSP sample-directory start above that region
@@ -42,6 +43,12 @@ not guessed:
   * FF6 (`ff6_spc_encode.cpp::ff6SpcSongRegionCapacity`): the track region always starts at ARAM $1C24;
     the V4 header at $1C00 gives D/E (span = (E - D) mod 0x10000); capacity runs to the first byte that
     is not $FF after the region's own span plus the ROM's two-byte inter-song gap.
+  * CT (`ff6_spc_encode.cpp::ff6SpcSongRegionCapacity` through the V4-CT probe): Chrono Trigger's
+    rearranged V4-CT driver uploads its song to ARAM $2024 (its sequence-init immediate is
+    `e8 24 8d 20 9a 00`, located by its own bytes because the loader's address moves in one rip), so the
+    V4 header is at $2000 and the capacity is the same "own span + two-byte gap + $FF fill" scan as FF6's.
+    A snapshot is accepted as CT's only when that CT immediate is present AND FF6's `e8 24 8d 1c` is not,
+    so an FF6 snapshot dropped into CTSNES/ can never become the CT base.
 
 The chosen snapshot is copied as-is. Nothing is synthesised, patched or re-sampled here: the application
 supplies the user's own unedited image, exactly as the writers require.
@@ -55,11 +62,13 @@ SNES headers (`make_ff5_rom_songs.py`, `make_ff6_slot_map.py`, ...).
 
 USAGE
 -----
-    python tools/make_snes_export_base.py            # write the three headers
-    python tools/make_snes_export_base.py --report   # print the candidates and the choice, write nothing
+    python tools/make_snes_export_base.py                    # write the four headers
+    python tools/make_snes_export_base.py --report           # print the candidates and the choice, write nothing
+    python tools/make_snes_export_base.py --only ct          # write only one driver's header (repeatable)
 
 The header text is deterministic (same fixtures => byte-identical files), so a regeneration is a no-op in
-git when nothing changed.
+git when nothing changed. `--only` exists because a fixture set that gained or lost a snapshot would move
+the OLD bases' chosen source too; regenerating one driver's base must not silently rewrite another's.
 """
 
 from __future__ import annotations
@@ -82,12 +91,21 @@ DSP_BYTES = 0x80
 SNAPSHOT_BYTES = HEADER_BYTES + ARAM_BYTES + DSP_BYTES  # 65920
 SPC_SIGNATURE = b"SNES-SPC700 Sound File Data"
 
-# The three writers' fixed layout facts, from the encoder sources named in the module docstring.
+# The four writers' fixed layout facts, from the encoder sources named in the module docstring.
 FF4_SONG_HEADER = 0x2000  # eight little-endian track pointers
 FF5_SONG_DATA = 0x1C14  # every FF5 song's stream base
 FF6_SONG_HEADER = 0x1C00  # V4 header: D, E, ...
 FF6_TRACK_REGION = 0x1C24  # the driver's own sequence-init immediate names this base
 FF6_INTER_SONG_GAP = 2
+# Chrono Trigger's rearranged V4-CT driver: the same 36-byte V4 header shape at ARAM $2000 and its song
+# upload base $2024 (docs/94 §2.4; measured in all 92 CT `.spc` rips in this tree).
+CT_SONG_HEADER = 0x2000
+CT_TRACK_REGION = 0x2024
+CT_INTER_SONG_GAP = 2
+# CT's sequence-init immediate (`mov a,#$24 / mov y,#$20 / ...`), the one identity Python can check
+# without porting the driver-table probe. It is searched for rather than assumed at an address because
+# one CT rip's driver image sits $18 lower (docs/94 §2.4: $0C96 in 91 files, $0C99 in one).
+CT_SEQUENCE_INIT = bytes.fromhex("e8248d209a00")
 
 OUT_DIR = REPO_ROOT / "core" / "include" / "akseq" / "codec" / "snes"
 
@@ -95,9 +113,43 @@ FIXTURE_DIRS = {
     "ff4": REPO_ROOT / "FF4SNES",
     "ff5": REPO_ROOT / "FF5SNES",
     "ff6": REPO_ROOT / "FF6SNES",
+    "ct": REPO_ROOT / "CTSNES",
 }
 
-BASE_NAMES = {"ff4": "kFf4ExportBase", "ff5": "kFf5ExportBase", "ff6": "kFf6ExportBase"}
+BASE_NAMES = {
+    "ff4": "kFf4ExportBase",
+    "ff5": "kFf5ExportBase",
+    "ff6": "kFf6ExportBase",
+    "ct": "kCtExportBase",
+}
+
+# WHAT THE GENERATED HEADER CALLS EACH DRIVER. The three SNES bases keep their original prose word for
+# word, so regenerating them from an unchanged fixture set is a no-op in git.
+DRIVER_LABELS = {"ff4": "FF4", "ff5": "FF5", "ff6": "FF6", "ct": "CHRONO TRIGGER (V4-CT)"}
+DRIVER_SCAN_LABELS = {"ff4": "FF4", "ff5": "FF5", "ff6": "FF6", "ct": "CT (V4-CT)"}
+# The one sentence that names the writer, wrapped exactly as the committed FF4/FF5/FF6 headers wrap it.
+BASE_SENTENCES = {
+    "ff4": [
+        '// its driver, why aren\'t we supplying it for them?" The FF4/FF5/FF6 writers follow an',
+        "// UNEDITED .spc snapshot and replace only the song's own bytes. This is that snapshot,",
+        "// supplied by the application so Export never asks the user for one.",
+    ],
+    "ff5": [
+        '// its driver, why aren\'t we supplying it for them?" The FF4/FF5/FF6 writers follow an',
+        "// UNEDITED .spc snapshot and replace only the song's own bytes. This is that snapshot,",
+        "// supplied by the application so Export never asks the user for one.",
+    ],
+    "ff6": [
+        '// its driver, why aren\'t we supplying it for them?" The FF4/FF5/FF6 writers follow an',
+        "// UNEDITED .spc snapshot and replace only the song's own bytes. This is that snapshot,",
+        "// supplied by the application so Export never asks the user for one.",
+    ],
+    "ct": [
+        '// its driver, why aren\'t we supplying it for them?" The Chrono Trigger (V4-CT) writer',
+        "// follows an UNEDITED .spc snapshot and replaces only the song's own bytes. This is that",
+        "// snapshot, supplied by the application so Export never asks the user for one.",
+    ],
+}
 
 # The FF6 driver's sequence-init immediate (docs/49 §3): `e8 24 8d 1c` at ARAM $0ACD. Snapshots of the V4
 # family whose driver sits elsewhere (Romancing SaGa 2, Chrono Trigger) will not carry these bytes at that
@@ -225,11 +277,60 @@ def ff6_region(snapshot: bytes) -> Optional[tuple[int, int, str]]:
     return FF6_TRACK_REGION, scan, note
 
 
+def ct_region(snapshot: bytes) -> Optional[tuple[int, int, str]]:
+    """Chrono Trigger's song region, the V4-CT sibling of `ff6_region`.
+
+    The base must be a snapshot of CT's OWN rearranged driver: the FF6 identity immediate must be absent
+    and CT's own `e8 24 8d 20 9a 00` must be there, because a base of the wrong variant would make the
+    encoder refuse it (its probe checks the variant's tables) or - worse - write a song the CT driver
+    cannot start. The song region then comes from the V4 header the CT driver uploads: the init routine's
+    immediate names the track region ($2024 in the corpus, read from the immediate so the one $18-shifted
+    rip still works), the header sits 0x24 bytes below it, and D/E give the song's own span.
+    """
+    mem = aram(snapshot)
+    if mem[FF6_SEQUENCE_INIT_AT:FF6_SEQUENCE_INIT_AT + 4] == FF6_SEQUENCE_INIT:
+        return None  # FF6's own driver, not CT's rearranged copy
+    init = mem.find(CT_SEQUENCE_INIT)
+    if init < 0:
+        return None
+    region = (mem[init + 3] << 8) | 0x24  # the immediate's `mov y,#$20` is the region's high byte
+    header = region - 0x24
+    if header < 0 or header + 0x24 > ARAM_BYTES:
+        return None
+    d = u16(mem, header)
+    e = u16(mem, header + 2)
+    span = (e - d) & 0xFFFF
+    if span < 1 or region + span > ARAM_BYTES:
+        return None
+    present = 0
+    for track in range(8):
+        pointer = u16(mem, header + 4 + 2 * track)
+        if pointer == e:  # a pointer equal to E is this format's NULL
+            continue
+        if ((pointer - d) & 0xFFFF) >= span:
+            return None
+        present += 1
+    if present == 0:
+        return None
+    scan = min(region + span + CT_INTER_SONG_GAP, ARAM_BYTES)
+    while scan < ARAM_BYTES and mem[scan] == 0xFF:
+        scan += 1
+    if scan <= region:
+        return None
+    note = (f"own span {span} byte(s) + $FF fill; CT sequence-init immediate at ARAM "
+            f"${init:04X} (song base ${region:04X})")
+    return region, scan, note
+
+
 REGION_READERS: dict[str, Callable[[bytes], Optional[tuple[int, int, str]]]] = {
     "ff4": ff4_region,
     "ff5": ff5_region,
     "ff6": ff6_region,
+    "ct": ct_region,
 }
+
+# The order the tool writes them in (a stable listing; `--only` overrides it).
+DRIVERS = ("ff4", "ff5", "ff6", "ct")
 
 
 def collect(driver: str) -> list[Candidate]:
@@ -285,14 +386,13 @@ def emit_header(driver: str, chosen: Candidate, scanned: int) -> str:
     lines.append("// GENERATED FILE - do not edit by hand.")
     lines.append("// Regenerate with: python tools/make_snes_export_base.py")
     lines.append("//")
-    lines.append(f"// THE DRIVER BASE 8CETRA SUPPLIES FOR THE {driver.upper()} OUTPUT DRIVER.")
+    lines.append(f"// THE DRIVER BASE 8CETRA SUPPLIES FOR THE {DRIVER_LABELS[driver]} OUTPUT DRIVER.")
     lines.append("//")
     lines.append("// The user, 2026-10-18: \"the user shouldn't have to 'supply their own base SPC' to grab")
-    lines.append("// its driver, why aren't we supplying it for them?\" The FF4/FF5/FF6 writers follow an")
-    lines.append("// UNEDITED .spc snapshot and replace only the song's own bytes. This is that snapshot,")
-    lines.append("// supplied by the application so Export never asks the user for one.")
+    lines.extend(BASE_SENTENCES[driver])
     lines.append("//")
-    lines.append(f"// SOURCE SNAPSHOT: {chosen.path.name} ({scanned} fixtures scanned for {driver.upper()}; this")
+    lines.append(f"// SOURCE SNAPSHOT: {chosen.path.name} ({scanned} fixtures scanned for "
+                 f"{DRIVER_SCAN_LABELS[driver]}; this")
     lines.append("// one has the largest usable song region, which is the room the writer has for the song).")
     lines.append(f"// source file sha256:    {source_sha}")
     lines.append(f"// embedded image sha256: {snapshot_sha}  (the first {SNAPSHOT_BYTES} bytes, what is emitted below)")
@@ -326,10 +426,13 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--report", action="store_true",
                         help="print the candidates and the chosen snapshot per game; write no headers")
+    parser.add_argument("--only", action="append", choices=list(DRIVERS), metavar="DRIVER",
+                        help="write (or report) only this driver's base; repeatable. Default: all four")
     args = parser.parse_args(argv)
+    drivers = tuple(args.only) if args.only else DRIVERS
 
     if args.report:
-        for driver in ("ff4", "ff5", "ff6"):
+        for driver in drivers:
             candidates = collect(driver)
             print(f"{driver}: {len(candidates)} usable snapshot(s), "
                   f"{sum(1 for c in candidates if c.preferred)} preferred")
@@ -347,7 +450,7 @@ def main(argv: list[str]) -> int:
 
     failures = 0
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for driver in ("ff4", "ff5", "ff6"):
+    for driver in drivers:
         candidates = collect(driver)
         chosen = choose(candidates)
         if chosen is None:

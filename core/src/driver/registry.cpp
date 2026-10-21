@@ -115,6 +115,11 @@ const InputDriver* detectInputDriver(const InputBytes& bytes) noexcept {
 //
 // FF4/FF5/FF6 USED TO BE NAMED IN THAT PARAGRAPH and are not any more: the SPC-output round gave them
 // their own writers (docs/87), so the rule now routes each of them to itself exactly as it does FF8/FF9.
+// CHRONO TRIGGER'S "ct" IS THE SAME RULE ONE LEVEL DOWN: the id is not an input-driver id but the shell's
+// name for a source decoded as CT's rearranged AKAO SNES V4-CT variant, and it resolves here to the `ct`
+// writer registered under that id. An FF6 source keeps "ff6" and therefore keeps targeting FF6's driver;
+// nothing about the rule — id match first, then the configured preference, then the lowest target —
+// changes for it.
 //
 // THE SOURCE-ONLY PLAYSTATION SYSTEMS ARE THE EXPLICIT EXCEPTION. FF5PSX/FF1PSX/FF6PSX/CTPSX have no
 // writer of their own, so the fallback above would target ff7. The user's instruction is the opposite:

@@ -450,6 +450,10 @@ driver.title.ff3 = FINAL FANTASY III
 driver.title.ff4 = FINAL FANTASY IV
 driver.title.ff5 = FINAL FANTASY V
 driver.title.ff6 = FINAL FANTASY VI
+#. Chrono Trigger runs a rearranged copy of the same AKAO SNES V4 driver (V4-CT, docs/94), so it is its own
+#. output target: an exported `.spc` runs the game's own driver, and only CT's driver has CT's pan effect,
+#. twelve-entry percussion kit and PWM instrument natively. Kept after FF6 so the SNES line reads in order.
+driver.title.ct = CHRONO TRIGGER (V4-CT)
 driver.title.ff7 = FINAL FANTASY VII
 driver.title.ff8 = FINAL FANTASY VIII
 driver.title.ff9 = FINAL FANTASY IX

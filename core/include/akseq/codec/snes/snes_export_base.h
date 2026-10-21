@@ -25,7 +25,9 @@
 namespace akseq::codec::snes {
 
 // The full 65,920-byte `.spc` image (0x100 header + 0x10000 ARAM + 0x80 DSP) supplied for `driverId`, or an
-// empty span for any driver that does not write an SPC snapshot (including "ff7"/"ff8"/"ff9").
+// empty span for any driver that does not write an SPC snapshot (including "ff7"/"ff8"/"ff9" and every
+// non-SNES driver). The four SNES ids that answer are "ff4", "ff5", "ff6" and "ct" — the last being Chrono
+// Trigger's rearranged V4-CT driver, whose supplied image is a CT snapshot (docs/94).
 //
 // The returned bytes are exactly the shape `SpcSnapshot::fromBytes` validates, so a caller can pass them
 // straight to `exportSnesSpc` as `baseSpc`.

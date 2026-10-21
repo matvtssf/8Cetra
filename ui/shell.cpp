@@ -6045,8 +6045,8 @@ bool MainWindow::exportSpcWithOutputDriver(const QString& driverId, const QStrin
   request.title = tagTitle.toStdString();
   const std::string targetId = driverId.toStdString();
   const bool sameSystem = driverId_ == targetId;
-  const bool sourceIsSnesWriter = driverId_ == "ff4" || driverId_ == "ff5" || driverId_ == "ff6";
-  const bool targetIsSnesWriter = targetId == "ff4" || targetId == "ff5" || targetId == "ff6";
+  const bool sourceIsSnesWriter = akseq::config::isSnesWriterDriverId(driverId_);
+  const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(targetId);
   // A CONVERTED PS1 SESSION WRITES ITS OWN SAMPLE MANIFEST. "Convert Original" keeps the source bank, so the
   // export must carry the USED source samples - decoded from PSX-ADPCM, resampled and encoded as BRR - into
   // the target snapshot's directory (the transcode in `encodeSnesSnapshot`). It must NOT translate the
@@ -7466,17 +7466,24 @@ unsigned playbackHardwareVoiceCeiling(const std::string&,
 //     PlayStation source has no SNES samples of its own (the user's earlier rule: "if I import an FF7 song
 //     into FF4, I expect the FF4 samples to be playing").
 //
-// `isSnesWriterId` is the game family, keyed by the output-driver registry's ids, not by source format:
-// these are exactly the three ids that own an SPC writer (docs/87 §2).
-bool isSnesWriterId(const std::string& id) {
-  return id == "ff4" || id == "ff5" || id == "ff6";
-}
+// `isSnesWriterDriverId` (core/include/akseq/config/driver.h) is the game family, keyed by the output-driver
+// registry's ids, not by source format: these are exactly the ids that own an SPC writer (docs/87 §2) — `ct`
+// is Chrono Trigger's V4-CT target, added by the CT round (docs/94): its driver is a rearranged AKAO SNES V4,
+// so every SNES<->SNES sample rule (keep the source bank, bake the sequence, transplant the used samples)
+// applies to it exactly as it does to FF4/FF5/FF6. THE PREDICATE IS SHARED, not re-spelled here: a local
+// copy is how the shell kept compiling when `ct` was added while the registry list grew (the build caught the
+// missing declaration, not the missing id).
 
 // BOTH SIDES OF A CONVERSION ARE SNES GAMES, so rule 1 applies: keep the source bank, bake the sequence.
 // A same-game pair is included (nothing to do, but the caller keeps the source bank either way).
 bool snesToSnes(const std::string& sourceDriverId, const std::string& targetDriverId) {
-  return isSnesWriterId(sourceDriverId) && isSnesWriterId(targetDriverId);
+  return akseq::config::isSnesWriterDriverId(sourceDriverId) && akseq::config::isSnesWriterDriverId(targetDriverId);
 }
+
+// THE V4 WRITER FAMILY: FF6's V4 and Chrono Trigger's rearranged V4-CT. They share the sequence language
+// (only `$F9-$FD` differ, docs/94 §2.2), so a check about the V4 loop vocabulary ($E2/$E3/$F6/$F5) or the
+// V4 counted-loop expansion holds for both or neither -- it must not treat `ct` as one of the V1/V3 writers.
+bool isV4SnesWriterId(const std::string& id) { return id == "ff6" || id == "ct"; }
 
 void MainWindow::applyOutputTarget(const std::string& driverId) {
   pendingOutputDriverId_.clear();
@@ -7677,8 +7684,8 @@ void MainWindow::onDriverChange(const QString& driverId) {
   // exists for a PS1 source, which has no SNES sample set of its own. Measured before this gate: an FF6 song
   // + ff4 target loaded with "bank in use: FF7 sample bank" and then had its bank replaced by the FF4 one -
   // both the wrong samples, and neither the source the user specified.
-  if (hasSong() && driverId_ != currentDriverId_ && isSnesWriterId(currentDriverId_) &&
-      !isSnesWriterId(driverId_)) {
+  if (hasSong() && driverId_ != currentDriverId_ && akseq::config::isSnesWriterDriverId(currentDriverId_) &&
+      !akseq::config::isSnesWriterDriverId(driverId_)) {
     mapLoadedSongIntoOutputTarget("driver change");
   }
   // A RUNNING PREVIEW FOLLOWS A MANUAL DRIVER CHANGE, IN PLACE. The user: "when I'm previewing an FF7 song and
@@ -8883,7 +8890,7 @@ void MainWindow::applyPreviewTargetEffects(akseq::codec::akao::Sequence& sequenc
   // reverb network this project already plays. A model that ALREADY carries a snapshot's S-DSP state (a real
   // FF4/FF5/FF6 import, docs/31, docs/44 §5.2, docs/50) keeps it untouched: those are the song's own
   // registers, which a conversion from a preset number cannot reproduce.
-  const bool snesTarget = targetId == "ff4" || targetId == "ff5" || targetId == "ff6";
+  const bool snesTarget = akseq::config::isSnesWriterDriverId(targetId);
   if (!snesTarget) {
     previewTargetEffectsReport_ = "not a SNES target: the PS1 reverb stands";
     return;
@@ -11095,7 +11102,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 
   ff5RomMode_ = false;
 
-  // ---- FF6, AND THE BRANCH IS ASKED OF THE REGISTRY RATHER THAN OF A TITLE STRING -------------------
+  // ---- THE V4 CARTRIDGE: FF6'S DRIVER OR CHRONO TRIGGER'S REARRANGED COPY ("V4-CT") ------------------
   //
   // FF6 needs the same treatment FF5's block above gives it, and for a related reason: its songs are NOT in
   // the FF4 shape `listSnesSongs` looks for, so the FF4 path below would refuse a perfectly good cartridge.
@@ -11103,6 +11110,11 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   // the first that claims the image by CONTENT, so neither this branch nor FF5's needs to know a game's
   // name -- and a fourth cartridge carrying one of these drivers becomes a registry entry rather than a
   // fourth title compare here.
+  //
+  // THE V4 ROW IS FF6'S, BUT THE SESSION'S DRIVER ID FOLLOWS THE VARIANT. Chrono Trigger's driver is a
+  // rearranged V4 (docs/94), so its ROM is listed by the same FF6 entry; the DRIVER ID is what the Song
+  // List names, the output target resolves and the exporter keys on, and CT's is `ct` (its own V4-CT output
+  // writer). An FF6 cartridge keeps `ff6` unchanged, and nothing else in this branch depends on the id.
   //
   // WHAT THE FF6 PATH DOES NOT DO, stated so nobody has to infer it: it does not read a `.spc`. FF6's V4
   // song headers are in the cartridge, so the list is the ROM's own and the decode never leaves it.
@@ -11130,7 +11142,13 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
       entry.addressIsAram = s.addressIsAram;
       snesSongs_.push_back(std::move(entry));
     }
-    driverId_ = importDriver->id;
+    // THE VARIANT DECIDES THE DRIVER ID, from the image's own tables (never a title): CT's ROM is the same
+    // V4 layout with its own command-length/pitch tables, and `probeFf6Rom` is the one predicate that says
+    // which. A CT cartridge therefore opens as `ct`, whose output target is the `ct` writer.
+    const auto v4Probe = akseq::codec::snes::probeFf6Rom(romBytes_);
+    driverId_ = v4Probe.isFf6Rom && v4Probe.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger
+                    ? "ct"
+                    : "ff6";
     romRefusal_.clear();
     statusBar()->showMessage(uiText("status.rom.ff5Loaded",
                                     {{"songs", std::to_string(snesSongs_.size())},
@@ -11458,10 +11476,9 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // A SNES WRITER TARGET IS MAPPED BY THE TARGET-BANK MODAL, NOT THE LEGACY FF7 TRANSLATION
   // MODAL (the user: "if I import an FF7 song into FF4, I expect the FF4 samples to be playing
   // as the output to be mapped to, NOT FF7"). The legacy modal writes FF7 program numbers; for
-  // an FF4/FF5/FF6 target the bank and its names are the target game's, so that modal is
+  // an FF4/FF5/FF6/ct target the bank and its names are the target game's, so that modal is
   // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
-  const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
-                                  snesOutputTarget == "ff6";
+  const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(snesOutputTarget);
   // RULE 1: a SNES source with a SNES target keeps the SOURCE game's sample set (the user's 2026-10-19
   // clarification). Measured before this: an FF5 `.spc` opened under an ff4 target left `replaceSnesBank_`
   // false, so playback reported "bank in use: FF7 sample bank" and the ff4 target-bank modal was offered -
@@ -12134,12 +12151,14 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
   }
   seq_ = std::move(converted.value);
 
-  // THIS SONG IS ITS OWN MUSIC SYSTEM: no translation modal, and the output target is the V4 family's own
-  // writer when the session offers one. `driverId_` is "ff6" because the registry's V4 row is the one this
-  // build plays through; the VARIANT is carried by the decode diagnostics and the bank label.
-  driverId_ = "ff6";
-  snesMappingDecision_ = std::string("skipped: ") + variantName +
-                         " -> FF6 needs no translation (PASS)";
+  // THIS SONG IS ITS OWN MUSIC SYSTEM: no translation modal, and the output target is the song's OWN
+  // driver — CT's `ct` for a V4-CT snapshot, `ff6` for an FF6 one. THE IDS DIFFER BECAUSE THE DRIVERS DO: an
+  // exported `.spc` runs the base snapshot's unmodified driver, and CT's V4-CT has effects FF6's driver
+  // cannot express (its pan effect, the 12-entry `$F120` kit, the PWM instrument) — which is the user's
+  // reason for wanting the native CT target (docs/94 §9). An FF6 source keeps `ff6` and its behaviour.
+  driverId_ = chronoTrigger ? "ct" : "ff6";
+  snesMappingDecision_ = std::string("skipped: ") + variantName + " -> " +
+                         (chronoTrigger ? "ct" : "FF6") + " needs no translation (PASS)";
   applyOutputTarget(outputTargetForLoadedSong(driverId_));
 
   std::string playError;
@@ -12173,9 +12192,12 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
   sourceSpcFromRom_ = fromRom;
   refreshFromModel();
 
-  // THE LOADED SNAPSHOT IS THE DOCUMENT the hex viewer and a future exporter read.
+  // THE LOADED SNAPSHOT IS THE DOCUMENT the hex viewer and a future exporter read. Its driver id is the
+  // SESSION's source id (`ct`/`ff6`): `ensureOutputDriverBase` accepts the loaded snapshot as the export base
+  // exactly when that id matches the target, which is what makes a same-game CT `.spc` export keep its own
+  // driver, tables and sample bank byte for byte.
   sourceSpcBytes_ = bytes;
-  sourceSpcDriverId_ = "ff6";
+  sourceSpcDriverId_ = driverId_;
   // (`setLoadedDocument`, the title and `songPath_` were published before `refreshFromModel` above.)
   hexSequenceMatchesImage_ = false;
   return true;
@@ -12909,16 +12931,22 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // as the output to be mapped to, NOT FF7"). The legacy modal writes FF7 program numbers; for
     // an FF4/FF5/FF6 target the bank and its names are the target game's, so that modal is
     // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
-    const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
-                                    snesOutputTarget == "ff6";
+    const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(snesOutputTarget);
     // RULE 1: a SNES source with a SNES target keeps the SOURCE game's sample set (the user's 2026-10-19
     // clarification). Measured before this: an FF6 song imported under an ff4 target reported "bank in use:
     // FF7 sample bank", and the target-bank modal offered to substitute the FF4 library - neither of which
     // is the source the user specified.
     const bool preserveSourceBank = snesToSnes(driverId_, snesOutputTarget);
+    // THE NAME IN THE DECISION FOLLOWS THE SOURCE: "FF6" for FF6's cartridges (the string docs/87 §7.1 and
+    // `--selftest-snes-modal` read), "Chrono Trigger (V4-CT)" for CT's. The TARGET id is `ct` for a CT
+    // source, because its own writer is a distinct driver, not a second FF6 id.
+    const std::string v4SourceName =
+        driverId_ == "ct" ? std::string("Chrono Trigger (V4-CT)") : std::string("FF6");
     snesMappingDecision_ =
         !needsInstrumentMapping
-            ? std::string("skipped: FF6 -> FF6 needs no translation (PASS)")
+            ? std::string("skipped: ") + v4SourceName + " -> " +
+                  (driverId_ == "ct" ? std::string("ct") : std::string("FF6")) +
+                  " needs no translation (PASS)"
         : targetIsSnesWriter
             ? std::string("skipped: SNES -> SNES keeps the source game's sample bank (") + driverId_ +
                   " -> " + snesOutputTarget + ")"
@@ -13137,10 +13165,9 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // A SNES WRITER TARGET IS MAPPED BY THE TARGET-BANK MODAL, NOT THE LEGACY FF7 TRANSLATION
   // MODAL (the user: "if I import an FF7 song into FF4, I expect the FF4 samples to be playing
   // as the output to be mapped to, NOT FF7"). The legacy modal writes FF7 program numbers; for
-  // an FF4/FF5/FF6 target the bank and its names are the target game's, so that modal is
+  // an FF4/FF5/FF6/ct target the bank and its names are the target game's, so that modal is
   // offered AFTER the import through `mapLoadedSongIntoOutputTarget`.
-  const bool targetIsSnesWriter = snesOutputTarget == "ff4" || snesOutputTarget == "ff5" ||
-                                  snesOutputTarget == "ff6";
+  const bool targetIsSnesWriter = akseq::config::isSnesWriterDriverId(snesOutputTarget);
   // RULE 1: a SNES source with a SNES target keeps the SOURCE game's sample set (the user's 2026-10-19
   // clarification). Measured before this: the FF4 Final Battle imported under an ff6 target reported "bank
   // in use: FF7 sample bank" instead of the FF4 bank the music was written for, and the target-bank modal
@@ -13903,7 +13930,7 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {
   // In a check run modals are suppressed, so the modal is constructed, its own suggestions plus one "Import
   // from input" are applied, and the result is the same kind of answer the buttons would return.
   {
-    const bool snesTarget = currentDriverId_ == "ff4" || currentDriverId_ == "ff5" || currentDriverId_ == "ff6";
+    const bool snesTarget = akseq::config::isSnesWriterDriverId(currentDriverId_);
     if (hasSong() && driverId_ == "ff7") {
       if (!snesTarget) {
         // THE CHANGE-DIALOG PATH. "ff4" is the target with a cartridge in this tree; its writer is registered,
@@ -14185,8 +14212,21 @@ MainWindow::SnesTargetBankChoice MainWindow::targetBankForMapping(const std::str
   SnesTargetBankChoice choice;
   const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(targetDriverId);
   choice.titleKey = driver != nullptr ? std::string(driver->title) : std::string("driver.unknown");
-  if (targetDriverId != "ff4" && targetDriverId != "ff5" && targetDriverId != "ff6") {
+  if (targetDriverId != "ff4" && targetDriverId != "ff5" && targetDriverId != "ff6" &&
+      targetDriverId != "ct") {
     choice.detail = "the target '" + targetDriverId + "' is not a SNES writer, so the FF7 catalogue is used";
+    return choice;
+  }
+  // THE CT TARGET'S CROSS-GAME BANK IS NOT BUILT YET (Phase 2), and saying so is the honest answer: its
+  // per-song sample slots come from the snapshots (docs/94 §2.5.1), so a target-bank mapping built from an
+  // address-order auto bank would list the wrong instruments. The same-game CT path needs no target-bank
+  // mapping at all (source == target), so nothing is lost by refusing this instead of offering a bank that
+  // would be a lie.
+  if (targetDriverId == "ct") {
+    choice.detail =
+        "the 'ct' (Chrono Trigger V4-CT) cross-game target bank is not implemented yet: its sample slots are "
+        "per-song snapshot state (docs/94 §2.5.1), so no address-order bank can stand in for them. A CT "
+        "SONG exporting to ct needs no mapping (source == target)";
     return choice;
   }
   // WHERE THE TARGET GAME'S DATA COMES FROM. FF4's cartridge is in the fixture set and is a real 1 MB image;
@@ -14350,7 +14390,17 @@ bool MainWindow::mapLoadedSongIntoOutputTarget(const char* reason, bool importSa
   // THE SESSION'S TARGET, which `applyOutputTarget`/`onDriverChange` is the one writer of. (The rule-based
   // resolution would answer the SONG's own game, which after an explicit Change is no longer the target.)
   const std::string target = currentDriverId_;
-  if (target == source || (target != "ff4" && target != "ff5" && target != "ff6")) {
+  if (target == "ct" && target != source) {
+    // THE CT CROSS-GAME TARGET BANK IS PHASE 2 (docs/94 §9). The modal's OUTPUT column must be the target
+    // driver's own samples, and CT's per-song sample slots are snapshot state that no address-order bank can
+    // stand in for; offering the FF7 catalogue here would be the "mapped into FF7 samples" defect again.
+    targetBankMappingSummary_ =
+        "not offered: the 'ct' target bank for a cross-game source is not implemented yet (V4-CT sample "
+        "slots are per-song snapshot state, docs/94 §2.5.1); a Chrono Trigger song exporting to ct needs no "
+        "mapping because source == target";
+    return false;
+  }
+  if (target == source || !akseq::config::isSnesWriterDriverId(target)) {
     targetBankMappingSummary_ =
         "not offered: source '" + source + "' and target '" + target + "' need no target-bank mapping";
     return false;
@@ -14558,10 +14608,10 @@ bool MainWindow::convertLoadedSongToTarget(const char* reason) {
   if (!hasSong()) return fail("no song is loaded");
   const std::string source = driverId_;
   const std::string target = currentDriverId_;
-  if (!isSnesWriterId(target)) {
+  if (!akseq::config::isSnesWriterDriverId(target)) {
     return fail("the target '" + target + "' is not a SNES writer, so there is nothing to convert for");
   }
-  if (isSnesWriterId(source)) {
+  if (akseq::config::isSnesWriterDriverId(source)) {
     // A SNES DOCUMENT ALREADY CARRIES ITS OWN SAMPLES and is handled by the source-preserving rule without
     // this path; asking it to "convert original" has no meaning and must not silently take this branch.
     return fail("the source is already a SNES document ('" + source + "'); its own bank is kept without a "
@@ -14689,16 +14739,102 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
     out.push_back("convert: FAIL - no song is loaded");
     return out;
   }
-  if (isSnesWriterId(driverId_)) {
-    out.push_back("convert: FAIL - the check needs a PlayStation source document, and '" + driverId_ +
-                  "' is a SNES one");
-    return out;
-  }
   std::error_code dirError;
   const std::filesystem::path dir = akseq::ui::songPath(outDir);
   std::filesystem::create_directories(dir, dirError);
   if (!std::filesystem::is_directory(dir, dirError)) {
     out.push_back("convert: FAIL - cannot create the output directory " + dir.string());
+    return out;
+  }
+  // ---- THE `ct` ROW: A CHRONO TRIGGER SONG EXPORTS WITH CT'S OWN DRIVER (docs/94 §9) ---------------
+  //
+  // A CT source needs no CONVERSION: the `ct` target is the same music system, so the check is the
+  // SAME-GAME write path — the loaded `.spc` is the driver base, the song is re-encoded in CT's V4-CT
+  // vocabulary, and the result must re-decode to the model the sequencer plays. That is the user's CT
+  // deliverable, and it is reachable from the shipped path (`--spc "CTSNES\\102 Chrono Trigger.spc"
+  // --selftest-convert`); the PS1 -> SNES rows below stay exactly as they were for PlayStation sources.
+  if (driverId_ == "ct") {
+    const QString stem = QFileInfo(songPath_).completeBaseName();
+    bool ok = true;
+    const std::string applied = setOutputDriverForCheck(QStringLiteral("ct"));
+    out.push_back(std::string("convert ct: driver in force=") + (applied == "ct" ? "1" : "0"));
+    if (applied != "ct") {
+      out.push_back("convert ct: FAIL - the ct driver could not be put in force");
+      ok = false;
+    }
+    const auto countTrackNotes = [](const akseq::codec::akao::Sequence& sequence, std::size_t track) {
+      if (track >= sequence.tracks.size()) return 0;
+      int notes = 0;
+      for (const auto& event : sequence.tracks[track].events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+      }
+      return notes;
+    };
+    const auto countNotes = [&countTrackNotes](const akseq::codec::akao::Sequence& sequence,
+                                               std::size_t maxTracks) {
+      int notes = 0;
+      for (std::size_t t = 0; t < std::min(maxTracks, sequence.tracks.size()); ++t) {
+        notes += countTrackNotes(sequence, t);
+      }
+      return notes;
+    };
+    const int modelNotes = countNotes(seq_, 8);
+    out.push_back("convert ct: source 'ct', " + std::to_string(seq_.tracks.size()) + " track(s), " +
+                  std::to_string(modelNotes) + " model note(s) in the first eight");
+    const std::filesystem::path spcPath = dir / (stem.toStdString() + "_ct.spc");
+    QString exportError;
+    if (!exportPsfWithOutputDriver(QStringLiteral("ct"), QString::fromStdString(spcPath.string()),
+                                   &exportError)) {
+      out.push_back("convert ct: FAIL - export: " + exportError.toStdString());
+      ok = false;
+    } else {
+      std::vector<std::uint8_t> bytes;
+      if (!akseq::play::readFileBytes(spcPath.string(), bytes) ||
+          bytes.size() != akseq::codec::snes::kSpcSnapshotSize) {
+        out.push_back("convert ct: FAIL - the written file is not a complete .spc");
+        ok = false;
+      } else {
+        auto snapshot = akseq::codec::snes::SpcSnapshot::fromBytes(bytes);
+        if (!snapshot.ok()) {
+          out.push_back("convert ct: FAIL - the written snapshot does not parse");
+          ok = false;
+        } else {
+          const auto probe = akseq::codec::snes::probeFf6SpcAram(snapshot.value.aram());
+          out.push_back("convert ct: wrote " + std::to_string(bytes.size()) + " byte(s); driver=" +
+                        (probe.isFf6 && probe.variant == akseq::codec::snes::Ff6Variant::ChronoTrigger
+                             ? "V4-CT"
+                             : "NOT V4-CT") +
+                        " pc=" + std::to_string(snapshot.value.pc()));
+          if (!probe.isFf6 || probe.variant != akseq::codec::snes::Ff6Variant::ChronoTrigger) {
+            out.push_back("convert ct: FAIL - the exported file does not run CT's V4-CT driver");
+            ok = false;
+          }
+          auto decoded = akseq::codec::snes::decodeFf6SpcToFf7(snapshot.value);
+          if (!decoded.ok()) {
+            out.push_back("convert ct: FAIL - the exported file does not decode: " +
+                          decoded.error.detail);
+            ok = false;
+          } else {
+            const int decodedNotes = countNotes(decoded.value, 8);
+            out.push_back("convert ct: exported spc re-decodes to " +
+                          std::to_string(decoded.value.tracks.size()) + " track(s) / " +
+                          std::to_string(decodedNotes) + " note(s); the sequencer plays " +
+                          std::to_string(modelNotes) + " note(s) in eight");
+            if (decoded.value.tracks.size() != seq_.tracks.size() || decodedNotes != modelNotes) {
+              out.push_back("convert ct: FAIL - the exported sequence is not the sequence the "
+                            "sequencer plays");
+              ok = false;
+            }
+          }
+        }
+      }
+    }
+    out.push_back(std::string("convert ct: same-game V4-CT export -> ") + (ok ? "PASS" : "FAIL"));
+    return out;
+  }
+  if (akseq::config::isSnesWriterDriverId(driverId_)) {
+    out.push_back("convert: FAIL - the check needs a PlayStation source document, and '" + driverId_ +
+                  "' is a SNES one");
     return out;
   }
   bool ok = true;
@@ -14909,7 +15045,7 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
             if (event.opcode == 0xC8 || event.opcode == 0xC9) countedLoop = true;
           }
         }
-        if (target == std::string("ff6") && countedLoop && reDecoded >= sequenced) {
+        if (isV4SnesWriterId(target) && countedLoop && reDecoded >= sequenced) {
           unrolled += " track " + std::to_string(t + 1) + " " + std::to_string(sequenced) + "->" +
                       std::to_string(reDecoded) + " (counted loop unrolled)";
           continue;
@@ -14920,7 +15056,7 @@ std::vector<std::string> MainWindow::convertSelfTest(const QString& outDir) {
         // file, and the re-decode carries FEWER notes on exactly those tracks - a named V1/V3 limitation, not
         // a sequence-stream defect. A cross-track destination (the defect this check exists for) would show
         // as MORE, which is still a failure.
-        if (target != std::string("ff6") && countedLoop && reDecoded <= sequenced) {
+        if (!isV4SnesWriterId(target) && countedLoop && reDecoded <= sequenced) {
           unrolled += " track " + std::to_string(t + 1) + " " + std::to_string(sequenced) + "->" +
                       std::to_string(reDecoded) + " (counted-loop passes not writable on " + target + ")";
           continue;
@@ -15964,7 +16100,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   if (isVisible()) {
     const std::string loadedSource = driverId_;
     const std::string loadedTarget = currentDriverId_;
-    if (loadedTarget != loadedSource && isSnesWriterId(loadedTarget) && !snesToSnes(loadedSource, loadedTarget)) {
+    if (loadedTarget != loadedSource && akseq::config::isSnesWriterDriverId(loadedTarget) && !snesToSnes(loadedSource, loadedTarget)) {
       mapLoadedSongIntoOutputTarget("load");
     }
   }

@@ -81,9 +81,13 @@ int main() {
   // TEN NOW (2026-10-20): the four PlayStation non-AKAO input systems were added and are `Current` because
   // this build imports and plays their retail corpora end to end (docs/100/101/102/103), and because
   // `runningDriver()` refuses a non-Current row, which would report the wrong hardware for a loaded song.
-  Check(currentCount == 10,
-        "ten drivers are marked Current: FF7, FF4, FF5, FF6, FF8, FF9 and the four PlayStation non-AKAO "
-        "sources (ff5psx, ff1psx, ff6psx, ctpsx)");
+  // ELEVEN NOW (2026-10-20, the CT round): `ct` is Chrono Trigger's V4-CT OUTPUT target (docs/94 §9). It is
+  // `Current` for the same reason ff4/ff5/ff6 are: the writer exists and a same-game CT `.spc` exports
+  // through it into a file that re-decodes 1:1 (tests/ct_spc_export.cpp). A `Future` row would make the
+  // Song List refuse to offer a target the build really writes.
+  Check(currentCount == 11,
+        "eleven drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9 and the four PlayStation "
+        "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx)");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff5psx")->status == DriverStatus::Current,
         "ff5psx is Current, because this build really does open FF5 PSX music");

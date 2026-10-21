@@ -171,6 +171,18 @@ base::Result<SpcExportResult> exportSnesSpc(std::string_view driverId,
   if (driverId == "ff4") return exportFf4Spc(sequence, base.value, options);
   if (driverId == "ff5") return exportFf5Spc(sequence, base.value, options);
   if (driverId == "ff6") return exportFf6Spc(sequence, base.value, options);
+  // CHRONO TRIGGER'S DRIVER IS THE SAME V4 WRITER, PARAMETERISED BY THE BASE'S VARIANT. The `ct` id is a
+  // distinct OUTPUT target (so a CT song defaults to its own driver and the Song List names it), but the
+  // encoder is the variant-aware `exportFf6Spc`: it probes this base and selects CT's command lengths, its
+  // `$0C08` song-reload start path and its start flags. A `ct` export therefore runs CT's unmodified driver.
+  // THE VARIANT IS REQUIRED HERE: a base that is not CT's own snapshot would silently boot another game's
+  // driver and misread CT's `$F9-$FD`, so the writer refuses it by name instead.
+  if (driverId == "ct") {
+    SpcExportOptions ctOptions = options;
+    ctOptions.requireVariant = true;
+    ctOptions.expectedVariant = Ff6Variant::ChronoTrigger;
+    return exportFf6Spc(sequence, base.value, ctOptions);
+  }
   return {SpcExportResult{},
           base::Error{base::Code::UnsupportedValue,
                       "no SPC encoder for output driver '" + std::string(driverId) + "'"}};

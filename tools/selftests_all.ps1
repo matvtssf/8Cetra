@@ -89,6 +89,12 @@ $cases = @(
   # calls, and each exported `.spc` is re-decoded: bank, sample manifest and sequence are asserted. It writes
   # one file per writer to `scratch/selftest-convert`.
   @{ flag = "selftest-convert";      args = @($psf);                                                    needs = "a song" },
+  # THE SAME-GAME CHRONO TRIGGER ROW: `--spc` a CT snapshot with the same flag, and the check exercises the
+  # `ct` OUTPUT target (docs/94 §9) instead of a PS1 conversion: the loaded snapshot is the driver base, the
+  # song is re-encoded in CT's V4-CT vocabulary, and the written file must re-decode to what the sequencer
+  # plays. It SKIPs when CTSNES/ is absent, like every fixture-backed row.
+  @{ flag = "selftest-convert";      args = @("--spc", (Join-Path $root "CTSNES\102 Chrono Trigger.spc"));
+     needs = "the CT snapshot"; needsPaths = @("CTSNES") },
   # THE HEX VIEWER (docs/89). Its two halves are the FF7 PSF fixture (loaded by the check itself) and one FF5
   # `.spc` chosen from FF5SNES — both directories are compiled into the app (`AKSEQ_FIXTURE_DIR` /
   # `AKSEQ_SPC_FIXTURE_DIR`), so the FOLDERS are what it needs.

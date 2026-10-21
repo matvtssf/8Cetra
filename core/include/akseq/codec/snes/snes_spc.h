@@ -36,6 +36,8 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+// The V4 variant enum: the `ct` output driver is the V4 writer bound to Chrono Trigger's rearranged copy.
+#include "akseq/codec/snes/akao_snes_v4.h"
 
 #include <array>
 #include <cstddef>
@@ -135,6 +137,25 @@ struct SpcExportOptions {
   // The base snapshot's title (`Options.title`) is the SONG title; this is the GAME name written to
   // the ID666 game field, when the caller has one. Empty keeps the base's.
   std::string gameTitle;
+
+  // WHICH V4 VARIANT THIS TARGET'S UNMODIFIED DRIVER MUST BE. The `ct` output driver writes for Chrono
+  // Trigger's rearranged V4-CT driver, so its base must be a CT snapshot: any other base would silently run
+  // the wrong game's driver (an FF6 base boots FF6's V4 and misreads CT's `$F9-$FD` command lengths). The
+  // writer refuses by name instead. `ff6` leaves this false and keeps its long-standing behaviour of
+  // accepting either V4 base, because writing a CT snapshot through the `ff6` id was the documented route
+  // before the `ct` target existed (docs/94 §6E).
+  bool requireVariant = false;
+  Ff6Variant expectedVariant = Ff6Variant::FinalFantasy6;
+
+  // IS THE BASE 8CETRA'S OWN SUPPLIED REFERENCE SNAPSHOT? `suppliedSnesExportBase(driverId)` hands the
+  // writer one complete unedited capture of the game, but it is ONE song's capture (the one with the largest
+  // usable song region). A same-game export whose base came from there is writing into a DIFFERENT song's
+  // driver state: the driver code, command tables and `$1F00` tuning page are global, but CT's `$1F80`
+  // per-program envelopes and `$F120` percussion kit are that capture's, not the exported song's. The
+  // writer keeps the base's tables (it does not fabricate pairs) and the report NAMES that fact instead of
+  // letting the file sound subtly wrong. The caller sets this by comparing the bytes it passed with
+  // `suppliedSnesExportBase` — the writer never opens a file or reaches into the driver registry.
+  bool baseIsSuppliedReference = false;
 };
 
 struct SpcExportResult {
@@ -144,6 +165,12 @@ struct SpcExportResult {
   int notesWritten = 0;
   // Every event the encoder wrote, counted so a caller can see the conversion happened.
   int eventsWritten = 0;
+  // THE SONG-REGION BUDGET, measured on the base: `regionBytesUsed` is the written track region's span and
+  // `regionBytesAvailable` is the base's usable capacity (its own span plus the free `$FF` fill before the
+  // snapshot's sample data). The export report prints them as used/available; a song that needs more than
+  // the capacity is refused by name in the encoder, never truncated (the user's memory constraint).
+  int regionBytesUsed = 0;
+  int regionBytesAvailable = 0;
   // The tracks beyond `maxTracks`, and the events the target vocabulary cannot carry. A non-empty
   // diagnostic set is normal for a conversion; silence about a loss is not (docs/84 Section 3).
   int droppedTracks = 0;

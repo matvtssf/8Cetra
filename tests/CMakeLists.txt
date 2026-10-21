@@ -1139,6 +1139,22 @@ target_compile_definitions(ff6_spc_export PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURC
 add_test(NAME ff6_spc_export COMMAND ff6_spc_export)
 set_tests_properties(ff6_spc_export PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE CT (V4-CT) OUTPUT DRIVER GATE (docs/94 section 9). The user's decision was to write Chrono Trigger
+# songs for CT's OWN unmodified driver (its pan effect, `$F120` kit, PWM instrument and `$1F00`/`$1F80`
+# tables exist only there), so the `ct` target is a first-class output driver: this gate exports a real CT
+# `.spc` through the registered driver into that same snapshot, re-decodes the exported bytes and compares
+# the model event for event, bounds the byte diff to the V4 header + song region, proves the driver image /
+# sample directory / `$1F00`/`$1F80`/`$F120` tables are the base's byte for byte, checks the used/available
+# memory report and its named refusal, and refuses an FF6 base by name. Fixture-gated: the same-game section
+# exits 3 (CTest SKIP) when CTSNES/ is absent; the supplied-base, registry, percussion, memory and
+# wrong-variant sections run with no fixture at all.
+add_executable(ct_spc_export ct_spc_export.cpp)
+target_link_libraries(ct_spc_export PRIVATE akseq_core)
+target_compile_options(ct_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ct_spc_export PRIVATE "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+add_test(NAME ct_spc_export COMMAND ct_spc_export)
+set_tests_properties(ct_spc_export PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE DRIVER-FIT GATE for FF4/FF5/FF6 PLAYBACK BAKING (docs/88 section 9). The user named FF7 999 Unused as the
 # conversion fixture and asked that a chosen SNES driver sound like that game: drums baked as sequences, slurs
 # as pitch shifts, legato dropped, tremolo as volume where the driver has no LFO, and FF4's ADSR folded to GAIN

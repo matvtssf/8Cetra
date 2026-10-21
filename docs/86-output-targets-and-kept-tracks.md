@@ -50,8 +50,15 @@ and the tests cannot each invent it:
 
 `core/src/driver/registry.cpp` implements it as "registered id match, else `outputs.front()`". Registration
 order **is** the catalogue order (`builtinOutputDrivers()` returns FF7 first), and `plugin_registry` asserts
-that order is the fallback rather than assuming it. So FF7 -> ff7, FF8 -> ff8, FF9 -> ff9, and
-FF1/FF2/FF3/FF4/FF5/FF6 (no writer yet) -> **ff7**, exactly as the user specified.
+that order is the fallback rather than assuming it. So FF7 -> ff7, FF8 -> ff8, FF9 -> ff9, FF4/FF5/FF6 -> their
+own writers, and FF1/FF2/FF3 (no writer yet) -> **ff7**, exactly as the user specified.
+
+**Chrono Trigger joins that rule one level down (2026-10-20, docs/94 §8).** CT's driver is a rearranged AKAO
+SNES V4 ("V4-CT"), so its songs keep arriving through the V4 import path, but the SESSION's source id is `ct`
+(the shell sets it from the probe's variant, not from a file extension) and `outputTargetForSource("ct")`
+resolves to the `ct` writer added under that id. An FF6 source keeps `ff6` and therefore keeps targeting FF6's
+driver — the rule itself is unchanged: an id match wins, then the configured preference, then the lowest
+target.
 
 `ui/shell.h` adds the session half:
 

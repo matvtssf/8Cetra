@@ -157,6 +157,27 @@ constexpr DriverInstrumentProfile kFf6 = makeProfile(
             baked("$DD AdsrAR"), baked("$DF AdsrSR"), unsupported(), unsupported(),
             baked("$DC ProgramChange per key record")});
 
+// ---- AKAO V4-CT: CHRONO TRIGGER'S REARRANGED V4 (docs/94) -------------------------------------------
+//
+// THE SAME S-DSP HARDWARE AND THE SAME COMMAND FAMILY AS FF6, so most rows are FF6's -- but the names here
+// are CT's own measured commands, and the two envelope commands that carry the audible shape are `$DD`
+// (attack rate) and `$E0` (sustain RATE; the driver's byte code masks five bits there, and this tree
+// corrected docs/49's swapped `$DF`/`$E0` reading after the user's register measurement).
+//
+// THE DRUM KeySplit ROW NAMES CT'S OWN KIT. `$FB`/`$FC` switch a track into the twelve-entry
+// `[SRCN, key, pan]` kit at ARAM `$F120`, and the driver applies each entry's sample, key bias and pan
+// itself (docs/94 section 6B, measured against the cartridge's 82 records). It reads as BAKED here because
+// only FF8/FF9 instrument records may claim NativeInstrumentData (see the assert below), while the CT
+// writer emits the kit as driver data rather than a per-note program change.
+constexpr DriverInstrumentProfile kCt = makeProfile(
+    "ct", false,
+    Methods{baked("$C4 Volume"), baked("$C6 Pan"), baked("$D4/$D5 EchoOn/Off"),
+            baked("$DD AdsrAttackRate"), baked("$E0 AdsrSustainRate"), unsupported(), unsupported(),
+            baked("$DC ProgramChange per region")},
+    Methods{baked("$C4 Volume"), baked("$C6 Pan"), baked("$D4/$D5 EchoOn/Off"),
+            baked("$DD AdsrAttackRate"), baked("$E0 AdsrSustainRate"), unsupported(), unsupported(),
+            baked("$FB/$FC kit + $F120 12-entry [SRCN,key,pan] table")});
+
 // ---- THE 2A03 LINE (FF1/FF2/FF3) --------------------------------------------------------------------
 //
 // Two squares, a triangle, a noise channel (and DPCM): no pan register and no echo unit anywhere in the
@@ -268,8 +289,8 @@ constexpr DriverInstrumentProfile kCtPsx = makeProfile(
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,   kFf1,    kFf2,
-                                                 kFf3,    kFf4,     kFf5,   kFf6,    kFf5Psx,
-                                                 kFf1Psx, kFf6Psx,  kCtPsx};
+                                                 kFf3,    kFf4,     kFf5,   kFf6,    kCt,
+                                                 kFf5Psx, kFf1Psx, kFf6Psx,  kCtPsx};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

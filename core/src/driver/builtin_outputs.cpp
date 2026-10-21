@@ -11,7 +11,8 @@
 // bytes — the same rule as FF8/FF9: never emit Square's driver, always build on the user's container.
 //
 // THE IDS ARE STABLE (docs/83 Section 2 rule 2) and are what the export dialog and the settings file
-// persist: "ff7", "ff8", "ff9", "ff4", "ff5", "ff6".
+// persist: "ff7", "ff8", "ff9", "ff4", "ff5", "ff6", and "ct" (Chrono Trigger's V4-CT target, added by the
+// CT round — an id is APPENDED, never renamed, which is why FF4/FF5/FF6 keep the ids they shipped with).
 #include "akseq/driver/registry.h"
 
 #include "akseq/codec/akao/akao_encode.h"
@@ -19,6 +20,7 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_v3_encode.h"
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/codec/snes/snes_export_base.h"  // which supplied base (if any) the caller handed us
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/ps1_sample_transcode.h"
 #include "akseq/play/snes_sample_transplant.h"
@@ -408,6 +410,18 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   codec::snes::SpcExportOptions options;
   options.title = request.title;
   options.programMap = request.programMap;
+  // DID THE CALLER HAND US 8CETRA'S OWN SUPPLIED REFERENCE SNAPSHOT? The shell falls back to
+  // `suppliedSnesExportBase(driverId)` when it has no better base; that image is ONE song's capture, so the
+  // driver tables that are per-song rather than global (CT's `$1F80` envelope pairs and `$F120` kit) are
+  // that capture's. The encoder cannot tell by itself where the bytes came from, so the driver — which
+  // knows both spans — answers, and the export report names the limitation instead of hiding it.
+  {
+    const std::span<const std::uint8_t> supplied =
+        codec::snes::suppliedSnesExportBase(driverId);
+    options.baseIsSuppliedReference =
+        !supplied.empty() && supplied.size() == request.driverBase.size() &&
+        std::equal(supplied.begin(), supplied.end(), request.driverBase.begin());
+  }
   // THE BASE THE WRITER GETS: the caller's own snapshot, byte for byte, unless a CROSS-SNES export has to carry
   // the SOURCE game's used samples into it (below).
   std::span<const std::uint8_t> baseForWriter = request.driverBase;
@@ -430,7 +444,10 @@ base::Result<OutputResult> encodeSnesSnapshotBody(const OutputRequest& request, 
   // below 0x40 select a resident boot sample" warning disappear; for FF5/FF6 the operand is the SRCN/slot, the
   // same number `sourceDirSlot` records.
   const auto isSnesDriverId = [](std::string_view id) {
-    return id == "ff4" || id == "ff5" || id == "ff6";
+    // "ct" IS THE FOURTH SNES WRITER ID: Chrono Trigger's V4-CT target. It shares the V4 encoder (and the
+    // S-DSP's eight voices / 64 KiB ARAM model) with FF6, and it must be named here so the cross-SNES and
+    // PS1 -> SNES sample routes recognise it as a Super Famicom target rather than treating it as a PSX one.
+    return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct";
   };
 
   // ---- PS1 -> SNES CONVERT: THE USED SOURCE SAMPLES, ENCODED AS BRR INTO THE TARGET SNAPSHOT --------------
@@ -735,12 +752,81 @@ class Ff6OutputDriver final : public OutputDriver {
   }
 };
 
+// =============================================================================
+// CHRONO TRIGGER (AKAO SNES V4-CT) — the V4 writer bound to CT's own unmodified driver
+// =============================================================================
+//
+// THE USER'S DECISION (2026-10-20): build a native CT output driver instead of writing CT songs through
+// FF6's driver. An exported `.spc` runs the game's own driver, so CT's native features only exist under CT's
+// V4-CT: its pan effect, the twelve-entry percussion kit at ARAM `$F120`, the driver-resident PWM instrument
+// 16, and the `$1F00`/`$1F80` per-program tuning/envelope tables (docs/94). Writing CT music through FF6's
+// driver would have to bake all of that into per-tick events, which is exactly the memory-heavy path the user
+// rejected ("it's better to have the native driver handle effects than bake them into the sequence due to
+// memory limits").
+//
+// THE ENCODER IS THE SAME VARIANT-AWARE V4 WRITER (`exportFf6Spc`): CT's driver is a rearranged copy of V4
+// (docs/94 §2), so the walk, the loop vocabulary and every effect command except `$F9-$FD` are shared. What
+// makes `ct` a separate OUTPUT target is (a) the Song List can name it Chrono Trigger rather than Final
+// Fantasy VI, (b) a CT source defaults to it, and (c) its base is REQUIRED to be a CT snapshot — the variant
+// guard in `exportSnesSpc` refuses an FF6 base by name, because a file written for the wrong driver would
+// boot it and misread CT's command lengths.
+class CtOutputDriver final : public OutputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "ct"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SnesV4;
+  }
+  // The S-DSP sounds eight voices, one per track; CT's driver is the same V4 family as FF6's (docs/77 §3.8).
+  [[nodiscard]] config::ChannelAllocation allocation() const noexcept override {
+    return config::ChannelAllocation::OneToOne;
+  }
+  [[nodiscard]] bool wantsDriverBase() const noexcept override { return true; }
+
+  [[nodiscard]] bool canEncode(const OutputRequest& request) const noexcept override {
+    if (!snesReadiness(request).ok) return false;
+    // A CT SONG READ FROM THE CARTRIDGE CANNOT BE WRITTEN YET, and the refusal is a fact about measured
+    // state rather than caution: the supplied CT base is ANOTHER song's snapshot, so the used samples must
+    // be transplanted from the cartridge into that base's sample window, and the V4-CT window is not
+    // measured. Writing it without the transplant would silently play the base song's samples (§9's rule:
+    // name the loss, never substitute).
+    if (isCtRomSource(request)) return false;
+    return true;
+  }
+
+  [[nodiscard]] base::Result<OutputResult> encode(const OutputRequest& request) const override {
+    if (isCtRomSource(request)) {
+      OutputResult result;
+      const std::string reason =
+          "ct output: a Chrono Trigger song read from the CARTRIDGE needs its own samples transplanted into "
+          "the supplied CT base snapshot (a different song of the game), and the V4-CT sample window for "
+          "that transplant is not measured yet, so this export would silently play the base song's samples. "
+          "Open the song from its Chrono Trigger .spc capture and export that instead: a snapshot IS its "
+          "song's own driver base, so its samples are already in place.";
+      result.report.diagnostics.push_back(reason);
+      return {.value = std::move(result),
+              .error = {.code = base::Code::UnsupportedValue, .detail = reason}};
+    }
+    return encodeSnesSnapshot(request, id(), OutputForm::SpcSnapshot);
+  }
+
+ private:
+  // A CT model whose samples came from the cartridge: the caller supplies the ROM as `sourceSampleImage`
+  // because the supplied CT base belongs to another song. (A `.spc` source supplies no image: the loaded
+  // snapshot is the song's own base and the writer copies it untouched.)
+  [[nodiscard]] static bool isCtRomSource(const OutputRequest& request) noexcept {
+    if (request.sourceDriverId != "ct" || request.sourceSampleImage.empty()) return false;
+    if (request.sourceSampleKind == "rom") return true;
+    return request.sourceSampleKind.empty() && request.sourceSampleImage.size() >= 0x100000u;
+  }
+};
+
 const Ff7OutputDriver kFf7Output;
 const Ff8OutputDriver kFf8Output;
 const Ff9OutputDriver kFf9Output;
 const Ff4OutputDriver kFf4Output;
 const Ff5OutputDriver kFf5Output;
 const Ff6OutputDriver kFf6Output;
+const CtOutputDriver kCtOutput;
 
 }  // namespace
 
@@ -749,9 +835,11 @@ std::span<const OutputDriver* const> builtinOutputDrivers() noexcept {
   // so FF1-FF3 (which have no writer) keep resolving to ff7 no matter how the list grows. FF4/FF5/FF6
   // now have their own writers, so an FF4/FF5/FF6 song targets its own game rather than the fallback —
   // which is the same rule the user gave for FF8/FF9 ("every game's driver set should target its
-  // corresponding output target if it exists").
+  // corresponding output target if it exists"). `ct` joins them for Chrono Trigger's rearranged V4-CT
+  // driver: a CT source id ``"ct"`` (the shell sets it from the probe's variant) targets it, and every
+  // other id keeps its existing resolution.
   static const OutputDriver* const kOutputs[] = {&kFf7Output, &kFf8Output, &kFf9Output,
-                                                 &kFf4Output, &kFf5Output, &kFf6Output};
+                                                 &kFf4Output, &kFf5Output, &kFf6Output, &kCtOutput};
   return kOutputs;
 }
 

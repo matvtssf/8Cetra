@@ -405,6 +405,20 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
      ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
 
+    // CHRONO TRIGGER RUNS A REARRANGED COPY OF THE SAME AKAO SNES V4 DRIVER ("V4-CT", docs/94), and its own
+    // output writer is now a first-class target rather than a second face of FF6's. The user's decision
+    // (2026-10-20) was explicit: a written `.spc` runs the game's own unmodified driver, so CT's native
+    // features — its pan effect, the twelve-entry `$F120` percussion kit, the driver-resident PWM instrument
+    // 16, the `$1F00`/`$1F80` per-program tables — only exist under CT's driver; FF6's driver cannot express
+    // them, and baking them into per-tick events is the memory-heavy path they rejected.
+    //
+    // IT IS A SEPARATE ROW, NOT A SECOND FF6 ENTRY, because the id is what the output registry resolves and
+    // what the Song List names: a CT source must say "Chrono Trigger (V4-CT)" and target CT, while an FF6
+    // source keeps its own row untouched. The hardware numbers are FF6's because the hardware is the same
+    // SPC700: eight voices, 64 KiB of ARAM, and eight tracks (the V4 header is eight pointers).
+    {"ct", "driver.title.ct", AkaoVersion::SnesV4, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {8, 64u * 1024u, 8}, false, false},
+
     // THE PLAYSTATION NON-AKAO INPUT SYSTEMS (2026-10-20, docs/100-105). These are SOURCES, not output
     // formats: there is no Sony-libsnd writer and no TOSE writer, and their imported songs are the
     // FF7-shaped model from the moment they land. They are `Current` because this build now imports and
@@ -479,6 +493,23 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   // constant checked by `driver_registry_checks` below, so reaching this line with a null means the
   // table was edited without the id, and that is a build-time mistake rather than a runtime one.
   return *found;
+}
+
+// =============================================================================
+// WHICH DRIVERS ARE THE SNES WRITER FAMILY
+// =============================================================================
+//
+// THE IDS THAT OWN AN AKAO SNES (.spc) OUTPUT WRITER: "ff4" (V1), "ff5" (V3), "ff6" (V4) and "ct"
+// (Chrono Trigger's rearranged V4-CT — docs/94). This predicate lives HERE, in the catalogue header, so the
+// registry, the shell and the tests ask one question instead of each spelling a four-way `id == ...` chain;
+// the shell's local predicate was the same list and drifted the moment `ct` was added (it compiled only
+// because the two lists happened to be edited in separate places).
+//
+// IT IS NOT `akaoVersionFamily(...) == Snes`: the version family says which HARDWARE a generation runs on, and
+// several drivers (the PlayStation rows like "ff5psx"/"ff6psx") are PlayStation systems whose SOURCE is a
+// SNES game — they must not be treated as SNES writers. The id is the writer's own identity.
+[[nodiscard]] constexpr bool isSnesWriterDriverId(std::string_view id) noexcept {
+  return id == "ff4" || id == "ff5" || id == "ff6" || id == "ct";
 }
 
 // The AKAO version's own name, for a provenance line in the UI. Untranslated, like an error code:

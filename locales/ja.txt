@@ -382,6 +382,10 @@ driver.title.ff3 = ファイナルファンタジー III
 driver.title.ff4 = ファイナルファンタジー IV
 driver.title.ff5 = ファイナルファンタジー V
 driver.title.ff6 = ファイナルファンタジー VI
+#. Chrono Trigger は同じ AKAO SNES V4 ドライバーの改変版 (V4-CT, docs/94) を使うため、独自の出力ターゲットを
+#. 持ちます。書き出した .spc はゲーム自身のドライバーで動くので、CT 固有のパン効果・打楽器キット・PWM 音源は
+#. CT のドライバーでしか鳴りません。
+driver.title.ct = クロノ・トリガー (V4-CT)
 driver.title.ff7 = ファイナルファンタジー VII
 driver.title.ff8 = ファイナルファンタジー VIII
 driver.title.ff9 = ファイナルファンタジー IX

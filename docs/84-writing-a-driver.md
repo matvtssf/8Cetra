@@ -97,6 +97,16 @@ class MyOutput final : public akseq::driver::OutputDriver {
 | `SequenceBlock` | a sequence block for the caller's host image | patches its own image (FF7) |
 | `Overlay` | a per-song overlay for a MiniPSF | writes a PSF with `_lib = libraryName` (FF8) |
 | `TextImage` | a full text image | writes a self-contained PSF (FF9) |
+| `SpcSnapshot` | a complete `.spc` file (header + 64 KiB ARAM + S-DSP registers) | writes the bytes as-is (FF4/FF5/FF6/**ct**) |
+
+The SPC writers (`ff4`, `ff5`, `ff6`, `ct`) are **data-only**: they copy the user's own unedited `.spc`
+snapshot wholesale — driver code, static tables, sample bank and directory, zero page — and replace only the
+song's own bytes, the pointers/start state it owns, the driver tables that belong to the written song, and the
+S-DSP echo registers (`docs/87`, `docs/94` §8). `ct` is Chrono Trigger's rearranged AKAO SNES V4 ("V4-CT"):
+the same encoder parameterised by the base snapshot's variant, with a **required** variant so an FF6 base is
+refused by name instead of booting the wrong driver. A driver of this shape must therefore report its base's
+usable song region (`SpcExportResult::regionBytesUsed` / `regionBytesAvailable`) and refuse a song that does
+not fit **by name** — never truncate one to fit (the user's memory constraint).
 
 `OutputResult::report` is **part of the contract, not a courtesy**. Every event class the writer handles
 is counted (`identity`, `relocated`, `converted`, `approximated`, `dropped`), each dropped class is named,

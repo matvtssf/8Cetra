@@ -571,6 +571,154 @@ int main() {
                 failures == 0 ? "PASS" : "FAIL");
   }
 
+  // ---- 5. THE V4-CT TARGET: ITS OWN COMMAND TABLE AND ITS PERCUSSION SWITCHES -----------------------
+  //
+  // The `ct` output driver writes for Chrono Trigger's rearranged V4-CT driver (docs/94 section 2). This
+  // section pins the ONE part of the format that differs from FF6 -- the command-length table at $F9..$FD --
+  // and proves the percussion pair is written ONLY for the CT target: `$FB`/`$FC` are CT's percussion
+  // switches, while FF6 gives those opcodes other meanings and its writer must never emit them (the
+  // writer's own `validateEncodedSong(layout, probe.variant)` enforces exactly that difference).
+  //
+  // FIXTURE-FREE: it uses 8Cetra's supplied CT and FF6 snapshots, so it runs wherever the build runs.
+  {
+    namespace snes = codec::snes;
+    const auto ff6Lengths = snes::ff6DocumentedCommandLengthsForVariant(snes::Ff6Variant::FinalFantasy6);
+    const auto ctLengths = snes::ff6DocumentedCommandLengthsForVariant(snes::Ff6Variant::ChronoTrigger);
+    check(ff6Lengths.size() == 60 && ctLengths.size() == 60,
+          "CT: the V4 command tables are 60 entries each (FF6 " + std::to_string(ff6Lengths.size()) +
+              ", CT " + std::to_string(ctLengths.size()) + ")");
+    std::vector<int> differing;
+    for (std::size_t i = 0; i < ff6Lengths.size() && i < ctLengths.size(); ++i) {
+      if (ff6Lengths[i] != ctLengths[i]) differing.push_back(static_cast<int>(i) + snes::kFf6FirstCommand);
+    }
+    // THE LENGTHS differ at FOUR entries, not five: `$FB` is length 0 in both tables (FF6's its own command,
+    // CT's PercussionOn), so only `$F9`/`$FA`/`$FC`/`$FD` change WIDTH. The five changed COMMANDS are what
+    // docs/94 §2.2 lists; `$FB`'s difference is its MEANING, which the next check pins by name.
+    const std::vector<int> expectedDiffering = {0xF9, 0xFA, 0xFC, 0xFD};
+    check(differing == expectedDiffering,
+          "CT: FF6's and CT's command-LENGTH tables differ at exactly $F9/$FA/$FC/$FD (got " +
+              std::to_string(differing.size()) + " differing entr(ies))");
+    // THE FIVE CHANGED COMMANDS, BY NAME: docs/94 §2.2's table, and the reason the decoder and this writer
+    // must select the variant's command meanings rather than FF6's.
+    std::vector<int> renamed;
+    for (int opcode = 0xF9; opcode <= 0xFD; ++opcode) {
+      const char* ff6Name = snes::ff6CommandNameForVariant(static_cast<std::uint8_t>(opcode),
+                                                            snes::Ff6Variant::FinalFantasy6);
+      const char* ctName = snes::ff6CommandNameForVariant(static_cast<std::uint8_t>(opcode),
+                                                          snes::Ff6Variant::ChronoTrigger);
+      if (std::strcmp(ff6Name != nullptr ? ff6Name : "", ctName != nullptr ? ctName : "") != 0) {
+        renamed.push_back(opcode);
+      }
+    }
+    const std::vector<int> expectedRenamed = {0xF9, 0xFA, 0xFB, 0xFC, 0xFD};
+    check(renamed == expectedRenamed,
+          "CT: exactly the five changed commands $F9-$FD are named differently (" +
+              std::to_string(renamed.size()) + " renamed)");
+    const auto lengthOf = [](std::span<const std::uint8_t> table, int opcode) {
+      return static_cast<int>(table[static_cast<std::size_t>(opcode - snes::kFf6FirstCommand)]);
+    };
+    // docs/94 section 2.2, the measured CT table: CpuControlledSetValue 1, CpuControlledJumpV2 3,
+    // PercussionOn 0, PercussionOff 0, VolumeAlt 1.
+    check(lengthOf(ctLengths, 0xF9) == 1 && lengthOf(ctLengths, 0xFA) == 3 &&
+              lengthOf(ctLengths, 0xFB) == 0 && lengthOf(ctLengths, 0xFC) == 0 &&
+              lengthOf(ctLengths, 0xFD) == 1,
+          "CT: the five changed commands' operand counts are the measured 1/3/0/0/1");
+    // A MODEL THAT SOUNDS THE KIT AND THEN RETURNS TO MELODIC: program 64+index is the converter's kit row
+    // convention (docs/94 section 6B), so the CT writer must turn it into $FB ... $FC and the FF6 writer
+    // must not emit either byte.
+    Sequence drumModel;
+    drumModel.tracks.resize(1);
+    {
+      codec::akao::Track& track = drumModel.tracks[0];
+      const auto pushProgram = [&track](std::int32_t tick, std::uint8_t program) {
+        codec::akao::Event event;
+        event.opcode = 0xA1;
+        event.category = akseq::codec::akao::Category::Control;
+        event.tick = tick;
+        event.operandBytes = 1;
+        event.raw = {program};
+        track.events.push_back(event);
+      };
+      const auto pushNote = [&track](std::int32_t tick, std::int32_t key) {
+        codec::akao::Event event;
+        event.opcode = 0x00;
+        event.category = akseq::codec::akao::Category::Note;
+        event.tick = tick;
+        event.deltaTime = 48;
+        event.duration = 46;
+        event.key = key;
+        track.events.push_back(event);
+      };
+      pushProgram(0, 32);
+      pushNote(0, 60);
+      pushProgram(48, 64);  // kit index 0
+      pushNote(48, 60);
+      pushProgram(96, 66);  // kit index 2
+      pushNote(96, 62);
+      pushProgram(144, 32);  // back to melodic: the writer must close percussion with $FC
+      pushNote(144, 64);
+      codec::akao::Event end;
+      end.opcode = 0xA0;
+      end.category = akseq::codec::akao::Category::End;
+      end.tick = 192;
+      track.events.push_back(end);
+    }
+    const std::span<const std::uint8_t> ctBase = snes::suppliedSnesExportBase("ct");
+    const std::span<const std::uint8_t> ff6Base = snes::suppliedSnesExportBase("ff6");
+    check(!ctBase.empty() && !ff6Base.empty(),
+          "CT: both supplied bases are available for the percussion comparison");
+    const auto ctWritten = snes::exportSnesSpc("ct", drumModel, ctBase, snes::SpcExportOptions{});
+    const auto ff6Written = snes::exportSnesSpc("ff6", drumModel, ff6Base, snes::SpcExportOptions{});
+    check(ctWritten.ok(), "CT: the kit model exports through the ct driver: " +
+                              (ctWritten.ok() ? std::string("ok") : ctWritten.error.detail));
+    check(ff6Written.ok(), "CT: the same model exports through the ff6 driver (control)");
+    if (ctWritten.ok() && ff6Written.ok()) {
+      const auto countInRegion = [](const std::vector<std::uint8_t>& bytes, std::uint8_t needle) {
+        const auto parsed = snes::SpcSnapshot::fromBytes(bytes);
+        if (!parsed.ok()) return -1;
+        const snes::Ff6AramProbe probe = snes::probeFf6SpcAram(parsed.value.aram());
+        if (!probe.isFf6) return -1;
+        const auto aram = parsed.value.aram();
+        int count = 0;
+        for (std::uint32_t at = probe.trackRegionAram;
+             at < static_cast<std::uint32_t>(probe.trackRegionAram) + probe.span; ++at) {
+          if (aram[at] == needle) ++count;
+        }
+        return count;
+      };
+      const int ctPercussionOn = countInRegion(ctWritten.value.spc, 0xFB);
+      const int ctPercussionOff = countInRegion(ctWritten.value.spc, 0xFC);
+      const int ff6PercussionOn = countInRegion(ff6Written.value.spc, 0xFB);
+      const int ff6PercussionOff = countInRegion(ff6Written.value.spc, 0xFC);
+      check(ctPercussionOn >= 1 && ctPercussionOff >= 1,
+            "CT: the ct stream opens and closes percussion with $FB/$FC (" +
+                std::to_string(ctPercussionOn) + "/" + std::to_string(ctPercussionOff) + ")");
+      check(ff6PercussionOn == 0 && ff6PercussionOff == 0,
+            "CT: the ff6 control stream never emits $FB/$FC (FF6 gives those opcodes other meanings)");
+      // AND THE FILE STILL READS BACK AS CT with the same kit hits.
+      const auto ctFile = snes::SpcSnapshot::fromBytes(ctWritten.value.spc);
+      check(ctFile.ok(), "CT: the exported file parses as a snapshot");
+      if (ctFile.ok()) {
+        const auto reread = snes::decodeFf6SpcToFf7(ctFile.value);
+        check(reread.ok(), "CT: the exported file re-decodes through the V4-CT reader");
+        if (reread.ok()) {
+          int drumNotes = 0;
+          for (const auto& track : reread.value.tracks) {
+            int program = -1;
+            for (const auto& event : track.events) {
+              if (event.opcode == 0xA1 && event.operandBytes >= 1) program = event.raw[0];
+              if (event.category == akseq::codec::akao::Category::Note && program >= 64 && program < 76) {
+                ++drumNotes;
+              }
+            }
+          }
+          check(drumNotes == 2, "CT: both kit notes survive as percussion on the re-read (" +
+                                    std::to_string(drumNotes) + ")");
+        }
+      }
+    }
+  }
+
   if (failures != 0) {
     std::printf("driver fit: %d check(s) FAILED\n", failures);
     return 1;
