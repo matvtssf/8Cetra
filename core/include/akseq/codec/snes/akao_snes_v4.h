@@ -186,6 +186,32 @@ static_assert(kFf6RomCommandLengths == 0x051E09, "the command-length table's der
 // `#$24`/`#$1c` as the ARAM base, so this is the driver's own number and not a choice of ours.
 inline constexpr std::uint16_t kFf6SongAramBase = 0x1C24;
 
+// =============================================================================================
+// THE V4 SONG-REGION VALIDITY RULE (item 2: the CT ROM's 13 non-song headers)
+// =============================================================================================
+//
+// A V4 song header describes a track REGION the driver copies into ARAM at `kFf6SongAramBase`, and the
+// format's own scan predicate is permissive enough to accept bytes that are not a song at all. MEASURED
+// on `CTSNES/Chrono Trigger (USA).sfc`: the scan finds 95 headers for 82 real songs. Index 0 and indices
+// 83..94 are false positives; the twelve in 83..94 have track-region spans of 49088..65532 bytes, from
+// an end address that wrapped below the region address, and opening one of them used to write the region
+// past the end of a 64 KiB ARAM image (STATUS_HEAP_CORRUPTION, exit 0xC0000374). The rule below is what
+// refuses them; `ff6RomSongRegionProblem` states it in one place, and `decodeFf6RomSong` turns it into a
+// named error BEFORE any byte is copied.
+//
+// IT IS NOT A LIST OF OFFSETS. Both bounds are measured properties of the format this build reads:
+//   * the ARAM capacity: the driver's own sequence-init routine puts the song at $1C24 in a 64 KiB ARAM,
+//     so no region longer than `kFf6SongRegionCapacity` can be a song it loads;
+//   * the plausibility bound: across the two verified V4 corpora this build decodes by ROM -- FF6's 77
+//     songs and Chrono Trigger's 82 -- the largest track region is 9248 bytes (FF6) and 4782 (CT). A
+//     region of 32 KiB or more is half the entire ARAM and 3.5x the largest real one; every one of the
+//     twelve CT false positives is at least 49088 bytes, so the bound refuses them by a wide margin and
+//     still leaves a real V4 image more than three times the headroom of the largest song known.
+// The third test is content rather than size: a region that overlaps the located driver image is the
+// driver's own code and tables, not song data.
+inline constexpr std::uint32_t kFf6SongRegionCapacity = 0x10000u - kFf6SongAramBase;  // 0xE3DC = 58332
+inline constexpr std::uint32_t kV4MaxTrackRegionSpan = 0x8000u;                        // 32768 bytes
+
 // The command space. `$00-$C3` is note/rest/tie; `$C4-$FF` is 60 commands.
 inline constexpr std::uint8_t kFf6NoteMaxOpcode = 0xC3;
 inline constexpr std::uint8_t kFf6FirstCommand = 0xC4;
@@ -544,6 +570,20 @@ struct Ff6AramImage {
 [[nodiscard]] base::Result<Ff6AramImage> buildFf6AramImage(
     std::span<const std::uint8_t> rom, const Ff6RomSong& song,
     std::uint32_t driverRomBase = kFf6DriverRomBase,
+    Ff6Variant variant = Ff6Variant::FinalFantasy6);
+
+// THE SONG-REGION VALIDITY RULE, in one function so the decode and any test state it the same way.
+//
+// Returns an EMPTY string when `song`'s track region is a region a V4 song can have, and otherwise one
+// sentence naming why it cannot be one. `decodeFf6RomSong` refuses such a header with `CorruptHeader`
+// and this sentence BEFORE it copies a byte -- the rule exists because the old copy was an out-of-bounds
+// write for exactly the shapes below (see the constants' comment for the measurements).
+//
+// `driverRomBase` is the located driver image (pass what the probe found); `kFf6DriverBaseUnknown` skips
+// the driver-overlap test, which is what the `.spc`/ARAM route does -- there the song region's address is
+// an ARAM address validated by `validateV4Song`, not a ROM range.
+[[nodiscard]] std::string ff6RomSongRegionProblem(
+    const Ff6RomSong& song, std::uint32_t driverRomBase = kFf6DriverBaseUnknown,
     Ff6Variant variant = Ff6Variant::FinalFantasy6);
 
 // --- decoding --------------------------------------------------------------------------------

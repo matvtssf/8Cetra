@@ -4,6 +4,7 @@
 #include "akseq/codec/snes/akao_snes_v4.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <set>
 
@@ -16,6 +17,17 @@ base::Result<T> failed(base::Code code, std::string detail) {
   r.error.code = code;
   r.error.detail = std::move(detail);
   return r;
+}
+
+// THE SIZE OF THE SPC700'S ADDRESS SPACE, which is the space the assembled ARAM image models.
+constexpr std::size_t kAramBytes = 0x10000;
+
+// A HEX ADDRESS for a refusal sentence. Local to the file so a message cannot drift from the value it
+// names at a call site.
+std::string hexAddress(std::uint32_t value) {
+  char buf[16];
+  std::snprintf(buf, sizeof buf, "%X", value);
+  return std::string(buf);
 }
 
 // The 14 ladder values, in INDEX order (docs/49 section 5). NOT sorted: `48` follows `64` and `36`
@@ -294,8 +306,26 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
         "window + track region address does not equal the track region's ROM offset");
   }
 
+  // THE SONG'S COPY INTO ARAM MUST FIT, and this is the guard that makes the rule above a bound rather
+  // than a promise. MEASURED BEFORE IT EXISTED: the CT cartridge's 12 mis-shaped headers have spans of
+  // 49088..65532 bytes, and the `memcpy` below wrote the region at `$1C24` inside a 64 KiB vector -- up to
+  // 7,200 bytes past the end of the allocation. `--snes-song 84 --report` exited 0xC0000374
+  // (STATUS_HEAP_CORRUPTION), or silently corrupted the heap and crashed later. A region longer than
+  // `kFf6SongRegionCapacity` cannot be copied into a 64 KiB ARAM image at all, so the decode must say so
+  // instead of writing it. This check is duplicated in `ff6RomSongRegionProblem` deliberately: that one
+  // refuses a ROM header with a caller-readable sentence, this one makes every other caller of the image
+  // builder (tests, tools, the `.spc` route) safe by construction.
+  if (static_cast<std::uint64_t>(kFf6SongAramBase) + song.span > kAramBytes) {
+    const std::uint64_t overflow = static_cast<std::uint64_t>(kFf6SongAramBase) + song.span - kAramBytes;
+    return failed<Ff6AramImage>(
+        base::Code::CorruptHeader,
+        "the song's track region (" + std::to_string(song.span) + " bytes) does not fit in the 64 KiB "
+        "ARAM image: the driver copies a region to $" + hexAddress(kFf6SongAramBase) +
+        " and this one would write " + std::to_string(overflow) + " byte(s) past the end of ARAM");
+  }
+
   Ff6AramImage image;
-  image.bytes.assign(0x10000, 0);
+  image.bytes.assign(kAramBytes, 0);
   // The driver's code and static tables, read from the cartridge's own copy — the SAME bytes the SPC700
   // executes, at the address it executes them from. Skipped when this image's driver was not located.
   if (haveDriver) {
@@ -316,6 +346,55 @@ base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
   base::Result<Ff6AramImage> out;
   out.value = std::move(image);
   return out;
+}
+
+// --- the song-region validity rule -------------------------------------------------------------
+
+std::string ff6RomSongRegionProblem(const Ff6RomSong& song, std::uint32_t driverRomBase,
+                                    Ff6Variant variant) {
+  const std::uint32_t span = song.span;
+  // 1. THE ARAM COPY CAPACITY. The driver's own sequence-init routine puts the region at $1C24, so this
+  //    is the exact room the format has -- not a chosen threshold. MEASURED: the twelve CT false
+  //    positives are 49088..65532 bytes, so nine of them overflow this by 5,850..7,200 bytes; the old
+  //    `memcpy` in `buildFf6AramImage` is what performed that out-of-bounds write.
+  if (span > kFf6SongRegionCapacity) {
+    return "its track region is " + std::to_string(span) +
+           " bytes, but the driver copies the region into a 64 KiB ARAM image at $" +
+           hexAddress(kFf6SongAramBase) + " and at most " + std::to_string(kFf6SongRegionCapacity) +
+           " bytes fit there, so " + std::to_string(span - kFf6SongRegionCapacity) +
+           " byte(s) would be written past the end of ARAM";
+  }
+  // 2. THE PLAUSIBILITY BOUND. A song region that occupies half the sound RAM cannot be a song the V4
+  //    driver plays; MEASURED, the largest region in the two verified corpora is FF6's 9,248 bytes and
+  //    CT's largest is 4,782. This is what refuses the three CT headers whose spans fit the ARAM copy but
+  //    are still 49,088..57,028 bytes (indices 86, 90, 92): without it they would decode as silent wrong
+  //    music instead of failing.
+  if (span > kV4MaxTrackRegionSpan) {
+    return "its track region is " + std::to_string(span) +
+           " bytes, larger than the " + std::to_string(kV4MaxTrackRegionSpan) +
+           "-byte maximum this build accepts for a V4 track region (the largest measured V4 song region "
+           "is 9248 bytes, in FF6's table; Chrono Trigger's largest is 4782), so it cannot be a song's "
+           "track data";
+  }
+  // 3. THE REGION MUST NOT BE THE DRIVER'S OWN BYTES. A region that overlaps the driver image located in
+  //    this image is code and static tables, not song data. Skipped when no driver was located (the
+  //    `.spc`/ARAM route passes `kFf6DriverBaseUnknown`; there the region address was checked as an ARAM
+  //    address by `validateV4Song`).
+  if (driverRomBase != kFf6DriverBaseUnknown) {
+    const std::uint32_t driverImageBytes =
+        variant == Ff6Variant::ChronoTrigger ? kCtDriverImageBytes : kFf6DriverImageBytes;
+    const std::uint64_t regionStart = song.romTrackRegion;
+    const std::uint64_t regionEnd = regionStart + span;
+    const std::uint64_t driverStart = driverRomBase;
+    const std::uint64_t driverEnd = driverStart + driverImageBytes;
+    if (regionStart < driverEnd && driverStart < regionEnd) {
+      return "its ROM range 0x" + hexAddress(song.romTrackRegion) + "..0x" +
+             hexAddress(static_cast<std::uint32_t>(regionEnd)) + " overlaps the V4 driver image at ROM 0x" +
+             hexAddress(driverRomBase) + "..0x" + hexAddress(static_cast<std::uint32_t>(driverEnd)) +
+             ": those bytes are the driver's code and static tables, not a song region";
+    }
+  }
+  return {};
 }
 
 // --- the walk ---------------------------------------------------------------------------------
@@ -388,6 +467,24 @@ void addDiagnostic(Ff6Song& song, std::string text) {
 
 base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const Ff6RomSong& song,
                                       const Ff6DecodeOptions& options, std::uint32_t driverRomBase) {
+  // THE SONG-REGION VALIDITY RULE, BEFORE ANY BYTE IS COPIED. A header the format's permissive scan
+  // predicate accepted is not necessarily a song; the CT cartridge's indices 83..94 are the measured
+  // example, and this refusal is what makes opening one a NAMED error (exit code 1, the UI's
+  // "could not open" sentence) instead of the heap corruption the ARAM copy performed before this rule.
+  //
+  // APPLIED ONLY TO A ROM DECODE. A caller that passed `kFf6DriverBaseUnknown` is the `.spc`/ARAM route
+  // (`decodeFf6AramSongToFf7`), whose "ROM" is a synthetic view of a snapshot's ARAM: there the region's
+  // address is an ARAM address that `validateV4Song` already checked, and the driver-overlap test below
+  // would be comparing a synthetic offset with a base that does not exist. The ARAM route is still
+  // protected from the copy overflow by the capacity guard inside `buildFf6AramImage`.
+  if (driverRomBase != kFf6DriverBaseUnknown) {
+    const std::string problem = ff6RomSongRegionProblem(song, driverRomBase, options.variant);
+    if (!problem.empty()) {
+      return failed<Ff6Song>(base::Code::CorruptHeader,
+                             "the V4 header at ROM 0x" + hexAddress(song.romHeader) +
+                                 " is not a song region: " + problem);
+    }
+  }
   auto imageResult = buildFf6AramImage(rom, song, driverRomBase, options.variant);
   if (!imageResult.ok()) {
     return failed<Ff6Song>(imageResult.error.code, imageResult.error.detail);
