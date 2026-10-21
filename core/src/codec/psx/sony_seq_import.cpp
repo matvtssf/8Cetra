@@ -1719,29 +1719,34 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
             info.carryFraction[i] = sumY / n;
           }
         }
-        // The wave form from the raw levels inside the stretch.
-        std::vector<long long> levels;
-        for (std::size_t i = stretch.first; i <= stretch.last; ++i) {
-          levels.push_back(std::llround(fractions[i] * 1000.0));
-        }
-        std::sort(levels.begin(), levels.end());
-        levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
-        std::vector<long long> stepSizes;
-        for (std::size_t i = stretch.first + 1; i <= stretch.last; ++i) {
-          const double a = fractions[i - 1];
-          const double b = fractions[i];
-          if (std::abs(b - a) > kReverseDeadband) {
-            stepSizes.push_back(std::llround(std::abs(b - a) * 1000.0));
+        // The wave form. A streamed SQUARE vibrato alternates between two register levels with
+        // one event per leg; a TRIANGLE ramps through intermediate levels with several events per
+        // leg. The measured FF5 PSX vibrato (Silent Beyond's flute, oracle log 4:38-5:27) dithers
+        // two levels ~110 ms apart, so the leg length is what identifies it - a raw-sample histogram
+        // also contains the ramp/centre values and used to read the square as a triangle (wrong rate
+        // law, wrong depth).
+        std::vector<int> legLengths;
+        std::vector<long long> intermediateSteps;
+        for (std::size_t k = 1; k < reversalIndices.size(); ++k) {
+          const std::size_t a = reversalIndices[k - 1];
+          const std::size_t b = reversalIndices[k];
+          if (b < stretch.first || a > stretch.last) continue;
+          legLengths.push_back(static_cast<int>(b - a));
+          for (std::size_t i = a + 1; i <= b; ++i) {
+            const double delta = std::abs(fractions[i] - fractions[i - 1]);
+            if (delta > kReverseDeadband) intermediateSteps.push_back(std::llround(delta * 1000.0));
           }
         }
-        std::sort(stepSizes.begin(), stepSizes.end());
-        stepSizes.erase(std::unique(stepSizes.begin(), stepSizes.end()), stepSizes.end());
-        if (levels.size() <= 2) {
+        std::sort(legLengths.begin(), legLengths.end());
+        const int medianLegLength =
+            legLengths.empty() ? 1 : legLengths[legLengths.size() / 2];
+        if (medianLegLength <= 1) {
           stretch.shape = 1;  // square: LFO_FORM_01 is +full/-full (loop length 2)
-        } else if (stepSizes.size() <= 2) {
-          stretch.shape = 9;  // triangle: LFO_FORM_09 (loop length 16)
         } else {
-          stretch.shape = 6;  // sine: LFO_FORM_06 (loop length 39)
+          std::sort(intermediateSteps.begin(), intermediateSteps.end());
+          intermediateSteps.erase(std::unique(intermediateSteps.begin(), intermediateSteps.end()),
+                                  intermediateSteps.end());
+          stretch.shape = intermediateSteps.size() <= 2 ? 9 : 6;  // triangle : sine
         }
       }
       // Drop stretches that are not a real vibrato.

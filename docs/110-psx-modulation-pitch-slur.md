@@ -279,3 +279,30 @@ PitchSlide/Tuning steps on the slur; tracks 6/7 (the "strings" of the 3:46.87-3:
 A4 staircase. 103 still arms 31 B4/B5 arms (29 triangle, 2 square) and its rendered vibrato check passes.
 
 * 2026-10-20 — round 5b: stretch-based delayed vibrato; docs/110 §9.2, tests extended for the flute arm delay.
+
+### 9.3 Measured against the retail driver (oracle log 4:38-5:27)
+
+The user loaded the real song in the PSF-SPU-Player and asked for a full register log of model **4:38-5:27**,
+warning that the driver is a dynamic priority voice system (tracks are not channels). Captured through the MCP
+oracle (headless, same emulator core) into
+`scratch/psxfix/218_438_527_writes.json`: **30,131 register writes** for trace 289.8-341.2 s, which is model
+4:38-5:27 (trace = 0.404 + model x 62.5/60). The log has every PITCH, KEYON/KEYOFF, VOLL/VOLR, SSA, ADSR and
+mask write with voice and sample position.
+
+The flute's vibrato (the voice that performs the slur into the held high note) measures as:
+
+* **two register levels ~110 ms apart** - a streamed SQUARE, not a triangle (the leg length is one event);
+* cycle ~220 ms, i.e. **~4.5 Hz**;
+* peak-to-peak ~20 cents (alternation 8162 <-> 8259 register units);
+* it starts **right after the slur reaches the top** and holds for ~2.5 s;
+* the slur into the note itself is a 4-step ramp over ~0.16 s.
+
+That settles the wave form: two-level alternation must select LFO_FORM_01 (square, loop length 2), and the rate
+operand must be derived through that 2-entry loop. The importer now does exactly that (the shape decision uses the
+median LEG LENGTH of the stretch: one event per leg = square, several events per leg = triangle/sine). Measured
+after the change: the Silent Beyond flute arms `shape=1, rate=28`, which the Player's law turns into 4.35 Hz -
+the source's own rate - with the delay preserved.
+
+* 2026-10-20 - round 5c: square detection from leg length (the oracle's two-level streamed vibrato); 103 Four
+  Valiant Hearts also reads square now (its stream is two-level), its rendered swing test still passes. Docs
+  §9.3, tests updated (247 checks, 0 failures).

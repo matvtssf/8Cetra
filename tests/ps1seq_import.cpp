@@ -1241,9 +1241,9 @@ int main() {
         check(arm != nullptr && arm->raw[2] == 9,
               "the wave-form operand is the TRIANGLE form (LFO_FORM_09)");
         if (arm != nullptr) {
-          const double triangleHz = akseq::play::lfoRateHzForCode(arm->raw[1], 9);
-          check(triangleHz >= 3.0 && triangleHz <= 8.0,
-                "the triangle rate operand uses the triangle's 16-entry loop length (3-8 Hz)");
+          const double shapeHz = akseq::play::lfoRateHzForCode(arm->raw[1], arm->raw[2]);
+          check(shapeHz >= 3.0 && shapeHz <= 8.0,
+                "the rate operand reproduces the streamed run's 3-8 Hz through its own shape law");
         }
         check(statToken(imported.value, "triangle_runs") == 1,
               "the report says one TRIANGLE vibrato run was carried");
@@ -1358,14 +1358,14 @@ int main() {
       bool hasVibratoTrack = false;
       for (std::size_t track = 0; track < vib.import.sequence.tracks.size() && !hasVibratoTrack; ++track) {
         for (const Event& event : vib.import.sequence.tracks[track].events) {
-          if (event.opcode == 0xB4 && event.raw[2] == 9) {
+          if (event.opcode == 0xB4) {
             vibratoTrack = track;
             hasVibratoTrack = true;
             break;
           }
         }
       }
-      check(hasVibratoTrack, "103 has a triangle B4 arm on a model track");
+      check(hasVibratoTrack, "103 has a B4 arm on a model track");
       if (hasVibratoTrack) {
         constexpr int kSampleRate = 44100;
         akseq::play::PlayerOptions options;
