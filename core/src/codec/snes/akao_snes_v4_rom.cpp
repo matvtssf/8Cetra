@@ -29,6 +29,8 @@
 // table, never by the image's name.
 
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the per-song $1F80 pairs for the ROM route
+#include "akseq/codec/snes/akao_snes_v4_convert.h"        // Ff6ConvertOptions::ctSlotEnvelopes
 
 #include <algorithm>
 #include <array>
@@ -346,10 +348,40 @@ base::Result<akseq::codec::akao::Sequence> decodeFf6RomSongToFf7(
   //
   // A CT SONG HAS NO ROW IN THAT TABLE. `kFf6SlotMap` is FF6's per-song sample-slot table, measured from
   // FF6's cartridges; an index into it would name an FF6 song's slots for a Chrono Trigger song. The
-  // converter treats -1 as "no per-song envelope" -- CT's per-program envelopes are runtime state anyway
-  // -- so the variant clears it rather than borrowing FF6's.
+  // converter treats -1 as "no per-song envelope" -- so the variant clears it rather than borrowing FF6's.
   effective.songOrdinal = probe.variant == Ff6Variant::ChronoTrigger ? -1 : static_cast<int>(songIndex);
-  return convertFf6SongToFf7(decoded.value, effective);
+  // ---- AND FOR CHRONO TRIGGER, THE CARTRIDGE'S PER-PROGRAM ENVELOPE PAIRS --------------------------
+  //
+  // The pair per program (ARAM `$1F80 + 2*program` in the song's canonical capture) is the envelope the
+  // hardware started the note with, and the `.spc` route reads it from the snapshot it loaded. This route
+  // has no ARAM, so the pairs are baked per ROM song by `tools/make_ct_slot_adsr.py` from the same
+  // canonical-capture join the slot map uses; without them every ROM-route CT note kept the bank's neutral
+  // `$FF/$E0` -- sustain rate 0, hold for ever -- which is the reported "missing ADSR". The converter's
+  // `$DC`/`$E1` branches turn each pair into the full 0xAD/0xAE/0xAF/0xB1/0xB2 + mode set.
+  std::size_t ctSlotEnvelopes = 0;
+  if (probe.variant == Ff6Variant::ChronoTrigger) {
+    const int romSong = static_cast<int>(songIndex);
+    for (std::size_t slot = 0; slot < effective.ctSlotEnvelopes.size(); ++slot) {
+      std::uint8_t adsr1 = 0;
+      std::uint8_t adsr2 = 0;
+      if (!ctRomSlotAdsrFor(romSong, static_cast<int>(slot), &adsr1, &adsr2)) continue;
+      effective.ctSlotEnvelopes[slot].adsr1 = adsr1;
+      effective.ctSlotEnvelopes[slot].adsr2 = adsr2;
+      effective.ctSlotEnvelopes[slot].present = true;
+      ++ctSlotEnvelopes;
+    }
+  }
+  auto converted = convertFf6SongToFf7(decoded.value, effective);
+  if (converted.ok() && probe.variant == Ff6Variant::ChronoTrigger) {
+    converted.value.diagnostics.push_back(
+        "CT ROM envelope table: " + std::to_string(ctSlotEnvelopes) +
+        " program slot(s) for ROM song " + std::to_string(songIndex) +
+        " carry the cartridge's own (ADSR1, ADSR2) pair, baked from the song's canonical capture's "
+        "ARAM $1F80; each $DC/$E1 for such a program emits the full envelope set through the docs/46 "
+        "tables, and the seven 999 ambient captures whose page is filler emit nothing (the bank row's "
+        "envelope stands)");
+  }
+  return converted;
 }
 
 }  // namespace akseq::codec::snes

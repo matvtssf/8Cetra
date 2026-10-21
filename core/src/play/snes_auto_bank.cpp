@@ -61,7 +61,9 @@
 #include "akseq/codec/snes/ct_sample_names.h"  // the user's CT names, joined on the BRR content hash
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the snapshots' recorded per-song DIR slot plans
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the matched snapshot's name, for the report line
+#include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the per-song $1F80 pairs for the ROM slot bank
 #include "akseq/codec/snes/ff6_spc_encode.h"  // probeFf6SpcAram: the snapshot's variant + per-slot tuning table
+#include "akseq/codec/snes/akao_snes_v4_convert.h"  // ff6CtSlotEnvelopePresent: CT's per-program envelope rule
 #include "akseq/codec/snes/akao_snes_v4_rom.h"  // probeFf6Rom: is this image Chrono Trigger's V4-CT?
 #include "akseq/codec/snes/snes_sample_names_generated.h"
 #include "akseq/codec/snes/snes_spc.h"
@@ -1137,6 +1139,9 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   // Chrono Trigger's at $1F00 are both read by the same finder (the loader shapes differ only in their
   // destinations), so the same law applies to both variants.
   const std::uint32_t tuningAt = probe.tuningTableAram;
+  // AND THE PER-PROGRAM ENVELOPE PAGE the same instrument loader names (FF6 `$1A80`, CT `$1F80`), for the
+  // variant whose cartridge envelope this builder can state. See the row loop below.
+  const std::uint32_t adsrAt = probe.adsrTableAram;
   const std::span<const std::uint8_t> aram = parsed.value.aram();
 
   AkaoBank bank;
@@ -1146,6 +1151,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
   std::size_t tuned = 0;
   std::size_t untuned = 0;
   std::size_t namedRows = 0;
+  std::size_t envelopeRows = 0;
   for (const Piece& piece : pieces) {
     AkaoArticulation art = source->articulations[piece.articulation];
     const std::uint32_t loopOffset = art.spuLoop >= art.spuStart ? art.spuLoop - art.spuStart : 0;
@@ -1180,6 +1186,31 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
       }
     } else {
       ++untuned;
+    }
+    // ---- THE CARTRIDGE'S OWN ENVELOPE FOR THIS SLOT (Chrono Trigger) --------------------------------
+    //
+    // THE PLACE THE `--report` SENTENCE WAS WRONG. A row's `adsrFields` are what the Player copies into a
+    // track's envelope at every program change (`player.cpp`, `CueKind::Program`: "a program change resets
+    // the track's envelope to the new articulation's own fields"), so a CT row left at the neutral pair
+    // gave every note instant attack and sustain rate 0 = hold for ever: the reported "missing ADSR". The
+    // cartridge's pair per program is at ARAM `$1F80 + 2*program` (the driver's instrument loader names the
+    // page; `probe.adsrTableAram`), and MEASURED over the 92 snapshots the song's programs (32+) carry real
+    // per-song pairs -- Memories of Green 33 = $FF/$EE, Corridors 32 = $FF/$EE and 35 = $FF/$F0, Ruined
+    // World 33 = $FF/$EA, Fanfare 1 34 = $FF/$EC, Peaceful Days 33 = $FF/$ED, song 24 slot 32 = $FE/$E0.
+    // A slot holding 00/00, FF/FF or the repeated C2/1F pointer filler has no envelope and keeps the row's
+    // own (the old behaviour), which is the honest answer for the seven 999 captures whose page is filler.
+    if (adsrAt != 0 && probe.variant == snes::Ff6Variant::ChronoTrigger &&
+        static_cast<std::uint32_t>(adsrAt) + 2u * static_cast<std::uint32_t>(piece.slot) + 2u <=
+            aram.size()) {
+      const std::uint32_t at =
+          static_cast<std::uint32_t>(adsrAt) + 2u * static_cast<std::uint32_t>(piece.slot);
+      const std::uint8_t adsr1 = aram[at];
+      const std::uint8_t adsr2 = aram[at + 1u];
+      if (snes::ff6CtSlotEnvelopePresent(adsr1, adsr2)) {
+        art.adsrFields = akaoSnesEnvelopeFor(adsr1, adsr2);
+        art.adsr = adsrFromFields(art.adsrFields.data());
+        ++envelopeRows;
+      }
     }
     bank.articulations.push_back(art);
     // THE USER'S CT NAME, joined on the BRR content hash of the snapshot's own payload for this row. An
@@ -1273,6 +1304,25 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
 
   if (detail != nullptr) {
     char line[1600];
+    // THE ENVELOPE SENTENCE, REWRITTEN FOR THE VARIANT. It used to say "the ADSR envelope is still the AKAO
+    // family default $FF/$E0 (per-program envelopes are runtime state)" for EVERY snapshot; for Chrono
+    // Trigger that was false once the row loop above started reading the cartridge's own page, and it is the
+    // sentence the user's "some songs are missing adsr" report was pointing at. A CT song now states how many
+    // rows carry the cartridge's pair and how many do not (the seven 999 captures whose page is filler).
+    char envelopeNote[320];
+    if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
+      std::snprintf(envelopeNote, sizeof envelopeNote,
+                    "%zu row(s) take the cartridge's own per-program envelope from ARAM $%04X (the ADSR1/"
+                    "ADSR2 pair through docs/46's tables; a program change resets the track envelope to it), "
+                    "%zu row(s) keep the bank default because their slot holds no pair (00/00, FF/FF or the "
+                    "C2/1F pointer filler)",
+                    envelopeRows, static_cast<unsigned>(adsrAt),
+                    bank.articulations.size() - envelopeRows);
+    } else {
+      std::snprintf(envelopeNote, sizeof envelopeNote,
+                    "the ADSR envelope is still the AKAO family default $FF/$E0 (per-program envelopes are "
+                    "runtime state)");
+    }
     std::snprintf(line, sizeof line,
                   "slot bank: %zu articulation(s) for SRCN slot(s) %d..%d, built from the snapshot's own "
                   "DSP sample directory; PROGRAM == SLOT, so the sequence's $DC operand addresses exactly "
@@ -1284,12 +1334,11 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                   "%d with %zu synthesis frame(s) for the Player (exports keep the captured pulse); %zu "
                   "drum row(s) + %zu silent row from the snapshot's live percussion table at ARAM $F120 "
                   "(PROGRAM 64+drum index, the entry's own key and pan; %zu hole index/indices map there); "
-                  "the ADSR envelope is still the AKAO family default $FF/$E0 (per-program envelopes are "
-                  "runtime state)",
+                  "%s",
                   bank.articulations.size(), pieces.front().slot, pieces.back().slot, tuned,
                   static_cast<unsigned>(tuningAt), untuned, namedRows,
                   static_cast<std::size_t>(pwmRow ? 1 : 0), pwmRow ? 16 : -1, pwmFrames, drums.rows,
-                  static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes);
+                  static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes, envelopeNote);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
@@ -1371,6 +1420,8 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   std::size_t untuned = 0;
   std::size_t namedRows = 0;
   std::size_t residentRows = 0;
+  // Rows whose envelope came from the cartridge's own per-program table rather than the neutral default.
+  std::size_t envelopeRows = 0;
   for (std::size_t i = first; i < first + count; ++i) {
     const snes::CtRomSlotSample& entry = entries[i];
     if (static_cast<std::uint64_t>(entry.romOffset) + entry.brrBytes > rom.size() || entry.brrBytes == 0) {
@@ -1440,6 +1491,21 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
     art.adsrFields = neutral;
     art.adsr = adsrFromFields(neutral.data());
+    // ---- THE CARTRIDGE'S OWN ENVELOPE FOR THIS SLOT (Chrono Trigger) --------------------------------
+    //
+    // The pair per program is baked per ROM song (`ct_rom_slot_adsr_generated.h`, generated from the
+    // song's canonical capture's ARAM `$1F80 + 2*program`), and it is the envelope the driver loaded at
+    // note start. Without it every ROM-route CT row carried FF4's GAIN-declick descriptor -- exactly the
+    // "missing ADSR" the user reported -- because the neutral above is FF4's fields, not the S-DSP's
+    // `$FF/$E0` pair. A slot the page carries no pair for (00/00, FF/FF or the C2/1F pointer filler)
+    // keeps the neutral row, which is the honest answer for the seven filler-page captures.
+    std::uint8_t ctAdsr1 = 0;
+    std::uint8_t ctAdsr2 = 0;
+    if (snes::ctRomSlotAdsrFor(songIndex, static_cast<int>(entry.slot), &ctAdsr1, &ctAdsr2)) {
+      art.adsrFields = akaoSnesEnvelopeFor(ctAdsr1, ctAdsr2);
+      art.adsr = adsrFromFields(art.adsrFields.data());
+      ++envelopeRows;
+    }
     // THE TUNING LAW IS THE FORMAT'S, and the rate/loop correction is folded in exactly as the `.spc` slot
     // bank does it: the snapshot's word names a coarse unity key plus its fraction; `rateTuningShift` is the
     // rate the sample was stored at and the loop solve's cents are added on top.
@@ -1525,6 +1591,17 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   if (detail != nullptr) {
     char line[1600];
     const char* snapshot = snes::ctRomSongSnapshot(songIndex);
+    // THE ENVELOPE SENTENCE. This used to end every CT ROM report with "the ADSR envelope is the AKAO
+    // family default $FF/$E0", which was the bug in prose: the cartridge's per-program pairs are baked
+    // (`ct_rom_slot_adsr_generated.h`) and now land on the rows, so the report states how many rows carry
+    // them and how many do not (the seven filler-page captures).
+    char envelopeNote[320];
+    std::snprintf(envelopeNote, sizeof envelopeNote,
+                  "%zu row(s) take the cartridge's own per-program envelope from the song's canonical "
+                  "capture's ARAM $1F80 (the ADSR1/ADSR2 pair through docs/46's tables, baked per ROM song; "
+                  "a program change resets the track envelope to it), %zu row(s) keep the FF4 GAIN-declick "
+                  "default because that slot's page holds no pair (00/00, FF/FF or the C2/1F pointer filler)",
+                  envelopeRows, bank.articulations.size() - envelopeRows);
     // 13 RECORDED INTERIOR LOOPS for song 24 is 12 sample rows plus the PWM row's own loop at byte 9, so
     // the count the report states is the total a reader can compare with the `.spc` route's 13.
     const std::size_t recordedLoops = loopedRows + (pwmRow ? 1u : 0u);
@@ -1539,13 +1616,13 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
         "floor (both routes drop those); %zu PWM row(s): instrument 16's driver-resident pulse is row 16 "
         "with %zu synthesis frame(s) for the Player; %zu drum row(s) + %zu silent row from the cartridge's "
         "percussion record array (ROM 0x71871 + 36*song; PROGRAM 64+drum index, the entry's own key and "
-        "pan; %zu hole index/indices map there)%s%s; the ADSR envelope is the AKAO family default $FF/$E0",
+        "pan; %zu hole index/indices map there)%s%s; %s",
         bank.articulations.size(), static_cast<unsigned>(entries[first].slot),
         static_cast<unsigned>(entries[first + count - 1u].slot), snapshot != nullptr ? snapshot : "?",
         recordedLoops, tuned, untuned, residentRows, static_cast<std::size_t>(plan->omitted),
         static_cast<std::size_t>(plan->skippedShort), static_cast<std::size_t>(pwmRow ? 1 : 0), pwmFrames,
         drums.rows, static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes,
-        kitWhy.empty() ? "" : "; NO KIT: ", kitWhy.empty() ? "" : kitWhy.c_str());
+        kitWhy.empty() ? "" : "; NO KIT: ", kitWhy.empty() ? "" : kitWhy.c_str(), envelopeNote);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

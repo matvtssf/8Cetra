@@ -65,6 +65,7 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"  // docs/46's AR/DR/SR tables: the emitted ADSR values
 #include "akseq/codec/snes/akao_snes_import_driver.h"  // the ff6 driver's song list (CT's titles)
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the snapshots' recorded per-song slot plan
+#include "akseq/codec/snes/ct_rom_slot_adsr_generated.h"  // the baked per-song $1F80 envelope pairs
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the same snapshots' ID666 titles
 #include "akseq/codec/snes/ct_sample_names.h"
 #include "akseq/codec/snes/ff6_spc_encode.h"
@@ -2483,6 +2484,132 @@ void ctPerProgramEnvelopes() {
   }
 }
 
+// --- O: THE ENVELOPE REACHES THE BANK ROWS AND THE ROM ROUTE ---------------------------------------
+//
+// Section N pinned the CONVERTER's emitted envelope events. That is only half the playback story: the
+// Player resets a track's envelope to the BANK ROW's `adsrFields` at every program change
+// (`player.cpp`, `CueKind::Program`), so a song whose bank rows carry the neutral `$FF/$E0` (or FF4's
+// GAIN-declick descriptor) holds flat no matter what the sequence says. This section pins the row half on
+// both routes, plus the S-DSP field order the conversion rests on -- the helper used to read ADSR1's HIGH
+// nibble as the attack, and `$8E/$E6` is the pair that tells the two readings apart.
+void ctEnvelopeInBanks() {
+  std::printf("O. the cartridge envelope on the bank rows and the ROM route\n");
+  // ---- 1. THE S-DSP FIELD ORDER (fixture-free) ---------------------------------------------------
+  {
+    // $8E/$E6: AR = ADSR1 bits 3-0 = 14, DR = bits 6-4 = 0, SL = ADSR2 bits 7-5 = 7, SR = bits 4-0 = 6.
+    // The inverted (high-nibble) reading would give attack 8 / decay 6, so these values are the control.
+    const std::array<std::uint8_t, 8> fields = akseq::play::akaoSnesEnvelopeFor(0x8E, 0xE6);
+    Check(fields[0] == snes::kFf5AttackRateToFf7Exp[14],
+          "akaoSnesEnvelopeFor: $8E's attack rate is ADSR1 bits 3-0 (AR 14), not the high nibble");
+    Check(fields[1] == snes::kFf5DecayRateToFf7[0], "$8E's decay rate is ADSR1 bits 6-4 (DR 0)");
+    Check(fields[2] == 15, "$E6's sustain level 7 -> PS1 (SL*2)+1 = 15 (full)");
+    Check(fields[3] == snes::kFf5SustainRateToFf7[6], "$E6's sustain rate is ADSR2 bits 4-0 (SR 6)");
+    Check(fields[4] == snes::kFf5ReleaseRateFf7, "the release is the S-DSP's fixed KOFF fall (PS1 RR 6)");
+    Check(fields[5] == snes::kFf5AttackModeExponential, "AR 14 takes the exponential attack mode");
+    Check(fields[6] == snes::kFf5SustainModeDecrease, "SR 6 is an exponential DECREASE, not the hold");
+    Check(fields[7] == snes::kFf5ReleaseModeExponential, "the release mode is exponential");
+    const std::array<std::uint8_t, 8> hold = akseq::play::akaoSnesEnvelopeFor(0xFF, 0xE0);
+    Check(hold[3] == snes::kFf5SustainRateToFf7[0] && hold[6] == snes::kFf5SustainModeHold,
+          "$FF/$E0 converts to the AKAO neutral hold (SR 0 -> hold mode)");
+  }
+  // ---- 2. THE BAKED ROM TABLE (fixture-free: it is committed data) -------------------------------
+  {
+    std::uint8_t adsr1 = 0;
+    std::uint8_t adsr2 = 0;
+    Check(snes::ctRomSlotAdsrFor(24, 32, &adsr1, &adsr2) && adsr1 == 0xFE && adsr2 == 0xE0,
+          "ctRomSlotAdsrFor: ROM song 24 program 32 is $FE/$E0 (102 Chrono Trigger, the measured pair)");
+    Check(snes::ctRomSlotAdsrFor(24, 33, &adsr1, &adsr2) && adsr1 == 0xFF && adsr2 == 0xE0,
+          "ROM song 24 program 33 is $FF/$E0");
+    Check(snes::ctRomSlotAdsrFor(24, 38, &adsr1, &adsr2) && adsr2 == 0xEE,
+          "ROM song 24 program 38 is $FF/$EE (sustain rate 14)");
+    Check(!snes::ctRomSlotAdsrFor(24, 24, &adsr1, &adsr2),
+          "ROM song 24 program 24 holds no pair (the page carries filler there), so the bank row stands");
+    Check(!snes::ctRomSlotAdsrFor(26, 32, &adsr1, &adsr2),
+          "ROM song 26 (Blackbird Outside) has no envelope at all: its capture's page is filler");
+    Check(!snes::ctRomSlotAdsrFor(0, 32, &adsr1, &adsr2), "the placeholder header 0 has no envelope");
+    Check(!snes::ctRomSlotAdsrFor(-1, 32, &adsr1, &adsr2) && !snes::ctRomSlotAdsrFor(24, 64, &adsr1, &adsr2),
+          "out-of-range song/program answers false rather than reading past the table");
+  }
+  if (!fixturesPresent()) {
+    std::printf("O. bank-row/ROM-route envelope fixtures SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  // ---- 3. THE ROM ROUTE: THE CONVERTER AND THE BANK ROWS -----------------------------------------
+  {
+    const std::vector<std::uint8_t> rom = readFile(fixturePath("Chrono Trigger (USA).sfc"));
+    Check(!rom.empty(), "the CT cartridge is readable for the ROM-route envelope checks");
+    if (!rom.empty()) {
+      const auto converted = snes::decodeFf6RomSongToFf7(rom, 24);
+      Check(converted.ok(), "ROM song 24 decodes with the baked envelopes: " +
+                                (converted.ok() ? std::string("ok") : converted.error.detail));
+      if (converted.ok()) {
+        const std::vector<std::uint8_t> rates = operandsForOpcode(converted.value, 0xB1);
+        // Song 24's stream names slots 32..36 (docs/94 section 2.5.1), so the pairs that can reach the
+        // stream are 32/33 ($FF/$E0 and $FE/$E0, sustain rate 0), 34 ($FF/$EC, SR 12), 35 ($FF/$ED,
+        // SR 13) and 36 ($FF/$E0). Programs 37..39 are loaded but not named by this song.
+        Check(std::find(rates.begin(), rates.end(), snes::kFf5SustainRateToFf7[12]) != rates.end(),
+              "the ROM-route stream carries program 34's sustain rate 12 ($FF/$EC) as a 0xB1 event");
+        Check(std::find(rates.begin(), rates.end(), snes::kFf5SustainRateToFf7[13]) != rates.end(),
+              "and program 35's sustain rate 13 ($FF/$ED) -- both are the cartridge's envelope, not the "
+              "neutral hold");
+        bool hasDiagnostic = false;
+        for (const std::string& line : converted.value.diagnostics) {
+          if (line.find("CT ROM envelope table") != std::string::npos) hasDiagnostic = true;
+        }
+        Check(hasDiagnostic, "the conversion states how many program slots carry a baked pair");
+      }
+      std::string bankDetail;
+      const auto bank = akseq::play::buildSnesRomSlotBankForImport(rom, 24, &bankDetail);
+      Check(bank != nullptr, "the CT ROM slot bank builds: " + bankDetail);
+      if (bank != nullptr) {
+        const std::size_t row38 = bank->articulationForProgram(38);
+        Check(row38 < bank->articulationCount() &&
+                  bank->articulations[row38].adsrFields[3] == snes::kFf5SustainRateToFf7[14],
+              "the ROM bank's row for program 38 carries $FF/$EE's sustain rate 14 (the audible decay)");
+        const std::size_t row32 = bank->articulationForProgram(32);
+        Check(row32 < bank->articulationCount() &&
+                  bank->articulations[row32].adsrFields[0] == snes::kFf5AttackRateToFf7Exp[14],
+              "the ROM bank's row for program 32 carries $FE/$E0's attack: ADSR1 bits 3-0 = 14");
+        Check(bankDetail.find("take the cartridge's own per-program envelope") != std::string::npos,
+              "the ROM bank report says how many rows take the cartridge envelope (the old 'AKAO family "
+              "default' sentence is gone)");
+      }
+    }
+  }
+  // ---- 4. THE .SPC ROUTE: THE BANK ROWS ----------------------------------------------------------
+  {
+    const std::vector<std::uint8_t> mog = readFile(fixturePath("105 Memories of Green.spc"));
+    Check(!mog.empty(), "105 Memories of Green.spc is readable");
+    if (!mog.empty()) {
+      std::string detail;
+      const auto bank = akseq::play::buildSnesSpcSlotBankForImport(mog, &detail);
+      Check(bank != nullptr, "the Memories of Green slot bank builds: " + detail);
+      if (bank != nullptr) {
+        const std::size_t row = bank->articulationForProgram(33);
+        Check(row < bank->articulationCount() &&
+                  bank->articulations[row].adsrFields[3] == snes::kFf5SustainRateToFf7[14],
+              "the .spc bank's row for program 33 carries $FF/$EE's sustain rate 14, so a note that "
+              "starts on it decays on the cartridge's own curve instead of holding flat");
+        Check(detail.find("take the cartridge's own per-program envelope") != std::string::npos,
+              "the .spc bank report states the envelope count instead of 'the AKAO family default'");
+      }
+    }
+    const std::vector<std::uint8_t> ct102 = readFile(fixturePath("102 Chrono Trigger.spc"));
+    if (!ct102.empty()) {
+      std::string detail;
+      const auto bank = akseq::play::buildSnesSpcSlotBankForImport(ct102, &detail);
+      if (bank != nullptr) {
+        const std::size_t row = bank->articulationForProgram(32);
+        Check(row < bank->articulationCount() &&
+                  bank->articulations[row].adsrFields[0] == snes::kFf5AttackRateToFf7Exp[14] &&
+                  bank->articulations[row].adsrFields[1] == snes::kFf5DecayRateToFf7[7],
+              "102 Chrono Trigger's slot 32 ($FE/$E0) becomes attack 14 / decay 7 on the row -- the "
+              "negative control against the inverted nibble read (which would give 15 / 6)");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2493,6 +2620,7 @@ int main() {
   malformedRomHeaders();
   percussionNoiseAndPwmLaw();
   ctPerProgramEnvelopes();
+  ctEnvelopeInBanks();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

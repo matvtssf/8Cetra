@@ -1527,8 +1527,15 @@ void snesTuningKeyForWord(std::uint16_t tuningWord, int& unityKey, int& fineCent
 // the S-DSP's, and FF6's own constant goes through it unchanged.
 [[nodiscard]] std::array<std::uint8_t, 8> akaoSnesEnvelopeFor(std::uint8_t adsr1,
                                                              std::uint8_t adsr2) noexcept {
-  const std::uint8_t ar = static_cast<std::uint8_t>((adsr1 >> 4) & 0x0F);
-  const std::uint8_t dr = static_cast<std::uint8_t>(adsr1 & 0x07);
+  // THE S-DSP'S OWN FIELD ORDER, from docs/46 section 2.1: ADSR1 bits 3-0 are the ATTACK rate, bits 6-4 the
+  // DECAY rate and bit 7 the ADSR/GAIN mode select; ADSR2 bits 7-5 the sustain level and bits 4-0 the
+  // sustain rate. THIS READ THE HIGH NIBBLE AS ATTACK UNTIL THE CHRONO TRIGGER SLOT BANK NEEDED IT: that
+  // inversion happens to be invisible for the FF5/FF6 corpora (their tables' ADSR1 is always `$FF`, or the
+  // FF6 default `$FF/$E0`, where both nibbles are equal), but a real pair such as CT's `$FE/$E0`
+  // (song 24 slot 32) would have got attack 15/decay 6 instead of attack 14/decay 7 -- the wrong shape for
+  // every note. `tests/ct_snes.cpp` pins the corrected mapping on that exact pair.
+  const std::uint8_t ar = static_cast<std::uint8_t>(adsr1 & 0x0F);
+  const std::uint8_t dr = static_cast<std::uint8_t>((adsr1 >> 4) & 0x07);
   const std::uint8_t sl = static_cast<std::uint8_t>((adsr2 >> 5) & 0x07);
   const std::uint8_t sr = static_cast<std::uint8_t>(adsr2 & 0x1F);
   namespace sc = akseq::codec::snes;

@@ -47,6 +47,10 @@ MAPPING = {
         ["tools/make_ct_rom_slot_map.py"],
     "core/include/akseq/codec/snes/ct_rom_song_titles_generated.h":
         ["tools/make_ct_rom_slot_map.py"],
+    # THE CT PER-PROGRAM ENVELOPE TABLE: generated from the slot plan above plus the snapshots, so it
+    # shares that join's provenance but not its generator.
+    "core/include/akseq/codec/snes/ct_rom_slot_adsr_generated.h":
+        ["tools/make_ct_slot_adsr.py"],
 }
 
 

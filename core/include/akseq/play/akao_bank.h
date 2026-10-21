@@ -600,6 +600,14 @@ struct Ff4Bank {
 // S-DSP GAIN envelope. Written into the sample bank articulation records for both playback and PSF export.
 [[nodiscard]] std::array<std::uint8_t, 8> ff4InstrumentAdsrFields(int instrumentId) noexcept;
 
+// AN S-DSP (ADSR1, ADSR2) PAIR AS THIS PROJECT'S EIGHT-FIELD ENVELOPE DESCRIPTOR, through docs/46's
+// tables. The S-DSP field order is documented and measured (docs/46 section 2.1): AR = ADSR1 bits 3-0,
+// DR = ADSR1 bits 6-4 (bit 7 is the ADSR/GAIN mode select), SL = ADSR2 bits 7-5, SR = ADSR2 bits 4-0.
+// Exposed because the Chrono Trigger slot bank writes its rows from the cartridge's own per-program table
+// (ARAM `$1F80 + 2*program`) with it, so the row envelope is the same one the `$DC` cues carry.
+[[nodiscard]] std::array<std::uint8_t, 8> akaoSnesEnvelopeFor(std::uint8_t adsr1,
+                                                             std::uint8_t adsr2) noexcept;
+
 // Read a whole file into memory. False when the file cannot be read.
 [[nodiscard]] bool readFileBytes(const std::string& path, std::vector<std::uint8_t>& out);
 
