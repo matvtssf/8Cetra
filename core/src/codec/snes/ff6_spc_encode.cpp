@@ -1,15 +1,20 @@
-// Akao Sequencer - the FF6 (AKAO SNES V4) .spc snapshot probe/reader, and the SPC output encoder.
+// Akao Sequencer - the V4 (AKAO SNES V4 / Chrono Trigger V4-CT) .spc snapshot probe/reader, and the SPC
+// output encoder.
 //
 // =============================================================================================
 // WHAT THIS FILE OWNS
 // =============================================================================================
 //
 //   * `probeFf6SpcAram` / `decodeFf6AramSongToFf7` / `decodeFf6SpcToFf7` - the READ side of a snapshot:
-//     find the V4 driver in ARAM, find the loaded song's 36-byte V4 header, and decode its tracks to
+//     find the V4 driver in ARAM (FF6's layout, or Chrono Trigger's rearranged copy - the variant is part
+//     of the probe), find the loaded song's 36-byte V4 header, and decode its tracks to
 //     the FF7-shaped `akao::Sequence`. The header `ff6_spc_encode.h` records the design (and why the
 //     decode reuses the ROM walk instead of forking it).
-//   * `exportFf6Spc` - the WRITE side (declared in `snes_spc.h`): validate the base as FF6, copy it
-//     wholesale, and replace the song's own bytes plus the pointers/DSP registers the song owns.
+//   * `exportFf6Spc` - the WRITE side (declared in `snes_spc.h`): validate the base as a V4 snapshot of
+//     EITHER variant, copy it wholesale, and replace the song's own bytes plus the pointers/DSP
+//     registers/start PC the song owns. The base's own driver is the driver the file runs, so a CT base
+//     is written with the V4-CT reload routine (see the song-start block below) - which is what removed
+//     the old "No CT .spc writer" refusal in docs/94 section 7.
 //
 // =============================================================================================
 // THE READER'S ANCHORS, ALL MEASURED RATHER THAN ASSUMED
@@ -146,71 +151,116 @@ std::string hex16(std::uint32_t value) {
 // THE ROUTINE CANNOT BE ENTERED BLIND. The two byte blocks below are the reload body's opening and the
 // sequence-init routine that follows it; `$0AC3 - $0A3F = 0x84`. The finder requires BOTH at that exact
 // distance, so a snapshot that is not this driver is named instead of redirected.
+//
+// TWO VARIANTS, TWO START PATHS. Chrono Trigger's driver is a REARRANGED copy of FF6's (docs/94 section 2):
+// its static tables are byte-identical for the ladder and pitch table, only the command-length table
+// differs, and the START PATH is the same code shape moved to different dp cells and ARAM addresses. Its
+// reload body is at ARAM `$0C08` in CTSNES/102 (found by its own bytes below) and the sequence-init routine
+// follows at EXACTLY the same `+$84`, with the same immediate shape but for `$2024` instead of `$1C24`:
+//
+//   FF6  $0A3F  E8 00 FD DA 83 B2 86 72 85 DA D9 C4 DD 69 C7 C6
+//        $0AC3  E5 00 1C C4 00 E5 01 1C C4 01 E8 24 8D 1C 9A 00
+//   CT   $0C08  E8 00 FD C4 86 B2 88 DA D2 C4 D1 69 BC BB D0 46
+//        $0C8C  E5 00 20 C4 00 E5 01 20 C4 01 E8 24 8D 20 9A 00
+//
+// MEASURED over the 92 CT snapshots in `CTSNES/`: 92/92 carry exactly ONE such pair at exactly $84, the
+// pair ends `MOV X,#$FF / MOV SP,X / MOV A,dp $FD / JMP` (the same no-caller-needed shape as FF6's), the
+// FF6 pattern occurs in NONE of them and the CT pattern in none of the 85 FF6 snapshots. The older CT
+// export refusal (docs/94 section 7: "a CT snapshot fails that probe by name") was this finder only
+// knowing FF6's constants; the CT base's own driver is what the export writes, so its own start path is
+// the correct one to enter.
 constexpr std::uint16_t kFf6SongLoadOffset = 0x0AC3u - 0x0A3Fu;  // 0x84
 constexpr std::array<std::uint8_t, 16> kFf6SongStartPattern = {
     0xE8, 0x00, 0xFD, 0xDA, 0x83, 0xB2, 0x86, 0x72, 0x85, 0xDA, 0xD9, 0xC4, 0xDD, 0x69, 0xC7, 0xC6};
 constexpr std::array<std::uint8_t, 16> kFf6SongLoadPattern = {
     0xE5, 0x00, 0x1C, 0xC4, 0x00, 0xE5, 0x01, 0x1C, 0xC4, 0x01, 0xE8, 0x24, 0x8D, 0x1C, 0x9A, 0x00};
+constexpr std::array<std::uint8_t, 16> kCtSongStartPattern = {
+    0xE8, 0x00, 0xFD, 0xC4, 0x86, 0xB2, 0x88, 0xDA, 0xD2, 0xC4, 0xD1, 0x69, 0xBC, 0xBB, 0xD0, 0x46};
+constexpr std::array<std::uint8_t, 16> kCtSongLoadPattern = {
+    0xE5, 0x00, 0x20, 0xC4, 0x00, 0xE5, 0x01, 0x20, 0xC4, 0x01, 0xE8, 0x24, 0x8D, 0x20, 0x9A, 0x00};
 
 struct Ff6SongStart {
-  std::uint16_t entry = 0;   // ARAM $0A3F: the song-reload body
-  std::uint16_t loader = 0;  // ARAM $0AC3: the sequence-init routine it falls into
+  std::uint16_t entry = 0;   // ARAM $0A3F (FF6) / $0C08 (CT): the song-reload body
+  std::uint16_t loader = 0;  // ARAM $0AC3 (FF6) / $0C8C (CT): the sequence-init routine it falls into
 };
 
-[[nodiscard]] base::Result<Ff6SongStart> findFf6SongStartLoader(
-    std::span<const std::uint8_t> aram) {
-  for (std::size_t at = 0x0200; at + kFf6SongLoadOffset + kFf6SongLoadPattern.size() <= 0x1A00;
-       ++at) {
-    if (!std::equal(kFf6SongStartPattern.begin(), kFf6SongStartPattern.end(), aram.begin() + at)) {
-      continue;
-    }
+[[nodiscard]] base::Result<Ff6SongStart> findV4SongStartLoader(std::span<const std::uint8_t> aram,
+                                                              Ff6Variant variant) {
+  const bool ct = variant == Ff6Variant::ChronoTrigger;
+  const std::span<const std::uint8_t> startPattern =
+      ct ? std::span<const std::uint8_t>(kCtSongStartPattern)
+         : std::span<const std::uint8_t>(kFf6SongStartPattern);
+  const std::span<const std::uint8_t> loadPattern =
+      ct ? std::span<const std::uint8_t>(kCtSongLoadPattern)
+         : std::span<const std::uint8_t>(kFf6SongLoadPattern);
+  // 0x1A00 is above FF6's whole driver image ($0200 + $17F0) and above CT's ($0200 + the 16-bit image
+  // these snapshots carry); a start path below the driver is impossible, and one beyond this is a match
+  // inside sample data, which is not accepted as a routine.
+  for (std::size_t at = 0x0200; at + kFf6SongLoadOffset + loadPattern.size() <= 0x1A00; ++at) {
+    if (!std::equal(startPattern.begin(), startPattern.end(), aram.begin() + at)) continue;
     const std::size_t load = at + kFf6SongLoadOffset;
-    if (std::equal(kFf6SongLoadPattern.begin(), kFf6SongLoadPattern.end(), aram.begin() + load)) {
+    if (std::equal(loadPattern.begin(), loadPattern.end(), aram.begin() + load)) {
       return {Ff6SongStart{static_cast<std::uint16_t>(at), static_cast<std::uint16_t>(load)}, {}};
     }
   }
+  const std::string which =
+      ct ? "Chrono Trigger (V4-CT)" : "FF6 (V4)";
+  const std::string expectedBlocks =
+      ct ? "expected the CT block `e8 00 fd c4 86 b2 88 da d2 c4 d1 69 bc bb d0 46` at ARAM $0C08 and "
+           "`e5 00 20 ... e8 24 8d 20 9a 00` at $0C8C"
+         : "expected the FF6 block `e8 00 fd da 83 b2 86 72 85 da d9 c4 dd 69 c7 c6` at ARAM $0A3F and "
+           "`e5 00 1c ... e8 24 8d 1c 9a 00` at $0AC3";
   return failed<Ff6SongStart>(
       base::Code::UnsupportedVersion,
-      "the base snapshot does not carry the FF6 driver's song-reload routine (the 16-byte block at ARAM "
-      "$0A3F that clears the active mask and copies the header's eight pointers into dp $02..$11, "
-      "followed at +$84 by the sequence-init routine whose immediate is `e8 24 8d 1c`). A `.spc` resumes "
-      "the APU at its stored PC, which in a captured snapshot is mid-song, so without this block the "
-      "export cannot make the driver start the exported song and this writer will not guess.");
+      "the base snapshot does not carry the " + which +
+          " driver's song-reload routine (the 16-byte block that clears the driver's state and copies the "
+          "header's eight pointers into dp $02..$11, followed at +$84 by the sequence-init routine; " +
+          expectedBlocks +
+          "). A `.spc` resumes the APU at its stored PC, which in a captured snapshot is mid-song, so "
+          "without this block the export cannot make the driver start the exported song and this writer "
+          "will not guess.");
 }
 
 // THE ZERO-PAGE FLAGS THE RELOAD ROUTINE READS, MADE DETERMINISTIC. Two pieces of the base song's state
 // would otherwise decide whether (and from where) the export loads:
-//   * `dp $C4` is the offset of the header's pointer block inside the uploaded 0x24-byte V4 header:
-//     `$10` selects the first set (`$1C04..$1C13`), `$20` the second (`$1C14..$1C23`). This writer
-//     mirrors both sets, so a base carrying either is fine; any other value is set to `$10` and reported.
-//   * `dp $C6` vs `dp $C7` are the requested and current song ids. The reload half only reloads when they
-//     DIFFER; an equal pair is split (they are only compared) so the export always starts from its own
-//     header. This is the same class of guard the FF5 writer applies to `dp $EB/$EC`.
+//   * the POINTER-SET offset inside the uploaded 0x24-byte V4 header: `$10` selects the first set
+//     (`$1C04..$1C13`) and `$20` the second (`$1C14..$1C23`) in FF6, at dp `$C4`; Chrono Trigger's
+//     rearranged driver keeps the same value in dp `$B9` and reads its header at `$2004`/`$2014`. This
+//     writer mirrors both sets, so a base carrying either is fine; any other value is set to `$10` and
+//     reported.
+//   * the requested/current song-id pair, which the reload half only acts on when they DIFFER: FF6 compares
+//     dp `$C7` with `$C6`; CT compares dp `$BC` with `$BB`. An equal pair is split (they are only compared)
+//     so the export always starts from its own header. This is the same class of guard the FF5 writer
+//     applies to `dp $EB/$EC`.
 struct Ff6StartStatePatch {
   bool patched = false;
   std::string detail;
 };
 
-[[nodiscard]] Ff6StartStatePatch forceFf6StartPath(SpcSnapshot& out) {
+[[nodiscard]] Ff6StartStatePatch forceV4StartPath(SpcSnapshot& out, Ff6Variant variant) {
   Ff6StartStatePatch patch;
+  const bool ct = variant == Ff6Variant::ChronoTrigger;
+  const std::uint16_t pointerSetDp = ct ? 0xB9u : 0xC4u;
+  const std::uint16_t songIdSourceDp = ct ? 0xBBu : 0xC6u;
+  const std::uint16_t songIdComparedDp = ct ? 0xBCu : 0xC7u;
   const auto append = [&patch](const std::string& item) {
     if (!patch.detail.empty()) patch.detail += "; ";
     patch.detail += item;
     patch.patched = true;
   };
-  const std::uint8_t pointerSet = out.readAram(0xC4);
+  const std::uint8_t pointerSet = out.readAram(pointerSetDp);
   if (pointerSet != 0x10 && pointerSet != 0x20) {
-    out.writeAram(0xC4, 0x10);
-    append("dp $C4 (V4 header pointer-set offset) was $" + hex16(pointerSet) +
+    out.writeAram(pointerSetDp, 0x10);
+    append("dp $" + hex16(pointerSetDp) + " (V4 header pointer-set offset) was $" + hex16(pointerSet) +
            ", not $10/$20; it was set to $10 (the first pointer set, which this writer mirrors)");
   }
-  const std::uint8_t current = out.readAram(0xC6);
-  const std::uint8_t requested = out.readAram(0xC7);
+  const std::uint8_t current = out.readAram(songIdSourceDp);
+  const std::uint8_t requested = out.readAram(songIdComparedDp);
   if (current == requested) {
     const std::uint8_t different = static_cast<std::uint8_t>(requested ^ 0x01u);
-    out.writeAram(0xC6, different);
-    append("dp $C6 (song id) was set to $" + hex16(different) +
-           " because it equalled dp $C7 ($" + hex16(requested) +
+    out.writeAram(songIdSourceDp, different);
+    append("dp $" + hex16(songIdSourceDp) + " (song id) was set to $" + hex16(different) +
+           " because it equalled dp $" + hex16(songIdComparedDp) + " ($" + hex16(requested) +
            "), which would take the driver's warm-restart path instead of the reload");
   }
   return patch;
@@ -1836,8 +1886,13 @@ base::Result<EncodedSong> layoutSong(const Sequence& sequence, int tracksToWrite
 //     its own command: the reader consumes operands by the table, so the next byte is read as an
 //     opcode and the whole track desynchronises.
 //   * no byte is $FC. docs/51: its destination is the game's decision, never the file's.
-base::Result<bool> validateEncodedSong(const EncodedSong& song) {
-  const auto commandLengths = ff6DocumentedCommandLengths();
+base::Result<bool> validateEncodedSong(const EncodedSong& song, Ff6Variant variant) {
+  // THE VARIANT'S OWN TABLE: FF6's and CT's 60-byte command-length tables differ on exactly four opcodes
+  // ($F9..$FD, docs/94 section 2.2), and the file this writer produces is played by the BASE's driver, so
+  // the base's table is the one the bytes must satisfy. The encoder emits no opcode those four entries
+  // describe ($FC is forbidden below; $F9/$FB/$FD appear only in CT source streams, never in this writer's
+  // output), which is why one encoder serves both variants.
+  const auto commandLengths = ff6DocumentedCommandLengthsForVariant(variant);
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     for (const EmitItem& item : song.tracks[t].items) {
       if (item.length == 0) {
@@ -1875,15 +1930,17 @@ base::Result<bool> validateEncodedSong(const EncodedSong& song) {
 base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence,
                                            const SpcSnapshot& base,
                                            const SpcExportOptions& options) {
-  // 1. THE BASE IS THE USER'S OWN UNEDITED FF6 SNAPSHOT, and it must be FF6's driver rather than
-  //    another V4 game's: the probe checks the driver's three static tables and the song location the
+  // 1. THE BASE IS THE USER'S OWN UNEDITED V4 SNAPSHOT, AND ITS DRIVER IS THE ONE THE FILE RUNS: the probe
+  //    accepts FF6's V4 and Chrono Trigger's rearranged V4-CT (docs/94), because each is the driver its own
+  //    songs must be written for. It checks the driver's three static tables and the song location the
   //    driver's init routine hard-codes (see `probeFf6SpcAram`).
   const Ff6AramProbe probe = probeFf6SpcAram(base.aram());
+  const bool ctDriver = probe.variant == Ff6Variant::ChronoTrigger;
   if (!probe.isFf6) {
     return failed<SpcExportResult>(
         base::Code::BadSignature,
-        "the FF6 output driver follows the user's own unedited FF6 snapshot, and this base is not "
-        "one: " +
+        "the FF6 output driver follows the user's own unedited V4 snapshot (FF6's driver, or Chrono "
+        "Trigger's V4-CT), and this base is not one: " +
             probe.reason);
   }
   if (sequence.tracks.empty()) {
@@ -1891,12 +1948,12 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
                                    "the model has no tracks, so there is nothing to encode");
   }
 
-  // 1b. THE SONG-START ROUTINE (see the block comment above `findFf6SongStartLoader`). A `.spc` resumes
-  //     the APU at its stored PC and the supplied snapshots are captured mid-song, so the writer
-  //     redirects the container's PC into the driver's own song-reload routine. It is located from its
-  //     own bytes and the export REFUSES if it is absent rather than redirecting into whatever a
-  //     different snapshot happens to contain at $0A3F.
-  const base::Result<Ff6SongStart> songStart = findFf6SongStartLoader(base.aram());
+  // 1b. THE SONG-START ROUTINE (see the block comment above `findV4SongStartLoader`). A `.spc` resumes the
+  //     APU at its stored PC and the supplied snapshots are captured mid-song, so the writer redirects the
+  //     container's PC into the base driver's own song-reload routine. It is located from its own bytes
+  //     for the VARIANT the probe established, and the export REFUSES if it is absent rather than
+  //     redirecting into whatever a different snapshot happens to contain.
+  const base::Result<Ff6SongStart> songStart = findV4SongStartLoader(base.aram(), probe.variant);
   if (!songStart.ok()) {
     return failed<SpcExportResult>(songStart.error.code, songStart.error.detail);
   }
@@ -1949,7 +2006,7 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   if (!layout.ok()) {
     return failed<SpcExportResult>(layout.error.code, layout.error.detail);
   }
-  auto valid = validateEncodedSong(layout.value);
+  auto valid = validateEncodedSong(layout.value, probe.variant);
   if (!valid.ok()) {
     return failed<SpcExportResult>(valid.error.code, valid.error.detail);
   }
@@ -2005,26 +2062,32 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
     out.writeAramWord(static_cast<std::uint16_t>(header + 20 + 2 * t), pointer);
   }
 
-  // 6b. THE SONG START: point the restored SPC700 at the driver's own song-reload routine (see the block
-  //     comment above findFf6SongStartLoader). The base's captured PC is where the dumper caught the
+  // 6b. THE SONG START: point the restored SPC700 at the BASE DRIVER's own song-reload routine (see the
+  //     block comment above findV4SongStartLoader). The base's captured PC is where the dumper caught the
   //     driver in the BASE song's register-refresh loop; entering the reload half instead makes it clear
-  //     the base song's active mask, copy the exported header's pointers at $1C04 into dp $02..$11,
-  //     relocate them to ARAM $1C24, set each present voice's active bit and clear the per-track
+  //     the base song's active mask, copy the exported header's pointers into dp $02..$11, relocate them
+  //     to the song's ARAM base, set each present voice's active bit and clear the per-track
   //     loop/LFO/tuning state before entering the main loop. Only the container's PC and the two start
   //     flags change; SP, the other captured registers, the stack and every driver/sample byte stay the
   //     base's (the reload routine resets SP itself, so - unlike FF4 - no captured caller is needed).
   out.setPc(songStart.value.entry);
-  const Ff6StartStatePatch startPatch = forceFf6StartPath(out);
+  const Ff6StartStatePatch startPatch = forceV4StartPath(out, probe.variant);
   std::vector<std::string> startDiagnostics;
   {
+    // THE REPORT'S PREFIX NAMES THE BASE'S DRIVER: "FF6 song start" is the long-standing wording the
+    // ff6_spc_export gate reads (and stays byte-compatible with it); a CT base says which driver it
+    // entered instead of pretending to be FF6's.
+    const char* driverName = ctDriver ? "Chrono Trigger (V4-CT)" : "FF6";
     std::string startLine =
-        "FF6 song start: the driver's own song-reload routine is at ARAM $" + hex16(songStart.value.entry) +
-        " (its sequence-init half is at $" + hex16(songStart.value.loader) + "). The exported container's "
-        "SPC700 PC (SPC header offsets 0x25/0x26) is set to it, was $" + hex16(base.pc()) +
+        std::string(driverName) + " song start: the driver's own song-reload routine is at ARAM $" +
+        hex16(songStart.value.entry) + " (its sequence-init half is at $" + hex16(songStart.value.loader) +
+        "). The exported container's SPC700 PC (SPC header offsets 0x25/0x26) is set to it, was $" +
+        hex16(base.pc()) +
         ", so the driver clears its mid-song state and starts the exported song from tick 0 instead of "
-        "resuming the base snapshot's runtime track cursors (dp $02+2t), active mask (dp $52) and "
-        "per-track state. The routine sets SP = $FF and jumps to the main loop, so no captured caller is "
-        "needed; SP, the registers and the stack are left untouched.";
+        "resuming the base snapshot's runtime track cursors (dp $02+2t), active mask (dp " +
+        (ctDriver ? std::string("$53") : std::string("$52")) +
+        ") and per-track state. The routine sets SP = $FF and jumps to the main loop, so no captured caller "
+        "is needed; SP, the registers and the stack are left untouched.";
     if (startPatch.patched) startLine += " Start-path flags forced: " + startPatch.detail + ".";
     startDiagnostics.push_back(std::move(startLine));
   }
@@ -2150,10 +2213,11 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
         "the sequencer plays)");
   }
   result.diagnostics.push_back(
-      "FF6 output: " + std::to_string(tracksToWrite) + " track(s), " +
-      std::to_string(notesWritten) + " note(s), " + std::to_string(eventsWritten) +
-      " V4 event(s) written into the base snapshot's song region at ARAM $1C24 (" +
-      std::to_string(layout.value.span) + " of " + std::to_string(capacity) +
+      std::string(ctDriver ? "CT (V4-CT)" : "FF6") + " output: " + std::to_string(tracksToWrite) +
+      " track(s), " + std::to_string(notesWritten) + " note(s), " + std::to_string(eventsWritten) +
+      " V4 event(s) written into the base snapshot's song region at ARAM $" +
+      hex16(probe.trackRegionAram) + " (" + std::to_string(layout.value.span) + " of " +
+      std::to_string(capacity) +
       " available byte(s)); the driver image, tables, sample bank and directory are the base's, byte "
       "for byte, and the container's SPC700 PC is redirected to the driver's own song-reload routine "
       "(SP and the other captured registers are the base's)");
@@ -2202,10 +2266,12 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
       // `$F6`/`$E2`/`$E3`/`$F5` bytes and never with FF4's, and the in-track back-edge is the object a
       // .spc player hears wrap (Mesen: the exported file's eight pointers return to the loop point).
       result.diagnostics.push_back(
-          "FF6 loop/branch opcodes written: $E2/$E3 (counted LoopStart/LoopEnd), $F6 (Goto - the "
+          "V4 loop/branch opcodes written: $E2/$E3 (counted LoopStart/LoopEnd), $F6 (Goto - the "
           "in-track back-edge that carries the model's loop), $F5 (LoopBreak); V4's loop vocabulary is "
-          "these, not FF4's $E0/$F0/$F1. The start routine this writer redirects to runs each loop "
-          "from the exported header, so the loop is heard from the file's own bytes");
+          "these, not FF4's $E0/$F0/$F1, and FF6's driver and Chrono Trigger's rearranged V4-CT agree on "
+          "every one of them (their command-length tables differ only on $F9..$FD). The start routine this "
+          "writer redirects to runs each loop from the exported header, so the loop is heard from the "
+          "file's own bytes");
     }
   }
   if (echoFromModel) {

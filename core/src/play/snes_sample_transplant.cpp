@@ -276,7 +276,23 @@ BankResolution resolveViaBank(const SnesTransplantOptions& options, int program,
   }
   const AkaoArticulation& row = bank->articulations[static_cast<std::size_t>(articulation)];
   if (row.sourceBrrOffset == 0 || row.sourceBrrBytes < kBrrMinPayload) {
-    result.why = "its bank row carries no source-image location (the sample exists only in ARAM)";
+    // CHRONO TRIGGER'S PWM PULSE, NAMED RATHER THAN REFUSED AS AN ANONYMOUS ROW. Instrument 16's sample is
+    // the 45-byte pulse the DRIVER keeps at ARAM $1DC2 and rewrites while the music plays (docs/94 section
+    // 6). A `.spc` capture holds one real duty frame and carries its file offset, so a cross-SNES export
+    // transplants it verbatim. A CARTRIDGE holds only the driver's unmodulated template -- MEASURED on
+    // CTSNES/Chrono Trigger (USA).sfc at ROM 0x74087 (driver image base 0x724C5 + $1BC2, immediately after
+    // the 14-byte note ladder): 02 0000000000000000 c27777777777777777 ... c37777777777777777, i.e. one
+    // silent BRR block and a four-block loop of CONSTANT 28672, which decodes to a DC level, not to any
+    // pulse the music sounds. Copying that would be exactly the "garbage" this module must not write, so
+    // the row is named with the route that does have the bytes.
+    const bool ctPwmRow = row.sourceDirSlot == 16u && row.sourceBrrBytes == 45u;
+    result.why =
+        ctPwmRow
+            ? "Chrono Trigger's driver-resident PWM pulse (instrument 16): a CARTRIDGE holds only the "
+              "driver's unmodulated template, not a played duty, so there are no original BRR bytes to "
+              "copy; export this song from its CTSNES/*.spc snapshot (which has the captured pulse) or map "
+              "program 16 in the mapping modal"
+            : "its bank row carries no source-image location (the sample exists only in ARAM)";
     return result;
   }
   const std::uint64_t end = static_cast<std::uint64_t>(row.sourceBrrOffset) + row.sourceBrrBytes;
