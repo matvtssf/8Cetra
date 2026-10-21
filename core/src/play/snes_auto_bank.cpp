@@ -1036,6 +1036,61 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
   }
 
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+
+  // THE STREAMED NOISE INSTRUMENT ON THE GENERIC ROUTE TOO (see the slot bank's block and docs/94 6D4.6).
+  // The resident SFX noise sample is recognised by its payload sha256 and its CONTENTS are streamed by the
+  // Player; exports keep the captured static sample. This is the route an FF5 `.spc` open uses when no
+  // per-game builder claims it -- without this, FF5 "Musica Machina" would play the sample statically while
+  // FF6/CT streamed it. A ROM-only bank has no `.spc` image to read the payload from, so it skips here.
+  std::size_t autoNoiseRows = 0;
+  if (!spc.empty()) {
+    for (std::size_t i = 0; i < bank.articulations.size(); ++i) {
+      const AkaoArticulation& art = bank.articulations[i];
+      if (art.sourceBrrBytes == 0 || art.sourceBrrOffset + art.sourceBrrBytes > spc.size()) continue;
+      const std::span<const std::uint8_t> payload =
+          spc.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
+      base::Sha256 payloadHash;
+      payloadHash.update(payload);
+      const std::array<std::uint8_t, 32> digest = payloadHash.finish();
+      bool isNoiseInstrument = false;
+      for (std::size_t k = 0; k < codec::snes::kStreamedNoiseInstrumentCount; ++k) {
+        const codec::snes::StreamedNoiseInstrumentRow& instrument = codec::snes::kStreamedNoiseInstruments[k];
+        if (instrument.payloadSha256 != nullptr &&
+            std::memcmp(digest.data(), instrument.payloadSha256, digest.size()) == 0) {
+          isNoiseInstrument = true;
+          break;
+        }
+      }
+      if (!isNoiseInstrument) continue;
+      std::uint32_t rowEnd = bank.spuDest + bank.sampleSize;
+      for (const AkaoArticulation& other : bank.articulations) {
+        if (other.spuStart > art.spuStart && other.spuStart < rowEnd) rowEnd = other.spuStart;
+      }
+      StreamedNoiseRequest request;
+      request.row = art;
+      request.rowPsxBytes = rowEnd > art.spuStart ? rowEnd - art.spuStart : 0;
+      request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
+                                                           codec::snes::kStreamedNoiseReferenceCount);
+      request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
+      request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
+      request.frameCount = codec::snes::kStreamedNoiseFrameCount;
+      StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
+      if (!animation.ok) continue;
+      bank.streamedSamples.push_back(std::move(animation.sample));
+      ++autoNoiseRows;
+    }
+  }
+  std::string autoNoiseNote;
+  if (autoNoiseRows > 0) {
+    char note[340];
+    std::snprintf(note, sizeof note,
+                  "; %zu streamed-noise row(s): the resident SFX noise sample's CONTENTS are streamed by "
+                  "the Player at the driver's per-frame cadence (from the user's reference character); the "
+                  "bank's bytes stay the captured static sample, which is what an export carries",
+                  autoNoiseRows);
+    autoNoiseNote = note;
+  }
+
   // THE LIBRARY IS THE LIST. There is no program map (see the header): the program numbers a foreign game's
   // sequence carries are SRCNs whose meaning is built at run time, so a map here would be a guess presented as
   // the game's. `programMapIsPerSong` is what makes the instrument list show the bank's own rows instead of a
@@ -1047,7 +1102,7 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
   // reader to infer the instruments are untuned.
 
   if (detail != nullptr) {
-    char line[768];
+    char line[1200];
     std::snprintf(line, sizeof line,
                   "auto bank: %zu articulation(s) (%zu looped, %zu one-shot) from %zu packed BRR record(s) "
                   "found in %s [0x%X..0x%X], %u bytes of SPU-ADPCM; NO instrument manifest for this image, so "
@@ -1057,10 +1112,11 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
                   "assignment; loop starts: %zu read from the image, %zu CHOSEN by seam search because the "
                   "record does not store them; loops: %zu solved exactly onto the 28-sample grid, %zu snapped "
                   "with a cents correction; envelope is the AKAO family default $FF/$E0 and tune is unity key "
-                  "72 (per-sample words are runtime state); %zu record(s) too short, %zu unusable",
+                  "72 (per-sample words are runtime state); %zu record(s) too short, %zu unusable%s",
                   bank.articulations.size(), loopedRows, oneShotRows, extracted.samples.size(), route.c_str(),
                   extracted.firstOffset, extracted.lastEnd, bank.sampleSize, loopStartRecorded,
-                  loopStartChosen, exactSolved, fallbackSolved, excludedShort, excludedUnusable);
+                  loopStartChosen, exactSolved, fallbackSolved, excludedShort, excludedUnusable,
+                  autoNoiseNote.c_str());
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

@@ -982,6 +982,16 @@ its measured statistics (spectral flatness reference 0.2205, static 0.0193, anim
 the reference). The export checks keep their shape: SNES export keeps the base's sample bytes, and the PSX report
 states the static representative.
 
+**THE FF5 `.spc` ROUTE STREAMS TOO.** An FF5 snapshot is opened through the generic auto-bank builder, not
+the slot builder above, so the same content join is applied there as well
+(`buildSnesAutoBankForImport`): a row whose source payload sha256 is the resident noise sample's gets the
+same streamed-noise animation. The shipped exe's report for `FF5SNES/127 Musica Machina.spc` now ends
+`1 streamed-noise row(s): the resident SFX noise sample's CONTENTS are streamed by the Player at the
+driver's per-frame cadence (from the user's reference character); the bank's bytes stay the captured static
+sample, which is what an export carries` -- verified on the packaged binary, so all four of the round's test
+songs (FF6 "Strong Wind", FF6 "Slam Shuffle", FF5 "Musica Machina", CT "Voice of Lavos") now stream the
+instrument in the Player and keep the captured static sample in their exports.
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the

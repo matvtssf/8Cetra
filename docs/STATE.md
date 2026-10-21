@@ -1326,3 +1326,17 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
   * HONESTY: the frames are SYNTHESISED from the user's stated reference character, not a byte capture of
     the driver's stream (a snapshot cannot show that stream); the sample IDENTITY is measured. Recorded in
     the generated header and the bank report in those words.
+
+2026-10-20 Streamed-noise follow-up (FF5 route): the generic auto-bank builder now joins the instrument too.
+  The streamed-noise implementation (c828b4f) attached through the slot-keyed bank, which FF6/CT `.spc` opens
+  use; an FF5 `.spc` opens through buildSnesAutoBankForImport and therefore played the resident noise sample
+  statically. The same content join (payload sha256 88e538cc..., 45 B / 80 samples) is now applied in the
+  auto-bank builder as well. VERIFIED on the built app: the FF5 "Musica Machina" `--report` now says
+  `1 streamed-noise row(s): the resident SFX noise sample's CONTENTS are streamed by the Player ... the
+  bank's bytes stay the captured static sample, which is what an export carries`, so all four round test
+  songs stream in the Player and keep the captured static sample for exports.
+  TREE NOTE: the full build-crash ctest for this increment is 137/138 with loc_catalog failing on another
+  workstream's committed locale work (a key present in the source table but missing from the generated
+  catalog); streamed_samples (112 checks), spu_hardware, playback_window, ct_snes, snes_sample_transplant and
+  the four *_spc_export tests pass. Last full green suite on this branch: 138/138 at c828b4f. Packaging and
+  shipped-exe verification re-run after this commit.
