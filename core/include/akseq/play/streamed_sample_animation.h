@@ -80,6 +80,16 @@ struct StreamedNoiseRequest {
   double referenceRateHz = 44100.0;              // 44100: the PSX loop is played at 44100
   double updateHz = 60.0988;                     // the driver's own per-emulated-frame cadence
   std::size_t frameCount = 64;                   // deterministic cuts; must be >= 2
+  // LEVEL, because the reference recording is a LISTENING reference and not a sample: measured
+  // 2026-10-20, wave/noise2.wav peaks at 255/32767 (rms 152.9) while the captured noise sample it
+  // replaces is near full scale (rms ~26,900). Without this the stream wrote ~-47 dB "silence" into the
+  // instrument: Singing Mountain's noise channel rendered rms 5.7 against 300..1000 for the tonal tracks
+  // (the user's "sounds like a tone and not a noise sound"), and in Voice of Lavos the sample-4 voices ARE
+  // the PMON modulators, so silencing them removed the modulation they feed. The caller passes the RMS of
+  // the CAPTURED row's own decoded samples here; a positive value makes every frame share one gain that
+  // matches that level (the reference's own frame-to-frame variation is preserved; peaks are clamped).
+  // 0 disables the match (tests and callers that deliberately want the raw reference level).
+  double targetRms = 0.0;
 };
 
 // Build the streaming frames for the noise instrument. The loop region is replaced once per emulated frame

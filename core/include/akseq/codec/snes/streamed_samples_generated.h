@@ -1,5 +1,5 @@
 // GENERATED FILE -- do not edit by hand; edit tools/make_streamed_sample_table.py and re-run it.
-// GENERATED-PROVENANCE generator-sha256=d4c88a6e7890b679e038ea882b117e755be0595d96d62d3015a6963c88a84165 generators=tools/make_streamed_sample_table.py
+// GENERATED-PROVENANCE generator-sha256=c870c206724551ca185a0090c9f523dd955c961e44f40a76e2b99b5e15fbbf62 generators=tools/make_streamed_sample_table.py
 //
 // WHAT THIS FILE IS FOR. The user's ruling for the driver-rewritten "pitched noise" instrument
 // is the PWM trade, verbatim: "we do it like we did the pulse width modulation. It only PLAYS in
@@ -780,8 +780,14 @@ inline constexpr std::size_t kStreamedSamplePayloadByteCount =
 // user's own reference recording (wave\noise2.wav, sha256 3a4c26292c0432a2...
 // at 44100 Hz): the reference PCM is embedded below and every frame is a deterministic cut from
 // it, so the stream does not repeat in capture order and the bank build is reproducible. The C++
-// side resamples each cut onto the row's own loop duration and re-encodes it as PSX-ADPCM; nothing
-// here claims the driver's exact bytes, only the user's stated character and cadence.
+// side resamples each cut onto the row's own loop duration, applies ONE gain that matches the
+// captured row's RMS, and re-encodes it as PSX-ADPCM; nothing here claims the driver's exact
+// bytes, only the user's stated character and cadence. THE GAIN IS NOT OPTIONAL: this reference
+// recording peaks at 255/32767, and writing it raw made the instrument ~39 dB quieter than the
+// sample it replaces -- measured 2026-10-20 as Singing Mountain's noise channel rendering rms 5.7
+// against 300..1000 for the tonal tracks ("sounds like a tone and not a noise sound") and as
+// Voice of Lavos losing the PMON modulation its sample-4 modulators feed (captured row rms
+// 13,402.6; level-matched frames 13,381.7; raw frames 153.5).
 struct StreamedNoiseInstrumentRow {
   const char* label;
   const std::uint8_t* payloadSha256;  // 32 bytes: the snapshot's resident-bank payload

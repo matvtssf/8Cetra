@@ -1360,3 +1360,19 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
     streamed-noise row; PSX export states the static-representative trade; SNES export keeps base bytes and
     states the driver-streams trade; selftests 15 run/0 failed/0 skipped; ui-strings 77/77 both locales;
     full build-crash ctest 138/138.
+
+2026-10-20 The streamed noise was enabled and INAUDIBLE: the reference recording is quiet (level fix)
+  * USER: "are you sure you enabled it? Singing mountain sounds like a tone and not a noise sound. the voice
+    of lavos' second track is still not being modulated by the noise in track 1". The join/animation/writes
+    were present; the result could not be heard because `wave/noise2.wav` peaks at 255/32767 (rms 152.9) and
+    the bank wrote its cuts RAW over a near-full-scale sample: ~-39 dB of "silence" every frame.
+  * MEASURED BEFORE: Singing Mountain `301` noise channel solo rms 5.7 (tonal tracks 300..1000); Voice of
+    Lavos `999` track 4 (a sample-4 voice) rms 6.5; captured noise row rms 13,402.6 vs streamed frames
+    117..180; the PMON pair fed by a sample-4 modulator was the weak one -- the cue was there, its input was
+    silent.
+  * FIX: `capturedRowRms` decodes the row's own PSX-ADPCM and `StreamedNoiseRequest::targetRms` applies one
+    gain to every frame (the reference's own variation preserved, peaks clamped); both bank routes pass it.
+  * VERIFIED AFTER: streamed_samples 117 checks / 0 failures (row 13,402.6 / frames 13,381.7 / bank frames
+    13,381.7 / negative control 153.5 = -38.8 dB); Singing Mountain noise channel 579..795 rms per second;
+    Voice of Lavos track 4 6.5 -> 623.75 and every PMON pair still changes 263k+/264.6k samples; full ctest
+    139/139. Package rebuilt; --report lines re-checked on all four fixtures.

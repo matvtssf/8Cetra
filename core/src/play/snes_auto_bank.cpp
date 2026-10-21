@@ -776,6 +776,26 @@ CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::ui
   return out;
 }
 
+// THE LEVEL THE STREAMED NOISE MUST MATCH: the RMS of the captured row's OWN samples. This is the same
+// PSX-ADPCM the Player plays when the animation is off, so matching it keeps the instrument's level when its
+// CONTENTS are replaced. Measured 2026-10-20: the user's reference recording peaks at 255/32767, so writing
+// it raw made the stream ~47 dB quieter than the sample it replaces -- Singing Mountain's noise channel
+// rendered at rms 5.7 against 300..1000 for the tonal tracks ("sounds like a tone and not a noise sound"),
+// and in Voice of Lavos the sample-4 voices are the PMON modulators, so silencing them removed the
+// modulation they feed.
+[[nodiscard]] double capturedRowRms(const AkaoBank& bank, std::uint32_t spuStart,
+                                    std::uint32_t rowBytes) {
+  if (rowBytes == 0 || spuStart < bank.spuDest) return 0.0;
+  const std::size_t offset = spuStart - bank.spuDest;
+  if (offset + rowBytes > bank.samples.size()) return 0.0;
+  const std::vector<std::int16_t> pcm = decodeSpuAdpcm(
+      std::span<const std::uint8_t>(bank.samples.data() + offset, rowBytes));
+  if (pcm.empty()) return 0.0;
+  double power = 0.0;
+  for (const std::int16_t sample : pcm) power += static_cast<double>(sample) * sample;
+  return std::sqrt(power / static_cast<double>(pcm.size()));
+}
+
 }  // namespace
 
 // CHRONO TRIGGER'S PERCUSSION KIT, read the way the builders read it (see the header's block).
@@ -1069,6 +1089,7 @@ std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::
       StreamedNoiseRequest request;
       request.row = art;
       request.rowPsxBytes = rowEnd > art.spuStart ? rowEnd - art.spuStart : 0;
+      request.targetRms = capturedRowRms(bank, art.spuStart, request.rowPsxBytes);
       request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
                                                            codec::snes::kStreamedNoiseReferenceCount);
       request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
@@ -1564,6 +1585,7 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     StreamedNoiseRequest request;
     request.row = art;
     request.rowPsxBytes = streamedCandidateRows[r].psxBytes;
+    request.targetRms = capturedRowRms(bank, art.spuStart, request.rowPsxBytes);
     request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
                                                          codec::snes::kStreamedNoiseReferenceCount);
     request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;

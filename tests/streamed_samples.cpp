@@ -630,6 +630,29 @@ int main() {
         noiseRequest.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
         noiseRequest.updateHz = codec::snes::kStreamedNoiseUpdateHz;
         noiseRequest.frameCount = codec::snes::kStreamedNoiseFrameCount;
+        // THE LEVEL THE BANK'S OWN FRAMES USE: the captured row's RMS. Measured 2026-10-20 -- the user's
+        // reference recording peaks at 255/32767, so a raw stream made the noise instrument ~47 dB quieter
+        // than the sample it replaces (Singing Mountain's noise channel rendered rms 5.7 against 300..1000
+        // for the tonal tracks: "sounds like a tone and not a noise sound"; Voice of Lavos' sample-4 voices
+        // are the PMON modulators, so silencing them removed the modulation they feed). A positive
+        // `targetRms` makes the builder match the row's level; the reference's frame-to-frame variation is
+        // preserved.
+        const play::AkaoArticulation& noiseRow = bank->articulations[noiseArt];
+        const std::size_t noiseOffset = noiseRow.spuStart - bank->spuDest;
+        const std::size_t noiseBytes = noiseRequest.rowPsxBytes;
+        double capturedRowRms = 0.0;
+        if (noiseOffset + noiseBytes <= bank->samples.size()) {
+          const std::vector<std::int16_t> rowPcm = play::decodeSpuAdpcm(
+              std::span<const std::uint8_t>(bank->samples.data() + noiseOffset, noiseBytes));
+          double power = 0.0;
+          for (const std::int16_t sample : rowPcm) power += static_cast<double>(sample) * sample;
+          capturedRowRms = rowPcm.empty() ? 0.0 : std::sqrt(power / static_cast<double>(rowPcm.size()));
+        }
+        check(capturedRowRms > 1000.0,
+              "the captured noise row is a full-scale sample (rms " +
+                  std::to_string(static_cast<long long>(capturedRowRms)) + "), so a quiet stream would be a "
+                  "level bug");
+        noiseRequest.targetRms = capturedRowRms;
         const play::StreamedSampleAnimationResult noiseBuilt =
             play::buildStreamedNoiseAnimation(noiseRequest);
         check(noiseBuilt.ok, "the reference character builds the streamed-noise frames" +
@@ -648,6 +671,44 @@ int main() {
             if (frame.size() != loopBytes || loopBytes % 16 != 0) shaped = false;
           }
           check(shaped, "every streamed frame is exactly the row's loop-region block run");
+          // LEVEL: the frames must sit at the captured sample's level, not the reference's raw (very quiet)
+          // level. Both the direct build and the BANK's attached frames are checked, because the bank
+          // builder is the shipped path.
+          const auto framesRms = [](const std::vector<std::vector<std::uint8_t>>& frames) {
+            double sum = 0.0;
+            std::size_t n = 0;
+            for (const auto& frame : frames) {
+              for (const std::int16_t sample : play::decodeSpuAdpcm(frame)) {
+                sum += static_cast<double>(sample) * sample;
+                ++n;
+              }
+            }
+            return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
+          };
+          const double builtRms = framesRms(noiseBuilt.sample.frames);
+          std::printf("      level: captured row rms %.1f, built frames rms %.1f\n", capturedRowRms,
+                      builtRms);
+          check(builtRms > capturedRowRms * 0.6 && builtRms < capturedRowRms * 1.6,
+                "the built frames are at the captured sample's level (not the reference's raw level)");
+          play::StreamedNoiseRequest rawRequest = noiseRequest;
+          rawRequest.targetRms = 0.0;
+          const play::StreamedSampleAnimationResult rawBuilt =
+              play::buildStreamedNoiseAnimation(rawRequest);
+          check(rawBuilt.ok, "the same request without a level match still builds");
+          if (rawBuilt.ok) {
+            const double rawRms = framesRms(rawBuilt.sample.frames);
+            std::printf("      level without the match: %.1f (a %.1f dB drop)\n", rawRms,
+                        20.0 * std::log10(rawRms / std::max(builtRms, 1.0)));
+            check(rawRms < builtRms * 0.1,
+                  "NEGATIVE CONTROL: without the level match the stream is >20 dB quieter than the sample "
+                  "it replaces -- the measured defect this check exists for");
+          }
+          if (!bank->streamedSamples.empty()) {
+            const double bankRms = framesRms(bank->streamedSamples.front().frames);
+            std::printf("      bank-attached frames rms %.1f\n", bankRms);
+            check(bankRms > capturedRowRms * 0.6 && bankRms < capturedRowRms * 1.6,
+                  "the BANK's attached stream is level-matched too (the shipped path, not just the builder)");
+          }
           std::printf("      noise row: %u PSX byte(s), loop at +%zu, %zu frame(s) of %zu byte(s)\n",
                       noiseRequest.rowPsxBytes, noiseBuilt.sample.attackBytes,
                       noiseBuilt.sample.frames.size(), loopBytes);

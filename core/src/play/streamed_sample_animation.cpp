@@ -3,6 +3,7 @@
 
 #include "akseq/play/streamed_sample_animation.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -166,6 +167,22 @@ StreamedSampleAnimationResult buildStreamedNoiseAnimation(const StreamedNoiseReq
     return refuse("the reference recording holds " + std::to_string(request.referencePcm.size()) +
                   " sample(s); two full cuts need " + std::to_string(need * 2u));
   }
+  // ONE GAIN FOR EVERY FRAME, from the captured row's own level. The reference recording is a listening
+  // reference (peak 255/32767 as embedded), so writing it raw made the instrument ~47 dB quieter than the
+  // sample it replaces -- measured as Singing Mountain's noise track at rms 5.7 against 300..1000 for the
+  // tonal tracks, and as Voice of Lavos losing the PMON modulation its sample-4 modulators feed.
+  double gain = 1.0;
+  if (request.targetRms > 0.0) {
+    double referencePower = 0.0;
+    for (const std::int16_t sample : request.referencePcm) {
+      referencePower += static_cast<double>(sample) * sample;
+    }
+    const double referenceRms =
+        std::sqrt(referencePower / static_cast<double>(request.referencePcm.size()));
+    if (!(referenceRms > 0.0)) return refuse("the reference recording is silent, so it cannot be levelled");
+    gain = request.targetRms / referenceRms;
+    if (!std::isfinite(gain) || gain <= 0.0) return refuse("the level match produced a non-positive gain");
+  }
   // DETERMINISTIC CUTS, NOT IN CAPTURE ORDER: a mix such as this spreads the cuts over the recording so the
   // stream does not repeat as a short cycle, while a rebuilt bank produces the same frames every time.
   std::vector<std::vector<std::uint8_t>> frames;
@@ -179,6 +196,12 @@ StreamedSampleAnimationResult buildStreamedNoiseAnimation(const StreamedNoiseReq
     const std::size_t offset = positiveModulo(mix, span);
     std::vector<std::int16_t> cut(request.referencePcm.begin() + static_cast<std::ptrdiff_t>(offset),
                                   request.referencePcm.begin() + static_cast<std::ptrdiff_t>(offset + need));
+    if (gain != 1.0) {
+      for (std::int16_t& sample : cut) {
+        const double scaled = static_cast<double>(sample) * gain;
+        sample = static_cast<std::int16_t>(std::clamp(scaled, -32000.0, 32000.0));
+      }
+    }
     if (loopSamples != need) {
       cut = resamplePcm(cut, request.referenceRateHz, kPsxNativeRate, 0, /*looped=*/false);
       if (cut.size() < loopSamples || cut.size() - loopSamples > kPsxSamplesPerBlock) {

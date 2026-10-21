@@ -1038,6 +1038,44 @@ commands, so the Player keeps the noise modulation alive for the rest of the son
 measurement: model the driver's own clear-on-voice-end rule (or emit the offs) and re-compare this table --
 recorded as an open item, not guessed at here.
 
+
+**THE LEVEL DEFECT: the stream was ENABLED AND INAUDIBLE (measured and fixed 2026-10-20, after the user's
+follow-up: "are you sure you enabled it? Singing mountain sounds like a tone and not a noise sound. the voice
+of lavos' second track is still not being modulated by the noise in track 1").** The join, the animation and
+the per-frame writes were all present and measured -- and the result could not be heard, for a reason none of
+the earlier checks looked at: **the user's reference recording is a very quiet file.** `wave/noise2.wav` peaks
+at **255 of 32767** (rms 152.9); the sample it replaces is near full scale. The bank builder encoded the
+reference cuts RAW, so it was writing roughly **-39 dB "silence"** into the noise instrument's loop every
+frame. The instrument was, in effect, muted.
+
+MEASURED, BEFORE THE FIX (all through the app's own model and bank, i.e. the Player path the app uses):
+
+| check | measurement |
+|---|---|
+| Singing Mountain `301`, the noise channel (track 6) solo | **rms 5.7** against 300..1000 for the tonal tracks -> the user hears the tones and no noise |
+| Voice of Lavos `999`, track 4 solo (a sample-4 voice) | **rms 6.5** against 1200+ for the carriers; tracked down to the streamed loop being near-silent |
+| the captured noise row vs the first streamed frames | row rms **13,402.6**, frames **117..180** (-38.8 dB) |
+| Voice of Lavos PMON pairs | pair `4 -> 5` (sample-4 modulator feeding a carrier) was the weak one; the PMON cue was present, its INPUT was silent |
+
+THE FIX: the noise frames are levelled to the captured row. `capturedRowRms` decodes the row's own PSX-ADPCM
+(the exact samples the Player plays when the animation is off) and `StreamedNoiseRequest::targetRms` applies
+**one gain to every frame**, so the instrument keeps its level and the reference's own frame-to-frame
+variation, with peaks clamped. Both bank routes pass the row's RMS (slot bank and generic auto bank).
+
+VERIFIED, AFTER THE FIX:
+* `tests/streamed_samples.cpp`: **117 checks, 0 failures** -- captured row rms 13,402.6, built frames
+  13,381.7, the bank-attached frames 13,381.7, and the negative control with `targetRms = 0` measures
+  **153.5 (-38.8 dB)**, i.e. the defect this check exists for. (The negative control fails if the gain is
+  removed, so the check cannot pass on the old behaviour.)
+* Singing Mountain's noise channel (track 6) solo: **rms 579..795** per second across the whole song, now in
+  line with the tonal tracks -- the noise is audible.
+* Voice of Lavos track 4 solo: **rms 6.5 -> 623.75**; tracks 2/4 (the sample-4 modulators) and their carriers
+  now all render in the 600..1500 rms range, and every PMON pair changes 263,000+ of 264,600 samples when the
+  cues are removed.
+* Full `ctest --test-dir build-crash`: **139/139 passed**.
+* The shipped package was rebuilt and its `--report` re-checked on the four fixtures (the streamed-noise row
+  sentence is unchanged; the difference is audio, and the numbers above are the measurement of it).
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the
