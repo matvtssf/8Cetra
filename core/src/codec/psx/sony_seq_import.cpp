@@ -48,6 +48,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1577,30 +1578,37 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
       programBends[bend.program].push_back(&bend);
     }
   }
+  // A streamed VIBRATO inside a bend gesture: the sequence alternates the wheel by a constant step
+  // for a stretch, ON TOP of a held/sliding centre. Silent Beyond's flute is the reference: the slur
+  // ramps up to +5 st, then holds while the wheel alternates 11592/11692 (a +-50-unit vibrato at
+  // ~4.4 Hz) for ~1.7 s, then ramps back. The user: "when it gets high it's supposed to delay
+  // slightly and have an LFO for vibrato".
+  struct BendStretch {
+    std::size_t first = 0;
+    std::size_t last = 0;
+    bool periodic = false;            // a genuine fast oscillation (arms B4/B5)
+    int shape = 6;                    // FF7 LFO form: 1 square, 9 triangle, 6 sine
+    double amplitudeFraction = 0.0;   // MEDIAN half-swing between reversals, wheel fraction
+    double halfPeriodTicks = 0.0;     // median reversal spacing, model ticks
+  };
   struct BendRun {
     std::vector<const BendRecord*> events;
-    // Per event: the wheel fraction carried as A4/D8. A genuine vibrato carries only its moving
-    // CENTRE here (the oscillation goes to B4/B5); a slur or ramp carries its raw staircase values.
+    // Per event: the wheel fraction carried as A4/D8 (the gesture centre inside a vibrato stretch,
+    // the raw staircase elsewhere).
     std::vector<double> carryFraction;
-    bool periodic = false;            // a genuinely alternating streamed vibrato
-    int shape = 6;                    // FF7 LFO form: 1 square, 9 triangle, 6 sine
-    double amplitudeFraction = 0.0;   // half the RESIDUAL peak-to-peak, in wheel fraction
-    double halfPeriodTicks = 0.0;     // mean residual-extrema spacing, model ticks
-    int reversals = 0;
-    bool hasTrend = false;            // the oscillation sits on a moving centre (slur + vibrato)
+    std::vector<BendStretch> stretches;
   };
   std::map<int, std::vector<BendRun>> programRuns;      // stable storage: no reallocation below
   std::map<const BendRecord*, const BendRun*> runOfEvent;
   std::map<const BendRecord*, double> carryFractionOfEvent;
   constexpr int kRunGapTicks = 96;                     // 2 quarters: a longer gap starts a new gesture
-  constexpr double kPeriodicAmplitudeFraction = 0.01;  // 2 cents at a 2-semitone range
-  // VIBRATO vs SLUR is a RATE question, not an amplitude one. A streamed vibrato alternates every few
-  // model ticks (103 Four Valiant Hearts: one reversal per 12 ticks); a slur or a held bend dithers
-  // every 40..80 ticks. Measuring only "direction changes >= 1" made every slur (up-then-back) and
-  // every held bend a B4 warble: the user's "the vibrato is erroring out during the parts where
-  // there's supposed to be slurs" / "there isn't even a pitch bend parsed" on FF5 PSX.
-  constexpr int kVibratoMaxHalfPeriodTicks = 30;
-  constexpr int kVibratoMinReversals = 4;
+  // The sequences quantise the bend register in ~100-unit steps (Silent Beyond's hold alternates
+  // 11592/11692) and dither the LSB by +-1. A vibrato leg must clear the LSB; a held bend's
+  // quantisation must NOT be mistaken for a vibrato, which is what armed a +-150-cent warble on the
+  // flute. The amplitude test below uses the step size, and the LSB sits two orders below it.
+  constexpr double kWheelVibratoStepFraction = 0.003;  // ~25 wheel units
+  constexpr int kVibratoMaxHalfPeriodTicks = 40;       // ~4-6 Hz at the corpus tempos
+  constexpr int kVibratoMinLegs = 4;                   // at least two full cycles
   for (auto& [program, events] : programBends) {
     std::vector<BendRun> runs;
     std::vector<const BendRecord*> run;
@@ -1613,86 +1621,86 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
       for (std::size_t i = 0; i < run.size(); ++i) {
         fractions[i] = (static_cast<double>(run[i]->value) - 8192.0) / 8192.0;
       }
-      // Reversal ticks on the stream with a DEADBAND. The sequences dither the LSB (+-1 wheel unit)
-      // and a held bend can dither by ~100 units; counting those as direction changes made a slow
-      // slur ramp look like a fast vibrato, after which the trend carry invented semitone offsets
-      // the source never played. That was the user's "flute ... freaking out and playing incorrect
-      // notes" in Silent Beyond.
-      constexpr double kWheelDeadband = 0.01;  // 2% of the wheel (~82 units): the streams quantise a
-      std::vector<int> reversalTicks;
+      // Reversals of a movement larger than the LSB dither.
+      constexpr double kReverseDeadband = 0.0005;  // 4 wheel units
       std::vector<std::size_t> reversalIndices;
       double anchor = fractions[0];
       int previousDirection = 0;
       for (std::size_t i = 1; i < run.size(); ++i) {
         const double delta = fractions[i] - anchor;
-        if (std::abs(delta) < kWheelDeadband) continue;
+        if (std::abs(delta) < kReverseDeadband) continue;
         const int direction = delta > 0.0 ? 1 : -1;
         if (previousDirection != 0 && direction != previousDirection) {
-          reversalTicks.push_back(run[i]->tick);
           reversalIndices.push_back(i);
         }
         previousDirection = direction;
         anchor = fractions[i];
       }
-      info.reversals = static_cast<int>(reversalTicks.size());
-      double meanHalfPeriod = 0.0;
-      if (reversalTicks.size() >= 2) {
-        meanHalfPeriod = static_cast<double>(reversalTicks.back() - reversalTicks.front()) /
-                         static_cast<double>(reversalTicks.size() - 1);
+      // A VIBRATO STRETCH is a maximal sequence of reversals that are both FAST (spacing <= the
+      // vibrato period bound) and LARGE (the leg's half-swing clears the quantisation step). This is
+      // how the flute's held high note gets its delayed LFO while the slurs around it stay slurs.
+      info.carryFraction = fractions;
+      std::size_t legBegin = 0;
+      bool inStretch = false;
+      for (std::size_t k = 1; k < reversalIndices.size(); ++k) {
+        const std::size_t a = reversalIndices[k - 1];
+        const std::size_t b = reversalIndices[k];
+        const double legHalfSwing = std::abs(fractions[b] - fractions[a]) * 0.5;
+        const int spacing = run[b]->tick - run[a]->tick;
+        const bool fast = spacing > 0 && spacing <= kVibratoMaxHalfPeriodTicks;
+        const bool large = legHalfSwing >= kWheelVibratoStepFraction;
+        if (fast && large) {
+          if (!inStretch) {
+            legBegin = a;
+            inStretch = true;
+          }
+        } else if (inStretch) {
+          info.stretches.push_back(BendStretch{a, b, false, 6, 0.0, 0.0});
+          info.stretches.back().first = legBegin;
+          inStretch = false;
+        }
       }
-      // The oscillation's amplitude is the MEDIAN half-swing between consecutive reversals, not the
-      // run's global peak-to-peak: a run may contain ramps and holds as well as a vibrato, and the
-      // global range then reports the ramps as depth. That armed a +-150-cent warble on Silent
-      // Beyond's flute. A genuine vibrato has every leg of a similar swing; a held bend's
-      // quantisation dither has tiny legs and falls under the threshold.
-      double amplitudeFraction = 0.0;
-      if (reversalIndices.size() >= 2) {
+      if (inStretch) {
+        info.stretches.push_back(BendStretch{legBegin, reversalIndices.back(), false, 6, 0.0, 0.0});
+      }
+      for (BendStretch& stretch : info.stretches) {
+        if (stretch.last > stretch.first) ++stretch.last;  // include the closing event
+        if (stretch.last > run.size() - 1) stretch.last = run.size() - 1;
+        std::vector<double> spacings;
         std::vector<double> legSwings;
-        legSwings.reserve(reversalIndices.size() - 1);
-        for (std::size_t i = 1; i < reversalIndices.size(); ++i) {
-          legSwings.push_back(
-              std::abs(fractions[reversalIndices[i]] - fractions[reversalIndices[i - 1]]) * 0.5);
+        std::size_t legs = 0;
+        for (std::size_t k = 1; k < reversalIndices.size(); ++k) {
+          if (reversalIndices[k] < stretch.first || reversalIndices[k] > stretch.last) continue;
+          spacings.push_back(static_cast<double>(run[reversalIndices[k]]->tick -
+                                                 run[reversalIndices[k - 1]]->tick));
+          legSwings.push_back(std::abs(fractions[reversalIndices[k]] -
+                                       fractions[reversalIndices[k - 1]]) *
+                              0.5);
+          ++legs;
         }
+        if (legs < static_cast<std::size_t>(kVibratoMinLegs) || spacings.empty()) continue;
+        std::sort(spacings.begin(), spacings.end());
         std::sort(legSwings.begin(), legSwings.end());
-        amplitudeFraction = legSwings[legSwings.size() / 2];
-      }
-      info.carryFraction = fractions;  // default: the raw staircase, event by event
-      const bool oscillation = info.reversals >= kVibratoMinReversals && meanHalfPeriod > 0.0 &&
-                               meanHalfPeriod <= static_cast<double>(kVibratoMaxHalfPeriodTicks) &&
-                               amplitudeFraction >= kPeriodicAmplitudeFraction;
-      info.periodic = false;
-      if (oscillation) {
-        // The CENTRE of the oscillation as a LOCAL LINEAR fit over about one cycle. This is the
-        // ABSOLUTE bend the source holds at each event. A global least-squares line through a
-        // ramp+hold gesture drifts away from it (and from zero at the start), which made the flute
-        // jump a major third at a note-on and keep climbing while the source sat still.
-        //
-        // The cycle length is the MEDIAN spacing of reversals divided by the mean event spacing,
-        // not the mean spacing: the streams oscillate in bursts (a held note dithers every event,
-        // while a ramp or a centre stretch has no reversals at all) and the mean spacing would make
-        // the window long enough to see the ramp before it starts, which is exactly how the centre
-        // drifted into the future and the flute played wrong notes.
-        double cycleEvents = 8.0;
-        if (info.reversals >= 2 && run.size() >= 3) {
-          std::vector<double> spacings;
-          spacings.reserve(reversalTicks.size() - 1);
-          for (std::size_t i = 1; i < reversalTicks.size(); ++i) {
-            spacings.push_back(static_cast<double>(reversalTicks[i] - reversalTicks[i - 1]));
-          }
-          std::sort(spacings.begin(), spacings.end());
-          const double medianSpacing = spacings[spacings.size() / 2];
-          const double meanEventSpacing =
-              static_cast<double>(run.back()->tick - run.front()->tick) /
-              static_cast<double>(run.size() - 1);
-          if (meanEventSpacing > 0.0) {
-            cycleEvents = 2.0 * medianSpacing / meanEventSpacing;
-          }
+        stretch.halfPeriodTicks = spacings[spacings.size() / 2];
+        stretch.amplitudeFraction = legSwings[legSwings.size() / 2];
+        stretch.periodic = stretch.amplitudeFraction >= kWheelVibratoStepFraction;
+        // The centre inside the stretch: a LOCAL LINEAR fit over one cycle, using the median
+        // reversal spacing as the window. It follows a moving centre but cannot see a ramp before it
+        // starts (the old global line did, and put the flute a major third sharp at its note-on).
+        const double meanEventSpacing =
+            run.size() > 1
+                ? static_cast<double>(run.back()->tick - run.front()->tick) /
+                      static_cast<double>(run.size() - 1)
+                : 0.0;
+        std::size_t window = 2;
+        if (stretch.last > stretch.first && meanEventSpacing > 0.0) {
+          window = std::max<std::size_t>(2, std::min<std::size_t>(
+              static_cast<std::size_t>(std::lround(stretch.halfPeriodTicks / meanEventSpacing)),
+              16));
         }
-        std::size_t halfWindow = static_cast<std::size_t>(std::lround(cycleEvents));
-        halfWindow = std::max<std::size_t>(2, std::min<std::size_t>(halfWindow, 16));
-        for (std::size_t i = 0; i < run.size(); ++i) {
-          const std::size_t begin = i > halfWindow ? i - halfWindow : 0;
-          const std::size_t last = std::min(run.size() - 1, i + halfWindow);
+        for (std::size_t i = stretch.first; i <= stretch.last; ++i) {
+          const std::size_t begin = i > window ? i - window : stretch.first;
+          const std::size_t last = std::min(stretch.last, i + window);
           const double centreT = static_cast<double>(run[i]->tick);
           double sumT = 0.0, sumY = 0.0, sumTT = 0.0, sumTY = 0.0;
           for (std::size_t j = begin; j <= last; ++j) {
@@ -1706,60 +1714,41 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           const double denom = n * sumTT - sumT * sumT;
           if (denom > 1e-9) {
             const double slope = (n * sumTY - sumT * sumY) / denom;
-            info.carryFraction[i] = (sumY - slope * sumT) / n;  // the fit AT the centre event
+            info.carryFraction[i] = (sumY - slope * sumT) / n;
           } else {
             info.carryFraction[i] = sumY / n;
           }
         }
-        std::vector<double> residual(run.size());
-        for (std::size_t i = 0; i < run.size(); ++i) {
-          residual[i] = fractions[i] - info.carryFraction[i];
+        // The wave form from the raw levels inside the stretch.
+        std::vector<long long> levels;
+        for (std::size_t i = stretch.first; i <= stretch.last; ++i) {
+          levels.push_back(std::llround(fractions[i] * 1000.0));
         }
-        info.amplitudeFraction = amplitudeFraction;
-        info.periodic = true;
-        {
-          // The wave form from the run's own RAW levels. (Using the residual's levels would need a
-          // perfect centre: a local fit wobbles by a few percent at window edges and splits a
-          // two-level square into many levels. The raw levels are exact for the pure wave forms this
-          // selector exists for; a vibrato on a moving centre may then read as sine, which only
-          // changes the rate law's loop length and stays within a factor of the measured rate.)
-          std::vector<long long> levels;
-          levels.reserve(run.size());
-          for (const double value : fractions) levels.push_back(std::llround(value * 1000.0));
-          std::vector<long long> unique = levels;
-          std::sort(unique.begin(), unique.end());
-          unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
-          std::vector<long long> stepSizes;
-          for (std::size_t i = 1; i < levels.size(); ++i) {
-            if (levels[i] != levels[i - 1]) stepSizes.push_back(std::llabs(levels[i] - levels[i - 1]));
+        std::sort(levels.begin(), levels.end());
+        levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+        std::vector<long long> stepSizes;
+        for (std::size_t i = stretch.first + 1; i <= stretch.last; ++i) {
+          const double a = fractions[i - 1];
+          const double b = fractions[i];
+          if (std::abs(b - a) > kReverseDeadband) {
+            stepSizes.push_back(std::llround(std::abs(b - a) * 1000.0));
           }
-          std::sort(stepSizes.begin(), stepSizes.end());
-          stepSizes.erase(std::unique(stepSizes.begin(), stepSizes.end()), stepSizes.end());
-          if (unique.size() <= 2) {
-            info.shape = 1;  // square: LFO_FORM_01 is +full/-full (loop length 2)
-          } else if (stepSizes.size() <= 2) {
-            info.shape = 9;  // triangle: LFO_FORM_09 (loop length 16)
-          } else {
-            info.shape = 6;  // sine: LFO_FORM_06 (loop length 39)
-          }
-          std::vector<int> extrema;
-          for (std::size_t i = 1; i + 1 < run.size(); ++i) {
-            const bool peak = residual[i] >= residual[i - 1] && residual[i] >= residual[i + 1];
-            const bool trough = residual[i] <= residual[i - 1] && residual[i] <= residual[i + 1];
-            if (peak || trough) extrema.push_back(run[i]->tick);
-          }
-          if (extrema.size() >= 2) {
-            info.halfPeriodTicks = static_cast<double>(extrema.back() - extrema.front()) /
-                                   static_cast<double>(extrema.size() - 1);
-          }
-          if (info.halfPeriodTicks <= 0.0) {
-            info.halfPeriodTicks =
-                std::max(1.0, static_cast<double>(run.back()->tick - run.front()->tick) / 4.0);
-          }
-          info.hasTrend = std::abs(info.carryFraction.back() - info.carryFraction.front()) >=
-                          2.0 * info.amplitudeFraction;
+        }
+        std::sort(stepSizes.begin(), stepSizes.end());
+        stepSizes.erase(std::unique(stepSizes.begin(), stepSizes.end()), stepSizes.end());
+        if (levels.size() <= 2) {
+          stretch.shape = 1;  // square: LFO_FORM_01 is +full/-full (loop length 2)
+        } else if (stepSizes.size() <= 2) {
+          stretch.shape = 9;  // triangle: LFO_FORM_09 (loop length 16)
+        } else {
+          stretch.shape = 6;  // sine: LFO_FORM_06 (loop length 39)
         }
       }
+      // Drop stretches that are not a real vibrato.
+      info.stretches.erase(
+          std::remove_if(info.stretches.begin(), info.stretches.end(),
+                         [](const BendStretch& stretch) { return !stretch.periodic; }),
+          info.stretches.end());
       runs.push_back(std::move(info));
       run.clear();
     };
@@ -1821,7 +1810,18 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           continue;
         }
         const auto runIt = runOfEvent.find(&bend);
-        if (runIt != runOfEvent.end() && runIt->second->periodic) {
+        bool inStretch = false;
+        if (runIt != runOfEvent.end()) {
+          for (const BendStretch& stretch : runIt->second->stretches) {
+            const BendRecord* first = runIt->second->events[stretch.first];
+            const BendRecord* last = runIt->second->events[stretch.last];
+            if (bend.tick >= first->tick && bend.tick <= last->tick) {
+              inStretch = true;
+              break;
+            }
+          }
+        }
+        if (inStretch) {
           ++bendCounts.vibrato;
         } else {
           ++bendCounts.slide;
@@ -1844,48 +1844,28 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
       if (inNote.empty()) continue;
       std::vector<Event>& events = noteBendEvents[noteIndex];
       const int noteEnd = note.startTick + note.duration;
-      // The periodic gesture this note hears (the run with the most events inside the note), if any.
-      std::map<const BendRun*, int> runCounts;
+      // The vibrato stretches this note hears. The B4 delay operand counts from the last key-on, so
+      // arming at the note start with the stretch's own offset is exactly the source's delayed LFO
+      // (Silent Beyond's flute: the slur ramps up first, then the vibrato starts ~0.85 s in).
+      std::set<const BendRun*> runsHeard;
       for (const BendRecord* bend : inNote) {
         const auto runIt = runOfEvent.find(bend);
-        if (runIt != runOfEvent.end()) ++runCounts[runIt->second];
+        if (runIt != runOfEvent.end()) runsHeard.insert(runIt->second);
       }
-      const BendRun* periodic = nullptr;
-      int periodicCount = 0;
-      for (const auto& [run, count] : runCounts) {
-        if (run->periodic && count > periodicCount) {
-          periodic = run;
-          periodicCount = count;
-        }
-      }
-      if (periodic != nullptr) {
-        const int rangeSemitones = effectiveRangeFor(note, *periodic->events.front());
-        const double amplitudeCents =
-            periodic->amplitudeFraction * static_cast<double>(rangeSemitones) * 100.0;
-        if (amplitudeCents >= 2.0 && periodic->halfPeriodTicks > 0.0) {
-          // The delay counts from the last key-on, so arming at the note start with the run's own
-          // offset is the same gesture the source starts mid-note.
-          int firstInNote = note.startTick;
-          int lastInNote = noteEnd;
-          for (const BendRecord* bend : inNote) {
-            const auto runIt = runOfEvent.find(bend);
-            if (runIt == runOfEvent.end() || runIt->second != periodic) continue;
-            firstInNote = bend->tick;
-            lastInNote = bend->tick;
-            break;
-          }
-          for (auto it = inNote.rbegin(); it != inNote.rend(); ++it) {
-            const auto runIt = runOfEvent.find(*it);
-            if (runIt != runOfEvent.end() && runIt->second == periodic) {
-              lastInNote = (*it)->tick;
-              break;
-            }
-          }
-          const int delay = std::clamp(firstInNote - note.startTick, 0, 255);
-          const double cycleSeconds = 2.0 * periodic->halfPeriodTicks *
-                                      secondsPerTickAt(tempoMap, periodic->events.front()->tick);
+      for (const BendRun* run : runsHeard) {
+        for (const BendStretch& stretch : run->stretches) {
+          const int firstTick = run->events[stretch.first]->tick;
+          const int lastTick = run->events[stretch.last]->tick;
+          if (lastTick <= note.startTick || firstTick >= noteEnd) continue;
+          const int rangeSemitones = effectiveRangeFor(note, *run->events[stretch.first]);
+          const double amplitudeCents =
+              stretch.amplitudeFraction * static_cast<double>(rangeSemitones) * 100.0;
+          if (amplitudeCents < 2.0 || stretch.halfPeriodTicks <= 0.0) continue;
+          const int delay = std::clamp(firstTick - note.startTick, 0, 255);
+          const double cycleSeconds = 2.0 * stretch.halfPeriodTicks *
+                                      secondsPerTickAt(tempoMap, firstTick);
           const double hz = cycleSeconds > 0.0 ? 1.0 / cycleSeconds : 5.0;
-          const int rateOperand = vibratoRateOperand(hz, periodic->shape);
+          const int rateOperand = vibratoRateOperand(hz, stretch.shape);
           const int depthOperand = vibratoDepthOperand(amplitudeCents);
           Event arm;
           arm.tick = note.startTick;
@@ -1895,7 +1875,7 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           arm.operandBytes = 3;
           arm.raw[0] = static_cast<std::uint8_t>(delay);
           arm.raw[1] = static_cast<std::uint8_t>(rateOperand & 0x7F);
-          arm.raw[2] = static_cast<std::uint8_t>(periodic->shape);
+          arm.raw[2] = static_cast<std::uint8_t>(stretch.shape);
           arm.operand = rateOperand;
           events.push_back(arm);
           Event depth;
@@ -1908,7 +1888,7 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           depth.operand = depthOperand;
           events.push_back(depth);
           Event off;
-          off.tick = std::min(noteEnd, lastInNote + 1);
+          off.tick = std::min(noteEnd, lastTick + 1);
           off.opcode = 0xB6;
           off.category = Category::Control;
           off.mnemonic = "VibratoOff";
@@ -1916,26 +1896,26 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           events.push_back(off);
           ++bendCounts.b4Events;
           ++vibratoRuns;
-          if (periodic->shape == 1) ++squareRuns;
-          else if (periodic->shape == 9) ++triangleRuns;
+          if (stretch.shape == 1) ++squareRuns;
+          else if (stretch.shape == 9) ++triangleRuns;
           else ++sineRuns;
         }
       }
       // The carried movement: instant A4 whole-semitone steps + a D8 fractional residual chosen on
       // the Player's attainable 1/16-semitone grid. The gesture's own state starts at zero for this
       // note because the driver does not carry a bend into a key-on (abs_same measures exactly that).
-      // FOR A VIBRATO RUN ONLY THE MOVING CENTRE IS CARRIED HERE; the oscillation is the B4/B5 above.
+      // Inside a vibrato stretch only the moving CENTRE is carried here; the oscillation is B4/B5.
       int emittedSemitones = 0;
       int emittedTuning = 0;
       for (const BendRecord* bend : inNote) {
         const int rangeSemitones = effectiveRangeFor(note, *bend);
         if (rangeSemitones == 0) continue;
-        double fraction = (static_cast<double>(bend->value) - 8192.0) / 8192.0;
-        const auto runIt = runOfEvent.find(bend);
-        if (runIt != runOfEvent.end() && runIt->second->periodic) {
-          const auto carryIt = carryFractionOfEvent.find(bend);
-          if (carryIt != carryFractionOfEvent.end()) fraction = carryIt->second;
-        }
+        // The carried fraction is the gesture centre inside a vibrato stretch and the raw staircase
+        // value elsewhere; the oscillation itself is the B4/B5 arm above.
+        const auto carryIt = carryFractionOfEvent.find(bend);
+        const double fraction = carryIt != carryFractionOfEvent.end()
+            ? carryIt->second
+            : (static_cast<double>(bend->value) - 8192.0) / 8192.0;
         const double cents = fraction * static_cast<double>(rangeSemitones) * 100.0;
         // Pick the whole-semitone step and the D8 residual that together land closest to `cents` on
         // the Player's grid: A4 is exact semitones (16 internals each), D8 is lround(raw*1.5)/16.
@@ -1989,7 +1969,7 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
     }
     std::map<const BendRun*, bool> slideRunSeen;
     for (const auto& [bend, run] : runOfEvent) {
-      if (!run->periodic) slideRunSeen[run] = true;
+      if (run->stretches.empty()) slideRunSeen[run] = true;
     }
     bendCounts.slideRuns = static_cast<int>(slideRunSeen.size());
   }

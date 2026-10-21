@@ -1147,6 +1147,17 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
     driver-update-rate-aware LFO is not implemented).
 
 
+2026-10-20 late FF5 PSX modulation round, correction 3 (the user: "when it gets high it's supposed to delay
+slightly and have an LFO for vibrato"). The held high note's 11592/11692 alternation is a STREAMED VIBRATO, not
+quantisation noise, and a run-level model cannot express it (the same run holds the slurs on both sides). The
+importer now detects VIBRATO STRETCHES inside a run: fast (<=40 model ticks) + large (>=0.003 wheel) reversals;
+the stretch centre is carried as A4/D8 (local linear, one-cycle median-spacing window), depth = median leg
+half-swing, rate = median half-period, and B4 is armed at the note start with the stretch's own DELAY plus B6 at
+its end. Measured 218: vibrato 46, b4 4, slide 583, a4 100, d8 89; the flute at 4:55.53 arms B4 delay 112 ticks
+(~1.6 s, after the ~1.36 s ramp), rate 3, shape 9, depth 9. 103 still arms 31 B4/B5 arms and its rendered
+vibrato check passes; tracks 6/7 carry the 3:46.87-3:48.22 A4 staircase. ps1seq_import 247 checks 0 failures;
+full ctest 137/137 on build-verify. Docs: docs/110 9.2. NOTE: the packaged app still needs a relink/package
+(the user-launched build-ui instance holds the link); importer and tests are built and green.
 2026-10-20 late FF5 PSX modulation round, correction 2 (the user: "the flute at track 1 measure 108 4:55.53 is
 freaking out and playing incorrect notes"). Fixed in core/src/codec/psx/sony_seq_import.cpp:
   * The long flute note at source tick 205560 is a held bend (centre dither, one ramp up, hold, back). Round 4
@@ -1227,3 +1238,62 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
     transport loop wrap. Tests: sntp_import 2,731 checks 0 failures (was 2,724; [7] added), test_spu_adsr
     265,018 checks 0 failures; full ctest and selftests re-run before the commit. Docs: docs/112 and
     docs/113 new, docs/README and this file updated.
+
+2026-10-20 Streamed-sample / pitched-noise round (docs/94 section 6D4; the user's noise-generator clock complaint)
+  * THE USER'S COMPLAINT, FIXED: "please correct the clock speed of the noise generator for the CT driver,
+    it's not playing the right pitch. I told the last LLM 3 times and it ignored it." The previous round
+    made the MODEL right (V4/V4-CT converter emits `0xAC` with bit 7 + the S-DSP NCK; tests/ct_snes section
+    W proved it) but nothing checked the PLAYER's copy: `player.cpp`'s `0xAC` cue builder did
+    `e.operand & 0x3F`, which deletes bit 7, so the flagged operand fell through to `setNoiseClock()` and
+    the NCK's numeric value was applied as a PSX clock -- NCK 16 (500 Hz) played as PSX clock 16 =
+    **21.5 Hz** (and NCK 19 as 21.5 Hz too; the low two clock bits are fractional). About 4.5 octaves low.
+    Fixed by carrying the operand byte (`& 0xFF`); `apply()` already branches on bit 7. MEASURED in
+    tests/playback_window.cpp: flagged `0x80|16` vs plain `16` now differ in 175,652/176,400 samples and
+    the middle second has 558 vs 25 level transitions (~22x); negative control on the reverted line: 0
+    samples differ, 25 vs 25 transitions, 2 checks fail. Committed 0808a67, pushed; full ctest 137/137.
+  * THE STREAMED-SAMPLE QUESTION, MEASURED (the user's "ARAM modified noise sample ... 79 sample sound ...
+    MUST be updating in real time"): a per-emulated-frame Mesen 2 capture (new
+    tools/capture_streamed_sample.py, headless via tools/mesen_launch.ps1, survey + frame-exact focus
+    modes) over **12 fixtures, 31,773 emulated frames (8.8 emulated minutes), 9,839 complete state
+    samples**: NO played DIR slot's payload is rewritten anywhere. Named set: FF6 "Strong Wind"/ff6-s03
+    slots 3+4 (the PMON noise modulator SRCN 4 at pitch 689..2589 and its carrier) static; FF6 "Slam
+    Shuffle"/ff6-205 slots 1-7 (incl. SRCN 7 at 12384/24576) static; FF5 "Musica Machina" 8 played slots
+    static; CT "999 Voice of Lavos" slots 1/4/6/32/33 (incl. the 45-byte slot 4) static. Eight more CT/FF6
+    ambient SFX rips (Blackbird Outside, Earthquake, Rain and Flowing Water, Tsunami, Fall of Zeal, Ocean
+    Waves, Time Vortex, Rumbling) all static too. The only animated sample-area payload in the corpus is
+    CT's RESIDENT PWM PULSE slot 16 ($1DC2/$1DCB): rewritten once per emulated frame (59.05/53.87 Hz on two
+    runs, median interval 1 frame), 31 duties 33..63 of 64, triangle period 19.87 frames = 3.025 Hz
+    (reproduces docs/94 section 6's 19.716/3.048), never played by any of the 12 fixtures and already
+    modelled by PwmPulse. The other "animated" spans are the S-DSP echo ring and stale DIR entries aliasing
+    driver variables (ff6-205 slot 74's `$F86C` byte cycle is unplayed). So the pitched-noise instrument's
+    sample is STATIC; the real-time thing was the APU noise generator, whose clock the fix above repaired.
+  * BUILT: `AkaoBank::StreamedSample` (the PwmPulse pattern generalised: loopAddress/attackBytes/
+    updateHz/staticFrame/frames), `Player::applyStreamedSampleFrame` + the render-loop wake (exactly like
+    `applyPwmFrame`), and the measured data as code: tools/make_streamed_sample_table.py ->
+    core/include/akseq/codec/snes/streamed_samples_generated.h (12 capture rows, 42 played-slot rows all
+    static, 1 animated row = the resident pulse's 63 captured 45-byte states) with hard count checks and
+    provenance registered in tools/check_generated_provenance.py. `buildSnesSpcSlotBankForImport` joins a
+    snapshot by WHOLE-FILE sha256, records `AkaoBank::streamedCapture` and appends the measured verdict to
+    the `--report` bank line ("streamed-sample capture: Voice of Lavos -- 5 played sample slot(s) measured
+    STATIC over 630 emulated frame(s) ... the only animated ARAM payload ... resident PWM pulse (slot 16,
+    63 captured state(s) ...)"). The generic attach seam (kind 1) is wired and refuses a capture that does
+    not fit the row's geometry. EXPORT TRADE stated in every report: SNES target = the unmodified driver
+    performs the rewrite, no animation is written, base snapshot bytes stay; PSX target = the STATIC
+    representative frame (the bank's own sample bytes) is the sample.
+  * VERIFIED: new tests/streamed_samples.cpp, **91 checks, 0 failures** -- generated-table integrity (all
+    42 played rows static, the pulse row's 63 5-block states/static representative), real banks (CT/FF6/FF5
+    carry no animation, report the measured verdict; the SRCN 4 row's source bytes hash to the capture's
+    static payload; an uncaptured CT snapshot inherits nothing), the animator fed the real captured states
+    and real row geometry (80-byte row -> 64-byte loop run, decoded high-run 58..111 of 112 = the driver's
+    33..63 duty range) plus three refusals, the Player A/B (animated vs static: 132,102/132,300 samples
+    differ; spectral flatness reference 0.2205, static 0.0193, animated 0.0633 -- moves toward the user's
+    wave/noise2.wav; negative control byte-identical), and the SNES export (real ff6-102 export with a
+    streamed row attached: trade line present, base sample bytes + DIR entry verbatim). Full build-crash
+    ctest re-run before the commit.
+  * HONEST LIMITS: no shipped song attaches an animation (the capture found none), so the animator is
+    exercised by the tests and the captured resident-pulse states; the Player's noise-character A/B is
+    synthetic by necessity (the user's reference audio is the required character, and the capture is the
+    evidence no song needs it today); the replay is not frame-locked (two runs matched 89/261 voice rows),
+    so captured frame numbers are per-run and the pulse's captured sequence is evidence, not a bit-exact
+    cycle; FF6/FF5 windows were 129.7 s (still sounding); FF5's V3 noise clock is still quantised
+    (`$DD -> 0xAC {a & 0x3F}`), the same class of defect for a different driver, recorded not fixed blind.

@@ -256,3 +256,26 @@ positive net A4 semitones) in `tests/ps1seq_import.cpp`.
 
 * 2026-10-20 — round 5: the Silent Beyond flute fix (deadband, median leg swing, median-spacing centre); docs/110
   §9.1, tests [3b2] extended.
+
+### 9.2 Correction (2026-10-20, round 5b): the delayed LFO on the held high note
+
+The user after hearing 9.1: *"I hear the slurs on the flute, when it gets high it's supposed to delay slightly
+and have an LFO for vibrato."* Correct: the 8191/8193 and 11592/11692 alternation is a STREAMED VIBRATO on a held
+centre, not quantisation noise. Modeling it as one run-level gesture cannot express it (the run also contains the
+slurs on both sides), so the conversion now detects VIBRATO STRETCHES inside a bend run:
+
+* reversals are tracked on the stream (deadband 4 wheel units, above the LSB dither);
+* a stretch is a maximal series of reversals that are FAST (spacing <= 40 model ticks) and LARGE (leg
+  half-swing >= 0.003 of the wheel, ~25 units — far above the LSB, below the 100-unit vibrato step);
+* the stretch's centre is carried as A4/D8 (local linear fit over one cycle, window from the median spacing);
+  its depth is the MEDIAN leg half-swing and its rate the median half-period, so a stretch on a moving centre
+  keeps its slur;
+* B4 is armed at the note start with the stretch's own DELAY operand and B6 ends at the stretch's end, which is
+  exactly the source's delayed LFO (the user's "delay slightly").
+
+MEASURED 218 after 9.2: `vibrato=46, b4=4, slide=583, a4=100, d8=89`; the flute's long note at 4:55.53 arms a
+B4 with delay 112 model ticks (~1.6 s, after the ~1.36 s ramp), rate 3, shape 9, depth 9, followed by
+PitchSlide/Tuning steps on the slur; tracks 6/7 (the "strings" of the 3:46.87-3:48.22 gesture) carry the whole
+A4 staircase. 103 still arms 31 B4/B5 arms (29 triangle, 2 square) and its rendered vibrato check passes.
+
+* 2026-10-20 — round 5b: stretch-based delayed vibrato; docs/110 §9.2, tests extended for the flute arm delay.
