@@ -157,12 +157,14 @@ The snapshots supply the missing table, and the two sources are provably the sam
   by `tools/check_generated_provenance.py`. The 7 whole-row omissions and the 9 floor drops are named in
   the header prose and in the tool's report, not hidden.
 
-Song 24 is the measured example: 17 rows, SRCN slots 0..39, span 2793, 13 recorded interior loops (12
-sample rows + the PWM row's loop at byte 9), 17/17 rows tuned, 9 resident rows, 1 PWM row -- 18
-articulations, exactly the `.spc` route's 18. `play::buildSnesRomSlotBankForImport(rom, songIndex)` builds
-the bank from the plan (the per-row transcode is the SAME `transcodeSnesBrrSample` the `.spc` slot bank
-calls, with the recorded loop start kept), applies `snesTuningKeyForWord`, names rows like the `.spc` route
-and appends the shared PWM row. `programMap[slot] = row` and `programMapIsPerSong = false`. The plan's
+Song 24 is the measured example: 17 sample rows, SRCN slots 0..39, span 2793, 13 recorded interior loops (12
+sample rows + the PWM row's loop at byte 9), 17/17 rows tuned, 9 resident rows, 1 PWM row -- 18 sample rows,
+exactly the `.spc` route's 18. (After the driver-audio round of 2026-10-20 the bank also carries the song's
+percussion kit: song 24 becomes 22 rows -- 17 samples + PWM + 3 kit drums + 1 silent hole row -- and the
+parity test compares all 22; sections 6B and 4.2.) `play::buildSnesRomSlotBankForImport(rom, songIndex)`
+builds the bank from the plan (the per-row transcode is the SAME `transcodeSnesBrrSample` the `.spc` slot
+bank calls, with the recorded loop start kept), applies `snesTuningKeyForWord`, names rows like the `.spc`
+route and appends the shared PWM row. `programMap[slot] = row` and `programMapIsPerSong = false`. The plan's
 `trackSpan` is an integrity gate: a different or patched dump falls back to the auto bank with a named
 reason rather than reading the wrong ROM bytes as samples. `ui/shell.cpp` passes the ROM song index at all
 three bank sites (open, Song List preview, mapping-dialog photo), and the report prints the slot-bank line
@@ -250,7 +252,11 @@ two pre-existing ones in files this round did not touch (`akao_track_consolidate
 
 Same gate as above, re-measured on the tree that carries the fix: `build-ui` (Release/Ninja), zero
 warnings in `ui/`; **ctest 134/134** (every `gate_` test green; `ct_snes` is now **158 checks**, was 91);
-`tools/selftests_all.ps1` **13/13**; `--locale en|ja --ui-strings` **73/73** both.
+`tools/selftests_all.ps1` **13/13**; `--locale en|ja --ui-strings` **73/73** both. These are that round's
+numbers; the driver-audio round (§4.2) re-measured the same tree at ctest 136/136, `ct_snes` 352 checks,
+`ui-strings` 77/77 (two new tests from the parallel PSX workstream), and the bank grew from 18 to 22 rows
+for song 24 once the percussion kit landed (§6B), so the report and parity lines below describe the bank
+BEFORE the kit; §4.2 carries the current output.
 
 Shipped path, `build-ui\ui\akseq-qt.exe`:
 
@@ -320,6 +326,53 @@ Measured checks, beyond the report strings:
   exits 0; `--ui-strings` resolves 73/73 in en and ja; a screenshot from the promoted exe saved OK. The
   docs commit that records this package changes no source, so the shipped binary is the `888ee8e` build.
 
+### 4.2 The driver-audio round: drums, PWM, noise, pitch laws, export policy (2026-10-20)
+
+The user's second round on this driver -- *drums blipping, a crash on some ROM-list rows, pitch bends
+possibly off, samples not looping correctly by target system, PWM LFO possibly following FF6's vibrato, and
+noise generators not engaging* -- was closed by measurement-first fixes (sections 2.5, 6, 6B-6E above).
+
+Build/verification at this commit, measured in a dedicated `build-ctdrv` tree (Release/Ninja): full-tree
+build clean (no warnings from the changed files); **ctest 136/136** (every `gate_` test green; the only two
+skips are `nes_volume`/`nes_notes`, whose FF123NES fixture set is still absent on the restored tree);
+`tests/ct_snes.cpp` **352 checks, 0 failures** (fixture-free sections run on any machine: the V4 region
+guard G, the PWM law K, the variant tables A/B, the naming join D); `tests/snes_sample_transplant.cpp`
+**475 checks PASS** (CT ROM/.spc exports to ff4/ff5/ff6, payload/loop/DIR/round-trip file-level proof,
+PWM source-gap refusal). The shipped path was exercised directly:
+
+```
+build-ctdrv\ui\akseq-qt.exe --rom "CTSNES\Chrono Trigger (USA).sfc" --snes-song 24 --report
+  rom: CTSNES\Chrono Trigger (USA).sfc (95 song(s))
+  snes import: rom song 24 'Chrono Trigger' -> 8 track(s), 820 note(s), ppqn 48
+  snes-bank: CT ROM slot bank: 22 articulation(s) for SRCN slot(s) 0..39 ... PROGRAM == SLOT; ...
+    per-slot tuning 20 row(s) ...; 1 PWM row(s): instrument 16's driver-resident pulse is row 16 with
+    31 synthesis frame(s) for the Player; 3 drum row(s) + 1 silent row from the cartridge's percussion
+    record array (ROM 0x71871 + 36*song); ...
+  trackName track 1 name=Sample 0 ... track 6 name=Sample 36 / name=Drum 2: rsnare ...
+```
+
+Numbers worth keeping: the kit is 12 x `[SRCN,key,pan]` at ARAM `$F120`, mirrored in the cartridge at ROM
+`0x71871` stride 36 (82/82 matched songs agree after one measured music-ID swap); 41 drummed songs / 18,659
+drum notes re-keyed, 22-row bank (17 samples + PWM + 3 drums + 1 silent on song 24), Player render 353,280
+frames peak 18803 with the percussion voice's pitch register at 3931 (kit drum 2's); PWM is a per-frame
+triangle, duty 33..63 of 64, 3.048/3.059 Hz measured on two songs, replacing the aliased 1.15 Hz sine and
+its old 33 frames (now 31 frames at the driver's own duties); noise converts site-for-site (19 `$CF` sites in
+8 songs) through the measured S-DSP -> PSX noise-clock law; pitch bends/vibrato needed no fix because CT's
+`$C8` handler and LFO routines are FF6's code (measured, not assumed); CT `.spc` -> SNES-target export now
+works (written with the V4-CT reload routine) and carries the original BRR payloads and loops verbatim, while
+PSX targets keep the same resampled/exact-loop-solved bank FF4/5/6 use.
+
+**Fixture note (honesty about the tree, not the driver):** partway through the round a concurrent process
+in the shared checkout ran `git clean -X` and deleted every gitignored fixture file (`*.spc`, `*.sfc`,
+`*.psf`, `*.minipsf`, `*.psflib`) from CTSNES/FF4SNES/FF5SNES/FF6SNES/FF7PSF/FF9PSF/FF12PSF/FF123NES/
+FFAPSX/CTPSX. The CT set was rebuilt from the user's local backups and verified against this repository's
+committed data -- the ROM bytes match the sha256 recorded in `CTSNES/sample_library.json`, and all 92 `.spc`
+files' DIR slot -> payload sha256 maps equal the committed manifest's `slotsBySong` mapping. The other sets
+were restored by that same session/its backup. The tests that read fixtures therefore also accept a
+512-byte copier header when present and resolve canonical snapshots by track-region content, because a
+restored fixture set can have a different filename layout than the generated table; that adaptation is
+measured in the test code, not a workaround for wrong data.
+
 ### 2.6 The samples: what the import plays, and the loop unit defect Mesen found
 
 The import's bank for a snapshot is keyed by the S-DSP directory slot (`PROGRAM == SLOT`), rebuilt from the
@@ -388,6 +441,18 @@ sample names please"*. The CT copy is the same naming workflow, with its own man
   (one song per file), opens a row through the `.spc` route, previews CT/FF6/FF5 snapshots through the same
   decoder and bank the open path uses, and keeps the loaded row selected. Screenshot:
   `docs/images/ct-spc-folder-list.png` (92 songs, `102 Chrono Trigger` active).
+* **The naming pass is DONE and committed (2026-10-20).** The user filled in the 62 cartridge rows through
+  the window; the 25 snapshot-only rows were left blank because their use was unclear, so
+  `tools/name_ct_sfx.py` (new, rerunnable) proved what they are and named them: rows 63..87 are the
+  snapshot-only set (not the packed melodic bank); 9 of them are the loader's RESIDENT SFX set (loaded by
+  85..92 of the 92 captures at DIR slots 0..8, the region the game's SFX engine reads), the other 16 are
+  scene loads/stale directory entries at high slots (137..251, loaded by 1..13 captures); none is referenced
+  by any music program (programs are SRCN slots 32..40) and none is a percussion-kit entry (the kit uses the
+  already-named cartridge rows). Every one is loaded by at least one capture, so all 25 are named `sfx` with
+  tag `sfx`; the manifest is now 87/87 named (`tools/name_ct_sfx.py --report` prints the per-row evidence
+  table; `--write` does the atomic edit through `tools/name_ct_samples.py`'s own Manifest class, which never
+  overwrites a name the user typed). The committed manifest is what makes the report's track names read
+  `timpani`, `Drum 2: rsnare`, etc. instead of `Sample <slot>`.
 
 ## 6. The PWM instrument (measured 2026-10-19/20, supported in the Player)
 
@@ -410,10 +475,17 @@ sample for now."*
   captured twice: `102 Chrono Trigger` has duty 0.77, `102 Chrono Trigger (Looped)` duty 0.48.
 * **Mesen 2 confirms it live.** On `313 World Revolution` (headless Mesen 2 MCP, `tools/mesen_launch.ps1`,
   one socket per instance): voice 4 sounds **SRCN 16** from frame ~1789, and the resident payload at
-  `$1DC2` changes every ~13 emulated frames while it plays. Reading the loop nibbles of every captured
-  payload gives a duty series oscillating between **0.516 and 0.984** with a dominant lag-4 recurrence --
-  a software PWM LFO at roughly **1.15 Hz** at 60.0988 Hz. The other voices keep playing the ordinary
-  chain samples (SRCN 32..40), so this is one instrument, not the whole bank.
+  `$1DC2` changes while it plays. The 2026-10-19 capture polled every ~13 emulated frames, which made the
+  duty series look like a ~1.15 Hz oscillation; **RE-MEASURED 2026-10-20 with a dense per-frame trace**
+  (15,116 polls over 3,753 emulated frames of `313 World Revolution`, `scratch/ct/pwm_fine_313 World
+  Revolution.json`; 16,750 polls over 4,935 frames of `308 Undersea Palace`): the payload is rewritten
+  **every emulated frame** (3,735 one-frame intervals, only 12 two-frame gaps in the first trace), the duty
+  is a **symmetric TRIANGLE** (mean rise 3.06 and fall 3.07 width units per frame, no dwell) running
+  **33..63 samples of the 64-sample loop** (31 distinct `k/64` values, the driver's own quantisation), with
+  period **19.716 / 19.644 frames** = **3.048 / 3.059 Hz** at 60.0988 Hz. The PCM is exactly two levels (0
+  and full scale), so the waveform shape was already right; only the LFO's shape and rate were wrong. It is
+  **not** the `$C9` vibrato: song 49 sets `$C9 raw1=4` on the program-16 track (that would be 25.7 Hz) yet
+  its duty period is 19.6 frames, and song 57 has no `$C9` there with the same 3.05 Hz.
 
 ### 6.2 What the build does with it
 
@@ -424,66 +496,189 @@ sample for now."*
   export transplants exactly the bytes the snapshot held -- one duty frame -- and a PSX target uses the same
   static sample. That is the user's export rule for this round, stated in the code and here; no PWM is
   synthesised into any exported file.
-* **The Player synthesises the duty.** The bank carries 33 precomputed PSX-ADPCM frames of the pulse
-  (duty 0.50..0.99, all five blocks long, loop at block 1). `Player::applyPwmFrame` runs at every
-  64-frame modulation step and copies the frame selected by a 1.15 Hz sine LFO into sound RAM at the
-  row's loop address. Only the loop blocks are rewritten, so the voice keeps its phase, pitch, envelope and
-  pan: nothing retriggers and the sample's attack block is untouched. This is the "synthesize a PWM in our
-  player" half of the request, and it exists in exactly one place -- the Player.
-* **Where the law is an approximation.** The measured duty series is aliased by the MCP polling (13 frames
-  per update is the observed cadence, not necessarily the driver's), so the build reproduces the measured
-  range and rate with a sine LFO rather than claiming the driver's exact table. The comment in
-  `snes_auto_bank.cpp` and the bank field say "measured range/rate, sinusoidal"; a future round with a
-  denser trace can replace the shape without touching the bank layout.
-* **One construction for both routes (2026-10-20).** The 33-frame row moved into
-  `appendCtPwmPulseRow` when the cartridge route gained the recorded slot map, so the `.spc` slot bank and
-  `buildSnesRomSlotBankForImport` cannot produce different PWM rows: the frames, the tuning (`56000` Hz
-  folded into the key/cents), the envelope, the name and the stored first frame are one code path. The
-  only difference is the source location -- the `.spc` route names the captured pulse's file offset so an
-  SFC export can transplant its bytes; a cartridge has no such offset, so the ROM route's row carries
-  `sourceBrrOffset = 0` and `sourceBrrBytes = 45` (the driver-resident pulse's length), which is honest
-  about what an export could copy there. CT has no SPC writer yet (section 7), so nothing does. The ROM
-  bank and the snapshot bank's PWM rows are compared byte for byte in section F of `tests/ct_snes.cpp`.
+* **The Player synthesises the duty.** The bank carries the measured law (`AkaoBank::PwmPulse`: triangle
+  shape, 3.048 Hz, once-per-emulated-frame update, duty 33/64..63/64) and **31** precomputed PSX-ADPCM
+  frames at the driver's own `k/64` duty values, all five blocks long with the loop at block 1.
+  `Player::applyPwmFrame` runs at every emulated frame and copies the frame `dutyAt(elapsedFrames)` selects
+  into sound RAM at the row's loop address. Only the loop blocks are rewritten, so the voice keeps its
+  phase, pitch, envelope and pan: nothing retriggers and the sample's attack block is untouched. This is
+  the "synthesize a PWM in our player" half of the request, and it exists in exactly one place -- the
+  Player.
+* **The law is measured, not approximated (2026-10-20).** The old 33-frame row plus a 1.15 Hz sine was an
+  ALIAS of the per-frame triangle above: the 2026-10-19 probe's 13-frame poll turns a 19.7-frame staircase
+  into a 4-poll recurrence. The dense trace on two songs agreeing to 0.011 Hz replaced it; the bank frames
+  use the driver's own quantised duties, and the Player's per-frame update is the driver's own cadence.
+  `PwmPulse` still carries the fields, so a later capture that shows per-song dependence can set them
+  without touching the bank layout (no such dependence was measured).
+* **One construction for both routes (2026-10-20).** The PWM row moved into `appendCtPwmPulseRow` when the
+  cartridge route gained the recorded slot map, so the `.spc` slot bank and
+  `buildSnesRomSlotBankForImport` cannot produce different PWM rows: the frames, the law, the tuning
+  (`56000` Hz folded into the key/cents), the envelope, the name and the stored first frame are one code
+  path. The only difference is the source location -- the `.spc` route names the captured pulse's file
+  offset so an SFC export can transplant its bytes; a cartridge has no such offset (the cartridge's
+  driver-resident template is an unmodulated DC level, not a played duty), so the ROM route's row carries
+  `sourceBrrOffset = 0` and `sourceBrrBytes = 45`, and a SNES-target export of a CT ROM song that SOUNDS
+  instrument 16 refuses with that named reason while its `.spc` route exports the captured pulse. The ROM
+  bank and the snapshot bank's PWM rows (31 frames each, and the law fields) are compared in section F of
+  `tests/ct_snes.cpp`.
 
 ### 6.3 Evidence and checks
 
-* `tests/ct_snes.cpp` (158 checks): 18 rows for 102's chain + PWM row; `PROGRAM 16` resolves to DIR slot 16;
-  the row is 45 BRR bytes with loop at byte 9; 33 frames, each exactly 5 PSX blocks; loop address is
-  `spuStart + 16` (one silent attack block); the row's sample bytes are the first frame; the converted song
-  is rendered through a real `Player` for 4096 frames and produces sound (the frame-writing path runs).
-* **The cartridge route's PWM row** is the same row through the same builder: section F of the test builds
-  the ROM slot bank for song 24 and the `.spc` slot bank for `102 Chrono Trigger.spc` and compares the
-  whole PWM row -- frames, loop offset from the row start, and the 33 frame bytes -- with equality; the
-  ROM report's line reads `1 PWM row(s): instrument 16's driver-resident pulse is row 16 with 33
-  synthesis frame(s) for the Player`.
+* `tests/ct_snes.cpp` (352 checks): the `102` chain's 18 sample rows (17 chain samples + the PWM row, plus
+  the kit rows for a drummed song -- 22 for song 24); `PROGRAM 16` resolves to DIR slot 16; the row is 45 BRR bytes with loop at byte 9; **31 frames at the driver's `k/64` duties**, each
+  exactly 5 PSX blocks; loop address is `spuStart + 16` (one silent attack block); the row's sample bytes
+  are the first frame; section K pins the measured law fixture-free (triangle shape, 3.048 Hz,
+  once-per-frame update, 33/64..63/64 range, 31 distinct values, `dutyAt()` endpoints and midpoint); the
+  converted song is rendered through a real `Player` and produces sound (the frame-writing path runs).
+* **The cartridge route's PWM row** is the same row through the same builder: section F builds the ROM slot
+  bank for song 24 and the `.spc` slot bank for `102 Chrono Trigger.spc` and compares the whole PWM row --
+  31 frames, the law fields, loop offset from the row start and the frame bytes -- with equality; the ROM
+  report's line reads `1 PWM row(s): instrument 16's driver-resident pulse is row 16 with 31 synthesis
+  frame(s) for the Player`.
 * `--report` on `313 World Revolution.spc`: `slot bank: 20 articulation(s) ... 1 PWM row(s): instrument 16's
-  driver-resident pulse is row 16 with 33 synthesis frame(s) for the Player (exports keep the captured
+  driver-resident pulse is row 16 with 31 synthesis frame(s) for the Player (exports keep the captured
   pulse)`.
-* Mesen 2 was only launched headless from the trusted `F:\InfinityTester` path; `tools/mesen_ct_probe.py`
-  prints the DIR/payload/SRCN evidence and `tools/ct_spc_corpus_probe.py` the corpus-level ARAM deltas.
+* **Mesen 2 was only launched headless** from the trusted `F:\InfinityTester` path (MOTW checked first),
+  one socket per instance, never `load_rom`; `tools/mesen_ct_probe.py` prints the DIR/payload/SRCN evidence,
+  `tools/ct_spc_corpus_probe.py` the corpus-level ARAM deltas, and the dense per-frame PWM traces are
+  `scratch/ct/pwm_fine_313 World Revolution.json` / `scratch/ct/pwm_fine_308 Undersea Palace.json`
+  (written by `scratch/ct/pwm_fine_probe.py`).
+
+## 6B. Percussion: the twelve-entry kit (measured 2026-10-20)
+
+The user: *"Drum kits aren't supported correctly, they're blipping."* The old build marked a `$FB`/`$FC`
+percussion track `VoiceKind::Percussion` but left its notes at their melodic keys through the last program,
+so a drum played the wrong sample at up to 3200 cents wrong pitch (mean |pitch delta| 133 / 272 / 1382 cents
+on songs 24 / 41 / 50) -- the "blip".
+
+* **The kit is TWELVE 3-byte entries**, `[SRCN, key, pan]` at ARAM `$F120` (the driver's dispatcher at ARAM
+  `$0507-$0542` does `div ya,#14`, keeps the note index < 12 and calls `$0720`; indices 12/13 are tie/rest).
+  A srcn of 0/0xFF is a **hole** -- "no drum at this index" -- and does **not** terminate the table; the
+  14-entry/42-byte reading used by VGMTrans' scanner leaves six uninitialised bytes. Measured over the 92
+  rips: 43 distinct non-empty tables, 186 valid entries, holes common (song 112 Battle 1 has holes at
+  3,6,8,10).
+* **The cartridge holds the same tables**, as 36-byte records at **ROM `0x71871`, stride 36, songs 0..82**
+  (83 records). 46 of the 92 snapshots' tables appear verbatim; for the 82 matched songs the cartridge
+  record equals the canonical snapshot's `$F120` table 80/82 by identity plus **one measured music-ID
+  swap**: record 14 is Robo's Theme (song 15) and record 15 empty -- proven because record 14's slots
+  {36,37,38} are not in song 14's plan while song 15's 299 drum hits use exactly record 14's indices
+  {0,2,4,5,7}. With the swap, **82/82**. Structural gate: 185 valid entries, 0 out of domain (srcn <=
+  0x3F, key <= 0x7F, pan < 0x80), and every valid entry's srcn is a slot the song's plan loads.
+* **What the build does.** Both the ROM bank and the `.spc` bank append one row per drum after the PWM row:
+  program `64+index` (a CT `$DC` operand is a 6-bit SRCN slot), `unityKey = sourceUnity + 60 - entry.key +
+  index` (VGMTrans' `AkaoSnesDrumKitRgn` law; verified `pitchFor(60+k) == pitchFor(entry.key)` for every
+  produced row), the entry's pan carried on the row (`percussionPan`) because the driver writes it per note
+  over the track pan; a single shared **silent** row stands for a hole (the reference model; no matched song
+  hits a hole, so the driver's own hole behaviour is unmeasured). The converter re-keys `$FB`/`$FC`
+  percussion notes to program `64+index` / key `60+index` in execution order and clears the track transpose
+  at `$FB`, restoring it at `$FC` (the driver's percussion dispatcher ignores transpose). The Player applies
+  the row's pan over the track pan for that note only. Result: 41 drummed songs, 18,659 drum notes, 0 hole
+  hits with the right record; the report names `N drum row(s) + 1 silent row from the cartridge's percussion
+  record array (ROM 0x71871 + 36*song)` and track rows read e.g. `Drum 2: rsnare`.
+* **Evidence**: section L of `tests/ct_snes.cpp` pins the 82/82 kit parity, the 22-row ROM/.spc bank parity
+  including the kit, 328 re-keyed song-24 notes, the pitch equality and a real Player render (353,280
+  frames, peak 18803, percussion voice pitch register 3931 = kit drum 2's); the shipped report for song 24
+  shows the kit rows and the named drums.
+
+## 6C. Pitch bend and vibrato: measured identical to FF6 (2026-10-20)
+
+The user: *"Pitch bends might be off."* They are not, and that is now measured rather than assumed:
+VGMTrans' V4-CT `EventMap` overrides only `$F9..$FD`, so `$C8 PitchSlide` / `$C9 VibratoOn` / `$CB Tremolo`
+keep the shared V4 handlers. The CT driver's own dispatcher (ARAM `$073D`, handler table `$1554`) gives
+`$C8 -> $17F2`, which is FF6's shape with the countdown relocated (`$F720 -> $F360`, same `$0150` signed
+semitone cell: `inc a; store $F360+x` then fetch and store the semitones). CT's LFO **rate law and depth/
+phase step are FF6's code byte-for-byte** modulo scratch cells (CT `$18DE` vs FF6 `$133C` differ only in
+`$98/$99 -> $9B/$9C`; CT `$1908` vs FF6 `$1366` only those plus output `$A2 -> $A5`; all 92 snapshots), so
+the FF6-measured `f = 102.63/operand` rate law and depth law the converter already emitted for CT are the
+driver's own. The converter diagnostic now records that measurement; section M pins `$C8`/`$C9` site -> event
+counts on four named songs and song 8's first `$C8` operand pair. The only shared open question remains
+docs/49 Q-9 (hardware scaling of the ramp), identical for FF6 and CT.
+
+## 6D. Noise: the driver route, and what a snapshot cannot stream (2026-10-20)
+
+The user: *"Noise generators aren't engaging properly on imported music/sound effects. There's also sound
+effects with a streamed noise (I think generated off the CPU ...), that will need to be supported as well."*
+
+* **The converter was dropping the driver's noise route.** `$CF NoiseFreq` / `$D0 NoiseOn` / `$D1 NoiseOff`
+  were tallied as "FF6's noise generator has no FF7 equivalent". Wrong: CT's handler table maps
+  `$CF -> $1A78` (begins `AND A,#$1F` = FLG.NCK, then updates the per-half noise shadow and the FLG shadow),
+  `$D0 -> $1A3C` (sets NON), `$D1 -> $1A68` (clears), and VGMTrans shares one EventMap for FF6 and CT.
+* **What the build does.** Both V4 variants now emit FF7's `0xAC NoiseClock` / `0xC4 NoiseOn` /
+  `0xC5 NoiseOff`, through a measured S-DSP -> PSX noise-clock law: S-DSP rate `32000/CounterRate[nck]` ->
+  nearest PSX clock `44100*2^((clock>>2)-15)` (16 real rates, residual reported in cents; public
+  `ff6NoiseClockForSnesNck`). The existing SPU noise generator then engages. Corpus: `$CF` songs convert
+  site-for-site (Quiet Beach 4/4, Last Battle 2/2; 19 sites in 8 songs); fixture-free synthetic CT
+  (NCK31 -> clock 60) and FF6 (NCK30 -> 56) streams are pinned.
+* **The streamed SFX half, stated precisely.** Of the 9 SFX dumps, only `999 Ozzie Laugh` (the no-song-region
+  capture) rewrites ARAM sample areas: slots 34/35, 510/509 bytes from offset 0; a denser probe sees 19/22
+  distinct payload states over 57 emulated frames, one state per ~14 frames (~4.3 Hz) -- NOT a per-frame
+  audio stream -- and the sounding voices use SRCN 0/2/32, not the rewritten slots, so its audio role is not
+  established. It is therefore **not claimed as supported**: the importer plays the snapshot's own captured
+  bytes, and the driver noise route is converted; a per-frame runtime stream cannot be represented from a
+  snapshot/cartridge and would need a per-effect Mesen capture plus a Player animator (the `PwmPulse` shape),
+  while game-CPU-triggered SFX are outside any sequence. The measurement is in
+  `scratch/ct/noise_stream_report.txt`.
+
+## 6E. Export loop policy by target driver (measured 2026-10-20)
+
+The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the
+original BRR imported. When a driver is using a PSX based driver, it must be resampled/extended/looped like
+FF4/5/6 are so the loop points work correctly without clicking."*
+
+* **SNES targets.** The FF6 output writer's song-start finder knew only FF6's reload routine, so a CT
+  snapshot as the writer base -- the only way to write CT's own V4-CT driver -- was refused by name, and
+  every CT `.spc` import could not be exported to a SNES driver at all. `findV4SongStartLoader` now adds the
+  V4-CT pair (reload body `E8 00 FD C4 86 B2 88 DA D2 C4 D1 69 BC BB D0 46` plus the sequence-init half at
+  exactly +`$84`), `forceV4StartPath` forces CT's start flags (dp `$B9`, dp `$BB != $BC`), and operand
+  validation uses the variant's command table. Corpus: 92/92 CT snapshots carry exactly one such pair (91 at
+  the documented `$0C08`), zero cross-variant matches. Exports now carry the **original BRR payloads
+  verbatim** and their **original recorded DIR loops** (no re-encode): file-level proof on CT ROM song 24
+  and CT `.spc` 102 -> ff4/ff5/ff6 gives byte-identical payloads (7/7 per export once the kit rows are bank
+  rows) and source-equal loop words; CT `.spc` -> ff6 keeps the CT driver/bank byte-identical except the
+  song region, enters `$0C08` and re-decodes with the same tracks/notes/loops.
+* **PSX targets.** No pipeline change was needed: CT's in-app bank already goes through the same
+  `transcodeSnesBrrSample` exact-loop/resample path as FF4/5/6, and the ff7 PSF export splices that bank
+  unchanged (for all 5 used programs the exported sample decodes sample-for-sample to the in-app transcode,
+  same relative loop). The loop-seam metric (|wrap step| / loop-body median |step|, >=4x = click) finds CT
+  no worse than the FF6 reference: 3 non-PWM rows >=4x of 10 measurable, two of which are the source
+  material's own joins and the third the same shared resident-sample residual the FF6 reference shows.
+* **Remaining SNES-target refusal, named:** the five CT ROM songs that SOUND instrument 16 (9, 25, 49, 50,
+  57) cannot copy a played duty from a cartridge (the cartridge holds the driver's unmodulated template,
+  measured at ROM `0x74087`: one silent block + four constant full-scale blocks). They refuse with the
+  named, actionable message and export fine from their `.spc` snapshot, whose captured pulse is
+  transplanted. `ff8`/`ff9` writers consume the same `request.bank` by construction (code-verified; not
+  end-to-end because they need a driver-base fixture).
 
 ## 7. Where this deliberately stops
 
 * **The instrument definition is the user's, as they asked.** The bank names rows from
-  `CTSNES/sample_library.json` where the user has named them, and `Sample <slot>` / `PWM pulse
-  (instrument 16)` otherwise; it carries the game's tuning but NOT a palette vocabulary (per-slot names,
-  GM patches, drum table). The CT driver's percussion table is at ARAM `$F120` (found while locating the
-  tuning table) and is recorded here as the next input for that definition. The PWM row is not in the
-  naming manifest yet (its content differs per capture, so it needs a slot-keyed row rather than the
+  `CTSNES/sample_library.json` where the user has named them (87/87 rows now: their 62 names plus the 25
+  snapshot-only rows auto-classified and named `sfx` by `tools/name_ct_sfx.py`, which proved each one is
+  loaded by at least one capture, that 9 are the loader's resident SFX set (85..92/92 captures at slots
+  0..8) and 16 are scene SFX/stale directory entries, and that none of them is a music or percussion-kit
+  instrument), and `Sample <slot>` / `PWM pulse (instrument 16)` otherwise. It carries the game's tuning and
+  the percussion kit but NOT a GM palette vocabulary (per-slot GM patches). The PWM row is not in the
+  naming manifest (its content differs per capture, so it needs a slot-keyed row rather than the
   content-hash join the other 87 rows use); it shows the default name.
-* **Percussion tracks are flagged, not re-keyed.** A track whose `$FB`/`$FC` state ends "on" is
-  `VoiceKind::Percussion`; until the percussion table is mapped, its notes are kept as written.
-* **The LFO laws are assumed shared.** Vibrato/tremolo for CT go through the V4 laws measured on FF6's
-  driver (`docs/82`); no CT specific LFO measurement was made. The conversion says so in its diagnostics.
-* **The 13 non-song V4 headers stay listed, and some still fault on open -- a PRE-EXISTING decoder limit,
-  not a title/bank one.** The scan's predicate accepts index 0 (a stray 2977-byte candidate, which decodes
-  as 4 tracks and honestly reports that no snapshot matched it) and indices 83..94 (spans of ~64 KiB from
-  end/region wraparounds: not songs). Opening one of the 83..94 rows still hits the V4 walk's missing bounds
-  guard on a malformed span (heap corruption, exit `0xC0000374`); this was reproduced with the pre-round
-  binary and is unchanged by this work. They are kept rather than filtered because the user asked for
-  honest placeholders, and the fix is the decoder's malformed-span guard -- a separate job from the
-  sample/title tables this round added.
-* **No CT `.spc` writer.** The FF6 output driver requires FF6's own song-reload routine; a CT snapshot
-  fails that probe by name, so an export of a CT import refuses rather than writing a wrong file.
-* **The CT PSX set is not addressed.** `CTPSX/*.psf` reference `ct.psflib`, which is not in the folder;
-  that is a missing-fixture issue in a different (PlayStation) format, unrelated to this driver.
+* **The percussion kit's HOLE behaviour is the reference model, not measured.** A hole row is silent; no
+  matched song hits a hole, so the driver's own behaviour for "drum index with no entry" is unmeasured.
+* **The streamed/CPU-generated SFX noise is measured but NOT supported.** The driver's own noise route
+  (`$CF/$D0/$D1`) is converted (6D); the one SFX dump whose ARAM sample bytes are rewritten at ~4.3 Hz is
+  not a per-frame audio stream and its audio role is not established, so no animator was invented for it.
+  Supporting a genuine per-effect runtime stream would need a per-effect capture plus a `PwmPulse`-shaped
+  Player animator, and game-CPU-triggered SFX sit outside any sequence.
+* **A percussion track's name surface is one release behind its bank.** The Player and bank resolve
+  `Drum 2: rsnare`-style names from the kit row, but the arrangement's track-name surface shows the low
+  bank row (`sfx` on one percussion track). Cosmetic, UI-side, and not this fix.
+* **The 13 non-song V4 headers stay listed, and now refuse cleanly.** The V4 region validity rule
+  (section 2.7/4.2: ARAM capacity 58332 bytes, plausibility bound 32768, driver-image overlap) turns the old
+  heap corruption into a named error for indices 83..94; index 0 decodes as the honest non-song it is and
+  reports that no snapshot matched it. They are kept rather than filtered because the user asked for
+  positional placeholders.
+* **SNES-target export of a CT ROM song that SOUNDS instrument 16 still refuses** (five songs: 9, 25, 49,
+  50, 57): a cartridge holds only the driver's unmodulated pulse template, so there are no original BRR
+  bytes to transplant; the same songs export fine from their `.spc` snapshot, whose captured pulse is
+  transplanted. The message names that reason (6E).
+* **No CT PSX-side writer work.** `CTPSX/*.psf` reference a `ct.psflib`; the PSX input side is covered by
+  docs/100-106 and is a different format, unrelated to this SNES driver.
+

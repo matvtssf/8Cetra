@@ -510,6 +510,92 @@ selftest prints the `ct` row PASS with `bank=recorded-slot-map`; `--selftest-ui`
 resolves 73/73 in en and ja. This docs commit changes no source, so the shipped binary is the `888ee8e`
 build.
 
+## The CT driver's audio round: drums, PWM, noise, pitch laws, exports, naming (2026-10-20, docs/94)
+
+The user's list after the ROM-import round: *"1. Drum kits aren't supported correctly, they're blipping
+2. There are some songs in the rom list that are being detected but when played/load, cause the app to
+crash 3. Pitch bends might be off 4. Samples don't loop correctly. When a driver is using an SNES based
+driver, it must use the original BRR imported. When a driver is using a PSX based driver, it must be
+resampled/extended/looped like FF4/5/6 are so the loop points work correctly without clicking 5. Pulse
+Width Modulation LFO speed/depth may need to be looked at again, it might work like FF6's vibrato. Please
+double check. 6. A couple things, noise generators aren't engaging properly on imported music/sound
+effects. There's also sound effects with a streamed noise (I think generated off the CPU if I recall
+correctly), that will need to be supported as well. 7. Please open the python tkinter gui script so I can
+start naming our sample library"* -- plus, after their naming pass, the follow-up to classify and name the
+25 short/looped samples they had left blank.
+
+**Landed, each measured before fixed (details and evidence in docs/94 sections 2.5, 4.2, 6, 6B-6E):**
+* **Drums (1).** The converter flagged `$FB`/`$FC` percussion tracks but kept their melodic keys through the
+  last program, so drums played the wrong sample at up to 3200 cents wrong pitch (mean |delta| 133/272/1382
+  cents on songs 24/41/50) -- the blip. The kit is TWELVE 3-byte `[SRCN,key,pan]` entries at ARAM `$F120`
+  (holes are "no drum", not terminators), and the cartridge holds the same tables as 36-byte records at ROM
+  `0x71871`, stride 36, songs 0..82 -- 82/82 matched songs agree after one measured music-ID swap (record 14
+  = Robo's Theme = song 15, proven by slot/drum-hit evidence). Banks now append one row per drum (program
+  64+index, VGMTrans' unity-key law, per-drum pan, one silent hole row) on BOTH routes; the converter
+  re-keys notes and clears/restores the track transpose; the Player applies the drum pan per note. 41
+  drummed songs / 18,659 drum notes; song 24's bank is 22 rows (17 samples + PWM + 3 drums + 1 silent) and
+  its report names `Drum 2: rsnare`; a real Player render (353,280 frames, peak 18803) hits the kit drum's
+  pitch register.
+* **Crash (2).** `buildFf6AramImage` copied a song region into a 64 KiB ARAM image with no destination
+  bound; the 12 mis-shaped CT headers have spans 49088..65532, so nine wrote past the heap and three decoded
+  silent garbage. A validity rule now refuses them before any copy (ARAM capacity `0x10000-$1C24` = 58332
+  bytes; plausibility bound 32768 -- real V4 regions measured 51..9248; driver-image overlap), plus a guard
+  inside the image builder. 95-index shipped histogram: 83 exit 0, 12 exit 1 with a named stderr sentence,
+  ZERO `0xC0000374`; the rows stay listed as placeholders; FF6's 77 songs unchanged.
+* **Pitch bends (3).** No defect: VGMTrans' V4-CT map only changes `$F9..$FD`, CT's `$C8` handler is FF6's
+  shape with the countdown relocated (`$F720 -> $F360`, same `$0150` semitone cell), and CT's LFO rate/depth
+  code is FF6's byte-for-byte modulo scratch cells (92/92 snapshots). The converter diagnostic now records
+  that measurement and tests pin site->event counts on named songs.
+* **Loops by target system (4).** The FF6 SPC writer only knew FF6's reload routine, so a CT snapshot as the
+  writer base -- the only way to write CT's own V4-CT driver -- was refused, and no CT `.spc` could be
+  exported to a SNES target. `findV4SongStartLoader` now locates the V4-CT reload body and its sequence-init
+  half at +`$84` (92/92 snapshots exactly one pair, 91 at `$0C08`); exports carry the ORIGINAL BRR payloads
+  and recorded DIR loops verbatim (file-level byte proof, 7/7 samples per export) while PSX targets keep the
+  same resampled/exact-loop-solved bank FF4/5/6 use (ff7 splice sample-for-sample identical). Five CT ROM
+  songs that sound instrument 16 refuse a SNES-target export with a named reason (a cartridge holds the
+  driver's unmodulated template, not a played duty) and export from their `.spc` snapshot instead.
+* **PWM LFO (5).** The 1.15 Hz sine was an ALIAS: dense per-frame Mesen traces (15,116 polls/3,753 frames on
+  313 World Revolution; 16,750/4,935 on 308 Undersea Palace) show a TRIANGLE rewritten every emulated
+  frame, duty 33..63 of 64 (31 `k/64` values), period 19.716/19.644 frames = **3.048/3.059 Hz**, and it is
+  NOT `$C9` vibrato (song 49 sets `$C9` on that track -- 25.7 Hz would follow -- yet the duty period is 19.6
+  frames). The bank now carries the measured law + 31 driver-value frames; the Player synthesises the duty
+  per frame; exports still keep the captured pulse sample (only the Player synthesises).
+* **Noise (6).** The converter was dropping `$CF/$D0/$D1`; CT's handler table proves `$CF -> $1A78`
+  (FLG.NCK shadow), `$D0 -> $1A3C` (NON set), `$D1 -> $1A68` (clear), and VGMTrans shares the FF6/CT map.
+  Both variants now emit FF7 `0xAC/0xC4/0xC5` through the measured S-DSP -> PSX noise-clock law; the corpus
+  converts site-for-site (19 sites in 8 songs). The streamed-SFX half was measured and is NOT claimed: of 9
+  SFX dumps only `999 Ozzie Laugh` rewrites ARAM sample areas, at ~4.3 Hz in states the sounding voices do
+  not use, and its audio role is not established -- a snapshot cannot represent a per-frame runtime stream
+  (report in `scratch/ct/noise_stream_report.txt`, docs/94 6D).
+* **Naming GUI + SFX naming (7 and follow-up).** `tools/name_ct_samples.py` was opened for the user (window
+  "Chrono Trigger sample namer -- CTSNES/sample_library.json"); they filled the 62 cartridge rows. The 25
+  blank snapshot-only rows were then classified by measurement with the new `tools/name_ct_sfx.py`: 9 are
+  the loader's resident SFX set (85..92 of 92 captures at slots 0..8), 16 are scene loads/stale directory
+  entries at high slots; none is a music program slot or a percussion-kit entry; all are loaded somewhere,
+  so all are named `sfx` (tag `sfx`). The manifest is now **87/87 named** and committed (067a170), and the
+  app's track names show it (`timpani`, `Drum 2: rsnare`, `strings`).
+
+**Verification at this commit** (`build-ctdrv`, Release/Ninja; the shared `build-ui` carried the parallel
+PSX workstream's in-flight files, so the final clean-worktree bar is re-run in the package step): full-tree
+build clean (only the two pre-existing warnings outside `ui/`: `akao_track_consolidate.cpp` C4804,
+`tests/nes_ff3_diag.cpp` C4456); **ctest 136/136** (every `gate_` green; the two skips are `nes_volume`/
+`nes_notes`, whose FF123NES fixture set is the one thing still missing after the fixture incident -- see the
+operational note later in this file); `tests/ct_snes.cpp` **352 checks, 0 failures**; 
+`tests/snes_sample_transplant.cpp` **475 checks PASS**; `tools/selftests_all.ps1` **13 run, 0 failed, 1
+skipped** (selftest-nes-import, the same missing NES ROMs); `--locale en|ja --ui-strings` **77/77** both;
+screenshots retaken with this build: `docs/images/ct-rom-opened.png` (22-row slot bank; track names
+`sfx`/`Drum 2: rsnare`/`timpani`/`strings`, 820 notes, 4656 ticks, ARAM 39K/64K),
+`ct-rom-playing.png` (playing at 130.21 BPM with the user's sample names on the track rows) and
+`ct-rom-songlist.png` (the real titles). Commits: `067a170` (SFX naming), `7aaea7b` (crash guard), `4a8f170` (drums/PWM/noise/pitch),
+`38adc37` (export loop policy), `02918af` (tests); docs/94 and this file follow.
+
+**Known limits, stated rather than implied:** the kit's hole behaviour is the silent reference model and
+unmeasured (no matched song hits a hole); the PWM law is a measured constant from two songs agreeing to
+0.011 Hz (fields exist if a later capture shows per-song dependence); the arrangement's track-name surface
+shows the low bank row on one percussion track where the Player names `Drum 7: crash` (cosmetic, UI-side);
+FF123NES is still absent (NES fixtures) so its two tests and one selftest skip; and the fixture incident is
+recorded below as an operational note, not a product change.
+
 ## The PSX input research round (2026-10-19/20; research only, no product code)
 
 The user's request: research the PlayStation **input** side of FF1 (Origins), FF5, FF6 and Chrono Trigger
