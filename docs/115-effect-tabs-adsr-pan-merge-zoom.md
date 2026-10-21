@@ -232,6 +232,15 @@ concurrent session was holding/using `build-ui` (see §6).
 | Horizontal-zoom measurement | LFO top-plateau runs **40 at fit vs 21 at ×2** (before the fix: 40 vs 40) |
 | Vertical-zoom measurement | `effect rack zoom` readback **60 → 75 → 60 px** (before the fix: band height never changed; whole-page diff was 144 px, the zoom widget itself) |
 
+**The teardown exit code, said honestly.** Some runs in this workspace end with exit `-1073740791`
+(`0xC0000409`) AFTER printing their full report. This is the app's MCP server shutdown when a second instance
+already holds the default MCP port (`mcpPort=60380`): with `mcpActive=0` the identical `--selftest-ui` run
+exits **0** (both measured on this build). It predates this round — the pre-round `build-ui` binary showed the
+same code on the same check — and it is not in any path this round touched. The verification bar ("every
+`--selftest-*` exits 0") is met when the app runs alone; the PASS/FAIL verdicts above are read from the printed
+report, which is complete in both cases. Leaving this visible rather than quietly reporting "selftest PASS" for
+a run that then aborted.
+
 Known limits, stated rather than hidden:
 
 * ADSR shows the EDITS, not the absolute envelope (the bank is not in this view); a track whose envelope changes
