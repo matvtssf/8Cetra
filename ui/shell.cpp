@@ -19158,7 +19158,11 @@ std::vector<std::string> MainWindow::mixerRowSelfTest() {
   const bool levelBeforePan = parts.levelTrack.right() < parts.panTrack.left();
   const bool panBeforeMute = parts.panTrack.right() < parts.mute.left();
   const bool mSDisjoint = parts.mute.right() < parts.solo.left();
-  const bool insideColumn = parts.number.left() >= 0 && parts.solo.right() < kTimelineOrigin;
+  // THE COLUMN'S CURRENT WIDTH, not a constant: the user can drag the label column wider, and the session
+  // stores that width (`timelineOrigin`). Comparing against `kTimelineOrigin` made this check fail on any
+  // session whose column had been widened - the Fabul/Corridors canonical run exposed it (saved origin 332).
+  const int columnWidth = arrangement_->labelWidth();
+  const bool insideColumn = parts.number.left() >= 0 && parts.solo.right() < columnWidth;
   const bool noOverlap = !parts.number.intersects(parts.name) && !parts.name.intersects(parts.levelTrack) &&
                          !parts.levelTrack.intersects(parts.panTrack) &&
                          !parts.panTrack.intersects(parts.mute) && !parts.mute.intersects(parts.solo);
@@ -19969,23 +19973,43 @@ std::vector<std::string> MainWindow::effectRackSelfTest() {
                       path.toStdString());
       }
       if (knobs) {
-        const int written = attack >= 127 ? 120 : attack + 1;
-        const std::size_t depthBefore = undo_.undoDepth();
-        const bool set = rack_->setSelectedFieldForCheck("adsrAttack", written);
-        QCoreApplication::processEvents();
-        rack_->selectTab(adsrTab);
-        const int readBack = fieldOf(rack_->selectedNodeEditorReport(adsrTab), "adsrAttack");
-        const bool depthOk = undo_.undoDepth() == depthBefore + (set ? 1 : 0);
-        std::snprintf(line, sizeof(line), "effect rack adsr knob write: attack %d -> %d readBack=%d undoDepth=%zu",
-                      attack, written, readBack, undo_.undoDepth());
-        out.push_back(line);
-        out.push_back(std::string("effect rack adsr knob write: ") +
-                      (set && readBack == written && depthOk ? "PASS" : "FAIL") +
-                      ": a knob writes the latched field's own command and is one undoable edit");
-        if (set) {
+        // NOT EVERY FIELD HAS A COMMAND ON EVERY SONG: Fabul has no attack command at all, so that knob is
+        // disabled (it shows the value, it cannot write one). The check writes the FIRST field that is actually
+        // writable, which is the same order a user finds them in.
+        struct Candidate { const char* id; int value; int max; };
+        const std::vector<Candidate> candidates = {
+            {"adsrAttack", attack, 127}, {"adsrDecay", decay, 15},
+            {"adsrSustainRate", fieldOf(editor, "adsrSustainRate"), 127},
+            {"adsrRelease", fieldOf(editor, "adsrRelease"), 127},
+            {"adsrSustainLevel", fieldOf(editor, "adsrSustainLevel"), 15}};
+        bool wroteField = false;
+        for (const Candidate& candidate : candidates) {
+          const char* id = candidate.id;
+          const int current = candidate.value;
+          if (current < 0) continue;
+          const int written = current >= candidate.max ? (candidate.max > 15 ? 120 : 0) : current + 1;
+          const std::size_t depthBefore = undo_.undoDepth();
+          const bool set = rack_->setSelectedFieldForCheck(id, written);
+          QCoreApplication::processEvents();
+          rack_->selectTab(adsrTab);
+          const int readBack = fieldOf(rack_->selectedNodeEditorReport(adsrTab), id);
+          const bool depthOk = undo_.undoDepth() == depthBefore + (set ? 1 : 0);
+          if (!set) continue;  // a disabled knob: try the next field that does have a command
+          wroteField = true;
+          std::snprintf(line, sizeof(line),
+                        "effect rack adsr knob write: field='%s' %d -> %d readBack=%d undoDepth=%zu", id, current,
+                        written, readBack, undo_.undoDepth());
+          out.push_back(line);
+          out.push_back(std::string("effect rack adsr knob write: ") +
+                        (readBack == written && depthOk ? "PASS" : "FAIL") +
+                        ": a knob writes the latched field's own command and is one undoable edit");
           undoEdit();
           QCoreApplication::processEvents();
           rack_->selectTab(adsrTab);
+          break;
+        }
+        if (!wroteField) {
+          out.push_back("effect rack adsr knob write: no writable ADSR field on this track - not measured");
         }
       }
     }

@@ -15,6 +15,8 @@
 // Fixture-free: both streams are built here, and the arithmetic they are checked against is docs/21's
 // own measured endpoint table.
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/effect_nodes.h"
 #include "akseq/codec/nes/nes_to_akao.h"
 #include "akseq/play/player.h"
 
@@ -186,6 +188,97 @@ int main() {
       check(deltas[1] == -2, "the second carries the DIFFERENCE (-5 from -3)");
       check(deltas[2] == -4, "and the slide on the next note restarts from 0 (-4)");
       std::printf("    emitted deltas: %d %d %d\n", deltas[0], deltas[1], deltas[2]);
+    }
+  }
+
+  // ---- [3] the Pitch Wheel LANE and the typed Pitch nodes are one curve -----------------------------
+  //
+  // The page's filled curve comes from `effectLanes` and its glyphs from `effectNodes`. Two readings that
+  // disagree put a glyph somewhere the fill does not reach - the user's report: "the pitch wheel fills not
+  // connecting with their nodes". This sequence forces both special cases:
+  //
+  //   * a slide INTERRUPTED by a note-on before it lands: the lane must cut it at the note (0 -> +7 over 12
+  //     ticks, interrupted 6 ticks in, so the value is round(3.5) = 4) - the same read-only CUT glyph
+  //     `extractPitch` emits - and must NOT keep the cancelled destination at tick 18;
+  //   * a slide that lands before the next note (24, length 6, +5): the lane then HOLDS at +5 until the
+  //     clearing note at 48. That hold is the segment the fill has to draw as a rectangle under the line,
+  //     not as a slant towards the next point (the paint fix).
+  {
+    Sequence seq;
+    seq.ppqn = 48;
+    Track track;
+    track.events.push_back(note(0, 30));
+    track.events.push_back(slide(6, 12, 7));    // would land at 18, but ...
+    track.events.push_back(note(12, 12));       // ... this note clears it first: cut at 12 with value 4
+    track.events.push_back(slide(24, 6, 5));    // lands at 30, then holds at +5
+    track.events.push_back(note(48, 12));       // clears the hold: +5 -> 0 at 48
+    Event end;
+    end.category = Category::End;
+    end.mnemonic = "End";
+    end.opcode = 0xA0;
+    end.tick = 60;
+    end.operandBytes = 0;
+    track.events.push_back(end);
+    seq.tracks.push_back(track);
+
+    const auto lanes = akseq::edit::effectLanes(seq, 0, nullptr);
+    const akseq::edit::EffectLane* wheel = nullptr;
+    for (const auto& lane : lanes) {
+      if (lane.kind == akseq::edit::EffectKind::PitchWheel) wheel = &lane;
+    }
+    check(wheel != nullptr, "the Pitch Wheel lane exists");
+    if (wheel != nullptr) {
+      const auto& pts = wheel->points;
+      check(!pts.empty(), "and it has points");
+      bool ordered = true;
+      for (std::size_t i = 0; i + 1 < pts.size(); ++i) ordered = ordered && pts[i + 1].tick >= pts[i].tick;
+      check(ordered, "the lane's points are in time order (a fill polygon needs monotonic ticks)");
+
+      const akseq::edit::EffectPoint* cut = nullptr;
+      bool hasCancelledDestination = false;
+      for (const auto& pt : pts) {
+        if (pt.tick == 12 && pt.cut) cut = &pt;
+        if (pt.tick == 18) hasCancelledDestination = true;
+      }
+      check(cut != nullptr, "the interrupted slide is CUT at the note's own tick");
+      check(cut != nullptr && cut->value == 4, "the cut carries the value the lane was inside (4 of 0 -> +7)");
+      check(!hasCancelledDestination, "the cancelled destination (tick 18) is gone from the lane");
+
+      const akseq::edit::EffectPoint* holdLanding = nullptr;
+      const akseq::edit::EffectPoint* holdReset = nullptr;
+      for (const auto& pt : pts) {
+        if (pt.tick == 30) holdLanding = &pt;
+        if (pt.tick == 48) holdReset = &pt;
+      }
+      check(holdLanding != nullptr && holdLanding->value == 5,
+            "the landed slide sits at +5 at its landing tick (30)");
+      check(holdReset != nullptr && holdReset->value == 0,
+            "and the clearing note at 48 resets it to 0 - the HOLD segment the fill rectangles under the line");
+
+      // NODE/LANE AGREEMENT: every glyph this page draws for a pitch slide or a slide reset must sit on a lane
+      // point with the same tick and the same value, i.e. the filled curve passes through the glyph.
+      const auto nodes = akseq::edit::effectNodes(seq, 0, akseq::edit::EffectKind::PitchWheel);
+      int compared = 0;
+      bool everyGlyphOnTheLane = true;
+      for (const auto& node : nodes) {
+        if (node.sink != akseq::edit::EffectNodeSink::Pitch) continue;
+        if (node.kind != akseq::edit::EffectNodeKind::PitchSlide &&
+            node.kind != akseq::edit::EffectNodeKind::PitchReset) {
+          continue;
+        }
+        ++compared;
+        bool found = false;
+        for (const auto& pt : pts) {
+          if (pt.tick == node.tick && pt.value == node.value) {
+            found = true;
+            break;
+          }
+        }
+        everyGlyphOnTheLane = everyGlyphOnTheLane && found;
+      }
+      check(compared >= 5, "the typed pitch nodes for this fixture were read");
+      check(everyGlyphOnTheLane,
+            "every Pitch Slide/Reset glyph sits on a lane point (the fill meets its nodes)");
     }
   }
 

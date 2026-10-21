@@ -163,6 +163,10 @@ class NodeEditorPanel : public QWidget {
         }, this, 30);
         knob->setValue(std::clamp(field.value, field.min, field.max));
         knob->setTheme(theme_);
+        // A READ-ONLY knob has no command of its own to write at this point of the song (an ADSR field never set
+        // before the selected command). It shows where the envelope stands, but a control that silently refused
+        // would be a lie, so it is disabled. Found by the Fabul selftest: that track has no attack command at all.
+        knob->setEnabled(!field.readOnly);
         knobs_.push_back(knob);
         form_->addRow(label, knob);
       } else if (field.formPicker) {
@@ -1365,12 +1369,28 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
       const auto& ptB = lane.points[i + 1];
       const int xA = xForTick(ptA.tick);
       const int xB = xForTick(ptB.tick);
-      if (xB <= xA) continue;
+      if (xB < xA) continue;
       const int yA = yForValue(ptA.value);
       const int yB = yForValue(ptB.value);
-      QPolygonF poly;
-      poly << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yB) << QPointF(xB, midY);
-      p.drawPolygon(poly);
+      if (ptA.fadeStart) {
+        // A FADE's fill follows the diagonal the envelope draws.
+        QPolygonF poly;
+        poly << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yB) << QPointF(xB, midY);
+        p.drawPolygon(poly);
+      } else {
+        // A HOLD is not an interpolation: the envelope draws a horizontal line at yA until xB and drops/rises
+        // to yB there. The fill has to be the RECTANGLE under that line (plus the step's own sliver), not a
+        // trapezoid slanting towards the next point - a slanted fill under a holding line is exactly the
+        // "fills do not connect with their nodes" the user reported on this page.
+        QPolygonF hold;
+        hold << QPointF(xA, midY) << QPointF(xA, yA) << QPointF(xB, yA) << QPointF(xB, midY);
+        p.drawPolygon(hold);
+        if (yA != yB) {
+          // The vertical step at xB: a fill one pixel wide between the two levels, so the filled area has no
+          // gap where the line jumps.
+          p.fillRect(QRectF(xB - 0.5, std::min(yA, yB), 1.5, std::abs(yA - yB)), fill);
+        }
+      }
     }
     // Hold the last value to the end of the track:
     if (!lane.points.empty()) {
@@ -2572,7 +2592,8 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
     }
   };
   if (isAdsrKind(node.kind)) {
-    const auto addKnob = [&](const char* id, const char* labelKey, int value, int max) {
+    const auto addKnob = [&](const char* id, const char* labelKey, int value, int max,
+                             akseq::edit::EffectNodeKind command) {
       EditorField f;
       f.id = id;
       f.label = text(labelKey);
@@ -2580,21 +2601,30 @@ std::vector<EditorField> LaneCanvas::editorFieldsForSelection() const {
       f.min = 0;
       f.max = max;
       f.knob = true;
+      // No command of this field at or before the selected node -> nothing to write: show the value, disable the
+      // knob (the shell's write would be refused anyway, and a knob that does nothing is worse than a grey one).
+      f.readOnly = adsrLatchOffset(command) == 0xFFFFFFFFu;
       fields.push_back(std::move(f));
     };
     addInt("tick", "effect.edit.tick", node.tick, 0, 1000000);
-    addKnob("adsrAttack", "effect.edit.adsrAttack", adsrLatchValue(akseq::edit::EffectNodeKind::AdsrAttackRate), 127);
-    addKnob("adsrDecay", "effect.edit.adsrDecay", adsrLatchValue(akseq::edit::EffectNodeKind::AdsrDecayRate), 15);
+    addKnob("adsrAttack", "effect.edit.adsrAttack",
+            adsrLatchValue(akseq::edit::EffectNodeKind::AdsrAttackRate), 127,
+            akseq::edit::EffectNodeKind::AdsrAttackRate);
+    addKnob("adsrDecay", "effect.edit.adsrDecay", adsrLatchValue(akseq::edit::EffectNodeKind::AdsrDecayRate), 15,
+            akseq::edit::EffectNodeKind::AdsrDecayRate);
     // 0xB0 packs decay AND sustain level in one command; either latch position answers for its own nibble.
     int sustainLevel = adsrLatchValue(akseq::edit::EffectNodeKind::AdsrSustainLevel);
     for (const auto& other : effectNodes_) {
       if (other.kind == akseq::edit::EffectNodeKind::AdsrDecayAndSustain) sustainLevel = other.secondValue;
     }
-    addKnob("adsrSustainLevel", "effect.edit.adsrSustainLevel", sustainLevel, 15);
+    addKnob("adsrSustainLevel", "effect.edit.adsrSustainLevel", sustainLevel, 15,
+            akseq::edit::EffectNodeKind::AdsrDecayAndSustain);
     addKnob("adsrSustainRate", "effect.edit.adsrSustainRate",
-            adsrLatchValue(akseq::edit::EffectNodeKind::AdsrSustainRate), 127);
-    addKnob("adsrRelease", "effect.edit.adsrRelease", adsrLatchValue(akseq::edit::EffectNodeKind::AdsrReleaseRate),
-            127);
+            adsrLatchValue(akseq::edit::EffectNodeKind::AdsrSustainRate), 127,
+            akseq::edit::EffectNodeKind::AdsrSustainRate);
+    addKnob("adsrRelease", "effect.edit.adsrRelease",
+            adsrLatchValue(akseq::edit::EffectNodeKind::AdsrReleaseRate), 127,
+            akseq::edit::EffectNodeKind::AdsrReleaseRate);
     if (node.kind == akseq::edit::EffectNodeKind::AdsrAttackMode ||
         node.kind == akseq::edit::EffectNodeKind::AdsrSustainMode ||
         node.kind == akseq::edit::EffectNodeKind::AdsrReleaseMode) {

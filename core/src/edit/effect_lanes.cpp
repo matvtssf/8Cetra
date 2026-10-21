@@ -262,6 +262,13 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
     int target = 0;
   };
   InFlightFade panFade;
+  // THE PITCH FADE'S OWN IN-FLIGHT STATE (2026-10-21). A note-on CLEARS the slide offset, and `effectNodes`'
+  // `extractPitch` already cuts an in-flight slide at that note and emits a read-only CUT glyph - but this lane
+  // kept its destination and appended the reset point after a FUTURE landing, which made the point list
+  // non-monotonic and left a fill that did not meet the glyphs. The user's report: "the pitch wheel fills not
+  // connecting with their nodes". Same rule as the pan fade: cut at the interrupting tick with the value the
+  // lane was inside, so the lane and the typed nodes describe one curve.
+  InFlightFade pitchFade;
   const auto cutFadeAt = [](InFlightFade& fade, std::vector<EffectPoint>& points, std::int32_t tick) {
     if (!fade.active || tick >= fade.landTick) {
       fade.active = false;
@@ -422,13 +429,21 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         haveLegato = true;
         break;
       case 0xA4: {  // PitchSlide / PitchWheel
+        // A new slide is itself an interruption of any slide still in flight: cut the old destination at this
+        // tick before the new pair is appended (otherwise its landing tick could precede this start in the list).
+        cutFadeAt(pitchFade, pitchWheel.points, e.tick);
         // THE OPERAND IS A DELTA, NOT A TARGET. docs/21 §17.1 traces the driver's own siren (`318`:
         // `+7 +5 -4`) and the register lands at +7.00, +12.00, +8.00 semitones, so each slide adds to the
         // offset already in force; a note-on clears it. Reading it as an absolute target drew every slide
         // after the first one wrong, and it is what left an NES import's following notes flat.
         const int target =
             pitchWheelValue + static_cast<int>(static_cast<std::int8_t>(e.raw[1]));
-        fadePoints(pitchWheel.points, e, e.tick, pitchWheelValue, target);
+        pitchFade.landingIndex = fadePoints(pitchWheel.points, e, e.tick, pitchWheelValue, target);
+        pitchFade.active = true;
+        pitchFade.startTick = e.tick;
+        pitchFade.from = pitchWheelValue;
+        pitchFade.landTick = e.tick + fadeLength(e);
+        pitchFade.target = target;
         pitchWheelValue = target;
         havePitchWheel = true;
         break;
@@ -493,6 +508,9 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         // accumulated value restarts at the note it belongs to. Only a non-zero value needs a point: a
         // reset from 0 to 0 says nothing.
         if (e.category == Category::Note && pitchWheelValue != 0) {
+          // Cut the in-flight slide BEFORE appending the reset point: the cut lands on this note's tick with the
+          // value the lane was inside, exactly like the typed CUT glyph, and the reset then drops it to 0 here.
+          cutFadeAt(pitchFade, pitchWheel.points, e.tick);
           addPoint(pitchWheel.points, e, e.tick, 0, 0);
           pitchWheelValue = 0;
           havePitchWheel = true;

@@ -284,3 +284,38 @@ screenshot of the ADSR knob bank. The rows are now **hidden immediately and dele
 | PMOD pairing | carrierTrack=2 carrierSample='trombone' modulatorTrack=1 modulatorSample='resonantnoise' PASS on Voice of Lavos |
 | ADSR knobs | five-knob bank readback + knob write/undo PASS; screenshot looked at |
 | locales | en and ja complete for every new key (loc_catalog green) |
+
+
+### 7.8 The Pitch Wheel tab's fills now meet its nodes (2026-10-21)
+
+The user: "fix the pitch wheel fills not connecting with their nodes." Two independent readings of the same
+song were producing the filled curve and the glyphs, and they disagreed in two ways:
+
+* **the fill interpolated across HOLD segments.** A slide that lands before the next note holds its target until
+  the note clears it. The envelope line draws that as a horizontal line then a step, but the fill polygon ran a
+  straight diagonal from the held level to the NEXT point's level - so the fill's top edge left the line and the
+  glyph it ends on. The fill now mirrors the segment: a trapezoid only for a `fadeStart` segment, a RECTANGLE
+  under the held line for a hold (plus a one-pixel sliver at the step so the filled area has no gap);
+* **the lane kept a cancelled slide's destination.** `extractPitch` cuts an in-flight slide at the note-on that
+  clears it (a read-only CUT glyph) and never draws the destination; `effectLanes` did not cut, so its point list
+  stayed non-monotonic (the future landing was appended before the reset point at the note's earlier tick), the
+  fill ran past the reset and skipped backwards segments, and no cut point existed for the CUT glyph to sit on.
+  The Pitch Wheel lane now carries the same `InFlightFade` state the pan lane has: a note-on (or a new `0xA4`)
+  cuts the landing at the interrupting tick with the interpolated value, and the reset point is appended after it.
+
+Verified:
+
+* `tests/pitch_slide_semantics` grew a fixture-free section: a slide interrupted 6 ticks into a 12-tick `0 -> +7`
+  becomes a CUT at the note's tick with value 4, the cancelled destination at tick 18 is gone, points are in
+  time order, the landed slide holds at +5 until the clearing note, and **every Pitch Slide/Reset glyph sits on
+  a lane point with the same tick and value**. The suite now reports 19 checks, 0 failures, the new section included.
+* Screenshots of the Pitch Wheel page on Fabul (FF4SNES, 15 pitch nodes) before/after, cropped and looked at:
+  the fill under a hold was a triangle tapering away from the line before, and is now a rectangle flush with the
+  line and its end glyphs.
+* Full `build-tabs` ctest 139/139 after the change.
+
+Also found by the same pass: the Fabul selftest failed the ADSR knob check because that track has no attack
+command at all, so the attack knob had nothing to write. A knob whose field has no command at or before the
+selected node is now **disabled** (it still shows the value in force) rather than silently refusing, and the
+selftest writes the first field that actually has a command (`adsrSustainRate` on Fabul, `adsrAttack` on
+Corridors). Fabul's `--selftest-ui` is PASS exit 0 again.
