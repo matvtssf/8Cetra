@@ -953,3 +953,28 @@ to support it too").
     and predates this round's changes. Separately, a user-launched `build-ui\\ui\\akseq-qt.exe` (pid
     34004, 19:36) holds the link, so the canonical `build-ui` relink refuses with LNK1104 and the package
     cannot be rebuilt while that app runs. ctest on `build-crash` is 137/137 green.
+
+2026-10-20 night PSX instrument lists (the user: "99 percent of FF6's and CT's PSX samples should match ...
+make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts ... I can fill those in").
+  * Analysis-only round: scratch/psxresearch/psx_sample_names/ holds the probes, matcher, self-tests,
+    REPORT.md and the record-level lists; the user-fillable manifests are committed beside the fixtures:
+    FFAPSX/FF6/sample_names.json (76 bodies) and CTPSX/sample_names.json (69 bodies), format
+    akseq-psx-sample-names keyed by sampleSha256 with name/snesRow/score/rateRatio/confidence/method.
+  * Extraction reproduces the importer counts (FF6 987 records/677 uses/3,144,000 bytes; CT 762/539/
+    2,846,448); PSX-ADPCM decoder validated against the project's known-answer vectors; SNES BRR decode
+    equals the libraries' WAV renders (71/71 FF6, 79/87 CT) and the FF6 BRR payloads are ROM-identical.
+  * Matching: pitch-invariant NCC with rate alignment. Measured conversion law: FF6 PSX = SNES 32k->44.1k
+    (q ~1.3781, true pairs NCC 0.98-0.9996) plus an octave-stored cluster (q ~0.689, kick etc.); CT is
+    non-uniform (bodies 1.7-5.6x longer, loops unrolled) so it needed timbre-anchored + wide-scan rescue.
+    Rate refinement to ~0.06% lifted naming from ~50% to the numbers below.
+  * RESULT: FF6 71/76 unique bodies named (93.4%), 965/987 records (97.8%), 655/677 uses (96.8%); CT
+    61/69 bodies (88.4%), 684/762 records (89.8%), 466/539 uses (86.5%). Heavy-use FF6 instruments 100%
+    named; the most-shared body "strings" (180 records) is named garbled at NCC 0.895 and the user's own
+    "rsnare" example at 0.884 -- the low-quality conversions are flagged, not hidden.
+  * FILL-IN BLANKS: FF6 5 bodies / 22 records -- sample ids 40 (13), 76 (3), 77 (3), 79 (2), 25 (1);
+    CT 8 bodies / 78 records -- ids 53 (15), 7 (15), 47 (14), 34 (14), 38 (9), 69 (6), 32 (4), 64 (1).
+    All are non-melodic/noise-like (best NCC <0.6 against every SNES row). Garbled/ambiguous bands are
+    flagged for verification (20 FF6 / 30 CT bodies).
+  * WIRING: proposed only (docs/111 section 7) -- user-editable JSON -> tools/make_psx_sample_names.py ->
+    generated header keyed by body SHA-256 -> PSX importer labels its instrument rows; empty name falls
+    back to the existing "Sample NN" placeholder. Not implemented this round.
