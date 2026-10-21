@@ -814,11 +814,20 @@ it (`scratch/ct/pan_report.md`, `scratch/ct/pan_timeseries.csv`), and the user w
   Verified by `tests/ct_snes.cpp` section S: Ruined World yields the oracle's six half-depths
   20/56/127/90/100/90 and six arms; Corridors yields 127/126; the synthetic cases pin the rate code (7 at
   2.17 Hz), the triangle form id 9, the mirror bit (target 235 -> panM 20) and `$CE -> 0xBE`.
-* **THE OTHER HALF OF THE USER'S RULING, still open.** The FF4/FF5/FF6 output writers have no pan LFO, only
-  a one-way pan slide, so a model pan LFO written to those targets must be BAKED as a chain of the target
-  driver's own pan-slide commands (a few bytes per step, never a per-tick pan write) -- "Panbrello must be
-  baked with pan slides that FF4/5/6snes use if those are the output drivers" (2026-10-20). That bake is not
-  implemented yet; the model now carries the effect in the form it needs.
+* **THE NATIVE WRITE-BACK IS IMPLEMENTED** (`09ffa92`): the `ct` writer inverts the same law when it
+  writes a model pan LFO back to the driver -- `countdown = round(tickHz/(2*f))` from the head tempo,
+  `speed = countdown` (the reload is `(speed+1)&$FE`), `target = depth` (the half-depth is `target & $7F`),
+  `0xBD`+`0xBC` become one `$CD` and `0xBE` becomes `$CE`; FF6 keeps its (correct) drop. Verified by
+  `tests/ct_snes.cpp` section T: `201 Ruined World` exports onto the supplied CT base and re-decodes with
+  its six `$CD` sites (depths 20/56/90/90/100/127, six arms), where before the export dropped all twelve
+  pan events. A MEASURED CONSEQUENCE, named rather than hidden: writing the pan commands makes that song's
+  OWN snapshot region too small (299 bytes needed against 282 available), so same-game export onto its own
+  base now refuses by name with both counts -- the user's memory rule; the supplied base is the route.
+* **STILL OPEN: the FF4/FF5/FF6 bake.** Those drivers have no pan LFO, only a one-way pan slide, so a model
+  pan LFO written to those targets must be BAKED as a chain of the target driver's own pan-slide commands
+  (a few bytes per step, never a per-tick pan write) -- "Panbrello must be baked with pan slides that
+  FF4/5/6snes use if those are the output drivers" (2026-10-20). Not implemented yet; the model now carries
+  the effect in the form it needs.
 
 ## 6I. The native `ct` writer's percussion pitch: a measured open delta (2026-10-20)
 

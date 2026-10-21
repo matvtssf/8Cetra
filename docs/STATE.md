@@ -978,3 +978,32 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
   * WIRING: proposed only (docs/111 section 7) -- user-editable JSON -> tools/make_psx_sample_names.py ->
     generated header keyed by body SHA-256 -> PSX importer labels its instrument rows; empty name falls
     back to the existing "Sample NN" placeholder. Not implemented this round.
+
+2026-10-20 CT round, third entry: pan converted natively, and the round's final package
+  * PAN IS DONE BOTH WAYS. The oracle read the driver's own `$CD` handler/state cells (ARAM $1998/$083F;
+    cells $F340/$F341/$F3E0/$F4C0/$0171) and the law is measured, not inferred: countdown =
+    (speed+1)&$FE ticks with THE PAN-LFO TICK BEING ONE SEQUENCER TICK, half-depth panM = target&$7F
+    (mirrored by ^$7F when bit 7 set), sweep starts at centre, half period = countdown ticks, so
+    f = tickHz/(2*countdown); confirmed on every site of 201 Ruined World (0.546/0.320/0.114/0.911 Hz at
+    54 BPM) and 304 Corridors (0.231 Hz at 111.61 BPM -- its ramps and bursts have NO `$CD` state and are
+    the pan-fade family, deliberately not converted as LFOs). The converter now emits FF7's real pan LFO
+    (`0xBD` depth = panM, `0xBC` rate on the measured 16-entry triangle, `0xBE` for `$CE`) -- commit
+    e30d4f0; the `ct` writer inverts the same law and writes `$CD`/`$CE` back natively instead of dropping
+    the effect -- commit 09ffa92, with a round trip proved on the supplied CT base (six `$CD` back).
+    MEASURED CONSEQUENCE, named: writing 201's pan commands makes that song's own region too small
+    (299 vs 282 bytes), so its same-game export now refuses by name -- the memory rule -- and the
+    supplied base is the route.
+  * FINAL PACKAGE of this round: `build-ui` clean, ctest 137/137, selftests 15 run / 0 failed, ui-strings
+    77/77 en+ja, `dist\8Cetra` promoted from HEAD 09ffa92; zip `8Cetra-09ffa92-win64.zip` sha256
+    A67DC7C1..., exe sha256 D9278AD1...; the promoted exe re-run on all six named songs (exit 0; Ruined
+    World now reports six pan LFO sites, Peaceful Days the folded transpose, Memories of Green the `$DC`
+    envelopes) and the CT native export (65,920 bytes, driver=ct).
+  * STILL OPEN after this round: pitch modulation (pairing law measured: even voice modulates odd, 1<-0/
+    3<-2/5<-4, masks 42->10->2->0, voice 0 noise-modulated) -- implementation not started; the FF4/5/6
+    pan-slide BAKE for the user's ruling; the flute's one-octave source-row anomaly; the CT writer's
+    percussion +99.6 c delta (cause settled: runtime track transpose, not a second kit entry); the corpus
+    audit's other dropped classes ($E8 one-time duration 228 sites/17 songs, in-stream end 114/16,
+    $F7/$F8 echo fades 94/91, `$D2/$D3`+`$D4/$D5` invisible to the census); and the fixture drift
+    (`CTSNES/999 Lavos Stirs.spc` came back from a foreign pack in the 17:45 restore, so
+    make_ct_rom_slot_map.py's canonical check refuses song 52 -- regenerate only after the capture
+    question is settled).
