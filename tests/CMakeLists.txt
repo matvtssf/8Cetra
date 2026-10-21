@@ -1071,6 +1071,16 @@ target_compile_definitions(xg_import PRIVATE
 add_test(NAME xg_import COMMAND xg_import)
 set_tests_properties(xg_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# XENOGEARS -> FF9 VERSION_3_2: the user's default-target instruction for source-only PlayStation systems,
+# proven as a chain (import -> ff9 writer -> importFf9 -> per-track note identity). Fixture-backed.
+add_executable(xg_to_ff9_conversion xg_to_ff9_conversion.cpp)
+target_link_libraries(xg_to_ff9_conversion PRIVATE akseq_core)
+target_compile_options(xg_to_ff9_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(xg_to_ff9_conversion PRIVATE
+    "AKSEQ_XGPSX_DIR=\"${CMAKE_SOURCE_DIR}/XGPSX\"")
+add_test(NAME xg_to_ff9_conversion COMMAND xg_to_ff9_conversion)
+set_tests_properties(xg_to_ff9_conversion PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE USER'S DEFAULT CONVERSION TARGET, PROVEN END TO END (docs/104 §6.3): a real FF5 PSX / FF6 PSX /
 # FF1 Origins / CT PSX document imports, the FF9 VERSION_3_2 output driver encodes it, and the project's
 # own FF9 importer reads the result back as a real FF9 document (notes, tempo, collection). This is the

@@ -592,7 +592,11 @@ codec::akao::Event makeControl(int tick, std::uint8_t opcode, codec::akao::Categ
 // The model's VERSION_1_0 note byte for a key and a written span (the SNTp importer's encoder: pitch
 // class * 11 + the largest duration-ladder index not exceeding the span).
 std::uint8_t noteOpcodeFor(int key, int durationTicks) {
-  const auto& table = deltaTable();
+  // THE MODEL'S NOTE BYTE LADDER, NOT THE SOURCE'S. XG's own duration table has 19 entries, but the
+  // FF7-shaped model's note byte is pitchClass * 11 + index into ITS 11-entry table
+  // (`codec::akao::deltaTimeTable()`); using the source table overflowed 0x83 and put the pitch class in
+  // the wrong place once clamped (measured by the FF7 conversion chain: keys 76/84/53 decoded as 5/1/6).
+  const auto& table = codec::akao::deltaTimeTable();
   int durationIndex = 0;
   for (int i = 0; i < static_cast<int>(table.size()); ++i) {
     if (static_cast<int>(table[static_cast<std::size_t>(i)]) <= std::max(durationTicks, 1)) {
@@ -1617,8 +1621,11 @@ base::Result<XgImport> importXg(std::span<const std::uint8_t> imageBytes, std::u
   // ---- sequence identity and report --------------------------------------------------------------
   out.sequence.offset = smd.offset;
   out.sequence.vma = smd.vma;
-  out.sequence.size = smd.length;
-  out.sequence.length = smd.length;
+  // IMAGE-LESS: the converted model's events are not backed by this image, so the byte size/length are
+  // left 0 for `layoutImageLessSequence` to fill when an output driver writes it (the SNTp/Sony importers'
+  // convention). The source offset/vma stay as provenance.
+  out.sequence.size = 0;
+  out.sequence.length = 0;
   out.sequence.ppqn = codec::akao::kPpqn;
   out.sequence.id = smd.associatedBank;
   out.sequence.reverbType = psx::kPsxAkaoDefaultReverbType;

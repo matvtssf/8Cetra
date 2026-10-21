@@ -79,7 +79,16 @@ class Ff7OutputDriver final : public OutputDriver {
       return {.value = std::move(result), .error = {.code = base::Code::UnsupportedValue,
                                                     .detail = "non-AKAO source opcodes"}};
     }
-    auto encoded = codec::akao::encode(*request.sequence);
+    // An image-less model (an import) needs its byte layout before `encode` can check it: the caller
+    // normally hands one over already laid out; deriving it here keeps the driver usable on its own.
+    codec::akao::Sequence laidOut;
+    const codec::akao::Sequence* toEncode = request.sequence;
+    if (request.sequence->length == 0) {
+      laidOut = *request.sequence;
+      codec::akao::layoutImageLessSequence(laidOut);
+      toEncode = &laidOut;
+    }
+    auto encoded = codec::akao::encode(*toEncode);
     if (!encoded.ok()) {
       result.report.diagnostics.emplace_back("FF7 output: encode failed: " + encoded.error.detail);
       return {.value = std::move(result), .error = encoded.error};

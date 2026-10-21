@@ -1212,8 +1212,83 @@ void normaliseInitialStateBlock(Sequence& seq) {
 
 }  // namespace
 
-void layoutImageLessSequence(Sequence& seq) {
+// THE OCTAVE STATE AN ABSOLUTE-KEY MODEL CANNOT CARRY BY ITS BYTES.
+//
+// A V3.x note byte carries a pitch class and the octave comes from the track's 0xA5 command; the V3
+// writer derives that state from `Event::key` itself (akao_v3_encode.cpp), which is why every non-FF7
+// importer folds the octave into the key and emits no 0xA5. The FF7 writer cannot: V1_0's note byte is
+// also pitchClass*11+durationIndex and `encode` writes events byte-identically, so an image-less model
+// exported to an FF7 host used to transpose every note down by its octave (measured on the Xenogears
+// chain: key 76 decoded as 4, key 84 as 0). The octave is part of V1_0's BYTE LAYOUT, so it is derived
+// here, next to the other layout passes, rather than in one importer:
+//
+//   * an explicit 0xA5 in the model sets the state and is not duplicated;
+//   * otherwise an `A5 <octave>` is inserted immediately before the first note of each new octave;
+//   * a note opcode's pitch-class part is rewritten from `Event::key` (a model built by a non-FF7
+//     importer can carry any duration index), keeping its duration index.
+//
+// Loop/Jump destinations are EVENT INDEXES at this point in the layout, so they are remapped with the
+// inserted events; a decoded FF7 model is not affected because its events already carry the 0xA5s.
+bool insertOctaveStateFromKeys(Sequence& seq) {
+  bool inserted = false;
+  for (Track& track : seq.tracks) {
+    std::vector<Event> rebuilt;
+    rebuilt.reserve(track.events.size() + 8);
+    std::vector<std::uint32_t> oldToNew(track.events.size(), 0);
+    int octaveState = -1;
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      Event& event = track.events[i];
+      oldToNew[i] = static_cast<std::uint32_t>(rebuilt.size());
+      if (event.opcode == 0xA5 && event.operandBytes >= 1) {
+        octaveState = event.raw[0] & 0x0F;
+        rebuilt.push_back(event);
+        continue;
+      }
+      if (event.category == Category::Note) {
+        const int key = std::clamp(event.key, 0, 127);
+        const int octave = key / 12;
+        if (octave != octaveState) {
+          Event set;
+          set.tick = event.tick;
+          set.opcode = 0xA5;
+          set.operandBytes = 1;
+          set.raw[0] = static_cast<std::uint8_t>(octave & 0x0F);
+          set.operand = octave & 0x0F;
+          set.category = Category::Control;
+          set.mnemonic = "Octave";
+          rebuilt.push_back(set);
+          octaveState = octave;
+          inserted = true;
+          oldToNew[i] = static_cast<std::uint32_t>(rebuilt.size());
+        }
+        const int durationIndex = event.opcode % 11;
+        event.opcode = static_cast<std::uint8_t>(
+            std::clamp((key % 12) * 11 + durationIndex, 0, 0x83));
+      }
+      rebuilt.push_back(event);
+    }
+    const auto remap = [&oldToNew](std::uint32_t index) {
+      return index < oldToNew.size() ? oldToNew[index] : index;
+    };
+    track.loopPoint = remap(track.loopPoint);
+    track.loopEnd = remap(track.loopEnd);
+    for (Event& event : rebuilt) {
+      if (event.category == Category::Loop || event.category == Category::Jump) {
+        event.target = remap(event.target);
+      }
+    }
+    track.events = std::move(rebuilt);
+  }
+  return inserted;
+}
+
+// ONE PASS OF THE IMAGE-LESS LAYOUT. Split out of the public entry point so the V1_0 size-field
+// fallback can run the identical pipeline twice: with the octave state, then without it when the
+// correct-octave bytes do not fit VERSION_1_0's 16-bit size field.
+void layoutPipeline(Sequence& seq, bool withOctaveState) {
   normaliseInitialStateBlock(seq);
+  // The octave state is part of the V1_0 byte layout: without it an absolute-key model plays in octave 0.
+  if (withOctaveState) (void)insertOctaveStateFromKeys(seq);
 
   // THE TRACK BITMASK IS THE TRACK COUNT, and an imported NES model never sets it. `encode` writes
   // `seq.trackBits` into the header at 0x10 (akao_encode.cpp:187) and every consumer DERIVES the track
@@ -1376,6 +1451,27 @@ void layoutImageLessSequence(Sequence& seq) {
     }
   }
 }
+
+void layoutImageLessSequence(Sequence& seq) {
+  // THE V1_0 SIZE FIELD IS 16 BITS, and the correct-octave layout of a converted FF8/FF9 song can be
+  // larger than it: FF8 "407 The Legendary Beast" lays out to 67,413 bytes with its 0xA5 state and just
+  // under the ceiling without it. The pipeline is therefore measured, not guessed: run it once with the
+  // octave state, and if the byte size no longer fits the header, re-run it without the state and SAY
+  // SO in the diagnostics. The alternative - keeping the octave state and letting `size` wrap - wrote a
+  // file whose header claimed 1,861 bytes while the sequence was 67,413.
+  const Sequence beforeOctaves = seq;
+  layoutPipeline(seq, true);
+  if (seq.length > 0x1000Full) {
+    seq = beforeOctaves;
+    layoutPipeline(seq, false);
+    seq.diagnostics.push_back(
+        "octave state not emitted for the FF7 target: the correct-octave layout is larger than "
+        "VERSION_1_0's 16-bit size field (65,535 bytes), so this file's notes play in the wrong octave; "
+        "the FF9 target carries octaves in its own encoder and is the lossless choice for this song");
+  }
+}
+
+
 Result<std::vector<std::uint8_t>> encode(const Sequence& seq, EncodeReport* report) {
   auto g = geometry(seq);
   if (!g.ok()) return fail<std::vector<std::uint8_t>>(g.error.code, g.error.detail, g.error.offset);

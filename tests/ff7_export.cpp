@@ -433,7 +433,10 @@ void runThroughExportSong(const SyntheticHost& host, Sequence model, const std::
   fs::remove(out, ec);
   auto report = akseq::edit::exportSong(host.songPath, anchoredToHost(std::move(model)), host.image, out,
                                         {}, {}, {});
-  check(report.ok(), label + ": exportSong (the shell's path) accepts the converted sequence");
+  check(report.ok(), label + ": exportSong (the shell's path) accepts the converted sequence: " +
+                          (report.ok() ? std::string()
+                                       : std::string(akseq::base::codeName(report.error.code)) + ": " +
+                                             report.error.detail));
   if (!report.ok()) return;
   check(report.value.sequenceBytes > 0x8000,
         label + ": the sequence is in the host-overlay-overflow size class (" +
