@@ -4,11 +4,12 @@
 // registry of locale KEYS (never words), so the Qt view and the tests cannot disagree about what a node is.
 // This header is the same idea for the modulation family, grouped by DRIVER SINK rather than by opcode:
 //
-//   Pan     0xAA set / 0xAB ramp
+//   Pan     0xAA set / 0xAB ramp / 0xDF pan-LFO depth slide
 //   PanLfo  0xBC arm / 0xBD depth / 0xBE off      (panbrello)
 //   Tremolo 0xB8 arm / 0xB9 depth / 0xDE slide / 0xBA off
 //   Vibrato 0xB4 arm / 0xB5 depth / 0xDD slide / 0xB6 off
 //   Pitch   0xA4 slide / 0xDA-0xDB portamento / 0xD8-0xD9 tune / 0xC0-0xC1 transpose / 0xA5-0xA7 octave
+//           (the tune/transpose pair is the PERSISTENT state the XG pitch bend converts into, docs/118 §7.4)
 //
 // ONE SHAPE VOCABULARY: `NodeShape` lives in node_shape.h and is shared with the Volume page (LevelNodeShape
 // is an alias of it). The glyph painter, the legend and the left pane are shared, so this is a second
@@ -69,6 +70,10 @@ enum class EffectNodeKind : std::uint8_t {
   PanLfoArm,     // 0xBC PanLfo: switches the modulator on (rate, form)
   PanLfoDepth,   // 0xBD PanLfoDepth: a Step inside the armed region
   PanLfoOff,     // 0xBE PanLfoOff
+  // THE DEPTH ENVELOPE'S OWN SLIDE (2026-10-21, docs/118 §12.3). The pan LFO's depth has a fade command of
+  // its own (0xDF, length + target); a Xenogears import may write a chain of them to carry the source's
+  // per-frame depth envelope, and no node read it before this round.
+  PanLfoSlide,   // 0xDF PanLfoFade (pan-LFO depth slide)
   TremoloArm,    // 0xB8 Tremolo arm: delay, rate, form; the region runs to its Off
   TremoloDepth,  // 0xB9 TremoloDepth: a Set of the depth in force
   TremoloSlide,  // 0xDE TremoloDepthFade: length + target; rampEnd distinguishes start from landing/cut
@@ -79,6 +84,13 @@ enum class EffectNodeKind : std::uint8_t {
   VibratoOff,    // 0xB6 Vibrato off
   PitchSlide,    // 0xA4 PitchSlide: delay/length + signed semitones; the one-shot pitch glide
   PitchReset,    // derived: a note-on clears the accumulated slide offset (read-only)
+  // THE PERSISTENT PITCH STATE (2026-10-21, docs/118 §12.3). These four commands write the driver's standing
+  // transpose/tuning registers; nothing read them before this round (docs/114 rank-2 MISS). They are state,
+  // not a gesture: the value applies from the next note on and stays until changed.
+  TransposeSet,  // 0xC0 Transpose: signed semitones
+  TransposeAdd,  // 0xC1 TransposeRel: adds to the transpose in force
+  TuningSet,     // 0xD8 Tuning: playback-rate multiplier (amount/128, not cents)
+  TuningAdd,     // 0xD9 TuningRel: adds to the multiplier in force
   PortamentoArm, // 0xDA portamento on, speed (0 means 0x100)
   PortamentoOff, // 0xDB portamento off
   // THE ADSR COMMAND RAIL (2026-10-20). The sequence's eight envelope fields are independent registers with

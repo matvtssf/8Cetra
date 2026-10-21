@@ -45,6 +45,12 @@ constexpr EffectNodeInfo kInfos[] = {
      "effect.node.panLfoOff.explain", NodeLaw::Inferred,
      "docs/32 §2.2 (off [C])", 0xBE,
      "PanLfoOff", false},
+    // THE PAN LFO'S DEPTH SLIDE (docs/118 §12.3). 0xDF is the PS1 driver's own depth-fade command; the pan
+    // LFO's rate law is still open (docs/118 §13 U-2), so the row carries the same INFERRED status as the
+    // arm/depth nodes it modulates.
+    {EffectNodeKind::PanLfoSlide, EffectNodeSink::PanLfo, "effect.node.panLfoSlide.name",
+     "effect.node.panLfoSlide.explain", NodeLaw::Inferred,
+     "docs/118 §7.12/§13 U-2 (pan LFO rate [U]); docs/32 §2.2", 0xDF, "PanLfoFade", false},
     {EffectNodeKind::TremoloArm, EffectNodeSink::Tremolo, "effect.node.tremoloArm.name",
      "effect.node.tremoloArm.explain", NodeLaw::Inferred,
      "docs/32 §2.2, §2.1", 0xB8, "Tremolo", false},
@@ -77,6 +83,20 @@ constexpr EffectNodeInfo kInfos[] = {
      "effect.node.pitchReset.explain", NodeLaw::Inferred,
      "docs/21 §17.1 (a note-on clears the accumulated slide offset); derived - no operand of its own", 0x00,
      "", true},
+    // THE PERSISTENT PITCH STATE (docs/118 §12.3): transpose and tuning are standing registers, not gestures;
+    // the value applies from the next note on and stays until the next command changes it.
+    {EffectNodeKind::TransposeSet, EffectNodeSink::Pitch, "effect.node.transposeSet.name",
+     "effect.node.transposeSet.explain", NodeLaw::Measured,
+     "docs/118 §7.4/§12.2 (persistent pitch state; applies at the next note-on)", 0xC0, "Transpose", false},
+    {EffectNodeKind::TransposeAdd, EffectNodeSink::Pitch, "effect.node.transposeAdd.name",
+     "effect.node.transposeAdd.explain", NodeLaw::Measured,
+     "docs/118 §7.4/§12.2 (relative form of the standing transpose)", 0xC1, "TransposeRel", false},
+    {EffectNodeKind::TuningSet, EffectNodeSink::Pitch, "effect.node.tuningSet.name",
+     "effect.node.tuningSet.explain", NodeLaw::Measured,
+     "docs/118 §7.4/§12.2 (playback-rate multiplier amount/128, NOT cents)", 0xD8, "Tuning", false, 255},
+    {EffectNodeKind::TuningAdd, EffectNodeSink::Pitch, "effect.node.tuningAdd.name",
+     "effect.node.tuningAdd.explain", NodeLaw::Measured,
+     "docs/118 §7.4/§12.2 (signed step on the standing tuning)", 0xD9, "TuningRel", false},
     {EffectNodeKind::PortamentoArm, EffectNodeSink::Pitch, "effect.node.portamentoArm.name",
      "effect.node.portamentoArm.explain", NodeLaw::Inferred,
      "docs/77 §1 (0xDA portamento speed; speed 0 means 0x100)", 0xDA, "PortamentoOn", false},
@@ -235,11 +255,80 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
     panFade.active = false;
   };
 
+  // The pan LFO's depth slide is the same two-handle shape as the pan ramp, over the LFO depth sink.
+  struct PendingDepthFade {
+    bool active = false;
+    std::int32_t startTick = 0;
+    int from = 0;
+    std::int32_t landTick = 0;
+    int target = 0;
+    std::int32_t length = 0;
+    std::uint32_t offset = kNoOffset;
+  };
+  PendingDepthFade depthFade;
+  const auto emitDepthLanding = [&]() {
+    EffectNode land;
+    land.kind = EffectNodeKind::PanLfoSlide;
+    land.sink = EffectNodeSink::PanLfo;
+    land.shape = rampShape(depthFade.from, depthFade.target);
+    land.tick = depthFade.landTick;
+    land.value = depthFade.target;
+    land.target = depthFade.target;
+    land.lengthTicks = depthFade.length;
+    land.rampEnd = true;
+    land.offset = depthFade.offset;
+    nodes.push_back(land);
+    depthFade.active = false;
+  };
+  const auto cutDepthFadeAt = [&](std::int32_t tick) {
+    if (!depthFade.active) return;
+    if (tick >= depthFade.landTick) {
+      emitDepthLanding();
+      return;
+    }
+    EffectNode cut;
+    cut.kind = EffectNodeKind::PanLfoSlide;
+    cut.sink = EffectNodeSink::PanLfo;
+    cut.shape = NodeShape::Cut;
+    cut.tick = tick;
+    cut.value = valueAt(depthFade.startTick, depthFade.from, depthFade.landTick, depthFade.target, tick);
+    cut.target = depthFade.target;
+    cut.lengthTicks = depthFade.length;
+    cut.rampEnd = true;
+    cut.readOnly = true;  // arithmetic on a cancelled fade - there is no operand behind this point
+    nodes.push_back(cut);
+    depthFade.active = false;
+  };
+
   std::int32_t lastTick = 0;
   for (const Event& e : sequence.tracks[track].events) {
     lastTick = std::max(lastTick, e.tick);
     switch (e.opcode) {
+      case 0xDF: {  // Pan LFO depth fade: length, target depth
+        cutDepthFadeAt(e.tick);
+        const std::int32_t length = e.raw[0] == 0 ? 256 : static_cast<std::int32_t>(e.raw[0]);
+        EffectNode start;
+        start.kind = EffectNodeKind::PanLfoSlide;
+        start.sink = EffectNodeSink::PanLfo;
+        start.shape = rampShape(lfoDepth, static_cast<int>(e.raw[1]) & 0x7F);
+        start.tick = e.tick;
+        start.value = lfoDepth;
+        start.target = static_cast<int>(e.raw[1]) & 0x7F;
+        start.lengthTicks = length;
+        start.offset = e.offset;
+        nodes.push_back(start);
+        depthFade.active = true;
+        depthFade.startTick = e.tick;
+        depthFade.from = lfoDepth;
+        depthFade.landTick = e.tick + length;
+        depthFade.target = start.target;
+        depthFade.length = length;
+        depthFade.offset = e.offset;
+        lfoDepth = start.target;
+        break;
+      }
       case 0xAA: {  // Pan set
+        cutDepthFadeAt(e.tick);
         cutPanFadeAt(e.tick);
         panValue = static_cast<int>(e.operand) & 0x7F;
         EffectNode node;
@@ -295,6 +384,7 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
         break;
       }
       case 0xBD: {  // Pan LFO depth: a Step inside the armed region
+        cutDepthFadeAt(e.tick);  // a depth set interrupts an in-flight depth fade (same sink)
         EffectNode depth;
         depth.kind = EffectNodeKind::PanLfoDepth;
         depth.sink = EffectNodeSink::PanLfo;
@@ -313,6 +403,7 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
         break;
       }
       case 0xBE: {  // Pan LFO off
+        cutDepthFadeAt(e.tick);
         EffectNode off;
         off.kind = EffectNodeKind::PanLfoOff;
         off.sink = EffectNodeSink::PanLfo;
@@ -338,6 +429,9 @@ void extractPan(const Sequence& sequence, std::uint8_t track, std::vector<Effect
   // the interrupting cases use (a landed ramp gets its landing node, never a cut).
   if (panFade.active) {
     emitPanLanding();
+  }
+  if (depthFade.active) {
+    emitDepthLanding();
   }
   if (openArm != static_cast<std::size_t>(-1)) {
     nodes[openArm].regionEndTick = std::max(lastTick, nodes[openArm].tick);
@@ -635,6 +729,10 @@ void extractVibrato(const Sequence& sequence, std::uint8_t track, std::vector<Ef
 // constant), so they are recorded as lane annotations in docs/93 §3 rather than drawn as if they were slides.
 void extractPitch(const Sequence& sequence, std::uint8_t track, std::vector<EffectNode>& nodes) {
   int pitchOffset = 0;
+  // THE STANDING PITCH STATE (docs/118 §12.3): transpose in semitones, tuning as a raw multiplier step
+  // (the model's 0xD8 operand; 128 = unity). Both persist across notes, so their nodes accumulate.
+  int transpose = 0;
+  int tuning = 128;
 
   struct PendingSlide {
     bool active = false;
@@ -724,6 +822,54 @@ void extractPitch(const Sequence& sequence, std::uint8_t track, std::vector<Effe
         slide.length = length;
         slide.offset = e.offset;
         pitchOffset = target;
+        break;
+      }
+      case 0xC0: {  // Transpose: signed semitones, persistent
+        transpose = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        EffectNode node;
+        node.kind = EffectNodeKind::TransposeSet;
+        node.sink = EffectNodeSink::Pitch;
+        node.shape = NodeShape::Set;
+        node.tick = e.tick;
+        node.value = transpose;
+        node.offset = e.offset;
+        nodes.push_back(node);
+        break;
+      }
+      case 0xC1: {  // TransposeRel: adds to the transpose in force
+        transpose += static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        EffectNode node;
+        node.kind = EffectNodeKind::TransposeAdd;
+        node.sink = EffectNodeSink::Pitch;
+        node.shape = NodeShape::Step;
+        node.tick = e.tick;
+        node.value = transpose;
+        node.offset = e.offset;
+        nodes.push_back(node);
+        break;
+      }
+      case 0xD8: {  // Tuning: the playback-rate multiplier's raw operand (128 = unity)
+        tuning = static_cast<int>(e.raw[0]);
+        EffectNode node;
+        node.kind = EffectNodeKind::TuningSet;
+        node.sink = EffectNodeSink::Pitch;
+        node.shape = NodeShape::Set;
+        node.tick = e.tick;
+        node.value = tuning;
+        node.offset = e.offset;
+        nodes.push_back(node);
+        break;
+      }
+      case 0xD9: {  // TuningRel: a signed step on the multiplier in force
+        tuning += static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+        EffectNode node;
+        node.kind = EffectNodeKind::TuningAdd;
+        node.sink = EffectNodeSink::Pitch;
+        node.shape = NodeShape::Step;
+        node.tick = e.tick;
+        node.value = tuning;
+        node.offset = e.offset;
+        nodes.push_back(node);
         break;
       }
       case 0xDA: {  // Portamento on, speed (0 means 0x100)
@@ -950,6 +1096,15 @@ LevelExportOutcome effectNodeExportOutcome(EffectNodeKind kind, LevelTargetFamil
   if (info.sink == EffectNodeSink::Crossfade && family != LevelTargetFamily::PlayStation) {
     // The 0xF4/0xF6/0xF7 overlay layer is the PS1 driver's own: no SNES writer in this build expresses a second
     // chip voice's program and balance, so those targets drop the events rather than pretending to convert them.
+    return LevelExportOutcome::Dropped;
+  }
+  // THE STANDING PITCH STATE AND THE PAN-LFO DEPTH SLIDE ARE PLAYSTATION VOCABULARY. No SNES AKAO writer in
+  // this build has a transpose/tuning register or a pan-LFO depth fade, so claiming a conversion would be a
+  // false export sentence (docs/118 §12.3).
+  const bool standingPitch = kind == EffectNodeKind::TransposeSet || kind == EffectNodeKind::TransposeAdd ||
+                             kind == EffectNodeKind::TuningSet || kind == EffectNodeKind::TuningAdd;
+  if (standingPitch && family != LevelTargetFamily::PlayStation) return LevelExportOutcome::Dropped;
+  if (kind == EffectNodeKind::PanLfoSlide && family != LevelTargetFamily::PlayStation) {
     return LevelExportOutcome::Dropped;
   }
   const bool panLfo = info.sink == EffectNodeSink::PanLfo;

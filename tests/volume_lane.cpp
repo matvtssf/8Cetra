@@ -7,6 +7,7 @@
 // and it was not, until the Volume cue was made to update the sounding voice (docs/12 12.4).
 
 #include "akseq/edit/effect_lanes.h"
+#include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/edit/volume_lane.h"
@@ -477,6 +478,34 @@ int main() {
             "while the lane still reports that it IS banded somewhere - it was, for the first half");
     } else {
       check(false, "the pan lane has two points when the LFO is switched off");
+    }
+
+    // THE PAN LFO DEPTH SLIDE (docs/118 §12.3/§12.6). 0xDF ramps the LFO's depth; the tab must carry a typed
+    // PanLfoSlide node pair for it and must still be the ONE pan tab (no new EffectKind).
+    Sequence depthSlide = emptyTrack();
+    depthSlide.tracks[0].events.push_back(control(0xBC, 0, 0x30, 2, 5, 1));   // PanLfo arms
+    depthSlide.tracks[0].events.push_back(control(0xBD, 0, 0x31, 1, 8, 0));   // depth 8
+    depthSlide.tracks[0].events.push_back(control(0xAA, 0, 0x32, 1, 64, 0));   // centred
+    depthSlide.tracks[0].events.push_back(control(0xDF, 24, 0x33, 2, 48, 40));  // depth fade to 40
+    {
+      const auto lanes = akseq::edit::effectLanes(depthSlide, 0);
+      check(lanes.size() == 1 && lanes[0].kind == akseq::edit::EffectKind::Pan,
+            "a depth fade adds no lane of its own: it is still the pan tab");
+      const auto nodes = akseq::edit::effectNodes(depthSlide, 0, akseq::edit::EffectKind::Pan);
+      int slideNodes = 0;
+      const akseq::edit::EffectNode* start = nullptr;
+      const akseq::edit::EffectNode* landing = nullptr;
+      for (const auto& node : nodes) {
+        if (node.kind != akseq::edit::EffectNodeKind::PanLfoSlide) continue;
+        ++slideNodes;
+        if (!node.rampEnd) start = &node;
+        else landing = &node;
+      }
+      check(slideNodes == 2, "the Pan page shows a PanLfoSlide node pair for a stream with 0xDF");
+      check(start != nullptr && start->value == 8 && start->target == 40 && start->lengthTicks == 48,
+            "the start node carries the depth in force, the target and the length");
+      check(landing != nullptr && landing->tick == 24 + 48 && landing->value == 40,
+            "the landing node exists at start+length with the depth it reached");
     }
 
     // CLAMPING. A wobble near an edge cannot swing past it: pan is 0..127 and the audio cannot go outside.

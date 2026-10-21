@@ -409,8 +409,9 @@ int main() {
   // ---- The registry: keys (not words), law status, opcodes ----------------------------------------------
   {
     const auto infos = akseq::edit::effectNodeInfos();
-    check(infos.size() == 31,
-          "five Pan, four Tremolo, four Vibrato, four Pitch, ten ADSR and four Crossfade registry rows");
+    check(infos.size() == 36,
+          "six Pan (the 0xDF depth slide included), four Tremolo, four Vibrato, eight Pitch (the four "
+          "standing transpose/tuning kinds included), ten ADSR and four Crossfade registry rows");
     bool allNamesResolve = true;
     bool allExplainsResolve = true;
     for (const auto& info : infos) {
@@ -512,6 +513,64 @@ int main() {
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReset, LevelTargetFamily::Nes) ==
               LevelExportOutcome::Dropped,
           "no NES writer: the envelope edit is dropped");
+  }
+
+  // ---- The Pan LFO depth slide: the same two-handle shape as a pan ramp, over the depth sink ---------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xBD, 0, 0x10, 1, 20, 0));       // depth 20
+    seq.tracks[0].events.push_back(control(0xDF, 10, 0x11, 2, 48, 80));     // fade over 48 to depth 80
+    const auto nodes = panNodes(seq);
+    const EffectNode* start = findNode(nodes, EffectNodeKind::PanLfoSlide, 10);
+    check(start != nullptr, "a 0xDF produces a PanLfoSlide start node at its own tick");
+    if (start != nullptr) {
+      check(start->sink == EffectNodeSink::PanLfo, "the depth slide belongs to the pan-LFO sink");
+      check(start->value == 20 && start->target == 80 && start->lengthTicks == 48,
+            "carrying the depth in force, the target and the length");
+      check(start->shape == NodeShape::RampUp && !start->rampEnd, "and its direction is derived up");
+    }
+    const EffectNode* landing = findNode(nodes, EffectNodeKind::PanLfoSlide, 58, true);
+    check(landing != nullptr, "the depth slide lands at tick+length and that node exists");
+    if (landing != nullptr) {
+      check(landing->value == 80 && landing->target == 80, "the landing is the depth that arrived");
+      check(!landing->readOnly, "a landed depth slide is real, so not read-only");
+    }
+    check(countKind(nodes, EffectNodeKind::PanLfoSlide) == 2,
+          "and the slide is exactly two handles (start and landing)");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanLfoSlide,
+                                               LevelTargetFamily::PlayStation) == LevelExportOutcome::Native,
+          "the depth slide exports natively to the PlayStation family");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanLfoSlide,
+                                               LevelTargetFamily::SnesV4) == LevelExportOutcome::Dropped,
+          "and an SNES target drops it rather than pretending a depth fade exists");
+  }
+
+  // ---- The standing pitch state: transpose (0xC0/0xC1) and tuning (0xD8/0xD9) ------------------------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xC0, 0, 0x40, 1, -5, 0));    // transpose -5
+    seq.tracks[0].events.push_back(control(0xC1, 10, 0x41, 1, 2, 0));    // +2 -> -3
+    seq.tracks[0].events.push_back(control(0xD8, 20, 0x42, 1, 100, 0));  // tuning multiplier 100
+    seq.tracks[0].events.push_back(control(0xD9, 30, 0x43, 1, 10, 0));   // +10 -> 110
+    const auto nodes = akseq::edit::effectNodes(seq, 0, EffectKind::PitchWheel);
+    const EffectNode* set = findNode(nodes, EffectNodeKind::TransposeSet, 0);
+    check(set != nullptr && set->value == -5 && set->shape == NodeShape::Set,
+          "0xC0 is a TransposeSet carrying signed semitones");
+    const EffectNode* add = findNode(nodes, EffectNodeKind::TransposeAdd, 10);
+    check(add != nullptr && add->value == -3 && add->shape == NodeShape::Step,
+          "0xC1 is a TransposeAdd whose value is the accumulated state (-5 + 2)");
+    const EffectNode* tune = findNode(nodes, EffectNodeKind::TuningSet, 20);
+    check(tune != nullptr && tune->value == 100 && tune->shape == NodeShape::Set,
+          "0xD8 is a TuningSet carrying the raw multiplier operand");
+    const EffectNode* tuneAdd = findNode(nodes, EffectNodeKind::TuningAdd, 30);
+    check(tuneAdd != nullptr && tuneAdd->value == 110,
+          "0xD9 is a TuningAdd whose value is the accumulated multiplier (100 + 10)");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::TransposeSet,
+                                               LevelTargetFamily::PlayStation) == LevelExportOutcome::Native,
+          "transpose exports natively to the PlayStation family");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::TuningSet,
+                                               LevelTargetFamily::SnesV3) == LevelExportOutcome::Dropped,
+          "and an SNES target drops the tuning rather than claiming a conversion");
   }
 
   // ---- Tab guard ----------------------------------------------------------------------------------------
