@@ -707,6 +707,14 @@ void retailSnapshots() {
   std::size_t silent = 0;  // snapshots a ripper made for a SOUND EFFECT: no song region at all
   std::size_t failed = 0;
   std::string firstFailure;
+  // THE DOUBLE-TRANSPOSE GUARD OVER THE WHOLE CORPUS. `$D9`/`$DA` are folded into the note keys by the
+  // decoder (absolute keys), so the converter must NOT also emit FF7's `0xC0 Transpose`/`0xC1 TransposeRel`:
+  // the Player applies those as a pitch offset over the absolute key, which played every transposed song a
+  // transposition sharp. Measured before the fix: 17 of 92 captures issue `$D9`/`$DA` non-zero, and 104
+  // Peaceful Days (+2 on all 8 tracks, 736 notes) played +200 cents -- the user's "wrong key?" report.
+  std::size_t transposeEvents = 0;
+  std::size_t songsWithTransposeEvents = 0;
+  std::string firstTransposeSong;
   for (const std::string& path : files) {
     const std::vector<std::uint8_t> bytes = readFile(path);
     const auto snap = snes::SpcSnapshot::fromBytes(bytes);
@@ -729,10 +737,27 @@ void retailSnapshots() {
       continue;
     }
     ++decoded;
+    std::size_t inSong = 0;
+    for (const auto& track : model.value.tracks) {
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xC0 || event.opcode == 0xC1) ++inSong;
+      }
+    }
+    if (inSong != 0) {
+      ++songsWithTransposeEvents;
+      transposeEvents += inSong;
+      if (firstTransposeSong.empty()) firstTransposeSong = path;
+    }
   }
   std::printf("  corpus: %zu .spc file(s), %zu decoded, %zu sound-effect dump(s), %zu failed%s\n",
               files.size(), decoded, silent, failed,
               firstFailure.empty() ? "" : (" (" + firstFailure + ")").c_str());
+  Check(transposeEvents == 0,
+        "no converted CT song carries an FF7 0xC0 Transpose / 0xC1 TransposeRel event: the V4 `$D9`/`$DA` "
+        "is folded into the absolute note keys ONCE, so it cannot be applied twice (got " +
+            std::to_string(transposeEvents) + " event(s) in " +
+            std::to_string(songsWithTransposeEvents) + " song(s)" +
+            (firstTransposeSong.empty() ? std::string() : ", first " + firstTransposeSong) + ")");
   // THE FIXTURE SET'S SIZE IS A PROPERTY OF THE USER'S COLLECTIONS, NOT OF THE READER. The tables were
   // measured on a 92-file named set; the restored rip collection is 88 files under its own names. The floor
   // is what both sets clear, and the count above is printed so a different set is visible rather than silent.
@@ -2610,6 +2635,78 @@ void ctEnvelopeInBanks() {
   }
 }
 
+// --- P: THE V4 TRANSPOSE IS FOLDED INTO THE KEYS, NOT APPLIED TWICE --------------------------------
+//
+// THE DEFECT THIS PINS. The decoder folds `$D9`/`$DA` into every note key (`octave*12 + noteIndex +
+// transpose`, akako_snes_v4.cpp), because the model's keys are ABSOLUTE. The converter ALSO emitted
+// FF7's `0xC0 Transpose`/`0xC1 TransposeRel` with the same value, and the Player applies `0xC0` as a pitch
+// offset over the absolute key (`player.cpp`, `transposeOfTrack`), so the offset landed twice. MEASURED by
+// the corpus audit at the pitch register: 104 Peaceful Days (`$D9 +2` on all eight tracks) played all 736
+// notes +200 cents -- the user's *"Peaceful Days is playing in the wrong key?"* -- and 217 Boss Battle 2
+// (also +2) the same; 17 of the 92 captures issue `$D9`/`$DA` with a non-zero value.
+//
+// THE TWO-SIDED CHECK. The note still carries the TRANSPOSED absolute key (a `$D9 2` note at the default
+// octave 6 with pitch class 10 lands on key 84, whose opcode is pitch class 0), so a "fix" that dropped the
+// transpose from the keys instead fails the opcode check; a build that still emits `0xC0` fails the event
+// check. Neither half can pass alone.
+void ctTransposeIsFoldedIntoKeys() {
+  std::printf("P. the V4 transpose is folded into the keys, never applied twice\n");
+  // ---- 1. SYNTHETIC: `$D9 2` + a pitch-class-10 note at the default octave 6 -> key 84 --------------
+  {
+    // Note byte 0x8C = noteIndex 10 (A#), duration index 0 -- V4 note bytes are `noteIndex*14 + durIndex`.
+    // With no transpose that key is 6*12 + 10 = 82 (pitch class 10, opcode 10*11); with `$D9 2` folded in
+    // it is 84 (pitch class 0, opcode 0*11).
+    std::vector<std::uint8_t> track0 = {0xD9, 0x02, 0x8C, 0xEB};
+    const SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &track0);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "a synthetic CT stream with `$D9` decodes: " +
+                              (converted.ok() ? std::string("ok") : converted.error.detail));
+    if (converted.ok()) {
+      Check(countOpcodeAllTracks(converted.value, 0xC0) == 0 &&
+                countOpcodeAllTracks(converted.value, 0xC1) == 0,
+            "NEGATIVE CONTROL: no 0xC0 Transpose / 0xC1 TransposeRel event is emitted -- the Player would "
+            "apply it on top of the already-transposed key");
+      const std::uint8_t expectedOpcode =
+          snes::ff6Ff7NoteOpcode(6 * 12 + 10 + 2, 0);  // key 84, length index 0
+      bool found = false;
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category == Category::Note && event.opcode == expectedOpcode) found = true;
+        }
+      }
+      Check(expectedOpcode == 0,
+            "the transposed note's pitch class is 0 (key 84 % 12): opcode " +
+                std::to_string(expectedOpcode) + ", not the untransposed class-10 opcode 110");
+      Check(found,
+            "the note event carries the TRANSPOSED absolute key: `$D9 2` + note class 10 at octave 6 = "
+            "key 84 = pitch-class opcode 0, so the transpose is present in the keys exactly once");
+      const std::vector<std::uint8_t> octaves = operandsForOpcode(converted.value, 0xA5);
+      bool octave7 = false;
+      for (const std::uint8_t value : octaves) {
+        if (value == 7) octave7 = true;  // 84 / 12 = 7; without the transpose it would be 82 / 12 = 6
+      }
+      Check(octave7, "the octave event says 7 (key 84), not 6 (key 82) -- the key really is transposed");
+    }
+    // ---- 2. THE SAME STREAM WITH `$DA` (RELATIVE) -------------------------------------------------
+    std::vector<std::uint8_t> relative = {0xDA, 0x02, 0x8C, 0xEB};
+    const SyntheticSong relSong = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &relative);
+    const auto relConverted = snes::decodeFf6AramSongToFf7(relSong.aram);
+    Check(relConverted.ok(), "a synthetic CT stream with `$DA` decodes");
+    if (relConverted.ok()) {
+      Check(countOpcodeAllTracks(relConverted.value, 0xC0) == 0 &&
+                countOpcodeAllTracks(relConverted.value, 0xC1) == 0,
+            "`$DA` likewise emits no 0xC0/0xC1 event: it accumulates into the absolute keys");
+      bool found = false;
+      for (const auto& track : relConverted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.category == Category::Note && event.opcode == 0) found = true;  // key 84
+        }
+      }
+      Check(found, "`$DA 2` lands the note on the same transposed key 84 (pitch-class opcode 0)");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2621,6 +2718,7 @@ int main() {
   percussionNoiseAndPwmLaw();
   ctPerProgramEnvelopes();
   ctEnvelopeInBanks();
+  ctTransposeIsFoldedIntoKeys();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();
