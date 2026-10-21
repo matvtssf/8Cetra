@@ -178,7 +178,11 @@ class LaneCanvas : public QWidget {
   // THE HEIGHT THIS PAGE'S BAND ACTUALLY PAINTS AT, for the rack's self-test: the vertical zoom control has to
   // move the VIEW, not just the stored number (the user's "it's not zooming in and out" on the Pan tab). This
   // is the same `effectBandRect()` every paint path reads, so a page that ignored the zoom cannot report one.
-  [[nodiscard]] int levelBandHeightForCheck() const { return effectBandRect().height(); }
+  // MAIN, TEMPO AND MARKERS return 0: they do not paint a per-effect band at all (Main stacks short lane
+  // bands; Tempo/Markers draw their own dedicated pages).
+  [[nodiscard]] int levelBandHeightForCheck() const {
+    return page_ == 2 ? effectBandRect().height() : 0;
+  }
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -1401,7 +1405,9 @@ QString LaneCanvas::selectedEffectNodeText() const {
                            : "level.page.export.bakedOrDropped";
       break;
     case akseq::edit::LevelExportOutcome::Dropped:
-      exportKey = "level.page.export.dropped";
+      // The writers drop some ADSR kinds by name (ff5/ff6: release rate and the three mode selectors), so
+      // the pane must say the field is dropped rather than describing a conversion that does not happen.
+      exportKey = adsrSink ? "effect.page.export.adsrDropped" : "level.page.export.dropped";
       break;
     case akseq::edit::LevelExportOutcome::DerivedOnly:
       exportKey = "level.page.export.derived";

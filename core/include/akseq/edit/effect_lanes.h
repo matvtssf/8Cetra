@@ -62,9 +62,10 @@ enum class EffectKind : std::uint8_t {
   // 0xB0 decay+sustain packed, 0xB1 sustain rate, 0xB2 release rate, 0xB3 reset to the articulation's
   // fields, and the three mode selectors 0xB7 attack / 0xBB sustain / 0xBF release. These are real
   // per-track commands - the Player applies them field by field to the sounding articulation (player.cpp
-  // `case CueKind::Adsr`) - and every SNES input driver's converter already emits them (FF4 v1 $DD-$E1
-  // via the GAIN/ADSR bake, FF5 v3 $EB-$EF, FF6/CT v4's per-program envelope), so a song that changes its
-  // envelope has commands here and nothing in the rack used to say so.
+  // `case CueKind::Adsr`) - and the SNES input drivers' converters already emit them (FF6/CT v4's
+  // per-program envelope; FF5 v3 $EB-$EF; FF4 v1 emits only `0xDD` and bakes it into ADSR field commands
+  // from the GAIN release, with no ADSR command of its own), so a song that changes its envelope has
+  // commands here and nothing in the rack used to say so.
   //
   // THE LANE IS A COMMAND RAIL, NOT A CURVE. The eight fields are independent registers with different
   // ranges (0..127 rates, 0..15 levels, 0..7 modes): joining an attack rate to a sustain level with a line

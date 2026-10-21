@@ -1268,6 +1268,7 @@ level.page.export.derived = export: no event of its own; the events it derives f
 effect.page.export.adsrNative = export: {driver} writes the field as its own ADSR command
 effect.page.export.adsrBaked = export: {driver} converts the field to its own ADSR command
 effect.page.export.adsrBakedOrDropped = export: {driver} folds the field into the instrument's envelope and keeps only the release - it has no ADSR command
+effect.page.export.adsrDropped = export: {driver} has no command for this field - dropped
 level.page.provenance.snes = SNES import: volume fades are stored as expression fades (0xA9); no per-event source is kept.
 level.page.provenance.nes = NES import: channel levels were converted to expression fades (0xA8/0xA9).
 level.page.legend = kinds on this lane

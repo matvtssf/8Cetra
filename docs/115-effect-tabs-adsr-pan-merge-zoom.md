@@ -118,8 +118,9 @@ Pan.
 **Fix:** `LaneCanvas::effectBandRect()` is now the ONE statement of the per-effect band's geometry, and it
 scales the band about the pane centre by `verticalZoom_` (full pane at zoom 1, so the earlier full-height
 request keeps its default look; zooming in enlarges the value axis and clips at the widget edges, zooming out
-shrinks the band into the middle). The typed-node hit test, the glyph layer, the LFO scope and the pane all read
-that same rect, so they cannot disagree about where the graph is. Two consequences were handled:
+shrinks the band into the middle). The typed-node hit tests, the glyph layer, the lane paint and the LFO scope
+all read that same rect, so they cannot disagree about where the graph is (the left PANE is text-only and takes
+no geometry). Two consequences were handled:
 * the **value strip is drawn last, on an opaque background**, because at zoom > 1 the taller band slides under
   the header row and used to paint over the counts (the counts stay readable at every zoom);
 * `EffectRackView::pageBandHeight(index)` exposes the height the page actually paints at, for the self-test — a
@@ -166,13 +167,17 @@ synthesised envelope**, and that is stated in the pane:
   `AdsrSustainMode`, `AdsrReleaseMode`;
 * `EffectNodeInfo::valueMax` carries each field's own range, and the pane prints `value N (0..max)` so a decay
   rate of 3 cannot be read as an attack rate of 3;
-* law status is stated: the field VALUES are MEASURED (docs/77 §2, docs/32 §2.2 — they are the hardware
-  envelope's own registers), the three mode SELECTORS are INFERRED (a code reading of the driver's dispatch,
-  docs/77 §2);
+* law status is stated: the field VALUES are MEASURED (docs/77 §2 for the opcode semantics, docs/46 §3 for the
+  PS1 SPU ADSR registers and rate laws — they are the hardware envelope's own registers), the three mode
+  SELECTORS are INFERRED (a code reading of the driver's dispatch, docs/77 §2);
 * export sentences are ADSR-specific (the docs/91 wording "converts it to its own level command" would have
-  named the wrong machine): native on every PS1 driver, converted by ff5/ff6, and for ff4
-  `BakedOrDropped` — its bake folds the fields into the instrument's GAIN envelope and keeps only the release,
-  because FF4 has no ADSR command (docs/45);
+  named the wrong machine) and the outcome is **per kind, not per tab**, because the writers' answer is:
+  native on every PS1 driver; on ff5/ff6 the six field commands convert (`0xAD`/`0xAE`/`0xAF`/`0xB0`/`0xB1`/
+  `0xB3`) while the **release rate `0xB2` and the three mode selectors `0xB7`/`0xBB`/`0xBF` are dropped**
+  (their release is the hardwired KOFF; the S-DSP has no mode register), and the pane says "dropped" for those;
+  on ff4 the bake folds the fields into the instrument's GAIN envelope and keeps the release as `$DD
+  GainRelease`, drops the reset `0xB3` and the release mode, and folds/drops the attack and sustain modes
+  (`0xB7`/`0xBB`); FF4 has no ADSR command at all (docs/45);
 * `effectOnEvents/OffEvents(EffectKind::Adsr)` are empty: there is no single "switch the ADSR on" event, and
   inventing a whole envelope from the rack would be a musical choice the rack has no business making.
 
@@ -223,7 +228,7 @@ concurrent session was holding/using `build-ui` (see §6).
 | Full build (`build-tabs`, Release/Ninja, Qt 6.12.0, fixture FF7PSF) | 938 targets, zero warnings (`ui/` is `/W4 /WX`) |
 | `ctest --test-dir build-tabs` | **138/138 passed, 0 failed** (97.7 s) — the full suite, including the gates the tree had at this commit |
 | `tests/volume_lane` | **165/165 checks** — rewritten pan-LFO checks (merged Pan row, synthetic LFO-only lane, no Pan LFO kind), new ADSR rail/rack checks |
-| `tests/effect_nodes` | **155/155 checks** — ten ADSR registry rows (names/explanations resolve in en+ja, citations, opcodes, field ranges, laws), the packed 0xB0 second value, ADSR export outcomes, tab guard |
+| `tests/effect_nodes` | **164/164 checks** — ten ADSR registry rows (names/explanations resolve in en+ja, citations, opcodes, field ranges, laws), the packed 0xB0 second value, the PER-KIND ADSR export outcomes (ff5/ff6 drop the release rate and the three mode selectors; ff4 drops the reset and release mode and folds/drops the two shape modes), tab guard |
 | locale build step | `locgen: 1532 keys, en and ja complete` (the build fails on a missing key in either language) |
 | `--selftest-ui`, Corridors t6 | `ui self-test: PASS`; the new lines above (`pan lfo` ×2, `adsr nodes`, `zoom` all PASS) |
 | `--selftest-ui`, FF7 J-E-N-O-V-A t6 | PASS; no Pan LFO tab; ADSR "not measured" (track has no envelope commands) |

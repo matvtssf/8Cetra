@@ -1079,6 +1079,7 @@ level.page.export.derived = エクスポート: 自身のイベントは無く�
 effect.page.export.adsrNative = エクスポート: {driver} はこのフィールドを独自の ADSR コマンドとして書きます
 effect.page.export.adsrBaked = エクスポート: {driver} はこのフィールドを独自の ADSR コマンドに変換します
 effect.page.export.adsrBakedOrDropped = エクスポート: {driver} はこのフィールドを楽器のエンベロープに畳み込み、リリースだけを残します (ADSR コマンドを持たないため)
+effect.page.export.adsrDropped = エクスポート: {driver} にはこのフィールドのコマンドがなく、破棄されます
 level.page.provenance.snes = SNES 取り込み: 音量フェードはエクスプレッションフェード (0xA9) として保存され、イベントごとの元命令は保持していません。
 level.page.provenance.nes = NES 取り込み: チャンネルレベルはエクスプレッションフェード (0xA8/0xA9) に変換されています。
 level.page.legend = このレーンの種類

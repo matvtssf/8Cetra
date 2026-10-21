@@ -102,19 +102,21 @@ class EffectRackView : public QWidget {
   // a pair of buttons that are wired to the same lambda, or to nothing, cannot survive that round trip.
   [[nodiscard]] double verticalZoomRoundTrip();
 
-  [[nodiscard]] int tabCount() const;              // 1 + setTabs().size()
+  [[nodiscard]] int tabCount() const;              // 3 + setTabs().size() (Main, Tempo, Markers, then effects)
   [[nodiscard]] int currentTab() const;            // 0 == Main
   [[nodiscard]] QString tabText(int index) const;  // for the headless self-test
   [[nodiscard]] int laneCount() const;             // lanes drawn on the Main page
-  // The per-effect page at `index` (1-based, page 0 is Main): what its value strip says, and how many
-  // lanes it drew. A tab that opens onto a blank page is the failure this exists to catch — "when the user
-  // goes into that tab, they will see the tab values as well as the lane envelope" is a claim about
-  // CONTENT, and a tab strip with the right labels proves nothing about it.
+  // The page at tab `index` (0 Main, 1 Tempo, 2 Markers, 3.. the inserted effects in `setTabs` order; the
+  // indexes are tab indexes, not a "1-based effect number"): what its value strip says, and how many lanes
+  // it drew. A tab that opens onto a blank page is the failure this exists to catch — "when the user goes
+  // into that tab, they will see the tab values as well as the lane envelope" is a claim about CONTENT, and
+  // a tab strip with the right labels proves nothing about it.
   [[nodiscard]] QString pageValues(int index) const;
   [[nodiscard]] int pageLaneCount(int index) const;
   // THE BAND HEIGHT a per-effect page actually paints at, read back from the page itself. The rack's vertical
   // zoom control must change the view - the user's "it's not zooming in and out" on the Pan tab - and a check
-  // that only compares the stored zoom number would pass with a page that ignores it. 0 on Main/Tempo/Markers.
+  // that only compares the stored zoom number would pass with a page that ignores it. 0 for Main/Tempo/Markers
+  // (they do not paint a per-effect band) and for any index outside `pages_`.
   [[nodiscard]] int pageBandHeight(int index) const;
   // Select a tab, so the check can walk every page rather than only the one that happens to be showing.
   void selectTab(int index);

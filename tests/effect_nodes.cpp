@@ -421,21 +421,51 @@ int main() {
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::PanSet, LevelTargetFamily::Nes) ==
               LevelExportOutcome::Dropped,
           "no NES writer in this build: pan is dropped");
-    // ADSR: native on every PS1 driver; ff5/ff6 convert the same fields to their own commands; ff4 has no
-    // ADSR command and folds the fields into the instrument envelope, keeping only the release - so most of
-    // it bakes and the reset is dropped, which is exactly BakedOrDropped.
+    // ADSR: native on every PS1 driver. ON SNES THE ANSWER IS PER-KIND, not per-tab: ff5/ff6 carry the six
+    // field commands 0xAD/0xAE/0xAF/0xB0/0xB1/0xB3 but DROP the release rate (their release is the hardwired
+    // KOFF) and the three mode selectors (no register to write) - so those four must say Dropped, not Baked.
+    // FF4 has no ADSR command at all: its bake folds the fields into the GAIN envelope, keeps the release as
+    // $DD GainRelease, and drops the reset and the release mode. Pinned here because the first version of
+    // this function returned one Baked for the whole sink, which the pane then worded as "converts it".
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackRate, LevelTargetFamily::PlayStation) ==
               LevelExportOutcome::Native,
           "the PS1 drivers carry 0xAD natively");
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackRate, LevelTargetFamily::SnesV4) ==
               LevelExportOutcome::Baked,
-          "ff6's $DD-$E1 carry the same fields, so they are converted");
+          "ff6's $DD/$DE/$DF carry the field commands, so those are converted");
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrSustainRate, LevelTargetFamily::SnesV3) ==
               LevelExportOutcome::Baked,
-          "ff5's $EB-$EF carry the same fields");
+          "ff5's $EC/$ED/$EE carry the field commands");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReset, LevelTargetFamily::SnesV4) ==
+              LevelExportOutcome::Baked,
+          "ff6 converts the reset to its own default reload (0xE1)");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReleaseRate, LevelTargetFamily::SnesV3) ==
+              LevelExportOutcome::Dropped,
+          "ff5 has no release command: the release rate is dropped by name");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReleaseRate, LevelTargetFamily::SnesV4) ==
+              LevelExportOutcome::Dropped,
+          "ff6 has no release operand either: the release rate is dropped by name");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackMode, LevelTargetFamily::SnesV3) ==
+              LevelExportOutcome::Dropped,
+          "ff5 has no ADSR mode command: the mode selector is dropped");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrSustainMode, LevelTargetFamily::SnesV4) ==
+              LevelExportOutcome::Dropped,
+          "ff6 has no register for a sustain mode: the mode selector is dropped");
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackRate, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Baked,
+          "ff4 folds the attack field into the bank's GAIN envelope");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReleaseRate, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Baked,
+          "ff4 keeps the release as $DD GainRelease, the one legal per-note envelope override");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReset, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Dropped,
+          "ff4 cannot restore an instrument's own envelope, so the reset is dropped");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReleaseMode, LevelTargetFamily::SnesV1) ==
+              LevelExportOutcome::Dropped,
+          "ff4 has no release mode, so that selector is dropped");
+    check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrAttackMode, LevelTargetFamily::SnesV1) ==
               LevelExportOutcome::BakedOrDropped,
-          "ff4 has no ADSR command: its bake folds the field into the bank's GAIN envelope and drops the reset");
+          "ff4 folds an attack mode into the bank's instant-attack shape, dropping an unrepresentable one");
     check(akseq::edit::effectNodeExportOutcome(EffectNodeKind::AdsrReset, LevelTargetFamily::Nes) ==
               LevelExportOutcome::Dropped,
           "no NES writer: the envelope edit is dropped");

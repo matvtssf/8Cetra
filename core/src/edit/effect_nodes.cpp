@@ -91,24 +91,24 @@ constexpr EffectNodeInfo kInfos[] = {
     // "value 3 (0..15)" and a decay rate cannot be mistaken for an attack rate.
     {EffectNodeKind::AdsrAttackRate, EffectNodeSink::Adsr, "effect.node.adsrAttackRate.name",
      "effect.node.adsrAttackRate.explain", NodeLaw::Measured,
-     "docs/77 §2 (0xAD); docs/32 §2.2 (the field is the SPU envelope's attack rate)", 0xAD,
+     "docs/77 §2 (0xAD); docs/46 §3 (the PS1 SPU ADSR field the envelope steps by)", 0xAD,
      "AdsrAttackRate", false, 127},
     {EffectNodeKind::AdsrDecayRate, EffectNodeSink::Adsr, "effect.node.adsrDecayRate.name",
      "effect.node.adsrDecayRate.explain", NodeLaw::Measured,
-     "docs/77 §2 (0xAE); docs/32 §2.2 (decay rate field)", 0xAE, "AdsrDecayRate", false, 15},
+     "docs/77 §2 (0xAE); docs/46 §3 (the PS1 SPU decay rate field)", 0xAE, "AdsrDecayRate", false, 15},
     {EffectNodeKind::AdsrSustainLevel, EffectNodeSink::Adsr, "effect.node.adsrSustainLevel.name",
      "effect.node.adsrSustainLevel.explain", NodeLaw::Measured,
-     "docs/77 §2 (0xAF); docs/32 §2.2 (sustain level field)", 0xAF, "AdsrSustainLevel", false, 15},
+     "docs/77 §2 (0xAF); docs/46 §3 (the PS1 SPU sustain level field)", 0xAF, "AdsrSustainLevel", false, 15},
     {EffectNodeKind::AdsrDecayAndSustain, EffectNodeSink::Adsr, "effect.node.adsrDecayAndSustain.name",
      "effect.node.adsrDecayAndSustain.explain", NodeLaw::Measured,
      "docs/77 §2 (0xB0 packs decay rate and sustain level); player.cpp `case 0xB0`", 0xB0,
      "AdsrDecaySustain", false, 15},
     {EffectNodeKind::AdsrSustainRate, EffectNodeSink::Adsr, "effect.node.adsrSustainRate.name",
      "effect.node.adsrSustainRate.explain", NodeLaw::Measured,
-     "docs/77 §2 (0xB1); docs/32 §2.2 (sustain rate field)", 0xB1, "AdsrSustainRate", false, 127},
+     "docs/77 §2 (0xB1); docs/46 §3 (the PS1 SPU sustain rate field)", 0xB1, "AdsrSustainRate", false, 127},
     {EffectNodeKind::AdsrReleaseRate, EffectNodeSink::Adsr, "effect.node.adsrReleaseRate.name",
      "effect.node.adsrReleaseRate.explain", NodeLaw::Measured,
-     "docs/77 §2 (0xB2); docs/32 §2.2 (release rate field)", 0xB2, "AdsrReleaseRate", false, 127},
+     "docs/77 §2 (0xB2); docs/46 §3 (the PS1 SPU release rate field)", 0xB2, "AdsrReleaseRate", false, 127},
     {EffectNodeKind::AdsrReset, EffectNodeSink::Adsr, "effect.node.adsrReset.name",
      "effect.node.adsrReset.explain", NodeLaw::Measured,
      "docs/77 §2 (0xB3); player.cpp `case 0xB3` restores the articulation's fields", 0xB3, "ResetAdsr",
@@ -827,21 +827,43 @@ LevelExportOutcome effectNodeExportOutcome(EffectNodeKind kind, LevelTargetFamil
   const EffectNodeInfo& info = effectNodeInfo(kind);
   const bool panLfo = info.sink == EffectNodeSink::PanLfo;
   const bool adsr = info.sink == EffectNodeSink::Adsr;
+  // NOT EVERY ADSR KIND CONVERTS, EVEN ON THE SNES DRIVERS THAT HAVE THE FAMILY (review 2026-10-20). The
+  // per-kind answer is the writers' own: ff5's $EB/$EC/$ED/$EE/$EF carry attack/decay/sustain-level/sustain-
+  // rate/reset but its release is the hardwired KOFF and it has no mode command (ff5_spc_encode.cpp
+  // 1589-1614, 1635-1638, 1658-1660, 1679-1681: release rate 0xB2, modes 0xB7/0xBB/0xBF are dropped); ff6's
+  // $DD-$E1 carry the same six and drop 0xB2 with no release operand while the modes have no register to
+  // write (ff6_spc_encode.cpp 1595-1652). Calling the whole sink "Baked" would tell the pane a release rate
+  // survives an ff5/ff6 export when the writer counts it as dropped.
+  const bool adsrNoCommandOnSnes = kind == EffectNodeKind::AdsrReleaseRate ||
+                                   kind == EffectNodeKind::AdsrAttackMode ||
+                                   kind == EffectNodeKind::AdsrSustainMode ||
+                                   kind == EffectNodeKind::AdsrReleaseMode;
   switch (family) {
     case LevelTargetFamily::PlayStation:
       return LevelExportOutcome::Native;
     case LevelTargetFamily::SnesV1:  // ff4: $F3 pan set/fade, $D9/$E9 pan LFO (its delay is dropped)
-      // FF4 HAS NO ADSR COMMAND: its bake folds the field events into the instrument bank's GAIN envelopes
-      // (target_bake_ff4.cpp `foldAdsrIntoBank`) and keeps only the release events; 0xB3 ResetAdsr is
-      // dropped and counted. So most fields bake, the reset does not - hence BakedOrDropped.
-      return adsr ? LevelExportOutcome::BakedOrDropped : LevelExportOutcome::Baked;
+      // FF4 HAS NO ADSR COMMAND AT ALL. `foldAdsrIntoBank` folds the field events into the instrument bank's
+      // GAIN envelopes; the release rate (0xB2) is kept as the one legal per-note override (`$DD
+      // GainRelease`); 0xB3 ResetAdsr and the release MODE have no counterpart and are dropped; the attack
+      // and sustain MODES only affect how the fold shapes the bank, and an unrepresentable one is dropped
+      // (target_bake_ff4.cpp 181-292).
+      if (adsr) {
+        if (kind == EffectNodeKind::AdsrReset || kind == EffectNodeKind::AdsrReleaseMode) {
+          return LevelExportOutcome::Dropped;
+        }
+        if (kind == EffectNodeKind::AdsrAttackMode || kind == EffectNodeKind::AdsrSustainMode) {
+          return LevelExportOutcome::BakedOrDropped;
+        }
+        return LevelExportOutcome::Baked;
+      }
+      return LevelExportOutcome::Baked;
     case LevelTargetFamily::SnesV3:  // ff5: $D4/$D5 pan, $DB/$DC pan LFO
-      // FF5's $EB attack / $EC decay+sustain / $ED sustain rate / $EE release / $EF reset carry the same
-      // fields, so the writer converts them.
+      if (adsr) return adsrNoCommandOnSnes ? LevelExportOutcome::Dropped : LevelExportOutcome::Baked;
       return LevelExportOutcome::Baked;
     case LevelTargetFamily::SnesV4:  // ff6: $C6/$C7 pan set/fade; NO pan LFO (docs/77 section 1)
       // FF6's $DD-$E1 are the same ADSR family (docs/77 section 1), so those convert; only the pan LFO is
-      // the V4 family's genuine absence.
+      // the V4 family's genuine absence, plus the four ADSR kinds its writer drops by name.
+      if (adsr) return adsrNoCommandOnSnes ? LevelExportOutcome::Dropped : LevelExportOutcome::Baked;
       if (panLfo) return LevelExportOutcome::Dropped;
       return LevelExportOutcome::Baked;
     case LevelTargetFamily::Nes:
