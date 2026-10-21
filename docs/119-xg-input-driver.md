@@ -1,0 +1,176 @@
+# 119 — The Xenogears (Square SMD/WDS) input driver, implemented
+
+**Round:** 2026-10-21 (same day as the research round that produced
+[118-smd-wds-fft-engine.md](118-smd-wds-fft-engine.md)). **Scope:** implement the driver's input and
+output in the product — decoder, model conversion, sample bank, plugin registration, shell open path,
+psfinfo surface, effect-lane nodes, output verification — and verify it on the real 46-document corpus.
+
+The research round was documents-only by its own specification. This round is the code.
+
+## 1. What ships
+
+| layer | file(s) | what |
+|---|---|---|
+| decoder + converter | `core/include/akseq/codec/smd/smd_import.h`, `core/src/codec/smd/smd_import.cpp` | structural detection, SMD walk, WDS banks, PSX bank synthesis, effect conversion, report |
+| driver registration | `core/src/driver/builtin_inputs.cpp` | `xgpsx` `InputDriver` adapter (detection is the decoder's predicate) |
+| catalogue / config | `core/include/akseq/config/driver.h`, `core/src/config/instrument_standard.cpp`, `core/src/edit/tempo_range.cpp` | `AkaoVersion::SquareSmdWds`, `Current` row (`OneToOne`, PS1 budget, maxTracks 25), default target **ff9**, instrument profile |
+| shell open path | `ui/shell.cpp`, `ui/song_list_dialog.cpp` | detect + import in `openSong` and the song-list preview; install the song's WDS bank; ff9 default target; hand the `(bank, program)` set + drum kit to the instrument tab |
+| headless surface | `tools/psfinfo/main.cpp` | `--xg-import`, `--xg-render`, `--xg-tracks` |
+| tests | `tests/xg_import.cpp` (240 checks), `tests/xg_to_ff9_conversion.cpp` (65 checks) | fixture-free synthetic image + 46-file census + laws + render; FF9 and FF7 output chains |
+| effect nodes | `core/include/akseq/edit/effect_nodes.h`, `core/src/edit/effect_nodes.cpp` | five typed nodes (docs/118 §12.3), en+ja |
+| output fix | `core/src/codec/akao/akao_encode.cpp`, `core/src/driver/builtin_outputs.cpp` | V1_0 octave state for absolute-key models + the 16-bit size fallback |
+
+Commits: `cac0199` (input driver), `15653bf` (output side), `f28e180` (effect nodes). The research
+document is `224cccb`.
+
+## 2. The decode, in one pass
+
+Detection is structural and cheap: a PSF1 text image with a valid `smds` bank at text `0xF0000` (or a
+validated one found by scan), plus at least one **real** `wds ` bank. The driver's own template header
+(bank 251, text `0x40940`) is skipped, which is the trap the research round recorded: an image with only
+the template must not be claimed.
+
+The SMD header is little-endian. Decoding follows the measured 128-entry dispatch table (62 opcodes with
+no operand, 39 with one, 12 with two, 15 with three; `0x9E` is the only conditional one and is treated as
+three). Notes are `status < 0x80` = velocity, next byte `d` → `key = octave*12 + d/19`,
+`duration = deltaTable[d%19]` (an explicit byte follows when the table entry is 0); ties (`0x81`) extend
+the previous note. The walk is **execution order**, matching the driver: finite `0x98`/`0x99` repeats are
+unrolled, `0x9A` breaks on the last pass, `0x91` marks the loop point and `0x90` ends the track (with the
+loop when one was marked). Each stream is bounded by the SMD bank's declared length — **not** by the next
+track pointer: in the driver-variant documents (901/903/904) the next pointer lands inside the previous
+stream, and bounding by it lost events (measured: 903 imported 263 notes instead of 319 before the fix).
+
+WDS banks are parsed from their 16-byte instrument records (`ptBody` in 8-byte units, `ptLoop` from the
+sample start, fine/semitone tuning, ADSR rate word, mode word). Sample bodies are copied **verbatim** as
+PSX ADPCM through the existing `codec::psx::buildPsxBank`, so the bank keeps the source's loop flags and
+loop offsets. The shared bank (id 38) is resolved when a song's own bank does not hold the instrument
+(percussion kits in particular). Percussion is the 5-byte record table: the kit is selected by the note's
+velocity byte, and the records are baked as programs (`A1`), including the shared-bank fallback.
+
+## 3. What each source family becomes in the model
+
+| SMD control | model carrier | note |
+|---|---|---|
+| channel volume `0xE0`/`0xE1` | `A3` (+`A8` velocity per note) | measured linear product |
+| volume slide/ramp `0xE2`, `0xF8` | `A9` (length frames→ticks, target) | 60 Hz frames |
+| tremolo `0xE3`–`0xE7` | `B8`/`B9`/`BA` | rate/depth units converted by shape class |
+| vibrato `0xD7`–`0xD9` | `B4`/`B5`/`B6` | as above |
+| pan `0xE8`/`0xE9`, slide `0xEA` | `AA`/`AB` | linear law |
+| pan LFO `0xEB`–`0xEF` | `BC`/`BD`/`BE` | |
+| ADSR overrides `0xC0`–`0xCA` | `AD`–`B3`, `B7`/`BB`/`BF` | re-encoded field commands |
+| reverb send `0xBA`/`0xBB` | `C2`/`C3` | per-track send |
+| slur `0xB0`/`0xB1` | `CC`/`CD` | |
+| portamento `0xD4` | `A4` | duration in ticks, signed semitones |
+| pitch bend `0xD0`–`0xD3` | note keys | 1/32-semitone source unit; residual counted |
+| tempo `0xA0`/`0xA1`/`0xA2` | `E8`/`E9` | **BPM = 1.2236·operand** (measured; VGMTrans's formula is 4 % low) |
+| time signature `0x97` | `FD` | |
+| program `0xAC`, bank `0xFE`/`0xFC` | flattened `A1` program map | bank identity kept in the report |
+| loops `0x91`/`0x90` | `C8`/`CA` | finite repeats unrolled |
+| percussion `0xAE`/`0xAF` | `A1` programs | kit identity in the report |
+| position `0xF9` | sequence markers | Markers tab |
+
+Everything with no model representation is **counted and named in the import report**, never silently
+dropped: game-side sequence-manager calls (`0xB8`, `0x9C`–`0x9E`), manual key on/off (`0xB2`/`0xB3`),
+voice assignment (`0xAA`), the two writes with no consumer (`0xA9`, `0xAD`), master volume (`0xA6`/`0xA7`),
+`0xD5`/`0xD6`, `0xFD`/`0xFF`, and ADSR forms outside the field commands (`0xC1`/`0xC6`/`0xC7`).
+
+## 4. Output: the default target is FF9, and it is verified
+
+`config::kSourceOutputTargets` maps `xgpsx` → `ff9`, like the Sony/TOSE PlayStation sources. The chain is
+tested end to end (`tests/xg_to_ff9_conversion.cpp`):
+
+```
+XGPSX document -> codec::smd import -> driver::OutputDriver "ff9" -> codec::akao::importFf9
+```
+
+with a zero `0xF0000`-byte driver base (the app passes the user's own FF9 container). Results, per-track
+note identity against the import's own linearised first pass:
+
+| document | source notes | FF9 notes | articulations | sample bytes | identity |
+|---|---|---|---|---|---|
+| 103 Bonds of Sea and Fire | 1,038 | 1,038 | 13 | 176,512 | PASS |
+| 119 Stage of Death | 2,974 | 2,974 | 8 | 110,240 | PASS |
+| 110 Back to Sleep (Short) | 24 | 24 | 1 | 5,712 | PASS (no-loop control) |
+
+The looping version of each song also encodes and re-imports with at least one full pass, and every case
+asserts key range, tempo presence and a non-empty converted sample collection.
+
+### 4.1 The FF7 target needed a real fix, for every converted source
+
+The FF7 (VERSION_1_0) writer writes note bytes identity: pitch class × 11 + duration index. The octave
+lives in a track's `0xA5` state, and **every non-FF7 importer folds the octave into `Event::key` and emits
+no `0xA5`** (the V3 writers derive it; the V1_0 writer could not). So an imported FF8/FF9/XG song exported
+to an FF7 host played in the wrong octave — measured on the XG chain: key 76 decoded as 4, key 84 as 0.
+Fixed in `layoutImageLessSequence`: it now derives the octave state from the absolute keys (respecting an
+explicit `0xA5`, remapping Loop/Jump event indexes), and the `ff7` output driver lays out an image-less
+model itself. `tests/ff7_export` (195 checks) + the FF7 half of `xg_to_ff9_conversion` prove the fix.
+
+**The V1_0 size field is 16 bits.** FF8's `407 The Legendary Beast` lays out to 67,413 bytes with its
+correct octave state and just under the ceiling without it. The layout is therefore measured: it runs with
+the octave state, and if the result no longer fits the header it re-runs without it and says so in the
+diagnostics ("this file's notes play in the wrong octave; the FF9 target carries octaves in its own
+encoder"). The first version let `size` wrap (a header claiming 1,861 bytes over 67,413) and `ff7_export`
+caught it — the fallback is a re-run of the identical pipeline, not an estimate.
+
+## 5. Effect-lane nodes (docs/118 §12.3)
+
+No new `EffectKind` and no new tab (case (c) count: 0). Five typed nodes close the last case-(b) gaps and
+docs/114's standing rank-2 miss:
+
+* Pan tab — `PanLfoSlide` (`0xDF` pan-LFO depth fade): two handles (start + landing, or a read-only CUT
+  when another depth event interrupts it), same shape vocabulary as the pan ramp.
+* Pitch tab — `TransposeSet` (`0xC0`), `TransposeAdd` (`0xC1`), `TuningSet` (`0xD8`, playback-rate
+  multiplier, **not cents**), `TuningAdd` (`0xD9`): the persistent pitch state, with an export outcome of
+  Native on PlayStation and Dropped on every SNES/NES target (no such register exists there).
+
+Both catalogues (en + ja) carry the names and explanations; the tuning explanation names the target-law
+difference. Tests: `effect_nodes` 209 checks, `volume_lane` 169 checks.
+
+## 6. Verification (measured, 2026-10-21)
+
+| check | result |
+|---|---|
+| `tests/xg_import` | **240 checks, 0 failures.** Fixture-free synthetic SMD+WDS image (detection incl. the template-251 trap, LE header, note byte, loop pair, ADSR words `0x00FF`/`0x5FEA`, tempo law within 0.5 BPM, velocity→`A8`, key 48), the 46-file census (892 tracks, 71,956 notes, per-file equality with the research round's Python oracle, including 901/903/904), the named songs, the law counts on 103, and a 2 s render (peak 3,320 — not silent). |
+| `tests/xg_to_ff9_conversion` | **65 checks, 0 failures.** FF9 chain identity on 103/119/110, looped re-import, and the FF7-target identity for all three. |
+| full `ctest --test-dir build-smd` | **142/142 passed.** |
+| 46-file corpus vs the round's census | tracks and notes identical for **46/46** files (the two driver-variant documents only match once the track bound is the bank length — see §2). |
+| app open path, through the MCP seam | opening `XGPSX/103 Bonds of Sea and Fire.psf` reports `tracks=21`, `bpm=83.2053` (= 1.2236 × 0x44), `meter=3/4`, loop `0..5473`. |
+| `--selftest-psx` | new `PASS psx xgpsx: driver=xgpsx tracks=21 notes=1038 bank=installed sourceBank=kept reverb=4/Hall target=ff9 fileDefault=ff9/xgpsx session=ff9 exportDefault=ff9`; all other rows still PASS. |
+| `--ui-strings` | 77 of 77 resolved PASS (both catalogues). |
+| screenshots | `scratch/smdwds/xg-rack-103.png`, `xg-rack-103b.png` — the document open in the shipping app: title, 21 tracks, 1,038 notes, 83.21 BPM, 3/4, the 13 flattened WDS programs, `#loop` markers, piano roll, Tempo/Volume/Pan lanes, Main…Reverb tabs. Looked at, not just captured. |
+
+**Teardown note, said honestly:** the selftest processes print their full PASS report and then exit
+`0xC0000409`. This is the known pre-existing in-app MCP shutdown issue documented in docs/115 §"The
+teardown exit code, said honestly" and docs/89 §4.1: the working directory's `akseq-settings.txt` has
+`mcpActive=1`, and every akseq-qt binary in this checkout — including one built before this round —
+shows the same code. It is not in any path this round touched.
+
+## 7. Known limits and deliberate deviations
+
+* **LFO rate/depth units.** The source's rate/depth operands are converted by shape class from the
+  measured laws (docs/118 §7.12): tremolo fits 120/P Hz, the pan-LFO and vibrato rate laws are still open
+  (docs/118 §13 U-2). The fixed-waveform LFO functions are zero-filled in all 46 images, so their wave is
+  converted to the nearest measured AKAO form and the report says so.
+* **Pitch bend** is baked into note keys (1/32-semitone source unit, quantised to the key it can carry);
+  the residual is counted. This is a deliberate deviation from the research document's §12.2 sketch of
+  "transpose + tuning residual": the five typed nodes now exist and can express that route for edited or
+  FF7-native streams, but the importer's baked-key form is what the FF9 chain preserves note-for-note
+  (§4), and it needs no new law for the tuning multiplier.
+* **Slide durations** are 60 Hz frames converted to ticks from the tempo map; **ADSR fields** are
+  re-encoded, not copied; the **container's SPU reverb preset** is not carriable (the model's AKAO default
+  Hall is set); **drums** are baked as programs and the kit's per-key identity stays in the report;
+  **bank identity** is flattened (a future slide-table writer mode can restore it).
+* **FF7 target:** the 24-track ceiling and the V1_0 16-bit size field are format limits, not importer
+  choices (see §4.1). The FF9 target is the lossless one and the default.
+* **Corpus range:** the 46 XGPSX documents are the measured set; the driver was not tested against a
+  retail Xenogears disc image or another Square SMD game.
+* A cosmetic note: with a self-contained PSF, the status bar's "enclosed samples only" hint also shows
+  for an XG import (the file *is* self-contained; the second clause suggests opening a library that does
+  not exist). The sentence is shared with the other PlayStation sources and was not changed here.
+
+## 8. Where the artifacts are
+
+Untracked research artifacts (by design): `scratch/smdwds/` — the Python SMD/WDS/oracle parsers and
+censuses (`census/census_final.json`, `opcodes/`, `wds/`, `effects/`), plus the implementation probes
+(`check_xg_corpus.py`, `append_smd_import.py`, the wiring patches) and the verification screenshots.
+Fixtures (`XGPSX/`, `FF7PSF/`, `FFAPSX/`, …) are never committed.
