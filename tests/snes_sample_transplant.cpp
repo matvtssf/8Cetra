@@ -1649,6 +1649,401 @@ void testRealCartridges() {
   }
 }
 
+// =============================================================================
+// 6. CHRONO TRIGGER'S SNES-TARGET EXPORTS (2026-10-20)
+// =============================================================================
+//
+// THE USER'S RULE, applied to CT (item 4 of the 2026-10-20 report): a SNES-based output driver must export
+// the ORIGINAL imported BRR bytes with their original loops. CT shares the V4 family's driver shape, but its
+// rearranged V4-CT copy was a separate base snapshot the FF6 writer refused by name (docs/94 section 7: "a CT
+// snapshot fails that probe by name"), so NO CT song imported from a snapshot could be exported to a SNES
+// driver at all. The FF6 writer now locates the V4-CT reload routine from its own bytes (measured: exactly one
+// pair in all 92 snapshots, at the same +0x84 distance as FF6's), so the snapshot's own driver starts the
+// exported song.
+//
+// WHAT IS PINNED HERE, and why it is the user's rule and not just "the call returned ok":
+//   (a) a CT `.spc` -> ff6 export (the base IS the loaded snapshot, so the base's bank travels untouched --
+//       byte-identical original BRR payloads and DIR loops) now succeeds, the container's PC enters the
+//       found reload routine, only the song's ARAM region changed, and the file re-decodes with the same
+//       tracks, note counts and loop flags the model has;
+//   (b) a CT `.spc` -> ff4 export transplants the USED samples' ORIGINAL bytes from the snapshot into the
+//       FF4 reference snapshot at the source's own loop offsets, and the file re-imports through FF4's
+//       decoder;
+//   (c) a CT CARTRIDGE song -> ff6 export transplants the songs' used samples from the recorded ROM offsets
+//       the CT ROM slot bank carries (the same bytes the snapshots proved), not the FF6 base's library;
+//   (d) a CT ROM song that SOUNDS instrument 16 refuses the SNES export with the PWM row named -- a
+//       cartridge carries only the driver's unmodulated 45-byte template (constant DC when decoded), not a
+//       played duty, so there are no original bytes to copy and the report says to use the .spc route.
+void testChronoTriggerExports() {
+  const std::string ctDir = std::string(AKSEQ_SOURCE_DIR) + "/CTSNES";
+  std::vector<std::uint8_t> ctSpc;
+  const bool haveSpc = readFile(ctDir + "/102 Chrono Trigger.spc", &ctSpc);
+  std::vector<std::uint8_t> ctRom;
+  const bool haveRom = readFile(ctDir + "/Chrono Trigger (USA).sfc", &ctRom);
+  if (!haveSpc) {
+    std::printf("CT SNES-target exports: SKIPPED (the CTSNES fixtures are absent)\n");
+    return;
+  }
+  const auto sourceSnapshot = snes::SpcSnapshot::fromBytes(ctSpc);
+  check(sourceSnapshot.ok(), "the CT 102 snapshot does not parse: " + sourceSnapshot.error.detail);
+  if (!sourceSnapshot.ok()) return;
+
+  snes::Ff6ConvertOptions convert;
+  convert.replaceSoundbank = true;
+  const auto model = snes::decodeFf6SpcToFf7(sourceSnapshot.value, convert);
+  check(model.ok(), "the CT 102 snapshot did not decode: " + model.error.detail);
+  if (!model.ok()) return;
+  std::string bankDetail;
+  const std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildSnesSpcSlotBankForImport(ctSpc, &bankDetail);
+  check(bank != nullptr, "the CT 102 slot bank did not build: " + bankDetail);
+  if (bank == nullptr) return;
+
+  // ---- (a) CT .spc -> ff6: the base is the loaded snapshot; nothing is re-encoded ---------------------
+  {
+    akseq::driver::OutputRequest request;
+    request.sequence = &model.value;
+    request.bank = bank.get();
+    request.sourceDriverId = "ff6";
+    request.driverBase = ctSpc;  // the loaded document IS the base: the same-game .spc route
+    request.title = "CT 102 -> ff6 same-game snapshot export";
+    const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById("ff6");
+    check(writer != nullptr, "the ff6 output driver is not registered");
+    if (writer != nullptr) {
+      auto encoded = writer->encode(request);
+      check(encoded.ok(), "the CT .spc -> ff6 export was refused (the old docs/94 section 7 refusal): " +
+                              encoded.error.detail + "\ndiagnostics:\n" +
+                              joinDiagnostics(encoded.value.report.diagnostics));
+      if (encoded.ok()) {
+        check(encoded.value.bytes.size() == snes::kSpcSnapshotSize,
+              "the CT .spc -> ff6 export is not a full 65,920-byte .spc snapshot");
+        check(contains(encoded.value.report.diagnostics, "Chrono Trigger (V4-CT) song start"),
+              "the CT .spc -> ff6 report does not name the V4-CT song-start routine it entered");
+        auto exported = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+        check(exported.ok(), "the CT .spc -> ff6 export is not a valid .spc");
+        if (exported.ok()) {
+          // THE CONTAINER'S PC ENTERS THE V4-CT RELOAD ROUTINE. The pattern pair is the writer's own
+          // measurement restated as a fixture pin: the 16-byte reload body and the sequence-init routine at
+          // +$0x84.
+          static constexpr std::uint8_t kCtReload[16] = {0xE8, 0x00, 0xFD, 0xC4, 0x86, 0xB2, 0x88,
+                                                         0xDA, 0xD2, 0xC4, 0xD1, 0x69, 0xBC, 0xBB,
+                                                         0xD0, 0x46};
+          static constexpr std::uint8_t kCtLoader[16] = {0xE5, 0x00, 0x20, 0xC4, 0x00, 0xE5, 0x01,
+                                                         0x20, 0xC4, 0x01, 0xE8, 0x24, 0x8D, 0x20,
+                                                         0x9A, 0x00};
+          const auto exportedAram = exported.value.aram();
+          std::size_t reloadAt = 0;
+          bool found = false;
+          for (; reloadAt + 0x84 + sizeof(kCtLoader) <= exportedAram.size(); ++reloadAt) {
+            if (std::memcmp(exportedAram.data() + reloadAt, kCtReload, sizeof(kCtReload)) != 0) continue;
+            if (std::memcmp(exportedAram.data() + reloadAt + 0x84, kCtLoader, sizeof(kCtLoader)) == 0) {
+              found = true;
+              break;
+            }
+          }
+          check(found, "the CT .spc -> ff6 export does not carry a V4-CT reload routine + loader pair");
+          if (found) {
+            check(exported.value.pc() == reloadAt,
+                  "the exported CT snapshot's PC does not enter the reload routine (PC " +
+                      dec(static_cast<std::size_t>(exported.value.pc())) + " vs reload entry " +
+                      dec(reloadAt) + ")");
+          }
+
+          // THE BASE'S BANK IS THE SONG'S OWN: the DIR entries the song can reach are unchanged, and outside
+          // the written song region (header + track stream) every ARAM byte is the base's. Two zero-page cells
+          // are allowed to differ because the writer forces the start-path flags there (`dp $B9` pointer-set
+          // offset, `dp $BB`/`$BC` song ids) when the base is not already in the reload state; on this fixture
+          // they are (measured), so the export should also be byte-identical there.
+          //
+          // THE CT DIRECTORY PAGE IS $1E00 AND IT OVERLAPS THE SONG: entries 128..255 occupy $2000..$21FF,
+          // which is where the V4 header and the first 0x1DC track bytes live, so only the first 128 entries
+          // (the slots a CT song can name -- the chain stops at 39 plus slot 16) are a bank to compare.
+          const std::size_t dirPage = static_cast<std::size_t>(directoryPage(sourceSnapshot.value));
+          check(std::memcmp(sourceSnapshot.value.aram().data() + dirPage,
+                            exportedAram.data() + dirPage, 128u * 4u) == 0,
+                "the CT .spc -> ff6 export changed the base's reachable S-DSP directory entries (the imported "
+                "loops)");
+          const std::size_t headerAt = 0x2000;  // the V4-CT header, located by probeFf6SpcAram
+          const std::size_t regionAt = 0x2024;
+          const auto readWord = [&exportedAram](std::size_t at) {
+            return static_cast<std::uint16_t>(exportedAram[at] | (exportedAram[at + 1] << 8));
+          };
+          const auto readBaseWord = [&sourceSnapshot](std::size_t at) {
+            const auto aram = sourceSnapshot.value.aram();
+            return static_cast<std::uint16_t>(aram[at] | (aram[at + 1] << 8));
+          };
+          // THE V4 HEADER'S D IS THE TRACK REGION'S WINDOW-RELATIVE ADDRESS, NOT ITS ARAM ADDRESS (CT's D was
+          // 0xF623 for region $2024 in the 102 snapshot): the writer keeps D and sets E = D + the new span.
+          const std::uint16_t d = readWord(headerAt);
+          const std::uint16_t e = readWord(headerAt + 2);
+          const std::uint16_t span = static_cast<std::uint16_t>(e - d);
+          check(d == readBaseWord(headerAt), "the exported CT header changed the base's track-region D word");
+          check(span > 0 && span < 0x2000u,
+                "the exported CT header's E - D is not a plausible track-region span (" + dec(span) + ")");
+          const auto baseAram = sourceSnapshot.value.aram();
+          std::size_t changedOutsideSong = 0;
+          std::string firstChanged;
+          for (std::size_t address = 0; address < baseAram.size(); ++address) {
+            const bool inHeader = address >= headerAt && address < headerAt + 0x24u;
+            const bool inRegion = address >= regionAt && address < regionAt + span;
+            if (inHeader || inRegion) continue;
+            if (baseAram[address] == exportedAram[address]) continue;
+            ++changedOutsideSong;
+            if (firstChanged.empty()) firstChanged = dec(address);
+          }
+          check(changedOutsideSong == 0,
+                "the CT .spc -> ff6 export changed " + dec(changedOutsideSong) +
+                    " ARAM byte(s) outside the song region, so the driver image / tables / sample bank were "
+                    "modified (first at " + firstChanged + ")");
+
+          // THE FILE RE-DECODES TO THE MODEL IT WAS WRITTEN FROM: same tracks, same note counts, same loop
+          // flags on every track.
+          const auto reread = snes::decodeFf6SpcToFf7(exported.value, convert);
+          check(reread.ok(), "the exported CT snapshot does not re-import through the V4-CT decoder: " +
+                                 reread.error.detail);
+          if (reread.ok()) {
+            const std::size_t sourceTracks = model.value.tracks.size();
+            const std::size_t rereadTracks = reread.value.tracks.size();
+            check(sourceTracks == rereadTracks, "the exported CT snapshot re-decodes to " +
+                                                    dec(rereadTracks) + " track(s), the model has " +
+                                                    dec(sourceTracks));
+            std::size_t noteMatches = 0;
+            std::size_t loopMatches = 0;
+            for (std::size_t t = 0; t < std::min(sourceTracks, rereadTracks); ++t) {
+              std::size_t sourceNotes = 0;
+              std::size_t rereadNotes = 0;
+              for (const Event& event : model.value.tracks[t].events) {
+                if (event.category == Category::Note) ++sourceNotes;
+              }
+              for (const Event& event : reread.value.tracks[t].events) {
+                if (event.category == Category::Note) ++rereadNotes;
+              }
+              if (sourceNotes == rereadNotes) ++noteMatches;
+              if (model.value.tracks[t].loops == reread.value.tracks[t].loops) ++loopMatches;
+            }
+            check(noteMatches == std::min(sourceTracks, rereadTracks),
+                  "the exported CT snapshot re-decodes with a different per-track note count (" +
+                      dec(noteMatches) + " of " + dec(std::min(sourceTracks, rereadTracks)) + ")");
+            check(loopMatches == std::min(sourceTracks, rereadTracks),
+                  "the exported CT snapshot re-decodes with a different per-track loop flag (" +
+                      dec(loopMatches) + " of " + dec(std::min(sourceTracks, rereadTracks)) + ")");
+            std::printf("CT .spc -> ff6: %zu track(s) re-decoded, %zu note-matched, PC enters the V4-CT reload "
+                        "routine at $%04X\n",
+                        rereadTracks, noteMatches, static_cast<unsigned>(exported.value.pc()));
+          }
+        }
+      }
+    }
+  }
+
+  // ---- (b) CT .spc -> ff4: the cross-SNES path keeps the ORIGINAL BRR bytes and loops -----------------
+  for (const char* target : {"ff4", "ff5"}) {
+    const std::string direction = std::string("CT .spc -> ") + target;
+    akseq::driver::OutputRequest request;
+    request.sequence = &model.value;
+    request.bank = bank.get();
+    request.sourceDriverId = "ff6";
+    request.sourceGameId = "ff6";
+    request.sourceSampleImage = ctSpc;
+    request.sourceSampleKind = "spc";
+    request.driverBase = snes::suppliedSnesExportBase(target);
+    request.title = direction;
+    const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById(target);
+    check(writer != nullptr, direction + ": the output driver is not registered");
+    if (writer == nullptr) continue;
+
+    // Reproduce the transplant first, so the directory slots the assertions read are the writer's own.
+    akseq::play::SnesTransplantOptions options;
+    options.targetDriverId = target;
+    options.sourceGameId = "ff6";
+    options.sourceImage = ctSpc;
+    options.sourceImageKind = "spc";
+    options.sourceBank = bank.get();
+    const auto transplant = akseq::play::transplantSnesSamples(request.driverBase, model.value, options);
+    check(transplant.ok(), direction + ": the transplant behind the driver failed: " + transplant.error);
+    if (!transplant.ok()) continue;
+    check(!transplant.samples.empty(), direction + ": the transplant carried no sample");
+    // EVERY USED SAMPLE'S SOURCE RANGE MUST BE THE SNAPSHOT'S OWN PAYLOAD -- the loop offsets are the
+    // directory's recorded ones (the fixture's 4 interior loops + the one unrecorded loop are both named).
+    std::size_t payloadMatches = 0;
+    std::size_t loopMatches = 0;
+    for (const akseq::play::SnesTransplantSample& sample : transplant.samples) {
+      bool isSnapshotPayload = false;
+      for (std::size_t program = 0; program < bank->programMap.size(); ++program) {
+        const std::int32_t art = bank->programMap[program];
+        if (art < 0) continue;
+        const akseq::play::AkaoArticulation& row = bank->articulations[static_cast<std::size_t>(art)];
+        if (row.sourceBrrOffset != sample.sourceOffset || row.sourceBrrBytes != sample.bytes) continue;
+        isSnapshotPayload =
+            static_cast<std::size_t>(row.sourceBrrOffset) + row.sourceBrrBytes <= ctSpc.size();
+        break;
+      }
+      if (isSnapshotPayload) ++payloadMatches;
+      if (sample.loopAddress == sample.targetAddress || sample.loopRecorded) ++loopMatches;
+    }
+    check(payloadMatches == transplant.samples.size(),
+          direction + ": a transplanted sample's source range is not one of the snapshot's own payloads (" +
+              dec(payloadMatches) + " of " + dec(transplant.samples.size()) + ")");
+    check(loopMatches == transplant.samples.size(),
+          direction + ": a transplanted sample's directory loop is not original/from-the-start");
+    check(contains(transplant.diagnostics, "ORIGINAL BRR copied verbatim"),
+          direction + ": the transplant report does not state ORIGINAL BRR was copied");
+
+    auto encoded = writer->encode(request);
+    check(encoded.ok(), direction + ": the driver encode was refused: " + encoded.error.detail +
+                            "\ndiagnostics:\n" + joinDiagnostics(encoded.value.report.diagnostics));
+    if (!encoded.ok()) continue;
+    auto exported = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+    check(exported.ok(), direction + ": the export is not a valid .spc");
+    if (!exported.ok()) continue;
+    const std::size_t verified =
+        verifyTransplantedBytes(transplant, exported.value, ctSpc, direction);
+    check(verified == transplant.samples.size(),
+          direction + ": not every used sample's ORIGINAL BRR bytes are at its exported directory slot");
+    if (std::string_view(target) == "ff4") {
+      const auto reread = snes::decodeSpcToFf7(encoded.value.bytes);
+      check(reread.ok(), direction + ": the export does not re-import through the FF4 decoder: " +
+                             reread.error.detail);
+      if (reread.ok()) {
+        check(countNoteEvents(reread.value) > 0, direction + ": the re-imported file has no notes");
+      }
+    } else {
+      const auto reread = snes::decodeFf5SpcToFf7(encoded.value.bytes);
+      check(reread.ok(), direction + ": the export does not re-import through the FF5 decoder: " +
+                             reread.error.detail);
+      if (reread.ok()) {
+        check(countNoteEvents(reread.value) > 0, direction + ": the re-imported file has no notes");
+      }
+    }
+    std::printf("%s: %zu used sample(s) byte-identical from the snapshot, %zu loop(s) original\n",
+                direction.c_str(), verified, loopMatches);
+  }
+
+  // ---- (c)/(d) THE CARTRIDGE ROUTE -------------------------------------------------------------------
+  if (!haveRom) {
+    std::printf("CT cartridge exports: SKIPPED (the CTSNES cartridge is absent)\n");
+    return;
+  }
+  const auto* driver = snes::akaoSnesDriverForRom(ctRom);
+  check(driver != nullptr && driver->decodeRomSong != nullptr,
+        "no import driver claims the CT cartridge");
+  if (driver == nullptr || driver->decodeRomSong == nullptr) return;
+
+  // (c) song 24 "Chrono Trigger": a same-game ROM transplant from the recorded cartridge offsets.
+  {
+    snes::SnesImportOptions importOptions;
+    importOptions.replaceSoundbank = true;
+    const auto romModel = driver->decodeRomSong(ctRom, 24, importOptions);
+    check(romModel.ok(), "CT ROM song 24 did not decode: " + romModel.error.detail);
+    std::string romBankDetail;
+    const std::shared_ptr<const akseq::play::AkaoBank> romBank =
+        akseq::play::buildSnesRomSlotBankForImport(ctRom, 24, &romBankDetail);
+    check(romBank != nullptr, "the CT ROM slot bank for song 24 did not build: " + romBankDetail);
+    if (romModel.ok() && romBank != nullptr) {
+      const std::string direction = "CT ROM song 24 -> ff6";
+      akseq::play::SnesTransplantOptions options;
+      options.targetDriverId = "ff6";
+      options.sourceGameId = "ff6";
+      options.sourceImage = ctRom;
+      options.sourceImageKind = "rom";
+      options.sourceBank = romBank.get();
+      const auto transplant = akseq::play::transplantSnesSamples(
+          snes::suppliedSnesExportBase("ff6"), romModel.value, options);
+      check(transplant.ok(), direction + ": the transplant behind the driver failed: " + transplant.error);
+      if (transplant.ok()) {
+        // SEVEN, NOT FIVE, SINCE THE PERCUSSION KIT BECAME PART OF THE BANK: song 24's five melodic
+        // programs plus the two kit drums its drum track sounds (the CT kit rows are real bank rows with
+        // recorded cartridge offsets now, so a same-game transplant copies them like any other sample).
+        check(transplant.samples.size() == 7,
+              direction + ": the song sounds 7 distinct samples (5 melodic + 2 kit drums); got " +
+                  dec(transplant.samples.size()));
+        // Every copied range must be one of the bank's recorded CARTRIDGE offsets (the sourceBrrOffset
+        // field the CT ROM slot bank fills from its generated plan).
+        std::size_t romRanges = 0;
+        for (const akseq::play::SnesTransplantSample& sample : transplant.samples) {
+          for (const akseq::play::AkaoArticulation& row : romBank->articulations) {
+            if (row.sourceBrrOffset == sample.sourceOffset && row.sourceBrrBytes == sample.bytes) {
+              ++romRanges;
+              break;
+            }
+          }
+        }
+        check(romRanges == transplant.samples.size(),
+              direction + ": a transplanted sample's source range is not a recorded cartridge offset");
+        akseq::driver::OutputRequest request;
+        request.sequence = &romModel.value;
+        request.bank = romBank.get();
+        request.sourceDriverId = "ff6";
+        request.sourceGameId = "ff6";
+        request.sourceSampleImage = ctRom;
+        request.sourceSampleKind = "rom";
+        request.driverBase = snes::suppliedSnesExportBase("ff6");
+        request.title = direction;
+        const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById("ff6");
+        if (writer != nullptr) {
+          auto encoded = writer->encode(request);
+          check(encoded.ok(), direction + ": the driver encode was refused: " + encoded.error.detail);
+          if (encoded.ok()) {
+            auto exported = snes::SpcSnapshot::fromBytes(encoded.value.bytes);
+            check(exported.ok(), direction + ": the export is not a valid .spc");
+            if (exported.ok()) {
+              const std::size_t verified =
+                  verifyTransplantedBytes(transplant, exported.value, ctRom, direction);
+              check(verified == transplant.samples.size(),
+                    direction + ": not every used sample's ORIGINAL cartridge bytes survived");
+              const auto reread = snes::decodeFf6SpcToFf7(exported.value, convert);
+              check(reread.ok(), direction + ": the export does not re-import through the V4-CT decoder: " +
+                                     reread.error.detail);
+              if (reread.ok()) {
+                check(countNoteEvents(reread.value) > 0, direction + ": the re-imported file has no notes");
+              }
+              std::printf("%s: %zu sample(s) byte-identical from the cartridge, %zu re-imported note(s)\n",
+                          direction.c_str(), verified,
+                          reread.ok() ? countNoteEvents(reread.value) : std::size_t{0});
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // (d) song 57 "World Revolution" sounds instrument 16 (the driver-resident PWM pulse): a CARTRIDGE holds
+  // only the driver's unmodulated template, so the export must REFUSE and name the row rather than copy the
+  // template's DC level or the FF6 base's samples.
+  {
+    snes::SnesImportOptions importOptions;
+    importOptions.replaceSoundbank = true;
+    const auto romModel = driver->decodeRomSong(ctRom, 57, importOptions);
+    check(romModel.ok(), "CT ROM song 57 did not decode: " + romModel.error.detail);
+    std::string romBankDetail;
+    const std::shared_ptr<const akseq::play::AkaoBank> romBank =
+        akseq::play::buildSnesRomSlotBankForImport(ctRom, 57, &romBankDetail);
+    check(romBank != nullptr, "the CT ROM slot bank for song 57 did not build: " + romBankDetail);
+    if (romModel.ok() && romBank != nullptr) {
+      akseq::driver::OutputRequest request;
+      request.sequence = &romModel.value;
+      request.bank = romBank.get();
+      request.sourceDriverId = "ff6";
+      request.sourceGameId = "ff6";
+      request.sourceSampleImage = ctRom;
+      request.sourceSampleKind = "rom";
+      request.driverBase = snes::suppliedSnesExportBase("ff6");
+      request.title = "CT ROM song 57 -> ff6";
+      const akseq::driver::OutputDriver* writer = akseq::driver::outputDriverById("ff6");
+      if (writer != nullptr) {
+        auto encoded = writer->encode(request);
+        check(!encoded.ok(), "CT ROM song 57 (sounds instrument 16) exported instead of naming the PWM row");
+        const std::string detail = encoded.error.detail + "\n" +
+                                   joinDiagnostics(encoded.value.report.diagnostics);
+        check(detail.find("PWM pulse") != std::string::npos,
+              "the CT ROM instrument-16 refusal does not name the PWM pulse: " + detail);
+        check(detail.find(".spc") != std::string::npos,
+              "the CT ROM instrument-16 refusal does not point at the .spc route: " + detail);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1659,6 +2054,7 @@ int main() {
   testRefusals();
   testSameGameExportUntouched();
   testRealCartridges();
+  testChronoTriggerExports();
   // PS1 -> SNES program map: the model's FF7 programs must become the target snapshot's DIR slots. Gated on the
   // FF7 fixture set; when it is absent the section says so and the rest of the file still runs.
   {

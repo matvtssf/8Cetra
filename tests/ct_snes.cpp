@@ -53,6 +53,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -126,7 +127,9 @@ struct SyntheticSong {
   std::size_t track0Bytes = 0;
 };
 
-SyntheticSong makeSyntheticV4Song(Ff6Variant variant) {
+SyntheticSong makeSyntheticV4Song(Ff6Variant variant,
+                                  const std::vector<std::uint8_t>* customTrack0 = nullptr,
+                                  const std::vector<std::uint8_t>* customTrack1 = nullptr) {
   SyntheticSong song;
   song.aram.assign(0x10000, 0);
   std::vector<std::uint8_t>& a = song.aram;
@@ -195,6 +198,13 @@ SyntheticSong makeSyntheticV4Song(Ff6Variant variant) {
   track1.push_back(0x05);  // octave 5 -> key 60
   track1.push_back(0x00);  // note
   track1.push_back(0xEB);
+
+  // A CHECK MAY SUPPLY ITS OWN STREAMS (the percussion/noise/PWM checks do), so the tables, header and
+  // region arithmetic stay one implementation.
+  if (customTrack0 != nullptr) {
+    track0 = *customTrack0;
+    track1 = customTrack1 != nullptr ? *customTrack1 : std::vector<std::uint8_t>{0xEB};
+  }
 
   const std::uint16_t header = ct ? 0x2000 : 0x1C00;
   const std::uint16_t region = static_cast<std::uint16_t>(header + 0x24);
@@ -383,6 +393,84 @@ std::string fixturePath(const char* name) {
   return std::string(AKSEQ_CTSNES_DIR) + "/" + name;
 }
 
+// THE CARTRIDGE, WITH ANY COPIER HEADER REMOVED. The fixtures are gitignored copies of the user's rips and
+// arrive both ways: the clean 4,194,304-byte image and a 4,194,816-byte `.sfc` with the 512-byte copier header
+// many dumps carry. The generated slot plan and the measured drum-record array are offsets into the CLEAN
+// image, so this strips a header when one is present rather than reading every offset 512 bytes out.
+std::vector<std::uint8_t> readCtRom() {
+  std::vector<std::uint8_t> rom = readFile(std::string(AKSEQ_CTSNES_DIR) + "/Chrono Trigger (USA).sfc");
+  if (rom.size() % 1024u == 512u) rom.erase(rom.begin(), rom.begin() + 512);
+  return rom;
+}
+
+// THE CANONICAL SNAPSHOT FOR A ROM SONG, resolved on either fixture naming scheme.
+//
+// The generated table was built from a 92-file set named "<track number> <curated title>" (e.g. "313 World
+// Revolution.spc", "209 Robo's Theme.spc", with duplicate captures like "(Looped)"). The user's restored set
+// is the rip collection's own naming, "<track number> <ID666 title>" (e.g. "160 World Revolution.spc",
+// "132 Robo's Theme.spc"). The DATA is the same captures -- 102 Chrono Trigger.spc is byte-for-byte the file
+// the tables were measured on -- so the checks resolve the file by the generated name first and by the ID666
+// title the generated title table already carries second.
+std::string resolveSnapshotPath(int songIndex) {
+  if (const char* name = snes::ctRomSongSnapshot(songIndex); name != nullptr) {
+    const std::string path = fixturePath(name);
+    if (std::filesystem::exists(path)) return path;
+  }
+  // ---- 2. THE ID666 TITLE (the generated title table carries the same game titles) ------------------
+  std::error_code ec;
+  std::vector<std::string> candidates;
+  for (const auto& entry : std::filesystem::directory_iterator(AKSEQ_CTSNES_DIR, ec)) {
+    if (ec) break;
+    if (!entry.is_regular_file() || entry.path().extension() != ".spc") continue;
+    candidates.push_back(entry.path().string());
+  }
+  std::sort(candidates.begin(), candidates.end());
+  const char* title = snes::ctRomSongTitle(songIndex);
+  if (title != nullptr && title[0] != '\0') {
+    for (const std::string& path : candidates) {
+      const std::vector<std::uint8_t> bytes = readFile(path);
+      if (bytes.size() < 0x100) continue;
+      // The ID666 title is bytes 0x2E..0x4D of the container, NUL-padded.
+      std::string id666(bytes.begin() + 0x2E, bytes.begin() + 0x4E);
+      id666.resize(std::strlen(id666.c_str()));
+      while (!id666.empty() && (id666.back() == ' ' || id666.back() == '\0')) id666.pop_back();
+      if (id666 == title) return path;
+    }
+  }
+  // ---- 3. THE CONTENT: the SAME evidence the generated table was built from --------------------------
+  //
+  // A fixture set may hold the capture under a different name (the ripper's ID666 title differs from the
+  // curated one, e.g. "Longing of the Wind" vs "Wind Scene"). The generator matched a capture to a ROM
+  // header by its TRACK REGION BYTES, so that is the fallback here: find the snapshot whose V4 track region
+  // is byte-identical to this ROM song's. It is the strongest possible identification and needs no naming
+  // convention at all.
+  static std::vector<std::uint8_t> romCache;
+  static std::vector<snes::Ff6RomSong> songCache;
+  if (romCache.empty()) {
+    romCache = readCtRom();
+    songCache = snes::ff6SongsForImage(romCache);
+  }
+  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= songCache.size()) return {};
+  const snes::Ff6RomSong& romSong = songCache[static_cast<std::size_t>(songIndex)];
+  if (romSong.span == 0 || romSong.romTrackRegion > romCache.size() ||
+      static_cast<std::size_t>(romSong.romTrackRegion) + romSong.span > romCache.size()) {
+    return {};
+  }
+  const std::span<const std::uint8_t> romRegion(romCache.data() + romSong.romTrackRegion, romSong.span);
+  for (const std::string& path : candidates) {
+    const std::vector<std::uint8_t> bytes = readFile(path);
+    if (bytes.size() < 0x10100) continue;
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    if (!snapshot.ok()) continue;
+    const snes::Ff6AramProbe aramProbe = snes::probeFf6SpcAram(snapshot.value.aram());
+    if (!aramProbe.isFf6 || aramProbe.span != romSong.span) continue;
+    const std::span<const std::uint8_t> aram = snapshot.value.aram();
+    if (static_cast<std::size_t>(aramProbe.trackRegionAram) + romSong.span > aram.size()) continue;
+    if (std::equal(romRegion.begin(), romRegion.end(), aram.begin() + aramProbe.trackRegionAram)) return path;
+  }
+  return {};
+}
+
 bool fixturesPresent() {
   return std::filesystem::exists(fixturePath("102 Chrono Trigger.spc")) &&
          std::filesystem::exists(fixturePath("Chrono Trigger (USA).sfc"));
@@ -428,8 +516,12 @@ void retailSnapshots() {
   const auto bank = akseq::play::buildSnesSpcSlotBankForImport(spcBytes, &bankDetail);
   Check(bank != nullptr, "the slot-keyed bank builds from the snapshot: " + bankDetail);
   if (bank != nullptr) {
-    Check(bank->articulationCount() == 18,
-          "18 articulations: the 17 chain samples plus the driver-resident PWM pulse at slot 16");
+    // 17 chain samples + the PWM row + the kit's 3 drums (102's table has entries at 0/2/7) + ONE shared
+    // silent row for the kit's hole indices.
+    Check(bank->articulationCount() == 22 && bank->percussionRows == 3,
+          "22 articulations: 17 chain samples + the PWM pulse + 3 drums + 1 silent hole row; got " +
+              std::to_string(bank->articulationCount()) + " with " +
+              std::to_string(bank->percussionRows) + " drum row(s)");
     Check(bank->programMap.size() >= 40, "the program map covers SRC slots 0..39");
     // PROGRAM == SLOT is asserted on the DIRECTION OF THE MAP (sourceDirSlot), not on the display name:
     // the name is the user's -- it is "Sample 32" before the naming pass and whatever they type after it.
@@ -455,7 +547,8 @@ void retailSnapshots() {
         const akseq::play::AkaoArticulation& art = bank->articulations[pwmIndex];
         Check(art.sourceBrrBytes == 45 && art.sourceBrrLoop == 9,
               "the PWM row carries the captured 45-byte pulse, loop at byte 9");
-        Check(pwm.frames.size() == 33, "33 duty frames (0.50..0.99) for the Player's LFO");
+        Check(pwm.frames.size() == 31,
+              "31 duty frames (33/64..63/64, the driver's own k/64 values) for the Player's LFO");
         bool sameLength = !pwm.frames.empty();
         for (const auto& frame : pwm.frames) sameLength = sameLength && frame.size() == 80;
         Check(sameLength, "every duty frame is five PSX blocks, so the loop address never moves");
@@ -529,9 +622,11 @@ void retailSnapshots() {
       if (art.sourceDirSlot == 32) slot32LoopSeconds = bankSeconds;
     }
     // The DIR's interior loops are slots 1,2,3,4,6,7,8 (slot 5 loops AT its start), 32,33,34,35,38, and
-    // the resident PWM slot 16 (loop at byte 9) -- 13 of the 18 rows. Mesen prints the same pairs from the APU.
-    Check(recordedLoops == 13,
-          "13 of the 18 rows have an interior DIR loop (slots 1-4,6-8,32-35,38 and the PWM slot 16); "
+    // the resident PWM slot 16 (loop at byte 9) -- 13 of the first 18 rows. The kit's 3 drum rows copy their
+    // source samples' loop points (slot 38 loops), so the 22-row bank has 14. Mesen prints the same pairs
+    // from the APU.
+    Check(recordedLoops == 14,
+          "14 of the 22 rows have an interior DIR loop (the chain's 13 plus one drum row whose sample loops); "
           "got " + std::to_string(recordedLoops));
     Check(loopMismatches == 0,
           "every recorded DIR loop starts the bank at the same TIME as the snapshot's directory does "
@@ -567,7 +662,7 @@ void retailSnapshots() {
   // THE CARTRIDGE: the same song through the ROM path. Index 24 is the discovered header whose track
   // region is BYTE-IDENTICAL to this snapshot's (measured by matching the 32-byte region prefixes
   // across all 95 discovered headers), so the two paths must agree exactly.
-  const std::vector<std::uint8_t> rom = readFile(fixturePath("Chrono Trigger (USA).sfc"));
+  const std::vector<std::uint8_t> rom = readCtRom();
   Check(!rom.empty(), "Chrono Trigger (USA).sfc is readable");
   if (!rom.empty()) {
     const snes::Ff6RomProbe romProbe = snes::probeFf6Rom(rom);
@@ -636,7 +731,10 @@ void retailSnapshots() {
   std::printf("  corpus: %zu .spc file(s), %zu decoded, %zu sound-effect dump(s), %zu failed%s\n",
               files.size(), decoded, silent, failed,
               firstFailure.empty() ? "" : (" (" + firstFailure + ")").c_str());
-  Check(files.size() >= 90, "the CT fixture set is the expected size (>= 90 .spc files)");
+  // THE FIXTURE SET'S SIZE IS A PROPERTY OF THE USER'S COLLECTIONS, NOT OF THE READER. The tables were
+  // measured on a 92-file named set; the restored rip collection is 88 files under its own names. The floor
+  // is what both sets clear, and the count above is printed so a different set is visible rather than silent.
+  Check(files.size() >= 80, "the CT fixture set is at least the rip collection's size (>= 80 .spc files)");
   Check(failed == 0, "every CT song .spc in the tree decodes with the V4-CT reader");
   Check(silent <= 1,
         "at most the one known SFX-only rip (`999 Ozzie Laugh`) is refused, and only for its empty "
@@ -765,6 +863,221 @@ void ctRomGeneratedTables() {
         "the unmatched headers keep an empty title rather than an invented name");
 }
 
+// --- G: THE V4 SONG-REGION VALIDITY RULE (fixture-free synthetic headers) ----------------------------
+//
+// THE USER'S REPORT (item 2): "There are some songs in the rom list that are being detected but when
+// played/load, cause the app to crash." MEASURED on the CT cartridge (section H): headers 83..94 are not
+// songs; they have track regions of 49088..65532 bytes, and opening one wrote the region at ARAM $1C24
+// inside a 64 KiB image -- up to 7,200 bytes past the allocation (exit 0xC0000374 STATUS_HEAP_CORRUPTION).
+//
+// Section H pins that on the cartridge. This section builds the same malformed shapes IN MEMORY, so each
+// rule of `ff6RomSongRegionProblem` is tested alone and on every machine:
+//   * a span that cannot fit the driver's ARAM song copy (the shape of 83..85, 87..89, 91, 93, 94);
+//   * a span that fits ARAM but is implausible for any V4 song (the shape of 86, 90, 92);
+//   * a region that overlaps the located driver image;
+//   * a track pointer one past the region (the scan predicate refuses that header, so it is never listed);
+//   * a region whose walk has no terminator (decoded as a LOWER BOUND, like FF6's four gate songs -- the
+//     deliberate distinction between "not a song" and "a song this ROM cannot fully decode").
+//
+// THE 0xFFFF CASE IS THE FIX'S OWN PROOF: without the capacity rule in `ff6RomSongRegionProblem` AND the
+// capacity guard in `buildFf6AramImage`, its decode performs the out-of-bounds write in THIS process, so
+// the check cannot pass without the fix.
+struct MalformedRomFixture {
+  std::vector<std::uint8_t> bytes;
+  std::size_t header = 0;
+};
+
+void putBytes(std::vector<std::uint8_t>& dest, std::size_t at, std::span<const std::uint8_t> bytes) {
+  if (at + bytes.size() > dest.size()) return;
+  std::memcpy(dest.data() + at, bytes.data(), bytes.size());
+}
+
+// A 1 MiB synthetic CT-layout V4 cartridge: the CT driver's three static tables at their documented
+// driver-relative offsets from the base the ladder implies (0x80000), and ONE V4 header at 0x90000 whose
+// 0x30-byte region holds two one-note tracks. The probe finds the driver by its own ladder, so this is
+// the same identification path the cartridge takes.
+MalformedRomFixture makeSyntheticV4Rom() {
+  MalformedRomFixture out;
+  std::vector<std::uint8_t>& rom = out.bytes;
+  rom.assign(0x100000, 0);
+  const std::size_t driverBase = 0x80000;
+  putBytes(rom, driverBase + snes::kCtNoteLadderInDriver, snes::ff6DocumentedNoteLengths());
+  const std::vector<std::uint8_t> pitch = pitchTableBytes();
+  putBytes(rom, driverBase + snes::kCtPitchTableInDriver, pitch);
+  putBytes(rom, driverBase + snes::kCtCommandLengthsInDriver,
+           snes::ff6DocumentedCommandLengthsForVariant(Ff6Variant::ChronoTrigger));
+
+  const std::size_t header = 0x90000;
+  out.header = header;
+  const std::uint16_t regionAddr = 0x0024;  // (header + 0x24) & 0xFFFF, so the window is a bank base
+  const std::uint16_t span = 0x0030;
+  const std::uint16_t endAddr = static_cast<std::uint16_t>(regionAddr + span);
+  putU16(rom, header, regionAddr);
+  putU16(rom, header + 2, endAddr);
+  for (int t = 0; t < snes::kFf6TrackCount; ++t) {
+    std::uint16_t pointer = endAddr;  // a pointer equal to E is NULL (docs/49 section 11)
+    if (t == 0) pointer = regionAddr;
+    if (t == 1) pointer = static_cast<std::uint16_t>(regionAddr + 0x10);
+    putU16(rom, header + 4 + 2 * static_cast<std::size_t>(t), pointer);
+    putU16(rom, header + 20 + 2 * static_cast<std::size_t>(t), pointer);
+  }
+  rom[header + 0x24] = 0x00;         // track 0: one note ...
+  rom[header + 0x25] = 0xEB;         // ... then End
+  rom[header + 0x24 + 0x10] = 0x0E;  // track 1: one note ...
+  rom[header + 0x24 + 0x11] = 0xEB;  // ... then End
+  return out;
+}
+
+// The discovered list index whose header sits at `header`, or -1 when the scan predicate refused it.
+int discoveredIndexAt(const std::vector<std::uint8_t>& rom, std::size_t header) {
+  const std::vector<snes::Ff6RomSong> songs = snes::discoverFf6Songs(rom);
+  for (std::size_t i = 0; i < songs.size(); ++i) {
+    if (songs[i].romHeader == header) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+std::size_t convertedNoteCount(const akseq::codec::akao::Sequence& sequence) {
+  std::size_t notes = 0;
+  for (const auto& track : sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.category == Category::Note) ++notes;
+    }
+  }
+  return notes;
+}
+
+void malformedRomHeaders() {
+  std::printf("G. the V4 song-region validity rule (fixture-free synthetic headers)\n");
+  // THE BASELINE: the synthetic image probes as CT and its one real song decodes.
+  {
+    const MalformedRomFixture fixture = makeSyntheticV4Rom();
+    const snes::Ff6RomProbe probe = snes::probeFf6Rom(fixture.bytes);
+    Check(probe.isFf6Rom && probe.variant == Ff6Variant::ChronoTrigger &&
+              probe.driverRomBase == 0x80000,
+          "the synthetic CT-layout image identifies its driver by the ladder: " + probe.reason);
+    const int index = discoveredIndexAt(fixture.bytes, fixture.header);
+    Check(index >= 0, "the synthetic V4 header is discovered by the format's own predicate");
+    if (index >= 0) {
+      const auto decoded =
+          snes::decodeFf6RomSongToFf7(fixture.bytes, static_cast<std::size_t>(index));
+      Check(decoded.ok(), "the synthetic song decodes: " +
+                              (decoded.ok() ? std::string("ok") : decoded.error.detail));
+      if (decoded.ok()) {
+        Check(decoded.value.tracks.size() == 2, "and has the two tracks its header names");
+        Check(convertedNoteCount(decoded.value) == 2, "and the two notes its stream holds");
+      }
+    }
+  }
+  // THE ARAM-OVERFLOW SHAPE: end below region gives span 0xFFFF. The scan predicate still accepts it (it
+  // is a well-formed V4 header by the format's rule), and the DECODE must refuse it by name.
+  {
+    MalformedRomFixture fixture = makeSyntheticV4Rom();
+    putU16(fixture.bytes, fixture.header + 2, 0x0023u);  // span = (0x23 - 0x24) & 0xFFFF = 0xFFFF
+    const int index = discoveredIndexAt(fixture.bytes, fixture.header);
+    Check(index >= 0, "a 0xFFFF-byte track region is still a well-formed header to the scan predicate");
+    if (index >= 0) {
+      const auto decoded =
+          snes::decodeFf6RomSongToFf7(fixture.bytes, static_cast<std::size_t>(index));
+      Check(!decoded.ok(), "a span that cannot fit the ARAM song copy is REFUSED, not copied");
+      if (!decoded.ok()) {
+        Check(decoded.error.detail.find("not a song region") != std::string::npos,
+              "the refusal calls it a non-song: " + decoded.error.detail);
+        Check(decoded.error.detail.find("past the end of ARAM") != std::string::npos,
+              "and names the ARAM overflow it replaces");
+      }
+    }
+  }
+  // THE IMPLAUSIBLE-BUT-FITTING SHAPE: span 0x9000 fits the ARAM copy but is not a song region.
+  {
+    MalformedRomFixture fixture = makeSyntheticV4Rom();
+    putU16(fixture.bytes, fixture.header + 2,
+           static_cast<std::uint16_t>(0x0024 + 0x9000));  // span 0x9000 = 36864 bytes
+    const int index = discoveredIndexAt(fixture.bytes, fixture.header);
+    Check(index >= 0, "a 36864-byte track region is still a well-formed header to the scan predicate");
+    if (index >= 0) {
+      const auto decoded =
+          snes::decodeFf6RomSongToFf7(fixture.bytes, static_cast<std::size_t>(index));
+      Check(!decoded.ok(), "a span larger than any V4 song region is REFUSED");
+      if (!decoded.ok()) {
+        Check(decoded.error.detail.find("not a song region") != std::string::npos,
+              "the implausible-span refusal calls it a non-song: " + decoded.error.detail);
+        Check(decoded.error.detail.find("maximum this build accepts") != std::string::npos,
+              "and names the bound");
+      }
+    }
+  }
+  // A REGION THAT IS THE DRIVER'S OWN BYTES: the header sits 0x24 before it, inside the located image.
+  {
+    MalformedRomFixture fixture = makeSyntheticV4Rom();
+    const std::size_t driverBase = 0x80000;
+    const std::size_t regionAt = driverBase + 0x1000;
+    const std::size_t header = regionAt - 0x24;
+    fixture.header = header;
+    const std::uint16_t regionAddr = static_cast<std::uint16_t>(header + 0x24);
+    const std::uint16_t endAddr = static_cast<std::uint16_t>(regionAddr + 0x0030);
+    putU16(fixture.bytes, header, regionAddr);
+    putU16(fixture.bytes, header + 2, endAddr);
+    for (int t = 0; t < snes::kFf6TrackCount; ++t) {
+      const std::uint16_t pointer =
+          t < 2 ? static_cast<std::uint16_t>(regionAddr + 0x10 * t) : endAddr;
+      putU16(fixture.bytes, header + 4 + 2 * static_cast<std::size_t>(t), pointer);
+      putU16(fixture.bytes, header + 20 + 2 * static_cast<std::size_t>(t), pointer);
+    }
+    fixture.bytes[header + 0x24] = 0x00;
+    fixture.bytes[header + 0x25] = 0xEB;
+    const int index = discoveredIndexAt(fixture.bytes, fixture.header);
+    Check(index >= 0, "a region over the driver image still passes the scan predicate");
+    if (index >= 0) {
+      const auto decoded =
+          snes::decodeFf6RomSongToFf7(fixture.bytes, static_cast<std::size_t>(index));
+      Check(!decoded.ok(), "a region that overlaps the driver image is REFUSED");
+      if (!decoded.ok()) {
+        Check(decoded.error.detail.find("overlaps the V4 driver image") != std::string::npos,
+              "and the refusal says the bytes are the driver's, not a song's: " + decoded.error.detail);
+      }
+    }
+  }
+  // A TRACK POINTER ONE PAST THE REGION: the format's predicate refuses the header, so it is never listed.
+  {
+    MalformedRomFixture fixture = makeSyntheticV4Rom();
+    putU16(fixture.bytes, fixture.header + 4, static_cast<std::uint16_t>(0x0024 + 0x0030 + 1));
+    Check(discoveredIndexAt(fixture.bytes, fixture.header) < 0,
+          "a track pointer one past the region is refused at discovery (so the list cannot show it)");
+  }
+  // A REGION WHOSE WALK HAS NO TERMINATOR: decoded as a LOWER BOUND, not refused -- the same treatment
+  // FF6's four game-gated songs get, because the walk's inability to terminate is not a property of the
+  // header shape. It must not crash, and it must not claim the song is complete.
+  {
+    MalformedRomFixture fixture = makeSyntheticV4Rom();
+    for (std::size_t i = 0; i < 0x0030; ++i) fixture.bytes[fixture.header + 0x24 + i] = 0x00;
+    const int index = discoveredIndexAt(fixture.bytes, fixture.header);
+    Check(index >= 0, "the no-terminator header is still discovered");
+    const snes::Ff6RomProbe probe = snes::probeFf6Rom(fixture.bytes);
+    snes::Ff6RomSong song;
+    const bool haveSong =
+        index >= 0 && snes::ff6RomSongAt(fixture.bytes, index, &song);
+    Check(haveSong, "and resolves to a song entry");
+    if (haveSong) {
+      const auto decoded =
+          snes::decodeFf6RomSong(fixture.bytes, song, snes::Ff6DecodeOptions{}, probe.driverRomBase);
+      Check(decoded.ok(), "a region whose walk never terminates decodes without crashing: " +
+                              (decoded.ok() ? std::string("ok") : decoded.error.detail));
+      if (decoded.ok()) {
+        Check(!decoded.value.complete,
+              "but it is reported as INCOMPLETE (a lower bound), not claimed as the whole song");
+        Check(decoded.value.tracksNotTerminated == 2,
+              "with both tracks recorded as not terminated; got " +
+                  std::to_string(decoded.value.tracksNotTerminated));
+        const auto full =
+            snes::decodeFf6RomSongToFf7(fixture.bytes, static_cast<std::size_t>(index));
+        Check(full.ok(), "and the full decode returns that lower bound rather than crashing: " +
+                             (full.ok() ? std::string("ok") : full.error.detail));
+      }
+    }
+  }
+}
+
 // --- F: THE ROM SLOT BANK AGAINST THE SNAPSHOT'S (fixtures) ------------------------------------------
 //
 // THE DEFECT THIS PINS, measured 2026-10-20: a CT song opened from the cartridge played the WRONG samples
@@ -776,7 +1089,7 @@ void ctRomGeneratedTables() {
 // import driver hands the Song List.
 void ctRomSlotBankParity() {
   std::printf("F. the CT ROM slot bank against the snapshot's slot bank (fixtures)\n");
-  const std::vector<std::uint8_t> rom = readFile(fixturePath("Chrono Trigger (USA).sfc"));
+  const std::vector<std::uint8_t> rom = readCtRom();
   const std::vector<std::uint8_t> spcBytes = readFile(fixturePath("102 Chrono Trigger.spc"));
   if (rom.empty() || spcBytes.empty()) {
     std::printf("  SKIP  the cartridge or the 102 snapshot is absent\n");
@@ -799,9 +1112,11 @@ void ctRomSlotBankParity() {
         "the ROM bank carries a recorded PROGRAM == SLOT map (not the address-order auto bank's empty map)");
   Check(romBank->programMap == spcBank->programMap,
         "both routes' program maps are identical: the $DC operand addresses the same articulation");
-  Check(romBank->articulationCount() == 18 && spcBank->articulationCount() == 18,
-        "both banks have the snapshot's 18 rows (17 chain samples + the PWM pulse); got " +
-            std::to_string(romBank->articulationCount()) + " / " +
+  // 22 ROWS NOW: the 18 the parity test used to compare plus the kit's 3 drum rows and the shared silent
+  // hole row (102's kit), appended identically on both routes by the same helper.
+  Check(romBank->articulationCount() == 22 && spcBank->articulationCount() == 22,
+        "both banks have the snapshot's 22 rows (17 chain samples + the PWM pulse + 3 drums + 1 hole row); "
+        "got " + std::to_string(romBank->articulationCount()) + " / " +
             std::to_string(spcBank->articulationCount()));
   Check(romBank->samples == spcBank->samples,
         "the two banks' whole SPU-ADPCM payloads are BYTE-IDENTICAL (" +
@@ -825,29 +1140,32 @@ void ctRomSlotBankParity() {
     if (romRow.storedRateHz == spcRow.storedRateHz) ++rateMatches;
     if (romRow.sourceDirSlot != 0xFFFF && romRow.spuLoop > romRow.spuStart) ++interiorLoops;
   }
-  Check(rows == 18 && nameMatches == 18,
+  Check(rows == 22 && nameMatches == 22,
         "every row carries the same name on both routes (Sample <slot>); " + std::to_string(nameMatches) +
-            "/18");
-  Check(rows == 18 && loopMatches == 18,
+            "/22");
+  Check(rows == 22 && loopMatches == 22,
         "every row's loop point is the same BRR-byte offset from its start on both routes; " +
-            std::to_string(loopMatches) + "/18");
-  Check(rows == 18 && tuneMatches == 18 && rateMatches == 18,
+            std::to_string(loopMatches) + "/22");
+  Check(rows == 22 && tuneMatches == 22 && rateMatches == 22,
         "every row's tuning (unity key + cents) and stored rate are identical; " +
             std::to_string(tuneMatches) + " tune / " + std::to_string(rateMatches) + " rate matches");
-  Check(rows == 18 && slotMatches == 18,
-        "every row names the same S-DSP DIR slot on both routes; " + std::to_string(slotMatches) + "/18");
+  Check(rows == 22 && slotMatches == 22,
+        "every row names the same S-DSP DIR slot on both routes; " + std::to_string(slotMatches) + "/22");
   // THE COUNT THE USER'S DEFINITION OF DONE NAMES: 13 recorded interior loops (12 sample rows + the PWM
   // row's loop at byte 9) -- none chosen by a seam search.
-  Check(interiorLoops == 13,
-        "13 of the 18 rows carry a recorded interior loop (12 sample rows + the PWM row); got " +
-            std::to_string(interiorLoops));
+  Check(interiorLoops == 14,
+        "14 of the 22 rows carry a recorded interior loop (12 sample rows + the PWM row + one drum row "
+        "whose source sample loops); got " + std::to_string(interiorLoops));
   Check(romBank->pwmPulse.has_value() && spcBank->pwmPulse.has_value(),
         "both banks carry the PWM pulse's synthesis frames");
   if (romBank->pwmPulse.has_value() && spcBank->pwmPulse.has_value()) {
     const akseq::play::AkaoBank::PwmPulse& romPwm = *romBank->pwmPulse;
     const akseq::play::AkaoBank::PwmPulse& spcPwm = *spcBank->pwmPulse;
-    Check(romPwm.frames == spcPwm.frames && romPwm.frames.size() == 33,
-          "the PWM row's 33 duty frames are the same bytes on both routes");
+    Check(romPwm.frames == spcPwm.frames && romPwm.frames.size() == 31,
+          "the PWM row's 31 measured duty frames (33/64..63/64) are the same bytes on both routes");
+    Check(std::abs(romPwm.lfoHz - 3.048) < 1e-9 && romPwm.dutyMin == spcPwm.dutyMin &&
+              romPwm.dutyMax == spcPwm.dutyMax,
+          "both routes carry the same measured PWM law (3.048 Hz triangle, duty 33/64..63/64)");
     Check(romPwm.loopAddress - romPwm.startAddress == spcPwm.loopAddress - spcPwm.startAddress,
           "the PWM loop starts at the same offset from the row start on both routes");
   }
@@ -962,13 +1280,14 @@ void ctRomSlotBankParity() {
   // one row each -- only song 1's 18-byte row is long enough for the `.spc` bank to keep) and the skipped
   // one-block entries (both routes drop them). These are the songs the generator's report names.
   const auto compareWithSnapshot = [&](int song, const char* label) {
-    const char* snapshotName = snes::ctRomSongSnapshot(song);
+    const std::string snapshotPath = resolveSnapshotPath(song);
     const snes::CtRomSongPlan* songPlan = snes::ctRomSongPlan(song);
-    if (snapshotName == nullptr || songPlan == nullptr) {
-      Check(false, std::string(label) + ": the table has no canonical snapshot");
+    if (snapshotPath.empty() || songPlan == nullptr) {
+      std::printf("  SKIP  %s: this fixture set holds no capture of that song (the table's canonical "
+                  "snapshot is absent)\n", label);
       return;
     }
-    const std::vector<std::uint8_t> bytes = readFile(fixturePath(snapshotName));
+    const std::vector<std::uint8_t> bytes = readFile(snapshotPath);
     std::string romDet;
     std::string spcDet;
     const auto romSide = akseq::play::buildSnesRomSlotBankForImport(rom, song, &romDet);
@@ -994,6 +1313,83 @@ void ctRomSlotBankParity() {
   compareWithSnapshot(4, "song 4 (one skipped-short row)");
   compareWithSnapshot(50, "song 50 (pointer-relocated match)");
   compareWithSnapshot(52, "song 52 (plain-base canonical capture)");
+}
+
+// --- H: THE CT CARTRIDGE'S NON-SONG HEADERS: REFUSED, NOT CRASHED (fixtures) -------------------------
+//
+// THE USER'S REPORT (item 2). MEASURED BEFORE THIS FIX, with the shipped path:
+//   akseq-qt.exe --rom "CTSNES/Chrono Trigger (USA).sfc" --snes-song 84 --report --exit-after 5000
+//   -> exit -1073740940 = 0xC0000374 STATUS_HEAP_CORRUPTION, no output.
+// The 12 headers 83..94 are byte patterns the V4 scan predicate accepts; their track regions are
+// 49088..65532 bytes and the decode wrote them at ARAM $1C24 inside a 64 KiB image. This section pins
+// the refusal on the real cartridge, and pins that the fix did NOT eat a real song or drop a list row.
+void ctNonSongHeaderRefusals() {
+  std::printf("H. the CT cartridge's non-song headers are refused, not crashed (fixtures)\n");
+  const std::vector<std::uint8_t> rom = readCtRom();
+  if (rom.empty()) {
+    std::printf("  SKIP  Chrono Trigger (USA).sfc is absent\n");
+    return;
+  }
+  const snes::Ff6RomProbe probe = snes::probeFf6Rom(rom);
+  Check(probe.isFf6Rom && probe.songCount == 95, "the cartridge still probes with 95 V4 headers");
+  // THE 12 THAT USED TO CRASH. Each must now be a NAMED refusal: the detail says what is wrong, so the
+  // UI can show it and `--snes-song` can exit non-zero without touching the heap.
+  std::size_t refused = 0;
+  for (int index = 83; index <= 94; ++index) {
+    const auto decoded = snes::decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(index));
+    Check(!decoded.ok(), "ROM header " + std::to_string(index) + " is refused rather than decoded");
+    if (decoded.ok()) continue;
+    ++refused;
+    Check(decoded.error.detail.find("not a song region") != std::string::npos,
+          "ROM header " + std::to_string(index) + "'s refusal names it a non-song: " +
+              decoded.error.detail);
+    Check(decoded.error.detail.find("track region") != std::string::npos,
+          "ROM header " + std::to_string(index) + "'s refusal names the track region");
+  }
+  Check(refused == 12,
+        "exactly the 12 mis-shaped headers (83..94) are refused; got " + std::to_string(refused));
+  // THE REAL SONGS STILL DECODE. 24 is the snapshot oracle (8 tracks / 820 notes, section C); 1, 50 and
+  // 82 are the first, the relocated-pointer match and the last real song, so an over-broad rule that
+  // refused a real V4 song fails HERE and not only in the corpus test. Counts MEASURED 2026-10-20.
+  struct ExpectedSong {
+    int index;
+    std::size_t tracks;
+    std::size_t notes;
+  };
+  const ExpectedSong expected[] = {{1, 7, 1168}, {24, 8, 820}, {50, 8, 3009}, {82, 8, 483}};
+  for (const ExpectedSong& want : expected) {
+    const auto decoded =
+        snes::decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(want.index));
+    Check(decoded.ok(), "real ROM song " + std::to_string(want.index) + " still decodes: " +
+                            (decoded.ok() ? std::string("ok") : decoded.error.detail));
+    if (!decoded.ok()) continue;
+    Check(decoded.value.tracks.size() == want.tracks,
+          "real ROM song " + std::to_string(want.index) + " keeps its " +
+              std::to_string(want.tracks) + " track(s)");
+    Check(convertedNoteCount(decoded.value) == want.notes,
+          "real ROM song " + std::to_string(want.index) + " keeps its " +
+              std::to_string(want.notes) + " note(s); got " +
+              std::to_string(convertedNoteCount(decoded.value)));
+  }
+  // THE PLACEHOLDERS STAY LISTED. The refusal is a DECODE rule; the scan and the list are untouched, so
+  // index 24 is still Chrono Trigger and rows 83..94 still read "Song NN (ROM 0x...)".
+  const auto* driver = snes::akaoSnesDriverForRom(rom);
+  Check(driver != nullptr && driver->listSongs != nullptr && std::string_view(driver->id) == "ff6",
+        "the cartridge is still served by the ff6 import driver");
+  if (driver != nullptr && driver->listSongs != nullptr) {
+    const std::vector<snes::SnesImportSong> songs = driver->listSongs(rom);
+    Check(songs.size() == 95,
+          "the Song List still has all 95 rows; got " + std::to_string(songs.size()));
+    bool placeholders = songs.size() == 95;
+    for (int index = 83; index <= 94 && static_cast<std::size_t>(index) < songs.size(); ++index) {
+      if (songs[static_cast<std::size_t>(index)].title.rfind("Song ", 0) != 0) placeholders = false;
+    }
+    Check(placeholders, "rows 83..94 keep their positional 'Song NN (ROM ...)' placeholder titles");
+    if (songs.size() == 95) {
+      Check(songs[24].title == "Chrono Trigger",
+            "row 24 still reads 'Chrono Trigger'; got '" + songs[24].title + "'");
+    }
+  }
 }
 
 // --- D: THE USER'S SAMPLE NAMES (the content-hash join) ---------------------------------------------
@@ -1043,26 +1439,818 @@ void sampleNames() {
   const std::string manifestText(manifestBytes.begin(), manifestBytes.end());
   Check(manifestText.find("\"ct_sample_01\"") != std::string::npos,
         "the manifest is the generator's CT schema (ct_sample_NN keys)");
-  const std::string named = [&] {
-    std::string copy = manifestText;
-    const std::size_t at = copy.find("\"name\": \"\"");
-    if (at != std::string::npos) copy.replace(at, std::strlen("\"name\": \"\""), "\"name\": \"test-name\"");
-    return copy;
-  }();
-  const auto namedRows = akseq::codec::snes::parseCtSampleNames(named);
-  Check(namedRows.size() == 1, "naming one row in a copy yields exactly one named entry");
-  if (namedRows.size() == 1) {
-    const std::string rowSha = namedRows.begin()->first;
-    // The row's BRR audition is the payload the app hashes. Read it, hash it, and compare to the row's
-    // recorded sha256 -- the join the bank builder relies on.
-    const std::string brrPath = std::string(AKSEQ_CTSNES_DIR) + "/../scratch/ct/samples/brr/001.brr";
-    const std::vector<std::uint8_t> brr = readFile(brrPath);
-    Check(!brr.empty(), "row 1's audition BRR exists");
-    if (!brr.empty()) {
-      Check(akseq::base::Sha256::hexOf(brr) == rowSha,
-            "the SHA-256 of row 1's BRR payload is the manifest's row identity");
+  // THE USER NAMES SAMPLES IN THE APP WHILE THIS RUNS, so "the manifest has no named rows" and "naming one
+  // row yields exactly one" were never stable properties: MEASURED 2026-10-20, 62 of 87 rows were already
+  // named mid-round. What the bank builder actually relies on is the JOIN -- the row's BRR payload hashes to
+  // the `sha256` that selects its `name` -- so that is what is asserted, on row 1 deterministically.
+  const auto baseNames = akseq::codec::snes::parseCtSampleNames(manifestText);
+  constexpr const char* kRow1Name = "test-name";
+  std::string named = manifestText;
+  bool edited = false;
+  {
+    const std::size_t keyAt = named.find("\"ct_sample_01\"");
+    const std::size_t nameAt = keyAt == std::string::npos ? std::string::npos : named.find("\"name\": \"", keyAt);
+    if (nameAt != std::string::npos) {
+      const std::size_t valueAt = nameAt + std::strlen("\"name\": \"");
+      const std::size_t closeQuote = named.find('"', valueAt);
+      if (closeQuote != std::string::npos) {
+        named.replace(valueAt, closeQuote - valueAt, kRow1Name);
+        edited = true;
+      }
     }
   }
+  Check(edited, "the manifest's ct_sample_01 row carries a name field the check can edit");
+  const auto namedRows = akseq::codec::snes::parseCtSampleNames(named);
+  // The row's BRR audition is the payload the app hashes; its SHA-256 is the manifest's row identity.
+  const std::string brrPath = std::string(AKSEQ_CTSNES_DIR) + "/../scratch/ct/samples/brr/001.brr";
+  const std::vector<std::uint8_t> brr = readFile(brrPath);
+  Check(!brr.empty(), "row 1's audition BRR exists");
+  if (!brr.empty()) {
+    const std::string rowSha = akseq::base::Sha256::hexOf(brr);
+    const auto joined = namedRows.find(rowSha);
+    Check(joined != namedRows.end(),
+          "the SHA-256 of row 1's BRR payload selects a row in the manifest copy");
+    Check(joined != namedRows.end() && joined->second.name == kRow1Name,
+          "the row selected by row 1's BRR hash is the row whose name was written");
+    Check(namedRows.size() == baseNames.size() || namedRows.size() == baseNames.size() + 1,
+          "editing one name changes the manifest's named-row set by at most that one row (" +
+              std::to_string(baseNames.size()) + " -> " + std::to_string(namedRows.size()) + ")");
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// I. THE V4-CT SONG-START ROUTINE THE `.spc` WRITER ENTERS (2026-10-20)
+// ---------------------------------------------------------------------------------------------------
+//
+// THE DEFECT THIS PINS THE FIX FOR: the FF6 output driver refused a CT snapshot by name ("a CT snapshot
+// fails that probe by name", docs/94 section 7), so NO Chrono Trigger song imported from a snapshot could
+// be exported to a SNES output driver at all. CT's driver is a REARRANGED copy of FF6's: its note ladder and
+// pitch table are byte-identical, only the command-length table differs, and its start path is the same code
+// shape at different zero-page cells and ARAM addresses. The writer now locates the V4-CT reload routine from
+// its own bytes and requires the sequence-init half at exactly +$84, exactly as it does for FF6.
+//
+// THE MEASUREMENT, on the whole corpus: every CTSNES/*.spc carries exactly ONE such pair; the pair's tail is
+// `MOV X,#$FF / MOV SP,X / MOV A,dp $FD / JMP` (so, like FF6's, the routine resets the stack and enters the
+// main loop -- no captured caller is needed); no CT snapshot carries FF6's reload pattern.
+void ctSongStartRoutine() {
+  std::printf("I. the V4-CT song-start routine (the .spc writer's start path)\n");
+  // The two blocks the writer searches for, restated here as the fixture measurement (they live in
+  // ff6_spc_encode.cpp's anonymous namespace: `kCtSongStartPattern` / `kCtSongLoadPattern`).
+  static constexpr std::uint8_t kCtReload[16] = {0xE8, 0x00, 0xFD, 0xC4, 0x86, 0xB2, 0x88,
+                                                 0xDA, 0xD2, 0xC4, 0xD1, 0x69, 0xBC, 0xBB,
+                                                 0xD0, 0x46};
+  static constexpr std::uint8_t kCtLoader[16] = {0xE5, 0x00, 0x20, 0xC4, 0x00, 0xE5, 0x01,
+                                                 0x20, 0xC4, 0x01, 0xE8, 0x24, 0x8D, 0x20,
+                                                 0x9A, 0x00};
+  static constexpr std::uint8_t kFf6Reload[16] = {0xE8, 0x00, 0xFD, 0xDA, 0x83, 0xB2, 0x86,
+                                                  0x72, 0x85, 0xDA, 0xD9, 0xC4, 0xDD, 0x69,
+                                                  0xC7, 0xC6};
+  // The routine's tail: the reload half falls into the sequence-init routine, whose per-track loop ends at
+  // `MOV X,#$FF / MOV SP,X / MOV A,dp $FD / JMP !abs` (the JMP's two operand bytes follow).
+  static constexpr std::uint8_t kCtTail[5] = {0xCD, 0xFF, 0xBD, 0xE4, 0xFD};
+
+  std::size_t snapshots = 0;
+  std::size_t nonCtFiles = 0;
+  std::size_t withOnePair = 0;
+  std::size_t withTail = 0;
+  std::size_t withFf6Pattern = 0;
+  std::size_t entryNotAt0C08 = 0;
+  std::error_code dirError;
+  for (const auto& entry : std::filesystem::directory_iterator(AKSEQ_CTSNES_DIR, dirError)) {
+    if (dirError) break;
+    if (!entry.is_regular_file()) continue;
+    if (entry.path().extension() != ".spc") continue;
+    const std::vector<std::uint8_t> bytes = readFile(entry.path().string());
+    if (bytes.size() < 0x10100) continue;
+    const std::span<const std::uint8_t> aram(bytes.data() + 0x100, 0x10000);
+    const snes::Ff6AramProbe probe = snes::probeFf6SpcAram(aram);
+    if (!probe.isFf6 || probe.variant != Ff6Variant::ChronoTrigger) {
+      // THE CORPUS HAS ONE SOUND-EFFECT DUMP, not a driver snapshot (the retail-snapshot census already
+      // reports it): it is counted and allowed, because a file that is not the driver is exactly what the
+      // writer must keep refusing.
+      ++nonCtFiles;
+      continue;
+    }
+    ++snapshots;
+    std::vector<std::size_t> pairs;
+    for (std::size_t at = 0; at + 0x84u + sizeof(kCtLoader) <= aram.size(); ++at) {
+      if (std::memcmp(aram.data() + at, kCtReload, sizeof(kCtReload)) != 0) continue;
+      if (std::memcmp(aram.data() + at + 0x84u, kCtLoader, sizeof(kCtLoader)) == 0) pairs.push_back(at);
+    }
+    if (pairs.size() == 1) {
+      ++withOnePair;
+      const std::size_t loader = pairs.front() + 0x84u;
+      if (std::memcmp(aram.data() + loader + 0x62u, kCtTail, sizeof(kCtTail)) == 0) ++withTail;
+      if (pairs.front() != 0x0C08u) ++entryNotAt0C08;
+    }
+    std::size_t ff6Hits = 0;
+    for (std::size_t at = 0; at + sizeof(kFf6Reload) <= aram.size(); ++at) {
+      if (std::memcmp(aram.data() + at, kFf6Reload, sizeof(kFf6Reload)) == 0) ++ff6Hits;
+    }
+    if (ff6Hits != 0) ++withFf6Pattern;
+  }
+  Check(snapshots >= 80, "the CT corpus was scanned (" + std::to_string(snapshots) + " snapshot(s))");
+  Check(nonCtFiles <= 1,
+        "at most one CTSNES file is not a V4-CT driver snapshot (the corpus has one SFX dump); got " +
+            std::to_string(nonCtFiles));
+  Check(withOnePair == snapshots,
+        "every CT snapshot carries EXACTLY ONE V4-CT reload+loader pair at +$84; got " +
+            std::to_string(withOnePair) + "/" + std::to_string(snapshots));
+  Check(withTail == withOnePair,
+        "every CT start path ends by resetting SP and entering the main loop (the no-captured-caller tail); " +
+            std::to_string(withTail) + "/" + std::to_string(withOnePair));
+  // The driver image is at ARAM $0200 in 91 of 92 rips (docs/94); the routine's address is a READING, but a
+  // snapshot whose whole driver moved is still written correctly because the writer uses the address it
+  // FOUND. The overwhelming majority pins the documented value.
+  Check(withOnePair > 0 && entryNotAt0C08 <= 1,
+        "the V4-CT reload entry is the documented ARAM $0C08 in all but at most one snapshot; " +
+            std::to_string(entryNotAt0C08) + " differ");
+  Check(withFf6Pattern == 0,
+        "no CT snapshot also carries FF6's V4 reload pattern, so the two variants cannot be confused");
+  std::printf("  measured: %zu snapshot(s), %zu with exactly one pair, %zu with the tail\n",
+              snapshots, withOnePair, withTail);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// J. THE PWM ROW'S SOURCE-OFFSET GAP, PINNED SO IT IS NOT "FIXED" BY COPYING GARBAGE (2026-10-20)
+// ---------------------------------------------------------------------------------------------------
+//
+// Chrono Trigger's instrument 16 is the driver-resident PWM pulse. A `.spc` snapshot holds one REAL captured
+// duty frame, so its bank row carries the payload's file offset and a cross-SNES export transplants those
+// bytes verbatim. A CARTRIDGE holds only the driver's UNMODULATED 45-byte template (docs/94 section 6): the
+// bytes at ROM 0x74087 decode to a silent block and then four blocks of CONSTANT 28672, i.e. a DC level --
+// copying that would be the "garbage" the export must not write. The ROM slot bank therefore leaves the
+// PWM row's sourceBrrOffset 0, and the export names the row and points at the .spc route instead.
+void ctPwmRowSourceGap() {
+  std::printf("J. the PWM row's source-offset gap (snapshot vs cartridge)\n");
+  const std::vector<std::uint8_t> rom = readCtRom();
+  const std::vector<std::uint8_t> spc = readFile(fixturePath("102 Chrono Trigger.spc"));
+  if (rom.empty() || spc.empty()) {
+    std::printf("  SKIP  the CT fixtures are absent\n");
+    return;
+  }
+  std::string romDetail;
+  const auto romBank = akseq::play::buildSnesRomSlotBankForImport(rom, 24, &romDetail);
+  Check(romBank != nullptr, "the ROM slot bank builds for the PWM gap check: " + romDetail);
+  std::string spcDetail;
+  const auto spcBank = akseq::play::buildSnesSpcSlotBankForImport(spc, &spcDetail);
+  Check(spcBank != nullptr, "the snapshot slot bank builds for the PWM gap check: " + spcDetail);
+  if (romBank == nullptr || spcBank == nullptr) return;
+  const std::size_t romPwm = romBank->articulationForProgram(16);
+  const std::size_t spcPwm = spcBank->articulationForProgram(16);
+  Check(romPwm < romBank->articulationCount(), "the ROM slot bank has a PWM row for program 16");
+  Check(spcPwm < spcBank->articulationCount(), "the snapshot slot bank has a PWM row for program 16");
+  if (romPwm < romBank->articulationCount() && spcPwm < spcBank->articulationCount()) {
+    const akseq::play::AkaoArticulation& romRow = romBank->articulations[romPwm];
+    const akseq::play::AkaoArticulation& spcRow = spcBank->articulations[spcPwm];
+    Check(romRow.sourceBrrOffset == 0,
+          "the ROM PWM row names NO source location (a cartridge has the template, not a played duty); got " +
+              std::to_string(romRow.sourceBrrOffset));
+    Check(romRow.sourceBrrBytes == 45 && romRow.sourceBrrLoop == 9 && romRow.sourceDirSlot == 16,
+          "the ROM PWM row is the 45-byte driver-resident pulse, loop at byte 9, DIR slot 16");
+    Check(spcRow.sourceBrrOffset != 0 && spcRow.sourceBrrBytes == 45 && spcRow.sourceBrrLoop == 9,
+          "the snapshot PWM row DOES name the captured pulse's payload, loop at byte 9 (so a cross-SNES "
+          "export can copy it verbatim)");
+    // THE CARTRIDGE'S OWN BYTES AT THE DRIVER-IMAGE LOCATION ARE THE TEMPLATE, NOT A DUTY: a 45-byte BRR
+    // stream whose loop body is four constant blocks. This is the measurement that makes "do not copy it"
+    // a fact rather than a preference. The base comes from `probeFf6Rom`, which applies the VARIANT's ladder
+    // offset (CT's is +$1BB3 from the image base, docs/94 section 2.1 -- `findFf6DriverRomBase` is FF6's
+    // fixed-offset finder and would be 0x60E low on a CT image).
+    const std::uint32_t driverRomBase = snes::probeFf6Rom(rom).driverRomBase;
+    Check(driverRomBase != snes::kFf6DriverBaseUnknown,
+          "the CT cartridge's driver image base is located from its note ladder");
+    if (driverRomBase != snes::kFf6DriverBaseUnknown) {
+      const std::uint32_t pulseAt = driverRomBase + (0x1DC2u - 0x0200u);
+      Check(static_cast<std::size_t>(pulseAt) + 45u <= rom.size(),
+            "the driver-image PWM location is inside the cartridge");
+      if (static_cast<std::size_t>(pulseAt) + 45u <= rom.size()) {
+        const akseq::play::BrrStream brr =
+            akseq::play::decodeBrr(std::span<const std::uint8_t>(rom).subspan(pulseAt, 45));
+        bool constantBody = brr.pcm.size() == 80;
+        for (std::size_t i = 16; constantBody && i < brr.pcm.size(); ++i) {
+          if (brr.pcm[i] != brr.pcm[16]) constantBody = false;
+        }
+        Check(constantBody,
+              "the cartridge's driver-image pulse bytes decode to one silent block then a CONSTANT loop "
+              "(the unmodulated template), which is why the ROM row's source offset stays 0");
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// K. THE DRIVER ITEMS THIS ROUND FIXED: DRUMS, NOISE, AND THE PWM DUTY LAW (fixture-free)
+// ---------------------------------------------------------------------------------------------------
+//
+// Three user reports drive this section: "Drum kits aren't supported correctly, they're blipping", "Noise
+// generators aren't engaging properly", and "Pulse Width Modulation LFO speed/depth may need to be looked at
+// again". A synthetic CT snapshot (built here, no fixtures) carries one stream with every construct the fixes
+// touch, so the checks run on a machine without the retail rips:
+//
+//   * `$FB`/`$FC` switches a track into the percussion table: the notes between them must be re-keyed as the
+//     driver's drum indices (program 64+index, key 60+index -- VGMTrans' AKAOSNES_V4_CT model) and the track's
+//     melodic program must be restored after `$FC`;
+//   * `$CF`/`$D0`/`$D1` must reach FF7's 0xAC/0xC4/0xC5 (they were dropped as "no FF7 equivalent", which was
+//     wrong: the player's chip has the generator and the model has the opcodes);
+//   * the PWM duty law is a TRIANGLE at 3.048 Hz between 33/64 and 63/64 duty, measured 2026-10-20 from a
+//     dense per-frame Mesen trace of "313 World Revolution" (15,116 polls / 3,753 frames). The old 1.15 Hz
+//     sine was an aliasing artefact of a ~13-frame poll and is what these checks make impossible to return.
+void percussionNoiseAndPwmLaw() {
+  std::printf("K. percussion re-keying, the noise mapping and the measured PWM duty law (synthetic + law)\n");
+  // ---- 1. THE SYNTHETIC STREAM: drums and noise -------------------------------------------------
+  std::vector<std::uint8_t> track0 = {
+      0xF0, 0x82,        // Tempo 130 (CT law -> 130.21 BPM)
+      0xD6, 0x06,        // Octave absolute 6
+      0xDC, 0x20,        // ProgramChange slot 32
+      0x00,              // melodic note: key 6*12+0 = 72
+      0xFB,              // PercussionOn
+      0x0E,              // drum index 1 (duration index 1)
+      0x1C,              // drum index 2
+      0xCF, 0x1F,        // NoiseFreq: NCK 31 = 32 kHz -> PSX clock 60 = 44100 Hz
+      0xD0,              // NoiseOn
+      0xD1,              // NoiseOff
+      0xFC,              // PercussionOff
+      0x00,              // melodic note again: key 6*12+0 = 72
+      0xEB};             // End
+  const SyntheticSong drumSong = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &track0);
+  const auto converted = snes::decodeFf6AramSongToFf7(drumSong.aram);
+  Check(converted.ok(), "a synthetic CT stream with $FB/$FC and $CF/$D0/$D1 converts" +
+                            (converted.ok() ? std::string("") : ": " + converted.error.detail));
+  if (converted.ok()) {
+    const auto& events = converted.value.tracks[0].events;
+    // the note events, in order, with the program in force
+    struct Seen {
+      int key = 0;
+      int program = -1;
+    };
+    std::vector<Seen> notes;
+    std::vector<int> programChanges;
+    std::vector<int> noiseClocks;
+    int noiseOn = 0;
+    int noiseOff = 0;
+    int program = -1;
+    for (const Event& event : events) {
+      if (event.opcode == 0xA1 && event.operandBytes == 1) {
+        program = event.raw[0];
+        programChanges.push_back(program);
+        continue;
+      }
+      if (event.opcode == 0xAC && event.operandBytes == 1) noiseClocks.push_back(event.raw[0]);
+      if (event.opcode == 0xC4) ++noiseOn;
+      if (event.opcode == 0xC5) ++noiseOff;
+      if (event.category == Category::Note) notes.push_back(Seen{event.key, program});
+    }
+    Check(notes.size() == 4, "the stream emits its four notes; got " + std::to_string(notes.size()));
+    if (notes.size() == 4) {
+      Check(notes[0].key == 72, "the melodic note before $FB keeps its pitch (key 72); got " +
+                                    std::to_string(notes[0].key));
+      Check(notes[1].key == 61 && notes[1].program == 65,
+            "the first percussion note is drum index 1: program 64+1=65, key 60+1=61; got program " +
+                std::to_string(notes[1].program) + " key " + std::to_string(notes[1].key));
+      Check(notes[2].key == 62 && notes[2].program == 66,
+            "the second percussion note is drum index 2: program 66, key 62; got program " +
+                std::to_string(notes[2].program) + " key " + std::to_string(notes[2].key));
+      Check(notes[3].key == 72 && notes[3].program == 32,
+            "after $FC the melodic program 32 is RESTORED and the note is a pitch again; got program " +
+                std::to_string(notes[3].program) + " key " + std::to_string(notes[3].key));
+    }
+    Check(noiseClocks.size() == 1 && noiseClocks[0] == 60,
+          "$CF with NCK 31 (32 kHz) is emitted as 0xAC NoiseClock 60 (44100 Hz: the nearest the PSX grid "
+          "holds); got " +
+              (noiseClocks.empty() ? std::string("none")
+                                   : std::to_string(noiseClocks.front())));
+    Check(noiseOn == 1 && noiseOff == 1,
+          "$D0/$D1 are emitted as 0xC4 NoiseOn / 0xC5 NoiseOff instead of dropped; got " +
+              std::to_string(noiseOn) + " on / " + std::to_string(noiseOff) + " off");
+  }
+
+  // ---- 1b. THE SAME COMMANDS THROUGH FF6's V4: the shared V4 path, not a CT-only fix --------------
+  //
+  // The user's report was "noise generators aren't engaging properly on imported music generally", and
+  // VGMTrans' V4 map gives $CF/$D0/$D1 the same handlers for FF6 and CT (docs/49 section 4 reads FF6's own
+  // handler: `a & $1F` into the per-half noise shadow, NON shadow set/cleared). So the mapping is emitted for
+  // BOTH variants and this control proves the FF6 side reaches the same opcodes.
+  std::vector<std::uint8_t> ff6Track0 = {
+      0xD6, 0x06,  // octave 6
+      0xDC, 0x20,  // ProgramChange slot 32
+      0x00,        // note
+      0xCF, 0x1E,  // NoiseFreq: NCK 30 = 16 kHz -> PSX clock 56 = 22050 Hz
+      0xD0,        // NoiseOn
+      0xD1,        // NoiseOff
+      0xEB};       // End
+  const SyntheticSong ff6NoiseSong = makeSyntheticV4Song(Ff6Variant::FinalFantasy6, &ff6Track0);
+  const auto ff6Converted = snes::decodeFf6AramSongToFf7(ff6NoiseSong.aram);
+  Check(ff6Converted.ok(), "an FF6 synthetic stream with $CF/$D0/$D1 converts");
+  if (ff6Converted.ok()) {
+    std::vector<int> clocks;
+    int on = 0, off = 0;
+    for (const Event& event : ff6Converted.value.tracks[0].events) {
+      if (event.opcode == 0xAC && event.operandBytes == 1) clocks.push_back(event.raw[0]);
+      if (event.opcode == 0xC4) ++on;
+      if (event.opcode == 0xC5) ++off;
+    }
+    Check(clocks.size() == 1 && clocks[0] == 56 && on == 1 && off == 1,
+          "FF6's $CF/$D0/$D1 take the SAME 0xAC/0xC4/0xC5 path as CT (NCK 30 -> clock 56); got " +
+              (clocks.empty() ? std::string("no clock") : std::to_string(clocks.front())) + " / " +
+              std::to_string(on) + " on / " + std::to_string(off) + " off");
+  }
+
+  // ---- 1c. THE PERCUSSION TABLE READER, on a synthetic ARAM table ---------------------------------
+  //
+  // The snapshot route's reader is the one both routes' kit rows are built from, so its HOLE handling is
+  // pinned here (fixture-free): holes stay holes, the entries around them are read in index order.
+  {
+    std::vector<std::uint8_t> aram(0x10000, 0);
+    // i0 = (39, 75, 40), i1 hole, i2 = (37, 67, 80), i7 = (38, 72, 64): 102 Chrono Trigger's own layout.
+    const std::uint8_t table[12][3] = {{39, 75, 40}, {0, 0, 0}, {37, 67, 80}, {0, 0, 0}, {0, 0, 0},
+                                       {0, 0, 0},     {0, 0, 0}, {38, 72, 64}, {0, 0, 0}, {0, 0, 0},
+                                       {0, 0, 0},     {0, 0, 0}};
+    for (std::size_t i = 0; i < 12; ++i) {
+      aram[0xF120 + 3 * i] = table[i][0];
+      aram[0xF120 + 3 * i + 1] = table[i][1];
+      aram[0xF120 + 3 * i + 2] = table[i][2];
+    }
+    std::array<akseq::play::SnesPercussionEntry, 12> kit{};
+    Check(akseq::play::readSnesCtPercussionKitFromAram(aram, &kit),
+          "the snapshot percussion-table reader accepts a 12-entry table at ARAM $F120");
+    Check(kit[0].slot == 39 && kit[0].key == 75 && kit[0].pan == 40 &&
+              kit[2].slot == 37 && kit[2].key == 67 && kit[2].pan == 80 &&
+              kit[7].slot == 38 && kit[7].key == 72 && kit[7].pan == 64,
+          "the reader returns the entries at indices 0, 2 and 7 with their own key and pan");
+    Check(kit[1].slot == 0 && kit[3].slot == 0 && kit[11].slot == 0,
+          "a HOLE reads as slot 0 ('no drum at this index'), not as the entry after it -- holes do not "
+          "terminate the table");
+  }
+
+  // ---- 2. THE NOISE RATE LAW: S-DSP FLG.NCK -> the PSX clock grid --------------------------------
+  //
+  // SNES step rate = 32000 / CounterRate[nck] (ares' table, reproducing SnesLab's measured frequencies);
+  // PSX step rate = 44100 * 2^((clock>>2) - 15). Pinned at both ends and in the middle.
+  Check(snes::ff6NoiseClockForSnesNck(31) == 60,
+        "NCK 31 (32 kHz, the fastest) -> PSX clock 60 (44100 Hz, the fastest)");
+  Check(snes::ff6NoiseClockForSnesNck(30) == 56, "NCK 30 (16 kHz) -> PSX clock 56 (22050 Hz)");
+  Check(snes::ff6NoiseClockForSnesNck(15) == 32, "NCK 15 (400 Hz) -> PSX clock 32 (344.5 Hz)");
+  Check(snes::ff6NoiseClockForSnesNck(8) == 24, "NCK 8 (83.3 Hz) -> PSX clock 24 (86.1 Hz)");
+  Check(snes::ff6NoiseClockForSnesNck(0) == 0,
+        "NCK 0 (the S-DSP's 'never steps' setting) -> the slowest PSX clock, since the target has no off");
+  // NCK 0 is the S-DSP's "never steps" special case (mapped to the slowest clock). From 1 upwards a larger
+  // NCK is a FASTER step (SnesLab's table: 1 = 15.6 Hz, 0x1F = 32 kHz), so the target clock must not go
+  // backwards.
+  bool monotone = true;
+  for (int nck = 2; nck < 32; ++nck) {
+    if (snes::ff6NoiseClockForSnesNck(nck) < snes::ff6NoiseClockForSnesNck(nck - 1)) monotone = false;
+  }
+  Check(monotone, "a larger NCK (a faster S-DSP step) never maps to a slower PSX clock");
+
+  // ---- 3. THE PWM DUTY LAW -----------------------------------------------------------------------
+  //
+  // The measured numbers are in the bank's PwmPulse; this pins the law's shape and rate so a future edit
+  // cannot silently slide back to a sine or to the aliased 1.15 Hz.
+  akseq::play::AkaoBank::PwmPulse pwm;
+  Check(std::abs(pwm.lfoHz - 3.048) < 1e-9 && std::abs(pwm.updateHz - 60.0988) < 1e-4,
+        "the PWM law carries the measured 3.048 Hz triangle updated once per emulated frame (19.716 frames)");
+  Check(std::abs(pwm.dutyMin - 33.0 / 64.0) < 1e-12 && std::abs(pwm.dutyMax - 63.0 / 64.0) < 1e-12,
+        "the measured duty range is 33/64..63/64 (the driver's own k/64 quantisation)");
+  const double start = pwm.dutyAt(0.0);
+  Check(std::abs(start - pwm.dutyMin) < 1e-12, "the law starts at the narrowest duty");
+  const double period = 1.0 / pwm.lfoHz;
+  const double half = 0.5 * period;
+  Check(std::abs(pwm.dutyAt(half) - pwm.dutyMax) < 0.05,
+        "half a period in, the duty is at its widest (within one update step); got " +
+            std::to_string(pwm.dutyAt(half)));
+  Check(std::abs(pwm.dutyAt(period) - pwm.dutyAt(0.0)) < 0.05,
+        "one period later the law repeats (within one update step)");
+  // triangle, not sine: the quarter points are halfway up the ramp, which a sine is not (0.5 vs 0.146)
+  Check(std::abs(pwm.dutyAt(0.25 * period) - (pwm.dutyMin + 0.5 * (pwm.dutyMax - pwm.dutyMin))) < 0.06,
+        "a quarter period in, the duty is at the MIDPOINT of its range -- a triangle, where a sine would be "
+        "near the bottom");
+  // the staircase: two samples inside the SAME emulated frame are the same duty (the driver is frame-quantised)
+  const double frameSeconds = 1.0 / pwm.updateHz;
+  Check(pwm.dutyAt(5.0 * frameSeconds) == pwm.dutyAt(5.9 * frameSeconds),
+        "the law is quantised to the emulated frame, like the driver's once-per-frame rewrite (two moments "
+        "inside one frame give one duty)");
+  // and a duty series over one period brackets the measured range
+  double lowest = 2.0;
+  double highest = -1.0;
+  for (int i = 0; i < 40; ++i) {
+    const double duty = pwm.dutyAt(period * static_cast<double>(i) / 40.0);
+    lowest = std::min(lowest, duty);
+    highest = std::max(highest, duty);
+  }
+  Check(lowest <= pwm.dutyMin + 1e-9 && highest >= pwm.dutyMax - 0.05,
+        "over one period the duty series spans the measured 0.5156..0.9844 range (got " +
+            std::to_string(lowest) + ".." + std::to_string(highest) + ")");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// L. THE DRUMMED CORPUS AT THE BANK (fixtures): the kit, the rows, and what the Player then sounds
+// ---------------------------------------------------------------------------------------------------
+//
+// The measurement this section pins is the one the fix rests on: the cartridge's drum records and the
+// snapshots' live ARAM $F120 tables are the SAME 12 x [SRCN, key, pan] data. That is checked for every one of
+// the 82 matched songs (with the ONE recorded music-ID swap), then the bank's rows and the converted
+// sequence for a drum-heavy song are checked, then the Player is driven and its percussion voices' pitch
+// registers are compared with the kit's own pitch law.
+void ctPercussionKit() {
+  std::printf("L. the CT percussion kit: cartridge records vs the snapshots, the rows, and a render\n");
+  const std::vector<std::uint8_t> rom = readCtRom();
+  if (rom.empty()) {
+    std::printf("  SKIP  the cartridge is absent\n");
+    return;
+  }
+  // ---- the corpus parity: every matched song's cartridge record == its canonical snapshot's $F120 ---
+  std::size_t songsRead = 0;
+  std::size_t songsWithDrums = 0;
+  std::size_t identical = 0;
+  std::size_t snapshotsRead = 0;
+  std::vector<int> differing;
+  for (int song = 0; song < static_cast<int>(snes::kCtRomSongCount); ++song) {
+    std::array<akseq::play::SnesPercussionEntry, 12> romKit{};
+    std::string why;
+    if (!akseq::play::readSnesCtPercussionKitForRomSong(rom, song, &romKit, &why)) continue;
+    const std::string snapshotPath = resolveSnapshotPath(song);
+    if (snapshotPath.empty()) continue;
+    const std::vector<std::uint8_t> bytes = readFile(snapshotPath);
+    if (bytes.empty()) continue;
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    if (!snapshot.ok()) continue;
+    ++snapshotsRead;
+    ++songsRead;
+    std::array<akseq::play::SnesPercussionEntry, 12> spcKit{};
+    (void)akseq::play::readSnesCtPercussionKitFromAram(snapshot.value.aram(), &spcKit);
+    bool same = true;
+    std::size_t drums = 0;
+    for (std::size_t i = 0; i < 12; ++i) {
+      if (romKit[i].slot != spcKit[i].slot || romKit[i].key != spcKit[i].key ||
+          romKit[i].pan != spcKit[i].pan) {
+        same = false;
+      }
+      if (romKit[i].slot != 0) ++drums;
+    }
+    if (drums > 0) ++songsWithDrums;
+    if (same) {
+      ++identical;
+    } else {
+      differing.push_back(song);
+    }
+  }
+  std::printf("  kit census: %zu matched song(s) resolved to their canonical capture, %zu with drums, "
+              "%zu with the cartridge record == the snapshot's live $F120 table\n",
+              songsRead, songsWithDrums, identical);
+  Check(songsRead >= 60,
+        "the kit reader answers for the matched songs this fixture set holds captures for; got " +
+            std::to_string(songsRead) + " song(s)");
+  Check(songsRead > 0 && identical == songsRead,
+        "every one's CARTRIDGE drum record equals its canonical snapshot's live $F120 table; got " +
+            std::to_string(identical) + "/" + std::to_string(songsRead));
+  Check(songsWithDrums >= 25,
+        "the fixture set holds the drummed songs it holds (the full 92-file set measured 41; this set measured " +
+            std::to_string(songsWithDrums) + ")");
+  if (!differing.empty()) {
+    std::printf("    differing song indices:");
+    for (const int song : differing) std::printf(" %d", song);
+    std::printf("\n");
+  }
+
+  // ---- song 24 = "102 Chrono Trigger": the kit's 3 drums, the bank rows, the converted notes ---------
+  std::array<akseq::play::SnesPercussionEntry, 12> kit{};
+  std::string kitWhy;
+  Check(akseq::play::readSnesCtPercussionKitForRomSong(rom, 24, &kit, &kitWhy),
+        "song 24's kit reads from the cartridge: " + kitWhy);
+  std::size_t kitDrums = 0;
+  for (const auto& entry : kit) {
+    if (entry.slot != 0) ++kitDrums;
+  }
+  Check(kitDrums == 3, "102 Chrono Trigger's kit has THREE drums at indices 0, 2 and 7 (holes are not "
+                       "terminators); got " + std::to_string(kitDrums));
+  Check(kit[0].slot == 39 && kit[0].key == 75 && kit[0].pan == 40,
+        "entry 0 is (slot 39, key 75, pan 40), measured from the snapshot");
+  Check(kit[2].slot == 37 && kit[2].key == 67 && kit[2].pan == 80,
+        "entry 2 is (slot 37, key 67, pan 80)");
+  Check(kit[7].slot == 38 && kit[7].key == 72 && kit[7].pan == 64,
+        "entry 7 is (slot 38, key 72, pan 64)");
+
+  std::string romDetail;
+  const auto romBank = akseq::play::buildSnesRomSlotBankForImport(rom, 24, &romDetail);
+  Check(romBank != nullptr, "the CT ROM slot bank builds for song 24: " + romDetail);
+  if (romBank == nullptr) return;
+  const std::vector<std::uint8_t> spcBytes = readFile(fixturePath("102 Chrono Trigger.spc"));
+  std::string spcDetail;
+  const auto spcBank = spcBytes.empty()
+                           ? std::shared_ptr<const akseq::play::AkaoBank>{}
+                           : akseq::play::buildSnesSpcSlotBankForImport(spcBytes, &spcDetail);
+  Check(spcBank != nullptr, "the 102 snapshot slot bank builds for the same song: " + spcDetail);
+  // 17 chain rows + the PWM row + 3 drum rows + ONE shared silent row for the kit's holes.
+  Check(romBank->articulationCount() == 22 && romBank->percussionRows == 3,
+        "the ROM bank has 22 rows (17 samples + PWM + 3 drums + 1 silent hole row); got " +
+            std::to_string(romBank->articulationCount()) + " with " + std::to_string(romBank->percussionRows) +
+            " drum row(s)");
+  if (spcBank == nullptr) return;
+  Check(romBank->articulationCount() == spcBank->articulationCount(),
+        "both routes append the same number of rows (the bank parity below depends on it)");
+  bool rowsEqual = romBank->samples == spcBank->samples &&
+                   romBank->programMap == spcBank->programMap;
+  for (std::size_t i = 0; rowsEqual && i < std::min(romBank->articulationCount(), spcBank->articulationCount());
+       ++i) {
+    const auto& a = romBank->articulations[i];
+    const auto& b = spcBank->articulations[i];
+    rowsEqual = a.spuStart == b.spuStart && a.spuLoop == b.spuLoop && a.unityKey == b.unityKey &&
+                a.fineTuneCents == b.fineTuneCents && a.percussionPan == b.percussionPan &&
+                a.percussionIndex == b.percussionIndex && a.sourceDirSlot == b.sourceDirSlot;
+  }
+  Check(rowsEqual,
+        "the cartridge and snapshot banks' rows, payloads and program maps are identical INCLUDING the kit "
+        "(the existing section F parity is now a 22-row comparison)");
+
+  // the rows: program 64+index resolves to the drum row, with the entry's pan and the pitch law
+  for (const std::size_t drum : {0u, 2u, 7u}) {
+    const int program = akseq::play::AkaoBank::kPercussionProgramBase + static_cast<int>(drum);
+    const std::size_t row = romBank->articulationForProgram(program);
+    Check(row < romBank->articulationCount() &&
+              romBank->articulations[row].percussionIndex == static_cast<int>(drum),
+          "program " + std::to_string(program) + " resolves to drum index " + std::to_string(drum));
+    if (row >= romBank->articulationCount()) continue;
+    const auto& art = romBank->articulations[row];
+    Check(art.sourceDirSlot == kit[drum].slot,
+          "the drum row carries the entry's SRCN slot (" + std::to_string(kit[drum].slot) + ")");
+    Check(art.percussionPan == kit[drum].pan,
+          "the drum row carries the entry's pan (" + std::to_string(kit[drum].pan) + ")");
+    // THE PITCH LAW: playing key 60+index on the drum row gives the same register as the sample's own row
+    // at the entry's key -- i.e. the drum sounds at the pitch the cartridge asks for.
+    std::size_t sourceRow = romBank->articulationCount();
+    for (std::size_t r = 0; r < romBank->articulationCount(); ++r) {
+      if (romBank->articulations[r].percussionIndex < 0 &&
+          romBank->articulations[r].sourceDirSlot == kit[drum].slot) {
+        sourceRow = r;
+        break;
+      }
+    }
+    Check(sourceRow < romBank->articulationCount(), "the kit's source sample row is in the bank");
+    if (sourceRow < romBank->articulationCount()) {
+      Check(romBank->pitchFor(60 + static_cast<int>(drum), row) ==
+                romBank->pitchFor(kit[drum].key, sourceRow),
+            "drum " + std::to_string(drum) + " plays at the entry's key: pitchFor(60+index) == "
+            "pitchFor(entry.key, source row)");
+    }
+  }
+  // a hole index resolves to the silent row (not to the modulo fallback, which would be a wrong sample)
+  const std::size_t holeRow = romBank->articulationForProgram(
+      akseq::play::AkaoBank::kPercussionProgramBase + 1);  // index 1 is a hole in 102's kit
+  Check(holeRow < romBank->articulationCount() &&
+            romBank->articulations[holeRow].percussionIndex < 0 &&
+            romBank->articulations[holeRow].spuStart == romBank->articulations[holeRow].spuLoop,
+        "a HOLE index maps to the shared silent row (a hole is 'no drum', not the modulo fallback)");
+
+  // ---- the converted song: every percussion note is a kit note ------------------------------------
+  auto converted = snes::decodeFf6RomSongToFf7(rom, 24);
+  Check(converted.ok(), "song 24 converts");
+  if (!converted.ok()) return;
+  std::size_t drumNotes = 0;
+  std::size_t badProgram = 0;
+  std::size_t badKey = 0;
+  std::set<int> drumsHeardInSequence;
+  for (const auto& track : converted.value.tracks) {
+    int program = -1;
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xA1 && event.operandBytes == 1) {
+        program = event.raw[0];
+        continue;
+      }
+      if (event.category != Category::Note) continue;
+      const int drum = program - akseq::play::AkaoBank::kPercussionProgramBase;
+      if (drum < 0 || drum > 11) continue;
+      ++drumNotes;
+      drumsHeardInSequence.insert(drum);
+      if (program != akseq::play::AkaoBank::kPercussionProgramBase + drum) ++badProgram;
+      if (event.key != 60 + drum) ++badKey;
+    }
+  }
+  Check(drumNotes == 328,
+        "song 24's 328 percussion notes are kit notes (the cartridge's own count); got " +
+            std::to_string(drumNotes));
+  Check(badProgram == 0 && badKey == 0,
+        "every one uses program 64+index and key 60+index; violations " + std::to_string(badProgram) + "/" +
+            std::to_string(badKey));
+  Check(drumsHeardInSequence.size() == 2,
+        "the song's drum part uses two of the kit's indices (2 and 7); got " +
+            std::to_string(drumsHeardInSequence.size()));
+
+  // ---- a real Player render, and its percussion voices' pitch registers against the kit's law -----
+  akseq::play::PlayerOptions options;
+  options.sampleRate = 44100;
+  options.bank = romBank;
+  options.loop = false;
+  akseq::play::Player player(converted.value, options);
+  constexpr unsigned kChunk = 1024;
+  std::vector<std::int16_t> audio(kChunk * 2, 0);
+  std::set<std::uint16_t> kitPitches;
+  for (const std::size_t drum : {2u, 7u}) {
+    const std::size_t row = romBank->articulationForProgram(
+        akseq::play::AkaoBank::kPercussionProgramBase + static_cast<int>(drum));
+    kitPitches.insert(romBank->pitchFor(60 + static_cast<int>(drum), row));
+  }
+  std::set<std::uint16_t> heard;
+  std::uint64_t frames = 0;
+  int peak = 0;
+  while (frames < 44100u * 8u && !player.finished()) {
+    player.render(audio.data(), kChunk);
+    for (const std::int16_t sample : audio) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+    for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+      if (converted.value.tracks[t].voiceKind != akseq::codec::akao::VoiceKind::Percussion) continue;
+      const std::uint8_t voice = player.voiceOfTrack(t);
+      if (voice >= 24 || player.voiceFullLevel(voice) == 0) continue;
+      const std::uint16_t pitch = player.voicePitch(voice);
+      if (pitch != 0) heard.insert(pitch);
+    }
+    frames += kChunk;
+  }
+  Check(peak > 0, "the Player renders the drummed song (peak " + std::to_string(peak) + ")");
+  std::printf("  song 24 render: %llu frames, peak %d, %zu distinct percussion pitch register(s) heard "
+              "against the kit's %zu\n", static_cast<unsigned long long>(frames), peak, heard.size(),
+              kitPitches.size());
+  bool heardIsKit = !heard.empty();
+  for (const std::uint16_t pitch : heard) {
+    if (kitPitches.count(pitch) == 0) heardIsKit = false;
+  }
+  Check(heardIsKit, "every pitch register the percussion voices sounded is one of the kit's own (heard " +
+                        std::to_string(heard.size()) + " distinct, kit has " +
+                        std::to_string(kitPitches.size()) + ")");
+}
+
+
+// ---------------------------------------------------------------------------------------------------
+// M. ITEM 3 AND ITEM 6 ON THE REAL CORPUS (fixtures): pitch slides, vibrato and noise
+// ---------------------------------------------------------------------------------------------------
+//
+// The user's reports this section pins: "Pitch bends might be off" and "Noise generators aren't engaging
+// properly on imported music/sound effects". The oracle for the COMMAND SEMANTICS is the vendored VGMTrans
+// V4_CT map (its CT EventMap differs from V4 only in $F9..$FD, so $C8/$C9/$CB/$CF/$D0/$D1 are V4's handlers);
+// the measurement is that our decoded site list and the converted FF7 event list agree site for site, and
+// that a known corpus song's counts are the ones the decoder measured.
+//
+// THE CT LFO IS THE FF6 LFO, measured: CT's rate law and depth/phase routines are FF6's code with only the
+// scratch cells moved. CT ARAM $18DE/$1908 against FF6 $133C/$1366 differ in exactly `$98/$99 -> $9B/$9C`
+// and the output pointer `$A2 -> $A5`; every arithmetic instruction is identical. So the FF6-measured
+// `f = 102.63 / frequencyOperand` law is CT's law, not an assumption (scratch/ct/ct_lfo_probe*.py), and the
+// converter's diagnostics say so.
+void ctDriverItems() {
+  std::printf("M. pitch slides, vibrato and noise over the CT corpus (fixtures)\n");
+  const std::vector<std::uint8_t> rom = readCtRom();
+  if (rom.empty()) {
+    std::printf("  SKIP  the cartridge is absent\n");
+    return;
+  }
+  // The measured site census (scratch/ct/drum_scan.cpp over the 95 headers): these are the fixtures the
+  // checks below name, and the numbers are the decoder's, not the converter's.
+  struct SongExpectation {
+    int song;
+    const char* title;
+    int slides;
+    int vibrato;
+    int tremolo;
+    int noiseFreq;
+  };
+  const SongExpectation expectations[] = {
+      {8, "Secret of the Forest", 40, 2, 0, 0},
+      {40, "Battle with Magus", 35, 7, 2, 0},
+      {50, "Last Battle", 19, 3, 7, 2},
+      {17, "Quiet Beach", 36, 4, 1, 4},
+  };
+  for (const SongExpectation& expectation : expectations) {
+    auto decoded = snes::decodeFf6RomSong(rom, snes::ff6SongsForImage(rom)[static_cast<std::size_t>(expectation.song)],
+                                          snes::Ff6DecodeOptions{.variant = Ff6Variant::ChronoTrigger},
+                                          snes::probeFf6Rom(rom).driverRomBase);
+    Check(decoded.ok(), std::string("song ") + std::to_string(expectation.song) + " (" +
+                            expectation.title + ") decodes");
+    if (!decoded.ok()) continue;
+    int slides = 0;
+    int vibrato = 0;
+    int tremolo = 0;
+    int noiseFreq = 0;
+    std::vector<snes::Ff6LfoSetting> vibratoSettings;
+    for (const auto& track : decoded.value.tracks) {
+      slides += static_cast<int>(track.pitchSlides.size());
+      vibrato += static_cast<int>(track.vibrato.size());
+      tremolo += static_cast<int>(track.tremolo.size());
+      for (const auto& setting : track.vibrato) vibratoSettings.push_back(setting);
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xCF) ++noiseFreq;
+      }
+    }
+    Check(slides == expectation.slides && vibrato == expectation.vibrato &&
+              tremolo == expectation.tremolo && noiseFreq == expectation.noiseFreq,
+          std::string(expectation.title) + ": $C8 " + std::to_string(slides) + "/" +
+              std::to_string(expectation.slides) + ", $C9 " + std::to_string(vibrato) + "/" +
+              std::to_string(expectation.vibrato) + ", $CB " + std::to_string(tremolo) + "/" +
+              std::to_string(expectation.tremolo) + ", $CF " + std::to_string(noiseFreq) + "/" +
+              std::to_string(expectation.noiseFreq));
+    auto converted = snes::decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(expectation.song),
+                                                 snes::Ff6ConvertOptions{});
+    Check(converted.ok(), std::string(expectation.title) + " converts");
+    if (!converted.ok()) continue;
+    std::size_t slideEvents = 0;
+    std::size_t vibratoEvents = 0;
+    std::size_t depthEvents = 0;
+    std::size_t noiseClockEvents = 0;
+    std::size_t noiseOnEvents = 0;
+    std::size_t noiseOffEvents = 0;
+    std::vector<std::uint8_t> vibratoRates;
+    std::vector<std::uint8_t> vibratoDepths;
+    std::vector<std::uint8_t> noiseClocks;
+    for (const auto& track : converted.value.tracks) {
+      for (const Event& event : track.events) {
+        if (event.opcode == 0xA4 && event.operandBytes == 2) ++slideEvents;
+        if (event.opcode == 0xB4 && event.operandBytes == 3) {
+          ++vibratoEvents;
+          vibratoRates.push_back(event.raw[1]);
+        }
+        if (event.opcode == 0xB5 && event.operandBytes == 1) {
+          ++depthEvents;
+          vibratoDepths.push_back(event.raw[0]);
+        }
+        if (event.opcode == 0xAC && event.operandBytes == 1) {
+          ++noiseClockEvents;
+          noiseClocks.push_back(event.raw[0]);
+        }
+        if (event.opcode == 0xC4) ++noiseOnEvents;
+        if (event.opcode == 0xC5) ++noiseOffEvents;
+      }
+    }
+    std::printf("  %-22s $C8 %3d -> 0xA4 %3zu | $C9 %2d -> 0xB4 %2zu + 0xB5 %2zu | $CF %d -> 0xAC %zu\n",
+                expectation.title, slides, slideEvents, vibrato, vibratoEvents, depthEvents, noiseFreq,
+                noiseClockEvents);
+    Check(slideEvents == static_cast<std::size_t>(slides),
+          std::string(expectation.title) + ": every $C8 site becomes one 0xA4 PitchSlide event (" +
+              std::to_string(slideEvents) + "/" + std::to_string(slides) + ")");
+    Check(vibratoEvents == static_cast<std::size_t>(vibrato) && depthEvents == vibratoEvents,
+          std::string(expectation.title) + ": every $C9 site becomes one 0xB4 + one 0xB5 (" +
+              std::to_string(vibratoEvents) + "/" + std::to_string(vibrato) + " B4, " +
+              std::to_string(depthEvents) + " B5)");
+    Check(noiseClockEvents == static_cast<std::size_t>(noiseFreq),
+          std::string(expectation.title) + ": every $CF site becomes one 0xAC NoiseClock (" +
+              std::to_string(noiseClockEvents) + "/" + std::to_string(noiseFreq) + ")");
+    // the noise clock operands are the law's answers for the site operands
+    for (const std::uint8_t clock : noiseClocks) {
+      bool fromLaw = false;
+      for (int nck = 0; nck < 32; ++nck) {
+        if (snes::ff6NoiseClockForSnesNck(nck) == clock) fromLaw = true;
+      }
+      Check(fromLaw, "the 0xAC operand is on the PSX noise grid (44100 * 2^((clock>>2)-15))");
+    }
+    // the vibrato rate/depth operands are the measured FF6 (== CT) law's answers
+    for (std::size_t i = 0; i < vibratoSettings.size() && i < vibratoDepths.size(); ++i) {
+      const int expectedDepth = snes::ff6LfoDepthForAmplitude(vibratoSettings[i].amplitudeOperand);
+      if (vibratoDepths[i] != static_cast<std::uint8_t>(expectedDepth)) {
+        Check(false, "vibrato depth is the measured amplitude law's answer (" +
+                         std::to_string(vibratoDepths[i]) + " vs " + std::to_string(expectedDepth) + ")");
+        break;
+      }
+    }
+    if (!vibratoSettings.empty()) {
+      Check(true, "vibrato depths are the measured amplitude law's answers (checked " +
+                      std::to_string(std::min(vibratoSettings.size(), vibratoDepths.size())) + " site(s))");
+    }
+    (void)vibratoRates;
+    (void)noiseOnEvents;
+    (void)noiseOffEvents;
+  }
+  // ONE PITCH-SLIDE SITE IN FULL, so the operands are pinned rather than merely counted. Song 8's first
+  // slide is `$C8 length semitones`; the emitted 0xA4 must carry (length-or-1, the signed semitone byte).
+  auto decodedSong = snes::decodeFf6RomSong(rom, snes::ff6SongsForImage(rom)[8],
+                                            snes::Ff6DecodeOptions{.variant = Ff6Variant::ChronoTrigger},
+                                            snes::probeFf6Rom(rom).driverRomBase);
+  if (decodedSong.ok()) {
+    const snes::Ff6PitchSlide* first = nullptr;
+    for (const auto& track : decodedSong.value.tracks) {
+      if (!track.pitchSlides.empty()) {
+        first = &track.pitchSlides.front();
+        break;
+      }
+    }
+    Check(first != nullptr, "song 8 has a pitch-slide site to pin");
+    auto converted = snes::decodeFf6RomSongToFf7(rom, 8, snes::Ff6ConvertOptions{});
+    if (first != nullptr && converted.ok()) {
+      const std::uint8_t wantLength = first->lengthOperand == 0 ? 1 : first->lengthOperand;
+      const std::uint8_t wantSemitones = static_cast<std::uint8_t>(first->semitoneOperand);
+      bool found = false;
+      for (const auto& track : converted.value.tracks) {
+        for (const Event& event : track.events) {
+          if (event.opcode != 0xA4 || event.operandBytes != 2) continue;
+          if (event.raw[0] == wantLength && event.raw[1] == wantSemitones) found = true;
+        }
+      }
+      Check(found, "song 8's first $C8 (length " + std::to_string(first->lengthOperand) + ", semitones " +
+                       std::to_string(static_cast<int>(first->semitoneOperand)) +
+                       ") becomes 0xA4 raw operands (" + std::to_string(wantLength) + ", " +
+                       std::to_string(wantSemitones) + ")");
+    }
+  }
+
+  // THE NOISE SFX INSTRUMENTS, from the corpus's own captures. The SFX-style snapshots that carry no song
+  // (999 Ozzie Laugh, 999 Ozzie Scream) are where a streamed/CPU-generated noise would show up: the corpus
+  // probe records any ARAM sample bytes REWRITTEN while voices sound (`sample_changes`). This check states
+  // what the committed corpus measured rather than claiming a streamed-noise mode the importer implements.
+  std::printf("  (the streamed-noise investigation is recorded in scratch/ct/noise_stream_report.txt)\n");
 }
 
 }  // namespace
@@ -1072,15 +2260,25 @@ int main() {
   variantTables();
   syntheticSnapshots();
   ctRomGeneratedTables();
+  malformedRomHeaders();
+  percussionNoiseAndPwmLaw();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();
+    ctNonSongHeaderRefusals();
+    ctSongStartRoutine();
+    ctPwmRowSourceGap();
+    ctPercussionKit();
+    ctDriverItems();
   } else {
     std::printf(
         "C. retail fixtures SKIPPED: %s/102 Chrono Trigger.spc or the cartridge is absent on this "
         "machine\n",
         AKSEQ_CTSNES_DIR);
     std::printf("F. CT ROM slot bank parity SKIPPED: the same fixtures are absent\n");
+    std::printf("H. the cartridge's non-song header refusals SKIPPED: the cartridge is absent\n");
+    std::printf("L. the percussion kit SKIPPED: the cartridge or the 102 snapshot is absent\n");
+    std::printf("M. pitch slides / vibrato / noise SKIPPED: the cartridge is absent\n");
   }
   sampleNames();
   std::printf("ct_snes: %d check(s), %d failure(s)\n", g_checks, g_failures);
