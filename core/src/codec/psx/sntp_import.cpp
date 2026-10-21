@@ -14,12 +14,14 @@
 //   * notes (op < 0x80): pitch = opcode + the track's 0x88/0xC0 tuning state, velocity 16 levels,
 //     gate duration in the low ten bits (or a following Q14 word);
 //   * every command opcode 0x80..0xFF (docs/102 §6), with each class either mapped to the model,
-//     baked into it, or counted in `PsxImportStats::droppedEvents` / named in the diagnostics;
+//     baked into it, or counted in `PsxImportStats::droppedEvents` / named in the diagnostics -
+//     including the four frame-clock modulators, which are MEASURED here and mapped onto the model's
+//     own LFO/pitch-slide vocabulary (decision 6);
 //   * the per-song bank records (16 bytes each) and the u16 sample-offset table, the shared library
 //     `SNTp` bank at VMA 0x801F8000 and its payload at 0x80180000, and the SSA chain
 //     `SSA = 0x202 + table[sample_id]` (patch-confirmed, docs/102 §3.3).
 //
-// THE FIVE CONVERSION DECISIONS THAT MAKE IT SOUND:
+// THE SIX CONVERSION DECISIONS THAT MAKE IT SOUND:
 //
 //   1. THE SNTp PITCH LAW IS ABSOLUTE, SO THE TUNING STREAM IS BAKED INTO THE KEY. The driver keeps
 //      two pitch offsets per track: the `0x88` transpose stream (its `+0x34` coarse / `+0x36` fine
@@ -63,12 +65,25 @@
 //      lane. The corpora need at most 25 lanes for one song (FF6), inside the model's 32. The source
 //      note count is therefore preserved exactly (78,752 / 84,517) - asserted per corpus.
 //
+//   6. THE FOUR FRAME-CLOCK MODULATORS ARE MEASURED AND MAPPED, NOT DROPPED. The driver keeps an
+//      auto-pan triangle (0xD0/0xD1), a vibrato triangle (0xD2/0xD3), a tremolo triangle (0xD4/0xD5)
+//      and a quadratic pitch slide (0xD6..0xDA), all advanced once per 60 Hz driver frame. Their
+//      measured laws (see the "MEASURED LFO / PITCH-SLIDE LAWS" block below) map onto the model's
+//      existing 0xB4/0xB5/0xB6 (vibrato), 0xB8/0xB9/0xBA (tremolo), 0xBC/0xBD/0xBE (pan LFO) and
+//      0xA4 (pitch slide) commands plus a per-note key offset; the residual (the model's vibrato
+//      depth is asymmetric, its pan LFO is a balance rather than a one-sided attenuation, and the
+//      slide is quantised to whole semitones) is named in the diagnostics and counted in the
+//      `stats.*Commands` counters. There is NO slur/legato opcode in the format: the oracle abut and
+//      overlap traces show the first note releasing on its own gate while an overlapping second note
+//      takes a new voice, which the lane split already reproduces.
+//
 // The output is proven by `tests/sntp_import.cpp`: a synthetic in-memory pack checks the parser and
-// the conversion field by field, the two fixture-backed sections open every FF6 and CT PSF and
-// assert the census docs/103 measured (206,649/141,469 events, 78,752/84,517 notes, the loop and
-// bank-record totals, the note-count identity and the no-overlap invariant), and the FF9-chain
-// section encodes samples through the real FF9 writer and re-imports them to prove the notes
-// round-trip.
+// the conversion field by field, section [2b] checks the measured modulator conversion opcode by
+// opcode and proves through the real Player that a converted vibrato and slide MOVE the pitch, the
+// two fixture-backed sections open every FF6 and CT PSF and assert the census docs/103 measured
+// (206,649/141,469 events, 78,752/84,517 notes, the loop and bank-record totals, the note-count
+// identity, the no-overlap invariant and the carried modulator counts), and the FF9-chain section
+// encodes samples through the real FF9 writer and re-imports them to prove the notes round-trip.
 #include "akseq/codec/psx/sntp_import.h"
 
 #include "akseq/codec/akao/akao_effect_map.h"
@@ -504,6 +519,132 @@ double pitchOffsetSemitones(std::uint16_t argument) {
   return static_cast<double>(coarse) + static_cast<double>(fine) / 128.0;
 }
 
+// ============================ MEASURED LFO / PITCH-SLIDE LAWS ============================
+//
+// Measurement round 2026-10-20. Synthetic SNTp packs were played through the headless
+// PSF-SPU-Player oracle (scratch/psxresearch/impl_sntp_lfo/: harness.py + measure_*.py build the
+// packs, patch_psf writes them over the staged FF6 101a overlay, and the per-frame PITCH/VOLL/VOLR
+// register series are the evidence). The engine updates all four modulators once per driver frame,
+// 60 Hz on hardware. Every law below is measured; the trace files and the printed tables are in
+// that directory.
+//
+//   vibrato 0xD2 depth D (s16) / 0xD3 limit L (s16), track+0x4A/+0x4C/+0x4E/+0x50
+//     phase triangle between -L and +L, step D per frame; the pitch offset added to the packed
+//     note pitch is phase/4096 semitones, so the swing is +-L/4096 st (= 0.0244*L cents) - the
+//     register series measured +-6.3 c at L=0x100, +-25.1 c at 0x400, +-100.1 c at 0x1000. The
+//     triangle period is 4L/D frames, i.e. Hz = 15*D/L; when D >= 2L it bounces every frame and
+//     becomes a 30 Hz two-step square.
+//
+//   tremolo 0xD4 rate R (s8) / 0xD5 depth D (s16), track+0x52..+0x58
+//     a triangle accumulator between +min(D, 0x7F-volume) and -D, added to the track volume before
+//     the pan/volume law (the mixer clamps 0..0x7F). Measured: depth 0x40 at volume 0x7F swings the
+//     VOLL register 3775..1855 = 127..63 of 127, depth 0x10 -> 3263 = 111 of 127. Period
+//     2*(min(D,V)+min(D,0x7F-V))/|R| frames => Hz = 30*|R|/(min(D,V)+min(D,0x7F-V)); a rate at or
+//     above that range bounces every frame (30 Hz square).
+//
+//   auto-pan 0xD0 depth D (s16) / 0xD1 limits (two 7-bit fields), track+0x42..+0x48
+//     phase triangle between the two limits; pan = phase>>6 with endpoints (arg&0x7F)+1 and
+//     (arg>>7)+1; Hz = 30*|D|/((hi-lo)<<6); a depth at or above the range bounces every frame
+//     (30 Hz square). The pan law measured at volume 0x7F: one side stays at 3775 register units,
+//     the other is 60*pan-65 for pan<=0x40 (or 60*(0x81-pan)-65 above), so the quiet side is
+//     LINEAR in the pan value (docs/102 §6's auto-pan fields were right; the output law was not).
+//
+//   pitch slide 0xD6..0xDA: start S (0xD6, signed; 0xD9 raw; 0xDA negated), target T frames
+//     (0xD7, progress reset) and speed V (0xD8, signed), track+0x5A/+0x5C/+0x60 with progress
+//     +0x5E. The engine walks progress 0..T and adds
+//        offset(x) = (2*V*x*(1-x) + S*x^2) / 256 semitones      (x = progress/T)
+//     to the packed note pitch of every sounding voice. Measured final values: S=0x400 -> +3.97 st
+//     (register 5151), S=0x200 -> +1.97 st, S=0xFE00 -> -2.01 st; S=0x400 with V=0xFE00 dips to
+//     -0.5 st mid-slide and ends at +4 st (measure_pan_slide_legato.py).
+//
+//   LEGATO: there is NO slur / note-off / tie opcode in the SNTp driver (docs/102 §7.1 and the full
+//   jump-table table). The oracle confirms it audibly: with the second note starting before the
+//   first one's gate ends, the first note's KEYOFF still lands on its own gate end and the second
+//   note takes a NEW voice (KEYON_LO mask 1 then 2). Overlap is two voices, which is exactly the
+//   overlap-lane split this importer already performs.
+//
+// The model vocabulary used for the conversion: vibrato 0xB4 (delay, rate, shape) / 0xB5 depth /
+// 0xB6 off; tremolo 0xB8 / 0xB9 / 0xBA; pan LFO 0xBC (rate, shape) / 0xBD depth / 0xBE off; pitch
+// slide 0xA4 (length ticks, s8 semitone delta). None of these is invented - all are in
+// codec/akao's opcode table and implemented by play::Player (docs/71 §3, docs/77 §2).
+
+// Player::lfoRateHzForCode: (6.25 * 39) / (rateCode * formLoopLength). Shape 9 is the pure 16-step
+// triangle, shape 1 the two-step square (play/lfo_forms.h).
+constexpr double kModelLfoClockHz = 6.25 * 39.0;  // 243.75 Hz
+constexpr int kModelTriangleShape = 9;
+constexpr int kModelSquareShape = 1;
+constexpr int kModelTriangleLoopLength = 16;
+constexpr int kModelSquareLoopLength = 2;
+constexpr int kModelFastLfoHz = 30;  // a per-frame two-step bounce on the 60 Hz engine clock
+
+int lfoRateCodeForHz(double hz, int loopLength) {
+  const double code = kModelLfoClockHz / (std::max(hz, 1.0e-6) * static_cast<double>(loopLength));
+  return static_cast<int>(std::clamp<long>(std::lround(code), 1, 255));
+}
+
+int signedArg14(std::uint16_t argument) {
+  return argument >= 0x2000 ? static_cast<int>(argument) - 0x4000 : static_cast<int>(argument);
+}
+
+int signedRate8(std::uint16_t argument) {
+  const int byte = static_cast<int>(argument) & 0xFF;
+  return byte >= 0x80 ? byte - 0x100 : byte;
+}
+
+// The Player's own vibrato depth law, mirrored exactly so the importer can solve for an operand:
+//   depth16 = floor(d * factor / 128),  factor = (base*15)>>8 (bit7 clear) or base (bit7 set)
+//   positive offset doubled; shape peak = +-32767 for the triangle
+//   cents = 1200*log2((base + offset)/base) at a reference register of 4096 (the law is
+//   pitch-relative, so the cents are a good base-independent approximation).
+struct ModelVibratoSpan {
+  double positiveCents = 0.0;
+  double negativeCents = 0.0;
+};
+ModelVibratoSpan modelVibratoSpan(int depthOperand) {
+  const double d = static_cast<double>(depthOperand & 0x7F);
+  const double base = 4096.0;
+  const double factor = (depthOperand & 0x80) != 0 ? base : std::floor(base * 15.0 / 256.0);
+  const double depth16 = std::floor(d * factor / 128.0);
+  const double positiveUnits = 2.0 * std::floor(depth16 * 32767.0 / 65536.0);
+  const double negativeUnits = std::floor(depth16 * -32767.0 / 65536.0);
+  ModelVibratoSpan span;
+  span.positiveCents = 12.0 * std::log2((base + positiveUnits) / base) * 100.0;
+  span.negativeCents = 12.0 * std::log2((base + negativeUnits) / base) * 100.0;
+  return span;
+}
+
+// The depth operand whose measured peak-to-peak swing is nearest `peakToPeakCents` (the source's
+// swing is symmetric, the model's is not: positive offsets are doubled, docs/82 §1.3).
+int modelVibratoDepthForSwing(double peakToPeakCents) {
+  int best = 0;
+  double bestError = 1.0e9;
+  for (int operand = 0; operand <= 0xFF; ++operand) {
+    const ModelVibratoSpan span = modelVibratoSpan(operand);
+    const double error = std::abs((span.positiveCents - span.negativeCents) - peakToPeakCents);
+    if (error < bestError) {
+      bestError = error;
+      best = operand;
+    }
+  }
+  return best;
+}
+
+// The model tremolo/pan-LFO depth operands are a fraction of 128: the Player multiplies the note's
+// own volume by (1 + depth/128 * wave).
+int modelTremoloDepthForSwing(double swing) {
+  return static_cast<int>(std::clamp<long>(std::lround(swing * 128.0), 1, 127));
+}
+int modelPanLfoDepthForSwing(double swing) {
+  return static_cast<int>(std::clamp<long>(std::lround(swing * 128.0), 1, 127));
+}
+
+// The measured source pan law at volume 0x7F (register units): one side is always 3775, the quiet
+// side is (60*pan-65) for pan <= 0x40 and (60*(0x81-pan)-65) above it.
+double sourcePanQuietGain(int pan) {
+  const int units = pan <= 0x40 ? 60 * pan - 65 : 60 * (0x81 - pan) - 65;
+  return std::clamp(static_cast<double>(units) / 3775.0, 0.0, 1.0);
+}
+
 // The note-on gain law, folded into the model's expression lane (docs/102 §5, docs/104 §4.4):
 //
 //   source relative gain = (record+2 + 1)/128 * (bank+0xB)/128 * (track_side+1)/128
@@ -896,10 +1037,30 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     bool reverbSend = false;
     bool escapedDuration = false;
   };
+  // One raw modulation command (0xD0..0xDA) with the track volume in force, so the tremolo law can
+  // be solved later without re-walking: the engine clips its swing against the current volume.
+  struct ModulationCommand {
+    int tick = 0;
+    std::uint8_t opcode = 0;
+    std::uint16_t argument = 0;
+    int volume = 127;
+  };
+  // One measured pitch-slide traversal: `0xD7` starts it, T frames long, with the quadratic
+  // offset(x) = (2*speed*x*(1-x) + start*x^2)/256 semitones.
+  struct SlideSegment {
+    int startTick = 0;
+    int endTick = 0;
+    int startSemitone = 0;   // S, in 1/256 semitone units, so offset(x) = (...) / 256
+    int speedSemitone = 0;   // V, same units
+    int targetCalls = 0;     // T (the progress target in engine frames)
+    int durationTicks = 0;   // T converted to source ticks at the tempo in force
+  };
   struct SourcePlan {
     std::vector<LaneNote> notes;                  // in source order (onsets non-decreasing)
-    std::vector<codec::akao::Event> stateEvents;  // A3/AA/EA: track-level, replicated onto every lane
+    std::vector<codec::akao::Event> stateEvents;  // A3/AA/EA and the LFO arms: replicated onto every lane
     std::vector<LoopPair> loops;
+    std::vector<ModulationCommand> modulation;    // 0xD0..0xDA in tick order
+    std::vector<SlideSegment> slides;             // resolved 0xD7 traversals
   };
   std::vector<SourcePlan> plans(header.trackCount);
   std::vector<bool> hasNotes(header.trackCount, false);
@@ -934,9 +1095,8 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
   int reverbWorkAreaCommands = 0;
   int reverbDelayCommands = 0;
   int packedConfigCommands = 0;
-  int lfoCommands = 0;
-  int slideCommands = 0;
   int unmatchedRecordIndexes = 0;
+  int panOverrides = 0;  // 0x84 pan writes the source's per-frame auto-pan overwrites (model: base pan)
 
   for (std::uint8_t i = 0; i < header.trackCount; ++i) {
     RawTrack& track = tracks[i];
@@ -998,6 +1158,30 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     }
     events.push_back(event);
   };
+  // Multi-operand controls (0xB4/0xB8/0xBC take three/two/two raw bytes; 0xA4 takes length and a
+  // signed semitone delta). The bytes are the ground truth for the writer, so they are written as
+  // given and `operand` is the little-endian convenience the report uses.
+  auto emitBytes = [](std::vector<codec::akao::Event>& events, int tick, std::uint8_t opcode,
+                      codec::akao::Category category, const char* mnemonic,
+                      std::initializer_list<int> bytes) {
+    codec::akao::Event event;
+    event.tick = tick;
+    event.opcode = opcode;
+    event.category = category;
+    event.mnemonic = mnemonic;
+    event.operandBytes = static_cast<std::uint8_t>(bytes.size());
+    std::size_t index = 0;
+    std::int32_t operand = 0;
+    for (const int value : bytes) {
+      if (index < event.raw.size()) {
+        event.raw[index] = static_cast<std::uint8_t>(value & 0xFF);
+        operand |= static_cast<std::int32_t>(value & 0xFF) << (8 * static_cast<int>(index));
+      }
+      ++index;
+    }
+    event.operand = operand;
+    events.push_back(event);
+  };
 
   for (std::uint8_t i = 0; i < header.trackCount; ++i) {
     if (!hasNotes[i]) continue;
@@ -1010,6 +1194,8 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     int volume = 127;
     int pan = 64;
     bool trackReverb = false;
+    int walkAutoPanDepth = 0;
+    int walkAutoPanLimits = -1;
     int previousNoteEnd = -1;
     bool previousNoteEscaped = false;
     int noteIndexInTrack = 0;
@@ -1076,6 +1262,13 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
           break;
         }
         case 0x84: {  // track pan (source centre 0x41) -> AA (model centre 64)
+          // While the 0xD0/0xD1 auto-pan is running, the driver rewrites the pan every frame, so a
+          // 0x84 written inside the sweep has NO audible effect in the source; the converted model
+          // applies it as the pan-LFO's base. Count it so the residual is named.
+          const int lowEndpoint = (walkAutoPanLimits & 0x7F) + 1;
+          const int highEndpoint = ((walkAutoPanLimits >> 7) & 0x7F) + 1;
+          if (walkAutoPanDepth != 0 && walkAutoPanLimits >= 0 && lowEndpoint != highEndpoint) ++panOverrides;
+
           const int target = panOperandFor(event.argument);
           if (target != pan) {
             emitControl(plan.stateEvents, tick, 0xAA, codec::akao::Category::Control, "Pan", target);
@@ -1163,15 +1356,26 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
         case 0xFF:  // loop-body marker word
           ++loopBodyMarkers;
           break;
+        case 0xD0:  // auto-pan depth (s16): carried as AA centre + 0xBC/0xBD/0xBE pan LFO
+        case 0xD1:  // auto-pan limits: the triangle endpoints (two 7-bit fields)
+        case 0xD2:  // vibrato depth (s16) + phase reset (no model phase reset: named approximation)
+        case 0xD3:  // vibrato limit (s16): the triangle amplitude
+        case 0xD4:  // tremolo rate (s8)
+        case 0xD5:  // tremolo depth (s16), clipped by the engine against the track volume
+        case 0xD6:  // pitch-slide start (s16)
+        case 0xD7:  // pitch-slide target: duration in engine frames, resets progress
+        case 0xD8:  // pitch-slide speed (s16)
+        case 0xD9:  // pitch-slide start, raw (unsigned) variant
+        case 0xDA:  // pitch-slide start, negated variant
+          // The measured conversion happens after the walk, where the whole command sequence and the
+          // track volume history are available (see "modulation conversion" below).
+          if (event.opcode == 0xD0) walkAutoPanDepth = signedArg14(event.argument);
+          if (event.opcode == 0xD1) walkAutoPanLimits = event.argument & 0x3FFF;
+          plan.modulation.push_back(ModulationCommand{tick, event.opcode, event.argument, volume});
+          break;
         default:
           if ((event.opcode >= 0xB0 && event.opcode <= 0xB8)) {
             ++packedConfigCommands;
-            ++droppedEvents;
-          } else if (event.opcode >= 0xD0 && event.opcode <= 0xD5) {
-            ++lfoCommands;
-            ++droppedEvents;
-          } else if (event.opcode >= 0xD6 && event.opcode <= 0xDA) {
-            ++slideCommands;
             ++droppedEvents;
           } else if (event.opcode == 0x82 || (event.opcode >= 0x8D && event.opcode <= 0x8F) ||
                      (event.opcode >= 0x98 && event.opcode <= 0x9F) ||
@@ -1192,6 +1396,356 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
       }
     }
   }
+  // ---- modulation conversion: 0xD0..0xDA -> the model's LFO / pitch-slide vocabulary -------------
+  //
+  // The measured laws are in the comment block at the top of this file; the short version is:
+  // vibrato and tremolo are frame-clock triangles/squares whose depth and rate map onto 0xB4/0xB5 and
+  // 0xB8/0xB9 (plus the shape operand), the auto-pan triangle maps onto 0xBC/0xBD around a 0xAA
+  // centre, and the quadratic pitch-slide traversal maps onto 0xA4 ramps + a per-note key offset.
+  // Source commands that the model cannot express exactly are CONVERTED (never dropped) and counted
+  // in the diagnostics; the four `stats.*Commands` counters count the source commands carried.
+  int vibratoApproximations = 0;   // operand could not reproduce the amplitude/rate exactly
+  int tremoloAsymmetries = 0;      // source swing is clipped at the volume ceiling, model is symmetric
+  int panLfoBoosts = 0;            // pan LFO raises the loud side where the source only attenuates
+  int autoPanFreezes = 0;          // 0xD0=0 freezes the pan at its last value in the source
+  int slideKeyClamps = 0;          // baked slide offset pushed the key outside 0..127
+  int slideQuantisations = 0;      // A4 delta clamped into an int8 semitone step
+
+  // The engine frame clock to musical ticks: one engine call is 1/60 s, so a call count `c` spans
+  // `c*BPM*48/60/60 = c*BPM/75` source ticks. Tempo changes are honoured at the slide's start tick.
+  std::vector<std::pair<int, int>> tempoPoints;  // (tick, BPM)
+  tempoPoints.emplace_back(0, static_cast<int>(header.tempoBpm));
+  for (const TempoChange& change : tempoChanges) tempoPoints.emplace_back(change.tick, change.bpm);
+  std::stable_sort(tempoPoints.begin(), tempoPoints.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  const auto bpmAtTick = [&tempoPoints](int tick) {
+    int bpm = tempoPoints.empty() ? 120 : tempoPoints.front().second;
+    for (const auto& point : tempoPoints) {
+      if (point.first > tick) break;
+      bpm = point.second;
+    }
+    return bpm;
+  };
+  // The measured slide trajectory in semitones. The engine computes progress 0..T-1 (the last update
+  // is at x=(T-1)/T and the pitch is never recomputed after that), so the clamp below reproduces the
+  // measured final value rather than the mathematical endpoint.
+  const auto slideOffset = [](const SlideSegment& segment, int tick) {
+    if (segment.durationTicks <= 0 || segment.targetCalls <= 0) return 0.0;
+    double x = static_cast<double>(tick - segment.startTick) / static_cast<double>(segment.durationTicks);
+    const double lastX = static_cast<double>(segment.targetCalls - 1) / static_cast<double>(segment.targetCalls);
+    x = std::clamp(x, 0.0, lastX);
+    const double start = static_cast<double>(segment.startSemitone);
+    const double speed = static_cast<double>(segment.speedSemitone);
+    return (2.0 * speed * x * (1.0 - x) + start * x * x) / 256.0;
+  };
+
+  for (std::uint8_t i = 0; i < header.trackCount; ++i) {
+    if (!hasNotes[i]) continue;
+    SourcePlan& plan = plans[i];
+    if (plan.modulation.empty()) continue;
+
+    // ---- the LFO registers the driver keeps per track (docs/102 §6) ----
+    int autoPanDepth = 0;
+    int autoPanLimits = -1;   // null until the first 0xD1, matching the driver's zeroed state
+    int vibratoDepth = 0;
+    int vibratoLimit = 0;
+    int tremoloRate = 0;
+    int tremoloDepthValue = 0;
+    bool vibratoArmed = false;
+    bool tremoloArmed = false;
+    bool panArmed = false;
+    int vibratoDepthOperand = -1;
+    int vibratoRateCode = -1;
+    int vibratoShape = -1;
+    int tremoloDepthOperand = -1;
+    int tremoloRateCode = -1;
+    int tremoloShape = -1;
+    int panDepthOperand = -1;
+    int panRateCode = -1;
+    int panShape = -1;
+    int panCentre = -1;
+
+    const auto updateVibrato = [&](int tick) {
+      const int amplitude = std::abs(vibratoLimit);
+      const int depth = std::abs(vibratoDepth);
+      if (amplitude == 0 || depth == 0) {
+        if (vibratoArmed) {
+          emitBytes(plan.stateEvents, tick, 0xB6, codec::akao::Category::Control, "VibratoOff", {});
+          vibratoArmed = false;
+        }
+        return;
+      }
+      // Source swing: +-L/4096 semitones => peak-to-peak L*100/2048 cents.
+      const double swingCents = static_cast<double>(amplitude) * 100.0 / 2048.0;
+      const int newDepthOperand = modelVibratoDepthForSwing(swingCents);
+      const bool fast = depth >= 2 * amplitude;
+      const int newShape = fast ? kModelSquareShape : kModelTriangleShape;
+      const double hz = fast ? static_cast<double>(kModelFastLfoHz)
+                             : 15.0 * static_cast<double>(depth) / static_cast<double>(amplitude);
+      const int newRateCode =
+          lfoRateCodeForHz(hz, fast ? kModelSquareLoopLength : kModelTriangleLoopLength);
+      if (!vibratoArmed || newDepthOperand != vibratoDepthOperand) {
+        emitBytes(plan.stateEvents, tick, 0xB5, codec::akao::Category::Control, "VibratoDepth",
+                  {newDepthOperand});
+        vibratoDepthOperand = newDepthOperand;
+        if (newDepthOperand == 0) ++vibratoApproximations;
+      }
+      if (!vibratoArmed || newRateCode != vibratoRateCode || newShape != vibratoShape) {
+        // 0xB4 = (delay ticks, rate code, shape). The source resets the phase on 0xD2 and never on
+        // note-on; the model restarts the LFO at the last key-on unless delayed, so a 0 delay is used
+        // and the phase difference across notes is counted as the named approximation.
+        emitBytes(plan.stateEvents, tick, 0xB4, codec::akao::Category::Control, "Vibrato",
+                  {0, newRateCode, newShape});
+        vibratoRateCode = newRateCode;
+        vibratoShape = newShape;
+        const ModelVibratoSpan span = modelVibratoSpan(newDepthOperand);
+        if (std::abs((span.positiveCents - span.negativeCents) - swingCents) > 1.0) {
+          ++vibratoApproximations;
+        }
+      }
+      vibratoArmed = true;
+    };
+
+    const auto updateTremolo = [&](int tick, int volumeInForce) {
+      const int volume = std::clamp(volumeInForce, 0, 127);
+      const int magnitude = std::abs(tremoloDepthValue);
+      // The engine's own clips: +0x54 = min(D, 0x7F-volume), the lower side is -D and the mixer
+      // clamps the sum at 0 (so the audible lower reach is min(D, volume)).
+      const int positive = std::max(0, std::min(magnitude, 0x7F - volume));
+      const int negative = std::min(magnitude, volume);
+      const int range = positive + negative;
+      if (tremoloRate == 0 || range == 0 || volume == 0) {
+        if (tremoloArmed) {
+          emitBytes(plan.stateEvents, tick, 0xBA, codec::akao::Category::Control, "TremoloOff", {});
+          tremoloArmed = false;
+        }
+        return;
+      }
+      const bool fast = std::abs(tremoloRate) >= range;
+      const int newShape = fast ? kModelSquareShape : kModelTriangleShape;
+      const double hz = fast ? static_cast<double>(kModelFastLfoHz)
+                             : 30.0 * static_cast<double>(std::abs(tremoloRate)) /
+                                   static_cast<double>(range);
+      const int newRateCode =
+          lfoRateCodeForHz(hz, fast ? kModelSquareLoopLength : kModelTriangleLoopLength);
+      const double swing = static_cast<double>(std::max(positive, negative)) /
+                           static_cast<double>(volume);
+      const int newDepthOperand = modelTremoloDepthForSwing(swing);
+      if (positive != negative && (positive == magnitude || negative == magnitude)) {
+        ++tremoloAsymmetries;  // one side is clipped by the volume ceiling; the model is symmetric
+      }
+      if (!tremoloArmed || newDepthOperand != tremoloDepthOperand) {
+        emitBytes(plan.stateEvents, tick, 0xB9, codec::akao::Category::Control, "TremoloDepth",
+                  {newDepthOperand});
+        tremoloDepthOperand = newDepthOperand;
+      }
+      if (!tremoloArmed || newRateCode != tremoloRateCode || newShape != tremoloShape) {
+        // 0xB8 = (delay ticks, rate code, shape), same operand shape as 0xB4.
+        emitBytes(plan.stateEvents, tick, 0xB8, codec::akao::Category::Control, "Tremolo",
+                  {0, newRateCode, newShape});
+        tremoloRateCode = newRateCode;
+        tremoloShape = newShape;
+      }
+      tremoloArmed = true;
+    };
+
+    const auto updateAutoPan = [&](int tick) {
+      if (autoPanLimits < 0) return;
+      const int endpointA = (autoPanLimits & 0x7F) + 1;          // 1..128
+      const int endpointB = ((autoPanLimits >> 7) & 0x7F) + 1;   // 1..128
+      const int low = std::min(endpointA, endpointB);
+      const int high = std::max(endpointA, endpointB);
+      const int range = (high - low) << 6;
+      const int depth = std::abs(autoPanDepth);
+      if (depth == 0 || range == 0) {
+        if (panArmed) {
+          emitBytes(plan.stateEvents, tick, 0xBE, codec::akao::Category::Control, "PanLfoOff", {});
+          panArmed = false;
+          ++autoPanFreezes;  // the source freezes the pan where the triangle stopped
+        }
+        return;
+      }
+      const bool fast = depth >= range;
+      const int newShape = fast ? kModelSquareShape : kModelTriangleShape;
+      const double hz = fast ? static_cast<double>(kModelFastLfoHz)
+                             : 30.0 * static_cast<double>(depth) / static_cast<double>(range);
+      const int newRateCode =
+          lfoRateCodeForHz(hz, fast ? kModelSquareLoopLength : kModelTriangleLoopLength);
+      // The source triangle's ends attenuate ONE side (linear in the pan value); the model pan LFO
+      // scales the two sides in OPPOSITE directions, so the best match is the attenuated-side ratio:
+      //   s = (f-1)/(f+1) at the low end, (1-f)/(1+f) at the high end.
+      const double quietLow = sourcePanQuietGain(low);
+      const double quietHigh = sourcePanQuietGain(high);
+      const double swingLow = (quietLow - 1.0) / (quietLow + 1.0);
+      const double swingHigh = (1.0 - quietHigh) / (1.0 + quietHigh);
+      const double swing = std::max(std::abs(swingLow), std::abs(swingHigh));
+      const int newDepthOperand = modelPanLfoDepthForSwing(swing);
+      if (std::abs(quietLow - quietHigh) > 0.02) ++panLfoBoosts;
+      const int centreSource = std::clamp((low + high + 1) / 2, 1, 0x81);
+      const int newCentre = panOperandFor(static_cast<std::uint16_t>(centreSource));
+      if (newCentre != panCentre) {
+        emitControl(plan.stateEvents, tick, 0xAA, codec::akao::Category::Control, "Pan", newCentre);
+        panCentre = newCentre;
+      }
+      if (!panArmed || newDepthOperand != panDepthOperand) {
+        emitBytes(plan.stateEvents, tick, 0xBD, codec::akao::Category::Control, "PanLfoDepth",
+                  {newDepthOperand});
+        panDepthOperand = newDepthOperand;
+      }
+      if (!panArmed || newRateCode != panRateCode || newShape != panShape) {
+        emitBytes(plan.stateEvents, tick, 0xBC, codec::akao::Category::Control, "PanLfo",
+                  {newRateCode, newShape});
+        panRateCode = newRateCode;
+        panShape = newShape;
+      }
+      panArmed = true;
+    };
+
+    // ---- the measured 0xD6..0xDA pitch slide ----
+    int slideStart = 0;   // S, 1/256 semitone units
+    int slideSpeed = 0;   // V, 1/256 semitone units
+    int slideStartTick = 0;
+    int slideDurationTicks = 0;
+    int slideTargetCalls = 0;
+    bool slideOpen = false;
+    const auto closeSlide = [&](int endTick) {
+      if (!slideOpen) return;
+      slideOpen = false;
+      if (slideDurationTicks <= 0) return;
+      SlideSegment segment;
+      segment.startTick = slideStartTick;
+      segment.endTick = std::min(endTick, slideStartTick + slideDurationTicks);
+      segment.startSemitone = slideStart;
+      segment.speedSemitone = slideSpeed;
+      segment.targetCalls = slideTargetCalls;
+      segment.durationTicks = slideDurationTicks;
+      if (segment.endTick > segment.startTick) plan.slides.push_back(segment);
+    };
+
+    for (const ModulationCommand& command : plan.modulation) {
+      const int tick = command.tick;
+      switch (command.opcode) {
+        case 0xD0:
+          autoPanDepth = signedArg14(command.argument);
+          updateAutoPan(tick);
+          ++stats.autoPanCommands;
+          break;
+        case 0xD1:
+          autoPanLimits = command.argument & 0x3FFF;
+          updateAutoPan(tick);
+          ++stats.autoPanCommands;
+          break;
+        case 0xD2:
+          vibratoDepth = signedArg14(command.argument);
+          updateVibrato(tick);
+          ++stats.vibratoCommands;
+          break;
+        case 0xD3:
+          vibratoLimit = signedArg14(command.argument);
+          updateVibrato(tick);
+          ++stats.vibratoCommands;
+          break;
+        case 0xD4:
+          tremoloRate = signedRate8(command.argument);
+          updateTremolo(tick, command.volume);
+          ++stats.tremoloCommands;
+          break;
+        case 0xD5:
+          tremoloDepthValue = signedArg14(command.argument);
+          updateTremolo(tick, command.volume);
+          ++stats.tremoloCommands;
+          break;
+        case 0xD6:
+          slideStart = signedArg14(command.argument);
+          ++stats.pitchSlideCommands;
+          break;
+        case 0xD7: {
+          const int calls = command.argument & 0x3FFF;
+          closeSlide(tick);
+          if (calls > 0) {
+            slideOpen = true;
+            slideTargetCalls = calls;
+            slideStartTick = tick;
+            const double bpm = static_cast<double>(bpmAtTick(tick));
+            slideDurationTicks = std::max(1, static_cast<int>(std::lround(calls * bpm / 75.0)));
+          }
+          ++stats.pitchSlideCommands;
+          break;
+        }
+        case 0xD8:
+          slideSpeed = signedArg14(command.argument);
+          ++stats.pitchSlideCommands;
+          break;
+        case 0xD9:
+          slideStart = static_cast<int>(static_cast<std::int16_t>(command.argument));
+          ++stats.pitchSlideCommands;
+          break;
+        case 0xDA:
+          slideStart = -static_cast<int>(static_cast<std::int16_t>(command.argument));
+          ++stats.pitchSlideCommands;
+          break;
+        default:
+          break;
+      }
+    }
+    if (!plan.modulation.empty()) {
+      const int lastTick = plan.modulation.back().tick;
+      closeSlide(lastTick + (slideDurationTicks > 0 ? slideDurationTicks : 0));
+    }
+    // The slide's own target becomes a per-note key offset (the model has no persistent track bend,
+    // and its 0xA4 ramp is reset by every note-on): each note that ONSETS inside a traversal carries
+    // the offset evaluated at its onset, and the lane assembly emits 0xA4 ramps for the motion while
+    // each note sounds. The rounding to a whole semitone is counted.
+    for (LaneNote& note : plan.notes) {
+      double offset = 0.0;
+      for (const SlideSegment& segment : plan.slides) {
+        if (note.tick >= segment.startTick && note.tick < segment.endTick) {
+          offset = slideOffset(segment, note.tick);
+          break;
+        }
+      }
+      if (offset == 0.0) continue;
+      const int rounded = static_cast<int>(std::lround(offset));
+      const int adjusted = note.key + rounded;
+      const int clamped = clampKey(adjusted);
+      if (clamped != adjusted) ++slideKeyClamps;
+      note.key = clamped;
+      note.opcode = noteOpcodeFor(clamped, note.duration);
+    }
+  }
+  if (stats.autoPanCommands + stats.vibratoCommands + stats.tremoloCommands + stats.pitchSlideCommands > 0) {
+    stats.note("LFOs/slides carried from the source's frame-clock modulator engine: auto-pan 0xD0/0xD1=" +
+               std::to_string(stats.autoPanCommands) + " -> AA centre + 0xBC/0xBD/0xBE pan LFO; vibrato "
+               "0xD2/0xD3=" + std::to_string(stats.vibratoCommands) + " -> 0xB4/0xB5/0xB6 (shape 9 triangle "
+               "or shape 1 two-step square, rate code on the 243.75 Hz model LFO clock); tremolo 0xD4/0xD5=" +
+               std::to_string(stats.tremoloCommands) + " -> 0xB8/0xB9/0xBA; pitch slide 0xD6..0xDA=" +
+               std::to_string(stats.pitchSlideCommands) + " -> per-note key offset + 0xA4 ramps");
+    std::string law = "measured LFO law: vibrato amplitude +-L/4096 st and Hz = 15*D/L; tremolo "
+                      "Hz = 30*|R|/(min(D,V)+min(D,0x7F-V)); auto-pan Hz = 30*|D|/((hi-lo)<<6); every "
+                      "modulator runs on the 60 Hz engine clock";
+    if (vibratoApproximations > 0) {
+      law += "; vibrato approximations (amplitude/rate operand rounding)=" +
+             std::to_string(vibratoApproximations) + " command(s)";
+    }
+    if (tremoloAsymmetries > 0) {
+      law += "; tremolo commands whose source swing is clipped at the volume ceiling (the model applies "
+             "a symmetric swing)=" + std::to_string(tremoloAsymmetries);
+    }
+    if (panLfoBoosts > 0) {
+      law += "; auto-pan sweeps whose model balance raises the loud side where the source only attenuates "
+             "one side=" + std::to_string(panLfoBoosts);
+    }
+    if (autoPanFreezes > 0) {
+      law += "; auto-pan off (0xD0=0) leaves the source pan frozen mid-triangle, the model holds the "
+             "sweep's centre=" + std::to_string(autoPanFreezes);
+    }
+    if (panOverrides > 0) {
+      law += "; 0x84 pan writes found INSIDE an active auto-pan sweep=" + std::to_string(panOverrides) +
+             " (the source overwrites them every frame; the model keeps them as the pan-LFO's base)";
+    }
+    stats.note(law);
+  }
+
   // ---- lane assignment: each source track's notes split onto non-overlapping lanes ------------------
   struct Lane {
     int sourceTrack = -1;
@@ -1288,6 +1842,46 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
       event.deltaTime = std::max(note.duration, 1);
       event.operandBytes = 0;
       events.push_back(event);
+    }
+    // 0xA4 pitch-slide ramps. The model's slide is a track ramp that a NOTE-ON resets, while the
+    // source adds its quadratic offset to every sounding voice; so each lane note re-anchors the
+    // ramp at its own onset (the note key above already carries the measured onset offset) and the
+    // motion while the note sounds becomes a piecewise-linear 0xA4 chain whose deltas are the model's
+    // integer semitones. The residual (sub-semitone onset rounding + integer ramp steps) is counted
+    // in `slideQuantisations` and named in the diagnostics.
+    if (!plan.slides.empty()) {
+      for (const LaneNote& note : lane.notes) {
+        const int noteEnd = note.tick + std::max(note.duration, 1);
+        for (const SlideSegment& segment : plan.slides) {
+          const int from = std::max(note.tick, segment.startTick);
+          const int to = std::min(noteEnd, segment.endTick);
+          if (from >= to) continue;
+          const int base = static_cast<int>(std::lround(slideOffset(segment, from)));
+          const int span = to - from;
+          // No 0xA4 length operand may exceed 256 ticks; at most ~24 steps per note keeps a long
+          // slide a compact chain.
+          const int steps = std::clamp(std::max((span + 255) / 256, (span + 31) / 32), 1, 24);
+          int rampTick = from;
+          int modelSlide = 0;
+          for (int s = 1; s <= steps; ++s) {
+            const int t = std::min(to, from + span * s / steps);
+            const int target = static_cast<int>(std::lround(slideOffset(segment, t))) - base;
+            const int delta = target - modelSlide;
+            if (delta == 0) continue;
+            const int clamped = std::clamp(delta, -127, 127);
+            int length = t - rampTick;
+            if (length > 256) {
+              length = 256;
+              ++slideQuantisations;
+            }
+            emitBytes(events, rampTick, 0xA4, codec::akao::Category::Control, "PitchSlide",
+                      {length, clamped & 0xFF});
+            modelSlide += clamped;
+            rampTick = t;
+            if (clamped != delta) ++slideQuantisations;
+          }
+        }
+      }
     }
     if (!tempoPlaced) {
       events.insert(events.end(), tempoLane.begin(), tempoLane.end());
@@ -1621,13 +2215,24 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
                "unlabelled");
   }
   stats.note("dropped/approximated: 0x8C retrigger=" + std::to_string(retriggerCommands) +
-             " 0xB0-0xB8 packed config=" + std::to_string(packedConfigCommands) + " 0xD0-0xD5 LFO=" +
-             std::to_string(lfoCommands) + " 0xD6-0xDA slide=" + std::to_string(slideCommands) + " 0xA0 work-area=" +
+             " 0xB0-0xB8 packed config=" + std::to_string(packedConfigCommands) + " 0xA0 work-area=" +
              std::to_string(reverbWorkAreaCommands) + " 0xA1 mix=" + std::to_string(mixCommands) +
              " 0xA4 reverb delay=" + std::to_string(reverbDelayCommands) + " (total " +
-             std::to_string(droppedEvents) + "); silent/inert: 0x8B callback=" + std::to_string(silentCallbacks) +
+             std::to_string(droppedEvents) + "); carried: auto-pan=" + std::to_string(stats.autoPanCommands) +
+             " vibrato=" + std::to_string(stats.vibratoCommands) + " tremolo=" +
+             std::to_string(stats.tremoloCommands) + " pitch-slide=" + std::to_string(stats.pitchSlideCommands) +
+             "; silent/inert: 0x8B callback=" + std::to_string(silentCallbacks) +
              "; annotations skipped: 0x81 track id=" + std::to_string(trackIdMarkers) + " 0xFF loop marker=" +
              std::to_string(loopBodyMarkers) + " documented no-op opcodes=" + std::to_string(noopCommands));
+  stats.note("pitch slide quantisation: the measured quadratic ramp is carried as a per-note key offset "
+             "(whole semitones) plus integer-semitone 0xA4 ramp steps, so a note onset is within 0.5 st and "
+             "each ramp step within 1 st; slide key clamps=" + std::to_string(slideKeyClamps) +
+             ", clamped/oversized ramp steps=" + std::to_string(slideQuantisations));
+  stats.note("slur/legato: the SNTp driver has no slur, note-off or tie opcode (docs/102 §7.1; all 128 "
+             "jump-table entries are named) and the oracle abut/overlap traces confirm it: the first note's "
+             "KEYOFF lands on its own gate end while an overlapping second note is already sounding, and the "
+             "second note takes a new voice (KEYON mask 1 then 2) - overlap is two voices, which the "
+             "importer's overlap lanes already reproduce");
   if (nestedLoopViolations > 0) {
     stats.note("OPEN: " + std::to_string(nestedLoopViolations) +
                " loop nesting level(s) exceed the target's 4-deep C8/C9 stack");

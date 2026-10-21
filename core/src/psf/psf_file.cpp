@@ -472,17 +472,20 @@ bool libNameStaysInDirectory(const std::string& name) {
 //
 // The PSF spec says a library is a SIBLING, and that stays the first and normal answer; nothing here
 // changes a set that is unpacked correctly. Real sets are commonly unpacked one level deeper, or keep
-// their shared library in a folder beside the songs (`CTPSX/lib/ct.psflib`, or the library one level up
-// from a `songs/` subfolder), and refusing to load those is a dead end for no reason — the user's
-// "why is CTPSX not loading when I load its folder?" was a CT set whose `ct.psflib` was not beside its
-// 75 tiny song files.
+// their shared library one level up from a `songs/` subfolder (or in a `lib/` inside the song folder), and
+// refusing to load those is a dead end for no reason — the user's "why is CTPSX not loading when I load
+// its folder?" was a CT set whose `ct.psflib` was not beside its 75 tiny song files.
 //
 // The search is deliberately narrow and bounded: the same RELATIVE name (a tag like `sub/lib.psflib`
 // keeps its subpath) is looked for, in this order,
 //   1. the song's own directory (the normal sibling),
 //   2. the song's parent directory,
-//   3. the song directory's subdirectories (two levels),
-//   4. the parent directory's subdirectories (one level — siblings of the song folder).
+//   3. the song directory's own subdirectories (two levels),
+//   4. the song's grandparent directory.
+// SIBLING FOLDERS ARE DELIBERATELY NOT SEARCHED: taking a library from a directory beside the song's
+// parent is how one set's `ff8.psflib` got attached to an unrelated minipsf (and how the writer test's
+// missing-companion check could resolve against the repository's own FF8PSF set). Only ancestors of the
+// song, and the song folder's own subfolders, count.
 // Only exact relative names are accepted, so this can never read an arbitrary file; a `..` reference is
 // still refused before any search. Hidden and build/scratch-style directories are skipped, and a small
 // entry budget bounds the walk, so pointing the app at a huge tree cannot stall the load.
@@ -534,18 +537,22 @@ std::filesystem::path findLibraryNear(const std::filesystem::path& songDirectory
 
   const std::filesystem::path parent = songDirectory.parent_path();
   int budget = kLibrarySearchEntryBudget;
+  // A LIBRARY IS NEVER TAKEN FROM A SIBLING FOLDER. An earlier revision also searched the parent's own
+  // subdirectories, and that was wrong twice: it let the writer test's `ff8.psflib` minipsf resolve against
+  // the repository's `FF8PSF/ff8.psflib` (a test that checks a missing companion can never pass when a
+  // same-named file exists next door), and in real use it can silently attach one set's library to another
+  // set's songs. The rule is now: the song's own folder, its ancestors up to two levels, and the song
+  // folder's own subfolders — never a directory beside any of the song's ancestors' children.
   if (!parent.empty() && parent != songDirectory) {
     const std::filesystem::path up = parent / relative;
     if (std::filesystem::is_regular_file(up, ec)) return up;
-    if (auto found = searchLibraryBelow(parent, relative, 1, budget); !found.empty()) return found;
     if (auto found = searchLibraryBelow(songDirectory, relative, 2, budget); !found.empty()) {
       return found;
     }
     const std::filesystem::path grandparent = parent.parent_path();
     if (!grandparent.empty() && grandparent != parent) {
-      if (auto found = searchLibraryBelow(grandparent, relative, 1, budget); !found.empty()) {
-        return found;
-      }
+      const std::filesystem::path upTwo = grandparent / relative;
+      if (std::filesystem::is_regular_file(upTwo, ec)) return upTwo;
     }
   } else if (auto found = searchLibraryBelow(songDirectory, relative, 2, budget); !found.empty()) {
     return found;

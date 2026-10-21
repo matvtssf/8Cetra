@@ -26,10 +26,16 @@
 //     note that needs it (from the state snapshot taken when the note started), so a track carrying
 //     several lanes still gives each note exactly its own channel's state; the channel's CC7/CC10
 //     events are additionally replicated inside that channel's span so a mid-note change still lands.
-//   * pitch bend (14-bit LSB-first, range in semitones per tone) is approximated and COUNTED: a
-//     periodic run becomes `0xB4`/`0xB5`/`0xB6` vibrato, a ramp becomes a chain of `0xA4` slides, and
-//     what cannot be expressed is tallied rather than dropped silently — the classification totals
-//     always add up to the source's bend count.
+//   * pitch bend is the DRIVER'S ONLY PITCH MODULATION, and its law is measured (docs/100 §4.4
+//     closed; scratch/pxresearch/impl_sonyseq/MEASUREMENTS.md): 14-bit LSB-first, centre 0x2000,
+//     applied INSTANTLY, per PROGRAM of the sending channel (every sounding voice of that program,
+//     each by its own tone's pbmin/pbmax; cross-channel when a program is shared), never carried into
+//     a key-on, and RPN 0 sets the sensitivity in semitones until a program change. There is NO
+//     driver LFO, vibrato, portamento or slur command (every related CC and NRPN path measured
+//     inert). The model carries the wheel as instant `0xA4` whole-semitone steps plus `0xD8`
+//     fractional residual, a periodic run as `0xB4`/`0xB5`/`0xB6` vibrato (wave form from the run's
+//     own shape), and it drops nothing — the classification totals always add up to the source's
+//     bend count.
 //   * loops: the Sony protocol's `CC99=20` / `CC6=127` / `CC99=30` marks become a `0xC8`/`0xCA` pair on
 //     EVERY track (they are timeline points), and each track ends with `0xA0`.
 #include "akseq/codec/psx/sony_seq_import.h"
@@ -740,15 +746,17 @@ struct BendCounts {
 // the measured depth law (player.cpp / docs/82 §1.3). The fine half (bit 7 clear) is the register-
 // relative range; the coarse half (bit 7 set) covers the large swings.
 int vibratoDepthOperand(double cents) {
+  // EXACT inverse of the Player's measured law (player.cpp: depth16 = floor(d*factor/128); the positive
+  // swing is +depth16 register units at the unity base, i.e. semitones = 12*log2(1 + depth16/4096)).
+  // fine half (bit 7 clear): factor = 240, so depth16 = floor(d*1.875);
+  // coarse half (bit 7 set):  factor = basePitch, so depth16 = 32*d at the unity register.
+  // The fine half tops out at ~97 cents at d=127; larger swings use the coarse half.
   const double amplitude = std::max(cents, 0.0);
-  if (amplitude <= 55.0) {
-    // fine: depth16 = floor(d * 240/128); at the unity register the positive swing is ~depth16
-    // register units, i.e. ~0.79 cents per operand unit.
-    const int depth = static_cast<int>(std::lround(amplitude / 0.79));
+  const double ratio = std::pow(2.0, amplitude / 1200.0) - 1.0;
+  if (amplitude <= 97.0) {
+    const int depth = static_cast<int>(std::lround(ratio * 4096.0 / 1.875));
     return std::clamp(depth, 1, 127);
   }
-  // coarse: depth16 = 32*d, so the offset ratio is 1 + 32*d/4096.
-  const double ratio = std::pow(2.0, amplitude / 1200.0) - 1.0;
   const int depth = static_cast<int>(std::lround(ratio * 4096.0 / 32.0));
   return 0x80 | std::clamp(depth, 1, 127);
 }
@@ -1146,23 +1154,39 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
   // belongs to; the per-track emission below writes the events, once per lane.
   std::vector<NoteRecord> notes;
   notes.reserve(seq.events.size() / 2 + 1);
+  // One captured pitch-bend event with the two pieces of source state that decide what it moves (both
+  // measured; see the bend-conversion block below): the PROGRAM the sending channel has selected (the
+  // driver's bend is per-program, not per-channel) and the RPN 0 sensitivity override in force (-1 =
+  // none, so the sounding tone's own pbmin/pbmax applies).
   struct BendRecord {
     int tick = 0;  // model ticks
     int value = 0x2000;
+    int program = -1;
+    int rangeOverride = -1;  // RPN 0 semitones, or -1 for the tone's own range
   };
   std::array<std::vector<BendRecord>, kSonyChannels> channelBends;
-  // The channel-level level/pan events, replicated onto every track that carries notes of that channel:
-  // the first note's bake already carries the state AT its onset, and these keep a mid-note CC7/CC10
-  // change in force where the source applied it.
-  enum class ChannelControlKind : std::uint8_t { Volume, Pan };
+  // The channel-level level/pan/expression events, replicated onto every track that carries notes of
+  // that channel: the first note's bake already carries the state AT its onset, and these keep a
+  // mid-note CC7/CC10/CC11 change in force where the source applied it (CC11 measured SQUARED).
+  enum class ChannelControlKind : std::uint8_t { Volume, Pan, Expression };
   struct ChannelControlEvent {
     int tick = 0;  // model ticks
     ChannelControlKind kind = ChannelControlKind::Volume;
-    int operand = 127;  // 0xA3 / 0xAA operand, already through the squared law
+    int operand = 127;  // 0xA3 / 0xAA operand, or the raw CC11 value for Expression
   };
   std::array<std::vector<ChannelControlEvent>, kSonyChannels> channelControls;
   std::vector<std::pair<int, std::uint16_t>> tempoEvents;  // (model tick, period)
   std::array<std::map<int, std::size_t>, kSonyChannels> pending;  // key -> index into `notes`
+  // RPN 0 (SMF pitch-bend sensitivity) and program-change state: measured live on the retail driver,
+  // overrides the tone's pbmin/pbmax until a program change reloads the tone.
+  std::array<int, kSonyChannels> channelBendRange{};
+  channelBendRange.fill(-1);
+  std::array<int, kSonyChannels> channelRpnMsb{};
+  channelRpnMsb.fill(127);  // 127/127 = RPN null
+  std::array<int, kSonyChannels> channelRpnLsb{};
+  channelRpnLsb.fill(127);
+  int rpnBendRangeEvents = 0;
+  int nrpnControlEvents = 0;
   int retriggers = 0;
   int overlaps = 0;
   int unmatchedOffs = 0;
@@ -1303,18 +1327,46 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
                 ChannelControlEvent{modelTick, ChannelControlKind::Pan,
                                     squaredPanOperand(event.value)});
             break;
-          case 11:  // expression: the source's channel expression multiplies the note velocity
+          case 11:  // expression: measured SQUARED, and live mid-note (see the A8 bake)
             channelExpression[static_cast<std::size_t>(channel)] = event.value;
+            channelControls[static_cast<std::size_t>(channel)].push_back(
+                ChannelControlEvent{modelTick, ChannelControlKind::Expression, event.value});
             ++foldedExpressionControls;
             break;
-          case 99:  // the loop protocol's marker: consumed by the song-level loop, not a lane
-          case 6:   // the loop count
+          case 101:  // RPN MSB: the only RPN the driver implements is 0 = pitch-bend sensitivity
+            channelRpnMsb[static_cast<std::size_t>(channel)] = event.value;
+            ++ignoredControls;
+            break;
+          case 100:  // RPN LSB
+            channelRpnLsb[static_cast<std::size_t>(channel)] = event.value;
+            ++ignoredControls;
+            break;
+          case 6: {  // data entry when an RPN is selected, otherwise the loop protocol's count
+            const bool rpn0 = channelRpnMsb[static_cast<std::size_t>(channel)] == 0 &&
+                              channelRpnLsb[static_cast<std::size_t>(channel)] == 0;
+            if (rpn0) {
+              // Measured: RPN 0 sets the channel's pitch-bend SENSITIVITY in semitones for both
+              // directions, overriding the tone's pbmin/pbmax, and it is lost on a program change.
+              channelBendRange[static_cast<std::size_t>(channel)] =
+                  std::clamp(static_cast<int>(event.value), 0, 127);
+              ++rpnBendRangeEvents;
+            } else {
+              ++ignoredControls;
+            }
+            break;
+          }
+          case 98:  // NRPN data: every NRPN vibrato/portamento attribute measured inert
+            ++nrpnControlEvents;
+            break;
+          case 99:  // the loop protocol's marker (20/30) and the NRPN Data1 address
             ++ignoredControls;
             break;
           case 0:  // VAB bank switch; the corpus only selects the current bank (value 0)
             ++ignoredControls;
             break;
           default:
+            // Every other controller (CC1/2/4/5/64/65/76/77/84/91-95/121 ...) measured INERT on the
+            // retail libsnd path: no PITCH and no VOL change. Counted, never silently dropped.
             ++droppedControlEvents;
             break;
         }
@@ -1322,9 +1374,14 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
       }
       case SeqKind::ProgramChange:
         channelProgram[static_cast<std::size_t>(channel)] = event.program;
+        // Measured: a program change reloads the tone and with it the bend sensitivity (an RPN 0
+        // override does not survive one).
+        channelBendRange[static_cast<std::size_t>(channel)] = -1;
         break;
       case SeqKind::PitchBend:
-        channelBends[static_cast<std::size_t>(channel)].push_back(BendRecord{modelTick, event.bend});
+        channelBends[static_cast<std::size_t>(channel)].push_back(
+            BendRecord{modelTick, event.bend, channelProgram[static_cast<std::size_t>(channel)],
+                       channelBendRange[static_cast<std::size_t>(channel)]});
         break;
       case SeqKind::Tempo: {
         bool clamped = false;
@@ -1472,177 +1529,339 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
   stats.droppedTracks = droppedNotes;
   stats.droppedEvents += droppedNotes;
 
-  // ---- pitch bend: classify per sounding note ONCE per channel -----------------------------------
+  // ---- pitch bend: THE MEASURED LIBSND LAW, and how the model approximates it --------------------
   //
-  // A bend is CHANNEL state in the source driver: it moves every voice sounding on the channel. The
-  // classification therefore runs on the channel's whole note set (lanes do not change the intervals);
-  // each lane then receives the gestures that fall inside its own time window below (a lane's
-  // concurrent notes are exactly the source voices a bend would move).
-  std::array<std::vector<Event>, kSonyChannels> channelBendEvents;
-  BendCounts bendCounts;
-  for (const std::vector<BendRecord>& bends : channelBends) {
-    bendCounts.total += static_cast<int>(bends.size());
+  // MEASURED against the retail FF5 driver through the SPU register tracer (scratch/pxresearch/
+  // impl_sonyseq/measure_mod.py + summarise_mod.py; 60+ synthetic packs, traces in measure/trace/).
+  // What the driver does:
+  //   * a pitch-bend event sets the bend state OF ITS CHANNEL'S CURRENT PROGRAM, not of the channel:
+  //     every SOUNDING voice whose channel currently selects that program is re-pitched - including
+  //     voices on OTHER channels sharing the program - while voices on other programs never move
+  //     (pp_same_prog vs pp_diff_prog_send0);
+  //   * each voice's offset is `fraction x its own tone's range` per direction (pbmax up, pbmin down),
+  //     so a key-split program's tones move by different amounts from ONE event (pp_keysplit_send0:
+  //     tone0 +6 semitones, tone1 +12 from the same event); a zero-range tone never moves;
+  //   * a bend set while no voice sounds is NOT applied to the next note: a note keyed on after a bend
+  //     starts at centre and is only repositioned by the NEXT bend event of its program, which
+  //     recomputes every sounding voice ABSOLUTELY from its key-on pitch (abs_down/abs_same/abs_half);
+  //   * the change is INSTANTANEOUS - a register step at the event tick, never a glide
+  //     (shape_slow/shape_fast: the pitch series is a staircase at the event ticks);
+  //   * RPN 0 (pitch-bend sensitivity) overrides the tone's range for the channel's program until a
+  //     program change (rpn0_up: a full bend moves +1200 cents for a range of 12; rpn0_down symmetric;
+  //     rpn0_then_prog: the override is lost on the program change);
+  //   * no driver-side LFO exists: CC1/CC2/CC4/CC5/CC64/CC65/CC76/CC77/CC84/CC91..CC95/CC121 and every
+  //     NRPN vibrato/portamento attribute (even with VAB vibW/vibT/porW/porT patched non-zero) leave
+  //     PITCH and VOL unchanged. The only pitch modulation in this driver is the bend wheel, and there
+  //     is no slur/portamento command at all (the format has no such status byte).
+  //
+  // THE MODEL has no continuous fractional wheel: 0xA4 slides whole semitones, 0xB4/0xB5/0xB6 carry an
+  // LFO, and 0xD8 tuning is a signed 1/128-octave step (~9.4 cents, which the Player quantises to
+  // 1/16-semitone internals, a 6.25-cent attainable grid). So each source gesture is carried per note:
+  //   * a PERIODIC run -> B4 (rate from the measured event period, WAVE FORM from the run's own level
+  //     shape: square/triangle/sine), B5 (depth from the run's peak-to-peak fraction) and B6 off at the
+  //     note end;
+  //   * ONE-SHOT movement -> an instant A4 step for each whole semitone crossed (length 1) plus a D8
+  //     event for the best fractional residual, both at the source event's tick;
+  //   * nothing is dropped: every source bend event is classified inaudible / vibrato / slide, and a
+  //     slide event is always carried by A4 and/or D8.
+  std::map<int, std::vector<const BendRecord*>> programBends;
+  for (int channel = 0; channel < kSonyChannels; ++channel) {
+    for (const BendRecord& bend : channelBends[static_cast<std::size_t>(channel)]) {
+      if (bend.program < 0) continue;  // channel never selected a program: measured inert
+      programBends[bend.program].push_back(&bend);
+    }
   }
-  if (bendCounts.total > 0) {
-    const std::vector<TempoPoint> tempoMap = buildTempoMap(seq, resolution, tempoClamped);
-    std::array<std::vector<std::size_t>, kSonyChannels> notesOfChannel;
-    for (std::size_t i = 0; i < notes.size(); ++i) {
-      notesOfChannel[static_cast<std::size_t>(notes[i].channel)].push_back(i);
-    }
-    for (auto& list : notesOfChannel) {
-      std::stable_sort(list.begin(), list.end(), [&notes](std::size_t a, std::size_t b) {
-        return notes[a].startTick < notes[b].startTick;
-      });
-    }
-    std::map<std::size_t, std::vector<BendPoint>> perNote;
-    for (int channel = 0; channel < kSonyChannels; ++channel) {
-      const auto& list = notesOfChannel[static_cast<std::size_t>(channel)];
-      for (const BendRecord& bend : channelBends[static_cast<std::size_t>(channel)]) {
-        std::size_t sounding = static_cast<std::size_t>(-1);
-        // The most recent note whose span contains the tick. With overlap lanes several notes may be
-        // sounding; the gesture is shared by the lane windows below, so attributing it to the newest
-        // key-on (the model's own "the last key-on owns the voice" rule) is enough here.
-        for (auto it = list.rbegin(); it != list.rend(); ++it) {
-          const NoteRecord& candidate = notes[*it];
-          if (candidate.startTick > bend.tick) continue;
-          if (bend.tick >= candidate.startTick && bend.tick < candidate.startTick + candidate.duration) {
-            sounding = *it;
-            break;
-          }
-        }
-        if (sounding == static_cast<std::size_t>(-1)) {
-          ++bendCounts.inaudible;
-          continue;
-        }
-        const NoteRecord& note = notes[sounding];
-        const VabTone& tone = vab.tones[static_cast<std::size_t>(note.toneIndex)];
-        if (tone.pbmin == 0 && tone.pbmax == 0) {
-          ++bendCounts.inaudible;
-          continue;
-        }
-        const double value = static_cast<double>(bend.value) - 8192.0;
-        if (std::abs(value) < 0.5) {
-          ++bendCounts.inaudible;
-          continue;
-        }
-        const double range =
-            value > 0.0 ? static_cast<double>(tone.pbmax) : static_cast<double>(tone.pbmin);
-        const double cents = value / 8192.0 * range * 100.0;
-        perNote[sounding].push_back(BendPoint{bend.tick, cents});
-      }
-    }
-
-    for (auto& [noteIndex, points] : perNote) {
-      const NoteRecord& note = notes[noteIndex];
-      std::vector<Event>& events = channelBendEvents[static_cast<std::size_t>(note.channel)];
-      const int noteEnd = note.startTick + note.duration;
-      std::stable_sort(points.begin(), points.end(),
-                       [](const BendPoint& a, const BendPoint& b) { return a.tick < b.tick; });
+  struct BendRun {
+    std::vector<const BendRecord*> events;
+    bool periodic = false;
+    int shape = 6;                   // FF7 LFO form: 1 square, 9 triangle, 6 sine
+    double amplitudeFraction = 0.0;  // half the peak-to-peak fraction
+    double halfPeriodTicks = 0.0;    // mean spacing between alternating extrema
+  };
+  std::map<int, std::vector<BendRun>> programRuns;      // stable storage: no reallocation below
+  std::map<const BendRecord*, const BendRun*> runOfEvent;
+  constexpr int kRunGapTicks = 96;                     // 2 quarters: a longer gap starts a new gesture
+  constexpr double kPeriodicAmplitudeFraction = 0.01;  // 2 cents at a 2-semitone range
+  for (auto& [program, events] : programBends) {
+    std::vector<BendRun> runs;
+    std::vector<const BendRecord*> run;
+    int previousTick = 0;
+    const auto finishRun = [&runs, &run]() {
+      if (run.empty()) return;
+      BendRun info;
+      info.events = run;
       double minimum = 1e9;
       double maximum = -1e9;
-      for (const BendPoint& point : points) {
-        minimum = std::min(minimum, point.cents);
-        maximum = std::max(maximum, point.cents);
-      }
-      const double amplitude = (maximum - minimum) * 0.5;
-      // Periodic run: at least three samples, one direction change and a real swing. FF5's common bend
-      // gesture is a fine ±5-cent square wave sampled five times inside a note, which is exactly what a
-      // B4/B5 LFO should carry — dropping it for want of a sixth sample would lose the corpus's most
-      // common modulation.
       int directionChanges = 0;
       int previousDirection = 0;
-      for (std::size_t i = 1; i < points.size(); ++i) {
-        const double delta = points[i].cents - points[i - 1].cents;
+      for (std::size_t i = 0; i < run.size(); ++i) {
+        const double fraction = (static_cast<double>(run[i]->value) - 8192.0) / 8192.0;
+        minimum = std::min(minimum, fraction);
+        maximum = std::max(maximum, fraction);
+        if (i == 0) continue;
+        const double previous = (static_cast<double>(run[i - 1]->value) - 8192.0) / 8192.0;
+        const double delta = fraction - previous;
         const int direction = delta > 1e-9 ? 1 : (delta < -1e-9 ? -1 : 0);
         if (direction != 0 && previousDirection != 0 && direction != previousDirection) {
           ++directionChanges;
         }
         if (direction != 0) previousDirection = direction;
       }
-      const bool periodic = points.size() >= 3 && directionChanges >= 1 && amplitude >= 2.0;
-      if (periodic) {
-        // The swing's period: the mean gap between alternating extrema, doubled.
-        std::vector<int> extremaTicks;
-        for (std::size_t i = 1; i + 1 < points.size(); ++i) {
-          const bool peak = points[i].cents >= points[i - 1].cents && points[i].cents >= points[i + 1].cents;
-          const bool trough = points[i].cents <= points[i - 1].cents && points[i].cents <= points[i + 1].cents;
-          if (peak || trough) extremaTicks.push_back(points[i].tick);
+      info.amplitudeFraction = (maximum - minimum) * 0.5;
+      info.periodic = run.size() >= 3 && directionChanges >= 1 &&
+                      info.amplitudeFraction >= kPeriodicAmplitudeFraction;
+      if (info.periodic) {
+        // The WAVE FORM from the run's own levels: two levels = square, a regular ramp up/down =
+        // triangle, many smooth intermediate levels = sine.
+        std::vector<long long> levels;
+        levels.reserve(run.size());
+        for (const BendRecord* bend : run) {
+          levels.push_back(std::llround((static_cast<double>(bend->value) - 8192.0) / 8192.0 * 1000.0));
         }
-        double halfPeriodTicks = 0.0;
-        if (extremaTicks.size() >= 2) {
-          halfPeriodTicks = static_cast<double>(extremaTicks.back() - extremaTicks.front()) /
-                            static_cast<double>(extremaTicks.size() - 1);
+        std::vector<long long> unique = levels;
+        std::sort(unique.begin(), unique.end());
+        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+        std::vector<long long> stepSizes;
+        for (std::size_t i = 1; i < levels.size(); ++i) {
+          if (levels[i] != levels[i - 1]) {
+            stepSizes.push_back(std::llabs(levels[i] - levels[i - 1]));
+          }
         }
-        if (halfPeriodTicks <= 0.0) {
-          halfPeriodTicks = static_cast<double>(std::max(note.duration, 1)) / 2.0;
+        std::sort(stepSizes.begin(), stepSizes.end());
+        stepSizes.erase(std::unique(stepSizes.begin(), stepSizes.end()), stepSizes.end());
+        if (unique.size() <= 2) {
+          info.shape = 1;  // square: LFO_FORM_01 is +full/-full
+        } else if (stepSizes.size() <= 2) {
+          info.shape = 9;  // triangle: LFO_FORM_09
+        } else {
+          info.shape = 6;  // sine: LFO_FORM_06
         }
-        const double cycleSeconds = 2.0 * halfPeriodTicks * secondsPerTickAt(tempoMap, note.startTick);
-        const double hz = cycleSeconds > 0.0 ? 1.0 / cycleSeconds : 5.0;
-        const int rateOperand = vibratoRateOperand(hz);
-        const int depthOperand = vibratoDepthOperand(amplitude);
-        Event arm;
-        arm.tick = note.startTick;
-        arm.opcode = 0xB4;
-        arm.category = Category::Control;
-        arm.mnemonic = "Vibrato";
-        arm.operandBytes = 3;
-        arm.raw[0] = 0;  // delay ticks
-        arm.raw[1] = static_cast<std::uint8_t>(rateOperand & 0x7F);
-        arm.raw[2] = 6;  // the standard vibrato wave form
-        arm.operand = rateOperand;
-        events.push_back(arm);
-        Event depth;
-        depth.tick = note.startTick;
-        depth.opcode = 0xB5;
-        depth.category = Category::Control;
-        depth.mnemonic = "VibratoDepth";
-        depth.operandBytes = 1;
-        depth.raw[0] = static_cast<std::uint8_t>(depthOperand & 0xFF);
-        depth.operand = depthOperand;
-        events.push_back(depth);
-        Event off;
-        off.tick = std::max(noteEnd, note.startTick + 1);
-        off.opcode = 0xB6;
-        off.category = Category::Control;
-        off.mnemonic = "VibratoOff";
-        off.operandBytes = 0;
-        events.push_back(off);
-        bendCounts.vibrato += static_cast<int>(points.size());
-        ++bendCounts.vibratoRuns;
-        bendCounts.b4Events += 2;
-        continue;
+        // The LFO cycle: mean gap between alternating extrema, doubled.
+        std::vector<int> extrema;
+        for (std::size_t i = 1; i + 1 < run.size(); ++i) {
+          const double current = (static_cast<double>(run[i]->value) - 8192.0) / 8192.0;
+          const double previous = (static_cast<double>(run[i - 1]->value) - 8192.0) / 8192.0;
+          const double next = (static_cast<double>(run[i + 1]->value) - 8192.0) / 8192.0;
+          const bool peak = current >= previous && current >= next;
+          const bool trough = current <= previous && current <= next;
+          if (peak || trough) extrema.push_back(run[i]->tick);
+        }
+        if (extrema.size() >= 2) {
+          info.halfPeriodTicks = static_cast<double>(extrema.back() - extrema.front()) /
+                                 static_cast<double>(extrema.size() - 1);
+        }
+        if (info.halfPeriodTicks <= 0.0) {
+          info.halfPeriodTicks =
+              std::max(1.0, static_cast<double>(run.back()->tick - run.front()->tick) / 4.0);
+        }
       }
-      // Non-periodic: a chain of A4 slides, one per whole semitone crossed. Everything that never
-      // reaches a whole semitone is counted as dropped (the model's slide operand is in semitones).
-      ++bendCounts.slideRuns;
-      int emittedSemitones = 0;
-      for (std::size_t i = 0; i < points.size(); ++i) {
-        const int target = std::clamp(static_cast<int>(std::lround(points[i].cents / 100.0)), -24, 24);
-        if (target == emittedSemitones) {
-          ++bendCounts.dropped;
-          continue;
-        }
-        const int nextTick =
-            i + 1 < points.size() ? points[i + 1].tick : std::max(noteEnd, points[i].tick + 1);
-        const int length = std::clamp(nextTick - points[i].tick, 1, 255);
-        Event slide;
-        slide.tick = points[i].tick;
-        slide.opcode = 0xA4;
-        slide.category = Category::Control;
-        slide.mnemonic = "PitchSlide";
-        slide.operandBytes = 2;
-        slide.raw[0] = static_cast<std::uint8_t>(length & 0xFF);
-        slide.raw[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(
-            std::clamp(target - emittedSemitones, -127, 127)));
-        slide.operand = length;
-        events.push_back(slide);
-        ++bendCounts.a4Events;
-        emittedSemitones = target;
-        ++bendCounts.slide;
-      }
+      runs.push_back(std::move(info));
+      run.clear();
+    };
+    for (const BendRecord* bend : events) {
+      if (!run.empty() && bend->tick - previousTick > kRunGapTicks) finishRun();
+      run.push_back(bend);
+      previousTick = bend->tick;
+    }
+    finishRun();
+    programRuns[program] = std::move(runs);
+    for (const BendRun& info : programRuns[program]) {
+      for (const BendRecord* bend : info.events) runOfEvent[bend] = &info;
     }
   }
-  stats.droppedEvents += bendCounts.dropped;
+
+  std::map<int, std::vector<std::size_t>> programNotes;
+  for (std::size_t i = 0; i < notes.size(); ++i) {
+    programNotes[notes[i].programSlot].push_back(i);
+  }
+  const auto effectiveRangeFor = [&vab](const NoteRecord& note, const BendRecord& bend) -> int {
+    if (bend.rangeOverride >= 0) return bend.rangeOverride;  // RPN 0: symmetric semitones
+    const VabTone& tone = vab.tones[static_cast<std::size_t>(note.toneIndex)];
+    return bend.value >= 0x2000 ? tone.pbmax : tone.pbmin;
+  };
+
+  BendCounts bendCounts;
+  for (const std::vector<BendRecord>& bends : channelBends) {
+    bendCounts.total += static_cast<int>(bends.size());
+  }
+  int vibratoRuns = 0;
+  int squareRuns = 0;
+  int triangleRuns = 0;
+  int sineRuns = 0;
+  int d8Events = 0;
+  std::vector<std::vector<Event>> noteBendEvents(notes.size());
+  if (bendCounts.total > 0) {
+    const std::vector<TempoPoint> tempoMap = buildTempoMap(seq, resolution, tempoClamped);
+    // ---- classification (once per source event, so the totals always add up) --------------------
+    for (const std::vector<BendRecord>& bends : channelBends) {
+      for (const BendRecord& bend : bends) {
+        const auto found = programNotes.find(bend.program);
+        bool audible = false;
+        if (bend.program >= 0 && found != programNotes.end()) {
+          for (const std::size_t noteIndex : found->second) {
+            const NoteRecord& note = notes[noteIndex];
+            if (bend.tick < note.startTick || bend.tick >= note.startTick + note.duration) continue;
+            if (effectiveRangeFor(note, bend) == 0) continue;
+            audible = true;
+            break;
+          }
+        }
+        if (!audible || bend.value == 0x2000) {
+          // No sounding voice of the program, a zero-range tone, or a centre value: the event moves
+          // nothing, exactly as the driver's own register writes show.
+          ++bendCounts.inaudible;
+          continue;
+        }
+        const auto runIt = runOfEvent.find(&bend);
+        if (runIt != runOfEvent.end() && runIt->second->periodic) {
+          ++bendCounts.vibrato;
+        } else {
+          ++bendCounts.slide;
+        }
+      }
+    }
+    // ---- per-note emission of the gestures this note hears --------------------------------------
+    for (std::size_t noteIndex = 0; noteIndex < notes.size(); ++noteIndex) {
+      NoteRecord& note = notes[noteIndex];
+      if (note.programSlot < 0) continue;
+      const auto programIt = programBends.find(note.programSlot);
+      if (programIt == programBends.end()) continue;
+      const auto runsIt = programRuns.find(note.programSlot);
+      std::vector<const BendRecord*> inNote;
+      for (const BendRecord* bend : programIt->second) {
+        if (bend->tick < note.startTick) continue;
+        if (bend->tick >= note.startTick + note.duration) break;
+        inNote.push_back(bend);
+      }
+      if (inNote.empty()) continue;
+      std::vector<Event>& events = noteBendEvents[noteIndex];
+      const int noteEnd = note.startTick + note.duration;
+      // The periodic gesture this note hears (the run with the most events inside the note), if any.
+      std::map<const BendRun*, int> runCounts;
+      for (const BendRecord* bend : inNote) {
+        const auto runIt = runOfEvent.find(bend);
+        if (runIt != runOfEvent.end()) ++runCounts[runIt->second];
+      }
+      const BendRun* periodic = nullptr;
+      int periodicCount = 0;
+      for (const auto& [run, count] : runCounts) {
+        if (run->periodic && count > periodicCount) {
+          periodic = run;
+          periodicCount = count;
+        }
+      }
+      if (periodic != nullptr) {
+        const int rangeSemitones = effectiveRangeFor(note, *periodic->events.front());
+        const double amplitudeCents =
+            periodic->amplitudeFraction * static_cast<double>(rangeSemitones) * 100.0;
+        if (amplitudeCents >= 2.0) {
+          const double cycleSeconds = 2.0 * periodic->halfPeriodTicks *
+                                      secondsPerTickAt(tempoMap, periodic->events.front()->tick);
+          const double hz = cycleSeconds > 0.0 ? 1.0 / cycleSeconds : 5.0;
+          const int rateOperand = vibratoRateOperand(hz);
+          const int depthOperand = vibratoDepthOperand(amplitudeCents);
+          Event arm;
+          arm.tick = note.startTick;
+          arm.opcode = 0xB4;
+          arm.category = Category::Control;
+          arm.mnemonic = "Vibrato";
+          arm.operandBytes = 3;
+          arm.raw[0] = 0;
+          arm.raw[1] = static_cast<std::uint8_t>(rateOperand & 0x7F);
+          arm.raw[2] = static_cast<std::uint8_t>(periodic->shape);
+          arm.operand = rateOperand;
+          events.push_back(arm);
+          Event depth;
+          depth.tick = note.startTick;
+          depth.opcode = 0xB5;
+          depth.category = Category::Control;
+          depth.mnemonic = "VibratoDepth";
+          depth.operandBytes = 1;
+          depth.raw[0] = static_cast<std::uint8_t>(depthOperand & 0xFF);
+          depth.operand = depthOperand;
+          events.push_back(depth);
+          Event off;
+          off.tick = noteEnd;
+          off.opcode = 0xB6;
+          off.category = Category::Control;
+          off.mnemonic = "VibratoOff";
+          off.operandBytes = 0;
+          events.push_back(off);
+          ++bendCounts.b4Events;
+          ++vibratoRuns;
+          if (periodic->shape == 1) ++squareRuns;
+          else if (periodic->shape == 9) ++triangleRuns;
+          else ++sineRuns;
+        }
+      }
+      // The one-shot movement: instant A4 whole-semitone steps + a D8 fractional residual chosen on
+      // the Player's attainable 1/16-semitone grid. The gesture's own state starts at zero for this
+      // note because the driver does not carry a bend into a key-on (abs_same measures exactly that).
+      int emittedSemitones = 0;
+      int emittedTuning = 0;
+      for (const BendRecord* bend : inNote) {
+        const auto runIt = runOfEvent.find(bend);
+        if (runIt != runOfEvent.end() && runIt->second->periodic) continue;  // carried by the LFO
+        const int rangeSemitones = effectiveRangeFor(note, *bend);
+        if (rangeSemitones == 0) continue;
+        const double fraction = (static_cast<double>(bend->value) - 8192.0) / 8192.0;
+        const double cents = fraction * static_cast<double>(rangeSemitones) * 100.0;
+        // Pick the whole-semitone step and the D8 residual that together land closest to `cents` on
+        // the Player's grid: A4 is exact semitones (16 internals each), D8 is lround(raw*1.5)/16.
+        int bestStep = emittedSemitones;
+        int bestRaw = emittedTuning;
+        double bestError = 1e9;
+        const int centerStep = static_cast<int>(std::lround(cents / 100.0));
+        for (int candidateStep = centerStep - 1; candidateStep <= centerStep + 1; ++candidateStep) {
+          if (candidateStep < -127 || candidateStep > 127) continue;
+          const double residual = cents - static_cast<double>(candidateStep) * 100.0;
+          for (int raw = -127; raw <= 127; ++raw) {
+            const long long internals = std::llround(static_cast<double>(raw) * 1.5);
+            const double applied = static_cast<double>(internals) / 16.0 * 100.0;
+            const double residualError = std::abs(residual - applied);
+            if (residualError < bestError) {
+              bestError = residualError;
+              bestStep = candidateStep;
+              bestRaw = raw;
+            }
+          }
+        }
+        if (bestStep != emittedSemitones) {
+          Event step;
+          step.tick = bend->tick;
+          step.opcode = 0xA4;
+          step.category = Category::Control;
+          step.mnemonic = "PitchSlide";
+          step.operandBytes = 2;
+          step.raw[0] = 1;  // instantaneous: the driver applies the bend as a register STEP
+          step.raw[1] = static_cast<std::uint8_t>(
+              static_cast<std::int8_t>(std::clamp(bestStep - emittedSemitones, -127, 127)));
+          step.operand = 1;
+          events.push_back(step);
+          emittedSemitones = bestStep;
+          ++bendCounts.a4Events;
+        }
+        if (bestRaw != emittedTuning) {
+          Event tuning;
+          tuning.tick = bend->tick;
+          tuning.opcode = 0xD8;
+          tuning.category = Category::Control;
+          tuning.mnemonic = "Tuning";
+          tuning.operandBytes = 1;
+          tuning.raw[0] = static_cast<std::uint8_t>(static_cast<std::int8_t>(bestRaw));
+          tuning.operand = bestRaw;
+          events.push_back(tuning);
+          emittedTuning = bestRaw;
+          ++d8Events;
+        }
+      }
+    }
+    std::map<const BendRun*, bool> slideRunSeen;
+    for (const auto& [bend, run] : runOfEvent) {
+      if (!run->periodic) slideRunSeen[run] = true;
+    }
+    bendCounts.slideRuns = static_cast<int>(slideRunSeen.size());
+  }
 
   // ---- per-track emission: each note with its baked state, then the channel's bend gestures ------
   //
@@ -1653,6 +1872,21 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
   // exactly the state its source channel had at its onset (this is what makes the packing above safe).
   std::vector<std::vector<Event>> trackEvents(static_cast<std::size_t>(trackCount));
   const double masterGain = static_cast<double>(std::clamp(vab.masterVolume, 0, 127)) / 127.0;
+  // The `A8` expression bake, ONE formula for the note-onset snapshot and the mid-note CC11 events.
+  // MEASURED: expression is SQUARED (cc11=127/96/64/32/16/0 -> VOL 10157/5803/2578/644/161/0 at a fixed
+  // velocity), exactly like CC7 and velocity, and it is live inside a sounding note (cc11_mid).
+  const auto expressionFor = [&](const NoteRecord& note, int cc11) -> int {
+    const double velocity = static_cast<double>(std::clamp<int>(note.velocity, 0, 127)) / 127.0;
+    const VabTone& tone = vab.tones[static_cast<std::size_t>(note.toneIndex)];
+    const double toneGain = static_cast<double>(std::clamp(tone.vol, 0, 127)) / 127.0;
+    const double programGain =
+        static_cast<double>(std::clamp(programVolumeFor(note.programSlot), 0, 127)) / 127.0;
+    const double expression = static_cast<double>(std::clamp(cc11, 0, 127)) / 127.0;
+    return std::clamp(
+        static_cast<int>(std::lround(127.0 * velocity * velocity * toneGain * programGain *
+                                     masterGain * expression * expression)),
+        0, 127);
+  };
   int emittedNotes = 0;
   for (int t = 0; t < trackCount; ++t) {
     std::vector<std::size_t>& trackNoteList = trackNotes[static_cast<std::size_t>(t)];
@@ -1668,10 +1902,17 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
     int stateVolume = 127;
     int statePan = 64;
     int stateProgram = -1;
+    int stateTuning = 0;  // 0xD8 raw in force on this track
     bool stateReverb = false;
     for (const std::size_t noteIndex : trackNoteList) {
       const NoteRecord& note = notes[noteIndex];
       const VabTone& tone = vab.tones[static_cast<std::size_t>(note.toneIndex)];
+      // MEASURED: a bend never carries into a key-on - each note starts at centre - so any 0xD8 residual
+      // left by the previous note's gesture is cleared before this note begins.
+      if (stateTuning != 0) {
+        events.push_back(makeControlEvent(note.startTick, 0xD8, Category::Control, "Tuning", 0, 1));
+        stateTuning = 0;
+      }
       // 0xA1: the bank program IS the tone record, so the key split travels as program changes.
       if (stateProgram != note.toneIndex) {
         events.push_back(makeControlEvent(note.startTick, 0xA1, Category::Control, "ProgramChange",
@@ -1689,19 +1930,11 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           ++stats.volumeEvents;
         }
       }
-      // 0xA8: velocity² × tone volume × program volume × master volume × CC11, the source's own product
-      // folded into the expression lane (docs/104 §4.4; the exact product law is [INFERRED]).
+      // 0xA8: velocity² × tone volume × program volume × master volume × CC11², the source's own
+      // measured product folded into the expression lane (docs/104 §4.4; the exact tone/program/master
+      // product law is [INFERRED] in docs/100 §4.2).
       {
-        const double velocity = static_cast<double>(std::clamp<int>(note.velocity, 0, 127)) / 127.0;
-        const double toneGain = static_cast<double>(std::clamp(tone.vol, 0, 127)) / 127.0;
-        const double programGain =
-            static_cast<double>(std::clamp(programVolumeFor(note.programSlot), 0, 127)) / 127.0;
-        const double expressionGain =
-            static_cast<double>(std::clamp(note.expressionAtNote, 0, 127)) / 127.0;
-        const int expression = std::clamp(
-            static_cast<int>(std::lround(127.0 * velocity * velocity * toneGain * programGain *
-                                         masterGain * expressionGain)),
-            0, 127);
+        const int expression = expressionFor(note, note.expressionAtNote);
         if (stateExpression != expression) {
           events.push_back(makeControlEvent(note.startTick, 0xA8, Category::Control, "Expression",
                                             expression, 1));
@@ -1744,11 +1977,19 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
       noteEvent.deltaTime = note.duration;
       noteEvent.operandBytes = 0;
       events.push_back(std::move(noteEvent));
+      // The bend gestures this note hears (built in the measured-law block above): instant A4 steps,
+      // the 0xD8 fractional residual, and/or the B4/B5/B6 vibrato approximation.
+      for (const Event& bendEvent : noteBendEvents[noteIndex]) {
+        events.push_back(bendEvent);
+        if (bendEvent.opcode == 0xD8) {
+          stateTuning = static_cast<int>(static_cast<std::int8_t>(bendEvent.raw[0]));
+        }
+      }
       ++emittedNotes;
     }
-    // The pitch-bend gestures of every channel this track carries, windowed to that channel's own notes
-    // here: in the source a bend moves all voices of its channel, so a track that happens to carry
-    // several channels' notes sequentially gets each channel's gestures only over that channel's span.
+    // The channel-level events of every channel this track carries, windowed to the channel's own notes
+    // here: CC7/CC10/CC11 measured live mid-note, so a change inside the channel's span is re-emitted
+    // at its own tick (the first note's bakes already carry the state at each onset).
     std::array<int, kSonyChannels> firstTick{};
     std::array<int, kSonyChannels> lastTick{};
     firstTick.fill(0x7FFFFFFF);
@@ -1762,10 +2003,6 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
     }
     for (int channel = 0; channel < kSonyChannels; ++channel) {
       if (lastTick[static_cast<std::size_t>(channel)] < 0) continue;
-      // The channel's own CC7/CC10 events inside this track's span for that channel: the first note's
-      // bake set the value at its onset, so only changes AFTER that onset are (re)emitted here. That is
-      // what makes a mid-note volume/pan change survive on every track carrying the channel, which is
-      // requirement (2) of the overlap-lane contract.
       for (const ChannelControlEvent& control :
            channelControls[static_cast<std::size_t>(channel)]) {
         if (control.tick <= firstTick[static_cast<std::size_t>(channel)] ||
@@ -1776,18 +2013,27 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           events.push_back(makeControlEvent(control.tick, 0xA3, Category::Control, "Volume",
                                             control.operand, 1));
           ++stats.volumeEvents;
-        } else {
+        } else if (control.kind == ChannelControlKind::Pan) {
           events.push_back(makeControlEvent(control.tick, 0xAA, Category::Control, "Pan",
                                             control.operand, 1));
           ++stats.panEvents;
+        } else {
+          // Mid-note CC11: recompute the expression bake for the channel note sounding at that tick.
+          const NoteRecord* sounding = nullptr;
+          for (const std::size_t noteIndex : trackNoteList) {
+            const NoteRecord& note = notes[noteIndex];
+            if (note.channel != channel) continue;
+            if (control.tick < note.startTick || control.tick >= note.startTick + note.duration) {
+              continue;
+            }
+            sounding = &note;
+          }
+          if (sounding == nullptr) continue;
+          const int expression = expressionFor(*sounding, control.operand);
+          events.push_back(makeControlEvent(control.tick, 0xA8, Category::Control, "Expression",
+                                            expression, 1));
+          ++stats.expressionEvents;
         }
-      }
-      for (const Event& bendEvent : channelBendEvents[static_cast<std::size_t>(channel)]) {
-        if (bendEvent.tick < firstTick[static_cast<std::size_t>(channel)] ||
-            bendEvent.tick > lastTick[static_cast<std::size_t>(channel)] + 1) {
-          continue;
-        }
-        events.push_back(bendEvent);
       }
     }
   }
@@ -2025,9 +2271,31 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
              std::to_string(bendCounts.inaudible) + " vibrato=" + std::to_string(bendCounts.vibrato) +
              " slide=" + std::to_string(bendCounts.slide) + " dropped=" +
              std::to_string(bendCounts.dropped) + " vibrato_runs=" +
-             std::to_string(bendCounts.vibratoRuns) + " slide_runs=" +
-             std::to_string(bendCounts.slideRuns) + " a4=" + std::to_string(bendCounts.a4Events) +
-             " b4=" + std::to_string(bendCounts.b4Events));
+             std::to_string(vibratoRuns) + " slide_runs=" + std::to_string(bendCounts.slideRuns) +
+             " a4=" + std::to_string(bendCounts.a4Events) + " d8=" + std::to_string(d8Events) +
+             " b4=" + std::to_string(bendCounts.b4Events) + " square_runs=" +
+             std::to_string(squareRuns) + " triangle_runs=" + std::to_string(triangleRuns) +
+             " sine_runs=" + std::to_string(sineRuns));
+  stats.note("bend law (measured): 14-bit LSB-first, centre 0x2000, applied INSTANTLY to sounding "
+             "voices of the sending channel's CURRENT PROGRAM (cross-channel when a program is shared; "
+             "each voice by its own tone's pbmin/pbmax); a note keyed on later starts at centre and is "
+             "only moved by the next bend of that program, so nothing is baked into the note key; "
+             "residual fractional offsets are carried by 0xD8 tuning on the Player's 6.25-cent grid");
+  stats.note("no driver LFO and no slur: measured inert on the retail libsnd path - CC1/CC2/CC4/CC5/"
+             "CC11(pitch)/CC64/CC65/CC76/CC77/CC84/CC91..CC95/CC121 and every NRPN vibrato/portamento "
+             "attribute (VAB vibW/vibT/porW/porT patched non-zero included) leave PITCH and VOL "
+             "unchanged; the observed legato is ADSR release + overlap, reproduced by the model's full "
+             "written spans");
+  if (rpnBendRangeEvents > 0) {
+    stats.note("RPN 0 pitch-bend sensitivity: " + std::to_string(rpnBendRangeEvents) +
+               " event(s) - measured to override the tone's pbmin/pbmax for the channel's program, in "
+               "semitones both directions, until a program change reloads the tone");
+  }
+  if (nrpnControlEvents > 0) {
+    stats.note("NRPN data: " + std::to_string(nrpnControlEvents) +
+               " CC98 event(s), including the VAB-attribute path the Sony manual documents as 'not "
+               "currently supported' for vibrato/portamento (measured inert)");
+  }
   stats.note("note pairing: overlaps=" + std::to_string(overlaps) + " retriggers=" +
              std::to_string(retriggers) + " unmatched_offs=" + std::to_string(unmatchedOffs) +
              " hanging=" + std::to_string(hangingNotes) + " tone_misses=" +
@@ -2035,15 +2303,17 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
   stats.droppedEvents += droppedControlEvents;
   if (droppedControlEvents > 0) {
     stats.note("dropped " + std::to_string(droppedControlEvents) +
-               " control change(s) with no model lane (no expression/damper/NRPN lane in this corpus)");
+               " controller event(s) measured INERT on this driver (no PITCH/VOL lane they could "
+               "carry): CC1/2/4/5/64/65/76/77/84/91-95/121 family");
   }
   if (ignoredControls > 0) {
     stats.note("consumed " + std::to_string(ignoredControls) +
-               " loop/bank control change(s) at the song level (CC99/CC6 loop protocol, CC0 bank switch)");
+               " loop/bank/RPN control change(s) at the song level (CC99/CC6 loop protocol, CC0 bank "
+               "switch, RPN selection)");
   }
   if (foldedExpressionControls > 0) {
     stats.note("folded " + std::to_string(foldedExpressionControls) +
-               " CC11 expression event(s) into the expression lane");
+               " CC11 expression event(s) into the expression lane with the measured SQUARED law");
   }
   if (loop.present) {
     stats.note("loop: CC99=20 at tick " + std::to_string(loop.startTick) + " -> CC99=30 at tick " +
@@ -2098,9 +2368,9 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
              std::to_string(stats.notes) + " note(s), " + std::to_string(stats.emittedEvents) +
              " emitted event(s), " + std::to_string(stats.programs) + " articulation(s) from " +
              std::to_string(vab.tones.size()) + " tone record(s)");
-  stats.note("velocity², CC7² and the squared pan split baked for the model's linear lanes (docs/100 "
-             "§4.2/§4.3; docs/104 §4.4); tone x program x master volume folded into the expression "
-             "lane (product law [INFERRED])");
+  stats.note("velocity², CC7², CC11² and the squared pan split baked for the model's linear lanes "
+             "(measured: docs/100 §4.2/§4.3; docs/104 §4.4); tone x program x master volume folded into "
+             "the expression lane (product law [INFERRED])");
   sequence.diagnostics = stats.diagnostics;
 
   if (sequence.tracks.empty()) {

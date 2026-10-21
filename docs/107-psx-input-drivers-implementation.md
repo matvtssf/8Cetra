@@ -70,13 +70,15 @@ folder? … CTpsx just doesn't do anything".
 
 The chain walk now searches for a `_lib` that is not a sibling (2026-10-20, `psf_file.h`): after the
 normal sibling, the same **relative name** is looked for, bounded and by exact name, in the song's parent
-directory, the song directory's subdirectories (two levels) and the parent's subdirectories (one level).
-So a set unpacked as `CTPSX/songs/*.psf` with `CTPSX/ct.psflib`, or with the library in a `lib/` beside
-the songs, loads as-is. `..` references are still refused, hidden/build/scratch-style directories are
-skipped, and a small entry budget bounds the walk. If the library is genuinely absent the load error now
-says so **and tells the user to copy it next to the songs**. On this machine the real `ct.psflib` was
-placed beside the CT songs after the report, so `CTPSX` now opens (and `--selftest-psx` runs the ctpsx
-case instead of skipping it).
+directory, the song directory's own subdirectories (two levels) and the song's grandparent. So a set
+unpacked as `CTPSX/songs/*.psf` with `CTPSX/ct.psflib`, or with the library in a `lib/` inside the songs
+folder, loads as-is. **Sibling folders are deliberately not searched** — taking a library from a folder
+beside the song's parent attached the repository's `FF8PSF/ff8.psflib` to an unrelated minipsf (the
+`psf_writer` missing-companion check caught it) and could attach one set's library to another set's songs.
+`..` references are still refused, hidden/build/scratch-style directories are skipped, and a small entry
+budget bounds the walk. If the library is genuinely absent the load error now says so **and tells the user
+to copy it next to the songs**. On this machine the real `ct.psflib` was placed beside the CT songs after
+the report, so `CTPSX` now opens (and `--selftest-psx` runs the ctpsx case instead of skipping it).
 
 ---
 
@@ -114,13 +116,18 @@ case instead of skipping it).
 * One model track per source channel, **split into overlap lanes** so a track is monophonic (see §6.1).
 * One bank articulation per used tone record, one baked `0xA1` program change per `(tone, ADSR)` used —
   the VAB program/key split is baked, exactly as the FF8 importer bakes its regions.
-* Volume laws: `A8` = velocity² × tone volume × program mvol × master volume × CC11 (linear product,
-  docs/104 §4.4 `[INFERRED]`), `A3` = CC7², `AA` = squared pan inverted into the Player's linear ramp;
+* Volume laws: `A8` = velocity² × tone volume × program mvol × master volume × CC11² (**CC11 measured
+  squared**, docs/110 §3.2), `A3` = CC7², `AA` = squared pan inverted into the Player's linear ramp;
   tone reverb-on → `C2/C3`.
-* Pitch bend: 14-bit LSB-first, centre 0x2000, per-tone semitone range. Runs are classified and counted:
-  inaudible (source no-op), vibrato (`B4`+`B5`+`B6`), slide (`A4` chains), and dropped sub-semitone
-  gestures (`A4` operands are whole semitones) — `sum(classes) == source bends` is asserted for both
-  corpora.
+* Pitch bend: 14-bit LSB-first, centre 0x2000, per-tone semitone range, **per-program attribution**,
+  **instant steps, no key-on persistence** (measured 2026-10-20, docs/110 §3.3). Runs are classified and
+  counted: inaudible (source no-op), periodic → `B4`+`B5`+`B6` (form from the run's shape: 1 square /
+  9 triangle / 6 sine), one-shot → instant `A4` steps of length 1 + a `0xD8` residual on the Player's
+  6.25-cent grid. **No class is dropped** — the previous "dropped sub-semitone gestures" class is gone
+  (was FF5 3,987 + FF1 141 events) and `sum(classes) == source bends` is still asserted for both corpora.
+  RPN 0 (bend sensitivity) is parsed and cleared by a program change. The driver has **no LFO, no
+  portamento and no slur** (every related CC/NRPN path measured inert; CC64 does not hold notes) — the
+  audible legato is ADSR release + the written overlap the lane split already preserves.
 * Loops: `0xC8` at the `CC99=20` tick on **every** track, `0xCA` at `CC99=30`, then `0xA0`; songs without
   a loop end linearly (`109 Requiem`).
 * Tempo: the header tempo and every `FF 51` become `0xE8` events through the FF8 importer's divisor law.
@@ -147,8 +154,9 @@ case instead of skipping it).
 Both rows are **exactly** docs/100 §2.6 and docs/101 §2 — the implementation reproduces the research
 census, not an approximation of it. The FF5 shared bank is 215,712 bytes (39 VAGs) copied per song; the
 FF1 per-song VABs total 6,414,928 bytes over the corpus. Named, counted approximations (never silent):
-the sub-semitone bend drops, the unmeasured CC10+tone-pan combination law, and `reverbType = 0` because a
-Sony SEQ header carries no PSX reverb preset (the host `rtype` byte is reported, not baked).
+the unmeasured CC10+tone-pan combination law and the pitch-bend residual on the Player's 6.25-cent grid
+(docs/110 §3.6). The early `reverbType = 0` note is superseded: FF5's host `rtype` and the AKAO default
+template are now parsed onto the model (docs/107 §3.3 reverb bullet).
 
 ---
 
@@ -177,7 +185,12 @@ Sony SEQ header carries no PSX reverb preset (the host `rtype` byte is reported,
   (`0x90..0x97` starts + `0x85` jump → `C8` + `CA` infinite or `C9` count; `0x7F` infinite), instrument
   (`0x87` → `A1`), reverb send/config (`0x89/0x8A/0xA2/0xA3` → `C2/C3` + `sequence.reverbType`),
   tempo (`0xA5` → `E8` global lane), tuning/transpose (`0x88`, `0xC0`), and the counted-dropped classes
-  (packed config, LFOs, silent callback, retrigger, reverb/mix config) reported in `stats.diagnostics`.
+  (packed config, silent callback, retrigger, reverb/mix config) reported in `stats.diagnostics`.
+  **Modulation (2026-10-20 round, docs/110 §4): the four driver engines are now CARRIED, not dropped:**
+  `0xD2/0xD3` vibrato → `B4/B5/B6`, `0xD4/0xD5` tremolo → `B8/B9/BA`, `0xD0/0xD1` auto-pan → `AA` +
+  `BC/BD/BE`, `0xD6..0xDA` pitch slide → a per-note key offset + relative `A4` ramps, state replicated
+  onto every overlap lane; `stats.autoPanCommands`/`vibratoCommands`/`tremoloCommands`/`pitchSlideCommands`
+  carry the counts (FF6 34/20/28/0, CT 355/2/0/0) and `droppedEvents` fell by exactly that set.
   **Reverb (2026-10-20 follow-up):** `0xA3`'s argument addresses the SNTp driver's own 36-entry table,
   not the AKAO template set, so it is mapped onto the AKAO presets by name/index (`reverbTypeForSntpType`:
   the driver's `0` = its first room → Studio Small, 1..6 carry as AKAO templates, anything else → the
@@ -391,20 +404,24 @@ density check is a range.) The FF9 collection spuDest is the measured constant 0
   (Hall, 4) is used whenever the source names nothing this mapping can carry, and the raw source value
   is always in the diagnostics. A future round could calibrate each source table against the SPU preset
   bytes (the FF9 collection carries its own), which would turn this from a name map into an exact one.
-* **Pitch-bend shapes** (family A): vibrato and slides are approximated (`B4/B5/B6`, `A4`), and
-  sub-semitone non-periodic gestures cannot be an `A4` operand and are counted in `droppedEvents`.
-  `sum(classes) == source bends` is asserted.
+* **Pitch-bend shapes** (family A): periodic runs → `B4/B5/B6` (form from the run's shape), one-shot
+  movement → instant `A4` steps + a `0xD8` residual on the Player's 6.25-cent grid. Sub-semitone gestures
+  are **carried**, not dropped (the old dropped class is gone; docs/110 §3.5/§3.6), and
+  `sum(classes) == source bends` is asserted. The driver has no LFO/portamento/slur at all (measured,
+  docs/110 §3.2/§3.4) — reproducing that absence is the correct conversion.
 * **Pan law**: a channel's CC10 is not combined with a tone's own pan (the source combination law is
   unmeasured, docs/100 §4.3); reported per song.
-* **`reverbType`** is 0 for both families unless the TOSE sequence carries a `0xA3` preset (then clamped
-  0..9); the FF9 target's reverb preset is not derived from the source hardware.
+* **`reverbType`** is a real AKAO template for every one of these imports (docs/107 §3.3 reverb bullet):
+  FF5 from the host `rtype`, FF1 from the AKAO default Hall, SNTp from `0xA3` or Hall — never left at 0.
 * **Post-loop events** are kept in the model (they are audible on straight playback and no note is
   dropped); FF5 corpus: 163 events / 4 notes after `CC99=30`.
 * **SNTp approximated classes**: record pan is not per-note expressible and is named; packed config
-  `0xB0..0xB8`, LFOs `0xD0..0xD5`, reverb/mix `0xA0/A1/A4`, `0x8C` retrigger and `0x8B` are counted and
-  dropped (no silent drops; `unknownCommands == 0` on both corpora). `0x7E` loop count is treated as two
-  passes (the global is game-side, OPEN), and one CT song (201) has a per-song bank table that diverges
-  from the library payload by two ids (reported).
+  `0xB0..0xB8`, reverb/mix `0xA0/A1/A4`, `0x8C` retrigger and `0x8B` are counted and dropped (no silent
+  drops; `unknownCommands == 0` on both corpora). **The LFOs/pitch slide are no longer dropped**: the four
+  engines are carried (docs/110 §4.3) with their residual approximations named in diagnostics
+  (depth/rate rounding, phase reset, symmetric tremolo swing, one-sided pan law, whole-semitone slide
+  quantisation). `0x7E` loop count is treated as two passes (the global is game-side, OPEN), and one CT
+  song (201) has a per-song bank table that diverges from the library payload by two ids (reported).
 * **Sequence id**: a Sony SEQ has no id field, so the model gets `id = 1` (the Player reserves 82 and 0
   means none); the id is not carried into an FF9 export.
 * **FF1** has 37% same-channel overlap notes; the lane split makes them all playable in the target, at the
@@ -415,9 +432,9 @@ density check is a range.) The FF9 collection spuDest is the measured constant 0
 * **CT fixture / the CTPSX set needs its library**: the committed tests skip the CT corpus without the
   user's `ct.psflib`; the real library (430,615 B) is evidence under `scratch/psxresearch/externals/`,
   never committed, and the application needs it beside the CT songs or in one of the nearby folders the
-  `_lib` search of §2.1 examines. The search is deliberately bounded (two levels below the song folder,
-  one level beside it, a 4,000-entry budget); a file whose library lives farther away must have it copied
-  next to the songs, and the load error says so.
+  `_lib` search of §2.1 examines. The search is deliberately bounded (the song folder's own subfolders two
+  levels deep, the parent, the grandparent; a 4,000-entry budget; sibling folders not searched); a file
+  whose library lives farther away must have it copied next to the songs, and the load error says so.
 * **The FF9 reader caps imported tracks at 24** (`akao_ff9_import.cpp`, "the player's 24 voices"). The
   overlap lanes give 14 of the 36 FF1 documents 25–32 model tracks; those files play correctly on the FF9
   driver (the writer supports 32 and the oracle confirms the voices), but **re-opening the export through
@@ -477,10 +494,11 @@ The oracle tool needs the PSF-SPU-Player checkout and its MCP server (`AKSEQ_PSF
   PSFs and needs the shared `ct.psflib` (430,615 B, sha256 `861ea303…9169c39`) beside them; it was absent
   from the set, so every CT load failed with `NoSequence`. The real library was placed beside the songs
   (and `--selftest-psx`'s ctpsx case now runs instead of skipping). The chain walk additionally searches
-  for a non-sibling `_lib` by exact relative name in the song's parent directory, the song folder's
-  subdirectories (two levels) and the parent's subdirectories (one level), bounded and with `..` still
-  refused — so a set unpacked as `CTPSX/songs/*.psf` with `CTPSX/ct.psflib`, or with `lib/ct.psflib` beside
-  the songs, loads as-is; a genuinely absent library still fails, with a message that says to copy it next
-  to the songs. `psf_library_optional` grew the 8 discovery checks (48 total).
+  for a non-sibling `_lib` by exact relative name in the song's parent, the song folder's own
+  subdirectories (two levels) and the song's grandparent — sibling folders are deliberately NOT searched
+  (that cross-set attachment was caught by the `psf_writer` missing-companion check), bounded and with
+  `..` still refused. So a set unpacked as `CTPSX/songs/*.psf` with `CTPSX/ct.psflib`, or with `lib/ct.psflib`
+  inside the songs folder, loads as-is; a genuinely absent library still fails, with a message that says to
+  copy it next to the songs. `psf_library_optional` grew the 8 discovery checks (48 total).
 
 Commits: see `git log --oneline -- docs/107-psx-input-drivers-implementation.md`.

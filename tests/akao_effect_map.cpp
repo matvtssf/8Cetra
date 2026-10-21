@@ -132,8 +132,11 @@ Track everyClassTrack() {
   events.push_back(makeEvent(0xC9, 1, {2}));
   events.push_back(makeEvent(0xCB, 0, {}));
   events.push_back(makeEvent(0xCC, 0, {}));
+  // slur/legato OFF: identity, not a drop. Measured on the real V3_2 driver 2026-10-20 (docs/109): the
+  // note boundary after CD writes KEYOFF+KEYON (a release and re-attack) while a CC slurred boundary only
+  // writes PITCH (a retune). Dropping CD made a converted slur stick for the rest of the track.
+  events.push_back(makeEvent(0xCD, 0, {}));
   // dropped: no representation in V3.x.
-  events.push_back(makeEvent(0xCD, 0, {}));  // slur/legato off (V3.x no-op)
   events.push_back(makeEvent(0xD0, 0, {}));  // legato on (V3.x no-op)
   events.push_back(makeEvent(0xD1, 0, {}));  // legato off (V3.x no-op)
   // converted: the tuning law and the tempo divisor.
@@ -244,27 +247,27 @@ void testEveryClass(bool v3_2) {
   const AkaoVersion target = v3_2 ? AkaoVersion::V3_2 : AkaoVersion::V3_1;
   const MappedSequence mapped = mapEffects(source, target, nullptr);
 
-  // 18 identity = 17 in track 1 (3 notes/ties/rests, 13 shared commands, the terminator) + track 2's
-  // terminator; 9 relocated; 7 converted (4 laws + 2 explicit-length + the expanded long rest);
-  // 7 dropped; 0 approximated.
-  check(mapped.report.identity == 18,
-        "identity count " + std::to_string(mapped.report.identity) + " (expected 18)");
+  // 19 identity = 18 in track 1 (3 notes/ties/rests, 13 shared commands, CC and CD, the terminator) +
+  // track 2's terminator; 9 relocated; 7 converted (4 laws + 2 explicit-length + the expanded long rest);
+  // 6 dropped; 0 approximated.
+  check(mapped.report.identity == 19,
+        "identity count " + std::to_string(mapped.report.identity) + " (expected 19)");
   check(mapped.report.relocated == 9,
         "relocated count " + std::to_string(mapped.report.relocated) + " (expected 9)");
   check(mapped.report.converted == 7,
         "converted count " + std::to_string(mapped.report.converted) + " (expected 7)");
   check(mapped.report.approximated == 0,
         "approximated count " + std::to_string(mapped.report.approximated) + " (expected 0)");
-  check(mapped.report.dropped == 7,
-        "dropped count " + std::to_string(mapped.report.dropped) + " (expected 7)");
+  check(mapped.report.dropped == 6,
+        "dropped count " + std::to_string(mapped.report.dropped) + " (expected 6)");
   check(mapped.sequence.tracks.size() == 2, "two mapped tracks");
   check(mapped.sequence.trackBits == 3, "track mask is 0b11");
   std::size_t mappedEvents = 0;
   for (const Track& track : mapped.sequence.tracks) mappedEvents += track.events.size();
-  // 33 surviving events before the long-span fix; the 300-tick rest is now two 0xFD chunks instead of
-  // a dropped event, so the count is 35.
-  check(mappedEvents == 35,
-        "mapped event count " + std::to_string(mappedEvents) + " (expected 35 surviving events)");
+  // 35 before CD became identity (the 300-tick rest is two 0xFD chunks instead of a dropped event);
+  // CD is now a survivor too, so 36.
+  check(mappedEvents == 36,
+        "mapped event count " + std::to_string(mappedEvents) + " (expected 36 surviving events)");
 
   // Each FE command carries the shape the encoder documents.
   const Event* tempo = findOpcode(mapped, 0xFE, 0x00, true);
@@ -296,7 +299,9 @@ void testEveryClass(bool v3_2) {
   // The tuning byte was rescaled, not copied.
   const Event* tuning = findOpcode(mapped, 0xD8);
   check(tuning != nullptr && tuning->raw[0] == tuningToV3(60), "D8 tuning rescaled by the law");
-  check(findOpcode(mapped, 0xCD) == nullptr, "0xCD is not written");
+  const Event* slurOff = findOpcode(mapped, 0xCD);
+  check(slurOff != nullptr && slurOff->operandBytes == 0 && slurOff->category == Category::Control,
+        "0xCD slur off is written as identity (measured to end the slur on V3_2, docs/109)");
   check(findOpcode(mapped, 0xD0) == nullptr && findOpcode(mapped, 0xD1) == nullptr,
         "0xD0/0xD1 are not written");
   check(findOpcode(mapped, 0xEC) == nullptr && findOpcode(mapped, 0xED) == nullptr,
@@ -328,7 +333,6 @@ void testEveryClass(bool v3_2) {
   }
 
   // Every dropped class is named, with its count, in the diagnostics.
-  check(hasDiagnostic(mapped.report, "dropped 1 x 0xCD slur/legato off"), "0xCD named and counted");
   check(hasDiagnostic(mapped.report, "dropped 2 x 0xD0/0xD1 full-length-note mode"),
         "0xD0/0xD1 named and counted (the class groups both bytes)");
   check(hasDiagnostic(mapped.report, "dropped 2 x 0xEC/0xED drum mode"), "drum mode named and counted");
@@ -338,12 +342,69 @@ void testEveryClass(bool v3_2) {
         "the long-rest expansion is reported (not dropped)");
   check(!hasDiagnostic(mapped.report, "over 256 ticks"),
         "no diagnostic calls a long span unrepresentable any more");
-  check(hasDiagnostic(mapped.report, "identity=18") && hasDiagnostic(mapped.report, "dropped=7"),
+  check(hasDiagnostic(mapped.report, "identity=19") && hasDiagnostic(mapped.report, "dropped=6"),
         "the report ends with a summary line a UI can print");
   check(hasDiagnostic(mapped.report, "tempo rescaled by the measured divisor pair"),
         "the tempo rescale is stated in the report");
   check(hasDiagnostic(mapped.report, "V3.x centre is INFERRED"),
         "the tuning law's uncertainty is stated rather than hidden");
+}
+
+// The measured V3_2 laws this pins (docs/109): every modulator byte, the pitch slide and the slur pair
+// travel with EXACTLY the FF7 model's opcode and operands. That is what the round-trip test in
+// tests/v3_encode.cpp then encodes and re-imports; here the mapping half is asserted directly, for both
+// V3 targets, so a future "cleanup" that drops or rescales one of these fails immediately.
+void testModulators() {
+  std::printf("[3b] vibrato/tremolo/pan-LFO/pitch-slide/slur bytes are identity\n");
+  struct Expect {
+    std::uint8_t opcode;
+    std::uint8_t operandBytes;
+    std::uint8_t b0;
+    std::uint8_t b1;
+    std::uint8_t b2;
+  };
+  const Expect expected[] = {
+      {0xA4, 2, 42, 0x0C, 0},    // pitch slide: length 42, +12 semitones
+      {0xB4, 3, 48, 1, 6},       // vibrato: delay 48, rate 1, shape 6
+      {0xB5, 1, 15, 0, 0},       // vibrato depth
+      {0xB6, 0, 0, 0, 0},        // vibrato off
+      {0xB8, 3, 24, 24, 14},     // tremolo: delay 24, rate 24, shape 14
+      {0xB9, 1, 64, 0, 0},       // tremolo depth
+      {0xBA, 0, 0, 0, 0},        // tremolo off
+      {0xBC, 2, 48, 0, 0},       // pan LFO: rate 48, shape 0
+      {0xBD, 1, 24, 0, 0},       // pan LFO depth
+      {0xBE, 0, 0, 0, 0},        // pan LFO off
+      {0xCC, 0, 0, 0, 0},        // slur on
+      {0xCD, 0, 0, 0, 0},        // slur off
+  };
+  for (const AkaoVersion target : {AkaoVersion::V3_1, AkaoVersion::V3_2}) {
+    std::vector<Event> events;
+    for (const Expect& e : expected) {
+      events.push_back(makeEvent(e.opcode, e.operandBytes, {e.b0, e.b1, e.b2}));
+    }
+    events.push_back(makeEvent(0xA0, 0, {}));
+    std::vector<Track> tracks;
+    tracks.push_back(makeTrack(std::move(events)));
+    const Sequence source = makeSequence(std::move(tracks));
+    const MappedSequence mapped = mapEffects(source, target, nullptr);
+    const std::string versionName = target == AkaoVersion::V3_1 ? "V3_1" : "V3_2";
+    check(mapped.report.dropped == 0,
+          versionName + ": no modulator/slide/slur byte is dropped (" +
+              std::to_string(mapped.report.dropped) + ")");
+    check(mapped.report.identity == static_cast<int>(sizeof(expected) / sizeof(expected[0])) + 1,
+          versionName + ": every modulator/slide/slur byte is identity (" +
+              std::to_string(mapped.report.identity) + ")");
+    for (const Expect& e : expected) {
+      const Event* found = findOpcode(mapped, e.opcode);
+      char label[64];
+      std::snprintf(label, sizeof(label), "%s: 0x%02X survives with its operands", versionName.c_str(),
+                    static_cast<unsigned>(e.opcode));
+      check(found != nullptr && found->operandBytes == e.operandBytes && found->raw[0] == e.b0 &&
+                (e.operandBytes < 2 || found->raw[1] == e.b1) &&
+                (e.operandBytes < 3 || found->raw[2] == e.b2),
+            label);
+    }
+  }
 }
 
 void testBranchDestinations() {
@@ -375,13 +436,15 @@ void testBranchDestinations() {
   check(first != nullptr && first->offset == 1, "the first surviving event's identity is 1");
 
   // A branch whose destination was dropped retargets to the next SURVIVING event, which is the only
-  // behaviour that keeps the stream walkable: CD is dropped, so a jump to it lands on the A8 after it.
+  // behaviour that keeps the stream walkable: D0 (legato on) is dropped, so a jump to it lands on the A8
+  // after it. (This used to use CD; CD is identity now that the real V3_2 driver was measured to honour
+  // it, docs/109.)
   std::vector<Event> second;
   second.push_back(makeEvent(0xC8, 0, {}, 0, 0x200));
-  second.push_back(makeEvent(0xCD, 0, {}, 0, 0x201));  // dropped
+  second.push_back(makeEvent(0xD0, 0, {}, 0, 0x201));  // dropped
   second.push_back(makeEvent(0xA8, 1, {100}, 0, 0x202));
   Event retarget = makeEvent(0xEE, 2, {0, 0}, 0, 0x203);
-  retarget.target = 0x201;  // the dropped CD
+  retarget.target = 0x201;  // the dropped D0
   retarget.category = Category::Jump;
   second.push_back(retarget);
   second.push_back(makeEvent(0xA0, 0, {}, 0, 0x206));
@@ -417,6 +480,7 @@ int main() {
   testTuningLaws();
   testEveryClass(false);
   testEveryClass(true);
+  testModulators();
   testBranchDestinations();
   testUnsupportedTarget();
   std::printf("%d check(s), %d failure(s)\n", g_checks, g_failures);

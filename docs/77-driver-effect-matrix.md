@@ -133,7 +133,7 @@ the "effect" rows of §1 are the same information grouped by musical purpose.
 | `0xCA` | Return to loop forever (1) | LoopAgain (1); 0 | same |
 | `0xCB` | Reset voice effects (noise/FM/reverb/overlay/alt) (1) | ResetVoiceEffects (1); 0 | same |
 | `0xCC` | Slur/legato on (1) | **SlurOn** — real, sets a track flag (1); 136 | same |
-| `0xCD` | Slur/legato off (1) | **no-op (`jr $ra`)** (1); 135 | same |
+| `0xCD` | Slur/legato off (1) | **no-op (`jr $ra`)** (1); 135 | **SlurOff — real on V3_2**: clears the slur flag so the next boundary re-attacks (measured 2026-10-20, docs/109 §2; the old "same" cell was an unmeasured assumption) |
 | `0xCE` | Noise on, delayed; delay 0⇒257 (2) | NoiseOnDelay (2); 0 | same |
 | `0xCF` | Noise delayed toggle (2) | same (2); 0 | same |
 | `0xD0` | Full-length note (legato) on (1) | **no-op reserved** (1); 39 | same |

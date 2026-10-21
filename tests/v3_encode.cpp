@@ -24,6 +24,9 @@
 //  [4c] LONG SPANS + ABSOLUTE KEYS: a 1000-tick note/rest, a 300-tick note and a 700-tick tie become
 //       NOT+TIE / REST chains through the real map + encoder (no drops), and absolute model keys with no
 //       0xA5 get the octave derived, so the export re-imports with keys 53/60/74 instead of 5/0/2;
+//  [4d] MODULATION/SLIDE/SLUR ROUND TRIP: B4/B5/B6 vibrato, B8/B9/BA tremolo, A4 pitch slide and the
+//       CC/CD slur pair encode byte for byte into V3_2 (and the V3_1 overlay where legal) and come back
+//       through importFf9 unchanged - the measured identity mapping of docs/109 (CD used to be dropped);
 //   [5] NEGATIVE CASES: a NES-source model, a missing bank and a missing/short driver base are refused
 //       before an export is attempted;
 //   [6] FIXTURE-BACKED, exits 3 (CTest SKIP) without the fixture sets: the same round trip on the USER'S
@@ -38,6 +41,7 @@
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/akao/akao_v3_encode.h"
+#include "akseq/codec/akao/akao_v3_capabilities.h"
 #include "akseq/config/driver.h"
 #include "akseq/config/instrument_standard.h"
 #include "akseq/driver/registry.h"
@@ -949,6 +953,371 @@ void testLongSpansAndAbsoluteKeys() {
 }
 
 // ==================================================================================================
+// [4d] MODULATION / SLIDE / SLUR ROUND TRIP: the measured identity bytes survive map + writer + import
+// ==================================================================================================
+// THE V3_2 LAWS THIS PINS (measured on the real driver this round, docs/109):
+//   * B4 (delay, rate, shape) + B5 depth drive a pitch LFO at the ~240 Hz effects clock, one waveform
+//     entry per `rate` clocks (larger rate = slower); B4/B5 take effect mid-note. B6 turns it off.
+//   * B8/B9/BA are the same family for volume (a symmetric 1 +/- depth/128 swing).
+//   * A4 (length, signed semitones) glides the sounding pitch to base*2^(semitones/12) in equal register
+//     steps over about `length` ticks.
+//   * CC arms a slur: the next note is RETUNED into the following one (PITCH write, no KEYOFF/KEYON)
+//     instead of released and re-attacked; a rest or CD clears it. CD is therefore a real byte and the
+//     map must not drop it (it used to).
+// The model below carries every one of those bytes; the test maps+encodes it, asserts the exact target
+// stream, then re-imports the encoded file through importFf9 and asserts the model gets them all back.
+void testModulationRoundTrip() {
+  std::printf("[4d] modulation/slide/slur bytes survive map + writer + importFf9\n");
+  const AkaoBank bank = makeBank();
+
+  Sequence song;
+  song.id = 13;
+  song.reverbType = 4;
+  song.ppqn = 48;
+  song.driver = akseq::codec::akao::SourceDriver::Akao;
+  Track track;
+  const auto add = [&track](Event event) { track.events.push_back(std::move(event)); };
+  const auto control = [&add](std::uint8_t opcode, std::int32_t tick,
+                              std::initializer_list<std::uint8_t> operands) {
+    Event event = makeEvent(opcode, static_cast<std::uint8_t>(operands.size()), operands);
+    event.category = Category::Control;
+    event.tick = tick;
+    add(event);
+  };
+
+  control(0xA1, 0, {0});                        // program 0
+  control(0xA5, 0, {4});                        // octave 4
+  control(0xB4, 0, {48, 1, 6});                 // vibrato delay 48, rate 1, shape 6
+  control(0xB5, 0, {15});                       // vibrato depth
+  Event note1 = makeEvent(0x00, 0, {}, 192);    // pitch class 0, duration index 0 (192 ticks)
+  note1.category = Category::Note;
+  note1.key = 48;
+  note1.duration = 192;
+  note1.tick = 0;
+  add(note1);
+  Event tie = makeEvent(0x84, 0, {}, 192);      // tie: extends note1 to 384 ticks
+  tie.category = Category::Tie;
+  tie.tick = 192;
+  add(tie);
+  control(0xB6, 384, {});                       // vibrato off
+  control(0xB8, 384, {24, 24, 14});             // tremolo delay 24, rate 24, shape 14
+  control(0xB9, 384, {64});                     // tremolo depth
+  control(0xBA, 384, {});                       // tremolo off
+  control(0xA4, 384, {42, 12});                 // pitch slide: length 42, +12 semitones
+  control(0xCC, 384, {});                       // slur on
+  Event note2 = makeEvent(0x16, 0, {}, 192);    // pitch class 2, duration index 0 (192 ticks)
+  note2.category = Category::Note;
+  note2.key = 50;
+  note2.duration = 192;
+  note2.tick = 384;
+  add(note2);
+  control(0xCD, 576, {});                       // slur off
+  Event end = makeEvent(0xA0, 0, {});
+  end.category = Category::End;
+  end.tick = 576;
+  add(end);
+  track.endTick = 576;
+  song.tracks.push_back(std::move(track));
+
+  const akseq::codec::akao::MappedSequence mapped =
+      akseq::codec::akao::mapEffects(song, AkaoVersion::V3_2, &bank);
+  check(mapped.report.dropped == 0,
+        "the map drops no modulation/slide/slur byte (dropped=" +
+            std::to_string(mapped.report.dropped) + ")");
+
+  akseq::codec::akao::V3EncodeOptions options;
+  options.version = AkaoVersion::V3_2;
+  options.form = akseq::codec::akao::V3Form::Ff9TextTail;
+  options.sequenceId = song.id;
+  options.reverbType = song.reverbType;
+  options.collectionId = 0;
+  options.spuDest = 0x3100;
+  options.startArt = 0;
+  options.masterVolume = 127;
+  auto encoded = akseq::codec::akao::encodeV3Song(mapped.sequence, bank, options);
+  check(encoded.ok(), "the modulation model encodes" +
+                          std::string(encoded.ok() ? "" : ": " + encoded.error.detail));
+  // The exact target stream: each byte in the same opcode/operand position as the model (the map is
+  // identity for all of them), with the note bytes carrying the same pitch class/duration index.
+  const std::vector<std::uint8_t> expected{
+      0xA1, 0x00,              // program
+      0xA5, 0x04,              // octave 4 (explicit; the key derivation does not duplicate it)
+      0xB4, 0x30, 0x01, 0x06,  // vibrato delay 48 rate 1 shape 6
+      0xB5, 0x0F,              // vibrato depth 15
+      0x00,                    // note, pitch class 0, 192 ticks
+      0x84,                    // tie, 192 ticks
+      0xB6,                    // vibrato off
+      0xB8, 0x18, 0x18, 0x0E,  // tremolo delay 24 rate 24 shape 14
+      0xB9, 0x40,              // tremolo depth 64
+      0xBA,                    // tremolo off
+      0xA4, 0x2A, 0x0C,        // pitch slide length 42, +12 semitones
+      0xCC,                    // slur on
+      0x16,                    // note, pitch class 2, 192 ticks
+      0xCD,                    // slur off
+      0xA0};
+  if (encoded.ok()) {
+    const auto& block = encoded.value.sequence;
+    const std::uint32_t streamAt =
+        0x40u + static_cast<std::uint32_t>(le16(block.bytes.data() + 0x40));
+    check(streamAt + expected.size() <= block.bytes.size(), "the modulation stream is inside the block");
+    if (streamAt + expected.size() <= block.bytes.size()) {
+      check(std::memcmp(block.bytes.data() + streamAt, expected.data(), expected.size()) == 0,
+            "the encoded track carries B4/B5/B6/B8/B9/BA/A4/CC/CD in their V3_2 positions byte for byte");
+    }
+
+    // RE-IMPORT through the product's own FF9 importer: every byte comes back as a model event with the
+    // same opcode and operands, and the slur pair is still there.
+    std::vector<std::uint8_t> image(0xF0000, 0);
+    image.insert(image.end(), encoded.value.bytes.begin(), encoded.value.bytes.end());
+    auto imported = akseq::codec::akao::importFf9(image, 0x80010000);
+    check(imported.ok(), "the modulation export re-imports with importFf9" +
+                             std::string(imported.ok() ? "" : ": " + imported.error.detail));
+    if (imported.ok()) {
+      const auto findEvent = [&imported](std::uint8_t opcode) -> const Event* {
+        for (const auto& importedTrack : imported.value.sequence.tracks) {
+          for (const auto& event : importedTrack.events) {
+            if (event.opcode == opcode) return &event;
+          }
+        }
+        return nullptr;
+      };
+      const Event* vibrato = findEvent(0xB4);
+      check(vibrato != nullptr && vibrato->operandBytes == 3 && vibrato->raw[0] == 48 &&
+                vibrato->raw[1] == 1 && vibrato->raw[2] == 6,
+            "re-import: B4 keeps delay/rate/shape (48/1/6)");
+      const Event* vibratoDepth = findEvent(0xB5);
+      check(vibratoDepth != nullptr && vibratoDepth->raw[0] == 15, "re-import: B5 keeps depth 15");
+      check(findEvent(0xB6) != nullptr, "re-import: B6 vibrato off survives");
+      const Event* tremolo = findEvent(0xB8);
+      check(tremolo != nullptr && tremolo->operandBytes == 3 && tremolo->raw[0] == 24 &&
+                tremolo->raw[1] == 24 && tremolo->raw[2] == 14,
+            "re-import: B8 keeps delay/rate/shape (24/24/14)");
+      const Event* tremoloDepth = findEvent(0xB9);
+      check(tremoloDepth != nullptr && tremoloDepth->raw[0] == 64, "re-import: B9 keeps depth 64");
+      check(findEvent(0xBA) != nullptr, "re-import: BA tremolo off survives");
+      const Event* slide = findEvent(0xA4);
+      check(slide != nullptr && slide->operandBytes == 2 && slide->raw[0] == 42 &&
+                slide->raw[1] == 12,
+            "re-import: A4 keeps length 42 and +12 semitones");
+      check(findEvent(0xCC) != nullptr && findEvent(0xCD) != nullptr,
+            "re-import: the CC/CD slur pair survives (CD used to be dropped)");
+      check(imported.value.stats.droppedCommandEvents == 0,
+            "re-import: no command event is dropped (" +
+                std::to_string(imported.value.stats.droppedCommandEvents) + ")");
+    }
+  }
+
+  // V3_1 LEGALITY: the same bytes are legal on FF8's driver too, so the V3_1 overlay must carry them.
+  const akseq::codec::akao::MappedSequence mappedV31 =
+      akseq::codec::akao::mapEffects(song, AkaoVersion::V3_1, &bank);
+  akseq::codec::akao::V3EncodeOptions ff8Options = options;
+  ff8Options.version = AkaoVersion::V3_1;
+  ff8Options.form = akseq::codec::akao::V3Form::Ff8Overlay;
+  auto encodedV31 = akseq::codec::akao::encodeV3Song(mappedV31.sequence, bank, ff8Options);
+  check(encodedV31.ok(), "the modulation model encodes for VERSION_3_1" +
+                             std::string(encodedV31.ok() ? "" : ": " + encodedV31.error.detail));
+  if (encodedV31.ok()) {
+    const auto& block = encodedV31.value.sequence;
+    const std::uint32_t streamAt =
+        0x40u + static_cast<std::uint32_t>(le16(block.bytes.data() + 0x40));
+    check(streamAt + expected.size() <= block.bytes.size(),
+          "the V3_1 modulation stream is inside the overlay's sequence block");
+    if (streamAt + expected.size() <= block.bytes.size()) {
+      check(std::memcmp(block.bytes.data() + streamAt, expected.data(), expected.size()) == 0,
+            "the FF8 overlay carries the same modulator/slide/slur bytes");
+    }
+  }
+}
+
+// ==================================================================================================
+// [4e] THE MEASURED BASE CAPABILITY RULE (docs/109 Section 7)
+// ==================================================================================================
+// A converted FF9 file is laid over a pruned document: an LFO form that base never reads renders FLAT,
+// and a command whose live length entry is zero desynchronises its decoder. The FF9 output driver now
+// supplies the measured capability of the chosen base; the writer then TRANSLATES a model LFO form to a
+// form of the same measured class the base renders, DROPS a modulator family no audible form covers, and
+// REFUSES a command the base cannot execute. Passing no capabilities (the default) keeps the writer
+// byte-identical to the pre-rule output.
+void testCapabilityRule() {
+  namespace cap = akseq::codec::akao;
+  std::printf("[4e] FF9 base capability: form translation, named drop, refusal, byte identity\n");
+  const AkaoBank bank = makeBank();
+
+  Sequence song;
+  song.id = 15;
+  song.reverbType = 4;
+  song.ppqn = 48;
+  song.driver = cap::SourceDriver::Akao;
+  Track track;
+  track.events.push_back(makeEvent(0xB4, 3, {0, 1, 6}));  // vibrato: model sine-with-ramp
+  track.events.push_back(makeEvent(0xB5, 1, {0x40}));
+  Event note = makeEvent(0x00, 0, {}, 192);
+  note.category = Category::Note;
+  note.key = 48;
+  note.duration = 192;
+  note.tick = 0;
+  track.events.push_back(note);
+  track.events.push_back(makeEvent(0xB8, 3, {0, 1, 1}));  // tremolo: model square
+  track.events.push_back(makeEvent(0xB9, 1, {0x40}));
+  track.events.push_back(makeEvent(0xA4, 2, {4, 12}));  // pitch slide +12 semitones
+  Event tie = makeEvent(0x84, 0, {}, 192);
+  tie.category = Category::Tie;
+  tie.tick = 192;
+  track.events.push_back(tie);
+  Event end = makeEvent(0xA0, 0, {});
+  end.category = Category::End;
+  end.tick = 384;
+  track.events.push_back(end);
+  track.endTick = 384;
+  song.tracks.push_back(std::move(track));
+  const cap::MappedSequence mapped = cap::mapEffects(song, AkaoVersion::V3_2, &bank);
+
+  const auto makeCapabilities = [](const char* name, bool slideLive, bool vibratoCommandLive,
+                                   std::initializer_list<int> usableForms) {
+    cap::V3DriverCapabilities capabilities;
+    capabilities.known = true;
+    capabilities.documentName = name;
+    capabilities.scan.plausible = true;
+    capabilities.scan.lengths.fill(0x02);
+    capabilities.scan.lengths[0] = 0;  // 0xA0 terminator
+    capabilities.families.fill(cap::V3Capability::Live);
+    capabilities.families[static_cast<std::size_t>(cap::V3CapabilityFamily::PitchSlide)] =
+        slideLive ? cap::V3Capability::Live : cap::V3Capability::Absent;
+    if (!vibratoCommandLive) {
+      // A command the base's live length table cannot consume (docs/70 Section 2.1).
+      capabilities.scan.lengths[0xB4 - 0xA0] = 0;
+      capabilities.scan.lengths[0xB5 - 0xA0] = 0;
+    }
+    capabilities.usableForms.fill(false);
+    for (const int form : usableForms) {
+      if (form >= 0 && form < 8) capabilities.usableForms[static_cast<std::size_t>(form)] = true;
+    }
+    return capabilities;
+  };
+  const auto optionsFor = [](const cap::V3DriverCapabilities* capabilities) {
+    cap::V3EncodeOptions options;
+    options.version = AkaoVersion::V3_2;
+    options.form = cap::V3Form::Ff9TextTail;
+    options.sequenceId = 15;
+    options.reverbType = 4;
+    options.collectionId = 0;
+    options.spuDest = 0x3100;
+    options.startArt = 0;
+    options.masterVolume = 127;
+    options.driverCapabilities = capabilities;
+    return options;
+  };
+  const auto streamAt = [](const cap::V3SequenceBlock& block) {
+    return 0x40u + static_cast<std::uint32_t>(le16(block.bytes.data() + 0x40));
+  };
+  const auto operandAfter = [](const std::vector<std::uint8_t>& bytes, std::uint32_t from,
+                               std::uint8_t opcode, std::size_t operand) -> int {
+    for (std::size_t i = from; i + operand < bytes.size(); ++i) {
+      if (bytes[i] == opcode) return bytes[i + operand];
+    }
+    return -1;
+  };
+
+  // (1) TRANSLATION: the base renders form 0 (square) and form 5 (smooth-ramp) only. Model sine-with-
+  // ramp (form 6) must become form 5, model square (form 1) must become form 0.
+  const cap::V3DriverCapabilities translating =
+      makeCapabilities("synthetic mapping base", true, true, {0, 5});
+  auto encoded = cap::encodeV3Song(mapped.sequence, bank, optionsFor(&translating));
+  check(encoded.ok(), "a sequence with translatable modulators encodes");
+  if (encoded.ok()) {
+    const std::uint32_t at = streamAt(encoded.value.sequence);
+    check(at < encoded.value.sequence.bytes.size(), "the translated stream is inside the block");
+    const int vibratoForm = operandAfter(encoded.value.sequence.bytes, at, 0xB4, 3);
+    const int tremoloForm = operandAfter(encoded.value.sequence.bytes, at, 0xB8, 3);
+    check(vibratoForm == 5, "model vibrato form 6 translated to the base's smooth-ramp form 5 (got " +
+                                std::to_string(vibratoForm) + ")");
+    check(tremoloForm == 0, "model tremolo form 1 translated to the base's square form 0 (got " +
+                                std::to_string(tremoloForm) + ")");
+    check(encoded.value.translatedModulatorForms == 2,
+          "two form translations reported (" +
+              std::to_string(encoded.value.translatedModulatorForms) + ")");
+    check(encoded.value.droppedModulatorEvents == 0, "nothing dropped when classes are available");
+    check(encoded.value.diagnostics.size() >= 2, "each translation is named in the diagnostics");
+  }
+
+  // (2) NAMED DROP: a base with only a square form has no audible smooth-ramp vibrato, so the vibrato arm
+  // AND its depth must be dropped (never written as a silent modulation).
+  const cap::V3DriverCapabilities dropping = makeCapabilities("square-only base", true, true, {0});
+  auto droppedEncoded = cap::encodeV3Song(mapped.sequence, bank, optionsFor(&dropping));
+  check(droppedEncoded.ok(), "a sequence whose vibrato class is unavailable still encodes");
+  if (droppedEncoded.ok()) {
+    const std::uint32_t at = streamAt(droppedEncoded.value.sequence);
+    check(operandAfter(droppedEncoded.value.sequence.bytes, at, 0xB4, 3) == -1,
+          "the unrenderable vibrato arm is NOT written");
+    check(operandAfter(droppedEncoded.value.sequence.bytes, at, 0xB5, 1) == -1,
+          "its depth byte is NOT written");
+    check(droppedEncoded.value.droppedModulatorEvents == 2,
+          "two modulator events dropped (arm + depth): " +
+              std::to_string(droppedEncoded.value.droppedModulatorEvents));
+    bool namedDrop = false;
+    for (const std::string& line : droppedEncoded.value.diagnostics) {
+      if (line.find("DROPPED") != std::string::npos &&
+          line.find("square-only base") != std::string::npos) {
+        namedDrop = true;
+      }
+    }
+    check(namedDrop, "the drop is named with the base document in the diagnostics");
+  }
+
+  // (3) COMMAND REFUSAL: a base measured not to execute A4 must refuse rather than write a dead byte.
+  const cap::V3DriverCapabilities noSlide = makeCapabilities("no-slide base", false, true, {0, 5});
+  auto refused = cap::encodeV3Song(mapped.sequence, bank, optionsFor(&noSlide));
+  check(!refused.ok(), "an export whose A4 cannot be executed is refused");
+  check(refused.error.code == akseq::base::Code::UnsupportedValue, "the refusal is UnsupportedValue");
+  check(refused.error.detail.find("0xA4") != std::string::npos,
+        "the refusal names the 0xA4 command: " + refused.error.detail);
+  check(refused.error.detail.find("no-slide base") != std::string::npos,
+        "the refusal names the base document");
+
+  // (4) A base whose live length table cannot consume B4 drops the family instead of writing a
+  // stream-desynchronising byte.
+  const cap::V3DriverCapabilities noVibratoCommand =
+      makeCapabilities("no-B4 base", true, false, {0, 5});
+  auto droppedFamily = cap::encodeV3Song(mapped.sequence, bank, optionsFor(&noVibratoCommand));
+  check(droppedFamily.ok(), "a base that cannot consume B4 drops the vibrato instead of refusing");
+  if (droppedFamily.ok()) {
+    const std::uint32_t at = streamAt(droppedFamily.value.sequence);
+    check(operandAfter(droppedFamily.value.sequence.bytes, at, 0xB4, 3) == -1,
+          "the unconsumable vibrato command is not written");
+    check(droppedFamily.value.droppedModulatorEvents >= 2,
+          "the dropped family is counted (" +
+              std::to_string(droppedFamily.value.droppedModulatorEvents) + ")");
+  }
+
+  // (5) BYTE IDENTITY: no capabilities pointer (the default) leaves every form byte untouched.
+  auto plain = cap::encodeV3Song(mapped.sequence, bank, optionsFor(nullptr));
+  check(plain.ok(), "the same sequence encodes without capabilities");
+  if (plain.ok()) {
+    const std::uint32_t at = streamAt(plain.value.sequence);
+    check(operandAfter(plain.value.sequence.bytes, at, 0xB4, 3) == 6,
+          "without capabilities the model vibrato form 6 is written unchanged");
+    check(plain.value.translatedModulatorForms == 0 && plain.value.droppedModulatorEvents == 0,
+          "without capabilities nothing is reported translated or dropped");
+  }
+
+  // (6) SYNTHETIC BASE IMAGE: the scanner reads the prefix's own live length table. A zero entry for
+  // 0xAD makes that command unconsumable; dispatched commands (CC) are always consumed.
+  std::vector<std::uint8_t> syntheticBase(cap::kV3BaseTextBytes, 0);
+  for (std::size_t i = 0; i < 96; ++i) syntheticBase[cap::kV3LengthTableOffset + i] = 0x02;
+  syntheticBase[cap::kV3LengthTableOffset + 0x00] = 0x00;          // 0xA0 terminator
+  syntheticBase[cap::kV3LengthTableOffset + (0xAD - 0xA0)] = 0x00;  // no AD entry
+  const cap::V3BaseScan scan = cap::scanV3Base(syntheticBase);
+  check(scan.plausible, "the synthetic base prefix carries a plausible live length table");
+  check(!scan.consumes(0xAD), "the scan reports 0xAD unconsumable when its entry is zero");
+  check(scan.consumes(0xB4), "the scan reports B4 consumable when its entry is non-zero");
+  check(scan.consumes(0xCC), "dispatched commands (0xCC) are always consumable");
+  const cap::V3DriverCapabilities unknown = cap::capabilitiesOfBase(syntheticBase);
+  check(!unknown.known, "an unknown prefix is not claimed to be a measured corpus document");
+  check(unknown.scan.plausible, "but its live length table is still read");
+  check(!cap::measuredV3Bases().empty(), "the generated measured capability table is not empty");
+}
+
+// ==================================================================================================
 void testRefusals() {
   std::printf("[5] the writers refuse what they cannot carry instead of exporting a broken file\n");
   const Sequence song = makeConvertedSong();
@@ -1165,6 +1534,8 @@ int main() {
   testFf9RoundTrip();
   testFf9InstrumentSet();
   testLongSpansAndAbsoluteKeys();
+  testModulationRoundTrip();
+  testCapabilityRule();
   testRefusals();
   int skipped = 0;
   testFixtureBases(skipped);

@@ -120,16 +120,26 @@ the PSF-SPU-Player oracle. Measured (`build_test_psf.py`, `analyze_lawtest.py`):
 |---|---|---|
 | 3 plain notes, each written 48 ticks (120 BPM; the oracle's own tick measured 423 frames, so a 2-tick cut would move a release ~847 frames earlier) | note-off 2 ticks *before* the next key-on | **the KEYOFF mask and the next KEYON mask are written in the SAME frame** (tracks 0–3 keyed at frame 3214; at frame 23534 `KEYOFF=0xB` for the notes that ended and `KEYON=0x30` for the next two in one frame; the same at 45063) ⇒ **no 2-tick cut**; the notes' releases coincide with the next onsets |
 | Tie (`note 48` + `FC 30` + `note 48`) | voice stays up across the tie | the tied voice is **not** in the 23534 KEYOFF mask; it is released at the tick-96 boundary ⇒ tie extends the note |
-| Slur (`note`, `CC`, `note`, `CD`, `note`) | second note retunes the sounding voice (no new key-on) | a **new KON is written for the slurred note**: `0xCC` did not suppress the re-attack on this driver path |
+| Slur (`note`, `CC`, `note`, `CD`, `note`) | second note retunes the sounding voice (no new key-on) | a **new KON is written for the slurred note**: `0xCC` did not suppress the re-attack **on this document's path** |
 | Rest (`note`, rest 48, `note`) | second note starts after the rest | second key-on exactly at the tick-96 boundary |
+
+**CORRECTED 2026-10-20 (docs/109 §2):** that slur row was measured in document 119, whose text is **pruned**
+and does not carry the live slur path — so it tested nothing. Re-measured in `315 Slew of Love Letters`, which
+uses `CC`/`CD`: slur is **real on V3_2** — a following note retunes the sounding voice with **no KEYOFF and no
+KEYON** (`PITCH` write only), the flag persists across further notes, `CD` clears it (next boundary re-attacks),
+a rest clears it, and the flag is latched at the note's onset (a `CC` written after the first note still lets the
+first boundary re-attack). `0xCD` is therefore slur-off, not a no-op, and the writer now writes it as identity
+(docs/109 §3). A source with no slur command (both PSX families, docs/110) still needs no `CC`: the full written
+span + overlap lanes already reproduce the audible legato.
 
 **Consequence for the user's main concern:** *on VERSION_3_2 an ordinary note already sounds its full
 written span and abutting notes key on at the previous note's release frame.* A PSX source whose notes
 abut (FF5: **68.9 %** of 63,517 notes end exactly at the next note's onset [M]) converts **structurally**:
 write each note with its sounding length; no legato/slur command is needed to avoid the FF7 20 ms gap.
 The 2-tick cut the model applies at import is a *model* approximation of the FF7 driver, not a V3 driver
-law; see §9 open item 1. (Caveat: this is one synthetic document on the retail driver path; the exact
-V3 `0xCC` handler semantics remain undocumented. The audible rule measured is the table above.)
+law; see §9 open item 1. (The `0xCC`/`0xCD` handler semantics are no longer a caveat: docs/109 §2 measured them
+in a document that carries the slur path — slur retunes in place, `CD` clears — and docs/109 §3 made `0xCD`
+identity in the writer.)
 
 **IMPLEMENTED 2026-10-20.** The implementation round finally acted on this measurement:
 `akao_ff9_import.cpp` no longer applies the `delta − 2` cut — a V3_2 note sounds its full written span
@@ -1017,22 +1027,24 @@ worked examples, and the writer gap that blocks Phase-2 multisample splits.
   depth-like FF9 representation.
 
 **Open (and what would close it).**
-1. **V3 `0xCC` handler semantics** — the synthetic test shows no re-attack suppression for a note
-   between `CC`/`CD`; FF8's measured driver calls `0xCC` a real slur flag. A trace on a retail FF9 song
-   that uses `0xCC` would settle the difference. (Also: `akao_ff9_import.cpp:1095` applies the FF7
-   `delta−2` cut that §1.4 did **not** observe on the FF9 driver — a potential playback-fidelity finding
-   to report, not a conversion blocker.)
+1. **SETTLED 2026-10-20 (docs/109 §2).** The earlier "no re-attack suppression" result was measured in
+   document 119, whose pruned text has no live slur path. Re-measured in `315 Slew of Love Letters` (a real
+   `CC`/`CD` user): slur **is** real on V3_2 — the next note retunes the sounding voice with no KEYOFF/KEYON,
+   the flag persists until `CD` (or a rest) clears it, and it is latched at the note's onset. The writer now
+   carries `0xCD` as identity instead of dropping it (docs/109 §3); `akao_ff9_import.cpp` applies the full
+   written span. Nothing remains open in this item.
 2. **`docs/102`'s own open items that touch conversion** — `0xB0`–`0xB8` packed-config fields ([INFERRED];
    dropped with count), the per-song-vs-global sample-table divergence (§3.3 OPEN; validate each song's
    table/payload span at conversion time), `0x88`'s arg arithmetic (field roles measured, divisor not),
    the retail FF6 executable's identity (§1 OPEN), and the unused `0x86`.
-3. **`docs/100`'s open items that touch conversion** — whether a pitch bend is stored for the next key-on
-   or only updates sounding voices (§4.4 OPEN; decides whether pre-note bends must be replayed at the
-   note), the <1 ms "109/219 extra voice transitions" observation (not used), the program×tone volume
+3. **`docs/100`'s open items that touch conversion** — the pre-note bend question is **SETTLED 2026-10-20
+   (docs/110 §3.3): no persistence; bends update sounding voices only**, so pre-note bends need no replay.
+   Still open: the <1 ms "109/219 extra voice transitions" observation (not used), the program×tone volume
    exact law, and the 4%-fast oracle caveat (verification only).
 4. **FF9 target-side laws still unmeasured** — the pan-split curve, the effect of non-4 header reverb
-   types on the FF9 driver, and the exact `0xCC` behaviour (above). None blocks a first conversion; all
-   are reportable approximations today.
+   types on the FF9 driver, and (from 2026-10-20) the export base's pruned per-document tables: docs/109
+   measured the modulation/slide/slur laws and the base-capability hazard; the base capability rule is
+   tracked there.
 5. **Writer increment** — FF9 instrument-set emission (§4.5.3 Phase 2) is product work, not research;
    without it family A's multisample programs flatten to one art in Phase 1, and the same blocks the
    richest form of the family-B record→region mapping.
@@ -1042,11 +1054,14 @@ worked examples, and the writer gap that blocks Phase-2 multisample splits.
 
 **Mapping coverage (final).**
 * **Family A**: **89.3%** of the 150,951 measured events have an exact/identity target (127,590 notes/
-  offs, 6,364 CCs, 492 program changes, 224 tempo/end, 162 loop marks); **10.7% (16,117 pitch bends)**
-  are approximated by run shape or dropped where no LFO fits — but **615/936 tones have zero bend range**
-  (docs/100 §4.4), so a meaningful share of those events are no-ops in the source too; 40/56 songs use
-  bends, 16 do not, and 3 songs hold 37% of them. Structural losses: Phase-1 multisample flattening
-  (until the writer increment, incl. 220's >16-program fallback) and reverb type/depth (not song data).
+  offs, 6,364 CCs, 492 program changes, 224 tempo/end, 162 loop marks); **10.7% (16,117 pitch bends)** are
+  approximated as documented in docs/110 §3.5 — periodic runs become `B4/B5/B6` vibrato, one-shots become
+  instant `A4` steps plus a `0xD8` residual on the Player's 6.25-cent grid, and the dropped class is now
+  **zero** (docs/110 §3.5; docs/107's earlier counts of dropped bends are superseded). 615/936 tones have
+  zero bend range (docs/100 §4.4), so a meaningful share of those events are no-ops in the source too;
+  40/56 songs use bends, 16 do not, and 3 songs hold 37% of them. Structural losses: Phase-1 multisample
+  flattening (until the writer increment, incl. 220's >16-program fallback) and reverb type/depth (not song
+  data).
 * **Family B**: **≈99.7% of FF6 and ≈99.4% of CT events fall into mapped classes** (notes + the
   documented commands: `0x80/0x81/0x83/0x84/0x85/0x87/0x88/0x89/0x8A/0x90..0x97/0xA5/0xFF`), with the
   remainder (≈0.3–0.6%) dropped/approximated (`0x8B` silent callback, `0xA0`–`0xA4` reverb

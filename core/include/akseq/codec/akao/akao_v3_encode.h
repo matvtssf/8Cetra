@@ -91,6 +91,7 @@
 
 #include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/akao/akao_v3_capabilities.h"
 #include "akseq/config/driver.h"
 #include "akseq/play/akao_bank.h"
 
@@ -197,6 +198,12 @@ struct V3EncodeOptions {
   // zero offset.
   V3InstrumentSetMode instrumentSetMode = V3InstrumentSetMode::Empty;
   const V3InstrumentSetSpec* instrumentSet = nullptr;
+  // V3_2 ONLY: the measured capability of the driver base the export will be laid over (see
+  // akako_v3_capabilities.h and docs/109 section 7). When non-null, encodeV3Song translates model LFO
+  // forms to forms the base actually renders, drops modulator families the base cannot render audibly
+  // (named in the diagnostics) and refuses commands the base cannot execute. NULL (the default) keeps
+  // the writer byte-for-byte as it was before the capability rule existed.
+  const V3DriverCapabilities* driverCapabilities = nullptr;
 };
 
 struct V3SequenceBlock {
@@ -231,6 +238,11 @@ struct V3Encoded {
   V3CollectionBlock collection;
   std::uint32_t sequenceOffset = 0;    // offset of the sequence block inside `bytes`
   std::uint32_t collectionOffset = 0;  // offset of the collection inside `bytes`
+  // The capability rule's effect on the events (0 when no capabilities were supplied): model LFO forms
+  // rewritten to a form id the base renders, and modulator events dropped because no form of their
+  // class is audible on the base.
+  int translatedModulatorForms = 0;
+  int droppedModulatorEvents = 0;
   std::vector<std::string> diagnostics;
 };
 

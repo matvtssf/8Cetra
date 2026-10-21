@@ -1585,6 +1585,84 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     }
   }
   bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  // ---- THE REST OF THE CARTRIDGE'S SAMPLE LIBRARY -------------------------------------------------
+  //
+  // THE USER'S REPORT (2026-10-20): "it looks like the sample list is getting truncated which is why the
+  // trumpet isn't working". The rows above are the OPENED SONG's slots; the cartridge carries 62 packed
+  // sample records, so a bank built only from this song's rows leaves the sample list short and hides every
+  // sample the song does not load (the trumpet is library row 36 -- a song that does not load it shows no
+  // trumpet row at all). FF5's ROM builder has appended the whole library behind the song's rows since the
+  // user asked for exactly that ("ROM import must bring the ENTIRE GAME's sample library, not only the opened
+  // song's"); this builder did not, which made CT the odd one out.
+  //
+  // THE EXTRAS ARE APPENDED LAST AND ARE NOT IN `programMap`. That ordering keeps the song-section parity of
+  // `tests/ct_snes.cpp` section F (same rows, same bytes, same order as the `.spc` bank) and means a
+  // converted sequence cannot resolve to a library row by accident: the program map still addresses exactly
+  // this song's own slots. `buildSnesAutoBankForImport` is the measured template -- same extractor, same loop
+  // chooser (a packed record carries no loop point), same transcoder -- so a library row here is the row that
+  // builder produces for the same bytes. Names come from the user's CT manifest by BRR content hash, so the
+  // trumpet row is named `trumpet` in every song's list.
+  std::size_t libraryRows = 0;
+  std::size_t libraryRowsSkipped = 0;
+  {
+    std::vector<std::uint32_t> usedOffsets;
+    usedOffsets.reserve(count);
+    for (std::size_t i = first; i < first + count; ++i) usedOffsets.push_back(entries[i].romOffset);
+    std::sort(usedOffsets.begin(), usedOffsets.end());
+    const snes::SnesBrrBank library = snes::extractSnesBrrBankFromRom(rom);
+    for (const snes::SnesBrrSample& record : library.samples) {
+      if (record.lengthBytes == 0 ||
+          static_cast<std::uint64_t>(record.offset) + record.lengthBytes > rom.size()) {
+        ++libraryRowsSkipped;
+        continue;
+      }
+      if (std::binary_search(usedOffsets.begin(), usedOffsets.end(), record.offset)) continue;
+      const std::span<const std::uint8_t> brr = rom.subspan(record.offset, record.lengthBytes);
+      const BrrStream decoded = decodeBrr(brr);
+      if (decoded.pcm.size() < kAutoMinPcmSamples) {
+        ++libraryRowsSkipped;
+        continue;
+      }
+      const std::span<const std::int16_t> source(decoded.pcm);
+      const bool isLooped = record.hasLoop != 0 && decoded.looped;
+      std::size_t sourceLoop = source.size();
+      if (isLooped) {
+        sourceLoop = record.loopIsRecorded != 0 && record.loopOffset < record.lengthBytes
+                         ? (static_cast<std::size_t>(record.loopOffset) / 9u) * 16u
+                         : chooseUnrecordedLoopStart(source);
+        if (sourceLoop >= source.size()) sourceLoop = 0;
+      }
+      const SnesTranscodedSample transcoded =
+          transcodeSnesBrrSample(decoded, isLooped, sourceLoop, record.loopIsRecorded != 0);
+      if (transcoded.status != SnesTranscodeStatus::ok) {
+        ++libraryRowsSkipped;
+        continue;
+      }
+      AkaoArticulation art;
+      art.spuStart = cursor;
+      art.sourceBrrBytes = record.lengthBytes;
+      art.sourceBrrOffset = record.offset;
+      art.sourceBrrLoop = record.loopIsRecorded != 0 ? record.loopOffset : 0;
+      art.spuLoop = isLooped ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock * 16u) : cursor;
+      const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+      art.adsrFields = neutral;
+      art.adsr = adsrFromFields(neutral.data());
+      const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+      art.unityKey = 72 - shift.semitones;
+      art.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+      art.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+      bank.articulations.push_back(art);
+      // THE NAME BY CONTENT HASH, and a "library" placeholder carrying the ROM offset when the manifest has
+      // no row for these bytes (an unnamed row must never borrow another row's name).
+      std::string name = "Sample @0x" + std::to_string(record.offset) + " (library)";
+      if (const std::string ctName = snes::ctSampleNameForBrrText(brr); !ctName.empty()) name = ctName;
+      bank.articulationNames.push_back(std::move(name));
+      bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+      cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+      ++libraryRows;
+    }
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   bank.programMap = std::move(programMap);
   bank.programMapIsPerSong = false;
 
@@ -1616,13 +1694,17 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
         "floor (both routes drop those); %zu PWM row(s): instrument 16's driver-resident pulse is row 16 "
         "with %zu synthesis frame(s) for the Player; %zu drum row(s) + %zu silent row from the cartridge's "
         "percussion record array (ROM 0x71871 + 36*song; PROGRAM 64+drum index, the entry's own key and "
-        "pan; %zu hole index/indices map there)%s%s; %s",
+        "pan; %zu hole index/indices map there)%s%s; plus %zu further library row(s) from the cartridge's "
+        "WHOLE sample set, appended after this song's rows and NOT mapped to any program (the sample list "
+        "is the whole library, so every named sample -- e.g. the trumpet -- is listed in every song; %zu "
+        "record(s) were unusable and skipped); %s",
         bank.articulations.size(), static_cast<unsigned>(entries[first].slot),
         static_cast<unsigned>(entries[first + count - 1u].slot), snapshot != nullptr ? snapshot : "?",
         recordedLoops, tuned, untuned, residentRows, static_cast<std::size_t>(plan->omitted),
         static_cast<std::size_t>(plan->skippedShort), static_cast<std::size_t>(pwmRow ? 1 : 0), pwmFrames,
         drums.rows, static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes,
-        kitWhy.empty() ? "" : "; NO KIT: ", kitWhy.empty() ? "" : kitWhy.c_str(), envelopeNote);
+        kitWhy.empty() ? "" : "; NO KIT: ", kitWhy.empty() ? "" : kitWhy.c_str(), libraryRows,
+        libraryRowsSkipped, envelopeNote);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));

@@ -673,6 +673,19 @@ Conclusions (measured):
 * The corpus uses the full 14-bit range (258 distinct values, 1..16383, 3,141 at centre, 5,581 below,
   7,395 above).
 
+**MEASURED 2026-10-20 (docs/110 §3.3, closes the OPEN item above):** there is **NO persistence into a
+key-on** — a note keyed after any bend starts at centre; the driver updates sounding voices only. The step
+is **instantaneous at the event tick** (a register staircase, never a glide), the unit is the **program**
+of the sending channel (two channels sharing a program both move; voices on another program never move; a
+key-split program's tones each move by their own range), and a voice keyed on mid-bend is repositioned by
+the next bend event of that program. **RPN 0 (pitch-bend sensitivity) is live** (CC101=0, CC100=0, CC6=n
+sets ±n semitones until a program change). **CC11 expression is live and SQUARED** (measured
+(cc11/127)²). Every other controller and NRPN path — CC1/2/4/5/64/65/76/77/84/91..95/121 and the NRPN
+vibrato/portamento attributes — measured **inert, including with VAB `vibW/vibT/porW/porT` patched
+non-zero**; in particular CC64 does not hold notes (no sustain path). So the driver has **no LFO, no
+portamento and no slur**: the bend wheel is its only pitch modulation and ADSR release + overlap its only
+legato (docs/110 §3.4).
+
 ### 4.5 Sample/voice allocation, and validation of the bank mapping
 
 * libsnd allocates among 24 SPU voices by tone/program priority (manual LibOver47 ch. 15; `VagAtr.prior`

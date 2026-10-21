@@ -248,6 +248,20 @@ class Ff9OutputDriver final : public OutputDriver {
     options.spuDest = kFf9CollectionSpuDest;
     options.startArt = 0;
     options.masterVolume = 127;
+    // THE MEASURED BASE RULE (docs/109 Section 7). The FF9 output is laid over the user's own driver
+    // prefix, and each FF9 document's pruned image executes/renders only what its own song needed: a
+    // converted song's vibrato can render flat, or a command byte can desynchronise that image. The
+    // measured capability of this exact prefix drives the map's translation/drop/refusal so a silence
+    // is never exported silently.
+    const codec::akao::V3DriverCapabilities capabilities =
+        codec::akao::capabilitiesOfBase(request.driverBase);
+    options.driverCapabilities = &capabilities;
+    if (!capabilities.known) {
+      result.report.diagnostics.push_back(
+          "FF9 base capability: the driver prefix is not one of the measured corpus documents; its "
+          "command and LFO-form support cannot be verified, so the export is written unchanged (the "
+          "modulation may render flat). Measured bases are listed in docs/109.");
+    }
 
     codec::akao::MappedSequence mapped =
         codec::akao::mapEffects(*request.sequence, config::AkaoVersion::V3_2, request.bank);
@@ -262,6 +276,14 @@ class Ff9OutputDriver final : public OutputDriver {
     result.bytes = std::move(encoded.value.bytes);
     for (const std::string& line : encoded.value.diagnostics) {
       result.report.diagnostics.push_back(line);
+    }
+    if (encoded.value.translatedModulatorForms != 0 ||
+        encoded.value.droppedModulatorEvents != 0) {
+      result.report.diagnostics.push_back(
+          "FF9 base capability: " + std::to_string(encoded.value.translatedModulatorForms) +
+          " modulator form(s) translated to a form the base renders, " +
+          std::to_string(encoded.value.droppedModulatorEvents) +
+          " modulator event(s) dropped because no form of their class is audible on this base");
     }
     result.report.diagnostics.push_back(
         "FF9 text tail: " + std::to_string(result.bytes.size()) +

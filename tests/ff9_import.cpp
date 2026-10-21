@@ -793,9 +793,23 @@ int main() {
     const std::uint32_t drumRel = 0x1BC;  // kit at seq+0x34+0x1BC = seq+0x1F0 (two records)
     put32(fake, seq + 0x34, drumRel);
     put16(fake, seq + 0x40, 0x20);        // track 0's stream starts at seq+0x60
-    // The track: select slot 0, play a key in its first region; select direct art 5 and play again;
-    // enter drum mode, play kit key 0; end.
-    const std::uint8_t track[] = {0xFE, 0x14, 0x00, 0x0B, 0xA1, 0x05, 0x0B, 0xFE, 0x04, 0x00, 0xA0};
+    // The track: select slot 0, carry the measured modulator/pitch-slide/slur bytes (docs/109), play a
+    // key in the slot's first region; select direct art 5 and play again; enter drum mode, play kit
+    // key 0; end. The command bytes are zero-clock, so they must not move the notes.
+    const std::uint8_t track[] = {
+        0xFE, 0x14, 0x00,                          // FE 14 slot 0
+        0xA4, 0x04, 0x01,                          // A4 pitch slide: length 4, +1 semitone
+        0xB4, 0x30, 0x01, 0x06,                    // B4 vibrato: delay 48, rate 1, shape 6
+        0xB5, 0x0F,                                // B5 vibrato depth 15
+        0xB6,                                      // B6 vibrato off
+        0xB8, 0x18, 0x18, 0x0E,                    // B8 tremolo: delay 24, rate 24, shape 14
+        0xB9, 0x40,                                // B9 tremolo depth 64
+        0xBA,                                      // BA tremolo off
+        0xCC, 0xCD,                                // CC slur on / CD slur off (CD must not be dropped)
+        0x0B,                                      // note in slot 0's first region
+        0xA1, 0x05, 0x0B,                          // direct art 5, note
+        0xFE, 0x04, 0x00,                          // drum mode on
+        0xA0};                                     // end (the 0x00 above is the kit-key-0 note)
     std::memcpy(fake.data() + seq + 0x60, track, sizeof(track));
     // Slot 0's region list at instr+0x20 = seq+0xD0; the all-zero 8-byte record after it terminates it.
     put16(fake, seq + 0xB0, 0x0000);
@@ -870,6 +884,40 @@ int main() {
                   d1.attenuation == 90 && d1.panReverb == 0x7F,
               "drum record 1 is exposed byte for byte, panReverb included");
       }
+      // THE MODULATOR / PITCH-SLIDE / SLUR BYTES CARRY INTO THE MODEL (measured on the real V3_2 driver
+      // this round, docs/109). Each command keeps its opcode and operands, so a converted FF9 song's
+      // vibrato/tremolo/pitch-slide/slur is preserved for the player and for a re-export.
+      const auto findConvertedEvent = [&song](std::uint8_t opcode) -> const akseq::codec::akao::Event* {
+        for (const auto& convertedTrack : song.sequence.tracks) {
+          for (const auto& event : convertedTrack.events) {
+            if (event.opcode == opcode) return &event;
+          }
+        }
+        return nullptr;
+      };
+      const auto* vibrato = findConvertedEvent(0xB4);
+      check(vibrato != nullptr && vibrato->operandBytes == 3 && vibrato->raw[0] == 0x30 &&
+                vibrato->raw[1] == 0x01 && vibrato->raw[2] == 0x06,
+            "B4 vibrato keeps delay/rate/shape (48/1/6) in the model");
+      const auto* vibratoDepth = findConvertedEvent(0xB5);
+      check(vibratoDepth != nullptr && vibratoDepth->raw[0] == 0x0F,
+            "B5 vibrato depth keeps 15 in the model");
+      check(findConvertedEvent(0xB6) != nullptr, "B6 vibrato off is carried");
+      const auto* tremolo = findConvertedEvent(0xB8);
+      check(tremolo != nullptr && tremolo->operandBytes == 3 && tremolo->raw[0] == 0x18 &&
+                tremolo->raw[1] == 0x18 && tremolo->raw[2] == 0x0E,
+            "B8 tremolo keeps delay/rate/shape (24/24/14) in the model");
+      const auto* tremoloDepth = findConvertedEvent(0xB9);
+      check(tremoloDepth != nullptr && tremoloDepth->raw[0] == 0x40,
+            "B9 tremolo depth keeps 64 in the model");
+      check(findConvertedEvent(0xBA) != nullptr, "BA tremolo off is carried");
+      const auto* slide = findConvertedEvent(0xA4);
+      check(slide != nullptr && slide->operandBytes == 2 && slide->raw[0] == 4 && slide->raw[1] == 1,
+            "A4 pitch slide keeps length 4 and +1 semitone in the model");
+      check(findConvertedEvent(0xCC) != nullptr && findConvertedEvent(0xCD) != nullptr,
+            "the CC/CD slur pair is carried (CD used to be dropped as a V3 no-op)");
+      check(song.stats.droppedCommandEvents == 0,
+            "no command event is dropped (" + std::to_string(song.stats.droppedCommandEvents) + ")");
       // THE NOTE-LENGTH LAW, FIXTURE-FREE. VERSION_3_2 has no `delta - 2` cut: an ordinary note sounds its
       // full written span and the next note keys on at its release frame (docs/104 Section 1.4, measured
       // with the real driver this round). The synthetic track's two notes are opcode 0x0B = pitch class 1,

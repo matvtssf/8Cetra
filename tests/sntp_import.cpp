@@ -11,16 +11,26 @@
 //       the baked 0xA1/0xA8/0xA3/0xC2 events, the 0xE8 tempo word, the C8/CA loop pair and the bank
 //       built from the library sample body (verbatim ADPCM, ADSR from the record, the loop from the
 //       sample's own flag block).
+//   [2b] The MEASURED modulation conversion (0xD0..0xDA -> the model's own LFO/slide vocabulary):
+//       opcode-by-opcode synthetic packs fix the exact emitted event, tick and operand bytes against
+//       the laws measured through the headless PSX oracle (scratch/psxresearch/impl_sntp_lfo/):
+//       vibrato 0xB4/0xB5/0xB6 (triangle shape 9 or the 30 Hz two-step square shape 1), tremolo
+//       0xB8/0xB9/0xBA, auto-pan 0xAA centre + 0xBC/0xBD/0xBE, and the quadratic pitch slide as a
+//       per-note key offset plus 0xA4 integer-semitone ramps. The same section renders a synthetic
+//       song through the real Player and proves from the PCM that the vibrato and the slide really
+//       MOVE the pitch (windowed zero-crossing fundamental).
 //   [3] A malformed word (a time escape at the end of a stream) is COUNTED, not silently decoded:
 //       `unknownCommands` becomes non-zero while the readable part of the song still imports.
 //   [4] The whole FF6 corpus: every FFAPSX/FF6 *.psf opens, is claimed as ff6psx, and the aggregate
 //       census matches docs/103 §4/§6: 85 docs, 206,649 events, 78,752 notes, 877 source tracks, 987
 //       bank records, 73 songs with loops, 25,552 source rest gaps. The model must carry EVERY source
 //       note (no note may be lost to the monophonic target) and no model track may keep an overlapping
-//       note - overlapping notes are split onto extra lanes.
+//       note - overlapping notes are split onto extra lanes. The carried modulator commands are pinned
+//       too (34 auto-pan, 20 vibrato, 28 tremolo, 0 pitch slide): a dropped LFO would fail the count.
 //   [5] The Chrono Trigger corpus, when the real ct.psflib is beside the songs (the set does not ship
 //       it; a local run can point AKSEQ_CTPSX_DIR at a staged copy): 75 docs, 141,469 events,
-//       84,517 notes, 798 tracks, 762 bank records, 59 loop songs, 32,834 source rest gaps.
+//       84,517 notes, 798 tracks, 762 bank records, 59 loop songs, 32,834 source rest gaps, 355
+//       auto-pan and 2 vibrato commands carried, no tremolo and no pitch slide in the set.
 //   [6] THE FF9 CHAIN: the converted model is encoded by the real FF9 VERSION_3_2 output driver, the
 //       driver base is prepended and the document is re-imported by the project's own FF9 reader;
 //       each model track's notes (key AND gate) must round-trip, in order, into the first pass of the
@@ -208,6 +218,135 @@ SyntheticPack buildSyntheticPack(std::uint32_t imageVma, bool malformedEnding) {
   return pack;
 }
 
+// A pack whose track-1 stream is supplied by the caller, for the opcode-by-opcode conversion tests.
+// When `audibleSample` is set the 32-byte ADPCM body is a square wave (16 samples +7 at shift 4, 16
+// samples -7: a 1378 Hz loop at the natural pitch 4096) with LOOP START on block 0 and END|REPEAT on
+// block 1, so the real Player render can measure the pitch the modulators move.
+SyntheticPack buildTrackPack(std::uint32_t imageVma, const std::vector<std::uint32_t>& words,
+                             bool audibleSample) {
+  SyntheticPack pack;
+  pack.imageVma = imageVma;
+  const std::uint32_t bankOffset = 0x801F8000u - imageVma;
+  const std::uint32_t payloadOffset = 0x80180000u - imageVma;
+  pack.image.assign(static_cast<std::size_t>(bankOffset) + 0x800, 0);
+  constexpr std::uint32_t kSeqOff = 0x0C + 0x10 + 16 + 4;
+  putU32(pack.image, 0, 2);
+  putU32(pack.image, 4, 0x0C);
+  putU32(pack.image, 8, kSeqOff);
+  putMagic(pack.image, 0x0C, "SNTp");
+  putU32(pack.image, 0x0C + 4, 0x1000);
+  putU16(pack.image, 0x0C + 8, 1);
+  putU16(pack.image, 0x0C + 0x0A, (0x1E << 8) | 2);
+  putU32(pack.image, 0x0C + 0x0C, 0);
+  putRecord(pack.image, 0x0C + 0x10, 0, 0x4000, 0x80FF, 0x5FC6, 0x04);
+  putU16(pack.image, 0x0C + 0x20, 0);
+  putU16(pack.image, 0x0C + 0x22, 4);
+  const std::size_t seq = kSeqOff;
+  putU8(pack.image, seq + 0, 0x22);
+  putU8(pack.image, seq + 1, 0x30);
+  putU8(pack.image, seq + 2, 120);
+  putU8(pack.image, seq + 3, 2);
+  putU32(pack.image, seq + 4, 0);
+  putU32(pack.image, seq + 8, 4);
+  const std::size_t data = seq + 4 + 8;
+  putU32(pack.image, data + 0, makeWord(0, 0x80, 0));
+  const std::size_t track = data + 4;
+  for (std::size_t i = 0; i < words.size(); ++i) putU32(pack.image, track + 4 * i, words[i]);
+  const std::size_t globalBank = bankOffset;
+  putMagic(pack.image, globalBank, "SNTp");
+  putU32(pack.image, globalBank + 4, 32);
+  putU16(pack.image, globalBank + 8, 1);
+  putU16(pack.image, globalBank + 0x0A, (0x1E << 8) | 2);
+  putRecord(pack.image, globalBank + 0x10, 0, 0x4000, 0x80FF, 0x5FC6, 0x04);
+  putU16(pack.image, globalBank + 0x20, 0);
+  putU16(pack.image, globalBank + 0x22, 4);
+  const std::size_t payload = payloadOffset;
+  if (audibleSample) {
+    // Block 0: shift 4 / filter 0, LOOP START; 16 samples of +7 (0x77 nibbles).
+    putU8(pack.image, payload + 0, 0x04);
+    putU8(pack.image, payload + 1, 0x04);
+    for (std::size_t i = 2; i < 16; ++i) putU8(pack.image, payload + i, 0x77);
+    // Block 1: same shift, END | REPEAT; 16 samples of -7 (0x99 nibbles).
+    putU8(pack.image, payload + 16, 0x04);
+    putU8(pack.image, payload + 17, 0x03);
+    for (std::size_t i = 18; i < 32; ++i) putU8(pack.image, payload + i, 0x99);
+  } else {
+    putU8(pack.image, payload + 0, 0x00);
+    putU8(pack.image, payload + 1, 0x00);
+    putU8(pack.image, payload + 16, 0x00);
+    putU8(pack.image, payload + 17, 0x07);
+  }
+  return pack;
+}
+
+std::vector<const Event*> eventsWithOpcode(const PsxImport& imported, std::uint8_t opcode) {
+  std::vector<const Event*> out;
+  for (const auto& track : imported.sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.opcode == opcode) out.push_back(&event);
+    }
+  }
+  return out;
+}
+
+// The fundamental of one window, from the left channel's RISING zero crossings (the audible synthetic
+// sample is a square wave). Interpolating each crossing between its two samples makes the period
+// estimate far finer than one sample - a raw crossing count over a 2048-sample window is only ~30
+// cents precise at this pitch, which would swamp the vibrato depth being measured.
+double windowFundamentalHz(const std::vector<std::int16_t>& pcm, std::size_t startFrame,
+                           std::size_t frames) {
+  if (frames < 4) return 0.0;
+  const std::int16_t* left = pcm.data() + startFrame * 2;
+  double first = -1.0;
+  double last = -1.0;
+  int rising = 0;
+  for (std::size_t i = 1; i < frames; ++i) {
+    if (left[i - 1] < 0 && left[i] >= 0) {
+      const double previous = static_cast<double>(left[i - 1]);
+      const double current = static_cast<double>(left[i]);
+      const double crossing = static_cast<double>(i - 1) + (-previous) / std::max(current - previous, 1.0);
+      if (first < 0.0) first = crossing;
+      last = crossing;
+      ++rising;
+    }
+  }
+  if (rising < 3 || last <= first) return 0.0;
+  const double period = (last - first) / static_cast<double>(rising - 1);
+  return period > 0.0 ? 44100.0 / period : 0.0;
+}
+
+struct PitchSweep {
+  double minHz = 0.0;
+  double maxHz = 0.0;
+  double firstHz = 0.0;
+  double lastHz = 0.0;
+};
+
+PitchSweep measurePitch(const std::vector<std::int16_t>& pcm) {
+  PitchSweep sweep;
+  constexpr std::size_t kWindow = 2048;
+  constexpr std::size_t kHop = 1024;
+  const std::size_t frames = pcm.size() / 2;
+  bool haveFirst = false;
+  for (std::size_t start = 0; start + kWindow <= frames; start += kHop) {
+    const double hz = windowFundamentalHz(pcm, start, kWindow);
+    if (hz <= 1.0) continue;
+    if (!haveFirst) {
+      sweep.firstHz = hz;
+      haveFirst = true;
+    }
+    sweep.lastHz = hz;
+    sweep.minHz = sweep.minHz <= 0.0 ? hz : std::min(sweep.minHz, hz);
+    sweep.maxHz = sweep.maxHz <= 0.0 ? hz : std::max(sweep.maxHz, hz);
+  }
+  return sweep;
+}
+
+double centsBetween(double a, double b) {
+  if (a <= 0.0 || b <= 0.0) return 0.0;
+  return 1200.0 * std::log2(b / a);
+}
+
 // --- fixture loading ------------------------------------------------------------------------------
 struct Loaded {
   bool ok = false;
@@ -279,8 +418,16 @@ struct Census {
   int panEvents = 0;
   int expressionEvents = 0;
   int reverbEvents = 0;
+  // The measured modulator conversion (0xD0..0xDA): source commands CARRIED onto the model's own LFO
+  // and pitch-slide vocabulary. Zero here after a corpus run would mean an LFO was dropped silently.
+  int autoPanCommands = 0;
+  int vibratoCommands = 0;
+  int tremoloCommands = 0;
+  int pitchSlideCommands = 0;
   bool noOverlaps = true;
   bool notesConsistent = true;
+  // Every emitted modulator event must be one the Player and the V3 writer implement.
+  bool modulationVocabularyOk = true;
 };
 
 void accumulate(const PsxImport& imported, Census& census) {
@@ -303,10 +450,32 @@ void accumulate(const PsxImport& imported, Census& census) {
   census.expressionEvents += stats.expressionEvents;
   census.reverbEvents += stats.reverbEvents;
   census.rests += stats.rests;
+  census.autoPanCommands += stats.autoPanCommands;
+  census.vibratoCommands += stats.vibratoCommands;
+  census.tremoloCommands += stats.tremoloCommands;
+  census.pitchSlideCommands += stats.pitchSlideCommands;
   if (stats.loops > 0) ++census.loopSongs;
   census.loopStarts += stats.loops;
   int modelNotes = 0;
   for (const auto& track : imported.sequence.tracks) {
+    // The carried modulator events: only the model's own vocabulary, with its own operand widths.
+    for (const Event& event : track.events) {
+      const int expectedBytes = event.opcode == 0xB4 || event.opcode == 0xB8 ? 3
+                                : (event.opcode == 0xA4 || event.opcode == 0xBC) ? 2
+                                : (event.opcode == 0xB5 || event.opcode == 0xB9 || event.opcode == 0xBD) ? 1
+                                : -1;
+      const bool isModulation = event.opcode == 0xA4 || (event.opcode >= 0xB4 && event.opcode <= 0xBE);
+      if (!isModulation) continue;
+      if (expectedBytes < 0) {
+        // 0xB6/0xBA/0xBE are the three-operand-width zero-byte "off" commands; anything else in the
+        // 0xB4..0xBE span (0xB7/0xBB/0xBF are ADSR and legal) is not emitted by this importer.
+        if (event.opcode != 0xB6 && event.opcode != 0xBA && event.opcode != 0xBE) {
+          if (event.opcode >= 0xB4 && event.opcode <= 0xBE) census.modulationVocabularyOk = false;
+        }
+        continue;
+      }
+      if (static_cast<int>(event.operandBytes) != expectedBytes) census.modulationVocabularyOk = false;
+    }
     std::vector<const Event*> notes;
     for (const Event& event : track.events) {
       if (event.category == Category::Note) notes.push_back(&event);
@@ -439,7 +608,8 @@ double rmsOf(const std::vector<std::int16_t>& pcm) {
 // The aggregate census assertions, shared by the two corpora. The docs/103 figures that the model
 // keeps exactly are asserted here; the legato split is a pre-split SOURCE metric (see `Census`).
 void checkCensus(const Census& census, const char* label, int docs, int events, int notes, int sourceTracks,
-                 int bankRecords, int loopSongs, int rests) {
+                 int bankRecords, int loopSongs, int rests, int autoPanCommands, int vibratoCommands,
+                 int tremoloCommands, int pitchSlideCommands) {
   std::printf("  %s census: docs=%d events=%d notes=%d modelNotes=%d sourceTracks=%d modelTracks=%d "
               "maxLanesInSong=%d bankRecords=%d loopSongs=%d loopStarts=%d sourceRests=%d unknowns=%d\n",
               label, census.docs, census.events, census.notes, census.modelNotes, census.sourceTracks,
@@ -475,12 +645,27 @@ void checkCensus(const Census& census, const char* label, int docs, int events, 
   check(census.rests == rests,
         std::string(label) + ": source rest/staccato gaps " + std::to_string(rests) + " (docs/103 §6.2)");
   check(census.unknownCommands == 0, std::string(label) + ": no unclassified words in the whole corpus");
+  check(census.autoPanCommands == autoPanCommands,
+        std::string(label) + ": auto-pan 0xD0/0xD1 commands carried onto the pan LFO (" +
+            std::to_string(census.autoPanCommands) + "/" + std::to_string(autoPanCommands) + ")");
+  check(census.vibratoCommands == vibratoCommands,
+        std::string(label) + ": vibrato 0xD2/0xD3 commands carried onto 0xB4/0xB5 (" +
+            std::to_string(census.vibratoCommands) + "/" + std::to_string(vibratoCommands) + ")");
+  check(census.tremoloCommands == tremoloCommands,
+        std::string(label) + ": tremolo 0xD4/0xD5 commands carried onto 0xB8/0xB9 (" +
+            std::to_string(census.tremoloCommands) + "/" + std::to_string(tremoloCommands) + ")");
+  check(census.pitchSlideCommands == pitchSlideCommands,
+        std::string(label) + ": pitch-slide 0xD6..0xDA commands carried onto 0xA4/key offsets (" +
+            std::to_string(census.pitchSlideCommands) + "/" + std::to_string(pitchSlideCommands) + ")");
+  check(census.modulationVocabularyOk,
+        std::string(label) + ": every emitted modulator event is model vocabulary with its own operand width");
 }
 
 // One fixture corpus. Returns false when the directory is not usable (nothing is checked).
 bool runCorpus(const char* label, const fs::path& directory, int expectedDocs, int expectedEvents,
                int expectedNotes, int expectedTracks, int expectedBankRecords, int expectedLoopSongs,
-               int expectedRests) {
+               int expectedRests, int expectedAutoPan, int expectedVibrato, int expectedTremolo,
+               int expectedPitchSlide) {
   if (directory.empty() || !fs::exists(directory)) {
     std::printf("  SKIP: %s fixture directory '%s' is not present\n", label, directory.string().c_str());
     return false;
@@ -518,7 +703,8 @@ bool runCorpus(const char* label, const fs::path& directory, int expectedDocs, i
   }
   check(failedSongs == 0, std::string(label) + ": every document imported");
   checkCensus(census, label, expectedDocs, expectedEvents, expectedNotes, expectedTracks, expectedBankRecords,
-              expectedLoopSongs, expectedRests);
+              expectedLoopSongs, expectedRests, expectedAutoPan, expectedVibrato, expectedTremolo,
+              expectedPitchSlide);
   if (g_failures == failuresBefore) {
     std::printf("PASS %s corpus matches docs/103 §4/§6: %d docs, %d events, %d notes (all carried into the "
                 "model), %d source tracks -> %d model lanes, %d bank records, %d loop songs, %d source rest "
@@ -792,6 +978,268 @@ int main() {
   }
 
   // ---------------------------------------------------------------------------------------------
+  // [2b] THE MEASURED MODULATION CONVERSION (0xD0..0xDA -> the model's own LFO/slide vocabulary).
+  //
+  // Each pack arms one source command; the assertion fixes the exact model event, tick and operand
+  // bytes against the measured laws (the synthetic-oracle evidence is in
+  // scratch/psxresearch/impl_sntp_lfo/: measure_vibrato.py, measure_tremolo.py,
+  // measure_pan_slide_legato.py). The render sub-section then proves a vibrato and a pitch slide
+  // really MOVE the pitch of a song rendered by the real Player, not merely emit events.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("[2b] measured LFO / pitch-slide conversion (synthetic)\n");
+  const auto addWord = [](std::vector<std::uint32_t>& words, int delta, std::uint8_t opcode,
+                          std::uint16_t argument) { words.push_back(makeWord(delta, opcode, argument)); };
+  {
+    // --- vibrato, triangle case: 0xD3 limit 0x400 (amplitude +-0.25 st = +-25 cents), 0xD2 depth
+    //     0x40 (step 64/frame against 1024: 0.9375 Hz = 15*64/1024) ---
+    std::vector<std::uint32_t> words;
+    addWord(words, 0, 0x81, 0);
+    addWord(words, 0, 0x87, 0);
+    addWord(words, 0, 0x8A, 0);
+    addWord(words, 0, 0x83, 0x7F);
+    addWord(words, 0, 0x84, 0x41);
+    addWord(words, 0, 0xD3, 0x0400);
+    addWord(words, 0, 0xD2, 0x0040);
+    addWord(words, 400, 60, static_cast<std::uint16_t>((0x78 << 7) | 400));
+    addWord(words, 0, 0xD2, 0x0000);
+    addWord(words, 0, 0x80, 0);
+    SyntheticPack pack = buildTrackPack(0x80150000u, words, false);
+    auto imported = importSntp(pack.image, pack.imageVma);
+    check(imported.ok(), "synthetic vibrato pack imports");
+    if (imported.ok()) {
+      const auto depth = eventsWithOpcode(imported.value, 0xB5);
+      const auto arm = eventsWithOpcode(imported.value, 0xB4);
+      const auto off = eventsWithOpcode(imported.value, 0xB6);
+      check(imported.value.stats.vibratoCommands == 3,
+            "vibrato: all three source commands (0xD3 + 0xD2 + 0xD2 off) are carried");
+      check(depth.size() == 1 && depth[0]->tick == 0 && depth[0]->operand == 43,
+            "vibrato: L=0x400 selects the model depth operand 43 (its measured +-25-cent swing)");
+      check(arm.size() == 1 && arm[0]->tick == 0 && arm[0]->operandBytes == 3 && arm[0]->raw[0] == 0 &&
+                arm[0]->raw[1] == 16 && arm[0]->raw[2] == 9,
+            "vibrato: 0.9375 Hz becomes rate code 16 on shape 9 (the 16-step triangle)");
+
+      check(off.size() == 1 && off[0]->tick == 400 && off[0]->operandBytes == 0,
+            "vibrato: 0xD2 depth 0 emits 0xB6 VibratoOff at its own tick");
+      check(imported.value.stats.autoPanCommands == 0 && imported.value.stats.tremoloCommands == 0 &&
+                imported.value.stats.pitchSlideCommands == 0,
+            "vibrato pack: no other modulator command is counted");
+    }
+  }
+  {
+    // --- vibrato, fast case: 0xD3 limit 0x1F4, 0xD2 depth 0x1FFF (step > 2*limit) => the engine
+    //     bounces every frame: a 30 Hz two-step square (shape 1, rate code 4 = 243.75/(4*2)) ---
+    std::vector<std::uint32_t> words;
+    addWord(words, 0, 0x81, 0);
+    addWord(words, 0, 0x87, 0);
+    addWord(words, 0, 0x8A, 0);
+    addWord(words, 0, 0x83, 0x7F);
+    addWord(words, 0, 0x84, 0x41);
+    addWord(words, 0, 0xD3, 0x01F4);
+    addWord(words, 0, 0xD2, 0x1FFF);
+    addWord(words, 0, 60, static_cast<std::uint16_t>((0x78 << 7) | 400));
+    addWord(words, 0, 0x80, 0);
+    SyntheticPack pack = buildTrackPack(0x80150000u, words, false);
+    auto imported = importSntp(pack.image, pack.imageVma);
+    check(imported.ok(), "synthetic fast-vibrato pack imports");
+    if (imported.ok()) {
+      const auto depth = eventsWithOpcode(imported.value, 0xB5);
+      const auto arm = eventsWithOpcode(imported.value, 0xB4);
+      check(depth.size() == 1 && depth[0]->operand == 21,
+            "fast vibrato: L=0x1F4 selects depth operand 21 (+-12.2-cent swing)");
+      check(arm.size() == 1 && arm[0]->raw[1] == 4 && arm[0]->raw[2] == 1,
+            "fast vibrato: an every-frame bounce becomes the 30 Hz square (shape 1, rate code 4)");
+    }
+  }
+  {
+    // --- tremolo: track volume 61, 0xD5 depth 0x19 (25), 0xD4 rate 2 => the engine's triangle is
+    //     -25..+25 (range 50) and 30*2/50 = 1.2 Hz; the model operand is round(128*25/61) = 52 ---
+    std::vector<std::uint32_t> words;
+    addWord(words, 0, 0x81, 0);
+    addWord(words, 0, 0x87, 0);
+    addWord(words, 0, 0x8A, 0);
+    addWord(words, 0, 0x83, 61);
+    addWord(words, 0, 0x84, 0x41);
+    addWord(words, 0, 0xD5, 0x0019);
+    addWord(words, 0, 0xD4, 0x0002);
+    addWord(words, 300, 60, static_cast<std::uint16_t>((0x78 << 7) | 300));
+    addWord(words, 0, 0xD4, 0x0000);
+    addWord(words, 0, 0x80, 0);
+    SyntheticPack pack = buildTrackPack(0x80150000u, words, false);
+    auto imported = importSntp(pack.image, pack.imageVma);
+    check(imported.ok(), "synthetic tremolo pack imports");
+    if (imported.ok()) {
+      const auto depth = eventsWithOpcode(imported.value, 0xB9);
+      const auto arm = eventsWithOpcode(imported.value, 0xB8);
+      const auto off = eventsWithOpcode(imported.value, 0xBA);
+      check(imported.value.stats.tremoloCommands == 3,
+            "tremolo: all three source commands (0xD5 + 0xD4 + 0xD4 off) are carried");
+      check(depth.size() == 1 && depth[0]->operand == 52,
+            "tremolo: 25 of the track volume 61 becomes depth operand 52");
+      check(arm.size() == 1 && arm[0]->raw[0] == 0 && arm[0]->raw[1] == 13 && arm[0]->raw[2] == 9,
+            "tremolo: 1.2 Hz becomes rate code 13 on shape 9");
+      check(off.size() == 1 && off[0]->tick == 300, "tremolo: 0xD4 rate 0 emits 0xBA TremoloOff");
+    }
+  }
+  {
+    // --- auto-pan: 0xD0 depth -45 (0x3FD3), 0xD1 limits 0x3F80 => pan endpoints 1 and 128 (the whole
+    //     range): the quiet side is 0 at both ends, so the model pan swing is full (depth 127) around
+    //     the mapped centre 64; 30*45/8128 = 0.166 Hz => rate code 92 on shape 9 ---
+    std::vector<std::uint32_t> words;
+    addWord(words, 0, 0x81, 0);
+    addWord(words, 0, 0x87, 0);
+    addWord(words, 0, 0x8A, 0);
+    addWord(words, 0, 0x83, 0x7F);
+    addWord(words, 0, 0x84, 0x41);
+    addWord(words, 0, 0xD0, 0x3FD3);
+    addWord(words, 0, 0xD1, 0x3F80);
+    addWord(words, 300, 60, static_cast<std::uint16_t>((0x78 << 7) | 300));
+    addWord(words, 0, 0xD0, 0x0000);
+    addWord(words, 0, 0x80, 0);
+    SyntheticPack pack = buildTrackPack(0x80150000u, words, false);
+    auto imported = importSntp(pack.image, pack.imageVma);
+    check(imported.ok(), "synthetic auto-pan pack imports");
+    if (imported.ok()) {
+      const auto pan = eventsWithOpcode(imported.value, 0xAA);
+      const auto depth = eventsWithOpcode(imported.value, 0xBD);
+      const auto arm = eventsWithOpcode(imported.value, 0xBC);
+      const auto off = eventsWithOpcode(imported.value, 0xBE);
+      check(imported.value.stats.autoPanCommands == 3,
+            "auto-pan: both arm commands and the depth-0 command are carried");
+      check(pan.size() == 1 && pan[0]->tick == 0 && pan[0]->operand == 64,
+            "auto-pan: a full sweep sets the model pan centre 64 (0xAA)");
+      check(depth.size() == 1 && depth[0]->operand == 127,
+            "auto-pan: endpoints 1..128 give the model pan-LFO depth operand 127");
+      check(arm.size() == 1 && arm[0]->raw[0] == 92 && arm[0]->raw[1] == 9,
+            "auto-pan: 0.166 Hz becomes rate code 92 on shape 9");
+      check(off.size() == 1 && off[0]->tick == 300, "auto-pan: 0xD0 depth 0 emits 0xBE PanLfoOff");
+    }
+  }
+  {
+    // --- pitch slide: 0xD6 start 0x400 (+4 st over the traversal), 0xD7 target 64 frames => 102
+    //     ticks at 120 BPM; the note onsets at tick 2, so the quadratic 4*x^2 reaches +1 st at tick
+    //     52, +2 st at 77 and +4 st (the measured final value) at 102 ---
+    std::vector<std::uint32_t> words;
+    addWord(words, 0, 0x81, 0);
+    addWord(words, 0, 0x87, 0);
+    addWord(words, 0, 0x8A, 0);
+    addWord(words, 0, 0x83, 0x7F);
+    addWord(words, 0, 0x84, 0x41);
+    addWord(words, 0, 0xD6, 0x0400);
+    addWord(words, 2, 0xD7, 0x0040);
+    addWord(words, 200, 60, static_cast<std::uint16_t>((0x78 << 7) | 200));
+    addWord(words, 0, 0x80, 0);
+    SyntheticPack pack = buildTrackPack(0x80150000u, words, false);
+    auto imported = importSntp(pack.image, pack.imageVma);
+    check(imported.ok(), "synthetic pitch-slide pack imports");
+    if (imported.ok()) {
+      check(imported.value.stats.pitchSlideCommands == 2, "pitch slide: both source commands are carried");
+      const auto ramps = eventsWithOpcode(imported.value, 0xA4);
+      check(ramps.size() == 3, "pitch slide: the quadratic becomes three 0xA4 ramp segments (" +
+                                   std::to_string(ramps.size()) + ")");
+      if (ramps.size() == 3) {
+        check(ramps[0]->tick == 2 && ramps[0]->raw[0] == 50 && ramps[0]->raw[1] == 1,
+              "pitch slide ramp 1: tick 2, 50 ticks, +1 st");
+        check(ramps[1]->tick == 52 && ramps[1]->raw[0] == 25 && ramps[1]->raw[1] == 1,
+              "pitch slide ramp 2: tick 52, 25 ticks, +1 st");
+        check(ramps[2]->tick == 77 && ramps[2]->raw[0] == 25 && ramps[2]->raw[1] == 2,
+              "pitch slide ramp 3: tick 77, 25 ticks, +2 st (the measured +4 st final value)");
+      }
+    }
+  }
+  {
+    // --- pitch slide starting mid-note: the target is baked into the note key and the 0xA4 chain is
+    //     RELATIVE to it (the model's slide resets at every note-on, the source's does not) ---
+    std::vector<std::uint32_t> words;
+    addWord(words, 0, 0x81, 0);
+    addWord(words, 0, 0x87, 0);
+    addWord(words, 0, 0x8A, 0);
+    addWord(words, 0, 0x83, 0x7F);
+    addWord(words, 0, 0x84, 0x41);
+    addWord(words, 0, 0xD6, 0x0400);
+    addWord(words, 60, 0xD7, 0x0040);
+    addWord(words, 0, 60, static_cast<std::uint16_t>((0x78 << 7) | 200));
+    addWord(words, 0, 0x80, 0);
+    SyntheticPack pack = buildTrackPack(0x80150000u, words, false);
+    auto imported = importSntp(pack.image, pack.imageVma);
+    check(imported.ok(), "synthetic mid-slide pack imports");
+    if (imported.ok()) {
+      const auto notes = eventsWithOpcode(imported.value, 0x80);  // unreachable
+      (void)notes;
+      const auto ramps = eventsWithOpcode(imported.value, 0xA4);
+      int noteKey = -1;
+      for (const auto& track : imported.value.sequence.tracks) {
+        for (const Event& event : track.events) {
+          if (event.category == Category::Note) noteKey = event.key;
+        }
+      }
+      check(noteKey == 61, "mid-slide note: the measured +1.38 st offset is baked into the key (61)");
+      check(ramps.size() == 2, "mid-slide note: the remaining motion is two relative ramps (" +
+                                   std::to_string(ramps.size()) + ")");
+      if (ramps.size() == 2) {
+        check(ramps[0]->tick == 60 && ramps[0]->raw[0] == 21 && ramps[0]->raw[1] == 2,
+              "mid-slide ramp 1: tick 60, 21 ticks, +2 st (relative to the baked key)");
+        check(ramps[1]->tick == 81 && ramps[1]->raw[0] == 21 && ramps[1]->raw[1] == 1,
+              "mid-slide ramp 2: tick 81, 21 ticks, +1 st");
+      }
+    }
+  }
+  {
+    // --- Player render check: the vibrato must MOVE the pitch of the sounding voice. The audible
+    //     synthetic sample is a 1378 Hz square loop, so the windowed fundamental is exact. ---
+    const auto renderPack = [&addWord](bool vibrato, bool slide) {
+      std::vector<std::uint32_t> words;
+      addWord(words, 0, 0x81, 0);
+      addWord(words, 0, 0x87, 0);
+      addWord(words, 0, 0x8A, 0);
+      addWord(words, 0, 0x83, 0x7F);
+      addWord(words, 0, 0x84, 0x41);
+      if (vibrato) {
+        addWord(words, 0, 0xD3, 0x1000);  // +-1 st amplitude
+        addWord(words, 0, 0xD2, 0x0800);  // 7.5 Hz triangle
+      }
+      if (slide) {
+        addWord(words, 0, 0xD6, 0x0400);  // +4 st target over the traversal
+        addWord(words, 0, 0xD7, 0x0040);  // 64 frames
+      }
+      addWord(words, 0, 60, static_cast<std::uint16_t>((0x78 << 7) | 400));
+      addWord(words, 400, 0x80, 0);
+      return buildTrackPack(0x80150000u, words, true);
+    };
+    auto vibratoImport = importSntp(renderPack(true, false).image, 0x80150000u);
+    auto plainImport = importSntp(renderPack(false, false).image, 0x80150000u);
+    check(vibratoImport.ok() && plainImport.ok(), "render packs import");
+    if (vibratoImport.ok() && plainImport.ok()) {
+      const std::vector<std::int16_t> wobble = render(vibratoImport.value.sequence, vibratoImport.value.bank, 1.2);
+      const std::vector<std::int16_t> flat = render(plainImport.value.sequence, plainImport.value.bank, 1.2);
+      check(rmsOf(wobble) > 1e-4 && rmsOf(flat) > 1e-4,
+            "render: the synthetic square sample sounds through the Player (rms " +
+                std::to_string(rmsOf(wobble)) + " / " + std::to_string(rmsOf(flat)) + ")");
+
+      const PitchSweep wobblePitch = measurePitch(wobble);
+      const PitchSweep flatPitch = measurePitch(flat);
+      const double wobbleSpan = centsBetween(wobblePitch.minHz, wobblePitch.maxHz);
+      const double flatSpan = centsBetween(flatPitch.minHz, flatPitch.maxHz);
+      std::printf("  render: vibrato sweep %.0f cents, plain %.1f cents (%.1f..%.1f Hz vs %.1f..%.1f Hz)\n",
+                  wobbleSpan, flatSpan, wobblePitch.minHz, wobblePitch.maxHz, flatPitch.minHz,
+                  flatPitch.maxHz);
+      check(wobbleSpan > 120.0,
+            "render: the converted vibrato really moves the voice pitch (span > 120 cents)");
+      check(flatSpan < 30.0, "render: without the vibrato the same song is steady (span < 30 cents)");
+    }
+    auto slideImport = importSntp(renderPack(false, true).image, 0x80150000u);
+    auto slidePlain = importSntp(renderPack(false, false).image, 0x80150000u);
+    check(slideImport.ok() && slidePlain.ok(), "slide render packs import");
+    if (slideImport.ok() && slidePlain.ok()) {
+      const std::vector<std::int16_t> glided = render(slideImport.value.sequence, slideImport.value.bank, 1.6);
+      const PitchSweep sweep = measurePitch(glided);
+      const double rise = centsBetween(sweep.firstHz, sweep.lastHz);
+      std::printf("  render: pitch slide rises %.0f cents (%.1f..%.1f Hz)\n", rise, sweep.firstHz,
+                  sweep.lastHz);
+      check(rmsOf(glided) > 1e-4, "render: the slide song sounds");
+      check(rise > 250.0, "render: the converted pitch slide really glides the voice up (rise > 250 cents)");
+    }
+  }
+  // ---------------------------------------------------------------------------------------------
   // [3] A malformed word is COUNTED, not silently decoded; a corrupt descriptor is refused.
   // ---------------------------------------------------------------------------------------------
   std::printf("[3] malformed words and corrupt descriptors\n");
@@ -827,7 +1275,10 @@ int main() {
   const fs::path ff6Dir = envOrCompiled("AKSEQ_FF6PSX_DIR", AKSEQ_FF6PSX_DIR);
   const fs::path ctDir = envOrCompiled("AKSEQ_CTPSX_DIR", AKSEQ_CTPSX_DIR);
   std::printf("[4] FF6 PSX corpus: %s\n", ff6Dir.string().c_str());
-  const bool ff6Ran = runCorpus("FF6", ff6Dir, 85, 206649, 78752, 877, 987, 73, 25552);
+  // 0xD0/0xD1 = 34 carried auto-pan commands, 0xD2/0xD3 = 20 vibrato, 0xD4/0xD5 = 28 tremolo: the
+  // remaining source occurrences sit on note-less setup tracks that are dropped whole (their events are
+  // still counted in `stats.sourceEvents`), and there are no pitch slides in either corpus.
+  const bool ff6Ran = runCorpus("FF6", ff6Dir, 85, 206649, 78752, 877, 987, 73, 25552, 34, 20, 28, 0);
   if (ff6Ran) {
     std::printf("[4b] playable-model render (FF6)\n");
     renderCheck(ff6Dir, "106 Fanfare.psf");
@@ -839,7 +1290,7 @@ int main() {
   // [5] The Chrono Trigger corpus (needs the real ct.psflib beside the songs).
   // ---------------------------------------------------------------------------------------------
   std::printf("[5] Chrono Trigger PSX corpus: %s\n", ctDir.string().c_str());
-  const bool ctRan = runCorpus("CT", ctDir, 75, 141469, 84517, 798, 762, 59, 32834);
+  const bool ctRan = runCorpus("CT", ctDir, 75, 141469, 84517, 798, 762, 59, 32834, 355, 2, 0, 0);
 
   // ---------------------------------------------------------------------------------------------
   // [6] THE FF9 CHAIN: converted model -> FF9 VERSION_3_2 writer -> base -> importFf9 -> keys.

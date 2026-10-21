@@ -389,6 +389,26 @@ Notes on the table:
 * Operand ranges in the corpus are consistent with the field widths above (e.g. `0x83` args 1..128,
   `0x84` args 1..128 with 0x41 = 319 occurrences).
 
+**MEASURED 2026-10-20 (docs/110 §4.2, retail driver through the PSF-SPU oracle; the four engines update once
+per 60 Hz driver frame, registers 735 samples apart):**
+* **`0xD2/0xD3` vibrato** — triangle ±L with step D per frame; pitch offset = phase/4096 semitones ⇒
+  amplitude ±L/4096 st (L=`0x100` → ±6.3 c, `0x400` → ±25.1 c, `0x1000` → ±100.1 c); rate 15·D/L Hz
+  (period 4L/D frames; `0x400`/`0x40` = 0.94 Hz); D ≥ 2L bounces every frame ⇒ 30 Hz square (FF6 `313`:
+  L=`0x1F4`, D=`0x1FFF`, measured ±12.2 c).
+* **`0xD4/0xD5` tremolo** — triangle accumulator between +min(D, 0x7F−volume) and −D, added to track
+  volume before the pan/volume law; VOLL 3775..1855 at D=`0x40`/V=`0x7F`; rate
+  30·|R|/(min(D,V)+min(D,0x7F−V)); at/above range ⇒ 30 Hz square.
+* **`0xD0/0xD1` auto-pan** — triangle between pan endpoints `(arg&0x7F)+1` and `(arg>>7)+1`, pan =
+  phase>>6; rate 30·|D|/((hi−lo)<<6); fast ⇒ 30 Hz square; the source pan law is one-sided (loud side
+  full, quiet side 60·pan−65 linear below centre / 60·(0x81−pan)−65 above).
+* **`0xD6..0xDA` pitch slide** — start S (`D6` signed, `D9` raw, `DA` negated), target T frames (`D7`,
+  resets progress), speed V (`D8`): the engine adds offset(x) = (2V·x(1−x)+S·x²)/256 semitones to every
+  sounding voice, x = progress/T, last update at x=(T−1)/T. S=`0x400`, T=`0x100` → +3.97 st; S=`0x200` →
+  +1.97 st; S=`0xFE00` → −2.01 st; S=`0x400`/V=`0xFE00` dips −0.5 st mid-slide, ends +4 st.
+* Implementation: docs/110 §4.3 (vibrato → `0xB4/B5/B6`, tremolo → `0xB8/B9/BA`, auto-pan → `AA` +
+  `BC/BD/BE`, slide → key offset + relative `A4` ramps; carried counters FF6 34/20/28/0, CT 355/2/0/0;
+  `droppedEvents` reduced by exactly those, census unchanged).
+
 ---
 
 ## 7. Note semantics, envelope/key-off and the "mostly legato" question

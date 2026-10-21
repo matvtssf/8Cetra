@@ -183,49 +183,80 @@ void putVagBody(std::vector<std::uint8_t>& bytes, std::size_t at, bool loop) {
 }
 
 // A PS-X EXE-shaped FF5 PSX pack: descriptor {2, 0x0C, seqOff}, pBAV at +0x0C (two programs, the
-// second in slot 2 so the packed valid-program tone order is exercised), pQES at +seqOff, and the
-// shared sample bank at 0x80120000. Two notes: the first on program 0, the second on program 2.
-SyntheticPack buildSyntheticFf5Pack() {
+// second in slot 2 so the packed valid-program tone order is exercised), pQES at +seqOff, and the shared
+// sample bank at 0x80120000. The SEQ body and the two VAG sample bodies are parameters: the round-3
+// measured-law tests build packs with controller / bend / RPN event streams and a real looped sine body,
+// while the structural tests keep the two-note default below.
+SyntheticPack buildSyntheticFf5PackEx(const std::vector<std::uint8_t>& seqEvents, int tone0Pbmin = 2,
+                                      int tone0Pbmax = 2, int tone0Vol = 100,
+                                      std::vector<std::uint8_t> firstBody = {},
+                                      std::vector<std::uint8_t> secondBody = {}) {
   constexpr std::size_t kBav = 0x0C;
   constexpr std::size_t kPrograms = 2;
   constexpr std::size_t kTables = 0x20 + 0x800 + 512 * kPrograms + 512;  // 0xE20
   constexpr std::size_t kSeqOff = kBav + kTables;                         // 0xE2C
   constexpr std::size_t kSampleBankOff = 0x110000;                        // VMA 0x80120000
-  constexpr std::size_t kSampleBytes = 64;
+  const auto pad16 = [](std::vector<std::uint8_t>& body) {
+    while (body.size() % 16 != 0) body.push_back(0);
+  };
+  if (firstBody.empty()) {
+    // Default body 1: two zero blocks with LOOP START|END on block 1 (a whole-second-block loop).
+    firstBody.assign(32, 0);
+    firstBody[1] = 0x00;
+    firstBody[17] = 0x07;
+  }
+  if (secondBody.empty()) {
+    secondBody.assign(32, 0);
+    secondBody[1] = 0x01;
+  }
+  pad16(firstBody);
+  pad16(secondBody);
+  const std::size_t sampleBytes = firstBody.size() + secondBody.size();
   SyntheticPack pack;
   pack.vma = 0x80010000;
-  pack.image.assign(kSampleBankOff + kSampleBytes, 0);
+  pack.image.assign(kSampleBankOff + sampleBytes, 0);
 
   // The FF5 pack descriptor.
   putLe32(pack.image, 0, 2);
   putLe32(pack.image, 4, 0x0C);
   putLe32(pack.image, 8, static_cast<std::uint32_t>(kSeqOff));
 
-  buildVabHeader(pack.image, kBav, static_cast<std::uint32_t>(kTables + kSampleBytes),
+  buildVabHeader(pack.image, kBav, static_cast<std::uint32_t>(kTables + sampleBytes),
                  static_cast<std::uint16_t>(kPrograms), 2, 2, 127, 64);
   // Program table: slot 0 and slot 2 are valid, slot 1 is empty (sparse).
   putProgram(pack.image, kBav + 0x20 + 0, 1, 127, 64);
   putProgram(pack.image, kBav + 0x20 + 32, 1, 90, 64);
   // Tone table: block 0 belongs to slot 0, block 1 to slot 2.
-  putTone(pack.image, kBav + 0x820 + 0 * 512, /*mode*/ 4, 100, 40, 60, 0, 0, 127, 2, 2, 0x80FF,
-          0x5FC7, 1);
+  putTone(pack.image, kBav + 0x820 + 0 * 512, /*mode*/ 4, tone0Vol, 40, 60, 0, 0, 127, tone0Pbmin,
+          tone0Pbmax, 0x80FF, 0x5FC7, 1);
   putTone(pack.image, kBav + 0x820 + 1 * 512, /*mode*/ 0, 90, 64, 67, 127, 0, 127, 0, 0, 0x80DC,
           0x5143, 2);
-  // VAG size table: entry 1 and 2, 32 bytes each.
-  putLe16(pack.image, kBav + 0x820 + 512 * kPrograms + 2, 4);
-  putLe16(pack.image, kBav + 0x820 + 512 * kPrograms + 4, 4);
+  // VAG size table: entry 1 and 2, in 8-byte units.
+  putLe16(pack.image, kBav + 0x820 + 512 * kPrograms + 2,
+          static_cast<std::uint16_t>(firstBody.size() / 8));
+  putLe16(pack.image, kBav + 0x820 + 512 * kPrograms + 4,
+          static_cast<std::uint16_t>(secondBody.size() / 8));
   // The shared ff5.psflib sample bank.
-  putVagBody(pack.image, kSampleBankOff, /*loop*/ true);
-  putVagBody(pack.image, kSampleBankOff + 32, /*loop*/ false);
+  std::copy(firstBody.begin(), firstBody.end(),
+            pack.image.begin() + static_cast<std::ptrdiff_t>(kSampleBankOff));
+  std::copy(secondBody.begin(), secondBody.end(),
+            pack.image.begin() + static_cast<std::ptrdiff_t>(kSampleBankOff + firstBody.size()));
 
   // The SEQ.
   const std::size_t seq = kSeqOff;
   putMagic(pack.image, seq, "pQES");
-  putBe32(pack.image, seq + 4, 1);       // version 1
-  putBe16(pack.image, seq + 8, 480);     // resolution: 480 ticks/quarter
+  putBe32(pack.image, seq + 4, 1);          // version 1
+  putBe16(pack.image, seq + 8, 480);        // resolution: 480 ticks/quarter
   putBe24(pack.image, seq + 0x0A, 424929);  // microseconds per quarter -> 141 BPM
-  pack.image[seq + 0x0D] = 1;            // rhythm numerator
-  pack.image[seq + 0x0E] = 4;            // rhythm denominator
+  pack.image[seq + 0x0D] = 1;               // rhythm numerator
+  pack.image[seq + 0x0E] = 4;               // rhythm denominator
+  std::copy(seqEvents.begin(), seqEvents.end(),
+            pack.image.begin() + static_cast<std::ptrdiff_t>(seq + 0x0F));
+  return pack;
+}
+
+// The structural default: two notes, the second on the sparse program slot 2, with the loop protocol.
+SyntheticPack buildSyntheticFf5Pack() {
   const std::uint8_t events[] = {
       0x00, 0xC0, 0x00,                    // tick 0: program ch0 = 0
       0x00, 0x90, 0x3C, 0x64,              // tick 0: note on ch0 key 60 velocity 100
@@ -239,8 +270,7 @@ SyntheticPack buildSyntheticFf5Pack() {
       0x00, 0xFF, 0x51, 0x07, 0xA1, 0x20,  // tick 960: FF 51 tempo 500,000 us
       0x00, 0xFF, 0x2F,                    // end of sequence
   };
-  std::copy(std::begin(events), std::end(events), pack.image.begin() + static_cast<std::ptrdiff_t>(seq + 0x0F));
-  return pack;
+  return buildSyntheticFf5PackEx(std::vector<std::uint8_t>(std::begin(events), std::end(events)));
 }
 
 // A VAB+SEQ pair in the FF1 Origins shape: the complete VAB (tables AND sample bodies) whose
@@ -359,6 +389,10 @@ struct CorpusTotals {
   int toneMisses = 0;
   int invalidPrograms = 0;
   int droppedEvents = 0;
+  int a4Steps = 0;
+  int d8Steps = 0;
+  int b4Arms = 0;
+  int squareRuns = 0;
   int toneRecords = 0;  // articulations = source tone records, per song
   int lanes = 0;        // model lanes after overlap splitting (before any consolidation)
   int sourceChannels = 0;
@@ -390,6 +424,10 @@ void accumulate(CorpusTotals& totals, const PsxImport& song) {
   totals.invalidPrograms += statValue(song.stats.diagnostics, "invalid_programs");
   totals.droppedEvents += song.stats.droppedEvents;
   totals.toneRecords += song.stats.programs;
+  totals.a4Steps += statValue(song.stats.diagnostics, "a4");
+  totals.d8Steps += statValue(song.stats.diagnostics, "d8");
+  totals.b4Arms += statValue(song.stats.diagnostics, "b4");
+  totals.squareRuns += statValue(song.stats.diagnostics, "square_runs");
   totals.lanes += song.stats.mergedLanes;
   totals.sourceChannels += song.stats.sourceTracks;
   totals.tracks += static_cast<int>(song.sequence.tracks.size());
@@ -523,6 +561,118 @@ ChainRun runFf9Chain(const fs::path& file) {
   }
   out.ok = true;
   return out;
+}
+
+// A tiny SMF-style writer for the synthetic SEQ bodies: delta VLQ (max 4 bytes) then the event bytes.
+class SeqStream {
+ public:
+  void wait(int ticks) { pending_ += ticks; }
+  void program(int channel, int value) {
+    flush();
+    bytes_.push_back(static_cast<std::uint8_t>(0xC0 | (channel & 0x0F)));
+    bytes_.push_back(static_cast<std::uint8_t>(value & 0x7F));
+  }
+  void noteOn(int channel, int key, int velocity) {
+    flush();
+    bytes_.push_back(static_cast<std::uint8_t>(0x90 | (channel & 0x0F)));
+    bytes_.push_back(static_cast<std::uint8_t>(key & 0x7F));
+    bytes_.push_back(static_cast<std::uint8_t>(velocity & 0x7F));
+  }
+  void noteOff(int channel, int key) {
+    flush();
+    bytes_.push_back(static_cast<std::uint8_t>(0x90 | (channel & 0x0F)));
+    bytes_.push_back(static_cast<std::uint8_t>(key & 0x7F));
+    bytes_.push_back(0);
+  }
+  void control(int channel, int controller, int value) {
+    flush();
+    bytes_.push_back(static_cast<std::uint8_t>(0xB0 | (channel & 0x0F)));
+    bytes_.push_back(static_cast<std::uint8_t>(controller & 0x7F));
+    bytes_.push_back(static_cast<std::uint8_t>(value & 0x7F));
+  }
+  void bend(int channel, int value14) {
+    flush();
+    bytes_.push_back(static_cast<std::uint8_t>(0xE0 | (channel & 0x0F)));
+    bytes_.push_back(static_cast<std::uint8_t>(value14 & 0x7F));
+    bytes_.push_back(static_cast<std::uint8_t>((value14 >> 7) & 0x7F));
+  }
+  void end() {
+    flush();
+    bytes_.push_back(0xFF);
+    bytes_.push_back(0x2F);
+  }
+  [[nodiscard]] const std::vector<std::uint8_t>& bytes() const noexcept { return bytes_; }
+
+ private:
+  void flush() {
+    int value = pending_;
+    pending_ = 0;
+    std::uint8_t groups[4] = {0, 0, 0, 0};
+    int count = 0;
+    groups[count++] = static_cast<std::uint8_t>(value & 0x7F);
+    value >>= 7;
+    while (value > 0 && count < 4) {
+      groups[count++] = static_cast<std::uint8_t>((value & 0x7F) | 0x80);
+      value >>= 7;
+    }
+    while (count > 0) bytes_.push_back(groups[--count]);
+  }
+  std::vector<std::uint8_t> bytes_;
+  int pending_ = 0;
+};
+
+// A looped two-block VAG body holding ONE cycle of a 1575 Hz sine (28 samples = 44100/1575), encoded by
+// the project's own SPU encoder: the body the render checks below play through the real Player.
+std::vector<std::uint8_t> makeSineVagBody() {
+  constexpr int kCycles = 8;  // a whole-sample loop of 8 cycles: 224 samples / 8 PSX blocks
+  std::vector<std::int16_t> pcm(static_cast<std::size_t>(28 * kCycles), 0);
+  for (int i = 0; i < 28 * kCycles; ++i) {
+    const double value = std::sin(6.283185307179586 * static_cast<double>(i % 28) / 28.0) * 12000.0;
+    pcm[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(std::lround(value));
+  }
+  const akseq::play::AdpcmStream encoded = akseq::play::encodeSpuAdpcm(pcm, 0);
+  return encoded.blocks;
+}
+
+// The model's pitch events, in order: A4 (whole-semitone instant step), D8 (fractional residual),
+// B4/B5/B6 (vibrato arming/depth/off).
+std::vector<const Event*> collectPitchEvents(const PsxImport& song) {
+  std::vector<const Event*> events;
+  for (const auto& track : song.sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xA4 || event.opcode == 0xD8 || event.opcode == 0xB4 ||
+          event.opcode == 0xB5 || event.opcode == 0xB6) {
+        events.push_back(&event);
+      }
+    }
+  }
+  return events;
+}
+
+int statToken(const PsxImport& song, const std::string& key) {
+  return statValue(song.stats.diagnostics, key);
+}
+
+// Render the imported model through the real Player and return the LEFT channel.
+std::vector<std::int16_t> renderLeft(const PsxImport& song, double seconds) {
+  constexpr int kSampleRate = 44100;
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kSampleRate;
+  options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+  options.loop = false;
+  options.playbackSeconds = seconds;
+  akseq::play::Player player(song.sequence, options);
+  const std::size_t frames = static_cast<std::size_t>(seconds * kSampleRate);
+  std::vector<std::int16_t> stereo(frames * 2, 0);
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::size_t count = std::min<std::size_t>(512, frames - done);
+    player.render(stereo.data() + done * 2, count);
+    done += count;
+  }
+  std::vector<std::int16_t> left(frames, 0);
+  for (std::size_t i = 0; i < frames; ++i) left[i] = stereo[i * 2];
+  return left;
 }
 
 // The model-side invariants every converted song must satisfy.
@@ -851,6 +1001,376 @@ int main() {
     }
   }
 
+  // --- [3b] THE MEASURED MODULATION / PITCH / SLUR LAW -------------------------------------------
+  //
+  // Every case here is a synthetic FF5 pack whose SEQ sends what a MIDI file would send, imported the
+  // same way a fixture is. The expected model events are the measured law (scratch/pxresearch/impl_
+  // sonyseq/measure_mod.py + measure/trace/): the driver has NO LFO and NO slur, its only pitch
+  // modulation is the bend wheel, the wheel is applied INSTANTLY, it is per-PROGRAM, and RPN 0 sets the
+  // sensitivity. The model carries the wheel with instant A4 whole-semitone steps + D8 fractional
+  // residual, or a B4/B5/B6 vibrato approximation for periodic runs - and drops nothing.
+  {
+    std::printf("[3b] measured modulation law: inert controllers, RPN 0, instant bend steps\n");
+    // (a) Controllers and NRPN attributes the retail driver ignores stay INERT, and are counted.
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      stream.wait(60);
+      for (const int controller : {1, 5, 64, 65, 76, 91, 121}) {
+        stream.control(0, controller, 127);
+      }
+      stream.control(0, 99, 1);   // NRPN Data1 = attribute "mode"
+      stream.control(0, 98, 16);  // Data2 = all tones
+      stream.control(0, 6, 1);    // Data3 = Vibrate (manual: parameters "not currently supported")
+      stream.wait(240);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes());
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the inert-controller pack imports");
+      if (imported.ok()) {
+        const PsxImport& song = imported.value;
+        check(collectPitchEvents(song).empty(),
+              "CC1/5/64/65/76/91/121 and the NRPN vibrate mode produce NO modulation event");
+        check(song.stats.droppedEvents == 7,
+              "the seven measured-inert controllers are counted as dropped, not silent");
+        check(statToken(song, "d8") == 0 && statToken(song, "a4") == 0,
+              "no bend was sent, so no A4/D8 event exists");
+        bool namedLaw = false;
+        for (const std::string& line : song.stats.diagnostics) {
+          if (line.rfind("no driver LFO and no slur:", 0) == 0) namedLaw = true;
+        }
+        check(namedLaw, "the report names the measured no-LFO/no-slur law");
+      }
+    }
+    // (b) RPN 0 = pitch-bend sensitivity: the tone's 2-semitone range becomes the RPN value.
+    {
+      const auto makePack = [](bool rpn) {
+        SeqStream stream;
+        stream.program(0, 0);
+        stream.wait(10);
+        stream.noteOn(0, 60, 100);
+        stream.wait(240);
+        if (rpn) {
+          stream.control(0, 101, 0);  // RPN MSB
+          stream.control(0, 100, 0);  // RPN LSB -> RPN 0
+          stream.control(0, 6, 12);   // sensitivity = 12 semitones
+        }
+        stream.bend(0, 16383);  // full up
+        stream.wait(240);
+        stream.noteOff(0, 60);
+        stream.end();
+        return stream.bytes();
+      };
+      const SyntheticPack plainPack = buildSyntheticFf5PackEx(makePack(false));
+      const SyntheticPack rpnPack = buildSyntheticFf5PackEx(makePack(true));
+      const auto plain = importSonySeq(plainPack.image, plainPack.vma);
+      const auto rpn = importSonySeq(rpnPack.image, rpnPack.vma);
+      check(plain.ok() && rpn.ok(), "the plain and RPN-0 bend packs import");
+      if (plain.ok() && rpn.ok()) {
+        const std::vector<const Event*> plainPitch = collectPitchEvents(plain.value);
+        const std::vector<const Event*> rpnPitch = collectPitchEvents(rpn.value);
+        bool plainStep2 = false;
+        for (const Event* event : plainPitch) {
+          if (event->opcode == 0xA4 && static_cast<std::int8_t>(event->raw[1]) == 2) plainStep2 = true;
+        }
+        check(plainStep2, "the tone's own 2-semitone range gives an instant +2 semitone A4 step");
+        bool rpnStep12 = false;
+        for (const Event* event : rpnPitch) {
+          if (event->opcode == 0xA4 && static_cast<std::int8_t>(event->raw[1]) == 12) rpnStep12 = true;
+        }
+        check(rpnStep12, "RPN 0 = 12 gives an instant +12 semitone A4 step (measured override)");
+        check(statToken(rpn.value, "d8") == 0 && statToken(rpn.value, "a4") == 1,
+              "a 12-semitone step needs no fractional residual");
+        check(static_cast<std::int8_t>(plainPitch.empty() ? 0 : plainPitch.front()->raw[0]) == 1,
+              "the A4 step is INSTANT (length 1), matching the measured register step");
+        bool namedRpn = false;
+        for (const std::string& line : rpn.value.stats.diagnostics) {
+          if (line.rfind("RPN 0 pitch-bend sensitivity: 1 event(s)", 0) == 0) namedRpn = true;
+        }
+        check(namedRpn, "the report names the measured RPN 0 law");
+      }
+    }
+    // (c) A centre bend moves nothing and is classified inaudible.
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      stream.wait(120);
+      stream.bend(0, 8192);  // centre
+      stream.wait(240);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes());
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the centre-bend pack imports");
+      if (imported.ok()) {
+        check(collectPitchEvents(imported.value).empty(), "a centre bend emits no pitch event");
+        check(statToken(imported.value, "inaudible") == 1 && statToken(imported.value, "slide") == 0,
+              "the centre bend is classified inaudible");
+        check(imported.value.stats.droppedEvents == 0, "nothing is dropped for a centre bend");
+      }
+    }
+    // (d) A sub-semitone one-shot step: A4 +1 whole semitone plus the D8 residual that lands on the
+    // Player's 1/16-semitone grid (measured instantaneous staircase; the 6.25-cent residual grid).
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      stream.wait(120);
+      stream.bend(0, 8192 + 1024);  // 0.25 of the 2-semitone range = +25 cents
+      stream.wait(240);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes());
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the sub-semitone bend pack imports");
+      if (imported.ok()) {
+        const std::vector<const Event*> pitch = collectPitchEvents(imported.value);
+        const Event* step = nullptr;
+        const Event* tuning = nullptr;
+        for (const Event* event : pitch) {
+          if (event->opcode == 0xA4) step = event;
+          if (event->opcode == 0xD8) tuning = event;
+        }
+        check(step != nullptr && tuning != nullptr,
+              "a sub-semitone gesture is carried by an A4 step PLUS a D8 residual");
+        if (step != nullptr && tuning != nullptr) {
+          check(step->tick == tuning->tick, "both events land on the source bend tick");
+          const int stepSemitones = static_cast<std::int8_t>(step->raw[1]);
+          const int residualRaw = static_cast<std::int8_t>(tuning->raw[0]);
+          const double appliedCents =
+              static_cast<double>(stepSemitones) * 100.0 +
+              static_cast<double>(std::lround(static_cast<double>(residualRaw) * 1.5)) / 16.0 * 100.0;
+          check(std::abs(appliedCents - 25.0) <= 3.2,
+                "A4+D8 reproduce the +25 cent target on the Player's grid");
+          check(statToken(imported.value, "d8") == 1, "the D8 residual is counted once");
+        }
+        check(static_cast<int>(pitch.size()) == 2, "the carried slide is exactly A4 + D8");
+        check(imported.value.stats.droppedEvents == 0, "the sub-semitone event is no longer dropped");
+      }
+    }
+    // (e) A periodic square wobble becomes B4 with the SQUARE form (measured wave-form selection).
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      for (int i = 0; i < 8; ++i) {
+        stream.wait(120);
+        stream.bend(0, i % 2 == 0 ? 7000 : 9400);
+      }
+      stream.wait(240);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes());
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the square-wobble pack imports");
+      if (imported.ok()) {
+        const Event* arm = nullptr;
+        const Event* depth = nullptr;
+        const Event* off = nullptr;
+        for (const Event* event : collectPitchEvents(imported.value)) {
+          if (event->opcode == 0xB4) arm = event;
+          if (event->opcode == 0xB5) depth = event;
+          if (event->opcode == 0xB6) off = event;
+        }
+        check(arm != nullptr && depth != nullptr && off != nullptr,
+              "a periodic wobble becomes B4/B5/B6 vibrato");
+        if (arm != nullptr && depth != nullptr) {
+          check(arm->raw[2] == 1, "the wave-form operand is the SQUARE form (LFO_FORM_01)");
+          check(depth->raw[0] > 0, "the depth operand is non-zero");
+        }
+        check(statToken(imported.value, "vibrato") == 8 && statToken(imported.value, "slide") == 0,
+              "all eight wobble events are classified vibrato");
+        check(statToken(imported.value, "square_runs") == 1,
+              "the report says one SQUARE vibrato run was carried");
+      }
+    }
+    // (f) A triangle wobble (regular ramps up and down) selects the TRIANGLE form.
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      for (const int value : {7000, 7600, 8200, 8800, 9400, 8800, 8200, 7600}) {
+        stream.wait(120);
+        stream.bend(0, value);
+      }
+      stream.wait(240);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes());
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the triangle-wobble pack imports");
+      if (imported.ok()) {
+        const Event* arm = nullptr;
+        for (const Event* event : collectPitchEvents(imported.value)) {
+          if (event->opcode == 0xB4) arm = event;
+        }
+        check(arm != nullptr && arm->raw[2] == 9,
+              "the wave-form operand is the TRIANGLE form (LFO_FORM_09)");
+        check(statToken(imported.value, "triangle_runs") == 1,
+              "the report says one TRIANGLE vibrato run was carried");
+      }
+    }
+    // (g) A one-shot ramp is carried as instant A4 steps (no glides), and nothing is dropped.
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      for (const int value : {8192 + 2048, 8192 + 4096, 8192 + 6144, 16383}) {
+        stream.wait(120);
+        stream.bend(0, value);
+      }
+      stream.wait(240);
+      stream.noteOff(0, 60);
+      stream.end();
+      // The tone is patched to a 6-semitone range so the ramp covers 6 semitones.
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes(), 6, 6);
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the six-semitone-ramp pack imports");
+      if (imported.ok()) {
+        int semitones = 0;
+        int steps = 0;
+        bool instant = true;
+        for (const Event* event : collectPitchEvents(imported.value)) {
+          if (event->opcode != 0xA4) continue;
+          ++steps;
+          if (event->raw[0] != 1) instant = false;
+          semitones += static_cast<std::int8_t>(event->raw[1]);
+        }
+        check(steps >= 3, "the six-semitone ramp is carried by several A4 steps");
+        check(instant, "every A4 step is instant (length 1), matching the measured staircase");
+        check(semitones == 6, "the A4 steps add up to the ramp's six whole semitones");
+        check(imported.value.stats.droppedEvents == 0, "the ramp's events are all carried");
+      }
+    }
+  }
+
+  // --- [3c] THE MEASURED PITCH, RENDERED -----------------------------------------------------------
+  //
+  // The audible half: the imported model renders through the real Player and the pitch the CHIP plays
+  // moves exactly as measured. `Player::voicePitch` publishes the SPU pitch register the renderer wrote
+  // (player.h: "pitch effects were only verifiable by estimating pitch from rendered audio, and that was
+  // measured to be unreliable"; docs/22 §3.1.1), so this asserts the register, not a zero-crossing
+  // estimate. The synthetic pack also carries a looped 1575 Hz sine body built with the project's own SPU
+  // encoder, so the render is real audio and its RMS is checked too.
+  {
+    std::printf("[3c] measured pitch through the real Player: A4 step and B4/B5/B6 vibrato\n");
+    struct PitchPoint {
+      double seconds = 0.0;
+      int pitch = 0;
+    };
+    const auto pitchTrajectory = [](const PsxImport& song, double seconds) {
+      constexpr int kSampleRate = 44100;
+      akseq::play::PlayerOptions options;
+      options.sampleRate = kSampleRate;
+      options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      options.loop = false;
+      options.playbackSeconds = seconds;
+      akseq::play::Player player(song.sequence, options);
+      std::vector<PitchPoint> points;
+      const std::size_t frames = static_cast<std::size_t>(seconds * kSampleRate);
+      std::vector<std::int16_t> stereo(512 * 2, 0);
+      std::size_t done = 0;
+      while (done < frames) {
+        const std::size_t count = std::min<std::size_t>(512, frames - done);
+        player.render(stereo.data(), count);
+        done += count;
+        points.push_back(PitchPoint{static_cast<double>(done) / kSampleRate,
+                                    static_cast<int>(player.voicePitch(0))});
+      }
+      return points;
+    };
+    const auto registerCents = [](int from, int to) {
+      if (from <= 0 || to <= 0) return 0.0;
+      return 1200.0 * std::log2(static_cast<double>(to) / static_cast<double>(from));
+    };
+    // (a) A +2-semitone bend on a 2-semitone tone: the register must step by +200 cents.
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      stream.wait(480);
+      stream.bend(0, 16383);
+      stream.wait(960);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes(), 2, 2, 127, makeSineVagBody());
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the sine-bank bend pack imports");
+      if (imported.ok()) {
+        const std::vector<PitchPoint> points = pitchTrajectory(imported.value, 1.4);
+        int before = 0;
+        int after = 0;
+        for (const PitchPoint& point : points) {
+          if (point.seconds > 0.15 && point.seconds < 0.35) before = point.pitch;
+          if (point.seconds > 0.7 && point.seconds < 1.2) after = point.pitch;
+        }
+        std::printf("  rendered SPU pitch register: %d before the bend, %d after\n", before, after);
+        check(before > 0 && after > before, "the rendered voice exists and its pitch register rises");
+        const double cents = registerCents(before, after);
+        check(std::abs(cents - 200.0) < 6.0,
+              "the rendered pitch rises by the A4 step's 200 cents (2 semitones)");
+        const std::vector<std::int16_t> pcm = renderLeft(imported.value, 1.4);
+        double sum = 0.0;
+        for (const std::int16_t sample : pcm) sum += static_cast<double>(sample) * sample;
+        const double rms = pcm.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(pcm.size()));
+        check(rms > 10.0, "the sine-bank render produces real audio");
+      }
+    }
+    // (b) The square wobble becomes B4/B5/B6 and the rendered pitch register SWINGS by the depth law.
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      for (int i = 0; i < 8; ++i) {
+        stream.wait(240);
+        stream.bend(0, i % 2 == 0 ? 4096 : 12288);
+      }
+      stream.wait(480);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes(), 2, 2, 127, makeSineVagBody());
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the sine-bank vibrato pack imports");
+      if (imported.ok()) {
+        const std::vector<PitchPoint> points = pitchTrajectory(imported.value, 1.8);
+        int minimum = 0x7FFFFFFF;
+        int maximum = 0;
+        for (const PitchPoint& point : points) {
+          if (point.pitch <= 0) continue;
+          minimum = std::min(minimum, point.pitch);
+          maximum = std::max(maximum, point.pitch);
+        }
+        constexpr int kUnityRegister = 4096;  // key 60 on a unity-key-60 sample
+        std::printf("  rendered vibrato register swing: %d .. %d (unity %d)\n", minimum, maximum,
+                    kUnityRegister);
+        check(maximum > minimum, "the rendered vibrato moves the SPU pitch register");
+        const double swing = registerCents(minimum, maximum);
+        check(swing > 120.0 && swing < 240.0,
+              "the rendered swing matches the model's depth law (~160 cents for a 100-cent source)");
+        check(maximum > kUnityRegister,
+              "the positive half of the vibrato is rendered above the base pitch");
+        check(minimum < kUnityRegister,
+              "the negative half of the vibrato is rendered below the base pitch");
+        const std::vector<std::int16_t> pcm = renderLeft(imported.value, 1.8);
+        double sum = 0.0;
+        for (const std::int16_t sample : pcm) sum += static_cast<double>(sample) * sample;
+        const double rms = pcm.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(pcm.size()));
+        check(rms > 10.0, "the vibrato render produces real audio");
+      }
+    }
+  }
+
   // --- [4] the whole FF5 PSX corpus ---------------------------------------------------------------
   const fs::path ff5Dir(AKSEQ_FF5PSX_DIR);
   const fs::path ff1Dir(AKSEQ_FF1PSX_DIR);
@@ -967,6 +1487,8 @@ int main() {
     check(totals.loops == 54, "54 loop marks (docs/100 §2.6)");
     std::printf("  FF5 bend classes: inaudible %d, vibrato %d, slide %d, dropped %d\n",
                 totals.bendInaudible, totals.bendVibrato, totals.bendSlide, totals.bendDropped);
+    std::printf("  FF5 carried pitch events: A4 steps %d, D8 residual %d, B4 arms %d, square runs %d\n",
+                totals.a4Steps, totals.d8Steps, totals.b4Arms, totals.squareRuns);
     std::printf("  FF5 note pairing: overlaps %d, retriggers %d, unmatched offs %d, hanging %d, "
                 "tone misses %d, invalid programs %d, dropped events %d\n",
                 totals.overlaps, totals.retriggers, totals.unmatchedOffs, totals.hangingNotes,
@@ -981,10 +1503,16 @@ int main() {
     check(totals.retriggers == 278, "278 same-key re-triggers (docs/100 §2.6)");
     check(totals.unmatchedOffs == 278, "278 note-offs have no matching note-on (docs/100 §2.6)");
     check(totals.hangingNotes == 0, "no note is left sounding at FF 2F");
-    // The only dropped events in the whole FF5 corpus are the pitch-bend shapes counted above: the
-    // model has no continuous wheel, and an A4 operand cannot express a sub-semitone gesture.
-    check(totals.droppedEvents == totals.bendDropped,
-          "the only dropped events are bend shapes the model cannot express");
+    // NOTHING is dropped in the whole FF5 corpus any more: the sub-semitone and one-shot gestures that
+    // used to be lost are carried as instant A4 steps plus 0xD8 fractional residual, and periodic runs as
+    // B4/B5/B6 vibrato. The class totals still add up to the source bend count exactly.
+    check(totals.bendDropped == 0, "no FF5 bend event is dropped: every class is carried");
+    check(totals.droppedEvents == 0,
+          "no FF5 event is dropped at all (bends carried; no inert controller in this corpus)");
+    check(totals.a4Steps > 0 && totals.d8Steps > 0,
+          "the carried slide class uses instant A4 steps AND 0xD8 residual events");
+    check(totals.b4Arms > 0 && totals.squareRuns > 0,
+          "the carried vibrato class arms B4 and the square wave form is selected where the source is square");
     // docs/100 §2.7 measured 330 notes with no matching tone under the DENSE tone table; with the
     // correct packed valid-program order (FF1's rule, which FF5 song 103 also needs) plus the driver's
     // program-0 starting state and a nearest-tone fallback, only 25 remain — 14 of them on programs
@@ -1145,8 +1673,11 @@ int main() {
     check(totals.maxTracksOneSong <= 32, "no FF1 song needs more than the target's 32 model tracks");
     check(totals.consolidatedDocs > 0,
           "the songs with more lanes than tracks are consolidated by non-overlap packing");
-    check(totals.droppedEvents == totals.bendDropped + 1,
-          "the only FF1 dropped events are bend shapes plus the one CC98 (no notes lost)");
+    check(totals.bendDropped == 0, "no FF1 bend event is dropped: every class is carried");
+    check(totals.droppedEvents == 0,
+          "no FF1 event is dropped (the lone CC98 is the measured-inert NRPN path, consumed not lost)");
+    check(totals.a4Steps > 0 && totals.d8Steps > 0 && totals.b4Arms > 0,
+          "FF1's carried classes use A4, D8 and B4 events");
     check(totals.documents == 36, "the census covers 36 documents");
     check(totals.events == 113576, "113,576 events (docs/101 §2)");
     check(totals.notes == 46987, "46,987 notes (docs/101 §2)");
@@ -1158,6 +1689,8 @@ int main() {
     check(totals.bendInaudible + totals.bendVibrato + totals.bendSlide + totals.bendDropped ==
               totals.bends,
           "every FF1 pitch-bend event is classified");
+    std::printf("  FF1 carried pitch events: A4 steps %d, D8 residual %d, B4 arms %d, square runs %d\n",
+                totals.a4Steps, totals.d8Steps, totals.b4Arms, totals.squareRuns);
     std::printf("  FF1 note pairing: overlaps %d, retriggers %d, unmatched offs %d, hanging %d, "
                 "tone misses %d, invalid programs %d, dropped events %d\n",
                 totals.overlaps, totals.retriggers, totals.unmatchedOffs, totals.hangingNotes,

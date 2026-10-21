@@ -380,12 +380,14 @@ int main(int argc, char** argv) {
       check(resolved.ok() && report.missingLibraries.empty(),
             "a reused report is cleared and comes back empty on a fully resolved chain");
     }
-    // ---- [8] a library that is NOT a sibling is still found when it is NEAR (2026-10-20) --------
+    // ---- [8] a library that is NOT a sibling is found in the song's own tree (2026-10-20) ----------
     //
     // The real-world case: a Chrono Trigger PSF set's 75 song files reference `ct.psflib`, but the
-    // library was unpacked next to the set's folder (or one level up from a `songs/` subfolder), not
-    // beside each song. The strict load must find it, and the search must stay bounded: a library three
-    // levels below the song is still missing.
+    // library was unpacked one level up from a `songs/` subfolder (or in a `lib/` inside the song folder),
+    // not beside each song. The strict load must find those, and the search must stay bounded: a library
+    // three levels below the song is still missing, and — deliberately — a library in a SIBLING folder is
+    // NOT taken (that is how one set's ff8.psflib got attached to an unrelated minipsf; the psf_writer
+    // missing-companion check is the regression test for it).
     {
       const fs::path root = scratchDir / "discovery";
       const auto makeDirs = [&](const fs::path& p) {
@@ -423,10 +425,8 @@ int main(int argc, char** argv) {
                           {{"title", "SONG_SIBLING"}, {"_lib", "sib.psflib"}}),
             "discovery fixture: song in a sibling branch");
       const auto sibling = loadChain(root / "sibling" / "songs" / "song-sibling.minipsf");
-      check(sibling.ok() && sibling.value.size() == 2 &&
-                titleOf(sibling.value.front()) == "LIB_SIBLING",
-            "a `_lib` in a folder BESIDE the song folder resolves" +
-                (sibling.ok() ? std::string() : ": " + sibling.error.detail));
+      checkCode("a `_lib` in a folder BESIDE the song folder is deliberately NOT taken (no cross-set "
+                "attachment)", Code::LibMissing, sibling.error);
 
       makeDirs(root / "deep" / "songs" / "a" / "b" / "c");
       check(createFixture(root / "deep" / "songs" / "a" / "b" / "c", "deep.psflib", 0x80180000u, 0xA4,

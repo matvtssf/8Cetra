@@ -238,6 +238,13 @@ struct PsxImportStats {
   int panEvents = 0;
   int expressionEvents = 0;
   int reverbEvents = 0;
+  // THE MODULATION CLASSES (2026-10-20 round: "measure the LFOs, pitch shift/pitch slides/etc."). Each
+  // counts source commands CARRIED into the model, not dropped ones; a command that is recognised but still
+  // cannot be represented increments `droppedEvents` and is named in the diagnostics instead.
+  int autoPanCommands = 0;     // 0xD0/0xD1 auto-pan depth + limits (TOSE SNTp)
+  int vibratoCommands = 0;     // 0xD2/0xD3 vibrato depth + limits (TOSE SNTp)
+  int tremoloCommands = 0;     // 0xD4/0xD5 tremolo rate + depth (TOSE SNTp)
+  int pitchSlideCommands = 0;  // 0xD6..0xDA pitch-slide start/target/speed (TOSE SNTp)
   int droppedEvents = 0;     // recognised but unrepresentable in the FF7 model
   int unknownCommands = 0;   // bytes the decoder could not classify (a hard error in tests)
 

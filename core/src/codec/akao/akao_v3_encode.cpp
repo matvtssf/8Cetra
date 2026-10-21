@@ -1032,7 +1032,23 @@ Result<V3Encoded> encodeV3Song(const Sequence& targetVocabularySequence, const p
                            "the FF9 text-tail form is VERSION_3_2 only; choose V3_1 for the overlay");
   }
 
-  auto sequence = encodeV3Sequence(targetVocabularySequence, &bank, options);
+  // THE CAPABILITY RULE (docs/109 section 7): when the caller supplies the measured capability of the
+  // driver base, translate/drop the LFO modulators that would render silently on it and refuse the
+  // commands it cannot execute. A null pointer keeps the writer byte-identical to the pre-capability
+  // output (the default, and what every writer test without capabilities asserts).
+  V3CapabilityReport capabilityReport;
+  Sequence adjustedSequence;
+  const Sequence* sequenceToWrite = &targetVocabularySequence;
+  if (options.version == AkaoVersion::V3_2 && options.driverCapabilities != nullptr) {
+    auto adjusted = applyDriverCapabilities(targetVocabularySequence, *options.driverCapabilities,
+                                            capabilityReport);
+    if (!adjusted.ok()) {
+      return fail<V3Encoded>(adjusted.error.code, adjusted.error.detail);
+    }
+    adjustedSequence = std::move(adjusted.value);
+    sequenceToWrite = &adjustedSequence;
+  }
+  auto sequence = encodeV3Sequence(*sequenceToWrite, &bank, options);
   if (!sequence.ok()) {
     return fail<V3Encoded>(sequence.error.code, sequence.error.detail);
   }
@@ -1044,6 +1060,11 @@ Result<V3Encoded> encodeV3Song(const Sequence& targetVocabularySequence, const p
   encoded.form = options.form;
   encoded.sequence = std::move(sequence.value);
   encoded.collection = std::move(collection.value);
+  encoded.translatedModulatorForms = capabilityReport.translatedForms;
+  encoded.droppedModulatorEvents = capabilityReport.droppedModulatorEvents;
+  for (const std::string& line : capabilityReport.diagnostics) {
+    encoded.diagnostics.push_back(line);
+  }
 
   if (options.form == V3Form::Ff8Overlay) {
     const std::uint32_t collectionOffset =

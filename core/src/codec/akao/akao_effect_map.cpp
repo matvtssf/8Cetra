@@ -463,12 +463,21 @@ MappedSequence mapEffects(const Sequence& source, AkaoVersion targetVersion,
         continue;
       }
 
-      // ---- 0xCD slur/legato off: a literal no-op in both V3.x drivers (docs/64 Section 6.2), so the
-      // source's "turn the join off" state cannot be expressed; named rather than written as a lie.
+      // ---- 0xCD slur/legato off: IDENTITY. The old comment here called it a V3.x no-op on the
+      // strength of the FF8 driver's handler table (docs/64 Section 6.2) and dropped it, which was
+      // wrong for V3_2: measured on the real driver this round (a synthetic `CC, note, note, CD, note`
+      // stream in 315 Slew of Love Letters' own image, which carries the slur handlers), the boundary
+      // after `CD` writes a KEYOFF and a KEYON - a release and re-attack - while the boundary before it
+      // only writes a new PITCH (the sounding voice is retuned). So `CD` really does end the slur on
+      // VERSION_3_2 and must travel. See docs/109.
       if (op == 0xCD) {
-        drops("0xCD slur/legato off",
-              "V3.x 0xCD is a no-op (docs/64 Section 6.2), so the source's slur-off state has no "
-              "representation; 0xCC itself is written normally")++;
+        Event event = baseEventCopy(sourceEvent);
+        event.opcode = 0xCD;
+        setRaw(event, 0);
+        event.category = Category::Control;
+        event.mnemonic = "SlurOff";
+        keep(std::move(event), si);
+        out.report.identity++;
         continue;
       }
 

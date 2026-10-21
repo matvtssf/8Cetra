@@ -1139,18 +1139,19 @@ void ctRomSlotBankParity() {
         "the ROM bank carries a recorded PROGRAM == SLOT map (not the address-order auto bank's empty map)");
   Check(romBank->programMap == spcBank->programMap,
         "both routes' program maps are identical: the $DC operand addresses the same articulation");
-  // 22 ROWS NOW: the 18 the parity test used to compare plus the kit's 3 drum rows and the shared silent
-  // hole row (102's kit), appended identically on both routes by the same helper.
-  Check(romBank->articulationCount() == 22 && spcBank->articulationCount() == 22,
-        "both banks have the snapshot's 22 rows (17 chain samples + the PWM pulse + 3 drums + 1 hole row); "
-        "got " + std::to_string(romBank->articulationCount()) + " / " +
-            std::to_string(spcBank->articulationCount()));
-  Check(romBank->samples == spcBank->samples,
-        "the two banks' whole SPU-ADPCM payloads are BYTE-IDENTICAL (" +
-            std::to_string(romBank->samples.size()) + " vs " + std::to_string(spcBank->samples.size()) +
-            " bytes)");
+  // 22 SONG ROWS on the `.spc` side; the ROM side carries the SAME 22 rows FIRST and then the rest of the
+  // cartridge's sample library behind them, which is the user's "the sample list is getting truncated"
+  // report: a bank built only from the opened song's slots hides every sample the song does not load.
+  const std::size_t songRows = spcBank->articulationCount();
+  Check(romBank->articulationCount() > songRows && songRows == 22,
+        "the snapshot bank has the song's 22 rows and the ROM bank has those PLUS the cartridge library "
+        "(got " + std::to_string(romBank->articulationCount()) + " vs " + std::to_string(songRows) + ")");
+  Check(std::equal(spcBank->samples.begin(), spcBank->samples.end(), romBank->samples.begin()),
+        "the two banks' whole SPU-ADPCM payloads are BYTE-IDENTICAL for the song section (" +
+            std::to_string(spcBank->samples.size()) + " of " +
+            std::to_string(romBank->samples.size()) + " bytes)");
 
-  const std::size_t rows = std::min(romBank->articulationCount(), spcBank->articulationCount());
+  const std::size_t rows = std::min(romBank->articulationCount(), songRows);
   std::size_t nameMatches = 0;
   std::size_t loopMatches = 0;
   std::size_t tuneMatches = 0;
@@ -1183,6 +1184,28 @@ void ctRomSlotBankParity() {
   Check(interiorLoops == 14,
         "14 of the 22 rows carry a recorded interior loop (12 sample rows + the PWM row + one drum row "
         "whose source sample loops); got " + std::to_string(interiorLoops));
+  // ---- THE WHOLE-CARTRIDGE LIBRARY BEHIND THE SONG'S ROWS (the user's truncated sample list) --------
+  {
+    const std::size_t extras = romBank->articulationCount() - songRows;
+    Check(extras >= 20,
+          "the ROM bank lists the rest of the cartridge's sample library too (" +
+              std::to_string(extras) + " extra row(s) behind the song's " + std::to_string(songRows) + ")");
+    bool extrasUnmapped = true;
+    for (const std::int32_t entry : romBank->programMap) {
+      if (entry >= static_cast<std::int32_t>(songRows)) extrasUnmapped = false;
+    }
+    Check(extrasUnmapped,
+          "the library rows are NOT in the program map: a converted sequence still addresses only this "
+          "song's own slots");
+    int trumpetRows = 0;
+    for (std::size_t i = 0; i < romBank->articulationCount(); ++i) {
+      if (romBank->nameForArticulation(i) == "trumpet") ++trumpetRows;
+    }
+    Check(trumpetRows == 1,
+          "the user-named `trumpet` row is listed in this song's bank even though song 24 does not load it: "
+          "the sample list is the whole library, not the opened song's slots; got " +
+              std::to_string(trumpetRows));
+  }
   Check(romBank->pwmPulse.has_value() && spcBank->pwmPulse.has_value(),
         "both banks carry the PWM pulse's synthesis frames");
   if (romBank->pwmPulse.has_value() && spcBank->pwmPulse.has_value()) {
@@ -1293,12 +1316,20 @@ void ctRomSlotBankParity() {
   Check(omittedBank != nullptr && song1 != nullptr,
         "song 1's bank builds despite its documented omission: " + omittedDetail);
   if (omittedBank != nullptr && song1 != nullptr) {
-    Check(omittedBank->articulationCount() == song1->slotCount + 1,
-          "song 1 has one articulation per plan row plus the PWM row; got " +
+    // THE SONG SECTION IS THE PLAN'S ROWS PLUS THE PWM ROW; behind it the bank now carries the cartridge's
+    // WHOLE library (the user's "sample list is getting truncated"), which does not change the song section.
+    Check(omittedBank->articulationCount() >= song1->slotCount + 1,
+          "song 1 has at least one articulation per plan row plus the PWM row, with the cartridge library "
+          "behind them; got " +
               std::to_string(omittedBank->articulationCount()));
+    Check(omittedBank->articulationCount() > song1->slotCount + 1,
+          "song 1's bank also lists the cartridge's other samples (the list is not truncated to the "
+          "opened song's slots)");
     Check(song1->omitted == 1, "song 1's plan records its one omitted snapshot-only row");
     Check(omittedDetail.find("1 snapshot-only row(s)") != std::string::npos,
           "the bank's report names the omitted row rather than hiding it");
+    Check(omittedDetail.find("further library row(s)") != std::string::npos,
+          "the bank's report names the appended library rows too");
   }
 
   // ---- THE GENERATED TABLE'S OTHER EDGE CASES, EACH AGAINST ITS OWN SNAPSHOT -------------------------
@@ -1324,17 +1355,22 @@ void ctRomSlotBankParity() {
     if (romSide == nullptr || spcSide == nullptr) return;
     const std::size_t expected =
         spcSide->articulationCount() - static_cast<std::size_t>(songPlan->omitted);
-    Check(romSide->articulationCount() == expected,
-          std::string(label) + ": the ROM bank holds every row the cartridge can supply (one per plan row "
-          "plus PWM, less the omitted snapshot-only rows); got " +
-              std::to_string(romSide->articulationCount()) + ", expected " + std::to_string(expected));
+    Check(romSide->articulationCount() >= expected,
+          std::string(label) + ": the ROM bank's song section holds every row the cartridge can supply "
+          "(one per plan row plus PWM, less the omitted snapshot-only rows); got " +
+              std::to_string(romSide->articulationCount()) + " total, song section needs " +
+              std::to_string(expected));
+    Check(romSide->articulationCount() > expected,
+          std::string(label) + ": and the whole cartridge library is listed behind it");
     if (songPlan->omitted == 0) {
-      Check(romSide->samples == spcSide->samples,
-            std::string(label) + ": its SPU-ADPCM payloads are byte-identical to the snapshot bank's");
+      Check(std::equal(spcSide->samples.begin(), spcSide->samples.end(), romSide->samples.begin()),
+            std::string(label) + ": its song-section SPU-ADPCM payloads are byte-identical to the "
+            "snapshot bank's");
       Check(romSide->programMap == spcSide->programMap,
             std::string(label) + ": its PROGRAM == SLOT map is the snapshot bank's");
-      Check(romSide->articulationNames == spcSide->articulationNames,
-            std::string(label) + ": its row names are the snapshot bank's");
+      Check(std::equal(spcSide->articulationNames.begin(), spcSide->articulationNames.end(),
+                       romSide->articulationNames.begin()),
+            std::string(label) + ": its song-section row names are the snapshot bank's");
     }
   };
   compareWithSnapshot(4, "song 4 (one skipped-short row)");
@@ -1967,18 +2003,19 @@ void ctPercussionKit() {
                            ? std::shared_ptr<const akseq::play::AkaoBank>{}
                            : akseq::play::buildSnesSpcSlotBankForImport(spcBytes, &spcDetail);
   Check(spcBank != nullptr, "the 102 snapshot slot bank builds for the same song: " + spcDetail);
-  // 17 chain rows + the PWM row + 3 drum rows + ONE shared silent row for the kit's holes.
-  Check(romBank->articulationCount() == 22 && romBank->percussionRows == 3,
-        "the ROM bank has 22 rows (17 samples + PWM + 3 drums + 1 silent hole row); got " +
-            std::to_string(romBank->articulationCount()) + " with " + std::to_string(romBank->percussionRows) +
-            " drum row(s)");
+  // 17 chain rows + the PWM row + 3 drum rows + ONE shared silent row for the kit's holes = the SONG
+  // SECTION; the whole cartridge library is appended behind it (the user's "sample list is getting
+  // truncated"), so the total is larger and the section is what the parity below compares.
+  Check(romBank->articulationCount() > 22 && romBank->percussionRows == 3,
+        "the ROM bank has the song's 22 rows (17 samples + PWM + 3 drums + 1 silent hole row) plus the "
+        "cartridge library behind them; got " +
+            std::to_string(romBank->articulationCount()) + " with " +
+            std::to_string(romBank->percussionRows) + " drum row(s)");
   if (spcBank == nullptr) return;
-  Check(romBank->articulationCount() == spcBank->articulationCount(),
-        "both routes append the same number of rows (the bank parity below depends on it)");
-  bool rowsEqual = romBank->samples == spcBank->samples &&
+  const std::size_t kitSongRows = spcBank->articulationCount();
+  bool rowsEqual = std::equal(spcBank->samples.begin(), spcBank->samples.end(), romBank->samples.begin()) &&
                    romBank->programMap == spcBank->programMap;
-  for (std::size_t i = 0; rowsEqual && i < std::min(romBank->articulationCount(), spcBank->articulationCount());
-       ++i) {
+  for (std::size_t i = 0; rowsEqual && i < kitSongRows; ++i) {
     const auto& a = romBank->articulations[i];
     const auto& b = spcBank->articulations[i];
     rowsEqual = a.spuStart == b.spuStart && a.spuLoop == b.spuLoop && a.unityKey == b.unityKey &&

@@ -33,13 +33,31 @@
 // `dropped`. (This used to be a named drop class - "note with a duration over 256 ticks" - which was a
 // mapping bug: the target can express the span, and the PSX conversions depend on it for held notes.)
 //
+// THE MODULATORS, PITCH SLIDE AND SLUR ARE IDENTITY BYTES ON VERSION_3_x, and the tests assert that
+// `0xA4` pitch slide, `0xB4`/`0xB5`/`0xB6` vibrato, `0xB8`/`0xB9`/`0xBA` tremolo, `0xBC`/`0xBD`/`0xBE`
+// pan LFO and `0xCC`/`0xCD` slur on/off travel with the same opcode and operands. Measured on the real
+// V3_2 driver this round (docs/109; synthetic streams in documents whose pruned images still carry the
+// handlers - the per-document pruning is why an unused command's handler can be a no-op in one image and
+// real in another):
+//   * `CC` arms a slur; a note started with the flag set is RETUNED into the next note at its end (a
+//     PITCH write, no KEYOFF and no KEYON), instead of released and re-attacked. The flag persists
+//     across notes, and a rest or `CD` clears it (`CD`'s boundary writes KEYOFF+KEYON again).
+//   * `B4 delay,rate,shape` + `B5 depth` drive a pitch LFO at the ~240 Hz effects clock: one waveform
+//     table entry per `rate` clocks (larger rate = slower), depth relative to the voice's own pitch, and
+//     B4/B5 take effect mid-note (armed before a tie, the oscillation starts at the arming tick).
+//   * `B8`/`B9` do the same for volume: a symmetric `1 +/- depth/128` swing of the note volume.
+//   * `A4 len, semitones` glides the sounding pitch in equal register steps to
+//     `base * 2^(semitones/12)` over about `len` sequencer ticks, one step per effects-clock update.
+// `0xCD` used to be DROPPED here as a "V3.x no-op" (docs/64's FF8 handler table); the FF9 measurement
+// shows that was wrong for V3_2, and dropping it made a converted slur persist for the rest of a track.
+//
 // WHAT CANNOT SURVIVE AT ALL (and is reported rather than hidden):
 //   * `0xEC`/`0xED` drum mode: the V3.x drum kit is a structure outside the sequence and this encoder
 //     writes no kit. Converted sources have their drums baked as programs, so the mode switch itself is
 //     the only thing lost.
 //   * `0xF4`..`0xF7` overlay voices and `0xF8`/`0xF9` alternate voices: V3.x has no such commands.
-//   * `0xCD` slur/legato off, `0xD0`/`0xD1` full-length-note mode: literals no-ops in the V3.x drivers, so
-//     they are dropped and named. Note `0xCC` itself is identity: V3.x `0xCC` is the real SlurOn.
+//   * `0xD0`/`0xD1` full-length-note mode: literals no-ops in the V3.x drivers (V3.x has no note cut for
+//     them to suppress), so they are dropped and named.
 //   * `0xE0`..`0xE7` (not in the FF7 vocabulary), `0xFA`..`0xFF` (unimplemented/undefined).
 //
 // Provenance: docs/83 Section 5 (the mapping table), docs/77 Section 2 (the byte-level matrix),
