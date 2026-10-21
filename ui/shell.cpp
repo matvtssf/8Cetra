@@ -11331,6 +11331,24 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
       return openV4Spc(bytes, error, label.isEmpty() ? QString::fromStdString(spc.title) : label,
                        fromRom);
     }
+    // ---- A V4 DRIVER IMAGE WHOSE SONG IS NOT READABLE IS REFUSED HERE, NOT GIVEN TO ANOTHER READER ----
+    //
+    // MEASURED (this round's corpus census): `999 Ozzie Laugh.spc` is a sound-effect dump whose V4-CT
+    // header describes an EMPTY track region (D == E). The V4 probe refuses it BY NAME -- and the FF5/FF4
+    // branch below then read the same file as an FF4 V1 song (8 tracks x 4 notes), a silent misroute the
+    // census found and docs/94 had wrongly recorded as a clean refusal. The deciding fact is the driver
+    // image's own presence: a snapshot that carries a game's V4 driver cannot be another game's music
+    // reader, so the honest answer is the probe's reason rather than a plausible score from a foreign
+    // reader.
+    if (v4.driverAramBase != 0) {
+      if (error) {
+        *error = QStringLiteral("%1 carries a Chrono Trigger / FF6 (AKAO SNES V4) driver image, so it is "
+                                "not an FF4 or FF5 snapshot, but its song cannot be read: %2")
+                     .arg(label.isEmpty() ? QStringLiteral("this image") : label,
+                          QString::fromStdString(v4.reason));
+      }
+      return false;
+    }
   }
 
   // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
