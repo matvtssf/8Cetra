@@ -15321,14 +15321,17 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   }
   // WHETHER THE SAMPLES CAN ONLY COME FROM THIS FILE. With no resolved `_lib` the chain is one member -
   // the file itself - and its flattened image is the only source of samples there is. Two or more
-  // members means a library WAS beside it, so the full sample set is available and the enclosed-samples
-  // notice would be a lie. The status bar reads this through `refreshFromModel`.
+  // members means a library WAS resolved (beside the song, or in one of the nearby folders the chain walk
+  // searches), so the full sample set is available and the enclosed-samples notice would be a lie. The
+  // status bar reads this through `refreshFromModel`.
   const bool samplesFromThisFileOnly = chain.value.size() == 1;
   psfSelfContained_ = samplesFromThisFileOnly;
-  // ON ANY LATER FAILURE, A MISSING LIBRARY IS NAMED. An overlay alone carries its sequence and nothing
-  // else, so the per-format importers refuse it ("NoSequence", "no AKAO bank in this image", "the shared
-  // bank ... is missing"); that refusal must say the file needs the `.psflib` it names, not leave the
-  // user thinking the file itself is broken.
+  // ON ANY LATER FAILURE, A MISSING LIBRARY IS NAMED, WITH WHAT TO DO ABOUT IT. An overlay alone carries
+  // its sequence and nothing else, so the per-format importers refuse it ("NoSequence", "no AKAO bank in
+  // this image", "the shared bank ... is missing"); that refusal must say the file needs the `.psflib` it
+  // names and where to put it, not leave the user thinking the file itself is broken. The chain walk
+  // looks beside the song and in the folders around it (psf_file.h), so the instruction is "next to the
+  // songs", which is also where a correctly unpacked set keeps it.
   const auto withLibraryNote = [&](QString message) {
     if (chainReport.missingLibraries.empty()) return message;
     std::string names;
@@ -15336,8 +15339,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       if (!names.empty()) names += ", ";
       names += name;
     }
-    return message + QStringLiteral("; this file names %1 as its library, which is not beside it, so "
-                                    "only the samples it encloses could be used")
+    return message + QStringLiteral("; this file names %1 as its library, and it was not found beside "
+                                    "the file or in the folders around it, so only the samples the file "
+                                    "encloses can be used. Copy %1 next to the songs and reopen the set")
                        .arg(QString::fromStdString(names));
   };
   auto program = akseq::psf::flatten(chain.value);

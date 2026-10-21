@@ -58,6 +58,26 @@ mark the **first** LOOP START block, while the SNTp payloads mark every looping 
 loop is the **last** bit-2 block before END; the SNTp importer therefore computes its own loop address
 and passes `PsxSampleSpec::loopOffset` explicitly.
 
+### 2.1 Companion libraries (`_lib`) — why a CT set needs `ct.psflib`, and where it is looked for
+
+A Chrono Trigger PSF is an **overlay**: it carries the sequence and the per-song bank tables, and names
+its shared driver+samples through `_lib=ct.psflib`. The retail set's songs are 1–2 KB each; the 430,615-byte
+`ct.psflib` (`sha256 861ea303…9169c39`, docs/105 §4) is the library, and without it the SNTp importer has
+no sample payload to copy (FF6's set ships `ff6.psflib` beside its songs; the CT set as distributed here
+does not). Opening a CT song without the library therefore fails with a `NoSequence` that names the
+missing library — that is the state that produced the user's "why is CTPSX not loading when I load its
+folder? … CTpsx just doesn't do anything".
+
+The chain walk now searches for a `_lib` that is not a sibling (2026-10-20, `psf_file.h`): after the
+normal sibling, the same **relative name** is looked for, bounded and by exact name, in the song's parent
+directory, the song directory's subdirectories (two levels) and the parent's subdirectories (one level).
+So a set unpacked as `CTPSX/songs/*.psf` with `CTPSX/ct.psflib`, or with the library in a `lib/` beside
+the songs, loads as-is. `..` references are still refused, hidden/build/scratch-style directories are
+skipped, and a small entry budget bounds the walk. If the library is genuinely absent the load error now
+says so **and tells the user to copy it next to the songs**. On this machine the real `ct.psflib` was
+placed beside the CT songs after the report, so `CTPSX` now opens (and `--selftest-psx` runs the ctpsx
+case instead of skipping it).
+
 ---
 
 ## 3. Sony SEQ+VAB (FF5 PSX, FF Origins FF1)
@@ -303,9 +323,10 @@ sequence header.
 
 | test | what it pins | result |
 |---|---|---|
-| `ps1seq_import` | synthetic + malformed cases; 56/56 FF5 and 36/36 FF1 corpora with the docs/100/101 census; note-count equality, per-track non-overlap, lane statistics, a real Player render, and a 4-song FF9 chain | 171 checks, 0 failures |
-| `sntp_import` | synthetic + malformed cases; 85/85 FF6 (and 75/75 CT with the real `ct.psflib`) with the docs/103 census; note-count equality, non-overlap, lane statistics, real Player renders and a 4-song FF9 chain | 1,365 checks fixture-only / 2,515 with CT, 0 failures |
+| `ps1seq_import` | synthetic + malformed cases; 56/56 FF5 and 36/36 FF1 corpora with the docs/100/101 census; note-count equality, per-track non-overlap, lane statistics, a real Player render, and a 4-song FF9 chain | 173 checks, 0 failures |
+| `sntp_import` | synthetic + malformed cases; 85/85 FF6 (and 75/75 CT with the real `ct.psflib`) with the docs/103 census; note-count equality, non-overlap, lane statistics, real Player renders and a 4-song FF9 chain | 1,451 checks fixture-only / 2,676 with CT, 0 failures |
 | `psx_to_ff9_conversion` | the import → ff9 writer → importFf9 chain on FF5 101/109, FF6 102, FF1 104: linearised exact per-track key identity plus the looped file (CT when the library is present) | 69 checks, 0 failures |
+| `psf_library_optional` | the tolerant `_lib` chain **and the nearby-library discovery of §2.1**: a library one directory up, in the song folder's `lib/`, or in a folder beside the song folder resolves; a library three levels down stays `LibMissing`; `..` is refused | 48 checks, 0 failures |
 | `plugin_registry` | the four ids are registered with their non-AKAO versions, the two games of each family are distinct, `read` equals the direct importer, and detection routes each fixture to its own id | 103 checks, 0 failures |
 | `driver_registry` | ten `Current` rows, the version labels, the source-only systems' **ff9** default target, chip labels | all pass |
 | `v3_encode`, `ff9_import`, `akao_effect_map` | the writer's octave derivation, long-span expansion and instrument-set modes; the FF9 importer's full written span (no `delta-2` cut — docs/104 §1.4 finally implemented) | 172 + 2,428 + 158 checks, 0 failures |
@@ -391,8 +412,12 @@ density check is a range.) The FF9 collection spuDest is the measured constant 0
 * **FF9 writer**: the 16-slot instrument set is opt-in (§6.2) and no drum kit is written (drums are baked
   as programs); a faithful *declared* set from a VAB needs the tone key-range metadata in `PsxArtSpec`
   that does not exist yet.
-* **CT fixture**: the committed tests skip the CT corpus without the user's `ct.psflib`; the real library
-  is evidence under `scratch/psxresearch/externals/`, never committed.
+* **CT fixture / the CTPSX set needs its library**: the committed tests skip the CT corpus without the
+  user's `ct.psflib`; the real library (430,615 B) is evidence under `scratch/psxresearch/externals/`,
+  never committed, and the application needs it beside the CT songs or in one of the nearby folders the
+  `_lib` search of §2.1 examines. The search is deliberately bounded (two levels below the song folder,
+  one level beside it, a 4,000-entry budget); a file whose library lives farther away must have it copied
+  next to the songs, and the load error says so.
 * **The FF9 reader caps imported tracks at 24** (`akao_ff9_import.cpp`, "the player's 24 voices"). The
   overlap lanes give 14 of the 36 FF1 documents 25–32 model tracks; those files play correctly on the FF9
   driver (the writer supports 32 and the oracle confirms the voices), but **re-opening the export through
@@ -448,5 +473,14 @@ The oracle tool needs the PSF-SPU-Player checkout and its MCP server (`AKSEQ_PSF
   reverb template, and both importers now parse the source reverb onto the AKAO template set (Sony host
   `rtype`, TOSE `0xA3`) with Hall (4) as the default instead of leaving the model dry. Tests: ps1seq 173,
   sntp 1,451 (2,676 with CT), conversion gate 69, all green; previews now report `psxReverb[enabled]`.
+* 2026-10-20 (the user's "why is CTPSX not loading when I load its folder?"): the CTPSX set is 75 overlay
+  PSFs and needs the shared `ct.psflib` (430,615 B, sha256 `861ea303…9169c39`) beside them; it was absent
+  from the set, so every CT load failed with `NoSequence`. The real library was placed beside the songs
+  (and `--selftest-psx`'s ctpsx case now runs instead of skipping). The chain walk additionally searches
+  for a non-sibling `_lib` by exact relative name in the song's parent directory, the song folder's
+  subdirectories (two levels) and the parent's subdirectories (one level), bounded and with `..` still
+  refused — so a set unpacked as `CTPSX/songs/*.psf` with `CTPSX/ct.psflib`, or with `lib/ct.psflib` beside
+  the songs, loads as-is; a genuinely absent library still fails, with a message that says to copy it next
+  to the songs. `psf_library_optional` grew the 8 discovery checks (48 total).
 
 Commits: see `git log --oneline -- docs/107-psx-input-drivers-implementation.md`.

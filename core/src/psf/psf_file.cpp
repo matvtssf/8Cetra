@@ -468,6 +468,92 @@ bool libNameStaysInDirectory(const std::string& name) {
   return true;
 }
 
+// WHERE A `_lib` IS LOOKED FOR WHEN IT IS NOT BESIDE THE SONG (2026-10-20).
+//
+// The PSF spec says a library is a SIBLING, and that stays the first and normal answer; nothing here
+// changes a set that is unpacked correctly. Real sets are commonly unpacked one level deeper, or keep
+// their shared library in a folder beside the songs (`CTPSX/lib/ct.psflib`, or the library one level up
+// from a `songs/` subfolder), and refusing to load those is a dead end for no reason — the user's
+// "why is CTPSX not loading when I load its folder?" was a CT set whose `ct.psflib` was not beside its
+// 75 tiny song files.
+//
+// The search is deliberately narrow and bounded: the same RELATIVE name (a tag like `sub/lib.psflib`
+// keeps its subpath) is looked for, in this order,
+//   1. the song's own directory (the normal sibling),
+//   2. the song's parent directory,
+//   3. the song directory's subdirectories (two levels),
+//   4. the parent directory's subdirectories (one level — siblings of the song folder).
+// Only exact relative names are accepted, so this can never read an arbitrary file; a `..` reference is
+// still refused before any search. Hidden and build/scratch-style directories are skipped, and a small
+// entry budget bounds the walk, so pointing the app at a huge tree cannot stall the load.
+constexpr int kLibrarySearchEntryBudget = 4000;
+
+bool heavyLibrarySearchDirectory(const std::filesystem::path& path) {
+  const std::string name = path.filename().string();
+  if (name.empty() || name == "." || name == "..") return true;
+  if (name.front() == '.') return true;  // .git, .cache, ...
+  return name == "build" || name == "dist" || name == "scratch" || name == "node_modules" ||
+         name.rfind("build-", 0) == 0 || name.rfind("cmake-build", 0) == 0;
+}
+
+std::filesystem::path searchLibraryBelow(const std::filesystem::path& root,
+                                         const std::filesystem::path& relativeName, int levels,
+                                         int& budget) {
+  std::vector<std::filesystem::path> level{root};
+  for (int depth = 0; depth < levels; ++depth) {
+    std::vector<std::filesystem::path> next;
+    for (const std::filesystem::path& base : level) {
+      std::error_code ec;
+      std::filesystem::directory_iterator it(base, std::filesystem::directory_options::skip_permission_denied,
+                                             ec);
+      const std::filesystem::directory_iterator end;
+      for (; it != end && !ec; it.increment(ec)) {
+        if (--budget <= 0) return {};
+        std::error_code dirEc;
+        if (!it->is_directory(dirEc)) continue;
+        const std::filesystem::path& child = it->path();
+        if (heavyLibrarySearchDirectory(child)) continue;
+        std::error_code fileEc;
+        const std::filesystem::path candidate = child / relativeName;
+        if (std::filesystem::is_regular_file(candidate, fileEc)) return candidate;
+        next.push_back(child);
+      }
+    }
+    level.swap(next);
+    if (level.empty()) break;
+  }
+  return {};
+}
+
+std::filesystem::path findLibraryNear(const std::filesystem::path& songDirectory,
+                                      const std::string& relativeName) {
+  std::error_code ec;
+  const std::filesystem::path relative(relativeName);
+  const std::filesystem::path beside = songDirectory / relative;
+  if (std::filesystem::is_regular_file(beside, ec)) return beside;
+
+  const std::filesystem::path parent = songDirectory.parent_path();
+  int budget = kLibrarySearchEntryBudget;
+  if (!parent.empty() && parent != songDirectory) {
+    const std::filesystem::path up = parent / relative;
+    if (std::filesystem::is_regular_file(up, ec)) return up;
+    if (auto found = searchLibraryBelow(parent, relative, 1, budget); !found.empty()) return found;
+    if (auto found = searchLibraryBelow(songDirectory, relative, 2, budget); !found.empty()) {
+      return found;
+    }
+    const std::filesystem::path grandparent = parent.parent_path();
+    if (!grandparent.empty() && grandparent != parent) {
+      if (auto found = searchLibraryBelow(grandparent, relative, 1, budget); !found.empty()) {
+        return found;
+      }
+    }
+  } else if (auto found = searchLibraryBelow(songDirectory, relative, 2, budget); !found.empty()) {
+    return found;
+  }
+  return {};
+}
+
+
 // The options of the ONE walk both public entry points share. `allowMissingLibraries` is the only
 // behavioural difference between strict `loadChain` and tolerant `loadChainAllowMissingLibraries`: every
 // other rule (a reference that leaves the directory, depth overflow, a library that exists but is corrupt)
@@ -508,12 +594,13 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
                                    "`, which leaves the PSF's own directory; a library reference must "
                                    "name a sibling file");
     }
-    const std::filesystem::path libPath = dir / libName;
-    if (!std::filesystem::exists(libPath)) {
+    const std::filesystem::path libPath = findLibraryNear(dir, libName);
+    if (libPath.empty()) {
       if (!options.allowMissingLibraries) {
         return failResult<std::vector<Psf>>(
             Code::LibMissing, path.filename().string() + " references `" + libName +
-                                  "`, which does not exist next to it (" + libPath.string() + ")");
+                                  "`, which is not beside it and could not be found in the folders around "
+                                  "it (" + (dir / libName).string() + ")");
       }
       // Tolerant: skip and report, in encounter order. This is the ONLY branch the two forms differ in.
       if (options.report != nullptr) options.report->missingLibraries.push_back(libName);

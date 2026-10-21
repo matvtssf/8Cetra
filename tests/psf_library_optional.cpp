@@ -380,6 +380,74 @@ int main(int argc, char** argv) {
       check(resolved.ok() && report.missingLibraries.empty(),
             "a reused report is cleared and comes back empty on a fully resolved chain");
     }
+    // ---- [8] a library that is NOT a sibling is still found when it is NEAR (2026-10-20) --------
+    //
+    // The real-world case: a Chrono Trigger PSF set's 75 song files reference `ct.psflib`, but the
+    // library was unpacked next to the set's folder (or one level up from a `songs/` subfolder), not
+    // beside each song. The strict load must find it, and the search must stay bounded: a library three
+    // levels below the song is still missing.
+    {
+      const fs::path root = scratchDir / "discovery";
+      const auto makeDirs = [&](const fs::path& p) {
+        fs::create_directories(p, ec);
+      };
+      makeDirs(root / "up" / "songs");
+      check(createFixture(root / "up", "ct.psflib", 0x80180000u, 0xA1, {{"title", "CT_LIB_UP"}}),
+            "discovery fixture: library one level up");
+      check(createFixture(root / "up" / "songs", "song-up.minipsf", 0x801D0000u, 0xB1,
+                          {{"title", "SONG_UP"}, {"_lib", "ct.psflib"}}),
+            "discovery fixture: song in a subfolder");
+      const auto up = loadChain(root / "up" / "songs" / "song-up.minipsf");
+      check(up.ok() && up.value.size() == 2 && titleOf(up.value.back()) == "SONG_UP",
+            "a `_lib` one directory above the song resolves (strict load)" +
+                (up.ok() ? std::string() : ": " + up.error.detail));
+
+      makeDirs(root / "inner" / "songs" / "lib");
+      check(createFixture(root / "inner" / "songs" / "lib", "inner.psflib", 0x80180000u, 0xA2,
+                          {{"title", "LIB_BELOW"}}),
+            "discovery fixture: library in a subfolder of the song directory");
+      check(createFixture(root / "inner" / "songs", "song-inner.minipsf", 0x801D0000u, 0xB2,
+                          {{"title", "SONG_INNER"}, {"_lib", "inner.psflib"}}),
+            "discovery fixture: song above a lib/ folder");
+      const auto inner = loadChain(root / "inner" / "songs" / "song-inner.minipsf");
+      check(inner.ok() && inner.value.size() == 2 && titleOf(inner.value.front()) == "LIB_BELOW",
+            "a `_lib` in the song folder's own subdirectory resolves" +
+                (inner.ok() ? std::string() : ": " + inner.error.detail));
+
+      makeDirs(root / "sibling" / "songs");
+      makeDirs(root / "sibling" / "other");
+      check(createFixture(root / "sibling" / "other", "sib.psflib", 0x80180000u, 0xA3,
+                          {{"title", "LIB_SIBLING"}}),
+            "discovery fixture: library in a folder beside the song folder");
+      check(createFixture(root / "sibling" / "songs", "song-sibling.minipsf", 0x801D0000u, 0xB3,
+                          {{"title", "SONG_SIBLING"}, {"_lib", "sib.psflib"}}),
+            "discovery fixture: song in a sibling branch");
+      const auto sibling = loadChain(root / "sibling" / "songs" / "song-sibling.minipsf");
+      check(sibling.ok() && sibling.value.size() == 2 &&
+                titleOf(sibling.value.front()) == "LIB_SIBLING",
+            "a `_lib` in a folder BESIDE the song folder resolves" +
+                (sibling.ok() ? std::string() : ": " + sibling.error.detail));
+
+      makeDirs(root / "deep" / "songs" / "a" / "b" / "c");
+      check(createFixture(root / "deep" / "songs" / "a" / "b" / "c", "deep.psflib", 0x80180000u, 0xA4,
+                          {{"title", "LIB_TOO_DEEP"}}),
+            "discovery fixture: library beyond the search depth");
+      check(createFixture(root / "deep" / "songs", "song-deep.minipsf", 0x801D0000u, 0xB4,
+                          {{"title", "SONG_DEEP"}, {"_lib", "deep.psflib"}}),
+            "discovery fixture: song whose library is too deep");
+      const auto deep = loadChain(root / "deep" / "songs" / "song-deep.minipsf");
+      checkCode("the nearby-library search is BOUNDED (three levels down is still LibMissing)",
+                Code::LibMissing, deep.error);
+
+      // A `..` reference is refused before any search, so discovery cannot be used to escape the tree.
+      makeDirs(root / "escape" / "songs");
+      check(createFixture(root / "escape" / "songs", "song-escape.minipsf", 0x801D0000u, 0xB5,
+                          {{"title", "SONG_ESCAPE"}, {"_lib", "../ct.psflib"}}),
+            "discovery fixture: traversal reference");
+      const auto escape = loadChain(root / "escape" / "songs" / "song-escape.minipsf");
+      checkCode("a `..` reference is still refused (the discovery search does not accept it)",
+                Code::CorruptHeader, escape.error);
+    }
   }
 
   // Best-effort cleanup: the test leaves nothing behind in the tree.

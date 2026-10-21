@@ -137,6 +137,15 @@ void rebuildTagSection(Psf& psf);
 //
 // STRICT: a `_lib`/`_libN` naming a sibling that does not exist fails the whole load with Code::LibMissing.
 // For the tolerant form an individual PSF needs when its companion is absent, see below.
+//
+// WHERE A LIBRARY IS LOOKED FOR (2026-10-20). The spec's sibling rule is the first answer and the normal
+// case. When the sibling is absent, the same RELATIVE name is also searched, bounded and by exact name,
+// in the song's parent directory, the song directory's subdirectories (two levels) and the parent's
+// subdirectories (one level) — so a set unpacked one level deeper, or whose shared `.psflib` was kept in
+// a folder beside the songs, still resolves. This is what lets a Chrono Trigger PSF set find `ct.psflib`
+// when it is next to the set's folder rather than next to the individual songs. A reference containing
+// `..` is still refused, and only the exact relative name is accepted, so the search cannot read an
+// arbitrary file.
 [[nodiscard]] Result<std::vector<Psf>> loadChain(const std::filesystem::path& psfPath,
                                                  int maxDepth = kMaxLibDepth);
 
