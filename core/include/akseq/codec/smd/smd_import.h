@@ -114,6 +114,16 @@ struct XgReverbProfile {
 };
 [[nodiscard]] XgReverbProfile xgReverbProfile(std::span<const std::uint8_t> image) noexcept;
 
+// THE WALK'S NOTE KEYS, in track/execution order.
+//
+// The walk is where the driver's octave state lives (`0x94`/`0x95`/`0x96`, and the loop record's saved
+// octave that `0x98` stores and `0x99` restores on every loop-back). The imported MODEL's keys are not a
+// faithful probe of it — the conversion bakes percussion kit keys and transposes — so the regression
+// test hashes the walk itself. `tests/xg_import` asserts the corpus digest of this sequence against the
+// value `scratch/smdwds/scan_octave_repeat_bug.py` emits from the round's reference walk.
+[[nodiscard]] std::vector<int> xgSourceNoteKeys(std::span<const std::uint8_t> image,
+                                                std::uint32_t imageVma);
+
 struct XgSampleOrigin {
   int bankId = 0;
   int program = -1;

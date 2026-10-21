@@ -76,9 +76,9 @@ std::vector<std::uint8_t> syntheticImage() {
   put32(image, kTemplate + 0x20, 251);
   put32(image, kTemplate + 0x28, 0x12000);
 
-  // ---- the SMD bank: 2 tracks. Track 0: conductor (tempo 0x44, 4/4) then end. Track 1: loop point,
-  // one note, rest, end. ----
-  const std::size_t headerBytes = 0x22 + 2 * 2;  // pointer table for 2 tracks
+  // ---- the SMD bank: 3 tracks. Track 0: conductor (tempo 0x44, 4/4) then end. Track 1: loop point,
+  // one note, rest, end. Track 2: the OCTAVE-IN-REPEAT regression (see below). ----
+  const std::size_t headerBytes = 0x22 + 3 * 2;  // pointer table for 3 tracks
   const std::size_t titlePtr = headerBytes + 2;
   const char* title = "test";
   const std::size_t titleBytes = 5;
@@ -93,7 +93,21 @@ std::vector<std::uint8_t> syntheticImage() {
       0x80, 0x0C,        // rest 12
       0x90,              // end (infinite loop because 0x91 was set)
   };
-  const std::size_t length = track1 + sizeof(track1Bytes);
+  // THE DRIVER'S LOOP RECORD SAVES THE OCTAVE BASE, so a `0x95 OCTUP` inside a counted repeat must be
+  // undone on every loop-back: the three body passes all produce the SAME key, and the post-loop note
+  // keeps the octave the last pass left (the driver's exit path does not restore it). A walker that
+  // carries the octave across repeats produces 48, 60, 72 and 84 here — the user's "octaves either
+  // progressively get higher or lower" bug — so this fixture is the regression test for it.
+  const std::size_t track2 = track1 + sizeof(track1Bytes);
+  const std::uint8_t track2Bytes[] = {
+      0x98, 0x03,        // repeat the body 3 times
+      0x95,              // octave UP inside the body (must be undone by the repeat)
+      0x64, 0x00, 0x0C,  // note: octave 4 -> key 48, duration 12
+      0x99,              // repeat end
+      0x64, 0x00, 0x0C,  // post-loop note: octave 4 in force -> key 48
+      0x90,              // end
+  };
+  const std::size_t length = track2 + sizeof(track2Bytes);
   std::memcpy(image.data() + kSmd, "smds", 4);
   put16(image, kSmd + 0x04, 0x1234);
   put16(image, kSmd + 0x08, static_cast<std::uint16_t>(length));
@@ -101,17 +115,19 @@ std::vector<std::uint8_t> syntheticImage() {
   put16(image, kSmd + 0x0C, 0x0101);
   put16(image, kSmd + 0x10, 0);
   put16(image, kSmd + 0x12, 0x0102);
-  image[kSmd + 0x14] = 2;  // tracks
+  image[kSmd + 0x14] = 3;  // tracks
   image[kSmd + 0x15] = 0;  // percussion count
   put16(image, kSmd + 0x16, 7);  // associated bank id
   put16(image, kSmd + 0x1E, static_cast<std::uint16_t>(titlePtr));
   put16(image, kSmd + 0x20, static_cast<std::uint16_t>(percPtr));
   put16(image, kSmd + 0x22, static_cast<std::uint16_t>(track0));
   put16(image, kSmd + 0x24, static_cast<std::uint16_t>(track1));
+  put16(image, kSmd + 0x26, static_cast<std::uint16_t>(track2));
   // Title sits after the pointer table (two pad bytes first, as the real files do).
   std::memcpy(image.data() + kSmd + titlePtr, title, titleBytes);
   std::memcpy(image.data() + kSmd + track0, track0Bytes, sizeof(track0Bytes));
   std::memcpy(image.data() + kSmd + track1, track1Bytes, sizeof(track1Bytes));
+  std::memcpy(image.data() + kSmd + track2, track2Bytes, sizeof(track2Bytes));
 
   // ---- the WDS bank: id 7, last instrument 0, one 16-byte record, one 3-block sample ----
   std::memcpy(image.data() + kWds, wds, 4);
@@ -162,6 +178,25 @@ int countEvents(const akseq::codec::akao::Sequence& seq, std::uint8_t opcode) {
   return count;
 }
 
+// THE CORPUS KEY DIGEST. The round's Python walk implements the driver's octave save/restore (it is the
+// reference that produced the corpus census); this is the same FNV-1a 64 over every note key in track
+// order, so a walker that drifts the octave inside a repeat cannot pass the corpus check again. The
+// expected constant was produced by `scratch/smdwds/scan_octave_repeat_bug.py`.
+std::uint64_t noteKeyDigest(const akseq::codec::akao::Sequence& seq) {
+  std::uint64_t hash = 0xCBF29CE484222325ull;
+  for (const auto& track : seq.tracks) {
+    for (const auto& event : track.events) {
+      if (event.category != Category::Note) continue;
+      const int key = event.key;
+      hash ^= static_cast<std::uint64_t>(key & 0xFF);
+      hash *= 0x100000001B3ull;
+      hash ^= static_cast<std::uint64_t>((key >> 8) & 0xFF);
+      hash *= 0x100000001B3ull;
+    }
+  }
+  return hash;
+}
+
 int countNotes(const akseq::codec::akao::Sequence& seq) {
   int count = 0;
   for (const auto& track : seq.tracks) {
@@ -193,9 +228,9 @@ void fixtureFree() {
   check(imported.ok(), "the synthetic image imports");
   if (!imported.ok()) return;
   const XgImport& song = imported.value;
-  check(song.stats.sourceTracks == 2, "two source tracks");
-  check(song.sequence.tracks.size() == 2, "two model tracks");
-  check(countNotes(song.sequence) == 1, "one note");
+  check(song.stats.sourceTracks == 3, "three source tracks");
+  check(song.sequence.tracks.size() == 3, "three model tracks");
+  check(countNotes(song.sequence) == 5, "five notes (one looper, three repeated, one post-loop)");
   check(song.stats.loops == 1, "one infinite loop pair");
   check(song.sequence.reverbType == akseq::codec::psx::kPsxAkaoDefaultReverbType,
         "the synthetic image has no preset block, so the model takes the AKAO default template");
@@ -220,7 +255,18 @@ void fixtureFree() {
   const akseq::codec::akao::Event* loop = firstEvent(song.sequence, 0xC8);
   check(loop != nullptr, "the loop start is a 0xC8");
   check(countEvents(song.sequence, 0xCA) == 1, "the loop end is a 0xCA");
-  check(countEvents(song.sequence, 0xA0) == 2, "both tracks end with 0xA0");
+  check(countEvents(song.sequence, 0xA0) == 3, "all three tracks end with 0xA0");
+
+  // ---- the octave-in-repeat regression: all three body passes and the post-loop note are key 48 ----
+  {
+    std::vector<int> octaveKeys;
+    for (const auto& event : song.sequence.tracks[2].events) {
+      if (event.category == Category::Note) octaveKeys.push_back(event.key);
+    }
+    check(octaveKeys.size() == 4, "the repeat body's three passes and the post-loop note are modelled");
+    check(octaveKeys == std::vector<int>({48, 48, 48, 48}),
+          "0x95 inside a counted repeat is undone on every loop-back (no progressive octave drift)");
+  }
   // The note's velocity is baked as A8 and the key as a note event (octave 4 + data 0).
   const akseq::codec::akao::Event* expression = firstEvent(song.sequence, 0xA8);
   check(expression != nullptr && expression->operand == 100, "velocity 100 becomes an A8 expression");
@@ -261,33 +307,63 @@ void corpus() {
   int totalNotes = 0;
   int totalTracks = 0;
   int silentBanks = 0;
+  std::vector<int> corpusWalkKeys;
+  std::vector<fs::path> filesToCheck;
   for (const fs::directory_entry& entry : fs::directory_iterator(dir)) {
-    if (entry.path().extension() != ".psf") continue;
-    auto chain = akseq::psf::loadChain(entry.path());
-    check(chain.ok(), "chain resolves: " + entry.path().filename().string());
+    if (entry.path().extension() == ".psf") filesToCheck.push_back(entry.path());
+  }
+  std::sort(filesToCheck.begin(), filesToCheck.end());  // the digest is order-sensitive
+  for (const fs::path& file : filesToCheck) {
+    auto chain = akseq::psf::loadChain(file);
+    check(chain.ok(), "chain resolves: " + file.filename().string());
     if (!chain.ok()) continue;
     auto program = akseq::psf::flatten(chain.value);
-    check(program.ok(), "flatten: " + entry.path().filename().string());
+    check(program.ok(), "flatten: " + file.filename().string());
     if (!program.ok()) continue;
     ++files;
     check(akseq::codec::smd::looksLikeXgImage(program.value.image, program.value.loadVma),
-          "detection accepts " + entry.path().filename().string());
+          "detection accepts " + file.filename().string());
     auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma);
-    check(imported.ok(), "import: " + entry.path().filename().string());
+    check(imported.ok(), "import: " + file.filename().string());
     if (!imported.ok()) continue;
     const XgImport& song = imported.value;
     check(song.sequence.reverbType == 3,
-          "the driver-wide preset maps to AKAO Studio Large (type 3): " +
-              entry.path().filename().string());
+          "the driver-wide preset maps to AKAO Studio Large (type 3): " + file.filename().string());
+    {
+      // THE WALK ITSELF, not the converted model: the octave state is a walk property, and the model's
+      // keys are changed by the percussion bake and transposition.
+      const std::vector<int> keys =
+          akseq::codec::smd::xgSourceNoteKeys(program.value.image, program.value.loadVma);
+      corpusWalkKeys.insert(corpusWalkKeys.end(), keys.begin(), keys.end());
+    }
     totalNotes += countNotes(song.sequence);
     totalTracks += static_cast<int>(song.sequence.tracks.size());
     if (song.bank.articulations.empty()) ++silentBanks;
-    if (song.sequence.tracks.empty()) check(false, "tracks exist: " + entry.path().filename().string());
+    if (song.sequence.tracks.empty()) check(false, "tracks exist: " + file.filename().string());
   }
   check(files == 46, "46 files decoded");
   check(totalNotes == 71956, "census total: 71,956 notes");
   check(totalTracks == 892, "census total: 892 tracks");
   check(silentBanks == 0, "no song has an empty synthesized bank");
+  // THE OCTAVE-IN-REPEAT REGRESSION, across the whole corpus. 38 of the 46 songs step the octave inside
+  // a counted repeat, so a walker that carries the octave across repeats changes thousands of note keys;
+  // this digest is the driver-faithful key sequence (octave saved at 0x98, restored on every 0x99
+  // loop-back) and is what `scratch/smdwds/scan_octave_repeat_bug.py` emits from the round's reference
+  // walk.
+  check(corpusWalkKeys.size() == static_cast<std::size_t>(totalNotes),
+        "the digest input is exactly the corpus note count");
+  {
+    std::uint64_t digest = 0xCBF29CE484222325ull;
+    for (const int key : corpusWalkKeys) {
+      digest ^= static_cast<std::uint64_t>(key & 0xFF);
+      digest *= 0x100000001B3ull;
+      digest ^= static_cast<std::uint64_t>((key >> 8) & 0xFF);
+      digest *= 0x100000001B3ull;
+    }
+    constexpr std::uint64_t kDriverFaithfulDigest = 0x5383B6155B6071DAull;
+    check(digest == kDriverFaithfulDigest,
+          "the corpus note-key digest is the driver-faithful one (no octave drift across repeats)");
+  }
   for (const CorpusCase& expected : kCorpus) {
     auto chain = akseq::psf::loadChain(dir / expected.file);
     if (!chain.ok()) {

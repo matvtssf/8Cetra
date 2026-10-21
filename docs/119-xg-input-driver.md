@@ -16,7 +16,7 @@ The research round was documents-only by its own specification. This round is th
 | catalogue / config | `core/include/akseq/config/driver.h`, `core/src/config/instrument_standard.cpp`, `core/src/edit/tempo_range.cpp` | `AkaoVersion::SquareSmdWds`, `Current` row (`OneToOne`, PS1 budget, maxTracks 25), default target **ff9**, instrument profile |
 | shell open path | `ui/shell.cpp`, `ui/song_list_dialog.cpp` | detect + import in `openSong` and the song-list preview; install the song's WDS bank; ff9 default target; hand the `(bank, program)` set + drum kit to the instrument tab |
 | headless surface | `tools/psfinfo/main.cpp` | `--xg-import`, `--xg-render`, `--xg-tracks` |
-| tests | `tests/xg_import.cpp` (240 checks), `tests/xg_to_ff9_conversion.cpp` (65 checks) | fixture-free synthetic image + 46-file census + laws + render; FF9 and FF7 output chains |
+| tests | `tests/xg_import.cpp` (295 checks), `tests/xg_to_ff9_conversion.cpp` (71 checks) | fixture-free synthetic image (incl. the octave-in-repeat regression) + 46-file census + corpus walk-key digest + laws + render; FF9 and FF7 output chains |
 | effect nodes | `core/include/akseq/edit/effect_nodes.h`, `core/src/edit/effect_nodes.cpp` | five typed nodes (docs/118 §12.3), en+ja |
 | output fix | `core/src/codec/akao/akao_encode.cpp`, `core/src/driver/builtin_outputs.cpp` | V1_0 octave state for absolute-key models + the 16-bit size fallback |
 
@@ -35,7 +35,8 @@ no operand, 39 with one, 12 with two, 15 with three; `0x9E` is the only conditio
 three). Notes are `status < 0x80` = velocity, next byte `d` → `key = octave*12 + d/19`,
 `duration = deltaTable[d%19]` (an explicit byte follows when the table entry is 0); ties (`0x81`) extend
 the previous note. The walk is **execution order**, matching the driver: finite `0x98`/`0x99` repeats are
-unrolled, `0x9A` breaks on the last pass, `0x91` marks the loop point and `0x90` ends the track (with the
+unrolled with the driver's own loop-record state — `0x98` saves the octave base (`sb $a0, 2($v1)` in its
+handler) and `0x99` restores it on every loop-back (see §8, the user-reported drift this fixed), `0x9A` breaks on the last pass, `0x91` marks the loop point and `0x90` ends the track (with the
 loop when one was marked). Each stream is bounded by the SMD bank's declared length — **not** by the next
 track pointer: in the driver-variant documents (901/903/904) the next pointer lands inside the previous
 stream, and bounding by it lost events (measured: 903 imported 263 notes instead of 319 before the fix).
@@ -170,7 +171,7 @@ difference. Tests: `effect_nodes` 209 checks, `volume_lane` 169 checks.
 
 | check | result |
 |---|---|
-| `tests/xg_import` | **291 checks, 0 failures.** Fixture-free synthetic SMD+WDS image (detection incl. the template-251 trap, LE header, note byte, loop pair, ADSR words `0x00FF`/`0x5FEA`, tempo law within 0.5 BPM, velocity→`A8`, key 48), the 46-file census (892 tracks, 71,956 notes, per-file equality with the research round's Python oracle, including 901/903/904), the named songs, the law counts on 103, and a 2 s render (peak 3,320 — not silent). |
+| `tests/xg_import` | **295 checks, 0 failures.** Fixture-free synthetic SMD+WDS image (detection incl. the template-251 trap, LE header, note byte, loop pair, ADSR words `0x00FF`/`0x5FEA`, tempo law within 0.5 BPM, velocity→`A8`, key 48), the 46-file census (892 tracks, 71,956 notes, per-file equality with the research round's Python oracle, including 901/903/904), the named songs, the law counts on 103, and a 2 s render (peak 3,320 — not silent). |
 | `tests/xg_to_ff9_conversion` | **71 checks, 0 failures.** FF9 chain identity on 103/119/110, looped re-import, and the FF7-target identity for all three. |
 | full `ctest --test-dir build-smd` | **142/142 passed.** |
 | 46-file corpus vs the round's census | tracks and notes identical for **46/46** files (the two driver-variant documents only match once the track bound is the bank length — see §2). |
@@ -249,7 +250,60 @@ shows the same code. It is not in any path this round touched.
   for an XG import (the file *is* self-contained; the second clause suggests opening a library that does
   not exist). The sentence is shared with the other PlayStation sources and was not changed here.
 
-## 8. Where the artifacts are
+## 8. Post-report fix — the octave state inside counted repeats (user report, 2026-10-21)
+
+The user's report: *"some songs cycle through octaves but don't reset back so octaves either
+progressively get higher or lower."* It is exactly right, and it was a real importer bug.
+
+**How the driver does it** (its own handlers, disassembly in `scratch/smdwds/opcodes/disasm/`):
+
+* `0x98 REPBEGIN` (0x8003CEF0) pushes a 12-byte loop record whose byte +2 is the **octave base at the
+  repeat** (`lbu $a0, 102($a2)` / `sb $a0, 2($v1)` at 0x8003CF2C-0x8003CF34).
+* `0x99 REPEND` (0x8003CF38), on every loop-back, restores that base before jumping to the body
+  (`lbu $v1, 2($a1)` / `sh $v1, 102($a2)` at 0x8003CF74-0x8003CF88). The final exit pass does **not**
+  restore it (its pop path only decrements the depth) — so after a repeat finishes, the octave in force
+  is the last pass's.
+* `0x91`/`0x90` (the song loop) save/restore the same way into T+0x23 (0x8003CE04, and the 0x90 wrap
+  path at 0x8003CDB4-0x8003CDC8), which is why a loop body can also step the octave without drifting
+  across song iterations.
+* The research round's Python decoder already implemented this (VGMTrans lineage) — the **C++ walk did
+  not**, so the imported model carried the octave across repeat iterations.
+
+**Impact, measured.** Writing the old and driver-faithful walks over the whole corpus: **38 of the 46
+songs step the octave inside a counted repeat**, and the old walk changes up to 810 of a song's 3,088
+note keys (104), with the worst single note 468 semitones away at 216 — a repeat body that steps one
+octave per pass and is unrolled many times. This is the drift the user heard.
+
+**Proof the fix is the driver's behaviour, not an interpretation.** A synthetic octave-repeat track was
+patched into a real XG PSF with the round's own tools (`scratch/smdwds/effects/scripts/synth.py`):
+
+```
+AC 02  94 03  98 03  95  note(48)  99  note(48)  90
+```
+
+The **real driver** (PSF-SPU-Player MCP, `open_song` + `register_writes`) keys all four notes at the
+same PITCH: four key-ons at 0.045/0.757/1.483/2.211 s, all PITCH raw **765** (one distinct value). The
+fixed walk produces keys `[48,48,48,48]`; the shipped bug produced `[48,60,72,72]`.
+
+**What changed**
+* `walkTrack` (core/src/codec/smd/smd_import.cpp): the loop frame carries `savedOctave` (set at `0x98`)
+  and `exitOctave` (the first pass's `0x99` value); every loop-back restores `savedOctave`, the final
+  pass does not, and `0x9A` breaks to the loop end with `exitOctave` and pops the frame.
+* `tests/xg_import.cpp`:
+  * a fixture-free regression track in the synthetic image — `98 03 / 95 / note / 99 / note / 90` —
+    asserts the three body passes and the post-loop note are all key 48 (the old walk gave 48, 60, 72,
+    84 here and is what the user's ear caught);
+  * a corpus-wide walk-key digest: all 71,956 walked note keys are hashed (FNV-1a 64) and compared with
+    the value the round's reference walk emits (`0x5383B6155B6071DA`), so any future octave-state
+    regression on any of the 46 songs fails one assertion.
+* `xgSourceNoteKeys()` is exposed from the driver so the test hashes the **walk** (the model's keys are
+  changed by percussion baking/transposition and are not a faithful probe of this state).
+
+**Verified after the fix:** `tests/xg_import` 295 checks / 0 failures; full `ctest` 142/142; the
+`--selftest-psx` xgpsx row still PASS; the real-driver synthetic trace above. Commits: this fix lands in
+the commit that follows `624c5f0`.
+
+## 9. Where the artifacts are
 
 Untracked research artifacts (by design): `scratch/smdwds/` — the Python SMD/WDS/oracle parsers and
 censuses (`census/census_final.json`, `opcodes/`, `wds/`, `effects/`), plus the implementation probes

@@ -421,6 +421,15 @@ bool walkTrack(const psx::Image& image, std::uint32_t start, std::uint32_t end, 
     std::uint32_t startCursor = 0;
     int remaining = 0;
     std::size_t pairIndex = 0;
+    // THE DRIVER SAVES THE OCTAVE STATE IN THE LOOP RECORD. `0x98 REPBEGIN` stores the octave base in
+    // record byte +2 (`sb $a0, 2($v1)` at 0x8003CF2C-0x8003CF34), and `0x99 REPEND` restores it on
+    // EVERY loop-back (`lbu $v1, 2($a1)` / `sh $v1, 102($a2)` at 0x8003CF74-0x8003CF88). The driver's
+    // exit pass does NOT restore it (the pop path only decrements the depth), which is why `exitOctave`
+    // is captured on the first pass: `0x9A` breaks to the loop end with that value in force. Without
+    // this, a body that steps the octave (`0x94`/`0x95`/`0x96`) climbed or fell once per repeat — the
+    // user's "octaves progressively get higher or lower" bug.
+    int savedOctave = 0;   // octave base at the 0x98, restored on each repeat
+    int exitOctave = -1;   // octave base at the matching 0x99 on the first pass (for 0x9A)
   };
   std::vector<LoopFrame> frames;
   std::uint32_t cursor = start;
@@ -491,6 +500,7 @@ bool walkTrack(const psx::Image& image, std::uint32_t start, std::uint32_t end, 
         LoopFrame frame;
         frame.startCursor = cursor;
         frame.remaining = std::max(0, static_cast<int>(operands[0]) - 1);
+        frame.savedOctave = octave;
         const auto at = pairAtStart.find(cursor);
         frame.pairIndex = at == pairAtStart.end() ? static_cast<std::size_t>(-1) : at->second;
         frames.push_back(frame);
@@ -502,19 +512,23 @@ bool walkTrack(const psx::Image& image, std::uint32_t start, std::uint32_t end, 
           return true;
         }
         LoopFrame& frame = frames.back();
+        if (frame.exitOctave < 0) frame.exitOctave = octave;
         if (frame.remaining > 0) {
           --frame.remaining;
           cursor = frame.startCursor;
+          octave = frame.savedOctave;  // the driver restores the octave its loop record saved
           ++out.repeats;
         } else {
-          frames.pop_back();
+          frames.pop_back();  // the driver's exit pass leaves the last pass's octave in force
         }
         break;
       }
       case 0x9A: {  // break on the last pass: jump to after the matching repeat-end
         if (!frames.empty() && frames.back().remaining == 0 &&
             frames.back().pairIndex != static_cast<std::size_t>(-1)) {
+          if (frames.back().exitOctave >= 0) octave = frames.back().exitOctave;
           cursor = pairs[frames.back().pairIndex].endCursor;
+          frames.pop_back();
         }
         break;
       }
@@ -781,6 +795,37 @@ int akaoTypeForPresetIndex(std::size_t index) noexcept {
 }
 
 }  // namespace
+
+std::vector<int> xgSourceNoteKeys(std::span<const std::uint8_t> imageBytes,
+                                    std::uint32_t imageVma) {
+  std::vector<int> keys;
+  if (imageBytes.empty()) return keys;
+  const psx::Image image(imageBytes, imageVma);
+  SmdHeader smd;
+  bool found = imageBytes.size() > kSmdTextOffset + 0x30 &&
+               parseSmd(image, imageVma + kSmdTextOffset, smd);
+  if (!found) {
+    const std::uint32_t limit =
+        static_cast<std::uint32_t>(std::min<std::size_t>(imageBytes.size(), 0x200000));
+    for (std::uint32_t offset = 0; offset + 4 <= limit && !found; ++offset) {
+      if (imageBytes[offset] == 's' && imageBytes[offset + 1] == 'm' && imageBytes[offset + 2] == 'd' &&
+          imageBytes[offset + 3] == 's' && parseSmd(image, imageVma + offset, smd)) {
+        found = true;
+      }
+    }
+  }
+  if (!found) return keys;
+  for (std::uint8_t ti = 0; ti < smd.trackCount; ++ti) {
+    RawTrack track;
+    const std::uint32_t start = smd.vma + smd.trackOffsets[ti];
+    const std::uint32_t end = smd.vma + smd.length;  // streams are not delimited by the next pointer
+    if (!image.contains(start, end - start) || !walkTrack(image, start, end, track)) break;
+    for (const RawEvent& event : track.events) {
+      if (event.kind == RawKind::Note) keys.push_back(event.key);
+    }
+  }
+  return keys;
+}
 
 XgReverbProfile xgReverbProfile(std::span<const std::uint8_t> image) noexcept {
   XgReverbProfile profile;

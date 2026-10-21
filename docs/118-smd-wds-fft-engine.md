@@ -708,7 +708,11 @@ updates = 2.1 Hz**, VOL 301..6,680 [M]. The pan/vibrato rate formula is *not* th
 **Note pitch** (`0x8003EEA0`): `PITCH = round(B · 2^((key + fine/256 − 60)/12}))` where B is the
 instrument's own pitch for key 60 and `fine` the record's fine tune. Measured for 103 program 2:
 key 36 → 382, 48 → 765, 60 → 1,530, 72 → 3,061, 84 → 6,122, 96 → 12,244 (max deviation 0.04%);
-octave up/down `0x95`/`0x96` are exact ±12 [M]. **AKAO:** octave `0xA5`/`0xA6`/`0xA7` direct; the
+octave up/down `0x95`/`0x96` are exact ±12 [M]. **Implementation note (docs/119 §8, 2026-10-21): the
+octave base is part of the DRIVER'S LOOP RECORD — `0x98` stores it in record byte +2 and `0x99` restores
+it on every loop-back (handler bodies 0x8003CF2C-0x8003CF34 / 0x8003CF74-0x8003CF88), and the song loop
+(`0x91`/`0x90`) saves/restores it at T+0x23. A walker that carries the octave across counted repeats
+drifts by one octave per pass; 38 of the 46 corpus songs exercise this.** **AKAO:** octave `0xA5`/`0xA6`/`0xA7` direct; the
 instrument unity key must fold into `A1`/transpose.
 
 **Bend `0xD0`/`0xD1`/`0xD2`/`0xD3`** — a *persistent* pitch offset added at subsequent note-ons,
