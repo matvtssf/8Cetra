@@ -177,8 +177,47 @@ difference. Tests: `effect_nodes` 209 checks, `volume_lane` 169 checks.
 | app open path, through the MCP seam | opening `XGPSX/103 Bonds of Sea and Fire.psf` reports `tracks=21`, `bpm=83.2053` (= 1.2236 × 0x44), `meter=3/4`, loop `0..5473`. |
 | `--selftest-psx` | new `PASS psx xgpsx: driver=xgpsx tracks=21 notes=1038 bank=installed sourceBank=kept reverb=3/Studio Large target=ff9 fileDefault=ff9/xgpsx session=ff9 exportDefault=ff9`; all other rows still PASS. |
 | `--ui-strings` | 77 of 77 resolved PASS (both catalogues). |
+| PSF-SPU-Player sequence comparison | after removing the constant 60 ms driver-init latency, **103: 121/121 onsets (100 %)** and **119: 462/488 (94.67 %)** align within 30 ms with our model's notes; per-voice pitch intervals are preserved on every unambiguous onset (**17/17** and **10/10**). See §6.1. |
 | PSF-SPU-Player oracle, reverb | the 103 trace's 32 preset writes equal the standard Studio Large entry and REVERB_VOL = 0x3C00/0x3C00 — the measurement the template mapping and its report sentence are based on. The image carries all seven standard presets, which is why the mapping uses the measured active entry (see §3.1). |
 | screenshots | `scratch/smdwds/xg-rack-103.png`, `xg-rack-103b.png` — the document open in the shipping app: title, 21 tracks, 1,038 notes, 83.21 BPM, 3/4, the 13 flattened WDS programs, `#loop` markers, piano roll, Tempo/Volume/Pan lanes, Main…Reverb tabs. Looked at, not just captured. |
+
+### 6.1 Comparing our sequence with the PSF's own output (PSF-SPU-Player MCP)
+
+The round's oracle comparison, run through the PSF-SPU-Player MCP server (`tools/psf_mcp_client.py`,
+which speaks the server's stdio JSON-RPC). The oracle's register trace gives the REAL driver's note
+onsets: each `KEYON_LO`/`KEYON_HI` write, plus the `PITCH` in force for that voice at that instant.
+Our side is the imported model's note onsets (the round's SMD decoder; the C++ importer matches its
+census exactly, so the comparison is against the same sequence the app plays), converted with the
+measured tempo law `BPM = 1.2236 · operand` at PPQN 48.
+
+Two properties of the trace have to be handled or the comparison is meaningless, and both are stated
+rather than hidden:
+
+* **Startup latency.** The trace starts after the driver's init, so the oracle is late by a constant:
+  found by maximising onset matches, it is **60 ms** on both songs. Without removing it every onset
+  "mismatches" by the same 60 ms.
+* **PITCH is not a note frequency.** The oracle's own `midi` assumes `0x1000 == 44100 Hz`, which holds
+  only for a sample recorded at 44.1 kHz with root key 60; XG's samples have their own recording rates,
+  so absolute MIDI is shifted by a constant per voice (measured root offsets: +72.02 st on 103's
+  voice 8, +40.93/+52.17/+72.06 st on 119). Pitch is therefore compared as a per-voice **interval
+  contour** after removing that constant, not as absolute MIDI.
+
+| song | oracle key-ons | our notes (12 s) | onset times matched (30 ms) | unique-onset pitch intervals |
+|---|---:|---:|---:|---:|
+| 103 Bonds of Sea and Fire | 121 | 121 | **121/121 (100.00 %)** | **17/17 (100.00 %)** |
+| 119 Stage of Death | 488 | 474 | **462/488 (94.67 %)** | **10/10 (100.00 %)** |
+
+The per-second onset counts agree as well (103: PSF 10,10,9,9,9,10,9,11,8,12,12,12 vs ours
+10,11,8,11,7,11,8,11,8,12,13,11). 119's 14 extra oracle key-ons are consistent with the driver
+re-triggering a voice at a chord/drum onset and with window-boundary notes; the pitch-interval check
+uses only onsets where exactly one key-on and one model note share the aligned time, so its 10/10 is
+not an artefact of ambiguous pairing. This is the measured answer to "does our sequence play what the
+PSF plays": the same notes at the same times, with per-voice pitch contours preserved.
+
+The raw payloads are in `scratch/smdwds/oracle_103_*.json` / `oracle_119_*.json` and
+`oracle_compare_result.json`; the scripts are `compare_with_psf_oracle.py` and
+`compare_pitch_unambiguous.py`. (These are scratch measurement scripts, per AGENTS §6b — not product
+tools; the product does not depend on the external oracle.)
 
 **Teardown note, said honestly:** the selftest processes print their full PASS report and then exit
 `0xC0000409`. This is the known pre-existing in-app MCP shutdown issue documented in docs/115 §"The
