@@ -35,6 +35,7 @@
 
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QListWidget;
 class QTimer;
 class QVBoxLayout;
@@ -128,6 +129,7 @@ class SongListDialog : public QDialog {
   Mode mode_ = Mode::Folder;
 
   QListWidget* list_ = nullptr;
+  QLineEdit* filter_ = nullptr;
   TransportButton* playPreviewBtn_ = nullptr;
   TransportButton* stopPreviewBtn_ = nullptr;
   QComboBox* outputDriverCombo_ = nullptr;

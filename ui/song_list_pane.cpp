@@ -9,11 +9,14 @@
 #include "akseq/loc/loc.h"
 #include "akseq/psf/psf_file.h"
 
+#include "song_list_filter.h"
+
 #include <QComboBox>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
 #include <QTimer>
@@ -139,6 +142,11 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
   list_->setObjectName(QStringLiteral("songListDialogList"));
   list_->setUniformItemSizes(true);
   list_->setFixedWidth(340);
+  // THE SONG FILTER above it (song_list_filter.h), shared with the modal. The pane is persistent, so
+  // retranslate() re-words the placeholder.
+  filter_ = makeSongListFilterBox(left->parentWidget(), list_);
+  filter_->setFixedWidth(340);
+  left->addWidget(filter_);
   left->addWidget(list_, 1);
 
   connect(list_, &QListWidget::currentRowChanged, this, &SongListPane::onRowChanged);
@@ -340,6 +348,10 @@ void SongListPane::retranslate() {
   if (openBtn_ != nullptr) {
     openBtn_->setText(QString::fromStdString(akseq::loc::tr("songlist.action.open")));
   }
+  if (filter_ != nullptr) {
+    filter_->setPlaceholderText(
+        QString::fromStdString(akseq::loc::tr("songlist.filter.placeholder")));
+  }
 
   for (auto& row : rows_) {
     if (row.caption != nullptr) {
@@ -376,6 +388,9 @@ void SongListPane::clearCollection() {
   lastParsedRow_ = -1;
   activeSongRow_ = -1;
   list_->clear();
+  // THE FILTER GOES WITH THE COLLECTION: a cleared pane has nothing to narrow, so the box empties
+  // too (its textChanged reapplies an empty filter, which is all rows visible).
+  if (filter_ != nullptr) filter_->clear();
   countLabel_->setText(QStringLiteral("0 songs"));
   clearInfo();
 }
@@ -419,6 +434,10 @@ void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& path
     updateInfoRow(row);
   }
   list_->blockSignals(false);
+  // A REFILL KEEPS THE FILTER HONEST (song_list_filter.h): the box still holds its text and new rows
+  // are visible by default, so the filter is reapplied after the fill - outside blockSignals, so the
+  // reselect fires onRowChanged and the info column follows.
+  if (filter_ != nullptr) applySongListFilter(list_, filter_->text());
 }
 
 void SongListPane::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
@@ -464,6 +483,10 @@ void SongListPane::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEnt
     updateInfoRow(row);
   }
   list_->blockSignals(false);
+  // A REFILL KEEPS THE FILTER HONEST (song_list_filter.h): the box still holds its text and new rows
+  // are visible by default, so the filter is reapplied after the fill - outside blockSignals, so the
+  // reselect fires onRowChanged and the info column follows.
+  if (filter_ != nullptr) applySongListFilter(list_, filter_->text());
 }
 
 void SongListPane::setNesSongs(const std::vector<std::string>& titles, const std::string& driverId,
@@ -506,6 +529,10 @@ void SongListPane::setNesSongs(const std::vector<std::string>& titles, const std
     updateInfoRow(row);
   }
   list_->blockSignals(false);
+  // A REFILL KEEPS THE FILTER HONEST (song_list_filter.h): the box still holds its text and new rows
+  // are visible by default, so the filter is reapplied after the fill - outside blockSignals, so the
+  // reselect fires onRowChanged and the info column follows.
+  if (filter_ != nullptr) applySongListFilter(list_, filter_->text());
 }
 
 int SongListPane::selectedRow() const {

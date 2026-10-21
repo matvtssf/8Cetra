@@ -1091,6 +1091,7 @@ song.nothing.hint = Use Open on the ribbon to load a song.
 
 # ---- The SongListDialog modal: the picker the Songs tab's file list became ----
 songlist.title = Song List
+songlist.filter.placeholder = Filter songs...
 songlist.hint = Select a song to see its details.
 songlist.folder = FOLDER
 songlist.game = GAME

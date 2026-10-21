@@ -16,6 +16,7 @@
 
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QListWidget;
 class QPushButton;
 class QTimer;
@@ -100,6 +101,7 @@ class SongListPane : public QWidget {
   QLabel* badgeLabel_ = nullptr;
   QLabel* countLabel_ = nullptr;
   QListWidget* list_ = nullptr;
+  QLineEdit* filter_ = nullptr;
   TransportButton* playPreviewBtn_ = nullptr;
   TransportButton* stopPreviewBtn_ = nullptr;
   QPushButton* openBtn_ = nullptr;
