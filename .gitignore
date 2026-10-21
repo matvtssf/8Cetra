@@ -140,3 +140,19 @@ LOOPAUDITION/
 # AUDIT 04 B-05: the locale catalog is generated into the build tree; if an old tool writes it back here it
 # must not be committed again.
 /core/include/akseq/loc/loc_catalog_generated.h
+
+# NDS / Nitro 2SF fixtures (2026-10-21, the NDS input round). The three DS/ sets (Chrono Trigger DS,
+# FF3 DS, FF4 DS) are third-party game data: 10-15 MB ARM7/SDAT libraries plus 186 song overlays, all
+# copyrighted, so D9 says never commit them. Unlike FF7PSF/ and FF4SNES/ there is no project-owned data
+# inside DS/ (no instruments.json, no names.json - the catalog data lives in tracked core/ tables), so
+# the whole directory is ignored AND the extensions are ignored anywhere else a user keeps a set. The
+# ripper tag scripts are third-party `.bat` files the round is forbidden even to run; they are ignored
+# by name so no future `git add` can sweep them. The tests SKIP cleanly when DS/ is absent, exactly like
+# FF4SNES/CTSNES/FF7PSF.
+DS/
+*.2sf
+*.mini2sf
+*.2sflib
+*.psf2
+tags_elpenguino.bat
+tags_manakoat.bat

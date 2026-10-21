@@ -1,8 +1,27 @@
-// Akao Sequencer — PSF1 container (read/write).
+// Akao Sequencer — PSF-family container (read/write).
 //
-// Implements Neill Corlett's PSF specification v1.4 for version byte 0x01 (PlayStation).
+// Implements Neill Corlett's PSF specification v1.4 for version byte 0x01 (PlayStation) and the
+// 0x24 "2SF" variant (Nintendo DS), which is the same container with a different program layout.
 // See docs/02-formats-psf-akao.md in this repository; section numbers in comments below
-// refer to that document.
+// refer to that document. The 2SF half is documented in the NDS round's format document
+// (`docs/121-nds-nitro-2sf-format.md`).
+//
+// THE 2SF VARIANT (2026-10-21, the NDS round). Version byte 0x24 is Nintendo DS (2SF / 2sflib):
+// the file's first four bytes literally read "PSF$" because '$' is 0x24. The header layout is
+// IDENTICAL to PSF1 (reserved size @4, compressed program size @8, CRC-32 @12, program @16+R), and
+// the tags and `_lib` chain are the same mechanism — but the decompressed program is not a PS-X
+// EXE. It is:
+//
+//   u32 loadAddress
+//   u32 dataSize            // bytes of payload that follow
+//   u8  data[dataSize]      // overlaid at `loadAddress`
+//
+// VGMTrans's loader is the reference (`PSFLoader.cpp`: `data_offset[NDS2SF_VERSION] = 0x08`, load
+// address `= getExe<u32>(0)`, and every member's payload is copied over the deeper members' image).
+// So a `.2sflib` (the DS ARM7 firmware image containing the SDAT archive) is a big program loaded at
+// its own address, and a `.mini2sf` is TEN BYTES: loadAddress 0x000D0FC0, dataSize 2, payload = the
+// u16 SDAT sequence id. The song file's whole contribution is those two bytes patched into the
+// library image; that patch is what says WHICH song the file plays.
 //
 // Deliberate design points:
 //   * The container never transcodes text. Tag values are raw bytes end to end, so an
@@ -69,12 +88,55 @@ struct Header {
   std::uint32_t crc32 = 0;         // CRC-32 of the compressed program
 };
 
+// The versions this container understands. PSF1 (0x01) is the PlayStation program layout the FF7/FF8/
+// FF9 paths write; 0x24 is Nintendo DS 2SF (see the top of this header). Every other PSF-family
+// version (SSF 0x11, GSF 0x22, SNSF 0x23, NCSF 0x25, PSF2 0x02) is deliberately out of scope and is
+// refused with Code::UnsupportedVersion, because none of them is a program image this project can
+// hand to an importer.
+inline constexpr std::uint8_t kPsf1Version = 0x01;
+inline constexpr std::uint8_t kNds2sfVersion = 0x24;
+
+// The 2SF program prefix: `u32 loadAddress, u32 dataSize` before the payload.
+inline constexpr std::size_t kProgramPrefixSize = 8;
+
+// THE 2SF PROGRAM BOUND. PSF1's spec limit (kMaxProgramSize, 2,033,664 bytes) is the size of a PS-X
+// EXE image; a 2SF program is a DS ARM7 firmware image plus its SDAT archive, measured at
+// 20,439,940 bytes for the Chrono Trigger DS library (15,109,328 compressed), 17,060,036 for FF3 and
+// 16,074,852 for FF4. A bound has to exist (a crafted file must not ask for unbounded memory) but it
+// has to be the largest thing a DS ARM7 image can be, not the PlayStation limit.
+inline constexpr std::uint32_t kMax2sfProgramSize = 64u * 1024u * 1024u;
+inline constexpr std::uint32_t kMax2sfImageSize = 128u * 1024u * 1024u;  // merged overlay result
+
 struct Psf {
   Header header{};
   std::vector<std::uint8_t> reserved;  // R bytes, preserved verbatim
   std::vector<std::uint8_t> program;   // N compressed bytes, exactly as stored
-  std::vector<std::uint8_t> exe;       // decompressed program (a PS-X EXE image)
+  std::vector<std::uint8_t> exe;       // decompressed program (a PS-X EXE image, or a 2SF program)
   Tags tags;
+
+  // ---- THE 2SF (NDS) PROGRAM HEADER, version 0x24 only ---------------------------------------
+  //
+  // `parse()` fills these for a 2SF member: the program's own `u32 loadAddress, u32 dataSize`
+  // prefix, already validated against `exe`. For PSF1 they stay false/zero, so every existing
+  // caller is untouched. `overlayData()` is the bytes this member contributes to the merged image.
+  bool isNds2sf = false;
+  std::uint32_t psfLoadAddress = 0;
+  std::uint32_t psfDataSize = 0;
+
+  // The bytes this member contributes to the flattened image: `exe[8 : 8 + psfDataSize]` for a 2SF
+  // member, empty for a PSF1 one (whose contribution is its PS-X EXE text, read by `flatten`).
+  [[nodiscard]] std::span<const std::uint8_t> overlayData() const noexcept {
+    if (!isNds2sf || exe.size() < kProgramPrefixSize) return {};
+    const std::size_t size = std::min<std::size_t>(psfDataSize, exe.size() - kProgramPrefixSize);
+    return std::span<const std::uint8_t>(exe).subspan(kProgramPrefixSize, size);
+  }
+
+  // TRUE for the file the USER OPENED, false for a member that is this file's library. Only
+  // `loadChain` sets it (a library is another file's "self" when its own chain is walked, so the flag
+  // is cleared on everything a recursive walk brings in). It exists because a 2SF song's identity IS
+  // its own overlay, and in a resolved chain the song is not always the last member: `loadChain`
+  // places `self` after the FIRST reference that resolves, and numbered libraries follow it.
+  bool isSongMember = false;
 
   // Everything from the end of the program onwards, verbatim. Carrying this is what makes
   // a byte-exact re-emit possible without re-deriving tag formatting.
@@ -93,14 +155,13 @@ struct PsxExe {
 };
 
 inline constexpr std::size_t kHeaderSize = 16;
-inline constexpr std::uint8_t kPsf1Version = 0x01;
-inline constexpr std::uint32_t kMaxProgramSize = 2033664;  // PSF spec v1.4
+inline constexpr std::uint32_t kMaxProgramSize = 2033664;  // PSF spec v1.4 (PSF1 program only)
 inline constexpr int kMaxLibDepth = 10;                    // PSF spec v1.4
 inline constexpr std::size_t kTagSignatureSize = 5;        // "[TAG]"
 
 [[nodiscard]] std::uint32_t crc32(std::span<const std::uint8_t> data);
 
-// Parse a whole PSF file image. Performs the CRC check.
+// Parse a whole PSF-family file image (PSF1 or 2SF). Performs the CRC check.
 [[nodiscard]] Result<Psf> parse(std::span<const std::uint8_t> fileBytes);
 [[nodiscard]] Result<Psf> parseFile(const std::filesystem::path& path);
 
@@ -115,6 +176,9 @@ struct WriteOptions {
   int compressionLevel = 6;  // zlib level, used only when re-compressing
 };
 
+// Write a PSF1 container back out. WRITING A 2SF IS DELIBERATELY NOT SUPPORTED: this round reads DS
+// 2SF sets and exports them to the PlayStation FF9 target, so a 2SF `Psf` handed here is refused with
+// Code::UnsupportedVersion rather than written with a PSF1 version byte and an unplayable body.
 [[nodiscard]] Result<std::vector<std::uint8_t>> serialize(const Psf& psf,
                                                           const WriteOptions& options = {});
 
@@ -185,12 +249,27 @@ struct ChainLoadReport {
 // The executable image a player would build: the deepest library's text as the base, with
 // each subsequent member's text superimposed at its own text start address. Initial PC and
 // SP come from the deepest library. [dossier 2.4]
+//
+// FOR A 2SF CHAIN (version 0x24) the same merge is done in the 2SF memory layout instead: each
+// member's `u8 data[dataSize]` is copied to its own `u32 loadAddress`, deepest first, so the song's
+// two-byte patch lands on the library's ARM7 image. `initialPc`/`initialSp` are 0 (a 2SF program has
+// no entry-point fields and this project does not emulate the ARM7), and the overlay that says WHICH
+// song the file plays is carried out separately, because two bytes in a 20 MB image are not a
+// decodable header:
 struct Program {
   std::uint32_t initialPc = 0;
   std::uint32_t initialSp = 0;
   std::uint32_t loadVma = 0;
   std::uint32_t endVma = 0;
   std::vector<std::uint8_t> image;
+
+  // 2SF ONLY: the SONG member's own overlay — the bytes that were patched into the image — and the
+  // address they were patched at. For every .mini2sf in the three DS fixture sets this is address
+  // 0x000D0FC0 and two bytes: the u16 SDAT sequence id (little-endian). Empty for a PSF1 program.
+  // The bytes are also present inside `image` at `overlayVma - loadVma`; carrying them separately is
+  // what lets a driver read the song selection without knowing a per-game stub address.
+  std::uint32_t overlayVma = 0;
+  std::vector<std::uint8_t> overlay;
 };
 
 [[nodiscard]] Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst);
@@ -208,6 +287,9 @@ struct Program {
 // the overlay; `image` is the flattened (and, by the caller, possibly rewritten) program text, loaded
 // at `flat.loadVma`. Every `_lib` tag is removed and `_selfcontained=1` added, which is what
 // `psf_selfcontained.py` does on disk and what the player's own loader skips a library for.
+//
+// A 2SF member is refused (Code::UnsupportedVersion): there is no PS-X EXE header to carry, and the
+// NDS round's export target is FF9. The function is PSF1-only by contract, like `serialize`.
 [[nodiscard]] Result<Psf> makeSelfContained(const Psf& song, const Psf& library, const Program& flat,
                                             const std::vector<std::uint8_t>& image);
 

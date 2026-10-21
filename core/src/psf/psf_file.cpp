@@ -314,10 +314,12 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
   }
 
   const std::uint8_t version = fileBytes[3];
-  if (version != kPsf1Version) {
+  const bool nds2sf = version == kNds2sfVersion;
+  if (version != kPsf1Version && !nds2sf) {
     return failResult<Psf>(Code::UnsupportedVersion,
                            "version byte is 0x" + std::to_string(version) +
-                               "; only PSF1 (0x01) is supported (PSF2/SSF/DSF are out of scope)",
+                               "; only PSF1 (0x01, PlayStation) and 2SF (0x24, Nintendo DS) are "
+                               "supported (PSF2/SSF/GSF/SNSF/NCSF are out of scope)",
                            3);
   }
 
@@ -325,10 +327,16 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
   const std::uint32_t programSize = readLe32(fileBytes, 8);
   const std::uint32_t storedCrc = readLe32(fileBytes, 12);
 
-  if (programSize > kMaxProgramSize) {
+  // THE BOUND IS PER VERSION. A PSF1 program is a PS-X EXE image and the spec's limit is the right
+  // ceiling; a 2SF program is a DS ARM7 firmware image whose measured size is up to ~20 MB (the CT DS
+  // library), so it takes kMax2sfProgramSize instead. Keeping the PS1 limit for 0x24 would refuse
+  // every real DS library.
+  const std::uint32_t maxProgramSize = nds2sf ? kMax2sfProgramSize : kMaxProgramSize;
+  if (programSize > maxProgramSize) {
     return failResult<Psf>(Code::CorruptHeader,
-                           "program size " + hexSize(programSize) + " exceeds the PSF spec limit " +
-                               hexSize(kMaxProgramSize),
+                           "program size " + hexSize(programSize) + " exceeds the " +
+                               (nds2sf ? "2SF" : "PSF spec") + " limit " +
+                               hexSize(static_cast<std::size_t>(maxProgramSize)),
                            8);
   }
 
@@ -357,12 +365,40 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
   parsed.value.reserved.assign(reserved.begin(), reserved.end());
   parsed.value.program.assign(program.begin(), program.end());
 
-  auto inflated = inflateAll(program, kMaxProgramSize);
+  auto inflated = inflateAll(program, maxProgramSize);
   if (!inflated.ok()) {
     inflated.error.detail = "while decompressing the program: " + inflated.error.detail;
     return failResult<Psf>(inflated.error.code, inflated.error.detail, 16 + reservedSize);
   }
   parsed.value.exe = std::move(inflated.value);
+
+  // ---- THE 2SF PROGRAM PREFIX (version 0x24) --------------------------------------------------
+  //
+  // `u32 loadAddress, u32 dataSize, data[dataSize]`. The size is validated against the decompressed
+  // program: a program that claims more payload than it carries is corrupt, and one that carries more
+  // than it claims is accepted at its declared size (a later frame of the PSF-family spec could add a
+  // trailer, and refusing that would be a false negative on a readable file).
+  if (nds2sf) {
+    if (parsed.value.exe.size() < kProgramPrefixSize) {
+      return failResult<Psf>(Code::CorruptHeader,
+                             "2SF program is " + hexSize(parsed.value.exe.size()) +
+                                 " bytes, shorter than the 8-byte load-address/data-size prefix",
+                             16 + reservedSize);
+    }
+    const std::span<const std::uint8_t> exeSpan(parsed.value.exe);
+    const std::uint32_t loadAddress = readLe32(exeSpan, 0);
+    const std::uint32_t dataSize = readLe32(exeSpan, 4);
+    if (static_cast<std::uint64_t>(kProgramPrefixSize) + dataSize > parsed.value.exe.size()) {
+      return failResult<Psf>(Code::CorruptHeader,
+                             "2SF program declares " + hexSize(dataSize) + " payload bytes after its "
+                             "8-byte prefix but the decompressed program is " +
+                                 hexSize(parsed.value.exe.size()),
+                             16 + reservedSize);
+    }
+    parsed.value.isNds2sf = true;
+    parsed.value.psfLoadAddress = loadAddress;
+    parsed.value.psfDataSize = dataSize;
+  }
 
   const auto tail = fileBytes.subspan(kHeaderSize + reservedSize + programSize);
   parsed.value.tagSection.assign(tail.begin(), tail.end());
@@ -400,6 +436,21 @@ Result<Psf> parseFile(const std::filesystem::path& path) {
 // ---------------------------------------------------------------------------
 
 Result<std::vector<std::uint8_t>> serialize(const Psf& psf, const WriteOptions& options) {
+  // PSF1-ONLY ON THE WAY OUT. Writing a 2SF would need the version byte preserved and the original
+  // program's `u32 loadAddress, u32 dataSize` prefix re-emitted around the payload; this build reads
+  // DS sets and exports them to the PlayStation (FF9) target, so there is no caller and no test for a
+  // 2SF writer. Refusing with a code beats writing a file whose version byte and body disagree.
+  // A DEFAULT-CONSTRUCTED Psf HAS `header.version == 0`, and callers that BUILD a container (the tests and
+  // the tag-override paths) rely on `serialize` stamping PSF1 into it. Version 0 is therefore read as "a
+  // PSF1 to be stamped", not as a family to refuse; any explicit other version (0x24 and everything else)
+  // is refused by name, because a 2SF body written under a PSF1 byte would be an unplayable file.
+  const std::uint8_t version = psf.header.version == 0 ? kPsf1Version : psf.header.version;
+  if (version != kPsf1Version) {
+    return failResult<std::vector<std::uint8_t>>(
+        Code::UnsupportedVersion,
+        "writing a PSF-family version " + hex32(version) +
+            " container is not implemented; this build writes PSF1 (0x01) only");
+  }
   std::vector<std::uint8_t> program;
   const bool mayPreserve = options.preserveOriginalProgram && !psf.program.empty();
 
@@ -424,7 +475,7 @@ Result<std::vector<std::uint8_t>> serialize(const Psf& psf, const WriteOptions& 
   out.push_back('P');
   out.push_back('S');
   out.push_back('F');
-  out.push_back(kPsf1Version);
+  out.push_back(version);
   appendLe32(out, static_cast<std::uint32_t>(psf.reserved.size()));
   appendLe32(out, static_cast<std::uint32_t>(program.size()));
   // Always recompute: the checksum is defined over the compressed bytes actually written.
@@ -615,14 +666,24 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
     }
     auto sub = loadChainRec(libPath, maxDepth, depth + 1, options);
     if (!sub.ok()) return failResult<std::vector<Psf>>(sub.error.code, sub.error.detail);
-    for (auto& member : sub.value) chain.push_back(std::move(member));
+    for (auto& member : sub.value) {
+      // EVERY MEMBER THE RECURSION BROUGHT IN IS A LIBRARY TO US, even though it was `self` in its own
+      // call. The flag is what lets `flatten` find the SONG member's 2SF overlay when the chain has
+      // more than one level (a library that itself names a library).
+      member.isSongMember = false;
+      chain.push_back(std::move(member));
+    }
     if (!selfPlaced) {
+      self.isSongMember = true;
       chain.push_back(self);
       selfPlaced = true;
     }
   }
 
-  if (!selfPlaced) chain.push_back(std::move(self));
+  if (!selfPlaced) {
+    self.isSongMember = true;
+    chain.push_back(std::move(self));
+  }
   return Result<std::vector<Psf>>{std::move(chain), Error{}};
 }
 
@@ -646,10 +707,105 @@ Result<std::vector<Psf>> loadChainAllowMissingLibraries(const std::filesystem::p
   return loadChainRec(ec ? psfPath : absPath, maxDepth, 0, options);
 }
 
+namespace {
+
+// THE 2SF MERGE (version 0x24). Every member contributes `data[dataSize]` at its own `loadAddress`,
+// deepest first; the song's tiny overlay is therefore applied last and wins. VGMTrans's `overlay()`
+// in `PSFLoader.cpp` is this exact algorithm, including "extend the image with zeros when an overlay
+// lands outside it".
+//
+// A 2SF member's program is `u32 loadAddress, u32 dataSize, data[dataSize]`; `parse()` has already
+// validated the prefix and the declared size, so this only has to bound the RESULT (a crafted chain
+// could otherwise ask for a multi-gigabyte image through a huge load address).
+Result<Program> flatten2sf(const std::vector<Psf>& chain) {
+  struct Part {
+    std::uint32_t address = 0;
+    std::span<const std::uint8_t> data{};
+  };
+  std::vector<Part> parts;
+  parts.reserve(chain.size());
+  std::uint64_t start = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t end = 0;
+  for (const Psf& member : chain) {
+    if (!member.isNds2sf) {
+      return failResult<Program>(Code::UnsupportedVersion,
+                                 "the chain mixes a PSF1 member with 2SF members; a 2SF chain must be "
+                                 "2SF throughout");
+    }
+    if (static_cast<std::uint64_t>(kProgramPrefixSize) + member.psfDataSize > member.exe.size()) {
+      return failResult<Program>(Code::CorruptHeader,
+                                 "a 2SF member declares " + hexSize(member.psfDataSize) +
+                                     " payload bytes after its 8-byte prefix but carries " +
+                                     hexSize(member.exe.size()) + " bytes of program");
+    }
+    const std::span<const std::uint8_t> data = member.overlayData();
+    if (data.empty()) continue;  // an empty program contributes nothing
+    start = std::min(start, static_cast<std::uint64_t>(member.psfLoadAddress));
+    end = std::max(end, static_cast<std::uint64_t>(member.psfLoadAddress) + data.size());
+    parts.push_back(Part{member.psfLoadAddress, data});
+  }
+  if (parts.empty()) {
+    return failResult<Program>(Code::CorruptHeader, "every 2SF member of the chain carries an empty program");
+  }
+  if (end <= start) {
+    return failResult<Program>(Code::CorruptHeader, "2SF flattened image would be empty");
+  }
+  if (end - start > kMax2sfImageSize) {
+    return failResult<Program>(Code::CorruptHeader,
+                               "2SF flattened image would span " + hexSize(static_cast<std::size_t>(end - start)) +
+                                   " bytes (0x" + hex32(static_cast<std::uint32_t>(start)) + "..0x" +
+                                   hex32(static_cast<std::uint32_t>(end)) + "), beyond the 128 MB a 2SF chain "
+                                   "can address");
+  }
+
+  Program program;
+  program.loadVma = static_cast<std::uint32_t>(start);
+  program.endVma = static_cast<std::uint32_t>(end);
+  program.image.assign(static_cast<std::size_t>(end - start), 0);
+  for (const Part& part : parts) {
+    std::copy(part.data.begin(), part.data.end(),
+              program.image.begin() + static_cast<std::ptrdiff_t>(part.address - program.loadVma));
+  }
+
+  // THE SONG SELECTION, carried separately because it is two bytes inside a 20 MB image. `loadChain`
+  // marks the file the user opened; a hand-built vector (tests) has no marker, so the shallowest
+  // member carrying an overlay is used instead — which for the two-member [library, song] shape the
+  // DS sets have is the same answer.
+  const Psf* song = nullptr;
+  for (const Psf& member : chain) {
+    if (member.isSongMember) song = &member;
+  }
+  if (song == nullptr) {
+    for (const Psf& member : chain) {
+      if (!member.overlayData().empty()) song = &member;
+    }
+  }
+  if (song != nullptr) {
+    program.overlayVma = song->psfLoadAddress;
+    const auto overlay = song->overlayData();
+    program.overlay.assign(overlay.begin(), overlay.end());
+  }
+  return Result<Program>{std::move(program), Error{}};
+}
+
+}  // namespace
+
 Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {
   if (chainDeepestFirst.empty()) {
     return failResult<Program>(Code::CorruptHeader, "empty `_lib` chain");
   }
+
+  // A chain is ONE format: a 2SF song cannot overlay a PS-X EXE, and a PSF1 song cannot overlay an
+  // ARM7 firmware image. Checked here rather than failing later inside a decoder with a vague message.
+  const bool nds2sf = chainDeepestFirst.front().isNds2sf;
+  for (const Psf& member : chainDeepestFirst) {
+    if (member.isNds2sf != nds2sf) {
+      return failResult<Program>(Code::UnsupportedVersion,
+                                 "the `_lib` chain mixes PSF1 and 2SF members, so it does not describe one "
+                                 "program image");
+    }
+  }
+  if (nds2sf) return flatten2sf(chainDeepestFirst);
 
   std::vector<PsxExe> exes;
   exes.reserve(chainDeepestFirst.size());
@@ -714,6 +870,17 @@ Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {
 
 Result<Psf> makeSelfContained(const Psf& song, const Psf& library, const Program& flat,
                              const std::vector<std::uint8_t>& image) {
+  // A 2SF member has no PS-X EXE header to carry, and this build exports DS songs to the PlayStation
+  // target (FF9), not back into a DS container.
+  // A version of 0 is a default-constructed Psf (the tests and tag-override callers build one); it is
+  // stamped PSF1 by `serialize`, so it is a PSF1 member here too.
+  const auto isPsf1Version = [](std::uint8_t version) {
+    return version == 0 || version == kPsf1Version;
+  };
+  if (!isPsf1Version(song.header.version) || !isPsf1Version(library.header.version)) {
+    return failResult<Psf>(Code::UnsupportedVersion,
+                           "makeSelfContained is PSF1-only: a 2SF member has no PS-X EXE header");
+  }
   // The PS-X EXE header is 0x800 bytes before the text. `psf::kHeaderSize` is NOT this: it is the
   // 16-byte PSF *container* header, and confusing the two patched 0x800 bytes early once already.
   constexpr std::size_t kPsxExeHeaderSize = 0x800;
