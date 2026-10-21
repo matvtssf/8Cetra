@@ -1869,23 +1869,26 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
   }
 }
 
-// THE PWM DUTY LFO, WRITTEN INTO SOUND RAM. The measured law (docs/94 section 6): the CT driver rewrites
-// the pulse's 64-sample loop every ~13 emulated frames, with duty sweeping 0.516..0.984 -- a ~1.15 Hz LFO.
-// The bank precomputed 33 frames from duty 0.50 to 0.99; this picks one per step and copies the four loop
-// blocks (the attack block stays silent). Writing only the loop means the voice keeps its phase, pitch and
-// envelope: the sample's start block is unchanged, so nothing retriggers.
+// THE PWM DUTY LFO, WRITTEN INTO SOUND RAM. The law is the MEASURED one and lives on the bank's PwmPulse:
+// a triangle, one step per emulated frame, period 19.716 frames (3.048 Hz), duty 33/64..63/64. It was
+// re-derived 2026-10-20 from a dense per-frame Mesen trace of "313 World Revolution" (15,116 polls over 3,753
+// frames): the driver rewrites the resident payload EVERY frame, and the old 1.15 Hz sine was an alias of
+// that staircase through a ~13-frame poll (see AkaoBank::PwmPulse). The bank precomputed the driver's 31
+// duty frames; this picks the one nearest the law's duty and copies the four loop blocks (the attack block
+// stays silent). Writing only the loop means the voice keeps its phase, pitch and envelope: the sample's
+// start block is unchanged, so nothing retriggers.
 void Player::applyPwmFrame(std::uint64_t elapsedFrames) noexcept {
   if (!pwmPulse_.has_value() || pwmPulse_->frames.empty()) return;
   const AkaoBank::PwmPulse& pwm = *pwmPulse_;
   const std::vector<std::vector<std::uint8_t>>& frames = pwm.frames;
   const double seconds = static_cast<double>(elapsedFrames) / static_cast<double>(sampleRate_);
-  const double phase = 2.0 * 3.14159265358979323846 * pwm.lfoHz * seconds;
-  const double duty = 0.5 + 0.49 * (0.5 + 0.5 * std::sin(phase));
-  const double span = 0.99 - 0.50;
-  const double normalised = (std::clamp(duty, 0.50, 0.99) - 0.50) / span;
+  const double duty = pwm.dutyAt(seconds);
+  const double span = pwm.dutyMax - pwm.dutyMin;
+  const double normalised = span > 0.0 ? (std::clamp(duty, pwm.dutyMin, pwm.dutyMax) - pwm.dutyMin) / span
+                                       : 0.0;
   const std::size_t index = static_cast<std::size_t>(
       std::llround(normalised * static_cast<double>(frames.size() - 1)));
-  const std::vector<std::uint8_t>& frame = frames[index];
+  const std::vector<std::uint8_t>& frame = frames[std::min(index, frames.size() - 1)];
   const std::size_t loopBytes = frame.size() > pwm.attackBytes ? frame.size() - pwm.attackBytes : 0;
   if (loopBytes == 0) return;
   chip_.ram.writeBlock(pwm.loopAddress / 16u, frame.data() + pwm.attackBytes, loopBytes);
@@ -2711,6 +2714,13 @@ void Player::apply(const Cue& cue) noexcept {
           // jumps to SPU address 0 — silent RAM. That is heard as "the sample does not loop and cuts
           // off almost immediately", and it is exactly what was reported.
           voice.loop.repeatAddress = art.spuLoop / 16u;
+          // A CHRONO TRIGGER PERCUSSION ROW OWNS ITS NOTE'S PAN. The driver's percussion table entry is
+          // `[SRCN, key, pan]` and the driver writes that pan into the voice's pan shadow as it loads the
+          // drum, i.e. over the track's pan and for that note only. Putting it on the row (rather than
+          // emitting `0xAA Pan` from the sequence) keeps the next melodic note on the track's own pan, and
+          // it is the only form in which the `.spc` and cartridge banks can state it identically. -1 means
+          // the entry's pan byte asked to leave the pan alone (bit 7 set).
+          if (art.percussionPan >= 0) pan = art.percussionPan;
         } else {
           const PreviewInstrument& inst =
               instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];

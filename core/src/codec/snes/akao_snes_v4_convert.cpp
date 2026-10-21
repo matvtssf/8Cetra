@@ -167,6 +167,55 @@ std::uint8_t volumeToFf7(std::uint8_t ff6Volume) noexcept { return ff6Volume & 0
 // 7-bit as well.
 std::uint8_t panToFf7(std::uint8_t ff6Pan) noexcept { return ff6Pan & 0x7F; }
 
+// --- THE NOISE GENERATOR: S-DSP `FLG.NCK` -> PSX `SPUCNT` noise clock --------------------------------
+//
+// THE DEFECT THIS FIXES, in the user's words: "Noise generators aren't engaging properly on imported
+// music/sound effects." The V4 converter DROPPED `$CF NoiseFreq` / `$D0 NoiseOn` / `$D1 NoiseOff` with the
+// comment "FF6's noise generator has no FF7 equivalent", which was wrong: the player's chip has a noise
+// generator (a shared LFSR, `akseq/chip/spu_noise.h`), the FF7 model has `0xAC NoiseClock` / `0xC4 NoiseOn` /
+// `0xC5 NoiseOff`, and the sibling V3 (FF5) converter has emitted them for years
+// (`akako_snes_v3_convert.cpp`: `$DD` -> `0xAC a & 0x3F`, `$DE` -> `0xC4`, `$DF` -> `0xC5`).
+//
+// THE OPERAND IS THE S-DSP NOISE CLOCK. FF6's handler (`docs/49` section 4: `$14CB`, "a & $1F -> dp $62/$63")
+// and VGMTrans' `EVENT_NOISE_FREQ` ("newNCK = readByte() & 0x1f") agree: the operand's low five bits are
+// FLG bits 0..4, and the hardware's step rate at clock `nck` is 32000 Hz / CounterRate[nck] (ares'
+// `DSP::CounterRate`, whose values reproduce SnesLab's measured table: NCK 0x1F = 32 kHz, 0x1F-1 = 16 kHz,
+// ... 0x0F = 400 Hz, 0x01 = 15.6 Hz).
+//
+// THE TARGET'S LAW is `chip/spu_noise.h`'s `stepRateHz() = 44100 * 2^((clock >> 2) - 15)`: only SIXTEEN real
+// rates (the low two clock bits are a fractional counter), 44100 Hz down to 1.35 Hz. So the best a mapping
+// can do is the nearest clock, and THE ERROR IS COUNTED in cents rather than hidden - Rule V-1's rule.
+constexpr std::array<std::uint16_t, 32> kSnesNoiseSamplesPerStep = {
+    0,    2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256,
+    192,  160,  128,  96,   80,   64,  48,  40,  32,  24,  20,
+    16,   12,   10,   8,    6,    5,   4,   3,   2,   1};
+constexpr double kPsxNoiseTopHz = 44100.0;  // chip::spu::kSpuNativeRate
+
+// One S-DSP NCK (already masked to 5 bits) as the nearest PSX noise clock. `nck == 0` is the hardware's
+// "the LFSR never steps" setting; the target has no off, so it takes the slowest clock and says so.
+//
+// THE TARGET'S RATE GRID IS THE `clock >> 2` FIELD ONLY: the low two bits are a fractional counter, so the
+// sixteen achievable rates are 44100 * 2^(q - 15) Hz for q = 0..15. The mapping therefore rounds in CENTS
+// (one clock unit is 300 cents, but only every fourth unit changes the rate), not in raw clock units: a
+// rounded clock of 58 would silently select q = 14 (22050 Hz) where 44100 Hz is the nearer rate.
+int snesNoiseClockToPsx(std::uint8_t nck, double* errorCents) noexcept {
+  const std::uint16_t divider = kSnesNoiseSamplesPerStep[nck & 0x1Fu];
+  const double sourceHz = divider == 0 ? 0.0 : 32000.0 / static_cast<double>(divider);
+  int quarter = 0;  // the clock's `>> 2` field: one step is one octave
+  if (sourceHz > 0.0) {
+    const double ideal = 15.0 + std::log2(sourceHz / kPsxNoiseTopHz);
+    quarter = static_cast<int>(std::lround(ideal));
+    quarter = std::clamp(quarter, 0, 15);
+  }
+  const int clock = quarter * 4;
+  const double targetHz =
+      kPsxNoiseTopHz * std::pow(2.0, static_cast<double>(clock >> 2) - 15.0);
+  if (errorCents != nullptr) {
+    *errorCents = (sourceHz > 0.0 && targetHz > 0.0) ? 1200.0 * std::log2(targetHz / sourceHz) : 0.0;
+  }
+  return clock;
+}
+
 // --- FF6's LFO amplitude -> FF7's depth, MEASURED ---------------------------------------------
 //
 // The measurement is in the header's LFO block and docs/82 section 3: FF6's `$C9` operand 3 (masked to
@@ -431,6 +480,13 @@ int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept {
   // model's tick domain IS the FF6 tick domain, so the conversion is the identity here.
   const double seconds = static_cast<double>(delayTicks) / kFf6DelayTickHz;
   return static_cast<int>(std::lround(seconds * targetTickHz));
+}
+
+// --- the noise generator ---------------------------------------------------------------------
+
+int ff6NoiseClockForSnesNck(int nck) noexcept {
+  double unused = 0.0;
+  return snesNoiseClockToPsx(static_cast<std::uint8_t>(nck & 0x1F), &unused);
 }
 
 // --- the tempo law ---------------------------------------------------------------------------
@@ -722,8 +778,10 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   seq.diagnostics.push_back(
       variant == Ff6Variant::ChronoTrigger
           ? "source driver: Chrono Trigger's modified AKAO SNES V4 (CT command lengths at ARAM $15CC, "
-            "CT meanings for $F9..$FD, timer 0 $2A with the +20/256 tempo scale); the LFO laws are the "
-            "shared V4 ones this project measured on FF6's driver and are NOT re-measured for CT"
+            "CT meanings for $F9..$FD, timer 0 $2A with the +20/256 tempo scale); its `$C9`/`$CB` LFO rate "
+            "and depth routines are FF6's CODE (measured: CT ARAM $18DE/$1908 vs FF6 $133C/$1366 differ only "
+            "in scratch cells $98/$99 -> $9B/$9C and the output pointer $A2 -> $A5), so the FF6-measured law "
+            "applies to CT unchanged; its `$CF`/`$D0`/`$D1` noise commands are the same opcodes as V4's"
           : "source driver: the AKAO SNES V4 (Final Fantasy VI) reference driver");
   seq.tracks.resize(song.tracks.size());
 
@@ -751,6 +809,27 @@ std::size_t adsrSlotEvents = 0;
     build.ff7 = &seq.tracks[t];
     build.octave = kFf6OctaveStartDefault;
     build.echoed = source.echoOn;
+    // ---- CHRONO TRIGGER'S PERCUSSION MODE, AS IT STANDS WHILE THE TRACK STREAM IS WALKED -----------------
+    //
+    // `$FB PercussionOn` / `$FC PercussionOff` switch the note byte's meaning for the REST of the track, so
+    // the state has to be tracked here rather than read from `Ff6Track::percussion` (which is only the value
+    // at the track's END). In percussion mode a note is a DRUM INDEX: the DRIVER's own dispatcher (ARAM
+    // $0507-$0542: `div ya,#14` -> noteIndex, copy to `$a5`, `call $0720`) passes the raw index to the
+    // percussion routine, which replaces it with the table entry's key byte and the S-DSP pitch table turns
+    // THAT into the pitch. The track's transpose/octave are never on that path -- and VGMTrans' CT model's
+    // `noteIndex + 60 - transpose` would also move the note out of the drum kit's own key range, so it is not
+    // copied. The emitted key is `60 + drumIndex`, and the bank row carries the entry's key.
+    bool ctPercussion = false;
+    // The TRACK's transpose state, tracked for two reasons: the driver's percussion path does NOT apply it
+    // (measured at ARAM $0507-$0542: the dispatcher hands the percussion routine the raw note index, and
+    // `call $0720` replaces it with the table entry's key, so the transpose never reaches a drum's pitch),
+    // and when `$FB` opens a percussion section the FF7 stream has to CLEAR whatever transpose the melodic
+    // part before it left in force -- otherwise the Player shifts every drum by it.
+    int ctTranspose = 0;
+    // The program the FF7 stream last emitted for this track, so a percussion program and the melodic
+    // program on either side of a `$FB`/`$FC` pair can be restored without a spurious `0xA1`.
+    int ctEmittedProgram = -1;
+    int ctMelodicProgram = -1;
     if (source.echoOn) {
       build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
     }
@@ -937,6 +1016,36 @@ std::size_t adsrSlotEvents = 0;
         const bool isTie = (note.cls == Ff6NoteClass::Index12) == kFf6Index12IsTie;
         const bool isRest = (note.cls == Ff6NoteClass::Index13) == kFf6Index12IsTie;
         const Kind kind = isRest ? Kind::Rest : (isTie ? Kind::Tie : Kind::Note);
+
+        // ---- CHRONO TRIGGER'S PERCUSSION MODE: THE NOTE IS A DRUM INDEX, NOT A PITCH -----------------
+        //
+        // The user's report: "Drum kits aren't supported correctly, they're blipping." Before this the
+        // notes were kept at their melodic keys (`octave*12 + noteIndex + transpose`) and played through the
+        // track's last program, so a drum hit was the WRONG SAMPLE several octaves away from its own key --
+        // which is exactly what a blip is. While `$FB` is in force the note byte selects a table entry
+        // instead, and VGMTrans' AKAOSNES_V4_CT model is the reference reading of the driver:
+        //
+        //     key     = noteIndex + 60 - transpose         (KEY_BIAS; transpose from `$D9`/`$DA`)
+        //     program = the drum kit's program              (DRUMKIT_PROGRAM in VGMTrans; here the bank's
+        //                                                    reserved range, one row per drum index)
+        //
+        // The bank row reached by that program carries the entry's own pitch (its unityKey is built from
+        // `entry.key`) and its pan, so the note itself needs nothing else: the written duration, the tie and
+        // the rest classes are the driver's own and stay on their normal path below.
+        if (variant == Ff6Variant::ChronoTrigger && ctPercussion && kind == Kind::Note) {
+          const int drumIndex = note.noteIndex;  // 0..11: the only indices a note byte can name
+          const int drumProgram = kFf6CtPercussionProgramBase + drumIndex;
+          if (ctEmittedProgram != drumProgram) {
+            build.pushRaw(0xA1, Category::Control, "ProgramChange",
+                          {static_cast<std::uint8_t>(drumProgram & 0x7F)});
+            ctEmittedProgram = drumProgram;
+          }
+          // KEY_BIAS 60 only; the track's transpose is NOT applied (the driver's percussion dispatcher
+          // hands the routine the raw index -- see the block above).
+          emitNoteLike(build, note.duration, kind, drumIndex + 60, false, tally);
+          tally.bump("a CT percussion-mode note emitted as the kit's PROGRAM 64+drumIndex at key 60+index");
+          continue;
+        }
 
         // ---- FF6's SLUR AND LEGATO, NOW ACTUALLY EMITTED (Rule S-1) --------------------------------
         //
@@ -1206,14 +1315,37 @@ std::size_t adsrSlotEvents = 0;
         case 0xCE:  // PanSlideOff
           tally.bump("$CE pan slide off dropped: FF7 has no matching command");
           break;
-        case 0xCF:  // NoiseFreq
-          tally.bump("$CF noise frequency dropped: FF6's noise generator has no FF7 equivalent");
+        case 0xCF: {  // NoiseFreq: the S-DSP FLG noise clock, mapped onto the PSX generator's clock
+          // THE OPERAND IS 5 BITS. `docs/49` section 4: the handler at ARAM $14CB stores `a & $1F` into the
+          // per-half noise shadow (`dp $62`/`$63`), and VGMTrans masks the same way. The FF7 model's `0xAC`
+          // operand is the PSX SPUCNT noise clock (6 bits, 16 real rates) and the Player applies it
+          // chip-wide -- which is a real difference from the S-DSP's two per-half shadows, stated in the
+          // diagnostic rather than glossed over: a song whose two halves asked for different clocks cannot
+          // be represented by one chip register.
+          const std::uint8_t nck = static_cast<std::uint8_t>(a & 0x1F);
+          double errorCents = 0.0;
+          const int clock = snesNoiseClockToPsx(nck, &errorCents);
+          build.pushRaw(0xAC, Category::Control, "NoiseClock", {static_cast<std::uint8_t>(clock)});
+          seq.diagnostics.push_back(
+              "noise at tick " + std::to_string(ev.tick) + ": S-DSP FLG.NCK " + std::to_string(nck) + " (" +
+              std::to_string(nck == 0 ? 0.0 : 32000.0 / kSnesNoiseSamplesPerStep[nck]) +
+              " Hz) -> PSX noise clock " + std::to_string(clock) + " (" +
+              std::to_string(kPsxNoiseTopHz *
+                             std::pow(2.0, static_cast<double>(clock >> 2) - 15.0)) +
+              " Hz), rate error " + std::to_string(static_cast<long long>(errorCents)) +
+              " cents; the PSX clock is chip-wide where the S-DSP keeps one shadow per voice half");
+          tally.bump("$CF noise frequency emitted as FF7's 0xAC NoiseClock through the measured S-DSP->PSX "
+                     "rate law (nearest clock, error counted)");
           break;
+        }
         case 0xD0:  // NoiseOn
-          tally.bump("$D0 noise on dropped: FF6's noise generator has no FF7 equivalent");
+          build.pushRaw(0xC4, Category::Control, "NoiseOn", {});
+          tally.bump("$D0 noise on emitted as FF7's 0xC4 NoiseOn: the chip's noise generator replaces this "
+                     "track's voice sample, which is what the S-DSP NON bit does");
           break;
         case 0xD1:  // NoiseOff
-          tally.bump("$D1 noise off dropped: the corresponding noise was dropped too");
+          build.pushRaw(0xC5, Category::Control, "NoiseOff", {});
+          tally.bump("$D1 noise off emitted as FF7's 0xC5 NoiseOff");
           break;
         case 0xD2:  // PitchModOn
           build.pushRaw(0xC6, Category::Control, "PitchModOn", {});
@@ -1239,10 +1371,22 @@ std::size_t adsrSlotEvents = 0;
           ensureOctave(build, build.octave - 1);
           break;
         case 0xD9:  // TransposeAbs
-          build.pushRaw(0xC0, Category::Control, "Transpose", {a});
+          ctTranspose = static_cast<std::int8_t>(a);
+          if (ctPercussion) {
+            tally.bump("a CT transpose written inside a percussion section is NOT emitted: the driver's "
+                       "percussion path ignores it, and emitting it would detune every drum");
+          } else {
+            build.pushRaw(0xC0, Category::Control, "Transpose", {a});
+          }
           break;
         case 0xDA:  // TransposeRel
-          build.pushRaw(0xC1, Category::Control, "TransposeRel", {a});
+          ctTranspose += static_cast<std::int8_t>(a);
+          if (ctPercussion) {
+            tally.bump("a CT transpose written inside a percussion section is NOT emitted: the driver's "
+                       "percussion path ignores it, and emitting it would detune every drum");
+          } else {
+            build.pushRaw(0xC1, Category::Control, "TransposeRel", {a});
+          }
           break;
         case 0xDB: {  // Tuning: an absolute 16-bit addend on the sounding pitch register
           // THE SCALE IS ESTABLISHED NOW, FROM THE DRIVER'S OWN ARITHMETIC, and the two earlier wrong
@@ -1324,6 +1468,12 @@ std::size_t adsrSlotEvents = 0;
           }
           build.pushRaw(0xA1, Category::Control, "ProgramChange",
                         {static_cast<std::uint8_t>(program & 0x7F)});
+          // THE MELODIC PROGRAM, REMEMBERED FOR THE `$FB`/`$FC` PAIR. A CT percussion section changes the
+          // note's meaning without changing the program, so when the mode switches back the FF7 stream must
+          // re-state the track's melodic program -- a percussion program left in force would put a drum
+          // sample on the next melodic note.
+          ctMelodicProgram = program & 0x7F;
+          ctEmittedProgram = program & 0x7F;
           // ---- AND THE CARTRIDGE'S OWN ENVELOPE FOR THIS SLOT ---------------------------------------
           //
           // THE DEFECT THIS FIXES, in the user's words: "some of the FF6 sample ADSRs are converting, and
@@ -1675,15 +1825,55 @@ std::size_t adsrSlotEvents = 0;
           break;
         case 0xFB:  // FF6: IgnoreMasterVolume. CT: PercussionOn.
           if (variant == Ff6Variant::ChronoTrigger) {
-            tally.bump("a CT $FB PercussionOn: the track's FINAL percussion state marks it as a "
-                       "percussion track, and the percussion table that would re-key its notes is the "
-                       "instrument definition still to be supplied -- so the notes are kept as they are");
+            // ---- CHRONO TRIGGER'S DRUM MODE, from here to the matching `$FC` --------------------------
+            //
+            // The notes that follow are drum indices (see the note branch's percussion block). Two things
+            // have to be closed/opened at the SWITCH, not at the first drum note:
+            //   * a slur or a legato hold the melodic path had open belongs to the melodic part; a drum hit
+            //     is a plain cut note, and leaving the FF7 state open across the kit would retune or hold
+            //     drum voices.
+            //   * no program change is emitted here: the first percussion note states the drum program it
+            //     needs, and the mode may contain no note at all.
+            ctPercussion = true;
+            // THE MELODIC TRANSPOSE IS CLEARED FOR THE DRUMS. A `$D9`/`$DA` before the switch is in force on
+            // the FF7 track; the driver's percussion path ignores it, so leaving it would detune the kit.
+            if (ctTranspose != 0) {
+              build.pushRaw(0xC0, Category::Control, "Transpose", {0});
+              tally.bump("a CT percussion section clears the track's transpose (the driver's drum path "
+                         "ignores it)");
+            }
+            if (build.slurEmitted) {
+              build.pushRaw(0xCD, Category::Control, "SlurOff", {});
+              build.slurEmitted = false;
+            }
+            if (build.legatoEmitted) {
+              build.pushRaw(0xD1, Category::Control, "LegatoOff", {});
+              build.legatoEmitted = false;
+            }
+            tally.bump("a CT $FB PercussionOn: the notes that follow are re-keyed through the driver's "
+                       "percussion table (program 64+drum index, key 60+index, the kit row's own pitch and "
+                       "pan)");
           } else {
             tally.bump("$FB ignore master volume dropped");
           }
           break;
         case 0xFC:  // FF6: CpuControlledJump (the walk already stopped there). CT: PercussionOff.
           if (variant == Ff6Variant::ChronoTrigger) {
+            ctPercussion = false;
+            // Restore the track's transpose for the melodic notes: the value may have been changed inside
+            // the percussion section (where it was not emitted).
+            if (ctTranspose != 0) {
+              build.pushRaw(0xC0, Category::Control, "Transpose",
+                            {static_cast<std::uint8_t>(ctTranspose & 0xFF)});
+            }
+            // Restore the melodic program if a drum program is the one in force: the driver never changed
+            // its SRCN, so the notes after `$FC` play the track's own program again.
+            if (ctEmittedProgram >= kFf6CtPercussionProgramBase && ctMelodicProgram >= 0 &&
+                ctEmittedProgram != ctMelodicProgram) {
+              build.pushRaw(0xA1, Category::Control, "ProgramChange",
+                            {static_cast<std::uint8_t>(ctMelodicProgram & 0x7F)});
+              ctEmittedProgram = ctMelodicProgram;
+            }
             tally.bump("a CT $FC PercussionOff: the track returns to melodic interpretation");
           } else {
             tally.bump("stopped at an $FC whose destination the game CPU writes: this track's music after "
@@ -1715,15 +1905,17 @@ std::size_t adsrSlotEvents = 0;
     // A RUN THAT REACHES THE END OF THE TRACK IS CLOSED, so the emitted state never dangles. This costs
     // one byte and buys a sequence a reader can walk without carrying slur state into the next track —
     // the same reason every other opened construct here is closed explicitly.
-    // CHRONO TRIGGER'S PERCUSSION MODE. A track whose `$FB`/`$FC` pair leaves percussion ON at the end
-    // is a drum track: its notes are events, not pitches. The model says so through `VoiceKind`, which
-    // is the same statement the NES kick uses. The percussion TABLE -- which sample each note index
-    // selects -- is the instrument definition the user said they would write later, so this round
-    // records the mode and does not invent the mapping.
+    // CHRONO TRIGGER'S PERCUSSION MODE. A track whose `$FB`/`$FC` pair leaves percussion ON at the end is a
+    // drum track. Its notes were RE-KEYED as they were emitted (see the note branch's percussion block): the
+    // program selects the bank's drum row for that index and the key is the driver's KEY_BIAS key, so the
+    // model's `VoiceKind::Percussion` here is a description of the track, not a promise about its notes --
+    // they are already the kit's. A kit row the bank does not hold (the kit's hole indices, or a song whose
+    // .spc/cartridge kit is absent) plays the bank's silent row, which is how the reference model treats a
+    // hole: no drum at that index.
     if (variant == Ff6Variant::ChronoTrigger && source.percussion) {
       build.ff7->voiceKind = VoiceKind::Percussion;
-      tally.bump("a CT track ends in percussion mode: marked VoiceKind::Percussion; its notes are events "
-                 "whose key is not a pitch until the percussion table (instrument definition) exists");
+      tally.bump("a CT track ends in percussion mode: marked VoiceKind::Percussion; its notes were re-keyed "
+                 "through the cartridge/snapshot percussion kit (program 64+index, key 60+index)");
     }
     if (build.slurEmitted) {
       build.pushRaw(0xCD, Category::Control, "SlurOff", {});

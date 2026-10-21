@@ -35,6 +35,7 @@
 #include "akseq/chip/spu_voice.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -65,6 +66,21 @@ struct AkaoArticulation {
   // tom-high/rsnare because every row played at its sample's natural rate instead of the record's. Only
   // `play::buildSongDrumBank` sets this, on the twelve appended kit rows.
   std::int32_t drumUnityKey = -1;
+  // A CHRONO TRIGGER PERCUSSION ROW: the drum index it answers (0..11) and the pan its percussion-table entry
+  // carries, -1 when the entry's pan byte is "leave the track's pan alone" (bit 7 set).
+  //
+  // WHY THE PAN LIVES ON THE ROW RATHER THAN IN THE SEQUENCE. CT's percussion table entry is
+  // `[SRCN, key, pan]` at ARAM $F120 (docs/94 section 7, VGMTrans' AkaoSnesDrumKitRgn). The driver writes the
+  // entry's pan into the voice's pan shadow as it loads the drum, i.e. PER NOTE and over the track's pan -- so
+  // a `0xAA Pan` emitted from the sequence would be the wrong owner: the next melodic note would keep the
+  // drum's pan. The Player therefore reads it from the row it is about to key (percussionPan >= 0 wins over
+  // the track's pan for that note only), which is also the only place a `.spc` and a cartridge bank can
+  // state it identically (see AkaoBank::percussionRows).
+  std::int16_t percussionPan = -1;
+  // The drum index this row answers, or -1 for an ordinary articulation. `Player::resolveProgram` reaches the
+  // row through `programMap[kPercussionProgramBase + index]`; the field is carried so the interface can name
+  // a row "Drum 3" without re-deriving it from the bank's vectors.
+  std::int16_t percussionIndex = -1;
   // THE BYTES THIS SAMPLE OCCUPIES IN ITS SOURCE IMAGE: the BRR size a Super Famicom bank row was read from
   // (0 for samples that did not come from a cartridge/snapshot, e.g. synthesized banks). The player never reads
   // it; the ARAM meter does, and that is the user's rule of 2026-10-19 - an imported SNES song's memory figure
@@ -215,28 +231,91 @@ struct AkaoBank {
 
   // CHRONO TRIGGER'S PWM INSTRUMENT (instrument 16), when this bank is a CT snapshot's.
   //
-  // THE MECHANISM, MEASURED 2026-10-20 with Mesen 2 on the user's rips (docs/94 section 6). CT's driver keeps
-  // a 45-byte BRR sample at ARAM $1DC2 in EVERY snapshot (DIR slot 16; $1DAA in the one rip whose driver image
-  // sits $18 lower). Decoded it is a pulse: a silent attack block and a 64-sample loop whose high run is a
-  // variable number of full-scale samples -- i.e. a pulse-width-modulated square wave. The driver REWRITES that
-  // loop while the music plays: 43 distinct payloads across the 92 files, and "102 Chrono Trigger" captures
-  // duty 0.77 where "102 Chrono Trigger (Looped)" captures 0.48. On "313 World Revolution" Mesen shows voice 4
-  // playing SRCN 16 while the payload changes every ~13 emulated frames, duty sweeping 0.516..0.984.
+  // THE MECHANISM, MEASURED. CT's driver keeps a 45-byte BRR sample at ARAM $1DC2 in EVERY snapshot (DIR slot
+  // 16; $1DAA in the one rip whose driver image sits $18 lower). Decoded it is a pulse: a silent attack block
+  // and a 64-sample loop whose high run is a variable number of full-scale samples -- a pulse-width-modulated
+  // square wave. The driver REWRITES that loop while the music plays.
   //
-  // THE PLAYER SYNTHESISES IT; EXPORTS DO NOT. A snapshot/PSX export keeps the CAPTURED pulse (one duty frame)
-  // as an ordinary sample -- the user's instruction for this round ("stick with the pulse sample on SNES
-  // exportation for now. PSX will use a sample for now"). Only the Player animates the duty, by writing these
-  // precomputed frames into SPU RAM at a fixed step. `frames` are whole PSX-ADPCM block runs (the same block
-  // count as the row), `startAddress` is the row's spuStart, `loopAddress` its spuLoop (block 1: the attack
-  // block is not part of the animation).
+  // THE DUTY LAW, RE-MEASURED 2026-10-20 from a dense per-frame Mesen trace (`scratch/ct/pwm_fine_probe.py`,
+  // 15,116 polls over 3,753 emulated frames of "313 World Revolution", ~4 polls/frame --
+  // `scratch/ct/pwm_fine_313 World Revolution.json`). WHAT THE EARLIER 1.15 Hz SINE WAS: an ALIAS. The
+  // 2026-10-19 capture polled every ~13 emulated frames and saw a four-poll recurrence, which is what a
+  // once-per-frame staircase of period ~19.7 frames looks like through a 13.4-frame strobe. The dense trace
+  // shows the payload is rewritten EVERY EMULATED FRAME (3,735 one-frame intervals; only 12 two-frame gaps),
+  // and:
+  //   * the duty is a TRIANGLE: mean rise 3.06 and fall 3.07 width units per frame, symmetric, no dwell;
+  //   * the width runs 33..63 samples of the 64-sample loop, i.e. duty 33/64 = 0.515625 .. 63/64 = 0.984375
+  //     (31 distinct values, all k/64 -- the driver's own quantisation);
+  //   * the period is 19.7 (mean 19.716; peaks alternate 19/20) emulated frames = 3.048 Hz at 60.0988 Hz;
+  //   * the PCM is exactly two levels (0 and the frame's full scale), so the waveform SHAPE was right and
+  //     only the LFO's shape and rate were wrong.
+  //
+  // THE PLAYER SYNTHESISES IT; EXPORTS DO NOT. A snapshot/PSX export keeps the CAPTURED pulse (one duty
+  // frame) as an ordinary sample -- the user's instruction for this round ("stick with the pulse sample on
+  // SNES exportation for now. PSX will use a sample for now"). Only the Player animates the duty, by writing
+  // these precomputed frames into SPU RAM. `frames` are whole PSX-ADPCM block runs (the same block count as
+  // the row), `startAddress` is the row's spuStart, `loopAddress` its spuLoop (block 1: the attack block is
+  // not part of the animation).
   struct PwmPulse {
     std::uint32_t startAddress = 0;
     std::uint32_t loopAddress = 0;
     std::size_t attackBytes = 0;   // 16 for CT: one silent block before the loop
-    double lfoHz = 1.15;           // measured: ~13 frames per step, ~52-frame period at 60.0988 Hz
-    std::vector<std::vector<std::uint8_t>> frames;  // duty 0.50 .. 0.99, equal length
+    // THE MEASURED DUTY LAW (see the block above): triangle, once-per-frame update, 19.7-frame period.
+    double lfoHz = 3.048;          // 60.0988 / 19.716, measured on the dense "313 World Revolution" trace
+    double updateHz = 60.0988;     // the driver rewrites the payload once per emulated frame
+    double dutyMin = 33.0 / 64.0;  // the narrowest width the driver was measured writing
+    double dutyMax = 63.0 / 64.0;  // the widest
+    std::vector<std::vector<std::uint8_t>> frames;  // duty 33/64 .. 63/64, equal length
+
+    // THE DUTY AT A MOMENT, through the measured law. Quantised to the update rate first: the driver's own
+    // output is a one-step-per-frame staircase, and reproducing that staircase (rather than a continuous
+    // ramp) is what makes the render's duty series match the measured one.
+    [[nodiscard]] double dutyAt(double secondsSinceStart) const noexcept {
+      if (updateHz > 0.0) {
+        // The frame the moment falls in: the driver's rewrite at the START of a frame applies for that
+        // whole frame, so this is a floor, not a rounding.
+        const double quantised = std::floor(secondsSinceStart * updateHz) / updateHz;
+        const double cycles = quantised * lfoHz;
+        const double phase = cycles - std::floor(cycles);  // 0..1
+        const double triangle = phase < 0.5 ? 2.0 * phase : 2.0 * (1.0 - phase);
+        return dutyMin + (dutyMax - dutyMin) * triangle;
+      }
+      return dutyMin;
+    }
   };
   std::optional<PwmPulse> pwmPulse;
+
+  // =============================================================================
+  // CHRONO TRIGGER'S PERCUSSION KIT (the driver's `$FB`/`$FC` drum mode)
+  // =============================================================================
+  //
+  // THE MECHANISM, measured (scratch/ct/drums_probe*.py; docs/94 section 7's recorded next input). While a CT
+  // track is in percussion mode the note byte selects a table entry instead of a pitch. That table is TWELVE
+  // 3-byte entries at ARAM $F120 -- `[SRCN slot, key, pan]` -- because 12 is the largest note index a note
+  // byte can carry (`noteIndex = byte / 14`, and only `< 12` plays a note). An entry whose SRCN is 0 is a HOLE
+  // ("this index has no drum"); VGMTrans' drum kit makes no region for it, so a hole note is silence.
+  //
+  // The kit is PER SONG and runtime state: the .spc rips hold it live, and the CARTRIDGE holds the same
+  // 36-byte records in a song-indexed array (ROM base 0x71871, stride 36, 83 records; 80 of the 82 canonical
+  // snapshots agree byte for byte and the other two are one music-ID swap, see snes_auto_bank.cpp).
+  //
+  // HOW A DRUM REACHES A ROW. The bank appends one articulation per real entry and maps
+  // `programMap[kPercussionProgramBase + drumIndex]` to it; the converter emits `0xA1 ProgramChange` with that
+  // program and the note key `60 + drumIndex` for every percussion-mode note. `pitchFor(60 + k, row)` then
+  // plays the drum at `entry.key` because the row's unityKey was built as
+  // `sampleUnity + 60 - entry.key + k` (VGMTrans' AkaoSnesDrumKitRgn formula, with the k term moved from the
+  // region key into the row so one articulation per drum can carry it). `percussionPan` overrides the track's
+  // pan for that note only.
+  //
+  // THE PROGRAM RANGE IS RESERVED: a CT `$DC` operand is an S-DSP SRCN slot, and the S-DSP has 64 of them, so
+  // 64..127 cannot be a melodic program in this driver.
+  static constexpr std::int32_t kPercussionProgramBase = 64;
+
+  // HOW MANY DRUM ROWS THIS BANK CARRIES, and where they start (the first appended row's articulation index).
+  // The Player does not need them -- it resolves through the rows themselves -- but a report or a check should
+  // be able to say "18 song rows + 12 drum rows" without searching for it.
+  std::size_t percussionRows = 0;
+  std::size_t percussionFirstRow = 0;
 
   // WHETHER `programMap` DESCRIBES ONE SONG OR THE WHOLE BANK -- and the interface needs to know, because it
   // decides what the instrument list is.
@@ -738,6 +817,33 @@ struct Ff4Bank {
 // and it is measured on the cartridges (docs/44 section 9.1; docs/49 section 7), so a `.spc` snapshot's
 // own table is read through the same function rather than a second transcription.
 void snesTuningKeyForWord(std::uint16_t tuningWord, int& unityKey, int& fineCents) noexcept;
+
+// =============================================================================
+// CHRONO TRIGGER'S PERCUSSION KIT, READ THE WAY THE BANK BUILDERS READ IT
+// =============================================================================
+//
+// Public so a check or a report can state a song's kit WITHOUT building a whole bank (a bank build
+// transcodes every one of the song's samples). Both return the 12 entries the corresponding builder appends
+// rows for, in drum-index order; `slot` 0 is the driver's HOLE ("no drum at this index"), which VGMTrans'
+// kit models as no region and which the builders map to one shared silent row. See the percussion block in
+// `snes_auto_bank.cpp` for the measurements: the live table is 12 x 3 bytes at ARAM $F120, and the cartridge
+// carries the same records at ROM 0x71871, 36-byte stride, one record per song index, with one recorded
+// music-ID swap (songs 14/15).
+struct SnesPercussionEntry {
+  std::uint8_t slot = 0;
+  std::uint8_t key = 0;
+  std::uint8_t pan = 0;
+};
+
+// The cartridge route for one V4 header index. `false` with a reason in `detail` when the image does not
+// carry the records at the measured layout (a different or patched dump), or when the song has no plan.
+[[nodiscard]] bool readSnesCtPercussionKitForRomSong(std::span<const std::uint8_t> rom, int songIndex,
+                                                     std::array<SnesPercussionEntry, 12>* entries,
+                                                     std::string* detail = nullptr);
+
+// The snapshot route for one `.spc`: its live 12-entry table at ARAM $F120.
+[[nodiscard]] bool readSnesCtPercussionKitFromAram(std::span<const std::uint8_t> aram,
+                                                   std::array<SnesPercussionEntry, 12>* entries);
 
 // =============================================================================
 // "IMPORT FROM INPUT": ONE SOURCE SAMPLE BROUGHT INTO A TARGET BANK

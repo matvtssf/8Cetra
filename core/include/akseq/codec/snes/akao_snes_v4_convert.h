@@ -319,7 +319,26 @@ inline constexpr double kFf7TuningCentsPerUnit = 6.25;
 [[nodiscard]] double ff6BpmForTempoOperand(int operand, Ff6Variant variant) noexcept;
 [[nodiscard]] std::uint16_t ff6PeriodForTempoOperand(int operand, Ff6Variant variant) noexcept;
 
+// --- the noise generator: S-DSP `FLG.NCK` -> PSX SPUCNT noise clock ----------------------------
+//
+// THE OPERAND of FF6/CT's `$CF NoiseFreq` is the S-DSP's 5-bit noise clock (the handler stores `a & $1F`;
+// VGMTrans masks the same way). The two chips clock their noise LFSRs by different laws: the S-DSP at
+// `32000 / CounterRate[nck]` Hz (ares' `DSP::CounterRate`, which reproduces SnesLab's measured table: NCK 31
+// = 32 kHz, 15 = 400 Hz, 1 = 15.6 Hz), the PSX at `44100 * 2^((clock >> 2) - 15)` Hz with only SIXTEEN real
+// rates (`chip/spu_noise.h`). This is the nearest-clock mapping, which is the best the target's grid can do;
+// the converter reports the residual in cents. `nck` is masked to 5 bits; 0 (the S-DSP's "the LFSR never
+// steps" setting) takes the slowest target clock because the target has no off.
+[[nodiscard]] int ff6NoiseClockForSnesNck(int nck) noexcept;
+
 // --- options ---------------------------------------------------------------------------------
+
+// CHRONO TRIGGER'S PERCUSSION PROGRAM RANGE. A CT track in percussion mode (`$FB`/`$FC`) plays drum indices,
+// not pitches: the note byte's low part selects one of TWELVE entries in the driver's `[SRCN, key, pan]` table
+// at ARAM $F120. The imported bank appends one articulation per drum and reaches it through this reserved
+// program range, so the converter emits `0xA1 ProgramChange (base + drumIndex)` for such notes and the note
+// key `60 + drumIndex` (VGMTrans' AKAOSNES_V4_CT model: `noteIndex + KEY_BIAS - transpose`). The range cannot
+// collide with a melodic program: a CT `$DC` operand is an S-DSP SRCN slot and the S-DSP has 64 of them.
+inline constexpr std::int32_t kFf6CtPercussionProgramBase = 64;
 
 struct Ff6ConvertOptions {
   // FF6 sample number -> FF7 program, from the mapping modal. FF6 writes the operand STRAIGHT INTO SRCN,

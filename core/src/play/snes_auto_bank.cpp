@@ -421,6 +421,252 @@ SnesTranscodedSample transcodeSnesBrrSample(const BrrStream& decoded, bool isLoo
 }
 
 // =============================================================================
+// CHRONO TRIGGER'S PERCUSSION TABLE AND THE KIT ROWS THE BANKS APPEND
+// =============================================================================
+//
+// THE USER'S REPORT THIS ANSWERS: "Drum kits aren't supported correctly, they're blipping." Before this, a
+// CT percussion track's notes were kept at their melodic keys and played through the track's last program, so
+// every drum hit was the WRONG SAMPLE at the WRONG PITCH -- the pitch was the melodic octave*12+note, up to
+// several octaves away from the drum's own key, which is what turns a drum into a blip.
+//
+// WHAT A PERCUSSION NOTE IS, measured. While a track is in percussion mode (the driver's `$FB`/`$FC` switch)
+// the note byte's low part is an INDEX into the driver's percussion table, not a pitch:
+//
+//     noteIndex = byte / 14        (only indices 0..11 play a note; 12/13 are the tie/rest classes)
+//
+// and the table is TWELVE 3-byte entries at ARAM $F120 -- `[SRCN slot, key, pan]` -- because 12 is the largest
+// index a note byte can carry. VGMTrans' AkaoSnesDrumKitRgn is the reference reading of the same structure:
+// its region for index i has key range i+KEY_BIAS (60), sampNum = entry.srcn, unityKey =
+// (sample unity key + 60) - entry.key + i, and the entry's pan when that byte's bit 7 is clear. An entry whose
+// SRCN is 0 is a HOLE ("no drum at this index"): VGMTrans makes no region for it, so a hole note is silence.
+// That is the model implemented here.
+//
+// MEASUREMENTS THAT PIN IT (scratch/ct/drums_probe*.py, scratch/ct/drum_scan.cpp):
+//   * 43 distinct non-empty tables over the 92 rips; 186 valid entries; holes are common (102's table has
+//     three entries at indices 0, 2 and 7). A table read that STOPPED at the first zero would give 102 ONE
+//     drum instead of three.
+//   * THE CARTRIDGE HOLDS THE SAME TABLES: 36-byte records at ROM 0x71871, stride 36, songs 0..82 (83
+//     records). 46 of the 92 rips' 36-byte tables appear verbatim in the cartridge, and for every one of the
+//     82 matched songs the cartridge record equals the canonical snapshot's $F120 table byte for byte --
+//     80/82 exactly, the other two being ONE swap explained below. The 42-byte/14-entry reading does not
+//     align (the live table's last 6 bytes are uninitialized RAM left over from whatever was there before).
+//   * 41 of the 82 songs have drums; 18,659 percussion notes in total, and ZERO of them hit a hole when the
+//     correct record is used (scratch/ct/drum_scan.cpp). The silent hole row below is therefore insurance
+//     against a patched image, not something the game's own patterns need.
+//
+// THE ONE MUSIC-ID SWAP, measured. The cartridge array is ordered by the GAME's music-ID order, which equals
+// the V4 header-scan order for every song except Morning Sunlight (header 14) and Robo's Theme (header 15):
+// record 14 is Robo's Theme's five-drum kit and record 15 is empty, while header 15 is Robo's Theme. The
+// snapshots settle it: 209 Robo's Theme.spc's live table IS record 14, and its 299 percussion notes use
+// exactly the indices record 14 fills {0,2,4,5,7} while every one of them would be a hole in record 15. The
+// SLOT SET is the second proof and the runtime gate: a song's kit can only name SRCN slots the song's own
+// loader loaded, and record 14's slots {36,37,38} are NOT in song 14's plan (which stops at 34), so song 14
+// cannot own it. With the swap applied, the cartridge and the snapshots agree 82/82.
+//
+// HOW THE KIT REACHES THE PLAYER. One articulation per real entry, identical on both routes, reached by the
+// reserved program range `AkaoBank::kPercussionProgramBase + drumIndex` (64..75; a CT `$DC` operand is a
+// 6-bit S-DSP SRCN slot, so 64+ cannot be a melodic program in this driver). The converter emits that program
+// and note key 60+index for percussion-mode notes; the row's unityKey carries the entry's key so the drum
+// sounds at the pitch the cartridge asks for, and `percussionPan` carries the entry's pan for that note only.
+// Because both routes append the same rows in the same order, the song-24 ROM/.spc bank parity check stays a
+// row-for-row equality (tests/ct_snes.cpp section F).
+constexpr std::size_t kCtDrumCount = 12;
+// The converter's and the bank's program ranges are ONE contract: the converter emits `ProgramChange
+// kFf6CtPercussionProgramBase + drumIndex`, the bank maps that program to its drum row. Coupled here so the
+// two constants cannot drift apart silently (both headers are reachable from this translation unit).
+static_assert(akseq::play::AkaoBank::kPercussionProgramBase ==
+                  akseq::codec::snes::kFf6CtPercussionProgramBase,
+              "the converter's percussion program range and the bank's must be the same range");
+// The cartridge record array, measured: base 0x71871, 36-byte stride, one record per song index 0..82.
+constexpr std::uint32_t kCtDrumRecordRomBase = 0x71871;
+constexpr std::uint32_t kCtDrumRecordStride = 36;
+constexpr std::size_t kCtDrumRecordSongs = 83;
+// The whole-array structural floor. Measured: 185 valid entries and ZERO out-of-domain entries across the 83
+// records. A floor (not the exact count) keeps a translated or patched dump readable, while a wrong offset
+// (the initial 0x0813E5 driver-relative candidate, for example) fails immediately: it contains no such run.
+constexpr std::size_t kCtDrumRecordMinValidEntries = 150;
+// The largest SRCN slot the S-DSP offers. VGMTrans caps V4's directory walk at 0x3F for the same reason.
+constexpr std::uint8_t kCtDrumMaxSrcn = 0x3F;
+
+struct CtDrumEntry {
+  std::uint8_t srcn = 0;
+  std::uint8_t key = 0;
+  std::uint8_t pan = 0;
+};
+
+struct CtDrumKit {
+  std::array<CtDrumEntry, kCtDrumCount> entries{};
+  [[nodiscard]] bool present(std::size_t index) const noexcept {
+    return index < entries.size() && entries[index].srcn != 0;
+  }
+  [[nodiscard]] std::size_t count() const noexcept {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      if (present(i)) ++n;
+    }
+    return n;
+  }
+};
+
+// The .spc route's kit: the snapshot's live ARAM $F120 table, 12 entries.
+void readCtDrumKitFromAram(std::span<const std::uint8_t> aram, CtDrumKit* out) {
+  static constexpr std::uint32_t kPercussionTableAram = 0xF120;
+  for (std::size_t i = 0; i < kCtDrumCount; ++i) {
+    const std::uint32_t at = kPercussionTableAram + static_cast<std::uint32_t>(i) * 3u;
+    out->entries[i] = at + 3u <= aram.size()
+                          ? CtDrumEntry{aram[at], aram[at + 1u], aram[at + 2u]}
+                          : CtDrumEntry{};
+  }
+}
+
+// Which cartridge record belongs to a V4 header index. Identity except the measured music-ID swap.
+[[nodiscard]] std::size_t ctDrumRecordSongFor(std::size_t songIndex) noexcept {
+  if (songIndex == 14) return 15;  // Morning Sunlight: empty record (no drums)
+  if (songIndex == 15) return 14;  // Robo's Theme: its kit is stored one record earlier
+  return songIndex;
+}
+
+// The whole array's shape, as measured. This is the guard that lets the return of a fixed offset be honest:
+// a wrong base cannot produce 83 well-formed 12-entry records with >=150 in-domain entries.
+[[nodiscard]] bool ctDrumRecordArrayLooksSane(std::span<const std::uint8_t> rom) noexcept {
+  const std::size_t needed =
+      static_cast<std::size_t>(kCtDrumRecordRomBase) + static_cast<std::size_t>(kCtDrumRecordStride) *
+                                                          kCtDrumRecordSongs;
+  if (rom.size() < needed) return false;
+  std::size_t valid = 0;
+  for (std::size_t song = 0; song < kCtDrumRecordSongs; ++song) {
+    const std::uint8_t* record = rom.data() + kCtDrumRecordRomBase + kCtDrumRecordStride * song;
+    for (std::size_t i = 0; i < kCtDrumCount; ++i) {
+      const std::uint8_t srcn = record[3 * i];
+      if (srcn == 0) continue;
+      const std::uint8_t key = record[3 * i + 1];
+      const std::uint8_t pan = record[3 * i + 2];
+      if (srcn > kCtDrumMaxSrcn || key > 0x7F || pan >= 0x80) return false;
+      ++valid;
+    }
+  }
+  return valid >= kCtDrumRecordMinValidEntries;
+}
+
+// The ROM route's kit for one song, gated twice: the array's shape, then the per-song SLOT SET -- a drum
+// record can only name SRCN slots the song's own slot plan loads. `slots` are the plan's slots for this song.
+[[nodiscard]] bool readCtDrumKitFromRom(std::span<const std::uint8_t> rom, std::size_t songIndex,
+                                        const std::vector<std::uint16_t>& slots, CtDrumKit* out,
+                                        std::string* why) {
+  *out = CtDrumKit{};
+  if (!ctDrumRecordArrayLooksSane(rom)) {
+    if (why != nullptr) {
+      *why = "the cartridge's percussion records are not where the measured layout puts them (ROM 0x71871, "
+             "36-byte stride, 83 songs), so no kit is built rather than a wrong one";
+    }
+    return false;
+  }
+  const std::size_t recordSong = ctDrumRecordSongFor(songIndex);
+  if (recordSong >= kCtDrumRecordSongs) return true;  // a placeholder header: no record, no kit
+  const std::uint8_t* record = rom.data() + kCtDrumRecordRomBase + kCtDrumRecordStride * recordSong;
+  for (std::size_t i = 0; i < kCtDrumCount; ++i) {
+    out->entries[i] = CtDrumEntry{record[3 * i], record[3 * i + 1], record[3 * i + 2]};
+  }
+  // THE SLOT GATE. A record that names a slot this song does not load is another song's kit (the measured
+  // 14/15 swap is what put that case on the map), and playing it would be the wrong-sample defect back.
+  for (std::size_t i = 0; i < kCtDrumCount; ++i) {
+    if (!out->present(i)) continue;
+    const std::uint16_t srcn = out->entries[i].srcn;
+    if (std::find(slots.begin(), slots.end(), srcn) == slots.end()) {
+      if (why != nullptr) {
+        *why = "the cartridge record for this song names SRCN slot " + std::to_string(srcn) +
+               " at drum index " + std::to_string(i) + ", which this song's slot plan does not load, so the "
+               "record is another song's kit and no kit is built";
+      }
+      *out = CtDrumKit{};
+      return false;
+    }
+  }
+  return true;
+}
+
+struct CtPercussionAppend {
+  std::size_t rows = 0;
+  std::size_t holes = 0;
+  std::size_t missingSamples = 0;
+  std::size_t firstRow = 0;
+};
+
+// Append one row per real kit entry, plus ONE shared silent row for hole indices, and map
+// `kPercussionProgramBase + index` at every index -- a hole note then plays silence, which is what the
+// reference model says a hole is. Called by BOTH bank builders after the PWM row, so the row order and the
+// program map are the same on both routes.
+CtPercussionAppend appendCtPercussionRows(AkaoBank& bank, std::vector<std::int32_t>& programMap,
+                                          std::uint32_t& cursor, const CtDrumKit& kit) {
+  CtPercussionAppend out;
+  out.firstRow = bank.articulations.size();
+  const auto programSlot = [&](std::int32_t program) -> std::int32_t {
+    if (program < 0 || static_cast<std::size_t>(program) >= programMap.size()) return -1;
+    return programMap[static_cast<std::size_t>(program)];
+  };
+  // The hole row is appended LAZILY, so a kit with no holes costs neither a sample nor a row.
+  std::int32_t silentRow = -1;
+  for (std::size_t k = 0; k < kCtDrumCount; ++k) {
+    if (!kit.present(k)) {
+      ++out.holes;
+      continue;
+    }
+    const CtDrumEntry& entry = kit.entries[k];
+    const std::int32_t source = programSlot(static_cast<std::int32_t>(entry.srcn));
+    if (source < 0 || static_cast<std::size_t>(source) >= bank.articulations.size()) {
+      // The kit names a slot this bank has no row for. Counted rather than played as a wrong sample.
+      ++out.missingSamples;
+      ++out.holes;
+      continue;
+    }
+    AkaoArticulation art = bank.articulations[static_cast<std::size_t>(source)];
+    // THE PITCH, from VGMTrans' AkaoSnesDrumKitRgn::initializePercussionRegion:
+    //   region key = drumIndex + 60,  unityKey = (sample unity + 60) - entry.key + drumIndex
+    // so the note the converter emits (60 + drumIndex) sounds the sample at `entry.key`'s absolute key.
+    art.unityKey = art.unityKey + 60 + static_cast<int>(k) - static_cast<int>(entry.key);
+    art.percussionIndex = static_cast<std::int16_t>(k);
+    art.percussionPan = entry.pan < 0x80 ? static_cast<std::int16_t>(entry.pan & 0x7F) : -1;
+    const std::string sourceName = bank.nameForArticulation(static_cast<std::size_t>(source));
+    bank.articulationNames.push_back("Drum " + std::to_string(k) +
+                                     (sourceName.empty() ? "" : ": " + sourceName));
+    bank.articulations.push_back(art);
+    const std::int32_t row = static_cast<std::int32_t>(bank.articulations.size() - 1);
+    const std::size_t program = static_cast<std::size_t>(AkaoBank::kPercussionProgramBase) + k;
+    if (programMap.size() <= program) programMap.resize(program + 1u, -1);
+    programMap[program] = row;
+    ++out.rows;
+  }
+  if (out.holes > 0 && out.rows > 0) {
+    // ONE silent row for every hole index. One PSX block of silence, looping on itself: a hole note keys
+    // this row and produces nothing, which is how the reference kit models "no drum here".
+    const std::vector<std::int16_t> silence(chip::spu::kSamplesPerBlock, 0);
+    const AdpcmStream encoded = encodeSpuAdpcm(silence, 0);
+    AkaoArticulation art;
+    art.spuStart = cursor;
+    art.spuLoop = cursor;
+    art.adsrFields = ff4AdsrFields();
+    art.adsr = adsrFromFields(art.adsrFields.data());
+    art.unityKey = 60;
+    art.percussionIndex = -1;
+    art.percussionPan = -1;
+    bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+    bank.articulationNames.emplace_back("Percussion hole (no drum)");
+    bank.articulations.push_back(art);
+    silentRow = static_cast<std::int32_t>(bank.articulations.size() - 1);
+    cursor += static_cast<std::uint32_t>(encoded.blocks.size());
+    for (std::size_t k = 0; k < kCtDrumCount; ++k) {
+      if (kit.present(k)) continue;
+      const std::size_t program = static_cast<std::size_t>(AkaoBank::kPercussionProgramBase) + k;
+      if (programMap.size() <= program) programMap.resize(program + 1u, -1);
+      if (programMap[program] < 0) programMap[program] = silentRow;
+    }
+  }
+  bank.percussionRows = out.rows;
+  bank.percussionFirstRow = out.firstRow;
+  return out;
+}
+
+// =============================================================================
 // CHRONO TRIGGER'S RESIDENT PWM PULSE ROW (instrument 16)
 // =============================================================================
 //
@@ -440,10 +686,21 @@ SnesTranscodedSample transcodeSnesBrrSample(const BrrStream& decoded, bool isLoo
 // proves the same resident pulse is behind slot 16) but has no snapshot offset to name. The frames, the row's
 // tuning, envelope, name and stored bytes are identical either way, which is what makes a matched CT song's
 // ROM bank and `.spc` bank agree row for row.
-constexpr std::size_t kCtPwmRateHz = 56000;    // 2 ms loop = 112 samples, exactly four PSX blocks
+//
+// THE FRAME SET AND THE DUTY LAW WERE RE-DERIVED 2026-10-20, from a dense per-frame Mesen trace of
+// "313 World Revolution" (`scratch/ct/pwm_fine_probe.py`: 15,116 polls / 3,753 frames, ~4 polls per frame).
+// The driver rewrites the resident payload EVERY EMULATED FRAME; the width is a TRIANGLE over 33..63 samples
+// of the 64-sample loop (31 distinct k/64 values); the period is 19.716 frames = 3.048 Hz. The previous
+// 33 frames over duty 0.50..0.99 driven by a 1.15 Hz SINE came from a ~13-frame poll whose four-sample
+// recurrence was an ALIAS of this staircase -- so both the frame set (31 frames at the driver's own k/64
+// quantisation) and the law (triangle, once per emulated frame, 3.048 Hz) are the measurement now.
+constexpr std::size_t kCtPwmRateHz = 56000;      // 2 ms loop = 112 samples, exactly four PSX blocks
 constexpr std::size_t kCtPwmAttackSamples = 28;  // one silent PSX block, mirroring the source's block 0
 constexpr std::size_t kCtPwmLoopSamples = 112;
-constexpr std::size_t kCtPwmFrameCount = 33;
+// The measured width range, in 64th-of-loop units: 33..63 inclusive is 31 frames.
+constexpr std::size_t kCtPwmWidthMin = 33;
+constexpr std::size_t kCtPwmWidthMax = 63;
+constexpr std::size_t kCtPwmFrameCount = kCtPwmWidthMax - kCtPwmWidthMin + 1u;
 constexpr std::size_t kCtPwmSourceBrrBytes = 45;  // the driver-resident pulse: one attack + four loop blocks
 constexpr std::int16_t kCtPwmAmplitude = 18000;
 
@@ -460,8 +717,8 @@ CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::ui
   bool framesOk = true;
   std::size_t pwmBlockCount = 0;
   for (std::size_t f = 0; f < kCtPwmFrameCount && framesOk; ++f) {
-    const double duty = 0.5 + 0.49 * static_cast<double>(f) /
-                                  static_cast<double>(kCtPwmFrameCount - 1);
+    // The driver's own duty values: k/64 for k = 33..63.
+    const double duty = static_cast<double>(kCtPwmWidthMin + f) / 64.0;
     const std::size_t high = static_cast<std::size_t>(
         std::llround(static_cast<double>(kCtPwmLoopSamples) * duty));
     for (std::size_t i = 0; i < kCtPwmLoopSamples; ++i) {
@@ -497,12 +754,64 @@ CtPwmPulseRow appendCtPwmPulseRow(AkaoBank& bank, std::uint32_t& cursor, std::ui
   bank.articulationNames.emplace_back("PWM pulse (instrument 16)");
   out.appended = true;
   out.frames = frames.size();
-  bank.pwmPulse = AkaoBank::PwmPulse{cursor, cursor + 16u, 16u, 1.15, std::move(frames)};
+  // THE MEASURED LAW travels with the frames: triangle, one step per emulated frame, 19.716-frame period,
+  // duty 33/64..63/64. Brace-initialised so the rate and range cannot be changed without the frame set.
+  AkaoBank::PwmPulse pulse;
+  pulse.startAddress = cursor;
+  pulse.loopAddress = cursor + 16u;
+  pulse.attackBytes = 16u;
+  pulse.lfoHz = 3.048;            // 60.0988 / 19.716, measured (see the comment above)
+  pulse.updateHz = 60.0988;       // the driver rewrites the payload once per emulated frame
+  pulse.dutyMin = static_cast<double>(kCtPwmWidthMin) / 64.0;
+  pulse.dutyMax = static_cast<double>(kCtPwmWidthMax) / 64.0;
+  pulse.frames = std::move(frames);
+  bank.pwmPulse = std::move(pulse);
   cursor += static_cast<std::uint32_t>(pwmBlockCount);
   return out;
 }
 
 }  // namespace
+
+// CHRONO TRIGGER'S PERCUSSION KIT, read the way the builders read it (see the header's block).
+bool readSnesCtPercussionKitFromAram(std::span<const std::uint8_t> aram,
+                                     std::array<SnesPercussionEntry, 12>* entries) {
+  if (entries == nullptr) return false;
+  CtDrumKit kit;
+  readCtDrumKitFromAram(aram, &kit);
+  for (std::size_t i = 0; i < entries->size(); ++i) {
+    (*entries)[i] = SnesPercussionEntry{kit.entries[i].srcn, kit.entries[i].key, kit.entries[i].pan};
+  }
+  return true;
+}
+
+bool readSnesCtPercussionKitForRomSong(std::span<const std::uint8_t> rom, int songIndex,
+                                       std::array<SnesPercussionEntry, 12>* entries, std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  if (entries == nullptr) return false;
+  entries->fill(SnesPercussionEntry{});
+  if (songIndex < 0) return false;
+  const snes::CtRomSongPlan* plan = snes::ctRomSongPlan(songIndex);
+  if (plan == nullptr || plan->matched == 0) {
+    if (detail != nullptr) *detail = "the song has no matched-snapshot plan, so no kit is known";
+    return false;
+  }
+  const std::span<const snes::CtRomSlotSample> rows(snes::kCtRomSlotSamples);
+  if (plan->firstSlot > rows.size() || plan->slotCount > rows.size() - plan->firstSlot) {
+    if (detail != nullptr) *detail = "the song's slot plan is out of range";
+    return false;
+  }
+  std::vector<std::uint16_t> slots;
+  slots.reserve(plan->slotCount);
+  for (std::size_t i = plan->firstSlot; i < plan->firstSlot + plan->slotCount; ++i) {
+    slots.push_back(rows[i].slot);
+  }
+  CtDrumKit kit;
+  if (!readCtDrumKitFromRom(rom, static_cast<std::size_t>(songIndex), slots, &kit, detail)) return false;
+  for (std::size_t i = 0; i < entries->size(); ++i) {
+    (*entries)[i] = SnesPercussionEntry{kit.entries[i].srcn, kit.entries[i].key, kit.entries[i].pan};
+  }
+  return true;
+}
 
 std::shared_ptr<const AkaoBank> buildSnesAutoBankForImport(std::span<const std::uint8_t> rom,
                                                            std::span<const std::uint8_t> spc,
@@ -946,11 +1255,24 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     if (programMap.size() <= 16u) programMap.resize(17u, -1);
     programMap[16] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
   }
+  // ---- THE PERCUSSION KIT (CT's `$FB`/`$FC` drum mode) -------------------------------------------
+  //
+  // The snapshot's LIVE table at ARAM $F120 is this route's source, exactly as the DIR is the source for the
+  // slot map: it is what the hardware held when the rip was taken. Rows are appended AFTER the PWM row on
+  // both routes so a matched song's cartridge and snapshot banks stay row-for-row identical (section F of
+  // tests/ct_snes.cpp), and the reserved program range comes from AkaoBank::kPercussionProgramBase.
+  CtPercussionAppend drums;
+  CtDrumKit kit;
+  if (probe.variant == snes::Ff6Variant::ChronoTrigger) {
+    readCtDrumKitFromAram(aram, &kit);
+    if (kit.count() > 0) drums = appendCtPercussionRows(bank, programMap, cursor, kit);
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   bank.programMap = std::move(programMap);
   bank.programMapIsPerSong = false;
 
   if (detail != nullptr) {
-    char line[1024];
+    char line[1600];
     std::snprintf(line, sizeof line,
                   "slot bank: %zu articulation(s) for SRCN slot(s) %d..%d, built from the snapshot's own "
                   "DSP sample directory; PROGRAM == SLOT, so the sequence's $DC operand addresses exactly "
@@ -959,12 +1281,15 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
                   "%zu row(s) left at the bank's default because the table has no entry; the loop points "
                   "are the directory's own; %zu row(s) use the user's CT sample names from "
                   "CTSNES/sample_library.json; %zu PWM row(s): instrument 16's driver-resident pulse is row "
-                  "%d with %zu synthesis frame(s) for the Player (exports keep the captured pulse); the "
-                  "ADSR envelope is still the AKAO family default $FF/$E0 (per-program envelopes are "
+                  "%d with %zu synthesis frame(s) for the Player (exports keep the captured pulse); %zu "
+                  "drum row(s) + %zu silent row from the snapshot's live percussion table at ARAM $F120 "
+                  "(PROGRAM 64+drum index, the entry's own key and pan; %zu hole index/indices map there); "
+                  "the ADSR envelope is still the AKAO family default $FF/$E0 (per-program envelopes are "
                   "runtime state)",
                   bank.articulations.size(), pieces.front().slot, pieces.back().slot, tuned,
                   static_cast<unsigned>(tuningAt), untuned, namedRows,
-                  static_cast<std::size_t>(pwmRow ? 1 : 0), pwmRow ? 16 : -1, pwmFrames);
+                  static_cast<std::size_t>(pwmRow ? 1 : 0), pwmRow ? 16 : -1, pwmFrames, drums.rows,
+                  static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes);
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
@@ -1173,11 +1498,32 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
     if (programMap.size() <= 16u) programMap.resize(17u, -1);
     programMap[16] = static_cast<std::int32_t>(bank.articulations.size() - 1u);
   }
+  // ---- THE PERCUSSION KIT (CT's `$FB`/`$FC` drum mode) -------------------------------------------
+  //
+  // THIS ROUTE READS THE CARTRIDGE'S OWN COPY. The kit is per-song runtime state in a loaded game, but the
+  // cartridge carries the same 36-byte `[SRCN, key, pan] x 12` records in a song-indexed array, so this route
+  // does not need the snapshot: measured base ROM 0x71871, stride 36, songs 0..82, with the whole-array shape
+  // check and the per-song slot-set gate in `readCtDrumKitFromRom` (see the block above). Rows are appended
+  // after the PWM row, exactly as the `.spc` route appends them, so the parity check keeps holding.
+  CtPercussionAppend drums;
+  CtDrumKit kit;
+  std::string kitWhy;
+  {
+    std::vector<std::uint16_t> slots;
+    slots.reserve(count);
+    for (std::size_t i = first; i < first + count; ++i) {
+      slots.push_back(entries[i].slot);
+    }
+    if (readCtDrumKitFromRom(rom, static_cast<std::size_t>(songIndex), slots, &kit, &kitWhy)) {
+      if (kit.count() > 0) drums = appendCtPercussionRows(bank, programMap, cursor, kit);
+    }
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
   bank.programMap = std::move(programMap);
   bank.programMapIsPerSong = false;
 
   if (detail != nullptr) {
-    char line[1024];
+    char line[1600];
     const char* snapshot = snes::ctRomSongSnapshot(songIndex);
     // 13 RECORDED INTERIOR LOOPS for song 24 is 12 sample rows plus the PWM row's own loop at byte 9, so
     // the count the report states is the total a reader can compare with the `.spc` route's 13.
@@ -1191,11 +1537,15 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
         "%zu row(s) are resident samples the ROM holds outside its packed record bank; %zu snapshot-only "
         "row(s) the cartridge does not hold, plus %zu stale one-block entry/entries below the shared import "
         "floor (both routes drop those); %zu PWM row(s): instrument 16's driver-resident pulse is row 16 "
-        "with %zu synthesis frame(s) for the Player; the ADSR envelope is the AKAO family default $FF/$E0",
+        "with %zu synthesis frame(s) for the Player; %zu drum row(s) + %zu silent row from the cartridge's "
+        "percussion record array (ROM 0x71871 + 36*song; PROGRAM 64+drum index, the entry's own key and "
+        "pan; %zu hole index/indices map there)%s%s; the ADSR envelope is the AKAO family default $FF/$E0",
         bank.articulations.size(), static_cast<unsigned>(entries[first].slot),
         static_cast<unsigned>(entries[first + count - 1u].slot), snapshot != nullptr ? snapshot : "?",
         recordedLoops, tuned, untuned, residentRows, static_cast<std::size_t>(plan->omitted),
-        static_cast<std::size_t>(plan->skippedShort), static_cast<std::size_t>(pwmRow ? 1 : 0), pwmFrames);
+        static_cast<std::size_t>(plan->skippedShort), static_cast<std::size_t>(pwmRow ? 1 : 0), pwmFrames,
+        drums.rows, static_cast<std::size_t>(drums.rows > 0 ? 1 : 0), drums.holes,
+        kitWhy.empty() ? "" : "; NO KIT: ", kitWhy.empty() ? "" : kitWhy.c_str());
     *detail = line;
   }
   return std::make_shared<const AkaoBank>(std::move(bank));
