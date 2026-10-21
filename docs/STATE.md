@@ -1340,3 +1340,5 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
   catalog); streamed_samples (112 checks), spu_hardware, playback_window, ct_snes, snes_sample_transplant and
   the four *_spc_export tests pass. Last full green suite on this branch: 138/138 at c828b4f. Packaging and
   shipped-exe verification re-run after this commit.
+
+2026-10-20 Streamed-noise package: 8Cetra-3417ad7-win64.zip sha256 414A3C80..., promoted to dist\\8Cetra; shipped exe re-run on all four fixtures (report shows 1 streamed-noise row each, exit 0), PSX export states the static-representative trade, SNES export keeps base bytes and states the driver-streams trade. Build-ui package isolation checks green (77/77 ui-strings both locales, selftests PASS).

@@ -992,6 +992,32 @@ sample, which is what an export carries` -- verified on the packaged binary, so 
 songs (FF6 "Strong Wind", FF6 "Slam Shuffle", FF5 "Musica Machina", CT "Voice of Lavos") now stream the
 instrument in the Player and keep the captured static sample in their exports.
 
+**THE SHIPPED PACKAGE (this follow-up).** `dist\8Cetra-3417ad7-win64.zip` (25 files, 16.1 MB, sha256
+`414A3C809925D5DB20313645F84A1CB0DBDA85E74261ED03C90247B5D7A769FD`), built with
+`tools/package_dist.ps1 -BuildDir build-ui` and promoted into `dist\8Cetra`; its isolation checks passed
+(import audit, launch + screenshot, `--selftest-edit`, `--selftest-ui`, `--ui-strings` 77/77 in en and ja).
+The promoted **8Cetra.exe** was re-run against all four round fixtures from a settings-safe working
+directory: each exits 0 and its bank line ends `1 streamed-noise row(s): the resident SFX noise sample's
+CONTENTS are streamed into sound RAM by the Player ...` (the FF5 route uses the auto-bank wording). Its PSX
+export of CT Voice of Lavos writes a 352,894-byte PSF and reports `driver-streamed sample(s): 1 row(s) are
+written as their STATIC representative frame (the bank's own sample bytes); the PlayStation has no in-sample
+animator, which is the user's trade`; its SNES export of FF6 `102 The Mines of Narshe` keeps the base's
+bytes ("driver and samples kept") and reports `driver-streamed sample(s): 1 row(s) are NOT written as
+animation -- the target's unmodified driver performs the real-time rewrite itself and the base snapshot's
+sample bytes stay, which is the user's trade`.
+
+**LIVE MCP CHECK, AND WHAT IT PROVED.** The app was run headless (`--mcp-port 8801`, offscreen) on CT
+"999 Voice of Lavos" and queried with the akseq-mcp tools. `akseq_status` reports the song loaded through
+the `ct` driver with `bank: game sample bank (slot-keyed, 12 articulations)`; `akseq_track` shows the
+converted stream's tick-0 prologue (`NoiseOn`, `NoiseClock`, then the notes) and the PMON pairing on tracks
+1/3/5; `akseq_spu_log view=registers` returns frame-stamped per-voice register state (the noise voice's
+ENVX ramps 0 -> 32767, the PMON-armed carrier's pitch is written by the model), and `akseq_snapshot` shows
+the live sounding voices. What it does NOT do: show ARAM contents, so the streamed-noise writes themselves
+cannot be observed through the MCP surface -- the A/B render in the test is the measurement for that, and a
+per-voice-register comparison against the Mesen capture is limited to the registers both sides expose (the
+capture's voice rows and the MCP's register view are different clock domains; noted rather than claimed as a
+match).
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the
