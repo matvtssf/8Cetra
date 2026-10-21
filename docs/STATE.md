@@ -1382,3 +1382,47 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
   Fix: a track that feeds a carrier PMON is kept keyed and silenced by zeroing its levels/bases (unmute re-derives
   from gain/pan); other muted tracks keep the click-free key-off. tests/mute_solo.cpp +2 checks (muted modulator
   94.7%, channel-volume-0 modulator 94.7%; 7 checks/0 failures); real-song probe 0% -> 99.6%; full ctest 139/139.
+
+## The NDS / Nitro round: 2SF + SDAT/SSEQ/SBNK/SWAR (2026-10-21, docs/121)
+
+The user's round: research the Nintendo DS sound format and ship a working NDS input driver, with the
+effect lanes/typed nodes any new feature requires, exporting to the FF9 target by default. Three sets in
+the workspace (`DS/CT`, `DS/FF3`, `DS/FF4` — 186 `.mini2sf` songs and three `.2sflib` libraries) are now
+first-class: they open from the Open dialog and the folder Song List, play through the existing Player,
+and export to the FF9 writer.
+
+**What landed** (commits `e74fcc5` doc, `9eabd43` container, `c9dd499` input family, `a7d65bb` UI,
+`c851182` B0 + effect docs):
+
+* **Container.** `core/src/psf/psf_file.cpp` reads PSF-family version 0x24: the program is
+  `u32 loadAddress, u32 dataSize, data[]` (not a PS-X EXE), a `.2sflib` carries the SDAT archive and a
+  `.mini2sf` is ten bytes whose 2-byte overlay is the SDAT INFO/SEQ record index. `psf::Program` now
+  carries the song overlay out of the merged image, and a chain that mixes PSF1/2SF is refused.
+* **Input family.** `core/src/codec/nds/` — SDAT archive, SSEQ decoder (the measured 256-command table,
+  WAIT-only clock, CALL/RETURN inlining, infinite-loop proof), SBNK/SWAR/SWAV bank transcode (IMA decode,
+  PSG synthesis, native-rate PSX-ADPCM with a per-song ARAM budget policy) and the model mapping
+  (velocity baked into A8, squared level law, bend as C0+D8, ADSR inverted, loops as C8/CA, dry reverb,
+  everything else counted and named). Drivers `ctds`/`ff3ds`/`ff4ds` plus a general `nds` row, default
+  target ff9; `psfinfo --nds-import|--nds-tracks|--nds-render` are the headless seam.
+* **Effect rack.** No new tab and no new node kind: the DS families map onto Volume/Pan/Vibrato/Tremolo/
+  ADSR/Slur/Pitch/Tempo. The one needed change was **B0**: the standing-pitch nodes (`0xC0/0xC1/0xD8/0xD9`)
+  are now reachable (Pitch tab), drawn (synthesised lane) and legible (tuning raw byte through 0.09675→
+  0.09375 st/unit before the ±12-page scale) — docs/114 §3.6, docs/115 §7, docs/77 §5.7.
+
+**Measured.** `docs/121` is the reference and its §8 the verification record. Headlines: all 186 songs
+resolve their SDAT record; the SSEQ decode matches VGMTrans's MIDI exports **724/724** on note count,
+tracks, pitch, velocity and timing (2,586 tracks / 272,229 notes, zero undefined command bytes); the bank
+census is 3,258 IMA waves with a zero parse-failure rate; 186/186 song banks build with 0 unresolved uses
+and the largest is 507,616 B against the 512 KiB ARAM window (2 songs storage-downshifted to 3/4 rate,
+pitch exact to 0.51 cents). Renders: CT `102 Chrono Trigger` 15 tracks/1,550 notes peak 16,426; FF3
+`02 Prelude` 26 articulations peak 9,409; FF4 `102 Prelude` 21 articulations peak 9,420. FF9 export →
+`importFf9` → render round trip peak 16,433. Bar: ctest **144/144** (10/10 `gate_`), selftests **15/15**,
+`--ui-strings` **77/77** en+ja, zero warnings in `ui/`. Screenshots: `docs/images/nds-ct-songlist.png`,
+`nds-ct-playing.png`, `nds-pitch-tab-standing-state.png`.
+
+**Named limits.** No DS audio oracle (VGMTrans is note-level only; renders prove non-silence, not
+bit-exactness); two songs lose bandwidth to fit ARAM; the DS velocity exponent and modulation depth are
+[U] and reported; loop pitch is preserved with the seam folded into fine tune; PSG noise is one-shot; a
+`.2sf` without the mini overlay is refused by name; exported DS music is dry (the FF9 writer substitutes
+its header template but writes no send). Also fixed on the way: `SongFacts::importNote` was filled by no
+code path, so no importer's report reached the Song Info pane — restored.

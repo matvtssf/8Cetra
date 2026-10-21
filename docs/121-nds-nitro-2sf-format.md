@@ -2122,39 +2122,135 @@ a SNES target; a batch/hub path (the universal-hub plan's phase H2 would pick th
 
 ---
 
-## 8. Verification record (filled by the Lead)
+## 8. Verification record
 
-*This section is the Lead's later verification record for the round; it is intentionally empty in the
-Phase A document. The commit that lands this document must not fill it. Fill it only with results that
-exist: commit hashes, files, test and selftest counts, the corpus counts re-measured on the imported
-path, the export check, and every deviation from the plan above.*
+**Status:** the round's implementation record, filled 2026-10-21 after the code landed and the
+verification bar (AGENTS §7) ran green. Everything below is a measurement on this checkout, not a plan.
 
-### 8.1 Commits
+### 8.1 Commits (main, pushed to `origin/main`)
 
-| # | commit | contents | note |
-|---|---|---|---|
-| 1 | | this document (Phase A) | committed first |
-| 2 | | container/loader extension if not already in the branch | §1.4 |
-| 3+ | | implementation commits | reference the plan sections they land |
+| # | commit | contents |
+|---|---|---|
+| 1 | `e74fcc5` | this document (Phase A), committed first |
+| 2 | `9eabd43` | the PSF-family 2SF container (version 0x24), the 2SF flatten/overlay, and the DS fixture ignore rules — §1.4 |
+| 3 | `c9dd499` | the input family (`nds_sdat`/`nds_seq`/`nds_bank`/`nds_import`), the `ctds`/`ff3ds`/`ff4ds`/`nds` driver rows, `psfinfo --nds-import/--nds-tracks/--nds-render`, `tests/psf_2sf`, `tests/nds_import` — §3-§7 |
+| 4 | `a7d65bb` | UI wiring: Open filter, folder list, `openSong`/`previewPlaySong` NDS branches, Song List dialog/pane rows, instrument-set guard, and the restored Song Info import-note lift — §5.4 |
+| 5 | `c851182` | B0 (standing-pitch reachability/lane/glyph) plus the docs/114 §3.6 matrix, docs/115 NDS addendum and docs/77 §5.7 — §6.4 |
+| 6 | this commit | §8 itself and the three screenshots |
 
-### 8.2 Measured results (to be filled)
+### 8.2 The bar (AGENTS §7), measured on `build-ui` (Release/Ninja)
 
 | claim | check | result |
 |---|---|---|
-| 186/186 minis resolve | `--selftest-nds` / `tests/nds_corpus` | |
-| 724/724 records decode, zero undefined bytes | `tests/nds_corpus` | |
-| note/timing oracle 724/724 | `tests/nds_corpus` | |
-| bank census counts (§3.7) | `tests/nds_bank` | |
-| import counts per game (§2.2/§4.3) | `tests/nds_import` | |
-| effect conversion boundaries + report sentences | `tests/nds_effects` | |
-| B0: Pitch tab reachable/drawn/scaled | `tests/effect_nodes`, `pitch_slide_semantics`, `volume_lane`, `--selftest-ui` | |
-| ctest / gate_ / selftests / `--ui-strings` | AGENTS §7 bar | |
-| FF9 export re-import (notes, tracks, tempo) | export check | |
-| screenshots looked at | app session on the three sets | |
+| every listed test passes | `ctest --test-dir build-ui -j 4` | **144/144, 0 failed** (list: `ctest -N` = 144) |
+| every `gate_` test is green | same run | **10/10** (`gate_g1_psf_container`, `gate_m2_akao_decode`, `gate_m2_golden_digest`, `gate_ui`, `gate_psf_robustness`, `gate_instrument_catalog`, `gate_signal_audit`, `gate_mcp_transport`, `gate_g2_akao_roundtrip`, `gate_decoder_coverage`) |
+| every `--selftest-*` exits 0 | `tools/selftests_all.ps1 -BuildDir build-ui` | **15 run, 0 failed, 0 skipped** |
+| UI strings resolve en + ja | `akseq-qt --ui-strings` / `--ui-strings --locale ja` | **77/77 PASS** in both, exit 0 |
+| zero warnings in `ui/` | full `cmake --build build-ui` | 0 warnings from `ui/` (two pre-existing warnings remain outside it: `tests/volume_lane.cpp` C4456 and `tests/nes_ff3_diag.cpp` C4456) |
+| one build tree, one exe, no stray processes | tree inspection | `build-ui` is the only tree used for the bar (the implementers' private `build-ndsseq`/`build-ndsbank` trees were removed after their probes); one `build-ui/ui/akseq-qt.exe`; no stray `akseq-qt` process |
+| screenshots looked at | `--screenshot` / `--shot-dialog` | `docs/images/nds-ct-songlist.png` (Song List with the CT DS set: driver "CHRONO TRIGGER (NINTENDO DS)", "NDS SDAT/SSEQ", 16 tracks, 146.00 bpm, target FINAL FANTASY IX), `docs/images/nds-ct-playing.png` (`102 Chrono Trigger.mini2sf` playing: 15 tracks / 1,550 notes, 130.00 bpm, tick 465, ARAM 99K/512K, loop markers and the drum track), `docs/images/nds-pitch-tab-standing-state.png` (the Pitch tab B0 makes reachable, with its Transpose band) |
 
-### 8.3 Deviations and open items (to be filled)
+### 8.3 Corpus results re-measured on the imported path
 
-| # | deviation from this plan | reason | follow-up |
+**Gate tests.** `tests/psf_2sf` **50/50** over all 186 `.mini2sf` + the three `.2sflib` (header, CRC,
+decompression, payload sizes, chain order, the carried overlay equal to the patched bytes, SDAT at program
+0xE91A4 / image 0xE919C, refusals). `tests/nds_import` **119/119**: container identity per game (INFO
+SEQ 612/59/66 with null sets 3/0/10, FAT 1439/393/159 with file types 474+470+471+24 / 59+59+59+216 /
+56+51+51+1), the mapping law (all 186 resolve; FF4's empty records == its missing indices; CT's duplicate
+index 13 has byte-identical overlays), the decode census below, the bank census below, the effect traps,
+a real Player render and an FF9 round trip.
+
+**Decode census** (every valid sequence of all three sets, one playback pass, CALLs expanded, loops
+stopped at their first repeat):
+
+| game | sequences | model tracks | notes | undefined command bytes |
+|---|---:|---:|---:|---:|
+| CT | 609 | 1,478 | 151,877 | 0 |
+| FF3 | 59 | 557 | 53,192 | 0 |
+| FF4 | 56 | 551 | 67,160 | 0 |
+| **total** | **724** | **2,586** | **272,229** | **0** |
+
+The independent VGMTrans MIDI oracle agrees **724/724** on note count, track count, pitch multiset,
+velocity multiset and per-track note timing (docs/121 §4.5). Control flow: 16,368 CALL/RETURN pairs
+(max nesting 1), 1,811 backward JUMPs followed, the 13 CT `0xD4`/`0xFC` infinite loops, 1,583 merged tempo
+entries from 1,673 `0xE1` commands.
+
+**Bank census** (`censusNdsBanks`, every bank/archive/SWAV capsule byte-checked):
+
+| game | BNK records | instrument slots (single/drum/key-split/PSG tone/PSG noise/empty) | SWAR waves | looped | source bytes |
+|---|---:|---|---:|---:|---:|
+| CT | 492 | 1,848 (527/112/416/1/7/785) | 1,148 | 562 | 18,093,712 |
+| FF3 | 131 | 379 (37/0/262/8/2/70) | 1,087 | 797 | 14,466,192 |
+| FF4 | 63 | 310 (0/0/310/0/0/0) | 1,023 | 733 | 14,733,208 |
+
+All 3,258 waves are IMA-ADPCM (zero PCM8/PCM16 in these sets); the capsule law `0x0C + 4*(PNT+LEN)`
+holds on all 3,258 and the rate law `16,756,991 / timer` is what the transcoder uses.
+
+**Imported-path census.** The bank builder built all **186/186** songs with **0 unresolved uses** (probe:
+12,576 checks, 0 failures). Transcoded PSX bytes with the default budget policy: CT 7,993,504, FF3
+16,996,016, FF4 18,369,328; the largest single song's bank is **507,616 bytes** ("222 Ending Theme 3",
+FF4) against the 507,904-byte usable ARAM window, **0 songs over budget**, **2 songs storage-downshifted**
+to 3/4 rate ("59 Ending Theme -3-" and "221 Ending Theme 2"), at worst 0.51 cents of pitch error after the
+downshift. Sample songs on the shipped path (`psfinfo --nds-render`, 6 s at 44.1 kHz):
+
+| song | model | bank | render |
 |---|---|---|---|
-| | | | |
+| CT `102 Chrono Trigger` | record 24 `BGM_18`, 15 tracks, 1,550 notes, 44.81 s | 14 articulations / 9 samples, 91,728 B, 348 drum hits | peak 16,426, RMS 4,164.8 |
+| FF3 `02 Prelude` | record 0 `BGM00_MID`, 10 tracks, 560 notes | 26 articulations / 26 samples, 392,240 B | peak 9,409, RMS 2,389.3 |
+| FF4 `102 Prelude` | record 1 `Prelude`, 7 tracks, 1,740 notes | 21 articulations / 21 samples, 305,616 B | peak 9,420, RMS 2,751.0 |
+| CT `112 Battle 1` | record 69 `BGM_45`, 15 tracks, 1,686 notes | 17 articulations / 12 samples, 79,584 B, 703 drum hits | peak 12,358, RMS 2,565.3 |
 
+**Effect mapping.** ADSR is carried only by FF4 in this corpus; `tests/nds_import` asserts the inversion
+and the field widths (decay/sustain ≤ 15, release ≤ 31, attack ≤ 127) on a real FF4 song, plus A8/A3/AA/A1
+presence, the DRY reverb (`reverbType 0`, no `0xC2`/`0xEA`), playback of the C8/CA loop pair and CALL
+expansion for FF3, and drum-kit songs whose hits are selected by baked `A1` program changes. `tests/
+effect_nodes` 221/221, `tests/pitch_slide_semantics` 26/26 and `tests/volume_lane` 174/174 cover B0 (the
+Pitch tab appears for a standing-state track, the synthesised lane's values, the tuning glyph's raw→semitone
+law, and the unchanged tab list for every other track).
+
+**FF9 export round trip.** `tests/nds_import` imports CT `102 Chrono Trigger`, encodes it through the
+registered `ff9` output driver against a synthetic `0xF0000` driver base (the `psx_to_ff9_conversion`
+method), re-imports the produced text image with `importFf9` and renders it: tracks and notes present,
+render peak **16,433**. The NDS default target comes from `config::kSourceOutputTargets` (all four NDS rows
+→ `ff9`), asserted by `tests/driver_registry` (120 checks).
+
+**B0 through the shipped UI.** On `DS/CT/102 Chrono Trigger.mini2sf`, `--track 1 --rack-tab 6` reports
+`effectRack tabs=7 current=6 lanes=4 pages=7 track=1` and the page draws the Transpose band; every track
+without standing-pitch content still reports 6 tabs (the tab list is unchanged there). `--selftest-ui`
+PASS, exit 0, from a clean working directory (the cwd-local-settings shutdown fault noted in docs/89 is
+avoided by that clean directory).
+
+### 8.4 Deviations from the Phase A plan, and why
+
+| # | deviation | reason | follow-up |
+|---|---|---|---|
+| D1 | The document was written as **docs/121**, not 120: another workstream had already committed `docs/120-universal-hub-project-and-batch-plan.md`. Every code/doc reference was renumbered. | numbering collision found when the doc was handed over | none |
+| D2 | SSEQ corpus events are **932,137** here, not the 932,365 quoted in §4.3 (jumps 1,811 vs 1,816). | The four CT songs with `0xD4`/`0xFC` loops: the product decoder stops at the infinite `0xFC`, so a later `0x94` reachable only after the loop is not walked. Note/track counts and the 724/724 oracle are unaffected. | none |
+| D3 | The per-song **sample-use sets are strict supersets** of the Phase A research scanner's on ~74% of songs, so its per-song byte budgets (§3.4) are floors. | That scanner abandons a whole track on re-entry into an already-visited CALL address; the product decoder re-expands CALLs (the hardware behaviour, proven by the 724/724 oracle). | none — the bank budget policy below covers the consequence |
+| D4 | A per-song **ARAM budget policy** was added to the bank builder (§3.8 planned a fixed native-rate storage): repeat headroom first, then a storage-rate downshift from {3/4, 1/2, 3/8, 1/4} only when the flat plan does not fit; `NdsBankOptions::fitAram` (default true) can be turned off for an exact transcription. | With the correct (superset) use sets, 4 songs' flat banks exceed the 507,904-byte usable ARAM window (FF3 58 526,640 / 59 570,384; FF4 221 549,424 / 222 544,736). All 186 must play. | 2 songs take f=0.75 (bandwidth, not pitch, loss); named above |
+| D5 | **Articulation identity is the resolved SOUND** (wave + Note + envelope + loop), not the SBNK instrument record; sample bytes are shared one slot per distinct wave; a drum/key-split key that selects no region becomes one shared silent 28-sample row (`sourceType = -1`). | The fixture banks contain near-duplicate instrument records (CT bank 63 has several) and an out-of-kit drum note; keying by record doubles CT banks past ARAM, and resolving that note as "unresolved" would silence the whole use. | none; counted in diagnostics |
+| D6 | The planned `tests/nds_corpus` / `tests/nds_bank` / `tests/nds_effects` are one gate, **`tests/nds_import`**, with the research probes kept as scratch evidence (bank probe 12,576 checks, decode probe 218; both scratch-only, not product tests). | One fixture-gated corpus test keeps the imports, census and effect traps in one place; the probes are measurement instruments, not product gates (AGENTS §6b). | none |
+| D7 | No `--selftest-nds` flag; the headless seam is **`psfinfo --nds-import / --nds-tracks / --nds-render`**. | The round's brief allowed either; the `psfinfo` form is the FF8/FF9/PSX convention and prints the corpus numbers the tests compare. | none |
+| D8 | 14 CT waves' nominal Hz field disagrees with the timer-rate law by >100 cents (8,208 CT samples are 44.1 kHz in one field and 22.5 kHz in the other). The timer law wins and the disagreement is reported per song. | The hardware law is the timer (`16,756,991/timer`); the rateField is metadata. | [U], named in §5 |
+| D9 | FF4 has 12 BNK/WAR records whose INFO pointer is at INFO+0, so their "fileId" reads as 0x4E49 ("IN"); FF3 has 72/74 records pointing at zero-filled files. Both are counted as placeholders, not parse failures. FF3 bank record 32 contains a non-monotonic key-split range, kept as an empty region (first-match wins, like VGMTrans). | measured on the real archives; refusing them would drop whole instruments/banks | none |
+| D10 | **Sound effects are not imported** beyond what the BGM sequences' banks reference; the CT SE_* records (512 of the archive's 612) are decoded by the census but have no `.mini2sf` selection. DS reverb/echo sends and microphone features are out of scope as §1 states. | round scope | future |
+| D11 | A pre-existing defect was fixed on the way: `SongFacts::importNote` was filled by no code path (a refactor kept the comment, dropped the assignment), so no importer's report reached the Song Info pane. Restored in `refreshSongPanel` (commit 4). | the NDS round's diagnostics are part of its deliverable and the lift was the existing mechanism | none |
+
+### 8.5 Named limits
+
+* **No DS audio oracle.** VGMTrans's decoder is note-level reference truth only: the pitch/velocity/timing
+  decode is proven 724/724 against it, but there is no sample-accurate DS player in the house to compare
+  rendered audio against. The render checks prove non-silence and plausible levels, not bit-exactness.
+* **The two downshifted songs lose bandwidth** (0.75 × the wave rate) to stay inside ARAM; their pitch is
+  preserved to 0.51 cents and the choice is in each import's diagnostics.
+* **Two envelope laws are [U]:** the DS velocity exponent is assumed linear (baked into A8) and the
+  modulation depth is taken 1:1 from the DS operand; both are report lines, not silent choices.
+* **Loop pitch correction is report-only for multi-period loops** — their pitch is preserved, but a
+  residual seam/short-loop detune stays in `fineTuneCents` by the FF4 law (measured residual ≤ 66 cents CT
+  / 14 FF3 / 12 FF4 before folds; the fold cancels the pitch, not the seam).
+* **PSG noise is one-shot** (the loop policy is [U]); PSG itself is needed by 4 songs only.
+* **A `.2sf` with no overlay** (a bare library, or a container that is not the mini form) is refused by
+  name: it cannot say which SDAT sequence it is.
+* **Exported music is dry.** The FF9 writer substitutes its header template for model reverb 0 (the V3
+  header needs one) but writes no track send, so a converted DS song exports without reverb until the
+  send avenue the user plans exists.
