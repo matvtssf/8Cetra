@@ -52,6 +52,9 @@ int main() {
   // which by this project's own standard (docs/04 4.5) means it had proved nothing. The order
   // below lets a caller stage a copy and get an answer about THAT copy.
   const char* candidates[] = {
+      "instruments/ff5.instruments.json",
+      "../instruments/ff5.instruments.json",
+      AKSEQ_FF5_DIR "/../instruments/ff5.instruments.json",
       "FF5SNES/instruments.json",
       "../FF5SNES/instruments.json",
       AKSEQ_FF5_DIR "/instruments.json",
@@ -66,7 +69,7 @@ int main() {
     break;
   }
   if (text.empty()) {
-    std::printf("ff5_gm_json: no FF5SNES/instruments.json beside this build; skipping\n");
+    std::printf("ff5_gm_json: no instruments/ff5.instruments.json beside this build; skipping\n");
     return 3;
   }
   std::error_code ec;

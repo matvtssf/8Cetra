@@ -45,7 +45,7 @@ OUT = os.path.join(REPO, 'core', 'include', 'akseq', 'codec', 'snes', 'ff5_slot_
 
 rom = open(os.path.join(REPO, 'FF5SNES', 'Final Fantasy V (Japan).sfc'), 'rb').read()
 snaps = sorted(glob.glob(os.path.join(REPO, 'FF5SNES', '*.spc')))
-lib = json.load(io.open(os.path.join(REPO, 'FF5SNES', 'sample_library.json'), encoding='utf-8'))['samples']
+lib = json.load(io.open(os.path.join(REPO, 'instruments', 'ff5.sample_library.json'), encoding='utf-8'))['samples']
 print("snapshots: %d   library rows: %d" % (len(snaps), len(lib)))
 
 # The library rows, indexed by their ROM window, so a slot's bytes can be looked up in the ROM.
@@ -120,7 +120,7 @@ with io.open(OUT, 'w', encoding='utf-8', newline='\n') as w:
     w.write("// `kFf5LibrarySamples[row]` -- so storing the JSON's `index` made every slot resolve to the NEXT\n")
     w.write("// sample in the library. Measured on 101/107/110/111/218, every loaded slot held the sample of the\n")
     w.write("// row one LOWER than this table claimed. A caller that needs the NAME files' key adds one, because\n")
-    w.write("// `FF5SNES/instruments.json` and `sample_library.json` are keyed by the JSON's `index`.\n")
+    w.write("// `instruments/ff5.instruments.json` and `sample_library.json` are keyed by the JSON's `index`.\n")
     w.write("#pragma once\n\n#include <array>\n#include <cstdint>\n\n")
     w.write("namespace akseq::codec::snes {\n\n")
     w.write("inline constexpr int kFf5SlotMapRows = %d;\n" % len(table))

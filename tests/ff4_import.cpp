@@ -937,8 +937,8 @@ int main() {
         }
         return std::string();
       };
-      const std::string ff4NamesPath = findUnder("FF4SNES/names.json");
-      const std::string ff7Path = findUnder("FF7PSF/instruments.json");
+      const std::string ff4NamesPath = findUnder("instruments/ff4.names.json");
+      const std::string ff7Path = findUnder("instruments/ff7.instruments.json");
       std::map<int, std::string> ff4Names;
       if (ff4NamesPath.empty() || ff7Path.empty()) {
         std::printf("  pin of the two vocabularies SKIPPED: fixture not visible from the working directory\n");

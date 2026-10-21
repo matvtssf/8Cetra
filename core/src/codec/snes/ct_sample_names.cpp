@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "akseq/base/sha256.h"
+#include "akseq/config/instrument_catalog.h"
 
 namespace akseq::codec::snes {
 namespace {
@@ -208,16 +209,13 @@ std::map<std::string, CtSampleName> parseCtSampleNames(std::string_view json) {
 namespace {
 
 std::map<std::string, CtSampleName> readCtSampleManifest() {
-  // THE SAME RESOLUTION OTHER MANIFESTS USE, with the two parent fallbacks: the app is started from the
-  // repository root by `run-cetra.ps1`, but a test or a debug launch can sit one or two levels down.
-  for (const char* path : {"CTSNES/sample_library.json", "../CTSNES/sample_library.json",
-                           "../../CTSNES/sample_library.json"}) {
-    std::ifstream file(path);
-    if (!file) continue;
-    const std::string body((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    if (!body.empty()) return parseCtSampleNames(body);
-  }
-  return {};
+  // ONE RESOLUTION FOR EVERY CATALOGUE (config/instrument_catalog.h). Before this, each reader carried
+  // its own relative path plus parent fallbacks; that is why the catalogue only existed inside this
+  // working tree and a published build had no names at all. The game id is the one the CT driver's
+  // content probe answers, and the file is `instruments/ct.sample_library.json`.
+  const std::string body = akseq::config::readInstrumentCatalog("ct", "sample_library");
+  if (body.empty()) return {};
+  return parseCtSampleNames(body);
 }
 
 }  // namespace

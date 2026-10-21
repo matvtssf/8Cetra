@@ -403,8 +403,9 @@ const Ff7Entry kFf7[] = {
 InstrumentModel ff7Model(std::string* source) {
   InstrumentNames none;
   InstrumentModel model = modelFromBank(0, none, 128);
-  const char* paths[] = {"FF7PSF/instruments.json", "../FF7PSF/instruments.json",
-                         "../../FF7PSF/instruments.json"};
+  const char* paths[] = {"instruments/ff7.instruments.json", "../instruments/ff7.instruments.json",
+                         "../../instruments/ff7.instruments.json", "FF7PSF/instruments.json",
+                         "../FF7PSF/instruments.json", "../../FF7PSF/instruments.json"};
   for (const char* path : paths) {
     std::ifstream in(path, std::ios::binary);
     if (!in) continue;
@@ -415,7 +416,7 @@ InstrumentModel ff7Model(std::string* source) {
       return model;
     }
   }
-  *source = "the embedded mirror of FF7PSF/instruments.json";
+  *source = "the embedded mirror of instruments/ff7.instruments.json";
   for (const Ff7Entry& entry : kFf7) {
     Instrument* instrument = const_cast<Instrument*>(model.instrumentForProgram(entry.program));
     if (instrument == nullptr) continue;
@@ -852,8 +853,9 @@ void testTheFf4DataSatisfiesTheContractTheModalNeeds() {
   // THE INPUT SIDE, measured on the repository's own file rather than on the table above: one name and one
   // patch per id, read from the INSTRUMENTS, plus a drum flag that agrees with what the name implies. That
   // is the shape the dialog needs, and it is the shape the call site was not producing.
-  const char* paths[] = {"FF4SNES/instruments.json", "../FF4SNES/instruments.json",
-                         "../../FF4SNES/instruments.json"};
+  const char* paths[] = {"instruments/ff4.instruments.json", "../instruments/ff4.instruments.json",
+                         "../../instruments/ff4.instruments.json", "FF4SNES/instruments.json",
+                         "../FF4SNES/instruments.json", "../../FF4SNES/instruments.json"};
   std::string text;
   for (const char* path : paths) {
     std::ifstream in(path, std::ios::binary);
@@ -862,11 +864,11 @@ void testTheFf4DataSatisfiesTheContractTheModalNeeds() {
     if (!text.empty()) break;
   }
   if (text.empty()) {
-    std::printf("instrument_model: SKIP the FF4 input contract: FF4SNES/instruments.json is not readable\n");
+    std::printf("instrument_model: SKIP the FF4 input contract: instruments/ff4.instruments.json is not readable\n");
     return;
   }
   InstrumentModel ff4;
-  CHECK(akseq::config::loadInstrumentJson(text, ff4), "FF4SNES/instruments.json loads", "true", "true");
+  CHECK(akseq::config::loadInstrumentJson(text, ff4), "instruments/ff4.instruments.json loads", "true", "true");
 
   for (const CuratedPair& pair : kPairs) {
     const Instrument* inst = ff4.instrumentForProgram(pair.id);

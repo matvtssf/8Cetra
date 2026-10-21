@@ -111,6 +111,16 @@ target_link_libraries(instrument_model PRIVATE akseq_core)
 target_compile_options(instrument_model PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_model COMMAND instrument_model)
 
+# THE MIGRATION'S OWN GATE (config/instrument_catalog.h): every per-game instrument definition resolves
+# from ONE `instruments/` folder, named by the detected game id, and a miss is empty rather than another
+# game's list. Fixture-free on purpose -- the catalogue is committed data, not a game fixture -- so a file
+# left behind in the old directory or a resolver that stops finding a packaged copy fails HERE instead of
+# shipping an application whose instruments are all unnamed.
+add_executable(instrument_catalog instrument_catalog.cpp)
+target_link_libraries(instrument_catalog PRIVATE akseq_core)
+target_compile_options(instrument_catalog PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME gate_instrument_catalog COMMAND instrument_catalog)
+
 # The FF8/FF9 instrument standard and the driver capability table (config/instrument_standard.h): the
 # "selection tool" the instrument tab and the bake both read. Fixture-free - it is a table of format claims
 # plus the volume law and lookup rules, and it must be provable without a song.

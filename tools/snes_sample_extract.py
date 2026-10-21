@@ -863,7 +863,7 @@ def extract_from_rom(rom_path: str, out_dir: str, game_id: str | None = None) ->
     # Write / update names.json with suggested names.
     #
     # TWO PATHS, AND THE SPLIT IS DELIBERATE. The application reads an import's names from
-    # `<GAME>SNES/names.json` — `ui/shell.cpp` hard-codes `FF4SNES/names.json` for FF4 — while
+    # `<GAME>SNES/names.json` — `ui/shell.cpp` hard-codes `instruments/ff4.names.json` for FF4 — while
     # `tools/sample_namer.py`'s `ff5` preset also points there. So that is the CANONICAL file, and it
     # is the one a naming pass must write.
     #
@@ -874,7 +874,16 @@ def extract_from_rom(rom_path: str, out_dir: str, game_id: str | None = None) ->
     names_paths = [os.path.join(out_dir, "names.json")]
     parent = os.path.dirname(os.path.abspath(out_dir))
     if os.path.basename(os.path.abspath(out_dir)).lower() == "audition":
-        names_paths.insert(0, os.path.join(parent, "names.json"))
+        # THE CANONICAL LOCATION MOVED INTO `instruments/` (config/instrument_catalog.h): the application
+        # now loads `<game>.names.json` from that folder, keyed by the game id its content detector emits.
+        # Writing the old `<GAME>SNES/names.json` here would be shadowed by the migrated file -- a name
+        # typed by the user and read from a different path is a session's work silently lost -- so the
+        # canonical write follows the move. The audition copy below is kept as before.
+        repo_root = os.path.dirname(parent)
+        game = {"FF4SNES": "ff4", "FF5SNES": "ff5"}.get(os.path.basename(parent))
+        canonical = (os.path.join(repo_root, "instruments", f"{game}.names.json") if game
+                     else os.path.join(parent, "names.json"))
+        names_paths.insert(0, canonical)
 
     for names_path in names_paths:
         existing_names: dict[str, str] = {}

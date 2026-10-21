@@ -441,7 +441,7 @@ int main(int argc, char** argv) {
         std::cout << "ff6 bank names: " << named << " of " << bank->articulations.size()
                   << " articulation(s) carry a name";
         if (!sample.empty()) std::cout << " (first: '" << sample << "')";
-        std::cout << "  [0 = the FF6SNES/sample_library.json join did not happen]\n";
+        std::cout << "  [0 = the instruments/ff6.sample_library.json join did not happen]\n";
       }
     }
   }

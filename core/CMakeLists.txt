@@ -72,6 +72,11 @@ set(AKSEQ_CORE_SOURCES
   src/text/encoding.cpp
   src/config/settings.cpp
   src/config/instrument_names.cpp
+  # WHERE THE PER-GAME INSTRUMENT DEFINITIONS LIVE (config/instrument_catalog.h): one `instruments/`
+  # folder keyed by the game id the content detectors emit, searched beside the executable and up the
+  # working directory. It is what lets a published build carry names and GM numbers instead of requiring
+  # the repository's game folders, and it keeps the pre-migration paths as a fallback.
+  src/config/instrument_catalog.cpp
   src/config/instrument_model.cpp
   # THE INSTRUMENT STANDARD'S DRIVER TABLE (config/instrument_standard.h): the "selection tool" that says
   # where each per-instrument effect lives for each output driver. Always compiled; it depends on nothing

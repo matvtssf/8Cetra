@@ -37,7 +37,7 @@ WHERE THE SAMPLE BYTES COME FROM, measured and re-checked on every run (see the 
 LENGTH comes from WALKING 9-byte BRR blocks from the directory's `start` to the block carrying the END
 flag (byte 0, bit 0). Chaining by "next start" is not used anywhere.
 
-OUTPUT (committed): this script, FF6SNES/sample_library.json, and
+OUTPUT (committed): this script, instruments/ff6.sample_library.json, and
 core/include/akseq/codec/snes/ff6_sample_library_generated.h.
 OUTPUT (NOT committed, D9): the raw .brr and audition .wav per sample, under scratch/ff6/samples/.
 """
@@ -54,7 +54,7 @@ D = os.path.join(ROOT, 'FF6SNES')
 OUTDIR = os.path.join(ROOT, 'scratch', 'ff6', 'samples')
 BRRDIR = os.path.join(OUTDIR, 'brr')
 WAVDIR = os.path.join(OUTDIR, 'wav')
-MANIFEST = os.path.join(D, 'sample_library.json')
+MANIFEST = os.path.join(ROOT, 'instruments', 'ff6.sample_library.json')
 HEADER = os.path.join(ROOT, 'core', 'include', 'akseq', 'codec', 'snes',
                       'ff6_sample_library_generated.h')
 SONGTABLE = os.path.join(ROOT, 'scratch', 'ff6', 'rom_song_table.json')
@@ -528,7 +528,7 @@ for idx, r in enumerate(rows, start=1):
     #     user's 2026-10-18 report, "the kick is looping when it's not supposed to".
     #   * the five 1-2 ms resident SFX (rows 1-3, 6-7) have END=1 LOOP=1 with `loop == start`, so the
     #     hardware repeats them; they are played ONCE here on purpose, because wrapping their
-    #     pulse-train bodies is a ~670 Hz buzz and the user's own FF5SNES/instruments.json marks the
+    #     pulse-train bodies is a ~670 Hz buzz and the user's own instruments/ff5.instruments.json marks the
     #     byte-identical content one-shot (the same argument ff5_sample_library_generated.h records).
     # So `hasLoop` below is the DECISION: an interior directory loop AND the hardware's LOOP bit. The
     # directory observation stays in `loopPointKind`/`directoryLoopOffsets` and the hardware fact in
@@ -764,7 +764,7 @@ per_song_count = len(rows) - resident_count
 looped = sum(1 for r in rows if r['hasLoop'])
 excluded = []
 ff5_hashes = {}
-ff5_path = os.path.join(ROOT, 'FF5SNES', 'sample_library.json')
+ff5_path = os.path.join(ROOT, 'instruments', 'ff5.sample_library.json')
 if os.path.exists(ff5_path):
     for s in json.load(open(ff5_path, encoding='utf-8'))['samples']:
         ff5_hashes[s['contentHash']] = s.get('lengthBytes')
@@ -781,13 +781,13 @@ for r in sorted(absent, key=lambda x: x['sha1']):
         'reason': ('not present anywhere in the FF6 ROM; loaded from ' + files[0] +
                    ', the foreign V4 driver snapshot excluded from every FF6 claim in docs/49 11. '
                    'It is NOT an FF6 sample and is therefore not in the library.'
-                   + (' Its bytes are identical (sha1 and length) to an entry of FF5SNES/sample_library.json,'
+                   + (' Its bytes are identical (sha1 and length) to an entry of instruments/ff5.sample_library.json,'
                       ' which is the second witness that this snapshot is not FF6 data.' if ff5 else '')),
     })
 if any(x['identicalToFf5LibraryEntry'] for x in excluded):
     say("  of the %d foreign streams, %d are byte-identical (sha1 AND length) to entries of"
         % (len(excluded), sum(1 for x in excluded if x['identicalToFf5LibraryEntry'])))
-    say("  FF5SNES/sample_library.json -- a second, independent witness that this snapshot is not FF6 data")
+    say("  instruments/ff5.sample_library.json -- a second, independent witness that this snapshot is not FF6 data")
 
 # NAMES AND THE METADATA COLUMNS ALREADY FILLED IN MUST SURVIVE A REGENERATION. The first version of
 # this generator wrote `'name': ''` on every row unconditionally, so re-running it silently wiped every
@@ -883,7 +883,7 @@ manifest = {
                            'it is a one-shot -- the 2026-10-18 user report; the five 1-2 ms resident SFX '
                            '(rows 1-3, 6-7) have END+LOOP with loop == start and are played once on '
                            'purpose -- wrapping their pulse-train bodies is a buzz, and the user\'s '
-                           'FF5SNES/instruments.json marks the byte-identical content one-shot.'),
+                           'instruments/ff5.instruments.json marks the byte-identical content one-shot.'),
         'identity': ('A sample is its whole BRR stream from the directory start through the END-flagged '
                      'block, including the leading silent block (02 00*8 in 54 samples, 00 00*8 in 25) '
                      'that the ROM record also carries: the ROM u16 length counts it, so lengthBytes is '
@@ -1030,7 +1030,7 @@ w("//     %d rows here; their (start, loop) pairs are also stored verbatim in th
 w("//")
 w("// NO NAMES. This table carries facts only: a future FF6 driver reads the ROM bytes at romAddress,")
 w("// for lengthBytes, looping at loopOffset when hasLoop is set. Naming is the user's pass, in")
-w("// FF6SNES/sample_library.json, whose `name`/`tags` fields start empty and are CARRIED OVER by this")
+w("// instruments/ff6.sample_library.json, whose `name`/`tags` fields start empty and are CARRIED OVER by this")
 w("// generator (per `key`) when it is re-run, so a naming pass is never wiped by a regeneration.")
 w("#pragma once")
 w("")

@@ -6,7 +6,7 @@ about WHEN notes start and HOW LONG they last. The S-DSP register file answers t
 voice's pitch, `$x4` its SRCN, `$x9` its envelope level and `$4C` the key-on register. Recording those with a
 timestamp per read gives, per instrument, the onset list and the sounding spans.
 
-The instrument names come from the project's own tables: `FF5SNES/names.json` keyed by the slot map, so for
+The instrument names come from the project's own tables: `instruments/ff5.names.json` keyed by the slot map, so for
 `218 The Silent Beyond` slot 32 is the flute, 34 the harp and 36 the strings.
 
 USAGE (with Mesen already launched by tools/mesen_launch.ps1):

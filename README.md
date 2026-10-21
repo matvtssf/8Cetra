@@ -72,6 +72,20 @@ distributed here either.
 Tests that need fixtures **skip loudly** when they are absent, and a skipped test is never
 reported as a pass.
 
+## Instrument definitions (included)
+
+The per-game instrument definitions — program and sample names, General MIDI numbers, drum flags and
+the sample libraries the application uses to name what a song plays — live in one tracked `instruments/`
+directory (`ff7.instruments.json`, `ff4.names.json`, …). They are this project's own data and are the one
+kind of per-game data that ships with the application: they are copied into the portable package beside
+the exe. The file name is the game id the app detects from the file's **content**, never from the file's
+own name, so a renamed or differently downloaded ROM/SPC/PSF still picks the right catalogue; a game with
+no catalogue is left unnamed rather than borrowing another game's list. See
+[docs/117-instrument-catalog.md](docs/117-instrument-catalog.md) for the layout, the search order
+(beside the executable, then the working directory, then the pre-migration locations) and the open item
+(there is no bank fingerprint yet, so a game sharing a driver with a known one could be shown that game's
+catalogue).
+
 ## Building
 
 Requires a C++20 compiler and CMake 3.20+. zlib is used from the system if present; otherwise a

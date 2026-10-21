@@ -22,6 +22,7 @@
 #include "akseq/driver/psf_writer.h"
 #include "akseq/driver/registry.h"
 #include "akseq/config/settings.h"
+#include "akseq/config/instrument_catalog.h"
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/effect_nodes.h"
 #include "akseq/edit/level_nodes.h"
@@ -2070,12 +2071,19 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
   songFolder_ = rememberedSongFolder();
   if (songFolder_.empty()) songFolder_ = defaultSongFolder();
 
-  // names.json beside the bank, if the user has supplied it. Loaded once, and its absence is not an
-  // error: the model falls back to the articulation number.
+  // NAMES BESIDE THE BANK FIRST, THEN THE BUNDLED CATALOGUE. The user's own `names.json` in the song
+  // folder is an override and always wins; when it is absent the shipped `instruments/ff7.names.json`
+  // supplies the FF7 articulation names, which is what makes a published build -- whose package carries
+  // no FF7PSF/ directory -- show names at all (config/instrument_catalog.h).
   {
-    const std::string namesPath =
+    const std::filesystem::path besideBank =
         akseq::config::InstrumentNames::defaultPathFor(songFolder_.string());
-    if (!namesPath.empty()) instrumentNames_.loadFile(namesPath);
+    bool loaded = false;
+    if (!besideBank.empty()) loaded = instrumentNames_.loadFile(besideBank.string());
+    if (!loaded) {
+      const std::filesystem::path bundled = akseq::config::instrumentCatalogPath("ff7", "names");
+      if (!bundled.empty()) instrumentNames_.loadFile(bundled.string());
+    }
   }
 
   buildUi();
@@ -6565,7 +6573,16 @@ QString MainWindow::instrumentManifestPath() const {
 // property of the DRIVER, not of the folder, so it is selected by the running driver here. Only FF7 is
 // implemented as a target in this build (`runningDriver()`), and its catalogue is the project's own.
 QString MainWindow::targetInstrumentManifestPath() const {
-  if (runningDriver().id == "ff7") return QStringLiteral("FF7PSF/instruments.json");
+  // THE CATALOGUE IS RESOLVED, NOT HARD-CODED (config/instrument_catalog.h). It used to be the literal
+  // `FF7PSF/instruments.json` relative to the working directory, which is the repository's own fixture
+  // folder and does not exist in a published build -- the reason every mapping row read "no suggestion"
+  // on a tester's machine. The file is now `instruments/ff7.instruments.json`, found beside the
+  // executable in the package and through the working directory in the source tree.
+  if (runningDriver().id == "ff7") {
+    const std::filesystem::path catalogue =
+        akseq::config::instrumentCatalogPath("ff7", "instruments");
+    return catalogue.empty() ? QString() : QString::fromStdString(catalogue.string());
+  }
   // THE OUTPUT DRIVER IS FF7 EVEN WHEN THE SESSION'S DRIVER IS A SNES ONE, AND RETURNING EMPTY HERE PUT THE
   // SOURCE GAME'S OWN SAMPLE LIST INTO THE MAPPING MODAL'S OUTPUT COLUMN.
   //
@@ -6584,7 +6601,8 @@ QString MainWindow::targetInstrumentManifestPath() const {
   // project catalogue in every session, and a driver with no catalogue of its own must resolve to it rather
   // than to the song folder's. The same fallback is documented for the NES route, which also converts into
   // this project's own target set.
-  return QStringLiteral("FF7PSF/instruments.json");
+  const std::filesystem::path catalogue = akseq::config::instrumentCatalogPath("ff7", "instruments");
+  return catalogue.empty() ? QString() : QString::fromStdString(catalogue.string());
 }
 
 InsertPosition MainWindow::currentPosition() const {
@@ -10560,7 +10578,8 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
           const auto src = akseq::codec::snes::buildFf5MappingSource(*loadedSpc, *decoded);
           std::vector<int> ff5Ids(src.sourcePrograms.begin(), src.sourcePrograms.end());
           std::map<int, std::string> ff5Names;
-          const std::filesystem::path namesPath = "FF5SNES/names.json";
+          const std::filesystem::path namesPath =
+              akseq::config::instrumentCatalogPath("ff5", "names");
           if (std::filesystem::exists(namesPath)) {
             std::ifstream nf(namesPath);
             std::string line;
@@ -10696,7 +10715,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     // an earlier version of this branch read the names from instruments.json instead and photographed
     // twenty-two rows labelled "Instrument N" with nothing matched, which looked like a scoring failure
     // and was really a harness reading the wrong file.
-    const std::filesystem::path namesPath = "FF4SNES/names.json";
+    const std::filesystem::path namesPath = akseq::config::instrumentCatalogPath("ff4", "names");
     if (std::filesystem::exists(namesPath)) {
       std::ifstream nf(namesPath);
       std::string line;
@@ -10719,7 +10738,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       }
     }
 
-    const std::filesystem::path instPath = "FF4SNES/instruments.json";
+    const std::filesystem::path instPath = akseq::config::instrumentCatalogPath("ff4", "instruments");
     if (std::filesystem::exists(instPath)) {
       QFile f(QString::fromStdString(instPath.string()));
       if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -11639,7 +11658,7 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   std::map<int, std::string> ff5Names;
   {
     std::map<int, std::string> nameByIndex;
-    std::ifstream nf("FF5SNES/instruments.json");
+    std::ifstream nf(akseq::config::instrumentCatalogPath("ff5", "instruments"));
     if (nf) {
       std::stringstream ss;
       ss << nf.rdbuf();
@@ -13365,7 +13384,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     }
   }
 
-  const std::filesystem::path ff4InstPath = "FF4SNES/instruments.json";
+  const std::filesystem::path ff4InstPath = akseq::config::instrumentCatalogPath("ff4", "instruments");
   // THE PATCH AND THE DRUM FLAG COME OFF THE INSTRUMENTS, NOT OFF THE SAMPLES. This block used to read
   // `tempModel.samples`, and that list is ALWAYS EMPTY here: `loadInstrumentJson` reports a patch for an
   // instrument the bank already has and explicitly does not create samples ("a sample the bank does not
@@ -14228,7 +14247,7 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {
     // manifest uses. Published names sit at low indices, which is where a target catalogue must NOT find
     // them.
     bool planted = false;
-    const std::filesystem::path ff4NamesPath = "FF4SNES/names.json";
+    const std::filesystem::path ff4NamesPath = akseq::config::instrumentCatalogPath("ff4", "names");
     if (std::filesystem::exists(ff4NamesPath)) {
       instrumentNames_ = akseq::config::InstrumentNames{};
       planted = instrumentNames_.loadFile(ff4NamesPath.string());
@@ -14240,7 +14259,7 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {
     const std::string got = instrumentModel_.labelForProgram(probe);
     std::string expected;
     {
-      std::ifstream f("FF7PSF/instruments.json");
+      std::ifstream f(akseq::config::instrumentCatalogPath("ff7", "instruments"));
       const std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
       const std::string key = "\"" + std::to_string(probe) + "\"";
       const std::size_t at = json.find(key);
@@ -16427,9 +16446,13 @@ void MainWindow::rebuildInstrumentModelFromTargetManifest() {
   {
     QString manifestPath = targetInstrumentManifestPath();
     if (manifestPath.isEmpty()) manifestPath = instrumentManifestPath();
-    if (!manifestPath.isEmpty() && manifestPath.endsWith(QStringLiteral("instruments.json"))) {
-      // The JSON path and the manifest path are the same BASE name only when the song folder has an
-      // `instruments.json`; the manifest is `instruments.manifest` beside it.
+    // THE MANIFEST IS THE CATALOGUE'S SIBLING, and the catalogue's file name changed when the
+    // definitions moved into `instruments/` (config/instrument_catalog.h). `instruments.json` keeps the
+    // historical `instruments.manifest` beside it; the migrated `ff7.instruments.json` gets `ff7.manifest`.
+    if (manifestPath.endsWith(QStringLiteral(".instruments.json"))) {
+      manifestPath.chop(QStringLiteral(".instruments.json").size());
+      manifestPath += QStringLiteral(".manifest");
+    } else if (manifestPath.endsWith(QStringLiteral("instruments.json"))) {
       manifestPath.chop(QStringLiteral("instruments.json").size());
       manifestPath += QStringLiteral("instruments.manifest");
     }
@@ -16643,7 +16666,7 @@ void MainWindow::refreshFromModel() {
   // the JSON key and the name is its value: `"17": "phh"`.
   ff4InstrumentNames_.clear();
   if (driverId_ == "ff4") {
-    const std::filesystem::path namesPath = "FF4SNES/names.json";
+    const std::filesystem::path namesPath = akseq::config::instrumentCatalogPath("ff4", "names");
     if (std::filesystem::exists(namesPath)) {
       std::ifstream nf(namesPath);
       std::string line;
@@ -17805,7 +17828,7 @@ std::shared_ptr<const akseq::play::AkaoBank> MainWindow::ff5BankWithNames(
   // through to the existing behaviour rather than inventing a name.
   std::map<int, std::string> names;
   {
-    std::ifstream nf("FF5SNES/names.json");
+    std::ifstream nf(akseq::config::instrumentCatalogPath("ff5", "names"));
     std::string line;
     while (nf && std::getline(nf, line)) {
       const auto colon = line.find(':');

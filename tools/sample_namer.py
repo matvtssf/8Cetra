@@ -37,7 +37,7 @@ Controls
 Usage
     python sample_namer.py [folder] [--names PATH] [--candidates PATH]
 
-    --names       where names are read and written. Defaults to FF7PSF/names.json when that exists
+    --names       where names are read and written. Defaults to instruments/ff7.names.json when that exists
                   (the bank's own directory, which is where the application reads them from),
                   otherwise names.json in the audition folder. Names found only in the folder's
                   own names.json are folded in, so an older working copy is never lost.
@@ -63,26 +63,26 @@ DEFAULT_FOLDER = os.path.join("scratch", "audition")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The application reads articulation names from the bank's own directory (see
 # core/include/akseq/config/instrument_names.h), so that is where the namer writes by default.
-DEFAULT_NAMES = os.path.join(REPO_ROOT, "FF7PSF", "names.json")
+DEFAULT_NAMES = os.path.join(REPO_ROOT, "instruments", "ff7.names.json")
 DEFAULT_CANDIDATES = os.path.join(REPO_ROOT, "scratch", "sf2", "candidates.json")
 
 BANK_PRESETS = {
     "ff7": {
         "folder": os.path.join(REPO_ROOT, "scratch", "audition"),
-        "names": os.path.join(REPO_ROOT, "FF7PSF", "names.json"),
-        "instruments": os.path.join(REPO_ROOT, "FF7PSF", "instruments.json"),
+        "names": os.path.join(REPO_ROOT, "instruments", "ff7.names.json"),
+        "instruments": os.path.join(REPO_ROOT, "instruments", "ff7.instruments.json"),
         "candidates": os.path.join(REPO_ROOT, "scratch", "sf2", "candidates.json"),
     },
     "ff4": {
         "folder": os.path.join(REPO_ROOT, "FF4SNES", "audition"),
-        "names": os.path.join(REPO_ROOT, "FF4SNES", "names.json"),
-        "instruments": os.path.join(REPO_ROOT, "FF4SNES", "instruments.json"),
+        "names": os.path.join(REPO_ROOT, "instruments", "ff4.names.json"),
+        "instruments": os.path.join(REPO_ROOT, "instruments", "ff4.instruments.json"),
         "candidates": os.path.join(REPO_ROOT, "FF4SNES", "audition", "candidates.json"),
     },
     "ff5": {
         "folder": os.path.join(REPO_ROOT, "FF5SNES", "audition"),
-        "names": os.path.join(REPO_ROOT, "FF5SNES", "names.json"),
-        "instruments": os.path.join(REPO_ROOT, "FF5SNES", "instruments.json"),
+        "names": os.path.join(REPO_ROOT, "instruments", "ff5.names.json"),
+        "instruments": os.path.join(REPO_ROOT, "instruments", "ff5.instruments.json"),
         "candidates": os.path.join(REPO_ROOT, "FF5SNES", "audition", "candidates.json"),
     },
     "ff6": {
@@ -235,12 +235,12 @@ GM_PATCH_VALUES: list[str] = [label for _num, label in GM_INSTRUMENTS]
 # instrument gets its GM PROGRAM (0-127); a drum-kit piece gets its GM PERCUSSION NOTE (35-81),
 # which is what General MIDI actually names a kit piece by -- channel 10 ignores the program and
 # keys the kit by note. 128 is neither: it is this project's own "percussion, unspecified" marker,
-# which FF4SNES/instruments.json writes on its nine drum rows and which
+# which instruments/ff4.instruments.json writes on its nine drum rows and which
 # `inferInstrumentKindFromName` reads as a drum rather than as a patch.
 #
 # THE FIRST SIX DRUM ROWS USED TO RETURN THAT MARKER, which told the user nothing: `kick` and
 # `crash` came out identical, and neither said which kit piece it was. They now return the note
-# the kit piece is named by, matching FF5SNES/instruments.json's own entries (kick 35, hsnare 38,
+# the kit piece is named by, matching instruments/ff5.instruments.json's own entries (kick 35, hsnare 38,
 # rsnare 40, chh 42, ohh 46, crash 49, conga 62, maracas 70, guiro 73, clave 75, clap 39). The
 # marker is still what a name this table cannot place gets, which is the honest answer for it.
 #
@@ -340,7 +340,7 @@ class Sampler:
 
     Knows nothing about the UI. `names_path` is where names are read AND written; it defaults to
     names.json beside the WAVs, but the application reads them from the bank's own directory, so
-    main() points it at FF7PSF/names.json when that exists.
+    main() points it at instruments/ff7.names.json when that exists.
     """
 
     def __init__(self, folder: str, names_path: str | None = None,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fill the GM drum NOTE numbers in FF7PSF/instruments.json.
+"""Fill the GM drum NOTE numbers in instruments/ff7.instruments.json.
 
 WHY. FF7's instrument list marks 26 rows as drums and gives every one of them a `gm_patch` in
 115..119 -- General MIDI's PERCUSSIVE PROGRAMS (115 Woodblock, 116 Taiko, 117 Melodic Tom, 118 Synth
@@ -23,7 +23,7 @@ WHAT IS MEASURED AND WHAT IS A JUDGEMENT
 
 USAGE
     python tools/fill_ff7_gm.py              # report only
-    python tools/fill_ff7_gm.py --write      # rewrite FF7PSF/instruments.json
+    python tools/fill_ff7_gm.py --write      # rewrite instruments/ff7.instruments.json
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-INSTRUMENTS = os.path.join(ROOT, "FF7PSF", "instruments.json")
+INSTRUMENTS = os.path.join(ROOT, "instruments", "ff7.instruments.json")
 
 # General MIDI Level 1 percussion, channel 10. The numbers are the standard ones and everything in
 # this file is named by them; tests/instrument_model.cpp pins the handful the export test uses.
@@ -98,7 +98,7 @@ FF7_DRUM_NOTES: dict[str, tuple[int, str, str]] = {
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--write", action="store_true", help="rewrite FF7PSF/instruments.json")
+    ap.add_argument("--write", action="store_true", help="rewrite instruments/ff7.instruments.json")
     args = ap.parse_args()
 
     with open(INSTRUMENTS, "r", encoding="utf-8") as fh:

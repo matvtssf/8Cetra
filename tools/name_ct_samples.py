@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Name Chrono Trigger's 87 samples. Every name lands in CTSNES/sample_library.json.
+"""Name Chrono Trigger's 87 samples. Every name lands in instruments/ct.sample_library.json.
 
 WHICH SCRIPT THIS IS A COPY OF, AND WHAT CHANGED. It is `tools/name_ff6_samples.py` (the window the FF6
 bank was named in), copied for CT after the V4-CT driver work: the same `tools/sample_namer.py` window --
@@ -9,7 +9,7 @@ lookups changed:
 
     tools/name_ff6_samples.py                     tools/name_ct_samples.py
     names keyed by `snes_srcn_NN`                 names keyed by `ct_sample_NN`
-    writes FF6SNES/sample_library.json            writes CTSNES/sample_library.json
+    writes instruments/ff6.sample_library.json            writes instruments/ct.sample_library.json
     prefills byte-identical FF5 names             prefills byte-identical FF6 names (content join)
     classify: FF6's own keyword table             no classify (the CT palette is unknown; you name it)
 
@@ -48,11 +48,11 @@ import sys
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TOOLS_DIR)
 
-MANIFEST = os.path.join(REPO_ROOT, "CTSNES", "sample_library.json")
+MANIFEST = os.path.join(REPO_ROOT, "instruments", "ct.sample_library.json")
 WAV_DIR = os.path.join(REPO_ROOT, "scratch", "ct", "samples", "wav")
 BRR_DIR = os.path.join(REPO_ROOT, "scratch", "ct", "samples", "brr")
-FF6_MANIFEST = os.path.join(REPO_ROOT, "FF6SNES", "sample_library.json")
-FF5_LIBRARY = os.path.join(REPO_ROOT, "FF5SNES", "sample_library.json")
+FF6_MANIFEST = os.path.join(REPO_ROOT, "instruments", "ff6.sample_library.json")
+FF5_LIBRARY = os.path.join(REPO_ROOT, "instruments", "ff5.sample_library.json")
 KEY_FORMAT = "ct_sample_%02d"
 
 # A BRR "silent block": 02 00*8 (shift 2, filter 0, no END, zero data) or 00 00*8. The CT manifest records
@@ -297,7 +297,7 @@ class CtApp(namer.App):
         # manifest-backed one has to be installed before super().__init__ runs, in every entry point.
         namer.Sampler = CtSampler
         super().__init__(root, folder, manifest_path, candidates_path)
-        self.root.title("Chrono Trigger sample namer -- CTSNES/sample_library.json")
+        self.root.title("Chrono Trigger sample namer -- instruments/ct.sample_library.json")
         self._add_metadata_widgets()
         self._trim_ui()
         self.root.update_idletasks()
@@ -482,7 +482,7 @@ def prefill(manifest: Manifest) -> int:
 def report(manifest: Manifest) -> int:
     named = sum(1 for row in manifest.rows_by_index.values() if str(row.get("name", "")).strip())
     total = len(manifest.rows_by_index)
-    print("CTSNES/sample_library.json -- %d rows, %d named, %d still empty"
+    print("instruments/ct.sample_library.json -- %d rows, %d named, %d still empty"
           % (total, named, total - named))
     data = manifest.data
     print("  format: %s" % data.get("format", "?"))

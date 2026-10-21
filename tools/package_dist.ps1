@@ -109,11 +109,13 @@ function Step([string]$m) { Write-Host "`n=== $m" -ForegroundColor Cyan }
 # matches no coherent state. This hashes every source file that goes into the binary; the same walk runs
 # again after the build and the script refuses to ship if the two differ.
 function Get-SourceFingerprint {
-    $roots = @('core', 'ui', 'tests', 'app', 'locales', 'tools')
+    # `instruments/` IS PART OF THE ARTIFACT NOW: the per-game definitions are committed DATA that ships
+    # beside the exe, so a data edit mid-build makes the package as incoherent as a source edit would.
+    $roots = @('core', 'ui', 'tests', 'app', 'locales', 'tools', 'instruments')
     $files = foreach ($r in $roots) {
         $p = Join-Path $repo $r
         if (Test-Path -LiteralPath $p) {
-            Get-ChildItem -LiteralPath $p -Recurse -File -Include *.cpp, *.h, *.hpp, *.c, *.txt, *.ps1 -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $p -Recurse -File -Include *.cpp, *.h, *.hpp, *.c, *.txt, *.ps1, *.json -ErrorAction SilentlyContinue
         }
     }
     $lines = foreach ($f in ($files | Sort-Object FullName)) {
@@ -268,6 +270,25 @@ if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force
 New-Item -ItemType Directory -Path $pkg -Force | Out-Null
 Copy-Item -LiteralPath $srcExe -Destination (Join-Path $pkg $ExeName)
 
+# --- 3b. THE INSTRUMENT DEFINITIONS, WHICH ARE NOT FIXTURES --------------------------------------
+# These are the project's own per-game data (names, GM numbers, drum flags, the sample libraries),
+# committed under `instruments/` and keyed by the game id the input detectors emit. They ship BECAUSE
+# they are not third-party content: the fixtures beside them (songs, ROMs, PSFs) stay behind, so the
+# package still carries no game data, and a tester with their own set still gets the instrument names.
+# Before this step the definitions were seven hard-coded paths into the repository's game folders, so the
+# packaged app listed `Program 0` ... `Program 127` on any machine but this one.
+Step 'Copying the instrument definitions (instruments/)'
+$catalogueSrc = Join-Path $repo 'instruments'
+if (-not (Test-Path -LiteralPath $catalogueSrc)) {
+    Fail 'no instruments/ folder in the source tree - the packaged app would have no instrument names'
+}
+Copy-Item -LiteralPath $catalogueSrc -Destination $pkg -Recurse
+$catalogueFiles = @(Get-ChildItem -LiteralPath (Join-Path $pkg 'instruments') -Filter *.json -File)
+if ($catalogueFiles.Count -lt 5) {
+    Fail "only $($catalogueFiles.Count) catalogue file(s) in instruments/ - expected the per-game set"
+}
+Write-Host "  $($catalogueFiles.Count) catalogue file(s): $(($catalogueFiles | ForEach-Object { $_.Name }) -join ', ')"
+
 # --- 4. Qt runtime + plugins ---------------------------------------------------------------------
 # windeployqt walks the exe's imports and copies the Qt DLLs and the plugin folders it needs
 # (platforms/qwindows.dll is the one that cannot be omitted: without it the app aborts with
@@ -378,6 +399,17 @@ WHAT IT READS
   there is none here, so open the folder yourself on first launch. Once you do, the app remembers it
   and the song list is populated on every later launch.
 
+THE INSTRUMENT DEFINITIONS, WHICH ARE INCLUDED
+  instruments\ holds this project's own per-game instrument data: program and sample names, General MIDI
+  numbers, drum flags and the sample libraries for the games this build knows (FF4, FF5, FF6, Chrono
+  Trigger, FF7, and the PSX sets). These are NOT game fixtures and they ship with the app, so a song you
+  supply yourself still shows real instrument names instead of "Program 0".
+
+  The file name is the game id the app DETECTS from your file's CONTENT (ff7, ff4, ff5, ff6, ct, ctpsx,
+  ff6psx, ...), never from your file's name, so a renamed or differently-downloaded ROM/SPC/PSF set still
+  picks the right catalogue. If you edit a catalogue, keep the <game>.<kind>.json file name. Files with no
+  matching game are left unnamed rather than borrowing another game's list.
+
 FINDING YOUR WAY AROUND
   The icon rail down the left edge is the main navigation. With a song loaded all five tabs appear:
 
@@ -417,6 +449,8 @@ WHAT IS IN THE BOX
                       Qt plugins (window style, PNG/JPEG/SVG images, SVG icons, touch input, TLS,
                       and the network-list interface qnetworklistmanager.dll)
   third-party\        Qt 6.12.0 licensing notice (SPDX identifiers and links)
+  instruments\        the per-game instrument definitions the app loads by detected game id
+                      (program/sample names, GM numbers, drum flags, sample libraries)
 
 TROUBLESHOOTING
   "Qt platform plugin could not be initialized"
@@ -566,7 +600,7 @@ Write-Host "  PATH entries left after stripping Qt/VS/CMake: $(($cleanPath -spli
 
 # One runner for every check, so all of them get the same clean environment and the same exit-code
 # handling. Returns the exit code and the captured stdout.
-function Invoke-Packaged([string]$arguments, [int]$timeoutMs) {
+function Invoke-Packaged([string]$arguments, [int]$timeoutMs, [hashtable]$extraEnv = @{}) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName                = $verifyExe
     $psi.Arguments               = $arguments
@@ -575,6 +609,7 @@ function Invoke-Packaged([string]$arguments, [int]$timeoutMs) {
     $psi.RedirectStandardOutput  = $true
     $psi.RedirectStandardError   = $true
     $psi.EnvironmentVariables['PATH'] = $cleanPath
+    foreach ($name in $extraEnv.Keys) { $psi.EnvironmentVariables[$name] = $extraEnv[$name] }
     $p = [System.Diagnostics.Process]::Start($psi)
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
@@ -638,6 +673,32 @@ foreach ($loc in 'en', 'ja') {
     Write-Host "  [4] --locale $loc --ui-strings: exit $($r.Exit)"
     Write-Host "      $(Verdict $r.Out 'ui strings:')"
     if ($r.Exit -ne 0 -or $r.Out -match ' ui strings: .*FAIL') { Write-Host $r.Out; Fail "--ui-strings failed in locale $loc inside the package" }
+}
+
+# --- Check 5: the instrument definitions really travelled --------------------------------------
+# The definitions are not fixtures: they are the project's own data, committed under instruments/ and
+# copied beside the exe in step 3b. This runs the packaged copy from OUTSIDE the repository with the
+# list-dump seam on (the run's working directory is the staged package), so the names can only come from
+# the package's own instruments/ folder. Before the migration this listed `Program 0` .. `Program 127` on
+# a clean machine; a package missing instruments/ fails HERE, which is what makes the check non-vacuous.
+$catalogueFixture = Join-Path $repo 'FF7PSF/101 The Prelude.minipsf'
+if (Test-Path -LiteralPath $catalogueFixture) {
+    $r = Invoke-Packaged "--exit-after 6000 `"$catalogueFixture`"" 60000 @{ AKSEQ_INSTRUMENT_LIST_DUMP = '1' }
+    $firstRow = ($r.Out -split "`r?`n" | Where-Object { $_ -match '^\s*\[\s*0\]' } | Select-Object -First 1)
+    Write-Host "  [5] instrument catalogue from the package: exit $($r.Exit)"
+    if ($firstRow) { Write-Host "      $firstRow" }
+    if ($r.Exit -ne 0 -or -not ($r.Out -match 'instrument list: 128 row')) {
+        Write-Host $r.Out
+        Fail 'the packaged application did not list the FF7 instrument bank'
+    }
+    if ($r.Out -match '\[\s*0\]\s+000\s+Program 0') {
+        Fail 'the packaged instrument list has no names: instruments/ is missing or unreadable in the package'
+    }
+    if (-not ($r.Out -match 'Sine Wave Mid')) {
+        Fail 'the packaged instrument list does not carry the catalogue names (instruments/ff7.*.json)'
+    }
+} else {
+    Write-Host '  [5] SKIPPED - no FF7PSF fixture on this machine to load the bank from'
 }
 
 # --- 8b. promote the verified staging folder over the previous package ----------------------------

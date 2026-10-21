@@ -6,6 +6,7 @@
 
 // THE EXACT LOOP SOLVE: the arithmetic that replaced the loop-point search in the FF6 builder below.
 #include "akseq/play/loop_alignment.h"
+#include "akseq/config/instrument_catalog.h"
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_adsr.h"
@@ -3087,11 +3088,16 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   // -1 and its programs stay unmapped.
   std::vector<std::int32_t> articulationForRow(static_cast<std::size_t>(snes::kFf6LibrarySampleCount), -1);
 
-  // THE USER'S SAMPLE NAMES, READ ONCE. `FF6SNES/sample_library.json` is the single source of truth for
-  // them -- the SAME file the namer writes -- so a name the user types appears here on the next import
-  // without a rebuild. An ABSENT, SHORT OR UNPARSEABLE FILE IS NOT AN ERROR: the join is refused and every
-  // articulation is unnamed, which is this builder's behaviour before the naming pass existed rather than an
-  // invented name.
+  // THE USER'S SAMPLE NAMES, READ ONCE. `instruments/ff6.sample_library.json` is the single source of
+  // truth for them -- the SAME file the namer writes -- so a name the user types appears here on the next
+  // import without a rebuild. An ABSENT, SHORT OR UNPARSEABLE FILE IS NOT AN ERROR: the join is refused and
+  // every articulation is unnamed, which is this builder's behaviour before the naming pass existed rather
+  // than an invented name.
+  //
+  // THE PATH IS RESOLVED, NOT HARD-CODED (config/instrument_catalog.h). It used to be the relative
+  // `FF6SNES/sample_library.json`, which meant a published build -- whose package deliberately carries no
+  // game directories -- had no FF6 sample names at all. The game id is the one `probeFf6Rom` answers from
+  // the image's content, so the user's own ROM file name plays no part in the selection.
   //
   // THE PARSE IS A SCAN AND THE ANCHOR IS WHAT MAKES IT SAFE. It reads `"name"` string values in order from
   // the `"samples"` ARRAY onward, which is exact only because the manifest holds one `name` per row AND no
@@ -3101,10 +3107,8 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   // instrument onto its neighbour's name, and a silent mis-join is worse than no names at all.
   std::vector<std::string> ff6LibraryNames;
   {
-    std::ifstream namesFile("FF6SNES/sample_library.json");
-    if (namesFile) {
-      const std::string body((std::istreambuf_iterator<char>(namesFile)),
-                             std::istreambuf_iterator<char>());
+    const std::string body = akseq::config::readInstrumentCatalog("ff6", "sample_library");
+    if (!body.empty()) {
       const std::size_t array = body.find("\"samples\"");
       std::size_t at = array == std::string::npos ? std::string::npos : array;
       while (at != std::string::npos && ff6LibraryNames.size() < snes::kFf6LibrarySampleCount) {
@@ -3119,7 +3123,7 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
       }
       if (ff6LibraryNames.size() != snes::kFf6LibrarySampleCount) {
         if (detail != nullptr) {
-          *detail = "FF6 bank: FF6SNES/sample_library.json did not yield one name per row (" +
+          *detail = "FF6 bank: instruments/ff6.sample_library.json did not yield one name per row (" +
                     std::to_string(ff6LibraryNames.size()) + " of " +
                     std::to_string(snes::kFf6LibrarySampleCount) +
                     "), so NO names were applied rather than shifting each instrument onto its "

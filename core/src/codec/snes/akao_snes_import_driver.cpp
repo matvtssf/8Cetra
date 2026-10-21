@@ -14,6 +14,7 @@
 // FF5 there is no snapshot to synthesise and no snapshot converter to keep in step with the ROM one.
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/config/instrument_catalog.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"
@@ -448,7 +449,11 @@ std::map<std::string, std::string> nestedNameMap(const std::filesystem::path& pa
 
 // FF4: the row IS a sample id, and the names file is keyed by it.
 std::string ff4NameForRow(std::span<const std::uint8_t>, int, int row) {
-  static const std::map<std::string, std::string> names = flatStringMap("FF4SNES/names.json");
+  // THE CATALOGUE IS RESOLVED, NOT HARD-CODED (config/instrument_catalog.h): `ff4.names.json` is found
+  // beside the executable (published build) or through the working directory (source tree), and the
+  // pre-migration `FF4SNES/names.json` is still read when it is the only file present.
+  static const std::map<std::string, std::string> names =
+      flatStringMap(akseq::config::instrumentCatalogPath("ff4", "names"));
   const auto it = names.find(std::to_string(row));
   if (it != names.end() && !isPlaceholderName(it->second)) return it->second;
   return ff4SampleName(row);
@@ -480,9 +485,11 @@ std::string ff5NameForRow(std::span<const std::uint8_t> image, int songIndex, in
   const std::string nameKey = std::to_string(libraryPosition + 1);
   // THE USER'S FILE FIRST, then the generated one: `instruments.json` is the file a person edits, and a
   // generated copy must never win over it. BOTH ARE NESTED, so both use `nestedNameMap`; the flat scan is for
-  // FF4's differently-shaped file.
-  for (const char* file : {"FF5SNES/instruments.json", "FF5SNES/sample_library.json"}) {
-    const auto map = nestedNameMap(file);
+  // FF4's differently-shaped file. Both paths are RESOLVED (config/instrument_catalog.h), so a published
+  // build reads `instruments/ff5.*.json` beside its executable instead of a directory that only exists in
+  // the repository.
+  for (const char* kind : {"instruments", "sample_library"}) {
+    const auto map = nestedNameMap(akseq::config::instrumentCatalogPath("ff5", kind));
     const auto it = map.find(nameKey);
     if (it != map.end() && !isPlaceholderName(it->second)) return it->second;
   }

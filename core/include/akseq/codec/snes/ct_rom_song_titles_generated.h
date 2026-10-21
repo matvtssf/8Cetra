@@ -1,5 +1,5 @@
 // GENERATED FILE -- do not edit by hand. Regenerate with
-// GENERATED-PROVENANCE generator-sha256=6bc00ebe99b766d60a4b6a4faf38e7ca4d158157e4b5376a9baac4875441ebf5 generators=tools/make_ct_rom_slot_map.py
+// GENERATED-PROVENANCE generator-sha256=e3259448671e8b0f186deee563702fdc52b9043312bc00231faba2f9a0da2dcb generators=tools/make_ct_rom_slot_map.py
 //     python tools/make_ct_rom_slot_map.py
 // (fixtures gitignored: CTSNES/Chrono Trigger (USA).sfc and the 92 CTSNES/*.spc snapshots; the evidence
 // is in scratch/ct/ct_slot_map_report.txt).

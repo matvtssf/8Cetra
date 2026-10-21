@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Name FF6's 71 ROM samples. Every name lands in FF6SNES/sample_library.json.
+"""Name FF6's 71 ROM samples. Every name lands in instruments/ff6.sample_library.json.
 
 WHICH SCRIPT THIS IS ADAPTED FROM, AND WHY. Not `tools/fill_ff5_gm.py` / `tools/fill_ff7_gm.py`:
 those are batch metadata fillers. They classify from a HARDCODED table (`NAMED_GM`, `FF7_DRUM_NOTES`),
@@ -11,7 +11,7 @@ entry. This tool keeps that window and its behaviour, and swaps only its storage
 
     tools/sample_namer.py                        tools/name_ff6_samples.py
     names keyed by the WAV file stem ("42")      names keyed by the row's stable `key`
-    writes <bank>/names.json                     writes FF6SNES/sample_library.json
+    writes <bank>/names.json                     writes instruments/ff6.sample_library.json
     + <bank>/instruments.json for the            + the four metadata fields ON THE ROW, in the same
     gm_patch / gm_bank / is_drum fields          order FF5 wrote them: gm_patch, gm_bank, is_drum,
                                                  drum_note (FF7's kit-note column)
@@ -66,15 +66,15 @@ import sys
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TOOLS_DIR)
 
-MANIFEST = os.path.join(REPO_ROOT, "FF6SNES", "sample_library.json")
+MANIFEST = os.path.join(REPO_ROOT, "instruments", "ff6.sample_library.json")
 WAV_DIR = os.path.join(REPO_ROOT, "scratch", "ff6", "samples", "wav")
 BRR_DIR = os.path.join(REPO_ROOT, "scratch", "ff6", "samples", "brr")
-FF5_INSTRUMENTS = os.path.join(REPO_ROOT, "FF5SNES", "instruments.json")
-FF5_NAMES = os.path.join(REPO_ROOT, "FF5SNES", "names.json")
-FF5_LIBRARY = os.path.join(REPO_ROOT, "FF5SNES", "sample_library.json")
+FF5_INSTRUMENTS = os.path.join(REPO_ROOT, "instruments", "ff5.instruments.json")
+FF5_NAMES = os.path.join(REPO_ROOT, "instruments", "ff5.names.json")
+FF5_LIBRARY = os.path.join(REPO_ROOT, "instruments", "ff5.sample_library.json")
 FF5_ROM = os.path.join(REPO_ROOT, "FF5SNES", "Final Fantasy V (Japan).sfc")
-FF7_INSTRUMENTS = os.path.join(REPO_ROOT, "FF7PSF", "instruments.json")
-FF7_NAMES = os.path.join(REPO_ROOT, "FF7PSF", "names.json")
+FF7_INSTRUMENTS = os.path.join(REPO_ROOT, "instruments", "ff7.instruments.json")
+FF7_NAMES = os.path.join(REPO_ROOT, "instruments", "ff7.names.json")
 FF7_AUDITION = os.path.join(REPO_ROOT, "scratch", "ff6", "samples", "ff7")
 
 # A BRR "silent block": 02 00*8 (shift 2, filter 0, no END, zero data) or 00 00*8. FF6's manifest records
@@ -342,7 +342,7 @@ class Ff6App(namer.App):
         # manifest-backed one has to be installed before super().__init__ runs, in every entry point.
         namer.Sampler = Ff6Sampler
         super().__init__(root, folder, manifest_path, candidates_path)
-        self.root.title("FF6 sample namer -- FF6SNES/sample_library.json")
+        self.root.title("FF6 sample namer -- instruments/ff6.sample_library.json")
         self._add_metadata_widgets()
         self._trim_ui()
         # Size the window to what the four columns actually need. sample_namer's fixed default is too
@@ -643,7 +643,7 @@ def prefill(manifest: Manifest) -> int:
 #
 # WHERE EACH VALUE COMES FROM, in order of strength:
 #   1. CONTENT. Ten rows are byte-identical to a sample you already named AND classified in FF5. Those
-#      take FF5's own decided values, read live from FF5SNES/instruments.json (see `classify`); FF5
+#      take FF5's own decided values, read live from instruments/ff5.instruments.json (see `classify`); FF5
 #      records a drum's kit note in `gm_patch`, so it is moved to `drum_note` and the patch becomes 128.
 #   2. NAME + THE PROJECT'S OWN TABLES. The names are yours, and several are already in the shared
 #      keyword table (`tools/sample_namer.py` GM_KEYWORD_MAP) or in the FF5/FF7 files you filled in:
@@ -811,16 +811,16 @@ def report(manifest: Manifest) -> int:
     names = manifest.names()
     named = sorted(i for i, n in names.items() if n.strip())
     empty = sorted(i for i, n in names.items() if not n.strip())
-    print("FF6SNES/sample_library.json -- %d rows, %d named, %d still empty"
+    print("instruments/ff6.sample_library.json -- %d rows, %d named, %d still empty"
           % (len(names), len(named), len(empty)))
     print("  manifest shape round-trips byte for byte: %s" % ("yes" if manifest.round_trips() else "NO"))
     print("  FF5 join sources: %d named ids, each contentHash re-verified against the FF5 ROM: %d/%d"
           % (stats["named"], stats["verified"], stats["named"]))
-    print("  CAUTION, measured: FF5SNES/sample_library.json's own contentHash column is NOT a hash of the")
+    print("  CAUTION, measured: instruments/ff5.sample_library.json's own contentHash column is NOT a hash of the")
     print("  bytes at the romAddress it records -- it agrees for %d of its %d named rows -- so the join"
           % (stats["library_hash_agrees"], stats["library_rows"]))
-    print("  uses FF5SNES/instruments.json (agrees 40/40) and cross-checks the library on name, romAddress")
-    print("  and lengthBytes, which do agree. (FF6SNES/sample_library.json's own two 'identical to an FF5")
+    print("  uses instruments/ff5.instruments.json (agrees 40/40) and cross-checks the library on name, romAddress")
+    print("  and lengthBytes, which do agree. (instruments/ff6.sample_library.json's own two 'identical to an FF5")
     print("  entry' claims hold: both hashes agree there for FF5 ids 13 and 7.)")
     print()
     print("BYTE-IDENTICAL TO A NAME YOU ALREADY SET IN FF5 -- joined on sha1/contentHash, never on a slot")
@@ -837,7 +837,7 @@ def report(manifest: Manifest) -> int:
         for item in ambiguous:
             print("    %-14s %s (sha1 %s)" % (item["key"], " / ".join(item["names"]), item["sha1"]))
     print()
-    print("FF7 -- no content join exists: FF7PSF/instruments.json carries no hash at all (name, gm_patch,")
+    print("FF7 -- no content join exists: instruments/ff7.instruments.json carries no hash at all (name, gm_patch,")
     print("  gm_bank, is_drum only), and FF7 stores PlayStation SPU ADPCM while FF6 stores SNES BRR, so no")
     print("  two byte streams can be identical. The recorded acoustic check (scratch/ff6/samples/")
     print("  match_acoustic.txt, match_waveform.txt) recovered the matching FF7 name for only 1 of the 10")

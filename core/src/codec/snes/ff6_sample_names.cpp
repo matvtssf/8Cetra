@@ -8,6 +8,7 @@
 #include <iterator>
 
 #include "akseq/codec/snes/ff6_sample_library_generated.h"
+#include "akseq/config/instrument_catalog.h"
 
 namespace akseq::codec::snes {
 namespace {
@@ -24,9 +25,10 @@ namespace {
 // names at all: it would look like a successful mapping.
 std::vector<std::string> readNames() {
   std::vector<std::string> names;
-  std::ifstream file("FF6SNES/sample_library.json");
-  if (!file) return names;
-  const std::string body((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  // ONE RESOLUTION FOR EVERY CATALOGUE (config/instrument_catalog.h): the game id comes from the FF6
+  // content probe, and the file is `instruments/ff6.sample_library.json` in a published build.
+  const std::string body = akseq::config::readInstrumentCatalog("ff6", "sample_library");
+  if (body.empty()) return names;
 
   const std::size_t array = body.find("\"samples\"");
   std::size_t at = array == std::string::npos ? std::string::npos : array;

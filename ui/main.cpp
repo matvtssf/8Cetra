@@ -6,6 +6,7 @@
 
 #include "shell.h"
 #include "akseq/config/settings.h"
+#include "akseq/config/instrument_catalog.h"
 #include "akseq/loc/loc.h"
 #include "mcp/akseq_debug_seams.h"
 #include "mcp/akseq_mcp.h"
@@ -24,6 +25,8 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 int main(int argc, char** argv) {
   QApplication app(argc, argv);
@@ -55,6 +58,24 @@ int main(int argc, char** argv) {
     const QString code = parser.value(opts.localeOption).trimmed().toLower();
     akseq::loc::setLocale(code.startsWith(QStringLiteral("ja")) ? akseq::loc::Locale::Japanese
                                                                : akseq::loc::Locale::English);
+  }
+
+  // THE INSTRUMENT CATALOGUE FOLLOWS THE EXECUTABLE, NOT THE WORKING DIRECTORY
+  // (config/instrument_catalog.h). A portable copy is normally launched by double-click, whose working
+  // directory IS the exe's folder, but a shortcut, a debugger or a check can start it elsewhere.
+  // Registering the exe's folder and its parents means `instruments/`, shipped beside `8Cetra.exe`, is
+  // found either way. This happens BEFORE the window is constructed because the window loads the FF7
+  // articulation names in its own startup and those come from the same folder.
+  {
+    std::vector<std::filesystem::path> catalogDirs;
+    std::filesystem::path dir(QCoreApplication::applicationDirPath().toStdString());
+    for (int depth = 0; depth < 4 && !dir.empty(); ++depth) {
+      catalogDirs.push_back(dir / "instruments");
+      const std::filesystem::path parent = dir.parent_path();
+      if (parent == dir) break;
+      dir = parent;
+    }
+    akseq::config::setInstrumentCatalogSearchDirs(std::move(catalogDirs));
   }
 
   akseq::ui::MainWindow window;
