@@ -767,6 +767,53 @@ row: `$D9 TransposeAbs` / `$DA TransposeRel` were applied twice.
   audit's own 17-song count -- plus the synthetic check and the cartridge percussion-kit register check (the
   transposed drums land off the kit's keys). Restoring the fix returns 426 checks / 0 failures.
 
+## 6H. The pan effect (`$CD`/`$CE`) is a triangle pan LFO: measured (2026-10-20)
+
+The user: *"1. Ruined World's missing panbrello (assuming LFO integration would be the same as FF6's)"*. The
+converter drops `$CD`/`$CE` on purpose, with the comment that "a slide travels once to a value, an LFO
+oscillates" -- a reading docs/50 section 4 itself recorded as unresolved. The headless-Mesen oracle settles
+it (`scratch/ct/pan_report.md`, `scratch/ct/pan_timeseries.csv`), and the user was right: it oscillates.
+
+* **THE MEASUREMENT.** `201 Ruined World.spc`, per-emulated-frame DSP registers: voices 3/4/5 run ONE
+  synchronous triangle pan oscillation about centre -- **period 66 frames = 0.911 Hz**, half-period 33
+  driver updates, constant step 4/3/3 VOL units per update, depth 95/82/74 units (pan +48..-47, +41..-41,
+  +37..-37, symmetric about centre; the depth scales with the voice's own volume). A second, slower LFO
+  runs on voice 2: period 525 frames = **0.114 Hz**, full left-to-right (depth 218 units). Both are active
+  for the whole 100 s trace (no onset/stop inside the window; the capture is mid-gesture).
+* **CORRIDORS HAS BOTH FORMS, PER SITE.** `304 Corridors of Time.spc`: a 258-frame = **0.233 Hz** triangle
+  on voices 5/6, PLUS a repeated fast gesture on voice 3 (3 legs in 16-17 frames, step 53 units, repeating
+  every ~129 frames), PLUS target-seeking RAMPS (one direction, then stop, no reversal) on voices 0/1/2/7.
+  The discriminator is REVERSAL, not the command name: an oscillating site is an LFO, a site that travels
+  one way and stops is a ramp.
+* **THE CONTROL.** `104 Peaceful Days` (no `$CD`) shows NO pan gesture in 25 s: the detector's negative
+  control passes.
+* **THE OPERAND LAW, first two points.** The converter now prints every `$CD` site's operands. Ruined
+  World's sites are: t0 speed 40/target 235, t1 speed 68/target 56, t2 speed 192/target 127, t3 speed
+  24/target 90, t4 speed 24/target 100, t5 speed 24/target 90; Corridors' two sites are speed 192, targets
+  127 and 129. Correlating with the trace (OneToOne: voice = track): **speed 24 -> 0.911 Hz and speed 192
+  -> 0.114 Hz, i.e. frequency x speed = 21.9** -- so the rate law is `f = 21.9 / speed` Hz (0.9125 Hz and
+  0.1141 Hz against the measured 0.911 / 0.114). The DEPTH law is being settled from the same traces (the
+  mirror rule `target` vs `$7F - target` predicts a pan span that the measured VOL swings do not yet
+  confirm); until it is measured the sites stay dropped-and-counted rather than being invented.
+* **WHERE THE CONVERSION GOES.** FF7's model has a real pan LFO -- `0xBC PanLfo(raw rate, form)`, `0xBD
+  PanLfoDepth`, `0xBE PanLfoOff` -- and the Player decodes and applies all three, so the oscillating form
+  has a faithful native target with NO per-tick bake. The ramp form has `0xAB PanFade` (length, target).
+  The FF4/FF5/FF6 output writers are the other half of the user's ruling: those drivers have no pan LFO,
+  only a one-way pan slide, so a pan LFO written to them must be BAKED as a chain of the target driver's
+  own pan-slide commands (a few bytes per step, never a per-tick pan write) -- "Panbrello must be baked
+  with pan slides that FF4/5/6snes use if those are the output drivers" (2026-10-20).
+
+## 6I. The native `ct` writer's percussion pitch: a measured open delta (2026-10-20)
+
+The CT output proof (section 8, `scratch/ct/ct_output_mesen.md`) passed boot/play, the drums and the PWM,
+and found one real delta worth recording before it is fixed: in the written file the base's drum hits key
+through the kit at pitch register 5416 (kit key 67) while the SOURCE snapshot plays the same SRCN at 5738
+(kit key 68), i.e. **+99.6 cents**. The written file's `$F120` kit is byte-identical to the base's, so the
+most likely causes are (a) the base hits a different kit INDEX whose SRCN is also 37, or (b) the source
+track's `$D9` transpose reaches the driver's percussion path while our model's drum notes (key `60+index`,
+kit row law) carry no transpose. Settling which is one short trace; until then the export's percussion
+pitch is a named open delta and the round's tests do not claim it.
+
 ## 7. Where this deliberately stops
 
 * **The instrument definition is the user's, as they asked.** The bank names rows from

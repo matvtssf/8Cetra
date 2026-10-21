@@ -919,3 +919,37 @@ to support it too").
     219, ff9_import 2,437, psf_library_optional 48 (the _lib search now never takes a sibling folder's
     library -- that broke psf_writer and could cross-attach sets). Full ctest 137/137 after the parallel CT
     round's trees settled.
+
+2026-10-20 CT round, second entry (after the four measurement/fix increments)
+  * ADSR, TRANSPOSE, DELAY-TRACK, TRUMPET/SAMPLE-RATE, WHOLE-LIBRARY, OZZIE MISROUTE and the native CT
+    OUTPUT DRIVER all landed this round; the commits are 4a3c2e1, 042eeb9, 02a744c, bba734a, 408d363,
+    3afe646 (sample library), 44ac08e (CT output driver Phase 1 + provenance correction: 3afe646 had
+    accidentally carried the parallel PSX workstream's STAGED files because the git index is shared;
+    none of their work was modified, and 44ac08e's message names every swept path), a06c693 (Ozzie),
+    4ccc020 (the three CT measurement tools). docs/94 gained §6F (envelope), §6G (transpose), §6H (pan),
+    §6I (the CT writer's percussion-pitch delta).
+  * THE NATIVE CT OUTPUT DRIVER (Phase 1, same game) is REAL AND PROVEN IN MESEN: `--export-psf` on
+    `102 Chrono Trigger.spc` writes 65,920 bytes built on the unmodified CT driver, PC `$0C08`; Mesen
+    boot/play PASS (1800/1800 frames, all 8 voices, ARAM differs from the base ONLY inside the song
+    region, DSP regs 128/128 identical, DIR 40/40 payloads identical), drums PASS through the driver's
+    own `$F120` kit (118 key-ons on SRCN 37 all at kit key 67's pitch and pan; a melodic reading is 500
+    cents away), PWM PASS from the `.spc` route (`999 Blackbird (Inside)` -> voice 1 plays SRCN 16 for
+    2400 frames while $1DC2 takes exactly the 33..63/64 triangle, full period 20.0 frames = 3.005 Hz
+    against the 3.05 Hz law). One delta is open and named: the base's drum sounds +99.6 cents above the
+    written file (see docs/94 §6I; hypotheses are a second kit entry with the same SRCN, or the source
+    track's `$D9` reaching the percussion path).
+  * MEASURED AND STILL OPEN: (a) the pan effect `$CD` is a TRIANGLE PAN LFO (0.911 Hz on Ruined World,
+    0.233 Hz on Corridors, both plus target-seeking ramps on other voices; control song has none); the
+    RATE law is measured as `f = 21.9 / speed` from the site operands (24 -> 0.911 Hz, 192 -> 0.114 Hz),
+    the DEPTH law is not yet settled, so the sites are still dropped and counted with their operands
+    printed; (b) the pitch-modulation pairing law is now measured (S-DSP adjacent pairs with the EVEN
+    voice as modulator: 1<-0, 3<-2, 5<-4; masks 42->10->2->0 as carriers release; voice 0 runs NON=1, so
+    the flagship `999 Voice of Lavos` case is a NOISE-MODULATED CARRIER) and the implementation is not
+    done; (c) the flute's source row has a one-octave natural-rate anomaly (883.3 Hz natural vs 441.8 Hz
+    implied by its `$00FF` tuning word) that the loop fix does not address.
+  * ENVIRONMENT BLOCKERS AT THE FINAL BAR (not code): GUI invocations in this checkout now exit
+    -1073740791 = 0xC0000409 from ucrtbase.dll AFTER printing their verdict, and the same crash affects
+    PRE-EXISTING binaries (`build-ctdrv`, the promoted `dist/8Cetra/8Cetra.exe`), so it is environmental
+    and predates this round's changes. Separately, a user-launched `build-ui\\ui\\akseq-qt.exe` (pid
+    34004, 19:36) holds the link, so the canonical `build-ui` relink refuses with LNK1104 and the package
+    cannot be rebuilt while that app runs. ctest on `build-crash` is 137/137 green.

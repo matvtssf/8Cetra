@@ -10016,7 +10016,10 @@ std::vector<std::string> MainWindow::individualFileSelfTest() {
   const SpcCase spcCases[] = {
       {"ff4spc", "FF4SNES/01 The Prelude.spc", "ff4"},
       {"ff5spc", "FF5SNES/101 Ahead on our Way.spc", "ff5"},
-      {"ctspc", "CTSNES/101 Presentiment.spc", "ff6"},
+      // A CT `.spc` source reports the `ct` driver id since the native V4-CT output driver landed (the
+      // source's own game is what the Song Info pane and the output-target rule must name); this selftest
+      // still expected ff6 and was the one failing case in the selftests run.
+      {"ctspc", "CTSNES/101 Presentiment.spc", "ct"},
   };
   for (const SpcCase& testCase : spcCases) {
     if (!std::filesystem::exists(testCase.path)) {

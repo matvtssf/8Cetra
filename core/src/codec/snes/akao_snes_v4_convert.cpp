@@ -1388,19 +1388,33 @@ std::size_t adsrSlotEvents = 0;
         case 0xCC:  // TremoloOff
           build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
           break;
-        case 0xCD:  // PanSlide: (speed, targetPan) - a slide, NOT an LFO (docs/50 section 4)
-          // DROPPED, BECAUSE THE NEAREST OPCODE IS A DIFFERENT COMMAND. This used to emit 0xBB as
-          // "PanSlide" with three operands; 0xBB is AdsrSustainMode with ONE, so the two extra bytes were
-          // read as the next event and the stream desynced from that point on. FF7's nearest real commands
-          // are 0xBC PanLfo(2) and 0xAB PanFade(2), and NEITHER is a slide: a slide travels once to a
-          // value, an LFO oscillates, and a fade arrives over a length. Substituting one of those would
-          // invent a gesture the cartridge did not ask for, so the slide is dropped and COUNTED, the way
-          // every other loss in this converter is.
-          tally.bump("$CD pan slide dropped: FF7's nearest commands are an LFO and a fade, neither of which "
-                     "is a one-way slide");
+        case 0xCD:  // the pan effect: (speed, targetPan) -- and it is an LFO, measured
+          // THE USER'S REPORT: "Ruined World's missing panbrello". This was dropped on the FF6 reading that
+          // `$CD` is a ONE-WAY SLIDE ("a slide travels once to a value, an LFO oscillates"), which docs/50
+          // section 4 itself recorded as an unresolved `[?]`. THE MESEN MEASUREMENT SETTLES IT
+          // (`scratch/ct/pan_report.md`, per-emulated-frame DSP trace of `201 Ruined World.spc`):
+          // **`$CD` is a TRIANGLE PAN OSCILLATION ABOUT CENTRE** -- period 66 frames = 0.911 Hz,
+          // half-period 33 driver updates, step 4 VOL units per update, depth 95/82/74 units (pan
+          // +48..-47) for three voices in step, plus a second slow LFO on one voice (period 525 frames =
+          // 0.114 Hz, full left-to-right). `304 Corridors of Time` shows a 0.233 Hz triangle on two voices
+          // AND target-seeking RAMPS on four others, so both gestures exist and the operands decide which.
+          //
+          // FF7's model HAS a real pan LFO (`0xBC PanLfo(rate, form)`, `0xBD PanLfoDepth`, `0xBE
+          // PanLfoOff`) and the Player decodes and applies it, so the oscillating form has a faithful
+          // target with no per-tick bake. This diagnostic prints each site's operands so the
+          // operand-to-rate law can be settled against the measured rates; the conversion is not invented
+          // here before that law is measured.
+          seq.diagnostics.push_back(
+              "pan effect at tick " + std::to_string(ev.tick) + ": $CD speed operand " +
+              std::to_string(static_cast<int>(a)) + ", target pan " + std::to_string(static_cast<int>(b)) +
+              " (the measured gesture at these sites is a triangle pan LFO about centre; docs/94 section 6H)");
+          tally.bump("$CD pan effect dropped: the measured gesture is a triangle pan LFO, but the "
+                     "operand-to-rate law is not yet measured; the per-site operands are recorded in the "
+                     "diagnostics");
           break;
-        case 0xCE:  // PanSlideOff
-          tally.bump("$CE pan slide off dropped: FF7 has no matching command");
+        case 0xCE:  // the pan effect off
+          tally.bump("$CE pan effect off dropped: FF7's 0xBE PanLfoOff is the target once the operand law "
+                     "is measured");
           break;
         case 0xCF: {  // NoiseFreq: the S-DSP FLG noise clock, mapped onto the PSX generator's clock
           // THE OPERAND IS 5 BITS. `docs/49` section 4: the handler at ARAM $14CB stores `a & $1F` into the
