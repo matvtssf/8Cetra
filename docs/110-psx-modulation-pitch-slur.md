@@ -191,3 +191,37 @@ refusal instead of exported silence. The source-side laws here are independent o
 
 * 2026-10-20 — round opened by the user's request; Sony libsnd and TOSE SNTp measurement + implementation landed;
   see docs/109 for the VERSION_3_2 target-side measurement and the export-base capability question.
+
+## 9. Correction (2026-10-20, round 4): the B4 rate law and slurs under a vibrato
+
+The user heard FF5 PSX and reported two things the first implementation got wrong: *"The vibrato is missing
+except for that one weird spot in Silent Beyond"* and *"the slurs aren't playing … there isn't even a pitch bend
+parsed and the vibrato is erroring out during the parts where there's supposed to be slurs."* Both were real:
+
+1. **The B4 rate code ignored the wave form.** The Player's law is
+   `hz = (6.25 * 39) / (code * loopLength(shape))` (`player.cpp` `lfoRateHzForCode`; loop lengths from
+   `play/lfo_forms.h`: shape 1 square = 2 entries, shape 9 triangle = 16, shape 6 sine = 39). The importer used
+   `code = 6.25 / hz` for every shape, which plays a square run ~19.5x too fast and a triangle run ~2.4x too
+   fast. A two-level streamed vibrato therefore rendered as ~61 Hz roughness instead of ~4.5 Hz: the vibrato was
+   inaudible everywhere except where the source's own extremes happened to be slow enough to still be heard.
+   `vibratoRateOperand(hz, shape)` now uses the shape's own loop length.
+2. **Vibrato vs slur was decided by "any direction change".** A slur gesture in this format is a bend up and
+   back (one reversal); a held bend dithers by a few wheel units every 40–80 ticks. Under the old
+   `directionChanges >= 1` rule both became a B4 vibrato whose depth was the whole run's peak-to-peak — the
+   slur disappeared and the vibrato sounded like a warble. Detection is now RATE-based: a vibrato needs
+   `>= 4` reversals with a mean half-period `<= 30` model ticks. Everything else is carried event by event
+   as A4/D8 movement, so a slur is always a pitch bend the user can see.
+3. **A vibrato on a moving centre** (the Silent Beyond ending: a ramp up to +0.85 st, a 1.7 s hold with dither,
+   a ramp back) is now decomposed: a least-squares trend is carried as A4/D8 and only the residual oscillation
+   as B4/B5. Before this the whole gesture was one B4 arm per note and there was no A4/D8 at all.
+
+Measured effect (`psfinfo --psx-import`): 218 The Silent Beyond `a4=78 → 192`, `d8=77 → 223`, the four
+B4 arms in the ending passage drop to 9 smaller arms over the whole document and the ending now carries pitch
+bends; 103 Four Valiant Hearts' 25 vibrato runs now arm B4 at the triangle law for ~4.5 Hz and the B5 depth
+produces the source's ±10-cent swing (oracle PITCH alternates 3438/3458 every ~110 ms). FF1 Origins keeps 90 B4
+arms (6 square runs). Guards in `tests/ps1seq_import.cpp`: `[3b2]` pins the 103 rate/depth and the 218 ending
+A4/D8, case (f) pins the triangle rate through the 16-entry loop, case (h) pins that a single up-and-back bend is
+a slur with no B4, case (i) pins the slur-under-vibrato decomposition.
+
+* 2026-10-20 — round 4: the user's follow-up on FF5 PSX (vibrato rate law, slur gestures, vibrato on a moving
+  centre); docs/110 §9, tests [3b2] + cases (f)(h)(i).

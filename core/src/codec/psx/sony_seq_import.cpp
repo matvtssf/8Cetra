@@ -761,11 +761,17 @@ int vibratoDepthOperand(double cents) {
   return 0x80 | std::clamp(depth, 1, 127);
 }
 
-// The B4 rate operand for a cycle frequency: the Player's own law is `rateHz = 6.25 / code` for the
-// standard vibrato shape (player.h kAkaoVibratoRate1Hz / code).
-int vibratoRateOperand(double hz) {
+// The B4 rate operand for a cycle frequency AND shape: the Player's law is
+// `hz = (6.25 * 39) / (code * loopLength(shape))` (player.cpp lfoRateHzForCode). The loop length per
+// shape comes from play/lfo_forms.h: shape 1 (square) has count 5 / loopStart 0 -> 2 entries, shape 9
+// (triangle) 19 -> 16, shape 6 (sine) 159/117 -> 39. The old code used 6.25/hz for every shape, which
+// made a two-level (square) streamed vibrato run ~19x too fast and a triangle one ~2.4x too fast: the
+// user's "the vibrato is missing except for that one weird spot" on FF5 PSX.
+int vibratoRateOperand(double hz, int shape) {
   if (hz <= 0.0) return 6;
-  return std::clamp(static_cast<int>(std::lround(6.25 / hz)), 1, 127);
+  const double loopLength = shape == 1 ? 2.0 : (shape == 9 ? 16.0 : 39.0);
+  const double code = (6.25 * 39.0) / (hz * loopLength);
+  return std::clamp(static_cast<int>(std::lround(code)), 1, 127);
 }
 
 Event makeControlEvent(int tick, std::uint8_t opcode, Category category, const char* mnemonic,
@@ -1573,15 +1579,28 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
   }
   struct BendRun {
     std::vector<const BendRecord*> events;
-    bool periodic = false;
-    int shape = 6;                   // FF7 LFO form: 1 square, 9 triangle, 6 sine
-    double amplitudeFraction = 0.0;  // half the peak-to-peak fraction
-    double halfPeriodTicks = 0.0;    // mean spacing between alternating extrema
+    // Per event: the wheel fraction carried as A4/D8. A genuine vibrato carries only its moving
+    // CENTRE here (the oscillation goes to B4/B5); a slur or ramp carries its raw staircase values.
+    std::vector<double> carryFraction;
+    bool periodic = false;            // a genuinely alternating streamed vibrato
+    int shape = 6;                    // FF7 LFO form: 1 square, 9 triangle, 6 sine
+    double amplitudeFraction = 0.0;   // half the RESIDUAL peak-to-peak, in wheel fraction
+    double halfPeriodTicks = 0.0;     // mean residual-extrema spacing, model ticks
+    int reversals = 0;
+    bool hasTrend = false;            // the oscillation sits on a moving centre (slur + vibrato)
   };
   std::map<int, std::vector<BendRun>> programRuns;      // stable storage: no reallocation below
   std::map<const BendRecord*, const BendRun*> runOfEvent;
+  std::map<const BendRecord*, double> carryFractionOfEvent;
   constexpr int kRunGapTicks = 96;                     // 2 quarters: a longer gap starts a new gesture
   constexpr double kPeriodicAmplitudeFraction = 0.01;  // 2 cents at a 2-semitone range
+  // VIBRATO vs SLUR is a RATE question, not an amplitude one. A streamed vibrato alternates every few
+  // model ticks (103 Four Valiant Hearts: one reversal per 12 ticks); a slur or a held bend dithers
+  // every 40..80 ticks. Measuring only "direction changes >= 1" made every slur (up-then-back) and every
+  // held bend a B4 warble: the user's "the vibrato is erroring out during the parts where there's
+  // supposed to be slurs" / "there isn't even a pitch bend parsed" on FF5 PSX.
+  constexpr int kVibratoMaxHalfPeriodTicks = 30;
+  constexpr int kVibratoMinReversals = 4;
   for (auto& [program, events] : programBends) {
     std::vector<BendRun> runs;
     std::vector<const BendRecord*> run;
@@ -1590,58 +1609,97 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
       if (run.empty()) return;
       BendRun info;
       info.events = run;
-      double minimum = 1e9;
-      double maximum = -1e9;
-      int directionChanges = 0;
-      int previousDirection = 0;
+      std::vector<double> fractions(run.size());
       for (std::size_t i = 0; i < run.size(); ++i) {
-        const double fraction = (static_cast<double>(run[i]->value) - 8192.0) / 8192.0;
-        minimum = std::min(minimum, fraction);
-        maximum = std::max(maximum, fraction);
-        if (i == 0) continue;
-        const double previous = (static_cast<double>(run[i - 1]->value) - 8192.0) / 8192.0;
-        const double delta = fraction - previous;
+        fractions[i] = (static_cast<double>(run[i]->value) - 8192.0) / 8192.0;
+      }
+      // Reversal ticks on the raw stream (zero deltas ignored).
+      std::vector<int> reversalTicks;
+      int previousDirection = 0;
+      for (std::size_t i = 1; i < run.size(); ++i) {
+        const double delta = fractions[i] - fractions[i - 1];
         const int direction = delta > 1e-9 ? 1 : (delta < -1e-9 ? -1 : 0);
         if (direction != 0 && previousDirection != 0 && direction != previousDirection) {
-          ++directionChanges;
+          reversalTicks.push_back(run[i]->tick);
         }
         if (direction != 0) previousDirection = direction;
       }
-      info.amplitudeFraction = (maximum - minimum) * 0.5;
-      info.periodic = run.size() >= 3 && directionChanges >= 1 &&
+      info.reversals = static_cast<int>(reversalTicks.size());
+      double meanHalfPeriod = 0.0;
+      if (reversalTicks.size() >= 2) {
+        meanHalfPeriod = static_cast<double>(reversalTicks.back() - reversalTicks.front()) /
+                         static_cast<double>(reversalTicks.size() - 1);
+      }
+      // The slow component: a least-squares line through the run. Carrying it separately is what makes
+      // a slur UNDER a vibrato audible; the old code turned the whole ramp+hold gesture into one B4
+      // warble whose depth was the peak-to-peak of the drift.
+      double trendAtFirst = 0.0;
+      double trendSlope = 0.0;
+      if (run.size() >= 2) {
+        const double n = static_cast<double>(run.size());
+        double sumT = 0.0, sumY = 0.0, sumTT = 0.0, sumTY = 0.0;
+        for (std::size_t i = 0; i < run.size(); ++i) {
+          const double t = static_cast<double>(run[i]->tick - run.front()->tick);
+          sumT += t;
+          sumY += fractions[i];
+          sumTT += t * t;
+          sumTY += t * fractions[i];
+        }
+        const double denom = n * sumTT - sumT * sumT;
+        if (denom > 1e-9) trendSlope = (n * sumTY - sumT * sumY) / denom;
+        trendAtFirst = (sumY - trendSlope * sumT) / n;
+      }
+      info.carryFraction.resize(run.size());
+      double minimumResidual = 1e9;
+      double maximumResidual = -1e9;
+      for (std::size_t i = 0; i < run.size(); ++i) {
+        const double t = static_cast<double>(run[i]->tick - run.front()->tick);
+        const double trend = trendAtFirst + trendSlope * t;
+        info.carryFraction[i] = trend;
+        const double residual = fractions[i] - trend;
+        minimumResidual = std::min(minimumResidual, residual);
+        maximumResidual = std::max(maximumResidual, residual);
+      }
+      info.amplitudeFraction = (maximumResidual - minimumResidual) * 0.5;
+      info.periodic = info.reversals >= kVibratoMinReversals && meanHalfPeriod > 0.0 &&
+                      meanHalfPeriod <= static_cast<double>(kVibratoMaxHalfPeriodTicks) &&
                       info.amplitudeFraction >= kPeriodicAmplitudeFraction;
-      if (info.periodic) {
-        // The WAVE FORM from the run's own levels: two levels = square, a regular ramp up/down =
-        // triangle, many smooth intermediate levels = sine.
+      if (!info.periodic) {
+        // Slur, ramp, hold or unrecognised movement: carry the raw staircase event by event, so the
+        // gesture is audible even when the model's B4 vocabulary does not describe it.
+        for (std::size_t i = 0; i < run.size(); ++i) info.carryFraction[i] = fractions[i];
+      } else {
+        info.hasTrend = run.size() >= 2 &&
+                        std::abs(trendSlope) * static_cast<double>(run.back()->tick - run.front()->tick) >=
+                            2.0 * info.amplitudeFraction;
+        // The wave form from the run's own RAW levels (the fitted trend would distort a square wave:
+        // the least-squares line through an alternation is not flat when the sample count is odd):
+        // two levels = square, a regular ramp up/down = triangle, many smooth levels = sine.
         std::vector<long long> levels;
         levels.reserve(run.size());
-        for (const BendRecord* bend : run) {
-          levels.push_back(std::llround((static_cast<double>(bend->value) - 8192.0) / 8192.0 * 1000.0));
-        }
+        for (const double value : fractions) levels.push_back(std::llround(value * 1000.0));
         std::vector<long long> unique = levels;
         std::sort(unique.begin(), unique.end());
         unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
         std::vector<long long> stepSizes;
         for (std::size_t i = 1; i < levels.size(); ++i) {
-          if (levels[i] != levels[i - 1]) {
-            stepSizes.push_back(std::llabs(levels[i] - levels[i - 1]));
-          }
+          if (levels[i] != levels[i - 1]) stepSizes.push_back(std::llabs(levels[i] - levels[i - 1]));
         }
         std::sort(stepSizes.begin(), stepSizes.end());
         stepSizes.erase(std::unique(stepSizes.begin(), stepSizes.end()), stepSizes.end());
         if (unique.size() <= 2) {
-          info.shape = 1;  // square: LFO_FORM_01 is +full/-full
+          info.shape = 1;  // square: LFO_FORM_01 is +full/-full (loop length 2)
         } else if (stepSizes.size() <= 2) {
-          info.shape = 9;  // triangle: LFO_FORM_09
+          info.shape = 9;  // triangle: LFO_FORM_09 (loop length 16)
         } else {
-          info.shape = 6;  // sine: LFO_FORM_06
+          info.shape = 6;  // sine: LFO_FORM_06 (loop length 39)
         }
-        // The LFO cycle: mean gap between alternating extrema, doubled.
+        // The LFO cycle: mean gap between alternating extrema of the raw stream.
         std::vector<int> extrema;
         for (std::size_t i = 1; i + 1 < run.size(); ++i) {
-          const double current = (static_cast<double>(run[i]->value) - 8192.0) / 8192.0;
-          const double previous = (static_cast<double>(run[i - 1]->value) - 8192.0) / 8192.0;
-          const double next = (static_cast<double>(run[i + 1]->value) - 8192.0) / 8192.0;
+          const double current = fractions[i];
+          const double previous = fractions[i - 1];
+          const double next = fractions[i + 1];
           const bool peak = current >= previous && current >= next;
           const bool trough = current <= previous && current <= next;
           if (peak || trough) extrema.push_back(run[i]->tick);
@@ -1666,7 +1724,10 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
     finishRun();
     programRuns[program] = std::move(runs);
     for (const BendRun& info : programRuns[program]) {
-      for (const BendRecord* bend : info.events) runOfEvent[bend] = &info;
+      for (std::size_t i = 0; i < info.events.size(); ++i) {
+        runOfEvent[info.events[i]] = &info;
+        carryFractionOfEvent[info.events[i]] = info.carryFraction[i];
+      }
     }
   }
 
@@ -1754,11 +1815,30 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
         const int rangeSemitones = effectiveRangeFor(note, *periodic->events.front());
         const double amplitudeCents =
             periodic->amplitudeFraction * static_cast<double>(rangeSemitones) * 100.0;
-        if (amplitudeCents >= 2.0) {
+        if (amplitudeCents >= 2.0 && periodic->halfPeriodTicks > 0.0) {
+          // The delay counts from the last key-on, so arming at the note start with the run's own
+          // offset is the same gesture the source starts mid-note.
+          int firstInNote = note.startTick;
+          int lastInNote = noteEnd;
+          for (const BendRecord* bend : inNote) {
+            const auto runIt = runOfEvent.find(bend);
+            if (runIt == runOfEvent.end() || runIt->second != periodic) continue;
+            firstInNote = bend->tick;
+            lastInNote = bend->tick;
+            break;
+          }
+          for (auto it = inNote.rbegin(); it != inNote.rend(); ++it) {
+            const auto runIt = runOfEvent.find(*it);
+            if (runIt != runOfEvent.end() && runIt->second == periodic) {
+              lastInNote = (*it)->tick;
+              break;
+            }
+          }
+          const int delay = std::clamp(firstInNote - note.startTick, 0, 255);
           const double cycleSeconds = 2.0 * periodic->halfPeriodTicks *
                                       secondsPerTickAt(tempoMap, periodic->events.front()->tick);
           const double hz = cycleSeconds > 0.0 ? 1.0 / cycleSeconds : 5.0;
-          const int rateOperand = vibratoRateOperand(hz);
+          const int rateOperand = vibratoRateOperand(hz, periodic->shape);
           const int depthOperand = vibratoDepthOperand(amplitudeCents);
           Event arm;
           arm.tick = note.startTick;
@@ -1766,7 +1846,7 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           arm.category = Category::Control;
           arm.mnemonic = "Vibrato";
           arm.operandBytes = 3;
-          arm.raw[0] = 0;
+          arm.raw[0] = static_cast<std::uint8_t>(delay);
           arm.raw[1] = static_cast<std::uint8_t>(rateOperand & 0x7F);
           arm.raw[2] = static_cast<std::uint8_t>(periodic->shape);
           arm.operand = rateOperand;
@@ -1781,7 +1861,7 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           depth.operand = depthOperand;
           events.push_back(depth);
           Event off;
-          off.tick = noteEnd;
+          off.tick = std::min(noteEnd, lastInNote + 1);
           off.opcode = 0xB6;
           off.category = Category::Control;
           off.mnemonic = "VibratoOff";
@@ -1794,17 +1874,21 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
           else ++sineRuns;
         }
       }
-      // The one-shot movement: instant A4 whole-semitone steps + a D8 fractional residual chosen on
+      // The carried movement: instant A4 whole-semitone steps + a D8 fractional residual chosen on
       // the Player's attainable 1/16-semitone grid. The gesture's own state starts at zero for this
       // note because the driver does not carry a bend into a key-on (abs_same measures exactly that).
+      // FOR A VIBRATO RUN ONLY THE MOVING CENTRE IS CARRIED HERE; the oscillation is the B4/B5 above.
       int emittedSemitones = 0;
       int emittedTuning = 0;
       for (const BendRecord* bend : inNote) {
-        const auto runIt = runOfEvent.find(bend);
-        if (runIt != runOfEvent.end() && runIt->second->periodic) continue;  // carried by the LFO
         const int rangeSemitones = effectiveRangeFor(note, *bend);
         if (rangeSemitones == 0) continue;
-        const double fraction = (static_cast<double>(bend->value) - 8192.0) / 8192.0;
+        double fraction = (static_cast<double>(bend->value) - 8192.0) / 8192.0;
+        const auto runIt = runOfEvent.find(bend);
+        if (runIt != runOfEvent.end() && runIt->second->periodic) {
+          const auto carryIt = carryFractionOfEvent.find(bend);
+          if (carryIt != carryFractionOfEvent.end()) fraction = carryIt->second;
+        }
         const double cents = fraction * static_cast<double>(rangeSemitones) * 100.0;
         // Pick the whole-semitone step and the D8 residual that together land closest to `cents` on
         // the Player's grid: A4 is exact semitones (16 internals each), D8 is lround(raw*1.5)/16.

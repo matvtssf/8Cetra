@@ -1147,6 +1147,24 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
     driver-update-rate-aware LFO is not implemented).
 
 
+2026-10-20 late FF5 PSX modulation round (the user's follow-up: "vibrato is missing except for that one weird
+spot in Silent Beyond", "the slurs aren't playing … no pitch bend parsed … vibrato erroring out where there should
+be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq_import.cpp`:
+  * B4's rate code now uses the SHAPE's own LFO loop length (square 2 / triangle 16 / sine 39 entries:
+    hz = (6.25*39)/(code*loopLength)). The old shape-blind 6.25/hz played streamed two-level vibrato at ~61 Hz
+    instead of ~4.5 Hz - the "missing vibrato". Measured/asserted: 103 Four Valiant Hearts arms B4 for
+    ~4.5 Hz and B5 for the source's ±10-cent swing (oracle PITCH alternates 3438/3458 every ~110 ms).
+  * Vibrato vs slur is now RATE-based (>=4 reversals with mean half-period <=30 model ticks). The old "any
+    direction change" rule turned every slur (bend up and back) and every held-bend dither into a huge B4
+    warble: the "vibrato erroring out where there should be slurs" and "no pitch bend parsed".
+  * A vibrato on a moving centre is decomposed: the least-squares trend is carried as A4/D8 and only the
+    residual oscillation as B4/B5. Silent Beyond's ending ramp+hold gestures now emit pitch-bend movement
+    (218: a4 78 -> 192, d8 77 -> 223; the ending's A4/D8 were zero before) instead of four giant B4 arms.
+  * FF1 Origins unchanged in kind (90 B4 arms, 6 square runs) and still imports.
+  Tests: ps1seq_import now 236 checks 0 failures, with new guards [3b2] (103 rate/depth, 218 ending A4/D8) and
+  cases (f) triangle rate through the 16-entry loop, (h) a single up-and-back bend is a slur with no B4,
+  (i) slur-under-vibrato decomposition. Docs: docs/110 §9 (correction + measurements). Full ctest/selftests
+  re-run before the commit; repackaged with tools/package_dist.ps1 -BuildDir build-ui.
 2026-10-20 evening PSX SNTp playback-fidelity round (the user's eight-defect list: CT Huh!/Ruined World/People, FF6 Gau/Techno/Slam Shuffle/Fanatics + Tose reverb documentation)
   * MID-NOTE 0x88 = PITCH BEND (docs/112 §1). The handler retunes every voice the track owns, so a write inside
     a held note is a bend; the old import baked 0x88 into the NEXT note's key only. Carried now as instant

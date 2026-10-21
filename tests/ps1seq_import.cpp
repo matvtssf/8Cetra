@@ -1184,6 +1184,12 @@ int main() {
         if (arm != nullptr && depth != nullptr) {
           check(arm->raw[2] == 1, "the wave-form operand is the SQUARE form (LFO_FORM_01)");
           check(depth->raw[0] > 0, "the depth operand is non-zero");
+          // The rate operand must reproduce the streamed run's own frequency through the SHAPE's own
+          // loop length. The old code used 6.25/hz for every shape, which on this square run gave
+          // ~61 Hz instead of ~4 Hz: the user's "the vibrato is missing" on FF5 PSX.
+          const double squareHz = akseq::play::lfoRateHzForCode(arm->raw[1], 1);
+          check(squareHz >= 3.0 && squareHz <= 8.0,
+                "the square rate operand plays the streamed run's ~4-5 Hz, not the shape-blind law's 61 Hz");
         }
         check(statToken(imported.value, "vibrato") == 8 && statToken(imported.value, "slide") == 0,
               "all eight wobble events are classified vibrato");
@@ -1191,15 +1197,28 @@ int main() {
               "the report says one SQUARE vibrato run was carried");
       }
     }
-    // (f) A triangle wobble (regular ramps up and down) selects the TRIANGLE form.
+    // (f) A repeating triangle wobble (regular 300-unit ramps up and down, three cycles at a real
+    //     vibrato rate) selects the TRIANGLE form. NOT a single up-and-back: that is a bend, not a
+    //     vibrato, and case (h) below is the guard for it (the old classifier called any one reversal a
+    //     vibrato, which is how FF5 slurs turned into warbles).
     {
       SeqStream stream;
       stream.program(0, 0);
       stream.wait(10);
       stream.noteOn(0, 60, 100);
-      for (const int value : {7000, 7600, 8200, 8800, 9400, 8800, 8200, 7600}) {
-        stream.wait(120);
+      int value = 7000;
+      int direction = 1;
+      for (int i = 0; i < 40; ++i) {
+        stream.wait(20);
         stream.bend(0, value);
+        value += 300 * direction;
+        if (value >= 8200) {
+          value = 8200;
+          direction = -1;
+        } else if (value <= 5800) {
+          value = 5800;
+          direction = 1;
+        }
       }
       stream.wait(240);
       stream.noteOff(0, 60);
@@ -1212,10 +1231,52 @@ int main() {
         for (const Event* event : collectPitchEvents(imported.value)) {
           if (event->opcode == 0xB4) arm = event;
         }
+        std::printf("  triangle wobble probe: arm=%s shape=%d vibrato=%lld triangle_runs=%lld\n",
+                    arm != nullptr ? "yes" : "no", arm != nullptr ? static_cast<int>(arm->raw[2]) : -1,
+                    static_cast<long long>(statToken(imported.value, "vibrato")),
+                    static_cast<long long>(statToken(imported.value, "triangle_runs")));
         check(arm != nullptr && arm->raw[2] == 9,
               "the wave-form operand is the TRIANGLE form (LFO_FORM_09)");
+        if (arm != nullptr) {
+          const double triangleHz = akseq::play::lfoRateHzForCode(arm->raw[1], 9);
+          check(triangleHz >= 3.0 && triangleHz <= 8.0,
+                "the triangle rate operand uses the triangle's 16-entry loop length (3-8 Hz)");
+        }
         check(statToken(imported.value, "triangle_runs") == 1,
               "the report says one TRIANGLE vibrato run was carried");
+      }
+    }
+    // (h) A single up-and-back bend is a SLUR GESTURE, not a vibrato: it must be carried as A4/D8
+    //     movement (a pitch bend the user can see), with no B4 arm at all. This is the regression guard
+    //     for "the vibrato is erroring out during the parts where there's supposed to be slurs".
+    {
+      SeqStream stream;
+      stream.program(0, 0);
+      stream.wait(10);
+      stream.noteOn(0, 60, 100);
+      for (const int value : {8192, 9000, 10000, 11000, 8000, 8192}) {
+        stream.wait(120);
+        stream.bend(0, value);
+      }
+      stream.wait(240);
+      stream.noteOff(0, 60);
+      stream.end();
+      const SyntheticPack pack = buildSyntheticFf5PackEx(stream.bytes(), 6, 6);
+      const auto imported = importSonySeq(pack.image, pack.vma);
+      check(imported.ok(), "the single-bend slur pack imports");
+      if (imported.ok()) {
+        bool hasArm = false;
+        int a4 = 0;
+        int d8 = 0;
+        for (const Event* event : collectPitchEvents(imported.value)) {
+          if (event->opcode == 0xB4) hasArm = true;
+          if (event->opcode == 0xA4) ++a4;
+          if (event->opcode == 0xD8) ++d8;
+        }
+        check(!hasArm, "a single up-and-back bend arms no vibrato (it is a slur/bend, not a vibrato)");
+        check(a4 + d8 > 0, "the single bend is carried as A4/D8 pitch movement");
+        check(statToken(imported.value, "vibrato") == 0,
+              "the single bend's events are classified slide, not vibrato");
       }
     }
     // (g) A one-shot ramp is carried as instant A4 steps (no glides), and nothing is dropped.
@@ -1250,6 +1311,114 @@ int main() {
         check(semitones == 6, "the A4 steps add up to the ramp's six whole semitones");
         check(imported.value.stats.droppedEvents == 0, "the ramp's events are all carried");
       }
+    }
+  }
+
+  // --- [3b2] THE TWO FF5 MODULATION DEFECTS THE USER HEARD -----------------------------------------
+  //   (1) "the vibrato is missing": the B4 rate code must reproduce the streamed run's frequency
+  //       through the SHAPE's loop length. 103's vibrato is a ~50-cent triangle at ~4.5 Hz (oracle
+  //       PITCH alternates 3438/3458 every ~110 ms); the old shape-blind law gave code 1, which plays
+  //       15.2 Hz for shape 9 - roughness, not vibrato.
+  //   (2) "slurs aren't playing / no pitch bend parsed": 218's ending ramp+hold gestures are slurs with
+  //       a streamed dither, not vibratos; their moving centre must be carried as A4/D8 movement while
+  //       the fast alternation stays a B4 arm. Before the fix the whole gesture was one B4 (a giant
+  //       warble) and the slur was absent.
+  {
+    std::printf("[3b2] FF5 vibrato rate and slur-under-vibrato carries\n");
+    const fs::path ff5Fixture(AKSEQ_FF5PSX_DIR);
+    Loaded vib = loadSong(ff5Fixture / "103 Four Valiant Hearts.psf");
+    check(vib.ok, "103 imports for the vibrato-rate check");
+    if (vib.ok) {
+      const Event* arm = nullptr;
+      const Event* depth = nullptr;
+      for (const Event* event : collectPitchEvents(vib.import)) {
+        if (event->opcode == 0xB4 && arm == nullptr) arm = event;
+        if (event->opcode == 0xB5 && arm != nullptr && depth == nullptr) depth = event;
+      }
+      check(arm != nullptr && depth != nullptr, "103 carries a B4 arm and a B5 depth");
+      if (arm != nullptr && depth != nullptr) {
+        const double hz = akseq::play::lfoRateHzForCode(arm->raw[1], arm->raw[2]);
+        check(hz >= 3.0 && hz <= 7.0,
+              "103's B4 rate reproduces the source's ~4.5 Hz through the shape's own loop length");
+        const int d = depth->raw[0];
+        const bool coarse = (d & 0x80) != 0;
+        const int depth16 = coarse ? (d & 0x7F) * 32 : ((d & 0x7F) * 15) / 8;
+        const double cents = 1200.0 * std::log2(1.0 + static_cast<double>(depth16) / 4096.0);
+        check(cents >= 3.0 && cents <= 30.0,
+              "103's B5 depth gives the source's +/-10-cent swing, not the whole run's range");
+      }
+      // The audible half: render 103 through the real Player and read the SPU pitch register of the
+      // track that carries the vibrato. The oracle's PITCH alternates 3438/3458 in the same passage,
+      // so the register must actually swing by ~20 cents there (not sit flat, as it did when the rate
+      // law was shape-blind and the LFO ran at ~61 Hz, or when no B4 arm existed at all).
+      std::size_t vibratoTrack = 0;
+      bool hasVibratoTrack = false;
+      for (std::size_t track = 0; track < vib.import.sequence.tracks.size() && !hasVibratoTrack; ++track) {
+        for (const Event& event : vib.import.sequence.tracks[track].events) {
+          if (event.opcode == 0xB4 && event.raw[2] == 9) {
+            vibratoTrack = track;
+            hasVibratoTrack = true;
+            break;
+          }
+        }
+      }
+      check(hasVibratoTrack, "103 has a triangle B4 arm on a model track");
+      if (hasVibratoTrack) {
+        constexpr int kSampleRate = 44100;
+        akseq::play::PlayerOptions options;
+        options.sampleRate = kSampleRate;
+        options.bank = std::make_shared<const akseq::play::AkaoBank>(vib.import.bank);
+        options.loop = false;
+        options.playbackSeconds = 4.1;
+        akseq::play::Player player(vib.import.sequence, options);
+        std::vector<std::int16_t> stereo(512 * 2, 0);
+        // The track also changes notes inside this window, so segment at any jump larger than a
+        // vibrato swing and take the widest segment: that is the oscillation on one held note.
+        int segmentMinimum = 0;
+        int segmentMaximum = 0;
+        int previousPitch = 0;
+        double bestSwing = 0.0;
+        const auto closeSegment = [&segmentMinimum, &segmentMaximum, &bestSwing]() {
+          if (segmentMinimum > 0 && segmentMaximum > segmentMinimum) {
+            const double swing = 1200.0 * std::log2(static_cast<double>(segmentMaximum) /
+                                                     static_cast<double>(segmentMinimum));
+            bestSwing = std::max(bestSwing, swing);
+          }
+          segmentMinimum = 0;
+          segmentMaximum = 0;
+        };
+        std::size_t done = 0;
+        const std::size_t frames = static_cast<std::size_t>(4.1 * kSampleRate);
+        while (done < frames) {
+          const std::size_t count = std::min<std::size_t>(512, frames - done);
+          player.render(stereo.data(), count);
+          done += count;
+          const double seconds = static_cast<double>(done) / kSampleRate;
+          if (seconds < 3.0 || seconds > 4.2) continue;
+          const int pitch = static_cast<int>(player.voicePitch(vibratoTrack));
+          if (pitch <= 0) continue;
+          if (previousPitch > 0 && std::abs(pitch - previousPitch) > 100) closeSegment();
+          previousPitch = pitch;
+          segmentMinimum = segmentMinimum == 0 ? pitch : std::min(segmentMinimum, pitch);
+          segmentMaximum = std::max(segmentMaximum, pitch);
+        }
+        closeSegment();
+        std::printf("  103 rendered vibrato swing on one held note: %.1f cents\n", bestSwing);
+        check(bestSwing >= 5.0 && bestSwing <= 25.0,
+              "103's rendered vibrato swings the pitch register by the source's ~10 cents");
+      }
+    }
+    Loaded silent = loadSong(ff5Fixture / "218 The Silent Beyond.psf");
+    check(silent.ok, "218 imports for the slur-under-vibrato check");
+    if (silent.ok) {
+      int lateA4 = 0;
+      int lateD8 = 0;
+      for (const Event* event : collectPitchEvents(silent.import)) {
+        if (event->tick < 20000) continue;
+        if (event->opcode == 0xA4) ++lateA4;
+        if (event->opcode == 0xD8) ++lateD8;
+      }
+      check(lateA4 + lateD8 > 0, "218's ending slur gestures are carried as A4/D8, not only as B4");
     }
   }
 
