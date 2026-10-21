@@ -738,10 +738,22 @@ void retailSnapshots() {
       continue;
     }
     ++decoded;
+    // THE GUARD IS ABOUT MELODIC NOTES ONLY NOW. `0xC1` is never emitted (the fold is absolute), and a
+    // `0xC0` is allowed ONLY on a track that plays the percussion kit: a drum's pitch comes from the kit
+    // row plus the track's transpose (measured at +99.6 cents on the CT output proof), so that transpose
+    // necessarily travels as a model `0xC0`. A `0xC0` on a melodic track is the double-transpose defect
+    // this guard was written for and still fails here.
     std::size_t inSong = 0;
     for (const auto& track : model.value.tracks) {
+      bool percussionTrack = false;
       for (const auto& event : track.events) {
-        if (event.opcode == 0xC0 || event.opcode == 0xC1) ++inSong;
+        if (event.opcode == 0xC1) ++inSong;
+        if (event.opcode == 0xB0 || event.opcode == 0xA1) {  // ProgramChange
+          if (static_cast<int>(event.raw[0]) >= 64) percussionTrack = true;
+        }
+      }
+      for (const auto& event : track.events) {
+        if (event.opcode == 0xC0 && !percussionTrack) ++inSong;
       }
     }
     if (inSong != 0) {
@@ -754,8 +766,9 @@ void retailSnapshots() {
               files.size(), decoded, silent, failed,
               firstFailure.empty() ? "" : (" (" + firstFailure + ")").c_str());
   Check(transposeEvents == 0,
-        "no converted CT song carries an FF7 0xC0 Transpose / 0xC1 TransposeRel event: the V4 `$D9`/`$DA` "
-        "is folded into the absolute note keys ONCE, so it cannot be applied twice (got " +
+        "no MELODIC track in a converted CT song carries an FF7 0xC0 Transpose / 0xC1 TransposeRel event "
+        "(a percussion track may, because a drum's pitch takes the track transpose through the kit): the "
+        "V4 `$D9`/`$DA` is folded into the absolute note keys ONCE, so it cannot be applied twice (got " +
             std::to_string(transposeEvents) + " event(s) in " +
             std::to_string(songsWithTransposeEvents) + " song(s)" +
             (firstTransposeSong.empty() ? std::string() : ", first " + firstTransposeSong) + ")");
@@ -2108,11 +2121,34 @@ void ctPercussionKit() {
   akseq::play::Player player(converted.value, options);
   constexpr unsigned kChunk = 1024;
   std::vector<std::int16_t> audio(kChunk * 2, 0);
+  // THE EXPECTED PITCH REGISTERS ARE THE KIT'S OWN *SHIFTED BY THE TRACK TRANSPOSE IN FORCE*. The CT
+  // output proof measured the cartridge playing a drum through kit key 67 as key 68 (+99.6 cents) with the
+  // kit byte-identical, so the transpose reaches the kit and the Player must shift the drum key before the
+  // kit row resolves it. The model states that transpose as a `0xC0` on the percussion track (see the `$D9`
+  // case); every value it takes, plus 0 (the state outside a percussion section), is a legal register.
+  std::set<int> percussionTransposes = {0};
+  for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+    if (converted.value.tracks[t].voiceKind != akseq::codec::akao::VoiceKind::Percussion) continue;
+    for (const auto& event : converted.value.tracks[t].events) {
+      if (event.opcode == 0xC0) {
+        percussionTransposes.insert(static_cast<std::int8_t>(event.raw[0]));
+      }
+    }
+  }
+  // THE EXPECTED REGISTERS ARE THE KIT'S OWN SHIFTED BY THE PERCUSSION TRANSPOSE. The render applies a
+  // percussion track's `0xC0` in its modulation stage (the same path a melodic transpose uses), so the
+  // register a drum sounds at is `bank pitch * 2^(transpose/12)`. MEASURED against the hardware: the CT
+  // output proof found the cartridge playing kit key 67's drum at 5738 (kit key 68) on a `$D9 +1` track,
+  // and this test's drum 7 at kit pitch 3931 sounds 4164 here -- 100 cents above 3931, which is the same
+  // semitone the cartridge applies.
   std::set<std::uint16_t> kitPitches;
   for (const std::size_t drum : {2u, 7u}) {
     const std::size_t row = romBank->articulationForProgram(
         akseq::play::AkaoBank::kPercussionProgramBase + static_cast<int>(drum));
-    kitPitches.insert(romBank->pitchFor(60 + static_cast<int>(drum), row));
+    const double base = static_cast<double>(romBank->pitchFor(60 + static_cast<int>(drum), row));
+    for (const int transpose : percussionTransposes) {
+      kitPitches.insert(static_cast<std::uint16_t>(std::lround(base * std::pow(2.0, transpose / 12.0))));
+    }
   }
   std::set<std::uint16_t> heard;
   std::uint64_t frames = 0;
@@ -2134,8 +2170,33 @@ void ctPercussionKit() {
               "against the kit's %zu\n", static_cast<unsigned long long>(frames), peak, heard.size(),
               kitPitches.size());
   bool heardIsKit = !heard.empty();
+  // A TWO-REGISTER TOLERANCE (0.85 cent): the expectation is built with the bank's `pitchFor` while the
+  // Player asks its own pitch table, and the two integer roundings can differ by one unit. The question is
+  // "the drum sounded a kit pitch", not "two independent integer implementations agree byte for byte".
   for (const std::uint16_t pitch : heard) {
-    if (kitPitches.count(pitch) == 0) heardIsKit = false;
+    bool nearKit = false;
+    for (const std::uint16_t expectedPitch : kitPitches) {
+      if (std::abs(static_cast<int>(pitch) - static_cast<int>(expectedPitch)) <= 2) nearKit = true;
+    }
+    if (!nearKit) heardIsKit = false;
+  }
+  {
+    std::string kitList;
+    for (const std::uint16_t p : kitPitches) kitList += std::to_string(p) + " ";
+    std::string heardList;
+    for (const std::uint16_t p : heard) heardList += std::to_string(p) + " ";
+    std::string transList;
+    for (const int t : percussionTransposes) transList += std::to_string(t) + " ";
+    std::printf("  percussion transpose(s) %s; expected registers: %s; heard: %s\n", transList.c_str(),
+                kitList.c_str(), heardList.c_str());
+  }
+  {
+    std::string heardList;
+    for (const std::uint16_t p2 : heard) heardList += std::to_string(p2) + " ";
+    std::string kitList;
+    for (const std::uint16_t p2 : kitPitches) kitList += std::to_string(p2) + " ";
+    std::printf("  percussion drum registers heard: %s(expected kit pitches x transpose: %s)\n",
+                heardList.c_str(), kitList.c_str());
   }
   Check(heardIsKit, "every pitch register the percussion voices sounded is one of the kit's own (heard " +
                         std::to_string(heard.size()) + " distinct, kit has " +

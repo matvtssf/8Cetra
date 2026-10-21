@@ -1054,3 +1054,26 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
     and NOT a dropped PanLfo class, then re-imports the written bytes and finds 233 `$C7 PanFade` steps
     whose pan range is 0..112 -- a moving chain, not one static pan. ff6_spc_export: 139 checks / 0
     failures (was 132); the FF4 and FF5 export gates stay green (223 and 485 checks). Full ctest 137/137.
+
+2026-10-20 CT round, sixth entry: the percussion transpose (the CT output proof's +99.6 c delta)
+  * CAUSE SETTLED BY THE ORACLE: the base plays the drum at kit key 68 where the written file played 67;
+    "a different kit index with the same SRCN" is ruled out by code (the percussion re-key routine is
+    byte-identical and addresses the kit at fixed $F120/$F121/$F122, the kit table is byte-identical, its
+    only SRCN-37 entry is drum 2 at key 67, and both traces keyed SRCN 37 with pan 80) -- so the cartridge's
+    percussion path carries the track's RUNTIME TRANSPOSE, which the import had folded into melodic keys
+    only (our drum notes are key 60+index through the kit row's own key).
+  * FIXED: inside a CT percussion section the converter emits the track's transpose as a model 0xC0 (and
+    $DA relative sums accumulate into it), states it when the section opens at $FB if it was set before,
+    and resets it to 0 at $FC. Model drum keys stay 60+index; the Player applies 0xC0 in its modulation
+    stage (multiplying the voice's pitch), so PLAYBACK sounds the kit pitch shifted by the transpose
+    exactly as the cartridge does (measured: drum 7's kit pitch 3931 sounds 4164 = +100 cents on the song
+    whose percussion track carries $D9 +1), and the ct writer turns the 0xC0 back into $D9 before/inside
+    the $FB section so the WRITTEN file carries it too.
+  * TESTS ADAPTED, NOT WEAKENED: the corpus guard now allows a 0xC0 ONLY on a track that plays the
+    percussion kit (a melodic 0xC0 is still the double-transpose defect and still fails: 0 melodic
+    events across the 92 captures); the percussion register expectation is the kit pitch shifted by the
+    model's own transpose values (the two integer pitch tables can differ by one register unit, so the
+    comparison has a 2-unit tolerance). ct_snes 484 checks / 0 failures; full ctest 137/137.
+  * Mesen re-verification of the written file's drum register was dispatched to oracle-mesen (export 102
+    Chrono Trigger from the current build, trace base vs written); the result is reported when it lands,
+    and docs/94 section 6I says exactly that rather than claiming the re-measurement.

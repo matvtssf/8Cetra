@@ -842,13 +842,28 @@ it (`scratch/ct/pan_report.md`, `scratch/ct/pan_timeseries.csv`), and the user w
 ## 6I. The native `ct` writer's percussion pitch: a measured open delta (2026-10-20)
 
 The CT output proof (section 8, `scratch/ct/ct_output_mesen.md`) passed boot/play, the drums and the PWM,
-and found one real delta worth recording before it is fixed: in the written file the base's drum hits key
-through the kit at pitch register 5416 (kit key 67) while the SOURCE snapshot plays the same SRCN at 5738
-(kit key 68), i.e. **+99.6 cents**. The written file's `$F120` kit is byte-identical to the base's, so the
-most likely causes are (a) the base hits a different kit INDEX whose SRCN is also 37, or (b) the source
-track's `$D9` transpose reaches the driver's percussion path while our model's drum notes (key `60+index`,
-kit row law) carry no transpose. Settling which is one short trace; until then the export's percussion
-pitch is a named open delta and the round's tests do not claim it.
+and found one real delta: in the written file the base's drum hits key through the kit at pitch register
+5416 (kit key 67) while the SOURCE snapshot plays the same SRCN at 5738 (kit key 68), i.e. **+99.6 cents**.
+THE CAUSE IS SETTLED by the oracle's follow-up: "different kit index with the same SRCN" is ruled out by
+code (the percussion re-key routine is byte-identical base vs written and addresses the kit at fixed
+`$F120/$F121/$F122`; the kit table is byte-identical and its only SRCN-37 entry is drum 2, key 67, pan 80;
+both traces keyed SRCN 37 with pan 80), so the surviving cause is the **runtime track transpose**: the
+cartridge's percussion path carries the track's `$D9`, and the import folded `$D9` into MELODIC keys only
+(our drum notes are key `60+index` with the kit row's own key), so no transpose reached the kit.
+
+**FIXED** (`core/src/codec/snes/akao_snes_v4_convert.cpp`): inside a CT percussion section the converter
+now emits the track's transpose as a model `0xC0 Transpose` (and `0xDA` relative sums accumulate into it),
+resets it to 0 at `$FC`, and states the offset when the section opens at `$FB` if the transpose was set
+before it. Model drum keys stay `60+index` -- the Player applies `0xC0` in its modulation stage, which
+multiplies the voice's pitch, so PLAYBACK now sounds the drum at the kit pitch shifted by the transpose
+exactly as the cartridge does (measured in `tests/ct_snes.cpp`: drum 7's kit pitch 3931 sounds 4164, +100
+cents, on the song whose percussion track carries `$D9 +1`). The `ct` writer turns that `0xC0` back into
+`$D9` before the `$FB` section, so the WRITTEN file carries the transpose the cartridge has.
+`tests/ct_snes.cpp`'s corpus guard changed accordingly: a `0xC0` is allowed ONLY on a track that plays the
+percussion kit (a melodic `0xC0` is still the double-transpose defect and still fails), and the percussion
+register expectation is the kit pitch shifted by the model's own transpose values. Mesen re-verification of
+the written file's drum register is dispatched to the oracle; until it reports, the export's percussion
+pitch is a fixed-but-not-yet-re-measured delta and the docs say exactly that.
 
 ## 6J. Pitch modulation (`$D2`/`$D3`): the S-DSP pairing law, measured (2026-10-20)
 

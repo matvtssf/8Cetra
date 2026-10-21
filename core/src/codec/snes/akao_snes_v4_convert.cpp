@@ -919,6 +919,15 @@ std::size_t adsrSlotEvents = 0;
     // `noteIndex + 60 - transpose` would also move the note out of the drum kit's own key range, so it is not
     // copied. The emitted key is `60 + drumIndex`, and the bank row carries the entry's key.
     bool ctPercussion = false;
+  // THE TRACK TRANSPOSE AS IT STANDS, tracked for the percussion mode only. Melodic notes have it folded
+  // into their absolute keys (decoder), but a DRUM NOTE's pitch comes from the kit row plus whatever pitch
+  // offset the track carries: the CT output proof measured the base playing a drum a semitone ABOVE the
+  // written file (kit key 67 vs 68, +99.6 cents) with the kit byte-identical, and the only remaining
+  // difference is the source track's `$D9`. So inside a percussion section the transpose is expressed as a
+  // model `0xC0` (the Player applies it to the drum key, and the `ct` writer writes it back as `$D9`),
+  // and it is reset to 0 at `$FC` because the melodic keys after it are already absolute.
+  int ctTransposePercussion = 0;
+  bool ctPercussionOffsetEmitted = false;
     // THE PLAYER'S `0xC0` TRACK OFFSET IS NOT USED AT ALL ANY MORE (2026-10-20). `$D9`/`$DA` are folded into
     // the note keys by the decoder and no `0xC0`/`0xC1` is emitted (see the `$D9` case), so this track has no
     // separate transpose state to track: the previous `ctTranspose` variable existed only to clear/restore an
@@ -1551,26 +1560,41 @@ std::size_t adsrSlotEvents = 0;
           ensureOctave(build, build.octave - 1);
           break;
         case 0xD9:  // TransposeAbs
-          // THE TRANSPOSE IS FOLDED INTO THE NOTE KEYS, NOT EMITTED. The decoder computes every note's key
-          // as `octave*12 + noteIndex + transpose` (akao_snes_v4.cpp), because the MODEL's keys are
-          // ABSOLUTE -- the same reason the octave commands are not emitted. Emitting `0xC0` with the same
-          // value on top of that applied the offset TWICE: the Player treats `0xC0` as a pitch offset over
-          // the absolute key (`player.cpp`, `transposeOfTrack`), so 104 Peaceful Days' `$D9 +2` on all eight
-          // tracks played 736 notes a whole tone sharp, and 217 Boss Battle 2 (also +2) played +200 cents.
-          // That is the user's *"Peaceful Days is playing in the wrong key?"*, measured at the pitch
-          // register. MEASURED over the corpus: 17 of 92 captures issue `$D9`/`$DA` with a non-zero value.
+          // THE TRANSPOSE IS FOLDED INTO THE NOTE KEYS, NOT EMITTED -- for MELODIC notes. The decoder
+          // computes every melodic note's key as `octave*12 + noteIndex + transpose` (akao_snes_v4.cpp),
+          // because the MODEL's keys are ABSOLUTE, and emitting `0xC0` on top of that applied the offset
+          // TWICE (the Player treats `0xC0` as a pitch offset over the absolute key): 104 Peaceful Days'
+          // `$D9 +2` played 736 notes a whole tone sharp, 217 Boss Battle 2 +200 cents. That is the user's
+          // "Peaceful Days is playing in the wrong key?", measured at the pitch register. MEASURED over the
+          // corpus: 17 of 92 captures issue `$D9`/`$DA` with a non-zero value.
+          //
+          // INSIDE CT'S PERCUSSION MODE IT MUST BE EXPRESSED, because a drum's pitch does NOT come from the
+          // note key: the driver re-keys the note through the kit row. The CT output proof measured the
+          // cartridge playing a drum +99.6 cents above the written file with the kit byte-identical (same
+          // SRCN, same index, kit key 67), so the source track's transpose reaches the kit and a folded
+          // key cannot carry it. A model `0xC0` does: the Player shifts the drum key (which the kit row's
+          // law turns into kit key + transpose) and the `ct` writer writes it back as `$D9`.
+          ctTransposePercussion = static_cast<int>(static_cast<std::int8_t>(a));
           if (ctPercussion) {
-            tally.bump("a CT transpose written inside a percussion section is ignored (the driver's "
-                       "percussion path ignores it)");
+            build.pushRaw(0xC0, Category::Control, "Transpose",
+                          {static_cast<std::uint8_t>(ctTransposePercussion & 0xFF)});
+            ctPercussionOffsetEmitted = true;
+            tally.bump("a CT transpose inside a percussion section emitted as 0xC0: the driver's percussion "
+                       "path carries the track transpose (measured: the cartridge plays the drum +99.6 "
+                       "cents where the written file did not)");
           } else {
             tally.bump("$D9 transpose folded into the note keys (the model's keys are absolute), not "
                        "emitted as 0xC0 -- emitting it played the track a transposition sharp");
           }
           break;
         case 0xDA:  // TransposeRel
+          ctTransposePercussion += static_cast<int>(static_cast<std::int8_t>(a));
           if (ctPercussion) {
-            tally.bump("a CT transpose written inside a percussion section is ignored (the driver's "
-                       "percussion path ignores it)");
+            build.pushRaw(0xC0, Category::Control, "Transpose",
+                          {static_cast<std::uint8_t>(ctTransposePercussion & 0xFF)});
+            ctPercussionOffsetEmitted = true;
+            tally.bump("a CT relative transpose inside a percussion section emitted as 0xC0 (the drum pitch "
+                       "keeps the track transpose)");
           } else {
             tally.bump("$DA transpose folded into the note keys (the model's keys are absolute), not "
                        "emitted as 0xC1 -- emitting it played the track a transposition sharp");
@@ -2077,10 +2101,15 @@ std::size_t adsrSlotEvents = 0;
             //   * no program change is emitted here: the first percussion note states the drum program it
             //     needs, and the mode may contain no note at all.
             ctPercussion = true;
-            // NOTHING HAS TO BE CLEARED FOR THE DRUMS, ANY MORE. A `$D9`/`$DA` is folded into the melodic
-            // note keys and no `0xC0` is emitted (see the `$D9` case), so there is no track offset in force
-            // for the kit to inherit. The block that used to emit `0xC0 0` here was clearing an offset that
-            // must not exist in the first place.
+            // THE TRANSPOSE IN FORCE ENTERS THE KIT HERE. A `$D9`/`$DA` before this `$FB` is folded into the
+            // MELODIC keys (which is why no offset is in force for them), but the drums that follow take
+            // the track transpose through the kit, so it has to be stated for the drum keys now.
+            ctPercussionOffsetEmitted = false;
+            if (ctTransposePercussion != 0) {
+              build.pushRaw(0xC0, Category::Control, "Transpose",
+                            {static_cast<std::uint8_t>(ctTransposePercussion & 0xFF)});
+              ctPercussionOffsetEmitted = true;
+            }
             if (build.slurEmitted) {
               build.pushRaw(0xCD, Category::Control, "SlurOff", {});
               build.slurEmitted = false;
@@ -2099,8 +2128,13 @@ std::size_t adsrSlotEvents = 0;
         case 0xFC:  // FF6: CpuControlledJump (the walk already stopped there). CT: PercussionOff.
           if (variant == Ff6Variant::ChronoTrigger) {
             ctPercussion = false;
-            // No transpose restore: there is no `0xC0` offset to restore either (see the `$D9` case). The
-            // melodic notes after `$FC` carry their own absolute keys.
+            // THE KIT'S TRANSPOSE ENDS WITH THE KIT. The melodic notes after `$FC` carry their own absolute
+            // keys (the decoder folded the transpose into them), so the model's offset must return to 0 or
+            // the melodic part would be transposed twice.
+            if (ctPercussionOffsetEmitted) {
+              build.pushRaw(0xC0, Category::Control, "Transpose", {0});
+              ctPercussionOffsetEmitted = false;
+            }
             // Restore the melodic program if a drum program is the one in force: the driver never changed
             // its SRCN, so the notes after `$FC` play the track's own program again.
             if (ctEmittedProgram >= kFf6CtPercussionProgramBase && ctMelodicProgram >= 0 &&
