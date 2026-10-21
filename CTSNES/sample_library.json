@@ -30,7 +30,7 @@
   {
    "index": 1,
    "key": "ct_sample_01",
-   "name": "",
+   "name": "clap",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -86,7 +86,7 @@
   {
    "index": 2,
    "key": "ct_sample_02",
-   "name": "",
+   "name": "conga",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -145,7 +145,7 @@
   {
    "index": 3,
    "key": "ct_sample_03",
-   "name": "",
+   "name": "conga2",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -202,7 +202,7 @@
   {
    "index": 4,
    "key": "ct_sample_04",
-   "name": "",
+   "name": "tamb",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -291,7 +291,7 @@
   {
    "index": 5,
    "key": "ct_sample_05",
-   "name": "",
+   "name": "kick",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -386,7 +386,7 @@
   {
    "index": 6,
    "key": "ct_sample_06",
-   "name": "",
+   "name": "hsnare",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -472,7 +472,7 @@
   {
    "index": 7,
    "key": "ct_sample_07",
-   "name": "",
+   "name": "chh",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -563,7 +563,7 @@
   {
    "index": 8,
    "key": "ct_sample_08",
-   "name": "",
+   "name": "ohh",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -653,7 +653,7 @@
   {
    "index": 9,
    "key": "ct_sample_09",
-   "name": "",
+   "name": "timpani",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -771,7 +771,7 @@
   {
    "index": 10,
    "key": "ct_sample_10",
-   "name": "",
+   "name": "clave",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -824,7 +824,7 @@
   {
    "index": 11,
    "key": "ct_sample_11",
-   "name": "",
+   "name": "toms",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -898,7 +898,7 @@
   {
    "index": 12,
    "key": "ct_sample_12",
-   "name": "",
+   "name": "perc1",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -957,7 +957,7 @@
   {
    "index": 13,
    "key": "ct_sample_13",
-   "name": "",
+   "name": "perc2",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1006,7 +1006,7 @@
   {
    "index": 14,
    "key": "ct_sample_14",
-   "name": "",
+   "name": "perc3",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1055,7 +1055,7 @@
   {
    "index": 15,
    "key": "ct_sample_15",
-   "name": "",
+   "name": "perc4",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1096,7 +1096,7 @@
   {
    "index": 16,
    "key": "ct_sample_16",
-   "name": "",
+   "name": "perc5",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1148,7 +1148,7 @@
   {
    "index": 17,
    "key": "ct_sample_17",
-   "name": "",
+   "name": "mguit",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1198,7 +1198,7 @@
   {
    "index": 18,
    "key": "ct_sample_18",
-   "name": "",
+   "name": "tsax",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1266,7 +1266,7 @@
   {
    "index": 19,
    "key": "ct_sample_19",
-   "name": "",
+   "name": "piano",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1367,7 +1367,7 @@
   {
    "index": 20,
    "key": "ct_sample_20",
-   "name": "",
+   "name": "lpiano",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1454,7 +1454,7 @@
   {
    "index": 21,
    "key": "ct_sample_21",
-   "name": "",
+   "name": "pizz",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1520,7 +1520,7 @@
   {
    "index": 22,
    "key": "ct_sample_22",
-   "name": "",
+   "name": "organ",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1574,7 +1574,7 @@
   {
    "index": 23,
    "key": "ct_sample_23",
-   "name": "",
+   "name": "flute",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1670,7 +1670,7 @@
   {
    "index": 24,
    "key": "ct_sample_24",
-   "name": "",
+   "name": "harp",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1774,7 +1774,7 @@
   {
    "index": 25,
    "key": "ct_sample_25",
-   "name": "",
+   "name": "ebass",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1876,7 +1876,7 @@
   {
    "index": 26,
    "key": "ct_sample_26",
-   "name": "",
+   "name": "Abass",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -1953,7 +1953,7 @@
   {
    "index": 27,
    "key": "ct_sample_27",
-   "name": "",
+   "name": "crowd",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2012,7 +2012,7 @@
   {
    "index": 28,
    "key": "ct_sample_28",
-   "name": "",
+   "name": "12guit",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2085,7 +2085,7 @@
   {
    "index": 29,
    "key": "ct_sample_29",
-   "name": "",
+   "name": "accord",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2138,7 +2138,7 @@
   {
    "index": 30,
    "key": "ct_sample_30",
-   "name": "",
+   "name": "dguit",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2194,7 +2194,7 @@
   {
    "index": 31,
    "key": "ct_sample_31",
-   "name": "",
+   "name": "maracas",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2267,7 +2267,7 @@
   {
    "index": 32,
    "key": "ct_sample_32",
-   "name": "",
+   "name": "rcymb",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2320,7 +2320,7 @@
   {
    "index": 33,
    "key": "ct_sample_33",
-   "name": "",
+   "name": "musicbox",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2370,7 +2370,7 @@
   {
    "index": 34,
    "key": "ct_sample_34",
-   "name": "",
+   "name": "oboe",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2427,7 +2427,7 @@
   {
    "index": 35,
    "key": "ct_sample_35",
-   "name": "",
+   "name": "sy77glass",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2481,7 +2481,7 @@
   {
    "index": 36,
    "key": "ct_sample_36",
-   "name": "",
+   "name": "trumpet",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2583,7 +2583,7 @@
   {
    "index": 37,
    "key": "ct_sample_37",
-   "name": "",
+   "name": "rsnare",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2666,7 +2666,7 @@
   {
    "index": 38,
    "key": "ct_sample_38",
-   "name": "",
+   "name": "horn",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2737,7 +2737,7 @@
   {
    "index": 39,
    "key": "ct_sample_39",
-   "name": "",
+   "name": "crash",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2881,7 +2881,7 @@
   {
    "index": 40,
    "key": "ct_sample_40",
-   "name": "",
+   "name": "tbell",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2924,7 +2924,7 @@
   {
    "index": 41,
    "key": "ct_sample_41",
-   "name": "",
+   "name": "m1windchime",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -2970,7 +2970,7 @@
   {
    "index": 42,
    "key": "ct_sample_42",
-   "name": "",
+   "name": "sfx1",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3011,7 +3011,7 @@
   {
    "index": 43,
    "key": "ct_sample_43",
-   "name": "",
+   "name": "marimba",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3078,7 +3078,7 @@
   {
    "index": 44,
    "key": "ct_sample_44",
-   "name": "",
+   "name": "strings",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3277,7 +3277,7 @@
   {
    "index": 45,
    "key": "ct_sample_45",
-   "name": "",
+   "name": "agogo",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3320,7 +3320,7 @@
   {
    "index": 46,
    "key": "ct_sample_46",
-   "name": "",
+   "name": "fsnap",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3368,7 +3368,7 @@
   {
    "index": 47,
    "key": "ct_sample_47",
-   "name": "",
+   "name": "sitar",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3421,7 +3421,7 @@
   {
    "index": 48,
    "key": "ct_sample_48",
-   "name": "",
+   "name": "baby",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3482,7 +3482,7 @@
   {
    "index": 49,
    "key": "ct_sample_49",
-   "name": "",
+   "name": "guiro",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3523,7 +3523,7 @@
   {
    "index": 50,
    "key": "ct_sample_50",
-   "name": "",
+   "name": "panflute",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3587,7 +3587,7 @@
   {
    "index": 51,
    "key": "ct_sample_51",
-   "name": "",
+   "name": "pbass",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3656,7 +3656,7 @@
   {
    "index": 52,
    "key": "ct_sample_52",
-   "name": "",
+   "name": "B3",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3733,7 +3733,7 @@
   {
    "index": 53,
    "key": "ct_sample_53",
-   "name": "",
+   "name": "fantasia",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3774,7 +3774,7 @@
   {
    "index": 54,
    "key": "ct_sample_54",
-   "name": "",
+   "name": "rim",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3819,7 +3819,7 @@
   {
    "index": 55,
    "key": "ct_sample_55",
-   "name": "",
+   "name": "epiano",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3889,7 +3889,7 @@
   {
    "index": 56,
    "key": "ct_sample_56",
-   "name": "",
+   "name": "clarinet",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3936,7 +3936,7 @@
   {
    "index": 57,
    "key": "ct_sample_57",
-   "name": "",
+   "name": "water",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -3986,7 +3986,7 @@
   {
    "index": 58,
    "key": "ct_sample_58",
-   "name": "",
+   "name": "choir",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -4116,7 +4116,7 @@
   {
    "index": 59,
    "key": "ct_sample_59",
-   "name": "",
+   "name": "ticktock",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -4169,7 +4169,7 @@
   {
    "index": 60,
    "key": "ct_sample_60",
-   "name": "",
+   "name": "sfx2",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -4210,7 +4210,7 @@
   {
    "index": 61,
    "key": "ct_sample_61",
-   "name": "",
+   "name": "sfx3",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -4251,7 +4251,7 @@
   {
    "index": 62,
    "key": "ct_sample_62",
-   "name": "",
+   "name": "sfx4",
    "tags": [],
    "gm_patch": -1,
    "gm_bank": 0,
@@ -4292,8 +4292,10 @@
   {
    "index": 63,
    "key": "ct_sample_63",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -4611,8 +4613,10 @@
   {
    "index": 64,
    "key": "ct_sample_64",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -4930,8 +4934,10 @@
   {
    "index": 65,
    "key": "ct_sample_65",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5018,8 +5024,10 @@
   {
    "index": 66,
    "key": "ct_sample_66",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5074,8 +5082,10 @@
   {
    "index": 67,
    "key": "ct_sample_67",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5122,8 +5132,10 @@
   {
    "index": 68,
    "key": "ct_sample_68",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5166,8 +5178,10 @@
   {
    "index": 69,
    "key": "ct_sample_69",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5210,8 +5224,10 @@
   {
    "index": 70,
    "key": "ct_sample_70",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5254,8 +5270,10 @@
   {
    "index": 71,
    "key": "ct_sample_71",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5571,8 +5589,10 @@
   {
    "index": 72,
    "key": "ct_sample_72",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5615,8 +5635,10 @@
   {
    "index": 73,
    "key": "ct_sample_73",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5665,8 +5687,10 @@
   {
    "index": 74,
    "key": "ct_sample_74",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5709,8 +5733,10 @@
   {
    "index": 75,
    "key": "ct_sample_75",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5753,8 +5779,10 @@
   {
    "index": 76,
    "key": "ct_sample_76",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5797,8 +5825,10 @@
   {
    "index": 77,
    "key": "ct_sample_77",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -5841,8 +5871,10 @@
   {
    "index": 78,
    "key": "ct_sample_78",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -6160,8 +6192,10 @@
   {
    "index": 79,
    "key": "ct_sample_79",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -6479,8 +6513,10 @@
   {
    "index": 80,
    "key": "ct_sample_80",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -6526,8 +6562,10 @@
   {
    "index": 81,
    "key": "ct_sample_81",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -6845,8 +6883,10 @@
   {
    "index": 82,
    "key": "ct_sample_82",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -7164,8 +7204,10 @@
   {
    "index": 83,
    "key": "ct_sample_83",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -7208,8 +7250,10 @@
   {
    "index": 84,
    "key": "ct_sample_84",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -7527,8 +7571,10 @@
   {
    "index": 85,
    "key": "ct_sample_85",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -7571,8 +7617,10 @@
   {
    "index": 86,
    "key": "ct_sample_86",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
@@ -7867,8 +7915,10 @@
   {
    "index": 87,
    "key": "ct_sample_87",
-   "name": "",
-   "tags": [],
+   "name": "sfx",
+   "tags": [
+    "sfx"
+   ],
    "gm_patch": -1,
    "gm_bank": 0,
    "is_drum": false,
