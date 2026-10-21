@@ -373,6 +373,24 @@ were restored by that same session/its backup. The tests that read fixtures ther
 restored fixture set can have a different filename layout than the generated table; that adaptation is
 measured in the test code, not a workaround for wrong data.
 
+**Package (2026-10-20 evening, verified):** rebuilt from a CLEAN WORKTREE detached at commit `5e5b26a`
+(the commit carrying the driver-audio fixes and their docs) with `tools/package_dist.ps1 -BuildDir
+build-ui`. That worktree's own gates before packaging: full-tree build clean, zero warnings in `ui/` (only
+the two pre-existing ones outside it: `akao_track_consolidate.cpp` C4804, `tests/nes_ff3_diag.cpp` C4456);
+ctest **136/136** (the only two skips are `nes_volume`/`nes_notes`, whose FF123NES fixture set is still
+missing after the fixture incident); `tests/ct_snes.cpp` **352 checks**; `tests/snes_sample_transplant.cpp` **475 checks**; `tools/selftests_all.ps1` **13 run / 0 failed / 1
+skipped** (selftest-nes-import, same missing NES ROMs); `--ui-strings` **77/77** en and ja. Artifact: `dist\8Cetra-5e5b26a-win64.zip` (15.9 MB, 25 files,
+`8Cetra.exe`, sha256 `1288890A2C68A439FC7EC45C9558E179454C1B66668EDF067E8D36DA252B5BDD`), promoted into
+`dist\8Cetra`. The PROMOTED exe was re-run from the repository root: `--rom "CTSNES\Chrono Trigger
+(USA).sfc" --snes-song 24 --report` prints `rom song 24 'Chrono Trigger'`, the 22-row CT slot bank
+(`PROGRAM == SLOT`, 13 recorded interior loops, 17 tuned rows, 1 PWM row with **31** synthesis frames,
+`3 drum row(s) + 1 silent row ... ROM 0x71871 + 36*song`) and track names `sfx` / `Drum 2: rsnare` /
+`timpani`; `--selftest-songlist-preview` prints the `ct` row PASS (`bank=recorded-slot-map`);
+`--selftest-ui` exits 0; `--ui-strings` resolves **77/77** in en and ja. The package script's own isolation
+checks passed (import audit, non-blank launch screenshot, `--selftest-edit` PASS, `--selftest-ui` PASS,
+ui-strings both locales). Only docs change after this package, so the promoted binary is the `5e5b26a`
+build.
+
 ### 2.6 The samples: what the import plays, and the loop unit defect Mesen found
 
 The import's bank for a snapshot is keyed by the S-DSP directory slot (`PROGRAM == SLOT`), rebuilt from the

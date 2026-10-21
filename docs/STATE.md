@@ -596,6 +596,22 @@ shows the low bank row on one percussion track where the Player names `Drum 7: c
 FF123NES is still absent (NES fixtures) so its two tests and one selftest skip; and the fixture incident is
 recorded below as an operational note, not a product change.
 
+**Package (2026-10-20 evening, verified):** rebuilt from a CLEAN WORKTREE detached at `5e5b26a` (the
+driver-audio fixes + docs commit) with `tools/package_dist.ps1 -BuildDir build-ui`. Clean-worktree gates
+before packaging: full-tree build clean, zero warnings in `ui/` (only the two pre-existing outside it:
+`akao_track_consolidate.cpp` C4804, `tests/nes_ff3_diag.cpp` C4456); ctest **136/136** (only skips:
+`nes_volume`/`nes_notes`, FF123NES fixtures still missing); `ct_snes` **352** and
+`snes_sample_transplant` **475** checks; selftests **13 run / 0 failed / 1 skipped** (selftest-nes-import,
+same missing NES ROMs); `--ui-strings` **77/77** en+ja. Artifact:
+`dist\8Cetra-5e5b26a-win64.zip` (15.9 MB, 25 files, `8Cetra.exe`, sha256
+`1288890A2C68A439FC7EC45C9558E179454C1B66668EDF067E8D36DA252B5BDD`), promoted into `dist\8Cetra`.
+The promoted `dist\8Cetra\8Cetra.exe` was re-run from the repository root: the CT ROM song-24 report shows
+the 22-row slot bank with the 31-frame PWM row and `3 drum row(s) + 1 silent row` and track names
+`sfx`/`Drum 2: rsnare`/`timpani`; `--selftest-songlist-preview` prints the `ct` row PASS with
+`bank=recorded-slot-map`; `--selftest-ui` exits 0; `--ui-strings` resolves 77/77 in en and ja; the package
+script's isolation checks passed (import audit, non-blank launch screenshot, selftest-edit, ui-strings both
+locales). Only docs change after this package, so the promoted binary is the `5e5b26a` build.
+
 ## The PSX input research round (2026-10-19/20; research only, no product code)
 
 The user's request: research the PlayStation **input** side of FF1 (Origins), FF5, FF6 and Chrono Trigger
@@ -796,3 +812,23 @@ es_notes SKIP, selftest-nes-import SKIPs, and the NES corpus/import checks
     1..6 AKAO template), --selftest-psx PASS on ff5psx/ff6psx/ff1psx/ff9, preview selftest PASS incl. the
     new PSX default-target block. Name-level mapping limits (no AKAO Room index; SNTp table approximated)
     are named in docs/107 §8.
+
+2026-10-20 CTPSX would not load: the set is overlays and its shared library was missing.
+  * The user's report: "why is CTPSX not loading when I load its folder? or if I load a file CTpsx just
+    doesn't do anything", with `ctpsx import: NoSequence: the SNTp image carries no library sample bank`.
+    Cause: the 75 CTPSX files are 1-2 KB overlays that name `ct.psflib` in `_lib`; the retail library
+    (430,615 B, sha256 861ea303...9169c39) was not in the folder, so the SNTp importer had no sample
+    payload to copy. This is not a code defect in the decoder - it is the one set that does not ship its
+    library (FF5/FF6 do).
+  * Immediate fix: the real ct.psflib was placed beside the CT songs, so CTPSX opens now and
+    --selftest-psx's ctpsx case runs (driver=ctpsx, 12 tracks, 221 notes, reverb=4/Hall, target=ff9)
+    instead of skipping.
+  * General fix: `psf::loadChain` (and the tolerant form) now searches for a `_lib` that is not a sibling
+    by its exact relative name, bounded and in this order: the song's parent directory, the song
+    directory's subdirectories (two levels), the parent's subdirectories (one level). `..` references are
+    still refused, hidden/build/scratch-style directories are skipped and a 4,000-entry budget bounds the
+    walk, so `CTPSX/songs/*.psf` + `CTPSX/ct.psflib` or `CTPSX/lib/ct.psflib` loads as-is. A genuinely
+    absent library still fails, and the shell's error now says to copy it next to the songs.
+  * Tests: psf_library_optional grew the discovery cases (library one level up, in the song folder's
+    subfolder, in a folder beside the song folder all resolve; three levels down stays LibMissing; `..`
+    stays CorruptHeader) - 48 checks, 0 failures. Full ctest and selftests re-run before packaging.
