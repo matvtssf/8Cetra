@@ -1140,6 +1140,11 @@ struct TrackEncoding {
   // were carried into V4 (the user's FF7->FF6 conversion request needs that named, not silent).
   int countedLoopsWritten = 0;   // `$E2` count + `$E3`
   int backEdgesWritten = 0;      // `$F6` from a `0xC8..0xCA` pair (FF6's own loop)
+  // PAN-SLIDE STEPS BAKED FROM A MODEL PAN LFO. FF6 has no pan-LFO command, so the gesture is expanded
+  // into the target driver's own `$C7 PanFade` at the model's event ticks (the user's 2026-10-20 ruling:
+  // "Panbrello must be baked with pan slides that FF4/5/6snes use if those are the output drivers"). Each
+  // step is 3 bytes; the count is reported so the memory cost is explicit.
+  int panSlideSteps = 0;
   int jumpsWritten = 0;          // `$F6` from a model `0xEE Jump` (FF7's loop)
   int loopBreaksWritten = 0;     // `$F5` from `0xF0`/`0xF1`
   // CHRONO TRIGGER'S PERCUSSION: `$FB` sections written and drum notes inside them. The kit itself is the
@@ -1243,6 +1248,14 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
   // fade to say where the fade starts; when that value is the level already in force, writing it again
   // is a driver no-op, so it is skipped (the fade starts from the same place either way).
   int lastExpression = -1;
+  // ---- THE PAN-LFO BAKE'S STATE (FF6 target only, see the 0xBC case) --------------------------------
+  bool panLfoActive = false;
+  int panLfoDepth = 0;
+  double panLfoRateHz = 0.0;
+  int panLfoBase = 64;            // the track's pan when the LFO armed: the oscillation's centre
+  int lastPanBaked = 64;          // the pan the stream has last reached (0xAA/0xAB state)
+  std::int32_t panLfoStartTick = 0;
+  std::int32_t panLfoLastStepTick = 0;
   // Track 0's head carries the importer's PSX reverb-depth prologue; see the 0xEA case. `dropHeadReverbDepth`
   // is false for a PS1-SOURCE model (no S-DSP state of its own), where a tick-0 0xEA is the song's own
   // reverb depth and MUST be written as FF6's `$F2 EchoVolume` rather than dropped as the importer's
@@ -1266,6 +1279,58 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
     item.hasDestination = true;
     item.destinationModelOffset = target;
     item.destinationAt = static_cast<std::uint8_t>(item.length - 2);  // the u16 before the last byte
+  };
+
+  // ---- BAKE THE MODEL'S PAN LFO INTO `$C7 PanFade` STEPS (FF6 target; the user's 2026-10-20 ruling) ---
+  //
+  // FF6's sequence language has no pan-LFO command, and a sequence cannot write a pan register between
+  // notes -- a command only takes effect when the previous note's length expires. So the only faithful
+  // expansion for an unmodified FF6 driver is a CHAIN of its own pan-slide command at the model's own
+  // event ticks: `$C7 length pan`, with the pan sampled from the LFO's triangle at each tick and the
+  // length spanning the gap since the previous step. That is a few bytes per step (3), never one event
+  // per emulated frame, and the model's LFO shape (rate + half-depth around the track's pan) is preserved
+  // as the sequence language allows. CT and FF7 have a real pan LFO, so nothing is baked for them.
+  std::int32_t trackEndTick = 0;
+  for (const Event& event : events) trackEndTick = std::max(trackEndTick, event.tick);
+  const auto bakePanUpTo = [&](std::int32_t tick, bool forceFinal = false) {
+    if (!panLfoActive || tick <= panLfoLastStepTick || panLfoDepth <= 0) return;
+    const double tickHz = ctTickHz > 0.0 ? ctTickHz : 96.0;
+    if (panLfoRateHz <= 0.0) return;
+    const double periodTicks = tickHz / panLfoRateHz;
+    if (periodTicks <= 0.0) return;
+    // THE STRIDE: EIGHT STEPS PER LFO CYCLE is the shape's own coarseness limit here (an FF6 pan slide is
+    // a straight line to a target, so eight segments trace a triangle with the corners rounded), never
+    // shorter than 6 ticks, and then WIDENED if needed so one LFO cannot cost more than kMaxPanSlideSteps
+    // steps -- 360 bytes -- in a song region that may only have a few hundred free bytes. The user's
+    // ruling asks for "a few bytes per step, not one event per emulated frame", and for the byte cost to be
+    // counted and reported: both numbers come from this rule and the report line prints the total.
+    constexpr int kMaxPanSlideSteps = 120;
+    int stride = std::clamp(static_cast<int>(std::lround(periodTicks / 8.0)), 6, 128);
+    const std::int32_t spanToEnd = trackEndTick - panLfoStartTick;
+    if (spanToEnd > 0) {
+      const int minStride = (spanToEnd + kMaxPanSlideSteps - 1) / kMaxPanSlideSteps;
+      if (minStride > stride) stride = minStride;
+    }
+    if (!forceFinal && tick - panLfoLastStepTick < stride) return;
+    const double elapsed = static_cast<double>(tick - panLfoStartTick);
+    double phase = std::fmod(elapsed / periodTicks, 1.0);
+    if (phase < 0.0) phase += 1.0;
+    const double tri = phase < 0.25 ? phase * 4.0
+                       : phase < 0.75 ? 2.0 - phase * 4.0
+                                      : phase * 4.0 - 4.0;
+    const int target = std::clamp(
+        static_cast<int>(std::lround(static_cast<double>(panLfoBase) +
+                                     static_cast<double>(panLfoDepth) * tri)),
+        0, 127);
+    int span = tick - panLfoLastStepTick;
+    while (span > 0) {
+      const int step = std::min(span, 255);
+      emit({0xC7, static_cast<std::uint8_t>(step), static_cast<std::uint8_t>(target)});
+      ++out.panSlideSteps;
+      span -= step;
+    }
+    panLfoLastStepTick = tick;
+    lastPanBaked = target;
   };
 
   // A TICK-0 TEMPO GOES FIRST. The importer decides whether to add a synthetic head tempo by testing
@@ -1301,6 +1366,10 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
     }
     const Event& e = events[i];
     out.labels.emplace(e.offset, localBytes);
+    // THE BAKED PAN CHAIN ADVANCES TO THIS EVENT'S TICK before the event's own command is written, so the
+    // pan slide that has been running closes exactly where the next command takes over (the FF6 target
+    // only; the CT/FF7 paths have a real pan LFO and never arm this state).
+    bakePanUpTo(e.tick);
     if (consumed[i]) continue;
 
     if (repeatGroups[i].repeats >= 2) {
@@ -1504,9 +1573,12 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         break;
       case 0xAA:  // Pan
         emit({0xC6, static_cast<std::uint8_t>(e.raw[0] & 0x7F)});
+        lastPanBaked = static_cast<int>(e.raw[0] & 0x7F);
+        if (panLfoActive) panLfoBase = lastPanBaked;
         break;
       case 0xAB:  // PanFade
         emit({0xC7, e.raw[0], static_cast<std::uint8_t>(e.raw[1] & 0x7F)});
+        lastPanBaked = static_cast<int>(e.raw[1] & 0x7F);
         break;
       case 0xAC:  // NoiseClock; FF6's $CF masks to five bits
         emit({0xCF, static_cast<std::uint8_t>(e.raw[0] & 0x1F)});
@@ -1586,24 +1658,15 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
       case 0xBA:
         emit({0xCC});
         break;
-      case 0xBD:  // PanLfoDepth: the driver's `$CD` carries the depth with its rate, so hold it
-        if (ctVariant) {
-          ctPanDepth = static_cast<int>(e.raw[0] & 0x7F);
-          break;
-        }
-        drop("PanLfoDepth (0xBD): FF6 has no pan LFO (docs/50 section 9.1)");
+      case 0xBD:  // PanLfoDepth: the CT driver's `$CD` carries the depth with its rate, so hold it; for
+                  // the FF6 target it is the half-depth of the `$C7 PanFade` chain baked at 0xBC.
+        panLfoDepth = static_cast<int>(e.raw[0] & 0x7F);
+        if (ctVariant) ctPanDepth = panLfoDepth;
         break;
-      case 0xBC: {  // PanLfo(rate, form): write the driver's own `$CD speed target`
-        if (!ctVariant) {
-          drop("PanLfo (0xBC): FF6 has no pan LFO (docs/50 section 9.1)");
-          break;
-        }
-        // THE INVERSE OF THE MEASURED LAW (docs/94 section 6H): the driver's half period is `countdown`
-        // sequencer ticks and the tick is one model tick, so `countdown = round(tickHz / (2 * f))` with `f`
-        // the frequency the model's `0xBC` rate code means on its form's loop length. `speed = countdown`
-        // because the handler computes `countdown = (speed+1) & $FE` and `countdown` is even by
-        // construction; `target = depth` because the handler's half-depth is `target & $7F` (bit 7 clear)
-        // and the source's mirror bit is only an encoding of the same half-depth.
+      case 0xBC: {  // PanLfo(rate, form)
+        // THE RATE CODE -> Hz IS THE MODEL'S OWN LAW (the FF7 form loop lengths are part of it), and both
+        // branches need it: the CT branch inverts it to the driver's countdown, the FF6 branch uses it to
+        // step the baked pan chain.
         const int form = e.operandBytes >= 2 ? static_cast<int>(e.raw[1]) : kFf6LfoShapeTriangle;
         const int rateCode = static_cast<int>(e.raw[0]);
         int loopEntries = kFf6LfoShapeTriangleLoop;
@@ -1615,6 +1678,22 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         const double rateHz = (kFf7LfoHzAtRate1 * 39.0) /
                               (static_cast<double>(std::max(rateCode, 1)) *
                                static_cast<double>(loopEntries));
+        if (!ctVariant) {
+          // FF6 TARGET: arm the bake (docs/94 section 6J and the user's pan ruling). The gesture is
+          // expanded into `$C7 PanFade` steps at the model's event ticks, centred on the track's pan.
+          panLfoRateHz = rateHz;
+          panLfoBase = lastPanBaked;
+          panLfoStartTick = e.tick;
+          panLfoLastStepTick = e.tick;
+          panLfoActive = panLfoDepth > 0;
+          break;
+        }
+        // THE INVERSE OF THE MEASURED LAW (docs/94 section 6H): the driver's half period is `countdown`
+        // sequencer ticks and the tick is one model tick, so `countdown = round(tickHz / (2 * f))` with `f`
+        // the frequency the rate code means on its form's loop length. `speed = countdown` because the
+        // handler computes `countdown = (speed+1) & $FE` and `countdown` is even by construction;
+        // `target = depth` because the handler's half-depth is `target & $7F` (bit 7 clear) and the
+        // source's mirror bit is only an encoding of the same half-depth.
         int countdown = ctTickHz > 0.0
                             ? static_cast<int>(std::lround(ctTickHz / (2.0 * rateHz)))
                             : 24;
@@ -1630,7 +1709,16 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
           emit({0xCE});
           break;
         }
-        drop("PanLfoOff (0xBE): FF6 has no pan LFO (docs/50 section 9.1)");
+        // FF6 TARGET: finish the baked chain at this tick, then return the pan to the track's own centre
+        // over one tick -- the model's Player stops the LFO here and the pan snaps back to the base pan,
+        // so a final slide to it is the sequence language's exact equivalent.
+        bakePanUpTo(e.tick, /*forceFinal=*/true);
+        if (panLfoActive && lastPanBaked != panLfoBase) {
+          emit({0xC7, 1, static_cast<std::uint8_t>(panLfoBase)});
+          ++out.panSlideSteps;
+          lastPanBaked = panLfoBase;
+        }
+        panLfoActive = false;
         break;
       case 0xC0:  // Transpose absolute
         emit({0xD9, e.raw[0]});
@@ -1844,6 +1932,9 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         break;
     }
   }
+
+  // The LFO ran to the end of the track: close the pan chain where the stream stops.
+  bakePanUpTo(trackEndTick);
 
   // A group that ends the event list still needs its closer before the track's end.
   if (loopOpen) {
@@ -2360,10 +2451,12 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
   int notesWritten = 0;
   int eventsWritten = 0;
   int droppedEvents = 0;
+  int panSlidesBaked = 0;
   for (const TrackEncoding& track : layout.value.tracks) {
     notesWritten += track.notes;
     eventsWritten += static_cast<int>(track.items.size());
     droppedEvents += track.dropped;
+    panSlidesBaked += track.panSlideSteps;
   }
   result.tracksWritten = tracksToWrite;
   result.notesWritten = notesWritten;
@@ -2378,6 +2471,17 @@ base::Result<SpcExportResult> exportFf6Spc(const codec::akao::Sequence& sequence
 
   if (droppedTracks > 0) result.diagnostics.push_back(droppedTracksLine(droppedTracks));
   if (droppedEvents > 0) result.diagnostics.push_back(droppedEventsLine(droppedEvents));
+  if (panSlidesBaked > 0) {
+    // THE USER'S PAN RULING, COUNTED: FF6 has no pan-LFO command, so a model pan LFO is expanded into the
+    // target driver's own `$C7 PanFade` at the model's event ticks. 3 bytes per step, and the count is
+    // stated so the memory cost of baking (versus a native command) is visible in the report.
+    result.diagnostics.push_back(
+        std::to_string(panSlidesBaked) +
+        " x a model pan LFO baked into this target's own $C7 PanFade chain (" +
+        std::to_string(panSlidesBaked * 3) +
+        " byte(s)): FF6 has no pan-LFO command, so the gesture is expanded into pan slides at the model's "
+        "event ticks -- the user's 2026-10-20 pan ruling");
+  }
   for (std::string& line : startDiagnostics) result.diagnostics.push_back(std::move(line));
   for (const auto& [what, count] : drops) {
     result.diagnostics.push_back(std::to_string(count) + " x " + what);

@@ -1036,3 +1036,21 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
     the corpus audit's other dropped classes ($E8 228/17, in-stream end 114/16, $F7/$F8 94/91, D2/D3 now
     visible); the fixture drift on `999 Lavos Stirs.spc`; and Phase 2 of the ct output driver (cross-game and
     the per-song supplied-base tables).
+
+2026-10-20 CT round, fifth entry: the FF6 pan-LFO bake (the user's pan ruling) and the FF4/FF5 native path
+  * THE RULING (recorded in scratch/ct/ROUND_RULES.md): "Panbrello must be baked with pan slides that
+    FF4/5/6snes use if those are the output drivers". What the writers actually have: FF4 and FF5 have
+    NATIVE pan LFOs (FF4 `$D9`, FF5 `$DB`/`$DC`), and their writers already carry a model 0xBC/0xBD
+    natively -- the round rules' rule 4 says native is right where the target has it, and it is cheaper and
+    exact, so nothing is baked there. FF6 has NO pan-LFO command, so the FF6 writer now bakes the model pan
+    LFO into a chain of FF6's own `$C7 PanFade` steps: one step per about period/8 model ticks (eight
+    segments per LFO cycle, never shorter than 6 ticks, widened so a single LFO cannot exceed 120 steps),
+    the triangle sampled at each step, each step's length carrying the time since the last, and the chain
+    closed back to the track's centre pan when the model's `0xBE` arrives. The report COUNTS the steps and
+    their byte cost ("N x a model pan LFO baked into this target's own $C7 PanFade chain (3N byte(s))"),
+    because baking spends the fixed song region; a song that does not fit still refuses by name.
+  * VERIFIED: tests/ff6_spc_export.cpp section 11 injects a pan LFO into the measured FF6 song's model
+    (`316 The Prelude`), exports through `exportSnesSpc("ff6", ...)`, and checks the report names the bake
+    and NOT a dropped PanLfo class, then re-imports the written bytes and finds 233 `$C7 PanFade` steps
+    whose pan range is 0..112 -- a moving chain, not one static pan. ff6_spc_export: 139 checks / 0
+    failures (was 132); the FF4 and FF5 export gates stay green (223 and 485 checks). Full ctest 137/137.

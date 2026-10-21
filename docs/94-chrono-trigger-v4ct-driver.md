@@ -823,11 +823,21 @@ it (`scratch/ct/pan_report.md`, `scratch/ct/pan_timeseries.csv`), and the user w
   pan events. A MEASURED CONSEQUENCE, named rather than hidden: writing the pan commands makes that song's
   OWN snapshot region too small (299 bytes needed against 282 available), so same-game export onto its own
   base now refuses by name with both counts -- the user's memory rule; the supplied base is the route.
-* **STILL OPEN: the FF4/FF5/FF6 bake.** Those drivers have no pan LFO, only a one-way pan slide, so a model
-  pan LFO written to those targets must be BAKED as a chain of the target driver's own pan-slide commands
-  (a few bytes per step, never a per-tick pan write) -- "Panbrello must be baked with pan slides that
-  FF4/5/6snes use if those are the output drivers" (2026-10-20). Not implemented yet; the model now carries
-  the effect in the form it needs.
+* **THE FF4/FF5/FF6 OUTPUT SIDE (the user's pan ruling, 2026-10-20).** "Panbrello must be baked with pan
+  slides that FF4/5/6snes use if those are the output drivers." What the writers actually have, measured
+  from their own code and tests: **FF4 and FF5 have native pan LFOs** (`$D9` in FF4's command set, `$DB`/`$DC`
+  in FF5's), so their writers already carry a model `0xBC`/`0xBD` natively -- that is cheaper and exact, and
+  rule 4 of the round's rules ("native command where the target driver has one") makes it the right answer.
+  **FF6 has no pan-LFO command**, so the FF6 writer now BAKES the gesture: a model pan LFO is expanded into a
+  chain of FF6's own `$C7 PanFade` steps (``ff6_spc_encode.cpp``'s `bakePanUpTo`), one step per about
+  `period/8` model ticks -- eight segments per LFO cycle, never shorter than 6 ticks, and widened so a single
+  LFO cannot exceed 120 steps -- with the triangle sampled at each step and the previous step's length
+  carrying the time. The report counts the steps and their byte cost ("N x a model pan LFO baked into this
+  target's own $C7 PanFade chain (3N byte(s))"), because baking spends the fixed song region where a native
+  command would not; a song that does not fit still refuses by name. `tests/ff6_spc_export.cpp` section 11
+  injects an LFO into the measured FF6 song's model, exports, and checks that the written stream carries
+  more than one `$C7` step whose pans actually move (before the bake those events were dropped with "FF6 has
+  no pan LFO", so neither check can pass); 139 checks, 0 failures.
 
 ## 6I. The native `ct` writer's percussion pitch: a measured open delta (2026-10-20)
 

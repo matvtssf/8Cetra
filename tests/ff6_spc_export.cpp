@@ -1138,6 +1138,85 @@ int main() {
     }
   }
 
+  // ---- 11. THE PAN-LFO BAKE: A MODEL PAN LFO BECOMES A `$C7 PanFade` CHAIN ---------------------
+  //
+  // THE USER'S 2026-10-20 RULING: "Panbrello must be baked with pan slides that FF4/5/6snes use if those
+  // are the output drivers". FF6's sequence language has no pan-LFO command and cannot write a pan
+  // register between notes, so a model pan LFO (`0xBD` depth + `0xBC` rate/shape) is expanded into a chain
+  // of the driver's own `$C7 PanFade` at a bounded tick stride, riding the event ticks the track already
+  // has. This injects an LFO into the measured FF6 song's model, exports it, and checks the written stream
+  // and the report. Without the bake the events are DROPPED ("FF6 has no pan LFO") and neither check can
+  // pass.
+  std::printf("== 11. pan LFO: baked into the target's own $C7 PanFade chain ==\n");
+  {
+    Sequence withPan = seqRom;
+    Event depth;
+    depth.offset = 0xFFFF0001u;
+    depth.opcode = 0xBD;
+    depth.operandBytes = 1;
+    depth.category = Category::Control;
+    depth.mnemonic = "PanLfoDepth";
+    depth.raw[0] = 90;  // half-depth in the model's 0..127 pan units
+    depth.tick = 0;
+    Event arm;
+    arm.offset = 0xFFFF0002u;
+    arm.opcode = 0xBC;
+    arm.operandBytes = 2;
+    arm.category = Category::Control;
+    arm.mnemonic = "PanLfo";
+    arm.raw[0] = 17;  // rate code: 243.75 / (17 * 16) = 0.896 Hz on the 16-entry triangle
+    arm.raw[1] = 9;   // the plain triangle form
+    arm.tick = 0;
+    withPan.tracks[0].events.insert(withPan.tracks[0].events.begin(), arm);
+    withPan.tracks[0].events.insert(withPan.tracks[0].events.begin(), depth);
+    const auto panExport = exportSnesSpc("ff6", withPan, snapshotBytes, options);
+    Check(panExport.ok(), "a model carrying a pan LFO exports: " +
+                              (panExport.ok() ? std::string("ok") : panExport.error.detail));
+    if (panExport.ok()) {
+      bool namedBake = false;
+      bool namedDrop = false;
+      for (const std::string& line : panExport.value.diagnostics) {
+        if (line.find("baked into this target's own $C7 PanFade chain") != std::string::npos) {
+          namedBake = true;
+        }
+        if (line.find("PanLfo") != std::string::npos &&
+            line.find("baked") == std::string::npos) {
+          namedDrop = true;
+        }
+      }
+      Check(namedBake, "the report names the pan LFO as a $C7 PanFade chain, with its byte cost");
+      Check(!namedDrop, "and it is not reported as a dropped PanLfo class any more");
+      const auto rereadPan = SpcSnapshot::fromBytes(panExport.value.spc);
+      Check(rereadPan.ok(), "the baked export parses");
+      if (rereadPan.ok()) {
+        const auto panModel = decodeFf6SpcToFf7(rereadPan.value);
+        Check(panModel.ok(), "the baked export re-imports");
+        if (panModel.ok()) {
+          int fades = 0;
+          int firstPan = -1;
+          int minPan = 127;
+          int maxPan = 0;
+          for (const Track& track : panModel.value.tracks) {
+            for (const Event& e : track.events) {
+              if (e.opcode != 0xAB) continue;
+              ++fades;
+              if (firstPan < 0) firstPan = static_cast<int>(e.raw[1] & 0x7F);
+              minPan = std::min(minPan, static_cast<int>(e.raw[1] & 0x7F));
+              maxPan = std::max(maxPan, static_cast<int>(e.raw[1] & 0x7F));
+            }
+          }
+          std::printf("  baked %d PanFade step(s); pan range %d..%d\n", fades, minPan, maxPan);
+          Check(fades >= 2,
+                "the written stream carries the pan LFO as more than one $C7 PanFade step, not a single "
+                "one-way slide (" + std::to_string(fades) + " step(s))");
+          Check(maxPan > minPan,
+                "and the chain MOVES the pan (range " + std::to_string(minPan) + ".." +
+                    std::to_string(maxPan) + "), which a single static pan would not");
+        }
+      }
+    }
+  }
+
   std::printf("ff6_spc_export: %d check(s), %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
