@@ -195,13 +195,28 @@ the suite - the same procedure docs/89 records).
   located in the cartridge (the other four are duplicates/effects dumps), 0 record-order failures,
   0 manifest misses for the music snapshots, 64 decoded / 1 refused. The refusal cases (cleared
   `$1F00` page, terminator-first table, truncated file) return null with a detail sentence.
-- **`ctest` clean worktree**: `136/136 tests passed, 0 failed` (the first pass under a simultaneous
-  canonical build had `test_spu_quality` and `test_ring_buffer` fail on machine-load timing; both pass
-  when re-run alone, 0.48 s / 0.03 s). `ct_snes` initially failed because the SHARED
-  `CTSNES/sample_library.json` was being edited by another workstream at that moment; re-run against a
-  pristine copy of the tracked fixture it passes, 156/156 checks.
-- **`tools/selftests_all.ps1 -BuildDir build-lead`**: `14 run, 0 failed, 0 skipped`, including the new
-  `selftest-individual` row and every pre-existing flag.
+- **`ctest` (clean worktree at the feature commit)**: `136/136 tests passed, 0 failed` (the first pass
+  under a simultaneous canonical build had `test_spu_quality` and `test_ring_buffer` fail on
+  machine-load timing; both pass when re-run alone, 0.48 s / 0.03 s). `ct_snes` initially failed
+  because the SHARED `CTSNES/sample_library.json` was being edited by another workstream at that
+  moment; re-run against a pristine copy of the tracked fixture it passes, 156/156 checks.
+- **`ctest` (canonical `build-ui`, after the process holding the link exited)**: `136/136 tests passed,
+  0 failed`, 100.5 s - including the two new tests, `gate_psf_robustness`, `loc_catalog`, and
+  `ct_snes` against the then-settled shared fixture.
+- **`tools/selftests_all.ps1`**: `14 run, 0 failed, 0 skipped` against the clean-worktree build AND
+  against canonical `build-ui`, including the new `selftest-individual` row and every pre-existing flag.
+- **The canonical binary the launcher names** (`build-ui\ui\akseq-qt.exe`, `run-cetra.ps1`): rebuilt
+  after the stale process holding the link exited - `--selftest-individual` 7/7 PASS, targeted ctest
+  6/6 (new tests + gates), `--ui-strings` 77/77 en+ja; its individual-FF4-`.spc` screenshot is
+  byte-identical (sha256 `C4023352...`) to the packaged build's, so both binaries carry the same
+  feature.
+- **The packaged binary the user launches** (`dist\8Cetra\8Cetra.exe`, promoted from the clean-worktree
+  package at commit `87ca9f9`, zip `8Cetra-87ca9f9-win64.zip`, sha256 `AE977F54…3B6D`):
+  `--selftest-individual` 7/7 PASS (exit 0), `--ui-strings` 77/77 in `en` and `ja`, and the
+  individual-FF4-`.spc` screenshot was looked at with the notice on the status bar. What the checks
+  would do if the change were absent: the FF4 case fails (the old `openSpc` refused a lone FF4
+  snapshot), the crafted missing-lib PSF fails at `chain: LibMissing`, and `status.enclosedSamples`
+  would be an unresolved key that `--ui-strings` reports as such.
 - **`--selftest-individual`** transcript (7 cases):
   ```
   PASS individual ff4spc: driver=ff4 tracks=8 notes=873 bankRows=6 notice=shown
@@ -230,10 +245,13 @@ the suite - the same procedure docs/89 records).
 - **Build warnings**: the only compiler warnings in the clean build are two pre-existing ones outside
   `ui/` (`akao_track_consolidate.cpp` C4804, `nes_ff3_diag.cpp` C4456); `ui/` is warning-free by
   `/WX`, so a new UI warning would have failed the build rather than being reported.
-- **Not packaged from the shared tree**: the canonical `build-ui` link failed with
-  `LNK1104: cannot open file 'ui\akseq-qt.exe'` because a running `akseq-qt.exe` held it (AGENTS.md §7:
-  report, never kill). Per docs/89's precedent, the package is built from the clean worktree at the
-  feature commit and promoted into `dist\8Cetra`.
+- **Packaging**: the canonical `build-ui` link was blocked for a while by a running `akseq-qt.exe`
+  holding `ui\akseq-qt.exe` (`LNK1104`; AGENTS.md §7: report, never kill). While it was blocked, the
+  suite ran in a clean worktree at the feature commit (the docs/89 procedure) and the verified package
+  was built there. When the holding process exited, `build-ui` relinked and the canonical binary was
+  re-verified as above; the promoted package is the clean-worktree one at `87ca9f9`, which is the
+  commit this round delivers. The worktree was removed after promotion so the tree is left with one
+  build tree.
 
 ## 8. Limits, named
 

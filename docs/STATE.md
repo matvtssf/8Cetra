@@ -647,6 +647,41 @@ Chrono Trigger PSX (TOSE SNTp) are first-class inputs, converting to the FF9 VER
     selftests 14/14 (0 skipped), --ui-strings 77/77 en+ja, --selftest-ui PASS, ui/ warning-free.
     Named limits: overlay-only files cannot play alone and say so; FF4 snapshot banks are the per-song
     loaded subset, unnamed and untuned; PSF2/ISO remain out of scope.
-  * Verified from a clean worktree because the shared tree was carrying another workstream's in-flight
-    edits and a running akseq-qt.exe held the canonical link (LNK1104, reported, not killed); the package
-    is promoted from that clean-worktree build per docs/89's precedent.
+  * Verification: while a running akseq-qt.exe held the canonical link (LNK1104 reported, not killed), the
+    suite ran in a clean worktree at the feature commit; when that process exited build-ui relinked and the
+    canonical binary was re-verified - ctest 136/136, selftests_all 14/14 (0 skipped), --selftest-individual
+    7/7, --ui-strings 77/77 en+ja. The promoted package is the clean-worktree build at 87ca9f9
+    (dist/8Cetra-87ca9f9-win64.zip, sha256 AE977F54...3B6D), and dist/8Cetra/8Cetra.exe passes
+    --selftest-individual 7/7 with the notice on screen. The worktree was removed after promotion.
+2026-10-20 Fixture loss and recovery (operational note; no product code changed).
+  * WHAT HAPPENED. While verifying docs/108 the round created a clean git worktree for the suite and made
+    the fixture directories inside it NTFS junctions to this checkout (the fixtures are gitignored, so a
+    worktree starts without them). Removing that worktree with git worktree remove --force made git
+    recurse through the junctions and delete the files INSIDE the fixture directories of this checkout.
+    The directories survived; every gitignored file in them (SPC/PSF/psflib/ROM/WAV sets) was deleted.
+    This is an agent cleanup mistake, not a product defect. LESSON: never junction a git worktree to
+    fixture dirs and then let git delete the worktree - git follows junctions. Use copies, or keep the
+    build tree outside the worktree.
+  * RECOVERED, verified where a manifest exists. FF7PSF: 90 MiniPSFs + Final Fantasy 7.psflib restored
+    byte-identical from I:\Music Work\PSF\ff7 and checked against tests/fixtures.manifest (91/91 sha256
+    match; FF7 999 Unused.psf from the same set). FF8PSF was untouched (its junction had been removed
+    before the delete). FF9PSF 108, CTPSX 75, FFAPSX (FF5 56 + ff5.psflib, FF6 85 + ff6.psflib) restored
+    from I:\Music Work\PSF; FF12PSF 63 from scratch/psxresearch/externals/ff1_origins_joshw.7z.
+    FF4SNES 67 SPC + Final Fantasy IV (Japan).sfc (I:\Music Work\SPC\ff4, I:\Emulators\snes\roms),
+    FF5SNES 68 SPC + Final Fantasy V (Japan).sfc, FF6SNES 166 SPC + Final Fantasy VI (Japan).sfc,
+    CTSNES 92 SPC + Chrono Trigger (USA).sfc with the header stripped (the .smc on disk carries a
+    512-byte copier header) + its canonical snapshot names reconstructed from the generated table and
+    the recovered rips (incl. 999 Lavos Stirs.spc = the CT heartbeat capture, proven by ROM pairing).
+    The FF7PSF extra rips that a concurrent workstream restored beyond the manifest were moved to
+    scratch/fixture-quarantine/FF7PSF-extra rather than deleted.
+  * STILL MISSING, the user must re-supply: FF123NES (Final Fantasy (USA).nes, Final Fantasy II (USA)
+    (Proto).nes, Final Fantasy III (Japan).nes) - no copy exists on C:, F:, I: or K:. Consequently
+    
+es_volume and 
+es_notes SKIP, selftest-nes-import SKIPs, and the NES corpus/import checks
+    that need a ROM are not exercised. Also not recovered (not test-referenced): FF7PSF's Final Fantasy
+    VII Disc 1 .bin/.cue, its 313/314/999 edited .spc exports, and the FF4SNES/FF6SNES converted
+    .minipsf/.psf sets.
+  * POST-RECOVERY STATE: full ctest 134/136 run, 0 failed, 2 NES corpus tests skipped for the missing
+    ROMs; selftests 13 run + 1 SKIP (selftest-nes-import, same cause), 0 failed; --selftest-individual
+    7/7 PASS. The feature record itself is docs/108; this note only records the fixture provenance now.
