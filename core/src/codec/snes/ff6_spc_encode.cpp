@@ -32,6 +32,7 @@
 // `header, then region` and why its "window" is derived rather than set to 0.
 #include "akseq/codec/snes/ff6_spc_encode.h"
 
+#include "akseq/chip/snes_noise.h"  // S-DSP NCK <-> PSX noise clock
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/chip/snes_echo.h"  // the one snapshot-DSP echo reader, shared with the FF4/FF5 importers
 #include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod: the model tempo <-> BPM law (the CT pan inverse)
@@ -1580,9 +1581,17 @@ TrackEncoding encodeTrack(const Track& track, int trackIndex, const SpcExportOpt
         emit({0xC7, e.raw[0], static_cast<std::uint8_t>(e.raw[1] & 0x7F)});
         lastPanBaked = static_cast<int>(e.raw[1] & 0x7F);
         break;
-      case 0xAC:  // NoiseClock; FF6's $CF masks to five bits
-        emit({0xCF, static_cast<std::uint8_t>(e.raw[0] & 0x1F)});
+      case 0xAC: {  // NoiseClock -> FF6's $CF, an S-DSP NCK
+        // TWO ENCODINGS, ONE OPERAND (see `akseq/chip/snes_noise.h`): a converted SNES model sets bit 7 and
+        // carries the S-DSP's own NCK, which is exactly what `$CF` takes, so the round trip is byte-exact.
+        // A PlayStation-sourced model carries the PSX clock instead, and this writer has to invert it or the
+        // mask would write a meaningless low-five-bit value as an NCK.
+        const std::uint8_t raw = e.raw[0];
+        const std::uint8_t nck = (raw & 0x80u) != 0 ? static_cast<std::uint8_t>(raw & 0x1Fu)
+                                                    : akseq::chip::snesNckForPsxNoiseClock(raw);
+        emit({0xCF, nck});
         break;
+      }
       case 0xAD: {  // AdsrAttackRate (4-bit source field) -- OR the importer's per-slot block
         if (isSlotEnvelopeBlock(events, i)) {
           // The eight events are the converter's oracle envelope, not the song's own command stream;

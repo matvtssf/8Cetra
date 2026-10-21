@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "akseq/chip/snes_noise.h"
 #include "akseq/chip/spu_voice.h"
 #include "test_harness.h"
 
@@ -412,6 +413,36 @@ int main() {
     const std::uint32_t moved = pitch.advanceTick(modulatedStep(0x3000, 0x7FFF), 1);
     AKSEQ_CHECK_EQ(pitch.counter, 0x4000u);
     AKSEQ_CHECK_EQ(moved, 4u);
+  }
+
+  // THE EXACT S-DSP NOISE RATE (docs/94 section 6D; `akseq/chip/snes_noise.h`). A converted SNES model
+  // carries the APU's own FLG.NCK, so the generator can run at the APU's rate instead of the nearest PSX
+  // clock -- the difference between a correct and a wrong noise MODULATOR in `999 Voice of Lavos` (500 Hz
+  // and 1000 Hz; the PSX grid's nearest are +555 and -531 cents away). The test counts LFSR steps over one
+  // second of 44100 Hz output frames, so it checks the RATE, not just that a flag was set.
+  {
+    NoiseGenerator noise;
+    noise.setExactRate(akseq::chip::snesNoiseRateHz(16));  // 500 Hz
+    for (int i = 0; i < 44100; ++i) noise.tick();
+    NoiseGenerator fast;
+    fast.setExactRate(akseq::chip::snesNoiseRateHz(19));  // 1000 Hz
+    for (int i = 0; i < 44100; ++i) fast.tick();
+    // THE REGISTER PATH IS UNCHANGED: a clock write leaves the exact mode and steps at the PSX rate.
+    NoiseGenerator psx;
+    psx.setExactRate(akseq::chip::snesNoiseRateHz(16));
+    psx.setClock(36);  // 44100 / 64 = 689.06 Hz
+    for (int i = 0; i < 44100; ++i) psx.tick();
+    std::printf("      exact-rate noise: NCK 16 -> %llu steps, NCK 19 -> %llu, PSX clock 36 -> %llu "
+                "in one second\n",
+                static_cast<unsigned long long>(noise.steps),
+                static_cast<unsigned long long>(fast.steps),
+                static_cast<unsigned long long>(psx.steps));
+    AKSEQ_CHECK(noise.steps >= 498 && noise.steps <= 502);
+    AKSEQ_CHECK(fast.steps >= 998 && fast.steps <= 1002);
+    AKSEQ_CHECK(psx.steps >= 682 && psx.steps <= 696);
+    // And the mapping helpers agree with the table both ways.
+    AKSEQ_CHECK(akseq::chip::psxNoiseClockForSnesNck(31) == 60);
+    AKSEQ_CHECK(akseq::chip::snesNckForPsxNoiseClock(36) == 17);  // 689 Hz -> NCK 17 (666.7 Hz)
   }
 
   return akseq::chip::test::finish("test_spu_hardware");

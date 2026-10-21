@@ -1791,9 +1791,12 @@ void percussionNoiseAndPwmLaw() {
             "after $FC the melodic program 32 is RESTORED and the note is a pitch again; got program " +
                 std::to_string(notes[3].program) + " key " + std::to_string(notes[3].key));
     }
-    Check(noiseClocks.size() == 1 && noiseClocks[0] == 60,
-          "$CF with NCK 31 (32 kHz) is emitted as 0xAC NoiseClock 60 (44100 Hz: the nearest the PSX grid "
-          "holds); got " +
+    // THE MODEL CARRIES THE APU'S OWN CLOCK (bit 7 set, low five bits = FLG.NCK), not the PSX clock: the
+    // Player runs the S-DSP generator at 32000/divider Hz, which is what a noise MODULATOR needs (the PSX
+    // grid cannot reach 500 Hz or 1000 Hz within five semitones -- this song's two clocks). See
+    // `akseq/chip/snes_noise.h`.
+    Check(noiseClocks.size() == 1 && noiseClocks[0] == (0x80 | 31),
+          "$CF with NCK 31 (32 kHz) is carried as 0xAC with bit 7 set and NCK 31 in the low bits; got " +
               (noiseClocks.empty() ? std::string("none")
                                    : std::to_string(noiseClocks.front())));
     Check(noiseOn == 1 && noiseOff == 1,
@@ -1826,8 +1829,8 @@ void percussionNoiseAndPwmLaw() {
       if (event.opcode == 0xC4) ++on;
       if (event.opcode == 0xC5) ++off;
     }
-    Check(clocks.size() == 1 && clocks[0] == 56 && on == 1 && off == 1,
-          "FF6's $CF/$D0/$D1 take the SAME 0xAC/0xC4/0xC5 path as CT (NCK 30 -> clock 56); got " +
+    Check(clocks.size() == 1 && clocks[0] == (0x80 | 30) && on == 1 && off == 1,
+          "FF6's $CF/$D0/$D1 take the SAME 0xAC/0xC4/0xC5 path as CT (NCK 30 carried under bit 7); got " +
               (clocks.empty() ? std::string("no clock") : std::to_string(clocks.front())) + " / " +
               std::to_string(on) + " on / " + std::to_string(off) + " off");
   }
@@ -2315,13 +2318,14 @@ void ctDriverItems() {
     Check(noiseClockEvents == static_cast<std::size_t>(noiseFreq),
           std::string(expectation.title) + ": every $CF site becomes one 0xAC NoiseClock (" +
               std::to_string(noiseClockEvents) + "/" + std::to_string(noiseFreq) + ")");
-    // the noise clock operands are the law's answers for the site operands
+    // THE NOISE CLOCK OPERANDS ARE THE APU'S OWN NCK, FLAGGED (bit 7), not the PSX clock: the Player runs
+    // the S-DSP generator at 32000/divider Hz, so the model has to carry the APU rate rather than the
+    // nearest of the PSX grid's sixteen clocks (which can be five semitones away). The low five bits are
+    // therefore a valid NCK and bit 7 is set on every one; the writer masks it back off into `$CF`.
     for (const std::uint8_t clock : noiseClocks) {
-      bool fromLaw = false;
-      for (int nck = 0; nck < 32; ++nck) {
-        if (snes::ff6NoiseClockForSnesNck(nck) == clock) fromLaw = true;
-      }
-      Check(fromLaw, "the 0xAC operand is on the PSX noise grid (44100 * 2^((clock>>2)-15))");
+      const bool flaggedNck = (clock & 0x80u) != 0 && (clock & 0x1Fu) <= 31u;
+      Check(flaggedNck,
+          "the 0xAC operand carries the APU's NCK (bit 7 set, low five bits <= 31), not a PSX clock");
     }
     // the vibrato rate/depth operands are the measured FF6 (== CT) law's answers
     for (std::size_t i = 0; i < vibratoSettings.size() && i < vibratoDepths.size(); ++i) {
@@ -3129,6 +3133,66 @@ void ctWriterWritesPanLfoBack() {
         "and all six are armed again (6 x 0xBC after the round trip)");
 }
 
+// --- W: THE S-DSP NOISE CLOCK ON THE USER'S SONG, CARRIED AND WRITTEN BACK -------------------------
+//
+// `999 Voice of Lavos` sets FLG.NCK 16 (500 Hz) and 19 (1000 Hz) -- the two clocks whose PSX equivalents are
+// +555 and -531 cents away -- and voice 0 runs NON=1 as the MODULATOR of voice 1. The model now carries the
+// APU's own clock (0xAC bit 7 + NCK, see `akseq/chip/snes_noise.h`), the Player runs the generator at that
+// exact rate, and the writers put the driver's `$CF` operand back unchanged so the same-game export is
+// bit-faithful. This section pins the model and the round trip on the real snapshot.
+void ctVoiceOfLavosNoiseClock() {
+  std::printf("W. S-DSP noise clock carried exactly (999 Voice of Lavos)\n");
+  if (!fixturesPresent()) {
+    std::printf("W. the noise-clock fixture SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  const std::vector<std::uint8_t> bytes = readFile(fixturePath("999 Voice of Lavos.spc"));
+  const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+  Check(snapshot.ok(), "999 Voice of Lavos.spc is usable for the noise-clock check");
+  if (!snapshot.ok()) return;
+  const auto model = snes::decodeFf6SpcToFf7(snapshot.value);
+  Check(model.ok(), "999 Voice of Lavos.spc decodes for the noise-clock check");
+  if (!model.ok()) return;
+  std::vector<int> ncks;
+  for (const auto& track : model.value.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == 0xAC && (event.raw[0] & 0x80u) != 0) ncks.push_back(event.raw[0] & 0x1F);
+    }
+  }
+  std::sort(ncks.begin(), ncks.end());
+  const std::vector<int> expected = {16, 19};
+  Check(ncks == expected,
+        "the song's two $CF sites carry the APU's own NCK 16 and 19 under 0xAC bit 7 (500 Hz and 1000 Hz); "
+        "got " + std::to_string(ncks.size()) + " flagged event(s)");
+  bool namesExactRate = false;
+  for (const std::string& line : model.value.diagnostics) {
+    if (line.find("carried as the APU's own clock") != std::string::npos) namesExactRate = true;
+  }
+  Check(namesExactRate, "the conversion report says the clock is carried at the APU's exact rate");
+  // THE SAME-GAME EXPORT: write the model back to the ct driver and read it again. The NCK must survive,
+  // because the writer masks the flag off into `$CF` and the reader sets it again.
+  const auto exported = snes::exportSnesSpc("ct", model.value, bytes, snes::SpcExportOptions{});
+  Check(exported.ok(), "the same-game ct export of the song succeeds: " +
+                           (exported.ok() ? std::string("ok") : exported.error.detail));
+  if (!exported.ok()) return;
+  const auto written = snes::SpcSnapshot::fromBytes(exported.value.spc);
+  Check(written.ok(), "the written file parses");
+  if (!written.ok()) return;
+  const auto reread = snes::decodeFf6SpcToFf7(written.value);
+  Check(reread.ok(), "the written file re-imports");
+  if (!reread.ok()) return;
+  std::vector<int> after;
+  for (const auto& track : reread.value.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == 0xAC && (event.raw[0] & 0x80u) != 0) after.push_back(event.raw[0] & 0x1F);
+    }
+  }
+  std::sort(after.begin(), after.end());
+  Check(after == expected,
+        "the written file carries the same NCK 16/19 back (the writer wrote $CF 16/$CF 19, not a masked "
+        "PSX clock)");
+}
+
 // --- U: PITCH MODULATION ($D2) AND THE S-DSP PAIRING LAW, ON THE USER'S SONG ----------------------
 //
 // THE USER'S SONG: `999 Voice of Lavos.spc`, "the pitch modulation isn't reproduced". The Mesen oracle
@@ -3203,6 +3267,7 @@ int main() {
   ctPanLfoConversion();
   ctWriterWritesPanLfoBack();
   ctPitchModulationPairing();
+  ctVoiceOfLavosNoiseClock();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

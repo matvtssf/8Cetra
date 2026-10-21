@@ -1,3 +1,4 @@
+#include "akseq/chip/snes_noise.h"  // the S-DSP noise clock law: an exact APU rate, not a PSX clock
 #include "akseq/play/lfo_forms.h"
 #include "akseq/play/player.h"
 
@@ -3079,7 +3080,18 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::NoiseClock:
       // CHIP-WIDE, not per-voice: SPUCNT bits 8..13. One track setting it changes the generator for
       // every noise voice, which is what the register does.
-      chip_.setNoiseClock(static_cast<std::uint32_t>(cue.a));
+      //
+      // TWO ENCODINGS, ONE REGISTER. An FF7 song's `0xAC` operand is the PSX clock. A converted SNES song's
+      // operand sets bit 7 and carries the S-DSP's own FLG.NCK in the low five bits (see
+      // `akseq/chip/snes_noise.h`): the PSX clock grid cannot reach 500 Hz or 1000 Hz within five
+      // semitones, so the model keeps the APU's clock and the generator runs at the APU's rate. That is the
+      // noise MODULATOR's timbre in songs like `999 Voice of Lavos`, where voice 0 runs NON=1 and PMON
+      // modulates voice 1 with it.
+      if (cue.a >= 0 && (cue.a & 0x80) != 0) {
+        chip_.setSnesNoiseRate(chip::snesNoiseRateHz(static_cast<std::uint32_t>(cue.a & 0x1F)));
+      } else {
+        chip_.setNoiseClock(static_cast<std::uint32_t>(cue.a));
+      }
       break;
     case CueKind::Adsr: {
       // NO BANK IS REQUIRED. This used to `break` when no bank was loaded, which silently dropped every

@@ -70,6 +70,14 @@ struct NoiseGenerator {
   std::uint32_t count = 0;
   std::uint32_t level = 1;
   std::uint32_t clock = 0;  // SPUCNT bits 8..13
+  // THE EXACT-RATE MODE. The PSX generator has 16 real clock rates; an S-DSP song can ask for any of its
+  // 32 NCK dividers (500 Hz and 1000 Hz in `999 Voice of Lavos`), which no PSX clock reaches within five
+  // semitones. When a player knows the model came from an S-DSP driver it sets the APU's own rate here and
+  // the LFSR steps at that average rate instead of the clock grid; 0 means the register path is in use.
+  double exactRateHz = 0.0;
+  double exactPhase = 0.0;
+  // LFSR steps taken since reset, for known-answer tests and the debug seam.
+  std::uint64_t steps = 0;
 
   void reset() noexcept {
     count = 0;
@@ -81,11 +89,24 @@ struct NoiseGenerator {
   void resetState() noexcept {
     count = 0;
     level = 1;
+    exactPhase = 0.0;
+    steps = 0;
   }
 
-  // SPUCNT bits 8..13. Six bits, so a write of anything wider is masked the way the register is.
-  void setClock(std::uint32_t value) noexcept { clock = value & 0x3Fu; }
+  // SPUCNT bits 8..13. Six bits, so a write of anything wider is masked the way the register is. A clock
+  // write leaves the exact-rate mode: the register is in charge again.
+  void setClock(std::uint32_t value) noexcept {
+    clock = value & 0x3Fu;
+    exactRateHz = 0.0;
+    exactPhase = 0.0;
+  }
+  // The S-DSP's own rate, in Hz. 0 clears the mode back to the PSX clock register.
+  void setExactRate(double hz) noexcept {
+    exactRateHz = hz > 0.0 ? (hz > kSpuNativeRate ? static_cast<double>(kSpuNativeRate) : hz) : 0.0;
+    exactPhase = 0.0;
+  }
   [[nodiscard]] std::uint32_t stepRateHz() const noexcept {
+    if (exactRateHz > 0.0) return static_cast<std::uint32_t>(exactRateHz + 0.5);
     return (kSpuNativeRate * (1u << (clock >> 2))) >> 15;
   }
 
@@ -97,6 +118,17 @@ struct NoiseGenerator {
 
   // One step of the free-running counter, i.e. one SPU output frame.
   void tick() noexcept {
+    if (exactRateHz > 0.0) {
+      // EXACT S-DSP RATE: a phase accumulator over the chip's 44100 Hz frame clock. The average rate is the
+      // J-ratio rate the converter read; the stepping is the same LFSR rule, so the timbre matches the APU's
+      // generator instead of a PSX clock several semitones away.
+      exactPhase += exactRateHz / static_cast<double>(kSpuNativeRate);
+      if (exactPhase < 1.0) return;
+      exactPhase -= 1.0;
+      level = (level << 1) | kNoiseWaveAdd[(level >> 10) & 63u];
+      ++steps;
+      return;
+    }
     const std::uint32_t threshold = (0x8000u >> (clock >> 2)) << 16;
     count += 0x10000u + kNoiseFreqAdd[clock & 3u];
     if ((count & 0xFFFFu) >= kNoiseFreqAdd[4]) {
@@ -106,6 +138,7 @@ struct NoiseGenerator {
     if (count < threshold) return;
     count %= threshold;
     level = (level << 1) | kNoiseWaveAdd[(level >> 10) & 63u];
+    ++steps;
   }
 };
 

@@ -1,6 +1,7 @@
 // Akao Sequencer - the AKAO SNES V4 (FF6) to FF7 converter. See the header for the rules this
 // implements and for what Convert and Arrange each mean.
 
+#include "akseq/chip/snes_noise.h"  // the S-DSP NCK table and rate law (one table for the codebase)
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/chip/psx_reverb.h"
 #include "akseq/chip/snes_echo.h"
@@ -212,11 +213,10 @@ std::uint8_t panToFf7(std::uint8_t ff6Pan) noexcept { return ff6Pan & 0x7F; }
 // THE TARGET'S LAW is `chip/spu_noise.h`'s `stepRateHz() = 44100 * 2^((clock >> 2) - 15)`: only SIXTEEN real
 // rates (the low two clock bits are a fractional counter), 44100 Hz down to 1.35 Hz. So the best a mapping
 // can do is the nearest clock, and THE ERROR IS COUNTED in cents rather than hidden - Rule V-1's rule.
-constexpr std::array<std::uint16_t, 32> kSnesNoiseSamplesPerStep = {
-    0,    2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256,
-    192,  160,  128,  96,   80,   64,  48,  40,  32,  24,  20,
-    16,   12,   10,   8,    6,    5,   4,   3,   2,   1};
 constexpr double kPsxNoiseTopHz = 44100.0;  // chip::spu::kSpuNativeRate
+// The APU's own NCK -> samples-per-step table and rate law live in `akseq/chip/snes_noise.h`, shared with
+// the Player (which now runs the generator at the exact APU rate) and with the writers (which write the
+// driver's own operand back). There is one table, not two.
 
 // One S-DSP NCK (already masked to 5 bits) as the nearest PSX noise clock. `nck == 0` is the hardware's
 // "the LFSR never steps" setting; the target has no off, so it takes the slowest clock and says so.
@@ -226,21 +226,13 @@ constexpr double kPsxNoiseTopHz = 44100.0;  // chip::spu::kSpuNativeRate
 // (one clock unit is 300 cents, but only every fourth unit changes the rate), not in raw clock units: a
 // rounded clock of 58 would silently select q = 14 (22050 Hz) where 44100 Hz is the nearer rate.
 int snesNoiseClockToPsx(std::uint8_t nck, double* errorCents) noexcept {
-  const std::uint16_t divider = kSnesNoiseSamplesPerStep[nck & 0x1Fu];
-  const double sourceHz = divider == 0 ? 0.0 : 32000.0 / static_cast<double>(divider);
-  int quarter = 0;  // the clock's `>> 2` field: one step is one octave
-  if (sourceHz > 0.0) {
-    const double ideal = 15.0 + std::log2(sourceHz / kPsxNoiseTopHz);
-    quarter = static_cast<int>(std::lround(ideal));
-    quarter = std::clamp(quarter, 0, 15);
-  }
-  const int clock = quarter * 4;
-  const double targetHz =
-      kPsxNoiseTopHz * std::pow(2.0, static_cast<double>(clock >> 2) - 15.0);
+  const double sourceHz = chip::snesNoiseRateHz(nck);
+  const std::uint32_t clock = chip::psxNoiseClockForSnesNck(nck);
+  const double targetHz = chip::psxNoiseRateHz(clock);
   if (errorCents != nullptr) {
     *errorCents = (sourceHz > 0.0 && targetHz > 0.0) ? 1200.0 * std::log2(targetHz / sourceHz) : 0.0;
   }
-  return clock;
+  return static_cast<int>(clock);
 }
 
 // --- FF6's LFO amplitude -> FF7's depth, MEASURED ---------------------------------------------
@@ -1483,17 +1475,23 @@ std::size_t adsrSlotEvents = 0;
           const std::uint8_t nck = static_cast<std::uint8_t>(a & 0x1F);
           double errorCents = 0.0;
           const int clock = snesNoiseClockToPsx(nck, &errorCents);
-          build.pushRaw(0xAC, Category::Control, "NoiseClock", {static_cast<std::uint8_t>(clock)});
+          // THE MODEL CARRIES THE APU'S OWN CLOCK, NOT THE PSX ONE. Bit 7 marks it (see
+          // `akseq/chip/snes_noise.h`): the Player runs the noise generator at the S-DSP's exact rate
+          // (32000 / divider), which is what the noise MODULATOR in `999 Voice of Lavos` needs -- the
+          // closest PSX clock to its 500 Hz is +555 cents away. The PSX clock is still reported, because
+          // that is what the FF7 engine would have used and the error is a real one for a PSX target.
+          build.pushRaw(0xAC, Category::Control, "NoiseClock",
+                        {static_cast<std::uint8_t>(0x80u | nck)});
           seq.diagnostics.push_back(
               "noise at tick " + std::to_string(ev.tick) + ": S-DSP FLG.NCK " + std::to_string(nck) + " (" +
-              std::to_string(nck == 0 ? 0.0 : 32000.0 / kSnesNoiseSamplesPerStep[nck]) +
-              " Hz) -> PSX noise clock " + std::to_string(clock) + " (" +
-              std::to_string(kPsxNoiseTopHz *
-                             std::pow(2.0, static_cast<double>(clock >> 2) - 15.0)) +
-              " Hz), rate error " + std::to_string(static_cast<long long>(errorCents)) +
-              " cents; the PSX clock is chip-wide where the S-DSP keeps one shadow per voice half");
-          tally.bump("$CF noise frequency emitted as FF7's 0xAC NoiseClock through the measured S-DSP->PSX "
-                     "rate law (nearest clock, error counted)");
+              std::to_string(chip::snesNoiseRateHz(nck)) +
+              " Hz) carried as the APU's own clock in 0xAC (bit 7 set); the Player runs the generator at "
+              "that exact rate. The nearest PSX clock would be " + std::to_string(clock) + " (" +
+              std::to_string(chip::psxNoiseRateHz(static_cast<std::uint32_t>(clock))) +
+              " Hz, " + std::to_string(static_cast<long long>(errorCents)) +
+              " cents error), which is why the model does not quantise it");
+          tally.bump("$CF noise frequency carried as the S-DSP's own NCK (0xAC bit 7), so the generator "
+                     "runs at the APU's exact rate and the writer can write $CF back unchanged");
           break;
         }
         case 0xD0:  // NoiseOn

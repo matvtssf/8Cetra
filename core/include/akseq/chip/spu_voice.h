@@ -336,6 +336,10 @@ struct ChipState {
   }
   // SPUCNT bits 8..13 (1F801DAAh). Chip-wide, and shared by every noise voice.
   void setNoiseClock(std::uint32_t value) noexcept { noise.setClock(value); }
+  // THE S-DSP NOISE RATE, EXACT (see `snes_noise.h`): a converted SNES model carries the APU's own NCK, so
+  // the Player can ask for the generator's real rate instead of the nearest PSX clock.
+  void setSnesNoiseRate(double hz) noexcept { noise.setExactRate(hz); }
+  [[nodiscard]] std::uint64_t noiseSteps() const noexcept { return noise.steps; }
   // One step of the noise generator, exposed for callers that drive the chip a frame at a time.
   void tickNoise() noexcept { noise.tick(); }
 

@@ -83,6 +83,7 @@
 // Everything dropped or approximated is named in a diagnostic with a count; a silent loss is a defect
 // (docs/84 section 3).
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/chip/snes_noise.h"  // S-DSP NCK <-> PSX noise clock
 
 #include "akseq/codec/snes/akao_snes_v1.h"  // SpcFile, loadSpc, the .spc layout constants
 #include "akseq/codec/snes/akao_snes_v3.h"  // probeFf5Spc, FF5 tables/classes/constants
@@ -1575,9 +1576,16 @@ struct LoopPlan {
       case 0xAB:  // pan fade -> $D5
         command(buffer, 0xD5, {a, invertPan(b)});
         return;
-      case 0xAC:  // noise clock -> $DD
-        command(buffer, 0xDD, {static_cast<std::uint8_t>(a & 0x3F)});
+      case 0xAC: {  // noise clock -> $DD
+        // The same two-encoding rule as `ff6_spc_encode.cpp`: a converted SNES model carries the S-DSP
+        // NCK under bit 7, a PlayStation-sourced model the 6-bit clock this writer used.
+        const std::uint8_t operand =
+            (a & 0x80u) != 0
+                ? static_cast<std::uint8_t>(akseq::chip::psxNoiseClockForSnesNck(a & 0x1Fu))
+                : static_cast<std::uint8_t>(a & 0x3F);
+        command(buffer, 0xDD, {operand});
         return;
+      }
       case 0xAD:  // ADSR attack -> $EB
         writeAttack(buffer, state, a);
         return;

@@ -156,6 +156,7 @@
 // model's fine tuning, transpose, next-note-length, fix-note-length, meter and jumps are counted and named
 // in the diagnostics. Every dropped class is counted in `SpcExportResult::droppedEvents`.
 #include "akseq/codec/snes/snes_spc.h"
+#include "akseq/chip/snes_noise.h"  // S-DSP NCK <-> PSX noise clock
 
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3.h"  // probeFf5Spc: the shared probe's separate FF4 fact
@@ -2057,11 +2058,20 @@ void TrackEncoder::encode(const akao::Track& track) {
         ++index;
         break;
       case 0xDF:
-      case 0xAC:
+      case 0xAC: {
+        // A converted SNES model carries the S-DSP NCK (bit 7 flagged); FF4's own noise operand is the
+        // 6-bit clock this writer already used, so map the APU rate onto it. A PlayStation-sourced model
+        // already carries that clock and passes through.
+        const std::uint8_t raw = event.raw[0];
+        const std::uint8_t operand =
+            (raw & 0x80u) != 0
+                ? static_cast<std::uint8_t>(akseq::chip::psxNoiseClockForSnesNck(raw & 0x1Fu))
+                : static_cast<std::uint8_t>(raw & 0x3F);
         advanceTo(event.tick);
-        emitCommand(0xDF, static_cast<std::uint8_t>(event.raw[0] & 0x3F), 0, 0, 1);
+        emitCommand(0xDF, operand, 0, 0, 1);
         ++index;
         break;
+      }
       case 0xB6:
         advanceTo(event.tick);
         emitCommand(0xE8);

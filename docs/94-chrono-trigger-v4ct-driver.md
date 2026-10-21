@@ -637,6 +637,46 @@ effects with a streamed noise (I think generated off the CPU ...), that will nee
   while game-CPU-triggered SFX are outside any sequence. The measurement is in
   `scratch/ct/noise_stream_report.txt`.
 
+## 6D2. What actually streams in `999 Voice of Lavos`: the APU noise clock (2026-10-20)
+
+The user: *"there's samples in there that seem to be streaming off the CPU or streaming off the APU and
+realtime-updating the ARAM which will definitely affect the timbre of the pitch modulation if not supported
+... insert them as a sample in our sample list."* Measured with Mesen 2 through the repo's MCP launcher
+(`scratch/ct/aram_stream_probe.py`, `scratch/ct/aram_stream_probe2.py`), reading the full ARAM and then every
+DIR-referenced payload span at frames spread across the song:
+
+* **No music sample payload is rewritten live in this song.** The DIR's loaded slots (0..8, 16, 32..36) have
+  static payloads across the whole song; the only changed spans inside a payload are the echo ring and the
+  resident PWM pulse:
+  * the **echo buffer** (`$8900..$F0FF`, ESA/EDL from the DSP block) changes every frame -- that is the S-DSP
+    echo unit, already modelled by `chip::SnesEcho`, not a sample;
+  * **slot 16's PWM pulse** (`$1DC2..`) changes every frame -- the known resident pulse whose duty the driver
+    animates (section 6, and the bank's `PWM pulse (instrument 16)` row is the "sample" the sample list
+    carries for it). THIS song does not play it;
+  * the four per-frame blocks at `$F2xx..$F5xx` are the driver's own software LFO/pan/volume state (the
+    measured `$F340` countdown, `$F360` semitones, `$F3E0` step, `$F4C0` accumulator, `$F540` shadow), not
+    sample data.
+* **What DOES stream and drives the pitch modulation's timbre is the APU's noise generator**: voice 0 runs
+  `NON=1` for 305 frames (PMON 42 -> 10 -> 2 -> 0) and is the MODULATOR of voice 1; the FLG noise clock is
+  NCK 16 (500 Hz) then NCK 19 (1000 Hz). The PSX noise grid's nearest clocks are **+555 and -531 cents**
+  away, and that is exactly the "timbre of the pitch modulation" difference: a noise modulator an octave off
+  sounds like a different effect.
+
+**WHAT WAS BUILT.** The S-DSP noise clock law now lives in `akseq/chip/snes_noise.h` and the model carries
+the APU's OWN clock: `0xAC NoiseClock`'s operand sets bit 7 and keeps the 5-bit NCK in the low bits (an FF7
+song's un-flagged operand keeps the PSX-clock meaning). The Player runs the generator at the exact APU rate
+(`ChipState::setSnesNoiseRate`, a phase-accumulated LFSR clock) instead of the quantised PSX clock, and the
+FF6/FF4/FF5 writers write the driver's own `$CF`/`$DF`/`$DD` operand back unchanged (masking the flag off;
+a PlayStation-sourced model gets the inverse mapping). The report now states both numbers per site, e.g.
+`FLG.NCK 16 (500 Hz) carried as the APU's own clock in 0xAC (bit 7 set); ... nearest PSX clock 36
+(689.0625 Hz, 555 cents error)`.
+
+**VERIFIED.** `tests/ct_snes.cpp` section W: the song's model carries NCK 16 and 19 flagged, and the
+same-game ct export re-imports with the same two NCKs (the written stream's `$CF 16`/`$CF 19`, not a masked
+PSX clock) -- 492 checks, 0 failures. `tests/spu_hardware.cpp`: the generator steps **499** times in one
+second at 500 Hz and **999** at 1000 Hz, while a PSX clock write (36) still steps 689 times -- the register
+path is unchanged for FF7 songs. Full ctest green (137/137).
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the

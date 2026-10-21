@@ -1098,3 +1098,29 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
     law validated on FF5/FF6), so playback transposition matches the cartridge; the user's reported CLICK was
     the loop, whose source seam is clean (0.48x) and whose playback now uses the exact-divisor rate. No code
     change was made for the octave note and none is claimed.
+
+2026-10-20 CT round, eighth entry: Voice of Lavos audit — APU-generated sound supported exactly
+  * THE USER'S REPORT: samples in Voice of Lavos "streaming off the CPU or streaming off the APU and
+    realtime-updating the ARAM", affecting the pitch modulation's timbre. MEASURED with Mesen 2 via the
+    repo's MCP launcher (scratch/ct/aram_stream_probe.py, aram_stream_probe2.py): NO DIR-referenced music
+    sample payload is rewritten during the song. The live ARAM traffic is (a) the echo ring $8900..$F0FF
+    (the S-DSP echo unit, already modelled), (b) the resident PWM pulse at $1DC2 (slot 16, the one the bank
+    already carries as its "PWM pulse (instrument 16)" row -- this song does not play it), and (c) the
+    driver's software LFO/pan/volume state at $F2xx..$F5xx ($F340 countdown, $F360 semitones, $F3E0 step,
+    $F4C0 accumulator, $F540 shadow). What DOES stream and drives the pitch-modulation timbre is the APU
+    NOISE GENERATOR: voice 0 is NON=1 for 305 frames and modulates voice 1, and the FLG clock is NCK 16
+    (500 Hz) then NCK 19 (1000 Hz) -- the PSX grid's nearest are +555 and -531 cents away, which is the
+    audible difference.
+  * BUILT: the S-DSP noise clock law is now shared in akseq/chip/snes_noise.h; the model carries the APU's
+    own clock (0xAC bit 7 + 5-bit NCK, un-flagged operands keep the FF7 PSX-clock meaning); the Player runs
+    the generator at the exact APU rate (ChipState::setSnesNoiseRate, phase-accumulated LFSR); the FF6/FF4/
+    FF5 writers write $CF/$DF/$DD back unchanged (mask the flag; a PlayStation-sourced model gets the
+    inverse). The report prints both the APU rate and the PSX-clock error per site.
+  * VERIFIED: tests/ct_snes.cpp section W (model carries NCK 16/19 flagged; same-game ct export re-imports
+    with the same NCKs -- 492 checks / 0 failures; CLI report shows "FLG.NCK 16 (500.000000 Hz) carried as
+    the APU's own clock ... nearest PSX clock 36 (689.062500 Hz, 555 cents error)"); tests/spu_hardware.cpp
+    (499 LFSR steps in one second at 500 Hz, 999 at 1000 Hz, PSX clock 36 still 689 -- register path
+    unchanged); full ctest 137/137.
+  * STILL OPEN on this song: the two 102.63 Hz vibrato sites are quantised to FF7's fastest representable
+    form (the driver itself writes pitch once per frame, so its audible modulation is the frame-rate alias;
+    reproducing that exactly needs a driver-update-rate-aware LFO, not done yet). Recorded, not claimed.
