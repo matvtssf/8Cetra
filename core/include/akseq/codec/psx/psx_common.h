@@ -128,6 +128,41 @@ class Image {
 // explicitly as `PsxSampleSpec::loopOffset`, so only the VAG path relies on the first-bit-2 reading.
 [[nodiscard]] bool psxSampleLoops(std::span<const std::uint8_t> sampleBytes) noexcept;
 
+// ---------------------------------------------------------------------------------------------
+// THE AKAO DEFAULT REVERB TEMPLATES (2026-10-20, the user: "I'm also confused why we're not parsing
+// the reverb settings for any of them? they all need to use the Akao default reverb templates.")
+// ---------------------------------------------------------------------------------------------
+//
+// The model's reverb is ONE AKAO preset index (`Sequence::reverbType`; the templates live in
+// `chip/spu_reverb.h` `kReverbPresets`). Index 0 means "none", so the usable templates are 1..6:
+// 1 Studio Small, 2 Studio Medium, 3 Studio Large, 4 Hall, 5 Space Echo, 6 Half Echo. Hall (4) is the
+// AKAO default: every FF2 Origins AKAO document and the FF9 corpus use 4, and the FF9 writer maps a
+// model 0 onto 4 for the same reason (`builtin_outputs.cpp`).
+//
+// A Sony SEQ header carries no reverb field; FF5's rip host supplies a sony libsnd `rtype`
+// (Off/Room/Studio A/B/C/Hall/Space/Echo/Delay/Pipe, docs/105 §2) and FF1 has no host at all. A TOSE
+// SNTp song may set its own `0xA3` reverb type (0..35, the driver's own 36-entry table). Neither table
+// IS the AKAO template set, so the conversion maps what it can onto the AKAO templates and otherwise
+// uses the AKAO default — the sources are not left dry, and the export/playback reverb agrees.
+inline constexpr std::uint16_t kPsxAkaoDefaultReverbType = 4;  // Hall
+
+// A Sony libsnd host `rtype` onto the AKAO template indices above. This is a NAME-level mapping (the
+// two preset sets are different): Off -> none, Room/Studio A -> Studio Small, Studio B -> Studio
+// Medium, Studio C -> Studio Large, Hall -> Hall, Space -> Space Echo, Echo/Delay -> Half Echo,
+// Pipe -> Hall. Values outside the Sony list use the AKAO default.
+[[nodiscard]] std::uint16_t reverbTypeForSonyHost(std::uint8_t rtype) noexcept;
+
+// A TOSE SNTp `0xA3` argument onto the AKAO templates. The driver's 36-entry table is not the AKAO set
+// (docs/102 §6): its 0 is the first room preset ("off/room0" in the driver code — a song that wants no
+// reverb sends no 0xA3), so 0 maps onto Studio Small; values that name an AKAO template (1..6) carry
+// as-is; anything else becomes the AKAO default. The raw value is reported in the import diagnostics,
+// never silently lost.
+[[nodiscard]] std::uint16_t reverbTypeForSntpType(int type) noexcept;
+
+// The template's name for a report ("Hall", "none", ...). A helper here so both importers and the
+// `psfinfo` report say the same thing without each carrying the preset table.
+[[nodiscard]] const char* psxReverbTypeName(std::uint16_t type) noexcept;
+
 // One sample the synth bank must carry. `imageOffset` is the offset in the flattened image
 // (`vma - image.baseVma()`), `bytes` the exact span to copy. The bytes are never decoded or
 // re-encoded: both sides are PSX ADPCM, so the copy is verbatim (docs/104 §4.5).

@@ -685,3 +685,28 @@ es_notes SKIP, selftest-nes-import SKIPs, and the NES corpus/import checks
   * POST-RECOVERY STATE: full ctest 134/136 run, 0 failed, 2 NES corpus tests skipped for the missing
     ROMs; selftests 13 run + 1 SKIP (selftest-nes-import, same cause), 0 failed; --selftest-individual
     7/7 PASS. The feature record itself is docs/108; this note only records the fixture provenance now.
+2026-10-20 PlayStation imports: FF9 default target on every surface, and the AKAO reverb templates.
+  * The user: "make CTPSX, FF1/2 PSX, FF5/6PSX all output to FF9's music system by default ... less
+    clicky" and "I'm also confused why we're not parsing the reverb settings for any of them? they all
+    need to use the Akao default reverb templates".
+  * Song List / Open dialog: `SongListDialog::psxPreferredOutputTarget` resolves a PSX file's own game and
+    preferred writer, so the info column names the source system and the combo suggests ff9 for ff5psx,
+    ff1psx, ff6psx, ctpsx, the FF9 set and FF2 Origins. Before this the dialog fell through to an ff7
+    suggestion and an FF7 decode that could not succeed.
+  * Songs-tab preview: with no per-row target picker the preview used to fall back to the session target;
+    it now fills only the silence the explicit choices leave, so a PSX file previews through ff9 even in
+    a fresh ff7 session (measured: session=ff7, preview=ff9, peak 6480). Session + Export dialog already
+    adopted ff9 on load; --selftest-psx now asserts both writes directly.
+  * Reverb: both importers parse the source setting onto the AKAO template set and never leave the model
+    at 0 ("none"): FF5's rip-host sony `rtype` (marker-checked at 0x80010008, value 1 = Room -> AKAO
+    Studio Small), FF1 Origins with no host config -> AKAO default Hall (4), TOSE 0xA3 -> the driver's
+    36-entry table mapped by name/index (its 0 = first room -> Studio Small, 1..6 carried, the rest ->
+    Hall), no 0xA3 -> Hall. The raw source value is always in the diagnostics. Measured: FF5 PSX `101`
+    reverb template 1, FF6/FF1/FF2 template 4; the Songs-tab effect summary changed from
+    psxReverb[disabled] to psxReverb[enabled] for all four sets, and a FF5 PSX FF9 export now carries
+    reverb type 1 in its sequence header.
+  * Tests: ps1seq_import 173 checks (host-rtype mapping + AKAO default asserted per corpus and on the
+    synthetic packs), sntp_import 1,451 (2,676 with the staged CT library; every document must carry a
+    1..6 AKAO template), --selftest-psx PASS on ff5psx/ff6psx/ff1psx/ff9, preview selftest PASS incl. the
+    new PSX default-target block. Name-level mapping limits (no AKAO Room index; SNTp table approximated)
+    are named in docs/107 §8.

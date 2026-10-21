@@ -338,6 +338,13 @@ void checkSongInvariants(const PsxImport& imported, const std::string& label) {
         label + ": the synthesized sample section is a whole number of ADPCM blocks");
   check(static_cast<std::size_t>(stats.programs) == imported.bank.articulations.size(),
         label + ": one articulation per added program");
+  // THE AKAO REVERB TEMPLATE MUST BE CARRIED, NEVER LEFT DRY. A song with 0xA3 takes the mapped AKAO
+  // template (1..6); a song without one takes the AKAO default (Hall, 4) - the user's "they all need to
+  // use the Akao default reverb templates" (2026-10-20). The model's 0 means "no reverb", so it is a
+  // failure here.
+  check(imported.sequence.reverbType >= 1 && imported.sequence.reverbType <= 6,
+        label + ": carries an AKAO reverb template, not dry (reverbType " +
+            std::to_string(imported.sequence.reverbType) + ")");
   // NB: the source's six-bit gate field allows a 0-tick gate, and the corpus contains nine FF6 /
   // 21 CT such notes (docs/103 §4.3: "Duration 0"). They are kept as 0 rather than clamped to 1,
   // because clamping moves those notes' legato pairs from butt joint to overlap and would stop the
@@ -680,6 +687,10 @@ int main() {
       check(result.bank.articulations.size() == 1, "one bank articulation for the one SNTp record");
       check(stats.programs == 1, "stats.programs counts the record's articulation");
       check(result.bank.programMapIsPerSong, "bank presents a per-song program map");
+      // NO 0xA3 IN THIS SYNTHETIC SONG: the AKAO default reverb template (Hall, 4) must be applied so
+      // the model is not dry (the user, 2026-10-20).
+      check(result.sequence.reverbType == 4,
+            "a song with no 0xA3 takes the AKAO default reverb template (Hall, 4)");
       check(stats.samples == 1 && result.samples.size() == 1, "one sample body copied");
       check(stats.sampleBytes == 32, "the 32-byte sample body is copied verbatim (" +
                                          std::to_string(stats.sampleBytes) + " bytes)");

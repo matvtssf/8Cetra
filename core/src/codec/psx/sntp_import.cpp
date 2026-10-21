@@ -1414,9 +1414,15 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
   sequence.length = 0;
   sequence.ppqn = codec::akao::kPpqn;  // the source is 48 ppqn in all 160 measured documents
   sequence.driver = codec::akao::SourceDriver::Akao;
-  // The reverb type: 0xA3's PS1 preset index (0..35) clamped onto the model's 0..9 preset family;
-  // no 0xA3 means the source never configured reverb.
-  sequence.reverbType = reverbTypeArg >= 0 ? static_cast<std::uint16_t>(std::clamp(reverbTypeArg, 0, 9)) : 0;
+  // THE REVERB PRESET: the AKAO default template set, from 0xA3 where the song sets one.
+  //
+  // 0xA3's argument selects from the SNTp driver's own 36-entry table (docs/102 §6), which is NOT the
+  // AKAO template set; `reverbTypeForSntpType` carries a value that names an AKAO template (1..6),
+  // keeps 0 = off, and otherwise uses the AKAO default. A song with no 0xA3 never configured reverb, so
+  // it takes the AKAO default as well: the imported model must not be dry while the FF9 export is wet
+  // (the FF9 writer turns a model 0 into 4 anyway). The raw 0xA3 value is reported in the diagnostics.
+  sequence.reverbType = reverbTypeArg >= 0 ? reverbTypeForSntpType(reverbTypeArg)
+                                           : kPsxAkaoDefaultReverbType;
   sequence.trackBits = sequence.tracks.empty()
                            ? 0u
                            : (sequence.tracks.size() >= 32
@@ -1596,6 +1602,17 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
   if (malformedTracks > 0) {
     stats.note(std::to_string(malformedTracks) +
                " track stream(s) ended without a 0x80 stop or desynced; counted in unknownCommands");
+  }
+  {
+    std::string reverbNote = "reverb: AKAO reverb template " + std::to_string(sequence.reverbType) +
+                             " (" + psxReverbTypeName(sequence.reverbType) + ")";
+    if (reverbTypeArg >= 0) {
+      reverbNote += " from 0xA3 type " + std::to_string(reverbTypeArg) +
+                    " (the SNTp driver's own 36-entry table, mapped onto the AKAO templates)";
+    } else {
+      reverbNote += " - the song sets no 0xA3, so the AKAO default template is applied";
+    }
+    stats.note(reverbNote);
   }
   if (!pack.game.empty()) {
     stats.note("detected " + pack.game + " from the overlay load address 0x8015/0x8017 (never the file name)");

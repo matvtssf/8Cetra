@@ -104,6 +104,18 @@ and passes `PsxSampleSpec::loopOffset` explicitly.
 * Loops: `0xC8` at the `CC99=20` tick on **every** track, `0xCA` at `CC99=30`, then `0xA0`; songs without
   a loop end linearly (`109 Requiem`).
 * Tempo: the header tempo and every `FF 51` become `0xE8` events through the FF8 importer's divisor law.
+* **Reverb — the AKAO default templates (2026-10-20 follow-up).** A Sony SEQ header carries no reverb
+  field, so the source alone cannot name a preset. FF5's rip host *does* carry the sony `libsnd` `rtype`
+  in its documented config bytes (docs/100 §1.2; the shipped set has `01` = Room), and the importer reads
+  it through the host's own `rtype` marker at `0x80010008`, maps it by name onto the AKAO template set
+  (`reverbTypeForSonyHost`: Room/Studio A → Studio Small, Studio B → Studio Medium, Studio C → Studio
+  Large, Hall → Hall, Space → Space Echo, Echo/Delay → Half Echo, Pipe → Hall, Off → none). FF1 Origins
+  has no host config in its self-contained image, so it takes the **AKAO default template, Hall (4)**.
+  The model is never left at 0 ("none") by default: the FF9 writer already turned a model 0 into 4, so a
+  0 here meant the app played the song DRY while its export was wet — the user's "they all need to use the
+  Akao default reverb templates". The mapped template travels into the FF9 export's header (measured:
+  FF5 PSX `101` exports as `reverb type 1`, Studio Small) and the per-tone reverb SEND bit (baked as
+  `C2/C3`) is now audible on both playback and export.
 
 ### 3.4 Measured corpus results (tests, and independently re-run through `psfinfo`)
 
@@ -146,6 +158,12 @@ Sony SEQ header carries no PSX reverb preset (the host `rtype` byte is reported,
   (`0x87` → `A1`), reverb send/config (`0x89/0x8A/0xA2/0xA3` → `C2/C3` + `sequence.reverbType`),
   tempo (`0xA5` → `E8` global lane), tuning/transpose (`0x88`, `0xC0`), and the counted-dropped classes
   (packed config, LFOs, silent callback, retrigger, reverb/mix config) reported in `stats.diagnostics`.
+  **Reverb (2026-10-20 follow-up):** `0xA3`'s argument addresses the SNTp driver's own 36-entry table,
+  not the AKAO template set, so it is mapped onto the AKAO presets by name/index (`reverbTypeForSntpType`:
+  the driver's `0` = its first room → Studio Small, 1..6 carry as AKAO templates, anything else → the
+  AKAO default Hall); a song that sends **no** `0xA3` takes the AKAO default template rather than staying
+  dry. The raw `0xA3` value is always named in the diagnostics, so the approximation is visible rather
+  than silent.
 * Bank: the per-song SNTp bank's 16-byte records (sample id, volume, pan, tuning word, ADSR1/2, reverb
   flag), one art per record, ADSR verbatim; payload from the library's global SNTp bank at 0x801F8000 /
   0x80180000, with `SSA = 0x202 + table[sid]` (SPU register units; byte 0x1010 + arrow) and the
@@ -249,6 +267,34 @@ contains the source's notes, per track, in order, as the first pass of the expor
 file loops, so the importer unrolls it; the *first pass* is the identity that matters), plus a tempo and a
 non-empty collection.
 
+### 6.4 The FF9 default target on every surface (2026-10-20 follow-up)
+
+The user: *"make CTPSX, FF1/2 PSX, FF5/6PSX all output to FF9's music system by default please. It makes
+it less clicky."* The registry mapping of §5 already resolved the target correctly, but two user-facing
+surfaces still fell back to the session's target (ff7 in a fresh session), and the reverb was left at
+"none" (above). All four now default to FF9:
+
+* **Song List / Open dialog** — a selected non-AKAO PSX file used to fall through the dialog's FF8/FF9
+  branch to `suggestOutputDriver("ff7")` and then fail the FF7 decode. `SongListDialog::psxPreferredOutputTarget`
+  (path and flattened-image forms) now names the file's own game and its preferred writer, so the info
+  column shows the source system (e.g. "FINAL FANTASY V (PLAYSTATION)" / "SONY SEQ+VAB") and the combo
+  suggests **ff9** for FF5 PSX, FF1 Origins, FF6 PSX, CT PSX and the FF9-native documents (the FF9 set and
+  FF2 Origins).
+* **Songs-tab preview** — with no per-row picker the preview used to fall back to `currentDriverId_`; a
+  fresh session therefore auditioned a PlayStation file through the FF7 bake. `previewPlaySong` now
+  fills only the silence the explicit choices (the dialog's live combo, the `--selftest` seam) leave: a
+  file whose own game prefers ff9 previews through ff9 even while the session targets ff7.
+* **Session and Export dialog** — opening one of these files already adopts `currentDriverId_ = "ff9"`
+  and `psfOutputDriverId_ = "ff9"`; `--selftest-psx` now asserts both writes directly instead of only the
+  resolver's answer.
+
+Measured (`--selftest-psx`, all PASS): ff5psx/ff6psx/ff1psx/ff9 rows each report
+`target=ff9 fileDefault=ff9 session=ff9 exportDefault=ff9` plus their parsed reverb template (FF5:
+`1/Studio Small`, FF6/FF1/FF2: `4/Hall`); the Songs-tab check forces `session=ff7` and measures
+`preview=ff9 peak=6480`; the previews' effect summary changed from `psxReverb[disabled]` to
+`psxReverb[enabled]` for all four sets, and a FF5 PSX FF9 export now carries `reverb type 1` in its
+sequence header.
+
 ---
 
 ## 7. Verification
@@ -316,6 +362,14 @@ density check is a range.) The FF9 collection spuDest is the measured constant 0
 
 ## 8. Named limits and open items
 
+* **Reverb is a NAME-LEVEL mapping, not a bit-exact preset copy.** The source tables are not the AKAO
+  template set: Sony libsnd's ten `rtype` names have no "Room" index in the model (AKAO's 0 means
+  "none"), so Room/Studio A land on Studio Small; the TOSE 36-entry `0xA3` table is mapped by
+  name/index (its 0 = first room → Studio Small, 1..6 carried, the rest → Hall). The real preset's exact
+  diffusion/delay values are therefore approximated by the nearest AKAO template — the AKAO default
+  (Hall, 4) is used whenever the source names nothing this mapping can carry, and the raw source value
+  is always in the diagnostics. A future round could calibrate each source table against the SPU preset
+  bytes (the FF9 collection carries its own), which would turn this from a name map into an exact one.
 * **Pitch-bend shapes** (family A): vibrato and slides are approximated (`B4/B5/B6`, `A4`), and
   sub-semitone non-periodic gestures cannot be an `A4` operand and are counted in `droppedEvents`.
   `sum(classes) == source bends` is asserted.
@@ -387,5 +441,12 @@ The oracle tool needs the PSF-SPU-Player checkout and its MCP server (`AKSEQ_PSF
   + preview + `--selftest-psx`, `psfinfo --psx-import/--psx-render`, overlap-lane splitting, FF9 writer
   octave + long-note fixes, FF9 importer full-span law (docs/104 §1.4), 16-slot instrument-set writer
   (opt-in), tests, oracle tool, this document.
+* 2026-10-20 (follow-up, the user's "output to FF9's music system by default ... less clicky" and "they
+  all need to use the Akao default reverb templates"): the Song List dialog suggests ff9 for every PSX
+  set + the FF9-native documents, the Songs-tab preview resolves a PSX file's own ff9 target when no
+  explicit target is chosen, `--selftest-psx` asserts the session/export adoption of ff9 and the parsed
+  reverb template, and both importers now parse the source reverb onto the AKAO template set (Sony host
+  `rtype`, TOSE `0xA3`) with Hall (4) as the default instead of leaving the model dry. Tests: ps1seq 173,
+  sntp 1,451 (2,676 with CT), conversion gate 69, all green; previews now report `psxReverb[enabled]`.
 
 Commits: see `git log --oneline -- docs/107-psx-input-drivers-implementation.md`.

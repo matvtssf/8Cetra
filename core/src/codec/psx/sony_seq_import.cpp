@@ -72,10 +72,20 @@ constexpr std::uint8_t kPBav[4] = {'p', 'B', 'A', 'V'};
 // The shared FF5 PSX sample bank: 39 raw VAG bodies, concatenated in VAG-id order, inside ff5.psflib
 // (docs/100 §1.3). The per-song VAB size table gives each body's length.
 constexpr std::uint32_t kFf5SampleBankVma = 0x80120000;
-// The PSF host's three config bytes (rdepth/rtype/seqvol) inside ff5.psflib (docs/100 §1.2). Only the
-// reverb type is reported: the SEQ header carries no PSX reverb preset, so the model's reverbType
-// stays 0 (docs/104 §4.4).
+// The PSF host's three config bytes (rdepth/rtype/seqvol) inside ff5.psflib (docs/100 §1.2): the host's
+// own marker strings sit at the start of the lib's text (`0x80010008` is `rtype`), and only a flattened
+// image that actually carries that host has a config byte to read. A synthetic/overlay-only image must
+// not treat whatever lies at the config VMA as a Sony rtype.
 constexpr std::uint32_t kFf5HostConfigVma = 0x80020000;
+constexpr std::uint32_t kFf5HostRtypeNameVma = 0x80010008;  // "rtype", docs/100 §1.2
+
+[[nodiscard]] bool ff5PsfHostPresent(const Image& image) noexcept {
+  return image.u8(kFf5HostRtypeNameVma + 0) == static_cast<std::uint8_t>('r') &&
+         image.u8(kFf5HostRtypeNameVma + 1) == static_cast<std::uint8_t>('t') &&
+         image.u8(kFf5HostRtypeNameVma + 2) == static_cast<std::uint8_t>('y') &&
+         image.u8(kFf5HostRtypeNameVma + 3) == static_cast<std::uint8_t>('p') &&
+         image.u8(kFf5HostRtypeNameVma + 4) == static_cast<std::uint8_t>('e');
+}
 
 // A VAB's fixed tables: header 0x20, the 128-slot ProgAtr table 0x800, 16 tone records of 32 bytes per
 // declared program, and the 256-entry u16 VAG size table (docs/100 §3.1).
@@ -1876,9 +1886,20 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
   sequence.length = 0;
   sequence.ppqn = codec::akao::kPpqn;
   sequence.driver = SourceDriver::Akao;
-  // No PSX reverb preset is carried by a Sony SEQ header; FF5's rip host config is reported below
-  // (docs/100 §1.2, docs/104 §4.4). The whole FF7 set's header values are 1..4, so 0 is "none".
-  sequence.reverbType = 0;
+  // THE REVERB PRESET: the AKAO default template set, parsed from the source where a field exists.
+  //
+  // A Sony SEQ header carries no reverb field. FF5's rip host supplies the sony libsnd `rtype` at the
+  // documented config byte (docs/100 §1.2; the shipped set has byte 1 = Room), so it is parsed and mapped
+  // onto the AKAO templates; FF1 Origins has no host config in its self-contained image, so it takes the
+  // AKAO default (Hall, 4). Mapping onto the AKAO template set and never leaving 0 means the model, the
+  // Player and the FF9 export agree — the FF9 writer already turned a model 0 into 4 — so imported songs
+  // are not dry/clicky (the user, 2026-10-20). The per-tone reverb SEND bit is baked as C2/C3 separately;
+  // this is the preset that makes that routing audible.
+  if (pack.game == "ff5psx" && ff5PsfHostPresent(image)) {
+    sequence.reverbType = reverbTypeForSonyHost(image.u8(kFf5HostConfigVma + 1));
+  } else {
+    sequence.reverbType = kPsxAkaoDefaultReverbType;
+  }
   sequence.trackBits = sequence.tracks.empty()
                             ? 0u
                             : (sequence.tracks.size() >= 32
@@ -2055,14 +2076,17 @@ Result<PsxImport> importSonySeq(std::span<const std::uint8_t> imageBytes, std::u
     stats.note("clamped " + std::to_string(badToneSamples) +
                " tone(s) whose VAG id is outside the bank (the first sample is used)");
   }
-  if (pack.game == "ff5psx") {
+  if (pack.game == "ff5psx" && ff5PsfHostPresent(image)) {
     const std::uint8_t hostReverb = image.u8(kFf5HostConfigVma + 1);
     stats.note("ff5.psflib host reverb type byte = " + std::to_string(hostReverb) +
-               " (rip-host config, not song data: docs/100 §1.2; reverbType stays 0 and the per-tone "
-               "mode bit is baked as C2/C3)");
+               " (sony libsnd rtype, docs/100 §1.2) -> AKAO reverb template " +
+               std::to_string(sequence.reverbType) + " (" + psxReverbTypeName(sequence.reverbType) +
+               "); the per-tone reverb send is baked as C2/C3");
   } else {
-    stats.note("the source carries no PSX reverb preset (the SEQ header has no reverb field): "
-               "reverbType 0, per-tone reverb routing baked as C2/C3");
+    stats.note("the source carries no reverb field (a Sony SEQ header has none and this image has no "
+               "PSF host config): AKAO default reverb template " +
+               std::to_string(sequence.reverbType) + " (" + psxReverbTypeName(sequence.reverbType) +
+               ") applied, per-tone reverb send baked as C2/C3");
   }
   stats.note("the Sony SEQ header has no sequence id: converted id 1 (the Player reserves id 82 and "
              "treats id 0 as no sequence)");

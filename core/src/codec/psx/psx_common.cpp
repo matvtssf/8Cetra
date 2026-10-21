@@ -2,6 +2,7 @@
 #include "akseq/codec/psx/psx_common.h"
 
 #include "akseq/chip/spu_adsr.h"
+#include "akseq/chip/spu_reverb.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,43 @@ std::uint32_t align16(std::uint32_t value) noexcept { return (value + 15u) & ~15
 }  // namespace
 
 void PsxImportStats::note(std::string text) { diagnostics.push_back(std::move(text)); }
+
+std::uint16_t reverbTypeForSonyHost(std::uint8_t rtype) noexcept {
+  // Sony libsnd's `rtype` names (Off/Room/Studio A/B/C/Hall/Space/Echo/Delay/Pipe, docs/105 §2) against
+  // the AKAO template indices. The AKAO set has no usable "Room" index (0 is "none" in the model), so
+  // Room and Studio A both land on Studio Small; the rest map by name. Anything outside the ten Sony
+  // names falls back to the AKAO default rather than leaving the song dry.
+  switch (rtype) {
+    case 0: return 0;  // Off
+    case 1: return 1;  // Room -> the AKAO template set's smallest room (it has no Room index)
+    case 2: return 1;  // Studio A -> Studio Small
+    case 3: return 2;  // Studio B -> Studio Medium
+    case 4: return 3;  // Studio C -> Studio Large
+    case 5: return 4;  // Hall -> Hall
+    case 6: return 5;  // Space -> Space Echo
+    case 7: return 6;  // Echo -> Half Echo
+    case 8: return 6;  // Delay -> Half Echo
+    case 9: return 4;  // Pipe -> Hall
+    default: return kPsxAkaoDefaultReverbType;
+  }
+}
+
+std::uint16_t reverbTypeForSntpType(int type) noexcept {
+  // The SNTp driver's own 36-entry table is not the AKAO template set (docs/102 §6). Its 0 is the
+  // driver's first room ("off/room0" in the driver code), which is a ROOM preset rather than silence
+  // (a song that wants no reverb simply sends no 0xA3 — CT's corpus sets 0xA3 on nearly every song), so
+  // it maps onto the AKAO set's smallest room, Studio Small. Values that name an AKAO template carry
+  // as-is; anything else uses the AKAO default. The caller reports the raw 0xA3 value.
+  if (type == 0) return 1;
+  if (type >= 1 && type <= 6) return static_cast<std::uint16_t>(type);
+  return kPsxAkaoDefaultReverbType;
+}
+
+const char* psxReverbTypeName(std::uint16_t type) noexcept {
+  if (type == 0) return "none";
+  if (type < chip::spu::kReverbPresetCount) return chip::spu::kReverbPresets[type].name;
+  return "unknown";
+}
 
 std::uint32_t findPsxLoopOffset(std::span<const std::uint8_t> sampleBytes) noexcept {
   // 16-byte PSX ADPCM blocks. BYTE 0 of a block is the shift/filter header and BYTE 1 is the flags

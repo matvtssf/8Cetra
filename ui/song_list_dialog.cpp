@@ -5,6 +5,8 @@
 #include "akseq/codec/akao/akao_ff8_import.h"  // looksLikeFf8Image: the file's own output target
 #include "akseq/codec/akao/akao_ff9_import.h"  // looksLikeFf9Image
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/psx/sntp_import.h"      // the TOSE SNTp PSX sets and their game ids
+#include "akseq/codec/psx/sony_seq_import.h"  // the Sony SEQ+VAB PSX sets and their game ids
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/driver.h"
 #include "akseq/driver/registry.h"  // outputDrivers(): the writer list is the plugin registry's, not a literal
@@ -554,6 +556,56 @@ void SongListDialog::onRowChanged(int row) {
   parseTimer_->start();
 }
 
+// ---- THE PSX SETS' DEFAULT OUTPUT TARGET (declared in the header) --------------------------------------
+//
+// 2026-10-20, the user: "make CTPSX, FF1/2 PSX, FF5/6PSX all output to FF9's music system by default ...
+// It makes it less clicky." The four non-AKAO PlayStation sets have no writer of their own; the registry's
+// preferred target for them is ff9 (config::kSourceOutputTargets). The FF9-native documents (the FF9 set
+// itself, and FF2 Origins, which is AKAO VERSION_3_2 under the FF9 reader) already belong to that system.
+// Everything else answers false and keeps the old rule (FF7's own target, FF8's own target).
+bool SongListDialog::psxPreferredOutputTargetForImage(std::span<const std::uint8_t> image,
+                                                      std::uint32_t loadVma,
+                                                      std::string& outputTargetId,
+                                                      std::string& sourceDriverId) {
+  outputTargetId.clear();
+  sourceDriverId.clear();
+  if (image.empty()) return false;
+  // AN FF9 DOCUMENT IS ITS OWN SYSTEM: this is both the FF9 set and FF2 Origins (the FF9 importer accepts
+  // 27/27 of the latter, docs/101 §3). The predicate is the importer's own, so the dialog cannot call a
+  // file FF9 that the open path would import as something else.
+  if (akseq::codec::akao::looksLikeFf9Image(image)) {
+    outputTargetId = "ff9";
+    sourceDriverId = "ff9";
+    return true;
+  }
+  const auto resolveTarget = [&](const std::string& game) -> bool {
+    if (game.empty()) return false;
+    const akseq::driver::OutputDriver* target = akseq::driver::outputTargetForSource(game);
+    if (target == nullptr) return false;
+    outputTargetId = std::string(target->id());
+    sourceDriverId = game;
+    return true;
+  };
+  if (akseq::codec::psx::looksLikeSonySeqImage(image, loadVma)) {
+    return resolveTarget(akseq::codec::psx::sonySeqGameId(image, loadVma));
+  }
+  if (akseq::codec::psx::looksLikeSntpImage(image, loadVma)) {
+    return resolveTarget(akseq::codec::psx::sntpGameId(image, loadVma));
+  }
+  return false;
+}
+
+bool SongListDialog::psxPreferredOutputTarget(const std::filesystem::path& path,
+                                              std::string& outputTargetId,
+                                              std::string& sourceDriverId) {
+  auto chain = akseq::psf::loadChain(path);
+  if (!chain.ok()) return false;
+  auto program = akseq::psf::flatten(chain.value);
+  if (!program.ok()) return false;
+  return psxPreferredOutputTargetForImage(program.value.image, program.value.loadVma, outputTargetId,
+                                          sourceDriverId);
+}
+
 void SongListDialog::parseSelectedFile() {
   const int row = list_->currentRow();
   if (row < 0 || row >= static_cast<int>(folderPaths_.size()) || row == lastParsedRow_) return;
@@ -598,6 +650,26 @@ void SongListDialog::parseSelectedFile() {
     // Its own game HAS an output driver, so that is what the session will target.
     suggestOutputDriver(driverId);
     return;
+  }
+  // THE NON-AKAO PLAYSTATION SETS: Sony SEQ+VAB (FF5 PSX, FF1 Origins) and TOSE SNTp (FF6 PSX, Chrono
+  // Trigger PSX) are not VERSION_1_0 either, so the FF7 decode below cannot describe them and this dialog
+  // used to fall through to an FF7 target suggestion for files that cannot even decode as FF7. Their
+  // default target is the registry's preferred one, which is ff9 (config::kSourceOutputTargets) — the
+  // user's "make ... output to FF9's music system by default ... less clicky".
+  {
+    std::string targetId;
+    std::string sourceId;
+    if (psxPreferredOutputTargetForImage(program.value.image, program.value.loadVma, targetId, sourceId) &&
+        sourceId != "ff9") {
+      if (const auto* sourceRow = akseq::config::driverById(sourceId); sourceRow != nullptr) {
+        infoRow(Field::Driver).value->setText(
+            QString::fromStdString(akseq::loc::tr(sourceRow->title)));
+        infoRow(Field::Akao).value->setText(
+            QString::fromStdString(std::string(akseq::config::akaoVersionName(sourceRow->akaoVersion))));
+      }
+      suggestOutputDriver(targetId);
+      return;
+    }
   }
   // A VERSION_1_0 (FF7) file: its own target exists and is the default.
   suggestOutputDriver("ff7");

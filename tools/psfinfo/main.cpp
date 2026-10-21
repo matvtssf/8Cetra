@@ -4905,6 +4905,9 @@ int main(int argc, char** argv) {
     std::printf("bank       : spuDest 0x%X, %zu sample bytes, %zu articulations%s\n",
                 song.bank.spuDest, song.bank.samples.size(), song.bank.articulations.size(),
                 song.bank.empty() ? " (EMPTY - would not play)" : "");
+    std::printf("reverb     : AKAO reverb template %u (%s)\n",
+                static_cast<unsigned>(song.sequence.reverbType),
+                akseq::codec::psx::psxReverbTypeName(song.sequence.reverbType));
     for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
     if (arg1 == "--psx-import") return song.sequence.tracks.empty() ? 1 : 0;
 #ifndef AKSEQ_NO_CHIP

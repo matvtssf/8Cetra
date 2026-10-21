@@ -677,6 +677,11 @@ int main() {
       check(song.bank.samples.size() == 64, "the bank's sample section is 64 bytes");
       check(song.stats.tempoEvents == 2, "the header tempo and the FF 51 become two 0xE8 events");
       check(song.stats.loops == 1, "the CC99 loop pair is converted");
+      // THE SYNTHETIC PACK HAS NO PSF HOST CONFIG, so the AKAO default reverb template (Hall, 4) applies
+      // rather than the model being left dry (the user: "they all need to use the Akao default reverb
+      // templates", 2026-10-20).
+      check(song.sequence.reverbType == 4,
+            "a pack with no host reverb config takes the AKAO default template (Hall, 4)");
       // The two notes: key 60 with program 0's tone, key 64 with the SPARSE slot 2's tone (block 1).
       std::vector<const Event*> notes;
       std::vector<const Event*> programs;
@@ -788,6 +793,8 @@ int main() {
       check(song.bank.articulations[0].unityKey == 62, "the tone center is the unity key");
       check(song.bank.articulations[0].fineTuneCents == 0, "shift 0 is no fine tune");
       check(song.stats.samples == 1, "one copied VAG");
+      check(song.sequence.reverbType == 4,
+            "FF1 Origins has no host reverb config, so the AKAO default template (Hall, 4) is applied");
     }
 
     // (a) A truncated note: the image ends inside the note's operands.
@@ -895,6 +902,15 @@ int main() {
       if (song.import.stats.sampleBytes != 215712) {
         failures.push_back(file.filename().string() + ": sample bytes " +
                            std::to_string(song.import.stats.sampleBytes));
+      }
+      // THE AKAO REVERB TEMPLATE MUST BE PARSED, NOT LEFT DRY. The FF5 rip host's rtype byte is 1
+      // (Room, docs/100 §1.2) and maps onto the AKAO template set as Studio Small (1). A model
+      // reverbType of 0 would be "none": playback dry while the FF9 export is wet - the user's "they
+      // all need to use the Akao default reverb templates" (2026-10-20).
+      if (song.import.sequence.reverbType != 1) {
+        failures.push_back(file.filename().string() + ": reverb template " +
+                           std::to_string(song.import.sequence.reverbType) +
+                           " (expected 1 from the host rtype 1)");
       }
       // THE LANE CONTRACT: the source note-ons must ALL reach the model. A lane dropped at the target's
       // track ceiling would show up here, and so would a lane assignment that lost a note.
@@ -1077,6 +1093,13 @@ int main() {
       }
       if (song.import.stats.sampleBytes <= 0) {
         failures.push_back(file.filename().string() + ": no sample bytes");
+      }
+      // FF1 ORIGINS HAS NO PSF HOST CONFIG, so the AKAO default reverb template (Hall, 4) must be
+      // applied rather than leaving the model dry (the user, 2026-10-20).
+      if (song.import.sequence.reverbType != 4) {
+        failures.push_back(file.filename().string() + ": reverb template " +
+                           std::to_string(song.import.sequence.reverbType) +
+                           " (expected the AKAO default 4)");
       }
       if (statValue(song.import.stats.diagnostics, "notes") != song.import.stats.notes ||
           statValue(song.import.stats.diagnostics, "emitted") != song.import.stats.notes) {

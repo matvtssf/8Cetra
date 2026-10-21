@@ -8996,6 +8996,26 @@ void MainWindow::previewPlaySong(int row) {
   // check can report what the sandbox was asked to sound like, and never written to
   // `pendingOutputDriverId_`, which is the instruction for the next LOAD rather than for a preview.
   previewTargetDriverId_ = previewOutputDriverFor(row);
+  // THE PSX SETS PREVIEW THROUGH FF9 BY DEFAULT (2026-10-20, the user: "make CTPSX, FF1/2 PSX, FF5/6PSX all
+  // output to FF9's music system by default ... It makes it less clicky"). The Songs tab has no per-row
+  // target UI, so a preview used to fall back to the SESSION target; in a fresh session (ff7) that auditioned
+  // a PlayStation file through the FF7 bake instead of the FF9 music system its own game converts to. The
+  // dialog's combo and the `--selftest` seam are explicit choices and stay untouched: this only fills the
+  // silence they leave, and only for a file whose own game's preferred writer is ff9 (the four non-AKAO PSX
+  // sets, the FF9 set and FF2 Origins).
+  if (activeSongListDialog_ == nullptr && previewTargetDriverForCheck_.empty() && !isNesRomOpen() &&
+      snesSongs_.empty()) {
+    const auto rows = folderSongPaths();
+    if (row >= 0 && row < static_cast<int>(rows.size())) {
+      std::string preferredTarget;
+      std::string sourceDriverId;
+      if (SongListDialog::psxPreferredOutputTarget(rows[static_cast<std::size_t>(row)], preferredTarget,
+                                                   sourceDriverId) &&
+          !preferredTarget.empty() && preferredTarget != previewTargetDriverId_) {
+        previewTargetDriverId_ = std::move(preferredTarget);
+      }
+    }
+  }
   const akseq::config::MusicSystemDriver* previewTargetDriver =
       akseq::config::driverById(previewTargetDriverId_);
 
@@ -9419,6 +9439,49 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
     out.push_back(std::string("songlist preview ") + testCase.driver + ": effects " + effects);
   }
 
+  // THE PSX DEFAULT TARGET IN THE SONGS TAB (2026-10-20, the user: "make CTPSX, FF1/2 PSX, FF5/6PSX all
+  // output to FF9's music system by default ... It makes it less clicky"). The Songs tab has no per-row
+  // target picker, so the preview used to fall back to the SESSION target. Open a PlayStation set, force
+  // the session target away from ff9 (ff7), then audition the loaded row with no dialog and no seam
+  // choice: the FILE's own game must pull the preview back to ff9. A FAIL here is the clicky FF7 default
+  // returning, which is exactly the report this block exists for. Placed here, before the ROM-mode cases
+  // below, because the folder list (not a stale ROM song table) is what the preview must index.
+  {
+    const char* psxPath = "FFAPSX/FF5/101 Ahead on Our Way.psf";
+    QString psxError;
+    if (!std::filesystem::exists(psxPath)) {
+      out.push_back("SKIP psx preview default target: fixture absent");
+    } else if (!openSong(QString::fromUtf8(psxPath), &psxError)) {
+      out.push_back(std::string("songlist preview psx default target: FAIL: could not open ") + psxPath +
+                    " (" + psxError.toStdString() + ")");
+    } else {
+      applyOutputTarget("ff7");
+      previewTargetDriverForCheck_.clear();
+      stopSongListPreview();
+      const std::filesystem::path loaded = akseq::ui::songPath(songPath_);
+      const auto paths = folderSongPaths();
+      int psxRow = -1;
+      for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (paths[i].filename() == loaded.filename()) {
+          psxRow = static_cast<int>(i);
+          break;
+        }
+      }
+      const int playsBefore = playback_.sandboxPlayCount();
+      const bool clicked =
+          psxRow >= 0 && songListPane_ != nullptr && songListPane_->clickPreviewForCheck(psxRow);
+      const std::string resolved = previewTargetDriverId_;
+      const int started = playback_.sandboxPlayCount() - playsBefore;
+      const int peak = clicked ? playback_.debugRenderSandboxPeak(static_cast<int>(engineRate) * 2) : 0;
+      stopSongListPreview();
+      const bool pass = clicked && started == 1 && resolved == "ff9" && peak > 0;
+      out.push_back(std::string("songlist preview psx default target: session=ff7 preview=") + resolved +
+                    " peak=" + std::to_string(peak) +
+                    (pass ? " -> PASS: the PSX set previews through ff9 by default"
+                          : " -> FAIL: the PSX set previewed through the session's target"));
+    }
+  }
+
   // ---- 5. THE SELECTED OUTPUT DRIVER CHANGES THE SANDBOX --------------------------------------------
   //
   // The user: "When previewing a song and I change the output driver, it doesn't actually sound like the
@@ -9816,30 +9879,36 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
 }
 
 std::vector<std::string> MainWindow::psxImportSelfTest() {
-  // THE PLAYSTATION NON-AKAO IMPORTS THROUGH THE REAL OPEN PATH (2026-10-20, docs/100-105).
+  // THE PLAYSTATION SETS THROUGH THE REAL OPEN PATH, AND THEIR FF9 DEFAULT TARGET (2026-10-20,
+  // docs/100-107).
   //
   // Why each assertion is here rather than in the core tests: `tests/ps1seq_import` and
-  // `tests/sntp_import` prove the DECODER, and `tests/psx_to_ff9_conversion` proves the conversion
-  // chain, but neither can prove the SHELL wiring — that the row a user clicks reaches the new driver,
-  // that the song's own sample bank becomes the playing bank, and that the session's target resolves to
-  // ff9 (the user's default-target instruction). This check opens one document per family with the same
-  // `openSong` the Song List calls and reports those facts; a line containing FAIL is a failure of the
-  // surface the user actually uses.
+  // `tests/sntp_import` prove the DECODER, and `tests/psx_to_ff9_conversion` proves the conversion chain,
+  // but neither can prove the SHELL wiring — that the row a user clicks reaches the right driver, that the
+  // song's own sample bank becomes the playing bank, and that the SESSION actually adopts ff9 as its
+  // output target (the user's "make CTPSX, FF1/2 PSX, FF5/6PSX all output to FF9's music system by
+  // default ... less clicky"). This check opens one document per set with the same `openSong` the Song
+  // List calls and reports those facts, including the File -> default-target resolution the Song List
+  // dialog and the Songs-tab preview both use. A line containing FAIL is a failure of the user's surface.
   std::vector<std::string> out;
 
   struct Case {
-    const char* id;
+    const char* id;              // the source driver id the open must stamp (FF2 Origins is "ff9")
     const char* path;
+    const char* expectedSource;  // the source id the file's own game resolves to (same, except FF2 -> ff9)
   };
   std::vector<Case> cases = {
-      {"ff5psx", "FFAPSX/FF5/101 Ahead on Our Way.psf"},
-      {"ff6psx", "FFAPSX/FF6/101a Opening Theme (part 1).psf"},
-      {"ff1psx", "FF12PSF/104 The Prelude.psf"},
+      {"ff5psx", "FFAPSX/FF5/101 Ahead on Our Way.psf", "ff5psx"},
+      {"ff6psx", "FFAPSX/FF6/101a Opening Theme (part 1).psf", "ff6psx"},
+      {"ff1psx", "FF12PSF/104 The Prelude.psf", "ff1psx"},
+      // FF2 ORIGINS IS AKAO VERSION_3_2: it opens through the FF9 reader and its own system IS the FF9
+      // writer, so it must land on ff9 without any conversion.
+      {"ff9", "FF12PSF/204 The Prelude.psf", "ff9"},
   };
   // THE CT SET NEEDS THE REAL ct.psflib BESIDE ITS SONGS (docs/105 §5: the set does not ship it), so the
   // case is only added when that library is actually there — and the line says SKIP, not PASS.
   if (std::filesystem::exists("CTPSX/ct.psflib")) {
-    cases.push_back({"ctpsx", "CTPSX/101 Presentiment.psf"});
+    cases.push_back({"ctpsx", "CTPSX/101 Presentiment.psf", "ctpsx"});
   } else {
     out.push_back("SKIP psx ctpsx: CTPSX/ct.psflib absent (copy the real library beside the songs)");
   }
@@ -9849,6 +9918,15 @@ std::vector<std::string> MainWindow::psxImportSelfTest() {
       out.push_back(std::string("SKIP psx ") + testCase.id + ": fixture " + testCase.path + " absent");
       continue;
     }
+    // THE DEFAULT TARGET IS A PROPERTY OF THE FILE, resolved the same way the Song List dialog and the
+    // Songs-tab preview resolve it. A source-only PlayStation set must answer ff9 here, before any open.
+    std::string fileTarget;
+    std::string fileSource;
+    const bool fileTargetKnown =
+        SongListDialog::psxPreferredOutputTarget(testCase.path, fileTarget, fileSource);
+    const bool defaultIsFf9 = fileTargetKnown && fileTarget == "ff9" &&
+                              fileSource == testCase.expectedSource;
+
     QString error;
     if (!openSong(QString::fromUtf8(testCase.path), &error)) {
       out.push_back(std::string("FAIL psx ") + testCase.id + ": open failed: " + error.toStdString());
@@ -9863,14 +9941,28 @@ std::vector<std::string> MainWindow::psxImportSelfTest() {
     const std::string target = outputTargetForLoadedSong(driverId_);
     const bool bankInstalled = playback_.bank() != nullptr && !playback_.bank()->empty();
     const bool sourceBankKept = loadedSourceBank_ != nullptr;
+    // THE SESSION ADOPTS THE TARGET, not merely resolves it: `currentDriverId_` is what the Song tab, the
+    // Player and the export dialog read, and `psfOutputDriverId_` is the export's default.
+    const bool sessionAdoptedFf9 = currentDriverId_ == "ff9" && psfOutputDriverId_ == "ff9";
+    // THE AKAO REVERB TEMPLATE must be carried into the model, never left dry: the imported sequence's
+    // reverbType is a real template (1..6) parsed from the source or the AKAO default (Hall, 4). Without
+    // it the Player plays the song dry while the FF9 export is wet - the user's "they all need to use the
+    // Akao default reverb templates" (2026-10-20).
+    const bool reverbTemplate = seq_.reverbType >= 1 && seq_.reverbType <= 6;
     const bool pass = driverId_ == testCase.id && !seq_.tracks.empty() && notes > 0 &&
-                      bankInstalled && sourceBankKept && target == "ff9";
-    char line[512];
+                      bankInstalled && sourceBankKept && target == "ff9" && defaultIsFf9 &&
+                      sessionAdoptedFf9 && reverbTemplate;
+    char line[768];
     std::snprintf(line, sizeof(line),
-                  "%s psx %s: driver=%s tracks=%zu notes=%zu bank=%s sourceBank=%s target=%s",
+                  "%s psx %s: driver=%s tracks=%zu notes=%zu bank=%s sourceBank=%s reverb=%u/%s "
+                  "target=%s fileDefault=%s/%s session=%s exportDefault=%s",
                   pass ? "PASS" : "FAIL", testCase.id, driverId_.c_str(), seq_.tracks.size(), notes,
                   bankInstalled ? "installed" : "MISSING", sourceBankKept ? "kept" : "MISSING",
-                  target.c_str());
+                  static_cast<unsigned>(seq_.reverbType),
+                  akseq::codec::psx::psxReverbTypeName(seq_.reverbType), target.c_str(),
+                  fileTargetKnown ? fileTarget.c_str() : "none",
+                  fileTargetKnown ? fileSource.c_str() : "none", currentDriverId_.c_str(),
+                  psfOutputDriverId_.c_str());
     out.push_back(line);
   }
 

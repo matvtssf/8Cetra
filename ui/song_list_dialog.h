@@ -27,7 +27,10 @@
 #include <QDialog>
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
+#include <span>
+#include <string>
 #include <vector>
 
 class QComboBox;
@@ -72,6 +75,21 @@ class SongListDialog : public QDialog {
   // treats only a move as an explicit target, so the per-song auto-target rule (docs/86) is not defeated
   // by the dialog's own default while a row's parse is still pending.
   [[nodiscard]] bool outputDriverChosenByUser() const { return outputDriverUserChosen_; }
+
+  // THE PLAYSTATION SETS WHOSE DEFAULT OUTPUT TARGET IS FF9 (2026-10-20, the user's "make CTPSX,
+  // FF1/2 PSX, FF5/6PSX all output to FF9's music system by default ... less clicky"). The non-AKAO PSX
+  // sets (Sony SEQ+VAB: ff5psx/ff1psx; TOSE SNTp: ff6psx/ctpsx) have no writer of their own, and the
+  // FF9-native documents (the FF9 set itself and FF2 Origins, AKAO V3_2 under the FF9 reader) already
+  // speak it. For these files the app's default target is "ff9" rather than the lowest target.
+  //
+  // Returns false for every other file (FF7/FF8/failed read). The caller supplies the flattened image
+  // when it already has one (the info column's parse does), so this cannot double a multi-megabyte read.
+  [[nodiscard]] static bool psxPreferredOutputTargetForImage(
+      std::span<const std::uint8_t> image, std::uint32_t loadVma, std::string& outputTargetId,
+      std::string& sourceDriverId);
+  [[nodiscard]] static bool psxPreferredOutputTarget(const std::filesystem::path& path,
+                                                     std::string& outputTargetId,
+                                                     std::string& sourceDriverId);
 
   void setPreviewStatus(bool playing);
 
