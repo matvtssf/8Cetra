@@ -915,7 +915,7 @@ to support it too").
     A4/CC/CD/dead ADSR setters naming the command and suggesting 416 (the broadest measured base); a
     zero-filled fixture base and a null capability pointer stay byte-identical. Open: a real FF9
     import->export pitch bug (~5.9 octaves low) named in docs/109 §11.
-  * TESTS: ps1seq_import 224, sntp_import 2,724, psx_to_ff9_conversion 86, akako_effect_map 184, v3_encode
+  * TESTS: ps1seq_import 224, sntp_import 2,724, psx_to_ff9_conversion 86, akao_effect_map 184, v3_encode
     219, ff9_import 2,437, psf_library_optional 48 (the _lib search now never takes a sibling folder's
     library -- that broke psf_writer and could cross-attach sets). Full ctest 137/137 after the parallel CT
     round's trees settled.
