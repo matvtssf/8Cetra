@@ -1406,8 +1406,8 @@ and export to the FF9 writer.
   target ff9; `psfinfo --nds-import|--nds-tracks|--nds-render` are the headless seam.
 * **Effect rack.** No new tab and no new node kind: the DS families map onto Volume/Pan/Vibrato/Tremolo/
   ADSR/Slur/Pitch/Tempo. The one needed change was **B0**: the standing-pitch nodes (`0xC0/0xC1/0xD8/0xD9`)
-  are now reachable (Pitch tab), drawn (synthesised lane) and legible (tuning raw byte through 0.09675→
-  0.09375 st/unit before the ±12-page scale) — docs/114 §3.6, docs/115 §7, docs/77 §5.7.
+  are now reachable (Pitch tab), drawn (synthesised lane) and legible (tuning raw byte through 0.09375
+  st/unit before the ±12-page scale) — docs/114 §3.6, docs/115 §7, docs/77 §5.7.
 
 **Measured.** `docs/121` is the reference and its §8 the verification record. Headlines: all 186 songs
 resolve their SDAT record; the SSEQ decode matches VGMTrans's MIDI exports **724/724** on note count,
