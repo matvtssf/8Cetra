@@ -20,7 +20,7 @@ The research round was documents-only by its own specification. This round is th
 | effect nodes | `core/include/akseq/edit/effect_nodes.h`, `core/src/edit/effect_nodes.cpp` | five typed nodes (docs/118 §12.3), en+ja |
 | output fix | `core/src/codec/akao/akao_encode.cpp`, `core/src/driver/builtin_outputs.cpp` | V1_0 octave state for absolute-key models + the 16-bit size fallback |
 
-Commits: `cac0199` (input driver), `15653bf` (output side), `f28e180` (effect nodes). The research
+Commits: `cac0199` (input driver), `15653bf` (output side), `f28e180` (effect nodes), `ef1bf01` (reverb profile), `62d0968` (the oracle comparison). The research
 document is `224cccb`.
 
 ## 2. The decode, in one pass
