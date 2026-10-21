@@ -677,26 +677,34 @@ PSX clock) -- 492 checks, 0 failures. `tests/spu_hardware.cpp`: the generator st
 second at 500 Hz and **999** at 1000 Hz, while a PSX clock write (36) still steps 689 times -- the register
 path is unchanged for FF7 songs. Full ctest green (137/137).
 
-## 6D3. The PMON modulator voices are silent directly: the "noise channel too low pitched" report
+## 6D3. The "noise channel is 3-4 octaves too low": what the Mesen 2 MCP shows (2026-10-20)
 
-The user, after the noise-clock work: *"the noise channel Track 1 sounds like 3 or 4 octaves lower than
-what it should be ... I know that's a noise generator enabled channel."* MEASURED against the cartridge
-trace of `999 Voice of Lavos`: the three PMON modulator voices are **0, 2 and 4** (they modulate 1, 3, 5)
-and every one of them carries **VOL L/R = 0 on every frame**, while the carriers 1/3/5 carry the audible
-level (`voll`/`volr` 58/52/34 etc.). The S-DSP's PMON reads the modulator's voice OUTPUT before the voice
-volume register, so a zero volume does not weaken the modulation: the driver runs those three tracks as
-modulators only.
+The user, from ChipSynth SFC: *"there is an ARAM modified noise sample in some songs that's definitely
+streaming ... it's the sound that plays on Channel 5 ... it's a 79 sample sound ... so that sample MUST be
+updating in real time."* MEASURED through the Mesen 2 MCP (`scratch/ct/full_aram_diff.py`: the WHOLE 64 KiB
+ARAM read every sampled frame across the song, diffed against the previous frame; echo ring excluded from
+the report but checked):
 
-Our model carried their `$C4` volumes (track 0 measured 16/127), so the app played the noise generator (or
-the tiny modulator sample) DIRECTLY at that level -- a 500 Hz-stepped rumble three or four octaves below
-the carrier it is supposed to modulate, exactly the reported symptom.
+* **No sample payload is rewritten in `999 Voice of Lavos`.** Across 60 frames covering the whole song,
+  the only non-echo bytes that change are the driver's zero-page state (`$00xx`), the resident PWM pulse
+  at `$1DC2..$1DDD` (slot 16; the song does not play it), and the tail of the echo ring. The DIR page
+  (`$1E00`) never changes, so no entry is repointed either.
+* The 79-sample sound the user sees is real but STATIC: DIR slot 4 is `start $47EA / loop $4805`, a
+  **45-byte payload = 5 BRR blocks = 80 samples**, unchanged for the whole song. It sounds noise-like
+  because the sample's own waveform is a rough short loop played at a very low pitch register -- the
+  cartridge's voice 4 pitch register is 14..1109 (median 483), i.e. a low, grainy loop, not a stream.
+  Voice 4's volume is also not zero (9/127 typical), so it IS directly audible: an earlier reading of the
+  first trace row only (VOL 0 at frame 29) was wrong and a "silence the modulators" change built on it was
+  reverted in the same round.
+* The app's own playback of that channel reads a constant pitch register 613 for track 4 (the model's one
+  tied note), against the cartridge's median 483 -- a difference of about four semitones, NOT three or
+  four octaves, so the reported pitch gap is not reproduced by the register comparison.
 
-**FIXED** in the V4-CT converter's finalization: for a track whose voice is the modulator of a `0xC6`
-carrier (track t has no `0xC6`, track t+1 does), every volume/expression event is zeroed (`0xA3`/`0xA8`
-operands and the `0xA9` fade target), with a diagnostic naming the track pair. The PMON path is untouched
-because the chip reads the pre-volume output. The three modulator tracks are named in the report and the
-test (`tests/ct_snes.cpp` section W) pins the zeroed set {0,2,4} and that the carriers keep their volume;
-494 checks, 0 failures, full ctest 137/137.
+What this leaves: the source of the audible difference the user hears has not been pinned yet. The two
+candidates that the measurements still allow are (a) the sample's LOOP point/BRR decode on the app side
+(if the app looped it at the wrong rate the loop's buzz would change pitch by octaves without any ARAM
+streaming), and (b) ChipSynth's channel 5 being a different voice/slot than the app's track 4 in this
+capture. Both are checkable against the sample bytes at `$47EA` and the DSP registers already recorded.
 
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 

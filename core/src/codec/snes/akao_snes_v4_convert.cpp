@@ -2356,60 +2356,6 @@ std::size_t adsrSlotEvents = 0;
     }
   }
 
-  // ---- CHRONO TRIGGER'S PMON MODULATOR TRACKS ARE SILENT DIRECTLY (measured 2026-10-20) ---------------
-  //
-  // THE USER: "the noise channel Track 1 sounds like 3 or 4 octaves lower than what it should be".
-  // MEASURED on the cartridge trace of `999 Voice of Lavos`: voices 0, 2 and 4 -- the modulators of the
-  // three PMON pairs 1<-0, 3<-2, 5<-4 -- have VOL L/R = 0 on EVERY frame, while 1/3/5 carry the audible
-  // level. The S-DSP's PMON reads the modulator's voice output BEFORE the voice volume register, so a zero
-  // volume does not weaken the modulation: the driver runs those tracks as MODULATORS ONLY. Our model
-  // carried their `$C4` levels (track 0 measured 16/127), so the app played the noise generator itself,
-  // direct and audible -- a 500 Hz-stepped rumble three to four octaves below the carrier it is meant to
-  // modulate, which is exactly what the user heard.
-  //
-  // The model's per-track volume IS the direct path, so zeroing the volume/expression events of a track
-  // whose voice is the modulator of a `0xC6` carrier silences exactly the path the cartridge silences and
-  // leaves PMON intact (the modulator's output still reaches the chip; only its mixer volume is zero).
-  if (variant == Ff6Variant::ChronoTrigger) {
-    std::size_t silentModulators = 0;
-    for (std::size_t t = 0; t + 1 < seq.tracks.size(); ++t) {
-      bool modulates = false;
-      for (const Event& e : seq.tracks[t + 1].events) {
-        if (e.opcode == 0xC6) {
-          modulates = true;
-          break;
-        }
-      }
-      if (!modulates) continue;
-      bool touched = false;
-      for (Event& e : seq.tracks[t].events) {
-        if (e.opcode == 0xA3 && e.operandBytes >= 1) {  // Volume
-          e.raw[0] = 0;
-          touched = true;
-        } else if (e.opcode == 0xA8 && e.operandBytes >= 1) {  // Expression (the combined volume cell)
-          e.raw[0] = 0;
-          touched = true;
-        } else if (e.opcode == 0xA9 && e.operandBytes >= 2) {  // ExpressionFade: keep the length, zero the target
-          e.raw[1] = 0;
-          touched = true;
-        }
-      }
-      if (touched) {
-        ++silentModulators;
-        seq.diagnostics.push_back(
-            "PMON modulator silence: track " + std::to_string(t) + " is the modulator of track " +
-            std::to_string(t + 1) +
-            " (its voice has no `0xC6`), and the cartridge trace shows VOL L/R = 0 for such a voice on "
-            "every frame of `999 Voice of Lavos` -- so its direct volume is zeroed while the modulation, "
-            "which reads the voice output before the volume, is untouched");
-      }
-    }
-    if (silentModulators > 0) {
-      tally.bump("a CT PMON modulator track's direct volume zeroed (the cartridge runs those voices "
-                 "silently; PMON reads the voice output before the volume)");
-    }
-  }
-
   seq.noteCount = 0;
   for (const Track& track : seq.tracks) {
     for (const Event& e : track.events) {

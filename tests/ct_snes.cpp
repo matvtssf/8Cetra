@@ -3171,43 +3171,6 @@ void ctVoiceOfLavosNoiseClock() {
   Check(namesExactRate, "the conversion report says the clock is carried at the APU's exact rate");
   // THE SAME-GAME EXPORT: write the model back to the ct driver and read it again. The NCK must survive,
   // because the writer masks the flag off into `$CF` and the reader sets it again.
-  // THE PMON MODULATOR TRACKS ARE SILENT DIRECTLY (measured against the cartridge: VOL L/R = 0 on
-  // voices 0/2/4 while they modulate 1/3/5, and the user's report was the noise channel sounding three or
-  // four octaves too low because the app played the modulator voice's sample/noise directly).
-  {
-    std::vector<int> silentTracks;
-    for (std::size_t t = 0; t + 1 < model.value.tracks.size(); ++t) {
-      bool modulates = false;
-      for (const auto& event : model.value.tracks[t + 1].events) {
-        if (event.opcode == 0xC6) modulates = true;
-      }
-      if (!modulates) continue;
-      bool zeroed = true;
-      bool anyVolume = false;
-      for (const auto& event : model.value.tracks[t].events) {
-        if ((event.opcode == 0xA3 || event.opcode == 0xA8) && event.operandBytes >= 1) {
-          anyVolume = true;
-          if (event.raw[0] != 0) zeroed = false;
-        }
-        if (event.opcode == 0xA9 && event.operandBytes >= 2 && event.raw[1] != 0) zeroed = false;
-      }
-      if (anyVolume && zeroed) silentTracks.push_back(static_cast<int>(t));
-    }
-    const std::vector<int> expectedSilent = {0, 2, 4};
-    Check(silentTracks == expectedSilent,
-          "the three PMON modulator tracks (0, 2, 4) have every volume/expression event zeroed, matching "
-          "the cartridge's VOL L/R = 0 on those voices; got " + std::to_string(silentTracks.size()) +
-              " silent modulator track(s)");
-    int audibleCarrierVolume = 0;
-    for (const std::size_t t : {std::size_t{1}, std::size_t{3}, std::size_t{5}}) {
-      for (const auto& event : model.value.tracks[t].events) {
-        if (event.opcode == 0xA8 && event.operandBytes >= 1 && event.raw[0] > 0) ++audibleCarrierVolume;
-      }
-    }
-    Check(audibleCarrierVolume > 0,
-          "the carrier tracks keep their volume (the zeroing is the modulator's direct path, not a mute "
-          "of the song's audible level)");
-  }
   const auto exported = snes::exportSnesSpc("ct", model.value, bytes, snes::SpcExportOptions{});
   Check(exported.ok(), "the same-game ct export of the song succeeds: " +
                            (exported.ok() ? std::string("ok") : exported.error.detail));
