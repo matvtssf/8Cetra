@@ -2214,6 +2214,8 @@ method), re-imports the produced text image with `importFf9` and renders it: tra
 render peak **16,433**. The NDS default target comes from `config::kSourceOutputTargets` (all four NDS rows
 → `ff9`), asserted by `tests/driver_registry` (120 checks).
 
+**Song List preview.** --selftest-songlist-preview gained a conditional NDS case (the fixture is third-party data, so the case is absent on a checkout without DS/). It drives the shipped Songs-tab Preview button, and the CT row reports started=1 playing=1 peak=16426 rate=44100/44100 PASS: the preview produced audio at the output rate with the PSX reverb off (the import is dry) - i.e. browsing a DS row plays the same import the open path plays.
+
 **B0 through the shipped UI.** On `DS/CT/102 Chrono Trigger.mini2sf`, `--track 1 --rack-tab 6` reports
 `effectRack tabs=7 current=6 lanes=4 pages=7 track=1` and the page draws the Transpose band; every track
 without standing-pitch content still reports 6 tabs (the tab list is unchanged there). `--selftest-ui`

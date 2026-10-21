@@ -9530,6 +9530,13 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
   if (std::filesystem::exists("CTPSX/ct.psflib")) {
     allCases.push_back({"ctpsx", "CTPSX/101 Presentiment.psf"});
   }
+  // THE NINTENDO DS SETS (2026-10-21, docs/121). The third non-AKAO family's preview goes through the same
+  // openSong/import path as its siblings, so a silent or refused preview here is the defect this list was
+  // written for. Conditional on the fixture because the DS sets are third-party game data (D9): on a
+  // checkout without DS/ the case is absent rather than FAILing on a file the repository must not ship.
+  if (std::filesystem::exists("DS/CT/102 Chrono Trigger.mini2sf")) {
+    allCases.push_back({"ctds", "DS/CT/102 Chrono Trigger.mini2sf"});
+  }
 
   for (const DriverCase& testCase : allCases) {
     QString error;
