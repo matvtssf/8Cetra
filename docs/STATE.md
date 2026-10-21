@@ -1376,3 +1376,9 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
     13,381.7 / negative control 153.5 = -38.8 dB); Singing Mountain noise channel 579..795 rms per second;
     Voice of Lavos track 4 6.5 -> 623.75 and every PMON pair still changes 263k+/264.6k samples; full ctest
     139/139. Package rebuilt; --report lines re-checked on all four fixtures.
+
+2026-10-20 Mute is a level, not a key-off: a muted modulator still drives PMON.
+  Repro: Voice of Lavos tracks 0+1 with track 0 muted -> PMON changed 0 of 352,800 samples (carrier unmodulated).
+  Fix: a track that feeds a carrier PMON is kept keyed and silenced by zeroing its levels/bases (unmute re-derives
+  from gain/pan); other muted tracks keep the click-free key-off. tests/mute_solo.cpp +2 checks (muted modulator
+  94.7%, channel-volume-0 modulator 94.7%; 7 checks/0 failures); real-song probe 0% -> 99.6%; full ctest 139/139.

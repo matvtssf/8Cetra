@@ -174,6 +174,86 @@ int main() {
     check(rms(allMuted, 0, span) == 0.0, "a mask applied before the first note is silence, not a release");
   }
 
+  // =================================================================================================
+  // THE MODULATOR RULE (the user, Voice of Lavos, 2026-10-20): "If a channel is silent but is still a
+  // modulator wave, it should still be affecting the carrier wave."
+  //
+  // The mute path used to KEY THE MUTED TRACK OFF (and to skip its notes entirely), so a muted modulator's
+  // envelope stopped and PMON had no input: measured, the carrier's render was IDENTICAL with and without
+  // the modulation cues (0 of 352,800 samples differed on the real Voice of Lavos pair). A muted track that
+  // FEEDS A CARRIER's PMON is now kept keyed and silenced by zeroing its voice levels instead -- silent, but
+  // still running. This section pins both halves: the muted modulator still modulates, and a modulator whose
+  // CHANNEL VOLUME is zero still modulates.
+  // =================================================================================================
+  {
+    const auto twoHeldNotesWithPmon = [](std::int32_t holdTicks) {
+      Sequence seq = twoHeldNotes(holdTicks);
+      Event pmon;
+      pmon.offset = 0x40;
+      pmon.opcode = 0xC6;
+      pmon.operandBytes = 0;
+      pmon.category = Category::Unknown;
+      pmon.mnemonic = "PitchModOn";
+      pmon.tick = 0;
+      seq.tracks[1].events.push_back(pmon);  // track 1 is the CARRIER; its modulator is track 0
+      return seq;
+    };
+    const auto withoutPmon = [](Sequence seq) {
+      for (Track& track : seq.tracks) {
+        for (std::size_t i = track.events.size(); i-- > 0;) {
+          if (track.events[i].opcode == 0xC6) track.events.erase(track.events.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+      }
+      return seq;
+    };
+    const auto renderMuted = [&](const Sequence& seq, std::uint64_t mute) {
+      std::vector<std::int16_t> pcm(span * 2, 0);
+      akseq::play::Player player(seq, options());
+      player.setMutedTracks(mute);  // the mask is in force from the first frame
+      player.render(pcm.data(), span);
+      return pcm;
+    };
+    const std::uint64_t soloCarrierOnly = ~(std::uint64_t{1} << 1);  // modulator (track 0) muted
+    const std::vector<std::int16_t> mutedWithPmon = renderMuted(twoHeldNotesWithPmon(holdTicks), soloCarrierOnly);
+    const std::vector<std::int16_t> mutedWithoutPmon =
+        renderMuted(withoutPmon(twoHeldNotesWithPmon(holdTicks)), soloCarrierOnly);
+    std::size_t muteDiff = 0;
+    for (std::size_t i = 0; i < mutedWithPmon.size(); ++i) {
+      if (mutedWithPmon[i] != mutedWithoutPmon[i]) ++muteDiff;
+    }
+    std::printf("    muted modulator: PMON changes %zu of %zu samples (%.1f%%)\n", muteDiff,
+                mutedWithPmon.size(), 100.0 * static_cast<double>(muteDiff) / static_cast<double>(mutedWithPmon.size()));
+    check(muteDiff > mutedWithPmon.size() / 20,
+          "a MUTED modulator still modulates the carrier (the user's rule) -- before the fix this was 0");
+
+    // A modulator made SILENT BY ITS OWN CHANNEL VOLUME (not by the mixer) must modulate just as well: the
+    // hardware's PMON input is pre-volume, so zero volume cannot remove it.
+    Sequence quietModulator = twoHeldNotesWithPmon(holdTicks);
+    {
+      Event volume;
+      volume.offset = 0x41;
+      volume.opcode = 0xA3;  // Volume
+      volume.operandBytes = 1;
+      volume.category = Category::Unknown;
+      volume.mnemonic = "Volume";
+      volume.tick = 0;
+      volume.operand = 0;
+      volume.raw[0] = 0;
+      quietModulator.tracks[0].events.push_back(volume);
+    }
+    const std::vector<std::int16_t> quietWithPmon = renderMuted(quietModulator, 0);
+    const std::vector<std::int16_t> quietWithoutPmon = renderMuted(withoutPmon(quietModulator), 0);
+    std::size_t quietDiff = 0;
+    for (std::size_t i = 0; i < quietWithPmon.size(); ++i) {
+      if (quietWithPmon[i] != quietWithoutPmon[i]) ++quietDiff;
+    }
+    std::printf("    channel-volume-0 modulator: PMON changes %zu of %zu samples (%.1f%%)\n", quietDiff,
+                quietWithPmon.size(),
+                100.0 * static_cast<double>(quietDiff) / static_cast<double>(quietWithPmon.size()));
+    check(quietDiff > quietWithPmon.size() / 20,
+          "a modulator silenced by its own channel volume still modulates the carrier");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -1076,6 +1076,44 @@ VERIFIED, AFTER THE FIX:
 * The shipped package was rebuilt and its `--report` re-checked on the four fixtures (the streamed-noise row
   sentence is unchanged; the difference is audio, and the numbers above are the measurement of it).
 
+
+**THE MODULATOR RULE: A MUTED/SILENT MODULATOR MUST STILL MODULATE (fixed 2026-10-20, after the user's
+Voice-of-Lavos round: "the second part of it IS modulating, the first part is not. The carrier wave should
+modulate based on the ADSR in Track one getting louder.. so it would slowly modulate deeper as that ADSR
+volume increases. If a channel is silent but is still a modulator wave, it should still be affecting the
+carrier wave").**
+
+REPRODUCED, exactly as stated: Voice of Lavos, tracks 0 (modulator) + 1 (carrier), the modulator MUTED the
+way the app's solo/mute does it -- the carrier's render was **IDENTICAL with and without the PMON cues: 0 of
+352,800 samples differed**. Cause, in the Player: the mute path **keyed the muted track off** and skipped its
+note-ons entirely (`if (isTrackMuted) break;` in the NoteOn case, plus a key-off when the mask changed), so a
+muted modulator's envelope stopped and the modulator's pre-volume amplitude -- the chip's PMON input -- went
+to zero. On the hardware, muting is a level, not a key-off, so the modulation continues.
+
+FIX. A track that FEEDS a carrier's PMON is kept KEYED while muted and silenced by zeroing its voice levels
+(and the tremolo/pan modulation bases, so the LFO cannot restore it), so its ADSR keeps running as the PMON
+input. Unmuting re-derives its levels from the song's own gain/pan. The modulator set is computed once from
+the cue stream (`pmonSourceOfTrack_`: a 0xC6 names the CARRIER, and the driver's ordered pairing puts the
+modulator on the track below), because the mute decision is made when a NOTE is applied while the carrier's
+0xC6 may be applied later in the same frame. Every other muted track keeps the old click-free key-off path,
+so the mute/solo behaviour the user already accepted is untouched.
+
+VERIFIED:
+* `tests/mute_solo.cpp` gains two checks that FAIL on the old behaviour: with the modulator muted, PMON
+  changes **334,268 of 352,800 samples (94.7 %)**; and a modulator silenced by its own CHANNEL VOLUME (a
+  `0xA3 Volume 0` event -- the hardware's PMON input is pre-volume) also modulates, 94.7 %. Its original
+  sample-exact solo checks still pass (the muted track is gone, the soloed render is the render where it
+  never played, 11 of 12 quarters sample-identical with the release in the first). Test: **7 checks, 0
+  failures**.
+* The real-song probe that used to print 0 % now prints **99.6 %** (351,280 of 352,800 samples differ) for
+  the muted-modulator case.
+* Full `ctest --test-dir build-crash`: see the round report (run after this change).
+
+WHAT IS STILL OPEN, named: whether the FIRST SECTION of Voice of Lavos modulates as deeply as the cartridge.
+The mechanism (PMON present from tick 0 on all three carrier tracks, modulated by the track below, with the
+modulator's ADSR-scaled amplitude) is verified; a per-section depth comparison against the cartridge's own
+ADSR behaviour is the next measurement, not a guess.
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the

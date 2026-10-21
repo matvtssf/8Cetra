@@ -290,6 +290,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   reservedVoiceCursor_ = options.reservedVoiceCursor;
   noiseOfTrack_.assign(trackCount, false);
   pitchModOfTrack_.assign(trackCount, false);
+  pmonSourceOfTrack_.assign(trackCount, false);
   pendingLayerKey_.assign(trackCount, -1);
   pendingLayerVoice_.assign(trackCount, kNoOverlayVoice);
   overlayDisabled_ = options.disableOverlay;
@@ -1269,6 +1270,19 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     return static_cast<int>(a.kind) < static_cast<int>(b.kind);
   });
 
+  // ---- WHICH TRACKS ARE PMON MODULATORS, decided from the cue stream and NOT from runtime state ----------
+  //
+  // The user's rule (Voice of Lavos, 2026-10-20): "If a channel is silent but is still a modulator wave, it
+  // should still be affecting the carrier wave." A muted track must therefore stay KEYED so its envelope
+  // (the PMON input) keeps running. But the mute decision is made when the NOTE is applied, while the
+  // carrier's 0xC6 may be applied later in the same frame -- so consulting `pitchModOfTrack_` there would
+  // miss the first note. This table is built once, from the sorted cue stream: a 0xC6 on track U marks the
+  // track below it as a modulator, which is the driver's ordered pairing and the OneToOne voice map.
+  for (const Cue& cue : cues_) {
+    if (cue.kind != CueKind::PitchModOn) continue;
+    if (cue.track > 0 && cue.track < pmonSourceOfTrack_.size()) pmonSourceOfTrack_[cue.track - 1] = true;
+  }
+
   // What each track DECLARES as its instrument, from its earliest program change, for labelling a
   // track list before anything has played. The cues are sorted by frame above, so the first Program
   // cue seen per track is its earliest.
@@ -2222,6 +2236,73 @@ void Player::applyOverlayBalance(std::size_t track) noexcept {
 // can key a second layer (0xF4), and the reverb send belongs to the TRACK - the driver's EON bit is set
 // per channel, whichever SPU voice that channel's note happens to occupy. Setting only
 // `voiceOfTrack_[track]` would leave a layer wet when its track had asked to be dry.
+bool Player::trackFeedsCarrier(std::size_t track) const noexcept {
+  if (track >= voiceOfTrack_.size()) return false;
+  if (track < pmonSourceOfTrack_.size() && pmonSourceOfTrack_[track]) return true;
+  const std::size_t voice = voiceOfTrack_[track];
+  if (voice >= chip::spu::kVoiceCount) return false;
+  for (std::size_t carrier = 0; carrier < pitchModOfTrack_.size(); ++carrier) {
+    if (!pitchModOfTrack_[carrier]) continue;
+    if (carrier == track) continue;
+    if (carrier < voiceOfTrack_.size() && voiceOfTrack_[carrier] == voice + 1) return true;
+  }
+  return false;
+}
+
+void Player::silenceTrackLevels(std::size_t track) noexcept {
+  if (track >= voiceOfTrack_.size()) return;
+  const std::size_t primary = voiceOfTrack_[track];
+  if (primary < chip::spu::kVoiceCount) {
+    chip_.voices[primary].volumeLeft.level = 0;
+    chip_.voices[primary].volumeRight.level = 0;
+  }
+  if (track < voiceBaseLeft_.size()) {
+    voiceBaseLeft_[track] = 0;
+    voiceBaseRight_[track] = 0;
+  }
+  const std::uint8_t alternate = alternateVoiceOfTrack_[track];
+  if (alternate != kNoAlternateVoice && alternate < chip::spu::kVoiceCount) {
+    chip_.voices[alternate].volumeLeft.level = 0;
+    chip_.voices[alternate].volumeRight.level = 0;
+    altVoiceBaseLeft_[track] = 0;
+    altVoiceBaseRight_[track] = 0;
+  }
+  const std::uint8_t layer = overlayVoiceOfTrack_[track];
+  if (layer != kNoOverlayVoice && layer < chip::spu::kVoiceCount) {
+    chip_.voices[layer].volumeLeft.level = 0;
+    chip_.voices[layer].volumeRight.level = 0;
+  }
+}
+
+void Player::restoreTrackLevels(std::size_t track) noexcept {
+  if (track >= voiceOfTrack_.size()) return;
+  // The same arithmetic the Pan cue and the note-on path use, so unmuting restores exactly what the song's
+  // own volume, expression and pan ask for -- not the level the note happened to start at.
+  const std::int32_t pan = panOfTrack_[track];
+  const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
+  const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+  std::int32_t gain = gainOfTrack_[track];
+  if (const int mixerGain = trackGain(static_cast<int>(track)); mixerGain >= 0) gain = mixerGain;
+  const auto side = [gain](double scale) {
+    return std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * scale), 0, kVolumeUnity);
+  };
+  const std::size_t primary = voiceOfTrack_[track];
+  if (primary < chip::spu::kVoiceCount) {
+    chip_.voices[primary].volumeLeft.level = side(leftGain);
+    chip_.voices[primary].volumeRight.level = side(rightGain);
+    voiceBaseLeft_[track] = chip_.voices[primary].volumeLeft.level;
+    voiceBaseRight_[track] = chip_.voices[primary].volumeRight.level;
+  }
+  const std::uint8_t alternate = alternateVoiceOfTrack_[track];
+  if (alternate != kNoAlternateVoice && alternate < chip::spu::kVoiceCount) {
+    chip_.voices[alternate].volumeLeft.level = side(leftGain);
+    chip_.voices[alternate].volumeRight.level = side(rightGain);
+    altVoiceBaseLeft_[track] = chip_.voices[alternate].volumeLeft.level;
+    altVoiceBaseRight_[track] = chip_.voices[alternate].volumeRight.level;
+  }
+  if (overlayVoiceOfTrack_[track] != kNoOverlayVoice) applyOverlayBalance(track);
+}
+
 void Player::applyTrackReverbSend(std::size_t track) noexcept {
   if (track >= reverbOnOfTrack_.size()) return;
   const bool on = reverbOnOfTrack_[track];
@@ -2454,7 +2535,8 @@ void Player::apply(const Cue& cue) noexcept {
   // so it must not allocate (the same reason its branch below never reaches `keyOn`); a MUTED note is not
   // going to be keyed either, so it must not spend a voice. A DROP returns with nothing keyed at all —
   // not even the overlay layer, whose key state is recorded below.
-  if (dynamic && cue.kind == CueKind::NoteOn && !cue.slur && !isTrackMuted(cue.track)) {
+  if (dynamic && cue.kind == CueKind::NoteOn && !cue.slur &&
+      (!isTrackMuted(cue.track) || trackFeedsCarrier(cue.track))) {
     if (!allocateDynamicVoice(cue.track)) return;
   }
   // A NOTE ON A TRACK WITH THE OVERLAY ARMED REMEMBERS ITS KEY, and the layer is keyed at the end of the
@@ -2632,7 +2714,11 @@ void Player::apply(const Cue& cue) noexcept {
       // A muted track is heard no more, but it still receives every OTHER cue: muting during a held
       // note must let that note's NoteOff stop it rather than leaving it ringing, and unmuting
       // mid-phrase works at once because the track's program, volume and pan never went stale.
-      if (isTrackMuted(cue.track)) break;
+      // A MUTED TRACK THAT MODULATES A CARRIER IS STILL PLAYED -- silent, but running, so its
+      // ADSR keeps feeding the carrier's PMON (the user's rule; see trackFeedsCarrier). Every other
+      // muted track keeps the old skip: it must not sound and must not spend a voice.
+      const bool mutedTrack = isTrackMuted(cue.track);
+      if (mutedTrack && !trackFeedsCarrier(cue.track)) break;
       // THE KEY THIS TRACK IS NOW PLAYING, for `akseq_snapshot` (docs/47 §3.1). Recorded AFTER the mute
       // check on purpose: a muted track that receives a note-on is NOT playing that key, so a snapshot of a
       // muted track showing the key it would have played would be a lie of exactly the kind this tool exists
@@ -3172,6 +3258,13 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     }
   }
+
+  // A MUTED MODULATOR THAT A CUE JUST WROTE LEVELS FOR IS SILENCED AGAIN. The cues above (Volume, Pan, the
+  // overlay balance, a note-on) write voice levels from the song's own state; for a modulator the track must
+  // stay silent while still running, so the zero is enforced after every cue it receives.
+  if (cue.track < voiceOfTrack_.size() && isTrackMuted(cue.track) && trackFeedsCarrier(cue.track)) {
+    silenceTrackLevels(cue.track);
+  }
 }
 
 void Player::resetToLoopStart() noexcept {
@@ -3365,9 +3458,20 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   {
     const std::uint64_t mask = mutedTracks();
     if (mask != muteMaskApplied_) {
-      const std::uint64_t newlyMuted = mask & ~muteMaskApplied_;
+      const std::uint64_t changed = mask ^ muteMaskApplied_;
       for (std::size_t t = 0; t < voiceOfTrack_.size() && t < 64; ++t) {
-        if ((newlyMuted & (std::uint64_t{1} << t)) == 0) continue;
+        if ((changed & (std::uint64_t{1} << t)) == 0) continue;
+        const bool nowMuted = (mask & (std::uint64_t{1} << t)) != 0;
+        if (!nowMuted) {
+          // A modulator that comes back gets its song levels straight back (its voice was never unkeyed).
+          if (trackFeedsCarrier(t)) restoreTrackLevels(t);
+          continue;
+        }
+        if (trackFeedsCarrier(t)) {
+          // SILENCED, NOT KEYED OFF: the envelope and the sample keep running so PMON keeps its input.
+          silenceTrackLevels(t);
+          continue;
+        }
         const std::size_t voiceIndex = voiceOfTrack_[t];
         if (voiceIndex < chip::spu::kVoiceCount) chip_.voices[voiceIndex].keyOff();
       }

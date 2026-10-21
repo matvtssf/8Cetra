@@ -1004,6 +1004,16 @@ class Player {
   // Write the current balance into the voices that are ALREADY sounding, so an 0xF7 fade is audible on a
   // held note rather than only from the next note-on.
   void applyOverlayBalance(std::size_t track) noexcept;
+
+  // A TRACK THAT FEEDS A CARRIER'S PMON. The user's rule (2026-10-20, Voice of Lavos): "If a channel is
+  // silent but is still a modulator wave, it should still be affecting the carrier wave." The hardware's
+  // PMON reads the voice BELOW the carrier's output, which is pre-volume, so a modulator whose channel
+  // volume is zero still modulates. The Player therefore keeps such a track KEYED and silences it by
+  // zeroing its voice levels instead of keying it off; every other muted track keeps the old key-off path
+  // (silence now, and the mute_solo tests' sample-exact expectation).
+  [[nodiscard]] bool trackFeedsCarrier(std::size_t track) const noexcept;
+  void silenceTrackLevels(std::size_t track) noexcept;
+  void restoreTrackLevels(std::size_t track) noexcept;
   // PUT A TRACK'S ECHO-SEND STATE ONTO THE CHIP'S EON BITS. One implementation, called by the `0xC2`/
   // `0xC3` cue, by the note-on (a voice may be claimed after the cue), and by the seek/loop state replay,
   // so the register cannot be right in one path and stale in another. The voices a track owns are its
@@ -1322,6 +1332,10 @@ class Player {
   // the previous owner's. Only read/written in dynamic mode.
   std::vector<bool> noiseOfTrack_;
   std::vector<bool> pitchModOfTrack_;
+  // WHICH TRACKS FEED A CARRIER'S PMON, from the cue stream (a 0xC6 names the CARRIER track; in the
+  // driver's ordered pairing the modulator is the track below it). Known BEFORE any cue is applied,
+  // so a muted modulator can be kept keyed from the very first note -- see trackFeedsCarrier().
+  std::vector<bool> pmonSourceOfTrack_;
   // EACH VOICE'S CURRENT ENVELOPE LEVEL, published with the mask above for the transport's oscillators.
   std::array<std::atomic<std::uint16_t>, 24> voiceLevels_{};
   std::array<std::atomic<std::uint16_t>, 24> voiceVolLevels_{};
