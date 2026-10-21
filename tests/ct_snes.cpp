@@ -2787,6 +2787,83 @@ void ctTwoVolumeCellsMultiply() {
   }
 }
 
+// --- R: THE CT TRUMPET ROW IS IN TUNE (the exact-loop divisor search) -------------------------------
+//
+// THE USER: *"The Trumpet sample is at fault. The trumpet is badly tuned and affects all songs with the
+// trumpet."* The CARTRIDGE row is in tune -- the Mesen oracle measured its natural loop pitch at 500.00 Hz
+// against the expected 499.62 (+1.31 cents) and the hardware's own pitch registers sit 0.9..2.6 cents off
+// the note grid across two songs. The fault was OURS, in the loop solver: its gcd-only route rate for this
+// geometry is 896000/gcd(3008, 3072) = 14000 Hz, below the 24000 Hz band, so the row fell back to a
+// 44100 Hz resample whose loop snap paid a **+418-cent** `loopPitchCorrectionCents` -- constant across keys
+// and songs, which is exactly what the corpus audit measured at the pitch register (+417.3..+420.3 c).
+// The divisor search (every divisor of the gcd is a legal alignment) solves the same geometry EXACTLY at
+// 28000 Hz: 3008*28000/32000 = 2632 = 94*28, 3072*28000/32000 = 2688 = 96*28.
+void ctTrumpetRowIsInTune() {
+  std::printf("R. the CT trumpet row is in tune (the exact-loop divisor search)\n");
+  if (!fixturesPresent()) {
+    std::printf("R. the trumpet fixtures SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  const auto findTrumpet = [](const std::shared_ptr<const akseq::play::AkaoBank>& bank, int* rate,
+                              double* cents, int* rows) {
+    if (bank == nullptr) return false;
+    bool found = false;
+    for (std::size_t i = 0; i < bank->articulationCount(); ++i) {
+      const std::string name = bank->nameForArticulation(i);
+      if (name.find("trumpet") == std::string::npos) continue;
+      ++*rows;
+      if (!found) {
+        *rate = static_cast<int>(bank->articulations[i].storedRateHz);
+        *cents = bank->articulations[i].fineTuneCents;
+        found = true;
+      }
+    }
+    return found;
+  };
+  // ---- 1. THE `.spc` ROUTE: 120 Fanfare 1, the trumpet is library row 36 at DIR slot 32 -----------
+  {
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath("120 Fanfare 1.spc"));
+    Check(!bytes.empty(), "120 Fanfare 1.spc is readable");
+    if (!bytes.empty()) {
+      std::string detail;
+      const auto bank = akseq::play::buildSnesSpcSlotBankForImport(bytes, &detail);
+      Check(bank != nullptr, "the Fanfare 1 slot bank builds: " + detail);
+      int rate = 0;
+      double cents = 0.0;
+      int rows = 0;
+      Check(findTrumpet(bank, &rate, &cents, &rows),
+            "the bank carries a row the user named `trumpet`");
+      Check(rows == 1, "exactly one trumpet row; got " + std::to_string(rows));
+      Check(rate == 28000,
+            "the trumpet row is stored at 28000 Hz (the exact divisor rate), not the 44100 Hz resample "
+            "fallback; got " + std::to_string(rate));
+      Check(std::fabs(cents) <= 40.0,
+            "its fine tune carries no loop-snap correction: the old fallback added +418 cents; got " +
+                std::to_string(static_cast<int>(cents)) + " cents");
+    }
+  }
+  // ---- 2. THE ROM ROUTE: the same row in ROM song 27 ---------------------------------------------
+  {
+    const std::vector<std::uint8_t> rom = readFile(fixturePath("Chrono Trigger (USA).sfc"));
+    Check(!rom.empty(), "the CT cartridge is readable for the ROM-route trumpet check");
+    if (!rom.empty()) {
+      std::string detail;
+      const auto bank = akseq::play::buildSnesRomSlotBankForImport(rom, 27, &detail);
+      Check(bank != nullptr, "the Fanfare 1 ROM slot bank builds: " + detail);
+      int rate = 0;
+      double cents = 0.0;
+      int rows = 0;
+      Check(findTrumpet(bank, &rate, &cents, &rows),
+            "the ROM bank carries the same user-named trumpet row (same cartridge bytes)");
+      Check(rate == 28000,
+            "the ROM route stores it at 28000 Hz too -- both routes agree, got " + std::to_string(rate));
+      Check(std::fabs(cents) <= 40.0,
+            "and the ROM row's fine tune carries no +418-cent loop correction either; got " +
+                std::to_string(static_cast<int>(cents)) + " cents");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2800,6 +2877,7 @@ int main() {
   ctEnvelopeInBanks();
   ctTransposeIsFoldedIntoKeys();
   ctTwoVolumeCellsMultiply();
+  ctTrumpetRowIsInTune();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

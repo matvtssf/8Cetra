@@ -9,12 +9,51 @@
 namespace akseq::play {
 namespace {
 
-// Route B's rate for a candidate, or 0 when there is none: `g` must divide 896000 so the rate is a whole
-// number of Hz, and the result must be expressible as a pitch register (checked by the caller's band).
-[[nodiscard]] double routeRate(std::size_t start, std::size_t total) noexcept {
+// Route B's rate for a candidate, or 0 when there is none: a divisor `d` of BOTH endpoints is a legal
+// alignment at `R = 896000 / d`, and every divisor of `gcd(start, total)` is such a `d`.
+//
+// EVERY DIVISOR, NOT ONLY THE GCD, AND THAT IS A MEASURED FIX. The old rule tried only `d = gcd`, which for
+// FF6's library lands in the usable band and so looked right -- but a CT row whose gcd is large puts
+// `896000/gcd` far BELOW the band and the row fell back to a 44100 Hz resample, paying a loop-pitch
+// correction that detuned it. MEASURED on the CT trumpet (library row 36, DIR slot 32): start 3008, total
+// 3072 gives gcd 64 -> 14000 Hz, out of the 24000..60000 band, so the resample fallback's loop snap cost
+// **+418 cents on every note of every song that uses it** -- the user's *"the trumpet is badly tuned and
+// affects all songs with the trumpet"*. The divisor d = 32 gives 28000 Hz, which is exact:
+// 3008*28000/32000 = 2632 = 94*28 and 3072*28000/32000 = 2688 = 96*28. The FF5 and FF4 solvers in
+// `akao_bank.cpp` have always searched divisors for exactly this reason; the shared solver did not.
+//
+// Among the in-band divisors the rate CLOSEST TO THE SOURCE RATE wins (log distance): it is the least
+// resampling and, measured on these geometries, also the smaller sample.
+[[nodiscard]] bool routePlan(std::size_t start, std::size_t total, double sourceRate, double minRate,
+                             double maxRate, double* outRate, std::size_t* outDivisor) noexcept {
   const std::size_t g = std::gcd(start, total);
-  if (g == 0 || kRateNumerator % g != 0) return 0.0;
-  return static_cast<double>(kRateNumerator / g);
+  if (g == 0) return false;
+  bool found = false;
+  double bestRate = 0.0;
+  std::size_t bestDivisor = 0;
+  double bestDistance = 0.0;
+  const auto consider = [&](std::size_t divisor) {
+    if (divisor == 0 || kRateNumerator % divisor != 0) return;
+    const double rate = static_cast<double>(kRateNumerator / divisor);
+    if (rate < minRate || rate > maxRate) return;
+    const double distance =
+        sourceRate > 0.0 ? std::fabs(std::log2(rate / sourceRate)) : std::fabs(std::log2(rate));
+    if (!found || distance < bestDistance) {
+      found = true;
+      bestRate = rate;
+      bestDivisor = divisor;
+      bestDistance = distance;
+    }
+  };
+  for (std::size_t divisor = 1; divisor * divisor <= g; ++divisor) {
+    if (g % divisor != 0) continue;
+    consider(divisor);
+    consider(g / divisor);
+  }
+  if (!found) return false;
+  if (outRate != nullptr) *outRate = bestRate;
+  if (outDivisor != nullptr) *outDivisor = bestDivisor;
+  return true;
 }
 
 }  // namespace
@@ -201,15 +240,17 @@ ExactLoopPlan planExactLoop(std::size_t totalSource, std::size_t loopStartSource
         candidate.outputSamples = total;
         candidate.startOutput = start;
       } else {
-        const double rate = routeRate(start, total);
-        if (rate <= 0.0 || rate < minRate || rate > maxRate) continue;
-        const double divisor = static_cast<double>(kRateNumerator) / rate;  // == g
+        double rate = 0.0;
+        std::size_t divisor = 0;
+        if (!routePlan(start, total, sourceRate, minRate, maxRate, &rate, &divisor)) continue;
         candidate.solved = true;
         candidate.sourceRate = false;
         candidate.rate = rate;
-        // out = 28*T/g and start maps to start*28/g -- both whole multiples of 28 by construction.
-        candidate.outputSamples = static_cast<std::size_t>(28.0 * static_cast<double>(total) / divisor);
-        candidate.startOutput = static_cast<std::size_t>(28.0 * static_cast<double>(start) / divisor);
+        // out = 28*T/d and start maps to start*28/d -- both whole multiples of 28 by construction.
+        candidate.outputSamples =
+            static_cast<std::size_t>(28.0 * static_cast<double>(total) / static_cast<double>(divisor));
+        candidate.startOutput =
+            static_cast<std::size_t>(28.0 * static_cast<double>(start) / static_cast<double>(divisor));
       }
       // SMALLEST OUTPUT WINS, so the solver prefers route A and the shortest extension; a tie goes to the
       // candidate closest to the original loop start, which keeps the loop musically where the cartridge put it.

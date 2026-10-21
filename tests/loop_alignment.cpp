@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
 #include <vector>
 
 namespace {
@@ -138,6 +139,37 @@ int main() {
     check(unsolved == 0, "no FF6 row is left unsolved");
     check(solved == 9, "all nine sampled rows solve");
     check(sourceRate > 0, "at least some rows keep the source rate and carry no pitch error");
+  }
+
+  std::printf("\n=== EVERY DIVISOR of the gcd is a legal rate (the CT trumpet, measured) ===\n");
+  {
+    // THE DEFECT THIS PINS, from the cartridge: the CT trumpet (library row 36, played at DIR slot 32 in
+    // 120 Fanfare 1 and 107 Gato's Song) is start 3008, total 3072 -- a 64-sample loop body and a recorded
+    // loop start. `gcd(3008, 3072) = 64`, so the gcd-only route rate is 896000/64 = **14000 Hz**, below the
+    // 24000 Hz floor, and the row used to fall back to a 44100 Hz resample whose loop snap cost
+    // **+418 cents** on every note of every song using it (the user's "the trumpet is badly tuned and
+    // affects all songs with the trumpet"). The divisor d = 32 gives 28000 Hz, which is EXACT:
+    // 3008*28000/32000 = 2632 = 94*28 and 3072*28000/32000 = 2688 = 96*28.
+    check(akseq::play::kRateNumerator / std::gcd<std::size_t>(3008, 3072) == 14000,
+          "the gcd-only rate for the CT trumpet is 14000 Hz");
+    check(14000.0 < kMin,
+          "... which is below the 24000 Hz floor, so the old rule could not solve this geometry at all");
+    // `keepLoopStart = true`: the snapshot's DIR is the game's own loop, so the solver may not move it.
+    const ExactLoopPlan p = planExactLoop(3072, 3008, 64.0, 32000.0, kMin, kMax, 40, true);
+    printPlan("ct trumpet", p);
+    check(p.solved, "the CT trumpet geometry solves with the divisor search");
+    check(!p.sourceRate && p.rate == 28000.0, "at 28000 Hz -- the in-band divisor closest to 32000");
+    check(p.startSource == 3008, "the recorded loop start is kept (keepLoopStart)");
+    check(p.outputSamples == 2688, "the stored length is 2688 samples (96 blocks)");
+    check(p.startOutput == 2632, "the loop start maps to 2632 = 94 blocks");
+    check(p.outputSamples % kPsxSamplesPerBlock == 0 && p.startOutput % kPsxSamplesPerBlock == 0,
+          "both grid conditions hold, so there is no loop snap and no loop-pitch correction to pay");
+    // THE CT FLUTE, the other measured row of this shape: start 3520, body 1920 (total 5440).
+    const ExactLoopPlan f = planExactLoop(5440, 3520, 0.0, 32000.0, kMin, kMax, 40, true);
+    check(f.solved && !f.sourceRate && f.rate == 28000.0,
+          "the CT flute's 3520/5440 geometry also solves at 28000 Hz exactly");
+    check(f.outputSamples % kPsxSamplesPerBlock == 0 && f.startOutput % kPsxSamplesPerBlock == 0,
+          "and its loop grid conditions hold too -- no resample fallback, so no click from a loop snap");
   }
 
   std::printf("\n=== an impossible loop FAILS LOUDLY rather than shipping a click ===\n");
