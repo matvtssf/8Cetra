@@ -45,6 +45,7 @@
 #include "akseq/driver/registry.h"
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
+#include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
 
 #include <algorithm>
@@ -401,6 +402,7 @@ struct Census {
   int events = 0;
   int notes = 0;        // stats.notes across the corpus (the source's note count)
   int modelNotes = 0;   // Note events actually present in the converted model
+  int noiseNotes = 0;   // synthetic noise-generator notes (0x8C): extra, not source notes
   int sourceTracks = 0;
   int modelTracks = 0;  // lanes: one model track per lane
   int maxLanesInSong = 0;
@@ -435,6 +437,7 @@ void accumulate(const PsxImport& imported, Census& census) {
   ++census.docs;
   census.events += stats.sourceEvents;
   census.notes += stats.notes;
+  census.noiseNotes += stats.noiseNotes;
   census.sourceTracks += stats.sourceTracks;
   census.modelTracks += stats.keptTracks;
   census.maxLanesInSong = std::max(census.maxLanesInSong, stats.keptTracks);
@@ -489,7 +492,7 @@ void accumulate(const PsxImport& imported, Census& census) {
     }
   }
   census.modelNotes += modelNotes;
-  if (modelNotes != stats.notes) census.notesConsistent = false;
+  if (modelNotes != stats.notes + stats.noiseNotes) census.notesConsistent = false;
 }
 
 // Every invariant a converted song must satisfy, whatever its size.
@@ -505,8 +508,10 @@ void checkSongInvariants(const PsxImport& imported, const std::string& label) {
   check(stats.sampleBytes > 0, label + ": copied source ADPCM bytes");
   check(imported.bank.samples.size() % 16 == 0,
         label + ": the synthesized sample section is a whole number of ADPCM blocks");
-  check(static_cast<std::size_t>(stats.programs) == imported.bank.articulations.size(),
-        label + ": one articulation per added program");
+  check(static_cast<std::size_t>(stats.programs) == imported.bank.articulations.size() -
+                                                     static_cast<std::size_t>(stats.noiseNotes > 0 ? 1 : 0),
+        label + ": one articulation per added program (plus the synthetic noise articulation when the "
+                "0x8C trigger is present)");
   // THE AKAO REVERB TEMPLATE MUST BE CARRIED, NEVER LEFT DRY. A song with 0xA3 takes the mapped AKAO
   // template (1..6); a song without one takes the AKAO default (Hall, 4) - the user's "they all need to
   // use the Akao default reverb templates" (2026-10-20). The model's 0 means "no reverb", so it is a
@@ -624,9 +629,10 @@ void checkCensus(const Census& census, const char* label, int docs, int events, 
                                  "/" + std::to_string(docs) + ")");
   check(census.events == events, std::string(label) + ": event census " + std::to_string(events) + " (docs/103 §4)");
   check(census.notes == notes, std::string(label) + ": source note census " + std::to_string(notes));
-  check(census.modelNotes == notes,
-        std::string(label) + ": converted model carries every source note (" + std::to_string(census.modelNotes) +
-            "/" + std::to_string(notes) + ")");
+  check(census.modelNotes == notes + census.noiseNotes,
+        std::string(label) + ": converted model carries every source note plus the synthetic noise note(s) (" +
+            std::to_string(census.modelNotes) + "/" + std::to_string(notes) + " + " +
+            std::to_string(census.noiseNotes) + ")");
   check(census.notesConsistent,
         std::string(label) + ": stats.notes equals the Note events actually in the model");
   check(census.noOverlaps,
@@ -1308,6 +1314,129 @@ int main() {
   if (ctRan) {
     chainCheck(ctDir, "102 Chrono Trigger.psf", "CT");
     chainCheck(ctDir, "201 Ruined World.psf", "CT");
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // [7] LOOP NESTING AND THE EXPANDED TIMELINE (Slam Shuffle, the user's "goes way out of sync as
+  //     the sequence is getting jumbled"). The source track ends one section and starts the next on
+  //     the SAME tick (582: the jump `85 00` executes before the `91`/`92` slot definitions that
+  //     follow it in the stream). The marks must therefore be ordered at that tick as close-then-
+  //     starts; the old insertion put the close last and the Player's LIFO closed the wrong loop.
+  //     The expanded timeline is the Player's own; its note rate is the audible counterpart of the
+  //     oracle's KEYON rate (PSF-SPU MCP: 497 key-ons in the first 40 s of the retail driver).
+  // ---------------------------------------------------------------------------------------------
+  if (ff6Ran) {
+    std::printf("[7] loop nesting and expanded timeline (205 Slam Shuffle)\n");
+    const Loaded loaded = loadSong(ff6Dir / "205 Slam Shuffle.psf");
+    check(loaded.ok, "205 Slam Shuffle loads (" + loaded.detail + ")");
+    if (loaded.ok) {
+      const auto& sequence = loaded.import.sequence;
+      // The same-tick rule: wherever one tick carries both a close and a start, every close must
+      // precede every start (the LIFO stack would otherwise close the wrong loop). Counted here so
+      // a regression reports how many ticks exercised the rule.
+      bool tickOrderOk = true;
+      int mixedTicks = 0;
+      for (const auto& track : sequence.tracks) {
+        std::size_t i = 0;
+        while (i < track.events.size()) {
+          const int tick = track.events[i].tick;
+          std::size_t j = i;
+          std::size_t firstClose = track.events.size();
+          std::size_t lastStart = 0;
+          bool haveStart = false;
+          bool haveClose = false;
+          while (j < track.events.size() && track.events[j].tick == tick) {
+            const std::uint8_t op = track.events[j].opcode;
+            if (op == 0xC8) {
+              lastStart = j;
+              haveStart = true;
+            } else if (op == 0xC9 || op == 0xCA) {
+              if (firstClose == track.events.size()) firstClose = j;
+              haveClose = true;
+            }
+            ++j;
+          }
+          if (haveStart && haveClose) {
+            ++mixedTicks;
+            if (firstClose > lastStart) tickOrderOk = false;
+          }
+          i = j;
+        }
+      }
+      check(tickOrderOk && mixedTicks > 0,
+            "same-tick loop marks are ordered close-then-start (" + std::to_string(mixedTicks) +
+                " tick(s) carry both)");
+      // The playback loop of the intro track is its OUTERMOST infinite pair, not the first C8.
+      bool loopPointBelongsToInfinite = false;
+      for (const auto& track : sequence.tracks) {
+        if (!track.loops) continue;
+        bool hasInfinite = false;
+        for (const auto& e : track.events) hasInfinite = hasInfinite || e.opcode == 0xCA;
+        if (!hasInfinite) continue;
+        for (const auto& e : track.events) {
+          if (e.opcode == 0xCA && e.offset == track.loopEnd) loopPointBelongsToInfinite = true;
+        }
+      }
+      check(loopPointBelongsToInfinite, "a looping track's loopEnd is its own 0xCA, not a counted closer");
+      // The expanded timeline and its note rate in the first 40 s of playback.
+      const akseq::play::ExpandedTimeline timeline = akseq::play::buildExpandedTimeline(sequence);
+      int expandedNotes = 0;
+      int earlyNotes = 0;
+      int bins[8] = {0};
+      std::int32_t maxTicks = 0;
+      for (const auto& track : timeline.tracks) {
+        for (const auto& e : track.events) {
+          maxTicks = std::max(maxTicks, e.tick);
+          if (e.category != akseq::codec::akao::Category::Note) continue;
+          ++expandedNotes;
+          if (e.tick < 3736) {  // ~41.2 s of model time at this song's tempo map
+            ++earlyNotes;
+            const int bin = static_cast<int>(e.tick / 400);
+            if (bin >= 0 && bin < 8) ++bins[bin];
+          }
+        }
+      }
+      std::printf("  expanded timeline: %d note(s), last tick %d, first-40s note(s) %d; per 400-tick bins %d %d %d %d %d %d %d %d\n",
+                  expandedNotes, static_cast<int>(maxTicks), earlyNotes, bins[0], bins[1], bins[2], bins[3],
+                  bins[4], bins[5], bins[6], bins[7]);
+      check(expandedNotes >= 850,
+            "the source's loops expand to a full-length timeline (measured 888 notes; the decoded pass is 354)");
+      check(earlyNotes >= 490 && earlyNotes <= 510,
+            "the first 40 s carry the oracle's key-on density (measured 499; retail driver 497 key-ons)");
+    }
+    // Fanatics: the user's "repeats aren't working correctly". Same expansion, same measurement
+    // shape as Slam Shuffle. Tempo is constant (75) so 20 s of model time is 1200 ticks.
+    {
+      const Loaded fan = loadSong(ff6Dir / "312 Fanatics.psf");
+      check(fan.ok, "312 Fanatics loads (" + fan.detail + ")");
+      if (fan.ok) {
+        const akseq::play::ExpandedTimeline timeline =
+            akseq::play::buildExpandedTimeline(fan.import.sequence);
+        int expandedNotes = 0;
+        int first20s = 0;
+        int bins[6] = {0};
+        for (const auto& track : timeline.tracks) {
+          for (const auto& e : track.events) {
+            if (e.category != akseq::codec::akao::Category::Note) continue;
+            ++expandedNotes;
+            if (e.tick < 1200) {
+              ++first20s;
+              const int bin = static_cast<int>(e.tick / 200);
+              if (bin >= 0 && bin < 6) ++bins[bin];
+            }
+          }
+        }
+        std::printf("  312 Fanatics expanded timeline: %d note(s), first-20s note(s) %d; per 200-tick bins %d %d %d %d %d %d\n",
+                    expandedNotes, first20s, bins[0], bins[1], bins[2], bins[3], bins[4], bins[5]);
+        // Ground truth is a direct simulation of the driver's slot/counter execution on the same
+        // decoded stream: 404 notes in the first 1200 ticks (the oracle's own KEYON count for the
+        // same window is 389, which is the oracle's start-offset/clock approximation, not a defect:
+        // Slam Shuffle's equivalent figures were 497 oracle vs 499 simulated vs 499 model).
+        check(first20s >= 399 && first20s <= 409,
+              "Fanatics' first 20 s match the source-slot simulation (measured " +
+                  std::to_string(first20s) + "; simulation 404)");
+      }
+    }
   }
 
   if (!ff6Ran && !ctRan) {

@@ -382,10 +382,11 @@ int main() {
 
   std::printf("test_spu_adsr: ramp behaviour\n");
 
-  // Exponential increase is faked by quartering the update rate above 0x6000 [S1]. With the fastest
-  // ramp (shift 0 / step bits 0, step 14336) the level is 28672 after two updates, so the slow-down
-  // only affects the last stretch: the linear ramp reaches the ceiling at tick 2, the exponential one
-  // at tick 9.
+  // Exponential increase quarters the update INTERVAL above 0x6000 [S1]; the threshold is tested
+  // against the level in force when the update is due. With the fastest ramp (shift 0 / step bits 0,
+  // step 14336) the level is 28672 after two updates, so only the last stretch pays the quarter rate:
+  // the linear ramp reaches the ceiling at tick 2, the exponential one at tick 5. An earlier model
+  // quartered the rate from sample 0 and pinned 9; the hardware law is 5.
   {
     Ramp linear;
     Ramp exponential;
@@ -403,17 +404,18 @@ int main() {
       if (exponentialSamples < 0 && exponentialLevel >= kEnvelopeMax) exponentialSamples = sample;
     }
     AKSEQ_CHECK_EQ(linearSamples, 2);
-    AKSEQ_CHECK_EQ(exponentialSamples, 9);
+    AKSEQ_CHECK_EQ(exponentialSamples, 5);
     AKSEQ_CHECK(exponentialSamples >= linearSamples);
     AKSEQ_CHECK_EQ(linearLevel, kEnvelopeMax);
     AKSEQ_CHECK_EQ(exponentialLevel, kEnvelopeMax);
   }
 
   // The threshold slowdown in the case where it is clearly measurable: shift 4 / step bits 0 gives a
-  // base step of 7 << 7 = 896 per update, quartered to 224 once the level passes 0x6000. The linear
-  // ramp reaches the ceiling at tick 36; the exponential one needs the remaining distance at a
-  // quarter rate and lands at tick 146. Both the direction and the magnitude are asserted, so a
-  // change that inverted the slow-down would be caught rather than merely noted.
+  // base step of 7 << 7 = 896 per update. The linear ramp reaches the ceiling at tick 36; the
+  // exponential one climbs at 1 sample/update until the level passes 0x6000 (28 updates, tick 27)
+  // and then continues at the quarter rate (4 samples/update) for the remaining 9 updates, landing
+  // at tick 63. Both the direction and the magnitude are asserted, so a change that inverted the
+  // slow-down, or one that applied it from sample 0 (the old 146), is caught rather than noted.
   {
     Ramp linear;
     Ramp exponential;
@@ -432,10 +434,35 @@ int main() {
       if (exponentialSamples < 0 && exponentialLevel >= kEnvelopeMax) exponentialSamples = sample;
     }
     AKSEQ_CHECK_EQ(linearSamples, 36);
-    AKSEQ_CHECK_EQ(exponentialSamples, 146);
+    AKSEQ_CHECK_EQ(exponentialSamples, 63);
     AKSEQ_CHECK(exponentialSamples > linearSamples);
     AKSEQ_CHECK_EQ(linearLevel, kEnvelopeMax);
     AKSEQ_CHECK_EQ(exponentialLevel, kEnvelopeMax);
+  }
+
+  // THE MEASURED SLOW-PAD CASE (the user's "Ruined World's sy77 sample's attack is far too slow").
+  // SNTp record 0 of CT 201 writes ADSR1 = 0xB9FF: attack shift 14, step 3, exponential. The PSF-SPU
+  // oracle's ENVX trace rises from 0 at key-on 0.672 s to the ceiling at ~3.3 s; the [S1] law gives
+  // 0x6000 at 49,152 samples and the last stretch at the quarter interval, 114,664 samples total
+  // (2.60 s). The previous model (quarter rate from sample 0) took 262,136 samples = 5.95 s, which
+  // is the reported symptom. The band rejects that value and accepts only the hardware law.
+  {
+    Envelope envelope;
+    EnvelopeRegister reg;
+    reg.attackExponential = true;
+    reg.attackShift = 14;
+    reg.attackStep = 3;
+    reg.sustainLevel = 0x0F;  // decay is a no-op: the ceiling is the target
+    envelope.configure(reg);
+    envelope.keyOn();
+    int samples = 0;
+    while (envelope.phase == Phase::Attack && samples < 400000) {
+      envelope.tick();
+      ++samples;
+    }
+    AKSEQ_CHECK(envelope.phase != Phase::Attack);
+    AKSEQ_CHECK(samples >= 113000 && samples <= 116000);
+    AKSEQ_CHECK_EQ(envelope.level, kEnvelopeMax);
   }
 
   // Exponential decrease halves the step every time the level halves (step = step * level >> 15), so

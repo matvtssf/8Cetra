@@ -66,19 +66,6 @@ void Ramp::reset(std::uint8_t rate_, std::uint8_t rateMask, bool decreasing_, bo
   } else {
     cycles = 1u << (shift - 11);
   }
-  // Exponential increase quarters the update rate above 0x6000 [S1]. With a coarse step the level
-  // jumps to the threshold in one or two updates, so the slow-down has to land in the STEP (the
-  // interval is already one sample); with a fine step the interval can carry it. Deciding this once
-  // here — rather than re-scaling on every update — is what keeps the ramp finite: compounding the
-  // scaling would eventually push the interval past the remaining distance and stall part-way up.
-  if (exponential_ && !decreasing_) {
-    if (shift < 10) {
-      stepValue = stepValue > 4 ? stepValue >> 2 : 1;
-    } else {
-      cycles *= 4;
-    }
-  }
-
   // A rate of all bits set never updates. It is not in [S1]; it is in hardware-tested emulators and
   // it is the safe direction (a segment that cannot run away). Recorded as uncertainty U-4.
   if (rate == rateMask) {
@@ -91,8 +78,13 @@ void Ramp::reset(std::uint8_t rate_, std::uint8_t rateMask, bool decreasing_, bo
 bool Ramp::tick(std::int32_t& level) noexcept {
   if (cycles == 0) return false;  // segment frozen (all-bits-set rate, or Off)
 
+  // Exponential increase quarters the update INTERVAL above 0x6000 [S1]; the threshold is tested
+  // against the level in force when the update is due, so this is decided here, per sample, and
+  // never baked into `cycles`/`step` at reset() (doing that made a slow exponential attack run at
+  // the quarter rate from sample 0 — the CT PSX sy77 pad's 5.95 s instead of the measured 2.60 s).
+  const std::uint32_t interval = (exponential && !decreasing && level > 0x6000) ? cycles * 4u : cycles;
   ++counter;
-  if (counter < cycles) return false;  // the update interval has not elapsed yet
+  if (counter < interval) return false;  // the update interval has not elapsed yet
   counter = 0;
 
   std::int32_t thisStep = step;
@@ -114,9 +106,9 @@ bool Ramp::tick(std::int32_t& level) noexcept {
   level = level + thisStep;
   if (level > kEnvelopeMax) level = kEnvelopeMax;
 
-  // Exponential increase is faked: above 0x6000 the update rate is quartered [S1]. Which quantity
-  // carries the quartering was decided in reset() and is already baked into `step` or `cycles`, so
-  // there is nothing to do here — the level simply keeps climbing at the slower effective rate.
+  // Exponential increase is a slower update INTERVAL above 0x6000 [S1]; that condition is applied
+  // in tick() before the step, so a level that has just crossed the threshold on this update starts
+  // paying the quarter rate on the next one.
   return level < kEnvelopeMax;
 }
 

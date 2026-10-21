@@ -672,6 +672,8 @@ struct LoopPair {
   int endTick = -1;  // -1 until the matching 0x85 jump is seen (an unmatched slot definition)
   int count = 0;
   bool infinite = false;
+  int startSeq = 0;  // stream index of the saved loop target (the first body event)
+  int endSeq = 0;    // stream index of the 0x85 jump
 };
 
 struct TempoChange {
@@ -700,6 +702,7 @@ void resolveLoops(const RawTrack& track, std::vector<LoopPair>& pairs, int& orph
         pair.startTick = event.tick + event.delta;
       }
       pair.count = event.argument;
+      pair.startSeq = static_cast<int>(i) + 2;
       open[slot].push_back(pairs.size());
       pairs.push_back(pair);
     } else if (event.opcode == 0x85) {
@@ -710,6 +713,7 @@ void resolveLoops(const RawTrack& track, std::vector<LoopPair>& pairs, int& orph
       }
       LoopPair& pair = pairs[open[slot].back()];
       pair.endTick = event.tick;
+      pair.endSeq = static_cast<int>(i);
       pair.infinite = pair.count == 0x7F;
       if (!pair.infinite && pair.count == 0x7E) pair.count = 2;  // the game-side global (OPEN)
       open[slot].pop_back();
@@ -841,6 +845,36 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
       if (event.note && event.escapedDuration) event.duration = std::min(event.duration, kMaxNoteTicks);
     }
   }
+
+  // ---- the TOSE noise layer, pre-scanned before the bank is built -----------------------------------
+  //
+  // The driver reaches the chip's noise generator through the setup/effect path, not a note opcode:
+  // 0x8C with bit 0x2000 CLEAR is the explicit-voice trigger (it keyed voice 0 on Slam Shuffle with
+  // SSA never written, NON=1 and ADSR1 0xBE0F), and 0xA0 carries the operand written to SPUCNT
+  // bits 8..13, which is the chip-wide noise clock (the shared generator's rate, per nocash). The
+  // trigger needs a synthetic model track, so its presence has to be known before the bank gets its
+  // extra noise articulation.
+  int noiseTriggerTick = -1;
+  int noiseClockOperand = -1;
+  int noiseTriggerSites = 0;
+  int noiseReleaseCommands = 0;
+  int noiseClockCommands = 0;
+  for (const RawTrack& track : tracks) {
+    for (const RawEvent& event : track.events) {
+      if (event.opcode == 0xA0) {
+        if (noiseClockOperand < 0) noiseClockOperand = static_cast<int>(event.argument) & 0x3F;
+        ++noiseClockCommands;
+      } else if (event.opcode == 0x8C) {
+        if ((event.argument & 0x2000) != 0) {
+          ++noiseReleaseCommands;
+        } else {
+          ++noiseTriggerSites;
+          if (noiseTriggerTick < 0) noiseTriggerTick = event.tick;
+        }
+      }
+    }
+  }
+  if (noiseClockOperand < 0) noiseClockOperand = 0x37;  // Slam Shuffle's measured operand
 
   // ---- the shared library bank: the song's samples live there, not in the overlay ------------------
   GlobalBank global;
@@ -987,11 +1021,28 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
                 ", vol " + std::to_string(record.volume) + ", pan " + std::to_string(record.pan) + ")";
     arts.push_back(std::move(art));
   }
+  // The noise voice is not a bank record: its envelope is the driver's own fixed one, measured on the
+  // oracle at Slam Shuffle's 0x8C key-on (ADSR1 0xBE0F = attack shift 15 / step 2 / exponential, decay
+  // 0, sustain level 15, sustain rate 11; ADSR2 0 -> the envelope holds at the ceiling, which is what
+  // the oracle's ENVX does). It reuses the first copied sample because a NON voice's sample address is
+  // never fetched. `stats.programs` keeps counting RECORDS so the corpus census is unchanged; the
+  // articulation is reported separately.
+  int noiseArtIndex = -1;
+  if (noiseTriggerTick >= 0) {
+    PsxArtSpec noise;
+    noise.sampleIndex = 0;
+    noise.adsr1 = 0xBE0F;
+    noise.adsr2 = 0x0000;
+    noise.unityKey = 60;
+    noise.label = "noise generator (0x8C explicit-voice trigger)";
+    arts.push_back(std::move(noise));
+    noiseArtIndex = static_cast<int>(arts.size()) - 1;
+  }
   {
     PsxBankBuild build = buildPsxBank(image, samples, arts);
     out.bank = std::move(build.bank);
     out.samples = std::move(build.origins);
-    stats.programs = static_cast<int>(out.bank.articulations.size());
+    stats.programs = static_cast<int>(bank.records.size());  // source records, not the noise art
     stats.samples = static_cast<int>(out.samples.size());
     stats.sampleBytes = static_cast<int>(out.bank.samples.size());
     // The report keeps the SOURCE identity too: which 8-byte unit of the payload table each copied
@@ -1036,6 +1087,10 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     int expression = 127;
     bool reverbSend = false;
     bool escapedDuration = false;
+    int seq = 0;             // stream position of the note event, for mid-note automation
+    double onsetTuning = 0.0;  // 0x88 transpose + 0xC0 offset in force at the onset (semitones)
+    int trackPan = 64;       // the 0x84 pan state at the onset, as a model 0xAA operand
+    int recordPan = 0x40;    // the instrument record's +3 pan field (0x40 = centre)
   };
   // One raw modulation command (0xD0..0xDA) with the track volume in force, so the tremolo law can
   // be solved later without re-walking: the engine clips its swing against the current volume.
@@ -1055,12 +1110,23 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     int targetCalls = 0;     // T (the progress target in engine frames)
     int durationTicks = 0;   // T converted to source ticks at the tempo in force
   };
+  // One 0x88 (or 0xC0) write, with the stream position that wrote it and the semitone value the
+  // driver puts into track+0x34/+0x36. The 0x88 handler recomputes the track pitch and the per-frame
+  // engine rewrites every sounding voice's pitch from it (measured: the oracle's PITCH writes move
+  // while a note is held - "Huh!"'s rising glide, "Gau"'s vibrato), so a write whose seq is AFTER a
+  // note's own event and whose tick is before that note's gate end is a BEND, not tuning.
+  struct PitchAutomation {
+    int seq = 0;
+    int tick = 0;
+    double semitones = 0.0;  // transpose (0x88) + pitch offset (0xC0), in semitones
+  };
   struct SourcePlan {
     std::vector<LaneNote> notes;                  // in source order (onsets non-decreasing)
     std::vector<codec::akao::Event> stateEvents;  // A3/AA/EA and the LFO arms: replicated onto every lane
     std::vector<LoopPair> loops;
     std::vector<ModulationCommand> modulation;    // 0xD0..0xDA in tick order
     std::vector<SlideSegment> slides;             // resolved 0xD7 traversals
+    std::vector<PitchAutomation> pitchAutomation; // every 0x88/0xC0 write, in stream order
   };
   std::vector<SourcePlan> plans(header.trackCount);
   std::vector<bool> hasNotes(header.trackCount, false);
@@ -1092,7 +1158,6 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
   int repeatedSlotJumps = 0;
   int unmatchedLoopDefinitions = 0;
   int mixCommands = 0;
-  int reverbWorkAreaCommands = 0;
   int reverbDelayCommands = 0;
   int packedConfigCommands = 0;
   int unmatchedRecordIndexes = 0;
@@ -1199,8 +1264,10 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     int previousNoteEnd = -1;
     bool previousNoteEscaped = false;
     int noteIndexInTrack = 0;
+    int eventSeq = 0;  // stream position, so mid-note automation can be ordered after its note
     for (const RawEvent& event : track.events) {
       const int tick = event.tick;
+      const int thisSeq = eventSeq++;
       if (event.note) {
         if (recordIndex < 0 || recordIndex >= static_cast<int>(bank.records.size())) {
           ++unmatchedRecordIndexes;
@@ -1226,6 +1293,10 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
         // C2/C3: the effective reverb send = the track's 0x89/0x8A state AND the record's +0xE bit 2.
         laneNote.reverbSend = trackReverb && (record->flags & 0x04) != 0;
         laneNote.escapedDuration = event.escapedDuration;
+        laneNote.seq = thisSeq;
+        laneNote.onsetTuning = transpose + pitchOffset;
+        laneNote.trackPan = pan;
+        laneNote.recordPan = record->pan;
         plan.notes.push_back(laneNote);
         ++notes;
         if (event.duration == 0) ++zeroGates;
@@ -1300,6 +1371,10 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
           record = &bank.records[static_cast<std::size_t>(std::clamp(recordIndex, 0, static_cast<int>(bank.records.size()) - 1))];
           transpose = transposeSemitones(event.argument, *record);
           ++transposeEvents;
+          // Also kept as a time-ordered control: if a note is SOUNDING at this tick the driver
+          // retunes that voice (measured in the oracle's PITCH trajectory), which the note-key
+          // bake alone cannot carry. The lane assembly turns the in-note part into A4/B4/B5/B6.
+          plan.pitchAutomation.push_back(PitchAutomation{thisSeq, tick, transpose + pitchOffset});
           break;
         case 0x89:  // reverb send ON for this track
           trackReverb = true;
@@ -1310,13 +1385,19 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
         case 0x8B:  // external callback: no hook in the PSF host, audibly inert
           ++silentCallbacks;
           break;
-        case 0x8C:  // explicit-voice retrigger / track voice release: no model equivalent
-          ++retriggerCommands;
-          ++droppedEvents;
+        case 0x8C:  // explicit-voice trigger: the noise trigger is carried by the synthetic track below
+          if ((event.argument & 0x2000) != 0) {
+            // Release-all-voices mode has no model equivalent (a track's voice is monophonic here).
+            ++retriggerCommands;
+            ++droppedEvents;
+          } else {
+            // The trigger itself becomes C4 NoiseOn + a long note on a dedicated track, built after
+            // the lane assembly (the model needs a voice to enable noise on). Counted, not dropped.
+          }
           break;
-        case 0xA0:  // reverb work-area base (SPU CNT bits): rip configuration
-          ++reverbWorkAreaCommands;
-          ++droppedEvents;
+        case 0xA0:  // SPUCNT bits 8..13: the chip-wide noise clock, carried as model 0xAC
+          emitControl(plan.stateEvents, tick, 0xAC, codec::akao::Category::Control, "NoiseClock",
+                      static_cast<int>(event.argument) & 0x3F);
           break;
         case 0xA1:  // global audio mix/CD-volume setup: configuration, no audible PSF effect
           ++mixCommands;
@@ -1352,6 +1433,7 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
         case 0xC0:  // per-track pitch offset: baked into the note keys
           pitchOffset = pitchOffsetSemitones(event.argument);
           ++pitchOffsetEvents;
+          plan.pitchAutomation.push_back(PitchAutomation{thisSeq, tick, transpose + pitchOffset});
           break;
         case 0xFF:  // loop-body marker word
           ++loopBodyMarkers;
@@ -1410,6 +1492,9 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
   int autoPanFreezes = 0;          // 0xD0=0 freezes the pan at its last value in the source
   int slideKeyClamps = 0;          // baked slide offset pushed the key outside 0..127
   int slideQuantisations = 0;      // A4 delta clamped into an int8 semitone step
+  int pitchBendCommands = 0;       // A4 steps carrying mid-note 0x88/0xC0 movement
+  int pitchVibratoCommands = 0;    // notes whose periodic 0x88 run became B4/B5/B6
+  int pitchAutomationQuantisations = 0;  // sub-semitone movement the model cannot express
 
   // The engine frame clock to musical ticks: one engine call is 1/60 s, so a call count `c` spans
   // `c*BPM*48/60/60 = c*BPM/75` source ticks. Tempo changes are honoured at the slide's start tick.
@@ -1811,15 +1896,61 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     int program = -1;
     int expression = 127;
     bool reverbSend = false;
+    int lastRecordPan = 0x40;  // the previous note on this lane (for the pan restore)
+    int lastPanOperand = 64;
     for (const LaneNote& note : lane.notes) {
+      // PER-NOTE INSTRUMENT PAN. SNTp record +3 is the instrument's pan and the note-on law applies it
+      // on top of the track's own 0x84 pan. The model's 0xAA is TRACK state, so the old import could not
+      // express it (it named the residual); the measured law lets it: the record's pan attenuates one
+      // side linearly (record 0x32=50 -> right gain 627/788 = 0.796; record 0x5E=94 -> left 388/732 =
+      // 0.530, FF6 Techno de Chocobo's maracas, traced through the oracle), which is the same shape as
+      // the model pan law. Combine the two one-sided laws into one AA operand plus an expression scale,
+      // and write them at the note's own tick. A centre record (0x40, i.e. every record in most songs)
+      // changes nothing; a lane that returns to a centre record restores the track pan.
+      int noteExpression = note.expression;
+      int notePan = note.trackPan;
+      bool needPanEmit = false;
+      if (note.recordPan != 0x40 || lastRecordPan != 0x40) {
+        needPanEmit = true;
+        const auto modelGains = [](int pan) {
+          const int p = std::clamp(pan, 0, 127);
+          return std::pair<double, double>{p <= 64 ? 1.0 : static_cast<double>(127 - p) / 63.0,
+                                           p >= 64 ? 1.0 : static_cast<double>(p) / 64.0};
+        };
+        const auto [trackLeft, trackRight] = modelGains(note.trackPan);
+        double recordLeft = 1.0;
+        double recordRight = 1.0;
+        if (note.recordPan < 0x40) {
+          recordRight = static_cast<double>(note.recordPan + 1) / 64.0;
+        } else if (note.recordPan > 0x40) {
+          recordLeft = static_cast<double>(128 - note.recordPan) / 64.0;
+        }
+        const double left = trackLeft * recordLeft;
+        const double right = trackRight * recordRight;
+        const double scale = std::max(left, right);
+        if (left >= right && right > 1.0e-6) {
+          notePan = static_cast<int>(std::lround(64.0 * right / left));
+        } else if (right > left && left > 1.0e-6) {
+          notePan = 127 - static_cast<int>(std::lround(63.0 * left / right));
+        }
+        if (scale < 1.0) {
+          noteExpression = std::clamp(static_cast<int>(std::lround(note.expression * scale)), 0, 127);
+        }
+        lastRecordPan = note.recordPan;
+      }
+      if (needPanEmit) {
+        emitControl(events, note.tick, 0xAA, codec::akao::Category::Control, "Pan", notePan);
+        lastPanOperand = notePan;
+        ++panEvents;
+      }
       if (note.program != program) {
         emitControl(events, note.tick, 0xA1, codec::akao::Category::Control, "ProgramChange", note.program);
         program = note.program;
         ++programSwitches;
       }
-      if (note.expression != expression) {
-        emitControl(events, note.tick, 0xA8, codec::akao::Category::Control, "Expression", note.expression);
-        expression = note.expression;
+      if (noteExpression != expression) {
+        emitControl(events, note.tick, 0xA8, codec::akao::Category::Control, "Expression", noteExpression);
+        expression = noteExpression;
         ++expressionEvents;
       }
       if (note.reverbSend != reverbSend) {
@@ -1883,6 +2014,161 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
         }
       }
     }
+    // ---- mid-note 0x88 / 0xC0 pitch automation: bends and LFOs the note-key bake cannot carry ---
+    //
+    // THE MEASUREMENT. The 0x88 handler recomputes the track's coarse/fine pitch and the per-frame
+    // engine rewrites every voice owned by the track from `note pitch + track coarse/fine`, so a
+    // 0x88 written while a note is SOUNDING retunes that voice. The PSF-SPU oracle proves it in the
+    // PITCH trajectory: CT 114 "Huh!" keys its voices at tick 12 and six 0x88 writes at ticks 18..48
+    // move them 2,3,6,9,12,15 semitones (the user's "slurs aren't playing - are they slurs or pitch
+    // bends?" - they are pitch bends); FF6 118 "Gau" writes a +/-16-cent triangle while the note
+    // holds (its vibrato); FF6 205 "Slam Shuffle" track 3 glides +/-3 semitones mid-note. The old
+    // import folded every one of these into the key of the NEXT note, so a held note never moved -
+    // the reported defect on four of the eight songs in this round.
+    //
+    // THE CONVERSION. Per lane note, the writes strictly after its own event and inside its gate
+    // form a relative pitch curve against the value that keyed the note. A repeating run (>=3
+    // direction reversals, >=2 cents of swing) becomes the model's vibrato: B5 depth solved through
+    // the Player's own asymmetric law, B4 triangle rate from the measured period (the source writes
+    // once per driver tick, so the period converts through the tempo map), B6 when the run stops.
+    // Everything else becomes 0xA4: a dense stream (writes <=3 ticks apart) is a sampled ramp,
+    // carried as one linear A4 per whole-semitone crossing; a sparse stream is a run of instant
+    // retunes, carried as A4 length 1 at each step. The model's A4 resets at note-on and its
+    // semitone grid is the residual: movement below half a semitone inside one note is counted in
+    // `pitchAutomationQuantisations`, never silently dropped. 0xC0 goes through the same curve
+    // because its handler writes the same per-voice pitch state.
+    if (!plan.pitchAutomation.empty()) {
+      for (const LaneNote& note : lane.notes) {
+        const int noteEnd = note.tick + std::max(note.duration, 1);
+        if (noteEnd <= note.tick + 1) continue;  // no tick inside the gate to place an A4 on
+        std::vector<std::pair<int, double>> points;
+        for (const PitchAutomation& automation : plan.pitchAutomation) {
+          if (automation.seq <= note.seq) continue;
+          if (automation.tick < note.tick) continue;
+          if (automation.tick >= noteEnd) break;
+          const double relative = automation.semitones - note.onsetTuning;
+          if (!points.empty() && points.back().first == automation.tick) {
+            points.back().second = relative;  // two writes on one tick: the later one wins
+          } else {
+            points.emplace_back(automation.tick, relative);
+          }
+        }
+        if (points.empty()) continue;
+        double low = points.front().second;
+        double high = points.front().second;
+        for (const auto& point : points) {
+          low = std::min(low, point.second);
+          high = std::max(high, point.second);
+        }
+        const double swingSemitones = high - low;
+        const int firstTick = points.front().first;
+        const int lastTick = points.back().first;
+        const int spanTicks = std::max(lastTick - firstTick, 1);
+        int reversals = 0;
+        int lastDirection = 0;
+        for (std::size_t p = 1; p < points.size(); ++p) {
+          const double delta = points[p].second - points[p - 1].second;
+          const int direction = (delta > 1.0e-9) - (delta < -1.0e-9);
+          if (direction != 0) {
+            if (lastDirection != 0 && direction != lastDirection) ++reversals;
+            lastDirection = direction;
+          }
+        }
+        // A periodic run is the vibrato case only when it actually repeats (>=1.5 cycles).
+        if (points.size() >= 6 && reversals >= 3 && swingSemitones >= 0.02) {
+          const double cycles = std::max(1.0, static_cast<double>(reversals) / 2.0);
+          const double periodTicks = std::max(1.0, static_cast<double>(spanTicks) / cycles);
+          const double ticksPerSecond = static_cast<double>(bpmAtTick(firstTick)) * 48.0 / 60.0;
+          const double hz = ticksPerSecond / periodTicks;
+          const int depth = modelVibratoDepthForSwing(swingSemitones * 100.0);
+          const int rateCode = lfoRateCodeForHz(hz, kModelTriangleLoopLength);
+          if (depth > 0 && rateCode > 0 && hz > 0.0) {
+            const ModelVibratoSpan span = modelVibratoSpan(depth);
+            if (std::abs((span.positiveCents - span.negativeCents) - swingSemitones * 100.0) > 2.0) {
+              ++vibratoApproximations;
+            }
+            const int delay = std::clamp(firstTick - note.tick, 0, 255);
+            emitBytes(events, note.tick, 0xB5, codec::akao::Category::Control, "VibratoDepth", {depth});
+            emitBytes(events, note.tick, 0xB4, codec::akao::Category::Control, "Vibrato",
+                      {delay, rateCode, kModelTriangleShape});
+            emitBytes(events, std::min(noteEnd, lastTick + 1), 0xB6, codec::akao::Category::Control,
+                      "VibratoOff", {});
+            ++pitchVibratoCommands;
+            continue;
+          }
+        }
+        // A dense stream is a sampled ramp; a sparse one is a run of instant retunes.
+        int densePairs = 0;
+        for (std::size_t p = 1; p < points.size(); ++p) {
+          if (points[p].first - points[p - 1].first <= 3) ++densePairs;
+        }
+        const bool sampled = points.size() >= 3 && densePairs * 2 >= static_cast<int>(points.size() - 1);
+        if (sampled) {
+          // One A4 per whole-semitone crossing, starting at the previous crossing, so the model's
+          // linear ramp connects the crossings instead of stair-stepping a semitone at a time.
+          int emitted = 0;
+          int lastEmitTick = note.tick + 1;
+          double previousValue = 0.0;
+          int previousTick = note.tick;
+          for (const auto& point : points) {
+            const double value = point.second;
+            if (value != previousValue && point.first > previousTick) {
+              const double step = (value - previousValue) / static_cast<double>(point.first - previousTick);
+              const int from = static_cast<int>(std::floor(std::min(previousValue, value))) + 1;
+              const int to = static_cast<int>(std::ceil(std::max(previousValue, value))) - 1;
+              for (int crossing = from; crossing <= to; ++crossing) {
+                const double tick = static_cast<double>(previousTick) +
+                                    (static_cast<double>(crossing) - previousValue) / step;
+                const int at = std::clamp(static_cast<int>(std::lround(tick)), note.tick + 1, noteEnd - 1);
+                const int delta = crossing - emitted;
+                if (delta == 0) continue;
+                int length = std::clamp(at - lastEmitTick, 1, 256);
+                if (at - lastEmitTick > 256) ++pitchAutomationQuantisations;
+                int applied = delta;
+                if (applied < -127 || applied > 127) {
+                  applied = std::clamp(applied, -127, 127);
+                  ++pitchAutomationQuantisations;
+                }
+                emitBytes(events, lastEmitTick, 0xA4, codec::akao::Category::Control, "PitchSlide",
+                          {length, applied & 0xFF});
+                ++pitchBendCommands;
+                emitted = crossing;
+                lastEmitTick = at;
+              }
+            }
+            previousValue = value;
+            previousTick = point.first;
+          }
+          if (std::abs(points.back().second - emitted) > 0.5) ++pitchAutomationQuantisations;
+        } else {
+          int emitted = 0;
+          int lastEmitTick = note.tick;
+          for (const auto& point : points) {
+            const int wanted = static_cast<int>(std::lround(point.second));
+            if (wanted == emitted) continue;
+            const int at = std::max(point.first, lastEmitTick + 1);
+            if (at >= noteEnd) break;
+            int delta = wanted - emitted;
+            if (delta < -127 || delta > 127) {
+              delta = std::clamp(delta, -127, 127);
+              ++pitchAutomationQuantisations;
+            }
+            // LENGTH 1 = instantaneous. The first A4 operand is the glide length in ticks (0 means
+            // 256); the source's 0x88 step is an instant retune, so a 1-tick A4 is the closest the
+            // model can get (the Player turns it into a single PITCH write one modulation frame on).
+            // This was set to 2 for an FF9-export probe (docs/110's "0x00 means 256" makes 1 legal
+            // but the V3 driver's small-length ramp resolves in 240 Hz frames); the app's own Player
+            // is the listening surface, and there the bend must land at the written tick, not glide.
+            emitBytes(events, at, 0xA4, codec::akao::Category::Control, "PitchSlide",
+                      {1, delta & 0xFF});
+            ++pitchBendCommands;
+            emitted += delta;
+            lastEmitTick = at;
+          }
+          if (std::abs(points.back().second - emitted) > 0.5) ++pitchAutomationQuantisations;
+        }
+      }
+    }
     if (!tempoPlaced) {
       events.insert(events.end(), tempoLane.begin(), tempoLane.end());
       tempoPlaced = true;
@@ -1891,35 +2177,62 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
                      [](const codec::akao::Event& a, const codec::akao::Event& b) { return a.tick < b.tick; });
     // Loop marks: C8 at the body's first tick, then 0xCA (infinite) or 0xC9 <count> at the jump.
     // REPLICATED ONTO EVERY LANE of the source track: each lane is a part in its own right, so it
-    // needs its own loop or it would stop where the source repeats. Inserted after the tick sort so
-    // the marks sit at their own ticks in track order (nested loops nest because their ranges do).
+    // needs its own loop or it would stop where the source repeats.
+    //
+    // SAME-TICK ORDER IS THE WHOLE BUG THIS REPLACES. A section can end and the next can begin on the
+    // same tick, so a tick alone cannot order the marks: at Slam Shuffle's tick 582 the jump that
+    // closes the intro loop (`85 00`) executes BEFORE the `91`/`92` definitions that follow it in the
+    // stream. Inserting the start with lower_bound and the close with upper_bound put the close LAST at
+    // that tick, so the Player's LIFO stack closed the WRONG loop: the counted 390..582 intro was left
+    // open and the following loops nested under it, producing the user's "the sequence goes way out of
+    // sync as the sequence is getting jumbled". The order at one tick is therefore: each closer at that
+    // tick (in stream order) first, then each start (in stream order), then the ordinary events. The
+    // stream indexes recorded by resolveLoops are what make that deterministic.
+    std::vector<const LoopPair*> closedPairs;
     for (const LoopPair& pair : plan.loops) {
-      if (pair.endTick < 0 || pair.endTick < pair.startTick) continue;
-      codec::akao::Event start;
-      start.tick = pair.startTick;
-      start.opcode = 0xC8;
-      start.category = codec::akao::Category::Loop;
-      start.mnemonic = "LoopStart";
-      start.operandBytes = 0;
-      auto startAt = std::lower_bound(events.begin(), events.end(), pair.startTick,
-                                      [](const codec::akao::Event& event, int tick) { return event.tick < tick; });
-      events.insert(startAt, start);
+      if (pair.endTick >= 0 && pair.endTick >= pair.startTick) closedPairs.push_back(&pair);
+    }
+    std::stable_sort(closedPairs.begin(), closedPairs.end(),
+                     [](const LoopPair* a, const LoopPair* b) { return a->endSeq > b->endSeq; });
+    for (const LoopPair* pair : closedPairs) {
       codec::akao::Event close;
-      close.tick = pair.endTick;
+      close.tick = pair->endTick;
       close.category = codec::akao::Category::Loop;
-      close.operandBytes = pair.infinite ? 0 : 1;
-      if (pair.infinite) {
+      close.operandBytes = pair->infinite ? 0 : 1;
+      if (pair->infinite) {
         close.opcode = 0xCA;
         close.mnemonic = "LoopAgain";
       } else {
         close.opcode = 0xC9;
         close.mnemonic = "LoopUntil";
-        close.operand = std::clamp(pair.count, 1, 255);
+        close.operand = std::clamp(pair->count, 1, 255);
         close.raw[0] = static_cast<std::uint8_t>(close.operand);
       }
-      auto closeAt = std::upper_bound(events.begin(), events.end(), pair.endTick,
-                                      [](int tick, const codec::akao::Event& event) { return tick < event.tick; });
-      events.insert(closeAt, close);
+      auto at = std::lower_bound(events.begin(), events.end(), close.tick,
+                                 [](const codec::akao::Event& event, int tick) {
+                                   return event.tick < tick;
+                                 });
+      events.insert(at, close);
+    }
+    std::stable_sort(closedPairs.begin(), closedPairs.end(),
+                     [](const LoopPair* a, const LoopPair* b) { return a->startSeq < b->startSeq; });
+    for (const LoopPair* pair : closedPairs) {
+      codec::akao::Event start;
+      start.tick = pair->startTick;
+      start.opcode = 0xC8;
+      start.category = codec::akao::Category::Loop;
+      start.mnemonic = "LoopStart";
+      start.operandBytes = 0;
+      auto at = std::lower_bound(events.begin(), events.end(), start.tick,
+                                 [](const codec::akao::Event& event, int tick) {
+                                   return event.tick < tick;
+                                 });
+      // After the closers (and the earlier starts) at this tick, before the body's first event.
+      while (at != events.end() && at->tick == start.tick &&
+             (at->opcode == 0xC8 || at->opcode == 0xC9 || at->opcode == 0xCA)) {
+        ++at;
+      }
+      events.insert(at, start);
       ++loopStarts;
     }
     // Nested-loop budget: the target's own stack is 4 deep (codec::akao::kLoopStackDepth).
@@ -1967,21 +2280,40 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     modelTrack.voiceKind = codec::akao::VoiceKind::Melodic;
     modelTrack.loops = !plan.loops.empty();
     // `loopPoint`/`loopEnd` are event indexes in an image-less model; the body's first event is the
-    // one after the C8 (the Player resolves loops with `offset >= loopPoint`).
+    // one after the C8 (the Player resolves loops with `offset >= loopPoint`). THE PLAYBACK LOOP IS
+    // THE OUTERMOST INFINITE ONE: a source track often opens with a counted intro loop (Slam Shuffle's
+    // 390..582 plays 3 times) whose C8 is the first in the stream, so taking "first C8 .. last
+    // closer" as the old code did would loop the intro instead of the song. Scan the corrected nested
+    // marks with a stack and keep the CA whose C8 starts earliest (outermost).
     if (!plan.loops.empty()) {
+      std::vector<std::size_t> stack;
+      bool found = false;
+      int bestStartTick = 0;
+      std::size_t bestStart = 0;
+      std::size_t bestEnd = 0;
       for (std::size_t e = 0; e < modelTrack.events.size(); ++e) {
-        if (modelTrack.events[e].opcode == 0xC8) {
-          modelTrack.loopPoint = e + 1 < modelTrack.events.size()
-                                     ? modelTrack.events[e + 1].offset
-                                     : modelTrack.events[e].offset;
-          break;
+        const std::uint8_t op = modelTrack.events[e].opcode;
+        if (op == 0xC8) {
+          stack.push_back(e);
+        } else if ((op == 0xC9 || op == 0xCA) && !stack.empty()) {
+          const std::size_t start = stack.back();
+          stack.pop_back();
+          if (op == 0xCA) {
+            const int startTick = modelTrack.events[start].tick;
+            if (!found || startTick < bestStartTick) {
+              found = true;
+              bestStartTick = startTick;
+              bestStart = start;
+              bestEnd = e;
+            }
+          }
         }
       }
-      for (std::size_t e = modelTrack.events.size(); e-- > 0;) {
-        if (modelTrack.events[e].opcode == 0xC9 || modelTrack.events[e].opcode == 0xCA) {
-          modelTrack.loopEnd = modelTrack.events[e].offset;
-          break;
-        }
+      if (found) {
+        modelTrack.loopPoint = bestStart + 1 < modelTrack.events.size()
+                                   ? modelTrack.events[bestStart + 1].offset
+                                   : modelTrack.events[bestStart].offset;
+        modelTrack.loopEnd = modelTrack.events[bestEnd].offset;
       }
     }
     for (const codec::akao::Event& event : modelTrack.events) {
@@ -1996,6 +2328,73 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
              "lanes on one source track = " + std::to_string(maxLanesOnOneTrack) +
              ", source-level overlap pairs = " + std::to_string(overlaps) +
              ", no model track keeps overlapping notes");
+
+  // ---- the noise-generator track (0x8C explicit-voice trigger) ---------------------------------------
+  //
+  // The source keys the chip's shared noise generator on voice 0 from a note-less setup track: no
+  // SSA, no pitch note, VOLL/VOLR 128, ADSR1 0xBE0F/ADSR2 0 (measured on the oracle). The model needs
+  // a voice to enable noise on, so the trigger becomes a dedicated model track: A3/A8 set the
+  // measured low volume (128/32767 ~= (1/127)*(63/127)), 0xAC writes the chip-wide noise clock from
+  // the 0xA0 operand, C4 sets the voice's NON bit, and one long note holds the slow attack for the
+  // song. It is one note and one track, counted separately from the source census.
+  if (noiseTriggerTick >= 0 && noiseArtIndex >= 0) {
+    int endTick = 0;
+    for (const codec::akao::Track& track : out.sequence.tracks) endTick = std::max(endTick, track.endTick);
+    if (static_cast<int>(out.sequence.tracks.size()) < maxTracks) {
+      std::vector<codec::akao::Event> events;
+      emitControl(events, 0, 0xA3, codec::akao::Category::Control, "Volume", 1);
+      emitControl(events, 0, 0xA8, codec::akao::Category::Control, "Expression", 63);
+      emitControl(events, noiseTriggerTick, 0xA1, codec::akao::Category::Control, "ProgramChange",
+                  noiseArtIndex);
+      emitControl(events, noiseTriggerTick, 0xAC, codec::akao::Category::Control, "NoiseClock",
+                  noiseClockOperand);
+      codec::akao::Event noiseOn;
+      noiseOn.tick = noiseTriggerTick;
+      noiseOn.opcode = 0xC4;
+      noiseOn.category = codec::akao::Category::Control;
+      noiseOn.mnemonic = "NoiseOn";
+      noiseOn.operandBytes = 0;
+      events.push_back(noiseOn);
+      const int duration = std::max(endTick - noiseTriggerTick + 96, 96);
+      codec::akao::Event note;
+      note.tick = noiseTriggerTick;
+      note.opcode = noteOpcodeFor(60, duration);
+      note.category = codec::akao::Category::Note;
+      note.mnemonic = "Note (noise generator)";
+      note.key = 60;
+      note.duration = duration;
+      note.deltaTime = duration;
+      note.operandBytes = 0;
+      events.push_back(note);
+      std::stable_sort(events.begin(), events.end(),
+                       [](const codec::akao::Event& a, const codec::akao::Event& b) {
+                         return a.tick < b.tick;
+                       });
+      codec::akao::Event end;
+      end.tick = events.empty() ? 1 : events.back().tick + 1;
+      end.opcode = 0xA0;
+      end.category = codec::akao::Category::End;
+      end.mnemonic = "End";
+      end.operandBytes = 0;
+      events.push_back(end);
+      for (std::size_t e = 0; e < events.size(); ++e) events[e].offset = static_cast<std::uint32_t>(e);
+      codec::akao::Track noiseTrack;
+      noiseTrack.offset = 0;
+      noiseTrack.events = std::move(events);
+      noiseTrack.endTick = end.tick;
+      noiseTrack.reachedEnd = true;
+      noiseTrack.voiceKind = codec::akao::VoiceKind::Melodic;
+      noiseTrack.loops = false;
+      out.sequence.tracks.push_back(std::move(noiseTrack));
+      ++out.sequence.noteCount;
+      stats.noiseNotes = 1;
+      stats.keptTracks += 1;
+    } else {
+      ++droppedEvents;
+      stats.note("the noise-generator track could not be added: the target's " +
+                 std::to_string(maxTracks) + "-track ceiling is already full");
+    }
+  }
 
   // ---- the sequence header -------------------------------------------------------------------------
   codec::akao::Sequence& sequence = out.sequence;
@@ -2054,6 +2453,13 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
   stats.panEvents = panEvents;
   stats.expressionEvents = expressionEvents;
   stats.reverbEvents = reverbEvents;
+  stats.pitchBendCommands = pitchBendCommands;
+  stats.pitchVibratoCommands = pitchVibratoCommands;
+  stats.pitchAutomationQuantisations = pitchAutomationQuantisations;
+  // The noise clock is chip-wide, so one carried operand represents the layer even when the 0xA0 sat
+  // on a note-less setup track (Slam Shuffle's case); the synthetic track always writes it.
+  stats.noiseClockCommands = noiseTriggerSites > 0 ? std::max(noiseClockCommands, 1) : 0;
+  stats.noiseTriggerCommands = (noiseTriggerSites > 0 && stats.noiseNotes > 0) ? 1 : 0;
   stats.droppedEvents = droppedEvents;
   stats.unknownCommands = unknownWords;
   stats.emittedEvents = 0;
@@ -2127,11 +2533,19 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
              std::to_string(expressionEvents) + " A3=" + std::to_string(volumeEvents) + " AA=" +
              std::to_string(panEvents) + " C2/C3=" + std::to_string(reverbEvents) + " EA=" +
              std::to_string(reverbDepthEvents) + " E8=" + std::to_string(stats.tempoEvents));
-  stats.note("pitch: 0x88 transpose events=" + std::to_string(transposeEvents) + " (baked into note keys), 0xC0 "
+  stats.note("pitch: 0x88 transpose events=" + std::to_string(transposeEvents) +
+             " (per-note state baked into the note key; the writes that land while a note sounds are carried "
+             "separately as A4 steps / B4-B5-B6 vibrato below), 0xC0 "
              "pitch offsets=" + std::to_string(pitchOffsetEvents) + ", notes with sub-semitone tuning residue=" +
              std::to_string(fractionalFineResidue) + ", keys clamped into 0..127=" + std::to_string(clampedKeys) +
              ", notes with an out-of-range record index=" + std::to_string(unmatchedRecordIndexes) +
              " (the model has no per-note tuning lane; docs/102 §3.2 bit split INFERRED, measured reading used)");
+  if (pitchBendCommands + pitchVibratoCommands + pitchAutomationQuantisations > 0) {
+    stats.note("mid-note 0x88/0xC0 pitch automation: " + std::to_string(pitchBendCommands) +
+               " A4 bend step(s) and " + std::to_string(pitchVibratoCommands) + " note(s) carried as B4/B5/B6 "
+               "vibrato; " + std::to_string(pitchAutomationQuantisations) +
+               " sub-semitone step(s) below the model's A4 grid were quantised (counted, not dropped)");
+  }
   stats.note("bank: " + std::to_string(bank.count) + " record(s) -> " + std::to_string(stats.programs) +
              " articulation(s); " + std::to_string(sampleLoops) + " looping sample body/bodies, " +
              std::to_string(sampleOneShots) + " one-shot(s), " + std::to_string(stats.sampleBytes) +
@@ -2143,9 +2557,11 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     }
     stats.note("gain bake: A8 folds the measured note-on law (velocity x (record+2 +1)/128 x bank+0xB/128, "
                "docs/102 §5; docs/104 §4.4), bank +0xB=" + std::to_string(bank.globalVolume) +
-               "; record PAN is approximated: " + std::to_string(offCentreRecords) +
-               " of " + std::to_string(bank.count) +
-               " record(s) are off-centre and 0xAA is track state, so the model cannot express them per note");
+               "; record PAN: " + std::to_string(offCentreRecords) + " of " + std::to_string(bank.count) +
+               " record(s) are off-centre and are carried as a per-note 0xAA (the measured one-sided law: "
+               "record 0x32=50 attenuates one side to 0.797, 0x5E=94 to 0.530, oracle-checked on FF6 "
+               "Techno de Chocobo's maracas and Fanatics' jingles); a 0x84 automation INSIDE such a note "
+               "applies the track pan alone, which is the named residual");
   }
   if (badRecordSamples > 0) {
     stats.note(std::to_string(badRecordSamples) +
@@ -2214,16 +2630,31 @@ Result<PsxImport> importSntp(std::span<const std::uint8_t> imageBytes, std::uint
     stats.note("WARNING: the overlay load address is not one of the two measured SNTp bases; the output is "
                "unlabelled");
   }
-  stats.note("dropped/approximated: 0x8C retrigger=" + std::to_string(retriggerCommands) +
-             " 0xB0-0xB8 packed config=" + std::to_string(packedConfigCommands) + " 0xA0 work-area=" +
-             std::to_string(reverbWorkAreaCommands) + " 0xA1 mix=" + std::to_string(mixCommands) +
-             " 0xA4 reverb delay=" + std::to_string(reverbDelayCommands) + " (total " +
-             std::to_string(droppedEvents) + "); carried: auto-pan=" + std::to_string(stats.autoPanCommands) +
-             " vibrato=" + std::to_string(stats.vibratoCommands) + " tremolo=" +
-             std::to_string(stats.tremoloCommands) + " pitch-slide=" + std::to_string(stats.pitchSlideCommands) +
+  stats.note("dropped/approximated: 0x8C release-mask=" + std::to_string(retriggerCommands) +
+             " 0xB0-0xB8 packed config=" + std::to_string(packedConfigCommands) + " 0xA1 mix=" +
+             std::to_string(mixCommands) + " 0xA4 reverb delay=" + std::to_string(reverbDelayCommands) +
+             " (total " + std::to_string(droppedEvents) + "); carried: auto-pan=" +
+             std::to_string(stats.autoPanCommands) + " vibrato=" + std::to_string(stats.vibratoCommands) +
+             " tremolo=" + std::to_string(stats.tremoloCommands) + " pitch-slide=" +
+             std::to_string(stats.pitchSlideCommands) + " 0x88-mid-note-bends=" +
+             std::to_string(stats.pitchBendCommands) + " 0x88-mid-note-vibrato=" +
+             std::to_string(stats.pitchVibratoCommands) + " noise-clock=" +
+             std::to_string(stats.noiseClockCommands) + " noise-trigger=" +
+             std::to_string(stats.noiseTriggerCommands) +
              "; silent/inert: 0x8B callback=" + std::to_string(silentCallbacks) +
              "; annotations skipped: 0x81 track id=" + std::to_string(trackIdMarkers) + " 0xFF loop marker=" +
              std::to_string(loopBodyMarkers) + " documented no-op opcodes=" + std::to_string(noopCommands));
+  if (stats.noiseTriggerCommands > 0 || stats.noiseClockCommands > 0) {
+    stats.note("noise layer: " + std::to_string(stats.noiseClockCommands) +
+               " 0xA0 noise-clock operand(s) carried as 0xAC (the byte is SPUCNT bits 8..13, the shared "
+               "generator's rate - NOT a reverb work area), " + std::to_string(stats.noiseTriggerCommands) +
+               " 0x8C explicit-voice trigger(s) carried as a synthetic C4 NoiseOn track with the measured "
+               "envelope ADSR1 0xBE0F/ADSR2 0 and the measured volume 128/32767" +
+               (stats.noiseNotes > 0 ? "; the running noise note is not a source note and is counted separately"
+                                     : "; no noise note was added") +
+               "; the released 0x8C release-mask mode (" + std::to_string(noiseReleaseCommands) +
+               " site(s)) stays dropped");
+  }
   stats.note("pitch slide quantisation: the measured quadratic ramp is carried as a per-note key offset "
              "(whole semitones) plus integer-semitone 0xA4 ramp steps, so a note onset is within 0.5 st and "
              "each ramp step within 1 st; slide key clamps=" + std::to_string(slideKeyClamps) +

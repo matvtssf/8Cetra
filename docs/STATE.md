@@ -1145,3 +1145,51 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
   * STILL OPEN on this song: the two 102.63 Hz vibrato sites are quantised to FF7's fastest representable
     form (the driver writes pitch once per frame, so its audible modulation is the frame-rate alias; a
     driver-update-rate-aware LFO is not implemented).
+
+
+2026-10-20 evening PSX SNTp playback-fidelity round (the user's eight-defect list: CT Huh!/Ruined World/People, FF6 Gau/Techno/Slam Shuffle/Fanatics + Tose reverb documentation)
+  * MID-NOTE 0x88 = PITCH BEND (docs/112 §1). The handler retunes every voice the track owns, so a write inside
+    a held note is a bend; the old import baked 0x88 into the NEXT note's key only. Carried now as instant
+    A4 length-1 steps for sparse retunes, an A4 per whole-semitone crossing for sampled ramps, and
+    B4/B5/B6 for periodic runs (>=3 reversals). Measured: Huh! six writes at ticks 18..48 = +2..+15 st
+    (oracle PITCH 2475->5890 = 2.38x); Gau's vibrato triangle +/-16 c; People's tracks 5/7 bends. App-side
+    verification through the debug seam: pitch steps +1,+4,+7,+10,+13 st, no intermediate values (instant).
+    Huh! is a pitch bend, not a slur: SNTp has no slur opcode (docs/110 §4.4 answers the user's question).
+  * RUINED WORLD'S SY77 ATTACK was the PORT'S ENVELOPE, not the ADSR bytes (docs/112 §2): CT's ADSR is the SPU
+    hardware ADSR (copied verbatim); chip::spu::Ramp applied the exponential-attack quartering at reset()
+    instead of only above 0x6000, so ADSR1=0xB9FF took 262,136 samples (5.95 s) where the oracle's ENVX
+    takes ~114,664 (2.60 s). Fixed in chip/spu_adsr.cpp (dynamic quartering in tick()); test_spu_adsr pins
+    the slow pad (114,000..116,000) and the fast cases (5/63 samples).
+  * PER-INSTRUMENT PAN (record +3) measured on the oracle: Techno maracas (94) 388/732 = 0.530, Fanatics
+    jingles (50) 627/788 = 0.796, centre 719/719. Imported as a combined per-note AA + A8 scale.
+  * SLAM SHUFFLE / FANATICS "JUMBLED" = SAME-TICK LOOP-MARK ORDER (docs/112 §5). A track can end a section
+    and begin the next on one tick; 0x85 runs before the following 0x90..0x97. The old lower_bound/upper_bound
+    insertion put closes after starts at that tick, so the Player's LIFO closed the WRONG loop (the counted
+    390..582 intro stayed open). LoopPair now records startSeq/endSeq and the lane assembly inserts all
+    closers (stream order) then all starts; loopPoint/loopEnd are the OUTERMOST infinite pair. Verified by
+    a driver-slot simulation (Slam 499 notes / first 3736 ticks, Fanatics 404 / 1200), the Player's expanded
+    timeline (499 / 403) and the oracle (497 key-ons in 40 s). tests/sntp_import [7] pins the order, the loop
+    point and the counts.
+  * FF9 TARGET: A4 does have a speed operand (length; docs/109 §4) - nothing missing on the input side; the
+    V3 writer's fillTrackGaps advances the byte clock by a note's whole gate, so model automations inside a
+    gate are written after it (export shows no pitch movement; the app Player is correct). Named in docs/112
+    §6 as a separate writer round, not hidden.
+  * NOISE LAYER IMPLEMENTED (docs/112 §7): 0xA0 is the chip-wide NOISE CLOCK (SPUCNT bits 8..13, not a
+    reverb work area), carried as model 0xAC; the 0x8C explicit-voice trigger (Slam Shuffle 8C 0500 at
+    tick 6) now becomes a synthetic noise track - C4 NoiseOn + a long note on a dedicated articulation
+    with the measured envelope ADSR1 0xBE0F / ADSR2 0 / volume A3=1 A8=63. stats.programs still counts the
+    source records (987/762); stats.noiseNotes counts the synthetic note and the corpus test asserts
+    modelNotes == sourceNotes + noiseNotes. Measured: Slam Shuffle model is now 10 tracks / 517 events;
+    the render's 0.2-4 s window has the noise bed's slow attack (RMS 0.000054 -> 0.000333) where it was
+    silent before. The release-mask 0x8C form stays dropped/counted (no corpus user).
+  * TOSE REVERB PRESETS DOCUMENTED (docs/113, documentation only): table 0x8005BF88, stride 0x44, 36
+    presets of 67 bytes, byte-identical in ff6.psflib and ct.psflib; all 36 blocks printed with raw hex
+    and 33 u16 words; measured usage (FF6 presets 12/15; CT 0x61, 15x6, 17/20/22/35 x1); the current
+    reverbTypeForSntpType mapping is named a choice, not a table match; the 0xA3 wrapper's inner copy
+    guard (state 7/8) is marked OPEN.
+  * STILL OPEN: SEQ+VAB instant-bend parity check app-side (Sony importer already emits A4 length 1 +
+    D8 residual); the FF9/V3 writer places mid-note control events after the note's written gate (the
+    app Player is correct; named for its own writer round); the noise track does not restart at a
+    transport loop wrap. Tests: sntp_import 2,731 checks 0 failures (was 2,724; [7] added), test_spu_adsr
+    265,018 checks 0 failures; full ctest and selftests re-run before the commit. Docs: docs/112 and
+    docs/113 new, docs/README and this file updated.

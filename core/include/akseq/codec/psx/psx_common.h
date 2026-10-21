@@ -245,6 +245,20 @@ struct PsxImportStats {
   int vibratoCommands = 0;     // 0xD2/0xD3 vibrato depth + limits (TOSE SNTp)
   int tremoloCommands = 0;     // 0xD4/0xD5 tremolo rate + depth (TOSE SNTp)
   int pitchSlideCommands = 0;  // 0xD6..0xDA pitch-slide start/target/speed (TOSE SNTp)
+  // 0x88 (and 0xC0) writes that land while a note is SOUNDING retune that voice: the driver's
+  // per-frame engine writes `note pitch + track coarse/fine` to every owned voice, so such a write
+  // is a pitch bend / LFO, not per-note tuning. Baked into `A4` steps (bends) or `B4/B5/B6`
+  // (periodic runs); a sub-semitone residual the model cannot express is counted, not dropped.
+  int pitchBendCommands = 0;          // A4 steps carrying mid-note 0x88/0xC0 movement
+  int pitchVibratoCommands = 0;       // notes whose periodic 0x88 run became B4/B5/B6
+  int pitchAutomationQuantisations = 0;  // sub-semitone movement not representable by A4
+  // The TOSE noise layer: an explicit-voice 0x8C trigger on a note-less setup track keys the chip's
+  // noise generator (measured: Slam Shuffle voice 0, NON=1, ADSR1 0xBE0F, VOLL/VOLR 128) and 0xA0 sets
+  // the chip-wide noise clock (SPUCNT bits 8..13). Carried as a synthetic model track using the
+  // Player's own 0xAC NoiseClock / 0xC4 NoiseOn vocabulary.
+  int noiseClockCommands = 0;    // 0xA0 noise-clock operands carried as model 0xAC
+  int noiseTriggerCommands = 0;  // 0x8C explicit-voice triggers carried as a noise note track
+  int noiseNotes = 0;            // synthetic noise notes added to the model (not source notes)
   int droppedEvents = 0;     // recognised but unrepresentable in the FF7 model
   int unknownCommands = 0;   // bytes the decoder could not classify (a hard error in tests)
 

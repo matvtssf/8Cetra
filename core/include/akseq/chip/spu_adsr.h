@@ -115,11 +115,15 @@ inline constexpr std::int32_t kEnvelopeMax = 0x7FFF;
 //     level  = level + step                     applied once per `cycles` samples, saturated 0..7FFF
 //
 // so a larger shift means a finer but more frequent-step ramp and the overall slope stays comparable.
-// For exponential increase, [S1] quadruples `cycles` above 0x6000. Since with a coarse step the
-// interval is already one sample, that quartering is instead applied to the STEP in that case,
-// decided once at reset() rather than compounded per update — compounding it drives the step to zero
-// and stalls the attack part-way up, which an earlier version of this file did and test_spu_adsr now
-// guards against.
+// For exponential increase, [S1] quadruples `cycles` above 0x6000 — the condition is on the level in
+// force WHEN the update is due, so the quartering is applied dynamically in tick(). It used to be
+// baked in at reset() instead (as a quartered step for shift < 10, a quadrupled interval otherwise),
+// which made every exponential attack that starts below 0x6000 run at the slow rate from sample 0.
+// The measured cost: a CT PSX pad (SNTp record ADSR1 = 0xB9FF, shift 14 / step 3 / exponential)
+// reaches the ceiling in 114,664 samples (2.60 s) on the hardware law, and took 262,136 samples
+// (5.95 s) with the reset-time quartering — the user's "sy77 sample's attack is far too slow"
+// (oracle: PSF-SPU-Player ENVX rises from 0 at 0.672 s to the 0x7FFF ceiling at ~3.3 s). The test
+// suite pins both the fast case and the slow-pad case so a regression cannot pass silently.
 struct Ramp {
   std::uint32_t counter = 0;  // samples elapsed in the current update interval
   std::uint32_t cycles = 1;   // samples per update; 0 means "this segment never updates"
