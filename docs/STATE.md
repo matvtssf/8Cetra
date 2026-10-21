@@ -1297,3 +1297,32 @@ be slurs"). Both defects were real and are fixed in `core/src/codec/psx/sony_seq
     so captured frame numbers are per-run and the pulse's captured sequence is evidence, not a bit-exact
     cycle; FF6/FF5 windows were 129.7 s (still sounding); FF5's V3 noise clock is still quantised
     (`$DD -> 0xAC {a & 0x3F}`), the same class of defect for a different driver, recorded not fixed blind.
+
+2026-10-20 Streamed-noise follow-up: the user's correction, implemented (docs/94 section 6D4.6)
+  * THE USER: "you still have not gotten that streaming noise to work. And when I say 'Streaming noise' I do
+    not mean water, I mean a noise sample that is streaming its contents through ARAM." Accepted as the
+    correction: the 12-fixture capture measures `.spc` PLAYBACK (SPC700 only), and a snapshot cannot carry
+    the game side's ARAM streaming -- the static verdicts of 6D4.2 are about the SNAPSHOT, not the game.
+  * WHICH SAMPLE, measured: the AKAO resident SFX noise sample -- 45 BRR bytes = 5 blocks = 80 samples (the
+    user's "79-sample sound"), loop at byte 27, payload sha256 88e538cc12c650ed..., byte-identical in FF6
+    "Strong Wind" slot 4 (the PMON noise modulator), FF5 "Musica Machina" slot 4 and CT "999 Voice of Lavos"
+    slot 4 (the user's channel 5); 9 played-slot rows across the 12 fixtures carry it. The join is that
+    payload sha256, not a slot number.
+  * IMPLEMENTED THE TRADE: `buildStreamedNoiseAnimation` (play/streamed_sample_animation) and the bank
+    builder now recognise the sample by its payload sha256 and attach `AkaoBank::StreamedSample` to its row;
+    the Player replaces ONLY the row's loop region once per emulated frame (60.0988 Hz), so attack/pitch/
+    envelope/pan are untouched. The stream's CHARACTER is the user's own reference `wave/noise2.wav` (0.94 s,
+    44.1 kHz mono, sha256 3a4c2629...), embedded in the generated table as 64 deterministic cuts resampled
+    and PSX-ADPCM-encoded onto the row's exact loop block run; the generator hard-checks the sample's
+    identity/families/loop and the reference's sha256 and refuses a different character. SNES export writes
+    NO animation (the game's own driver/CPU streams; base snapshot bytes stay); PSX export carries the
+    captured STATIC sample; both reports state the trade.
+  * VERIFIED: `tests/streamed_samples.cpp` now 112 checks / 0 failures. Real CT 999 bank carries exactly one
+    streamed animation (the noise row: 80-byte PSX row, 48-byte attack, 32-byte loop run, 64 frames); a
+    real-song A/B (modulator/carrier tracks 2-5) differs in 175,774/176,400 samples with the stream ON vs
+    the static sample, two static renders byte-identical (negative control); tone-vs-reference A/B keeps
+    flatness 0.2205 reference / 0.0193 static / 0.0633 animated. Full build-crash ctest re-run and the
+    package rebuilt/verified below.
+  * HONESTY: the frames are SYNTHESISED from the user's stated reference character, not a byte capture of
+    the driver's stream (a snapshot cannot show that stream); the sample IDENTITY is measured. Recorded in
+    the generated header and the bank report in those words.

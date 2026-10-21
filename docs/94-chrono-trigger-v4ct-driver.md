@@ -804,9 +804,10 @@ Lavos ends inside its window (630 frames, then trailing silence), and the ambien
 
 ### 6D4.2 The measured answer, per song
 
-**No played DIR slot's payload was rewritten in any captured window.** The capture classifies every
-animated span; across all 12 fixtures the decisive list ("played by a sounding voice, changed outside the
-echo ring, not a stale DIR record") is **empty**:
+**No played DIR slot's payload was rewritten in any captured window** -- where "captured" means `.spc`
+PLAYBACK (the SPC700 alone; see 6D4.7 for the streaming a snapshot cannot carry). The capture classifies
+every animated span; across all 12 fixtures the decisive list ("played by a sounding voice, changed outside
+the echo ring, not a stale DIR record") is **empty**:
 
 | fixture | window | played slots (all STATIC) | the "pitched noise" channel |
 |---|---|---|---|
@@ -912,14 +913,16 @@ snapshot keeps the base's SRCN 4 sample bytes and directory entry verbatim.
 
 ### 6D4.5 Honest limits
 
-* **No shipped song attaches an animation.** The capture found none, so the generic animator is exercised by
-  the tests and by the captured resident-pulse states rather than by a real streamed SAMPLE. If a later
-  capture finds one, the generator refuses to bake it until it is wired - deliberately loud rather than
+* **The snapshot capture found no PLAYED stream.** The generic capture animator is exercised by the
+  captured resident-pulse states rather than by a shipped song's played sample; what a shipped song DOES
+  carry is the streamed-noise instrument of 6D4.7, which is SYNTHESISED from the user's reference audio
+  because a snapshot cannot carry the game side's stream. If a later capture ever finds a played stream in
+  snapshot playback, the generator refuses to bake it until it is wired - deliberately loud rather than
   silently approximate.
-* **The Player A/B is synthetic for the audio character.** The capture is the evidence that no shipped song
-  streams; the user's reference noise is the character the animator must produce, and the A/B proves the
-  mechanism reaches the chip and changes the timbre. It does not claim any shipped song sounds different
-  because of it (none does today).
+* **The tone-vs-noise A/B is synthetic for the character statistic.** The user's reference noise is the
+  character the animator must produce, and that A/B proves the mechanism reaches the chip and changes the
+  timbre; 6D4.7's real-fixture A/B proves the shipped CT song's render changes with the stream, but neither
+  claims to reproduce the game's exact streamed bytes.
 * **The replay is not frame-locked.** A two-run probe with an identical read pattern matched 89 of 261 voice
   rows at the same `frame_count` (DIR page 261/261): the emulator's sub-frame phase between the SNES frame
   boundary and the SPC700's writes is not reproduced between runs. Survey frame numbers therefore cannot be
@@ -931,6 +934,53 @@ snapshot keeps the base's SRCN 4 sample bytes and directory entry verbatim.
 * **The FF5 (V3) noise clock is still quantised** (`$DD -> 0xAC {a & 0x3F}` in the V3 converter, and the FF5
   writer maps a flagged operand back to a PSX clock), the same class of defect the CT/Player fix in 6D2
   addressed but for a different driver; it needs its own measurement of `$DD`'s operand and round trip.
+
+### 6D4.6 The streamed noise instrument: the user's correction, and the trade implemented (2026-10-20)
+
+The user, after the first report of 6D4: *"you still have not gotten that streaming noise to work. And when
+I say 'Streaming noise' I do not mean water, I mean a noise sample that is streaming its contents through
+ARAM."* That correction matters and is accepted: the capture above measures `.spc` PLAYBACK, and an `.spc` is
+APU state only -- the game side that feeds new contents into the APU's ARAM is **upstream of the snapshot**,
+so no snapshot capture can see it and an SPC-only emulator cannot reproduce it. The static verdicts of 6D4.2
+are therefore verdicts about the SNAPSHOT, and this section is the streaming the snapshot cannot carry.
+
+**WHICH SAMPLE.** The sound the user calls the "79 sample sound" is the AKAO drivers' RESIDENT SFX noise
+sample: **45 BRR bytes = 5 blocks = 80 samples**, loop at byte 27, byte-identical in every captured driver
+family (payload sha256 `88e538cc12c650ed...`) -- measured in FF6 `Strong Wind` slot 4 (the PMON noise
+modulator), FF5 `Musica Machina` slot 4, and CT `999 Voice of Lavos` slot 4 (the voice the user calls channel
+5). Across the 12 captured fixtures it appears in 9 played-slot rows. The capture table records its identity
+by that payload sha256, so the join is the sample's own bytes, not a slot number.
+
+**THE TRADE, IMPLEMENTED.**
+* **Player (the driver's own side, done by us because our player has no SNES CPU).** The bank builder
+  recognises the sample by its payload sha256 and attaches `AkaoBank::StreamedSample` to that row:
+  `Player::applyStreamedSampleFrame` replaces ONLY the row's loop region once per emulated frame
+  (60.0988 Hz, the same cadence the captured PWM pulse writes at), so the attack bytes, pitch, envelope and
+  pan are untouched and nothing retriggers. The stream's CHARACTER is taken from the user's own reference
+  recording `wave/noise2.wav` (0.94 s, 44.1 kHz mono, sha256 `3a4c2629...`), embedded in
+  `codec/snes/streamed_samples_generated.h`; the 64 frames are deterministic cuts of it, resampled and
+  PSX-ADPCM-encoded onto the row's exact loop block run. `tools/make_streamed_sample_table.py` hard-checks
+  the sample's sha256/loop offset/byte count, its presence in all three driver families, and the reference
+  recording's sha256, and refuses to bake a different character.
+* **SNES export.** Nothing is written as animation: the target runs the game's own unmodified driver (and
+  CPU), so the base snapshot's sample bytes stay exactly as captured -- the driver performs the stream in
+  real time on hardware.
+* **PlayStation export.** No in-sample animator exists there, so the exported bank carries the captured
+  STATIC sample (the articulation's own bytes); the trade is stated in the export report for both targets
+  (`streamedSampleExportReport`).
+* **Honesty of the data.** The frames are synthesised from the user's stated reference character, not
+  captured from the driver's stream -- the generated header and the bank report say so in one sentence. The
+  sample IDENTITY is measured; the stream's CHARACTER is the user's definition; nothing pretends to be a
+  byte capture of the game's stream.
+
+**VERIFIED.** `tests/streamed_samples.cpp` now covers both halves: **112 checks, 0 failures**. The real CT
+`999 Voice of Lavos` bank carries exactly one streamed animation, writing the resident noise sample's own
+loop (80-byte PSX row, 48-byte attack, loop region 32 bytes, 64 frames at 60.0988 Hz); a render of the real
+song's modulator/carrier tracks with the stream ON vs the static sample differs in **175,774 of 176,400
+samples**, while two static renders are byte-identical (negative control); the tone-vs-reference A/B keeps
+its measured statistics (spectral flatness reference 0.2205, static 0.0193, animated 0.0633 -- moving toward
+the reference). The export checks keep their shape: SNES export keeps the base's sample bytes, and the PSX report
+states the static representative.
 
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 

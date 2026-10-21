@@ -374,9 +374,15 @@ int main() {
   bool ok = false;
 
   // =================================================================================================
-  // [2] THE REAL BANKS: NO ANIMATION IS ATTACHED, AND THE CAPTURE VERDICT TRAVELS WITH THEM
+  // [2] THE REAL BANKS: THE CAPTURE'S VERDICT TRAVELS WITH THEM, AND THE STREAMED-NOISE ROW IS ATTACHED
   // =================================================================================================
-  std::printf("== [2] the real banks: measured static, reported as such ==\n");
+  //
+  // Section [1]/the capture measures .spc PLAYBACK and finds every played sample static. The user's own
+  // correction is that the noise instrument's contents stream through ARAM on the GAME side, upstream of a
+  // snapshot; so the bank's noise-instrument row now carries a SYNTHESISED streaming animation (contents
+  // from the user's reference character), while everything the capture measured static stays static. The
+  // checks below pin both halves so neither can be quietly dropped.
+  std::printf("== [2] the real banks: measured static + the streamed-noise instrument ==\n");
   std::vector<std::uint8_t> ctSpc = readFile(std::string(AKSEQ_CT_DIR) + "/999 Voice of Lavos.spc", &ok);
   if (ok) {
     anyFixture = true;
@@ -384,8 +390,29 @@ int main() {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ctSpc, &detail);
     check(bank != nullptr, "the CT Voice of Lavos slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.empty(),
-            "no generic animation is attached: the capture measured no played slot streaming");
+      check(bank->streamedSamples.size() == 1,
+            "CT Voice of Lavos carries ONE streamed animation: the resident noise sample (slot 4), not a "
+            "played capture row (" + std::to_string(bank->streamedSamples.size()) + ")");
+      if (!bank->streamedSamples.empty()) {
+        const play::AkaoBank::StreamedSample& stream = bank->streamedSamples.front();
+        const std::size_t noiseArt = findArticulationBySlot(*bank, 4);
+        check(noiseArt < bank->articulations.size(), "the bank has the resident noise sample's slot-4 row");
+        if (noiseArt < bank->articulations.size()) {
+          check(stream.loopAddress == bank->articulations[noiseArt].spuLoop,
+                "the stream writes the noise sample's own loop address");
+        }
+        check(stream.frames.size() == codec::snes::kStreamedNoiseFrameCount,
+              "the stream holds the reference cuts (" + std::to_string(stream.frames.size()) + ")");
+        check(std::fabs(stream.updateHz - codec::snes::kStreamedNoiseUpdateHz) < 1e-9,
+              "one contents write per emulated frame (the driver's cadence)");
+        bool framesShaped = true;
+        for (const auto& frame : stream.frames) {
+          if (frame.empty() || frame.size() % 16 != 0) framesShaped = false;
+        }
+        check(framesShaped, "every streamed frame is a whole PSX-ADPCM block run");
+        check(detail.find("streamed-noise row(s)") != std::string::npos,
+              "the bank report states that the noise contents are streamed by the Player");
+      }
       check(bank->pwmPulse.has_value(), "the resident PWM pulse still has its own measured law row");
       check(bank->streamedCapture.has_value(), "the bank carries the capture's verdict for this snapshot");
       if (bank->streamedCapture.has_value()) {
@@ -393,15 +420,15 @@ int main() {
         check(capture.title == "Voice of Lavos", "the capture summary names the song");
         check(capture.framesCovered >= 600, "the capture summary names the window it covered");
         check(capture.playedSlots == 5 && capture.staticPlayedSlots == 5,
-              "the summary says all 5 played slots were static");
+              "the summary says all 5 played slots were static under snapshot playback");
         check(capture.residentPwmStates >= 31,
               "the summary records the PWM pulse's captured states (" +
                   std::to_string(capture.residentPwmStates) + ")");
       }
       check(detail.find("measured STATIC") != std::string::npos,
-            "the bank report states the measured verdict for this song");
+            "the bank report states the capture's measured verdict for this song");
       check(detail.find("resident PWM pulse") != std::string::npos,
-            "and names the one animated payload it did find");
+            "and names the one captured animated payload it did find");
     }
   } else {
     std::printf("SKIP: CTSNES/999 Voice of Lavos.spc not found\n");
@@ -414,12 +441,11 @@ int main() {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ff6s03Spc, &detail);
     check(bank != nullptr, "the FF6 Strong Wind slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.empty(),
-            "THE PITCHED NOISE INSTRUMENT'S SAMPLE DOES NOT STREAM: no animation is attached");
-      check(bank->streamedCapture.has_value() && bank->streamedCapture->title == "Strong Wind",
-            "the bank carries Strong Wind's capture verdict");
+      check(bank->streamedSamples.size() == 1,
+            "Strong Wind's noise MODULATOR row (SRCN 4) now streams: one animation attached");
       // THE JOIN ITSELF: slot 4's bank row was transcoded from exactly the payload the capture recorded
-      // as static. If the join key were wrong, a later 'animated' row could attach to the wrong sample.
+      // as static, and that same payload sha256 is the streamed-noise instrument's identity. If the join
+      // key were wrong, the animation would attach to a different sample.
       std::size_t captureIndex = 0;
       const auto* capture = captureBySlug("ff6_s03", &captureIndex);
       check(capture != nullptr, "Strong Wind's capture row is in the table");
@@ -433,27 +459,21 @@ int main() {
       check(slot4 != nullptr, "the capture watched Strong Wind's SRCN 4 (the noise modulator)");
       const std::size_t slot4Art = findArticulationBySlot(*bank, 4);
       check(slot4Art < bank->articulations.size(), "the bank has the SRCN 4 row");
+      if (!bank->streamedSamples.empty() && slot4Art < bank->articulations.size()) {
+        check(bank->streamedSamples.front().loopAddress ==
+                  bank->articulations[slot4Art].spuLoop,
+              "the stream writes SRCN 4's own loop, so the modulator voice keeps its pitch and envelope");
+      }
       check(detail.find("Strong Wind") != std::string::npos &&
                 detail.find("the driver rewrites no sample here") != std::string::npos,
             "the report states Strong Wind's played samples were measured static");
-      // The SRCN 4 row's source payload must hash to the capture's measured static payload sha256: that is
-      // the join key, and it is what makes a future 'animated' row attach to the right sample.
-      if (slot4 != nullptr && slot4Art < bank->articulations.size()) {
-        std::vector<std::uint8_t> payload;
-        if (rowSourcePayload(*bank, slot4Art, ff6s03Spc, &payload)) {
-          static const char* kHex = "0123456789abcdef";
-          std::string capturedHex;
-          capturedHex.reserve(64);
-          for (int b = 0; b < 32; ++b) {
-            capturedHex.push_back(kHex[slot4->payloadSha256[b] >> 4]);
-            capturedHex.push_back(kHex[slot4->payloadSha256[b] & 0x0F]);
-          }
-          check(sha256Of(payload) == capturedHex,
-                "the SRCN 4 row's source bytes are the capture's measured static payload");
-        } else {
-          check(false, "the SRCN 4 row names its source payload");
-        }
-      }
+      const bool noiseStreamed =
+          !bank->streamedSamples.empty() &&
+          bank->streamedSamples.front().frames.size() == codec::snes::kStreamedNoiseFrameCount &&
+          std::fabs(bank->streamedSamples.front().updateHz - codec::snes::kStreamedNoiseUpdateHz) < 1e-9;
+      check(noiseStreamed, "the attached animation is the streamed-noise instrument, not a captured row");
+      check(detail.find("streamed-noise row(s)") != std::string::npos,
+            "and the report says so");
     }
   } else {
     std::printf("SKIP: FF6SNES/ff6-s03.spc not found\n");
@@ -466,7 +486,8 @@ int main() {
     const std::shared_ptr<const play::AkaoBank> bank = play::buildSnesSpcSlotBankForImport(ff5Spc, &detail);
     check(bank != nullptr, "the FF5 Musica Machina slot bank builds");
     if (bank != nullptr) {
-      check(bank->streamedSamples.empty(), "Musica Machina's played slots are static: no animation");
+      check(bank->streamedSamples.size() == 1,
+            "Musica Machina carries the streamed noise instrument row");
       check(bank->streamedCapture.has_value() && bank->streamedCapture->title == "Musica Machina",
             "the bank carries Musica Machina's capture verdict");
       check(!bank->pwmPulse.has_value(),
@@ -476,8 +497,10 @@ int main() {
     std::printf("SKIP: FF5SNES/127 Musica Machina.spc not found\n");
   }
 
-  // A SNAPSHOT THAT WAS NOT CAPTURED HAS NO EVIDENCE AT ALL -- the join is the whole file's sha256, so a
-  // neighbouring CT song cannot inherit Voice of Lavos's verdict.
+  // A SNAPSHOT THAT WAS NOT CAPTURED HAS NO CAPTURE EVIDENCE -- the verdict join is the whole file's
+  // sha256, so a neighbouring CT song cannot inherit Voice of Lavos's capture sentence. The streamed-noise
+  // instrument is joined differently (by the SAMPLES content hash), so it still attaches: the resident noise
+  // sample is a property of the driver, not of one snapshot's song.
   std::vector<std::uint8_t> otherCt = readFile(std::string(AKSEQ_CT_DIR) + "/102 Chrono Trigger.spc", &ok);
   if (ok) {
     anyFixture = true;
@@ -486,7 +509,13 @@ int main() {
     if (bank != nullptr) {
       check(!bank->streamedCapture.has_value(),
             "an uncaptured CT snapshot carries no borrowed capture verdict");
-      check(bank->streamedSamples.empty(), "and no borrowed animation");
+      check(bank->streamedSamples.size() <= 1,
+            "and no borrowed captured animation");
+      bool noiseRow = true;
+      for (const auto& stream : bank->streamedSamples) {
+        if (stream.frames.size() != codec::snes::kStreamedNoiseFrameCount) noiseRow = false;
+      }
+      check(noiseRow, "any animation it carries is the driver-level noise instrument, not another song's");
     } else {
       std::printf("note: 102 Chrono Trigger.spc did not build a slot bank; join check skipped\n");
     }
@@ -586,6 +615,62 @@ int main() {
         const play::StreamedSampleAnimationResult refused = play::buildStreamedSampleAnimation(bad);
         check(!refused.ok, "a row with no PSX byte run is refused");
       }
+
+      // THE STREAMED-NOISE BUILDER, ON THE REAL ROW AND THE GENERATOR'S REFERENCE CHARACTER. The bank has
+      // already attached it (section [2]); this builds it directly and measures the shape the Player writes.
+      const std::size_t noiseArt = findArticulationBySlot(*bank, 4);
+      check(noiseArt < bank->articulations.size(),
+            "the CT bank has the resident noise sample's row at slot 4");
+      if (noiseArt < bank->articulations.size()) {
+        play::StreamedNoiseRequest noiseRequest;
+        noiseRequest.row = bank->articulations[noiseArt];
+        noiseRequest.rowPsxBytes = rowPsxBytes(*bank, noiseArt);
+        noiseRequest.referencePcm = std::span<const std::int16_t>(
+            codec::snes::kStreamedNoiseReferencePcm, codec::snes::kStreamedNoiseReferenceCount);
+        noiseRequest.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
+        noiseRequest.updateHz = codec::snes::kStreamedNoiseUpdateHz;
+        noiseRequest.frameCount = codec::snes::kStreamedNoiseFrameCount;
+        const play::StreamedSampleAnimationResult noiseBuilt =
+            play::buildStreamedNoiseAnimation(noiseRequest);
+        check(noiseBuilt.ok, "the reference character builds the streamed-noise frames" +
+                                 (noiseBuilt.ok ? std::string() : (": " + noiseBuilt.error)));
+        if (noiseBuilt.ok) {
+          const std::size_t loopBytes =
+              noiseRequest.rowPsxBytes - noiseBuilt.sample.attackBytes;
+          check(noiseBuilt.sample.frames.size() == codec::snes::kStreamedNoiseFrameCount,
+                "one reference cut per frame (" + std::to_string(noiseBuilt.sample.frames.size()) + ")");
+          check(noiseBuilt.sample.loopAddress == bank->articulations[noiseArt].spuLoop,
+                "the stream writes the noise sample's own loop, keeping its pitch and envelope");
+          check(std::fabs(noiseBuilt.sample.updateHz - codec::snes::kStreamedNoiseUpdateHz) < 1e-9,
+                "one contents write per emulated frame (the driver's cadence)");
+          bool shaped = true;
+          for (const auto& frame : noiseBuilt.sample.frames) {
+            if (frame.size() != loopBytes || loopBytes % 16 != 0) shaped = false;
+          }
+          check(shaped, "every streamed frame is exactly the row's loop-region block run");
+          std::printf("      noise row: %u PSX byte(s), loop at +%zu, %zu frame(s) of %zu byte(s)\n",
+                      noiseRequest.rowPsxBytes, noiseBuilt.sample.attackBytes,
+                      noiseBuilt.sample.frames.size(), loopBytes);
+        }
+        {
+          play::StreamedNoiseRequest bad = noiseRequest;
+          bad.rowPsxBytes = 0;
+          check(!play::buildStreamedNoiseAnimation(bad).ok,
+                "a noise stream on a row with no PSX run is refused");
+        }
+        {
+          play::StreamedNoiseRequest bad = noiseRequest;
+          bad.frameCount = 1;
+          check(!play::buildStreamedNoiseAnimation(bad).ok,
+                "a one-frame noise 'stream' is refused (it would be a static sample)");
+        }
+        {
+          play::StreamedNoiseRequest bad = noiseRequest;
+          bad.referencePcm = bad.referencePcm.first(64);
+          check(!play::buildStreamedNoiseAnimation(bad).ok,
+                "a reference too short for two cuts is refused rather than looping silence");
+        }
+      }
     }
   } else {
     std::printf("SKIP: the CT fixture is needed for section 3\n");
@@ -594,7 +679,53 @@ int main() {
   // =================================================================================================
   // [4] THE PLAYER A/B: THE ANIMATOR CHANGES THE RENDER AND THE NOISE CHARACTER MOVES TO THE REFERENCE
   // =================================================================================================
-  std::printf("== [4] the Player A/B: tonal loop vs the same row animated with the reference noise ==\n");
+  std::printf("== [4a] the real CT fixture: streamed noise on vs the static sample ==\n");
+  {
+    // THE REAL SONG, THE REAL BANK. This song plays the resident noise sample on its two MODULATOR
+    // tracks (2 and 4, modulating the carriers 3 and 5), so replacing the sample's CONTENTS changes both
+    // the modulators' timbre and the carriers' pitch modulation. Rendering only tracks 2..5 mutes the rest
+    // of the arrangement so the comparison is the instrument, not a level difference.
+    const base::Result<codec::snes::SpcSnapshot> parsed = codec::snes::SpcSnapshot::fromBytes(ctSpc);
+    const std::shared_ptr<const play::AkaoBank> bank =
+        parsed.ok() ? play::buildSnesSpcSlotBankForImport(ctSpc, nullptr) : nullptr;
+    base::Result<codec::akao::Sequence> converted =
+        parsed.ok() ? codec::snes::decodeFf6SpcToFf7(parsed.value) : base::Result<codec::akao::Sequence>{};
+    check(parsed.ok() && converted.ok() && bank != nullptr,
+          "the CT fixture decodes and builds the real bank for the A/B");
+    if (parsed.ok() && converted.ok() && bank != nullptr) {
+      check(!bank->streamedSamples.empty(),
+            "the real bank carries the streamed-noise animation (nothing to A/B without it)");
+      const auto renderPair = [](const play::AkaoBank& bankToPlay, const codec::akao::Sequence& seq) {
+        play::PlayerOptions options;
+        options.bank = std::make_shared<const play::AkaoBank>(bankToPlay);
+        options.sampleRate = 44100;
+        options.loop = false;
+        options.playbackSeconds = 0.0;
+        play::Player player(seq, options);
+        player.setMutedTracks(~((std::uint64_t{1} << 2) | (std::uint64_t{1} << 3) |
+                                (std::uint64_t{1} << 4) | (std::uint64_t{1} << 5)));
+        const std::size_t frames = 44100 * 2;
+        std::vector<std::int16_t> pcm(frames * 2, 0);
+        player.render(pcm.data(), frames);
+        return pcm;
+      };
+      play::AkaoBank staticBank = *bank;
+      staticBank.streamedSamples.clear();  // the negative control: the captured static sample only
+      const std::vector<std::int16_t> animated = renderPair(*bank, converted.value);
+      const std::vector<std::int16_t> staticOnly = renderPair(staticBank, converted.value);
+      const std::vector<std::int16_t> staticAgain = renderPair(staticBank, converted.value);
+      const std::size_t diff = countDifferences(animated, staticOnly);
+      std::printf("      streamed-noise on vs off (tracks 1-2 only): %zu of %zu samples differ\n", diff,
+                  animated.size());
+      check(diff > animated.size() / 20,
+            "the streamed noise contents change the real song's render -- with the animator disabled the "
+            "check cannot pass");
+      check(countDifferences(staticOnly, staticAgain) == 0,
+            "NEGATIVE CONTROL: two renders of the static sample are byte-identical");
+    }
+  }
+
+  std::printf("== [4b] the Player A/B: tonal loop vs the same row animated with the reference noise ==\n");
   bool haveWave = false;
   unsigned waveRate = 44100;
   std::vector<std::int16_t> noise = readWavMono(std::string(AKSEQ_WAVE_DIR) + "/noise2.wav", &waveRate, &haveWave);

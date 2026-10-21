@@ -1477,6 +1477,61 @@ std::shared_ptr<const AkaoBank> buildSnesSpcSlotBankForImport(std::span<const st
     if (!refusal.empty()) streamedNote += "; a captured streamed row was REFUSED: " + refusal;
   }
 
+  // ---- THE STREAMED NOISE INSTRUMENT: the driver's own side of the trade, done by the Player -----------
+  //
+  // The user: "you still have not gotten that streaming noise to work. And when I say 'Streaming noise' I do
+  // not mean water, I mean a noise sample that is streaming its contents through ARAM." The per-frame
+  // capture of .spc playback measures this sample STATIC, because a snapshot carries APU state and a
+  // snapshot player runs only the SPC700 -- the game side that streams new contents into ARAM is upstream of
+  // the snapshot. Our Player therefore performs that side of the trade itself: the sample's contents are
+  // replaced every emulated frame from the user's reference recording, while the bank's own sample bytes
+  // (the captured static sample) stay untouched for the exports. The join is the payload sha256, so the
+  // instrument is recognised in every game whose snapshot carries the same resident sample.
+  std::size_t streamedNoiseRows = 0;
+  for (std::size_t r = 0; r < streamedCandidateRows.size() && r < bank.articulations.size(); ++r) {
+    const AkaoArticulation& art = bank.articulations[r];
+    if (art.sourceBrrBytes == 0 || art.sourceBrrOffset + art.sourceBrrBytes > spc.size()) continue;
+    const std::span<const std::uint8_t> payload = spc.subspan(art.sourceBrrOffset, art.sourceBrrBytes);
+    base::Sha256 payloadHash;
+    payloadHash.update(payload);
+    const std::array<std::uint8_t, 32> digest = payloadHash.finish();
+    bool isNoiseInstrument = false;
+    for (std::size_t i = 0; i < codec::snes::kStreamedNoiseInstrumentCount; ++i) {
+      const codec::snes::StreamedNoiseInstrumentRow& instrument = codec::snes::kStreamedNoiseInstruments[i];
+      if (instrument.payloadSha256 != nullptr &&
+          std::memcmp(digest.data(), instrument.payloadSha256, digest.size()) == 0) {
+        isNoiseInstrument = true;
+        break;
+      }
+    }
+    if (!isNoiseInstrument) continue;
+    StreamedNoiseRequest request;
+    request.row = art;
+    request.rowPsxBytes = streamedCandidateRows[r].psxBytes;
+    request.referencePcm = std::span<const std::int16_t>(codec::snes::kStreamedNoiseReferencePcm,
+                                                         codec::snes::kStreamedNoiseReferenceCount);
+    request.referenceRateHz = codec::snes::kStreamedNoiseReferenceRateHz;
+    request.updateHz = codec::snes::kStreamedNoiseUpdateHz;
+    request.frameCount = codec::snes::kStreamedNoiseFrameCount;
+    StreamedSampleAnimationResult animation = buildStreamedNoiseAnimation(request);
+    if (!animation.ok) {
+      streamedNote += "; a streamed-noise row was REFUSED: " + animation.error;
+      continue;
+    }
+    bank.streamedSamples.push_back(std::move(animation.sample));
+    ++streamedNoiseRows;
+  }
+  if (streamedNoiseRows > 0) {
+    char note[420];
+    std::snprintf(note, sizeof note,
+                  "; %zu streamed-noise row(s): the resident SFX noise sample's CONTENTS are streamed into "
+                  "sound RAM by the Player at the driver's own per-frame cadence, from the user's reference "
+                  "character (the capture cannot carry that stream -- it is upstream of the snapshot); the "
+                  "bank's own bytes stay the captured static sample, which is what an export carries",
+                  streamedNoiseRows);
+    streamedNote += note;
+  }
+
   if (detail != nullptr) {
     char line[2400];
     // THE ENVELOPE SENTENCE, REWRITTEN FOR THE VARIANT. It used to say "the ADSR envelope is still the AKAO

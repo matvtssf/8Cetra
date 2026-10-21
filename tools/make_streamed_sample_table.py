@@ -102,9 +102,40 @@ PWM_MIN_ONE_FRAME_FRACTION = 0.9
 MIN_SAMPLES = 100
 MIN_EMULATED_SECONDS = 9.0
 
-# How many rows of each kind the table is expected to carry. Kind 1 (a streamed SAMPLE payload) is zero in
-# this corpus, and that count is part of the contract: a capture that finds one must be wired into the
-# Player/bank/export path deliberately, not silently baked.
+# ---------------------------------------------------------------------------------------------------
+# THE STREAMED NOISE INSTRUMENT -- the user's correction, and the ONE thing a snapshot cannot show.
+#
+# The user, after the first report of this table: "you still have not gotten that streaming noise to
+# work. And when I say 'Streaming noise' I do not mean water, I mean a noise sample that is streaming its
+# contents through ARAM." The capture above measures .spc PLAYBACK (SPC700 only) and finds the resident
+# sample static -- but the streaming the user hears is upstream of the snapshot: the game's CPU feeds new
+# contents into the APU's ARAM, which an .spc file cannot carry and an SPC-only emulator cannot reproduce.
+# The sample the user calls "79 sample sound" is AKAO's resident SFX noise sample: 45 BRR bytes = 5 blocks =
+# 80 samples, loop at byte 27 (block 3), and the SAME payload bytes (sha256 below) in every AKAO V3/V4
+# driver's resident bank -- measured in FF6 "Strong Wind" (slot 4, the PMON noise modulator), FF5 "Musica
+# Machina" (slot 4) and CT "999 Voice of Lavos" (slot 4, the voice the user called channel 5).
+#
+# THE FAIR TRADE, implemented from here: our Player STREAMS the sample's contents in real time (the driver
+# side of the trade, done by us because our player has no SNES CPU), while an exported SNES snapshot keeps
+# the game's own driver bytes and a PlayStation target carries the captured STATIC sample. The stream's
+# contents cannot be captured from a snapshot, so their CHARACTER is taken from the user's own reference
+# audio (`wave/noise2.wav`: 0.94 s, 44.1 kHz mono aperiodic noise) -- that is the character the instrument
+# must have, and the reference's sha256 is recorded here so the anchor is not a claim but a file identity.
+# Every frame is cut from that recording at a deterministic offset, so the stream does not repeat in
+# capture order and the bank build is reproducible.
+NOISE_INSTRUMENT_SHA256 = "88e538cc12c650ed0e1f64f0a820d5a7983019337c9587962661bf704b89215d"
+NOISE_INSTRUMENT_BYTES = 45           # 5 BRR blocks = 80 samples
+NOISE_INSTRUMENT_LOOP_BYTES = 27      # the directory's loop minus start (block 3)
+NOISE_INSTRUMENT_MIN_ROWS = 3         # at least FF6-S03, FF5 Musica Machina and CT 999 must carry it
+REFERENCE_WAV = os.path.join("wave", "noise2.wav")
+REFERENCE_SHA256 = "3a4c26292c0432a239f650a599d2e1c3e11ddfaf9dc3eff2255c0158af37c1ce"
+REFERENCE_RATE_HZ = 44100.0
+STREAM_UPDATE_HZ = 60.0988            # the driver's own rewrite cadence (one write per emulated frame)
+STREAM_FRAME_COUNT = 64               # deterministic cuts from the reference; changed only with the C++ side
+
+# How many rows of each kind the table is expected to carry. Kind 1 (a captured streamed SAMPLE payload) is
+# zero in this corpus; the noise instrument above is not a CAPTURED stream (a snapshot cannot carry one), so
+# it has its own table and count.
 EXPECTED_STREAMED_SAMPLE_ROWS = 0
 
 
@@ -177,6 +208,40 @@ def byte_array(values, indent):
 def load_json(path):
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def read_wav_mono16(path):
+    """(sampleRate, [int16]) for a mono/stereo 16-bit PCM WAV; fails loudly otherwise."""
+    import struct
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if len(data) < 44 or data[0:4] != b"RIFF" or data[8:12] != b"WAVE":
+        fail("%s is not a RIFF/WAVE file" % path)
+    at = 12
+    channels = 1
+    rate = 44100
+    bits = 16
+    while at + 8 <= len(data):
+        cid = data[at:at + 4]
+        size = struct.unpack("<I", data[at + 4:at + 8])[0]
+        if cid == b"fmt " and at + 24 <= len(data):
+            channels = struct.unpack("<H", data[at + 10:at + 12])[0]
+            rate = struct.unpack("<I", data[at + 12:at + 16])[0]
+            bits = struct.unpack("<H", data[at + 22:at + 24])[0]
+        elif cid == b"data":
+            if bits != 16 or channels < 1:
+                fail("%s is %d-bit / %d-channel; 16-bit PCM is required" % (path, bits, channels))
+            frames = min(size // (2 * channels), (len(data) - (at + 8)) // (2 * channels))
+            mono = []
+            for f in range(frames):
+                total = 0
+                for c in range(channels):
+                    off = at + 8 + (f * channels + c) * 2
+                    total += struct.unpack("<h", data[off:off + 2])[0]
+                mono.append(total // channels)
+            return rate, mono
+        at += 8 + size + (size & 1)
+    fail("%s has no data chunk" % path)
 
 
 def main(argv):
@@ -423,8 +488,54 @@ def run(args):
              "trade first, and the generator taught to emit it -- not baked silently."
              % (len(streamed_sample_rows), EXPECTED_STREAMED_SAMPLE_ROWS))
 
+    # ---- THE STREAMED NOISE INSTRUMENT: identity + reference character ---------------------------------
+    noise_rows = []
+    for capture_index, capture in enumerate(captures):
+        for played in played_rows:
+            if played["capture"] != capture_index:
+                continue
+            if played["sha256"] != NOISE_INSTRUMENT_SHA256:
+                continue
+            if played["length"] != NOISE_INSTRUMENT_BYTES:
+                fail("%s slot %d carries the resident noise sample's sha256 but %d bytes, expected %d"
+                     % (capture["slug"], played["slot"], played["length"], NOISE_INSTRUMENT_BYTES))
+            fixture = next(row for row in EXPECTED if row[0] == capture["slug"])
+            data = read_spc(os.path.join(REPO, fixture[1].replace("/", os.sep)))
+            aram = data[0x100:0x10100]
+            entry = dir_entry(aram, data[0x10100:0x10180][0x5D] << 8, played["slot"])
+            if entry["loop"] - entry["start"] != NOISE_INSTRUMENT_LOOP_BYTES:
+                fail("%s slot %d: the resident noise sample's loop is +%d, expected +%d"
+                     % (capture["slug"], played["slot"], entry["loop"] - entry["start"],
+                        NOISE_INSTRUMENT_LOOP_BYTES))
+            noise_rows.append({"capture": capture_index, "slot": played["slot"], "game": capture["game"]})
+    if len(noise_rows) < NOISE_INSTRUMENT_MIN_ROWS:
+        fail("the resident noise sample was found in %d captured fixture(s), expected >= %d (FF6 Strong "
+             "Wind, FF5 Musica Machina, CT Voice of Lavos)" % (len(noise_rows), NOISE_INSTRUMENT_MIN_ROWS))
+    games = {row["game"] for row in noise_rows}
+    if games != {"ff6", "ff5", "ct"}:
+        fail("the resident noise sample must appear in all three captured driver families, found %s"
+             % sorted(games))
+    reference_path = os.path.join(REPO, REFERENCE_WAV)
+    if not os.path.exists(reference_path):
+        fail("the reference audio %s is missing; the streamed noise instrument's character is anchored on "
+             "it and this table refuses to bake a different one" % REFERENCE_WAV)
+    with open(reference_path, "rb") as handle:
+        if sha256_hex(handle.read()) != REFERENCE_SHA256:
+            fail("%s is not the reference recording this table was built from (sha256 differs)"
+                 % REFERENCE_WAV)
+    reference_rate, reference_pcm = read_wav_mono16(reference_path)
+    if abs(reference_rate - REFERENCE_RATE_HZ) > 0.5:
+        fail("%s is %d Hz, expected %.0f Hz" % (REFERENCE_WAV, reference_rate, REFERENCE_RATE_HZ))
+    if len(reference_pcm) < 4410:
+        fail("%s is only %d samples" % (REFERENCE_WAV, len(reference_pcm)))
+    # The cuts are at 44.1 kHz; the bank builder resamples each cut onto the row's own loop duration, so a
+    # frame must hold at least one full cut for the shortest loop the corpus has (the resident sample's
+    # loop body is 2 BRR blocks = 32 samples at 32 kHz = 44 at 44.1 kHz; keep a margin).
+    if len(reference_pcm) < 2048:
+        fail("the reference recording is too short for deterministic frame cuts")
+
     header = render_header(captures, played_rows, animated_rows, frame_refs, bytes(frame_blob),
-                           focus.get("fixture", {}).get("path", ""))
+                           focus.get("fixture", {}).get("path", ""), noise_rows, reference_pcm)
     # THE PROVENANCE STAMP IS check_generated_provenance.py's LINE, not this generator's: keep the one the
     # header already carries (its digest covers this generator's source, which did not change) so a
     # regenerate from new evidence does not silently drop the gate's line. `--check` compares without it.
@@ -443,7 +554,7 @@ def run(args):
             return 1
         print("ok: %s matches the capture evidence" % os.path.relpath(OUT, REPO))
         return 0
-    summary(captures, played_rows, animated_rows)
+    summary(captures, played_rows, animated_rows, noise_rows)
     if args.report:
         print("\n--report: nothing written")
         return 0
@@ -454,21 +565,25 @@ def run(args):
     return 0
 
 
-def summary(captures, played_rows, animated_rows):
+def summary(captures, played_rows, animated_rows, noise_rows):
     print("%-30s %-8s %-5s %-6s %-6s %-6s %s" %
           ("fixture", "game", "frame", "frames", "played", "static", "verdict"))
     for row in captures:
         print("%-30s %-8s %4d-%-4d %6d %6d %6d %s" %
               (row["slug"], row["game"], row["first_frame"], row["last_frame"],
                row["frames_covered"], row["played"], row["played"], "static"))
-    print("\n%d captures, %d played slot rows (all static), %d animated DIR payload(s): %s" %
+    print("\n%d captures, %d played slot rows (all static under SPC playback), %d animated DIR payload(s): %s" %
           (len(captures), len(played_rows), len(animated_rows),
            ", ".join("slot %d kind %d %.2f Hz %d frames"
                      % (row["slot"], row["kind"], row["update_hz"], row["frames"])
                      for row in animated_rows)))
+    print("streamed noise instrument (cpu/ARAM streaming, synthesized from %s): %d row(s): %s" %
+          (REFERENCE_WAV, len(noise_rows),
+           ", ".join("%s slot %d" % (row["game"], row["slot"]) for row in noise_rows)))
 
 
-def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, focus_path):
+def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, focus_path, noise_rows,
+                  reference_pcm):
     out = []
     out.append("// GENERATED FILE -- do not edit by hand; edit tools/make_streamed_sample_table.py and re-run it.")
     out.append("//")
@@ -628,6 +743,67 @@ def render_header(captures, played_rows, animated_rows, frame_refs, frame_blob, 
     out.append("};")
     out.append("inline constexpr std::size_t kStreamedSamplePayloadByteCount =")
     out.append("    sizeof(kStreamedSamplePayloads);")
+    out.append("")
+    # ---- THE STREAMED NOISE INSTRUMENT (the user's correction) --------------------------------------
+    out.append("// =============================================================================================")
+    out.append("// THE STREAMED NOISE INSTRUMENT: a noise SAMPLE whose contents stream through ARAM.")
+    out.append("//")
+    out.append("// THE USER'S CORRECTION, verbatim: \"you still have not gotten that streaming noise to work. And")
+    out.append("// when I say 'Streaming noise' I do not mean water, I mean a noise sample that is streaming its")
+    out.append("// contents through ARAM.\" The per-frame capture above measures .spc PLAYBACK: only the SPC700")
+    out.append("// runs there, so the sample it watches is static across every one of the 12 fixtures. The")
+    out.append("// streaming the user hears is UPSTREAM of that snapshot -- the game side feeds new contents into")
+    out.append("// the APU's ARAM, and an .spc cannot carry it nor an SPC-only emulator reproduce it. So this is")
+    out.append("// not a capture row and must not be presented as one.")
+    out.append("//")
+    out.append("// THE SAMPLE is AKAO's resident SFX noise sample: 45 BRR bytes (5 blocks = 80 samples, the user's")
+    out.append("// \"79 sample sound\"), loop at byte %d, and the SAME payload sha256 in every AKAO V3/V4 resident" % NOISE_INSTRUMENT_LOOP_BYTES)
+    out.append("// bank -- measured in FF6 \"Strong Wind\" slot 4 (the PMON noise modulator), FF5 \"Musica Machina\"")
+    out.append("// slot 4, and CT \"999 Voice of Lavos\" slot 4 (the voice the user calls channel 5). The join is")
+    out.append("// that payload sha256, so any game's snapshot carrying the same resident sample matches.")
+    out.append("//")
+    out.append("// THE TRADE, IMPLEMENTED: our Player streams the sample's contents in real time (the driver's own")
+    out.append("// side of the trade, done by us because our player has no SNES CPU), while an exported SNES")
+    out.append("// snapshot keeps the game's driver bytes and a PlayStation target carries the captured STATIC")
+    out.append("// sample. The stream's contents cannot be captured from a snapshot, so their CHARACTER is the")
+    out.append("// user's own reference recording (%s, sha256 %s..." % (REFERENCE_WAV, REFERENCE_SHA256[:16]))
+    out.append("// at %.0f Hz): the reference PCM is embedded below and every frame is a deterministic cut from" % REFERENCE_RATE_HZ)
+    out.append("// it, so the stream does not repeat in capture order and the bank build is reproducible. The C++")
+    out.append("// side resamples each cut onto the row's own loop duration and re-encodes it as PSX-ADPCM; nothing")
+    out.append("// here claims the driver's exact bytes, only the user's stated character and cadence.")
+    out.append("struct StreamedNoiseInstrumentRow {")
+    out.append("  const char* label;")
+    out.append("  const std::uint8_t* payloadSha256;  // 32 bytes: the snapshot's resident-bank payload")
+    out.append("  std::uint16_t payloadBytes;")
+    out.append("  std::uint16_t loopBytes;            // the directory loop minus start, in BRR bytes")
+    out.append("};")
+    out.append("")
+    noise_sha_bytes = bytes.fromhex(NOISE_INSTRUMENT_SHA256)
+    out.append("inline constexpr std::uint8_t kStreamedNoisePayloadSha256[32] = {")
+    out.append(byte_array(noise_sha_bytes, 4))
+    out.append("};")
+    out.append("")
+    out.append("inline constexpr StreamedNoiseInstrumentRow kStreamedNoiseInstruments[] = {")
+    out.append("    {\"AKAO resident SFX noise sample\", kStreamedNoisePayloadSha256, %d, %d},"
+               % (NOISE_INSTRUMENT_BYTES, NOISE_INSTRUMENT_LOOP_BYTES))
+    out.append("};")
+    out.append("inline constexpr std::size_t kStreamedNoiseInstrumentCount =")
+    out.append("    sizeof(kStreamedNoiseInstruments) / sizeof(kStreamedNoiseInstruments[0]);")
+    out.append("")
+    out.append("// HOW THE PLAYER STREAMS IT: one write per emulated frame (the driver's cadence, the same rate")
+    out.append("// the captured resident PWM pulse writes at), cycling deterministic cuts of the reference.")
+    out.append("inline constexpr double kStreamedNoiseUpdateHz = %s;" % repr(STREAM_UPDATE_HZ))
+    out.append("inline constexpr std::size_t kStreamedNoiseFrameCount = %d;" % STREAM_FRAME_COUNT)
+    out.append("")
+    out.append("// THE REFERENCE CHARACTER: %s, mono, %d Hz, %d sample(s), int16 little-endian." %
+               (REFERENCE_WAV, int(REFERENCE_RATE_HZ), len(reference_pcm)))
+    out.append("inline constexpr std::int16_t kStreamedNoiseReferencePcm[] = {")
+    import struct as _struct
+    out.append(byte_array(_struct.pack("<%dh" % len(reference_pcm), *reference_pcm), 4))
+    out.append("};")
+    out.append("inline constexpr std::size_t kStreamedNoiseReferenceCount =")
+    out.append("    sizeof(kStreamedNoiseReferencePcm) / sizeof(kStreamedNoiseReferencePcm[0]);")
+    out.append("inline constexpr double kStreamedNoiseReferenceRateHz = %s;" % repr(REFERENCE_RATE_HZ))
     out.append("")
     out.append("}  // namespace akseq::codec::snes")
     out.append("")

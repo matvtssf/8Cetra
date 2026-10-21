@@ -15,6 +15,12 @@ constexpr std::size_t kBrrBlockBytes = 9;
 constexpr std::size_t kBrrSamplesPerBlock = 16;
 constexpr std::size_t kPsxBlockBytes = 16;
 constexpr std::size_t kPsxSamplesPerBlock = 28;
+constexpr double kPsxNativeRate = 44100.0;
+
+[[nodiscard]] std::size_t positiveModulo(std::uint64_t value, std::size_t modulus) noexcept {
+  if (modulus == 0) return 0;
+  return static_cast<std::size_t>(value % static_cast<std::uint64_t>(modulus));
+}
 
 [[nodiscard]] std::size_t brrPayloadLength(std::span<const std::uint8_t> payload) {
   std::size_t at = 0;
@@ -129,8 +135,77 @@ StreamedSampleAnimationResult buildStreamedSampleAnimation(
   return result;
 }
 
-std::vector<std::string> streamedSampleExportReport(const AkaoBank& bank, bool snesTarget) {
-  std::vector<std::string> lines;
+StreamedSampleAnimationResult buildStreamedNoiseAnimation(const StreamedNoiseRequest& request) {
+  StreamedSampleAnimationResult result;
+  const AkaoArticulation& row = request.row;
+  const auto refuse = [&result](std::string why) {
+    result.ok = false;
+    result.error = std::move(why);
+    return result;
+  };
+  if (request.frameCount < 2) return refuse("a streaming instrument needs at least two frames");
+  if (!(request.updateHz > 0.0) || !std::isfinite(request.updateHz)) {
+    return refuse("the update rate is not a positive number");
+  }
+  if (!(request.referenceRateHz > 0.0)) return refuse("the reference recording's rate is invalid");
+  if (row.spuLoop < row.spuStart || (row.spuLoop - row.spuStart) % kPsxBlockBytes != 0) {
+    return refuse("the row's loop address is not a whole PSX block after its start");
+  }
+  const std::uint32_t attackBytes = row.spuLoop - row.spuStart;
+  if (request.rowPsxBytes == 0 || request.rowPsxBytes % kPsxBlockBytes != 0 ||
+      request.rowPsxBytes <= attackBytes) {
+    return refuse("the row's PSX byte run is not a whole number of blocks after its loop");
+  }
+  const std::size_t loopBlock = attackBytes / kPsxBlockBytes;
+  const std::size_t totalBlocks = request.rowPsxBytes / kPsxBlockBytes;
+  const std::size_t loopBlocks = totalBlocks - loopBlock;
+  const std::size_t loopSamples = loopBlocks * kPsxSamplesPerBlock;
+  const std::size_t need = static_cast<std::size_t>(
+      std::ceil(static_cast<double>(loopSamples) * request.referenceRateHz / kPsxNativeRate));
+  if (request.referencePcm.size() < need * 2u) {
+    return refuse("the reference recording holds " + std::to_string(request.referencePcm.size()) +
+                  " sample(s); two full cuts need " + std::to_string(need * 2u));
+  }
+  // DETERMINISTIC CUTS, NOT IN CAPTURE ORDER: a mix such as this spreads the cuts over the recording so the
+  // stream does not repeat as a short cycle, while a rebuilt bank produces the same frames every time.
+  std::vector<std::vector<std::uint8_t>> frames;
+  frames.reserve(request.frameCount);
+  const std::size_t span = request.referencePcm.size() - need;
+  for (std::size_t f = 0; f < request.frameCount; ++f) {
+    std::uint64_t mix = 0x9E3779B97F4A7C15ull ^ (static_cast<std::uint64_t>(f) + 1ull) * 0xBF58476D1CE4E5B9ull;
+    mix ^= mix >> 30;
+    mix *= 0x94D049BB133111EBull;
+    mix ^= mix >> 31;
+    const std::size_t offset = positiveModulo(mix, span);
+    std::vector<std::int16_t> cut(request.referencePcm.begin() + static_cast<std::ptrdiff_t>(offset),
+                                  request.referencePcm.begin() + static_cast<std::ptrdiff_t>(offset + need));
+    if (loopSamples != need) {
+      cut = resamplePcm(cut, request.referenceRateHz, kPsxNativeRate, 0, /*looped=*/false);
+      if (cut.size() < loopSamples || cut.size() - loopSamples > kPsxSamplesPerBlock) {
+        return refuse("a reference cut resamples to " + std::to_string(cut.size()) +
+                      " sample(s) where the row's loop holds " + std::to_string(loopSamples));
+      }
+      cut.resize(loopSamples);
+    }
+    const AdpcmStream encoded = encodeSpuAdpcm(cut, 0);
+    if (!encoded.looped || encoded.loopBlock != 0 ||
+        encoded.blocks.size() != loopBlocks * kPsxBlockBytes) {
+      return refuse("a reference cut encodes to " + std::to_string(encoded.blocks.size() / kPsxBlockBytes) +
+                    " PSX block(s) where the row's loop run is " + std::to_string(loopBlocks));
+    }
+    frames.push_back(encoded.blocks);
+  }
+  result.sample.startAddress = row.spuStart;
+  result.sample.loopAddress = row.spuLoop;
+  result.sample.attackBytes = attackBytes;
+  result.sample.updateHz = request.updateHz;
+  result.sample.staticFrame = 0;  // synthesized frames; the static representative is the BANK's own sample
+  result.sample.frames = std::move(frames);
+  result.ok = true;
+  return result;
+}
+
+std::vector<std::string> streamedSampleExportReport(const AkaoBank& bank, bool snesTarget) {  std::vector<std::string> lines;
   char buf[900];
   if (bank.streamedCapture.has_value()) {
     const AkaoBank::StreamedSampleCaptureSummary& capture = *bank.streamedCapture;

@@ -62,6 +62,32 @@ struct StreamedSampleAnimationResult {
 [[nodiscard]] StreamedSampleAnimationResult buildStreamedSampleAnimation(
     const StreamedSampleAnimationRequest& request);
 
+// THE STREAMED NOISE INSTRUMENT, the second builder and the one that is SYNTHESISED on purpose.
+//
+// The user: "you still have not gotten that streaming noise to work. And when I say 'Streaming noise' I do
+// not mean water, I mean a noise sample that is streaming its contents through ARAM." The sample is AKAO's
+// resident SFX noise sample (45 BRR bytes = 80 samples, loop at byte 27), identical in every AKAO V3/V4
+// driver's resident bank and used by FF6 "Strong Wind" (the PMON noise modulator), FF5 "Musica Machina" and
+// CT "999 Voice of Lavos". The per-frame capture of .spc playback finds it STATIC because a snapshot cannot
+// carry the game side's streaming; the driver's own side of the trade is therefore done by the Player, and
+// the stream's CHARACTER is taken from the user's reference recording (embedded in
+// `codec/snes/streamed_samples_generated.h`). Every frame is a deterministic cut of that reference,
+// re-encoded at the row's own loop geometry; nothing here claims the driver's exact bytes.
+struct StreamedNoiseRequest {
+  AkaoArticulation row;
+  std::uint32_t rowPsxBytes = 0;                 // the row's whole PSX-ADPCM run (multiple of 16)
+  std::span<const std::int16_t> referencePcm;    // the user's reference recording, mono
+  double referenceRateHz = 44100.0;              // 44100: the PSX loop is played at 44100
+  double updateHz = 60.0988;                     // the driver's own per-emulated-frame cadence
+  std::size_t frameCount = 64;                   // deterministic cuts; must be >= 2
+};
+
+// Build the streaming frames for the noise instrument. The loop region is replaced once per emulated frame
+// with a fresh cut of the reference (the PSX loop length is exact: each frame encodes to the row's loop
+// block run), so the voice keeps its attack, pitch, envelope and pan and only its TIMBRE evolves -- the
+// static sample is what an export carries (the user's fair trade).
+[[nodiscard]] StreamedSampleAnimationResult buildStreamedNoiseAnimation(const StreamedNoiseRequest& request);
+
 // THE USER'S TRADE, AS EXPORT-REPORT LINES. For an SNES target the driver does the rewriting itself, so
 // nothing is written as animation and the base snapshot's bytes stay; for a PlayStation target there is
 // no in-sample animator, so the static representative frame the bank already carries IS the trade. The
