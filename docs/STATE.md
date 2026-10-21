@@ -1124,3 +1124,24 @@ make PSX instrument lists for FF6psx and CTpsx based on their SNES counterparts 
   * STILL OPEN on this song: the two 102.63 Hz vibrato sites are quantised to FF7's fastest representable
     form (the driver itself writes pitch once per frame, so its audible modulation is the frame-rate alias;
     reproducing that exactly needs a driver-update-rate-aware LFO, not done yet). Recorded, not claimed.
+
+2026-10-20 CT round, ninth entry: Voice of Lavos noise channel — modulator voices are silent directly
+  * USER: "the noise channel Track 1 sounds like 3 or 4 octaves lower than what it should be ... I know
+    that's a noise generator enabled channel." MEASURED against the cartridge trace: the PMON modulator
+    voices 0/2/4 (they modulate 1/3/5) have VOL L/R = 0 on EVERY frame; the carriers carry the level.
+    PMON reads the voice output BEFORE the volume, so the driver runs the modulators silently. Our model
+    carried their $C4 levels (track 0 = 16/127), so the app played the noise generator directly as a
+    500 Hz-stepped rumble 3-4 octaves below the carrier -- the reported symptom.
+  * FIXED: in the V4-CT converter finalization, a track whose voice is the modulator of a 0xC6 carrier
+    has all volume/expression events zeroed (0xA3/0xA8 operands, 0xA9 fade target), with a per-track
+    diagnostic; the PMON path is untouched (pre-volume output). Verified: report names the three track
+    pairs; tests/ct_snes.cpp section W pins the zeroed set {0,2,4} and that carriers keep their volume
+    (494 checks, 0 failures); full ctest 137/137.
+  * Also in this round (uncommitted before): the S-DSP noise clock is carried exactly (0xAC bit 7 + NCK),
+    the Player runs the APU generator at the exact rate (500/1000 Hz here; PSX nearest +555/-531 cents),
+    and the writers write $CF/$DF/$DD back unchanged. Mesen ARAM audit: no music sample payload streams
+    in this song; the live ARAM traffic is the echo ring, the resident PWM pulse (slot 16, unused here),
+    and the driver's LFO/pan state at $F2xx-$F5xx. Recorded in docs/94 6D2/6D3.
+  * STILL OPEN on this song: the two 102.63 Hz vibrato sites are quantised to FF7's fastest representable
+    form (the driver writes pitch once per frame, so its audible modulation is the frame-rate alias; a
+    driver-update-rate-aware LFO is not implemented).

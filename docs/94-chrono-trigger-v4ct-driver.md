@@ -677,6 +677,27 @@ PSX clock) -- 492 checks, 0 failures. `tests/spu_hardware.cpp`: the generator st
 second at 500 Hz and **999** at 1000 Hz, while a PSX clock write (36) still steps 689 times -- the register
 path is unchanged for FF7 songs. Full ctest green (137/137).
 
+## 6D3. The PMON modulator voices are silent directly: the "noise channel too low pitched" report
+
+The user, after the noise-clock work: *"the noise channel Track 1 sounds like 3 or 4 octaves lower than
+what it should be ... I know that's a noise generator enabled channel."* MEASURED against the cartridge
+trace of `999 Voice of Lavos`: the three PMON modulator voices are **0, 2 and 4** (they modulate 1, 3, 5)
+and every one of them carries **VOL L/R = 0 on every frame**, while the carriers 1/3/5 carry the audible
+level (`voll`/`volr` 58/52/34 etc.). The S-DSP's PMON reads the modulator's voice OUTPUT before the voice
+volume register, so a zero volume does not weaken the modulation: the driver runs those three tracks as
+modulators only.
+
+Our model carried their `$C4` volumes (track 0 measured 16/127), so the app played the noise generator (or
+the tiny modulator sample) DIRECTLY at that level -- a 500 Hz-stepped rumble three or four octaves below
+the carrier it is supposed to modulate, exactly the reported symptom.
+
+**FIXED** in the V4-CT converter's finalization: for a track whose voice is the modulator of a `0xC6`
+carrier (track t has no `0xC6`, track t+1 does), every volume/expression event is zeroed (`0xA3`/`0xA8`
+operands and the `0xA9` fade target), with a diagnostic naming the track pair. The PMON path is untouched
+because the chip reads the pre-volume output. The three modulator tracks are named in the report and the
+test (`tests/ct_snes.cpp` section W) pins the zeroed set {0,2,4} and that the carriers keep their volume;
+494 checks, 0 failures, full ctest 137/137.
+
 ## 6E. Export loop policy by target driver (measured 2026-10-20)
 
 The user: *"Samples don't loop correctly. When a driver is using an SNES based driver, it must use the
