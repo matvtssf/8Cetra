@@ -128,6 +128,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-nes-import")) ||
                         parser.isSet(QStringLiteral("selftest-songlist-preview")) ||
                         parser.isSet(opts.psxImportTestOption) ||
+                        parser.isSet(opts.individualTestOption) ||
                         parser.isSet(QStringLiteral("selftest-convert")) ||
                         parser.isSet(QStringLiteral("convert-original")) ||
                         parser.isSet(opts.consolidateToOption) ||
@@ -522,6 +523,22 @@ int main(int argc, char** argv) {
     QTimer::singleShot(800, &window, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.psxImportSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  if (parser.isSet(opts.individualTestOption)) {
+    // INDIVIDUAL SPC/PSF FILES (docs/108). The user's request is about what a USER sees when one file is
+    // opened, so the check has to run the same entry points a click runs and read the status-bar notice
+    // back; a core-only test would prove the bank builder and say nothing about either. Any FAIL line
+    // makes the flag exit non-zero.
+    QTimer::singleShot(800, &window, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.individualFileSelfTest()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("%s\n", line.c_str());
       }

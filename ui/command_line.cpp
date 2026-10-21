@@ -173,6 +173,17 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("Open one FF5 PSX, FF6 PSX, Chrono Trigger PSX and FF1 Origins document, check the "
                      "session's imported state (driver, notes, sample bank, default ff9 target), then exit."));
   parser.addOption(opts.psxImportTestOption);
+  // ONE FILE, ONLY THE SAMPLES IT ENCLOSES (docs/108). The user's request: "start supporting individual
+  // SPC files PSF files? (without psflibs) ... individual SPCs and PSFs will only take the sample
+  // libraries from those files." This drives the shipping load paths for a lone FF4 `.spc`, a
+  // self-contained PSF and a PSF whose `_lib` is absent, and asserts the session state AND the status-bar
+  // notice - the notice is the user-visible half and no core test can see it.
+  opts.individualTestOption = QCommandLineOption(
+      QStringLiteral("selftest-individual"),
+      QStringLiteral("Open a lone FF4 .spc, a self-contained PSF and a PSF whose psflib is missing; check "
+                     "the song, its file-built sample bank and the status-bar enclosed-samples notice, "
+                     "then exit."));
+  parser.addOption(opts.individualTestOption);
   opts.playOption = QCommandLineOption(QStringLiteral("play"),
                                 QStringLiteral("Start playback immediately (for a headless check)."));
   parser.addOption(opts.playOption);

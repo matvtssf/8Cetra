@@ -468,7 +468,18 @@ bool libNameStaysInDirectory(const std::string& name) {
   return true;
 }
 
-Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int maxDepth, int depth) {
+// The options of the ONE walk both public entry points share. `allowMissingLibraries` is the only
+// behavioural difference between strict `loadChain` and tolerant `loadChainAllowMissingLibraries`: every
+// other rule (a reference that leaves the directory, depth overflow, a library that exists but is corrupt)
+// is enforced in the same place, so the two forms cannot drift apart in what they refuse or in what order
+// they emit. See psf_file.h for the tolerance contract and the placement of `self`.
+struct ChainWalkOptions {
+  bool allowMissingLibraries = false;
+  ChainLoadReport* report = nullptr;
+};
+
+Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int maxDepth, int depth,
+                                      const ChainWalkOptions& options) {
   if (depth > maxDepth) {
     return failResult<std::vector<Psf>>(
         Code::LibDepthExceeded,
@@ -483,29 +494,41 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
   const std::filesystem::path dir = path.parent_path();
 
   std::vector<Psf> chain;
+  // `self` goes after the chain of the FIRST reference that resolves; any numbered libraries follow it.
+  // In the strict form every reference resolves, so this is exactly the documented d, b, a, c order (and
+  // for a file carrying only `_lib2`, self still follows lib2's chain, as before). In the tolerant form a
+  // missing reference is skipped, and if none resolves `self` is the whole chain -- the individual-PSF
+  // fallback: the file's own enclosed data is what plays.
+  bool selfPlaced = false;
 
-  // Deepest library first, then this file, then the numbered libraries — the ordering
-  // documented by psflib and required by the superimposition rules in the PSF spec.
-  for (std::size_t i = 0; i < libNames.size(); ++i) {
-    if (!libNameStaysInDirectory(libNames[i])) {
+  for (const std::string& libName : libNames) {
+    if (!libNameStaysInDirectory(libName)) {
       return failResult<std::vector<Psf>>(
-          Code::CorruptHeader, path.filename().string() + " references `" + libNames[i] +
+          Code::CorruptHeader, path.filename().string() + " references `" + libName +
                                    "`, which leaves the PSF's own directory; a library reference must "
                                    "name a sibling file");
     }
-    if (i == 1) chain.push_back(self);
-    const std::filesystem::path libPath = dir / libNames[i];
+    const std::filesystem::path libPath = dir / libName;
     if (!std::filesystem::exists(libPath)) {
-      return failResult<std::vector<Psf>>(
-          Code::LibMissing, path.filename().string() + " references `" + libNames[i] +
-                                "`, which does not exist next to it (" + libPath.string() + ")");
+      if (!options.allowMissingLibraries) {
+        return failResult<std::vector<Psf>>(
+            Code::LibMissing, path.filename().string() + " references `" + libName +
+                                  "`, which does not exist next to it (" + libPath.string() + ")");
+      }
+      // Tolerant: skip and report, in encounter order. This is the ONLY branch the two forms differ in.
+      if (options.report != nullptr) options.report->missingLibraries.push_back(libName);
+      continue;
     }
-    auto sub = loadChainRec(libPath, maxDepth, depth + 1);
+    auto sub = loadChainRec(libPath, maxDepth, depth + 1, options);
     if (!sub.ok()) return failResult<std::vector<Psf>>(sub.error.code, sub.error.detail);
     for (auto& member : sub.value) chain.push_back(std::move(member));
+    if (!selfPlaced) {
+      chain.push_back(self);
+      selfPlaced = true;
+    }
   }
 
-  if (libNames.size() < 2) chain.push_back(std::move(self));
+  if (!selfPlaced) chain.push_back(std::move(self));
   return Result<std::vector<Psf>>{std::move(chain), Error{}};
 }
 
@@ -514,7 +537,19 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
 Result<std::vector<Psf>> loadChain(const std::filesystem::path& psfPath, int maxDepth) {
   std::error_code ec;
   const std::filesystem::path absPath = std::filesystem::absolute(psfPath, ec);
-  return loadChainRec(ec ? psfPath : absPath, maxDepth, 0);
+  return loadChainRec(ec ? psfPath : absPath, maxDepth, 0, ChainWalkOptions{});
+}
+
+Result<std::vector<Psf>> loadChainAllowMissingLibraries(const std::filesystem::path& psfPath,
+                                                       ChainLoadReport* report, int maxDepth) {
+  // The report describes THIS call, never a previous one; clear it before a walk that could fail.
+  if (report != nullptr) report->missingLibraries.clear();
+  std::error_code ec;
+  const std::filesystem::path absPath = std::filesystem::absolute(psfPath, ec);
+  ChainWalkOptions options;
+  options.allowMissingLibraries = true;
+  options.report = report;
+  return loadChainRec(ec ? psfPath : absPath, maxDepth, 0, options);
 }
 
 Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {

@@ -240,6 +240,12 @@ enum class OpenChoice {
   // SNES's), so folding them into the SNES card would offer the user one choice that opens two kinds
   // of file with two different import paths behind it. The card says which.
   NesRom = 3,
+  // ONE FILE, NOT A FOLDER AND NOT A ROM. The user's request: "start supporting individual SPC files
+  // PSF files? (without psflibs) ... individual SPCs and PSFs will only take the sample libraries from
+  // those files". This card is that entry point: one `.spc` snapshot or one `.psf`/`.minipsf` song, and
+  // the samples it plays come from inside it. The extension picks the loader (the `.spc` route or the
+  // PSF route), exactly as the SFC/SNES card already does for `.spc`.
+  File = 4,
 };
 
 class OpenChoiceDialog : public QDialog {

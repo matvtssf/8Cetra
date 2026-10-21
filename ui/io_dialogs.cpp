@@ -895,6 +895,12 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   addCard("FC/NES", "open.nes", "open.nes.desc", OpenChoice::NesRom);
   addCard("SFC/SNES", "open.rom", "open.rom.desc", OpenChoice::Rom);
   addCard("PSX", "open.folder", "open.folder.desc", OpenChoice::Folder);
+  // ONE FILE, WITH THE SAMPLES IT ENCLOSES. A separate card rather than a new filter on the cards above,
+  // because those two answer "where are the songs" (a folder) and "which hardware cartridge" (a ROM);
+  // this one answers "here is the one file I have", which is the user's request. The badge is FILE
+  // rather than a platform because either container can arrive through it (an SPC from the SNES family,
+  // a PSF from the PlayStation one) and the loader is chosen by the extension.
+  addCard("FILE", "open.file", "open.file.desc", OpenChoice::File);
 
   col->addSpacing(6);
   auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.cancel")), this);

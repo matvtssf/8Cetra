@@ -616,3 +616,37 @@ Chrono Trigger PSX (TOSE SNTp) are first-class inputs, converting to the FF9 VER
     on the real driver but re-open truncated); FF6 315a exceeds the V3 block's u16 size and is refused by
     name; 3,987 FF5 + 141 FF1 sub-semitone bend gestures are counted drops; the CC10 x tone-pan law is
     unmeasured; CT needs ct.psflib beside its songs. Full record in docs/107 §8.
+
+2026-10-20 Individual SPC and PSF files (docs/108): one file, only the samples it encloses.
+  * The request: "start supporting individual SPC files PSF files? (without psflibs) ... individual SPCs
+    and PSFs will only take the sample libraries from those files", plus a status-bar note when such a
+    song loads. "Entire sample collections" (ROM / MiniPSF+psflib / ISO) stay the full-library route.
+  * Open modal: a fourth FILE card (open.file, filter *.spc *.psf *.minipsf), extension-routed to the SPC
+    or PSF loader, with the loader's error reported (the SFC/SNES card's .spc branch used to discard
+    openSpc's error, so an unsupported snapshot failed silently). Stale "coming soon" card labels fixed.
+  * PSF: psf::loadChainAllowMissingLibraries - a _lib naming an absent sibling is skipped and reported;
+    corrupt libraries, .. traversal and depth overflow stay fatal, and strict loadChain is unchanged.
+    openSong falls back to it only on LibMissing, so a PSF that encloses its own samples loads with
+    nothing beside it; an overlay-only file (Chrono Trigger PSX, 1-2 KB) still refuses and now NAMES the
+    missing ct.psflib instead of saying "chain: LibMissing".
+  * FF4 lone .spc: no longer refused. play::buildFf4SpcBankForImport reads the FF4 driver's runtime
+    loaded-sample record table at ARAM $1F00 (16 (start, loop) records, 0xFFFF terminator), decodes the
+    BRR from the snapshot's ARAM and transcodes it through the existing auto-bank pipeline;
+    programMap[0x40+k]=row k matches the converter's no-manifest ProgramChange operand. Measured: The
+    Prelude 6 rows (4 looped/2 one-shot, 37,760 SPU bytes), 873 notes; 69-snapshot sweep with 0
+    record-order failures against the cartridge (records 0-2 = samples 4, 1, 7 for ROM song 21). Rows are
+    Sample NN at default unity key - a snapshot carries neither names nor tuning words.
+  * Status bar: a permanent enclosedSamplesNotice_ label (status.enclosedSamples, en + ja) shown for a
+    .spc opened as a file and for a PSF with no resolved _lib (including the tolerated-missing case);
+    hidden for a ROM-derived snapshot, a resolved MiniPSF+psflib set, a ROM/NES/new song. Sentence:
+    "SPC/PSF file: enclosed samples only - open a minipsf, ROM or ISO for the full library".
+  * Checks: tests/psf_library_optional 34/34 (fixture-free); tests/ff4_spc_import 75/75 (fixture-gated);
+    new --selftest-individual (7 cases: FF4/FF5/CT .spc, self-contained FF9 PSF, crafted PSF naming a
+    missing psflib, CTPSX overlay refused naming ct.psflib, FF7 MiniPSF+psflib with the notice hidden)
+    added to selftests_all.ps1. Measured on a clean worktree at the feature commit: ctest 136/136,
+    selftests 14/14 (0 skipped), --ui-strings 77/77 en+ja, --selftest-ui PASS, ui/ warning-free.
+    Named limits: overlay-only files cannot play alone and say so; FF4 snapshot banks are the per-song
+    loaded subset, unnamed and untuned; PSF2/ISO remain out of scope.
+  * Verified from a clean worktree because the shared tree was carrying another workstream's in-flight
+    edits and a running akseq-qt.exe held the canonical link (LNK1104, reported, not killed); the package
+    is promoted from that clean-worktree build per docs/89's precedent.

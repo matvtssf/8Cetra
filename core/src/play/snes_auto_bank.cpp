@@ -1201,4 +1201,213 @@ std::shared_ptr<const AkaoBank> buildSnesRomSlotBankForImport(std::span<const st
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
 
+// =============================================================================================
+// AN INDIVIDUAL FF4 SNAPSHOT'S BANK: THE DRIVER'S LOADED-SAMPLE RECORD TABLE AT ARAM $1F00
+// =============================================================================================
+//
+// See the header for the contract and why neither cartridge builder can serve a lone `.spc`. The measured
+// facts this function is built on, each from a real fixture in FF4SNES/:
+//
+//   * THE TABLE IS THE SONG'S LOADED SAMPLE SET, IN MANIFEST ORDER, AND THE DIR IS NOT. The DSP directory
+//     at ARAM $1E00 holds only the seven resident boot samples (docs/24 section 1.3); the driver rewrites
+//     the 16-record table at $1F00 with the samples this song uploaded. Measured over the fixture corpus:
+//     of the 69 snapshots in FF4SNES/, the 65 whose ARAM $2000 header locates a cartridge song all have
+//     their first N records byte-identical to the cartridge samples of that song's ROM sample manifest, in
+//     order (N = the manifest's used entries; 0 failures, tests/ff4_spc_import.cpp). The other four files
+//     are edited/audition copies with no cartridge song header, so they are not counterexamples. Some
+//     snapshots carry records PAST the manifest's used entries; those BRR streams are not any cartridge
+//     sample's bytes (on The Prelude, records 3..5 start over regions a later upload partly overwrote), so
+//     they are stale cache entries rather than instruments of this song. A snapshot alone cannot say where
+//     the manifest ends, so every usable record is mapped to its own slot; that is right for every program
+//     the song actually uses, because the manifest defines them.
+//   * THE LOOP IS READ, NOT CHOSEN. `loop == start` is a one-shot; `loop > start` is a loop at
+//     `loop - start` BYTES into the BRR stream, always a whole number of 9-byte blocks (docs/24 section
+//     4.0). That byte offset is converted to decoded PCM samples the way the auto bank converts a recorded
+//     directory offset: blocks -> 16 samples.
+//   * THE TRANSCODE IS NOT A SECOND PIPELINE. `decodeBrr` -> `transcodeSnesBrrSample` with
+//     `keepLoopStart=true`, the same functions the auto bank and the CT ROM slot bank use, so the row's
+//     tuning fold, envelope and stored bytes are the family's own rather than a parallel construction.
+//   * THE PLAYER'S PROGRAM IS THE RAW `0xDB` OPERAND. With an empty `SnesConvertOptions::songSampleIds` the
+//     converter's InstrumentMapper returns the operand unchanged (akao_snes_v1.cpp's `programFor`), so a
+//     snapshot's sequence decodes with `ProgramChange 0x40+k` -- literally the record index -- and
+//     `programMap[0x40+k]` is what makes that operand select record k. `programMapIsPerSong` is true: the
+//     map is this snapshot's song, not a property of a whole library.
+std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(std::span<const std::uint8_t> spc,
+                                                         std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  const auto parsed = snes::SpcSnapshot::fromBytes(spc);
+  if (!parsed.ok()) {
+    if (detail != nullptr) *detail = "FF4 snapshot bank: not a usable .spc (" + parsed.error.detail + ")";
+    return nullptr;
+  }
+  const std::span<const std::uint8_t> aram = parsed.value.aram();
+
+  // THE DRIVER'S RUNTIME RECORD TABLE: 16 four-byte records (u16 start address, u16 loop address), the
+  // list ended by a record whose start is 0xFFFF (docs/24 section 4.0; measured on The Prelude).
+  constexpr std::size_t kRecordTableAram = 0x1F00;
+  constexpr std::size_t kRecordCount = 16;
+  constexpr std::size_t kRecordBytes = 4;
+  constexpr std::uint32_t kRecordTerminator = 0xFFFFu;
+  // THE `.spc` CONTAINER'S 0x100-BYTE HEADER: the difference between an ARAM address and the snapshot FILE
+  // offset the cross-SNES export copies from. The auto bank's snapshot route uses the same conversion.
+  constexpr std::uint32_t kSpcHeaderBytes = 0x100u;
+  // A PROGRAM IS AN FF7 `ProgramChange` OPERAND (0..127), the ceiling `akao_bank.cpp`'s `kProgramMapSize`
+  // gives the cartridge FF4 bank. Only 0x40..0x4F are possible here; the check is written generally so a
+  // changed record count cannot index past the map.
+  constexpr std::size_t kFf4ProgramMapSize = 128;
+  if (kRecordTableAram + kRecordCount * kRecordBytes > aram.size()) {
+    if (detail != nullptr) {
+      *detail = "FF4 snapshot bank: the snapshot's ARAM is too short to hold the record table at $1F00";
+    }
+    return nullptr;
+  }
+  const auto readLe16 = [aram](std::size_t at) {
+    return static_cast<std::uint32_t>(aram[at]) | (static_cast<std::uint32_t>(aram[at + 1u]) << 8);
+  };
+
+  AkaoBank bank;
+  bank.spuDest = kAutoBankSpuDest;
+  std::uint32_t cursor = bank.spuDest;
+  std::vector<std::int32_t> programMap(kFf4ProgramMapSize, -1);
+  std::size_t recordsRead = 0;
+  std::size_t skippedZeroStart = 0;
+  std::size_t skippedNoEnd = 0;
+  std::size_t skippedShort = 0;
+  std::size_t skippedUnusable = 0;
+  std::size_t loopsIgnored = 0;
+  std::size_t loopedRows = 0;
+  std::size_t oneShotRows = 0;
+  bool terminated = false;
+  for (std::size_t record = 0; record < kRecordCount; ++record) {
+    const std::size_t at = kRecordTableAram + record * kRecordBytes;
+    const std::uint32_t start = readLe16(at);
+    if (start == kRecordTerminator) {
+      terminated = true;
+      break;
+    }
+    ++recordsRead;
+    const std::uint32_t loop = readLe16(at + 2u);
+    // A ZERO START IS AN UNUSED SLOT (the edited/audition snapshots leave the tail zeroed rather than
+    // writing the 0xFFFF terminator), not a sample at ARAM $0000.
+    if (start == 0u) {
+      ++skippedZeroStart;
+      continue;
+    }
+    // THE BRR STREAM RUNS FROM `start` TO THE END OF ARAM; `decodeBrr` stops at the END-flagged block and
+    // reports it, so the length used below is the stream's own, not a guess from the next record.
+    const std::span<const std::uint8_t> brr = aram.subspan(static_cast<std::size_t>(start));
+    const BrrStream decoded = decodeBrr(brr);
+    if (!decoded.ended) {
+      ++skippedNoEnd;
+      continue;
+    }
+    if (decoded.pcm.size() < kAutoMinPcmSamples) {
+      ++skippedShort;
+      continue;
+    }
+    const std::size_t lengthBytes = decoded.blocks * 9u;
+    // THE LOOP READ RATHER THAN CHOSEN. Anything that is not a whole BRR block inside the decoded stream is
+    // a stale/damaged field: the sample is still playable, so it becomes a one-shot and the count is in the
+    // report instead of the row being dropped.
+    bool isLooped = false;
+    std::size_t sourceLoop = decoded.pcm.size();
+    if (loop > start) {
+      const std::uint32_t offset = loop - start;
+      if (offset < lengthBytes && offset % 9u == 0u) {
+        isLooped = true;
+        sourceLoop = (static_cast<std::size_t>(offset) / 9u) * 16u;
+      } else {
+        ++loopsIgnored;
+      }
+    } else if (loop < start) {
+      ++loopsIgnored;
+    }
+    const SnesTranscodedSample transcoded =
+        transcodeSnesBrrSample(decoded, isLooped, sourceLoop, /*keepLoopStart=*/true);
+    if (transcoded.status == SnesTranscodeStatus::fatal) {
+      if (detail != nullptr) {
+        *detail = "FF4 snapshot bank: record " + std::to_string(record) + "'s " + transcoded.error;
+      }
+      return nullptr;
+    }
+    if (transcoded.status == SnesTranscodeStatus::unusable) {
+      ++skippedUnusable;
+      continue;
+    }
+
+    AkaoArticulation articulation;
+    articulation.spuStart = cursor;
+    articulation.sourceBrrBytes = static_cast<std::uint32_t>(lengthBytes);
+    // THE SNAPSHOT FILE OFFSET OF THE BRR PAYLOAD, for the cross-SNES export's verbatim copy.
+    articulation.sourceBrrOffset = static_cast<std::uint32_t>(start + kSpcHeaderBytes);
+    articulation.sourceBrrLoop = isLooped ? loop - start : 0u;
+    articulation.spuLoop =
+        isLooped ? cursor + static_cast<std::uint32_t>(transcoded.loopBlock * 16u) : cursor;
+    // THE AKAO FAMILY'S NEUTRAL ENVELOPE ($FF/$E0, FF4's own note-on pair): per-program envelopes are
+    // runtime state this route cannot read, exactly as the auto bank says.
+    const std::array<std::uint8_t, 8> neutral = ff4AdsrFields();
+    articulation.adsrFields = neutral;
+    articulation.adsr = adsrFromFields(neutral.data());
+    // THE DEFAULT UNITY KEY, WITH THE STORED RATE AND THE LOOP SNAP FOLDED IN, the auto bank's law. A
+    // snapshot carries no per-sample tuning word: the ROM's tuning table is cartridge data and was not
+    // present in the snapshots measured for this route.
+    const RateTuningShift shift = rateTuningShift(transcoded.storedRateHz);
+    articulation.unityKey = 72 - shift.semitones;
+    articulation.fineTuneCents = shift.cents + transcoded.loopPitchCorrectionCents;
+    articulation.storedRateHz = static_cast<std::uint32_t>(std::lround(transcoded.storedRateHz));
+    bank.articulations.push_back(articulation);
+    // NO NAME IS INVENTED. The FF4 name table is cartridge data, and no sample manifest is in a snapshot
+    // either, so the positional `Sample NN` placeholder is the honest label the auto bank uses too.
+    bank.articulationNames.push_back(sampleName(bank.articulations.size() - 1u));
+    // RECORD k IS PROGRAM 0x40+k. The map stores the ARTICULATION the record became, which is this same k
+    // while no record before it was skipped; if one was, the map still points at the row that record built.
+    if (static_cast<std::size_t>(0x40u) + record < kFf4ProgramMapSize) {
+      programMap[static_cast<std::size_t>(0x40u) + record] =
+          static_cast<std::int32_t>(bank.articulations.size() - 1u);
+    }
+    bank.samples.insert(bank.samples.end(), transcoded.blocks.begin(), transcoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(transcoded.blocks.size());
+    if (isLooped) {
+      ++loopedRows;
+    } else {
+      ++oneShotRows;
+    }
+  }
+
+  if (bank.articulations.empty() || bank.samples.empty()) {
+    if (detail != nullptr) {
+      *detail = "FF4 snapshot bank: the record table at ARAM $1F00 yielded no usable sample (" +
+                std::to_string(recordsRead) + " record(s) read; " + std::to_string(skippedZeroStart) +
+                " with a zero start, " + std::to_string(skippedNoEnd) + " with no END block, " +
+                std::to_string(skippedShort) + " shorter than two BRR blocks, " +
+                std::to_string(skippedUnusable) + " not encodable)";
+    }
+    return nullptr;
+  }
+
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  bank.programMap = std::move(programMap);
+  // THIS BANK IS ONE SONG: the record table belongs to the snapshot's own loaded song, so the instrument
+  // list is this map rather than a whole library (the same meaning the auto bank's flag has).
+  bank.programMapIsPerSong = true;
+
+  if (detail != nullptr) {
+    char line[1280];
+    std::snprintf(
+        line, sizeof line,
+        "FF4 snapshot bank: %zu articulation(s) (%zu looped, %zu one-shot) from %zu record(s) read at ARAM "
+        "$1F00 (%s), %u bytes of SPU-ADPCM; program 0x40+k selects loaded record k; no per-sample tuning "
+        "word is in a snapshot, so every row is the default unity key; no sample manifest or name table is "
+        "in a snapshot either, so every row keeps the 'Sample NN' placeholder; %zu record(s) skipped (zero "
+        "start %zu, no END block %zu, shorter than two BRR blocks %zu, not encodable %zu); %zu loop field(s) "
+        "ignored because they are not a whole BRR block inside the stream",
+        bank.articulations.size(), loopedRows, oneShotRows, recordsRead,
+        terminated ? "0xFFFF terminator found" : "record table full with no terminator", bank.sampleSize,
+        skippedZeroStart + skippedNoEnd + skippedShort + skippedUnusable, skippedZeroStart, skippedNoEnd,
+        skippedShort, skippedUnusable, loopsIgnored);
+    *detail = line;
+  }
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
 }  // namespace akseq::play

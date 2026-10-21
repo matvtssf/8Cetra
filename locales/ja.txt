@@ -107,6 +107,10 @@ status.wav.nothing = 書き出す曲が読み込まれていません
 status.wav.failed = {file} を書き出せませんでした
 status.wav.wrote = {file} を書き出しました（{size} MB、{length}）
 status.load.failed = 読み込みに失敗しました: {detail}
+#. 1ファイルとして曲を開いたとき（SPC スナップショット、または自己完結した PSF）にステータスバーへ
+#. 出し続ける注意。そのファイルが内包するサンプルしか使えないことを伝え、完全なサンプルライブラリの
+#. 入手先を案内します。次の曲を完全なサンプル供給元（ROM、psflib、ISO）から開くと消えます。
+status.enclosedSamples = SPC/PSF ファイル: 内包サンプルのみ使用 - 完全なライブラリは minipsf・ROM・ISO で開けます
 status.empty = {folder} に {count} 曲 - 一覧から選んでください
 status.track.none = 先にトラックを選んでください: アレンジペインの行をクリック
 status.track.muted = トラック {track} をミュートしました
@@ -539,12 +543,17 @@ newsong.driver.playable = 再生可能。ハードウェアチャンネル {chan
 newsong.driver.roadmap = ロードマップ: このドライバはまだ再生できません。チャンネル割り当て規則 ({channels} チャンネル) は記録されていますが未実装です。
 open.title = 開く
 open.prompt = 開く対象を選択してください:
-open.folder = フォルダ (FF7。FF8・FF9近日対応)
-open.folder.desc = PlayStationの.minipsf楽曲フォルダを開きます
-open.rom = ROM または SPC (FF2us/FF4j の ROM、FF5 の .spc。FF6 は近日対応)
-open.rom.desc = スーパーファミコンのROMファイル（.sfc / .smc）または FF5 のサウンドスナップショット（.spc）を開きます
-open.nes = ROM (FF1、FF2、FF3。NSF は近日対応)
+open.folder = フォルダ (FF7、FF8、FF9、PSX セット)
+open.folder.desc = PlayStation の PSF / MiniPSF 楽曲フォルダを開きます
+open.rom = ROM または SPC (FF4/FF6 の ROM、FF4/FF5/FF6/CT の .spc)
+open.rom.desc = スーパーファミコンのROMファイル（.sfc / .smc）または AKAO サウンドスナップショット1曲分（.spc）を開きます
+open.nes = ROM (FF1、FF2、FF3)
 open.nes.desc = ファミコンのROMファイル（.nes）を開きます — ファイナルファンタジー I / II / III
+#. 1ファイルだけの自己完結した楽曲ファイル。SPC スナップショットや PSF は曲とドライバと必要なサンプルを
+#. 内包しているため、ROM・psflib・ISO を隣に置く必要はありません。開いたときに出すステータスバーの
+#. 注意は status.enclosedSamples です。
+open.file = 単体の SPC / PSF ファイル
+open.file.desc = .spc または .psf / .minipsf を1ファイルだけ開きます。内包するサンプルのみを使用します
 map.title = 楽器マッピング
 map.filter.placeholder = 楽器を絞り込む...
 map.prompt = 入力楽器を出力ドライバの楽器に対応付けます:
@@ -782,6 +791,7 @@ io.filter.psf = MiniPSF ファイル
 io.filter.sf2 = SoundFont 2 バンク
 io.filter.snesRom = SNES ROM ファイル (*.sfc *.smc)
 io.filter.spc = SNES サウンドスナップショット (*.spc)
+io.filter.individual = SPC / PSF ファイル (*.spc *.psf *.minipsf)
 io.filter.nesRom = NES ROM ファイル (*.nes)
 io.filter.wav = WAVE 音声
 io.title.exportManifest = 楽器マニフェストの書き出し

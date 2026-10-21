@@ -588,6 +588,12 @@ status.keyboard.key = key {key} (velocity {velocity})
 status.track.unsoloed = track {track} un-soloed ({count} soloed)
 #. Qt shell status lines (restored: the append pass dropped these from en.txt).
 status.load.failed = Load failed: {detail}
+#. The permanent status-bar note raised when a song was opened as ONE file (an SPC snapshot or a
+#. self-contained PSF) and therefore only has the samples that file encloses. It is the user's own
+#. request: "note on the status bar ... Loading SPC/PSF File, only using enclosed samples. For full
+#. sample library, open minipsf, ROM or ISO". Kept short enough to fit the bar; it clears itself when
+#. the next song comes from a full sample source (a ROM, a psflib set or an ISO).
+status.enclosedSamples = SPC/PSF file: enclosed samples only - open a minipsf, ROM or ISO for the full library
 status.track.muted = track {track} muted
 status.track.unmuted = track {track} unmuted
 status.delete.done = deleted note {note} on track {track} ({shifts} shifts)
@@ -673,12 +679,17 @@ newsong.driver.playable = Playable. {channels} hardware channels; AKAO {version}
 newsong.driver.roadmap = Roadmap: this driver is not playable yet. Its channel allocation rule ({channels} channels) is documented but not implemented.
 open.title = Open
 open.prompt = What would you like to open?
-open.folder = Folder (FF7. FF8 and FF9 coming soon)
-open.folder.desc = Open a folder containing PlayStation .minipsf songs
-open.rom = ROM or SPC (FF2us/FF4j ROM, FF5 .spc. FF6 coming soon)
-open.rom.desc = Open a Super Famicom / SNES ROM (.sfc, .smc) or an FF5 sound snapshot (.spc)
-open.nes = ROM (FF1, FF2, FF3. NSF coming soon)
+open.folder = Folder (FF7, FF8, FF9 and PSX sets)
+open.folder.desc = Open a folder of PlayStation PSF / MiniPSF songs
+open.rom = ROM or SPC (FF4/FF6 ROM; FF4/FF5/FF6/CT .spc)
+open.rom.desc = Open a Super Famicom / SNES ROM (.sfc, .smc) or a single AKAO sound snapshot (.spc)
+open.nes = ROM (FF1, FF2, FF3)
 open.nes.desc = Open a Famicom / NES ROM file (.nes) — Final Fantasy 1, 2 or 3
+#. A SINGLE, SELF-CONTAINED SONG FILE. The SPC snapshot or the PSF carries its own music and the samples
+#. it needs, so no ROM, psflib or ISO is required beside it. The status-bar notice it raises is
+#. status.enclosedSamples, whose sentence says what the trade-off is.
+open.file = Individual SPC or PSF file
+open.file.desc = Open one .spc or .psf / .minipsf file; only the samples it encloses are used
 map.title = Instrument Mapping
 map.filter.placeholder = Filter instruments...
 map.prompt = Map input instruments to output driver instruments:
@@ -946,6 +957,7 @@ io.filter.psf = MiniPSF files
 io.filter.sf2 = SoundFont 2 banks
 io.filter.snesRom = SNES ROM files (*.sfc *.smc)
 io.filter.spc = SNES sound snapshots (*.spc)
+io.filter.individual = SPC / PSF files (*.spc *.psf *.minipsf)
 io.filter.nesRom = NES ROM files (*.nes)
 io.filter.wav = WAVE audio
 io.title.exportManifest = Export instrument manifest

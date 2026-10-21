@@ -562,6 +562,29 @@ struct Ff4Bank {
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr);
 
+// THE BANK AN INDIVIDUAL FF4 `.spc` PLAYS THROUGH. An FF4 snapshot is one loaded song: the driver's
+// runtime (start, loop) record table at ARAM $1F00 is its loaded sample set, in PROGRAM-SLOT ORDER. This
+// reads that table, decodes each BRR stream from the snapshot's own ARAM, transcodes it with the same
+// pipeline the auto bank uses, and maps program `0x40 + k` to the record-k articulation -- which is the
+// program number `decodeSpcToFf7` emits when the song's ROM sample manifest is not available.
+// Returns null with `detail` set when the snapshot has no usable record table or no sample transcodes.
+//
+// WHY IT IS NEEDED. `buildFf4BankForImport` reads its sample table from the cartridge; a lone `.spc` has
+// no cartridge, and the DSP `DIR` table at ARAM $1E00 lists only the seven resident boot samples (docs/24
+// section 1.3), so it cannot enumerate the song's instruments either. The driver's own record table CAN:
+// sixteen 4-byte records (u16 LE start address, u16 LE loop address) terminated by a record whose start is
+// `0xFFFF`, measured on The Prelude as `(3000,3000) (5331,534C) (6AD1,6C42) (5FC7,6582) (72CC,72CC)
+// (47A0,4911)`. A record with `loop == start` is a one-shot; `loop > start` is a loop at `loop - start`
+// BYTES into the BRR stream (a whole number of 9-byte blocks).
+//
+// WHAT IT DOES NOT CLAIM, because a snapshot does not carry it: the song's ROM sample manifest, the
+// ROM's per-instrument tuning table and the ROM's name table are cartridge data. So every row is the
+// default unity key (with the stored-rate and loop-length corrections the pipeline always applies), keeps
+// the `Sample NN` placeholder name, and the record index is the whole mapping evidence -- `program 0x40+k
+// selects loaded record k`. `programMapIsPerSong` is true: the map is this snapshot's song.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildFf4SpcBankForImport(
+    std::span<const std::uint8_t> spc, std::string* detail = nullptr);
+
 // ---- THE FF5 BANK, and what it actually does to the samples ----------------------------------------
 //
 // The cartridge holds FF5's samples as BRR at 32 kHz; the PlayStation SPU plays 44.1 kHz SPU-ADPCM. So this

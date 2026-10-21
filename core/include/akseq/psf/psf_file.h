@@ -134,8 +134,36 @@ void rebuildTagSection(Psf& psf);
 // Resolve the `_lib` / `_lib2`... chain, depth-first, deepest library first — the ordering
 // documented by psflib: for a.psf with _lib=b.psf and _lib2=c.psf, where b.psf has
 // _lib=d.psf, the order is d, b, a, c.
+//
+// STRICT: a `_lib`/`_libN` naming a sibling that does not exist fails the whole load with Code::LibMissing.
+// For the tolerant form an individual PSF needs when its companion is absent, see below.
 [[nodiscard]] Result<std::vector<Psf>> loadChain(const std::filesystem::path& psfPath,
                                                  int maxDepth = kMaxLibDepth);
+
+// Result of a TOLERANT chain load. `missingLibraries` holds the tag values that named a sibling file
+// that does not exist, in the order they were encountered; empty on a fully resolved chain.
+struct ChainLoadReport {
+  std::vector<std::string> missingLibraries;
+};
+
+// Like loadChain, but a `_lib`/`_libN` whose sibling file is absent is SKIPPED and reported instead of
+// failing the whole load. A corrupt/malformed library file, a reference that leaves the directory, or
+// depth overflow still fails. When nothing is missing the behaviour and order are exactly loadChain's.
+//
+// WHAT THE TOLERANT ORDER IS, AND WHY. Strict loadChain places `self` immediately after the chain of the
+// FIRST reference that resolved, and any remaining numbered libraries follow it. The tolerant form keeps
+// that shape over the references that remain: with `_lib` missing but `_lib2` present the chain is
+// [lib2's chain, self], so the surviving library is still the BASE image (its entry point drives, its
+// samples load) and the file's own overlay is superimposed on top of it. With nothing resolvable beside
+// it, the chain is [self] -- the individual-PSF case this exists for: the file's own enclosed data is
+// what plays.
+//
+// `report` may be null. When it is non-null its list is CLEARED first, so it always describes this call
+// (and it can be reused across loads). On failure the report is left with whatever was skipped before the
+// failing member and must not be read as a complete answer.
+[[nodiscard]] Result<std::vector<Psf>> loadChainAllowMissingLibraries(
+    const std::filesystem::path& psfPath, ChainLoadReport* report = nullptr,
+    int maxDepth = kMaxLibDepth);
 
 // A PSF `length` or `fade` value as seconds.
 //

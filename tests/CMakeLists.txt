@@ -47,6 +47,15 @@ target_link_libraries(psf_robustness PRIVATE akseq_core)
 # exactly what makes it safe to register. Its own scratch directory is relative and gitignored.
 add_test(NAME gate_psf_robustness COMMAND psf_robustness)
 
+# A PSF WITH NO `.psflib` BESIDE IT (docs/108). The strict chain load refuses a missing `_lib` -- that
+# stays true, and gate_psf_robustness pins it. The open path's tolerant form keeps the members that DO
+# exist and reports the missing one, so an individual PSF that carries its own samples still loads.
+# Fixture-free: the test writes its own PSF files.
+add_executable(psf_library_optional psf_library_optional.cpp)
+target_link_libraries(psf_library_optional PRIVATE akseq_core)
+target_compile_options(psf_library_optional PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME psf_library_optional COMMAND psf_library_optional)
+
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)
 
@@ -1181,6 +1190,18 @@ target_compile_options(ff4_spc_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissi
 target_compile_definitions(ff4_spc_export PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
 add_test(NAME ff4_spc_export COMMAND ff4_spc_export)
 set_tests_properties(ff4_spc_export PROPERTIES SKIP_RETURN_CODE 3)
+
+# AN INDIVIDUAL FF4 `.spc`, WITH ITS SAMPLES FROM THE SNAPSHOT ITSELF (docs/108). The open path used to
+# refuse a lone FF4 snapshot because the cartridge's sample table is not there; the driver's own runtime
+# (start, loop) record table at ARAM $1F00 is. This test decodes a real snapshot, builds the bank from
+# that table, and -- when the FF4 cartridge fixture is present -- proves the record order is the song's
+# sample-manifest order by matching each record's BRR bytes to the cartridge's sample table.
+add_executable(ff4_spc_import ff4_spc_import.cpp)
+target_link_libraries(ff4_spc_import PRIVATE akseq_core)
+target_compile_options(ff4_spc_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff4_spc_import PRIVATE "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME ff4_spc_import COMMAND ff4_spc_import)
+set_tests_properties(ff4_spc_import PROPERTIES SKIP_RETURN_CODE 3)
 
 # THE FF4 "OUT OF MEMORY" EXPORT REGRESSION (user report, 2026-10-19). A long/edited song must re-export by
 # placing its track streams in the base snapshot's free ARAM spans instead of refusing, with every sample and

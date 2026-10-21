@@ -611,6 +611,13 @@ class MainWindow : public QMainWindow {
   // one the snapshot holds and applies that variant's command table, opcode meanings and tempo law.
   bool openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label, bool fromRom);
 
+  // THE FF4 `.spc` ROUTE (docs/108): one snapshot, decoded from its own ARAM, with its sample bank built
+  // from the driver's loaded-sample record table at ARAM $1F00 (`play::buildFf4SpcBankForImport`).
+  // Separate from `openV4Spc` for the same reason that one is separate from the FF5 path: three drivers,
+  // three decoders, three bank sources. This is the route the user's "individual SPC files" request
+  // needs, because FF4 was the one family whose lone snapshot was still refused.
+  bool openFf4Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label, bool fromRom);
+
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //
   // The FF4 and NES imports both have a report for exactly this reason (`snesImportReport`,
@@ -726,6 +733,18 @@ class MainWindow : public QMainWindow {
   // song's own sample bank was installed, and the output target the session resolved (ff9 by default).
   // A line containing FAIL makes `--selftest-psx` exit non-zero; absent fixtures are reported as SKIP.
   [[nodiscard]] std::vector<std::string> psxImportSelfTest();
+
+  // ONE FILE, AND ONLY THE SAMPLES IT ENCLOSES (docs/108). The user's request: "start supporting
+  // individual SPC files PSF files? (without psflibs) ... individual SPCs and PSFs will only take the
+  // sample libraries from those files." This drives the SHIPPING load paths (`openSpc` for a lone FF4
+  // snapshot, `openSong` for a self-contained PSF and for a PSF whose `_lib` names a sibling that is not
+  // there) and asserts, per case: the song loaded, the sample bank was built from the file, and the
+  // status bar carries the enclosed-samples notice. A case whose fixture is absent reports SKIP; a line
+  // containing FAIL makes `--selftest-individual` exit non-zero.
+  [[nodiscard]] std::vector<std::string> individualFileSelfTest();
+  // THE NOTICE'S WIRING, READABLE WITHOUT A SCREEN: the sentence the status bar is showing for the
+  // loaded document, or an empty string when the document did not come from a single enclosed file.
+  [[nodiscard]] QString enclosedSamplesNoticeText() const;
 
   // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider
   // for the track list pane and keep it persistent? all dividers need to be persistent."* Movement is
@@ -1822,6 +1841,20 @@ class MainWindow : public QMainWindow {
   // too small a buffer). Both were silent before this pair; now both are said in a red status-bar
   // readout that stays while the fault does and clears itself when it does not.
   QLabel* audioAlert_ = nullptr;
+  // THE ENCLOSED-SAMPLES NOTICE, the second permanent readout in the status bar and the user's own
+  // request: "note on the status bar at the bottom of the application when a song is loaded saying
+  // 'Loading SPC/PSF File, only using enclosed samples. For full sample library, open minipsf, ROM or
+  // ISO'". It is a permanent widget for the same reason the audio warning is: a song opened from ONE
+  // file keeps that property for as long as it is loaded, so a timed `showMessage` would either vanish
+  // while it is still true or be overwritten by the loaded-song summary (which is itself a message).
+  // It is hidden whenever the document's samples came from a full source (a ROM, a resolved psflib
+  // set, an ISO) and hidden on a new/empty song.
+  QLabel* enclosedSamplesNotice_ = nullptr;
+  // TRUE WHEN THE LOADED DOCUMENT IS A PSF WITH NO RESOLVED `_lib` (a self-contained song, or one whose
+  // library was missing and whose own enclosed data was used). Set by `openSong`; cleared by
+  // `setLoadedDocument` for every non-PSF document, so a ROM/NES/new-song load cannot inherit it.
+  bool psfSelfContained_ = false;
+  void setEnclosedSamplesNotice(bool on);
   QTimer* audioHealthTimer_ = nullptr;
   // The counters at the previous poll, so a drop is read as a rate per second rather than a total.
   std::uint64_t lastUnderruns_ = 0;

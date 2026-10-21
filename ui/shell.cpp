@@ -3576,6 +3576,25 @@ void MainWindow::buildUi() {
           .arg(theme_.warning.name()));
   statusBar()->addPermanentWidget(audioAlert_);
 
+  // THE ENCLOSED-SAMPLES NOTICE, the user's second request of the same round: "note on the status bar at the
+  // bottom of the application when a song is loaded saying 'Loading SPC/PSF File, only using enclosed
+  // samples. For full sample library, open minipsf, ROM or ISO' (well, you can word it better than that to
+  // fit but yeah)". A permanent readout, for the same reason the audio warning above is one: the property
+  // holds for as long as that document is loaded, so a timed message would either vanish while it is still
+  // true or be replaced by the loaded-song summary - which is itself a `showMessage` with no timeout.
+  //
+  // The colour is the Theme's accent, not a literal (the project has one Theme), and the label carries the
+  // sentence as its TOOLTIP as well so a user on a narrow window, where the text is clipped, can still read
+  // it. `setEnclosedSamplesNotice` owns both show and hide.
+  enclosedSamplesNotice_ = new QLabel(this);
+  enclosedSamplesNotice_->setObjectName(QStringLiteral("enclosedSamplesNotice"));
+  enclosedSamplesNotice_->setVisible(false);
+  enclosedSamplesNotice_->setTextFormat(Qt::PlainText);
+  enclosedSamplesNotice_->setStyleSheet(
+      QStringLiteral("QLabel#enclosedSamplesNotice { color: %1; padding: 0px 8px; }")
+          .arg(theme_.accentHover.name()));
+  statusBar()->addPermanentWidget(enclosedSamplesNotice_);
+
   // ONE POLL PER SECOND. A dropout count is a rate, not an instant: the warning has to be able to say
   // "N in the last second", and a faster poll would report the same dropout repeatedly. One second is
   // also long enough that the monitor itself costs nothing measurable.
@@ -5122,7 +5141,8 @@ void MainWindow::onFileOpenRequested() {
 
   if (choiceDlg.choice() == OpenChoice::Folder ||
       choiceDlg.choice() == OpenChoice::NesRom ||
-      choiceDlg.choice() == OpenChoice::Rom) {
+      choiceDlg.choice() == OpenChoice::Rom ||
+      choiceDlg.choice() == OpenChoice::File) {
     if (playback_.isPlaying()) {
       playback_.pause();
       transport_->setPlaying(false);
@@ -5178,9 +5198,43 @@ void MainWindow::onFileOpenRequested() {
     if (extension == ".nes") {
       openNesRom(chosenPath);
     } else if (extension == ".spc") {
-      openSpc(chosenPath);
+      // THE REFUSAL IS REPORTED. This call discarded its return value and its error, so a snapshot the
+      // build cannot place (an FF4 file before this round, an unknown driver on any) produced NO sentence
+      // at all: the user clicked a file and the window appeared to ignore it. The same
+      // `status.load.failed` sentence the PSF routes show puts the reason where the user is looking.
+      QString spcError;
+      if (!openSpc(chosenPath, &spcError) && !spcError.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", spcError.toStdString()}}));
+      }
     } else {
       openRom(chosenPath);
+    }
+  } else if (choiceDlg.choice() == OpenChoice::File) {
+    // ---- ONE FILE, AND NOTHING ELSE (the user's request: "individual SPC files PSF files (without
+    // psflibs) ... individual SPCs and PSFs will only take the sample libraries from those files") ----
+    //
+    // The extension picks the loader, exactly as the SFC/SNES card already does for `.spc`; every other
+    // extension goes down the PSF route, whose own magic check decides whether the file IS a PSF. The
+    // samples come from inside the file: for an SPC that is the captured ARAM's sample directory (or, for
+    // FF4, the driver's loaded-sample record table in ARAM), and for a PSF the flattened program image.
+    // When a PSF still names a `.psflib` that is not beside it, `openSong`'s tolerant chain keeps the
+    // file's own data and the song imports from that; the status-bar notice then says so.
+    const QString start = songFolderFilePath_.isEmpty()
+                              ? QString()
+                              : QFileInfo(songFolderFilePath_).absolutePath();
+    const QString filter = QStringLiteral("%1;;%2").arg(uiText("io.filter.individual"),
+                                                         uiText("io.filter.allFiles"));
+    const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.file"), start, filter);
+    if (chosen.isEmpty()) return;
+    const std::filesystem::path chosenPath = akseq::ui::songPath(chosen);
+    std::string extension = chosenPath.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    QString loadError;
+    const bool loaded =
+        extension == ".spc" ? openSpc(chosenPath, &loadError) : openSong(chosen, &loadError);
+    if (!loaded && !loadError.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", loadError.toStdString()}}));
     }
   }
 }
@@ -8100,6 +8154,11 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // THE MAPPER'S REVERB ROW, for the same reason: a catalog entry no call site reaches is a FAIL here
       // rather than an English word or a bracketed key in one locale only.
       "map.reverb",          "map.reverb.hint",    "map.reverb.none",
+      // THE INDIVIDUAL SPC/PSF FILE CARD AND ITS STATUS-BAR NOTICE (docs/108). Listed because the notice is
+      // the user's own requested sentence and the one new string a user reads on every single-file load: a
+      // call site that resolved it through something else would show a raw key under the status bar in one
+      // locale only, which no screenshot of an English run would catch.
+      "open.file",           "open.file.desc",     "io.filter.individual", "status.enclosedSamples",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -9818,6 +9877,202 @@ std::vector<std::string> MainWindow::psxImportSelfTest() {
   return out;
 }
 
+std::vector<std::string> MainWindow::individualFileSelfTest() {
+  // ONE FILE, AND ONLY THE SAMPLES IT ENCLOSES (docs/108). Why this check exists rather than leaving the
+  // feature to the core tests: `tests/ff4_spc_import` proves the ARAM record table builds a bank and
+  // `tests/psf_library_optional` proves the tolerant chain keeps the members that exist, but neither can
+  // prove the SHELL wiring - that the `.spc` route reaches the FF4 decoder, that a lone PSF reaches the
+  // tolerant load, and that the status bar actually shows the user's sentence. This drives the shipping
+  // entry points (`openSpc`, `openSong`) and reads the session state plus the notice back.
+  std::vector<std::string> out;
+  int failures = 0;
+
+  const auto countNotes = [this]() {
+    std::size_t notes = 0;
+    for (const auto& track : seq_.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+      }
+    }
+    return notes;
+  };
+  const auto bankRows = [this]() -> std::size_t {
+    return playback_.bank() != nullptr ? playback_.bank()->articulationCount() : 0;
+  };
+  // ONE RESULT LINE PER CASE. `FAIL` is what main.cpp scans for, so the exit code follows the measurement.
+  const auto report = [&out, &failures](bool pass, const char* id, const std::string& detail) {
+    out.push_back(std::string(pass ? "PASS individual " : "FAIL individual ") + id + ": " + detail);
+    if (!pass) ++failures;
+  };
+  const auto noticeShown = [this]() { return !enclosedSamplesNoticeText().isEmpty(); };
+
+  // ---- 1..3. SPC FILES. FF4 is the newly supported family (the lone snapshot used to be refused); FF5
+  // and Chrono Trigger already opened and are here because the NOTICE is new for them too. Each must reach
+  // its own driver, build a bank from the file's own ARAM, and raise the notice.
+  struct SpcCase {
+    const char* id;
+    const char* path;
+    const char* driver;
+  };
+  const SpcCase spcCases[] = {
+      {"ff4spc", "FF4SNES/01 The Prelude.spc", "ff4"},
+      {"ff5spc", "FF5SNES/101 Ahead on our Way.spc", "ff5"},
+      {"ctspc", "CTSNES/101 Presentiment.spc", "ff6"},
+  };
+  for (const SpcCase& testCase : spcCases) {
+    if (!std::filesystem::exists(testCase.path)) {
+      out.push_back(std::string("SKIP individual ") + testCase.id + ": fixture " + testCase.path + " absent");
+      continue;
+    }
+    QString error;
+    if (!openSpc(std::filesystem::path(testCase.path), &error)) {
+      report(false, testCase.id, "openSpc failed: " + error.toStdString());
+      continue;
+    }
+    const std::size_t notes = countNotes();
+    const std::size_t rows = bankRows();
+    const bool pass = driverId_ == testCase.driver && !seq_.tracks.empty() && notes > 0 && rows > 0 &&
+                      noticeShown();
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "driver=%s tracks=%zu notes=%zu bankRows=%zu notice=%s enclosed-only=%s",
+                  driverId_.c_str(), seq_.tracks.size(), notes, rows, noticeShown() ? "shown" : "MISSING",
+                  psfSelfContained_ ? "n/a(spc)" : "no");
+    report(pass, testCase.id, line);
+  }
+
+  // ---- 4. A SELF-CONTAINED PSF: FF9's whole set is one `.psf` per song with no `_lib`, so the flattened
+  // program IS the file. The samples must come from the image the importer synthesizes, and the notice
+  // must be up.
+  {
+    const char* id = "ff9psf";
+    const char* path = "FF9PSF/101 The Place I'll Return to Someday.psf";
+    if (!std::filesystem::exists(path)) {
+      out.push_back(std::string("SKIP individual ") + id + ": fixture " + path + " absent");
+    } else {
+      QString error;
+      if (!openSong(QString::fromUtf8(path), &error)) {
+        report(false, id, "openSong failed: " + error.toStdString());
+      } else {
+        char line[512];
+        std::snprintf(line, sizeof(line),
+                      "driver=%s tracks=%zu notes=%zu bankRows=%zu notice=%s selfContained=%s",
+                      driverId_.c_str(), seq_.tracks.size(), countNotes(), bankRows(),
+                      noticeShown() ? "shown" : "MISSING", psfSelfContained_ ? "yes" : "no");
+        report(driverId_ == "ff9" && countNotes() > 0 && bankRows() > 0 && noticeShown() &&
+                   psfSelfContained_,
+               id, line);
+      }
+    }
+  }
+
+  // ---- 5. A PSF THAT NAMES A LIBRARY WHICH IS NOT BESIDE IT, AND STILL PLAYS. This is the user's exact
+  // sentence - "the PSFLibs missing will force the samples to come from the PSF's" - exercised on a file
+  // that DOES enclose its samples: a self-contained FF9 document with an `_lib` tag added, written to a
+  // scratch folder with nothing beside it. The strict chain must reject it, the tolerant one must keep the
+  // file, and the loader must play it.
+  {
+    const char* id = "psf-missing-lib";
+    const char* sourcePath = "FF9PSF/101 The Place I'll Return to Someday.psf";
+    if (!std::filesystem::exists(sourcePath)) {
+      out.push_back(std::string("SKIP individual ") + id + ": fixture " + sourcePath + " absent");
+    } else {
+      auto parsed = akseq::psf::parseFile(akseq::ui::songPath(QString::fromUtf8(sourcePath)));
+      if (!parsed.ok()) {
+        report(false, id, "could not parse the source fixture: " + parsed.error.detail);
+      } else {
+        akseq::psf::Psf modified = parsed.value;
+        modified.tags.set("_lib", "missing library.psflib");
+        akseq::psf::rebuildTagSection(modified);
+        auto serialized = akseq::psf::serialize(modified);
+        std::error_code ec;
+        const std::filesystem::path dir = "scratch/selftest-individual";
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path outPath = dir / "selfcontained naming a missing library.psf";
+        bool wrote = serialized.ok();
+        if (wrote) {
+          std::ofstream file(outPath, std::ios::binary);
+          wrote = static_cast<bool>(file) && static_cast<bool>(file.write(
+              reinterpret_cast<const char*>(serialized.value.data()),
+              static_cast<std::streamsize>(serialized.value.size())));
+        }
+        if (!wrote) {
+          report(false, id, "could not write the crafted case to " + outPath.string());
+        } else {
+          QString error;
+          const bool loaded = openSong(QString::fromStdString(outPath.string()), &error);
+          if (!loaded) {
+            report(false, id, "openSong failed although the file encloses its samples: " +
+                                  error.toStdString());
+          } else {
+            char line[512];
+            std::snprintf(line, sizeof(line),
+                          "driver=%s notes=%zu bankRows=%zu notice=%s selfContained=%s missingLib=%s",
+                          driverId_.c_str(), countNotes(), bankRows(),
+                          noticeShown() ? "shown" : "MISSING", psfSelfContained_ ? "yes" : "no",
+                          "missing library.psflib");
+            report(driverId_ == "ff9" && countNotes() > 0 && bankRows() > 0 && noticeShown() &&
+                       psfSelfContained_,
+                   id, line);
+          }
+        }
+      }
+    }
+  }
+
+  // ---- 6. A PSF WHOSE MISSING LIBRARY CARRIED THE DRIVER AND THE SAMPLES: Chrono Trigger's overlays are
+  // 1-2 KB each and `ct.psflib` is not shipped beside them (docs/105 section 5). The FILE cannot play, and
+  // the refusal must NAME the library instead of the old bare "chain: LibMissing".
+  {
+    const char* id = "psf-overlay-refused";
+    const char* path = "CTPSX/101 Presentiment.psf";
+    if (!std::filesystem::exists(path)) {
+      out.push_back(std::string("SKIP individual ") + id + ": fixture " + path + " absent");
+    } else if (std::filesystem::exists("CTPSX/ct.psflib")) {
+      out.push_back(std::string("SKIP individual ") + id +
+                    ": ct.psflib is present, so this is not the missing-library case");
+    } else {
+      QString error;
+      const bool loaded = openSong(QString::fromUtf8(path), &error);
+      const std::string detail = error.toStdString();
+      const bool namesLibrary = detail.find("ct.psflib") != std::string::npos;
+      const bool explains = detail.find("library") != std::string::npos;
+      char line[512];
+      std::snprintf(line, sizeof(line), "loaded=%s error=\"%s\"", loaded ? "yes" : "no", detail.c_str());
+      report(!loaded && namesLibrary && explains, id, line);
+    }
+  }
+
+  // ---- 7. A FULL SAMPLE LIBRARY IS NOT AN INDIVIDUAL FILE: the FF7 MiniPSF set resolves its psflib, so
+  // the notice must be DOWN even though the document is one song. This is the check that keeps the notice
+  // honest - without it, "enclosed samples only" would be shown for a set that has its whole bank.
+  {
+    const char* id = "ff7psf-with-lib";
+    const char* path = "FF7PSF/101 The Prelude.minipsf";
+    if (!std::filesystem::exists(path)) {
+      out.push_back(std::string("SKIP individual ") + id + ": fixture " + path + " absent");
+    } else {
+      QString error;
+      const bool loaded = openSong(QString::fromUtf8(path), &error);
+      if (!loaded) {
+        report(false, id, "openSong failed: " + error.toStdString());
+      } else {
+        char line[512];
+        std::snprintf(line, sizeof(line), "driver=%s notice=%s selfContained=%s",
+                      driverId_.c_str(), noticeShown() ? "shown" : "hidden",
+                      psfSelfContained_ ? "yes" : "no");
+        report(driverId_ == "ff7" && countNotes() > 0 && bankRows() > 0 && !noticeShown() &&
+                   !psfSelfContained_,
+               id, line);
+      }
+    }
+  }
+
+  out.push_back(std::string("individual: ") +
+                (failures == 0 ? "PASS" : "FAIL: " + std::to_string(failures) + " case(s) failed"));
+  return out;
+}
+
 QWidget* MainWindow::dialogForCheck(const QString& which) {
   // Photographing a dialog needs it CONSTRUCTED and SHOWN, not exec()d - a modal loop blocks the timer
   // that takes the picture. So each branch builds the real dialog with representative values and hands
@@ -10990,22 +11245,20 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     return false;
   }
 
-  // ---- FF4 SNAPSHOTS: NOT (YET) A SUPPORTED ENTRY POINT, AND SAID SO RATHER THAN HALF-DONE ----------
+  // ---- FF4 SNAPSHOTS ARE THEIR OWN ENTRY POINT NOW (docs/108) ---------------------------------------
   //
-  // FF4 already has a working import, but it goes through the ROM (`openRom` -> `listSnesSongs` ->
-  // `decodeSnesSongToFf7`), and that path needs the ROM's song table to know which song is which. A
-  // single FF4 snapshot has no such table — it is one already-loaded song with no id — so opening one
-  // would mean deciding FF4's identity from nothing. That is a real piece of work rather than a routing
-  // detail, and pretending otherwise would produce an FF4 song labelled with a guessed title and number.
-  // Reported honestly here so the card does not silently accept a file it cannot place.
+  // This used to be a refusal: FF4's import went through the ROM, whose song table is what says which
+  // song a byte stream is, and a lone snapshot carries no such table. Two facts make the refusal
+  // unnecessary, and the user asked for it directly ("start supporting individual SPC files PSF files?
+  // (without psflibs) ... individual SPCs and PSFs will only take the sample libraries from those
+  // files"):
+  //   * the song does not have to be IDENTIFIED to play: the driver already loaded it and its eight track
+  //     pointers sit at ARAM $2000, which is what `decodeSpcToFf7` walks;
+  //   * the samples are inside the file too: the driver's loaded-sample record table at ARAM $1F00 is the
+  //     bank's source (`play::buildFf4SpcBankForImport`).
+  // The title is the snapshot's own ID666 field, never a title guessed from a song table.
   if (!ff5.isFf5) {
-    if (error) {
-      *error = QStringLiteral(
-                   "%1 is an FF4 snapshot. FF4 music opens from its ROM on this card; a single .spc has "
-                   "no song table, so the song cannot be identified yet.")
-                   .arg(label.isEmpty() ? QStringLiteral("this image") : label);
-    }
-    return false;
+    return openFf4Spc(bytes, error, label, fromRom);
   }
 
   // ---- DECODE FF5 ----------------------------------------------------------------------------------
@@ -11533,6 +11786,15 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   selectedEditIndex_ = 0;
   refreshEditActions();
   resetReverbPlaybackState();
+  // THE DOCUMENT KIND IS SET BEFORE THE REFRESH, for the same reason the route flag is: `refreshFromModel`
+  // composes the enclosed-samples notice from it (docs/108), and this route used to publish the document
+  // afterwards, so the notice would describe the PREVIOUS load. The bytes are the same either way - a ROM
+  // route passes the SYNTHESISED snapshot, and the cartridge is offered as a second hex source.
+  setLoadedDocument(bytes, label.isEmpty() ? QString::fromStdString(song.title) : label, "spc");
+  // THE ROUTE FLAG IS SET BEFORE THE REFRESH. `refreshFromModel` composes the enclosed-samples notice from
+  // it (docs/108), so a value assigned afterwards would describe the PREVIOUS load: a real `.spc` opened
+  // after a ROM-derived one would inherit the ROM's "no notice" answer.
+  sourceSpcFromRom_ = fromRom;
   refreshFromModel();
 
   // THE LOADED SNAPSHOT IS THE DRIVER BASE THE SPC EXPORT FOLLOWS (docs/87 §1). `bytes` is exactly what
@@ -11542,11 +11804,135 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   sourceSpcBytes_ = bytes;
   sourceSpcDriverId_ = "ff5";
   sourceSpcFromRom_ = fromRom;
-  // THE HEX VIEWER'S CONTAINER SOURCE, for the same reason the PSF branch keeps its file (docs/89). A ROM
-  // route passes the SYNTHESISED snapshot as `bytes`: that snapshot is the music's own document, and the
-  // cartridge is offered as a second row from `romBytes_` — the user opened a ROM and the music lives in this.
-  setLoadedDocument(bytes,
-                    label.isEmpty() ? QString::fromStdString(song.title) : label, "spc");
+  // THE HEX VIEWER'S CONTAINER SOURCE WAS PUBLISHED BEFORE `refreshFromModel` above (docs/89 + docs/108):
+  // the notice is composed there from the document kind, and a load that published its document afterwards
+  // left the notice describing the previous song. The bytes are the same ones: a ROM route passes the
+  // SYNTHESISED snapshot as `bytes`, and the cartridge is offered as a second row from `romBytes_`.
+  hexSequenceMatchesImage_ = false;
+  return true;
+}
+
+// =====================================================================================================
+// THE FF4 `.spc` ROUTE: ONE SNAPSHOT, ITS OWN SONG, ITS OWN SAMPLES (docs/108)
+// =====================================================================================================
+//
+// WHY THIS EXISTS. FF4's import has always gone through the cartridge, because the ROM's song table is
+// what says which song a byte stream is. A lone snapshot has no such table - it is ONE song, already
+// loaded - so the old code refused it with a sentence. The user's request is exactly the case that
+// refusal excluded ("start supporting individual SPC files PSF files ... individual SPCs and PSFs will
+// only take the sample libraries from those files"), and nothing about playback actually needs the
+// identity: `decodeSpcToFf7` walks the loaded song's own track pointers at ARAM $2000, and the samples
+// are in the file as the driver's runtime loaded-sample record table at ARAM $1F00. So this route is
+// two snapshots reads and one conversion, with the title from the file's own ID666 field.
+bool MainWindow::openFf4Spc(std::vector<std::uint8_t>& bytes, QString* error, const QString& label,
+                            bool fromRom) {
+  namespace snes = akseq::codec::snes;
+  const auto loaded = snes::loadSpc(bytes);
+  if (!loaded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("SPC: %1").arg(QString::fromStdString(loaded.error.detail));
+    }
+    return false;
+  }
+  const snes::SpcFile& spc = loaded.value;
+  const std::string title = label.isEmpty() ? spc.title : label.toStdString();
+
+  // ---- THE BANK FIRST, BECAUSE THE CONVERSION'S PROGRAM MODE FOLLOWS THE BANK THAT WILL PLAY ---------
+  //
+  // `replaceSoundbank` makes the converter emit the raw `0x40 + k` operand instead of an FF4 sample id
+  // (it has no ROM manifest to resolve one), and the snapshot bank's `programMap` is keyed by exactly
+  // those numbers. Building the bank afterwards would mean converting against one decision and playing
+  // another - the mismatch the FF5 path's long comment records as "wrong samples play".
+  std::string bankDetail;
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::play::buildFf4SpcBankForImport(bytes, &bankDetail);
+  snesBankDetail_ = bankDetail;
+  replaceSnesBank_ = bank != nullptr && !bank->empty();
+  snesForceReplaceBank_ = false;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  rememberedSnesReverb_ = -1;
+
+  snes::SnesConvertOptions options{};
+  options.replaceSoundbank = replaceSnesBank_;
+  // No song table means no ordinal; 1 is the honest default (the same one the FF5 direct route uses when
+  // it is opened from a file rather than from the ROM's list).
+  options.songId = 1;
+  // THE SNAPSHOT'S OWN ECHO COMES THROUGH `decodeSpcToFf7` (EDL/FIR/EON from the DSP block, docs/31), so
+  // nothing here pins a preset: this is the one route where the echo state IS the file.
+  auto converted = snes::decodeSpcToFf7(bytes, options);
+  if (!converted.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("FF4 decode: %1").arg(QString::fromStdString(converted.error.detail));
+    }
+    return false;
+  }
+  seq_ = std::move(converted.value);
+
+  // THIS SONG IS ITS OWN MUSIC SYSTEM: no translation modal (source ff4 == target ff4), and the output
+  // target resolves through the registry's "own writer" rule to ff4. `driverId_` is what the Song Info
+  // pane's hardware readout and the export path follow.
+  driverId_ = "ff4";
+  snesMappingDecision_ = "skipped: FF4 -> FF4 needs no translation (PASS)";
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  // ---- A REAL FF7 HOST IMAGE, the same resolution order every SNES route uses ------------------------
+  //
+  // `flattened_` is the FF7 image an export builds on and `AkaoBank::find` reads for the transport's
+  // "bank in use" line; without it an FF5 snapshot reported "bank in use: NONE" while its own bank was
+  // loaded (the FF5 route's comment measures both symptoms). One rule, so the routes cannot disagree.
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto hostChain = akseq::psf::loadChain(defaultPsf);
+      if (hostChain.ok()) {
+        auto hostFlat = akseq::psf::flatten(hostChain.value);
+        if (hostFlat.ok()) flattened_ = hostFlat.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  std::string bankLabel;
+  if (bank != nullptr && !bank->empty()) {
+    bankLabel = "FF4 sample bank (" + std::to_string(bank->articulationCount()) + " articulation" +
+                (bank->articulationCount() == 1 ? "" : "s") + ", from this snapshot)";
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  // THE SONG'S IDENTITY BEFORE THE REFRESH: `refreshFromModel` composes the status-bar summary from
+  // `songPath_` and the title, so publishing them afterwards leaves the bar describing the previous load
+  // (the first FF4 snapshot showed "no song | 8 tracks | 873 notes" beside a correctly drawn roll).
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  // THE DOCUMENT KIND BEFORE THE REFRESH: `refreshFromModel` composes the enclosed-samples notice from it
+  // (docs/108), and this route used to publish the document afterwards.
+  setLoadedDocument(bytes, label.isEmpty() ? QString::fromStdString(spc.title) : label, "spc");
+  // THE ROUTE FLAG BEFORE THE REFRESH, because `refreshFromModel` composes the enclosed-samples notice
+  // from it - and an individual FF4 file IS the enclosed case (a synthesised ROM image is not).
+  sourceSpcFromRom_ = fromRom;
+  refreshFromModel();
+
+  // THE LOADED SNAPSHOT IS THE DOCUMENT: the hex viewer's container source, and (for a same-game export)
+  // the unedited `.spc` the writer follows. `fromRom` is false for every real file; it exists because the
+  // shared byte-level entries can in principle be handed a synthesised image.
+  sourceSpcBytes_ = bytes;
+  sourceSpcDriverId_ = "ff4";
+  // (`setLoadedDocument`, the title and `songPath_` were published before `refreshFromModel` above.)
   hexSequenceMatchesImage_ = false;
   return true;
 }
@@ -11680,17 +12066,25 @@ bool MainWindow::openV4Spc(std::vector<std::uint8_t>& bytes, QString* error, con
   selectedEditIndex_ = 0;
   refreshEditActions();
   resetReverbPlaybackState();
+  // THE SONG'S IDENTITY BEFORE THE REFRESH (the FF4 route's twin): the status-bar summary is composed
+  // from `songPath_` and the title inside `refreshFromModel`, so a late assignment describes the previous
+  // load. This route published them afterwards, which is why a lone CT snapshot's bar read "no song".
+  songDisplayTitle_ = title;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
+                  .arg(QString::fromStdString(title));
+  // THE DOCUMENT KIND BEFORE THE REFRESH: `refreshFromModel` composes the enclosed-samples notice from it
+  // (docs/108), and this route used to publish the document after the refresh.
+  setLoadedDocument(bytes, label.isEmpty() ? QString::fromStdString(spc.title) : label, "spc");
+  // THE ROUTE FLAG BEFORE THE REFRESH (the FF5 route's twin): the enclosed-samples notice is composed
+  // inside `refreshFromModel` from this member.
+  sourceSpcFromRom_ = fromRom;
   refreshFromModel();
 
   // THE LOADED SNAPSHOT IS THE DOCUMENT the hex viewer and a future exporter read.
   sourceSpcBytes_ = bytes;
   sourceSpcDriverId_ = "ff6";
-  sourceSpcFromRom_ = fromRom;
-  songDisplayTitle_ = title;
-  songPath_ = QStringLiteral("[%1] %2")
-                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(title) : songSourceLabel_)
-                  .arg(QString::fromStdString(title));
-  setLoadedDocument(bytes, label.isEmpty() ? QString::fromStdString(spc.title) : label, "spc");
+  // (`setLoadedDocument`, the title and `songPath_` were published before `refreshFromModel` above.)
   hexSequenceMatchesImage_ = false;
   return true;
 }
@@ -14800,15 +15194,66 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   }
   songFolderFilePath_ = QString::fromStdString(fsPath.string());
 
+  // ---- THE `_lib` CHAIN, STRICTLY FIRST AND TOLERANTLY SECOND (docs/108) ---------------------------
+  //
+  // A `.minipsf` is an OVERLAY: it names the `.psflib` that carries its driver and sample bank through
+  // `_lib`. The user's request is to support "individual ... PSF files (without psflibs) ... the PSFLibs
+  // missing will force the samples to come from the PSF's", so a missing companion is no longer a dead
+  // end. The strict load runs first and stays the authority for a NORMAL set (same order, same errors);
+  // only Code::LibMissing - a sibling that is simply not there - falls back to the tolerant load, which
+  // keeps the members that exist and reports what is missing. Corruption, a `..`-escaping reference and
+  // depth overflow still fail: "missing" must never be read as "malformed".
+  akseq::psf::ChainLoadReport chainReport;
   auto chain = akseq::psf::loadChain(fsPath);
+  if (!chain.ok() && chain.error.code == akseq::psf::Code::LibMissing) {
+    auto tolerant = akseq::psf::loadChainAllowMissingLibraries(fsPath, &chainReport);
+    if (!tolerant.ok()) {
+      if (error) {
+        *error = QStringLiteral("chain: %1: %2")
+                     .arg(QString::fromStdString(akseq::base::codeName(tolerant.error.code)),
+                          QString::fromStdString(tolerant.error.detail));
+      }
+      return false;
+    }
+    chain = std::move(tolerant);
+  }
   if (!chain.ok()) {
-    if (error) *error = QStringLiteral("chain: %1").arg(
-        QString::fromStdString(akseq::base::codeName(chain.error.code)));
+    // THE DETAIL, NOT ONLY THE CODE. This sentence used to be "chain: LibMissing" with the library's
+    // name dropped, so the user could not tell which file to fetch.
+    if (error) {
+      *error = QStringLiteral("chain: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(chain.error.code)),
+                        QString::fromStdString(chain.error.detail));
+    }
     return false;
   }
+  // WHETHER THE SAMPLES CAN ONLY COME FROM THIS FILE. With no resolved `_lib` the chain is one member -
+  // the file itself - and its flattened image is the only source of samples there is. Two or more
+  // members means a library WAS beside it, so the full sample set is available and the enclosed-samples
+  // notice would be a lie. The status bar reads this through `refreshFromModel`.
+  const bool samplesFromThisFileOnly = chain.value.size() == 1;
+  psfSelfContained_ = samplesFromThisFileOnly;
+  // ON ANY LATER FAILURE, A MISSING LIBRARY IS NAMED. An overlay alone carries its sequence and nothing
+  // else, so the per-format importers refuse it ("NoSequence", "no AKAO bank in this image", "the shared
+  // bank ... is missing"); that refusal must say the file needs the `.psflib` it names, not leave the
+  // user thinking the file itself is broken.
+  const auto withLibraryNote = [&](QString message) {
+    if (chainReport.missingLibraries.empty()) return message;
+    std::string names;
+    for (const std::string& name : chainReport.missingLibraries) {
+      if (!names.empty()) names += ", ";
+      names += name;
+    }
+    return message + QStringLiteral("; this file names %1 as its library, which is not beside it, so "
+                                    "only the samples it encloses could be used")
+                       .arg(QString::fromStdString(names));
+  };
   auto program = akseq::psf::flatten(chain.value);
   if (!program.ok()) {
-    if (error) *error = QStringLiteral("flatten: %1").arg(QString::fromStdString(program.error.detail));
+    if (error) {
+      *error = withLibraryNote(
+          QStringLiteral("flatten: %1").arg(QString::fromStdString(program.error.detail)));
+    }
     return false;
   }
   songPath_ = resolvedPath;
@@ -14892,9 +15337,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         akseq::codec::akao::importFf8(program.value.image, program.value.loadVma, ff8Options);
     if (!imported.ok()) {
       if (error) {
-        *error = QStringLiteral("FF8 import: %1: %2")
-                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
-                          QString::fromStdString(imported.error.detail));
+        *error = withLibraryNote(QStringLiteral("FF8 import: %1: %2")
+                                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                          QString::fromStdString(imported.error.detail)));
       }
       return false;
     }
@@ -15117,9 +15562,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     auto imported = akseq::codec::akao::importFf9(program.value.image, program.value.loadVma, ff9Options);
     if (!imported.ok()) {
       if (error) {
-        *error = QStringLiteral("FF9 import: %1: %2")
-                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
-                          QString::fromStdString(imported.error.detail));
+        *error = withLibraryNote(QStringLiteral("FF9 import: %1: %2")
+                                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                          QString::fromStdString(imported.error.detail)));
       }
       return false;
     }
@@ -15305,10 +15750,10 @@ bool MainWindow::openSong(const QString& path, QString* error) {
                                                         program.value.loadVma, psxOptions);
     if (!imported.ok()) {
       if (error) {
-        *error = QStringLiteral("%1 import: %2: %3")
-                     .arg(QString::fromStdString(psxSourceId),
-                          QString::fromStdString(akseq::base::codeName(imported.error.code)),
-                          QString::fromStdString(imported.error.detail));
+        *error = withLibraryNote(QStringLiteral("%1 import: %2: %3")
+                                     .arg(QString::fromStdString(psxSourceId),
+                                          QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                          QString::fromStdString(imported.error.detail)));
       }
       return false;
     }
@@ -15346,9 +15791,9 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
     if (!decoded.ok()) {
       if (error)
-        *error = QStringLiteral("decode: %1: %2")
-                     .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
-                          QString::fromStdString(decoded.error.detail));
+        *error = withLibraryNote(QStringLiteral("decode: %1: %2")
+                                     .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
+                                          QString::fromStdString(decoded.error.detail)));
       return false;
     }
     seq_ = std::move(decoded.value);
@@ -15971,6 +16416,20 @@ void MainWindow::refreshFromModel() {
                                                      {"tracks", std::to_string(seq_.tracks.size())},
                                                      {"notes", std::to_string(seq_.noteCount)},
                                                      {"path", songPath_.toStdString()}}));
+  // THE ENCLOSED-SAMPLES NOTICE, at the one place every load path ends (docs/108). It is a PERMANENT
+  // readout rather than a message: the loaded-song summary just above is itself a `showMessage` with no
+  // timeout, so a timed notice would be replaced before it could be read. Two documents carry the claim,
+  // and they are the two the user named:
+  //   * a `.spc` opened as a FILE - the snapshot's captured ARAM holds the whole sample set it has. A
+  //     snapshot SYNTHESISED from a ROM is not this case (`sourceSpcFromRom_`): the cartridge IS the full
+  //     library, so telling the user to open a ROM while one is open would be wrong;
+  //   * a PSF with no resolved `_lib` (`psfSelfContained_`) - self-contained by construction (FF9, FF1
+  //     Origins, a self-contained FF8 or an exported FF7 file), or one whose library was absent and whose
+  //     own enclosed data was used instead.
+  // A loaded MiniPSF + psflib set has its full sample bank beside it, so it shows nothing.
+  const bool samplesEnclosedOnly = (documentKind_ == "spc" && !sourceSpcFromRom_) ||
+                                   (documentKind_ == "psf" && psfSelfContained_);
+  setEnclosedSamplesNotice(samplesEnclosedOnly);
   // (The target-bank binding is driven by the user-facing Change dialog and a visible load; an automatic
   // re-entry from here stalled a headless run on 2026-10-18, so it is deliberately not scheduled here.)
 }
@@ -17639,6 +18098,11 @@ void MainWindow::setLoadedDocument(std::vector<std::uint8_t> bytes, QString labe
   documentBytes_ = std::move(bytes);
   documentLabel_ = std::move(label);
   documentKind_ = kind == nullptr ? std::string() : std::string(kind);
+  // THE ENCLOSED-SAMPLES STATE BELONGS TO A PSF, AND ONLY TO THE LOAD THAT SET IT (docs/108). Every other
+  // document kind - a ROM, an NES image, a new song - means the samples did NOT come from the opened file,
+  // so a flag left over from a previous PSF must not keep the status-bar notice up. The PSF path sets it
+  // again after this call (`openSong` records the chain it actually resolved).
+  if (documentKind_ != "psf") psfSelfContained_ = false;
   hexNeedsRefresh_ = true;
 }
 
@@ -17649,7 +18113,33 @@ void MainWindow::clearLoadedDocument() {
   documentBytes_.clear();
   documentLabel_.clear();
   documentKind_.clear();
+  // ...and with no document there is no "samples came from this file" claim either.
+  psfSelfContained_ = false;
   hexNeedsRefresh_ = true;
+}
+
+// THE STATUS-BAR NOTICE FOR A SONG OPENED FROM ONE FILE (docs/108). Shown while the loaded document's
+// samples can only be the ones the file encloses, hidden otherwise; the text is resolved at CALL time so a
+// language change re-words the same sentence. The label carries the sentence as its tooltip too, because a
+// narrow window clips it.
+void MainWindow::setEnclosedSamplesNotice(bool on) {
+  if (enclosedSamplesNotice_ == nullptr) return;
+  if (!on) {
+    if (enclosedSamplesNotice_->isHidden() && enclosedSamplesNotice_->text().isEmpty()) return;
+    enclosedSamplesNotice_->clear();
+    enclosedSamplesNotice_->setToolTip(QString());
+    enclosedSamplesNotice_->setVisible(false);
+    return;
+  }
+  const QString sentence = uiText("status.enclosedSamples");
+  if (enclosedSamplesNotice_->text() != sentence) enclosedSamplesNotice_->setText(sentence);
+  enclosedSamplesNotice_->setToolTip(sentence);
+  enclosedSamplesNotice_->setVisible(true);
+}
+
+QString MainWindow::enclosedSamplesNoticeText() const {
+  if (enclosedSamplesNotice_ == nullptr || enclosedSamplesNotice_->isHidden()) return QString();
+  return enclosedSamplesNotice_->text();
 }
 
 std::vector<HexPane::Source> MainWindow::buildHexSources() {

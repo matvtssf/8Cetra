@@ -76,6 +76,14 @@ $cases = @(
   # real ct.psflib is beside its songs; the check reports SKIP for it otherwise.
   @{ flag = "selftest-psx";          args = @();                                                        needs = "the FFAPSX/FF12PSF folders (CT optional)";
      needsPaths = @("FFAPSX", "FF12PSF") },
+  # INDIVIDUAL SPC/PSF FILES (docs/108). The user's request: "start supporting individual SPC files PSF
+  # files? (without psflibs) ... individual SPCs and PSFs will only take the sample libraries from those
+  # files". The check opens a lone FF4 `.spc`, a self-contained PSF and a PSF whose `_lib` names an absent
+  # library, and asserts the loaded song, the bank built from the file, and the enclosed-samples notice in
+  # the status bar. It writes one crafted PSF to `scratch/selftest-individual` and needs the FF7 PSF set for
+  # the "full library present, so no notice" case.
+  @{ flag = "selftest-individual";   args = @();                                                        needs = "the FF4/FF5/CT/FF9/FF7 fixture folders";
+     needsPaths = @("FF4SNES", "FF5SNES", "CTSNES", "FF9PSF", "FF7PSF") },
   # THE PS1 -> SNES CONVERT (the user's 2026-10-19 scenario 1). The FF7 fixture is opened under ff4/ff5/ff6
   # by the check itself, Convert Original is answered through the same function the modal's accept button
   # calls, and each exported `.spc` is re-decoded: bank, sample manifest and sequence are asserted. It writes

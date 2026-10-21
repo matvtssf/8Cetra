@@ -39,6 +39,10 @@ struct CommandLineOptions {
   // one document per family through the same `openSong` path a Song List click uses, and asserts the
   // session state the user's imports depend on (source driver id, notes, sample bank, default ff9 target).
   QCommandLineOption psxImportTestOption{QStringLiteral("uninitialised")};
+  // THE INDIVIDUAL SPC/PSF FILE CHECK (docs/108): a lone FF4 snapshot, a self-contained PSF and a PSF
+  // whose `_lib` is missing, driven through the shipping load paths; it asserts the song, the bank built
+  // from the file, and the status-bar notice.
+  QCommandLineOption individualTestOption{QStringLiteral("uninitialised")};
   QCommandLineOption playOption{QStringLiteral("uninitialised")};
   QCommandLineOption reportOption{QStringLiteral("uninitialised")};
   QCommandLineOption editTestOption{QStringLiteral("uninitialised")};
