@@ -498,7 +498,16 @@ Ff6AramProbe probeFf6SpcAram(std::span<const std::uint8_t> aram) {
   //
   // AND THE PER-SLOT TUNING TABLE, from the same driver's instrument loader (FF6: $1A00, CT: $1F00). The
   // bank builder uses it to give each slot its pitch instead of the bank's default unity key.
-  probe.tuningTableAram = findV4InstrumentTables(aram).tuning;
+  //
+  // THE SAME LOADER NAMES THE PER-PROGRAM ENVELOPE PAGE (its third/fourth `mov a,page+y` pair reads
+  // `$XX80`/`$XX81` -- FF6 `$1A80`, CT `$1F80`). That page is what gives a Chrono Trigger note its
+  // cartridge envelope: nothing in this tree read it before, so every CT note kept the bank's neutral
+  // `$FF/$E0` (sustain rate 0 = hold for ever). Recorded here and used by `decodeFf6AramSongToFf7`.
+  {
+    const CtInstrTables tables = findV4InstrumentTables(aram);
+    probe.tuningTableAram = tables.tuning;
+    probe.adsrTableAram = tables.adsr;
+  }
   if (probe.variant == Ff6Variant::FinalFantasy6) {
     if (kSongInitImmediateAram + kSongInitImmediate.size() > aram.size() ||
         !bytesEqual(aram, kSongInitImmediateAram, kSongInitImmediate)) {
@@ -583,6 +592,19 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
         "not an AKAO SNES V4 snapshot this build can read (FF6 or Chrono Trigger): " + probe.reason);
   }
 
+  // CHRONO TRIGGER'S PER-PROGRAM ENVELOPE TABLE, FROM THIS SNAPSHOT'S OWN ARAM. The driver's instrument
+  // loader names the page (`Ff6AramProbe::adsrTableAram`: ARAM `$1F80` for CT) and the pairs sit at
+  // `page + 2*program`; without them a CT `$DC` emits no envelope at all and every note keeps the bank's
+  // neutral `$FF/$E0` -- sustain rate 0, "hold for ever" (docs/46 section 2.2). Supplied here rather than
+  // baked into the converter because a `.spc` IS the oracle for its own song: the table is runtime state
+  // the cartridge does not carry in a directly readable form (measured: the per-song pairs are not in the
+  // ROM verbatim). An FF6 snapshot keeps its own per-song path through `songOrdinal`.
+  Ff6ConvertOptions effective = options;
+  std::size_t ctSlotEnvelopes = 0;
+  if (probe.variant == Ff6Variant::ChronoTrigger && effective.songOrdinal < 0) {
+    ctSlotEnvelopes = ff6FillCtSlotEnvelopesFromAram(aram, probe.adsrTableAram, effective);
+  }
+
   // THE SYNTHETIC IMAGE THE ROM DECODER WALKS. Its layout must satisfy `buildFf6AramImage`'s
   // conditions: the header sits 0x24 bytes BEFORE the region it describes, and `window + D` equals the
   // region's offset. `window` is the one unknown - in a cartridge it is the 64 KiB bank base - so it is
@@ -622,7 +644,7 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
   if (!decoded.ok()) {
     return failed<akao::Sequence>(decoded.error.code, decoded.error.detail);
   }
-  auto converted = convertFf6SongToFf7(decoded.value, options);
+  auto converted = convertFf6SongToFf7(decoded.value, effective);
   if (!converted.ok()) {
     return failed<akao::Sequence>(converted.error.code, converted.error.detail);
   }
@@ -636,6 +658,14 @@ base::Result<akao::Sequence> decodeFf6AramSongToFf7(std::span<const std::uint8_t
       " track(s), span " + std::to_string(probe.span) +
       " byte(s); the driver's static tables were checked against the documented copies before the "
       "decode ran");
+  if (probe.variant == Ff6Variant::ChronoTrigger) {
+    converted.value.diagnostics.push_back(
+        "CT envelope table: ARAM $" + hex16(probe.adsrTableAram) + " (the page the driver's instrument "
+        "loader names), " + std::to_string(ctSlotEnvelopes) +
+        " program slot(s) with a real (ADSR1, ADSR2) pair; each $DC/$E1 for such a program now emits the "
+        "cartridge's own envelope through the docs/46 tables, and a slot holding 00/00, FF/FF or the "
+        "C2/1F pointer filler emits nothing (the bank's envelope stands)");
+  }
   return converted;
 }
 

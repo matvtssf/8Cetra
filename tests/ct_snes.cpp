@@ -62,6 +62,7 @@
 #include "akseq/codec/snes/akao_snes_v4.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/codec/snes/akao_snes_v3_convert.h"  // docs/46's AR/DR/SR tables: the emitted ADSR values
 #include "akseq/codec/snes/akao_snes_import_driver.h"  // the ff6 driver's song list (CT's titles)
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"  // the snapshots' recorded per-song slot plan
 #include "akseq/codec/snes/ct_rom_song_titles_generated.h"  // the same snapshots' ID666 titles
@@ -2253,6 +2254,235 @@ void ctDriverItems() {
   std::printf("  (the streamed-noise investigation is recorded in scratch/ct/noise_stream_report.txt)\n");
 }
 
+// --- N: CHRONO TRIGGER'S PER-PROGRAM ENVELOPE TABLE (the "missing ADSR" fix) -----------------------
+//
+// THE DEFECT THIS PINS, in the user's words: "some songs are missing adsr ... maybe ADSR is working but
+// miscalculated (it's FF6 SNES default output so it should be following the SNES ADSR rules)". The
+// cartridge's envelope shape for a note comes from the pair at ARAM `$1F80 + 2*program` (the driver's
+// instrument loader at `$1AD2` reads that page into the voice cells at `$F540/$F541`, and the snapshot's
+// live DSP ADSR1/ADSR2 registers agree with it). NO PATH IN THIS TREE READ IT, so every CT note kept the
+// bank's neutral `$FF/$E0` -- instant attack and sustain rate 0, which the S-DSP's rate table defines as
+// HOLD FOR EVER -- whatever the song asked for. The audible decay of a CT instrument IS its sustain rate,
+// so that is exactly "missing ADSR".
+//
+// THE NEGATIVE CONTROLS ARE INSIDE THIS SECTION: the same synthetic song with the pair absent (the page
+// left zeroed) must emit NO envelope events, and a different pair must emit different values. A build that
+// ignores the table cannot pass both.
+namespace {
+
+std::size_t countOpcodeAllTracks(const akseq::codec::akao::Sequence& sequence, std::uint8_t opcode) {
+  std::size_t count = 0;
+  for (const auto& track : sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == opcode) ++count;
+    }
+  }
+  return count;
+}
+
+std::vector<std::uint8_t> operandsForOpcode(const akseq::codec::akao::Sequence& sequence,
+                                           std::uint8_t opcode) {
+  std::vector<std::uint8_t> out;
+  for (const auto& track : sequence.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == opcode && event.operandBytes >= 1) out.push_back(event.raw[0]);
+    }
+  }
+  return out;
+}
+
+// Write one S-DSP (ADSR1, ADSR2) pair into a synthetic snapshot's per-program page.
+void putSlotEnvelope(SyntheticSong& song, int program, std::uint8_t adsr1, std::uint8_t adsr2) {
+  const std::size_t at = 0x1F80u + 2u * static_cast<std::size_t>(program);
+  if (at + 1 < song.aram.size()) {
+    song.aram[at] = adsr1;
+    song.aram[at + 1] = adsr2;
+  }
+}
+
+}  // namespace
+
+void ctPerProgramEnvelopes() {
+  std::printf("N. CT's per-program envelope table at ARAM $1F80 (the missing-ADSR fix)\n");
+  // ---- 1. THE PAGE IS LOCATED, AND ITS FILLER IS NOT AN ENVELOPE ---------------------------------
+  {
+    SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger);
+    putSlotEnvelope(song, 32, 0xFF, 0xEE);  // a real pair, the shape Memories of Green has at slot 33
+    putSlotEnvelope(song, 33, 0xC2, 0x1F);  // the $1FC2 pointer filler -- NOT an envelope
+    putSlotEnvelope(song, 34, 0xFF, 0xFF);  // an untouched slot
+    putSlotEnvelope(song, 35, 0x8E, 0xE6);  // distinguishable fields: attack 14, decay 0, sustain rate 6
+    const snes::Ff6AramProbe probe = snes::probeFf6SpcAram(song.aram);
+    Check(probe.adsrTableAram == 0x1F80,
+          "the CT instrument loader names the envelope page at ARAM $1F80; got $" +
+              std::to_string(probe.adsrTableAram));
+    Check(probe.tuningTableAram == 0x1F00, "the same loader still names the tuning page at ARAM $1F00");
+    snes::Ff6ConvertOptions options;
+    const std::size_t filled =
+        snes::ff6FillCtSlotEnvelopesFromAram(song.aram, probe.adsrTableAram, options);
+    Check(filled == 2,
+          "two slots carry a real pair (32 and 35); the C2/1F filler and the FF/FF sentinel do not; got " +
+              std::to_string(filled));
+    Check(options.ctSlotEnvelopes[32].present && options.ctSlotEnvelopes[32].adsr1 == 0xFF &&
+              options.ctSlotEnvelopes[32].adsr2 == 0xEE,
+          "slot 32 keeps its $FF/$EE pair verbatim");
+    Check(!options.ctSlotEnvelopes[33].present,
+          "a C2/1F word is the table's pointer filler, not an envelope");
+    Check(!options.ctSlotEnvelopes[34].present, "FF/FF is an untouched slot, not an envelope");
+    Check(options.ctSlotEnvelopes[35].present && options.ctSlotEnvelopes[35].adsr1 == 0x8E &&
+              options.ctSlotEnvelopes[35].adsr2 == 0xE6,
+          "slot 35's $8E/$E6 pair is kept verbatim (attack 14, decay 0, sustain rate 6)");
+  }
+  // ---- 2. THE CONVERTER EMITS THE WHOLE ENVELOPE SET AT `$DC`, WITH THE TABLE'S VALUES -----------
+  {
+    SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger);
+    putSlotEnvelope(song, 32, 0xFF, 0xEE);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "the synthetic CT snapshot with a $1F80 pair decodes: " +
+                              (converted.ok() ? std::string("ok") : converted.error.detail));
+    if (converted.ok()) {
+      const auto& seq = converted.value;
+      // The synthetic stream has exactly one `$DC 32`, so exactly one envelope set (0xAD, 0xAE, 0xAF,
+      // 0xB1, 0xB2, 0xB7, 0xBB, 0xBF) can be in the song.
+      Check(countOpcodeAllTracks(seq, 0xAD) == 1,
+            "one `$DC` emits one envelope set: 1 AdsrAttackRate event; got " +
+                std::to_string(countOpcodeAllTracks(seq, 0xAD)));
+      const std::vector<std::uint8_t> attacks = operandsForOpcode(seq, 0xAD);
+      const std::vector<std::uint8_t> decays = operandsForOpcode(seq, 0xAE);
+      const std::vector<std::uint8_t> levels = operandsForOpcode(seq, 0xAF);
+      const std::vector<std::uint8_t> rates = operandsForOpcode(seq, 0xB1);
+      const std::vector<std::uint8_t> releases = operandsForOpcode(seq, 0xB2);
+      Check(attacks.size() == 1 && attacks[0] == snes::kFf5AttackRateToFf7[0x0F],
+            "attack rate: $FF's AR 15 through docs/46's linear table = " +
+                std::to_string(snes::kFf5AttackRateToFf7[0x0F]));
+      Check(decays.size() == 1 && decays[0] == snes::kFf5DecayRateToFf7[7],
+            "decay rate: $FF's DR 7 through docs/46's table = " +
+                std::to_string(snes::kFf5DecayRateToFf7[7]));
+      Check(levels.size() == 1 && levels[0] == 15,
+            "sustain level: $EE's SL 7 -> PS1 (SL*2)+1 = 15 (full sustain)");
+      Check(rates.size() == 1 && rates[0] == snes::kFf5SustainRateToFf7[14],
+            "sustain rate: $EE's SR 14 through docs/46's table = " +
+                std::to_string(snes::kFf5SustainRateToFf7[14]) + " (the audible decay)");
+      Check(releases.size() == 1 && releases[0] == snes::kFf5ReleaseRateFf7,
+            "release rate: the S-DSP's fixed KOFF fall, PS1 RR 6");
+      const std::vector<std::uint8_t> attackModes = operandsForOpcode(seq, 0xB7);
+      const std::vector<std::uint8_t> sustainModes = operandsForOpcode(seq, 0xBB);
+      const std::vector<std::uint8_t> releaseModes = operandsForOpcode(seq, 0xBF);
+      Check(attackModes.size() == 1 && attackModes[0] == 0,
+            "attack mode linear (0): the S-DSP's attack is a linear rise");
+      Check(sustainModes.size() == 1 && sustainModes[0] == 6,
+            "sustain mode 6 = exponential + decreasing (SR 14 is not the SR-0 hold)");
+      Check(releaseModes.size() == 1 && releaseModes[0] == 4, "release mode 4 = exponential");
+    }
+  }
+  // ---- 3. NEGATIVE CONTROL: WITHOUT A PAIR, NOTHING CROSSES --------------------------------------
+  {
+    // The `.spc` route fills the table from ARAM itself; this snapshot's page is left zeroed, so this is
+    // exactly what the app did before the fix. If the converter ever emits the envelope without reading
+    // the table, this check fails.
+    const SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "the synthetic CT snapshot with an empty $1F80 page still decodes");
+    if (converted.ok()) {
+      Check(countOpcodeAllTracks(converted.value, 0xAD) == 0 &&
+                countOpcodeAllTracks(converted.value, 0xB1) == 0,
+            "NEGATIVE CONTROL: with no pair in $1F80 the `$DC` emits NO envelope -- the defect this fix "
+            "removes");
+    }
+    // ... AND THE FF6 CONTROL: the same layout through FF6's driver must NOT take the CT branch.
+    const SyntheticSong ff6Song = makeSyntheticV4Song(Ff6Variant::FinalFantasy6);
+    const auto ff6Converted = snes::decodeFf6AramSongToFf7(ff6Song.aram);
+    Check(ff6Converted.ok(), "the synthetic FF6 snapshot still decodes");
+    if (ff6Converted.ok()) {
+      Check(countOpcodeAllTracks(ff6Converted.value, 0xAD) == 0,
+            "the CT envelope branch is VARIANT-GATED: an FF6 song with no per-song ordinal emits no "
+            "slot envelope (unchanged behaviour)");
+    }
+  }
+  // ---- 4. A DIFFERENT PAIR CHANGES THE EMITTED SUSTAIN RATE (the value is READ, not assumed) ------
+  {
+    SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger);
+    putSlotEnvelope(song, 32, 0xFF, 0xE6);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "the synthetic CT snapshot with an $E6 sustain rate decodes");
+    if (converted.ok()) {
+      const std::vector<std::uint8_t> rates = operandsForOpcode(converted.value, 0xB1);
+      Check(rates.size() == 1 && rates[0] == snes::kFf5SustainRateToFf7[6],
+            "changing the pair's sustain rate from 14 to 6 changes the emitted 0xB1 operand to " +
+                std::to_string(snes::kFf5SustainRateToFf7[6]) +
+                " -- the table is read, not a constant");
+    }
+  }
+  // ---- 5. `$E1` RELOADS THE PROGRAM IN FORCE ------------------------------------------------------
+  {
+    // The handoff records `$E1 AdsrDefault` being dropped with "the corpus issues this command 0 times" --
+    // a TRUE count of FF6's corpus and a false statement about CT's (four sites in Peaceful Days alone).
+    std::vector<std::uint8_t> track0 = {0xDC, 0x20, 0xE1, 0x00, 0xEB};
+    SyntheticSong song = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &track0);
+    putSlotEnvelope(song, 32, 0xFF, 0xEE);
+    const auto converted = snes::decodeFf6AramSongToFf7(song.aram);
+    Check(converted.ok(), "a synthetic CT stream with `$DC` then `$E1` decodes");
+    if (converted.ok()) {
+      Check(countOpcodeAllTracks(converted.value, 0xAD) == 2,
+            "`$DC` and its later `$E1` each emit the envelope set (2 attack events); got " +
+                std::to_string(countOpcodeAllTracks(converted.value, 0xAD)));
+    }
+    // NEGATIVE CONTROL for `$E1`: the same stream with no pair emits nothing.
+    SyntheticSong bare = makeSyntheticV4Song(Ff6Variant::ChronoTrigger, &track0);
+    const auto bareConverted = snes::decodeFf6AramSongToFf7(bare.aram);
+    Check(bareConverted.ok(), "the same `$DC`/`$E1` stream with an empty page decodes");
+    if (bareConverted.ok()) {
+      Check(countOpcodeAllTracks(bareConverted.value, 0xAD) == 0,
+            "NEGATIVE CONTROL: `$E1` with no supplied pair emits nothing, so the reload is read from the "
+            "table rather than invented");
+    }
+  }
+  // ---- 6. THE RETAIL FIXTURES: THE NAMED SONGS' PAIRS REACH THE MODEL ----------------------------
+  if (!fixturesPresent()) {
+    std::printf("N. retail envelope fixtures SKIPPED: CTSNES fixtures are absent\n");
+    return;
+  }
+  {
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath("105 Memories of Green.spc"));
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    Check(snapshot.ok(), "105 Memories of Green.spc is a usable .spc");
+    if (snapshot.ok()) {
+      const std::span<const std::uint8_t> aram = snapshot.value.aram();
+      Check(aram[0x1F80 + 2 * 33] == 0xFF && aram[0x1F80 + 2 * 33 + 1] == 0xEE,
+            "the cartridge's pair for Memories of Green's program 33 is $FF/$EE (sustain rate 14)");
+      const auto converted = snes::decodeFf6SpcToFf7(snapshot.value);
+      Check(converted.ok(), "105 Memories of Green.spc decodes");
+      if (converted.ok()) {
+        const std::vector<std::uint8_t> rates = operandsForOpcode(converted.value, 0xB1);
+        const bool hasSustain14 =
+            std::find(rates.begin(), rates.end(), snes::kFf5SustainRateToFf7[14]) != rates.end();
+        Check(hasSustain14,
+              "the converted Memories of Green carries the program-33 sustain rate as 0xB1 " +
+                  std::to_string(snes::kFf5SustainRateToFf7[14]) +
+                  " (the note no longer holds flat)");
+        Check(countOpcodeAllTracks(converted.value, 0xAD) >= 9,
+              "each of the song's nine $DC sites emitted an envelope set; got " +
+                  std::to_string(countOpcodeAllTracks(converted.value, 0xAD)));
+      }
+    }
+  }
+  {
+    const std::vector<std::uint8_t> bytes = readFile(fixturePath("104 Peaceful Days.spc"));
+    const auto snapshot = snes::SpcSnapshot::fromBytes(bytes);
+    Check(snapshot.ok(), "104 Peaceful Days.spc is a usable .spc");
+    if (snapshot.ok()) {
+      const auto converted = snes::decodeFf6SpcToFf7(snapshot.value);
+      Check(converted.ok(), "104 Peaceful Days.spc decodes");
+      if (converted.ok()) {
+        // 13 `$DC` sites + 4 `$E1 ADSR default reload` sites, all with a pair in the page: the count the
+        // --report prints, pinned so a regression to the old drop is visible here.
+        Check(countOpcodeAllTracks(converted.value, 0xAD) >= 17,
+              "Peaceful Days: 13 $DC + 4 $E1 sites each emit the envelope set (>= 17 attack events); got " +
+                  std::to_string(countOpcodeAllTracks(converted.value, 0xAD)));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2262,6 +2492,7 @@ int main() {
   ctRomGeneratedTables();
   malformedRomHeaders();
   percussionNoiseAndPwmLaw();
+  ctPerProgramEnvelopes();
   if (fixturesPresent()) {
     retailSnapshots();
     ctRomSlotBankParity();

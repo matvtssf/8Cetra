@@ -99,6 +99,16 @@ struct Ff6AramProbe {
   // instrument-loader shape (they differ only in destination pages), and the address is READ from the
   // loader's immediate rather than hard-coded, because one CT rip's driver image sits `$18` lower.
   std::uint16_t tuningTableAram = 0;
+
+  // WHERE THE DRIVER'S PER-PROGRAM ENVELOPE TABLE IS (0 when the instrument loader could not be located).
+  //
+  // The same instrument loader that names the tuning page also names the envelope page: its third
+  // `mov a,page+y` pair reads `$XX80` (FF6: ARAM `$1A80`, CT: `$1F80`) and the fourth `$XX81`, into the
+  // voice's runtime ADSR cells. CT's song programs are 32+, and the page carries one S-DSP (ADSR1, ADSR2)
+  // pair per program at `table + 2*program`; the unused tail holds `00/00`, `FF/FF` or a repeated `C2/1F`
+  // pointer filler. The `.spc` decode fills `Ff6ConvertOptions::ctSlotEnvelopes` from this page, which is
+  // what gives a CT song its cartridge envelopes (the defect this field was added for).
+  std::uint16_t adsrTableAram = 0;
   // The header's own fields: D (the track region address), E (the end address), and the eight pointers.
   std::uint16_t trackRegionAddr = 0;
   std::uint16_t endAddr = 0;

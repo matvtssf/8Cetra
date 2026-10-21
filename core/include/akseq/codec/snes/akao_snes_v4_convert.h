@@ -340,6 +340,45 @@ inline constexpr double kFf7TuningCentsPerUnit = 6.25;
 // collide with a melodic program: a CT `$DC` operand is an S-DSP SRCN slot and the S-DSP has 64 of them.
 inline constexpr std::int32_t kFf6CtPercussionProgramBase = 64;
 
+// --- CHRONO TRIGGER'S PER-PROGRAM ENVELOPE (the fix for CT's flat, hold-for-ever notes) ------------
+//
+// THE DEFECT. The CT driver's instrument loader (ARAM `$1AD2`; `$1ABA` in the `$18`-shifted rip) copies
+// each slot's two-byte S-DSP envelope pair out of the table at ARAM **`$1F80 + 2*program`** into the
+// voice's runtime cell when a note starts. No path in this tree read that table for CT, so every CT note
+// kept the bank's neutral `$FF/$E0` -- instant attack and **sustain rate 0**, which the S-DSP's own rate
+// table defines as HOLD FOR EVER (docs/46 section 2.2). That is the reported "missing ADSR": a piano whose
+// cartridge envelope decays at sustain rate 14 (a 3.0 ms step) held flat instead, and a song's per-program
+// envelope never reached the PSX side at all.
+//
+// THE TABLE IS REAL, AND IT IS PER SONG IN THE SLOTS A SONG USES. MEASURED over the 92 `CTSNES/*.spc`
+// captures: slots 0..31 hold the resident set's defaults (`FF/E0`, `00/00`, `FF/FF`) in every snapshot,
+// while the song programs (32+) carry real pairs that differ per song -- Memories of Green slot 33 =
+// `FF/EE`, Corridors of Time 32 = `FF/EE` and 35 = `FF/F0`, Ruined World 33 = `FF/EA`, Fanfare 1 34 =
+// `FF/EC`, Peaceful Days 33 = `FF/ED`, `102 Chrono Trigger` 32 = `FE/E0`. The pair means
+// AR(4) | DR(3) in ADSR1's low bits and SL(3) | SR(5) in ADSR2 (docs/46 section 2.1), and the snapshot's
+// per-voice shadow at ARAM `$F540` mirrors the live DSP ADSR1/ADSR2, which is how the table was proven to
+// be what note-on loads.
+struct Ff6CtSlotEnvelope {
+  std::uint8_t adsr1 = 0;   // S-DSP ADSR1: bit 7 = ADSR mode, bits 6-4 = decay rate, bits 3-0 = attack
+  std::uint8_t adsr2 = 0;   // S-DSP ADSR2: bits 7-5 = sustain level, bits 4-0 = sustain rate
+  bool present = false;     // false = no envelope in the table; the bank row's own envelope stands
+};
+
+// A pair the driver's table actually carries, as opposed to the unused tail's filler. MEASURED: once a
+// snapshot's song programs run out, the rest of the `$1F80` page holds a repeated `$C2/$1F` word (the
+// value `$1FC2`, the sequence-init pointer), and the page also carries `$00/$00` (an unloaded slot) and
+// `$FF/$FF` (untouched). A real cartridge instrument never uses `$C2/$1F`: as an envelope it would mean
+// sustain level 0 with sustain rate 31, an instant drop to silence, which no sample in the library has.
+[[nodiscard]] constexpr bool ff6CtSlotEnvelopePresent(std::uint8_t adsr1, std::uint8_t adsr2) noexcept {
+  if (adsr1 == 0x00 && adsr2 == 0x00) return false;
+  if (adsr1 == 0xFF && adsr2 == 0xFF) return false;
+  if (adsr1 == 0xC2 && adsr2 == 0x1F) return false;
+  return true;
+}
+
+// The S-DSP's SRCN operand is six bits, so no program above 63 exists to key this table.
+inline constexpr std::size_t kFf6CtSlotCount = 64;
+
 struct Ff6ConvertOptions {
   // FF6 sample number -> FF7 program, from the mapping modal. FF6 writes the operand STRAIGHT INTO SRCN,
   // so the key is a sample number and not a program in some other space (docs/49 section 10A).
@@ -357,6 +396,13 @@ struct Ff6ConvertOptions {
   // (`ff6_slot_map_generated.h`). -1 means "unknown", and then the per-song envelope is NOT emitted and the
   // program change carries no ADSR -- which is what happened for every song before this field existed.
   int songOrdinal = -1;
+
+  // CHRONO TRIGGER'S PER-PROGRAM ENVELOPE TABLE, keyed by the `$DC` operand (an S-DSP SRCN slot). The
+  // `.spc` route fills it from the loaded snapshot's own ARAM `$1F80` page inside
+  // `decodeFf6AramSongToFf7`; the ROM route fills it from the plan generated per ROM song index. When no
+  // entry is present the converter keeps the old behaviour (no slot envelope emitted), so a caller that
+  // supplies nothing -- including every FF6 caller -- is unchanged.
+  std::array<Ff6CtSlotEnvelope, kFf6CtSlotCount> ctSlotEnvelopes{};
 
   // THE TWO PATHS. False = CONVERT (carry FF6's LFO across, converted). True = ARRANGE (discard the FF6
   // LFO and use FF7's default vibrato, and map onto FF7's own samples).
@@ -394,6 +440,14 @@ struct Ff6ConvertOptions {
   // Which CPU-controlled branch to take (0 = StopAndReport, 1 = Tier 1 loop, 2 = Tier 2 gate 1, 3 = Tier 3 gate 2).
   int cpuJumpBranch = 0;
 };
+
+// FILL THE CT PER-PROGRAM ENVELOPE TABLE FROM A SNAPSHOT'S ARAM. `adsrTableAram` is the page the driver's
+// instrument loader names (`Ff6AramProbe::adsrTableAram`: ARAM `$1F80` for CT), and the pairs sit at
+// `table + 2*program`. Returns how many slots carry a real envelope (see `ff6CtSlotEnvelopePresent` for
+// what is rejected as filler). A zero page is refused rather than read as if it were a table.
+[[nodiscard]] std::size_t ff6FillCtSlotEnvelopesFromAram(std::span<const std::uint8_t> aram,
+                                                        std::uint16_t adsrTableAram,
+                                                        Ff6ConvertOptions& options) noexcept;
 
 // --- the conversion census -------------------------------------------------------------------
 

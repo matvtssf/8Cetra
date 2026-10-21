@@ -738,7 +738,53 @@ base::Result<bool> layOutSequence(Sequence& seq) {
   return out;
 }
 
+// EMIT ONE CARTRIDGE SLOT ENVELOPE AS THE WHOLE FF7 ENVELOPE SET, through docs/46's tables.
+//
+// This is the ONE place an S-DSP (ADSR1, ADSR2) slot pair becomes PSX events, shared by the FF6 per-song
+// table path and the Chrono Trigger per-program table path so the two cannot drift apart. The field order
+// is the S-DSP's own (docs/46 section 2.1): AR = ADSR1 bits 3-0, DR = ADSR1 bits 6-4, SL = ADSR2 bits 7-5,
+// SR = ADSR2 bits 4-0. The release is the hardware's fixed KOFF fall (docs/46 section 5.5: 8.00 ms on the
+// S-DSP, PS1 RR 6 exponential, 7.94 ms measured), because in ADSR mode the S-DSP has no programmable
+// release. The three mode bytes give the SNES shape: linear attack, exponential decreasing sustain (SR 0
+// is the only hold), exponential release -- the encoding `adsrFromFields` reads as bit 2 = exponential and
+// bit 1 (sustain only) = decreasing.
+//
+// THIS WAS THE BODY OF THE FF6 `$DC` HANDLER, hoisted unchanged: the FF6 per-song path and the CT
+// per-program path must emit the same events for the same pair, and tests pin both.
+void emitSnesSlotEnvelope(Build& build, std::uint8_t adsr1, std::uint8_t adsr2) {
+  const std::uint8_t sustainLevel = static_cast<std::uint8_t>(((adsr2 >> 5) & 0x07) * 2 + 1);
+  build.pushRaw(0xAD, Category::Control, "AdsrAttackRate", {kFf5AttackRateToFf7[adsr1 & 0x0F]});
+  build.pushRaw(0xAE, Category::Control, "AdsrDecayRate", {kFf5DecayRateToFf7[(adsr1 >> 4) & 0x07]});
+  build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel", {sustainLevel});
+  build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[adsr2 & 0x1F]});
+  build.pushRaw(0xB2, Category::Control, "AdsrReleaseRate", {kFf5ReleaseRateFf7});
+  build.pushRaw(0xB7, Category::Control, "AdsrAttackMode", {0});
+  build.pushRaw(0xBB, Category::Control, "AdsrSustainMode", {6});
+  build.pushRaw(0xBF, Category::Control, "AdsrReleaseMode", {4});
+}
+
 }  // namespace
+
+std::size_t ff6FillCtSlotEnvelopesFromAram(std::span<const std::uint8_t> aram,
+                                          std::uint16_t adsrTableAram, Ff6ConvertOptions& options) noexcept {
+  if (adsrTableAram == 0) return 0;
+  std::size_t filled = 0;
+  for (std::size_t slot = 0; slot < options.ctSlotEnvelopes.size(); ++slot) {
+    const std::size_t at = static_cast<std::size_t>(adsrTableAram) + 2u * slot;
+    if (at + 2 > aram.size()) break;
+    Ff6CtSlotEnvelope entry;
+    const std::uint8_t adsr1 = aram[at];
+    const std::uint8_t adsr2 = aram[at + 1];
+    if (ff6CtSlotEnvelopePresent(adsr1, adsr2)) {
+      entry.adsr1 = adsr1;
+      entry.adsr2 = adsr2;
+      entry.present = true;
+      ++filled;
+    }
+    options.ctSlotEnvelopes[slot] = entry;
+  }
+  return filled;
+}
 
 base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6ConvertOptions& options) {
   if (song.tracks.empty()) {
@@ -830,6 +876,10 @@ std::size_t adsrSlotEvents = 0;
     // program on either side of a `$FB`/`$FC` pair can be restored without a spurious `0xA1`.
     int ctEmittedProgram = -1;
     int ctMelodicProgram = -1;
+    // THE PROGRAM IN FORCE ON THE CARTRIDGE, as a `$DC` operand -- an S-DSP SRCN slot, NOT the mapped FF7
+    // program. It is what a `$E1` AdsrDefault reloads the envelope for, and the SRCN slot is what keys the
+    // CT per-program envelope table at ARAM `$1F80 + 2*program`.
+    int ctSourceProgram = -1;
     if (source.echoOn) {
       build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
     }
@@ -1468,6 +1518,7 @@ std::size_t adsrSlotEvents = 0;
           }
           build.pushRaw(0xA1, Category::Control, "ProgramChange",
                         {static_cast<std::uint8_t>(program & 0x7F)});
+          ctSourceProgram = a;
           // THE MELODIC PROGRAM, REMEMBERED FOR THE `$FB`/`$FC` PAIR. A CT percussion section changes the
           // note's meaning without changing the program, so when the mode switches back the FF7 stream must
           // re-state the track's melodic program -- a percussion program left in force would put a drum
@@ -1500,6 +1551,40 @@ std::size_t adsrSlotEvents = 0;
           // 5.2), which is why a full-sustain slot ($E0/$E5 and up) lands on 15. The commands below then
           // override individual fields at their own ticks, which is the cartridge's own order: the slot
           // envelope is written at note start, and a `$DF`/`$E0` later in the stream changes it.
+          //
+          // ---- AND THE SAME GESTURE FOR CHRONO TRIGGER, FROM ITS OWN TABLE -------------------------
+          //
+          // The FF6 branch below indexes FF6's per-song table, and `songOrdinal` is deliberately -1 for a
+          // CT song (it would name FF6's slots for a CT song), so before this branch a CT `$DC` emitted
+          // the program and NOTHING ELSE: every CT note kept the bank's neutral `$FF/$E0` -- sustain rate
+          // 0, which the S-DSP's rate table defines as HOLD FOR EVER -- no matter what the cartridge's
+          // table held. That is the reported "missing ADSR": the cartridge's sustain rate is the audible
+          // decay, and it never reached the PSX side.
+          //
+          // THE CT TABLE IS THE DRIVER'S OWN: a pair per program at ARAM `$1F80 + 2*program`, read by the
+          // instrument loader at `$1AD2` (`f6 80 1F` / `f6 81 1F`) into the voice cells at `$F540/$F541`,
+          // which the snapshot's live DSP registers prove. The `.spc` route fills this from the loaded
+          // snapshot's ARAM (`decodeFf6AramSongToFf7`); the ROM route fills it from the generated plan's
+          // copy for that ROM song index.
+          //
+          // A PAIR IS EMITTED ONLY WHEN THE TABLE CARRIES ONE. Unused slots hold `00/00`, `FF/FF` or the
+          // repeated `C2/1F` pointer filler; `ff6CtSlotEnvelopePresent` names all three rather than
+          // writing a `$C2/$1F` "envelope" (sustain level 0 with sustain rate 31 = instant silence).
+          if (options.songOrdinal < 0 && variant == Ff6Variant::ChronoTrigger) {
+            const Ff6CtSlotEnvelope* slot = nullptr;
+            if (a >= 0 && static_cast<std::size_t>(a) < options.ctSlotEnvelopes.size()) {
+              slot = &options.ctSlotEnvelopes[static_cast<std::size_t>(a)];
+            }
+            if (slot != nullptr && slot->present) {
+              emitSnesSlotEnvelope(build, slot->adsr1, slot->adsr2);
+              ++adsrSlotEvents;
+              tally.bump("$DC: Chrono Trigger's per-program envelope (ARAM $1F80 + 2*program) was emitted "
+                         "as 0xAD/0xAE/0xAF/0xB1/0xB2 plus the three mode bytes through the docs/46 tables");
+            } else {
+              tally.bump("$DC: this Chrono Trigger program has no envelope in the snapshot's $1F80 table, so "
+                         "the bank's own envelope stands");
+            }
+          }
           if (options.songOrdinal >= 0) {
             std::uint8_t adsr1 = 0;
             std::uint8_t adsr2 = 0;
@@ -1639,13 +1724,32 @@ std::size_t adsrSlotEvents = 0;
           tally.bump("$DF sustain LEVEL emitted as FF7 0xAF through the docs/46 table");
           break;
         case 0xE1:
-          // THE ONLY ONE THAT REALLY IS UNCONVERTIBLE, and the corpus never issues it (0 sites in 77
-          // songs). `$E1` reloads from the runtime `$1A80` table, which is per-song and not in the image
-          // (docs/49 section 14.5n), so there is no operand to convert. Rule A-1 still holds: no GAIN
-          // envelope is emitted for FF6 in any path.
-          tally.bump("$E1 ADSR default reload: the table it reads is runtime-built and not in the image, "
-                     "and the corpus issues this command 0 times");
-          break;
+          // `$E1` RELOADS THE CURRENT PROGRAM'S ENVELOPE PAIR. For FF6 that pair is runtime-built from the
+          // `$1A80` page and the FF6 corpus issues the command **0 times in 77 songs**, so the drop stands
+          // there -- but that zero was FF6's, and it was quoted as if it were the format's. For Chrono
+          // Trigger the command is used (four sites in Peaceful Days alone) and the pair is READABLE: the
+          // current program's entry in the same `$1F80` table the note-start loader reads, which the
+          // `.spc` route supplies. Dropping it left those sites on whatever `$DD`/`$E0` had last written
+          // instead of the cartridge's reload.
+          if (variant == Ff6Variant::ChronoTrigger) {
+            const Ff6CtSlotEnvelope* slot = nullptr;
+            if (ctSourceProgram >= 0 &&
+                static_cast<std::size_t>(ctSourceProgram) < options.ctSlotEnvelopes.size()) {
+              slot = &options.ctSlotEnvelopes[static_cast<std::size_t>(ctSourceProgram)];
+            }
+            if (slot != nullptr && slot->present) {
+              emitSnesSlotEnvelope(build, slot->adsr1, slot->adsr2);
+              ++adsrSlotEvents;
+              tally.bump("$E1 ADSR default reload: the current program's envelope was re-emitted from "
+                         "Chrono Trigger's $1F80 table");
+            } else {
+              tally.bump("$E1 ADSR default reload dropped: no Chrono Trigger envelope was supplied for the "
+                         "program in force");
+            }
+          } else {
+            tally.bump("$E1 ADSR default reload: FF6's table is runtime-built and not in the image, and the "
+                       "FF6 corpus issues this command 0 times");
+          }
           break;
         case 0xE2:  // LoopStart - the sequence's own loop, which the layout below marks
           tally.bump("$E2 loop start: represented as the track's loop point rather than as an FF7 0xC8, "
