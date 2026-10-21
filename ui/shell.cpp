@@ -34,6 +34,7 @@
 #include "akseq/codec/akao/akao_ff9_import.h"  // the FF9 (VERSION_3_2) input driver
 #include "akseq/codec/psx/sntp_import.h"       // the TOSE "SNTp" input driver (FF6 PSX, CT PSX)
 #include "akseq/codec/smd/smd_import.h"  // the Xenogears SMD/WDS input driver
+#include "akseq/codec/nds/nds_import.h"  // the Nitro SDAT input driver (2SF / .mini2sf)
 #include "akseq/codec/psx/sony_seq_import.h"   // the Sony SEQ+VAB input driver (FF5 PSX, FF1 Origins)
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
 #include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
@@ -4827,6 +4828,18 @@ void MainWindow::refreshSongPanel() {
   // check prints and no user-visible surface read -- so the running app showed a truncated song as a whole
   // one. This lifts them into `SongFacts::importNote`, which the Song Info pane shows in a warning colour.
   //
+  // AND THE LIFT HAD GONE MISSING: a later refactor kept this comment but not the assignment, so the row
+  // stayed hidden for every importer (the user's own list of a round's approximations included). Restored
+  // here from the sequence's own report, which every driver fills: the FF6/CT truncation reasons, the PSX
+  // sets' conversion tallies, the XG/NDS effect lines and the loop/ADSR approximations.
+  if (!seq_.diagnostics.empty()) {
+    QString note;
+    for (const std::string& line : seq_.diagnostics) {
+      if (!note.isEmpty()) note += QLatin1Char('\n');
+      note += QString::fromStdString(line);
+    }
+    facts.importNote = note;
+  }
 
   // THE DRIVER IN FORCE, which is a different fact from `driverId_` above: a ROM import stamps its
   // provenance there ("ff1"/"ff4"), and the Song Info pane's driver row must not show a music system this
@@ -5298,8 +5311,20 @@ void MainWindow::onFileOpenRequested() {
     const QString start = songFolderFilePath_.isEmpty()
                               ? QString()
                               : QFileInfo(songFolderFilePath_).absolutePath();
-    const QString filter = QStringLiteral("%1;;%2").arg(uiText("io.filter.individual"),
-                                                         uiText("io.filter.allFiles"));
+    // THE CATALOG'S FILTER TEXT SHIPS ITS WILDCARD LIST INLINE, so the two Nintendo DS extensions are
+    // appended to that same parenthesised list rather than rebuilding the localized description in a
+    // literal: `.mini2sf` is the same PSF-family container as `.minipsf` (version 0x24) and a `.2sf` may
+    // carry its own program, so without them this dialog hid the whole DS set. The SAVE filters
+    // (`io.filter.psf` in `exportPsf`) stay MiniPSF-only deliberately: writing a 2SF is unsupported.
+    QString individualFilter = uiText("io.filter.individual");
+    const qsizetype wildcardEnd = individualFilter.lastIndexOf(QLatin1Char(')'));
+    if (wildcardEnd > 0) {
+      individualFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf"));
+    } else {
+      individualFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf)")
+                             .arg(uiText("open.file"));
+    }
+    const QString filter = QStringLiteral("%1;;%2").arg(individualFilter, uiText("io.filter.allFiles"));
     const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.file"), start, filter);
     if (chosen.isEmpty()) return;
     const std::filesystem::path chosenPath = akseq::ui::songPath(chosen);
@@ -8908,7 +8933,7 @@ void MainWindow::refreshSongListPane() {
     return;
   }
 
-  // 3. Folder mode (.minipsf / .psf files)
+  // 3. Folder mode (PSF-family files: .minipsf / .psf / .mini2sf / .2sf, plus .spc snapshots)
   const auto paths = folderSongPaths();
   int current = songListPane_->currentRow();
   int active = -1;
@@ -9304,7 +9329,12 @@ void MainWindow::previewPlaySong(int row) {
   const bool isXg = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp &&
                     akseq::codec::smd::looksLikeXgImage(program.value.image,
                                                        program.value.loadVma);
-  if (isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg) {
+  // NINTENDO DS NITRO (docs/120): the 2SF preview runs the SAME `importNds` the open path runs, for the
+  // same reason the FF8/FF9 branch exists - the FF7 decoder below cannot read a DS ARM7 image, so a
+  // preview through it would report the generic error for every .mini2sf row.
+  const bool isNds = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg &&
+                     akseq::codec::nds::looksLikeNdsImage(program.value.image);
+  if (isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg || isNds) {
     akseq::codec::akao::Sequence sequence;
     std::shared_ptr<const akseq::play::AkaoBank> bank;
     QString importFailure;
@@ -9344,6 +9374,23 @@ void MainWindow::previewPlaySong(int row) {
       auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma, xgOptions);
       if (!imported.ok()) {
         importFailure = QStringLiteral("XGPSX import: %1: %2")
+                            .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                 QString::fromStdString(imported.error.detail));
+      } else {
+        sequence = std::move(imported.value.sequence);
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+    } else if (isNds) {
+      // The 2SF song selection is the mini2sf's two-byte overlay; like the other non-AKAO imports its
+      // converted timeline is the song's own control flow, so no length clamp is applied and the PSF tag
+      // stays the Player's window.
+      akseq::codec::nds::NdsSongSelection ndsSelection;
+      ndsSelection.overlayVma = program.value.overlayVma;
+      ndsSelection.overlay = std::span<const std::uint8_t>(program.value.overlay);
+      auto imported = akseq::codec::nds::importNds(program.value.image, program.value.loadVma,
+                                                   ndsSelection);
+      if (!imported.ok()) {
+        importFailure = QStringLiteral("NDS import: %1: %2")
                             .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
                                  QString::fromStdString(imported.error.detail));
       } else {
@@ -12737,8 +12784,16 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
     // too: it is the SPC700's own snapshot of ONE song, a whole soundtrack folder of them is what FF4/FF5/FF6
     // and Chrono Trigger ship as, and the list is where a user picks a song by name. Opening one dispatches
     // to the `.spc` route (`openSong`), so the row behaves like every other row here.
-    const auto ext = entry.path().extension().string();
-    if (ext == ".minipsf" || ext == ".psf" || ext == ".spc") found.push_back(entry.path());
+    // THE NINTENDO DS SETS ARE THE SAME CONTAINER FAMILY (2026-10-21): `.mini2sf` is a 2SF overlay and
+    // `.2sf` a full program, exactly as `.minipsf` / `.psf` are for PSF1, so both are listed and opened
+    // by the same `openSong` (which detects the DS image structurally, never by extension). Compared
+    // lowercased so a set unpacked with upper-case extensions is still listed.
+    std::string ext = entry.path().extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf") {
+      found.push_back(entry.path());
+    }
   }
   std::sort(found.begin(), found.end());
   return found;
@@ -15683,6 +15738,21 @@ bool MainWindow::openSong(const QString& path, QString* error) {
     if (psxSourceId.empty()) psxSourceId = "ff6psx";
   }
   const bool isPsx = isPsxSony || isPsxSntp;
+  // NINTENDO DS NITRO (docs/120, 2026-10-21): the fourth input family, and the first one that is not a
+  // PS-X EXE at all. A `.2sflib` chain flattens to a DS ARM7 firmware image plus its SDAT archive, and the
+  // `.mini2sf`'s whole contribution is a two-byte overlay (address 0x000D0FC0) that selects an SDAT
+  // INFO/SEQ record. `importNds` needs that overlay (`psf::Program::overlayVma` / `overlay`), so the
+  // selection is built from the flattened program here and the SONG RECORD is not guessed from the image.
+  // Detection is structural and last, so the AKAO and PlayStation predicates above keep their files.
+  const bool isNds = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg &&
+                     akseq::codec::nds::looksLikeNdsImage(program.value.image);
+  std::string ndsSourceId;
+  if (isNds) {
+    // The archive's own SYMB names identify the set ("ctds"/"ff3ds"/"ff4ds"); a standard Nitro archive
+    // whose names match none is the general row, whose driver preference is ff9 as well.
+    ndsSourceId = akseq::codec::nds::ndsGameId(program.value.image);
+    if (ndsSourceId.empty()) ndsSourceId = "nds";
+  }
   // THE OUTPUT TARGET IS RESOLVED BEFORE THE IMPORT, because the importer is told how many tracks the
   // target's model may keep (docs/86): a static FF7 target gets the old 24-channel conversion, while an
   // FF8/FF9 target is a dynamic allocator with no per-track voice, so the import passes the 32-track model
@@ -15697,6 +15767,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   const std::string sourceSystemId = isFf8   ? "ff8"
                                      : isFf9 ? "ff9"
                                      : isXg  ? "xgpsx"
+                                     : isNds ? ndsSourceId
                                      : isPsx ? psxSourceId
                                              : "ff7";
   const std::string outputTarget = outputTargetForLoadedSong(sourceSystemId);
@@ -16209,6 +16280,60 @@ bool MainWindow::openSong(const QString& path, QString* error) {
       }
     }
     arrangedOnHostBank_ = false;
+  } else if (isNds) {
+    // ---- NINTENDO DS NITRO SDAT (docs/120, implemented 2026-10-21) --------------------------------
+    //
+    // A 2SF chain flattens to a DS ARM7 firmware image plus its SDAT archive, and the `.mini2sf` adds
+    // exactly one thing: a two-byte overlay (address 0x000D0FC0) naming the SDAT INFO/SEQ record. The
+    // flatten carries that overlay out separately (`psf::Program::overlayVma` / `overlay`) because two
+    // bytes inside a 20 MB image are not a decodable header; `importNds` is what turns them into SSEQ
+    // plus bank. The source image is NOT kept in `flattened_` (that member is the FF7 host image the
+    // export paths build on), so a real FF7 host is resolved the same way the FF8/FF9/XG branches do.
+    akseq::codec::nds::NdsSongSelection ndsSelection;
+    ndsSelection.overlayVma = program.value.overlayVma;
+    ndsSelection.overlay = std::span<const std::uint8_t>(program.value.overlay);
+    auto imported = akseq::codec::nds::importNds(program.value.image, program.value.loadVma,
+                                                 ndsSelection);
+    if (!imported.ok()) {
+      // A bare `.2sflib` opened directly has no overlay and is refused by name rather than guessed at
+      // record 0; a corrupt set names the failing record in the detail.
+      if (error) {
+        *error = withLibraryNote(QStringLiteral("NDS import: %1: %2")
+                                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                          QString::fromStdString(imported.error.detail)));
+      }
+      return false;
+    }
+    seq_ = std::move(imported.value.sequence);
+    auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
+    const std::size_t programs = bank->articulationCount();
+    loadedSourceBank_ = bank;
+    importedBank = std::move(bank);
+    importedBankLabel = imported.value.bankLabel + " (" + std::to_string(seq_.tracks.size()) +
+                        " tracks, " + std::to_string(programs) + " programs)";
+    sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+        std::move(imported.value.sourceInstruments));
+    sourceProgramArtIds_ = imported.value.programArtIds;
+    driverId_ = ndsSourceId;
+    // A REAL FF7 HOST IMAGE, for the export/instrument-catalogue paths exactly as the XG/PSX imports
+    // (same fallback order: beside the song, then the project's FF7 fixture set).
+    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
+        akseq::codec::akao::looksLikeFf9Image(flattened_)) {
+      flattened_.clear();
+      std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
+                                                          : (songFolder_ / "101 The Prelude.minipsf");
+      if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
+        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+      }
+      if (std::filesystem::exists(hostPsf)) {
+        if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+          if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+            flattened_ = std::move(hostFlat.value.image);
+          }
+        }
+      }
+    }
+    arrangedOnHostBank_ = false;
   } else {
     auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
     if (!decoded.ok()) {
@@ -16651,10 +16776,15 @@ void MainWindow::applyInstrumentPanelContext() {
   const akseq::config::MusicSystemDriver& driver = runningDriver();
   // THE OUTPUT DRIVER, as a fact from the shell: the pane never guesses which stream is being written.
   instruments_->setOutputDriverId(std::string(driver.id));
-  // THE SONG'S OWN INSTRUMENT SET, when it came from an FF8/FF9 import. A song opened afterwards clears
-  // this in `refreshFromModel`, so the two cannot describe different songs.
-  if (sourceInstruments_ == nullptr || playback_.bank() == nullptr || driverId_ != "ff8" &&
-                                                                        driverId_ != "ff9") {
+  // THE SONG'S OWN INSTRUMENT SET, when the input driver carried one: the FF8/FF9 imports, and since the
+  // NDS round the Nintendo DS 2SF imports, whose `importNds` fills the same `SourceInstrumentSet` from the
+  // SBNK/SWAR the song actually selects. A song opened afterwards clears this in `refreshFromModel`, so the
+  // two cannot describe different songs.
+  const bool driverCarriesSourceInstruments =
+      driverId_ == "ff8" || driverId_ == "ff9" || driverId_ == "ctds" || driverId_ == "ff3ds" ||
+      driverId_ == "ff4ds" || driverId_ == "nds";
+  if (sourceInstruments_ == nullptr || playback_.bank() == nullptr ||
+      !driverCarriesSourceInstruments) {
     return;
   }
   instruments_->setSourceModel(instrumentModelFromSourceInstruments(
@@ -16695,11 +16825,15 @@ void MainWindow::refreshFromModel() {
   // samples side of the model gets its hardware numbers. names.json was already folded in at load.
   instruments_->setBank(playback_.bank(), instrumentNames_);
 
-  // AN FF8/FF9 SOURCE INSTRUMENT SET BELONGS TO THE SONG THAT CARRIED IT. Cleared at the one place every
-  // load path ends, so opening an FF7 song after an FF8 import cannot leave the tab describing the previous
-  // document's instruments. `refreshFromModel` also runs after every edit; the guard is by driver, so the
-  // set survives its own song's edits and nothing else.
-  if (driverId_ != "ff8" && driverId_ != "ff9") {
+  // AN FF8/FF9/NDS SOURCE INSTRUMENT SET BELONGS TO THE SONG THAT CARRIED IT. Cleared at the one place
+  // every load path ends, so opening an FF7 song after an FF8 import cannot leave the tab describing the
+  // previous document's instruments. `refreshFromModel` also runs after every edit; the guard is by driver,
+  // so the set survives its own song's edits and nothing else. The NDS rows joined this list with the
+  // Nintendo DS round: their import fills the same set from the SDAT banks, not from the FF7 conversion.
+  const bool keepsSourceInstruments =
+      driverId_ == "ff8" || driverId_ == "ff9" || driverId_ == "ctds" || driverId_ == "ff3ds" ||
+      driverId_ == "ff4ds" || driverId_ == "nds";
+  if (!keepsSourceInstruments) {
     sourceInstruments_.reset();
     sourceProgramArtIds_.clear();
   }

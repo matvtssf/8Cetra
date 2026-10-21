@@ -8,6 +8,7 @@
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
 #include "akseq/psf/psf_file.h"
+#include "akseq/codec/nds/nds_import.h"  // looksLikeNdsImage / importNds: the Nintendo DS 2SF family
 
 #include "song_list_filter.h"
 
@@ -662,6 +663,36 @@ void SongListPane::parseSelectedFile() {
         infoRow(Field::Length).value->setText(formatTime(*s));
       }
     }
+  }
+
+  // NINTENDO DS NITRO (docs/120, 2026-10-21): a `.mini2sf` is not an AKAO image at all - it flattens to a
+  // DS ARM7 firmware image plus its SDAT archive, and the two-byte overlay the flatten carries out is the
+  // song selection. The FF7 `decode` below cannot read it ("no AKAO sequence header"), so this row would
+  // show dashes for every DS file without this branch; importing is the same call the open path makes,
+  // and the track/tempo rows are read off the converted sequence so the preview cannot disagree with it.
+  if (akseq::codec::nds::looksLikeNdsImage(program.value.image)) {
+    akseq::codec::nds::NdsSongSelection selection;
+    selection.overlayVma = program.value.overlayVma;
+    selection.overlay = std::span<const std::uint8_t>(program.value.overlay);
+    const auto imported =
+        akseq::codec::nds::importNds(program.value.image, program.value.loadVma, selection);
+    if (!imported.ok()) return;
+    infoRow(Field::Tracks).value->setText(QString::number(imported.value.sequence.tracks.size()));
+    double ndsBpm = 0.0;
+    std::uint16_t ndsPeriod = 0;
+    if (akseq::edit::findTempo(imported.value.sequence, &ndsPeriod, &ndsBpm)) {
+      infoRow(Field::Tempo).value->setText(QString::fromStdString(
+          akseq::loc::tr("transport.bpm", {{"value", QString::number(ndsBpm, 'f', 2).toStdString()}})));
+    }
+    // THE REGISTRY ROW THE OPEN WILL USE. The archive's own SYMB names decide the game ("ctds"/"ff3ds"/
+    // "ff4ds"); a standard archive that matches none uses the general "nds" row.
+    const std::string ndsDriverId = imported.value.game.empty() ? "nds" : imported.value.game;
+    if (const auto* ndsDriver = akseq::config::driverById(ndsDriverId); ndsDriver != nullptr) {
+      infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(ndsDriver->title)));
+      infoRow(Field::Akao).value->setText(
+          QString::fromStdString(std::string(akseq::config::akaoVersionName(ndsDriver->akaoVersion))));
+    }
+    return;
   }
 
   auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);

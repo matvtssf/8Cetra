@@ -7,6 +7,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/psx/sntp_import.h"      // the TOSE SNTp PSX sets and their game ids
 #include "akseq/codec/smd/smd_import.h"  // the Xenogears SMD/WDS input driver
+#include "akseq/codec/nds/nds_import.h"  // looksLikeNdsImage / importNds: the Nintendo DS 2SF family
 #include "akseq/codec/psx/sony_seq_import.h"  // the Sony SEQ+VAB PSX sets and their game ids
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/driver.h"
@@ -632,6 +633,14 @@ bool SongListDialog::psxPreferredOutputTargetForImage(std::span<const std::uint8
   if (akseq::codec::smd::looksLikeXgImage(image, loadVma)) {
     return resolveTarget("xgpsx");
   }
+  // NINTENDO DS 2SF (docs/120, 2026-10-21): the Nitro SDAT family's game id comes from the archive's own
+  // SYMB sequence names ("ctds"/"ff3ds"/"ff4ds"); a standard archive matching none uses the general "nds"
+  // row. Both rows prefer ff9 in the registry (config::kSourceOutputTargets), so a DS row previews through
+  // the same system its import targets by default.
+  if (akseq::codec::nds::looksLikeNdsImage(image)) {
+    const std::string game = akseq::codec::nds::ndsGameId(image);
+    return resolveTarget(game.empty() ? std::string("nds") : game);
+  }
   return false;
 }
 
@@ -691,6 +700,36 @@ void SongListDialog::parseSelectedFile() {
     suggestOutputDriver(driverId);
     return;
   }
+  // NINTENDO DS NITRO (docs/120, 2026-10-21): the third non-AKAO family and the first that is not a PS-X
+  // EXE at all - a 2SF flattens to a DS ARM7 firmware image plus its SDAT archive, and the mini2sf's
+  // two-byte overlay names the SDAT record. The FF7 decode below cannot read that image, so the dialog
+  // imports the song the same way `openSong` will and reads tracks/tempo off the converted sequence; the
+  // target is the registry's preferred one for the DS rows (ff9).
+  if (akseq::codec::nds::looksLikeNdsImage(program.value.image)) {
+    const std::string game = akseq::codec::nds::ndsGameId(program.value.image);
+    const std::string ndsDriverId = game.empty() ? std::string("nds") : game;
+    if (const auto* driver = akseq::config::driverById(ndsDriverId); driver != nullptr) {
+      infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));
+      infoRow(Field::Akao).value->setText(
+          QString::fromStdString(std::string(akseq::config::akaoVersionName(driver->akaoVersion))));
+    }
+    suggestOutputDriver("ff9");
+    akseq::codec::nds::NdsSongSelection selection;
+    selection.overlayVma = program.value.overlayVma;
+    selection.overlay = std::span<const std::uint8_t>(program.value.overlay);
+    const auto imported =
+        akseq::codec::nds::importNds(program.value.image, program.value.loadVma, selection);
+    if (!imported.ok()) return;
+    infoRow(Field::Tracks).value->setText(QString::number(imported.value.sequence.tracks.size()));
+    double ndsBpm = 0.0;
+    std::uint16_t ndsPeriod = 0;
+    if (akseq::edit::findTempo(imported.value.sequence, &ndsPeriod, &ndsBpm)) {
+      infoRow(Field::Tempo).value->setText(QString::fromStdString(
+          akseq::loc::tr("transport.bpm", {{"value", QString::number(ndsBpm, 'f', 2).toStdString()}})));
+    }
+    return;
+  }
+
   // THE NON-AKAO PLAYSTATION SETS: Sony SEQ+VAB (FF5 PSX, FF1 Origins) and TOSE SNTp (FF6 PSX, Chrono
   // Trigger PSX) are not VERSION_1_0 either, so the FF7 decode below cannot describe them and this dialog
   // used to fall through to an FF7 target suggestion for files that cannot even decode as FF7. Their
