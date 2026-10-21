@@ -33,9 +33,28 @@ The user's report, verbatim:
 The user says "audited" deliberately: the six named songs are examples, not the whole defect set. Build a
 corpus-wide comparison harness (Mesen oracle vs our render) and use it to find the rest.
 
-**B. Start supporting Chrono Trigger's OUTPUT (the AKAO V4-CT variant).** Today CT is import-only. Add CT as a
-real output target (same-game CT→ct first, then cross-game FF7/FF4/FF5/FF6→ct), so the user can write a CT
-`.spc`/PSF the way ff4/ff5/ff6 writers already do. Scope, architecture and acceptance criteria are in §9.
+**Post-draft clarifications (2026-10-20, after the first draft — they override any wording below that
+predates them):**
+- **"Echo track" = a SEQUENCED DELAY TRACK**, i.e. a track that literally carries the same notation as another
+  track, offset in time — **not** the S-DSP echo/reverb. §6 is rewritten for this; the S-DSP echo facts stay as a
+  separate, lower-priority limitation.
+- **The trumpet SAMPLE is mistuned** and the fault follows the sample across every song that uses it (not a
+  per-song tuning command). The row is `CTSNES/sample_library.json` index 36 (`name: "trumpet"`, sha256
+  `370473e2af84…`). §7 now leads with this.
+- **For B, build a NATIVE Chrono Trigger output driver, not an FF6-writer export.** The user first said the
+  FF6 writer would be acceptable, then settled it the other way for two stated reasons: (a) an exported `.spc`
+  is played by an **unmodified game driver**, so the output must respect that driver's limitations — FF6 cannot
+  express CT's effects natively (the user's example: *"using pan slides instead of pan LFO like CT uses"*);
+  (b) *"it's better to have the native driver handle effects than bake them into the sequence due to memory
+  limits"* — a native LFO/slide command costs a few bytes, while the same effect baked as per-tick pan/volume
+  events costs hundreds, inside a fixed-size SNES song region. §9 is rewritten around a native V4-CT output
+  driver: same-game CT→CT first, then cross-game → CT; effects are emitted as CT driver commands, never baked.
+
+**B. Build a native Chrono Trigger (AKAO V4-CT) output driver.** Today CT is import-only. The user wants CT
+available as an output target whose written `.spc` runs on the **unmodified CT driver**, so PWM (instrument 16),
+the 12-entry drum kit, CT's pan LFO/slides and the other CT-native effects are handled by the driver rather
+than approximated. Scope, capability rationale, memory rule and acceptance are in §9. (This replaces the
+earlier FF6-writer fallback idea; FF6 remains right for FF6 and other sources.)
 
 Read these first, in this order: `AGENTS.md` (repo rules, mandatory), `docs/94-chrono-trigger-v4ct-driver.md`
 (this game), `docs/49-ff6-snes-akao-reference.md` + `docs/50-ff6-effects-specification.md` (the V4 driver CT
@@ -157,13 +176,15 @@ report `scratch/ct/DRIVER_ITEMS_REPORT.md`.
 - Vibrato: rate `f = 102.63 / raw[1]` Hz, depth `0.7276 × (raw[2] & $3F)` units at C4 (docs/82 §3.1).
 - Tremolo: same rate law; the depth/output unit is **unmeasured** — converter reuses the vibrato amplitude law
   and counts it (docs/50 §2.2/§3). Do not silently call this exact.
-- **`$CD`/`$CE` "pan slide"**: handler at ARAM `$13F4` stores `(speed+1)/2` and a target, and **mirrors the
-  pan about centre** (`eor a,#$7F` at `$1413`) so the slide swings symmetrically. docs/50 §4 records an
-  **unresolved `[?]`**: the per-tick slide ALU (`$F880`/`$F881`, stepped by `$F7A0`/`$F7A1`, length counter
-  `$F700`/`$F701`) is reported to **reverse the step on expiry — a triangle sweep rather than
-  target-seeking**. VGMTrans calls `$CD`/`$CE` "Pan LFO On/Off". The bytes say the handler mirrors; whether the
-  effect oscillates is exactly what the user's "panbrello" report is about. **This is the most promising
-  measured lead in this round (see §4).**
+- **`$CD`/`$CE` pan effect**: handler at ARAM `$13F4` stores `(speed+1)/2` and a target, and **mirrors the
+  pan about centre** (`eor a,#$7F` at `$1413`) so it swings symmetrically. docs/50 §4 records an **unresolved
+  `[?]`**: the per-tick slide ALU (`$F880`/`$F881`, stepped by `$F7A0`/`$F7A1`, length counter
+  `$F700`/`$F701`) is reported to **reverse the step on expiry — a triangle sweep rather than target-seeking**.
+  VGMTrans calls the pair "Pan LFO On/Off". **The user states it plainly: CT uses a pan LFO, while FF6's
+  equivalent is only a pan slide** — and that difference is one of their reasons for wanting a native CT output
+  driver (§9). So the measurement in §4 must settle CT's actual pan-LFO command/handler (is it `$CD` with the
+  reversal, or a separate path in the shared LFO routine at `$1302`?) and the playback fix must reproduce the
+  oscillation, not an approximated slide. **This is the most promising measured lead in this round (see §4).**
 - **Pitch modulation `$D2`/`$D3`** sets/clears this voice's bit in the PMON shadow (`dp $89`, written to the
   DSP's PMON register); `$D0 NoiseOn` is the same idiom one shadow over, and PMON/NON are kept mutually
   exclusive by construction. **The modulator/modulatee pairing is NOT established** and PMON was never
@@ -198,12 +219,15 @@ Fixture names and ROM indices (canonical snapshot per `scratch/ct/ct_rom_plan.js
 
 - **Ruined World**: `6 x $CD pan slide dropped` (FF7's nearest commands are an LFO and a fade; neither is a
   one-way slide), `2 x $CB tremolo`, `2 x $DB tuning`, `5 x $DD attack`, `3 x $E0 sustain rate`.
-- **Memories of Green**: `echo: 5 track(s) ask for echo and 2 do not … FF7's reverb send is GLOBAL … the
-  global switch is on because more tracks ask for it`; `1 x echo routing DISAGREES between tracks`;
+- **Memories of Green**: the user's "echo track" is a **sequenced delay track**, not the S-DSP echo (§6);
+  the DSP-echo diagnostics below are real but are a separate limitation — `echo: 5 track(s) ask for echo and 2
+  do not … FF7's reverb send is GLOBAL … the global switch is on because more tracks ask for it`;
+  `1 x echo routing DISAGREES between tracks`;
   `1 x $F7 echo feedback fade dropped`; `1 x $F8 echo FIR fade dropped`; `2 x $C9`; `1 x $DD`; `3 x $E0`.
 - **Corridors of Time**: `2 x $CD pan slide dropped`; `7 x $C9`; `3 x $DD`; `6 x $E0`; echo 7 ask/1 not +
   routing disagreement; `2 x $FB PercussionOn`.
-- **Fanfare 1**: **no `$CD`, no `$C9`, no `$DB`** at all; `1 x $DD`; `2 x $FB`; echo 6 ask/2 not.
+- **Fanfare 1**: **no `$CD`, no `$C9`, no `$DB`** at all; `1 x $DD`; `2 x $FB`; echo 6 ask/2 not. Its
+  trumpet is `sample_library.json` row 36, the row the user says is mistuned for every song that uses it (§7).
 - **Peaceful Days**: `1 x $C9`; `4 x $DD`; `13 x $E0`; **`4 x $E1 ADSR default reload` dropped** with the
   message "the table it reads is runtime-built and not in the image, and the corpus issues this command 0
   times" — the count is true for FF6's corpus and **false for CT** (four sites in this one song); no `$DB`.
@@ -225,6 +249,13 @@ records the counter-reading as an unresolved `[?]`: **the per-tick ALU may rever
 triangle sweep about centre**. VGMTrans labels the pair "Pan LFO On/Off". The user hears a panbrello in
 Ruined World and reports it missing; Ruined World issues **six** `$CD` sites.
 
+**The user's own reading of the driver:** *"using pan slides instead of pan LFO like CT uses"* — i.e. they
+believe CT has a **pan LFO** and FF6's equivalent is only a pan slide. That supports the oscillation reading and
+is one stated reason for the native CT output driver (§9). So the measurement must also answer: **which CT
+command/handler is the pan LFO** — is it `$CD`'s reversal, or a pan target in the shared LFO routine at `$1302`
+(docs/50 §1 describes that call as "vibrato / pan LFO")? The answer becomes the **native command the CT output
+writer must emit** — never a per-tick pan-event bake (the user's memory rule, §9).
+
 **What to do:**
 1. Measure the real pan trajectory. Headless Mesen on `CTSNES/201 Ruined World.spc`, polling the 128-byte
    S-DSP register block every emulated frame (§10), decoding per-voice `VOLL`/`VOLR` (voice regs 0 and 1) and
@@ -240,16 +271,19 @@ Ruined World and reports it missing; Ruined World issues **six** `$CD` sites.
    - If it is a one-way or mirrored ramp that completes: emit a chain of `0xAB PanFade` events that reproduces
      the measured per-tick positions (the driver steps every tick; the model can hold a ramp), rather than a
      single fade with the wrong shape.
-3. Apply the same conversion for the SNES-target bake path (`target_bake_*`) so playback and exported files
-   agree; record the rule in the converter diagnostics and `docs/77`'s matrix.
+3. Apply it in both places: playback, and the native CT output driver's effect map (emit CT's own pan
+   command; do NOT bake per-tick pan events — the user's memory rule). For the FF6 target this effect would
+   need baking, which is exactly why CT is not exported through the FF6 driver (§9). Record the rule in the
+   converter diagnostics and in `docs/77`'s matrix.
 4. Tests: a fixture-free synthetic sequence with a `$CD` (and `$CE`) that fails before the fix (currently it
    is dropped); a fixture test on Ruined World/Corridors comparing the decoded pan events to the measured
    trajectory within a stated tolerance. No regression on songs without `$CD`.
 
 **Acceptance:** the app's pan trajectory for Ruined World and Corridors matches the Mesen oracle within a
-stated tolerance at the `$CD` windows; the effect is audible and named in the report; exported SNES files carry
-it. If the hardware turns out NOT to oscillate, say so honestly and implement the true slide — the user's
-"panbrello" then has another cause and the audit in §8 must find it.
+stated tolerance at the pan sites; the effect is audible and named in the report; the native CT output driver
+emits the driver's own pan command (verified in the written file and in Mesen). If the hardware turns out NOT
+to oscillate, say so honestly and implement the true effect — the user's "panbrello" then has another cause and
+the corpus audit must find it.
 
 ---
 
@@ -310,78 +344,92 @@ before/after render/ENVX comparison is recorded. Do not invent a GAIN envelope: 
 
 ---
 
-## 6. Defect 4 — Memories of Green: echo'd piano track too loud
+## 6. Defect 4 — Memories of Green: the sequenced delay track is too loud
 
-**Current behaviour [D]:** the converter turns `$D4`/`$D5` into FF7's **global** `0xC2 ReverbOn`/`0xC3
-ReverbOff` and reports that per-voice echo cannot be represented ("the global switch is on because more tracks
-ask for it than not"). `$F7`/`$F8` (feedback/FIR fades) are dropped. **No CT import fills
-`Sequence::snesEcho`**: the only `seq.snesEcho = …` in `akao_snes_v4_convert.cpp` is the FF6 **ROM** path's
-fallback block (around lines 2095-2140: EDL from the import options, EFB `$64` corpus default, EVOL `$19`,
-identity FIR, routing from the tracks). The Player enables the S-DSP echo **only when `sequence.snesEcho`
-is present** (`player.cpp` around 545-558), so CT's current echo behaviour is whatever the PS1 reverb path
-does with the global events — not the snapshot's measured echo. That is how a piano can be too loud/wet.
+**The user's clarification:** by "echo track" they mean **a track that literally carries the same notation as
+another track, delayed in time** — a sequenced/doubled delay track in the song data — **not** the S-DSP
+echo/reverb. In Memories of Green the piano has such a duplicate at a lower level on hardware; in our playback
+that track is too loud. Treat it as a **per-track gain / duplication** problem.
 
-**What to do:**
-1. `.spc` route: fill `Sequence::snesEcho` from the **snapshot's own DSP registers** with
-   `chip::snesEchoStateFromDsp(snapshot.dsp(), provenance)` (already used by FF4:
-   `akao_snes_v1.cpp` around 2589) plus the routing mask from the sequence's per-track `$D4`/`$D5` events. Map
-   the registers correctly (EDL, EFB, EVOL L/R, ESA, FIR `$0F-$16`, EON) and record the source string.
-2. ROM route: no `.spc` register block is present; bake a per-song echo state from the **canonical matched
-   snapshot** into a generated table (extend the CT slot-map generator), and use it with the routing from the
-   sequence's `$D4`/`$D5`. Keep the FF6 ROM path's honest fallback behaviour for anything the table cannot
-   name; name the fallback in the report.
-3. Decide the relationship between the FF7-model global reverb events (`0xC2/0xC3`, `0xEA` depth) and the
-   S-DSP echo state for **SNES-target playback and export**, and make playback/export agree. The player has one
-   model field selecting the S-DSP unit; do not add a second switch.
-4. `$F7`/`$F8`: measure whether CT's driver animates feedback/FIR in the named songs (dense Mesen trace of EFB
-   and FIR registers). If it does and the animation matters, model it as a sequenced echo-parameter change
-   (the model can carry only one state at a time for playback — name what is lost); if it does not, say so and
-   stop dropping it silently.
-5. Verify by measuring what the user hears: the piano track's send/wet level vs the other tracks, and the
-   overall wet/dry ratio, against Mesen's `EVOL`/`EON`/`EFB` and the actual mixed output; test a song with no
-   echo (silence) and one with per-track disagreement.
+**Why this is plausible in our pipeline [D].** Every CT track is imported as its own model track with its own
+events and bank instrument; its level is driver per-track state (`$C4 Volume`, `$C5 VolumeFade`, the driver's
+per-track volume cell, possibly `$F4 MasterVolume`) plus per-note velocity/expression, and the Player mixes by
+those values. If the delay track's volume automation (or its initial volume) is not converted — or converts at
+full scale while the cartridge's track cell is lower — our duplicate is loud. Candidate mechanisms, in order:
+1. the source's `$C4`/`$C5` volume events on that track are dropped or mis-scaled;
+2. the driver's per-track *initial* volume/expression state (set by the song loader / header, not by a command)
+   is not imported, so our track starts at 100%;
+3. the duplicate's lower level is note-level velocity/expression rather than track volume, and that is lost;
+4. our import creates or mixes an extra track (check the track count against the source's track pointers and
+   against VGMTrans' per-track output — the user says the *notation* is duplicated, which is expected, so make
+   sure we do not also double-mix the same events);
+5. only after the gain is measured: pan/echo-send differences (per-voice EON, pan) making it perceptually loud.
 
-**Acceptance:** Memories of Green's echo'd piano is at the hardware's level (measured wet/dry and per-track
-send comparison recorded), routing honors the per-voice EON bitmap, and the report names what remains
-unrepresentable.
+**Do NOT spend this item on the S-DSP echo.** The converter's current echo behaviour — `$D4`/`$D5` → FF7's
+global `0xC2/0xC3`, the "routing disagrees" diagnostic, `$F7`/`$F8` dropped, and `Sequence::snesEcho` never
+filled for CT even though `chip::snesEchoStateFromDsp` exists and FF4 uses it — is a **separate, real
+limitation** (keep it documented in docs/94 and, if it turns out audible, give it its own measurement). It is
+not the reported symptom.
+
+**Measure.** For Memories of Green: in Mesen read per-voice `VOLL`/`VOLR`/`ENVX` and map voices to tracks to get
+each track's actual gain envelope; in the app read `akseq_snapshot` per-track volume/gain/expression/pan and
+the `akseq_spu_log` VolumeL/VolumeR writes and `akseq_cue_log` Volume/Expression records. Solo the two piano
+tracks (`akseq_mute`/`akseq_solo`), render and measure their RMS ratio (`akseq_render`/`akseq_analyze`), and
+compare to the hardware ratio at the same musical moments. Then fix at the right layer — converter state/event
+conversion, bank/Player initial state, or a track-mapping bug — and add a fixture test on Memories of Green
+(track gain ratio within a stated tolerance) plus a fixture-free test that a track's volume/expression events
+survive import.
+
+**Acceptance:** the delay track's level relative to the source piano matches the hardware within a stated
+tolerance; the app's per-track volume/expression state matches the measured cartridge state at the same ticks;
+tests fail before the fix; docs record the measurement.
 
 ---
 
-## 7. Defect 5 — out of tune (Fanfare 1 trumpet) and wrong key + loop click (Peaceful Days)
+## 7. Defect 5 — the TRUMPET SAMPLE is mistuned (and the Peaceful Days key/loop reports)
 
-**Important measured fact [M]:** both songs' converter diagnostics contain **no `$DB Tuning` and no `$CD`**
-(Fanfare 1: only `1 x $DD`, `2 x $FB`; Peaceful Days: `1 x $C9`, `4 x $DD`, `13 x $E0`, `4 x $E1`). So these
-are not tuning-command bugs; the pitch/key error is in the decode, the per-slot tuning data, or the sample
-rate/cycle length of the rows those tracks use. The slot banks report 17/23 tuned rows on Fanfare 1 and 13/14
-on Peaceful Days, "0 rows left at the bank's default because the table has no entry".
+**The user's clarification (this corrects any earlier "per-song tuning" framing):** *"The Trumpet sample is at
+fault. The trumpet is badly tuned and affects all songs with the trumpet."*
 
-Build a **pitch audit** and let it localise the fault instead of guessing:
-1. Decode-only comparison: VGMTrans v1.3 MIDI of the `.spc` (its note numbers, per track) vs our decoded
-   `Sequence` note keys (the user noted "the sequences are actually pretty close"). `tools/vgmtrans_check.py
-   convert/midi/compare` wraps this. If the note numbers differ on the affected track, the bug is in decode
-   (key/octave/transpose state), not the samples.
-2. Pitch-register comparison: `akseq_snapshot` reports per track the current key, tuning, sounding voice pitch
-   and the bank articulation's unity key/cycle length; `akseq_spu_log` reports the raw pitch-register writes.
-   Compare against the Mesen DSP pitch registers (`P_H`/`P_L`) at the same key-ons. If the register agrees but
-   the audio does not, the sample payload/rate/loop is the fault; if the register differs, the model's pitch
-   computation (key + tuning + transpose/octave) is.
-3. Per-slot tuning audit: dump for the affected slots (a) the ARAM `$1F00` word, (b) `snesTuningKeyForWord`'s
-   unity key/cents, (c) the row's stored rate/cycle length and the transcoded BRR rate, (d) the live Mesen
-   pitch register at a known key. Verify both routes (.spc and ROM plan) produce the same row for the same
-   song; the ROM plan bakes words from the canonical snapshot, the `.spc` route reads the file's own `$1F00`.
-4. For Peaceful Days' "wrong key", check the octave/transpose start state and any `$D6`-`$DA` in the song, and
-   the note-opcode octave derivation. For the "flute clicks", treat it as a loop seam: measure the loop wrap
-   step against the loop body (the project's seam metric, |wrap| / median |step|, >= 4x is a click), compare
-   the row's loop byte with the snapshot's DIR `loop-start`, and verify `keepLoopStart` was honored in the
-   bank/transcode. The user's target rule is already implemented (SNES targets keep the original BRR + loop;
-   PSX uses the resampled/exact-loop form) — find why this particular row clicks.
-5. Whatever the cause, add a permanent pitch/seam check to `tests/ct_snes.cpp` (fixture-gated) with a stated
-   cents/seam tolerance, plus a negative control.
+Concrete row: `CTSNES/sample_library.json` index **36**, `name: "trumpet"`, sha256 prefix `370473e2af84…` — one
+of the 62 cartridge records; used by many captures (`120 Fanfare 1.spc`, `107 Gato's Song.spc`, `118 Boss
+Battle 1.spc`, `119 Frog's Theme.spc`, `207 Robo Gang Johnny.spc`, …). So this is ONE bank row / one
+sample-rate-unity-key problem, not a per-song tuning command — consistent with Fanfare 1's diagnostics
+(`1 x $DD`, `2 x $FB`, **no `$DB`, no `$CD`**).
 
-**Acceptance:** for Fanfare 1 and Peaceful Days, the app's sounding pitch (from the register and from
-`akseq_analyze`) matches the Mesen oracle within a stated tolerance for the affected tracks; the flute's loop
-seam meets the click threshold; the change is explained by the measurement (which of decode/slot/rate), not by
-ear.
+**Diagnose the row end-to-end:**
+1. Hardware reference: on `120 Fanfare 1.spc` in Mesen, at a known trumpet key-on read the voice's pitch
+   register (`P_L`/`P_H`) and compute the expected Hz from the register; compare with the app's pitch write for
+   the same note (`akseq_spu_log`) / register pitch (`akseq_snapshot`) / measured Hz (`akseq_analyze`).
+2. Dump everything that contributes to the row's pitch: source sha/ROM address/payload length/loop, the
+   per-slot tuning word(s) the songs give it (the `$1F00` word is per song/slot — check whether it changes
+   across songs), `snesTuningKeyForWord`'s unity key/cents, and the stored rate/cycle length the transcoder
+   chose. The difference from the hardware register's implication is the bug.
+3. Likely classes: (a) the row's **stored rate/cycle length** is wrong (e.g. a resident/unusual-loop sample
+   given the default rate) → a constant cents error on every note of every song; (b) the **unity key** is
+   computed from the wrong sentinel/tuning word → per-song variation; (c) the cartridge-record → DIR/plan row
+   mapping picks the wrong record for this row (check the payload sha against the snapshot slot that plays it).
+   If the error is constant across songs/notes it is (a)/(c); if per song, (b). Measure before fixing.
+4. Fix at the source (generator/bank tables, regenerate committed headers as needed — not a Player patch).
+   Verify cents error for at least three songs using the trumpet (Fanfare 1, a Gato/Boss Battle capture, Robo
+   Gang Johnny) on both routes where applicable; add a permanent fixture test with a stated cents tolerance.
+   Also check the neighbouring named instruments (e.g. `horn` row 38) for the same class and report whether
+   they are correct.
+
+**Peaceful Days' "wrong key"** has the same property (no `$DB`): check the octave/transpose start state, any
+`$D6`-`$DA` in the song, and the note-opcode octave derivation; run the pitch audit (VGMTrans note numbers vs
+decoded keys vs register pitches vs Mesen) to localise decode vs sample row, and apply the lesson from the
+trumpet row if it is the same instrument class.
+
+**The flute's click** is a loop issue, not a tuning command: measure the loop wrap step against the loop body
+(the project's seam metric, |wrap| / median |step|, >= 4x is a click), compare the row's loop byte with the
+snapshot's DIR `loop-start`, and verify `keepLoopStart` was honoured in the bank/transcode. The target rule is
+already implemented (SNES targets keep the original BRR + loop; PSX uses the resampled/exact-loop form) — find
+why this particular row clicks, then pin it with a permanent seam test.
+
+**Acceptance:** the trumpet row's pitch error is within a stated cents tolerance on at least three songs (both
+routes); Peaceful Days' key is explained and fixed by measurement; the flute's seam meets the click threshold;
+all three have tests with negative controls.
 
 ---
 
@@ -425,75 +473,131 @@ tests fail before the fix.
 
 ---
 
-## 9. Workstream B — CT output support (AKAO V4-CT target)
+## 9. Workstream B — a NATIVE Chrono Trigger (V4-CT) output driver
+
+**The decision (user, 2026-10-20): build the CT output driver.** The user first offered the FF6 writer as an
+acceptable shortcut, then ruled it out for two reasons that both matter:
+1. **The written `.spc` runs an UNMODIFIED game driver**, so the output must stick to that driver's command
+   set. FF6 cannot express CT's effects natively — the user's own example: *"using pan slides instead of pan
+   LFO like CT uses"*.
+2. **Native driver effects are cheaper than baked ones:** *"it's better to have the native driver handle
+   effects than bake them into the sequence due to memory limits."* An LFO/pan/volume effect emitted as a
+   driver command is a few bytes; the same effect baked into per-tick pan/volume/pitch events can be hundreds
+   of bytes inside a fixed-size SNES song region.
+
+So: write CT songs for the CT driver, and emit CT's **native commands** and **driver tables**, never a
+per-tick expansion of an effect the driver can do itself.
+
+**What the CT driver does natively (the reason this target is worth building).** Percussion `$FB`/`$FC` plus
+the 12-entry `[SRCN,key,pan]` kit at ARAM `$F120` (the driver applies the kit's sample, key bias and per-drum
+pan); **instrument 16 = the driver-resident PWM pulse whose duty the driver animates while the song plays**
+(measured last round: ARAM `$1DC2`, rewritten every emulated frame as a 33..63/64 triangle at ~3.05 Hz);
+`$C9`-`$CC` vibrato/tremolo; CT's **pan LFO/slide** commands (the user's statement; the exact command/handler
+is settled by §4's measurement); `$CF`/`$D0`/`$D1` noise; `$D2`/`$D3` pitch modulation; `$D4`/`$D5` echo plus
+the S-DSP echo state; `$DD`-`$E1` ADSR; per-slot tuning/ADSR tables at ARAM `$1F00`/`$1F80`; volume, pan,
+expression; loops; CT's tempo law (timer `$2A`, `+20/256`). Everything the user asked to preserve — PWM, drum
+kits, pan LFO, envelopes — is a native CT driver feature, not something to bake.
 
 **Where it stands [D].** Output drivers registered: `ff7`, `ff8`, `ff9`, `ff4`, `ff5`, `ff6`
 (`core/src/driver/builtin_outputs.cpp`; ids are stable/persisted). `outputTargetForSource`
 (`core/src/driver/registry.cpp`, rule in `docs/86` §2) picks a game's own writer when one is registered under
-the same id, else the lowest (ff7). CT imports currently ride the **`ff6` input driver entry**, so their output
+the same id, else the lowest (ff7). CT imports currently ride the **`ff6` input-driver entry**, so their output
 target is FF6 and the Song List's driver row says FINAL FANTASY VI (docs/94 §7). `suppliedSnesExportBase`
 returns bases only for ff4/ff5/ff6 (`core/src/codec/snes/snes_export_base.cpp`, generated by
 `tools/make_snes_export_base.py` from the user's own snapshots, with source sha256 and largest-usable-song-
-region selection documented in each generated header). **But the writer already understands the V4-CT variant**:
-`core/src/codec/snes/ff6_spc_encode.cpp` locates and validates CT's driver image, finds CT's song-start
-reload+sequence-init pair (92/92 snapshots, 91 at ARAM `$0C08`), forces CT's start flags (dp `$B9`, `$BB/$BC`),
-uses CT's note-ladder/command-length/pitch-table addresses, reads CT's `$1F00`/`$1F80` loader tables, and writes
-the start state — that is what made CT `.spc` → SNES-target export possible last round (`docs/94` §6E). What is
-missing: a registered CT **output** id, a supplied CT base, CT's own tables (tuning/ADSR/kit/echo) in the
-written snapshot, a cross-game sample bake, and the UI/docs/tests.
+region selection documented in each generated header). **But the encoder already understands the V4-CT
+variant**: `core/src/codec/snes/ff6_spc_encode.cpp` locates and validates CT's driver image, finds CT's
+song-start reload+sequence-init pair (92/92 snapshots, 91 at ARAM `$0C08`), forces CT's start flags (dp `$B9`,
+`$BB/$BC`), uses CT's note-ladder/command-length/pitch-table addresses, reads CT's `$1F00`/`$1F80` loader tables,
+and writes the start state — that is what made CT `.spc` → SNES-target export possible last round (`docs/94`
+§6E). What is missing: the registered `ct` **output** id, a supplied CT base, the CT data tables (tuning/ADSR/
+kit/echo) written for the exported song, the CT-native effect encoding/`mapEffects` column, the UI, tests and
+docs.
 
-**Phase 1 — same-game CT→ct (MVP, do this first).**
-- Register a `"ct"` output driver (`docs/84` §3: id/version/allocation/`wantsDriverBase`/`canEncode`/`encode`,
-  `OutputResult` form). Add `kCtExportBase` generated from a chosen CT `.spc` fixture (prefer the largest usable
-  song region, as `make_snes_export_base.py` does; document source sha256 and region; add
-  `suppliedSnesExportBase("ct")`). Base choice matters: a `.spc` restores the APU while the CPU runs, so write
-  the start state explicitly (PC = `$0C08` and the documented start flags, as the FF6 writer does) and verify the
-  live track pointers stay inside their new spans.
-- Encode the FF7-model sequence into V4-CT: the shared V4 encoders parameterised by variant, including CT's
-  `$F9`-`$FD` meanings, `$FB/$FC` percussion with the kit table (`$F120`, 12×3), `$DC` program = SRCN slot, and
-  CT's command-length table.
-- Write the CT side state the driver will read: DIR/sample slots for the used programs, the per-slot `$1F00`
-  tuning words and `$1F80` ADSR pairs for those slots, the `$F120` kit for the song, the echo DSP registers
-  from `Sequence::snesEcho`, start state and loop state. (`ff4_spc_encode.cpp` has a `writeSnesEcho` precedent;
-  `docs/90` §4.4 shows how to verify a written `.spc` with headless Mesen.)
-- Verification: re-decode the written file and compare 1:1 to the model (tracks/notes/events/loops; the writer's
-  own `decodeFf6SpcToFf7` accepts CT), load it in headless Mesen (directory + payload starts + sounding voices
-  on the expected slots; discard the first second), and run VGMTrans on it (notes/ticks). Prove the exported
-  file's driver/bank/tables are byte-identical to the base except the song region, track pointers, start state
-  and echo — the same evidence style as the FF4/5/6 writers.
-- Tests: a new `ct` case in `tests/driver_fit.cpp` (with the forbidden-opcode table for V4-CT), writer tests
-  (same-game round-trip decode equality), `--selftest-convert` inclusion, and a synthetic-base test if the
-  supplied base is unavailable on a machine without fixtures.
+### Phase 1 — register the `ct` driver and write CT with CT's own driver (same-game is the MVP)
 
-**Phase 2 — cross-game conversion to CT.**
-- FF7/FF4/FF5/FF6 → ct: bake samples into CT's SRCN-slot numbering (the existing
-  `transcodePs1SamplesToBrr`/transplant machinery; CT's slots are 0..0x3F with a 64-slot DIR window, but the
-  driver's kit and resident-PWM rows share the space — define the policy), generate the `$1F00`/`$1F80` pairs for
-  the written slots (unity tuning for transcoded samples unless measured), and map drums through the kit (FF7
-  `0xEC/0xED` drum mode → CT `$FB/$FC` + kit rows with the measured unity-key/pan law; clear/restore transpose
-  like the import path).
-- Effect map: extend `mapEffects`/the bake tables with a V4-CT column based on the real driver (vibrato/tremolo
-  rates; noise mapping already exists; pitchmod once §8 is settled; pan slide/panbrello once §4 is settled;
-  echo via `SnesEchoState`; ADSR via docs/46 inversion). Every event class counted and every drop named in the
-  export report (`docs/84` §3).
-- Output target selection: make a V4-CT-decoded source suggest `ct` (the model carries the V4 variant;
-  `docs/94` §7 notes the current FF6 label), add the target to the export UI/localization (en+ja strings), and
-  keep `outputTargetForSource`'s rule (game's own writer wins; lowest otherwise) intact for every other game.
-- Tests + docs: `driver_fit` case, cross-game export decode-equality tests, a VGMTrans note-match test, a
-  Mesen load test, docs 83/84/85/86/87 updated, a docs/94 section for the output side, `docs/STATE` round
-  record.
+- **Contract**: implement `"ct"` as an `OutputDriver` per `docs/84` §3 (id/version/allocation/`wantsDriverBase`/
+  `canEncode`/`encode`; `OutputResult` form; `report` counts every event class and names every drop).
+  `outputTargetForSource`/UI: a source decoded as the V4-CT variant suggests `ct`; the Song List driver row and
+  the export report say Chrono Trigger (V4-CT), not FINAL FANTASY VI.
+- **Supplied base**: `kCtExportBase` generated by `tools/make_snes_export_base.py` from a user CT `.spc`
+  (largest usable song region; record source sha256 and region; add `suppliedSnesExportBase("ct")`). The base
+  supplies the unmodified CT driver image, driver tables, resident PWM pulse and DSP state; the writer replaces
+  only the song's own bytes, its track pointers/start state, the per-slot tables for the written slots, the
+  `$F120` kit for the song, and the DSP echo registers.
+- **Write the song in V4-CT**: the shared V4 encoders parameterised by variant (CT's `$F9`-`$FD` meanings,
+  CT's command-length table), with **native commands** for every effect — vibrato/tremolo, CT's pan effect,
+  noise, pitch modulation, echo on/off, volume/pan/expression fades, ADSR writes, loops, tempo. Never expand an
+  LFO/slide into per-tick events.
+- **Percussion**: write `$FB`/`$FC` sections plus the song's `$F120` 12 × `[SRCN,key,pan]` kit (a few dozen
+  bytes). The model currently re-keys CT drum hits to program `64+index` / key `60+index` for the bank rows;
+  invert that back to the driver's kit indices/keys (and verify the driver's key law by measurement), so the
+  driver itself applies the kit's sample/pitch/pan. No per-hit program baking.
+- **CT data tables**: DIR/sample slots for the used programs (transcoded/transplanted BRR), the per-slot
+  `$1F00` tuning words and `$1F80` ADSR pairs for the written slots (inverted from the model bank rows' unity
+  key/cents and ADSR fields — or carried through when the source is CT), the kit, and the S-DSP echo state
+  from `Sequence::snesEcho`. Write start state PC = `$0C08` + CT's start flags and verify the live track
+  pointers stay inside their spans; write the loop state.
+- **Memory budget (the user's constraint)**: measure the chosen base's usable song-region capacity and report
+  `used/available` bytes in the export report. `canEncode`/`encode` must refuse by name when a song does not
+  fit; never truncate or split silently. Native commands are the first defence; the byte count is the second.
+- **Verification**: re-decode the written file 1:1 to the model (tracks/notes/events/loops; `decodeFf6SpcToFf7`
+  accepts CT) and diff it against the base (only the song region, track pointers, start state, written tables/
+  kit/echo may differ). Headless Mesen load: directory/payload starts/sounding voices on the expected slots
+  (discard the first second, docs/48); **the PWM proof** — an exported song using instrument 16 must show the
+  driver rewriting the resident pulse duty over time (poll ARAM/DSP exactly as docs/94 §6 did); **the drum
+  proof** — kit drums audible with the driver's own key/pan; **the pan proof** — CT's pan effect traced; and
+  VGMTrans notes/ticks.
+- **Tests**: `driver_fit` case for `ct` (forbidden-opcode table for V4-CT), writer tests (same-game round-trip
+  decode equality, byte-diff bounds, a memory-refusal test), `--selftest-convert` row, and a fixture/Mesen
+  evidence path where available.
 
-**Phase 3 — named limits (do not overclaim).** The five CT ROM songs that SOUND instrument 16 cannot source a
-played PWM duty from the cartridge (the ROM has the unmodulated template); a CT-target export of those can
-either write the driver's template (honest but static) or refuse by name — decide with the user's rule and
-document. Streamed/CPU-generated SFX remain unsupported (measured before). Echo animation that the model cannot
-carry is named, not silently dropped.
+### Phase 2 — cross-game conversion to CT (FF7 / FF4 / FF5 / FF6 → ct)
 
-**Acceptance for B:** `dist\8Cetra\8Cetra.exe` offers Chrono Trigger as an output target; a CT `.spc` re-export
-decodes 1:1 and plays in headless Mesen with the expected directory/payload/voices; an FF7 (and, if time, an
-FF4/FF5/FF6) → ct export decodes 1:1 and matches the source in VGMTrans notes; tests and docs are committed.
+- Samples: bake/transcode into CT's DIR slots with the existing transplant machinery; write each written slot's
+  tuning word (unity for transcoded samples unless measured) and ADSR pair (FF4/5/6 bank envelopes are already
+  SNES ADSR1/2; PSX envelopes go through docs/46's inversion).
+- Drums: a model drum-mode span (`0xEC/0xED`) becomes a CT `$FB`/`$FC` percussion section plus a `$F120` kit
+  built from the source kit rows (12 entries; the source row's sample/key/pan preserved). Unmapped drums are
+  counted and named.
+- Effects: extend `mapEffects` with a measured V4-CT column — vibrato/tremolo (FF6 laws, already measured),
+  CT's pan effect (settled in §4), pitchmod (settled in §8), noise, echo (native `$D4`/`$D5` + state), ADSR
+  (native `$DD`-`$E1`), volume/pan/expression, loops, tempo (CT timer law). Each class is emitted as the CT
+  command where one exists; where CT has no equivalent, the loss is named and counted. Never bake an effect
+  that has a native command; never invent a command the driver lacks.
+- Output selection: V4-CT-decoded sources suggest `ct`; keep `outputTargetForSource` intact for other games;
+  add the UI/localization strings (en+ja) and docs (83/84/85/86/87 + a docs/94 output section + STATE).
 
----
+### Not the plan
+
+Exporting CT songs through the FF6 writer with baked effects — it fails exactly where the user is worried:
+FF6 has no drum table (per-hit program changes would bloat the sequence and lose the driver's kit pan law), no
+PWM instrument (static pulse only), and CT's pan LFO would become per-tick pan events (the memory-heavy,
+non-native path the user rejected). FF6 remains the correct target for FF6 and other sources.
+
+### Design rules and limits to state in the report
+
+- **Unmodified driver only.** The base is the user's own CT `.spc` snapshot (as for ff4/ff5/ff6 in
+  `tools/make_snes_export_base.py`); the writer never patches the driver's code, never invents a command, and
+  refuses by name when the driver cannot express an effect. Record the base's provenance/sha256 like the
+  existing generated headers do (docs/84 §3's "never embed/redistribute" rule is handled exactly the way the
+  existing three bases handle it — follow that precedent, do not invent a new policy).
+- **Native effects, not baked ones.** Emit the driver command for every effect it has. If a cross-game source
+  effect has no CT equivalent, name the loss and count it; do not approximate it with per-tick volume/pan/pitch
+  events (the user's memory rule) and do not substitute a different effect.
+- **Memory.** Report sequence bytes used vs the base region's capacity; `canEncode`/`encode` refuse by name when
+  it does not fit. This is the concrete form of the memory limit the user raised.
+- **Names for things that may remain limits:** instrument 16's PWM animation is the CT driver's own code — if
+  the measurement shows it needs per-song loader state that the written file cannot provide, the export says so
+  and falls back to the captured/template pulse **with that sentence in the report**; cross-game sources without
+  a CT pulse map their pulse sample to slot 16 only when it is measurably right; the S-DSP echo animation
+  (docs/50 §9.2-9.3) and streamed SFX remain the documented limits from previous rounds.
+
+**Acceptance for B:** `dist\8Cetra\8Cetra.exe` offers Chrono Trigger as an output target; a CT `.spc` written
+with the CT driver decodes 1:1 and plays in headless Mesen with the expected directory/payload/voices, audible
+drums through the kit, and **the PWM duty animating on an instrument-16 song**; a cross-game export (FF7→ct
+and, if time, FF4/FF5/FF6→ct) decodes 1:1 and matches notes; the export report shows sequence bytes
+used/available and names every loss; docs/tests committed.
 
 ## 10. Oracles — exact recipes (all local, all headless)
 
@@ -605,14 +709,18 @@ add them), `tests/snes_sample_transplant.cpp` (475), `tests/ff6_spc_export.cpp`,
    measured corpus table and will find defects the user did not name.
 2. **ADSR** (§5): it is the most clearly localised (no CT slot envelope is imported at all) and it changes the
    sound of every song.
-3. **Echo** (§6): import the snapshot echo state; verify wet levels.
-4. **Pan** (§4): settle the `$CD` law by measurement, then convert.
-5. **Tuning/key/seam** (§7): the audit isolates decode vs bank; fix exactly what it proves.
-6. **Pitchmod** (§8): the flagship; do it after the audit tooling exists (it needs dense DSP traces).
-7. **CT output** (§9): playback laws first, output second; same-game MVP before cross-game.
-8. After each verified increment: tests (with negative controls), commit + push, `docs/94`/`docs/STATE` notes.
-9. At the end: full bar (§2.4), rebuild the package from a clean worktree at the final commit, promote
-   `dist\8Cetra`, re-run the promoted exe on the six named songs (play + export), and report evidence.
+3. **Delay-track gain** (§6): measure the duplicated track's per-track level and fix the duplication.
+4. **Trumpet sample** (§7): a single row mistuned across all songs — measure cents error, fix the row at its
+   source, and audit the neighbouring instrument rows.
+5. **Pan effect** (§4): settle CT's native pan LFO by measurement, then convert it for playback (this also
+   identifies the command the CT output driver will use).
+6. **Wrong key / flute seam** (§7): the audit localises decode vs sample row; the seam test settles the click.
+7. **Pitchmod** (§8): the flagship; do it after the audit tooling exists (it needs dense DSP traces).
+8. **CT output driver** (§9): native V4-CT driver, same-game MVP first, then cross-game; emit native commands
+   only (memory), with the PWM/drum/pan/Mesen proofs.
+9. After each verified increment: tests (with negative controls), commit + push, `docs/94`/`docs/STATE` notes.
+10. At the end: full bar (§2.4), rebuild the package from a clean worktree at the final commit, promote
+    `dist\8Cetra`, re-run the promoted exe on the six named songs (play + export), and report evidence.
 
 Do not re-do the fixed items in §1 and do not "improve" the PWM/drum/noise laws without a new measurement.
 
@@ -621,13 +729,16 @@ Do not re-do the fixed items in §1 and do not "improve" the PWM/drum/noise laws
 ## 13. Definition of done
 
 - Each of the six named songs' specific symptom is fixed and **verified with evidence** (before/after Mesen vs
-  app measurement — pan trajectory, ENVX envelope, wet level, pitch cents/seam, pitch-modulation trajectory —
-  recorded in docs/94 and the commit message).
+  app measurement — pan trajectory, ENVX envelope, delay-track gain ratio, trumpet cents error and flute seam,
+  pitch-modulation trajectory — recorded in docs/94 and the commit message).
 - The corpus audit report exists (all 82 ROM songs / 92 snapshots considered) and shows no regression in any
   song class that already worked; new tests fail without the fixes.
-- CT output target shipped: at least CT→ct (same-game) and one cross-game path produce files that re-decode 1:1,
-  load in headless Mesen with the expected directory/payload/voices, and match in VGMTrans; the UI offers the
-  target; docs and tests committed.
+- **Native CT output driver shipped**: at least CT→ct (same-game) and one cross-game path produce files that
+  re-decode 1:1, load in headless Mesen with the expected directory/payload/voices, **audible kit drums through
+  `$FB/$FC` + `$F120`, the PWM duty animating on an instrument-16 song, and CT's pan effect traced**; the export
+  report shows sequence bytes used/available and names every loss; the UI offers the target; docs and tests
+  committed. Effects are emitted as native driver commands — the report must prove they are NOT baked as
+  per-tick sequences.
 - Full verification bar green (§2.4); package rebuilt from a clean worktree at the final commit and promoted,
   with the promoted binary re-run on the named songs and an export.
 - Anything that could not be done is named precisely with the measurement that shows why (no invented
@@ -638,15 +749,18 @@ Do not re-do the fixed items in §1 and do not "improve" the PWM/drum/noise laws
 ## 14. One-paragraph summary to keep in mind
 
 The CT conversion is close — sequences, samples, titles, drums, PWM and noise are measured and working — but
-three whole effect families were never imported for CT: the **per-slot ADSR pair at ARAM `$1F80`** (disabled by
+several effect families were never imported for CT: the **per-slot ADSR pair at ARAM `$1F80`** (disabled by
 `songOrdinal = -1` for the CT variant while the converter's only envelope path is FF6's slot table; the neutral
 `$FF/$E0` is visible in every report, and `$E1 AdsrDefault` is dropped with an FF6-only excuse CT falsifies),
-the **per-voice/per-song echo state** (`Sequence::snesEcho` is never filled for CT even though
-`snesEchoStateFromDsp` exists and the DSP echo model is wired), and the **`$CD/$CE` pan effect** (dropped on an
-FF6 reading whose oscillating-reverse behaviour docs/50 leaves as an open `[?]` — the user's "panbrello"). The
-out-of-tune/key/click reports are most likely in the tuning/rate/loop data or decode state, not in a tuning
-command (those songs carry no `$DB`). Voice of Lavos is the PMON measurement the project never made, and CT
-output is mostly a matter of registering the target and feeding the already-variant-aware V4-CT writer the
-right base, tables and cross-game bake. Measure first, one effect at a time; every fix gets a test with a
-negative control, a docs/94 entry and a pushed commit; the package is rebuilt and the promoted exe re-checked
-at the end.
+CT's **pan LFO** (the converter drops `$CD`/`$CE` on an FF6 pan-slide reading — and the user's own statement
+that CT uses a pan LFO while FF6 only has a slide is one reason a native CT output driver is wanted), and the
+S-DSP echo state (a separate limitation; **the user's "echo track" is a sequenced delay track, not this**).
+The tuning report is a **single mistuned sample row (trumpet, library index 36)** that follows every song using
+it; Peaceful Days' key and flute click still need localising by the pitch/loop audit. Voice of Lavos is the
+PMON measurement the project never made. **Output: build the native V4-CT driver** (the user's decision) —
+unmodified drivers must stay within their own limitations, and native effect commands are both exact and
+memory-cheap, unlike baking pan/volume/pitch effects into the sequence (the user's memory concern). That gives
+PWM (instrument 16 + the resident pulse), the 12-entry kit (`$FB/$FC` + `$F120`), CT's pan LFO, envelopes,
+tuning and echo natively; FF6's driver is not the target for CT. Measure first, one effect at a time; every fix
+gets a test with a negative control, a docs/94 entry and a pushed commit; the package is rebuilt and the
+promoted exe re-checked at the end.
