@@ -394,6 +394,7 @@ driver.title.ff5psx = ファイナルファンタジー V (プレイステーシ
 driver.title.ff1psx = ファイナルファンタジー オリジンズ - FF1
 driver.title.ff6psx = ファイナルファンタジー VI (プレイステーション)
 driver.title.ctpsx = クロノ・トリガー (プレイステーション)
+driver.title.xgpsx = ゼノギアス (プレイステーション)
 driver.alloc = チャンネル割り当て
 driver.alloc.onetoone = トラックとチャンネルは 1 対 1 で対応します
 driver.alloc.alterning = トラックとチャンネルは 1 対 1 ですが、ADSR リリースが鳴っている間は別のチャンネルを使うことがあります

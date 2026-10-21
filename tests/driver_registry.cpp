@@ -85,9 +85,9 @@ int main() {
   // `Current` for the same reason ff4/ff5/ff6 are: the writer exists and a same-game CT `.spc` exports
   // through it into a file that re-decodes 1:1 (tests/ct_spc_export.cpp). A `Future` row would make the
   // Song List refuse to offer a target the build really writes.
-  Check(currentCount == 11,
+  Check(currentCount == 12,
         "eleven drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9 and the four PlayStation "
-        "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx)");
+        "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx, xgpsx)");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff5psx")->status == DriverStatus::Current,
         "ff5psx is Current, because this build really does open FF5 PSX music");
@@ -159,7 +159,7 @@ int main() {
     // ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not established") fall on the SNES side rather than
     // inventing a third word.
     Check(onlyTheTwo, "every driver's chip label is one of exactly two strings");
-    Check(labelCount == 7,
+    Check(labelCount == 8,
           "the seven PlayStation-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO sources)");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw

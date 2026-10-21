@@ -464,6 +464,7 @@ driver.title.ff5psx = FINAL FANTASY V (PLAYSTATION)
 driver.title.ff1psx = FINAL FANTASY ORIGINS - FF1
 driver.title.ff6psx = FINAL FANTASY VI (PLAYSTATION)
 driver.title.ctpsx = CHRONO TRIGGER (PLAYSTATION)
+driver.title.xgpsx = XENOGEARS (PLAYSTATION)
 driver.alloc = CHANNEL MAPPING
 #. How the driver decides which hardware voice a track sounds on.
 driver.alloc.onetoone = tracks map to channels one to one

@@ -141,6 +141,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/psx/psx_common.cpp
   src/codec/psx/sony_seq_import.cpp
   src/codec/psx/sntp_import.cpp
+  # SQUARE SMD/WDS (Xenogears, the engine VGMTrans calls FFT), 2026-10-21. The reference is
+  # docs/118-smd-wds-fft-engine.md: the SMD sequence bank, the WDS sample banks, and the measured
+  # effect laws that convert the source into the FF7-shaped model.
+  src/codec/smd/smd_import.cpp
   src/play/timeline_expand.cpp
 )
 

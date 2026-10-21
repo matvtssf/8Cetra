@@ -6,6 +6,7 @@
 #include "akseq/codec/akao/akao_ff9_import.h"  // looksLikeFf9Image
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/psx/sntp_import.h"      // the TOSE SNTp PSX sets and their game ids
+#include "akseq/codec/smd/smd_import.h"  // the Xenogears SMD/WDS input driver
 #include "akseq/codec/psx/sony_seq_import.h"  // the Sony SEQ+VAB PSX sets and their game ids
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/driver.h"
@@ -13,6 +14,8 @@
 #include "akseq/edit/song_edit.h"  // findTempo: the tempo an unselected file would open at
 #include "akseq/loc/loc.h"
 #include "akseq/psf/psf_file.h"  // loadChain / flatten / parseTagSeconds: the same read openSong does
+
+#include "song_list_filter.h"
 
 #include <QComboBox>
 #include <QFormLayout>
@@ -137,7 +140,17 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   list_->setObjectName(QStringLiteral("songListDialogList"));
   list_->setUniformItemSizes(true);
   list_->setFixedWidth(340);
-  row->addWidget(list_);
+  // THE SONG FILTER above it (song_list_filter.h): narrowing by the row's own text, with the original
+  // row indexes intact - hiding, not removing - so selectedRow() and the preview buttons below keep
+  // meaning what they meant.
+  auto* listColumn = new QVBoxLayout();
+  listColumn->setContentsMargins(0, 0, 0, 0);
+  listColumn->setSpacing(6);
+  filter_ = makeSongListFilterBox(this, list_);
+  filter_->setFixedWidth(340);
+  listColumn->addWidget(filter_);
+  listColumn->addWidget(list_);
+  row->addLayout(listColumn);
 
   // ---- the right column: split in half (top = info, bottom = output driver) -------------
   auto* rightCol = new QVBoxLayout();
@@ -236,6 +249,23 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
                theme_.textPrimary.name(),  // %2
                theme_.panelAltBg.name(),   // %3
                theme_.border.name()));     // %4
+
+  // THE SELF-PHOTOGRAPH HOOK, the AKSEQ_MAP_POPUP_SHOT idiom: with AKSEQ_SONGLIST_SHOT set, the
+  // filter box is typed the variable's value once the event loop runs (the caller fills the list
+  // before showing the dialog, so the rows exist); with AKSEQ_SONGLIST_SHOT_PATH also set, the
+  // dialog is then grabbed and saved there. Both inert unless the variables are set.
+  if (qEnvironmentVariableIsSet("AKSEQ_SONGLIST_SHOT")) {
+    const QString needle = qEnvironmentVariable("AKSEQ_SONGLIST_SHOT");
+    const QString shotPath = qEnvironmentVariable("AKSEQ_SONGLIST_SHOT_PATH");
+    QTimer::singleShot(400, this, [this, needle]() { filter_->setText(needle); });
+    if (!shotPath.isEmpty()) {
+      QTimer::singleShot(700, this, [this, shotPath]() {
+        grab().save(shotPath);
+        std::fprintf(stderr, "song list self-shot -> %s\n", shotPath.toUtf8().constData());
+        std::fflush(stderr);
+      });
+    }
+  }
 }
 
 void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
@@ -353,6 +383,9 @@ void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& pa
   // the dialog would open with a selected row and an empty column.
   clearInfo();
   if (row >= 0) list_->setCurrentRow(row);
+  // A REFILL KEEPS THE FILTER HONEST: the box still holds its text, and new rows are visible by
+  // default, so the filter is reapplied rather than silently dropped.
+  applySongListFilter(list_, filter_ != nullptr ? filter_->text() : QString());
 }
 
 void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
@@ -385,6 +418,7 @@ void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongE
   // CLEAR BEFORE the selection — the same order the folder setter uses (see the comment there).
   clearInfo();
   if (row >= 0) list_->setCurrentRow(row);
+  applySongListFilter(list_, filter_ != nullptr ? filter_->text() : QString());
 }
 
 int SongListDialog::selectedRow() const { return list_ == nullptr ? -1 : list_->currentRow(); }
@@ -428,6 +462,7 @@ void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const s
   // CLEAR BEFORE the selection — the same order the other two setters use.
   clearInfo();
   if (row >= 0) list_->setCurrentRow(row);
+  applySongListFilter(list_, filter_ != nullptr ? filter_->text() : QString());
 }
 
 void SongListDialog::setPreviewStatus(bool playing) {
@@ -591,6 +626,11 @@ bool SongListDialog::psxPreferredOutputTargetForImage(std::span<const std::uint8
   }
   if (akseq::codec::psx::looksLikeSntpImage(image, loadVma)) {
     return resolveTarget(akseq::codec::psx::sntpGameId(image, loadVma));
+  }
+  // SQUARE SMD/WDS (XENOGEARS, docs/118): the same rule as its two siblings — a source-only PlayStation
+  // system whose default target is ff9 (config::kSourceOutputTargets).
+  if (akseq::codec::smd::looksLikeXgImage(image, loadVma)) {
+    return resolveTarget("xgpsx");
   }
   return false;
 }

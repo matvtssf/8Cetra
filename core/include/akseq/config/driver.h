@@ -117,6 +117,10 @@ enum class AkaoVersion : std::uint8_t {
   // "by default we are going to have it convert to the Final Fantasy IX Akao driver."
   SonySeqVab = 32,  // FF5 PSX / FF Origins FF1: Sony PSY-Q `libsnd` SEQ (pQES) + VAB (pBAV)
   ToseSntp = 33,    // FF6 PSX / Chrono Trigger PSX: the undocumented TOSE "SNTp" engine
+  // SQUARE SMD/WDS: Xenogears' engine (the one VGMTrans calls "FFT"). A source-only system like
+  // the two above: it has no output writer of its own and its imported songs target the FF9 writer
+  // by default (docs/118).
+  SquareSmdWds = 34,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -147,8 +151,10 @@ enum class AkaoVersionFamily : std::uint8_t {
       return AkaoVersionFamily::Nes;
     case AkaoVersion::SonySeqVab:
     case AkaoVersion::ToseSntp:
-      // Not AKAO at all (docs/100-105): their imported songs carry the FF7-shaped model, so the family
-      // predicate answers None and no AKAO capability comparison can accidentally treat them as AKAO.
+    case AkaoVersion::SquareSmdWds:
+      // Not AKAO at all (docs/100-105, docs/118): their imported songs carry the FF7-shaped model, so
+      // the family predicate answers None and no AKAO capability comparison can accidentally treat them
+      // as AKAO.
       return AkaoVersionFamily::None;
     case AkaoVersion::Unknown:
       break;
@@ -440,6 +446,15 @@ inline constexpr MusicSystemDriver kDrivers[] = {
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
     {"ctpsx", "driver.title.ctpsx", AkaoVersion::ToseSntp, DriverStatus::Current,
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 16}, false, false},
+
+    // XENOGEARS — SQUARE SMD/WDS (2026-10-21, docs/118). Another source-only PlayStation system: its
+    // imported songs are the FF7-shaped model from the moment they land, and it targets the FF9 writer
+    // by default (the user's conversion default, and the only target whose 32-track model keeps the
+    // two 25-track songs whole). `OneToOne` because the engine's own model is one struct per track; the
+    // 25 measured tracks include a conductor track, so a song's sounding tracks never exceed the SPU's
+    // 24 voices. The budget is the PlayStation SPU's; maxTracks is the SMD header's own ceiling (25).
+    {"xgpsx", "driver.title.xgpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
+     ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},
 };
 
 // The driver this build implements. Named once, so the fallback cannot differ between the New Song
@@ -534,6 +549,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::Nes2A03: return "NES 2A03";
     case AkaoVersion::SonySeqVab: return "SONY SEQ+VAB";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
+    case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -563,6 +579,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::Nes2A03: return "NES 2A03";
     case AkaoVersion::SonySeqVab: return "SONY SEQ+VAB";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
+    case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -591,6 +608,7 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ff1psx", "ff9"},  // Sony SEQ+VAB — FF Origins FF1
     {"ff6psx", "ff9"},  // TOSE SNTp — FF6 PSX
     {"ctpsx", "ff9"},   // TOSE SNTp — Chrono Trigger PSX
+    {"xgpsx", "ff9"},   // Square SMD/WDS — Xenogears
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

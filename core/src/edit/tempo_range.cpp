@@ -46,6 +46,7 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
       return kSixteenBitMax / codec::akao::kFf7TempoDivisor;
     case AkaoVersion::SonySeqVab:
     case AkaoVersion::ToseSntp:
+    case AkaoVersion::SquareSmdWds:
       // The PlayStation non-AKAO sources (docs/100-105). Their imported songs are the FF7-shaped model and
       // their default output target is FF9, but the tempo FIELD this function is asked about is the
       // session's running driver's; a session running one of these source rows plays the model, so the

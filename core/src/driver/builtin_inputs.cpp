@@ -9,6 +9,7 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/psx/sntp_import.h"
+#include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
 
 namespace akseq::driver {
@@ -188,6 +189,44 @@ const PsxInputDriver kCtPsx("ctpsx", "ctpsx", config::AkaoVersion::ToseSntp,
                             &codec::psx::looksLikeSntpImage, &codec::psx::sntpGameId,
                             &codec::psx::importSntp);
 
+// ---- SQUARE SMD/WDS (XENOGEARS) ------------------------------------------------------------------
+//
+// The third PlayStation non-AKAO source (2026-10-21, docs/118). The engine is Square's SMD sequence + WDS
+// sample-bank system; the adapter is the same thin translation as its two siblings: detection is the
+// decoder's own structural predicate, and the read hands back the FF7-shaped model plus the synthesised
+// WDS bank. Its default output target is ff9 (config::kSourceOutputTargets), like the Sony/TOSE rows.
+class XgInputDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "xgpsx"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SquareSmdWds;
+  }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::PsfImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    return bytes.kind == InputKind::PsfImage &&
+           codec::smd::looksLikeXgImage(bytes.image, bytes.loadVma);
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                const ImportOptions& options) const override {
+    codec::smd::XgImportOptions importOptions;
+    importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
+    importOptions.maxModelTracks = codec::akao::kMaxModelTracks;
+    auto imported = codec::smd::importXg(bytes.image, bytes.loadVma, importOptions);
+    ImportedSong song;
+    if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    song.sequence = std::move(imported.value.sequence);
+    song.bank = std::move(imported.value.bank);
+    song.bankLabel = imported.value.bankLabel;
+    song.sourceDriverId = std::string(id());
+    song.report = song.sequence.diagnostics;
+    return {.value = std::move(song), .error = {}};
+  }
+};
+
+const XgInputDriver kXg;
+
 }  // namespace
 
 std::span<const InputDriver* const> builtinInputDrivers() noexcept {
@@ -196,7 +235,7 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // The two non-AKAO families were measured not to overlap the AKAO predicates (docs/100 §1.3,
   // docs/102 §3.3), and they are asked after FF8/FF9 because those are the more specific AKAO shapes.
   static const InputDriver* const kInputs[] = {&kFf8,     &kFf9,    &kFf5Psx, &kFf1Psx,
-                                               &kFf6Psx,  &kCtPsx,  &kFf7};
+                                               &kFf6Psx,  &kCtPsx,  &kXg,     &kFf7};
   return kInputs;
 }
 

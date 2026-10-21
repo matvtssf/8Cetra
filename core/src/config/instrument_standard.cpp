@@ -285,12 +285,36 @@ constexpr DriverInstrumentProfile kCtPsx = makeProfile(
             baked("0xB2 ReleaseRate baked from SNTp record +0x0A ADSR2"),
             baked("0xA1 ProgramChange per SNTp record")});
 
+// SQUARE SMD/WDS (XENOGEARS, docs/118). Every field this engine has is SEQUENCE-side: the source WDS
+// records carry the envelope and the sample identity, but volume/pan/reverb are 0xE0/0xE8/0xBA commands
+// and a program change is (bank, program), so the import bakes them into the model's stream exactly the
+// way the SNTp/Sony rows do. The envelope fields are the WDS record's own ADSR1/ADSR2 words, re-encoded
+// as the model's 0xAD..0xB3 field commands when the sequence overrides them.
+constexpr DriverInstrumentProfile kXgPsx = makeProfile(
+    "xgpsx", false,
+    Methods{baked("0xA3 Volume baked from source 0xE0/0xE1 channel volume"),
+            baked("0xAA Pan baked from source 0xE8/0xE9 pan"),
+            baked("0xC2/C3 ReverbOn/Off baked from source 0xBA/0xBB per-track send"),
+            baked("0xAD AttackRate baked from WDS record ADSR1"),
+            baked("0xB1 SustainRate baked from WDS record ADSR2"),
+            baked("0xBB SustainMode baked from WDS record ADSR2 mode"),
+            baked("0xB2 ReleaseRate baked from WDS record ADSR2"),
+            baked("0xA1 ProgramChange per (bank, program) pair")},
+    Methods{baked("0xA3 Volume baked from source 0xE0/0xE1 channel volume"),
+            baked("0xAA Pan baked from source 0xE8/0xE9 pan"),
+            baked("0xC2/C3 ReverbOn/Off baked from source 0xBA/0xBB per-track send"),
+            baked("0xAD AttackRate baked from WDS record ADSR1"),
+            baked("0xB1 SustainRate baked from WDS record ADSR2"),
+            baked("0xBB SustainMode baked from WDS record ADSR2 mode"),
+            baked("0xB2 ReleaseRate baked from WDS record ADSR2"),
+            baked("0xA1 ProgramChange per (bank, program) pair")});
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,   kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,   kFf6,    kCt,
-                                                 kFf5Psx, kFf1Psx, kFf6Psx,  kCtPsx};
+                                                 kFf5Psx, kFf1Psx, kFf6Psx, kCtPsx,  kXgPsx};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

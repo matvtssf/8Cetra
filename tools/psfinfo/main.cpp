@@ -21,6 +21,7 @@
 #include "akseq/codec/akao/akao_ff8_import.h"
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/psx/sntp_import.h"
+#include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 // Outside the AKSEQ_NO_CHIP guard: this tool builds without the chip, and the modulation-span analysis
@@ -1293,6 +1294,11 @@ void usage() {
       "  psfinfo --psx-render <file> [out.wav] [seconds] [rateHz]\n"
       "                                   render a PlayStation non-AKAO song through the real Player and the\n"
       "                                   song's synthesized bank; prints peak/RMS and writes the WAV.\n"
+      "  psfinfo --xg-import <file>       Xenogears SMD/WDS import report: tracks, notes, banks,\n"
+      "                                   programs/samples, effects carried and what was dropped\n"
+      "  psfinfo --xg-render <file> [out.wav] [seconds] [rateHz]\n"
+      "                                   render a Xenogears song through the real Player and its own\n"
+      "                                   WDS sample bank; prints peak/RMS and writes the WAV.\n"
       "  psfinfo --ff8-import <file>       FF8 (VERSION_3_1) import report: tracks/notes/programs/samples\n"
       "                                    --ff8-no-merge disables FF8 track consolidation\n"
       "  psfinfo --ff8-sample-map <file>   the import's source-sample identity table as TSV: the real FF8\n"
@@ -4953,6 +4959,122 @@ int main(int argc, char** argv) {
     return rms > 1.0 ? 0 : 1;
 #else
     std::printf("error: this build has no chip layer, so --psx-render cannot run\n");
+    return 1;
+#endif
+  }
+  // THE SQUARE SMD/WDS INPUT DRIVER (Xenogears; the engine VGMTrans calls "FFT", 2026-10-21). The
+  // format reference is docs/118-smd-wds-fft-engine.md. `--xg-import` is the headless half of the app's
+  // open path; `--xg-render` plays the converted model through the song's own WDS bank, so "does it make
+  // sound" is checkable without a GUI. Detection is structural (an `smds` bank + a validated `wds ` bank).
+  if (arg1 == "--xg-import" || arg1 == "--xg-render" || arg1 == "--xg-tracks") {
+    if (argc < 3) {
+      std::printf("error: %s needs a .psf/.minipsf file [out.wav] [seconds] [rateHz]\n", arg1.c_str());
+      return 2;
+    }
+    auto chain = loadChain(fs::path(argv[2]));
+    if (!chain.ok()) {
+      std::printf("error: chain: %s\n", akseq::base::codeName(chain.error.code));
+      return 1;
+    }
+    auto program = flatten(chain.value);
+    if (!program.ok()) {
+      std::printf("error: flatten: %s\n", program.error.detail.c_str());
+      return 1;
+    }
+    if (!akseq::codec::smd::looksLikeXgImage(program.value.image, program.value.loadVma)) {
+      std::printf("error: this is not a Xenogears SMD/WDS image (no valid `smds` + `wds ` bank pair)\n");
+      return 1;
+    }
+    akseq::codec::smd::XgImportOptions xgOptions;
+    auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma, xgOptions);
+    if (!imported.ok()) {
+      std::printf("error: XG import: %s: %s\n", akseq::base::codeName(imported.error.code),
+                  imported.error.detail.c_str());
+      return 1;
+    }
+    const akseq::codec::smd::XgImport& song = imported.value;
+    std::printf("family     : %s\n", song.family.c_str());
+    std::printf("game       : %s\n", song.game.c_str());
+    std::printf("title      : %s\n",
+                akseq::codec::smd::xgInternalTitle(program.value.image, program.value.loadVma).c_str());
+    std::printf("sequence   : %zu model tracks, %zu notes, %.2f s at the source's tempo map\n",
+                song.sequence.tracks.size(), song.sequence.noteCount, song.stats.sequenceSeconds);
+    std::printf("census     : %d source tracks, %d source events, %d notes, %d rests, %d ties\n",
+                song.stats.sourceTracks, song.stats.sourceEvents, song.stats.notes, song.stats.rests,
+                song.stats.ties);
+    std::printf("effects    : vol %d / slide %d, pan %d / slide %d, adsr %d, reverb %d, slur %d, "
+                "pitch slide %d, bend %d, vibrato %d, tremolo %d, pan LFO %d, percussion %d\n",
+                song.stats.volumeEvents, song.stats.volumeSlides, song.stats.panEvents,
+                song.stats.panSlides, song.stats.adsrEvents, song.stats.reverbEvents,
+                song.stats.slurEvents, song.stats.pitchSlides, song.stats.pitchBends,
+                song.stats.vibratoCommands, song.stats.tremoloCommands, song.stats.panLfoCommands,
+                song.stats.percussionNotes);
+    std::printf("programs   : %d articulations, %d samples, %d sample bytes, %d baked A1, %d bank selections\n",
+                song.stats.programs, song.stats.samples, song.stats.sampleBytes,
+                song.stats.programSwitches, song.stats.bankSwitches);
+    std::printf("bank       : %zu sample bytes, %zu articulations%s\n", song.bank.samples.size(),
+                song.bank.articulations.size(),
+                song.bank.articulations.empty() ? " (EMPTY - would not play)" : "");
+    std::printf("loops      : %d infinite loop pair(s), %d unrolled repeats\n", song.stats.loops,
+                song.stats.unrolledRepeats);
+    std::printf("dropped    : %d event(s), %d unknown command(s)\n", song.stats.droppedEvents,
+                song.stats.unknownCommands);
+    for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
+    if (arg1 == "--xg-import" || arg1 == "--xg-tracks") {
+      for (std::size_t ti = 0; ti < song.sequence.tracks.size(); ++ti) {
+        const auto& track = song.sequence.tracks[ti];
+        std::size_t notes = 0;
+        for (const auto& event : track.events) {
+          if (event.category == akseq::codec::akao::Category::Note) ++notes;
+        }
+        std::printf("track %2zu : %4zu events, %4zu notes, end %6d, loops %s\n", ti,
+                    track.events.size(), notes, track.endTick, track.loops ? "yes" : "no");
+      }
+      return song.sequence.tracks.empty() ? 1 : 0;
+    }
+#ifndef AKSEQ_NO_CHIP
+    if (song.sequence.tracks.empty() || song.bank.articulations.empty()) {
+      std::printf("error: nothing to render (no tracks or empty bank)\n");
+      return 1;
+    }
+    const fs::path outPath = argc > 3 ? fs::path(argv[3]) : fs::path();
+    const double seconds = argc > 4 ? std::atof(argv[4]) : 45.0;
+    const unsigned rate = argc > 5 ? static_cast<unsigned>(std::atoi(argv[5])) : 44100u;
+    const std::size_t frames = static_cast<std::size_t>(seconds * static_cast<double>(rate));
+    std::vector<std::int16_t> stereo(frames * 2, 0);
+    {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = rate;
+      options.bank = std::make_shared<const akseq::play::AkaoBank>(song.bank);
+      options.playbackSeconds = seconds;
+      options.loop = false;
+      akseq::play::Player player(song.sequence, options);
+      constexpr std::size_t kChunk = 512;
+      std::size_t done = 0;
+      while (done < frames) {
+        const std::size_t n = std::min(kChunk, frames - done);
+        player.render(stereo.data() + done * 2, n);
+        done += n;
+      }
+    }
+    std::int32_t peak = 0;
+    double sum = 0.0;
+    for (auto sample : stereo) {
+      peak = std::max(peak, std::abs(static_cast<std::int32_t>(sample)));
+      sum += static_cast<double>(sample) * static_cast<double>(sample);
+    }
+    const double rms = stereo.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(stereo.size()));
+    std::printf("render     : %.2f s at %u Hz, peak %d, RMS %.1f\n", seconds, rate, peak, rms);
+    if (!outPath.empty()) {
+      if (!akseq::play::writeWav(outPath.string(), stereo, rate)) {
+        std::printf("error: cannot write %s\n", outPath.string().c_str());
+        return 1;
+      }
+      std::printf("wrote      : %s\n", outPath.string().c_str());
+    }
+    return rms > 1.0 ? 0 : 1;
+#else
+    std::printf("error: this build has no chip layer, so --xg-render cannot run\n");
     return 1;
 #endif
   }

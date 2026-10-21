@@ -1060,6 +1060,17 @@ target_compile_definitions(sntp_import PRIVATE
 add_test(NAME sntp_import COMMAND sntp_import)
 set_tests_properties(sntp_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE XENOGEARS SMD/WDS INPUT DRIVER (docs/118, 2026-10-21). Fixture-free synthetic image + the 46-file
+# census + the measured-law assertions + a render. Fixture-backed like ff8/ff9/ps1seq: exit 3 (CTest SKIP)
+# when XGPSX/ is absent.
+add_executable(xg_import xg_import.cpp)
+target_link_libraries(xg_import PRIVATE akseq_core)
+target_compile_options(xg_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(xg_import PRIVATE
+    "AKSEQ_XGPSX_DIR=\"${CMAKE_SOURCE_DIR}/XGPSX\"")
+add_test(NAME xg_import COMMAND xg_import)
+set_tests_properties(xg_import PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE USER'S DEFAULT CONVERSION TARGET, PROVEN END TO END (docs/104 §6.3): a real FF5 PSX / FF6 PSX /
 # FF1 Origins / CT PSX document imports, the FF9 VERSION_3_2 output driver encodes it, and the project's
 # own FF9 importer reads the result back as a real FF9 document (notes, tempo, collection). This is the

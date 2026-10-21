@@ -33,6 +33,7 @@
 #include "akseq/codec/akao/akao_ff8_import.h"  // the FF8 (VERSION_3_1) input driver
 #include "akseq/codec/akao/akao_ff9_import.h"  // the FF9 (VERSION_3_2) input driver
 #include "akseq/codec/psx/sntp_import.h"       // the TOSE "SNTp" input driver (FF6 PSX, CT PSX)
+#include "akseq/codec/smd/smd_import.h"  // the Xenogears SMD/WDS input driver
 #include "akseq/codec/psx/sony_seq_import.h"   // the Sony SEQ+VAB input driver (FF5 PSX, FF1 Origins)
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
 #include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
@@ -9298,7 +9299,12 @@ void MainWindow::previewPlaySong(int row) {
   const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony &&
                          akseq::codec::psx::looksLikeSntpImage(program.value.image,
                                                                program.value.loadVma);
-  if (isFf8 || isFf9 || isPsxSony || isPsxSntp) {
+  // SQUARE SMD/WDS (XENOGEARS, docs/118): the third PlayStation non-AKAO source. Structural detection;
+  // it lands in the same canonical model and targets ff9 by default, like its siblings.
+  const bool isXg = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp &&
+                    akseq::codec::smd::looksLikeXgImage(program.value.image,
+                                                       program.value.loadVma);
+  if (isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg) {
     akseq::codec::akao::Sequence sequence;
     std::shared_ptr<const akseq::play::AkaoBank> bank;
     QString importFailure;
@@ -9326,6 +9332,19 @@ void MainWindow::previewPlaySong(int row) {
         importFailure = QStringLiteral("%1 import: %2: %3")
                             .arg(QString::fromUtf8(isPsxSony ? "ff5psx/ff1psx" : "ff6psx/ctpsx"),
                                  QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                 QString::fromStdString(imported.error.detail));
+      } else {
+        sequence = std::move(imported.value.sequence);
+        bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+      }
+    } else if (isXg) {
+      // The converted timeline is the song's own control flow (as for the other non-AKAO PSX sources),
+      // so no length clamp is applied; the PSF tag is the Player's window.
+      akseq::codec::smd::XgImportOptions xgOptions;
+      auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma, xgOptions);
+      if (!imported.ok()) {
+        importFailure = QStringLiteral("XGPSX import: %1: %2")
+                            .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
                                  QString::fromStdString(imported.error.detail));
       } else {
         sequence = std::move(imported.value.sequence);
@@ -10000,6 +10019,9 @@ std::vector<std::string> MainWindow::psxImportSelfTest() {
       {"ff5psx", "FFAPSX/FF5/101 Ahead on Our Way.psf", "ff5psx"},
       {"ff6psx", "FFAPSX/FF6/101a Opening Theme (part 1).psf", "ff6psx"},
       {"ff1psx", "FF12PSF/104 The Prelude.psf", "ff1psx"},
+      // XENOGEARS (SMD/WDS, docs/118): the third source-only PlayStation system; it must stamp its own
+      // driver id, keep its WDS bank, and default to the ff9 target exactly like the Sony/TOSE rows.
+      {"xgpsx", "XGPSX/103 Bonds of Sea and Fire.psf", "xgpsx"},
       // FF2 ORIGINS IS AKAO VERSION_3_2: it opens through the FF9 reader and its own system IS the FF9
       // writer, so it must land on ff9 without any conversion.
       {"ff9", "FF12PSF/204 The Prelude.psf", "ff9"},
@@ -15647,6 +15669,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony &&
                          akseq::codec::psx::looksLikeSntpImage(program.value.image,
                                                                program.value.loadVma);
+  // SQUARE SMD/WDS (XENOGEARS, docs/118): the third PlayStation non-AKAO source. Structural detection;
+  // it lands in the same canonical model and targets ff9 by default, like its siblings.
+  const bool isXg = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp &&
+                    akseq::codec::smd::looksLikeXgImage(program.value.image,
+                                                       program.value.loadVma);
   std::string psxSourceId;
   if (isPsxSony) {
     psxSourceId = akseq::codec::psx::sonySeqGameId(program.value.image, program.value.loadVma);
@@ -15667,8 +15694,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // exists). It is needed exactly when the source and the target are DIFFERENT systems — a song imported by
   // the FF8 driver into the FF8 writer is already home. `sourceMatchesTarget` is that fact, and it is what
   // decides whether the modal opens; the target's allocation policy only decides the import's track shape.
-  const std::string sourceSystemId =
-      isFf8 ? "ff8" : isFf9 ? "ff9" : isPsx ? psxSourceId : "ff7";
+  const std::string sourceSystemId = isFf8   ? "ff8"
+                                     : isFf9 ? "ff9"
+                                     : isXg  ? "xgpsx"
+                                     : isPsx ? psxSourceId
+                                             : "ff7";
   const std::string outputTarget = outputTargetForLoadedSong(sourceSystemId);
   const bool dynamicOutputTarget = outputTargetUsesDynamicAllocation(outputTarget);
   const bool sourceMatchesTarget = sourceSystemId == outputTarget;
@@ -16071,6 +16101,52 @@ bool MainWindow::openSong(const QString& path, QString* error) {
         applyMappingAnswer(dialog.result());
       }
     }
+  } else if (isXg) {
+    // ---- SQUARE SMD/WDS (XENOGEARS, docs/118, implemented 2026-10-21) -----------------------------
+    //
+    // The SMD sequence + WDS sample-bank engine. Like the Sony/TOSE imports it converts into the
+    // canonical FF7-shaped model with its own samples synthesized into one bank; unlike them it carries
+    // a per-track instrument-bank identity, which the importer flattens into programs and keeps in the
+    // report. The source image is NOT kept in `flattened_` (that member is the FF7 host image export
+    // paths build on), so a real FF7 host is resolved exactly as the FF8/FF9/PSX branches do.
+    akseq::codec::smd::XgImportOptions xgOptions;
+    auto imported = akseq::codec::smd::importXg(program.value.image, program.value.loadVma, xgOptions);
+    if (!imported.ok()) {
+      if (error) {
+        *error = withLibraryNote(QStringLiteral("XGPSX import: %1: %2")
+                                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                          QString::fromStdString(imported.error.detail)));
+      }
+      return false;
+    }
+    seq_ = std::move(imported.value.sequence);
+    auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
+    const std::size_t programs = bank->articulationCount();
+    loadedSourceBank_ = bank;
+    importedBank = std::move(bank);
+    importedBankLabel = imported.value.bankLabel + " (" + std::to_string(seq_.tracks.size()) +
+                        " tracks, " + std::to_string(programs) + " programs)";
+    sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+        std::move(imported.value.sourceInstruments));
+    sourceProgramArtIds_ = std::move(imported.value.programArtIds);
+    driverId_ = "xgpsx";
+    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
+        akseq::codec::akao::looksLikeFf9Image(flattened_)) {
+      flattened_.clear();
+      std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
+                                                          : (songFolder_ / "101 The Prelude.minipsf");
+      if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
+        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+      }
+      if (std::filesystem::exists(hostPsf)) {
+        if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+          if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+            flattened_ = std::move(hostFlat.value.image);
+          }
+        }
+      }
+    }
+    arrangedOnHostBank_ = false;
   } else if (isPsx) {
     // ---- THE PLAYSTATION NON-AKAO SOURCES (docs/100-105, implemented 2026-10-20) --------------------
     //

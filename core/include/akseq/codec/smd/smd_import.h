@@ -1,0 +1,154 @@
+// Akao Sequencer — Square SMD/WDS input driver (Xenogears, the engine VGMTrans calls "FFT").
+//
+// WHAT THE IMAGE LOOKS LIKE (docs/118 is the reference; measured over the 46-file XGPSX corpus):
+//
+//   flattened PSF text at 0x80010000 (a PS-X EXE whose text section this is)
+//     +0xF0000  "smds" sequence bank: little-endian header, track-pointer table, track bytecode
+//     +0xA0000  "wds " shared sample bank (bank 38, byte-identical in every file that carries it)
+//     +0x170000 "wds " the song's own sample bank (its id = the SMD header's associated bank id)
+//     +0x40940  "wds " a driver-internal template header (bank 251) that must NOT be decoded as a bank
+//
+// The sequence language is a 128-entry dispatch table at VMA 0x80050624 (index status-0x80): note
+// bytes `< 0x80` are velocity + a packed (key index, duration index) byte, and every command's operand
+// width is a property of its handler (62 opcodes take none, 39 one, 12 two, 15 three). The source is
+// converted into the canonical FF7-shaped model with the measured effect laws of docs/118 §7; the
+// WDS banks are copied verbatim into a synthesised `AkaoBank` (PSX ADPCM on both sides) through the
+// shared PlayStation bank builder.
+//
+// This module is a pure function of its bytes: no file I/O, no UI, no globals (docs/83 §2).
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/psx/psx_common.h"
+#include "akseq/play/akao_bank.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::smd {
+
+// Structural, cheap detection. Accepts a flattened PlayStation image when it carries a valid `smds`
+// bank at the measured place (or a validated one elsewhere) AND at least one valid `wds ` bank.
+[[nodiscard]] bool looksLikeXgImage(std::span<const std::uint8_t> image, std::uint32_t imageVma) noexcept;
+
+// "xgpsx" when the image is a Xenogears SMD/WDS document, otherwise "" (docs/118 §10.1).
+[[nodiscard]] std::string xgGameId(std::span<const std::uint8_t> image,
+                                   std::uint32_t imageVma) noexcept;
+
+// The tally of a conversion: what the source carried, what the model got, and what was approximated or
+// dropped. Tests assert these counts against the docs/118 §8 census.
+struct XgImportStats {
+  int sourceTracks = 0;
+  int keptTracks = 0;
+  int droppedTracks = 0;
+
+  int sourceEvents = 0;   // events walked (notes + controls), before conversion
+  int notes = 0;          // note events emitted into the model
+  int rests = 0;
+  int ties = 0;
+  int emittedEvents = 0;  // total model events written across tracks
+
+  int programs = 0;   // synth-bank articulations (one per used (bank, program))
+  int samples = 0;    // distinct sample bodies copied
+  int sampleBytes = 0;
+  int banksDecoded = 0;
+  int sharedBankUsed = 0;
+  int instrumentsPerBank = 0;
+
+  int programSwitches = 0;  // baked 0xA1 program changes
+  int bankSwitches = 0;     // 0xFE/0xFC bank selections folded into programs
+  int tempoEvents = 0;
+  int tempoSlides = 0;
+  int timesigEvents = 0;
+  int loops = 0;  // infinite loop marks emitted
+  int unrolledRepeats = 0;
+  int unrolledEvents = 0;
+
+  int volumeEvents = 0;
+  int volumeSlides = 0;
+  int panEvents = 0;
+  int panSlides = 0;
+  int expressionEvents = 0;
+  int reverbEvents = 0;
+  int adsrEvents = 0;
+  int slurEvents = 0;
+  int pitchSlides = 0;
+  int pitchBends = 0;
+  int vibratoCommands = 0;
+  int tremoloCommands = 0;
+  int panLfoCommands = 0;
+  int percussionNotes = 0;
+
+  int droppedEvents = 0;
+  int unknownCommands = 0;
+  int unknownOpcodes = 0;
+  int clampedKeys = 0;
+  int unrepresentablePitch = 0;
+
+  double sequenceSeconds = 0.0;
+
+  std::vector<std::string> diagnostics;
+  void note(std::string text);
+};
+
+// Identity of one copied WDS sample: the source bank/program, and where the synth bank put it.
+struct XgSampleOrigin {
+  int bankId = 0;
+  int program = -1;
+  int sampleIndex = -1;
+  std::uint32_t sourceOffset = 0;  // relative to the bank's sample-collection start
+  std::uint32_t bytes = 0;
+  std::uint32_t loopOffset = 0;
+  bool loops = false;
+  int unityKey = 60;
+  double fineTuneCents = 0.0;
+  std::uint16_t adsr1 = 0;
+  std::uint16_t adsr2 = 0;
+};
+
+// One row the instrument pane / mapping modal lists (the FF8/FF9 importers' row shape).
+struct XgInstrumentRow {
+  int id = 0;
+  int bankId = 0;
+  int program = -1;
+  std::string label;
+};
+
+struct XgImport {
+  codec::akao::Sequence sequence;
+  play::AkaoBank bank;
+  XgImportStats stats;
+
+  std::vector<XgSampleOrigin> samples;
+  std::vector<XgInstrumentRow> instrumentRows;
+  codec::akao::SourceInstrumentSet sourceInstruments;
+  // Parallel to `bank.articulations`: the source (bank, program) each model program was built
+  // from. For this engine the model program IS the articulation index, so it is the identity, but
+  // the shell/mapping code reads a table rather than assuming.
+  std::vector<int> programArtIds;
+
+  std::string game;       // "xgpsx"
+  std::string family;     // "square-smd"
+  std::string bankLabel;  // English diagnostic text
+  bool hasBank = false;
+};
+
+struct XgImportOptions {
+  bool mergeEmptyTracks = true;
+  int maxModelTracks = codec::akao::kMaxModelTracks;
+  double maxSeconds = 0.0;  // unused: the converted timeline is the song's own control flow
+};
+
+[[nodiscard]] base::Result<XgImport> importXg(std::span<const std::uint8_t> image,
+                                              std::uint32_t imageVma,
+                                              const XgImportOptions& options = {});
+
+// The SMD bank's own short title (e.g. "balto"); empty when the header does not carry one. Exposed so
+// the shell can use it as a fallback display name for a PSF whose tags are missing.
+[[nodiscard]] std::string xgInternalTitle(std::span<const std::uint8_t> image,
+                                          std::uint32_t imageVma) noexcept;
+
+}  // namespace akseq::codec::smd
