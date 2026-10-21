@@ -204,7 +204,7 @@ SNES; ff7/ff8/ff9 PS1 AKAO; ff5psx/ff1psx Sony SEQ+VAB; ff6psx/ctpsx TOSE SNTp),
 "tab-covered / MISSING / out of scope", corpus counts, and an out-of-scope register with a reason per row.
 
 **Verdict:** ADSR was the only missing driver-carried, per-track, audio-effective tab, and this round adds it.
-After it, nothing else is "needed now". The one remaing carried-but-invisible family is **fine tuning/detune
+After it, nothing else is "needed now". The one remaining carried-but-invisible family is **fine tuning/detune
 `0xD8`/`0xD9`** — and the right shape for it is a Pitch-tab annotation band (docs/93 §7 already deferred it
 there), not a new tab. Out of scope with reasons: PS1 side-chains and delayed toggles (zero uses in every
 corpus, the Player ignores them), SNES echo volume/FIR/feedback and PS1 reverb presets (song-level or chip-wide),
