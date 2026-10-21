@@ -677,6 +677,42 @@ PSX clock) -- 492 checks, 0 failures. `tests/spu_hardware.cpp`: the generator st
 second at 500 Hz and **999** at 1000 Hz, while a PSX clock write (36) still steps 689 times -- the register
 path is unchanged for FF7 songs. Full ctest green (137/137).
 
+**THE PLAYER THEN DROPPED THE FLAG -- the actual reason the noise still played at the wrong pitch (fixed
+2026-10-20, after the user reported it a fourth time: "please correct the clock speed of the noise
+generator for the CT driver, it's not playing the right pitch. I told the last LLM 3 times and it
+ignored it").** The converter half above was right and the tests above proved the MODEL carries the NCK;
+what nothing checked was the PLAYER's own copy of the operand. `player.cpp`'s cue builder read
+`0xAC` as `Cue{..., e.operand & 0x3F, ...}`, and that mask DELETES bit 7 -- the very flag the model uses to
+say "this is an S-DSP NCK". The cue then failed the `apply()` branch's `(cue.a & 0x80) != 0` test and fell
+through to `setNoiseClock()`: the NCK's numeric value was applied as an SPUCNT clock. Measured
+consequence: NCK 16 (500 Hz) became PSX clock 16 = 44100/2^11 = **21.5 Hz**, and NCK 19 (1000 Hz) became
+PSX clock 19 = **21.5 Hz** as well (the low GC bits are fractional, so both land on the same rate) -- a
+noise modulator roughly four and a half octaves below the APU's, which is the "3-4 octaves too low" the
+user had described from ChipSynth and the "wrong pitch" report. The `ct`/FF6 writers were unaffected (they
+read `event.raw[0]`, not the cue), which is why re-importing an exported `.spc` showed the right NCKs while
+playback sounded wrong.
+
+**THE FIX.** The cue carries the operand BYTE, not a masked value: `e.operand & 0xFF`. `apply()` already
+branches on bit 7 -- flagged goes through `setSnesNoiseRate(chip::snesNoiseRateHz(nck))`, un-flagged keeps
+`setNoiseClock()` for an FF7 song -- so the mask was the only defect. A flagged and an un-flagged read
+cannot collide because an FF7 `0xAC` operand is already 0..0x3F.
+
+**MEASURED, including the negative control.** `tests/playback_window.cpp` renders a noise voice twice: once
+with `0xAC` = `0x80 | 16` (the flag) and once with `0xAC` = 16 (the same number as an FF7 clock).
+With the fix: **175,652 of 176,400 samples differ**, and the middle second has **558 level transitions vs
+25** (~22x denser -- the 500 Hz LFSR against the 21.5 Hz one); a third render with `0x80 | 19` differs from
+`0x80 | 16` too. **Negative control, run on the reverted line:** the two renders become BYTE-IDENTICAL
+(0 samples differ, 25 vs 25 transitions) and the two new checks FAIL (122 passed / 2 failed) -- so the
+check detects exactly this defect and cannot pass while the mask is back. Full `build-crash` ctest with the
+fix: **137/137**, and the CLI report for `999 Voice of Lavos.spc` still prints the model's two flagged
+clocks (`FLG.NCK 16 (500.000000 Hz) ... bit 7 set`, `FLG.NCK 19 ...`).
+
+**STILL OPEN, named rather than hidden.** The V3 (FF5) converter stores the same operand UN-flaggued
+(`akao_snes_v3_convert.cpp`: `$DD -> 0xAC {a & 0x3F}`), so an FF5 import still quantises its `$DD` NCK to a
+PSX clock, and the FF5 writer maps a flagged operand back to a PSX clock rather than to `$DD`'s NCK. That
+is the same class of defect for a different driver and needs its own measurement of FF5's `$DD` operand and
+of `$DD`'s round trip; it is recorded here, not fixed blind.
+
 ## 6D3. The "noise channel is 3-4 octaves too low": what the Mesen 2 MCP shows (2026-10-20)
 
 The user, from ChipSynth SFC: *"there is an ARAM modified noise sample in some songs that's definitely

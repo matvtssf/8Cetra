@@ -366,6 +366,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   if (bank_ && !bank_->empty()) {
     bank_->upload(chip_.ram);  // the real FF7 samples replace the preview waveforms wholesale
   if (bank_ != nullptr) pwmPulse_ = bank_->pwmPulse;
+  // THE STREAMED-SAMPLE ANIMATIONS, copied here for the same reason as the pulse: the render thread must
+  // not touch the shared bank. A bank with no measured animation leaves the vector empty and the render
+  // loop does not wake for it (`hasStreamedSamples()` is the one question both places ask).
+  if (bank_ != nullptr) streamedSamples_ = bank_->streamedSamples;
   }
 
   const std::int32_t mainLevel = static_cast<std::int32_t>(
@@ -971,8 +975,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         case 0xC7:  // PitchModOff
           cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchModOff, track, 0, 0});
           break;
-        case 0xAC:  // NoiseClock: SPUCNT bits 8..13, CHIP-wide, one operand
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::NoiseClock, track, e.operand & 0x3F, 0});
+        case 0xAC:  // NoiseClock: the SPUCNT clock, or the S-DSP's own NCK under bit 7
+          // BIT 7 IS PART OF THE OPERAND. A converted SNES song carries the S-DSP's FLG.NCK there (the
+          // V4 and V3 converters emit `0x80 | nck`, see `akseq/chip/snes_noise.h`), and `apply` below
+          // branches on that bit. Masking it here made the value fall through to the PSX-clock branch,
+          // where the NUMERIC value was read as an SPUCNT clock: `999 Voice of Lavos`'s NCK 16 (500 Hz)
+          // became PSX clock 16 (21.5 Hz), and NCK 19 (1000 Hz) became PSX clock 19 (86 Hz) -- the
+          // user's "the clock speed of the noise generator for the CT driver ... not playing the right
+          // pitch", reported three times against an earlier build that masked here. An FF7 song's
+          // operand is already 0..0x3F, so widening the mask changes nothing for it.
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::NoiseClock, track, e.operand & 0xFF, 0});
           break;
         // 0xDD/0xDE: a DEPTH FADE - slide the vibrato or tremolo depth to a target over `length`
         // ticks, with a raw length of 0 meaning 256, exactly like the 0xA9/0xAB fades above.
@@ -1893,6 +1905,26 @@ void Player::applyPwmFrame(std::uint64_t elapsedFrames) noexcept {
   const std::size_t loopBytes = frame.size() > pwm.attackBytes ? frame.size() - pwm.attackBytes : 0;
   if (loopBytes == 0) return;
   chip_.ram.writeBlock(pwm.loopAddress / 16u, frame.data() + pwm.attackBytes, loopBytes);
+}
+
+// THE STREAMED-SAMPLE ANIMATOR, the second case of the same idea (see AkaoBank::StreamedSample and docs/94
+// section 6D4). Each entry is one articulation the driver was MEASURED rewriting: the bank carries the
+// successive payloads as PSX-ADPCM runs and the measured update rate; this copies the run the current
+// moment selects into SPU RAM at the row's loop address. Only the loop bytes are rewritten, so the attack
+// block, the pitch, the envelope, the pan and the voice's phase are untouched -- nothing retriggers, exactly
+// as for the pulse. Frames are written in CAPTURE order and repeat: the capture is a finite window of a
+// driver's data, not a generator, so the Player reproduces the measured sequence's character, which is the
+// honest approximation and is stated in 6D4 rather than presented as the exact hardware stream.
+void Player::applyStreamedSampleFrame(std::uint64_t elapsedFrames) noexcept {
+  if (streamedSamples_.empty()) return;
+  const double seconds = static_cast<double>(elapsedFrames) / static_cast<double>(sampleRate_);
+  for (const AkaoBank::StreamedSample& sample : streamedSamples_) {
+    if (sample.frames.empty()) continue;
+    const std::size_t index = sample.frameIndexAt(seconds);
+    const std::vector<std::uint8_t>& frame = sample.frames[std::min(index, sample.frames.size() - 1)];
+    if (frame.empty()) continue;
+    chip_.ram.writeBlock(sample.loopAddress / 16u, frame.data(), frame.size());
+  }
 }
 
 
@@ -3552,7 +3584,8 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     chunk = std::min<std::size_t>(chunk, kReverbSendChunkFrames);
     // Modulation is applied once per step, and a step of a whole cue-length chunk would be slower
     // than the vibrato it is meant to produce - a 5 Hz wave sampled every 250 ms is not a wave.
-    if (modulationArmed_.load(std::memory_order_relaxed) || pwmPulse_.has_value()) {
+    if (modulationArmed_.load(std::memory_order_relaxed) || pwmPulse_.has_value() ||
+        !streamedSamples_.empty()) {
       // The step boundary is ABSOLUTE - a multiple of kModulationStep in elapsed frames, not 64
       // frames from wherever this call happened to start. Relative steps made the LFO's sample
       // points depend on how the caller chopped the render, so the exported file differed from what
@@ -3663,6 +3696,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     if (const std::uint64_t at = elapsedFrames_ + done; at % kModulationStep == 0) {
       applyModulation(at);
       if (pwmPulse_.has_value()) applyPwmFrame(at);
+      if (!streamedSamples_.empty()) applyStreamedSampleFrame(at);
       // THE TRAJECTORY, recorded after the step so the registers are the ones it produced. Only while the
       // GUI side has asked for it: `recordModulation` re-checks the flag, so an ordinary run pays one atomic
       // load per step and nothing else.

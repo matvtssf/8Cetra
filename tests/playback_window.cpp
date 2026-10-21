@@ -2478,6 +2478,45 @@ int main() {
     check(clockDiff > slowClock.size() / 20,
           "0xAC NoiseClock reaches the chip's own clock: two values give two generators");
 
+    // BIT 7 OF THE 0xAC OPERAND IS THE S-DSP'S OWN NCK, NOT PADDING. A converted SNES model carries
+    // `0x80 | nck` (`akseq/chip/snes_noise.h`; the V4-CT converter emits it for `999 Voice of Lavos`'s
+    // `$CF 16` and `$CF 19`). The Player's cue builder used to mask the operand with `0x3F`, which drops
+    // that bit, so a flagged NCK fell through to the PSX-clock branch and its NUMERIC value was applied
+    // as an SPUCNT clock: NCK 16 (500 Hz) became PSX clock 16 (21.5 Hz). That is the user's "the clock
+    // speed of the noise generator for the CT driver ... not playing the right pitch", reported three
+    // times. WITH THE MASK, the two renders below are byte-identical (the flag made no difference); with
+    // the fix they cannot be, and the S-DSP clock's transitions are far denser than the 21.5 Hz one's.
+    auto zeroCrossings = [](const std::vector<std::int16_t>& pcm, std::size_t fromFrame,
+                            std::size_t toFrame) {
+      std::size_t crossings = 0;
+      bool have = false;
+      bool positive = false;
+      for (std::size_t f = fromFrame; f < toFrame && (f * 2 + 1) < pcm.size(); ++f) {
+        const std::int32_t sample = static_cast<std::int32_t>(pcm[f * 2]) + pcm[f * 2 + 1];
+        if (sample == 0) continue;
+        const bool nowPositive = sample > 0;
+        if (have && nowPositive != positive) ++crossings;
+        have = true;
+        positive = nowPositive;
+      }
+      return crossings;
+    };
+    const auto snesNck16 = render(oneNote({{0xC4, 0, 0}, {0xAC, 0x80 | 16, 0}}));
+    const auto psxClock16 = render(oneNote({{0xC4, 0, 0}, {0xAC, 16, 0}}));
+    const std::size_t flagDiff = differing(snesNck16, psxClock16);
+    const std::size_t nckCrossings = zeroCrossings(snesNck16, 44100, 88200);
+    const std::size_t psxCrossings = zeroCrossings(psxClock16, 44100, 88200);
+    std::printf("      0xAC flagged NCK 16 vs PSX clock 16: %zu samples differ; transitions %zu vs %zu\n",
+                flagDiff, nckCrossings, psxCrossings);
+    check(flagDiff > snesNck16.size() / 20,
+          "0xAC bit 7 selects the S-DSP's own NCK instead of PSX clock 16");
+    check(nckCrossings > 4 * (psxCrossings + 1),
+          "the S-DSP clock's 500 Hz steps are far denser than PSX clock 16's 21.5 Hz steps");
+    // AND THE TWO S-DSP CLOCKS THE CT SONG ACTUALLY SETS ARE DISTINCT (NCK 16 = 500 Hz, NCK 19 = 1000 Hz).
+    const auto snesNck19 = render(oneNote({{0xC4, 0, 0}, {0xAC, 0x80 | 19, 0}}));
+    check(differing(snesNck16, snesNck19) > snesNck16.size() / 20,
+          "the flagged operand changes the generator between NCK 16 and NCK 19");
+
     // The OFF command for PMON, at the SAME tick as the ON for the reason above, so the register's net
     // effect is nothing and the render must be byte-identical to never having modulated.
     auto pairWithOff = [&] {

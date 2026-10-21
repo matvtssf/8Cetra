@@ -34,6 +34,7 @@
 
 #include "akseq/chip/spu_voice.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -284,6 +285,65 @@ struct AkaoBank {
     }
   };
   std::optional<PwmPulse> pwmPulse;
+
+  // =============================================================================
+  // A SAMPLE THE DRIVER REWRITES WHILE IT PLAYS (the "pitched noise" instrument)
+  // =============================================================================
+  //
+  // THE SECOND ANIMATION KIND, built on the PwmPulse pattern rather than beside it: the PWM instrument's
+  // pulse is not the only sample a driver rewrites in place. The user's ruling for the noise instrument is
+  // the same trade as the pulse, verbatim: *"we do it like we did the pulse width modulation. It only PLAYS
+  // in our player, and plays in the driver because the driver does it in real time, but then when it
+  // converts to Playstation we use the sample, fair trade?"*
+  //
+  // WHAT THIS DESCRIBES. One articulation whose sample payload the driver rewrites while a voice sounds it:
+  // `loopAddress` is the row's `spuLoop` (the PSX-ADPCM byte address the Player writes into SPU RAM), and
+  // `frames` are the successive payloads the driver was MEASURED writing, precomputed as equal-length
+  // PSX-ADPCM runs. The Player copies one frame per updated period; nothing retriggers, because the bytes
+  // before the loop are not part of the animation (the same rule as the PWM pulse's silent attack block).
+  //
+  // THE DATA IS MEASURED, NEVER INVENTED. `updateHz`, `frames` and `staticFrame` come from a per-emulated-
+  // frame Mesen 2 capture of the song (`tools/capture_streamed_sample.py`) baked into
+  // `codec/snes/streamed_samples_generated.h` by `tools/make_streamed_sample_table.py`; a song whose payload
+  // never changed in the capture gets NO entry here and keeps the static sample. Which songs were captured,
+  // over how many frames, and which slots were static versus animated are printed by the capture report and
+  // recorded in docs/94 section 6D4 -- never inferred from a plausible-looking sample.
+  //
+  // EXPORTS. The user's trade, exactly: a SNES-target `.spc` keeps the driver's own bytes -- the target's
+  // unmodified driver performs the update itself, so the export writes NO animation frames and the base
+  // snapshot's sample bytes stay -- while a PlayStation target has no such driver, so it writes
+  // `frames[staticFrame]` as the articulation's sample. `staticFrame` is therefore the representative frame
+  // the bank's own sample bytes carry, not an arbitrary index: the Player animates FROM it, and the PSX
+  // writer already uses the articulation's sample bytes unchanged.
+  struct StreamedSample {
+    std::uint32_t startAddress = 0;  // the row's spuStart (absolute PSX byte address)
+    std::uint32_t loopAddress = 0;   // the row's spuLoop: where the frames are written
+    std::size_t attackBytes = 0;     // loopAddress - startAddress: bytes the animation never touches
+    // HOW OFTEN THE DRIVER REWROTE THE PAYLOAD, measured in emulated frames per second (60.0988 Hz NTSC).
+    // 0 means "no animation was measured for this row" and the field is not used: the streamed table never
+    // carries a row with no measurement.
+    double updateHz = 0.0;
+    // THE FRAME THE ROW'S OWN SAMPLE BYTES ARE. The bank built the row from the snapshot's payload, and if
+    // the capture saw that same payload as one of its states this is its index; the Player starts the cycle
+    // there so playback and the stored sample agree at time zero.
+    std::size_t staticFrame = 0;
+    std::vector<std::vector<std::uint8_t>> frames;  // equal-length PSX-ADPCM runs, written from loopAddress
+    // WHICH FRAME A MOMENT SELECTS. Quantised to the measured update rate first (the driver writes at frame
+    // boundaries, so the frame a moment falls in is a floor, not a rounding), then the captured states are
+    // played in capture order and repeat. That repetition is an approximation stated in docs/94 6D4: a
+    // capture records a finite window of a driver's data, not a generator, so the Player reproduces the
+    // measured SEQUENCE (the character of the noise), not the exact random stream the hardware produced.
+    [[nodiscard]] std::size_t frameIndexAt(double secondsSinceStart) const noexcept {
+      if (frames.empty()) return 0;
+      if (!(updateHz > 0.0)) return std::min(staticFrame, frames.size() - 1);
+      const double steps = std::floor(secondsSinceStart > 0.0 ? secondsSinceStart * updateHz : 0.0);
+      const auto at = static_cast<std::size_t>(steps);
+      return at % frames.size();
+    }
+  };
+  // ONE ENTRY PER ANIMATED ROW. Empty for every bank that carries no measured animation -- including every
+  // FF7/PSF bank and every SNES snapshot whose payloads the capture found static.
+  std::vector<StreamedSample> streamedSamples;
 
   // =============================================================================
   // CHRONO TRIGGER'S PERCUSSION KIT (the driver's `$FB`/`$FC` drum mode)
