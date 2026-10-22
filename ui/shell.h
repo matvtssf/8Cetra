@@ -31,6 +31,10 @@
 #include "akseq/codec/akao/akao_source_instruments.h"  // the FF8/FF9 import's own instrument set
 #include "akseq/codec/akao/akao_track_consolidate.h"  // `ConsolidateReport`: the export modal's merge report
 #include "akseq/codec/nes/nes_rom.h"  // NesRomProbe / decodeNesRomSong — the NES ROM import path
+#include "akseq/codec/nes/nes_bank.h"  // NesBankVoiceSpec: the shared bank builder's input (docs/124 W2)
+#include "akseq/codec/nes/nes_sfx.h"  // the NES Sound Effects tab's list/decode (docs/124 W2)
+#include "akseq/codec/psx/ff7_iso.h"  // FF7 disc images: probe/scan/decode (docs/124 W4)
+#include "akseq/collection/song_catalog.h"  // the Music / Sound Effects catalogue both lists show (docs/124)
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/config/instrument_names.h"
@@ -745,6 +749,43 @@ class MainWindow : public QMainWindow {
   // THE NOTICE'S WIRING, READABLE WITHOUT A SCREEN: the sentence the status bar is showing for the
   // loaded document, or an empty string when the document did not come from a single enclosed file.
   [[nodiscard]] QString enclosedSamplesNoticeText() const;
+
+  // =============================================================================================
+  // THE MUSIC / SOUND EFFECTS TABS AND THE ISO SOURCE (docs/124, 2026-10-22)
+  // =============================================================================================
+  //
+  // THE TAB CHECK, and it drives the SHIPPING WIDGETS: it opens a retail NES ROM and a retail SNES ROM
+  // through the same entry points a user's Open click uses, then finds each surface's real QTabBar and
+  // switches tabs through it - the signal path a click fires - asserting that the active kind, the
+  // selected catalogue row, the per-tab row memory and the list counts all agree. A tab that exists but
+  // does not swap the catalogue would pass a core test and fail a user; this is the check for that.
+  // Absent fixtures report SKIP (main exits 3), never a silent pass.
+  [[nodiscard]] std::vector<std::string> songTabsSelfTest();
+  // THE ISO SOURCE, drivable without the file picker: scan the image, report what it found, and open a
+  // catalogue row through `openIsoSong`. `row` is the row WITHIN the kind's tab (0-based), which is what
+  // `--iso-song N` / `--iso-sfx N` mean to a user reading the list. Non-FF7/malformed images refuse with
+  // the core's own sentence; the caller prints it.
+  bool openIsoDiscForCheck(const std::filesystem::path& discPath, QString* error);
+  bool openIsoRowForCheck(akseq::collection::SongKind kind, int row, QString* error);
+  [[nodiscard]] std::size_t isoMusicCount() const;
+  [[nodiscard]] std::size_t isoEffectCount() const;
+  [[nodiscard]] std::string isoScanDetail() const { return isoScan_.detail; }
+  // The source driver an open disc resolves to. Only FF7 discs are supported this round (the user's
+  // scope: FF8/FF9 "later"), so this is the registry id the document is stamped with.
+  [[nodiscard]] std::string isoDriverId() const { return "ff7"; }
+  // THE CARTRIDGE EFFECT ROWS, reachable from a script and addressed by the row a user SEES (docs/124
+  // W2/W3). The row is mapped to the catalogue's own `sourceIndex` before the decode: an effect index is
+  // the family's handle, not the tab position (FF4's first row is index 1, so passing the row straight
+  // through refused `--snes-sfx 0` with "no sound effect with index 0").
+  bool openNesSoundEffectForCheck(int effectRow, QString* error);
+  bool openSnesSoundEffectForCheck(int effectRow, QString* error);
+  // How many sound-effect rows the open cartridge's catalogue offers; -1 when no cartridge with that
+  // family is open. Used by the tab check's report so a zero is stated rather than inferred.
+  [[nodiscard]] int nesSoundEffectCount() const {
+    return isNesRomOpen() ? static_cast<int>(akseq::codec::nes::listNesSoundEffects(romBytes_).size())
+                          : -1;
+  }
+  [[nodiscard]] int snesSoundEffectCount() const;
 
   // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider
   // for the track list pane and keep it persistent? all dividers need to be persistent."* Movement is
@@ -1542,6 +1583,50 @@ class MainWindow : public QMainWindow {
   std::vector<std::uint8_t> romBytes_;
   std::vector<akseq::codec::snes::SnesSongEntry> snesSongs_;
   int activeSnesSongIndex_ = -1;
+
+  // =============================================================================================
+  // THE SOUND-EFFECT TAB AND ISO SOURCES (docs/124, 2026-10-22)
+  // =============================================================================================
+  //
+  // Every ROM/ISO collection is TWO lists, and the shell reaches the selected row through the list's
+  // catalogue (`collection::SongCatalog`) rather than through the raw row number: the row carries
+  // `kind` and `sourceIndex`, so "music row 3" and "effect row 3" can never be confused - the defect a
+  // shared row number would invite. The members below are the per-collection state the markers and the
+  // decode dispatch need; the catalogues themselves are rebuilt from the open source on demand
+  // (`nesCollectionCatalog`/`snesCollectionCatalog`/`isoCollectionCatalog`) so there is no second copy
+  // to keep in step.
+  int activeNesSfxRow_ = -1;   // local row of the loaded effect in the NES effects list, -1 = none
+  int activeSnesSfxRow_ = -1;  // the same for a SNES ROM's effects list
+  // ISO SOURCES (docs/124 W4). `isoScan_` is the whole offer read from the disc, cached for the session:
+  // the scan reads every file once, so a per-row preview must not re-walk the image. `isoDiscPath_` is the
+  // image it came from. The two active rows are the loaded music/effect rows for the "[Active]" marker.
+  std::filesystem::path isoDiscPath_;
+  akseq::codec::psx::Ff7DiscScan isoScan_{};
+  int activeIsoMusicRow_ = -1;
+  int activeIsoSfxRow_ = -1;
+  [[nodiscard]] bool isIsoDiscOpen() const noexcept { return isoScan_.isFf7 && !isoScan_.songs.empty(); }
+  // THE THREE CATALOGUES. Music rows come from the same tables the lists always used; effect rows from
+  // the family's own detection call. Both empty = "nothing detected", which the effects tab says rather
+  // than inventing rows.
+  [[nodiscard]] akseq::collection::SongCatalog nesCollectionCatalog() const;
+  [[nodiscard]] akseq::collection::SongCatalog snesCollectionCatalog() const;
+  [[nodiscard]] akseq::collection::SongCatalog isoCollectionCatalog() const;
+  // THE SELECTED ROW ON WHICHEVER SURFACE IS CURRENTLY ASKING. The modal wins when it is open (it is the
+  // surface the user clicked), else the persistent sidebar tab. Null in folder mode, which has no
+  // catalogue - the folder branch keeps its path-indexed behaviour.
+  [[nodiscard]] const akseq::collection::CatalogSong* selectedCatalogSong() const;
+  // DECODE AN EFFECT / ISO ROW AND OPEN IT LIKE A SONG (docs/124 D3). Each lands in the same document
+  // and player the music path uses, so the sequencer, editors and transport cannot tell them apart.
+  bool openNesSoundEffect(int sfxIndex, QString* error = nullptr);
+  bool openSnesSoundEffect(int sfxIndex, QString* error = nullptr);
+  bool openIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error = nullptr);
+  // READ A DISC IMAGE AND RAISE ITS SONG LIST. Not a load: like `openNesRom`/`openRom` it inspects and
+  // opens the picker without touching the loaded document until a row is accepted.
+  void openIsoDisc(const std::filesystem::path& discPath);
+  // The image an ISO document was assembled from (docs/124 W4): the synthetic flattened program whose
+  // 0x801d0000 slot holds the sequence and whose INSTR tables build the bank. Kept so the panes that
+  // read `flattened_` see the song's own image while an ISO row is loaded.
+  int activeSnesSfxIndexForCheck() const { return activeSnesSfxRow_; }
   std::map<int, int> rememberedSnesMapping_;
   // THE MAPPING-MODAL DECISION OF THE LAST SNES IMPORT (docs/86's translation-controller rule, extended to
   // FF4/FF5/FF6 by the user's 2026-10-18 report). Recorded rather than inferred: a modal that is correctly
@@ -1768,6 +1853,14 @@ class MainWindow : public QMainWindow {
   akseq::codec::akao::Sequence nesSequence_{};
   int activeNesSongIndex_ = 0;
   bool openNesSong(int songIndex, QString* error = nullptr, bool askAboutMapping = true);
+  // THE NES BANK FOR A DECODED SONG OR EFFECT (docs/124 W2). One construction, shared by `openNesSong`
+  // and `openNesSoundEffect`: the source's own envelope ADSRs are copied onto every voice row (including
+  // the octave copies, because a copy IS the same instrument one octave up) and the synthesized 2A03 bank
+  // is built from them. Sharing it is what makes "an effect is opened like a song" true of the SOUND
+  // rather than only of the code path.
+  [[nodiscard]] std::shared_ptr<const akseq::play::AkaoBank> nesBankForDecodedSong(
+      std::vector<akseq::codec::nes::NesBankVoiceSpec>& voiceSpecs,
+      const akseq::codec::nes::NesRomSong& song) const;
   // THE NES MAPPER'S ONE CONSTRUCTION SITE: the rows from the running driver's table and the two audition
   // columns' own banks. Used by the import and by `dialogForCheck`, so a photograph or the gated preview demo
   // measures the dialog a user gets.

@@ -362,6 +362,41 @@ void registerOptions(QCommandLineParser& parser, CommandLineOptions& opts) {
       QStringLiteral("debug-keyboard-velocity"),
       QStringLiteral("Show visual velocity meter on the instrument/sample keyboard (for debugging)."));
   parser.addOption(opts.debugVelocityOption);
+  // ---- THE MUSIC / SOUND EFFECTS TABS AND ISO SOURCES (docs/124, 2026-10-22) ----
+  // The tab check drives the real list surfaces, not a model: a tab that exists but does not swap the
+  // catalogue would pass any core test and fail a user. Fixtures absent -> SKIP, exit 3.
+  opts.songTabsOption = QCommandLineOption(
+      QStringLiteral("selftest-song-tabs"),
+      QStringLiteral("Open a retail NES and SNES ROM, drive the Music / Sound Effects tabs and their "
+                     "catalogues through the shipping list widgets, print the rows, then exit. Exit 3 "
+                     "when the ROM fixtures are absent."));
+  parser.addOption(opts.songTabsOption);
+  opts.isoOption = QCommandLineOption(
+      QStringLiteral("iso"),
+      QStringLiteral("Open a PlayStation disc image (FF7 first), list its music and sound effects, and "
+                     "open the first music row headlessly (for checks)."),
+      QStringLiteral("path"));
+  parser.addOption(opts.isoOption);
+  opts.isoSongOption = QCommandLineOption(
+      QStringLiteral("iso-song"),
+      QStringLiteral("With --iso, open the Nth music row instead of the first."),
+      QStringLiteral("n"));
+  parser.addOption(opts.isoSongOption);
+  opts.isoSfxOption = QCommandLineOption(
+      QStringLiteral("iso-sfx"),
+      QStringLiteral("With --iso, open the Nth sound-effect row."),
+      QStringLiteral("n"));
+  parser.addOption(opts.isoSfxOption);
+  opts.nesSfxOption = QCommandLineOption(
+      QStringLiteral("nes-sfx"),
+      QStringLiteral("With --nes-rom, open the Nth sound effect from the Sound Effects tab."),
+      QStringLiteral("n"));
+  parser.addOption(opts.nesSfxOption);
+  opts.snesSfxOption = QCommandLineOption(
+      QStringLiteral("snes-sfx"),
+      QStringLiteral("With --rom, open the Nth sound effect from the Sound Effects tab."),
+      QStringLiteral("n"));
+  parser.addOption(opts.snesSfxOption);
   parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
 }
 

@@ -182,6 +182,25 @@ struct SnesImportDriver {
   // application does. A shipped build carries no FF5SNES/ or FF4SNES/ directory and every driver simply
   // returns empty there, which is why the box does not go blank in a distribution.
   std::string (*nameForRow)(std::span<const std::uint8_t> image, int songIndex, int row) = nullptr;
+
+  // =============================================================================================
+  // THE SOUND-EFFECT LIST (docs/124 §124.1 D3) - the second tab a ROM's Song List offers
+  // =============================================================================================
+  //
+  // The user's request, 2026-10-22: a ROM lists its music and, on its own tab, its sound effects; an effect
+  // opens in the sequencer exactly as a song does. `listSongs` above stays the MUSIC list and its indexes stay
+  // the music indexes - a driver's song numbering must not shift because effects were found.
+  //
+  // A NULL MEMBER MEANS "this driver cannot do that", the same contract as `decodeSpc` above: a game whose
+  // effects this build has not located answers empty, and the UI says "no sound effects detected" rather than
+  // inventing rows. A driver that fills these must keep `SnesImportSong::index` an SFX index space of its own:
+  // `decodeRomSoundEffect` takes that index back, and it is never passed to `decodeRomSong`.
+  //
+  // The effect's rows are `SnesImportSong` rather than a new type on purpose: the second tab shows the same
+  // columns as the first, and the shell's info/report path then needs no second shape.
+  std::vector<SnesImportSong> (*listSoundEffects)(std::span<const std::uint8_t> rom) = nullptr;
+  base::Result<akseq::codec::akao::Sequence> (*decodeRomSoundEffect)(
+      std::span<const std::uint8_t> rom, int sfxIndex, const SnesImportOptions& options) = nullptr;
 };
 
 // WHERE THE BANK BUILDER LIVES, and why it is NOT a member of the struct above.

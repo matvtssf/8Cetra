@@ -157,7 +157,11 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||
                         parser.isSet(opts.mcpPortOption) ||
-                        parser.isSet(opts.nesRomOption);
+                        parser.isSet(opts.nesRomOption) ||
+                        parser.isSet(opts.songTabsOption) ||
+                        parser.isSet(opts.isoOption) ||
+                        parser.isSet(opts.nesSfxOption) ||
+                        parser.isSet(opts.snesSfxOption);
   window.setSuppressModals(checkRun);
 
   if (parser.isSet(opts.nesRomOption)) {
@@ -201,6 +205,19 @@ int main(int argc, char** argv) {
       }
       std::printf("\n");
     }
+    // THE SOUND-EFFECT ROWS, drivable by a check (docs/124 W2): `--nes-rom <rom> --nes-sfx K` opens the
+    // Kth effect through the same `openNesSoundEffect` the Effects tab calls. This is the half a list
+    // screenshot cannot prove: that the effect DECODES and lands in the editor as a sequence.
+    if (parser.isSet(opts.nesSfxOption)) {
+      const int effectIndex = parser.value(opts.nesSfxOption).toInt();
+      QString sfxError;
+      if (!window.openNesSoundEffectForCheck(effectIndex, &sfxError)) {
+        std::fprintf(stderr, "--nes-sfx %d: %s\n", effectIndex, sfxError.toUtf8().constData());
+        return 1;
+      }
+      std::printf("nes-sfx: opened sound effect %d\n", effectIndex);
+      std::fflush(stdout);
+    }
   }
 
   if (parser.isSet(opts.romOption)) {
@@ -224,6 +241,49 @@ int main(int argc, char** argv) {
       for (const std::string& line : window.snesImportReport()) std::printf("%s\n", line.c_str());
       std::fflush(stdout);
     }
+    // THE SNES SOUND-EFFECT ROWS (docs/124 W3), the cartridge sibling of `--nes-sfx`.
+    if (parser.isSet(opts.snesSfxOption)) {
+      const int effectIndex = parser.value(opts.snesSfxOption).toInt();
+      QString sfxError;
+      if (!window.openSnesSoundEffectForCheck(effectIndex, &sfxError)) {
+        std::fprintf(stderr, "--snes-sfx %d: %s\n", effectIndex, sfxError.toUtf8().constData());
+        return 1;
+      }
+      std::printf("snes-sfx: opened sound effect %d\n", effectIndex);
+      std::fflush(stdout);
+    }
+  }
+
+  // ---- A DISC IMAGE (docs/124 W4): scan, list, and open a row headlessly --------------------------
+  //
+  // The File picker's `.iso` route runs the same `openIsoDisc`; this is that route without a click. The
+  // listing is printed BEFORE the row opens so a failure to open still leaves the catalogue evidence on
+  // stdout, which is what a check of "the disc was recognised" needs.
+  if (parser.isSet(opts.isoOption)) {
+    QString isoError;
+    if (!window.openIsoDiscForCheck(parser.value(opts.isoOption).toStdString(), &isoError)) {
+      std::fprintf(stderr, "--iso: %s\n", isoError.toUtf8().constData());
+      return 1;
+    }
+    std::printf("iso: %s -> driver %s, %zu music, %zu sound effects; %s\n",
+                parser.value(opts.isoOption).toUtf8().constData(), window.isoDriverId().c_str(),
+                window.isoMusicCount(), window.isoEffectCount(),
+                window.isoScanDetail().c_str());
+    int row = 0;
+    akseq::collection::SongKind kind = akseq::collection::SongKind::Music;
+    if (parser.isSet(opts.isoSfxOption)) {
+      kind = akseq::collection::SongKind::SoundEffect;
+      row = parser.value(opts.isoSfxOption).toInt();
+    } else if (parser.isSet(opts.isoSongOption)) {
+      row = parser.value(opts.isoSongOption).toInt();
+    }
+    if (!window.openIsoRowForCheck(kind, row, &isoError)) {
+      std::fprintf(stderr, "--iso row: %s\n", isoError.toUtf8().constData());
+      return 1;
+    }
+    std::printf("iso: opened %s row %d\n",
+                kind == akseq::collection::SongKind::SoundEffect ? "sound effect" : "music", row);
+    std::fflush(stdout);
   }
 
   if (parser.isSet(opts.spcOption)) {
@@ -260,10 +320,12 @@ int main(int argc, char** argv) {
              window.restoreRestartSession()) {
     // Restored previous session state after soft restart
   } else if (!parser.isSet(opts.nesRomOption) && !parser.isSet(opts.spcOption) &&
-             !parser.isSet(opts.romOption) && !parser.isSet(opts.newSongOption)) {
+             !parser.isSet(opts.romOption) && !parser.isSet(opts.newSongOption) &&
+             !parser.isSet(opts.isoOption)) {
     // ONLY WHEN NOTHING WAS ASKED FOR. This branch used to fire for `--spc` and `--nes-rom` too, so the
     // status bar said "No song argument. Pass a .minipsf path." over a song those flags had just loaded —
-    // visible in the packaged `--spc` screenshot of the hex viewer (docs/89 §4.6).
+    // visible in the packaged `--spc` screenshot of the hex viewer (docs/89 §4.6). `--iso` is the same
+    // defect for the disc source: its load was overwritten by the no-song notice.
     window.statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("status.nosong")));
   }
 
@@ -506,6 +568,30 @@ int main(int argc, char** argv) {
   }
   if (parser.isSet(opts.hexNoteOption)) {
     QTimer::singleShot(950, [&window]() { window.showFirstNoteHexByteForCheck(); });
+  }
+
+  // THE MUSIC / SOUND EFFECTS TABS AND THE ISO CATALOGUE (docs/124, 2026-10-22). Runs after the window is
+  // up because it opens cartridges through the shipping entry points; the surfaces are then driven through
+  // their real QTabBar. Exit codes follow the repository's convention: a FAIL line is 1, and a run whose
+  // every case was SKIPPED (the gitignored ROM fixtures are absent) is 3 - a skip is never a pass.
+  if (parser.isSet(opts.songTabsOption)) {
+    QTimer::singleShot(800, &window, [&window, &app, &quitCleanly]() {
+      bool failed = false;
+      bool sawPass = false;
+      for (const std::string& line : window.songTabsSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) failed = true;
+        if (line.find("PASS") != std::string::npos) sawPass = true;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      if (failed) {
+        quitCleanly(1);
+      } else if (!sawPass) {
+        quitCleanly(3);
+      } else {
+        quitCleanly(0);
+      }
+    });
   }
 
   if (parser.isSet(opts.transportOption)) {
@@ -890,8 +976,15 @@ int main(int argc, char** argv) {
       // the trace rings are enabled only with the server, and a seam that cannot start is a warning
       // rather than a failure to launch.
       window.startMcpFromCommandLine(mcpPort);
-      QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { akseq::mcp::stop(); });
     }
+    // THE SERVER IS STOPPED HOWEVER IT STARTED, and that is a defect fix rather than tidying: the stored
+    // switch in the settings file starts the listener from the WINDOW's constructor, so the shutdown
+    // handler used to be connected only for `--mcp-port` - and a launch whose settings said `mcpActive=1`
+    // (this workspace's settings did) exited with 0xC0000409 FAST_FAIL_FATAL_APP_EXIT in ucrtbase at
+    // teardown: every `--ui-strings`/`--selftest-*` run reported its result and then crash-exited.
+    // Measured 2026-10-22: same binary, exit 0 with no settings file, crash with `mcpActive=1`;
+    // `stop()` is a no-op when nothing started, so the connect is unconditional.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { akseq::mcp::stop(); });
   }
 
   return app.exec();

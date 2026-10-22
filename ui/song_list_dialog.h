@@ -23,6 +23,7 @@
 #include "theme.h"
 #include "transport_button.h"
 #include "akseq/codec/snes/akao_snes_v1.h"  // SnesSongEntry / SnesRomInfo: the ROM mode's data, by value
+#include "akseq/collection/song_catalog.h"
 
 #include <QDialog>
 
@@ -37,6 +38,7 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QTabBar;
 class QTimer;
 class QVBoxLayout;
 
@@ -48,8 +50,10 @@ class SongListDialog : public QDialog {
  public:
   // WHERE THE LIST COMES FROM. `Folder` is the song folder's .psf/.minipsf files; `Rom` is the songs
   // `listSnesSongs` read out of the open ROM; `Nes` is an FF1/FF2/FF3 ROM's own track table, whose
-  // titles come from the ROM-order research table (docs/41) because the image stores no names.
-  enum class Mode { Folder, Rom, Nes };
+  // titles come from the ROM-order research table (docs/41) because the image stores no names; `Iso` is
+  // a PlayStation disc image's catalogue. Rom/Nes/Iso show the Music / Sound Effects tabs; the folder
+  // list has no sound-effect source and keeps its single list (docs/124 D1).
+  enum class Mode { Folder, Rom, Nes, Iso };
 
   SongListDialog(const Theme& theme, Mode mode, QWidget* parent = nullptr);
 
@@ -68,9 +72,26 @@ class SongListDialog : public QDialog {
   // as, so the info column reads its facts out of the same registry the import uses.
   void setNesSongs(const std::vector<std::string>& titles, const std::string& driverId, int currentRow);
 
-  // The row the user accepted, or -1. The shell owns the load itself: the dialog never touches the
-  // filesystem beyond the read-only parse a selection performs.
+  // THE TABBED COLLECTION (docs/124 D1/D2): one source's music AND sound effects, as the catalogue the
+  // codec built, with the Music / Sound Effects tab strip. `mode` is Rom / Nes / Iso. `rom`/`driverId`
+  // are the probe's facts for the info column's GAME and driver registry rows; an ISO carries its own
+  // source name and driver id in the catalogue. `currentMusicRow`/`currentSfxRow` seed each tab's
+  // selection, and per-tab selection is remembered across a tab switch.
+  void setCatalogSongs(akseq::collection::SongCatalog catalog, Mode mode,
+                       const akseq::codec::snes::SnesRomInfo& rom, const std::string& driverId,
+                       int currentMusicRow, int currentSfxRow);
+
+  // The row the user accepted, or -1. In a tabbed collection this is the ACTIVE tab's row, which is
+  // why a caller that needs to know which SONG it is asks `selectedSong()`: a row number means one tab
+  // only (song_catalog.h keeps music and sound effects in two vectors). The shell owns the load itself:
+  // the dialog never touches the filesystem beyond the read-only parse a selection performs.
   [[nodiscard]] int selectedRow() const;
+  // WHICH TAB IS ACTIVE, and the accepted row as the catalogue row it is - `kind` plus `sourceIndex`,
+  // the family's own handle. Nullptr when no catalogue is set or the selection is out of range.
+  [[nodiscard]] akseq::collection::SongKind activeKind() const noexcept { return activeKind_; }
+  [[nodiscard]] akseq::collection::CatalogSong const* selectedSong() const;
+  [[nodiscard]] int musicRow() const;
+  [[nodiscard]] int soundEffectRow() const;
   [[nodiscard]] std::string selectedOutputDriverId() const;
   // DID THE USER ACTUALLY MOVE THE OUTPUT-DRIVER COMBO? A suggestion is not an instruction: the shell
   // treats only a move as an explicit target, so the per-song auto-target rule (docs/86) is not defeated
@@ -125,9 +146,23 @@ class SongListDialog : public QDialog {
   void parseSelectedFile();
   void clearInfo();
 
+  // ---- the two-tab catalogue (docs/124 D1/D2) ------------------------------------------------
+  // A legacy single-list setter turns the tabbed shape off; the dialog keeps it exactly as it was while
+  // the shell's call sites are migrated.
+  void enterLegacyMode(Mode mode);
+  void onTabChanged(int index);
+  void syncCatalogChrome();
+  void rebuildCatalogTab();
+  void updateCatalogInfoRow(int row);
+  void applyCatalogFieldVisibility(bool hasRow, bool hasAddress, bool hasLength, bool soundEffect);
+  void hideCatalogFields();
+
   Theme theme_ = Theme::dark();
   Mode mode_ = Mode::Folder;
 
+  QTabBar* tabBar_ = nullptr;
+  QLabel* countLabel_ = nullptr;
+  QLabel* emptyLabel_ = nullptr;
   QListWidget* list_ = nullptr;
   QLineEdit* filter_ = nullptr;
   TransportButton* playPreviewBtn_ = nullptr;
@@ -148,6 +183,15 @@ class SongListDialog : public QDialog {
   // NES MODE's own rows: one title per song in ROM order, and the driver id the image identified as.
   std::vector<std::string> nesTitles_;
   std::string nesDriverId_;
+
+  // THE CATALOGUE PATH'S STATE. `hasCatalog_` decides which shape this dialog is in: the tabbed
+  // catalogue (setCatalogSongs) or one legacy single list. The tab rows are per tab, indexed by
+  // `songListTabIndex`, so a tab switch restores the tab's own selection.
+  akseq::collection::SongCatalog catalog_{};
+  bool hasCatalog_ = false;
+  akseq::collection::SongKind activeKind_ = akseq::collection::SongKind::Music;
+  std::array<int, 2> tabRow_{-1, -1};
+
   QTimer* parseTimer_ = nullptr;
   int lastParsedRow_ = -1;
 };

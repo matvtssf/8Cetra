@@ -22,10 +22,13 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QSignalBlocker>
+#include <QTabBar>
 #include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <utility>
 
 namespace akseq::ui {
 
@@ -141,6 +144,13 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
 
   left->addLayout(metaRow);
 
+  // THE TWO-TAB STRIP (song_list_tabs.h, docs/124 D1). Hidden until a catalogued ROM/ISO collection
+  // arrives; the folder list has no sound-effect source and keeps this pane's single-list shape.
+  tabBar_ = makeSongListTabBar(left->parentWidget());
+  tabBar_->setFixedWidth(340);
+  connect(tabBar_, &QTabBar::currentChanged, this, &SongListPane::onTabChanged);
+  left->addWidget(tabBar_);
+
   list_ = new QListWidget(left->parentWidget());
   list_->setObjectName(QStringLiteral("songListDialogList"));
   list_->setUniformItemSizes(true);
@@ -151,6 +161,16 @@ void SongListPane::buildLeftColumn(QVBoxLayout* left) {
   filter_->setFixedWidth(340);
   left->addWidget(filter_);
   left->addWidget(list_, 1);
+
+  // THE EMPTY SOUND-EFFECT TAB'S SENTENCE (docs/124 §124.1). It REPLACES the list when the active tab
+  // has no rows: a bare empty list beside blank detail fields reads as a broken list, which is the
+  // defect the FF5/FF6 Song List recorded.
+  emptyLabel_ = new QLabel(songListEmptyTabMessage(), left->parentWidget());
+  emptyLabel_->setObjectName(QStringLiteral("songListEmpty"));
+  emptyLabel_->setWordWrap(true);
+  emptyLabel_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+  emptyLabel_->setVisible(false);
+  left->addWidget(emptyLabel_, 1);
 
   connect(list_, &QListWidget::currentRowChanged, this, &SongListPane::onRowChanged);
   connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem*) {
@@ -338,7 +358,15 @@ void SongListPane::applyStyles() {
                theme_.panelBg.name(),          // %6
                theme_.panelAltBg.lighter(115).name(), // %7
                theme_.windowBg.name(),         // %8
-               theme_.accentHover.name()));    // %9
+               theme_.accentHover.name())      // %9
+      // THE EMPTY-TAB SENTENCE, a quiet line where the list would be.
+      + QStringLiteral(
+            "QLabel#songListEmpty { color: %1; font-size: " AKSEQ_QSS_PX_12
+            "; background: transparent; padding: 8px 2px; }")
+            .arg(theme_.textDim.name()));
+  // The tab strip is themed by its own stylesheet (song_list_tabs.h), not by a selector here: the
+  // same strip is used by the modal, whose root stylesheet is a different one.
+  applySongListTabsTheme(tabBar_, theme_);
 }
 
 void SongListPane::retranslate() {
@@ -365,23 +393,52 @@ void SongListPane::retranslate() {
     }
   }
 
-  if (mode_ == Mode::Folder) {
-    badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.folder")));
-    countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-        "songlist.count", {{"count", std::to_string(folderPaths_.size())}})));
-  } else if (mode_ == Mode::Rom) {
-    badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.snes")));
-    countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-        "songlist.count", {{"count", std::to_string(romSongs_.size())}})));
-  } else if (mode_ == Mode::Nes) {
-    badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.nes")));
-    countLabel_->setText(QString::fromStdString(akseq::loc::tr(
-        "songlist.count", {{"count", std::to_string(nesTitles_.size())}})));
+  // THE PERSISTENT PANE'S TABS ARE RE-WORDED HERE: the modal is built fresh for every opening, but
+  // this pane outlives a locale switch, so `retranslate()` is the only place its tab captions can be
+  // brought into the new language (song_list_tabs.h).
+  retranslateSongListTabBar(tabBar_);
+  if (emptyLabel_ != nullptr) emptyLabel_->setText(songListEmptyTabMessage());
+
+  switch (mode_) {
+    case Mode::Empty:
+      break;
+    case Mode::Folder:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.folder")));
+      countLabel_->setText(QString::fromStdString(akseq::loc::tr(
+          "songlist.count", {{"count", std::to_string(folderPaths_.size())}})));
+      break;
+    case Mode::Rom:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.snes")));
+      countLabel_->setText(QString::fromStdString(akseq::loc::tr(
+          "songlist.count", {{"count", std::to_string(romSongs_.size())}})));
+      break;
+    case Mode::Nes:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.nes")));
+      countLabel_->setText(QString::fromStdString(akseq::loc::tr(
+          "songlist.count", {{"count", std::to_string(nesTitles_.size())}})));
+      break;
+    case Mode::Iso:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.iso")));
+      break;
+  }
+  // THE CATALOGUE OWNS THE COUNT LINE when one is set: it belongs to the tab on show, not to a single
+  // legacy list. The badge above is the source's family and does not change with the tab.
+  if (hasCatalog_) {
+    countLabel_->setText(songListCountText(activeKind_, catalog_.rows(activeKind_).size()));
   }
 }
 
 void SongListPane::clearCollection() {
   mode_ = Mode::Empty;
+  hasCatalog_ = false;
+  catalog_ = {};
+  activeKind_ = akseq::collection::SongKind::Music;
+  tabRow_.fill(-1);
+  tabActiveRow_.fill(-1);
+  if (tabBar_ != nullptr) tabBar_->setVisible(false);
+  if (emptyLabel_ != nullptr) emptyLabel_->setVisible(false);
+  if (filter_ != nullptr) filter_->setVisible(true);
+  list_->setVisible(true);
   folderPaths_.clear();
   romSongs_.clear();
   rom_ = {};
@@ -394,12 +451,28 @@ void SongListPane::clearCollection() {
   // THE FILTER GOES WITH THE COLLECTION: a cleared pane has nothing to narrow, so the box empties
   // too (its textChanged reapplies an empty filter, which is all rows visible).
   if (filter_ != nullptr) filter_->clear();
-  countLabel_->setText(QStringLiteral("0 songs"));
+  countLabel_->setText(songListCountText(akseq::collection::SongKind::Music, 0));
   clearInfo();
 }
 
+void SongListPane::enterLegacyMode(Mode mode) {
+  mode_ = mode;
+  // THE PRE-CATALOGUE SHAPE, kept exactly (docs/124 D1): one list, no tab strip. The shell's call
+  // sites are migrated to setCatalogSongs() separately, so these setters must not start showing tabs
+  // or a second list in the meantime.
+  hasCatalog_ = false;
+  catalog_ = {};
+  activeKind_ = akseq::collection::SongKind::Music;
+  tabRow_.fill(-1);
+  tabActiveRow_.fill(-1);
+  if (tabBar_ != nullptr) tabBar_->setVisible(false);
+  if (emptyLabel_ != nullptr) emptyLabel_->setVisible(false);
+  if (filter_ != nullptr) filter_->setVisible(true);
+  list_->setVisible(true);
+}
+
 void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow, int activeRow) {
-  mode_ = Mode::Folder;
+  enterLegacyMode(Mode::Folder);
   folderPaths_ = paths;
   activeSongRow_ = activeRow;
   badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.folder")));
@@ -446,7 +519,7 @@ void SongListPane::setFolderSongs(const std::vector<std::filesystem::path>& path
 void SongListPane::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
                                const akseq::codec::snes::SnesRomInfo& rom,
                                const std::string& driverId, int currentRow, int activeRow) {
-  mode_ = Mode::Rom;
+  enterLegacyMode(Mode::Rom);
   romSongs_ = songs;
   rom_ = rom;
   romDriverId_ = driverId;
@@ -494,7 +567,7 @@ void SongListPane::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEnt
 
 void SongListPane::setNesSongs(const std::vector<std::string>& titles, const std::string& driverId,
                                int currentRow, int activeRow) {
-  mode_ = Mode::Nes;
+  enterLegacyMode(Mode::Nes);
   nesTitles_ = titles;
   nesDriverId_ = driverId;
   activeSongRow_ = activeRow;
@@ -546,6 +619,252 @@ int SongListPane::currentRow() const {
   return selectedRow();
 }
 
+// ===============================================================================================
+// THE TWO-TAB CATALOGUE (docs/124 D1/D2)
+// ===============================================================================================
+
+void SongListPane::setCatalogSongs(akseq::collection::SongCatalog catalog, Mode mode,
+                                   const akseq::codec::snes::SnesRomInfo& rom,
+                                   const std::string& driverId, int currentMusicRow,
+                                   int activeMusicRow, int currentSfxRow, int activeSfxRow) {
+  const bool hadCatalog = hasCatalog_;
+  mode_ = mode;
+  hasCatalog_ = true;
+  catalog_ = std::move(catalog);
+  rom_ = rom;
+  romDriverId_ = driverId;
+  folderPaths_.clear();
+  romSongs_.clear();
+  nesTitles_.clear();
+  nesDriverId_.clear();
+  lastParsedRow_ = -1;
+  activeSongRow_ = -1;
+
+  tabRow_[kSongListTabMusic] = currentMusicRow;
+  tabRow_[kSongListTabSoundEffect] = currentSfxRow;
+  tabActiveRow_[kSongListTabMusic] = activeMusicRow;
+  tabActiveRow_[kSongListTabSoundEffect] = activeSfxRow;
+  // THE LOADED SONG OWNS THE FIRST SELECTION. On the first refresh after a source is opened there is no
+  // remembered row yet (the shell passes `musicRow()/soundEffectRow()`, both -1 at that moment), so the
+  // active row is the honest starting point - the rule the legacy folder path states in so many words.
+  // A remembered row means the user has browsed since, and that is never overridden.
+  if (tabRow_[kSongListTabMusic] < 0) tabRow_[kSongListTabMusic] = activeMusicRow;
+  if (tabRow_[kSongListTabSoundEffect] < 0) tabRow_[kSongListTabSoundEffect] = activeSfxRow;
+
+  // THE TAB THE USER WAS ON SURVIVES A REFRESH: reloading after opening a song must not throw the
+  // sidebar from the sound-effect list back to the music list. A pane with no catalogue yet starts on
+  // Music - unless the source has no music at all, in which case the tab with rows is the honest
+  // landing place.
+  if (!hadCatalog) {
+    activeKind_ = (catalog_.music.empty() && !catalog_.soundEffects.empty())
+                      ? akseq::collection::SongKind::SoundEffect
+                      : akseq::collection::SongKind::Music;
+  }
+  // A CHECK-ONLY SEAM (song_list_tabs.h): a screenshot run can name the tab it wants to photograph.
+  if (akseq::collection::SongKind forced; songListTabOverrideForCheck(forced)) activeKind_ = forced;
+  syncCatalogChrome();
+  rebuildCatalogTab();
+}
+
+void SongListPane::onTabChanged(int index) {
+  if (!hasCatalog_) return;
+  const akseq::collection::SongKind kind = songListTabKind(index);
+  if (kind == activeKind_) return;
+  activeKind_ = kind;
+  // The previous tab's row is already remembered (`storeActiveRow` on every selection), so the new
+  // tab's own row can be restored by the rebuild.
+  syncCatalogChrome();
+  rebuildCatalogTab();
+}
+
+void SongListPane::syncCatalogChrome() {
+  const std::size_t tab = static_cast<std::size_t>(songListTabIndex(activeKind_));
+  const auto& rows = catalog_.rows(activeKind_);
+  const bool tabbed =
+      hasCatalog_ && (mode_ == Mode::Rom || mode_ == Mode::Nes || mode_ == Mode::Iso);
+  if (tabBar_ != nullptr) {
+    // The tab bar is set from the state, not the other way round: `onTabChanged` reacts to a click,
+    // and this path must not feed the click back in.
+    const QSignalBlocker blocker(tabBar_);
+    tabBar_->setCurrentIndex(static_cast<int>(tab));
+    tabBar_->setVisible(tabbed);
+  }
+  switch (mode_) {
+    case Mode::Rom:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.snes")));
+      break;
+    case Mode::Nes:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.nes")));
+      break;
+    case Mode::Iso:
+      badgeLabel_->setText(QString::fromStdString(akseq::loc::tr("songlist.badge.iso")));
+      break;
+    case Mode::Empty:
+    case Mode::Folder:
+      break;  // A catalogue is never either of these; their badge is retranslate()'s business.
+  }
+  countLabel_->setText(songListCountText(activeKind_, rows.size()));
+
+  // THE EMPTY-TAB STATE. A sound-effect tab with no rows says so in words and takes the list's space,
+  // rather than leaving an empty list beside blank detail fields. The filter box goes with an empty
+  // tab: there is nothing to narrow.
+  const bool empty = rows.empty();
+  const bool emptySoundEffect =
+      empty && activeKind_ == akseq::collection::SongKind::SoundEffect;
+  if (emptyLabel_ != nullptr) emptyLabel_->setVisible(emptySoundEffect);
+  if (list_ != nullptr) list_->setVisible(!emptySoundEffect);
+  if (filter_ != nullptr) filter_->setVisible(!empty);
+  if (empty) hideCatalogFields();
+}
+
+void SongListPane::rebuildCatalogTab() {
+  const std::size_t tab = static_cast<std::size_t>(songListTabIndex(activeKind_));
+  const auto& rows = catalog_.rows(activeKind_);
+  const int activeRow = tabActiveRow_[tab];
+
+  list_->blockSignals(true);
+  list_->clear();
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const akseq::collection::CatalogSong& song = rows[i];
+    QString label = QString::fromStdString(song.title);
+    // THE LOADED ROW IS MARKED IN WHICHEVER TAB IT LIVES: the marker is per tab, so the music tab and
+    // the sound-effect tab each remember their own loaded row.
+    if (static_cast<int>(i) == activeRow) label += QStringLiteral("  [Active]");
+    auto* item = new QListWidgetItem(label, list_);
+    // The address in the tooltip, not in the label: the info column already shows the selected row's
+    // numbers, and the list stays a list of names. Each answer is shown only if the catalogue has it -
+    // a family that does not measure its data's length gets no "0 bytes" tooltip.
+    QString tip = song.address != 0 ? QStringLiteral("0x%1").arg(song.address, 0, 16) : QString();
+    if (song.length != 0) {
+      if (!tip.isEmpty()) tip += QStringLiteral("  ");
+      tip += QStringLiteral("%1 bytes").arg(song.length);
+    }
+    if (!tip.isEmpty()) item->setToolTip(tip);
+  }
+  int row = tabRow_[tab];
+  if (row < 0 || row >= static_cast<int>(rows.size())) row = rows.empty() ? -1 : 0;
+  if (row >= 0) list_->setCurrentRow(row);
+  list_->blockSignals(false);
+  storeActiveRow(row);
+
+  clearInfo();
+  if (row >= 0) updateInfoRow(row);
+  // A TAB SWITCH KEEPS THE FILTER HONEST (song_list_filter.h): the box keeps its text, the same needle
+  // is applied to the new tab's rows, and rows are hidden, never renumbered.
+  if (filter_ != nullptr && !rows.empty()) applySongListFilter(list_, filter_->text());
+}
+
+void SongListPane::storeActiveRow(int row) {
+  tabRow_[static_cast<std::size_t>(songListTabIndex(activeKind_))] = row;
+}
+
+void SongListPane::hideCatalogFields() {
+  for (std::size_t i = 0; i < rows_.size(); ++i) {
+    setRowVisible(static_cast<Field>(i), false);
+  }
+}
+
+void SongListPane::applyCatalogFieldVisibility(bool hasRow, bool hasAddress, bool hasLength,
+                                              bool soundEffect) {
+  // WHAT A CATALOGUE ROW CAN ANSWER. Music and sound effects both show the driver registry's facts;
+  // the sound-effect tab hides the FILE row (a catalogue has no file) and the folder-mode rows it has
+  // no answer for (Length/Tempo/Folder - a tag length and a BPM belong to a file on disk).
+  setRowVisible(Field::Title, hasRow);
+  setRowVisible(Field::File, hasRow && !soundEffect);
+  setRowVisible(Field::Game, hasRow);
+  setRowVisible(Field::Driver, hasRow);
+  setRowVisible(Field::Akao, hasRow);
+  setRowVisible(Field::Tracks, hasRow);
+  setRowVisible(Field::Channels, hasRow);
+  setRowVisible(Field::Folder, false);
+  setRowVisible(Field::Length, false);
+  setRowVisible(Field::Tempo, false);
+  // ADDRESS AND LENGTH ARE SEPARATE ANSWERS (song_catalog.h's 0/0 contract): the offset row exists only
+  // when the family reports an address, the byte row only when it reports a length. Showing "BYTES 0"
+  // for a family that simply does not measure the size is the invented-fact defect docs/124 records.
+  setRowVisible(Field::Offset, hasRow && hasAddress);
+  setRowVisible(Field::Bytes, hasRow && hasLength);
+}
+
+void SongListPane::updateCatalogInfoRow(int row) {
+  const auto& rows = catalog_.rows(activeKind_);
+  if (row < 0 || row >= static_cast<int>(rows.size())) {
+    applyCatalogFieldVisibility(false, false, false, false);
+    clearInfo();
+    return;
+  }
+  const akseq::collection::CatalogSong& song = rows[static_cast<std::size_t>(row)];
+  const bool soundEffect = activeKind_ == akseq::collection::SongKind::SoundEffect;
+  // Each answer is judged on its own: a known address with an unmeasured length is a real state (FF1's
+  // effects are walked code whose end this build does not claim to know).
+  const bool hasAddress = song.address != 0;
+  const bool hasLength = song.length != 0;
+  applyCatalogFieldVisibility(true, hasAddress, hasLength, soundEffect);
+  lastParsedRow_ = row;
+
+  infoRow(Field::Title).value->setText(QString::fromStdString(song.title));
+  infoRow(Field::File).value->setText(QString());
+
+  // GAME: the catalogue's own name for its source (an ISO's "Final Fantasy VII disc 1") wins; the ROM
+  // probe's title is the fallback. An unidentified source leaves the row empty rather than guessing.
+  infoRow(Field::Game).value->setText(
+      !catalog_.sourceName.empty() ? QString::fromStdString(catalog_.sourceName)
+                                   : QString::fromStdString(rom_.title));
+
+  // THE DRIVER AND THE HARDWARE, from the registry the import itself uses, so the column cannot promise
+  // a driver the load will not pick. The catalogue's id wins because an ISO never had a ROM probe.
+  const std::string driverId = !catalog_.driverId.empty() ? catalog_.driverId : romDriverId_;
+  const auto* driver = driverId.empty() ? nullptr : akseq::config::driverById(driverId);
+  if (driver != nullptr) {
+    infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));
+    infoRow(Field::Akao).value->setText(
+        QString::fromStdString(std::string(akseq::config::akaoVersionName(driver->akaoVersion))));
+    infoRow(Field::Tracks).value->setText(QString::number(driver->budget.maxTracks));
+    infoRow(Field::Channels).value->setText(
+        QStringLiteral("%1 %2")
+            .arg(driver->budget.channels)
+            .arg(QString::fromStdString(akseq::loc::tr(
+                "song.channels.of", {{"count", std::to_string(driver->budget.channels)}}))));
+    // A SOURCE THAT COULD ONLY NAME ITS DRIVER ID (a probe that read no title) would otherwise print
+    // "ff5" as the GAME. The registry's localized title is the same game, so it is the honest label.
+    if (catalog_.sourceName == driverId) {
+      infoRow(Field::Game).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));
+    }
+  } else {
+    infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr("driver.unknown")));
+    infoRow(Field::Akao).value->setText(QString());
+    infoRow(Field::Tracks).value->setText(QString());
+    infoRow(Field::Channels).value->setText(QString());
+  }
+
+  // THE ADDRESS ROWS ARE LABELLED BY WHAT THE NUMBER IS, exactly as the ROM modes do: a cartridge
+  // offset says ROM OFFSET, an ARAM-relative address says ARAM BASE.
+  infoRow(Field::Offset).caption->setText(QString::fromStdString(
+      akseq::loc::tr(song.addressIsAram ? "songlist.aramBase" : "songlist.offset")));
+  infoRow(Field::Offset)
+      .value->setText(hasAddress ? QStringLiteral("0x%1").arg(song.address, 0, 16) : QString());
+  infoRow(Field::Bytes).value->setText(hasLength ? QString::number(song.length) : QString());
+}
+
+akseq::collection::CatalogSong const* SongListPane::selectedSong() const {
+  if (!hasCatalog_) return nullptr;
+  const auto& rows = catalog_.rows(activeKind_);
+  const int row = list_ == nullptr ? -1 : list_->currentRow();
+  if (row < 0 || row >= static_cast<int>(rows.size())) return nullptr;
+  return &rows[static_cast<std::size_t>(row)];
+}
+
+int SongListPane::musicRow() const {
+  if (hasCatalog_) return tabRow_[kSongListTabMusic];
+  // The legacy ROM/NES setters are single MUSIC lists; the folder list has no catalogue row at all,
+  // so it is not reported as one.
+  return (mode_ == Mode::Rom || mode_ == Mode::Nes) ? selectedRow() : -1;
+}
+
+int SongListPane::soundEffectRow() const {
+  return hasCatalog_ ? tabRow_[kSongListTabSoundEffect] : -1;
+}
+
 void SongListPane::setPreviewStatus(bool playing, const QString& statusText) {
   Q_UNUSED(statusText);
   if (playPreviewBtn_ != nullptr) {
@@ -570,6 +889,13 @@ bool SongListPane::clickPreviewForCheck(int row) {
 void SongListPane::updateInfoRow(int row) {
   if (row < 0) {
     clearInfo();
+    return;
+  }
+
+  // THE TABBED CATALOGUE FIRST: its rows are not the legacy vectors below, and its visibility rules
+  // depend on the active tab as well as on the row, so it owns its own column update.
+  if (hasCatalog_) {
+    updateCatalogInfoRow(row);
     return;
   }
 
@@ -642,6 +968,10 @@ void SongListPane::updateInfoRow(int row) {
 }
 
 void SongListPane::onRowChanged(int row) {
+  // THE ACTIVE TAB REMEMBERS ITS ROW AS THE USER MOVES (docs/124 D1): a tab switch restores it, and a
+  // refresh hands it back through musicRow()/soundEffectRow(). A cleared list (row < 0) is a rebuild,
+  // not a choice, so it must not overwrite the remembered row.
+  if (hasCatalog_ && row >= 0) storeActiveRow(row);
   updateInfoRow(row);
 }
 

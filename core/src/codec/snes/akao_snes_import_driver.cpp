@@ -14,6 +14,10 @@
 // FF5 there is no snapshot to synthesise and no snapshot converter to keep in step with the ROM one.
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
+// THE SOUND-EFFECT DECODE GOES THROUGH THE EXISTING FF6 ARAM DECODER: an effect is a resident ARAM
+// command stream, so the image the driver plays from is synthesised (docs/127) and handed to the same
+// probe/decode/convert path a snapshot takes.
+#include "akseq/codec/snes/ff6_spc_encode.h"
 #include "akseq/config/instrument_catalog.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ct_rom_slot_map_generated.h"
@@ -29,11 +33,16 @@
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace akseq::codec::snes {
 namespace {
@@ -496,6 +505,715 @@ std::string ff5NameForRow(std::span<const std::uint8_t> image, int songIndex, in
   return {};
 }
 
+// =============================================================================================
+// SOUND EFFECTS (docs/124 section 124.1 D3; the evidence is docs/127)
+// =============================================================================================
+//
+// THE USER'S REQUEST: "sound effects should be openable in the sequencer and treated the same way as a
+// music sequence". An effect therefore has to become an `akao::Sequence` through the SAME converter the
+// music path uses -- not a second, parallel translation. This block finds each game's effect bank and
+// hands the existing decoder an image of the machine state the driver plays it from.
+//
+// WHERE THE EFFECTS ARE, in one line each (all measured this round; offsets and counts are in docs/127):
+//
+//   FF4  A bank of V1 command streams resident at ARAM $B300 (ROM 0x022258, 0x1700 bytes). The
+//        driver's own sound-effect start routine at ARAM $15AD reads a 128-entry table at ARAM
+//        $FD00 (ROM 0x0239CC) as `word[$FD00 + 4*id]` and `word[$FD00 + 4*id + 2]` and starts one
+//        voice per entry word, so an effect is one or two streams.
+//   FF5  The same architecture as FF6: a resident block ARAM $2C00..$4800 copied from ROM
+//        0x041F97..0x043B97; its first 0x400 bytes are 256 table entries and the streams follow at
+//        ARAM $3000.
+//   FF6  A resident block ARAM $2C00..$4800 copied from ROM 0x05205E..0x053C5E; 256 table entries then
+//        streams at ARAM $3000. The driver's `$E9`/`$EA` handlers at ARAM $1602/$1606 resolve an
+//        operand n to `word[$2C00 + 4n]` / `word[$2C00 + 4n + 2]`, which is this table exactly.
+//
+// TWO THINGS THE READER SHOULD NOT HAVE TO REDISCOVER, both measured:
+//
+//   1. The streams are in the driver's OWN command format. Every effect walks to the driver's End
+//      opcode with the driver's own operand-width table (FF4 204/205 streams, FF5 176/176 primary
+//      pointers, FF6 250/250). That is what makes reusing the music decoder the honest route rather
+//      than a convenience.
+//   2. The instruments an effect selects are the RESIDENT boot samples (programs 0..7), not a song's
+//      per-song samples -- which is exactly why an effect has no song index and why its decode needs
+//      no per-song state beyond the resident bank.
+//
+// WHY THE ARAM IMAGE IS SYNTHESISED. An effect is not a ROM song: FF4's songs are catalogued in the
+// cartridge and FF6's are V4 headers there, but an effect exists only as bytes the driver walks from a
+// pointer it was handed. The decoder's input is therefore an ARAM image assembled from the cartridge:
+// the real driver image, the real resident effect bank, and the track/voice pointers the driver would
+// have been given. That is the same technique `buildFf5SpcFromRom` and `buildFf6AramImage` already use
+// for music, applied to the one source that has no header of its own. The tests pin the decode result,
+// so a broken assembly shows up as a bad sequence rather than as a silent success.
+
+namespace {
+
+// --- the synthetic-image scaffolding ---------------------------------------------------------
+
+constexpr std::size_t kSfxSpcHeaderBytes = 0x100;
+constexpr std::size_t kSfxSpcAramBytes = 0x10000;
+constexpr std::size_t kSfxSpcDspBytes = 0x80;
+constexpr std::size_t kSfxSpcBytes = kSfxSpcHeaderBytes + kSfxSpcAramBytes + kSfxSpcDspBytes;
+constexpr std::size_t kSfxSpcAramOffset = kSfxSpcHeaderBytes;
+constexpr std::size_t kSfxSpcDspOffset = kSfxSpcHeaderBytes + kSfxSpcAramBytes;
+
+// A real `.spc` signature is all either loader checks; the rest of the 0x100-byte header is written
+// the way a dump writes it (the `1A 1A 1A` marker and the version-minor byte) so the image is a
+// well-formed file rather than a buffer that happens to start with the right text.
+std::vector<std::uint8_t> makeSfxSpc(std::string_view title) {
+  std::vector<std::uint8_t> spc(kSfxSpcBytes, 0);
+  static constexpr char kSignature[] = "SNES-SPC700 Sound File Data";
+  std::memcpy(spc.data(), kSignature, sizeof(kSignature) - 1);
+  spc[0x21] = 0x1A;
+  spc[0x22] = 0x1A;
+  spc[0x23] = 0x1A;
+  spc[0x24] = 0x1E;
+  const std::size_t n = title.size() < 31 ? title.size() : 31;
+  std::memcpy(spc.data() + 0x2E, title.data(), n);
+  return spc;
+}
+
+std::span<std::uint8_t> sfxSpcAram(std::vector<std::uint8_t>& spc) {
+  return std::span<std::uint8_t>(spc.data() + kSfxSpcAramOffset, kSfxSpcAramBytes);
+}
+
+std::uint16_t sfxU16(std::span<const std::uint8_t> bytes, std::size_t at) {
+  if (at + 2 > bytes.size()) return 0;
+  return static_cast<std::uint16_t>(bytes[at] | (bytes[at + 1] << 8));
+}
+
+void sfxPutU16(std::span<std::uint8_t> bytes, std::size_t at, std::uint16_t value) {
+  if (at + 2 > bytes.size()) return;
+  bytes[at] = static_cast<std::uint8_t>(value & 0xFF);
+  bytes[at + 1] = static_cast<std::uint8_t>(value >> 8);
+}
+
+// One stream walked with a game's own operand-width table. `terminated` is the whole validity claim:
+// the driver would have read these bytes as commands, and reaching its End opcode is what proves the
+// pointer names a stream rather than an address that merely looks like one.
+struct SfxStreamWalk {
+  bool terminated = false;
+  std::size_t bytes = 0;
+};
+
+SfxStreamWalk walkSfxStream(std::span<const std::uint8_t> data, std::size_t offset,
+                            std::span<const std::uint8_t> operandWidths, std::uint8_t firstCommand,
+                            std::span<const std::uint8_t> endOpcodes) {
+  SfxStreamWalk result;
+  std::size_t at = offset;
+  for (int guard = 0; guard < 20000; ++guard) {
+    if (at >= data.size()) {
+      result.bytes = at - offset;
+      return result;  // ran off the bank: not a stream the driver could walk
+    }
+    const std::uint8_t op = data[at];
+    if (op < firstCommand) {  // a note; one byte, no operands
+      ++at;
+      continue;
+    }
+    if (std::find(endOpcodes.begin(), endOpcodes.end(), op) != endOpcodes.end()) {
+      result.terminated = true;
+      result.bytes = at - offset + 1;
+      return result;
+    }
+    const std::size_t index = static_cast<std::size_t>(op) - firstCommand;
+    if (index >= operandWidths.size()) {
+      result.bytes = at - offset;
+      return result;
+    }
+    at += 1u + operandWidths[index];
+  }
+  result.bytes = at - offset;
+  return result;
+}
+
+// The end-opcode sets, each from its game's own command table:
+//   FF4 (docs/24 section 2): $F1 End, and $F7..$FF are End duplicates.
+//   FF5 (the decoder's own switch in akakao_snes_v3.cpp): $F2 and $FC..$FF are End; $F0/$F1 are
+//       LoopStart/LoopEnd, so a looped effect's stream runs past its LoopEnd to the End after it.
+//   FF6 (docs/49 section 4): $EB..$EF are End, and so are $FD..$FF.
+constexpr std::array<std::uint8_t, 10> kFf4SfxEndOpcodes{0xF1, 0xF7, 0xF8, 0xF9, 0xFA,
+                                                         0xFB, 0xFC, 0xFD, 0xFE, 0xFF};
+constexpr std::array<std::uint8_t, 5> kFf5SfxEndOpcodes{0xF2, 0xFC, 0xFD, 0xFE, 0xFF};
+constexpr std::array<std::uint8_t, 8> kFf6SfxEndOpcodes{0xEB, 0xEC, 0xED, 0xEE,
+                                                        0xEF, 0xFD, 0xFE, 0xFF};
+
+// ONE EFFECT, in the form both the list and the decode consume.
+struct SnesSfxEffect {
+  int index = 0;
+  // The stream start address of each voice, in the bank's own ARAM space. One or two.
+  std::vector<std::uint16_t> voices;
+  std::vector<std::size_t> voiceBytes;
+  // True when the driver can reproduce this row from these bytes. False rows are still OFFERED (the
+  // contract's `verified` field exists for exactly this) with `caveat` saying what is missing.
+  bool verified = true;
+  std::string caveat;
+  // The first stream's ROM file offset; the row's address.
+  std::uint32_t romAddress = 0;
+  std::size_t byteLength = 0;
+};
+
+std::string sfxTitle(int index) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "Sound Effect %02X", index);
+  return std::string(buf);
+}
+
+// THE OPTIONS A SOUND EFFECT DECODES WITH.
+//
+// A SOUND EFFECT HAD NO MAPPING MODAL, so it must play the source's OWN sample slots: the programs an
+// effect's stream selects are the resident sample numbers (FF4 0..6, FF5 0..7, FF6 0..7 = the DIR slots),
+// and they are the only thing a resident-slot bank can resolve. The music path's options carry an
+// instrument mapping because a song is usually arranged onto FF7 programs; an effect is not arranged, it
+// is heard. So when the caller supplies no mapping -- which is what the Song List's effect preview does --
+// `replaceSoundbank` is turned on, which is the converters' own switch for "keep the source program
+// numbers". A caller that DOES supply a mapping keeps it, because that is a deliberate choice.
+SnesImportOptions sfxDecodeOptions(const SnesImportOptions& options) {
+  SnesImportOptions effective = options;
+  if (effective.instrumentMapping.empty()) effective.replaceSoundbank = true;
+  return effective;
+}
+
+// A row in the shape the Song List's second tab shows. The address is a real ROM offset in all three
+// games -- the effect's first stream lives in the cartridge and is copied to ARAM verbatim -- so the
+// `addressIsAram` flag stays false and the list can label it "ROM offset" without qualification.
+std::vector<SnesImportSong> sfxSongsToImport(const std::vector<SnesSfxEffect>& effects,
+                                             const char* driverId) {
+  std::vector<SnesImportSong> out;
+  out.reserve(effects.size());
+  for (const SnesSfxEffect& effect : effects) {
+    SnesImportSong row;
+    row.index = effect.index;
+    row.title = sfxTitle(effect.index);
+    row.driverId = driverId;
+    row.verified = effect.verified;
+    row.address = effect.romAddress;
+    row.length = effect.byteLength;
+    row.addressIsAram = false;
+    out.push_back(std::move(row));
+  }
+  return out;
+}
+
+// --- FF4 -------------------------------------------------------------------------------------
+//
+// The bank is code-and-data loaded at boot: the driver upload is ROM 0x020687.. (ARAM $0800..), and
+// the effect bank is ROM 0x022258..0x023958 copied to ARAM $B300. The 128-entry table is ROM
+// 0x0239CC, resident at ARAM $FD00 (the driver's start routine computes `$FD00 + 4*id`).
+constexpr std::uint32_t kFf4SfxTableRom = 0x0239CC;
+constexpr std::size_t kFf4SfxTableBytes = 0x200;
+constexpr std::uint32_t kFf4SfxDataRom = 0x022258;
+constexpr std::size_t kFf4SfxDataBytes = 0x1700;
+constexpr std::uint16_t kFf4SfxTableAram = 0xFD00;
+constexpr std::uint16_t kFf4SfxDataAram = 0xB300;
+constexpr int kFf4SfxCount = 128;
+constexpr std::uint32_t kFf4DriverRom = 0x020687;
+constexpr std::uint16_t kFf4DriverAram = 0x0800;
+constexpr std::size_t kFf4DriverBytes = 0x1800;
+constexpr std::uint16_t kFf4TrackPointersAram = 0x2000;
+
+// The driver's catalog offsets are for the UNHEADERED image; a copier header is stripped the same way
+// the rest of the FF4 path strips it.
+std::span<const std::uint8_t> sfxCleanRom(std::span<const std::uint8_t> rom) {
+  if (rom.size() % 1024 == 512) return rom.subspan(512);
+  return rom;
+}
+
+bool inFf4SfxBank(std::uint16_t address) {
+  return address >= kFf4SfxDataAram &&
+         static_cast<std::uint32_t>(address) < kFf4SfxDataAram + kFf4SfxDataBytes;
+}
+
+std::vector<SnesSfxEffect> ff4SoundEffects(std::span<const std::uint8_t> romBytes) {
+  std::vector<SnesSfxEffect> out;
+  const std::span<const std::uint8_t> rom = sfxCleanRom(romBytes);
+  if (!probeSnesRom(romBytes).valid) return out;
+  if (rom.size() < kFf4SfxTableRom + kFf4SfxTableBytes ||
+      rom.size() < kFf4SfxDataRom + kFf4SfxDataBytes) {
+    return out;
+  }
+  const std::span<const std::uint8_t> table = rom.subspan(kFf4SfxTableRom, kFf4SfxTableBytes);
+  const std::span<const std::uint8_t> data = rom.subspan(kFf4SfxDataRom, kFf4SfxDataBytes);
+  const std::span<const std::uint8_t> operandWidths = ff4DocumentedCommandLengths();
+
+  // THE TABLE IS ACCEPTED ONLY IF ITS POINTERS LAND IN THE RESIDENT BANK. The ROM offsets above are
+  // this image family's; a revision whose bank moved must answer "no effects detected" rather than
+  // walk whatever happens to sit at those offsets.
+  int entries = 0;
+  int inBank = 0;
+  for (int id = 0; id < kFf4SfxCount; ++id) {
+    const std::uint16_t first = sfxU16(table, static_cast<std::size_t>(4 * id));
+    const std::uint16_t second = sfxU16(table, static_cast<std::size_t>(4 * id + 2));
+    if (first == 0) continue;
+    ++entries;
+    if (inFf4SfxBank(first)) ++inBank;
+    if (second != 0 && inFf4SfxBank(second)) ++inBank;
+  }
+  if (entries < 100 || inBank < entries) return out;
+
+  for (int id = 0; id < kFf4SfxCount; ++id) {
+    const std::size_t at = static_cast<std::size_t>(4 * id);
+    const std::uint16_t first = sfxU16(table, at);
+    if (first == 0) continue;  // no entry: no row
+    const std::uint16_t second = sfxU16(table, at + 2);
+    // THE DRIVER'S OWN START RULE, restated: it starts the first voice only when the entry's two
+    // words differ and the second voice only when the NEXT entry's first word differs from this one's
+    // second word. Equal adjacent words are how this table encodes an empty slot. Applying the rule
+    // here is what keeps a listed effect equal to what the cartridge would start.
+    const std::uint16_t next =
+        id + 1 < kFf4SfxCount ? sfxU16(table, static_cast<std::size_t>(4 * (id + 1))) : 0;
+    std::vector<std::uint16_t> voices;
+    if (first != 0 && second != first) voices.push_back(first);
+    if (second != 0 && next != second) voices.push_back(second);
+    if (voices.empty()) continue;  // an empty slot is not an effect, and is not listed as one
+
+    SnesSfxEffect effect;
+    effect.index = id;
+    effect.romAddress = kFf4SfxDataRom + (first - kFf4SfxDataAram);
+    for (const std::uint16_t voice : voices) {
+      const SfxStreamWalk walk = walkSfxStream(data, voice - kFf4SfxDataAram, operandWidths,
+                                               static_cast<std::uint8_t>(0xD2), kFf4SfxEndOpcodes);
+      effect.voices.push_back(voice);
+      effect.voiceBytes.push_back(walk.bytes);
+      effect.byteLength += walk.bytes;
+      if (!walk.terminated) {
+        effect.verified = false;
+        effect.caveat = "the stream at ARAM $" + std::to_string(voice) +
+                        " does not walk to the driver's End opcode";
+      }
+    }
+    out.push_back(std::move(effect));
+  }
+  return out;
+}
+
+base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSoundEffect(
+    std::span<const std::uint8_t> rom, int sfxIndex, const SnesImportOptions& options) {
+  const std::vector<SnesSfxEffect> effects = ff4SoundEffects(rom);
+  const auto found = std::find_if(effects.begin(), effects.end(),
+                                  [sfxIndex](const SnesSfxEffect& e) { return e.index == sfxIndex; });
+  if (found == effects.end()) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::NoSequence,
+                        "FF4: no sound effect with index " + std::to_string(sfxIndex) +
+                            " in this ROM"}};
+  }
+  const std::span<const std::uint8_t> clean = sfxCleanRom(rom);
+  std::vector<std::uint8_t> spc = makeSfxSpc(sfxTitle(found->index));
+  std::span<std::uint8_t> aram = sfxSpcAram(spc);
+  // The driver image, the resident effect bank, and the voice pointers at ARAM $2000 -- the three
+  // pieces of machine state an FF4 sound effect needs. No sample data is copied: the effect names the
+  // resident boot samples, which are not in the ROM image.
+  if (clean.size() < kFf4DriverRom + kFf4DriverBytes ||
+      clean.size() < kFf4SfxDataRom + kFf4SfxDataBytes) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::TooSmall, "FF4: the ROM is too small to hold the effect bank"}};
+  }
+  std::memcpy(aram.data() + kFf4DriverAram, clean.data() + kFf4DriverRom, kFf4DriverBytes);
+  std::memcpy(aram.data() + kFf4SfxDataAram, clean.data() + kFf4SfxDataRom, kFf4SfxDataBytes);
+  for (std::size_t t = 0; t < found->voices.size(); ++t) {
+    sfxPutU16(aram, kFf4TrackPointersAram + 2 * t, found->voices[t]);
+  }
+  base::Result<akseq::codec::akao::Sequence> decoded =
+      decodeSpcToFf7(spc, ff4Options(sfxDecodeOptions(options)));
+  if (!decoded.ok()) return decoded;
+  decoded.value.diagnostics.push_back(
+      "sound effect " + sfxTitle(found->index) +
+      ": decoded from the resident FF4 effect bank at ARAM $B300 (ROM 0x022258), table at ROM "
+      "0x0239CC, " + std::to_string(found->voices.size()) + " voice(s)");
+  if (!found->verified) {
+    decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);
+  }
+  return decoded;
+}
+
+// --- FF5 -------------------------------------------------------------------------------------
+//
+// Resident block ARAM $2C00..$4800 == ROM 0x041F97..0x043B97; the first 0x400 bytes are 256 entries
+// of (u16, u16) and the streams follow at block offset 0x400 (ARAM $3000).
+constexpr std::uint32_t kFf5SfxBlockRom = 0x041F97;
+constexpr std::size_t kFf5SfxBlockBytes = 0x1C00;
+constexpr std::uint16_t kFf5SfxBlockAram = 0x2C00;
+constexpr std::size_t kFf5SfxTableBytes = 0x400;
+constexpr std::uint16_t kFf5SfxDataAram = 0x3000;
+constexpr int kFf5SfxCount = 256;
+constexpr std::size_t kFf5OperandWidthTableAram = 0x1887;
+
+bool inFf5SfxData(std::uint16_t address) {
+  return address >= kFf5SfxDataAram &&
+         static_cast<std::uint32_t>(address) < kFf5SfxBlockAram + kFf5SfxBlockBytes;
+}
+
+std::vector<SnesSfxEffect> ff5SoundEffects(std::span<const std::uint8_t> rom) {
+  std::vector<SnesSfxEffect> out;
+  if (!probeFf5Rom(rom).isFf5Rom) return out;
+  if (rom.size() < kFf5SfxBlockRom + kFf5SfxBlockBytes) return out;
+  if (kFf5DriverImage.size() < kFf5OperandWidthTableAram + 46) return out;
+  const std::span<const std::uint8_t> block = rom.subspan(kFf5SfxBlockRom, kFf5SfxBlockBytes);
+  const std::span<const std::uint8_t> table = block.first(kFf5SfxTableBytes);
+  const std::span<const std::uint8_t> operandWidths = kFf5DriverImage.subspan(kFf5OperandWidthTableAram, 46);
+
+  int entries = 0;
+  int inBank = 0;
+  for (int id = 0; id < kFf5SfxCount; ++id) {
+    const std::uint16_t first = sfxU16(table, static_cast<std::size_t>(4 * id));
+    const std::uint16_t second = sfxU16(table, static_cast<std::size_t>(4 * id + 2));
+    if (first == 0) continue;
+    ++entries;
+    if (inFf5SfxData(first)) ++inBank;
+    if (second != 0 && inFf5SfxData(second)) ++inBank;
+  }
+  if (entries < 100 || inBank < entries) return out;
+
+  for (int id = 0; id < kFf5SfxCount; ++id) {
+    const std::size_t at = static_cast<std::size_t>(4 * id);
+    const std::uint16_t first = sfxU16(table, at);
+    if (first == 0) continue;
+    const std::uint16_t second = sfxU16(table, at + 2);
+    std::vector<std::uint16_t> voices;
+    voices.push_back(first);
+    if (second != 0 && second != first) voices.push_back(second);
+    SnesSfxEffect effect;
+    effect.index = id;
+    effect.romAddress = kFf5SfxBlockRom + (static_cast<std::size_t>(first) - kFf5SfxBlockAram);
+    for (const std::uint16_t voice : voices) {
+      const SfxStreamWalk walk =
+          walkSfxStream(block, static_cast<std::size_t>(voice) - kFf5SfxBlockAram, operandWidths,
+                        static_cast<std::uint8_t>(0xD2), kFf5SfxEndOpcodes);
+      effect.voices.push_back(voice);
+      effect.voiceBytes.push_back(walk.bytes);
+      effect.byteLength += walk.bytes;
+      if (!walk.terminated) {
+        effect.verified = false;
+        effect.caveat = "the stream at ARAM $" + std::to_string(voice) +
+                        " does not walk to the driver's End opcode";
+      }
+    }
+    out.push_back(std::move(effect));
+  }
+  return out;
+}
+
+base::Result<akseq::codec::akao::Sequence> ff5DecodeRomSoundEffect(
+    std::span<const std::uint8_t> rom, int sfxIndex, const SnesImportOptions& options) {
+  const std::vector<SnesSfxEffect> effects = ff5SoundEffects(rom);
+  const auto found = std::find_if(effects.begin(), effects.end(),
+                                  [sfxIndex](const SnesSfxEffect& e) { return e.index == sfxIndex; });
+  if (found == effects.end()) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::NoSequence,
+                        "FF5: no sound effect with index " + std::to_string(sfxIndex) +
+                            " in this ROM"}};
+  }
+  if (rom.size() < kFf5SfxBlockRom + kFf5SfxBlockBytes) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::TooSmall, "FF5: the ROM is too small to hold the effect bank"}};
+  }
+  std::vector<std::uint8_t> spc = makeSfxSpc(sfxTitle(found->index));
+  std::span<std::uint8_t> aram = sfxSpcAram(spc);
+  // The driver image is the shared generated one (the same bytes every FF5 song decode starts from);
+  // it carries the operand-width and note-length tables the decoder locates by pattern.
+  if (kFf5DriverImage.empty() || kFf5DriverImage.size() > aram.size()) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::CorruptHeader, "FF5: the generated driver image is unavailable"}};
+  }
+  std::memcpy(aram.data(), kFf5DriverImage.data(), kFf5DriverImage.size());
+  std::memcpy(aram.data() + kFf5SfxBlockAram,
+              rom.data() + kFf5SfxBlockRom, kFf5SfxBlockBytes);
+  // THE STREAMS ARE COPIED TO SCRATCH ARAM BEFORE DECODING, and the reason is the snapshot probe,
+  // not the effect data. `decodeFf5SpcSong` identifies an FF5 image by its eight zero-page pointers:
+  // at least two distinct in-region starts whose minimum gap is 8 bytes. An effect's real streams can
+  // be 1 to 7 bytes apart (measured over the table: many pairs are closer than 8), and a one-voice
+  // effect leaves one pointer -- both are legitimate effects the probe would refuse. So each voice's
+  // bytes are copied UNCHANGED to a scratch region with the starts spaced, and the pointers name the
+  // copies. This is lossless because the FF5 effect streams contain no `$FA`/`$F9` jumps (measured
+  // over every stream in the bank: 0 of them), so no address inside a stream depends on where it sits.
+  constexpr std::uint16_t kFf5SfxScratchAram = 0x8000;
+  constexpr std::uint16_t kFf5SfxScratchLimit = 0xC000;
+  constexpr std::uint16_t kFf5SfxFillerAram = 0xC000;
+  const std::span<const std::uint8_t> block = rom.subspan(kFf5SfxBlockRom, kFf5SfxBlockBytes);
+  const std::span<const std::uint8_t> operandWidths =
+      kFf5DriverImage.subspan(kFf5OperandWidthTableAram, 46);
+  std::uint16_t scratch = kFf5SfxScratchAram;
+  std::vector<std::uint16_t> startAddresses;
+  for (const std::uint16_t voice : found->voices) {
+    const std::size_t off = static_cast<std::size_t>(voice) - kFf5SfxBlockAram;
+    const SfxStreamWalk walk = walkSfxStream(block, off, operandWidths,
+                                             static_cast<std::uint8_t>(0xD2), kFf5SfxEndOpcodes);
+    if (!walk.terminated || scratch + walk.bytes + 16 > kFf5SfxScratchLimit) {
+      return {akseq::codec::akao::Sequence{},
+              base::Error{base::Code::NoSequence,
+                          "FF5: the sound effect's stream cannot be placed for the decode"}};
+    }
+    std::memcpy(aram.data() + scratch, block.data() + off, walk.bytes);
+    startAddresses.push_back(scratch);
+    // SPACED BY AT LEAST 16 BYTES so the probe's minimum-gap test sees distinct starts even when the
+    // two source streams are adjacent bytes in the bank.
+    scratch = static_cast<std::uint16_t>(
+        scratch + std::max<std::size_t>(walk.bytes, 16));
+  }
+  // A filler pointer far from the copies makes the zero-page array pass the probe's well-spaced
+  // requirement even when the effect has one voice or its two streams are adjacent. Its stream is a
+  // single End byte, so it contributes no notes; the track it leaves is dropped below.
+  aram[kFf5SfxFillerAram] = 0xFF;  // End
+  for (std::size_t t = 0; t < startAddresses.size(); ++t) {
+    sfxPutU16(aram, kFf5TrackPointerDp + 2 * t, startAddresses[t]);
+  }
+  sfxPutU16(aram, kFf5TrackPointerDp + 2 * startAddresses.size(), kFf5SfxFillerAram);
+  // THE SONG IS DECODED WITH TRACK-START RECOVERY OFF, and this is not a shortcut: that recovery
+  // exists because a REAL snapshot's dp pointers are live cursors into a song found by its relocation
+  // header. Here the pointers ARE the effect's stream starts, written by this function, and a
+  // recovery pass would replace them with whatever header-shaped bytes the synthetic image contains.
+  // The decode is therefore `decodeFf5SpcSong` (recovery off) then the same converter the ROM path
+  // uses, rather than `decodeFf5SpcToFf7` which hard-codes recovery on.
+  Ff5DecodeOptions decodeOptions;
+  decodeOptions.recoverTrueTrackStarts = false;
+  // A synthesised image's `$FA`/`$F9` operands were not relocated by any loader, so the walk must use
+  // the zero-page base -- the same marker `buildFf5SpcFromRom` sets by writing PC 0.
+  decodeOptions.jumpBaseFromZeroPage = true;
+  base::Result<Ff5Song> song = decodeFf5SpcSong(spc, decodeOptions);
+  if (!song.ok()) return {akseq::codec::akao::Sequence{}, song.error};
+  base::Result<akseq::codec::akao::Sequence> decoded =
+      convertFf5SongToFf7(song.value, ff5Options(sfxDecodeOptions(options)));
+  if (!decoded.ok()) return decoded;
+  // THE WALK KEEPS A TRACK PER POINTER, so the scaffolding pointer and the six zero cells leave
+  // placeholder tracks behind. Only the effect's own voices are the effect; drop every other track.
+  if (decoded.value.tracks.size() > found->voices.size()) {
+    decoded.value.tracks.resize(found->voices.size());
+  }
+  decoded.value.diagnostics.push_back(
+      "sound effect " + sfxTitle(found->index) +
+      ": decoded from the resident FF5 effect bank at ARAM $2C00 (ROM 0x041F97), " +
+      std::to_string(found->voices.size()) + " voice(s)");
+  if (!found->verified) {
+    decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);
+  }
+  return decoded;
+}
+
+// --- FF6 -------------------------------------------------------------------------------------
+//
+// Resident block ARAM $2C00..$4800 == ROM 0x05205E..0x053C5E; 256 table entries then streams at block
+// offset 0x400 (ARAM $3000). The driver's $E9/$EA commands are jumps INTO this table, and an effect's
+// stream may end with one; the decoder treats $E9/$EA as a no-op, so each effect is FLATTENED here --
+// the jump is followed and the target's bytes are appended -- before it is handed to the decoder.
+constexpr std::uint32_t kFf6SfxBlockRom = 0x05205E;
+constexpr std::size_t kFf6SfxBlockBytes = 0x1C00;
+constexpr std::uint16_t kFf6SfxBlockAram = 0x2C00;
+constexpr std::size_t kFf6SfxTableBytes = 0x400;
+constexpr std::uint16_t kFf6SfxDataAram = 0x3000;
+constexpr std::uint16_t kFf6SfxTableAram = 0x2C00;
+constexpr int kFf6SfxCount = 256;
+constexpr std::uint16_t kFf6TrackRegionAram = 0x1C24;
+constexpr std::uint16_t kFf6TrackHeaderAram = kFf6TrackRegionAram - 0x24;
+// The flattened streams are placed inside the synthetic song's own region, above the effect bank.
+constexpr std::uint16_t kFf6SfxFlatPoolAram = 0x4A00;
+// The synthetic song region: D = $1C24, span = 0x4000 (E = $5C24). Long enough that every voice
+// pointer (in the $4A00 pool) is inside the region the V4 header describes, and short enough to fit.
+constexpr std::uint16_t kFf6SfxRegionSpan = 0x4000;
+constexpr std::size_t kFf6SfxFlatMaxBytes = 0x800;
+
+bool inFf6SfxData(std::uint16_t address) {
+  return address >= kFf6SfxDataAram &&
+         static_cast<std::uint32_t>(address) < kFf6SfxBlockAram + kFf6SfxBlockBytes;
+}
+
+// Flatten one FF6 effect stream: copy its bytes, and where it ends in an `$E9`/`$EA` jump, follow the
+// table and continue with the target's bytes. The bank's jump graph was measured acyclic for every
+// effect (docs/127), so the recursion terminates; the depth and size bounds turn any future cycle
+// into a refusal rather than a hang.
+bool flattenFf6SfxStream(std::span<const std::uint8_t> block, std::uint16_t startAram,
+                         std::span<const std::uint8_t> operandWidths, std::vector<std::uint8_t>* out,
+                         int depth) {
+  if (depth > 8 || out->size() > kFf6SfxFlatMaxBytes) return false;
+  std::size_t off = static_cast<std::size_t>(startAram) - kFf6SfxBlockAram;
+  for (int guard = 0; guard < 4096; ++guard) {
+    if (off >= block.size()) return false;
+    const std::uint8_t op = block[off];
+    if (op < 0xC4) {
+      out->push_back(op);
+      ++off;
+      continue;
+    }
+    if (std::find(kFf6SfxEndOpcodes.begin(), kFf6SfxEndOpcodes.end(), op) !=
+        kFf6SfxEndOpcodes.end()) {  // End
+      out->push_back(0xEB);
+      return true;
+    }
+    if (op == 0xE9 || op == 0xEA) {
+      const std::size_t operand = block[off + 1];
+      const std::size_t tableAt = 4 * operand + (op == 0xE9 ? 0u : 2u);
+      if (tableAt + 2 > block.size()) return false;
+      const std::uint16_t destination = sfxU16(block, tableAt);
+      if (destination == 0) {  // the handler treats a null destination as End
+        out->push_back(0xEB);
+        return true;
+      }
+      return flattenFf6SfxStream(block, destination, operandWidths, out, depth + 1);
+    }
+    const std::size_t index = static_cast<std::size_t>(op) - 0xC4;
+    if (index >= operandWidths.size()) return false;
+    const std::size_t length = 1u + operandWidths[index];
+    if (off + length > block.size()) return false;
+    out->insert(out->end(), block.begin() + static_cast<std::ptrdiff_t>(off),
+                block.begin() + static_cast<std::ptrdiff_t>(off + length));
+    off += length;
+  }
+  return false;
+}
+
+std::vector<SnesSfxEffect> ff6SoundEffects(std::span<const std::uint8_t> rom) {
+  std::vector<SnesSfxEffect> out;
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom || probe.variant != Ff6Variant::FinalFantasy6) return out;
+  if (rom.size() < kFf6SfxBlockRom + kFf6SfxBlockBytes) return out;
+  const std::span<const std::uint8_t> block = rom.subspan(kFf6SfxBlockRom, kFf6SfxBlockBytes);
+  const std::span<const std::uint8_t> table = block.first(kFf6SfxTableBytes);
+  const std::span<const std::uint8_t> operandWidths = ff6DocumentedCommandLengths();
+  if (operandWidths.size() < 46) return out;
+
+  int entries = 0;
+  int inBank = 0;
+  for (int id = 0; id < kFf6SfxCount; ++id) {
+    const std::uint16_t first = sfxU16(table, static_cast<std::size_t>(4 * id));
+    const std::uint16_t second = sfxU16(table, static_cast<std::size_t>(4 * id + 2));
+    if (first == 0) continue;
+    ++entries;
+    if (inFf6SfxData(first)) ++inBank;
+    if (second != 0 && inFf6SfxData(second)) ++inBank;
+  }
+  if (entries < 200 || inBank < entries) return out;
+
+  for (int id = 0; id < kFf6SfxCount; ++id) {
+    const std::size_t at = static_cast<std::size_t>(4 * id);
+    const std::uint16_t first = sfxU16(table, at);
+    if (first == 0) continue;
+    const std::uint16_t second = sfxU16(table, at + 2);
+    std::vector<std::uint16_t> voices;
+    voices.push_back(first);
+    if (second != 0 && second != first) voices.push_back(second);
+    SnesSfxEffect effect;
+    effect.index = id;
+    effect.romAddress = kFf6SfxBlockRom + (static_cast<std::size_t>(first) - kFf6SfxBlockAram);
+    for (std::size_t v = 0; v < voices.size(); ++v) {
+      std::vector<std::uint8_t> flat;
+      const bool ok = flattenFf6SfxStream(block, voices[v], operandWidths, &flat, 0);
+      // `voices` holds the SOURCE addresses: the decode flattens again from the ROM. The byte count
+      // is what the row's `length` reports, so it is the flattened (executed) extent.
+      effect.voices.push_back(voices[v]);
+      effect.voiceBytes.push_back(flat.size());
+      effect.byteLength += flat.size();
+      if (!ok) {
+        effect.verified = false;
+        effect.caveat = "the stream at ARAM $" + std::to_string(voices[v]) +
+                        " contains a sound-effect jump this build cannot follow";
+      }
+    }
+    out.push_back(std::move(effect));
+  }
+  return out;
+}
+
+base::Result<akseq::codec::akao::Sequence> ff6DecodeRomSoundEffect(
+    std::span<const std::uint8_t> rom, int sfxIndex, const SnesImportOptions& options) {
+  const std::vector<SnesSfxEffect> effects = ff6SoundEffects(rom);
+  const auto found = std::find_if(effects.begin(), effects.end(),
+                                  [sfxIndex](const SnesSfxEffect& e) { return e.index == sfxIndex; });
+  if (found == effects.end()) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::NoSequence,
+                        "FF6: no sound effect with index " + std::to_string(sfxIndex) +
+                            " in this ROM"}};
+  }
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom || probe.driverRomBase == kFf6DriverBaseUnknown) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::BadSignature,
+                        "FF6: the V4 driver image was not located in this ROM"}};
+  }
+  if (rom.size() < kFf6SfxBlockRom + kFf6SfxBlockBytes) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::TooSmall, "FF6: the ROM is too small to hold the effect bank"}};
+  }
+  const std::span<const std::uint8_t> block = rom.subspan(kFf6SfxBlockRom, kFf6SfxBlockBytes);
+  const std::span<const std::uint8_t> operandWidths = ff6DocumentedCommandLengths();
+
+  // 1. The machine state: the real driver image at ARAM $0200 and the real resident effect bank.
+  std::vector<std::uint8_t> image(0x10000, 0);
+  const std::span<std::uint8_t> aram(image);
+  constexpr std::size_t kDriverCopyBytes = 0x1A00;  // through the static tables the probe reads
+  if (probe.driverRomBase + kDriverCopyBytes > rom.size()) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::TooSmall, "FF6: the driver image runs past the end of the ROM"}};
+  }
+  std::memcpy(aram.data() + kFf6DriverAramBase, rom.data() + probe.driverRomBase,
+              kDriverCopyBytes);
+  std::memcpy(aram.data() + kFf6SfxBlockAram, block.data(), kFf6SfxBlockBytes);
+
+  // 2. Flatten each voice into the synthetic song's region, and remember where it went.
+  std::size_t pool = kFf6SfxFlatPoolAram;
+  std::vector<std::uint16_t> flatAddresses;
+  for (const std::uint16_t source : found->voices) {
+    std::vector<std::uint8_t> flat;
+    if (!flattenFf6SfxStream(block, source, operandWidths, &flat, 0)) {
+      return {akseq::codec::akao::Sequence{},
+              base::Error{base::Code::NoSequence,
+                          "FF6: the sound effect's stream at ARAM $" + std::to_string(source) +
+                              " contains a jump this build cannot follow"}};
+    }
+    if (pool + flat.size() > kFf6TrackRegionAram + kFf6SfxRegionSpan) {
+      return {akseq::codec::akao::Sequence{},
+              base::Error{base::Code::TooSmall,
+                          "FF6: the flattened effect does not fit in the synthetic song region"}};
+    }
+    std::memcpy(aram.data() + pool, flat.data(), flat.size());
+    flatAddresses.push_back(static_cast<std::uint16_t>(pool));
+    pool += flat.size();
+  }
+
+  // 3. The V4 header the decoder validates: D = the track region, E = end, eight track pointers, and
+  // the header itself 0x24 bytes before the region. A pointer equal to E is this format's NULL, so the
+  // unused voices are E. The region's span is set so every flattened voice address lies inside it.
+  const std::uint16_t endAram = static_cast<std::uint16_t>(kFf6TrackRegionAram + kFf6SfxRegionSpan);
+  sfxPutU16(aram, kFf6TrackHeaderAram, kFf6TrackRegionAram);
+  sfxPutU16(aram, kFf6TrackHeaderAram + 2, endAram);
+  for (int track = 0; track < 8; ++track) {
+    const std::uint16_t pointer =
+        static_cast<std::size_t>(track) < flatAddresses.size() ? flatAddresses[static_cast<std::size_t>(track)]
+                                                              : endAram;
+    sfxPutU16(aram, kFf6TrackHeaderAram + 4 + 2 * static_cast<std::size_t>(track), pointer);
+    // The header's second pointer set is mirrored, as docs/49 section 14.5as measured the cartridge
+    // does for 75 of its 77 songs; the decoder reads it but attaches no meaning to it.
+    sfxPutU16(aram, kFf6TrackHeaderAram + 20 + 2 * static_cast<std::size_t>(track), pointer);
+  }
+
+  // 4. The existing FF6 ARAM decoder + converter.
+  base::Result<akseq::codec::akao::Sequence> decoded =
+      decodeFf6AramSongToFf7(aram, ff6Options(sfxDecodeOptions(options)));
+  if (!decoded.ok()) return decoded;
+  decoded.value.diagnostics.push_back(
+      "sound effect " + sfxTitle(found->index) +
+      ": decoded from the resident FF6 effect bank at ARAM $2C00 (ROM 0x05205E), " +
+      std::to_string(found->voices.size()) + " voice(s), jumps flattened");
+  if (!found->verified) {
+    decoded.value.diagnostics.push_back("this effect is offered with a caveat: " + found->caveat);
+  }
+  return decoded;
+}
+
+// --- the contract's two members, per driver --------------------------------------------------
+
+std::vector<SnesImportSong> ff4ListSoundEffects(std::span<const std::uint8_t> rom) {
+  return sfxSongsToImport(ff4SoundEffects(rom), "ff4");
+}
+std::vector<SnesImportSong> ff5ListSoundEffects(std::span<const std::uint8_t> rom) {
+  return sfxSongsToImport(ff5SoundEffects(rom), "ff5");
+}
+std::vector<SnesImportSong> ff6ListSoundEffects(std::span<const std::uint8_t> rom) {
+  return sfxSongsToImport(ff6SoundEffects(rom), "ff6");
+}
+
+}  // namespace
+
 // --- the registry ------------------------------------------------------------------------------------
 
 // PROBE ORDER, and it is not arbitrary: each probe claims an image by THE DRIVER'S OWN CONTENT, so no two
@@ -508,15 +1226,15 @@ std::string ff5NameForRow(std::span<const std::uint8_t> image, int songIndex, in
 // "nothing else matched".
 constexpr SnesImportDriver kDrivers[] = {
     {"ff4", "Final Fantasy IV", ff4ProbeRom, ff4ProbeSpc, ff4ListSongs, ff4DecodeRomSong, ff4DecodeSpc,
-     ff4MappingRows, ff4NameForRow},
+     ff4MappingRows, ff4NameForRow, ff4ListSoundEffects, ff4DecodeRomSoundEffect},
     {"ff5", "Final Fantasy V", ff5ProbeRom, ff5ProbeSpc, ff5ListSongs, ff5DecodeRomSong, ff5DecodeSpc,
-     ff5MappingRows, ff5NameForRow},
+     ff5MappingRows, ff5NameForRow, ff5ListSoundEffects, ff5DecodeRomSoundEffect},
     // FF6'S `probeSpc` AND `decodeSpc` ARE NULL, AND THAT IS THE DRIVER SAYING WHAT IT IS. A V4 song is
     // read from the cartridge; a snapshot is not an import path here (the user's constraint, and the
     // reason the whole sample library is being built from the ROM). Null is the contract's own way of
     // saying "this driver cannot do that", so the shell does not have to special-case the game.
     {"ff6", "Final Fantasy VI", ff6ProbeRom, nullptr, ff6ListSongs, ff6DecodeRomSong, nullptr,
-     ff6MappingRows, ff6NameForRow},
+     ff6MappingRows, ff6NameForRow, ff6ListSoundEffects, ff6DecodeRomSoundEffect},
 };
 
 }  // namespace

@@ -75,6 +75,21 @@ struct CommandLineOptions {
   QCommandLineOption restoreOption{QStringLiteral("uninitialised")};
   QCommandLineOption songSwitchOption{QStringLiteral("uninitialised")};
   QCommandLineOption debugVelocityOption{QStringLiteral("uninitialised")};
+  // ---- the Music / Sound Effects tabs and ISO disc sources (docs/124, 2026-10-22) ----
+  // THE TAB CHECK: opens a retail NES and SNES ROM through the shipping load paths, then drives the
+  // Music / Sound Effects tabs through their real QTabBar and asserts the catalogue, the active kind and
+  // the selection agree with what the lists show. A SKIP (not a FAIL) when the fixtures are absent.
+  QCommandLineOption songTabsOption{QStringLiteral("uninitialised")};
+  // A DISC IMAGE, opened the way the File picker's `.iso` route opens it: scan, list, and (headless) open
+  // a row. `--iso-song N` / `--iso-sfx N` choose it; the default is the first music row.
+  QCommandLineOption isoOption{QStringLiteral("uninitialised")};
+  QCommandLineOption isoSongOption{QStringLiteral("uninitialised")};
+  QCommandLineOption isoSfxOption{QStringLiteral("uninitialised")};
+  // THE SOUND-EFFECT ROWS OF THE CARTRIDGE SOURCES, drivable without a mouse: with `--nes-rom N`,
+  // `--nes-sfx K` opens effect K; with `--rom`, `--snes-sfx K` opens effect K. They exist so the new
+  // tab's decode path is reachable by a check, not only by a click.
+  QCommandLineOption nesSfxOption{QStringLiteral("uninitialised")};
+  QCommandLineOption snesSfxOption{QStringLiteral("uninitialised")};
 };
 
 // Adds every option and the positional SONG argument to `parser`.

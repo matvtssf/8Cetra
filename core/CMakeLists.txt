@@ -134,6 +134,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/nes/nes_hub.cpp
   src/codec/nes/nes_to_akao.cpp
   src/codec/nes/nes_rom.cpp
+  # THE NES ENGINES' SOUND EFFECTS (docs/124, 2026-10-22): the second tab of a ROM's Song List. Detection
+  # and decode per engine; the result type is the music import's own `NesRomSong`, so an effect opens through
+  # the same shell path a song does.
+  src/codec/nes/nes_sfx.cpp
   # THE PLAYSTATION NON-AKAO INPUT DRIVERS (2026-10-20). Two unrelated music systems are imported
   # through one shared support module (bounded image view + synthesized AKAO bank): Sony PSY-Q
   # `libsnd` SEQ+VAB (FF5 PSX, FF Origins FF1, docs/100/101) and the TOSE "SNTp" engine (FF6 PSX,
@@ -141,6 +145,10 @@ src/codec/snes/ff5_rom_songs_data.cpp
   src/codec/psx/psx_common.cpp
   src/codec/psx/sony_seq_import.cpp
   src/codec/psx/sntp_import.cpp
+  # FF7 ON A DISC IMAGE (docs/124, 2026-10-22): ISO9660 walk (2048-byte and raw-2352 sectors), FF7
+  # identification, AKAO sequence discovery, and the playback image assembled from the disc's own
+  # SOUND/INSTR tables. The first ISO family; FF8/FF9 come later by the user's scope.
+  src/codec/psx/ff7_iso.cpp
   # THE FFX / SQUARE PS2 INPUT DRIVER (docs/123): BGM event walk + WD bank, pure function of the
   # two minipsf2 member spans (the container half lives in src/psf/psf_file.cpp).
   src/codec/ps2/square_ps2_import.cpp

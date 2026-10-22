@@ -3218,17 +3218,39 @@ void MainWindow::buildUi() {
       }
     }
     stopSongListPreview();
-    if (isNesRomOpen()) {
-      QString error;
-      openNesSong(row, &error);
-    } else if (!snesSongs_.empty()) {
-      QString error;
-      openSnesSong(row, &error);
+    // THE ROW'S OWN KIND DECIDES THE DECODE (docs/124 D3): a music row and an effect row are different
+    // lists, and only the catalogue row knows which family function takes it back. The ROM/ISO sources are
+    // checked first because a folder collection has no catalogue row at all.
+    const akseq::collection::CatalogSong* picked = songListPane_->selectedSong();
+    QString error;
+    if (isIsoDiscOpen() && picked != nullptr) {
+      if (!openIsoSong(picked->kind, picked->sourceIndex, &error) && !error.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
+    } else if (isNesRomOpen() && picked != nullptr) {
+      const bool ok = picked->kind == akseq::collection::SongKind::SoundEffect
+                          ? openNesSoundEffect(picked->sourceIndex, &error)
+                          : openNesSong(picked->sourceIndex, &error);
+      if (!ok && !error.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
+    } else if (!snesSongs_.empty() && picked != nullptr) {
+      const bool ok = picked->kind == akseq::collection::SongKind::SoundEffect
+                          ? openSnesSoundEffect(picked->sourceIndex, &error)
+                          : openSnesSong(picked->sourceIndex, &error);
+      if (!ok && !error.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
     } else {
       const auto paths = folderSongPaths();
       if (row >= 0 && row < static_cast<int>(paths.size())) {
-        QString error;
-        openSong(QString::fromStdString(paths[static_cast<std::size_t>(row)].string()), &error);
+        QString folderError;
+        if (!openSong(QString::fromStdString(paths[static_cast<std::size_t>(row)].string()),
+                      &folderError) &&
+            !folderError.isEmpty()) {
+          statusBar()->showMessage(
+              uiText("status.load.failed", {{"detail", folderError.toStdString()}}));
+        }
       }
     }
     onRailChanged(3);  // Switch to Sequencer tab
@@ -5328,6 +5350,10 @@ void MainWindow::onFileOpenRequested() {
         uiText("io.filter.snesRom"),   // *.sfc *.smc
         uiText("io.filter.nesRom"),    // *.nes
         uiText("io.filter.spc"),       // *.spc
+        // THE DISC IMAGE FAMILY (docs/124 W4): the user's "limit it to ROMs and ISOs" makes a disc a
+        // first-class source beside a cartridge, so it gets its own row in the picker rather than hiding
+        // behind "All files". The loader decides by content; the extension only routes.
+        uiText("io.filter.isoImage"),  // *.iso *.bin *.cue *.img
     };
     QStringList harvestedWildcards;
     for (const QString& family : familyFilters) {
@@ -5368,6 +5394,11 @@ void MainWindow::onFileOpenRequested() {
       if (!openSpc(chosenPath, &spcError) && !spcError.isEmpty()) {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", spcError.toStdString()}}));
       }
+    } else if (extension == ".iso" || extension == ".bin" || extension == ".cue" ||
+               extension == ".img") {
+      // A DISC IMAGE (docs/124 W4). `openIsoDisc` scans the image and raises the tabbed picker; a
+      // non-FF7 or malformed disc is refused by name in the status bar, never silently ignored.
+      openIsoDisc(chosenPath);
     } else {
       QString loadError;
       if (!openSong(chosen, &loadError) && !loadError.isEmpty()) {
@@ -5533,6 +5564,15 @@ bool MainWindow::exportPsfInteractive(QString* error) {
   if (error != nullptr) error->clear();
   if (!hasSong()) {
     if (error != nullptr) *error = QStringLiteral("no song is loaded");
+    return false;
+  }
+  // A DISC-IMAGE SONG HAS NO PSF DRIVER BASE (docs/124 W4). Its `flattened_` is the synthetic playback
+  // image assembled from the disc's INSTR tables - it carries the sequence and the samples but NOT the
+  // PS-X EXE driver a PSF container's `_lib` supplies. Writing it as a PSF would produce a file that opens
+  // to silence, so the export is REFUSED with what to do instead: open the same row from a PSF set (whose
+  // psflib has the driver) and export from there. Better a sentence than a broken artefact.
+  if (isIsoDiscOpen()) {
+    if (error != nullptr) *error = uiText("export.iso.noDriverBase");
     return false;
   }
 
@@ -5739,6 +5779,12 @@ akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
 }
 
 bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QString* error) {
+  // A DISC-IMAGE SONG HAS NO PSF DRIVER BASE (docs/124 W4); see `exportPsfInteractive` for the full
+  // reason. Refused here too, because the headless export takes this path without the modal.
+  if (isIsoDiscOpen()) {
+    if (error != nullptr) *error = uiText("export.iso.noDriverBase");
+    return false;
+  }
   // THE OUTPUT DRIVER DECIDES WHICH WRITER RUNS (docs/83 §6). FF7 patches a host image, as this path has
   // always done; every other registered output driver writes its own container through `driver::writePsf`.
   // A driver that is not registered cannot be selected, so an unknown id is a caller error, not a fallback.
@@ -9002,22 +9048,35 @@ void MainWindow::refreshSongListPane() {
     return;
   }
 
-  // 1. NES ROM mode
+  // 1. FF7 ISO mode (docs/124 W4). Checked first because opening a disc CLEARS the ROM state, and the
+  //    three lists are mutually exclusive by construction.
+  if (isIsoDiscOpen()) {
+    songListPane_->setCatalogSongs(isoCollectionCatalog(), SongListPane::Mode::Iso, {},
+                                   "ff7", songListPane_->musicRow(), activeIsoMusicRow_,
+                                   songListPane_->soundEffectRow(), activeIsoSfxRow_);
+    return;
+  }
+
+  // 2. NES ROM mode. The catalogue carries BOTH tabs (docs/124 D2): music rows from the engine's song
+  //    table, effect rows from `listNesSoundEffects`. The per-tab current rows come back from the pane
+  //    itself, which is how a refresh (a load, a track edit, a language switch) keeps each tab's
+  //    selection instead of resetting the one the user was not looking at.
   if (isNesRomOpen()) {
-    std::vector<std::string> titles;
-    titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
-    for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
-    songListPane_->setNesSongs(titles, driverId_, songListPane_->currentRow(), activeNesSongIndex_);
+    songListPane_->setCatalogSongs(nesCollectionCatalog(), SongListPane::Mode::Nes, {},
+                                   driverId_, songListPane_->musicRow(), activeNesSongIndex_,
+                                   songListPane_->soundEffectRow(), activeNesSfxRow_);
     return;
   }
 
-  // 2. SNES ROM mode
+  // 3. SNES ROM mode
   if (!snesSongs_.empty()) {
-    songListPane_->setRomSongs(snesSongs_, romInfo_, driverId_, songListPane_->currentRow(), activeSnesSongIndex_);
+    songListPane_->setCatalogSongs(snesCollectionCatalog(), SongListPane::Mode::Rom, romInfo_,
+                                   driverId_, songListPane_->musicRow(), activeSnesSongIndex_,
+                                   songListPane_->soundEffectRow(), activeSnesSfxRow_);
     return;
   }
 
-  // 3. Folder mode (PSF-family files: .minipsf / .psf / .mini2sf / .2sf, plus .spc snapshots)
+  // 4. Folder mode (PSF-family files: .minipsf / .psf / .mini2sf / .2sf, plus .spc snapshots)
   const auto paths = folderSongPaths();
   int current = songListPane_->currentRow();
   int active = -1;
@@ -9032,6 +9091,112 @@ void MainWindow::refreshSongListPane() {
   if (active >= 0) current = active;
   if (current < 0) current = active;
   songListPane_->setFolderSongs(paths, current, active);
+}
+
+// =============================================================================================
+// THE COLLECTION CATALOGUES (docs/124, 2026-10-22)
+// =============================================================================================
+//
+// ONE ROW TYPE FOR EVERY FAMILY. A ROM or a disc offers two lists - music and sound effects - and both
+// surfaces render `collection::SongCatalog`. The builders below are the only place that knows which
+// family function fills which vector, and each row's `sourceIndex` is the family's own handle, handed
+// straight back to that family's decode (docs/124 D2/D3). Nothing here decides what an index MEANS:
+// NES song/effect numbers, SNES song/effect indexes and the disc scan's entry indexes never meet.
+//
+// THE MUSIC SIDE IS BUILT FROM THE SAME TABLES THE LISTS ALWAYS USED (songCount/titles, snesSongs_), so
+// the Music tab cannot disagree with the pre-tab list. The effects side is the family's detection call;
+// an empty answer is honest and the UI says "no sound effects detected" instead of inventing rows.
+
+namespace {
+
+// `akseq::collection::SongKind` differs from `SnesImportSong` only in these display fields; a helper
+// keeps the two constructions (music and effects) from drifting.
+akseq::collection::CatalogSong catalogRow(akseq::collection::SongKind kind, std::string title,
+                                          int sourceIndex, std::uint32_t address, std::size_t length,
+                                          bool addressIsAram, bool verified) {
+  akseq::collection::CatalogSong row;
+  row.kind = kind;
+  row.title = std::move(title);
+  row.sourceIndex = sourceIndex;
+  row.address = address;
+  row.length = length;
+  row.addressIsAram = addressIsAram;
+  row.verified = verified;
+  return row;
+}
+
+}  // namespace
+
+akseq::collection::SongCatalog MainWindow::nesCollectionCatalog() const {
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = akseq::codec::nes::nesGameId(nesRomProbe_.game);
+  if (const auto* driver = akseq::config::driverById(catalog.driverId)) {
+    catalog.sourceName = akseq::loc::tr(driver->title);
+  } else {
+    catalog.sourceName = catalog.driverId;
+  }
+  catalog.music.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
+  for (int song = 0; song < nesRomProbe_.songCount; ++song) {
+    // A song row's address/length are not known before a decode, and the NES list never showed them;
+    // 0/0 means "no address to report" and the info column hides the row rather than printing 0x0.
+    catalog.music.push_back(catalogRow(akseq::collection::SongKind::Music, nesSongTitle(song), song,
+                                       0, 0, false, true));
+  }
+  for (auto& effect : akseq::codec::nes::listNesSoundEffects(romBytes_)) {
+    effect.row.kind = akseq::collection::SongKind::SoundEffect;
+    catalog.soundEffects.push_back(std::move(effect.row));
+  }
+  return catalog;
+}
+
+akseq::collection::SongCatalog MainWindow::snesCollectionCatalog() const {
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = driverId_;
+  catalog.sourceName = romInfo_.title.empty() ? driverId_ : romInfo_.title;
+  catalog.music.reserve(snesSongs_.size());
+  for (std::size_t i = 0; i < snesSongs_.size(); ++i) {
+    const auto& song = snesSongs_[i];
+    // `sourceIndex` is the POSITION in `snesSongs_`, which is what `openSnesSong` takes back — not
+    // `song.index`, a driver-side number that happens to equal the position for the ROM lists this build
+    // generates but is not the handle the loader reads.
+    catalog.music.push_back(catalogRow(akseq::collection::SongKind::Music, song.title,
+                                       static_cast<int>(i), song.romOffset, song.length,
+                                       song.addressIsAram, true));
+  }
+  // THE DRIVER ANSWERS FOR ITS OWN EFFECTS. A null member is the contract's "this driver cannot do
+  // that"; the effects tab then shows its empty message, which is the same answer as an empty vector.
+  if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+      importDriver != nullptr && importDriver->listSoundEffects != nullptr) {
+    for (const auto& effect : importDriver->listSoundEffects(romBytes_)) {
+      catalog.soundEffects.push_back(catalogRow(akseq::collection::SongKind::SoundEffect,
+                                                effect.title, effect.index, effect.address,
+                                                effect.length, effect.addressIsAram, effect.verified));
+    }
+  }
+  return catalog;
+}
+
+akseq::collection::SongCatalog MainWindow::isoCollectionCatalog() const {
+  akseq::collection::SongCatalog catalog;
+  catalog.driverId = "ff7";
+  catalog.sourceName = isoScan_.volumeLabel.empty() ? "Final Fantasy VII" : isoScan_.volumeLabel;
+  for (std::size_t i = 0; i < isoScan_.songs.size(); ++i) {
+    akseq::collection::CatalogSong row = isoScan_.songs[i].row;
+    // THE SCAN'S OWN VECTOR INDEX, not the row's position within its tab: decode takes the scan entry,
+    // and a music row's tab position is not the entry index for a disc whose effects were found first.
+    row.sourceIndex = static_cast<int>(i);
+    catalog.rows(row.kind).push_back(std::move(row));
+  }
+  return catalog;
+}
+
+// THE SELECTED ROW ON WHICHEVER SURFACE IS ASKING. The modal wins when it is open (it is the surface the
+// user clicked); the persistent sidebar answers otherwise. Null means "no catalogue here" - folder mode,
+// or a source whose tabs have not been filled - and the caller falls back to its path-indexed behaviour.
+const akseq::collection::CatalogSong* MainWindow::selectedCatalogSong() const {
+  if (activeSongListDialog_ != nullptr) return activeSongListDialog_->selectedSong();
+  if (songListPane_ == nullptr) return nullptr;
+  return songListPane_->selectedSong();
 }
 
 // ---- THE PREVIEW'S OUTPUT TARGET (docs/83 §3, docs/86, docs/87 §4) -------------------------------------
@@ -9251,9 +9416,18 @@ void MainWindow::previewPlaySong(int row) {
     }
   }
 
+  // THE SELECTED CATALOGUE ROW, when the collection is one of the tabbed sources (docs/124). The row
+  // carries the family's own sourceIndex and its kind, so the branches below never reinterpret a row
+  // number: an Effects-tab row 3 and a Music-tab row 3 are different songs and both say so.
+  const akseq::collection::CatalogSong* picked = selectedCatalogSong();
+
   // 1. NES ROM mode
   if (isNesRomOpen()) {
-    if (row >= nesRomProbe_.songCount) return;
+    const int nesIndex = picked != nullptr ? picked->sourceIndex : row;
+    const bool nesEffect =
+        picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
+    if (nesIndex < 0) return;
+    if (!nesEffect && nesIndex >= nesRomProbe_.songCount) return;
     // THE OUTPUT DRIVER THE COMBO OFFERED, whichever row offered it: the user's rule is that the Song
     // List's own choice is what a preview auditions. Read through `previewOutputDriverFor(row)` — the
     // same resolver branch 2 and branch 3 read — rather than being hard-coded, so a NES row whose combo
@@ -9275,26 +9449,19 @@ void MainWindow::previewPlaySong(int row) {
     }
     targetOptions.multisample = bankIsMultisample;
     targetOptions.highPrograms = akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs);
-    auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, row, targetOptions);
+    // AN EFFECT PREVIEWS THROUGH THE SAME IMPORTER, BANK AND TARGET RULES (docs/124 D3). Only the decode
+    // call differs; everything after it is shared, so the tab's preview is the sound opening the row plays.
+    // NOT `const`: the target's effect pass below may write the model (the S-DSP echo mapping), exactly as
+    // it does on the music path.
+    auto song = nesEffect
+                    ? akseq::codec::nes::decodeNesRomSoundEffect(romBytes_, nesIndex, targetOptions)
+                    : akseq::codec::nes::decodeNesRomSong(romBytes_, nesIndex, targetOptions);
     if (!song.ok) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
-    for (const akseq::codec::nes::NesBankVoiceSpec& spec : nesVoiceSpecs) {
-      const std::size_t slot =
-          static_cast<std::size_t>(akseq::codec::nes::nesVoiceIndexOf(spec.kind));
-      if (slot >= song.voiceAdsrFields.size() || !song.voiceAdsrFields[slot].has_value()) continue;
-      for (akseq::codec::nes::NesBankVoiceSpec& target : nesVoiceSpecs) {
-        if (akseq::codec::nes::nesVoiceIndexOf(target.kind) !=
-            akseq::codec::nes::nesVoiceIndexOf(spec.kind)) {
-          continue;
-        }
-        target.adsrFields = *song.voiceAdsrFields[slot];
-      }
-    }
-    const auto nesBank = akseq::codec::nes::buildNesBank(nesVoiceSpecs, 44100.0, 0x1000);
-    std::shared_ptr<const akseq::play::AkaoBank> bank =
-        akseq::codec::nes::buildNesBankForImport(nesBank);
+    const std::shared_ptr<const akseq::play::AkaoBank> bank =
+        nesBankForDecodedSong(nesVoiceSpecs, song);
     applyPreviewTargetEffects(song.sequence, previewTargetDriverId_);
     akseq::play::PlayerOptions options;
     options.sampleRate = previewSampleRate;
@@ -9313,23 +9480,53 @@ void MainWindow::previewPlaySong(int row) {
 
   // 2. SNES ROM mode
   if (!snesSongs_.empty()) {
-    if (row >= static_cast<int>(snesSongs_.size())) return;
-    const auto& snesEntry = snesSongs_[static_cast<std::size_t>(row)];
+    const int snesIndex = picked != nullptr ? picked->sourceIndex : row;
+    const bool snesEffect =
+        picked != nullptr && picked->kind == akseq::collection::SongKind::SoundEffect;
+    if (snesIndex < 0) return;
+    if (!snesEffect && snesIndex >= static_cast<int>(snesSongs_.size())) return;
     const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
-    if (importDriver == nullptr || importDriver->decodeRomSong == nullptr) {
+    if (importDriver == nullptr) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
     akseq::codec::snes::SnesImportOptions opts{};
     opts.reverbType = 7;
     opts.convertSwellsToExpressionFade = true;
-    auto decoded = importDriver->decodeRomSong(romBytes_, snesEntry.index, opts);
+    // AN EFFECT PREVIEWS THROUGH THE SAME DRIVER, OPTIONS AND TARGET RULES (docs/124 D3); only the decode
+    // call differs, and the effect's own index space goes back to `decodeRomSoundEffect`.
+    akseq::base::Result<akseq::codec::akao::Sequence> decoded;
+    std::string effectTitle;
+    if (snesEffect) {
+      if (importDriver->decodeRomSoundEffect == nullptr) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      decoded = importDriver->decodeRomSoundEffect(romBytes_, snesIndex, opts);
+      if (picked != nullptr) effectTitle = picked->title;
+    } else {
+      if (importDriver->decodeRomSong == nullptr) {
+        songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+        return;
+      }
+      const auto& snesEntry = snesSongs_[static_cast<std::size_t>(snesIndex)];
+      decoded = importDriver->decodeRomSong(romBytes_, snesEntry.index, opts);
+      effectTitle = snesEntry.title;
+    }
     if (!decoded.ok()) {
       songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
       return;
     }
-    SnesBankChoice bankChoice = snesBankForImport(driverId_, romBytes_, {}, snesEntry.title.c_str(),
-                                                  snesEntry.index);
+    // THE BANK: a song uses the per-song bank (the index it decodes with), an effect has no music-row
+    // position of its own, so the builder is asked for the GAME-WIDE bank (-1) - passing an effect index
+    // into a per-song slot table would read a different song's map.
+    SnesBankChoice bankChoice =
+        snesEffect
+            ? snesBankForImport(driverId_, romBytes_, {}, effectTitle.c_str(), -1)
+            : snesBankForImport(
+                  driverId_, romBytes_, {},
+                  snesSongs_[static_cast<std::size_t>(snesIndex)].title.c_str(),
+                  snesSongs_[static_cast<std::size_t>(snesIndex)].index);
     std::shared_ptr<const akseq::play::AkaoBank> bank = bankChoice.bank;
     if (bank == nullptr || bank->empty()) {
       bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
@@ -9343,6 +9540,42 @@ void MainWindow::previewPlaySong(int row) {
     // A NATIVE SNES DOCUMENT: the preview runs on the S-DSP's own eight voices.
     applyPreviewOutputTarget(options, previewTargetDriver, true);
     auto player = std::make_unique<akseq::play::Player>(decoded.value, options);
+    playback_.playSandbox(std::move(player));
+    previewPlaying_ = true;
+    if (transport_ != nullptr) transport_->setHasSong(false);
+    songListPane_->setPreviewStatus(true, uiText("songlist.preview.status.playing"));
+    if (activeSongListDialog_ != nullptr) activeSongListDialog_->setPreviewStatus(true);
+    return;
+  }
+
+  // 2b. FF7 ISO mode (docs/124 W4). The decode assembles the same flattened program the PSF fixture uses
+  //     (sequence in the 0x801d0000 slot, the disc's own INSTR tables at their measured offsets), so the
+  //     preview runs the ordinary FF7 path: `AkaoBank::find` on the image, the session's target rules, the
+  //     same sandbox Player. A disc row therefore previews exactly what opening it plays.
+  if (isIsoDiscOpen()) {
+    const int isoIndex = picked != nullptr ? picked->sourceIndex : row;
+    if (isoIndex < 0 || isoIndex >= static_cast<int>(isoScan_.songs.size())) return;
+    auto decoded = akseq::codec::psx::decodeFf7DiscSong(isoDiscPath_, isoScan_,
+                                                        static_cast<std::size_t>(isoIndex));
+    if (!decoded.ok()) {
+      songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
+      return;
+    }
+    std::shared_ptr<const akseq::play::AkaoBank> bank;
+    if (const auto found = akseq::play::AkaoBank::find(decoded.value.program.image)) {
+      bank = std::make_shared<const akseq::play::AkaoBank>(*found);
+    }
+    if (bank == nullptr || bank->empty()) {
+      bank = lockedFf7ProjectBank(flattened_, playback_, "sandbox preview");
+    }
+    applyPreviewTargetEffects(decoded.value.sequence, previewTargetDriverId_);
+    akseq::play::PlayerOptions options;
+    options.sampleRate = previewSampleRate;
+    options.bank = bank;
+    options.image = decoded.value.program.image;
+    options.loop = true;
+    applyPreviewOutputTarget(options, previewTargetDriver);
+    auto player = std::make_unique<akseq::play::Player>(decoded.value.sequence, options);
     playback_.playSandbox(std::move(player));
     previewPlaying_ = true;
     if (transport_ != nullptr) transport_->setHasSong(false);
@@ -9691,6 +9924,377 @@ void MainWindow::stopSongListPreview() {
   if (transport_ != nullptr) {
     transport_->setHasSong(hasSong());
   }
+}
+
+// =============================================================================================
+// THE MUSIC / SOUND EFFECTS TABS AND THE ISO SOURCE (docs/124, 2026-10-22)
+// =============================================================================================
+//
+// THE USER'S FIRST TWO REQUESTS ARE UI CLAIMS, so the checks below drive the WIDGETS: each surface's real
+// `QTabBar`, through its own `currentChanged` signal - the path a click fires - and then read the active
+// kind, the selected catalogue row and the list the pane/picker is actually showing. A tab strip that
+// exists but does not swap the catalogue would pass every core test in the suite and fail a user; this is
+// the check for that, in the same spirit as `clickPreviewForCheck` driving the shipped button.
+namespace {
+
+// The two fixtures the tab check opens: one NES cartridge and one Super Famicom cartridge, each with a
+// driver this build reads. Both are gitignored game images (D9), so a checkout without them reports SKIP.
+struct SongTabsCase {
+  const char* driver;
+  const char* rom;
+  bool nes;
+};
+
+[[nodiscard]] std::string tabLabelForCheck(akseq::collection::SongKind kind) {
+  return akseq::loc::tr(kind == akseq::collection::SongKind::SoundEffect
+                            ? "songlist.tab.soundeffect"
+                            : "songlist.tab.music");
+}
+
+// The single row list a surface is showing. `QListWidget` is the list in both surfaces; finding it
+// through the widget tree (instead of a private member name) keeps this check independent of the tab
+// work's internals while still scrolling the SHIPPING list.
+QListWidget* visibleSongListForCheck(QWidget* surface) {
+  if (surface == nullptr) return nullptr;
+  for (QListWidget* list : surface->findChildren<QListWidget*>()) {
+    if (list->isVisibleTo(surface)) return list;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+std::vector<std::string> MainWindow::songTabsSelfTest() {
+  std::vector<std::string> out;
+  const SongTabsCase cases[] = {
+      {"ff1", "FF123NES/Final Fantasy (USA).nes", true},
+      {"ff4", "FF4SNES/Final Fantasy IV (Japan).sfc", false},
+  };
+  int surfacesChecked = 0;
+  int fixtureCases = 0;
+
+  // ---- 0. THE DISC SOURCE FIRST, WHEN ONE IS OPEN ----
+  //
+  // ORDER MATTERS AND IS PART OF THE CHECK: the ROM cases below open cartridges, which clear the disc
+  // state (one source at a time), so a disc catalogue checked afterwards would always be the SKIP. This
+  // block therefore runs while the `--iso` disc is still the open source, and drives both surfaces the
+  // same way the cartridge cases do.
+  if (isoScan_.isFf7) {
+    const auto catalog = isoCollectionCatalog();
+    const std::string prefix = "song tabs iso";
+    bool isoOk = catalog.music.size() == isoMusicCount() &&
+                 catalog.soundEffects.size() == isoEffectCount() &&
+                 isoMusicCount() + isoEffectCount() == isoScan_.songs.size();
+    if (songListPane_ != nullptr) {
+      auto* paneTabs = songListPane_->findChild<QTabBar*>();
+      const bool tabsOk = paneTabs != nullptr && paneTabs->count() == 2;
+      paneTabs->setCurrentIndex(0);
+      QListWidget* musicList = visibleSongListForCheck(songListPane_);
+      const bool musicOk = songListPane_->activeKind() == akseq::collection::SongKind::Music &&
+                           musicList != nullptr &&
+                           musicList->count() == static_cast<int>(catalog.music.size());
+      paneTabs->setCurrentIndex(1);
+      QListWidget* effectList = visibleSongListForCheck(songListPane_);
+      const int isoEffectRows = effectList == nullptr ? -1 : effectList->count();
+      const bool effectsOk =
+          songListPane_->activeKind() == akseq::collection::SongKind::SoundEffect &&
+          effectList != nullptr &&
+          isoEffectRows == static_cast<int>(catalog.soundEffects.size());
+      const auto* effectRow = songListPane_->selectedSong();
+      const bool identityOk =
+          catalog.soundEffects.empty()
+              ? effectRow == nullptr
+              : effectRow != nullptr && effectRow->kind == akseq::collection::SongKind::SoundEffect;
+      paneTabs->setCurrentIndex(0);
+      const bool backOk = songListPane_->activeKind() == akseq::collection::SongKind::Music;
+      out.push_back(prefix + " pane: " +
+                    ((tabsOk && musicOk && effectsOk && identityOk && backOk) ? "PASS" : "FAIL") +
+                    ": tabs=" + std::to_string(paneTabs == nullptr ? -1 : paneTabs->count()) +
+                    " musicRows=" + std::to_string(musicList == nullptr ? -1 : musicList->count()) +
+                    "/" + std::to_string(catalog.music.size()) +
+                    " effectRows=" + std::to_string(isoEffectRows) +
+                    "/" + std::to_string(catalog.soundEffects.size()));
+      isoOk = isoOk && tabsOk && musicOk && effectsOk && identityOk && backOk;
+    }
+    // THE MODAL OVER THE DISC
+    SongListDialog dialog(theme_, SongListDialog::Mode::Iso, this);
+    dialog.setCatalogSongs(catalog, SongListDialog::Mode::Iso, {}, "ff7", activeIsoMusicRow_,
+                           activeIsoSfxRow_);
+    auto* dialogTabs = dialog.findChild<QTabBar*>();
+    bool dialogOk = dialogTabs != nullptr && dialogTabs->count() == 2;
+    if (dialogTabs != nullptr) {
+      dialog.show();
+      QApplication::processEvents();
+      dialogOk = dialogOk && dialogTabs->isVisible();
+      dialogTabs->setCurrentIndex(1);
+      dialogOk = dialogOk &&
+                 dialog.activeKind() == akseq::collection::SongKind::SoundEffect &&
+                 dialog.selectedRow() == dialog.soundEffectRow();
+      dialogTabs->setCurrentIndex(0);
+      dialogOk = dialogOk && dialog.activeKind() == akseq::collection::SongKind::Music;
+      dialog.hide();
+    }
+    out.push_back(prefix + " modal: " + (dialogOk ? "PASS" : "FAIL") +
+                  (dialogTabs == nullptr ? std::string(": no tab strip")
+                                         : ": " + std::to_string(dialogTabs->count()) + " tabs"));
+    isoOk = isoOk && dialogOk;
+    if (isoOk) ++surfacesChecked;
+    out.push_back(prefix + ": " + (isoOk ? "PASS" : "FAIL") + ": " +
+                  std::to_string(isoMusicCount()) + " music, " +
+                  std::to_string(isoEffectCount()) + " sound effects; scan detail: " +
+                  isoScan_.detail);
+  } else {
+    out.push_back(
+        "song tabs iso: SKIP: no FF7 disc image supplied (pass --iso <path> to exercise the disc "
+        "catalogue)");
+  }
+
+  for (const SongTabsCase& testCase : cases) {
+    if (!std::filesystem::exists(testCase.rom)) {
+      out.push_back(std::string("song tabs ") + testCase.driver + ": SKIP: missing fixture " +
+                    testCase.rom);
+      continue;
+    }
+    ++fixtureCases;
+    QString error;
+    bool loaded = false;
+    if (testCase.nes) {
+      loaded = openNesRomForCheck(testCase.rom, 0, &error, false);
+    } else {
+      loaded = openSnesRomForCheck(testCase.rom, &error);
+      if (loaded) {
+        // A SNES ROM OPEN IS NOT A SONG LOAD (the picker opens over it), and the tab check needs a
+        // loaded song so the pane leaves its empty state. SOME CATALOGUE ROWS ARE NOT SONGS THIS BUILD
+        // DECODES (FF4's first row is an empty/Silence header - docs/24), so try the first few and
+        // report which one loaded; the tab assertions do not depend on the row number.
+        bool songLoaded = false;
+        for (int song = 0; song < 4 && !songLoaded; ++song) {
+          songLoaded = openSnesSongForCheck(song, true, &error);
+        }
+        loaded = songLoaded;
+      }
+    }
+    if (!loaded) {
+      out.push_back(std::string("song tabs ") + testCase.driver + ": FAIL: could not open " +
+                    testCase.rom + " (" + error.toStdString() + ")");
+      continue;
+    }
+    // The load path refreshes the pane at the end of `refreshFromModel`; calling it again here is
+    // idempotent and makes the check independent of WHEN in the load the refresh happened (the check is
+    // about the pane's catalogue, not about the call order).
+    refreshSongListPane();
+    const akseq::collection::SongCatalog catalog =
+        testCase.nes ? nesCollectionCatalog() : snesCollectionCatalog();
+    const std::string prefix = std::string("song tabs ") + testCase.driver;
+
+    // ---- 1. THE SIDEBAR PANE ----
+    if (songListPane_ == nullptr) {
+      out.push_back(prefix + " pane: FAIL: the Songs tab pane does not exist");
+      continue;
+    }
+    auto* paneTabs = songListPane_->findChild<QTabBar*>();
+    if (paneTabs == nullptr) {
+      out.push_back(prefix + " pane: FAIL: no Music / Sound Effects tab strip");
+      continue;
+    }
+    bool ok = paneTabs->count() == 2;
+    ok = ok && paneTabs->tabText(0).toStdString() == tabLabelForCheck(akseq::collection::SongKind::Music);
+    ok = ok && paneTabs->tabText(1).toStdString() ==
+                   tabLabelForCheck(akseq::collection::SongKind::SoundEffect);
+    out.push_back(prefix + " pane tabs: " + (ok ? "PASS" : "FAIL") + ": " +
+                  std::to_string(paneTabs->count()) + " tabs, '" +
+                  paneTabs->tabText(0).toStdString() + "' / '" +
+                  paneTabs->tabText(1).toStdString() + "'");
+    if (!ok) continue;
+
+    // THE MUSIC TAB IS THE STARTING ONE, and its list is the catalogue's music vector.
+    paneTabs->setCurrentIndex(0);
+    const bool musicStart = songListPane_->activeKind() == akseq::collection::SongKind::Music;
+    QListWidget* musicList = visibleSongListForCheck(songListPane_);
+    const int musicRows = musicList == nullptr ? -1 : musicList->count();
+    out.push_back(prefix + " pane music tab: " +
+                  ((musicStart && musicRows == static_cast<int>(catalog.music.size())) ? "PASS" : "FAIL") +
+                  ": kind=" + std::string(songListPane_->activeKind() ==
+                                                  akseq::collection::SongKind::Music
+                                              ? "music"
+                                              : "sound-effect") +
+                  " listRows=" + std::to_string(musicRows) +
+                  " catalog=" + std::to_string(catalog.music.size()));
+
+    // SWITCH THROUGH THE TAB BAR ITSELF (the shipped signal), then read what the pane now shows.
+    paneTabs->setCurrentIndex(1);
+    const bool effectActive = songListPane_->activeKind() == akseq::collection::SongKind::SoundEffect;
+    QListWidget* effectList = visibleSongListForCheck(songListPane_);
+    const int effectRows = effectList == nullptr ? -1 : effectList->count();
+    const bool effectRowsOk = effectRows == static_cast<int>(catalog.soundEffects.size());
+    const auto* effectRow = songListPane_->selectedSong();
+    const bool effectIdentityOk =
+        catalog.soundEffects.empty()
+            ? effectRow == nullptr
+            : effectRow != nullptr && effectRow->kind == akseq::collection::SongKind::SoundEffect;
+    out.push_back(prefix + " pane effects tab: " +
+                  ((effectActive && effectRowsOk && effectIdentityOk) ? "PASS" : "FAIL") +
+                  ": active=" + std::string(effectActive ? "sound-effect" : "music") +
+                  " listRows=" + std::to_string(effectRows) +
+                  " catalog=" + std::to_string(catalog.soundEffects.size()) +
+                  (effectRow == nullptr ? std::string(" selected=none")
+                                        : " selected='" + effectRow->title + "'" +
+                                              " sourceIndex=" +
+                                              std::to_string(effectRow->sourceIndex)));
+
+    // THE TAB SWITCH REMEMBERS THE MUSIC TAB'S ROW, and switching back restores it (the per-tab
+    // selection requirement, docs/124 W1).
+    const int rememberedMusic = songListPane_->musicRow();
+    paneTabs->setCurrentIndex(0);
+    const bool backToMusic = songListPane_->activeKind() == akseq::collection::SongKind::Music;
+    out.push_back(prefix + " pane tab round trip: " +
+                  ((backToMusic && songListPane_->musicRow() == rememberedMusic) ? "PASS" : "FAIL") +
+                  ": kind=" + std::string(backToMusic ? "music" : "sound-effect") +
+                  " musicRow=" + std::to_string(songListPane_->musicRow()) +
+                  " remembered=" + std::to_string(rememberedMusic));
+
+    // ---- 2. THE OPEN MODAL (a fresh widget, not exec'd: the check reads its state) ----
+    SongListDialog dialog(theme_, testCase.nes ? SongListDialog::Mode::Nes : SongListDialog::Mode::Rom,
+                          this);
+    dialog.setCatalogSongs(catalog,
+                           testCase.nes ? SongListDialog::Mode::Nes : SongListDialog::Mode::Rom,
+                           romInfo_, driverId_, -1, -1);
+    auto* dialogTabs = dialog.findChild<QTabBar*>();
+    bool dialogOk = dialogTabs != nullptr && dialogTabs->count() == 2;
+    if (dialogTabs != nullptr) {
+      // VISIBILITY IS HALF THE CLAIM. A tab strip that exists but is hidden fails the user even if its
+      // rows are right, so the check SHOWS the dialog and reads the strip: in a folder list it must be
+      // hidden, in a cartridge list it must be shown.
+      dialog.show();
+      QApplication::processEvents();
+      dialogOk = dialogOk && dialogTabs->isVisible();
+      dialogTabs->setCurrentIndex(1);
+      dialogOk = dialogOk &&
+                 dialog.activeKind() == akseq::collection::SongKind::SoundEffect &&
+                 dialog.selectedRow() == dialog.soundEffectRow();
+      dialogTabs->setCurrentIndex(0);
+      dialogOk = dialogOk && dialog.activeKind() == akseq::collection::SongKind::Music;
+      dialog.hide();
+    }
+    out.push_back(prefix + " modal tabs: " + (dialogOk ? "PASS" : "FAIL") +
+                  (dialogTabs == nullptr ? std::string(": no tab strip")
+                                         : ": " + std::to_string(dialogTabs->count()) + " tabs"));
+    if (ok && dialogOk) ++surfacesChecked;
+  }
+
+  // ---- 3. A FOLDER COLLECTION HAS NO TAB STRIP (docs/124 D1) ----
+  {
+    SongListDialog folderDialog(theme_, SongListDialog::Mode::Folder, this);
+    folderDialog.setFolderSongs({}, -1);
+    folderDialog.show();
+    QApplication::processEvents();
+    const auto* folderTabs = folderDialog.findChild<QTabBar*>();
+    // NON-VACUOUS: the strip exists in the widget tree for every mode (it is one construction), so
+    // "findChild returned null" is not the claim. The claim is that a FOLDER list HIDES it while a
+    // cartridge list SHOWS it - the tab strip was added visible above, so this comparison fails if the
+    // folder branch stops hiding it.
+    const bool hidden = folderTabs == nullptr || !folderTabs->isVisible();
+    out.push_back(std::string("song tabs folder: ") + (hidden ? "PASS" : "FAIL") +
+                  ": tab strip " + (folderTabs == nullptr ? "absent" : (hidden ? "hidden" : "visible")));
+    folderDialog.hide();
+  }
+
+  // ---- 4. (the ISO source is checked FIRST, above, because the ROM cases clear it) ----
+
+  if (fixtureCases == 0 && !isoScan_.isFf7) {
+    out.push_back("song tabs: SKIP: the NES and SNES ROM fixtures are absent");
+  } else {
+    out.push_back(std::string("song tabs: ") +
+                  (surfacesChecked > 0 ? "PASS: " + std::to_string(surfacesChecked) +
+                                             " cartridges/catalogues driven through both surfaces"
+                                       : std::string("FAIL: no surface passed")));
+  }
+  return out;
+}
+
+bool MainWindow::openIsoDiscForCheck(const std::filesystem::path& discPath, QString* error) {
+  if (!std::filesystem::exists(discPath)) {
+    if (error != nullptr) *error = QStringLiteral("disc image not found");
+    return false;
+  }
+  const bool wasSuppressed = suppressModals_;
+  setSuppressModals(true);  // the check opens a row itself; a modal would block the run
+  openIsoDisc(discPath);
+  setSuppressModals(wasSuppressed);
+  if (!isoScan_.isFf7) {
+    if (error != nullptr) *error = QStringLiteral("the disc was not identified as a playable FF7 image");
+    return false;
+  }
+  return true;
+}
+
+bool MainWindow::openIsoRowForCheck(akseq::collection::SongKind kind, int row, QString* error) {
+  const auto catalog = isoCollectionCatalog();
+  const auto& rows = catalog.rows(kind);
+  if (row < 0 || row >= static_cast<int>(rows.size())) {
+    if (error != nullptr) {
+      *error = QStringLiteral("%1 row %2 is out of range (%3 rows) - run --iso and read the listing")
+                   .arg(kind == akseq::collection::SongKind::SoundEffect ? "sound effect" : "music")
+                   .arg(row)
+                   .arg(rows.size());
+    }
+    return false;
+  }
+  return openIsoSong(kind, rows[static_cast<std::size_t>(row)].sourceIndex, error);
+}
+
+std::size_t MainWindow::isoMusicCount() const {
+  std::size_t count = 0;
+  for (const auto& song : isoScan_.songs) {
+    if (song.row.kind != akseq::collection::SongKind::SoundEffect) ++count;
+  }
+  return count;
+}
+
+std::size_t MainWindow::isoEffectCount() const {
+  std::size_t count = 0;
+  for (const auto& song : isoScan_.songs) {
+    if (song.row.kind == akseq::collection::SongKind::SoundEffect) ++count;
+  }
+  return count;
+}
+
+int MainWindow::snesSoundEffectCount() const {
+  if (snesSongs_.empty()) return -1;
+  const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+  if (importDriver == nullptr || importDriver->listSoundEffects == nullptr) return 0;
+  return static_cast<int>(importDriver->listSoundEffects(romBytes_).size());
+}
+
+// THE CARTRIDGE EFFECT ROWS BY THE ROW THE USER SEES (docs/124). A tab row and the family's own effect
+// index are different spaces - FF4's first row carries index 1 - so the CLI must resolve through the
+// catalogue exactly as a click does, not hand its N to the decoder.
+bool MainWindow::openNesSoundEffectForCheck(int effectRow, QString* error) {
+  const auto catalog = nesCollectionCatalog();
+  if (effectRow < 0 || effectRow >= static_cast<int>(catalog.soundEffects.size())) {
+    if (error != nullptr) {
+      *error = QStringLiteral("NES sound effect row %1 is out of range (%2 rows)")
+                   .arg(effectRow)
+                   .arg(catalog.soundEffects.size());
+    }
+    return false;
+  }
+  return openNesSoundEffect(catalog.soundEffects[static_cast<std::size_t>(effectRow)].sourceIndex,
+                            error);
+}
+
+bool MainWindow::openSnesSoundEffectForCheck(int effectRow, QString* error) {
+  const auto catalog = snesCollectionCatalog();
+  if (effectRow < 0 || effectRow >= static_cast<int>(catalog.soundEffects.size())) {
+    if (error != nullptr) {
+      *error = QStringLiteral("SNES sound effect row %1 is out of range (%2 rows)")
+                   .arg(effectRow)
+                   .arg(catalog.soundEffects.size());
+    }
+    return false;
+  }
+  return openSnesSoundEffect(catalog.soundEffects[static_cast<std::size_t>(effectRow)].sourceIndex,
+                             error);
 }
 
 std::vector<std::string> MainWindow::songListPreviewSelfTest() {
@@ -10613,8 +11217,24 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   }
   if (which == QLatin1String("songlistpane")) {
     auto* pane = new SongListPane(theme_, nullptr);
-    const auto paths = folderSongPaths();
-    pane->setFolderSongs(paths, 0);
+    // THE TABBED COLLECTION WHEN A ROM/DISC IS OPEN (docs/124): a photograph of the pane has to show the
+    // Music / Sound Effects strip the user sees after opening a source, so the check builds the same
+    // catalogue the shipped refresh hands it. Folder mode keeps its single list.
+    if (isIsoDiscOpen()) {
+      pane->setCatalogSongs(isoCollectionCatalog(), SongListPane::Mode::Iso, {}, "ff7",
+                            activeIsoMusicRow_, activeIsoMusicRow_, activeIsoSfxRow_, activeIsoSfxRow_);
+    } else if (isNesRomOpen()) {
+      pane->setCatalogSongs(nesCollectionCatalog(), SongListPane::Mode::Nes, {}, driverId_,
+                            activeNesSongIndex_, activeNesSongIndex_, activeNesSfxRow_,
+                            activeNesSfxRow_);
+    } else if (!snesSongs_.empty()) {
+      pane->setCatalogSongs(snesCollectionCatalog(), SongListPane::Mode::Rom, romInfo_, driverId_,
+                            activeSnesSongIndex_, activeSnesSongIndex_, activeSnesSfxRow_,
+                            activeSnesSfxRow_);
+    } else {
+      const auto paths = folderSongPaths();
+      pane->setFolderSongs(paths, 0);
+    }
     return pane;
   }
   if (which == QLatin1String("preferences")) {
@@ -10659,14 +11279,21 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
                                  static_cast<long long>(target.budget.aramBytes), this);
   }
   if (which == QLatin1String("songlist")) {
+    // THE DISC'S CATALOGUE FIRST (docs/124 W4): with a disc open, the picker is the tabbed modal over the
+    // scan's own rows, which is the state a user selecting "Open ISO" reaches.
+    if (isIsoDiscOpen()) {
+      auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::Iso, this);
+      dialog->setCatalogSongs(isoCollectionCatalog(), SongListDialog::Mode::Iso, {}, "ff7",
+                              activeIsoMusicRow_, activeIsoSfxRow_);
+      return dialog;
+    }
     // NES MODE when the session's ROM is one of the three NES games: its rows are the ROM-order names
-    // from docs/41, which is what a picker over a card can label a song with.
+    // from docs/41, which is what a picker over a card can label a song with. The tabbed catalogue
+    // (docs/124) carries both lists, so the screenshot can also show the Sound Effects tab.
     if (nesRomProbe_.game != akseq::codec::nes::NesGame::Unknown && nesRomProbe_.songCount > 0) {
       auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::Nes, this);
-      std::vector<std::string> titles;
-      titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
-      for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
-      dialog->setNesSongs(titles, driverId_, activeNesSongIndex_);
+      dialog->setCatalogSongs(nesCollectionCatalog(), SongListDialog::Mode::Nes, {}, driverId_,
+                              activeNesSongIndex_, activeNesSfxRow_);
       return dialog;
     }
     // THE SONG-LIST MODAL, fed from the session's own source: the ROM's songs when one is open, the
@@ -10676,7 +11303,8 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     auto* dialog = new SongListDialog(
         theme_, romOpen ? SongListDialog::Mode::Rom : SongListDialog::Mode::Folder, this);
     if (romOpen) {
-      dialog->setRomSongs(snesSongs_, romInfo_, driverId_, activeSnesSongIndex_);
+      dialog->setCatalogSongs(snesCollectionCatalog(), SongListDialog::Mode::Rom, romInfo_, driverId_,
+                              activeSnesSongIndex_, activeSnesSfxRow_);
     } else {
       const std::vector<std::filesystem::path> paths = folderSongPaths();
       int current = -1;
@@ -11468,6 +12096,20 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   }
   romBytes_ = std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
   romPath_ = romPath;
+  // A SOURCE SWITCH CLEARS THE OTHER COLLECTIONS (docs/124). The Song Lists are chosen by source, and
+  // `isNesRomOpen()`/`isIsoDiscOpen()` are tested before the SNES list; left standing, the OLD source's
+  // catalogue answered for the new one - measured by `--selftest-song-tabs`: an FF4 ROM showed the FF1
+  // cartridge's 24 songs and 9 effects because the NES probe was still set. The ISO state clears for the
+  // same reason.
+  nesRomProbe_ = {};
+  activeNesSongIndex_ = -1;
+  activeNesSfxRow_ = -1;
+  isoScan_ = {};
+  isoDiscPath_.clear();
+  activeIsoMusicRow_ = -1;
+  activeIsoSfxRow_ = -1;
+  activeSnesSongIndex_ = -1;
+  activeSnesSfxRow_ = -1;
   // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
   setLoadedDocument(romBytes_, QString::fromStdString(romPath.filename().string()), "snes-rom");
   hexSequenceMatchesImage_ = false;
@@ -11660,8 +12302,17 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   hexSequenceMatchesImage_ = false;
   romInfo_ = {};
   snesSongs_.clear();
-  activeSnesSongIndex_ = 0;
+  activeSnesSongIndex_ = -1;
+  activeSnesSfxRow_ = -1;
+  // AND THE DISC (docs/124): a source switch must not leave the previous source's catalogue answering
+  // for this one (see the matching note in `openRom`).
+  isoScan_ = {};
+  isoDiscPath_.clear();
+  activeIsoMusicRow_ = -1;
+  activeIsoSfxRow_ = -1;
   nesRomProbe_ = probe;
+  activeNesSongIndex_ = 0;
+  activeNesSfxRow_ = -1;
   driverId_ = akseq::codec::nes::nesGameId(probe.game);
 
   const auto* driver = akseq::config::driverById(driverId_);
@@ -11680,6 +12331,163 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
     QString error;
     openNesSong(0, &error, false);
   }
+}
+
+// =============================================================================================
+// FF7 ON A DISC IMAGE (docs/124 W4, 2026-10-22)
+// =============================================================================================
+//
+// THE USER'S SCOPE: "add for detecing and extracting music from ISOs. Start with FF7's ISO and we will work
+// on FF8 and 9 later ... Once FF7's ISO is supported, please add sound effect detection."
+//
+// TWO STEPS, like every other ROM source. `openIsoDisc` reads the image and raises the picker WITHOUT
+// touching the loaded document; `openIsoSong` decodes the accepted row and loads it through the ordinary
+// FF7 document path. A disc row is therefore not a new kind of song: the decode assembles the same
+// flattened program the PSF fixture plays from (sequence in the 0x801d0000 slot, the disc's own INSTR
+// tables at their measured offsets), and everything after that - `AkaoBank::find`, the Player, the
+// editors, the hex view - sees an ordinary FF7 program image.
+void MainWindow::openIsoDisc(const std::filesystem::path& discPath) {
+  if (playback_.isPlaying()) {
+    playback_.pause();
+    transport_->setPlaying(false);
+  }
+  statusBar()->showMessage(uiText("status.iso.scanning",
+                                 {{"file", discPath.filename().string()}}));
+  auto scanned = akseq::codec::psx::scanFf7Disc(discPath);
+  if (!scanned.ok()) {
+    // A NAMED REFUSAL, not an empty list: this build's ISO support is FF7 only (the user's scope), and a
+    // malformed or foreign image has to say which it was.
+    statusBar()->showMessage(
+        uiText("status.iso.unsupported",
+               {{"detail", std::string(akseq::base::codeName(scanned.error.code)) + ": " +
+                              scanned.error.detail}}));
+    return;
+  }
+
+  isoScan_ = std::move(scanned.value);
+  isoDiscPath_ = discPath;
+  // THE COLLECTIONS ARE MUTUALLY EXCLUSIVE. A cartridge in `romBytes_` or a SNES song table left over from
+  // the previous open must not answer for this disc's rows; the same clearing `openNesRom`/`openRom` do.
+  romBytes_.clear();
+  romPath_.clear();
+  snesSongs_.clear();
+  romInfo_ = {};
+  nesRomProbe_ = {};
+  activeNesSongIndex_ = -1;
+  activeNesSfxRow_ = -1;
+  activeSnesSongIndex_ = -1;
+  activeSnesSfxRow_ = -1;
+  activeIsoMusicRow_ = -1;
+  activeIsoSfxRow_ = -1;
+  driverId_ = "ff7";
+
+  std::size_t musicCount = 0;
+  std::size_t effectCount = 0;
+  int firstMusic = -1;
+  for (std::size_t i = 0; i < isoScan_.songs.size(); ++i) {
+    if (isoScan_.songs[i].row.kind == akseq::collection::SongKind::SoundEffect) {
+      ++effectCount;
+    } else {
+      if (firstMusic < 0) firstMusic = static_cast<int>(i);
+      ++musicCount;
+    }
+  }
+  const std::string discName =
+      isoScan_.volumeLabel.empty() ? std::string("Final Fantasy VII") : isoScan_.volumeLabel;
+  statusBar()->showMessage(uiText("status.iso.loaded",
+                                  {{"title", discName},
+                                   {"songs", std::to_string(musicCount)},
+                                   {"effects", std::to_string(effectCount)},
+                                   {"file", discPath.filename().string()}}),
+                           8000);
+
+  // THE PICKER, exactly as the Nintendo sources raise theirs. The tabbed modal's ISO mode lands with the
+  // modal's own tab work (docs/124 W1); the state above is complete, so wiring the call is one line there.
+  if (!suppressModals_) {
+    showSongListDialog(SongListDialog::Mode::Iso);
+  } else if (firstMusic >= 0) {
+    // A HEADLESS RUN CANNOT PICK A ROW. Opening the first music row is the honest default: the same rule
+    // `openNesRom` applies under `setSuppressModals`.
+    QString error;
+    if (!openIsoSong(akseq::collection::SongKind::Music, firstMusic, &error) && !error.isEmpty()) {
+      statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+    }
+  }
+}
+
+bool MainWindow::openIsoSong(akseq::collection::SongKind kind, int sourceIndex, QString* error) {
+  if (!isIsoDiscOpen()) {
+    if (error != nullptr) *error = QStringLiteral("no FF7 disc image is open");
+    return false;
+  }
+  if (sourceIndex < 0 || sourceIndex >= static_cast<int>(isoScan_.songs.size())) {
+    if (error != nullptr) *error = QStringLiteral("disc song index out of range");
+    return false;
+  }
+  auto decoded = akseq::codec::psx::decodeFf7DiscSong(isoDiscPath_, isoScan_,
+                                                      static_cast<std::size_t>(sourceIndex));
+  if (!decoded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("disc decode: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
+                        QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+
+  // THE ORDINARY FF7 DOCUMENT PATH FROM HERE (docs/124 D4): the assembled image is `flattened_`, the
+  // decode's model is the document, and the deliverable is indistinguishable from a PSF-opened song to
+  // every pane. `hexSequenceMatchesImage_` is true because `decodeAt` ran on this image itself, so each
+  // event's offset indexes the bytes the hex pane shows.
+  seq_ = std::move(decoded.value.sequence);
+  flattened_ = std::move(decoded.value.program.image);
+  driverId_ = "ff7";
+  if (auto sourceBank = akseq::play::AkaoBank::find(flattened_)) {
+    loadedSourceBank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*sourceBank));
+  } else {
+    loadedSourceBank_.reset();
+  }
+  hexSequenceMatchesImage_ = true;
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(QString::fromStdString(isoDiscPath_.stem().string()))
+                  .arg(QString::fromStdString(decoded.value.song.row.title));
+  songDisplayTitle_ = decoded.value.song.row.title;
+  loadedPlaybackSeconds_ = 0.0;
+  loadedFadeSeconds_ = 0.0;
+
+  // THE "[Active]" MARKER BELONGS TO THE LOADED ROW'S OWN TAB. The catalogue's rows are per-kind lists
+  // built from the scan, so the marker stores the row's POSITION within its tab (what the list shows), not
+  // the scan entry index.
+  int localRow = 0;
+  for (std::size_t i = 0; i < isoScan_.songs.size(); ++i) {
+    const bool sameKind = isoScan_.songs[i].row.kind == kind;
+    if (static_cast<int>(i) == sourceIndex) {
+      if (kind == akseq::collection::SongKind::SoundEffect) {
+        activeIsoSfxRow_ = sameKind ? localRow : -1;
+        activeIsoMusicRow_ = -1;
+      } else {
+        activeIsoMusicRow_ = sameKind ? localRow : -1;
+        activeIsoSfxRow_ = -1;
+      }
+      break;
+    }
+    if (sameKind) ++localRow;
+  }
+
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+  std::string playError;
+  // The bank is the disc's own INSTR tables, already inside `flattened_`; `Playback::load` finds it the
+  // same way it finds a PSF song's bank, so no override is passed.
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, {}, std::string())) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  refreshFromModel();
+  return true;
 }
 
 bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
@@ -12715,8 +13523,10 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
     return false;
   }
 
-  // ONE ROM IS OPEN AT A TIME: a NES image clears the SNES side (and `openRom` clears this one), so
-  // the ROM-mode song list can never draw one game's rows over another game's bytes.
+  // ONE ROM IS OPEN AT A TIME: a NES image clears the SNES side and the DISC side (the real `openNesRom`
+  // does the same, and this check-only entry point must not leave a stale catalogue behind: measured
+  // 2026-10-22, with `--iso <disc> --selftest-song-tabs` the FF1 case kept the disc's 6 music rows and 4
+  // effects because `isoScan_` was never cleared here).
   romBytes_ = bytes;
   romPath_ = romPath;
   // The cartridge the user opened, for the hex viewer's ROM row (docs/89).
@@ -12724,8 +13534,15 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   hexSequenceMatchesImage_ = false;
   romInfo_ = {};
   snesSongs_.clear();
-  activeSnesSongIndex_ = 0;
+  activeSnesSongIndex_ = -1;
+  activeSnesSfxRow_ = -1;
+  isoScan_ = {};
+  isoDiscPath_.clear();
+  activeIsoMusicRow_ = -1;
+  activeIsoSfxRow_ = -1;
   nesRomProbe_ = probe;
+  activeNesSongIndex_ = 0;
+  activeNesSfxRow_ = -1;
   nesSequence_ = {};
   driverId_ = akseq::codec::nes::nesGameId(probe.game);
   return openNesSong(songIndex, error, askAboutMapping);
@@ -12979,27 +13796,11 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   // 2A03 noise codes on both taps, the recorded kick — nes_bank.h documents each), and its articulation
   // indices 0..38 are stable whether or not the octave copies follow it.
   //
-  // THE SOURCE'S OWN ENVELOPES BECOME ARTICULATION ADSRs. FF3's noise channel is shaped by the driver's
-  // stepped ASR envelope, and the user's instruction is that the fadeout belongs in the ADSR rather than
-  // in a run of sequence fade-outs. The import has already fitted it to the driver's curve
-  // (`decodeNesRomSong` -> `adsrForFf3Envelope`); this hands it to the voice it belongs to — including the
-  // higher-rooted copies of that voice, because a copy IS the same instrument one octave up. Every other
-  // voice keeps the neutral full-sustain default, because their volume is the sequence's business.
-  for (const akseq::codec::nes::NesBankVoiceSpec& spec : nesVoiceSpecs) {
-    const std::size_t slot =
-        static_cast<std::size_t>(akseq::codec::nes::nesVoiceIndexOf(spec.kind));
-    if (slot >= song.voiceAdsrFields.size() || !song.voiceAdsrFields[slot].has_value()) continue;
-    for (akseq::codec::nes::NesBankVoiceSpec& target : nesVoiceSpecs) {
-      if (akseq::codec::nes::nesVoiceIndexOf(target.kind) !=
-          akseq::codec::nes::nesVoiceIndexOf(spec.kind)) {
-        continue;
-      }
-      target.adsrFields = *song.voiceAdsrFields[slot];
-    }
-  }
-  const auto nesBank = akseq::codec::nes::buildNesBank(nesVoiceSpecs, 44100.0, 0x1000);
-  std::shared_ptr<const akseq::play::AkaoBank> bank =
-      akseq::codec::nes::buildNesBankForImport(nesBank);
+  // THE BANK'S CONSTRUCTION IS A HELPER (docs/124 W2) because the sound-effect path needs the identical
+  // one: the source's fitted envelopes become the articulation ADSRs, then the synthesized 2A03 bank is
+  // built. `nesBankForDecodedSong` owns that, so a song and an effect from the same source cannot sound
+  // different for the same reason.
+  std::shared_ptr<const akseq::play::AkaoBank> bank = nesBankForDecodedSong(nesVoiceSpecs, song);
 
   // THE FF7 IMAGE STILL HAS TO EXIST. The NES bank replaces the SAMPLES, not the session: the
   // player and the panes read the FF7 image for everything else, and `openSnesSong` makes the same
@@ -13037,6 +13838,119 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
                   currentDriver.c_str());
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, loadBank, bankLabel)) {
+    if (error != nullptr) *error = QString::fromStdString(playError);
+    return false;
+  }
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  refreshFromModel();
+  return true;
+}
+
+// =============================================================================================
+// THE NES BANK FOR A DECODED SONG OR EFFECT (docs/124 W2)
+// =============================================================================================
+//
+// THE SOURCE'S OWN ENVELOPES BECOME ARTICULATION ADSRs. FF3's noise channel is shaped by the driver's
+// stepped ASR envelope, and the user's instruction is that the fadeout belongs in the ADSR rather than in a
+// run of sequence fade-outs. The import has already fitted it to the driver's curve
+// (`decodeNesRomSong`/`decodeNesRomSoundEffect` -> `adsrForFf3Envelope`); this hands it to the voice it
+// belongs to - including the higher-rooted copies of that voice, because a copy IS the same instrument one
+// octave up. Every other voice keeps the neutral full-sustain default, because their volume is the
+// sequence's business.
+//
+// WHY IT IS A HELPER AND NOT A BLOCK IN `openNesSong`. The sound-effect import plays through the same
+// synthesized 2A03 bank, and a second copy of this loop is exactly how the two paths would come to disagree
+// about a channel's envelope. The caller owns the voice specs (they were built BEFORE the decode, because
+// the high-note fan-out is baked from the same list); this mutates their ADSR fields and builds the bank.
+std::shared_ptr<const akseq::play::AkaoBank> MainWindow::nesBankForDecodedSong(
+    std::vector<akseq::codec::nes::NesBankVoiceSpec>& voiceSpecs,
+    const akseq::codec::nes::NesRomSong& song) const {
+  for (const akseq::codec::nes::NesBankVoiceSpec& spec : voiceSpecs) {
+    const std::size_t slot =
+        static_cast<std::size_t>(akseq::codec::nes::nesVoiceIndexOf(spec.kind));
+    if (slot >= song.voiceAdsrFields.size() || !song.voiceAdsrFields[slot].has_value()) continue;
+    for (akseq::codec::nes::NesBankVoiceSpec& target : voiceSpecs) {
+      if (akseq::codec::nes::nesVoiceIndexOf(target.kind) !=
+          akseq::codec::nes::nesVoiceIndexOf(spec.kind)) {
+        continue;
+      }
+      target.adsrFields = *song.voiceAdsrFields[slot];
+    }
+  }
+  const auto nesBank = akseq::codec::nes::buildNesBank(voiceSpecs, 44100.0, 0x1000);
+  return akseq::codec::nes::buildNesBankForImport(nesBank);
+}
+
+// ---- A NES SOUND EFFECT, OPENED LIKE A SONG (docs/124 D3) ---------------------------------------
+//
+// The user, 2026-10-22: "Sound effects should be openable in the sequencer and treated the same way as a
+// music sequence." After `decodeNesRomSoundEffect` this is the SAME tail `openNesSong` runs - the same
+// synthesized bank, the same output-target rule, the same `Playback::load`, the same undo reset and model
+// refresh - so the editor cannot tell the two apart.
+//
+// NO MAPPING MODAL, DELIBERATELY. Opening an effect is an audition of a chip sound, and asking the
+// instrument-mapping question per one-shot would make the Effects tab unusable; the faithful 2A03 bank is
+// also the right answer for it (the effect IS the chip's own sound). Opening a SONG still asks when the
+// running driver offers a mapping table.
+bool MainWindow::openNesSoundEffect(int sfxIndex, QString* error) {
+  if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
+    if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
+    return false;
+  }
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
+    if (!std::filesystem::exists(defaultPsf)) defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    if (std::filesystem::exists(defaultPsf)) {
+      auto chain = akseq::psf::loadChain(defaultPsf);
+      if (chain.ok()) {
+        auto program = akseq::psf::flatten(chain.value);
+        if (program.ok()) flattened_ = program.value.image;
+      }
+    }
+  }
+
+  // THE SAME OPTION PREPARATION THE MUSIC PATH RUNS, minus the modal: the per-driver reverb defaults and
+  // the high-note fan-out. The effects play through the same bank, so the same rules apply.
+  akseq::codec::nes::NesTargetOptions targetOptions{};
+  {
+    const akseq::codec::nes::NesImportDefaults importDefaults =
+        akseq::codec::nes::nesImportDefaultsFor(runningDriver().id);
+    targetOptions.reverbType = importDefaults.reverbType;
+    targetOptions.reverbOnAllTracks = importDefaults.reverbOnAllTracks;
+  }
+  const bool bankIsMultisample = akseq::codec::nes::nesBankIsMultisample();
+  std::vector<akseq::codec::nes::NesBankVoiceSpec> nesVoiceSpecs =
+      akseq::codec::nes::nesImportVoiceSpecs();
+  if (!bankIsMultisample) akseq::codec::nes::appendNesHighVoiceCopies(nesVoiceSpecs);
+  targetOptions.multisample = bankIsMultisample;
+  targetOptions.highPrograms = akseq::codec::nes::nesHighProgramsForSpecs(nesVoiceSpecs);
+
+  const auto sfx = akseq::codec::nes::decodeNesRomSoundEffect(romBytes_, sfxIndex, targetOptions);
+  if (!sfx.ok) {
+    if (error != nullptr) *error = QString::fromStdString(sfx.error);
+    return false;
+  }
+  // THE MARKERS: the effect is the loaded row, and the music marker clears. The local row equals
+  // `sourceIndex` for the NES catalogue (its effects vector is built in the detect vector's order).
+  activeNesSfxRow_ = sfxIndex;
+  activeNesSongIndex_ = -1;
+  driverId_ = akseq::codec::nes::nesGameId(sfx.game);
+  nesSequence_ = sfx.sequence;
+
+  const std::shared_ptr<const akseq::play::AkaoBank> bank =
+      nesBankForDecodedSong(nesVoiceSpecs, sfx);
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+
+  std::string playError;
+  seq_ = sfx.sequence;
+  char bankLabel[128];
+  std::snprintf(bankLabel, sizeof(bankLabel), "NES 2A03 bank (%zu synthesized voice%s, sound effect)",
+                bank->articulationCount(), bank->articulationCount() == 1 ? "" : "s");
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
     if (error != nullptr) *error = QString::fromStdString(playError);
     return false;
   }
@@ -13113,12 +14027,16 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     }
     dialog.setFolderSongs(folderPaths, current);
   } else if (mode == SongListDialog::Mode::Nes) {
-    std::vector<std::string> titles;
-    titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
-    for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
-    dialog.setNesSongs(titles, driverId_, activeNesSongIndex_);
+    // THE TABBED COLLECTION (docs/124 D1/D2). The catalogue carries both tabs; the two seeds are the
+    // loaded song's row in each (the marker) so opening the picker over a session starts where it is.
+    dialog.setCatalogSongs(nesCollectionCatalog(), SongListDialog::Mode::Nes, {}, driverId_,
+                           activeNesSongIndex_, activeNesSfxRow_);
+  } else if (mode == SongListDialog::Mode::Iso) {
+    dialog.setCatalogSongs(isoCollectionCatalog(), SongListDialog::Mode::Iso, {}, "ff7",
+                           activeIsoMusicRow_, activeIsoSfxRow_);
   } else {
-    dialog.setRomSongs(snesSongs_, romInfo_, driverId_, activeSnesSongIndex_);
+    dialog.setCatalogSongs(snesCollectionCatalog(), SongListDialog::Mode::Rom, romInfo_, driverId_,
+                           activeSnesSongIndex_, activeSnesSfxRow_);
   }
 
   const int dialogRes = dialog.exec();
@@ -13127,6 +14045,10 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   if (dialogRes != QDialog::Accepted) return false;
   const int row = dialog.selectedRow();
   if (row < 0) return false;
+  // THE ACCEPTED ROW'S OWN KIND AND FAMILY HANDLE (docs/124 D3). A row number alone no longer identifies
+  // a song: the same number exists in both tabs, so the catalogue row is what the load reads. A null row
+  // can only happen in folder mode, which is the path-indexed fallback below.
+  const akseq::collection::CatalogSong* accepted = dialog.selectedSong();
 
   // THE OUTPUT-DRIVER CHOICE IS AN INSTRUCTION ONLY WHEN THE USER MADE IT. The combo also carries a
   // per-song SUGGESTION (docs/86); a load that treated the untouched default as explicit would override the
@@ -13135,8 +14057,11 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   if (dialog.outputDriverChosenByUser()) pendingOutputDriverId_ = dialog.selectedOutputDriverId();
 
   if (mode == SongListDialog::Mode::Nes) {
+    const bool effect = accepted != nullptr && accepted->kind == akseq::collection::SongKind::SoundEffect;
+    const int index = accepted != nullptr ? accepted->sourceIndex : row;
     QString error;
-    if (!openNesSong(row, &error)) {
+    const bool ok = effect ? openNesSoundEffect(index, &error) : openNesSong(index, &error);
+    if (!ok) {
       if (!error.isEmpty()) {
         statusBar()->showMessage(
             uiText("status.load.failed", {{"detail", error.toStdString()}}));
@@ -13146,10 +14071,25 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     return true;
   }
   if (mode == SongListDialog::Mode::Rom) {
+    const bool effect = accepted != nullptr && accepted->kind == akseq::collection::SongKind::SoundEffect;
+    const int index = accepted != nullptr ? accepted->sourceIndex : row;
     QString error;
-    if (!openSnesSong(row, &error)) {
+    const bool ok = effect ? openSnesSoundEffect(index, &error) : openSnesSong(index, &error);
+    if (!ok) {
       // AN EMPTY ERROR IS A CANCEL, NOT A FAILURE (the io convention `reportIoResult` documents): the user
       // closed the mapping dialog without choosing, so there is nothing to report and nothing to load.
+      if (!error.isEmpty()) {
+        statusBar()->showMessage(
+            uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
+      return false;
+    }
+    return true;
+  }
+  if (mode == SongListDialog::Mode::Iso) {
+    QString error;
+    if (accepted == nullptr ||
+        !openIsoSong(accepted->kind, accepted->sourceIndex, &error)) {
       if (!error.isEmpty()) {
         statusBar()->showMessage(
             uiText("status.load.failed", {{"detail", error.toStdString()}}));
@@ -13958,6 +14898,88 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   refreshEditActions();
   resetReverbPlaybackState();
 
+  refreshFromModel();
+  return true;
+}
+
+// ---- A SNES SOUND EFFECT, OPENED LIKE A SONG (docs/124 D3) --------------------------------------
+//
+// The user, 2026-10-22: "Sound effects should be openable in the sequencer and treated the same way as a
+// music sequence." The driver's `decodeRomSoundEffect` returns the SAME model `decodeRomSong` does, and the
+// tail here is the music path's load step: the source game's bank, the output-target rule, `Playback::load`,
+// the undo reset and the model refresh. What is deliberately absent is the instrument-mapping modal: an
+// effect is a chip/sample one-shot, and asking the mapping question per row would make the Effects tab
+// unusable. The source game's own bank is the faithful answer for a music song too - the modal only exists
+// for a CROSS-system conversion, which opening a one-shot is not.
+bool MainWindow::openSnesSoundEffect(int sfxIndex, QString* error) {
+  const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+  if (importDriver == nullptr || importDriver->decodeRomSoundEffect == nullptr) {
+    if (error != nullptr) *error = QStringLiteral("this ROM's driver has no sound-effect reader");
+    return false;
+  }
+  akseq::codec::snes::SnesImportOptions opts{};
+  opts.reverbType = 7;
+  opts.convertSwellsToExpressionFade = true;
+  auto decoded = importDriver->decodeRomSoundEffect(romBytes_, sfxIndex, opts);
+  if (!decoded.ok()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("SNES sound-effect decode: %1: %2")
+                   .arg(QString::fromStdString(akseq::base::codeName(decoded.error.code)),
+                        QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+
+  // THE TITLE IS THE ROW'S, for the window/status. The effect's index space is the driver's SFX index
+  // space, not a music song index, so the list is walked rather than indexing `snesSongs_`.
+  std::string effectTitle;
+  if (importDriver->listSoundEffects != nullptr) {
+    for (const auto& effect : importDriver->listSoundEffects(romBytes_)) {
+      if (effect.index == sfxIndex) {
+        effectTitle = effect.title;
+        break;
+      }
+    }
+  }
+  if (effectTitle.empty()) effectTitle = "Sound Effect " + std::to_string(sfxIndex);
+
+  // THE BANK: the game's own sample set. `romSongIndex` is left at -1 because an effect is not the ROM's
+  // Nth song - the per-song slot map is a music-row concept and passing an effect index into it would
+  // index a different song's table. The builder then answers with the game-wide bank.
+  SnesBankChoice bankChoice =
+      snesBankForImport(driverId_, romBytes_, {}, effectTitle.c_str(), -1);
+  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+  if (bankChoice.bank != nullptr && !bankChoice.bank->empty()) {
+    bankOverride = bankChoice.bank;
+    snesBankDetail_ = bankChoice.detail;
+  } else {
+    snesBankDetail_ = "no game bank built; playing through the FF7 bank";
+  }
+
+  activeSnesSfxRow_ = sfxIndex;
+  activeSnesSongIndex_ = -1;
+  seq_ = std::move(decoded.value);
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(QString::fromStdString(romPath_.stem().string()))
+                  .arg(QString::fromStdString(effectTitle));
+
+  applyOutputTarget(outputTargetForLoadedSong(driverId_));
+  std::string playError;
+  char bankLabel[128] = "";
+  if (bankOverride != nullptr) {
+    std::snprintf(bankLabel, sizeof(bankLabel), "%s sample bank (sound effect, %zu articulation%s)",
+                  driverId_.c_str(), bankOverride->articulationCount(),
+                  bankOverride->articulationCount() == 1 ? "" : "s");
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, bankLabel)) {
+    if (error != nullptr) *error = QString::fromStdString(playError);
+    return false;
+  }
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
   refreshFromModel();
   return true;
 }
@@ -16063,11 +17085,11 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // `flattened_`: that member is the FF7 host image every export is built on, and the FF8 overlay in
   // it would make the PSF export path read a bank table that is not there. The import's own bank is
   // passed to the player as an override instead.
-  const bool isFf8 = akseq::codec::akao::looksLikeFf8Image(program.value.image);
+  const bool isFf8 = flat && akseq::codec::akao::looksLikeFf8Image(program.value.image);
   // FF9 (AKAO VERSION_3_2) is detected structurally and runs the same contract with its own importer
   // (docs/69 §8, docs/74 §4). The predicate is checked after FF8's so the FF8 overlay can never be
   // mistaken for a FF9 document.
-  const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
+  const bool isFf9 = !isFf8 && flat && akseq::codec::akao::looksLikeFf9Image(program.value.image);
   // THE PLAYSTATION NON-AKAO SOURCES (2026-10-20, docs/100-105). Sony PSY-Q SEQ+VAB (FF5 PSX, FF
   // Origins FF1) and the TOSE "SNTp" engine (FF6 PSX, Chrono Trigger PSX) are neither AKAO nor each
   // other's format, but they land in the same canonical model and convert to the same default target
@@ -16075,15 +17097,15 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // (they carry no AKAO header; docs/100 §1.3, docs/102 §3.3). The GAME id is decided by the decoder
   // from the bytes themselves (the FF5 pack descriptor / FF1 complete-VAB pair; the SNTp overlay
   // address), never by the file name.
-  const bool isPsxSony = !isFf8 && !isFf9 &&
+  const bool isPsxSony = !isFf8 && !isFf9 && flat &&
                          akseq::codec::psx::looksLikeSonySeqImage(program.value.image,
                                                                   program.value.loadVma);
-  const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony &&
+  const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony && flat &&
                          akseq::codec::psx::looksLikeSntpImage(program.value.image,
                                                                program.value.loadVma);
   // SQUARE SMD/WDS (XENOGEARS, docs/118): the third PlayStation non-AKAO source. Structural detection;
   // it lands in the same canonical model and targets ff9 by default, like its siblings.
-  const bool isXg = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp &&
+  const bool isXg = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && flat &&
                     akseq::codec::smd::looksLikeXgImage(program.value.image,
                                                        program.value.loadVma);
   std::string psxSourceId;

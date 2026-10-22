@@ -1542,3 +1542,35 @@ target_compile_options(nds_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,
 target_compile_definitions(nds_import PRIVATE "AKSEQ_DS_DIR=\"${CMAKE_SOURCE_DIR}/DS\"")
 add_test(NAME nds_import COMMAND nds_import)
 set_tests_properties(nds_import PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE SOUND-EFFECT COLLECTIONS (2026-10-22, docs/124): the second tab of every ROM/ISO Song List. One test per
+# source family, fixture-gated and exits 3 (SKIP) while its workstream is in flight, so the suite cannot be
+# green over a feature that does not exist yet. Each replaces its SKIP with per-device counts, data addresses,
+# decode assertions and the music-list invariance check (see the header comment of each file).
+add_executable(nes_sfx nes_sfx.cpp)
+target_link_libraries(nes_sfx PRIVATE akseq_core)
+target_compile_options(nes_sfx PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(nes_sfx PRIVATE "AKSEQ_FF123NES_DIR=\"${CMAKE_SOURCE_DIR}/FF123NES\"")
+add_test(NAME nes_sfx COMMAND nes_sfx)
+set_tests_properties(nes_sfx PROPERTIES SKIP_RETURN_CODE 3)
+
+add_executable(snes_sfx snes_sfx.cpp)
+target_link_libraries(snes_sfx PRIVATE akseq_core)
+target_compile_options(snes_sfx PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_sfx PRIVATE
+  "AKSEQ_FF4SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+  "AKSEQ_FF5SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+  "AKSEQ_FF6SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME snes_sfx COMMAND snes_sfx)
+set_tests_properties(snes_sfx PROPERTIES SKIP_RETURN_CODE 3)
+
+# FF7 ON A DISC IMAGE (2026-10-22, docs/124): ISO9660 (2048- and raw-2352 forms), FF7 identification from the
+# disc's own SOUND/INSTR content, AKAO discovery/dedupe/title parity, decode parity against FF7PSF/, and the
+# playback image whose 0x801d0000 slot + INSTR tables make `AkaoBank::find` work. Builds its own synthetic
+# discs from the gitignored FF7PSF/ fixture; exits 3 (SKIP) without it.
+add_executable(ff7_iso ff7_iso.cpp)
+target_link_libraries(ff7_iso PRIVATE akseq_core)
+target_compile_options(ff7_iso PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff7_iso PRIVATE "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\"")
+add_test(NAME ff7_iso COMMAND ff7_iso)
+set_tests_properties(ff7_iso PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)

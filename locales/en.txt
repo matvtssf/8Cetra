@@ -1138,6 +1138,18 @@ songlist.count = {count} songs in collection
 songlist.badge.folder = FOLDER
 songlist.badge.snes = SNES ROM
 songlist.badge.nes = NES ROM
+songlist.badge.iso = ISO IMAGE
+# ---- The Music / Sound Effects tabs (docs/124): both Song List surfaces, ROM and ISO sources only ----
+songlist.tab.music = Music
+songlist.tab.soundeffect = Sound Effects
+songlist.tab.empty = No sound effects detected in this collection.
+songlist.count.effects = {count} sound effects in collection
+# ---- ISO sources (docs/124): the disc scan's progress and the load that follows it ----
+status.iso.scanning = Reading the disc image: {file}
+status.iso.loaded = {title}: {songs} songs, {effects} sound effects from {file}
+status.iso.unsupported = This disc image is not a Final Fantasy VII PlayStation disc: {detail}
+io.filter.isoImage = PlayStation Disc Images (*.iso *.bin *.cue *.img)
+export.iso.noDriverBase = This song is being read from a disc image. Exporting it needs the PSF driver base that only a ripped .psflib supplies, and that is not supported yet. Open the same song from a PSF set to export it.
 songlist.unsaved.title = Unsaved Changes
 songlist.unsaved.prompt = The currently loaded song has unsaved changes. Opening another song will discard these changes. Do you want to continue?
 songlist.unsaved.continue = Continue
