@@ -106,6 +106,11 @@ struct NdsTranscodedSample {
   int bankRecordId = 0;
   int program = 0;
   int key = -1;               // -1 for a key-independent instrument
+  // THE REGION'S OWN KEY RANGE, from the SBNK region the use resolved through. A key-split/drum
+  // instrument's source map needs these to draw the key map (the instrument pane lists them as regions);
+  // for the key-independent forms it is 0..127. `key` above is the PLAYED key, this is the answer range.
+  int keyLow = 0;
+  int keyHigh = 127;
   int modelProgram = 0;       // the articulation index this use became
   // THE WAVE FORMAT: 0 PCM8, 1 PCM16, 2 IMA-ADPCM, 4 PSG tone, 5 PSG noise, -1 = a silent placeholder row
   // (a drum/key-split key whose source region selects no sample: the DS plays nothing there, and an

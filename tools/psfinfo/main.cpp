@@ -1307,6 +1307,10 @@ void usage() {
       "                                   .mini2sf overlay for a bare .2sflib library.\n"
       "  psfinfo --nds-tracks <file> [record]\n"
       "                                   the imported model's per-track event/note/end/loop table.\n"
+      "  psfinfo --nds-instruments <file> [record]\n"
+      "                                   the source SBNK instruments the Instruments tab draws: one row\n"
+      "                                   per instrument record with its key-map regions (range -> transcode\n"
+      "                                   sample id) and drum records.\n"
       "  psfinfo --nds-render <file> [out.wav] [seconds] [rateHz]\n"
       "                                   render a DS song through the real Player and the song's own\n"
       "                                   transcoded PSX-ADPCM bank; prints peak/RMS, writes the WAV.\n"
@@ -5094,7 +5098,8 @@ int main(int argc, char** argv) {
   // PlayStation bank, so "does it make sound" is checkable without a GUI. The song selection is the
   // `.mini2sf`'s own two-byte overlay (carried out of the container by `psf::flatten`); a bare `.2sflib`
   // library has no selection, and an explicit record number is accepted for corpus checks.
-  if (arg1 == "--nds-import" || arg1 == "--nds-render" || arg1 == "--nds-tracks") {
+  if (arg1 == "--nds-import" || arg1 == "--nds-render" || arg1 == "--nds-tracks" ||
+      arg1 == "--nds-instruments") {
     if (argc < 3) {
       std::printf("error: %s needs a .mini2sf/.2sf file [out.wav] [seconds] [rateHz]\n", arg1.c_str());
       return 2;
@@ -5118,7 +5123,8 @@ int main(int argc, char** argv) {
     selection.overlayVma = program.value.overlayVma;
     selection.overlay = program.value.overlay;
     // The optional record number: --nds-import <file> [record] and --nds-tracks <file> [record].
-    if ((arg1 == "--nds-import" || arg1 == "--nds-tracks") && argc > 3) {
+    if ((arg1 == "--nds-import" || arg1 == "--nds-tracks" || arg1 == "--nds-instruments") &&
+        argc > 3) {
       const int record = std::atoi(argv[3]);
       if (record >= 0) selection.sequenceRecord = record;
     }
@@ -5153,6 +5159,40 @@ int main(int argc, char** argv) {
                 song.stats.undefinedCommands);
     for (const auto& line : song.stats.diagnostics) std::printf("  %s\n", line.c_str());
     if (arg1 == "--nds-import") return song.sequence.tracks.empty() ? 1 : 0;
+    if (arg1 == "--nds-instruments") {
+      // THE SOURCE INSTRUMENT SET the app's Instruments tab draws: one row per SBNK instrument record,
+      // with its key-map regions (range -> transcode sample id) and its drum records. `sample` is the
+      // synthesized bank's program the region's articulation became, i.e. the id the Samples tab lists.
+      const auto& source = song.sourceInstruments;
+      std::printf("instruments: %zu (%s), drum records: %zu\n", source.instruments.size(),
+                  source.hasInstrumentSet ? "set present" : "EMPTY", source.drums.size());
+      for (const auto& instrument : source.instruments) {
+        std::printf("  row %d program %d%s label=\"%s\" regions=%zu\n", instrument.row,
+                    instrument.program, instrument.drumKit ? " (drum kit)" : "", instrument.label.c_str(),
+                    instrument.regions.size());
+        for (const auto& region : instrument.regions) {
+          const int bankProgram =
+              akseq::codec::akao::sourceBankProgramForArt(song.programArtIds, region.art);
+          const akseq::codec::nds::NdsTranscodedSample* sample =
+              (region.art >= 0 && static_cast<std::size_t>(region.art) < song.samples.size())
+                  ? &song.samples[static_cast<std::size_t>(region.art)]
+                  : nullptr;
+          std::printf("    keys %3d..%-3d art %d -> bank program %d", region.keyLow, region.keyHigh,
+                      region.art, bankProgram);
+          if (sample != nullptr) {
+            std::printf("  [wave type %d, WAR record %d, wave %d, played key %d, %d Hz]", sample->sourceType,
+                        sample->waveArchiveId, sample->waveIndex, sample->key, sample->sourceRateHz);
+          }
+          if (region.keyLow > region.keyHigh) std::printf("  (inverted: answers no key)");
+          std::printf("\n");
+        }
+      }
+      for (const auto& drum : source.drums) {
+        const int bankProgram = akseq::codec::akao::sourceBankProgramForArt(song.programArtIds, drum.art);
+        std::printf("  drum key %3d art %d -> bank program %d\n", drum.key, drum.art, bankProgram);
+      }
+      return source.instruments.empty() ? 1 : 0;
+    }
     if (arg1 == "--nds-tracks") {
       for (std::size_t ti = 0; ti < song.sequence.tracks.size(); ++ti) {
         const auto& track = song.sequence.tracks[ti];

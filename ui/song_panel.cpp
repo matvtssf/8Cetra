@@ -44,6 +44,53 @@ QString kib(long long bytes) {
   return QString::number((bytes + 512) / 1024);
 }
 
+// THE IMPORT NOTE'S ONE VISIBLE LINE (the user, 2026-10-21: "what's with that novel in the notes
+// section? :)"). `SongFacts::importNote` is the driver's FULL report -- for an NDS import that is ~20
+// technical lines (bank budget, loop grid, encoder SNR, every effect tally) -- and showing all of it in
+// the pane turned the row into a wall of text. The row's contract is one sentence: what this file does
+// not contain. So the pane shows the first line that SAYS SOMETHING MUSICAL (warnings and loss claims
+// first: the FF6 TRUNCATED sentences can sit anywhere in a decoder's list) and keeps the full report in
+// the label's tooltip, where it stays available without occupying the page.
+//
+// The keywords are the vocabulary this project's drivers use for their user-facing lines (docs/83's
+// report contract), strongest first: a TRUNCATED warning outranks a reverb caveat outranks a tally. A
+// driver with none of them falls back to its first line, which is the summary line by convention (e.g.
+// the NDS importer prepends one).
+QString compactImportNote(const QString& full) {
+  constexpr int kMaxChars = 260;
+  const QStringList lines = full.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+  if (lines.isEmpty()) return QString();
+  static const char* const kPriority[][6] = {
+      // tier 1: the music itself is incomplete
+      {"TRUNCATED", "WARNING", "not in the sequence", "does not contain", "cannot be played", nullptr},
+      // tier 2: the mix cannot be reproduced exactly
+      {"no reverb", "dry", "cannot be represented", "approximated", "not carried", "reported"},
+      // tier 3: tallies and conversions the user may want to know
+      {"dropped", "NOT followed", "will not", "does not", nullptr, nullptr},
+  };
+  QString summary;
+  for (const auto& tier : kPriority) {
+    for (const QString& line : lines) {
+      for (const char* keyword : tier) {
+        if (keyword != nullptr && line.contains(QLatin1String(keyword), Qt::CaseInsensitive)) {
+          summary = line;
+          break;
+        }
+      }
+      if (!summary.isEmpty()) break;
+    }
+    if (!summary.isEmpty()) break;
+  }
+  if (summary.isEmpty()) summary = lines.first();
+  summary = summary.simplified();
+  if (summary.size() > kMaxChars) {
+    int cut = summary.lastIndexOf(QLatin1Char(' '), kMaxChars);
+    if (cut < kMaxChars / 2) cut = kMaxChars;
+    summary = summary.left(cut).trimmed() + QStringLiteral("...");
+  }
+  return summary;
+}
+
 void markLabel(QLabel* label, std::string_view key) {
   label->setProperty("locKey", QString::fromLatin1(key.data(), static_cast<int>(key.size())));
 }
@@ -862,9 +909,14 @@ void SongPanel::refresh() {
   // 1b. THE IMPORT NOTE, which is the one row a user needs when the file they opened does not hold all of
   // its own music. Both the label and its row disappear when there is nothing to say, so a complete import
   // is unchanged rather than carrying a blank field.
+  //
+  // THE PANE SHOWS ONE SENTENCE, NOT THE FULL REPORT. `compactImportNote` above picks the musical line and
+  // the complete driver report rides on the label's tooltip: the row stays a sentence and nothing is lost.
   if (importNote_ != nullptr) {
-    importNote_->setText(facts_.importNote);
-    const bool hasNote = !facts_.importNote.isEmpty();
+    const QString summary = compactImportNote(facts_.importNote);
+    importNote_->setText(summary);
+    importNote_->setToolTip(summary == facts_.importNote.simplified() ? QString() : facts_.importNote);
+    const bool hasNote = !summary.isEmpty();
     importNote_->setVisible(hasNote);
     if (importNoteRow_ != nullptr) importNoteRow_->setVisible(hasNote);
     // A WARNING COLOUR, NOT THE NEUTRAL ONE. This row says the music is incomplete, which is a different

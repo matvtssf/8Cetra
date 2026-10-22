@@ -606,6 +606,38 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
       s.decaySaturated = pair.saturated;
     };
 
+    // A PROGRAM CHANGE DOES NOT RESET THE DS TRACK ENVELOPE, BUT IT RESETS THE MODEL'S.
+    // `player.cpp` (`CueKind::Program`): "A program change resets the track's envelope to the new
+    // articulation's own fields." On the DS the sequence's 0xD0..0xD3 are TRACK state that outlives an
+    // instrument change (`SND_SetTrack...` state survives `SND_SetTrackProgram`). NDS songs change program
+    // PER NOTE whenever a key-split or a drum kit maps a key to a different articulation (the importer bakes
+    // that as 0xA1 per resolved (program, key) pair), so without re-stating the track envelope every such
+    // note falls back to the BANK articulation's release - for FF4 that is a 10 ms click, exactly the user's
+    // "some notes getting hard cut instead of using the release" while other notes kept the long release.
+    // This re-emits the fields the sequence actually set, at the program change's tick, so the Player's cue
+    // order (Program before Adsr before NoteOn) puts the track envelope back before the note starts.
+    const auto emitTrackEnvelope = [&](int tick, TrackMapState& s) {
+      bool any = false;
+      if (s.attack >= 0) {
+        events.push_back(makeControl(tick, 0xAD, Category::Control, "AdsrAttackRate", {s.attack}));
+        any = true;
+      }
+      if (s.lastDecay >= 0) {
+        events.push_back(makeControl(tick, 0xAE, Category::Control, "AdsrDecayRate", {s.lastDecay}));
+        any = true;
+      }
+      if (s.lastSustain >= 0) {
+        events.push_back(makeControl(tick, 0xAF, Category::Control, "AdsrSustainLevel",
+                                     {s.lastSustain}));
+        any = true;
+      }
+      if (s.release >= 0) {
+        events.push_back(makeControl(tick, 0xB2, Category::Control, "AdsrReleaseRate", {s.release}));
+        any = true;
+      }
+      if (any) ++stats.adsrRepushes;
+    };
+
     for (const SseqEvent& event : sseqTrack.events) {
       ++stats.sourceEvents;
       switch (event.command) {
@@ -619,6 +651,9 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
                                          {clampInt(modelProgram, 0, 127)}));
             state.modelProgram = modelProgram;
             ++stats.programSwitches;
+            // The Player resets a track's ADSR at a program change; the DS does not. Put the track's own
+            // envelope back before this note (see `emitTrackEnvelope`).
+            emitTrackEnvelope(event.tick, state);
           }
           emitLevel(event.tick, state);
           emitExpression(event.tick, state, event.velocity);
@@ -991,16 +1026,86 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
     }
     codec::akao::SourceInstrumentSet& sourceSet = out.sourceInstruments;
     sourceSet.hasDrumKit = false;
-    std::set<std::pair<int, int>> seenSource;
+    // ONE ROW PER SBNK INSTRUMENT RECORD, WITH ITS KEY MAP (the user, 2026-10-21: "the instruments section
+    // also isn't showing the key maps with the samples"). The DS bank's key-split/drum records ARE key maps
+    // - each region answers one key range and names one sample - and the transcode facts carry each use's
+    // region (`NdsTranscodedSample::keyLow/keyHigh`), so the source set can describe the map the pane
+    // draws. Regions are deduplicated by (articulation, range): two played keys inside one region are one
+    // strip, and the strip's sample is the transcoded articulation the region plays.
+    std::map<std::pair<int, int>, std::size_t> sourceRowByInstrument;
     for (const NdsTranscodedSample& sample : out.samples) {
+      if (sample.modelProgram < 0) continue;
       const std::pair<int, int> id{sample.bankRecordId, sample.program};
-      if (!seenSource.insert(id).second) continue;
-      codec::akao::SourceInstrument instrument;
-      instrument.row = static_cast<int>(sourceSet.instruments.size());
-      instrument.program = sample.modelProgram;
-      instrument.label = sample.label;
-      instrument.directArt = sample.modelProgram;
-      sourceSet.instruments.push_back(std::move(instrument));
+      auto it = sourceRowByInstrument.find(id);
+      if (it == sourceRowByInstrument.end()) {
+        codec::akao::SourceInstrument instrument;
+        instrument.row = static_cast<int>(sourceSet.instruments.size());
+        instrument.program = sample.modelProgram;
+        const char* kindName = sample.sourceKind == 1   ? "drum kit"
+                               : sample.sourceKind == 2 ? "key-split"
+                               : sample.sourceKind == 3 ? "PSG"
+                                                        : "sample";
+        instrument.label = std::string(kindName) + " (bank " + std::to_string(sample.bankRecordId) +
+                           " program " + std::to_string(sample.program) + ")";
+        instrument.drumKit = sample.sourceKind == 1;
+        instrument.directArt = sample.modelProgram;
+        it = sourceRowByInstrument.emplace(id, sourceSet.instruments.size()).first;
+        sourceSet.instruments.push_back(std::move(instrument));
+      }
+      codec::akao::SourceInstrument& instrument = sourceSet.instruments[it->second];
+      // `programArtIds` is parallel to the bank's articulations and carries the source use index, and
+      // `sourceBankProgramForArt` (shell.cpp's `instrumentModelFromSourceInstruments`) resolves a region's
+      // sample by searching that table for the value. So a region names the USE index, which maps back to
+      // the model program / bank articulation the pane lists as the sample.
+      const int useIndex = sample.modelProgram < static_cast<int>(out.programArtIds.size())
+                               ? out.programArtIds[static_cast<std::size_t>(sample.modelProgram)]
+                               : -1;
+      const int art = useIndex >= 0 ? useIndex : sample.modelProgram;
+      bool duplicate = false;
+      for (const codec::akao::SourceInstrumentRegion& existing : instrument.regions) {
+        if (existing.art == art && existing.keyLow == sample.keyLow &&
+            existing.keyHigh == sample.keyHigh) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (duplicate) continue;
+      codec::akao::SourceInstrumentRegion region;
+      region.art = art;
+      // An inverted source range (the FF3 bank-32 case) answers no key; keep the strip but mark it empty
+      // rather than fabricating a range the bank does not have.
+      region.keyLow = sample.keyLow;
+      region.keyHigh = sample.keyHigh;
+      region.volume = 127;
+      const play::AkaoArticulation& articulation = out.bank.articulations[static_cast<std::size_t>(sample.modelProgram)];
+      region.attack = articulation.adsrFields[0];
+      region.sustainRate = articulation.adsrFields[3];
+      region.sustainMode = articulation.adsrFields[6];
+      region.releaseRate = articulation.adsrFields[4];
+      instrument.regions.push_back(region);
+      if (instrument.drumKit) {
+        codec::akao::SourceDrumRecord drum;
+        drum.key = sample.key;
+        drum.art = art;
+        drum.relUnity = articulation.unityKey;
+        drum.attack = articulation.adsrFields[0];
+        drum.sustainRate = articulation.adsrFields[3];
+        drum.sustainMode = articulation.adsrFields[6];
+        drum.releaseRate = articulation.adsrFields[4];
+        drum.attenuation = 127;
+        drum.panReverb = 0x40;
+        sourceSet.drums.push_back(drum);
+        sourceSet.hasDrumKit = true;
+      }
+    }
+    // The pane draws the strips in model order, so give it the source bank's own order (low key first);
+    // the uses arrive in note order, which for a multi-region split is not range order.
+    for (codec::akao::SourceInstrument& instrument : sourceSet.instruments) {
+      std::stable_sort(instrument.regions.begin(), instrument.regions.end(),
+                       [](const codec::akao::SourceInstrumentRegion& a,
+                          const codec::akao::SourceInstrumentRegion& b) {
+                         return a.keyLow < b.keyLow;
+                       });
     }
     sourceSet.hasInstrumentSet = !sourceSet.instruments.empty();
   }
@@ -1058,6 +1163,11 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
              std::to_string(stats.adsrSaturated) +
              " track envelope(s) decay slower than the PS1's slowest decay field and were mapped to a HOLD "
              "(the DS decay byte 0 is a hold: 0.2% per second)");
+  stats.note("envelope state: " + std::to_string(stats.adsrRepushes) +
+             " track-envelope re-statement(s) after a program change - the DS keeps 0xD0..0xD3 across an "
+             "instrument change while the model Player resets a track's envelope at 0xA1, so the fields the "
+             "sequence set are put back before the note (without this, key-split/drum songs fall back to the "
+             "bank's release and cut)");
   if (stats.tempoEvents > 0) {
     stats.note("tempo: " + std::to_string(stats.tempoEvents) +
                " 0xE1 BPM event(s) converted to the model's 0xE8 period (BPM*214.998204); the FF9 writer "
@@ -1113,6 +1223,22 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
   if (stats.droppedTracks > 0) {
     stats.note("tracks: " + std::to_string(stats.droppedTracks) +
                " source channel(s) carried no notes (they sound nothing) and were not kept");
+  }
+  // THE ONE-LINE NOTE THE SONG INFO PANE SHOWS (the user, 2026-10-21: "what's with that novel in the notes
+  // section?"). The pane's row is a sentence, so this line goes FIRST and says the human contract: how much
+  // music arrived, that the import is deliberately dry, and that rates are approximations. The technical
+  // report above stays intact behind it (the pane puts the full list in the row's tooltip; `psfinfo
+  // --nds-import` prints it headlessly).
+  {
+    std::string summary = "NDS: " + std::to_string(stats.keptTracks) + " tracks, " +
+                          std::to_string(stats.notes) + " notes imported intact";
+    if (stats.undefinedCommands > 0 || stats.droppedEvents > 0) {
+      summary += ", " + std::to_string(stats.droppedEvents) + " event(s) not carried";
+    } else {
+      summary += ", nothing dropped";
+    }
+    summary += "; dry by design (no DS reverb - add one in DSP Reverb); rates converted by measured time";
+    stats.diagnostics.insert(stats.diagnostics.begin(), std::move(summary));
   }
   out.sequence.diagnostics = stats.diagnostics;
   return Result<NdsImport>{std::move(out), Error{}};

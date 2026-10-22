@@ -2451,7 +2451,8 @@ QString InstrumentPanel::summary() const {
              "  dest: driver=\"%26\" targetDrivers=%27 rows=%28 firstStorage=\"%29\" application=%30"
              "  gmAssigned=%31/%32 gmJson=%33 cornersEmpty: nameField=%34/4"
              "  removedSections: assignedSamples=%35 sampleDetails=%36 envelopePane=%37"
-             " destSection=%38 previewRightOfStrips=%39")
+             " destSection=%38 previewRightOfStrips=%39"
+             " listRows=%40 programs=%41 heading=\"%42\"")
       .arg(model_.instruments.size())
       .arg(model_.samples.size())
       .arg(tab_ == 0 ? QStringLiteral("instruments") : QStringLiteral("samples"))
@@ -2497,7 +2498,15 @@ QString InstrumentPanel::summary() const {
       .arg(!hasKeyMap ? QStringLiteral("NOTE: no key map, nothing to place")
                       : (previewRightOfStrips
                              ? QStringLiteral("PASS: strips then preview")
-                             : QStringLiteral("FAIL: preview not right of strips")));
+                             : QStringLiteral("FAIL: preview not right of strips")))
+      // THE LIST A USER ACTUALLY SEES, as facts: the list widget's row count, the program list the rebuild
+      // used, and the heading text (which carries the count). Without them a report can say
+      // "instruments=N" while the visible list is empty and neither number says which of the two is real;
+      // they also made the NDS key-map change checkable (the report's `previewRightOfStrips` moved from the
+      // "no key map" note to PASS when the source regions landed).
+      .arg(list_ != nullptr ? list_->count() : -1)
+      .arg(static_cast<int>(listedPrograms().size()))
+      .arg(heading_ != nullptr ? heading_->text() : QString());
 }
 
 }  // namespace akseq::ui

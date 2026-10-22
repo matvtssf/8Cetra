@@ -364,6 +364,81 @@ TailProbe probeAudibleTail(const akseq::play::AkaoBank& bank, int attackRate, in
   return best;
 }
 
+// THE PROGRAM-CHANGE ENVELOPE RESET, through the real Player. A track's release is set at tick 0
+// (0xB2); the note starts after a 0xA1 program change at tick 24. The Player's Program cue resets the
+// track's envelope to the NEW articulation's fields (`player.cpp` CueKind::Program) - which on the DS is
+// wrong (the track's 0xD0..0xD3 survive an instrument change). `restate` adds the 0xB2 again at the
+// program change's tick, which is what the importer now does after every per-note program change of a
+// key-split/drum song. Without it the note takes the bank articulation's release (FF4: a 10 ms click).
+TailProbe probeProgramChangeTail(const akseq::play::AkaoBank& bank, int program, int releaseShift,
+                                bool restate) {
+  constexpr unsigned kRate = 44100;
+  constexpr double kBpm = 120.0;
+  constexpr int kPpqn = 48;
+  constexpr double kSeconds = 2.0;
+  constexpr int kProgramTick = 24;
+  constexpr int kGate = 8;
+
+  Sequence seq;
+  seq.ppqn = kPpqn;
+  seq.length = 4096;
+  seq.size = 4096 - 0x10;
+  Track track;
+  track.events.push_back(controlEvent(0, 0xA3, 110));
+  track.events.push_back(controlEvent(0, 0xA8, 110));
+  track.events.push_back(controlEvent(0, 0xB2, releaseShift));  // the DS track envelope in force
+  track.events.push_back(controlEvent(kProgramTick, 0xA1, program));  // program change at the note's tick
+  if (restate) {
+    track.events.push_back(controlEvent(kProgramTick, 0xB2, releaseShift));
+  }
+  track.events.push_back(noteEvent(kProgramTick, kGate, 60));
+  Event endEvent;
+  endEvent.opcode = 0xA0;
+  endEvent.category = Category::End;
+  endEvent.tick = kProgramTick + kGate * 4;
+  track.events.push_back(endEvent);
+  track.reachedEnd = true;
+  track.endTick = kProgramTick + kGate * 4;
+  seq.tracks.push_back(std::move(track));
+
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kRate;
+  options.defaultBpm = kBpm;
+  options.loop = false;
+  options.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
+  options.playbackSeconds = kSeconds;
+  akseq::play::Player player(seq, options);
+  const std::size_t frames = static_cast<std::size_t>(kSeconds * kRate);
+  std::vector<std::int16_t> stereo(frames * 2, 0);
+  constexpr std::size_t kChunk = 512;
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::size_t n = std::min(kChunk, frames - done);
+    player.render(stereo.data() + done * 2, n);
+    done += n;
+  }
+  const auto monoAt = [&](std::size_t i) {
+    return std::abs(0.5 * (static_cast<double>(stereo[i * 2]) + static_cast<double>(stereo[i * 2 + 1])));
+  };
+  const double tickSeconds = 60.0 / (kBpm * kPpqn);
+  const double noteOffSeconds = static_cast<double>(kProgramTick + kGate) * tickSeconds;
+  const std::size_t noteOffFrame = static_cast<std::size_t>(noteOffSeconds * kRate);
+  double peak = 0.0;
+  for (std::size_t i = 0; i < noteOffFrame && i < frames; ++i) peak = std::max(peak, monoAt(i));
+  TailProbe out;
+  out.gateTicks = kGate;
+  if (peak < 100.0) return out;
+  out.noteOffLevel = monoAt(noteOffFrame);
+  const double threshold = std::max(peak * 0.01, 20.0);
+  std::size_t lastAudible = noteOffFrame;
+  for (std::size_t i = noteOffFrame; i < frames; ++i) {
+    if (monoAt(i) >= threshold) lastAudible = i;
+  }
+  out.tailMs = 1000.0 * (static_cast<double>(lastAudible) - static_cast<double>(noteOffFrame)) /
+               static_cast<double>(kRate);
+  return out;
+}
+
 }  // namespace
 
 int main() {
@@ -681,10 +756,10 @@ int main() {
     // PS1 shift 1..4 (a few ms). These checks pin the anchors and then measure a real tail through the
     // Player + the song's bank, so a regression to the click cannot pass.
     namespace nds = akseq::codec::nds;
-    check(nds::psxReleaseShift(110) == 13, "ADSR: DS release 110 maps to PS1 shift 13 (by time)");
-    check(nds::psxReleaseShift(118) == 12, "ADSR: DS release 118 maps to PS1 shift 12");
+    check(nds::psxReleaseShift(110) == 12, "ADSR: DS release 110 maps to PS1 shift 12 (-40 dB anchor)");
+    check(nds::psxReleaseShift(118) == 11, "ADSR: DS release 118 maps to PS1 shift 11");
     check(nds::psxReleaseShift(127) == 5, "ADSR: DS release 127 (fastest) maps to PS1 shift 5, not 0");
-    check(nds::psxReleaseShift(0) == 22, "ADSR: DS release 0 (8-minute tail) maps near the PS1 maximum");
+    check(nds::psxReleaseShift(0) == 21, "ADSR: DS release 0 (8-minute tail) maps near the PS1 maximum");
     check(nds::psxAttackRate(127) == 23, "ADSR: DS attack 127 is one 5.2 ms step -> PS1 rate 23");
     check(nds::psxSustainLevel(127) == 15 && nds::psxSustainLevel(0) == 0,
           "ADSR: DS sustain level 127 = full / 0 = silence");
@@ -699,8 +774,11 @@ int main() {
     int prevShift = 99;
     for (int rate = 0; rate < 128; ++rate) {
       const int shift = nds::psxReleaseShift(rate);
-      const double dsMs = nds::releaseMs(rate);
-      const double psxMs = nds::kPsxReleaseShiftMs[shift];
+      // The anchor is the -40 dB point on BOTH sides: the DS envelope is linear in dB over 72.3 dB, the
+      // PS1 release is back-loaded (most of its Off time is spent in its last 20 dB), so matching Off
+      // times left the audible release 1.3-1.8x too long (the user's "a bit too long" report).
+      const double dsMs = nds::releaseDb40Ms(rate);
+      const double psxMs = nds::kPsxReleaseShiftDb40Ms[shift];
       const double ratio = dsMs > psxMs ? dsMs / psxMs : psxMs / dsMs;
       worstRatio = std::max(worstRatio, ratio);
       if (ratio > 1.5) timesMatch = false;
@@ -708,7 +786,7 @@ int main() {
       if (shift > prevShift) monotone = false;
       prevShift = shift;
     }
-    check(timesMatch, "ADSR: every DS release byte maps to a PS1 time within 1.5x (worst " +
+    check(timesMatch, "ADSR: every DS release byte's -40 dB time maps within 1.5x (worst " +
                           std::to_string(worstRatio).substr(0, 4) + "x)");
     check(monotone, "ADSR: the release mapping is monotone over all 128 bytes");
 
@@ -724,18 +802,223 @@ int main() {
         if (imported.ok()) {
           const auto& bank = imported.value.bank;
           // The converted values for the FF4 track envelope: attack 127 -> 23, decay 127/sustain 127 ->
-          // (0, 15), release 110 -> 13. This is what the importer wrote into the song (checked above).
-          const TailProbe now = probeAudibleTail(bank, 23, 0, 15, 13);
-          check(now.tailMs >= 400.0 && now.tailMs <= 1500.0,
+          // (0, 15), release 110 -> 12 (-40 dB anchor).
+          const TailProbe now = probeAudibleTail(bank, 23, 0, 15, 12);
+          check(now.tailMs >= 300.0 && now.tailMs <= 800.0,
                 "ADSR: the rendered release tail is " + std::to_string(static_cast<int>(now.tailMs)) +
-                    " ms for the 1.0 s DS release (program " + std::to_string(now.program) +
-                    ", was ~4 ms under the linear map)");
-          // FALSIFIABILITY: the old mapping's shift for the same byte is 4. A check that cannot tell the
-          // two apart would be worthless, so the old code is measured too and must be short.
-          const TailProbe old = probeTail(bank, now.program, now.gateTicks, 23, 0, 15, 4);
-          check(old.tailMs >= 0.0 && old.tailMs < 60.0,
-                "ADSR: the old linear mapping's shift 4 gives a " + std::to_string(static_cast<int>(old.tailMs)) +
+                    " ms for the 1.0 s DS release's -40 dB point (program " + std::to_string(now.program) +
+                    ")");
+          // FALSIFIABILITY, BOTH DIRECTIONS:
+          //  - the PREVIOUS (Off-anchored) mapping's shift 13 must ring clearly longer than the anchor
+          //    target, which is the "just a bit too long" the user heard;
+          //  - the FIRST (linear code-position) mapping's shift 4 must be a click.
+          const TailProbe offAnchored = probeTail(bank, now.program, now.gateTicks, 23, 0, 15, 13);
+          check(offAnchored.tailMs > now.tailMs * 1.3 && offAnchored.tailMs > 600.0,
+                "ADSR: the Off-anchored shift 13 rings " +
+                    std::to_string(static_cast<int>(offAnchored.tailMs)) + " ms vs " +
+                    std::to_string(static_cast<int>(now.tailMs)) +
+                    " ms at the -40 dB anchor, i.e. the too-long release");
+          const TailProbe click = probeTail(bank, now.program, now.gateTicks, 23, 0, 15, 4);
+          check(click.tailMs >= 0.0 && click.tailMs < 60.0,
+                "ADSR: the linear mapping's shift 4 gives a " + std::to_string(static_cast<int>(click.tailMs)) +
                     " ms tail, i.e. the click this check exists to catch");
+        }
+      }
+    }
+  }
+  {
+    // THE PROGRAM-CHANGE ENVELOPE RESET (the user: "some notes getting hard cut instead of using the
+    // release. If it's the same instrument I would assume it would use the same release"). The DS keeps
+    // the track's 0xD0..0xD3 envelope across an instrument change; the model Player RESETS a track's
+    // envelope at 0xA1 (`player.cpp` CueKind::Program). NDS key-split/drum songs change program per note,
+    // so the importer must restate the sequence's envelope after every such program change.
+    namespace nds = akseq::codec::nds;
+    const std::vector<fs::path> ff4Songs = songsOf(dsDir / "FF4");
+    if (!ff4Songs.empty()) {
+      const LoadedSong song = loadSong(ff4Songs.front());
+      if (song.ok()) {
+        akseq::codec::nds::NdsSongSelection selection;
+        selection.overlayVma = song.overlayVma;
+        selection.overlay = song.overlay;
+        auto imported = akseq::codec::nds::importNds(song.image, song.loadVma, selection);
+        if (imported.ok()) {
+          // 1. every program change that follows an envelope state command is followed, at the same tick,
+          //    by a re-statement of that envelope before the next note;
+          int programsAfterEnvelope = 0;
+          bool restated = true;
+          for (const auto& track : imported.value.sequence.tracks) {
+            bool envelopeSeen = false;
+            for (std::size_t i = 0; i < track.events.size(); ++i) {
+              const auto& event = track.events[i];
+              if (event.opcode == 0xAD || event.opcode == 0xAE || event.opcode == 0xAF ||
+                  event.opcode == 0xB2) {
+                envelopeSeen = true;
+              }
+              if (event.opcode != 0xA1 || !envelopeSeen) continue;
+              ++programsAfterEnvelope;
+              bool found = false;
+              for (std::size_t j = i + 1; j < track.events.size() && track.events[j].tick == event.tick; ++j) {
+                if (track.events[j].opcode == 0xB2) {
+                  found = true;
+                  break;
+                }
+              }
+              if (!found) restated = false;
+            }
+          }
+          check(programsAfterEnvelope > 0, "envelope: the FF4 song changes program after an envelope command");
+          check(restated, "envelope: every such program change is followed by the track envelope again");
+          check(imported.value.stats.adsrRepushes > 0,
+                "envelope: the import counts its program-change envelope re-statements (" +
+                    std::to_string(imported.value.stats.adsrRepushes) + ")");
+          // 2. through the real Player: a program change at the note's tick resets the envelope unless the
+          //    sequence's release is restated at that tick. Without the restatement the tail is the bank
+          //    articulation's (FF4: a 10 ms click); with it, the DS release (-40 dB anchor: ~500 ms).
+          //    A one-shot sample hides the effect, so the probe takes the bank articulation whose
+          //    restated tail is longest among the first eight programs.
+          int chosenProgram = -1;
+          TailProbe withRestate;
+          for (int program = 0; program < std::min<int>(8, static_cast<int>(imported.value.bank.articulations.size()));
+               ++program) {
+            const TailProbe probe = probeProgramChangeTail(imported.value.bank, program, 12, true);
+            if (probe.tailMs >= 0.0 && probe.noteOffLevel >= 1000.0 && probe.tailMs > withRestate.tailMs) {
+              withRestate = probe;
+              chosenProgram = program;
+            }
+          }
+          check(chosenProgram >= 0, "envelope: a sustained articulation was found for the program-change probe");
+          const TailProbe noRestate =
+              chosenProgram >= 0 ? probeProgramChangeTail(imported.value.bank, chosenProgram, 12, false)
+                                 : TailProbe{};
+          check(noRestate.tailMs >= 0.0 && noRestate.tailMs < 60.0,
+                "envelope: a program change without the track envelope restated cuts the tail to " +
+                    std::to_string(static_cast<int>(noRestate.tailMs)) + " ms");
+          check(withRestate.tailMs >= 300.0 && withRestate.tailMs <= 800.0,
+                "envelope: with the track envelope restated the tail is " +
+                    std::to_string(static_cast<int>(withRestate.tailMs)) + " ms (program " +
+                    std::to_string(chosenProgram) + ")");
+        }
+      }
+    }
+  }
+  {
+    // THE SOURCE KEY MAP (the user: "the instruments section also isn't showing the key maps with the
+    // samples"). `importNds` now fills `SourceInstrument::regions` from the SBNK region each transcoded use
+    // resolved through, so the Instruments tab draws SAMPLE / LOW KEY / HIGH KEY strips and the samples
+    // those keys play. These checks pin the DATA contract; the independent half - that every strip is a
+    // real region of the raw SBNK with the same SWAV index - is scratch/nds/lead/crosscheck_keymaps.py,
+    // run for FF4, FF3 and CT (all PASS).
+    namespace nds = akseq::codec::nds;
+    const std::vector<fs::path> ff4Songs = songsOf(dsDir / "FF4");
+    if (!ff4Songs.empty()) {
+      const LoadedSong song = loadSong(ff4Songs.front());
+      if (song.ok()) {
+        akseq::codec::nds::NdsSongSelection selection;
+        selection.overlayVma = song.overlayVma;
+        selection.overlay = song.overlay;
+        auto imported = akseq::codec::nds::importNds(song.image, song.loadVma, selection);
+        if (imported.ok()) {
+          const auto& source = imported.value.sourceInstruments;
+          check(source.hasInstrumentSet && !source.instruments.empty(),
+                "keys: the FF4 import carries a source instrument set with rows");
+          std::size_t regionCount = 0;
+          std::size_t multiRegionRows = 0;
+          bool rangesValid = true;
+          bool resolvable = true;
+          bool orderedCoverage = true;
+          for (const auto& instrument : source.instruments) {
+            if (instrument.regions.empty()) rangesValid = false;
+            if (instrument.regions.size() >= 2) ++multiRegionRows;
+            for (std::size_t r = 0; r < instrument.regions.size(); ++r) {
+              const auto& region = instrument.regions[r];
+              ++regionCount;
+              if (region.keyLow < 0 || region.keyLow > 127 || region.keyHigh < 0 || region.keyHigh > 127) {
+                rangesValid = false;
+              }
+              if (r > 0 && region.keyLow <= instrument.regions[r - 1].keyHigh) orderedCoverage = false;
+              const int bankProgram =
+                  akseq::codec::akao::sourceBankProgramForArt(imported.value.programArtIds, region.art);
+              if (bankProgram < 0 ||
+                  static_cast<std::size_t>(bankProgram) >= imported.value.bank.articulations.size()) {
+                resolvable = false;
+              }
+            }
+            if (instrument.regions.size() >= 2 &&
+                (instrument.regions.front().keyLow != 0 || instrument.regions.back().keyHigh != 127)) {
+              orderedCoverage = false;
+            }
+          }
+          check(regionCount > 0, "keys: the FF4 song's instruments expose " + std::to_string(regionCount) +
+                                     " key-map region(s)");
+          check(multiRegionRows > 0,
+                "keys: a key-split instrument exposes several regions (" +
+                    std::to_string(multiRegionRows) + " row(s))");
+          check(rangesValid, "keys: every region has a valid 0..127 source range");
+          check(resolvable, "keys: every region resolves to a bank program of the transcoded bank");
+          check(orderedCoverage,
+                "keys: a multi-region map is ordered, non-overlapping and covers the whole keyboard");
+          // Every played use sits inside the region that was recorded for it: the strip a note is heard
+          // through and the strip the pane shows for it are the same SBNK region.
+          bool usesInRegion = true;
+          for (const auto& sample : imported.value.samples) {
+            if (sample.modelProgram < 0) continue;
+            const int useIndex = sample.modelProgram < static_cast<int>(imported.value.programArtIds.size())
+                                     ? imported.value.programArtIds[static_cast<std::size_t>(sample.modelProgram)]
+                                     : -1;
+            bool found = false;
+            for (const auto& instrument : source.instruments) {
+              for (const auto& region : instrument.regions) {
+                if (region.art == useIndex && sample.key >= region.keyLow && sample.key <= region.keyHigh) {
+                  found = true;
+                  break;
+                }
+              }
+              if (found) break;
+            }
+            if (!found) usesInRegion = false;
+          }
+          check(usesInRegion, "keys: every played key lies inside its own region's range");
+        }
+      }
+    }
+  }
+  {
+    // THE NOTE THE SONG INFO PANE SHOWS, AS DATA (the user, 2026-10-21: "what's with that novel in the
+    // notes section?"). The pane renders at most one warning line from the sequence's diagnostics (with
+    // the full list in the tooltip), and the NDS importer's FIRST diagnostic line is that sentence. Pin
+    // it: it must say the human contract (what came through, that the import is dry), stay short enough
+    // to read, and the full technical report must still be behind it rather than gone.
+    namespace nds = akseq::codec::nds;
+    const std::vector<fs::path> ff4Songs = songsOf(dsDir / "FF4");
+    if (!ff4Songs.empty()) {
+      const LoadedSong song = loadSong(ff4Songs.front());
+      if (song.ok()) {
+        akseq::codec::nds::NdsSongSelection selection;
+        selection.overlayVma = song.overlayVma;
+        selection.overlay = song.overlay;
+        auto imported = akseq::codec::nds::importNds(song.image, song.loadVma, selection);
+        if (imported.ok()) {
+          const auto& diagnostics = imported.value.stats.diagnostics;
+          const std::string first = diagnostics.empty() ? std::string() : diagnostics.front();
+          check(!first.empty() && first.find("notes imported intact") != std::string::npos,
+                "note: the first import diagnostic is the one-line Song Info note (got: " +
+                    first.substr(0, 80) + ")");
+          check(first.find("dry by design") != std::string::npos,
+                "note: the one-line note says the import is dry (the DS has no reverb unit)");
+          check(first.size() <= 340,
+                "note: the one-line note stays readable (got " + std::to_string(first.size()) + " chars)");
+          check(diagnostics.size() >= 5,
+                "note: the full technical report is still behind it (" +
+                    std::to_string(diagnostics.size()) + " lines)");
+          // The pane's selector prefers a warning line: the dry-by-design sentence must be the one shown.
+          bool picked = false;
+          for (const std::string& line : diagnostics) {
+            if (line.find("dry by design") != std::string::npos) {
+              picked = true;
+              break;
+            }
+          }
+          check(picked, "note: the dry-by-design sentence is present for the pane to pick");
         }
       }
     }

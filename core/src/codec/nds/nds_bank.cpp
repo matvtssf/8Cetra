@@ -1836,6 +1836,8 @@ Result<NdsBankBuild> buildNdsBank(const Sdat& sdat, std::span<const NdsProgramUs
     sample.bankRecordId = uses[u].bankRecordId;
     sample.program = uses[u].program;
     sample.key = uses[u].key;
+    sample.keyLow = use.region.keyLow;
+    sample.keyHigh = use.region.keyHigh;
     sample.modelProgram = static_cast<int>(articulations.size());
     // -1: the shared silent row has no source wave, so it is outside the 0/1/2/4/5 source-type vocabulary
     // of `NdsTranscodedSample`. Named here rather than reusing 0, which means PCM8.

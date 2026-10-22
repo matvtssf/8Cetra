@@ -94,6 +94,19 @@ inline constexpr double kPsxReleaseShiftMs[32] = {
     132344082.0224, 1000000000.0000,
 };
 
+// The PS1 release shift's measured time from full level to **-40 dB** (1 % of full amplitude), ms. The
+// DS release decays LINEARLY in dB over 72.3 dB, so at its full-scale release time the DS is already
+// -72 dB down while the PS1 release is still ringing: measuring the PS1 by its Off time (above) makes a
+// release sound 1.3-1.8x too long. The audible tail is matched at -40 dB instead.
+inline constexpr double kPsxReleaseShiftDb40Ms[32] = {
+    0.1590, 0.3630, 0.7940, 1.6330, 3.2650, 6.5080,
+    12.8340, 24.8980, 47.6190, 86.7800, 149.5690, 245.0110,
+    490.0230, 980.0450, 1960.0910, 3920.1810, 7840.3630, 15680.7260,
+    31361.4510, 62722.9020, 125445.8040, 250891.6080, 501783.2160, 1003566.4320,
+    2007132.8640, 4014265.7280, 8028531.4560, 16057062.9120, 32114125.8240, 64228251.6480,
+    128456503.2960, 1000000000.0000,
+};
+
 // The PS1 exponential attack rate's measured time from silence to full, ms (7-bit rate, 0..127). Measured
 // for 0..81; 82 and above are the monotone extrapolation (a 2x tail), which the DS corpus never reaches.
 inline constexpr double kPsxAttackRateMs[128] = {
@@ -212,8 +225,21 @@ template <std::size_t N>
 }
 
 // DS release byte -> PS1 5-bit release shift.
+//
+// THE ANCHOR IS -40 dB, NOT "Off" (the user, 2026-10-21: "the release is just a bit too long"). The DS
+// envelope's dB ramp is linear over the full 72.3 dB range, so its -40 dB point is at 40/72.3 = 0.553 of
+// its full-scale time; the PS1 release is heavily back-loaded (shift 13: -20 dB at 713 ms but Off only at
+// 1010 ms). Matching Off times therefore leaves the audible tail 1.3-1.8x too long; matching the -40 dB
+// times lands the tail where the hardware puts it.
+inline constexpr double kDsReleaseRangeDb = 72.3;  // 92544 attenuation units << 7 ... at 0.1 dB/unit
+inline constexpr double kDsReleaseAnchorDb = 40.0;
+
+[[nodiscard]] constexpr double releaseDb40Ms(int dsRate) noexcept {
+    return releaseMs(dsRate) * (kDsReleaseAnchorDb / kDsReleaseRangeDb);
+}
+
 [[nodiscard]] constexpr int psxReleaseShift(int dsRate) noexcept {
-    return detail::nearestTime(releaseMs(dsRate), kPsxReleaseShiftMs);
+    return detail::nearestTime(releaseDb40Ms(dsRate), kPsxReleaseShiftDb40Ms);
 }
 
 // DS sustain level -> PS1 4-bit sustain level, by AMPLITUDE. The DS level is the square law above; the PS1

@@ -109,6 +109,7 @@ struct NdsImportStats {
   int sweepPitchEvents = 0;
   int adsrEvents = 0;
   int adsrSaturated = 0;      // track envelopes whose DS decay is slower than any PS1 decay field
+  int adsrRepushes = 0;       // track-envelope re-statements after a program change (see nds_import.cpp)
   int tieEvents = 0;
   int priorityEvents = 0;
   int playerVolumeEvents = 0;
