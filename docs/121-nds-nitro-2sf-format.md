@@ -2495,3 +2495,13 @@ drum-kit and key-split rows in one list).
 **Verification.** `ctest --test-dir build-ui` 144/144 (nds_import 150/150, 27 of them ADSR/envelope/key-map
 contracts with falsifiability checks on all three), full build zero warnings, `--ui-strings` 77/77 en+ja,
 `--selftest-*` 15/15, FF9 export round trip still renders. Commits: (see §8.1).
+
+**Named limit, measured rather than left implicit.** The model keeps ONE voice per track — the rule the
+FF9/PS1 target driver itself uses — so a note whose release tail runs into the NEXT note on the same track
+is cut by that note's key-on. On the DS every note gets its own channel and the tails compete for 16
+channels instead. `scratch/nds/lead/overlap_measure.py` measures the difference for Baron: 749 of its 768
+notes have a release tail that overlaps the next note on their own track, and keeping every tail would need
+37 simultaneous voices at the peak against the DS driver's 16 — so real hardware steals as well, just less
+often than one-voice-per-track does. The user's "hard cut" was the bank-envelope fallback (2) above, which
+is fixed; per-note channel emulation or track splitting to preserve source tails is a separate feature and
+is not claimed here.
