@@ -31,6 +31,30 @@ exist at all.
 The plan below grows the existing hub rather than replacing it, and it keeps the native byte-exact path untouched
 (the round-trip gates must never regress).
 
+### 120.0.1 Decisions resolved by the user (2026-10-21)
+
+These six answers are now requirements, not questions. Everything below is written to them.
+
+* **D1 — name/extension: `.8CT`.** The project file is the 8CT project; canonical spelling `.8CT` (Windows
+  filesystems are case-insensitive, so lower-case may appear on disk; the app writes `.8CT`).
+* **D2 — the project embeds the FULL sample library** of the source container, not only the samples the song's
+  programs happen to use, content-hash deduplicated. The container must also be **prepared for future song
+  collections and sound-effect creation** (the user's long-term goal is a full edit suite), so the layout is
+  per-song scores plus container-level assets, not a single-score file.
+* **D3 — the native anchor is always kept, and samples are stable.** Editing an FF4 song must not swap the
+  existing samples out; only newly added samples are added. On save the app must **warn that the source container
+  the samples came from (the originating music file) must still exist** — it is the provenance and the
+  re-extraction / native round-trip anchor. H4 decides whether that is a warning or a blocking notice, but it
+  must be surfaced every time a project with a native stream is saved.
+* **D4 — "batch convert" is replaced by bulk open → bulk export.** The user bulk-opens a song list into a
+  session/library, and bulk export is offered over the opened set; there is no blind "convert this folder"
+  operation that writes files without the songs having been opened and inspected.
+* **D5 — targets are the existing output writers only:** `ff4`, `ff5`, `ff6`, `ct` (Chrono Trigger's V4-CT SNES
+  target) and `ff7`, `ff8`, `ff9`. No DS/Nitro or SMD/WDS output writers are in scope. Sources with no native
+  target default to **`ff9`**.
+* **D6 — project UI state is optional and non-authoritative** (pane layout, tabs, zoom, selections may be stored
+  for convenience; loading must not depend on it).
+
 ## 120.1 What already exists (do not rebuild it)
 
 | Layer | Current state | Where |
@@ -118,6 +142,11 @@ than the universal centre.
 
 ### 120.4.1 Target capability descriptors
 
+**The target set is fixed (D5):** the seven existing writers — `ff4`, `ff5`, `ff6`, `ct` (SNES AKAO V1/V3/V4/CT)
+and `ff7`, `ff8`, `ff9` (PSX AKAO V1.0/V3.1/V3.2). Every source without a native writer among those defaults to
+**`ff9`**; the descriptor layer exists so cross-target conversion can state its limits, not to add new output
+formats (no DS/Nitro or SMD/WDS output is planned).
+
 Every output driver publishes a versioned descriptor (data, not scattered booleans):
 
 * identity/version, max tracks/voices, allocation policy, native sample rate and codec (and loop-quantisation
@@ -172,25 +201,36 @@ The native stream must never be degraded by the hub. The rule:
 
 Self-contained, deterministic, versioned, crash-safe, portable, deduplicating, and inspectable enough to debug
 without the app. A project is the four §3.3 parts (native stream, hub score, format id, fidelity map) plus target
-selection and UI state.
+selection, container-level assets and UI state. Per D2 it embeds the **full source sample library** and its layout
+must already accommodate a **song collection** (several scores sharing container assets) and, later, a
+**sound-effect creation** section; per D3 the source container's provenance is retained and the save path warns
+that the originating music file must still exist.
 
-### 120.5.2 Container (proposal)
+### 120.5.2 Container (`.8CT`)
 
 A zip-style container (deflate now; zstd later if size demands) with a versioned manifest — inspectable with any
 zip tool, partially extractable, no new binary parser risk:
 
 ```
-project.<ext>
-  manifest.json        formatVersion, appVersion, created/modified, source provenance, target selection, hashes
-  score/hub.bin        canonical hub score (versioned binary; debug builds may also write hub.json)
-  score/native/        optional native stream: source blob, format id, edit ops, fidelity map
-  banks/               sample chunks by sha256 + bank descriptors (dedupe across instruments/targets)
-  targets/<id>.bin     optional baked target + loss ledger cache (invalidated by hub score hash)
-  ui/state.bin         view/selection/pane/effect-tab state (non-essential; optional)
-  reports/last.json    last conversion ledger (human/machine readable)
+project.8CT
+  manifest.json        formatVersion, appVersion, created/modified, source provenance (path + hash),
+                       target selection, per-song ids, sample-library summary, hashes
+  songs/<songId>/      one directory per song so a collection shares the container (v1 ships one,
+                       but the manifest is a list from day one)
+    hub.bin            canonical hub score (versioned binary; debug builds may also write hub.json)
+    native/            optional native stream: source blob, format id, edit ops, fidelity map
+    reports/last.json  last conversion ledger for this song (human/machine readable)
+  banks/               the FULL embedded sample library: chunks by sha256 + bank descriptors, dedupe
+                       across songs/targets (D2 - not only the samples the song's programs use)
+  sfx/                 RESERVED for the future sound-effect creation section (no reader in v1)
+  targets/<id>.bin     optional baked target + loss ledger cache (derived; invalidated by hub digest;
+                       absent by default)
+  ui/state.bin         optional view/selection/pane/effect-tab state (D6: non-authoritative)
 ```
 
-Extension is a placeholder to be decided at H4 (`.8c` or similar); no claim here.
+The extension is **`.8CT`** (D1). On save with a native stream the app surfaces the D3 warning that the source
+container of the samples must still exist; H4 decides whether the save is blocked or only warned, but the notice is
+mandatory.
 
 ### 120.5.3 Modes
 
@@ -213,14 +253,22 @@ Extension is a placeholder to be decided at H4 (`.8c` or similar); no claim here
   out of the file by default (derived, not authoritative).
 * Interop: export/import a "bundle" (project + assets folder) for sharing; self-contained is the default.
 
-## 120.6 Pillar D — batch conversion
+## 120.6 Pillar D — bulk open and bulk export
+
+Per D4 there is no blind folder-conversion operation. The workflow has two stages:
+
+1. **Bulk open** — the user selects a folder / `.m3u` / song list and opens every file into a session/library
+   (each song becomes a document; the project container may hold the collection).
+2. **Bulk export** — over the opened set, the user chooses a target and exports/converts; the operation reports
+   per-song fidelity and can be re-run on a subset.
 
 ### 120.6.1 Engine
 
-A headless batch engine in core, used by both the CLI and the UI (one implementation, two front-ends):
+A headless engine in core, used by both the CLI and the UI (one implementation, two front-ends). Work units:
 
-* Work unit: `BatchJob { input list, open options, target, target options, output kind (project | target file),
-  output dir, naming pattern, report path }`.
+* `BulkOpen { input list, open options }` → an opened set, with per-file status and failure isolation.
+* `BulkExport { opened set, target, target options, output kind (project | target file), output dir, naming
+  pattern, report path }`.
 * Isolation: each song runs through the same single-song open → hub → planner → export path; no second code path.
 * Determinism: same inputs + options → same outputs (timestamps confined to the manifest; digests tested).
 * Worker pool: N workers, each with its own context (no globals); per-worker memory budget; large banks streamed.
@@ -231,11 +279,13 @@ A headless batch engine in core, used by both the CLI and the UI (one implementa
 
 ### 120.6.2 Front-ends
 
-* CLI: `8cetra --batch --input <dir|m3u|list.txt> --target <driver> --out <dir> --report <path> [--jobs N]
-  [--continue-on-error] [--kind project|target]`; progress to stdout; stable exit codes.
-* UI: Song List multi-select → "Convert…" (target, output kind, folder, options) with a progress queue, cancel,
-  retry-failed, and a link to the report. Batch import of a folder of sources into native projects is the same
-  engine with `--kind project`.
+* CLI: `8cetra --open-list <dir|m3u|list.txt>` (bulk open; prints per-file status) and
+  `8cetra --export-list <loaded-set.json> --target <driver> --out <dir> --report <path> [--jobs N]
+  [--continue-on-error] [--kind project|target]`; progress to stdout; stable exit codes. The two flags can be
+  chained in one invocation for unattended runs, but the session is always opened (and reported) before export.
+* UI: Song List multi-select → "Open selected" (or open a folder/`.m3u`), then "Export selected…"/"Convert
+  selected…" (target, output kind, folder, options) with a progress queue, cancel, retry-failed, and a link to
+  the report. The same engine backs both.
 
 ### 120.6.3 Naming and collision
 
@@ -254,7 +304,7 @@ active driver/UI rounds.
 | **H2** | Input adapters emit the hub | L | H1 | Every existing input family imports through the hub with the same note/track counts as today; existing corpus gates unchanged; FF7-shaped model becomes a projection |
 | **H3** | Output descriptors + conversion planner | L | H2 | Descriptors for the existing writers; planner produces encode/approximate/drop + ledger; native short-circuit preserved (byte-exact gates green); cross-target matrix tests |
 | **H4** | Project file format | M | H1, H2 | Save/load digest equality; migration + corruption tests; autosave/recovery; native project exports byte-exact; UI open/save/recent |
-| **H5** | Batch conversion | M | H3, H4 | CLI + UI queue; corpus batch reports; deterministic outputs; resume/collision semantics tested |
+| **H5** | Bulk open + bulk export | M | H3, H4 | Bulk open a folder/`.m3u` into a session; bulk export over the opened set; corpus reports; deterministic outputs; resume/collision semantics tested |
 | **H6** | Hardening and freeze | M | H3–H5 | Perf (200-song sets), fuzz, plugin docs, capability schema versioned; docs/STATE updated; no regressions in existing gates |
 
 Dependencies are real but the phases are ordered so that H0/H1 (small) can start at any time without touching the
@@ -262,37 +312,51 @@ active product work.
 
 ## 120.8 Risks and open decisions
 
+Items carrying a RESOLVED tag were answered by the user on 2026-10-21 (120.0.1); the reasoning is kept because it
+explains the decision.
+
 1. **Hub vs native duplication.** Keep both; native is an anchor, hub is authoritative for editing/cross-target.
    Conflict rule: native edits regenerate the hub; hub edits stale the native stream; the export target decides the
-   path. Open: whether the hub mirrors native data or only records deltas.
-2. **"Support everything" scope.** Define targets as the writers that exist; hints at future targets (DS/Nitro
-   output) are allowed in descriptors but not built. The hub grows on demand, never speculatively.
+   path. **RESOLVED (D3):** the native anchor is always kept and existing samples are never replaced by an edit.
+   The remaining technical choice is whether the hub mirrors native data or records deltas (H2 decision).
+2. **"Support everything" scope.** **RESOLVED (D5):** targets are the seven existing writers only — `ff4`, `ff5`,
+   `ff6`, `ct` (SNES) and `ff7`, `ff8`, `ff9` (PSX); every other source defaults to `ff9`. The hub still grows on
+   demand and never speculatively.
 3. **Effect unit authority.** docs/32's schema is the canonical units; every conversion needs a measured law and an
    error bound. No generic "close enough".
 4. **Control flow / variables.** SMD/WDS and SSEQ carry variable/random/conditional commands. Policy: expand
    deterministic flow at import; keep the native stream for native export; drop variable-driven behaviour with a
    named diagnostic. No VM in the hub.
 5. **Timing domains.** Canonical ticks + tempo map; store native timing units per source for exact re-export.
-   Open: canonical PPQN (480 recommended) and rounding rules.
+   Open: canonical PPQN (480 recommended) and rounding rules — decide in H1.
 6. **Sample canonicalisation.** Decode to PCM16 + loop metadata, keep origin bytes; transcode per target; report
    loop-grid losses (PSX block quantisation is already documented, docs/26).
 7. **Voice allocation.** Hub tracks are logical; allocation is a target decision. Cross-target reduction policy
    (priority, merge non-overlapping, drop) must be deterministic and counted.
-8. **Project size/assets.** Embedded samples by default; global content-addressed cache is a later optimisation.
+8. **Project size/assets.** **RESOLVED (D2):** the full source sample library is embedded (content-hash deduped),
+   not only the samples a song uses. The global content-addressed cache stays a later optimisation; the full
+   library makes project files larger (a DS library is 11-20 MB compressed) and H4 must measure the result.
 9. **Migration.** There are no legacy projects to migrate; versioning starts at the first release. Older app
    refusing newer is acceptable and explicit.
 10. **Fixtures.** Projects with real samples are user data; tests use synthetic tiny banks; fixtures are never
     committed.
 11. **Performance.** Hub projection must not slow single-song open/play; target caches keyed by hub digest.
 12. **What first?** H0 then the H1 spike. These decide the schema with evidence before any refactor.
+13. **D3 warning semantics.** On save of a project with a native stream the app warns that the source container
+    must still exist; H4 decides whether that is a warning dialog or a blocking check, and whether the check is
+    path-existence only or a hash verification. (Must be surfaced either way.)
+14. **Collection and SFX container growth.** D2 asks the container to be prepared for song collections and a
+    future sound-effect section. v1 ships one song, but the manifest lists songs and `sfx/` is reserved now, so
+    adding them later is additive, not a format break.
 
 ## 120.9 Non-goals
 
 * No real-time cross-platform conversion during playback; conversion is an offline bake.
 * No claim of bit-exact audio on non-native targets; the ledger is the honesty mechanism.
-* No DS/XG output writers unless separately scoped; inputs can exist without outputs.
+* No DS/XG output writers (confirmed 2026-10-21, D5); inputs can exist without outputs.
 * The native byte-exact paths are never replaced by the hub; surgical patching stays for native targets.
-* No full DAW features (no audio tracks, mixing desk, plugins); this is a sequence/music project format.
+* No full DAW features (no audio tracks, mixing desk, plugins); this is a sequence/music project format. The
+  song-collection and sound-effect creation sections are container growth, not a DAW.
 
 ## 120.10 First steps when this is scheduled
 
