@@ -229,23 +229,32 @@ void clearExportPickerOrderForCheck();
                                   QString* error);
 
 // ---------------------------------------------------------------------------
-// Open Choice Modal (Folder PSF vs ROM SFC/SMC)
+// Open Choice Modal (File vs Folder) — two cards, 2026-10-21
 // ---------------------------------------------------------------------------
 
+// THE TWO WAYS IN, AS THE USER SPECIFIED THEM (2026-10-21): "change that to 2 options for now. First
+// option will be called 'File' where the user can open multiple file types, single songs or image files
+// like roms or ISOs (not yet supported) etc.. or 'Folder' where the collection loaded depends on which
+// files are selectively in a specific folder."
+//
+// The four former cards (FC/NES, SFC/SNES, PSX, File) collapsed into these two. The platform-specific
+// pickers are GONE from the modal but not from the application: the File card's picker lists every
+// container the old cards did (`.nes`, `.sfc`/`.smc`, `.spc`, the PSF family, and later ROM/ISO images),
+// and the extension decides which loader runs — the same dispatch the old SFC/SNES card already did for
+// `.spc` vs a ROM. Keeping one picker is what lets a file type that has no card yet (an ISO, a future
+// format) be opened the day its loader lands, without the modal growing a third time.
 enum class OpenChoice {
   Cancel = 0,
-  Folder = 1,
-  Rom = 2,
-  // AN NES CARD OF ITS OWN. FF1/2/3 are a different engine with a different container (iNES, not the
-  // SNES's), so folding them into the SNES card would offer the user one choice that opens two kinds
-  // of file with two different import paths behind it. The card says which.
-  NesRom = 3,
-  // ONE FILE, NOT A FOLDER AND NOT A ROM. The user's request: "start supporting individual SPC files
-  // PSF files? (without psflibs) ... individual SPCs and PSFs will only take the sample libraries from
-  // those files". This card is that entry point: one `.spc` snapshot or one `.psf`/`.minipsf` song, and
-  // the samples it plays come from inside it. The extension picks the loader (the `.spc` route or the
-  // PSF route), exactly as the SFC/SNES card already does for `.spc`.
-  File = 4,
+  // ONE FILE, OF ANY TYPE THE BUILD CAN READ. The extension picks the loader: `.nes` to `openNesRom`,
+  // `.sfc`/`.smc` to `openRom`, `.spc` to `openSpc`, everything else down the PSF route whose magic
+  // check decides whether the file IS a PSF. This card absorbs all four of the old ones; its comment in
+  // `shell.cpp` (`onFileOpenRequested`) records the per-extension dispatch in full.
+  File = 1,
+  // A FOLDER, WHOSE SELECTED FILES ARE THE COLLECTION. `folderSongPaths()` decides which files count
+  // (`.minipsf`, `.psf`, `.spc`, `.mini2sf`, `.2sf` today), so the collection is exactly the set of
+  // supported files sitting in that folder — the user's "the collection loaded depends on which files
+  // are selectively in a specific folder".
+  Folder = 2,
 };
 
 class OpenChoiceDialog : public QDialog {

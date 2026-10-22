@@ -5228,10 +5228,10 @@ void MainWindow::onFileOpenRequested() {
   OpenChoiceDialog choiceDlg(theme_, this);
   if (choiceDlg.exec() != QDialog::Accepted) return;
 
-  if (choiceDlg.choice() == OpenChoice::Folder ||
-      choiceDlg.choice() == OpenChoice::NesRom ||
-      choiceDlg.choice() == OpenChoice::Rom ||
-      choiceDlg.choice() == OpenChoice::File) {
+  // THE MODAL HAS TWO CHOICES NOW (the user, 2026-10-21): File and Folder. Both pause what is playing
+  // before a picker opens, so the guard below is on the choice rather than on a list of cards that used
+  // to exist — a third card added later is covered by construction.
+  if (choiceDlg.choice() == OpenChoice::File || choiceDlg.choice() == OpenChoice::Folder) {
     if (playback_.isPlaying()) {
       playback_.pause();
       transport_->setPlaying(false);
@@ -5251,41 +5251,79 @@ void MainWindow::onFileOpenRequested() {
     // THE LIST IS THE MODAL. Choosing a folder is choosing where the songs are; the picker that used to
     // sit in the Songs tab opens over it, and the load happens when the user accepts a row there. The
     // tab itself no longer has a list to fall back to.
-    showSongListDialog(SongListDialog::Mode::Folder);
-  } else if (choiceDlg.choice() == OpenChoice::NesRom) {
-    // THE NES CARD'S OWN PICKER. Its filter is `*.nes` alone, so the card that says "NES ROM" cannot
-    // lead a user to a Super Famicom file, and the loader is the NES one — no extension sniffing.
-    const QString start =
-        romPath_.empty() ? QString() : QString::fromStdString(romPath_.parent_path().string());
-    const QString filter =
-        QStringLiteral("%1;;%2").arg(uiText("io.filter.nesRom"), uiText("io.filter.allFiles"));
-    const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.nes"), start, filter);
-    if (chosen.isEmpty()) return;
-    openNesRom(std::filesystem::path(chosen.toStdString()));
-  } else if (choiceDlg.choice() == OpenChoice::Rom) {
-    const QString start = romPath_.empty() ? QString() : QString::fromStdString(romPath_.parent_path().string());
-    // THE SNES CARD ACCEPTS THREE FILE FAMILIES AND THE EXTENSION DECIDES WHICH LOADER RUNS (docs/40 for
-    // the `.nes` case). The filter lists them all so a user who reaches for the SFC/SNES card with any of
-    // them is not turned away: `*.sfc`/`*.smc` is a ROM holding many songs, `*.spc` is the SPC700's own
-    // snapshot of ONE song, and `*.nes` is tolerated because this card was the only ROM card before the
-    // NES card existed.
     //
-    // A `.spc` IS NOT A ROM AND MUST NOT GO THROUGH `openRom`: FF4's ROM path wants a HiROM image with a
-    // song table, while a snapshot has neither a copier header nor a table, and its song is already
-    // loaded. Sending one to `openRom` would fail at the ROM probe; sending one DOWN THE ROM PATH after a
-    // probe would be worse, because `SnesSongEntry::index` means "row in the ROM's song table" and a
-    // snapshot has no such row.
-    const QString filter = QStringLiteral("%1;;%2;;%3;;%4")
-                               .arg(uiText("io.filter.snesRom"), uiText("io.filter.spc"),
-                                    uiText("io.filter.nesRom"), uiText("io.filter.allFiles"));
-    const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.rom"), start, filter);
+    // THE COLLECTION IS THE FOLDER'S SELECTED FILES, NOT ITS NAME. `folderSongPaths()` is the definition
+    // of "which files count" (the PSF family plus `.spc` and the DS pair today), so a folder holding no
+    // supported file yields an empty list — which the modal shows rather than a folder that looks loaded
+    // and silently opens nothing. The status bar says the count so the state is legible without the
+    // modal: an empty folder is a wrong turn, not a load that failed.
+    const std::vector<std::filesystem::path> collection = folderSongPaths();
+    statusBar()->showMessage(
+        uiText("status.songlist",
+               {{"count", std::to_string(collection.size())},
+                {"folder", chosen.toStdString()}}),
+        8000);
+    showSongListDialog(SongListDialog::Mode::Folder);
+  } else if (choiceDlg.choice() == OpenChoice::File) {
+    // ---- FILE, THE ONLY FILE-SIDE CARD NOW (the user, 2026-10-21: "First option will be called 'File'
+    // where the user can open multiple file types, single songs or image files like roms or ISOs (not
+    // yet supported) etc.") ----
+    //
+    // ONE PICKER FOR EVERY CONTAINER THE OLD FOUR CARDS COVERED, plus the types whose loaders are still
+    // to come. The extension picks the loader, which is the same dispatch the old SFC/SNES card already
+    // ran for `.spc` versus a ROM — it is now the only dispatch, so the NES, SNES and individual-file
+    // routes all sit behind one filter rather than behind three cards:
+    //
+    //   .nes        -> `openNesRom`   (iNES image, FF1/FF2/FF3)
+    //   .sfc/.smc   -> `openRom`      (Super Famicom image, FF4/FF5/FF6/CT)
+    //   .spc        -> `openSpc`      (one SPC700 snapshot; NOT `openRom`, which wants a copier header
+    //                                  and a song table a snapshot does not have)
+    //   everything else -> `openSong` (PSF family, whose own magic check decides whether the file IS a
+    //                                  PSF; the tolerant `_lib` chain keeps a self-contained file's own
+    //                                  samples when its psflib is absent)
+    //
+    // ROM/ISO images of other kinds are LISTED but not yet decoded — the user named them "not yet
+    // supported" — and an extension with no loader still goes to `openSong`, whose magic check refuses
+    // it with a sentence in the status bar instead of silently doing nothing.
+    const QString start = romPath_.empty()
+                              ? (songFolderFilePath_.isEmpty()
+                                     ? QString()
+                                     : QFileInfo(songFolderFilePath_).absolutePath())
+                              : QString::fromStdString(romPath_.parent_path().string());
+    // THE FILTER NAMES EVERY TYPE THE FILE CARD ACCEPTS. `io.filter.individual` ships its own wildcard
+    // list inline, so the two Nintendo DS extensions are appended to that parenthesised list rather than
+    // rebuilding the localized description in a literal: `.mini2sf` is the same PSF-family container as
+    // `.minipsf` (version 0x24) and a `.2sf` may carry its own program, so without them this dialog hid
+    // the whole DS set. The SAVE filters (`io.filter.psf` in `exportPsf`) stay MiniPSF-only deliberately:
+    // writing a 2SF is unsupported.
+    QString songFilter = uiText("io.filter.individual");
+    const qsizetype wildcardEnd = songFilter.lastIndexOf(QLatin1Char(')'));
+    if (wildcardEnd > 0) {
+      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf"));
+    } else {
+      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf)")
+                       .arg(uiText("open.file"));
+    }
+    // The cartridge filters follow the song filter, then All files: the card promises multiple file
+    // types, so every type it can load must be one click inside this dialog rather than reachable only
+    // by switching to "All files" and knowing the extension.
+    const QString filter =
+        QStringLiteral("%1;;%2;;%3;;%4;;%5")
+            .arg(songFilter, uiText("io.filter.snesRom"), uiText("io.filter.nesRom"),
+                 uiText("io.filter.spc"), uiText("io.filter.allFiles"));
+    const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.file"), start, filter);
     if (chosen.isEmpty()) return;
-    const std::filesystem::path chosenPath(chosen.toStdString());
+    const std::filesystem::path chosenPath = akseq::ui::songPath(chosen);
     std::string extension = chosenPath.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (extension == ".nes") {
+      // THE NES ROUTE RETURNS VOID AND REPORTS THROUGH THE STATUS BAR (`status.rom.unsupported` for an
+      // image that is not FF1/FF2/FF3), which is where a user who picked the wrong file is already
+      // looking.
       openNesRom(chosenPath);
+    } else if (extension == ".sfc" || extension == ".smc") {
+      openRom(chosenPath);
     } else if (extension == ".spc") {
       // THE REFUSAL IS REPORTED. This call discarded its return value and its error, so a snapshot the
       // build cannot place (an FF4 file before this round, an unknown driver on any) produced NO sentence
@@ -5296,46 +5334,10 @@ void MainWindow::onFileOpenRequested() {
         statusBar()->showMessage(uiText("status.load.failed", {{"detail", spcError.toStdString()}}));
       }
     } else {
-      openRom(chosenPath);
-    }
-  } else if (choiceDlg.choice() == OpenChoice::File) {
-    // ---- ONE FILE, AND NOTHING ELSE (the user's request: "individual SPC files PSF files (without
-    // psflibs) ... individual SPCs and PSFs will only take the sample libraries from those files") ----
-    //
-    // The extension picks the loader, exactly as the SFC/SNES card already does for `.spc`; every other
-    // extension goes down the PSF route, whose own magic check decides whether the file IS a PSF. The
-    // samples come from inside the file: for an SPC that is the captured ARAM's sample directory (or, for
-    // FF4, the driver's loaded-sample record table in ARAM), and for a PSF the flattened program image.
-    // When a PSF still names a `.psflib` that is not beside it, `openSong`'s tolerant chain keeps the
-    // file's own data and the song imports from that; the status-bar notice then says so.
-    const QString start = songFolderFilePath_.isEmpty()
-                              ? QString()
-                              : QFileInfo(songFolderFilePath_).absolutePath();
-    // THE CATALOG'S FILTER TEXT SHIPS ITS WILDCARD LIST INLINE, so the two Nintendo DS extensions are
-    // appended to that same parenthesised list rather than rebuilding the localized description in a
-    // literal: `.mini2sf` is the same PSF-family container as `.minipsf` (version 0x24) and a `.2sf` may
-    // carry its own program, so without them this dialog hid the whole DS set. The SAVE filters
-    // (`io.filter.psf` in `exportPsf`) stay MiniPSF-only deliberately: writing a 2SF is unsupported.
-    QString individualFilter = uiText("io.filter.individual");
-    const qsizetype wildcardEnd = individualFilter.lastIndexOf(QLatin1Char(')'));
-    if (wildcardEnd > 0) {
-      individualFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf"));
-    } else {
-      individualFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf)")
-                             .arg(uiText("open.file"));
-    }
-    const QString filter = QStringLiteral("%1;;%2").arg(individualFilter, uiText("io.filter.allFiles"));
-    const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.file"), start, filter);
-    if (chosen.isEmpty()) return;
-    const std::filesystem::path chosenPath = akseq::ui::songPath(chosen);
-    std::string extension = chosenPath.extension().string();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    QString loadError;
-    const bool loaded =
-        extension == ".spc" ? openSpc(chosenPath, &loadError) : openSong(chosen, &loadError);
-    if (!loaded && !loadError.isEmpty()) {
-      statusBar()->showMessage(uiText("status.load.failed", {{"detail", loadError.toStdString()}}));
+      QString loadError;
+      if (!openSong(chosen, &loadError) && !loadError.isEmpty()) {
+        statusBar()->showMessage(uiText("status.load.failed", {{"detail", loadError.toStdString()}}));
+      }
     }
   }
 }

@@ -891,16 +891,15 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
     col->addWidget(card);
   };
 
-  // THE CARD ORDER THE USER SPECIFIED: FC/NES, then SFC/SNES, then PSX.
-  addCard("FC/NES", "open.nes", "open.nes.desc", OpenChoice::NesRom);
-  addCard("SFC/SNES", "open.rom", "open.rom.desc", OpenChoice::Rom);
-  addCard("PSX", "open.folder", "open.folder.desc", OpenChoice::Folder);
-  // ONE FILE, WITH THE SAMPLES IT ENCLOSES. A separate card rather than a new filter on the cards above,
-  // because those two answer "where are the songs" (a folder) and "which hardware cartridge" (a ROM);
-  // this one answers "here is the one file I have", which is the user's request. The badge is FILE
-  // rather than a platform because either container can arrive through it (an SPC from the SNES family,
-  // a PSF from the PlayStation one) and the loader is chosen by the extension.
+  // TWO CARDS, FILE FIRST (the user, 2026-10-21): "change that to 2 options for now. First option will
+  // be called 'File' ... or 'Folder'".
+  //
+  // The badge is no longer a platform name (FC/NES, SFC/SNES, PSX) but the KIND OF THING being opened —
+  // FILE / FOLDER — because with two cards the axis of choice is "one file I point at" versus "a folder
+  // that holds the collection", not which console it came from. The old platforms are still reachable:
+  // they live behind FILE, where the extension chooses the loader.
   addCard("FILE", "open.file", "open.file.desc", OpenChoice::File);
+  addCard("FOLDER", "open.folder", "open.folder.desc", OpenChoice::Folder);
 
   col->addSpacing(6);
   auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.cancel")), this);

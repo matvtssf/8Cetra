@@ -551,19 +551,21 @@ newsong.driver = 音楽システムドライバ
 newsong.tracks = トラック数
 newsong.driver.playable = 再生可能。ハードウェアチャンネル {channels}、AKAO {version}。
 newsong.driver.roadmap = ロードマップ: このドライバはまだ再生できません。チャンネル割り当て規則 ({channels} チャンネル) は記録されていますが未実装です。
+#. オープンモダイルの2枚のカード (2026-10-21)。従来は FC/NES、SFC/SNES、PSX、ファイルの4つだったものが、
+#. いまは正確に2つ: 「ファイル」1枚（このビルドが読める種類ならどれでも1ファイルを開く。拡張子がローダを
+#. 決定する: .nes、.sfc/.smc、.spc、PSF 系。他の種類の ROM / ISO イメージは一覧に出るがまだデコード不可）、
+#. そして「フォルダ」1枚（そのフォルダ内の対応ファイルがコレクションになる）。機種名はカードから消えたが
+#. アプリケーションから消えたわけではない。いまや「ファイル」の背後にあるため、今後のフォーマットにも3枚目は要らない。
 open.title = 開く
 open.prompt = 開く対象を選択してください:
-open.folder = フォルダ (FF7、FF8、FF9、PSX セット)
-open.folder.desc = PlayStation の PSF / MiniPSF 楽曲フォルダを開きます
-open.rom = ROM または SPC (FF4/FF6 の ROM、FF4/FF5/FF6/CT の .spc)
-open.rom.desc = スーパーファミコンのROMファイル（.sfc / .smc）または AKAO サウンドスナップショット1曲分（.spc）を開きます
-open.nes = ROM (FF1、FF2、FF3)
-open.nes.desc = ファミコンのROMファイル（.nes）を開きます — ファイナルファンタジー I / II / III
-#. 1ファイルだけの自己完結した楽曲ファイル。SPC スナップショットや PSF は曲とドライバと必要なサンプルを
-#. 内包しているため、ROM・psflib・ISO を隣に置く必要はありません。開いたときに出すステータスバーの
-#. 注意は status.enclosedSamples です。
-open.file = 単体の SPC / PSF ファイル
-open.file.desc = .spc または .psf / .minipsf を1ファイルだけ開きます。内包するサンプルのみを使用します
+open.folder = フォルダ
+open.folder.desc = フォルダを開きます。その中の対応ファイル（PSF / MiniPSF 楽曲、.spc スナップショット）がコレクションになります
+#. 1ファイルだけ・このビルドが読める種類ならどれでも。1枚のカードが従来の FC/NES、SFC/SNES、ファイルの
+#. 3枚を置き換える: 選択画面にすべてのコンテナを並べ、拡張子がローダを決定する。したがって1曲分の
+#. (.spc、.psf / .minipsf) もカートリッジイメージ (.nes、.sfc / .smc) も同じ窓から開ける。ビルドが
+#. ローダを持たない ROM / ISO などのイメージファイルも一覧には出るが、開けば成功を装わず「未対応」と報告する。
+open.file = ファイル
+open.file.desc = 1ファイルを開きます — 楽曲 (.spc、.psf / .minipsf) または ROM イメージ (.nes、.sfc / .smc)。未対応のイメージ種別は一覧に出ますが、まだデコードできません
 map.title = 楽器マッピング
 map.filter.placeholder = 楽器を絞り込む...
 map.prompt = 入力楽器を出力ドライバの楽器に対応付けます:

@@ -689,19 +689,23 @@ newsong.driver = Music system driver
 newsong.tracks = Track count
 newsong.driver.playable = Playable. {channels} hardware channels; AKAO {version}.
 newsong.driver.roadmap = Roadmap: this driver is not playable yet. Its channel allocation rule ({channels} channels) is documented but not implemented.
+#. THE TWO CARDS OF THE OPEN MODAL (2026-10-21). The modal used to offer four choices — FC/NES, SFC/SNES,
+#. PSX and File — and now offers exactly two: FILE, which opens one file of any type this build can read
+#. (the extension picks the loader: .nes, .sfc/.smc, .spc, the PSF family; ROM/ISO images of other kinds
+#. are listed but not yet decoded), and FOLDER, whose collection is the set of supported files sitting in
+#. that folder. The platform names are gone from the cards but not from the application: they live behind
+#. FILE now, so a future format needs no third card.
 open.title = Open
 open.prompt = What would you like to open?
-open.folder = Folder (FF7, FF8, FF9 and PSX sets)
-open.folder.desc = Open a folder of PlayStation PSF / MiniPSF songs
-open.rom = ROM or SPC (FF4/FF6 ROM; FF4/FF5/FF6/CT .spc)
-open.rom.desc = Open a Super Famicom / SNES ROM (.sfc, .smc) or a single AKAO sound snapshot (.spc)
-open.nes = ROM (FF1, FF2, FF3)
-open.nes.desc = Open a Famicom / NES ROM file (.nes) — Final Fantasy 1, 2 or 3
-#. A SINGLE, SELF-CONTAINED SONG FILE. The SPC snapshot or the PSF carries its own music and the samples
-#. it needs, so no ROM, psflib or ISO is required beside it. The status-bar notice it raises is
-#. status.enclosedSamples, whose sentence says what the trade-off is.
-open.file = Individual SPC or PSF file
-open.file.desc = Open one .spc or .psf / .minipsf file; only the samples it encloses are used
+open.folder = Folder
+open.folder.desc = Open a folder; the collection is the supported files inside it (PSF / MiniPSF songs, .spc snapshots)
+#. A SINGLE FILE, OF ANY TYPE THE BUILD CAN READ. One card replaces the old FC/NES, SFC/SNES and File
+#. cards: the picker lists every container and the extension decides which loader runs, so a single song
+#. (.spc, .psf / .minipsf) and a cartridge image (.nes, .sfc / .smc) arrive through the same window. Image
+#. files such as ROMs and ISOs that the build has no loader for are still listed, and opening one reports
+#. that rather than pretending it worked.
+open.file = File
+open.file.desc = Open one file — a song (.spc, .psf / .minipsf) or a ROM image (.nes, .sfc / .smc); unsupported image types are listed but not yet decoded
 map.title = Instrument Mapping
 map.filter.placeholder = Filter instruments...
 map.prompt = Map input instruments to output driver instruments:
