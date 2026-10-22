@@ -2215,6 +2215,10 @@ verification bar (AGENTS §7) ran green. Everything below is a measurement on th
 | 4 | `a7d65bb` | UI wiring: Open filter, folder list, `openSong`/`previewPlaySong` NDS branches, Song List dialog/pane rows, instrument-set guard, and the restored Song Info import-note lift — §5.4 |
 | 5 | `c851182` | B0 (standing-pitch reachability/lane/glyph) plus the docs/114 §3.6 matrix, docs/115 NDS addendum and docs/77 §5.7 — §6.4 |
 | 6 | this commit | §8 itself and the three screenshots |
+| 7 | `991a2a0` | measured-time ADSR conversion (§5.6/§8.6): DS envelope law from the SDK and host ARM7 tables, shared header `nds_envelope.h`, end-to-end tail test — superseded for the release anchor by §8.8 |
+| 8 | `02ed895` | bank builder uses the same measured-time conversion and reports slow-decay holds |
+| 9 | `a74aa9a` | docs for the FF4 Baron follow-up (§5.6 -40 dB anchor + program-change paragraph, §8.6 superseded note, §8.8), committed first |
+| 10 | `562d44f` | the three Baron fixes (release -40 dB anchor, track-envelope restatement after every `0xA1`, SBNK key-map regions + `psfinfo --nds-instruments`) and the Song Info note fix — §8.7/§8.8 |
 
 ### 8.2 The bar (AGENTS §7), measured on `build-ui` (Release/Ninja)
 
@@ -2232,11 +2236,13 @@ verification bar (AGENTS §7) ran green. Everything below is a measurement on th
 
 **Gate tests.** `tests/psf_2sf` **50/50** over all 186 `.mini2sf` + the three `.2sflib` (header, CRC,
 decompression, payload sizes, chain order, the carried overlay equal to the patched bytes, SDAT at program
-0xE91A4 / image 0xE919C, refusals). `tests/nds_import` **131/131**: container identity per game (INFO
+0xE91A4 / image 0xE919C, refusals). `tests/nds_import` **150/150**: container identity per game (INFO
 SEQ 612/59/66 with null sets 3/0/10, FAT 1439/393/159 with file types 474+470+471+24 / 59+59+59+216 /
 56+51+51+1), the mapping law (all 186 resolve; FF4's empty records == its missing indices; CT's duplicate
 index 13 has byte-identical overlays), the decode census below, the bank census below, the effect traps,
-the ADSR law and its rendered release tail (§8.6), a real Player render and an FF9 round trip.
+the ADSR law and its rendered release tail with the -40 dB anchor (§8.6/§8.8), the program-change envelope
+restatement (measured both ways through the Player), the source key-map data contract, the Song Info note
+as data, a real Player render and an FF9 round trip.
 
 **Decode census** (every valid sequence of all three sets, one playback pass, CALLs expanded, loops
 stopped at their first repeat):
