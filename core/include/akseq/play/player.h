@@ -91,7 +91,10 @@ struct PlayerOptions {
   // it just finds the lowest channel priority"), FF7 is `OneToOne`. The default keeps every existing
   // caller byte-identical.
   config::ChannelAllocation allocation = config::ChannelAllocation::OneToOne;
-  // HOW MANY HARDWARE VOICES THE SELECTED DRIVER ACTUALLY HAS. 0 means the chip's full voice count (24).
+  // HOW MANY HARDWARE VOICES THE SELECTED DRIVER ACTUALLY HAS. 0 means the SESSION DEFAULT — the PS1
+  // profile's 24 (since the chip grew to 48 voices for the two-core PS2 profile, falling through to
+  // the chip's full count would have silently doubled every unset caller; a PS2 session passes its
+  // profile's 48 explicitly).
   // THE USER'S 2026-10-18 REPORT: "In Final Fantasy IV, V, VI, and VII the VU meters should be 1:1 for
   // tracks to VU hardware meters. They're not. I'm seeing playback voices on channels higher than 8 for the
   // SNES music." The S-DSP has eight voices and the V1/V3/V4 drivers own one voice per track, so a SNES

@@ -382,6 +382,68 @@ int main() {
     }
   }
 
+  // =========================================================================
+  // [PS2] THE 48-VOICE PROFILE GRANTS WHAT THE 24-VOICE SESSION REFUSES.
+  //
+  // plan 122 §122.2.1 / the P1 exit "a PS2 session can play ... at 48 voices": thirty PARTS —
+  // one note per track, the shape thirty simultaneous notes actually have (a track sounds one
+  // voice; [4]'s same-track pile-up is the allocator-stress case and stays at 24) — with
+  // `hardwareVoices = 48` (kPs2Profile.voices). Nothing drops, all thirty voices sound, and
+  // voices 24..29 — impossible in a PS1 session — carry the overflow. [4] with unset
+  // hardwareVoices stays at 24 (the unset-means-PS1 fix), so the pair is the whole capacity
+  // contract in two blocks.
+  // =========================================================================
+  {
+    std::printf("[ps2] hardwareVoices=48 keys 30 parts, voices 24+ included\n");
+    std::vector<Track> tracks;
+    for (int t = 0; t < 30; ++t) {
+      tracks.push_back(makeTrack(0x20, 0, {noteEvent(48 + t, 2, 2000)}));
+    }
+    auto opts = options(ChannelAllocation::LowestPriority);
+    opts.bank = sharedBank();
+    opts.hardwareVoices = akseq::config::kPs2Profile.voices;  // 48
+    akseq::play::Player player(makeSequence(std::move(tracks)), opts);
+    run(player, static_cast<int>(frameAtTick(5)));
+    check(player.dynamicDrops() == 0, "thirty parts fit in the 48-voice profile");
+    check(player.notesTriggered() == 30, "exactly 30 notes were keyed on");
+    const std::uint64_t mask = player.soundingVoices();
+    std::printf("        sounding mask=0x%llx popcount=%d\n",
+                static_cast<unsigned long long>(mask), static_cast<int>(std::popcount(mask)));
+    check(std::popcount(mask) == 30, "all 30 parts are audible at once");
+    check(std::popcount(mask) > 24, "more voices sound than a PS1 session can hold");
+    check((mask >> 24) != 0, "voices in the second core's half (24..47) are carrying notes");
+    for (std::size_t voice = 24; voice < 30; ++voice) {
+      check(player.voiceStatus(voice).engaged, "voice " + std::to_string(voice) + " serves a part");
+      check(player.voiceLevel(voice) > 0, "voice " + std::to_string(voice) + " has level");
+    }
+    for (std::size_t track = 0; track < 30; ++track) {
+      check(player.voiceOfTrack(track) != 0xFF, "part " + std::to_string(track) + " published a voice");
+    }
+  }
+
+  // =========================================================================
+  // [PS2] THE PROFILE CONSTANTS THEMSELVES — the numbers every later phase reads
+  // (ARAM budget, VU 8/24/48 views, two cores) stop drifting silently if they are asserted.
+  // =========================================================================
+  {
+    std::printf("[ps2] HardwareProfile constants (docs/122 §122.2.1)\n");
+    const auto& p1 = akseq::config::kPs1Profile;
+    const auto& p2 = akseq::config::kPs2Profile;
+    check(std::string(p1.id) == "ps1" && p1.voices == 24 && p1.cores == 1, "PS1 profile is the 24/1 SPU");
+    check(p1.aramBytes == 512u * 1024u && p1.dacRate == 44100, "PS1 budget 512 KiB at 44.1k");
+    check(p1.vuViewCount == 0, "PS1 offers no VU view triplet (the 12/24 width rule stands)");
+    check(std::string(p2.id) == "ps2" && p2.voices == 48 && p2.cores == 2, "PS2 profile is 48 voices / 2 cores");
+    check(p2.aramBytes == 2u * 1024u * 1024u, "PS2 sample RAM is 2 MB (the oracle's own constant)");
+    check(p2.dacRate == 48000, "PS2 DAC rate is 48k (mix stays at the session rate — see driver.h)");
+    check(p2.vuViewCount == 3 && p2.vuViews[0] == 8 && p2.vuViews[1] == 24 && p2.vuViews[2] == 48,
+          "PS2 VU views are the user's 8 / 24 / 48 button triplet");
+    akseq::chip::spu::ChipState chip;
+    check(chip.ram.size() == akseq::chip::spu::kRamBytes,
+          "the chip's RAM vector is the wide (2 MB) one");
+    check(akseq::chip::spu::kVoiceCount == 48 && akseq::chip::spu::kVoicesPerCore == 24,
+          "the chip carries two cores of 24");
+  }
+
   // ===========================================================================
   // [5] FF9's RESERVED-VOICE CURSOR AND PERMISSION (docs/82 §82.2.8)
   // ===========================================================================
