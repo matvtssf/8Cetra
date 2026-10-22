@@ -154,5 +154,10 @@ DS/
 *.mini2sf
 *.2sflib
 *.psf2
+# PS2 / PSF2 fixtures (2026-10-21, the FFX round). `*.psf2` does NOT match `*.minipsf2` or
+# `*.psf2lib`, so all 92 FFX minipsf2 files plus ffx.psf2lib were unignored until this line —
+# one `git add -A` from 42 MB of copyrighted game data (dossier D9).
+*.minipsf2
+*.psf2lib
 tags_elpenguino.bat
 tags_manakoat.bat
