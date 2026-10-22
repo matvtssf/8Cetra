@@ -348,13 +348,41 @@ constexpr DriverInstrumentProfile kFf4Ds = makeProfile("ff4ds", false, kCtDs.mel
 // The general Nitro row: same format and same transcode, only the game is unidentified.
 constexpr DriverInstrumentProfile kNds = makeProfile("nds", false, kCtDs.melodic, kCtDs.drum);
 
+// FINAL FANTASY X — SQUARE PS2 / SPU2 (2026-10-21, docs/122/123). The WD REGION records carry the
+// envelope as the hardware ADSR1/ADSR2 words (exactly like the Sony/TOSE/XG records above), so the
+// four envelope effects are baked from the WD side; volume/pan/expression are BGM-stream commands the
+// import bakes into the model (0x22 -> 0xA3, 0x26 -> 0xAA; expression rides 0xA8); key splits are WD
+// regions resolved to a per-note program pick at import (the XG/sony nearest-region rule), which is
+// what the KeySplit slot's text promises. The stream has NO reverb-send command at all — no reverb
+// opcode appears anywhere in the 92-song corpus (docs/123 §123.3), so Reverb is unsupported by
+// measurement, not by omission. The sequence-level ADSR overrides 0x31/0x34/0x35 are consumed and
+// reported as import diagnostics rather than mapped (P3's effect work, docs/123 §123.8 item 5).
+constexpr DriverInstrumentProfile kFfx = makeProfile(
+    "ffx", false,
+    Methods{baked("0xA3 Volume baked from SquarePS2 0x22 channel volume"),
+            baked("0xAA Pan baked from SquarePS2 0x26 signed pan"),
+            unsupportedWith("the Square PS2 BGM stream has no reverb-send command (docs/123 §123.3)"),
+            baked("0xAD AttackRate baked from WD region ADSR1"),
+            baked("0xB1 SustainRate baked from WD region ADSR2"),
+            baked("0xBB SustainMode baked from WD region ADSR2 mode"),
+            baked("0xB2 ReleaseRate baked from WD region ADSR2"),
+            baked("0xA1 ProgramChange per WD instrument (regions flattened per key at import)")},
+    Methods{baked("0xA3 Volume baked from SquarePS2 0x22 channel volume"),
+            baked("0xAA Pan baked from SquarePS2 0x26 signed pan"),
+            unsupportedWith("the Square PS2 BGM stream has no reverb-send command (docs/123 §123.3)"),
+            baked("0xAD AttackRate baked from WD region ADSR1"),
+            baked("0xB1 SustainRate baked from WD region ADSR2"),
+            baked("0xBB SustainMode baked from WD region ADSR2 mode"),
+            baked("0xB2 ReleaseRate baked from WD region ADSR2"),
+            baked("0xA1 ProgramChange per WD drum key (regions flattened per key at import)")});
+
 // The table, in the registry's own order (ff7, ff8, ff9, ff1..ff6, then the two PlayStation non-AKAO
 // systems and their per-game rows). Order is data so a caller that lists drivers and their profiles
 // cannot put them in two different orders.
 constexpr DriverInstrumentProfile kProfiles[] = {kFf7,    kFf8,     kFf9,    kFf1,    kFf2,
                                                  kFf3,    kFf4,     kFf5,    kFf6,    kCt,
                                                  kFf5Psx, kFf1Psx,  kFf6Psx, kCtPsx,  kXgPsx,
-                                                 kCtDs,   kFf3Ds,   kFf4Ds,  kNds};
+                                                 kFfx,    kCtDs,    kFf3Ds,  kFf4Ds,  kNds};
 
 constexpr const DriverInstrumentProfile* findProfile(std::string_view id) noexcept {
   for (const DriverInstrumentProfile& profile : kProfiles) {

@@ -399,6 +399,7 @@ driver.title.ctds = クロノ・トリガー (ニンテンドーDS)
 driver.title.ff3ds = ファイナルファンタジー III (ニンテンドーDS)
 driver.title.ff4ds = ファイナルファンタジー IV (ニンテンドーDS)
 driver.title.nds = ニンテンドーDS (2SF)
+driver.title.ffx = ファイナルファンタジーX (プレイステーション2)
 driver.alloc = チャンネル割り当て
 driver.alloc.onetoone = トラックとチャンネルは 1 対 1 で対応します
 driver.alloc.alterning = トラックとチャンネルは 1 対 1 ですが、ADSR リリースが鳴っている間は別のチャンネルを使うことがあります

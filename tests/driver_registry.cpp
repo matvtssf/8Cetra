@@ -90,10 +90,22 @@ int main() {
   // DS sets end to end and exports them to the FF9 target (docs/121), and because `runningDriver()` refuses
   // a non-Current row, which would report the wrong hardware for a loaded DS song. XG (xgpsx) is the
   // twelfth, added with docs/118.
-  Check(currentCount == 16,
-        "sixteen drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9, the four PlayStation "
+  // SEVENTEEN NOW (2026-10-21, the PS2 round): the `ffx` row is the Square PS2/SPU2 input family —
+  // PSF2 containers with a Square BGM + WD bank (docs/122/123). `Current` because this build imports
+  // and plays all 92 FFX fixtures end to end through the registered ffx input driver (tests/ffx_import).
+  Check(currentCount == 17,
+        "seventeen drivers are marked Current: FF7, FF4, FF5, FF6, ct, FF8, FF9, the four PlayStation "
         "non-AKAO sources (ff5psx, ff1psx, ff6psx, ctpsx), xgpsx, the NDS game rows (ctds, ff3ds, "
-        "ff4ds) and the general nds row");
+        "ff4ds), the general nds row and ffx");
+  Check(driverById("ffx") != nullptr &&
+            driverById("ffx")->akaoVersion == akseq::config::AkaoVersion::SquarePs2,
+        "the ffx row exists and names the Square PS2 enumerator (not an AKAO version)");
+  Check(driverById("ffx")->budget.channels == 48 &&
+            driverById("ffx")->budget.aramBytes == 2u * 1024u * 1024u &&
+            driverById("ffx")->budget.maxTracks == 0,
+        "ffx states the PS2 hardware: 48 voices, 2 MB sample RAM, no fixed track ceiling (docs/123 §123.6)");
+  Check(akseq::config::preferredOutputTargetForSource("ffx") == "ff9",
+        "an FFX source targets ff9 until the ffx PSF2 writer registers (docs/122 §122.0 decision)");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff5psx")->status == DriverStatus::Current,
         "ff5psx is Current, because this build really does open FF5 PSX music");
@@ -187,9 +199,10 @@ int main() {
     // names the budget being drawn (docs/121 §5.4). A third "NDS" label would have to draw a budget this
     // build does not have.
     Check(onlyTheTwo, "every driver's chip label is one of exactly two strings");
-    Check(labelCount == 12,
-          "the twelve PlayStation-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO "
-          "sources + xgpsx + the four NDS rows)");
+    Check(labelCount == 13,
+          "the thirteen PlayStation-budget drivers take the PSX label (FF7/8/9 + the four non-AKAO "
+          "sources + xgpsx + the four NDS rows + ffx, whose 2 MB SPU2 budget is >= 512 KiB so the "
+          "PSX word remains the correct account of the bytes the pane draws)");
     // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
     // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
     // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the

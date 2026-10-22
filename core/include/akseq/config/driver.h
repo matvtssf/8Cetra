@@ -128,6 +128,13 @@ enum class AkaoVersion : std::uint8_t {
   // target the FF9 writer by default. It is not an AKAO version in either series and the enum value
   // exists so a loaded DS song reports the DS's own hardware rather than the PlayStation's.
   NdsSdat = 40,
+  // SQUARE PS2 / SPU2 — FINAL FANTASY X (2026-10-21, docs/122/123): the Square PS2 engine over
+  // Sony's libsd (BGM sequence + WD bank in a PSF2 container; the 128-opcode driver decoded in
+  // docs/123). A source-only system until the `ffx` PSF2 OUTPUT writer lands (the user's
+  // 2026-10-21 decision, docs/122 §122.0); imported songs target the FF9 writer by default
+  // (`kSourceOutputTargets`) exactly like the other source-only systems above. Not an AKAO
+  // version in either series — the family predicate answers None.
+  SquarePs2 = 41,
 };
 
 // WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
@@ -160,9 +167,10 @@ enum class AkaoVersionFamily : std::uint8_t {
     case AkaoVersion::ToseSntp:
     case AkaoVersion::SquareSmdWds:
     case AkaoVersion::NdsSdat:
-      // Not AKAO at all (docs/100-105, docs/118, docs/121): their imported songs carry the FF7-shaped
-      // model, so the family predicate answers None and no AKAO capability comparison can accidentally
-      // treat them as AKAO.
+    case AkaoVersion::SquarePs2:
+      // Not AKAO at all (docs/100-105, docs/118, docs/121, docs/123): their imported songs carry the
+      // FF7-shaped model, so the family predicate answers None and no AKAO capability comparison can
+      // accidentally treat them as AKAO.
       return AkaoVersionFamily::None;
     case AkaoVersion::Unknown:
       break;
@@ -493,6 +501,17 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"xgpsx", "driver.title.xgpsx", AkaoVersion::SquareSmdWds, DriverStatus::Current,
      ChannelAllocation::OneToOne, {24, 512u * 1024u, 25}, false, false},
 
+    // FINAL FANTASY X — SQUARE PS2 / SPU2 (2026-10-21, docs/122/123). The PSF2 input family's
+    // catalogue row: PSF2 container, Square BGM + WD bank, id "ffx" (the game-style id the Song
+    // List and the target tables talk about, like ff5psx/xgpsx above). SOURCE-ONLY for now —
+    // `kSourceOutputTargets` sends its songs to ff9 until the user-decided `ffx` PSF2 writer
+    // registers (docs/122 §122.0), at which point outputTargetForSource's same-id rule picks the
+    // writer up with no edit here. Allocation is dynamic (the measured corpus reaches 37 tracks
+    // over up to 48 voices — docs/123 §123.6); the budget states the PS2 hardware: 48 voices,
+    // 2 MB sample RAM (kPs2Profile), no fixed track ceiling.
+    {"ffx", "driver.title.ffx", AkaoVersion::SquarePs2, DriverStatus::Current,
+     ChannelAllocation::LowestPriority, {48, 2u * 1024u * 1024u, 0}, false, false},
+
     // NINTENDO DS — NITRO 2SF / SDAT (2026-10-21, docs/121). Three rows for one decoder, the Sony/TOSE
     // precedent: the id names the GAME because that is what the Song List, the default output target and
     // the user's imports talk about; the decoder is shared and the game is decided structurally (the
@@ -621,6 +640,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
+    case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -652,6 +672,7 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::ToseSntp: return "TOSE SNTp";
     case AkaoVersion::SquareSmdWds: return "SQUARE SMD/WDS";
     case AkaoVersion::NdsSdat: return "NDS SDAT/SSEQ";
+    case AkaoVersion::SquarePs2: return "SQUARE PS2 (FFX)";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -685,6 +706,8 @@ inline constexpr SourceOutputTarget kSourceOutputTargets[] = {
     {"ff3ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy III DS
     {"ff4ds", "ff9"},   // Nitro 2SF/SDAT — Final Fantasy IV DS
     {"nds", "ff9"},     // Nitro 2SF/SDAT — a standard archive whose game is not identified
+    {"ffx", "ff9"},     // Square PS2 (FFX) — ff9 until the ffx PSF2 writer registers (same-id rule
+                        // takes over then; docs/122 §122.0 decision + docs/123 §123.8 item 9)
 };
 
 [[nodiscard]] constexpr std::string_view preferredOutputTargetForSource(

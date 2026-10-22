@@ -48,8 +48,10 @@ double maxTempoFor(config::AkaoVersion version) noexcept {
     case AkaoVersion::ToseSntp:
     case AkaoVersion::SquareSmdWds:
     case AkaoVersion::NdsSdat:
+    case AkaoVersion::SquarePs2:
       // The PlayStation non-AKAO sources (docs/100-105), the Sony/TOSE rows, Xenogears' SMD/WDS
-      // (docs/118) and the Nintendo DS Nitro system (docs/120). Their imported songs are the FF7-shaped
+      // (docs/118), the Nintendo DS Nitro system (docs/120) and FFX's Square PS2 engine
+      // (docs/122/123). Their imported songs are the FF7-shaped
       // model and their default output target is FF9, but the tempo FIELD this function is asked about
       // is the session's running driver's; a session running one of these source rows plays the model,
       // so the honest ceiling is the model's own 16-bit period (as for the 2A03 sources above). The DS

@@ -77,6 +77,21 @@ target_compile_definitions(psf2_container PRIVATE "AKSEQ_FFXPS2_DIR=\"${CMAKE_SO
 add_test(NAME psf2_container COMMAND psf2_container)
 set_tests_properties(psf2_container PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FFX / SQUARE PS2 DECODER (docs/123 §123.2-§123.5). Detection, the 92-song import, the
+# measured track-count laws, dropped-opcode diagnostics discipline, and a 2 s non-silent render
+# of 109 Battle through the real Player. Fixture-gated on FFXPS2/ and exits 3 (SKIP) without it,
+# like psf2_container. FF7PSF/ is optional (the PSF1 rejection sub-check skips without it).
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(ffx_import ffx_import.cpp)
+  target_link_libraries(ffx_import PRIVATE akseq_core)
+  target_compile_options(ffx_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  target_compile_definitions(ffx_import PRIVATE
+      "AKSEQ_FFXPS2_DIR=\"${CMAKE_SOURCE_DIR}/FFXPS2\""
+      "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\"")
+  add_test(NAME ffx_import COMMAND ffx_import)
+  set_tests_properties(ffx_import PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 120)
+endif()
+
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)
 

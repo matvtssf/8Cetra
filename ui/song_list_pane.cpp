@@ -9,8 +9,10 @@
 #include "akseq/loc/loc.h"
 #include "akseq/psf/psf_file.h"
 #include "akseq/codec/nds/nds_import.h"  // looksLikeNdsImage / importNds: the Nintendo DS 2SF family
+#include "akseq/codec/ps2/square_ps2_import.h"  // importSquarePs2: the Square PS2 (FFX) PSF2 family
 
 #include "song_list_filter.h"
+#include "song_list_tabs.h"
 
 #include <QComboBox>
 #include <QFormLayout>
@@ -651,7 +653,18 @@ void SongListPane::parseSelectedFile() {
 
   auto chain = akseq::psf::loadChain(path);
   if (!chain.ok()) return;
-  auto program = akseq::psf::flatten(chain.value);
+  // PSF2 HAS NO PROGRAM TO FLATTEN (docs/123 §123.1): the song member's filesystem is the
+  // content, so the flatten below is skipped for a chain containing one and the ffx branch
+  // reads `psf2Files` instead — otherwise every .minipsf2 row would show dashes like an error.
+  const bool isPsf2Chain =
+      std::any_of(chain.value.begin(), chain.value.end(),
+                  [](const akseq::psf::Psf& member) { return member.isPsf2; });
+  akseq::psf::Result<akseq::psf::Program> program;
+  if (isPsf2Chain) {
+    program.value = akseq::psf::Program{};
+  } else {
+    program = akseq::psf::flatten(chain.value);
+  }
   if (!program.ok()) return;
 
   if (!chain.value.empty()) {
@@ -663,6 +676,38 @@ void SongListPane::parseSelectedFile() {
         infoRow(Field::Length).value->setText(formatTime(*s));
       }
     }
+  }
+
+  // FFX / SQUARE PS2 (docs/122/123): the same decoder the open path and the preview run, so the
+  // info row cannot disagree with what opening the song plays (the NDS branch below is this
+  // pattern's precedent — a family the FF7 `decode` cannot read).
+  if (isPsf2Chain) {
+    const akseq::psf::Psf& songMember = chain.value.back();
+    std::span<const std::uint8_t> bgm;
+    std::span<const std::uint8_t> wd;
+    for (const auto& [name, payload] : songMember.psf2Files) {
+      if (bgm.empty() && name.starts_with("music/") && name.ends_with(".bgm")) bgm = payload;
+      if (wd.empty() && name.starts_with("wave/") && name.ends_with(".wd")) wd = payload;
+    }
+    if (bgm.empty() || wd.empty()) return;
+    akseq::codec::psx::PsxImportOptions ffxOptions;
+    ffxOptions.maxModelTracks = akseq::codec::akao::kMaxModelTracks;
+    const auto imported = akseq::codec::ps2::importSquarePs2(bgm, wd, ffxOptions);
+    if (!imported.ok()) return;
+    infoRow(Field::Tracks).value->setText(QString::number(imported.value.sequence.tracks.size()));
+    double ffxBpm = 0.0;
+    std::uint16_t ffxPeriod = 0;
+    if (akseq::edit::findTempo(imported.value.sequence, &ffxPeriod, &ffxBpm)) {
+      infoRow(Field::Tempo).value->setText(QString::fromStdString(
+          akseq::loc::tr("transport.bpm", {{"value", QString::number(ffxBpm, 'f', 2).toStdString()}})));
+    }
+    const std::string ffxDriverId = imported.value.game.empty() ? "ffx" : imported.value.game;
+    if (const auto* ffxDriver = akseq::config::driverById(ffxDriverId); ffxDriver != nullptr) {
+      infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(ffxDriver->title)));
+      infoRow(Field::Akao).value->setText(
+          QString::fromStdString(std::string(akseq::config::akaoVersionName(ffxDriver->akaoVersion))));
+    }
+    return;
   }
 
   // NINTENDO DS NITRO (docs/120, 2026-10-21): a `.mini2sf` is not an AKAO image at all - it flattens to a

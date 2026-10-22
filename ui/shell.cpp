@@ -35,6 +35,7 @@
 #include "akseq/codec/psx/sntp_import.h"       // the TOSE "SNTp" input driver (FF6 PSX, CT PSX)
 #include "akseq/codec/smd/smd_import.h"  // the Xenogears SMD/WDS input driver
 #include "akseq/codec/nds/nds_import.h"  // the Nitro SDAT input driver (2SF / .mini2sf)
+#include "akseq/codec/ps2/square_ps2_import.h"  // the Square PS2 (FFX) input driver (PSF2 / .minipsf2)
 #include "akseq/codec/psx/sony_seq_import.h"   // the Sony SEQ+VAB input driver (FF5 PSX, FF1 Origins)
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
 #include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
@@ -5305,9 +5306,9 @@ void MainWindow::onFileOpenRequested() {
     QString songFilter = uiText("io.filter.individual");
     const qsizetype wildcardEnd = songFilter.lastIndexOf(QLatin1Char(')'));
     if (wildcardEnd > 0) {
-      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf"));
+      songFilter.insert(wildcardEnd, QStringLiteral(" *.mini2sf *.2sf *.minipsf2 *.psf2"));
     } else {
-      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf)")
+      songFilter = QStringLiteral("%1 (*.spc *.psf *.minipsf *.mini2sf *.2sf *.minipsf2 *.psf2)")
                        .arg(uiText("open.file"));
     }
     // "ALL SUPPORTED" IS THE FIRST ENTRY, and its wildcard list is HARVESTED from the other filters
@@ -9437,7 +9438,19 @@ void MainWindow::previewPlaySong(int row) {
     songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
     return;
   }
-  auto program = akseq::psf::flatten(chain.value);
+  // PSF2 HAS NO PROGRAM TO FLATTEN (docs/123 §123.1): the song member's filesystem IS the content,
+  // exactly as in openSong — the predicates below are gated on `flat` so the empty span never
+  // reaches a PS-X-EXE-shaped check, and the ffx branch imports from `psf2Files`.
+  const bool isPsf2Chain =
+      std::any_of(chain.value.begin(), chain.value.end(),
+                  [](const akseq::psf::Psf& member) { return member.isPsf2; });
+  const bool flat = !isPsf2Chain;
+  akseq::psf::Result<akseq::psf::Program> program;
+  if (flat) {
+    program = akseq::psf::flatten(chain.value);
+  } else {
+    program.value = akseq::psf::Program{};
+  }
   if (!program.ok()) {
     songListPane_->setPreviewStatus(false, uiText("songlist.preview.status.error"));
     return;
@@ -9474,32 +9487,62 @@ void MainWindow::previewPlaySong(int row) {
   // NO MAPPING MODAL HERE, deliberately: browsing a list must not ask a question per row, so the import's
   // own bank is used - the same sound the modal's "Convert Original" keeps. Arranging to FF7 samples is
   // still done by opening the song, which is where the choice belongs.
-  const bool isFf8 = akseq::codec::akao::looksLikeFf8Image(program.value.image);
-  const bool isFf9 = !isFf8 && akseq::codec::akao::looksLikeFf9Image(program.value.image);
+  const bool isFf8 = flat && akseq::codec::akao::looksLikeFf8Image(program.value.image);
+  const bool isFf9 = !isFf8 && flat && akseq::codec::akao::looksLikeFf9Image(program.value.image);
   // The PlayStation non-AKAO sources preview through the SAME importers the open path runs (2026-10-20,
   // docs/100-105), for the same reason the FF8/FF9 branch exists: a preview that used the FF7 decoder
   // would report "no AKAO sequence header" for every FF5/FF6/CT/Origins row.
-  const bool isPsxSony = !isFf8 && !isFf9 &&
+  const bool isPsxSony = !isFf8 && !isFf9 && flat &&
                          akseq::codec::psx::looksLikeSonySeqImage(program.value.image,
                                                                   program.value.loadVma);
-  const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony &&
+  const bool isPsxSntp = !isFf8 && !isFf9 && !isPsxSony && flat &&
                          akseq::codec::psx::looksLikeSntpImage(program.value.image,
                                                                program.value.loadVma);
   // SQUARE SMD/WDS (XENOGEARS, docs/118): the third PlayStation non-AKAO source. Structural detection;
   // it lands in the same canonical model and targets ff9 by default, like its siblings.
-  const bool isXg = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp &&
+  const bool isXg = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && flat &&
                     akseq::codec::smd::looksLikeXgImage(program.value.image,
                                                        program.value.loadVma);
   // NINTENDO DS NITRO (docs/120): the 2SF preview runs the SAME `importNds` the open path runs, for the
   // same reason the FF8/FF9 branch exists - the FF7 decoder below cannot read a DS ARM7 image, so a
   // preview through it would report the generic error for every .mini2sf row.
-  const bool isNds = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg &&
+  const bool isNds = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg && flat &&
                      akseq::codec::nds::looksLikeNdsImage(program.value.image);
-  if (isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg || isNds) {
+  // FFX / SQUARE PS2 (docs/122/123): claimed by the container (chain isPsf2), imported through the
+  // same decoder the open path runs — a preview that went through the FF7 decode would fail like NDS.
+  const bool isFfx = isPsf2Chain;
+  if (isFf8 || isFf9 || isPsxSony || isPsxSntp || isXg || isNds || isFfx) {
     akseq::codec::akao::Sequence sequence;
     std::shared_ptr<const akseq::play::AkaoBank> bank;
     QString importFailure;
-    if (isFf8) {
+    if (isFfx) {
+      const akseq::psf::Psf& songMember = chain.value.back();
+      std::span<const std::uint8_t> bgm;
+      std::span<const std::uint8_t> wd;
+      for (const auto& [name, payload] : songMember.psf2Files) {
+        if (bgm.empty() && name.starts_with("music/") && name.ends_with(".bgm")) bgm = payload;
+        if (wd.empty() && name.starts_with("wave/") && name.ends_with(".wd")) wd = payload;
+      }
+      if (bgm.empty() || wd.empty()) {
+        importFailure = QStringLiteral(
+            "FFX import: the PSF2 container has no music/*.bgm + wave/*.wd pair");
+      } else {
+        akseq::codec::psx::PsxImportOptions ffxOptions;
+        // Keep every part in the preview too: the open path keeps up to the 64-track model
+        // ceiling for a dynamic target, and a preview that clamped at 32 would disagree with
+        // opening the same row (37-track Other World).
+        ffxOptions.maxModelTracks = akseq::codec::akao::kMaxModelTracks;
+        auto imported = akseq::codec::ps2::importSquarePs2(bgm, wd, ffxOptions);
+        if (!imported.ok()) {
+          importFailure = QStringLiteral("FFX import: %1: %2")
+                              .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                   QString::fromStdString(imported.error.detail));
+        } else {
+          sequence = std::move(imported.value.sequence);
+          bank = std::make_shared<const akseq::play::AkaoBank>(std::move(imported.value.bank));
+        }
+      }
+    } else if (isFf8) {
       auto imported = akseq::codec::akao::importFf8(program.value.image, program.value.loadVma);
       if (!imported.ok()) {
         importFailure = QStringLiteral("FF8 import: %1: %2")
@@ -13030,7 +13073,7 @@ std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::v
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".minipsf" || ext == ".psf" || ext == ".spc" || ext == ".mini2sf" || ext == ".2sf" ||
-        ext == ".nes") {
+        ext == ".minipsf2" || ext == ".psf2" || ext == ".nes") {
       found.push_back(entry.path());
     }
   }
@@ -15970,7 +16013,22 @@ bool MainWindow::openSong(const QString& path, QString* error) {
                                     "encloses can be used. Copy %1 next to the songs and reopen the set")
                        .arg(QString::fromStdString(names));
   };
-  auto program = akseq::psf::flatten(chain.value);
+  // ---- PSF2 / FFX (docs/122/123): NO PROGRAM IMAGE EXISTS ---------------------------------------
+  //
+  // A PSF2 chain's content is its members' FILESYSTEMS (parse() refuses a program section), so
+  // flatten() would fail by design. Detection and the importer below work from the song member's
+  // own `psf2Files`; `program.value.image` stays empty for this family, which is also why every
+  // looksLike* predicate is gated on `flat` — an empty span must never reach one unguarded.
+  const bool isPsf2Chain =
+      std::any_of(chain.value.begin(), chain.value.end(),
+                  [](const akseq::psf::Psf& member) { return member.isPsf2; });
+  const bool flat = !isPsf2Chain;
+  akseq::psf::Result<akseq::psf::Program> program;
+  if (flat) {
+    program = akseq::psf::flatten(chain.value);
+  } else {
+    program.value = akseq::psf::Program{};  // no program: the filesystem members carry the song
+  }
   if (!program.ok()) {
     if (error) {
       *error = withLibraryNote(
@@ -16043,8 +16101,12 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // INFO/SEQ record. `importNds` needs that overlay (`psf::Program::overlayVma` / `overlay`), so the
   // selection is built from the flattened program here and the SONG RECORD is not guessed from the image.
   // Detection is structural and last, so the AKAO and PlayStation predicates above keep their files.
-  const bool isNds = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg &&
+  const bool isNds = !isFf8 && !isFf9 && !isPsxSony && !isPsxSntp && !isXg && flat &&
                      akseq::codec::nds::looksLikeNdsImage(program.value.image);
+  // FINAL FANTASY X / SQUARE PS2 (docs/122/123): claimed by the CONTAINER, not by a program image —
+  // the chain's version byte and the ffx.psf2lib tag (the registered ffx input driver's own
+  // predicate, so openSong's structural chain and the registry always agree on what "ffx" is).
+  const bool isFfx = isPsf2Chain;
   std::string ndsSourceId;
   if (isNds) {
     // The archive's own SYMB names identify the set ("ctds"/"ff3ds"/"ff4ds"); a standard Nitro archive
@@ -16065,6 +16127,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   // decides whether the modal opens; the target's allocation policy only decides the import's track shape.
   const std::string sourceSystemId = isFf8   ? "ff8"
                                      : isFf9 ? "ff9"
+                                     : isFfx  ? "ffx"
                                      : isXg  ? "xgpsx"
                                      : isNds ? ndsSourceId
                                      : isPsx ? psxSourceId
@@ -16074,7 +16137,77 @@ bool MainWindow::openSong(const QString& path, QString* error) {
   const bool sourceMatchesTarget = sourceSystemId == outputTarget;
   std::shared_ptr<const akseq::play::AkaoBank> importedBank;
   std::string importedBankLabel;
-  if (isFf8) {
+  if (isFfx) {
+    // ---- FFX / SQUARE PS2 (docs/122/123): THE SONG MEMBER'S OWN FILESYSTEM --------------------
+    //
+    // No program image exists (the flatten guard above), so this branch reads the chain's LAST
+    // member — the opened file, flagged `isSongMember` (psf2_container pins the ordering) — and
+    // calls the decoder directly, like every other family in this function. The BGM and WD are
+    // found by the measured member layout (docs/123 §123.1: music/*.bgm + wave/*.wd + psf2.ini).
+    const akseq::psf::Psf& song = chain.value.back();
+    std::span<const std::uint8_t> bgm;
+    std::span<const std::uint8_t> wd;
+    for (const auto& [name, payload] : song.psf2Files) {
+      if (bgm.empty() && name.starts_with("music/") && name.ends_with(".bgm")) bgm = payload;
+      if (wd.empty() && name.starts_with("wave/") && name.ends_with(".wd")) wd = payload;
+    }
+    if (bgm.empty() || wd.empty()) {
+      if (error) {
+        *error = withLibraryNote(
+            QStringLiteral("FFX import: the PSF2 container has no music/*.bgm + wave/*.wd pair"));
+      }
+      return false;
+    }
+    akseq::codec::psx::PsxImportOptions ffxOptions;
+    ffxOptions.mergeEmptyTracks = !dynamicOutputTarget;
+    // Same target-shaped ceiling as the other families (docs/86): a dynamic target keeps every
+    // part (the model holds 64; FFX reaches 37), a static one merges to its channel count.
+    ffxOptions.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kMaxModelTracks
+                                                    : akseq::codec::akao::kMaxTracks;
+    auto imported = akseq::codec::ps2::importSquarePs2(bgm, wd, ffxOptions);
+    if (!imported.ok()) {
+      if (error) {
+        *error = withLibraryNote(QStringLiteral("FFX import: %1: %2")
+                                     .arg(QString::fromStdString(akseq::base::codeName(imported.error.code)),
+                                          QString::fromStdString(imported.error.detail)));
+      }
+      return false;
+    }
+    seq_ = std::move(imported.value.sequence);
+    // The decoder puts its drop diagnostics on Sequence::diagnostics itself (square_ps2_import.cpp
+    // end of importSquarePs2), which is the channel the report loop at shell.cpp:~4836 prints —
+    // nothing to copy here.
+    auto bank = std::make_shared<akseq::play::AkaoBank>(std::move(imported.value.bank));
+    const std::size_t programs = bank->articulationCount();
+    loadedSourceBank_ = bank;
+    importedBank = std::move(bank);
+    importedBankLabel = imported.value.bankLabel + " (" + std::to_string(seq_.tracks.size()) +
+                        " tracks, " + std::to_string(programs) + " programs)";
+    sourceInstruments_ = std::make_shared<const akseq::codec::akao::SourceInstrumentSet>(
+        std::move(imported.value.sourceInstruments));
+    sourceProgramArtIds_ = imported.value.programArtIds;
+    driverId_ = "ffx";
+    // A REAL FF7 HOST IMAGE, for the export/instrument-catalogue paths exactly as the XG/PSX/NDS
+    // imports (same fallback order: beside the song, then the project's FF7 fixture set) — an FFX
+    // song exports to ff9 by default (kSourceOutputTargets) and the writer needs its host image.
+    if (flattened_.empty() || akseq::codec::akao::looksLikeFf8Image(flattened_) ||
+        akseq::codec::akao::looksLikeFf9Image(flattened_)) {
+      flattened_.clear();
+      std::filesystem::path hostPsf = songFolder_.empty() ? std::filesystem::path()
+                                                          : (songFolder_ / "101 The Prelude.minipsf");
+      if (hostPsf.empty() || !std::filesystem::exists(hostPsf)) {
+        hostPsf = "FF7PSF/101 The Prelude.minipsf";
+      }
+      if (std::filesystem::exists(hostPsf)) {
+        if (auto hostChain = akseq::psf::loadChain(hostPsf); hostChain.ok()) {
+          if (auto hostFlat = akseq::psf::flatten(hostChain.value); hostFlat.ok()) {
+            flattened_ = std::move(hostFlat.value.image);
+          }
+        }
+      }
+    }
+    arrangedOnHostBank_ = false;
+  } else if (isFf8) {
     akseq::codec::akao::Ff8ImportOptions ff8Options;
     ff8Options.mergeEmptyTracks = !dynamicOutputTarget;
     ff8Options.maxModelTracks = dynamicOutputTarget ? akseq::codec::akao::kV3MaxTracks

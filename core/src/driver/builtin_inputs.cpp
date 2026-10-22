@@ -10,8 +10,10 @@
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_import.h"
 #include "akseq/codec/psx/sntp_import.h"
+#include "akseq/codec/ps2/square_ps2_import.h"
 #include "akseq/codec/smd/smd_import.h"
 #include "akseq/codec/psx/sony_seq_import.h"
+#include "akseq/psf/psf_file.h"
 
 namespace akseq::driver {
 namespace {
@@ -285,6 +287,70 @@ const NdsInputDriver kFf3Ds("ff3ds", false);
 const NdsInputDriver kFf4Ds("ff4ds", false);
 const NdsInputDriver kNds("nds", true);
 
+// FINAL FANTASY X — SQUARE PS2 / SPU2 (docs/122/123). For a PSF2 file there IS no flattened
+// program image (parse() refuses a program section), so `InputBytes::image` for this family is
+// the RAW minipsf2 container bytes and `loadVma` is 0 — stated here because every other PSF
+// family hands `canRead` a PS-X EXE / 2SF overlay image instead. The structural claim is the
+// version byte plus the `_lib=ffx.psf2lib` tag the corpus carries 92/92 (docs/123 §123.1): a
+// cheap byte scan, no container parse, per the InputDriver contract.
+class FfxInputDriver final : public InputDriver {
+ public:
+  [[nodiscard]] std::string_view id() const noexcept override { return "ffx"; }
+  [[nodiscard]] config::AkaoVersion version() const noexcept override {
+    return config::AkaoVersion::SquarePs2;
+  }
+  [[nodiscard]] InputKind kind() const noexcept override { return InputKind::PsfImage; }
+
+  [[nodiscard]] bool canRead(const InputBytes& bytes) const noexcept override {
+    if (bytes.kind != InputKind::PsfImage) return false;
+    return codec::ps2::looksLikePsf2Ffx(bytes.image);
+  }
+
+  [[nodiscard]] base::Result<ImportedSong> read(const InputBytes& bytes,
+                                                 const ImportOptions& options) const override {
+    using codec::ps2::importSquarePs2;
+    ImportedSong song;
+    if (bytes.kind != InputKind::PsfImage) {
+      return {.value = std::move(song),
+              .error = {base::Code::UnsupportedValue, "the ffx driver reads a PSF2 container"}};
+    }
+    auto parsed = psf::parse(bytes.image);
+    if (!parsed.ok()) return {.value = std::move(song), .error = parsed.error};
+    if (!parsed.value.isPsf2) {
+      return {.value = std::move(song),
+              .error = {base::Code::UnsupportedValue, "not a PSF2 container"}};
+    }
+    const auto& files = parsed.value.psf2Files;
+    std::span<const std::uint8_t> bgm;
+    std::span<const std::uint8_t> wd;
+    for (const auto& [name, payload] : files) {
+      if (bgm.empty() && name.starts_with("music/") && name.ends_with(".bgm")) bgm = payload;
+      if (wd.empty() && name.starts_with("wave/") && name.ends_with(".wd")) wd = payload;
+    }
+    if (bgm.empty() || wd.empty()) {
+      return {.value = std::move(song),
+              .error = {base::Code::UnsupportedValue,
+                        "the PSF2 container has no music/*.bgm + wave/*.wd pair"}};
+    }
+    codec::psx::PsxImportOptions importOptions;
+    importOptions.mergeEmptyTracks = options.mergeEmptyTracks;
+    importOptions.maxSeconds = options.maxSeconds;
+    // The registry path has no target-driver context (same note as the PSX drivers above); keep
+    // every part — the model ceiling is 64 and FFX reaches 37 (docs/123 §123.6).
+    importOptions.maxModelTracks = codec::akao::kMaxModelTracks;
+    auto imported = importSquarePs2(bgm, wd, importOptions);
+    if (!imported.ok()) return {.value = std::move(song), .error = imported.error};
+    song.sequence = std::move(imported.value.sequence);
+    song.bank = std::move(imported.value.bank);
+    song.bankLabel = imported.value.bankLabel;
+    song.sourceDriverId = std::string(id());
+    song.report = imported.value.stats.diagnostics;
+    return {.value = std::move(song), .error = {}};
+  }
+};
+
+const FfxInputDriver kFfx;
+
 }  // namespace
 
 std::span<const InputDriver* const> builtinInputDrivers() noexcept {
@@ -293,10 +359,13 @@ std::span<const InputDriver* const> builtinInputDrivers() noexcept {
   // The two non-AKAO families were measured not to overlap the AKAO predicates (docs/100 §1.3,
   // docs/102 §3.3), and they are asked after FF8/FF9 because those are the more specific AKAO shapes.
   // The NDS rows run before ff7 for the same reason: a 2SF library image is an ARM7/SDAT image, not a
-  // PS-X EXE, but the FF7 predicate is general and must not be reached first.
+  // PS-X EXE, but the FF7 predicate is general and must not be reached first. ffx is a raw-PSF2
+  // container claim (version byte + ffx.psf2lib tag) that neither a flattened image nor a PSF1 can
+  // satisfy, so its position is only about not paying for it on other families — before ff7 with the
+  // other structural predicates.
   static const InputDriver* const kInputs[] = {&kFf8,   &kFf9,   &kFf5Psx, &kFf1Psx, &kFf6Psx,
                                                &kCtPsx, &kXg,     &kCtDs,   &kFf3Ds,  &kFf4Ds,
-                                               &kNds,   &kFf7};
+                                               &kNds,   &kFfx,    &kFf7};
   return kInputs;
 }
 
