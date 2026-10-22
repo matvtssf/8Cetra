@@ -33,6 +33,7 @@
 
 #include "akseq/codec/akao/akao_ff9_import.h"
 #include "akseq/codec/nds/nds_bank.h"
+#include "akseq/codec/nds/nds_envelope.h"
 #include "akseq/codec/nds/nds_import.h"
 #include "akseq/codec/nds/nds_sdat.h"
 #include "akseq/codec/nds/nds_seq.h"
@@ -55,6 +56,11 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
 
 int g_passed = 0;
 int g_failed = 0;
@@ -230,6 +236,132 @@ RenderStats render(const akseq::codec::akao::Sequence& sequence, const akseq::pl
   }
   stats.rms = stereo.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(stereo.size()));
   return stats;
+}
+
+// ---- the release-tail measurement (the user's "the release cuts a bit sharp" report) --------------
+//
+// Renders ONE note through the real Player and the song's own transcoded bank, at a known tempo, so the
+// tail can be timed from the note-off. The model events are the ones the importer would write: program 0,
+// the converted attack/decay/sustain/release, then a note with a 0.5 s gate (48 ticks at 120 bpm / 48 ppqn).
+// The measurement is the time from note-off to -40 dB (1% of the note's peak), which is what "the release
+// sounds cut off" means in samples.
+Event controlEvent(std::int32_t tick, std::uint8_t opcode, std::int32_t operand) {
+  Event e;
+  e.opcode = opcode;
+  e.operand = operand;
+  e.raw[0] = static_cast<std::uint8_t>(operand & 0xFF);
+  e.operandBytes = 1;
+  e.category = Category::Control;
+  e.tick = tick;
+  return e;
+}
+
+Event noteEvent(std::int32_t tick, std::int32_t duration, std::int32_t key) {
+  Event e;
+  e.opcode = 0x01;
+  e.operandBytes = 0;
+  e.category = Category::Note;
+  e.mnemonic = "Note";
+  e.tick = tick;
+  e.duration = duration;
+  e.deltaTime = duration;
+  e.key = key;
+  return e;
+}
+
+// -1 when the note never sounded (the caller reports that as a failure, not as a zero tail).
+struct TailProbe {
+  double noteOffLevel = 0.0;  // absolute sample level at the note-off; -1-level programs decayed already
+  double tailMs = -1.0;       // time from note-off back down to -40 dB of the note's peak
+  int program = -1;
+  int gateTicks = 8;
+};
+
+TailProbe probeTail(const akseq::play::AkaoBank& bank, int program, int gateTicks, int attackRate,
+                    int decayField, int sustainLevel, int releaseShift) {
+  constexpr unsigned kRate = 44100;
+  constexpr double kBpm = 120.0;
+  constexpr int kPpqn = 48;
+  constexpr double kSeconds = 3.0;
+
+  Sequence seq;
+  seq.ppqn = kPpqn;
+  seq.length = 4096;
+  seq.size = 4096 - 0x10;
+  Track track;
+  track.events.push_back(controlEvent(0, 0xA1, program));
+  track.events.push_back(controlEvent(0, 0xA3, 110));
+  track.events.push_back(controlEvent(0, 0xA8, 110));
+  track.events.push_back(controlEvent(0, 0xAD, attackRate));
+  track.events.push_back(controlEvent(0, 0xAE, decayField));
+  track.events.push_back(controlEvent(0, 0xAF, sustainLevel));
+  track.events.push_back(controlEvent(0, 0xB2, releaseShift));
+  track.events.push_back(noteEvent(0, gateTicks, 60));
+  Event endEvent;
+  endEvent.opcode = 0xA0;
+  endEvent.category = Category::End;
+  endEvent.tick = gateTicks * 4;
+  track.events.push_back(endEvent);
+  track.reachedEnd = true;
+  track.endTick = gateTicks * 4;
+  seq.tracks.push_back(std::move(track));
+
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kRate;
+  options.defaultBpm = kBpm;
+  options.loop = false;
+  options.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
+  options.playbackSeconds = kSeconds;
+  akseq::play::Player player(seq, options);
+  const std::size_t frames = static_cast<std::size_t>(kSeconds * kRate);
+  std::vector<std::int16_t> stereo(frames * 2, 0);
+  constexpr std::size_t kChunk = 512;
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::size_t n = std::min(kChunk, frames - done);
+    player.render(stereo.data() + done * 2, n);
+    done += n;
+  }
+
+  const double noteOffSeconds = static_cast<double>(gateTicks) / (static_cast<double>(kPpqn) * kBpm / 60.0);
+  const std::size_t noteOffFrame = static_cast<std::size_t>(noteOffSeconds * kRate);
+  const auto monoAt = [&](std::size_t i) {
+    return std::abs(0.5 * (static_cast<double>(stereo[i * 2]) + static_cast<double>(stereo[i * 2 + 1])));
+  };
+  // Peak of the sounding part (before the note-off).
+  double peak = 0.0;
+  for (std::size_t i = 0; i < noteOffFrame && i < frames; ++i) peak = std::max(peak, monoAt(i));
+  TailProbe out;
+  out.program = program;
+  out.gateTicks = gateTicks;
+  if (peak < 100.0) return out;  // never sounded
+  out.noteOffLevel = monoAt(noteOffFrame);
+  const double threshold = std::max(peak * 0.01, 20.0);  // -40 dB, with a floor for 16-bit quantisation
+  std::size_t lastAudible = noteOffFrame;
+  for (std::size_t i = noteOffFrame; i < frames; ++i) {
+    if (monoAt(i) >= threshold) lastAudible = i;
+  }
+  out.tailMs = 1000.0 * (static_cast<double>(lastAudible) - static_cast<double>(noteOffFrame)) /
+               static_cast<double>(kRate);
+  return out;
+}
+
+// The probe is about the release: among the bank's first articulations, take the one whose tail is the
+// LONGEST with the release under test. A one-shot sample that simply runs out cannot show a release tail,
+// and a bank full of those would make this check vacuous - so the search is over the bank, and the
+// falsifiability check compares the same articulation under the old mapping.
+TailProbe probeAudibleTail(const akseq::play::AkaoBank& bank, int attackRate, int decayField,
+                           int sustainLevel, int releaseShift) {
+  const int programs = std::min<int>(8, static_cast<int>(bank.articulations.size()));
+  TailProbe best;
+  for (int program = 0; program < programs; ++program) {
+    const TailProbe probe =
+        probeTail(bank, program, 8, attackRate, decayField, sustainLevel, releaseShift);
+    if (probe.tailMs >= 0.0 && probe.noteOffLevel >= 1000.0 && probe.tailMs > best.tailMs) {
+      best = probe;
+    }
+  }
+  return best;
 }
 
 }  // namespace
@@ -540,6 +672,73 @@ int main() {
       break;
     }
     check(foundDrums, "a CT song with a drum kit resolves its kit into model programs");
+  }
+  {
+    // THE ADSR LAW, BY MEASURED TIME (the user's "the release cuts a bit sharp" report, 2026-10-21). The
+    // conversion is not a rate-code inversion: the DS release law is the SDK's piecewise `CalcDecayCoeff`
+    // over its own 5.2095 ms envelope step, and the PS1 codes are chosen against this project's measured
+    // segment times. The FF4 corpus uses release bytes 100..124, so the old linear map put every note at
+    // PS1 shift 1..4 (a few ms). These checks pin the anchors and then measure a real tail through the
+    // Player + the song's bank, so a regression to the click cannot pass.
+    namespace nds = akseq::codec::nds;
+    check(nds::psxReleaseShift(110) == 13, "ADSR: DS release 110 maps to PS1 shift 13 (by time)");
+    check(nds::psxReleaseShift(118) == 12, "ADSR: DS release 118 maps to PS1 shift 12");
+    check(nds::psxReleaseShift(127) == 5, "ADSR: DS release 127 (fastest) maps to PS1 shift 5, not 0");
+    check(nds::psxReleaseShift(0) == 22, "ADSR: DS release 0 (8-minute tail) maps near the PS1 maximum");
+    check(nds::psxAttackRate(127) == 23, "ADSR: DS attack 127 is one 5.2 ms step -> PS1 rate 23");
+    check(nds::psxSustainLevel(127) == 15 && nds::psxSustainLevel(0) == 0,
+          "ADSR: DS sustain level 127 = full / 0 = silence");
+    check(nds::psxSustainLevel(64) == 3, "ADSR: DS sustain level 64 is a SQUARE level -> PS1 nibble 3");
+    check(nds::decaySustain(0, 0).saturated && nds::decaySustain(0, 0).sustainLevel == 15,
+          "ADSR: DS decay 0 is a hold (slower than any PS1 decay) -> hold at full level");
+    check(!nds::decaySustain(127, 127).saturated, "ADSR: a fast DS decay is not reported as a hold");
+
+    bool timesMatch = true;
+    bool monotone = true;
+    double worstRatio = 1.0;
+    int prevShift = 99;
+    for (int rate = 0; rate < 128; ++rate) {
+      const int shift = nds::psxReleaseShift(rate);
+      const double dsMs = nds::releaseMs(rate);
+      const double psxMs = nds::kPsxReleaseShiftMs[shift];
+      const double ratio = dsMs > psxMs ? dsMs / psxMs : psxMs / dsMs;
+      worstRatio = std::max(worstRatio, ratio);
+      if (ratio > 1.5) timesMatch = false;
+      // release byte -> faster release as the byte grows: the PS1 shift must not increase
+      if (shift > prevShift) monotone = false;
+      prevShift = shift;
+    }
+    check(timesMatch, "ADSR: every DS release byte maps to a PS1 time within 1.5x (worst " +
+                          std::to_string(worstRatio).substr(0, 4) + "x)");
+    check(monotone, "ADSR: the release mapping is monotone over all 128 bytes");
+
+    // The end-to-end tail: render the first FF4 song's own bank with the model events its import writes.
+    const std::vector<fs::path> ff4Songs = songsOf(dsDir / "FF4");
+    if (!ff4Songs.empty()) {
+      const LoadedSong song = loadSong(ff4Songs.front());
+      if (song.ok()) {
+        akseq::codec::nds::NdsSongSelection selection;
+        selection.overlayVma = song.overlayVma;
+        selection.overlay = song.overlay;
+        auto imported = akseq::codec::nds::importNds(song.image, song.loadVma, selection);
+        if (imported.ok()) {
+          const auto& bank = imported.value.bank;
+          // The converted values for the FF4 track envelope: attack 127 -> 23, decay 127/sustain 127 ->
+          // (0, 15), release 110 -> 13. This is what the importer wrote into the song (checked above).
+          const TailProbe now = probeAudibleTail(bank, 23, 0, 15, 13);
+          check(now.tailMs >= 400.0 && now.tailMs <= 1500.0,
+                "ADSR: the rendered release tail is " + std::to_string(static_cast<int>(now.tailMs)) +
+                    " ms for the 1.0 s DS release (program " + std::to_string(now.program) +
+                    ", was ~4 ms under the linear map)");
+          // FALSIFIABILITY: the old mapping's shift for the same byte is 4. A check that cannot tell the
+          // two apart would be worthless, so the old code is measured too and must be short.
+          const TailProbe old = probeTail(bank, now.program, now.gateTicks, 23, 0, 15, 4);
+          check(old.tailMs >= 0.0 && old.tailMs < 60.0,
+                "ADSR: the old linear mapping's shift 4 gives a " + std::to_string(static_cast<int>(old.tailMs)) +
+                    " ms tail, i.e. the click this check exists to catch");
+        }
+      }
+    }
   }
   {
     // Loops and CALLs: a corpus song that needs both must import with a loop pair and inlined calls.

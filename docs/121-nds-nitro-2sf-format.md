@@ -1096,10 +1096,10 @@ per-key counts are in `opcodes.csv` rows 0x00–0x7F.
 | `CD` | MODRANGE | u8 | modulation range (amount around the modulated parameter). Corpus uses 1..3. | 3 | 42 | 7 | 16 | folded into depth; report D6 | C(GB,NS,GS,LE,VT) M |
 | `CE` | PORTASW | u8 flag | portamento on/off. **Never used.** | 0 | 0 | 0 | 0 | PortamentoOn/Off (`0xDA`/`0xDB`) when seen | C(GB,NS,GS,LE,VT) M=0 |
 | `CF` | PORTATIME | u8 | portamento time. **Never used.** | 0 | 0 | 0 | 0 | `0xDA` speed operand when seen | C(GB,NS,GS,LE,VT) M=0 |
-| `D0` | ATTACK | u8 0..127 | envelope attack rate; **127 = fastest**. | 0 | 0 | 541 | 56 | `0xAD` = `127 − D0` (inverted) | C(NS,GS,LE,VT) M |
-| `D1` | DECAY | u8 0..127 | envelope decay rate; **127 = instant**. | 0 | 0 | 534 | 56 | `0xAE` = `round((127−D1)·15/127)` | C(NS,GS,LE,VT) M |
-| `D2` | SUSTAIN | u8 0..127 | envelope sustain **level**; 127 = full. GBATEK's SSEQ page says "sustain rate" (outlier; the SBNK table, VGMTrans and NitroStudio agree it is a level; SBNK's diagram shows a level) [C with conflict noted]. | 0 | 0 | 534 | 56 | `0xAF` = `round(D2·15/127)` (not inverted) | C(NS,GS,LE,VT) M |
-| `D3` | RELEASE | u8 0..127 | envelope release rate; **127 = longest**. | 0 | 0 | 543 | 56 | `0xB2` = `round((127−D3)·31/127)` (5-bit effective) | C(NS,GS,LE,VT) M |
+| `D0` | ATTACK | u8 0..127 | envelope attack rate; **127 = fastest (one 5.2 ms step)**. | 0 | 0 | 541 | 56 | `0xAD` = measured-time rate (127→23, 0→66) (§5.6) | C(NS,GS,LE,VT,SDK) M |
+| `D1` | DECAY | u8 0..127 | envelope decay rate; **127 = fastest**. | 0 | 0 | 534 | 56 | `0xAE`+`0xAF` chosen as a PAIR against the measured decay time (§5.6) | C(NS,GS,LE,VT,SDK) M |
+| `D2` | SUSTAIN | u8 0..127 | envelope sustain **level** (amplitude = `(D2/127)²`); 127 = full. GBATEK's SSEQ page says "sustain rate" — the SDK source stores `envSustain` and uses it as the decay target, so the page's label is the outlier [C(NS,GS,LE,VT,SDK)]. | 0 | 0 | 534 | 56 | `0xAF` = square-level nibble (64→3, 127→15) | C(NS,GS,LE,VT,SDK) M |
+| `D3` | RELEASE | u8 0..127 | envelope release rate; **127 = fastest (10.4 ms)**, not longest. | 0 | 0 | 543 | 56 | `0xB2` = measured-time shift (110→13, 118→12, 127→5) (§5.6) | C(NS,GS,LE,VT,SDK) M |
 | `D4` | LOOPSTART | u8 count (0 = infinite) | set the track loop start; `0xFC` jumps back here. All 13 corpus uses are operand 0 (infinite). | 13 | 0 | 0 | 4 | `0xC8` LoopStart + the tick/loop point | C(GB,NS,GS,LE,VT) M |
 | `D5` | EXPRESSION | u8 0..127 | second (expression) volume; combined percentage = `(VOL/127)^2 · (D5/127)^2` per NitroStudio; MIDI CC11 equivalent. | 750 | 0 | 20,672 | 94 | `0xA8` = `round(127·L2(D5)·L3(velocity))` | C(GB,NS,GS,LE,VT) M |
 | `D6` | PRINTVAR | u8 variable | debug print of a local variable. **Never used.** | 0 | 0 | 0 | 0 | dropped (report only if seen) | C(GB,NS,GS,LE,VT) M=0 |
@@ -1263,30 +1263,78 @@ line P9. `0xC9` portamento-control source key has no model carrier (the model gl
 sounding key): report D3. Both `0xCE`/`0xCF`/`0xC9` are unseen in this corpus (counts 0), so the path is
 only test-covered synthetically [C/D].
 
-**ADSR `0xD0`–`0xD3` — the inversion.** Model: the ADSR tab's field nodes (`0xAD` attack rate, `0xAE`
-decay rate, `0xAF` sustain level, `0xB2` release rate; the DS command set has no sustain-rate and no mode
-commands, so `0xB0`/`0xB1`/`0xB3`/`0xB7`/`0xBB`/`0xBF` are not emitted). The DS fields are 0..127 with
-**127 = fastest** except sustain level, where 127 = full/no decay (GBATEK SBNK; VGMTrans names;
-NitroStudio). The PS1 register fields the Player copies are the opposite: attack 7 bits (0 = fastest),
-decay 4 bits (0 = fastest), sustain level 4 bits (SL = (n+1)/16), release 5 bits (0 = fastest) [C:
-`akao_bank.cpp:53-92`, docs/46 §1]. **A raw copy inverts every envelope**:
+**ADSR `0xD0`–`0xD3` — converted BY TIME.** Model: the ADSR tab's field nodes (`0xAD` attack rate,
+`0xAE` decay rate, `0xAF` sustain level, `0xB2` release rate; the DS command set has no sustain-rate and no
+mode commands, so `0xB0`/`0xB1`/`0xB3`/`0xB7`/`0xBB`/`0xBF` are not emitted). `D0`–`D3` are the **SSEQ
+player's own envelope bytes**, not hardware registers: the DS channel registers have no envelope at all
+(GBATEK SOUNDxCNT is volume/pan/length only), so the envelope is advanced by the ARM7 sound library once
+per interval-timer notification. The law is therefore readable from the SDK itself and was read + measured
+in the 2026-10-21 follow-up (the user's "the release cuts a bit sharp"):
 
-```
-0xAD attack  = clamp(127 - D0, 0, 127)                        // both 7-bit, inverted
-0xAE decay   = clamp(round((127 - D1) * 15.0/127.0), 0, 15)    // 4-bit, inverted
-0xAF sustain = clamp(round(D2 * 15.0/127.0), 0, 15)            // level, NOT inverted
-0xB2 release = clamp(round((127 - D3) * 31.0/127.0), 0, 31)    // 5-bit effective, inverted
-```
+* **Step**: `SND_StartIntervalTimer` (NitroSDK `SND_main.c`) sets a periodic alarm of 2728 OS ticks at the
+  ARM7 64-prescaled timer (33,513,982/64 Hz), i.e. **5.20954 ms** per envelope step — the same "one cycle"
+  the SDAT spec describes for the sequencer.
+* **Amplitude domain**: attenuation `0` = full, `-92544` = silence (`723·128`), stored as dB × 128.
+* **Attack**: per step `a = -((-a * C) >> 8)`, with `C = 255 - rate` for rate < 109 and the SDK's 19-entry
+  `sAttackCoeffTable` ({0,1,5,14,26,38,51,63,73,84,92,100,109,116,123,127,132,137,143}) for 109..127. Rate
+  127 has `C = 0`: one step (5.2 ms), not an instant. Rate 0 is an 8.6 s swell. The table was found at
+  program-relative `0xF280` in the host ARM7 image, byte-for-byte equal to VGMTrans's independent
+  `ATTACK_TIME_TABLE`.
+* **Decay / release**: `CalcDecayCoeff(rate)` per step — `127 → 0xFFFF`, `126 → 0x3C00`, `v < 50 → 2v+1`,
+  else `0x1E00/(126-v)` — decaying from full scale to the sustain floor (decay) or to silence (release).
+  This is a **piecewise curve**, not a linear rate scale: release 110 is a 1,005 ms tail, 127 is 10.4 ms,
+  36 is 6.6 s.
+* **Cross-check**: VGMTrans's `NDSInstrSet.cpp` independently states the same law — its `INTR_FREQUENCY`
+  is `(2728·64)/33,513,982`, its `getFallingRate` is the same piecewise coefficient, its attack loop is the
+  same recurrence. Its `DECIBEL_SQUARE_TABLE` is a *clamped* variant (levels 0..8 all ≈ -480) because it
+  emits DLS instruments; the SDK source and the host ARM7 image both carry the full table the envelope law
+  actually uses (`-32768, -722, -721, -651, ...`), which is what this conversion uses.
+* **Sustain**: a LEVEL, and its amplitude is the **square** of the byte: the SDK's `SNDi_DecibelSquareTable`
+  holds `400·log10(level/127)` in 0.1 dB units, i.e. amplitude `(level/127)²`. The sustain phase holds that
+  level (there is no sustain-rate command — GBATEK's "SUSTAIN RATE" label on `D2` is wrong; the SDK stores
+  `envSustain` and uses it as the decay target, and the SBNK record's third envelope byte is the same level).
 
-`0xAF` at `D2 = 0` maps to SL 0, which the PS1 SPU reads as 1/16 amplitude, not silence — the closest
-representable level (approximation line P7). The exact envelope *curves* differ (DS attack `a·E/255` per
-tick, decay/release linear decrements per GBATEK SBNK; PS1 exponential step tables per docs/46); the
-mapping preserves order and endpoints, not times — [C/U] L5. **Do not inherit docs/46 §5's SNES↔PS1
-inversion table:** the DS envelope is a driver-software envelope with its own per-tick law; only the
-ordering fact is reused. Release width is a trap: the model event's operand is a 7-bit byte but the SPU
-field is 5 bits (`releaseRate & 0x1F`), so write 0..31; 32..127 would alias (32 → 0, an instantaneous
-release) [C]. FF4 is the **only** corpus user of `D0`–`D3` (all 56 songs, ~540 events each), so this path
-is exercised by real data exactly once in the three sets.
+The conversion therefore lives in `core/include/akseq/codec/nds/nds_envelope.h`, and it is **chosen by
+measured time**, not by rate-code position: the DS law gives an intended time for each segment, and the PS1
+code is the one whose segment time — measured through this project's own SPU model
+(`scratch/nds/lead/psx_env_probe.cpp`, 44.1 kHz, raw output saved beside it) — is the closest ratio. Anchors
+[M]:
+
+| DS byte | DS segment | PS1 code | PS1 measured | note |
+|---|---|---|---|---|
+| attack 127 | 5.2 ms | `0xAD` 23 | 5.0 ms | one step |
+| attack 64 | 187.5 ms | `0xAD` 44 | 185.7 ms | |
+| attack 0 | 8.6 s | `0xAD` 66 | 8.3 s | |
+| decay 127 / sustain 127 | 0 ms | `0xAE` 0, `0xAF` 15 | 0 ms | hold at full |
+| decay 0 / sustain 0 | 482 s | `0xAE` 15, `0xAF` 15 | hold | DS decay 0 is a hold (0.2 %/s); the PS1 cannot express it, reported |
+| release 118 | 505 ms | `0xB2` 12 | 505 ms | |
+| release 110 | 1,005 ms | `0xB2` 13 | 1,010 ms | every FF4 track |
+| release 100 | 1,636 ms | `0xB2` 14 | 2,019 ms | |
+| release 64 | 3,923 ms | `0xB2` 15 | 4,039 ms | |
+| release 36 | 6.6 s | `0xB2` 16 | 8.1 s | FF4's slowest use |
+| release 0 | 482 s | `0xB2` 22 | 517 s | |
+| sustain 64 | amplitude 25 % | `0xAF` 3 | 25 % | square level |
+| sustain 127 | full | `0xAF` 15 | full | |
+
+**The first version of this section got it wrong**, and it is kept here as the record: it mapped the code
+positions linearly (`0xAD = 127-D0`, `0xAE = (127-D1)·15/127`, `0xB2 = (127-D3)·31/127`) and argued that
+"the curves differ, only the order is preserved". That is not an approximation of this envelope, it is a
+different envelope: for the FF4 corpus's release bytes (100..124) the linear map lands on PS1 shifts 1..4,
+which this project's SPU model measures at 1.5..5.4 ms, while the DS's own law gives 0.4..1.6 s. That is a
+~190x error at the release byte every FF4 track uses, and it is exactly the audible click the user
+reported. The old text also said `D2` "is not inverted" — true, but beside the point: what matters is that
+it is a square level, and that the decay rate and this level are one pair because the decay time depends on
+the level it stops at.
+
+What remains approximate, and is reported: a DS decay slower than the PS1's slowest field (3.3 s) is a
+**hold at full** when it would take more than 4× that (the DS decay byte 0 is a hold; `stats.adsrSaturated`
+counts these); a genuinely slow decay between 3.3 s and 13.2 s takes the slowest field and the real sustain
+floor; and a quiet note's release is matched on full-scale time, so it rings a little longer than the DS
+envelope would (the extra attenuation terms are only a few dB of the 90 dB envelope). Release width is
+still a trap: the model event's operand is a 7-bit byte but the SPU field is 5 bits (`releaseRate & 0x1F`),
+so the conversion writes 0..31; 32..127 would alias (32 → 0, an instantaneous release) [C]. FF4 is the
+**only** corpus user of `D0`–`D3` (all 56 songs, ~540 events each), so this path is exercised by real data
+exactly once in the three sets — and it is the set the user heard.
 
 **Tempo `0xE1`.** The model's tempo operand is a period: `BPM = period/214.998204` (`akao_effect_map.h:98-114`;
 `player.cpp:447-503`). So:
@@ -1423,7 +1471,10 @@ corpus itself (tens of thousands of `0xA8` events, docs/114 §3.3) [C/D].
 4. **Loop count +1.** DS counts repeats, the model counts passes.
 5. **Call expansion is bounded and single-level in this corpus, but must be bounded generally** (a
    recursive call is a real file; report, do not hang).
-6. **ADSR inversion.** Three of the four fields invert; sustain level does not. Release is written 0..31.
+6. **ADSR is converted by time, not by rate-code position.** The DS envelope is the SSEQ player's own
+   software envelope (5.2095 ms step, piecewise decay law, square sustain level); the PS1 fields are chosen
+   against this project's MEASURED segment times. A linear code inversion produces a different envelope
+   (a 5 ms click where the DS has a 1 s release). Release is written 0..31; see §5.6 and §8.6.
 7. **No reverb sends.** Emitting a preset or a `0xEA` depth without a send creates a rack row that
    cannot sound and an export claim the source never made.
 8. **CALL/JUMP are not emitted as model events.** They are inlined; the model has no call/return and no
@@ -1640,7 +1691,7 @@ column is the existing tab and typed node that reads it.
 | portamento control `0xC9` | u8 key | **(d) D3** | none | — | model glides from the previous key |
 | mod depth/speed/type/range/delay `0xCA`–`0xCD`, `0xE0` | u8 ×4, s16 | **(a)** (D6/D7) | `0xB4`+`0xB5` / `0xB8`+`0xB9` / `0xBC`+`0xBD` | Vibrato / Tremolo / Pan → arm+depth nodes | type selects the family; range folded (D6); pan delay dropped (D7); L3/L4 |
 | portamento on/time `0xCE`/`0xCF` | bool / u8 | **(a)** | `0xDA`/`0xDB` | Pitch → PortamentoArm/Off | L6 [U]; zero corpus usage; P9 |
-| ADSR `0xD0`–`0xD3` | u8 ×4 | **(a)** | `0xAD`/`0xAE`/`0xAF`/`0xB2` | ADSR → four field nodes | inverted + quantised; L5; P7 |
+| ADSR `0xD0`–`0xD3` | u8 ×4 | **(a)** | `0xAD`/`0xAE`/`0xAF`/`0xB2` | ADSR → four field nodes | converted BY TIME (§5.6, §8.6); sustain is a square level; slow decays become a hold; L5 resolved |
 | loop start `0xD4` / loop end `0xFC` | u8 / — | n/e | `0xC8` + `0xC9`/`0xCA`; `Track::loopPoint/loopEnd` | Main/timeline | counts +1; L7 |
 | expression `0xD5` | u8 | **(a)** | `0xA8` = law(D5·velocity) | Volume → ExpressionSet | velocity multiplies at every note |
 | tempo `0xE1` | u16 BPM | **(a)** | `0xE8` period = `round(BPM·214.998204)` | Tempo (fixed tab) | exported as `FE 00` converted; P8 |
@@ -1684,7 +1735,7 @@ classification does not change with a law.
 | **L2** | pitch-bend law | [C] settled **linear**: `SND_SetTrackPitch` "±64 = one half-note" makes bend `bend·range/128` semitones; VGMTrans/sseq2mid agree; the NitroStudio wiki's squared sentence is rejected by the SDK's unit | **linear**, default range 2 | nothing; keep tests at range 2/12 (only ±1 LSB rounding is [U3]) |
 | **L3** | DS modulation rate | [C] `SND_SetTrackModSpeed`: speed 0..255, default 16 ≈ 6.4 Hz, doubling doubles the frequency ⇒ `Hz = 0.4·speed`; the model side's law is the Player's `lfoRateHzForCode` (`player.cpp:1546-1557`) | `rateCode = f(0.4·speed)`, form 6 (sine) when ≤ 6.25 Hz else form 9 (triangle) | a DS trace of the LFO output; the SDK law is good enough for ±3 % at default |
 | **L4** | DS modulation depth/range | [C] SDK: depth 127 = exactly one half-note for the default (pitch) type; volume/pan types unstated; range operand unstated. FF7 vibrato depth law measured at ~1.017 cents p-p per unit (docs/32 §3); the Player's own depth law is `player.cpp:1770-1799` — check the conversion against THAT function | pitch: `depthCentsPP = depth·200/127`, `modelDepth = round(depthCentsPP/1.017)` with the `0xB5` wide bit when >127; volume/pan: identity | a DS trace/audio measurement per type |
-| **L5** | DS envelope law | [C] GBATEK SBNK: attack `a·E/255` per tick, decay/release linear decrements, sustain **level**; PS1 law docs/46 §1 (AR 0 fastest, DR 0 fastest, SL (n+1)/16, RR 0..31, exponential curves) | the ordering inversion + range quantisation of §4.4 | a per-tick DS trace of a synthetic envelope; conflict noted (GBATEK SSEQ page calls D2 a rate) |
+| **L5** | DS envelope law | **[M]** read from the NitroSDK source (`SND_exChannel.c`, `SND_main.c`) and the tables in the host ARM7 image: 5.2095 ms interval-timer step, exponential attack with a one-step floor at 127, `CalcDecayCoeff` piecewise decay/release, square sustain level (`DecibelSquareTable`), hold sustain phase; PS1 segment times **[M]** through this project's own SPU model. §5.6 and `nds_envelope.h`. | conversion BY MEASURED TIME (attack rate, decay-pair, release shift, sustain nibble); slow DS decays reported as a hold | nothing open: the remaining difference is the PS1's decay-time ceiling, reported as P7 |
 | **L6** | portamento time unit `0xCF` | [U] no reference states it | 1:1 in ticks, approximation line P9 | a DS trace of a portamento over a known tick count |
 | **L7** | loop count bridge (`D4` repeats vs `C9` passes) | [C] sseq2mid decrements P1 per loop end (`ref_sseq2mid.c:1033-1061`); the model's `C9` counts passes (`timeline_expand.cpp:67-69`) | `modelOperand = P1 + 1`; `0xCA` for P1 = 0; P1 = 255 → operand 0 (256 passes) | one looped corpus song's expanded length against its declared length |
 | **L8** | notewait default `0xC7` | [C] conflict: NitroStudio says the default is **on**; VGMTrans starts `noteWithDelta = false` | decode with the corpus's own value; document "on" as the default for a future file and record the mode | a corpus decode sanity check (the 724/724 oracle already settles it for these sets) |
@@ -1839,7 +1890,7 @@ song with its count) [C/D]:
 * **P4** `carried N pan positions 1:1; the DS pan law is constant-power (-3 dB centre) and the Player's is max-side, so the stereo image differs.`
 * **P5** `converted N x SSEQ pitch bend to 0xC0+0xD8 pairs: offset = bend x bendRange / 128 semitones; the model's tuning step is 0.09375 semitone (at most 4.7 cents error), and the Player applies the pair to sounding voices from the event's frame on.`
 * **P6** `converted N x SSEQ modulation changes to <vibrato|tremolo|pan LFO> arm/depth events: rate from the Nitro SDK law (0.4 Hz per speed unit), depth/waveform approximated (<law status>), and the model's arm event restarts the LFO where the DS driver keeps its phase.`
-* **P7** `re-ordered and quantised N x SSEQ envelope fields: DS rates run 127 = fastest while the PS1 fields run 0 = fastest; decay/sustain level are 0..15 and the release rate is 0..31.`
+* **P7** `converted N x SSEQ envelope fields by MEASURED TIME: DS attack/decay/release pick the PS1 code whose measured segment time is closest (the NitroSDK's own 5.2095 ms step law), the DS sustain level is a square level, and a decay slower than the PS1's slowest field becomes a hold.`
 * **P8** `converted N x SSEQ tempo values to the FF7 0xE8 law (period = BPM x 214.998204); an FF9 export rescales to its own divisor.`
 * **P9** `converted N x SSEQ portamento time to 0xDA's speed operand: the DS time unit is unmeasured and was used 1:1 in ticks.`
 * **P10** `converted the DS tie mode to 0xCC/0xCD SlurOn/SlurOff: the Slur tab shows it and the Player retunes the sounding voice at the next note boundary.`
@@ -1893,10 +1944,10 @@ that space [C: `model_opcodes.md` §0-1].
 | portamento control `0xC9` | none | source key; glide from previous key | — | — | D3 | — |
 | mod `0xCA`–`0xCD`, `0xE0` | type 0: `0xB4{delay,rate,form}` + `0xB5{depth}`; type 1: `0xB8`+`0xB9`; type 2: `0xBC{rate,form}`+`0xBD{depth}`; Off of the old family on a type change | rate `Hz = 0.4·speed` → form 6/9 and a code clamped 1..127 (L3); depth per type (L4); range folded (D6); pan delay dropped (D7); waveform approximated | Vibrato / Tremolo / Pan → arm+depth nodes | `identity` | P6, D6, D7 | L3 [C], L4 [U] |
 | portamento on/time `0xCE`/`0xCF` | `0xDA{speed}` / `0xDB` | time used 1:1 in ticks | Pitch → PortamentoArm/Off | `identity` | P9 | L6 [U] |
-| attack `0xD0` | `0xAD` = `127 − D0` | ordering inverted; 7-bit | ADSR → AdsrAttackRate | `identity` | P7 | L5 [C] |
-| decay `0xD1` | `0xAE` = `round((127−D1)·15/127)` | inverted; 4-bit | ADSR → AdsrDecayRate | `identity` | P7 | L5 |
-| sustain `0xD2` | `0xAF` = `round(D2·15/127)` | level, not inverted; 4-bit (SL 0 = 1/16, not silence) | ADSR → AdsrSustainLevel | `identity` | P7 | L5 |
-| release `0xD3` | `0xB2` = `round((127−D3)·31/127)` | inverted; register 5-bit | ADSR → AdsrReleaseRate | `identity` | P7 | L5 |
+| attack `0xD0` | `0xAD` = measured-time rate (127→23, 0→66) | exponential on both sides, matched by measured time | ADSR → AdsrAttackRate | `identity` | P7 | L5 [M] |
+| decay `0xD1` | `0xAE` + `0xAF` chosen as a PAIR against the measured decay time | the PS1 decay time depends on the sustain floor it stops at | ADSR → AdsrDecayRate / AdsrSustainLevel | `identity` | P7 | L5 [M] |
+| sustain `0xD2` | `0xAF` = square-level nibble (64→3, 127→15) | amplitude `(level/127)²` from the SDK's DecibelSquare table | ADSR → AdsrSustainLevel | `identity` | P7 | L5 [M] |
+| release `0xD3` | `0xB2` = measured-time shift (110→13, 118→12, 127→5) | piecewise `CalcDecayCoeff` law; register field 5-bit | ADSR → AdsrReleaseRate | `identity` | P7 | L5 [M] |
 | loop `0xD4`/`0xFC` | `0xC8` + `0xC9`(P1+1) / `0xCA`; `loopPoint`/`loopEnd` | DS count = repeats, model = passes | Main/timeline | `identity` | — | L7 [C] |
 | tempo `0xE1` (u16 BPM) | `0xE8` = `round(BPM·214.998204)` | FF7 period law; FF9 rescales | Tempo map | **converted** → `FE 00` | P8 | — |
 | sweep `0xE3` | none | law unestablished | — | — | D4 | open |
@@ -2154,11 +2205,11 @@ verification bar (AGENTS §7) ran green. Everything below is a measurement on th
 
 **Gate tests.** `tests/psf_2sf` **50/50** over all 186 `.mini2sf` + the three `.2sflib` (header, CRC,
 decompression, payload sizes, chain order, the carried overlay equal to the patched bytes, SDAT at program
-0xE91A4 / image 0xE919C, refusals). `tests/nds_import` **119/119**: container identity per game (INFO
+0xE91A4 / image 0xE919C, refusals). `tests/nds_import` **131/131**: container identity per game (INFO
 SEQ 612/59/66 with null sets 3/0/10, FAT 1439/393/159 with file types 474+470+471+24 / 59+59+59+216 /
 56+51+51+1), the mapping law (all 186 resolve; FF4's empty records == its missing indices; CT's duplicate
 index 13 has byte-identical overlays), the decode census below, the bank census below, the effect traps,
-a real Player render and an FF9 round trip.
+the ADSR law and its rendered release tail (§8.6), a real Player render and an FF9 round trip.
 
 **Decode census** (every valid sequence of all three sets, one playback pass, CALLs expanded, loops
 stopped at their first repeat):
@@ -2237,6 +2288,7 @@ avoided by that clean directory).
 | D9 | FF4 has 12 BNK/WAR records whose INFO pointer is at INFO+0, so their "fileId" reads as 0x4E49 ("IN"); FF3 has 72/74 records pointing at zero-filled files. Both are counted as placeholders, not parse failures. FF3 bank record 32 contains a non-monotonic key-split range, kept as an empty region (first-match wins, like VGMTrans). | measured on the real archives; refusing them would drop whole instruments/banks | none |
 | D10 | **Sound effects are not imported** beyond what the BGM sequences' banks reference; the CT SE_* records (512 of the archive's 612) are decoded by the census but have no `.mini2sf` selection. DS reverb/echo sends and microphone features are out of scope as §1 states. | round scope | future |
 | D11 | A pre-existing defect was fixed on the way: `SongFacts::importNote` was filled by no code path (a refactor kept the comment, dropped the assignment), so no importer's report reached the Song Info pane. Restored in `refreshSongPanel` (commit 4). | the NDS round's diagnostics are part of its deliverable and the lift was the existing mechanism | none |
+| D12 | **The ADSR conversion was wrong in the first release and was replaced by a measured-time conversion (§8.6).** The original §5.6 law mapped the four rate bytes by inverting their code positions; the DS release law is the SDK's piecewise `CalcDecayCoeff`, so every FF4 note (release byte 100..124) came out at a 1.5–5.4 ms PS1 tail where the DS has 0.4–1.6 s. | The user heard it immediately ("the release cuts a bit sharp"). The DS envelope is driver software, so its law is readable from the NitroSDK source; the PS1 times are measurable through this project's own chip model. Matching segment TIMES is the only correct mapping. | none: `nds_envelope.h` owns the law, and the rendered-tail test (697 ms now vs 2 ms under the old map) cannot pass if it regresses |
 
 ### 8.5 Named limits
 
@@ -2245,8 +2297,9 @@ avoided by that clean directory).
   rendered audio against. The render checks prove non-silence and plausible levels, not bit-exactness.
 * **The two downshifted songs lose bandwidth** (0.75 × the wave rate) to stay inside ARAM; their pitch is
   preserved to 0.51 cents and the choice is in each import's diagnostics.
-* **Two envelope laws are [U]:** the DS velocity exponent is assumed linear (baked into A8) and the
-  modulation depth is taken 1:1 from the DS operand; both are report lines, not silent choices.
+* **The modulation depth is [U]** and taken 1:1 from the DS operand (a report line, not a silent choice).
+  The velocity law is no longer [U]: §8.6 measured it as the square amplitude `(vel/127)²` from the SDK's
+  DecibelSquare table, and the import's `A8` bake uses it.
 * **Loop pitch correction is report-only for multi-period loops** — their pitch is preserved, but a
   residual seam/short-loop detune stays in `fineTuneCents` by the FF4 law (measured residual ≤ 66 cents CT
   / 14 FF3 / 12 FF4 before folds; the fold cancels the pitch, not the seam).
@@ -2256,3 +2309,55 @@ avoided by that clean directory).
 * **Exported music is dry.** The FF9 writer substitutes its header template for model reverb 0 (the V3
   header needs one) but writes no track send, so a converted DS song exports without reverb until the
   send avenue the user plans exists.
+
+### 8.6 The ADSR release correction (follow-up, 2026-10-21)
+
+**What the user reported.** After the round shipped: "things sound like they're cutting a bit sharp" —
+the release of the imported DS notes in the app. That is a real defect, not an opinion.
+
+**What was wrong.** §5.6's first conversion mapped the four DS envelope bytes to the PS1 fields by
+inverting their *code positions* (`release = round((127 - D3)·31/127)`) and assumed that matching the
+order of the rates was enough. The DS release law is not linear in the code: `CalcDecayCoeff` makes DS
+release 110 a **1,005 ms** tail and the linear map sent it to PS1 shift 4, which this project's own SPU
+model measures at **5.4 ms** — a 187× error on every FF4 note, audible as a click. The same class of
+error made the DS sustain level a linear interpolation of a **square** level and let a decay-to-silence
+become a 3.3 s fade where the DS holds.
+
+**How it was measured.** The DS envelope is the ARM7 sound library's own software envelope, so its law was
+read from the NitroSDK source (pret/pokediamond `arm7/lib/src/SND_exChannel.c`, `SND_main.c`) and from the
+tables in the 2SF host ARM7 image: the 2728-tick (5.20954 ms) interval-timer step; the attack recurrence
+and its 19-entry coefficient table (found at `0xF280`, byte-identical to VGMTrans's independent
+`ATTACK_TIME_TABLE`); the `CalcDecayCoeff` piecewise decay/release law; and the 128-entry
+`SNDi_DecibelSquareTable` at `0xF06C` (byte-identical to the SDK source), which makes the sustain level's
+amplitude the square of its byte. VGMTrans's `NDSInstrSet.cpp` independently states the same step law and
+the same coefficient/attack recurrence (its Decibel table is a DLS-clamped variant, so it is not used).
+The PS1 segment times are **measured through this project's own SPU model** for every rate code
+(`scratch/nds/lead/psx_env_probe.cpp`; raw output `psx_env_measured.txt`), not taken from a table in a
+document. The conversion then chooses, per segment, the PS1 code whose measured time is the closest ratio
+to the DS's intended time. It lives in `core/include/akseq/codec/nds/nds_envelope.h` and is shared by the
+sequence import and the bank builder (they already shared one conversion, so a bank default and a track
+override cannot disagree).
+
+**What the app does now** (FF4 `102 Prelude`, the song that was studied):
+
+| | before | after |
+|---|---|---|
+| `0xB2` release for D3 = 110 (every track) | 4 | 13 |
+| PS1 segment time of that code (measured, from full level to silence) | 5.4 ms | 1,009.7 ms (DS: 1,005.4 ms) |
+| rendered tail of one note, note-off to -40 dB, through the Player and the song's own bank | 2 ms | **697 ms** |
+| bank `0xAE`/`0xAF` for decay 0 / sustain 0 (most FF4 instruments) | field 15, level 0 (3.3 s fade to silence) | field 15, level 15 (**a hold**, which is what the DS does: 0.2 %/s) |
+| attack for D0 = 127 | 0 ("instant") | 23 (5.0 ms, the DS's one-step 5.2 ms) |
+| sustain level for D2 = 127 / 64 / 0 | 15 / 7 / 0 (linear) | 15 / 3 / 0 (square amplitude) |
+
+The rendered-tail row is the one the user hears: `tests/nds_import` renders a note through the real
+Player and the song's own transcoded bank, times the tail from the note-off to -40 dB, and asserts both
+that the new mapping gives 400–1,500 ms **and** that the old mapping's shift 4 gives less than 60 ms — so
+the check cannot pass if the conversion regresses to the click (131/131 checks pass).
+
+**Evidence:** `tests/nds_import` 131/131 (13 of them the ADSR law + the end-to-end tail; the worst
+time-ratio over all 128 release bytes is 1.40×), the full suite 144/144, `--ui-strings` 77/77 en+ja,
+`--selftest-*` 15/15, and the FF9 export round trip still renders (the release fields are model values the
+writer already carries). The bank builder's diagnostics and the importer's report now say the conversion is
+by measured time and count the slow-decay holds (`stats.adsrSaturated`). Docs updated: `docs/77` §5.7
+(vocabulary: `D2` is a square level), `docs/114` §3.6 (no new node kind; ADSR is time-converted), and the
+old "inversion" text survives in §5.6 only as the record of what was wrong.

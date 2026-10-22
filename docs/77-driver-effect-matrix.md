@@ -462,7 +462,7 @@ the three corpora (CT / FF3 / FF4).
 | `0xC9` | portamento control key | u8 | 0 |
 | `0xCA` / `0xCB` / `0xCC` / `0xCD` | modulation depth / speed / type / range | u8 | 1,999 / 511 / 249 / 52 |
 | `0xCE` / `0xCF` | portamento on / time | u8 | 0 |
-| `0xD0` / `0xD1` / `0xD2` / `0xD3` | ADSR attack / decay / sustain / release (**127 = fastest**) | u8 | FF4 only: 541 / 534 / 534 / 543 |
+| `0xD0` / `0xD1` / `0xD2` / `0xD3` | ADSR attack rate / decay rate / sustain **level** / release rate (`127 = fastest`; `D2` amplitude = `(D2/127)²`) | u8 | FF4 only: 541 / 534 / 534 / 543 |
 | `0xD4` / `0xFC` | loop start (count; 0 = infinite) / loop end | u8 / — | 13 / 13 (4 CT songs) |
 | `0xD5` | expression (volume 2; squared) | u8 | 750 / 0 / 20,672 |
 | `0xD6` | print variable (debug) | u8 | 0 |

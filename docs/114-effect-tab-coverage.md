@@ -286,7 +286,7 @@ The census and the exact conversion formulas are docs/121 §4/§6 and the round'
 | Transpose | `0xC3` | `0xC0` identity | Pitch (TransposeSet) |
 | Pitch bend + range | `0xC4`/`0xC5` | `0xC0` whole semitones + `0xD8` residual | Pitch (TransposeSet + TuningSet) |
 | Modulation depth/speed/type/delay | `0xCA`–`0xCD`, `0xE0` | `0xB4`+`0xB5` (pitch), `0xB8`+`0xB9` (volume), `0xBC`+`0xBD` (pan) by type | Vibrato / Tremolo / Pan |
-| ADSR rates | `0xD0`–`0xD3` | `0xAD`/`0xAE`/`0xAF`/`0xB2` (**inverted**; decay/sustain 4-bit, release 5-bit) | ADSR |
+| ADSR rate/level | `0xD0`–`0xD3` | `0xAD`/`0xAE`/`0xAF`/`0xB2`, chosen **by measured time** (the DS envelope is the driver's own 5.2095 ms step law; the DS sustain level is a square level; decay+sustain are a pair; slow decays become a hold). No new node kind: the ADSR tab's four field nodes already carry them | ADSR |
 | Portamento | `0xCE`/`0xCF` | `0xDA`/`0xDB` (corpus never uses them) | Pitch (PortamentoArm/Off) |
 | Tie | `0xC8` | `0xCC`/`0xCD` (corpus never uses it) | Slur switch |
 | Tempo | `0xE1` u16 BPM | `0xE8` = round(BPM·214.998204) | Tempo |

@@ -108,6 +108,7 @@ struct NdsImportStats {
   int portamentoEvents = 0;
   int sweepPitchEvents = 0;
   int adsrEvents = 0;
+  int adsrSaturated = 0;      // track envelopes whose DS decay is slower than any PS1 decay field
   int tieEvents = 0;
   int priorityEvents = 0;
   int playerVolumeEvents = 0;

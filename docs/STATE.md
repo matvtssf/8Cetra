@@ -1426,3 +1426,15 @@ bit-exactness); two songs lose bandwidth to fit ARAM; the DS velocity exponent a
 `.2sf` without the mini overlay is refused by name; exported DS music is dry (the FF9 writer substitutes
 its header template but writes no send). Also fixed on the way: `SongFacts::importNote` was filled by no
 code path, so no importer's report reached the Song Info pane — restored.
+
+**Follow-up (2026-10-21): the release was cutting sharp, and now it is measured.** The user heard the
+imported DS notes' release clipped. The first conversion had mapped the four ADSR bytes by inverting their
+code positions; the DS envelope is the ARM7 sound library's own software envelope, so its law was read from
+the NitroSDK source and the 2SF host ARM7 tables (5.2095 ms step, `CalcDecayCoeff` decay/release, a
+one-step floor at attack 127, a SQUARE sustain level) and the PS1 codes are now chosen against this
+project's measured SPU segment times (`core/include/akseq/codec/nds/nds_envelope.h`, shared by the sequence
+import and the bank builder). FF4's release byte 110 goes from PS1 shift 4 (5.4 ms measured) to shift 13
+(1,009.7 ms; the DS law says 1,005.4 ms), and a note rendered through the Player and the song's own bank
+now rings **697 ms** to -40 dB where it rang 2 ms. `tests/nds_import` pins the anchors, the monotone
+time-ratio (worst 1.40x over all 128 release bytes) and that end-to-end tail; docs/121 §5.6/§8.6 record the
+law and the correction, docs/77 §5.7 and docs/114 §3.6 were updated.

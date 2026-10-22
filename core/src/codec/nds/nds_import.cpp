@@ -23,7 +23,7 @@
 //   0xC9 portamento control key            reported (D3)                             model glides from prev key
 //   0xCA/0xCB/0xCC/0xCD/0xE0 modulation    B4+B5 / B8+B9 / BC+BD by type             DS LFO is driver software
 //   0xCE/0xCF portamento on/time           DA PortamentoOn / DB PortamentoOff        corpus never uses them
-//   0xD0..0xD3 ADSR rates                  AD/AE/AF/B2                               INVERTED: DS 127=fast, PS1 0=fast
+//   0xD0..0xD3 ADSR rates/level             AD/AE/AF/B2                               BY TIME (docs/121 §5); DS 127=fast, PS1 0=fast
 //   0xD4 loop start / 0xFC loop end        C8 LoopStart + C9(passes) / CA LoopAgain  DS counts repeats, model passes
 //   0xD5 expression 0..127                 A8 Expression = 127*(e/127)^2*(vel/127)   velocity is baked here
 //   0xE1 tempo u16 BPM                     E8 period = round(BPM*214.998204)         'converted' on FF9 export
@@ -46,6 +46,8 @@
 // portamento control/sweep pitch/modulation range/pan-LFO delay/variables/unknown bytes.
 
 #include "akseq/codec/nds/nds_import.h"
+
+#include "akseq/codec/nds/nds_envelope.h"
 
 #include <algorithm>
 #include <array>
@@ -174,21 +176,31 @@ int expressionWithVelocity(int expression, int velocity) {
 
 // ---- the effect laws ------------------------------------------------------------------------------
 //
-// ADSR: a DS rate byte is 0 = slowest .. 127 = fastest for attack/decay/release, while the PS1 register
-// fields the model writes are 0 = fastest. A raw copy INVERTS every envelope (the defect the FF5
-// conversion had to fix); the inversion is here, in the formulas, not in a comment.
-int adsrAttackFromDs(int dsRate) { return clampInt(127 - clampInt(dsRate, 0, 127), 0, 127); }
-int adsrDecayFromDs(int dsRate) {
-  return clampInt(static_cast<int>(std::lround((127.0 - clampInt(dsRate, 0, 127)) * 15.0 / 127.0)), 0, 15);
-}
-int adsrSustainFromDs(int dsLevel) {
-  return clampInt(static_cast<int>(std::lround(clampInt(dsLevel, 0, 127) * 15.0 / 127.0)), 0, 15);
+// ADSR (2026-10-21, the user's "the release cuts a bit sharp" report). The envelope is CONVERTED BY
+// TIME, not by rate-code position: `akseq/codec/nds/nds_envelope.h` holds the NitroSDK's own law (read
+// from the driver source in pret/pokediamond and from the tables in the 2SF host ARM7 image) and this
+// project's measured PS1 segment times, and picks the PS1 code whose measured time is closest to the DS's.
+//
+// WHAT THE OLD LAW GOT WRONG. It mapped the code positions linearly (attack 127-rate, decay
+// (127-rate)*15/127, release (127-rate)*31/127). The DS release law is `CalcDecayCoeff`, which is a
+// PIECEWISE curve: a DS release byte of 110 is 1,005 ms of tail, but the linear map sent it to PS1 shift
+// 4, which this project's SPU model measures at 5.4 ms - a 187x error, i.e. a click. FF4 DS uses release
+// bytes 100..124 on every track, so every FF4 note ended in that click. The DS attack is likewise
+// exponential with a one-step floor at 127 (5.2 ms, not 0), and the DS sustain level is a SQUARE level
+// (amplitude = (level/127)^2), not a linear one.
+//
+// The bank builder (`nds_bank.cpp`) uses the same header for an SBNK region's envelope, so a bank default
+// and a sequence override cannot disagree. The slow-decay "hold" case (the DS decay byte 0 is a hold, far
+// slower than any PS1 decay field) is counted in `stats.adsrSaturated` and named in the report.
+int adsrAttackFromDs(int dsRate) { return codec::nds::psxAttackRate(dsRate); }
+// The decay and the sustain level are a PAIR: the PS1 decay time depends on the level it stops at, and a
+// DS decay slower than the PS1's slowest field is represented as a hold instead of a multi-second fade.
+codec::nds::DecaySustain adsrDecaySustainFromDs(int dsDecay, int dsSustain) {
+  return codec::nds::decaySustain(dsDecay, dsSustain);
 }
 // The PS1 release field is 5 bits inside the 7-bit command operand (`akao_bank.cpp`: `releaseRate & 0x1F`);
 // writing 32..127 aliases, so the conversion lands in 0..31 and the report says so.
-int adsrReleaseFromDs(int dsRate) {
-  return clampInt(static_cast<int>(std::lround((127.0 - clampInt(dsRate, 0, 127)) * 31.0 / 127.0)), 0, 31);
-}
+int adsrReleaseFromDs(int dsRate) { return codec::nds::psxReleaseShift(dsRate); }
 
 // DS modulation rate: the SDK states the default speed 16 is about 6.4 Hz, i.e. Hz = 0.4 * operand (doubling
 // the operand doubles the frequency). The model's rate operand is a divisor through the Player's own
@@ -265,14 +277,15 @@ struct TrackMapState {
   int bendRange = 2;         // 0xC5
   int lastTransposeRaw = std::numeric_limits<int>::min();
   int lastTuningRaw = std::numeric_limits<int>::min();
-  int attack = -1;
-  int decay = -1;
-  int sustain = -1;
-  int release = -1;
+  int attack = -1;            // last 0xAD emitted
+  int release = -1;           // last 0xB2 emitted
   int lastAttack = -1;
-  int lastDecay = -1;
-  int lastSustain = -1;
   int lastRelease = -1;
+  int dsDecayRaw = -1;        // 0xD1 operand, before conversion (a decay RATE)
+  int dsSustainRaw = -1;      // 0xD2 operand, before conversion (a sustain LEVEL)
+  int lastDecay = -1;         // last 0xAE emitted
+  int lastSustain = -1;       // last 0xAF emitted
+  bool decaySaturated = false;
   int tieFlag = 0;
   int lastTieOut = -1;
   bool portaOn = false;
@@ -569,6 +582,30 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
       ++stats.modulationEvents;
     };
 
+    // The DS envelope's 0xD1 (decay rate) and 0xD2 (sustain LEVEL) become the model's 0xAE/0xAF PAIR: the
+    // PS1 decay field's time depends on the sustain floor it stops at, so neither byte can be converted
+    // alone. A DS decay slower than any PS1 decay field is the hold case and is counted (reported below).
+    // The raw DS bytes are kept in the state so a later byte recomputes the pair from both.
+    const auto emitDecaySustain = [&](int tick, TrackMapState& s) {
+      const int rawDecay = s.dsDecayRaw < 0 ? 127 : s.dsDecayRaw;
+      const int rawSustain = s.dsSustainRaw < 0 ? 127 : s.dsSustainRaw;
+      const codec::nds::DecaySustain pair = adsrDecaySustainFromDs(rawDecay, rawSustain);
+      if (pair.decayField != s.lastDecay) {
+        events.push_back(makeControl(tick, 0xAE, Category::Control, "AdsrDecayRate",
+                                     {pair.decayField}));
+        s.lastDecay = pair.decayField;
+        ++stats.adsrEvents;
+      }
+      if (pair.sustainLevel != s.lastSustain) {
+        events.push_back(makeControl(tick, 0xAF, Category::Control, "AdsrSustainLevel",
+                                     {pair.sustainLevel}));
+        s.lastSustain = pair.sustainLevel;
+        ++stats.adsrEvents;
+      }
+      if (pair.saturated && !s.decaySaturated) ++stats.adsrSaturated;
+      s.decaySaturated = pair.saturated;
+    };
+
     for (const SseqEvent& event : sseqTrack.events) {
       ++stats.sourceEvents;
       switch (event.command) {
@@ -745,22 +782,12 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
           }
           break;
         case SseqCommand::Decay:
-          state.decay = adsrDecayFromDs(event.operand);
-          if (state.decay != state.lastDecay) {
-            events.push_back(makeControl(event.tick, 0xAE, Category::Control, "AdsrDecayRate",
-                                         {state.decay}));
-            state.lastDecay = state.decay;
-            ++stats.adsrEvents;
-          }
+          state.dsDecayRaw = clampInt(event.operand, 0, 127);
+          emitDecaySustain(event.tick, state);
           break;
         case SseqCommand::Sustain:
-          state.sustain = adsrSustainFromDs(event.operand);
-          if (state.sustain != state.lastSustain) {
-            events.push_back(makeControl(event.tick, 0xAF, Category::Control, "AdsrSustainLevel",
-                                         {state.sustain}));
-            state.lastSustain = state.sustain;
-            ++stats.adsrEvents;
-          }
+          state.dsSustainRaw = clampInt(event.operand, 0, 127);
+          emitDecaySustain(event.tick, state);
           break;
         case SseqCommand::Release:
           state.release = adsrReleaseFromDs(event.operand);
@@ -1025,6 +1052,12 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
              std::to_string(stats.adsrEvents) + ", tie (slur) " + std::to_string(stats.tieEvents) +
              ", program changes " + std::to_string(stats.programSwitches) +
              ", player-volume folds " + std::to_string(stats.masterVolumeEvents));
+  stats.note("ADSR: converted BY TIME, not by rate position - the NitroSDK's own envelope step law (5.2095 "
+             "ms per interval-timer step) against this project's measured PS1 segment times, so a DS release "
+             "of 110 becomes a 1.0 s tail instead of a 5 ms click (docs/121 §5.6). " +
+             std::to_string(stats.adsrSaturated) +
+             " track envelope(s) decay slower than the PS1's slowest decay field and were mapped to a HOLD "
+             "(the DS decay byte 0 is a hold: 0.2% per second)");
   if (stats.tempoEvents > 0) {
     stats.note("tempo: " + std::to_string(stats.tempoEvents) +
                " 0xE1 BPM event(s) converted to the model's 0xE8 period (BPM*214.998204); the FF9 writer "
@@ -1036,14 +1069,15 @@ Result<NdsImport> importNds(std::span<const std::uint8_t> image, std::uint32_t i
                " infinite loop pair(s) emitted as C8/CA (the model has no call opcode and no jump; one "
                "pass plus the loop marker is the song)");
   }
-  stats.note("approximations (docs/121 §4/§6): velocity is baked into A8 at every note (the DS velocity "
-             "exponent is unestablished, linear assumed); DS volume/expression use the squared amplitude "
-             "law, applied at import; a pitch bend becomes its whole semitones on C0 plus a D8 residual "
-             "(0.09375 st/unit, <=4.7 cents); the bend range (0xC5) is consumed by that conversion; ADSR "
-             "rates are INVERTED (DS 127 = fastest, PS1 field 0 = fastest) and quantised (decay/sustain to "
-             "4 bits, release to the register's 5); modulation rate goes through the model's sine form and "
-             "its depth is taken 1:1 (DS depth law unestablished); the DS pan law is constant-power vs the "
-             "Player's max-side law");
+  stats.note("approximations (docs/121 §4/§6): velocity is baked into A8 at every note (the DS velocity law "
+             "is the squared amplitude (vel/127)^2, measured from the SDK's DecibelSquareTable, not assumed); "
+             "DS volume/expression use the same squared amplitude law, applied at import; a pitch bend becomes "
+             "its whole semitones on C0 plus a D8 residual (0.09375 st/unit, <=4.7 cents); the bend range "
+             "(0xC5) is consumed by that conversion; ADSR is converted BY MEASURED TIME (attack/decay/release "
+             "pick the PS1 code with the closest segment time; a DS decay slower than the PS1's slowest field "
+             "becomes a hold; the DS sustain level is a square level, so its PS1 nibble is chosen by "
+             "amplitude); modulation rate goes through the model's sine form and its depth is taken 1:1 (DS "
+             "depth law unestablished); the DS pan law is constant-power vs the Player's max-side law");
   stats.note("reverb: the DS has NO hardware reverb/echo and no per-track send, so this import is DRY "
              "(reverbType 0, no 0xC2/0xC3/0xEA event). Song Info's DSP Reverb card is the avenue for a "
              "user-chosen PSX preset; it is inaudible until a later round turns sends on, and the FF9 "

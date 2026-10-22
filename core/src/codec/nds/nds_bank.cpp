@@ -98,14 +98,16 @@
 // only varying bytes are duty and the four envelope bytes), synthesised into a 28-sample-multiple loop
 // body at 44100 Hz, deterministically seeded.
 //
-// THE ENVELOPE. Every SBNK region carries Attack/Decay/Sustain/Release bytes (0..127, 127 = fastest;
-// Sustain is a LEVEL where 127 = hold). They are converted to this model's eight AKAO fields with the
-// ordering inversion documented in scratch/nds/research/effects/effects_plan.md sec 6.3.6 (the same law
-// `nds_import.cpp` uses for the sequence's own 0xD0..0xD3 commands, so a bank default and a sequence
-// override cannot disagree): attack 127-D0, decay (127-D1)*15/127, sustain level D2*15/127, release
-// (127-D3)*31/127; attack exponential (the DS attack is exponential), sustain HOLD (the DS has no
-// sustain-rate command: decay runs to the level and stays), release exponential. Nothing is fabricated:
-// the four bytes are read from the record's measured +4..+7.
+// THE ENVELOPE. Every SBNK region carries Attack/Decay/Sustain/Release bytes (0..127; rate 127 is the
+// FASTEST, Sustain is a LEVEL where 127 = hold). They are converted BY MEASURED TIME through
+// `akseq/codec/nds/nds_envelope.h` - the same conversion `nds_import.cpp` uses for the sequence's own
+// 0xD0..0xD3 commands, so a bank default and a sequence override cannot disagree. The header owns the law:
+// the NitroSDK's interval-timer envelope step (5.2095 ms), its `CalcDecayCoeff` piecewise decay/release
+// law, its exponential attack table, the DecibelSquare sustain-level law (amplitude = (level/127)^2), and
+// this project's measured PS1 segment times. Attack and release are exponential (as the DS's are), the
+// sustain segment is a HOLD (the DS has no sustain-rate command: the decay phase runs to the level and
+// stays), and a DS decay slower than any PS1 decay field becomes a hold rather than a fade. Nothing is
+// fabricated: the four bytes are read from the record's measured +4..+7.
 //
 // WHAT THE MODEL CANNOT EXPRESS (named rather than guessed): the region's Pan byte has no melodic
 // articulation field (only CT percussion rows carry `percussionPan`), so it is reported as not carried;
@@ -119,6 +121,7 @@
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_rate.h"
+#include "akseq/codec/nds/nds_envelope.h"
 #include "akseq/play/loop_alignment.h"
 
 #include <algorithm>
@@ -708,31 +711,32 @@ struct NdsSwar {
 // THE ADSR CONVERSION (one law, shared with nds_import.cpp's sequence-command conversion)
 // ===================================================================================================
 //
-// The DS fields and their directions are measured/documented: Attack/Decay/Release are 0..127 with 127 =
-// FASTEST (the reverse of the PSX fields, where 0 = fastest), and Sustain is a LEVEL with 127 = hold at
-// maximum. The PSX fields are 7-bit attack, 4-bit decay, 4-bit sustain level, 7-bit sustain rate (5 bits
-// reach the register) and 5-bit release; see effects_plan.md sec 6.3.6 and `adsrFromFields`. The exact
-// envelope CURVES differ (the DS attack is exponential, its decay/release are linear decrements; the PSX
-// segments are exponential) - only the ordering and the endpoints are preserved, which is the honest
-// approximation and is recorded here rather than left implicit.
+// The fields are converted BY MEASURED TIME through `akseq/codec/nds/nds_envelope.h`, which holds the
+// NitroSDK's own envelope step law (read from the driver source in pret/pokediamond and the tables in the
+// 2SF host ARM7 image) and this project's measured PS1 segment times. The nitty-gritty:
+//
+//   attack   exponential on both sides; the DS byte 127 is ONE step (5.2 ms), not an instant, and the
+//            conversion picks the PS1 rate whose measured exponential attack time is closest;
+//   decay    DS decay rate and sustain level are one PAIR: the PS1 decay time depends on the level it
+//            stops at. A DS decay slower than the PS1's slowest field is the DS "hold" case (decay byte 0
+//            is 0.2% per second) and is mapped to a HOLD at full level, which is what the DS sounds like;
+//   sustain  a LEVEL, and its amplitude is the SQUARE of the level (the SDK's DecibelSquareTable), so the
+//            PS1 nibble is chosen by amplitude, not by linear interpolation of the byte;
+//   release  the `CalcDecayCoeff` piecewise law, by time: DS 110 is 1.0 s of tail and became a 5 ms click
+//            under the old linear map (the user's "the release cuts a bit sharp" report).
+//
+// The eight model fields: [0] attack rate, [1] decay field, [2] sustain level, [3] sustain rate, [4]
+// release shift, [5] attack mode, [6] sustain mode, [7] release mode; see `adsrFromFields`.
 [[nodiscard]] std::array<std::uint8_t, 8> dsEnvelopeFields(const detail::NdsRegion& region) {
   std::array<std::uint8_t, 8> fields{};
-  fields[0] = static_cast<std::uint8_t>(clampInt(127 - clampInt(region.attack, 0, 127), 0, 127));
-  fields[1] = static_cast<std::uint8_t>(
-      clampInt(static_cast<int>(std::lround((127.0 - static_cast<double>(clampInt(region.decay, 0, 127))) *
-                                            15.0 / 127.0)),
-               0, 15));
-  fields[2] = static_cast<std::uint8_t>(
-      clampInt(static_cast<int>(std::lround(static_cast<double>(clampInt(region.sustain, 0, 127)) *
-                                            15.0 / 127.0)),
-               0, 15));
+  fields[0] = static_cast<std::uint8_t>(codec::nds::psxAttackRate(region.attack));
+  const codec::nds::DecaySustain decay = codec::nds::decaySustain(region.decay, region.sustain);
+  fields[1] = static_cast<std::uint8_t>(decay.decayField);
+  fields[2] = static_cast<std::uint8_t>(decay.sustainLevel);
   // No sustain rate exists on the DS: the decay phase runs to the level and the level is held, so the
   // PSX sustain segment is a HOLD (rate 0x7F never ticks; mode bits clear).
   fields[3] = 0x7F;
-  fields[4] = static_cast<std::uint8_t>(
-      clampInt(static_cast<int>(std::lround((127.0 - static_cast<double>(clampInt(region.release, 0, 127))) *
-                                            31.0 / 127.0)),
-               0, 31));
+  fields[4] = static_cast<std::uint8_t>(codec::nds::psxReleaseShift(region.release));
   fields[5] = 0x04;  // attack mode: exponential (the DS attack is exponential)
   fields[6] = 0x00;  // sustain mode: hold (neither exponential nor decreasing)
   fields[7] = 0x04;  // release mode: exponential
