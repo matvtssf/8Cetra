@@ -190,6 +190,14 @@ struct AkaoSampleCollection {
 };
 
 struct AkaoBank {
+  // THE BANK'S NUMBER, for sources that number banks (plan 122 §122.2.4; docs/123 §123.3/§123.8).
+  // PS2/FFX sets it to the song's WD id (BGM +6 == WD +2, 92/92 fixtures) — instrument identity
+  // becomes (bank, program). Every current source leaves it 0: FFX loads exactly ONE bank per song
+  // (no multi-WD references exist in the corpus — docs/123 answered plan 122's open question), so
+  // resolution below stays single-bank and `id` is provenance, the FF9 FE-14 slot mapping, and the
+  // handle a future multi-bank source will need. Default 0 = "the bank" for all existing imports.
+  std::uint16_t id = 0;
+
   // ---- collection 1, the primary: unchanged fields, so nothing else had to change ----
   std::uint32_t spuDest = 0;             // where the sample section belongs in SPU RAM
   std::uint32_t sampleOffsetInImage = 0; // why the image offset is kept: for reporting
