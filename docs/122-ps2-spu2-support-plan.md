@@ -1,6 +1,10 @@
 # 122 — PS2 / SPU2 support: the plan
 
-**Status: PLAN ONLY.** No product code changes accompany this document. It records the user's request
+**Status: PLAN, executed through P0 → see docs/123-ffx-square-ps2-format.md for the completed
+P0 research (opcode table, measured laws, census, voice findings, plan deltas — including the
+correction that core 1 IS used by three songs, and the user's VU-meter button spec which
+supersedes §122.2.6's split shape).** No product code changes accompany this document. It records
+the user's request
 (2026-10-21), the measured state of the FFX fixtures and the PSF-SPU-Player oracle, the architecture
 changes PS2 support needs, the research method that must precede them, and a phase plan.
 
