@@ -24,7 +24,9 @@ Setup (once):
     python tools/icon_workbench/icon_workbench.py --screenshot out.png
 
 Replacement notes: the icons take a theme colour at runtime, so author with `currentColor` and
-use the colour box to preview other theme values. Qt6's Svg module is installed in the kit but
+use the colour box to preview other theme values. Every valid paste is stored to
+tools/icon_workbench/svg/<icon-id>.svg (the tree marks those with a check); stored files keep
+`currentColor` because colour is applied at runtime. Qt6's Svg module is installed in the kit but
 not yet linked — see ui/CMakeLists.txt:6; linking Qt6::Svg is the whole build-system change.
 """
 
@@ -42,6 +44,7 @@ from tkinter import filedialog, messagebox, ttk
 
 HERE = Path(__file__).resolve().parent
 REF_DIR = HERE / "reference"
+SVG_DIR = HERE / "svg"  # pasted replacements are stored here, one <icon-id>.svg per glyph
 BUILD_DIR = HERE / "build"
 SVG_EXE = BUILD_DIR / "svg_render.exe"
 
@@ -96,11 +99,14 @@ FAMILIES = [
                 "no asset pipeline, and there are no binary blobs. This workbench shows each glyph "
                 "exactly as the app renders it (left tree), so a replacement SVG can be pasted at "
                 "the right and compared at the same sizes.\n\n"
-                "To replace one: author SVG with fill='currentColor', paste it in, check the size "
-                "strip, save the PNG. The app-side change is linking Qt6::Svg (present in the kit at "
-                "C:/Qt/6.12.0, not yet requested in ui/CMakeLists.txt:6) and swapping the QPainter "
-                "body for an SVG load; windeployqt then ships Qt6Svg.dll + qsvgicon.dll + qsvg.dll "
-                "automatically.",
+                "To replace one: author SVG with fill='currentColor', paste it in (right-click "
+                "paste works), check the size strip. Every valid paste is stored automatically to "
+                "tools/icon_workbench/svg/<icon>.svg — 'Store now' (Ctrl+S) does it immediately, and "
+                "the tree marks stored icons with a check. Stored files keep currentColor: colour "
+                "is applied at runtime by the app. The app-side change is linking Qt6::Svg (present "
+                "in the kit at C:/Qt/6.12.0, not yet requested in ui/CMakeLists.txt:6) and swapping "
+                "the QPainter body for an SVG load; windeployqt then ships Qt6Svg.dll + qsvgicon.dll "
+                "+ qsvg.dll automatically.",
             )
         ],
     },
@@ -493,6 +499,9 @@ class Workbench:
         self.photos: list[ImageTk.PhotoImage] = []
         self.current: dict | None = None
         self._render_job = None
+        # False while the editor shows programmatic content (starter, a stored file); a store must
+        # never fire for those — only for what the user actually pasted or typed.
+        self._user_edited = False
 
         root.title("8Cetra icon workbench")
         root.configure(bg=DARK_BG)
@@ -543,6 +552,7 @@ class Workbench:
         ttk.Button(row, text="Render  (Ctrl+R)", command=self.render_candidate).pack(side=tk.LEFT)
         ttk.Button(row, text="Load SVG…", command=self.load_svg).pack(side=tk.LEFT, padx=6)
         ttk.Button(row, text="Save PNGs…", command=self.save_pngs).pack(side=tk.LEFT)
+        ttk.Button(row, text="Store now  (Ctrl+S)", command=self.store_svg).pack(side=tk.LEFT, padx=6)
         self.error_var = tk.StringVar(value="")
         ttk.Label(row, textvariable=self.error_var, style="Error.TLabel").pack(side=tk.LEFT, padx=12)
 
@@ -554,7 +564,17 @@ class Workbench:
         self.svg_text.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 8))
         self.svg_text.insert("1.0", STARTER_SVG)
         self.svg_text.bind("<KeyRelease>", self._on_typed)
-        self.svg_text.bind("<<Paste>>", lambda _e: self.root.after(60, self.render_candidate))
+        self.svg_text.bind("<<Paste>>", self._on_paste)
+        # Right-click paste: the Text widget has no context menu of its own, and pasting is the
+        # whole point of this pane.
+        self._menu = tk.Menu(self.root, tearoff=0)
+        self._menu.add_command(label="Cut", command=lambda: self.svg_text.event_generate("<<Cut>>"))
+        self._menu.add_command(label="Copy", command=lambda: self.svg_text.event_generate("<<Copy>>"))
+        self._menu.add_command(label="Paste", command=lambda: self.svg_text.event_generate("<<Paste>>"))
+        self._menu.add_separator()
+        self._menu.add_command(label="Select all",
+                               command=lambda: self.svg_text.tag_add("sel", "1.0", "end"))
+        self.svg_text.bind("<Button-3>", self._show_menu)
 
         self.preview = ttk.Frame(body)
         self.preview.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -575,9 +595,11 @@ class Workbench:
             self._status(f"renderer ready: {SVG_EXE}")
 
         root.bind("<Control-r>", lambda _e: self.render_candidate())
+        root.bind("<Control-s>", lambda _e: self.store_svg())
 
         # open on the first real icon so the launch state shows the tool working
         self.tree.selection_set("i1_0")
+        self._refresh_marks()
 
     # -- ttk dark styling --------------------------------------------------
     def _style(self) -> None:
@@ -610,6 +632,12 @@ class Workbench:
         fi, ii = sel[0][1:].split("_")
         item = FAMILIES[int(fi)]["items"][int(ii)]
         self.current = item
+        stored = self._stored_path(item)
+        if item["size"] and stored.exists():
+            # Revisiting an icon loads its stored replacement, so past work is never hidden.
+            self.svg_text.delete("1.0", tk.END)
+            self.svg_text.insert("1.0", stored.read_text(encoding="utf-8"))
+            self._user_edited = False
         fam = FAMILIES[int(fi)]
         self.header.config(text=item["label"])
         src = fam.get("source", "")
@@ -651,10 +679,47 @@ class Workbench:
         ttk.Label(cell, text=caption, style="Dim.TLabel").pack()
 
     # -- candidate rendering -------------------------------------------------
+    def _show_menu(self, event) -> None:
+        self._menu.tk_popup(event.x_root, event.y_root)
+
+    def _on_paste(self, _event=None) -> None:
+        self._user_edited = True
+        self.root.after(60, self.render_candidate)
+
     def _on_typed(self, _event=None) -> None:
+        self._user_edited = True
         if self._render_job is not None:
             self.root.after_cancel(self._render_job)
         self._render_job = self.root.after(500, self.render_candidate)
+
+    def _refresh_marks(self) -> None:
+        """Mark tree entries that already have a stored replacement with a check."""
+        for fi, fam in enumerate(FAMILIES):
+            for ii, it in enumerate(fam["items"]):
+                has = bool(it["size"]) and (SVG_DIR / f"{it['id']}.svg").exists()
+                self.tree.item(f"i{fi}_{ii}", text=it["label"] + ("   ✓" if has else ""))
+
+    def _stored_path(self, item: dict) -> Path:
+        return SVG_DIR / f"{item['id']}.svg"
+
+    def store_svg(self) -> None:
+        """Manual store (button / Ctrl+S)."""
+        item = self.current
+        if item is None or not item["size"]:
+            return
+        if not self._user_edited:
+            self._status("nothing new to store — paste or edit an SVG first")
+            return
+        self._write_stored(item)
+        self._refresh_marks()
+        self._status(f"stored: svg/{item['id']}.svg")
+
+    def _write_stored(self, item: dict) -> None:
+        SVG_DIR.mkdir(exist_ok=True)
+        # The AUTHORED text is what gets stored — currentColor stays a token, because the app
+        # applies the theme colour at runtime; the preview's colour substitution is preview-only.
+        text = self.svg_text.get("1.0", tk.END).rstrip() + "\n"
+        self._stored_path(item).write_text(text, encoding="utf-8")
 
     def _svg_text(self) -> str:
         text = self.svg_text.get("1.0", tk.END)
@@ -680,6 +745,16 @@ class Workbench:
                 if s == item["size"]:
                     continue
                 self._tile_label(self._strip_row, self.renderer.render(svg, s), 1, str(s))
+            # A successful render means the pasted SVG is valid and "in": store it. Only for content
+            # the user actually contributed — never for the starter or a freshly-loaded stored file.
+            if self._user_edited:
+                try:
+                    self._write_stored(item)
+                    self._refresh_marks()
+                    self._status(f"stored: svg/{item['id']}.svg")
+                except OSError as exc:
+                    self.error_var.set(f"could not store: {exc}")
+                    return
             self.error_var.set("")
         except SvgError as exc:
             self.error_var.set(str(exc))
@@ -689,6 +764,7 @@ class Workbench:
         if path:
             self.svg_text.delete("1.0", tk.END)
             self.svg_text.insert("1.0", Path(path).read_text(encoding="utf-8"))
+            self._user_edited = True
             self.render_candidate()
 
     def save_pngs(self) -> None:
