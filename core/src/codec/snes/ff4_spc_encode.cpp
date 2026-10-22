@@ -2059,14 +2059,14 @@ void TrackEncoder::encode(const akao::Track& track) {
         break;
       case 0xDF:
       case 0xAC: {
-        // A converted SNES model carries the S-DSP NCK (bit 7 flagged); FF4's own noise operand is the
-        // 6-bit clock this writer already used, so map the APU rate onto it. A PlayStation-sourced model
-        // already carries that clock and passes through.
-        const std::uint8_t raw = event.raw[0];
-        const std::uint8_t operand =
-            (raw & 0x80u) != 0
-                ? static_cast<std::uint8_t>(akseq::chip::psxNoiseClockForSnesNck(raw & 0x1Fu))
-                : static_cast<std::uint8_t>(raw & 0x3F);
+        // THE NOISE CLOCK, WRITTEN AS THE DRIVER TAKES IT (docs/128). FF4's `$DF` operand is the S-DSP's
+        // 5-bit FLG.NCK (the handler at ARAM $0F4D opens `AND A,#$1F` and merges the result into FLG's low
+        // bits), so a converted SNES model's bit-7 operand is written back byte-exactly. A
+        // PlayStation-sourced model carries the PSX SPUCNT clock instead, and the writer converts it to
+        // the nearest NCK. This used to do the opposite (convert a flagged NCK to a PSX clock and write
+        // THAT as the operand), so an FF4 export of a noise-using song asked the driver for a clock it
+        // never carried - another form of the user's "noise clock does not match" report.
+        const std::uint8_t operand = akseq::chip::snesNckOperandForModel(event.raw[0]);
         advanceTo(event.tick);
         emitCommand(0xDF, operand, 0, 0, 1);
         ++index;

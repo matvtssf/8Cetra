@@ -23,6 +23,7 @@
 
 #include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/snes_echo.h"
+#include "akseq/chip/snes_noise.h"  // the S-DSP NCK <-> model NoiseClock encoding (docs/128)
 
 #include <algorithm>
 #include <array>
@@ -682,6 +683,12 @@ class SongDecoder {
     report(operandDropped_, "lost an operand");
     report(clamped_, "clamped");
     report(undetermined_, "undetermined");
+    if (noiseClockEvents_ > 0) {
+      diagnostics_->push_back(
+          "FF4 noise: " + std::to_string(noiseClockEvents_) +
+          " $DF clock event(s) carried as the S-DSP's own NCK (0xAC bit 7 set), so the Player runs the "
+          "noise generator at the APU's exact rate (docs/128)");
+    }
     if (clampedNoteKeys_ > 0) {
       diagnostics_->push_back(
           "FF7 note keys: " + std::to_string(clampedNoteKeys_) +
@@ -789,6 +796,9 @@ class SongDecoder {
   // The `0xA4` ramps landed by `emitArmedPitchSlide`, counted so the per-song report can say how many
   // notes carried the armed slide rather than only that the command was seen.
   std::size_t slidesLanded_ = 0;
+  // `$DF` events carried as the S-DSP NCK (0xAC bit 7). Reported once, like the echo decision: one line
+  // that says the generator runs at the APU's rate, which is the invariant docs/128 pins.
+  std::size_t noiseClockEvents_ = 0;
 };
 
 void SongDecoder::pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category,
@@ -1311,9 +1321,19 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
             "GAIN rate shapes the note sustain decay via SPU Sustain Rate; release is a quick-cut upon note-off");
       break;
     }
-    case 0xDF:
-      push1(0xAC, Category::Control, "NoiseClock", static_cast<std::uint8_t>(args[0] & 0x3F));
+    case 0xDF: {
+      // THE S-DSP NOISE CLOCK, AND THE DEFECT THIS FIXES (docs/128). The driver's handler at ARAM $0F4D
+      // opens with `28 1F  AND A,#$1F` and merges the result into FLG's low five bits while preserving
+      // $E0, so the operand is a 5-bit NCK. This case used to write `args[0] & 0x3F` with NO bit-7 flag,
+      // and the Player reads an unflagged operand as a PSX SPUCNT clock - measured: an FF4 effect asking
+      // for 500 Hz (NCK $0E) played about 43 Hz, 11.6x too slow (the user's report). CT/FF6 (V4) already
+      // carried the flag; this makes V1 carry the same encoding, so the generator runs at the APU's own
+      // exact rate (32000 / kSnesNoiseSamplesPerStep[nck]).
+      const std::uint8_t nck = static_cast<std::uint8_t>(args[0] & 0x1F);
+      push1(0xAC, Category::Control, "NoiseClock", chip::modelNoiseClockOperandForSnesNck(nck));
+      ++noiseClockEvents_;
       break;
+    }
     case 0xE7:
       push0(0xBA, Category::Control, "TremoloOff");
       break;

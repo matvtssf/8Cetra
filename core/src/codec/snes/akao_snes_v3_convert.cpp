@@ -32,6 +32,7 @@
 // with FF6 and live in the v4 header; include it rather than duplicate the measured constants (build fix,
 // 2026-10-18: the committed tree used them here before any declaration was visible - cl C2065).
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
+#include "akseq/chip/snes_noise.h"  // the S-DSP NCK <-> model NoiseClock encoding (docs/128)
 
 #include <algorithm>
 #include <cmath>
@@ -1256,8 +1257,20 @@ void emitFf5Command(Build& build, const Ff5Event& ev,
     }
     case 0xDC: build.pushRaw(0xBE, Category::Control, "PanLfoOff", {}); break;
 
-    case 0xDD: build.pushRaw(0xAC, Category::Control, "NoiseClock",
-                             {static_cast<std::uint8_t>(a & 0x3F)}); break;
+    case 0xDD: {
+      // THE S-DSP NOISE CLOCK (docs/128). FF5's handler at ARAM $08BE opens with `28 1F  AND A,#$1F` and
+      // merges the result into FLG's low five bits preserving $E0, exactly like FF4's: the operand is a
+      // 5-bit NCK. This case used to write `a & 0x3F` with no bit-7 flag, and the Player reads an
+      // unflagged operand as a PSX SPUCNT clock - FF5's effects (68 of 176 carry noise) therefore played
+      // at a quantised, wrong rate. The flag makes the model say "this is the APU's own clock", which is
+      // the encoding CT and FF6 (V4) already used; the Player then runs the generator at the exact rate.
+      const std::uint8_t nck = static_cast<std::uint8_t>(a & 0x1F);
+      build.pushRaw(0xAC, Category::Control, "NoiseClock",
+                    {chip::modelNoiseClockOperandForSnesNck(nck)});
+      tally.bump("$DD noise clock carried as the S-DSP's own NCK (0xAC bit 7), so the generator runs at "
+                 "the APU's exact rate (docs/128)");
+      break;
+    }
     case 0xDE: build.pushRaw(0xC4, Category::Control, "NoiseOn", {}); break;
     case 0xDF: build.pushRaw(0xC5, Category::Control, "NoiseOff", {}); break;
     case 0xE0: build.pushRaw(0xC6, Category::Control, "PitchModOn", {}); break;

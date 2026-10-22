@@ -72,4 +72,30 @@ inline constexpr std::array<std::uint16_t, 32> kSnesNoiseSamplesPerStep = {
   return best;
 }
 
+// =============================================================================================
+// THE MODEL OPERAND FOR A CONVERTED SNES SOURCE: `0x80 | NCK` — one definition, four drivers
+// =============================================================================================
+//
+// WHY THIS IS A FUNCTION AND NOT AN EXPRESSION IN EACH CONVERTER. FF4 (V1) and FF5 (V3) wrote the
+// S-DSP NCK as a bare 6-bit operand, which the Player reads as a *PSX* noise clock — so an FF4 effect
+// asking for 500 Hz played about 43 Hz (11.6x slow; the user's "noise clock seems to not match what it
+// should be"). CT and FF6 (V4) already wrote `0x80 | NCK`, which is the encoding `snes_noise.h` defines:
+// bit 7 marks a converted SNES source and the Player then runs the generator at the APU's exact rate.
+// Putting the conversion here means the four converters, the writers and the tests share one rule and
+// the defect cannot come back through a fifth copy. The write side is the inverse below.
+[[nodiscard]] inline std::uint8_t modelNoiseClockOperandForSnesNck(std::uint8_t nck) noexcept {
+  return static_cast<std::uint8_t>(0x80u | (nck & 0x1Fu));
+}
+
+// THE WRITE SIDE: a model `0xAC` operand -> the S-DSP NCK a SNES writer must emit.
+//   * bit 7 set -> a converted SNES source: the operand already IS the NCK, so the writer writes it back
+//     byte-exactly (`$DF`/`$DD`/`$CF` all take the 5-bit FLG clock).
+//   * bit 7 clear -> a PlayStation-sourced model: the operand is the PSX SPU clock, and the nearest NCK
+//     is what the S-DSP can actually ask for. The old FF4/FF5 writers did neither (they converted a
+//     flagged NCK to a PSX clock and wrote THAT as the driver operand), so their exports were wrong too.
+[[nodiscard]] inline std::uint8_t snesNckOperandForModel(std::uint8_t modelOperand) noexcept {
+  if ((modelOperand & 0x80u) != 0) return static_cast<std::uint8_t>(modelOperand & 0x1Fu);
+  return snesNckForPsxNoiseClock(modelOperand);
+}
+
 }  // namespace akseq::chip

@@ -1536,3 +1536,25 @@ states exactly which facts a retail disc would confirm (module carriers, real EF
 FF1's limitation is stated above; no effect names exist in any of the three SNES cartridges or FF1/FF3's
 tables, so those rows are titled `Sound Effect NN` (FF2's music-table tracks and the nine FF1 routines
 carry researched names).
+
+### Follow-up (2026-10-22): the SNES noise clock — FF4/FF5 now match CT (docs/128)
+
+The user, after the tabs round: *"FF4 (and possibly FF5/6 SNES)'s noise clock seems to not match what it
+should be, could you please check CT's driver and make it match since that one is good?"* The report was
+right. CT and FF6 (the V4 importer) carry the S-DSP's 5-bit `FLG.NCK` in `0xAC NoiseClock` with bit 7 set,
+and the Player then runs the noise generator at the APU's exact rate (`32000 / kSnesNoiseSamplesPerStep`).
+FF4 (V1 `$DF`) and FF5 (V3 `$DD`) wrote the NCK as a **bare 6-bit operand**, which the Player reads as a PSX
+`SPUCNT` clock: NCK `$0E` (333 Hz) played as PSX clock `$0E` (10.8 Hz), > 2,400 cents flat. That is not a
+rare corner in the new Effects tab: **87 of FF4's 126 effects (315 events) and 68 of FF5's 176 (242 events)**
+carry noise clocks; FF4 music has 5 events, FF5 music none, FF6/CT were already correct and stayed unchanged.
+The drivers' own handlers prove the operand is five bits (FF4 ARAM `$0F4D` and FF5 ARAM `$08BE` both open
+`28 1F AND A,#$1F`, then merge the value into FLG's low bits preserving `$E0`). The fix is one encoding
+contract in `chip/snes_noise.h` (`0x80|NCK` in, NCK out) used by both converters; the FF4/FF5 SPC writers were
+also backwards (they converted a flagged NCK to a PSX clock and wrote that as the driver operand) and now
+write the driver's own NCK, like FF6's always did. New `tests/snes_noise_clock.cpp` (1,829 checks) pins the
+encoding, the four drivers' music **and** effect corpora (event counts and raw operands, e.g. FF4's `0x96`),
+falsifiability (> 2,400 cents), and an FF4/FF5 import → inject NCK → export → import round trip; the full
+suite is 150/150. docs/128 records the evidence and the limits (the model's one chip-wide clock vs the
+driver's two shadow halves; a converted SNES song exported to PSX still carries the flagged operand, which is
+pre-existing and orthogonal).
+

@@ -1574,3 +1574,19 @@ target_compile_options(ff7_iso PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wa
 target_compile_definitions(ff7_iso PRIVATE "AKSEQ_FF7PSF_DIR=\"${CMAKE_SOURCE_DIR}/FF7PSF\"")
 add_test(NAME ff7_iso COMMAND ff7_iso)
 set_tests_properties(ff7_iso PROPERTIES SKIP_RETURN_CODE 3 TIMEOUT 300)
+
+# THE SNES NOISE CLOCK (2026-10-22, docs/128): the user's report that FF4's noise clock did not match CT's.
+# Pins the 0x80|NCK encoding for all four drivers (FF4 V1 / FF5 V3 were bare operands the Player read as a
+# PSX clock), the write-side inverse used by the SPC writers, the per-game decoded-corpus event/raw pins for
+# music AND sound effects, and an FF4 import -> export -> import round trip. Fixture-gated on the SNES ROM
+# sets; exits 3 (SKIP) without them.
+add_executable(snes_noise_clock snes_noise_clock.cpp)
+target_link_libraries(snes_noise_clock PRIVATE akseq_core)
+target_compile_options(snes_noise_clock PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_noise_clock PRIVATE
+  "AKSEQ_FF4SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+  "AKSEQ_FF5SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+  "AKSEQ_FF6SNES_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\""
+  "AKSEQ_CTSNES_DIR=\"${CMAKE_SOURCE_DIR}/CTSNES\"")
+add_test(NAME snes_noise_clock COMMAND snes_noise_clock)
+set_tests_properties(snes_noise_clock PROPERTIES SKIP_RETURN_CODE 3)

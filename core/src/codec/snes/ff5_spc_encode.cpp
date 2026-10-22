@@ -1576,13 +1576,13 @@ struct LoopPlan {
       case 0xAB:  // pan fade -> $D5
         command(buffer, 0xD5, {a, invertPan(b)});
         return;
-      case 0xAC: {  // noise clock -> $DD
-        // The same two-encoding rule as `ff6_spc_encode.cpp`: a converted SNES model carries the S-DSP
-        // NCK under bit 7, a PlayStation-sourced model the 6-bit clock this writer used.
-        const std::uint8_t operand =
-            (a & 0x80u) != 0
-                ? static_cast<std::uint8_t>(akseq::chip::psxNoiseClockForSnesNck(a & 0x1Fu))
-                : static_cast<std::uint8_t>(a & 0x3F);
+      case 0xAC: {  // noise clock -> $DD (the S-DSP's 5-bit FLG.NCK; docs/128)
+        // FF5's `$DD` operand is the S-DSP NCK - the handler at ARAM $08BE opens `AND A,#$1F` - so a
+        // converted SNES model's bit-7 operand is written back byte-exactly, and a PlayStation-sourced
+        // model's PSX clock is converted to the nearest NCK. The old code inverted the first case (NCK ->
+        // PSX clock -> written as the operand) and passed the second through unmapped; both made an
+        // exported FF5 song ask the driver for a different noise clock than the source.
+        const std::uint8_t operand = akseq::chip::snesNckOperandForModel(a);
         command(buffer, 0xDD, {operand});
         return;
       }
