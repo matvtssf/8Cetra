@@ -27,7 +27,9 @@
 //       address the NDS input driver locates the archive by.
 //   [7] every file of all three sets, not just the first: 71 + 59 + 56 = 186 mini2sf files. A fix that
 //       worked on one rip and not the others is exactly the class of bug this project has paid for.
-//   [8] the refusals. A PSF2 (0x02) file must stay UnsupportedVersion, writing a 2SF back out must be
+//   [8] the refusals. A PSF2 (0x02) header is no longer UnsupportedVersion (0x02 gained PSF2
+//       filesystem support, docs/123 — see tests/psf2_container); a bare one with no reserved area
+//       must still fail rather than parse as a PSF1. Writing a 2SF back out must be
 //       refused rather than written with a PSF1 version byte, and a chain that mixes PSF1 and 2SF
 //       members must be refused instead of flattened into nonsense.
 //
@@ -269,13 +271,17 @@ int main() {
   // ---- [8] the refusals -------------------------------------------------------------------------
   std::printf("-- refusals\n");
   {
-    // A PSF2 program (version 0x02) is a different container and must stay unsupported.
+    // A PSF2 header parses as the FILESYSTEM container now (docs/123 — the 0x02 support moved to
+    // tests/psf2_container); a bare 0x02 with NO reserved area has no filesystem at all, so it
+    // fails there — with CorruptHeader, not as a PSF1/2SF program image. What must NOT happen is
+    // this header parsing as a PSF1 (empty program + CRC 0 is a valid-shaped PSF1).
     std::vector<std::uint8_t> psf2(16, 0);
     std::memcpy(psf2.data(), "PSF", 3);
     psf2[3] = 0x02;
     put32(psf2, 8, 0);
     const auto refused = parse(psf2);
-    checkCode("a PSF2 (0x02) file is refused", Code::UnsupportedVersion, refused.error);
+    checkCode("a PSF2 (0x02) header with no filesystem is refused", Code::CorruptHeader,
+              refused.error);
   }
   {
     // A 2SF program whose declared payload is larger than the bytes it actually carries is corrupt. The

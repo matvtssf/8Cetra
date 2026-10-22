@@ -1,34 +1,40 @@
 // Akao Sequencer — PSF-family container (read/write).
 //
-// Implements Neill Corlett's PSF specification v1.4 for version byte 0x01 (PlayStation) and the
-// 0x24 "2SF" variant (Nintendo DS), which is the same container with a different program layout.
-// See docs/02-formats-psf-akao.md in this repository; section numbers in comments below
-// refer to that document. The 2SF half is documented in the NDS round's format document
-// (`docs/121-nds-nitro-2sf-format.md`).
+// Implements Neill Corlett's PSF specification v1.4 for version byte 0x01 (PlayStation), the
+// 0x24 "2SF" variant (Nintendo DS), and — since the PS2/FFX round (docs/122/123) — version
+// byte 0x02 (PSF2). See docs/02-formats-psf-akao.md; section numbers in comments below
+// refer to that document. The 2SF half is documented in docs/121, the PSF2 half in
+// docs/123 §123.1.
 //
-// THE 2SF VARIANT (2026-10-21, the NDS round). Version byte 0x24 is Nintendo DS (2SF / 2sflib):
-// the file's first four bytes literally read "PSF$" because '$' is 0x24. The header layout is
-// IDENTICAL to PSF1 (reserved size @4, compressed program size @8, CRC-32 @12, program @16+R), and
-// the tags and `_lib` chain are the same mechanism — but the decompressed program is not a PS-X
-// EXE. It is:
+// THE PSF2 VARIANT (version 0x02). The header is byte-identical to PSF1 (reserved size @4,
+// compressed program size @8, CRC-32 @12, "[TAG]" tail), but the CONTENT layout inverts:
 //
-//   u32 loadAddress
-//   u32 dataSize            // bytes of payload that follow
-//   u8  data[dataSize]      // overlaid at `loadAddress`
+//   * The compressed PROGRAM section is EMPTY (N = 0) — "PSF2 can't have a program section"
+//     (the oracle's own loader, eng_psf2.cc), and parse() refuses a non-zero one.
+//   * The RESERVED area is not padding: it is a FILESYSTEM. `u32 count` at 0, then `count`
+//     48-byte dirents (`name[36] NUL-padded`, `u32 offs@36`, `u32 uncomp@40`, `u32 bsize@44`).
+//     `uncomp == 0 && bsize == 0` marks a SUBDIRECTORY whose block lives at `offs`; a FILE's
+//     data at `offs` is `X = ceil(uncomp/bsize)` u32 little-endian zlib-block sizes followed by
+//     the blocks themselves. ALL offsets are relative to the FS ROOT — the reference loader's
+//     recursive drill never rebases (eng_psf2.cc `load_file_ex`), and the round-trip proof in
+//     docs/123 rebuilt `109 Battle` with recomputed offsets to a byte-identical 8694-line
+//     oracle trace.
 //
-// VGMTrans's loader is the reference (`PSFLoader.cpp`: `data_offset[NDS2SF_VERSION] = 0x08`, load
-// address `= getExe<u32>(0)`, and every member's payload is copied over the deeper members' image).
-// So a `.2sflib` (the DS ARM7 firmware image containing the SDAT archive) is a big program loaded at
-// its own address, and a `.mini2sf` is TEN BYTES: loadAddress 0x000D0FC0, dataSize 2, payload = the
-// u16 SDAT sequence id. The song file's whole contribution is those two bytes patched into the
-// library image; that patch is what says WHICH song the file plays.
+//   A `.minipsf2` holds `music/data/musicNNN.bgm`, `wave/waveNNNN.wd`, `psf2.ini` (its last
+//   line, `ffx.irx NNN`, names the music number to play) and `_lib=ffx.psf2lib` in its tags;
+//   the library is another PSF2 whose FS carries the seven IOP IRX modules. The FFX INPUT
+//   driver needs only the song member's own BGM and WD — the IRX images are driver code this
+//   project never runs or emits (dossier D9; the P4 writer takes `ffx.psf2lib` from the
+//   user's fixture set, docs/122 §122.2.8).
 //
 // Deliberate design points:
 //   * The container never transcodes text. Tag values are raw bytes end to end, so an
 //     untouched file re-emits byte-for-byte. Code-page conversion (e.g. CP932) belongs to
 //     the localization layer, not here.  [dossier L-8]
-//   * The CRC-32 covers the *compressed* program bytes, not the decompressed ones.
-//     Verified against VGMTrans PSFFile.cpp and against the FF7 fixture set (90/90).
+//   * The CRC-32 covers the *compressed* program bytes, not the decompressed ones — and is
+//     only meaningful when N > 0 (Corlett: filling it in is mandatory for a program; a PSF2
+//     has none, so parse() checks it only when the program is non-empty). Verified against
+//     VGMTrans PSFFile.cpp and against the FF7 fixture set (90/90).
 //   * Errors are structured codes, not exceptions, so callers and tests can assert on the
 //     code rather than on a localized message.  [dossier L-9]
 
@@ -89,12 +95,25 @@ struct Header {
 };
 
 // The versions this container understands. PSF1 (0x01) is the PlayStation program layout the FF7/FF8/
-// FF9 paths write; 0x24 is Nintendo DS 2SF (see the top of this header). Every other PSF-family
-// version (SSF 0x11, GSF 0x22, SNSF 0x23, NCSF 0x25, PSF2 0x02) is deliberately out of scope and is
-// refused with Code::UnsupportedVersion, because none of them is a program image this project can
-// hand to an importer.
+// FF9 paths write; 0x24 is Nintendo DS 2SF (see the header comment above); 0x02 is PSF2 (PS2 — the
+// reserved area is the filesystem, see the header comment and docs/123 §123.1). Every other PSF-family
+// version (SSF 0x11, GSF 0x22, SNSF 0x23, NCSF 0x25) is deliberately out of scope and is refused with
+// Code::UnsupportedVersion, because none of them is a program image this project can hand to an
+// importer.
 inline constexpr std::uint8_t kPsf1Version = 0x01;
+inline constexpr std::uint8_t kPsf2Version = 0x02;
 inline constexpr std::uint8_t kNds2sfVersion = 0x24;
+
+// PSF2 BOUNDS (crafted files must not ask for unbounded memory). The reserved area IS the
+// filesystem for 0x02: measured FFX minipsf2 reserved areas run 171 KB..~1.06 MB (BGM + WD + ini);
+// 16 MB leaves room for larger future titles. Per-file uncompressed bound matches the 2SF program
+// bound's order of magnitude — the largest legitimate file is a ~1 MB WD bank (IRX modules are
+// tens of KB).
+inline constexpr std::uint32_t kMaxPsf2ReservedSize = 16u * 1024u * 1024u;
+inline constexpr std::uint32_t kMaxPsf2FileSize = 64u * 1024u * 1024u;
+// Directory nesting bound: FFX uses exactly one level (music/, wave/); 8 refuses a crafted
+// cycle's deep recursion long before the visited-set would matter.
+inline constexpr int kPsf2MaxDirDepth = 8;
 
 // The 2SF program prefix: `u32 loadAddress, u32 dataSize` before the payload.
 inline constexpr std::size_t kProgramPrefixSize = 8;
@@ -113,6 +132,20 @@ struct Psf {
   std::vector<std::uint8_t> program;   // N compressed bytes, exactly as stored
   std::vector<std::uint8_t> exe;       // decompressed program (a PS-X EXE image, or a 2SF program)
   Tags tags;
+
+  // ---- THE PSF2 (PS2) FILESYSTEM, version 0x02 only --------------------------------------------
+  //
+  // `parse()` walks the reserved area into these (path -> decompressed bytes), in FS order. For
+  // PSF1/2SF they stay empty/false, so every existing caller is untouched — same contract as the
+  // 2SF fields above. Paths use '/' separators exactly as the dirents name them ("music/data/
+  // music016.bgm"). A mini's chain resolves via the same `_lib` tags as any PSF; the FFX input
+  // driver reads the SONG member's own files and does not need the library's IRX images at all.
+  bool isPsf2 = false;
+  std::vector<std::pair<std::string, std::vector<std::uint8_t>>> psf2Files;
+
+  // The bytes of one PSF2 filesystem member, or an empty span when the file is not PSF2 or the
+  // path is absent. Linear scan: a mini has three members, a library seven.
+  [[nodiscard]] std::span<const std::uint8_t> psf2File(std::string_view path) const noexcept;
 
   // ---- THE 2SF (NDS) PROGRAM HEADER, version 0x24 only ---------------------------------------
   //

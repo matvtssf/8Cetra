@@ -67,6 +67,16 @@ target_compile_definitions(psf_2sf PRIVATE "AKSEQ_DS_DIR=\"${CMAKE_SOURCE_DIR}/D
 add_test(NAME psf_2sf COMMAND psf_2sf)
 set_tests_properties(psf_2sf PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE PSF2 (0x02) CONTAINER — the filesystem in the reserved area, the FFX input path's floor
+# (docs/123 §123.1). Synthetic refusals run fixture-free; the corpus half (92 minipsf2 + the
+# ffx.psf2lib seven) is gated on FFXPS2/ and exits 3 (SKIP) without it, like psf_2sf.
+add_executable(psf2_container psf2_container.cpp)
+target_link_libraries(psf2_container PRIVATE akseq_core)
+target_compile_options(psf2_container PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(psf2_container PRIVATE "AKSEQ_FFXPS2_DIR=\"${CMAKE_SOURCE_DIR}/FFXPS2\"")
+add_test(NAME psf2_container COMMAND psf2_container)
+set_tests_properties(psf2_container PROPERTIES SKIP_RETURN_CODE 3)
+
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)
 

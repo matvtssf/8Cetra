@@ -189,6 +189,160 @@ std::string readCString(std::span<const std::uint8_t> b) {
   return s;
 }
 
+// ---- THE PSF2 FILESYSTEM WALK (docs/123 §123.1) ------------------------------------------------
+//
+// Layout and the root-relative offset rule are spelled out in psf_file.h; eng_psf2.cc's
+// `load_file_ex` is the reference implementation this mirrors, and `scratch/ps2/psf2tool.py`
+// is the probe that proved a rebuilt container round-trips byte-identically through the oracle.
+//
+// Bounds enforced here: per-file uncompressed size (kMaxPsf2FileSize), directory nesting
+// (kPsf2MaxDirDepth), entry-count arithmetic against the FS size (no 64-bit overflow), no
+// path components that could climb or split ('/' '\\' '.' '..'), and a visited set over
+// directory offsets so a crafted cycle cannot re-walk the same block.
+
+bool psf2NameOk(std::string_view name) {
+  if (name.empty() || name.size() >= 36) return false;
+  if (name == "." || name == "..") return false;
+  return name.find('/') == std::string_view::npos && name.find('\\') == std::string_view::npos;
+}
+
+Result<std::vector<std::pair<std::string, std::vector<std::uint8_t>>>>
+parsePsf2Filesystem(std::span<const std::uint8_t> fs) {
+  using FileList = std::vector<std::pair<std::string, std::vector<std::uint8_t>>>;
+  if (fs.size() < 4) {
+    return failResult<FileList>(Code::CorruptHeader,
+                                "filesystem is " + hexSize(fs.size()) +
+                                    " bytes, shorter than the 4-byte entry count");
+  }
+  struct Job {
+    std::size_t dirOff;
+    std::string prefix;
+    int depth;
+  };
+  std::vector<Job> stack;
+  stack.push_back(Job{0, std::string{}, 0});
+  std::vector<bool> visitedDir(fs.size() / 4 + 1, false);
+  FileList out;
+
+  while (!stack.empty()) {
+    const Job job = stack.back();
+    stack.pop_back();
+    if (job.depth > kPsf2MaxDirDepth) {
+      return failResult<FileList>(Code::CorruptHeader,
+                                  "directory nesting past " + std::to_string(kPsf2MaxDirDepth) +
+                                      " levels at offset " + hexSize(job.dirOff),
+                                  job.dirOff);
+    }
+    if (job.dirOff + 4 > fs.size()) {
+      return failResult<FileList>(Code::CorruptHeader,
+                                  "directory block at " + hexSize(job.dirOff) +
+                                      " starts past the end of the filesystem",
+                                  job.dirOff);
+    }
+    const std::size_t visitSlot = job.dirOff / 4;
+    if (visitSlot >= visitedDir.size() || visitedDir[visitSlot]) {
+      return failResult<FileList>(Code::CorruptHeader,
+                                  "directory block at " + hexSize(job.dirOff) +
+                                      " is already on the walk (cycle)",
+                                  job.dirOff);
+    }
+    visitedDir[visitSlot] = true;
+
+    const std::uint32_t count = readLe32(fs, job.dirOff);
+    const std::uint64_t entriesEnd =
+        static_cast<std::uint64_t>(job.dirOff) + 4 + static_cast<std::uint64_t>(count) * 48;
+    if (entriesEnd > fs.size()) {
+      return failResult<FileList>(Code::CorruptHeader,
+                                  "directory at " + hexSize(job.dirOff) + " declares " +
+                                      std::to_string(count) +
+                                      " entries, which run past the filesystem end",
+                                  job.dirOff);
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const std::size_t e = job.dirOff + 4 + static_cast<std::size_t>(i) * 48;
+      const std::string name = readCString(fs.subspan(e, 36));
+      if (!psf2NameOk(name)) {
+        return failResult<FileList>(Code::CorruptHeader,
+                                    "filesystem entry name '" + name + "' at " + hexSize(e) +
+                                        " is empty or carries a path separator",
+                                    e);
+      }
+      const std::uint32_t offs = readLe32(fs, e + 36);
+      const std::uint32_t uncomp = readLe32(fs, e + 40);
+      const std::uint32_t bsize = readLe32(fs, e + 44);
+      const std::string full = job.prefix + name;
+      if (uncomp == 0 && bsize == 0) {
+        if (offs >= fs.size()) {
+          return failResult<FileList>(Code::CorruptHeader,
+                                      "subdirectory '" + full + "' block at " + hexSize(offs) +
+                                          " is past the filesystem end",
+                                      e);
+        }
+        stack.push_back(Job{offs, full + "/", job.depth + 1});
+        continue;
+      }
+      if (bsize == 0) {
+        return failResult<FileList>(Code::CorruptHeader,
+                                    "file '" + full + "' has " + hexSize(uncomp) +
+                                        " bytes but a zero block size",
+                                    e);
+      }
+      if (uncomp > kMaxPsf2FileSize) {
+        return failResult<FileList>(Code::CorruptHeader,
+                                    "file '" + full + "' declares " + hexSize(uncomp) +
+                                        ", over the " + hexSize(kMaxPsf2FileSize) + " per-file bound",
+                                    e);
+      }
+      const std::uint64_t blocks =
+          (static_cast<std::uint64_t>(uncomp) + bsize - 1) / bsize;
+      const std::uint64_t tableBytes = blocks * 4;
+      if (offs > fs.size() || tableBytes > fs.size() - offs) {
+        return failResult<FileList>(Code::CorruptHeader,
+                                    "file '" + full + "' block table at " + hexSize(offs) +
+                                        " runs past the filesystem end",
+                                    e);
+      }
+      std::vector<std::uint8_t> data;
+      data.reserve(uncomp);
+      std::size_t pos = static_cast<std::size_t>(offs) + static_cast<std::size_t>(tableBytes);
+      for (std::uint64_t b = 0; b < blocks; ++b) {
+        const std::uint32_t usize = readLe32(fs, static_cast<std::size_t>(offs) + b * 4);
+        if (usize == 0 || usize > kMaxPsf2FileSize || usize > fs.size() - pos) {
+          return failResult<FileList>(Code::CorruptHeader,
+                                      "file '" + full + "' block " + std::to_string(b) +
+                                          " has compressed size " + hexSize(usize) +
+                                          " outside the filesystem",
+                                      e);
+        }
+        auto part = inflateAll(fs.subspan(pos, usize), kMaxPsf2FileSize);
+        if (!part.ok()) {
+          part.error.detail = "file '" + full + "' block " + std::to_string(b) +
+                              ": " + part.error.detail;
+          return failResult<FileList>(part.error.code, part.error.detail, e);
+        }
+        if (data.size() + part.value.size() > uncomp) {
+          return failResult<FileList>(Code::CorruptHeader,
+                                      "file '" + full + "' inflates past its declared " +
+                                          hexSize(uncomp) + " bytes",
+                                      e);
+        }
+        data.insert(data.end(), part.value.begin(), part.value.end());
+        pos += usize;
+      }
+      if (data.size() != uncomp) {
+        return failResult<FileList>(Code::CorruptHeader,
+                                    "file '" + full + "' inflated to " + hexSize(data.size()) +
+                                        " bytes, declared " + hexSize(uncomp),
+                                    e);
+      }
+      out.emplace_back(std::move(full), std::move(data));
+    }
+  }
+  Result<FileList> result;
+  result.value = std::move(out);
+  return result;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -315,11 +469,13 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
 
   const std::uint8_t version = fileBytes[3];
   const bool nds2sf = version == kNds2sfVersion;
-  if (version != kPsf1Version && !nds2sf) {
+  const bool psf2 = version == kPsf2Version;
+  if (version != kPsf1Version && !nds2sf && !psf2) {
     return failResult<Psf>(Code::UnsupportedVersion,
                            "version byte is 0x" + std::to_string(version) +
-                               "; only PSF1 (0x01, PlayStation) and 2SF (0x24, Nintendo DS) are "
-                               "supported (PSF2/SSF/GSF/SNSF/NCSF are out of scope)",
+                               "; only PSF1 (0x01, PlayStation), PSF2 (0x02, PS2) and 2SF (0x24, "
+                               "Nintendo DS) are "
+                               "supported (SSF/GSF/SNSF/NCSF are out of scope)",
                            3);
   }
 
@@ -327,10 +483,20 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
   const std::uint32_t programSize = readLe32(fileBytes, 8);
   const std::uint32_t storedCrc = readLe32(fileBytes, 12);
 
+  // PSF2 CANNOT HAVE A PROGRAM SECTION: the engine's own loader prints "ERROR: PSF2 can't have a
+  // program section" (eng_psf2.cc) and the real corpus has N = 0 in all 92 fixtures + the library.
+  if (psf2 && programSize != 0) {
+    return failResult<Psf>(Code::UnsupportedVersion,
+                           "PSF2 declares a " + hexSize(programSize) +
+                               "-byte program section; PSF2 stores its content in the reserved "
+                               "area (the filesystem) and must have an empty program",
+                           8);
+  }
   // THE BOUND IS PER VERSION. A PSF1 program is a PS-X EXE image and the spec's limit is the right
   // ceiling; a 2SF program is a DS ARM7 firmware image whose measured size is up to ~20 MB (the CT DS
   // library), so it takes kMax2sfProgramSize instead. Keeping the PS1 limit for 0x24 would refuse
-  // every real DS library.
+  // every real DS library. PSF2's program is always empty (checked above); its reserved area — the
+  // filesystem — takes kMaxPsf2ReservedSize.
   const std::uint32_t maxProgramSize = nds2sf ? kMax2sfProgramSize : kMaxProgramSize;
   if (programSize > maxProgramSize) {
     return failResult<Psf>(Code::CorruptHeader,
@@ -338,6 +504,12 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
                                (nds2sf ? "2SF" : "PSF spec") + " limit " +
                                hexSize(static_cast<std::size_t>(maxProgramSize)),
                            8);
+  }
+  if (psf2 && reservedSize > kMaxPsf2ReservedSize) {
+    return failResult<Psf>(Code::CorruptHeader,
+                           "PSF2 reserved area (filesystem) is " + hexSize(reservedSize) +
+                               ", over the " + hexSize(kMaxPsf2ReservedSize) + " bound",
+                           4);
   }
 
   const std::uint64_t need = static_cast<std::uint64_t>(kHeaderSize) + reservedSize + programSize;
@@ -351,13 +523,17 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
   const auto reserved = fileBytes.subspan(kHeaderSize, reservedSize);
   const auto program = fileBytes.subspan(kHeaderSize + reservedSize, programSize);
 
-  // The CRC covers the *compressed* program bytes. [dossier 2.2, U-1]
-  const std::uint32_t actualCrc = crc32(program);
-  if (actualCrc != storedCrc) {
-    char buf[128];
-    std::snprintf(buf, sizeof(buf), "stored CRC-32 0x%08X, computed 0x%08X over %u compressed bytes",
-                  storedCrc, actualCrc, programSize);
-    return failResult<Psf>(Code::CrcMismatch, buf, 12);
+  // The CRC covers the *compressed* program bytes — and is only defined when there IS a program
+  // (Corlett's rule: mandatory for the program, meaningless for an empty one; a PSF2 always has N=0).
+  if (programSize > 0) {
+    const std::uint32_t actualCrc = crc32(program);
+    if (actualCrc != storedCrc) {
+      char buf[128];
+      std::snprintf(buf, sizeof(buf),
+                    "stored CRC-32 0x%08X, computed 0x%08X over %u compressed bytes", storedCrc,
+                    actualCrc, programSize);
+      return failResult<Psf>(Code::CrcMismatch, buf, 12);
+    }
   }
 
   Result<Psf> parsed{};
@@ -365,12 +541,25 @@ Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
   parsed.value.reserved.assign(reserved.begin(), reserved.end());
   parsed.value.program.assign(program.begin(), program.end());
 
-  auto inflated = inflateAll(program, maxProgramSize);
-  if (!inflated.ok()) {
-    inflated.error.detail = "while decompressing the program: " + inflated.error.detail;
-    return failResult<Psf>(inflated.error.code, inflated.error.detail, 16 + reservedSize);
+  if (programSize > 0) {
+    auto inflated = inflateAll(program, maxProgramSize);
+    if (!inflated.ok()) {
+      inflated.error.detail = "while decompressing the program: " + inflated.error.detail;
+      return failResult<Psf>(inflated.error.code, inflated.error.detail, 16 + reservedSize);
+    }
+    parsed.value.exe = std::move(inflated.value);
   }
-  parsed.value.exe = std::move(inflated.value);
+
+  // ---- THE PSF2 FILESYSTEM (version 0x02): the reserved area is the content --------------------
+  if (psf2) {
+    auto files = parsePsf2Filesystem(reserved);
+    if (!files.ok()) {
+      files.error.detail = "while walking the PSF2 filesystem: " + files.error.detail;
+      return failResult<Psf>(files.error.code, files.error.detail, 16);
+    }
+    parsed.value.isPsf2 = true;
+    parsed.value.psf2Files = std::move(files.value);
+  }
 
   // ---- THE 2SF PROGRAM PREFIX (version 0x24) --------------------------------------------------
   //
@@ -434,6 +623,14 @@ Result<Psf> parseFile(const std::filesystem::path& path) {
 // ---------------------------------------------------------------------------
 // writing
 // ---------------------------------------------------------------------------
+
+std::span<const std::uint8_t> Psf::psf2File(std::string_view path) const noexcept {
+  if (!isPsf2) return {};
+  for (const auto& [name, bytes] : psf2Files) {
+    if (name == path) return bytes;
+  }
+  return {};
+}
 
 Result<std::vector<std::uint8_t>> serialize(const Psf& psf, const WriteOptions& options) {
   // PSF1-ONLY ON THE WAY OUT. Writing a 2SF would need the version byte preserved and the original
@@ -793,6 +990,16 @@ Result<Program> flatten2sf(const std::vector<Psf>& chain) {
 Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {
   if (chainDeepestFirst.empty()) {
     return failResult<Program>(Code::CorruptHeader, "empty `_lib` chain");
+  }
+
+  // A PSF2 has no program image at all — its content is `psf2Files` (docs/123 §123.1), and the FFX
+  // input driver reads that directly. Flattening one (or a chain containing one) describes nothing.
+  for (const Psf& member : chainDeepestFirst) {
+    if (member.isPsf2) {
+      return failResult<Program>(Code::UnsupportedVersion,
+                                 "flatten() builds a PS-X EXE image; a PSF2 chain carries a "
+                                 "filesystem instead (read Psf::psf2Files)");
+    }
   }
 
   // A chain is ONE format: a 2SF song cannot overlay a PS-X EXE, and a PSF1 song cannot overlay an
