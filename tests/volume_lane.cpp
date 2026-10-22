@@ -488,8 +488,8 @@ int main() {
     depthSlide.tracks[0].events.push_back(control(0xAA, 0, 0x32, 1, 64, 0));   // centred
     depthSlide.tracks[0].events.push_back(control(0xDF, 24, 0x33, 2, 48, 40));  // depth fade to 40
     {
-      const auto lanes = akseq::edit::effectLanes(depthSlide, 0);
-      check(lanes.size() == 1 && lanes[0].kind == akseq::edit::EffectKind::Pan,
+      const auto panLanes = akseq::edit::effectLanes(depthSlide, 0);
+      check(panLanes.size() == 1 && panLanes[0].kind == akseq::edit::EffectKind::Pan,
             "a depth fade adds no lane of its own: it is still the pan tab");
       const auto nodes = akseq::edit::effectNodes(depthSlide, 0, akseq::edit::EffectKind::Pan);
       int slideNodes = 0;

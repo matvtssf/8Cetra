@@ -57,8 +57,15 @@
 
 namespace akseq::chip::spu {
 
-inline constexpr std::size_t kVoiceCount = 24;
-inline constexpr std::size_t kRamBytes = 1024u * 1024u;
+// 48 voices since the PS2/SPU2 profile (plan 122 / docs/123): two cores of 24, addressed as one
+// 0..47 index space (core = index / kVoicesPerCore). A PS1 session keys only 0..23; voices 24..47
+// stay `on == false` and contribute exactly zero, so PS1 output is unchanged.
+inline constexpr std::size_t kVoicesPerCore = 24;
+inline constexpr std::size_t kVoiceCount = 2 * kVoicesPerCore;
+// 2 MB fits the SPU2 profile's sample RAM (the oracle provider uses the same constant); a PS1
+// session's budget is still the driver's 512 KiB (config::DriverBudget::aramBytes), which sits
+// inside this vector exactly as before.
+inline constexpr std::size_t kRamBytes = 2u * 1024u * 1024u;
 
 // HOW A VOICE RECONSTRUCTS ITS SIGNAL BETWEEN DECODED SAMPLES.
 //
@@ -299,9 +306,9 @@ struct ChipState {
 
   // --- chip-wide units the voices share ---
   NoiseGenerator noise{};
-  std::uint32_t noiseMask = 0;      // NON: one bit per voice, 1F801D94h/96h
-  std::uint32_t pitchModMask = 0;   // PMON: one bit per voice, 1F801D90h/92h
-  std::uint32_t reverbSendMask = 0; // EON: one bit per voice, 1F801D98h/9Ah
+  std::uint64_t noiseMask = 0;      // NON: one bit per voice (low 48 used), 1F801D94h/96h per core
+  std::uint64_t pitchModMask = 0;   // PMON: one bit per voice, 1F801D90h/92h per core
+  std::uint64_t reverbSendMask = 0; // EON: one bit per voice, 1F801D98h/9Ah per core
   NativeClock nativeClock{};
   Decimator decimator{};
   // THE WET SEND BUS HAS ITS OWN DECIMATOR, for the same reason the dry path has one: the send is
@@ -316,21 +323,24 @@ struct ChipState {
   }
 
   // NON: which voices take the noise generator instead of their sample. Bit 0 exists on hardware.
-  void setNoiseMask(std::uint32_t mask) noexcept {
+  // 64 bits since the 48-voice profile (only the low 48 matter).
+  void setNoiseMask(std::uint64_t mask) noexcept {
     noiseMask = mask;
     for (std::size_t i = 0; i < voices.size(); ++i) voices[i].noise = ((mask >> i) & 1u) != 0;
   }
-  // PMON: which voices are modulated by the one below. Bit 0 does nothing — voice 0 has no
-  // predecessor — which the hardware expresses by masking bit 0 off the register.
-  void setPitchModulationMask(std::uint32_t mask) noexcept {
-    const std::uint32_t effective = mask & ~1u;
+  // PMON: which voices are modulated by the one below. The first voice of EACH CORE has no
+  // predecessor (voice 0 on PS1; voices 0 and 24 on the two-core profile), which the hardware
+  // expresses by masking those bits off the register.
+  void setPitchModulationMask(std::uint64_t mask) noexcept {
+    const std::uint64_t effective = mask & ~((std::uint64_t{1} << 0) |
+                                             (std::uint64_t{1} << kVoicesPerCore));
     pitchModMask = effective;
     for (std::size_t i = 0; i < voices.size(); ++i)
       voices[i].pitchModulation = ((effective >> i) & 1u) != 0;
   }
   // EON: which voices feed the reverb input. This is the per-voice reverb SEND, the register the FF7
   // driver's per-track `0xC2`/`0xC3` set; it is not the reverb's global enable.
-  void setReverbSendMask(std::uint32_t mask) noexcept {
+  void setReverbSendMask(std::uint64_t mask) noexcept {
     reverbSendMask = mask;
     for (std::size_t i = 0; i < voices.size(); ++i) voices[i].reverbSend = ((mask >> i) & 1u) != 0;
   }
@@ -383,7 +393,8 @@ struct ChipState {
 [[nodiscard]] std::int32_t mixVoiceRight(const Voice& voice, std::int32_t noiseSample,
                                          Interpolation interpolation) noexcept;
 
-// Mix all 24 voices into one stereo frame with the documented saturating chain. A snapshot: it reads
+// Mix all voices (kVoiceCount: 24 on PS1's half, 48 on the two-core profile) into one stereo frame
+// with the documented saturating chain. A snapshot: it reads
 // where the voices are and does not move them, so it does not update `lastVolume` and therefore does
 // not advance pitch modulation. render() does.
 [[nodiscard]] Frame mixFrame(const ChipState& state) noexcept;

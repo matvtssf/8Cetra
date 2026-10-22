@@ -298,14 +298,15 @@ class Player {
   }
   [[nodiscard]] std::uint64_t totalFrames() const noexcept { return totalFrames_; }
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return framesRendered_; }
-  // WHICH HARDWARE CHANNELS ARE SOUNDING, one bit per SPU voice (24 used). Written once per `render` from
+  // WHICH HARDWARE CHANNELS ARE SOUNDING, one bit per SPU voice (24 used on PS1, up to 48 on the
+  // two-core PS2 profile). Written once per `render` from
   // `Voice::audible()` — the hardware's own test — so it reports the VOICES rather than the tracks: a track
   // whose note has been released still lights its channel while the envelope decays, and a voice stolen by
   // another track lights the channel that is actually sounding.
   //
   // Atomic because the render thread writes it and the interface thread reads it, the same reason
   // `framesRendered_` is.
-  [[nodiscard]] std::uint32_t soundingVoices() const noexcept {
+  [[nodiscard]] std::uint64_t soundingVoices() const noexcept {
     return soundingVoices_.load(std::memory_order_relaxed);
   }
   // A VOICE'S ENVELOPE LEVEL, 0..32767. Published with the mask, one entry per SPU voice, so the transport's
@@ -1263,11 +1264,12 @@ class Player {
   // Whether the song's own echo is switched on (the snapshot's FLG write-enable, gated by the model's
   // `present`). The per-chunk bypass/solo and the per-track 0xC2/0xC3 sends are applied beside it.
   bool snesEchoModelEnabled_ = false;
-  // NON (1F801D94h/96h) and PMON (1F801D90h/92h) as the driver set them: one bit per voice. Kept here
+  // NON (1F801D94h/96h) and PMON (1F801D90h/92h) as the driver set them: one bit per voice (64-bit
+  // since the 48-voice PS2 profile). Kept here
   // rather than read back off the chip because a rewind and a seek REBUILD them from the cues up to the
   // target frame, and "which voices were switched on" is not recoverable from the register alone.
-  std::uint32_t noiseMask_ = 0;
-  std::uint32_t pitchModMask_ = 0;
+  std::uint64_t noiseMask_ = 0;
+  std::uint64_t pitchModMask_ = 0;
   std::vector<Modulation> modulation_;
   // The unmodulated pitch and per-side volume of each track's current note, so modulation applies
   // to the note's own values instead of compounding on its own output each step.
@@ -1305,27 +1307,27 @@ class Player {
   std::atomic<std::uint64_t> framesRendered_{0};
   // Which voices are producing output, one bit each, published for the transport's channel visualizer. See
   // `soundingVoices()`: written once per render from `Voice::audible()`.
-  std::atomic<std::uint32_t> soundingVoices_{0};
+  std::atomic<std::uint64_t> soundingVoices_{0};
   // DYNAMIC-ALLOCATION STATE (docs/83 §3): the policy this Player loaded with, the track each voice is
   // serving in dynamic mode (0xFF = none), how often each voice was stolen, and notes the allocator had
   // to drop. In OneToOne mode the track array stays 0xFF and the getters derive the fixed mapping.
   config::ChannelAllocation allocationPolicy_ = config::ChannelAllocation::OneToOne;
-  std::array<std::atomic<std::uint8_t>, 24> voiceTrack_{};
-  std::array<std::atomic<std::uint32_t>, 24> voiceSteals_{};
+  std::array<std::atomic<std::uint8_t>, chip::spu::kVoiceCount> voiceTrack_{};
+  std::array<std::atomic<std::uint32_t>, chip::spu::kVoiceCount> voiceSteals_{};
   std::atomic<std::uint32_t> dynamicDrops_{0};
   // THE VOICES GRANTED BY THE ALLOCATOR IN THE CURRENT CUE PASS. The measured allocators stamp a voice
   // `0x7FFF` when they grant it and the next ageing pass replaces that with its live ENVX; the stamp is
   // what stops a second note in the same tick from being handed a voice whose envelope is still 0 because
   // it was keyed on a moment ago. A member bitmask is the same thing at our cue granularity — cleared at
   // the start of each pass, set on every grant. A held voice is neither free nor stealable.
-  std::uint32_t dynamicHeld_ = 0;
+  std::uint64_t dynamicHeld_ = 0;
   // THE FF9 RESERVED-VOICE STATE (docs/82 §82.2.8). The cursor is `player+0x38` (`FE 10`/`FE 11`) and the
   // permission mask `player+0x08` (`FE 1D`/`FE 1E`), both per player and positional, so both are replayed
   // by a seek the same way the reverb and the modulation are. Inert unless `PlayerOptions::reservedVoiceCursor`
   // was set.
   bool reservedVoiceCursor_ = false;
   std::uint8_t reservedVoiceStart_ = 0;
-  std::uint32_t reservedVoicePermission_ = 0;
+  std::uint64_t reservedVoicePermission_ = 0;
   // Whether a track's 0xC4/0xC6 (NoiseOn/PitchModOn) is in force. The chip register is one bit per VOICE,
   // but the driver's command names a TRACK and the mask is rebuilt onto whatever voice the track lands on;
   // without the per-track record a voice granted after the cue would lose it, and a stolen voice would keep
@@ -1337,9 +1339,9 @@ class Player {
   // so a muted modulator can be kept keyed from the very first note -- see trackFeedsCarrier().
   std::vector<bool> pmonSourceOfTrack_;
   // EACH VOICE'S CURRENT ENVELOPE LEVEL, published with the mask above for the transport's oscillators.
-  std::array<std::atomic<std::uint16_t>, 24> voiceLevels_{};
-  std::array<std::atomic<std::uint16_t>, 24> voiceVolLevels_{};
-  std::array<std::atomic<std::uint16_t>, 24> voiceFullLevels_{};
+  std::array<std::atomic<std::uint16_t>, chip::spu::kVoiceCount> voiceLevels_{};
+  std::array<std::atomic<std::uint16_t>, chip::spu::kVoiceCount> voiceVolLevels_{};
+  std::array<std::atomic<std::uint16_t>, chip::spu::kVoiceCount> voiceFullLevels_{};
   // The pitch register each voice is playing at, published with the levels. See voicePitch().
   //
   // PLAIN, NOT ATOMIC, unlike voiceLevels_ beside it. A 16-bit pitch that is half-updated would be
@@ -1349,7 +1351,7 @@ class Player {
   // CORE-18: the write happens on the render thread while `voicePitch()` is called from the UI/MCP
   // thread. A torn 16-bit read was argued to be acceptable in practice, but it is still a data race
   // under the C++ memory model; an atomic load/store costs nothing measurable at this rate.
-  std::array<std::atomic<std::uint16_t>, 24> voicePitches_{};
+  std::array<std::atomic<std::uint16_t>, chip::spu::kVoiceCount> voicePitches_{};
   std::uint64_t totalFrames_ = 0;
   std::uint64_t notesTriggered_ = 0;
   std::uint64_t notesEnded_ = 0;

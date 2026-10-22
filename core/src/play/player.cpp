@@ -197,10 +197,15 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // must sound like the S-DSP's eight voices, not the PlayStation's 24). A converted 16-track FF7 song played
   // with an FF4/FF5/FF6 target therefore sounds its first eight tracks — the same eight the exported `.spc`
   // would carry — and the strip's red 9-24 cells say which ones are not sounded.
+  //
+  // UNSET MEANS PS1, NOT "EVERY VOICE THE CHIP HAS": since kVoiceCount became 48 (the two-core PS2
+  // profile), falling through to it would silently double every unset caller's capacity — the 25th
+  // dynamic note stopped being refused and overlay layers grew past the 24 the tests (and every PS1
+  // session) count on. A PS2 session sets `hardwareVoices` explicitly from its profile (48).
   const std::size_t hardwareVoiceCeiling =
       options.hardwareVoices > 0
           ? std::min<std::size_t>(static_cast<std::size_t>(options.hardwareVoices), chip::spu::kVoiceCount)
-          : chip::spu::kVoiceCount;
+          : static_cast<std::size_t>(config::kPs1Profile.voices);
   // KEPT FOR THE SECOND-VOICE PATHS. `trackCeiling` below clamps the TRACKS; the 0xF4 overlay layer and
   // the 0xF8 alternate voice are allocated by their own mechanisms in `apply`/the render and must be
   // clamped to the same ceiling, or a converted FF7 song under an FF4/FF5/FF6 target still keys the
@@ -1347,7 +1352,7 @@ std::string Player::effectsDebugSummary() const {
 Player::VoiceStatus Player::voiceStatus(std::size_t voice) const noexcept {
   VoiceStatus status;
   if (voice >= chip::spu::kVoiceCount) return status;
-  const std::uint32_t mask = soundingVoices_.load(std::memory_order_relaxed);
+  const std::uint64_t mask = soundingVoices_.load(std::memory_order_relaxed);
   status.level = voiceLevels_[voice].load(std::memory_order_relaxed);
   status.track = voiceTrack_[voice].load(std::memory_order_relaxed);
   status.steals = voiceSteals_[voice].load(std::memory_order_relaxed);
@@ -2092,7 +2097,7 @@ bool Player::allocateDynamicVoice(std::size_t track) noexcept {
   if (stolen) ++voiceSteals_[chosen];
   voiceOfTrack_[track] = static_cast<std::uint8_t>(chosen);
   voiceTrack_[chosen].store(static_cast<std::uint8_t>(track), std::memory_order_relaxed);
-  dynamicHeld_ |= std::uint32_t{1} << chosen;
+  dynamicHeld_ |= std::uint64_t{1} << chosen;
   return true;
 }
 
@@ -2106,7 +2111,7 @@ void Player::detachDynamicVoice(std::size_t voice) noexcept {
   // The register masks are per TRACK and are expanded onto whichever voice the track holds, so a voice
   // that stops serving a track loses the previous owner's bits. Without this a stolen voice would keep
   // playing noise (0xC4 NON) for the thief.
-  const std::uint32_t bit = std::uint32_t{1} << voice;
+  const std::uint64_t bit = std::uint64_t{1} << voice;
   if ((noiseMask_ & bit) != 0) {
     noiseMask_ &= ~bit;
     chip_.setNoiseMask(noiseMask_);
@@ -2147,13 +2152,13 @@ std::size_t Player::dynamicScanStart(std::size_t track) const noexcept {
 
 void Player::applyDynamicVoiceMasks(std::size_t track, std::size_t voice) noexcept {
   if (track >= noiseOfTrack_.size() || voice >= chip::spu::kVoiceCount) return;
-  const std::uint32_t bit = std::uint32_t{1} << voice;
-  const std::uint32_t wantedNoise = noiseOfTrack_[track] ? (noiseMask_ | bit) : (noiseMask_ & ~bit);
+  const std::uint64_t bit = std::uint64_t{1} << voice;
+  const std::uint64_t wantedNoise = noiseOfTrack_[track] ? (noiseMask_ | bit) : (noiseMask_ & ~bit);
   if (wantedNoise != noiseMask_) {
     noiseMask_ = wantedNoise;
     chip_.setNoiseMask(noiseMask_);
   }
-  const std::uint32_t wantedPitchMod =
+  const std::uint64_t wantedPitchMod =
       pitchModOfTrack_[track] ? (pitchModMask_ | bit) : (pitchModMask_ & ~bit);
   if (wantedPitchMod != pitchModMask_) {
     pitchModMask_ = wantedPitchMod;
@@ -3151,7 +3156,7 @@ void Player::apply(const Cue& cue) noexcept {
       } else if (cue.a == 0x11) {
         reservedVoiceStart_ = 0;
       } else if (cue.track < 32) {
-        const std::uint32_t bit = std::uint32_t{1} << cue.track;
+        const std::uint64_t bit = std::uint64_t{1} << cue.track;
         if (cue.a == 0x1D) {
           reservedVoicePermission_ |= bit;
         } else if (cue.a == 0x1E) {
@@ -3170,28 +3175,28 @@ void Player::apply(const Cue& cue) noexcept {
       // by applyDynamicVoiceMasks when the next note is granted one, so a 0xC4 in a gap is not lost.
       if (cue.track < noiseOfTrack_.size()) noiseOfTrack_[cue.track] = true;
       if (hasVoice) {
-        noiseMask_ |= 1u << voiceIndex;
+        noiseMask_ |= 1ull << voiceIndex;
         chip_.setNoiseMask(noiseMask_);
       }
       break;
     case CueKind::NoiseOff:
       if (cue.track < noiseOfTrack_.size()) noiseOfTrack_[cue.track] = false;
       if (hasVoice) {
-        noiseMask_ &= ~(1u << voiceIndex);
+        noiseMask_ &= ~(1ull << voiceIndex);
         chip_.setNoiseMask(noiseMask_);
       }
       break;
     case CueKind::PitchModOn:
       if (cue.track < pitchModOfTrack_.size()) pitchModOfTrack_[cue.track] = true;
       if (hasVoice) {
-        pitchModMask_ |= 1u << voiceIndex;
+        pitchModMask_ |= 1ull << voiceIndex;
         chip_.setPitchModulationMask(pitchModMask_);
       }
       break;
     case CueKind::PitchModOff:
       if (cue.track < pitchModOfTrack_.size()) pitchModOfTrack_[cue.track] = false;
       if (hasVoice) {
-        pitchModMask_ &= ~(1u << voiceIndex);
+        pitchModMask_ &= ~(1ull << voiceIndex);
         chip_.setPitchModulationMask(pitchModMask_);
       }
       break;
@@ -3860,9 +3865,9 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         }
       }
     }
-    std::uint32_t mask = 0;
-    for (std::size_t v = 0; v < chip_.voices.size() && v < 32; ++v) {
-      if (chip_.voices[v].audible()) mask |= (std::uint32_t{1} << v);
+    std::uint64_t mask = 0;
+    for (std::size_t v = 0; v < chip_.voices.size() && v < 64; ++v) {
+      if (chip_.voices[v].audible()) mask |= (std::uint64_t{1} << v);
     }
     soundingVoices_.store(mask, std::memory_order_relaxed);
     // THE PER-VOICE LEVELS, so the transport's meters can show how loud each channel is. Published here rather

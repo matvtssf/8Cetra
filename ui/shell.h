@@ -118,16 +118,16 @@ class TransportBar : public QWidget {
   [[nodiscard]] std::string meterText() const;
   // WHICH OF THE 24 HARDWARE CHANNELS ARE SOUNDING, one bit per SPU voice. The transport forwards it to the
   // visualizer; the mask comes from the Player's render, so it reports the VOICES rather than the tracks.
-  void setSoundingVoices(std::uint32_t mask);
+  void setSoundingVoices(std::uint64_t mask);
   // Which track each hardware voice is serving in dynamic-allocation mode, plus the drop counter; 0xFF
   // means "not serving a track". In OneToOne mode the shell still passes the fixed mapping. The channel
   // strip uses it to label cells with the TRACK being played and mark relocated voices (docs/83 Section 4).
   void setChannelEngagement(const std::uint8_t* tracks, int count, std::uint32_t drops, bool dynamic);
   // The same, with each voice's envelope level, so the meters show loudness rather than only on/off.
-  void setSoundingLevels(std::uint32_t mask, const std::uint16_t* adsrLevels,
+  void setSoundingLevels(std::uint64_t mask, const std::uint16_t* adsrLevels,
                          const std::uint16_t* volLevels, const std::uint16_t* fullLevels,
                          int count);
-  void setSoundingLevels(std::uint32_t mask, const std::uint16_t* levels, int count);
+  void setSoundingLevels(std::uint64_t mask, const std::uint16_t* levels, int count);
   // THE SELECTED OUTPUT TARGET'S CHANNEL BUDGET (docs/87 §3). The user's rule: "we should tint the VU meters
   // at the top ... the channel numbers from 9 to 24 should be red" when the target can sound fewer than 24,
   // while the song still plays. `24` is the PlayStation SPU's count; a Super Famicom target reports 8 and the
@@ -296,7 +296,7 @@ class TransportBar : public QWidget {
   long long lastTickMax_ = 0;
   // The last voice mask this transport was given. Kept because the strip repaints only on a CHANGE, so it
   // cannot be read back as a live value — see soundingChannelCount.
-  std::uint32_t channelMask_ = 0;
+  std::uint64_t channelMask_ = 0;
 };
 // The shell. Phase Q1 lays out every top-level region the Win32 app has; later phases fill them in.
 class MainWindow : public QMainWindow {
@@ -1409,7 +1409,7 @@ class MainWindow : public QMainWindow {
   int snapMode_ = 0;
   // The last voice mask this transport was given. Kept because the strip repaints only on a CHANGE, so it
   // cannot be read back as a live value — see soundingChannelCount.
-  std::uint32_t channelMask_ = 0;
+  std::uint64_t channelMask_ = 0;
   // Mute and solo are a MASK, not a single track: solo is "these tracks and nothing else", which is
   // what a mixer means by it, and the Win32 shell's comment records the round it learned that in.
   std::uint64_t mutedMask_ = 0;

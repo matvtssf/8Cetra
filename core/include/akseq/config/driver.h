@@ -193,6 +193,35 @@ enum class DriverStatus : std::uint8_t {
   Todo = 2,     // named by the user as a target, with no design work started
 };
 
+// WHICH HARDWARE THE SESSION EMULATES — distinct from the output WRITER driver (plan 122 §122.2.1).
+// The profile drives voice arrays, the ARAM budget, the VU presentation and the tests; a song import
+// declares which profile it needs and the shell switches. PS1 is today's behaviour; PS2/SPU2 is the
+// FFX profile (docs/123).
+struct HardwareProfile {
+  // Stable id, persisted in settings; never translated. "ps1" / "ps2".
+  std::string_view id = "ps1";
+  // Sounding voices: SPU 24; SPU2 two cores x 24 = 48.
+  int voices = 24;
+  // Independent cores (register files / key masks): 1 on PS1, 2 on SPU2.
+  int cores = 1;
+  // Sample RAM the profile's hardware offers: 512 KiB PS1, 2 MB SPU2 (oracle provider uses 2 MB).
+  std::uint32_t aramBytes = 512u * 1024u;
+  // The DAC rate the hardware specs (PS1 44.1k, PS2 48k). The MIX stays at the session's output
+  // rate: the SPU pitch unit is 44100-referenced on both (docs/123's pitch law was measured at
+  // 44100 through the oracle), so native-48k mixing would change nothing audible here — decide
+  // again only if DAC-accurate 48k output is ever asked for (plan 122 risk 5, resolved for P1).
+  std::uint32_t dacRate = 44100;
+  // VU channel-count views the right-edge button triplet offers (user spec 2026-10-21: an 8 / 24 / 48
+  // switch when PS2 music is loaded). Empty = no triplet (PS1 keeps the 12/24 width-driven layout).
+  // Sized 3 for PS2; rendered only when the session profile offers more than one view.
+  int vuViews[3] = {0, 0, 0};
+  int vuViewCount = 0;
+};
+
+inline constexpr HardwareProfile kPs1Profile{"ps1", 24, 1, 512u * 1024u, 44100, {0, 0, 0}, 0};
+inline constexpr HardwareProfile kPs2Profile{"ps2", 48, 2, 2u * 1024u * 1024u, 48000,
+                                             {8, 24, 48}, 3};
+
 // One driver's hardware budget. Kept as a struct rather than three loose fields because these three
 // numbers travel together and are compared together.
 struct DriverBudget {

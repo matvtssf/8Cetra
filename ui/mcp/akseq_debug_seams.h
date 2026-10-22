@@ -121,7 +121,7 @@ struct TrackState {
 struct SnapshotInfo {
   StatusInfo status;
   std::vector<TrackState> tracks;
-  std::uint32_t soundingVoiceMask = 0;
+  std::uint64_t soundingVoiceMask = 0;
 };
 
 // ---------------------------------------------------------------------------

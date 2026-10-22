@@ -1212,7 +1212,7 @@ class SpuChannelStrip : public QWidget {
 
   [[nodiscard]] int columns() const { return columns_ == 0 ? 24 : columns_; }
 
-  void setLevels(std::uint32_t mask, const std::uint16_t* adsr, const std::uint16_t* vol,
+  void setLevels(std::uint64_t mask, const std::uint16_t* adsr, const std::uint16_t* vol,
                  const std::uint16_t* full, int count) {
     bool changed = mask != mask_;
     mask_ = mask;
@@ -1242,7 +1242,7 @@ class SpuChannelStrip : public QWidget {
     if (changed) update();
   }
 
-  void setLevels(std::uint32_t mask, const std::uint16_t* levels, int count) {
+  void setLevels(std::uint64_t mask, const std::uint16_t* levels, int count) {
     setLevels(mask, levels, nullptr, nullptr, count);
   }
 
@@ -1273,7 +1273,7 @@ class SpuChannelStrip : public QWidget {
   [[nodiscard]] int litCount() const {
     int n = 0;
     for (std::size_t i = 0; i < kChannels; ++i) {
-      if ((mask_ & (std::uint32_t{1} << i)) != 0) ++n;
+      if ((mask_ & (std::uint64_t{1} << i)) != 0) ++n;
     }
     return n;
   }
@@ -1343,7 +1343,7 @@ class SpuChannelStrip : public QWidget {
       // inside the cell, every sub-rect is whole logical pixels, and each drawing is clipped to its own
       // integer rect so the clip edge cannot antialias. The level mapping is unchanged.
       const QRect cell(1 + col * (kCellW + kCellGap), 1 + row * rowStride, kCellW, cellH);
-      const bool lit = (mask_ & (std::uint32_t{1} << i)) != 0;
+      const bool lit = (mask_ & (std::uint64_t{1} << i)) != 0;
       // BEYOND THE SELECTED OUTPUT TARGET'S CHANNELS (docs/87 §3). Channels are 1-based on screen: with an
       // 8-channel target, cells 8..23 are the red 9-24 the user asked for. The LEVEL still draws normally —
       // "it should play back in our editor" — so only the trough edge and the number are tinted.
@@ -1428,7 +1428,7 @@ class SpuChannelStrip : public QWidget {
   Theme theme_;
   VuMode mode_ = VuMode::Adsr;
   int columns_ = 0;
-  std::uint32_t mask_ = 0;
+  std::uint64_t mask_ = 0;
   std::array<std::uint16_t, kChannels> adsrLevels_{};
   std::array<std::uint16_t, kChannels> volLevels_{};
   std::array<std::uint16_t, kChannels> fullLevels_{};
@@ -4063,10 +4063,10 @@ std::vector<std::string> MainWindow::geometryReport() const {
         // 16ms tick timer, which has not necessarily run by the time a `--report` is produced — so pairing the
         // transport's count with the Player's mask printed `lit=0/24 mask=0x000400` on one line, two numbers
         // describing different moments. A readout must not do that.
-        const std::uint32_t live = playback_.soundingVoices();
+        const std::uint64_t live = playback_.soundingVoices();
         int lit = 0;
         for (std::size_t b = 0; b < 24; ++b) {
-          if ((live & (std::uint32_t{1} << b)) != 0) ++lit;
+          if ((live & (std::uint64_t{1} << b)) != 0) ++lit;
         }
         char cbuf[220];
         // EVERY PANE'S GEOMETRY, so an overflow is a number rather than something only a picture shows.
@@ -4081,7 +4081,8 @@ std::vector<std::string> MainWindow::geometryReport() const {
 
         std::snprintf(cbuf, sizeof(cbuf),
                       "spuChannels      lit=%d/24 mask=0x%06X  strip x=%d y=%d w=%d h=%d right=%d",
-                      lit, live & 0xFFFFFFu, stripAt.x(), stripAt.y(), transport_->channelStripWidth(),
+                      lit, static_cast<unsigned>(live & 0xFFFFFFu), stripAt.x(), stripAt.y(),
+                      transport_->channelStripWidth(),
                       transport_->channelStripHeight(), stripAt.x() + transport_->channelStripWidth());
         out.push_back(cbuf);
         // WHAT THE SELECTED OUTPUT DRIVER DID TO THE SONG, on the report the user reads: the bake's own
@@ -7123,7 +7124,7 @@ void MainWindow::redoEdit() {
 }
 
 
-void TransportBar::setSoundingVoices(std::uint32_t mask) {
+void TransportBar::setSoundingVoices(std::uint64_t mask) {
   // Forwarded to the strip, which owns the painting. The transport does not decode the mask: one widget, one
   // job, and the bit meanings live with the thing that draws them.
   //
@@ -7189,14 +7190,14 @@ bool TransportBar::progressSeekHandlerInstalled() const {
 void TransportBar::progressSeekForCheck(double fraction) {
   if (progress_ != nullptr) progress_->seekForCheck(fraction);
 }
-void TransportBar::setSoundingLevels(std::uint32_t mask, const std::uint16_t* adsrLevels,
+void TransportBar::setSoundingLevels(std::uint64_t mask, const std::uint16_t* adsrLevels,
                                      const std::uint16_t* volLevels,
                                      const std::uint16_t* fullLevels, int count) {
   channelMask_ = mask;
   if (channels_ != nullptr) channels_->setLevels(mask, adsrLevels, volLevels, fullLevels, count);
 }
 
-void TransportBar::setSoundingLevels(std::uint32_t mask, const std::uint16_t* levels, int count) {
+void TransportBar::setSoundingLevels(std::uint64_t mask, const std::uint16_t* levels, int count) {
   setSoundingLevels(mask, levels, nullptr, nullptr, count);
 }
 
@@ -7251,7 +7252,7 @@ int TransportBar::soundingChannelCount() const {
   // `findChild` requires one, which the compiler reports as a static_assert rather than a missing symbol.
   int n = 0;
   for (std::size_t i = 0; i < 24; ++i) {
-    if ((channelMask_ & (std::uint32_t{1} << i)) != 0) ++n;
+    if ((channelMask_ & (std::uint64_t{1} << i)) != 0) ++n;
   }
   return n;
 }
@@ -8104,7 +8105,7 @@ std::vector<std::string> MainWindow::uiSelfTest() {
         const int renderPeak =
             playback_.debugRenderLivePeak(static_cast<int>(playback_.audioSampleRate()) / 4);
         const int playerVoices = playback_.debugLiveVoiceCount();
-        const std::uint32_t mask = playback_.soundingVoices();
+        const std::uint64_t mask = playback_.soundingVoices();
         const std::string effects = playback_.debugLiveEffectsSummary();
         const std::string bakeSummary = playback_.debugLiveBakeSummary();
         const bool rendered = renderPeak >= 0;
@@ -10049,7 +10050,7 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       const std::string ff5Effects = playback_.debugLiveEffectsSummary();
       const std::string ff5Allocation = playback_.debugLiveAllocation();
       const int ff5Voices = playback_.debugLiveVoiceCount();
-      const std::uint32_t ff5Mask = playback_.soundingVoices();
+      const std::uint64_t ff5Mask = playback_.soundingVoices();
       const unsigned ff5Hardware = playback_.debugLiveHardwareVoices();
       const std::string ff5Bake = playback_.debugLiveBakeSummary();
       // BACK TO THE CONTROL.
@@ -10085,7 +10086,8 @@ std::vector<std::string> MainWindow::songListPreviewSelfTest() {
       std::snprintf(line, sizeof(line),
                     "loaded playback target ff5: peak=%d allocation=%s voices=%d hardware=%u mask=0x%X "
                     "effects %s bake[%s] -> %s",
-                    ff5Peak, ff5Allocation.c_str(), ff5Voices, ff5Hardware, ff5Mask, ff5Effects.c_str(),
+                    ff5Peak, ff5Allocation.c_str(), ff5Voices, ff5Hardware,
+                    static_cast<unsigned>(ff5Mask), ff5Effects.c_str(),
                     ff5Bake.c_str(),
                     ff5Ok ? "PASS: the loaded song sounds like the ff5 target (its own echo, baked rules, "
                             "full editing width while channels 9+ stay red)"
@@ -21216,7 +21218,7 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     if (t.voice >= 0) {
       t.pitch = p->voicePitch(static_cast<std::size_t>(t.voice));
       t.envelopeLevel = p->voiceLevel(static_cast<std::size_t>(t.voice));
-      t.sounding = (p->soundingVoices() & (std::uint32_t{1} << t.voice)) != 0;
+      t.sounding = (p->soundingVoices() & (std::uint64_t{1} << t.voice)) != 0;
     }
     const std::uint8_t overlay = p->overlayVoiceOf(index);
     t.hasOverlay = overlay != 0xFF;
